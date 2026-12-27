@@ -93,7 +93,9 @@ For natural worlds, GI, and stylized optics under `full-3d` / `dev-3d`, see `Mes
 `River3d` + `HydrologyField3d` + `WaterPlanarReflectionRig3d`, `SurfaceAccumulation3d`,
 `HeroCloudVolume3d` + `CloudWeatherMap3d`, `DdgiVolume3d` + `GiDirtyRegion3d` + `GiEmissiveProxy3d`,
 `CameraLens` + `LensTrack`, and `examples/ghibli_seasons/`. For multiplayer replication and
-deterministic rollback, enable `net`, `net-ecs`, or `net-rollback` (`RollbackSession`).
+deterministic rollback over `reelback 0.1.0`, enable `net`, `net-ecs`, `net-rollback` (plus
+`net-simnet`, `net-relay`, `net-udp`, or `net-baryx-3d` for `ArenaHost`, `AuthorityHost`, and
+`RelayHost`).
 
 Place a `.glb` under your project's `assets` directory. Register it in `model.glb.meta` with a
 stable UUID. Use its UUID in a `ModelScene3dSource` component. `[delivery]` roots in `nara.toml` can also use

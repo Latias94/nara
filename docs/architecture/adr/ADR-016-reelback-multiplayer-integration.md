@@ -1,0 +1,94 @@
+# ADR-016: `reelback 0.1.0` Multiplayer Unification & Deterministic Vertical Slice (DW-5 Native & Portable Core)
+
+- **Status**: Accepted
+- **Date**: 2026-12-28
+
+## Context & Decision Drivers
+
+Nara previously maintained bespoke pre-1.0 networking (`nara.net.v1`, `NRBK`, custom UDP, `SimTransport`,
+and a standalone rollback session) that duplicated transport framing, rollback rings, snapshot delta
+compression, and interest management while lacking a single-world Baryx CoW bridge, AI settlement
+coordination, and three-mode topologies. With `reelback = "=0.1.0"` published on crates.io, Nara must
+replace its bespoke netcode cleanly without `legacy-*` shims, dual rollback histories, shipping profile
+leakage, `root src/` growth (`1,500 / 1,500`), or MCP `tools/list` regression (`< 8,192 B`).
+
+## Decision Outcome
+
+### Clean Pre-1.0 Replacement & Dependency Boundaries (`nara_net`, `nara_physics{2,3}d`, `nara_dev_runtime`)
+
+- Retired and deleted all 18 bespoke `nara.net.v1` / `NRBK` / custom UDP / `SimTransport` / legacy
+  rollback session and replication modules outright. `nara_net` (`#![forbid(unsafe_code)]`, GPU-,
+  window-, Fret-, editor-, `web-sys`-, and production-`nara_ai`-free) builds directly on crates.io
+  `reelback`, `reelback-core`, `reelback-relay`, `reelback-trace`, and native-only `reelback-udp`
+  (`=0.1.0`, `default-features = false`).
+- `postcard` and `nara_reflect/postcard` are narrowed strictly to `nara_net/rollback` so bare
+  `nara_net` and `rooms` remain lightweight. Stock profiles (`default`, `headless`, `2d`, `3d`,
+  `full-2d`, `full-3d`) and both reference games exclude `nara_net` and `reelback*`.
+- All three lockfiles preserve unique crates.io `wgpu = "=30.0.2"`, `verim = "0.4.1"`,
+  `wasm-bindgen = "0.2.130"`, and `web-sys = "0.3.107"`, verified by `ci/check_boundaries.py` and
+  `cargo deny --workspace --locked check`.
+
+### Single Rollback History, Single-World `BaryxHost2d/3d` & Atomic AI Settlement
+
+- **Timeline SSOT (`nara_net::timeline`)**: Checked mapping `BeforeFrame(F) -> FixedTime(F + 1) ->
+  CompletedTick(F)`, with settled horizon `CompletedTick(T)` advancing Nara/Krisix `Tick(T + 1)` and
+  Mode B patch boundary `BeforeFrame(T + 1)`.
+- **Single-World Physics (`nara_physics2d/3d`, opt-in `reelback` feature)**: `BaryxStorage::{Standalone,
+  Networked(Box<BaryxHost<NaraBaryxDriver>>)}` keeps one live Baryx world per dimension with CoW
+  `BaryxSnapshot2d/3d` capture/preflight/restore/recycle inside `CheckpointParticipant`, atomic
+  `Entity <-> EntityKey <-> BodyId` lifecycle, complete companion + `RBBX2D01`/`RBBX3D01` portable
+  validation, 2D PPM meter conversion, single Host floating-origin shift, logical `Quarantine` distinct
+  from ECS `Disabled`, and 3-zone `reconcile_committed_body` achieving `0` unintended wakes on sleeping
+  stacks during `SkipNoOp`.
+- **Atomic AI Settlement & Digest Split (`nara_ai`)**: `AiSnapshotLease::simulation_digest()` hashes
+  deterministic simulation state and pre-filter effect intent while excluding off-branch delivery queues,
+  settlement watermark, and `EffectLedger`. `AiRuntime::settle_and_publish()` builds and validates the
+  full candidate lease before infallibly publishing state, hooked into `nara_net` via decoupled
+  `SettlementHook` (zero `nara_net -> nara_ai` production dependency).
+- **Deterministic Inputs & Cross-App Portable Envelopes (`nara_app`, `nara_net`)**: `QuantizedInputFrame`
+  uses unit-disk lattice `Axis2d` quantization, `NaraInputPredictor` strips one-shot edges/messages on
+  both confirmed and default paths, pre-commit MTU & per-player seat checks run before irreversible queue
+  writes, and `NARA_PORTABLE_V1` installs into a fresh candidate `App` via validated
+  `FixedClockSnapshot::try_from_parts` + `App::import_fixed_clock` before atomic swap.
+
+### Three-Mode Topologies, Presentation Isolation, Headless MCP Telemetry & Vertical Slice
+
+- **Mode A (`ArenaHost`)**: Single-poller demux over `ArenaRoom` + `EffectfulBackend` + `HostManifest`
+  handshake + `SettlementCoordinator` + RAII `into_session().close(&mut sim)`.
+- **Mode B (`AuthorityServerHost`/`AuthorityClientHost`)**: `ServerRoom`/`ClientRoom` + bounded
+  `AuthorityCutV1` (1–64 shards, 32-cut cap resync escalation) + `SessionMode::AuthoritativeState`
+  `RollbackSession` + `execute_authoritative_reconcile_effectful` (`reconcile_effects`) +
+  `drain_invalidated_authoritative_patches` -> `tracker.rewind_to` + squared-radius `SpatialGridInterest`
+  + rollback-safe `Quarantine`.
+- **Mode C (`RelayServerHost`/`RelayClientHost`)**: Independent relay host loop over `reelback-relay`
+  with 1,016 B usable fast-lane payload, lease renewal/migration safety, topology-barrier write/AI
+  freeze, and periodic self-contained recovery.
+- **Chunked Bulk UDP & Presentation**: Application-level BLAKE3-verified chunked bulk framing bridges
+  multi-megabyte portable/RBBX snapshots across `reelback-udp`'s 256 KiB reliable message cap.
+  `VisualSmoothing2d/3d` stays strictly presentation-only (zero simulation `Transform` writeback).
+- **MCP Option B (`nara_dev_runtime`)**: Root `net` forwards `nara_dev_runtime?/net` weakly; a single
+  shared `ObserveView::Perf` handler (`any(render-data, net)`) and `ObserveView::Status.network` report
+  bounded (`<= 1 KiB` summary, max 8 peers / 8 components, `null` for unknown, zero PII/raw inputs)
+  network telemetry without touching `mcp/tools/schema.rs` (`8,191 B / 8,192 B` critical-ID guarded).
+- **High-Pressure Proof**: `pressure_arena` and `tests/ai_net_pressure.rs` verify 360-tick Modes A/B/C,
+  4×5 naturally settled Baryx 3D sleeping stacks (`0` wakes on `SkipNoOp`), `576/576` exactly-once AI
+  settled effects, real `reelback-udp` loopback, 30/60/144 Hz vs headless parity, and exact 1-tick
+  localization at Nara tick 137 (`CompletedTick(136)`).
+
+## Deferred Scope (DW-5 Browser Transport & Scale Exit)
+
+Wave 112 delivers **DW-5 Native & Portable Core**. The following transports and scale targets remain an
+explicit follow-up sub-milestone:
+- `reelback-ws` (transitive `webpki-roots` uses `CDLA-Permissive-2.0`, rejected by `deny.toml`);
+- `reelback-webtransport-web` (raises `wasm-bindgen >= 0.2.131` / `web-sys >= 0.3.108` above Nara's
+  pinned `wasm-bindgen-cli 0.2.130` toolchain baseline);
+- `reelback-webtransport-native`, `reelback-webrtc`, `reelback-steam`, and live 8–64 player
+  Native-to-Browser interop qualification.
+
+## Considered Options
+
+- **Keep `nara.net.v1` behind `legacy-net` feature during migration**. Rejected under pre-1.0 policy;
+  atomic replacement prevents dual rollback histories and wire drift.
+- **Add a dedicated `ObserveView::Network` MCP enum variant**. Rejected because `tools/list` sits at
+  `8,191 B / 8,192 B` for legal critical request IDs; embedding bounded telemetry in `ObserveView::Perf`
+  and `ObserveView::Status` keeps zero schema growth.

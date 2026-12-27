@@ -114,8 +114,11 @@ cargo run --locked --example platformer_demo --no-default-features --features 2d
   GPU-instanced wind/trampling grass, seasonal procedural PBR trees with `.glb` export, 3-cascade
   JONSWAP IFFT infinite ocean + buoyancy, `HeroCloudVolume3d`/`CloudWeatherMap3d` planetary clouds
   with Cloud IBL and shadows, and CSM volumetric godrays.
-- `nara_net` provides GPU/window-free multiplayer replication and deterministic `RollbackSession`
-  netcode (`net`, `net-ecs`, `net-rollback`) with 2D/3D physics and navigation checkpoints.
+- `nara_net` provides GPU/window/Fret/`web-sys`-free multiplayer networking over `reelback 0.1.0`
+  (`net`, `net-ecs`, `net-rollback`, `net-simnet`, `net-relay`, `net-trace`, `net-udp`,
+  `net-baryx-2d`, `net-baryx-3d`) unifying Mode A `ArenaHost` rollback, Mode B `AuthorityHost`
+  state replication + prediction, Mode C `RelayHost`, 2D/3D Baryx/Rapier & navigation checkpoints,
+  and headless `SyncTest`.
 - UUID sidecars identify assets. Baozi imports glTF, GLB, OBJ, PLY, and STL, with atomic hot reload
   and BC4, BC5, and BC7 mip baking. Adapters without BC support use CPU decoding. The `nara` CLI
   provides `new`, `dev`, `check`, `schema`, `inspect`, `cook`, `bake-lighting`, `export`, `verify`,
@@ -169,7 +172,7 @@ gamepads, and IndexedDB saves.
 | `gi-3d` | WebGPU-Core `nara_gi_3d`: contact shadows (`SscsSettings`) and toroidal `DdgiVolume3d` |
 | `world-3d` / `world-3d-sim` | Terrain, rivers/hydrology, ocean, surface accumulation, clouds, foliage, and procedural trees (full render vs headless sim) |
 | `ragdoll` | 3D physics ragdoll bridge (`Ragdoll3dPlugin`) |
-| `net` / `net-ecs` / `net-rollback` | GPU/window-free wire codec, ECS snapshot/delta replication, and deterministic `RollbackSession` netcode |
+| `net` / `net-ecs` / `net-rollback` / `net-udp` / `net-baryx-*` | GPU/window/`web-sys`-free `reelback 0.1.0` replication (`SchemaTable`), Mode A/B/C rooms (`ArenaHost`/`AuthorityHost`/`RelayHost`), chunked `reelback-udp`, CoW Baryx rollback, and headless `SyncTest` |
 | `save` / `web-save` | Portable `NSAV` v1 persistence (`SaveManager`, `SaveStore`, and browser IndexedDB backend) |
 | `presentation-ui` | Built-in WGPU Fret `.fretb` HUD & manual world panels (add `scene-3d` / `nara_ui/world-ui` for ECS `WorldUi3d`) |
 | `ui-source` / `ui-authoring` | Source `.fret` parsing, `compile_fretb`, and Cook authoring importers |
