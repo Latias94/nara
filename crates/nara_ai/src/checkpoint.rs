@@ -1,0 +1,359 @@
+//! Only the final Arc release returns a slot. The simulation thread owns all CoW pools.
+use crate::*;
+use krisix::{prelude::*, snapshot::CanonicalHasher};
+#[cfg(feature = "crowd")]
+use krisix_crowd::prelude::*;
+#[cfg(feature = "spatial")]
+use krisix_spatial::prelude::*;
+use std::{
+    collections::VecDeque,
+    sync::{Arc, Mutex},
+};
+
+#[derive(Clone, Default)]
+pub(crate) struct HostState {
+    pub budget: u32,
+    pub deferred: VecDeque<AiEffect>,
+    #[cfg(feature = "spatial")]
+    pub budgets: Option<[u32; 4]>,
+    #[cfg(feature = "crowd")]
+    pub motion: Option<(f32, CrowdKinematics)>,
+}
+impl HostState {
+    pub fn capture(rt: &AiRuntime) -> Self {
+        Self {
+            budget: rt.optional_budget,
+            deferred: rt.delivery.deferred.clone(),
+            #[cfg(feature = "spatial")]
+            budgets: rt
+                .spatial
+                .as_ref()
+                .map(|s| [s.grid_budget, s.flow_budget, s.edge_budget, s.query_budget]),
+            #[cfg(feature = "crowd")]
+            motion: rt
+                .crowd
+                .as_ref()
+                .map(|c| (c.delta_seconds, c.motion.clone())),
+        }
+    }
+    pub fn prepare_restore(&self, rt: &AiRuntime) -> Result<Self, AiError> {
+        #[cfg(feature = "spatial")]
+        if self.budgets.is_some() != rt.spatial.is_some() {
+            return Err(AiError::InvalidSnapshot);
+        }
+        #[cfg(feature = "crowd")]
+        match (&self.motion, &rt.crowd) {
+            (Some((dt, m)), Some(c))
+                if *dt == c.delta_seconds && m.0.len() <= c.world.config().max_units =>
+            {
+                m.prepare_restore()?;
+            }
+            (None, None) => {}
+            _ => return Err(AiError::InvalidSnapshot),
+        }
+        for e in &self.deferred {
+            let a = rt
+                .brain
+                .action(e.slot.action)
+                .ok_or(AiError::InvalidSnapshot)?;
+            if a.delivery != ActionDeliveryPolicy::DeferredUntilSettlement
+                || a.channel != e.slot.key.channel
+                || a.resources != e.slot.resources
+                || a.targeted == (e.slot.target == TargetKey::None)
+            {
+                return Err(AiError::InvalidSnapshot);
+            }
+        }
+        Ok(self.clone())
+    }
+    pub fn publish_restore(self, rt: &mut AiRuntime, epoch: u64) {
+        rt.optional_budget = self.budget;
+        rt.delivery.deferred = self.deferred;
+        #[cfg(feature = "spatial")]
+        if let (Some(s), Some([a, b, c, d])) = (&mut rt.spatial, self.budgets) {
+            s.grid_budget = a;
+            s.flow_budget = b;
+            s.edge_budget = c;
+            s.query_budget = d;
+        }
+        #[cfg(feature = "crowd")]
+        if let (Some(c), Some((_, m))) = (&mut rt.crowd, self.motion) {
+            c.motion.publish_restore(m);
+        }
+        rt.delivery.retire(epoch);
+        rt.fault = None;
+        rt.trace.clear();
+        #[cfg(feature = "debug-draw")]
+        {
+            rt.overlay = Default::default();
+        }
+    }
+    pub fn encode(&self) -> Result<Vec<u8>, AiError> {
+        let write = |w: &mut WireWriter<'_>| -> Result<(), WireError> {
+            w.u32(self.budget)?;
+            w.count(self.deferred.len())?;
+            for e in &self.deferred {
+                let s = e.slot;
+                let k = s.key;
+                w.u64(e.tick.0)?;
+                w.u64(k.agent.0)?;
+                w.u64(k.activation.0)?;
+                w.u8(k.channel.0)?;
+                w.u64(k.execution.0)?;
+                w.u16(s.action.0)?;
+                w.target(s.target)?;
+                w.u32(s.resources.0)?;
+            }
+            #[cfg(feature = "spatial")]
+            if let Some(b) = self.budgets {
+                for n in b {
+                    w.u32(n)?;
+                }
+            }
+            #[cfg(feature = "crowd")]
+            if let Some((dt, m)) = &self.motion {
+                w.f32_bits(*dt)?;
+                w.count(m.0.len())?;
+                for (id, row) in m.iter() {
+                    w.u64(id.0)?;
+                    for f in row.position.into_iter().chain(row.velocity) {
+                        w.f32_bits(f)?;
+                    }
+                }
+            }
+            Ok(())
+        };
+        let mut size = WireWriter::sizing();
+        write(&mut size)?;
+        let mut data = vec![0; size.finish()];
+        write(&mut WireWriter::new(&mut data))?;
+        Ok(data)
+    }
+}
+#[cfg(feature = "spatial")]
+struct Fields {
+    grid: GridSnapshot<'static>,
+    flow: FlowFieldSnapshot<'static>,
+    graph: GraphSnapshot<'static>,
+    eqs: EqsSnapshot<'static>,
+}
+struct Slot {
+    core: KrisixSnapshot<'static>,
+    host: HostState,
+    #[cfg(feature = "htn")]
+    plans: planning::SavedPlans,
+    #[cfg(feature = "spatial")]
+    fields: Option<Fields>,
+    #[cfg(feature = "crowd")]
+    crowd: Option<CrowdSnapshot<'static>>,
+}
+type Returns = Arc<Mutex<Vec<Slot>>>;
+pub(crate) struct Pool {
+    capacity: usize,
+    allocated: usize,
+    next: u64,
+    returns: Returns,
+    free: Vec<Slot>,
+}
+impl Pool {
+    pub fn new(capacity: usize) -> Self {
+        Self {
+            capacity,
+            allocated: 0,
+            next: 0,
+            returns: Default::default(),
+            free: Vec::new(),
+        }
+    }
+}
+/// Immutable, process-local anchor. Generations are independent of simulated time.
+pub struct AiSnapshotLease {
+    pub(crate) generation: u64,
+    pub(crate) digest: [u8; 32],
+    slot: Option<Slot>,
+    returns: Returns,
+}
+impl AiSnapshotLease {
+    pub fn generation(&self) -> u64 {
+        self.generation
+    }
+    pub fn digest(&self) -> [u8; 32] {
+        self.digest
+    }
+}
+impl Drop for AiSnapshotLease {
+    fn drop(&mut self) {
+        if let Some(slot) = self.slot.take() {
+            self.returns
+                .lock()
+                .unwrap_or_else(|e| e.into_inner())
+                .push(slot);
+        }
+    }
+}
+impl AiRuntime {
+    pub fn checkpoint(&self) -> Result<Arc<AiSnapshotLease>, AiError> {
+        if let Some(e) = &self.fault {
+            return Err(e.clone());
+        }
+        self.published.clone().ok_or(AiError::Unpublished)
+    }
+    pub(crate) fn reserve_snapshot(&mut self) -> Result<(), AiError> {
+        let retired = std::mem::take(
+            &mut *self
+                .pool
+                .returns
+                .lock()
+                .map_err(|_| AiError::InvalidSnapshot)?,
+        );
+        for mut slot in retired {
+            #[cfg(feature = "spatial")]
+            if let (Some(s), Some(f)) = (&mut self.spatial, &mut slot.fields) {
+                s.grid.try_recycle(&mut f.grid)?;
+                s.flow.try_recycle(&mut f.flow)?;
+            }
+            #[cfg(feature = "crowd")]
+            if let (Some(c), Some(s)) = (&mut self.crowd, &mut slot.crowd) {
+                c.world.try_recycle(s)?;
+            }
+            slot.core.mark_recycled();
+            self.pool.free.push(slot);
+        }
+        if self.pool.next == u64::MAX {
+            return Err(AiError::SnapshotPoolExhausted);
+        }
+        if self.pool.free.is_empty() {
+            if self.pool.allocated >= self.pool.capacity {
+                return Err(AiError::SnapshotPoolExhausted);
+            }
+            self.pool.free.push(Slot {
+                core: self.kernel.alloc_snapshot()?,
+                host: Default::default(),
+                #[cfg(feature = "htn")]
+                plans: Default::default(),
+                #[cfg(feature = "spatial")]
+                fields: None,
+                #[cfg(feature = "crowd")]
+                crowd: None,
+            });
+            self.pool.allocated += 1;
+        }
+        Ok(())
+    }
+    /// Capture after setup or host edits, before the next fixed checkpoint is requested.
+    pub fn capture(&mut self) -> Result<Arc<AiSnapshotLease>, AiError> {
+        let _fp = DeterministicFpGuard::enter();
+        self.reserve_snapshot()?;
+        let generation = self
+            .pool
+            .next
+            .checked_add(1)
+            .ok_or(AiError::SnapshotPoolExhausted)?;
+        let mut lease = AiSnapshotLease {
+            generation,
+            digest: [0; 32],
+            slot: self.pool.free.pop(),
+            returns: self.pool.returns.clone(),
+        };
+        let slot = lease.slot.as_mut().ok_or(AiError::SnapshotPoolExhausted)?;
+        self.kernel.capture_snapshot(&mut slot.core)?;
+        slot.host = HostState::capture(self);
+        let mut h = CanonicalHasher::new(b"nara.ai.v1");
+        h.update(&slot.core.canonical_digest());
+        h.update(&slot.host.encode()?);
+        #[cfg(feature = "htn")]
+        {
+            self.planners.save_into(&mut slot.plans)?;
+            for (id, s) in &slot.plans {
+                h.update(&id.0.to_le_bytes());
+                h.update(&s.canonical_digest());
+            }
+        }
+        #[cfg(feature = "spatial")]
+        if let Some(s) = &mut self.spatial {
+            if slot.fields.is_none() {
+                slot.fields = Some(Fields {
+                    grid: s.grid.alloc_snapshot()?,
+                    flow: s.flow.alloc_snapshot()?,
+                    graph: s.graph.alloc_snapshot(),
+                    eqs: s.eqs.alloc_snapshot(),
+                });
+            }
+            let f = slot.fields.as_mut().ok_or(AiError::InvalidSnapshot)?;
+            s.grid.capture(&mut f.grid)?;
+            s.flow.capture(&mut f.flow)?;
+            s.graph.capture(&mut f.graph)?;
+            s.eqs.capture(&mut f.eqs)?;
+            h.update(&s.grid.canonical_digest());
+            h.update(&s.flow.canonical_digest());
+            h.update(&f.graph.canonical_digest());
+            h.update(&f.eqs.canonical_digest());
+        }
+        #[cfg(feature = "crowd")]
+        if let Some(c) = &mut self.crowd {
+            if slot.crowd.is_none() {
+                slot.crowd = Some(c.world.alloc_snapshot()?);
+            }
+            c.world
+                .capture(slot.crowd.as_mut().ok_or(AiError::InvalidSnapshot)?)?;
+            h.update(&c.world.canonical_digest());
+        }
+        lease.digest = h.finalize();
+        self.pool.next = generation;
+        let lease = Arc::new(lease);
+        self.published = Some(lease.clone());
+        Ok(lease)
+    }
+    pub(crate) fn next_epoch(&self) -> Result<u64, AiError> {
+        self.delivery
+            .epoch
+            .checked_add(1)
+            .ok_or(AiError::InvalidSnapshot)
+    }
+    pub fn restore(&mut self, lease: &Arc<AiSnapshotLease>) -> Result<(), AiError> {
+        let _fp = DeterministicFpGuard::enter();
+        if !Arc::ptr_eq(&lease.returns, &self.pool.returns) {
+            return Err(AiError::InvalidSnapshot);
+        }
+        let epoch = self.next_epoch()?;
+        let slot = lease.slot.as_ref().ok_or(AiError::InvalidSnapshot)?;
+        let core = self.kernel.prepare_restore(&slot.core)?;
+        #[cfg(feature = "htn")]
+        let plans = self.planners.prepare_restore(&slot.plans)?;
+        #[cfg(feature = "spatial")]
+        let fields = match (&self.spatial, &slot.fields) {
+            (Some(s), Some(f)) => Some((
+                s.grid.prepare_restore(&f.grid)?,
+                s.flow.prepare_restore(&f.flow)?,
+                s.graph.prepare_restore(&f.graph)?,
+                s.eqs.prepare_restore(&f.eqs)?,
+            )),
+            (None, None) => None,
+            _ => return Err(AiError::InvalidSnapshot),
+        };
+        #[cfg(feature = "crowd")]
+        let crowd = match (&self.crowd, &slot.crowd) {
+            (Some(c), Some(s)) => Some(c.world.prepare_restore(s)?),
+            (None, None) => None,
+            _ => return Err(AiError::InvalidSnapshot),
+        };
+        let host = slot.host.prepare_restore(self)?;
+        self.kernel.publish_restore(core);
+        #[cfg(feature = "htn")]
+        self.planners.publish_restore(plans);
+        #[cfg(feature = "spatial")]
+        if let (Some(s), Some((g, f, t, e))) = (&mut self.spatial, fields) {
+            s.grid.publish_restore(g);
+            s.flow.publish_restore(f);
+            s.graph.publish_restore(t);
+            s.eqs.publish_restore(e);
+        }
+        #[cfg(feature = "crowd")]
+        if let (Some(c), Some(t)) = (&mut self.crowd, crowd) {
+            c.world.publish_restore(t);
+        }
+        host.publish_restore(self, epoch);
+        self.published = Some(lease.clone());
+        Ok(())
+    }
+}

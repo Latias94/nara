@@ -1,64 +1,63 @@
 //! Deterministic gameplay AI. Observation data is separate from simulation state.
+//!
+//! Install AiPlugin (or AiPlugins to list the overlay separately in the rollback
+//! audit). Install the asset plugin first when loading cooked AI products. Create
+//! AiRuntime from a shared brain, attach the desired extensions and call capture
+//! before inserting the configured resource into the App. Spawn AiAgent components
+//! with stable IDs. Project AiReadView and AiInputs before AiSet each tick, including
+//! replay. Consume committed slots and effects in GameplayIntent.
+//!
+//! Snapshot capacity counts all concurrently held anchors, including the current
+//! publication. Reserve a spare for the next tick and size upstream tile and page
+//! pools for the same retention window. Recapture after out-of-band edits. A failed
+//! transition must be restored from a clean anchor before replaying inputs.
 #![forbid(unsafe_code)]
 
-// Keep the opt-in runtime dependencies linked during the API freeze.
-#[cfg(feature = "crowd")]
-use krisix_crowd as _;
-#[cfg(feature = "htn")]
-use krisix_htn as _;
-#[cfg(feature = "spatial")]
-use krisix_spatial as _;
-#[cfg(feature = "cooked")]
-use nara_asset as _;
+// Expose the same ID, configuration and table types used at the plugin boundary.
 #[cfg(feature = "runtime")]
-use {krisix as _, nara_core as _, nara_reflect as _, verim as _};
+pub use krisix;
+#[cfg(feature = "crowd")]
+pub use krisix_crowd;
+#[cfg(feature = "htn")]
+pub use krisix_htn;
+#[cfg(feature = "spatial")]
+pub use krisix_spatial;
 
-#[cfg(feature = "cooked")]
-pub const AI_BUNDLE_KIND: nara_asset_core::NpakEntryKind = nara_asset_core::NpakEntryKind::AiBundle;
-
+#[cfg(feature = "runtime")]
+mod runtime;
+#[cfg(feature = "runtime")]
+pub use runtime::*;
 #[cfg(feature = "runtime")]
 mod observation;
 #[cfg(feature = "runtime")]
 pub use observation::*;
-
 #[cfg(feature = "runtime")]
-use nara_app::{
-    App, Plugin, PluginCategory, PluginDeclaration, PluginError, PluginId, RollbackCompatibility,
-};
-
+mod checkpoint;
 #[cfg(feature = "runtime")]
-pub const AI_PLUGIN_ID: PluginId = PluginId::new("nara.ai");
-
-/// Installs the observation resource. Rollback requires a real simulation checkpoint.
+pub use checkpoint::*;
 #[cfg(feature = "runtime")]
-#[derive(Clone, Copy, Debug, Default)]
-pub struct AiPlugin;
-
+mod plugin;
 #[cfg(feature = "runtime")]
-impl Plugin for AiPlugin {
-    fn declaration() -> &'static PluginDeclaration {
-        static DECLARATION: PluginDeclaration =
-            PluginDeclaration::new(AI_PLUGIN_ID, PluginCategory::Runtime)
-                .with_rollback_compatibility(RollbackCompatibility::Checkpointable);
-        &DECLARATION
-    }
-
-    fn build(&self, app: &mut App) -> Result<(), PluginError> {
-        app.init_resource::<AiObserveSnapshotSource>()?;
-        #[cfg(feature = "debug-draw")]
-        app.init_resource::<nara_render_frame::AiOverlaySnapshot>()?;
-        Ok(())
-    }
-}
-
+pub use plugin::*;
+#[cfg(feature = "htn")]
+mod planning;
+#[cfg(feature = "spatial")]
+mod spatial;
+#[cfg(feature = "spatial")]
+pub use spatial::*;
+#[cfg(feature = "crowd")]
+mod crowd;
+#[cfg(feature = "crowd")]
+pub use crowd::*;
+#[cfg(feature = "cooked")]
+mod bundle;
+#[cfg(feature = "cooked")]
+pub use bundle::*;
+#[cfg(feature = "debug-draw")]
+mod overlay;
+#[cfg(feature = "runtime")]
+mod portable;
+#[cfg(feature = "runtime")]
+pub use portable::AiSnapshot;
 #[cfg(all(test, feature = "runtime"))]
-#[test]
-fn observation_alone_does_not_claim_checkpoint_coverage() {
-    let mut app = App::new();
-    app.add_plugin(AiPlugin).unwrap();
-    assert!(app.world().contains_resource::<AiObserveSnapshotSource>());
-    assert_eq!(
-        app.rollback_admission().uncovered_checkpointable_plugins,
-        [AI_PLUGIN_ID]
-    );
-}
+mod tests;
