@@ -91,7 +91,8 @@ fn all_modes_partitions_rotations_and_index_selections_match_reference() {
                     .unwrap();
                     let stride = width as usize * 4;
                     assert_eq!(got.len(), stride * height as usize);
-                    for (row, expected) in got.chunks_exact(stride).zip(reference.chunks_exact(32))
+                    for (row, expected) in
+                        got.chunks_exact(stride).zip(reference.as_chunks::<32>().0)
                     {
                         assert_eq!(
                             row,
