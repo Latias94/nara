@@ -480,6 +480,27 @@ fn rebind_variant_aliases(
             encode_keyed_list_patch(&path, key, &decoded, catalog, new_assets).map_err(|_| ())?;
         merged.keyed_list_patches.insert(key.clone(), reencoded);
     }
+    for (key, baseline) in &target.override_baselines {
+        if before.and_then(|v| v.override_baselines.get(key)) == Some(baseline) {
+            continue;
+        }
+        let Some(raw) = baseline.value.as_ref() else {
+            continue;
+        };
+        let path = PrefabOverridePath::parse(key, catalog).map_err(|_| ())?;
+        let value = decode_override_value(&path, raw, catalog, authored_assets).map_err(|_| ())?;
+        if decode_override_value(&path, raw, catalog, new_assets)
+            .as_ref()
+            .ok()
+            != Some(&value)
+        {
+            let reencoded =
+                encode_override_value(&path, &value, catalog, new_assets).map_err(|_| ())?;
+            let mut updated = baseline.clone();
+            updated.value = Some(reencoded);
+            merged.override_baselines.insert(key.clone(), updated);
+        }
+    }
     let before_children: BTreeMap<_, _> = before
         .into_iter()
         .flat_map(|v| &v.added_children)
@@ -567,6 +588,28 @@ fn rebind_aliases(
             let reencoded = encode_keyed_list_patch(&path, key, &decoded, catalog, new_assets)
                 .map_err(|_| ())?;
             merged.keyed_list_patches.insert(key.clone(), reencoded);
+        }
+        for (key, baseline) in &target.override_baselines {
+            if before.and_then(|mount| mount.override_baselines.get(key)) == Some(baseline) {
+                continue;
+            }
+            let Some(raw) = baseline.value.as_ref() else {
+                continue;
+            };
+            let path = PrefabOverridePath::parse(key, catalog).map_err(|_| ())?;
+            let value =
+                decode_override_value(&path, raw, catalog, authored_assets).map_err(|_| ())?;
+            if decode_override_value(&path, raw, catalog, new_assets)
+                .as_ref()
+                .ok()
+                != Some(&value)
+            {
+                let reencoded =
+                    encode_override_value(&path, &value, catalog, new_assets).map_err(|_| ())?;
+                let mut updated = baseline.clone();
+                updated.value = Some(reencoded);
+                merged.override_baselines.insert(key.clone(), updated);
+            }
         }
     }
     Ok(())

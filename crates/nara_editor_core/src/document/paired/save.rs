@@ -809,20 +809,36 @@ impl SaveState<'_> {
             }
         }
         // For multi-level transactions where `document` is an intermediate variant/mount whose
-        // shadowed override was cleared, saving `document` ahead of `target.source` would expose
-        // the old base value on disk.
-        for target in self.obligations.values().filter(|target| {
-            target
+        // shadowed override was cleared, saving `document` ahead of ANY deeper unsaved
+        // intermediate participant or `target.source` would expose stale values on disk.
+        for target in self.obligations.values() {
+            let Some(idx) = target
                 .intermediate_docs
                 .iter()
-                .any(|&(_, doc_id)| doc_id == document)
-        }) {
-            if let Some(source_tab) = self.sessions.get(&target.source)
-                && source_tab.document.saved_scene.as_deref() != Some(&source_tab.document.scene)
-            {
-                let (w, s) = self.libraries(session);
-                if project(session, scene, &w).ok() != project(session, scene, &s).ok() {
-                    required.insert(target.source);
+                .position(|&(_, doc_id)| doc_id == document)
+            else {
+                continue;
+            };
+            let deeper_upstreams = target.intermediate_docs[idx + 1..]
+                .iter()
+                .copied()
+                .chain(std::iter::once((target.asset, target.source)));
+            for (upstream_asset, upstream_doc) in deeper_upstreams {
+                if upstream_doc == document {
+                    continue;
+                }
+                if let Some(upstream_tab) = self.sessions.get(&upstream_doc)
+                    && upstream_tab.document.saved_scene.as_deref()
+                        != Some(&upstream_tab.document.scene)
+                {
+                    checked.insert(upstream_doc);
+                    let mut candidate = working.clone();
+                    substitute(&mut candidate, &saved, upstream_asset);
+                    if project(session, scene, &working).ok()
+                        != project(session, scene, &candidate).ok()
+                    {
+                        required.insert(upstream_doc);
+                    }
                 }
             }
         }
@@ -954,6 +970,15 @@ impl SaveState<'_> {
         let Some(projected) = projected else {
             return Ok(false);
         };
+        if scene.variant.is_some() {
+            let unchanged_base = old
+                .and_then(|old| old.variant.as_ref())
+                .zip(scene.variant.as_ref())
+                .is_some_and(|(old, new)| old.base_prefab == new.base_prefab);
+            if !unchanged_base && projected.document.entities != expected.document.entities {
+                return Ok(false);
+            }
+        }
         for origin in expected
             .provenance
             .values()

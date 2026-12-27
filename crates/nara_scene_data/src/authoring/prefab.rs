@@ -7,9 +7,10 @@ mod variant;
 pub use reconcile::{
     KeyedListPatchReconcileItem, PrefabConflictReason, PrefabConflictResolution, PrefabOverride,
     PrefabOverrideOutcome, PrefabReconcileReport, PrefabThreeWayConflict,
-    apply_reconcile_to_instance, apply_reconcile_to_variant, capture_keyed_list_baseline,
-    capture_override_baseline, reconcile_keyed_list_patch, reconcile_prefab_instance,
-    reconcile_prefab_overrides, reconcile_prefab_overrides_with_schemas, reconcile_prefab_variant,
+    apply_reconcile_to_instance, apply_reconcile_to_variant, apply_reconcile_to_variant_expanded,
+    capture_keyed_list_baseline, capture_override_baseline, reconcile_keyed_list_patch,
+    reconcile_prefab_instance, reconcile_prefab_overrides, reconcile_prefab_overrides_with_schemas,
+    reconcile_prefab_variant, reconcile_prefab_variant_expanded,
 };
 pub use variant::{
     MAX_PREFAB_VARIANT_DEPTH, PrefabResolverCache, PrefabVariant, PrefabVariantError,
@@ -17,8 +18,8 @@ pub use variant::{
 };
 
 pub use address::{
-    PrefabOverrideError, PrefabOverridePath, decode_keyed_list_patch, decode_override_value,
-    encode_keyed_list_patch, encode_override_value,
+    PrefabOverrideError, PrefabOverridePath, compose_keyed_list_patches, decode_keyed_list_patch,
+    decode_override_value, encode_keyed_list_patch, encode_override_value,
 };
 #[cfg(feature = "cook")]
 pub use expansion::{TemplateEntityBinding, TemplateMountBindings};
@@ -381,6 +382,21 @@ impl ExpandedScene {
         self.instance_ids.outermost(instance)?.get(&local).copied()
     }
 
+    /// Resolve a local UUID in the specified prefab mounted at `instance`.
+    #[must_use]
+    pub fn expanded_entity_reference_in(
+        &self,
+        instance: EntityUuid,
+        prefab: AssetId,
+        local: EntityUuid,
+    ) -> Option<EntityUuid> {
+        self.instance_ids
+            .by_prefab
+            .get(&(instance, prefab))?
+            .get(&local)
+            .copied()
+    }
+
     /// Encode a reference for an override declared in this scene on a top-level instance.
     /// Prefer a stable prefab-local UUID when unambiguous, and preserve references into the
     /// scene. `None` means no bare UUID can express the reference in this scope.
@@ -535,6 +551,67 @@ pub fn expand_prefabs_for_editor_with_cache<E: Display>(
         cache,
         #[cfg(feature = "cook")]
         None,
+        load,
+        on_dependency,
+    )
+}
+
+/// Editor-mode expansion for an open `PrefabVariant` document, preserving its local entity UUIDs
+/// alongside full variant inheritance edges, override counts, field provenance, and nested-mount
+/// provenance.
+pub fn expand_prefab_variant_for_editor<E: Display>(
+    variant_asset: AssetId,
+    source: &SceneDocument,
+    schemas: &ComponentSchemaCatalog,
+    load: impl FnMut(AssetId) -> Result<SceneDocument, E>,
+) -> Result<ExpandedScene, PrefabError> {
+    expand_prefab_variant_for_editor_with_options(
+        variant_asset,
+        source,
+        schemas,
+        ExpandOptions::default(),
+        load,
+    )
+}
+
+/// Editor-mode expansion for an open `PrefabVariant` document with explicit [`ExpandOptions`].
+pub fn expand_prefab_variant_for_editor_with_options<E: Display>(
+    variant_asset: AssetId,
+    source: &SceneDocument,
+    schemas: &ComponentSchemaCatalog,
+    options: ExpandOptions,
+    load: impl FnMut(AssetId) -> Result<SceneDocument, E>,
+) -> Result<ExpandedScene, PrefabError> {
+    let mut cache = PrefabResolverCache::new();
+    expand_prefab_variant_for_editor_with_cache(
+        variant_asset,
+        source,
+        schemas,
+        options,
+        &mut cache,
+        load,
+        |_| {},
+    )
+}
+
+/// Editor-mode expansion for an open `PrefabVariant` document reusing a scoped
+/// [`PrefabResolverCache`] and notifying `on_dependency` for every transitive dependency.
+pub fn expand_prefab_variant_for_editor_with_cache<E: Display>(
+    variant_asset: AssetId,
+    source: &SceneDocument,
+    schemas: &ComponentSchemaCatalog,
+    options: ExpandOptions,
+    cache: &mut PrefabResolverCache,
+    load: impl FnMut(AssetId) -> Result<SceneDocument, E>,
+    on_dependency: impl FnMut(AssetId),
+) -> Result<ExpandedScene, PrefabError> {
+    expansion::expand_variant(
+        variant_asset,
+        source,
+        schemas,
+        expansion::Mode::Editor,
+        options,
+        cache,
         load,
         on_dependency,
     )

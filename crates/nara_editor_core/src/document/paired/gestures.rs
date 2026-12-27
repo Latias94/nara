@@ -187,13 +187,18 @@ impl DocumentWorkspace {
             .sessions
             .iter()
             .map(|(&id, session)| {
-                prefabs::expand_resolving(&session.document.scene, &session.registry, |requested| {
-                    if requested == asset {
-                        Some(updated)
-                    } else {
-                        session.prefabs.get(&requested)
-                    }
-                })
+                prefabs::expand_resolving_for_asset(
+                    &session.document.scene,
+                    session.asset_id,
+                    &session.registry,
+                    |requested| {
+                        if requested == asset {
+                            Some(updated)
+                        } else {
+                            session.prefabs.get(&requested)
+                        }
+                    },
+                )
                 .map(|expanded| (id, SceneProjection::admitted(expanded)))
                 .map_err(|source| EditorError::PrefabApplyDocument {
                     document: id,

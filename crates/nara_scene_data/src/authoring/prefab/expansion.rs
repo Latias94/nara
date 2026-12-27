@@ -29,7 +29,10 @@ use super::{
     MAX_PREFAB_DEPTH, PrefabChainId, PrefabEdgeKind, PrefabError, PrefabGraphEdge,
     PrefabOverrideError, PrefabOverridePath, PrefabProvenance, PrefabProvenanceTable,
     PrefabResolverCache,
-    address::{decode_keyed_list_patch, find_schema, nested_shape, paths_overlap, split_target},
+    address::{
+        decode_keyed_list_patch, find_schema, nested_shape, paths_overlap, resolve_set_path,
+        split_target,
+    },
     child_id, derive_path,
     variant::{ResolvedPrefabVariant, VariantMountLayer},
 };
@@ -185,6 +188,166 @@ pub(super) fn expand<E: Display>(
         deferred_overrides: expansion.deferred_overrides,
         instance_ids: expansion.instance_ids,
         target_metadata: expansion.target_metadata,
+        authored_ids: outer.ids.into_keys().collect::<BTreeSet<_>>(),
+    })
+}
+
+/// Expand an open `PrefabVariant` document directly in its local UUID namespace while preserving
+/// full variant inheritance edges, override counts, field provenance, and forwarded nested-mount
+/// layers.
+#[allow(clippy::too_many_arguments)]
+pub(super) fn expand_variant<E: Display>(
+    variant_asset: AssetId,
+    source: &SceneDocument,
+    schemas: &ComponentSchemaCatalog,
+    mode: Mode,
+    options: ExpandOptions,
+    cache: &mut PrefabResolverCache,
+    mut load: impl FnMut(AssetId) -> Result<SceneDocument, E>,
+    mut on_dependency: impl FnMut(AssetId),
+) -> Result<ExpandedScene, PrefabError> {
+    if source.variant.is_none() {
+        return expand(
+            source,
+            schemas,
+            mode,
+            options,
+            cache,
+            #[cfg(feature = "cook")]
+            None,
+            load,
+            on_dependency,
+        );
+    }
+    // Always invalidate the live open variant so unsaved in-memory edits are never shadowed.
+    cache.invalidate(variant_asset);
+    let mut wrapped_load = |asset: AssetId| {
+        if asset == variant_asset {
+            Ok(source.clone())
+        } else {
+            load(asset)
+        }
+    };
+    let mut initial_deps = BTreeSet::new();
+    let mut wrapped_dep = |asset: AssetId| {
+        if asset != variant_asset {
+            initial_deps.insert(asset);
+            on_dependency(asset);
+        }
+    };
+    let resolved = cache.resolve(
+        variant_asset,
+        schemas,
+        mode,
+        options,
+        &PrefabGraphStack::default(),
+        &mut wrapped_load,
+        &mut wrapped_dep,
+    )?;
+
+    let mut stack = PrefabGraphStack::default();
+    stack.push_root(variant_asset);
+    let mut expansion = Expansion {
+        schemas,
+        load: &mut wrapped_load,
+        on_dependency: &mut wrapped_dep,
+        cache,
+        mode,
+        options,
+        stack,
+        mount_depth: 0,
+        entities: Vec::new(),
+        indices: BTreeMap::new(),
+        provenance: BTreeMap::new(),
+        provenance_table: PrefabProvenanceTable::default(),
+        entity_chains: BTreeMap::new(),
+        override_counts: BTreeMap::new(),
+        field_provenance: BTreeMap::new(),
+        target_metadata: BTreeMap::new(),
+        prefab_dependencies: BTreeSet::new(),
+        instance_ids: InstanceEntityIds::default(),
+        asset_hints: BTreeMap::new(),
+        deferred_overrides: Vec::new(),
+        animation_targets: resolved.document.valid_animation_targets().into_owned(),
+        #[cfg(feature = "cook")]
+        mount_bindings: None,
+    };
+    expansion.collect_hints(&resolved.document);
+    let outer = Scope {
+        document: resolved.document.id,
+        asset: Some(variant_asset),
+        schemas,
+        ids: resolved
+            .document
+            .entities
+            .iter()
+            .map(|entity| (entity.id, entity.id))
+            .collect(),
+        parent: None,
+        assets: &resolved.document.assets,
+        animation_index: Cell::new(None),
+    };
+    let mut ordered: Vec<_> = resolved.document.entities.iter().collect();
+    ordered.sort_unstable_by_key(|entity| entity.id);
+    for entity in ordered {
+        let mut root_deps = BTreeSet::new();
+        let nested_layers = resolved.mount_layers.get(&entity.id).map(Vec::as_slice);
+        expansion.entity(
+            entity,
+            entity.id,
+            entity.parent,
+            &outer,
+            None,
+            Some(&resolved),
+            nested_layers,
+            &mut root_deps,
+        )?;
+    }
+    for deferred in &resolved.deferred_overrides {
+        expansion.deferred_overrides.push(DeferredPrefabOverride {
+            instance: resolved.root,
+            target: deferred.local_target,
+            address: deferred.address.clone(),
+            component: deferred.component.clone(),
+        });
+    }
+    expansion.entities.sort_unstable_by_key(|entity| entity.id);
+    let Expansion {
+        entities,
+        provenance,
+        provenance_table,
+        entity_chains,
+        override_counts,
+        field_provenance,
+        mut prefab_dependencies,
+        instance_ids,
+        asset_hints,
+        deferred_overrides,
+        animation_targets,
+        target_metadata,
+        ..
+    } = expansion;
+    prefab_dependencies.extend(initial_deps);
+    prefab_dependencies.extend(resolved.variant_dependencies.iter().copied());
+    prefab_dependencies.remove(&variant_asset);
+    Ok(ExpandedScene {
+        document: SceneDocument {
+            id: source.id,
+            assets: resolved.document.assets.clone(),
+            entities,
+            variant: None,
+            animation_targets,
+        },
+        provenance,
+        provenance_table,
+        entity_chains,
+        override_counts,
+        field_provenance,
+        prefab_dependencies,
+        asset_hints,
+        deferred_overrides,
+        instance_ids,
+        target_metadata,
         authored_ids: outer.ids.into_keys().collect::<BTreeSet<_>>(),
     })
 }
@@ -780,7 +943,7 @@ where
             components,
             prefab: None,
         });
-        if let Some(origin) = provenance {
+        if provenance.is_some() || declaring_source.is_some() {
             let mut full_edges = self.stack.edges.clone();
             let declaring_asset = declaring_source
                 .and_then(|src| src.declaring_assets.get(&entity.id).copied())
@@ -812,17 +975,23 @@ where
                     }
                 }
             }
+            let document = declaring_source
+                .zip(declaring_asset)
+                .and_then(|(src, asset)| src.declaring_documents.get(&asset).copied())
+                .unwrap_or(scope.document);
             self.target_metadata.insert(
                 id,
                 EntityTargetMeta {
                     declaring_asset,
-                    document: scope.document,
+                    document,
                     source_uuid: entity.id,
                     chain_id: Some(chain_id),
                     reference_scope: scope.asset_chain(),
                 },
             );
-            self.provenance.insert(id, origin);
+            if let Some(origin) = provenance {
+                self.provenance.insert(id, origin);
+            }
         } else {
             self.target_metadata.insert(
                 id,
@@ -1157,6 +1326,66 @@ where
                 }));
             }
 
+            // Re-check overlaps on resolved concrete paths so `Index(i)` vs `Key(k)` aliasing on
+            // the same KeyedList element within one layer is rejected deterministically.
+            let mut resolved_overrides: Vec<(ComponentFieldPath, &str)> = overrides
+                .iter()
+                .map(|edit| {
+                    let resolved = resolve_set_path(value, edit.path.field(), schema)
+                        .unwrap_or_else(|_| edit.path.field().clone());
+                    (resolved, edit.address)
+                })
+                .collect();
+            resolved_overrides.sort_unstable_by(|a, b| a.0.cmp(&b.0).then(a.1.cmp(b.1)));
+            for pair in resolved_overrides.windows(2) {
+                let [(first_path, first_addr), (second_path, second_addr)] = pair else {
+                    continue;
+                };
+                if paths_overlap(first_path, second_path) {
+                    return Err(override_error(
+                        instance_id,
+                        second_addr,
+                        PrefabOverrideError::OverlappingField((*first_addr).to_owned()),
+                    ));
+                }
+            }
+            let mut resolved_patches: Vec<(ComponentFieldPath, &str)> = patches
+                .iter()
+                .map(|edit| {
+                    let resolved = value
+                        .resolve_path_with_schema(edit.path.field(), schema)
+                        .unwrap_or_else(|_| edit.path.field().clone());
+                    (resolved, edit.address)
+                })
+                .collect();
+            resolved_patches.sort_unstable_by(|a, b| a.0.cmp(&b.0).then(a.1.cmp(b.1)));
+            for pair in resolved_patches.windows(2) {
+                let [(first_path, first_addr), (second_path, second_addr)] = pair else {
+                    continue;
+                };
+                if paths_overlap(first_path, second_path) {
+                    return Err(override_error(
+                        instance_id,
+                        second_addr,
+                        PrefabOverrideError::OverlappingField((*first_addr).to_owned()),
+                    ));
+                }
+            }
+            for (patch_path, patch_addr) in &resolved_patches {
+                for (ov_path, ov_addr) in &resolved_overrides {
+                    if paths_overlap(patch_path, ov_path) {
+                        return Err(override_error(
+                            instance_id,
+                            patch_addr,
+                            PrefabOverrideError::OverlappingKeyedListPatch {
+                                patch: (*patch_addr).to_owned(),
+                                override_address: (*ov_addr).to_owned(),
+                            },
+                        ));
+                    }
+                }
+            }
+
             for edit in &mut overrides {
                 let invalid = |source| override_error(instance_id, edit.address, source);
                 let mut replacement = edit
@@ -1244,15 +1473,15 @@ where
                     })?;
 
                 #[cfg(feature = "cook")]
-                if let Some(bindings) = self.mount_bindings.as_deref_mut()
-                    && (!keyed_bindings.is_empty() || !patch_bindings.is_empty())
-                {
+                if let Some(bindings) = self.mount_bindings.as_deref_mut() {
                     let mut trace = bindings.trace(target_id, &component);
                     record_keyed_list_bindings(
                         &mut trace,
                         &concrete_list_path,
                         &list_shape,
+                        &current_list,
                         &patched,
+                        &decoded,
                         &keyed_bindings,
                         &patch_bindings,
                     )?;
@@ -1425,18 +1654,25 @@ fn remap_keyed_list_patch(
 }
 
 #[cfg(feature = "cook")]
+#[allow(clippy::too_many_arguments)]
 fn record_keyed_list_bindings(
     trace: &mut BindingTrace<'_>,
     list_path: &ComponentFieldPath,
     list_shape: &ComponentValueShape,
+    current_list: &ComponentValue,
     patched_list: &ComponentValue,
+    decoded: &KeyedListPatch,
     insert_bindings: &[KeyedInsertBindings],
     patch_bindings: &[KeyedPatchBindings],
 ) -> Result<(), PrefabError> {
-    let ComponentValue::List(items) = patched_list else {
+    let ComponentValue::List(patched_items) = patched_list else {
         return Ok(());
     };
-    let ComponentValueShape::KeyedList { item, key } = list_shape else {
+    let mut unwrapped = list_shape;
+    while let ComponentValueShape::Optional { value } = unwrapped {
+        unwrapped = value;
+    }
+    let ComponentValueShape::KeyedList { item, key } = unwrapped else {
         return Ok(());
     };
     let ComponentValueShape::Record { members } = item.as_ref() else {
@@ -1445,13 +1681,9 @@ fn record_keyed_list_bindings(
     let Some(member) = members.iter().find(|m| m.id.as_ref() == Some(key)) else {
         return Ok(());
     };
-    let index_of = |target_key: &nara_reflect::ComponentPropertyKey| {
-        items.iter().position(|val| {
-            val.get(&member.name)
-                .and_then(|v| nara_reflect::ComponentPropertyKey::from_value(v.into()))
-                .as_ref()
-                == Some(target_key)
-        })
+    let key_of = |val: &ComponentValue| {
+        val.get(&member.name)
+            .and_then(|v| nara_reflect::ComponentPropertyKey::from_value(v.into()))
     };
     let base: Vec<_> = list_path
         .segments()
@@ -1463,13 +1695,101 @@ fn record_keyed_list_bindings(
             segment => segment.clone(),
         })
         .collect();
+
+    // 1. Drain any existing bindings under `base` and key-track them against `current_list`.
+    let old_keys: Vec<Option<nara_reflect::ComponentPropertyKey>> = match current_list {
+        ComponentValue::List(items) => items.iter().map(key_of).collect(),
+        _ => Vec::new(),
+    };
+    let mut kept = FieldBindings::new();
+    let mut surviving_by_key: Vec<(
+        nara_reflect::ComponentPropertyKey,
+        Vec<ComponentFieldPathSegment>,
+        TemplateEntityBinding,
+    )> = Vec::new();
+    for (old_path, binding) in std::mem::take(trace.fields) {
+        if let Some(after_base) = old_path.segments().strip_prefix(base.as_slice()) {
+            *trace.path_bytes = trace.path_bytes.saturating_sub(old_path.to_string().len());
+            if let Some((ComponentFieldPathSegment::Index(old_idx), sub_tail)) =
+                after_base.split_first()
+                && let Some(Some(old_key)) = old_keys.get(*old_idx as usize)
+            {
+                surviving_by_key.push((old_key.clone(), sub_tail.to_vec(), binding));
+            }
+        } else {
+            kept.insert(old_path, binding);
+        }
+    }
+    *trace.fields = kept;
+
+    // 2. Index surviving/inserted items in `patched_list` by key.
+    let new_items_by_key: BTreeMap<nara_reflect::ComponentPropertyKey, (u32, &ComponentValue)> =
+        patched_items
+            .iter()
+            .enumerate()
+            .filter_map(|(idx, val)| Some((key_of(val)?, (idx as u32, val))))
+            .collect();
+
+    // 3. Resolve every `decoded.patch` relative field against the patched item shape so nested
+    //    `Key(...)` segments never leak into cooked `PrefabRootField.path` and overwritten
+    //    subtrees are pruned accurately even when `patch_bindings` is empty.
+    let mut resolved_patch_paths: BTreeMap<
+        (nara_reflect::ComponentPropertyKey, ComponentFieldPath),
+        Vec<ComponentFieldPathSegment>,
+    > = BTreeMap::new();
+    let mut patched_prefixes: BTreeMap<
+        nara_reflect::ComponentPropertyKey,
+        Vec<Vec<ComponentFieldPathSegment>>,
+    > = BTreeMap::new();
+    for (item_key, rel_fields) in &decoded.patch {
+        let Some(&(_, patched_item)) = new_items_by_key.get(item_key) else {
+            continue;
+        };
+        for rel_field in rel_fields.keys() {
+            let resolved = patched_item
+                .resolve_path_with_shape(rel_field, item)
+                .unwrap_or_else(|_| rel_field.clone());
+            let concrete: Vec<ComponentFieldPathSegment> = resolved
+                .segments()
+                .iter()
+                .map(|s| match s {
+                    ComponentFieldPathSegment::Variant(v) => ComponentFieldPathSegment::field(v),
+                    s => s.clone(),
+                })
+                .collect();
+            patched_prefixes
+                .entry(item_key.clone())
+                .or_default()
+                .push(concrete.clone());
+            resolved_patch_paths.insert((item_key.clone(), rel_field.clone()), concrete);
+        }
+    }
+
+    // 4. Re-index surviving bindings that were neither removed nor overwritten by `decoded.patch`.
+    for (old_key, sub_tail, binding) in surviving_by_key {
+        let Some(&(new_idx, _)) = new_items_by_key.get(&old_key) else {
+            continue;
+        };
+        if patched_prefixes
+            .get(&old_key)
+            .is_some_and(|prefixes| prefixes.iter().any(|prefix| sub_tail.starts_with(prefix)))
+        {
+            continue;
+        }
+        let mut full = base.clone();
+        full.push(ComponentFieldPathSegment::index(new_idx));
+        full.extend(sub_tail);
+        trace.record(&full, binding)?;
+    }
+
+    // 5. Record bindings from newly inserted items.
     for (item_key, bindings) in insert_bindings {
-        let Some(idx) = index_of(item_key) else {
+        let Some(&(idx, _)) = new_items_by_key.get(item_key) else {
             continue;
         };
         for (rel, binding) in bindings {
             let mut full = base.clone();
-            full.push(ComponentFieldPathSegment::index(idx as u32));
+            full.push(ComponentFieldPathSegment::index(idx));
             full.extend(rel.iter().cloned());
             let cloned = match binding {
                 TemplateEntityBinding::MountFallback(id) => {
@@ -1480,17 +1800,31 @@ fn record_keyed_list_bindings(
             trace.record(&full, cloned)?;
         }
     }
+
+    // 6. Record bindings from patched fields using concrete resolved `rel_field` paths.
     for (item_key, rel_field, bindings) in patch_bindings {
-        let Some(idx) = index_of(item_key) else {
+        let Some(&(idx, _)) = new_items_by_key.get(item_key) else {
             continue;
         };
+        let concrete_rel = resolved_patch_paths
+            .get(&(item_key.clone(), rel_field.clone()))
+            .cloned()
+            .unwrap_or_else(|| {
+                rel_field
+                    .segments()
+                    .iter()
+                    .map(|s| match s {
+                        ComponentFieldPathSegment::Variant(v) => {
+                            ComponentFieldPathSegment::field(v)
+                        }
+                        s => s.clone(),
+                    })
+                    .collect()
+            });
         for (rel, binding) in bindings {
             let mut full = base.clone();
-            full.push(ComponentFieldPathSegment::index(idx as u32));
-            full.extend(rel_field.segments().iter().map(|s| match s {
-                ComponentFieldPathSegment::Variant(v) => ComponentFieldPathSegment::field(v),
-                s => s.clone(),
-            }));
+            full.push(ComponentFieldPathSegment::index(idx));
+            full.extend(concrete_rel.iter().cloned());
             full.extend(rel.iter().cloned());
             let cloned = match binding {
                 TemplateEntityBinding::MountFallback(id) => {
@@ -1585,29 +1919,6 @@ fn conflicting_list_keys(
             ComponentFieldPathSegment::field(&member.name),
         ]))
     }))
-}
-
-fn resolve_set_path(
-    value: &ComponentValue,
-    path: &ComponentFieldPath,
-    schema: &ComponentSchema,
-) -> Result<ComponentFieldPath, nara_reflect::ComponentFieldPathError> {
-    if !path
-        .segments()
-        .iter()
-        .any(|segment| matches!(segment, ComponentFieldPathSegment::Key(_)))
-    {
-        return Ok(path.clone());
-    }
-    if let Some((last @ ComponentFieldPathSegment::Field(_), parent)) = path.segments().split_last()
-    {
-        let resolved = value
-            .resolve_path_with_schema(&ComponentFieldPath::new(parent.iter().cloned()), schema)?;
-        let mut segments = resolved.into_segments();
-        segments.push(last.clone());
-        return Ok(ComponentFieldPath::new(segments));
-    }
-    value.resolve_path_with_schema(path, schema)
 }
 
 fn override_error(instance: EntityUuid, address: &str, source: PrefabOverrideError) -> PrefabError {

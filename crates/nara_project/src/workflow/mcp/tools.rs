@@ -104,12 +104,7 @@ impl Tool {
             Self::Edit => true,
             Self::Read => args.get("proposal_id").is_some(),
             Self::Patch => args.get("proposal").is_some(),
-            Self::Inspect => {
-                args["kind"] == "prefab_provenance"
-                    && args["query"]
-                        .as_object()
-                        .is_some_and(|query| query.contains_key("document_id"))
-            }
+            Self::Inspect => args["kind"] == "prefab_provenance",
             Self::Observe => {
                 options.editor_ipc
                     || args.as_object().is_some_and(|fields| {

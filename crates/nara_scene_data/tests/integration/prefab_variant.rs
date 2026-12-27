@@ -8,6 +8,7 @@ use nara_scene_data::authoring::{
 };
 use uuid::Uuid;
 
+mod audit_fixes;
 mod migration;
 mod reconcile;
 

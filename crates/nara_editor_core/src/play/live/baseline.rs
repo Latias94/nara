@@ -127,17 +127,28 @@ impl PlayBaselineSnapshot {
     ) -> Option<&ComponentValue> {
         let row = self.scene.entities.get(*self.entities.get(&entity)?)?;
         let record = row.components.get(component)?;
-        if let Ok(value) = record.value()?.get_path(path) {
-            return Some(value);
+        let value = record.value()?;
+        if let Ok(found) = value.get_path(path) {
+            return Some(found);
         }
         let schemas = self.schemas.as_ref()?.components();
         let schema = &schemas[schemas.binary_search_by(|s| s.id().cmp(component)).ok()?];
+        if let Ok(resolved) = value.resolve_path_with_schema(path, schema)
+            && let Ok(found) = value.get_path(&resolved)
+        {
+            return Some(found);
+        }
         let field = schema.field_at_path(path)?;
         let tail = path.segments().strip_prefix(field.path().segments())?;
-        field
-            .default_value()?
-            .get_path(&nara_reflect::ComponentFieldPath::new(tail.iter().cloned()))
-            .ok()
+        let default = field.default_value()?;
+        let tail_path = nara_reflect::ComponentFieldPath::new(tail.iter().cloned());
+        if let Ok(found) = default.get_path(&tail_path) {
+            return Some(found);
+        }
+        let resolved_tail = default
+            .resolve_path_with_shape(&tail_path, field.shape())
+            .ok()?;
+        default.get_path(&resolved_tail).ok()
     }
 
     pub fn compared_values(
@@ -347,7 +358,17 @@ impl<'a> CompactScene<'a> {
             };
             values.insert(field.component.clone(), value);
         }
-        Ok(values[&field.component].read_path(&field.path).ok())
+        let schemas = self.schemas.components();
+        let schema = schemas
+            .binary_search_by(|schema| schema.id().cmp(&field.component))
+            .ok()
+            .map(|index| &schemas[index]);
+        Ok(match schema {
+            Some(schema) => values[&field.component]
+                .read_path_with_schema(&field.path, schema)
+                .ok(),
+            None => values[&field.component].read_path(&field.path).ok(),
+        })
     }
 }
 
@@ -377,7 +398,9 @@ impl<'a> CaptureComparison<'a> {
             ),
             current_values: CompactScene::new(authoring.preview_scene(), schemas),
             unresolved_prefabs: expanded.is_none()
-                && source.entities.iter().any(|row| row.prefab.is_some()),
+                && (source.variant.is_some()
+                    || source.entities.iter().any(|row| row.prefab.is_some())),
+            is_variant: source.variant.is_some(),
         })
     }
 
@@ -398,10 +421,11 @@ impl<'a> CaptureComparison<'a> {
         let origin = self.baseline.prefab_origins.get(&entity);
         let mount = origin.map_or(entity, |origin| origin.mount);
         if self.unresolved_prefabs
-            && self
-                .source
-                .get(&mount)
-                .is_some_and(|row| row.prefab.is_some())
+            && (self.is_variant
+                || self
+                    .source
+                    .get(&mount)
+                    .is_some_and(|row| row.prefab.is_some()))
         {
             return Err(CaptureError::UnresolvedPrefab);
         }

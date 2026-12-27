@@ -333,15 +333,78 @@ impl ScenePatch {
     /// Rough byte estimate for bounded history memory accounting.
     #[allow(dead_code)]
     pub(super) fn estimated_bytes(&self) -> usize {
+        fn raw_patch_bytes(patch: &nara_scene::authoring::RawKeyedListPatch) -> usize {
+            let key_bytes = |k: &nara_reflect::ComponentPropertyKey| match k {
+                nara_reflect::ComponentPropertyKey::String(s) => s.len(),
+                _ => std::mem::size_of::<nara_reflect::ComponentPropertyKey>(),
+            };
+            let anchor_bytes = |a: &nara_reflect::InsertAnchor| match a {
+                nara_reflect::InsertAnchor::Before(k) | nara_reflect::InsertAnchor::After(k) => {
+                    key_bytes(k)
+                }
+                _ => 0,
+            };
+            let remove_bytes: usize = patch.remove.iter().map(key_bytes).sum();
+            let insert_bytes: usize = patch
+                .insert
+                .iter()
+                .map(|ins| {
+                    std::mem::size_of_val(ins)
+                        + anchor_bytes(&ins.anchor)
+                        + ins.value.as_ron().len()
+                })
+                .sum();
+            let reorder_bytes: usize = patch
+                .reorder
+                .iter()
+                .map(|re| std::mem::size_of_val(re) + key_bytes(&re.key) + anchor_bytes(&re.anchor))
+                .sum();
+            let patch_bytes: usize = patch
+                .patch
+                .iter()
+                .map(|(k, fields)| {
+                    key_bytes(k)
+                        + fields
+                            .iter()
+                            .map(|(fp, raw)| fp.len() + raw.as_ron().len())
+                            .sum::<usize>()
+                })
+                .sum();
+            std::mem::size_of_val(patch) + remove_bytes + insert_bytes + reorder_bytes + patch_bytes
+        }
+
+        fn entity_bytes(row: &SceneEntity) -> usize {
+            let mut bytes = std::mem::size_of::<SceneEntity>() + row.name.len();
+            if let Some(mount) = &row.prefab {
+                bytes += mount
+                    .overrides
+                    .iter()
+                    .map(|(k, v)| k.len() + v.as_ron().len())
+                    .sum::<usize>()
+                    + mount
+                        .override_baselines
+                        .iter()
+                        .map(|(k, v)| k.len() + v.value.as_ref().map_or(0, |r| r.as_ron().len()))
+                        .sum::<usize>()
+                    + mount
+                        .keyed_list_patches
+                        .iter()
+                        .map(|(k, p)| k.len() + raw_patch_bytes(p))
+                        .sum::<usize>();
+            }
+            bytes
+        }
+
         let mut bytes = std::mem::size_of::<Self>()
             + self.entities.len() * std::mem::size_of::<EntityUuid>()
-            + (self.before.len() + self.after.len()) * std::mem::size_of::<SceneEntity>();
+            + self.before.iter().map(entity_bytes).sum::<usize>()
+            + self.after.iter().map(entity_bytes).sum::<usize>();
         if let Some(assets) = &self.assets {
             bytes += (assets.before.len() + assets.after.len()) * 64;
         }
         if let Some(variant) = &self.variant {
             for side in [&variant.before, &variant.after].into_iter().flatten() {
-                bytes += side.added_children.len() * std::mem::size_of::<SceneEntity>()
+                bytes += side.added_children.iter().map(entity_bytes).sum::<usize>()
                     + side.removed_children.len() * std::mem::size_of::<EntityUuid>()
                     + side
                         .overrides
@@ -353,7 +416,11 @@ impl ScenePatch {
                         .iter()
                         .map(|(k, v)| k.len() + v.value.as_ref().map_or(0, |r| r.as_ron().len()))
                         .sum::<usize>()
-                    + side.keyed_list_patches.len() * 128;
+                    + side
+                        .keyed_list_patches
+                        .iter()
+                        .map(|(k, p)| k.len() + raw_patch_bytes(p))
+                        .sum::<usize>();
             }
         }
         bytes
@@ -739,5 +806,235 @@ mod tests {
         assert_eq!(doc, after);
         patch.apply(&mut doc, false);
         assert_eq!(doc, before);
+    }
+
+    #[test]
+    fn a_p2_7_estimated_bytes_scales_with_keyed_list_patch_and_baseline_ron_payload() {
+        use nara_core::AssetId;
+        use nara_reflect::InsertAnchor;
+        use nara_scene::authoring::{
+            OverrideBaseline, PrefabInstance, RawKeyedListInsert, RawKeyedListPatch, RawRon,
+        };
+        let base_asset: AssetId = "0193a100-1111-7000-8000-000000000011".parse().unwrap();
+        let big_ron = format!(
+            "(slot_id: \"big\", name: \"{}\", damage: 1)",
+            "x".repeat(2048)
+        );
+
+        // 1. Variant patch byte accounting scales with actual RON payload length (not flat 128).
+        let mut v_before =
+            SceneDocument::new("97270f99-fd97-483f-a605-a1e7acaea747".parse().unwrap());
+        v_before.variant = Some(PrefabVariant::new(base_asset));
+        let mut v_after_small = v_before.clone();
+        v_after_small
+            .variant
+            .as_mut()
+            .unwrap()
+            .keyed_list_patches
+            .insert("game.Rack.slots".into(), RawKeyedListPatch::default());
+        let mut v_after_big = v_before.clone();
+        v_after_big
+            .variant
+            .as_mut()
+            .unwrap()
+            .keyed_list_patches
+            .insert(
+                "game.Rack.slots".into(),
+                RawKeyedListPatch {
+                    insert: vec![RawKeyedListInsert {
+                        anchor: InsertAnchor::End,
+                        value: RawRon::from_ron(&big_ron).unwrap(),
+                    }],
+                    ..Default::default()
+                },
+            );
+        let small_bytes = ScenePatch::between(&v_before, &v_after_small).estimated_bytes();
+        let big_bytes = ScenePatch::between(&v_before, &v_after_big).estimated_bytes();
+        assert!(
+            big_bytes >= small_bytes + 2048,
+            "expected variant estimated_bytes to reflect RON payload ({big_bytes} vs {small_bytes})"
+        );
+
+        // 2. Instance entity patch byte accounting scales with overrides/baselines/keyed_list_patches.
+        let mut s_before =
+            SceneDocument::new("97270f99-fd97-483f-a605-a1e7acaea748".parse().unwrap());
+        let mut mount = SceneEntity::new(
+            "11111111-1111-4111-8111-000000000010".parse().unwrap(),
+            "Mount",
+        );
+        mount.prefab = Some(PrefabInstance::new(base_asset));
+        s_before.entities.push(mount);
+        let mut s_after = s_before.clone();
+        let inst = s_after.entities[0].prefab.as_mut().unwrap();
+        inst.override_baselines.insert(
+            "game.Rack.slots".into(),
+            OverrideBaseline {
+                value: Some(RawRon::from_ron(&format!("\"{}\"", "y".repeat(1024))).unwrap()),
+                removed: false,
+                schema_version: nara_reflect::ComponentSchemaVersion::ONE,
+            },
+        );
+        inst.keyed_list_patches.insert(
+            "game.Rack.slots".into(),
+            RawKeyedListPatch {
+                insert: vec![RawKeyedListInsert {
+                    anchor: InsertAnchor::End,
+                    value: RawRon::from_ron(&big_ron).unwrap(),
+                }],
+                ..Default::default()
+            },
+        );
+        let inst_bytes = ScenePatch::between(&s_before, &s_after).estimated_bytes();
+        assert!(
+            inst_bytes >= 3072,
+            "expected instance estimated_bytes to reflect baseline + patch RON ({inst_bytes})"
+        );
+    }
+
+    #[test]
+    fn a_p1_9_rebase_rebinds_override_baselines_on_instance_and_variant() {
+        use nara_core::{AssetId, vfs::VfsPath};
+        use nara_reflect::{
+            AssetReferenceDemand, ComponentCapability, ComponentFieldId, ComponentFieldPath,
+            ComponentFieldSchema, ComponentSchema, ComponentSchemaCatalog, ComponentSchemaVersion,
+            ComponentTypeId, ComponentValueShape,
+        };
+        use nara_scene::authoring::{OverrideBaseline, PrefabInstance, RawRon, SceneAssetRecord};
+
+        let icon_comp = ComponentTypeId::new("game.Icon");
+        let schema = ComponentSchema::new(icon_comp.clone(), "Icon", ComponentSchemaVersion::ONE)
+            .with_capabilities(ComponentCapability::SCENE_AUTHORING)
+            .with_fields([ComponentFieldSchema::optional(
+                ComponentFieldId::new("tex"),
+                "Texture",
+                ComponentFieldPath::from_fields(["tex"]),
+                ComponentValueShape::optional(ComponentValueShape::asset_ref(
+                    AssetReferenceDemand::Immediate,
+                )),
+            )
+            .with_capabilities([
+                ComponentCapability::Scene,
+                ComponentCapability::Inspect,
+                ComponentCapability::Edit,
+                ComponentCapability::AssetRef,
+            ])]);
+        let registry = EditorRegistry::new(
+            [],
+            ComponentSchemaCatalog::from_components([schema]).unwrap(),
+        )
+        .unwrap();
+
+        let prefab_asset: AssetId = "0193a100-1111-7000-8000-000000000020".parse().unwrap();
+        let tex_a: AssetId = "0193a100-1111-7000-8000-000000000021".parse().unwrap();
+        let tex_b: AssetId = "0193a100-1111-7000-8000-000000000022".parse().unwrap();
+        let rec_a = SceneAssetRecord {
+            id: tex_a,
+            hint: VfsPath::new("a.png").unwrap(),
+        };
+        let rec_b = SceneAssetRecord {
+            id: tex_b,
+            hint: VfsPath::new("b.png").unwrap(),
+        };
+
+        // 1. Instance rebase: external edit collides alias name `"shared"` -> `tex_b`,
+        //    so our patch's `"shared"` (`tex_a`) gets rebound to a fresh alias (`"a"`),
+        //    AND `override_baselines["game.Icon.tex"]` MUST be re-encoded to `"a"` too!
+        let mut base_scene =
+            SceneDocument::new("97270f99-fd97-483f-a605-a1e7acaea749".parse().unwrap());
+        let mut mount = SceneEntity::new(
+            "11111111-1111-4111-8111-000000000020".parse().unwrap(),
+            "Mount",
+        );
+        mount.prefab = Some(PrefabInstance::new(prefab_asset));
+        base_scene.entities.push(mount);
+
+        let mut local_after = base_scene.clone();
+        local_after.assets.insert("shared".into(), rec_a.clone());
+        {
+            let inst = local_after.entities[0].prefab.as_mut().unwrap();
+            inst.overrides.insert(
+                "game.Icon.tex".into(),
+                RawRon::from_ron("Some(\"@shared\")").unwrap(),
+            );
+            inst.override_baselines.insert(
+                "game.Icon.tex".into(),
+                OverrideBaseline {
+                    value: Some(RawRon::from_ron("Some(\"@shared\")").unwrap()),
+                    removed: false,
+                    schema_version: ComponentSchemaVersion::ONE,
+                },
+            );
+        }
+        let patch = ScenePatch::between(&base_scene, &local_after);
+
+        let mut external_scene = base_scene.clone();
+        external_scene.assets.insert("shared".into(), rec_b.clone());
+        let rebased = patch
+            .rebased_redo(&external_scene, &registry)
+            .expect("instance rebase with colliding alias should succeed");
+        let mut merged = external_scene.clone();
+        rebased.apply(&mut merged, true);
+        let new_alias_a = merged
+            .assets
+            .iter()
+            .find(|(_, rec)| rec.id == tex_a)
+            .map(|(name, _)| name.clone())
+            .expect("rebound alias for tex_a");
+        assert_ne!(new_alias_a, "shared");
+        let merged_inst = merged.entities[0].prefab.as_ref().unwrap();
+        assert_eq!(
+            merged_inst.override_baselines["game.Icon.tex"]
+                .value
+                .as_ref()
+                .unwrap()
+                .as_ron(),
+            format!("\"@{new_alias_a}\"")
+        );
+
+        // 2. Variant rebase: same alias collision on a PrefabVariant document!
+        let mut var_base =
+            SceneDocument::new("97270f99-fd97-483f-a605-a1e7acaea750".parse().unwrap());
+        var_base.variant = Some(PrefabVariant::new(prefab_asset));
+        let mut var_after = var_base.clone();
+        var_after.assets.insert("shared".into(), rec_a.clone());
+        {
+            let v = var_after.variant.as_mut().unwrap();
+            v.overrides.insert(
+                "game.Icon.tex".into(),
+                RawRon::from_ron("Some(\"@shared\")").unwrap(),
+            );
+            v.override_baselines.insert(
+                "game.Icon.tex".into(),
+                OverrideBaseline {
+                    value: Some(RawRon::from_ron("Some(\"@shared\")").unwrap()),
+                    removed: false,
+                    schema_version: ComponentSchemaVersion::ONE,
+                },
+            );
+        }
+        let var_patch = ScenePatch::between(&var_base, &var_after);
+        let mut var_external = var_base.clone();
+        var_external.assets.insert("shared".into(), rec_b);
+        let var_rebased = var_patch
+            .rebased_redo(&var_external, &registry)
+            .expect("variant rebase with colliding alias should succeed");
+        let mut var_merged = var_external.clone();
+        var_rebased.apply(&mut var_merged, true);
+        let new_var_alias_a = var_merged
+            .assets
+            .iter()
+            .find(|(_, rec)| rec.id == tex_a)
+            .map(|(name, _)| name.clone())
+            .expect("rebound variant alias for tex_a");
+        assert_ne!(new_var_alias_a, "shared");
+        let merged_var = var_merged.variant.as_ref().unwrap();
+        assert_eq!(
+            merged_var.override_baselines["game.Icon.tex"]
+                .value
+                .as_ref()
+                .unwrap()
+                .as_ron(),
+            format!("\"@{new_var_alias_a}\"")
+        );
     }
 }

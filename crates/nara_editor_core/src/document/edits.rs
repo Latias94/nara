@@ -252,10 +252,18 @@ fn apply_command(
                 let view = projection.before_edit(entity);
                 let inherited = prefabs::projection(scene, prefabs, registry, view, entity)?;
                 let row = if let Some(expanded) = &inherited {
-                    let origin = &expanded.provenance[&entity];
-                    expanded
-                        .resolve_target(origin.instance, &origin.child_path)
-                        .ok_or(EditorError::MissingEntity(entity))?
+                    if scene.variant.is_some() {
+                        prefabs::row(&expanded.document, entity)
+                            .ok_or(EditorError::MissingEntity(entity))?
+                    } else {
+                        let origin = expanded
+                            .provenance
+                            .get(&entity)
+                            .ok_or(EditorError::MissingEntity(entity))?;
+                        expanded
+                            .resolve_target(origin.instance, &origin.child_path)
+                            .ok_or(EditorError::MissingEntity(entity))?
+                    }
                 } else {
                     row_mut(scene, entity)?
                 };
@@ -281,7 +289,6 @@ fn apply_command(
                 if changed {
                     if let (Some(expanded), crate::InspectorPatch::KeyedList(keyed_patch)) =
                         (inherited.as_deref(), &patch)
-                        && scene.variant.is_none()
                     {
                         prefabs::store_keyed_list_patch(
                             scene,

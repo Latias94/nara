@@ -136,6 +136,7 @@ struct CaptureComparison<'a> {
     snapshot_values: CompactScene<'a>,
     current_values: CompactScene<'a>,
     unresolved_prefabs: bool,
+    is_variant: bool,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]

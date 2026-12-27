@@ -22,7 +22,7 @@ use nara_manifest::EditorPlayMode;
 use nara_reflect::{ComponentSchema, ComponentSchemaCatalog};
 use nara_scene::authoring::{
     SceneComponent, SceneDocument, SceneDocumentError,
-    prefab::{PrefabError, expand_prefabs_for_editor, resolve_prefab_variant_chain},
+    prefab::{PrefabError, expand_prefab_variant_for_editor, expand_prefabs_for_editor},
 };
 use tempfile::TempDir;
 use thiserror::Error;
@@ -113,15 +113,13 @@ pub fn flatten_snapshot(
             .map_err(|error| error.to_string())?;
         Ok::<_, String>(doc)
     };
-    let expansion_input = if source.variant.is_some() {
+    let expanded = if source.variant.is_some() {
         let synthetic_id =
             AssetId::try_from_uuid(source.id.as_uuid()).map_err(|_| PlayError::PrefabProvenance)?;
-        resolve_prefab_variant_chain(synthetic_id, &source, catalog, load)
-            .map_err(|err| PlayError::Prefab(PrefabError::Variant(Box::new(err))))?
+        expand_prefab_variant_for_editor(synthetic_id, &source, catalog, load)?
     } else {
-        source.clone()
+        expand_prefabs_for_editor(&source, catalog, load)?
     };
-    let expanded = expand_prefabs_for_editor(&expansion_input, catalog, load)?;
     if !expanded.deferred_overrides.is_empty()
         || expanded.document.entities.iter().any(|row| {
             expanded.provenance.contains_key(&row.id)
@@ -245,7 +243,9 @@ impl PlayModeSession {
                 });
         let prepared = if mode == EditorPlayMode::Snapshot {
             let catalog = ComponentSchemaCatalog::from_components(schemas.to_vec())?;
-            let snapshot = if scene.entities.iter().any(|row| row.prefab.is_some()) {
+            let snapshot = if scene.variant.is_some()
+                || scene.entities.iter().any(|row| row.prefab.is_some())
+            {
                 let prefabs = crate::EditorProject::open(project)?.load_prefabs(scene, schemas)?;
                 flatten_snapshot(scene, &prefabs, &catalog)?.ok_or(PlayError::PrefabProvenance)?
             } else {

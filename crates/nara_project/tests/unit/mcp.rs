@@ -1317,3 +1317,45 @@ fn mcp_inspect_prefab_provenance_routes_through_editor_ipc_and_keeps_tools_list_
     stop.store(true, Ordering::Release);
     worker.join().unwrap();
 }
+
+#[test]
+fn mcp_inspect_prefab_provenance_requires_trusted_editor_ipc_even_without_document_id() {
+    let dir = tempfile::tempdir().unwrap();
+    let root = dir.path();
+
+    // Untrusted session must deny `kind: "prefab_provenance"` even when `query.document_id` is omitted.
+    let untrusted_opts = McpOptions {
+        trusted: false,
+        editor_ipc: false,
+    };
+    let mut untrusted = Session::new(root, &untrusted_opts, Some(root));
+    untrusted.lifecycle = Lifecycle::Ready;
+    let (_, denied_untrusted) = call(
+        &mut untrusted,
+        "nara_inspect",
+        json!({ "kind": "prefab_provenance", "query": {} }),
+    );
+    assert_eq!(denied_untrusted["ok"], false, "{denied_untrusted}");
+    assert_eq!(
+        denied_untrusted["diagnostics"][0]["code"],
+        "nara.mcp.trust_required"
+    );
+
+    // Trusted session WITHOUT `--editor-ipc` must also deny `kind: "prefab_provenance"` without `document_id`.
+    let no_ipc_opts = McpOptions {
+        trusted: true,
+        editor_ipc: false,
+    };
+    let mut no_ipc = Session::new(root, &no_ipc_opts, Some(root));
+    no_ipc.lifecycle = Lifecycle::Ready;
+    let (_, denied_no_ipc) = call(
+        &mut no_ipc,
+        "nara_inspect",
+        json!({ "kind": "prefab_provenance" }),
+    );
+    assert_eq!(denied_no_ipc["ok"], false, "{denied_no_ipc}");
+    assert_eq!(
+        denied_no_ipc["diagnostics"][0]["code"],
+        "nara.mcp.editor_ipc_disabled"
+    );
+}

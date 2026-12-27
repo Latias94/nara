@@ -21,14 +21,23 @@ pub enum InspectorPatch {
     ReplaceArray(ComponentValue),
 }
 
+fn unwrap_optional_shape(mut shape: &ComponentValueShape) -> &ComponentValueShape {
+    while let ComponentValueShape::Optional { value } = shape {
+        shape = value;
+    }
+    shape
+}
+
 impl InspectorPatch {
     fn supported(shape: &ComponentValueShape) -> bool {
         value_draft::array_text(shape)
             || matches!(
                 shape,
-                ComponentValueShape::Bitmask { .. }
-                    | ComponentValueShape::Set { .. }
-                    | ComponentValueShape::KeyedList { .. }
+                ComponentValueShape::Bitmask { .. } | ComponentValueShape::Set { .. }
+            )
+            || matches!(
+                unwrap_optional_shape(shape),
+                ComponentValueShape::KeyedList { .. }
             )
     }
 
@@ -38,7 +47,10 @@ impl InspectorPatch {
                 (self, shape),
                 (Self::Bitmask(_), ComponentValueShape::Bitmask { .. })
                     | (Self::Set(_), ComponentValueShape::Set { .. })
-                    | (Self::KeyedList(_), ComponentValueShape::KeyedList { .. })
+            )
+            || matches!(
+                (self, unwrap_optional_shape(shape)),
+                (Self::KeyedList(_), ComponentValueShape::KeyedList { .. })
             )
     }
 
@@ -61,11 +73,22 @@ impl InspectorPatch {
             (Self::Set(patch), ComponentValueShape::Set { .. }, _) => {
                 patch.apply(current, field.shape())
             }
-            (Self::KeyedList(patch), ComponentValueShape::KeyedList { .. }, _) => patch
-                .validate_and_apply(current, field.shape())
-                .map_err(|error| {
-                    ComponentCodecError::invalid_field(field.path().to_string(), error.to_string())
-                }),
+            (Self::KeyedList(patch), shape, _)
+                if matches!(
+                    unwrap_optional_shape(shape),
+                    ComponentValueShape::KeyedList { .. }
+                ) =>
+            {
+                let unwrapped = unwrap_optional_shape(shape);
+                patch
+                    .validate_and_apply(current, unwrapped)
+                    .map_err(|error| {
+                        ComponentCodecError::invalid_field(
+                            field.path().to_string(),
+                            error.to_string(),
+                        )
+                    })
+            }
             _ => Err(ComponentCodecError::invalid_field(
                 field.path().to_string(),
                 "a value matching the patch shape",
@@ -496,7 +519,10 @@ impl InspectorModel {
             })
             .filter(|field| field.patchable())
             .ok_or_else(|| EditorError::ReadOnlyField(list_path.clone()))?;
-        if !matches!(field.schema.shape(), ComponentValueShape::KeyedList { .. }) {
+        if !matches!(
+            unwrap_optional_shape(field.schema.shape()),
+            ComponentValueShape::KeyedList { .. }
+        ) {
             return Err(ComponentCodecError::invalid_field(
                 list_path.to_string(),
                 "a KeyedList field",
@@ -572,6 +598,18 @@ impl InspectorModel {
             })
             .collect();
         let mut mounts = BTreeMap::new();
+        let variant_root = expansion.and_then(|(authored, expanded)| {
+            authored.variant.as_ref()?;
+            expanded
+                .document
+                .entities
+                .iter()
+                .find(|r| r.parent.is_none())
+                .map(|r| r.id)
+        });
+        let variant_overrides = expansion.and_then(|(authored, expanded)| {
+            MountOverrides::from_variant(authored, expanded, registry)
+        });
         if let Some((authored, expanded)) = expansion {
             for row in &rows {
                 if let Some(origin) = expanded.provenance.get(&row.id) {
@@ -583,20 +621,70 @@ impl InspectorModel {
         }
         let selected: Vec<_> = rows
             .into_iter()
-            .map(|row| InspectorTarget {
-                row,
-                authored: match expansion {
-                    Some((authored, _)) => authored_row(authored, row.id),
+            .map(|row| {
+                let added_child = expansion.and_then(|(authored, _)| {
+                    authored
+                        .variant
+                        .as_ref()?
+                        .added_children
+                        .iter()
+                        .find(|r| r.id == row.id)
+                });
+                let authored = match expansion {
+                    Some((authored, _)) => authored_row(authored, row.id).or(added_child),
                     None => Some(row),
-                },
-                prefab: expansion.and_then(|(_, expanded)| {
+                };
+                let prefab = expansion.and_then(|(authored_doc, expanded)| {
+                    if let Some(variant) = &authored_doc.variant {
+                        // A non-mounted entity directly added by this variant is locally authored.
+                        if let Some(added) = added_child
+                            && added.prefab.is_none()
+                        {
+                            return None;
+                        }
+                        // A mounted added child or its descendant uses that child mount's overrides.
+                        if let Some(origin) = expanded.provenance.get(&row.id)
+                            && let Some(Some(mount)) = mounts.get(&origin.instance)
+                        {
+                            return Some(TargetPrefab {
+                                asset: mount.asset,
+                                overrides: mount.paths.get(origin.child_path.as_slice()),
+                            });
+                        }
+                        // Inherited variant root, inherited base child, or inherited nested mount
+                        // descendant uses the variant's own sparse overrides & keyed_list_patches.
+                        let vo = variant_overrides.as_ref()?;
+                        let root = variant_root?;
+                        let rel_path = if row.id == root {
+                            Vec::new()
+                        } else if let Some(origin) = expanded.provenance.get(&row.id) {
+                            if origin.instance == root {
+                                origin.child_path.clone()
+                            } else {
+                                let mut cp = vec![origin.instance];
+                                cp.extend(origin.child_path.iter().copied());
+                                cp
+                            }
+                        } else {
+                            vec![row.id]
+                        };
+                        return Some(TargetPrefab {
+                            asset: variant.base_prefab,
+                            overrides: vo.paths.get(rel_path.as_slice()),
+                        });
+                    }
                     let origin = expanded.provenance.get(&row.id)?;
                     let mount = mounts.get(&origin.instance)?.as_ref()?;
                     Some(TargetPrefab {
                         asset: mount.asset,
                         overrides: mount.paths.get(origin.child_path.as_slice()),
                     })
-                }),
+                });
+                InspectorTarget {
+                    row,
+                    authored,
+                    prefab,
+                }
             })
             .collect();
         let mut model = Self {
@@ -705,9 +793,23 @@ impl MountOverrides {
         expanded: &ExpandedScene,
         registry: &EditorRegistry,
     ) -> Option<Self> {
-        let instance = authored_row(authored, mount)?.prefab.as_ref()?;
+        let instance = authored_row(authored, mount)
+            .or_else(|| {
+                authored
+                    .variant
+                    .as_ref()?
+                    .added_children
+                    .iter()
+                    .find(|row| row.id == mount)
+            })?
+            .prefab
+            .as_ref()?;
         let mut paths = BTreeMap::<_, ComponentOverrides>::new();
-        for address in instance.overrides.keys() {
+        for address in instance
+            .overrides
+            .keys()
+            .chain(instance.keyed_list_patches.keys())
+        {
             if let Ok(path) = expanded.parse_override(mount, address, registry.catalog()) {
                 paths
                     .entry(path.child_path().to_vec())
@@ -719,6 +821,36 @@ impl MountOverrides {
         }
         Some(Self {
             asset: instance.asset,
+            paths,
+        })
+    }
+
+    fn from_variant(
+        authored: &SceneDocument,
+        _expanded: &ExpandedScene,
+        registry: &EditorRegistry,
+    ) -> Option<Self> {
+        let variant = authored.variant.as_ref()?;
+        let mut paths = BTreeMap::<_, ComponentOverrides>::new();
+        for address in variant
+            .overrides
+            .keys()
+            .chain(variant.keyed_list_patches.keys())
+        {
+            if let Ok(path) = nara_scene::authoring::prefab::PrefabOverridePath::parse(
+                address,
+                registry.catalog(),
+            ) {
+                paths
+                    .entry(path.child_path().to_vec())
+                    .or_default()
+                    .entry(path.component().clone())
+                    .or_default()
+                    .push(path.field().clone());
+            }
+        }
+        Some(Self {
+            asset: variant.base_prefab,
             paths,
         })
     }

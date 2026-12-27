@@ -382,6 +382,7 @@ pub(crate) fn read_editor_source(
 /// Synchronous scene editing with bounded Undo and Redo history for completed edits.
 pub struct EditorSession {
     document: EditorDocument,
+    asset_id: Option<AssetId>,
     prefabs: BTreeMap<AssetId, SceneDocument>,
     projection: SceneProjection,
     registry: EditorRegistry,
@@ -464,6 +465,7 @@ impl EditorSession {
         };
         Self {
             document,
+            asset_id: None,
             prefabs: BTreeMap::new(),
             projection,
             registry,
@@ -539,7 +541,7 @@ impl EditorSession {
         }
         let mut history = self.history.clone();
         history.rebind(&rebind, &scene.assets)?;
-        let expanded = prefabs::expand(&scene, &prefabs, &registry)?;
+        let expanded = prefabs::expand_with_asset(&scene, self.asset_id, &prefabs, &registry)?;
         self.projection = SceneProjection::admitted(expanded);
         self.document.scene = scene;
         self.prefabs = prefabs;
@@ -555,8 +557,9 @@ impl EditorSession {
         prefabs: BTreeMap<AssetId, SceneDocument>,
     ) -> Result<(), EditorError> {
         self.require_idle_for_edit()?;
-        self.projection = SceneProjection::admitted(prefabs::expand(
+        self.projection = SceneProjection::admitted(prefabs::expand_with_asset(
             &self.document.scene,
+            self.asset_id,
             &prefabs,
             &self.registry,
         )?);
@@ -576,6 +579,7 @@ impl EditorSession {
     fn stage_edit(&self) -> Self {
         Self {
             document: self.document.clone(),
+            asset_id: self.asset_id,
             prefabs: self.prefabs.clone(),
             projection: self.projection.clone(),
             registry: self.registry.clone(),
@@ -937,8 +941,12 @@ impl EditorSession {
         if !matches!(self.projection, SceneProjection::AwaitingPrefabs)
             || !entry.patch().local_rows_only()
         {
-            let next =
-                SceneProjection::admitted(prefabs::expand(&scene, &self.prefabs, &self.registry)?);
+            let next = SceneProjection::admitted(prefabs::expand_with_asset(
+                &scene,
+                self.asset_id,
+                &self.prefabs,
+                &self.registry,
+            )?);
             self.publish_changes(SceneChangeSet::between(
                 self.preview_scene(),
                 next.scene(&scene),

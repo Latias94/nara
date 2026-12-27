@@ -178,10 +178,17 @@ impl Replay<'_> {
             library.insert(asset, self.scenes[source].as_ref().clone());
         }
         let scene = &self.scenes[&id];
+        let self_asset = self
+            .sources
+            .iter()
+            .find(|&(_, &doc_id)| doc_id == id)
+            .map(|(&asset, _)| asset)
+            .or(self.sessions[&id].asset_id);
         let result = (|| {
             scene.validate()?;
-            Ok(SceneProjection::admitted(prefabs::expand(
+            Ok(SceneProjection::admitted(prefabs::expand_with_asset(
                 scene,
+                self_asset,
                 &library,
                 &self.sessions[&id].registry,
             )?))

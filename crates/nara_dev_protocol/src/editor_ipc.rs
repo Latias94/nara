@@ -146,6 +146,14 @@ pub struct EntityPrefabProvenanceWire {
     pub field_provenance: BTreeMap<String, ComponentProvenanceWire>,
 }
 
+impl EntityPrefabProvenanceWire {
+    /// Exact serialized JSON byte length of this single entity entry for O(N) pagination.
+    #[must_use]
+    pub fn encoded_json_bytes(&self) -> usize {
+        serde_json::to_vec(self).map_or(usize::MAX, |bytes| bytes.len())
+    }
+}
+
 /// Focused provenance query routed over Editor Control IPC (and headless MCP inspection).
 #[derive(Clone, Debug, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
 pub struct QueryPrefabProvenanceWire {
@@ -197,6 +205,12 @@ impl PrefabProvenanceReplyWire {
     #[must_use]
     pub fn encoded_json_bytes(&self) -> usize {
         serde_json::to_vec(self).map_or(usize::MAX, |bytes| bytes.len())
+    }
+
+    /// Exact serialized JSON byte length of one chain entry for O(N) incremental budget tracking.
+    #[must_use]
+    pub fn encoded_chain_json_bytes(chain: &[PrefabGraphEdgeWire]) -> usize {
+        serde_json::to_vec(chain).map_or(usize::MAX, |bytes| bytes.len())
     }
 }
 

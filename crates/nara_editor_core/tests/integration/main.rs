@@ -1,4 +1,6 @@
 mod animation_graph_preview;
+#[cfg(any(target_os = "linux", target_os = "macos", windows))]
+mod audit_w109_af1;
 mod compact_asset_reference;
 #[cfg(any(target_os = "linux", target_os = "macos", windows))]
 mod editor_control;

@@ -324,7 +324,54 @@ impl AuthoringSpatialSnapshot {
                     .iter()
                     .map(|(address, value)| (address, value.as_ron()))
                     .collect();
-                (added, &prefab.removed_components, overrides)
+                let override_baselines: Vec<_> = prefab
+                    .override_baselines
+                    .iter()
+                    .map(|(address, baseline)| {
+                        (
+                            address,
+                            baseline.value.as_ref().map(|raw| raw.as_ron()),
+                            baseline.removed,
+                            baseline.schema_version.get(),
+                        )
+                    })
+                    .collect();
+                let keyed_list_patches: Vec<_> = prefab
+                    .keyed_list_patches
+                    .iter()
+                    .map(|(address, patch)| {
+                        let inserts: Vec<_> = patch
+                            .insert
+                            .iter()
+                            .map(|ins| (&ins.anchor, ins.value.as_ron()))
+                            .collect();
+                        let field_patches: Vec<_> = patch
+                            .patch
+                            .iter()
+                            .map(|(key, fields)| {
+                                let entries: Vec<_> = fields
+                                    .iter()
+                                    .map(|(path, raw)| (path, raw.as_ron()))
+                                    .collect();
+                                (key, entries)
+                            })
+                            .collect();
+                        (
+                            address,
+                            &patch.remove,
+                            inserts,
+                            &patch.reorder,
+                            field_patches,
+                        )
+                    })
+                    .collect();
+                (
+                    added,
+                    &prefab.removed_components,
+                    overrides,
+                    override_baselines,
+                    keyed_list_patches,
+                )
             });
             let component_types = row
                 .components

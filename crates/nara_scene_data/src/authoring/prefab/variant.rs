@@ -4,9 +4,11 @@ use std::{
     rc::Rc,
 };
 
-use nara_core::{AssetId, EntityUuid};
+use nara_core::{AssetId, DocumentId, EntityUuid};
 use nara_reflect::{
-    CatalogFingerprint, ComponentSchemaCatalog, ComponentTypeId, validate_component_value,
+    CatalogFingerprint, ComponentFieldPath, ComponentFieldPathSegment, ComponentPropertyKey,
+    ComponentSchemaCatalog, ComponentTypeId, ComponentValue, ComponentValueShape, KeyedListPatch,
+    validate_component_value,
 };
 use thiserror::Error;
 
@@ -18,7 +20,9 @@ use super::{
     ExpandOptions, FieldLayerContribution, MAX_EXPANDED_ENTITIES, PrefabEdgeKind, PrefabError,
     PrefabGraphEdge, PrefabOverrideError, PrefabOverridePath,
     address::{
-        decode_keyed_list_patch, find_schema, format_child_address, paths_overlap, split_target,
+        compose_keyed_list_patches, decode_keyed_list_patch, decode_override_value,
+        encode_keyed_list_patch, encode_override_value, find_schema, format_child_address,
+        paths_overlap, resolve_set_path, split_target,
     },
     expansion::{Mode, PrefabGraphStack},
 };
@@ -116,6 +120,8 @@ pub(super) struct ResolvedPrefabVariant {
     pub(super) variant_edges: Vec<PrefabGraphEdge>,
     /// Which asset in the variant chain declared each entity row in `document`.
     pub(super) declaring_assets: BTreeMap<EntityUuid, AssetId>,
+    /// Document ID for each asset in the variant inheritance chain (including the concrete base).
+    pub(super) declaring_documents: BTreeMap<AssetId, DocumentId>,
     /// All assets read while resolving this variant chain (including self and all base variants).
     pub(super) variant_dependencies: BTreeSet<AssetId>,
     /// Forwarded mount overrides/patches keyed by mount entity UUID, in base -> derived order.
@@ -347,10 +353,12 @@ fn resolve_with_stack<E: Display>(
 
     let mut variant_edges = Vec::new();
     let mut variant_dependencies = BTreeSet::from([prefab]);
+    let mut declaring_documents = BTreeMap::new();
     let mut layers: Vec<(AssetId, Rc<SceneDocument>)> = Vec::new();
     let mut current_asset = prefab;
 
     while let Some(variant) = &doc.variant {
+        declaring_documents.insert(current_asset, doc.id);
         let base_asset = variant.base_prefab;
         stack.check_edge(current_asset, base_asset, PrefabEdgeKind::Variant)?;
         if layers.len() == MAX_PREFAB_VARIANT_DEPTH {
@@ -417,6 +425,7 @@ fn resolve_with_stack<E: Display>(
         }
     };
 
+    declaring_documents.insert(current_asset, doc.id);
     let mut declaring_assets = BTreeMap::new();
     let mut variant_field_layers: BTreeMap<
         EntityUuid,
@@ -441,6 +450,7 @@ fn resolve_with_stack<E: Display>(
             root,
             variant_edges,
             declaring_assets,
+            declaring_documents,
             variant_dependencies,
             mount_layers: BTreeMap::new(),
             variant_override_counts: BTreeMap::new(),
@@ -480,7 +490,6 @@ fn resolve_with_stack<E: Display>(
                 &mut result,
                 root,
                 layer_asset,
-                &layer_doc.assets,
                 schemas,
                 mode,
                 options,
@@ -499,6 +508,7 @@ fn resolve_with_stack<E: Display>(
         root,
         variant_edges,
         declaring_assets,
+        declaring_documents,
         variant_dependencies,
         mount_layers,
         variant_override_counts,
@@ -631,7 +641,6 @@ fn resolve_standalone<E: Display>(
             &mut result,
             root,
             layer_asset,
-            &layer.assets,
             schemas,
             Mode::Strict,
             ExpandOptions::default(),
@@ -664,7 +673,6 @@ impl PrefabVariant {
         doc: &mut SceneDocument,
         root: EntityUuid,
         layer_asset: AssetId,
-        layer_assets: &BTreeMap<String, SceneAssetRecord>,
         schemas: &ComponentSchemaCatalog,
         mode: Mode,
         options: ExpandOptions,
@@ -720,7 +728,6 @@ impl PrefabVariant {
             doc,
             root,
             layer_asset,
-            layer_assets,
             schemas,
             mode,
             options,
@@ -826,7 +833,6 @@ impl PrefabVariant {
         doc: &mut SceneDocument,
         root: EntityUuid,
         layer_asset: AssetId,
-        layer_assets: &BTreeMap<String, SceneAssetRecord>,
         schemas: &ComponentSchemaCatalog,
         mode: Mode,
         options: ExpandOptions,
@@ -977,36 +983,55 @@ impl PrefabVariant {
                 }));
             }
 
-            // Reject overlapping overrides within the same variant layer.
-            let mut previous: Option<(&PrefabOverridePath, &str)> = None;
-            for (path, address, _) in &fields {
-                let invalid = |error| PrefabVariantError::field(address, error);
-                if let Some((prev, key)) = previous
-                    && paths_overlap(prev.field(), path.field())
-                {
-                    return Err(invalid(PrefabOverrideError::OverlappingField(
-                        key.to_owned(),
-                    )));
+            // Reject overlapping overrides within the same variant layer, resolving `Key(...)`
+            // segments against the target component value so `Index(i)` vs `Key(k)` aliasing on
+            // the same KeyedList element is caught deterministically.
+            let mut resolved_fields: Vec<(ComponentFieldPath, &str)> = fields
+                .iter()
+                .map(|(path, address, _)| {
+                    let resolved = resolve_set_path(value, path.field(), schema)
+                        .unwrap_or_else(|_| path.field().clone());
+                    (resolved, *address)
+                })
+                .collect();
+            resolved_fields.sort_unstable_by(|a, b| a.0.cmp(&b.0).then(a.1.cmp(b.1)));
+            for pair in resolved_fields.windows(2) {
+                let [(prev_path, prev_addr), (curr_path, curr_addr)] = pair else {
+                    continue;
+                };
+                if paths_overlap(prev_path, curr_path) {
+                    return Err(PrefabVariantError::field(
+                        curr_addr,
+                        PrefabOverrideError::OverlappingField((*prev_addr).to_owned()),
+                    ));
                 }
-                previous = Some((path, address));
             }
             // Reject overlapping keyed_list_patches within the same variant layer.
-            let mut prev_patch: Option<(&PrefabOverridePath, &str)> = None;
-            for (path, address, _) in &patches {
-                let invalid = |error| PrefabVariantError::field(address, error);
-                if let Some((prev, key)) = prev_patch
-                    && paths_overlap(prev.field(), path.field())
-                {
-                    return Err(invalid(PrefabOverrideError::OverlappingField(
-                        key.to_owned(),
-                    )));
+            let mut resolved_patches: Vec<(ComponentFieldPath, &str)> = patches
+                .iter()
+                .map(|(path, address, _)| {
+                    let resolved = value
+                        .resolve_path_with_schema(path.field(), schema)
+                        .unwrap_or_else(|_| path.field().clone());
+                    (resolved, *address)
+                })
+                .collect();
+            resolved_patches.sort_unstable_by(|a, b| a.0.cmp(&b.0).then(a.1.cmp(b.1)));
+            for pair in resolved_patches.windows(2) {
+                let [(prev_path, prev_addr), (curr_path, curr_addr)] = pair else {
+                    continue;
+                };
+                if paths_overlap(prev_path, curr_path) {
+                    return Err(PrefabVariantError::field(
+                        curr_addr,
+                        PrefabOverrideError::OverlappingField((*prev_addr).to_owned()),
+                    ));
                 }
-                prev_patch = Some((path, address));
             }
             // Reject overlapping whole-list/field overrides + keyed_list_patches on same path!
-            for (patch_path, patch_addr, _) in &patches {
-                for (ov_path, ov_addr, _) in &fields {
-                    if paths_overlap(patch_path.field(), ov_path.field()) {
+            for (patch_path, patch_addr) in &resolved_patches {
+                for (ov_path, ov_addr) in &resolved_fields {
+                    if paths_overlap(patch_path, ov_path) {
                         return Err(PrefabVariantError::field(
                             patch_addr,
                             PrefabOverrideError::OverlappingKeyedListPatch {
@@ -1034,7 +1059,7 @@ impl PrefabVariant {
                         .or_default()
                         .entry(component.clone())
                         .or_default()
-                        .entry(field_key.clone())
+                        .entry(field_key)
                         .or_default()
                         .push(FieldLayerContribution {
                             asset: Some(layer_asset),
@@ -1066,13 +1091,14 @@ impl PrefabVariant {
                     .map_err(|e| invalid(e.into()))?;
                 *variant_override_counts.entry(entity_id).or_insert(0) += 1;
                 if options.include_field_provenance {
-                    let field_key = path.field().to_string();
-                    variant_field_layers
+                    let comp_prov = variant_field_layers
                         .entry(entity_id)
                         .or_default()
                         .entry(component.clone())
-                        .or_default()
-                        .entry(field_key.clone())
+                        .or_default();
+                    let list_key = path.field().to_string();
+                    comp_prov
+                        .entry(list_key)
                         .or_default()
                         .push(FieldLayerContribution {
                             asset: Some(layer_asset),
@@ -1080,6 +1106,23 @@ impl PrefabVariant {
                             address: (*address).to_owned(),
                             overridden: true,
                         });
+                    for (item_key, rel_fields) in &decoded.patch {
+                        for rel_path in rel_fields.keys() {
+                            let mut segments = path.field().segments().to_vec();
+                            segments.push(ComponentFieldPathSegment::key(item_key.clone()));
+                            segments.extend(rel_path.segments().iter().cloned());
+                            let field_key = ComponentFieldPath::new(segments).to_string();
+                            comp_prov
+                                .entry(field_key)
+                                .or_default()
+                                .push(FieldLayerContribution {
+                                    asset: Some(layer_asset),
+                                    kind: PrefabEdgeKind::Variant,
+                                    address: (*address).to_owned(),
+                                    overridden: true,
+                                });
+                        }
+                    }
                 }
             }
 
@@ -1112,16 +1155,13 @@ impl PrefabVariant {
             }
             if materialize_forwarded_into_doc {
                 if let Some(mount) = doc.entities[mount_index].prefab.as_mut() {
-                    for (sub_addr, raw) in &overrides {
-                        mount.keyed_list_patches.remove(sub_addr);
-                        mount.overrides.insert(sub_addr.clone(), raw.clone());
-                    }
-                    for (sub_addr, patch) in &keyed_list_patches {
-                        mount.overrides.remove(sub_addr);
-                        mount
-                            .keyed_list_patches
-                            .insert(sub_addr.clone(), patch.clone());
-                    }
+                    materialize_forwarded_edits(
+                        mount,
+                        &overrides,
+                        &keyed_list_patches,
+                        schemas,
+                        &doc.assets,
+                    )?;
                 }
             } else {
                 mount_layers
@@ -1129,7 +1169,7 @@ impl PrefabVariant {
                     .or_default()
                     .push(VariantMountLayer {
                         asset: layer_asset,
-                        assets: layer_assets.clone(),
+                        assets: doc.assets.clone(),
                         overrides,
                         keyed_list_patches,
                     });
@@ -1137,4 +1177,355 @@ impl PrefabVariant {
         }
         Ok(())
     }
+}
+
+fn same_target_and_overlap(left: &PrefabOverridePath, right: &PrefabOverridePath) -> bool {
+    left.child_path() == right.child_path()
+        && left.component() == right.component()
+        && paths_overlap(left.field(), right.field())
+}
+
+fn build_single_key_patch(
+    list_shape: &ComponentValueShape,
+    item_key: ComponentPropertyKey,
+    field_tail: &[ComponentFieldPathSegment],
+    value: ComponentValue,
+) -> Option<KeyedListPatch> {
+    let mut unwrapped = list_shape;
+    while let ComponentValueShape::Optional { value } = unwrapped {
+        unwrapped = value;
+    }
+    let ComponentValueShape::KeyedList { item, key } = unwrapped else {
+        return None;
+    };
+    let ComponentValueShape::Record { members } = item.as_ref() else {
+        return None;
+    };
+    let key_member = members.iter().find(|m| m.id.as_ref() == Some(key))?;
+    let mut patch = KeyedListPatch::default();
+    let fields = patch.patch.entry(item_key).or_default();
+    if field_tail.is_empty() {
+        for member in members {
+            if member.name == key_member.name {
+                continue;
+            }
+            let fp = ComponentFieldPath::from_fields([member.name.as_str()]);
+            if let Some(v) = value.get(&member.name) {
+                fields.insert(fp, v.clone());
+            } else if matches!(member.shape, ComponentValueShape::Optional { .. }) {
+                fields.insert(fp, ComponentValue::Null);
+            }
+        }
+    } else {
+        fields.insert(ComponentFieldPath::new(field_tail.iter().cloned()), value);
+    }
+    Some(patch)
+}
+
+fn materialize_forwarded_edits(
+    mount: &mut super::super::PrefabInstance,
+    overrides: &BTreeMap<String, RawRon>,
+    keyed_list_patches: &BTreeMap<String, RawKeyedListPatch>,
+    schemas: &ComponentSchemaCatalog,
+    assets: &BTreeMap<String, SceneAssetRecord>,
+) -> Result<(), PrefabVariantError> {
+    // 1. Materialize scalar/field overrides cleanly, respecting prefix overlaps, ancestor folding,
+    //    and existing keyed_list_patches on the base mount.
+    for (sub_addr, raw) in overrides {
+        let invalid = |err| PrefabVariantError::field(sub_addr, err);
+        let sub_path = PrefabOverridePath::parse(sub_addr, schemas).ok();
+
+        // Check if an existing base-mount keyed_list_patch is a strict ancestor of `sub_addr`.
+        if let Some(ref sp) = sub_path {
+            let ancestor_patch = mount.keyed_list_patches.iter().find_map(|(p_addr, p_raw)| {
+                let pp = PrefabOverridePath::parse(p_addr, schemas).ok()?;
+                if pp.child_path() == sp.child_path() && pp.component() == sp.component() {
+                    let rest = sp.field().segments().strip_prefix(pp.field().segments())?;
+                    if let Some((ComponentFieldPathSegment::Key(item_key), field_tail)) =
+                        rest.split_first()
+                    {
+                        return Some((
+                            p_addr.clone(),
+                            pp,
+                            p_raw.clone(),
+                            item_key.clone(),
+                            field_tail.to_vec(),
+                        ));
+                    }
+                }
+                None
+            });
+            if let Some((p_addr, pp, p_raw, item_key, field_tail)) = ancestor_patch {
+                let (list_shape, base_patch) =
+                    decode_keyed_list_patch(&pp, &p_addr, &p_raw, schemas, assets)
+                        .map_err(invalid)?;
+                let child_val = decode_override_value(sp, raw, schemas, assets).map_err(invalid)?;
+                if let Some(delta) =
+                    build_single_key_patch(&list_shape, item_key, &field_tail, child_val)
+                {
+                    let composed =
+                        compose_keyed_list_patches(&base_patch, &delta, &list_shape, None)
+                            .map_err(|err| {
+                                invalid(PrefabOverrideError::KeyedListPatch(
+                                    p_addr.clone(),
+                                    Box::new(err),
+                                ))
+                            })?;
+                    let encoded = encode_keyed_list_patch(&pp, &p_addr, &composed, schemas, assets)
+                        .map_err(invalid)?;
+                    mount.keyed_list_patches.insert(p_addr, encoded);
+                    continue;
+                }
+            }
+
+            // Check if an existing base-mount override is a strict ancestor of `sub_addr`.
+            let ancestor_ov = mount.overrides.iter().find_map(|(ov_addr, ov_raw)| {
+                let op = PrefabOverridePath::parse(ov_addr, schemas).ok()?;
+                if op.child_path() == sp.child_path() && op.component() == sp.component() {
+                    let rest = sp.field().segments().strip_prefix(op.field().segments())?;
+                    if !rest.is_empty() {
+                        return Some((ov_addr.clone(), op, ov_raw.clone(), rest.to_vec()));
+                    }
+                }
+                None
+            });
+            if let Some((ov_addr, op, ov_raw, rest)) = ancestor_ov {
+                let mut parent_val =
+                    decode_override_value(&op, &ov_raw, schemas, assets).map_err(invalid)?;
+                let child_val = decode_override_value(sp, raw, schemas, assets).map_err(invalid)?;
+                let rest_path = ComponentFieldPath::new(rest);
+                if let Ok(Some(parent_shape)) = op.value_shape(schemas) {
+                    let resolved = parent_val
+                        .resolve_set_path_with_shape(&rest_path, &parent_shape)
+                        .map_err(|e| invalid(e.into()))?;
+                    parent_val
+                        .set_path(&resolved, child_val)
+                        .map_err(|e| invalid(e.into()))?;
+                } else {
+                    parent_val
+                        .set_path(&rest_path, child_val)
+                        .map_err(|e| invalid(e.into()))?;
+                }
+                let encoded =
+                    encode_override_value(&op, &parent_val, schemas, assets).map_err(invalid)?;
+                mount.overrides.insert(ov_addr, encoded);
+                continue;
+            }
+        }
+
+        // Remove any prefix-overlapping base overrides and keyed_list_patches before inserting.
+        let rm_patches: Vec<String> = mount
+            .keyed_list_patches
+            .keys()
+            .filter(|addr| {
+                *addr == sub_addr
+                    || sub_path.as_ref().is_some_and(|sp| {
+                        PrefabOverridePath::parse(addr, schemas)
+                            .ok()
+                            .is_some_and(|pp| same_target_and_overlap(sp, &pp))
+                    })
+            })
+            .cloned()
+            .collect();
+        for k in rm_patches {
+            mount.keyed_list_patches.remove(&k);
+            mount.override_baselines.remove(&k);
+        }
+        let rm_overrides: Vec<String> = mount
+            .overrides
+            .keys()
+            .filter(|addr| {
+                *addr == sub_addr
+                    || sub_path.as_ref().is_some_and(|sp| {
+                        PrefabOverridePath::parse(addr, schemas)
+                            .ok()
+                            .is_some_and(|op| same_target_and_overlap(sp, &op))
+                    })
+            })
+            .cloned()
+            .collect();
+        for k in rm_overrides {
+            mount.overrides.remove(&k);
+            mount.override_baselines.remove(&k);
+        }
+        mount.overrides.insert(sub_addr.clone(), raw.clone());
+    }
+
+    // 2. Materialize keyed_list_patches, composing with existing base mount patches and folding
+    //    overlapping base mount overrides cleanly instead of overwriting or leaving conflicts.
+    for (sub_addr, raw_patch) in keyed_list_patches {
+        let invalid = |err| PrefabVariantError::field(sub_addr, err);
+        let sub_path = PrefabOverridePath::parse(sub_addr, schemas).ok();
+
+        if let Some(ref sp) = sub_path {
+            let (list_shape, variant_patch) =
+                decode_keyed_list_patch(sp, sub_addr, raw_patch, schemas, assets)
+                    .map_err(invalid)?;
+
+            // Check if base mount already owns a whole-list or ancestor override covering `sp`.
+            let covering_ov = mount.overrides.iter().find_map(|(ov_addr, ov_raw)| {
+                let op = PrefabOverridePath::parse(ov_addr, schemas).ok()?;
+                if op.child_path() == sp.child_path() && op.component() == sp.component() {
+                    let rest = sp.field().segments().strip_prefix(op.field().segments())?;
+                    return Some((ov_addr.clone(), op, ov_raw.clone(), rest.to_vec()));
+                }
+                None
+            });
+            if let Some((ov_addr, op, ov_raw, rest)) = covering_ov {
+                let mut parent_val =
+                    decode_override_value(&op, &ov_raw, schemas, assets).map_err(invalid)?;
+                if rest.is_empty() {
+                    let patched = variant_patch
+                        .validate_and_apply(&parent_val, &list_shape)
+                        .map_err(|err| {
+                            invalid(PrefabOverrideError::KeyedListPatch(
+                                sub_addr.clone(),
+                                Box::new(err),
+                            ))
+                        })?;
+                    let encoded =
+                        encode_override_value(&op, &patched, schemas, assets).map_err(invalid)?;
+                    mount.overrides.insert(ov_addr, encoded);
+                } else {
+                    let rest_path = ComponentFieldPath::new(rest);
+                    let resolved = if let Ok(Some(parent_shape)) = op.value_shape(schemas) {
+                        parent_val
+                            .resolve_path_with_shape(&rest_path, &parent_shape)
+                            .map_err(|e| invalid(e.into()))?
+                    } else {
+                        rest_path
+                    };
+                    let current_list = parent_val
+                        .read_path(&resolved)
+                        .map_err(|e| invalid(e.into()))?;
+                    let patched = variant_patch
+                        .validate_and_apply(&current_list, &list_shape)
+                        .map_err(|err| {
+                            invalid(PrefabOverrideError::KeyedListPatch(
+                                sub_addr.clone(),
+                                Box::new(err),
+                            ))
+                        })?;
+                    parent_val
+                        .set_path(&resolved, patched)
+                        .map_err(|e| invalid(e.into()))?;
+                    let encoded = encode_override_value(&op, &parent_val, schemas, assets)
+                        .map_err(invalid)?;
+                    mount.overrides.insert(ov_addr, encoded);
+                }
+                continue;
+            }
+
+            // Absorb any strict child overrides under `sp` from `mount.overrides` into a seed patch.
+            let mut seed_patch = KeyedListPatch::default();
+            let child_ovs: Vec<(
+                String,
+                PrefabOverridePath,
+                RawRon,
+                Vec<ComponentFieldPathSegment>,
+            )> = mount
+                .overrides
+                .iter()
+                .filter_map(|(ov_addr, ov_raw)| {
+                    let op = PrefabOverridePath::parse(ov_addr, schemas).ok()?;
+                    if op.child_path() == sp.child_path() && op.component() == sp.component() {
+                        let rest = op
+                            .field()
+                            .segments()
+                            .strip_prefix(sp.field().segments())?
+                            .to_vec();
+                        if !rest.is_empty() {
+                            return Some((ov_addr.clone(), op, ov_raw.clone(), rest));
+                        }
+                    }
+                    None
+                })
+                .collect();
+            for (ov_addr, op, ov_raw, rest) in child_ovs {
+                mount.overrides.remove(&ov_addr);
+                mount.override_baselines.remove(&ov_addr);
+                if let Some((ComponentFieldPathSegment::Key(item_key), field_tail)) =
+                    rest.split_first()
+                    && let Ok(val) = decode_override_value(&op, &ov_raw, schemas, assets)
+                    && let Some(delta) =
+                        build_single_key_patch(&list_shape, item_key.clone(), field_tail, val)
+                {
+                    seed_patch = compose_keyed_list_patches(&seed_patch, &delta, &list_shape, None)
+                        .map_err(|err| {
+                            invalid(PrefabOverrideError::KeyedListPatch(
+                                sub_addr.clone(),
+                                Box::new(err),
+                            ))
+                        })?;
+                }
+            }
+
+            // Check if base mount already has a keyed_list_patch at the same address/path.
+            let existing_same = mount.keyed_list_patches.iter().find_map(|(p_addr, p_raw)| {
+                let pp = PrefabOverridePath::parse(p_addr, schemas).ok()?;
+                (pp == *sp).then(|| (p_addr.clone(), p_raw.clone()))
+            });
+            let mut base_patch = if let Some((existing_addr, existing_raw)) = existing_same {
+                mount.keyed_list_patches.remove(&existing_addr);
+                decode_keyed_list_patch(sp, &existing_addr, &existing_raw, schemas, assets)
+                    .map_err(invalid)?
+                    .1
+            } else {
+                KeyedListPatch::default()
+            };
+
+            // Remove any other overlapping patches on different sub/super paths.
+            let rm_patches: Vec<String> = mount
+                .keyed_list_patches
+                .keys()
+                .filter(|addr| {
+                    PrefabOverridePath::parse(addr, schemas)
+                        .ok()
+                        .is_some_and(|pp| same_target_and_overlap(sp, &pp))
+                })
+                .cloned()
+                .collect();
+            for k in rm_patches {
+                mount.keyed_list_patches.remove(&k);
+                mount.override_baselines.remove(&k);
+            }
+
+            if !seed_patch.is_empty() {
+                base_patch =
+                    compose_keyed_list_patches(&base_patch, &seed_patch, &list_shape, None)
+                        .map_err(|err| {
+                            invalid(PrefabOverrideError::KeyedListPatch(
+                                sub_addr.clone(),
+                                Box::new(err),
+                            ))
+                        })?;
+            }
+            let composed = if base_patch.is_empty() {
+                variant_patch
+            } else {
+                compose_keyed_list_patches(&base_patch, &variant_patch, &list_shape, None).map_err(
+                    |err| {
+                        invalid(PrefabOverrideError::KeyedListPatch(
+                            sub_addr.clone(),
+                            Box::new(err),
+                        ))
+                    },
+                )?
+            };
+            if composed.is_empty() {
+                mount.keyed_list_patches.remove(sub_addr);
+                mount.override_baselines.remove(sub_addr);
+            } else {
+                let encoded = encode_keyed_list_patch(sp, sub_addr, &composed, schemas, assets)
+                    .map_err(invalid)?;
+                mount.keyed_list_patches.insert(sub_addr.clone(), encoded);
+            }
+        } else {
+            mount.overrides.remove(sub_addr);
+            mount
+                .keyed_list_patches
+                .insert(sub_addr.clone(), raw_patch.clone());
+        }
+    }
+    Ok(())
 }
