@@ -32,6 +32,8 @@ pub use gpu::{
     request_viewport_device,
 };
 #[cfg(feature = "scene-preview")]
+pub use nara_render_frame::ai_overlay;
+#[cfg(feature = "scene-preview")]
 pub use overlay::{
     DebugOverlays3d, OverlaySettings2d, OverlaySettings3d, OverlayTool2d, TileBrushOverlay,
     ViewportLayout, ViewportMode, ViewportSnapshot, ViewportSnapshotRequest,

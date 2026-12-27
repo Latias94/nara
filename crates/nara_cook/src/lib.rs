@@ -4,6 +4,8 @@
 
 #[cfg(any(target_os = "linux", target_os = "macos", windows))]
 pub mod asset_ops;
+#[cfg(feature = "ai")]
+use krisix_cook as _;
 pub mod baked_scene;
 pub mod cargo;
 pub mod check;

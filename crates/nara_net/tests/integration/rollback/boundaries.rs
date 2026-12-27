@@ -739,7 +739,8 @@ mod admission {
     const UNKNOWN: PluginId = PluginId::new("test.unknown");
     const EXTERNAL: PluginId = PluginId::new("test.external");
     const SAVE: PluginId = PluginId::new("test.save");
-    static DECLARATIONS: [PluginDeclaration; 3] = [
+    const HISTORY: PluginId = PluginId::new("test.history");
+    static DECLARATIONS: [PluginDeclaration; 4] = [
         PluginDeclaration::new(UNKNOWN, PluginCategory::Runtime),
         PluginDeclaration::new(EXTERNAL, PluginCategory::Runtime).with_rollback_compatibility(
             RollbackCompatibility::Incompatible {
@@ -748,6 +749,8 @@ mod admission {
         ),
         PluginDeclaration::new(SAVE, PluginCategory::Service)
             .with_rollback_compatibility(RollbackCompatibility::ConfirmedTickOnly),
+        PluginDeclaration::new(HISTORY, PluginCategory::Runtime)
+            .with_rollback_compatibility(RollbackCompatibility::Checkpointable),
     ];
     struct Example<const N: usize>;
     impl<const N: usize> Plugin for Example<N> {
@@ -796,6 +799,28 @@ mod admission {
             }
             assert_eq!(starts.load(Ordering::SeqCst), usize::from(!reject));
         }
+    }
+
+    #[test]
+    fn audit_shares_fixed_timeline_coverage_without_assuming_driver_hooks() {
+        let mut app = app_with_input();
+        app.add_plugin(Example::<3>).unwrap();
+        assert_eq!(
+            RollbackPlan::audit_app(&app).uncovered_checkpointable_plugins,
+            [nara_input::INPUT_PLUGIN_ID, HISTORY]
+        );
+        app.register_fixed_checkpoint_for_plugin::<Counter>(HISTORY)
+            .unwrap();
+        let audit = RollbackPlan::audit_app(&app);
+        assert_eq!(audit.covered_checkpointable_plugins, [HISTORY]);
+        assert_eq!(
+            audit.uncovered_checkpointable_plugins,
+            [nara_input::INPUT_PLUGIN_ID]
+        );
+        assert_eq!(
+            audit.uncovered_checkpointable_plugins,
+            app.rollback_admission().uncovered_checkpointable_plugins
+        );
     }
 
     #[test]

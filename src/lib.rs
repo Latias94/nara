@@ -46,6 +46,8 @@ mod atmosphere_music;
 #[cfg(feature = "audio")]
 #[cfg(any(feature = "camera-rig-2d", feature = "camera-rig-3d"))]
 pub use atmosphere_music::*;
+#[cfg(feature = "ai")]
+pub use nara_ai as ai;
 #[cfg(feature = "content")]
 pub use nara_content as content;
 #[cfg(feature = "gi-3d")]

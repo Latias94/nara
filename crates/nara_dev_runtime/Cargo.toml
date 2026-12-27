@@ -9,6 +9,7 @@ description = "Native development session controls, subsystem observation/patch/
 
 [features]
 default = []
+ai = ["dep:nara_ai"]
 asset = ["dep:nara_asset"]
 scene = ["asset", "dep:nara_reflect", "dep:nara_scene"]
 render-data = ["dep:nara_render_data"]
@@ -33,6 +34,7 @@ serde.workspace = true
 serde_json.workspace = true
 thiserror.workspace = true
 
+nara_ai = { workspace = true, optional = true, features = ["runtime"] }
 nara_asset = { workspace = true, default-features = false, features = ["runtime"], optional = true }
 nara_reflect = { workspace = true, default-features = false, features = ["runtime"], optional = true }
 nara_scene = { workspace = true, default-features = false, features = ["serde"], optional = true }

@@ -631,6 +631,9 @@ impl Cooker {
                 nara_narrative::validate_cooked_dialogue(&bytes)
                     .map_err(|error| asset.error(error))?;
             }
+            NpakEntryKind::AiBundle => {
+                return Err(asset.error("AI bundle validation is not supported yet"));
+            }
             NpakEntryKind::Quest => {
                 nara_narrative::validate_cooked_quest(&bytes)
                     .map_err(|error| asset.error(error))?;

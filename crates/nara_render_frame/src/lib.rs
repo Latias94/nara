@@ -3,6 +3,10 @@
 #[cfg(feature = "material")]
 pub use bytemuck::{NoUninit, Pod, Zeroable};
 
+#[cfg(feature = "debug-draw")]
+pub mod ai_overlay;
+#[cfg(feature = "debug-draw")]
+pub use ai_overlay::AiOverlaySnapshot;
 #[cfg(feature = "camera-data")]
 mod camera_data;
 #[cfg(feature = "runtime")]

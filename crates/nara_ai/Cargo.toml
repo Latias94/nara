@@ -1,0 +1,31 @@
+[package]
+name = "nara_ai"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+repository.workspace = true
+description = "Opt-in deterministic game AI and observation for Nara."
+
+[features]
+default = []
+runtime = ["dep:nara_app", "dep:nara_core", "dep:nara_ecs", "dep:nara_reflect", "dep:krisix", "dep:verim"]
+cooked = ["runtime", "dep:nara_asset", "dep:nara_asset_core", "nara_reflect/postcard"]
+spatial = ["runtime", "dep:krisix-spatial"]
+htn = ["runtime", "dep:krisix-htn"]
+crowd = ["runtime", "dep:krisix-crowd"]
+debug-draw = ["runtime", "dep:nara_render_frame"]
+
+[dependencies]
+krisix = { workspace = true, optional = true, features = ["alloc"] }
+krisix-spatial = { workspace = true, optional = true, features = ["alloc"] }
+krisix-htn = { workspace = true, optional = true, features = ["alloc"] }
+krisix-crowd = { workspace = true, optional = true, features = ["alloc"] }
+nara_app = { workspace = true, optional = true, features = ["tasks"] }
+nara_asset = { workspace = true, optional = true, features = ["runtime", "cooked-portable"] }
+nara_asset_core = { workspace = true, optional = true }
+nara_core = { workspace = true, optional = true }
+nara_ecs = { workspace = true, optional = true }
+nara_reflect = { workspace = true, optional = true }
+nara_render_frame = { workspace = true, optional = true, features = ["runtime", "debug-draw"] }
+verim = { workspace = true, optional = true }

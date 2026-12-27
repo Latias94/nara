@@ -1407,6 +1407,12 @@ fn validate_product_payload(
         NpakEntryKind::Dialogue => {
             nara_narrative::validate_cooked_dialogue(bytes).map_err(|e| invalid(&e))?;
         }
+        NpakEntryKind::AiBundle => {
+            return Err(ExternalToolError::InvalidProductKind {
+                kind: kind.to_string(),
+                reason: "AI bundle validation is not supported yet",
+            });
+        }
         NpakEntryKind::Quest => {
             nara_narrative::validate_cooked_quest(bytes).map_err(|e| invalid(&e))?;
         }
@@ -1860,6 +1866,18 @@ mod tests {
         ));
         assert!(matches!(
             validate_product_payload(product, NpakEntryKind::VfxEffect3d, &[], &[]),
+            Err(ExternalToolError::InvalidProductKind { .. })
+        ));
+    }
+
+    #[test]
+    fn ai_bundle_requires_validation_before_external_delivery() {
+        let product =
+            AssetProductRef::primary("0193a100-1111-7000-8000-000000000001".parse().unwrap());
+        let kind = resolve_product_kind("ai_bundle").unwrap();
+        assert_eq!(kind, NpakEntryKind::AiBundle);
+        assert!(matches!(
+            validate_product_payload(product, kind, b"invalid", &[]),
             Err(ExternalToolError::InvalidProductKind { .. })
         ));
     }

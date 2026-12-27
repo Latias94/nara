@@ -1,4 +1,6 @@
 use crate::DevRuntimeProviders;
+#[cfg(feature = "ai")]
+use nara_ai as _;
 #[cfg(all(
     feature = "render-data-3d",
     not(any(feature = "scene", feature = "animation", feature = "picking-3d"))

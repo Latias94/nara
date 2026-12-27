@@ -74,16 +74,18 @@ pub enum RollbackCompatibility {
     },
 }
 
-/// Declared contracts in installation order. This does not inspect system behavior.
+/// Installed contracts and explicit fixed hook coverage, in installation order.
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
 pub struct RollbackCompatibilityReport {
     entries: Vec<(PluginId, RollbackCompatibility)>,
+    fixed_coverage: HashSet<PluginId>,
 }
 
 impl App {
     #[must_use]
     pub fn rollback_compatibility_report(&self) -> RollbackCompatibilityReport {
         RollbackCompatibilityReport {
+            fixed_coverage: self.covered_checkpointable_plugins.clone(),
             entries: self
                 .installed_plugins()
                 .map(|p| (p.id, p.rollback_compatibility))
@@ -124,6 +126,18 @@ impl RollbackCompatibilityReport {
 
     pub fn checkpointable_plugins(&self) -> impl Iterator<Item = PluginId> + '_ {
         self.matching(RollbackCompatibility::Checkpointable)
+    }
+
+    /// Checkpointable plugins explicitly bound to fixed timeline hooks.
+    pub fn covered_checkpointable_plugins(&self) -> impl Iterator<Item = PluginId> + '_ {
+        self.checkpointable_plugins()
+            .filter(|id| self.fixed_coverage.contains(id))
+    }
+
+    /// Checkpointable plugins that still need an external driver for rollback.
+    pub fn uncovered_checkpointable_plugins(&self) -> impl Iterator<Item = PluginId> + '_ {
+        self.checkpointable_plugins()
+            .filter(|id| !self.fixed_coverage.contains(id))
     }
 
     pub fn presentation_only_plugins(&self) -> impl Iterator<Item = PluginId> + '_ {

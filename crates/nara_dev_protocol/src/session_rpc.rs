@@ -122,6 +122,28 @@ pub enum ObserveView {
     Why,
     RouteClearance,
     Sightline,
+    Ai,
+}
+
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum AiObserveMode {
+    #[default]
+    Summary,
+    Decision,
+    Spatial,
+    Htn,
+    Crowd,
+}
+
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct AiObserveQuery {
+    pub mode: AiObserveMode,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub agent_id: Option<u64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub limit: Option<usize>,
 }
 
 #[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize)]
@@ -136,6 +158,8 @@ pub struct ObserveFilter {
     pub pick_screen_pos: Option<[f32; 2]>,
     pub route_clearance: Option<RouteClearanceQuery>,
     pub sightline: Option<SightlineQuery>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub ai: Option<AiObserveQuery>,
     pub limit: Option<usize>,
 }
 
@@ -158,6 +182,24 @@ pub struct ObserveResponse {
     pub truncated: bool,
     pub total_items: usize,
     pub data: Value,
+}
+
+#[test]
+fn ai_observation_wire_contract() {
+    use serde_json::{from_value, json, to_value};
+    assert_eq!(to_value(ObserveView::Ai).unwrap(), "ai");
+    assert!(
+        to_value(ObserveFilter::default())
+            .unwrap()
+            .get("ai")
+            .is_none()
+    );
+    for mode in ["summary", "decision", "spatial", "htn", "crowd"] {
+        let query = json!({"mode": mode, "agent_id": u64::MAX, "limit": 0});
+        let filter: ObserveFilter = from_value(json!({"ai": query})).unwrap();
+        assert_eq!(to_value(filter.ai.unwrap()).unwrap(), query);
+    }
+    assert!(from_value::<ObserveFilter>(json!({"ai": {"mode": "htn", "extra": 1}})).is_err());
 }
 
 fn default_sample_step() -> f32 {

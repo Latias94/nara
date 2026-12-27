@@ -288,14 +288,14 @@ impl App {
 
     /// Evaluates whether the app's plugin contracts and checkpoint registrations admit
     /// honest same-world simulation rollback via bare [`FixedTimelineSnapshot`].
-    /// Plugins declaring `RollbackCompatibility::Checkpointable` require an external rollback
-    /// driver (such as `nara_net::RollbackWorldRunner`) to snapshot their resources and are
-    /// reported in `uncovered_checkpointable_plugins`.
+    /// Checkpointable plugins need an explicit binding via
+    /// [Self::register_fixed_checkpoint_for_plugin] for bare timeline restore.
     pub fn rollback_admission(&self) -> RollbackAdmission {
         let report = self.rollback_compatibility_report();
         let incompatible_plugins: Vec<_> = report.incompatible_plugins().collect();
         let unknown_plugins: Vec<_> = report.unknown_plugins().collect();
-        let uncovered_checkpointable_plugins: Vec<_> = report.checkpointable_plugins().collect();
+        let uncovered_checkpointable_plugins: Vec<_> =
+            report.uncovered_checkpointable_plugins().collect();
         let registered_checkpoints = self.fixed_checkpoints.len();
         let admitted = !self.checkpoint_tainted
             && incompatible_plugins.is_empty()

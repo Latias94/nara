@@ -187,6 +187,8 @@ fn rollback_requires_checkpoints_and_known_compatible_plugins() {
             app.add_plugin(External::<true>).unwrap();
         } else {
             app.add_plugin(External::<false>).unwrap();
+            app.register_fixed_checkpoint_for_plugin::<Required>(PluginId::new("test.external"))
+                .unwrap();
         }
         let report = app.rollback_admission();
         assert!(!report.admitted);
@@ -227,6 +229,50 @@ fn checkpointable_plugin_needs_coverage_even_with_registered_components() {
     let report = app.rollback_admission();
     assert!(!report.admitted);
     assert_eq!(report.uncovered_checkpointable_plugins, [ID]);
+
+    app.register_fixed_checkpoint::<Original>().unwrap();
+    assert!(
+        app.register_fixed_checkpoint_for_plugin::<Conflict>(ID)
+            .is_err()
+    );
+    assert_eq!(
+        app.rollback_admission().uncovered_checkpointable_plugins,
+        [ID]
+    );
+}
+
+#[test]
+fn plugin_checkpoint_covers_only_its_declared_owner() {
+    use crate::{Plugin, PluginCategory, PluginDeclaration, PluginError, RollbackCompatibility};
+    const ID: PluginId = PluginId::new("test.covered");
+    struct Covered;
+    impl Plugin for Covered {
+        fn declaration() -> &'static PluginDeclaration {
+            static DECLARATION: PluginDeclaration =
+                PluginDeclaration::new(ID, PluginCategory::Runtime)
+                    .with_rollback_compatibility(RollbackCompatibility::Checkpointable);
+            &DECLARATION
+        }
+        fn build(&self, app: &mut App) -> Result<(), PluginError> {
+            app.register_fixed_checkpoint_for_plugin::<Required>(ID)
+                .unwrap();
+            Ok(())
+        }
+    }
+    let mut app = App::new();
+    app.add_plugin(Covered).unwrap();
+    app.register_fixed_checkpoint_for_plugin::<Required>(ID)
+        .unwrap();
+    let report = app.rollback_admission();
+    assert!(report.admitted);
+    assert_eq!(report.registered_checkpoints, 1);
+    assert!(report.uncovered_checkpointable_plugins.is_empty());
+    assert_eq!(
+        app.rollback_compatibility_report()
+            .covered_checkpointable_plugins()
+            .collect::<Vec<_>>(),
+        [ID]
+    );
 }
 
 #[test]

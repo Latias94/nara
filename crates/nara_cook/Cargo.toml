@@ -9,6 +9,7 @@ repository.workspace = true
 
 [features]
 default = ["2d", "3d", "baozi-importer", "web-export"]
+ai = ["dep:krisix-cook"]
 2d = ["delivery", "schema-2d", "dep:nara_render_2d", "nara_nav/2d", "nara_nav_bake/2d"]
 3d = ["delivery", "schema-3d", "dep:nara_pbr_shader", "nara_pbr_shader/graph-authoring", "nara_nav/3d", "nara_nav_bake/physics-3d"]
 baozi-importer = ["3d", "dep:nara_import_baozi"]
@@ -72,6 +73,9 @@ tex-packer-core.workspace = true
 tex-packer-layout.workspace = true
 toml.workspace = true
 wasmparser = { version = "0.245", default-features = false, features = ["std", "validate", "features", "prefer-btree-collections", "simd"], optional = true }
+
+[target.'cfg(not(target_family = "wasm"))'.dependencies]
+krisix-cook = { workspace = true, optional = true, features = ["spatial", "htn", "crowd"] }
 
 [target.'cfg(unix)'.dependencies]
 libc.workspace = true

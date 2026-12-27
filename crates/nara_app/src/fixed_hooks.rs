@@ -1,5 +1,5 @@
 //! Plugin-owned checkpoints for fixed systems whose concrete types cannot be linked by a driver.
-use crate::{App, FixedCheckpointError};
+use crate::{App, FixedCheckpointError, PluginId};
 use nara_ecs::{Component, Entity, World, bevy_ecs::component::Mutable};
 use std::{
     any::{TypeId, type_name},
@@ -365,6 +365,20 @@ fn capture_components<T: FixedCheckpoint>(
     })
 }
 impl App {
+    /// Install a checkpoint and attest that it covers the plugin's fixed state.
+    /// Register all required hooks before claiming coverage. Only a successful
+    /// registration counts, and the plugin's compatibility declaration still applies.
+    pub fn register_fixed_checkpoint_for_plugin<T: FixedCheckpoint>(
+        &mut self,
+        plugin: PluginId,
+    ) -> Result<&mut Self, CheckpointRegistrationError> {
+        self.register_fixed_checkpoint::<T>()?;
+        if self.covered_checkpointable_plugins.insert(plugin) {
+            self.bump_configuration();
+        }
+        Ok(self)
+    }
+
     /// Install capture, scope and digest hooks together. Repeating the same type is a no-op.
     /// A key conflict leaves all previously registered hooks intact.
     pub fn register_fixed_checkpoint<T: FixedCheckpoint>(

@@ -69,6 +69,8 @@ pub enum NpakEntryKind {
     Quest,
     /// A bounded NVFX effect definition.
     VfxEffect3d,
+    /// A cooked KRISIXBN decision bundle.
+    AiBundle,
     /// An extension-defined wire tag with [`CUSTOM_TAG_BIT`] set.
     Custom(u64),
 }
@@ -143,6 +145,7 @@ impl NpakEntryKind {
             Self::Dialogue => 33,
             Self::Quest => 34,
             Self::VfxEffect3d => 35,
+            Self::AiBundle => 36,
             Self::Custom(tag) => tag | CUSTOM_TAG_BIT,
         }
     }
@@ -195,6 +198,7 @@ impl NpakEntryKind {
             33 => Some(Self::Dialogue),
             34 => Some(Self::Quest),
             35 => Some(Self::VfxEffect3d),
+            36 => Some(Self::AiBundle),
             _ => Self::custom_raw(tag),
         }
     }
@@ -236,6 +240,7 @@ impl NpakEntryKind {
             Self::Dialogue => "dialogue",
             Self::Quest => "quest",
             Self::VfxEffect3d => "vfx_effect3d",
+            Self::AiBundle => "ai_bundle",
             Self::Custom(_) => return None,
         })
     }
@@ -279,6 +284,7 @@ impl NpakEntryKind {
             "dialogue" => Self::Dialogue,
             "quest" => Self::Quest,
             "vfx_effect3d" => Self::VfxEffect3d,
+            "ai_bundle" => Self::AiBundle,
             _ => return None,
         })
     }

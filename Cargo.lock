@@ -3023,6 +3023,58 @@ dependencies = [
 ]
 
 [[package]]
+name = "krisix"
+version = "0.1.0"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "dce00a452e82253ac4f876437e2cf0f991790283459b2d18ff8b3cabc2cc2857"
+dependencies = [
+ "blake3",
+ "verim",
+]
+
+[[package]]
+name = "krisix-cook"
+version = "0.1.0"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "17b3536c4fa6054242e14a8894a79ab4118f988e794b32e1b1fbf03a6c76f2a5"
+dependencies = [
+ "krisix",
+ "krisix-crowd",
+ "krisix-htn",
+ "krisix-spatial",
+]
+
+[[package]]
+name = "krisix-crowd"
+version = "0.1.0"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "317f9c82b3a966348ee0cae13c6dbc3ef0075d3267b43a5bde0c32937b04c243"
+dependencies = [
+ "krisix",
+ "verim",
+]
+
+[[package]]
+name = "krisix-htn"
+version = "0.1.0"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "c5f99dfb9671ca5d3f7347c77d58d6e84470609eba9dfadf641d2b15b9348927"
+dependencies = [
+ "krisix",
+ "verim",
+]
+
+[[package]]
+name = "krisix-spatial"
+version = "0.1.0"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "49569e426eb4f924d9fdd3fa7d4babcb86da5ebd5679468b49807e0995e1017c"
+dependencies = [
+ "krisix",
+ "verim",
+]
+
+[[package]]
 name = "lalrpop-util"
 version = "0.23.2"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -3477,6 +3529,7 @@ version = "0.1.0"
 dependencies = [
  "blake3",
  "bytemuck",
+ "nara_ai",
  "nara_animation",
  "nara_app",
  "nara_asset",
@@ -3520,6 +3573,24 @@ dependencies = [
  "raw-window-handle",
  "serde",
  "tempfile",
+]
+
+[[package]]
+name = "nara_ai"
+version = "0.1.0"
+dependencies = [
+ "krisix",
+ "krisix-crowd",
+ "krisix-htn",
+ "krisix-spatial",
+ "nara_app",
+ "nara_asset",
+ "nara_asset_core",
+ "nara_core",
+ "nara_ecs",
+ "nara_reflect",
+ "nara_render_frame",
+ "verim",
 ]
 
 [[package]]
@@ -3766,6 +3837,7 @@ dependencies = [
  "blake3",
  "brotli",
  "flate2",
+ "krisix-cook",
  "libc",
  "nara_animation",
  "nara_app",
@@ -3880,6 +3952,7 @@ dependencies = [
 name = "nara_dev_runtime"
 version = "0.1.0"
 dependencies = [
+ "nara_ai",
  "nara_animation",
  "nara_app",
  "nara_asset",
@@ -4029,6 +4102,7 @@ dependencies = [
  "nara_render_core",
  "nara_render_data",
  "nara_render_data_3d",
+ "nara_render_frame",
  "nara_render_host",
  "nara_scene",
  "nara_sprite_3d",

@@ -31,6 +31,7 @@ nara_render_core = { workspace = true, features = ["wgpu", "gpu-timestamps"] }
 nara_geometry_gen = { workspace = true, optional = true }
 nara_render_data = { workspace = true, optional = true, features = ["runtime"] }
 nara_render_data_3d = { workspace = true, optional = true, features = ["runtime", "model-scene"] }
+nara_render_frame = { workspace = true, optional = true, features = ["debug-draw"] }
 nara_render_host = { workspace = true, features = ["png"] }
 nara_scene = { workspace = true, optional = true, features = ["authoring", "runtime"] }
 nara_sprite_anim = { workspace = true, optional = true, features = ["authoring", "runtime"] }
@@ -65,5 +66,6 @@ scene-preview = [
     "dep:nara_scene",
     "dep:nara_sprite_anim",
     "nara_render_core/debug-draw",
+    "dep:nara_render_frame",
 ]
 shader-reflect = ["nara_render_3d?/shader-reflect", "nara_sprite_3d?/shader-reflect"]

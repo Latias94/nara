@@ -213,6 +213,11 @@ impl Tool {
                 let view = take(&mut args, "view");
                 let mode = match view.as_str() {
                     Some("status") => "status",
+                    Some("ai") => {
+                        return ToolOutput::unsupported(
+                            "AI observation requires a managed session.",
+                        );
+                    }
                     Some(
                         "snapshot" | "entities" | "components" | "camera" | "ui" | "audio"
                         | "animation" | "physics" | "materials" | "pick" | "perf" | "why",

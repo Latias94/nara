@@ -21,6 +21,7 @@ exclude = [
 members = [
     "crates/nara_animation",
     "crates/nara_sprite_anim",
+    "crates/nara_ai",
     "crates/nara_app",
     "crates/nara_asset",
     "crates/nara_asset_authoring",
@@ -96,9 +97,15 @@ license = "MIT OR Apache-2.0"
 repository = "https://github.com/Latias94/nara"
 
 [workspace.dependencies]
+krisix = { version = "0.1.0", default-features = false }
+krisix-spatial = { version = "0.1.0", default-features = false }
+krisix-htn = { version = "0.1.0", default-features = false }
+krisix-crowd = { version = "0.1.0", default-features = false }
+krisix-cook = { version = "0.1.0", default-features = false }
 verim = { version = "0.4.1", default-features = false }
 nara_sprite_anim = { version = "0.1.0", path = "crates/nara_sprite_anim", default-features = false }
 nara_animation = { version = "0.1.0", path = "crates/nara_animation" }
+nara_ai = { version = "0.1.0", path = "crates/nara_ai", default-features = false }
 nara_app = { version = "0.1.0", path = "crates/nara_app" }
 nara_asset = { version = "0.1.0", path = "crates/nara_asset" }
 nara_asset_authoring = { version = "0.1.0", path = "crates/nara_asset_authoring" }
@@ -246,6 +253,7 @@ winit = { path = "vendor/winit" }
 [dependencies]
 nara_sprite_anim = { workspace = true, optional = true }
 nara_animation = { workspace = true, optional = true }
+nara_ai = { workspace = true, optional = true }
 nara_app = { workspace = true, optional = true }
 nara_asset = { workspace = true, optional = true, features = ["runtime"] }
 nara_audio = { workspace = true, optional = true }
@@ -325,7 +333,7 @@ parallel-executor = ["runtime-core", "nara_app/parallel-executor"]
 profiling = ["runtime-core", "nara_app/profiling"]
 gpu-timestamps = ["render-wgpu", "nara_render_core/gpu-timestamps", "nara_render_host/gpu-timestamps"]
 debug-draw = ["render-wgpu", "nara_render_core/debug-draw", "nara_render_2d?/debug-draw", "nara_render_3d?/debug-draw", "nara_physics2d?/debug-draw", "nara_physics3d?/debug-draw"]
-debug-hud = ["presentation-ui", "debug-draw", "gpu-timestamps", "nara_render_host/render-diagnostics", "nara_ui/debug-hud", "nara_nav?/debug-draw"]
+debug-hud = ["presentation-ui", "debug-draw", "gpu-timestamps", "nara_render_host/render-diagnostics", "nara_ui/debug-hud", "nara_nav?/debug-draw", "nara_ai?/debug-draw"]
 replay = ["runtime-input", "nara_input/replay"]
 runtime-input = ["runtime-core", "dep:nara_input"]
 runtime-window = ["runtime-core", "dep:nara_window"]
@@ -335,6 +343,10 @@ scene-3d = ["runtime-core", "nara_ui?/world-ui"]
 scene-hot-reload = ["scene-cook", "asset-watch", "nara_scene/hot-reload"]
 scene-cook = ["nara_test_support/scene-cook", "scene-authoring", "scene-cooked", "nara_scene/cook", "nara_animation/cook", "nara_sprite_anim?/authoring", "nara_render_2d?/animation-authoring", "nara_content?/cook", "asset-authoring"]
 content = ["runtime-core", "dep:nara_content", "nara_content/runtime", "nara_narrative?/localization"]
+ai = ["dep:nara_ai", "nara_ai/runtime", "nara_ai/cooked"]
+ai-spatial = ["ai", "nara_ai/spatial"]
+ai-htn = ["ai", "nara_ai/htn"]
+ai-crowd = ["ai", "nara_ai/crowd"]
 narrative = ["runtime-core", "dep:nara_narrative", "nara_narrative/runtime"]
 save = ["runtime-core", "dep:nara_save"]
 web-save = ["save", "nara_save/web-save"]

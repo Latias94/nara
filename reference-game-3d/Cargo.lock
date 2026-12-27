@@ -2110,6 +2110,16 @@ dependencies = [
 ]
 
 [[package]]
+name = "krisix"
+version = "0.1.0"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "dce00a452e82253ac4f876437e2cf0f991790283459b2d18ff8b3cabc2cc2857"
+dependencies = [
+ "blake3",
+ "verim",
+]
+
+[[package]]
 name = "lalrpop-util"
 version = "0.23.2"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -2510,6 +2520,7 @@ dependencies = [
 name = "nara"
 version = "0.1.0"
 dependencies = [
+ "nara_ai",
  "nara_animation",
  "nara_app",
  "nara_asset",
@@ -2561,6 +2572,19 @@ dependencies = [
  "tempfile",
  "wasm-bindgen",
  "wasm-bindgen-futures",
+]
+
+[[package]]
+name = "nara_ai"
+version = "0.1.0"
+dependencies = [
+ "krisix",
+ "nara_app",
+ "nara_core",
+ "nara_ecs",
+ "nara_reflect",
+ "nara_render_frame",
+ "verim",
 ]
 
 [[package]]

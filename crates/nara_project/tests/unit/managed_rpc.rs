@@ -208,6 +208,13 @@ fn managed_tools_prefer_game_unless_editor_is_explicit() {
     }
     let result = session.call_tool(
         Tool::Observe,
+        json!({"expected_editor_boot_epoch":1,"view":"ai"}),
+        &control,
+    );
+    assert!(!result.ok);
+    assert_eq!(result.value["diagnostics"][0]["code"], "unsupported");
+    let result = session.call_tool(
+        Tool::Observe,
         json!({"expected_editor_boot_epoch":1,"view":"bad"}),
         &control,
     );

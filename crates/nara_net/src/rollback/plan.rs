@@ -64,6 +64,8 @@ impl RollbackPlan {
             unknown_plugins: plugins.unknown_plugins().collect(),
             incompatible_plugins: plugins.incompatible_plugins().collect(),
             checkpointable_plugins: plugins.checkpointable_plugins().collect(),
+            covered_checkpointable_plugins: plugins.covered_checkpointable_plugins().collect(),
+            uncovered_checkpointable_plugins: plugins.uncovered_checkpointable_plugins().collect(),
             confirmed_tick_only_plugins: plugins.confirmed_tick_only_plugins().collect(),
             ..Default::default()
         };
@@ -99,6 +101,9 @@ pub struct RollbackPlanAudit {
     pub unknown_plugins: Vec<PluginId>,
     pub incompatible_plugins: Vec<(PluginId, &'static str)>,
     pub checkpointable_plugins: Vec<PluginId>,
+    /// Fixed timeline coverage, independent of the runner's own resource hooks.
+    pub covered_checkpointable_plugins: Vec<PluginId>,
+    pub uncovered_checkpointable_plugins: Vec<PluginId>,
     pub confirmed_tick_only_plugins: Vec<PluginId>,
     pub missing_capture: Vec<&'static str>,
     pub missing_digest: Vec<&'static str>,
@@ -109,6 +114,8 @@ impl RollbackPlanAudit {
         !self.incompatible_plugins.is_empty()
     }
 
+    /// Runner readiness includes driver-owned state such as fixed input.
+    /// Use App::rollback_admission for bare timeline restore.
     pub fn is_ready(&self) -> bool {
         !self.has_incompatible()
             && self.unknown_plugins.is_empty()
@@ -125,7 +132,14 @@ impl fmt::Display for RollbackPlanAudit {
         }
         for (contract, plugins) in [
             ("unknown", &self.unknown_plugins),
-            ("checkpointable", &self.checkpointable_plugins),
+            (
+                "checkpointable (fixed hook)",
+                &self.covered_checkpointable_plugins,
+            ),
+            (
+                "checkpointable (requires driver)",
+                &self.uncovered_checkpointable_plugins,
+            ),
             ("confirmed tick only", &self.confirmed_tick_only_plugins),
         ] {
             for id in plugins {
