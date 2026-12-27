@@ -70,7 +70,52 @@ pub(super) fn compile(
         .keys()
         .map(|&id| (id, path.to_owned()))
         .collect();
+    // Diagnose declarations in include order, independent of lexicographic map order.
+    let mut names = BTreeMap::new();
+    let mut parameter_slots = BTreeMap::new();
+    let mut texture_slots = BTreeMap::new();
+    let mut register = |file: &str, doc: &ShaderGraphDocument| -> Result<()> {
+        doc.validate_declarations()
+            .map_err(|e| error(file, "declaration", e))?;
+        for (name, slot, is_texture) in doc
+            .parameters
+            .iter()
+            .map(|(n, p)| (n, p.slot, false))
+            .chain(
+                doc.textures
+                    .iter()
+                    .map(|(n, t)| (n, u32::from(t.slot), true)),
+            )
+        {
+            let used = if is_texture {
+                &mut texture_slots
+            } else {
+                &mut parameter_slots
+            };
+            if let Some(first) = names.insert(name.clone(), file.to_owned()) {
+                return Err(at(
+                    file,
+                    name,
+                    "name",
+                    "declaration",
+                    format!("name already declared in {first}"),
+                ));
+            }
+            if let Some(first) = used.insert(slot, file.to_owned()) {
+                return Err(at(
+                    file,
+                    name,
+                    "slot",
+                    "declaration",
+                    format!("slot {slot} already declared in {first}"),
+                ));
+            }
+        }
+        Ok(())
+    };
+    register(path, &graph)?;
     for (file, child) in docs {
+        register(&file, &child)?;
         if graph.nodes.len() + child.nodes.len() > MAX_SHADER_NODES {
             return Err(error(&file, "limit", ShaderGraphError::TooManyNodes));
         }
@@ -91,22 +136,18 @@ pub(super) fn compile(
             }
             origins.insert(id, file.clone());
         }
-        for (name, param) in child.parameters {
-            if graph.parameters.insert(name, param).is_some() {
-                return Err(error(&file, "declaration", "duplicate parameter"));
-            }
-        }
-        for (name, tex) in child.textures {
-            if graph.textures.insert(name, tex).is_some() {
-                return Err(error(&file, "declaration", "duplicate texture"));
-            }
-        }
+        graph.parameters.extend(child.parameters);
+        graph.textures.extend(child.textures);
     }
     graph.subgraphs.clear();
     graph.normalize();
     for (&id, op) in &graph.nodes {
         for (index, input) in op.inputs().iter().enumerate() {
-            if !graph.nodes.contains_key(&input.node) || input.output != 0 {
+            if !graph
+                .nodes
+                .get(&input.node)
+                .is_some_and(|source| source.provides_output(input.output))
+            {
                 return Err(at(
                     &origins[&id],
                     id.0,
@@ -123,7 +164,7 @@ pub(super) fn compile(
     let semantic_digest =
         blake3::hash(&serde_json::to_vec(&graph).map_err(|e| error(path, "digest", e))?).into();
     let io = ctx.and_then(ImportContext::dependency_io);
-    let entry = io.as_ref().map_or(path, |p| p.entry_path());
+    let entry = io.as_ref().map_or("graph.3d.wesl", |p| p.entry_path());
     let directory = entry
         .rsplit_once('/')
         .map_or(String::new(), |(dir, _)| format!("{dir}/"));
@@ -165,17 +206,24 @@ pub(super) fn compile(
     })?;
     let bindings = shader.resource_layout().bindings();
     let has = |slot, kind| bindings.iter().any(|b| b.binding == slot && b.kind == kind);
+    for (name, texture) in &graph.textures {
+        if !has(4 + u32::from(texture.slot), Kind::Texture2d) || !has(6, Kind::Sampler) {
+            return Err(at(
+                &names[name],
+                name,
+                "slot",
+                "interface",
+                "declared texture or shared G3:6 sampler is missing from the lowered graph",
+            ));
+        }
+    }
     if shader.parameter_layout() != lowered.layout.as_ref()
         || shader.previous_parameters_binding().is_some()
-        || graph
-            .textures
-            .values()
-            .any(|t| !has(4 + u32::from(t.slot), Kind::Texture2d) || !has(6, Kind::Sampler))
     {
         return Err(error(
             path,
             "interface",
-            "graph parameters or G3:4/5 textures and shared G3:6 sampler disagree with reflection",
+            "graph parameters disagree with reflection",
         ));
     }
     let parameters = shader

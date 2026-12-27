@@ -596,6 +596,7 @@ fn posed_bounds(
 /// last path from an entity, a primitive or a material disappears.
 #[derive(Clone, Default)]
 pub(crate) struct Surfaces {
+    pub shaders: HashMap<AssetProductRef, nara_render_3d::Shader3dAsset>,
     pub materials: HashMap<AssetProductRef, Material3dAsset>,
     pub images: HashMap<AssetProductRef, ImageAsset>,
     hashes: HashMap<AssetProductRef, [u8; 32]>,
@@ -689,6 +690,36 @@ impl SurfaceSources<'_> {
         )?)
     }
 
+    fn shader(&self, key: AssetProductRef) -> Result<(nara_render_3d::Shader3dAsset, [u8; 32])> {
+        let meta = self
+            .database
+            .record_for_stable_id(key.source_id())
+            .and_then(AssetRecord::meta)
+            .context("missing shader source or sidecar")?;
+        ensure!(
+            matches!(
+                meta.importer(),
+                nara_asset::SHADER_3D_IMPORTER | nara_asset::SHADER_GRAPH_IMPORTER
+            ),
+            "expected a material shader or ShaderGraph"
+        );
+        let registry = nara_cook::delivery::default_importers()?;
+        let bytes = self.read(key.source_id(), registry.resolve(meta)?.source_limit())?;
+        let target = nara_asset::cook::host_import_target();
+        let context = ImportContext::new(meta, &target)
+            .with_project_source(&self.project, self.scope.clone());
+        let bundle = registry.import(&bytes, &context)?;
+        let product = bundle.get(key).context("missing shader product")?;
+        ensure!(
+            product.kind == NpakEntryKind::Shader3d,
+            "expected a Shader3d product"
+        );
+        Ok((
+            nara_render_3d::Shader3dAsset::from_cooked(&product.bytes)?,
+            *blake3::hash(&product.bytes).as_bytes(),
+        ))
+    }
+
     fn image(&mut self, key: AssetProductRef) -> Result<ImageAsset> {
         if self
             .database
@@ -750,6 +781,7 @@ impl PreviewAssets {
         let mut images = image_products
             .into_iter()
             .collect::<std::collections::BTreeSet<_>>();
+        let mut shaders = std::collections::BTreeSet::new();
         for key in materials {
             let result = sources.material(key).and_then(|value| {
                 let hash = *blake3::hash(&value.encode_cooked()?).as_bytes();
@@ -774,9 +806,34 @@ impl PreviewAssets {
                     (old.materials[&key].clone(), old.hashes[&key])
                 }
             };
+            shaders.extend(value.custom_shader());
             images.extend(value.image_dependencies());
             self.surfaces.hashes.insert(key, hash);
             self.surfaces.materials.insert(key, value);
+        }
+        for key in shaders {
+            let (shader, hash) = match sources.shader(key) {
+                Ok(pair) => pair,
+                Err(source) => {
+                    self.errors.insert(
+                        key,
+                        Arc::new(PreviewError::Model {
+                            model: key,
+                            source: source.context("custom material shader"),
+                        }),
+                    );
+                    // Keep a working shader through a failed edit, but withdraw deleted products.
+                    let Some(old) = previous.map(|old| &old.surfaces).filter(|s| {
+                        s.shaders.contains_key(&key)
+                            && database.record_for_stable_id(key.source_id()).is_some()
+                    }) else {
+                        continue;
+                    };
+                    (old.shaders[&key].clone(), old.hashes[&key])
+                }
+            };
+            self.surfaces.hashes.insert(key, hash);
+            self.surfaces.shaders.insert(key, shader);
         }
         for key in images {
             let id = key.source_id();

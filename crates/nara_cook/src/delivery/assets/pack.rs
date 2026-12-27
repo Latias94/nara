@@ -482,7 +482,7 @@ impl Cooker {
                 continue;
             }
             check_stop(stop)?;
-            if let Err(error) = self.prove_material_3d(reference, &pack) {
+            if let Err(error) = self.prove_material_3d(reference, &pack, &mut links) {
                 let error = walk.locate(error, reference);
                 if let Some(diagnostics) = diagnostics.as_deref_mut() {
                     diagnostics.push(Diagnostic::from(&error));

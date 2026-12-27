@@ -832,14 +832,38 @@ fn hdr_environment_colors_water_diffuse_and_reflection_independently() {
     }
 
     world.entity_mut(camera).remove::<EnvironmentMap>();
+    // Sixteen columns over sixteen world units. The two probes fit inside
+    // neighboring cells 7 and 8, leaving 6 and 9 empty even after sphere culling.
+    let projection = CameraProjection::Orthographic {
+        height: 16.0,
+        zoom: 1.0,
+        near: 0.1,
+        far: 40.0,
+    };
+    let samples = |pixels: &[[u8; 4]]| [32, 37, 42, 47].map(|x| pixels[40 * 80 + x]);
     let (fallback, _) = render.render(&world, camera, pose, projection);
-    world.spawn((
-        ReflectionProbe3d::new(maps[1].clone(), Vec3::splat(4.0)),
-        GlobalTransform::IDENTITY,
-    ));
-    let (probe, _) = render.render(&world, camera, pose, projection);
-    // Inserting a light table ahead of the probe table changes its word offset.
-    // Keep the light off the sampled patch so only the table location changes.
+    let sky = samples(&fallback);
+    assert!(
+        sky.iter().all(|p| p[1] > 45 && p[1] > p[0] && p[1] > p[2]),
+        "{sky:?}"
+    );
+    let probes = [0, 1].map(|i| {
+        world
+            .spawn((
+                ReflectionProbe3d::new(maps[i].clone(), Vec3::splat(0.24)).with_edge_blend(0.0),
+                GlobalTransform::from_transform(Transform::from_xyz(i as f32 - 0.5, 0.0, 0.0)),
+            ))
+            .id()
+    });
+    // The first probe table starts at word zero, encoded as one.
+    let (first, _) = render.render(&world, camera, pose, projection);
+    render.capture("water-adjacent-probes", &first);
+    let [left, red, blue, right] = samples(&first);
+    assert_eq!([left, right], [sky[0], sky[3]]);
+    assert!(
+        red[0] > 100 && red[2] < 8 && blue[2] > 100 && blue[0] < 8,
+        "{red:?} {blue:?}"
+    );
     world.spawn((
         PointLight {
             intensity: 1.0,
@@ -849,12 +873,13 @@ fn hdr_environment_colors_water_diffuse_and_reflection_independently() {
         GlobalTransform::from_transform(Transform::from_xyz(1.0, 1.0, 0.0)),
     ));
     let (shifted, _) = render.render(&world, camera, pose, projection);
-    assert_eq!(render.center_pixel(&shifted), render.center_pixel(&probe));
-    let [fallback, probe] = [&fallback, &probe].map(|pixels| render.center_pixel(pixels));
-    assert!(
-        fallback[1] > 45 && probe[1] < 8 && probe[2] > 100,
-        "green sky fallback and blue local reflection probe: {fallback:?} -> {probe:?}"
-    );
+    assert_eq!(samples(&shifted), samples(&first));
+    // With just the light table left, the zero probe sentinel must bypass it.
+    for id in probes {
+        world.despawn(id);
+    }
+    let (removed, _) = render.render(&world, camera, pose, projection);
+    assert_eq!(samples(&removed), sky);
 }
 
 #[test]

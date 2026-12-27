@@ -383,9 +383,13 @@ fn inspect_asset(project: &Path, target: &str, control: &ToolControl<'_>) -> Too
     };
     let asset = match index.resolve(target) {
         Ok(asset) => asset,
-        Err(_)
-            if probe::is_probable_media_path(target)
-                || matches!(classify_authoring_filename(target), Some(SuffixClassification::Importer { importer, .. }) if media_importer(importer)) =>
+        Err(error)
+            if error
+                .diagnostics()
+                .first()
+                .is_some_and(|d| d.code == "nara.inspect.asset_not_found")
+                && (probe::is_probable_media_path(target)
+                    || matches!(classify_authoring_filename(target), Some(SuffixClassification::Importer { importer, .. }) if media_importer(importer))) =>
         {
             return probe_media(project, target, control);
         }

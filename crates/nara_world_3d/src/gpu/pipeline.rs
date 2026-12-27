@@ -171,6 +171,9 @@ impl SurfacePipeline {
         }
     }
 
+    pub(crate) fn resident(&self, key: PipelineKey) -> bool {
+        self.pipelines.contains_key(&key)
+    }
     pub(crate) fn pipeline(
         &mut self,
         device: &wgpu::Device,

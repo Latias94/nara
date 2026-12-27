@@ -15,8 +15,18 @@ const LABEL: &str = "nara_world_volume_noise";
 const OWNER: EffectPsoOwnerId = EffectPsoOwnerId("nara.world.volume_noise");
 const ENTRIES: [&str; 2] = ["generate_noise", "generate_weather"];
 
-#[derive(Default, Clone)]
-pub(crate) struct WorldVolumeNoise(Arc<Mutex<Option<Epoch>>>);
+#[derive(Clone)]
+pub(crate) struct WorldVolumeNoise(Arc<Mutex<Option<Epoch>>>, u64);
+
+impl Default for WorldVolumeNoise {
+    fn default() -> Self {
+        // Recipe IDs are local to the running renderer. Clones share an ID and cache,
+        // while the persistent shader fingerprint stays independent of registration order.
+        use std::sync::atomic::{AtomicU64, Ordering};
+        static NEXT: AtomicU64 = AtomicU64::new(0);
+        Self(Arc::default(), NEXT.fetch_add(2, Ordering::Relaxed))
+    }
+}
 
 struct Epoch {
     id: Option<GpuEpoch>,
@@ -45,7 +55,7 @@ impl Epoch {
 }
 
 impl WorldVolumeNoise {
-    pub fn collect(out: &mut Vec<EffectPsoRecipeKey3d>, weather: bool) {
+    pub fn collect(&self, out: &mut Vec<EffectPsoRecipeKey3d>, weather: bool) {
         // Both compute pipelines are independent of the render target.
         for variant in 0..=u64::from(weather) {
             let key = EffectPsoRecipeKey3d {
@@ -56,7 +66,7 @@ impl WorldVolumeNoise {
                     depth_format: None,
                     sample_count: 1,
                 },
-                variant,
+                variant: self.1 | variant,
             };
             if !out.contains(&key) {
                 out.push(key);
@@ -64,19 +74,18 @@ impl WorldVolumeNoise {
         }
     }
 
-    pub fn fingerprint() -> [u8; 32] {
-        OWNER.shader_fingerprint(&[CLOUDS_NOISE_3D()])
-    }
-
     pub fn prewarm(
         &self,
         ctx: &EffectPsoContext3d<'_>,
         key: &EffectPsoRecipeKey3d,
     ) -> PsoPrewarmOutcome {
-        if key.owner != OWNER || key.pass != EffectPsoPassKind::Compute || key.variant > 1 {
+        if key.owner != OWNER
+            || key.pass != EffectPsoPassKind::Compute
+            || key.variant & !1 != self.1
+        {
             return PsoPrewarmOutcome::Unsupported;
         }
-        let index = key.variant as usize;
+        let index = (key.variant & 1) as usize;
         let mut state = self.0.lock().unwrap();
         if state
             .as_ref()

@@ -238,7 +238,7 @@ pub(crate) fn register(registry: &mut ImporterRegistry) -> std::result::Result<(
     })?;
     registry.register(GraphImporter {
         id: VFX_GRAPH_IMPORTER,
-        version: "nara.vfx-graph.nvfx.v1".into(),
+        version: "nara.vfx-graph.nvfx.v1.2".into(),
         extensions: VFX_GRAPH_EXTENSIONS,
         kind: NpakEntryKind::VfxEffect3d,
     })

@@ -211,7 +211,8 @@ impl ShadedScene {
             return !self.flipbooks.is_empty()
                 || !self.models.is_empty()
                 || !self.surfaces.materials.is_empty()
-                || !self.surfaces.images.is_empty();
+                || !self.surfaces.images.is_empty()
+                || !self.surfaces.shaders.is_empty();
         };
         self.flipbooks != assets.flipbooks
             || !self.surfaces.same_content(&assets.surfaces)
@@ -259,6 +260,13 @@ impl ShadedScene {
             batch,
             &self.surfaces.images,
             &next.surfaces.images,
+            changed,
+        )?;
+        stage_products(
+            &mut server,
+            batch,
+            &self.surfaces.shaders,
+            &next.surfaces.shaders,
             changed,
         )?;
         stage_products(

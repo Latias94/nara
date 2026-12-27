@@ -39,7 +39,7 @@ pub use collider::TerrainCollider3d;
 pub use foliage::FoliageFeature3d;
 pub use foliage::FoliageField3d;
 #[cfg(feature = "render")]
-pub use froxel_fog::{MAX_FOG_VOLUMES, VolumetricFogFeature3d};
+pub use froxel_fog::{FroxelBindingStats, MAX_FOG_VOLUMES, VolumetricFogFeature3d};
 #[cfg(feature = "render")]
 pub use godrays::VolumetricGodraysFeature3d;
 #[cfg(feature = "render")]

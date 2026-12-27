@@ -1,6 +1,7 @@
 use crate::gpu::volume_noise::WorldVolumeNoise;
 use nara_render_3d::{
-    EffectPsoContext3d, EffectPsoRecipeKey3d, EffectPsoView3d, PsoPrewarmOutcome,
+    EffectPsoContext3d, EffectPsoOwnerId, EffectPsoPassKind, EffectPsoRecipeKey3d, EffectPsoView3d,
+    PsoPrewarmOutcome,
 };
 use nara_render_core::gpu::GpuAllocationId;
 use std::collections::HashMap;
@@ -27,10 +28,11 @@ use nara_scene::spatial::{GlobalTransform, InheritedVisibility, WorldOriginOffse
 use nara_scene::{WindPhase3d, WorldWind3d};
 
 use crate::gpu::{
-    ComponentQuery, GpuInitialization, VolumeAtmospheres, VolumeInputs, VolumePass, VolumeView,
-    VolumeWind, bounded_celestial_radiance, camera_position, compute_pipeline, copy_uniform,
-    repeat_linear_sampler, rgb, sampler_entry, sampler_layout, shader_module, texture_entry,
-    texture_layout, uniform_entry, virtual_elapsed, volume_extent, volume_texture, volume_wind,
+    ComponentQuery, GpuInitialization, VolumeAtmospheres, VolumeInputs, VolumePass,
+    VolumePipelines, VolumeStage, VolumeView, VolumeWind, bounded_celestial_radiance,
+    camera_position, compute_pipeline, copy_uniform, repeat_linear_sampler, rgb, sampler_entry,
+    sampler_layout, shader_module, texture_entry, texture_layout, uniform_entry, virtual_elapsed,
+    volume_extent, volume_texture, volume_wind,
 };
 mod authored;
 #[cfg(test)]
@@ -258,6 +260,47 @@ struct ShadowBindings {
     group: wgpu::BindGroup,
 }
 
+const OWNER: EffectPsoOwnerId = EffectPsoOwnerId("nara.world.clouds");
+const SHADOW: u64 = 0;
+const RAYMARCH: u64 = 1;
+const RESOLVE: u64 = 2;
+const COMPOSITE: u64 = 3;
+
+struct CloudPipelines {
+    device: wgpu::Device,
+    shader: wgpu::ShaderModule,
+    shadow: Option<wgpu::ComputePipeline>,
+    volume: Option<VolumePipelines>,
+}
+impl CloudPipelines {
+    fn new(device: &wgpu::Device) -> Self {
+        Self {
+            device: device.clone(),
+            shader: shader_module(device, CLOUD_LABEL, CLOUDS_3D()),
+            shadow: None,
+            volume: None,
+        }
+    }
+    fn volume(&mut self, cache: Option<&wgpu::PipelineCache>) -> &mut VolumePipelines {
+        self.volume.get_or_insert_with(|| {
+            VolumePipelines::new(
+                &self.device,
+                cache,
+                CLOUD_LABEL,
+                self.shader.clone(),
+                wgpu::BlendState::PREMULTIPLIED_ALPHA_BLENDING,
+                true,
+                &raymarch_inputs(),
+            )
+        })
+    }
+    fn shadow(&mut self, cache: Option<&wgpu::PipelineCache>) -> &wgpu::ComputePipeline {
+        self.shadow.get_or_insert_with(|| {
+            compute_pipeline(&self.device, cache, &self.shader, None, "project_shadow")
+        })
+    }
+}
+
 struct CloudGpu {
     pass: VolumePass,
     noise: wgpu::TextureView,
@@ -267,7 +310,6 @@ struct CloudGpu {
     generate: wgpu::ComputePipeline,
     weather_bindings: wgpu::BindGroup,
     initialization: GpuInitialization,
-    shadow: wgpu::ComputePipeline,
     shadow_bindings: Vec<ShadowBindings>,
 }
 
@@ -301,6 +343,7 @@ impl CloudGpu {
         gpu: &mut RenderFeature3dPrepare<'_, '_>,
         shared: &WorldVolumeNoise,
         noise: wgpu::TextureView,
+        pipelines: &mut CloudPipelines,
     ) -> Self {
         let device = gpu.device();
         let weather = gpu
@@ -330,13 +373,11 @@ impl CloudGpu {
             },
         );
         let sampler = repeat_linear_sampler(device, NOISE_LABEL);
-        let shader = shader_module(device, CLOUD_LABEL, CLOUDS_3D());
-        let shadow = compute_pipeline(device, pipeline_cache, &shader, None, "project_shadow");
+        pipelines.volume(pipeline_cache);
         let pass = VolumePass::new::<CloudUniform>(
             gpu,
             CLOUD_LABEL,
-            shader,
-            wgpu::BlendState::PREMULTIPLIED_ALPHA_BLENDING,
+            pipelines.volume.take().unwrap(),
             true,
             (
                 CLOUD_HISTORY,
@@ -345,7 +386,6 @@ impl CloudGpu {
                     crate::shader::builtin::CLOUDS_3D_RESOLVE_HISTORY_WORKGROUP_SIZE,
                 ],
             ),
-            &raymarch_inputs(),
         );
         Self {
             pass,
@@ -356,7 +396,6 @@ impl CloudGpu {
             generate,
             weather_bindings,
             initialization: GpuInitialization::default(),
-            shadow,
             shadow_bindings: Vec::new(),
         }
     }
@@ -398,6 +437,7 @@ impl CloudGpu {
     fn project_shadow(
         &mut self,
         gpu: &mut RenderFeature3dPrepare<'_, '_>,
+        shadow: &wgpu::ComputePipeline,
         image: &wgpu::TextureView,
         residency: GpuAllocationId,
         wind: &WindField3d,
@@ -421,7 +461,7 @@ impl CloudGpu {
                 gpu.device(),
                 &wgpu::BindGroupDescriptor {
                     label: Some(crate::CLOUD_LIGHT_MASK.name),
-                    layout: &self.shadow.get_bind_group_layout(0),
+                    layout: &shadow.get_bind_group_layout(0),
                     entries: &[
                         uniform_entry::<CloudUniform>(self.pass.uniform(), 0),
                         texture_entry(4, &self.noise),
@@ -452,7 +492,7 @@ impl CloudGpu {
             label: Some(crate::CLOUD_LIGHT_MASK.name),
             timestamp_writes: None,
         });
-        pass.set_pipeline(&self.shadow);
+        pass.set_pipeline(shadow);
         pass.set_bind_group(0, &bindings.group, &[]);
         let [x, y, z] = dispatch::dispatch_workgroups_2d(
             [SHADOW_SIZE; 2],
@@ -599,9 +639,64 @@ pub struct VolumetricCloudsFeature3d {
     elapsed: f64,
     shared: WorldVolumeNoise,
     gpu: Option<CloudGpu>,
+    pipelines: Option<CloudPipelines>,
 }
 
 impl VolumetricCloudsFeature3d {
+    fn recipes(&self, view: &EffectPsoView3d, out: &mut Vec<EffectPsoRecipeKey3d>, shadow: bool) {
+        if self.compute_unavailable {
+            return;
+        }
+        self.shared.collect(out, true);
+        let fixed = EffectPsoView3d {
+            color_format: wgpu::TextureFormat::Rgba16Float,
+            depth_format: None,
+            sample_count: 1,
+        };
+        for variant in [SHADOW, RAYMARCH, RESOLVE, COMPOSITE] {
+            if (variant == SHADOW && !shadow)
+                || (variant == COMPOSITE && view.depth_format.is_none())
+            {
+                continue;
+            }
+            let (pass, view) = if variant == COMPOSITE {
+                (EffectPsoPassKind::AfterTransparent, *view)
+            } else {
+                (EffectPsoPassKind::Compute, fixed)
+            };
+            let key = EffectPsoRecipeKey3d {
+                owner: OWNER,
+                pass,
+                variant,
+                view,
+            };
+            if !out.contains(&key) {
+                out.push(key);
+            }
+        }
+    }
+    fn config_for(
+        world: &World,
+        query: &mut ComponentQuery<VolumetricClouds3d>,
+        authored: &AuthoredClouds,
+    ) -> Option<VolumetricClouds3d> {
+        query
+            .first_enabled(world, |clouds| clouds.enabled)
+            .map(|(_, settings)| settings.sanitized())
+            .map(|mut clouds| {
+                if clouds.coverage == 0.0 && authored.weather.is_none() {
+                    clouds.density = 0.0;
+                }
+                clouds
+            })
+            .or_else(|| {
+                authored.has_candidates().then(|| VolumetricClouds3d {
+                    coverage: 0.0,
+                    density: 0.0,
+                    ..Default::default()
+                })
+            })
+    }
     pub(crate) fn with_noise(shared: WorldVolumeNoise) -> Self {
         Self {
             shared,
@@ -617,9 +712,26 @@ impl VolumetricCloudsFeature3d {
 }
 
 impl RenderFeature3d for VolumetricCloudsFeature3d {
-    fn collect_pso_recipes(&self, _: &EffectPsoView3d, out: &mut Vec<EffectPsoRecipeKey3d>) {
-        if !self.compute_unavailable {
-            WorldVolumeNoise::collect(out, true);
+    fn collect_pso_recipes(&self, view: &EffectPsoView3d, out: &mut Vec<EffectPsoRecipeKey3d>) {
+        if self.config.is_some() {
+            self.recipes(view, out, !self.shadows.views.is_empty());
+        }
+    }
+    fn collect_pso_recipes_for_world(
+        &self,
+        world: &World,
+        view: &EffectPsoView3d,
+        out: &mut Vec<EffectPsoRecipeKey3d>,
+    ) {
+        if self.compute_unavailable {
+            return;
+        }
+        let mut authored = AuthoredClouds::default();
+        authored.extract(world);
+        if let Some(config) = Self::config_for(world, &mut ComponentQuery::default(), &authored)
+            && (config.density > 0.0 || authored.has_candidates())
+        {
+            self.recipes(view, out, config.shadow_strength > 0.0);
         }
     }
     fn prewarm_pso(
@@ -627,10 +739,76 @@ impl RenderFeature3d for VolumetricCloudsFeature3d {
         ctx: &EffectPsoContext3d<'_>,
         key: &EffectPsoRecipeKey3d,
     ) -> PsoPrewarmOutcome {
-        self.shared.prewarm(ctx, key)
+        use PsoPrewarmOutcome::*;
+        if key.owner != OWNER {
+            return self.shared.prewarm(ctx, key);
+        }
+        let stage = match (key.pass, key.variant) {
+            (EffectPsoPassKind::Compute, SHADOW) => None,
+            (EffectPsoPassKind::Compute, RAYMARCH) => Some(VolumeStage::Raymarch),
+            (EffectPsoPassKind::Compute, RESOLVE) => Some(VolumeStage::Resolve),
+            (EffectPsoPassKind::AfterTransparent, COMPOSITE) => {
+                let Some(target) = crate::gpu::PipelineKey::effect(key.view) else {
+                    return Unsupported;
+                };
+                Some(VolumeStage::Composite(target))
+            }
+            _ => return Unsupported,
+        };
+        if self
+            .pipelines
+            .as_ref()
+            .is_some_and(|p| p.device != *ctx.device)
+        {
+            self.clear_caches();
+        }
+        let resident = match &stage {
+            None => self.pipelines.as_ref().is_some_and(|p| p.shadow.is_some()),
+            Some(stage) => {
+                if let Some(gpu) = &mut self.gpu {
+                    match stage {
+                        VolumeStage::Composite(k) => gpu.pass.composite().resident(*k),
+                        _ => true,
+                    }
+                } else {
+                    self.pipelines
+                        .as_ref()
+                        .and_then(|p| p.volume.as_ref())
+                        .is_some_and(|p| p.resident(stage))
+                }
+            }
+        };
+        if resident {
+            return Resident { cache_hit: true };
+        }
+        if !ctx.allow_dispatch {
+            return Pending;
+        }
+        let pipelines = self
+            .pipelines
+            .get_or_insert_with(|| CloudPipelines::new(ctx.device));
+        match stage {
+            None => {
+                pipelines.shadow(ctx.pipeline_cache);
+            }
+            Some(VolumeStage::Composite(k)) if self.gpu.is_some() => {
+                self.gpu
+                    .as_mut()
+                    .unwrap()
+                    .pass
+                    .composite()
+                    .pipeline(ctx.device, CLOUD_LABEL, k);
+            }
+            Some(stage) => {
+                pipelines
+                    .volume(ctx.pipeline_cache)
+                    .ensure(ctx.device, ctx.pipeline_cache, stage)
+            }
+        }
+        Resident { cache_hit: false }
     }
     fn pso_shader_fingerprint(&self) -> [u8; 32] {
-        WorldVolumeNoise::fingerprint()
+        OWNER.shader_fingerprint(&[CLOUDS_3D(), crate::shader::builtin::CLOUDS_NOISE_3D()])
     }
 
     fn prepare_device(
@@ -809,12 +987,22 @@ impl RenderFeature3d for VolumetricCloudsFeature3d {
                 // The raymarch travels from the receiver toward the selected emitter.
                 uniform.sun_direction = (-projection.light_direction).extend(0.0).to_array();
             }
+            let pipelines = self
+                .pipelines
+                .get_or_insert_with(|| CloudPipelines::new(gpu.device()));
             let noise = self.shared.read(gpu);
             let state = self
                 .gpu
-                .get_or_insert_with(|| CloudGpu::new(gpu, &self.shared, noise));
+                .get_or_insert_with(|| CloudGpu::new(gpu, &self.shared, noise, pipelines));
             state.select_weather(gpu, self.authored.weather.as_ref())?;
-            state.project_shadow(gpu, image, residency, wind_field, &uniform)?;
+            state.project_shadow(
+                gpu,
+                pipelines.shadow(gpu.pipeline_cache()),
+                image,
+                residency,
+                wind_field,
+                &uniform,
+            )?;
         }
         Ok(())
     }
@@ -841,23 +1029,7 @@ impl RenderFeature3d for VolumetricCloudsFeature3d {
             .get_resource::<WorldOriginOffset3d>()
             .copied()
             .unwrap_or_default();
-        self.config = self
-            .query
-            .first_enabled(world, |clouds| clouds.enabled)
-            .map(|(_, settings)| settings.sanitized())
-            .map(|mut clouds| {
-                if clouds.coverage == 0.0 && self.authored.weather.is_none() {
-                    clouds.density = 0.0;
-                }
-                clouds
-            })
-            .or_else(|| {
-                self.authored.has_candidates().then(|| VolumetricClouds3d {
-                    coverage: 0.0,
-                    density: 0.0,
-                    ..Default::default()
-                })
-            });
+        self.config = Self::config_for(world, &mut self.query, &self.authored);
         self.shadows
             .capture(world, frames, self.origin, self.config);
         self.authored
@@ -926,10 +1098,13 @@ impl RenderFeature3d for VolumetricCloudsFeature3d {
             (volume_wind(wind_field), light_mask),
             &self.authored,
         );
+        let pipelines = self
+            .pipelines
+            .get_or_insert_with(|| CloudPipelines::new(gpu.device()));
         let noise = self.shared.read(gpu);
         let state = self
             .gpu
-            .get_or_insert_with(|| CloudGpu::new(gpu, &self.shared, noise));
+            .get_or_insert_with(|| CloudGpu::new(gpu, &self.shared, noise, pipelines));
         state.select_weather(gpu, self.authored.weather.as_ref())?;
         state.generate_weather(gpu);
         gpu.insert_debug_marker("world.clouds.raymarch");
@@ -975,6 +1150,7 @@ impl RenderFeature3d for VolumetricCloudsFeature3d {
 
     fn clear_caches(&mut self) {
         self.shared.clear();
+        self.pipelines = None;
         self.gpu = None;
         self.history = ViewHistory::default();
         self.presentations.clear();

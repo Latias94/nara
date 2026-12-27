@@ -128,6 +128,44 @@ mod native {
 
     #[test]
     #[ignore = "requires a native Vulkan adapter"]
+    fn monochromatic_step_drop_rejects_stale_radiance() {
+        let mut world = World::new();
+        let cameras = [TestView::orthographic(
+            world.spawn(Camera::pbr_3d()).id(),
+            4.0,
+        )];
+        let mut render = FogRenderTest::new(64, 64);
+        world.spawn(VolumetricFog3d {
+            base_density: 0.0,
+            max_distance: 8.0,
+            temporal_blend: 0.95,
+            grid_dimensions: nara_world_3d::FogGridDimensions([9, 7, 8]),
+            ..atmosphere()
+        });
+        let id = volume(
+            &mut world,
+            FogVolume3d {
+                half_extents: Vec3::splat(10.0),
+                density: 0.01,
+                albedo: nara_core::LinearRgb::BLACK,
+                emissive: (Vec3::X * 100.0).into(),
+                edge_falloff: 0.0,
+                ..Default::default()
+            },
+            Transform::from_translation(Vec3::NEG_Z * 4.0),
+            RenderLayers::DEFAULT,
+        );
+        let bright = render.draw(&world, &cameras);
+        world.get_mut::<FogVolume3d>(id).unwrap().emissive = Vec3::X.into();
+        let step = render.draw(&world, &cameras);
+        step.save("fog-monochromatic-step");
+        let reference = FogRenderTest::new(64, 64).draw(&world, &cameras);
+        assert!(bright.pixel(32, 32)[0] > reference.pixel(32, 32)[0].saturating_add(50));
+        step.assert_region_within_1lsb(&reference, 12..52, 12..52);
+    }
+
+    #[test]
+    #[ignore = "requires a native Vulkan adapter"]
     fn equal_density_hue_flip_rejects_history_immediately() {
         let mut world = World::new();
         let cameras = [TestView::orthographic(
@@ -175,6 +213,8 @@ mod native {
             4.0,
         )];
         let mut render = FogRenderTest::new(192, 128);
+        let bindings = nara_world_3d::FroxelBindingStats::default();
+        world.insert_resource(bindings.clone());
         world.spawn(VolumetricFog3d {
             base_density: 0.0,
             max_distance: 8.0,
@@ -238,8 +278,10 @@ mod native {
         assert_eq!(local.work.created_buffer_calls, 0);
         assert_eq!(local.work.created_texture_calls, 0);
         assert_eq!(local.work.created_pipeline_calls, 0);
-        // The report includes the renderer's other passes. Compare with the same
-        // active fog pass and attachments before enabling noise.
+        // The whole renderer currently creates one unrelated group per frame.
+        // Require zero froxel creations independently of that baseline.
+        let warmed = bindings.created();
+        assert!(warmed >= 4);
         for _ in 0..4 {
             let steady = render.draw(&world, &cameras);
             assert_eq!(steady.work.created_buffer_calls, 0);
@@ -248,6 +290,13 @@ mod native {
             assert_eq!(
                 steady.work.total_bind_group_calls(),
                 clear.work.total_bind_group_calls()
+            );
+            assert_eq!(steady.fog_passes, 1);
+            assert_eq!(bindings.created() - warmed, 0);
+            assert!(
+                steady.work.total_bind_group_calls() <= 1,
+                "{:?}",
+                steady.work
             );
         }
     }
@@ -302,6 +351,19 @@ mod native {
         use nara_world_3d::{VolumetricCloudsFeature3d, VolumetricFogFeature3d};
         let mut fog = VolumetricFogFeature3d::default();
         let mut clouds = VolumetricCloudsFeature3d::default();
+        let mut water = nara_world_3d::WaterFeature3d::default();
+        let mut world = World::new();
+        world.spawn(VolumetricFog3d::default());
+        world.spawn(VolumetricClouds3d::default());
+        world.spawn((
+            nara_world_3d::Water3d {
+                wave_model: nara_world_3d::WaterWaveModel::FftSpectrum(Default::default()),
+                ..Default::default()
+            },
+            GlobalTransform::IDENTITY,
+            InheritedVisibility::VISIBLE,
+        ));
+        world.spawn(nara_world_3d::River3d::default());
         let instance = || {
             wgpu::Instance::new(wgpu::InstanceDescriptor {
                 backends: wgpu::Backends::VULKAN,
@@ -314,6 +376,7 @@ mod native {
                 // Gpu3dPass clears all owners when changing epochs across instances.
                 fog.clear_caches();
                 clouds.clear_caches();
+                water.clear_caches();
             }
             let gpu = GpuContext::request(instance, None).unwrap();
             let device = gpu.device();
@@ -328,11 +391,15 @@ mod native {
                 pipeline_cache: None,
                 allow_dispatch: false,
             };
-            for (feature, expected) in [(&mut fog as &mut dyn RenderFeature3d, 6), (&mut clouds, 2)]
-            {
+            for (feature, expected) in [
+                (&mut fog as &mut dyn RenderFeature3d, 6),
+                (&mut clouds, 7),
+                (&mut water, 10),
+            ] {
                 let mut recipes = Vec::new();
                 for sample_count in [1, 4] {
-                    feature.collect_pso_recipes(
+                    feature.collect_pso_recipes_for_world(
+                        &world,
                         &EffectPsoView3d {
                             color_format: wgpu::TextureFormat::Rgba16Float,
                             depth_format: Some(wgpu::TextureFormat::Depth32Float),

@@ -2,7 +2,7 @@ use nara_render_core::gpu::{GpuAllocationId, GpuByteBudget};
 use std::collections::{HashMap, VecDeque};
 
 use nara_ecs::{Entity, World};
-use nara_render_3d::{RenderFeature3dPrepare, RenderFeature3dView};
+use nara_render_3d::{EffectPsoView3d, RenderFeature3dPrepare};
 use nara_render_core::{
     Extent2d, RenderFramePacket, RenderViewId,
     gpu::{PooledTextureDescriptor, WgpuRenderError, bind_group},
@@ -304,13 +304,125 @@ impl<K: Eq + std::hash::Hash, V> WaterPipelines<K, V> {
 #[path = "../../tests/unit/water_pipelines.rs"]
 mod water_pipelines;
 
-pub(super) struct WaterGpu {
+pub(super) struct WaterPipelineCache {
+    pub(super) device: wgpu::Device,
     surface_layout: wgpu::BindGroupLayout,
     pipeline_layout: wgpu::PipelineLayout,
     shader: wgpu::ShaderModule,
     pipeline_cache: Option<wgpu::PipelineCache>,
     pipelines: WaterPipelines<WaterPipelineKey, wgpu::RenderPipeline>,
     pub(super) lighting: WorldLighting,
+    pub(super) foam: Option<FoamCompute>,
+    pub(super) ocean_compute: Option<OceanCompute>,
+}
+impl WaterPipelineCache {
+    pub(super) fn new(
+        device: &wgpu::Device,
+        pipeline_cache: Option<&wgpu::PipelineCache>,
+        scene_lighting: &wgpu::BindGroupLayout,
+    ) -> Self {
+        let lighting = WorldLighting::new(device);
+        let surface_layout = device.create_bind_group_layout(&wgpu::BindGroupLayoutDescriptor {
+            label: Some(WATER_LABEL),
+            entries: &surface_entries(),
+        });
+        let pipeline_layout = device.create_pipeline_layout(&wgpu::PipelineLayoutDescriptor {
+            label: Some(WATER_LABEL),
+            bind_group_layouts: &[
+                Some(&surface_layout),
+                Some(&lighting.layout),
+                None,
+                Some(scene_lighting),
+            ],
+            immediate_size: 0,
+        });
+        Self {
+            device: device.clone(),
+            surface_layout,
+            pipeline_layout,
+            shader: shader_module(device, WATER_LABEL, WATER_3D()),
+            pipeline_cache: pipeline_cache.cloned(),
+            pipelines: WaterPipelines::new(),
+            lighting,
+            foam: None,
+            ocean_compute: None,
+        }
+    }
+    pub(super) fn resident(
+        &self,
+        target: PipelineKey,
+        river: bool,
+        hook: Option<&super::surface::Shader>,
+    ) -> bool {
+        let key = WaterPipelineKey { target, river };
+        match hook {
+            None => self.pipelines.stock.contains_key(&key),
+            Some(shader) => self
+                .pipelines
+                .custom
+                .iter()
+                .any(|(k, d, _)| *k == key && *d == shader.digest),
+        }
+    }
+    pub(super) fn pipeline(
+        &mut self,
+        device: &wgpu::Device,
+        view: EffectPsoView3d,
+        river: bool,
+        hook: Option<&super::surface::Shader>,
+    ) -> wgpu::RenderPipeline {
+        let key = WaterPipelineKey {
+            target: PipelineKey::effect(view).unwrap(),
+            river,
+        };
+        self.pipelines
+            .get_or_create(key, hook.map(|shader| shader.digest), || {
+                let custom = hook.map(|hook| shader_module(device, WATER_LABEL, hook.source()));
+                let shader = custom.as_ref().unwrap_or(&self.shader);
+                nara_render_core::gpu::GpuContext::create_render_pipeline(
+                    device,
+                    &wgpu::RenderPipelineDescriptor {
+                        label: Some(WATER_LABEL),
+                        layout: Some(&self.pipeline_layout),
+                        vertex: wgpu::VertexState {
+                            module: shader,
+                            entry_point: Some("vs_main"),
+                            compilation_options: Default::default(),
+                            buffers: if river {
+                                &[Some(super::river::VERTEX_LAYOUT)]
+                            } else {
+                                &[Some(super::river::GRID_VERTEX_LAYOUT)]
+                            },
+                        },
+                        primitive: Default::default(),
+                        depth_stencil: Some(wgpu::DepthStencilState {
+                            format: view.depth_format.unwrap(),
+                            depth_write_enabled: Some(true),
+                            depth_compare: Some(wgpu::CompareFunction::GreaterEqual),
+                            stencil: Default::default(),
+                            bias: Default::default(),
+                        }),
+                        multisample: wgpu::MultisampleState {
+                            count: view.sample_count,
+                            ..Default::default()
+                        },
+                        fragment: Some(wgpu::FragmentState {
+                            module: shader,
+                            entry_point: Some("fs_main"),
+                            compilation_options: Default::default(),
+                            targets: &[Some(view.color_format.into())],
+                        }),
+                        multiview_mask: None,
+                        cache: self.pipeline_cache.as_ref(),
+                    },
+                )
+            })
+            .clone()
+    }
+}
+
+pub(super) struct WaterGpu {
+    pub(super) cache: WaterPipelineCache,
     parameters: Option<wgpu::Buffer>,
     pub(super) bindings: VecDeque<WaterBindings>,
     sampler: wgpu::Sampler,
@@ -319,7 +431,6 @@ pub(super) struct WaterGpu {
     pub(super) flat_hydrology: wgpu::TextureView,
     pub(super) grid_vertex_defaults: wgpu::Buffer,
     grids: WaterGridCache<WaterGrid>,
-    ocean_compute: Option<OceanCompute>,
     pub(super) oceans: HashMap<Entity, OceanMaps>,
     ocean_budget: GpuByteBudget,
     frame: u64,
@@ -372,24 +483,9 @@ fn webgpu_core_water_layout() {
 impl WaterGpu {
     pub(super) fn new(
         gpu: &mut RenderFeature3dPrepare<'_, '_>,
-        scene_lighting: &wgpu::BindGroupLayout,
+        mut cache: WaterPipelineCache,
     ) -> Self {
         let device = gpu.device();
-        let lighting = WorldLighting::new(device);
-        let surface_layout = device.create_bind_group_layout(&wgpu::BindGroupLayoutDescriptor {
-            label: Some(WATER_LABEL),
-            entries: &surface_entries(),
-        });
-        let pipeline_layout = device.create_pipeline_layout(&wgpu::PipelineLayoutDescriptor {
-            label: Some(WATER_LABEL),
-            bind_group_layouts: &[
-                Some(&surface_layout),
-                Some(&lighting.layout),
-                None,
-                Some(scene_lighting),
-            ],
-            immediate_size: 0,
-        });
         let sampler = device.create_sampler(&wgpu::SamplerDescriptor {
             label: Some("nara_water3d_clamp"),
             mag_filter: wgpu::FilterMode::Linear,
@@ -415,14 +511,12 @@ impl WaterGpu {
             usage: wgpu::BufferUsages::VERTEX,
             mapped_at_creation: false,
         });
-        let pipeline_cache = gpu.pipeline_cache();
+        let foam = cache
+            .foam
+            .take()
+            .unwrap_or_else(|| FoamCompute::new(device, gpu.pipeline_cache()));
         Self {
-            surface_layout,
-            pipeline_layout,
-            shader: shader_module(device, WATER_LABEL, WATER_3D()),
-            pipeline_cache: pipeline_cache.cloned(),
-            pipelines: WaterPipelines::new(),
-            lighting,
+            cache,
             parameters: None,
             bindings: VecDeque::new(),
             sampler,
@@ -431,69 +525,12 @@ impl WaterGpu {
             flat_ocean,
             grid_vertex_defaults,
             grids: WaterGridCache::new(WATER_GRID_CACHE_BYTES),
-            ocean_compute: None,
             oceans: HashMap::new(),
             ocean_budget: GpuByteBudget::new(OCEAN_BUDGET_BYTES),
             frame: 0,
-            foam: FoamCompute::new(device, pipeline_cache),
+            foam,
             foam_frames: Vec::new(),
         }
-    }
-
-    pub(super) fn pipeline(
-        &mut self,
-        device: &wgpu::Device,
-        view: &RenderFeature3dView<'_>,
-        river: bool,
-        hook: Option<&super::surface::Shader>,
-    ) -> wgpu::RenderPipeline {
-        let key = WaterPipelineKey {
-            target: view.into(),
-            river,
-        };
-        self.pipelines
-            .get_or_create(key, hook.map(|shader| shader.digest), || {
-                let custom = hook.map(|hook| shader_module(device, WATER_LABEL, hook.source()));
-                let shader = custom.as_ref().unwrap_or(&self.shader);
-                nara_render_core::gpu::GpuContext::create_render_pipeline(
-                    device,
-                    &wgpu::RenderPipelineDescriptor {
-                        label: Some(WATER_LABEL),
-                        layout: Some(&self.pipeline_layout),
-                        vertex: wgpu::VertexState {
-                            module: shader,
-                            entry_point: Some("vs_main"),
-                            compilation_options: Default::default(),
-                            buffers: if river {
-                                &[Some(super::river::VERTEX_LAYOUT)]
-                            } else {
-                                &[Some(super::river::GRID_VERTEX_LAYOUT)]
-                            },
-                        },
-                        primitive: Default::default(),
-                        depth_stencil: Some(wgpu::DepthStencilState {
-                            format: view.depth_format,
-                            depth_write_enabled: Some(true),
-                            depth_compare: Some(wgpu::CompareFunction::GreaterEqual),
-                            stencil: Default::default(),
-                            bias: Default::default(),
-                        }),
-                        multisample: wgpu::MultisampleState {
-                            count: view.sample_count,
-                            ..Default::default()
-                        },
-                        fragment: Some(wgpu::FragmentState {
-                            module: shader,
-                            entry_point: Some("fs_main"),
-                            compilation_options: Default::default(),
-                            targets: &[Some(view.color_format.into())],
-                        }),
-                        multiview_mask: None,
-                        cache: self.pipeline_cache.as_ref(),
-                    },
-                )
-            })
-            .clone()
     }
 
     pub(super) fn upload_parameters(
@@ -559,7 +596,7 @@ impl WaterGpu {
 
     pub(super) fn finish_frame(&mut self, submitted: bool) {
         self.grids.finish_frame();
-        self.lighting.finish_frame();
+        self.cache.lighting.finish_frame();
         // Successful targets are published by finish_target after extraction settles.
         if !submitted {
             for maps in self.oceans.values_mut() {
@@ -610,8 +647,12 @@ impl WaterGpu {
                 self.bindings.clear();
             };
             let compute = self
+                .cache
                 .ocean_compute
-                .get_or_insert_with(|| OceanCompute::new(gpu.device(), gpu.pipeline_cache()));
+                .get_or_insert_with(|| OceanCompute::new(gpu.device()));
+            for i in 0..OceanCompute::ENTRIES.len() {
+                compute.ensure(gpu.device(), gpu.pipeline_cache(), i);
+            }
             self.oceans.insert(
                 entity,
                 OceanMaps::new(gpu, compute, config.resolution, reservation),
@@ -633,7 +674,8 @@ impl WaterGpu {
         gpu.retain_for_submission(maps.reservation.clone());
         maps.update(
             gpu,
-            self.ocean_compute
+            self.cache
+                .ocean_compute
                 .as_ref()
                 .expect("ocean compute pipelines"),
             uniform,
@@ -819,7 +861,7 @@ impl WaterBindings {
             wake_entry(9, parameters),
             texture_entry(10, hydrology),
         ];
-        let group = bind_group(device, WATER_LABEL, &state.surface_layout, &entries);
+        let group = bind_group(device, WATER_LABEL, &state.cache.surface_layout, &entries);
         let compute = bind_group(
             device,
             FOAM_LABEL,

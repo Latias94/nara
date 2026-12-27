@@ -145,6 +145,10 @@ pub enum ShaderGraphError {
 use ShaderGraphError as Error;
 use ShaderNodeOp::*;
 impl ShaderNodeOp {
+    /// Output nodes terminate a stage and cannot supply another node's input.
+    pub fn provides_output(&self, index: u8) -> bool {
+        index == 0 && !matches!(self, SurfaceOutput { .. } | VertexDisplaceOutput { .. })
+    }
     pub fn inputs(&self) -> Vec<Port> {
         match *self {
             Add(a, b) | Sub(a, b) | Mul(a, b) | Div(a, b) | Pow(a, b) | Dot(a, b) | Cross(a, b) => {

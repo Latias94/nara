@@ -1410,3 +1410,37 @@ fn graph_diagnostics_reach_shader_check_verify_and_inspect() {
         );
     }
 }
+
+#[test]
+fn inspect_preserves_ambiguous_graph_paths() {
+    let dir = tempfile::tempdir().unwrap();
+    let root = dir.path();
+    std::fs::create_dir_all(root.join("assets/assets")).unwrap();
+    std::fs::write(
+        root.join("nara.toml"),
+        "[project]\nname='Graph'\nversion='1.0.0'\n",
+    )
+    .unwrap();
+    let target = "assets/effect.vfxgraph.ron";
+    for (i, path) in [target.to_owned(), format!("assets/{target}")]
+        .iter()
+        .enumerate()
+    {
+        std::fs::write(root.join(path), r#"(schema:1,emitters:{"spark":()})"#).unwrap();
+        std::fs::write(root.join(format!("{path}.meta")), format!(r#"(id:"0193f300-657f-7000-8000-00000000050{i}",importer:"nara.vfx-graph",settings:())"#)).unwrap();
+    }
+    let cancelled = AtomicBool::new(false);
+    let result = Tool::Inspect.execute(
+        root,
+        &McpOptions::default(),
+        None,
+        json!({"kind":"asset","target":target}),
+        &ToolControl::new(&cancelled, TOOL_TIMEOUT),
+    );
+    assert!(!result.ok);
+    assert_eq!(
+        result.value["diagnostics"][0]["code"], "nara.manifest.ambiguous_delivery_path",
+        "{}",
+        result.value
+    );
+}

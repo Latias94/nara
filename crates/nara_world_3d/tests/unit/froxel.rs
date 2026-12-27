@@ -7,8 +7,12 @@ use nara_render_3d::{EffectPsoView3d, RenderFeature3d};
 
 #[test]
 fn recipes_deduplicate_shared_and_attachment_independent_pipelines() {
-    let fog = VolumetricFogFeature3d::default();
-    let clouds = crate::VolumetricCloudsFeature3d::default();
+    let mut world = nara_ecs::World::new();
+    let noise = crate::gpu::volume_noise::WorldVolumeNoise::default();
+    let fog = VolumetricFogFeature3d::with_noise(noise.clone());
+    let clouds = crate::VolumetricCloudsFeature3d::with_noise(noise);
+    world.spawn(crate::VolumetricFog3d::default());
+    world.spawn(crate::VolumetricClouds3d::default());
     let mut keys = Vec::new();
     for sample_count in [1, 4, 1] {
         let view = EffectPsoView3d {
@@ -16,10 +20,18 @@ fn recipes_deduplicate_shared_and_attachment_independent_pipelines() {
             depth_format: Some(wgpu::TextureFormat::Depth32Float),
             sample_count,
         };
-        fog.collect_pso_recipes(&view, &mut keys);
-        clouds.collect_pso_recipes(&view, &mut keys);
+        fog.collect_pso_recipes_for_world(&world, &view, &mut keys);
+        clouds.collect_pso_recipes_for_world(&world, &view, &mut keys);
     }
-    assert_eq!(keys.len(), 7);
+    assert_eq!(keys.len(), 12);
+    let independent = crate::VolumetricCloudsFeature3d::default();
+    let view = keys.last().unwrap().view;
+    independent.collect_pso_recipes_for_world(&world, &view, &mut keys);
+    assert_eq!(keys.len(), 14); // both independent compute recipes survive
+    assert_eq!(
+        clouds.pso_shader_fingerprint(),
+        independent.pso_shader_fingerprint()
+    );
     assert_ne!(fog.pso_shader_fingerprint(), [0; 32]);
     assert_ne!(
         fog.pso_shader_fingerprint(),
@@ -120,4 +132,124 @@ fn jittered_reverse_z_and_non_linear_slices_cover_all_samples() {
             }
         }
     }
+}
+
+#[test]
+fn narrow_depth_range_includes_slice_eleven_before_tile_boundary() {
+    let (near, far) = (1000.0_f32, 1000.01_f32);
+    let log = ((far - near) / near).ln_1p();
+    let sample = near * (11.5 / 128.0 * log).exp();
+    let front = near + 15.0 * (near.next_up() - near);
+    assert!(sample >= front);
+    assert!((front / near).ln() / log * 128.0 > 12.01);
+    let grid = [8, 8, 128];
+    let bounds = Aabb3d::new(Vec3::new(-1.0, -1.0, -far), Vec3::new(1.0, 1.0, -front)).unwrap();
+    let mut masks = vec![TileMask::default(); tile_count(grid)];
+    build_masks(
+        &mut masks,
+        grid,
+        Mat4::IDENTITY,
+        [near, far, 1.0, log],
+        std::iter::once(bounds),
+    );
+    assert_eq!(bytemuck::cast::<_, [u32; 2]>(masks[11 / 4]), [1, 0]);
+}
+
+#[test]
+fn world_recipes_require_active_media_and_match_linked_sources() {
+    use crate::{VolumetricCloudsFeature3d, WaterFeature3d, shader::builtin::*};
+    use nara_render_3d::EffectPsoOwnerId;
+    use nara_scene::spatial::{GlobalTransform, InheritedVisibility};
+    let mut world = nara_ecs::World::new();
+    let fog = VolumetricFogFeature3d::default();
+    let clouds = VolumetricCloudsFeature3d::default();
+    let water = WaterFeature3d::default();
+    let view = EffectPsoView3d {
+        color_format: wgpu::TextureFormat::Rgba16Float,
+        depth_format: Some(wgpu::TextureFormat::Depth32Float),
+        sample_count: 1,
+    };
+    let collect = |world: &nara_ecs::World| {
+        let mut keys = vec![];
+        fog.collect_pso_recipes_for_world(world, &view, &mut keys);
+        clouds.collect_pso_recipes_for_world(world, &view, &mut keys);
+        water.collect_pso_recipes_for_world(world, &view, &mut keys);
+        keys
+    };
+    assert!(collect(&world).is_empty());
+    world.spawn(crate::VolumetricFog3d {
+        enabled: false,
+        ..Default::default()
+    });
+    world.spawn((
+        crate::VolumetricFog3d::default(),
+        nara_render_data::RenderLayers::NONE,
+    ));
+    world.spawn((
+        crate::FogVolume3d {
+            half_extents: Vec3::ZERO,
+            ..Default::default()
+        },
+        GlobalTransform::IDENTITY,
+        InheritedVisibility::VISIBLE,
+    ));
+    world.spawn(crate::VolumetricClouds3d {
+        coverage: 0.0,
+        ..Default::default()
+    });
+    world.spawn((
+        crate::Water3d::default(),
+        GlobalTransform::IDENTITY,
+        InheritedVisibility::HIDDEN,
+    ));
+    world.spawn((
+        crate::Water3d {
+            size: nara_core::Vec2::ZERO,
+            ..Default::default()
+        },
+        GlobalTransform::IDENTITY,
+        InheritedVisibility::VISIBLE,
+    ));
+    world.spawn(crate::River3d {
+        hydrology_only: true,
+        ..Default::default()
+    });
+    assert!(collect(&world).is_empty());
+    world.spawn((
+        crate::FogVolume3d::default(),
+        GlobalTransform::IDENTITY,
+        InheritedVisibility::VISIBLE,
+    ));
+    assert_eq!(collect(&world).len(), 5);
+    world.spawn((
+        crate::Water3d::default(),
+        GlobalTransform::IDENTITY,
+        InheritedVisibility::VISIBLE,
+    ));
+    assert_eq!(collect(&world).len(), 7);
+    world.spawn(crate::River3d::default());
+    assert_eq!(collect(&world).len(), 8);
+    let hook = crate::WaterSurfaceHook::from_wgsl(
+        "fn water_surface(input: WaterSurfaceInput) -> vec3f { return input.base_color * 0.5; }",
+    );
+    assert!(hook.diagnostic().is_none());
+    world.spawn((
+        crate::Water3d::default(),
+        GlobalTransform::IDENTITY,
+        InheritedVisibility::VISIBLE,
+        hook,
+    ));
+    assert_eq!(collect(&world).len(), 9);
+    assert_eq!(
+        clouds.pso_shader_fingerprint(),
+        EffectPsoOwnerId("nara.world.clouds").shader_fingerprint(&[CLOUDS_3D(), CLOUDS_NOISE_3D()])
+    );
+    assert_eq!(
+        water.pso_shader_fingerprint(),
+        EffectPsoOwnerId("nara.world.water").shader_fingerprint(&[
+            WATER_3D(),
+            WATER_CUSTOM(),
+            FFT_OCEAN_3D()
+        ])
+    );
 }
