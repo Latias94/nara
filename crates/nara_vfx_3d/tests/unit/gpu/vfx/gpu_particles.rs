@@ -1242,6 +1242,7 @@ fn particle_prewarm_uses_one_physical_pipeline_per_cold_dispatch() {
         entries: &nara_render_3d::scene_lighting_layout_entries(),
     });
     let mut context = EffectPsoContext3d {
+        per_sample_shading: false,
         device,
         scene_lighting_layout: Some(&scene),
         pipeline_cache: None,

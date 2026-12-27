@@ -76,3 +76,36 @@ fn streamable_decal_fetches_logical_mip_zero() {
         vec![[positive_half(1.); 4]; 4]
     );
 }
+
+#[test]
+fn only_albedo_unpremultiplies_in_linear_space_with_black_at_zero_alpha() {
+    for space in [ImageColorSpace::Linear, ImageColorSpace::Srgb] {
+        let image = ImageAsset::new(
+            ImageExtent::new(2, 1),
+            ImageFormat::Rgba8,
+            space,
+            vec![64, 32, 0, 128, 16, 32, 64, 0],
+        )
+        .unwrap()
+        .try_with_flags(ImageFlags::PREMULTIPLIED_ALPHA)
+        .unwrap();
+        let color = DecalPixels::new(&image, DecalTextureRole3d::Albedo).unwrap();
+        let r = if space == ImageColorSpace::Srgb {
+            Color::from_srgb_u8(64, 32, 0, 128).r
+        } else {
+            64. / 255.
+        };
+        assert_eq!(color.pixels[0][0], positive_half(r / (128. / 255.)));
+        assert_eq!(color.pixels[0][3], positive_half(128. / 255.));
+        assert_eq!(color.pixels[1], [0; 4]);
+        for role in [
+            DecalTextureRole3d::Orm,
+            DecalTextureRole3d::Normal,
+            DecalTextureRole3d::NormalRg,
+        ] {
+            let data = DecalPixels::new(&image, role).unwrap();
+            assert_eq!(data.pixels[0][0], positive_half(64. / 255.));
+            assert_eq!(data.pixels[1][0], positive_half(16. / 255.));
+        }
+    }
+}

@@ -1,9 +1,7 @@
 use std::sync::Arc;
 
 #[cfg(feature = "mip-bake")]
-use block_compression::{
-    BC7Settings, CompressionVariant, decode::decompress_blocks_as_rgba8, encode::compress_rgba8,
-};
+use block_compression::{BC7Settings, CompressionVariant, encode::compress_rgba8};
 
 #[cfg(feature = "mip-bake")]
 use super::ImageFormat;
@@ -75,24 +73,6 @@ pub(super) fn bc_variant(format: ImageFormat) -> Result<CompressionVariant, Imag
         ImageFormat::Bc7 => Ok(CompressionVariant::BC7(BC7Settings::alpha_basic())),
         _ => Err(ImageAssetCreateError::UnsupportedBlockCodec { format }),
     }
-}
-
-#[cfg(feature = "mip-bake")]
-pub(super) fn decode_blocks(
-    extent: ImageExtent,
-    blocks: &[u8],
-    format: ImageFormat,
-) -> Result<Vec<u8>, ImageAssetCreateError> {
-    let variant = bc_variant(format)?;
-    let mut rgba = vec![0; extent.pixel_count() as usize * 4];
-    decompress_blocks_as_rgba8(variant, extent.width, extent.height, blocks, &mut rgba);
-    if matches!(format, ImageFormat::Bc4 | ImageFormat::Bc5) {
-        // Missing alpha in an R or RG texture samples as one on the GPU.
-        for pixel in rgba.as_chunks_mut::<4>().0 {
-            pixel[3] = u8::MAX;
-        }
-    }
-    Ok(rgba)
 }
 
 #[derive(Clone, Copy, PartialEq, Eq)]

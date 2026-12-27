@@ -1,3 +1,15 @@
+pub(super) fn reads_uv0(mut source: &str) -> bool {
+    let mut member = false;
+    while let Some(token) = next_token(&mut source) {
+        if member && token == "uv0" {
+            return true;
+        }
+        member = token == ".";
+    }
+    false
+}
+
+#[cfg(feature = "shader-reflect")]
 // Naga still parses and validates the complete assembled shader. Detect declaration names
 // before assembly, when WGSL's lexical shadowing cannot silently redirect stock references.
 pub(super) fn declarations(source: &str) -> impl Iterator<Item = (&str, &str, usize)> {
@@ -24,6 +36,7 @@ pub(super) fn declarations(source: &str) -> impl Iterator<Item = (&str, &str, us
     })
 }
 
+#[cfg(feature = "shader-reflect")]
 pub(super) fn specialization_identifier(source: &str) -> Option<(&str, usize)> {
     let mut rest = source;
     while let Some(token) = next_token(&mut rest) {

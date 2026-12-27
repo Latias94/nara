@@ -25,7 +25,7 @@ const BYTES_PER_TEXEL: u64 = 8;
 const IDLE_EVICT_FRAMES: u32 = 8;
 const SHRINK_HYSTERESIS_FRAMES: u32 = 60;
 
-/// A baked page or cookie image competing for the shared light atlas.
+/// A baked page, cookie or decal texture competing for the shared light atlas.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
 pub enum LightAtlasSource {
     Lightmap {
@@ -35,7 +35,7 @@ pub enum LightAtlasSource {
     Cookie(ImageContentHash),
     Decal {
         hash: ImageContentHash,
-        linear_data: bool,
+        role: DecalTextureRole3d,
     },
 }
 
@@ -50,7 +50,7 @@ impl LightAtlasSource {
     fn order(self) -> (u64, u32, [u8; 32]) {
         match self {
             Self::Lightmap { generation, layer } => (generation, layer, [0; 32]),
-            Self::Decal { hash, linear_data } => (0, 1 + u32::from(linear_data), hash.as_bytes()),
+            Self::Decal { hash, role } => (0, 1 + role as u32, hash.as_bytes()),
             Self::Cookie(hash) => (0, 0, hash.as_bytes()),
         }
     }
@@ -93,6 +93,9 @@ pub struct LightAtlasDrop {
 #[derive(Debug, Default, PartialEq, Eq)]
 pub struct LightAtlasAdmission {
     pub admitted_sources: usize,
+    pub admitted_lightmaps: usize,
+    pub admitted_cookies: usize,
+    pub admitted_decals: usize,
     pub resident_bytes: u64,
     pub dropped: Vec<LightAtlasDrop>,
     /// Visible mesh entities whose explicit atlas reference failed to resolve.
@@ -118,7 +121,10 @@ pub(super) fn decal_images(
     use DecalTextureRole3d::*;
     [
         (item.albedo_texture.as_ref(), Albedo),
-        (item.normal_texture.as_ref(), Normal),
+        (
+            item.normal_texture.as_ref(),
+            if item.normal_rg { NormalRg } else { Normal },
+        ),
         (item.orm_texture.as_ref(), Orm),
     ]
     .map(|(image, role)| {
@@ -126,7 +132,7 @@ pub(super) fn decal_images(
             (
                 LightAtlasSource::Decal {
                     hash: image.content_hash(),
-                    linear_data: role != Albedo,
+                    role,
                 },
                 image,
                 role,
@@ -462,8 +468,19 @@ impl LightmapCache {
                 location: None,
             });
         }
+        let (mut admitted_lightmaps, mut admitted_cookies, mut admitted_decals) = (0, 0, 0);
+        for source in self.regions.keys() {
+            match source {
+                LightAtlasSource::Lightmap { .. } => admitted_lightmaps += 1,
+                LightAtlasSource::Cookie(_) => admitted_cookies += 1,
+                LightAtlasSource::Decal { .. } => admitted_decals += 1,
+            }
+        }
         self.report = LightAtlasAdmission {
             admitted_sources: self.regions.len(),
+            admitted_lightmaps,
+            admitted_cookies,
+            admitted_decals,
             resident_bytes: array_bytes(size),
             dropped,
             unresolved_lightmaps,

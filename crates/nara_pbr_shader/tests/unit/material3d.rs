@@ -1127,3 +1127,21 @@ fn lowered_wesl_cannot_access_engine_specialization() {
         Err(ShaderCompileError::ReservedName { .. })
     ));
 }
+
+#[test]
+fn uv0_reads_survive_nm3s_and_ignore_stock_code_and_comments() {
+    for (source, expected) in [
+        (SURFACE.replace("input.uv0", "input . /* uv */ uv0"), true),
+        (format!("/* input.uv0 */ {VERTEX} // input.uv0"), false),
+    ] {
+        let compiled = material(&source).unwrap();
+        assert_eq!(compiled.reads_mesh_uv0(), expected);
+        let bytes = Shader3dAsset::from_compiled(compiled)
+            .encode_cooked()
+            .unwrap();
+        assert_eq!(
+            Shader3dAsset::from_cooked(&bytes).unwrap().reads_mesh_uv0(),
+            expected
+        );
+    }
+}

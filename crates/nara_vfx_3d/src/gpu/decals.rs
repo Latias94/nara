@@ -105,6 +105,7 @@ impl DecalScene {
                     distance_fade: decal.distance_fade,
                     albedo_texture: resolve(m.albedo_texture.as_ref().or(slot)),
                     normal_texture: resolve(m.normal_texture.as_ref()),
+                    normal_rg: m.normal_rg,
                     orm_texture: resolve(m.orm_texture.as_ref()),
                     roughness: m.roughness,
                     metallic: m.metallic,

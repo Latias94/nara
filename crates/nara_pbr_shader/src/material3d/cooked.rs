@@ -37,6 +37,11 @@ pub struct Shader3dAsset(CompiledMaterial3d);
 
 impl Shader3dAsset {
     #[must_use]
+    pub fn reads_mesh_uv0(&self) -> bool {
+        self.compiled().reads_mesh_uv0()
+    }
+
+    #[must_use]
     pub const fn from_compiled(compiled: CompiledMaterial3d) -> Self {
         Self(compiled)
     }

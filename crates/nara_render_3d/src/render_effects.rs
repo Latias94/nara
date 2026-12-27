@@ -68,6 +68,8 @@ pub struct EffectPsoContext3d<'a> {
     pub device: &'a wgpu::Device,
     pub scene_lighting_layout: Option<&'a wgpu::BindGroupLayout>,
     pub pipeline_cache: Option<&'a wgpu::PipelineCache>,
+    /// Adapter support for sample-rate shading, independent of the requested sample count.
+    pub per_sample_shading: bool,
     /// False when polling validation without a cold-dispatch slot.
     pub allow_dispatch: bool,
 }
@@ -114,6 +116,15 @@ pub trait RenderEffects3d: Send + Sync + 'static {
     }
     fn needs_scene_lighting(&self) -> bool {
         false
+    }
+
+    /// Reports lighting demand before extraction for this target.
+    fn inspect_lighting_demand(&self, _world: &World, _target: RenderTarget) -> bool {
+        false
+    }
+
+    fn needs_scene_lighting_for_target(&self, _target: RenderTarget) -> bool {
+        self.needs_scene_lighting()
     }
 
     fn collect_pso_recipes(

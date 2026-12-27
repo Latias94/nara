@@ -322,6 +322,7 @@ mod native {
                 entries: &nara_render_3d::scene_lighting_layout_entries(),
             });
             let mut ctx = EffectPsoContext3d {
+                per_sample_shading: false,
                 device,
                 scene_lighting_layout: Some(&layout),
                 pipeline_cache: None,

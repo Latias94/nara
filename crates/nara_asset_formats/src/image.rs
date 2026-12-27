@@ -2,6 +2,7 @@
 
 use std::{fmt, sync::Arc};
 
+mod bc;
 #[cfg(feature = "cooked-portable")]
 mod cooked;
 #[cfg(any(feature = "image-import", feature = "heightfield-import"))]

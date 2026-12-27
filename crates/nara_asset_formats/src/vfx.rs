@@ -8,6 +8,7 @@ use nara_core::{
 use std::collections::BTreeSet;
 
 pub const MAX_VFX_EFFECT_BYTES: usize = 4 * 1024 * 1024;
+pub const MAX_CPU_VFX_EMITTER_CAPACITY: u32 = 4_096;
 pub const VFX_EFFECT_ABI: u16 = 1;
 const MAX_EMITTERS: usize = 256;
 const MAX_PARAMETERS: usize = 256;
@@ -28,6 +29,7 @@ use VfxEffect3dError::Invalid;
 #[derive(Clone, Copy, Debug, PartialEq)]
 #[cfg_attr(feature = "reflect", derive(nara_reflect::SchemaValue))]
 #[cfg_attr(feature = "serde", derive(serde::Serialize, serde::Deserialize))]
+#[cfg_attr(feature = "serde", serde(deny_unknown_fields))]
 pub enum VfxParameterValue3d {
     #[cfg_attr(feature = "reflect", schema(discriminant = 0))]
     Float { value: f32 },
@@ -384,11 +386,41 @@ impl VfxEffect3dDescriptor {
             {
                 return Err(Invalid("emitter"));
             }
+            match e.renderer {
+                VfxRendererKind3d::Mesh if e.mesh.is_none() => {
+                    return Err(Invalid("mesh renderer requires a mesh"));
+                }
+                VfxRendererKind3d::Atlas if e.texture.is_none() => {
+                    return Err(Invalid("atlas renderer requires a texture"));
+                }
+                VfxRendererKind3d::Ribbon
+                    if e.trail.is_none() || self.policy != VfxSimulationPolicy3d::GpuVisual =>
+                {
+                    return Err(Invalid(
+                        "ribbon renderer requires a trail and GpuVisual simulation",
+                    ));
+                }
+                _ => {}
+            }
+            let c = e.collision;
+            if self.policy == VfxSimulationPolicy3d::CpuFixedDeterministic {
+                if e.capacity > MAX_CPU_VFX_EMITTER_CAPACITY {
+                    return Err(Invalid("CPU emitter capacity exceeds 4096"));
+                }
+                if !e.sub_emitters.is_empty() {
+                    return Err(Invalid("CPU simulation does not support sub-emitters"));
+                }
+                if e.trail.is_some() {
+                    return Err(Invalid("CPU simulation does not support trails"));
+                }
+                if c.depth || c.terrain || c.analytical {
+                    return Err(Invalid("CPU simulation does not support collisions"));
+                }
+            }
             particles = particles
                 .checked_sub(e.capacity)
                 .ok_or(Invalid("particle capacity"))?;
             rules -= e.sub_emitters.len() as u32;
-            let c = e.collision;
             if ![e.spawn_rate, e.drag, e.soft_depth, c.radius]
                 .into_iter()
                 .chain(e.shape_extents)
@@ -412,6 +444,7 @@ impl VfxEffect3dDescriptor {
                     return Err(Invalid("burst"));
                 }
             }
+            let mut collision_cooldown = None;
             for rule in &e.sub_emitters {
                 if rule.emitter as usize >= self.emitters.len()
                     || rule.spawn_count == 0
@@ -419,6 +452,14 @@ impl VfxEffect3dDescriptor {
                     || !positive(rule.cooldown)
                 {
                     return Err(Invalid("sub-emitter"));
+                }
+                // A particle owns a single timer shared by all collision rules.
+                if rule.trigger == VfxSubEmitterTrigger3d::OnCollision
+                    && *collision_cooldown.get_or_insert(rule.cooldown) != rule.cooldown
+                {
+                    return Err(Invalid(
+                        "OnCollision rules must share one cooldown per emitter",
+                    ));
                 }
             }
             if let Some(t) = e.trail {

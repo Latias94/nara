@@ -728,6 +728,11 @@ impl Gpu3dPass {
                     }
                     PrewarmKey3d::Effect(recipe) => {
                         let ctx = crate::EffectPsoContext3d {
+                            per_sample_shading: gpu
+                                .adapter()
+                                .get_downlevel_capabilities()
+                                .flags
+                                .contains(wgpu::DownlevelFlags::MULTISAMPLED_SHADING),
                             device: gpu.device(),
                             scene_lighting_layout: Some(
                                 pipelines.view_layout(super::pipeline::PbrViewLayoutKey::LIT),

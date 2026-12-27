@@ -1,6 +1,6 @@
 //! World-space effect snapshots and headless authoring contracts.
 use crate::lightmap3d::positive_half;
-use nara_asset::image::{ImageAsset, ImageColorSpace, ImageFormat, ImageMipLoadError};
+use nara_asset::image::{ImageAsset, ImageColorSpace, ImageFlags, ImageFormat, ImageMipLoadError};
 use nara_core::{Affine3A, BoundingSphere, Color, Vec3, Vec4};
 use nara_ecs::{Component, Entity};
 use nara_reflect::{Schema, SchemaValue};
@@ -46,6 +46,8 @@ pub struct LitDecalItem3d {
     pub distance_fade: Option<DecalDistanceFade3d>,
     pub albedo_texture: Option<ImageAsset>,
     pub normal_texture: Option<ImageAsset>,
+    /// Reconstruct positive Z from RG. BC5 also implies this encoding.
+    pub normal_rg: bool,
     pub orm_texture: Option<ImageAsset>,
     pub roughness: f32,
     pub metallic: f32,
@@ -58,7 +60,7 @@ pub struct LitDecalSnapshot3d {
     pub items: Vec<LitDecalItem3d>,
 }
 
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, PartialOrd, Ord)]
 pub enum DecalTextureRole3d {
     Albedo,
     Normal,
@@ -79,6 +81,8 @@ impl DecalPixels {
         let height = extent.height;
         let srgb =
             role == DecalTextureRole3d::Albedo && image.color_space() == ImageColorSpace::Srgb;
+        let premultiplied = role == DecalTextureRole3d::Albedo
+            && image.flags().contains(ImageFlags::PREMULTIPLIED_ALPHA);
         let bc5 = image.format() == ImageFormat::Bc5;
         let rg =
             role == DecalTextureRole3d::NormalRg || (bc5 && role == DecalTextureRole3d::Normal);
@@ -88,6 +92,12 @@ impl DecalPixels {
                 let c = Color::from_srgb_u8(r, g, b, a);
                 rgba = [c.r, c.g, c.b, c.a];
             }
+            if premultiplied {
+                let alpha = rgba[3];
+                for channel in &mut rgba[..3] {
+                    *channel = if alpha > 0. { *channel / alpha } else { 0. };
+                }
+            }
             if rg {
                 let x = rgba[0] * 2. - 1.;
                 let y = rgba[1] * 2. - 1.;
@@ -95,33 +105,16 @@ impl DecalPixels {
             }
             rgba.map(positive_half)
         };
-        let pixels = if bc5 {
-            // BC5 is two independent BC4 blocks. Shipping builds have no mip baker.
-            let data = image.decode_mip(0)?;
-            let columns = width.div_ceil(4);
-            (0..height)
-                .flat_map(|y| (0..width).map(move |x| (x, y)))
-                .map(|(x, y)| {
-                    let start = ((y / 4 * columns + x / 4) as usize) * 16;
-                    let texel = (y % 4) * 4 + x % 4;
-                    convert([
-                        bc4(&data[start..start + 8], texel),
-                        bc4(&data[start + 8..start + 16], texel),
-                        0,
-                        255,
-                    ])
-                })
-                .collect()
-        } else {
-            let base = image.materialize_base_rgba8()?;
-            base.pixels()
-                .as_chunks::<4>()
-                .0
-                .iter()
-                .copied()
-                .map(convert)
-                .collect()
-        };
+        // Materialization fetches mip zero and routes all block formats through the shared decoder.
+        let base = image.materialize_base_rgba8()?;
+        let pixels = base
+            .pixels()
+            .as_chunks::<4>()
+            .0
+            .iter()
+            .copied()
+            .map(convert)
+            .collect();
         Ok(Self {
             width,
             height,
@@ -134,20 +127,6 @@ impl DecalPixels {
         self.pixels[start as usize * self.width as usize..end as usize * self.width as usize]
             .iter()
             .copied()
-    }
-}
-fn bc4(bytes: &[u8], texel: u32) -> u8 {
-    let a = u32::from(bytes[0]);
-    let b = u32::from(bytes[1]);
-    let i =
-        ((u64::from_le_bytes(bytes.try_into().expect("BC4 block")) >> (16 + texel * 3)) & 7) as u32;
-    match i {
-        0 => bytes[0],
-        1 => bytes[1],
-        _ if a > b => (((8 - i) * a + (i - 1) * b + 3) / 7) as u8,
-        6 => 0,
-        7 => 255,
-        _ => (((6 - i) * a + (i - 1) * b + 2) / 5) as u8,
     }
 }
 

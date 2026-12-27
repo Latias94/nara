@@ -193,6 +193,7 @@ fn hydrate_inner(world: &mut World, meshes: &mut AssetSnapshots<MeshAsset>, scra
             Some(crate::DecalPbrMaterial3d {
                 albedo_texture: s.albedo_texture.map(Into::into),
                 normal_texture: s.normal_texture.map(Into::into),
+                normal_rg: false,
                 orm_texture: s.orm_texture.map(Into::into),
                 roughness: s.roughness,
                 metallic: s.metallic,

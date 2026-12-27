@@ -131,3 +131,77 @@ fn encode_budget_includes_all_tables_and_integrity_digest() {
         Err(VfxEffect3dError::Wire(WireError::LimitExceeded { .. }))
     ));
 }
+
+#[test]
+fn renderer_dependencies_are_required() {
+    use VfxRendererKind3d::*;
+    for renderer in [Mesh, Atlas, Ribbon] {
+        let mut d = fixture();
+        d.emitters[0].renderer = renderer;
+        d.validate().unwrap();
+        match renderer {
+            Mesh => d.emitters[0].mesh = None,
+            Atlas => d.emitters[0].texture = None,
+            Ribbon => d.emitters[0].trail = None,
+            Billboard => unreachable!(),
+        }
+        assert!(matches!(VfxEffect3dAsset::new(d), Err(Invalid(_))));
+    }
+}
+
+#[test]
+fn cpu_capacity_and_gpu_only_features_are_checked_per_emitter() {
+    let mut d = VfxEffect3dDescriptor {
+        policy: VfxSimulationPolicy3d::CpuFixedDeterministic,
+        emitters: vec![VfxEmitterDef3d {
+            capacity: MAX_CPU_VFX_EMITTER_CAPACITY,
+            ..Default::default()
+        }],
+        ..Default::default()
+    };
+    d.validate().unwrap();
+    let invalid = |change: fn(&mut VfxEmitterDef3d)| {
+        let mut d = d.clone();
+        change(&mut d.emitters[0]);
+        assert!(matches!(d.validate(), Err(Invalid(_))));
+    };
+    invalid(|e| e.capacity += 1);
+    invalid(|e| e.collision.depth = true);
+    invalid(|e| e.collision.terrain = true);
+    invalid(|e| e.collision.analytical = true);
+    invalid(|e| e.sub_emitters = fixture().emitters[0].sub_emitters.clone());
+    invalid(|e| e.trail = fixture().emitters[0].trail);
+    d.emitters[0].trail = fixture().emitters[0].trail;
+    d.emitters[0].renderer = VfxRendererKind3d::Ribbon;
+    assert!(matches!(d.validate(),Err(Invalid(reason)) if reason.contains("GpuVisual")));
+}
+
+#[test]
+fn only_collision_rules_on_the_same_emitter_share_a_timer() {
+    let mut d = fixture();
+    let rule = VfxSubEmitterRule3d {
+        trigger: VfxSubEmitterTrigger3d::OnCollision,
+        cooldown: 0.5,
+        ..d.emitters[0].sub_emitters[0]
+    };
+    d.emitters[0].sub_emitters.extend([rule, rule]);
+    let mut second = d.emitters[0].clone();
+    second.name = "second".into();
+    second.sub_emitters = vec![VfxSubEmitterRule3d {
+        cooldown: 1.,
+        ..rule
+    }];
+    d.emitters.push(second);
+    d.validate().unwrap();
+    d.emitters[0].sub_emitters[2].cooldown = 0.5f32.next_up();
+    assert!(matches!(d.validate(), Err(Invalid(reason)) if reason.contains("cooldown")));
+}
+
+#[cfg(feature = "serde")]
+#[test]
+fn parameters_reject_extra_fields() {
+    assert!(serde_json::from_str::<VfxParameterValue3d>(r#"{"Float":{"value":1.0}}"#).is_ok());
+    assert!(
+        serde_json::from_str::<VfxParameterValue3d>(r#"{"Float":{"value":1.0,"typo":0}}"#).is_err()
+    );
+}

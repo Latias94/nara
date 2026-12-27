@@ -7,6 +7,8 @@ use nara_render_data_3d::{
 pub struct DecalPbrMaterial3d {
     pub albedo_texture: Option<AssetSlot<ImageAsset>>,
     pub normal_texture: Option<AssetSlot<ImageAsset>>,
+    /// Reconstruct positive Z for a two-channel normal map. BC5 implies this automatically.
+    pub normal_rg: bool,
     pub orm_texture: Option<AssetSlot<ImageAsset>>,
     pub roughness: f32,
     pub metallic: f32,
@@ -19,6 +21,7 @@ impl Default for DecalPbrMaterial3d {
         Self {
             albedo_texture: None,
             normal_texture: None,
+            normal_rg: false,
             orm_texture: None,
             roughness: 1.,
             metallic: 0.,

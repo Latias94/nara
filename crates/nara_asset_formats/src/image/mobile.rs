@@ -136,24 +136,18 @@ fn validate_mip(extent: ImageExtent, format: ImageFormat, bytes: &[u8]) -> Resul
     Ok(())
 }
 
-/// Expands one tightly packed ETC2 or ASTC mip, cropping partial edge blocks.
-/// BC expansion additionally requires `mip-bake` and a block-aligned extent.
+/// Expands one tightly packed BC4, BC5, BC7, ETC2 or ASTC mip, cropping partial edge blocks.
 pub fn decode_block_compressed_to_rgba8(
     format: ImageFormat,
     mip: ImageMip<'_>,
 ) -> Result<Vec<u8>, Error> {
     let ImageMip { extent, bytes } = mip;
     validate_mip(extent, format, bytes)?;
-    if format.mobile_color_space().is_none() {
-        #[cfg(feature = "mip-bake")]
-        if matches!(
-            format,
-            ImageFormat::Bc4 | ImageFormat::Bc5 | ImageFormat::Bc7
-        ) && extent.width.is_multiple_of(4)
-            && extent.height.is_multiple_of(4)
-        {
-            return super::mipmap::decode_blocks(extent, bytes, format);
-        }
+    let bc = matches!(
+        format,
+        ImageFormat::Bc4 | ImageFormat::Bc5 | ImageFormat::Bc7
+    );
+    if !bc && format.mobile_color_space().is_none() {
         return Err(Error::UnsupportedBlockCodec { format });
     }
     let size = extent.pixel_count() as usize * 4;
@@ -173,7 +167,11 @@ pub fn decode_block_compressed_to_rgba8(
         .chunks_exact(format.bytes_per_block() as usize)
         .enumerate()
     {
-        decode_mobile_block_rgba8(format, block, &mut tile)?;
+        if bc {
+            super::bc::decode(format, block, &mut tile);
+        } else {
+            decode_mobile_block_rgba8(format, block, &mut tile)?;
+        }
         let (x, y) = (i % columns * side, i / columns * side);
         let len = 4 * side.min(width - x);
         for row in 0..side.min(height - y) {

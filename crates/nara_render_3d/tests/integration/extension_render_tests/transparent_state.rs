@@ -188,6 +188,7 @@ fn clustered_decal_only_atlas_respects_receivers_and_lit_effect_without_transpar
             .unwrap(),
         ),
         normal_texture: None,
+        normal_rg: false,
         orm_texture: None,
         roughness: 0.5,
         metallic: 0.,

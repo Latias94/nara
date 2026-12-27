@@ -817,6 +817,16 @@ pub trait RenderFeature3d: Send + Sync + 'static {
         _out: &mut Vec<crate::EffectPsoRecipeKey3d>,
     ) {
     }
+    /// Allows world-aware collection while retaining the view-only path for background requests.
+    fn collect_pso_recipes_for_world(
+        &self,
+        _world: &World,
+        view: &crate::EffectPsoView3d,
+        out: &mut Vec<crate::EffectPsoRecipeKey3d>,
+    ) {
+        self.collect_pso_recipes(view, out);
+    }
+
     fn prewarm_pso(
         &mut self,
         _ctx: &crate::EffectPsoContext3d<'_>,

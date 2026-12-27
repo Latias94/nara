@@ -174,20 +174,38 @@ impl<T: Asset> Links<T> {
     }
 }
 
-#[derive(Default)]
-pub struct RenderAssetRequests3d {
+/// The renderer supplies its shader asset type without coupling headless data to a shader crate.
+pub struct RenderAssetRequests3d<S: Asset = ()> {
     mount: Option<u64>,
     events: Option<u64>,
     meshes: Links<MeshAsset>,
     materials: Links<Material3dAsset>,
     images: Links<ImageAsset>,
+    shader_products: Links<S>,
     pub dirty: HashSet<Entity>,
     mesh_requests: HashSet<AssetProductRef>,
     requests: HashSet<AssetProductRef>,
     textures: HashMap<Key, Vec<AssetSlot<ImageAsset>>>,
 }
 
-impl RenderAssetRequests3d {
+impl<S: Asset> Default for RenderAssetRequests3d<S> {
+    fn default() -> Self {
+        Self {
+            mount: None,
+            events: None,
+            meshes: Links::default(),
+            materials: Links::default(),
+            images: Links::default(),
+            shader_products: Links::default(),
+            dirty: HashSet::new(),
+            mesh_requests: HashSet::new(),
+            requests: HashSet::new(),
+            textures: HashMap::new(),
+        }
+    }
+}
+
+impl<S: Asset> RenderAssetRequests3d<S> {
     pub fn begin(&mut self, world: &mut World) {
         let mount = world
             .get_resource::<AssetServer>()
@@ -213,6 +231,13 @@ impl RenderAssetRequests3d {
             &mut self.dirty,
             &mut self.requests,
         );
+        self.shader_products.changed(
+            world,
+            remount,
+            published,
+            &mut self.dirty,
+            &mut self.requests,
+        );
         self.images.changed(
             world,
             remount,
@@ -226,6 +251,17 @@ impl RenderAssetRequests3d {
         self.meshes.remove(entity);
         self.materials.remove(entity);
         self.images.remove(entity);
+        self.shader_products.remove(entity);
+    }
+
+    /// Retains a descriptor shader across frames, retrying cold products until publication.
+    pub fn shader_product(&mut self, world: &mut World, entity: Entity, product: AssetProductRef) {
+        self.shader_products.bind(
+            world,
+            entity,
+            &AssetSlot::product(product),
+            &mut self.requests,
+        );
     }
 
     pub fn mesh(&mut self, world: &mut World, entity: Entity, slot: &AssetSlot<MeshAsset>) {
@@ -271,4 +307,51 @@ impl RenderAssetRequests3d {
         self.textures.clear();
         count
     }
+}
+
+#[cfg(test)]
+#[test]
+fn shader_requests_retry_once_per_product_and_track_live_users() {
+    struct Shader;
+    let product = AssetProductRef::from_bytes([23; 32]).unwrap();
+    let mut server = AssetServer::new();
+    let handle = server.reserve_product::<Shader>(product).unwrap();
+    let mut world = World::new();
+    world.insert_resource(server);
+    let first = world.spawn_empty().id();
+    let second = world.spawn_empty().id();
+    let mut requests = RenderAssetRequests3d::<Shader>::default();
+    requests.begin(&mut world);
+    for entity in [first, second] {
+        requests.shader_product(&mut world, entity, product);
+    }
+    assert_eq!(requests.finish(), 1);
+    requests.begin(&mut world);
+    assert_eq!(requests.finish(), 1);
+    assert!(requests.dirty.is_empty());
+    requests.remove(first);
+    let mut assets = Assets::default();
+    assets.insert(handle, Shader);
+    world.insert_resource(assets);
+    requests.begin(&mut world);
+    assert_eq!(requests.dirty, HashSet::from([second]));
+    requests.dirty.clear();
+    requests.remove(second);
+    requests.shader_product(&mut world, second, product);
+    requests.finish();
+    requests.begin(&mut world);
+    assert_eq!(requests.finish(), 0);
+    world
+        .resource_mut::<Assets<Shader>>()
+        .insert(handle, Shader);
+    requests.begin(&mut world);
+    assert_eq!(requests.dirty, HashSet::from([second]));
+    requests.dirty.clear();
+    requests.remove(second);
+    world
+        .resource_mut::<Assets<Shader>>()
+        .insert(handle, Shader);
+    requests.begin(&mut world);
+    assert!(requests.dirty.is_empty());
+    assert_eq!(requests.finish(), 0);
 }

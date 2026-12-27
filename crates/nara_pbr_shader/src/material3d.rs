@@ -32,13 +32,14 @@ use nara_render_frame::material::shader::{
 
 mod bindings;
 mod cooked;
+mod layout;
 #[cfg(feature = "shader-reflect")]
 mod replay;
-#[cfg(feature = "shader-reflect")]
 mod tokens;
 
 pub use bindings::{Material3dBinding, Material3dBindingKind, Material3dResourceLayout};
 pub use cooked::{Shader3dAsset, Shader3dAssetError};
+pub use layout::{CustomMaterialTextureBinding, resolve_custom_material_textures};
 
 /// ABI version for the exported hook functions and GPU bindings. The cooked loader
 /// separately requires the exact current shader base, including the hook input definitions.
@@ -322,6 +323,12 @@ fn view_matrix_covers_each_compiled_view_once() {
 }
 
 impl CompiledMaterial3d {
+    /// Checks authored WGSL member accesses only, excluding the stock shader and default hooks.
+    #[must_use]
+    pub fn reads_mesh_uv0(&self) -> bool {
+        tokens::reads_uv0(&self.source[self.authored_offset..])
+    }
+
     #[must_use]
     pub fn source(&self) -> &str {
         &self.source

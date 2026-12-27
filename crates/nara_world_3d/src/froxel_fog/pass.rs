@@ -335,6 +335,12 @@ impl RenderFeature3d for VolumetricFogFeature3d {
             ..
         } = state;
         let ctx = EffectPsoContext3d {
+            per_sample_shading: gpu
+                .gpu_context()
+                .adapter()
+                .get_downlevel_capabilities()
+                .flags
+                .contains(wgpu::DownlevelFlags::MULTISAMPLED_SHADING),
             device,
             scene_lighting_layout: Some(&lighting_layout),
             pipeline_cache: gpu.pipeline_cache(),
