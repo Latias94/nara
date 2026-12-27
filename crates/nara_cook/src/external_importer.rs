@@ -847,14 +847,13 @@ impl ExternalImporterBridge {
                     parent = Some(parent.as_ref().unwrap_or(&root).open_dir(part)?);
                 }
             }
+            let kind = resolve_product_kind(&product.kind)?;
             let mut file = parent.as_ref().unwrap_or(&root).open_file(filename)?;
             if !single_link(&file)? {
                 return Err(invalid("hard-linked output"));
             }
-            let bytes = read_bounded(&mut file, remaining)?;
+            let bytes = read_product_file(&mut file, kind, remaining)?;
             remaining = remaining.saturating_sub(bytes.len());
-
-            let kind = resolve_product_kind(&product.kind)?;
             let reference = match product.name {
                 Some(name) => AssetProductRef::named(ctx.source_id(), &name)
                     .ok_or_else(|| invalid("empty product name"))?,
@@ -1097,6 +1096,19 @@ fn map_compression(compression: ExternalProductCompression) -> ProductCompressio
     }
 }
 
+fn read_product_file(
+    file: &mut fs::File,
+    kind: NpakEntryKind,
+    remaining: usize,
+) -> io::Result<Vec<u8>> {
+    let limit = if kind == NpakEntryKind::AiBundle {
+        remaining.min(crate::AI_BUNDLE_MAX_BYTES)
+    } else {
+        remaining
+    };
+    read_bounded(file, limit)
+}
+
 fn resolve_product_kind(raw: &str) -> Result<NpakEntryKind, ExternalToolError> {
     if let Some(kind) = NpakEntryKind::from_builtin_name(raw) {
         ensure_builtin_kind_supported(raw, kind)?;
@@ -1115,6 +1127,13 @@ fn resolve_product_kind(raw: &str) -> Result<NpakEntryKind, ExternalToolError> {
 }
 
 fn ensure_builtin_kind_supported(raw: &str, kind: NpakEntryKind) -> Result<(), ExternalToolError> {
+    #[cfg(not(feature = "ai"))]
+    if kind == NpakEntryKind::AiBundle {
+        return Err(ExternalToolError::InvalidProductKind {
+            kind: raw.to_owned(),
+            reason: "built-in AI product kind requires the `ai` Cook feature",
+        });
+    }
     #[cfg(not(feature = "2d"))]
     if matches!(kind, NpakEntryKind::Shader2d | NpakEntryKind::NavMesh2d) {
         return Err(ExternalToolError::InvalidProductKind {
@@ -1140,7 +1159,7 @@ fn ensure_builtin_kind_supported(raw: &str, kind: NpakEntryKind) -> Result<(), E
     Ok(())
 }
 
-fn validate_product_payload(
+pub(crate) fn validate_product_payload(
     product: AssetProductRef,
     kind: NpakEntryKind,
     bytes: &[u8],
@@ -1889,12 +1908,32 @@ mod tests {
         );
     }
 
+    #[cfg(feature = "ai")]
+    #[test]
+    fn oversized_ai_product_is_rejected_before_reading() {
+        use std::io::Seek;
+        let kind = resolve_product_kind("ai_bundle").unwrap();
+        for (len, remaining) in [(crate::AI_BUNDLE_MAX_BYTES + 1, MAX_BUNDLE), (513, 512)] {
+            let mut file = tempfile::tempfile().unwrap();
+            file.set_len(len as u64).unwrap();
+            let err = read_product_file(&mut file, kind, remaining).unwrap_err();
+            assert_eq!(err.kind(), io::ErrorKind::FileTooLarge);
+            assert_eq!(file.stream_position().unwrap(), 0);
+        }
+    }
+
     #[test]
     fn ai_bundle_requires_validation_before_external_delivery() {
         let product =
             AssetProductRef::primary("0193a100-1111-7000-8000-000000000001".parse().unwrap());
-        let kind = resolve_product_kind("ai_bundle").unwrap();
-        assert_eq!(kind, NpakEntryKind::AiBundle);
+        let kind = NpakEntryKind::AiBundle;
+        #[cfg(feature = "ai")]
+        assert_eq!(resolve_product_kind("ai_bundle").unwrap(), kind);
+        #[cfg(not(feature = "ai"))]
+        assert!(matches!(
+            resolve_product_kind("ai_bundle"),
+            Err(ExternalToolError::InvalidProductKind { .. })
+        ));
         assert!(matches!(
             validate_product_payload(product, kind, b"invalid", &[]),
             Err(ExternalToolError::InvalidProductKind { .. }

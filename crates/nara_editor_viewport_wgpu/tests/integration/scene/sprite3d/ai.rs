@@ -9,7 +9,14 @@ pub(super) fn capture(gpu: &mut ViewportGpu, doc: &SceneDocument) {
 
     for spatial in [false, true] {
         let point = |x, y| if spatial { [x, 0., y] } else { [x, y, 0.] };
-        let mut s = AiOverlaySnapshot::default();
+        let mut s = AiOverlaySnapshot {
+            plane: if spatial {
+                AiOverlayPlane::Xz
+            } else {
+                AiOverlayPlane::Xy
+            },
+            ..Default::default()
+        };
         for i in -2..=2 {
             for j in -1..=1 {
                 let (x, y) = (i as f32, j as f32);

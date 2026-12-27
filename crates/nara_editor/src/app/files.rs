@@ -253,6 +253,7 @@ impl EditorApp {
                 self.context_open = false;
                 self.blurred_pane = None;
                 self.pending_dialog = None;
+                self.viewport.clear_ai_overlay();
                 if let Some(old) = self.workspace.take() {
                     ws.replace_previous(old);
                 }

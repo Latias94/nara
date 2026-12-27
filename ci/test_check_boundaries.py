@@ -1426,7 +1426,11 @@ class CoreDependencyTests(unittest.TestCase):
                     banned |= {"wgpu", "winit", "nara_editor_core", "nara_asset_authoring", "nara_cook"}
                 elif profile == flat:
                     banned |= {"nara_render_3d", "nara_physics3d", "nara_sprite_3d", "nara_gridmap_3d",
-                               "nara_pbr_shader", "rerecast"}
+                               "nara_pbr_shader", "rerecast", "afterpose-baryx"}
+                elif profile == spatial:
+                    banned |= {"baryx-2d", "spade"}
+                if profile in (flat, spatial):
+                    banned |= {"nara_asset_authoring", "zstd-sys" if inject[0] else "web-sys"}
                 for name in banned:
                     extra, missing = {name}, set()
                     with self.subTest(case=inject, forbidden=name), self.assertRaisesRegex(SystemExit, name):
@@ -1642,6 +1646,20 @@ class ShippingFretTests(unittest.TestCase):
                     with self.assertRaisesRegex(SystemExit, r"forbidden packages: nara_asset_authoring$"):
                         check_boundaries.check_reference_game_defaults(game, *target)
                     resolve.assert_called_once_with("--manifest-path", f"{game}/Cargo.toml", *target)
+
+    def test_stock_games_reject_ai_in_each_shipping_graph(self):
+        for game in ("reference-game", "reference-game-3d"):
+            for feature in ("default", "desktop", "web"):
+                for name in ("nara_ai", "krisix", "krisix-spatial"):
+                    def graph(*args, edges):
+                        return self.packages | ({name} if feature in args else set())
+
+                    default = {name: set()} if feature == "default" else {}
+                    with self.subTest(game=game, feature=feature, name=name), patch.object(
+                        check_boundaries, "packages", side_effect=graph,
+                    ), patch.object(check_boundaries, "resolved_features", return_value=default):
+                        with self.assertRaisesRegex(SystemExit, f"includes forbidden packages: {name}$"):
+                            check_boundaries.check_reference_game_profiles(game)
 
     def test_reference_games_accept_a_compiler_free_ui(self):
         for game in ("reference-game", "reference-game-3d"):

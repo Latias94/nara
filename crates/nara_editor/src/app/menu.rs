@@ -449,6 +449,7 @@ pub(super) fn toolbar_items(
     inspector: MenuInspector<'_>,
     grid: bool,
     colliders: bool,
+    ai_overlay: bool,
     spatial: bool,
 ) -> UiValue {
     list(
@@ -459,6 +460,7 @@ pub(super) fn toolbar_items(
                 let checked = match a.id {
                     CMD_TOGGLE_GRID => Some(grid),
                     CMD_TOGGLE_COLLIDERS => Some(colliders),
+                    CMD_TOGGLE_AI_OVERLAY => Some(ai_overlay),
                     _ => None,
                 };
                 tool_item(
@@ -917,6 +919,7 @@ mod tests {
             false,
             false,
             false,
+            false,
         );
         let keys: Vec<_> = tools
             .as_list()
@@ -979,6 +982,7 @@ mod tests {
                 None,
                 (&InspectorPanel::default()).into(),
                 true,
+                false,
                 false,
                 false
             )),

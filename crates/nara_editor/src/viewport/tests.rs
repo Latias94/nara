@@ -9,6 +9,33 @@ use nara_core::{AssetId, vfs::DirAssetSource};
 use nara_scene::spatial::Transform;
 
 #[test]
+fn ai_overlay_publication_respects_visibility_and_scene_changes() {
+    let (_copy, mut ws) = crate::workspace::fixture();
+    let mut viewport = EditorViewport::new().unwrap();
+    viewport.sync_workspace(&ws);
+    let snapshot = AiOverlaySnapshot {
+        tick: 17,
+        ..Default::default()
+    };
+    viewport.dirty = false;
+    viewport.set_ai_overlay(&snapshot);
+    assert!(viewport.dirty && !viewport.show_ai_overlay());
+    assert_eq!(viewport.preview_scene().ai_overlay(), &snapshot);
+    viewport.dirty = false;
+    viewport.set_show_ai_overlay(true);
+    assert!(viewport.dirty && viewport.show_ai_overlay());
+    viewport.dirty = false;
+    viewport.clear_ai_overlay();
+    assert!(viewport.dirty && viewport.show_ai_overlay());
+    assert_eq!(viewport.preview_scene().ai_overlay(), &Default::default());
+    viewport.set_ai_overlay(&snapshot);
+    open_spatial_tab(&mut ws);
+    viewport.sync_workspace(&ws);
+    assert!(viewport.show_ai_overlay());
+    assert_eq!(viewport.preview_scene().ai_overlay(), &Default::default());
+}
+
+#[test]
 fn spatial_workspace_camera_pick_transform_snap_and_history_round_trip() {
     use nara_core::Quat;
     use nara_editor_core::EditorCommand;

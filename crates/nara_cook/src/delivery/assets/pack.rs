@@ -886,33 +886,47 @@ mod tests {
         }
         // A faulty adapter can populate the cache before the product check fails.
         // Its second invocation must hit that cache and still reject the symbols.
-        let calls = std::sync::Arc::new(std::sync::atomic::AtomicUsize::new(0));
-        for _ in 0..2 {
-            let mut cooker = open();
-            let mut registry = ImporterRegistry::new();
-            let count = calls.clone();
-            registry
-                .register_path_independent_adapter(
-                    nara_asset::AI_IMPORTER,
-                    "fixture.tampered",
-                    move |src, ctx| {
-                        count.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
-                        let (bytes, _) =
-                            crate::ai::compile(src, AiCookMode::DevelopmentWithSymbols).unwrap();
-                        Ok(ImportedBundle::primary_only(
-                            ctx.source_id(),
-                            NpakEntryKind::AiBundle,
-                            bytes,
-                            vec![],
-                        ))
-                    },
-                )
-                .unwrap();
-            cooker.importers = std::sync::Arc::new(registry);
-            let err = cooker.build_pack(&[], &[id], &mut || false).err().unwrap();
-            assert!(err.to_string().contains("DEBUG_SYMBOLS"), "{err}");
+        for (version, kind, expected) in [
+            ("fixture.tampered", NpakEntryKind::AiBundle, "DEBUG_SYMBOLS"),
+            (
+                "fixture.raw",
+                NpakEntryKind::Raw,
+                "must emit AiBundle, found Raw",
+            ),
+        ] {
+            let calls = std::sync::Arc::new(std::sync::atomic::AtomicUsize::new(0));
+            for _ in 0..2 {
+                let mut cooker = open();
+                let mut registry = ImporterRegistry::new();
+                let count = calls.clone();
+                registry
+                    .register_path_independent_adapter(
+                        nara_asset::AI_IMPORTER,
+                        version,
+                        move |src, ctx| {
+                            count.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+                            let bytes = if kind == NpakEntryKind::Raw {
+                                src.to_vec()
+                            } else {
+                                crate::ai::compile(src, AiCookMode::DevelopmentWithSymbols)
+                                    .unwrap()
+                                    .0
+                            };
+                            Ok(ImportedBundle::primary_only(
+                                ctx.source_id(),
+                                kind,
+                                bytes,
+                                vec![],
+                            ))
+                        },
+                    )
+                    .unwrap();
+                cooker.importers = std::sync::Arc::new(registry);
+                let err = cooker.build_pack(&[], &[id], &mut || false).err().unwrap();
+                assert!(err.to_string().contains(expected), "{err}");
+            }
+            assert_eq!(calls.load(std::sync::atomic::Ordering::Relaxed), 1);
         }
-        assert_eq!(calls.load(std::sync::atomic::Ordering::Relaxed), 1);
     }
 
     fn check_budget(bytes: usize, entries: usize, expected: &str) {

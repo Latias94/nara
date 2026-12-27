@@ -70,6 +70,7 @@ fn describe(ext: &str) -> Option<Value> {
             });
             match importer {
                 MODEL_IMPORTER => item["requires_feature"] = json!("nara_cook/baozi-importer"),
+                AI_IMPORTER => item["requires_feature"] = json!("nara_cook/ai"),
                 SHADER_GRAPH_IMPORTER | VFX_GRAPH_IMPORTER => {
                     item["requires_feature"] = json!("nara_cook/3d")
                 }
@@ -97,6 +98,16 @@ fn describe(ext: &str) -> Option<Value> {
         }
     }
     Some(item)
+}
+
+#[test]
+fn ai_authoring_requires_the_cook_feature() {
+    let item = items()
+        .into_iter()
+        .find(|item| item["suffix"] == ".ai.ron")
+        .unwrap();
+    assert_eq!(item["importer"], AI_IMPORTER);
+    assert_eq!(item["requires_feature"].as_str(), Some("nara_cook/ai"));
 }
 
 pub(super) fn items() -> Vec<Value> {

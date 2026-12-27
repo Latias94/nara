@@ -257,4 +257,49 @@ mod tests {
             );
         }
     }
+    #[test]
+    fn wire_contract_preserves_channels_null_scores_namespaces_and_statuses() {
+        let mut world = World::new();
+        let mut agents = std::collections::BTreeMap::new();
+        agents.insert(
+            7,
+            AiAgentObservation {
+                decisions: vec![
+                    AiDecisionEntry {
+                        channel: 3,
+                        score: None,
+                        ..Default::default()
+                    },
+                    AiDecisionEntry {
+                        channel: 1,
+                        score: Some(0.25),
+                        ..Default::default()
+                    },
+                ],
+                ..Default::default()
+            },
+        );
+        let mut crowd = std::collections::BTreeMap::new();
+        crowd.insert(7, AiCrowdEntry::default());
+        let source = AiObserveSnapshotSource::new(9, [0; 32], agents, crowd);
+        world.insert_resource(source);
+        let decision = sample(&world, AiObserveMode::Decision, Some(7), None, None);
+        assert_eq!(decision.data["items"][0]["channel"], 1);
+        assert_eq!(decision.data["items"][0]["score"], 0.25);
+        assert_eq!(decision.data["items"][1]["channel"], 3);
+        assert_eq!(decision.data["items"][1].get("score"), Some(&Value::Null));
+        assert!(decision.data["items"][1].get("unit_id").is_none());
+        let crowd_response = sample(&world, AiObserveMode::Crowd, Some(7), None, None);
+        assert_eq!(crowd_response.data["items"][0]["unit_id"], 7);
+        assert!(crowd_response.data["items"][0].get("agent_id").is_none());
+        for (expected, status) in [
+            ("uninitialized", AiObserveSnapshotSource::default()),
+            ("faulted", AiObserveSnapshotSource::faulted(10, [0; 32])),
+        ] {
+            world.insert_resource(status);
+            let response = sample(&world, AiObserveMode::Summary, None, None, None);
+            assert_eq!(response.data["status"], expected);
+            assert_eq!(response.data["items"], json!([]));
+        }
+    }
 }

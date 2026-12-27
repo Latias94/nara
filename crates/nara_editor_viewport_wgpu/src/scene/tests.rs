@@ -11,6 +11,44 @@ use nara_scene::authoring::SceneAssetRecord;
 use super::*;
 
 mod lighting_tier1;
+
+#[test]
+fn ai_overlay_is_bound_to_document_and_asset_root() {
+    let mut scene = PreviewScene::new().unwrap();
+    let mut doc = document(vec![]);
+    let mut assets = PreviewAssets::default();
+    scene.install_document(&doc, Some(&assets)).unwrap();
+    let sample = nara_render_frame::AiOverlaySnapshot {
+        tick: 7,
+        ..Default::default()
+    };
+    scene.ai = true;
+    scene.set_ai_overlay(&sample);
+    scene.install_document(&doc, Some(&assets)).unwrap();
+    assert_eq!(scene.ai_overlay(), &sample);
+    doc.entities.push(sprite_entity(entity_id(1), 0, None));
+    scene.install_document(&doc, Some(&assets)).unwrap();
+    assert_eq!(scene.ai_overlay(), &Default::default());
+    assert!(scene.ai);
+    scene.set_ai_overlay(&sample);
+    assets.root = Some("other".into());
+    scene.install_document(&doc, Some(&assets)).unwrap();
+    assert_eq!(scene.ai_overlay(), &Default::default());
+    assert!(scene.ai);
+    scene.set_ai_overlay(&sample);
+    scene
+        .install_changes(
+            &doc,
+            &assets,
+            &SceneChangeSet {
+                structural_reset: true,
+                ..Default::default()
+            },
+        )
+        .unwrap();
+    assert_eq!(scene.ai_overlay(), &Default::default());
+    assert!(scene.ai);
+}
 mod unified_spatial;
 
 #[path = "../../tests/support/fixtures.rs"]

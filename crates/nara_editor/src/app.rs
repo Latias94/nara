@@ -1101,7 +1101,14 @@ pub fn seed_scene_store(store: &mut DataStore) {
     set_value(
         store,
         "nara.scene.tools",
-        toolbar_items(None, (&InspectorPanel::default()).into(), true, true, false),
+        toolbar_items(
+            None,
+            (&InspectorPanel::default()).into(),
+            true,
+            true,
+            false,
+            false,
+        ),
     );
     set_value(store, "nara.scene.active_tool", UiValue::U64(TOOL_MOVE));
     set_value(store, "nara.scene.tabs", list([]));

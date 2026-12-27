@@ -20,6 +20,7 @@ use nara_editor_core::{
     viewport3d::{GizmoSelection3d, ViewportCamera3D, ViewportProjection3D},
 };
 use nara_editor_gizmo::OverlayFrame;
+use nara_editor_viewport_wgpu::ai_overlay::AiOverlaySnapshot;
 use nara_editor_viewport_wgpu::{
     OverlaySettings2d, OverlayTool2d, PreviewAssets, PreviewError, PreviewScene, PreviewStamp,
     TileBrushOverlay, ViewportError, ViewportLayout, ViewportSnapshot, is_3d, physical_extent,
@@ -297,6 +298,27 @@ impl EditorViewport {
     pub fn preview_scene(&self) -> &PreviewScene {
         &self.scene
     }
+
+    pub fn set_ai_overlay(&mut self, snapshot: &AiOverlaySnapshot) {
+        self.scene.set_ai_overlay(snapshot);
+        self.dirty = true;
+    }
+
+    pub fn clear_ai_overlay(&mut self) {
+        self.scene.clear_ai_overlay();
+        self.dirty = true;
+    }
+
+    pub const fn show_ai_overlay(&self) -> bool {
+        self.scene.ai
+    }
+
+    pub fn set_show_ai_overlay(&mut self, show: bool) {
+        if self.scene.ai != show {
+            self.scene.ai = show;
+            self.dirty = true;
+        }
+    }
     pub fn tile_brush(&self) -> &TileBrushState {
         &self.brush
     }
@@ -501,6 +523,12 @@ impl EditorViewport {
     }
 
     pub fn detect_scene_mode(&mut self, document: &SceneDocument) {
+        if self
+            .last_revision
+            .is_some_and(|old| old.document.id != document.id)
+        {
+            self.clear_ai_overlay();
+        }
         if self.manual_mode
             && self
                 .last_revision
@@ -582,6 +610,7 @@ impl EditorViewport {
 
     pub fn sync_workspace(&mut self, ws: &Workspace) {
         let revision = ws.preview_revision();
+
         let session = ws.session();
         if self.filter_revision != session.selection().filter_revision()
             || self.last_revision != Some(revision)
@@ -638,6 +667,7 @@ impl EditorViewport {
             .last_revision
             .is_none_or(|old| old.document.id != revision.document.id);
         if new_document {
+            self.clear_ai_overlay();
             self.manual_mode = false;
         }
         let mode = self.mode;

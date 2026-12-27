@@ -4,6 +4,8 @@
 
 #[cfg(all(not(target_family = "wasm"), feature = "ai"))]
 pub mod ai;
+#[cfg(any(feature = "ai", feature = "delivery"))]
+const AI_BUNDLE_MAX_BYTES: usize = 16 * 1024 * 1024;
 #[cfg(any(target_os = "linux", target_os = "macos", windows))]
 pub mod asset_ops;
 pub mod baked_scene;
