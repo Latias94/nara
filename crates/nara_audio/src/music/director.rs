@@ -73,7 +73,7 @@ impl MusicDirector {
             def,
         });
         let (sender, receiver) = handoff();
-        deck.readers.as_mut().unwrap().streams = Some(receiver);
+        deck.readers.as_mut().unwrap().get_mut().unwrap().streams = Some(receiver);
         deck.director = Some(live.clone());
         Ok(Self {
             deck,
@@ -160,7 +160,7 @@ impl MusicDirector {
     }
     pub fn request_stream(&mut self, to: u32, prefetch: MusicPrefetch) -> Result<u64, MusicError> {
         let (r, frame) = self.boundary(to)?;
-        if prefetch.state() == MusicPrefetchState::Ready {
+        if prefetch.state() == MusicPrefetchState::Ready && self.sender.has_space() {
             self.arm(r, frame, Some(prefetch));
         } else {
             self.cancel();
@@ -243,7 +243,7 @@ impl MusicDirector {
             };
             // A new device rate or a missed deadline invalidates the old frame.
             // Always derive the next boundary from the current transport.
-            if s.state() == MusicPrefetchState::Ready {
+            if s.state() == MusicPrefetchState::Ready && self.sender.has_space() {
                 self.arm(rule, frame, Some(s));
             } else {
                 self.publish(to, frame);

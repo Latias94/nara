@@ -109,3 +109,47 @@ fn replay_drops_all_device_output() {
             .is_empty()
     );
 }
+
+#[test]
+fn confirmed_retry_and_retirement_preserve_the_complete_journal_identity() {
+    let mut mixer = HapticsMixer::default();
+    let key = ConfirmedHapticId {
+        session: u64::MAX,
+        tick: 42,
+        source: HapticSourceId(u64::MAX),
+        ordinal: u32::MAX,
+        seat: InputSeatId::PRIMARY,
+    };
+    assert!(!mixer.submit_confirmed_haptic(key, request()));
+    let other_seat = InputSeatId::new(u32::MAX);
+    mixer.route_device(7, 1, key.seat, HapticCapability::Available);
+    mixer.route_device(8, 1, other_seat, HapticCapability::Available);
+    let other_session = ConfirmedHapticId { session: 0, ..key };
+    let later = ConfirmedHapticId { tick: 43, ..key };
+    for id in [
+        key,
+        other_session,
+        later,
+        ConfirmedHapticId {
+            seat: other_seat,
+            ..key
+        },
+        ConfirmedHapticId { ordinal: 0, ..key },
+        ConfirmedHapticId {
+            source: HapticSourceId(0),
+            ..key
+        },
+    ] {
+        assert!(mixer.submit_confirmed_haptic(id, request()));
+        assert!(!mixer.submit_confirmed_haptic(id, request()));
+    }
+    assert_eq!(mixer.active_sources(7), 2);
+    assert_eq!(mixer.active_sources(8), 1);
+    mixer.retire_through(key.session, 42);
+    assert!(mixer.submit_confirmed_haptic(key, request()));
+    assert!(!mixer.submit_confirmed_haptic(later, request()));
+    assert!(!mixer.submit_confirmed_haptic(other_session, request()));
+    mixer.retire_session(key.session);
+    assert!(mixer.submit_confirmed_haptic(later, request()));
+    assert!(!mixer.submit_confirmed_haptic(other_session, request()));
+}

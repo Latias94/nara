@@ -1,3 +1,5 @@
+#![cfg_attr(not(test), forbid(unsafe_code))]
+
 //! Game audio for typed clips, ECS players, a shared mixer, and bounded music streams.
 //!
 //! Install [`AudioPlugin`] to run gameplay audio after fixed-step spatial propagation and

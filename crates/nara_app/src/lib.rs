@@ -56,6 +56,8 @@ pub use fixed_hooks::{
     FixedRestorePreflight, capture_fixed_components_with_related,
 };
 mod plugin;
+pub mod presentation_cue;
+pub use presentation_cue::*;
 pub mod profiling;
 mod runtime;
 mod scaled_time;

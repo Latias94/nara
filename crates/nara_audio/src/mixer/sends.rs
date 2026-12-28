@@ -199,11 +199,7 @@ impl SendPool {
         index: usize,
         parent: Option<usize>,
     ) -> Option<(SendTap, SendRouteControls)> {
-        Some(
-            self.routing
-                .as_ref()?
-                .routes(index, parent, self.capacity()),
-        )
+        Some(self.routing.as_ref()?.routes(index, parent))
     }
 
     pub(super) fn set_active_buses(&self, count: usize, used: &[bool]) {
@@ -309,8 +305,8 @@ impl SendPool {
         Some((index, self.slots[index].revision.load(Ordering::Relaxed)))
     }
 
-    pub(super) fn reap(&self) {
-        for slot in &self.slots {
+    pub(super) fn reap(&mut self) {
+        for slot in &mut self.slots {
             slot.effects.reap();
         }
     }

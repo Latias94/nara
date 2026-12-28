@@ -114,6 +114,19 @@ impl AudioMixer {
             .graph
             .as_ref()
             .is_some_and(|g| g.format == format && g.graph.matches_layout(&graph));
+        // Reserve publication before any topology, budget or control changes.
+        let space = if same {
+            self.graph.as_mut().unwrap().updates.has_space()
+        } else {
+            self.graph_sender.has_space()
+        };
+        if !space {
+            return Err(AudioGraphError::Capacity {
+                collection: "pending graph changes",
+                limit: crate::handoff::CAPACITY,
+            }
+            .into());
+        }
         let plan = graph.prepare(format.sample_rate()).map_err(|e| match e {
             AudioGraphError::DspBudgetExceeded {
                 required,
@@ -200,10 +213,8 @@ impl AudioMixer {
             detectors.resize_with(graph.source.sidechains.len(), Arc::default);
             let mut nodes = Vec::with_capacity(graph.names.len());
             for (i, name) in graph.names.iter().enumerate() {
-                let mut effects = vec![];
-                let mut mix = BusMix::new(&mut effects, ChainKind::Bus, None, &budget);
+                let (mut mix, inserts, fader) = BusMix::build(ChainKind::Bus, &budget);
                 if name == "master" {
-                    effects.pop();
                     mix.meter = self.master.meter.clone();
                 }
                 let slot = slots.get(name).copied();
@@ -215,9 +226,9 @@ impl AudioMixer {
                 reductions.insert(name.clone(), reduction.clone());
                 nodes.push(PlanNode {
                     slot,
-                    effects,
-                    tap: None,
-                    gains: mix.fader.gains.clone(),
+                    inserts,
+                    fader,
+                    meter: (name != "master").then(|| mix.meter.clone()),
                     direct: Delay::new(plan.inputs[i]),
                     incoming: plan.routes(&graph, i, &params, &detectors),
                     pre: [Frame::ZERO; BLOCK_FRAMES],
@@ -288,7 +299,7 @@ impl AudioMixer {
                         },
                     );
                 }
-                node.tap = tap;
+                node.fader.send_tap = tap;
             }
             self.sends.set_active_buses(count, &used);
             self.active.store(count, Ordering::Release);

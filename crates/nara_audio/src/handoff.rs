@@ -1,55 +1,122 @@
-use std::{
-    marker::PhantomData,
-    ptr,
-    sync::{
-        Arc,
-        atomic::{AtomicPtr, Ordering},
-    },
+//! Control owns publication and destruction. The renderer moves boxes between
+//! two bounded rings and never runs the destructor of a displaced payload.
+use rtrb::{Consumer, Producer, RingBuffer};
+use std::sync::{
+    Arc, Mutex,
+    atomic::{AtomicU64, Ordering},
 };
 
-/// Passes owned state to the renderer and returns displaced state to the control thread.
-pub(crate) struct AudioSender<T: Send>(Arc<Exchange<T>>);
-pub(crate) struct AudioReceiver<T: Send>(Arc<Exchange<T>>);
+pub(crate) const CAPACITY: usize = 16;
 
-pub(crate) fn handoff<T: Send>() -> (AudioSender<T>, AudioReceiver<T>) {
-    let exchange = Arc::new(Exchange {
-        pending: OwnedSlot::new(),
-        retired: OwnedSlot::new(),
-    });
-    (AudioSender(exchange.clone()), AudioReceiver(exchange))
+struct Control<T> {
+    pending: Producer<(u64, Box<T>)>,
+    retired: Consumer<Box<T>>,
+    deferred: Option<Box<T>>,
 }
 
-impl<T: Send> AudioSender<T> {
+pub(crate) struct AudioSender<T> {
+    // ECS resources require Sync. Exclusive control access uses get_mut, never lock.
+    control: Mutex<Control<T>>,
+    revision: Arc<AtomicU64>,
+}
+pub(crate) struct AudioReceiver<T> {
+    pending: Consumer<(u64, Box<T>)>,
+    retired: Producer<Box<T>>,
+    revision: Arc<AtomicU64>,
+}
+
+pub(crate) fn handoff<T>() -> (AudioSender<T>, AudioReceiver<T>) {
+    let (tx, pending) = RingBuffer::new(CAPACITY);
+    // Allow a whole burst to be rejected plus the active value to expire.
+    let (retired, rx) = RingBuffer::new(CAPACITY + 1);
+    let revision = Arc::new(AtomicU64::new(0));
+    (
+        AudioSender {
+            control: Mutex::new(Control {
+                pending: tx,
+                retired: rx,
+                deferred: None,
+            }),
+            revision: revision.clone(),
+        },
+        AudioReceiver {
+            pending,
+            retired,
+            revision,
+        },
+    )
+}
+
+impl<T> AudioSender<T> {
+    pub(crate) fn has_space(&mut self) -> bool {
+        !self.control.get_mut().unwrap().pending.is_full()
+    }
     pub(crate) fn publish(&mut self, item: Box<T>) {
+        self.discard_pending();
+        self.control.get_mut().unwrap().deferred = Some(item);
         self.reap();
-        drop(self.0.pending.replace(item));
     }
-
-    pub(crate) fn reap(&self) {
-        drop(self.0.retired.take());
-    }
-
     pub(crate) fn discard_pending(&mut self) {
-        drop(self.0.pending.take());
+        self.revision.fetch_add(1, Ordering::Release);
+        self.control.get_mut().unwrap().deferred = None;
+    }
+    pub(crate) fn reap(&mut self) {
+        let control = self.control.get_mut().unwrap();
+        while let Ok(item) = control.retired.pop() {
+            drop(item);
+        }
+        // DSP edits beyond ring capacity coalesce on control until its next pump.
+        // Time-sensitive publishers check space before committing a transition.
+        if !control.pending.is_full()
+            && let Some(item) = control.deferred.take()
+        {
+            let revision = self.revision.load(Ordering::Relaxed);
+            control
+                .pending
+                .push((revision, item))
+                .expect("single producer reserved a slot");
+        }
     }
 }
 
-impl<T: Send> AudioReceiver<T> {
-    /// A graph keeps the old value during its transition. Only this receiver can
-    /// populate the return slot, so a successful take reserves that slot.
+impl<T> AudioReceiver<T> {
     pub(crate) fn can_retire(&self) -> bool {
-        self.0.retired.is_empty()
+        !self.retired.is_full()
+    }
+
+    /// Bound work to the visible prefix even if the producer continually refills.
+    /// Each pop reserves one return slot, including across a graph crossfade.
+    pub(crate) fn discard_stale(&mut self) {
+        for _ in 0..self.pending.slots() {
+            if !self.can_retire()
+                || self
+                    .pending
+                    .peek()
+                    .is_ok_and(|(revision, _)| *revision == self.revision.load(Ordering::Acquire))
+            {
+                break;
+            }
+            let (_, stale) = self.pending.pop().expect("visible prefix");
+            self.retire(stale);
+        }
     }
     pub(crate) fn take_pending(&mut self) -> Option<Box<T>> {
-        self.0
-            .retired
-            .is_empty()
-            .then(|| self.0.pending.take())
-            .flatten()
+        self.discard_stale();
+        if !self.can_retire() {
+            return None;
+        }
+        let (revision, item) = self.pending.pop().ok()?;
+        if revision == self.revision.load(Ordering::Acquire) {
+            Some(item)
+        } else {
+            self.retire(item);
+            None
+        }
     }
     pub(crate) fn retire(&mut self, item: Box<T>) {
-        let previous = self.0.retired.replace(item);
-        debug_assert!(previous.is_none());
+        self.retired
+            .push(item)
+            .expect("single producer reserved a return slot");
     }
     pub(crate) fn update(
         &mut self,
@@ -57,76 +124,71 @@ impl<T: Send> AudioReceiver<T> {
         accept: impl FnOnce(&T) -> bool,
         keep: impl FnOnce(&T) -> bool,
     ) {
-        if !self.0.retired.is_empty() {
-            return;
-        }
-
-        let retired = match self.0.pending.take() {
+        let retired = match self.take_pending() {
             Some(next) if accept(&next) => current.replace(next),
             Some(stale) => Some(stale),
-            None if current.as_deref().is_some_and(|item| !keep(item)) => current.take(),
+            None if self.can_retire() && current.as_deref().is_some_and(|item| !keep(item)) => {
+                current.take()
+            }
             None => None,
         };
         if let Some(retired) = retired {
-            // Only this receiver publishes here. The sender can only empty the slot.
-            self.0
-                .retired
-                .ptr
-                .store(Box::into_raw(retired), Ordering::Release);
+            self.retire(retired);
         }
     }
 }
 
-struct Exchange<T: Send> {
-    pending: OwnedSlot<T>,
-    retired: OwnedSlot<T>,
-}
+#[cfg(all(test, not(target_arch = "wasm32")))]
+mod tests {
+    use super::*;
+    use crate::test_allocations::{CallbackCounts, measure_callback};
 
-pub(crate) struct OwnedSlot<T: Send> {
-    ptr: AtomicPtr<T>,
-    owned: PhantomData<Box<T>>,
-}
-
-// SAFETY: The slot transfers sole ownership of each item and never shares a reference to it.
-unsafe impl<T: Send> Sync for OwnedSlot<T> {}
-
-impl<T: Send> OwnedSlot<T> {
-    pub(crate) fn new() -> Self {
-        Self {
-            ptr: AtomicPtr::new(ptr::null_mut()),
-            owned: PhantomData,
+    #[test]
+    fn coalescing_cancellation_and_retirement_are_heap_free() {
+        let (mut tx, mut rx) = handoff();
+        let mut current = Some(Box::new(0));
+        for value in 1..=CAPACITY {
+            tx.publish(Box::new(value));
         }
+        assert!(!tx.has_space());
+        let counts = measure_callback(|| {
+            rx.update(&mut current, |_| true, |_| true);
+            assert_eq!(current.as_deref(), Some(&CAPACITY));
+            rx.update(&mut current, |_| true, |_| false);
+            assert!(!rx.can_retire());
+        });
+        assert_eq!(counts, CallbackCounts::default());
+        assert_eq!(measure_callback(|| tx.reap()).deallocations, CAPACITY + 1);
+        tx.publish(Box::new(7));
+        tx.discard_pending();
+        assert_eq!(
+            measure_callback(|| assert!(rx.take_pending().is_none())),
+            CallbackCounts::default()
+        );
+        tx.publish(Box::new(9));
+        assert_eq!(
+            measure_callback(|| rx.update(&mut current, |_| false, |_| true)),
+            CallbackCounts::default()
+        );
+        assert!(current.is_none());
+        assert_eq!(measure_callback(|| tx.reap()).deallocations, 1);
     }
-
-    pub(crate) fn replace(&self, item: Box<T>) -> Option<Box<T>> {
-        self.swap(Box::into_raw(item))
-    }
-
-    pub(crate) fn take(&self) -> Option<Box<T>> {
-        if self.is_empty() {
-            None
-        } else {
-            self.swap(ptr::null_mut())
+    #[test]
+    fn saturated_dsp_updates_keep_only_the_latest_deferred_value() {
+        let (mut tx, mut rx) = handoff();
+        for value in 0..=CAPACITY * 3 {
+            tx.publish(Box::new(value));
         }
-    }
-
-    fn is_empty(&self) -> bool {
-        self.ptr.load(Ordering::Acquire).is_null()
-    }
-
-    fn swap(&self, replacement: *mut T) -> Option<Box<T>> {
-        let previous = self.ptr.swap(replacement, Ordering::AcqRel);
-        if previous.is_null() {
-            None
-        } else {
-            // SAFETY: Each non-null pointer comes from Box::into_raw. The swap transfers ownership.
-            Some(unsafe { Box::from_raw(previous) })
-        }
-    }
-}
-
-impl<T: Send> Drop for OwnedSlot<T> {
-    fn drop(&mut self) {
-        drop(self.take());
+        assert_eq!(
+            measure_callback(|| assert!(rx.take_pending().is_none())),
+            CallbackCounts::default()
+        );
+        tx.reap();
+        let mut current = None;
+        assert_eq!(
+            measure_callback(|| current = rx.take_pending()),
+            CallbackCounts::default()
+        );
+        assert_eq!(current.as_deref(), Some(&(CAPACITY * 3)));
     }
 }

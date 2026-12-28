@@ -144,7 +144,7 @@ impl EffectChainControl {
         }
     }
 
-    pub(crate) fn reap(&self) {
+    pub(crate) fn reap(&mut self) {
         self.sender.reap();
     }
 

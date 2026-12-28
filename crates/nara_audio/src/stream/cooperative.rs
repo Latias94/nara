@@ -6,7 +6,7 @@ use std::sync::Arc;
 use super::transport::cubic_sample;
 use super::{
     AudioStreamError, StreamDecoder,
-    transport::{DecodeFailure, ReadRange, SampleWindow, Shared},
+    transport::{DecodeErrors, DecodeFailure, ReadRange, SampleWindow},
 };
 
 struct PacketWindow {
@@ -134,7 +134,7 @@ impl PcmPump {
 }
 struct Feeder {
     decoded: DecodedWindow,
-    shared: Arc<Shared>,
+    errors: DecodeErrors,
     requests: kira::command::CommandReader<ReadRange>,
     pcm: rtrb::Producer<Option<Frame>>,
     cursor: u64,
@@ -146,7 +146,6 @@ impl Feeder {
             self.decoded.reset(range);
             self.cursor = 0;
             self.ended = false;
-            self.shared.discard_error();
         }
         if self.ended {
             return;
@@ -159,7 +158,7 @@ impl Feeder {
                     break;
                 }
                 Err(error) => {
-                    self.shared.stage_error(error);
+                    self.errors.stage(error);
                     self.ended = true;
                     None
                 }
@@ -203,14 +202,14 @@ impl SampleWindow for CooperativeWindow {
     fn new(
         decoder: StreamDecoder,
         range: ReadRange,
-        shared: &Arc<Shared>,
+        errors: DecodeErrors,
         pump: &PcmPump,
     ) -> Result<Self, AudioStreamError> {
         let (tx, pcm) = rtrb::RingBuffer::new(CAPACITY);
         let (requests, rx) = kira::command::command_writer_and_reader();
         let mut feeder = Feeder {
             decoded: DecodedWindow::new(decoder, range)?,
-            shared: shared.clone(),
+            errors,
             requests: rx,
             pcm: tx,
             cursor: 0,

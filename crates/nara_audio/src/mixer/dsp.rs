@@ -66,17 +66,17 @@ impl AudioMixer {
         Ok(())
     }
 
-    pub(super) fn reap_dsp(&self) {
+    pub(super) fn reap_dsp(&mut self) {
         self.reap_voices();
         self.graph_sender.reap();
-        if let Some(g) = &self.graph {
+        if let Some(g) = &mut self.graph {
             g.updates.reap();
-            for m in g.auxes.values() {
+            for m in g.auxes.values_mut() {
                 m.effects.reap();
             }
         }
         self.master.effects.reap();
-        for bus in self.buses.values() {
+        for bus in self.buses.values_mut() {
             bus.mix.effects.reap();
         }
         self.sends.reap();

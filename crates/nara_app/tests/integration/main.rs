@@ -1,6 +1,7 @@
 mod fixed_cadence;
 mod lifecycle;
 mod messages;
+mod presentation_cue;
 mod profiling_trace;
 mod runtime_control_retention;
 mod runtime_execution;
