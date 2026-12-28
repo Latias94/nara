@@ -100,7 +100,7 @@ fn renderer_rejects_a_pending_chain_at_the_wrong_rate_until_mixer_sync() {
     play(&mut mixer, 32_000, [Frame::from_mono(0.5); 256]);
     let mut dry = [0.0; 32];
     render(&mut mixer, &mut dry);
-    assert_eq!(dry[30], 0.5); // The pending 48 kHz chain was neither adopted nor resized.
+    assert_eq!(dry, [0.; 32]); // The pending 48 kHz chain was neither adopted nor resized.
 
     mixer.sync_dsp().unwrap();
     assert_eq!(mixer.render_control().format_state(), FormatState::Prepared);
@@ -112,7 +112,7 @@ fn renderer_rejects_a_pending_chain_at_the_wrong_rate_until_mixer_sync() {
 
     mixer.backend.mock_renderer().on_change_sample_rate(48_000);
     render(&mut mixer, &mut dry);
-    assert_eq!(dry[30], 0.5);
+    assert_eq!(dry, [0.; 32]);
     mixer.sync_dsp().unwrap();
     render(&mut mixer, &mut wet);
     assert_eq!(&wet[..96], &[0.0; 96]);
@@ -295,4 +295,37 @@ fn latency_transition_and_retirement_are_heap_free_in_the_callback() {
         assert_eq!(counts, CallbackCounts::default());
         assert!((samples[127] - 0.25).abs() < 1e-5);
     }
+}
+
+#[test]
+fn first_dag_reclaims_dry_chains_and_advances_render_stamp() {
+    let mut m = AudioMixer::mock_with_send_pool(crate::SendPoolConfig { capacity: 0 }).unwrap();
+    let budget = m.master.effects.budget().clone();
+    let initial = budget.used_bytes();
+    let delay = BusEffectConfig::Delay {
+        delay_seconds: 1.,
+        feedback: 0.,
+        damping_hz: None,
+        mix: 1.,
+    };
+    for i in 0..5 {
+        m.add_bus_with_effects(AudioBusId::new(format!("dry{i}")), &[delay; 8])
+            .unwrap();
+    }
+    m.advance_mock(Duration::from_millis(1));
+    let dry = budget.used_bytes() - initial;
+    assert!(dry > crate::MAX_MIXER_DSP_MEMORY_BYTES * 9 / 10);
+    let stamp = m.render_control().stamp(0);
+    m.apply_mix(&AudioMixAsset::try_from(AudioMixSource::default()).unwrap())
+        .unwrap();
+    assert_eq!(
+        m.render_control().stamp(0).plan_revision,
+        stamp.plan_revision + 1
+    );
+    m.advance_mock(Duration::from_millis(20));
+    m.sync_dsp().unwrap();
+    assert_eq!(
+        budget.used_bytes(),
+        initial + m.graph.as_ref().unwrap().bytes
+    );
 }

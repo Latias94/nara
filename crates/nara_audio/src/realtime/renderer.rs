@@ -147,6 +147,7 @@ impl Kernel {
         // Context replacement preserves active voices and queued PCM. Commands still
         // addressed to the retired sink fail the ordinary stamp check.
         self.epoch = self.shared.output_epoch();
+        self.plan = self.shared.plan.load(Ordering::Acquire);
         for _ in 0..COMMANDS_PER_BLOCK {
             let Ok(mut command) = self.commands.pop() else {
                 break;
@@ -192,7 +193,9 @@ impl Kernel {
         let generations = &self.generations;
         let obsolete = |command: &mut Command| {
             let stamp = command.stamp;
-            if stamp.epoch < epoch || (stamp.epoch == epoch && stamp.plan_revision < plan) {
+            if stamp.epoch < epoch
+                || (!command.immediate && stamp.epoch == epoch && stamp.plan_revision < plan)
+            {
                 return true;
             }
             if stamp.epoch != epoch {
@@ -221,7 +224,7 @@ impl Kernel {
     fn execute(&mut self, command: Command) {
         let stamp = command.stamp;
         if stamp.epoch != self.epoch.get()
-            || stamp.plan_revision != self.plan
+            || (!command.immediate && stamp.plan_revision != self.plan)
             || self.shared.cancelled[command.ticket].load(Ordering::Acquire)
         {
             self.reject(command);
@@ -239,10 +242,6 @@ impl Kernel {
                     self.shared.stopped[i].store(0, Ordering::Relaxed);
                 }
                 self.shared.epoch.store(epoch, Ordering::Release);
-            }
-            Op::GraphCommit(plan) if plan > self.plan => {
-                self.plan = plan;
-                self.shared.plan.store(plan, Ordering::Release);
             }
             Op::Start(mut resource) => {
                 let id = resource.id;
@@ -433,6 +432,9 @@ impl Effect for AudioRenderEffect {
         let kernel = self.kernel.as_mut().unwrap();
         kernel.rate = rate.max(1);
         kernel.revision = kernel.revision.wrapping_add(1);
+        if let Some(budget) = &kernel.routing.budget {
+            budget.publish_sample_rate(kernel.rate);
+        }
         // Output-frame events belong to the old format. Complete them as rejected.
         // Live Kira sounds use the new dt. Rate-specific inserts run dry until sync_dsp.
         while let Some(command) = kernel.scheduled.pop() {
@@ -487,7 +489,8 @@ impl Effect for AudioRenderEffect {
         if prepared == kernel.revision {
             kernel.shared.adopted.store(prepared, Ordering::Release);
         }
-        kernel.routing.graph.begin();
+        let routing = &mut kernel.routing;
+        routing.graph.begin(&mut routing.buses, &mut routing.master);
         kernel.limiter.on_start_processing();
         kernel.shared.meter.set_delay(kernel.limiter.delay());
     }

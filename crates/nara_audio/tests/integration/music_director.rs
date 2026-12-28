@@ -37,6 +37,7 @@ fn setup(rate: u32, bpm: u32) -> (MusicDirector, AudioMixer) {
             sample_rate: 32000,
             start_frame: 0,
             end_frame: 64,
+            loop_range: None,
             markers: vec![MusicMarker { id: 7, frame: 27 }],
         }],
         transitions: vec![
@@ -217,4 +218,90 @@ fn transition_matrix_and_fractional_tempo() {
         frame = transport.next(frame, NextBar).unwrap();
         assert_eq!(frame, 37 + (bar * 4 * 60 * 44100 * 2 + 127) / 255);
     }
+}
+
+#[cfg(feature = "authoring")]
+fn ramp_score(distinct: bool, mode: MusicQuantization) -> (MusicDirector, AudioMixer) {
+    let asset = AudioMixAsset::from_ron(
+        r#"(
+        version:1, music:Some((
+            tempo:(bpm_numerator:600,bpm_denominator:1,beats_per_bar:1),initial_state:"a",
+            stems:[(name:"bed",clip:"0193a100-1111-7000-8000-000000000002")],
+            segments:[(name:"verse",start_frame:0,end_frame:10000,
+                loop_start:Some(1000),loop_end:Some(6000),markers:[(name:"hit",frame:1500)])],
+            states:[(name:"a",segment:"verse",weights:{"bed":1.0}),
+                    (name:"b",segment:"verse",weights:{"bed":1.0})],
+            transitions:[(from:"a",to:"b",fade_ms:10.0),(from:"a",to:"a")]
+        ))
+    )"#,
+    )
+    .unwrap();
+    let mut score =
+        MusicScore::from_definition(asset.source().music.as_ref().unwrap(), 48000, 48000, vec![])
+            .unwrap();
+    score.transitions[0].quantize = Immediate;
+    score.transitions[1].quantize = mode;
+    if distinct {
+        score.segments[1].start_frame = 100;
+        score.segments[1].loop_range = None;
+    }
+    let mut clips = Assets::default();
+    let h = allocate_anonymous_handle().unwrap();
+    let samples: Vec<_> = (0..10000).map(|i| i as f32 / 10000.).collect();
+    clips.insert(h, AudioClip::from_mono_f32(48000, &samples).unwrap());
+    let deck = MusicDeck::new(
+        MusicClock::new(600., 1).unwrap(),
+        vec![MusicStemSpec {
+            name: "bed".into(),
+            clip: h,
+            initial_weight: 1.,
+        }],
+        vec![MusicStateMix::new("a", [1.]), MusicStateMix::new("b", [1.])],
+    )
+    .unwrap();
+    let mut d = MusicDirector::new(deck, score, 48000).unwrap();
+    let mut m = AudioMixer::mock().unwrap();
+    d.start(&mut m, &clips).unwrap();
+    (d, m)
+}
+#[cfg(feature = "authoring")]
+#[test]
+fn ramp_does_not_restart_at_bar_and_new_segment_advances_independently() {
+    for different in [false, true] {
+        let (mut d, mut m) = ramp_score(different, NextBar);
+        assert_eq!(d.request(1).unwrap(), 4800);
+        let mut pcm = vec![0.; 12000];
+        m.render_mock_pcm(&mut pcm);
+        assert!((pcm[9600] - 0.48).abs() < 1e-5);
+        assert!((pcm[11000] - if different { 0.08 } else { 0.55 }).abs() < 1e-5);
+    }
+}
+#[cfg(feature = "authoring")]
+#[test]
+fn namx_loop_repeats_only_subrange_and_quantizes_marker_after_wrap() {
+    let (mut d, mut m) = ramp_score(false, NextMarker(0));
+    let mut pcm = vec![0.; 12008];
+    m.render_mock_pcm(&mut pcm);
+    assert!((pcm[12000] - 0.1).abs() < 1e-5);
+    assert_eq!(d.request(1).unwrap(), 6500);
+    m.render_mock_pcm(&mut [0.; 1024]);
+    assert_eq!(d.last_transition_frame(), Some(6500));
+}
+#[cfg(all(feature = "authoring", not(target_family = "wasm")))]
+#[test]
+fn immediate_prefetch_cannot_steal_the_next_bar_stream() {
+    let (mut d, mut m) = ramp_score(false, NextBar);
+    for state in [0, 1] {
+        let stream = super::mock_stream::opus();
+        let frames = stream.frame_count();
+        let mut p = MusicPrefetch::from_stream(stream);
+        p.prime(&m, 0..frames).unwrap();
+        d.request_stream(state, p).unwrap();
+    }
+    m.render_mock_pcm(&mut [0.; 128]);
+    assert_eq!(d.last_transition_frame(), None);
+    m.render_mock_pcm(&mut vec![0.; 9600]);
+    d.update().unwrap();
+    assert_eq!(d.last_transition_frame(), Some(4800));
+    assert!(d.playing_stream().is_some());
 }

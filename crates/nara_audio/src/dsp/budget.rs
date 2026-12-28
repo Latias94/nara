@@ -52,7 +52,7 @@ impl DspBudget {
         DspFormat(self.0.format.load(Ordering::Acquire))
     }
 
-    pub(super) fn publish_sample_rate(&self, sample_rate: u32) {
+    pub(crate) fn publish_sample_rate(&self, sample_rate: u32) {
         let previous = self.0.format.load(Ordering::Relaxed);
         if previous as u32 != sample_rate {
             // Distinguish a return to an earlier rate from the original format.

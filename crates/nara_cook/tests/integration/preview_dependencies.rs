@@ -47,6 +47,51 @@ const RAW: u8 = 7;
 const IMAGE_BUNDLE_IMPORTER: &str = "fixture.preview-images";
 
 #[test]
+fn preview_mix_uses_one_typed_edge_per_clip_on_cold_and_cached_imports() {
+    for (modes, kind) in [
+        ("Streaming", AssetDependencyKind::Weak),
+        ("Resident", AssetDependencyKind::Hard),
+        ("Streaming Resident", AssetDependencyKind::Hard),
+    ] {
+        let project = Project::new();
+        project.put(
+            "cue.wav",
+            LEAF,
+            "nara.audio",
+            include_bytes!("../fixtures/cue.wav"),
+        );
+        let stems = modes
+            .split_whitespace()
+            .enumerate()
+            .map(|(i, mode)| format!(r#"(name:"stem{i}",clip:"{}",mode:{mode})"#, asset_id(LEAF)))
+            .collect::<Vec<_>>()
+            .join(",");
+        project.put(
+            "mix.audiomix.ron",
+            ENTRY,
+            nara_asset::AUDIO_MIX_IMPORTER,
+            format!("(version:1,music:Some((stems:[{stems}])))"),
+        );
+        for _ in 0..2 {
+            let prepared = prepare_asset(
+                &project.preview(),
+                asset_id(ENTRY),
+                &nara_audio::AudioMixLoader,
+            )
+            .unwrap();
+            assert_eq!(
+                prepared.dependency_edges(),
+                &[nara_asset::AssetDependencyEdge::new(
+                    product(LEAF),
+                    Some(NpakEntryKind::Audio),
+                    kind
+                )]
+            );
+        }
+    }
+}
+
+#[test]
 fn atmosphere_lut_is_a_hard_image_dependency_on_cold_and_warm_cook() {
     for prefab in [false, true] {
         let project = Project::new();

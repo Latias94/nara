@@ -27,7 +27,7 @@ impl AudioMixer {
 
     /// Reclaims retired DSP state and prepares inserts for the current output format. AudioPlugin
     /// calls this during its mixer updates. Custom control loops can call it after device changes.
-    /// While waiting for preparation, buses pass dry audio and reverb returns stay silent.
+    /// While waiting for preparation, an incompatible compiled graph remains silent.
     pub fn sync_dsp(&mut self) -> Result<(), AudioError> {
         self.reap_dsp();
         let revision = self.render_control().stamp(0).format_revision;
@@ -68,6 +68,7 @@ impl AudioMixer {
 
     pub(super) fn reap_dsp(&mut self) {
         self.reap_voices();
+        self.dry.reap();
         self.graph_sender.reap();
         if let Some(g) = &mut self.graph {
             g.updates.reap();
@@ -96,7 +97,14 @@ impl AudioMixer {
         &mut self,
         settings: impl Into<Option<LookaheadLimiterSettings>>,
     ) -> Result<(), AudioError> {
-        let settings = settings.into();
+        self.apply_limiter(settings.into())?;
+        self.base_profile = self.profile;
+        Ok(())
+    }
+    pub(super) fn apply_limiter(
+        &mut self,
+        settings: Option<LookaheadLimiterSettings>,
+    ) -> Result<(), AudioError> {
         if let Some(settings) = settings {
             settings.validate()?;
         }

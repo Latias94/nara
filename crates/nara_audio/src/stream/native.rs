@@ -41,6 +41,7 @@ struct DecoderThread {
 
 #[derive(Default)]
 struct DecoderState {
+    lease: Arc<()>,
     stopping: AtomicBool,
     panicked: AtomicBool,
     exited: AtomicBool,
@@ -282,6 +283,9 @@ impl SampleWindow for NativeWindow {
         })
     }
 
+    fn decoder_lease(&self) -> std::sync::Weak<()> {
+        Arc::downgrade(&self.state.lease)
+    }
     fn stop(&self) {
         self.state.stopping.store(true, Ordering::Release);
         self.worker.unpark();

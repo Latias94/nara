@@ -193,7 +193,7 @@ impl TryFrom<AudioMixSource> for AudioMixAsset {
     type Error = AudioMixError;
 
     fn try_from(source: AudioMixSource) -> Result<Self, Self::Error> {
-        Ok(Self(crate::AudioMixGraph::compile(&source)?.into_source()))
+        Self::from_document(source)
     }
 }
 
@@ -467,12 +467,16 @@ impl AssetLoader for AudioMixLoader {
         bytes: &[u8],
         context: &mut AssetLoadContext<'_>,
     ) -> Result<AudioMixAsset, AudioMixError> {
-        match context.mode() {
+        let mix = match context.mode() {
             RuntimeAssetMode::Cooked => AudioMixAsset::from_cooked(bytes),
             #[cfg(feature = "authoring")]
             RuntimeAssetMode::Source => authoring::from_source_bytes(bytes),
             #[cfg(not(feature = "authoring"))]
             RuntimeAssetMode::Source => Err(AudioMixError::SourceRequiresAuthoring),
+        }?;
+        for edge in mix.audio_edges() {
+            context.record_dependency(edge);
         }
+        Ok(mix)
     }
 }

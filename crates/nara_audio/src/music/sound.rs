@@ -30,12 +30,15 @@ struct Stem {
 }
 
 impl Stem {
-    fn weight(&self, time: f64) -> f32 {
+    fn blend(&self, time: f64) -> f32 {
         if time >= self.start + self.duration || self.duration == 0.0 {
-            return self.target;
+            return 1.;
         }
         let t = ((time - self.start) / self.duration).clamp(0.0, 1.0) as f32;
-        let blend = t * t * (3.0 - 2.0 * t);
+        t * t * (3.0 - 2.0 * t)
+    }
+    fn weight(&self, time: f64) -> f32 {
+        let blend = self.blend(time);
         self.from * (1.0 - blend) + self.target * blend
     }
 
@@ -46,8 +49,7 @@ impl Stem {
         self.duration = duration;
     }
 
-    fn sample(&self, time: f64, phase: f64) -> Frame {
-        let power = self.weight(time);
+    fn sample(&self, power: f32, phase: f64) -> Frame {
         if power == 0.0 || self.frames.is_empty() {
             return Frame::ZERO;
         }
@@ -81,6 +83,8 @@ pub(super) struct MusicSound {
     frame: u64,
     rate: u32,
     entered: u64,
+    origin: u64,
+    outgoing: Option<(u32, u64, f64)>,
     state: u32,
 }
 
@@ -117,6 +121,8 @@ impl MusicSound {
             stream: None,
             frame: 0,
             entered: 0,
+            origin: 0,
+            outgoing: None,
             rate: deck
                 .director
                 .as_ref()
@@ -127,16 +133,16 @@ impl MusicSound {
 
     fn apply(&mut self, mut cue: Transition) {
         if let (Some(exact), Some(live)) = (cue.exact, &self.live) {
-            if exact.quantize != super::MusicQuantization::Immediate
-                && live.armed.load(Ordering::Acquire) != cue.order
-            {
+            if live.armed.load(Ordering::Acquire) != cue.order {
                 return;
             }
             let receiver = self.readers.streams.as_mut().unwrap();
             if exact.stream {
-                receiver.update(&mut self.stream, |s| s.order == cue.order, |_| true);
-                if self.stream.as_ref().is_none_or(|s| s.order != cue.order) {
+                let Some(next) = receiver.take_matching(|s| s.order == cue.order) else {
                     return;
+                };
+                if let Some(old) = self.stream.replace(next) {
+                    receiver.retire(old);
                 }
             } else if receiver.can_retire()
                 && let Some(old) = self.stream.take()
@@ -144,6 +150,19 @@ impl MusicSound {
                 receiver.retire(old);
             }
             cue.start = self.clock.elapsed_seconds;
+            let key = |state| {
+                live.def
+                    .segment(state)
+                    .map(|s| (s.sample_rate, s.start_frame, s.range()))
+            };
+            self.outgoing = None;
+            if key(self.state) != key(cue.state as u32) {
+                if cue.duration > 0. {
+                    self.outgoing = Some((self.state, self.origin, cue.start + cue.duration));
+                }
+                self.origin = self.frame;
+            }
+            live.origin.store(self.origin, Ordering::Release);
             self.entered = self.frame;
             self.state = cue.state as u32;
             live.entered.store(self.frame, Ordering::Release);
@@ -235,6 +254,11 @@ impl Sound for MusicSound {
         {
             self.frame = scale(self.frame, self.rate, rate).unwrap_or(u64::MAX);
             self.entered = scale(self.entered, self.rate, rate).unwrap_or(u64::MAX);
+            self.origin = scale(self.origin, self.rate, rate).unwrap_or(self.frame);
+            if let Some((_, origin, _)) = &mut self.outgoing {
+                *origin = scale(*origin, self.rate, rate).unwrap_or(self.frame);
+            }
+            live.origin.store(self.origin, Ordering::Release);
             self.rate = rate;
             live.rate.store(rate, Ordering::Release);
             live.entered.store(self.entered, Ordering::Release);
@@ -251,7 +275,7 @@ impl Sound for MusicSound {
             e.requested = scale(e.requested, e.rate, self.rate).unwrap_or(self.frame);
             e.frame = live
                 .def
-                .boundary(t, e.requested, self.state, self.entered, e.quantize)
+                .boundary(t, e.requested, self.state, self.origin, e.quantize)
                 .unwrap_or(u64::MAX);
             e.rate = self.rate;
             live.scheduled.store(e.frame, Ordering::Release);
@@ -268,19 +292,32 @@ impl Sound for MusicSound {
                 });
             let (span, tail) = rest.split_at_mut(count);
             rest = tail;
-            let segment = self
-                .live
-                .as_ref()
-                .and_then(|l| l.def.segments.iter().find(|s| s.state == self.state))
-                .map(|s| (s.sample_rate, s.start_frame, s.end_frame));
+            let live = self.live.clone();
+            let segments = |state| live.as_ref().and_then(|l| l.def.segment(state));
+            let current_segment = segments(self.state);
+            let outgoing = self
+                .outgoing
+                .map(|(state, origin, end)| (segments(state), origin, end));
             for frame in span {
                 *frame = Frame::ZERO;
-                let phase = segment.map_or(self.clock.elapsed_seconds, |(rate, start, end)| {
-                    let elapsed = (self.frame - self.entered) as f64 * dt * rate as f64;
-                    (start as f64 + elapsed % (end - start) as f64) / rate as f64
-                });
+                let time = self.clock.elapsed_seconds;
+                let phase = |segment: Option<&super::MusicSegment>, origin| {
+                    segment.map_or(time, |s| {
+                        s.phase(self.frame.saturating_sub(origin), self.rate)
+                    })
+                };
+                let current = phase(current_segment, self.origin);
+                let previous = outgoing
+                    .filter(|&(_, _, end)| time < end)
+                    .map(|(s, origin, _)| phase(s, origin));
                 for stem in &self.stems {
-                    *frame += stem.sample(self.clock.elapsed_seconds, phase);
+                    if let Some(old) = previous {
+                        let t = stem.blend(time);
+                        *frame += stem.sample(stem.from * (1. - t), old)
+                            + stem.sample(stem.target * t, current);
+                    } else {
+                        *frame += stem.sample(stem.weight(time), current);
+                    }
                 }
                 if let Some(hits) = &mut self.stingers {
                     *frame += hits.sample(dt);

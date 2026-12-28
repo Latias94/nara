@@ -24,6 +24,11 @@ fn sample(budget: u16, material: AudioAcousticMaterial3d, tier: AudioAcousticQua
         Transform::from_xyz(0., 0., 2.),
         Collider3d::Sphere { radius: 1. },
     ));
+    world.spawn((
+        AudioAcousticMaterial3d::OPEN,
+        Transform::from_xyz(0., 0., 0.5),
+        Collider3d::Sphere { radius: 0.2 },
+    ));
     let ids: Vec<_> = (0..500)
         .map(|i| {
             world
@@ -123,6 +128,13 @@ fn replay_with_different_presentation_quality_preserves_fixed_bytes() {
             Collider3d::Sphere { radius: 0.7 },
         ))
         .id();
+    let standalone = world
+        .spawn((
+            SpatialAudio3d::default(),
+            AudioOcclusion3d::default(),
+            Transform::from_xyz(0., 0., 4.),
+        ))
+        .id();
     let emitters: Vec<_> = (0..16)
         .map(|i| {
             world
@@ -144,7 +156,32 @@ fn replay_with_different_presentation_quality_preserves_fixed_bytes() {
     let mut bytes = Vec::new();
     for replay in [false, true] {
         if replay {
+            let world = app.world_mut().unwrap();
+            assert_eq!(AudioAcousticBudget::default().gameplay_rays_per_tick, 64);
+            world.insert_resource(AudioAcousticBudget {
+                gameplay_rays_per_tick: 0,
+                max_active_probes: 1,
+                max_stale_ticks: 1,
+                realtime_rays_per_frame: 3,
+                ..Default::default()
+            });
+            world.entity_mut(wall).insert(AudioAcousticMaterial3d::OPEN);
+            world.entity_mut(standalone).remove::<AudioOcclusion3d>();
+            world.entity_mut(emitters[0]).insert(AudioOcclusionProbe3d {
+                spread_radius: 10.,
+                ..Default::default()
+            });
             app.restore_fixed_timeline(&checkpoint).unwrap();
+            assert_eq!(
+                app.world().get::<AudioAcousticMaterial3d>(wall),
+                Some(&AudioAcousticMaterial3d::GLASS)
+            );
+            assert_eq!(
+                app.world()
+                    .resource::<AudioAcousticBudget>()
+                    .realtime_rays_per_frame,
+                3
+            );
             app.world_mut()
                 .unwrap()
                 .insert_resource(AudioAcousticQuality::Disabled);
@@ -165,7 +202,18 @@ fn replay_with_different_presentation_quality_preserves_fixed_bytes() {
             }
             let mut encoded = FixedBytes::new(&|e| Some(e.to_bits()));
             app.encode_fixed_checkpoints(&emitters, &mut encoded);
-            let digest = encoded.try_finish().unwrap();
+            let factors: Vec<_> = emitters
+                .iter()
+                .chain([&standalone])
+                .map(|e| {
+                    app.world()
+                        .get::<AudioOcclusion3d>(*e)
+                        .unwrap()
+                        .occlusion_factor
+                        .to_bits()
+                })
+                .collect();
+            let digest = (encoded.try_finish().unwrap(), factors);
             if replay {
                 assert_eq!(bytes[tick], digest);
             } else {

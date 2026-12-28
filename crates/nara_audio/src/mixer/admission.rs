@@ -48,25 +48,37 @@ struct Slot {
     bus: usize,
     cost: usize,
     stream: bool,
+    ecs: Option<AudioSourceKey>,
     protected: bool,
     gain: f32,
+}
+struct RetiringVoice {
+    status: Arc<VoiceStatus>,
+    cost: usize,
+    bus: usize,
 }
 pub(super) type SharedPool = Arc<Mutex<VoiceAdmissionPool>>;
 #[derive(Default)]
 pub struct VoiceAdmissionPool {
     limits: VoiceAdmissionLimits,
     slots: Vec<Slot>,
-    retiring: Vec<(Arc<VoiceStatus>, usize)>,
+    retiring: Vec<RetiringVoice>,
     rules: BTreeMap<usize, BusRule>,
     sequence: u64,
     history: VecDeque<Decision>,
     summary: AudioVoiceSummary,
     starts: usize,
+    ecs_limit: usize,
+    ranks: BTreeMap<AudioSourceKey, usize>,
     prefetch: Vec<std::sync::Weak<()>>,
 }
 impl VoiceAdmissionPool {
     pub(super) fn has_voice(&self, bus: usize) -> bool {
         self.active().any(|s| s.bus == bus)
+            || self
+                .retiring
+                .iter()
+                .any(|s| s.bus == bus && !s.status.retired.load(Ordering::Acquire))
     }
     fn active(&self) -> impl Iterator<Item = &Slot> {
         self.slots.iter().filter(|s| s.status.active())
@@ -87,9 +99,15 @@ impl VoiceAdmissionPool {
                 .count(),
             ..Default::default()
         };
+        // Stopping releases the logical voice. Decoder storage lives until reclamation.
+        total.streaming += self
+            .slots
+            .iter()
+            .filter(|s| s.stream && s.status.decoder_resident())
+            .count();
         for s in self.active() {
             total.voices.physical += s.cost as u32;
-            total.streaming += usize::from(s.stream);
+
             if s.protected {
                 if s.bus == 1 {
                     total.protected_music += s.cost
@@ -101,21 +119,10 @@ impl VoiceAdmissionPool {
         total.voices.retiring = self
             .retiring
             .iter()
-            .filter(|(s, _)| !s.retired.load(Ordering::Acquire))
-            .map(|(_, cost)| *cost as u32)
+            .filter(|s| !s.status.retired.load(Ordering::Acquire))
+            .map(|s| s.cost as u32)
             .sum();
         total
-    }
-    pub(super) fn capacity(&self, bus: usize, priority: u8) -> (usize, usize) {
-        let mut free = self.rule(bus).0;
-        let mut stealable = 0;
-        for s in self.active().filter(|s| s.bus == bus) {
-            free = free.saturating_sub(s.cost);
-            if !s.protected && !s.stream && s.status.priority() < priority {
-                stealable += 1;
-            }
-        }
-        (free, stealable)
     }
     pub(super) fn request(
         &self,
@@ -167,9 +174,10 @@ impl VoiceAdmissionPool {
         c: VoiceConfig,
         d: &mut Decision,
     ) -> Result<(Vec<usize>, bool), Reason> {
-        self.slots.retain(|s| s.status.active());
+        self.slots
+            .retain(|s| s.status.active() || (s.stream && s.status.decoder_resident()));
         self.retiring
-            .retain(|(s, _)| !s.retired.load(Ordering::Acquire));
+            .retain(|s| !s.status.retired.load(Ordering::Acquire));
         let total = self.totals();
         let cost = c.stems.max(1);
         let l = self.limits;
@@ -202,21 +210,39 @@ impl VoiceAdmissionPool {
                 + cost)
                 .saturating_sub(cap)
         });
+        let rank = c.source.and_then(|id| self.ranks.get(&id)).copied();
+        let mut ecs = if rank.is_some() {
+            (self.active().filter(|s| s.ecs.is_some()).count() + 1).saturating_sub(self.ecs_limit)
+        } else {
+            0
+        };
         let mut victims = Vec::new();
         let mut retiring = total.voices.retiring as usize;
-        while physical + local + grouped != 0 {
+        while physical + local + grouped + ecs != 0 {
             let candidate = self
                 .slots
                 .iter()
                 .enumerate()
                 .filter(|(i, s)| {
                     !victims.contains(i)
+                        && (ecs == 0 || s.ecs.is_some())
+                        && rank
+                            .zip(s.ecs.and_then(|id| self.ranks.get(&id)))
+                            .is_none_or(|(new, &old)| new < old)
                         && !s.protected
                         && !s.stream
                         && (local == 0 || s.bus == bus)
                         && (grouped == 0 || self.group(s.bus) == d.group)
                 })
-                .min_by_key(|(i, s)| (s.status.priority(), s.gain.to_bits(), *i));
+                .min_by_key(|(i, s)| {
+                    let order = s.ecs.and_then(|e| self.ranks.get(&e)).copied();
+                    (
+                        s.status.priority(),
+                        std::cmp::Reverse(order),
+                        s.gain.to_bits(),
+                        *i,
+                    )
+                });
             let reason = if grouped > 0 {
                 Reason::GroupLimit
             } else if local > 0 && limit < 128 {
@@ -233,7 +259,10 @@ impl VoiceAdmissionPool {
             };
             let incumbent = slot.status.priority();
             d.incumbent_priority = Some(incumbent);
-            if !protected && incumbent >= d.candidate_priority {
+            let outranks = rank
+                .zip(slot.ecs.and_then(|id| self.ranks.get(&id)))
+                .is_some_and(|(new, &old)| new < old);
+            if !protected && !outranks && incumbent >= d.candidate_priority {
                 return Err(if reason != Reason::GlobalPhysicalLimit {
                     reason
                 } else if incumbent == d.candidate_priority {
@@ -248,8 +277,15 @@ impl VoiceAdmissionPool {
             }
             victims.push(index);
             physical = physical.saturating_sub(slot.cost);
-            local = local.saturating_sub(slot.cost);
-            grouped = grouped.saturating_sub(slot.cost);
+            if slot.bus == bus {
+                local = local.saturating_sub(slot.cost);
+            }
+            if self.group(slot.bus) == d.group {
+                grouped = grouped.saturating_sub(slot.cost);
+            }
+            if slot.ecs.is_some() {
+                ecs = ecs.saturating_sub(1);
+            }
         }
         Ok((victims, protected))
     }
@@ -267,7 +303,11 @@ impl VoiceAdmissionPool {
             let slot = &self.slots[index];
             d.victim.get_or_insert(slot.id);
             slot.status.steal();
-            self.retiring.push((slot.status.clone(), slot.cost));
+            self.retiring.push(RetiringVoice {
+                status: slot.status.clone(),
+                cost: slot.cost,
+                bus: slot.bus,
+            });
             self.summary.stolen += 1;
         }
         if c.clock_mode.is_some() {
@@ -279,6 +319,7 @@ impl VoiceAdmissionPool {
             bus: d.bus.0 as usize,
             cost,
             stream: c.stream,
+            ecs: c.source.filter(|id| self.ranks.contains_key(id)),
             protected,
             gain: d.effective_gain,
         });
@@ -372,8 +413,16 @@ impl AudioMixer {
             );
         }
     }
-    pub(crate) fn begin_admissions(&self) {
-        self.pool.lock().unwrap().starts = 0;
+    pub(crate) fn begin_admissions(&self, limit: usize, ranked: impl Iterator<Item = u64>) {
+        let mut pool = self.pool.lock().unwrap();
+        pool.starts = 0;
+        pool.ecs_limit = limit;
+        pool.ranks.clear();
+        pool.ranks.extend(
+            ranked
+                .enumerate()
+                .map(|(rank, id)| (AudioSourceKey(id), rank)),
+        );
     }
     pub(crate) fn ecs_totals(&self, diag: &crate::AudioVoiceDiagnostics) {
         let mut p = self.pool.lock().unwrap();

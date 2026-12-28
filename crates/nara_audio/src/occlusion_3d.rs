@@ -135,15 +135,21 @@ impl OcclusionUpdate<'_, '_> {
             .min(budget as usize)
             .min(self.budget.max_active_probes as usize);
         if count > 0 {
-            order.rotate_left((tick as usize).wrapping_mul(stride) % count);
+            order.rotate_left(((tick as u128 * stride as u128) % count as u128) as usize);
         }
         let ceiling = if fixed { Quality::High } else { *self.quality };
         let mut active = 0;
         for (index, entity) in order.into_iter().enumerate() {
-            let Ok((_, mut occlusion, global, probe, player)) = self.emitters.get_mut(entity)
-            else {
+            let Ok((_, mut occlusion, global, probe, _)) = self.emitters.get_mut(entity) else {
                 continue;
             };
+            if ceiling == Quality::Disabled {
+                self.cache.high.remove(&entity);
+                if occlusion.occlusion_factor != 0. {
+                    occlusion.occlusion_factor = 0.;
+                }
+                continue;
+            }
             let probe = probe.copied().unwrap_or_default();
             let reserved = stride.saturating_sub(index + 1) as u16;
             let quality = ceiling.fit(remaining.saturating_sub(reserved), probe.spread_radius);
@@ -204,9 +210,8 @@ impl OcclusionUpdate<'_, '_> {
             } else {
                 next.clamp(0.0, 1.0)
             };
-            if self.simulation.is_some() && !player.is_some_and(|p| p.virtualizes(true)) {
-                continue;
-            }
+            // Every gameplay probe participates in fixed selection, including
+            // standalone emitters. Only the presentation cache stays frozen.
             if self.simulation.is_none() {
                 let h = self.cache.high.entry(entity).or_insert(current);
                 *h = if high == target {
@@ -329,10 +334,11 @@ impl OcclusionBodies<'_, '_> {
             ..Default::default()
         };
         let include = |hit| {
-            !self.owners.get(hit).is_ok_and(|tag| {
-                let owner = Some(tag.0);
-                source_body.owner == owner || listener_body.owner == owner
-            })
+            self.materials.get(hit).ok() != Some(&Material::OPEN)
+                && !self.owners.get(hit).is_ok_and(|tag| {
+                    let owner = Some(tag.0);
+                    source_body.owner == owner || listener_body.owner == owner
+                })
         };
         let side = direction.any_orthonormal_vector();
         let right = side * probe.spread_radius;

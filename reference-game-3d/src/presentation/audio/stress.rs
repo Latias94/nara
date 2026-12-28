@@ -147,6 +147,13 @@ fn rollback(clips: &Assets<AudioClip>, clip: Handle<AudioClip>) -> GameResult<u6
             )?;
         }
         ledger.finish_replay_batch(&mut mixer, clips)?;
+        let mut pcm = [0.; 2048];
+        if !mixer.render_mock_pcm(&mut pcm)
+            || pcm.iter().any(|s| !s.is_finite())
+            || (generation == 0 && !pcm.iter().any(|s| s.abs() > 1e-6))
+        {
+            return Err("rollback PCM verification failed".into());
+        }
     }
     let stats = ledger.snapshot();
     if stats.deduplicated != 5 || (1..=5).any(|t| ledger.physical_starts(key(t)) != 1) {

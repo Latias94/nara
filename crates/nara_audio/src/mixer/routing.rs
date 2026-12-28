@@ -3,15 +3,45 @@ use crate::{SendTapPoint, backend::BLOCK_FRAMES, handoff::AudioReceiver, realtim
 use kira::{Frame, effect::Effect, info::Info};
 use std::sync::atomic::Ordering;
 
+type Chains = Vec<Vec<Box<dyn Effect>>>;
+pub(super) struct DryRouting {
+    chains: Chains,
+    returned: rtrb::Producer<Chains>,
+    exchange: std::sync::Arc<std::sync::atomic::AtomicU32>,
+}
+pub(super) struct DryControl {
+    pub exchange: std::sync::Arc<std::sync::atomic::AtomicU32>,
+    retired: std::sync::Mutex<rtrb::Consumer<Chains>>,
+}
+impl DryControl {
+    pub fn new() -> (Self, DryRouting) {
+        let (returned, retired) = rtrb::RingBuffer::new(1);
+        let exchange = std::sync::Arc::new(std::sync::atomic::AtomicU32::new(RUNNING));
+        (
+            Self {
+                exchange: exchange.clone(),
+                retired: std::sync::Mutex::new(retired),
+            },
+            DryRouting {
+                chains: Vec::with_capacity(super::MAX_AUDIO_BUSES + 1),
+                returned,
+                exchange,
+            },
+        )
+    }
+    pub fn reap(&mut self) {
+        let _ = self.retired.get_mut().unwrap().pop();
+    }
+}
 #[derive(Default)]
 pub(crate) struct GraphRenderer {
+    pub(super) dry: Option<DryRouting>,
     pub(super) receiver: Option<AudioReceiver<ActiveGraph>>,
     active: Option<Box<ActiveGraph>>,
     previous: Option<Box<ActiveGraph>>,
-    mute_remaining: usize,
 }
 impl GraphRenderer {
-    pub(crate) fn begin(&mut self) {
+    pub(crate) fn begin(&mut self, buses: &mut [Node], master: &mut Vec<Box<dyn Effect>>) {
         let Some(rx) = &mut self.receiver else { return };
         if self
             .previous
@@ -20,13 +50,20 @@ impl GraphRenderer {
         {
             rx.retire(self.previous.take().unwrap());
         }
+        if rx.can_retire()
+            && self
+                .active
+                .as_ref()
+                .is_some_and(|p| p.format != p.budget.format())
+        {
+            rx.retire(self.active.take().unwrap());
+        }
         if self.previous.is_none()
             && let Some(next) = rx.take_pending()
         {
             if next.format != next.budget.format() {
                 rx.retire(next)
             } else {
-                self.mute_remaining = 0;
                 self.previous = self.active.replace(next);
                 if self
                     .previous
@@ -36,6 +73,23 @@ impl GraphRenderer {
                     rx.retire(self.previous.take().unwrap());
                 }
             }
+        }
+        // The dry tree is a one-time bootstrap. Move its storage back as a unit,
+        // keeping sample buffers and the output meter alive for the DAG.
+        if let Some(dry) = &mut self.dry
+            && dry.exchange.load(Ordering::Acquire) != RELEASED
+            && (self.active.is_some()
+                || dry
+                    .exchange
+                    .compare_exchange(RELEASE, RELEASING, Ordering::AcqRel, Ordering::Acquire)
+                    .is_ok())
+        {
+            dry.chains.push(std::mem::take(master));
+            for bus in buses {
+                dry.chains.push(std::mem::take(&mut bus.effects));
+            }
+            assert!(dry.returned.push(std::mem::take(&mut dry.chains)).is_ok());
+            dry.exchange.store(RELEASED, Ordering::Release);
         }
         for plan in self.previous.iter_mut().chain(&mut self.active) {
             for n in &mut plan.nodes {
@@ -66,21 +120,19 @@ impl GraphRenderer {
         {
             let active = self.active.take().unwrap();
             let ack = active.exchange.clone();
-            self.mute_remaining = (active.format.sample_rate() / 50) as usize;
             rx.retire(active);
             ack.store(RELEASED, Ordering::Release);
         }
     }
-    pub(crate) fn mute_swap(&mut self, out: &mut [Frame]) {
-        let count = out.len().min(self.mute_remaining);
-        out[..count].fill(Frame::ZERO);
-        self.mute_remaining -= count;
+    pub(crate) fn dry_retired(&self) -> bool {
+        self.dry
+            .as_ref()
+            .is_some_and(|dry| dry.exchange.load(Ordering::Acquire) == RELEASED)
     }
-    pub(crate) fn count(&self) -> usize {
+    pub(crate) fn ready(&self) -> bool {
         self.active
             .as_ref()
-            .filter(|p| p.format == p.budget.format())
-            .map_or(0, |p| p.count)
+            .is_some_and(|p| p.format == p.budget.format())
     }
     pub(crate) fn process(
         &mut self,
@@ -106,7 +158,7 @@ impl GraphRenderer {
             }
         }
         plan.budget.record_frames(len);
-        for bus in &mut buses[..plan.count] {
+        for bus in buses {
             bus.samples[..len].fill(Frame::ZERO);
         }
         if let Some(previous) = &self.previous {
@@ -168,7 +220,9 @@ impl ActiveGraph {
             let node = &mut self.nodes[i];
             if master {
                 buf.copy_from_slice(out);
-            } else if let Some(slot) = node.slot {
+            } else if let Some(slot) = node.slot
+                && node.binding.load(Ordering::Acquire)
+            {
                 buf.copy_from_slice(&buses[slot].samples[..len]);
             }
             for frame in &mut *buf {

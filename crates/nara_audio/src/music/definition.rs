@@ -12,6 +12,8 @@ pub struct MusicSegment {
     pub sample_rate: u32,
     pub start_frame: u64,
     pub end_frame: u64,
+    /// Optional source-frame loop after the initial lead-in.
+    pub loop_range: Option<std::ops::Range<u64>>,
     pub markers: Vec<MusicMarker>,
 }
 #[derive(Clone, Debug)]
@@ -23,7 +25,103 @@ pub struct MusicScore {
     pub default_transition: Option<MusicRule>,
     pub stingers: Vec<MusicStinger>,
 }
+impl MusicSegment {
+    pub(super) fn range(&self) -> std::ops::Range<u64> {
+        self.loop_range
+            .clone()
+            .unwrap_or(self.start_frame..self.end_frame)
+    }
+    pub(super) fn phase(&self, elapsed: u64, output_rate: u32) -> f64 {
+        let range = self.range();
+        let frames = elapsed as u128 * self.sample_rate as u128;
+        let rate = output_rate as u128;
+        let end = (range.end - self.start_frame) as u128 * rate;
+        let position = if frames < end {
+            self.start_frame as u128 * rate + frames
+        } else {
+            range.start as u128 * rate + (frames - end) % ((range.end - range.start) as u128 * rate)
+        };
+        position as f64 / rate as f64 / self.sample_rate as f64
+    }
+}
 impl MusicScore {
+    /// State and marker IDs follow their indices in the validated NAMX definition.
+    /// Supply resident stingers in definition order. Games can customize the default
+    /// next-bar policy and assign entry stingers before starting the director.
+    pub fn from_definition(
+        def: &crate::MusicDirectorDef,
+        source_rate: u32,
+        output_rate: u32,
+        stingers: Vec<MusicStinger>,
+    ) -> Result<Self, MusicError> {
+        if source_rate == 0
+            || output_rate == 0
+            || stingers.len() != def.stingers.len()
+            || def
+                .stingers
+                .iter()
+                .any(|s| s.mode != crate::MusicSourceMode::Resident)
+        {
+            return Err(MusicError::InvalidMix);
+        }
+        let id = |name: &str| {
+            def.states
+                .iter()
+                .position(|s| s.name == name)
+                .map(|i| i as u32)
+                .ok_or(MusicError::UnknownState)
+        };
+        let mut segments = Vec::new();
+        for (i, state) in def.states.iter().enumerate() {
+            let s = def
+                .segments
+                .iter()
+                .find(|s| s.name == state.segment)
+                .ok_or(MusicError::InvalidMix)?;
+            let loop_range = match (s.loop_start, s.loop_end) {
+                (None, None) => None,
+                (Some(a), Some(b)) if a >= s.start_frame && a < b && b <= s.end_frame => Some(a..b),
+                _ => return Err(MusicError::InvalidMix),
+            };
+            segments.push(MusicSegment {
+                state: i as u32,
+                sample_rate: source_rate,
+                start_frame: s.start_frame,
+                end_frame: s.end_frame,
+                loop_range,
+                markers: s
+                    .markers
+                    .iter()
+                    .enumerate()
+                    .map(|(i, m)| MusicMarker {
+                        id: i as u32,
+                        frame: m.frame,
+                    })
+                    .collect(),
+            });
+        }
+        let mut transitions = Vec::new();
+        for r in &def.transitions {
+            transitions.push(MusicRule {
+                from: Some(id(&r.from)?),
+                to: id(&r.to)?,
+                quantize: MusicQuantization::NextBar,
+                fade_frames: (r.fade_ms * output_rate as f32 / 1000.).round() as u32,
+                stinger: None,
+            });
+        }
+        Ok(Self {
+            tempo: def.tempo,
+            initial_state: id(&def.initial_state)?,
+            segments,
+            transitions,
+            default_transition: None,
+            stingers,
+        })
+    }
+    pub(super) fn segment(&self, state: u32) -> Option<&MusicSegment> {
+        self.segments.iter().find(|s| s.state == state)
+    }
     pub fn transition(&self, from: u32, to: u32) -> Result<MusicRule, MusicError> {
         for key in [Some(from), None] {
             if let Some(rule) = self
@@ -55,6 +153,9 @@ impl MusicScore {
             if !valid(s.state)
                 || s.sample_rate == 0
                 || s.end_frame <= s.start_frame
+                || s.loop_range
+                    .as_ref()
+                    .is_some_and(|r| r.start < s.start_frame || r.is_empty() || r.end > s.end_frame)
                 || s.markers.len() > 64
                 || self.segments[..i].iter().any(|p| p.state == s.state)
                 || s.markers.iter().enumerate().any(|(j, m)| {
@@ -107,18 +208,27 @@ impl MusicScore {
             .find(|m| m.id == id)
             .ok_or(MusicError::UnknownMarker)?;
         let offset = m.frame - s.start_frame;
-        let len = s.end_frame - s.start_frame;
+        let range = s.range();
+        if m.frame >= range.end {
+            return Err(MusicError::UnknownMarker);
+        }
+        let len = range.end - range.start;
         let now = now.saturating_sub(entered);
         // First source frame rounding strictly above the current output position.
         let threshold =
             ((2 * now as u128 + 1) * s.sample_rate as u128).div_ceil(2 * t.sample_rate as u128);
         let elapsed = u64::try_from(threshold).map_err(|_| MusicError::FrameOverflow)?;
-        let mut marker = ((elapsed / len) * len)
-            .checked_add(offset)
-            .ok_or(MusicError::FrameOverflow)?;
-        if marker < elapsed {
-            marker = marker.checked_add(len).ok_or(MusicError::FrameOverflow)?;
-        }
+        let marker = if offset >= elapsed {
+            offset
+        } else {
+            if m.frame < range.start {
+                return Err(MusicError::UnknownMarker);
+            }
+            let cycles = (elapsed - offset).div_ceil(len);
+            offset
+                .checked_add(cycles.checked_mul(len).ok_or(MusicError::FrameOverflow)?)
+                .ok_or(MusicError::FrameOverflow)?
+        };
         entered
             .checked_add(transport::scale(marker, s.sample_rate, t.sample_rate)?)
             .ok_or(MusicError::FrameOverflow)

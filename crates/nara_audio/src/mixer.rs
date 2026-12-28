@@ -254,6 +254,7 @@ struct BusControls {
     voice_sends: Option<sends::VoiceSendBus>,
 }
 struct MainControls {
+    dry: routing::DryControl,
     graph_sender: crate::handoff::AudioSender<plan::ActiveGraph>,
     profile: MasteringProfile,
     master: BusMix,
@@ -287,8 +288,10 @@ impl Drop for ExitGuard {
 pub struct AudioMixer {
     pub(crate) music: std::sync::Weak<crate::music::LiveMusic>,
     pub(crate) rollback: crate::AudioRollbackSnapshot,
+    pub(crate) rollback_duplicates: Arc<AtomicU64>,
     pub(crate) acoustics: crate::AudioAcousticsSnapshot,
     pool: admission::SharedPool,
+    dry: routing::DryControl,
     graph_sender: crate::handoff::AudioSender<plan::ActiveGraph>,
     graph: Option<plan::GraphControls>,
     pub(crate) backend: OutputBackend,
@@ -299,6 +302,7 @@ pub struct AudioMixer {
     active: Arc<AtomicUsize>,
     spare: Vec<BusControls>,
     timeline: MockOutputTimeline,
+    base_profile: MasteringProfile,
     profile: MasteringProfile,
     pub(crate) manual_delta: Duration,
     pub(super) cue_time: Duration,
@@ -383,6 +387,9 @@ impl AudioMixer {
         let mut routing = Routing::default();
         let (graph_sender, rx) = crate::handoff::handoff();
         routing.graph.receiver = Some(rx);
+        routing.budget = Some(budget.clone());
+        let (dry, tree) = routing::DryControl::new();
+        routing.graph.dry = Some(tree);
         let master = BusMix::new(&mut routing.master, ChainKind::Master, None, &budget);
         routing.meter = routing.master.pop();
         let sends = SendPool::new(&mut routing.sends, config, &budget);
@@ -411,6 +418,7 @@ impl AudioMixer {
         (
             builder,
             MainControls {
+                dry,
                 graph_sender,
                 profile,
                 master,
@@ -433,8 +441,10 @@ impl AudioMixer {
         let mut mixer = Self {
             music: Default::default(),
             rollback: Default::default(),
+            rollback_duplicates: Default::default(),
             acoustics: Default::default(),
             pool: Default::default(),
+            dry: controls.dry,
             graph_sender: controls.graph_sender,
             graph: None,
             pump,
@@ -448,6 +458,7 @@ impl AudioMixer {
             spare: controls.spare,
             sends: controls.sends,
             timeline: MockOutputTimeline::default(),
+            base_profile: controls.profile,
             profile: controls.profile,
             buses: BTreeMap::new(),
             paused: Arc::default(),
@@ -532,8 +543,7 @@ impl AudioMixer {
             return false;
         }
         self.backend.mock_renderer().on_change_sample_rate(rate);
-        let _ = self.sync_dsp();
-        true
+        self.sync_dsp().is_ok()
     }
     /// Supplies elapsed time to the next directly scheduled player update on any
     /// output device. Mock hosts already supply it through advance_mock.
@@ -566,7 +576,12 @@ impl AudioMixer {
         self.profile
     }
     pub fn set_mastering_profile(&mut self, profile: MasteringProfile) -> Result<(), AudioError> {
-        self.set_master_limiter(profile.settings())?;
+        self.apply_profile(profile)?;
+        self.base_profile = profile;
+        Ok(())
+    }
+    fn apply_profile(&mut self, profile: MasteringProfile) -> Result<(), AudioError> {
+        self.apply_limiter(profile.settings())?;
         self.profile = profile;
         Ok(())
     }
@@ -584,7 +599,7 @@ impl AudioMixer {
         let config = SendPoolConfig {
             capacity: self.sends.capacity(),
         };
-        let profile = self.profile;
+        let profile = self.base_profile;
         let epoch = crate::next_epoch(self.audio_epoch()).ok_or(AudioError::EpochExhausted)?;
         drop(self);
         Self::open_device(config, profile, epoch, OutputBackend::device)
@@ -686,6 +701,7 @@ impl AudioMixer {
         self.buses.insert(
             id,
             AudioBus {
+                binding: Arc::new(AtomicBool::new(true)),
                 authored: false,
                 mix,
                 parent: parent.clone(),
@@ -954,11 +970,6 @@ impl AudioMixer {
         Ok((bus.index, gain))
     }
 
-    pub(crate) fn voice_capacity(&self, id: &AudioBusId, priority: u8) -> (usize, usize) {
-        self.bus(id)
-            .map_or((0, 0), |bus| bus.voices.capacity(priority))
-    }
-
     pub(super) fn start_sound(
         &mut self,
         clip: &AudioClip,
@@ -1011,6 +1022,7 @@ impl AudioMixer {
 
 /// A named routing node in the mixer. Change its controls through [`AudioMixer`].
 pub struct AudioBus {
+    binding: Arc<AtomicBool>,
     authored: bool,
     mix: BusMix,
     parent: AudioBusId,

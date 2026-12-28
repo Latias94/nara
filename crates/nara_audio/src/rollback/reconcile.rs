@@ -42,6 +42,8 @@ impl AudioRollbackReconciler {
             mixer,
             clips,
             stats: &mut self.stats,
+            receipts: &mut self.receipts,
+            duplicates: &self.duplicates,
         };
         let result = match through {
             Some(tick) => self.core.settle_confirmed(tick, &mut presenter),
@@ -49,7 +51,10 @@ impl AudioRollbackReconciler {
         };
         self.stats.confirmed_tick = self.core.confirmed_tick();
         self.stats.pending = self.core.pending() as u32;
-        mixer.rollback = self.stats;
+        self.receipts
+            .retain(|key, _| self.core.binding((*key).into()).is_some());
+        mixer.rollback = self.snapshot();
+        mixer.rollback_duplicates = self.duplicates.clone();
         result.map_err(Error::from)
     }
 }
@@ -57,6 +62,8 @@ struct AudioPresenter<'a> {
     mixer: &'a mut AudioMixer,
     clips: &'a Assets<AudioClip>,
     stats: &'a mut AudioRollbackSnapshot,
+    receipts: &'a mut std::collections::BTreeMap<AudioCueKey, StartReceipt>,
+    duplicates: &'a std::sync::Arc<std::sync::atomic::AtomicU64>,
 }
 impl CuePresenter<AudioCueIntent, OneShot> for AudioPresenter<'_> {
     type Error = Error;
@@ -68,8 +75,19 @@ impl CuePresenter<AudioCueIntent, OneShot> for AudioPresenter<'_> {
                 .with_bus(intent.bus.clone())
                 .with_priority(intent.priority),
         )?;
+        let receipt = self
+            .receipts
+            .entry(intent.key)
+            .or_insert_with(|| StartReceipt {
+                duplicates: self.duplicates.clone(),
+                ..Default::default()
+            });
+        shot.on_start(receipt.clone());
         self.mixer.annotate_cue(intent.key);
         Ok(shot)
+    }
+    fn unstarted(&self, shot: &OneShot) -> bool {
+        shot.unstarted()
     }
     fn correct(&mut self, action: Action, intent: &AudioCueIntent, shot: Option<&mut OneShot>) {
         use crate::{VoiceAdmissionOutcome as Outcome, VoiceDecisionReason as Reason};
@@ -82,6 +100,10 @@ impl CuePresenter<AudioCueIntent, OneShot> for AudioPresenter<'_> {
                     Outcome::Cancelled,
                     Reason::RollbackInvalidated,
                 );
+                if shot.as_ref().is_some_and(|s| s.unstarted()) {
+                    shot.unwrap().stop();
+                    return;
+                }
                 if let AudioConfirmationPolicy::Speculative {
                     grace_frames,
                     fade_frames,
@@ -93,6 +115,7 @@ impl CuePresenter<AudioCueIntent, OneShot> for AudioPresenter<'_> {
                 }
             }
             Action::ReplacePayload => {
+                self.receipts.remove(&intent.key);
                 if let Some(shot) = shot {
                     shot.stop();
                 }
@@ -123,4 +146,44 @@ fn record(
 ) {
     mixer.record_decision(&intent.bus, reason, None, outcome, intent.priority, 0.);
     mixer.annotate_cue(intent.key);
+}
+
+#[cfg(test)]
+#[test]
+fn duplicate_receipts_count_only_rendered_starts_for_the_same_payload() {
+    let mut m = AudioMixer::mock().unwrap();
+    let mut clips = Assets::default();
+    let clip = nara_asset::allocate_anonymous_handle().unwrap();
+    clips.insert(clip, AudioClip::from_mono_f32(48000, &[0.1; 500]).unwrap());
+    let cue = AudioCueIntent {
+        key: AudioCueKey {
+            sim_tick: 2,
+            source: AudioSourceId(1),
+            cue: CueId(4),
+        },
+        clip,
+        bus: crate::AudioBusId::SFX,
+        priority: 1,
+        policy: AudioConfirmationPolicy::ConfirmedOnly,
+        payload_fingerprint: 9,
+    };
+    let mut ledger = AudioRollbackReconciler::default();
+    ledger.begin_replay_batch(2, 2, 0).unwrap();
+    ledger
+        .record_tick_cues(2, std::slice::from_ref(&cue))
+        .unwrap();
+    ledger.finish_replay_batch(&mut m, &clips).unwrap();
+    ledger.settle_confirmed(2, &mut m, &clips).unwrap();
+    let mut presenter = AudioPresenter {
+        mixer: &mut m,
+        clips: &clips,
+        stats: &mut ledger.stats,
+        receipts: &mut ledger.receipts,
+        duplicates: &ledger.duplicates,
+    };
+    let _second = presenter.admit(Action::AdmitConfirmed, &cue).unwrap();
+    assert_eq!(ledger.snapshot().duplicate_starts, 0);
+    m.render_mock_pcm(&mut [0.; 256]);
+    assert_eq!(ledger.snapshot().duplicate_starts, 1);
+    assert_eq!(m.causal_snapshot().rollback.duplicate_starts, 1);
 }

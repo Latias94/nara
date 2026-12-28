@@ -140,16 +140,16 @@ fn atomic_transaction_reserves_sliding_boundaries_including_short_tails() {
     c.transaction(batch).unwrap();
     assert_eq!(
         c.transaction([
-            event(&c, 151, Op::Transition(voice(1), pcm(0.5))),
-            event(&c, 152, Op::Stinger(voice(2), pcm(1.)))
+            event(&c, 151, Op::Start(voice(1), pcm(0.5))),
+            event(&c, 152, Op::Start(voice(2), pcm(1.)))
         ]),
         Err(Error::BoundaryFull)
     );
     assert_eq!(c.remaining_credits(), 481);
     assert_eq!(c.outstanding_resources(), 0);
     c.transaction([
-        event(&c, 151, Op::Transition(voice(1), pcm(0.5))),
-        event(&c, 151, Op::Stinger(voice(2), pcm(1.))),
+        event(&c, 151, Op::Start(voice(1), pcm(0.5))),
+        event(&c, 151, Op::Start(voice(2), pcm(1.))),
     ])
     .unwrap();
     render(&mut backend, 118);
@@ -159,17 +159,20 @@ fn atomic_transaction_reserves_sliding_boundaries_including_short_tails() {
 #[test]
 fn cancellation_in_next_batch_suppresses_first_sample() {
     for stop in [Op::Stop, Op::Cancel] {
-        let (mut backend, mut c) = setup(MasteringProfile::Measurement);
-        let batch = (0..127)
-            .map(|_| event(&c, 1000, Op::Param(voice(1), 1.)))
-            .chain([event(&c, 3, Op::Start(voice(1), pcm(0.75)))])
-            .collect::<Vec<_>>();
-        c.transaction(batch).unwrap();
-        c.submit(event(&c, 3, stop(voice(1)))).unwrap();
-        assert_eq!(render(&mut backend, 8), [0.; 8]);
-        assert_eq!(c.snapshot().command_backlog, 1);
-        assert_eq!(render(&mut backend, 128), [0.; 128]);
-        assert_eq!(c.reclaim(), 1);
+        for target in [2, 3, 4] {
+            let (mut backend, mut c) = setup(MasteringProfile::Measurement);
+            let batch = (0..127)
+                .map(|_| event(&c, 1000, Op::Param(voice(1), 1.)))
+                .chain([event(&c, 3, Op::Start(voice(1), pcm(0.75)))])
+                .collect::<Vec<_>>();
+            c.transaction(batch).unwrap();
+            c.submit(event(&c, target, stop(voice(1)))).unwrap();
+            let block = render(&mut backend, 8);
+            assert_eq!(block[3], if target > 3 { 0.75 } else { 0. });
+            assert_eq!(c.snapshot().command_backlog, 1);
+            assert_eq!(render(&mut backend, 128), [0.; 128]);
+            assert_eq!(c.reclaim(), 1);
+        }
     }
 }
 
@@ -186,13 +189,11 @@ fn stale_generation_epoch_and_plan_cannot_replace_or_stop_a_live_voice() {
         epoch,
         plan,
         event(&c, 4, Op::Stop(voice(1))),
-        event(&c, 5, Op::GraphCommit(2)),
-        event(&c, 5, Op::Param(voice(2), 0.)),
-        event(&c, 6, Op::Invalidate(2)),
+        event(&c, 5, Op::Param(voice(1), 0.)),
     ])
     .unwrap();
     assert_eq!(render(&mut backend, 8), [0.5; 8]);
-    assert_eq!(c.stale_commands(), 6);
+    assert_eq!(c.stale_commands(), 5);
     c.submit(event(&c, 8, Op::Invalidate(2))).unwrap();
     assert_eq!(render(&mut backend, 2), [0.; 2]);
     assert_eq!(c.stamp(10).epoch, 2);
@@ -285,27 +286,26 @@ fn measurement_counts_kira_clamp_and_custom_profiles_are_validated() {
 
 #[test]
 fn invalidated_far_future_events_release_all_credits_without_waiting_for_their_target() {
-    for invalidate in [Op::Invalidate(2), Op::GraphCommit(2)] {
-        let (mut backend, mut control) = setup(MasteringProfile::Measurement);
-        let mut batch = vec![event(&control, 17, invalidate)];
-        for slot in 0..256 {
-            batch.push(event(
-                &control,
-                1_000_000,
-                Op::Start(
-                    VoiceId {
-                        slot,
-                        generation: 1,
-                    },
-                    vec![Frame::ZERO].into(),
-                ),
-            ));
-        }
-        control.transaction(batch).unwrap();
-        assert_eq!(render(&mut backend, 384), [0.; 384]);
-        assert_eq!(control.stale_commands(), 256);
-        assert_eq!(control.reclaim(), 256);
-        assert_eq!(control.remaining_credits(), 512);
-        assert!(!control.fatal());
+    let invalidate = Op::Invalidate(2);
+    let (mut backend, mut control) = setup(MasteringProfile::Measurement);
+    let mut batch = vec![event(&control, 17, invalidate)];
+    for slot in 0..256 {
+        batch.push(event(
+            &control,
+            1_000_000,
+            Op::Start(
+                VoiceId {
+                    slot,
+                    generation: 1,
+                },
+                vec![Frame::ZERO].into(),
+            ),
+        ));
     }
+    control.transaction(batch).unwrap();
+    assert_eq!(render(&mut backend, 384), [0.; 384]);
+    assert_eq!(control.stale_commands(), 256);
+    assert_eq!(control.reclaim(), 256);
+    assert_eq!(control.remaining_credits(), 512);
+    assert!(!control.fatal());
 }

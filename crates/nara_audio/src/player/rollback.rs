@@ -1,7 +1,7 @@
 //! Only gameplay transports participate in fixed replay. Kira handles, callback
 //! positions and realtime players stay out of the checkpoint and digest.
 use super::*;
-use crate::AudioOcclusionProbe3d;
+use crate::{AudioAcousticBudget, AudioAcousticMaterial3d, AudioOcclusionProbe3d};
 use nara_app::{FixedBytes, FixedCheckpoint, FixedComponentRestore, FixedRestorePhase};
 use nara_ecs::{EntityHashMap, bevy_ecs::world::EntityWorldMut};
 use nara_scene::spatial::Transform;
@@ -126,6 +126,7 @@ impl FixedCheckpoint for AudioPlayer {
 
     fn related(&self, world: &World, _: Entity, entities: &mut Vec<Entity>) {
         entities.extend(listeners(world));
+        entities.extend(acoustic_entities(world));
     }
 
     fn encode_shared(world: &World, out: &mut FixedBytes<'_>) {
@@ -134,6 +135,26 @@ impl FixedCheckpoint for AudioPlayer {
         out.f32(settings.time_scale());
         let d = world.resource::<AudioDopplerSettings>();
         out.floats([d.speed_of_sound, d.min_pitch_ratio, d.max_pitch_ratio]);
+        let budget = world.resource::<AudioAcousticBudget>();
+        for v in [
+            budget.gameplay_rays_per_tick,
+            budget.max_active_probes,
+            budget.max_stale_ticks,
+        ] {
+            out.u64(u64::from(v));
+        }
+        let acoustic = acoustic_entities(world);
+        out.len_prefix(acoustic.len());
+        for e in acoustic {
+            out.entity(e);
+            out.option(world.get::<AudioAcousticMaterial3d>(e), |out, m| {
+                out.floats([m.transmission(), m.high_frequency_transmission()])
+            });
+            out.flag(fixed_probe(world, e));
+            if fixed_probe(world, e) {
+                encode_inputs(world, e, out);
+            }
+        }
         let mut rows = listeners(world);
         rows.sort_unstable_by_key(|&e| EntityOrderKey::new(e, world.get(e)));
         out.len_prefix(rows.len());
@@ -174,12 +195,29 @@ impl FixedCheckpoint for AudioPlayer {
             .map(|row| (row.id(), Inputs::capture(world, row.id())))
             .collect();
         let fixed = owners.to_vec();
+        let budget = *world.resource::<AudioAcousticBudget>();
+        let acoustic = acoustic_entities(world);
+        let materials: EntityHashMap<_> = acoustic
+            .iter()
+            .filter_map(|&e| Some((e, *world.get::<AudioAcousticMaterial3d>(e)?)))
+            .collect();
+        let probes: Vec<_> = acoustic
+            .iter()
+            .copied()
+            .filter(|&e| fixed_probe(world, e))
+            .collect();
         let active_listeners = listeners(world);
         let history = world.resource::<DopplerHistory>().gameplay.clone();
         let doppler = *world.resource::<AudioDopplerSettings>();
         let time = *world.resource::<RuntimeTimeSettings>();
         Box::new(move |world, phase, extra| {
             if phase == FixedRestorePhase::Finalize {
+                {
+                    let mut b = world.resource_mut::<AudioAcousticBudget>();
+                    b.gameplay_rays_per_tick = budget.gameplay_rays_per_tick;
+                    b.max_active_probes = budget.max_active_probes;
+                    b.max_stale_ticks = budget.max_stale_ticks;
+                }
                 if world.resource::<DopplerHistory>().gameplay != history {
                     world
                         .resource_mut::<DopplerHistory>()
@@ -201,7 +239,15 @@ impl FixedCheckpoint for AudioPlayer {
                 }
                 return Ok(());
             }
+            let current = acoustic_entities(world);
+            for &e in acoustic.iter().chain(&current) {
+                if let Ok(mut row) = world.get_entity_mut(e) {
+                    restore(&mut row, phase, &materials.get(&e).copied());
+                }
+            }
             let mut touched = listeners(world);
+            touched.extend_from_slice(&probes);
+            touched.extend(current.into_iter().filter(|&e| fixed_probe(world, e)));
             touched.extend_from_slice(&active_listeners);
             touched.extend_from_slice(&fixed);
             touched.extend_from_slice(extra);
@@ -211,6 +257,14 @@ impl FixedCheckpoint for AudioPlayer {
             for e in touched {
                 if let Ok(mut row) = world.get_entity_mut(e) {
                     let input = saved.get(&e).unwrap_or(&absent);
+                    if !fixed.contains(&e)
+                        && !extra.contains(&e)
+                        && (probes.contains(&e) || row.contains::<AudioOcclusion3d>())
+                    {
+                        restore(&mut row, phase, &input.probe);
+                        restore(&mut row, phase, &input.occlusion);
+                        restore(&mut row, phase, &input.spatial3);
+                    }
                     input.restore(
                         &mut row,
                         phase,
@@ -223,6 +277,30 @@ impl FixedCheckpoint for AudioPlayer {
     }
 }
 
+fn fixed_probe(world: &World, e: Entity) -> bool {
+    world.get::<SpatialAudio3d>(e).is_some()
+        && world.get::<AudioOcclusion3d>(e).is_some()
+        && world
+            .get::<AudioPlayer>(e)
+            .is_none_or(|p| p.clock_mode == AudioClockMode::Gameplay)
+}
+// Standalone probes also consume the shared ray budget. Rotation derives from the fixed tick.
+fn acoustic_entities(world: &World) -> Vec<Entity> {
+    let ids = [
+        world.component_id::<AudioAcousticMaterial3d>(),
+        world.component_id::<AudioOcclusion3d>(),
+    ];
+    let mut rows: Vec<_> = world
+        .archetypes()
+        .iter()
+        .filter(|a| ids.iter().flatten().any(|id| a.contains(*id)))
+        .flat_map(|a| a.entities())
+        .map(|row| row.id())
+        .filter(|&e| world.get::<AudioAcousticMaterial3d>(e).is_some() || fixed_probe(world, e))
+        .collect();
+    rows.sort_unstable_by_key(|&e| EntityOrderKey::new(e, world.get(e)));
+    rows
+}
 fn listeners(world: &World) -> Vec<Entity> {
     let ids = [
         world.component_id::<AudioListener2d>(),

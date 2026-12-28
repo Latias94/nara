@@ -512,6 +512,9 @@ impl Cooker {
             }
         }
         if let Some(diagnostics) = diagnostics {
+            links.check_mix_audio(self, stop, |error, reference| {
+                diagnostics.push(Diagnostic::from(&walk.locate(error, reference)));
+            })?;
             links.check_inspected_kinds(&inspected, stop, |error, reference| {
                 diagnostics.push(Diagnostic::from(&walk.locate(error, reference)));
             })?;

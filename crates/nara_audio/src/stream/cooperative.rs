@@ -133,6 +133,7 @@ impl PcmPump {
     }
 }
 struct Feeder {
+    _lease: Arc<()>,
     decoded: DecodedWindow,
     errors: DecodeErrors,
     requests: kira::command::CommandReader<ReadRange>,
@@ -174,6 +175,7 @@ impl Feeder {
     }
 }
 pub(super) struct CooperativeWindow {
+    lease: std::sync::Weak<()>,
     requests: kira::command::CommandWriter<ReadRange>,
     pcm: rtrb::Consumer<Option<Frame>>,
     range: ReadRange,
@@ -207,7 +209,9 @@ impl SampleWindow for CooperativeWindow {
     ) -> Result<Self, AudioStreamError> {
         let (tx, pcm) = rtrb::RingBuffer::new(CAPACITY);
         let (requests, rx) = kira::command::command_writer_and_reader();
+        let lease = Arc::new(());
         let mut feeder = Feeder {
+            _lease: lease.clone(),
             decoded: DecodedWindow::new(decoder, range)?,
             errors,
             requests: rx,
@@ -219,12 +223,16 @@ impl SampleWindow for CooperativeWindow {
         pump.reap();
         pump.0.lock().unwrap().push(feeder);
         Ok(Self {
+            lease: Arc::downgrade(&lease),
             requests,
             pcm,
             range,
             samples: Default::default(),
             next: 0,
         })
+    }
+    fn decoder_lease(&self) -> std::sync::Weak<()> {
+        self.lease.clone()
     }
     fn reset(&mut self, range: ReadRange) {
         // The single cooperative owner alternates preparation and rendering, so

@@ -224,6 +224,7 @@ impl AssetLoadContext<'_> {
 
     fn record_import_dependencies(
         &mut self,
+        owner_kind: Option<NpakEntryKind>,
         references: impl IntoIterator<Item = AssetProductRef>,
         edges: Vec<AssetDependencyEdge>,
     ) -> Result<(), AssetLoadError> {
@@ -237,6 +238,15 @@ impl AssetLoadContext<'_> {
         self.dependencies.extend(
             references
                 .into_iter()
+                // Mix products enumerate all clips for Cook. Explicit typed links
+                // carry their runtime residency policy, including deferred streams.
+                .filter(|reference| {
+                    owner_kind != Some(NpakEntryKind::AudioMix)
+                        || !edges.iter().any(|edge| {
+                            edge.target == *reference
+                                && edge.expected_kind == Some(NpakEntryKind::Audio)
+                        })
+                })
                 .map(|reference| AssetDependencyEdge::embedded(reference, None)),
         );
         self.dependencies.extend(edges);
@@ -301,7 +311,11 @@ impl AssetLoadContext<'_> {
         expected_cooked_kind: Option<NpakEntryKind>,
     ) -> Result<Vec<u8>, AssetLoadError> {
         let payload = self.read_payload(reference, expected_cooked_kind)?;
-        self.record_import_dependencies(payload.dependencies, payload.dependency_edges)?;
+        self.record_import_dependencies(
+            expected_cooked_kind,
+            payload.dependencies,
+            payload.dependency_edges,
+        )?;
         self.record_dependency(AssetDependencyEdge::embedded(
             reference,
             expected_cooked_kind,
@@ -330,7 +344,7 @@ impl AssetLoadContext<'_> {
         let checkpoint = self.dependencies.len();
         self.record_dependency(AssetDependencyEdge::embedded(reference, kind));
         let result = self
-            .record_import_dependencies(payload.dependencies, payload.dependency_edges)
+            .record_import_dependencies(kind, payload.dependencies, payload.dependency_edges)
             .and_then(|()| {
                 self.decode_link(reference, payload.mode, |context| {
                     loader
@@ -642,7 +656,7 @@ fn prepare_asset_product_inner<L: AssetLoader>(
             });
         }
         context.mode = payload.mode;
-        context.record_import_dependencies(payload.dependencies, payload.dependency_edges)?;
+        context.record_import_dependencies(kind, payload.dependencies, payload.dependency_edges)?;
         let value = loader
             .load(&payload.bytes, &mut context)
             .map_err(|source| context.loader_error(reference, source))?;

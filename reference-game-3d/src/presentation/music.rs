@@ -1,9 +1,6 @@
 use crate::GameResult;
 use nara::{
-    audio::{
-        MusicDirector, MusicQuantization, MusicRule, MusicScore, MusicSegment, MusicSourceMode,
-        MusicStinger,
-    },
+    audio::{MusicDirector, MusicQuantization, MusicScore, MusicSourceMode, MusicStinger},
     prelude::*,
 };
 
@@ -48,20 +45,7 @@ impl RelayAudio {
             });
         }
         let mut states = Vec::new();
-        let mut segments = Vec::new();
         for state in &def.states {
-            let segment = def
-                .segments
-                .iter()
-                .find(|s| s.name == state.segment)
-                .ok_or("missing vault loop")?;
-            segments.push(MusicSegment {
-                state: id(&state.name)?,
-                sample_rate: RATE,
-                start_frame: segment.start_frame,
-                end_frame: segment.end_frame,
-                markers: vec![],
-            });
             states.push(MusicStateMix::new(
                 &state.name,
                 stems
@@ -79,32 +63,19 @@ impl RelayAudio {
             clip: load_asset_sync(world, relay.clip)?,
             gain: 0.65,
         };
-        let mut transitions = Vec::new();
-        // NAMX v1 stores the transition pairs and durations. Quantization and the
-        // entry stinger are runtime policy, indexed by canonical state name.
         let rate = world
             .resource::<AudioMixer>()
             .causal_snapshot()
             .transport
             .sample_rate;
-        for rule in &def.transitions {
-            let to = id(&rule.to)?;
-            transitions.push(MusicRule {
-                from: Some(id(&rule.from)?),
-                to,
-                quantize: MusicQuantization::NextBar,
-                fade_frames: (rule.fade_ms * rate as f32 / 1000.0).round() as u32,
-                stinger: (to == charged).then_some(0),
-            });
+        let mut score = MusicScore::from_definition(def, RATE, rate, vec![stinger])?;
+        if playing_charged {
+            score.initial_state = charged;
         }
-        let score = MusicScore {
-            tempo: def.tempo,
-            initial_state: if playing_charged { charged } else { idle },
-            segments,
-            transitions,
-            default_transition: None,
-            stingers: vec![stinger],
-        };
+        for rule in &mut score.transitions {
+            rule.quantize = MusicQuantization::NextBar;
+            rule.stinger = (rule.to == charged).then_some(0);
+        }
         let deck = MusicDeck::new(
             MusicClock::new(
                 def.tempo.bpm_numerator as f32 / def.tempo.bpm_denominator as f32,

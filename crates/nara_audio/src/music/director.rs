@@ -10,6 +10,7 @@ pub(crate) struct LiveMusic {
     pub(super) rate: AtomicU32,
     pub(super) frame: AtomicU64,
     pub(super) entered: AtomicU64,
+    pub(super) origin: AtomicU64,
     pub(super) state: AtomicU32,
     pub(super) armed: AtomicU64,
     pub(super) applied: AtomicU64,
@@ -65,6 +66,7 @@ impl MusicDirector {
             state: def.initial_state.into(),
             frame: 0.into(),
             entered: 0.into(),
+            origin: 0.into(),
             armed: 0.into(),
             applied: 0.into(),
             hits: 0.into(),
@@ -138,7 +140,7 @@ impl MusicDirector {
             t,
             self.rendered_frame(),
             state,
-            self.live.entered.load(Ordering::Acquire),
+            self.live.origin.load(Ordering::Acquire),
             rule.quantize,
         )?;
         Ok((rule, frame))
@@ -212,7 +214,10 @@ impl MusicDirector {
                 pending: None,
             };
         } else {
-            self.deck.cues.pending = Some(cue);
+            self.deck.cues = Cues {
+                immediate: None,
+                pending: Some(cue),
+            };
         }
         self.deck.transitions.write(self.deck.cues);
     }

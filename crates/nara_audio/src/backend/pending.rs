@@ -268,7 +268,7 @@ impl PendingAudioIntents {
             {
                 match mixer.realize_shot(&d.clip, &d.bus, d.settings) {
                     Ok(s) => {
-                        d.pending.realize(s);
+                        d.pending.realize(s, mixer.cue_time);
                         self.stats.realized += 1;
                     }
                     Err(_) => {

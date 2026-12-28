@@ -635,7 +635,7 @@ fn over_budget_mix_fails_before_replacing_live_sends_or_adding_buses() {
             ducking: None,
         })
         .collect();
-    let mix = AudioMixAsset::try_from(AudioMixSource {
+    let mut source = AudioMixSource {
         master: nara_audio::MasterDef {
             volume: 0.5,
             ..Default::default()
@@ -646,18 +646,27 @@ fn over_budget_mix_fails_before_replacing_live_sends_or_adding_buses() {
             config: ReverbSendConfig::default(),
         }],
         ..Default::default()
-    })
-    .unwrap();
-    let Err(AudioError::DspMemoryBudgetExceeded {
-        requested_bytes,
-        limit_bytes,
-    }) = mixer.apply_mix(&mix)
+    };
+    let mix = AudioMixAsset::try_from(source.clone());
+    let Err(nara_audio::AudioMixError::DspBudgetExceeded {
+        required: requested_bytes,
+        available: limit_bytes,
+    }) = mix
     else {
         panic!("excessive mix must fail budget preflight");
     };
     assert_eq!(limit_bytes, nara_audio::MAX_MIXER_DSP_MEMORY_BYTES);
     assert!(requested_bytes > 700 * 1024 * 1024);
+    // A smaller document fits at the reference rate but not on this device.
+    source.buses.truncate(3);
+    let mix = AudioMixAsset::try_from(source).unwrap();
+    assert!(mixer.set_mock_sample_rate(96_000));
+    assert!(matches!(
+        mixer.apply_mix(&mix),
+        Err(AudioError::DspMemoryBudgetExceeded { .. })
+    ));
     assert!(mixer.bus(&AudioBusId::new("delay-0")).is_none());
+    assert!(mixer.set_mock_sample_rate(48_000));
     assert_eq!(mixer.bus_settings(&AudioBusId::MASTER).unwrap().volume, 1.0);
     assert!(render_wet_tail(&mut mixer, &AudioBusId::SFX) > 0.001);
 }

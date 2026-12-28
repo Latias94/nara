@@ -94,6 +94,10 @@ pub trait PresentationCue: PartialEq + Clone {
 pub trait CuePresenter<P, B> {
     type Error;
     fn admit(&mut self, action: CueReconcileAction, cue: &P) -> Result<B, Self::Error>;
+    /// An admission still waiting on the host has no playback to fade or preserve.
+    fn unstarted(&self, _binding: &B) -> bool {
+        false
+    }
     fn correct(&mut self, action: CueReconcileAction, cue: &P, binding: Option<&mut B>);
 }
 struct Batch<P> {
@@ -223,12 +227,27 @@ impl<P: PresentationCue, B> PresentationCueReconciler<P, B> {
                 && !batch.cues.contains_key(key)
             {
                 entry.removed = true;
+                let waiting = entry
+                    .binding
+                    .as_ref()
+                    .is_some_and(|b| presenter.unstarted(b));
                 presenter.correct(CancelGraceFade, &entry.cue, entry.binding.as_mut());
+                if waiting {
+                    entry.binding = None;
+                    entry.starts = entry.starts.saturating_sub(1);
+                }
             }
         }
         for (key, cue) in batch.cues {
             if let Some(entry) = entries.get_mut(&key) {
                 if entry.cue != cue {
+                    if entry
+                        .binding
+                        .as_ref()
+                        .is_some_and(|b| presenter.unstarted(b))
+                    {
+                        entry.starts = entry.starts.saturating_sub(1);
+                    }
                     presenter.correct(ReplacePayload, &entry.cue, entry.binding.as_mut());
                     entry.binding = None;
                     entry.cue = cue;
