@@ -1,0 +1,314 @@
+use nara_video::{demux::*, *};
+use std::{
+    io::{Cursor, Read, Seek, SeekFrom},
+    time::Duration,
+};
+fn el(id: u32, b: &[u8]) -> Vec<u8> {
+    let mut v = id
+        .to_be_bytes()
+        .into_iter()
+        .skip_while(|n| *n == 0)
+        .collect::<Vec<_>>();
+    v.extend((0x10000000 | b.len() as u32).to_be_bytes());
+    v.extend(b);
+    v
+}
+fn webm(extra: &[u8]) -> Vec<u8> {
+    let head = el(0x1a45dfa3, &el(0x4282, b"webm"));
+    let track = el(
+        0xae,
+        &[
+            el(0xd7, &[1]),
+            el(0x83, &[1]),
+            el(0x86, b"V_VP9"),
+            el(0xe0, &[el(0xb0, &[32]), el(0xba, &[32])].concat()),
+        ]
+        .concat(),
+    );
+    let tracks = el(0x1654ae6b, &track);
+    let cluster = el(
+        0x1f43b675,
+        &[
+            el(0xe7, &[0]),
+            el(0xa3, &[129, 0, 0, 128, 1, 2]),
+            el(
+                0xa0,
+                &[el(0xa1, &[129, 0, 30, 0, 3]), el(0xfb, &[255])].concat(),
+            ),
+            el(0xa0, &el(0xa1, &[129, 0, 60, 0, 4])),
+        ]
+        .concat(),
+    );
+    let cues = el(
+        0x1c53bb6b,
+        &el(
+            0xbb,
+            &[
+                el(0xb3, &[0]),
+                el(
+                    0xb7,
+                    &[el(0xf7, &[1]), el(0xf1, &[tracks.len() as u8])].concat(),
+                ),
+            ]
+            .concat(),
+        ),
+    );
+    [
+        head,
+        el(
+            0x18538067,
+            &[tracks, cluster, cues, extra.to_vec()].concat(),
+        ),
+    ]
+    .concat()
+}
+fn parse(b: &[u8]) -> Result<Vec<Packet>, DemuxError> {
+    let mut d = WebmDemuxer::new(Cursor::new(b), Default::default())?;
+    let mut p = vec![];
+    loop {
+        match d.poll()? {
+            DemuxStep::End => return Ok(p),
+            DemuxStep::Yield => {}
+            DemuxStep::Packet(packet) => p.push(packet),
+        }
+    }
+}
+#[test]
+fn malformed() {
+    let b = webm(&[]);
+    for n in 0..b.len() {
+        assert!(parse(&b[..n]).is_err(), "{n}")
+    }
+    for n in [0, 1, 2, 3, 4, 7, 8, 15] {
+        let mut bad = b.clone();
+        bad[0] = n;
+        assert!(parse(&bad).is_err())
+    }
+    let mut deep = vec![];
+    for _ in 0..13 {
+        deep = el(0xe0, &deep)
+    }
+    assert!(parse(&webm(&deep)).is_err());
+    for extra in [
+        vec![0xa3, 1, 127, 255, 255, 255, 255, 255, 255],
+        vec![0x86, 255],
+        el(0x63a2, &vec![0; 65537]),
+        el(0x6d80, &[]),
+        el(0xa3, &vec![1; (8 << 20) + 1]),
+    ] {
+        assert!(parse(&webm(&extra)).is_err())
+    }
+    assert!(rescale(u64::MAX, 1, u64::MAX).is_err());
+    assert_eq!(rescale(1, -2, 1000000), Ok(-1000))
+}
+struct Missing {
+    c: Cursor<Vec<u8>>,
+    end: u64,
+}
+impl Seek for Missing {
+    fn seek(&mut self, p: SeekFrom) -> std::io::Result<u64> {
+        self.c.seek(p)
+    }
+}
+impl Read for Missing {
+    fn read(&mut self, b: &mut [u8]) -> std::io::Result<usize> {
+        let n = b
+            .len()
+            .min(self.end.saturating_sub(self.c.position()) as usize);
+        if n == 0 {
+            return Err(std::io::ErrorKind::WouldBlock.into());
+        }
+        self.c.read(&mut b[..n])
+    }
+}
+#[test]
+fn incremental_and_seek() {
+    let b = webm(&[]);
+    let mut d = WebmDemuxer::new(
+        Missing {
+            c: Cursor::new(b),
+            end: 0,
+        },
+        Default::default(),
+    )
+    .unwrap();
+    let mut pts = vec![];
+    loop {
+        match d.poll() {
+            Err(DemuxError::NeedSegment(off)) => d.reader_mut().end = off + 1,
+            Ok(DemuxStep::Packet(p)) => pts.push((p.pts_us, p.keyframe)),
+            Ok(DemuxStep::End) => break,
+            other => panic!("{other:?}"),
+        }
+    }
+    assert_eq!(pts, [(0, true), (30000, false), (60000, true)]);
+    assert_eq!(d.seek(45000).unwrap().pts_us, 0);
+    assert!(matches!(
+        d.poll(),
+        Ok(DemuxStep::Packet(Packet { pts_us: 0, .. }))
+    ))
+}
+fn config() -> VideoStreamConfig {
+    VideoStreamConfig {
+        codec: VideoCodec::Intra,
+        format: PixelFormat::Rgba8,
+        coded_size: [31, 15],
+        profile: 0,
+        bit_depth: 8,
+        color: Default::default(),
+        codec_private: vec![],
+    }
+}
+fn packet(generation: StreamGeneration, pts: i64) -> EncodedVideoPacket {
+    EncodedVideoPacket {
+        generation,
+        pts: MediaTime(pts),
+        track: 1,
+        dts: None,
+        keyframe: true,
+        data: vec![1].into(),
+        duration: Duration::from_micros(10),
+    }
+}
+#[test]
+fn generations_and_budgets() {
+    use VideoState::*;
+    let mock = MockVideoDecoder {
+        delay: 3,
+        reorder: true,
+        backpressure: 1,
+        stale_once: true,
+        ..Default::default()
+    };
+    let live = mock.live.clone();
+    let mut player = VideoPlayer::new(mock, Default::default());
+    assert!(player.play().is_err());
+    let g = player.open(config()).unwrap();
+    assert!(player.open(config()).is_err());
+    player.play().unwrap();
+    for i in 0..16 {
+        assert!(matches!(
+            player.enqueue(packet(g, i)),
+            Ok(EnqueueResult::Accepted)
+        ))
+    }
+    assert!(matches!(
+        player.enqueue(packet(g, 16)),
+        Ok(EnqueueResult::Backpressure(_))
+    ));
+    for _ in 0..8 {
+        player.pump().unwrap();
+        assert!(live.get() <= 3)
+    }
+    assert_eq!(player.buffered(), 3);
+    assert_eq!(player.state(), Playing);
+    player.pause().unwrap();
+    player.memory_pressure(false).unwrap();
+    assert_eq!(live.get(), 0);
+    assert_eq!(
+        player.enqueue(packet(g, 0)).unwrap_err(),
+        VideoError::StaleGeneration
+    );
+    let g = player.seek(MediaTime(11)).unwrap();
+    player.play().unwrap();
+    for i in [0, 10, 20] {
+        player.enqueue(packet(g, i)).unwrap();
+    }
+    player.end_of_stream(g).unwrap();
+    let mut clock = MediaClock::new(MediaClockMode::Monotonic, g, 0, MediaTime(11));
+    let mut got = vec![];
+    for _ in 0..10 {
+        player.pump().unwrap();
+        assert!(live.get() <= 1);
+        if let Some(f) = player.present(&mut clock, Duration::ZERO).unwrap() {
+            got.push(f.pts.0)
+        }
+    }
+    assert_eq!(got, [10, 20]);
+    assert_eq!(player.state(), Ended);
+    player.seek(MediaTime(5)).unwrap();
+    player.memory_pressure(true).unwrap();
+    assert!(player.poster());
+    player.background(false).unwrap();
+    assert!(!player.poster());
+    player.close().unwrap();
+    assert!(player.open(config()).unwrap() > g);
+    assert!(StreamGeneration(u64::MAX).next().is_err());
+    let mut limited = VideoPlayer::new(
+        MockVideoDecoder::default(),
+        VideoLimits {
+            decoded_bytes: 8,
+            ..Default::default()
+        },
+    );
+    assert!(limited.open(config()).is_err());
+    assert_eq!(limited.state(), Failed)
+}
+#[test]
+fn clock_bands() {
+    use SyncAction::*;
+    let g = StreamGeneration(3);
+    let mut clock = MediaClock::new(MediaClockMode::AudioMaster, g, 5, MediaTime(0));
+    let ms = Duration::from_millis;
+    let z = ms(0);
+    let sample = AudioClockSample {
+        generation: g,
+        audio_epoch: 4,
+        running: true,
+        source_position: ms(8),
+        output_latency: Some(ms(8)),
+    };
+    assert_eq!(clock.advance(z, z, Some(sample)), None);
+    assert_eq!(clock.decide(MediaTime(0), z, z), Hold);
+    assert_eq!(
+        clock.advance(
+            z,
+            z,
+            Some(AudioClockSample {
+                audio_epoch: 5,
+                ..sample
+            })
+        ),
+        Some(MediaTime(0))
+    );
+    for (t, a) in [
+        (20000, Present),
+        (20001, NudgeBack),
+        (-50000, NudgeForward),
+        (50001, Hold),
+        (-100000, Drop),
+    ] {
+        assert_eq!(clock.decide(MediaTime(t), z, z), a)
+    }
+    for (t, a) in [(0, Hold), (249, Hold), (250, Resync)] {
+        assert_eq!(clock.decide(MediaTime(100001), z, ms(t)), a)
+    }
+    for (t, a) in [(300, Drop), (300, Drop), (550, Drop), (551, Resync)] {
+        assert_eq!(clock.decide(MediaTime(-100001), z, ms(t)), a);
+    }
+    assert_eq!(clock.advance(z, z, None), None);
+    assert_eq!(clock.decide(MediaTime(0), z, z), Hold);
+    clock.mode = MediaClockMode::GameScaled;
+    assert_eq!(clock.advance(ms(1), ms(4), None), Some(MediaTime(4000)));
+}
+#[cfg(feature = "reference-codec")]
+#[test]
+fn lossless_and_truncated() {
+    for format in [PixelFormat::Rgba8, PixelFormat::I420, PixelFormat::Nv12] {
+        let c = VideoStreamConfig { format, ..config() };
+        let f = test_pattern(&c, 2).unwrap();
+        let mut b = IntraVideoDecoder::encode(&f).unwrap();
+        let decode = |b: &[u8]| IntraVideoDecoder::decode(&c, StreamGeneration(1), b);
+        let d = decode(&b).unwrap();
+        let (FrameStorage::Cpu(a), FrameStorage::Cpu(z)) = (f.storage, d.storage) else {
+            panic!()
+        };
+        for (x, y) in a.0.iter().zip(z.0) {
+            assert_eq!(x.bytes, y.bytes)
+        }
+        b.pop();
+        assert!(decode(&b).is_err());
+        b[28..30].fill(255);
+        assert!(decode(&b).is_err());
+    }
+}

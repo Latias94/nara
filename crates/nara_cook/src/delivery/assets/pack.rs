@@ -343,7 +343,38 @@ impl Cooker {
                         check_stop(stop)?;
                         budget.reserve(source, product)?;
                     }
-                    for product in bundle.into_products() {
+                    let mut chunks = BTreeSet::new();
+                    for video in bundle.products().filter(|p| p.kind == NpakEntryKind::Video) {
+                        let layout = nara_asset::video::CookedVideoLayout::inspect_prefix(
+                            &video.bytes,
+                            video.bytes.len() as u64,
+                        )
+                        .map_err(|e| source.error(e))?;
+                        for segment in layout.segments {
+                            let chunk = bundle
+                                .get(segment.reference)
+                                .ok_or_else(|| source.error("missing video chunk"))?;
+                            if chunk.kind != NpakEntryKind::Raw
+                                || !chunk.dependencies.is_empty()
+                                || chunk.bytes.len() as u64 != segment.length
+                            {
+                                return Err(source.error("invalid video chunk"));
+                            }
+                            chunks.insert(segment.reference);
+                        }
+                        if let Some(audio) = layout.audio.and_then(|a| bundle.get(a))
+                            && !matches!(
+                                nara_audio::cooked_audio_codec(&audio.bytes),
+                                Ok(nara_audio::AudioCodec::Opus)
+                            )
+                        {
+                            return Err(source.error("video companion must be Ogg Opus"));
+                        }
+                    }
+                    for mut product in bundle.into_products() {
+                        if chunks.contains(&product.reference) {
+                            product.compression = nara_asset::ProductCompression::None;
+                        }
                         check_stop(stop)?;
                         let product_ref = product.reference;
                         if product_ref != reference {

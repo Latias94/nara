@@ -1,0 +1,107 @@
+use nara_asset::{source::asset_product_path, video::*, *};
+use nara_core::vfs::MemoryAssetSource;
+use nara_video::*;
+use nara_video_render::{StreamStep, VideoStream};
+use std::time::Duration;
+
+fn element(id: u32, bytes: &[u8]) -> Vec<u8> {
+    let mut v: Vec<_> = id
+        .to_be_bytes()
+        .into_iter()
+        .skip_while(|&x| x == 0)
+        .collect();
+    v.push(128 + bytes.len() as u8);
+    v.extend(bytes);
+    v
+}
+
+#[test]
+fn segmented_stream_seeks_across_split_block_with_no_default_duration() {
+    let id = "0193a100-1111-7000-8000-000000000809".parse().unwrap();
+    let primary = AssetProductRef::primary(id);
+    let header = element(0x1a45dfa3, &element(0x4282, b"webm"));
+    let track = element(
+        0x1654ae6b,
+        &element(
+            0xae,
+            &[
+                element(0xd7, &[1]),
+                element(0x83, &[1]),
+                element(0x86, b"V_VP9"),
+                element(0xe0, &[element(0xb0, &[8]), element(0xba, &[8])].concat()),
+            ]
+            .concat(),
+        ),
+    );
+    let cluster = element(
+        0x1f43b675,
+        &[
+            element(0xe7, &[0]),
+            element(0xa3, &[129, 0, 0, 128, 1]),
+            element(0xa3, &[129, 0, 30, 0, 2]),
+        ]
+        .concat(),
+    );
+    let cluster_offset = (header.len() + 5 + track.len()) as u64;
+    let bytes = [header, element(0x18538067, &[track, cluster].concat())].concat();
+    let mut layout = CookedVideoLayout {
+        logical_webm_len: bytes.len() as u64,
+        duration_us: 60000,
+        tracks: vec![VideoTrack {
+            number: 1,
+            codec: 1,
+            depth: 8,
+            coded: [8, 8],
+            display: [8, 8],
+            rect: [0, 0, 8, 8],
+            ..Default::default()
+        }],
+        cues: vec![VideoCue {
+            pts_us: 0,
+            track_number: 1,
+            cluster_offset,
+            relative_offset: 0,
+        }],
+        ..Default::default()
+    };
+    let mut files = MemoryAssetSource::new();
+    let mut kinds = vec![(primary, NpakEntryKind::Video)];
+    for (i, chunk) in bytes.chunks(7).enumerate() {
+        let reference = AssetProductRef::named(id, &format!("video/chunk/{i:04}")).unwrap();
+        layout.segments.push(VideoSegment {
+            reference,
+            length: chunk.len() as u64,
+            logical_offset: (i * 7) as u64,
+        });
+        files.insert(&asset_product_path(reference), chunk).unwrap();
+        kinds.push((reference, NpakEntryKind::Raw));
+    }
+    files
+        .insert(&asset_product_path(primary), layout.encode(&[]).unwrap())
+        .unwrap();
+    let src = RuntimeAssetSource::from_memory_products(RuntimeAssetMode::Cooked, files, kinds);
+    let prepared = prepare_asset_product(&src, primary, &VideoAssetLoader).unwrap();
+    let mut stream = VideoStream::new(prepared.value().clone()).unwrap();
+    let mut player = VideoPlayer::new(MockVideoDecoder::default(), Default::default());
+    player
+        .open(VideoStreamConfig {
+            codec: VideoCodec::Vp9,
+            format: PixelFormat::Rgba8,
+            coded_size: [8, 8],
+            profile: 0,
+            bit_depth: 8,
+            codec_private: vec![],
+            color: Default::default(),
+        })
+        .unwrap();
+    for t in [0, 30000, 0] {
+        let g = player.seek(MediaTime(t)).unwrap();
+        player.play().unwrap();
+        assert_eq!(stream.pump(&mut player).unwrap(), StreamStep::End);
+        stream.pump(&mut player).unwrap();
+        let mut clock = MediaClock::new(MediaClockMode::Monotonic, g, 0, MediaTime(t));
+        let f = player.present(&mut clock, Duration::ZERO).unwrap().unwrap();
+        assert_eq!(f.pts, MediaTime(t));
+        assert_eq!(f.stream_generation, g);
+    }
+}

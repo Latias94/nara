@@ -302,7 +302,28 @@ impl Cooker {
                 );
             }
             NpakEntryKind::Raw => {}
-            NpakEntryKind::Video => return Err(asset.error("unsupported video product")),
+            NpakEntryKind::Video => {
+                let v = nara_asset::video::CookedVideoLayout::inspect_prefix(
+                    &bytes,
+                    bytes.len() as u64,
+                )
+                .map_err(|e| asset.error(e))?;
+                if let Some(p) = v.poster {
+                    linked.push((p, NpakEntryKind::Image))
+                }
+                if let Some(a) = v.audio {
+                    dependencies.retain(|d| *d != a);
+                    deferred_dependencies.push(a);
+                    links
+                        .product_kinds
+                        .push((reference, a, NpakEntryKind::Audio, false));
+                    links.video_audio.push((reference, a));
+                }
+                let chunks: std::collections::BTreeSet<_> =
+                    v.segments.iter().map(|s| s.reference).collect();
+                dependencies.retain(|d| !chunks.contains(d));
+                deferred_dependencies.extend(chunks);
+            }
             NpakEntryKind::Custom(_) => {
                 if kind == convex_collision_kind() {
                     ConvexHullSetAsset::from_cooked(&bytes).map_err(|error| {
@@ -704,6 +725,7 @@ fn resolve_delivery_compression(
     hint: ProductCompression,
 ) -> NpakCompression {
     match kind {
+        NpakEntryKind::Video => return NpakCompression::None,
         NpakEntryKind::Image => {
             if let Ok(header) = ImageAsset::inspect_cooked(final_bytes) {
                 if header.mip_level_count() > 1 && final_bytes.len() > STREAMABLE_IMAGE_MIN_BYTES {

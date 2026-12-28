@@ -64,6 +64,7 @@ impl RenderAdmission {
 
 #[derive(Default)]
 pub(super) struct RenderResources {
+    frames: Vec<FrameView>,
     snapshot: Option<Arc<UiResources>>,
     targets: HashSet<PassTargetKey>,
     texture_count: u32,
@@ -73,6 +74,16 @@ pub(super) struct RenderResources {
     validating: Vec<browser::PendingResources>,
 }
 
+// Retain only the selected lease. Cached bindings retain their view, but must
+// release the previous slot before the producer can claim it for another frame.
+struct FrameView {
+    key: (
+        nara_render_core::gpu::GpuEpoch,
+        nara_render_core::gpu::GpuAllocationId,
+    ),
+    id: TextureId,
+    owner: Arc<std::sync::Mutex<Option<nara_render_core::gpu::WgpuImageOutput>>>,
+}
 struct StagedResources {
     snapshot: Arc<UiResources>,
     targets: HashSet<PassTargetKey>,
@@ -193,6 +204,77 @@ impl StagedTextures {
 }
 
 impl SurfaceGpu {
+    pub(super) fn bind_frames(
+        &mut self,
+        ctx: &mut RenderPassContext<'_>,
+        doc: &mut UiDocument,
+    ) -> Result<(), WgpuRenderError> {
+        let Some(snapshot) = &self.resources.snapshot else {
+            return Ok(());
+        };
+        self.resources.release_frame_owners();
+        let cache = &mut self.resources.frames;
+        let capacity = snapshot.frames.len() * 3;
+        if cache.len() > capacity
+            || cache
+                .iter()
+                .any(|v| v.key.0 != ctx.epoch || !v.key.1.is_live())
+        {
+            let mut tx = self.renderer.texture_transaction();
+            for v in cache.iter() {
+                tx.stage(v.id, None).map_err(validation)?;
+            }
+            tx.commit().map_err(validation)?;
+            cache.clear();
+        }
+        for (name, &handle) in &snapshot.frames {
+            let Some(out) = ctx.frame_image_output(handle) else {
+                publish_texture(doc.data_mut(), name, TextureResolution::Loading);
+                continue;
+            };
+            let key = (ctx.epoch, out.allocation_id());
+            let index = if let Some(i) = cache.iter().position(|v| v.key == key) {
+                i
+            } else {
+                let i = if cache.len() < capacity {
+                    cache.len()
+                } else {
+                    cache
+                        .iter()
+                        .position(|v| v.owner.lock().unwrap().is_none())
+                        .ok_or(WgpuRenderError::TargetsBusy)?
+                };
+                let id = TextureId(u32::MAX - i as u32 - 1);
+                let owner = Arc::new(std::sync::Mutex::new(None));
+                let desc = ExternalTextureDesc::new(
+                    out.native_view()
+                        .ok_or(WgpuRenderError::TargetsBusy)?
+                        .clone(),
+                    ColorTransfer::Linear,
+                    AlphaMode::Straight,
+                    TextureSamplerDesc::LINEAR,
+                )
+                .with_owner(owner.clone());
+                let mut tx = self.renderer.texture_transaction();
+                tx.stage(id, Some(desc)).map_err(validation)?;
+                tx.commit().map_err(validation)?;
+                snapshot
+                    .frame_registrations
+                    .fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+                let v = FrameView { key, id, owner };
+                if i == cache.len() {
+                    cache.push(v)
+                } else {
+                    cache[i] = v
+                }
+                i
+            };
+            let entry = &cache[index];
+            *entry.owner.lock().unwrap() = Some(out.clone());
+            publish_texture(doc.data_mut(), name, TextureResolution::Ready(entry.id));
+        }
+        Ok(())
+    }
     pub(super) fn update_resources(
         &mut self,
         context: &mut RenderPassContext<'_>,
@@ -373,6 +455,7 @@ impl SurfaceGpu {
         #[cfg(target_family = "wasm")]
         if let Some(renderer) = staged.renderer.take() {
             patch_document(document)?;
+            self.resources.frames.clear();
             self.renderer = renderer;
             self.states.clear();
             self.prepared_targets = 0;
@@ -392,7 +475,17 @@ impl SurfaceGpu {
 }
 
 impl RenderResources {
+    pub(super) fn release_frame_owners(&self) {
+        for view in &self.frames {
+            *view.owner.lock().unwrap() = None;
+        }
+    }
     fn project_textures(&self, document: &mut UiDocument, textures: &StagedTextures) {
+        if let Some(old) = &self.snapshot {
+            for name in old.frames.keys() {
+                publish_texture(document.data_mut(), name, TextureResolution::Loading)
+            }
+        }
         for name in self.texture_bindings.keys() {
             if !textures.bindings.contains_key(name) {
                 publish_texture(document.data_mut(), name, TextureResolution::Loading);

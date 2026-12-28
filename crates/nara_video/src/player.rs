@@ -1,0 +1,375 @@
+use super::*;
+use std::collections::VecDeque;
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum VideoState {
+    Closed,
+    Opening,
+    Buffering,
+    Ready,
+    Playing,
+    Paused,
+    Seeking,
+    Ended,
+    Failed,
+}
+#[derive(Clone, Copy, Debug)]
+pub struct VideoLimits {
+    pub max_decoded_frames: usize,
+    pub max_encoded_packets: usize,
+    pub decoded_bytes: usize,
+    pub encoded_bytes: usize,
+}
+impl Default for VideoLimits {
+    fn default() -> Self {
+        let packets = if cfg!(target_arch = "wasm32") { 8 } else { 16 };
+        Self {
+            max_decoded_frames: 3,
+            max_encoded_packets: packets,
+            decoded_bytes: 96 << 20,
+            encoded_bytes: packets << 20,
+        }
+    }
+}
+pub struct VideoPlayer<D: VideoDecoder> {
+    decoder: D,
+    config: Option<VideoStreamConfig>,
+    limits: VideoLimits,
+    state: VideoState,
+    generation: StreamGeneration,
+    packets: VecDeque<EncodedVideoPacket>,
+    frames: VecDeque<DecodedVideoFrame<D::Lease>>,
+    capacity: usize,
+    playing: bool,
+    eos: bool,
+    drained: bool,
+    suspended: bool,
+    poster: bool,
+    position: MediaTime,
+    preroll: Option<MediaTime>,
+    pub loop_start: Option<MediaTime>,
+}
+impl<D: VideoDecoder> VideoPlayer<D> {
+    pub fn new(decoder: D, mut limits: VideoLimits) -> Self {
+        let hard = VideoLimits::default();
+        limits.max_decoded_frames = limits.max_decoded_frames.min(3);
+        limits.max_encoded_packets = limits.max_encoded_packets.min(hard.max_encoded_packets);
+        limits.encoded_bytes = limits.encoded_bytes.min(hard.encoded_bytes);
+        Self {
+            decoder,
+            limits,
+            state: VideoState::Closed,
+            generation: StreamGeneration(0),
+            config: None,
+            packets: VecDeque::new(),
+            frames: VecDeque::new(),
+            capacity: 0,
+            playing: false,
+            eos: false,
+            drained: false,
+            suspended: false,
+            poster: false,
+            position: MediaTime(0),
+            preroll: None,
+            loop_start: None,
+        }
+    }
+    pub fn state(&self) -> VideoState {
+        self.state
+    }
+    pub fn generation(&self) -> StreamGeneration {
+        self.generation
+    }
+    pub fn buffered(&self) -> usize {
+        self.frames.len()
+    }
+    pub fn poster(&self) -> bool {
+        self.poster
+    }
+    pub fn preroll_target(&self) -> Option<MediaTime> {
+        self.preroll
+    }
+    /// Available queue space before demuxing. A pull-based source can stop
+    /// before allocating a packet that the player cannot accept.
+    pub fn packet_room(&self) -> (usize, usize) {
+        let (count, bytes) = self.decoder.pending_packets();
+        (
+            self.limits
+                .max_encoded_packets
+                .saturating_sub(self.packets.len())
+                .saturating_sub(count),
+            self.limits
+                .encoded_bytes
+                .saturating_sub(self.packets.iter().map(|p| p.data.len()).sum())
+                .saturating_sub(bytes),
+        )
+    }
+    fn active(&self) -> Result<(), VideoError> {
+        if matches!(self.state, VideoState::Closed | VideoState::Failed) {
+            return Err(VideoError::InvalidState);
+        }
+        Ok(())
+    }
+    fn flush(&mut self) -> Result<(), VideoError> {
+        self.frames.clear();
+        self.packets.clear();
+        self.eos = false;
+        self.drained = false;
+        self.generation = self.generation.next()?;
+        self.decoder.reset(self.generation)
+    }
+    fn fail(&mut self, e: VideoError) -> VideoError {
+        self.state = VideoState::Failed;
+        self.frames.clear();
+        self.packets.clear();
+        let _ = self.decoder.reset(self.generation);
+        self.poster = true;
+        e
+    }
+    fn configure(&mut self) -> Result<(), VideoError> {
+        let cfg = self.config.as_ref().ok_or(VideoError::InvalidState)?;
+        let caps = self.decoder.capabilities();
+        if cfg.codec_private.len() > 65536
+            || !matches!(cfg.bit_depth, 8 | 10 | 12)
+            || !caps.codecs.contains(&cfg.codec)
+            || !caps.formats.contains(&cfg.format)
+            || cfg.coded_size.iter().any(|x| *x > caps.max_size)
+        {
+            return Err(VideoError::UnsupportedCodec);
+        }
+        let bytes: usize = cfg
+            .format
+            .layout(cfg.coded_size)?
+            .iter()
+            .map(|(w, h)| w * h)
+            .sum();
+        self.capacity = self
+            .limits
+            .max_decoded_frames
+            .min(caps.max_frames)
+            .min(self.limits.decoded_bytes / bytes);
+        if self.capacity == 0
+            || self.limits.max_encoded_packets == 0
+            || self.limits.encoded_bytes == 0
+        {
+            return Err(VideoError::Budget);
+        }
+        self.decoder.configure(cfg)?;
+        self.decoder.set_output_credit(self.capacity);
+        Ok(())
+    }
+    pub fn open(&mut self, cfg: VideoStreamConfig) -> Result<StreamGeneration, VideoError> {
+        if self.state != VideoState::Closed {
+            return Err(VideoError::InvalidState);
+        }
+        self.state = VideoState::Opening;
+        self.config = Some(cfg);
+        self.position = MediaTime(0);
+        self.preroll = None;
+        self.playing = false;
+        self.suspended = false;
+        self.poster = false;
+        self.flush()
+            .and_then(|_| self.configure())
+            .map_err(|e| self.fail(e))?;
+        self.state = VideoState::Buffering;
+        Ok(self.generation)
+    }
+    pub fn close(&mut self) -> Result<(), VideoError> {
+        if self.state != VideoState::Closed {
+            self.flush().map_err(|e| self.fail(e))?;
+            self.config = None;
+            self.state = VideoState::Closed;
+        }
+        Ok(())
+    }
+    pub fn play(&mut self) -> Result<(), VideoError> {
+        self.active()?;
+        if self.suspended || self.state == VideoState::Ended {
+            return Err(VideoError::InvalidState);
+        }
+        self.playing = true;
+        if matches!(self.state, VideoState::Ready | VideoState::Paused) {
+            self.state = if self.frames.is_empty() {
+                VideoState::Buffering
+            } else {
+                VideoState::Playing
+            }
+        }
+        Ok(())
+    }
+    pub fn pause(&mut self) -> Result<(), VideoError> {
+        self.active()?;
+        if self.state == VideoState::Ended {
+            return Err(VideoError::InvalidState);
+        }
+        self.playing = false;
+        self.state = VideoState::Paused;
+        Ok(())
+    }
+    pub fn seek(&mut self, target: MediaTime) -> Result<StreamGeneration, VideoError> {
+        self.active()?;
+        if self.suspended {
+            return Err(VideoError::InvalidState);
+        }
+        self.state = VideoState::Seeking;
+        self.position = target;
+        self.preroll = Some(target);
+        self.flush()
+            .and_then(|_| self.configure())
+            .map_err(|e| self.fail(e))?;
+        self.poster = false;
+        Ok(self.generation)
+    }
+    pub fn device_lost(&mut self) -> Result<StreamGeneration, VideoError> {
+        self.seek(self.position)
+    }
+    pub fn background(&mut self, suspended: bool) -> Result<(), VideoError> {
+        self.active()?;
+        if suspended == self.suspended {
+            return Ok(());
+        }
+        self.suspended = suspended;
+        if suspended {
+            self.flush().map_err(|e| self.fail(e))?;
+            self.state = VideoState::Paused;
+        } else {
+            self.seek(self.position)?;
+        }
+        Ok(())
+    }
+    pub fn memory_pressure(&mut self, severe: bool) -> Result<(), VideoError> {
+        self.active()?;
+        self.limits.max_decoded_frames = 1;
+        if severe {
+            self.background(true)?;
+            self.poster = true;
+        } else if !self.suspended {
+            self.seek(self.position)?;
+        }
+        Ok(())
+    }
+    pub fn enqueue(&mut self, p: EncodedVideoPacket) -> Result<EnqueueResult, VideoError> {
+        self.active()?;
+        if p.generation != self.generation {
+            return Err(VideoError::StaleGeneration);
+        }
+        if self.eos || p.data.is_empty() || p.data.len() > 8 << 20 {
+            return Err(VideoError::InvalidPacket);
+        }
+        if p.data.len() > self.limits.encoded_bytes {
+            return Err(VideoError::Budget);
+        }
+        let (slots, bytes) = self.packet_room();
+        if self.state == VideoState::Paused || slots == 0 || p.data.len() > bytes {
+            return Ok(EnqueueResult::Backpressure(p));
+        }
+        self.packets.push_back(p);
+        Ok(EnqueueResult::Accepted)
+    }
+    pub fn end_of_stream(&mut self, g: StreamGeneration) -> Result<(), VideoError> {
+        self.active()?;
+        if g != self.generation {
+            return Err(VideoError::StaleGeneration);
+        }
+        self.eos = true;
+        Ok(())
+    }
+    pub fn pump(&mut self) -> Result<(), VideoError> {
+        self.active()?;
+        if matches!(self.state, VideoState::Paused | VideoState::Ended) {
+            return Ok(());
+        }
+        self.process().map_err(|e| self.fail(e))
+    }
+    fn process(&mut self) -> Result<(), VideoError> {
+        for _ in 0..8 {
+            if self.frames.len() == self.capacity {
+                break;
+            }
+            self.decoder
+                .set_output_credit(self.capacity - self.frames.len());
+            if let Some(f) = self.decoder.poll_frame()? {
+                if f.stream_generation != self.generation {
+                    continue;
+                }
+                let c = self.config.as_ref().unwrap();
+                if f.pixel_format != c.format
+                    || f.coded_size != c.coded_size
+                    || f.validate()? > self.limits.decoded_bytes / self.capacity
+                {
+                    return Err(VideoError::InvalidFrame);
+                }
+                if self.preroll.is_some_and(|t| {
+                    f.pts < t
+                        && i128::from(f.pts.0) + f.duration.as_micros() as i128 <= i128::from(t.0)
+                }) {
+                    continue;
+                }
+                let at = self.frames.partition_point(|old| old.pts <= f.pts);
+                self.frames.insert(at, f);
+                self.decoder
+                    .set_output_credit(self.capacity - self.frames.len());
+                continue;
+            }
+            let Some(p) = self.packets.pop_front() else {
+                if self.eos {
+                    self.drained = self.decoder.drain_eos()?;
+                }
+                break;
+            };
+            if let EnqueueResult::Backpressure(p) = self.decoder.enqueue(p)? {
+                self.packets.push_front(p);
+                break;
+            }
+        }
+        if self.drained && self.frames.is_empty() {
+            if let Some(t) = self.loop_start {
+                self.seek(t)?;
+            } else {
+                self.state = VideoState::Ended;
+                self.playing = false;
+            }
+        } else if self.frames.len() >= self.capacity.min(2) || self.drained {
+            self.state = if self.playing {
+                VideoState::Playing
+            } else {
+                VideoState::Ready
+            }
+        } else if self.frames.is_empty() {
+            self.state = VideoState::Buffering
+        }
+        Ok(())
+    }
+    pub fn present(
+        &mut self,
+        clock: &mut MediaClock,
+        now: Duration,
+    ) -> Result<Option<DecodedVideoFrame<D::Lease>>, VideoError> {
+        if self.state != VideoState::Playing || clock.generation() != self.generation {
+            return Ok(None);
+        }
+        while let Some(f) = self.frames.front() {
+            match clock.decide(f.pts, f.duration, now) {
+                SyncAction::Hold | SyncAction::NudgeBack => break,
+                SyncAction::Resync => {
+                    self.seek(clock.position)?;
+                    break;
+                }
+                SyncAction::Drop => {
+                    self.frames.pop_front();
+                }
+                action => {
+                    if action == SyncAction::NudgeForward
+                        && self.frames.get(1).is_some_and(|f| f.pts <= clock.position)
+                    {
+                        self.frames.pop_front();
+                    }
+                    self.position = clock.position;
+                    self.preroll = None;
+                    return Ok(self.frames.pop_front());
+                }
+            }
+        }
+        Ok(None)
+    }
+}

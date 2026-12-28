@@ -76,8 +76,15 @@ pub mod heightfield;
 pub mod image;
 pub mod model;
 pub mod tilemap;
+pub use nara_asset_formats::video;
+#[cfg(feature = "runtime")]
+pub use nara_ecs::World as AssetWorld;
+#[cfg(feature = "runtime")]
+mod video_asset;
 pub use model::{export_mesh_to_glb, export_scene_to_glb};
 pub use nara_asset_formats::{vfx, vfx::*};
+#[cfg(feature = "runtime")]
+pub use video_asset::{VideoAsset, VideoAssetLoader, VideoReader};
 #[cfg(feature = "runtime")]
 mod plugin;
 #[cfg(feature = "runtime")]

@@ -1,0 +1,105 @@
+use super::*;
+use std::{cell::Cell, collections::VecDeque, rc::Rc};
+#[cfg(feature = "reference-codec")]
+mod intra;
+#[cfg(feature = "reference-codec")]
+pub use intra::*;
+#[derive(Debug)]
+pub struct MockLease(Rc<Cell<usize>>);
+impl Drop for MockLease {
+    fn drop(&mut self) {
+        self.0.set(self.0.get() - 1)
+    }
+}
+#[derive(Default)]
+pub struct MockVideoDecoder {
+    pub delay: usize,
+    pub reorder: bool,
+    pub backpressure: usize,
+    pub stale_once: bool,
+    pub fail_decode: bool,
+    pub live: Rc<Cell<usize>>,
+    pub pending: VecDeque<EncodedVideoPacket>,
+    pub config: Option<VideoStreamConfig>,
+    pub credit: usize,
+}
+impl VideoDecoder for MockVideoDecoder {
+    type Lease = MockLease;
+    fn capabilities(&self) -> DecoderCapabilities {
+        DecoderCapabilities {
+            codecs: &[VideoCodec::Vp9, VideoCodec::Av1, VideoCodec::Intra],
+            formats: &[
+                PixelFormat::Rgba8,
+                PixelFormat::I420,
+                PixelFormat::Nv12,
+                PixelFormat::P010,
+            ],
+            external: true,
+            max_size: 16384,
+            max_frames: 3,
+        }
+    }
+    fn configure(&mut self, c: &VideoStreamConfig) -> Result<(), VideoError> {
+        self.config = Some(c.clone());
+        Ok(())
+    }
+    fn set_output_credit(&mut self, n: usize) {
+        self.credit = n.min(3)
+    }
+    fn pending_packets(&self) -> (usize, usize) {
+        (
+            self.pending.len(),
+            self.pending.iter().map(|p| p.data.len()).sum(),
+        )
+    }
+    fn enqueue(&mut self, p: EncodedVideoPacket) -> Result<EnqueueResult, VideoError> {
+        if self.backpressure > 0 || self.pending.len() >= self.credit {
+            self.backpressure = self.backpressure.saturating_sub(1);
+            return Ok(EnqueueResult::Backpressure(p));
+        }
+        self.pending.push_back(p);
+        Ok(EnqueueResult::Accepted)
+    }
+    fn poll_frame(&mut self) -> Result<Option<DecodedVideoFrame<MockLease>>, VideoError> {
+        if self.fail_decode {
+            return Err(VideoError::Decoder);
+        }
+        if self.delay > 0 {
+            self.delay -= 1;
+            return Ok(None);
+        }
+        let Some(p) = (if self.reorder {
+            self.pending.pop_back()
+        } else {
+            self.pending.pop_front()
+        }) else {
+            return Ok(None);
+        };
+        let c = self.config.as_ref().ok_or(VideoError::InvalidState)?;
+        self.live.set(self.live.get() + 1);
+        Ok(Some(DecodedVideoFrame {
+            stream_generation: if std::mem::take(&mut self.stale_once) {
+                StreamGeneration(p.generation.0.saturating_sub(1))
+            } else {
+                p.generation
+            },
+            pts: p.pts,
+            duration: p.duration,
+            coded_size: c.coded_size,
+            display_size: c.coded_size,
+            visible_rect: VisibleRect::full(c.coded_size),
+            rotation: Rotation::R0,
+            pixel_format: c.format,
+            color: c.color,
+            storage: FrameStorage::External(MockLease(self.live.clone())),
+        }))
+    }
+    fn drain_eos(&mut self) -> Result<bool, VideoError> {
+        Ok(self.pending.is_empty())
+    }
+    fn reset(&mut self, _: StreamGeneration) -> Result<(), VideoError> {
+        self.pending.clear();
+        self.config = None;
+        Ok(())
+    }
+}

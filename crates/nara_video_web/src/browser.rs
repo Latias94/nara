@@ -1,0 +1,272 @@
+use nara_video::*;
+use nara_video_render::{ExternalFrameCopy, WgpuRenderError};
+use std::time::Duration;
+use wasm_bindgen::{JsCast, prelude::*};
+use web_sys::VideoFrame;
+// Each generation owns a distinct callback queue. The callbacks never call back
+// into Rust, even if a browser delivers output after close or a rejected flush.
+#[wasm_bindgen(inline_js = r#"
+export async function probe(codec,w,h) {
+  if (!globalThis.VideoDecoder || !globalThis.EncodedVideoChunk) return false;
+  const r=await VideoDecoder.isConfigSupported({codec,codedWidth:w,codedHeight:h});
+  return r.supported === true;
+}
+export function revoke(s) {
+  if (!s.active) return;
+  s.active=false;
+  s.sizes.length=0;
+  for(const f of s.issued) f.close();
+  s.issued.clear();
+  for(const f of s.frames.splice(0)) f.close();
+  if(s.decoder.state!=='closed') s.decoder.close();
+}
+export function create(codec,w,h) {
+  const s={active:true,issued:new Set(),sizes:[],frames:[],credit:3,failed:false,draining:false,done:false};
+  const fail=()=>{if(s.active){s.failed=true; revoke(s)}};
+  s.decoder=new VideoDecoder({output(f){
+    if(!s.active || s.frames.length+s.issued.size>=3 || s.frames.length>=s.credit) { f.close();return; }
+    s.frames.push(f);
+  },error:fail});
+  try{s.decoder.configure({codec,codedWidth:w,codedHeight:h})}catch(e){revoke(s);throw e}
+  return s;
+}
+export function credit(s,n){s.credit=n;while(s.frames.length>n)s.frames.pop().close()}
+export function queued(s){return s.decoder.decodeQueueSize}
+export function pending(s){
+  s.sizes.splice(0,Math.max(0,s.sizes.length-queued(s)));
+  return s.sizes.reduce((a,b)=>a+b,0);
+}
+export function release(s,f){if(s.issued.delete(f))f.close()}
+export function send(s,key,pts,duration,bytes){
+  if(s.failed || !s.active || s.draining)throw Error('decoder unavailable');
+  if(s.decoder.decodeQueueSize>=8 || pending(s)+bytes.length>8388608 || s.frames.length>=s.credit)return false;
+  const init={type:key?'key':'delta',timestamp:pts,data:bytes};
+  if(duration>0)init.duration=duration;
+  s.decoder.decode(new EncodedVideoChunk(init));s.sizes.push(bytes.length);return true;
+}
+export function receive(s){if(s.failed)throw Error('decode failed');const f=s.frames.shift();if(f)s.issued.add(f);return f}
+export function drain(s){
+  if(s.failed)throw Error('flush failed');
+  if(!s.draining){
+    s.draining=true;
+    s.decoder.flush().then(
+      ()=>{if(s.active)s.done=true},
+      ()=>{if(s.active){s.failed=true;revoke(s)}}
+    );
+  }
+  return s.done && s.frames.length===0;
+}
+"#)]
+extern "C" {
+    #[wasm_bindgen(catch)]
+    async fn probe(codec: &str, w: u32, h: u32) -> Result<JsValue, JsValue>;
+    #[wasm_bindgen(catch)]
+    fn create(codec: &str, w: u32, h: u32) -> Result<JsValue, JsValue>;
+    #[wasm_bindgen(catch)]
+    fn revoke(state: &JsValue) -> Result<(), JsValue>;
+    fn queued(state: &JsValue) -> u32;
+    fn pending(state: &JsValue) -> u32;
+    fn release(state: &JsValue, frame: &VideoFrame);
+    fn credit(state: &JsValue, n: u32);
+    #[wasm_bindgen(catch)]
+    fn send(
+        state: &JsValue,
+        key: bool,
+        pts: f64,
+        duration: f64,
+        bytes: &[u8],
+    ) -> Result<bool, JsValue>;
+    #[wasm_bindgen(catch)]
+    fn receive(state: &JsValue) -> Result<JsValue, JsValue>;
+    #[wasm_bindgen(catch)]
+    fn drain(state: &JsValue) -> Result<bool, JsValue>;
+}
+pub struct WebVideoFrameLease(VideoFrame, JsValue, StreamGeneration);
+impl WebVideoFrameLease {
+    /// Pass ownership to the producer without allowing the caller to retag a stale frame.
+    pub fn submit(self, destination: &crate::VideoTexture) -> Result<(), VideoError> {
+        destination.submit_external(self.2, self)
+    }
+}
+impl Drop for WebVideoFrameLease {
+    fn drop(&mut self) {
+        release(&self.1, &self.0)
+    }
+}
+impl ExternalFrameCopy for WebVideoFrameLease {
+    fn copy(&self, queue: &wgpu::Queue, target: &wgpu::Texture) -> Result<(), WgpuRenderError> {
+        let frame = &self.0;
+        let size = target.size();
+        if frame.coded_width() == 0
+            || frame.coded_height() == 0
+            || size.width != frame.display_width()
+            || size.height != frame.display_height()
+            || size.depth_or_array_layers != 1
+            || target.sample_count() != 1
+            || target.dimension() != wgpu::TextureDimension::D2
+            || target.format() != wgpu::TextureFormat::Rgba8UnormSrgb
+            || !target
+                .usage()
+                .contains(wgpu::TextureUsages::COPY_DST | wgpu::TextureUsages::RENDER_ATTACHMENT)
+        {
+            return Err(WgpuRenderError::InvalidTarget("external video copy"));
+        }
+        queue.copy_external_image_to_texture(
+            &wgpu::CopyExternalImageSourceInfo {
+                source: wgpu::ExternalImageSource::VideoFrame(Clone::clone(frame)),
+                origin: wgpu::Origin2d::ZERO,
+                flip_y: false,
+            },
+            wgpu::CopyExternalImageDestInfo {
+                texture: target,
+                mip_level: 0,
+                origin: wgpu::Origin3d::ZERO,
+                aspect: wgpu::TextureAspect::All,
+                color_space: wgpu::PredefinedColorSpace::Srgb,
+                premultiplied_alpha: false,
+            },
+            size,
+        );
+        Ok(())
+    }
+}
+/// The host supplies a complete RFC 6381 codec string including level and bit depth.
+pub struct WebVideoDecoder {
+    codec: String,
+    size: [u32; 2],
+    state: Option<JsValue>,
+    generation: StreamGeneration,
+}
+impl WebVideoDecoder {
+    pub async fn supported(codec: String, size: [u32; 2]) -> Result<Self, VideoError> {
+        if !matches!(codec.split('.').next(), Some("vp09" | "av01"))
+            || probe(&codec, size[0], size[1])
+                .await
+                .ok()
+                .and_then(|v| v.as_bool())
+                != Some(true)
+        {
+            return Err(VideoError::UnsupportedCodec);
+        }
+        Ok(Self {
+            codec,
+            size,
+            state: None,
+            generation: StreamGeneration::default(),
+        })
+    }
+    fn state(&self) -> Result<&JsValue, VideoError> {
+        self.state.as_ref().ok_or(VideoError::InvalidState)
+    }
+    fn close(&mut self) {
+        if let Some(state) = self.state.take() {
+            let _ = revoke(&state);
+        }
+    }
+}
+impl Drop for WebVideoDecoder {
+    fn drop(&mut self) {
+        self.close()
+    }
+}
+impl VideoDecoder for WebVideoDecoder {
+    type Lease = WebVideoFrameLease;
+    fn capabilities(&self) -> DecoderCapabilities {
+        DecoderCapabilities {
+            codecs: &[VideoCodec::Vp9, VideoCodec::Av1],
+            formats: &[PixelFormat::Rgba8],
+            external: true,
+            max_size: 16384,
+            max_frames: 3,
+        }
+    }
+    fn configure(&mut self, c: &VideoStreamConfig) -> Result<(), VideoError> {
+        self.close();
+        if self.size != c.coded_size
+            || c.format != PixelFormat::Rgba8
+            || !matches!(
+                (c.codec, self.codec.split('.').next()),
+                (VideoCodec::Vp9, Some("vp09")) | (VideoCodec::Av1, Some("av01"))
+            )
+        {
+            return Err(VideoError::UnsupportedCodec);
+        }
+        self.state =
+            Some(create(&self.codec, self.size[0], self.size[1]).map_err(|_| VideoError::Decoder)?);
+        Ok(())
+    }
+    fn set_output_credit(&mut self, n: usize) {
+        if let Some(state) = &self.state {
+            credit(state, n.min(3) as u32)
+        }
+    }
+    fn pending_packets(&self) -> (usize, usize) {
+        self.state
+            .as_ref()
+            .map_or((0, 0), |s| (queued(s) as usize, pending(s) as usize))
+    }
+    fn enqueue(&mut self, p: EncodedVideoPacket) -> Result<EnqueueResult, VideoError> {
+        if p.generation != self.generation {
+            return Err(VideoError::StaleGeneration);
+        }
+        if p.pts.0.unsigned_abs() >= 1 << 53
+            || p.duration.as_micros() >= 1 << 53
+            || p.data.len() > 8 << 20
+        {
+            return Err(VideoError::InvalidPacket);
+        }
+        if send(
+            self.state()?,
+            p.keyframe,
+            p.pts.0 as f64,
+            p.duration.as_micros() as f64,
+            &p.data,
+        )
+        .map_err(|_| VideoError::Decoder)?
+        {
+            Ok(EnqueueResult::Accepted)
+        } else {
+            Ok(EnqueueResult::Backpressure(p))
+        }
+    }
+    fn poll_frame(&mut self) -> Result<Option<DecodedVideoFrame<WebVideoFrameLease>>, VideoError> {
+        let f = receive(self.state()?).map_err(|_| VideoError::Decoder)?;
+        if f.is_undefined() {
+            return Ok(None);
+        }
+        let lease = WebVideoFrameLease(
+            f.dyn_into().map_err(|_| VideoError::Decoder)?,
+            self.state()?.clone(),
+            self.generation,
+        );
+        let f = &lease.0;
+        let coded_size = [f.coded_width(), f.coded_height()];
+        if coded_size != self.size {
+            return Err(VideoError::InvalidFrame);
+        }
+        Ok(Some(DecodedVideoFrame {
+            stream_generation: self.generation,
+            pts: MediaTime(f.timestamp() as i64),
+            duration: Duration::from_micros(f.duration().unwrap_or(0.) as u64),
+            coded_size,
+            display_size: [f.display_width(), f.display_height()],
+            visible_rect: VisibleRect::full(coded_size),
+            rotation: Rotation::R0,
+            pixel_format: PixelFormat::Rgba8,
+            color: ColorInfo {
+                range: ColorRange::Full,
+                transfer: TransferFunction::Srgb,
+                ..Default::default()
+            },
+            storage: FrameStorage::External(lease),
+        }))
+    }
+    fn drain_eos(&mut self) -> Result<bool, VideoError> {
+        drain(self.state()?).map_err(|_| VideoError::Decoder)
+    }
+    fn reset(&mut self, g: StreamGeneration) -> Result<(), VideoError> {
+        self.close();
+        self.generation = g;
+        Ok(())
+    }
+}

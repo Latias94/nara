@@ -446,6 +446,11 @@ impl RuntimeAssetBackend for ProjectBackend {
         reference: AssetProductRef,
         expected: Option<NpakEntryKind>,
     ) -> Result<ProductSnapshotResolution, AssetLoadError> {
+        // A project import is a whole-source operation even when it produces a
+        // streamable cooked bundle. Reject before starting the importer.
+        if expected == Some(NpakEntryKind::Video) {
+            return Ok(ProductSnapshotResolution::WholeReadRequired);
+        }
         let database = self.0.database();
         if let Some(import) = self.imported(reference, &database)? {
             import.product(reference, expected)?;

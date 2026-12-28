@@ -183,7 +183,50 @@ impl FretOverlay {
     }
 }
 
+impl Ui {
+    /// A standalone screen pass for hosts that manage their own render registry.
+    pub fn screen_overlay_pass(&self) -> impl RenderPass + use<> {
+        FretOverlay::new(self, OverlayKind::Screen)
+    }
+}
 impl RenderPass for FretOverlay {
+    fn frame_image_reads(
+        &self,
+        _: &World,
+        frame: &RenderFramePacket,
+        read: &mut dyn FnMut(nara_asset::Handle<nara_asset::RenderImage2d>),
+    ) -> Result<(), WgpuRenderError> {
+        let normalize = |target| {
+            if target == RenderTarget::PrimaryWindow {
+                RenderTarget::Window(WindowId::PRIMARY)
+            } else {
+                target
+            }
+        };
+        for surface in self
+            .surfaces
+            .borrow()
+            .values()
+            .filter(|s| self.kind.owns(s.mode))
+        {
+            let target = match surface.mode {
+                UiSurfaceMode::Offscreen(h) => RenderTarget::Image(h),
+                UiSurfaceMode::ScreenOverlay { target } => target,
+                UiSurfaceMode::WorldSpace3d { .. } => frame.logical_target(),
+            };
+            if normalize(target) != normalize(frame.logical_target()) {
+                continue;
+            }
+            for resources in std::iter::once(surface.document.resources())
+                .chain(surface.pending_patch.iter().map(|p| &p.resources))
+            {
+                for &h in resources.frames.values() {
+                    read(h)
+                }
+            }
+        }
+        Ok(())
+    }
     fn begin_frame(&mut self) {
         self.recorded.clear();
         self.touched.clear();
@@ -200,6 +243,9 @@ impl RenderPass for FretOverlay {
     }
 
     fn abort_frame(&mut self) {
+        for gpu in self.gpu.values() {
+            gpu.resources.release_frame_owners();
+        }
         self.recorded.clear();
         self.retire_unused_pass_states(None);
         let mut surfaces = self.surfaces.borrow_mut();
@@ -317,6 +363,7 @@ impl RenderPass for FretOverlay {
                 elapsed,
             };
             gpu.update_resources(context, admission, surface, prepare_layout)?;
+            gpu.bind_frames(context, &mut surface.document)?;
             if prepare_layout {
                 surface
                     .document

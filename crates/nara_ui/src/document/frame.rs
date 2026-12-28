@@ -70,9 +70,52 @@ impl UiDocument {
 
     /// Binds an in-memory image using the URI written in the document's `texture` property.
     pub fn set_image(&mut self, uri: impl Into<String>, image: nara_asset::image::ImageAsset) {
-        Arc::make_mut(&mut self.inner.resources)
-            .images
-            .insert(uri.into(), Arc::new(image));
+        self.set_texture_source(uri, Arc::new(image));
+    }
+    /// Count of physical frame views registered with the renderer for this document.
+    #[cfg(feature = "wgpu")]
+    pub fn frame_image_registrations(&self) -> usize {
+        self.inner
+            .resources
+            .frame_registrations
+            .load(std::sync::atomic::Ordering::Relaxed)
+    }
+    /// Bind a named sprite to a logical render target. Its physical view may rotate.
+    pub fn set_frame_image(
+        &mut self,
+        uri: impl Into<String>,
+        image: nara_asset::Handle<nara_asset::RenderImage2d>,
+    ) {
+        self.set_texture_source(uri, image);
+    }
+    /// Returns the logical frame image associated with the given texture name.
+    pub fn frame_image(&self, uri: &str) -> Option<nara_asset::Handle<nara_asset::RenderImage2d>> {
+        self.inner.resources.frames.get(uri).copied()
+    }
+    pub fn set_texture_source(
+        &mut self,
+        uri: impl Into<String>,
+        source: impl Into<crate::mounted_asset::UiTextureSource>,
+    ) {
+        use crate::mounted_asset::UiTextureSource::*;
+        let source = source.into();
+        let name = uri.into();
+        if let FrameImage(handle) = &source
+            && self.inner.resources.frames.get(&name) == Some(handle)
+        {
+            return;
+        }
+        let r = Arc::make_mut(&mut self.inner.resources);
+        match source {
+            Image(image) => {
+                r.frames.remove(&name);
+                r.images.insert(name, image);
+            }
+            FrameImage(handle) => {
+                r.images.remove(&name);
+                r.frames.insert(name, handle);
+            }
+        }
     }
 
     /// Registers font faces by name and appends their families to the sans-serif fallbacks.
