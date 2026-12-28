@@ -6,9 +6,7 @@ use nara_window::{
 };
 
 pub(super) fn machine(w: &World) -> Option<&LifecycleStateMachine> {
-    w.get_resource::<LifecycleTestHost>()
-        .map(LifecycleTestHost::lifecycle)
-        .or_else(|| w.get_resource())
+    w.get_resource()
 }
 
 fn generations(g: LifecycleGenerations) -> Value {
@@ -39,12 +37,8 @@ pub(super) fn observe(
     let query = q.filter.causal.as_ref().unwrap();
     let host = w.get_resource::<LifecycleTestHost>();
     let id = query.window.map(WindowId::new).unwrap_or_else(|| {
-        if host.is_some() {
-            WindowId::PRIMARY
-        } else {
-            w.get_resource::<PrimaryWindowId>()
-                .map_or(WindowId::PRIMARY, |primary| primary.0)
-        }
+        w.get_resource::<PrimaryWindowId>()
+            .map_or(WindowId::PRIMARY, |primary| primary.0)
     });
     // Application and recovery state remain observable across window teardown.
     let window = m.window(id);
@@ -68,16 +62,17 @@ pub(super) fn observe(
         if let Some(state) = w.get_resource::<PlatformServiceState>() {
             data["pressure"] = json!(state.memory_pressure as u8);
         }
-        // The published viewport may lead the reducer's generation snapshot.
-        if let Some(viewport) = w
-            .get_resource::<WindowViewportRegistry>()
+    }
+    // A registry can also exist in a minimal world without an attached window.
+    if let Some(viewport) = m.viewport(id).or_else(|| {
+        w.get_resource::<WindowViewportRegistry>()
             .and_then(|r| r.get(id))
-        {
-            data["geometry_revision"] = json!(viewport.geometry_revision);
-            let [left, top] = viewport.visible_rect.min;
-            let [right, bottom] = viewport.visible_rect.max;
-            data["visible_rect"] = json!([left, top, right, bottom]);
-        }
+            .copied()
+    }) {
+        data["geometry_revision"] = json!(viewport.geometry_revision);
+        let [left, top] = viewport.visible_rect.min;
+        let [right, bottom] = viewport.visible_rect.max;
+        data["visible_rect"] = json!([left, top, right, bottom]);
     }
     let mut events = history
         .iter()

@@ -6,11 +6,127 @@ use nara_render_core::{
     world_pointer::{clear_presented_window_frame, publish_presented_world_frame},
 };
 use nara_window::{
-    PrimaryWindow, Window,
+    LifecycleEvent as Event, LifecycleStateMachine as Lifecycle, PrimaryWindow, TransitionOutcome,
+    Window,
     backend::{WindowPresentationStamp, WindowSurfaceStamp},
 };
 
-use super::OffscreenRunnerError;
+use super::{OffscreenRunner, OffscreenRunnerError};
+use nara_window::{RecoveryPhase as Phase, RecoveryResult};
+use std::num::NonZeroU64;
+
+impl OffscreenRunner {
+    /// Run only at submission boundaries, after the previous frame has been
+    /// committed or discarded. No device is replaced under a pending frame.
+    pub(super) fn recover_window(&mut self) -> Result<(), OffscreenRunnerError> {
+        let Some(window) = self
+            .window
+            .as_ref()
+            .and_then(|b| b.window.as_ref())
+            .map(|w| w.id)
+        else {
+            return Ok(());
+        };
+        let machine = self.runtime.world().resource::<Lifecycle>();
+        machine.advance_clock(std::time::Instant::now());
+        let Some(state) = machine.window(window) else {
+            return Err(OffscreenRunnerError::WindowSuspended);
+        };
+        if state.closing
+            || self.runtime.simulation_availability() == nara_app::SimulationAvailability::Closing
+        {
+            return Err(OffscreenRunnerError::WindowSuspended);
+        }
+        if machine.gpu().phase == Phase::WaitingForRetirement
+            || state.recovery.phase == Phase::WaitingForRetirement
+        {
+            let device = machine.gpu().phase == Phase::WaitingForRetirement;
+            if device {
+                self.renderer.context().retire()?;
+            }
+            let outcome = self.runtime.with_driver_scope(|scope| {
+                scope.with_world_mut(|world| {
+                    self.renderer.on_surface_invalidated(world, window);
+                    if device {
+                        self.renderer.passes_mut().revoke_image_presentations(world);
+                    }
+                    clear_presented_window_frame(world, window);
+                    world.remove_resource::<OffscreenWindowPresentation>();
+                })
+            })?;
+            if let Some(fault) = outcome.post_operation_fault {
+                return Err(nara_app::RuntimeScopeError::Faulted { fault }.into());
+            }
+            let machine = self.runtime.world().resource::<Lifecycle>();
+            if device {
+                machine.graphics_retired([window])?;
+            } else if let Some(ticket) = state.recovery.scheduled {
+                machine.record(Event::RecoveryFinished {
+                    ticket,
+                    result: RecoveryResult::Retired,
+                })?;
+            }
+        }
+        let machine = self.runtime.world().resource::<Lifecycle>();
+        if let Some(ticket) = machine.dispatch_due(machine.gpu().scheduled)? {
+            let requirements = self
+                .runtime
+                .world()
+                .get_resource::<super::GpuDeviceRequirements>()
+                .cloned();
+            let result = Self::request_gpu_for_passes(None, requirements, self.renderer.passes());
+            let gpu = match result {
+                Ok(gpu) if !gpu.is_lost() => gpu,
+                _ => {
+                    machine.record(Event::RecoveryFinished {
+                        ticket,
+                        result: RecoveryResult::Failed,
+                    })?;
+                    return Err(OffscreenRunnerError::WindowSuspended);
+                }
+            };
+            let epoch = gpu.epoch().nonzero();
+            if machine.record(Event::RecoveryFinished {
+                ticket,
+                result: RecoveryResult::Recovered(epoch),
+            })? != TransitionOutcome::Recovered
+            {
+                gpu.retire()?;
+                drop(gpu);
+                machine.record(Event::RecoveryFinished {
+                    ticket,
+                    result: RecoveryResult::Retired,
+                })?;
+                return Err(OffscreenRunnerError::WindowSuspended);
+            }
+            self.pipeline_cache_flush = super::PipelineCacheFlushGuard::new(gpu.clone());
+            self.readback = Default::default();
+            let old = std::mem::replace(&mut self.renderer, Renderer::new(gpu));
+            *self.renderer.passes_mut() = old.retire_lost();
+        }
+        if let Some(ticket) =
+            machine.dispatch_due(machine.window(window).and_then(|w| w.recovery.scheduled))?
+        {
+            let binding = ticket
+                .source_binding
+                .unwrap_or_default()
+                .checked_add(1)
+                .and_then(NonZeroU64::new)
+                .ok_or(nara_window::LifecycleError::SerialExhausted)?;
+            machine.record(Event::RecoveryFinished {
+                ticket,
+                result: RecoveryResult::Recovered(binding),
+            })?;
+        }
+        if machine.gpu().phase == Phase::Exhausted {
+            return Err(WgpuRenderError::DeviceLost.into());
+        }
+        if !machine.can_acquire(window) {
+            return Err(OffscreenRunnerError::WindowSuspended);
+        }
+        Ok(())
+    }
+}
 
 /// The most recent completed frame of a logical window backed by an offscreen image.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Resource)]
@@ -22,13 +138,10 @@ pub struct OffscreenWindowPresentation {
 #[derive(Default)]
 pub(super) struct WindowBacking {
     pub(super) window: Option<Window>,
-    geometry: u64,
     revision: Option<u64>,
     entity: Option<nara_ecs::Entity>,
-    generation: Option<nara_window::WindowGeneration>,
     active: bool,
     resume: u64,
-    owner: nara_window::PresentationOwner,
 }
 
 impl WindowBacking {
@@ -78,72 +191,144 @@ impl WindowBacking {
         let resume = runtime.resume_simulation_report().resume_serial;
         let replaced = self.entity != entity
             || self.window.as_ref().map(|w| w.id) != window.as_ref().map(|w| w.id);
-        if replaced {
-            self.generation = Some(
-                nara_window::WindowGeneration::allocate()
-                    .map_err(|_| WgpuRenderError::Capacity("logical window generation"))?,
-            );
-            self.entity = entity;
+        let machine = runtime.world().resource::<Lifecycle>();
+        if machine.application() == nara_window::ApplicationPhase::Starting {
+            machine.record(Event::ApplicationResumed)?;
         }
+        if replaced
+            && let Some(old) = &self.window
+            && let Some(state) = machine.window(old.id).filter(|w| !w.closing)
+        {
+            machine.record(Event::WindowCloseCommitted {
+                window: old.id,
+                generation: state.generation,
+            })?;
+        }
+        if self.resume != resume || self.active && !active {
+            // A full suspend/resume can occur between submission and completion.
+            if machine.application() == nara_window::ApplicationPhase::Active {
+                machine.record(Event::ApplicationSuspended)?;
+            }
+            if active {
+                machine.record(Event::ApplicationResumed)?;
+            }
+        } else if active
+            && !self.active
+            && self.entity.is_some()
+            && machine.application() == nara_window::ApplicationPhase::Suspended
+        {
+            machine.record(Event::ApplicationResumed)?;
+        }
+        if let Some(current) = &window {
+            let window = current.id;
+            if machine.window(window).is_none_or(|w| w.closing && replaced) {
+                machine.record(Event::WindowCreated {
+                    window,
+                    generation: nara_window::WindowGeneration::allocate()?,
+                })?;
+            }
+            if let Some(state) = machine.window(window).filter(|w| !w.closing) {
+                let metrics = runtime
+                    .world()
+                    .get_resource::<nara_window::WindowViewportRegistry>()
+                    .and_then(|r| r.get(window))
+                    .copied()
+                    .filter(|m| m.resolution == current.resolution)
+                    .or_else(|| {
+                        nara_window::WindowViewportMetrics::from_resolution(
+                            current.resolution,
+                            state.geometry_revision,
+                        )
+                        .ok()
+                    })
+                    .ok_or(OffscreenRunnerError::WindowSuspended)?;
+                if machine.viewport(window) != Some(metrics) {
+                    machine.record(Event::ViewportChanged {
+                        window,
+                        generation: state.generation,
+                        metrics,
+                    })?;
+                }
+                if state.focused != current.focused {
+                    machine.record(Event::FocusChanged {
+                        window,
+                        focused: current.focused,
+                    })?;
+                }
+                if state.surface_generation.is_none() {
+                    machine.record(Event::SurfaceBound {
+                        stamp: WindowSurfaceStamp::offscreen(
+                            window,
+                            runtime.generation().get(),
+                            metrics.geometry_revision,
+                        ),
+                    })?;
+                }
+            }
+        }
+        self.entity = entity;
         if replaced
             || self.revision != revision
             || self.resume != resume
             || self.active != active
             || self.window.as_ref().map(|w| w.resolution) != window.as_ref().map(|w| w.resolution)
         {
-            self.owner.invalidate();
             self.active = active;
             self.resume = resume;
             self.revision = revision;
-            self.geometry = self
-                .geometry
-                .checked_add(1)
-                .ok_or(WgpuRenderError::Capacity("offscreen window geometry"))?;
             invalidated = self.window.as_ref().map(|w| w.id);
         }
         self.window = window;
         Ok(invalidated)
     }
-    fn surface(&self, runtime: u64) -> Option<WindowSurfaceStamp> {
-        let window = self.window.as_ref()?;
-        (self.active && !window.resolution.is_zero_sized())
-            .then(|| WindowSurfaceStamp::offscreen(window.id, runtime, self.geometry))
-    }
     pub(super) fn acquire(
-        &mut self,
+        &self,
         runtime: &RuntimeInstance,
         epoch: std::num::NonZeroU64,
     ) -> Result<nara_window::PresentationPermit, OffscreenRunnerError> {
-        let surface = self
-            .surface(runtime.generation().get())
+        let machine = runtime.world().resource::<Lifecycle>();
+        if machine.snapshot(None).gpu_epoch.is_none() {
+            machine.record(Event::DeviceAvailable { epoch })?;
+        }
+        let window = self
+            .window
+            .as_ref()
             .ok_or(OffscreenRunnerError::WindowSuspended)?;
-        self.owner
-            .acquire(
-                self.generation
-                    .ok_or(OffscreenRunnerError::WindowSuspended)?,
-                surface,
-                epoch,
-            )
+        let id = window.id;
+        // A component can change before First publishes its new revision.
+        if !self.active
+            || machine.snapshot(None).gpu_epoch != Some(epoch)
+            || machine
+                .viewport(id)
+                .is_none_or(|m| m.resolution != window.resolution)
+        {
+            return Err(OffscreenRunnerError::WindowSuspended);
+        }
+        machine
+            .acquire(id)
             .map_err(|_| OffscreenRunnerError::WindowSuspended)
     }
-    pub(super) fn discard(&mut self, permit: nara_window::PresentationPermit) {
-        self.owner.discard(permit);
+    pub(super) fn discard(
+        &self,
+        runtime: &RuntimeInstance,
+        permit: nara_window::PresentationPermit,
+    ) {
+        runtime.world().resource::<Lifecycle>().discard(permit);
     }
     fn confirm(
-        &mut self,
-        runtime: u64,
-        p: nara_window::PresentationPermit,
+        &self,
+        runtime: &RuntimeInstance,
+        permit: nara_window::PresentationPermit,
         epoch: std::num::NonZeroU64,
         stamp: WindowPresentationStamp,
     ) -> bool {
-        let Some(surface) = self.surface(runtime) else {
-            return false;
-        };
-        self.generation.is_some_and(|generation| {
-            self.owner
-                .consume(p, generation, surface, epoch, stamp)
-                .is_ok()
-        })
+        self.active
+            && stamp.gpu_epoch == epoch
+            && runtime
+                .world()
+                .resource::<Lifecycle>()
+                .record(Event::PresentationConfirmed { permit, stamp })
+                == Ok(TransitionOutcome::Applied)
     }
 
     pub(super) fn commit(
@@ -170,7 +355,7 @@ impl WindowBacking {
             return Ok(false);
         };
         let Some(presented) = output.report.presented_packet(packet.target()) else {
-            self.discard(permit);
+            self.discard(runtime, permit);
             return Ok(false);
         };
         let RenderFrameTarget::Image(_) = presented.target() else {
@@ -195,14 +380,14 @@ impl WindowBacking {
             let boundary = context.owner()?;
             context.check_device_health(&boundary)?;
             Ok::<_, WgpuRenderError>(self.confirm(
-                runtime.generation().get(),
+                runtime,
                 permit,
                 context.epoch().nonzero(),
                 stamp,
             ))
         })();
         if !matches!(confirmed, Ok(true)) {
-            self.discard(permit);
+            self.discard(runtime, permit);
             renderer
                 .passes_mut()
                 .discard_window_submission(window.id, render);
@@ -241,7 +426,6 @@ fn offscreen_submission_rejects_unobserved_a_b_a_and_resume() {
     let mut backing = WindowBacking::default();
     backing.observe(&runtime).unwrap();
     let epoch = std::num::NonZeroU64::MIN;
-    let generation = runtime.generation().get();
     let window = backing.window.clone().unwrap();
     let res = window.resolution;
     let stamp = |p: nara_window::PresentationPermit| WindowPresentationStamp {
@@ -284,7 +468,7 @@ fn offscreen_submission_rejects_unobserved_a_b_a_and_resume() {
             .unwrap();
         assert_eq!(backing.observe(&runtime).unwrap(), Some(window.id));
         assert_eq!(backing.window.as_ref().unwrap().resolution, res);
-        assert!(!backing.confirm(generation, p, epoch, stamp(p)));
+        assert!(!backing.confirm(&runtime, p, epoch, stamp(p)));
     }
     let p = backing.acquire(&runtime, epoch).unwrap();
     runtime.suspend_simulation().unwrap();
@@ -292,8 +476,8 @@ fn offscreen_submission_rejects_unobserved_a_b_a_and_resume() {
         .resume_simulation(std::time::Duration::from_secs(30))
         .unwrap();
     backing.observe(&runtime).unwrap();
-    assert!(!backing.confirm(generation, p, epoch, stamp(p)));
+    assert!(!backing.confirm(&runtime, p, epoch, stamp(p)));
     let fresh = backing.acquire(&runtime, epoch).unwrap();
-    assert!(backing.confirm(generation, fresh, epoch, stamp(fresh)));
-    assert!(!backing.confirm(generation, fresh, epoch, stamp(fresh)));
+    assert!(backing.confirm(&runtime, fresh, epoch, stamp(fresh)));
+    assert!(!backing.confirm(&runtime, fresh, epoch, stamp(fresh)));
 }

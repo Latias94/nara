@@ -1,4 +1,6 @@
 //! Portable lifecycle identities and bounded recovery history. Backend resources stay with owners.
+mod authority;
+pub use authority::*;
 mod presentation;
 mod recovery;
 pub use presentation::{PresentationOwner, PresentationRejection};
@@ -240,6 +242,13 @@ pub enum LifecycleEvent {
         metrics: WindowViewportMetrics,
     },
 
+    /// The backend invalidated the previous geometry even though the bounds did
+    /// not change (for example, an occlusion cycle or a provider replacement).
+    GeometryInvalidated {
+        window: WindowId,
+        generation: WindowGeneration,
+        revision: u64,
+    },
     FocusChanged {
         window: WindowId,
         focused: bool,
@@ -250,6 +259,10 @@ pub enum LifecycleEvent {
         occluded: bool,
     },
 
+    SurfaceCreationFailed {
+        window: WindowId,
+    },
+    DeviceRequestFailed,
     SurfaceBound {
         stamp: WindowSurfaceStamp,
     },
@@ -355,7 +368,7 @@ pub struct LifecycleTransition {
     pub retry_after_ms: Option<u32>,
 }
 
-#[cfg_attr(test, derive(Clone))]
+#[derive(Clone)]
 pub struct LifecycleTransitionRing {
     entries: [Option<LifecycleTransition>; LIFECYCLE_HISTORY_CAPACITY],
     next: usize,
@@ -447,9 +460,8 @@ impl PresentationPermit {
     }
 }
 
-#[cfg_attr(feature = "runtime", derive(nara_ecs::Resource))]
 #[cfg_attr(test, derive(Clone))]
-pub struct LifecycleStateMachine {
+struct Reducer {
     presentations: BTreeMap<WindowId, PresentationOwner>,
     application: ApplicationPhase,
     windows: BTreeMap<WindowId, WindowLifecycleState>,
@@ -464,10 +476,10 @@ pub struct LifecycleStateMachine {
     fixed_tick: u64,
     last_sequence: Option<u64>,
     now: u64,
-    transitions: LifecycleTransitionRing,
+    transitions: std::sync::Arc<LifecycleTransitionRing>,
 }
 
-impl Default for LifecycleStateMachine {
+impl Default for Reducer {
     fn default() -> Self {
         let idle = RecoveryState {
             scheduled: None,
@@ -490,30 +502,14 @@ impl Default for LifecycleStateMachine {
             fixed_tick: 0,
             last_sequence: None,
             now: 0,
-            transitions: LifecycleTransitionRing::default(),
+            transitions: Default::default(),
         }
     }
 }
 
-impl LifecycleStateMachine {
-    pub fn application(&self) -> ApplicationPhase {
-        self.application
-    }
-
+impl Reducer {
     pub fn window(&self, id: WindowId) -> Option<&WindowLifecycleState> {
         self.windows.get(&id)
-    }
-
-    pub fn gpu(&self) -> &RecoveryState {
-        &self.gpu
-    }
-
-    pub fn audio(&self) -> &RecoveryState {
-        &self.audio
-    }
-
-    pub fn history(&self) -> &LifecycleTransitionRing {
-        &self.transitions
     }
 
     pub fn snapshot(&self, id: Option<WindowId>) -> LifecycleGenerations {

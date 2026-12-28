@@ -588,6 +588,13 @@ impl WinitApp {
 
     // Suspension fences acquisition first, then gives owners one retirement pass.
     fn maintain_targets(&mut self, now: Instant) -> bool {
+        if let Some(machine) = self
+            .runtime
+            .world()
+            .get_resource::<crate::LifecycleStateMachine>()
+        {
+            machine.advance_clock(now);
+        }
         #[cfg(all(feature = "supervised-play", any(unix, windows)))]
         let before = self
             .owned_window_ids
@@ -598,7 +605,14 @@ impl WinitApp {
             .presentation
             .maintain(&mut self.runtime, &self.backend_windows, now)
         {
-            Ok(progress) => {
+            Ok(mut progress) => {
+                if let Some(machine) = self
+                    .runtime
+                    .world()
+                    .get_resource::<crate::LifecycleStateMachine>()
+                {
+                    progress.include_recovery(machine, machine.clock_origin().unwrap_or(now));
+                }
                 #[cfg(all(feature = "supervised-play", any(unix, windows)))]
                 {
                     let mut presented = false;

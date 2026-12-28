@@ -190,3 +190,56 @@ fn gpu_boundary_invokes_external_handoff_once_and_fences_close() {
     assert_eq!(calls, 1);
     assert_eq!(handles.current_presentation(ID), None);
 }
+
+#[test]
+fn native_receipt_and_reducer_share_the_same_acquisition() {
+    use nara_window::{
+        LifecycleEvent as Event, LifecycleStateMachine, WindowPlugin, sync_window_lifecycle,
+    };
+    let (handles, _source, lease, epoch) = setup();
+    let mut app = nara_app::App::new();
+    app.add_plugin(WindowPlugin::default()).unwrap();
+    let world = app.world_mut().unwrap();
+    world.insert_resource(handles.clone());
+    sync_window_lifecycle(world, ID).unwrap();
+    let machine = world.resource::<LifecycleStateMachine>();
+    let surface = lease.ready().unwrap().stamp;
+    machine
+        .record(Event::DeviceAvailable {
+            epoch: epoch.nonzero(),
+        })
+        .unwrap();
+    machine
+        .record(Event::SurfaceBound { stamp: surface })
+        .unwrap();
+    let permit = lease.acquire_permit(surface, epoch.nonzero()).unwrap();
+    let frame = stamp(permit);
+    let signal = Arc::new(AtomicBool::new(false));
+    let receipt = {
+        let _op = lease.lock_operations();
+        lease
+            .consume_permit(permit, epoch.nonzero(), frame)
+            .unwrap()
+    };
+    assert!(!handles.confirm_lifecycle(machine, permit, frame).unwrap());
+    assert!(lease.confirm_presented(receipt, &signal));
+    assert!(handles.confirm_lifecycle(machine, permit, frame).unwrap());
+    assert!(!handles.confirm_lifecycle(machine, permit, frame).unwrap());
+    assert_eq!(machine.window(ID).unwrap().last_presented, Some(frame));
+    for occluded in [true, false] {
+        nara_window::push_window_event(
+            world,
+            nara_window::WindowEvent::Occluded {
+                window_id: ID,
+                occluded,
+            },
+        );
+        let machine = world.resource::<LifecycleStateMachine>();
+        assert_eq!(machine.window(ID).unwrap().last_presented, None);
+        assert_eq!(machine.can_acquire(ID), !occluded);
+        assert_eq!(
+            machine.snapshot(Some(ID)).geometry_revision,
+            Some(handles.viewport_metrics(ID).unwrap().geometry_revision)
+        );
+    }
+}

@@ -700,13 +700,12 @@ impl Driver {
         }
         outcome
     }
-    fn recovery(&self, i: usize) -> &RecoveryState {
+    fn recovery(&self, i: usize) -> RecoveryState {
         match i {
             G => self.machine.gpu(),
             A => self.machine.audio(),
             _ => {
-                &self
-                    .machine
+                self.machine
                     .window(if i == S { W } else { OTHER })
                     .unwrap()
                     .recovery
@@ -821,7 +820,7 @@ impl Driver {
     fn step(&mut self, a: Action) -> Effects {
         self.decisions.clear();
         self.fx = Effects::default();
-        let w = *self.machine.window(W).unwrap();
+        let w = self.machine.window(W).unwrap();
         let op = a.op;
         let active = self.machine.application() == ApplicationPhase::Active;
         if w.closing {

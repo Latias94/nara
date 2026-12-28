@@ -146,6 +146,9 @@ impl WinitApp {
             }
         }
         for (id, reason, changed) in invalidated {
+            super::with_runtime_driver_scope(&mut self.runtime, |scope| {
+                scope.with_world_mut(|w| crate::sync_window_lifecycle(w, id))
+            })?;
             self.revoke_input(
                 id,
                 InputRevocation::new(reason, self.backend_windows.is_surface_target_active(id)),

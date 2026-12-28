@@ -7,79 +7,86 @@ use serde_json::{Value, json};
 use std::{collections::BTreeSet, num::NonZeroU64};
 
 #[derive(Resource)]
+#[component(on_insert = attach)]
 pub struct LifecycleTestHost {
-    pub(super) machine: LifecycleStateMachine,
+    input: LifecycleInputPort,
     windows: BTreeSet<u64>,
-    sequence: u64,
     pub(super) elapsed_ms: u64,
     pub pressure: MemoryPressureLevel,
 }
-struct LogicalEffects<'a>(&'a mut MemoryPressureLevel);
-impl LifecycleEffectSink for LogicalEffects<'_> {
-    fn emit(&mut self, e: LifecycleEffect) -> Result<(), LifecycleError> {
-        if let LifecycleEffect::TrimCaches(level) = e {
-            *self.0 = level;
+
+// Resource hooks also run for hosts inserted after runtime startup. Defer structural
+// changes until Bevy has registered the resource entity.
+fn attach(
+    mut world: nara_ecs::bevy_ecs::world::DeferredWorld<'_>,
+    _: nara_ecs::lifecycle::HookContext,
+) {
+    world.commands().queue(|w: &mut World| {
+        let Some(host) = w.get_resource::<LifecycleTestHost>() else {
+            return;
+        };
+        let ids = host.windows.clone();
+        let headless = !w.contains_resource::<LifecycleStateMachine>();
+        let machine = w.get_resource_or_init::<LifecycleStateMachine>();
+        if headless {
+            let _ = machine.record(Event::ApplicationResumed);
+            for event in [
+                Event::DeviceAvailable {
+                    epoch: NonZeroU64::MIN,
+                },
+                Event::AudioAvailable {
+                    epoch: NonZeroU64::MIN,
+                },
+            ] {
+                let _ = machine.record(event);
+            }
+            for id in ids {
+                let window = WindowId::new(id);
+                for event in [
+                    Event::WindowCreated {
+                        window,
+                        generation: generation(),
+                    },
+                    Event::FocusChanged {
+                        window,
+                        focused: true,
+                    },
+                    Event::SurfaceBound {
+                        stamp: WindowSurfaceStamp::offscreen(window, 1, 0),
+                    },
+                ] {
+                    let _ = machine.record(event);
+                }
+            }
         }
-        Ok(())
-    }
+        let port = machine.input_port();
+        w.resource_mut::<LifecycleTestHost>().input = port;
+    });
 }
 impl Default for LifecycleTestHost {
     fn default() -> Self {
-        let mut host = Self {
-            machine: Default::default(),
-            windows: Default::default(),
-            sequence: 0,
+        Self {
+            input: Default::default(),
+            windows: BTreeSet::from([1]),
             elapsed_ms: 0,
             pressure: Default::default(),
-        };
-        host.emit(Event::ApplicationResumed);
-        host.emit(Event::DeviceAvailable {
-            epoch: NonZeroU64::MIN,
-        });
-        host.emit(Event::AudioAvailable {
-            epoch: NonZeroU64::MIN,
-        });
-        host.add_window(1);
-        host
+        }
     }
 }
 impl LifecycleTestHost {
-    pub fn lifecycle(&self) -> &LifecycleStateMachine {
-        &self.machine
+    pub(crate) fn lifecycle(&self) -> &LifecycleInputPort {
+        &self.input
     }
+    /// Configure logical windows before inserting this host into a headless world.
     pub fn add_window(&mut self, id: u64) -> bool {
-        if id == 0 || self.windows.len() >= 16 || !self.windows.insert(id) {
-            return false;
-        }
-        let window = WindowId::new(id);
-        self.emit(Event::WindowCreated {
-            window,
-            generation: generation(),
-        });
-        self.emit(Event::FocusChanged {
-            window,
-            focused: true,
-        });
-        self.emit(Event::SurfaceBound {
-            stamp: WindowSurfaceStamp::offscreen(window, 1, 0),
-        });
-        true
+        id != 0 && self.windows.len() < 16 && self.windows.insert(id)
     }
     pub(super) fn has_window(&self, id: u64) -> bool {
         self.windows.contains(&id)
     }
     pub(super) fn emit(&mut self, event: Event) -> TransitionOutcome {
-        self.sequence += 1;
-        self.machine
-            .apply(
-                LifecycleEnvelope {
-                    sequence: self.sequence,
-                    observed_ms: self.elapsed_ms,
-                    window_generation: Some(generation()),
-                    event,
-                },
-                &mut LogicalEffects(&mut self.pressure),
-            )
+        self.input
+            .send(event)
             .unwrap_or(TransitionOutcome::Rejected)
     }
 }
@@ -112,8 +119,10 @@ impl Fault {
         if classify_dev_action(&a.action_id) == DevelopmentActionClass::Gameplay {
             return Ok(None);
         }
-        let h = w
-            .get_resource::<LifecycleTestHost>()
+        w.get_resource::<LifecycleTestHost>()
+            .ok_or("fault_injection_unavailable")?;
+        let machine = w
+            .get_resource::<LifecycleStateMachine>()
             .ok_or("fault_injection_unavailable")?;
         let args = Value::Object(a.args.clone());
         let mut elapsed = 0;
@@ -121,7 +130,7 @@ impl Fault {
             "test.surface_lost" => {
                 let Surface { window } = serde_json::from_value(args).map_err(|_| INVALID)?;
                 let window = WindowId::new(window);
-                let s = h.machine.window(window).ok_or(INVALID)?;
+                let s = machine.window(window).ok_or(INVALID)?;
                 Event::SurfaceLost {
                     stamp: WindowSurfaceStamp::offscreen(
                         window,
@@ -151,14 +160,14 @@ impl Fault {
             }
             _ if !a.args.is_empty() => return Err(INVALID),
             "test.device_lost" => Event::DeviceLost {
-                epoch: NonZeroU64::MIN,
+                epoch: machine.snapshot(None).gpu_epoch.ok_or(INVALID)?,
             },
             "test.application_suspend" => Event::ApplicationSuspended,
             "test.audio_interrupted" => Event::AudioInterrupted {
-                epoch: NonZeroU64::MIN,
+                epoch: machine.snapshot(None).audio_epoch.ok_or(INVALID)?,
             },
             "test.audio_resume" => Event::AudioResumed {
-                epoch: NonZeroU64::MIN,
+                epoch: machine.snapshot(None).audio_epoch.ok_or(INVALID)?,
             },
             _ => return Err(INVALID),
         };
@@ -209,10 +218,19 @@ impl Fault {
                 error: Some("fault_injection_unavailable".into()),
             };
         };
-        h.machine.set_frame_position(frame, tick);
         h.elapsed_ms = h.elapsed_ms.saturating_add(self.elapsed);
-        let outcome = h.emit(self.event);
-        let seq = h.sequence;
+        let elapsed = h.elapsed_ms;
+        let mut machine = w.resource_mut::<LifecycleStateMachine>();
+        machine.set_frame_position(frame, tick);
+        let outcome = machine
+            .record_at(self.event, elapsed)
+            .unwrap_or(TransitionOutcome::Rejected);
+        let seq = machine.sequence();
+        if outcome == TransitionOutcome::Applied
+            && let Event::MemoryPressure { level } = self.event
+        {
+            w.resource_mut::<LifecycleTestHost>().pressure = level;
+        }
         if let Event::SurfaceLost { stamp } = self.event {
             w.write_message(nara_input::InputEdge::new(
                 nara_input::InputWindowId::new(stamp.window.get()),

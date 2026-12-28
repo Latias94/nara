@@ -8,10 +8,10 @@ use nara_ecs::{
 };
 
 use crate::{
-    CursorGrabMode, FileDropEvent, Monitors, PresentMode, PrimaryWindow, PrimaryWindowId,
-    SoftKeyboardInset, SoftKeyboardInsetEvent, Window, WindowCloseRequests, WindowEvent,
-    WindowEvents, WindowId, WindowLevel, WindowMode, WindowResolution, WindowSafeAreaInsets,
-    backend,
+    CursorGrabMode, FileDropEvent, LifecycleEvent as Fact, LifecycleStateMachine, Monitors,
+    PresentMode, PrimaryWindow, PrimaryWindowId, SoftKeyboardInset, SoftKeyboardInsetEvent, Window,
+    WindowCloseRequests, WindowEvent, WindowEvents, WindowGeneration, WindowId, WindowLevel,
+    WindowMode, WindowResolution, WindowSafeAreaInsets, backend,
 };
 
 #[doc(hidden)]
@@ -152,6 +152,7 @@ pub fn set_window_viewport(
         let old = registry.get(id).map(|m| m.geometry_revision);
         Some(registry.publish(id, metrics).map_err(error)?) != old
     };
+    sync_window_lifecycle(world, id)?;
     if changed {
         let mut window = world.get_mut::<Window>(entity).unwrap();
         if window.resolution != metrics.resolution {
@@ -322,27 +323,171 @@ fn apply_window_event_to_window(window: &mut Window, event: &WindowEvent) {
 }
 
 fn update_surface_lifecycle(
-    world: &World,
+    world: &mut World,
     event: &WindowEvent,
 ) -> Result<(), backend::WindowTargetError> {
-    let Some(handles) = world.get_resource::<backend::BackendWindowHandles>() else {
-        return Ok(());
-    };
     let id = event.window_id();
-    let Some(current) = handles.surface_lifecycle(id) else {
+    if matches!(
+        event,
+        WindowEvent::CloseRequested { .. } | WindowEvent::RedrawRequested { .. }
+    ) {
         return Ok(());
-    };
-    match *event {
-        WindowEvent::Resized { resolution, .. } => {
-            handles.update_geometry(id, resolution)?;
+    }
+    if let Some(handles) = world.get_resource::<backend::BackendWindowHandles>()
+        && let Some(current) = handles.surface_lifecycle(id)
+    {
+        match *event {
+            WindowEvent::Resized { resolution, .. } => {
+                handles.update_geometry(id, resolution)?;
+            }
+            WindowEvent::ScaleFactorChanged { scale_factor, .. } => {
+                handles.update_geometry(id, current.resolution.with_scale_factor(scale_factor))?;
+            }
+            WindowEvent::Occluded { occluded, .. } => handles.set_occluded(id, occluded),
+            _ => {}
         }
-        WindowEvent::ScaleFactorChanged { scale_factor, .. } => {
-            handles.update_geometry(id, current.resolution.with_scale_factor(scale_factor))?;
-        }
-        WindowEvent::Occluded { occluded, .. } => handles.set_occluded(id, occluded),
-        _ => {}
+    }
+    if matches!(event, WindowEvent::Created { .. })
+        && let Some(m) = world.get_resource::<LifecycleStateMachine>()
+        && !world
+            .get_resource::<backend::BackendWindowHandles>()
+            .is_some_and(|h| h.is_registered(id))
+        && m.window(id).is_some_and(|w| w.closing)
+    {
+        m.record(Fact::WindowCreated {
+            window: id,
+            generation: WindowGeneration::allocate()?,
+        })?;
+    }
+    sync_window_lifecycle(world, id)?;
+    if let Some(machine) = world.get_resource::<LifecycleStateMachine>()
+        && let Some(state) = machine.window(id)
+        && !state.closing
+    {
+        let fact = match *event {
+            WindowEvent::Focused { focused, .. } => Fact::FocusChanged {
+                window: id,
+                focused,
+            },
+            WindowEvent::Occluded { occluded, .. } => Fact::OcclusionChanged {
+                window: id,
+                occluded,
+            },
+            WindowEvent::Closed { .. } => Fact::WindowCloseCommitted {
+                window: id,
+                generation: state.generation,
+            },
+            _ => return Ok(()),
+        };
+        machine.record(fact)?;
     }
     Ok(())
+}
+
+/// Publish the backend sample immediately, including while simulation is paused.
+pub fn sync_window_lifecycle(
+    world: &mut World,
+    id: WindowId,
+) -> Result<(), backend::WindowTargetError> {
+    if !world.contains_resource::<LifecycleStateMachine>() {
+        return Ok(());
+    }
+    let handles = world.get_resource::<backend::BackendWindowHandles>();
+    let native = handles.and_then(|h| h.window_generation(id));
+    let metrics = handles.and_then(|h| h.viewport_metrics(id));
+    if let Some(sample) = metrics {
+        world
+            .get_resource_or_init::<crate::WindowViewportRegistry>()
+            .install_native(id, sample);
+    }
+    let sample = metrics.or_else(|| {
+        world
+            .get_resource::<crate::WindowViewportRegistry>()?
+            .get(id)
+            .copied()
+    });
+    let status = world
+        .get_resource::<nara_app::RuntimeFrameStatus>()
+        .copied();
+    let mut machine = world.resource_mut::<LifecycleStateMachine>();
+    if let Some(status) = status {
+        machine.set_frame_position(status.frame, status.fixed_tick);
+    }
+    machine.sync_window(id, native, sample)?;
+    Ok(())
+}
+
+impl LifecycleStateMachine {
+    fn sync_window(
+        &mut self,
+        window: WindowId,
+        native: Option<WindowGeneration>,
+        sample: Option<crate::WindowViewportMetrics>,
+    ) -> Result<(), crate::LifecycleError> {
+        if matches!(
+            self.application(),
+            crate::ApplicationPhase::Closing | crate::ApplicationPhase::Closed
+        ) {
+            return Ok(());
+        }
+        if self.application() == crate::ApplicationPhase::Starting {
+            self.record(Fact::ApplicationResumed)?;
+        }
+        let mut current = self.window(window);
+        if let (Some(old), Some(new)) = (current, native)
+            && old.generation != new
+        {
+            if old.generation.get() >= new.get() {
+                return Ok(());
+            }
+            if !old.closing {
+                self.record(Fact::WindowCloseCommitted {
+                    window,
+                    generation: old.generation,
+                })?;
+            }
+            current = None;
+        }
+        let generation = if let Some(state) = current {
+            if state.closing {
+                return Ok(());
+            }
+            state.generation
+        } else {
+            let generation = match native {
+                Some(g) => g,
+                None => WindowGeneration::allocate()?,
+            };
+            self.record(Fact::WindowCreated { window, generation })?;
+            generation
+        };
+        if let Some(metrics) = sample {
+            let previous = self.viewport(window);
+            if previous == Some(metrics) {
+                return Ok(());
+            }
+            let revision = metrics.geometry_revision;
+            if previous.is_some_and(|old| {
+                crate::WindowViewportMetrics {
+                    geometry_revision: revision,
+                    ..old
+                } == metrics
+            }) {
+                self.record(Fact::GeometryInvalidated {
+                    window,
+                    generation,
+                    revision,
+                })?;
+            } else {
+                self.record(Fact::ViewportChanged {
+                    window,
+                    generation,
+                    metrics,
+                })?;
+            }
+        }
+        Ok(())
+    }
 }
 
 fn valid_event_geometry(event: &WindowEvent) -> bool {
@@ -510,6 +655,7 @@ impl Plugin for WindowPlugin {
     }
 
     fn build(&self, app: &mut App) -> Result<(), PluginError> {
+        app.init_resource::<LifecycleStateMachine>()?;
         crate::platform_services::install(app)?;
         app.init_resource::<crate::WindowAccessibilityState>()?
             .add_systems(
@@ -621,8 +767,29 @@ fn sync_viewports(
     handles: nara_ecs::Res<backend::BackendWindowHandles>,
     windows: Query<&Window>,
     mut viewports: ResMut<crate::WindowViewportRegistry>,
-) {
+    mut machine: ResMut<LifecycleStateMachine>,
+    status: nara_ecs::Res<nara_app::RuntimeFrameStatus>,
+) -> nara_ecs::SystemResult {
     viewports.sync(&windows, &handles);
+    machine.set_frame_position(status.frame, status.fixed_tick);
+    for window in &windows {
+        let id = window.id;
+        machine.sync_window(
+            id,
+            handles.window_generation(id),
+            viewports.get(id).copied(),
+        )?;
+        if machine
+            .window(id)
+            .is_some_and(|w| !w.closing && w.focused != window.focused)
+        {
+            machine.record(Fact::FocusChanged {
+                window: id,
+                focused: window.focused,
+            })?;
+        }
+    }
+    Ok(())
 }
 
 fn request_exit_for_uncancelled_close(

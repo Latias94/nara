@@ -576,12 +576,17 @@ fn a_lost_device_retires_its_epoch_without_closing_the_runtime() {
     let handles = BackendWindowHandles::default();
     let now = Instant::now();
 
+    let mut progress = driver.maintain(&mut runtime, &handles, now).unwrap();
+    let timeout = Instant::now() + Duration::from_secs(5);
+    while runtime.world().resource::<Lifecycle>().gpu().phase == Phase::WaitingForRetirement {
+        assert_eq!(progress.next_wake, None);
+        assert!(Instant::now() < timeout);
+        progress = driver.maintain(&mut runtime, &handles, now).unwrap();
+    }
+    assert_eq!(progress.next_wake, Some(now + Duration::from_millis(100)));
     assert_eq!(
-        driver
-            .maintain(&mut runtime, &handles, now)
-            .unwrap()
-            .next_wake,
-        Some(now + Duration::from_millis(100))
+        runtime.world().resource::<Lifecycle>().gpu().phase,
+        Phase::Backoff
     );
     assert_eq!(runtime.state(), RuntimeState::Running);
     assert!(driver.renderer.is_none());
@@ -727,13 +732,10 @@ fn render_stats_enables_desktop_pass_timing() {
     }
     let mut driver = DesktopPresentationDriver::default();
     let mut world = World::new();
+    world.init_resource::<Lifecycle>();
     let instance =
         wgpu::Instance::new(wgpu::InstanceDescriptor::new_without_display_handle_from_env());
-    assert!(
-        driver
-            .ensure_renderer(&mut world, instance, None, Instant::now())
-            .unwrap()
-    );
+    assert!(driver.ensure_renderer(&mut world, instance, None).unwrap());
     assert!(world.resource::<GpuProfilerConfig>().pass_profiling);
     let renderer = driver.renderer.as_mut().unwrap();
     let extent = Extent2d::new(8, 8).unwrap();
@@ -1321,49 +1323,98 @@ fn only_confirmed_presentations_reset_bounded_recovery_deadlines() {
         (RecoveryDomain::Surface, &[16, 32, 64, 128, 256, 512][..]),
         (RecoveryDomain::Gpu, &[100, 250, 500, 1000][..]),
     ] {
-        let mut now = Instant::now();
-        let mut driver = DesktopPresentationDriver::default();
-        let id = WindowId::PRIMARY;
-        driver.surfaces.insert(id, SurfaceSlot::default());
-        for (i, &ms) in delays.iter().enumerate() {
-            let budget = if domain == RecoveryDomain::Gpu {
-                &mut driver.device_retry
+        let machine = Lifecycle::default();
+        let origin = Instant::now();
+        machine.advance_clock(origin);
+        let window = WindowId::PRIMARY;
+        let generation = nara_window::WindowGeneration::allocate().unwrap();
+        let epoch = std::num::NonZeroU64::MIN;
+        for event in [
+            Event::ApplicationResumed,
+            Event::WindowCreated { window, generation },
+            Event::ViewportChanged {
+                window,
+                generation,
+                metrics: nara_window::WindowViewportMetrics::from_resolution(
+                    WindowResolution::default(),
+                    1,
+                )
+                .unwrap(),
+            },
+            Event::DeviceAvailable { epoch },
+            Event::SurfaceBound {
+                stamp: WindowSurfaceStamp::offscreen(window, 1, 1),
+            },
+        ] {
+            machine.record(event).unwrap();
+        }
+        let state = |m: &Lifecycle| {
+            if domain == RecoveryDomain::Gpu {
+                m.gpu()
             } else {
-                &mut driver.surfaces.get_mut(&id).unwrap().recovery
-            };
-            budget.fail(domain, now);
-            budget.fail(domain, now);
-            let deadline = now + Duration::from_millis(ms);
-            assert!(!budget.ready(deadline - Duration::from_millis(1)));
-            assert_eq!(budget.attempts, i);
-            assert_eq!(driver.next_retry(), Some(deadline));
-            if domain == RecoveryDomain::Surface {
-                driver.surfaces.get_mut(&id).unwrap().blocked = true;
-                assert_eq!(driver.next_retry(), None);
-                driver.surfaces.get_mut(&id).unwrap().blocked = false;
+                m.window(window).unwrap().recovery
             }
-            let budget = if domain == RecoveryDomain::Gpu {
-                &mut driver.device_retry
-            } else {
-                &mut driver.surfaces.get_mut(&id).unwrap().recovery
-            };
-            now = deadline;
-            assert!(budget.ready(now));
-            budget.dispatch();
-            assert_eq!(budget.attempts, i + 1);
-        }
-        let budget = if domain == RecoveryDomain::Gpu {
-            &mut driver.device_retry
-        } else {
-            &mut driver.surfaces.get_mut(&id).unwrap().recovery
         };
-        for _ in 0..10000 {
-            budget.fail(domain, now);
-            assert!(!budget.ready(now));
-            assert_eq!(budget.deadline, None);
+        let lose = |m: &Lifecycle| {
+            if domain == RecoveryDomain::Gpu {
+                m.record(Event::DeviceLost {
+                    epoch: m.snapshot(None).gpu_epoch.unwrap(),
+                })
+                .unwrap();
+            } else {
+                surface_lost(m, window).unwrap();
+            }
+            m.record(Event::RetirementFinished).unwrap();
+        };
+        let mut now = origin;
+        lose(&machine);
+        for (i, &ms) in delays.iter().enumerate() {
+            let deadline = now + Duration::from_millis(ms);
+            machine.advance_clock(deadline - Duration::from_millis(1));
+            assert!(
+                machine
+                    .dispatch_due(state(&machine).scheduled)
+                    .unwrap()
+                    .is_none()
+            );
+            assert_eq!(state(&machine).attempts as usize, i);
+            let mut progress = WinitPresentationProgress::default();
+            progress.include_recovery(&machine, origin);
+            assert_eq!(progress.next_wake, Some(deadline));
+            machine
+                .record(Event::OcclusionChanged {
+                    window,
+                    occluded: true,
+                })
+                .unwrap();
+            assert_eq!(machine.next_wake(), None);
+            machine
+                .record(Event::OcclusionChanged {
+                    window,
+                    occluded: false,
+                })
+                .unwrap();
+            now = deadline;
+            machine.advance_clock(now);
+            assert!(
+                machine
+                    .dispatch_due(state(&machine).scheduled)
+                    .unwrap()
+                    .is_some()
+            );
+            let ticket = state(&machine).in_flight.unwrap();
+            assert_eq!(state(&machine).attempts as usize, i + 1);
+            machine
+                .record(Event::RecoveryFinished {
+                    ticket,
+                    result: RecoveryResult::Failed,
+                })
+                .unwrap();
         }
-        budget.confirmed();
-        assert_eq!(budget.attempts, 0);
-        assert!(budget.ready(now));
+        for _ in 0..10000 {
+            lose(&machine);
+            assert_eq!(state(&machine).phase, Phase::Exhausted);
+            assert_eq!(machine.next_wake(), None);
+        }
     }
 }

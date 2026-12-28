@@ -126,6 +126,38 @@ mod delivery {
                 .push_platform_now(kind)
                 .map_err(|_| WindowDriverEventError::CapacityExceeded)?;
         }
+        if let Some(kind) = fact
+            && let Some(machine) = world.get_resource::<crate::LifecycleStateMachine>()
+        {
+            use crate::LifecycleEvent as Event;
+            let event = match kind {
+                Kind::ApplicationResumed => Some(Event::ApplicationResumed),
+                Kind::ApplicationSuspended => Some(Event::ApplicationSuspended),
+                Kind::EnteringBackground => Some(Event::EnteringBackground),
+                Kind::EnteringForeground => Some(Event::EnteringForeground),
+                Kind::MemoryPressure(level) => Some(Event::MemoryPressure {
+                    level: match level {
+                        0 => MemoryPressureLevel::Normal,
+                        1 => MemoryPressureLevel::Warning,
+                        _ => MemoryPressureLevel::Critical,
+                    },
+                }),
+                Kind::AudioInterrupted => machine
+                    .snapshot(None)
+                    .audio_epoch
+                    .map(|epoch| Event::AudioInterrupted { epoch }),
+                Kind::AudioResumed => machine
+                    .snapshot(None)
+                    .audio_epoch
+                    .map(|epoch| Event::AudioResumed { epoch }),
+                _ => None,
+            };
+            if let Some(event) = event {
+                machine
+                    .record(event)
+                    .map_err(crate::backend::WindowTargetError::from)?;
+            }
+        }
         queue(&mut world.resource_mut::<Pending>()).push(event);
         Ok(())
     }

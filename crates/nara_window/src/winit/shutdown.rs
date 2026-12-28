@@ -155,6 +155,21 @@ impl WinitApp {
                 {
                     self.record_primary_failure(error);
                 }
+                if let Some(machine) = self
+                    .runtime
+                    .world()
+                    .get_resource::<crate::LifecycleStateMachine>()
+                {
+                    for &window in &self.owned_window_ids {
+                        if let Some(state) = machine.window(window).filter(|w| !w.closing) {
+                            let _ = machine.record(crate::LifecycleEvent::WindowCloseCommitted {
+                                window,
+                                generation: state.generation,
+                            });
+                        }
+                    }
+                    let _ = machine.record(crate::LifecycleEvent::Close);
+                }
                 self.shutdown = WinitShutdownState::Retiring;
                 if let Err(error) = self.retire_window_controls() {
                     self.record_primary_failure(error);
@@ -280,6 +295,13 @@ impl WinitApp {
             {
                 if let Err(error) = self.runtime_close_result() {
                     self.record_runtime_close_failure(error);
+                }
+                if let Some(machine) = self
+                    .runtime
+                    .world()
+                    .get_resource::<crate::LifecycleStateMachine>()
+                {
+                    let _ = machine.record(crate::LifecycleEvent::RetirementFinished);
                 }
                 self.shutdown = WinitShutdownState::Complete;
                 return EventLoopDirective::Exit;

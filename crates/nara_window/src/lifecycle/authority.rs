@@ -1,0 +1,306 @@
+use super::*;
+#[cfg(feature = "winit")]
+use bevy_platform::time::Instant;
+use std::sync::{Arc, Mutex, MutexGuard, Weak};
+#[cfg(all(
+    feature = "runtime",
+    not(feature = "winit"),
+    not(target_family = "wasm")
+))]
+use std::time::Instant;
+
+/// One owner per world. A weak input port lets adapters which cannot borrow the
+/// world during dispatch submit to this same reducer without extending its life.
+#[derive(Default)]
+#[cfg_attr(feature = "runtime", derive(nara_ecs::Resource))]
+pub struct LifecycleStateMachine {
+    state: Arc<Mutex<Reducer>>,
+    #[cfg(any(
+        feature = "winit",
+        all(feature = "runtime", not(target_family = "wasm"))
+    ))]
+    origin: std::sync::OnceLock<Instant>,
+}
+
+#[cfg(test)]
+impl Clone for LifecycleStateMachine {
+    fn clone(&self) -> Self {
+        Self {
+            state: Arc::new(Mutex::new(self.read().clone())),
+            #[cfg(any(
+                feature = "winit",
+                all(feature = "runtime", not(target_family = "wasm"))
+            ))]
+            origin: self.origin.clone(),
+        }
+    }
+}
+
+#[derive(Default)]
+pub struct LifecycleInputPort(Weak<Mutex<Reducer>>);
+
+impl LifecycleInputPort {
+    pub fn application(&self) -> ApplicationPhase {
+        self.0
+            .upgrade()
+            .map_or(ApplicationPhase::Closed, |r| r.lock().unwrap().application)
+    }
+    pub fn send(&self, event: LifecycleEvent) -> Result<TransitionOutcome, LifecycleError> {
+        let Some(r) = self.0.upgrade() else {
+            return Ok(TransitionOutcome::Rejected);
+        };
+        let mut state = r.lock().unwrap();
+        let event = match event {
+            LifecycleEvent::FocusChanged { .. } => event,
+            LifecycleEvent::ViewportChanged {
+                window, metrics, ..
+            } => {
+                let Some(w) = state.window(window) else {
+                    return Ok(TransitionOutcome::Rejected);
+                };
+                LifecycleEvent::ViewportChanged {
+                    window,
+                    generation: w.generation,
+                    metrics,
+                }
+            }
+            _ => return Ok(TransitionOutcome::Rejected),
+        };
+        state.record(event, 0)
+    }
+}
+
+// Production owners pull work from the committed ticket, deadline and window
+// state. No commands are executed while the reducer is borrowed.
+struct Pull;
+impl LifecycleEffectSink for Pull {
+    fn emit(&mut self, _: LifecycleEffect) -> Result<(), LifecycleError> {
+        Ok(())
+    }
+}
+impl Reducer {
+    fn record(
+        &mut self,
+        event: LifecycleEvent,
+        observed_ms: u64,
+    ) -> Result<TransitionOutcome, LifecycleError> {
+        let sequence = self
+            .last_sequence
+            .unwrap_or_default()
+            .checked_add(1)
+            .ok_or(LifecycleError::SerialExhausted)?;
+        let window_generation = match event {
+            LifecycleEvent::WindowCreated { generation, .. } => Some(generation),
+            LifecycleEvent::PresentationConfirmed { permit, .. } => {
+                Some(permit.window_generation())
+            }
+            _ => self
+                .context(event)
+                .1
+                .and_then(|id| self.window(id))
+                .map(|w| w.generation),
+        };
+        self.apply(
+            LifecycleEnvelope {
+                sequence,
+                observed_ms,
+                window_generation,
+                event,
+            },
+            &mut Pull,
+        )
+    }
+}
+impl LifecycleStateMachine {
+    fn read(&self) -> MutexGuard<'_, Reducer> {
+        self.state.lock().unwrap()
+    }
+    pub fn input_port(&self) -> LifecycleInputPort {
+        LifecycleInputPort(Arc::downgrade(&self.state))
+    }
+    pub fn application(&self) -> ApplicationPhase {
+        self.read().application
+    }
+    pub fn viewport(&self, id: WindowId) -> Option<WindowViewportMetrics> {
+        self.read().metrics.get(&id).copied()
+    }
+    pub fn window(&self, id: WindowId) -> Option<WindowLifecycleState> {
+        self.read().window(id).copied()
+    }
+    pub fn gpu(&self) -> RecoveryState {
+        self.read().gpu
+    }
+    pub fn audio(&self) -> RecoveryState {
+        self.read().audio
+    }
+    pub fn history(&self) -> Arc<LifecycleTransitionRing> {
+        self.read().transitions.clone()
+    }
+    pub fn snapshot(&self, id: Option<WindowId>) -> LifecycleGenerations {
+        self.read().snapshot(id)
+    }
+    pub fn next_retry(&self) -> Option<(u64, RecoveryTicket)> {
+        self.read().next_retry()
+    }
+    pub fn next_wake(&self) -> Option<u64> {
+        self.read().next_wake()
+    }
+    pub fn can_acquire(&self, id: WindowId) -> bool {
+        self.read().can_acquire(id)
+    }
+    pub fn acquire(&self, id: WindowId) -> Result<PresentationPermit, PresentationRejection> {
+        self.read().acquire(id)
+    }
+    pub fn discard(&self, p: PresentationPermit) -> bool {
+        self.read().discard(p)
+    }
+    pub fn present(
+        &mut self,
+        p: PresentationPermit,
+        stamp: WindowPresentationStamp,
+    ) -> Result<(), PresentationRejection> {
+        self.read().present(p, stamp)
+    }
+    pub fn set_frame_position(&mut self, frame: u64, tick: u64) {
+        self.read().set_frame_position(frame, tick)
+    }
+    pub fn apply(
+        &mut self,
+        envelope: LifecycleEnvelope,
+        sink: &mut impl LifecycleEffectSink,
+    ) -> Result<TransitionOutcome, LifecycleError> {
+        self.read().apply(envelope, sink)
+    }
+    pub fn sequence(&self) -> u64 {
+        self.read().last_sequence.unwrap_or_default()
+    }
+    pub fn record_at(
+        &self,
+        event: LifecycleEvent,
+        ms: u64,
+    ) -> Result<TransitionOutcome, LifecycleError> {
+        self.read().record(event, ms)
+    }
+    pub fn record(&self, event: LifecycleEvent) -> Result<TransitionOutcome, LifecycleError> {
+        self.record_at(event, 0)
+    }
+    #[cfg(any(
+        feature = "winit",
+        all(feature = "runtime", not(target_family = "wasm"))
+    ))]
+    pub fn clock_origin(&self) -> Option<Instant> {
+        self.origin.get().copied()
+    }
+    #[cfg(any(
+        feature = "winit",
+        all(feature = "runtime", not(target_family = "wasm"))
+    ))]
+    pub fn advance_clock(&self, now: Instant) {
+        let origin = *self.origin.get_or_init(|| now);
+        let ms = now.saturating_duration_since(origin).as_millis() as u64;
+        let mut state = self.read();
+        state.now = state.now.max(ms);
+    }
+    /// Admit only the permit consumed under the physical presentation lock.
+    #[cfg(feature = "runtime")]
+    pub(crate) fn confirm_native(
+        &self,
+        permit: PresentationPermit,
+        stamp: WindowPresentationStamp,
+    ) -> Result<bool, LifecycleError> {
+        let mut state = self.read();
+        let id = stamp.surface.window;
+        if !state.can_acquire(id)
+            || state
+                .window(id)
+                .is_none_or(|w| w.generation != permit.window_generation())
+        {
+            return Ok(false);
+        }
+        let owner = state.presentations.entry(id).or_default();
+        if !owner.admit_native(permit) {
+            return Ok(false);
+        }
+        let result = state.record(LifecycleEvent::PresentationConfirmed { permit, stamp }, 0);
+        state.discard(permit);
+        result.map(|outcome| outcome == TransitionOutcome::Applied)
+    }
+    /// A graphics worker drains only its own leases. A concurrent audio
+    /// retirement must still wait for the audio backend's receipt.
+    pub fn graphics_retired(
+        &self,
+        windows: impl IntoIterator<Item = WindowId>,
+    ) -> Result<(), LifecycleError> {
+        let mut state = self.read();
+        for owner in std::iter::once(recovery::Owner::Gpu)
+            .chain(windows.into_iter().map(recovery::Owner::Surface))
+        {
+            if let recovery::Owner::Surface(id) = owner
+                && state.window(id).is_none()
+            {
+                continue;
+            }
+            let recovery = state.recovery(owner);
+            if recovery.phase == RecoveryPhase::WaitingForRetirement
+                && let Some(ticket) = recovery.scheduled
+            {
+                state.record(
+                    LifecycleEvent::RecoveryFinished {
+                        ticket,
+                        result: RecoveryResult::Retired,
+                    },
+                    0,
+                )?;
+            }
+        }
+        Ok(())
+    }
+    /// Dispatch a due request once. A surface ticket may be rebound to a new
+    /// device epoch by RetryDue, so return the committed in-flight identity.
+    pub fn dispatch_due(
+        &self,
+        scheduled: Option<RecoveryTicket>,
+    ) -> Result<Option<RecoveryTicket>, LifecycleError> {
+        let Some(ticket) = scheduled else {
+            return Ok(None);
+        };
+        let mut state = self.read();
+        let Some(owner) = state.owner(ticket) else {
+            return Ok(None);
+        };
+        let recovery = state.recovery(owner);
+        if recovery.scheduled != Some(ticket)
+            || !state.eligible(owner)
+            || recovery.next_retry_ms.is_none_or(|due| due > state.now)
+        {
+            return Ok(None);
+        }
+        state.record(LifecycleEvent::RetryDue { ticket }, 0)?;
+        Ok(state.recovery(owner).in_flight)
+    }
+    pub fn observed_ms(&self) -> u64 {
+        self.read().now
+    }
+}
+
+#[test]
+fn graphics_receipt_does_not_acknowledge_other_backends() {
+    use LifecycleEvent::*;
+    let machine = LifecycleStateMachine::default();
+    let epoch = NonZeroU64::MIN;
+    for event in [
+        ApplicationResumed,
+        AudioAvailable { epoch },
+        DeviceAvailable { epoch },
+        AudioClosed { epoch },
+        DeviceLost { epoch },
+    ] {
+        machine.record(event).unwrap();
+    }
+    let audio = machine.audio();
+    assert_eq!(audio.phase, RecoveryPhase::WaitingForRetirement);
+    machine.graphics_retired([]).unwrap();
+    assert_eq!(machine.audio(), audio);
+    assert_eq!(machine.gpu().phase, RecoveryPhase::Backoff);
+    assert_eq!(machine.next_wake(), Some(100));
+}

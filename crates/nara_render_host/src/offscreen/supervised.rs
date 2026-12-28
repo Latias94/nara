@@ -36,6 +36,12 @@ impl nara_dev_runtime::DevRuntimeOutputDriver for OffscreenOutput {
     fn presented_frame(&self, world: &World) -> Option<u64> {
         world
             .get_resource::<OffscreenWindowPresentation>()
+            .filter(|stamp| {
+                world
+                    .resource::<nara_window::LifecycleStateMachine>()
+                    .window(stamp.window.surface.window)
+                    .is_some_and(|w| w.last_presented == Some(stamp.window))
+            })
             .map(|stamp| stamp.render.frame_index)
     }
     fn output_status(&self, world: &World) -> nara_dev_runtime::DevOutputStatus {
@@ -67,6 +73,7 @@ pub struct SupervisedOffscreenRunner {
     output: OffscreenOutput,
     host: DevRuntimeHost,
     latest: Option<RenderFrameOutput>,
+    published_binding: Option<(std::num::NonZeroU64, nara_window::SurfaceBindingGen)>,
     pending: Option<PendingFrame>,
     last_frame: Instant,
 }
@@ -113,6 +120,7 @@ impl SupervisedOffscreenRunner {
             output,
             host,
             latest: None,
+            published_binding: None,
             pending: None,
             last_frame: Instant::now(),
         })
@@ -168,11 +176,11 @@ impl SupervisedOffscreenRunner {
         ) && self.runner.runtime().pending_control() != Some(RuntimeControl::Stop)
         {
             self.runner.refresh_window()?;
-            if !self
-                .runner
-                .runtime()
-                .world()
-                .contains_resource::<OffscreenWindowPresentation>()
+            if nara_dev_runtime::DevRuntimeOutputDriver::presented_frame(
+                &self.output,
+                self.runner.runtime().world(),
+            )
+            .is_none()
             {
                 self.latest = None;
             }
@@ -246,6 +254,18 @@ impl SupervisedOffscreenRunner {
                         .request_paused_present();
                 }
             }
+            Err(OffscreenRunnerError::Gpu(WgpuRenderError::DeviceLost))
+                if self
+                    .runner
+                    .runtime
+                    .world()
+                    .resource::<nara_window::LifecycleStateMachine>()
+                    .gpu()
+                    .phase
+                    != nara_window::RecoveryPhase::Exhausted =>
+            {
+                self.latest = None
+            }
             Err(error) => return Err(error),
         }
         Ok(None)
@@ -276,13 +296,29 @@ impl SupervisedOffscreenRunner {
         {
             Ok(output) => {
                 self.output.fallback.store(false, Ordering::Release);
-                self.output.renderer_generation.store(1, Ordering::Release);
+                // RPC renderer generations count distinct confirmed bindings in this
+                // session. GPU epochs are allocated process-wide.
+                let stamp = self
+                    .runner
+                    .runtime()
+                    .world()
+                    .resource::<OffscreenWindowPresentation>()
+                    .window;
+                let binding = (stamp.gpu_epoch, stamp.surface.binding);
+                if self.published_binding.replace(binding) != Some(binding) {
+                    self.output
+                        .renderer_generation
+                        .fetch_add(1, Ordering::Release);
+                }
                 self.output
                     .max_submitted_frame
                     .fetch_max(self.runner.frame_index(), Ordering::Release);
                 self.latest = Some(output)
             }
-            Err(OffscreenRunnerError::WindowSuspended) => self.latest = None,
+            Err(
+                OffscreenRunnerError::WindowSuspended
+                | OffscreenRunnerError::Gpu(WgpuRenderError::DeviceLost),
+            ) => self.latest = None,
             Err(
                 OffscreenRunnerError::MissingImage(_)
                 | OffscreenRunnerError::Gpu(WgpuRenderError::IncompleteImage(_)),

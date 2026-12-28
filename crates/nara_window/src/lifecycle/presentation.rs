@@ -60,6 +60,14 @@ impl PresentationOwner {
         Ok(permit)
     }
     #[cfg(feature = "runtime")]
+    pub(super) fn admit_native(&mut self, permit: PresentationPermit) -> bool {
+        if self.active.is_some() || self.was_consumed(permit) {
+            return false;
+        }
+        self.active = Some(permit);
+        true
+    }
+    #[cfg(feature = "runtime")]
     pub(crate) fn was_consumed(&self, p: PresentationPermit) -> bool {
         self.consumed == Some(p.acquisition_serial)
     }
@@ -120,7 +128,7 @@ impl PresentationOwner {
     }
 }
 
-impl LifecycleStateMachine {
+impl Reducer {
     fn drawable(
         &self,
         id: WindowId,
