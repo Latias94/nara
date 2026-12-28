@@ -1073,7 +1073,7 @@ def check_play_graph(graph, arguments, *, development=False):
             raise SystemExit(f"Unexpected debug features for {' '.join(arguments)}: {sorted(debug)}")
     if "--features" in arguments:
         profile = arguments[arguments.index("--features") + 1]
-        if profile in ("2d", "full-2d"):
+        if profile.split(",", 1)[0] in ("2d", "full-2d"):
             if "nara_pbr_shader" in graph:
                 raise SystemExit(f"Unexpected 3D material shaders for {' '.join(arguments)}")
             if "nara_vfx_3d" in graph:
@@ -2590,20 +2590,33 @@ def check_gameplay_graphs():
             graph = resolved_features(*args)
             enabled = graph.get("nara_gameplay", set())
             if ("gameplay" not in graph.get("nara", ()) or "runtime" not in enabled or
-                    enabled & {"authoring", "cook", "rollback"}):
+                    enabled & {"authoring", "cook", "rollback", "serde"}):
                 raise SystemExit(f"G4 expected gameplay runtime in {args}")
             allowed = fret_bitmap_png("nara", *args[2:]) if "png" in graph and profile != "headless" else ()
             check_dependency_bans("G4 gameplay", graph, re.compile(shipping_profile_bans(target)[profile]), args, allowed)
+            if profile != "headless":
+                check_play_graph(graph, ("G4", *args))
+                shaders = STOCK_WASM_SHADER_COMPILERS if target == WASM_TARGET else RUNTIME_WESL
+                check_dependency_bans("G4 gameplay", resolved_features(*args, edges="normal"), shaders, args)
 
-    for profile in ("default", "delivery", "2d", "3d", "schema-2d", "schema-3d", "2d,gameplay", "3d,gameplay"):
-        flags = () if profile == "default" else ("--no-default-features", "--features", profile)
-        graph = resolved_features("-p", "nara_cook", *flags)
-        enabled = graph.get("nara_gameplay", set())
-        if "gameplay" in profile:
-            if "cook" not in enabled or "runtime" in enabled:
-                raise SystemExit(f"G5 {profile} requires gameplay/cook without runtime")
-        elif "nara_gameplay" in graph or "gameplay" in graph.get("nara_cook", ()):
-            raise SystemExit(f"G5 gameplay leak into nara_cook/{profile}")
+    for package in ("nara_cook", "nara_project", "nara_cli"):
+        check_gameplay_tool_graph(package)
+        if package == "nara_cook":
+            for profile in ("delivery", "2d", "3d", "schema-2d", "schema-3d", "2d,gameplay", "3d,gameplay"):
+                check_gameplay_tool_graph(package, "--no-default-features", "--features", profile)
+        else:
+            check_gameplay_tool_graph(package, "--features", "gameplay")
+            check_gameplay_tool_graph(package, "--no-default-features", "--features", "gameplay")
+
+
+def check_gameplay_tool_graph(package, *flags):
+    graph = resolved_features("-p", package, *flags)
+    enabled = graph.get("nara_gameplay", set())
+    if flags and "gameplay" in flags[-1].split(","):
+        if "cook" not in enabled or "runtime" in enabled:
+            raise SystemExit(f"G5 {package} {flags} requires gameplay/cook without runtime")
+    elif "nara_gameplay" in graph or "gameplay" in graph.get(package, ()):
+        raise SystemExit(f"G5 gameplay leak into {package} {flags}")
 
 
 def check_gameplay_sources(root=Path(".")):
@@ -2616,10 +2629,11 @@ def check_gameplay_sources(root=Path(".")):
         if kind.count(arm) != 1:
             raise SystemExit(f"G6 gameplay kind missing or duplicated: {arm}")
     decoder = kind.partition("fnfrom_wire(")[2].partition("}")[0]
-    tags = re.findall(r"(\d+)=>Some\(Self::\w+\),", decoder)
+    arms = decoder.partition("matchtag{")[2].removesuffix(",").split(",")
+    tags = [int(match[1]) for arm in arms if (match := re.fullmatch(r"(\d+)=>Some\(Self::\w+\)", arm))]
     custom = "iftag&CUSTOM_TAG_BIT!=0{Some(Self::Custom(tag))}else{None}"
-    if (sorted(map(int, tags)) != list(range(1, 39)) or decoder.count("=>") != 39 or
-            not decoder.endswith("_=>Self::custom_raw(tag),") or kind.count("=>38,") != 1 or
+    if (sorted(tags) != list(range(1, 39)) or "38=>Some(Self::Gameplay)" not in arms or
+            len(arms) != len(tags) + 1 or arms[-1] != "_=>Self::custom_raw(tag)" or kind.count("=>38,") != 1 or
             "constCUSTOM_TAG_BIT:u64=1u64<<63;" not in kind or custom not in kind):
         raise SystemExit("G6 built-in tags must be 1..38 with 39 reserved")
     rules = compact(ASSET_CLASSIFICATION).partition("suffix_table!{importers{")[2]
@@ -2654,9 +2668,10 @@ def check_gameplay_lock(path, entries):
 
 def check_gameplay_boundaries(root=Path(".")):
     crate = root / "crates/nara_gameplay"
-    check_gameplay_manifest(tomllib.loads((crate / "Cargo.toml").read_text(encoding="utf-8")),
-                            tomllib.loads((root / "Cargo.toml").read_text(encoding="utf-8")))
-    check_gameplay_safety((crate / "src/lib.rs").read_text(encoding="utf-8"))
+    manifest = tomllib.loads((crate / "Cargo.toml").read_text(encoding="utf-8"))
+    check_gameplay_manifest(manifest, tomllib.loads((root / "Cargo.toml").read_text(encoding="utf-8")))
+    library = crate / manifest.get("lib", {}).get("path", "src/lib.rs")
+    check_gameplay_safety(library.read_text(encoding="utf-8"))
     check_gameplay_sources(root)
     for path in LOCKFILES:
         check_gameplay_lock(path, tomllib.loads((root / path).read_text(encoding="utf-8"))["package"])

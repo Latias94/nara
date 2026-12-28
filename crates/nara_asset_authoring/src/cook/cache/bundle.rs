@@ -84,25 +84,30 @@ pub(super) fn read(
     check_entry_budget(count, options.max_entries)?;
     let mut remaining = options.max_bytes;
     options.check_stop()?;
-    let primary = read_product(input, &mut remaining)?;
+    let primary = read_product(input, &mut remaining, options)?;
     let mut subproducts = Vec::new();
     subproducts
         .try_reserve_exact(count - 1)
         .map_err(io::Error::other)?;
     for _ in 1..count {
         options.check_stop()?;
-        subproducts.push(read_product(input, &mut remaining)?);
+        subproducts.push(read_product(input, &mut remaining, options)?);
     }
     ImportedBundle::new(primary, subproducts)
         .map_err(|error| io::Error::new(io::ErrorKind::InvalidData, error))
 }
 
-fn read_product(input: &mut PayloadReader, remaining: &mut usize) -> io::Result<ImportedProduct> {
+fn read_product(
+    input: &mut PayloadReader,
+    remaining: &mut usize,
+    options: &ImportCacheOptions<'_>,
+) -> io::Result<ImportedProduct> {
     let reference = read_reference(input)?;
     let kind = kind_from_tag(u64::from_le_bytes(read_array(input)?))?;
     let dependency_count = u32::from_le_bytes(read_array(input)?);
     let length_and_hint = u32::from_le_bytes(read_array(input)?);
     let byte_count = length_and_hint & BYTE_COUNT_MASK;
+    options.check_product_size(kind, byte_count as usize)?;
     let compression = match length_and_hint >> COMPRESSION_SHIFT {
         0 => ProductCompression::Auto,
         1 => ProductCompression::None,

@@ -4,7 +4,8 @@
 ))]
 
 use nara_asset::{
-    AssetMeta, AssetProductRef, GAMEPLAY_IMPORTER, NpakEntryKind, RAW_IMPORTER, cook::hash,
+    AssetMeta, AssetProductRef, GAMEPLAY_IMPORTER, ImportedBundle, ImporterRegistry, NpakEntryKind,
+    RAW_IMPORTER, cook::hash,
 };
 use nara_cook::{delivery::*, process::ProjectTrust};
 use std::{fs, path::Path};
@@ -43,11 +44,22 @@ fn recook_reason(root: &Path) -> String {
     }
 }
 
-#[test]
-fn raw_override_and_pre_upgrade_raw_receipts_are_rejected() {
-    let dir = project("relay.bin", RAW_IMPORTER);
-    let root = dir.path();
-    let report = cook(root).unwrap();
+fn custom_cook(root: &Path, kind: NpakEntryKind) -> Result<DeliveryReport, DeliveryError> {
+    let mut registry = ImporterRegistry::new();
+    registry
+        .register_path_independent_adapter("studio.rules", "v1", move |bytes, ctx| {
+            Ok(ImportedBundle::primary_only(
+                ctx.source_id(),
+                kind,
+                bytes.to_vec(),
+                vec![],
+            ))
+        })
+        .unwrap();
+    cook_project_with_importers(root, ProjectTrust::Untrusted, registry, || false, |_| {})
+}
+
+fn check_old_raw_receipt(root: &Path, report: DeliveryReport) {
     verify_bake_archive(root, &root.join("assets")).unwrap();
     for suffix in ["", ".meta"] {
         fs::rename(
@@ -61,11 +73,47 @@ fn raw_override_and_pre_upgrade_raw_receipts_are_rejected() {
     fs::write(receipt, old.replace("relay.bin", NAME)).unwrap();
     let reason = recook_reason(root);
     assert!(reason.contains("requires a cooked importer"), "{reason}");
-    let error = cook(root).unwrap_err();
+    let archive = open_bake_archive(root, &root.join("assets"), || false).unwrap();
+    let index = nara_cook::source::Inspection::open(root).unwrap();
+    let mut bake = nara_cook::baked_scene::BakeDependencies::default();
+    let error = archive
+        .record_dependencies(&index, ID.parse().unwrap(), &mut bake)
+        .unwrap_err();
     assert!(
-        error.to_string().contains("require a cooked importer"),
+        matches!(error, DeliveryError::RecookRequired(ref err) if err.to_string() == reason),
         "{error}"
     );
+}
+
+#[test]
+fn raw_override_and_pre_upgrade_raw_receipts_are_rejected() {
+    for importer in [RAW_IMPORTER, "studio.rules"] {
+        let dir = project("relay.bin", importer);
+        let root = dir.path();
+        let run = || {
+            if importer == RAW_IMPORTER {
+                cook(root)
+            } else {
+                custom_cook(root, NpakEntryKind::Raw)
+            }
+        };
+        check_old_raw_receipt(root, run().unwrap());
+        let error = run().unwrap_err();
+        assert!(
+            error.to_string().contains("require a cooked importer"),
+            "{error}"
+        );
+    }
+}
+
+#[test]
+fn reserved_suffix_accepts_a_typed_project_importer() {
+    let dir = project(NAME, "studio.rules");
+    let root = dir.path();
+    let kind = NpakEntryKind::custom("studio.rules").unwrap();
+    custom_cook(root, kind).unwrap();
+    let archive = verify_bake_archive(root, &root.join("assets")).unwrap();
+    assert_eq!(archive.entry(ID.parse().unwrap()).unwrap().kind, kind);
 }
 
 #[cfg(not(feature = "gameplay"))]
@@ -152,10 +200,75 @@ mod disabled {
 #[cfg(feature = "gameplay")]
 mod enabled {
     use super::*;
-    use nara_asset::{ImportContext, ImportedBundle, ImporterRegistry};
+    use nara_asset::ImportContext;
     use nara_cook::external_importer::{ExternalImporterBridge, ExternalToolError};
     use nara_dev_protocol::external_tool::*;
     use nara_gameplay::{compile_ron, decode_cooked};
+
+    #[test]
+    fn same_id_adapter_cannot_raise_gameplay_source_limit() {
+        let dir = project(NAME, GAMEPLAY_IMPORTER);
+        let limit = nara_gameplay::MAX_GAMEPLAY_SOURCE_BYTES;
+        fs::write(dir.path().join("assets").join(NAME), vec![b' '; limit + 1]).unwrap();
+        let mut registry = ImporterRegistry::new();
+        registry
+            .register_path_independent_adapter(GAMEPLAY_IMPORTER, "studio.v1", |_, _| {
+                panic!("oversized source reached the adapter")
+            })
+            .unwrap();
+        let error = cook_project_with_importers(
+            dir.path(),
+            ProjectTrust::Untrusted,
+            registry,
+            || false,
+            |_| {},
+        )
+        .unwrap_err();
+        assert!(
+            error
+                .to_string()
+                .contains(&format!("source exceeds {limit} bytes")),
+            "{error}"
+        );
+    }
+
+    #[test]
+    fn cook_applies_gameplay_budget_to_existing_nic1_entries() {
+        use nara_asset::cook::{ImportCache, host_import_target};
+        let dir = project(NAME, GAMEPLAY_IMPORTER);
+        let limit = nara_gameplay::GameplayLimits::MAX.max_cooked_bytes;
+        let mut registry = ImporterRegistry::new();
+        registry
+            .register_path_independent_adapter(
+                GAMEPLAY_IMPORTER,
+                "nara.gameplay.ngly.v1",
+                move |_, ctx| {
+                    Ok(ImportedBundle::primary_only(
+                        ctx.source_id(),
+                        NpakEntryKind::Gameplay,
+                        vec![0; limit + 1],
+                        vec![],
+                    ))
+                },
+            )
+            .unwrap();
+        // Seed an older, checksummed entry without Cook's format budget.
+        ImportCache::new(dir.path())
+            .unwrap()
+            .get_or_import_bundle(
+                &registry,
+                SOURCE.as_bytes(),
+                &ImportContext::new(&meta(GAMEPLAY_IMPORTER), &host_import_target()),
+            )
+            .unwrap();
+        let error = cook(dir.path()).unwrap_err();
+        assert!(
+            error
+                .to_string()
+                .contains(&format!("Gameplay product exceeds {limit} bytes")),
+            "{error}"
+        );
+    }
 
     #[test]
     fn cold_and_warm_nic1_publish_identical_receipted_archives() {
