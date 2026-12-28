@@ -213,7 +213,22 @@ impl HapticsMixer {
     /// Sticky through host cleanup, even when the override is removed mid-frame.
     pub fn set_speculative(&mut self, speculative: bool) {
         self.speculative = speculative;
-        self.fenced |= speculative;
+        if speculative {
+            self.enter_replay_fence();
+        }
+    }
+    fn enter_replay_fence(&mut self) {
+        if !self.fenced {
+            self.stop(HapticTarget::AllRouted, None);
+            self.plays = 0;
+            self.fenced = true;
+        }
+    }
+    /// Call after removing the override and ending replay, before settling the host journal.
+    pub fn end_replay_fence(&mut self) {
+        if !self.speculative {
+            self.fenced = false;
+        }
     }
     pub fn suppressed(&self) -> bool {
         self.speculative || self.fenced
@@ -287,7 +302,7 @@ impl HapticsMixer {
         for (&id, d) in &mut self.devices {
             if silent {
                 d.active.clear();
-                d.last = None;
+                // Keep the hardware state until a live dispatch can stop or replace it.
                 continue;
             }
             let prefs = self.preferences.get(&d.seat).copied().unwrap_or_default();
@@ -368,10 +383,14 @@ pub(crate) fn begin(
     #[cfg(feature = "replay")] replay: Option<Res<crate::replay::FixedInputReplay>>,
 ) {
     mixer.begin_frame(real.elapsed);
-    mixer.fenced |= source.is_some();
+    if source.is_some() {
+        mixer.enter_replay_fence();
+    }
     #[cfg(feature = "replay")]
     {
-        mixer.fenced |= replay.is_some_and(|r| !r.accepts_live_input());
+        if replay.is_some_and(|r| !r.accepts_live_input()) {
+            mixer.enter_replay_fence();
+        }
     }
 }
 pub(crate) fn fence_tick(
@@ -379,10 +398,14 @@ pub(crate) fn fence_tick(
     source: Option<Res<crate::FixedInputOverride>>,
     #[cfg(feature = "replay")] replay: Option<Res<crate::replay::FixedInputReplay>>,
 ) {
-    mixer.fenced |= source.is_some();
+    if source.is_some() {
+        mixer.enter_replay_fence();
+    }
     #[cfg(feature = "replay")]
     {
-        mixer.fenced |= replay.is_some_and(|r| !r.accepts_live_input());
+        if replay.is_some_and(|r| !r.accepts_live_input()) {
+            mixer.enter_replay_fence();
+        }
     }
 }
 pub(crate) fn finish(mut mixer: ResMut<HapticsMixer>) {

@@ -170,3 +170,53 @@ impl<K: Clone + Hash + Eq> UiCollection<K> {
         Ok(RevealStatus::Completed)
     }
 }
+
+impl<K: Clone + Hash + Eq> UiCollection<K> {
+    /// Call before ordinary focus traversal. None delegates to Fret within the mounted window.
+    pub fn navigate_boundary<S: UiCollectionSource<Key = K>>(
+        &mut self,
+        doc: &mut UiDocument,
+        source: &S,
+        action: nara_input::NavigationAction,
+        present: impl FnMut(&K, S::Row) -> String,
+    ) -> Result<Option<RevealStatus>, UiCollectionError> {
+        use nara_input::NavigationAction::*;
+        let Some(key) = self.focused_key(doc) else {
+            return Ok(None);
+        };
+        let Some(index) = source.index_of(&key) else {
+            return Ok(Some(RevealStatus::Stale));
+        };
+        let lanes = self.config.lanes;
+        let next = match action {
+            Down => index.checked_add(lanes),
+            Up => index.checked_sub(lanes),
+            TabNext => index.checked_add(1),
+            TabPrevious => index.checked_sub(1),
+            Right if index % lanes + 1 < lanes => index.checked_add(1),
+            Left if !index.is_multiple_of(lanes) => index.checked_sub(1),
+            _ => None,
+        };
+        let Some(key) = next.and_then(|i| source.key_at(i)) else {
+            return Ok(None);
+        };
+        if self.node(&key).is_some() {
+            return Ok(None);
+        }
+        let request = RevealVirtual {
+            key,
+            expected_generation: self
+                .revision
+                .ok_or(UiCollectionError::StaleLease)?
+                .generation,
+            alignment: ScrollAlign::Nearest,
+            follow_up: RevealFollowUp::Focus,
+        };
+        let status = doc.reveal_collection_item(self, source, request, present)?;
+        if status == RevealStatus::Pending {
+            self.complete_reveal(doc, source).map(Some)
+        } else {
+            Ok(Some(status))
+        }
+    }
+}

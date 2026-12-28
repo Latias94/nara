@@ -97,7 +97,7 @@ impl ActionMapBuilder {
 #[derive(Debug)]
 pub(crate) struct NavigationBindings {
     base: ActionMap,
-    seats: BTreeMap<InputSeatId, (ActionMap, ConfirmConvention)>,
+    seats: BTreeMap<InputSeatId, ActionMap>,
 }
 impl Default for NavigationBindings {
     fn default() -> Self {
@@ -127,21 +127,38 @@ impl ActionMaps {
                 self.navigation
                     .seats
                     .get(&seat)
-                    .map_or(&self.navigation.base, |v| &v.0)
+                    .unwrap_or(&self.navigation.base)
             })
     }
     pub fn confirm_convention(&self, seat: InputSeatId) -> ConfirmConvention {
-        self.navigation
-            .seats
-            .get(&seat)
-            .map_or(ConfirmConvention::SouthConfirm, |v| v.1)
+        self.effective_convention(seat)
+            .unwrap_or(ConfirmConvention::SouthConfirm)
+    }
+    fn effective_convention(&self, seat: InputSeatId) -> Option<ConfirmConvention> {
+        let d = self.navigation_map(seat).definition();
+        let primary = |name: &str| {
+            let i = d.binding_slot(&BindingId::new(name).ok()?)?;
+            d.is_binding_active(i).then(|| d.bindings()[i].input)
+        };
+        match (
+            primary("ui.confirm.gamepad.primary")?,
+            primary("ui.cancel.gamepad.primary")?,
+        ) {
+            (InputBinding::GamepadButton(0), InputBinding::GamepadButton(1)) => {
+                Some(ConfirmConvention::SouthConfirm)
+            }
+            (InputBinding::GamepadButton(1), InputBinding::GamepadButton(0)) => {
+                Some(ConfirmConvention::EastConfirm)
+            }
+            _ => None,
+        }
     }
     pub fn set_confirm_convention(
         &mut self,
         seat: InputSeatId,
         choice: ConfirmConvention,
     ) -> Result<(), ActionMapError> {
-        if self.confirm_convention(seat) == choice {
+        if self.effective_convention(seat) == Some(choice) {
             return Ok(());
         }
         let map = self.navigation_map(seat);
@@ -182,10 +199,17 @@ impl ActionMaps {
                 .is_some()
         }) {
             m.replace_bindings(nav.bindings_handle());
+        } else {
+            self.navigation.seats.insert(seat, nav);
         }
-        self.navigation.seats.insert(seat, (nav, choice));
         Ok(())
     }
+}
+pub(crate) fn is_executable_navigation_binding(b: &ActionBinding) -> bool {
+    !b.trigger().is_timed()
+        && !b.trigger().modifiers().contains(&b.input)
+        && (b.action.as_str() == "ui.nav_vector"
+            || (b.input.is_button() && NavigationAction::from_action(b.action.as_str()).is_some()))
 }
 pub(crate) fn validate_navigation(d: &ActionMapDefinition) -> Result<(), ActionMapError> {
     if d.context_index(&ActionContext::navigation()).is_none() {
@@ -196,7 +220,7 @@ pub(crate) fn validate_navigation(d: &ActionMapDefinition) -> Result<(), ActionM
             d.is_binding_active(i)
                 && b.context.as_str() == NAVIGATION_CONTEXT
                 && b.action.as_str() == name
-                && b.input.is_button()
+                && is_executable_navigation_binding(b)
                 && !d.affected_by_input(b.input).any(|j| {
                     i != j
                         && d.bindings()[j].context == b.context
@@ -271,7 +295,7 @@ impl NavigationState {
             .filter_map(|candidate| {
                 let b = candidate.binding;
                 let modifiers = b.trigger().modifiers();
-                if b.trigger().is_timed()
+                if !is_executable_navigation_binding(b)
                     || modifiers.contains(&control.binding)
                     || !modifiers.iter().all(|&key| {
                         held(key)

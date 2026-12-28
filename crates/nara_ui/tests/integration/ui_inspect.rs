@@ -146,7 +146,9 @@ fn dpi_one_and_two_hit_test_and_click_receipt_emit_action() {
             .unwrap();
         assert!(button.visible && button.interactive);
         let point = [36., 16.];
+        let before = ui.causal_why(button.node_id);
         let hit = ui_hit_test(&ui, id, point, scale, rev).unwrap();
+        assert_eq!(ui.causal_why(button.node_id), before);
         assert!(!hit.stale_frame);
         assert_eq!(hit.top_node, hit.hit_nodes.first().copied());
         assert_eq!(hit.top_interactive, Some(button.node_id));

@@ -55,7 +55,6 @@ pub fn ui_hit_test(
     let root = document.root();
     let layout_revision = document.layout_revision();
     if stale_frame {
-        document.hit_decision(None, false, true, expected_layout_revision);
         return Some(UiHitTestResult {
             ui_id: id.raw(),
             logical_point,
@@ -72,12 +71,6 @@ pub fn ui_hit_test(
     let picked = tree.hit_test(root, logical_point);
     let top_interactive =
         successors(picked, |&node| tree.parent(node)).find(|&node| interactive(tree, root, node));
-    document.hit_decision(
-        top_interactive.or(picked),
-        false,
-        false,
-        expected_layout_revision,
-    );
     // Reject each candidate so Fret continues in reverse paint order, applying
     // the same transforms, pointer filters, modal scopes and clips as dispatch.
     let hits = RefCell::new(Vec::new());

@@ -25,8 +25,21 @@ impl MenuScopes {
             .rposition(|e| e.scope.window == window && e.scope.seat == seat)
     }
     #[cfg(feature = "wgpu")]
-    pub(crate) fn target(&self, window: WindowId, seat: InputSeatId) -> Option<UiId> {
-        self.top(window, seat).map(|n| self.0[n].scope.surface)
+    pub(crate) fn admits(
+        &self,
+        window: WindowId,
+        seat: InputSeatId,
+        surface: UiId,
+        keyboard: bool,
+    ) -> bool {
+        let Some(top) = self.top(window, seat) else {
+            return true;
+        };
+        self.0[top].scope.surface == surface
+            || (!keyboard
+                && !self.0.iter().any(|entry| {
+                    entry.scope.window == window && entry.scope.seat == seat && entry.scope.modal
+                }))
     }
 }
 /// The non-send borrow serializes Fret, context, capture and live action changes.
@@ -171,14 +184,24 @@ impl MenuFocusCoordinator<'_> {
         let restore = stack.next().and_then(|e| e.saved.node_id);
         self.ui.causal.menu(window, seat, top, depth, restore);
         let endpoint = (window, seat);
-        if let Some((surface, id)) = top {
-            self.ui
-                .active_scopes
-                .insert(endpoint, (surface, id, crate::collection::identity()));
-        } else {
-            self.ui.active_scopes.remove(&endpoint);
+        self.ui
+            .active_scopes
+            .insert(endpoint, (top, crate::collection::identity()));
+        #[cfg(feature = "wgpu")]
+        if let Some(routes) = &mut self.routes {
+            routes.revoke_occluded(&self.ui, &self.scopes, window, seat);
+            self.controls
+                .retain_ui_contacts(InputWindowId::new(window.get()), seat, |token| {
+                    self.scopes.admits(window, seat, UiId(token.0), false)
+                });
         }
         for surface in self.ui.surfaces.borrow_mut().values_mut() {
+            surface.document.capture_row_actions();
+            if surface.presented.is_none_or(|p| p.window == window) {
+                surface
+                    .document
+                    .invalidate_hit(seat, self.ui.active_scopes[&endpoint].1);
+            }
             surface
                 .document
                 .inner

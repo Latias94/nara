@@ -68,6 +68,7 @@ fn identifier(name: &str) -> u64 {
 }
 #[derive(Clone, Copy)]
 struct Parent {
+    owner: InputConsumptionOwner,
     event: u64,
     seat: InputSeatId,
     window: InputWindowId,
@@ -81,24 +82,34 @@ struct Parent {
 pub(crate) struct InputParents(VecDeque<Parent>);
 #[derive(SystemParam)]
 pub(crate) struct Diagnostics<'w> {
+    active: nara_ecs::Res<'w, ActiveInputDevice>,
     trace: ResMut<'w, InputTrace>,
     causal: ResMut<'w, InputCausalState>,
     ledger: ResMut<'w, InputCorrelationLedger>,
     parents: ResMut<'w, InputParents>,
 }
 const CAP: usize = InputCorrelationLedger::CAPACITY;
+#[derive(Default)]
+pub(crate) struct Observation<'a> {
+    pub sample: Option<CalibratedSample>,
+    pub matches: &'a [usize],
+    pub emitted: &'a [ActionEdge],
+    pub suppressed: bool,
+}
 impl Diagnostics<'_> {
-    #[allow(clippy::too_many_arguments)]
     pub(crate) fn observe(
         &mut self,
         frame: &InputFrame,
         maps: &ActionMaps,
         index: usize,
-        sample: Option<CalibratedSample>,
-        matches: &[usize],
-        emitted: &[ActionEdge],
-        suppressed: bool,
+        observation: Observation<'_>,
     ) {
+        let Observation {
+            sample,
+            matches,
+            emitted,
+            suppressed,
+        } = observation;
         use InputConsumptionOwner as Owner;
         use InputDispositionReason as Status;
         use InputTraceReason as Reason;
@@ -144,9 +155,16 @@ impl Diagnostics<'_> {
         }
         self.causal.snapshot.window = window;
         self.causal.snapshot.seat = seat;
-        let device = match edge.kind {
-            InputEdgeKind::Gamepad { gamepad, .. } => InputDeviceKind::Gamepad(gamepad),
-            _ => InputDeviceKind::KeyboardMouse,
+        let (source_device, device) = match edge.kind {
+            InputEdgeKind::Touch { .. } => (InputEventDevice::Touch, self.active.for_seat(seat)),
+            InputEdgeKind::Gamepad { gamepad, .. } => (
+                InputEventDevice::Gamepad(gamepad),
+                InputDeviceKind::Gamepad(gamepad),
+            ),
+            _ => (
+                InputEventDevice::KeyboardMouse,
+                InputDeviceKind::KeyboardMouse,
+            ),
         };
         let (control, raw_value) = Control::sample(edge).map_or((0, None), |(c, s)| {
             let code = match c.binding {
@@ -178,6 +196,7 @@ impl Diagnostics<'_> {
             _ => raw_value,
         };
         let mut decision = InputWhyDecision {
+            source_device,
             event_id,
             device,
             control,
@@ -262,6 +281,7 @@ impl Diagnostics<'_> {
                         self.parents.0.pop_front();
                     }
                     self.parents.0.push_back(Parent {
+                        owner,
                         event: event_id,
                         seat,
                         window,
@@ -275,6 +295,33 @@ impl Diagnostics<'_> {
                             .map(|e| e.phase),
                     });
                 }
+            }
+        }
+        if owner == Owner::VirtualControls {
+            for edge in emitted {
+                let action = identifier(edge.action.as_str());
+                let context = identifier(edge.context.as_str());
+                let contribution = crate::state::next_revision().0;
+                disposition(Some(contribution));
+                record.action_id = Some(action);
+                record.contribution_id = Some(contribution);
+                record.stage = Stage::ContextSelected;
+                self.trace.push(record.clone());
+                decision.winning_context_id = Some(context);
+                if self.parents.0.len() == CAP {
+                    self.parents.0.pop_front();
+                }
+                self.parents.0.push_back(Parent {
+                    owner,
+                    event: event_id,
+                    seat,
+                    window,
+                    action,
+                    context,
+                    revision,
+                    contribution,
+                    phase: Some(edge.phase),
+                });
             }
         }
         if let Some(last) = emitted.last() {
@@ -431,7 +478,7 @@ impl Diagnostics<'_> {
                 event_id: parent.event,
                 action_id: action,
                 phase: edge.phase,
-                consumed_by: InputConsumptionOwner::Gameplay,
+                consumed_by: parent.owner,
                 scope_id: Some(context),
             });
         }

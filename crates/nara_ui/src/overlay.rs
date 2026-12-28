@@ -67,7 +67,6 @@ pub(crate) struct FretOverlay {
 }
 
 struct RecordedSurface {
-    #[cfg(feature = "ui-inspect")]
     layout_revision: u64,
     id: UiId,
     target: RenderTarget,
@@ -423,7 +422,6 @@ impl RenderPass for FretOverlay {
             };
             if view.is_some() || window.is_some() || cfg!(feature = "ui-inspect") {
                 self.recorded.push(RecordedSurface {
-                    #[cfg(feature = "ui-inspect")]
                     layout_revision: surface.document.settled_layout_revision(),
                     id,
                     target: window.map_or_else(

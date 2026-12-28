@@ -20,7 +20,7 @@ mod navigation;
 
 use convert::pointer_button;
 pub(crate) use convert::{ModifierState, cursor_hint, haptic_pulse, mouse_button, wheel_delta};
-pub(crate) use navigation::NavigationRoute;
+pub(crate) use navigation::{NavigationInput, NavigationRoute};
 
 /// Real-time repeat cadence for held directional controls and Backspace.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Resource)]

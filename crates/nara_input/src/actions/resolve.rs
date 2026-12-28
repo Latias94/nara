@@ -68,6 +68,12 @@ impl TriggerTimes {
 use super::evaluation::{BindingEvaluator, chord_held};
 use super::routing::*;
 use crate::BindingPurpose;
+struct ControlSample {
+    seat: InputSeatId,
+    control: Control,
+    sample: CalibratedSample,
+    consumed: bool,
+}
 impl ActionState {
     fn claims(&self, maps: &ActionMaps, seat: InputSeatId, updating: Option<Control>) -> Claims {
         let mut claims = Claims::default();
@@ -457,17 +463,19 @@ impl ActionState {
         });
     }
 
-    #[allow(clippy::too_many_arguments)]
     fn apply(
         &mut self,
         maps: &ActionMaps,
-        seat: InputSeatId,
-        control: Control,
-        sample: CalibratedSample,
-        consumed: bool,
+        input: ControlSample,
         times: &TriggerTimes,
         matched_slots: &mut Vec<usize>,
     ) {
+        let ControlSample {
+            seat,
+            control,
+            sample,
+            consumed,
+        } = input;
         if self.suppressed.contains(&(seat, control)) {
             if matches!(
                 sample,
@@ -649,6 +657,7 @@ pub(crate) fn resolve_actions(
     maps: Res<ActionMaps>,
     mut state: ResMut<ActionState>,
     calibrated: Res<CalibratedInput>,
+    controls: Res<crate::VirtualControls>,
     time: ActionTime,
     mut diagnostics: crate::trace::Diagnostics,
 ) {
@@ -666,10 +675,12 @@ pub(crate) fn resolve_actions(
     let mut relative = BTreeMap::<(InputSeatId, Control, usize), Vec2>::new();
     let mut cursor = 0;
     let mut slots = Vec::new();
-    for (edge, source) in calibrated.edges.iter().zip(&calibrated.sources) {
-        if let Some(index) = *source {
+    use crate::trace::Observation;
+    let mut components = calibrated.edges.iter().zip(&calibrated.sources).peekable();
+    while let Some((_, &source)) = components.peek().copied() {
+        if let Some(index) = source {
             while cursor < index {
-                diagnostics.observe(&frame, &maps, cursor, None, &[], &[], false);
+                diagnostics.observe(&frame, &maps, cursor, Observation::default());
                 cursor += 1;
             }
         }
@@ -677,116 +688,132 @@ pub(crate) fn resolve_actions(
         slots.clear();
         let mut observed = None;
         let mut suppressed = false;
-        if !matches!(edge, CalibratedEdge::Relative(..))
-            && let Some(pending) = &mut state.edges.pending
-        {
-            pending.relative_tail_open = false;
-        }
-        match *edge {
-            CalibratedEdge::Control {
-                seat,
-                control,
-                sample,
-                consumed,
-            } => {
-                observed = Some(sample);
-                suppressed = state.suppressed(seat, control);
-                state.apply(&maps, seat, control, sample, consumed, &times, &mut slots);
+        while let Some((edge, _)) = components.next_if(|(_, index)| **index == source) {
+            if !matches!(edge, CalibratedEdge::Relative(..))
+                && let Some(pending) = &mut state.edges.pending
+            {
+                pending.relative_tail_open = false;
             }
-            CalibratedEdge::Virtual(index) => {
-                state.apply_virtual(&maps, &frame.virtual_samples[&index], &times)
-            }
-            CalibratedEdge::Loss(loss) => {
-                state.cancel_virtual(|key, _| crate::virtual_controls::lost(loss, key));
-                state.release(&maps, |seat, control| loss.affects(seat, control));
-                relative.retain(|&(seat, control, _), _| !loss.affects(seat, control));
-                if let Some(pending) = &mut state.edges.pending {
-                    pending.events.retain(|event| !matches!(event, PendingEvent::Relative { key, control, .. } if loss.affects(key.seat, *control)));
-                }
-            }
-            CalibratedEdge::Relative(seat, control, delta) => {
-                let state = &mut *state;
-                let Some(map) = maps.get(seat) else {
-                    continue;
-                };
-                let mut claims = state.claims(&maps, seat, None);
-                // Both relative axis events carry the full delta. Evaluate claims for
-                // the pair before publishing only this event's primary bindings.
-                let other = match control.binding {
-                    InputBinding::MouseMotionAxis(axis) => {
-                        InputBinding::MouseMotionAxis(other_axis(axis))
-                    }
-                    InputBinding::MouseWheelAxis(axis) => {
-                        InputBinding::MouseWheelAxis(other_axis(axis))
-                    }
-                    _ => continue,
-                };
-                let paired = maps
-                    .layered(seat)
-                    .then(|| map.binding_indices_for_input(other));
-                let relative_slots = map
-                    .binding_indices_for_input(control.binding)
-                    .chain(paired.into_iter().flatten());
-                for slot in ordered(&maps, seat, map, relative_slots) {
-                    if map.bindings()[slot].context.as_str() == crate::NAVIGATION_CONTEXT
-                        || token(&maps, seat, map, slot).is_none()
-                        || (times.paused && map.binding_pause_policy(slot) == PausePolicy::Discard)
-                    {
-                        continue;
-                    }
-                    let binding = &map.bindings()[slot];
-                    let source = Control {
-                        binding: binding.input,
-                        ..control
-                    };
-                    if claims.suppresses(&maps, seat, source, binding)
-                        || delta == Vec2::ZERO
-                        || !chord_held(&state.pressed_controls, binding, seat, control)
-                    {
-                        continue;
-                    }
-                    if maps.consumes(seat, &binding.context)
-                        && relative_value(source, binding, delta).is_active()
-                    {
-                        claims.claim(&maps, seat, source, binding, &state.pressed_controls);
-                    }
-                    if binding.input != control.binding {
-                        continue;
-                    }
-                    slots.push(slot);
-                    *relative.entry((seat, control, slot)).or_default() += delta;
-                    if let Some(pending) = &mut state.edges.pending {
-                        pending.relative(
-                            ActionKey {
-                                seat,
-                                context: binding.context.clone(),
-                                action: binding.action.clone(),
-                            },
+            match *edge {
+                CalibratedEdge::Control {
+                    seat,
+                    control,
+                    sample,
+                    consumed,
+                } => {
+                    observed = Some(sample);
+                    suppressed = state.suppressed(seat, control);
+                    state.apply(
+                        &maps,
+                        ControlSample {
+                            seat,
                             control,
-                            binding,
-                            delta,
-                        );
+                            sample,
+                            consumed,
+                        },
+                        &times,
+                        &mut slots,
+                    );
+                }
+                CalibratedEdge::Virtual(index) => {
+                    let sample = &frame.virtual_samples[&index];
+                    if controls.current(sample) {
+                        state.apply_virtual(&maps, sample, &times);
+                    }
+                }
+                CalibratedEdge::Loss(loss) => {
+                    state.cancel_virtual(|key, _| crate::virtual_controls::lost(loss, key));
+                    state.release(&maps, |seat, control| loss.affects(seat, control));
+                    relative.retain(|&(seat, control, _), _| !loss.affects(seat, control));
+                    if let Some(pending) = &mut state.edges.pending {
+                        pending.events.retain(|event| !matches!(event, PendingEvent::Relative { key, control, .. } if loss.affects(key.seat, *control)));
+                    }
+                }
+                CalibratedEdge::Relative(seat, control, delta) => {
+                    let state = &mut *state;
+                    let Some(map) = maps.get(seat) else {
+                        continue;
+                    };
+                    let mut claims = state.claims(&maps, seat, None);
+                    // Both relative axis events carry the full delta. Evaluate claims for
+                    // the pair before publishing only this event's primary bindings.
+                    let other = match control.binding {
+                        InputBinding::MouseMotionAxis(axis) => {
+                            InputBinding::MouseMotionAxis(other_axis(axis))
+                        }
+                        InputBinding::MouseWheelAxis(axis) => {
+                            InputBinding::MouseWheelAxis(other_axis(axis))
+                        }
+                        _ => continue,
+                    };
+                    let paired = maps
+                        .layered(seat)
+                        .then(|| map.binding_indices_for_input(other));
+                    let relative_slots = map
+                        .binding_indices_for_input(control.binding)
+                        .chain(paired.into_iter().flatten());
+                    for slot in ordered(&maps, seat, map, relative_slots) {
+                        if map.bindings()[slot].context.as_str() == crate::NAVIGATION_CONTEXT
+                            || token(&maps, seat, map, slot).is_none()
+                            || (times.paused
+                                && map.binding_pause_policy(slot) == PausePolicy::Discard)
+                        {
+                            continue;
+                        }
+                        let binding = &map.bindings()[slot];
+                        let source = Control {
+                            binding: binding.input,
+                            ..control
+                        };
+                        if claims.suppresses(&maps, seat, source, binding)
+                            || delta == Vec2::ZERO
+                            || !chord_held(&state.pressed_controls, binding, seat, control)
+                        {
+                            continue;
+                        }
+                        if maps.consumes(seat, &binding.context)
+                            && relative_value(source, binding, delta).is_active()
+                        {
+                            claims.claim(&maps, seat, source, binding, &state.pressed_controls);
+                        }
+                        if binding.input != control.binding {
+                            continue;
+                        }
+                        slots.push(slot);
+                        *relative.entry((seat, control, slot)).or_default() += delta;
+                        if let Some(pending) = &mut state.edges.pending {
+                            pending.relative(
+                                ActionKey {
+                                    seat,
+                                    context: binding.context.clone(),
+                                    action: binding.action.clone(),
+                                },
+                                control,
+                                binding,
+                                delta,
+                            );
+                        }
                     }
                 }
             }
         }
-        if let Some(index) = *source {
-            if cursor <= index || !slots.is_empty() {
-                diagnostics.observe(
-                    &frame,
-                    &maps,
-                    index,
-                    observed,
-                    &slots,
-                    &state.edges.frame[before..],
+        if let Some(index) = source {
+            diagnostics.observe(
+                &frame,
+                &maps,
+                index,
+                Observation {
+                    sample: observed,
+                    matches: &slots,
+                    emitted: &state.edges.frame[before..],
                     suppressed,
-                );
-            }
+                },
+            );
             cursor = index + 1;
         }
     }
     while cursor < frame.edges().len() {
-        diagnostics.observe(&frame, &maps, cursor, None, &[], &[], false);
+        diagnostics.observe(&frame, &maps, cursor, Observation::default());
         cursor += 1;
     }
     let mut relative: Vec<_> = relative.into_iter().collect();

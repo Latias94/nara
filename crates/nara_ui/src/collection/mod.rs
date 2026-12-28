@@ -18,7 +18,7 @@ use fret_core::{
 };
 use nara_input::InputSeatId;
 use nara_window::WindowId;
-pub use pool::RowLease;
+pub use pool::{CollectionActivation, RowLease};
 pub use reveal::*;
 pub use source::*;
 use std::{
@@ -28,7 +28,8 @@ use std::{
 };
 pub(crate) fn identity() -> u64 {
     static NEXT: AtomicU64 = AtomicU64::new(1);
-    NEXT.fetch_add(1, Ordering::Relaxed)
+    NEXT.try_update(Ordering::Relaxed, Ordering::Relaxed, |n| n.checked_add(1))
+        .expect("collection identity exhausted")
 }
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 pub struct UiCollectionId(u64);
@@ -77,16 +78,20 @@ impl Default for CollectionConfig {
         }
     }
 }
-pub(crate) type ActiveScopes = HashMap<(WindowId, InputSeatId), (UiId, MenuScopeId, u64)>;
+pub(crate) type ActiveScopes = HashMap<(WindowId, InputSeatId), (Option<(UiId, MenuScopeId)>, u64)>;
 #[derive(Default, Debug)]
 pub(crate) struct CollectionRegistry {
     pub(crate) frames: HashMap<UiCollectionId, (NodeId, CollectionFrame)>,
     pub(crate) surface: Option<UiId>,
     pub(crate) generation: u64,
     pub(crate) scopes: ActiveScopes,
+    rows: HashMap<NodeId, pool::MountedRow>,
+    activations: std::collections::VecDeque<CollectionActivation>,
+    pub(crate) captured: HashSet<fret_core::TransactionId>,
 }
 impl CollectionRegistry {
     pub(crate) fn rebind(&mut self, surface: Option<UiId>) {
+        self.activations.clear();
         self.surface = surface;
         self.generation = identity();
         self.scopes.clear();
@@ -134,12 +139,13 @@ impl<K> UiCollection<K> {
             .scopes
             .get(&(self.config.window, self.config.seat))
         {
-            Some(&(surface, scope, epoch))
+            Some(&(Some((surface, scope)), epoch))
                 if Some(surface) == doc.inner.collections.surface
                     && self.config.scope == Some(scope) =>
             {
                 Some(epoch)
             }
+            Some(&(None, epoch)) if self.config.scope.is_none() => Some(epoch),
             None if self.config.scope.is_none() => Some(0),
             _ => None,
         }
@@ -208,6 +214,14 @@ impl UiDocument {
         })
     }
     pub fn detach_collection(&mut self, id: UiCollectionId) -> bool {
+        self.inner
+            .collections
+            .rows
+            .retain(|_, r| r.collection != id);
+        self.inner
+            .collections
+            .activations
+            .retain(|a| a.collection() != id);
         self.inner
             .collections
             .frames

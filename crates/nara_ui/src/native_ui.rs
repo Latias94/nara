@@ -253,10 +253,17 @@ impl ScreenRoutes {
             let Some(surface) = surfaces.get_mut(&id) else {
                 continue;
             };
+            let edge = &input.edges()[index];
+            if !matches!(edge.kind, InputEdgeKind::Window(_))
+                && output.menus.as_ref().is_some_and(|menus| {
+                    !menus.admits(WindowId::new(edge.window.get()), edge.seat, id, false)
+                })
+            {
+                continue;
+            }
             if touch_target.is_some_and(|t| t.0 != id.raw()) {
                 continue;
             }
-            let edge = &input.edges()[index];
             let incidental =
                 continuation.filter(|(pointer, _)| !surface.document.captures_pointer(*pointer));
             let capture = match edge.kind {
@@ -413,6 +420,7 @@ impl UiDocument {
 
 #[derive(SystemParam)]
 pub(crate) struct Output<'w> {
+    menus: Option<Res<'w, crate::navigation::MenuScopes>>,
     actions: MessageWriter<'w, UiActionEvent>,
     commit_origins: Option<ResMut<'w, crate::binding::CommitOrigins>>,
     cues: MessageWriter<'w, UiCueEvent>,

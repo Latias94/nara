@@ -169,28 +169,6 @@ fn owner(app: &App, id: u64) -> Option<TouchOwner> {
         id,
     })
 }
-// Simulate hit testing in logical coordinates. The window probe separately
-// exercises the projected terminal ray, occlusion and presentation lifetime.
-fn route(
-    mut frame: ResMut<InputFrame>,
-    mut controls: ResMut<VirtualControls>,
-    maps: Res<ActionMaps>,
-) {
-    for i in 0..frame.edges().len() {
-        let p = match frame.edges()[i].kind {
-            InputEdgeKind::Touch { position, .. } => position,
-            _ => {
-                controls.after_screen(&mut frame, i, &maps, None);
-                continue;
-            }
-        };
-        let screen = (p.y < 120.).then_some(UiRouteToken(4));
-        if controls.after_screen(&mut frame, i, &maps, screen) {
-            let hit = (p.distance(Vec2::new(560., 360.)) < 90.).then_some(UiRouteToken(3));
-            controls.after_world(&mut frame, i, hit);
-        }
-    }
-}
 fn record(app: &mut App, samples: &mut Vec<RecordedActions>) {
     step(app, false);
     let actions = app.world().resource::<FixedActionState>().snapshot();
@@ -198,29 +176,14 @@ fn record(app: &mut App, samples: &mut Vec<RecordedActions>) {
     samples.push(actions);
 }
 #[test]
-fn four_contacts_cancel_resize_retirement_and_silent_fixed_replay() -> GameResult<()> {
+fn mounted_virtual_contacts_cancel_resize_retirement_and_silent_fixed_replay() -> GameResult<()> {
     use TouchPhase::*;
-    let mut app = App::new();
-    let maps = simulation::vault_maps()?;
-    let mut controls = VirtualControls::default();
-    controls.install(
-        hud::touch::vault_layout(Vec2::ZERO, Vec2::new(1120., 720.), 1),
-        &maps,
-        &mut ActionState::default(),
-    )?;
-    app.add_plugin(InputPlugin)?
-        .insert_resource(maps)?
-        .insert_resource(controls)?
-        .add_systems(
-            First,
-            (|mut frame: ResMut<InputFrame>| frame.defer_touch_routing()).in_set(InputSet::RouteUi),
-        )?
-        .add_systems(First, route.in_set(InputSet::RouteWorldUi))?;
+    let mut app = simulation::headless_app(&crate::test_support::cooked_room()?)?;
+    hud::install(&mut app, RenderTarget::PrimaryWindow)?;
+    prepare(&mut app);
     let mut samples = vec![];
     touch(&mut app, 101, Started, 170., 630.);
     touch(&mut app, 102, Started, 1030., 630.);
-    touch(&mut app, 103, Started, 560., 360.);
-    touch(&mut app, 104, Started, 500., 60.);
     record(&mut app, &mut samples);
     assert_eq!(
         owner(&app, 101),
@@ -230,24 +193,13 @@ fn four_contacts_cancel_resize_retirement_and_silent_fixed_replay() -> GameResul
         owner(&app, 102),
         Some(TouchOwner::VirtualControl(VirtualControlId(2)))
     );
-    assert_eq!(owner(&app, 103), Some(TouchOwner::WorldUi(UiRouteToken(3))));
-    assert_eq!(
-        owner(&app, 104),
-        Some(TouchOwner::ScreenUi(UiRouteToken(4)))
-    );
     let fixed = app.world().resource::<FixedActionState>();
     assert!(fixed.axis_2d(simulation::SCREEN_MOVE).x > 0.5 && fixed.just_pressed(simulation::FIRE));
     touch(&mut app, 102, Cancelled, 1030., 630.);
-    touch(&mut app, 103, Moved, 1030., 630.);
     record(&mut app, &mut samples);
     let fixed = app.world().resource::<FixedActionState>();
     assert!(!fixed.button(simulation::FIRE) && fixed.axis_2d(simulation::SCREEN_MOVE).x > 0.5);
-    assert!(
-        owner(&app, 102).is_none()
-            && [101, 103, 104]
-                .into_iter()
-                .all(|id| owner(&app, id).is_some())
-    );
+    assert!(owner(&app, 102).is_none() && owner(&app, 101).is_some());
     send(
         &mut app,
         InputEdgeKind::Window(InputWindowEvent::Resized {
@@ -399,5 +351,73 @@ fn gameplay_pad_and_ui_commands_survive_modal_capture() -> GameResult<()> {
             assert_eq!(fixed.axis_2d(simulation::MOVE), Vec2::ZERO);
         }
     }
+    Ok(())
+}
+
+#[test]
+fn resume_tick_rejects_west_start_and_f_resume() -> GameResult<()> {
+    for exact in [false, true] {
+        for pad in [false, true] {
+            let mut app = simulation::headless_app(&crate::test_support::cooked_room()?)?;
+            hud::install(&mut app, RenderTarget::PrimaryWindow)?;
+            {
+                let mut run = app.world_mut()?.resource_mut::<Run>();
+                run.phase = Phase::ChargeGate;
+                run.paused = true;
+            }
+            prepare(&mut app);
+            step(&mut app, exact);
+            if pad {
+                button(&mut app, GamepadButton::West);
+                button(&mut app, GamepadButton::Start);
+            } else {
+                for phase in [Pressed, Released] {
+                    send(
+                        &mut app,
+                        InputEdgeKind::Key {
+                            key: KeyCode::KeyF,
+                            phase,
+                        },
+                    );
+                }
+                app.world_mut()?.resource_mut::<ActionState>().pulse(
+                    VirtualActionPulse::new(SEAT, ActionId::new(simulation::RESUME)?)
+                        .with_context(command_context()),
+                );
+            }
+            step(&mut app, exact);
+            assert!(
+                !app.world()
+                    .resource::<FixedActionState>()
+                    .just_pressed(simulation::TERMINAL)
+            );
+            step(&mut app, exact);
+            let run = app.world().resource::<Run>();
+            assert!(!run.paused && run.phase == Phase::ChargeGate);
+        }
+    }
+    Ok(())
+}
+
+#[test]
+fn paused_tick_rejects_terminal_even_if_a_command_bypasses_physical_bindings() -> GameResult<()> {
+    let mut app = simulation::headless_app(&crate::test_support::cooked_room()?)?;
+    step(&mut app, true);
+    let world = app.world_mut()?;
+    {
+        let mut run = world.resource_mut::<Run>();
+        run.phase = Phase::ChargeGate;
+        run.paused = true;
+    }
+    for action in [simulation::TERMINAL, simulation::RESUME] {
+        world.resource_mut::<ActionState>().pulse(
+            VirtualActionPulse::new(SEAT, ActionId::new(action)?).with_context(command_context()),
+        );
+    }
+    step(&mut app, true);
+    let fixed = app.world().resource::<FixedActionState>();
+    assert!(fixed.just_pressed_in(&command_context(), simulation::TERMINAL));
+    let run = app.world().resource::<Run>();
+    assert!(!run.paused && run.phase == Phase::ChargeGate);
     Ok(())
 }

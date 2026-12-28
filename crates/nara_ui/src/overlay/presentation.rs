@@ -71,8 +71,9 @@ impl FretOverlay {
                 if let Some(window) = window {
                     surface.document.inner.observation.presentation =
                         crate::UiPresentationSnapshot {
-                            geometry_valid: true,
-                            layout_revision: surface.document.layout_revision(),
+                            geometry_valid: record.layout_revision
+                                == surface.document.layout_revision(),
+                            layout_revision: record.layout_revision,
                             frame_index: stamp.frame_index,
                             presentation_sequence: stamp
                                 .submission_id

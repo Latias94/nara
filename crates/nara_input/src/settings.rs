@@ -253,6 +253,7 @@ impl InputSettingsModel {
         saved: InputSettingsOverrides,
     ) -> Result<Self, ActionMapError> {
         let definition = defaults.compile_overrides(&saved.bindings, defaults.limits())?;
+        crate::navigation::validate_navigation(&definition)?;
         let mut model = Self::new(saved.seat, definition);
         let profile = saved
             .calibration
@@ -474,6 +475,7 @@ impl InputSettingsModel {
                         d.is_binding_active(*i)
                             && b.context.as_str() == crate::NAVIGATION_CONTEXT
                             && b.action.as_str() == "ui.cancel"
+                            && crate::navigation::is_executable_navigation_binding(b)
                     })
                     .map(|(_, b)| b.input)
                     .collect(),

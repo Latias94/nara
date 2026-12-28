@@ -1,5 +1,7 @@
 //! Privacy allowlist. Keep labels, text, composition data and binding values out of these records.
 use crate::Ui;
+use std::collections::HashMap;
+pub(crate) const CAPTURE_LIMIT: usize = 16;
 use nara_ecs::Resource;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
@@ -28,7 +30,7 @@ pub struct UiVirtualizationSnapshot {
     pub first_visible: Option<u64>,
 }
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Hash)]
 pub struct UiImeSnapshot {
     pub enabled: bool,
     pub composing: bool,
@@ -36,7 +38,7 @@ pub struct UiImeSnapshot {
     pub client_current: bool,
 }
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Hash)]
 pub struct UiPresentationSnapshot {
     pub geometry_valid: bool,
     pub geometry_revision: u64,
@@ -117,6 +119,10 @@ pub struct UiCausalSnapshot {
     pub seat: u32,
     pub surface_id: Option<u64>,
     pub surfaces: Vec<UiSurfaceSummary>,
+    pub surfaces_total: usize,
+    pub surfaces_truncated: usize,
+    pub diagnostics_total: usize,
+    pub diagnostics_truncated: usize,
     pub focus: UiFocusSnapshot,
     pub virtualization: UiVirtualizationSnapshot,
     pub ime: UiImeSnapshot,
@@ -133,6 +139,9 @@ impl UiCausalSnapshot {
 #[derive(Default, Resource)]
 pub struct UiCausalState {
     snapshot: UiCausalSnapshot,
+    menus: HashMap<(WindowId, InputSeatId), (UiId, UiFocusSnapshot)>,
+    revision: u64,
+    capture_version: Option<u64>,
     decisions: Vec<UiWhyDecision>,
 }
 
@@ -159,25 +168,47 @@ use nara_window::WindowId;
 pub(crate) struct DocumentObservation {
     pub(crate) presentation: UiPresentationSnapshot,
     pub(crate) ime: UiImeSnapshot,
-    pub(crate) hit: std::sync::Mutex<Option<UiWhyDecision>>,
+    hit: Option<HitRecord>,
+    pub(crate) scope: u64,
+    pub(crate) diagnostic_revision: u64,
+    pub(crate) diagnostic_total: usize,
     pub(crate) diagnostics: Vec<UiBindingDiagnosticSummary>,
 }
+#[derive(Debug)]
+struct HitRecord {
+    decision: UiWhyDecision,
+    sequence: u64,
+    scope: u64,
+    seat: SeatId,
+    focus: Option<NodeId>,
+}
 impl UiDocument {
-    pub(crate) fn hit_decision(
-        &self,
-        node: Option<NodeId>,
-        consumed: bool,
-        stale: bool,
-        requested: Option<u64>,
-    ) {
+    pub(crate) fn invalidate_hit(&mut self, seat: InputSeatId, scope: u64) {
+        let obs = &mut self.inner.observation;
+        if obs
+            .hit
+            .as_ref()
+            .is_some_and(|h| h.seat == SeatId(seat.get()))
+        {
+            obs.hit = None;
+        }
+        if obs.hit.is_none() {
+            obs.scope = scope;
+        }
+    }
+    fn current_hit(&self, seat: SeatId) -> Option<&HitRecord> {
+        self.inner.observation.hit.as_ref().filter(|hit| {
+            hit.seat == seat
+                && hit.scope == self.inner.observation.scope
+                && hit.decision.current_geometry == Some(self.layout_revision())
+                && hit.focus == self.tree().focused_for_seat(seat)
+        })
+    }
+    pub(crate) fn hit_decision(&mut self, node: Option<NodeId>, consumed: bool, seat: SeatId) {
         let tree = self.tree();
         let id = tree.semantics_id(node.unwrap_or(self.root()));
         let mut decision = self.decision(id, node);
-        decision.requested_geometry = requested;
-        decision.decision = if stale {
-            decision.reason = UiWhyReason::StaleGeometry;
-            UiWhyDecisionKind::HitRejected
-        } else if node.is_none() {
+        decision.decision = if node.is_none() {
             decision.reason = UiWhyReason::NoTarget;
             UiWhyDecisionKind::Miss
         } else if consumed {
@@ -187,7 +218,13 @@ impl UiDocument {
         } else {
             UiWhyDecisionKind::Hit
         };
-        *self.inner.observation.hit.lock().unwrap() = Some(decision);
+        self.inner.observation.hit = Some(HitRecord {
+            decision,
+            seat,
+            focus: tree.focused_for_seat(seat),
+            scope: self.inner.observation.scope,
+            sequence: crate::collection::identity(),
+        });
     }
     fn decision(&self, id: u64, node: Option<NodeId>) -> UiWhyDecision {
         let tree = self.tree();
@@ -251,19 +288,47 @@ impl UiCausalState {
             restore_node_id: restore,
             ..Default::default()
         };
+        self.revision = crate::collection::identity();
+        if let Some((surface, _)) = top {
+            self.menus
+                .insert((window, seat), (surface, self.snapshot.focus));
+        } else {
+            self.menus.remove(&(window, seat));
+            if let Some(&(w, s)) = self.menus.keys().min_by_key(|(w, s)| (w.get(), s.get())) {
+                self.snapshot.window = w.get();
+                self.snapshot.seat = s.get();
+            }
+        }
     }
 }
 impl Ui {
     pub fn causal_snapshot(&self) -> UiCausalSnapshot {
+        let s = &self.causal.snapshot;
+        self.capture(None, WindowId::new(s.window), InputSeatId::new(s.seat))
+    }
+    pub fn causal_snapshot_for(&self, window: WindowId, seat: InputSeatId) -> UiCausalSnapshot {
+        self.capture(Some(window), window, seat)
+    }
+    fn capture(
+        &self,
+        filter: Option<WindowId>,
+        window: WindowId,
+        seat: InputSeatId,
+    ) -> UiCausalSnapshot {
         let surfaces = self.surfaces.borrow();
         if surfaces.is_empty() {
             return UiCausalSnapshot::unavailable();
         }
-        let mut s = self.causal.snapshot();
-        if s.surface_id
-            .is_some_and(|id| !surfaces.contains_key(&UiId(id)))
+        let mut s = UiCausalSnapshot {
+            window: window.get(),
+            seat: seat.get(),
+            ..Default::default()
+        };
+        if let Some(&(id, focus)) = self.causal.menus.get(&(window, seat))
+            && surfaces.contains_key(&id)
         {
-            s = UiCausalSnapshot::default();
+            s.surface_id = Some(id.raw());
+            s.focus = focus;
         }
         s.available = true;
         let seat = SeatId(s.seat);
@@ -273,21 +338,18 @@ impl Ui {
             let doc = &surface.document;
             let tree = doc.tree();
             let visible = surface.world.visible;
-            s.surfaces.push(UiSurfaceSummary {
-                surface_id: id.raw(),
-                layout_revision: doc.layout_revision(),
-                node_count: tree.len() as u32,
-                visible,
-            });
-            s.binding_diagnostics
-                .extend_from_slice(&doc.inner.observation.diagnostics);
+            if filter.is_some_and(|w| surface.presented.is_some_and(|p| p.window != w)) {
+                continue;
+            }
+            s.surfaces_total += 1;
+            s.diagnostics_total += doc.inner.observation.diagnostic_total;
             let rank = if Some(id.raw()) == s.surface_id {
                 6
             } else if doc.inner.observation.ime.client_current {
                 5
             } else if tree.focused_for_seat(seat).is_some() {
                 4
-            } else if doc.inner.observation.hit.lock().unwrap().is_some() {
+            } else if doc.current_hit(seat).is_some() {
                 3
             } else if visible {
                 2
@@ -302,6 +364,39 @@ impl Ui {
         let Some((id, surface)) = selected else {
             return s;
         };
+        for (&key, entry) in
+            std::iter::once((&id, surface)).chain(surfaces.iter().filter(|(key, entry)| {
+                **key != id
+                    && !filter.is_some_and(|w| entry.presented.is_some_and(|p| p.window != w))
+            }))
+        {
+            let doc = &entry.document;
+            if s.surfaces.len() < CAPTURE_LIMIT {
+                s.surfaces.push(UiSurfaceSummary {
+                    surface_id: key.raw(),
+                    layout_revision: doc.layout_revision(),
+                    node_count: doc.tree().len() as u32,
+                    visible: entry.world.visible,
+                });
+            }
+            s.binding_diagnostics.extend(
+                doc.inner
+                    .observation
+                    .diagnostics
+                    .iter()
+                    .take(CAPTURE_LIMIT - s.binding_diagnostics.len())
+                    .copied(),
+            );
+            if s.surfaces.len() == CAPTURE_LIMIT
+                && s.binding_diagnostics.len() >= s.diagnostics_total.min(CAPTURE_LIMIT)
+            {
+                break;
+            }
+        }
+        s.surfaces_truncated = s.surfaces_total - s.surfaces.len();
+        s.diagnostics_truncated = s
+            .diagnostics_total
+            .saturating_sub(s.binding_diagnostics.len());
         let doc = &surface.document;
         let tree = doc.tree();
         s.surface_id = Some(id.raw());
@@ -324,7 +419,7 @@ impl Ui {
                 s.presentation.layout_revision == doc.layout_revision();
         }
         s.ime = doc.inner.observation.ime;
-        if let Some(node) = tree.ime_target_for_seat(doc.root(), SeatId::PRIMARY) {
+        if let Some(node) = tree.ime_target_for_seat(doc.root(), seat) {
             s.ime.composing = tree.marked_range_utf16(node).is_some();
             #[cfg(not(feature = "wgpu"))]
             {
@@ -358,13 +453,9 @@ impl Ui {
         let active = UiId(s.surface_id?);
         let doc = &surfaces.get(&active)?.document;
         let mut d = if let Some(hit) = doc
-            .inner
-            .observation
-            .hit
-            .lock()
-            .unwrap()
-            .as_ref()
-            .filter(|d| d.target_id == target_id)
+            .current_hit(SeatId(s.seat))
+            .map(|h| &h.decision)
+            .filter(|d| d.target_id == target_id && s.focus.node_id != Some(target_id))
         {
             hit.clone()
         } else if let Some(node) = doc.tree().node_for_semantics_id(target_id) {
@@ -401,18 +492,64 @@ impl Ui {
 /// Publish a bounded, text-free copy for ECS readers after menu cleanup. Direct
 /// access through Ui also observes changes made after the last scheduled frame.
 pub(crate) fn publish(ui: nara_ecs::NonSend<Ui>, mut state: nara_ecs::ResMut<UiCausalState>) {
+    use std::hash::{DefaultHasher, Hash, Hasher};
+    let mut version = DefaultHasher::new();
+    ui.causal.revision.hash(&mut version);
+    let seat = SeatId(ui.causal.snapshot.seat);
+    for (id, surface) in ui.surfaces.borrow().iter() {
+        let doc = &surface.document;
+        let obs = &doc.inner.observation;
+        (
+            id.raw(),
+            doc.contract_revision(),
+            doc.layout_revision(),
+            doc.prepared_revision() != 0,
+            doc.tree().len(),
+            surface.world.visible,
+            obs.diagnostic_revision,
+            obs.ime,
+            obs.presentation.layout_revision,
+            obs.presentation.geometry_valid,
+        )
+            .hash(&mut version);
+        doc.tree().focused_for_seat(seat).hash(&mut version);
+        obs.hit.as_ref().map(|hit| hit.sequence).hash(&mut version);
+        surface.presented.map(|p| p.window.get()).hash(&mut version);
+        for (_, frame) in doc.inner.collections.frames.values() {
+            (
+                frame.total,
+                frame.visible,
+                frame.mounted,
+                frame.pinned,
+                frame.first_visible,
+            )
+                .hash(&mut version);
+        }
+    }
+    let version = version.finish();
+    if state.capture_version == Some(version) {
+        // Presentation advances even while the tree, bindings and focus are unchanged.
+        if let Some(id) = state.snapshot.surface_id
+            && let Some(surface) = ui.surfaces.borrow().get(&UiId(id))
+            && let Some(frame) = surface.presented
+        {
+            let mut current = surface.document.inner.observation.presentation;
+            current.frame_index = frame.frame_index;
+            current.geometry_valid &= current.layout_revision == surface.document.layout_revision();
+            if state.snapshot.presentation != current {
+                state.snapshot.presentation = current;
+            }
+        }
+        return;
+    }
+    state.capture_version = Some(version);
     let snapshot = ui.causal_snapshot();
     state.decisions.clear();
     let hit = snapshot.surface_id.and_then(|id| {
         let surfaces = ui.surfaces.borrow();
         let doc = &surfaces.get(&UiId(id))?.document;
-        doc.inner
-            .observation
-            .hit
-            .lock()
-            .unwrap()
-            .as_ref()
-            .map(|d| d.target_id)
+        doc.current_hit(SeatId(snapshot.seat))
+            .map(|h| h.decision.target_id)
     });
     for target in [snapshot.focus.node_id, hit].into_iter().flatten() {
         if state.why(target).is_none()

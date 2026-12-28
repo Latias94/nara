@@ -291,17 +291,28 @@ impl PhysicalInput {
     }
 }
 
-#[allow(clippy::too_many_arguments)]
-pub(crate) fn project_input(
-    mut incoming: ResMut<Messages<InputEdge>>,
-    mut physical: ResMut<PhysicalInput>,
-    mut frame: ResMut<InputFrame>,
-    mut keyboard: ResMut<ButtonInput<KeyCode>>,
-    mut mouse: ResMut<ButtonInput<MouseButton>>,
-    mut pointers: ResMut<PointerState>,
-    mut active: ResMut<ActiveInputDevice>,
-    mut ledger: ResMut<crate::InputCorrelationLedger>,
-) {
+#[derive(nara_ecs::SystemParam)]
+pub(crate) struct ProjectionInputs<'w> {
+    incoming: ResMut<'w, Messages<InputEdge>>,
+    physical: ResMut<'w, PhysicalInput>,
+    frame: ResMut<'w, InputFrame>,
+    keyboard: ResMut<'w, ButtonInput<KeyCode>>,
+    mouse: ResMut<'w, ButtonInput<MouseButton>>,
+    pointers: ResMut<'w, PointerState>,
+    active: ResMut<'w, ActiveInputDevice>,
+    ledger: ResMut<'w, crate::InputCorrelationLedger>,
+}
+pub(crate) fn project_input(params: ProjectionInputs<'_>) {
+    let ProjectionInputs {
+        mut incoming,
+        mut physical,
+        mut frame,
+        mut keyboard,
+        mut mouse,
+        mut pointers,
+        mut active,
+        mut ledger,
+    } = params;
     if frame.projected {
         return;
     }

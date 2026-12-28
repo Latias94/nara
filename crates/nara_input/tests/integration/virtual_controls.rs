@@ -291,3 +291,115 @@ fn fixed_replay_needs_no_touch_layout() {
         assert_eq!(step(&mut playback).snapshot(), expected);
     }
 }
+
+#[test]
+fn queued_samples_cannot_cross_removal_or_reinstallation() {
+    use nara_ecs::{IntoScheduleConfigs, Res, ResMut};
+    for reinstall in [false, true] {
+        let mut app = fixture(StickAnchorMode::Fixed);
+        app.add_systems(
+            nara_app::FrameIntent,
+            (move |mut controls: ResMut<VirtualControls>,
+                   maps: Res<ActionMaps>,
+                   mut actions: ResMut<ActionState>| {
+                assert!(
+                    controls
+                        .owner(TouchKey {
+                            window: W,
+                            seat: A,
+                            id: 7
+                        })
+                        .is_some()
+                );
+                controls.remove(W, A, VirtualControlId(1), &mut actions);
+                if reinstall {
+                    let region = TouchRegion {
+                        min: Vec2::ZERO,
+                        max: Vec2::splat(200.),
+                    };
+                    controls
+                        .install(
+                            VirtualControlLayout {
+                                window: W,
+                                seat: A,
+                                geometry_revision: 1,
+                                usable: region,
+                                controls: vec![VirtualControl {
+                                    id: VirtualControlId(1),
+                                    action: ActionId::new("fire").unwrap(),
+                                    context: ActionContext::gameplay(),
+                                    region,
+                                    kind: VirtualControlKind::Button(Default::default()),
+                                }],
+                            },
+                            &maps,
+                            &mut actions,
+                        )
+                        .unwrap();
+                }
+            })
+            .after(InputSet::RouteVirtualControls)
+            .before(InputSet::CalibrateInput),
+        )
+        .unwrap();
+        touch(&mut app, 7, Started, 120.);
+        let fixed = step(&mut app);
+        assert!(!fixed.just_pressed("fire") && !fixed.pressed("fire"));
+    }
+}
+#[test]
+fn touch_contribution_reaches_fixed_why() {
+    let mut app = fixture(StickAnchorMode::Fixed);
+    let world = app.world_mut().unwrap();
+    let id = world
+        .resource_mut::<InputCorrelationLedger>()
+        .allocate()
+        .unwrap();
+    world.write_message(
+        InputEdge::new(
+            W,
+            A,
+            InputEdgeKind::Touch {
+                id: 4,
+                phase: Started,
+                position: Vec2::new(120., 50.),
+                force: None,
+            },
+        )
+        .with_correlation(id),
+    );
+    assert!(step(&mut app).just_pressed("fire"));
+    let record = app
+        .world()
+        .resource::<InputCorrelationLedger>()
+        .records(id)
+        .find(|r| r.contribution_id.is_some())
+        .unwrap();
+    let why = app
+        .world()
+        .resource::<InputCausalState>()
+        .why(record.edge_id)
+        .unwrap();
+    assert_eq!(why.source_device, InputEventDevice::Touch);
+    assert_eq!(why.consumed_by, InputConsumptionOwner::VirtualControls);
+    assert!(why.fixed_action_emitted);
+}
+
+#[test]
+fn earlier_viewport_change_preserves_layout_for_last_resize_in_batch() {
+    let mut app = fixture(StickAnchorMode::Fixed);
+    for geometry_revision in [0, 1] {
+        send(
+            &mut app,
+            InputEdgeKind::Window(InputWindowEvent::ViewportMetricsChanged {
+                geometry_revision,
+                logical_width: 400.,
+                logical_height: 100.,
+                usable_min: [10., 0.],
+                usable_max: [400., 100.],
+            }),
+        );
+    }
+    touch(&mut app, 2, Started, 120.);
+    assert!(step(&mut app).just_pressed("fire"));
+}

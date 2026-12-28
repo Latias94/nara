@@ -125,6 +125,7 @@ impl<K: Clone + Hash + Eq> UiCollection<K> {
             stats.mounted = self.pool.len();
             return self.finish_frame(doc, source, &axis, stats, None, false);
         }
+        doc.capture_row_actions();
         let action = doc
             .data_mut()
             .action_interner_mut()
@@ -228,6 +229,26 @@ impl<K: Clone + Hash + Eq> UiCollection<K> {
         if tree.children(self.canvas) != order {
             tree.reorder_children(self.canvas, &order)
                 .map_err(|_| UiCollectionError::InvalidOwner)?;
+        }
+        let registry = &mut doc.inner.collections;
+        registry.rows.retain(|_, r| r.collection != self.id);
+        for (key, node) in self.pool.slots() {
+            let row = &self.resident[key];
+            registry.rows.insert(
+                node,
+                pool::MountedRow {
+                    collection: self.id,
+                    logical: row.logical,
+                    slot: self
+                        .pool
+                        .slot_token(key)
+                        .ok_or(UiCollectionError::StaleLease)?,
+                    generation: revision.generation,
+                    revision: row.revision,
+                    endpoint: (self.config.window, self.config.seat),
+                    scope: self.config.scope,
+                },
+            );
         }
         stats.mounted = self.pool.len();
         self.finish_frame(doc, source, &axis, stats, recovery, reset || reordered)

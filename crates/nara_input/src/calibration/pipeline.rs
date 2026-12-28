@@ -382,17 +382,32 @@ fn push_update(
     }
 }
 
-#[allow(clippy::too_many_arguments)]
-pub(crate) fn calibrate_input(
-    mut frame: ResMut<InputFrame>,
-    maps: Res<crate::ActionMaps>,
-    actions: Res<crate::ActionState>,
-    profiles: Res<DeviceCalibrations>,
-    pointers: Res<PointerState>,
-    clock: Res<RealTime>,
-    mut output: ResMut<CalibratedInput>,
-    #[cfg(feature = "gamepad")] gamepads: Option<Res<crate::native_gamepad::GamepadDevices>>,
-) {
+#[derive(nara_ecs::SystemParam)]
+pub(crate) struct CalibrationInputs<'w> {
+    frame: ResMut<'w, InputFrame>,
+    maps: Res<'w, crate::ActionMaps>,
+    actions: Res<'w, crate::ActionState>,
+    profiles: Res<'w, DeviceCalibrations>,
+    pointers: Res<'w, PointerState>,
+    clock: Res<'w, RealTime>,
+    output: ResMut<'w, CalibratedInput>,
+    #[cfg(feature = "gamepad")]
+    gamepads: Option<Res<'w, crate::native_gamepad::GamepadDevices>>,
+    controls: Res<'w, crate::VirtualControls>,
+}
+pub(crate) fn calibrate_input(params: CalibrationInputs<'_>) {
+    let CalibrationInputs {
+        mut frame,
+        maps,
+        actions,
+        profiles,
+        pointers,
+        clock,
+        mut output,
+        #[cfg(feature = "gamepad")]
+        gamepads,
+        controls,
+    } = params;
     if frame.resolved {
         return;
     }
@@ -437,7 +452,10 @@ pub(crate) fn calibrate_input(
 
     for (index, edge) in frame.edges().iter().enumerate() {
         let consumed = frame.is_consumed(index);
-        if frame.virtual_samples.contains_key(&index)
+        if frame
+            .virtual_samples
+            .get(&index)
+            .is_some_and(|s| controls.current(s))
             && crate::virtual_controls::valid_sequence(
                 &maps,
                 edge.seat,

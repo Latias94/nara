@@ -118,3 +118,66 @@ fn independent_press_and_motion_restore() {
         assert_eq!(doc.tree().text_style(node), Some(&style));
     }
 }
+
+#[test]
+fn dialogue_trigger_is_bound_to_enabled_choice_and_live_presentation() {
+    let (doc, node) = panel();
+    let mut ui = Ui::default();
+    let id = ui.mount_overlay(doc);
+    let mut doc = ui.document_mut(id).unwrap();
+    let mut line = line(DialogueRichContent::plain("Talk"), DialogueMotion::None);
+    line.choices.push(DialogueChoiceView {
+        choice_id: 8,
+        label: DialogueRichContent::plain("Yes"),
+        enabled: true,
+    });
+    let mut binding = doc.begin_dialogue(node, &line).unwrap();
+    let root = doc.root();
+    let button = doc
+        .focus_tree()
+        .spawn_child(root, fret_core::NodeKind::Box, Default::default())
+        .unwrap();
+    let choose = DialogueIntent::SelectChoice { choice_id: 8 };
+    for intent in [choose, DialogueIntent::RequestSkip] {
+        binding.bind_action(&mut doc, button, intent).unwrap();
+        assert!(doc.focus_tree().activate_semantic(root, button));
+        let action = doc.drain_actions().pop().unwrap();
+        let fret_core::UiAction::Trigger {
+            action: trigger, ..
+        } = action
+        else {
+            panic!()
+        };
+        let event = UiActionEvent {
+            ui: id,
+            name: doc
+                .data()
+                .action_interner()
+                .resolve(trigger)
+                .map(str::to_owned),
+            action,
+        };
+        let command = if intent == choose {
+            DialogueCommand::SelectChoice {
+                presentation: line.identity,
+                choice_id: 8,
+            }
+        } else {
+            DialogueCommand::RequestSkip {
+                presentation: line.identity,
+            }
+        };
+        assert_eq!(binding.handle_action(&doc, &line, &event), Some(command));
+        line.identity = DialoguePresentationId(2);
+        assert_eq!(binding.handle_action(&doc, &line, &event), None);
+        line.identity = DialoguePresentationId(1);
+        line.choices[0].enabled = false;
+        assert_eq!(
+            binding.handle_action(&doc, &line, &event),
+            (intent != choose).then_some(command)
+        );
+        line.choices[0].enabled = true;
+        binding.bind_action(&mut doc, button, intent).unwrap();
+        assert_eq!(binding.handle_action(&doc, &line, &event), None);
+    }
+}

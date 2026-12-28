@@ -132,8 +132,9 @@ impl UiDocument {
                 handler(tree, &mut self.inner.data, root, event)
             });
             if pointer {
-                self.hit_decision(response.target, response.consumed, false, None);
+                self.hit_decision(response.target, response.consumed, seat);
             }
+            self.capture_row_actions();
             return response;
         }
         let unclaimed_press = match event {
@@ -175,8 +176,9 @@ impl UiDocument {
             );
         }
         if pointer {
-            self.hit_decision(response.target, response.consumed, false, None);
+            self.hit_decision(response.target, response.consumed, seat);
         }
+        self.capture_row_actions();
         response
     }
 
@@ -206,8 +208,15 @@ impl UiDocument {
             })
     }
 
+    pub(crate) fn capture_row_actions(&mut self) {
+        let inner = &mut self.inner;
+        inner
+            .collections
+            .capture(&inner.tree, &inner.data, inner.contract_revision);
+    }
     /// Publishes queued edits and returns host actions from the settled surface.
     pub fn publish_actions(&mut self) -> Result<PublishedBatch, BlueprintError> {
+        self.capture_row_actions();
         let mut runtime = UiSurfaceRuntime::new(
             SurfaceFrame {
                 tree: &mut self.inner.tree,
@@ -219,13 +228,17 @@ impl UiDocument {
             &mut self.inner.controls,
         )
         .with_clock(self.inner.clock);
-        match self.inner.mount.as_mut().expect("live document mount") {
+        let batch = match self.inner.mount.as_mut().expect("live document mount") {
             DocumentMount::Bundle { mount, .. } => {
                 runtime.publish_with_bundles([], [&mut **mount], |_, _, _, _| {})
             }
             #[cfg(any(feature = "fret-source", feature = "fret-authoring"))]
             DocumentMount::Source(mount) => runtime.publish([&mut **mount], |_, _, _, _| {}),
+        };
+        if batch.is_ok() {
+            self.inner.collections.captured.clear();
         }
+        batch
     }
 
     /// Fret defers authored handlers until publication. Isolate earlier host input,
