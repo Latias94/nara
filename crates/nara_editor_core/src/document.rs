@@ -72,8 +72,8 @@ pub use prefab_stage::{
     MAX_PREFAB_STAGE_DEPTH, PrefabStageBreadcrumb, PrefabStageError, PrefabStageStack,
     PrefabVariantSummary,
 };
-pub(crate) use prefabs::prefab_references;
 pub use prefabs::{PrefabFieldOverride, PrefabLayerTarget, check_editable_field};
+pub(crate) use prefabs::{prefab_references, variant_relative_path};
 
 static NEXT_DOCUMENT_REVISION: AtomicU64 = AtomicU64::new(1);
 

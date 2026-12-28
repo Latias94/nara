@@ -104,9 +104,15 @@ pub struct ProposalStore {
     active_bytes: usize,
     recent: VecDeque<Arc<SceneCut>>,
     recent_bytes: usize,
-    query: Box<dyn SpatialQueryProvider>,
+    query: ProposalQueries,
     source_preview_active: bool,
     promotion: Option<PromotionReservation>,
+}
+
+// Select the local fast path once without changing the host provider contract.
+enum ProposalQueries {
+    Local(LocalSceneSpatialQuery),
+    Host(Box<dyn SpatialQueryProvider>),
 }
 
 struct PromotionReservation {
@@ -243,7 +249,10 @@ impl ProposalStore {
             active_bytes: 0,
             recent: VecDeque::new(),
             recent_bytes: 0,
-            query: Box::new(query),
+            query: match (&query as &dyn std::any::Any).downcast_ref::<LocalSceneSpatialQuery>() {
+                Some(local) => ProposalQueries::Local(*local),
+                None => ProposalQueries::Host(Box::new(query)),
+            },
             source_preview_active: false,
             promotion: None,
         }
@@ -348,7 +357,7 @@ impl ProposalStore {
             reserved_bytes,
         };
         let key = Assessment::new(session, self.source_preview_active);
-        let _ = entry.assess(&*self.query, session, &live, key, None);
+        let _ = entry.assess(&self.query, session, &live, key, None);
         let id = entry.proposal.proposal_id.clone();
         self.active_bytes += reserved_bytes;
         self.active.insert(id.clone(), entry);
@@ -369,7 +378,7 @@ impl ProposalStore {
         {
             let key = Assessment::new(session, self.source_preview_active);
             if entry.assessed != Some(key) {
-                let _ = entry.assess(&*self.query, session, &SceneView::new(session), key, None);
+                let _ = entry.assess(&self.query, session, &SceneView::new(session), key, None);
             }
         } else {
             entry.status.block(Block::new(
@@ -398,7 +407,7 @@ impl ProposalStore {
             entry.proposal.document_id == document && entry.assessed != Some(key)
         }) {
             let live = live.get_or_insert_with(|| SceneView::new(session));
-            let _ = entry.assess(&*self.query, session, live, key, None);
+            let _ = entry.assess(&self.query, session, live, key, None);
             if entry.status.state == State::Stale {
                 stale.push(id.clone());
             }
@@ -494,7 +503,7 @@ impl ProposalStore {
         let mut status = ProposalStatus::new(id, entry.proposal.document_id);
         status.assessed_scene_rev = Some(live.revision);
         if let Err(block) = status.review_spatial(
-            &*self.query,
+            &self.query,
             &before,
             &live.snapshot,
             baseline.preview_scene(),
@@ -556,7 +565,7 @@ impl ProposalStore {
         }
         let key = Assessment::new(session, self.source_preview_active);
         let result = entry.assess(
-            &*self.query,
+            &self.query,
             session,
             &SceneView::new(session),
             key,
@@ -677,7 +686,7 @@ fn already_decided() -> ProposalError {
 impl QueuedProposal {
     fn assess(
         &mut self,
-        query: &dyn SpatialQueryProvider,
+        query: &ProposalQueries,
         session: &EditorSession,
         live: &SceneView,
         key: Assessment,
@@ -1121,7 +1130,7 @@ impl ProposalStatus {
 
     fn review_spatial(
         &mut self,
-        query: &dyn SpatialQueryProvider,
+        query: &ProposalQueries,
         before: &AuthoringSpatialSnapshot,
         proposed: &AuthoringSpatialSnapshot,
         before_scene: &SceneDocument,
@@ -1130,6 +1139,7 @@ impl ProposalStatus {
     ) -> Result<(), Block> {
         let mut conflicts = Vec::new();
         let mut unknown = false;
+        let mut geometry = None;
         let ids: BTreeSet<_> = before
             .entities
             .iter()
@@ -1182,11 +1192,16 @@ impl ProposalStatus {
                     reachability: unknown,
                 }
             } else {
+                let provider: &dyn SpatialQueryProvider = match query {
+                    ProposalQueries::Local(local) => geometry
+                        .get_or_insert_with(|| super::query::SceneGeometry::new(*local, placement)),
+                    ProposalQueries::Host(host) => host.as_ref(),
+                };
                 PlacementChecks {
                     entity,
-                    support: query.support(placement),
-                    overlap: query.overlap(placement),
-                    reachability: query.reachability(placement),
+                    support: provider.support(placement),
+                    overlap: provider.overlap(placement),
+                    reachability: provider.reachability(placement),
                 }
             };
             for result in checks.results() {

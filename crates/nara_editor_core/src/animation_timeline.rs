@@ -465,23 +465,13 @@ impl AnimationTimelineSession {
     pub fn save(&mut self) -> Result<()> {
         let clip = self.to_clip()?;
         let text = clip.to_ron()?;
-        let name = self
-            .path
-            .file_name()
-            .and_then(|name| name.to_str())
-            .ok_or(Error::MissingFilename)?;
-        crate::asset_baseline::AssetBaseline::publish(
+        crate::asset_baseline::AssetBaseline::publish_edit(
             &mut self.baseline,
             &self.path,
-            name,
             text.as_bytes(),
-        )
-        .map_err(|error| match error.kind() {
-            std::io::ErrorKind::AlreadyExists | std::io::ErrorKind::NotFound => {
-                Error::ExternalModification(self.path.clone())
-            }
-            _ => Error::Io(error),
-        })?;
+            Error::MissingFilename,
+            Error::ExternalModification,
+        )?;
         self.fresh_key = None;
         self.saved = clip;
         self.dirty = false;

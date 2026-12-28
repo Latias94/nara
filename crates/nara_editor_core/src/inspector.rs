@@ -8,7 +8,10 @@ use nara_reflect::{
     ComponentSchemaCatalog, ComponentSchemaVersion, ComponentTypeId, ComponentValue,
     ComponentValueShape, KeyedListPatch, SetPatch, same_set_members,
 };
-use nara_scene::authoring::{SceneComponent, SceneDocument, SceneEntity, prefab::ExpandedScene};
+use nara_scene::authoring::{
+    SceneComponent, SceneDocument, SceneEntity,
+    prefab::{ExpandedScene, PrefabOverridePath},
+};
 
 use crate::{EditorCommand, EditorError, EditorSession, value_draft};
 
@@ -497,6 +500,24 @@ impl InspectorModel {
         component_value.canonicalize_path_with_schema(path, schema)
     }
 
+    fn patchable_field(
+        &self,
+        component: &ComponentTypeId,
+        path: &ComponentFieldPath,
+    ) -> Result<&InspectorField, EditorError> {
+        self.components
+            .iter()
+            .find(|entry| &entry.id == component)
+            .and_then(|entry| {
+                entry
+                    .fields
+                    .iter()
+                    .find(|field| field.schema.path() == path)
+            })
+            .filter(|field| field.patchable())
+            .ok_or_else(|| EditorError::ReadOnlyField(path.clone()))
+    }
+
     /// Constructs a schema-canonical `[key=...]` field edit targeting a specific keyed item
     /// across all currently inspected targets.
     pub fn edit_keyed_list_item_field(
@@ -507,18 +528,7 @@ impl InspectorModel {
         item_field: &ComponentFieldPath,
         value: ComponentValue,
     ) -> Result<EditorCommand, EditorError> {
-        let field = self
-            .components
-            .iter()
-            .find(|entry| &entry.id == component)
-            .and_then(|entry| {
-                entry
-                    .fields
-                    .iter()
-                    .find(|field| field.schema.path() == list_path)
-            })
-            .filter(|field| field.patchable())
-            .ok_or_else(|| EditorError::ReadOnlyField(list_path.clone()))?;
+        let field = self.patchable_field(component, list_path)?;
         if !matches!(
             unwrap_optional_shape(field.schema.shape()),
             ComponentValueShape::KeyedList { .. }
@@ -547,18 +557,7 @@ impl InspectorModel {
         path: &ComponentFieldPath,
         patch: InspectorPatch,
     ) -> Result<EditorCommand, EditorError> {
-        let field = self
-            .components
-            .iter()
-            .find(|entry| &entry.id == component)
-            .and_then(|entry| {
-                entry
-                    .fields
-                    .iter()
-                    .find(|field| field.schema.path() == path)
-            })
-            .filter(|field| field.patchable())
-            .ok_or_else(|| EditorError::ReadOnlyField(path.clone()))?;
+        let field = self.patchable_field(component, path)?;
         if !patch.accepts(field.schema.shape()) {
             return Err(ComponentCodecError::invalid_field(
                 path.to_string(),
@@ -590,11 +589,10 @@ impl InspectorModel {
                 .map(|row| (row.id, row))
                 .collect::<std::collections::HashMap<_, _>>()
         });
-        let rows: Vec<_> = requested
-            .iter()
+        let rows: Vec<_> = crate::models::unique_entities(requested.iter().copied())
             .filter_map(|id| match &entity_index {
-                Some(rows) => rows.get(id).copied(),
-                None => authored_row(scene, *id),
+                Some(rows) => rows.get(&id).copied(),
+                None => authored_row(scene, id),
             })
             .collect();
         let mut mounts = BTreeMap::new();
@@ -607,9 +605,8 @@ impl InspectorModel {
                 .find(|r| r.parent.is_none())
                 .map(|r| r.id)
         });
-        let variant_overrides = expansion.and_then(|(authored, expanded)| {
-            MountOverrides::from_variant(authored, expanded, registry)
-        });
+        let variant_overrides =
+            expansion.and_then(|(authored, _)| MountOverrides::from_variant(authored, registry));
         if let Some((authored, expanded)) = expansion {
             for row in &rows {
                 if let Some(origin) = expanded.provenance.get(&row.id) {
@@ -655,19 +652,8 @@ impl InspectorModel {
                         // descendant uses the variant's own sparse overrides & keyed_list_patches.
                         let vo = variant_overrides.as_ref()?;
                         let root = variant_root?;
-                        let rel_path = if row.id == root {
-                            Vec::new()
-                        } else if let Some(origin) = expanded.provenance.get(&row.id) {
-                            if origin.instance == root {
-                                origin.child_path.clone()
-                            } else {
-                                let mut cp = vec![origin.instance];
-                                cp.extend(origin.child_path.iter().copied());
-                                cp
-                            }
-                        } else {
-                            vec![row.id]
-                        };
+                        let rel_path =
+                            crate::document::variant_relative_path(expanded, root, row.id);
                         return Some(TargetPrefab {
                             asset: variant.base_prefab,
                             overrides: vo.paths.get(rel_path.as_slice()),
@@ -804,55 +790,47 @@ impl MountOverrides {
             })?
             .prefab
             .as_ref()?;
-        let mut paths = BTreeMap::<_, ComponentOverrides>::new();
-        for address in instance
-            .overrides
-            .keys()
-            .chain(instance.keyed_list_patches.keys())
-        {
-            if let Ok(path) = expanded.parse_override(mount, address, registry.catalog()) {
-                paths
-                    .entry(path.child_path().to_vec())
-                    .or_default()
-                    .entry(path.component().clone())
-                    .or_default()
-                    .push(path.field().clone());
-            }
-        }
-        Some(Self {
-            asset: instance.asset,
-            paths,
-        })
+        Some(Self::index(
+            instance.asset,
+            instance
+                .overrides
+                .keys()
+                .chain(instance.keyed_list_patches.keys()),
+            |address| {
+                expanded
+                    .parse_override(mount, address, registry.catalog())
+                    .ok()
+            },
+        ))
     }
 
-    fn from_variant(
-        authored: &SceneDocument,
-        _expanded: &ExpandedScene,
-        registry: &EditorRegistry,
-    ) -> Option<Self> {
+    fn from_variant(authored: &SceneDocument, registry: &EditorRegistry) -> Option<Self> {
         let variant = authored.variant.as_ref()?;
+        Some(Self::index(
+            variant.base_prefab,
+            variant
+                .overrides
+                .keys()
+                .chain(variant.keyed_list_patches.keys()),
+            |address| PrefabOverridePath::parse(address, registry.catalog()).ok(),
+        ))
+    }
+
+    fn index<'a>(
+        asset: AssetId,
+        addresses: impl Iterator<Item = &'a String>,
+        parse: impl Fn(&str) -> Option<PrefabOverridePath>,
+    ) -> Self {
         let mut paths = BTreeMap::<_, ComponentOverrides>::new();
-        for address in variant
-            .overrides
-            .keys()
-            .chain(variant.keyed_list_patches.keys())
-        {
-            if let Ok(path) = nara_scene::authoring::prefab::PrefabOverridePath::parse(
-                address,
-                registry.catalog(),
-            ) {
-                paths
-                    .entry(path.child_path().to_vec())
-                    .or_default()
-                    .entry(path.component().clone())
-                    .or_default()
-                    .push(path.field().clone());
-            }
+        for path in addresses.filter_map(|address| parse(address)) {
+            paths
+                .entry(path.child_path().to_vec())
+                .or_default()
+                .entry(path.component().clone())
+                .or_default()
+                .push(path.field().clone());
         }
-        Some(Self {
-            asset: variant.base_prefab,
-            paths,
-        })
+        Self { asset, paths }
     }
 }
 
@@ -1220,4 +1198,31 @@ fn summarize_by<'a>(
     } else {
         InspectorValue::Missing
     }
+}
+
+#[test]
+fn repeated_targets_keep_first_selection_order_and_one_sample_per_entity() {
+    use nara_reflect::Schema;
+    use nara_scene::Tags;
+    let registry = EditorRegistry::new([Tags::type_schema().unwrap()], Default::default()).unwrap();
+    let mut scene = SceneDocument::new("97270f99-fd97-483f-a605-a1e7acaea745".parse().unwrap());
+    let first = "fc46193e-2e80-4a44-934a-000000000001".parse().unwrap();
+    let second = "fc46193e-2e80-4a44-934a-000000000002".parse().unwrap();
+    for id in [first, second] {
+        let mut row = SceneEntity::new(id, "Actor");
+        row.set(&Tags::single("tag")).unwrap();
+        scene.entities.push(row);
+    }
+    let model = InspectorModel::new(&scene, &[second, first, second, first], &registry);
+    assert_eq!(model.targets, [second, first]);
+    let field = model.components[0].property_fields().next().unwrap();
+    assert_eq!(
+        field
+            .state
+            .targets
+            .iter()
+            .map(|sample| sample.entity)
+            .collect::<Vec<_>>(),
+        model.targets
+    );
 }

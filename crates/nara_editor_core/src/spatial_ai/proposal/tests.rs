@@ -400,3 +400,59 @@ fn implicit_order_reads_include_the_parent_and_transform_writes_validate_domains
         .contains(&parent)
     );
 }
+
+#[test]
+fn local_review_prepares_geometry_once_for_all_changed_entities() {
+    use super::super::query::SCENE_PREPARATIONS;
+    use nara_scene::components::Collider3dSource;
+    let registry = EditorRegistry::new(
+        [
+            Transform::type_schema().unwrap(),
+            Collider3dSource::type_schema().unwrap(),
+        ],
+        ComponentSchemaCatalog::default(),
+    )
+    .unwrap();
+    let before = SceneDocument::new("13299ef7-45b8-46c8-9c5e-0afe10539ae2".parse().unwrap());
+    let mut proposed = before.clone();
+    for (id, y) in [
+        ("eacc9233-14de-434b-b8ba-96a74e659710", 0.0),
+        ("eacc9233-14de-434b-b8ba-96a74e659711", 2.0),
+    ] {
+        let mut row = SceneEntity::new(id.parse().unwrap(), "Box");
+        row.set(&Transform::from_translation(Vec3::Y * y)).unwrap();
+        row.set(&Collider3dSource {
+            shape: "cuboid".into(),
+            half_extents: Vec3::ONE,
+            ..Default::default()
+        })
+        .unwrap();
+        proposed.entities.push(row);
+    }
+    let snapshot = |scene: &SceneDocument| {
+        AuthoringSpatialSnapshot::from_document_without_prefabs(scene.id, scene, registry.catalog())
+    };
+    let store = ProposalStore::default();
+    let start = SCENE_PREPARATIONS.get();
+    for iteration in 1..=2 {
+        let mut status = ProposalStatus::new("stack", before.id);
+        let _ = status.review_spatial(
+            &store.query,
+            &snapshot(&before),
+            &snapshot(&proposed),
+            &before,
+            &proposed,
+            None,
+        );
+        assert_eq!(status.placement_checks.len(), 2);
+        assert_eq!(
+            status.placement_checks[1].support,
+            SpatialQueryResult::Clear
+        );
+        assert_eq!(
+            status.placement_checks[1].overlap,
+            SpatialQueryResult::Clear
+        );
+        assert_eq!(SCENE_PREPARATIONS.get(), start + iteration);
+    }
+}

@@ -193,7 +193,7 @@ impl VerifyReport {
 pub fn verify_project(
     project: &Path,
     options: &VerifyOptions,
-    mut stop_requested: impl FnMut() -> bool,
+    stop_requested: impl FnMut() -> bool,
     mut build: impl FnMut(BuildEvent),
     mut output: impl FnMut(OutputLine),
 ) -> VerifyReport {
@@ -215,11 +215,7 @@ pub fn verify_project(
     }
     let run_static = options.suite.includes(VerifySuite::Static);
     let run_perf = options.suite.includes(VerifySuite::Perf);
-    let mut interrupted = false;
-    let mut stop = || {
-        interrupted = interrupted || stop_requested();
-        interrupted
-    };
+    let mut stop = crate::workflow::sticky_cancellation(stop_requested);
     if stop() {
         report.error("nara.verify.interrupted", "Verification was interrupted");
         return report.finish();

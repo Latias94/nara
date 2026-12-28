@@ -324,30 +324,81 @@ impl LocalSceneSpatialQuery {
 
 impl SpatialQueryProvider for LocalSceneSpatialQuery {
     fn support(&self, placement: PlacementQuery<'_>) -> SpatialQueryResult {
-        let entity = placement.entity.entity;
-        let frames = snapshot_world_affines(placement.proposed_scene, placement.proposed);
-        let target = match extract_entity_collider(placement.proposed_scene, &frames, entity) {
-            EntityColliderState::Resolved(collider) => collider,
-            EntityColliderState::Missing => {
-                return SpatialQueryResult::Unknown {
-                    reason: "entity has no authored 3D collider geometry".into(),
-                };
-            }
-            EntityColliderState::Sensor => return SpatialQueryResult::Clear,
-            EntityColliderState::ExternalMesh => {
-                return SpatialQueryResult::Unknown {
+        SceneGeometry::new(*self, placement).support(placement)
+    }
+
+    fn overlap(&self, placement: PlacementQuery<'_>) -> SpatialQueryResult {
+        SceneGeometry::new(*self, placement).overlap(placement)
+    }
+
+    fn reachability(&self, _: PlacementQuery<'_>) -> SpatialQueryResult {
+        SpatialQueryResult::Unknown {
+            reason: "no navigation mesh provider installed".into(),
+        }
+    }
+}
+
+/// The frame map is consumed during construction. Keep solid colliders in scene order
+/// for deterministic ray ties, and retain the disposition of non-solid targets.
+pub(super) struct SceneGeometry {
+    query: LocalSceneSpatialQuery,
+    colliders: Vec<LocalCollider3d>,
+    targets: BTreeMap<EntityUuid, Result<usize, SpatialQueryResult>>,
+}
+
+impl SceneGeometry {
+    pub(super) fn new(query: LocalSceneSpatialQuery, placement: PlacementQuery<'_>) -> Self {
+        let scene = placement.proposed_scene;
+        let frames = snapshot_world_affines(scene, placement.proposed);
+        let mut colliders = Vec::new();
+        let mut targets = BTreeMap::new();
+        for row in &scene.entities {
+            let entry = match build_entity_collider(row, frames.get(&row.id).copied().flatten()) {
+                EntityColliderState::Resolved(collider) => {
+                    let index = colliders.len();
+                    colliders.push(collider);
+                    Ok(index)
+                }
+                EntityColliderState::Missing => continue,
+                EntityColliderState::Sensor => Err(SpatialQueryResult::Clear),
+                EntityColliderState::ExternalMesh => Err(SpatialQueryResult::Unknown {
                     reason: "entity uses external mesh collider unavailable to local CPU query"
                         .into(),
-                };
-            }
-            EntityColliderState::Invalid(reason) => return SpatialQueryResult::Unknown { reason },
-        };
+                }),
+                EntityColliderState::Invalid(reason) => Err(SpatialQueryResult::Unknown { reason }),
+            };
+            targets.insert(row.id, entry);
+        }
+        Self {
+            query,
+            colliders,
+            targets,
+        }
+    }
 
-        let others: Vec<_> = extract_scene_colliders_with_frames(placement.proposed_scene, &frames)
-            .into_iter()
-            .filter(|collider| collider.entity != entity)
-            .collect();
-        if others.is_empty() {
+    fn target(&self, entity: EntityUuid) -> Result<&LocalCollider3d, SpatialQueryResult> {
+        match self.targets.get(&entity) {
+            Some(Ok(index)) => Ok(&self.colliders[*index]),
+            Some(Err(result)) => Err(result.clone()),
+            None => Err(SpatialQueryResult::Unknown {
+                reason: "entity has no authored 3D collider geometry".into(),
+            }),
+        }
+    }
+}
+
+impl SpatialQueryProvider for SceneGeometry {
+    fn reachability(&self, placement: PlacementQuery<'_>) -> SpatialQueryResult {
+        self.query.reachability(placement)
+    }
+
+    fn support(&self, placement: PlacementQuery<'_>) -> SpatialQueryResult {
+        let entity = placement.entity.entity;
+        let target = match self.target(entity) {
+            Ok(target) => target,
+            Err(result) => return result,
+        };
+        if self.colliders.len() <= 1 {
             return SpatialQueryResult::Unknown {
                 reason: "no other solid support geometry in scene".into(),
             };
@@ -363,8 +414,8 @@ impl SpatialQueryProvider for LocalSceneSpatialQuery {
                 reason: "could not construct downward support ray".into(),
             };
         };
-        let max_dist = self.max_support_gap.max(0.0) + lift;
-        if let Some(hit) = raycast_colliders(&others, ray, max_dist, Some(entity))
+        let max_dist = self.query.max_support_gap.max(0.0) + lift;
+        if let Some(hit) = raycast_colliders(&self.colliders, ray, max_dist, Some(entity))
             && hit.normal.y >= 0.5
         {
             return SpatialQueryResult::Clear;
@@ -372,44 +423,29 @@ impl SpatialQueryProvider for LocalSceneSpatialQuery {
         SpatialQueryResult::Conflict {
             detail: format!(
                 "no supporting surface within {:.2}m below entity",
-                self.max_support_gap
+                self.query.max_support_gap
             ),
         }
     }
 
     fn overlap(&self, placement: PlacementQuery<'_>) -> SpatialQueryResult {
         let entity = placement.entity.entity;
-        let frames = snapshot_world_affines(placement.proposed_scene, placement.proposed);
-        let target = match extract_entity_collider(placement.proposed_scene, &frames, entity) {
-            EntityColliderState::Resolved(collider) => collider,
-            EntityColliderState::Missing => {
-                return SpatialQueryResult::Unknown {
-                    reason: "entity has no authored 3D collider geometry".into(),
-                };
-            }
-            EntityColliderState::Sensor => return SpatialQueryResult::Clear,
-            EntityColliderState::ExternalMesh => {
-                return SpatialQueryResult::Unknown {
-                    reason: "entity uses external mesh collider unavailable to local CPU query"
-                        .into(),
-                };
-            }
-            EntityColliderState::Invalid(reason) => return SpatialQueryResult::Unknown { reason },
+        let target = match self.target(entity) {
+            Ok(target) => target,
+            Err(result) => return result,
         };
-
-        let others = extract_scene_colliders_with_frames(placement.proposed_scene, &frames);
         let mut uncertain = false;
         let mut deepest: Option<(EntityUuid, String, f32)> = None;
-        for other in &others {
+        for other in &self.colliders {
             if other.entity == entity {
                 continue;
             }
             let depth = shapes_overlap_depth(&target.shape, &other.shape);
-            if depth > self.overlap_tolerance && (target.sheared || other.sheared) {
+            if depth > self.query.overlap_tolerance && (target.sheared || other.sheared) {
                 uncertain = true;
                 continue;
             }
-            if depth > self.overlap_tolerance
+            if depth > self.query.overlap_tolerance
                 && deepest.as_ref().is_none_or(|(_, _, best)| depth > *best)
             {
                 deepest = Some((other.entity, other.name.clone(), depth));
@@ -425,12 +461,6 @@ impl SpatialQueryProvider for LocalSceneSpatialQuery {
             }
         } else {
             SpatialQueryResult::Clear
-        }
-    }
-
-    fn reachability(&self, _: PlacementQuery<'_>) -> SpatialQueryResult {
-        SpatialQueryResult::Unknown {
-            reason: "no navigation mesh provider installed".into(),
         }
     }
 }
@@ -530,10 +560,17 @@ fn classify_clearance_block(outward_normal: Vec3) -> ClearanceBlockKind {
     }
 }
 
+#[cfg(test)]
+thread_local! {
+    pub(super) static SCENE_PREPARATIONS: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+}
+
 fn snapshot_world_affines(
     scene: &SceneDocument,
     snapshot: &AuthoringSpatialSnapshot,
 ) -> BTreeMap<EntityUuid, Option<Affine3A>> {
+    #[cfg(test)]
+    SCENE_PREPARATIONS.set(SCENE_PREPARATIONS.get() + 1);
     let frames = snapshot
         .entities
         .iter()
@@ -619,17 +656,6 @@ fn extract_scene_colliders_with_frames(
             }
         })
         .collect()
-}
-
-fn extract_entity_collider(
-    scene: &SceneDocument,
-    frames: &BTreeMap<EntityUuid, Option<Affine3A>>,
-    entity: EntityUuid,
-) -> EntityColliderState {
-    let Some(row) = scene.entities.iter().find(|row| row.id == entity) else {
-        return EntityColliderState::Missing;
-    };
-    build_entity_collider(row, frames.get(&entity).copied().flatten())
 }
 
 fn build_entity_collider(row: &SceneEntity, frame: Option<Affine3A>) -> EntityColliderState {
@@ -1009,79 +1035,62 @@ fn segment_to_shape(
                 consider(0.5 * (t_enter + t_exit));
             }
 
-            // Golden-section search over [0, 1] minimizes the convex distance function globally.
-            const INV_PHI: f32 = 0.618_033_95;
-            let mut lo = 0.0_f32;
-            let mut hi = 1.0_f32;
-            let mut c = hi - INV_PHI * (hi - lo);
-            let mut d = lo + INV_PHI * (hi - lo);
-            let mut fc = eval(c);
-            let mut fd = eval(d);
-            for _ in 0..32 {
-                if fc.1.signed_distance <= fd.1.signed_distance {
-                    hi = d;
-                    d = c;
-                    fd = fc;
-                    c = hi - INV_PHI * (hi - lo);
-                    fc = eval(c);
-                } else {
-                    lo = c;
-                    c = d;
-                    fc = fd;
-                    d = lo + INV_PHI * (hi - lo);
-                    fd = eval(d);
-                }
-            }
-            consider(0.5 * (lo + hi));
-            if fc.1.signed_distance < best.1.signed_distance {
-                best = fc;
-            }
-            if fd.1.signed_distance < best.1.signed_distance {
-                best = fd;
-            }
-            best
+            // Preserve midpoint-first ties for the box slab candidates.
+            let [fc, fd, mid] = golden_section(eval);
+            closest_contact(best, [mid, fc, fd])
         }
         LocalColliderShape3d::Cylinder { .. } => {
             let eval = |t: f32| {
                 let pt = seg_a.lerp(seg_b, t);
                 (pt, point_to_shape(pt, shape))
             };
-            const INV_PHI: f32 = 0.618_033_95;
-            let mut best = eval(0.0);
-            let end = eval(1.0);
-            if end.1.signed_distance < best.1.signed_distance {
-                best = end;
-            }
-            let mut lo = 0.0_f32;
-            let mut hi = 1.0_f32;
-            let mut c = hi - INV_PHI * (hi - lo);
-            let mut d = lo + INV_PHI * (hi - lo);
-            let mut fc = eval(c);
-            let mut fd = eval(d);
-            for _ in 0..32 {
-                if fc.1.signed_distance <= fd.1.signed_distance {
-                    hi = d;
-                    d = c;
-                    fd = fc;
-                    c = hi - INV_PHI * (hi - lo);
-                    fc = eval(c);
-                } else {
-                    lo = c;
-                    c = d;
-                    fc = fd;
-                    d = lo + INV_PHI * (hi - lo);
-                    fd = eval(d);
-                }
-            }
-            let mid = eval(0.5 * (lo + hi));
-            for cand in [fc, fd, mid] {
-                if cand.1.signed_distance < best.1.signed_distance {
-                    best = cand;
-                }
-            }
-            best
+            closest_contact(
+                eval(0.0),
+                [eval(1.0)].into_iter().chain(golden_section(eval)),
+            )
         }
     }
+}
+
+type SegmentContact = (Vec3, SurfaceContact);
+
+fn closest_contact(
+    mut best: SegmentContact,
+    candidates: impl IntoIterator<Item = SegmentContact>,
+) -> SegmentContact {
+    for candidate in candidates {
+        if candidate.1.signed_distance < best.1.signed_distance {
+            best = candidate;
+        }
+    }
+    best
+}
+
+/// Return both interior samples and the midpoint so each shape keeps its tie order.
+fn golden_section(eval: impl Fn(f32) -> SegmentContact) -> [SegmentContact; 3] {
+    const INV_PHI: f32 = 0.618_033_95;
+    let mut lo = 0.0_f32;
+    let mut hi = 1.0_f32;
+    let mut c = hi - INV_PHI * (hi - lo);
+    let mut d = lo + INV_PHI * (hi - lo);
+    let mut fc = eval(c);
+    let mut fd = eval(d);
+    for _ in 0..32 {
+        if fc.1.signed_distance <= fd.1.signed_distance {
+            hi = d;
+            d = c;
+            fd = fc;
+            c = hi - INV_PHI * (hi - lo);
+            fc = eval(c);
+        } else {
+            lo = c;
+            c = d;
+            fc = fd;
+            d = lo + INV_PHI * (hi - lo);
+            fd = eval(d);
+        }
+    }
+    [fc, fd, eval(0.5 * (lo + hi))]
 }
 
 fn shapes_overlap_depth(a: &LocalColliderShape3d, b: &LocalColliderShape3d) -> f32 {

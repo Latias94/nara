@@ -214,17 +214,8 @@ const UNKNOWN_3D_REASON: &str =
 const CUSTOM_SCRIPT_REASON: &str =
     "Custom or project component is not executed in the static 3D viewport; runs in Play";
 
-macro_rules! preview_3d_table {
-    ($($support:ident => [$($id:expr => $reason:expr),* $(,)?]),* $(,)?) => {
-        &[$($(Preview3dCapability {
-            component_id: $id,
-            support: Preview3dSupportLevel::$support,
-            reason: $reason,
-        },)*)*]
-    };
-}
-
-const PREVIEW_3D_CAPABILITIES: &[Preview3dCapability] = preview_3d_table! {
+const PREVIEW_3D_CAPABILITIES: &[Preview3dCapability] = super::preview_support::preview_table! {
+    Preview3dCapability, Preview3dSupportLevel,
     Supported => [
         nara_scene::components::Sprite3dSource::COMPONENT_ID => "Camera-facing 3D sprites with atlas playback and alpha-tested picking",
         nara_scene::components::SpriteAnimatorSource::COMPONENT_ID => "Sprite animation clips sampled for 3D sprites",
@@ -320,16 +311,9 @@ const PREVIEW_3D_CAPABILITIES: &[Preview3dCapability] = preview_3d_table! {
         SpatialAudio3d::COMPONENT_ID => "3D spatial audio playback runs in Play",
         AudioReverbZone3d::COMPONENT_ID => "3D audio reverb zones run in Play",
         AudioVelocity3d::COMPONENT_ID => "3D Doppler velocity tracking runs in Play",
-        "nara.CameraFollow" => "Camera follow runs in Play",
-        "nara.CameraFraming" => "Group framing runs in Play",
-        "nara.CameraConfiner" => "Camera confinement runs in Play",
-        "nara.CameraShake" => "Camera shake runs in Play",
-        "nara.VirtualCamera" => "Virtual camera blending runs in Play",
-        "nara.CameraBrain" => "Camera switching runs in Play",
-        "nara.CameraLens" => "Lens control runs in Play",
-        "nara.TelephotoRig" => "Telephoto framing runs in Play",
-        "nara.AtmosphereVolume" => "Atmosphere weighting runs in Play",
-        "nara.AtmosphereSettings" => "Atmosphere blending runs in Play",
+    ],
+    @camera_and_atmosphere,
+    PlayOnly => [
         "nara.Velocity3d" => "3D rigid-body velocity integration runs in Play",
         "nara.PhysicsMaterial" => "Contact friction and restitution run in Play",
         "nara.Damping3d" => "3D linear and angular damping run in Play",

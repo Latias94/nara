@@ -22,6 +22,15 @@ pub struct SelectionState {
     filter_revision: u64,
 }
 
+pub(crate) fn unique_entities(
+    entities: impl IntoIterator<Item = EntityUuid>,
+) -> impl Iterator<Item = EntityUuid> {
+    let mut seen = BTreeSet::new();
+    entities
+        .into_iter()
+        .filter(move |entity| seen.insert(*entity))
+}
+
 impl SelectionState {
     pub fn hidden(&self) -> &BTreeSet<EntityUuid> {
         &self.hidden
@@ -75,10 +84,8 @@ impl SelectionState {
     }
 
     pub fn replace(&mut self, entities: impl IntoIterator<Item = EntityUuid>) {
-        let mut seen = BTreeSet::new();
-        self.entities = entities
-            .into_iter()
-            .filter(|entity| self.selectable(*entity) && seen.insert(*entity))
+        self.entities = unique_entities(entities)
+            .filter(|entity| self.selectable(*entity))
             .collect();
         self.anchor = self.active();
     }

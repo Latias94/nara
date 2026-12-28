@@ -330,8 +330,8 @@ impl ScenePatch {
         }
     }
 
-    /// Rough byte estimate for bounded history memory accounting.
-    #[allow(dead_code)]
+    /// Rough payload estimate for history regression tests.
+    #[cfg(test)]
     pub(super) fn estimated_bytes(&self) -> usize {
         fn raw_patch_bytes(patch: &nara_scene::authoring::RawKeyedListPatch) -> usize {
             let key_bytes = |k: &nara_reflect::ComponentPropertyKey| match k {

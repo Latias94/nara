@@ -759,147 +759,39 @@ fn shape_at<'a>(
     Some(shape)
 }
 
-fn node<'a>(root: &'a RootDraft, segments: &[PathSegment]) -> Option<&'a ValueDraft> {
-    let mut node = root.node.as_ref()?;
-    for segment in segments {
-        node = match (node, segment) {
-            (ValueDraft::Record { members, .. }, PathSegment::Member(name)) => members
-                .iter()
-                .find(|(member, _)| member == name)
-                .map(|(_, node)| node),
-            (
-                ValueDraft::Optional { value, .. },
-                PathSegment::Child {
-                    id,
-                    role: ChildRole::Some,
-                },
-            ) => value
-                .as_deref()
-                .filter(|child| child.id == *id)
-                .map(|child| &child.node),
-            (
-                ValueDraft::Optional { pending, .. },
-                PathSegment::Child {
-                    id,
-                    role: ChildRole::PendingSome,
-                },
-            )
-            | (
-                ValueDraft::List { pending, .. },
-                PathSegment::Child {
-                    id,
-                    role: ChildRole::PendingListItem,
-                },
-            ) => pending
-                .as_deref()
-                .filter(|child| child.id == *id)
-                .map(|child| &child.node),
-            (
-                ValueDraft::List { items, .. },
-                PathSegment::Child {
-                    id,
-                    role: ChildRole::ListItem,
-                },
-            ) => items
-                .iter()
-                .find(|child| child.id == *id)
-                .map(|child| &child.node),
-            (
-                ValueDraft::Map { entries, .. },
-                PathSegment::Child {
-                    id,
-                    role: ChildRole::MapEntry,
-                },
-            ) => entries
-                .values()
-                .find(|child| child.id == *id)
-                .map(|child| &child.node),
-            (
-                ValueDraft::Map { pending, .. },
-                PathSegment::Child {
-                    id,
-                    role: ChildRole::PendingMapEntry,
-                },
-            ) => pending
-                .as_ref()
-                .filter(|(_, _, child)| child.id == *id)
-                .map(|(_, _, child)| &child.node),
-            _ => return None,
-        }?;
-    }
-    Some(node)
+// Keep role and identity checks identical for rendering and editing a draft.
+macro_rules! draft_traversal {
+    ($name:ident, $borrow:ident, $deref:ident, $iter:ident, $values:ident $(, $mut:ident)?) => {
+        fn $name<'a>(root: &'a $($mut)? RootDraft, segments: &[PathSegment]) -> Option<&'a $($mut)? ValueDraft> {
+            let mut node = root.node.$borrow()?;
+            for segment in segments {
+                let (id, role) = match segment {
+                    PathSegment::Member(name) => {
+                        let ValueDraft::Record { members, .. } = node else { return None };
+                        node = members.$iter().find(|(member, _)| member == name).map(|(_, node)| node)?;
+                        continue;
+                    }
+                    PathSegment::Child { id, role } => (*id, role),
+                };
+                let child = match (node, role) {
+                    (ValueDraft::Optional { value, .. }, ChildRole::Some) => value.$deref()?,
+                    (ValueDraft::Optional { pending, .. }, ChildRole::PendingSome)
+                    | (ValueDraft::List { pending, .. }, ChildRole::PendingListItem) => pending.$deref()?,
+                    (ValueDraft::List { items, .. }, ChildRole::ListItem) => items.$iter().find(|c| c.id == id)?,
+                    (ValueDraft::Map { entries, .. }, ChildRole::MapEntry) => entries.$values().find(|c| c.id == id)?,
+                    (ValueDraft::Map { pending, .. }, ChildRole::PendingMapEntry) => pending.$borrow()?.2.$borrow(),
+                    _ => return None,
+                };
+                if child.id != id { return None; }
+                node = & $($mut)? child.node;
+            }
+            Some(node)
+        }
+    };
 }
 
-fn node_mut<'a>(root: &'a mut RootDraft, segments: &[PathSegment]) -> Option<&'a mut ValueDraft> {
-    let mut node = root.node.as_mut()?;
-    for segment in segments {
-        node = match (node, segment) {
-            (ValueDraft::Record { members, .. }, PathSegment::Member(name)) => members
-                .iter_mut()
-                .find(|(member, _)| member == name)
-                .map(|(_, node)| node),
-            (
-                ValueDraft::Optional { value, .. },
-                PathSegment::Child {
-                    id,
-                    role: ChildRole::Some,
-                },
-            ) => value
-                .as_deref_mut()
-                .filter(|child| child.id == *id)
-                .map(|child| &mut child.node),
-            (
-                ValueDraft::Optional { pending, .. },
-                PathSegment::Child {
-                    id,
-                    role: ChildRole::PendingSome,
-                },
-            )
-            | (
-                ValueDraft::List { pending, .. },
-                PathSegment::Child {
-                    id,
-                    role: ChildRole::PendingListItem,
-                },
-            ) => pending
-                .as_deref_mut()
-                .filter(|child| child.id == *id)
-                .map(|child| &mut child.node),
-            (
-                ValueDraft::List { items, .. },
-                PathSegment::Child {
-                    id,
-                    role: ChildRole::ListItem,
-                },
-            ) => items
-                .iter_mut()
-                .find(|child| child.id == *id)
-                .map(|child| &mut child.node),
-            (
-                ValueDraft::Map { entries, .. },
-                PathSegment::Child {
-                    id,
-                    role: ChildRole::MapEntry,
-                },
-            ) => entries
-                .values_mut()
-                .find(|child| child.id == *id)
-                .map(|child| &mut child.node),
-            (
-                ValueDraft::Map { pending, .. },
-                PathSegment::Child {
-                    id,
-                    role: ChildRole::PendingMapEntry,
-                },
-            ) => pending
-                .as_mut()
-                .filter(|(_, _, child)| child.id == *id)
-                .map(|(_, _, child)| &mut child.node),
-            _ => return None,
-        }?;
-    }
-    Some(node)
-}
+draft_traversal!(node, as_ref, as_deref, iter, values);
+draft_traversal!(node_mut, as_mut, as_deref_mut, iter_mut, values_mut, mut);
 
 pub fn text<'a>(root: &'a RootDraft, input: &DraftInput) -> Option<&'a str> {
     match input {

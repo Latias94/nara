@@ -222,18 +222,14 @@ pub fn run_project(
     log_path: &Path,
     options: &ReplayRunOptions,
     trust: ProjectTrust,
-    mut stop_requested: impl FnMut() -> bool,
+    stop_requested: impl FnMut() -> bool,
     mut build_output: impl FnMut(BuildEvent),
     game_output: impl FnMut(OutputLine),
 ) -> ReplayOutcome {
     use ReplayVerificationStatus as Status;
     let tier = options.verification.tier();
     let mut diagnostics = Vec::new();
-    let mut interrupted = false;
-    let mut stop = || {
-        interrupted = interrupted || stop_requested();
-        interrupted
-    };
+    let mut stop = crate::workflow::sticky_cancellation(stop_requested);
     if trust != ProjectTrust::Trusted {
         diagnostics.push(Diagnostic::error(
             "nara.replay.untrusted_project",

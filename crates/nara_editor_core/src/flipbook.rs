@@ -266,23 +266,13 @@ impl FlipbookEditorSession {
     #[cfg(any(unix, windows))]
     pub fn save(&mut self) -> Result<(), FlipbookEditorError> {
         let text = self.current.to_ron()?;
-        let name = self
-            .path
-            .file_name()
-            .and_then(|name| name.to_str())
-            .ok_or(FlipbookEditorError::MissingFilename)?;
-        crate::asset_baseline::AssetBaseline::publish(
+        crate::asset_baseline::AssetBaseline::publish_edit(
             &mut self.baseline,
             &self.path,
-            name,
             text.as_bytes(),
-        )
-        .map_err(|error| match error.kind() {
-            std::io::ErrorKind::AlreadyExists | std::io::ErrorKind::NotFound => {
-                FlipbookEditorError::ExternalModification(self.path.clone())
-            }
-            _ => FlipbookEditorError::Io(error),
-        })?;
+            FlipbookEditorError::MissingFilename,
+            FlipbookEditorError::ExternalModification,
+        )?;
         self.saved = self.current.clone();
         Ok(())
     }

@@ -14,7 +14,6 @@ const RUN_TIMEOUT: Duration = Duration::from_secs(60);
 
 #[derive(Default)]
 pub(super) struct Inbox {
-    perf: Option<nara_dev_protocol::dev_channel::PerfSummaryV2>,
     events: VecDeque<DevEventEnvelope>,
     local_drops: u64,
     channel_drops: u64,
@@ -51,9 +50,6 @@ impl Inbox {
                     self.reply = Some(reply);
                     return true;
                 }
-            }
-            nara_dev_protocol::dev_channel::TOPIC_TELEMETRY => {
-                self.perf = nara_dev_protocol::dev_channel::PerfSummaryV2::decode(&frame)
             }
             TOPIC_EVENTS => match wire::decode_event(&frame) {
                 Ok(mut event) => {
