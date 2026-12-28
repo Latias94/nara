@@ -426,14 +426,6 @@ pub fn step_tick(
 impl GameplayState {
     /// Read-only observation of the committed branch. The host owns ECS publication.
     pub fn gameplay_status(&self) -> GameplayStatus {
-        let bounded = |n: usize| u32::try_from(n).unwrap_or(u32::MAX);
-        GameplayStatus {
-            sim_tick: self.sim_tick.0,
-            actor_count: bounded(self.actors.len()),
-            active_effects: self.actors.values().fold(0u32, |total, actor| {
-                total.saturating_add(bounded(actor.effects.len()))
-            }),
-            pending_settled_effects: bounded(self.pending_settled_effects.len()),
-        }
+        crate::observation::project_status(self)
     }
 }
