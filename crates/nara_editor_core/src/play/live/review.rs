@@ -105,6 +105,7 @@ impl LiveSampleCache {
     pub(super) fn record_ordered(&mut self, sample: LiveFieldSample, order: CausalOrder) {
         if self
             .invalidations
+            .for_target(sample.field.target)
             .iter()
             .any(|(field, previous)| previous.newer_than(order) && field.intersects(&sample.field))
         {
@@ -171,19 +172,15 @@ impl LiveSampleCache {
         if let Some((z, previous)) = preserved {
             self.record_ordered(z, previous);
         }
-        if let Some(index) = self
-            .invalidations
-            .iter()
-            .position(|(seen, _)| *seen == scope)
-        {
-            if self.invalidations[index].1.newer_than(order) {
-                return;
+        self.invalidations.update(scope.target(), |entries| {
+            if let Some((_, previous)) = entries.iter_mut().find(|(seen, _)| *seen == scope) {
+                if order.newer_than(*previous) {
+                    *previous = order;
+                }
+            } else {
+                entries.push((scope, order));
             }
-            self.invalidations.remove(index);
-        } else if self.invalidations.len() == super::writes::MAX_WRITE_RECORDS {
-            self.invalidations.pop_front();
-        }
-        self.invalidations.push_back((scope, order));
+        });
     }
 }
 

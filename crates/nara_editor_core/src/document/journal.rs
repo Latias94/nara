@@ -209,7 +209,42 @@ impl Journal {
         publish(&self.dir, MANIFEST, bytes.as_bytes(), false)
     }
 
-    pub(super) fn finish(&self, count: usize) -> io::Result<Option<String>> {
+    /// Forward publication and recovery must both cross the target directory
+    /// barrier before retiring the manifest. Keep the full lock set throughout.
+    pub(super) fn commit(
+        &self,
+        workspace: &mut DocumentWorkspace,
+        phases: Vec<(nara_core::DocumentId, super::disk::Renamed)>,
+        count: usize,
+        warnings: &mut Vec<String>,
+    ) -> Result<(), EditorError> {
+        if phases.len() != count || self.locks.is_none() {
+            return Err(EditorError::SaveJournal(io::Error::other(
+                "Incomplete journal publication",
+            )));
+        }
+        let mut durable = true;
+        for (id, phase) in phases {
+            durable &= workspace.session_mut(id)?.confirm_publication(phase);
+        }
+        if durable {
+            warnings.extend(self.finish(count).map_err(EditorError::SaveJournal)?);
+        }
+        for id in workspace.pending_saves.keys().copied().collect::<Vec<_>>() {
+            let session = workspace.session_mut(id)?;
+            if durable {
+                session.finish_saved_autosave();
+            } else {
+                session.preserve_saved_autosave();
+            }
+        }
+        if durable {
+            workspace.pending_saves.clear();
+        }
+        Ok(())
+    }
+
+    fn finish(&self, count: usize) -> io::Result<Option<String>> {
         self.dir.open_publish_file(MANIFEST)?.remove()?;
         if let Err(error) = sync_removal(&self.dir) {
             // Keep the backups in case a crash brings the manifest back.

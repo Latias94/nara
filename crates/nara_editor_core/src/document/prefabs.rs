@@ -160,6 +160,11 @@ impl EditorSession {
     }
 
     pub fn can_apply_to_prefab(&self, edit: &PrefabFieldOverride) -> bool {
+        if self.abandoned_gesture().is_some() {
+            return self
+                .snapshot_for_background()
+                .is_ok_and(|s| s.editable_override(edit).is_ok());
+        }
         !self.gesture_active() && self.editable_override(edit).is_ok()
     }
 
@@ -1464,14 +1469,10 @@ impl<'a> Destination<'a> {
     ) -> Result<(), EditorError> {
         let component = self.schema.id();
         let scope = self.context.scope;
+        // Both full values and deltas start in the expanded namespace.
+        let value = scope.remap(value)?;
         let maps = match &mut self.storage {
             Storage::Records(id, records) => {
-                // A scene mount stores local references even in its authored components.
-                let value = if !self.in_variant && patch.is_none() {
-                    scope.remap(value)?
-                } else {
-                    Cow::Borrowed(value)
-                };
                 return set_record_field(records, self.schema, *id, path, &value);
             }
             Storage::Mount(mount) => OverrideMaps::mount(mount),
@@ -1484,13 +1485,6 @@ impl<'a> Destination<'a> {
         )?;
         if let Some(patch) = patch {
             let patch = scope.remap_patch(patch)?;
-            // Variant-added mounts compose a remapped delta but retain the projected list
-            // for replacement of a covering override.
-            let value = if self.in_variant {
-                Cow::Borrowed(value)
-            } else {
-                scope.remap(value)?
-            };
             store_keyed_list_patch_into_maps(
                 maps,
                 self.target.ok_or(EditorError::StalePrefabOverride)?,
@@ -1500,13 +1494,7 @@ impl<'a> Destination<'a> {
                 &value,
             )
         } else {
-            write_override_into_maps(
-                maps,
-                self.target,
-                self.context,
-                &path,
-                scope.remap(value)?.as_ref(),
-            )
+            write_override_into_maps(maps, self.target, self.context, &path, &value)
         }
     }
 }

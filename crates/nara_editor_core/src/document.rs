@@ -392,6 +392,10 @@ pub struct EditorSession {
     gesture: Option<ActiveGesture>,
     #[cfg(any(unix, windows))]
     save_warning: Option<String>,
+    #[cfg(any(unix, windows))]
+    durability_pending: bool,
+    #[cfg(any(unix, windows))]
+    retained_autosaves: Vec<autosave::RetainedAutosave>,
     saved_revision: Option<u64>,
     revision: DocumentRevision,
     changes: changes::PreviewHistory,
@@ -491,6 +495,10 @@ impl EditorSession {
             gesture: None,
             #[cfg(any(unix, windows))]
             save_warning: None,
+            #[cfg(any(unix, windows))]
+            durability_pending: false,
+            #[cfg(any(unix, windows))]
+            retained_autosaves: Vec::new(),
             saved_revision,
             revision: DocumentRevision::fresh(),
             changes: Default::default(),
@@ -588,8 +596,12 @@ impl EditorSession {
     /// Captures the edit state for a background preparation. Publish only against the same
     /// local edit state, keeping the current selection when it is published.
     pub fn snapshot_for_background(&self) -> Result<Self, EditorError> {
-        self.require_idle()?;
-        Ok(self.stage_edit())
+        let mut staged = self.stage_edit();
+        if let Some(owner) = staged.abandoned_gesture() {
+            staged.cancel_gesture(&owner);
+        }
+        staged.require_idle()?;
+        Ok(staged)
     }
 
     fn stage_edit(&self) -> Self {
@@ -607,6 +619,10 @@ impl EditorSession {
             gesture: self.gesture.clone(),
             #[cfg(any(unix, windows))]
             save_warning: self.save_warning.clone(),
+            #[cfg(any(unix, windows))]
+            durability_pending: self.durability_pending,
+            #[cfg(any(unix, windows))]
+            retained_autosaves: self.retained_autosaves.clone(),
             saved_revision: self.saved_revision,
             revision: self.revision,
             changes: self.changes.clone(),
@@ -704,10 +720,9 @@ impl EditorSession {
 
     pub fn is_dirty(&self) -> bool {
         self.saved_revision != Some(self.history.revision())
-            || self
-                .gesture
-                .as_ref()
-                .is_some_and(|gesture| gesture.changed(&self.document.scene))
+            || self.gesture.as_ref().is_some_and(|gesture| {
+                !gesture.abandoned() && gesture.changed(&self.document.scene)
+            })
     }
 
     /// Chronological labels and the number of applied steps in this window.
@@ -734,15 +749,17 @@ impl EditorSession {
     }
 
     pub fn can_undo(&self) -> bool {
-        self.gesture.is_none() && self.history_index(false).is_some()
+        !self.gesture_active() && self.history_index(false).is_some()
     }
 
     pub fn can_redo(&self) -> bool {
-        self.gesture.is_none() && self.history_index(true).is_some()
+        !self.gesture_active() && self.history_index(true).is_some()
     }
 
     pub fn gesture_active(&self) -> bool {
-        self.gesture.is_some()
+        self.gesture
+            .as_ref()
+            .is_some_and(|gesture| !gesture.abandoned())
     }
 
     pub fn apply(&mut self, command: EditorCommand) -> Result<bool, EditorError> {
@@ -987,7 +1004,8 @@ impl EditorSession {
     }
 
     fn require_idle(&self) -> Result<(), EditorError> {
-        if self.gesture_active() {
+        // A raw preview is never safe to consume until it has been restored.
+        if self.gesture.is_some() {
             Err(EditorError::GestureActive)
         } else {
             Ok(())

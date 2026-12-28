@@ -1,4 +1,4 @@
-use std::collections::BTreeSet;
+use std::collections::{BTreeMap, BTreeSet};
 
 use nara_core::EntityUuid;
 use nara_reflect::{
@@ -11,18 +11,25 @@ use nara_scene::authoring::SceneEntity;
 use super::{find_row, operations};
 use crate::{EditorCommand, EditorSession, InspectorPatch};
 
-/// Rebases orthogonal patches onto the user's values and returns redundant write indexes.
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub(super) enum SkippedWrite {
+    AlreadySatisfied,
+    NoOpRelativeToBase,
+    CombinedPatch,
+}
+
+/// Rebase independent edits and retain why each omitted write was skipped.
 pub(super) fn check(
     session: &EditorSession,
     baseline: &[SceneEntity],
     writes: &mut [(EntityUuid, EditorCommand)],
     changed: &BTreeSet<EntityUuid>,
-) -> Result<BTreeSet<usize>, BTreeSet<EntityUuid>> {
-    let mut skip = BTreeSet::new();
+) -> Result<BTreeMap<usize, SkippedWrite>, BTreeSet<EntityUuid>> {
+    let mut skip = BTreeMap::new();
     let mut conflicts = BTreeSet::new();
     let mut replacements = Vec::new();
     for (index, (entity, command)) in writes.iter().enumerate() {
-        if !changed.contains(entity) || skip.contains(&index) {
+        if !changed.contains(entity) || skip.contains_key(&index) {
             continue;
         }
         let result = (|| {
@@ -72,7 +79,14 @@ pub(super) fn check(
                     if overlapping.count() != 1 || (value != &current && value != &base) {
                         return None;
                     }
-                    skip.insert(index);
+                    skip.insert(
+                        index,
+                        if value == &current {
+                            SkippedWrite::AlreadySatisfied
+                        } else {
+                            SkippedWrite::NoOpRelativeToBase
+                        },
+                    );
                 }
                 EditorCommand::PatchField { .. } => {
                     let field = operations::patch_field(session, component, path).ok()?;
@@ -98,7 +112,11 @@ pub(super) fn check(
                     // Only the net delta is a write. Applying the original sequence to the live
                     // field could undo a user's change even when the proposed delta is empty.
                     let patch = rebase_delta(field, &base, &current, &proposed)?;
-                    skip.extend(redundant);
+                    skip.extend(
+                        redundant
+                            .into_iter()
+                            .map(|i| (i, SkippedWrite::CombinedPatch)),
+                    );
                     replacements.push((index, patch));
                 }
                 _ => return None,
