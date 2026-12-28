@@ -20,7 +20,10 @@ use nara_manifest::ProjectDelivery;
 use nara_reflect::CatalogFingerprint;
 use serde::{Deserialize, Serialize};
 
-use super::GAME_ARCHIVE;
+use super::{
+    GAME_ARCHIVE,
+    assets::importers::{ImportOrigin, verify_importer},
+};
 use crate::{
     baked_scene::{BakeDependencies, BakeDependency, BakeInput, StemResolution},
     source::Inspection,
@@ -53,6 +56,7 @@ struct ObservedFile {
 #[derive(Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 struct ObservedImport {
+    origin: ImportOrigin,
     entry: AssetSourcePath,
     version: String,
     target: String,
@@ -113,6 +117,7 @@ impl CookInputs {
         &mut self,
         entry: &AssetSourcePath,
         id: AssetId,
+        origin: ImportOrigin,
         version: &str,
         target: &str,
         dependencies: Option<&DependencyManifest>,
@@ -127,6 +132,7 @@ impl CookInputs {
         self.imports.insert(
             id,
             ObservedImport {
+                origin,
                 entry: entry.clone(),
                 version: version.into(),
                 target: target.into(),
@@ -168,7 +174,19 @@ impl CookInputs {
                 ))
             })?;
         let database = &index.scan_report().database;
-        import.admit(id, database, primary, external_importers)?;
+        let current;
+        let tools = if import.origin == ImportOrigin::External {
+            let tool = database
+                .record_for_path(&import.entry)
+                .and_then(nara_asset::AssetRecord::meta)
+                .ok_or_else(|| invalid("missing external import metadata"))?
+                .importer();
+            current = verify_bake_tool(index.directory().root(), tool, external_importers)?;
+            &current
+        } else {
+            external_importers
+        };
+        import.admit(id, database, primary, tools, Some(&index.importers))?;
         let source = index.source();
         let companions = import
             .companions
@@ -267,6 +285,7 @@ impl CookInputs {
                 &scan.database,
                 primary_kind(archive, id)?,
                 external_importers,
+                None,
             )?;
         }
         verify_stems(
@@ -290,6 +309,7 @@ impl ObservedImport {
         database: &ProjectAssetDatabase,
         primary: NpakEntryKind,
         external_importers: &ExternalImporters,
+        host: Option<&nara_asset::ImporterRegistry>,
     ) -> io::Result<()> {
         let meta = database
             .record_for_path(&self.entry)
@@ -305,36 +325,39 @@ impl ObservedImport {
                 self.entry
             )));
         }
-        if let Some(adapter) = super::stock_importers()
-            .map_err(io::Error::other)?
-            .get(meta.importer())
-        {
-            if self.version != adapter.version() {
-                return Err(invalid(format!(
-                    "built-in importer '{}' version changed for '{}'",
-                    meta.importer(),
-                    self.entry
-                )));
-            }
-        } else if matches!(
+        verify_importer(
+            self.origin,
             meta.importer(),
-            nara_asset::AI_IMPORTER | nara_asset::GAMEPLAY_IMPORTER
-        ) {
-            return Err(invalid(format!(
-                "built-in importer '{}' is unavailable",
-                meta.importer()
-            )));
-        } else if let Some(expected_tool) = external_importers.get(meta.importer())
-            && self.version != expected_tool.cache_fingerprint
-        {
-            return Err(invalid(format!(
-                "external importer '{}' fingerprint changed for '{}'",
-                meta.importer(),
-                self.entry
-            )));
-        }
-        Ok(())
+            &self.version,
+            external_importers.get(meta.importer()),
+            host,
+        )
+        .map_err(|cause| io::Error::new(io::ErrorKind::InvalidData, cause))
     }
+}
+
+fn verify_bake_tool(
+    project: &Path,
+    id: &str,
+    recorded: &ExternalImporters,
+) -> io::Result<ExternalImporters> {
+    let manifest = crate::project::read_manifest_config(project).map_err(io::Error::other)?;
+    let changed = || {
+        invalid(format!(
+            "external importer '{id}' configuration or binary changed since Cook"
+        ))
+    };
+    let table = manifest
+        .plugins
+        .get("external_importers")
+        .ok_or_else(changed)?;
+    let current =
+        crate::external_importer::fingerprint_selected_specs(project, table, |tool| tool == id)
+            .map_err(io::Error::other)?;
+    if current.get(id).ok_or_else(changed)? != recorded.get(id).ok_or_else(changed)? {
+        return Err(changed());
+    }
+    Ok(current)
 }
 
 impl ObservedFile {
@@ -422,6 +445,7 @@ pub fn import_bake_model(
     inputs.record_dependencies(
         path,
         asset.id(),
+        ImportOrigin::Builtin,
         adapter.version(),
         &platform,
         dependencies.as_ref(),
@@ -683,6 +707,7 @@ fn ai_receipt_requires_the_builtin_importer() {
     inputs.imports.insert(
         id,
         ObservedImport {
+            origin: ImportOrigin::Builtin,
             entry,
             version: "nara.ai.krisixbn.v1.include_symbols=false".into(),
             target: "desktop".into(),
@@ -708,8 +733,131 @@ fn ai_receipt_requires_the_builtin_importer() {
             &BTreeMap::new(),
         )
         .unwrap_err();
+    use super::assets::importers::ImportMismatch;
     assert!(
-        err.to_string().contains("'nara.ai' is unavailable"),
-        "{err}"
+        matches!(err.get_ref().and_then(|cause| cause.downcast_ref::<ImportMismatch>()), Some(ImportMismatch::Disabled(id)) if id == nara_asset::AI_IMPORTER)
     );
+}
+
+#[test]
+fn receipts_resolve_current_feature_adapters_and_reject_version_drift() {
+    use super::assets::importers::ImportMismatch;
+    use nara_asset::*;
+    let stock = super::stock_importers().unwrap();
+    for (name, enabled) in [
+        (AI_IMPORTER, cfg!(feature = "ai")),
+        (GAMEPLAY_IMPORTER, cfg!(feature = "gameplay")),
+        (MODEL_IMPORTER, cfg!(feature = "baozi-importer")),
+        (VIDEO_IMPORTER, true),
+        (SHADER_3D_IMPORTER, cfg!(feature = "3d")),
+        (MATERIAL_3D_IMPORTER, cfg!(feature = "3d")),
+        (SHADER_GRAPH_IMPORTER, cfg!(feature = "3d")),
+        (VFX_GRAPH_IMPORTER, cfg!(feature = "3d")),
+        (NAV_MESH_3D_IMPORTER, cfg!(feature = "3d")),
+        (NAV_MESH_2D_IMPORTER, cfg!(feature = "2d")),
+        (TILED_IMPORTER, cfg!(feature = "2d")),
+        (LDTK_IMPORTER, cfg!(feature = "2d")),
+        (SHADER_2D_IMPORTER, cfg!(feature = "2d")),
+        (POST_PROCESS_SHADER_IMPORTER, true),
+    ] {
+        let adapter = stock.get(name);
+        assert_eq!(adapter.is_some(), enabled, "{name}");
+        let observed = ObservedImport {
+            origin: ImportOrigin::Builtin,
+            entry: AssetSourcePath::new("assets/test.bin").unwrap(),
+            version: adapter.map_or("foreign", |a| a.version()).into(),
+            target: "desktop".into(),
+            companions: BTreeMap::new(),
+            stems: BTreeSet::new(),
+        };
+        let receipt: ObservedImport =
+            serde_json::from_slice(&serde_json::to_vec(&observed).unwrap()).unwrap();
+        let check = |version| verify_importer(receipt.origin, name, version, None, None);
+        if enabled {
+            check(&receipt.version).unwrap();
+            assert!(matches!(check("stale"), Err(ImportMismatch::Changed(..))));
+        } else {
+            assert!(
+                matches!(check(&receipt.version), Err(ImportMismatch::Disabled(id)) if id==name)
+            );
+        }
+    }
+}
+
+#[test]
+fn bake_rechecks_only_the_selected_external_executable() {
+    let tmp = tempfile::tempdir().unwrap();
+    let root = tmp.path();
+    let mut config = String::from("[project]\nname='Game'\nversion='1.0.0'\n");
+    for id in ["used", "unused"] {
+        std::fs::write(root.join(id), b"original").unwrap();
+        config.push_str(&format!(
+            r#"
+[[plugins.external_importers.tools]]
+tool_id='vendor.{id}'
+executable='{id}'
+extensions=['{id}']
+version='v1'
+timeout_ms=1000
+max_stdout_bytes=128
+max_stderr_bytes=128
+"#
+        ));
+    }
+    std::fs::write(root.join("nara.toml"), config).unwrap();
+    let manifest = crate::project::read_manifest_config(root).unwrap();
+    let recorded = crate::external_importer::fingerprint_manifest_specs(
+        root,
+        &manifest.plugins["external_importers"],
+    )
+    .unwrap();
+    let assets = root.join("assets");
+    std::fs::create_dir(&assets).unwrap();
+    let id = "0193a100-1111-7000-8000-000000000001".parse().unwrap();
+    let sidecar = format!(r#"AssetMeta(id:"{id}",importer:"vendor.used",settings:())"#);
+    std::fs::write(assets.join("item.used"), b"item").unwrap();
+    std::fs::write(assets.join("item.used.meta"), &sidecar).unwrap();
+    let index = Inspection::open_metadata_only(root).unwrap();
+    let entry = AssetSourcePath::new("assets/item.used").unwrap();
+    let mut inputs = CookInputs::default();
+    inputs.record_source(&entry, id, &sidecar, b"item");
+    inputs.imports.insert(
+        id,
+        ObservedImport {
+            entry,
+            origin: ImportOrigin::External,
+            version: recorded["vendor.used"].cache_fingerprint.clone(),
+            target: "desktop".into(),
+            companions: BTreeMap::new(),
+            stems: BTreeSet::new(),
+        },
+    );
+    use nara_asset::cooked::{NpakCompression, NpakInput, encode_npak};
+    let bytes = encode_npak(&[NpakInput::new(
+        id,
+        NpakEntryKind::Raw,
+        b"item",
+        NpakCompression::None,
+    )])
+    .unwrap();
+    let verified = super::BakeArchive {
+        archive: NpakArchive::from_bytes(bytes).unwrap(),
+        size_bytes: 0,
+        blake3: String::new(),
+        receipt: CookReceipt {
+            asset_root: index.asset_root().clone(),
+            delivery: None,
+            compatibility: None,
+            external_importers: recorded,
+            inputs,
+        },
+    };
+    let check = || verified.record_dependencies(&index, id, &mut BakeDependencies::default());
+    std::fs::remove_file(root.join("unused")).unwrap();
+    check().unwrap();
+    std::fs::write(root.join("used"), b"drift").unwrap();
+    assert!(matches!(
+        check(),
+        Err(super::DeliveryError::RecookRequired(_))
+    ));
 }

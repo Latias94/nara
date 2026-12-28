@@ -26,6 +26,16 @@ use super::{
 
 mod wasm;
 
+// Bound generated glue and HTML independently from the much larger linked module.
+const MAX_JS_BYTES: usize = 16 * 1024 * 1024;
+const MAX_HTML_BYTES: usize = 4 * 1024 * 1024;
+const MAX_WASM_BYTES: usize = 512 * 1024 * 1024;
+
+fn read_text(path: &Path, limit: usize) -> io::Result<String> {
+    let bytes = nara_core::vfs::read_bounded(&mut nara_core::vfs::open_regular(path)?, limit)?;
+    String::from_utf8(bytes).map_err(|error| io::Error::new(io::ErrorKind::InvalidData, error))
+}
+
 const WASM_PROFILE: &str = "wasm-release";
 
 fn web_cargo_profile(manifest: &toml::Value) -> Option<&'static str> {
@@ -41,13 +51,16 @@ fn build_profile(
     emit: &mut impl FnMut(BuildEvent),
 ) -> Result<Option<&'static str>, DeliveryError> {
     let manifest_path = workspace.join("Cargo.toml");
-    let manifest: toml::Value =
-        toml::from_str(&fs::read_to_string(&manifest_path)?).map_err(|error| {
-            io::Error::new(
-                io::ErrorKind::InvalidData,
-                format!("{}: {error}", manifest_path.display()),
-            )
-        })?;
+    let manifest: toml::Value = toml::from_str(&read_text(
+        &manifest_path,
+        nara_manifest::MANIFEST_BYTE_LIMIT as usize,
+    )?)
+    .map_err(|error| {
+        io::Error::new(
+            io::ErrorKind::InvalidData,
+            format!("{}: {error}", manifest_path.display()),
+        )
+    })?;
     let profile = web_cargo_profile(&manifest);
     if profile.is_none() {
         emit(BuildEvent::Diagnostic {
@@ -86,25 +99,49 @@ const RESERVED: &[&str] = &[
     "snippets",
 ];
 
-#[cfg(unix)]
 pub(super) fn prepare_publication(staging: &Path) -> io::Result<()> {
+    #[cfg(unix)]
     use std::os::unix::fs::PermissionsExt as _;
 
-    for entry in fs::read_dir(staging)? {
-        let entry = entry?;
-        let kind = entry.file_type()?;
-        if kind.is_dir() {
-            prepare_publication(&entry.path())?;
-        } else if kind.is_file() {
-            fs::set_permissions(entry.path(), fs::Permissions::from_mode(0o644))?;
-        } else {
-            return Err(io::Error::new(
-                io::ErrorKind::InvalidData,
-                format!("unexpected web bundle entry at {}", entry.path().display()),
-            ));
+    // Walk the final tree, including files created by bindgen and static staging.
+    // Parents precede their children, so reversing the list flushes the root last.
+    let mut dirs = vec![staging.to_owned()];
+    let mut files = Vec::new();
+    let mut index = 0;
+    while index < dirs.len() {
+        for entry in fs::read_dir(&dirs[index])? {
+            let path = entry?.path();
+            let metadata = fs::symlink_metadata(&path)?;
+            if nara_core::fs::is_link(&metadata) || !(metadata.is_dir() || metadata.is_file()) {
+                return Err(io::Error::new(
+                    io::ErrorKind::InvalidData,
+                    format!("unexpected web bundle entry at {}", path.display()),
+                ));
+            }
+            if metadata.is_dir() {
+                dirs.push(path);
+            } else {
+                files.push(path);
+            }
+        }
+        index += 1;
+    }
+    #[cfg(unix)]
+    {
+        for file in &files {
+            fs::set_permissions(file, fs::Permissions::from_mode(0o644))?;
+        }
+        for dir in dirs.iter().rev() {
+            fs::set_permissions(dir, fs::Permissions::from_mode(0o755))?;
         }
     }
-    fs::set_permissions(staging, fs::Permissions::from_mode(0o755))
+    for file in files {
+        nara_core::vfs::sync_file_path(&file)?;
+    }
+    for dir in dirs.iter().rev() {
+        SourceDirectory::open_root(dir)?.sync_entries()?;
+    }
+    Ok(())
 }
 
 pub(super) fn preflight(
@@ -173,11 +210,9 @@ pub(super) fn stage(
     Ok((staged, artifact.features))
 }
 
-fn validate_startup(staging: &Path) -> Result<(), DeliveryError> {
-    use wasmparser::{ExternalKind, Parser, Payload, Validator};
-
+fn validate_startup(staging: &Path) -> Result<Vec<u8>, DeliveryError> {
     let path = staging.join(GAME_JS);
-    let js = fs::read_to_string(&path)?;
+    let js = read_text(&path, MAX_JS_BYTES)?;
     // wasm-bindgen's --target web emits a top-level wrapper and a default initializer.
     let declaration = format!("export function {STARTUP}(");
     if !js.lines().any(|line| line.starts_with(&declaration)) {
@@ -199,13 +234,20 @@ fn validate_startup(staging: &Path) -> Result<(), DeliveryError> {
     }
 
     let path = staging.join(GAME_WASM);
-    let bytes = fs::read(&path)?;
+    let bytes =
+        nara_core::vfs::read_bounded(&mut nara_core::vfs::open_regular(&path)?, MAX_WASM_BYTES)?;
+    validate_wasm(path, &bytes)?;
+    Ok(bytes)
+}
+
+fn validate_wasm(path: PathBuf, bytes: &[u8]) -> Result<(), DeliveryError> {
+    use wasmparser::{ExternalKind, Parser, Payload, Validator};
     let invalid = |error: wasmparser::BinaryReaderError| DeliveryError::InvalidWebBundle {
         path: path.clone(),
         message: error.to_string(),
     };
-    Validator::new().validate_all(&bytes).map_err(invalid)?;
-    for payload in Parser::new(0).parse_all(&bytes) {
+    Validator::new().validate_all(bytes).map_err(invalid)?;
+    for payload in Parser::new(0).parse_all(bytes) {
         if let Payload::ExportSection(exports) = payload.map_err(invalid)? {
             for export in exports {
                 let export = export.map_err(invalid)?;
@@ -491,6 +533,65 @@ fn wait_for_tool<T>(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn web_publication_rejects_oversized_inputs_before_parsing() {
+        let root = tempfile::tempdir().unwrap();
+        let oversized = |name, limit: usize| {
+            fs::File::create(root.path().join(name))
+                .unwrap()
+                .set_len(limit as u64 + 1)
+                .unwrap()
+        };
+        oversized("Cargo.toml", nara_manifest::MANIFEST_BYTE_LIMIT as usize);
+        assert!(
+            matches!(build_profile(root.path(), "game", &mut |_| {}), Err(DeliveryError::Io(e)) if e.kind()==io::ErrorKind::FileTooLarge)
+        );
+        oversized(GAME_JS, MAX_JS_BYTES);
+        assert!(
+            matches!(validate_startup(root.path()), Err(DeliveryError::Io(e)) if e.kind()==io::ErrorKind::FileTooLarge)
+        );
+        fs::write(
+            root.path().join(GAME_JS),
+            "export function nara_segmented_start() {}\nexport default __wbg_init;",
+        )
+        .unwrap();
+        oversized(GAME_WASM, MAX_WASM_BYTES);
+        assert!(
+            matches!(validate_startup(root.path()), Err(DeliveryError::Io(e)) if e.kind()==io::ErrorKind::FileTooLarge)
+        );
+    }
+
+    #[test]
+    fn publication_visits_final_nested_web_outputs() {
+        let staged = tempfile::tempdir().unwrap();
+        for name in [
+            "index.html",
+            "boot.js",
+            "style.css",
+            GAME_JS,
+            GAME_WASM,
+            wasm::BROTLI_WASM,
+            wasm::GZIP_WASM,
+            "snippets/module/snippet.js",
+            "packs/segment.npak",
+            ASSET_BUILD_MANIFEST,
+        ] {
+            let path = staged.path().join(name);
+            fs::create_dir_all(path.parent().unwrap()).unwrap();
+            fs::write(path, b"published").unwrap();
+        }
+        prepare_publication(staged.path()).unwrap();
+        #[cfg(unix)]
+        {
+            std::os::unix::fs::symlink(staged.path(), staged.path().join("snippets/module/linked"))
+                .unwrap();
+            assert_eq!(
+                prepare_publication(staged.path()).unwrap_err().kind(),
+                io::ErrorKind::InvalidData
+            );
+        }
+    }
 
     #[cfg(unix)]
     #[test]

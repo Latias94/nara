@@ -17,9 +17,54 @@ use tex_packer_layout::LayoutError;
 
 // Matches WebGPU's guaranteed default `max_texture_dimension_2d` (8192 px) so cooked
 // sprite atlas pages remain portable across desktop and WebGPU targets.
-const MAX_ATLAS_PAGE_SIDE: u32 = 8192;
-const MAX_SPRITES: usize = 16_384;
-const MAX_OUTPUT_BYTES: u64 = 512 * 1024 * 1024;
+pub const MAX_ATLAS_PAGE_SIDE: u32 = 8192;
+pub const MAX_SPRITES: usize = 16_384;
+pub const MAX_OUTPUT_BYTES: u64 = 512 * 1024 * 1024;
+
+/// Remaining RGBA8 input budget for one atlas, including every companion channel.
+#[derive(Debug)]
+pub struct SpriteDecodeBudget {
+    remaining: usize,
+}
+
+impl Default for SpriteDecodeBudget {
+    fn default() -> Self {
+        Self {
+            remaining: MAX_OUTPUT_BYTES as usize,
+        }
+    }
+}
+
+impl SpriteDecodeBudget {
+    /// Pass this limit to the bounded RGBA decoder before allocating any pixels.
+    pub fn remaining_bytes(&self) -> usize {
+        self.remaining
+    }
+
+    /// Account for one layer. A rejected layer leaves the budget unchanged.
+    pub fn reserve(
+        &mut self,
+        extent: nara_asset::image::ImageExtent,
+    ) -> Result<(), ImageDecodeError> {
+        let required = extent
+            .pixel_count()
+            .checked_mul(4)
+            .and_then(|bytes| usize::try_from(bytes).ok())
+            .unwrap_or(usize::MAX);
+        self.charge(required)
+    }
+
+    fn charge(&mut self, required: usize) -> Result<(), ImageDecodeError> {
+        self.remaining =
+            self.remaining
+                .checked_sub(required)
+                .ok_or(ImageDecodeError::DecodedTooLarge {
+                    required,
+                    limit: self.remaining,
+                })?;
+        Ok(())
+    }
+}
 
 #[derive(Debug, thiserror::Error)]
 pub enum SpriteAtlasError {
@@ -464,7 +509,17 @@ fn pack_channels<'a>(
     // Singleton groups give those strips priority without restricting page choice.
     let prioritize_strips =
         pbr.is_none() && !config.trim_alpha && ordered.iter().all(|(_, _, group)| group.is_none());
+    let mut budget = SpriteDecodeBudget::default();
     for (a, maps, group) in ordered {
+        budget.charge(a.rgba.len())?;
+        if let Some(maps) = maps {
+            for channel in [&maps.normal, &maps.emissive, &maps.orm]
+                .into_iter()
+                .flatten()
+            {
+                budget.charge(channel.len())?;
+            }
+        }
         a.validate()?;
         if !names.insert(&a.name) {
             return Err(SpriteAtlasError::DuplicateName(a.name.clone()));

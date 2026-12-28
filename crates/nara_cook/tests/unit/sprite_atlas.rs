@@ -408,3 +408,20 @@ fn rectangular_hulls_require_four_vertices() {
     assert_eq!(geo.polygon.as_ref().unwrap().len(), 4);
     assert_eq!(geo.polygon_mesh.as_ref().unwrap().vertices.len(), 4);
 }
+
+#[test]
+fn atlas_budget_is_checked_and_failed_reservations_are_atomic() {
+    use nara_asset::image::ImageExtent;
+    let mut budget = SpriteDecodeBudget::default();
+    assert!(
+        budget
+            .reserve(ImageExtent::new(u32::MAX, u32::MAX))
+            .is_err()
+    );
+    assert_eq!(budget.remaining_bytes(), MAX_OUTPUT_BYTES as usize);
+    for _ in 0..8 {
+        budget.reserve(ImageExtent::new(4096, 4096)).unwrap();
+    }
+    assert_eq!(budget.remaining_bytes(), 0);
+    assert!(budget.reserve(ImageExtent::new(1, 1)).is_err());
+}

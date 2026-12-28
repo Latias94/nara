@@ -503,3 +503,46 @@ mod enabled {
         }
     }
 }
+
+#[test]
+fn host_override_receipt_never_uses_the_same_id_stock_version() {
+    let dir = project("relay.bin", RAW_IMPORTER);
+    let root = dir.path();
+    let host = |version: &str| {
+        let mut registry = ImporterRegistry::new();
+        registry
+            .register_path_independent_adapter(RAW_IMPORTER, version, |bytes, ctx| {
+                Ok(ImportedBundle::primary_only(
+                    ctx.source_id(),
+                    NpakEntryKind::Raw,
+                    bytes.to_vec(),
+                    vec![],
+                ))
+            })
+            .unwrap();
+        registry
+    };
+    let registry = host("host.v2");
+    cook_project_with_importers(root, ProjectTrust::Untrusted, registry, || false, |_| {}).unwrap();
+    verify_bake_archive(root, &root.join("assets")).unwrap();
+    let archive = open_bake_archive(root, &root.join("assets"), || false).unwrap();
+    let index = nara_cook::source::Inspection::open(root).unwrap();
+    archive
+        .record_dependencies(&index, ID.parse().unwrap(), &mut Default::default())
+        .unwrap();
+    for version in ["host.v2", "host.v3"] {
+        let manifest = nara_cook::project::read_manifest_config(root).unwrap();
+        let index =
+            nara_cook::project::AuthoringSession::with_importers(root, manifest, host(version))
+                .unwrap()
+                .inspect()
+                .unwrap();
+        let result =
+            archive.record_dependencies(&index, ID.parse().unwrap(), &mut Default::default());
+        if version == "host.v2" {
+            result.unwrap();
+        } else {
+            assert!(matches!(result, Err(DeliveryError::RecookRequired(_))));
+        }
+    }
+}

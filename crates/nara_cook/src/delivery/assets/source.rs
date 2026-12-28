@@ -45,10 +45,7 @@ impl Cooker {
             .resolve(source.meta)
             .map_err(|error| source.error(error))?;
         // A host can supply a different adapter under the same ID.
-        if !crate::delivery::stock_importers()?
-            .get(importer)
-            .is_some_and(|stock| std::ptr::addr_eq(adapter, stock))
-        {
+        if !super::importers::is_stock(adapter)? {
             return Ok(None);
         }
         if importer == nara_asset::IMAGE_IMPORTER {
@@ -262,6 +259,7 @@ impl Cooker {
             inputs.record_dependencies(
                 asset.record.path(),
                 asset.id,
+                super::importers::ImportOrigin::capture(adapter, &self.tools)?,
                 adapter.version(),
                 context.target(),
                 dependencies.as_ref(),
