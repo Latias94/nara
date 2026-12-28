@@ -332,7 +332,7 @@ fn resident_buffer_partial_writes_preserve_neighbors_and_growth_retires_identity
             .poll(wgpu::PollType::wait_indefinitely())
             .unwrap();
         let bytes = receive.try_recv().unwrap().unwrap();
-        assert_eq!(&bytes[..10], bytemuck::cast_slice(&indices));
+        assert_eq!(&bytes[..10], bytemuck::cast_slice::<_, u8>(&indices));
         assert_eq!(&bytes[10..], &[0, 0]);
         buffer.upload(ctx, &[9u16; 10], &mut dirty).unwrap();
         assert!(!first.is_live());

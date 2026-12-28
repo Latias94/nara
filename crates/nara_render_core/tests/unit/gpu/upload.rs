@@ -79,7 +79,10 @@ fn frame_payload_obeys_each_alignment_zeroes_padding_and_reuses_capacity() {
         let c = builder.push_uniform(&[4u32; 4]).unwrap();
         assert_eq!((a.offset, b.offset, c.offset), (0, 64, 256));
         assert_eq!((a.size.get(), b.size.get()), (16, 8));
-        assert_eq!(&builder.bytes()[64..72], bytemuck::cast_slice(&[2u32, 3]));
+        assert_eq!(
+            &builder.bytes()[64..72],
+            bytemuck::cast_slice::<_, u8>(&[2u32, 3])
+        );
         assert!(builder.bytes()[72..256].iter().all(|&v| v == 0));
         assert!(builder.push_storage::<u32>(&[]).is_err());
         assert!(builder.push_uniform(&0u32).is_err());
