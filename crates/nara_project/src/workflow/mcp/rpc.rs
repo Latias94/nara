@@ -336,11 +336,38 @@ pub(super) fn fit_perf(id: &Value, result: &mut ToolOutput, cap: usize) {
         }
         result.value["truncated"] = json!(true);
         let data = &mut result.value["data"];
+        // Match NetObserveSnapshot::compact_summary without a networking dependency.
+        if let Some(network) = data.get_mut("network").and_then(Value::as_object_mut)
+            && (network.contains_key("peers")
+                || network.contains_key("components")
+                || network.contains_key("total_replay_steps"))
+        {
+            network.retain(|k, _| {
+                matches!(
+                    k.as_str(),
+                    "mode"
+                        | "health"
+                        | "local_tick"
+                        | "settled_tick"
+                        | "rollback_count"
+                        | "max_rollback_depth"
+                        | "desync_count"
+                        | "rtt_ms"
+                        | "packet_loss_pct"
+                        | "peer_count"
+                )
+            });
+            continue;
+        }
         if shrink_perf(data) {
             continue;
         }
         if let Some(o) = data.as_object_mut()
-            && let Some(key) = o.keys().find(|k| k.as_str() != "profiler").cloned()
+            && let Some(key) = o
+                .keys()
+                .filter(|k| k.as_str() != "profiler")
+                .min_by_key(|k| k.as_str() == "network")
+                .cloned()
         {
             o.remove(&key);
             continue;

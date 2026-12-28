@@ -166,6 +166,10 @@ impl ViewportGpu {
         }
     }
 
+    pub fn has_pending_timings(&self) -> bool {
+        !self.reports.is_empty()
+    }
+
     /// Retire a failed readback without consuming any pending or successful tickets.
     pub fn take_failed_timing(&mut self) -> Option<(u64, SubmissionTicket)> {
         let index = self.reports.iter().position(|&(session, id)| {

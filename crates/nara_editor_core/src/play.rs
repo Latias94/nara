@@ -15,9 +15,7 @@ use std::{
 
 use nara_cook::project::{CargoPackage, ProjectCheckError, read_project_manifest};
 use nara_core::AssetId;
-use nara_dev_protocol::dev_channel::{
-    DevChannelFrame, DevControlCommand, DevControlEvent, TOPIC_CONTROL,
-};
+use nara_dev_protocol::dev_channel::{DevControlCommand, DevControlEvent, TOPIC_CONTROL};
 use nara_manifest::EditorPlayMode;
 use nara_reflect::{ComponentSchema, ComponentSchemaCatalog};
 use nara_scene::authoring::{
@@ -27,7 +25,7 @@ use nara_scene::authoring::{
 use tempfile::TempDir;
 use thiserror::Error;
 
-pub use nara_dev_protocol::dev_channel::PerfSummaryV2;
+pub use nara_dev_protocol::dev_channel::{DevChannelFrame, PerfSummaryV2};
 pub use nara_dev_protocol::session_rpc::{PerfObservation, PerfQuery};
 pub mod process;
 pub use process::{
@@ -574,7 +572,16 @@ impl PlayModeSession {
     }
 
     /// Terminates and reaps the complete game process tree, retaining any final replies.
-    pub fn stop(&mut self, mut emit: impl FnMut(OutputLine)) -> Result<ExitStatus, PlayError> {
+    pub fn stop(&mut self, emit: impl FnMut(OutputLine)) -> Result<ExitStatus, PlayError> {
+        self.stop_with_channel_frames(emit, |_| {})
+    }
+
+    /// Delivers queued telemetry alongside control replies during graceful shutdown.
+    pub fn stop_with_channel_frames(
+        &mut self,
+        mut emit: impl FnMut(OutputLine),
+        mut emit_frame: impl FnMut(DevChannelFrame),
+    ) -> Result<ExitStatus, PlayError> {
         if let Some(snapshot) = &mut self.snapshot {
             let running = !self.process.leader_exited()?;
             if running && self.process.channel_state() == Some(PlayChannelState::Disconnected) {
@@ -585,7 +592,9 @@ impl PlayModeSession {
             let started = Instant::now();
             loop {
                 // Use the same receiver as poll, including its final-frame drain on exit.
-                if let Ok(PlayState::Exited(status)) = self.poll(&mut emit) {
+                if let Ok(PlayState::Exited(status)) =
+                    self.poll_with_channel_frames(&mut emit, &mut emit_frame)
+                {
                     return Ok(status);
                 }
                 if !self.awaiting_final_reply(started) {

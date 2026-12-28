@@ -58,6 +58,9 @@ impl BudgetLimits {
             max_steady_gpu_allocs: overrides
                 .max_steady_gpu_allocs
                 .or(self.max_steady_gpu_allocs),
+            max_hitches: overrides.max_hitches.or(self.max_hitches),
+            hitch_limits_ns: overrides.hitch_limits_ns.or(self.hitch_limits_ns),
+            min_gpu_coverage_bps: overrides.min_gpu_coverage_bps.or(self.min_gpu_coverage_bps),
             max_frame_p95_ms: overrides.max_frame_p95_ms.or(self.max_frame_p95_ms),
             max_entities: overrides.max_entities.or(self.max_entities),
             max_resident_assets: overrides.max_resident_assets.or(self.max_resident_assets),
@@ -311,6 +314,10 @@ pub struct BudgetLimits {
     /// Nearest-rank 95th percentile of measured CPU frame durations, in milliseconds.
     #[serde(deserialize_with = "optional_budget_float")]
     pub max_frame_p95_ms: Option<f64>,
+    pub max_hitches: Option<u32>,
+    /// CPU excluding fixed simulation, fixed simulation, GPU, and present wait.
+    pub hitch_limits_ns: Option<[u64; 4]>,
+    pub min_gpu_coverage_bps: Option<u16>,
     /// Entity count limit for both expanded authored scenes and runtime snapshots.
     pub max_entities: Option<u64>,
     pub max_resident_assets: Option<u64>,

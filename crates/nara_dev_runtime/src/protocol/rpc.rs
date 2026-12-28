@@ -545,27 +545,40 @@ impl DevRuntimeHost {
                     let limit = query.limit.unwrap_or(8).min(64);
                     match query.mode {
                         Some(PerfMode::Cpu) => {
-                            p.spans = t
+                            if t.frame != Some(p.sample.key) {
+                                return error("history_unavailable", "CPU spans rotated");
+                            }
+                            let mut spans = t
                                 .spans
                                 .iter()
-                                .filter(|s| s.frame_sequence == p.sample.key.sequence)
-                                .take(limit)
-                                .copied()
-                                .collect()
+                                .filter(|s| s.frame_sequence == p.sample.key.sequence);
+                            p.spans.extend(spans.by_ref().take(limit).copied());
+                            r.truncated |= spans.next().is_some();
                         }
                         Some(PerfMode::Gpu) => {
-                            for tree in t.gpu_details.iter().filter(|g| g.frame_key == p.sample.key)
+                            'trees: for tree in
+                                t.gpu_details.iter().filter(|g| g.frame_key == p.sample.key)
                             {
+                                // Even an empty tree may report lost timestamps.
+                                p.gpu_trees.push(PerfGpuTree {
+                                    ticket: tree.ticket,
+                                    complete: tree.complete,
+                                    dropped_scopes: tree.dropped_scopes,
+                                });
                                 for s in &tree.scopes {
                                     if p.gpu_scopes.len() == limit {
-                                        break;
+                                        r.truncated = true;
+                                        break 'trees;
                                     }
-                                    p.gpu_scopes.push([
-                                        s.index.into(),
-                                        s.start_ns,
-                                        s.duration_ns,
-                                        tree.exclusive_ns(s.index).unwrap_or_default(),
-                                    ]);
+                                    p.gpu_scopes.push(PerfGpuScope {
+                                        ticket: tree.ticket,
+                                        index: s.index,
+                                        parent: s.parent,
+                                        start_ns: s.start_ns,
+                                        duration_ns: s.duration_ns,
+                                        exclusive_ns: tree.exclusive_ns(s.index),
+                                        has_missing_children: s.has_missing_children,
+                                    });
                                 }
                             }
                         }

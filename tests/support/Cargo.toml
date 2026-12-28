@@ -12,15 +12,17 @@ default = ["scene-cook", "ui-source"]
 ui-source = ["dep:nara_ui"]
 scene-cook = ["nara_cook/2d", "nara_cook/3d", "nara_cook/baozi-importer", "dep:nara_editor_core", "dep:nara_manifest"]
 
-# The facade activates this dev dependency only for desktop host tests.
-# Headless physics also checks dev edges for cooked assets and compression.
-desktop = [
+# CPU integration also exercises the video stream decoder and cook pipeline.
+cross-track = [
     "nara_app/telemetry", "nara_cook/delivery", "nara_dev_runtime/net",
     "dep:nara_editor_core", "dep:nara_input", "nara_net/rollback", "nara_platform/mock",
-    "nara_project/replay", "nara_render_core/gpu-timestamps", "nara_render_host/offscreen",
-    "nara_render_host/render-diagnostics", "dep:nara_save", "dep:nara_telemetry",
-    "nara_ui/wgpu", "nara_ui/fret-authoring", "nara_video/reference-codec",
-    "dep:nara_video_render", "dep:serde_json", "dep:wgpu",
+    "nara_project/replay", "dep:nara_save", "dep:nara_telemetry",
+    "nara_video/reference-codec",
+    "dep:nara_video_render", "dep:serde_json",
+]
+desktop = [
+    "cross-track", "nara_render_core/gpu-timestamps", "nara_render_host/offscreen",
+    "nara_render_host/render-diagnostics", "nara_ui/wgpu", "nara_ui/fret-authoring", "dep:wgpu",
 ]
 
 [target.'cfg(any(target_os = "linux", target_os = "macos", windows))'.dependencies]

@@ -71,6 +71,7 @@ pub fn offline_victory(game: &mut Game) {
     let checkpoint = game.runtime.capture_fixed_timeline().unwrap();
     victory(game);
     let first = *game.telemetry().steps.last().unwrap();
+    super::telemetry::submit_victory(game, first.frame_key);
     let obsolete = game.effects.prepare_through(742, 1).unwrap();
     game.runtime.restore_fixed_timeline(&checkpoint).unwrap();
     assert_eq!(game.tick(), 738);

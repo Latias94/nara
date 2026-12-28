@@ -1642,13 +1642,33 @@ pub enum PerfMode {
     Budget,
 }
 #[derive(Clone, Debug, Serialize, Deserialize)]
+pub struct PerfGpuScope {
+    pub ticket: nara_telemetry::SubmissionTicket,
+    pub index: u16,
+    pub parent: Option<u16>,
+    pub start_ns: u64,
+    pub duration_ns: u64,
+    pub exclusive_ns: Option<u64>,
+    pub has_missing_children: bool,
+}
+
+#[derive(Clone, Debug, Serialize, Deserialize)]
+pub struct PerfGpuTree {
+    pub ticket: nara_telemetry::SubmissionTicket,
+    pub complete: bool,
+    pub dropped_scopes: u32,
+}
+
+#[derive(Clone, Debug, Serialize, Deserialize)]
 pub struct PerfObservation {
     pub sample: nara_telemetry::FrameSample,
     pub report: nara_telemetry::PerfBudgetReport,
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub spans: Vec<nara_telemetry::SpanRecord>,
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
-    pub gpu_scopes: Vec<[u64; 4]>,
+    pub gpu_scopes: Vec<PerfGpuScope>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub gpu_trees: Vec<PerfGpuTree>,
 }
 impl PerfObservation {
     pub fn from_capture(c: &nara_telemetry::PerfCapture, q: &PerfQuery) -> Option<Self> {
@@ -1668,6 +1688,7 @@ impl PerfObservation {
             report,
             spans: vec![],
             gpu_scopes: vec![],
+            gpu_trees: vec![],
         })
     }
 }
@@ -1686,6 +1707,7 @@ pub fn shrink_perf(data: &mut Value) -> bool {
     for path in [
         "/profiler/spans",
         "/profiler/gpu_scopes",
+        "/profiler/gpu_trees",
         "/profiler/report/hitches",
         "/profiler/report/checks",
     ] {

@@ -562,15 +562,21 @@ impl EditorApp {
 
     /// Service the native workspace with drafts from every mounted or pinned Inspector.
     pub fn poll_background(&mut self) -> bool {
+        let panel = &mut self.console_panel;
+        let revision = panel.profiler.revision();
+        self.viewport
+            .drain_gpu(panel.pending.as_mut(), &mut panel.profiler);
+        let gpu_changed = panel.profiler.revision() != revision;
         let drafts = self.draft_count() != 0;
         let panels = std::iter::once(&self.inspector_panel).chain(
             self.panels
                 .instances()
                 .filter_map(|p| p.inspector.as_deref()),
         );
-        self.workspace
-            .as_mut()
-            .is_some_and(|ws| ws.poll_background_with_inspectors(drafts, panels))
+        self.workspace.as_mut().is_some_and(|ws| {
+            let changed = ws.poll_background_with_inspectors(drafts, panels);
+            ws.play_perf.drain(&mut self.console_panel.profiler) || changed
+        }) || gpu_changed
     }
 
     pub(super) fn prepare_frame(
@@ -771,23 +777,7 @@ impl EditorApp {
                         }
                     }
                     CONSOLE => {
-                        if let Some(p) = ws.take_play_perf() {
-                            self.console_panel.profiler.push(ProfilerFrameSample {
-                                source: nara_editor_core::ProfilerSource::PlayProcess,
-                                simulation_paused: p.paused,
-                                evidence: p.frame(),
-                                cpu_work_ms: p.cpu.value().map_or(f32::NAN, |x| *x as f32 / 1e6),
-                                gpu_ms: p.gpu.value().map(|x| *x as f32 / 1e6),
-                                gpu_timestamps_supported: !matches!(
-                                    p.gpu,
-                                    nara_telemetry::Measurement::Unavailable(_)
-                                        | nara_telemetry::Measurement::Disabled
-                                ),
-                                present_interval_ms: p.interval.value().map(|x| *x as f32 / 1e6),
-                                ..Default::default()
-                            });
-                        }
-
+                        ws.play_perf.drain(&mut self.console_panel.profiler);
                         self.console_panel
                             .sync(&mut ui.store, ws, self.console_floating, force)
                     }
@@ -815,6 +805,8 @@ impl EditorApp {
             || (id == ANIMATION && self.inspector_panel.timeline_playing())
             || id == SCENE
                 && (self.viewport.has_requested_frames()
+                    || (!self.console_panel.profiler.is_paused()
+                        && self.viewport.has_pending_timings())
                     || self.viewport.has_active_3d_flipbooks()
                     || self.viewport.flying()
                     || self.pending_dialog.is_some()

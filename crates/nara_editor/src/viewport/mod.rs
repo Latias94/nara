@@ -289,7 +289,6 @@ impl EditorViewport {
         sample: &mut nara_editor_core::ProfilerFrameSample,
         history: &mut nara_editor_core::ProfilerHistory,
     ) {
-        use nara_telemetry::*;
         let Some(gpu) = self.gpu.as_mut() else { return };
         let session = gpu.renderer.gpu_context().epoch().get();
         sample.evidence.key.session_epoch = session;
@@ -299,7 +298,27 @@ impl EditorViewport {
             sample.ticket = Some(ticket);
             sample.evidence.gpu_ns = state;
         }
-        if history.is_paused() {
+        self.drain_gpu(Some(sample), history);
+    }
+
+    pub(crate) fn has_pending_timings(&self) -> bool {
+        self.gpu
+            .as_ref()
+            .is_some_and(|gpu| gpu.renderer.has_pending_timings())
+    }
+
+    pub(crate) fn drain_gpu(
+        &mut self,
+        mut current: Option<&mut nara_editor_core::ProfilerFrameSample>,
+        history: &mut nara_editor_core::ProfilerHistory,
+    ) {
+        use nara_telemetry::*;
+        if history.is_paused() || !self.has_pending_timings() {
+            return;
+        }
+        let Some(gpu) = self.gpu.as_mut() else { return };
+        if let Err(error) = gpu.renderer.renderer_mut().poll_gpu() {
+            self.last_error = Some(error.to_string());
             return;
         }
         while let Some((owner, id)) = gpu.renderer.take_failed_timing() {
@@ -308,7 +327,10 @@ impl EditorViewport {
                 serial: id.serial,
             };
             let state = gpu.renderer.renderer_mut().timing_status(id);
-            if sample.ticket == Some(ticket) && session == owner {
+            if let Some(sample) = current
+                .as_deref_mut()
+                .filter(|s| s.ticket == Some(ticket) && s.evidence.key.session_epoch == owner)
+            {
                 sample.evidence.gpu_ns = state;
             } else {
                 history.patch_gpu(owner, ticket, state, vec![]);
@@ -328,7 +350,9 @@ impl EditorViewport {
                 })
                 .collect();
             let ns = Measurement::Measured(timing.duration_ns);
-            if sample.ticket == Some(ticket) && session == timing.session_epoch {
+            if let Some(sample) = current.as_deref_mut().filter(|s| {
+                s.ticket == Some(ticket) && s.evidence.key.session_epoch == timing.session_epoch
+            }) {
                 sample.evidence.gpu_ns = ns;
                 sample.gpu_ms = timing.frame_ms;
                 sample.gpu_passes = passes;

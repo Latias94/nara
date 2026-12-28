@@ -112,12 +112,16 @@ fn console_profiler_records_workbench_frames_and_respects_pause_and_clear() {
 }
 
 #[test]
-#[ignore = "requires a native WGPU adapter and NARA_EDITOR_CAPTURE_DIR"]
+#[ignore = "requires a native WGPU adapter"]
 fn offscreen_profiler_six_states() {
-    use nara_editor_core::{ProfilerFrameSample, ProfilerSource};
+    use nara_editor_core::ProfilerFrameSample;
     use nara_telemetry::*;
     with_workbench_stack(|| {
-        let dir = PathBuf::from(std::env::var_os("NARA_EDITOR_CAPTURE_DIR").unwrap());
+        let scratch = tempfile::tempdir().unwrap();
+        let dir = std::env::var_os("NARA_EDITOR_CAPTURE_DIR")
+            .filter(|dir| !dir.is_empty())
+            .map(PathBuf::from)
+            .unwrap_or_else(|| scratch.path().to_owned());
         std::fs::create_dir_all(&dir).unwrap();
         let (config, instance) = create_shared_gpu().unwrap();
         let mut gpu = SharedGpuContext::from_shared(&config).unwrap().unwrap();
@@ -144,6 +148,18 @@ fn offscreen_profiler_six_states() {
             DEFAULT_WINDOW_SIZE,
         )
         .unwrap();
+        app.presented_viewport();
+        let submitted = app.viewport.stats().rendered_frames;
+        if app.viewport.gpu_timestamps_supported() {
+            let deadline = Instant::now() + std::time::Duration::from_secs(10);
+            while app.viewport.has_pending_timings() {
+                app.poll_background();
+                assert!(Instant::now() < deadline, "static viewport did not drain");
+                std::thread::yield_now();
+            }
+            assert_eq!(app.viewport.stats().rendered_frames, submitted);
+            assert!(app.console_panel.profiler.summary().completed_gpu.is_some());
+        }
         app.console_panel.profiler_active = true;
         for case in [
             "live",
@@ -157,6 +173,7 @@ fn offscreen_profiler_six_states() {
             history.set_paused(false);
             history.clear();
             let play = case == "play-paused";
+            let mut capture = PerfCapture::default();
             for i in 1..=120u64 {
                 let hitch = case == "hitch" && i == 99;
                 let cpu = if hitch {
@@ -200,18 +217,32 @@ fn offscreen_profiler_six_states() {
                     vram,
                     ..Default::default()
                 };
+                if play {
+                    capture.frames.push(FrameSample {
+                        present_interval_ns: Measurement::Measured(16_667_000),
+                        ..evidence
+                    });
+                    history.push(
+                        nara_editor_core::play::PerfSummaryV2::sample(&capture, true, 0)
+                            .unwrap()
+                            .into(),
+                    );
+                    continue;
+                }
                 history.push(ProfilerFrameSample {
-                    source: if play {
-                        ProfilerSource::PlayProcess
-                    } else {
-                        ProfilerSource::EditorViewport
-                    },
-                    simulation_paused: play,
                     evidence,
                     cpu_work_ms: cpu as f32 / 1e6,
                     present_interval_ms: Some(16.667),
                     gpu_timestamps_supported: case != "gpu-unavail",
                     gpu_ms: gpu_ns.value().map(|n| *n as f32 / 1e6),
+                    gpu_passes: if case == "vram-partial" && i == 119 {
+                        vec![nara_editor_core::GpuPassTimingSample {
+                            label: "Scene".into(),
+                            gpu_ms: 5.0,
+                        }]
+                    } else {
+                        Vec::new()
+                    },
                     entities: 1248,
                     draw_calls: 96,
                     uploaded_bytes: 786432,
@@ -220,6 +251,7 @@ fn offscreen_profiler_six_states() {
             }
             history.set_paused(play);
             let size = [1040, 268];
+            let path = dir.join(format!("w114-profiler-{case}.png"));
             let ui = &mut panes.console;
             let input = SurfaceFrameInput::new(
                 ui.root,
@@ -234,14 +266,13 @@ fn offscreen_profiler_six_states() {
                     .unwrap();
             }
             assert_eq!(rows(&ui.store, "nara.profiler.bars"), 120);
-            app.write_composite(
-                ui.draw_list(),
-                &mut gpu,
-                &text,
-                &dir.join(format!("w114-profiler-{case}.png")),
-                size,
-            )
-            .unwrap();
+            app.write_composite(ui.draw_list(), &mut gpu, &text, &path, size)
+                .unwrap();
+            let bytes = std::fs::read(path).unwrap();
+            assert!(bytes.starts_with(b"\x89PNG\r\n\x1a\n"));
+            let decoded =
+                nara_asset::image::decode_png_with_settings(&bytes, Default::default()).unwrap();
+            assert_eq!([decoded.extent().width, decoded.extent().height], size);
         }
     })
     .unwrap();
@@ -295,4 +326,128 @@ fn editor_mcp_cli_canonical_budget_parity() {
             assert_eq!(cli.verdict, BudgetVerdict::InsufficientEvidence);
         }
     }
+}
+
+#[test]
+fn play_window_includes_slow_frame_between_telemetry_samples() {
+    use nara_dev_protocol::dev_channel::{
+        DevChannelClient, DevChannelHost, DevTelemetrySample, PerfPublisher,
+    };
+    use nara_telemetry::*;
+    use std::time::Duration;
+    with_workbench_stack(|| {
+        let (project, _ws) = fixture();
+        let mut ui = Workbench::new(project.path());
+        ui.app.console_panel.profiler_active = true;
+        let mut capture = PerfCapture::default();
+        let mut host = DevChannelHost::bind().unwrap();
+        let mut bootstrap = Vec::new();
+        host.write_bootstrap(&mut bootstrap).unwrap();
+        let client = DevChannelClient::connect(host.address(), bootstrap.as_slice()).unwrap();
+        let mut publisher = PerfPublisher::default();
+        let start = Instant::now();
+        for (i, at_ms) in [0, 100, 200].into_iter().enumerate() {
+            let slow = at_ms == 100;
+            let sequence = i as u64 + 1;
+            capture.frames.push(FrameSample {
+                key: FrameKey {
+                    sequence,
+                    source: FrameSource::Runtime(3),
+                    ..Default::default()
+                },
+                cpu_work_ns: Measurement::Measured(if slow { 39_000_000 } else { 1_000_000 }),
+                fixed_sim_ns: Measurement::Measured(0),
+                gpu_ns: if slow {
+                    Measurement::Measured(1)
+                } else {
+                    Measurement::Pending
+                },
+                ..Default::default()
+            });
+            let base = DevTelemetrySample {
+                frame_index: sequence,
+                fixed_tick: 0,
+                paused: false,
+                frame_dt_ms: 1.,
+            };
+            publisher
+                .publish_at(
+                    start + Duration::from_millis(at_ms),
+                    client.sender(),
+                    base,
+                    false,
+                    || {
+                        assert!(!slow, "the slow frame must fall between publications");
+                        Some(capture.clone())
+                    },
+                )
+                .unwrap();
+            if !slow {
+                let deadline = Instant::now() + Duration::from_secs(5);
+                loop {
+                    if let Some(wire) = host.try_recv().unwrap() {
+                        assert!(ui.workspace().play_perf.receive(8, &wire));
+                        break;
+                    }
+                    assert!(Instant::now() < deadline);
+                    std::thread::yield_now();
+                }
+            }
+        }
+        assert!(ui.app.poll_background());
+        ui.console_frame();
+        assert_eq!(rows(&ui.console.store, "nara.profiler.bars"), 2);
+        let label =
+            |field: &str| get_str(&ui.console.store, &format!("nara.profiler.{field}")).unwrap();
+        assert_eq!(label("cpu_p95"), "39.00 ms");
+        assert_eq!(label("verdict"), "P95 over 16.67 ms");
+        assert!(label("hitch").contains("CPU work"));
+        assert!(label("gpu").contains("33.3%"));
+        assert!(label("counts_label").contains("— entities · — draws · — KiB"));
+    })
+    .unwrap();
+}
+
+#[test]
+fn one_frame_gpu_lag_keeps_pending_and_labels_completed_passes() {
+    use nara_telemetry::*;
+    with_workbench_stack(|| {
+        let (project, _ws) = fixture();
+        let mut ui = Workbench::new(project.path());
+        ui.app.console_panel.profiler_active = true;
+        let history = &mut ui.app.console_panel.profiler;
+        let ticket = |serial| SubmissionTicket { epoch: 7, serial };
+        for serial in 1..=2 {
+            history.push(nara_editor_core::ProfilerFrameSample {
+                evidence: FrameSample {
+                    gpu_ns: Measurement::Pending,
+                    ..Default::default()
+                },
+                gpu_timestamps_supported: true,
+                ticket: Some(ticket(serial)),
+                ..Default::default()
+            });
+        }
+        assert!(history.patch_gpu(
+            0,
+            ticket(1),
+            Measurement::Measured(2_000_000),
+            vec![nara_editor_core::GpuPassTimingSample {
+                label: "Scene".into(),
+                gpu_ms: 2.
+            }]
+        ));
+        assert_eq!(
+            history.latest().unwrap().evidence.gpu_ns,
+            Measurement::Pending
+        );
+        ui.console_frame();
+        assert!(
+            get_str(&ui.console.store, "nara.profiler.gpu")
+                .unwrap()
+                .contains("pending · #1  2.00 ms")
+        );
+        assert_eq!(rows(&ui.console.store, "nara.profiler.passes"), 1);
+    })
+    .unwrap();
 }

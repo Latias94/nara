@@ -46,6 +46,8 @@ pub struct BudgetSnapshot {
     pub frame_index: Option<u64>,
     pub cpu_frame_ms: Option<f64>,
     pub gpu_frame_ms: Option<f64>,
+    pub fixed_sim_ms: Option<f64>,
+    pub present_wait_ms: Option<f64>,
     pub entity_count: Option<u64>,
     pub archetype_count: Option<u64>,
     pub gpu_created_buffers: Option<u64>,
@@ -63,9 +65,13 @@ impl BudgetSnapshot {
         for (name, value) in [
             ("cpu_frame_ms", self.cpu_frame_ms),
             ("gpu_frame_ms", self.gpu_frame_ms),
+            ("fixed_sim_ms", self.fixed_sim_ms),
+            ("present_wait_ms", self.present_wait_ms),
         ] {
-            if value.is_some_and(|value| !value.is_finite() || value < 0.0) {
-                return Err(format!("{name} must be finite and nonnegative"));
+            if value.is_some_and(|value| !(0.0..u64::MAX as f64).contains(&(value * 1e6))) {
+                return Err(format!(
+                    "{name} must fit a finite nonnegative u64 in nanoseconds"
+                ));
             }
         }
         if let Some((buffers, textures)) = self.gpu_created_buffers.zip(self.gpu_created_textures)
@@ -161,7 +167,7 @@ enum EvidenceFormat {
 #[derive(Default)]
 pub(super) struct Samples {
     pub(super) count: usize,
-    pub(super) frame_times: Vec<f64>,
+    pub(super) frame_times_ns: Vec<u64>,
     pub(super) frames: Vec<nara_telemetry::FrameSample>,
 }
 
@@ -178,13 +184,16 @@ impl Samples {
             .and_then(|(buffers, textures)| buffers.checked_add(textures));
         use nara_telemetry::{FrameKey, FrameSample, Measurement, VramLedgerSnapshot};
         let measured = |x: Option<u64>| x.map(Measurement::Measured).unwrap_or_default();
+        let cpu = sample.cpu_frame_ms.map(|ms| (ms * 1e6).round() as u64);
         self.frames.push(FrameSample {
             key: FrameKey {
                 sequence: self.count as u64 + 1,
                 ..Default::default()
             },
             runtime_frame: sample.frame_index.unwrap_or_default(),
-            cpu_work_ns: measured(sample.cpu_frame_ms.map(|x| (x * 1e6).round() as u64)),
+            cpu_work_ns: measured(cpu),
+            fixed_sim_ns: measured(sample.fixed_sim_ms.map(|x| (x * 1e6).round() as u64)),
+            present_wait_ns: measured(sample.present_wait_ms.map(|x| (x * 1e6).round() as u64)),
             gpu_ns: measured(sample.gpu_frame_ms.map(|x| (x * 1e6).round() as u64)),
             vram: VramLedgerSnapshot {
                 allocator_reserved: measured(sample.vram_bytes),
@@ -196,7 +205,7 @@ impl Samples {
             ..Default::default()
         });
         self.count += 1;
-        self.frame_times.extend(sample.cpu_frame_ms);
+        self.frame_times_ns.extend(cpu);
         Ok(())
     }
 }
@@ -271,8 +280,8 @@ impl BudgetEvidence {
             };
             for_snapshots(&bytes, start, |_, sample| samples.push(sample))
                 .map_err(|error| report_invalid(error.to_string()))?;
-            if samples.frame_times.len() != samples.count {
-                samples.frame_times.clear();
+            if samples.frame_times_ns.len() != samples.count {
+                samples.frame_times_ns.clear();
             }
             EvidenceFormat::Snapshots(start)
         };
@@ -459,13 +468,16 @@ fn parse_trace(bytes: &[u8], samples: &mut Samples) -> io::Result<EvidenceFormat
             && event.cat == FRAME_CATEGORY
             && let Some(duration) = event.dur
         {
-            spans.push(duration as f64 / 1_000.0);
+            let ns = duration
+                .checked_mul(1000)
+                .ok_or_else(|| event_error("frame duration exceeds u64 nanoseconds".into()))?;
+            spans.push(ns);
         }
     }
-    if samples.frame_times.is_empty() {
-        samples.frame_times = spans;
-    } else if samples.frame_times.len() != samples.count {
-        samples.frame_times.clear();
+    if samples.frame_times_ns.is_empty() {
+        samples.frame_times_ns = spans;
+    } else if samples.frame_times_ns.len() != samples.count {
+        samples.frame_times_ns.clear();
     }
     Ok(EvidenceFormat::Trace {
         end: bytes.len() - events.cursor.0.len(),

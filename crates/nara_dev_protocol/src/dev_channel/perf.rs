@@ -99,6 +99,7 @@ pub struct PerfPublisher {
     next: Option<Instant>,
     paused: bool,
     dropped: u64,
+    pending: Option<DevChannelFrame>,
     detail: Option<DevChannelFrame>,
 }
 impl PerfPublisher {
@@ -109,25 +110,63 @@ impl PerfPublisher {
         step: bool,
         capture: impl FnOnce() -> Option<PerfCapture>,
     ) -> io::Result<()> {
-        let now = Instant::now();
+        self.publish_at(Instant::now(), sender, base, step, capture)
+    }
+
+    /// Use the host's monotonic frame clock to enforce the telemetry cadence.
+    pub fn publish_at(
+        &mut self,
+        now: Instant,
+        sender: &DevChannelSender,
+        base: DevTelemetrySample,
+        step: bool,
+        capture: impl FnOnce() -> Option<PerfCapture>,
+    ) -> io::Result<()> {
+        // A new step supersedes an undelivered step. Ordinary paused polls must
+        // retry the exact original frame even when no new capture is available.
+        if step && self.pending.take().is_some() {
+            self.dropped += 1;
+        }
+        if let Some(frame) = self.pending.take() {
+            let paused = DevTelemetrySample::from_frame(&frame)?.paused;
+            self.send(sender, frame, paused, true, now)?;
+            if self.pending.is_some() || paused == base.paused {
+                return Ok(());
+            }
+        }
         if !step
-            && self
-                .next
-                .is_some_and(|next| now < next || base.paused && self.paused)
+            && base.paused == self.paused
+            && self.next.is_some_and(|next| now < next || base.paused)
         {
             return Ok(());
         }
-        self.next = Some(now + Duration::from_millis(200));
-        self.paused = base.paused;
         let frame =
             match capture().and_then(|c| PerfSummaryV2::sample(&c, base.paused, self.dropped)) {
                 Some(v) => v.encode(base)?,
                 None => base.into_frame(),
             };
+        self.send(sender, frame, base.paused, step || base.paused, now)
+    }
+    fn send(
+        &mut self,
+        sender: &DevChannelSender,
+        frame: DevChannelFrame,
+        paused: bool,
+        retry: bool,
+        now: Instant,
+    ) -> io::Result<()> {
+        let pending = retry.then(|| frame.clone());
         match sender.send_frame(frame) {
-            Ok(_) => Ok(()),
+            Ok(_) => {
+                self.next = Some(now + Duration::from_millis(200));
+                self.paused = paused;
+                Ok(())
+            }
             Err(e) if e.kind() == io::ErrorKind::WouldBlock => {
-                self.dropped += 1;
+                self.pending = pending;
+                if !retry {
+                    self.dropped += 1;
+                }
                 Ok(())
             }
             Err(e) => Err(e),
@@ -214,4 +253,62 @@ fn bounded_summary_detail_and_resume_ack() {
         DevControlEvent::from_frame(&ack).unwrap(),
         DevControlEvent::ResumedPolicyPaused
     );
+}
+
+#[test]
+fn paused_and_step_retry_after_the_telemetry_lane_drains() {
+    let listener = std::net::TcpListener::bind((std::net::Ipv4Addr::LOCALHOST, 0)).unwrap();
+    let stream = TcpStream::connect(listener.local_addr().unwrap()).unwrap();
+    let link = Arc::new(Link {
+        stream,
+        closed: AtomicBool::new(false),
+    });
+    let (queue, incoming) = lanes::channels();
+    let (order, ordered) = mpsc::sync_channel(ORDER_CAPACITY);
+    let sender = DevChannelSender {
+        outgoing: Arc::new(Mutex::new(SendQueue {
+            sequence: 0,
+            queue,
+            order,
+        })),
+        link: Arc::downgrade(&link),
+    };
+    let drain = || {
+        let lane = ordered.try_recv().unwrap();
+        let Outgoing::Frame(f) = incoming.get(lane).try_recv().unwrap() else {
+            panic!()
+        };
+        DevTelemetrySample::from_frame(&f).unwrap()
+    };
+    let mut publisher = PerfPublisher::default();
+    let base = DevTelemetrySample {
+        frame_index: 1,
+        fixed_tick: 1,
+        paused: false,
+        frame_dt_ms: 1.,
+    };
+    for step in [false, true] {
+        sender.send_frame(base.into_frame()).unwrap();
+        let sample = DevTelemetrySample {
+            paused: true,
+            frame_index: if step { 3 } else { 2 },
+            ..base
+        };
+        let before = (publisher.next, publisher.paused);
+        publisher.publish(&sender, sample, step, || None).unwrap();
+        assert_eq!((publisher.next, publisher.paused), before);
+        assert_eq!(drain(), base);
+        let idle = DevTelemetrySample {
+            frame_index: 4,
+            ..sample
+        };
+        publisher
+            .publish(&sender, idle, false, || panic!())
+            .unwrap();
+        assert_eq!(drain(), sample);
+        publisher
+            .publish(&sender, idle, false, || panic!())
+            .unwrap();
+        assert!(ordered.try_recv().is_err());
+    }
 }

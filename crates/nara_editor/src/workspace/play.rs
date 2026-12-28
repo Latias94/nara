@@ -32,6 +32,9 @@ impl Workspace {
         self.steps = 0;
         self.live_deltas.clear();
         self.post_play_review_open = false;
+        // Publish into the workspace before Finished, so retiring the worker cannot
+        // discard final telemetry while the Console is hidden or between UI ticks.
+        let perf = self.play_perf.clone();
         self.start_job(JobKind::Play, move |scheduler, project, trust| {
             Job::play(
                 scheduler,
@@ -40,7 +43,7 @@ impl Workspace {
                 prefabs,
                 schemas,
                 trust,
-                wake,
+                (wake, perf),
             )
         });
     }

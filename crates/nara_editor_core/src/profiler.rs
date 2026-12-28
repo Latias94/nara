@@ -26,6 +26,7 @@ impl ProfilerSource {
 #[derive(Clone, Debug, Default, PartialEq)]
 pub struct ProfilerFrameSample {
     pub evidence: FrameSample,
+    pub runtime_window: Option<RuntimeWindow>,
     pub ticket: Option<SubmissionTicket>,
     pub simulation_paused: bool,
     pub source: ProfilerSource,
@@ -42,9 +43,46 @@ pub struct ProfilerFrameSample {
     pub gpu_recoveries: u64,
 }
 
+/// Statistics over every runtime frame, including those between channel samples.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct RuntimeWindow {
+    pub p95: Option<u64>,
+    pub coverage: u16,
+    pub verdict: BudgetVerdict,
+    pub hitch: Option<HitchClass>,
+    pub dropped: u64,
+}
+
+#[cfg(any(unix, windows))]
+impl From<nara_dev_protocol::dev_channel::PerfSummaryV2> for ProfilerFrameSample {
+    fn from(p: nara_dev_protocol::dev_channel::PerfSummaryV2) -> Self {
+        Self {
+            source: ProfilerSource::PlayProcess,
+            simulation_paused: p.paused,
+            evidence: p.frame(),
+            cpu_work_ms: p.cpu.value().map_or(f32::NAN, |x| *x as f32 / 1e6),
+            gpu_ms: p.gpu.value().map(|x| *x as f32 / 1e6),
+            gpu_timestamps_supported: !matches!(
+                p.gpu,
+                Measurement::Unavailable(_) | Measurement::Disabled
+            ),
+            present_interval_ms: p.interval.value().map(|x| *x as f32 / 1e6),
+            runtime_window: Some(RuntimeWindow {
+                p95: p.p95,
+                coverage: p.coverage,
+                verdict: p.verdict,
+                hitch: p.hitch,
+                dropped: p.dropped,
+            }),
+            ..Default::default()
+        }
+    }
+}
+
 #[derive(Clone, Debug, Default, PartialEq)]
 pub struct ProfilerSummary {
     pub sample_count: usize,
+    pub completed_gpu: Option<(FrameKey, u64)>,
     pub source: ProfilerSource,
     pub avg_present_ms: Option<f32>,
     pub p95_present_ms: Option<f32>,
@@ -265,6 +303,7 @@ impl ProfilerState {
             .iter()
             .rev()
             .take_while(|s| s.gpu_timestamps_supported);
+        let completed = timed.clone().find(|s| s.evidence.gpu_ns.value().is_some());
         let mut gpu: Vec<_> = timed.filter_map(|s| s.gpu_ms).collect();
         cpu.sort_unstable_by(f32::total_cmp);
         gpu.sort_unstable_by(f32::total_cmp);
@@ -276,10 +315,15 @@ impl ProfilerState {
             p95_present_ms: (!present.is_empty()).then(|| percentile(&present, 95).unwrap()),
             measured_fps: avg_present_ms.map(|ms| ratio(1000.0, ms)),
             gpu_timestamps_supported: last.gpu_timestamps_supported,
-            gpu_passes: last.gpu_passes.clone(),
+            completed_gpu: completed
+                .and_then(|s| Some((s.evidence.key, *s.evidence.gpu_ns.value()?))),
+            gpu_passes: completed.unwrap_or(last).gpu_passes.clone(),
             avg_cpu_ms,
             p50_cpu_ms: percentile(&cpu, 50).unwrap(),
-            p95_cpu_ms: percentile(&cpu, 95).unwrap(),
+            p95_cpu_ms: last.runtime_window.map_or_else(
+                || percentile(&cpu, 95).unwrap(),
+                |w| w.p95.map_or(0., |n| n as f32 / 1e6),
+            ),
             p99_cpu_ms: percentile(&cpu, 99).unwrap(),
             max_cpu_ms: cpu[cpu.len() - 1],
             cpu_headroom_fps: ratio(1000.0, avg_cpu_ms),

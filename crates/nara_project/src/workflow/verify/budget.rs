@@ -51,6 +51,9 @@ pub struct BudgetOptions {
 #[derive(Debug, Serialize)]
 pub struct BudgetReport {
     pub ok: bool,
+    pub verdict: nara_telemetry::BudgetVerdict,
+    pub gpu_coverage_bps: u16,
+    pub hitches: Vec<nara_telemetry::HitchAttribution>,
     pub snapshot_count: usize,
     pub frame_sample_count: usize,
     pub checks: Vec<BudgetCheck>,
@@ -330,6 +333,30 @@ pub(super) fn run(
         }
     }
     let result = evaluate(&mut evidence, limits);
+    if result.verdict != nara_telemetry::BudgetVerdict::Passed && result.checks.iter().all(|c| c.ok)
+    {
+        let (code, message) = if result.verdict == nara_telemetry::BudgetVerdict::Exceeded {
+            (
+                "nara.verify.budget_exceeded",
+                format!(
+                    "{} hitches exceed the budget of {}",
+                    result.hitches.len(),
+                    limits.max_hitches.unwrap_or_default()
+                ),
+            )
+        } else {
+            (
+                "nara.verify.metric_unavailable",
+                format!(
+                    "Insufficient frame evidence for the budget (GPU coverage {} bps)",
+                    result.gpu_coverage_bps
+                ),
+            )
+        };
+        report
+            .diagnostics
+            .push(Diagnostic::error(code, "verify", message));
+    }
     for check in result.checks.iter().filter(|check| !check.ok) {
         let mut diagnostic = match check.observed {
             Some(observed) => Diagnostic::error(
@@ -385,21 +412,28 @@ pub(super) fn resolve_limits(
 }
 
 fn validate_runtime_limits(limits: &BudgetLimits) -> Result<(), BudgetError> {
-    for (name, value) in [
-        ("max_vram_mb", limits.max_vram_mb),
-        ("max_frame_p95_ms", limits.max_frame_p95_ms),
+    for (name, value, scale) in [
+        ("max_vram_mb", limits.max_vram_mb, 1048576.),
+        ("max_frame_p95_ms", limits.max_frame_p95_ms, 1e6),
     ] {
-        if value.is_some_and(|value| !value.is_finite() || value < 0.0) {
+        if value.is_some_and(|v| !(0.0..u64::MAX as f64).contains(&(v * scale))) {
             return Err(BudgetError::ConfigInvalid(format!(
-                "{name} must be finite and nonnegative"
+                "{name} must fit a finite nonnegative u64 after scaling"
             )));
         }
+    }
+    if limits.min_gpu_coverage_bps.is_some_and(|n| n > 10000) {
+        return Err(BudgetError::ConfigInvalid(
+            "min_gpu_coverage_bps must be at most 10000".into(),
+        ));
     }
     if limits.max_vram_mb.is_none()
         && limits.max_steady_gpu_allocs.is_none()
         && limits.max_frame_p95_ms.is_none()
         && limits.max_entities.is_none()
         && limits.max_resident_assets.is_none()
+        && limits.max_hitches.is_none()
+        && limits.min_gpu_coverage_bps.is_none()
     {
         return Err(BudgetError::NoLimits);
     }
@@ -507,23 +541,29 @@ impl BudgetReport {
 fn evaluate(evidence: &mut BudgetEvidence, limits: &BudgetLimits) -> BudgetReport {
     use nara_telemetry::{Aggregation::*, PerfMetric::*, *};
     let samples = &mut evidence.samples;
-    let frame_sample_count = samples.frame_times.len();
+    let frame_sample_count = samples.frame_times_ns.len();
     let mut frames = std::mem::take(&mut samples.frames);
     // A trace can supply CPU intervals without budget counter events.
     if frames.is_empty() {
         frames.resize_with(frame_sample_count, FrameSample::default);
     }
     if frames.len() == frame_sample_count {
-        for (i, (frame, time)) in frames.iter_mut().zip(&samples.frame_times).enumerate() {
+        for (i, (frame, time)) in frames.iter_mut().zip(&samples.frame_times_ns).enumerate() {
             frame.key.sequence = i as u64 + 1;
-            frame.cpu_work_ns = Measurement::Measured((time * 1e6).round() as u64);
+            frame.cpu_work_ns = Measurement::Measured(*time);
         }
     }
     let capture = PerfCapture {
         frames,
         ..Default::default()
     };
-    let mut spec = PerfBudgetSpec::default();
+    let mut spec = PerfBudgetSpec {
+        max_hitches: limits.max_hitches,
+        hitch_limits_ns: limits.hitch_limits_ns,
+        min_gpu_coverage_bps: limits.min_gpu_coverage_bps.unwrap_or_default(),
+        ..Default::default()
+    };
+    let independent_cpu = frame_sample_count != 0 && frame_sample_count != capture.frames.len();
     let mut names = Vec::new();
     for (metric, name, limit, scale) in [
         (
@@ -563,13 +603,47 @@ fn evaluate(evidence: &mut BudgetEvidence, limits: &BudgetLimits) -> BudgetRepor
                 metric,
                 aggregation: if metric == CpuWork { P95 } else { Peak },
                 maximum: match limit {
-                    BudgetValue::Number(x) => (x * scale).round() as u64,
+                    BudgetValue::Number(x) => {
+                        // Validation rejects non-finite and out-of-range scaled limits.
+                        let n = (x * scale).floor() as u64;
+                        if n as f64 / scale > x {
+                            n.saturating_sub(1)
+                        } else {
+                            n
+                        }
+                    }
                     BudgetValue::Count(x) => x,
                 },
             });
         }
     }
-    let canonical = BudgetReport::evaluate_capture(&capture, &spec);
+    // Unpaired trace spans are an independent CPU population. Never duplicate a
+    // counter or infer GPU coverage or a cross-domain hitch from unmatched spans.
+    let cpu = independent_cpu
+        .then(|| spec.limits.iter().position(|l| l.metric == CpuWork))
+        .flatten();
+    let cpu_limit = cpu.map(|i| (i, spec.limits.remove(i)));
+    let mut canonical = BudgetReport::evaluate_capture(&capture, &spec);
+    if let Some((i, limit)) = cpu_limit {
+        samples.frame_times_ns.sort_unstable();
+        let observed = percentile(&samples.frame_times_ns, 95);
+        let verdict = if observed.is_some_and(|n| n > limit.maximum) {
+            if canonical.verdict == BudgetVerdict::Passed {
+                canonical.verdict = BudgetVerdict::Exceeded;
+            }
+            BudgetVerdict::Exceeded
+        } else {
+            BudgetVerdict::Passed
+        };
+        canonical.checks.insert(
+            i,
+            nara_telemetry::BudgetCheck {
+                limit,
+                observed,
+                verdict,
+            },
+        );
+    }
     let checks = canonical
         .checks
         .iter()
@@ -585,7 +659,10 @@ fn evaluate(evidence: &mut BudgetEvidence, limits: &BudgetLimits) -> BudgetRepor
         })
         .collect::<Vec<_>>();
     BudgetReport {
-        ok: diagnostics_ok(&evidence.diagnostics) && checks.iter().all(|check| check.ok),
+        ok: diagnostics_ok(&evidence.diagnostics) && canonical.verdict == BudgetVerdict::Passed,
+        verdict: canonical.verdict,
+        gpu_coverage_bps: canonical.gpu_coverage_bps,
+        hitches: canonical.hitches,
         snapshot_count: samples.count,
         frame_sample_count,
         checks,

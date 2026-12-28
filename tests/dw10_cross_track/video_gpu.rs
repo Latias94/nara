@@ -5,7 +5,7 @@ use nara_render_core::{
     graph::PassId,
 };
 use nara_render_host::{OffscreenRunner, OffscreenRunnerConfig};
-use nara_telemetry::{Measurement, SubmissionCorrelator, SubmissionTicket as Ticket};
+use nara_telemetry::{Measurement, SubmissionTicket as Ticket};
 use nara_test_support::{
     nara_render_core, nara_telemetry, nara_ui, nara_video, nara_video_render, wgpu,
 };
@@ -202,7 +202,6 @@ fn render(game: &mut Game) {
     let texture = VideoTexture::new(cfg.clone(), SIZE, generation, 3, false).unwrap();
     let device = gpu();
     let mut runner = screen(device.clone(), &texture);
-    let mut correlator = SubmissionCorrelator::new(32);
     let mut last = None;
     let presentation = game.telemetry().frame.unwrap();
     let mut previous = Vec::new();
@@ -219,7 +218,15 @@ fn render(game: &mut Game) {
             epoch: raw.epoch.get(),
             serial: raw.serial,
         };
-        assert_eq!(correlator.register(key, ticket, &[]), Measurement::Pending);
+        if index == 9 {
+            assert!(game.world(
+                |world| world.resource_mut::<RuntimeTelemetry>().register_gpu(
+                    runner.renderer().telemetry_owner(),
+                    presentation,
+                    ticket,
+                )
+            ));
+        }
         let composite = runner.readback_primary(&output).unwrap();
         let original = runner.readback_target(&output, texture.image()).unwrap();
         let preview = |pixels: &[u8]| {
@@ -281,10 +288,6 @@ fn render(game: &mut Game) {
             .any(|p| p.id == PassId("victory") && p.duration.is_some())
     );
     let measured = Measurement::Measured(timing.duration.as_nanos() as u64);
-    assert_eq!(
-        correlator.complete(key.session_epoch, ticket, measured),
-        Some(key)
-    );
     let telemetry = runner.runtime().world().resource::<RuntimeTelemetry>();
     assert!(telemetry.submissions.contains(&(key, ticket, measured)));
     assert_eq!(
@@ -296,16 +299,22 @@ fn render(game: &mut Game) {
             .gpu_ns,
         measured
     );
-    // Associate the offscreen submission with the game frame that presented it.
-    game.world(|world| {
-        let mut t = world.resource_mut::<RuntimeTelemetry>();
-        t.submissions.push_back((presentation, ticket, measured));
-        t.history
-            .iter_mut()
+    game.world(|world| runner.renderer().publish_telemetry(world));
+    assert!(
+        game.telemetry()
+            .submissions
+            .contains(&(presentation, ticket, measured))
+    );
+    assert_eq!(
+        game.telemetry()
+            .history
+            .iter()
             .find(|f| f.key == presentation)
             .unwrap()
-            .gpu_ns = measured;
-    });
+            .gpu_ns,
+        measured
+    );
+    assert_ne!(game.telemetry().history.back().unwrap().gpu_ns, measured);
     overlay_pause::overlay(game, false);
     game.runtime.drive(Duration::ZERO).unwrap();
     media_clock::advance(game, nara_app::MediaPolicy::Keep);

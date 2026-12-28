@@ -85,6 +85,22 @@ fn observe(runtime: &mut RuntimeInstance, query: PerfQuery, cap: usize) -> PerfO
     }
 }
 
+const VICTORY_TICKET: SubmissionTicket = SubmissionTicket {
+    epoch: 7,
+    serial: 1,
+};
+const OWNER: u64 = 42;
+
+pub fn submit_victory(game: &mut Game, key: FrameKey) {
+    assert!(
+        game.world(|w| w.resource_mut::<RuntimeTelemetry>().register_gpu(
+            OWNER,
+            key,
+            VICTORY_TICKET
+        ))
+    );
+}
+
 pub fn correlate(game: &mut Game) {
     let replay = *game.telemetry().steps.last().unwrap();
     let first = game
@@ -95,56 +111,27 @@ pub fn correlate(game: &mut Game) {
         .unwrap()
         .key;
     assert_eq!((replay.sim_tick, replay.attempt), (742, 1));
-    let ticket = SubmissionTicket {
-        epoch: 7,
-        serial: 1,
-    };
-    let mut pending = SubmissionCorrelator::new(2);
-    assert_eq!(pending.register(first, ticket, &[42]), Measurement::Pending);
-    game.world(|w| {
-        let mut t = w.resource_mut::<RuntimeTelemetry>();
-        t.submissions
-            .push_back((first, ticket, Measurement::Pending));
-        t.history
-            .iter_mut()
-            .find(|f| f.key == first)
-            .unwrap()
-            .gpu_ns = Measurement::Pending;
-    });
+    assert_ne!(first, replay.frame_key);
+    assert!(
+        game.telemetry()
+            .submissions
+            .contains(&(first, VICTORY_TICKET, Measurement::Pending))
+    );
     game.runtime.drive(STEP).unwrap();
     let duration = Measurement::Measured(1_700_000);
-    assert_eq!(
-        pending.complete(first.session_epoch + 1, ticket, duration),
-        None
-    );
-    let key = pending
-        .complete(first.session_epoch, ticket, duration)
-        .unwrap();
-    assert_eq!(key, first);
-    assert_ne!(key, replay.frame_key);
-    assert!(
-        pending
-            .complete(first.session_epoch, ticket, duration)
-            .is_none()
-    );
     game.world(|w| {
         let mut t = w.resource_mut::<RuntimeTelemetry>();
-        let record = t
-            .submissions
-            .iter_mut()
-            .find(|(frame, id, _)| *frame == key && *id == ticket)
-            .unwrap();
-        assert_eq!(record.2, Measurement::Pending);
-        record.2 = duration;
-        t.history.iter_mut().find(|f| f.key == key).unwrap().gpu_ns = duration;
-        assert_ne!(
-            t.history
-                .iter()
-                .find(|f| f.key == replay.frame_key)
-                .unwrap()
-                .gpu_ns,
+        let epoch = VICTORY_TICKET.epoch;
+        t.resolve_gpu(OWNER, epoch + 1, |_, _| panic!("wrong device"));
+        t.resolve_gpu(OWNER, epoch, |key, ticket| {
+            assert_eq!((key, ticket), (first, VICTORY_TICKET));
             duration
-        );
+        });
+        t.resolve_gpu(OWNER, epoch, |_, _| panic!("duplicate credit"));
+        assert!(t.submissions.contains(&(first, VICTORY_TICKET, duration)));
+        let timing = |key| t.history.iter().find(|f| f.key == key).unwrap().gpu_ns;
+        assert_eq!(timing(first), duration);
+        assert_ne!(timing(replay.frame_key), duration);
     });
 }
 
@@ -169,7 +156,14 @@ pub fn parity(game: &mut Game) {
             ..Default::default()
         });
     }
-    assert_eq!(editor.capture(), capture);
+    // Importing the final samples skips the runtime's pending and completion revisions.
+    let imported = editor.capture();
+    assert_eq!(imported.frames, capture.frames);
+    assert_eq!(imported.capture_id, capture.capture_id);
+    assert_eq!(
+        capture.revision,
+        imported.revision + 2 * game.telemetry().submissions.len() as u64
+    );
     let mut strict = PerfBudgetSpec::realtime();
     strict.limits[0].maximum = 0;
     for (spec, cap) in [(PerfBudgetSpec::realtime(), 4096), (strict, 16384)] {
@@ -193,7 +187,13 @@ pub fn parity(game: &mut Game) {
         let observed = observe(&mut game.runtime, query, cap);
         assert_eq!(observed.sample, *expected);
         assert_eq!(observed.report, canonical);
-        assert_eq!(editor.budget(&spec), canonical);
+        assert_eq!(
+            editor.budget(&spec),
+            PerfBudgetReport {
+                revision: imported.revision,
+                ..canonical.clone()
+            }
+        );
         assert_eq!(BudgetReport::evaluate_capture(&capture, &spec), canonical);
     }
 }
