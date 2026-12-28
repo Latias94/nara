@@ -363,6 +363,8 @@ pub struct WindowTargetSnapshot {
 
 #[derive(Debug, Error, Clone, Copy, PartialEq, Eq)]
 pub enum WindowTargetError {
+    #[error(transparent)]
+    Lifecycle(#[from] crate::LifecycleError),
     #[error("invalid viewport for {window_id:?}: {error}")]
     InvalidViewport {
         window_id: WindowId,
@@ -672,6 +674,10 @@ impl BackendWindowHandles {
         })
     }
 
+    pub fn window_generation(&self, id: WindowId) -> Option<crate::WindowGeneration> {
+        self.lock().entries.get(&id).map(|entry| entry.incarnation)
+    }
+
     pub fn viewport_metrics(&self, id: WindowId) -> Option<crate::WindowViewportMetrics> {
         let registry = self.lock();
         let entry = registry.entries.get(&id)?;
@@ -866,6 +872,30 @@ impl BackendWindowHandles {
             entry.owner.invalidate();
             entry.presented = None;
         }
+    }
+
+    /// Import the exact physical acquisition after Queue::present and before UI publication.
+    pub fn confirm_lifecycle(
+        &self,
+        machine: &crate::LifecycleStateMachine,
+        permit: crate::PresentationPermit,
+        stamp: WindowPresentationStamp,
+    ) -> Result<bool, crate::LifecycleError> {
+        let registry = self.lock();
+        let Some(entry) = registry.entries.get(&stamp.surface.window) else {
+            return Ok(false);
+        };
+        if !entry.owner.was_consumed(permit)
+            || !entry.presented.as_ref().is_some_and(|p| {
+                p.stamp == stamp
+                    && p.unavailable
+                        .upgrade()
+                        .is_some_and(|flag| !flag.load(Ordering::Acquire))
+            })
+        {
+            return Ok(false);
+        }
+        machine.confirm_native(permit, stamp)
     }
 
     pub fn current_presentation(&self, window_id: WindowId) -> Option<WindowPresentationStamp> {

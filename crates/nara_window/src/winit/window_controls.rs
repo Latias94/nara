@@ -534,7 +534,21 @@ impl WinitApp {
     }
 
     pub(super) fn accepts_focused_input(&self, id: WindowId) -> bool {
-        self.suspended_at.is_none() && self.is_window_focused(id) && !self.window_close_pending(id)
+        self.runtime
+            .world()
+            .get_resource::<crate::LifecycleStateMachine>()
+            .is_none_or(|m| {
+                !matches!(
+                    m.application(),
+                    crate::ApplicationPhase::Suspended
+                        | crate::ApplicationPhase::Background
+                        | crate::ApplicationPhase::Closing
+                        | crate::ApplicationPhase::Closed
+                ) && m.window(id).is_none_or(|w| !w.closing)
+            })
+            && self.suspended_at.is_none()
+            && self.is_window_focused(id)
+            && !self.window_close_pending(id)
     }
 
     pub(super) fn window_close_pending(&self, id: WindowId) -> bool {

@@ -29,7 +29,7 @@ impl WindowLifecycleState {
         };
     }
 }
-impl LifecycleStateMachine {
+impl Reducer {
     pub fn set_frame_position(&mut self, frame: u64, tick: u64) {
         self.frame_index = frame;
         self.fixed_tick = tick;
@@ -42,19 +42,22 @@ impl LifecycleStateMachine {
                 .get(&id)
                 .is_some_and(|w| w.surface == Surface::Ready)
     }
-    fn context(&self, event: LifecycleEvent) -> (Kind, Option<WindowId>, Option<Owner>) {
+    pub(super) fn context(&self, event: LifecycleEvent) -> (Kind, Option<WindowId>, Option<Owner>) {
         let (kind, id) = match event {
             ApplicationResumed | ApplicationSuspended | EnteringBackground | EnteringForeground => {
                 (Kind::Application, None)
             }
             WindowCreated { window, .. } => (Kind::Window, Some(window)),
             WindowCloseCommitted { window, .. } => (Kind::Close, Some(window)),
-            ViewportChanged { window, .. } => (Kind::Viewport, Some(window)),
+            ViewportChanged { window, .. } | GeometryInvalidated { window, .. } => {
+                (Kind::Viewport, Some(window))
+            }
             FocusChanged { window, .. } => (Kind::Focus, Some(window)),
             OcclusionChanged { window, .. } => (Kind::Occlusion, Some(window)),
+            SurfaceCreationFailed { window } => (Kind::Surface, Some(window)),
             SurfaceLost { stamp } | SurfaceBound { stamp } => (Kind::Surface, Some(stamp.window)),
             PresentationConfirmed { stamp, .. } => (Kind::Recovery, Some(stamp.surface.window)),
-            DeviceLost { .. } | DeviceAvailable { .. } => {
+            DeviceRequestFailed | DeviceLost { .. } | DeviceAvailable { .. } => {
                 return (Kind::Device, None, Some(Owner::Gpu));
             }
             AudioInterrupted { .. }
@@ -117,6 +120,7 @@ impl LifecycleStateMachine {
                         || window_generation.is_some_and(|g| g != w.generation)
                         || match event {
                             ViewportChanged { generation, .. }
+                            | GeometryInvalidated { generation, .. }
                             | WindowCloseCommitted { generation, .. } => generation != w.generation,
                             RetryDue { .. } | RecoveryFinished { .. } => false,
                             _ => window_generation.is_none(),
@@ -167,6 +171,7 @@ impl LifecycleStateMachine {
                     }
                 }
                 ViewportChanged { .. }
+                | GeometryInvalidated { .. }
                 | OcclusionChanged { occluded: true, .. }
                 | SurfaceBound { .. }
                 | SurfaceLost { .. }
@@ -188,7 +193,7 @@ impl LifecycleStateMachine {
                 Owner::Surface(id) => self.window(id).map(|w| &w.recovery),
                 _ => Some(self.recovery(owner)),
             });
-            self.transitions.push(LifecycleTransition {
+            let entry = LifecycleTransition {
                 sequence,
                 frame_index: self.frame_index,
                 fixed_tick: self.fixed_tick,
@@ -201,7 +206,8 @@ impl LifecycleStateMachine {
                 retry_after_ms: state
                     .and_then(|s| s.next_retry_ms)
                     .map(|ms| ms.saturating_sub(self.now).min(u64::from(u32::MAX)) as u32),
-            });
+            };
+            std::sync::Arc::make_mut(&mut self.transitions).push(entry);
         }
         Ok(outcome)
     }
@@ -264,6 +270,21 @@ impl LifecycleStateMachine {
                         last_presented: None,
                     },
                 );
+            }
+            GeometryInvalidated {
+                window, revision, ..
+            } => {
+                let Some(metrics) = self.metrics.get_mut(&window) else {
+                    return Ok((Outcome::Rejected, Reason::StaleGeometry));
+                };
+                if revision <= metrics.geometry_revision {
+                    return Ok((Outcome::Rejected, Reason::StaleGeometry));
+                }
+                metrics.geometry_revision = revision;
+                let w = self.windows.get_mut(&window).unwrap();
+                w.geometry_revision = revision;
+                w.last_presented = None;
+                sink.emit(Effect::InvalidatePresentation(window))?;
             }
             ViewportChanged {
                 window, metrics, ..
@@ -359,8 +380,12 @@ impl LifecycleStateMachine {
                 }
                 self.lose_surface(stamp.window, sink)?;
             }
+            SurfaceCreationFailed { window } => {
+                return self.initial_failure(Owner::Surface(window));
+            }
+            DeviceRequestFailed => return self.initial_failure(Owner::Gpu),
             DeviceAvailable { epoch } => {
-                if self.gpu_epoch.is_some() {
+                if self.gpu_epoch.is_some() || self.gpu.phase != Phase::Invalidated {
                     return Ok(STALE);
                 }
                 self.gpu_epoch = Some(epoch);

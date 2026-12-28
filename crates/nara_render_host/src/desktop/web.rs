@@ -8,18 +8,22 @@ use wasm_bindgen_futures::spawn_local;
 
 use nara_render_core::gpu::{GpuContext, GpuDeviceRequirements, GpuEpoch, WgpuRenderError};
 
-type DeviceReply = Rc<RefCell<Option<(GpuEpoch, Result<GpuContext, WgpuRenderError>)>>>;
+pub(super) struct Reply {
+    pub epoch: GpuEpoch,
+    pub ticket: Option<nara_window::RecoveryTicket>,
+    pub result: Result<GpuContext, WgpuRenderError>,
+}
+type DeviceReply = Rc<RefCell<Option<Reply>>>;
 
 #[derive(Default)]
 pub(super) struct WebPresentation {
     device_reply: Option<DeviceReply>,
-    pending_instance: Option<wgpu::Instance>,
 }
 
 impl WebPresentation {
     pub(super) fn request_device(
         &mut self,
-        epoch: GpuEpoch,
+        (epoch, ticket): (GpuEpoch, Option<nara_window::RecoveryTicket>),
         instance: wgpu::Instance,
         requirements: GpuDeviceRequirements,
         device_wake: Option<Arc<dyn Fn() + Send + Sync>>,
@@ -31,7 +35,6 @@ impl WebPresentation {
         }
         let reply = DeviceReply::default();
         self.device_reply = Some(reply.clone());
-        self.pending_instance = Some(instance.clone());
         let reply = Rc::downgrade(&reply);
         spawn_local(async move {
             // Browser adapter selection is independent of the canvas. The driver keeps the
@@ -46,7 +49,11 @@ impl WebPresentation {
             )
             .await;
             if let Some(reply) = reply.upgrade() {
-                *reply.borrow_mut() = Some((epoch, result));
+                *reply.borrow_mut() = Some(Reply {
+                    epoch,
+                    ticket,
+                    result,
+                });
                 if let Some(wake) = wake {
                     let _ = wake.notify();
                 }
@@ -60,13 +67,7 @@ impl WebPresentation {
             .is_some_and(|reply| reply.borrow().is_none())
     }
 
-    pub(super) fn pending_instance(&self) -> Option<&wgpu::Instance> {
-        self.pending_instance.as_ref()
-    }
-
-    pub(super) fn take_device(
-        &mut self,
-    ) -> Option<(GpuEpoch, Result<GpuContext, WgpuRenderError>)> {
+    pub(super) fn take_device(&mut self) -> Option<Reply> {
         let result = self.device_reply.as_ref()?.borrow_mut().take()?;
         self.cancel_device_request();
         Some(result)
@@ -74,7 +75,6 @@ impl WebPresentation {
 
     pub(super) fn cancel_device_request(&mut self) {
         self.device_reply = None;
-        self.pending_instance = None;
     }
 }
 

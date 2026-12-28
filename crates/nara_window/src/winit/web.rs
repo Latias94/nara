@@ -344,10 +344,16 @@ impl WinitApp {
         Ok(())
     }
 
+    fn web_visibility(&mut self, event: crate::PlatformLifecycleEvent) -> Result<(), AppRunError> {
+        self.with_driver_scope(|scope| {
+            scope.with_world_mut(|world| crate::push_platform_lifecycle_event(world, event))
+        })
+    }
     fn web_suspend(&mut self) -> Result<(), AppRunError> {
         if !self.native_resumed {
             return Ok(());
         }
+        self.web_visibility(crate::PlatformLifecycleEvent::EnteringBackground)?;
         self.update_suspended_input()?;
         if self.is_healthy_live() {
             self.maintain_transition(Instant::now());
@@ -437,6 +443,9 @@ impl WinitApp {
             .update_viewport(id, metrics)
             .map_err(|e| AppRunError::runner(e.to_string()))?
         {
+            self.with_driver_scope(|scope| {
+                scope.with_world_mut(|w| crate::sync_window_lifecycle(w, id))
+            })?;
             if metrics.resolution.safe_area_insets != previous_insets {
                 self.publish_window_resize(id, metrics.resolution)?;
             }
@@ -557,7 +566,8 @@ impl ApplicationHandler<WinitUserEvent> for WinitApp {
                 if self.is_healthy_live() && self.platform_windows.contains_key(&id) =>
             {
                 let result = if active {
-                    self.set_activity(true)
+                    self.web_visibility(crate::PlatformLifecycleEvent::EnteringForeground)
+                        .and_then(|()| self.set_activity(true))
                         .and_then(|()| self.sync_web_focus(id))
                         .and_then(|()| self.refresh_web_viewport(id))
                         .and_then(|()| self.sync_window_ime())

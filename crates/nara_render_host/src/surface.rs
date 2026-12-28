@@ -136,6 +136,11 @@ impl SurfaceFrame<'_> {
         self.format
     }
 
+    #[cfg(feature = "winit")]
+    pub(crate) fn permit(&self) -> nara_window::PresentationPermit {
+        self.acquisition.permit
+    }
+
     pub fn present_mode(&self) -> wgpu::PresentMode {
         self.present_mode
     }

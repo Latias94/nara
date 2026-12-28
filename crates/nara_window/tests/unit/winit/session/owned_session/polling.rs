@@ -1227,3 +1227,51 @@ fn pump_wait_caps_preserve_immediate_work_and_earlier_owner_deadlines() {
     assert_eq!(bounded_pump_timeout(None, None), None);
     assert_eq!(bounded_pump_timeout(Some(cap), None), Some(cap));
 }
+
+#[test]
+fn wait_uses_the_live_recovery_clock_and_cancels_on_close() {
+    use crate::{ApplicationPhase, LifecycleEvent as Event, LifecycleStateMachine};
+    let mut state = platform_app(start_runtime(window_app()));
+    state.control_flow = WinitControlFlow::Wait;
+    state.frame_requested = false;
+    let now = Instant::now();
+    let lifecycle = |state: &WinitApp| {
+        state
+            .runtime
+            .world()
+            .resource::<LifecycleStateMachine>()
+            .application()
+    };
+    assert_eq!(lifecycle(&state), ApplicationPhase::Active);
+    let machine = state.runtime.world().resource::<LifecycleStateMachine>();
+    machine.record(Event::DeviceRequestFailed).unwrap();
+    let expected = EventLoopDirective::WaitUntil(now + Duration::from_millis(100));
+    assert_eq!(state.maintain_transition(now), expected);
+    assert_eq!(
+        state.maintain_transition(now + Duration::from_millis(30)),
+        expected
+    );
+    state.set_native_resumed(false);
+    assert_eq!(lifecycle(&state), ApplicationPhase::Suspended);
+    assert_eq!(state.maintain_transition(now), EventLoopDirective::Wait);
+    state.set_native_resumed(true);
+    state.frame_requested = false;
+    assert_eq!(state.maintain_transition(now), expected);
+    state.begin_shutdown_transition(now);
+    for _ in 0..8 {
+        if state.shutdown == WinitShutdownState::Complete {
+            break;
+        }
+        state.poll_native_shutdown_once(now);
+    }
+    assert_eq!(lifecycle(&state), ApplicationPhase::Closed);
+    assert_eq!(
+        state
+            .runtime
+            .world()
+            .resource::<LifecycleStateMachine>()
+            .next_wake(),
+        None
+    );
+    finish_unit_app(state);
+}

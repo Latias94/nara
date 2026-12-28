@@ -107,10 +107,17 @@ impl WinitApp {
             }
         }
         if resumed {
-            for (&id, window) in &self.platform_windows {
-                if let Some(input) = self.input_windows.get_mut(&id) {
-                    input.lifecycle.set_focused(window.has_focus());
-                }
+            let focus: Vec<_> = self
+                .platform_windows
+                .iter()
+                .filter_map(|(&id, w)| {
+                    self.input_windows
+                        .contains_key(&id)
+                        .then_some((id, w.has_focus()))
+                })
+                .collect();
+            for (id, focused) in focus {
+                self.update_window_focus(id, focused)?;
             }
         }
         if self
@@ -509,7 +516,15 @@ impl WinitApp {
         if !resolution.is_zero_sized()
             && previous.is_some_and(|state| state.resolution.is_zero_sized())
         {
-            self.backend_windows.set_occluded(window_id, false);
+            self.with_driver_scope(|scope| {
+                push_window_driver_event(
+                    scope,
+                    WindowEvent::Occluded {
+                        window_id,
+                        occluded: false,
+                    },
+                )
+            })?;
         }
         self.sync_surface_input()?;
         if previous.is_none_or(|state| state.resolution != resolution) {
@@ -701,6 +716,18 @@ impl ApplicationHandler<WinitUserEvent> for WinitApp {
             self.create_primary_window(event_loop)
         };
         if let Err(error) = result.and_then(|()| self.sync_window_ime()) {
+            self.fail(event_loop, error);
+        }
+    }
+
+    fn memory_warning(&mut self, event_loop: &ActiveEventLoop) {
+        if self.is_healthy_live()
+            && let Err(error) = self.with_driver_scope(|scope| {
+                scope.with_world_mut(|world| {
+                    crate::push_memory_warning(world, crate::MemoryPressureLevel::Warning)
+                })
+            })
+        {
             self.fail(event_loop, error);
         }
     }

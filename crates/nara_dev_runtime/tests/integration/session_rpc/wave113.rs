@@ -490,7 +490,7 @@ fn typed_outer_world_snapshots_use_the_live_projection() {
 }
 
 #[test]
-fn lifecycle_provider_tracks_live_resources_until_a_test_host_takes_precedence() {
+fn lifecycle_provider_tracks_live_resources_when_a_test_host_attaches() {
     use nara_window::*;
     let mut s = Session::start(App::new());
     let read = |s: &mut Session| {
@@ -566,7 +566,74 @@ fn lifecycle_provider_tracks_live_resources_until_a_test_host_takes_precedence()
     assert_eq!(history.data["lifecycle"]["history"][1]["sequence"], 2);
     s.mutate(|w| w.insert_resource(LifecycleTestHost::default()));
     let logical = read(&mut s);
-    assert_eq!(logical["application"], ApplicationPhase::Active as u8);
-    assert_eq!(logical["window"], 1);
+    assert_eq!(logical["application"], ApplicationPhase::Suspended as u8);
+    assert_eq!(logical["generations"], live["generations"]);
+    assert_eq!(logical["window"], 7);
     assert_eq!(logical["elapsed_ms"], 0);
+}
+
+#[test]
+fn plugin_inputs_faults_and_observations_use_one_sequence() {
+    use nara_window::*;
+    let mut app = App::new();
+    app.add_message::<InputEdge>().unwrap();
+    app.add_plugin(WindowPlugin::default()).unwrap();
+    let mut session = Session::start(app);
+    session.mutate(|world| {
+        let window_id = WindowId::PRIMARY;
+        push_window_event(world, WindowEvent::Created { window_id });
+        push_window_event(
+            world,
+            WindowEvent::Resized {
+                window_id,
+                resolution: WindowResolution::new(725, 408),
+            },
+        );
+        push_window_event(
+            world,
+            WindowEvent::Focused {
+                window_id,
+                focused: true,
+            },
+        );
+        push_memory_warning(world, MemoryPressureLevel::Warning).unwrap();
+        let machine = world.resource::<LifecycleStateMachine>();
+        machine
+            .record(LifecycleEvent::DeviceAvailable {
+                epoch: std::num::NonZeroU64::new(97).unwrap(),
+            })
+            .unwrap();
+        world.insert_resource(LifecycleTestHost::default());
+    });
+    let before = session
+        .rt
+        .world()
+        .resource::<LifecycleStateMachine>()
+        .sequence();
+    immediate(&mut session, vec![json!({"kind":"window_blur","window":1})]);
+    let run = session.run(call("test.device_lost", json!({})));
+    let m = session.rt.world().resource::<LifecycleStateMachine>();
+    assert_eq!(m.gpu().phase, RecoveryPhase::WaitingForRetirement);
+    assert_eq!(m.sequence(), before + 2);
+    assert_eq!(
+        run.action_receipts[0].value.as_ref().unwrap()["transition_seq"],
+        m.sequence()
+    );
+    assert!(!m.window(WindowId::PRIMARY).unwrap().focused);
+    let result = session.observe(
+        ObserveView::Status,
+        from_value(json!({"causal":{"domain":"lifecycle","mode":"history","since":before}}))
+            .unwrap(),
+    );
+    let data = &result.data["lifecycle"];
+    assert_eq!(data["generations"][3], 97);
+    assert_eq!(
+        data["history"][0]["kind"],
+        LifecycleTransitionKind::Focus as u8
+    );
+    assert_eq!(
+        data["history"][1]["kind"],
+        LifecycleTransitionKind::Device as u8
+    );
+    assert_private(&result);
 }

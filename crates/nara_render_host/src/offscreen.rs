@@ -329,6 +329,8 @@ impl SteadyStateBudget {
 #[non_exhaustive]
 pub enum OffscreenRunnerError {
     #[error(transparent)]
+    Lifecycle(#[from] nara_window::LifecycleError),
+    #[error(transparent)]
     Gpu(#[from] WgpuRenderError),
     #[error(transparent)]
     Frame(#[from] RenderFramePacketError),
@@ -529,6 +531,7 @@ impl OffscreenRunner {
         config: OffscreenRunnerConfig,
     ) -> Result<Self, OffscreenRunnerError> {
         Self::prepare(&mut app, None, config)?;
+        app.init_resource::<nara_window::LifecycleStateMachine>()?;
         let image = RenderImage2d::allocate_handle()?;
         let mut runner = Self::start::<OffscreenRunnerError>(
             Renderer::new(gpu),
@@ -625,6 +628,18 @@ impl OffscreenRunner {
             samples: TimingSamples::default(),
             window: None,
         };
+        if let Some(machine) = runner
+            .runtime
+            .world()
+            .get_resource::<nara_window::LifecycleStateMachine>()
+            && machine.snapshot(None).gpu_epoch.is_none()
+        {
+            machine
+                .record(nara_window::LifecycleEvent::DeviceAvailable {
+                    epoch: runner.renderer.context().epoch().nonzero(),
+                })
+                .map_err(OffscreenRunnerError::from)?;
+        }
         runner.adopt_pending_passes()?;
         let outcome = runner
             .runtime
@@ -715,8 +730,9 @@ impl OffscreenRunner {
     }
 
     fn submit(&mut self) -> Result<(OffscreenFrame, RenderFrameOutput), OffscreenRunnerError> {
-        self.adopt_pending_passes()?;
         self.refresh_window()?;
+        self.recover_window()?;
+        self.adopt_pending_passes()?;
         let index = self
             .frame_index
             .checked_add(1)
@@ -796,8 +812,9 @@ impl OffscreenRunner {
                 Ok((frame, output))
             }
             Err(error) => {
+                self.observe_device_loss();
                 if let (Some(backing), Some(permit)) = (&mut self.window, frame.1) {
-                    backing.discard(permit);
+                    backing.discard(&self.runtime, permit);
                 }
                 self.runtime.with_driver_scope(|scope| {
                     scope.with_world_mut(|world| frame.finish(world, false))
@@ -815,6 +832,7 @@ impl OffscreenRunner {
         completion: Result<(), WgpuRenderError>,
     ) -> Result<RenderFrameOutput, OffscreenRunnerError> {
         let index = self.frame_index;
+        self.observe_device_loss();
         let mut validated = (|| {
             completion?;
             let primary = self
@@ -842,7 +860,7 @@ impl OffscreenRunner {
             match current {
                 Err(error) => {
                     if let Some(p) = frame.1 {
-                        backing.discard(p);
+                        backing.discard(&self.runtime, p);
                     }
                     validated = Err(error);
                 }
@@ -894,7 +912,24 @@ impl OffscreenRunner {
         Ok(output)
     }
 
+    fn observe_device_loss(&self) {
+        let context = self.renderer.context();
+        if context.is_lost()
+            && let Some(machine) = self
+                .runtime
+                .world()
+                .get_resource::<nara_window::LifecycleStateMachine>()
+        {
+            if machine.gpu().phase != nara_window::RecoveryPhase::Available {
+                return;
+            }
+            let _ = machine.record(nara_window::LifecycleEvent::DeviceLost {
+                epoch: context.epoch().nonzero(),
+            });
+        }
+    }
     fn refresh_window(&mut self) -> Result<(), OffscreenRunnerError> {
+        self.observe_device_loss();
         if let Some(backing) = &mut self.window {
             backing.refresh(&mut self.runtime, &mut self.renderer)?;
         }
@@ -1026,6 +1061,14 @@ impl OffscreenRunner {
     /// Retires the runtime and returns the renderer with its warmed passes and caches.
     pub fn into_renderer(mut self) -> Result<Renderer, OffscreenRunnerError> {
         let gpu = self.renderer.check_errors();
+        self.observe_device_loss();
+        if let Some(machine) = self
+            .runtime
+            .world()
+            .get_resource::<nara_window::LifecycleStateMachine>()
+        {
+            machine.record(nara_window::LifecycleEvent::Close)?;
+        }
         let finished = self.runtime.finish();
         self.pipeline_cache_flush.flush_once();
         finished.map_err(Box::new)?;

@@ -52,7 +52,7 @@ impl RecoveryState {
         self.scheduled == Some(t) || self.in_flight == Some(t)
     }
 }
-impl LifecycleStateMachine {
+impl Reducer {
     pub(super) fn owner(&self, t: RecoveryTicket) -> Option<Owner> {
         match t.domain {
             RecoveryDomain::Gpu => Some(Gpu),
@@ -83,13 +83,16 @@ impl LifecycleStateMachine {
             }
         }
     }
-    fn eligible(&self, owner: Owner) -> bool {
+    pub(super) fn eligible(&self, owner: Owner) -> bool {
         if self.application != ApplicationPhase::Active {
             return false;
         }
         let drawable = |w: &WindowLifecycleState| !w.closing && !w.occluded && !w.zero_extent;
         match owner {
-            Surface(id) => drawable(&self.windows[&id]) && self.gpu.phase == Phase::Available,
+            Surface(id) => {
+                drawable(&self.windows[&id])
+                    && matches!(self.gpu.phase, Phase::Available | Phase::Invalidated)
+            }
             Gpu | Audio => self.windows.is_empty() || self.windows.values().any(drawable),
         }
     }
@@ -146,6 +149,29 @@ impl LifecycleStateMachine {
         state.settle(Phase::WaitingForRetirement);
         state.scheduled = Some(t);
         sink.emit(command)
+    }
+    // Bootstrap failures have no live binding or epoch to retire.
+    pub(super) fn initial_failure(
+        &mut self,
+        owner: Owner,
+    ) -> Result<(Outcome, Reason), LifecycleError> {
+        if self.recovery(owner).phase != Phase::Invalidated {
+            return Ok((Outcome::Rejected, Reason::StaleTicket));
+        }
+        let window_generation = match owner {
+            Surface(id) => Some(self.windows[&id].generation.non_zero()),
+            _ => None,
+        };
+        self.backoff(
+            owner,
+            RecoveryTicket {
+                domain: owner.domain(),
+                request_serial: NonZeroU64::MIN,
+                window_generation,
+                source_epoch: self.gpu_epoch,
+                source_binding: None,
+            },
+        )
     }
     fn backoff(
         &mut self,
