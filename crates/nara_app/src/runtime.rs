@@ -306,6 +306,7 @@ impl RuntimeInstance {
     ) -> Result<Self, RuntimeStartError> {
         app.close.policy = policy;
         let initial = app.start().and_then(|generation| {
+            crate::pause::project(&mut app.world);
             Ok((
                 generation,
                 time::get::<RuntimeTimeSettings>(&app.world)?.paused(),

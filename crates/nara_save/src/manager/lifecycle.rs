@@ -110,6 +110,8 @@ impl<T> SaveView<T> {
         self.request_state.clone_from(&worker.request_state);
         self.snapshot.clone_from(&worker.snapshot);
         self.receipt = worker.receipt;
+        self.revision = worker.revision;
+        self.import.clone_from(&worker.import);
         self.reload_generation = worker.reload_generation;
         self.capabilities = worker.capabilities;
         for event in worker.events.drain(..) {

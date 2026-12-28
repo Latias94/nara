@@ -843,6 +843,7 @@ class BoundaryCliTests(unittest.TestCase):
                 for name in vars(check_boundaries)
                 if name.startswith("check_") and name != "check_webgpu_binding_budgets"
             }
+            stack.enter_context(patch.object(check_boundaries, "resolved_features", return_value={}))
             packages = stack.enter_context(patch.object(
                 check_boundaries, "packages", return_value={"nara_nav", "nara_world_3d"},
             ))
@@ -862,6 +863,10 @@ class BoundaryCliTests(unittest.TestCase):
             self.assertIn("nara_post_process_3d", command)
             self.assertIn("nara_vfx_3d/wgpu", command[command.index("--features") + 1].split(","))
             checks["check_workspace_dag_health"].assert_called_once_with()
+            for gate in ("workspace_manifests", "frozen_sources", "core_isolation", "video_web_targets", "profiler_features"):
+                checks[f"check_dw10_{gate}"].assert_called_once_with()
+            for gate in ("shipping_graph", "shipping_licenses"):
+                self.assertEqual(checks[f"check_dw10_{gate}"].call_count, 20)
             self.assertTrue(checks["check_locked_versions"].called)
             self.assertTrue(checks["check_fret_adr"].called)
             self.assertTrue(checks["check_rust_sources"].called)
@@ -2259,7 +2264,7 @@ class Dev2dGraphTests(unittest.TestCase):
 
     @staticmethod
     def tree(runtime):
-        return "\n".join(f"{name} v0.1.0|{features} (*)" for name, features in runtime.items())
+        return "\n".join(f"{name} v0.1.0|MIT|{features} (*)" for name, features in runtime.items())
 
     def test_requests_all_targets_for_bans_and_normal_edges_for_runtime(self):
         with patch.object(check_boundaries, "packages", return_value=self.runtime.keys()) as packages, \
@@ -2269,7 +2274,7 @@ class Dev2dGraphTests(unittest.TestCase):
         packages.assert_called_once_with(*options, "--target", "all", edges="normal,build")
         tree.assert_called_once_with(
             ["cargo", "tree", "--locked", "--color=never", "--edges", "normal",
-             "--prefix", "none", "--format", "{p}|{f}", *options],
+             "--prefix", "none", "--format", "{p}|{l}|{f}", *options],
             text=True,
         )
 
@@ -2302,7 +2307,7 @@ class Dev3dGraphTests(unittest.TestCase):
 
     @staticmethod
     def tree(runtime):
-        return "\n".join(f"{name} v0.1.0|{features} (*)" for name, features in runtime.items())
+        return "\n".join(f"{name} v0.1.0|MIT|{features} (*)" for name, features in runtime.items())
 
     def test_requests_all_targets_for_bans_and_normal_edges_for_runtime(self):
         with patch.object(check_boundaries, "packages", return_value=self.runtime.keys()) as packages, \
@@ -2312,7 +2317,7 @@ class Dev3dGraphTests(unittest.TestCase):
         packages.assert_called_once_with(*options, "--target", "all", edges="normal,build")
         tree.assert_called_once_with(
             ["cargo", "tree", "--locked", "--color=never", "--edges", "normal",
-             "--prefix", "none", "--format", "{p}|{f}", *options],
+             "--prefix", "none", "--format", "{p}|{l}|{f}", *options],
             text=True,
         )
 
@@ -2358,6 +2363,168 @@ class Dev3dGraphTests(unittest.TestCase):
                         patch.object(check_boundaries.subprocess, "check_output", return_value=self.tree(runtime)):
                     with self.assertRaisesRegex(SystemExit, rf"is missing runtime features: {package}/{feature}$"):
                         check_boundaries.check_dev_3d()
+
+
+class Dw10ShippingTests(unittest.TestCase):
+    def test_shipping_matrix_and_bans(self):
+        targets = set(check_boundaries.dw10_shipping_profiles())
+        self.assertEqual(len(targets), 20)
+        for arguments in targets:
+            check_boundaries.check_dw10_shipping_graph({
+                "profiling": {"default", "procmacros", "profiling-procmacros"},
+                "wgpu": {"default"}, "rapier3d": {"default"},
+            }, arguments)
+            for package in (*check_boundaries.DW10_CRATES, "tracy-client", "rerun-sdk", "ffmpeg-sys-next",
+                            "steamworks-sys", "eos-sdk", "tracing-tracy", "nara_video_decoder"):
+                with self.subTest(arguments=arguments, package=package), self.assertRaisesRegex(SystemExit, package):
+                    check_boundaries.check_dw10_shipping_graph({package: set()}, arguments)
+        for target in ((), check_boundaries.WASM_TARGET):
+            for game in ("reference-game", "reference-game-3d"):
+                self.assertIn(("-p", f"nara-{game}", "--manifest-path", f"{game}/Cargo.toml",
+                               "--no-default-features", "--features", "web" if target else "desktop", *target), targets)
+            for profile in check_boundaries.SHIPPING_PROFILES:
+                self.assertIn(("-p", "nara", *target, "--no-default-features", "--features", profile), targets)
+
+    def test_resolved_feature_leaks(self):
+        for name, feature in (*check_boundaries.DW10_FORBIDDEN_FEATURES, ("profiling", "profile-with-tracy")):
+            with self.subTest(name=name, feature=feature), self.assertRaisesRegex(SystemExit, feature):
+                check_boundaries.check_dw10_shipping_graph({name: {feature}}, ())
+
+    def test_winit_direct_transitive_profiler(self):
+        for features in (set(), {"timestamp-support"}, {"gpu-resource-stats"}):
+            with patch.object(check_boundaries, "resolved_features", return_value={"nara_render_core": features}) as graph:
+                if features:
+                    with self.assertRaises(SystemExit):
+                        check_boundaries.check_dw10_profiler_features()
+                else:
+                    check_boundaries.check_dw10_profiler_features()
+                graph.assert_called_once_with("-p", "nara_render_host", "--no-default-features", "--features", "winit")
+
+    def test_license_and_features_use_one_tree_per_profile(self):
+        self.addCleanup(check_boundaries.resolved_rows.cache_clear)
+        for license_expr in ("MIT OR Apache-2.0", "GPL-3.0-only", "MIT OR LGPL-2.1+", "(AGPL-3.0 AND BSD-2-Clause)"):
+            with patch.object(subprocess, "check_output", return_value=(
+                f"a v1|MIT|default\na v2|{license_expr}|extra (*)\n"
+            )) as tree:
+                check_boundaries.resolved_rows.cache_clear()
+                self.assertEqual(check_boundaries.resolved_features(), {"a": {"default", "extra"}})
+                if "GPL" in license_expr:
+                    with self.assertRaisesRegex(SystemExit, "a v2"):
+                        check_boundaries.check_dw10_shipping_licenses(())
+                else:
+                    check_boundaries.check_dw10_shipping_licenses(())
+                tree.assert_called_once()
+                self.assertIn("{p}|{l}|{f}", tree.call_args.args[0])
+
+
+class Dw10IsolationTests(unittest.TestCase):
+    def test_pure_owners_and_network(self):
+        edges = {"nara_platform": ["nara_net", "nara_save", "libloading"],
+                 "nara_net": ["nara_platform"], "nara_app": ["nara_platform"],
+                 "nara_video_render": ["nara_render_2d", "nara_render_3d", "nara_world_3d"]}
+        for owner in ("nara_telemetry", "nara_video", "nara_platform"):
+            edges.setdefault(owner, []).extend(["wgpu", "wgpu-core", "winit", "web-sys"])
+        with patch.object(check_boundaries, "packages", return_value={"thiserror"}):
+            check_boundaries.check_dw10_core_isolation()
+        for owner, dependencies in edges.items():
+            for dep in dependencies:
+                def graph(flag, name, *args, edges):
+                    self.assertEqual((args, edges), (("--all-features", "--target", "all"), "normal,build"))
+                    return {dep} if name == owner else set()
+                with self.subTest(owner=owner, dep=dep), patch.object(check_boundaries, "packages", graph), self.assertRaisesRegex(SystemExit, dep):
+                    check_boundaries.check_dw10_core_isolation()
+
+    def test_web_targets(self):
+        valid = [set(), {"nara_video_web", "web-sys"}, set()]
+        with patch.object(check_boundaries, "packages", side_effect=valid) as packages:
+            check_boundaries.check_dw10_video_web_targets()
+            self.assertIn("wasm32-unknown-unknown", packages.call_args_list[1].args)
+        for index, bad in [(0, {"nara_video_web"}), (0, {"web-sys"}), (1, {"web-sys"}), (2, {"js-sys"})]:
+            graphs = valid.copy()
+            graphs[index] = bad
+            with patch.object(check_boundaries, "packages", side_effect=graphs), self.assertRaises(SystemExit):
+                check_boundaries.check_dw10_video_web_targets()
+
+
+class Dw10ManifestTests(unittest.TestCase):
+    root = Path(__file__).resolve().parents[1]
+
+    def mutation(self, relative, change):
+        original = Path.read_text
+        def read(path, *args, **kwargs):
+            text = original(path, *args, **kwargs)
+            return change(text) if path == self.root / relative else text
+        return patch.object(Path, "read_text", read)
+
+    def test_manifest_and_lockfile_mutations(self):
+        check_boundaries.check_dw10_workspace_manifests(self.root)
+        def rejected(path, mutation, regex):
+            with self.subTest(path=path, regex=regex), self.mutation(path, mutation), self.assertRaisesRegex(SystemExit, regex):
+                check_boundaries.check_dw10_workspace_manifests(self.root)
+        rejected("Cargo.toml", lambda s: s.replace("[workspace.dependencies]", '[workspace.dependencies]\nstore = {package="steamworks", version="1"}'), "steamworks")
+        for lock in check_boundaries.LOCKFILES:
+            rejected(lock, lambda s: s + '\n[[package]]\nname="ffmpeg-next"\n', "ffmpeg-next")
+        for owner, dep in [("nara_platform", "nara_net"), ("nara_net", "nara_platform"),
+                           ("nara_video", "nara_core"), ("nara_telemetry", "nara_ecs"), ("nara_app", "eos-sdk-sys")]:
+            rejected(f"crates/{owner}/Cargo.toml", lambda s: s + f'\n[target."cfg(test)".dev-dependencies]\nstore = {{package="{dep}"}}\n', dep)
+        for kind in ("dylib", "cdylib"):
+            rejected("crates/nara_platform/Cargo.toml", lambda s: s + f'\n[lib]\ncrate-type=["{kind}"]\n', "dynamic")
+        for owner in check_boundaries.DW10_CRATES:
+            rejected(f"crates/{owner}/src/lib.rs", lambda s: s.replace("#![forbid", "// #![forbid"), "unsafe_code")
+        rejected("crates/nara_video_web/src/lib.rs", lambda s: s + "\n#[cfg(web_sys_unstable_apis)]", "unstable")
+
+    def test_real_dag_counterexamples_in_memory(self):
+        for owner, dep, optional, error in (
+            ("core", "telemetry", True, "Full DAG depth 18"), ("ecs", "telemetry", True, "Full DAG depth 18"),
+            ("telemetry", "core", False, "Full DAG depth 18"), ("cook", "video_render", False, "Required DAG depth 8"),
+            ("asset_formats", "asset_npak", False, "Required DAG depth 8"), ("app", "platform", True, "cycle"),
+            ("asset_npak", "asset_formats", False, "cycle"), ("window", "render_host", False, "cycle"),
+        ):
+            def change(source):
+                if owner == "asset_formats":
+                    return source.replace("nara_asset_npak = { workspace = true, optional = true }", "nara_asset_npak.workspace = true")
+                return source + f'\n[dependencies.dw10_test]\npackage="nara_{dep}"\noptional={str(optional).lower()}\n'
+            with self.subTest(owner=owner, dep=dep), self.mutation(f"crates/nara_{owner}/Cargo.toml", change), self.assertRaisesRegex(SystemExit, error):
+                check_boundaries.check_workspace_dag_health(self.root)
+
+
+class Dw10NextestTests(unittest.TestCase):
+    def test_staged_binaries_have_exact_gpu_coverage(self):
+        profiles = check_boundaries.tomllib.loads(Path(".config/nextest.toml").read_text())["profile"]
+        filters = [profiles["fast"]["default-filter"]]
+        for profile, group in (("default", "gpu"), ("ci-sw-gpu", "gpu-sw")):
+            filters.append(next(item["filter"] for item in profiles[profile]["overrides"] if item["test-group"] == group))
+        for expression in filters:
+            rules = [line for line in expression.splitlines() if "dw10_cross_track" in line or "nara_video_render" in line]
+            for binary, test in (("nara::dw10_cross_track", "video_gpu::upload"), ("nara_video_render", "gpu::test"),
+                                 ("nara_video_render::integration", "video_gpu::upload"), ("nara_video_render::gpu", "upload")):
+                self.assertTrue(any(check_boundaries.gpu_rule_matches(line, binary, test) for line in rules))
+                self.assertFalse(any(check_boundaries.gpu_rule_matches(line, binary + "_cpu", test) for line in rules))
+            self.assertFalse(any(check_boundaries.gpu_rule_matches(line, "nara::dw10_cross_track", "cloud::cas") for line in rules))
+        with self.assertRaises(SystemExit):
+            check_boundaries.gpu_selector_ids("binary_id(/.*/)")
+
+
+class Dw10FrozenTests(unittest.TestCase):
+    def test_lf_equivalence_size_and_content(self):
+        original = check_boundaries.MCP_SCHEMA.read_bytes().replace(b"\r\n", b"\n")
+        for data in (original, original.replace(b"\n", b"\r\n")):
+            with patch.object(Path, "read_bytes", return_value=data):
+                check_boundaries.check_dw10_frozen_sources()
+        for size in (8191, 8192):
+            data = b"x" * size
+            with patch.object(Path, "read_bytes", return_value=data), patch.object(
+                check_boundaries, "MCP_SCHEMA_SHA256", check_boundaries.hashlib.sha256(data).hexdigest()
+            ):
+                if size == 8191:
+                    check_boundaries.check_dw10_frozen_sources()
+                else:
+                    with self.assertRaisesRegex(SystemExit, "8192"):
+                        check_boundaries.check_dw10_frozen_sources()
+        with patch.object(Path, "read_bytes", return_value=b"x" + original[1:]), self.assertRaisesRegex(SystemExit, "content"):
+            check_boundaries.check_dw10_frozen_sources()
+        with patch.object(check_boundaries, "read_rust_sources", return_value={"lib": "x\n" * 1501}), self.assertRaisesRegex(SystemExit, "1,500"):
+            check_boundaries.check_dw10_frozen_sources()
 
 
 if __name__ == "__main__":

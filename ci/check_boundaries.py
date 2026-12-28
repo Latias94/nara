@@ -4,6 +4,8 @@ from argparse import ArgumentParser
 from collections import Counter, defaultdict
 from graphlib import CycleError, TopologicalSorter
 from pathlib import Path, PureWindowsPath
+from functools import cache
+import hashlib
 import ast
 import io
 import json
@@ -810,19 +812,158 @@ def check_stock_wasm_shader_compilers(profile):
     )
 
 
-def resolved_features(*arguments, edges="normal,build"):
+DW10_CRATES = ("nara_telemetry", "nara_video", "nara_video_render", "nara_video_web", "nara_platform")
+DW10_SDK = re.compile(r"^(?:ffmpeg|steamworks|eos[-_]sdk|libav(?:codec|format|util|filter|device))", re.I)
+DW10_SHIPPING_BANS = re.compile(
+    rf"{DW10_SDK.pattern}|^(?:nara_(?:telemetry|profiler|video|platform)|tracy|tracing[-_]tracy|rerun|"
+    r"re_(?:sdk|log_types|entity_db|renderer))", re.I
+)
+DW10_FORBIDDEN_FEATURES = {
+    (package, feature)
+    for package in ("nara", "nara_app", "nara_ecs", "nara_window", "nara_render_core", "nara_render_host")
+    for feature in ("profiling", "telemetry", "dev-profiler", "timestamp-support", "gpu-timestamps",
+                    "gpu-resource-stats", "render-diagnostics")
+} | {("bevy_ecs", "trace")} | {
+    ("nara", feature) for feature in ("platform", "platform-mock", "video", "video-render", "video-web")
+}
+DW10_PURE = r"wgpu(?:-.*)?|winit|web-sys|nara_(?:window|render_.*|editor.*|ui)|fret(?:-.*)?|dockspace(?:-.*)?"
+DW10_ISOLATION = {
+    "nara_telemetry": DW10_PURE + r"|nara(?:_.*)?",
+    "nara_video": DW10_PURE + r"|nara(?:_.*)?",
+    "nara_platform": DW10_PURE + r"|nara_net|nara_save|reelback.*|libloading",
+    "nara_video_render": r"nara_render_[23]d|nara_world_3d|winit",
+    "nara_net": r"nara_platform",
+    "nara_app": r"nara_platform",
+}
+
+
+def dw10_dependencies(manifest, inherited):
+    for section in (manifest, manifest.get("workspace", {}), *manifest.get("target", {}).values()):
+        for kind in ("dependencies", "build-dependencies", "dev-dependencies"):
+            for alias, spec in section.get(kind, {}).items():
+                if isinstance(spec, dict) and spec.get("workspace"):
+                    spec = inherited.get(alias, {})
+                yield spec.get("package", alias) if isinstance(spec, dict) else alias
+
+
+def check_dw10_workspace_manifests(root=Path(".")):
+    unstable = "web_sys_unstable_apis"
+    paths = set((root / "crates").glob("*/Cargo.toml")) | set((root / "tools").glob("*/Cargo.toml"))
+    for lockfile in LOCKFILES:
+        lock = root / lockfile
+        paths.add(lock.with_name("Cargo.toml"))
+        for package in tomllib.loads(lock.read_text(encoding="utf-8"))["package"]:
+            if DW10_SDK.match(package["name"]):
+                raise SystemExit(f"{lock}: forbidden SDK {package['name']}")
+    config = tomllib.loads((root / "Cargo.toml").read_text(encoding="utf-8"))
+    inherited = config.get("workspace", {}).get("dependencies", {})
+    for member in config.get("workspace", {}).get("members", []):
+        paths.update(root.glob(f"{member}/Cargo.toml"))
+    for path in sorted(paths):
+        source = path.read_text(encoding="utf-8")
+        manifest = tomllib.loads(source)
+        owner = manifest.get("package", {}).get("name", "")
+        banned = DW10_ISOLATION.get(owner)
+        for name in dw10_dependencies(manifest, inherited):
+            if DW10_SDK.match(name) or (banned and re.fullmatch(banned, name)):
+                raise SystemExit(f"{path}: forbidden DW-10 edge {owner} -> {name}")
+        if unstable in source:
+            raise SystemExit(f"{path}: forbidden {unstable}")
+        if owner == "nara_platform" and {"dylib", "cdylib"}.intersection(manifest.get("lib", {}).get("crate-type", [])):
+            raise SystemExit("nara_platform must not build a dynamic library")
+    for crate in DW10_CRATES:
+        lib = root / "crates" / crate / "src/lib.rs"
+        tokens = [token for token, _ in rust_tokens(lib.read_text(encoding="utf-8"))]
+        if tokens[:8] != ["#", "!", "[", "forbid", "(", "unsafe_code", ")", "]"]:
+            raise SystemExit(f"{crate} requires #![forbid(unsafe_code)]")
+        if crate == "nara_platform" and re.search(r'#!\s*\[\s*crate_type\s*=\s*"c?dylib"', lib.read_text(encoding="utf-8")):
+            raise SystemExit("nara_platform must not build a dynamic library")
+    for pattern in (".cargo/config*", ".github/workflows/*.y*ml", "crates/*/src/**/*.rs", "crates/*/build.rs", "src/**/*.rs"):
+        for path in root.glob(pattern):
+            if path.is_file() and unstable in path.read_text(encoding="utf-8"):
+                raise SystemExit(f"{path}: forbidden {unstable}")
+    if any(unstable in os.getenv(key, "") for key in ("RUSTFLAGS", "CARGO_ENCODED_RUSTFLAGS")):
+        raise SystemExit(f"forbidden {unstable}")
+
+
+def check_dw10_core_isolation():
+    for owner, pattern in DW10_ISOLATION.items():
+        check_dependencies(owner, re.compile(rf"^(?:{pattern})$"), "--all-features", "--target", "all")
+
+
+def check_dw10_video_web_targets():
+    features = ("--no-default-features", "--features", "video-web")
+    check_dependencies("nara", re.compile(r"^(?:nara_video_web|web-sys)$"), *features)
+    check_dependencies("nara", DW10_SDK, *features, *WASM_TARGET, required=("nara_video_web", "web-sys"))
+    check_dependencies("nara_video_web", re.compile(r"^(?:web-sys|js-sys|wasm-bindgen.*)$"), "--all-features")
+
+
+def check_dw10_profiler_features():
+    args = ("-p", "nara_render_host", "--no-default-features", "--features", "winit")
+    check_dw10_shipping_graph(resolved_features(*args), args)
+
+
+def check_dw10_shipping_graph(graph, arguments):
+    check_dependency_bans("DW-10 shipping", graph, DW10_SHIPPING_BANS, arguments)
+    forbidden = {(name, feature) for name, features in graph.items() for feature in features
+                 if (name, feature) in DW10_FORBIDDEN_FEATURES or
+                 (name == "profiling" and feature not in {"default", "procmacros", "profiling-procmacros"})}
+    if forbidden:
+        raise SystemExit(f"DW-10 shipping feature leak {arguments}: {sorted(forbidden)}")
+
+
+def dw10_shipping_profiles():
+    for target in ((), WASM_TARGET):
+        yield ("-p", "nara", *target)
+        for profile in SHIPPING_PROFILES:
+            yield ("-p", "nara", *target, "--no-default-features", "--features", profile)
+        for game in ("reference-game", "reference-game-3d"):
+            manifest = ("--manifest-path", f"{game}/Cargo.toml")
+            yield (*manifest, *target)
+            yield ("-p", f"nara-{game}", *manifest, "--no-default-features", "--features",
+                   "web" if target else "desktop", *target)
+
+
+def cargo_rows(arguments, edges):
     graph = subprocess.check_output(
         ["cargo", "tree", "--locked", "--color=never", "--edges", edges,
-         "--prefix", "none", "--format", "{p}|{f}", *arguments],
-        text=True,
+         "--prefix", "none", "--format", "{p}|{l}|{f}", *arguments], text=True,
     )
+    return tuple(line.removesuffix(" (*)").rsplit("|", 2) for line in graph.splitlines())
+
+
+@cache
+def resolved_rows(arguments, edges):
+    return cargo_rows(arguments, edges)
+
+
+def check_dw10_shipping_licenses(arguments):
+    for package, license_expr, _ in resolved_rows(arguments, "normal,build"):
+        if re.search(r"\b(?:A|L)?GPL(?:\b|[0-9])", license_expr, re.I):
+            raise SystemExit(f"DW-10 shipping license {package}: {license_expr} {arguments}")
+
+
+def resolved_features(*arguments, edges="normal,build"):
     resolved = defaultdict(set)
-    for line in graph.splitlines():
-        package, features = line.rsplit("|", 1)
+    rows = resolved_rows if edges == "normal,build" else cargo_rows
+    for package, _, features in rows(arguments, edges):
         name = package.split(maxsplit=1)[0]
-        features = features.removesuffix(" (*)")
         resolved[name].update(features.split(",") if features else ())
     return resolved
+
+
+MCP_SCHEMA = Path("crates/nara_project/src/workflow/mcp/tools/schema.rs")
+MCP_SCHEMA_SHA256 = "eef5eda9c42315603924b6835296fd3ebdd720c20aa7d55bde87b2f2ed6c30e8"
+
+
+def check_dw10_frozen_sources(root=Path(".")):
+    data = (root / MCP_SCHEMA).read_bytes().replace(b"\r\n", b"\n")
+    if len(data) >= 8192:
+        raise SystemExit("MCP schema must be below 8192 bytes")
+    if hashlib.sha256(data).hexdigest() != MCP_SCHEMA_SHA256:
+        raise SystemExit("MCP schema content changed")
+    if sum(len(text.splitlines()) for text in read_rust_sources(root / "src").values()) > 1500:
+        raise SystemExit("DW-10 root src exceeds 1,500 Rust lines")
 
 
 def check_play_features(*arguments, development=False):
@@ -1035,6 +1176,7 @@ def check_workspace_manifests(root=Path(".")):
 
 
 DATA_CRATES = {
+    "nara_platform", "nara_video", "nara_telemetry",
     *ASSET_CRATES,
     "nara_core", "nara_ecs", "nara_reflect", "nara_scene_data", "nara_render_data",
     "nara_render_data_3d", "nara_sprite_anim",
@@ -1529,10 +1671,20 @@ def gpu_rule_body(line):
     return rule
 
 
+def gpu_selector_ids(selector):
+    # nextest rejects references to binaries absent from the checkout. Accept
+    # only finite, anchored alternatives for staged cross-track targets.
+    if match := re.fullmatch(r"binary_id\(=([\w:/-]+)\)", selector):
+        return (match[1],)
+    if match := re.fullmatch(r"binary_id\(/\^\(([\w:-]+(?:\|[\w:-]+)+)\)\$/\)", selector):
+        return tuple(match[1].split("|"))
+    raise SystemExit(f"unsupported nextest GPU selector: {selector}")
+
+
 def gpu_rule_matches(line, binary, test):
     """Match one positive disjunct in the repository's line-oriented nextest filters."""
     selector, _, predicate = gpu_rule_body(line).partition(" & ")
-    if selector != f"binary_id(={binary})":
+    if binary not in gpu_selector_ids(selector):
         return False
     if not predicate or predicate == f"test(={test})":
         return True
@@ -1652,12 +1804,11 @@ def check_nextest_gpu_coverage(root=Path(".")):
             if not line.strip():
                 continue
             rule = gpu_rule_body(line)
-            selector = re.fullmatch(
-                r"binary_id\(=([\w:/-]+)\)(?: & test\((?:=[\w:]+|/[^/]+/)\))?", rule
-            )
-            if not selector:
+            selector, separator, predicate = rule.partition(" & ")
+            if separator and not re.fullmatch(r"test\((?:=[\w:]+|/[^/]+/)\)", predicate):
                 raise SystemExit(f"unsupported nextest GPU selector: {line}")
-            rules[selector[1]].append(line)
+            for binary in gpu_selector_ids(selector):
+                rules[binary].append(line)
         for binary, test in sorted(required):
             if not any(gpu_rule_matches(line, binary, test) for line in rules[binary]):
                 errors.append(f"{binary} {test} missing from nextest test-group '{group}'")
@@ -2372,6 +2523,14 @@ def main(argv=None):
     check_retired_material_tokens()
     check_asset_classification()
     check_workspace_manifests()
+    check_dw10_workspace_manifests()
+    check_dw10_frozen_sources()
+    check_dw10_core_isolation()
+    check_dw10_video_web_targets()
+    check_dw10_profiler_features()
+    for options in dw10_shipping_profiles():
+        check_dw10_shipping_licenses(options)
+        check_dw10_shipping_graph(resolved_features(*options), options)
     check_workspace_dag_health()
     check_packaging_escapes()
     check_fault_registrations()
