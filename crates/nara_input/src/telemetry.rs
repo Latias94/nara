@@ -187,6 +187,14 @@ pub struct InputCausalState {
 }
 
 impl InputCausalState {
+    /// Publish capture for the endpoint of the most recent input decision.
+    pub fn update_pointer_capture(
+        &mut self,
+        captured: impl FnOnce(InputWindowId, InputSeatId) -> bool,
+    ) {
+        self.snapshot.capture.pointer = captured(self.snapshot.window, self.snapshot.seat);
+    }
+
     pub fn snapshot(&self) -> InputCausalSnapshot {
         self.snapshot.clone()
     }

@@ -138,6 +138,14 @@ fn simultaneous_hold_drag_look_and_snapshot() {
     assert!((f.axis_2d("look").x - 0.2).abs() < 1e-6);
     let recorded = f.snapshot();
     recorded.validate().unwrap();
+    assert_eq!(
+        app.world()
+            .resource::<InputCausalState>()
+            .snapshot()
+            .capture
+            .touches,
+        3
+    );
     let mut replay = FixedActionState::default();
     replay.restore(&recorded);
     assert_eq!(replay.snapshot(), recorded);

@@ -307,6 +307,8 @@ impl UiDocument {
         let draw_list = DrawList::new();
         let mut document = Self {
             inner: Box::new(UiDocumentInner {
+                observation: Default::default(),
+                collections: Default::default(),
                 contract_revision: next_contract_revision(),
                 tree: state.tree,
                 data: state.data,

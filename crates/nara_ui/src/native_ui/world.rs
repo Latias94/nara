@@ -73,6 +73,8 @@ impl WorldUiRoutes {
 
 #[derive(SystemParam)]
 pub(super) struct RoutingSettings<'w> {
+    metrics: Option<Res<'w, nara_window::WindowViewportRegistry>>,
+    causal: Option<ResMut<'w, nara_input::InputCausalState>>,
     controls: ResMut<'w, nara_input::VirtualControls>,
     seats: ActiveUiSeats<'w>,
     state: ResMut<'w, UiPointerState>,
@@ -322,6 +324,20 @@ pub(super) fn route_world_ui(
             } else if let Some(stamp) = projection.pointer.presentation_stamp(window) {
                 stale.insert(window, stamp);
             }
+            if !matches!(event, InputWindowEvent::Focused(true)) {
+                for surface in surfaces.values_mut().filter(|s| {
+                    s.routes_world_window(window) || s.presented.is_some_and(|p| p.window == window)
+                }) {
+                    let presentation = &mut surface.document.inner.observation.presentation;
+                    presentation.geometry_valid = false;
+                    if let InputWindowEvent::ViewportMetricsChanged {
+                        geometry_revision, ..
+                    } = event
+                    {
+                        presentation.geometry_revision = geometry_revision;
+                    }
+                }
+            }
             let lost = matches!(
                 event,
                 InputWindowEvent::Focused(false)
@@ -387,6 +403,25 @@ pub(super) fn route_world_ui(
                     KeyboardBatch::new(window, seat, world_stamp, seats, &projection.screen.order);
                 let gamepad = matches!(edge.kind, InputEdgeKind::Gamepad { .. });
                 keyboard.find_targets(&surfaces, gamepad, keyboard_targets);
+                if matches!(
+                    edge.kind,
+                    InputEdgeKind::Ime(_) | InputEdgeKind::Text(_) | InputEdgeKind::Key { .. }
+                ) && !gamepad
+                    && !keyboard_targets
+                        .iter()
+                        .any(|id| surfaces.get(id).is_some_and(Surface::has_interactive_modal))
+                    && let Some((_, _, _, client)) = windows.iter().find(|(w, ..)| w.id == window)
+                    && let Some((&id, _)) = surfaces.iter().find(|(id, s)| {
+                        seats.pointer_seat(**id) == Some(seat)
+                            && s.owns_world_ime(window, *client)
+                            && world_stamp.is_none_or(|stamp| {
+                                s.world_focus_presentation(window, stamp).is_none()
+                            })
+                    })
+                {
+                    keyboard_targets.clear();
+                    keyboard_targets.push(id);
+                }
                 if let Some(target) = settings.menus.as_ref().and_then(|m| m.target(window, seat)) {
                     keyboard_targets.retain(|id| *id == target);
                 }
@@ -445,7 +480,21 @@ pub(super) fn route_world_ui(
                 || matches!(owner,Some(TouchOwner::WorldUi(token)) if token.0==route.ui.raw())
         });
         let continues = captured.is_some() && screen_continues;
-        let position = position.filter(|_| available && (!claimed || continues));
+        // UI layout already applies safe-area padding. Only clip fresh world hits to
+        // the host's usable region, in unmodified window logical coordinates.
+        let position = position.filter(|p| {
+            available
+                && (!claimed || continues)
+                && (captured.is_some()
+                    || settings
+                        .metrics
+                        .as_ref()
+                        .and_then(|m| m.get(window))
+                        .is_none_or(|m| {
+                            m.usable_region(Default::default())
+                                .contains([p.x as f64, p.y as f64])
+                        }))
+        });
         let query = position
             .and_then(|position| match &projection.queries {
                 Some(queries) => queries
@@ -671,6 +720,15 @@ pub(super) fn route_world_ui(
                 record_keyboard_state(&mut state, window_id, id, surface, seats);
             }
         }
+        if focused
+            && let Some((&id, surface)) = surfaces.iter().find(|(_, s)| {
+                s.owns_world_ime(window_id, *client)
+                    && world_stamp
+                        .is_none_or(|stamp| s.world_focus_presentation(window_id, stamp).is_none())
+            })
+        {
+            record_keyboard_state(&mut state, window_id, id, surface, seats);
+        }
         if cursor_invalidated || has_screen_route || world_mouse.is_some() {
             let cursor = world_mouse
                 .filter(|(captured, _)| *captured)
@@ -685,10 +743,20 @@ pub(super) fn route_world_ui(
                 window_id,
                 world_stamp,
                 window.resolution.scale_factor as f32,
+                *client,
             )
         } else {
             None
         };
+        if !focused {
+            for surface in surfaces
+                .values_mut()
+                .filter(|s| s.ime_client.is_some_and(|(_, _, id)| id == *client))
+            {
+                surface.ime_client = None;
+                surface.document.inner.observation.ime = Default::default();
+            }
+        }
         if let Some((intent, owner)) = next_ime {
             ime_windows.insert(window_id);
             ime.set_if_neq(intent);
@@ -697,6 +765,13 @@ pub(super) fn route_world_ui(
             ime.set_if_neq(WindowImeState::default());
             client.set_if_neq(WindowImeClient::default());
         }
+    }
+    if let Some(causal) = settings.causal.as_mut() {
+        causal.update_pointer_capture(|w, s| {
+            state
+                .for_seat(WindowId::new(w.get()), s)
+                .is_capturing_pointer()
+        });
     }
     settings.state.set_if_neq(state);
     dirty_cursors.clear();

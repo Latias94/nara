@@ -1,0 +1,120 @@
+use crate::*;
+use fret_core::{
+    layout::ViewportMetrics,
+    text::{TextEffect, VisibleCharsMode},
+};
+fn panel() -> (UiDocument, fret_core::NodeId) {
+    let doc = UiDocument::from_fretb(include_bytes!("../fixtures/panel.fretb"), "Panel").unwrap();
+    let node = doc.tree().find_by_key(doc.root(), "panel").unwrap();
+    (doc, node)
+}
+fn line(body: DialogueRichContent, motion: DialogueMotion) -> DialoguePresentation {
+    DialoguePresentation {
+        identity: DialoguePresentationId(1),
+        speaker: None,
+        body,
+        choices: vec![],
+        reveal: DialogueReveal::Steps(0),
+        motion,
+    }
+}
+#[test]
+fn graphemes_joined_slot_and_warm_frame_shaping() {
+    use nara_input::*;
+    let text = "你好，👩🏽‍🚀！👨‍👩‍👧‍👦🇯🇵❤️é";
+    let prompt = ResolvedPrompt {
+        revision: BindingRevision::default(),
+        family: PromptFamily::Xbox,
+        parts: vec![PromptPart::GamepadButton {
+            family: PromptFamily::Xbox,
+            button: GamepadButton::South,
+        }],
+        alternatives: vec![],
+    };
+    let body = PromptCatalog::default()
+        .assemble(&prompt, text, "日한aع7")
+        .unwrap();
+    let (mut doc, node) = panel();
+    let mut binding = doc
+        .begin_dialogue(node, &line(body, DialogueMotion::None))
+        .unwrap();
+    assert_eq!(binding.steps(), 15);
+    let prepare = |d: &mut UiDocument| {
+        d.prepare(ViewportMetrics::new([160., 90.]), 1., 0.)
+            .unwrap()
+    };
+    // Warm the keycap caption as well as the surrounding paragraph.
+    binding.update(&mut doc, DialogueReveal::All).unwrap();
+    prepare(&mut doc);
+    let count = doc.inner.text.shape_count();
+    let bounds = doc.tree().bounds(node);
+    for n in 0..=15 {
+        binding.update(&mut doc, DialogueReveal::Steps(n)).unwrap();
+        prepare(&mut doc);
+        let s = doc.tree().text_style(node).unwrap();
+        assert_eq!(
+            s.visible_chars,
+            Some(if n < 10 { n as u32 } else { n as u32 + 2 })
+        );
+        assert_eq!(s.visible_chars_mode, VisibleCharsMode::AfterShaping);
+        assert_eq!(doc.tree().bounds(node), bounds);
+        assert_eq!(doc.inner.text.shape_count(), count, "step {n}");
+    }
+}
+#[test]
+fn independent_press_and_motion_restore() {
+    for motion in [
+        DialogueMotion::Wave {
+            amplitude: 100.,
+            frequency: 2.,
+            speed: 3.,
+        },
+        DialogueMotion::Shake {
+            amplitude: 2.,
+            frequency: f32::NAN,
+            speed: f32::INFINITY,
+        },
+    ] {
+        let (mut doc, node) = panel();
+        let mut style = doc.tree().text_style(node).cloned().unwrap_or_default();
+        style.visible_ratio = Some(0.5);
+        style.visible_chars = Some(2);
+        doc.focus_tree()
+            .node_mut(node)
+            .unwrap()
+            .set_text_style(Some(style.clone()))
+            .unwrap();
+        let mut binding = doc
+            .begin_dialogue(
+                node,
+                &line(DialogueRichContent::plain("中文日本語한글"), motion),
+            )
+            .unwrap();
+        assert!(matches!(
+            doc.tree().text_style(node).unwrap().text_effect,
+            Some(
+                TextEffect::Wave { amplitude: 16., .. }
+                    | TextEffect::Shake {
+                        speed: 0.,
+                        frequency: 0.,
+                        ..
+                    }
+            )
+        ));
+        doc.set_reduced_motion(true);
+        assert_eq!(
+            binding.confirm(&mut doc, 5).unwrap(),
+            Some(DialogueIntent::RevealAll)
+        );
+        let s = doc.tree().text_style(node).unwrap();
+        assert!(s.text_effect.is_none());
+        assert_eq!((s.visible_chars, s.visible_ratio), (Some(7), Some(1.)));
+        assert_eq!(binding.confirm(&mut doc, 5).unwrap(), None);
+        assert_eq!(
+            binding.confirm(&mut doc, 6).unwrap(),
+            Some(DialogueIntent::Advance)
+        );
+        binding.finish(&mut doc).unwrap();
+        assert_eq!(doc.tree().text_style(node), Some(&style));
+    }
+}

@@ -156,7 +156,36 @@ impl MenuFocusCoordinator<'_> {
             had_map: self.maps.get(seat).is_some(),
             cancellation,
         });
+        self.publish(window, seat);
         Ok(())
+    }
+    fn publish(&mut self, window: WindowId, seat: InputSeatId) {
+        let mut stack = self
+            .scopes
+            .0
+            .iter()
+            .rev()
+            .filter(|e| e.scope.window == window && e.scope.seat == seat);
+        let depth = stack.clone().filter(|e| e.scope.modal).count() as u32;
+        let top = stack.next().map(|e| (e.scope.surface, e.scope.id));
+        let restore = stack.next().and_then(|e| e.saved.node_id);
+        self.ui.causal.menu(window, seat, top, depth, restore);
+        let endpoint = (window, seat);
+        if let Some((surface, id)) = top {
+            self.ui
+                .active_scopes
+                .insert(endpoint, (surface, id, crate::collection::identity()));
+        } else {
+            self.ui.active_scopes.remove(&endpoint);
+        }
+        for surface in self.ui.surfaces.borrow_mut().values_mut() {
+            surface
+                .document
+                .inner
+                .collections
+                .scopes
+                .clone_from(&self.ui.active_scopes);
+        }
     }
     fn sync(&mut self, window: WindowId, seat: InputSeatId) {
         self.actions.invalidate_mappings(&self.maps);
@@ -205,6 +234,7 @@ impl MenuFocusCoordinator<'_> {
                 );
             }
         }
+        self.publish(window, seat);
         if !top {
             return true;
         }

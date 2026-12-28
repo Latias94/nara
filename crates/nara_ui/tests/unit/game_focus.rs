@@ -314,3 +314,114 @@ fn lifecycle_retires_exact_scope() {
         assert!(!focused(&app, id, A));
     }
 }
+
+#[test]
+fn causal_menu_focus_is_live_and_hides_authored_content() {
+    let (mut app, ids) = fixture();
+    let mut param = SystemState::<MenuFocusCoordinator>::new(app.world_mut().unwrap());
+    let mut first = menu(31, ids[0], A);
+    first.initial_focus.scope = "SECRET_SCOPE".into();
+    param
+        .get_mut(app.world_mut().unwrap())
+        .unwrap()
+        .open(first)
+        .unwrap();
+    let ui = app.world().non_send::<Ui>();
+    let s = ui.causal_snapshot();
+    assert!(s.available && s.focus.trapped);
+    assert_eq!(s.focus.scope_id, Some(31));
+    let why = ui.causal_why(s.focus.node_id.unwrap()).unwrap();
+    assert_eq!(why.decision, crate::UiWhyDecisionKind::FocusGranted);
+    assert!(!format!("{s:?}{why:?}").contains("SECRET_SCOPE"));
+    app.update_with_delta(Duration::ZERO).unwrap();
+    let published = app.world().resource::<crate::UiCausalState>();
+    assert_eq!(published.snapshot().focus, s.focus);
+    assert_eq!(published.why(why.target_id), Some(why));
+    param
+        .get_mut(app.world_mut().unwrap())
+        .unwrap()
+        .open(menu(32, ids[1], A))
+        .unwrap();
+    let s = app.world().non_send::<Ui>().causal_snapshot();
+    assert_eq!(s.focus.modal_depth, 2);
+    assert!(s.focus.restore_node_id.is_some());
+    assert!(
+        param
+            .get_mut(app.world_mut().unwrap())
+            .unwrap()
+            .close(MenuScopeId(32))
+    );
+    assert_eq!(
+        app.world()
+            .non_send::<Ui>()
+            .causal_snapshot()
+            .focus
+            .scope_id,
+        Some(31)
+    );
+}
+
+#[test]
+fn a_new_modal_invalidates_a_staged_activation_and_its_edit_lease() {
+    use crate::{
+        CollectionConfig, IndexedCollectionSource, RevealFollowUp, RevealStatus, RevealVirtual,
+        ScrollAlign, UiCollectionError, UiCollectionSource,
+    };
+    let (mut app, ids) = fixture();
+    let mut param = SystemState::<MenuFocusCoordinator>::new(app.world_mut().unwrap());
+    param
+        .get_mut(app.world_mut().unwrap())
+        .unwrap()
+        .open(menu(51, ids[0], A))
+        .unwrap();
+    let source = IndexedCollectionSource::new((0..100).map(|i| (i, i))).unwrap();
+    let (mut list, lease) = {
+        let mut ui = app.world_mut().unwrap().non_send_mut::<Ui>();
+        let mut doc = ui.document_mut(ids[0]).unwrap();
+        doc.prepare(
+            fret_core::layout::ViewportMetrics::new([400., 320.]),
+            1.,
+            0.,
+        )
+        .unwrap();
+        let root = doc.root();
+        let mut list = doc
+            .attach_collection(
+                root,
+                CollectionConfig {
+                    scope: Some(MenuScopeId(51)),
+                    ..Default::default()
+                },
+            )
+            .unwrap();
+        let jump = RevealVirtual {
+            key: 80,
+            expected_generation: source.revision().generation,
+            alignment: ScrollAlign::Center,
+            follow_up: RevealFollowUp::Activate,
+        };
+        assert_eq!(
+            doc.reveal_collection_item(&mut list, &source, jump, |_, row| row.to_string())
+                .unwrap(),
+            RevealStatus::Pending
+        );
+        let lease = list.lease(&doc, &80).unwrap();
+        (list, lease)
+    };
+    param
+        .get_mut(app.world_mut().unwrap())
+        .unwrap()
+        .open(menu(52, ids[1], A))
+        .unwrap();
+    let mut ui = app.world_mut().unwrap().non_send_mut::<Ui>();
+    let mut doc = ui.document_mut(ids[0]).unwrap();
+    assert_eq!(
+        list.resolve_lease(&doc, &source, &lease),
+        Err(UiCollectionError::StaleLease)
+    );
+    assert_eq!(
+        list.complete_reveal(&mut doc, &source).unwrap(),
+        RevealStatus::Stale
+    );
+    assert!(doc.drain_actions().is_empty());
+}

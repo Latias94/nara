@@ -4,6 +4,7 @@ use fret_core::{NodeId, SeatId};
 
 #[derive(Default)]
 pub(super) struct Bookmark {
+    pub(super) node_id: Option<u64>,
     key: Option<FocusKey>,
     neighbors: Vec<String>,
 }
@@ -29,7 +30,11 @@ impl Bookmark {
                     .collect()
             })
             .unwrap_or_default();
-        Self { key, neighbors }
+        Self {
+            key,
+            neighbors,
+            node_id: Some(tree.semantics_id(node)),
+        }
     }
     pub(super) fn restore(
         &self,

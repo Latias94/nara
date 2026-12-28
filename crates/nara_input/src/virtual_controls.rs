@@ -229,6 +229,12 @@ impl VirtualControls {
     pub fn cancel_seat(&mut self, seat: InputSeatId, actions: &mut ActionState) {
         self.cancel(actions, |key, _| key.seat == seat);
     }
+    pub(crate) fn contact_count(&self, window: InputWindowId, seat: InputSeatId) -> u32 {
+        self.contacts
+            .keys()
+            .filter(|key| key.window == window && key.seat == seat)
+            .count() as u32
+    }
     pub fn owner(&self, key: TouchKey) -> Option<TouchOwner> {
         self.contacts.get(&key).map(|c| c.owner)
     }

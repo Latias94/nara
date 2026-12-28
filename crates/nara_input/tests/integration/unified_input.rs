@@ -405,6 +405,7 @@ fn ledger_correlates_multiple_actions_capture_ui_and_fixed_publication() {
     assert_eq!(records[3].owner, InputConsumptionOwner::Ui);
     let state = app.world().resource::<InputCausalState>();
     let why = state.why(records[0].edge_id).unwrap();
+    assert_eq!(why.control, 0, "keyboard discriminants are private");
     assert!(why.fixed_action_emitted);
     assert_eq!(why.fixed_tick, Some(1));
     assert_eq!(state.snapshot().buffers.pending, 1);

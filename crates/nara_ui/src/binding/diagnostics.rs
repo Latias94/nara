@@ -93,9 +93,9 @@ fn validate(
 ) {
     #[cfg(feature = "wgpu")]
     host.gpu_contract_changed.set(false);
-    let surfaces = host.surfaces.borrow();
+    let mut surfaces = host.surfaces.borrow_mut();
     let mut changed = checked.0.len() != surfaces.len();
-    for (&ui, surface) in surfaces.iter() {
+    for (&ui, surface) in surfaces.iter_mut() {
         let fields = bindings.as_ref().and_then(|b| b.documents.get(&ui));
         // Typed bindings are append-only until their UI is retired.
         let key = (
@@ -136,11 +136,26 @@ fn validate(
             }
         }
         entries.sort_unstable();
+        let doc = &mut surface.document;
+        let node_id = doc.tree().semantics_id(doc.root());
+        doc.inner.observation.diagnostics = entries
+            .iter()
+            .map(|e| crate::UiBindingDiagnosticSummary {
+                node_id,
+                code: match e.issue {
+                    UiBindingIssue::MissingAction | UiBindingIssue::MissingState => {
+                        crate::UiBindingDiagnosticCode::MissingTarget
+                    }
+                    _ => crate::UiBindingDiagnosticCode::BindingUnresolved,
+                },
+            })
+            .collect();
         checked.0.insert(ui, CheckedDocument { key, entries });
     }
     if changed {
         let count = checked.0.len();
         checked.0.retain(|id, _| surfaces.contains_key(id));
+        drop(surfaces);
         // Exact steps can retire world surfaces after FrameIntent has already pruned.
         if count != checked.0.len()
             && let Some(mut bindings) = bindings

@@ -49,6 +49,13 @@ pub(crate) fn install(app: &mut nara_app::App) -> Result<(), nara_app::PluginErr
             .before(InputSet::RouteUi)
     };
     app.init_resource::<MenuScopes>()?
+        .init_resource::<crate::UiCausalState>()?
+        .add_systems(
+            nara_app::FrameCleanup,
+            crate::causality::publish
+                .after(coordinator::cleanup)
+                .before(nara_app::FrameCleanupSet::AdvanceMessages),
+        )?
         .add_systems(nara_app::CoreStage::First, cleanup())?
         .add_systems(
             nara_app::FrameIntent,
