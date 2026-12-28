@@ -309,6 +309,35 @@ fn bounded_decode_rejects_a_product_before_reading_its_payload() {
 }
 
 #[test]
+fn kind_limit_rejects_oversized_gameplay_from_the_nic1_header_alone() {
+    const LIMIT: usize = 16 * 1024 * 1024;
+    let mut stop = || false;
+    let mut options = ImportCacheOptions::new(&mut stop);
+    options.product_byte_limit = |kind| (kind == NpakEntryKind::Gameplay).then_some(LIMIT);
+    let product = ImportedBundle::primary_only(
+        bundle(&[]).source_id(),
+        NpakEntryKind::Gameplay,
+        vec![],
+        vec![],
+    );
+    let mut encoded = Vec::new();
+    bundle::write(&mut encoded, &product).unwrap();
+    let length = encoded.len() - 4;
+    encoded[length..].copy_from_slice(&((LIMIT + 1) as u32).to_le_bytes());
+    let mut header = encoded.as_slice();
+    let mut input = PayloadReader::new(&mut header, (encoded.len() + LIMIT + 1) as u64);
+    let error = bundle::read(&mut input, &mut options).unwrap_err();
+    assert_eq!(error.kind(), io::ErrorKind::FileTooLarge);
+    assert_eq!(input.remaining(), (LIMIT + 1) as u64);
+    options
+        .check_product_size(NpakEntryKind::Gameplay, LIMIT)
+        .unwrap();
+    options
+        .check_product_size(NpakEntryKind::Raw, LIMIT + 1)
+        .unwrap();
+}
+
+#[test]
 fn best_effort_cache_keeps_budget_errors_from_cached_and_fresh_bundles() {
     let project = tempfile::tempdir().unwrap();
     let cache = ImportCache::new(project.path()).unwrap().best_effort();

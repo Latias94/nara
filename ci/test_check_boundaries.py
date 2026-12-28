@@ -2584,19 +2584,34 @@ class GameplayBoundaryTests(unittest.TestCase):
             with self.subTest(source=source), self.assertRaisesRegex(SystemExit, "G2"):
                 check_boundaries.check_gameplay_safety(source)
 
+    def test_forbid_follows_explicit_library_root(self):
+        crate = Path("crates/nara_gameplay")
+        read = Path.read_text
+
+        def changed(path, *args, **kwargs):
+            if path == crate / "entry.rs":
+                return "#![deny(unsafe_code)]"
+            text = read(path, *args, **kwargs)
+            if path == crate / "Cargo.toml":
+                return text + '\n[lib]\npath = "entry.rs"\n'
+            return text
+
+        with patch.object(Path, "read_text", changed), self.assertRaisesRegex(SystemExit, "G2"):
+            check_boundaries.check_gameplay_boundaries()
+
     @staticmethod
-    def graph(*args):
+    def graph(*args, **kwargs):
         features = set(args[args.index("--features") + 1].split(",")) if "--features" in args else set()
         if args[:2] == ("-p", "nara_gameplay"):
             return {"nara_gameplay": features}
         if "gameplay" in features:
-            if args[1] == "nara_cook":
+            if args[1] in ("nara_cook", "nara_project", "nara_cli"):
                 return {"nara_gameplay": {"cook"}}
             return {"nara": features, "nara_gameplay": {"runtime"}}
         return {}
 
     def assert_graph_rejected(self, args, mutation, gate):
-        def graph(*request):
+        def graph(*request, **kwargs):
             return mutation if request == args else self.graph(*request)
         with self.subTest(args=args, mutation=mutation), patch.object(check_boundaries, "resolved_features", graph):
             with self.assertRaisesRegex(SystemExit, gate):
@@ -2621,12 +2636,35 @@ class GameplayBoundaryTests(unittest.TestCase):
                 if features:
                     args += ("--features", features)
                 self.assert_graph_rejected(args, {**self.graph(*args), "nara_reflect": {"serde"}}, "G4")
+                enabled = self.graph(*args)["nara_gameplay"]
+                self.assert_graph_rejected(args, {"nara_gameplay": enabled | {"serde"}}, "G4")
                 for dep in ("wgpu", "winit", "web-sys", "nara_input", "nara_net", "nara_narrative", "ron", "nara_editor"):
                     self.assert_graph_rejected(args, {**self.graph(*args), dep: set()}, "G4")
             for profile in ("headless", "full-2d", "full-3d"):
                 args = ("-p", "nara", *target, "--no-default-features", "--features", f"{profile},gameplay")
                 for leak in ({"ron": set()}, {"nara_gameplay": {"cook"}}, {"nara": set()}):
                     self.assert_graph_rejected(args, {**self.graph(*args), **leak}, "G4")
+                self.assert_graph_rejected(args, {**self.graph(*args), "nara_gameplay": {"runtime", "serde"}}, "G4")
+                if profile == "headless":
+                    continue
+                for leak in ({"nara_window": {"supervised-play"}}, {"nara_render_core": {"debug-draw"}},
+                             {"nara_asset": {"authoring"}}, {"wesl": set()}, {"wgsl-parse": set()}):
+                    self.assert_graph_rejected(args, {**self.graph(*args), **leak}, "G4")
+                if profile == "full-2d":
+                    self.assert_graph_rejected(args, {**self.graph(*args), "nara_vfx_3d": set()}, "G4")
+                if target == check_boundaries.WASM_TARGET:
+                    for compiler in ("naga", "nara_shader_build"):
+                        self.assert_graph_rejected(args, {**self.graph(*args), compiler: set()}, "G4")
+
+    def test_project_and_cli_forward_only_opted_in_gameplay_cook(self):
+        for package in ("nara_project", "nara_cli"):
+            default = ("-p", package)
+            for leak in ({"nara_gameplay": set()}, {package: {"gameplay"}}):
+                self.assert_graph_rejected(default, leak, "G5")
+            for flags in ((), ("--no-default-features",)):
+                args = (*default, *flags, "--features", "gameplay")
+                for graph in ({}, {"nara_gameplay": {"authoring"}}, {"nara_gameplay": {"cook", "runtime"}}):
+                    self.assert_graph_rejected(args, graph, "G5")
 
     def test_cook_requires_explicit_opt_in_without_runtime(self):
         for profile in ("default", "delivery", "2d", "3d", "schema-2d", "schema-3d", "2d,gameplay", "3d,gameplay"):
@@ -2650,6 +2688,9 @@ class GameplayBoundaryTests(unittest.TestCase):
             (kind, "1u64 << 63", "1u64 << 1"),
             (kind, "tag & CUSTOM_TAG_BIT != 0", "tag == 39 || tag & CUSTOM_TAG_BIT != 0"),
             (kind, "38 => Some(Self::Gameplay),", "38 => Some(Self::Video),"),
+            (kind, "38 => Some(Self::Gameplay),", "40 | 38 => Some(Self::Gameplay),"),
+            (kind, "38 => Some(Self::Gameplay),", "38..=39 => Some(Self::Gameplay),"),
+            (kind, "38 => Some(Self::Gameplay),", "38 if tag == 38 => Some(Self::Gameplay),"),
             (kind, "_ => Self::custom_raw(tag)", "39 => Some(Self::Video), _ => Self::custom_raw(tag)"),
             (kind, '"gameplay" => Self::Gameplay', '"gp" => Self::Gameplay'),
             (rules, '"ai.ron"', '"gameplay.ron"'),

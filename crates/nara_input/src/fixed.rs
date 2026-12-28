@@ -28,6 +28,40 @@ pub struct FixedBufferReset<'a> {
     pub seats: &'a [InputSeatId],
 }
 
+/// A driver's override may change between publication and fixed commit.
+#[cfg(feature = "replay")]
+#[derive(Debug, Clone, Copy)]
+pub(crate) enum PublishedInput {
+    Live { clear: bool },
+    LiveOverride { clear: bool },
+    HistoricalOverride { clear: bool },
+    ReplayLog,
+}
+
+#[cfg(feature = "replay")]
+impl PublishedInput {
+    fn resolve(source: Option<&FixedInputOverride>, replay: Option<&FixedInputReplay>) -> Self {
+        let pending = || replay.is_some_and(FixedInputReplay::buffer_clear_pending);
+        match source {
+            Some(input) => match input.replay_buffer_clear {
+                Some(clear) => Self::HistoricalOverride { clear },
+                None => Self::LiveOverride { clear: pending() },
+            },
+            None if replay.is_some_and(|r| !r.accepts_live_input()) => Self::ReplayLog,
+            None => Self::Live { clear: pending() },
+        }
+    }
+
+    pub(crate) fn clear(self) -> bool {
+        match self {
+            Self::Live { clear }
+            | Self::LiveOverride { clear }
+            | Self::HistoricalOverride { clear } => clear,
+            Self::ReplayLog => false,
+        }
+    }
+}
+
 /// Resolved actions for `FixedUpdate`. Each tick sees the latest held values. Ordered edges,
 /// relative motion, and tap pulses accumulate between ticks and are consumed exactly once.
 /// Read [`ActionState`] instead for display-frame input in `Update`.
@@ -582,17 +616,11 @@ pub(crate) fn publish_fixed_actions(params: FixedPublication<'_>) -> Result<(), 
     } = params;
     let source = source.filter(|source| source.tick == time.tick());
     #[cfg(feature = "replay")]
-    let clear = source
-        .as_ref()
-        .and_then(|source| source.replay_buffer_clear)
-        .unwrap_or_else(|| {
-            replay
-                .as_deref()
-                .is_some_and(|r| r.accepts_live_input() && r.buffer_clear_pending())
-        });
-    let live_tick = source.is_none();
+    let publication = PublishedInput::resolve(source.as_deref(), replay.as_deref());
     #[cfg(feature = "replay")]
-    let live_tick = live_tick && replay.as_ref().is_none_or(|r| r.accepts_live_input());
+    let live_tick = matches!(publication, PublishedInput::Live { .. });
+    #[cfg(not(feature = "replay"))]
+    let live_tick = source.is_none();
     if let Some(source) = source {
         fixed.restore(&source.actions);
     } else {
@@ -619,11 +647,11 @@ pub(crate) fn publish_fixed_actions(params: FixedPublication<'_>) -> Result<(), 
     {
         // Publish even when capture_live reused a steady Arc. A failed tick never
         // reaches the fixed commit hook, so the next attempt sees the same request.
-        fixed.reset_all = clear;
+        fixed.reset_all = publication.clear();
         if let Some(replay) = replay.as_deref_mut() {
-            replay.stage_buffer_clear(clear);
+            replay.publish_input(publication);
         }
-        if clear {
+        if fixed.reset_all {
             buffer.clear();
         }
     }
@@ -637,19 +665,10 @@ pub(crate) fn publish_fixed_actions(params: FixedPublication<'_>) -> Result<(), 
 
 #[cfg(feature = "replay")]
 pub(crate) fn commit_buffer_clear(world: &mut nara_ecs::World) {
-    if world
-        .get_resource::<FixedInputOverride>()
-        .is_some_and(|source| {
-            source.tick == world.resource::<FixedTime>().tick()
-                && source.replay_buffer_clear.is_some()
-        })
-    {
-        return;
-    }
     if let Some(mut replay) = world.get_resource_mut::<FixedInputReplay>()
         && replay.buffer_clear_pending()
     {
-        replay.commit_buffer_clear();
+        replay.commit_live_input();
     }
 }
 

@@ -1101,14 +1101,8 @@ fn read_product_file(
     kind: NpakEntryKind,
     remaining: usize,
 ) -> io::Result<Vec<u8>> {
-    let limit = match kind {
-        NpakEntryKind::AiBundle => remaining.min(crate::AI_BUNDLE_MAX_BYTES),
-        #[cfg(feature = "gameplay")]
-        NpakEntryKind::Gameplay => {
-            remaining.min(nara_gameplay::GameplayLimits::MAX.max_cooked_bytes)
-        }
-        _ => remaining,
-    };
+    let limit =
+        crate::delivery::product_byte_limit(kind).map_or(remaining, |limit| remaining.min(limit));
     read_bounded(file, limit)
 }
 

@@ -387,6 +387,8 @@ fn hash_field(hash: &mut blake3::Hasher, bytes: &[u8]) {
 pub struct ImportCacheOptions<'a> {
     pub max_bytes: usize,
     pub max_entries: usize,
+    /// Optional per-product ceiling in addition to the aggregate bundle budget.
+    pub product_byte_limit: fn(crate::NpakEntryKind) -> Option<usize>,
     pub stop: &'a mut dyn FnMut() -> bool,
     pub shared_ddc: Option<SharedDdcConfig>,
     pub bypass_cache: bool,
@@ -396,14 +398,7 @@ pub struct ImportCacheOptions<'a> {
 impl<'a> ImportCacheOptions<'a> {
     /// Creates unbounded cache options with project-local L1 only (`shared_ddc: None`).
     pub fn new(stop: &'a mut dyn FnMut() -> bool) -> Self {
-        Self {
-            max_bytes: usize::MAX,
-            max_entries: usize::MAX,
-            stop,
-            shared_ddc: None,
-            bypass_cache: false,
-            last_hit_tier: None,
-        }
+        Self::bounded(usize::MAX, usize::MAX, stop)
     }
 
     /// Creates bounded cache options with project-local L1 only (`shared_ddc: None`).
@@ -415,6 +410,7 @@ impl<'a> ImportCacheOptions<'a> {
         Self {
             max_bytes,
             max_entries,
+            product_byte_limit: |_| None,
             stop,
             shared_ddc: None,
             bypass_cache: false,
@@ -463,11 +459,24 @@ impl<'a> ImportCacheOptions<'a> {
         }
     }
 
+    fn check_product_size(&self, kind: crate::NpakEntryKind, bytes: usize) -> io::Result<()> {
+        if let Some(limit) = (self.product_byte_limit)(kind)
+            && bytes > limit
+        {
+            return Err(io::Error::new(
+                io::ErrorKind::FileTooLarge,
+                format!("{kind:?} product exceeds {limit} bytes"),
+            ));
+        }
+        Ok(())
+    }
+
     fn check_bundle(&mut self, bundle: &ImportedBundle) -> io::Result<()> {
         self.check_stop()?;
         check_entry_budget(bundle.subproducts().len() + 1, self.max_entries)?;
         let mut remaining = self.max_bytes;
         for product in bundle.products() {
+            self.check_product_size(product.kind, product.bytes.len())?;
             reserve_dependencies(&mut remaining, product.dependencies.len())?;
             reserve_payload(&mut remaining, product.bytes.len())?;
         }

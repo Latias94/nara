@@ -394,9 +394,12 @@ jobs:
         run: |
           cargo nextest run --locked --profile ci -p nara_gameplay --no-default-features --no-tests fail
           cargo nextest run --locked --profile ci -p nara_gameplay --all-features --no-tests fail
-          cargo nextest run --locked --profile ci -p nara_cook --no-default-features --features 2d --lib --test gameplay_delivery --no-tests fail
-          cargo nextest run --locked --profile ci -p nara_cook --no-default-features --features 2d,gameplay --lib --test gameplay_delivery --no-tests fail
-          cargo nextest run --locked --profile ci -p nara_cook --no-default-features --features 3d,gameplay --lib --test gameplay_delivery --no-tests fail
+          cargo nextest run --locked --profile ci -p nara_cook --no-default-features --features 2d --lib --no-tests fail
+          cargo nextest run --locked --profile ci -p nara_cook --no-default-features --features 2d --test gameplay_delivery --no-tests fail
+          cargo nextest run --locked --profile ci -p nara_cook --no-default-features --features 2d,gameplay --lib --no-tests fail
+          cargo nextest run --locked --profile ci -p nara_cook --no-default-features --features 2d,gameplay --test gameplay_delivery --no-tests fail
+          cargo nextest run --locked --profile ci -p nara_cook --no-default-features --features 3d,gameplay --lib --no-tests fail
+          cargo nextest run --locked --profile ci -p nara_cook --no-default-features --features 3d,gameplay --test gameplay_delivery --no-tests fail
           cargo nextest run --locked --profile ci -p nara_project --features gameplay --test contracts_anti_rot --no-tests fail
           cargo check --locked -p nara_cli --no-default-features --features gameplay
           cargo nextest run --locked --profile ci -p nara_test_support --no-default-features --features gameplay --test gameplay_cross_track --no-tests fail

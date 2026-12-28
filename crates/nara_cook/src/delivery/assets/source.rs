@@ -58,19 +58,11 @@ impl Cooker {
             nara_asset::image::HdrImageImportSettings::from_meta(source.meta)
                 .map_err(|error| source.error(error))?;
         }
-        let file = self.open_source(source)?;
-        let limit = adapter.source_limit();
-        let len = file
-            .metadata()
-            .map_err(|error| source.io_error(error))?
-            .len();
-        if len > limit as u64 {
-            return Err(source.error(format!("source exceeds {limit} bytes")));
-        }
+        let len = self.inspect_source_size(source, adapter)?;
         // Only byte-preserving adapters have a known cooked length before import.
         Ok(Some(match importer {
-            RAW_IMPORTER => (NpakEntryKind::Raw, len as usize),
-            nara_asset::FONT_IMPORTER => (NpakEntryKind::Font, len as usize),
+            RAW_IMPORTER => (NpakEntryKind::Raw, len),
+            nara_asset::FONT_IMPORTER => (NpakEntryKind::Font, len),
             nara_asset::IMAGE_IMPORTER | nara_asset::HDR_IMAGE_IMPORTER => {
                 (NpakEntryKind::Image, 0)
             }
@@ -90,8 +82,17 @@ impl Cooker {
             .importers
             .resolve(source.meta)
             .map_err(|error| source.error(error))?;
+        self.inspect_source_size(source, adapter)?;
+        Ok(true)
+    }
+
+    fn inspect_source_size(
+        &self,
+        source: Source<'_>,
+        adapter: &dyn nara_asset::AssetImporter,
+    ) -> Result<usize, DeliveryError> {
         let file = self.open_source(source)?;
-        let limit = adapter.source_limit();
+        let limit = source.source_limit(adapter);
         let len = file
             .metadata()
             .map_err(|error| source.io_error(error))?
@@ -99,7 +100,7 @@ impl Cooker {
         if len > limit as u64 {
             return Err(source.error(format!("source exceeds {limit} bytes")));
         }
-        Ok(true)
+        Ok(len as usize)
     }
 
     pub(super) fn cook_asset(
@@ -154,7 +155,7 @@ impl Cooker {
             .importers
             .resolve(asset.meta)
             .map_err(|error| asset.error(error))?;
-        let bytes = self.read(asset, adapter.source_limit(), inputs.as_deref_mut())?;
+        let bytes = self.read(asset, asset.source_limit(adapter), inputs.as_deref_mut())?;
         if importer == BAKED_SCENE_IMPORTER {
             self.check_baked_bytes(asset.id, asset.record.path(), &bytes)?;
         }
@@ -186,6 +187,7 @@ impl Cooker {
             let cancel = &self.tools.cancel;
             let max_bytes = options.max_bytes;
             let max_entries = options.max_entries;
+            let product_byte_limit = options.product_byte_limit;
             let shared_ddc = options.shared_ddc.clone();
             let bypass_cache = options.bypass_cache;
             thread::scope(|scope| {
@@ -195,6 +197,7 @@ impl Cooker {
                         ImportCacheOptions::bounded(max_bytes, max_entries, &mut stop_worker)
                             .with_optional_shared_ddc(shared_ddc)
                             .with_bypass_cache(bypass_cache);
+                    worker_options.product_byte_limit = product_byte_limit;
                     import(&mut worker_options)
                 })?;
                 while !worker.is_finished() {
@@ -229,6 +232,11 @@ impl Cooker {
                 "built-in nara.ai importer must emit AiBundle, found {:?}",
                 bundle.primary().kind
             )));
+        }
+        if crate::delivery::raw_primary_forbidden(asset.record.path(), bundle.primary().kind) {
+            return Err(
+                asset.error("authoring files require a cooked importer, found Raw primary product")
+            );
         }
         #[cfg(feature = "ai")]
         if importer == nara_asset::AI_IMPORTER {
@@ -392,6 +400,15 @@ pub(super) struct Source<'a> {
 }
 
 impl Source<'_> {
+    fn source_limit(self, adapter: &dyn nara_asset::AssetImporter) -> usize {
+        let limit = adapter.source_limit();
+        #[cfg(feature = "gameplay")]
+        if self.meta.importer() == nara_asset::GAMEPLAY_IMPORTER {
+            return limit.min(nara_gameplay::MAX_GAMEPLAY_SOURCE_BYTES);
+        }
+        limit
+    }
+
     pub(super) fn utf8(self, bytes: &[u8]) -> Result<&str, DeliveryError> {
         std::str::from_utf8(bytes).map_err(|error| self.error(error))
     }

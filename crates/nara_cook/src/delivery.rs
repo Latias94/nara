@@ -104,7 +104,7 @@ pub fn verify_bake_archive_interruptible(
     let verified = open_bake_archive(project, asset_root, &mut stop)?;
     verified
         .receipt
-        .verify_inputs(project)
+        .verify_inputs(project, &verified.archive)
         .map_err(DeliveryError::RecookRequired)?;
     check_stop(&mut stop)?;
     Ok(verified.archive)
@@ -122,7 +122,7 @@ pub fn verify_delivery_archive_interruptible(
     };
     verified
         .receipt
-        .verify_delivery(project)
+        .verify_delivery(project, &verified.archive)
         .map_err(DeliveryError::RecookRequired)?;
     check_stop(&mut stop)?;
     Ok(Some((
@@ -153,7 +153,7 @@ impl BakeArchive {
         bake: &mut BakeDependencies,
     ) -> Result<(), DeliveryError> {
         self.receipt
-            .record_bake_dependencies(index, id, bake)
+            .record_bake_dependencies(index, id, &self.archive, bake)
             .map_err(DeliveryError::RecookRequired)
     }
 }
@@ -662,6 +662,28 @@ impl From<PrefabError> for DeliveryError {
     fn from(error: PrefabError) -> Self {
         Self::Prefab(Box::new(error))
     }
+}
+
+// A cache from a gameplay-enabled host can also be opened by a stock Cook build.
+#[cfg(feature = "gameplay")]
+const MAX_GAMEPLAY_COOKED_BYTES: usize = nara_gameplay::GameplayLimits::MAX.max_cooked_bytes;
+#[cfg(not(feature = "gameplay"))]
+const MAX_GAMEPLAY_COOKED_BYTES: usize = 16 * 1024 * 1024;
+
+/// Format limits apply equally to external tools and cached imports.
+pub(crate) fn product_byte_limit(kind: nara_asset::NpakEntryKind) -> Option<usize> {
+    match kind {
+        nara_asset::NpakEntryKind::AiBundle => Some(crate::AI_BUNDLE_MAX_BYTES),
+        nara_asset::NpakEntryKind::Gameplay => Some(MAX_GAMEPLAY_COOKED_BYTES),
+        _ => None,
+    }
+}
+
+fn raw_primary_forbidden(
+    path: &nara_asset::AssetSourcePath,
+    kind: nara_asset::NpakEntryKind,
+) -> bool {
+    kind == nara_asset::NpakEntryKind::Raw && nara_asset::requires_cooked_importer(path)
 }
 
 /// Builds the stock asset importer registry. A project host may register additional adapters.

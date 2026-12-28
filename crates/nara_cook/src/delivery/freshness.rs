@@ -7,8 +7,9 @@ use std::{
 
 use nara_asset::cook::hash;
 use nara_asset::{
-    AssetScanOptions, AssetSourcePath, ProjectAssetDatabase,
+    AssetScanOptions, AssetSourcePath, NpakEntryKind, ProjectAssetDatabase,
     cook::{ContentFingerprint, DependencyFingerprint, DependencyManifest},
+    cooked::NpakArchive,
     source::{ProjectAssetSource, SourceDirectory, StagedSourceFile},
 };
 use nara_core::{
@@ -24,6 +25,8 @@ use crate::{
     baked_scene::{BakeDependencies, BakeDependency, BakeInput, StemResolution},
     source::Inspection,
 };
+
+type ExternalImporters = BTreeMap<String, crate::external_importer::ExternalImporterFingerprint>;
 
 pub(super) const ARCHIVE_RECEIPT: &str = "game.npak.receipt.json";
 const RECEIPT_VERSION: u32 = 1;
@@ -148,6 +151,8 @@ impl CookInputs {
         &self,
         index: &Inspection,
         id: AssetId,
+        primary: NpakEntryKind,
+        external_importers: &ExternalImporters,
         bake: &mut BakeDependencies,
     ) -> io::Result<()> {
         let import = self
@@ -163,6 +168,7 @@ impl CookInputs {
                 ))
             })?;
         let database = &index.scan_report().database;
+        import.admit(id, database, primary, external_importers)?;
         let source = index.source();
         let companions = import
             .companions
@@ -236,10 +242,8 @@ impl CookInputs {
         project: &Path,
         root: &AssetSourcePath,
         options: &AssetScanOptions,
-        external_importers: &BTreeMap<
-            String,
-            crate::external_importer::ExternalImporterFingerprint,
-        >,
+        archive: &NpakArchive,
+        external_importers: &ExternalImporters,
     ) -> io::Result<()> {
         if let Some(path) = &self.incomplete {
             return Err(invalid(format!(
@@ -254,55 +258,82 @@ impl CookInputs {
         )
         .map_err(io::Error::other)?;
         let source = ProjectAssetSource::new(&directory, &scan.database);
-        let builtin = crate::delivery::stock_importers().map_err(io::Error::other)?;
         for (path, expected) in &self.files {
             expected.verify(&scan.database, &source, path, expected.content.as_ref())?;
         }
         for (&id, observed) in &self.imports {
-            if let Some(meta) = scan
-                .database
-                .record_for_stable_id(id)
-                .and_then(nara_asset::AssetRecord::meta)
-            {
-                if meta.importer() == nara_asset::RAW_IMPORTER
-                    && nara_asset::requires_cooked_importer(&observed.entry)
-                {
-                    return Err(invalid(format!(
-                        "'{}' requires a cooked importer",
-                        observed.entry
-                    )));
-                }
-                if let Some(adapter) = builtin.get(meta.importer()) {
-                    if observed.version != adapter.version() {
-                        return Err(invalid(format!(
-                            "built-in importer '{}' version changed for '{}'",
-                            meta.importer(),
-                            observed.entry
-                        )));
-                    }
-                } else if matches!(
-                    meta.importer(),
-                    nara_asset::AI_IMPORTER | nara_asset::GAMEPLAY_IMPORTER
-                ) {
-                    return Err(invalid(format!(
-                        "built-in importer '{}' is unavailable",
-                        meta.importer()
-                    )));
-                } else if let Some(expected_tool) = external_importers.get(meta.importer())
-                    && observed.version != expected_tool.cache_fingerprint
-                {
-                    return Err(invalid(format!(
-                        "external importer '{}' fingerprint changed for '{}'",
-                        meta.importer(),
-                        observed.entry
-                    )));
-                }
-            }
+            observed.admit(
+                id,
+                &scan.database,
+                primary_kind(archive, id)?,
+                external_importers,
+            )?;
         }
         verify_stems(
             &scan.database,
             self.imports.values().flat_map(|import| &import.stems),
         )
+    }
+}
+
+fn primary_kind(archive: &NpakArchive, id: AssetId) -> io::Result<NpakEntryKind> {
+    archive
+        .entry(id)
+        .map(|entry| entry.kind)
+        .ok_or_else(|| invalid(format!("missing primary product for '{id}'")))
+}
+
+impl ObservedImport {
+    fn admit(
+        &self,
+        id: AssetId,
+        database: &ProjectAssetDatabase,
+        primary: NpakEntryKind,
+        external_importers: &ExternalImporters,
+    ) -> io::Result<()> {
+        let meta = database
+            .record_for_path(&self.entry)
+            .and_then(nara_asset::AssetRecord::meta)
+            .filter(|meta| meta.id() == id)
+            .ok_or_else(|| invalid(format!("missing or changed Cook input '{}'", self.entry)))?;
+        if super::raw_primary_forbidden(&self.entry, primary)
+            || (meta.importer() == nara_asset::RAW_IMPORTER
+                && nara_asset::requires_cooked_importer(&self.entry))
+        {
+            return Err(invalid(format!(
+                "'{}' requires a cooked importer",
+                self.entry
+            )));
+        }
+        if let Some(adapter) = super::stock_importers()
+            .map_err(io::Error::other)?
+            .get(meta.importer())
+        {
+            if self.version != adapter.version() {
+                return Err(invalid(format!(
+                    "built-in importer '{}' version changed for '{}'",
+                    meta.importer(),
+                    self.entry
+                )));
+            }
+        } else if matches!(
+            meta.importer(),
+            nara_asset::AI_IMPORTER | nara_asset::GAMEPLAY_IMPORTER
+        ) {
+            return Err(invalid(format!(
+                "built-in importer '{}' is unavailable",
+                meta.importer()
+            )));
+        } else if let Some(expected_tool) = external_importers.get(meta.importer())
+            && self.version != expected_tool.cache_fingerprint
+        {
+            return Err(invalid(format!(
+                "external importer '{}' fingerprint changed for '{}'",
+                meta.importer(),
+                self.entry
+            )));
+        }
+        Ok(())
     }
 }
 
@@ -397,7 +428,13 @@ pub fn import_bake_model(
     );
     let mut bake = BakeDependencies::default();
     inputs
-        .record_bake_dependencies(index, asset.id(), &mut bake)
+        .record_bake_dependencies(
+            index,
+            asset.id(),
+            bundle.primary().kind,
+            &BTreeMap::new(),
+            &mut bake,
+        )
         .map_err(|error| DeliveryError::Asset {
             id: asset.id(),
             path: asset.path().into(),
@@ -415,7 +452,7 @@ pub(super) struct CookReceipt {
     #[serde(default)]
     compatibility: Option<CookCompatibility>,
     #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
-    external_importers: BTreeMap<String, crate::external_importer::ExternalImporterFingerprint>,
+    external_importers: ExternalImporters,
     inputs: CookInputs,
 }
 
@@ -439,7 +476,7 @@ impl CookReceipt {
         asset_root: &str,
         delivery: Option<&ProjectDelivery>,
         schema_fingerprint: CatalogFingerprint,
-        external_importers: BTreeMap<String, crate::external_importer::ExternalImporterFingerprint>,
+        external_importers: ExternalImporters,
         inputs: CookInputs,
     ) -> io::Result<Self> {
         Ok(Self {
@@ -483,7 +520,7 @@ impl CookReceipt {
         &self,
         project: &Path,
         manifest: &nara_manifest::ProjectManifest,
-    ) -> io::Result<BTreeMap<String, crate::external_importer::ExternalImporterFingerprint>> {
+    ) -> io::Result<ExternalImporters> {
         let current = match manifest.plugins.get("external_importers") {
             Some(table) => crate::external_importer::fingerprint_manifest_specs(project, table)
                 .map_err(|error| {
@@ -501,18 +538,19 @@ impl CookReceipt {
         Ok(current)
     }
 
-    pub(super) fn verify_inputs(&self, project: &Path) -> io::Result<()> {
+    pub(super) fn verify_inputs(&self, project: &Path, archive: &NpakArchive) -> io::Result<()> {
         let manifest = crate::project::read_manifest_config(project).map_err(io::Error::other)?;
         let external_importers = self.verify_external_importers(project, &manifest)?;
         self.inputs.verify(
             project,
             &self.asset_root,
             &(&manifest.paths).into(),
+            archive,
             &external_importers,
         )
     }
 
-    pub(super) fn verify_delivery(&self, project: &Path) -> io::Result<()> {
+    pub(super) fn verify_delivery(&self, project: &Path, archive: &NpakArchive) -> io::Result<()> {
         let manifest = crate::project::read_manifest_config(project).map_err(io::Error::other)?;
         if self.delivery.is_none() || self.delivery != manifest.delivery {
             return Err(invalid(
@@ -524,6 +562,7 @@ impl CookReceipt {
             project,
             &self.asset_root,
             &(&manifest.paths).into(),
+            archive,
             &external_importers,
         )
     }
@@ -532,9 +571,16 @@ impl CookReceipt {
         &self,
         index: &Inspection,
         id: AssetId,
+        archive: &NpakArchive,
         bake: &mut BakeDependencies,
     ) -> io::Result<()> {
-        self.inputs.record_bake_dependencies(index, id, bake)
+        self.inputs.record_bake_dependencies(
+            index,
+            id,
+            primary_kind(archive, id)?,
+            &self.external_importers,
+            bake,
+        )
     }
 }
 
@@ -644,11 +690,21 @@ fn ai_receipt_requires_the_builtin_importer() {
             stems: BTreeSet::new(),
         },
     );
+    use nara_asset::cooked::{NpakCompression, NpakInput, encode_npak};
+    let bytes = encode_npak(&[NpakInput::new(
+        id,
+        NpakEntryKind::AiBundle,
+        b"fixture",
+        NpakCompression::None,
+    )])
+    .unwrap();
+    let archive = NpakArchive::from_bytes(bytes).unwrap();
     let err = inputs
         .verify(
             root.path(),
             &AssetSourcePath::new("assets").unwrap(),
             &AssetScanOptions::default(),
+            &archive,
             &BTreeMap::new(),
         )
         .unwrap_err();

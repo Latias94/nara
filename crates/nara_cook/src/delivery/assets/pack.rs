@@ -333,11 +333,11 @@ impl Cooker {
                         self.check_baked_scene(id)?;
                     }
                     let source = self.asset(id)?;
-                    let (bundle, hit) = self.cook_asset(
-                        source,
-                        inputs.as_deref_mut(),
-                        &mut ImportCacheOptions::bounded(budget.bytes, budget.entries, stop),
-                    )?;
+                    let mut options =
+                        ImportCacheOptions::bounded(budget.bytes, budget.entries, stop);
+                    options.product_byte_limit = crate::delivery::product_byte_limit;
+                    let (bundle, hit) =
+                        self.cook_asset(source, inputs.as_deref_mut(), &mut options)?;
                     check_stop(stop)?;
                     for product in bundle.products() {
                         check_stop(stop)?;
