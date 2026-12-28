@@ -107,6 +107,14 @@ impl AudioMixer {
             .effects
             .configure(&source.master_effects, format, || None);
         self.set_bus_volume(&AudioBusId::MASTER, source.master_volume)?;
+        if source.master_limiter.is_none()
+            && matches!(
+                self.profile,
+                crate::MasteringProfile::ProductionSafe | crate::MasteringProfile::LowLatency
+            )
+        {
+            return Ok(());
+        }
         self.set_master_limiter(source.master_limiter)
     }
 

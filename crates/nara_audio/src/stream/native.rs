@@ -279,6 +279,7 @@ impl SampleWindow for NativeWindow {
         decoder: StreamDecoder,
         range: ReadRange,
         shared: &Arc<Shared>,
+        _: &super::PcmPump,
     ) -> Result<Self, AudioStreamError> {
         // Prime the initial packet before admission so an invalid start cannot replace current BGM.
         let window = DecodedWindow::new(decoder, range)?;

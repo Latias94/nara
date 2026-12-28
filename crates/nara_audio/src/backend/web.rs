@@ -18,7 +18,7 @@ use web_sys::{
     },
 };
 
-use crate::AudioClockMode;
+use crate::stream::PcmPump;
 
 use super::web_state::{
     AudioEpoch, AudioLifecycle, CHANNELS, CHUNK_SAMPLES, Command, ContextOp, ContextState,
@@ -113,7 +113,10 @@ impl WebAudioBackend {
         Arc::clone(&self.startup_error)
     }
 
-    pub(super) fn advance_mock(&mut self, elapsed: Duration, clock: AudioClockMode) {
+    pub(super) fn attach_pump(&mut self, pump: PcmPump) {
+        self.output.borrow_mut().silent_clock.pump = pump;
+    }
+    pub(super) fn advance_mock(&mut self, elapsed: Duration) {
         let mut output = self.output.borrow_mut();
         let Output {
             renderer,
@@ -122,7 +125,7 @@ impl WebAudioBackend {
             ..
         } = &mut *output;
         if let Some(renderer) = renderer {
-            silent_clock.advance(renderer, *rate, elapsed, clock);
+            silent_clock.advance(renderer, *rate, elapsed);
         }
     }
 }
@@ -480,7 +483,10 @@ impl Output {
         while let Some(buffer) = node.free.pop() {
             let Some((sequence, offset, samples)) = self.credits.next(|samples| {
                 renderer.on_start_processing();
-                renderer.process(samples, CHANNELS as u16);
+                for block in samples.chunks_mut(super::BLOCK_FRAMES * CHANNELS) {
+                    self.silent_clock.pump.fill();
+                    renderer.process(block, CHANNELS as u16);
+                }
             }) else {
                 node.free.push(buffer);
                 break;

@@ -89,14 +89,21 @@ fn renderer_rejects_a_pending_chain_at_the_wrong_rate_until_mixer_sync() {
     .unwrap();
     mixer.apply_mix(&mix).unwrap(); // Prepared at 48 kHz, with no render callback yet.
     mixer.backend.mock_renderer().on_change_sample_rate(32_000);
+    use crate::realtime::FormatState;
+    assert_eq!(
+        mixer.render_control().format_state(),
+        FormatState::AwaitingDsp
+    );
     play(&mut mixer, 32_000, [Frame::from_mono(0.5); 256]);
     let mut dry = [0.0; 32];
     render(&mut mixer, &mut dry);
     assert_eq!(dry[30], 0.5); // The pending 48 kHz chain was neither adopted nor resized.
 
     mixer.sync_dsp().unwrap();
+    assert_eq!(mixer.render_control().format_state(), FormatState::Prepared);
     let mut wet = [0.0; 128];
     render(&mut mixer, &mut wet);
+    assert_eq!(mixer.render_control().format_state(), FormatState::Running);
     assert_eq!(&wet[..64], &[0.0; 64]);
     assert_eq!(&wet[64..], &[0.5; 64]); // The control thread prepared a 32-frame delay.
 

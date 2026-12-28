@@ -287,6 +287,9 @@ pub fn reconcile_audio_voices(mut update: AudioPlayerUpdate) {
         );
     }
     update.allocate();
+    if update.mixer.output() == crate::AudioOutput::Mock {
+        update.mixer.advance_mock(std::time::Duration::ZERO);
+    }
 }
 
 /// Submits commands and observes natural completion for all players when scheduled directly.

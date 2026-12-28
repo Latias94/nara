@@ -95,7 +95,10 @@ impl Plugin for AudioPlugin {
 
     fn build(&self, app: &mut App) -> Result<(), PluginError> {
         let mixer = if self.device {
-            AudioMixer::new()
+            AudioMixer::new().and_then(|mut mixer| {
+                mixer.set_mastering_profile(crate::MasteringProfile::ProductionSafe)?;
+                Ok(mixer)
+            })
         } else {
             AudioMixer::mock()
         };
@@ -259,6 +262,11 @@ fn sync_gameplay_pause(
 fn advance_gameplay_clock(time: Res<FixedTime>, mut mixer: ResMut<AudioMixer>) {
     mixer.pause_gameplay(false);
     mixer.advance_clock(time.delta(), AudioClockMode::Gameplay);
+    // Exact headless steps omit First and Last. Each step supplies its own output
+    // interval instead of a display boundary, including inside an exact batch.
+    if time.is_exact_frame() {
+        mixer.advance_clock(time.delta(), AudioClockMode::Realtime);
+    }
 }
 
 fn advance_realtime_clock(time: Res<RealTime>, mut mixer: ResMut<AudioMixer>) {

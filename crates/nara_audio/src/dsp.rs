@@ -4,6 +4,7 @@ mod delay;
 mod effects;
 mod filter;
 mod limiter;
+pub(crate) use limiter::LookaheadLimiter;
 
 pub use budget::MAX_MIXER_DSP_MEMORY_BYTES;
 pub(crate) use budget::{DspBudget, DspFormat, DspReservation};
@@ -73,11 +74,18 @@ pub(crate) fn safe_frequency(hz: f64, sample_rate: f64) -> f64 {
     hz.min((sample_rate * 0.45).min(20_000.0))
 }
 
+// Count invalid DSP intermediates at their first protected boundary. This is a
+// constant-initialized scalar, scoped by the main-track kernel to a single span.
+thread_local! {static INVALID:std::cell::Cell<u64>=const {std::cell::Cell::new(0)};}
+pub(crate) fn invalid_samples() -> u64 {
+    INVALID.get()
+}
 pub(crate) fn sanitize_frame(frame: Frame) -> Frame {
     fn sample(value: f32) -> f32 {
         if value.is_finite() {
             value.clamp(-1e6, 1e6)
         } else {
+            INVALID.set(INVALID.get().wrapping_add(1));
             0.0
         }
     }

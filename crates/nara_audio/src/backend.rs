@@ -8,12 +8,12 @@ use std::{convert::Infallible, sync::Mutex, time::Duration};
 #[cfg(all(feature = "device", not(target_family = "wasm")))]
 use kira::backend::cpal::CpalBackend as DeviceBackend;
 use kira::{
-    AudioManager, AudioManagerSettings, Capacities, ResourceLimitReached,
+    AudioManager, AudioManagerSettings, Capacities,
     backend::{Backend as KiraBackend, Renderer},
-    track::{MainTrackBuilder, SendTrackBuilder, SendTrackHandle, TrackBuilder, TrackHandle},
+    track::MainTrackBuilder,
 };
 
-use crate::{AudioClockMode, AudioOutput};
+use crate::{AudioOutput, stream::PcmPump};
 
 #[cfg(all(feature = "device", target_arch = "wasm32", target_os = "unknown"))]
 mod web;
@@ -84,7 +84,10 @@ pub(super) enum OutputBackend {
         )
     ))]
     Device {
+        #[cfg(target_family = "wasm")]
         manager: Box<AudioManager<DeviceBackend>>,
+        #[cfg(not(target_family = "wasm"))]
+        _manager: Box<AudioManager<DeviceBackend>>,
         #[cfg(target_family = "wasm")]
         startup_error: Arc<OnceLock<String>>,
         #[cfg(target_family = "wasm")]
@@ -113,7 +116,10 @@ impl OutputBackend {
             startup_error: manager.backend_mut().startup_error(),
             #[cfg(target_family = "wasm")]
             monitor: manager.backend_mut().monitor(),
+            #[cfg(target_family = "wasm")]
             manager: Box::new(manager),
+            #[cfg(not(target_family = "wasm"))]
+            _manager: Box::new(manager),
         })
     }
 
@@ -218,71 +224,44 @@ impl OutputBackend {
             .unwrap()
     }
 
-    pub(super) fn add_track(
-        &mut self,
-        builder: TrackBuilder,
-    ) -> Result<TrackHandle, ResourceLimitReached> {
+    pub(super) fn attach_pump(&mut self, pump: PcmPump) {
         match self {
-            #[cfg(all(
-                feature = "device",
-                any(
-                    not(target_family = "wasm"),
-                    all(target_arch = "wasm32", target_os = "unknown")
-                )
-            ))]
-            Self::Device { manager, .. } => manager.add_sub_track(builder),
-            Self::Mock(manager) => manager.add_sub_track(builder),
+            #[cfg(all(feature = "device", target_arch = "wasm32", target_os = "unknown"))]
+            Self::Device { manager, .. } => manager.backend_mut().attach_pump(pump),
+            #[cfg(all(feature = "device", not(target_family = "wasm")))]
+            Self::Device { .. } => (),
+            Self::Mock(manager) => manager.backend_mut().clock.pump = pump,
             #[cfg(test)]
-            Self::StartingWebAudio(manager, _) => manager.add_sub_track(builder),
+            Self::StartingWebAudio(manager, _) => manager.backend_mut().clock.pump = pump,
         }
     }
-
-    pub(super) fn advance_mock(&mut self, elapsed: Duration, clock: AudioClockMode) {
+    pub(super) fn advance_mock(&mut self, elapsed: Duration, rate: u32) {
         if self.output() == AudioOutput::Device {
             return;
         }
         match self {
             #[cfg(all(feature = "device", target_arch = "wasm32", target_os = "unknown"))]
-            Self::Device { manager, .. } => manager.backend_mut().advance_mock(elapsed, clock),
+            Self::Device { manager, .. } => manager.backend_mut().advance_mock(elapsed),
             #[cfg(all(feature = "device", not(target_family = "wasm")))]
             Self::Device { .. } => (),
-            Self::Mock(manager) => manager.backend_mut().advance(elapsed, clock),
+            Self::Mock(manager) => manager.backend_mut().advance(elapsed, rate),
             #[cfg(test)]
-            Self::StartingWebAudio(manager, _) => manager.backend_mut().advance(elapsed, clock),
-        }
-    }
-
-    pub(super) fn add_send_track(
-        &mut self,
-        builder: SendTrackBuilder,
-    ) -> Result<SendTrackHandle, ResourceLimitReached> {
-        match self {
-            #[cfg(all(
-                feature = "device",
-                any(
-                    not(target_family = "wasm"),
-                    all(target_arch = "wasm32", target_os = "unknown")
-                )
-            ))]
-            Self::Device { manager, .. } => manager.add_send_track(builder),
-            Self::Mock(manager) => manager.add_send_track(builder),
-            #[cfg(test)]
-            Self::StartingWebAudio(manager, _) => manager.add_send_track(builder),
+            Self::StartingWebAudio(manager, _) => manager.backend_mut().advance(elapsed, rate),
         }
     }
 }
 
 fn settings<B: KiraBackend>(
     main_track_builder: MainTrackBuilder,
-    send_track_capacity: usize,
+    _send_track_capacity: usize,
 ) -> AudioManagerSettings<B>
 where
     B::Settings: Default,
 {
     AudioManagerSettings {
         capacities: Capacities {
-            sub_track_capacity: crate::mixer::MAX_AUDIO_BUSES,
-            send_track_capacity,
+            sub_track_capacity: 0,
+            send_track_capacity: 0,
             ..Default::default()
         },
         main_track_builder,
@@ -303,35 +282,25 @@ pub(super) struct MockBackend {
 
 #[derive(Default)]
 struct SilentClock {
-    gameplay_remainder: u128,
-    realtime_remainder: u128,
+    remainder: u128,
+    pump: PcmPump,
 }
 
 impl MockBackend {
-    fn advance(&mut self, elapsed: Duration, clock: AudioClockMode) {
+    fn advance(&mut self, elapsed: Duration, rate: u32) {
         let Some(renderer) = &mut self.renderer else {
             return;
         };
         let renderer = renderer
             .get_mut()
             .unwrap_or_else(std::sync::PoisonError::into_inner);
-        self.clock
-            .advance(renderer, MOCK_SAMPLE_RATE, elapsed, clock);
+        self.clock.advance(renderer, rate, elapsed);
     }
 }
 
 impl SilentClock {
-    fn advance(
-        &mut self,
-        renderer: &mut Renderer,
-        rate: u32,
-        elapsed: Duration,
-        clock: AudioClockMode,
-    ) {
-        let remainder = match clock {
-            AudioClockMode::Gameplay => &mut self.gameplay_remainder,
-            AudioClockMode::Realtime => &mut self.realtime_remainder,
-        };
+    fn advance(&mut self, renderer: &mut Renderer, rate: u32, elapsed: Duration) {
+        let remainder = &mut self.remainder;
         let sample_nanos = elapsed.as_nanos() * u128::from(rate) + *remainder;
         let mut remaining_frames = sample_nanos / NANOS_PER_SECOND;
         *remainder = sample_nanos % NANOS_PER_SECOND;
@@ -343,6 +312,7 @@ impl SilentClock {
         }
         while remaining_frames != 0 {
             let count = remaining_frames.min(BLOCK_FRAMES as u128) as usize;
+            self.pump.fill();
             renderer.process(&mut samples[..count * 2], 2);
             remaining_frames -= count as u128;
         }

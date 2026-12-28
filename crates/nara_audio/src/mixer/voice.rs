@@ -8,13 +8,12 @@ use kira::{
     effect::Effect,
     info::Info,
     sound::{Sound, SoundData},
-    track::TrackHandle,
 };
 
 use crate::{
     FilterMode,
     dsp::{FilterBuilder, FilterHandle},
-    handoff::{AudioReceiver, AudioSender, OwnedSlot, handoff},
+    handoff::OwnedSlot,
     spatial::OcclusionLowPass,
 };
 
@@ -36,29 +35,11 @@ pub enum AudioClockMode {
 #[derive(Default)]
 pub(super) struct ClockGate {
     gameplay_paused: AtomicBool,
-    mock_phase: AtomicU8,
 }
 
 impl ClockGate {
     pub(super) fn pause_gameplay(&self, paused: bool) {
         self.gameplay_paused.store(paused, Ordering::Relaxed);
-    }
-
-    pub(super) fn set_mock_phase(&self, phase: Option<AudioClockMode>) {
-        let value = match phase {
-            None => 0,
-            Some(AudioClockMode::Gameplay) => 1,
-            Some(AudioClockMode::Realtime) => 2,
-        };
-        self.mock_phase.store(value, Ordering::Relaxed);
-    }
-
-    fn skips(&self, realtime: bool) -> bool {
-        match self.mock_phase.load(Ordering::Relaxed) {
-            1 => realtime,
-            2 => !realtime,
-            _ => false,
-        }
     }
 }
 
@@ -227,24 +208,27 @@ fn has_wet_send(levels: &SpatialSendLevels) -> bool {
     levels.iter().any(|send| send.level > 0.0)
 }
 
-/// Kira retires `Sound`s at callback boundaries. Keep a bounded set of replaceable slots on each
-/// track so voice admission can synchronously reuse a slot, even when the backend is paused.
+pub(super) const BUS_VOICES: usize = 128;
 pub(super) struct VoiceSlots {
     pub(super) pause_gate: PauseGate,
     pub(super) audible: Arc<AtomicBool>,
     slots: Vec<VoiceSlot>,
+    control: super::RenderControl,
+    bus: usize,
     sequence: u64,
     send_bus: Option<VoiceSendBus>,
 }
 
 struct VoiceSlot {
-    sender: AudioSender<RoutedSound>,
+    id: crate::VoiceId,
     status: Arc<VoiceStatus>,
     started: u64,
 }
 
 impl VoiceSlots {
     pub(super) fn new(
+        control: super::RenderControl,
+        bus: usize,
         pause_gate: PauseGate,
         audible: bool,
         send_bus: Option<VoiceSendBus>,
@@ -253,6 +237,8 @@ impl VoiceSlots {
             pause_gate,
             audible: Arc::new(AtomicBool::new(audible)),
             slots: Vec::new(),
+            control,
+            bus,
             sequence: 0,
             send_bus,
         }
@@ -271,26 +257,13 @@ impl VoiceSlots {
         (free, stealable)
     }
 
-    pub(super) fn has_realtime(&self) -> bool {
-        self.slots
-            .iter()
-            .any(|slot| slot.status.active() && slot.status.realtime.load(Ordering::Relaxed))
-    }
-
-    pub(super) fn reap(&self) {
-        for slot in &self.slots {
-            slot.sender.reap();
-        }
-    }
-
     pub(super) fn play<D: SoundData>(
         &mut self,
-        track: &mut TrackHandle,
         data: D,
         config: VoiceConfig,
     ) -> Result<RoutedVoice<D::Handle>, PlaySoundError<D::Error>> {
         let mut replace = self.slots.iter().position(|slot| !slot.status.active());
-        if replace.is_none() && self.slots.len() == track.sound_capacity() {
+        if replace.is_none() && self.slots.len() == BUS_VOICES {
             let Some(requested_priority) = config.priority else {
                 return Err(PlaySoundError::SoundLimitReached);
             };
@@ -309,6 +282,11 @@ impl VoiceSlots {
             }
         }
 
+        let mut control = self.control.lock().unwrap();
+        control.reclaim();
+        control
+            .check_preparation()
+            .map_err(|_| PlaySoundError::SoundLimitReached)?;
         let (sound, handle) = data.into_sound().map_err(PlaySoundError::IntoSoundError)?;
         let status = Arc::new(VoiceStatus {
             state: AtomicU8::new(ACTIVE),
@@ -344,31 +322,21 @@ impl VoiceSlots {
             paused: false,
             send_tap,
         };
-        let sound = Box::new(sound);
-        let started = self.sequence;
+        let previous = replace.map(|index| self.slots[index].id);
+        let id = control
+            .routed(self.bus, previous, Box::new(sound))
+            .map_err(|_| PlaySoundError::SoundLimitReached)?;
+        let slot = VoiceSlot {
+            id,
+            status: status.clone(),
+            started: self.sequence,
+        };
         self.sequence = self.sequence.wrapping_add(1);
         if let Some(index) = replace {
-            let slot = &mut self.slots[index];
-            slot.status.end(STOLEN);
-            slot.sender.publish(sound);
-            slot.status = status.clone();
-            slot.started = started;
+            self.slots[index].status.end(STOLEN);
+            self.slots[index] = slot;
         } else {
-            let (sender, receiver) = handoff();
-            track
-                .play(SlotSound {
-                    receiver,
-                    current: Some(sound),
-                })
-                .map_err(|error| match error {
-                    PlaySoundError::SoundLimitReached => PlaySoundError::SoundLimitReached,
-                    PlaySoundError::IntoSoundError(never) => match never {},
-                })?;
-            self.slots.push(VoiceSlot {
-                sender,
-                status: status.clone(),
-                started,
-            });
+            self.slots.push(slot);
         }
         Ok(RoutedVoice {
             handle,
@@ -378,42 +346,6 @@ impl VoiceSlots {
             send_bus: send_bus.cloned(),
             send_control,
         })
-    }
-}
-
-struct SlotSound {
-    receiver: AudioReceiver<RoutedSound>,
-    current: Option<Box<RoutedSound>>,
-}
-
-impl SoundData for SlotSound {
-    type Error = std::convert::Infallible;
-    type Handle = ();
-
-    fn into_sound(self) -> Result<(Box<dyn Sound>, ()), Self::Error> {
-        Ok((Box::new(self), ()))
-    }
-}
-
-impl Sound for SlotSound {
-    fn on_start_processing(&mut self) {
-        self.receiver
-            .update(&mut self.current, |_| true, |voice| voice.status.active());
-        if let Some(voice) = &mut self.current {
-            voice.on_start_processing();
-        }
-    }
-
-    fn process(&mut self, out: &mut [Frame], dt: f64, info: &Info) {
-        if let Some(voice) = &mut self.current {
-            voice.process(out, dt, info);
-        } else {
-            out.fill(Frame::ZERO);
-        }
-    }
-
-    fn finished(&self) -> bool {
-        false
     }
 }
 
@@ -427,20 +359,19 @@ struct RoutedSound {
     send_tap: Option<Box<VoiceSendTap>>,
 }
 
-impl RoutedSound {
+impl Sound for RoutedSound {
+    fn finished(&self) -> bool {
+        !self.status.active()
+    }
     fn on_start_processing(&mut self) {
-        self.paused = self.status.is_paused(&self.pause_gate)
-            || self
-                .pause_gate
-                .clock
-                .skips(self.status.realtime.load(Ordering::Relaxed));
+        self.paused = self.status.is_paused(&self.pause_gate);
         self.sound.on_start_processing();
         if let Some(effect) = &mut self.effect {
             effect.on_start_processing();
         }
         if self.send_tap.is_none() && self.status.active() {
             // The control thread publishes at most one tap for this voice. Move it here so the
-            // existing voice exchange returns it to the control thread with the sound.
+            // retirement queue returns it to the control thread with the sound.
             self.send_tap = self.status.pending_send_tap.take();
         }
         if let Some(tap) = &mut self.send_tap {
@@ -481,7 +412,7 @@ impl RoutedSound {
 impl Drop for RoutedSound {
     fn drop(&mut self) {
         // Reclaim a tap published just before the voice ended or was replaced, even if the
-        // control handle still holds the status. Routed sounds retire through the voice exchange.
+        // control handle still holds the status. Routed sounds retire through the retirement queue.
         drop(self.status.pending_send_tap.take());
     }
 }

@@ -24,7 +24,7 @@ const VOICE_SEND_FADE_SECONDS: f64 = 0.010;
 // Budget Kira's cache-padded triple buffer and the shared reservation for its lifetime.
 const VOICE_SEND_COMMAND_BYTES: usize = 1536;
 
-/// Kira renders child buses before their parents and renders send returns after all buses.
+/// The main track renders child buses before their parents and renders send returns after all buses.
 /// Bus faders record their gains and post-fader audio here so returns can apply the complete
 /// ancestry, including the current block's ducking and gain ramps.
 pub(in crate::mixer) struct SendRouting {
@@ -84,7 +84,10 @@ impl SendRouting {
         )
     }
 
-    pub(super) fn publish_bus(&self, index: usize) {
+    pub(super) fn publish_bus(&self, index: usize, parent: Option<usize>) {
+        self.buses[index]
+            .parent
+            .store(parent.unwrap_or(NO_PARENT), Ordering::Relaxed);
         self.bus_count.store(index + 1, Ordering::Release);
     }
 

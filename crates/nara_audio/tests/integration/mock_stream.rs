@@ -60,6 +60,13 @@ fn native_device_advances_streams_and_honors_bus_pause() {
     });
     playback.stop(Duration::ZERO);
     assert!(playback.take_error().is_none());
+    let epoch = mixer.causal_snapshot().audio_epoch.unwrap();
+    let replacement = mixer.rebuild_output().unwrap();
+    assert_eq!(replacement.output(), AudioOutput::Device);
+    assert!(replacement.causal_snapshot().audio_epoch.unwrap() > epoch);
+    wait_for_device("replacement renderer did not start", || {
+        replacement.master_meter().rendered_frame > 0
+    });
 }
 
 #[cfg(feature = "device")]

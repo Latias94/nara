@@ -109,60 +109,154 @@ impl DecodedWindow {
     }
 }
 
-pub(super) struct CooperativeWindow {
-    decoded: DecodedWindow,
-    #[cfg(target_arch = "wasm32")]
-    samples: Option<(u64, Frame, Frame)>,
-    #[cfg(not(target_arch = "wasm32"))]
-    samples: [Option<(u64, Frame)>; 4],
-}
+const CAPACITY: usize = 4096;
 
+/// Only the host pump can access the decoder. The renderer has the other ends
+/// of two SPSC channels, no decoder, registry lock or error string ownership.
+#[derive(Clone, Default)]
+pub(crate) struct PcmPump(Arc<std::sync::Mutex<Vec<Feeder>>>);
+impl PcmPump {
+    pub(crate) fn reap(&self) {
+        self.0
+            .lock()
+            .unwrap()
+            .retain(|feeder| !feeder.pcm.is_abandoned());
+    }
+    pub(crate) fn fill(&self) {
+        self.0.lock().unwrap().retain_mut(|feeder| {
+            if feeder.pcm.is_abandoned() {
+                return false;
+            }
+            feeder.fill();
+            true
+        });
+    }
+}
+struct Feeder {
+    decoded: DecodedWindow,
+    shared: Arc<Shared>,
+    requests: kira::command::CommandReader<ReadRange>,
+    pcm: rtrb::Producer<Option<Frame>>,
+    cursor: u64,
+    ended: bool,
+}
+impl Feeder {
+    fn fill(&mut self) {
+        if let Some(range) = self.requests.read() {
+            self.decoded.reset(range);
+            self.cursor = 0;
+            self.ended = false;
+            self.shared.discard_error();
+        }
+        if self.ended {
+            return;
+        }
+        for _ in 0..self.pcm.slots() {
+            let sample = match self.decoded.frame(self.cursor) {
+                Ok(Some(frame)) => Some(frame),
+                Ok(None) => {
+                    self.ended = true;
+                    break;
+                }
+                Err(error) => {
+                    self.shared.stage_error(error);
+                    self.ended = true;
+                    None
+                }
+            };
+            self.pcm
+                .push(sample)
+                .expect("a single producer owns the reserved PCM slots");
+            self.cursor += 1;
+            if self.ended {
+                break;
+            }
+        }
+    }
+}
+pub(super) struct CooperativeWindow {
+    requests: kira::command::CommandWriter<ReadRange>,
+    pcm: rtrb::Consumer<Option<Frame>>,
+    range: ReadRange,
+    samples: [Option<(u64, Frame)>; 4],
+    next: u64,
+}
+impl CooperativeWindow {
+    fn frame(&mut self, index: u64) -> Result<Option<Frame>, DecodeFailure> {
+        if self.range.exhausted(index) {
+            return Ok(None);
+        }
+        while self.next <= index {
+            let Ok(sample) = self.pcm.pop() else {
+                return Ok(None);
+            };
+            self.samples[(self.next % 4) as usize] =
+                Some((self.next, sample.ok_or(DecodeFailure::Staged)?));
+            self.next += 1;
+        }
+        Ok(self.samples[(index % 4) as usize]
+            .filter(|(cached, _)| *cached == index)
+            .map(|(_, sample)| sample))
+    }
+}
 impl SampleWindow for CooperativeWindow {
     fn new(
         decoder: StreamDecoder,
         range: ReadRange,
-        _: &Arc<Shared>,
+        shared: &Arc<Shared>,
+        pump: &PcmPump,
     ) -> Result<Self, AudioStreamError> {
-        Ok(Self {
+        let (tx, pcm) = rtrb::RingBuffer::new(CAPACITY);
+        let (requests, rx) = kira::command::command_writer_and_reader();
+        let mut feeder = Feeder {
             decoded: DecodedWindow::new(decoder, range)?,
-            samples: Default::default(),
-        })
-    }
-
-    fn reset(&mut self, range: ReadRange) {
-        self.decoded.reset(range);
-        self.samples = Default::default();
-    }
-
-    #[cfg(target_arch = "wasm32")]
-    fn sample(&mut self, offset: u64, fraction: f32) -> Result<Option<Frame>, DecodeFailure> {
-        let (current, next) = match self.samples {
-            Some((cached, current, next)) if cached == offset => (current, next),
-            _ => {
-                let Some(current) = self.decoded.frame(offset)? else {
-                    return Ok(None);
-                };
-                let next = self.decoded.frame(offset + 1)?.unwrap_or(current);
-                self.samples = Some((offset, current, next));
-                (current, next)
-            }
+            shared: shared.clone(),
+            requests: rx,
+            pcm: tx,
+            cursor: 0,
+            ended: false,
         };
-        Ok(Some(current * (1.0 - fraction) + next * fraction))
-    }
-
-    #[cfg(not(target_arch = "wasm32"))]
-    fn sample(&mut self, offset: u64, fraction: f32) -> Result<Option<Frame>, DecodeFailure> {
-        cubic_sample(self.decoded.range, offset, fraction, |index| {
-            let slot = &mut self.samples[(index % 4) as usize];
-            if let Some((cached, frame)) = *slot
-                && cached == index
-            {
-                return Ok(Some(frame));
-            }
-            let frame = self.decoded.frame(index)?;
-            *slot = frame.map(|frame| (index, frame));
-            Ok(frame)
+        feeder.fill();
+        pump.reap();
+        pump.0.lock().unwrap().push(feeder);
+        Ok(Self {
+            requests,
+            pcm,
+            range,
+            samples: Default::default(),
+            next: 0,
         })
+    }
+    fn reset(&mut self, range: ReadRange) {
+        // The single cooperative owner alternates preparation and rendering, so
+        // nothing can publish into this queue between the flush and the reset.
+        if let Ok(chunk) = self.pcm.read_chunk(self.pcm.slots()) {
+            chunk.commit_all();
+        }
+        self.range = range;
+        self.samples = Default::default();
+        self.next = 0;
+        self.requests.write(range);
+    }
+    fn sample(&mut self, offset: u64, fraction: f32) -> Result<Option<Frame>, DecodeFailure> {
+        #[cfg(not(target_arch = "wasm32"))]
+        {
+            cubic_sample(self.range, offset, fraction, |index| self.frame(index))
+        }
+        #[cfg(target_arch = "wasm32")]
+        {
+            let Some(a) = self.frame(offset)? else {
+                return Ok(None);
+            };
+            let b = if self.range.exhausted(offset + 1) {
+                a
+            } else if let Some(b) = self.frame(offset + 1)? {
+                b
+            } else {
+                return Ok(None);
+            };
+            Ok(Some(a * (1. - fraction) + b * fraction))
+        }
     }
 }
 
@@ -204,19 +298,23 @@ mod tests {
 
         let ms = Duration::from_millis;
         let mut mixer = AudioMixer::mock().unwrap();
+        let pump = mixer.pump.clone();
         let mut voice = mixer
             .sound_bus(&AudioBusId::BGM)
             .unwrap()
-            .play(StreamSoundData::new(
-                open(),
-                AudioStreamSettings {
-                    start_position: ms(2100),
-                    loop_region: Some(ms(2200)..ms(2300)),
-                    ..Default::default()
-                }
-                .resolve(stream.info)
-                .unwrap(),
-            ))
+            .play(
+                StreamSoundData::new(
+                    open(),
+                    AudioStreamSettings {
+                        start_position: ms(2100),
+                        loop_region: Some(ms(2200)..ms(2300)),
+                        ..Default::default()
+                    }
+                    .resolve(stream.info)
+                    .unwrap(),
+                )
+                .with_pump(pump.clone()),
+            )
             .unwrap();
         let position = |voice: &StreamSoundHandle| Duration::from_secs_f64(voice.position());
         mixer.advance_mock(ms(250));
@@ -241,15 +339,18 @@ mod tests {
         let mut tail = mixer
             .sound_bus(&AudioBusId::BGM)
             .unwrap()
-            .play(StreamSoundData::new(
-                open(),
-                AudioStreamSettings {
-                    start_position: ms(2950),
-                    ..Default::default()
-                }
-                .resolve(stream.info)
-                .unwrap(),
-            ))
+            .play(
+                StreamSoundData::new(
+                    open(),
+                    AudioStreamSettings {
+                        start_position: ms(2950),
+                        ..Default::default()
+                    }
+                    .resolve(stream.info)
+                    .unwrap(),
+                )
+                .with_pump(pump.clone()),
+            )
             .unwrap();
         mixer.advance_mock(ms(100));
         assert_eq!(tail.handle.state(), PlaybackState::Finished);
@@ -332,40 +433,39 @@ mod tests {
         let mut end = 17_000;
         window.sample(end).unwrap();
         end = window.current.start + window.current.frames.len();
-        let mut window = CooperativeWindow {
-            decoded: DecodedWindow {
-                packets: window,
-                range: ReadRange {
-                    start: end - 2,
-                    end: end + 2,
-                    loop_start: Some(end - 2),
-                },
-                seek_pending: false,
-            },
-            samples: Default::default(),
-        };
-        let seeks = window.decoded.packets.seeks;
-        for offset in 0..64 * 4 {
-            assert!(
-                window
-                    .sample(offset, 0.5)
-                    .unwrap()
-                    .unwrap()
-                    .left
-                    .is_finite()
-            );
+        let mut settings = AudioStreamSettings::default().resolve(stream.info).unwrap();
+        settings.start = end - 2;
+        settings.loop_region = Some(end - 2..end + 2);
+        let pump = PcmPump::default();
+        let decoder = StreamDecoder::open(stream.source.open().unwrap()).unwrap();
+        let (mut sound, handle) = StreamSoundData::new(decoder, settings)
+            .with_pump(pump.clone())
+            .into_stream()
+            .unwrap();
+        let seeks = || pump.0.lock().unwrap()[0].decoded.packets.seeks;
+        let initial = seeks();
+        let info = MockInfoBuilder::new().build();
+        let dt = 0.5 / f64::from(stream.info.sample_rate);
+        for _ in 0..64 * 4 {
+            for _ in 0..2 {
+                assert!(sound.process_one(dt, &info).left.is_finite());
+            }
+            pump.fill();
         }
-        assert_eq!(window.decoded.packets.seeks, seeks);
+        assert_eq!(seeks(), initial);
+        assert_eq!(handle.state(), PlaybackState::Playing);
     }
 
     #[test]
     fn repeated_stop_and_rapid_crossfade_never_raise_outgoing_gain() {
         let stream = AudioStream::from_bytes(fixture()).unwrap();
+        let pump = PcmPump::default();
         let make = |fade_in| {
             let decoder = StreamDecoder::open(stream.source.open().unwrap()).unwrap();
             let mut settings = AudioStreamSettings::default().resolve(stream.info).unwrap();
             settings.fade_in = Duration::from_secs(fade_in);
             StreamSoundData::new(decoder, settings)
+                .with_pump(pump.clone())
                 .into_stream()
                 .unwrap()
         };
@@ -384,6 +484,7 @@ mod tests {
         let info = MockInfoBuilder::new().build();
         stop(&mut a, &mut a_handle);
         for frame in 0..1_100 {
+            pump.fill();
             if frame == 50 {
                 stop(&mut b, &mut b_handle);
             }
@@ -424,10 +525,11 @@ mod tests {
         .unwrap();
         let decoder = StreamDecoder::open(stream.source.open().unwrap()).unwrap();
         let mut mixer = AudioMixer::mock().unwrap();
+        let pump = mixer.pump.clone();
         let mut voice = mixer
             .sound_bus(&AudioBusId::BGM)
             .unwrap()
-            .play(StreamSoundData::new(decoder, settings))
+            .play(StreamSoundData::new(decoder, settings).with_pump(pump))
             .unwrap()
             .handle;
 

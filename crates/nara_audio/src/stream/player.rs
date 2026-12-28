@@ -590,7 +590,7 @@ impl PlayerVoice {
             paused: controls.paused,
         })?;
         settings.loop_region = controls.looping.then_some(0..decoder.info().frames);
-        let output = mixer.output();
+        let output = (mixer.output(), mixer.pump.clone());
         let route = mixer.sound_bus(&player.bus)?;
         let playback = start_stream(decoder, &player.bus, settings, output, |data| {
             route.play_ecs_stream(data, controls.clock_mode, controls.priority)

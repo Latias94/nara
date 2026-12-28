@@ -30,6 +30,7 @@ impl AudioMixer {
     /// While waiting for preparation, buses pass dry audio and reverb returns stay silent.
     pub fn sync_dsp(&mut self) -> Result<(), AudioError> {
         self.reap_dsp();
+        let revision = self.render_control().stamp(0).format_revision;
         let format = self.master.effects.budget().format();
         self.master.effects.discard_stale_pending(format);
         self.sends.discard_stale_pending(format);
@@ -56,17 +57,18 @@ impl AudioMixer {
             bus.mix.effects.reprepare(format, || None);
         }
         self.sends.reprepare(format);
+        self.render_control().prepared(revision);
         self.dsp_error = None;
         Ok(())
     }
 
     pub(super) fn reap_dsp(&self) {
+        self.reap_voices();
         self.master.effects.reap();
         self.master.fader.reap();
         for bus in self.buses.values() {
             bus.mix.effects.reap();
             bus.mix.fader.reap();
-            bus.voices.reap();
         }
         self.sends.reap();
     }
@@ -90,6 +92,10 @@ impl AudioMixer {
             settings.validate()?;
         }
         self.master_limiter.set_settings(settings);
+        self.profile = settings.map_or(
+            crate::MasteringProfile::Measurement,
+            crate::MasteringProfile::Custom,
+        );
         Ok(())
     }
 

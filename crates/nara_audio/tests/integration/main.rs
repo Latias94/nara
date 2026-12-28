@@ -8,6 +8,7 @@ mod mix_assets;
 mod mock_audio;
 #[cfg(not(target_family = "wasm"))]
 mod mock_stream;
+mod realtime_commands;
 mod reverb_zones_doppler;
 mod soak;
 mod synth;

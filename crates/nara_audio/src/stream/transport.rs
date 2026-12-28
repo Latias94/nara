@@ -103,7 +103,6 @@ impl Shared {
         drop(self.error.replace(Box::new(error)));
     }
 
-    #[cfg(not(target_arch = "wasm32"))]
     pub(super) fn discard_error(&self) {
         drop(self.error.take());
     }
@@ -135,15 +134,7 @@ impl ReadRange {
 
 #[derive(Debug)]
 pub(super) enum DecodeFailure {
-    #[cfg(not(target_arch = "wasm32"))]
     Staged,
-    Inline(AudioStreamError),
-}
-
-impl From<AudioStreamError> for DecodeFailure {
-    fn from(error: AudioStreamError) -> Self {
-        Self::Inline(error)
-    }
 }
 
 #[cfg(not(target_arch = "wasm32"))]
@@ -179,6 +170,7 @@ pub(super) trait SampleWindow: Send + 'static {
         decoder: StreamDecoder,
         range: ReadRange,
         shared: &Arc<Shared>,
+        pump: &super::PcmPump,
     ) -> Result<Self, AudioStreamError>
     where
         Self: Sized;
@@ -195,14 +187,20 @@ pub(super) struct StreamSoundData<W> {
     decoder: StreamDecoder,
     settings: StreamSettings,
     window: PhantomData<W>,
+    pump: super::PcmPump,
 }
 
 impl<W> StreamSoundData<W> {
+    pub(super) fn with_pump(mut self, pump: super::PcmPump) -> Self {
+        self.pump = pump;
+        self
+    }
     pub(super) fn new(decoder: StreamDecoder, settings: StreamSettings) -> Self {
         Self {
             decoder,
             settings,
             window: PhantomData,
+            pump: Default::default(),
         }
     }
 }
@@ -229,7 +227,7 @@ impl<W: SampleWindow> StreamSoundData<W> {
             state: AtomicU8::new(phase.state() as u8),
             error: OwnedSlot::new(),
         });
-        let window = W::new(self.decoder, range, &shared)?;
+        let window = W::new(self.decoder, range, &shared, &self.pump)?;
         let (commands, readers) = command_writers_and_readers();
         let volume = decibels(settings.volume);
         let pitch = PlaybackRate(f64::from(settings.pitch));
@@ -414,14 +412,7 @@ impl<W: SampleWindow> Sound for StreamSound<W> {
                     self.fraction -= whole_frames as f64;
                 }
                 Ok(None) => (),
-                Err(error) => {
-                    match error {
-                        // The native decoder has already staged the detail. The callback
-                        // acknowledges it by publishing the terminal playback state.
-                        #[cfg(not(target_arch = "wasm32"))]
-                        DecodeFailure::Staged => (),
-                        DecodeFailure::Inline(error) => self.shared.stage_error(error),
-                    }
+                Err(DecodeFailure::Staged) => {
                     self.set_phase(Phase::Ended(PlaybackState::Failed));
                     break;
                 }

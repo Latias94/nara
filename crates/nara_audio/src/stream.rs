@@ -31,6 +31,7 @@ use self::decode::{StreamDecoder, StreamInfo};
 use self::transport::StreamSoundHandle;
 
 mod cooperative;
+pub(crate) use cooperative::PcmPump;
 mod decode;
 #[cfg(not(target_arch = "wasm32"))]
 mod native;
@@ -52,7 +53,7 @@ pub enum AudioStreamFormat {
 /// Opus uses channel mapping family 0.
 /// Each playback holds a bounded PCM window. Native device playback prefetches on a decoder
 /// thread. Native playback has a process-wide decoder budget that includes retiring workers.
-/// Browsers and mock output decode on demand while rendering and retain two adjacent PCM packets
+/// Browsers and mock output prepare PCM before mixing and retain two adjacent PCM packets
 /// for interpolation and short loops.
 #[derive(Clone)]
 pub struct AudioStream {
@@ -636,7 +637,7 @@ impl AudioMixer {
         options: AudioStreamOptions,
     ) -> Result<StreamPlayback, AudioError> {
         let settings = settings.resolve(stream.info)?.with_options(options)?;
-        let output = self.output();
+        let output = (self.output(), self.pump.clone());
         let route = self.sound_bus(bus)?;
         start_stream(open_decoder(stream)?, bus, settings, output, |data| {
             route.play(data)
@@ -654,7 +655,7 @@ impl AudioMixer {
         let mut settings = settings.resolve(stream.info)?;
         settings.fade_in = duration;
         let id = &AudioBusId::BGM;
-        let output = self.output();
+        let output = (self.output(), self.pump.clone());
         let route = self.sound_bus(id)?;
         let incoming = start_stream(open_decoder(stream)?, id, settings, output, |data| {
             route.play(data)
@@ -686,14 +687,18 @@ enum StreamSoundData {
 }
 
 impl StreamSoundData {
-    fn new(decoder: StreamDecoder, settings: StreamSettings, output: AudioOutput) -> Self {
+    fn new(
+        decoder: StreamDecoder,
+        settings: StreamSettings,
+        (output, pump): (AudioOutput, PcmPump),
+    ) -> Self {
         #[cfg(not(target_arch = "wasm32"))]
         if output == AudioOutput::Device {
             return Self::Native(transport::StreamSoundData::new(decoder, settings));
         }
         #[cfg(target_arch = "wasm32")]
         let _ = output;
-        Self::Cooperative(transport::StreamSoundData::new(decoder, settings))
+        Self::Cooperative(transport::StreamSoundData::new(decoder, settings).with_pump(pump))
     }
 }
 
@@ -729,7 +734,7 @@ fn start_stream(
     decoder: StreamDecoder,
     id: &AudioBusId,
     settings: StreamSettings,
-    output: AudioOutput,
+    output: (AudioOutput, PcmPump),
     play: impl FnOnce(
         StreamSoundData,
     ) -> Result<RoutedVoice<StreamSoundHandle>, PlaySoundError<AudioStreamError>>,
@@ -821,5 +826,64 @@ pub(crate) mod test_ogg {
         let corrupt_checksum = pages[..6].iter().map(|page| page.len()).sum::<usize>() + 22;
         long[corrupt_checksum] ^= 1;
         long
+    }
+}
+
+#[cfg(all(test, not(target_arch = "wasm32")))]
+#[test]
+fn renderer_audits_native_cooperative_starvation_and_recovery() {
+    use crate::{
+        backend::OutputBackend,
+        realtime::AudioRenderEffect,
+        test_allocations::{CallbackCounts, measure_callback},
+    };
+    use kira::track::MainTrackBuilder;
+    for output in [AudioOutput::Mock, AudioOutput::Device] {
+        let mut main = MainTrackBuilder::new();
+        let mut control = AudioRenderEffect::install(&mut main);
+        let mut backend = OutputBackend::mock(main, 0);
+        let stream = AudioStream::from_bytes(test_ogg::fixture()).unwrap();
+        let pump = PcmPump::default();
+        let settings = AudioStreamSettings {
+            start_position: Duration::from_millis(2100),
+            ..Default::default()
+        }
+        .resolve(stream.info)
+        .unwrap();
+        let (sound, handle) = StreamSoundData::new(
+            open_decoder(&stream).unwrap(),
+            settings,
+            (output, pump.clone()),
+        )
+        .into_sound()
+        .unwrap();
+        control.test_sound(sound).unwrap();
+        let renderer = backend.mock_renderer();
+        let mut out = [0.; 256];
+        let mut cycle = || {
+            let counts = measure_callback(|| {
+                renderer.on_start_processing();
+                renderer.process(&mut out, 2);
+                renderer.on_start_processing();
+            });
+            assert_eq!(counts, CallbackCounts::default());
+            out.iter().any(|sample| sample.abs() > 1e-5)
+        };
+        let deadline = std::time::Instant::now() + Duration::from_secs(5);
+        while !cycle() {
+            assert!(std::time::Instant::now() < deadline);
+            std::thread::yield_now();
+        }
+        if output == AudioOutput::Mock {
+            for _ in 0..256 {
+                cycle();
+            }
+            let stalled = handle.position();
+            assert!(!cycle());
+            assert_eq!(handle.position(), stalled);
+            pump.fill();
+            assert!(cycle());
+            assert!(handle.position() > stalled);
+        }
     }
 }

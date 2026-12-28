@@ -226,9 +226,37 @@ impl AudioCausalSnapshot {
 }
 
 impl AudioMixer {
-    /// Live publication begins when the renderer owns the mix graph.
+    /// Output, command and mastering measurements from the main-track renderer.
     pub fn causal_snapshot(&self) -> AudioCausalSnapshot {
-        AudioCausalSnapshot::unavailable()
+        let device = self.backend_diagnostics();
+        let render = self.render_control();
+        let master = render.meter();
+        let mut realtime = render.snapshot();
+        if device.context_state.is_some() {
+            realtime.underruns = Some(device.underrun_count);
+            realtime.underrun_frames = Some(device.underrun_frames);
+            realtime.buffered_frames = Some(device.buffered_frames as u32);
+            realtime.target_buffer_frames = Some(device.target_buffer_frames as u32);
+        }
+        AudioCausalSnapshot {
+            available: true,
+            audio_epoch: std::num::NonZeroU64::new(render.stamp(0).epoch).map(AudioEpoch::new),
+            transport: AudioTransportSnapshot {
+                sample_rate: render.sample_rate(),
+                rendered_frame: master.rendered_frame,
+                estimated_latency_ms: device.estimated_output_latency_ms.map(|v| v as f32),
+                estimated_audible_frame: None,
+            },
+            profile: self.mastering_profile(),
+            master,
+            realtime,
+            voices: AudioVoiceSummary {
+                physical: render.physical_voices(),
+                retiring: realtime.retirement_backlog as u32,
+                ..Default::default()
+            },
+            ..Default::default()
+        }
     }
 
     /// Lookup uses the monotonic decision event ID, never a recycled slot number.
