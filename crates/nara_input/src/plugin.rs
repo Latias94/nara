@@ -60,6 +60,8 @@ impl Plugin for InputPlugin {
         app.init_resource::<ActionBuffer>()?;
         app.init_resource::<InputFrame>()?;
         app.init_resource::<crate::InputCausalState>()?;
+        app.init_resource::<crate::InputTrace>()?;
+        app.init_resource::<crate::trace::InputParents>()?;
         app.init_resource::<crate::InputCorrelationLedger>()?;
         app.init_resource::<InputCapture>()?;
         app.init_resource::<ActiveInputDevice>()?;
@@ -78,78 +80,77 @@ impl Plugin for InputPlugin {
         app.add_message::<TouchInput>()?;
         app.add_message::<GamepadInput>()?;
         app.add_message::<GamepadRumble>()?;
-        app.configure_sets(
-            CoreStage::First,
-            (
-                InputSet::ProjectInput.after(FrameIngress),
-                InputSet::CaptureInput,
-                InputSet::RouteUi,
-                InputSet::QueryWorldPointer,
-                InputSet::RouteWorldUi,
-                InputSet::PickWorld,
-            )
-                .chain(),
-        )?
-        .configure_sets(
-            FrameIntent,
-            (
-                InputSet::ProjectInput,
-                InputSet::CaptureInput,
-                InputSet::RouteUi,
-                InputSet::QueryWorldPointer,
-                InputSet::RouteWorldUi,
-                InputSet::PickWorld,
-                InputSet::CalibrateInput,
-                InputSet::ResolveActions,
-            )
-                .chain()
-                .in_set(FrameIntentSet::Prepare),
-        )?
-        .add_systems(
-            CoreStage::First,
+        // Route one ordered batch. Normal frames enter through First, exact steps
+        // through Prepare. A paused host can defer the final commit until cleanup.
+        let arbitration = (
+            InputSet::ProjectInput,
+            InputSet::CaptureInput,
+            InputSet::RouteUi,
+            InputSet::QueryWorldPointer,
+            InputSet::RouteWorldUi,
+            InputSet::PickWorld,
+        );
+        let ingress = || {
             (
                 project_input.in_set(InputSet::ProjectInput),
                 capture_input.in_set(InputSet::CaptureInput),
-            ),
-        )?
-        .configure_sets(
-            CoreStage::PreUpdate,
-            (InputSet::CalibrateInput, InputSet::ResolveActions).chain(),
-        )?
-        .add_systems(
-            CoreStage::PreUpdate,
-            (
-                calibrate_input.in_set(InputSet::CalibrateInput),
-                resolve_actions.in_set(InputSet::ResolveActions),
-            ),
-        )?
-        .add_systems(
-            FrameIntent,
-            (
-                project_input
-                    .in_set(InputSet::ProjectInput)
-                    .run_if(needs_input_projection),
-                capture_input.in_set(InputSet::CaptureInput),
-                calibrate_input.in_set(InputSet::CalibrateInput),
-                resolve_actions.in_set(InputSet::ResolveActions),
-            ),
-        )?
-        .add_systems(FixedPreStep, publish_fixed_actions)?
-        .configure_sets(
-            FrameCleanup,
-            (InputSet::CalibrateInput, InputSet::ResolveActions)
-                .chain()
-                .in_set(FrameCleanupSet::Prepare),
-        )?
-        .add_systems(
-            FrameCleanup,
-            (
-                calibrate_input.in_set(InputSet::CalibrateInput),
-                resolve_actions.in_set(InputSet::ResolveActions),
-                clear_frame.after(InputSet::ResolveActions),
             )
-                .in_set(FrameCleanupSet::Prepare),
-        )?;
+        };
+        app.configure_sets(CoreStage::First, arbitration.chain().after(FrameIngress))?
+            .configure_sets(
+                FrameIntent,
+                arbitration
+                    .chain()
+                    .in_set(FrameIntentSet::Prepare)
+                    .run_if(needs_input_projection),
+            )?
+            .configure_sets(
+                FrameIntent,
+                (
+                    InputSet::CalibrateInput.after(InputSet::PickWorld),
+                    InputSet::ResolveActions,
+                )
+                    .chain()
+                    .in_set(FrameIntentSet::Prepare),
+            )?
+            .add_systems(CoreStage::First, ingress())?
+            .add_systems(FrameIntent, ingress())?
+            .configure_sets(
+                CoreStage::PreUpdate,
+                (InputSet::CalibrateInput, InputSet::ResolveActions).chain(),
+            )?
+            .add_systems(
+                CoreStage::PreUpdate,
+                (
+                    calibrate_input.in_set(InputSet::CalibrateInput),
+                    resolve_actions.in_set(InputSet::ResolveActions),
+                ),
+            )?
+            .add_systems(
+                FrameIntent,
+                (
+                    calibrate_input.in_set(InputSet::CalibrateInput),
+                    resolve_actions.in_set(InputSet::ResolveActions),
+                ),
+            )?
+            .add_systems(FixedPreStep, publish_fixed_actions)?
+            .configure_sets(
+                FrameCleanup,
+                (InputSet::CalibrateInput, InputSet::ResolveActions)
+                    .chain()
+                    .in_set(FrameCleanupSet::Prepare),
+            )?
+            .add_systems(
+                FrameCleanup,
+                (
+                    calibrate_input.in_set(InputSet::CalibrateInput),
+                    resolve_actions.in_set(InputSet::ResolveActions),
+                    (crate::trace::summarize, clear_frame)
+                        .chain()
+                        .after(InputSet::ResolveActions),
+                )
+                    .in_set(FrameCleanupSet::Prepare),
+            )?;
         Ok(())
     }
 }

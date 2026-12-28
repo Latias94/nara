@@ -7,7 +7,7 @@ use fret_core::{
 use nara_core::Vec2;
 use nara_input::{
     ButtonTransitionPhase::{self, Pressed, Released},
-    GamepadButton, GamepadRumble, InputSeatId, KeyCode, MouseButton, MouseWheelUnit,
+    GamepadRumble, KeyCode, MouseButton, MouseWheelUnit, NavigationAction,
 };
 use nara_window::{CursorIcon, WindowCursorHint};
 
@@ -228,43 +228,42 @@ pub(super) fn fret_key(key: KeyCode) -> Option<FretKey> {
     })
 }
 
-pub(super) fn gamepad_event(button: GamepadButton, seat: SeatId) -> Option<InputEvent> {
-    let device = ActiveInputDevice::Gamepad;
-    Some(match button {
-        GamepadButton::South => InputEvent::Confirm { device, seat },
-        GamepadButton::East => InputEvent::Cancel { device, seat },
-        GamepadButton::LeftShoulder | GamepadButton::RightShoulder => InputEvent::KeyDown {
+pub(super) fn navigation_event(
+    action: NavigationAction,
+    seat: SeatId,
+    device: ActiveInputDevice,
+) -> InputEvent {
+    use NavigationAction::*;
+    match action {
+        Confirm => InputEvent::Confirm { device, seat },
+        Cancel => InputEvent::Cancel { device, seat },
+        TabNext | TabPrevious => InputEvent::KeyDown {
             stroke: KeyStroke::logical(
                 FretKey::Tab,
                 Modifiers {
-                    shift: button == GamepadButton::LeftShoulder,
-                    ..Modifiers::default()
+                    shift: action == TabPrevious,
+                    ..Default::default()
                 },
             ),
             repeat: false,
         },
-        _ => navigate(dpad_direction(button)?, InputSeatId::new(seat.0)),
-    })
-}
-
-pub(super) fn dpad_direction(button: GamepadButton) -> Option<NavDirection> {
-    Some(match button {
-        GamepadButton::DPadUp => NavDirection::Up,
-        GamepadButton::DPadDown => NavDirection::Down,
-        GamepadButton::DPadLeft => NavDirection::Left,
-        GamepadButton::DPadRight => NavDirection::Right,
-        _ => return None,
-    })
-}
-
-pub(super) fn navigate(direction: NavDirection, seat: InputSeatId) -> InputEvent {
-    InputEvent::Navigate {
-        direction,
-        device: ActiveInputDevice::Gamepad,
-        seat: SeatId(seat.get()),
+        _ => InputEvent::Navigate {
+            device,
+            seat,
+            direction: match action {
+                Up => NavDirection::Up,
+                Down => NavDirection::Down,
+                Left => NavDirection::Left,
+                Right => NavDirection::Right,
+                UpLeft => NavDirection::UpLeft,
+                UpRight => NavDirection::UpRight,
+                DownLeft => NavDirection::DownLeft,
+                DownRight => NavDirection::DownRight,
+                _ => unreachable!(),
+            },
+        },
     }
 }
-
 pub(crate) fn cursor_hint(icon: FretCursor) -> WindowCursorHint {
     use WindowCursorHint::{Fallback, Hide, Inherit, Override};
     match icon {

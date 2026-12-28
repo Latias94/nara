@@ -230,3 +230,65 @@ fn definition_decode_rejects_out_of_budget_vectors_and_invalid_default_inputs() 
             .contains("transform")
     );
 }
+
+#[test]
+fn recovery_groups_swaps_rejects_corruption_and_keeps_independent_calibration() {
+    use nara_input::{
+        CalibrationScope, DeviceCalibrationProfile, InputSettingsModel, InputSettingsOverrides,
+        OverrideRejection,
+    };
+    let d = defaults(&[
+        ("a", KeyCode::KeyA),
+        ("b", KeyCode::KeyB),
+        ("c", KeyCode::KeyC),
+        ("d", KeyCode::KeyD),
+    ]);
+    let mut bindings = RebindOverrides::default();
+    for (id, input) in [
+        ("a", InputBinding::Key(KeyCode::KeyB)),
+        ("b", InputBinding::Key(KeyCode::KeyA)),
+        ("c", InputBinding::GamepadAxis(0)),
+        ("d", InputBinding::GamepadButton(999)),
+        ("unknown", InputBinding::Key(KeyCode::Space)),
+    ] {
+        bindings
+            .insert(BindingId::new(id).unwrap(), BindingOverride::Input(input))
+            .unwrap();
+    }
+    assert!(d.compile_overrides(&bindings, d.limits()).is_err());
+    let mut profile = DeviceCalibrationProfile::default();
+    profile.left_stick.curve = f32::NAN;
+    profile.pointer.sensitivity = nara_core::Vec2::splat(2.);
+    let recovery = InputSettingsModel::recover_overrides(
+        &d,
+        InputSettingsOverrides {
+            seat: Default::default(),
+            bindings,
+            calibration: Some(profile),
+            calibration_scope: CalibrationScope::Both,
+        },
+    )
+    .unwrap();
+    assert_eq!(
+        recovery.accepted,
+        ["a", "b"].map(|id| BindingId::new(id).unwrap())
+    );
+    assert!(recovery.calibration_rejected);
+    assert_eq!(recovery.model.calibration().pointer.sensitivity.x, 2.);
+    assert_eq!(recovery.rejected.len(), 3);
+    for reason in [
+        OverrideRejection::UnknownBinding,
+        OverrideRejection::InvalidControl,
+        OverrideRejection::IncompatibleTransform,
+    ] {
+        assert!(recovery.rejected.iter().any(|r| r.reason == reason));
+    }
+    assert_eq!(
+        recovery.model.definition().bindings()[0].input,
+        InputBinding::Key(KeyCode::KeyB)
+    );
+    assert_eq!(
+        recovery.model.definition().bindings()[1].input,
+        InputBinding::Key(KeyCode::KeyA)
+    );
+}

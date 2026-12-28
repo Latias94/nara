@@ -68,6 +68,8 @@ pub(super) struct RoutingSettings<'w> {
     state: ResMut<'w, UiPointerState>,
     time: Res<'w, RealTime>,
     repeat: Res<'w, UiNavigationRepeatSettings>,
+    maps: Res<'w, nara_input::ActionMaps>,
+    capture: Res<'w, nara_input::InputCapture>,
 }
 
 #[derive(SystemParam)]
@@ -195,9 +197,10 @@ pub(super) fn route_world_ui(
         navigation.clear();
         blur_presented(&mut surfaces, &mut output, None);
     }
-    for route in navigation.values_mut() {
-        route.begin_batch();
-    }
+    navigation.retain(|&(_, seat), route| {
+        route.begin_batch(settings.maps.evaluator().revision(seat));
+        !settings.capture.is_active(seat)
+    });
     stale.retain(|window, stamp| projection.pointer.presentation_stamp(*window) == Some(*stamp));
     active.retain(|&(window, _, pointer), route| {
         let valid = !seat_changed
@@ -256,7 +259,7 @@ pub(super) fn route_world_ui(
                 .is_ok()
         };
         if screen_continues {
-            input.consume(index);
+            input.consume_by(index, nara_input::InputConsumptionOwner::Ui);
         }
         let edge = &input.edges()[index];
         let window = WindowId::new(edge.window.get());
@@ -344,26 +347,48 @@ pub(super) fn route_world_ui(
                 let route = navigation
                     .entry((window, seat))
                     .or_insert_with(|| NavigationRoute::new(window, seat));
+                route.sync_revision(settings.maps.evaluator().revision(seat));
                 let keyboard =
                     KeyboardBatch::new(window, seat, world_stamp, seats, &projection.screen.order);
                 let gamepad = matches!(edge.kind, InputEdgeKind::Gamepad { .. });
                 keyboard.find_targets(&surfaces, gamepad, keyboard_targets);
+                let editing = !gamepad
+                    && matches!(edge.kind, InputEdgeKind::Key { .. })
+                    && keyboard_targets.iter().any(|id| {
+                        surfaces
+                            .get_mut(id)
+                            .is_some_and(|s| s.document.ime_query().is_some())
+                    });
+                let mut world_owner = false;
                 if route.route_edge(
                     edge,
                     claimed,
+                    input.navigation_sample(index),
+                    editing,
                     settings.time.elapsed,
                     *settings.repeat,
                     |event, gamepad| {
-                        keyboard.dispatch(
+                        let result = keyboard.dispatch(
                             &mut surfaces,
                             &mut output,
                             keyboard_targets,
                             event,
                             gamepad,
-                        )
+                        );
+                        world_owner = result
+                            .1
+                            .is_some_and(|id| !projection.screen.order.contains(&id));
+                        result
                     },
                 ) {
-                    input.consume(index);
+                    input.consume_by(
+                        index,
+                        if world_owner {
+                            nara_input::InputConsumptionOwner::WorldUi
+                        } else {
+                            nara_input::InputConsumptionOwner::Ui
+                        },
+                    );
                 }
             }
             continue;
@@ -451,7 +476,7 @@ pub(super) fn route_world_ui(
             active.insert(key, next);
         }
         if consumed {
-            input.consume(index);
+            input.consume_by(index, nara_input::InputConsumptionOwner::WorldUi);
         }
         if pointer == Pointer::Mouse && (old.is_some() || next.is_some()) {
             dirty_cursors.insert(window);

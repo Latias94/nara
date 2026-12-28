@@ -18,6 +18,9 @@ use super::{DeviceCalibrationProfile, DeviceCalibrations, scale_delta};
 pub struct CalibratedInput {
     gamepads: BTreeMap<PadAddress, PadAxes>,
     pub(crate) edges: Vec<CalibratedEdge>,
+    pub(crate) sources: Vec<Option<usize>>,
+    navigation: BTreeMap<PadAddress, PadAxes>,
+    last_commit: u64,
 }
 
 type PadAddress = (InputWindowId, InputSeatId, u64);
@@ -48,7 +51,7 @@ pub(crate) struct CompanionAxis {
     pub(crate) secondary: bool,
 }
 
-#[derive(Default)]
+#[derive(Default, Clone, Copy)]
 struct PadAxes {
     raw: [Option<AxisValue>; 6],
     hardware_deadzones: [f32; 6],
@@ -61,6 +64,55 @@ struct AxisUpdate {
     companion: Option<(GamepadAxis, AxisValue)>,
 }
 
+struct SamplePreview {
+    value: CalibratedSample,
+    tentative: CalibrationUpdate,
+}
+struct CalibrationUpdate {
+    address: PadAddress,
+    pad: PadAxes,
+    previous: AxisUpdate,
+    next: AxisUpdate,
+}
+impl CalibrationUpdate {
+    fn commit(self, pads: &mut BTreeMap<PadAddress, PadAxes>) {
+        pads.insert(self.address, self.pad);
+    }
+}
+impl SamplePreview {
+    fn axis(
+        current: Option<&PadAxes>,
+        address: PadAddress,
+        axis: GamepadAxis,
+        value: AxisValue,
+        profiles: &DeviceCalibrations,
+        hardware: f32,
+    ) -> Self {
+        let mut pad = current.copied().unwrap_or_default();
+        pad.profile = profiles
+            .resolve_for_seat(address.1, InputDeviceKind::Gamepad(address.2))
+            .copied();
+        let previous = pad.sample(axis);
+        let index = usize::from(axis.code());
+        pad.raw[index] = Some(value);
+        pad.hardware_deadzones[index] = hardware;
+        let next = pad.sample(axis);
+        let companion = next.companion.map(|(axis, value)| CompanionAxis {
+            input: InputBinding::GamepadAxis(axis.code()),
+            value,
+            secondary: false,
+        });
+        Self {
+            value: CalibratedSample::Axis(next.value, companion),
+            tentative: CalibrationUpdate {
+                address,
+                pad,
+                previous,
+                next,
+            },
+        }
+    }
+}
 impl PadAxes {
     fn uncalibrated(&self, axis: GamepadAxis) -> AxisValue {
         let index = usize::from(axis.code());
@@ -157,12 +209,15 @@ impl CalibratedInput {
     }
 
     pub(crate) fn clear_gamepads_at(&mut self, window: InputWindowId, seat: InputSeatId) {
+        self.navigation
+            .retain(|&(w, s, _), _| (w, s) != (window, seat));
         self.gamepads
             .retain(|&(owner, player, _), _| (owner, player) != (window, seat));
     }
 
     pub(crate) fn clear_frame(&mut self) {
         self.edges.clear();
+        self.sources.clear();
     }
 
     fn observe_axis(
@@ -179,53 +234,76 @@ impl CalibratedInput {
                 .push(axis_edge(address, axis, value, None, consumed));
             return;
         }
-        let (_, seat, gamepad) = address;
-        let pad = self.gamepads.entry(address).or_insert_with(|| PadAxes {
-            profile: profiles
-                .resolve_for_seat(seat, InputDeviceKind::Gamepad(gamepad))
-                .copied(),
-            ..PadAxes::default()
-        });
-        let index = usize::from(axis.code());
-        let previous = pad.sample(axis);
-        let saved = pad.raw[index];
-        pad.raw[index] = Some(value);
-        pad.hardware_deadzones[index] = hardware_deadzone;
-
-        if pad.profile.is_none() {
-            let filtered = pad.uncalibrated(axis);
-            if consumed {
-                pad.raw[index] = if filtered == AxisValue::ZERO {
-                    None
-                } else {
-                    saved
-                };
-            }
-            self.edges
-                .push(axis_edge(address, axis, filtered, None, consumed));
-            return;
-        }
-
+        let preview = SamplePreview::axis(
+            self.gamepads.get(&address),
+            address,
+            axis,
+            value,
+            profiles,
+            hardware_deadzone,
+        );
+        let mut update = preview.tentative;
         if consumed {
-            // Evaluate the consumed sample solely to detect a release of an active hold without
-            // committing any consumed non-neutral raw value into `pad.raw` (which would leak
-            // into paired stick calibration when the orthogonal axis arrives unconsumed).
-            pad.raw[index] = (value != AxisValue::ZERO).then_some(value);
-            let update = pad.sample(axis);
-            if update.value != AxisValue::ZERO {
-                pad.raw[index] = saved;
+            if update.next.value != AxisValue::ZERO && value != AxisValue::ZERO {
                 self.edges
-                    .push(axis_edge(address, axis, update.value, None, true));
-            } else {
-                pad.raw[index] = None;
-                let released = pad.sample(axis);
-                push_update(&mut self.edges, address, axis, previous, released, true);
+                    .push(axis_edge(address, axis, update.next.value, None, true));
+                return;
             }
-            return;
+            update.pad.raw[usize::from(axis.code())] = None;
+            update.next = update.pad.sample(axis);
         }
-
-        let update = pad.sample(axis);
-        push_update(&mut self.edges, address, axis, previous, update, false);
+        if update.pad.profile.is_some() {
+            push_update(
+                &mut self.edges,
+                address,
+                axis,
+                update.previous,
+                update.next,
+                consumed,
+            );
+        } else {
+            self.edges
+                .push(axis_edge(address, axis, update.next.value, None, consumed));
+        }
+        update.commit(&mut self.gamepads);
+    }
+    pub(crate) fn preview_navigation(
+        &mut self,
+        edge: &crate::InputEdge,
+        profiles: &DeviceCalibrations,
+        hardware: f32,
+        claimed: bool,
+    ) -> Option<CalibratedSample> {
+        if let Some(loss) = ControlLoss::from_edge(edge) {
+            self.navigation
+                .retain(|&(w, s, p), _| !loss.affects_device(w, s, Device::Gamepad(p)));
+        }
+        if let InputEdgeKind::Gamepad {
+            gamepad,
+            kind: GamepadInputKind::Axis { axis, value },
+        } = edge.kind
+        {
+            if matches!(axis, GamepadAxis::DPadX | GamepadAxis::DPadY) {
+                return Some(CalibratedSample::Axis(value, None));
+            }
+            let address = (edge.window, edge.seat, gamepad);
+            let preview = SamplePreview::axis(
+                self.navigation.get(&address),
+                address,
+                axis,
+                value,
+                profiles,
+                hardware,
+            );
+            if !claimed || preview.tentative.next.value == AxisValue::ZERO {
+                preview.tentative.commit(&mut self.navigation);
+            }
+            return Some(preview.value);
+        }
+        if let Some((_, Sample::Button(phase))) = Control::sample(edge) {
+            return Some(CalibratedSample::Button(phase));
+        }
+        None
     }
 
     fn refresh_profiles(&mut self, profiles: &DeviceCalibrations) {
@@ -303,8 +381,11 @@ fn push_update(
     }
 }
 
+#[allow(clippy::too_many_arguments)]
 pub(crate) fn calibrate_input(
-    frame: Res<InputFrame>,
+    mut frame: ResMut<InputFrame>,
+    maps: Res<crate::ActionMaps>,
+    actions: Res<crate::ActionState>,
     profiles: Res<DeviceCalibrations>,
     pointers: Res<PointerState>,
     clock: Res<RealTime>,
@@ -314,9 +395,36 @@ pub(crate) fn calibrate_input(
     if frame.resolved {
         return;
     }
+    let context = crate::ActionContext::navigation();
+    for index in 0..frame.edges().len() {
+        let edge = &frame.edges()[index];
+        let seat = edge.seat;
+        if frame.navigation_sample(index).is_some() && maps.consumes(seat, &context) {
+            frame.consume_by(index, crate::InputConsumptionOwner::Ui);
+        } else if maps
+            .barriers
+            .get(&seat)
+            .is_some_and(|b| b.sequence >= frame.event_ids[index])
+            || maps
+                .get(seat)
+                .is_some_and(|m| m.generation.0 > frame.event_ids[index])
+        {
+            frame.consume_by(index, crate::InputConsumptionOwner::System);
+        }
+    }
     let output = &mut *output;
     output.clear_frame();
+    // A prior contribution's raw companion cannot survive a mapping or modal fence.
+    let last_commit = output.last_commit;
+    output.gamepads.retain(|&(_, seat, _), _| {
+        maps.barriers
+            .get(&seat)
+            .is_none_or(|b| b.sequence <= last_commit)
+            && maps.get(seat).is_none_or(|m| m.generation.0 <= last_commit)
+    });
+    output.last_commit = crate::state::next_revision().0;
     output.refresh_profiles(&profiles);
+    output.sources.resize(output.edges.len(), None);
     let mut motion = RelativeInput::default();
     for (index, edge) in frame.edges().iter().enumerate() {
         if let Some(loss) = ControlLoss::from_edge(edge) {
@@ -343,7 +451,8 @@ pub(crate) fn calibrate_input(
                 (edge.window, edge.seat, gamepad),
                 axis,
                 value,
-                consumed,
+                consumed
+                    || Control::sample(edge).is_some_and(|(c, _)| actions.suppressed(edge.seat, c)),
                 &profiles,
                 hardware_deadzone,
             );
@@ -382,6 +491,7 @@ pub(crate) fn calibrate_input(
                     },
                 ));
         }
+        output.sources.resize(output.edges.len(), Some(index));
     }
 }
 

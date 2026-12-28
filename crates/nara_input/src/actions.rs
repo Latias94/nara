@@ -19,10 +19,12 @@ use crate::{
     trigger::TriggerTiming,
 };
 
+pub(crate) mod evaluation;
 mod resolve;
+mod routing;
 mod seat;
 
-use resolve::relative_value;
+use evaluation::relative_value;
 pub(crate) use resolve::resolve_actions;
 pub use seat::ActionSeat;
 
@@ -50,6 +52,10 @@ pub struct ActionState {
     edges: ActionEdges,
     pressed_controls: BTreeSet<(InputSeatId, Control)>,
     paused_real_time: Duration,
+    generations: BTreeMap<InputSeatId, crate::BindingRevision>,
+    last_barrier: u64,
+    restored: bool,
+    suppressed: BTreeSet<(InputSeatId, Control)>,
 }
 
 #[derive(Debug, Default)]
@@ -112,6 +118,7 @@ enum PendingEvent {
         delta: Vec2,
     },
     Pulse {
+        sequence: u64,
         key: ActionKey,
         value: ActionValue,
         binding: Option<InputBinding>,
@@ -247,6 +254,7 @@ impl ActionState {
             .pending
             .get_or_insert_default()
             .push(PendingEvent::Pulse {
+                sequence: crate::state::next_revision().0,
                 key,
                 value,
                 binding: None,
@@ -288,6 +296,7 @@ impl ActionState {
     }
 
     pub(crate) fn load_recorded(&mut self, actions: &RecordedActions) {
+        self.restored = true;
         self.held.clear();
         self.held
             .extend(actions.held.iter().map(|(seat, action, context, value)| {
@@ -331,6 +340,7 @@ impl ActionState {
     }
 
     pub(crate) fn track_fixed_input(&mut self, live: bool) {
+        self.restored = false;
         if live {
             self.edges.pending.get_or_insert_default();
         } else {
@@ -437,6 +447,7 @@ impl ActionState {
                     key,
                     value,
                     binding,
+                    ..
                 } => (key, *value, *binding),
             };
             let (kind, totals, _) = actions

@@ -663,3 +663,66 @@ fn json_object_can_omit_provenance_and_rejects_bare_tick_arrays() {
     assert_eq!(decoded.metadata(), &ReplayMetadata::default());
     assert!(serde_json::from_value::<ReplayLog>(serde_json::json!(log.ticks())).is_err());
 }
+
+#[test]
+fn fixed_buffers_replay_exact_remaining_lifetimes_and_modal_discards() {
+    use nara_input::{ActionBuffer, InputContextLayer, ModalPolicy};
+    let step = FixedTime::DEFAULT_TIMESTEP;
+    let build = || {
+        let mut app = fixture();
+        app.insert_resource(ActionBuffer::default().with_window("fire", step * 4))
+            .unwrap();
+        app
+    };
+    let mut recorder = build();
+    edit(&mut recorder).start_recording(digest);
+    send_space(&mut recorder, ButtonTransitionPhase::Pressed);
+    let mut snapshots = Vec::new();
+    for i in 0..3 {
+        if i == 2 {
+            let mut maps = recorder.world_mut().unwrap().resource_mut::<ActionMaps>();
+            let token = maps
+                .push_context(InputContextLayer::new(
+                    ActionContext::navigation(),
+                    10,
+                    ModalPolicy::BlockLower,
+                ))
+                .unwrap();
+            assert!(maps.pop_context(token));
+        }
+        recorder.step_fixed(step).unwrap();
+        snapshots.push(recorder.world().resource::<ActionBuffer>().snapshot());
+    }
+    assert_eq!(snapshots[1].presses().next().unwrap().2, step * 3);
+    assert_eq!(snapshots[2].presses().count(), 0);
+    let log = edit(&mut recorder).finish_recording().unwrap();
+    let mut playback = build();
+    edit(&mut playback).start_playback(log, digest).unwrap();
+    for snapshot in snapshots {
+        playback.step_fixed(step).unwrap();
+        assert_eq!(
+            snapshot,
+            playback.world().resource::<ActionBuffer>().snapshot()
+        );
+    }
+}
+
+#[test]
+fn live_barriers_do_not_rewrite_loaded_replay_edges() {
+    use nara_input::{ActionState, InputContextLayer, ModalPolicy, RecordedActions};
+    let log = recording_with_buffered_press();
+    let recorded = &log.ticks()[0];
+    let mut state = ActionState::default();
+    recorded.load_input(&mut state);
+    let before = RecordedActions::from_state(&state);
+    assert!(!before.edges().is_empty());
+    let mut maps = ActionMaps::default();
+    maps.push_context(InputContextLayer::new(
+        ActionContext::navigation(),
+        300,
+        ModalPolicy::BlockLower,
+    ))
+    .unwrap();
+    state.invalidate_mappings(&maps);
+    assert_eq!(RecordedActions::from_state(&state), before);
+}

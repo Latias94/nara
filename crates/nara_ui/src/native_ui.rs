@@ -289,7 +289,7 @@ impl ScreenRoutes {
                         continue;
                     }
                 }
-                input.consume(index);
+                input.consume_by(index, nara_input::InputConsumptionOwner::Ui);
             }
         }
         if let Some((owner, window, seat)) = pressed {

@@ -5,8 +5,8 @@ use nara_ecs::{Res, ResMut, Resource};
 use crate::{
     ActionMaps, ActionState,
     ButtonTransitionPhase::Pressed,
-    GamepadButton, ImeEventKind, InputBinding, InputEdge, InputEdgeKind, InputFrame, InputSeatId,
-    InputWindowId, KeyCode,
+    ImeEventKind, InputBinding, InputEdge, InputEdgeKind, InputFrame, InputSeatId, InputWindowId,
+    KeyCode,
     axis::GAMEPAD_NEUTRAL,
     calibration::pipeline::CalibratedInput,
     control::{Control, ControlLoss, Sample},
@@ -15,11 +15,54 @@ use crate::{
     relative,
 };
 
-pub(crate) fn is_cancel_input(input: InputBinding) -> bool {
-    input == InputBinding::Key(KeyCode::Escape)
-        || input == InputBinding::GamepadButton(GamepadButton::East.code())
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub enum CaptureDevices {
+    #[default]
+    All,
+    KeyboardMouse,
+    Gamepad,
 }
-
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct CapturePolicy {
+    pub cancel_controls: Vec<InputBinding>,
+    pub allowed_devices: CaptureDevices,
+    pub excluded_controls: Vec<InputBinding>,
+}
+impl CapturePolicy {
+    pub fn for_seat(maps: &ActionMaps, seat: InputSeatId) -> Self {
+        let context = crate::ActionContext::navigation();
+        let mut query = crate::BindingQuery::new(seat, &context, "ui.cancel");
+        query.include_inactive_contexts = true;
+        let controls = maps
+            .evaluator()
+            .effective_bindings(query)
+            .map(|c| c.binding.input)
+            .collect();
+        Self::new(controls)
+    }
+    pub(crate) fn new(mut cancel_controls: Vec<InputBinding>) -> Self {
+        if cancel_controls.is_empty() {
+            cancel_controls.push(InputBinding::Key(KeyCode::Escape));
+        }
+        Self {
+            cancel_controls,
+            allowed_devices: CaptureDevices::All,
+            excluded_controls: Vec::new(),
+        }
+    }
+    pub(crate) fn allows(&self, input: InputBinding) -> bool {
+        let pad = matches!(
+            input,
+            InputBinding::GamepadAxis(_) | InputBinding::GamepadButton(_)
+        );
+        !self.excluded_controls.contains(&input)
+            && match self.allowed_devices {
+                CaptureDevices::All => true,
+                CaptureDevices::Gamepad => pad,
+                CaptureDevices::KeyboardMouse => !pad,
+            }
+    }
+}
 const AXIS_ACTIVATION: f32 = 0.5;
 
 type Endpoint = (InputWindowId, InputSeatId);
@@ -43,6 +86,7 @@ struct Request {
     kind: CaptureKind,
     opening_buttons: BTreeSet<SeatControl>,
     takeover: bool,
+    policy: Option<CapturePolicy>,
     pending_result: Option<InputCaptureResult>,
 }
 
@@ -54,6 +98,7 @@ pub struct InputCapture {
     result: Option<InputCaptureResult>,
     held: BTreeMap<SeatControl, Sample>,
     suppressed: BTreeSet<SeatControl>,
+    navigation: crate::navigation::NavigationState,
 }
 
 impl InputCapture {
@@ -65,6 +110,31 @@ impl InputCapture {
         self.begin((window, seat), CaptureKind::Axis);
     }
 
+    pub fn begin_with_policy(
+        &mut self,
+        window: InputWindowId,
+        seat: InputSeatId,
+        button: bool,
+        mut policy: CapturePolicy,
+    ) {
+        if policy.cancel_controls.is_empty() {
+            policy
+                .cancel_controls
+                .push(InputBinding::Key(KeyCode::Escape));
+        }
+        self.begin(
+            (window, seat),
+            if button {
+                CaptureKind::Button
+            } else {
+                CaptureKind::Axis
+            },
+        );
+        self.request.as_mut().unwrap().policy = Some(policy);
+    }
+    pub fn is_active(&self, seat: InputSeatId) -> bool {
+        self.request.as_ref().is_some_and(|r| r.endpoint.1 == seat)
+    }
     /// Cancels the active operation, keeping any consumed controls suppressed until release.
     pub fn cancel(&mut self) -> bool {
         if self.request.take().is_none() {
@@ -99,19 +169,26 @@ impl InputCapture {
             kind,
             opening_buttons,
             takeover: true,
+            policy: None,
             pending_result: None,
         });
         self.result = None;
     }
 
-    fn route(&mut self, edge: &InputEdge, relative: Option<InputBinding>) -> bool {
+    fn route(
+        &mut self,
+        edge: &InputEdge,
+        relative: Option<InputBinding>,
+        preview: Option<crate::calibration::pipeline::CalibratedSample>,
+    ) -> bool {
         if let Some(loss) = ControlLoss::from_edge(edge) {
             self.held
                 .retain(|&(seat, control), _| !loss.affects(seat, control));
             self.suppressed
                 .retain(|&(seat, control)| !loss.affects(seat, control));
             if let Some(request) = &mut self.request {
-                if matches!(loss, ControlLoss::Application)
+                if matches!(loss, ControlLoss::Device(w,s,crate::control::Device::Gamepad(_)) if (w,s)==request.endpoint)
+                    || matches!(loss, ControlLoss::Application)
                     || matches!(loss, ControlLoss::Window(window) if window == request.endpoint.0)
                 {
                     self.cancel();
@@ -137,6 +214,7 @@ impl InputCapture {
                 && request.opening_buttons.is_empty()
                 && request.pending_result.is_none()
                 && let Some(binding) = relative
+                && request.policy.as_ref().unwrap().allows(binding)
             {
                 request.pending_result = Some(InputCaptureResult::Captured(binding));
             }
@@ -147,6 +225,12 @@ impl InputCapture {
                     | InputEdgeKind::MouseMotion { .. }
                     | InputEdgeKind::PointerMoved { .. }
             );
+        };
+        let sample = match preview {
+            Some(crate::calibration::pipeline::CalibratedSample::Axis(value, _)) => {
+                Sample::Axis(value)
+            }
+            _ => sample,
         };
         let address = (edge.seat, control);
         let active = match sample {
@@ -173,9 +257,11 @@ impl InputCapture {
             return true;
         }
 
-        if is_cancel_input(control.binding) && previous.is_none() {
+        let policy = request.policy.as_ref().unwrap();
+        if policy.cancel_controls.contains(&control.binding) && previous.is_none() {
             request.pending_result = Some(InputCaptureResult::Cancelled);
-        } else if request.opening_buttons.is_empty()
+        } else if policy.allows(control.binding)
+            && request.opening_buttons.is_empty()
             && match (request.kind, sample) {
                 (CaptureKind::Button, Sample::Button(Pressed)) => previous.is_none(),
                 (CaptureKind::Axis, Sample::Axis(value)) => {
@@ -200,9 +286,11 @@ pub(crate) fn capture_input(
     mut actions: ResMut<ActionState>,
     mut calibrated: ResMut<CalibratedInput>,
     mut messages: DeviceMessageWriters,
+    profiles: Res<crate::DeviceCalibrations>,
+    #[cfg(feature = "gamepad")] gamepads: Option<Res<crate::native_gamepad::GamepadDevices>>,
     #[cfg(feature = "replay")] replay: Option<Res<crate::replay::FixedInputReplay>>,
 ) {
-    if frame.resolved {
+    if frame.resolved || std::mem::replace(&mut frame.captured, true) {
         return;
     }
     #[cfg(feature = "replay")]
@@ -210,11 +298,15 @@ pub(crate) fn capture_input(
     #[cfg(not(feature = "replay"))]
     actions.track_fixed_input(true);
     let capture = &mut *capture;
+    actions.invalidate_mappings(&maps);
     let blocked_text = capture.request.as_ref().map(|request| request.endpoint);
     if let Some(request) = &mut capture.request
         && std::mem::take(&mut request.takeover)
     {
         let (window, seat) = request.endpoint;
+        request
+            .policy
+            .get_or_insert_with(|| CapturePolicy::for_seat(&maps, seat));
         capture.suppressed.extend(
             capture
                 .held
@@ -248,8 +340,38 @@ pub(crate) fn capture_input(
         let relative = raw
             .as_ref()
             .and_then(|raw| relative::capture_binding(&frame, index, raw));
-        if capture.route(edge, relative) || text_blocked {
-            frame.consume(index);
+        #[cfg(feature = "gamepad")]
+        let hardware = match edge.kind {
+            InputEdgeKind::Gamepad {
+                gamepad,
+                kind: crate::GamepadInputKind::Axis { axis, .. },
+            } => gamepads
+                .as_deref()
+                .map_or(0.0, |g| g.hardware_deadzone(gamepad, axis)),
+            _ => 0.0,
+        };
+        #[cfg(not(feature = "gamepad"))]
+        let hardware = 0.0;
+        let scoped = capture
+            .request
+            .as_ref()
+            .is_some_and(|r| r.endpoint == (edge.window, edge.seat))
+            || Control::sample(edge)
+                .is_some_and(|(c, _)| capture.suppressed.contains(&(edge.seat, c)));
+        let preview = calibrated.preview_navigation(
+            edge,
+            &profiles,
+            hardware,
+            scoped || frame.is_consumed(index),
+        );
+        let claimed = capture.route(edge, relative, preview) || text_blocked;
+        let nav =
+            capture
+                .navigation
+                .evaluate(&maps, edge, preview, claimed || frame.is_consumed(index));
+        frame.navigation.push(nav);
+        if claimed {
+            frame.consume_by(index, crate::InputConsumptionOwner::Capture);
         }
         if !text_blocked {
             messages.write(&frame.edges()[index]);
@@ -271,5 +393,8 @@ pub(crate) fn capture_input(
         messages.write(&disabled);
         frame.edges.push(disabled);
         frame.consumed.push(false);
+        frame.owners.push(crate::InputConsumptionOwner::Unclaimed);
+        frame.event_ids.push(crate::state::next_revision().0);
+        frame.navigation.push(None);
     }
 }

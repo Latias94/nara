@@ -1925,3 +1925,78 @@ fn held_keyboard_and_gamepad_repeats_track_independent_polarity_targets_without_
         "world_menu seat gamepad focus must remain untouched"
     );
 }
+
+#[test]
+fn remapped_confirm_and_tab_use_screen_owner_without_a_gameplay_map() {
+    use nara_input::{
+        ActionMaps, ConfirmConvention, InputCausalState, InputConsumptionOwner,
+        InputCorrelationLedger,
+    };
+    let mut fixture = Fixture::new();
+    let screen = fixture.mount_source(
+        MENU,
+        UiSurfaceMode::ScreenOverlay {
+            target: RenderTarget::PrimaryWindow,
+        },
+        fixture.view,
+    );
+    let seat = InputSeatId::PRIMARY;
+    let world = fixture.app.world_mut().unwrap();
+    let mut maps = world.resource_mut::<ActionMaps>();
+    maps.remove(seat);
+    maps.set_confirm_convention(seat, ConfirmConvention::EastConfirm)
+        .unwrap();
+    let correlation = world
+        .resource_mut::<InputCorrelationLedger>()
+        .allocate()
+        .unwrap();
+    fixture.send(
+        [key(KeyCode::Tab, Pressed), key(KeyCode::Tab, Released)],
+        false,
+    );
+    assert_eq!(fixture.focused_key(screen, seat).as_deref(), Some("one"));
+    fixture.send(
+        [key(KeyCode::Tab, Pressed), key(KeyCode::Tab, Released)],
+        true,
+    );
+    assert_eq!(fixture.focused_key(screen, seat).as_deref(), Some("two"));
+    fixture.send(
+        [
+            key(KeyCode::ShiftRight, Pressed),
+            key(KeyCode::Tab, Pressed),
+            key(KeyCode::Tab, Released),
+            key(KeyCode::ShiftRight, Released),
+        ],
+        false,
+    );
+    assert_eq!(fixture.focused_key(screen, seat).as_deref(), Some("one"));
+    let edge = InputEdge::new(
+        InputWindowId::new(fixture.window.id.get()),
+        seat,
+        pad(GamepadButton::East, Pressed),
+    )
+    .with_correlation(correlation);
+    let events = fixture.drive([edge], true, 16);
+    assert_eq!(
+        events
+            .iter()
+            .filter_map(|e| e.name.as_deref())
+            .collect::<Vec<_>>(),
+        ["one"]
+    );
+    let world = fixture.app.world();
+    let receipt = world
+        .resource::<InputCorrelationLedger>()
+        .records(correlation)
+        .next_back()
+        .unwrap();
+    assert_eq!(receipt.owner, InputConsumptionOwner::Ui);
+    assert_eq!(
+        world
+            .resource::<InputCausalState>()
+            .why(receipt.edge_id)
+            .unwrap()
+            .consumed_by,
+        InputConsumptionOwner::Ui
+    );
+}

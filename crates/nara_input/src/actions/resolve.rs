@@ -65,191 +65,9 @@ impl TriggerTimes {
     }
 }
 
-type PressedControls = BTreeSet<(InputSeatId, Control)>;
-
-fn chord_held(
-    pressed: &PressedControls,
-    binding: &ActionBinding,
-    seat: InputSeatId,
-    source: Control,
-) -> bool {
-    binding.trigger().modifiers().iter().all(|modifier| {
-        pressed.iter().any(|&(owner, control)| {
-            (seat, source.window, *modifier) == (owner, control.window, control.binding)
-        })
-    })
-}
-
-pub(super) fn relative_value(
-    control: Control,
-    binding: &ActionBinding,
-    delta: Vec2,
-) -> ActionValue {
-    if delta.is_finite()
-        && let Some((value, _)) =
-            CalibratedSample::Relative(delta).value(control, binding, Vec2::ZERO)
-    {
-        return value;
-    }
-    ActionValue::neutral(binding.value_kind())
-}
-
-impl CalibratedSample {
-    fn value(
-        &self,
-        control: Control,
-        binding: &ActionBinding,
-        vector: Vec2,
-    ) -> Option<(ActionValue, Vec2)> {
-        if let ActionTransform::Axis2d { y, dead_zone } = *binding.base_transform() {
-            let vector = match *self {
-                Self::Axis(value, companion) => {
-                    let primary = control.binding == binding.input;
-                    let other_input = if primary { y } else { binding.input };
-                    let previous = if primary { vector.y } else { vector.x };
-                    let other = match companion.filter(|axis| axis.input == other_input) {
-                        Some(axis) if axis.secondary => return None,
-                        Some(axis) => axis.value.get(),
-                        None => previous,
-                    };
-                    if primary {
-                        Vec2::new(value.get(), other)
-                    } else {
-                        Vec2::new(other, value.get())
-                    }
-                }
-                Self::Relative(delta) if control.binding == binding.input => Vec2::new(
-                    binding.input.relative_component(delta)?,
-                    y.relative_component(delta)?,
-                ),
-                _ => return None,
-            };
-            // Relative pairs receive both components in this sample. Only gamepad pairs need a
-            // cache for the next single-component update.
-            let retained = if matches!(self, Self::Relative(_)) {
-                Vec2::ZERO
-            } else {
-                vector
-            };
-            return Some((ActionValue::axis2d(dead_zone.apply(vector)), retained));
-        }
-        let value = match *self {
-            Self::Button(phase) => binding.value_for_button(phase)?,
-            Self::Axis(value, _) => binding.value_for_axis(value)?,
-            Self::Relative(delta) => {
-                let value = control.binding.relative_component(delta)?;
-                binding.value_for_axis(AxisValue::new(value.clamp(-1.0, 1.0)).ok()?)?
-            }
-        };
-        Some((value, Vec2::ZERO))
-    }
-}
-
-fn token<'a>(
-    maps: &'a ActionMaps,
-    seat: InputSeatId,
-    map: &'a ActionMap,
-    slot: usize,
-) -> Option<&'a Arc<()>> {
-    if maps.layered(seat) {
-        maps.effective_token(seat, &map.bindings()[slot].context)
-    } else {
-        map.binding_context_token(slot)
-    }
-}
-
-// Leave the compiled slot order and allocation-free iteration intact for base maps.
-fn ordered(
-    maps: &ActionMaps,
-    seat: InputSeatId,
-    map: &ActionMap,
-    mut slots: impl Iterator<Item = usize>,
-) -> impl Iterator<Item = usize> {
-    let mut sorted = Vec::<usize>::new();
-    if maps.layered(seat) {
-        sorted.extend(slots.by_ref());
-        sorted.sort_by_key(|&slot| maps.order(seat, &map.bindings()[slot].context));
-    }
-    sorted.into_iter().chain(slots)
-}
-
-fn secondary_axis(binding: &ActionBinding) -> Option<InputBinding> {
-    match *binding.base_transform() {
-        ActionTransform::Axis2d { y, .. } => Some(y),
-        _ => None,
-    }
-}
-
-#[derive(Default)]
-struct Claims(BTreeMap<Control, ActionContext>);
-
-impl Claims {
-    fn claim(
-        &mut self,
-        maps: &ActionMaps,
-        seat: InputSeatId,
-        source: Control,
-        binding: &ActionBinding,
-        pressed: &PressedControls,
-    ) {
-        if !maps.consumes(seat, &binding.context) {
-            return;
-        }
-        let mut insert = |control| {
-            let owner = self
-                .0
-                .entry(control)
-                .or_insert_with(|| binding.context.clone());
-            if maps.order(seat, &binding.context) < maps.order(seat, owner) {
-                owner.clone_from(&binding.context);
-            }
-        };
-        insert(source);
-        if let Some(y) = secondary_axis(binding) {
-            insert(Control {
-                binding: y,
-                ..source
-            });
-        }
-        if binding.trigger().modifiers().is_empty() {
-            return;
-        }
-        for &(player, control) in pressed {
-            if player == seat
-                && control.window == source.window
-                && binding.trigger().modifiers().contains(&control.binding)
-            {
-                insert(control);
-            }
-        }
-    }
-
-    fn suppresses(
-        &self,
-        maps: &ActionMaps,
-        seat: InputSeatId,
-        source: Control,
-        binding: &ActionBinding,
-    ) -> bool {
-        if self.0.is_empty() {
-            return false;
-        }
-        let higher =
-            |owner: &ActionContext| maps.order(seat, owner) < maps.order(seat, &binding.context);
-        self.0.get(&source).is_some_and(higher)
-            || secondary_axis(binding).is_some_and(|binding| {
-                self.0
-                    .get(&Control { binding, ..source })
-                    .is_some_and(higher)
-            })
-            || self.0.iter().any(|(c, owner)| {
-                c.window == source.window
-                    && binding.trigger().modifiers().contains(&c.binding)
-                    && higher(owner)
-            })
-    }
-}
-
+use super::evaluation::{BindingEvaluator, chord_held};
+use super::routing::*;
+use crate::BindingPurpose;
 impl ActionState {
     fn claims(&self, maps: &ActionMaps, seat: InputSeatId, updating: Option<Control>) -> Claims {
         let mut claims = Claims::default();
@@ -351,6 +169,96 @@ impl ActionState {
         held.publish(&mut self.edges, &key, Some(control.binding));
     }
 
+    /// Call after editing maps in an intent system that also reads live actions.
+    /// Both live fixed capture paths perform this check independently.
+    pub fn invalidate_mappings(&mut self, maps: &ActionMaps) {
+        if self.restored {
+            return;
+        }
+        let mut changed = BTreeMap::new();
+        for (&seat, &old) in &self.generations {
+            if maps.get(seat).map(|m| m.generation) != Some(old) {
+                changed.insert(
+                    seat,
+                    maps.get(seat)
+                        .map_or(maps.context_revision(seat).0, |m| m.generation.0),
+                );
+            }
+        }
+        self.generations.retain(|&seat, _| maps.get(seat).is_some());
+        for seat in maps.seats() {
+            self.generations
+                .insert(seat, maps.get(seat).unwrap().generation);
+        }
+        let previous = self.last_barrier;
+        let mut discarded = BTreeSet::new();
+        for b in maps.barriers.values().filter(|b| b.sequence > previous) {
+            self.last_barrier = self.last_barrier.max(b.sequence);
+            discarded.insert(b.seat);
+        }
+        if changed.is_empty() && discarded.is_empty() {
+            return;
+        }
+        let affected = |seat, context: &ActionContext| {
+            changed.contains_key(&seat)
+                || (discarded.contains(&seat) && context.as_str() == ActionContext::GAMEPLAY_NAME)
+        };
+        self.pressed_controls.retain(|&(seat, c)| {
+            if changed.contains_key(&seat) || discarded.contains(&seat) {
+                self.suppressed.insert((seat, c));
+                false
+            } else {
+                true
+            }
+        });
+        let mut frame = std::mem::take(&mut self.edges.frame);
+        self.edges.by_phase.clear();
+        for edge in frame.drain(..) {
+            if !affected(edge.seat, &edge.context) || edge.phase == ActionPhase::Released {
+                self.edges.push(edge);
+            }
+        }
+        self.held.retain(|key, held| {
+            if held.contributions.is_empty() || !affected(key.seat, &key.context) {
+                return true;
+            }
+            for (&c, contribution) in &held.contributions {
+                if !c.binding.is_relative()
+                    && (contribution.input.is_active() || contribution.vector != Vec2::ZERO)
+                {
+                    self.suppressed.insert((key.seat, c));
+                }
+            }
+            held.contributions.clear();
+            held.publish(&mut self.edges, key, None);
+            false
+        });
+        let pending = self.edges.pending.get_or_insert_default();
+        let mut seen = BTreeSet::new();
+        pending.events.retain_mut(|e| match e {
+            PendingEvent::Pulse { key, sequence, .. } if affected(key.seat, &key.context) => {
+                let fence = changed
+                    .get(&key.seat)
+                    .copied()
+                    .unwrap_or_default()
+                    .max(maps.barriers.get(&key.seat).map_or(0, |b| b.sequence));
+                *sequence > fence && !maps.blocked(key.seat, &key.context)
+            }
+            PendingEvent::Relative { key, .. } => !affected(key.seat, &key.context),
+            PendingEvent::Continuous {
+                key, before, after, ..
+            } if affected(key.seat, &key.context) => {
+                *after = ActionTotals::default();
+                seen.insert(key.clone()) && before.is_visible()
+            }
+            _ => true,
+        });
+        pending.relative_tail_open = false;
+        pending.buffer_discards.extend(discarded);
+        pending.buffer_discards.extend(changed.keys().copied());
+        pending.overflowed |= pending.buffer_discards.len() > MAX_SEAT_ACTION_MAPS;
+    }
+
     fn reconcile_layers(&mut self, maps: &ActionMaps) {
         if maps.context_stack().is_empty() {
             return;
@@ -392,6 +300,7 @@ impl ActionState {
     }
 
     fn advance(&mut self, maps: &ActionMaps, times: &TriggerTimes) {
+        self.invalidate_mappings(maps);
         self.reconcile_layers(maps);
         self.held.retain(|key, held| {
             let map = maps
@@ -426,6 +335,10 @@ impl ActionState {
     }
 
     pub(crate) fn advance_fixed(&mut self, maps: &ActionMaps, now: Duration) {
+        if self.restored {
+            return;
+        }
+        self.invalidate_mappings(maps);
         self.reconcile_layers(maps);
         self.held.retain(|key, held| {
             let Some(map) = maps.get(key.seat) else {
@@ -434,7 +347,7 @@ impl ActionState {
             if !held.matches_map(key, map, maps) {
                 // Scripted snapshots have no live contributions. Keep replay independent
                 // of the host's current context stack and mapping lifetime.
-                if held.contributions.is_empty() || !matches_token(&held.map, &map.revision) {
+                if held.contributions.is_empty() {
                     return true;
                 }
                 held.contributions.clear();
@@ -459,9 +372,8 @@ impl ActionState {
         });
         // Multiple display frames may precede a fixed tick. A modal cancels
         // queued taps and motion, retaining only a release of a prior tick's hold.
-        if !maps.context_stack().is_empty()
-            && let Some(pending) = &mut self.edges.pending
-        {
+        if !maps.context_stack().is_empty() {
+            let pending = self.edges.pending.get_or_insert_default();
             for seat in maps.blocked_gameplay_seats() {
                 if pending.buffer_discards.len() == MAX_SEAT_ACTION_MAPS
                     && !pending.buffer_discards.contains(&seat)
@@ -487,11 +399,16 @@ impl ActionState {
         }
     }
 
+    pub(crate) fn suppressed(&self, seat: InputSeatId, control: Control) -> bool {
+        self.suppressed.contains(&(seat, control))
+    }
     pub(crate) fn release(
         &mut self,
         maps: &ActionMaps,
         matches: impl Fn(InputSeatId, Control) -> bool,
     ) {
+        self.suppressed
+            .retain(|&(seat, control)| !matches(seat, control));
         self.pressed_controls
             .retain(|&(seat, control)| !matches(seat, control));
         self.held.retain(|key, held| {
@@ -520,6 +437,7 @@ impl ActionState {
         });
     }
 
+    #[allow(clippy::too_many_arguments)]
     fn apply(
         &mut self,
         maps: &ActionMaps,
@@ -528,7 +446,18 @@ impl ActionState {
         sample: CalibratedSample,
         consumed: bool,
         times: &TriggerTimes,
+        matched_slots: &mut Vec<usize>,
     ) {
+        if self.suppressed.contains(&(seat, control)) {
+            if matches!(
+                sample,
+                CalibratedSample::Button(ButtonTransitionPhase::Released)
+            ) || matches!(sample,CalibratedSample::Axis(v,_) if v==AxisValue::ZERO)
+            {
+                self.suppressed.remove(&(seat, control));
+            }
+            return;
+        }
         match sample {
             CalibratedSample::Button(ButtonTransitionPhase::Pressed) if !consumed => {
                 self.pressed_controls.insert((seat, control));
@@ -542,15 +471,11 @@ impl ActionState {
         let secondary =
             matches!(sample,CalibratedSample::Axis(_,Some(companion)) if companion.secondary);
         let mut claims = self.claims(maps, seat, (!consumed && !secondary).then_some(control));
-        for slot in ordered(
-            maps,
-            seat,
-            map,
-            map.definition().affected_by_input(control.binding),
-        ) {
-            let Some(context) = token(maps, seat, map, slot) else {
-                continue;
-            };
+        for candidate in
+            BindingEvaluator::new(maps).candidates(seat, control.binding, BindingPurpose::Gameplay)
+        {
+            let slot = candidate.slot;
+            let context = candidate.token;
             let policy = map.binding_pause_policy(slot);
             if times.paused && policy == PausePolicy::Discard {
                 continue;
@@ -575,6 +500,7 @@ impl ActionState {
                             && source.window == control.window
                             && !claims.suppresses(maps, seat, source, binding)
                         {
+                            matched_slots.push(slot);
                             contribution.update_chord(chord_held(
                                 &self.pressed_controls,
                                 binding,
@@ -636,6 +562,9 @@ impl ActionState {
                 // A routed release clears gameplay state without activating a tap.
                 contribution.timing = TriggerTiming::default();
             }
+            if !consumed {
+                matched_slots.push(slot);
+            }
             let matched = chord_held(&self.pressed_controls, binding, seat, source);
             contribution.set_input(
                 binding.trigger(),
@@ -652,6 +581,7 @@ impl ActionState {
                 && let Some(pending) = &mut self.edges.pending
             {
                 pending.push(PendingEvent::Pulse {
+                    sequence: crate::state::next_revision().0,
                     key: key.clone(),
                     value: contribution.value,
                     binding: Some(source.binding),
@@ -695,6 +625,7 @@ pub(crate) fn resolve_actions(
     mut state: ResMut<ActionState>,
     calibrated: Res<CalibratedInput>,
     time: ActionTime,
+    mut diagnostics: crate::trace::Diagnostics,
 ) {
     if frame.resolved {
         return;
@@ -708,7 +639,19 @@ pub(crate) fn resolve_actions(
         pending.discard_paused(&maps);
     }
     let mut relative = BTreeMap::<(InputSeatId, Control, usize), Vec2>::new();
-    for edge in &calibrated.edges {
+    let mut cursor = 0;
+    let mut slots = Vec::new();
+    for (edge, source) in calibrated.edges.iter().zip(&calibrated.sources) {
+        if let Some(index) = *source {
+            while cursor < index {
+                diagnostics.observe(&frame, &maps, cursor, None, &[], &[], false);
+                cursor += 1;
+            }
+        }
+        let before = state.edges.frame.len();
+        slots.clear();
+        let mut observed = None;
+        let mut suppressed = false;
         if !matches!(edge, CalibratedEdge::Relative(..))
             && let Some(pending) = &mut state.edges.pending
         {
@@ -721,7 +664,9 @@ pub(crate) fn resolve_actions(
                 sample,
                 consumed,
             } => {
-                state.apply(&maps, seat, control, sample, consumed, &times);
+                observed = Some(sample);
+                suppressed = state.suppressed(seat, control);
+                state.apply(&maps, seat, control, sample, consumed, &times, &mut slots);
             }
             CalibratedEdge::Loss(loss) => {
                 state.release(&maps, |seat, control| loss.affects(seat, control));
@@ -750,11 +695,12 @@ pub(crate) fn resolve_actions(
                 let paired = maps
                     .layered(seat)
                     .then(|| map.binding_indices_for_input(other));
-                let slots = map
+                let relative_slots = map
                     .binding_indices_for_input(control.binding)
                     .chain(paired.into_iter().flatten());
-                for slot in ordered(&maps, seat, map, slots) {
-                    if token(&maps, seat, map, slot).is_none()
+                for slot in ordered(&maps, seat, map, relative_slots) {
+                    if map.bindings()[slot].context.as_str() == crate::NAVIGATION_CONTEXT
+                        || token(&maps, seat, map, slot).is_none()
                         || (times.paused && map.binding_pause_policy(slot) == PausePolicy::Discard)
                     {
                         continue;
@@ -778,6 +724,7 @@ pub(crate) fn resolve_actions(
                     if binding.input != control.binding {
                         continue;
                     }
+                    slots.push(slot);
                     *relative.entry((seat, control, slot)).or_default() += delta;
                     if let Some(pending) = &mut state.edges.pending {
                         pending.relative(
@@ -794,6 +741,24 @@ pub(crate) fn resolve_actions(
                 }
             }
         }
+        if let Some(index) = *source {
+            if cursor <= index || !slots.is_empty() {
+                diagnostics.observe(
+                    &frame,
+                    &maps,
+                    index,
+                    observed,
+                    &slots,
+                    &state.edges.frame[before..],
+                    suppressed,
+                );
+            }
+            cursor = index + 1;
+        }
+    }
+    while cursor < frame.edges().len() {
+        diagnostics.observe(&frame, &maps, cursor, None, &[], &[], false);
+        cursor += 1;
     }
     let mut relative: Vec<_> = relative.into_iter().collect();
     relative.sort_by(|((seat, control, a), _), ((other, source, b), _)| {

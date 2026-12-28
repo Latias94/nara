@@ -1,5 +1,5 @@
 //! One editable seat. Slots follow declaration order, including unbound entries.
-use crate::{PointerCalibration, capture::is_cancel_input};
+use crate::{CapturePolicy, PointerCalibration};
 use std::{collections::BTreeMap, fmt, sync::Arc};
 
 use crate::{
@@ -130,16 +130,13 @@ pub struct RebindSession {
     pub conflict: Option<ConflictInfo>,
     index: usize,
     button: bool,
+    pub policy: CapturePolicy,
 }
 
 impl RebindSession {
     /// Route this seat's next physical input through the normal suppression pipeline.
     pub fn listen(&self, capture: &mut InputCapture, window: InputWindowId) {
-        if self.button {
-            capture.begin_button_capture(window, self.action.seat);
-        } else {
-            capture.begin_axis_capture(window, self.action.seat);
-        }
+        capture.begin_with_policy(window, self.action.seat, self.button, self.policy.clone());
     }
 }
 
@@ -193,6 +190,7 @@ pub struct InputSettingsModel {
     seat: InputSeatId,
     bindings: ActionMapBindings,
     baseline: Option<Arc<()>>,
+    capture_policy: CapturePolicy,
     gamepad: Option<DeviceCalibrationProfile>,
     pointer: Option<PointerCalibration>,
     defaults: DeviceCalibrationProfile,
@@ -206,6 +204,7 @@ impl InputSettingsModel {
             seat,
             bindings: definition.into_bindings(),
             baseline: None,
+            capture_policy: CapturePolicy::for_seat(&ActionMaps::default(), seat),
             gamepad: None,
             pointer: None,
             defaults: DeviceCalibrationProfile::default(),
@@ -234,6 +233,7 @@ impl InputSettingsModel {
             seat,
             bindings: map.bindings_handle(),
             baseline: Some(map.revision.clone()),
+            capture_policy: CapturePolicy::for_seat(maps, seat),
             gamepad: calibrations
                 .get(DeviceCalibrationKey::SeatGamepad(seat))
                 .or(shared)
@@ -363,6 +363,19 @@ impl InputSettingsModel {
         Ok(true)
     }
 
+    pub fn apply_live(
+        &mut self,
+        maps: &mut ActionMaps,
+        calibrations: &mut DeviceCalibrations,
+        actions: &mut crate::ActionState,
+    ) -> Result<bool, InputSettingsError> {
+        let applied = self.apply(maps, calibrations)?;
+        if applied {
+            actions.invalidate_mappings(maps);
+        }
+        Ok(applied)
+    }
+
     fn key(&self, index: usize) -> InputActionKey {
         let binding = &self.definition().bindings()[index];
         InputActionKey {
@@ -410,6 +423,36 @@ impl InputSettingsModel {
         self.session.as_ref()
     }
 
+    pub fn binding_by_id(&self, id: &BindingId) -> Option<InputBindingRow> {
+        let slot = self.definition().binding_slot(id)?;
+        let input = self
+            .definition()
+            .is_binding_active(slot)
+            .then(|| self.definition().bindings()[slot].input);
+        Some(InputBindingRow {
+            id: Some(id.clone()),
+            input,
+            label: input.map_or_else(|| "Unbound".into(), InputBinding::label),
+            overridden: self.definition().overridden(slot),
+        })
+    }
+    pub fn begin_rebind_by_id(&mut self, id: &BindingId) -> Result<&RebindSession, ActionMapError> {
+        let index = self
+            .definition()
+            .binding_slot(id)
+            .ok_or_else(|| ActionMapError::UnknownBindingId(id.clone()))?;
+        let key = self.key(index);
+        let slot = match self
+            .indices(&key)
+            .take_while(|&other| other < index)
+            .count()
+        {
+            0 => RebindSlot::Primary,
+            1 => RebindSlot::Alternate,
+            n => RebindSlot::Extra(n - 2),
+        };
+        self.begin_rebind(&key, slot)
+    }
     pub fn begin_rebind(
         &mut self,
         action: &InputActionKey,
@@ -420,7 +463,47 @@ impl InputSettingsModel {
             .nth(slot.index())
             .ok_or(ActionMapError::MissingBindingSlot(slot.index()))?;
         let button = self.definition().bindings()[index].input.is_button();
+        let d = self.definition();
+        let mut policy = self.capture_policy.clone();
+        if d.context_index(&ActionContext::navigation()).is_some() {
+            policy = CapturePolicy::new(
+                d.bindings()
+                    .iter()
+                    .enumerate()
+                    .filter(|(i, b)| {
+                        d.is_binding_active(*i)
+                            && b.context.as_str() == crate::NAVIGATION_CONTEXT
+                            && b.action.as_str() == "ui.cancel"
+                    })
+                    .map(|(_, b)| b.input)
+                    .collect(),
+            );
+        }
+        if action.context.as_str() == crate::NAVIGATION_CONTEXT
+            && action.action.as_str() == "ui.cancel"
+        {
+            let current = d.bindings()[index].input;
+            policy.cancel_controls.retain(|&c| c != current);
+            if let InputBinding::GamepadButton(button) = current {
+                let fallback = if button == GamepadButton::Start.code() {
+                    GamepadButton::Select
+                } else {
+                    GamepadButton::Start
+                };
+                policy
+                    .cancel_controls
+                    .push(InputBinding::GamepadButton(fallback.code()));
+            }
+            policy.cancel_controls.push(InputBinding::Key(
+                if current == InputBinding::Key(KeyCode::Escape) {
+                    KeyCode::Backspace
+                } else {
+                    KeyCode::Escape
+                },
+            ));
+        }
         Ok(self.session.insert(RebindSession {
+            policy,
             action: action.clone(),
             slot,
             conflict: None,
@@ -435,7 +518,9 @@ impl InputSettingsModel {
         };
         let input = match input.into() {
             InputCaptureResult::Cancelled => return RebindResult::Cancelled,
-            InputCaptureResult::Captured(input) if is_cancel_input(input) => {
+            InputCaptureResult::Captured(input)
+                if session.policy.cancel_controls.contains(&input) =>
+            {
                 return RebindResult::Cancelled;
             }
             InputCaptureResult::Captured(input) => input,
@@ -450,7 +535,7 @@ impl InputSettingsModel {
         {
             return RebindResult::Applied;
         }
-        if input.is_button() != session.button {
+        if !session.policy.allows(input) || input.is_button() != session.button {
             return RebindResult::Rejected;
         }
         let conflicts: Vec<_> = definition
@@ -524,11 +609,11 @@ impl InputSettingsModel {
             return RebindResult::Rejected;
         }
         match definition.rebind(index, &definition.bindings()[index], input, policy) {
-            Ok(updated) => {
+            Ok(updated) if crate::navigation::validate_navigation(&updated).is_ok() => {
                 self.bindings = updated.into_bindings();
                 RebindResult::Applied
             }
-            Err(_) => RebindResult::Rejected,
+            _ => RebindResult::Rejected,
         }
     }
 

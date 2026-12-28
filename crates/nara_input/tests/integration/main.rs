@@ -13,3 +13,4 @@ mod replay_continuation;
 mod settings;
 #[cfg(feature = "replay")]
 mod tick_gap_review;
+mod unified_input;

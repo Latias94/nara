@@ -182,8 +182,8 @@ impl InputCausalSnapshot {
 /// Event IDs are monotonic producer IDs, independent of frame-local edge indices.
 #[derive(Resource, Default)]
 pub struct InputCausalState {
-    snapshot: InputCausalSnapshot,
-    decisions: VecDeque<InputWhyDecision>,
+    pub(crate) snapshot: InputCausalSnapshot,
+    pub(crate) decisions: VecDeque<InputWhyDecision>,
 }
 
 impl InputCausalState {

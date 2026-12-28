@@ -1,7 +1,9 @@
+use fret_core::SeatId;
 use fret_core::{
     ActiveInputDevice, NavDirection,
     input::{HapticKind, KeyCode as FretKey, KeyStroke, Modifiers},
 };
+use nara_input::GamepadInputKind;
 use nara_input::{
     ButtonTransitionPhase, GamepadButton, GamepadRumble, InputWindowId, MouseButton, MouseWheelUnit,
 };
@@ -389,7 +391,13 @@ fn all_fret_cursors_map_to_host_hint_layers() {
 
 #[test]
 fn gamepad_press_carries_its_device_for_targeted_haptics() {
-    let mut route = route_state();
+    let mut route = NavigationRoute::new(WINDOW, SEAT);
+    let maps = nara_input::ActionMaps::default();
+    let sample = |button: GamepadButton| {
+        maps.evaluator()
+            .navigation_button(SEAT, nara_input::InputBinding::GamepadButton(button.code()))
+            .map(nara_input::NavigationSample::Button)
+    };
     let gamepad = 91;
     let button_edge = |button, phase| {
         edge(InputEdgeKind::Gamepad {
@@ -414,7 +422,10 @@ fn gamepad_press_carries_its_device_for_targeted_haptics() {
         assert!(route.route_edge(
             &button_edge(button, Pressed),
             false,
-            None,
+            sample(button),
+            false,
+            Duration::ZERO,
+            Default::default(),
             |event, source| {
                 assert_eq!(event, expected);
                 assert_eq!(
@@ -430,13 +441,29 @@ fn gamepad_press_carries_its_device_for_targeted_haptics() {
                     InputResponse::default().with(|response| {
                         response.consumed = true;
                     }),
-                    FretCursor::Default,
+                    None,
                 )
             }
         ));
-        assert!(route_events(&mut route, &button_edge(button, Released)).is_empty());
+        assert!(!route.route_edge(
+            &button_edge(button, Released),
+            false,
+            None,
+            false,
+            Duration::ZERO,
+            Default::default(),
+            |_, _| panic!()
+        ));
     }
-    assert!(route_events(&mut route, &button_edge(GamepadButton::West, Pressed)).is_empty());
+    assert!(!route.route_edge(
+        &button_edge(GamepadButton::West, Pressed),
+        false,
+        sample(GamepadButton::West),
+        false,
+        Duration::ZERO,
+        Default::default(),
+        |_, _| panic!()
+    ));
     assert_eq!(haptic_pulse(gamepad, HapticKind::None), None);
 }
 
