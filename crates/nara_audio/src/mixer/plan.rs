@@ -210,10 +210,10 @@ pub(super) struct Route {
     pub ancestors: Vec<usize>,
 }
 pub(super) struct PlanNode {
-    pub effects: Vec<Box<dyn Effect>>,
+    pub inserts: Box<dyn Effect>,
+    pub fader: BusFader,
+    pub meter: Option<PeakMeter>,
     pub slot: Option<usize>,
-    pub tap: Option<SendTap>,
-    pub gains: Arc<[AtomicU32; BLOCK_FRAMES]>,
     pub direct: Delay,
     pub incoming: Vec<Route>,
     pub pre: Block,

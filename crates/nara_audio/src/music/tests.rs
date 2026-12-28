@@ -201,7 +201,7 @@ fn equal_power_crossfade_and_silent_stem_keep_the_same_pcm_phase() {
         right,
         clip(&[Frame::ZERO, Frame::new(0.0, 1.0), Frame::ZERO, Frame::ZERO]),
     );
-    let readers = deck.readers.take().unwrap();
+    let readers = deck.readers.take().unwrap().into_inner().unwrap();
     let mut sound = MusicSound::new(&deck, readers, &clips);
     let info = MockInfoBuilder::new().build();
     let dt = 1.0 / 48_000.0;

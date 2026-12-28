@@ -1,7 +1,7 @@
 use super::*;
 use crate::{AudioRollbackSnapshot, OneShot};
-use std::collections::BTreeMap;
-pub const MAX_ROLLBACK_CUES: usize = 16384;
+use nara_app::{CueError, PresentationCueKey, PresentationCueReconciler};
+pub const MAX_ROLLBACK_CUES: usize = nara_app::MAX_PRESENTATION_CUES;
 #[derive(Debug, thiserror::Error)]
 pub enum AudioRollbackError {
     #[error("replay interval is incomplete, malformed or already confirmed")]
@@ -13,39 +13,60 @@ pub enum AudioRollbackError {
     #[error(transparent)]
     Audio(#[from] crate::AudioError),
 }
-pub(super) struct Batch {
-    pub first: u64,
-    pub next: u64,
-    pub end: u64,
-    pub generation: u64,
-    pub cues: BTreeMap<AudioCueKey, AudioCueIntent>,
+impl<E: Into<AudioRollbackError>> From<CueError<E>> for AudioRollbackError {
+    fn from(error: CueError<E>) -> Self {
+        match error {
+            CueError::InvalidBatch | CueError::Rejected(_) => Self::InvalidBatch,
+            CueError::CueLedgerPressure => Self::RollbackLedgerPressure,
+            CueError::Publication(e) => e.into(),
+        }
+    }
 }
-pub(super) struct Entry {
-    pub intent: AudioCueIntent,
-    pub shot: Option<OneShot>,
-    pub removed: bool,
-    pub starts: u32,
+impl From<std::convert::Infallible> for AudioRollbackError {
+    fn from(never: std::convert::Infallible) -> Self {
+        match never {}
+    }
+}
+impl From<AudioCueKey> for PresentationCueKey {
+    fn from(key: AudioCueKey) -> Self {
+        Self {
+            sim_tick: key.sim_tick,
+            source: key.source.0,
+            cue: key.cue.0,
+        }
+    }
+}
+impl nara_app::PresentationCue for AudioCueIntent {
+    fn key(&self) -> PresentationCueKey {
+        self.key.into()
+    }
+    fn policy(&self) -> nara_app::CueConfirmationPolicy {
+        match self.policy {
+            AudioConfirmationPolicy::ConfirmedOnly => {
+                nara_app::CueConfirmationPolicy::ConfirmedOnly
+            }
+            AudioConfirmationPolicy::Speculative { .. } => {
+                nara_app::CueConfirmationPolicy::Speculative
+            }
+        }
+    }
 }
 #[derive(Default, nara_ecs::Resource)]
 pub struct AudioRollbackReconciler {
-    pub(super) batch: Option<Batch>,
-    pub(super) generation: u64,
-    // Host confirmation is irreversible, even when publishing the last cue fails.
-    pub(super) settlement: Option<u64>,
-    pub(super) entries: BTreeMap<AudioCueKey, Entry>,
+    pub(super) core: PresentationCueReconciler<AudioCueIntent, OneShot>,
     pub(super) stats: AudioRollbackSnapshot,
 }
 impl AudioRollbackReconciler {
     pub fn physical_starts(&self, key: AudioCueKey) -> u32 {
-        self.entries.get(&key).map_or(0, |e| e.starts)
+        self.core.physical_starts(key.into())
     }
     pub fn voice(&self, key: AudioCueKey) -> Option<&OneShot> {
-        self.entries.get(&key)?.shot.as_ref()
+        self.core.binding(key.into())
     }
     pub fn snapshot(&self) -> AudioRollbackSnapshot {
         self.stats
     }
     pub fn discard_replay_batch(&mut self) {
-        self.batch = None;
+        self.core.discard_replay_batch();
     }
 }

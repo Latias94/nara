@@ -1,11 +1,5 @@
-use std::{
-    sync::{
-        Arc,
-        atomic::{AtomicU32, Ordering},
-    },
-    time::Duration,
-};
-type GainBlock = Arc<[AtomicU32; crate::backend::BLOCK_FRAMES]>;
+use crate::backend::BLOCK_FRAMES;
+use std::time::Duration;
 
 use kira::{
     Decibels, Frame, Parameter, Tween,
@@ -42,7 +36,6 @@ impl Default for BusDucking {
 }
 
 pub(super) struct BusFaderControl {
-    pub(super) gains: GainBlock,
     volume: CommandWriter<ValueChangeCommand<Decibels>>,
 }
 
@@ -56,23 +49,47 @@ impl BusFaderControl {
 }
 
 pub(super) struct BusFader {
-    gains: GainBlock,
+    pub(super) gains: [f32; BLOCK_FRAMES],
     volume: Parameter<Decibels>,
     read_volume: CommandReader<ValueChangeCommand<Decibels>>,
-    send_tap: Option<SendTap>,
+    pub(super) send_tap: Option<SendTap>,
 }
 
 impl BusFader {
-    pub(super) fn build(send_tap: Option<SendTap>) -> (Box<dyn Effect>, BusFaderControl) {
+    pub(super) fn build() -> (Self, BusFaderControl) {
         let (volume, read_volume) = command_writer_and_reader();
-        let gains: GainBlock = Arc::new(std::array::from_fn(|_| AtomicU32::new(1f32.to_bits())));
         let fader = Self {
-            gains: gains.clone(),
+            gains: [1.; BLOCK_FRAMES],
             volume: Parameter::new(Decibels::IDENTITY.into(), Decibels::IDENTITY),
             read_volume,
-            send_tap,
+            send_tap: None,
         };
-        (Box::new(fader), BusFaderControl { gains, volume })
+        (fader, BusFaderControl { volume })
+    }
+
+    /// The insert output already includes ducking. Descendants and spatial sends
+    /// inherit the combined gain. Only the current plan publishes to shared returns.
+    pub(super) fn apply(
+        &mut self,
+        frames: &mut [Frame],
+        dt: f64,
+        info: &Info,
+        duck: &[f32; BLOCK_FRAMES],
+        current: bool,
+    ) {
+        let len = frames.len() as f64;
+        self.volume.update(dt * len, info);
+        for (index, frame) in frames.iter_mut().enumerate() {
+            let gain = self
+                .volume
+                .interpolated_value((index + 1) as f64 / len)
+                .as_amplitude();
+            self.gains[index] = gain * duck[index];
+            *frame *= gain;
+        }
+        if current && let Some(tap) = &mut self.send_tap {
+            tap.publish(frames, &self.gains, dt * len, info);
+        }
     }
 }
 
@@ -87,21 +104,6 @@ impl Effect for BusFader {
     }
 
     fn process(&mut self, frames: &mut [Frame], dt: f64, info: &Info) {
-        let len = frames.len() as f64;
-        self.volume.update(dt * len, info);
-        for (index, frame) in frames.iter_mut().enumerate() {
-            let gain = self
-                .volume
-                .interpolated_value((index + 1) as f64 / len)
-                .as_amplitude();
-            self.gains[index].store(gain.to_bits(), Ordering::Relaxed);
-            *frame *= gain;
-            if let Some(tap) = &self.send_tap {
-                tap.write(index, gain, *frame);
-            }
-        }
-        if let Some(tap) = &mut self.send_tap {
-            tap.publish(dt * len, info);
-        }
+        self.apply(frames, dt, info, &[1.; BLOCK_FRAMES], true);
     }
 }

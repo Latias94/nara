@@ -18,7 +18,6 @@ use kira::{
 use crate::{
     PlaybackState,
     dsp::set_parameter,
-    handoff::OwnedSlot,
     mixer::{decibels, tween},
 };
 
@@ -36,6 +35,8 @@ kira::command_writers_and_readers! {
 pub(super) struct StreamSoundHandle {
     commands: CommandWriters,
     shared: Arc<Shared>,
+    errors: std::sync::Mutex<rtrb::Consumer<AudioStreamError>>,
+    last_error: Option<AudioStreamError>,
 }
 
 impl StreamSoundHandle {
@@ -76,16 +77,28 @@ impl StreamSoundHandle {
     }
 
     pub(super) fn set_looping(&mut self, looping: bool) {
+        self.collect_errors();
         self.commands.looping.write(looping);
     }
 
     pub(super) fn seek_to(&mut self, frame: usize) {
+        self.collect_errors();
         self.commands.seek.write(frame);
+    }
+
+    // Preserve the newest error across a seek racing a terminal failure. Only a
+    // current-generation failure sentinel (or a worker panic) can publish Failed.
+    fn collect_errors(&mut self) {
+        let errors = self.errors.get_mut().unwrap();
+        while let Ok(error) = errors.pop() {
+            self.last_error = Some(error);
+        }
     }
 
     pub(super) fn pop_error(&mut self) -> Option<AudioStreamError> {
         if self.state() == PlaybackState::Failed {
-            self.shared.error.take().map(|error| *error)
+            self.collect_errors();
+            self.last_error.take()
         } else {
             None
         }
@@ -95,16 +108,17 @@ impl StreamSoundHandle {
 pub(super) struct Shared {
     position: AtomicU64,
     state: AtomicU8,
-    error: OwnedSlot<AudioStreamError>,
 }
 
-impl Shared {
-    pub(super) fn stage_error(&self, error: AudioStreamError) {
-        drop(self.error.replace(Box::new(error)));
-    }
-
-    pub(super) fn discard_error(&self) {
-        drop(self.error.take());
+// Only seeks and loop edits can restart decoding, and both drain errors first.
+// Between drains there can be one active read, a queued reset, a reset in
+// progress, two unread commands, the new command and a terminal panic at most.
+pub(super) struct DecodeErrors(rtrb::Producer<AudioStreamError>);
+impl DecodeErrors {
+    pub(super) fn stage(&mut self, error: AudioStreamError) {
+        self.0
+            .push(error)
+            .expect("one failure per decoder generation");
     }
 }
 
@@ -169,7 +183,7 @@ pub(super) trait SampleWindow: Send + 'static {
     fn new(
         decoder: StreamDecoder,
         range: ReadRange,
-        shared: &Arc<Shared>,
+        errors: DecodeErrors,
         pump: &super::PcmPump,
     ) -> Result<Self, AudioStreamError>
     where
@@ -225,9 +239,9 @@ impl<W: SampleWindow> StreamSoundData<W> {
         let shared = Arc::new(Shared {
             position: AtomicU64::new((range.start as f64 / rate).to_bits()),
             state: AtomicU8::new(phase.state() as u8),
-            error: OwnedSlot::new(),
         });
-        let window = W::new(self.decoder, range, &shared, &self.pump)?;
+        let (tx, errors) = rtrb::RingBuffer::new(8);
+        let window = W::new(self.decoder, range, DecodeErrors(tx), &self.pump)?;
         let (commands, readers) = command_writers_and_readers();
         let volume = decibels(settings.volume);
         let pitch = PlaybackRate(f64::from(settings.pitch));
@@ -260,7 +274,15 @@ impl<W: SampleWindow> StreamSoundData<W> {
             commands: readers,
             shared: Arc::clone(&shared),
         };
-        Ok((sound, StreamSoundHandle { commands, shared }))
+        Ok((
+            sound,
+            StreamSoundHandle {
+                commands,
+                shared,
+                errors: std::sync::Mutex::new(errors),
+                last_error: None,
+            },
+        ))
     }
 }
 

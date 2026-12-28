@@ -3,11 +3,9 @@ use crate::{
     GamepadRumble, HapticCapability, InputSeatId, MAX_GAMEPAD_RUMBLE_DURATION,
     rumble::motor_strength,
 };
+use nara_app::{CueReconcileAction, PresentationCueLedger};
 use nara_ecs::{Res, ResMut, Resource};
-use std::{
-    collections::{BTreeMap, BTreeSet},
-    time::Duration,
-};
+use std::{collections::BTreeMap, time::Duration};
 #[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord, Hash)]
 pub struct HapticSourceId(pub u64);
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -121,7 +119,7 @@ pub struct HapticsMixer {
     plays: usize,
     speculative: bool,
     fenced: bool,
-    confirmed: BTreeSet<ConfirmedHapticId>,
+    confirmed: PresentationCueLedger<ConfirmedHapticId>,
     output: Vec<GamepadRumble>,
 }
 impl HapticsMixer {
@@ -210,12 +208,7 @@ impl HapticsMixer {
         }
     }
     fn stop(&mut self, target: HapticTarget, source: Option<HapticSourceId>) {
-        for (&id, d) in &mut self.devices {
-            if target.includes(id, d.seat) {
-                d.active
-                    .retain(|(a, _)| source.is_some_and(|s| s != a.source));
-            }
-        }
+        stop(&mut self.devices, target, source);
     }
     /// Sticky through host cleanup, even when the override is removed mid-frame.
     pub fn set_speculative(&mut self, speculative: bool) {
@@ -230,28 +223,14 @@ impl HapticsMixer {
             return false;
         }
         match command {
-            HapticCommand::Play(mut r) => {
-                r.duration = r.duration.min(MAX_GAMEPAD_RUMBLE_DURATION);
-                r.strong = motor_strength(r.strong);
-                r.weak = motor_strength(r.weak);
-                if r.duration.is_zero() || (r.strong == 0. && r.weak == 0.) {
-                    self.stop(r.target, Some(r.source));
-                    return true;
-                }
-                if self.plays >= 256 {
-                    return false;
-                }
-                self.plays += 1;
-                let mut accepted = false;
-                for (&id, d) in &mut self.devices {
-                    if r.target.includes(id, d.seat)
-                        && d.capability == HapticCapability::Available
-                        && self.preferences.get(&d.seat).is_none_or(|p| p.enabled)
-                    {
-                        accepted |= d.play(r, self.now);
-                    }
-                }
-                return accepted;
+            HapticCommand::Play(r) => {
+                return play(
+                    r,
+                    self.now,
+                    &mut self.plays,
+                    &mut self.devices,
+                    &self.preferences,
+                );
             }
             HapticCommand::StopSource { target, source } => self.stop(target, Some(source)),
             HapticCommand::StopTarget(target) => self.stop(target, None),
@@ -265,25 +244,32 @@ impl HapticsMixer {
         id: ConfirmedHapticId,
         mut request: HapticRequest,
     ) -> bool {
-        if self.suppressed() || self.confirmed.contains(&id) {
+        if self.suppressed() {
             return false;
         }
         request.source = id.source;
         request.target = HapticTarget::Seat(id.seat);
-        if !self.submit(HapticCommand::Play(request)) {
-            return false;
-        }
-        self.confirmed.insert(id)
+        self.confirmed.submit_confirmed(id, || {
+            play(
+                request,
+                self.now,
+                &mut self.plays,
+                &mut self.devices,
+                &self.preferences,
+            )
+            .then_some(())
+            .ok_or(())
+        }) == Ok(CueReconcileAction::AdmitConfirmed)
     }
     /// Retire only once the host can no longer deliver effects for this session.
     pub fn retire_session(&mut self, session: u64) {
-        self.confirmed.retain(|id| id.session != session);
+        self.confirmed.retire_where(|id| id.session == session);
     }
     /// Forget confirmed identities up to an irrevocable host watermark.
     /// The journal must guarantee no further delivery through that tick.
     pub fn retire_through(&mut self, session: u64, tick: u64) {
         self.confirmed
-            .retain(|id| id.session != session || id.tick > tick);
+            .retire_where(|id| id.session == session && id.tick <= tick);
     }
     pub fn begin_frame(&mut self, elapsed: Duration) {
         self.now = elapsed;
@@ -327,6 +313,43 @@ impl HapticsMixer {
     pub fn submissions(&self) -> &[GamepadRumble] {
         &self.output
     }
+}
+fn stop(devices: &mut BTreeMap<u64, Device>, target: HapticTarget, source: Option<HapticSourceId>) {
+    for (&id, d) in devices {
+        if target.includes(id, d.seat) {
+            d.active
+                .retain(|(a, _)| source.is_some_and(|s| s != a.source));
+        }
+    }
+}
+fn play(
+    mut r: HapticRequest,
+    now: Duration,
+    plays: &mut usize,
+    devices: &mut BTreeMap<u64, Device>,
+    preferences: &BTreeMap<InputSeatId, HapticPreferences>,
+) -> bool {
+    r.duration = r.duration.min(MAX_GAMEPAD_RUMBLE_DURATION);
+    r.strong = motor_strength(r.strong);
+    r.weak = motor_strength(r.weak);
+    if r.duration.is_zero() || (r.strong == 0. && r.weak == 0.) {
+        stop(devices, r.target, Some(r.source));
+        return true;
+    }
+    if *plays >= 256 {
+        return false;
+    }
+    *plays += 1;
+    let mut accepted = false;
+    for (&id, d) in devices {
+        if r.target.includes(id, d.seat)
+            && d.capability == HapticCapability::Available
+            && preferences.get(&d.seat).is_none_or(|p| p.enabled)
+        {
+            accepted |= d.play(r, now);
+        }
+    }
+    accepted
 }
 impl HapticTarget {
     fn includes(self, id: u64, seat: InputSeatId) -> bool {

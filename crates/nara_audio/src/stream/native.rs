@@ -1,10 +1,8 @@
 use std::{
-    cell::UnsafeCell,
-    mem::MaybeUninit,
     panic::{AssertUnwindSafe, catch_unwind},
     sync::{
         Arc, Mutex,
-        atomic::{AtomicBool, AtomicUsize, Ordering},
+        atomic::{AtomicBool, Ordering},
     },
     thread::{self, JoinHandle, Thread},
 };
@@ -17,7 +15,7 @@ use kira::{
 use super::{
     AudioStreamError, StreamDecoder,
     cooperative::DecodedWindow,
-    transport::{DecodeFailure, ReadRange, SampleWindow, Shared, cubic_sample},
+    transport::{DecodeErrors, DecodeFailure, ReadRange, SampleWindow, cubic_sample},
 };
 
 const BATCH_FRAMES: usize = 1_024;
@@ -159,65 +157,17 @@ struct Pcm {
     frames: [Frame; BATCH_FRAMES],
 }
 
-struct Queue {
-    slots: [UnsafeCell<MaybeUninit<PcmBatch>>; QUEUED_BATCHES],
-    write_idx: AtomicUsize,
-    read_idx: AtomicUsize,
-}
-
-// SAFETY: Only Producer writes a slot and only Consumer reads it. They acquire the other
-// endpoint's progress before accessing the slot and release their own progress afterward.
-unsafe impl Sync for Queue {}
-
-struct Producer(Arc<Queue>);
-struct Consumer(Arc<Queue>);
+struct Producer(rtrb::Producer<PcmBatch>);
+type Consumer = rtrb::Consumer<PcmBatch>;
 
 fn pcm_queue() -> (Producer, Consumer) {
-    let queue = Arc::new(Queue {
-        slots: std::array::from_fn(|_| UnsafeCell::new(MaybeUninit::uninit())),
-        write_idx: AtomicUsize::new(0),
-        read_idx: AtomicUsize::new(0),
-    });
-    (Producer(Arc::clone(&queue)), Consumer(queue))
+    let (tx, rx) = rtrb::RingBuffer::new(QUEUED_BATCHES);
+    (Producer(tx), rx)
 }
 
 impl Producer {
     fn try_publish(&mut self, batch: impl FnOnce() -> PcmBatch) -> bool {
-        let queue = &self.0;
-        let write = queue.write_idx.load(Ordering::Relaxed);
-        let read = queue.read_idx.load(Ordering::Acquire);
-        if write.wrapping_sub(read) == QUEUED_BATCHES {
-            return false;
-        }
-        let value = batch();
-        // SAFETY: The consumer has released this slot, or it has never been written.
-        unsafe { (*queue.slots[write % QUEUED_BATCHES].get()).write(value) };
-        queue
-            .write_idx
-            .store(write.wrapping_add(1), Ordering::Release);
-        true
-    }
-}
-
-impl Consumer {
-    fn pop(&mut self) -> Option<PcmBatch> {
-        let queue = &self.0;
-        let read = queue.read_idx.load(Ordering::Relaxed);
-        if read == queue.write_idx.load(Ordering::Acquire) {
-            return None;
-        }
-        // SAFETY: The producer initialized and released this slot, and cannot reuse it yet.
-        let batch = unsafe { (*queue.slots[read % QUEUED_BATCHES].get()).assume_init_read() };
-        queue
-            .read_idx
-            .store(read.wrapping_add(1), Ordering::Release);
-        Some(batch)
-    }
-
-    fn discard_published(&mut self) {
-        let queue = &self.0;
-        let write = queue.write_idx.load(Ordering::Acquire);
-        queue.read_idx.store(write, Ordering::Release);
+        !self.0.is_full() && self.0.push(batch()).is_ok()
     }
 }
 
@@ -256,7 +206,7 @@ impl NativeWindow {
         }
 
         for _ in 0..QUEUED_BATCHES {
-            let Some(batch) = self.batches.pop() else {
+            let Ok(batch) = self.batches.pop() else {
                 break;
             };
             self.worker.unpark();
@@ -278,7 +228,7 @@ impl SampleWindow for NativeWindow {
     fn new(
         decoder: StreamDecoder,
         range: ReadRange,
-        shared: &Arc<Shared>,
+        mut errors: DecodeErrors,
         _: &super::PcmPump,
     ) -> Result<Self, AudioStreamError> {
         // Prime the initial packet before admission so an invalid start cannot replace current BGM.
@@ -286,12 +236,11 @@ impl SampleWindow for NativeWindow {
         let (send, batches) = pcm_queue();
         let (requests, read_requests) = command_writer_and_reader();
         let state = Arc::new(DecoderState::default());
-        let shared = Arc::clone(shared);
         let worker = spawn_decoder(&state, move |state| {
             if let Err(_panic) = catch_unwind(AssertUnwindSafe(|| {
-                prefetch(window, send, read_requests, &state.stopping, &shared);
+                prefetch(window, send, read_requests, &state.stopping, &mut errors);
             })) {
-                shared.stage_error(AudioStreamError::DecoderPanicked);
+                errors.stage(AudioStreamError::DecoderPanicked);
                 state.panicked.store(true, Ordering::Release);
             }
         })?;
@@ -316,7 +265,9 @@ impl SampleWindow for NativeWindow {
         };
         self.previous = None;
         self.current = None;
-        self.batches.discard_published();
+        // Discard exactly the visible prefix. Later publications still carry their generation.
+        let ready = self.batches.slots();
+        self.batches.read_chunk(ready).unwrap().commit_all();
         self.requests.write(self.request);
         self.worker.unpark();
     }
@@ -348,7 +299,7 @@ fn prefetch(
     mut send: Producer,
     mut requests: CommandReader<ReadRequest>,
     stopping: &AtomicBool,
-    shared: &Shared,
+    errors: &mut DecodeErrors,
 ) {
     let mut generation = 0;
     let mut offset = 0;
@@ -356,7 +307,6 @@ fn prefetch(
     let mut pending = None;
     while !stopping.load(Ordering::Acquire) {
         if let Some(request) = requests.read() {
-            shared.discard_error();
             window.reset(request.range);
             generation = request.generation;
             offset = 0;
@@ -376,7 +326,7 @@ fn prefetch(
                     }
                 }
                 Err(error) => {
-                    shared.stage_error(error);
+                    errors.stage(error);
                     pending = Some(PcmBatch {
                         generation,
                         pcm: None,
@@ -422,7 +372,7 @@ mod tests {
     fn queue_exposes_only_committed_slots_and_preserves_fifo_at_capacity() {
         let (mut producer, mut consumer) = pcm_queue();
         assert!(producer.try_publish(|| {
-            assert!(consumer.pop().is_none());
+            assert!(consumer.pop().is_err());
             error_batch(0)
         }));
         for index in 1..QUEUED_BATCHES {
@@ -434,7 +384,7 @@ mod tests {
         for index in 1..=QUEUED_BATCHES {
             assert_eq!(consumer.pop().unwrap().generation, index as u64);
         }
-        assert!(consumer.pop().is_none());
+        assert!(consumer.pop().is_err());
     }
 
     #[test]

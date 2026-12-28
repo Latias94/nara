@@ -204,6 +204,9 @@ impl SoundData for MusicSound {
 
 impl Sound for MusicSound {
     fn on_start_processing(&mut self) {
+        if let Some(receiver) = &mut self.readers.streams {
+            receiver.discard_stale();
+        }
         if let Some(cues) = self.readers.cues.read() {
             if let Some(mut cue) = cues.immediate
                 && cue.order > self.applied

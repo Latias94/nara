@@ -24,7 +24,7 @@ const VOICE_SEND_FADE_SECONDS: f64 = 0.010;
 // Budget Kira's cache-padded triple buffer and the shared reservation for its lifetime.
 const VOICE_SEND_COMMAND_BYTES: usize = 1536;
 
-/// The main track renders child buses before their parents and renders send returns after all buses.
+/// The renderer processes send returns after all contributing buses.
 /// Bus faders record their gains and post-fader audio here so returns can apply the complete
 /// ancestry, including the current block's ducking and gain ramps.
 pub(in crate::mixer) struct SendRouting {
@@ -56,12 +56,11 @@ impl SendRouting {
         self: &Arc<Self>,
         index: usize,
         parent: Option<usize>,
-        capacity: usize,
     ) -> (SendTap, SendRouteControls) {
         self.buses[index]
             .parent
             .store(parent.unwrap_or(NO_PARENT), Ordering::Relaxed);
-        let (writers, routes) = (0..capacity)
+        let (writers, routes) = (0..self.revisions.len())
             .map(|_| {
                 let (writer, reader) = command_writer_and_reader();
                 (
@@ -298,14 +297,18 @@ impl SendTap {
         }
     }
 
-    pub(in crate::mixer) fn write(&self, index: usize, local_gain: f32, frame: Frame) {
+    pub(in crate::mixer) fn publish(
+        &mut self,
+        frames: &[Frame],
+        gains: &[f32; BLOCK_FRAMES],
+        duration: f64,
+        info: &Info,
+    ) {
         let bus = &self.routing.buses[self.index];
-        bus.local_gain[index].store(local_gain.to_bits(), Ordering::Relaxed);
-        write_frame(&bus.output[index], frame);
-    }
-
-    pub(in crate::mixer) fn publish(&mut self, duration: f64, info: &Info) {
-        let bus = &self.routing.buses[self.index];
+        for (index, &frame) in frames.iter().enumerate() {
+            bus.local_gain[index].store(gains[index].to_bits(), Ordering::Relaxed);
+            write_frame(&bus.output[index], frame);
+        }
         for (route, block) in self.routes.iter_mut().zip(&bus.routes) {
             route.level.update(duration, info);
             block.revision.store(route.revision, Ordering::Relaxed);
@@ -525,7 +528,7 @@ mod tests {
     #[test]
     fn rapid_zone_switches_keep_the_wet_sum_capped_on_every_sample() {
         let routing = Arc::new(SendRouting::new((0..3).map(|_| Arc::default()).collect()));
-        let (bus_tap, _) = routing.routes(0, None, 3);
+        let (bus_tap, _) = routing.routes(0, None);
         let (mut control, mut tap) = bus_tap
             .voice_bus(&DspBudget::new(0))
             .voice(send_levels([1.0, 0.0, 0.0]))

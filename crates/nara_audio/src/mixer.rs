@@ -1106,15 +1106,20 @@ impl BusMix {
         send_tap: Option<SendTap>,
         budget: &DspBudget,
     ) -> Self {
-        let (inserts, effects) = EffectChainControl::new(kind, budget);
-        let (fader, control) = BusFader::build(send_tap);
-        let meter = PeakMeter::default();
+        let (mix, inserts, mut fader) = Self::build(kind, budget);
+        fader.send_tap = send_tap;
         chain.push(inserts);
-        chain.push(fader);
-        chain.push(Box::new(meter.clone()));
-        Self {
+        chain.push(Box::new(fader));
+        chain.push(Box::new(mix.meter.clone()));
+        mix
+    }
+
+    fn build(kind: ChainKind, budget: &DspBudget) -> (Self, Box<dyn Effect>, BusFader) {
+        let (inserts, effects) = EffectChainControl::new(kind, budget);
+        let (fader, control) = BusFader::build();
+        let mix = Self {
             fader: control,
-            meter,
+            meter: PeakMeter::default(),
             effects,
             settings: AudioBusSettings {
                 volume: 1.0,
@@ -1122,7 +1127,8 @@ impl BusMix {
                 soloed: false,
             },
             audible: true,
-        }
+        };
+        (mix, inserts, fader)
     }
 
     fn apply_gain(&mut self, fade: Option<Duration>) {

@@ -13,7 +13,6 @@ use kira::{
 use crate::{
     FilterMode,
     dsp::{FilterBuilder, FilterHandle},
-    handoff::OwnedSlot,
     spatial::OcclusionLowPass,
 };
 
@@ -109,7 +108,6 @@ pub(super) struct VoiceStatus {
     priority: AtomicU8,
     realtime: AtomicBool,
     use_virtual_pause: bool,
-    pending_send_tap: OwnedSlot<VoiceSendTap>,
 }
 
 impl VoiceStatus {
@@ -146,6 +144,11 @@ impl VoiceActivity {
     }
 }
 
+struct PendingSend {
+    bus: VoiceSendBus,
+    writer: std::sync::Mutex<rtrb::Producer<Box<VoiceSendTap>>>,
+}
+
 pub(crate) struct RoutedVoice<H> {
     pub(crate) handle: H,
     pub(crate) reconcile: kira::command::CommandWriter<Option<(u32, u32)>>,
@@ -153,7 +156,7 @@ pub(crate) struct RoutedVoice<H> {
     pause_gate: PauseGate,
     status: Arc<VoiceStatus>,
     filter: Option<FilterHandle>,
-    send_bus: Option<VoiceSendBus>,
+    pending_send: Option<PendingSend>,
     send_control: Option<VoiceSendControl>,
 }
 
@@ -210,15 +213,18 @@ impl<H> RoutedVoice<H> {
         if let Some(control) = &mut self.send_control {
             control.write(levels);
         } else if self.status.active() && has_wet_send(&levels) {
-            let Some(bus) = &self.send_bus else {
+            let Some(pending) = &self.pending_send else {
                 return true;
             };
             // This voice has already started dry. Its first wet update ramps in normally.
-            let Some((mut control, tap)) = bus.voice(SpatialSendLevels::default()) else {
+            let Some((mut control, tap)) = pending.bus.voice(SpatialSendLevels::default()) else {
                 return false;
             };
             control.write(levels);
-            drop(self.status.pending_send_tap.replace(tap));
+            // Consume the sole writer. The tap travels back with the retired sound even
+            // when it never rendered a block.
+            let writer = self.pending_send.take().unwrap().writer;
+            writer.into_inner().unwrap().push(tap).expect("first tap");
             self.send_control = Some(control);
         }
         true
@@ -302,7 +308,6 @@ impl VoiceSlots {
             priority: AtomicU8::new(config.priority.unwrap_or(u8::MAX)),
             realtime: AtomicBool::new(config.clock_mode == Some(AudioClockMode::Realtime)),
             use_virtual_pause: config.clock_mode.is_some(),
-            pending_send_tap: OwnedSlot::new(),
         });
         // The player can gain an occlusion component after starting. Build its filter once.
         let (effect, filter) = config
@@ -322,6 +327,19 @@ impl VoiceSlots {
             .zip(config.spatial_sends.filter(has_wet_send))
             .and_then(|(bus, levels)| bus.voice(levels))
             .unzip();
+        let (pending_send, pending_tap) = send_bus
+            .filter(|_| send_tap.is_none())
+            .map(|bus| {
+                let (tx, rx) = rtrb::RingBuffer::new(1);
+                (
+                    PendingSend {
+                        bus: bus.clone(),
+                        writer: std::sync::Mutex::new(tx),
+                    },
+                    rx,
+                )
+            })
+            .unzip();
         let (reconcile, reader) = kira::command::command_writer_and_reader();
         let sound = RoutedSound {
             reader,
@@ -333,6 +351,7 @@ impl VoiceSlots {
             audible: self.audible.clone(),
             paused: false,
             release: 1.,
+            pending_tap,
             send_tap,
         };
         let id = control
@@ -350,7 +369,7 @@ impl VoiceSlots {
             pause_gate: self.pause_gate.clone(),
             status,
             filter,
-            send_bus: send_bus.cloned(),
+            pending_send,
             send_control,
         })
     }
@@ -366,6 +385,7 @@ struct RoutedSound {
     audible: Arc<AtomicBool>,
     paused: bool,
     release: f32,
+    pending_tap: Option<rtrb::Consumer<Box<VoiceSendTap>>>,
     send_tap: Option<Box<VoiceSendTap>>,
 }
 
@@ -388,7 +408,7 @@ impl Sound for RoutedSound {
         if self.send_tap.is_none() && self.status.active() {
             // The control thread publishes at most one tap for this voice. Move it here so the
             // retirement queue returns it to the control thread with the sound.
-            self.send_tap = self.status.pending_send_tap.take();
+            self.send_tap = self.pending_tap.as_mut().and_then(|rx| rx.pop().ok());
         }
         if let Some(tap) = &mut self.send_tap {
             tap.read_commands();
@@ -437,10 +457,7 @@ impl Sound for RoutedSound {
 
 impl Drop for RoutedSound {
     fn drop(&mut self) {
-        // Reclaim a tap published just before the voice ended or was replaced, even if the
-        // control handle still holds the status. Routed sounds retire through the retirement queue.
         self.status.retired.store(true, Ordering::Release);
         self.status.end(FINISHED);
-        drop(self.status.pending_send_tap.take());
     }
 }

@@ -39,12 +39,8 @@ impl GraphRenderer {
         }
         for plan in self.previous.iter_mut().chain(&mut self.active) {
             for n in &mut plan.nodes {
-                for effect in &mut n.effects {
-                    effect.on_start_processing();
-                }
-                if let Some(tap) = &mut n.tap {
-                    tap.read_commands();
-                }
+                n.inserts.on_start_processing();
+                n.fader.on_start_processing();
             }
             let mut changed = false;
             plan.updates.update(
@@ -208,7 +204,7 @@ impl ActiveGraph {
                     }
                     let mut sample = if pre { src.pre[j] } else { src.post[j] };
                     for &parent in &edge.ancestors {
-                        sample *= f32::from_bits(get(parent).gains[j].load(Ordering::Relaxed));
+                        sample *= get(parent).fader.gains[j];
                     }
                     let sample = edge.delay.push(sample);
                     if edge.kind == GraphEdgeKind::Sidechain {
@@ -247,32 +243,18 @@ impl ActiveGraph {
                     }
                 }
             }
-            node.effects[0].process(buf, dt, info);
+            node.inserts.process(buf, dt, info);
             for (y, g) in buf.iter_mut().zip(duck) {
                 *y *= g;
             }
             node.reduction
                 .store(duck[len - 1].to_bits(), Ordering::Relaxed);
             node.pre[..len].copy_from_slice(buf);
-            for effect in &mut node.effects[1..] {
-                effect.process(buf, dt, info);
-            }
-            // Descendant post-path sends and spatial taps also inherit this
-            // node's duck envelope. The fader has already applied its own gain.
-            for (gain, reduction) in node.gains.iter().zip(duck).take(len) {
-                if reduction != 1. {
-                    let local = f32::from_bits(gain.load(Ordering::Relaxed));
-                    gain.store((local * reduction).to_bits(), Ordering::Relaxed);
-                }
+            node.fader.apply(buf, dt, info, &duck, current);
+            if let Some(meter) = &mut node.meter {
+                meter.process(buf, dt, info);
             }
             node.post[..len].copy_from_slice(buf);
-            if current && let Some(tap) = &mut node.tap {
-                for (j, &x) in buf.iter().enumerate() {
-                    let gain = f32::from_bits(node.gains[j].load(Ordering::Relaxed));
-                    tap.write(j, gain, x);
-                }
-                tap.publish(dt * len as f64, info);
-            }
             if master {
                 out.copy_from_slice(buf);
             }
