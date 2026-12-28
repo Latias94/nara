@@ -26,7 +26,9 @@ pub use project_dependencies::{ImportDependencyIo, ProjectImportSource};
 pub const DEFAULT_SOURCE_LIMIT: usize = 256 * 1024 * 1024;
 
 /// Converts a source asset into the products it publishes for one target.
-pub trait AssetImporter: Send + Sync + 'static {
+/// The concrete implementation identity is available through [`std::any::Any`]
+/// for comparing registrations within a process. Only IDs and versions go on disk.
+pub trait AssetImporter: Send + Sync + std::any::Any {
     /// The case-sensitive importer ID written in the source's `.meta` file.
     fn id(&self) -> &str;
 
@@ -498,6 +500,16 @@ impl ImporterRegistry {
                 expected: ctx.source_id(),
                 actual: bundle.source_id(),
             });
+        }
+        for product in bundle.products() {
+            if let Some(limit) = product.kind.default_max_product_bytes()
+                && product.bytes.len() > limit
+            {
+                return Err(ImportError::adapter(std::io::Error::new(
+                    std::io::ErrorKind::FileTooLarge,
+                    format!("{:?} product exceeds {limit} bytes", product.kind),
+                )));
+            }
         }
         Ok(bundle)
     }

@@ -99,6 +99,8 @@ impl From<Cancelled> for InspectError {
 
 pub struct Inspection {
     #[cfg(feature = "delivery")]
+    pub(crate) metadata_only: bool,
+    #[cfg(feature = "delivery")]
     pub(crate) contracts: Option<crate::ProductContractRegistry>,
     #[cfg(feature = "delivery")]
     pub(crate) importers: std::sync::Arc<nara_asset::ImporterRegistry>,
@@ -151,6 +153,8 @@ impl Inspection {
         Self {
             #[cfg(feature = "delivery")]
             contracts: None,
+            #[cfg(feature = "delivery")]
+            metadata_only: session.is_metadata_only(),
             directory: session.directory().clone(),
             asset_root: session.asset_root().clone(),
             #[cfg(feature = "delivery")]

@@ -186,7 +186,7 @@ impl CookInputs {
         } else {
             external_importers
         };
-        import.admit(id, database, primary, tools, Some(&index.importers))?;
+        import.admit(id, database, primary, tools, Some(index))?;
         let source = index.source();
         let companions = import
             .companions
@@ -295,6 +295,13 @@ impl CookInputs {
     }
 }
 
+pub(super) fn check_archive_kinds(archive: &NpakArchive) -> io::Result<()> {
+    for entry in archive.entries() {
+        super::product_validation::ensure_available(entry.kind).map_err(invalid)?;
+    }
+    Ok(())
+}
+
 fn primary_kind(archive: &NpakArchive, id: AssetId) -> io::Result<NpakEntryKind> {
     archive
         .entry(id)
@@ -309,7 +316,7 @@ impl ObservedImport {
         database: &ProjectAssetDatabase,
         primary: NpakEntryKind,
         external_importers: &ExternalImporters,
-        host: Option<&nara_asset::ImporterRegistry>,
+        inspection: Option<&Inspection>,
     ) -> io::Result<()> {
         let meta = database
             .record_for_path(&self.entry)
@@ -325,12 +332,19 @@ impl ObservedImport {
                 self.entry
             )));
         }
+        super::product_validation::ensure_importer_available(meta.importer()).map_err(|_| {
+            io::Error::new(
+                io::ErrorKind::InvalidData,
+                super::assets::importers::ImportMismatch::Disabled(meta.importer().into()),
+            )
+        })?;
+        super::product_validation::ensure_available(primary).map_err(invalid)?;
         verify_importer(
             self.origin,
             meta.importer(),
             &self.version,
             external_importers.get(meta.importer()),
-            host,
+            inspection,
         )
         .map_err(|cause| io::Error::new(io::ErrorKind::InvalidData, cause))
     }
@@ -415,15 +429,19 @@ pub fn import_bake_model(
     asset: crate::source::IndexedAsset<'_>,
 ) -> Result<(nara_asset::ImportedBundle, BakeDependencies), super::DeliveryError> {
     use super::DeliveryError;
-    use nara_asset::{AssetPathScope, ImportContext, ImporterRegistry};
+    use nara_asset::{AssetPathScope, ImportContext};
 
     let error = |error: nara_asset::ImportError| DeliveryError::AssetImport {
         id: asset.id(),
         path: asset.path().into(),
         source: Box::new(error),
     };
-    let mut importers = ImporterRegistry::new();
-    nara_import_baozi::register(&mut importers)?;
+    if asset.meta().importer() != nara_asset::MODEL_IMPORTER {
+        return Err(error(nara_asset::ImportError::UnknownImporter(
+            asset.meta().importer().into(),
+        )));
+    }
+    let importers = super::stock_importers()?;
     let adapter = importers.resolve(asset.meta()).map_err(error)?;
     let source = index.source();
     let bytes = asset
@@ -818,6 +836,19 @@ max_stderr_bytes=128
     std::fs::write(assets.join("item.used"), b"item").unwrap();
     std::fs::write(assets.join("item.used.meta"), &sidecar).unwrap();
     let index = Inspection::open_metadata_only(root).unwrap();
+    let inspect = || {
+        crate::project::AuthoringSession::open_with_trust(
+            root,
+            crate::process::ProjectTrust::Trusted,
+        )
+        .unwrap()
+        .inspect()
+        .unwrap()
+    };
+    let current = inspect();
+    std::fs::write(root.join("used"), b"earlier tool").unwrap();
+    let stale = inspect();
+    std::fs::write(root.join("used"), b"original").unwrap();
     let entry = AssetSourcePath::new("assets/item.used").unwrap();
     let mut inputs = CookInputs::default();
     inputs.record_source(&entry, id, &sidecar, b"item");
@@ -852,7 +883,21 @@ max_stderr_bytes=128
             inputs,
         },
     };
-    let check = || verified.record_dependencies(&index, id, &mut BakeDependencies::default());
+    let record = |index: &Inspection| {
+        verified.record_dependencies(index, id, &mut BakeDependencies::default())
+    };
+    record(&current).unwrap();
+    assert!(
+        matches!(record(&stale), Err(super::DeliveryError::RecookRequired(error)) if error.to_string().contains("version changed"))
+    );
+    let missing = crate::project::AuthoringSession::open_source_only(root)
+        .unwrap()
+        .inspect()
+        .unwrap();
+    assert!(
+        matches!(record(&missing), Err(super::DeliveryError::RecookRequired(error)) if error.to_string().contains("missing External"))
+    );
+    let check = || record(&index);
     std::fs::remove_file(root.join("unused")).unwrap();
     check().unwrap();
     std::fs::write(root.join("used"), b"drift").unwrap();

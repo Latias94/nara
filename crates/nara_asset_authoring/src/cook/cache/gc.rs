@@ -1,4 +1,5 @@
 use std::{
+    collections::BTreeMap,
     fs::TryLockError,
     io,
     path::Path,
@@ -44,10 +45,31 @@ pub struct ImportCacheGcReport {
     pub skipped_entries: usize,
 }
 
-struct Candidate {
+// Maintain eviction order while visiting, so shutdown never waits for a
+// whole-directory sort under the coordination lock. Staging files come first.
+#[derive(PartialEq, Eq, PartialOrd, Ord)]
+struct EvictionKey {
+    bundle: bool,
+    modified: SystemTime,
     name: String,
-    entry: CacheEntry,
-    staging: bool,
+}
+
+#[derive(Default)]
+struct Candidates {
+    sizes: BTreeMap<EvictionKey, u64>,
+    retained: u128,
+}
+
+impl Candidates {
+    fn insert(&mut self, name: String, entry: CacheEntry, staging: bool) {
+        let key = EvictionKey {
+            bundle: !staging,
+            modified: entry.modified,
+            name,
+        };
+        let previous = self.sizes.insert(key, entry.bytes).unwrap_or_default();
+        self.retained = self.retained - u128::from(previous) + u128::from(entry.bytes);
+    }
 }
 
 impl ImportCache {
@@ -101,91 +123,81 @@ fn try_prune_directory(
         Err(TryLockError::WouldBlock) => return Ok(None),
         Err(TryLockError::Error(error)) => return Err(error),
     }
-    let mut candidates = Vec::new();
+    let mut candidates = Candidates::default();
     if stop() {
         return Err(io::ErrorKind::Interrupted.into());
     }
-    for entry in directory.read_dir()? {
+    directory.visit_dir_entries(|directory, entry| {
         if stop() {
             return Err(io::ErrorKind::Interrupted.into());
         }
         if entry.name == LOCK_FILE {
-            continue;
+            return Ok(());
         }
         report.scanned_entries += 1;
         let name = match entry.name.into_string() {
             Ok(name) if !entry.is_dir => name,
             _ => {
                 report.skipped_entries += 1;
-                continue;
+                return Ok(());
             }
         };
         let staging = is_staging_filename(&name);
         if (staging || is_bundle_filename(&name))
             && let Ok(entry) = directory.file_entry(&name)
         {
-            candidates.push(Candidate {
-                name,
-                entry,
-                staging,
-            });
+            candidates.insert(name, entry, staging);
         } else {
             report.skipped_entries += 1;
         }
-    }
+        Ok(())
+    })?;
     sweep(
-        &mut candidates,
+        candidates,
         policy,
         SystemTime::now(),
         &mut report,
         stop,
-        |candidate| {
-            directory.remove_file_entry(&candidate.name, candidate.entry, candidate.staging)
-        },
+        |name, entry, staging| directory.remove_file_entry(name, entry, staging),
     )?;
     Ok(Some(report))
 }
 
 fn sweep(
-    candidates: &mut [Candidate],
+    candidates: Candidates,
     policy: ImportCacheGcPolicy,
     now: SystemTime,
     report: &mut ImportCacheGcReport,
     mut stop: impl FnMut() -> bool,
-    mut remove: impl FnMut(&Candidate) -> io::Result<bool>,
+    mut remove: impl FnMut(&str, CacheEntry, bool) -> io::Result<bool>,
 ) -> io::Result<()> {
     if stop() {
         return Err(io::ErrorKind::Interrupted.into());
     }
-    let mut retained: u128 = candidates
-        .iter()
-        .map(|candidate| u128::from(candidate.entry.bytes))
-        .sum();
+    let mut retained = candidates.retained;
     let mut reclaimed = 0u128;
-    candidates.sort_unstable_by(|left, right| {
-        (!left.staging, left.entry.modified, &left.name).cmp(&(
-            !right.staging,
-            right.entry.modified,
-            &right.name,
-        ))
-    });
-    for candidate in candidates {
+    for (key, bytes) in candidates.sizes {
         if stop() {
             return Err(io::ErrorKind::Interrupted.into());
         }
-        let age = now.duration_since(candidate.entry.modified).ok();
-        let eligible = if candidate.staging {
+        let entry = CacheEntry {
+            bytes,
+            modified: key.modified,
+        };
+        let staging = !key.bundle;
+        let age = now.duration_since(entry.modified).ok();
+        let eligible = if staging {
             age.is_some_and(|age| age >= STAGING_GRACE)
         } else {
             retained > u128::from(policy.max_bytes)
                 || age.zip(policy.max_age).is_some_and(|(age, max)| age > max)
         };
         if !eligible {
-            report.skipped_entries += usize::from(candidate.staging);
+            report.skipped_entries += usize::from(staging);
             continue;
         }
-        let bytes = u128::from(candidate.entry.bytes);
-        match remove(candidate) {
+        let bytes = u128::from(bytes);
+        match remove(&key.name, entry, staging) {
             Ok(true) => {
                 retained -= bytes;
                 reclaimed += bytes;

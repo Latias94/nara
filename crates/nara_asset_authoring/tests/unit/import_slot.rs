@@ -203,8 +203,13 @@ mod preview {
     }
 
     fn rejected(result: Result<ImportedBundle, ProjectImportError>, kind: NpakEntryKind) {
-        let Err(ProjectImportError::ReadProduct { source, .. }) = result else {
-            panic!("missing {kind:?} rejection")
+        let source = match result {
+            Err(ProjectImportError::ReadProduct { source, .. }) => source,
+            Err(ProjectImportError::ImportProduct {
+                source: crate::ImportError::Adapter(error),
+                ..
+            }) => *error.downcast::<io::Error>().unwrap(),
+            _ => panic!("missing {kind:?} rejection"),
         };
         assert_eq!(source.kind(), io::ErrorKind::FileTooLarge);
         assert_eq!(
@@ -226,6 +231,40 @@ mod preview {
                 assert_eq!(calls.load(Ordering::SeqCst), 3);
             }
         }
+    }
+
+    #[test]
+    fn contended_shared_cache_still_warms_local_cache_after_slow_import() {
+        let l2 = tempfile::tempdir().unwrap();
+        let _lock = hold_lock(l2.path());
+        let shared = ProjectWorkspaceLayout::new(l2.path()).import_cache_dir();
+        let local = tempfile::tempdir().unwrap();
+        let cache = ImportCache::new(local.path())
+            .unwrap()
+            .best_effort()
+            .with_shared_ddc(SharedDdcConfig::read_write(shared));
+        let (imports, calls) = imports(|id| {
+            std::thread::sleep(Duration::from_millis(50));
+            small(id)
+        });
+        let mut stop = || false;
+        let mut options = ImportCacheOptions::new(&mut stop);
+        options.lock_timeout = Some(Duration::from_millis(5));
+        for expected in [false, true] {
+            let (_, _, hit) = cache
+                .get_or_import_bundle_bounded(
+                    &imports.registry,
+                    b"source",
+                    &ImportContext::new(&meta(), "host"),
+                    &mut options,
+                )
+                .unwrap();
+            assert_eq!(hit, expected);
+            assert_eq!(options.lock_timeout, Some(Duration::from_millis(5)));
+        }
+        assert_eq!(calls.load(Ordering::SeqCst), 1);
+        assert_eq!(cache.stats().l1_hits, 1);
+        assert_eq!(cache.publish_failures(), 0);
     }
 
     #[test]

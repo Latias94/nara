@@ -168,12 +168,14 @@ fn check_type(file: &File, directory: bool) -> io::Result<()> {
     Ok(())
 }
 
-pub(super) fn read_dir(directory: &File) -> io::Result<Vec<SafeDirEntry>> {
+pub(super) fn visit_dir_entries(
+    directory: &File,
+    mut visit: impl FnMut(SafeDirEntry) -> io::Result<()>,
+) -> io::Result<()> {
     #[repr(align(8))]
     struct DirectoryBuffer([u8; 8192]);
 
     let mut buffer = DirectoryBuffer([0; 8192]);
-    let mut entries = Vec::new();
     let mut restart = true;
     loop {
         let mut result = IO_STATUS_BLOCK::default();
@@ -195,7 +197,7 @@ pub(super) fn read_dir(directory: &File) -> io::Result<Vec<SafeDirEntry>> {
             )
         };
         if status == STATUS_NO_MORE_FILES || (restart && status == STATUS_NO_SUCH_FILE) {
-            return Ok(entries);
+            return Ok(());
         }
         if status < 0 {
             return Err(status_error(status));
@@ -204,12 +206,15 @@ pub(super) fn read_dir(directory: &File) -> io::Result<Vec<SafeDirEntry>> {
             .0
             .get(..result.Information)
             .ok_or_else(invalid_directory_record)?;
-        read_directory_records(records, &mut entries)?;
+        read_directory_records(records, &mut visit)?;
         restart = false;
     }
 }
 
-fn read_directory_records(mut records: &[u8], entries: &mut Vec<SafeDirEntry>) -> io::Result<()> {
+fn read_directory_records(
+    mut records: &[u8],
+    visit: &mut impl FnMut(SafeDirEntry) -> io::Result<()>,
+) -> io::Result<()> {
     type Record = FILE_DIRECTORY_INFORMATION;
     const NAME_OFFSET: usize = offset_of!(Record, FileName);
 
@@ -235,10 +240,10 @@ fn read_directory_records(mut records: &[u8], entries: &mut Vec<SafeDirEntry>) -
             .collect();
         let dot = u16::from(b'.');
         if wide != [dot] && wide != [dot, dot] {
-            entries.push(SafeDirEntry {
+            visit(SafeDirEntry {
                 name: OsString::from_wide(&wide),
                 is_dir: attributes & FILE_ATTRIBUTE_DIRECTORY != 0,
-            });
+            })?;
         }
         if next == 0 {
             return Ok(());

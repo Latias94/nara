@@ -81,8 +81,10 @@ fn open_error(error: Errno) -> io::Error {
     }
 }
 
-pub(super) fn read_dir(directory: &File) -> io::Result<Vec<SafeDirEntry>> {
-    let mut entries = Vec::new();
+pub(super) fn visit_dir_entries(
+    directory: &File,
+    mut visit: impl FnMut(SafeDirEntry) -> io::Result<()>,
+) -> io::Result<()> {
     for entry in Dir::read_from(directory)? {
         let entry = entry?;
         let name = entry.file_name();
@@ -97,12 +99,12 @@ pub(super) fn read_dir(directory: &File) -> io::Result<Vec<SafeDirEntry>> {
             },
             kind => kind,
         };
-        entries.push(SafeDirEntry {
+        visit(SafeDirEntry {
             name: OsStr::from_bytes(name.to_bytes()).to_owned(),
             is_dir: kind == FileType::Directory,
-        });
+        })?;
     }
-    Ok(entries)
+    Ok(())
 }
 
 pub(super) type FileId = (u64, u64);

@@ -201,6 +201,7 @@ pub fn sprite_slice(request: &SpriteSliceRequest) -> Result<SpriteSliceReport, S
             &[(request.output.clone(), flipbook_ron.as_bytes().to_vec())],
             request.overwrite,
             None,
+            None,
         )?;
     }
     Ok(SpriteSliceReport {
@@ -424,14 +425,20 @@ struct AtlasManifest {
     layers: BTreeMap<String, Vec<String>>,
 }
 
+#[derive(Default)]
+struct PriorAtlas {
+    pages: BTreeSet<String>,
+    manifest_hash: Option<blake3::Hash>,
+}
+
 // A filename prefix alone never establishes ownership of source artwork.
-fn generated_pages(root: &SafeDir, stem: &str) -> Result<BTreeSet<String>, SpriteToolError> {
+fn generated_pages(root: &SafeDir, stem: &str) -> Result<PriorAtlas, SpriteToolError> {
     let Some(mut file) = optional_not_found(root.open_file(&format!("{stem}.json")))? else {
-        return Ok(BTreeSet::new());
+        return Ok(PriorAtlas::default());
     };
     let bytes = read_bounded(&mut file, MAX_MANIFEST_BYTES).map_err(bounded_io)?;
     let Ok(manifest) = serde_json::from_slice::<AtlasManifest>(&bytes) else {
-        return Ok(BTreeSet::new());
+        return Ok(PriorAtlas::default());
     };
     let valid_frame = |frame: &SpriteAtlasFrame| {
         let [x, y, w, h] = frame.pixel_rect;
@@ -449,9 +456,16 @@ fn generated_pages(root: &SafeDir, stem: &str) -> Result<BTreeSet<String>, Sprit
         || manifest.frames.len() > MAX_SPRITES
         || manifest.frames.is_empty()
         || !manifest.frames.iter().all(valid_frame)
+        || manifest
+            .frames
+            .iter()
+            .map(|frame| frame.page_index)
+            .collect::<BTreeSet<_>>()
+            .len()
+            != manifest.pages.len()
         || !manifest.layers.contains_key("albedo")
     {
-        return Ok(BTreeSet::new());
+        return Ok(PriorAtlas::default());
     }
     let mut names = BTreeSet::new();
     for (role, files) in manifest.layers {
@@ -460,25 +474,28 @@ fn generated_pages(root: &SafeDir, stem: &str) -> Result<BTreeSet<String>, Sprit
             "normal" => "_normal",
             "emissive" => "_emissive",
             "orm" => "_orm",
-            _ => return Ok(BTreeSet::new()),
+            _ => return Ok(PriorAtlas::default()),
         };
         if files.len() != manifest.pages.len() {
-            return Ok(BTreeSet::new());
+            return Ok(PriorAtlas::default());
         }
         for (i, name) in files.into_iter().enumerate() {
             if name != format!("{stem}_page{i}{suffix}.png") {
-                return Ok(BTreeSet::new());
+                return Ok(PriorAtlas::default());
             }
             names.insert(name);
         }
     }
-    Ok(names)
+    Ok(PriorAtlas {
+        pages: names,
+        manifest_hash: Some(blake3::hash(&bytes)),
+    })
 }
 
 fn scan(
     root: &mut SafeDir,
     output: Option<&SafeDir>,
-    generated: &BTreeSet<String>,
+    generated: Option<&BTreeSet<String>>,
 ) -> Result<BTreeMap<String, Sources>, SpriteToolError> {
     // Keep only the active ancestors' enumerations, not every sibling subtree.
     let mut dirs = vec![(
@@ -517,7 +534,7 @@ fn scan(
             && entry
                 .name
                 .to_str()
-                .is_some_and(|name| generated.contains(name))
+                .is_some_and(|name| generated.is_some_and(|pages| pages.contains(name)))
         {
             continue;
         }
@@ -690,20 +707,20 @@ pub fn sprite_atlas(request: &SpriteAtlasRequest) -> Result<SpriteAtlasReport, S
         ));
     }
     let mut root = SafeDir::open_root(&request.source_dir)?;
-    let output = optional_not_found(SafeDir::open_root(&request.output_dir))?;
+    let mut output = optional_not_found(SafeDir::open_root(&request.output_dir))?;
     let same_dir = output
         .as_ref()
         .map(|out| out.is_same_directory(&root))
         .transpose()?
         .unwrap_or(false);
-    let generated = if same_dir {
+    let prior = if let Some(out) = output.as_mut() {
         // An interrupted publication may have withdrawn the old manifest.
-        publish::recover_before_scan(&mut root, request.dry_run).map_err(bounded_io)?;
-        generated_pages(&root, stem)?
+        publish::recover_before_scan(out, request.dry_run).map_err(bounded_io)?;
+        generated_pages(out, stem)?
     } else {
-        BTreeSet::new()
+        PriorAtlas::default()
     };
-    let sources = scan(&mut root, output.as_ref(), &generated)?;
+    let sources = scan(&mut root, output.as_ref(), same_dir.then_some(&prior.pages))?;
     let inputs = inputs(&root, sources, request, &mut hygiene)?;
     let side = request.max_page_size.min(MAX_ATLAS_PAGE_SIDE);
     let atlas = pack_source_pages(
@@ -786,7 +803,7 @@ pub fn sprite_atlas(request: &SpriteAtlasRequest) -> Result<SpriteAtlasReport, S
         for (i, page) in images.iter().enumerate() {
             let filename = format!("{stem}_page{i}{suffix}.png");
             if same_dir
-                && !generated.contains(&filename)
+                && !prior.pages.contains(&filename)
                 && optional_not_found(root.file_entry(&filename))?.is_some()
             {
                 return Err(invalid(&format!(
@@ -815,7 +832,7 @@ pub fn sprite_atlas(request: &SpriteAtlasRequest) -> Result<SpriteAtlasReport, S
             request.output_dir.join(format!("{stem}.json")),
             manifest.as_bytes().to_vec(),
         ));
-        publish(&files, request.overwrite, output.as_ref()).map_err(bounded_io)?;
+        publish(&files, request.overwrite, output.as_ref(), Some(&prior)).map_err(bounded_io)?;
     }
     Ok(SpriteAtlasReport {
         pages,

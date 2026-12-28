@@ -107,24 +107,12 @@ impl Cooker {
         options: &mut ImportCacheOptions<'_>,
     ) -> Result<(ImportedBundle, bool), DeliveryError> {
         let importer = asset.meta.importer();
-        #[cfg(not(feature = "3d"))]
-        if matches!(
-            importer,
-            nara_asset::SHADER_GRAPH_IMPORTER | nara_asset::VFX_GRAPH_IMPORTER
-        ) {
-            return Err(asset.error("graph importers require the 3d Cook feature"));
-        }
-        #[cfg(not(feature = "gameplay"))]
-        if importer == nara_asset::GAMEPLAY_IMPORTER {
-            return Err(asset.import_error(ImportError::UnknownImporter(
-                "nara.gameplay requires the gameplay Cook feature".into(),
-            )));
-        }
-        #[cfg(not(feature = "ai"))]
-        if importer == nara_asset::AI_IMPORTER {
-            return Err(asset.import_error(ImportError::UnknownImporter(
-                "nara.ai requires the ai Cook feature".into(),
-            )));
+        if let Err(reason) =
+            crate::delivery::product_validation::ensure_importer_available(importer)
+        {
+            return Err(asset.import_error(ImportError::UnknownImporter(format!(
+                "{importer}: {reason}"
+            ))));
         }
         // Scene documents need the project Schema catalog and prefab graph before wire encoding.
         if importer == SCENE_IMPORTER {
@@ -256,6 +244,12 @@ impl Cooker {
         if let Some(inputs) = inputs
             && importer != BAKED_SCENE_IMPORTER
         {
+            // Receipts cover the whole bundle. Metadata-only dependency walks do
+            // not produce receipts and can traverse undecoded character products.
+            for product in bundle.products() {
+                crate::delivery::product_validation::ensure_available(product.kind)
+                    .map_err(|reason| asset.error(reason))?;
+            }
             inputs.record_dependencies(
                 asset.record.path(),
                 asset.id,

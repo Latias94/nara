@@ -47,6 +47,24 @@ const EDITED_LIFT_Y: f32 = 1.25;
 const MIDPOINT: Duration = Duration::from_millis(500);
 
 #[test]
+fn independent_baozi_registration_can_record_live_bake_dependencies() {
+    use nara_cook::project::{AuthoringSession, read_manifest_config};
+    let project = tempfile::tempdir().unwrap();
+    let root = project.path();
+    fixture::write_project(root).unwrap();
+    let mut registry = ImporterRegistry::new();
+    nara_import_baozi::register(&mut registry).unwrap();
+    let index =
+        AuthoringSession::with_importers(root, read_manifest_config(root).unwrap(), registry)
+            .unwrap()
+            .inspect()
+            .unwrap();
+    let asset = index.resolve(fixture::GLTF_ID).unwrap();
+    let (bundle, _) = nara_cook::delivery::import_bake_model(&index, asset).unwrap();
+    assert_eq!(bundle.primary().kind, NpakEntryKind::Model);
+}
+
+#[test]
 fn check_reports_missing_baozi_sidecars_and_fixes_them_on_request() {
     let project = tempfile::tempdir().unwrap();
     let root = project.path();
