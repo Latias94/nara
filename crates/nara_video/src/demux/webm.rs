@@ -30,7 +30,10 @@ pub struct Packet {
     pub track: u32,
     pub keyframe: bool,
     pub pts_us: i64,
-    pub duration_us: u64,
+    pub duration_us: Option<u64>,
+    /// Signed Matroska DiscardPadding on the affected edge of a block.
+    pub discard_padding_ns: i64,
+    pub lace_index: u16,
     pub data: Vec<u8>,
     pub cluster_offset: u64,
 }
@@ -45,7 +48,8 @@ struct Lace {
     block: Block,
     key: bool,
     start: i64,
-    duration_us: u64,
+    duration_us: Option<u64>,
+    discard_padding_ns: i64,
     index: i128,
 }
 struct PartialElement {
@@ -60,6 +64,17 @@ struct Element {
     id: u64,
     unknown: bool,
 }
+#[derive(Default)]
+struct ClusterState {
+    offset: u64,
+    time: Option<u64>,
+    group: Option<Block>,
+    reference: bool,
+    duration: Option<u64>,
+    padding: i64,
+    lace: Option<Lace>,
+    partial: Option<PartialElement>,
+}
 pub struct WebmDemuxer<R> {
     reader: R,
     limits: DemuxLimits,
@@ -70,15 +85,9 @@ pub struct WebmDemuxer<R> {
     doctype: bool,
     track: Track,
     scale: u64,
-    time: Option<u64>,
-    cluster: u64,
-    group: Option<Block>,
-    reference: bool,
-    duration: Option<u64>,
-    lace: Option<Lace>,
+    local: ClusterState,
     cue: PendingCue,
     expected: Option<Cue>,
-    partial: Option<PartialElement>,
     metadata: usize,
     pub tracks: Vec<Track>,
     pub cues: Vec<Cue>,
@@ -104,20 +113,17 @@ impl<R: Read + Seek> WebmDemuxer<R> {
             doctype: false,
             track: Track::default(),
             scale: 1_000_000,
-            time: None,
-            cluster: 0,
-            group: None,
-            reference: false,
-            duration: None,
-            lace: None,
+            local: ClusterState::default(),
             cue: PendingCue::default(),
             expected: None,
-            partial: None,
             metadata: 0,
             tracks: vec![],
             cues: vec![],
             duration_us: 0,
         })
+    }
+    pub fn timestamp_scale_ns(&self) -> u64 {
+        self.scale
     }
     pub fn reader_mut(&mut self) -> &mut R {
         &mut self.reader
@@ -138,7 +144,10 @@ impl<R: Read + Seek> WebmDemuxer<R> {
         {
             return Err(DemuxError::InvalidCue);
         }
-        self.partial = None;
+        self.local = ClusterState {
+            offset: c.cluster_offset,
+            ..Default::default()
+        };
         self.at = c.cluster_offset;
         self.stack = vec![Element {
             end: self.end,
@@ -146,8 +155,6 @@ impl<R: Read + Seek> WebmDemuxer<R> {
             unknown: false,
         }];
         self.expected = Some(c);
-        self.lace = None;
-        self.group = None;
         Ok(())
     }
     fn emit(&mut self, b: Block, key: bool) -> Result<()> {
@@ -157,9 +164,10 @@ impl<R: Read + Seek> WebmDemuxer<R> {
             .iter()
             .find(|t| t.number == b.track)
             .ok_or_else(bad)?;
-        let start = rescale(self.time.ok_or_else(bad)?, b.delta, self.scale)?;
+        let start = rescale(self.local.time.ok_or_else(bad)?, b.delta, self.scale)?;
         let count = b.sizes.len() as i128;
-        let ns = if let Some(d) = self.duration.take() {
+        let duration = self.local.duration.take();
+        let ns = if let Some(d) = duration {
             i128::from(d)
                 .checked_mul(i128::from(self.scale))
                 .ok_or(DemuxError::Timestamp)?
@@ -168,22 +176,24 @@ impl<R: Read + Seek> WebmDemuxer<R> {
             i128::from(t.default_ns)
         };
         let duration_us = u64::try_from(ns / 1000).map_err(|_| DemuxError::Timestamp)?;
-        self.lace = Some(Lace {
+        self.local.lace = Some(Lace {
             block: b,
             key,
             start,
-            duration_us,
+            duration_us: (duration.is_some() || t.default_ns != 0).then_some(duration_us),
+            discard_padding_ns: std::mem::take(&mut self.local.padding),
             index: 0,
         });
         Ok(())
     }
     fn next_packet(&mut self) -> Result<Option<Packet>> {
-        if let Some(l) = &mut self.lace {
+        if let Some(l) = &mut self.local.lace {
             let b = &mut l.block;
-            for size in b.sizes.by_ref() {
-                let pts_us =
-                    i64::try_from(i128::from(l.start) + i128::from(l.duration_us) * l.index)
-                        .map_err(|_| DemuxError::Timestamp)?;
+            while let Some(size) = b.sizes.next() {
+                let pts_us = i64::try_from(
+                    i128::from(l.start) + i128::from(l.duration_us.unwrap_or_default()) * l.index,
+                )
+                .map_err(|_| DemuxError::Timestamp)?;
                 l.index += 1;
                 if let Some(c) = self.expected {
                     if c.track != b.track || !l.key || pts_us != c.pts_us {
@@ -197,11 +207,16 @@ impl<R: Read + Seek> WebmDemuxer<R> {
                     keyframe: l.key,
                     pts_us,
                     duration_us: l.duration_us,
+                    lace_index: (l.index - 1) as u16,
+                    discard_padding_ns: match l.discard_padding_ns {
+                        n if (n > 0 && b.sizes.len() == 0) || (n < 0 && l.index == 1) => n,
+                        _ => 0,
+                    },
                     data: b.payload.by_ref().take(size).collect(),
-                    cluster_offset: self.cluster,
+                    cluster_offset: self.local.offset,
                 }));
             }
-            self.lace = None;
+            self.local.lace = None;
         }
         Ok(None)
     }
@@ -253,8 +268,8 @@ impl<R: Read + Seek> WebmDemuxer<R> {
                 self.tracks.push(t)
             }
             0xa0 => {
-                let b = self.group.take().ok_or_else(bad)?;
-                self.emit(b, !self.reference)?
+                let b = self.local.group.take().ok_or_else(bad)?;
+                self.emit(b, !self.local.reference)?
             }
             CLUSTER if self.expected.is_some() => return Err(DemuxError::InvalidCue),
             0xb7 => {
@@ -285,10 +300,10 @@ impl<R: Read + Seek> WebmDemuxer<R> {
     }
     /// Stop before the first cluster so a seek never needs to load its payload.
     pub fn read_header(&mut self) -> Result<bool> {
-        if self.cluster == 0 {
+        if self.local.offset == 0 {
             self.scan(true)?;
         }
-        Ok(self.cluster != 0)
+        Ok(self.local.offset != 0)
     }
     pub fn poll(&mut self) -> Result<DemuxStep> {
         self.scan(false)
@@ -308,12 +323,15 @@ impl<R: Read + Seek> WebmDemuxer<R> {
                     self.finish(e.id)?;
                     continue;
                 }
-                if self.base == 0 || !self.tracks.iter().any(|t| t.kind == 1) || self.cluster == 0 {
+                if self.base == 0
+                    || !self.tracks.iter().any(|t| t.kind == 1)
+                    || self.local.offset == 0
+                {
                     return Err(bad());
                 }
                 return Ok(DemuxStep::End);
             }
-            let (id, start, end, unknown) = match &self.partial {
+            let (id, start, end, unknown) = match &self.local.partial {
                 Some(p) => (p.id, p.start, p.end, false),
                 None => header(&mut self.reader, at, bound)?,
             };
@@ -372,15 +390,18 @@ impl<R: Read + Seek> WebmDemuxer<R> {
                         }
                     }
                     CLUSTER => {
-                        self.cluster = at;
-                        self.time = None
+                        self.local = ClusterState {
+                            offset: at,
+                            ..Default::default()
+                        };
                     }
                     0xa0 => {
                         if parent != CLUSTER {
                             return Err(bad());
                         }
-                        self.reference = false;
-                        self.duration = None
+                        self.local.reference = false;
+                        self.local.padding = 0;
+                        self.local.duration = None
                     }
                     0xbb => self.cue = PendingCue::default(),
                     0xb7 => {
@@ -406,7 +427,7 @@ impl<R: Read + Seek> WebmDemuxer<R> {
                 0x42f7 | 0x42f2 | 0x42f3 | 0x4285 | 0x2ad7b1 | 0x4489 | 0xd7 | 0x83 | 0xb0
                 | 0xba | 0x23e383 | 0x56aa | 0x56bb | 0x9f | 0x55b1 | 0x55b2 | 0x55b9 | 0x55ba
                 | 0x55bb | 0x54aa | 0x54bb | 0x54cc | 0x54dd | 0xe7 | 0x9b | 0xfb | 0xb3 | 0xf7
-                | 0xf1 => 8,
+                | 0xf1 | 0x75a2 => 8,
                 _ => {
                     self.at = end;
                     continue;
@@ -421,7 +442,7 @@ impl<R: Read + Seek> WebmDemuxer<R> {
                 bytes: mut b,
                 filled,
                 ..
-            } = self.partial.take().unwrap_or_else(|| PartialElement {
+            } = self.local.partial.take().unwrap_or_else(|| PartialElement {
                 id,
                 start,
                 end,
@@ -430,7 +451,7 @@ impl<R: Read + Seek> WebmDemuxer<R> {
             });
             if let Err(error) = read(&mut self.reader, start + filled as u64, &mut b[filled..]) {
                 if let DemuxError::NeedSegment(off) = error {
-                    self.partial = Some(PartialElement {
+                    self.local.partial = Some(PartialElement {
                         id,
                         start,
                         end,
@@ -440,7 +461,7 @@ impl<R: Read + Seek> WebmDemuxer<R> {
                 }
                 return Err(error);
             }
-            if !matches!(id, 0xa1 | 0xa3) && self.cluster == 0 {
+            if !matches!(id, 0xa1 | 0xa3) && self.local.offset == 0 {
                 self.metadata += b.len();
                 if self.metadata > 8 << 20 {
                     return Err(limit());
@@ -478,8 +499,8 @@ impl<R: Read + Seek> WebmDemuxer<R> {
                     }
                     self.duration_us = v.round() as u64
                 }
-                0x9b | 0xfb if parent != 0xa0 => return Err(bad()),
-                0xe7 if parent != CLUSTER || self.time.is_some() => return Err(bad()),
+                0x9b | 0xfb | 0x75a2 if parent != 0xa0 => return Err(bad()),
+                0xe7 if parent != CLUSTER || self.local.time.is_some() => return Err(bad()),
                 0xb3 if parent != 0xbb => return Err(bad()),
                 0xf1 | 0xf7 if parent != 0xb7 => return Err(bad()),
                 0x86 | 0x63a2 | 0xd7 | 0x83 if parent != 0xae => return Err(bad()),
@@ -505,13 +526,17 @@ impl<R: Read + Seek> WebmDemuxer<R> {
                 0x54bb => t.crop[1] = num()?,
                 0x54dd => t.crop[2] = num()?,
                 0x54aa => t.crop[3] = num()?,
-                0xe7 => self.time = Some(n),
-                0x9b => self.duration = Some(n),
-                0xfb => self.reference = true,
+                0xe7 => self.local.time = Some(n),
+                0x9b => self.local.duration = Some(n),
+                0xfb => self.local.reference = true,
+                0x75a2 => {
+                    let shift = 64 - size * 8;
+                    self.local.padding = ((n << shift) as i64) >> shift;
+                }
                 0xa1 | 0xa3 => {
                     let block = block::parse(b, at, self.limits.packet)?;
-                    if id == 0xa1 && parent == 0xa0 && self.group.is_none() {
-                        self.group = Some(block)
+                    if id == 0xa1 && parent == 0xa0 && self.local.group.is_none() {
+                        self.local.group = Some(block)
                     } else if id == 0xa3 && parent == CLUSTER {
                         let key = block.key;
                         self.emit(block, key)?

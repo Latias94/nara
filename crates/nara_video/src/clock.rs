@@ -46,6 +46,7 @@ pub struct MediaClock {
     generation: StreamGeneration,
     audio_epoch: u64,
     audio_ready: bool,
+    displayed_until: Option<MediaTime>,
     large: Option<(Duration, Duration, u32, bool)>,
 }
 impl MediaClock {
@@ -64,6 +65,7 @@ impl MediaClock {
             generation,
             audio_epoch,
             audio_ready: false,
+            displayed_until: None,
             large: None,
         }
     }
@@ -104,11 +106,20 @@ impl MediaClock {
             .saturating_add(i64::try_from(delta.as_micros()).ok()?);
         Some(self.position)
     }
+    pub(crate) fn displayed(&mut self, pts: MediaTime, duration: Duration) {
+        let span = i64::try_from(duration.as_micros()).unwrap_or(i64::MAX);
+        self.displayed_until = Some(MediaTime(pts.0.saturating_add(span)));
+        self.large = None;
+    }
     pub fn decide(&mut self, pts: MediaTime, duration: Duration, now: Duration) -> SyncAction {
         if self.mode == MediaClockMode::AudioMaster && !self.audio_ready {
             return SyncAction::Hold;
         }
         let d = pts.0.saturating_sub(self.position.0);
+        if d > 20_000 && self.displayed_until.is_some_and(|end| self.position < end) {
+            self.large = None;
+            return SyncAction::Hold;
+        }
         let abs = d.unsigned_abs();
         let late = d < 0;
         if abs <= 100_000 || (late && u128::from(abs) < duration.as_micros()) {

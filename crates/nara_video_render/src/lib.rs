@@ -385,6 +385,27 @@ impl VideoTexture {
         }
     }
 }
+impl State {
+    fn fallback(&mut self, c: &mut ImageProducerContext<'_>) -> Result<ImageProduction> {
+        if !self.clear_pending {
+            return Ok(c
+                .committed
+                .cloned()
+                .map_or(ImageProduction::NotReady, ImageProduction::ReuseCommitted));
+        }
+        // Publish a separate blank lease until a ring slot can accept the new input.
+        let slot = c.acquire_output(self.external)?;
+        let blank = c.writable_output(&slot)?;
+        drop(begin_color_pass(
+            c.encoder,
+            blank.native_view().unwrap(),
+            "clear previous video generation",
+            wgpu::LoadOp::Clear(wgpu::Color::TRANSPARENT),
+        ));
+        self.clear_recorded = true;
+        Ok(ImageProduction::Updated(blank))
+    }
+}
 impl PersistentImageProducer for VideoTexture {
     fn plan(&self, c: &ImagePlanContext<'_>) -> Result<ImageProducerPlan> {
         let s = self.state.borrow();
@@ -401,29 +422,14 @@ impl PersistentImageProducer for VideoTexture {
             } else if s.pool.as_ref().is_none_or(|p| p.epoch != c.epoch) {
                 s.count
             } else {
-                0
+                usize::from(s.clear_pending)
             },
         })
     }
     fn record(&mut self, c: &mut ImageProducerContext<'_>) -> Result<ImageProduction> {
         let s = &mut *self.state.borrow_mut();
         if s.input.is_none() {
-            if s.clear_pending {
-                let slot = c.acquire_output(s.external)?;
-                let blank = c.writable_output(&slot)?;
-                drop(begin_color_pass(
-                    c.encoder,
-                    blank.native_view().unwrap(),
-                    "clear previous video generation",
-                    wgpu::LoadOp::Clear(wgpu::Color::TRANSPARENT),
-                ));
-                s.clear_recorded = true;
-                return Ok(ImageProduction::Updated(blank));
-            }
-            return Ok(c
-                .committed
-                .cloned()
-                .map_or(ImageProduction::NotReady, ImageProduction::ReuseCommitted));
+            return s.fallback(c);
         }
         if s.pool.as_ref().is_none_or(|p| p.epoch != c.epoch()) {
             if s.config
@@ -458,11 +464,6 @@ impl PersistentImageProducer for VideoTexture {
                 cursor: 0,
             });
         }
-        let reuse = || {
-            c.committed
-                .cloned()
-                .map_or(ImageProduction::NotReady, ImageProduction::ReuseCommitted)
-        };
         let input = s.input.as_ref().unwrap();
         let p = s.pool.as_ref().unwrap();
         for delta in 0..s.count {
@@ -493,7 +494,7 @@ impl PersistentImageProducer for VideoTexture {
             return Ok(ImageProduction::Updated(out));
         }
         s.stats.backpressure += 1;
-        Ok(reuse())
+        s.fallback(c)
     }
     fn commit(&mut self, _: &GpuSubmission) {
         self.finish(true)

@@ -312,3 +312,66 @@ fn lossless_and_truncated() {
         assert!(decode(&b).is_err());
     }
 }
+
+#[test]
+fn seek_abandons_partial_block_group_and_explicit_duration() {
+    let group = el(
+        0xa0,
+        &[
+            el(0x9b, &[77]),
+            el(0xfb, &[255]),
+            el(0x75a2, &[5]),
+            el(0xa1, &[129, 0, 0, 0, 1, 2]),
+        ]
+        .concat(),
+    );
+    let bytes = webm(&el(0x1f43b675, &[el(0xe7, &[90]), group].concat()));
+    let end = bytes.len() as u64 - 1;
+    let mut d = WebmDemuxer::new(
+        Missing {
+            c: Cursor::new(bytes),
+            end,
+        },
+        Default::default(),
+    )
+    .unwrap();
+    for _ in 0..3 {
+        assert!(matches!(d.poll(), Ok(DemuxStep::Packet(_))))
+    }
+    assert_eq!(d.poll().unwrap_err(), DemuxError::NeedSegment(end));
+    d.seek(0).unwrap();
+    let DemuxStep::Packet(p) = d.poll().unwrap() else {
+        panic!()
+    };
+    assert_eq!(
+        (p.pts_us, p.duration_us, p.discard_padding_ns, p.keyframe),
+        (0, None, 0, true)
+    );
+    let zero = el(
+        0xa0,
+        &[el(0x9b, &[0]), el(0xa1, &[129, 0, 0, 0, 1])].concat(),
+    );
+    let packets = parse(&webm(&el(0x1f43b675, &[el(0xe7, &[90]), zero].concat()))).unwrap();
+    assert_eq!(packets.last().unwrap().duration_us, Some(0));
+}
+#[test]
+fn low_rate_and_variable_duration_frames_hold_without_resync() {
+    let mut player = VideoPlayer::new(MockVideoDecoder::default(), Default::default());
+    let g = player.open(config()).unwrap();
+    player.play().unwrap();
+    for (pts, len) in [(0, 1000), (1000000, 2500), (3500000, 20)] {
+        let mut p = packet(g, pts);
+        p.duration = Duration::from_millis(len);
+        player.enqueue(p).unwrap();
+    }
+    player.pump().unwrap();
+    let mut clock = MediaClock::new(MediaClockMode::Monotonic, g, 0, MediaTime(0));
+    for ms in (0..=3500).step_by(100) {
+        clock.position = MediaTime(ms * 1000);
+        let f = player
+            .present(&mut clock, Duration::from_millis(ms as u64))
+            .unwrap();
+        assert_eq!(f.is_some(), matches!(ms, 0 | 1000 | 3500));
+        assert_eq!(player.generation(), g);
+    }
+}

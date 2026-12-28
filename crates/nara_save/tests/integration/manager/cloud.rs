@@ -103,6 +103,19 @@ fn strict_import_never_merges_a_racing_save_or_corrupt_payload() {
     assert!(!local.has_pending_write());
     assert_eq!(local.snapshot(), None);
     assert_eq!(slot(&backend).snapshot(), writer.snapshot());
+    local.poll(std::time::Duration::ZERO);
+    assert!(!local.has_pending_write());
+    local.flush_blocking().unwrap();
+    assert_eq!(local.observed_revision(), writer.observed_revision());
+    assert_eq!(local.snapshot(), writer.snapshot());
+    assert!(
+        matches!(local.import_status(SaveOperationId(4)),Some(ManagedImportStatus::Conflict(revision)) if *revision==writer.observed_revision())
+    );
+    local
+        .try_import_verified(request(local.observed_revision(), 5))
+        .unwrap();
+    local.flush_blocking().unwrap();
+    assert_eq!(slot(&backend).snapshot(), Some(&Progress::new(42, 1)));
 }
 #[test]
 fn exclusive_admission_and_observation_only_recovery() {
@@ -168,4 +181,30 @@ fn exclusive_admission_and_observation_only_recovery() {
         assert_eq!(local.observed_revision(), Some(receipt.revision));
         assert_eq!(local.snapshot(), Some(&Progress::new(42, 1)));
     }
+}
+
+#[test]
+fn recovered_import_refreshes_a_newer_checkpoint_without_replaying() {
+    let backend = MemorySaveBackend::default();
+    let mut local = slot(&backend);
+    backend
+        .fail_next_commit(MemorySaveFault::LoseReceiptAfterCommit)
+        .unwrap();
+    local
+        .try_import_verified(request(local.observed_revision(), 21))
+        .unwrap();
+    assert!(local.flush_blocking().is_err());
+    let mut writer = slot(&backend);
+    writer.checkpoint_blocking(Progress::new(12, 3)).unwrap();
+    local.flush_blocking().unwrap();
+    let receipt = local.last_receipt().unwrap();
+    local.poll(std::time::Duration::ZERO);
+    assert!(!local.has_pending_write());
+    local.flush_blocking().unwrap();
+    assert_eq!(
+        local.import_status(SaveOperationId(21)),
+        Some(&ManagedImportStatus::Committed(receipt))
+    );
+    assert_eq!(local.observed_revision(), writer.observed_revision());
+    assert_eq!(local.snapshot(), writer.snapshot());
 }

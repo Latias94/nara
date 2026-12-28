@@ -14,35 +14,41 @@ export async function probe(codec,w,h) {
 export function revoke(s) {
   if (!s.active) return;
   s.active=false;
-  s.sizes.length=0;
+  s.inFlight.length=0;
   for(const f of s.issued) f.close();
   s.issued.clear();
   for(const f of s.frames.splice(0)) f.close();
   if(s.decoder.state!=='closed') s.decoder.close();
 }
 export function create(codec,w,h) {
-  const s={active:true,issued:new Set(),sizes:[],frames:[],credit:3,failed:false,draining:false,done:false};
+  const s={active:true,issued:new Set(),inFlight:[],frames:[],credit:3,failed:false,draining:false,done:false};
   const fail=()=>{if(s.active){s.failed=true; revoke(s)}};
   s.decoder=new VideoDecoder({output(f){
-    if(!s.active || s.frames.length+s.issued.size>=3 || s.frames.length>=s.credit) { f.close();return; }
+    if(!s.active) { f.close();return; }
+    const i=s.inFlight.findIndex(p=>p.pts===f.timestamp);
+    if(i<0){ f.close();fail();return; }
+    s.inFlight.splice(i,1);
     s.frames.push(f);
   },error:fail});
   try{s.decoder.configure({codec,codedWidth:w,codedHeight:h})}catch(e){revoke(s);throw e}
   return s;
 }
-export function credit(s,n){s.credit=n;while(s.frames.length>n)s.frames.pop().close()}
-export function queued(s){return s.decoder.decodeQueueSize}
-export function pending(s){
-  s.sizes.splice(0,Math.max(0,s.sizes.length-queued(s)));
-  return s.sizes.reduce((a,b)=>a+b,0);
-}
+// Credit limits future admissions. Already accepted packets own their output slots
+// even after dequeue, until the output callback or a successful EOS flush.
+export function credit(s,n){s.credit=n}
+export function queued(s){return s.inFlight.length}
+export function pending(s){return s.inFlight.reduce((a,p)=>a+p.bytes,0)}
 export function release(s,f){if(s.issued.delete(f))f.close()}
 export function send(s,key,pts,duration,bytes){
   if(s.failed || !s.active || s.draining)throw Error('decoder unavailable');
-  if(s.decoder.decodeQueueSize>=8 || pending(s)+bytes.length>8388608 || s.frames.length>=s.credit)return false;
+  const reserved=s.frames.length+queued(s);
+  if(reserved>=s.credit || reserved+s.issued.size>=3 ||
+     s.decoder.decodeQueueSize>=8 || pending(s)+bytes.length>8388608)return false;
   const init={type:key?'key':'delta',timestamp:pts,data:bytes};
   if(duration>0)init.duration=duration;
-  s.decoder.decode(new EncodedVideoChunk(init));s.sizes.push(bytes.length);return true;
+  s.inFlight.push({pts,bytes:bytes.length});
+  try{s.decoder.decode(new EncodedVideoChunk(init))}catch(e){s.inFlight.pop();throw e}
+  return true;
 }
 export function receive(s){if(s.failed)throw Error('decode failed');const f=s.frames.shift();if(f)s.issued.add(f);return f}
 export function drain(s){
@@ -50,7 +56,7 @@ export function drain(s){
   if(!s.draining){
     s.draining=true;
     s.decoder.flush().then(
-      ()=>{if(s.active)s.done=true},
+      ()=>{if(s.active){s.inFlight.length=0;s.done=true}},
       ()=>{if(s.active){s.failed=true;revoke(s)}}
     );
   }
@@ -123,7 +129,7 @@ impl ExternalFrameCopy for WebVideoFrameLease {
                 origin: wgpu::Origin3d::ZERO,
                 aspect: wgpu::TextureAspect::All,
                 color_space: wgpu::PredefinedColorSpace::Srgb,
-                premultiplied_alpha: false,
+                premultiplied_alpha: true,
             },
             size,
         );

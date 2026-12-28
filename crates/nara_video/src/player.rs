@@ -366,7 +366,9 @@ impl<D: VideoDecoder> VideoPlayer<D> {
                     }
                     self.position = clock.position;
                     self.preroll = None;
-                    return Ok(self.frames.pop_front());
+                    let frame = self.frames.pop_front().expect("selected frame");
+                    clock.displayed(frame.pts, frame.duration);
+                    return Ok(Some(frame));
                 }
             }
         }

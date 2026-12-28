@@ -65,6 +65,7 @@ fn bundle_paths(root: &Path) -> Result<BTreeSet<PathBuf>> {
             "--",
             "*.fretb",
             "crates/nara_ui/tests/fixtures/*.fret",
+            "crates/nara_video_render/tests/fixtures/*.fret",
         ])
         .output()?;
     if !files.status.success() {
@@ -97,7 +98,9 @@ fn compile(root: &Path, output: &Path) -> Result<Vec<u8>> {
             fs::read(root.join("examples/assets/pickup.wav"))?,
         );
     }
-    if output.starts_with("crates/nara_ui/tests/fixtures") {
+    if output.starts_with("crates/nara_ui/tests/fixtures")
+        || output.starts_with("crates/nara_video_render/tests/fixtures")
+    {
         // The GPU tests inject the texture and atlas pages. Supply the fixture's source
         // extent at compile time so Fret can validate the binary resource references.
         package.insert_bytes(
@@ -117,4 +120,13 @@ fn compile(root: &Path, output: &Path) -> Result<Vec<u8>> {
     compiled
         .fretb
         .ok_or_else(|| format!("{}: no Fret image emitted", source.display()).into())
+}
+
+#[test]
+fn video_fixture_is_discovered_and_current() -> Result<()> {
+    let root = Path::new(env!("CARGO_MANIFEST_DIR")).join("../..");
+    let path = Path::new("crates/nara_video_render/tests/fixtures/warm_sprite.fretb");
+    assert!(bundle_paths(&root)?.contains(path));
+    assert_eq!(compile(&root, path)?, fs::read(root.join(path))?);
+    Ok(())
 }

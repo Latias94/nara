@@ -120,3 +120,69 @@ fn no_whole_fallback_and_resume() {
     reader.read_exact(&mut out).unwrap();
     assert_eq!(&out, b"abcdef")
 }
+
+#[cfg(all(feature = "authoring", any(unix, windows)))]
+#[test]
+fn server_rejects_project_video_before_whole_read() {
+    use std::{fs, sync::atomic::AtomicUsize};
+    let dir = tempfile::tempdir().unwrap();
+    let assets = dir.path().join("assets");
+    fs::create_dir(&assets).unwrap();
+    let id: AssetId = "0193a100-1111-7000-8000-000000000701".parse().unwrap();
+    fs::write(assets.join("clip.webm"), b"video").unwrap();
+    fs::write(
+        assets.join("clip.webm.meta"),
+        format!(r#"(id: "{id}", importer: "nara.video", settings: ())"#),
+    )
+    .unwrap();
+    let reads = Arc::new(AtomicUsize::new(0));
+    struct ReadProbe(Arc<AtomicUsize>);
+    impl AssetImporter for ReadProbe {
+        fn id(&self) -> &str {
+            VIDEO_IMPORTER
+        }
+        fn version(&self) -> &str {
+            "1"
+        }
+        fn source_limit(&self) -> usize {
+            // ProjectMount requests this limit at the read_bounded call site, before import.
+            self.0.fetch_add(1, Ordering::Relaxed);
+            1024
+        }
+        fn import(&self, _: &[u8], _: &ImportContext<'_>) -> Result<ImportedBundle, ImportError> {
+            panic!("unexpected webm import")
+        }
+    }
+    let mut registry = ImporterRegistry::new();
+    registry.register(ReadProbe(reads.clone())).unwrap();
+    let source =
+        RuntimeAssetSource::from_project_dir_with_importers(dir.path(), "assets", registry, "test")
+            .unwrap();
+    let mut app = nara_app::App::new();
+    app.add_plugin(AssetPlugin).unwrap();
+    assert_eq!(
+        source
+            .backend()
+            .product_kind(AssetProductRef::primary(id))
+            .unwrap(),
+        Some(NpakEntryKind::Video)
+    );
+    app.set_asset_source(source).unwrap();
+    app.register_asset_loader(VideoAssetLoader).unwrap();
+    let mut server = app.world_mut().unwrap().resource_mut::<AssetServer>();
+    let reference = AssetProductRef::primary(id);
+    for result in [
+        server.load_id::<VideoAsset>(id),
+        server.load_product::<VideoAsset>(reference),
+    ] {
+        assert!(
+            matches!(result,Err(AssetError::RuntimeProductLookup{message,..}) if message==AssetLoadError::StreamingRequired{reference}.to_string())
+        );
+    }
+    assert_eq!(reads.load(Ordering::Relaxed), 0);
+    // Even a missing file must produce the same rejection, before open/read.
+    fs::remove_file(assets.join("clip.webm")).unwrap();
+    assert!(
+        matches!(server.load_id::<VideoAsset>(id),Err(AssetError::RuntimeProductLookup{message,..}) if message.contains("positional streaming"))
+    );
+}

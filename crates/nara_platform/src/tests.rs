@@ -538,7 +538,7 @@ fn full_queue_retains_critical_cloud_results_under_invite_flood() {
             }),
         )
         .unwrap();
-    for _ in 0..4 {
+    for _ in 0..64 {
         sdk.inject(InviteReceived(JoinRequest {
             provider: "store".into(),
             lobby: "l".into(),
@@ -552,11 +552,52 @@ fn full_queue_retains_critical_cloud_results_under_invite_flood() {
     assert!(
         matches!(&take(&mut host)[..],[PlatformEvent::Completed(actual,Ok(PlatformResponse::Cloud{etag:Some(_),..}))] if *actual==id)
     );
-    for _ in 0..4 {
+    for _ in 0..64 {
         pump(&mut host);
         assert!(matches!(
             &take(&mut host)[..],
             [PlatformEvent::JoinRequested(_)]
         ))
+    }
+}
+
+#[test]
+fn single_event_polls_progress_under_blocked_invites() {
+    let (mut host, sdk, mut q) = fixture(1);
+    sdk.inject(OverlayOpened);
+    pump(&mut host);
+    for i in 0..64 {
+        sdk.inject(InviteReceived(JoinRequest {
+            provider: "store".into(),
+            lobby: i.to_string(),
+            join_descriptor: vec![1],
+        }));
+    }
+    let id = q
+        .try_push("store", 0, PlatformCommand::Unlock(key()))
+        .unwrap();
+    host.dispatch_commands(&mut q, 1);
+    sdk.inject(OverlayClosed);
+    let poll = |host: &mut PlatformHost| {
+        host.pump_with_clock(
+            PlatformPollBudget {
+                max_events: 1,
+                ..Default::default()
+            },
+            || Duration::ZERO,
+        )
+        .unwrap()
+    };
+    poll(&mut host);
+    poll(&mut host);
+    assert!(!host.ingress().overlays.active());
+    assert!(
+        matches!(&take(&mut host)[..],[PlatformEvent::Completed(actual,Ok(PlatformResponse::Unlocked(true)))] if *actual==id)
+    );
+    for i in 0..64 {
+        poll(&mut host);
+        assert!(
+            matches!(&take(&mut host)[..],[PlatformEvent::JoinRequested(r)] if r.lobby==i.to_string())
+        );
     }
 }

@@ -6,7 +6,7 @@ const SOURCE_LIMIT: usize = 256 << 20;
 pub(super) fn register(registry: &mut ImporterRegistry) -> Result<(), ImportError> {
     registry.register_limited_path_independent_adapter_with_extensions(
         nara_asset::VIDEO_IMPORTER,
-        "nara.video.nvid.v1",
+        "nara.video.nvid.v2",
         SOURCE_LIMIT,
         nara_asset::VIDEO_EXTENSIONS,
         import,
@@ -39,9 +39,17 @@ fn import(bytes: &[u8], ctx: &ImportContext<'_>) -> Result<ImportedBundle, Impor
         let t = demux.tracks.iter().find(|t| t.number == p.track).unwrap();
         if t.codec == "A_OPUS" {
             if opus.is_none() {
-                opus = Some(Ogg::new(&t.private)?)
+                opus = Some(Ogg::new(
+                    &t.private,
+                    t.delay_ns,
+                    p.discard_padding_ns.min(0).unsigned_abs(),
+                )?)
             }
-            opus.as_mut().unwrap().push(&p.data)?;
+            let ogg = opus.as_mut().unwrap();
+            if p.lace_index == 0 {
+                ogg.check_timestamp(p.pts_us, demux.timestamp_scale_ns())?;
+            }
+            ogg.push(&p.data, p.discard_padding_ns)?;
         } else {
             if p.keyframe {
                 if layout.cues.len() >= 65536 {
@@ -56,7 +64,7 @@ fn import(bytes: &[u8], ctx: &ImportContext<'_>) -> Result<ImportedBundle, Impor
             }
             layout.duration_us = layout
                 .duration_us
-                .max((p.pts_us.max(0) as u64).saturating_add(p.duration_us));
+                .max((p.pts_us.max(0) as u64).saturating_add(p.duration_us.unwrap_or_default()));
         }
     }
     if layout.cues.is_empty() {
@@ -158,29 +166,79 @@ fn invalid(message: &'static str) -> ImportError {
         message,
     ))
 }
+#[derive(Debug, thiserror::Error)]
+enum OpusTimingError {
+    #[error("non-contiguous WebM Opus timestamp {pts_us} us at sample {sample}")]
+    Discontinuous { pts_us: i64, sample: u64 },
+    #[error("WebM CodecDelay cannot be represented by the OpusHead pre-skip")]
+    Delay,
+    #[error("WebM DiscardPadding cannot be represented by contiguous Ogg Opus")]
+    Padding,
+}
+fn samples_at_48k(ns: u64) -> u64 {
+    ((u128::from(ns) * 48_000 + 500_000_000) / 1_000_000_000) as u64
+}
 /// One packet per page. Keep the last packet pending so EOS is on its own page.
 struct Ogg {
     data: Vec<u8>,
     sequence: u32,
     granule: u64,
+    trimmed: bool,
+    pre_skip: u16,
     last: Vec<u8>,
 }
 impl Ogg {
-    fn new(head: &[u8]) -> Result<Self, ImportError> {
+    fn new(head: &[u8], delay_ns: u64, leading_padding: u64) -> Result<Self, ImportError> {
         if !head.starts_with(b"OpusHead") || head.len() < 19 || head.len() > 65024 {
             return Err(invalid("invalid OpusHead"));
         }
+        let mut head = head.to_vec();
+        let declared = u16::from_le_bytes([head[10], head[11]]);
+        let delay = if delay_ns == 0 {
+            u64::from(declared)
+        } else {
+            samples_at_48k(delay_ns)
+        };
+        if declared != 0 && u64::from(declared) != delay {
+            return Err(ImportError::adapter(OpusTimingError::Delay));
+        }
+        let pre_skip = u16::try_from(delay + samples_at_48k(leading_padding))
+            .map_err(|_| ImportError::adapter(OpusTimingError::Delay))?;
+        head[10..12].copy_from_slice(&pre_skip.to_le_bytes());
         let mut o = Self {
+            pre_skip,
+            trimmed: false,
             data: vec![],
             sequence: 0,
             granule: 0,
             last: vec![],
         };
-        o.page(head, 2);
+        o.page(&head, 2);
         o.page(b"OpusTags\x04\0\0\0Nara\0\0\0\0", 0);
         Ok(o)
     }
-    fn push(&mut self, p: &[u8]) -> Result<(), ImportError> {
+    // Block timestamps precede CodecDelay subtraction. The matching Ogg pre-skip
+    // removes the same samples, so compare with the untrimmed sample cursor.
+    fn check_timestamp(&self, pts_us: i64, scale_ns: u64) -> Result<(), ImportError> {
+        let delta = (i128::from(pts_us) * 48 - i128::from(self.granule) * 1000).unsigned_abs();
+        // Allow timestamp quantization, never an offset at the start of the stream.
+        let tolerance = if self.granule == 0 {
+            0
+        } else {
+            u128::from(scale_ns.min(1_000_000)) * 48 / 1000 + 48
+        };
+        if delta > tolerance {
+            return Err(ImportError::adapter(OpusTimingError::Discontinuous {
+                pts_us,
+                sample: self.granule,
+            }));
+        }
+        Ok(())
+    }
+    fn push(&mut self, p: &[u8], padding_ns: i64) -> Result<(), ImportError> {
+        if self.trimmed || (padding_ns < 0 && self.granule != 0) {
+            return Err(ImportError::adapter(OpusTimingError::Padding));
+        }
         if p.is_empty() || p.len() > 65024 || self.data.len() > SOURCE_LIMIT {
             return Err(invalid("invalid Opus packet length"));
         }
@@ -206,7 +264,15 @@ impl Ogg {
         if !(1..=5760).contains(&(count * samples)) {
             return Err(invalid("invalid Opus duration"));
         }
-        self.granule += count * samples;
+        let trim = samples_at_48k(padding_ns.max(0) as u64);
+        if trim > count * samples {
+            return Err(ImportError::adapter(OpusTimingError::Padding));
+        }
+        self.trimmed = trim != 0;
+        self.granule += count * samples - trim;
+        if self.trimmed && self.granule < u64::from(self.pre_skip) {
+            return Err(ImportError::adapter(OpusTimingError::Padding));
+        }
         self.last = p.to_vec();
         Ok(())
     }
@@ -326,11 +392,72 @@ mod tests {
             assert_eq!(p.bytes, src.chunks(CHUNK).nth(i).unwrap());
         }
     }
+    fn with_opus(start: u8, step: u8, padding: i64) -> Vec<u8> {
+        let audio = el(
+            0xae,
+            &[
+                el(0xd7, &[2]),
+                el(0x83, &[2]),
+                el(0x86, b"A_OPUS"),
+                el(
+                    0x63a2,
+                    b"OpusHead\x01\x01\x00\x00\x80\xbb\x00\x00\x00\x00\x00",
+                ),
+                el(0x56aa, &6500000u32.to_be_bytes()),
+            ]
+            .concat(),
+        );
+        let mut blocks = el(0xe7, &[0]);
+        for i in 0..8 {
+            let packet = [130, 0, start + i * step, 0, 0xf8, 0xff, 0xfe];
+            if i == 7 {
+                blocks.extend(el(
+                    0xa0,
+                    &[el(0xa1, &packet), el(0x75a2, &padding.to_be_bytes())].concat(),
+                ));
+            } else {
+                blocks.extend(el(0xa3, &packet));
+            }
+        }
+        webm(&[el(0x1654ae6b, &audio), el(0x1f43b675, &blocks)].concat())
+    }
+    #[test]
+    fn cook_preserves_opus_delay_and_tail_and_rejects_discontinuities() {
+        let meta = nara_asset::AssetMeta::from_ron(
+            r#"(id: "0193a100-1111-7000-8000-000000000701", importer: "nara.video", settings: ())"#,
+        )
+        .unwrap();
+        let ctx = ImportContext::new(&meta, "desktop");
+        let bundle = import(&with_opus(0, 20, 2_500_000), &ctx).unwrap();
+        let audio = &bundle
+            .get(ctx.named_subproduct("video/audio/opus").unwrap())
+            .unwrap()
+            .bytes;
+        assert_eq!(
+            u64::from_le_bytes(audio[16..24].try_into().unwrap()),
+            8 * 960 - 312 - 120
+        );
+        for bytes in [
+            with_opus(10, 20, 0),
+            with_opus(0, 25, 0),
+            with_opus(0, 20, -1_000_000),
+            with_opus(0, 20, 30_000_000),
+        ] {
+            assert!(
+                matches!(import(&bytes,&ctx),Err(ImportError::Adapter(e)) if e.is::<OpusTimingError>())
+            );
+        }
+    }
     #[test]
     fn remux_decodes_as_opus() {
-        let mut ogg = Ogg::new(b"OpusHead\x01\x01\x00\x00\x80\xbb\x00\x00\x00\x00\x00").unwrap();
+        let mut ogg = Ogg::new(
+            b"OpusHead\x01\x01\x00\x00\x80\xbb\x00\x00\x00\x00\x00",
+            0,
+            0,
+        )
+        .unwrap();
         for _ in 0..8 {
-            ogg.push(&[0xf8, 0xff, 0xfe]).unwrap()
+            ogg.push(&[0xf8, 0xff, 0xfe], 0).unwrap()
         }
         let bytes = nara_audio::cook_audio(&ogg.finish()).unwrap();
         assert_eq!(

@@ -106,6 +106,7 @@ pub(super) struct Session<T, B> {
     queued: Option<Pending<T>>,
     unresolved: Option<Attempt<T>>,
     import: Option<Import<T>>,
+    pub(super) refresh_import: bool,
     pending_remote_merge: bool,
     read_only_reason: Option<String>,
     #[cfg(any(unix, windows))]
@@ -127,6 +128,7 @@ impl<T: Schema, B: SaveBackend> Session<T, B> {
             queued: None,
             unresolved: None,
             import: None,
+            refresh_import: false,
             pending_remote_merge: false,
             read_only_reason: None,
             #[cfg(any(unix, windows))]
@@ -256,6 +258,8 @@ impl<T: Schema, B: SaveBackend> Session<T, B> {
         match result {
             Ok(receipt) => {
                 self.confirm(receipt, Some(value), Some(digest), None);
+                // A recovered receipt may predate another writer's current revision.
+                self.refresh_import = true;
                 self.view.import = Some((id, ManagedImportStatus::Committed(receipt)));
                 Ok(())
             }
@@ -295,6 +299,7 @@ impl<T: Schema, B: SaveBackend> Session<T, B> {
             if let Err(error) = &result {
                 let status = match error {
                     SaveError::Conflict { current_revision } => {
+                        self.refresh_import = true;
                         ManagedImportStatus::Conflict(*current_revision)
                     }
                     _ if self.import.is_some() => ManagedImportStatus::Indeterminate,
@@ -304,7 +309,10 @@ impl<T: Schema, B: SaveBackend> Session<T, B> {
             }
             result
         } else {
-            self.write_checkpoints(operation_id, refresh).await
+            let refresh = refresh || self.refresh_import;
+            let result = self.write_checkpoints(operation_id, refresh).await;
+            self.refresh_import = false;
+            result
         };
         if let Baseline::Observed(revision) = self.baseline {
             self.view.revision = revision;
@@ -683,6 +691,7 @@ impl<T: Schema, B: SaveBackend> Session<T, B> {
                         _ => false,
                     };
                     if !deleting
+                        && !self.refresh_import
                         && historical
                         && let Some(migration) = &self.migration
                         && let Some(schema) = self.schema
