@@ -278,7 +278,8 @@ fn shortcuts(
         if let InputEdgeKind::Window(event) = edge.kind {
             if matches!(
                 event,
-                InputWindowEvent::Focused(false)
+                InputWindowEvent::ApplicationSuspended
+                    | InputWindowEvent::Focused(false)
                     | InputWindowEvent::CloseRequested
                     | InputWindowEvent::SurfaceRetired
             ) {

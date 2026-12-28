@@ -10,6 +10,8 @@ use crate::ScaledTimeRemainder;
 mod continuation;
 mod fixed_clock;
 mod frame;
+mod resume;
+pub use resume::*;
 
 pub use fixed_clock::{FixedClockParts, FixedClockSnapshot};
 pub use frame::RuntimeFrameStatus;

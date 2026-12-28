@@ -69,7 +69,10 @@ mod delivery {
         PlatformMemoryWarning, PlatformServiceState,
     };
     use crate::{WindowDriverEventError, WindowSet, runtime::MAX_PENDING_WINDOW_EVENTS};
-    use nara_app::{App, CoreStage, PluginError, RuntimeWorldAccessError};
+    use nara_app::{
+        App, CoreStage, PlatformLifecycleBridge, PlatformLifecycleKind as Kind, PluginError,
+        RealTime, RuntimeWorldAccessError,
+    };
     use nara_ecs::{IntoScheduleConfigs, Message, Messages, ResMut, Resource, World};
 
     #[derive(Default, Resource)]
@@ -99,6 +102,7 @@ mod delivery {
         world: &mut World,
         queue: fn(&mut Pending) -> &mut Vec<M>,
         event: M,
+        fact: Option<Kind>,
     ) -> Result<(), WindowDriverEventError> {
         if !world.contains_resource::<Messages<M>>() {
             return Err(missing::<Messages<M>>().into());
@@ -109,11 +113,23 @@ mod delivery {
         let mut pending = world
             .get_resource_mut::<Pending>()
             .ok_or_else(missing::<Pending>)?;
-        let events = queue(&mut pending);
-        if events.len() >= MAX_PENDING_WINDOW_EVENTS {
+        if queue(&mut pending).len() >= MAX_PENDING_WINDOW_EVENTS {
             return Err(WindowDriverEventError::CapacityExceeded);
         }
-        events.push(event);
+        // Installing the bridge opts into ordered delivery. Record the original arrival
+        // before the independent per-category message queues are published at First.
+        if let Some(kind) = fact
+            && world.contains_resource::<PlatformLifecycleBridge>()
+        {
+            let observed_ms = world.get_resource::<RealTime>().map_or(0, |clock| {
+                u64::try_from(clock.elapsed.as_millis()).unwrap_or(u64::MAX)
+            });
+            world
+                .resource_mut::<PlatformLifecycleBridge>()
+                .push_platform(observed_ms, kind)
+                .map_err(|_| WindowDriverEventError::CapacityExceeded)?;
+        }
+        queue(&mut world.resource_mut::<Pending>()).push(event);
         Ok(())
     }
 
@@ -122,7 +138,16 @@ mod delivery {
         world: &mut World,
         level: MemoryPressureLevel,
     ) -> Result<(), WindowDriverEventError> {
-        enqueue(world, |p| &mut p.memory, PlatformMemoryWarning { level })
+        enqueue(
+            world,
+            |p| &mut p.memory,
+            PlatformMemoryWarning { level },
+            Some(Kind::MemoryPressure(match level {
+                MemoryPressureLevel::Normal => 0,
+                MemoryPressureLevel::Warning => 1,
+                MemoryPressureLevel::Critical => 2,
+            })),
+        )
     }
 
     /// Queue audio focus feedback for the next First stage.
@@ -130,7 +155,18 @@ mod delivery {
         world: &mut World,
         state: AudioFocusState,
     ) -> Result<(), WindowDriverEventError> {
-        enqueue(world, |p| &mut p.audio, PlatformAudioFocusEvent { state })
+        enqueue(
+            world,
+            |p| &mut p.audio,
+            PlatformAudioFocusEvent { state },
+            match state {
+                AudioFocusState::Gained => Some(Kind::AudioResumed),
+                AudioFocusState::Lost | AudioFocusState::LostTransient => {
+                    Some(Kind::AudioInterrupted)
+                }
+                AudioFocusState::Duck => None,
+            },
+        )
     }
 
     /// Queue an application lifecycle change for the next First stage.
@@ -138,7 +174,17 @@ mod delivery {
         world: &mut World,
         event: PlatformLifecycleEvent,
     ) -> Result<(), WindowDriverEventError> {
-        enqueue(world, |p| &mut p.lifecycle, event)
+        enqueue(
+            world,
+            |p| &mut p.lifecycle,
+            event,
+            Some(match event {
+                PlatformLifecycleEvent::Resumed => Kind::ApplicationResumed,
+                PlatformLifecycleEvent::Suspended => Kind::ApplicationSuspended,
+                PlatformLifecycleEvent::EnteringBackground => Kind::EnteringBackground,
+                PlatformLifecycleEvent::EnteringForeground => Kind::EnteringForeground,
+            }),
+        )
     }
 
     fn publish(
@@ -176,6 +222,27 @@ mod tests {
     use nara_ecs::{IntoScheduleConfigs, MessageReader, Messages, Res};
     use std::time::Duration;
 
+    #[test]
+    fn ordered_bridge_observes_arrival_before_category_publication() {
+        use nara_app::{PlatformLifecycleBridge, PlatformLifecycleKind as Kind};
+        let mut app = App::new();
+        app.add_plugin(WindowPlugin::default()).unwrap();
+        let world = app.world_mut().unwrap();
+        world.init_resource::<PlatformLifecycleBridge>();
+        push_platform_lifecycle_event(world, PlatformLifecycleEvent::Suspended).unwrap();
+        push_audio_focus_event(world, AudioFocusState::LostTransient).unwrap();
+        push_memory_warning(world, MemoryPressureLevel::Critical).unwrap();
+        push_audio_focus_event(world, AudioFocusState::Gained).unwrap();
+        let mut bridge = world.resource_mut::<PlatformLifecycleBridge>();
+        for kind in [
+            Kind::ApplicationSuspended,
+            Kind::AudioInterrupted,
+            Kind::MemoryPressure(2),
+            Kind::AudioResumed,
+        ] {
+            assert_eq!(bridge.pop_platform().unwrap().kind, kind);
+        }
+    }
     #[test]
     fn first_publishes_ordered_messages_and_latest_state_together() {
         let mut app = App::new();

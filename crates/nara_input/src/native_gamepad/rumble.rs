@@ -126,6 +126,8 @@ fn pending_requests(
 
 #[derive(Default)]
 pub(super) struct RumbleFocus {
+    suspended: bool,
+    suspended_this_frame: bool,
     blocked: BTreeSet<InputWindowId>,
     lost_this_frame: BTreeSet<InputWindowId>,
 }
@@ -133,10 +135,16 @@ pub(super) struct RumbleFocus {
 impl RumbleFocus {
     fn observe(&mut self, edges: &[InputEdge]) {
         self.lost_this_frame.clear();
+        self.suspended_this_frame = false;
         for edge in edges {
             match edge.kind {
                 InputEdgeKind::Window(InputWindowEvent::Focused(true)) => {
+                    self.suspended = false;
                     self.blocked.remove(&edge.window);
+                }
+                InputEdgeKind::Window(InputWindowEvent::ApplicationSuspended) => {
+                    self.suspended = true;
+                    self.suspended_this_frame = true;
                 }
                 InputEdgeKind::Window(
                     InputWindowEvent::Focused(false)
@@ -152,7 +160,9 @@ impl RumbleFocus {
     }
 
     fn permits(&self, route: Option<GamepadRoute>, emitted: Option<GamepadRoute>) -> bool {
-        route == emitted
+        !self.suspended
+            && !self.suspended_this_frame
+            && route == emitted
             && route.is_some_and(|route| {
                 !self.blocked.contains(&route.window)
                     && !self.lost_this_frame.contains(&route.window)
@@ -247,6 +257,10 @@ mod tests {
         let edge =
             |event| InputEdge::new(window, InputSeatId::PRIMARY, InputEdgeKind::Window(event));
         let mut focus = RumbleFocus::default();
+        assert!(permitted(&focus, window));
+        focus.observe(&[edge(InputWindowEvent::ApplicationSuspended)]);
+        assert!(!permitted(&focus, other));
+        focus.observe(&[edge(InputWindowEvent::Focused(true))]);
         assert!(permitted(&focus, window));
         focus.observe(&[edge(InputWindowEvent::Focused(false))]);
         assert!(!permitted(&focus, window));

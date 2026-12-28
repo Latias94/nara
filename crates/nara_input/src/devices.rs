@@ -153,20 +153,22 @@ impl WindowSamples {
 
     pub(crate) fn cancel(
         &mut self,
-        window: InputWindowId,
-        mut emit: impl FnMut(InputSeatId, InputEdgeKind),
+        window: Option<InputWindowId>,
+        cancel_ime: bool,
+        mut emit: impl FnMut(InputWindowId, InputSeatId, InputEdgeKind),
     ) {
-        for ((_, seat), _) in self
-            .composing
-            .extract_if(.., |(owner, _), _| *owner == window)
-        {
-            emit(seat, InputEdgeKind::Ime(ImeEventKind::Disabled));
+        for ((window, seat), _) in self.composing.extract_if(.., |(owner, _), _| {
+            cancel_ime && window.is_none_or(|id| *owner == id)
+        }) {
+            emit(window, seat, InputEdgeKind::Ime(ImeEventKind::Disabled));
         }
-        for (((_, seat), id), (position, force)) in self
-            .touches
-            .extract_if(.., |((owner, _), _), _| *owner == window)
+        for (((window, seat), id), (position, force)) in
+            self.touches.extract_if(.., |((owner, _), _), _| {
+                window.is_none_or(|id| *owner == id)
+            })
         {
             emit(
+                window,
                 seat,
                 InputEdgeKind::Touch {
                     id,

@@ -20,11 +20,15 @@ mod accessibility;
 pub mod backend;
 #[cfg(feature = "runtime")]
 pub use accessibility::*;
+mod lifecycle;
+pub use lifecycle::*;
+mod viewport;
+pub use viewport::*;
 mod input_lifecycle;
 mod platform_services;
 pub use input_lifecycle::{
-    ImeCompositionToken, ImeFocusToken, PointerCaptureToken, TouchCaptureToken, WindowImeClient,
-    WindowInputLifecycle,
+    ImeCompositionToken, ImeFocusToken, InputRevocation, InputRevocationReason,
+    PointerCaptureToken, TouchCaptureToken, WindowImeClient, WindowInputLifecycle,
 };
 pub use platform_services::{
     AudioFocusState, MemoryPressureLevel, PlatformAudioFocusEvent, PlatformLifecycleEvent,

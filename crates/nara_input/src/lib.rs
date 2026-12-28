@@ -36,7 +36,9 @@ pub mod replay;
 mod rumble;
 mod settings;
 mod state;
+mod telemetry;
 mod trigger;
+pub use telemetry::*;
 
 /// Identifier used by both static bindings and dynamic context layers.
 pub use action_types::ActionContext as InputContextId;

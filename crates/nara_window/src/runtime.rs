@@ -417,6 +417,7 @@ impl Plugin for WindowPlugin {
                 crate::accessibility::flush.in_set(WindowSet::FlushAccessibility),
             )?;
         app.init_resource::<WindowEvents>()?;
+        app.init_resource::<crate::WindowViewportRegistry>()?;
         app.init_resource::<PendingWindowEvents>()?;
         app.init_resource::<PendingSoftKeyboardInsetEvents>()?;
         app.init_resource::<WindowCloseRequests>()?;
@@ -438,7 +439,11 @@ impl Plugin for WindowPlugin {
         )?;
         app.add_systems(
             CoreStage::First,
-            (apply_pending_window_events, publish_soft_keyboard_insets)
+            (
+                apply_pending_window_events,
+                publish_soft_keyboard_insets,
+                sync_viewports.after(apply_pending_window_events),
+            )
                 .in_set(WindowSet::ApplyEvents),
         )?;
         app.add_systems(
@@ -504,6 +509,10 @@ fn apply_pending_window_events(
         }
         messages.write(event);
     }
+}
+
+fn sync_viewports(windows: Query<&Window>, mut viewports: ResMut<crate::WindowViewportRegistry>) {
+    viewports.sync(&windows);
 }
 
 fn request_exit_for_uncancelled_close(

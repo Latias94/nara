@@ -146,6 +146,42 @@ pub struct AiObserveQuery {
     pub limit: Option<usize>,
 }
 
+#[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum CausalDomain {
+    Audio,
+    Ui,
+    Input,
+    Lifecycle,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum CausalMode {
+    Summary,
+    Why,
+    History,
+}
+
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct CausalObserveQuery {
+    pub domain: CausalDomain,
+    pub mode: CausalMode,
+
+    #[serde(default)]
+    pub window: Option<u64>,
+
+    #[serde(default)]
+    pub seat: Option<u32>,
+
+    #[serde(default)]
+    pub target_id: Option<u64>,
+
+    #[serde(default)]
+    pub since: Option<u64>,
+}
+
 #[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize)]
 #[serde(default, deny_unknown_fields)]
 pub struct ObserveFilter {
@@ -160,6 +196,8 @@ pub struct ObserveFilter {
     pub sightline: Option<SightlineQuery>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub ai: Option<AiObserveQuery>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub causal: Option<CausalObserveQuery>,
     pub limit: Option<usize>,
 }
 
@@ -385,6 +423,93 @@ pub struct SightlineReport {
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 #[serde(tag = "kind", rename_all = "snake_case", deny_unknown_fields)]
 pub enum SyntheticInputKind {
+    TouchStart {
+        window: u64,
+        device: u64,
+        contact: u64,
+        #[serde(default)]
+        incarnation: Option<u64>,
+        x: f32,
+        y: f32,
+        #[serde(default)]
+        force: Option<f32>,
+    },
+
+    TouchMove {
+        window: u64,
+        device: u64,
+        contact: u64,
+        #[serde(default)]
+        incarnation: Option<u64>,
+        x: f32,
+        y: f32,
+        #[serde(default)]
+        force: Option<f32>,
+    },
+
+    TouchEnd {
+        window: u64,
+        device: u64,
+        contact: u64,
+        #[serde(default)]
+        incarnation: Option<u64>,
+        x: f32,
+        y: f32,
+    },
+
+    TouchCancel {
+        window: u64,
+        device: u64,
+        contact: u64,
+        #[serde(default)]
+        incarnation: Option<u64>,
+    },
+
+    ImeBegin {
+        window: u64,
+        composition: u64,
+    },
+
+    ImePreedit {
+        window: u64,
+        composition: u64,
+        text: String,
+        #[serde(default)]
+        cursor: Option<[u32; 2]>,
+    },
+
+    ImeCommit {
+        window: u64,
+        composition: u64,
+        text: String,
+    },
+
+    ImeCancel {
+        window: u64,
+        composition: u64,
+    },
+
+    GamepadConnect {
+        gamepad: u64,
+    },
+
+    GamepadDisconnect {
+        gamepad: u64,
+    },
+
+    WindowFocus {
+        window: u64,
+    },
+
+    WindowBlur {
+        window: u64,
+    },
+
+    ViewportMetricsChanged {
+        window: u64,
+        metrics: SyntheticViewportMetrics,
+    },
+
     KeyDown {
         code: String,
         #[serde(default)]
@@ -415,10 +540,14 @@ pub enum SyntheticInputKind {
         dy: f32,
     },
     GamepadButton {
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        gamepad: Option<u64>,
         button: String,
         pressed: bool,
     },
     GamepadAxis {
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        gamepad: Option<u64>,
         axis: String,
         value: f32,
     },
@@ -435,6 +564,47 @@ pub enum SyntheticInputKind {
     },
 }
 
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct SyntheticViewportMetrics {
+    pub physical_width: u32,
+    pub physical_height: u32,
+    pub scale_factor: f64,
+    pub safe_area_px: [f32; 4],
+    pub visible_rect: [f64; 4],
+
+    #[serde(default)]
+    pub ime_occlusion: Option<[f64; 4]>,
+
+    pub keyboard_mode: SyntheticKeyboardMode,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case", deny_unknown_fields)]
+pub enum SyntheticKeyboardMode {
+    Unknown,
+    Hidden,
+    Resized,
+    Overlay,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum DevelopmentActionClass {
+    Gameplay,
+    LifecycleFault,
+}
+pub fn classify_dev_action(action_id: &str) -> DevelopmentActionClass {
+    match action_id {
+        "test.surface_lost"
+        | "test.device_lost"
+        | "test.application_suspend"
+        | "test.application_resume"
+        | "test.audio_interrupted"
+        | "test.audio_resume"
+        | "test.memory_pressure" => DevelopmentActionClass::LifecycleFault,
+        _ => DevelopmentActionClass::Gameplay,
+    }
+}
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct TickInputEvent {

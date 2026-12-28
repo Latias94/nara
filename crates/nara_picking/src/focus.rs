@@ -27,6 +27,12 @@ impl WindowFocus {
         }
     }
 
+    pub(crate) fn suspend(&mut self) {
+        for focused in self.focus.values_mut() {
+            *focused = false;
+        }
+    }
+
     pub(crate) fn set(&mut self, window: WindowId, focused: bool) {
         self.focus.insert(window, focused);
     }

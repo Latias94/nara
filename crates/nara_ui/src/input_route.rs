@@ -95,7 +95,12 @@ impl RouteState {
         let Some(presented @ (window, _)) = self.presentation else {
             return false;
         };
-        if edge.window.get() != window.get() {
+        if edge.window.get() != window.get()
+            && !matches!(
+                edge.kind,
+                InputEdgeKind::Window(InputWindowEvent::ApplicationSuspended)
+            )
+        {
             return false;
         }
         if let InputEdgeKind::Window(event) = edge.kind {
@@ -105,7 +110,8 @@ impl RouteState {
                     self.focused = true;
                     dispatch(InputEvent::WindowFocus(true), None);
                 }
-                InputWindowEvent::Focused(false)
+                InputWindowEvent::ApplicationSuspended
+                | InputWindowEvent::Focused(false)
                 | InputWindowEvent::CloseRequested
                 | InputWindowEvent::SurfaceRetired => {
                     if !matches!(event, InputWindowEvent::Focused(false)) {
@@ -117,7 +123,9 @@ impl RouteState {
                     self.modifiers.clear_held();
                     dispatch(InputEvent::WindowFocus(false), None);
                 }
-                InputWindowEvent::Resized { .. } | InputWindowEvent::ScaleFactorChanged { .. } => {
+                InputWindowEvent::ViewportMetricsChanged { .. }
+                | InputWindowEvent::Resized { .. }
+                | InputWindowEvent::ScaleFactorChanged { .. } => {
                     self.stale_presentation = Some(presented);
                     self.clear_mouse();
                     dispatch(

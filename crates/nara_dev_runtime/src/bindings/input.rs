@@ -7,6 +7,27 @@ use nara_input::{
     MouseWheelUnit, TouchPhase,
 };
 
+#[derive(Debug, thiserror::Error)]
+#[error("synthetic_input_unavailable")]
+pub(crate) struct SyntheticInputUnavailable;
+
+/// Validate before selecting either a built-in or a user-installed input handler.
+pub(crate) fn preflight(event: &TickInputEvent) -> Result<(), SyntheticInputUnavailable> {
+    match event.kind {
+        Kind::KeyDown { .. }
+        | Kind::KeyUp { .. }
+        | Kind::Text { .. }
+        | Kind::PointerDown { .. }
+        | Kind::PointerUp { .. }
+        | Kind::PointerMove { .. }
+        | Kind::PointerScroll { .. }
+        | Kind::GamepadButton { .. }
+        | Kind::GamepadAxis { .. }
+        | Kind::SemanticUiClick { .. }
+        | Kind::SemanticUiText { .. } => Ok(()),
+        _ => Err(SyntheticInputUnavailable),
+    }
+}
 pub(crate) fn inject(
     w: &mut World,
     index: usize,
@@ -62,8 +83,12 @@ fn dispatch(w: &mut World, event: &TickInputEvent) -> Result<bool, String> {
             phase: TouchPhase::Moved,
             position: None,
         },
-        Kind::GamepadButton { button, pressed } => Edge::Gamepad {
-            gamepad: u64::from(event.seat),
+        Kind::GamepadButton {
+            gamepad,
+            button,
+            pressed,
+        } => Edge::Gamepad {
+            gamepad: gamepad.unwrap_or(u64::from(event.seat)),
             kind: GamepadInputKind::Button {
                 button: (0..=18)
                     .filter_map(input::GamepadButton::from_code)
@@ -72,8 +97,12 @@ fn dispatch(w: &mut World, event: &TickInputEvent) -> Result<bool, String> {
                 phase: phase(*pressed),
             },
         },
-        Kind::GamepadAxis { axis, value } => Edge::Gamepad {
-            gamepad: u64::from(event.seat),
+        Kind::GamepadAxis {
+            gamepad,
+            axis,
+            value,
+        } => Edge::Gamepad {
+            gamepad: gamepad.unwrap_or(u64::from(event.seat)),
             kind: GamepadInputKind::Axis {
                 axis: (0..=15)
                     .filter_map(input::GamepadAxis::from_code)
@@ -82,6 +111,19 @@ fn dispatch(w: &mut World, event: &TickInputEvent) -> Result<bool, String> {
                 value: AxisValue::new(*value).map_err(|e| e.to_string())?,
             },
         },
+        Kind::TouchStart { .. }
+        | Kind::TouchMove { .. }
+        | Kind::TouchEnd { .. }
+        | Kind::TouchCancel { .. }
+        | Kind::ImeBegin { .. }
+        | Kind::ImePreedit { .. }
+        | Kind::ImeCommit { .. }
+        | Kind::ImeCancel { .. }
+        | Kind::GamepadConnect { .. }
+        | Kind::GamepadDisconnect { .. }
+        | Kind::WindowFocus { .. }
+        | Kind::WindowBlur { .. }
+        | Kind::ViewportMetricsChanged { .. } => return Err(SyntheticInputUnavailable.to_string()),
         Kind::SemanticUiClick { .. } | Kind::SemanticUiText { .. } => {
             #[cfg(feature = "ui-inspect")]
             return super::ui::dispatch(w, &event.kind);

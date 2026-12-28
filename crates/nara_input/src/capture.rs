@@ -111,7 +111,9 @@ impl InputCapture {
             self.suppressed
                 .retain(|&(seat, control)| !loss.affects(seat, control));
             if let Some(request) = &mut self.request {
-                if matches!(loss, ControlLoss::Window(window) if window == request.endpoint.0) {
+                if matches!(loss, ControlLoss::Application)
+                    || matches!(loss, ControlLoss::Window(window) if window == request.endpoint.0)
+                {
                     self.cancel();
                 } else {
                     request

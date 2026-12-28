@@ -72,6 +72,7 @@ impl Control {
 
 #[derive(Clone, Copy)]
 pub(crate) enum ControlLoss {
+    Application,
     Window(InputWindowId),
     WindowPointers(InputWindowId),
     Device(InputWindowId, InputSeatId, Device),
@@ -80,13 +81,16 @@ pub(crate) enum ControlLoss {
 impl ControlLoss {
     pub(crate) fn from_edge(edge: &InputEdge) -> Option<Self> {
         let loss = match edge.kind {
+            InputEdgeKind::Window(InputWindowEvent::ApplicationSuspended) => Self::Application,
             InputEdgeKind::Window(
                 InputWindowEvent::Focused(false)
                 | InputWindowEvent::CloseRequested
                 | InputWindowEvent::SurfaceRetired,
             ) => Self::Window(edge.window),
             InputEdgeKind::Window(
-                InputWindowEvent::Resized { .. } | InputWindowEvent::ScaleFactorChanged { .. },
+                InputWindowEvent::ViewportMetricsChanged { .. }
+                | InputWindowEvent::Resized { .. }
+                | InputWindowEvent::ScaleFactorChanged { .. },
             ) => Self::WindowPointers(edge.window),
             InputEdgeKind::PointerLeft { pointer }
             | InputEdgeKind::PointerCaptureLost { pointer } => {
@@ -112,6 +116,7 @@ impl ControlLoss {
         device: Device,
     ) -> bool {
         match self {
+            Self::Application => true,
             Self::Window(owner) => owner == window,
             Self::WindowPointers(owner) => owner == window && matches!(device, Device::Pointer(_)),
             Self::Device(owner, player, lost) => (owner, player, lost) == (window, seat, device),

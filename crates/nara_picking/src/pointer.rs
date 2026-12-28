@@ -121,7 +121,9 @@ impl<H: Send + Sync + 'static> PointerPickEvent<H> {
 pub(crate) fn geometry_retired(event: InputWindowEvent) -> bool {
     matches!(
         event,
-        InputWindowEvent::Resized { .. }
+        InputWindowEvent::ApplicationSuspended
+            | InputWindowEvent::ViewportMetricsChanged { .. }
+            | InputWindowEvent::Resized { .. }
             | InputWindowEvent::ScaleFactorChanged { .. }
             | InputWindowEvent::CloseRequested
             | InputWindowEvent::SurfaceRetired
@@ -265,7 +267,9 @@ impl<H: PickHit> PointerRoutes<H> {
                 on_window_event(context, window, event);
                 if geometry_retired(event) || event == InputWindowEvent::Focused(false) {
                     self.0.retain(|(tracked_window, _, source), track| {
-                        if *tracked_window != window {
+                        if *tracked_window != window
+                            && event != InputWindowEvent::ApplicationSuspended
+                        {
                             return true;
                         }
                         track.cancel(None, events);

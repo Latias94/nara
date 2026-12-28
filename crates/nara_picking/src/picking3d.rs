@@ -649,13 +649,16 @@ fn query_world_pointer(
     for (index, edge) in input.edges().iter().enumerate() {
         let window = WindowId::new(edge.window.get());
         if let InputEdgeKind::Window(event) = edge.kind {
-            if geometry_retired(event)
-                && let Some(stamp) = pointer.presentation_stamp(window)
-            {
-                windows.stale.insert(window, stamp);
+            if geometry_retired(event) {
+                previous = None;
+                if let Some(stamp) = pointer.presentation_stamp(window) {
+                    windows.stale.insert(window, stamp);
+                }
             }
-            if let InputWindowEvent::Focused(value) = event {
-                windows.focus.set(window, value);
+            match event {
+                InputWindowEvent::Focused(value) => windows.focus.set(window, value),
+                InputWindowEvent::ApplicationSuspended => windows.focus.suspend(),
+                _ => {}
             }
             continue;
         }

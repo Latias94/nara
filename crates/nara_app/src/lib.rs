@@ -44,6 +44,8 @@ pub use diagnostics::{DiagnosticCorrelation, DiagnosticCorrelator};
 #[cfg(feature = "diagnostics")]
 pub use nara_core::diagnostics::*;
 mod drive;
+mod lifecycle_bridge;
+pub use lifecycle_bridge::*;
 mod execution;
 mod failure_metadata;
 mod fixed_checkpoint;
@@ -100,9 +102,10 @@ pub use states::{
 };
 pub use time::{
     FixedCatchUpPolicy, FixedClockParts, FixedClockSnapshot, FixedTime, FixedTimeError,
-    FrameExecutionStart, RealTime, RenderTime, RuntimeFrameStatus, RuntimeTimeContinuation,
+    FrameExecutionStart, RealTime, RenderTime, ResumeSimulationError, ResumeSimulationPolicy,
+    ResumeSimulationReport, ResumeSimulationSettings, RuntimeFrameStatus, RuntimeTimeContinuation,
     RuntimeTimeContinuationError, RuntimeTimeContinuationRejection, RuntimeTimeSettings, SimClock,
-    TimeFrameError, TimeSettingsError, VirtualTime,
+    SimulationAvailability, TimeFrameError, TimeSettingsError, VirtualTime,
 };
 
 /// Common app, schedule, state, and time imports for game code.

@@ -261,6 +261,19 @@ pub(super) fn route_world_ui(
         let edge = &input.edges()[index];
         let window = WindowId::new(edge.window.get());
         if let InputEdgeKind::Window(event) = edge.kind {
+            if event == InputWindowEvent::ApplicationSuspended {
+                for (&id, (effective, _)) in window_focus.iter_mut() {
+                    *effective = false;
+                    if let Some(stamp) = projection.pointer.presentation_stamp(id) {
+                        stale.insert(id, stamp);
+                    }
+                    dirty_cursors.insert(id);
+                }
+                active.clear();
+                navigation.clear();
+                blur_presented(&mut surfaces, &mut output, None);
+                continue;
+            }
             if let InputWindowEvent::Focused(focused) = event {
                 let native = windows
                     .iter()

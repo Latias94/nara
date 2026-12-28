@@ -16,6 +16,10 @@ pub mod authoring;
 pub use authoring::compile_fret_project_blueprint;
 #[cfg(feature = "runtime")]
 pub mod binding;
+#[cfg(feature = "runtime")]
+mod causality;
+#[cfg(feature = "runtime")]
+pub use causality::*;
 #[cfg(feature = "fret-assets")]
 mod bundle;
 #[cfg(feature = "debug-hud")]

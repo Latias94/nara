@@ -1,0 +1,238 @@
+//! Numeric render diagnostics. Transport positions and latency use output sample frames
+//! unless a field explicitly specifies milliseconds. Unknown hardware counters stay absent.
+use crate::{AudioEpoch, AudioMixer, LookaheadLimiterSettings};
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, PartialOrd, Ord)]
+pub struct VoiceId {
+    pub slot: u16,
+    pub generation: u32,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, PartialOrd, Ord)]
+pub struct AudioSourceKey(pub u64);
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, PartialOrd, Ord)]
+pub struct AudioBusKey(pub u16);
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, PartialOrd, Ord)]
+pub struct ConcurrencyGroupId(pub u16);
+
+#[derive(Debug, Clone, Copy, PartialEq, Default)]
+pub enum MasteringProfile {
+    #[default]
+    ProductionSafe,
+    LowLatency,
+    Custom(LookaheadLimiterSettings),
+    Measurement,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Default)]
+pub struct MasterMeterSnapshot {
+    pub pre_limiter_peak: f32,
+    pub post_limiter_peak: f32,
+    pub gain_reduction_db: f32,
+    pub nonfinite_samples: u64,
+    pub hard_clip_samples: u64,
+    pub limiter_delay_frames: u32,
+    pub rendered_frame: u64,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum VoiceAdmissionOutcome {
+    Admitted,
+    Promoted,
+    Virtualized,
+    Demoted,
+    Stolen,
+    Deferred,
+    Rejected,
+    Cancelled,
+    Deduplicated,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum VoiceDecisionReason {
+    Accepted,
+    BelowAudibilityThreshold,
+    PausedRoute,
+    MutedRoute,
+    GlobalPhysicalLimit,
+    VirtualLimit,
+    BusLimit,
+    GroupLimit,
+    EmitterLimit,
+    Cooldown,
+    ProtectedReservation,
+    LowerPriority,
+    EqualPriority,
+    DecoderLimit,
+    DspMemoryLimit,
+    RetirementLimit,
+    CommandRingFull,
+    AssetNotResident,
+    InvalidRoute,
+    PendingGesture,
+    ExpiredIntent,
+    RollbackDuplicate,
+    RollbackInvalidated,
+    StaleEpoch,
+    StaleGeneration,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct VoiceAdmissionDecision {
+    pub request_id: u64,
+    pub source: AudioSourceKey,
+    pub voice: Option<VoiceId>,
+    pub outcome: VoiceAdmissionOutcome,
+    pub reason: VoiceDecisionReason,
+    pub victim: Option<VoiceId>,
+    pub candidate_priority: u8,
+    pub incumbent_priority: Option<u8>,
+    pub effective_gain: f32,
+    pub bus: AudioBusKey,
+    pub group: Option<ConcurrencyGroupId>,
+    pub sim_tick: Option<u64>,
+    pub render_frame: u64,
+    pub epoch: AudioEpoch,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Default)]
+pub struct AudioTransportSnapshot {
+    pub sample_rate: u32,
+    pub rendered_frame: u64,
+    pub estimated_audible_frame: Option<u64>,
+    pub estimated_latency_ms: Option<f32>,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Default)]
+pub struct AudioVoiceSummary {
+    pub physical: u32,
+    pub virtual_voices: u32,
+    pub retiring: u32,
+    pub promotions: u64,
+    pub demotions: u64,
+    pub stolen: u64,
+    pub rejected: u64,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Default)]
+pub struct AudioMusicSnapshot {
+    pub state_id: Option<u32>,
+    pub pending_id: Option<u32>,
+    pub transition_frame: Option<u64>,
+    pub beat: u64,
+    pub bar: u64,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Default)]
+pub struct AudioRollbackSnapshot {
+    pub confirmed_tick: Option<u64>,
+    pub pending: u32,
+    pub deduplicated: u64,
+    pub cancelled: u64,
+    pub duplicate_starts: u64,
+    pub grace_fades: u64,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Default)]
+pub struct AudioAcousticsSnapshot {
+    pub ray_budget: u32,
+    pub rays_used: u32,
+    pub deferred: u32,
+    pub active_zones: u32,
+    pub wet_sends: u32,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct AudioRealtimeSnapshot {
+    pub command_capacity: usize,
+    pub command_backlog: usize,
+    pub command_high_watermark: usize,
+    pub late_commands: u64,
+    pub rejected_commands: u64,
+    pub retirement_backlog: usize,
+    pub underruns: Option<u64>,
+    pub underrun_frames: Option<u64>,
+    pub buffered_frames: Option<u32>,
+    pub target_buffer_frames: Option<u32>,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub enum AudioWhyDecision {
+    Voice {
+        event_id: u64,
+        requested_frame: u64,
+        decision: VoiceAdmissionDecision,
+        group_limit: Option<u32>,
+        active_in_group: Option<u32>,
+        candidate_gain_db: Option<f32>,
+    },
+    SidechainActive {
+        event_id: u64,
+        bus_id: AudioBusKey,
+        sidechain_bus_id: AudioBusKey,
+        threshold_db: f32,
+        detector_db: f32,
+        gain_reduction_db: f32,
+        attack_frames: u32,
+        release_frames: u32,
+    },
+}
+
+impl AudioWhyDecision {
+    pub fn event_id(&self) -> u64 {
+        match self {
+            Self::Voice { event_id, .. } | Self::SidechainActive { event_id, .. } => *event_id,
+        }
+    }
+}
+
+impl Default for AudioRealtimeSnapshot {
+    fn default() -> Self {
+        Self {
+            command_capacity: crate::realtime::COMMAND_CAPACITY,
+            command_backlog: 0,
+            command_high_watermark: 0,
+            late_commands: 0,
+            rejected_commands: 0,
+            retirement_backlog: 0,
+            underruns: None,
+            underrun_frames: None,
+            buffered_frames: None,
+            target_buffer_frames: None,
+        }
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Default)]
+pub struct AudioCausalSnapshot {
+    pub available: bool,
+    pub audio_epoch: Option<AudioEpoch>,
+    pub transport: AudioTransportSnapshot,
+    pub voices: AudioVoiceSummary,
+    pub profile: MasteringProfile,
+    pub master: MasterMeterSnapshot,
+    pub realtime: AudioRealtimeSnapshot,
+    pub music: AudioMusicSnapshot,
+    pub rollback: AudioRollbackSnapshot,
+    pub acoustics: AudioAcousticsSnapshot,
+}
+
+impl AudioCausalSnapshot {
+    pub fn unavailable() -> Self {
+        Self::default()
+    }
+}
+
+impl AudioMixer {
+    /// Live publication begins when the renderer owns the mix graph.
+    pub fn causal_snapshot(&self) -> AudioCausalSnapshot {
+        AudioCausalSnapshot::unavailable()
+    }
+
+    /// Lookup uses the monotonic decision event ID, never a recycled slot number.
+    pub fn causal_why(&self, _target_id: u64) -> Option<AudioWhyDecision> {
+        None
+    }
+}

@@ -17,6 +17,10 @@
 //! Static clips and mixer buses share the same implementation for desktop and Web Audio output.
 
 mod backend;
+pub mod realtime;
+mod telemetry;
+pub use nara_app::AudioEpoch;
+pub use telemetry::*;
 mod clip;
 mod codec;
 mod dsp;

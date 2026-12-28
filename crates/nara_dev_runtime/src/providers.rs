@@ -13,9 +13,9 @@ use nara_app::{
     RollbackCompatibility,
 };
 use nara_dev_protocol::session_rpc::{
-    ActionReceipt, DevEventEnvelope, InputReceipt, ObserveRequest, ObserveResponse, ObserveView,
-    PatchRequest, PatchResponse, ReloadSyncReceipt, ReloadSyncStage, SessionSampleStamp,
-    StepUntilCondition, SyncRequest, TickInputEvent,
+    ActionReceipt, CausalDomain, DevEventEnvelope, InputReceipt, ObserveRequest, ObserveResponse,
+    ObserveView, PatchRequest, PatchResponse, ReloadSyncReceipt, ReloadSyncStage,
+    SessionSampleStamp, StepUntilCondition, SyncRequest, TickInputEvent,
 };
 use nara_ecs::{Resource, World};
 use serde_json::{Map, Value};
@@ -124,6 +124,7 @@ pub struct DevRuntimeProviders {
     pub(crate) maintenance: Vec<Arc<dyn DevRuntimeControlProvider>>,
     pub(crate) output: Option<Arc<dyn DevRuntimeOutputDriver>>,
     pub(crate) scoped_views: BTreeMap<ObserveView, ScopedObservation>,
+    pub(crate) causal_views: BTreeMap<CausalDomain, ObserveViewHandler>,
     pub(crate) observe_views: BTreeMap<ObserveView, ObserveViewHandler>,
     pub(crate) patch_handler: Option<PatchHandler>,
     pub(crate) sync_begin: Option<SyncBeginHandler>,
@@ -143,6 +144,11 @@ pub type ReplayEvent = (String, Option<u64>, Option<u64>, Vec<i64>);
 pub type ReplayObserver = fn(&World) -> Result<([u8; 32], Vec<ReplayEvent>), String>;
 
 impl DevRuntimeProviders {
+    /// Causal queries only reach an explicitly registered domain provider.
+    pub fn register_causal_view(&mut self, domain: CausalDomain, handler: ObserveViewHandler) {
+        self.causal_views.insert(domain, handler);
+    }
+
     /// Register the same gameplay observation used when recording the baseline.
     pub fn set_replay_observer(&mut self, observer: ReplayObserver) {
         self.replay_observer = Some(observer);

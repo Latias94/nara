@@ -4,6 +4,51 @@ use SessionRpcResponse as Response;
 use nara_app::{FixedTime, RuntimeTimeSettings};
 use serde_json::{Value, json};
 
+#[derive(serde::Serialize)]
+#[serde(rename_all = "snake_case")]
+enum CausalUnavailableReason {
+    ProviderUnavailable,
+}
+#[derive(serde::Serialize)]
+struct CausalUnavailable {
+    available: bool,
+    domain: CausalDomain,
+    reason: CausalUnavailableReason,
+}
+fn valid_causal(q: &ObserveRequest, c: &CausalObserveQuery) -> bool {
+    let f = &q.filter;
+    let compatible = matches!(
+        (c.domain, q.view),
+        (CausalDomain::Audio, ObserveView::Audio)
+            | (CausalDomain::Ui, ObserveView::Ui)
+            | (
+                CausalDomain::Input | CausalDomain::Lifecycle,
+                ObserveView::Status | ObserveView::Perf
+            )
+    );
+    if !compatible
+        || f.ai.is_some()
+        || f.entity_uuid.is_some()
+        || f.component.is_some()
+        || f.scene_instance.is_some()
+        || f.name_prefix.is_some()
+        || f.camera_name.is_some()
+        || !f.why_targets.is_empty()
+        || f.sightline.is_some()
+        || f.route_clearance.is_some()
+    {
+        return false;
+    }
+    let pick = f.pick_screen_pos.is_some();
+    if pick && (c.domain != CausalDomain::Ui || c.mode != CausalMode::Why) {
+        return false;
+    }
+    match c.mode {
+        CausalMode::Summary => c.target_id.is_none() && c.since.is_none(),
+        CausalMode::Why => c.since.is_none() && (c.target_id.is_some() || pick),
+        CausalMode::History => c.target_id.is_none() && matches!(f.limit, None | Some(1..=16)),
+    }
+}
 const MAX_SESSION_CHECKPOINTS: usize = 16;
 const MAX_PENDING_EVENTS: usize = 256;
 
@@ -235,6 +280,9 @@ impl DevRuntimeHost {
         Some(match req {
             R::Observe(_) => unreachable!(),
             R::Checkpoint(q) => self.checkpoint(rt, &q.op),
+            R::Run(q) if let Err(code) = crate::bindings::preflight_run(&q.op) => {
+                error(code, "development operation unavailable")
+            }
             R::Run(q) => match super::run::ActiveRun::new(seq, q.op, stamp) {
                 Ok(r) => {
                     self.run = Some(r);
@@ -305,6 +353,14 @@ impl DevRuntimeHost {
         })
     }
     fn observe_rpc(&self, rt: &mut impl DevRuntimeDriver, q: &ObserveRequest) -> Response {
+        if let Some(query) = &q.filter.causal
+            && !valid_causal(q, query)
+        {
+            return error(
+                "invalid_causal_query",
+                "incompatible causal view, mode or selector",
+            );
+        }
         let w = rt.world();
         let stamp = self.stamp(w);
         if let Some(f) = q.fence
@@ -313,6 +369,46 @@ impl DevRuntimeHost {
             return error("fence_mismatch", field);
         }
         let p = w.get_resource::<DevRuntimeProviders>();
+        if let Some(query) = &q.filter.causal {
+            let response = if let Some(handler) = p.and_then(|p| p.causal_views.get(&query.domain))
+            {
+                let mut request = q.clone();
+                if query.mode == CausalMode::History {
+                    request.filter.limit.get_or_insert(8);
+                }
+                match handler(w, &request, stamp) {
+                    Ok(r) => r,
+                    Err(_) => return error("observe_failed", "causal provider failed"),
+                }
+            } else {
+                let absence = CausalUnavailable {
+                    available: false,
+                    domain: query.domain,
+                    reason: CausalUnavailableReason::ProviderUnavailable,
+                };
+                let data = match query.domain {
+                    CausalDomain::Input => json!({"input":absence}),
+                    CausalDomain::Lifecycle => json!({"lifecycle":absence}),
+                    CausalDomain::Audio | CausalDomain::Ui => json!(absence),
+                };
+                ObserveResponse {
+                    stamp,
+                    view: q.view,
+                    truncated: false,
+                    total_items: 0,
+                    data,
+                }
+            };
+            let limit = q
+                .max_bytes
+                .unwrap_or(DEFAULT_OBSERVE_SUMMARY_BYTES)
+                .min(MAX_OBSERVE_FOCUSED_BYTES) as usize;
+            let reply = Response::Observe(response);
+            if serde_json::to_vec(&reply).map_or(usize::MAX, |v| v.len()) > limit {
+                return error("budget_too_small", "causal envelope exceeds max_bytes");
+            }
+            return reply;
+        }
         let views = p
             .into_iter()
             .flat_map(|p| p.observe_views.keys().chain(p.scoped_views.keys()).copied())

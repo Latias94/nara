@@ -61,9 +61,21 @@ pub enum ButtonTransitionPhase {
 /// A window-wide change. Focus loss and retirement release controls for every seat on the window.
 #[derive(Debug, Clone, Copy, PartialEq)]
 pub enum InputWindowEvent {
+    ApplicationSuspended,
+    ViewportMetricsChanged {
+        geometry_revision: u64,
+        logical_width: f32,
+        logical_height: f32,
+        usable_min: [f32; 2],
+        usable_max: [f32; 2],
+    },
     Focused(bool),
-    Resized { logical_size: Vec2 },
-    ScaleFactorChanged { scale_factor: f64 },
+    Resized {
+        logical_size: Vec2,
+    },
+    ScaleFactorChanged {
+        scale_factor: f64,
+    },
     CloseRequested,
     SurfaceRetired,
 }

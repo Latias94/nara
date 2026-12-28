@@ -726,8 +726,10 @@ mod plugin {
                 {
                     state.stale.insert(window, stamp);
                 }
-                if let InputWindowEvent::Focused(value) = event {
-                    state.focus.set(window, value);
+                match event {
+                    InputWindowEvent::Focused(value) => state.focus.set(window, value),
+                    InputWindowEvent::ApplicationSuspended => state.focus.suspend(),
+                    _ => {}
                 }
             },
             |state, _index, key, logical_position| {

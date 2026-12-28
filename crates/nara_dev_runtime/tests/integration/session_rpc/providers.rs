@@ -651,10 +651,12 @@ fn immediate_input_dispatches_gamepad_pointer_and_semantic_click_while_paused() 
             text: "test".into(),
         },
         GamepadButton {
+            gamepad: None,
             button: "South".into(),
             pressed: true,
         },
         GamepadAxis {
+            gamepad: None,
             axis: "LeftStickX".into(),
             value: 0.75,
         },

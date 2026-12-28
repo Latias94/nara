@@ -32,6 +32,38 @@ mod scene;
 mod sync;
 #[cfg(feature = "ui-inspect")]
 mod ui;
+/// Reserve lifecycle operations until a test host can validate and execute them.
+pub(crate) fn preflight_run(
+    op: &nara_dev_protocol::session_rpc::RunOp,
+) -> Result<(), &'static str> {
+    use nara_dev_protocol::session_rpc::{DevelopmentActionClass, RunOp, classify_dev_action};
+    let gameplay = |id: &str| {
+        if classify_dev_action(id) == DevelopmentActionClass::Gameplay {
+            Ok(())
+        } else {
+            Err("fault_injection_unavailable")
+        }
+    };
+    let inputs = match op {
+        RunOp::StepFixed {
+            inputs, actions, ..
+        }
+        | RunOp::StepUntil {
+            inputs, actions, ..
+        } => {
+            for call in actions {
+                gameplay(&call.action_id)?;
+            }
+            inputs
+        }
+        RunOp::Input { inputs } | RunOp::HostFrame { inputs } => inputs,
+        RunOp::Action { action_id, .. } => return gameplay(action_id),
+    };
+    for event in inputs {
+        input::preflight(event).map_err(|_| "synthetic_input_unavailable")?;
+    }
+    Ok(())
+}
 pub(crate) fn install(p: &mut DevRuntimeProviders) {
     #[cfg(feature = "ai")]
     ai::install(p);

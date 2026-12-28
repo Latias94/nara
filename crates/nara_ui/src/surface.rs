@@ -186,6 +186,7 @@ pub struct UiActionEvent {
 /// The game UI service, installed as a main-thread ECS resource by the UI plugin.
 #[derive(Default)]
 pub struct Ui {
+    pub(crate) causal: crate::UiCausalState,
     pub(crate) surfaces: Rc<RefCell<BTreeMap<UiId, Surface>>>,
     #[cfg(feature = "world-ui")]
     pub(crate) world_mounts: BTreeMap<Entity, MountedWorldSurface>,

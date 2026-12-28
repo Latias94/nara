@@ -59,6 +59,8 @@ impl Plugin for InputPlugin {
         app.init_resource::<ActionMaps>()?;
         app.init_resource::<ActionBuffer>()?;
         app.init_resource::<InputFrame>()?;
+        app.init_resource::<crate::InputCausalState>()?;
+        app.init_resource::<crate::InputCorrelationLedger>()?;
         app.init_resource::<InputCapture>()?;
         app.init_resource::<ActiveInputDevice>()?;
         app.init_resource::<PhysicalInput>()?;

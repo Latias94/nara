@@ -3,7 +3,6 @@
 use std::{
     collections::{BTreeMap, btree_map::Entry},
     fmt,
-    num::NonZeroU64,
     sync::{
         Arc, Mutex, MutexGuard, Weak,
         atomic::{AtomicBool, Ordering},
@@ -24,60 +23,10 @@ fn lock_operations(operations: &Mutex<()>) -> MutexGuard<'_, ()> {
         .unwrap_or_else(std::sync::PoisonError::into_inner)
 }
 
-#[derive(Debug, Default, Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
-pub struct SurfaceBindingGen(u64);
-
-impl SurfaceBindingGen {
-    pub const fn get(self) -> u64 {
-        self.0
-    }
-}
-
-#[derive(Debug, Default, Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
-pub struct WindowGeometryGen(u64);
-
-impl WindowGeometryGen {
-    pub const fn get(self) -> u64 {
-        self.0
-    }
-}
-
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub enum WindowSurfaceState {
-    SurfaceDetached,
-    ZeroExtent,
-    Occluded,
-    Ready,
-    Closing,
-}
-
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub struct WindowSurfaceStamp {
-    pub window: WindowId,
-    pub binding: SurfaceBindingGen,
-    pub geometry: WindowGeometryGen,
-}
-
-impl WindowSurfaceStamp {
-    /// Identifies a logical window backed by an offscreen image owned by a runtime.
-    pub const fn offscreen(window: WindowId, runtime: u64, geometry: u64) -> Self {
-        Self {
-            window,
-            binding: SurfaceBindingGen(runtime),
-            geometry: WindowGeometryGen(geometry),
-        }
-    }
-}
-
-/// Identity of the presented geometry used by picking and the platform IME.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub struct WindowPresentationStamp {
-    pub surface: WindowSurfaceStamp,
-    pub gpu_epoch: NonZeroU64,
-    pub frame_index: u64,
-    pub presentation_sequence: u64,
-    pub external_texture_revision: Option<u64>,
-}
+pub use crate::lifecycle::{
+    SurfaceBindingGen, WindowGeometryGen, WindowPresentationStamp, WindowSurfaceStamp,
+    WindowSurfaceState,
+};
 
 #[derive(Debug, Clone, Copy, nara_ecs::Component)]
 pub struct PresentedWindowIme {

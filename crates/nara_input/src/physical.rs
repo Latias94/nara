@@ -386,6 +386,25 @@ pub(crate) fn project_input(
             InputEdgeKind::PointerLeft { pointer } => Some(PhysicalLoss::Pointer(*pointer)),
             InputEdgeKind::PointerCaptureLost { pointer } => Some(PhysicalLoss::Capture(*pointer)),
             InputEdgeKind::Window(event) => match event {
+                InputWindowEvent::ApplicationSuspended => Some(PhysicalLoss::Application),
+                InputWindowEvent::ViewportMetricsChanged {
+                    logical_width,
+                    logical_height,
+                    usable_min,
+                    usable_max,
+                    ..
+                } if logical_width.is_finite()
+                    && logical_height.is_finite()
+                    && *logical_width >= 0.
+                    && *logical_height >= 0.
+                    && (0..2).all(|i| {
+                        usable_min[i].is_finite()
+                            && usable_max[i].is_finite()
+                            && usable_min[i] <= usable_max[i]
+                    }) =>
+                {
+                    Some(PhysicalLoss::WindowPointers)
+                }
                 InputWindowEvent::Focused(true) => {
                     physical.blurred.remove(&edge.window);
                     None
@@ -443,11 +462,11 @@ pub(crate) fn project_input(
         let Some(loss) = loss else {
             continue;
         };
-        let mut emit = |seat, kind| {
-            frame.edges.push(InputEdge::new(endpoint.0, seat, kind));
+        let mut emit = |window, seat, kind| {
+            frame.edges.push(InputEdge::new(window, seat, kind));
         };
         let affected = |(owner, pointer): ButtonOwner| {
-            owner.0 == endpoint.0
+            (matches!(loss, PhysicalLoss::Application) || owner.0 == endpoint.0)
                 && match loss {
                     PhysicalLoss::Pointer(only) | PhysicalLoss::Capture(only) => {
                         owner == endpoint && pointer == Some(only)
@@ -455,9 +474,10 @@ pub(crate) fn project_input(
                     _ => true,
                 }
         };
-        if let PhysicalLoss::Window = loss {
-            keyboard.release(affected, |((_, seat), _), key| {
+        if matches!(loss, PhysicalLoss::Window | PhysicalLoss::Application) {
+            keyboard.release(affected, |((window, seat), _), key| {
                 emit(
+                    window,
                     seat,
                     InputEdgeKind::Key {
                         key,
@@ -465,14 +485,21 @@ pub(crate) fn project_input(
                     },
                 )
             });
-            physical.samples.cancel(endpoint.0, &mut emit);
+            physical.samples.cancel(
+                matches!(loss, PhysicalLoss::Window).then_some(endpoint.0),
+                true,
+                &mut emit,
+            );
+        } else if matches!(loss, PhysicalLoss::WindowPointers) {
+            physical.samples.cancel(Some(endpoint.0), false, &mut emit);
         }
         if matches!(loss, PhysicalLoss::Capture(_)) {
             mouse.clear_held(affected);
         } else {
-            mouse.release(affected, |((_, seat), id), button| {
+            mouse.release(affected, |((window, seat), id), button| {
                 if let Some(pointer) = id {
                     emit(
+                        window,
                         seat,
                         InputEdgeKind::PointerButton {
                             pointer,
@@ -492,6 +519,7 @@ pub(crate) fn project_input(
 
 #[derive(Clone, Copy)]
 enum PhysicalLoss {
+    Application,
     Window,
     WindowPointers,
     Pointer(InputPointerId),
@@ -508,6 +536,114 @@ mod tests {
     };
     use nara_core::Vec2;
 
+    #[test]
+    fn viewport_cancels_touch_only_and_application_suspension_releases_all_windows() {
+        use crate::{ImeEventKind, KeyCode, TouchPhase};
+        let mut app = App::new();
+        app.add_plugin(InputPlugin).unwrap();
+        let world = app.world_mut().unwrap();
+        let mut send = |window, kind| {
+            world.write_message(InputEdge::new(
+                InputWindowId::new(window),
+                InputSeatId::PRIMARY,
+                kind,
+            ));
+        };
+        for id in [1, 2] {
+            send(
+                id,
+                InputEdgeKind::Key {
+                    key: KeyCode::Space,
+                    phase: ButtonTransitionPhase::Pressed,
+                },
+            );
+            send(id, InputEdgeKind::Ime(ImeEventKind::Enabled));
+            send(
+                id,
+                InputEdgeKind::Touch {
+                    id: 0,
+                    phase: TouchPhase::Started,
+                    position: Vec2::ZERO,
+                    force: None,
+                },
+            );
+        }
+        send(
+            1,
+            InputEdgeKind::Window(InputWindowEvent::ViewportMetricsChanged {
+                geometry_revision: 2,
+                logical_width: 400.,
+                logical_height: 800.,
+                usable_min: [0.; 2],
+                usable_max: [400., 500.],
+            }),
+        );
+        send(
+            1,
+            InputEdgeKind::Window(InputWindowEvent::ApplicationSuspended),
+        );
+        app.add_systems(
+            nara_app::CoreStage::Update,
+            |frame: nara_ecs::Res<InputFrame>| {
+                let edges = frame.edges();
+                let suspend = edges
+                    .iter()
+                    .position(|e| {
+                        matches!(
+                            e.kind,
+                            InputEdgeKind::Window(InputWindowEvent::ApplicationSuspended)
+                        )
+                    })
+                    .unwrap();
+                assert!(matches!(
+                    edges[suspend - 1].kind,
+                    InputEdgeKind::Touch {
+                        phase: TouchPhase::Cancelled,
+                        ..
+                    }
+                ));
+                let released = &edges[suspend + 1..];
+                for id in [1, 2] {
+                    let owned = || released.iter().filter(|e| e.window.get() == id);
+                    assert_eq!(
+                        owned()
+                            .filter(|e| matches!(
+                                e.kind,
+                                InputEdgeKind::Key {
+                                    phase: ButtonTransitionPhase::Released,
+                                    ..
+                                }
+                            ))
+                            .count(),
+                        1
+                    );
+                    assert_eq!(
+                        owned()
+                            .filter(|e| matches!(
+                                e.kind,
+                                InputEdgeKind::Ime(ImeEventKind::Disabled)
+                            ))
+                            .count(),
+                        1
+                    );
+                    assert_eq!(
+                        owned()
+                            .filter(|e| matches!(
+                                e.kind,
+                                InputEdgeKind::Touch {
+                                    phase: TouchPhase::Cancelled,
+                                    ..
+                                }
+                            ))
+                            .count(),
+                        usize::from(id == 2)
+                    );
+                }
+            },
+        )
+        .unwrap();
+        app.update().unwrap();
+    }
     #[test]
     fn raw_mouse_motion_coalesces_adjacent_deltas_and_clears_next_frame() {
         let mut app = App::new();
