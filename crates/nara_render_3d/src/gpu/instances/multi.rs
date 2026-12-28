@@ -547,7 +547,7 @@ impl MultiExtractor {
                     } else {
                         record.bounds
                     };
-                    table.extract_draw(
+                    table.commit_draw(
                         world,
                         DrawSource {
                             entity,
@@ -575,6 +575,7 @@ impl MultiExtractor {
                                 translation_low,
                             }),
                         },
+                        None,
                     )?;
                     if table.live != order + 1 {
                         // A rejected transform shifts the whole suffix, even across clean spans.
