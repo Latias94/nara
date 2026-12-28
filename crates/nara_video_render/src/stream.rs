@@ -15,13 +15,15 @@ pub enum StreamStep {
     NeedSegment(AssetProductRef),
     End,
 }
-/// Keeps one not-yet-accepted packet. Generation changes cancel pending input
+/// Keeps one not-yet-accepted packet and at most one packet of timing lookahead.
+/// Generation changes cancel pending input
 /// and select the preceding cooked keyframe, including on loop and recovery.
 pub struct VideoStream {
     asset: VideoAsset,
     reader: WebmDemuxer<VideoReader>,
     generation: Option<StreamGeneration>,
     pending: Option<EncodedVideoPacket>,
+    lookahead: Option<Packet>,
     track: u32,
     ended: bool,
 }
@@ -41,6 +43,7 @@ impl VideoStream {
             reader,
             generation: None,
             pending: None,
+            lookahead: None,
             track,
             ended: false,
         })
@@ -73,6 +76,7 @@ impl VideoStream {
         let generation = player.generation();
         if self.generation != Some(generation) {
             self.pending = None;
+            self.lookahead = None;
             self.ended = false;
             if !self.reader.read_header().map_err(StreamError::Container)? {
                 return Ok(StreamStep::Progress);
@@ -102,29 +106,53 @@ impl VideoStream {
             let packet = if let Some(p) = self.pending.take() {
                 p
             } else {
-                match self.reader.poll().map_err(StreamError::Container)? {
-                    DemuxStep::Yield => break,
-                    DemuxStep::End => {
-                        player
-                            .end_of_stream(generation)
-                            .map_err(StreamError::Playback)?;
-                        self.ended = true;
-                        return Ok(StreamStep::End);
-                    }
-                    DemuxStep::Packet(p) => {
-                        if p.track != self.track {
-                            continue;
+                // Resolve unknown spans before decoding, even for a one-slot player.
+                // Only take the pending packet after a successful read so a residency
+                // miss cannot lose it.
+                let (p, duration_us) =
+                    if let Some(duration) = self.lookahead.as_ref().and_then(|p| p.duration_us) {
+                        (self.lookahead.take().unwrap(), duration)
+                    } else {
+                        match self.reader.poll().map_err(StreamError::Container)? {
+                            DemuxStep::Yield => break,
+                            DemuxStep::End => {
+                                let Some(p) = self.lookahead.take() else {
+                                    player
+                                        .end_of_stream(generation)
+                                        .map_err(StreamError::Playback)?;
+                                    self.ended = true;
+                                    return Ok(StreamStep::End);
+                                };
+                                let span = self
+                                    .asset
+                                    .layout
+                                    .duration_us
+                                    .saturating_sub_signed(p.pts_us);
+                                (p, span)
+                            }
+                            DemuxStep::Packet(p) if p.track != self.track => continue,
+                            DemuxStep::Packet(p) => {
+                                if let Some(prev) = self.lookahead.take() {
+                                    let span = p.pts_us.saturating_sub(prev.pts_us).max(0) as u64;
+                                    self.lookahead = Some(p);
+                                    (prev, span)
+                                } else if let Some(span) = p.duration_us {
+                                    (p, span)
+                                } else {
+                                    self.lookahead = Some(p);
+                                    continue;
+                                }
+                            }
                         }
-                        EncodedVideoPacket {
-                            generation,
-                            pts: MediaTime(p.pts_us),
-                            duration: Duration::from_micros(p.duration_us),
-                            keyframe: p.keyframe,
-                            track: p.track,
-                            data: p.data.into(),
-                            dts: None,
-                        }
-                    }
+                    };
+                EncodedVideoPacket {
+                    generation,
+                    pts: MediaTime(p.pts_us),
+                    duration: Duration::from_micros(duration_us),
+                    keyframe: p.keyframe,
+                    track: p.track,
+                    data: p.data.into(),
+                    dts: None,
                 }
             };
             if let EnqueueResult::Backpressure(p) =

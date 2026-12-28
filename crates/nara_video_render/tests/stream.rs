@@ -94,14 +94,15 @@ fn segmented_stream_seeks_across_split_block_with_no_default_duration() {
             color: Default::default(),
         })
         .unwrap();
-    for t in [0, 30000, 0] {
+    for t in [0, 15000, 29999, 30000, 45000, 59999, 0] {
         let g = player.seek(MediaTime(t)).unwrap();
         player.play().unwrap();
         assert_eq!(stream.pump(&mut player).unwrap(), StreamStep::End);
         stream.pump(&mut player).unwrap();
         let mut clock = MediaClock::new(MediaClockMode::Monotonic, g, 0, MediaTime(t));
         let f = player.present(&mut clock, Duration::ZERO).unwrap().unwrap();
-        assert_eq!(f.pts, MediaTime(t));
+        assert_eq!(f.pts, MediaTime(t / 30000 * 30000));
+        assert_eq!(f.duration, Duration::from_micros(30000));
         assert_eq!(f.stream_generation, g);
     }
 }

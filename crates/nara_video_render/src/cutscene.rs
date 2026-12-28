@@ -47,6 +47,20 @@ impl VideoCutscenePass {
         }
     }
 }
+fn matches_destination(target: RenderTarget, frame: &RenderFramePacket) -> bool {
+    // A secondary window's source ID must never turn it into the primary.
+    let primary = if frame.logical_target() == RenderTarget::PrimaryWindow
+        || frame
+            .views()
+            .iter()
+            .any(|view| view.target == RenderTarget::PrimaryWindow)
+    {
+        frame.source_window()
+    } else {
+        None
+    };
+    nara_render_frame::frame::targets_match(target, frame.logical_target(), primary)
+}
 impl RenderPass for VideoCutscenePass {
     fn frame_image_reads(
         &self,
@@ -54,7 +68,7 @@ impl RenderPass for VideoCutscenePass {
         frame: &RenderFramePacket,
         read: &mut dyn FnMut(Handle<RenderImage2d>),
     ) -> Result<()> {
-        if self.target == frame.logical_target() {
+        if matches_destination(self.target, frame) {
             read(self.image)
         }
         Ok(())
@@ -63,7 +77,7 @@ impl RenderPass for VideoCutscenePass {
         self.cache = None
     }
     fn execute(&mut self, c: &mut RenderPassContext<'_>) -> Result<()> {
-        if c.frame.logical_target() != self.target {
+        if !matches_destination(self.target, c.frame) {
             return Ok(());
         }
         let Some(out) = c.frame_image_output(self.image) else {
@@ -136,5 +150,39 @@ impl RenderPass for VideoCutscenePass {
         pass.set_bind_group(0, &p.groups[index].1, &[]);
         pass.draw(0..3, 0..1);
         Ok(())
+    }
+}
+
+#[test]
+fn cutscene_reads_only_the_resolved_window() {
+    use RenderTarget::{PrimaryWindow, Window};
+    use nara_core::WindowId;
+    use nara_render_frame::{ExtractedViews, RenderFrameBuilder, RenderFrameSourceGeneration};
+    let main = Window(WindowId::PRIMARY);
+    let other = Window(WindowId::new(7));
+    let views = ExtractedViews::default();
+    let mut builder = RenderFrameBuilder::new(
+        RenderFrameSourceGeneration::try_acquire().unwrap(),
+        0,
+        &views,
+    );
+    let mut window = Default::default();
+    builder.add_window(&window, true);
+    window.id = WindowId::new(7);
+    builder.add_window(&window, true);
+    let frame = builder.build().unwrap();
+    let world = nara_asset::AssetWorld::new();
+    let image = RenderImage2d::allocate_handle().unwrap();
+    for target in [PrimaryWindow, main, other] {
+        let pass = VideoCutscenePass::new(image, target, VideoFit::Fit);
+        for destination in [main, other] {
+            let packet = frame.packet(destination).unwrap();
+            let mut reads = vec![];
+            pass.frame_image_reads(&world, packet, &mut |h| reads.push(h))
+                .unwrap();
+            let expected = (target == other) == (destination == other);
+            assert_eq!(reads, vec![image; usize::from(expected)]);
+            assert_eq!(matches_destination(target, packet), expected);
+        }
     }
 }

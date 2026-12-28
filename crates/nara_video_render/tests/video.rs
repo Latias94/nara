@@ -35,7 +35,16 @@ fn setup(
     size: [u32; 2],
     ui: bool,
 ) -> (OffscreenRunner, VideoTexture) {
-    let texture = VideoTexture::new(c.clone(), size, StreamGeneration(1), 3, false).unwrap();
+    setup_ring(gpu, c, size, ui, 3)
+}
+fn setup_ring(
+    gpu: GpuContext,
+    c: &VideoStreamConfig,
+    size: [u32; 2],
+    ui: bool,
+    count: usize,
+) -> (OffscreenRunner, VideoTexture) {
+    let texture = VideoTexture::new(c.clone(), size, StreamGeneration(1), count, false).unwrap();
     let extent = Extent2d::new(size[0], size[1]).unwrap();
     let packet = RenderImagePacket::new(texture.image(), extent).unwrap();
     let mut builder =
@@ -451,4 +460,113 @@ fn lifecycle() {
         recovery.poll().unwrap();
         assert!(slots.iter().all(|s| s.upgrade().is_none()));
     }
+}
+
+#[test]
+#[ignore = "native GPU"]
+fn hidden_panel_releases_two_slot_video_and_reshows_latest_frame() {
+    let c = config(PixelFormat::I420, [320, 180]);
+    let (mut runner, t) = setup_ring(gpu(), &c, c.coded_size, true, 2);
+    let mut original_mode = None;
+    for i in 0..9 {
+        if matches!(i, 1 | 8) {
+            let result = runner
+                .runtime_mut()
+                .with_driver_scope(|scope| {
+                    scope.with_world_mut(|world| {
+                        let mut ui = world.non_send_mut::<nara_ui::Ui>();
+                        let id = ui.surface_ids()[0];
+                        let mode = if i == 1 {
+                            original_mode = ui.surface_mode(id);
+                            // Leave the panel mounted on a destination that isn't drawn.
+                            nara_ui::UiSurfaceMode::ScreenOverlay {
+                                target: RenderTarget::PrimaryWindow,
+                            }
+                        } else {
+                            original_mode.unwrap()
+                        };
+                        assert!(ui.set_surface(id, mode));
+                    })
+                })
+                .unwrap();
+            assert!(result.post_operation_fault.is_none());
+        }
+        t.submit(decoded(&c, i)).unwrap();
+        let out = runner.step(Duration::ZERO).unwrap();
+        let raw = runner.readback_target(&out, t.image()).unwrap();
+        let composite = runner.readback_primary(&out).unwrap();
+        assert_eq!(t.stats().commits, u64::from(i + 1));
+        assert_eq!(raw != composite, matches!(i, 0 | 8));
+        if i == 8 {
+            save("reshown", c.coded_size, &composite)
+        }
+    }
+    assert_eq!(t.stats().backpressure, 0);
+}
+#[test]
+#[ignore = "native GPU"]
+fn reset_with_all_slots_held_blanks_then_retries_new_input() {
+    let c = config(PixelFormat::Nv12, [32, 32]);
+    let (mut runner, t) = setup_ring(gpu(), &c, c.coded_size, false, 2);
+    let mut held = vec![];
+    for i in 0..2 {
+        t.submit(decoded(&c, i)).unwrap();
+        let out = runner.step(Duration::ZERO).unwrap();
+        runner.readback_target(&out, t.image()).unwrap();
+        held.push(out);
+    }
+    t.reset(StreamGeneration(2)).unwrap();
+    let mut next = decoded(&c, 8);
+    next.stream_generation = StreamGeneration(2);
+    t.submit(next).unwrap();
+    for _ in 0..2 {
+        let out = runner.step(Duration::ZERO).unwrap();
+        assert!(
+            runner
+                .readback_target(&out, t.image())
+                .unwrap()
+                .iter()
+                .all(|&x| x == 0)
+        );
+        assert_eq!(t.stats().commits, 2);
+    }
+    drop(held);
+    let out = runner.step(Duration::ZERO).unwrap();
+    compare(
+        &decoded(&c, 8),
+        &runner.readback_target(&out, t.image()).unwrap(),
+    );
+    assert_eq!(t.stats().commits, 3);
+}
+#[test]
+#[ignore = "native GPU"]
+fn linear_premultiplied_rgba_survives_video_rtt_and_ui_composite() {
+    let mut c = config(PixelFormat::Rgba8, [320, 180]);
+    c.color.transfer = TransferFunction::Srgb;
+    let (mut runner, t) = setup(gpu(), &c, c.coded_size, true);
+    let mut f = decoded(&c, 0);
+    let FrameStorage::Cpu(planes) = &mut f.storage else {
+        panic!()
+    };
+    for pixel in Arc::make_mut(&mut planes.0[0].bytes).as_chunks_mut::<4>().0 {
+        *pixel = [255, 0, 0, 128];
+    }
+    t.submit(f).unwrap();
+    let out = runner.step(Duration::ZERO).unwrap();
+    let video = runner.readback_target(&out, t.image()).unwrap();
+    let composite = runner.readback_primary(&out).unwrap();
+    save("alpha", c.coded_size, &composite);
+    let check = |pixel: &[u8], expected: [u8; 4]| {
+        assert!(
+            pixel.iter().zip(expected).all(|(&a, b)| a.abs_diff(b) <= 2),
+            "{pixel:?} vs {expected:?}"
+        )
+    };
+    // Half linear red encodes to 188 sRGB. Drawing it over itself gives 75% red.
+    check(&video[..4], [188, 0, 0, 128]);
+    let pixel = |x, y| (y * 320usize + x) * 4usize;
+    let outside = pixel(100usize, 100usize);
+    let inside = pixel(24usize, 24usize);
+    check(&composite[outside..outside + 4], [188, 0, 0, 128]);
+    check(&composite[inside..inside + 4], [225, 0, 0, 192]);
 }

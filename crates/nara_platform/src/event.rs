@@ -62,6 +62,11 @@ impl PlatformEventSink<'_> {
     pub fn remaining(&self) -> usize {
         self.remaining
     }
+    /// Check before removing unsolicited invites from an adapter queue. Reserved
+    /// replies and overlay transitions can still progress when ingress is full.
+    pub fn can_accept_join(&self, generation: u64) -> bool {
+        self.remaining > 0 && (generation != self.generation || !self.queues.full())
+    }
     fn accept(&mut self, generation: u64) -> Result<bool, PlatformError> {
         self.remaining = self
             .remaining

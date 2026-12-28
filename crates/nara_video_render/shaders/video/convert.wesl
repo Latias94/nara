@@ -32,7 +32,7 @@ fn linearize(c: vec3f) -> vec3f {
     }
     p += params.crop.xy;
     let c = textureLoad(plane0,p,0);
-    if params.mode.x == 0u { return vec4f(linearize(c.rgb),c.a); }
+    if params.mode.x == 0u { return vec4f(linearize(c.rgb)*c.a,c.a); }
     let uv = textureLoad(plane1,p/2u,0);
     let cr = select(textureLoad(plane2,p/2u,0).r,uv.g,params.mode.x==2u);
     let limited = params.mode.z == 1u;

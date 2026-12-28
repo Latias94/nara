@@ -25,7 +25,6 @@ pub enum MockFault {
 enum Callback {
     Complete(PlatformRequestId, Result<PlatformResponse, PlatformError>),
     Overlay(u64, bool),
-    Join(u64, JoinRequest),
 }
 type RemoteObject = (u64, Option<Vec<u8>>);
 
@@ -36,6 +35,7 @@ struct State {
     generation: u64,
     status: CapabilityStatus,
     events: BTreeMap<(u64, u64), Callback>,
+    invites: BTreeMap<(u64, u64), (u64, JoinRequest)>,
     delay: u64,
     duplicates: u32,
     drop_next: bool,
@@ -119,7 +119,11 @@ impl MockPlatformAdapter {
             StaleAccountCallback => s.stale = true,
             OverlayOpened => s.schedule(Callback::Overlay(g, true)),
             OverlayClosed => s.schedule(Callback::Overlay(g, false)),
-            InviteReceived(r) => s.schedule(Callback::Join(g, r)),
+            InviteReceived(r) => {
+                s.sequence += 1;
+                let index = (s.now.saturating_add(s.delay), s.sequence);
+                s.invites.insert(index, (g, r));
+            }
         }
     }
 }
@@ -130,29 +134,25 @@ impl PlatformEventSource for MockPlatformAdapter {
         sink: &mut PlatformEventSink<'_>,
     ) -> Result<(), PlatformError> {
         let mut state = self.state.borrow_mut();
-        let mut blocked = Vec::new();
+        // Preserve due order within each queue without charging blocked invites.
         while sink.remaining() > 0
             && state
                 .events
                 .first_key_value()
                 .is_some_and(|((due, _), _)| *due <= state.now)
         {
-            let (index, event) = state.events.pop_first().expect("due callback");
-            let result = match event.clone() {
-                Callback::Complete(id, r) => sink.complete(id, r),
-                Callback::Overlay(g, open) => sink.overlay(g, "player".into(), open),
-                Callback::Join(g, r) => sink.join(g, r),
-            };
-            match result {
-                Err(PlatformError::QueueFull) => blocked.push((index, event)),
-                Err(e) => {
-                    state.events.extend(blocked);
-                    return Err(e);
-                }
-                Ok(()) => {}
+            match state.events.pop_first().expect("due callback").1 {
+                Callback::Complete(id, r) => sink.complete(id, r)?,
+                Callback::Overlay(g, open) => sink.overlay(g, "player".into(), open)?,
             }
         }
-        state.events.extend(blocked);
+        while let Some(((due, _), (generation, _))) = state.invites.first_key_value()
+            && *due <= state.now
+            && sink.can_accept_join(*generation)
+        {
+            let (_, (g, r)) = state.invites.pop_first().expect("due invite");
+            sink.join(g, r)?;
+        }
         Ok(())
     }
 }

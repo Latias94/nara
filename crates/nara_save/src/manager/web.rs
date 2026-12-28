@@ -396,7 +396,7 @@ impl<T: Schema, B: ManagedBackend> WebSaveSlot<T, B> {
 
     fn start_write(&mut self) {
         let Some(session) = &self.idle else { return };
-        let refresh = session.store.backend().changed();
+        let refresh = session.store.backend().changed() || session.refresh_import;
         let has_write = self.queued.is_some() || session.needs_retry();
         if !refresh && self.queued.is_none() && (!has_write || !self.retry_in.is_zero()) {
             return;
@@ -419,7 +419,8 @@ impl<T: Schema, B: ManagedBackend> WebSaveSlot<T, B> {
             }
             self.view.request_state = SaveRequestState::Writing;
         }
-        let may_write = session.has_pending_write() || self.config.migration.is_some();
+        let may_write = session.has_pending_write()
+            || (self.config.migration.is_some() && !session.refresh_import);
         let task = io_pool().spawn_local(async move {
             let _ = session.advance(ManagedBackend::operation_id, refresh).await;
             Ok(session)

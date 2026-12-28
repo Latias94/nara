@@ -251,7 +251,7 @@ impl SurfaceGpu {
                         .ok_or(WgpuRenderError::TargetsBusy)?
                         .clone(),
                     ColorTransfer::Linear,
-                    AlphaMode::Straight,
+                    AlphaMode::Premultiplied,
                     TextureSamplerDesc::LINEAR,
                 )
                 .with_owner(owner.clone());

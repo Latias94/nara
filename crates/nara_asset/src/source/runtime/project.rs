@@ -387,6 +387,11 @@ impl RuntimeAssetBackend for ProjectBackend {
         &self,
         reference: AssetProductRef,
     ) -> Result<Option<NpakEntryKind>, AssetLoadError> {
+        if reference.is_primary()
+            && self.0.declared_primary_kind(reference.source_id()) == Some(NpakEntryKind::Video)
+        {
+            return Ok(Some(NpakEntryKind::Video));
+        }
         self.kind_in_catalogue(reference, &self.0.database())
     }
 
@@ -404,6 +409,19 @@ impl RuntimeAssetBackend for ProjectBackend {
         reference: AssetProductRef,
         expected: NpakEntryKind,
     ) -> Result<(), AssetError> {
+        // A project mount cannot provide positional snapshots, including for named products.
+        if expected == NpakEntryKind::Video {
+            if reference.is_primary() {
+                validate_kind(
+                    reference.source_id(),
+                    expected,
+                    self.0.declared_primary_kind(reference.source_id()),
+                )?;
+            }
+            return Err(
+                AssetLoadError::StreamingRequired { reference }.into_kind_request(reference)
+            );
+        }
         if reference.is_primary() {
             return self.validate_kind(reference.source_id(), expected);
         }

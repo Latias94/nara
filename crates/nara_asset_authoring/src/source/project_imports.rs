@@ -263,6 +263,13 @@ impl ProjectImports {
 }
 
 impl ProjectMount {
+    /// The declared primary kind is available without opening the source or starting an import.
+    pub fn declared_primary_kind(&self, id: AssetId) -> Option<nara_asset_core::NpakEntryKind> {
+        let database = self.database();
+        let record = database.record_for_stable_id(id)?;
+        nara_asset_core::classification::authoring_importer_primary_kind(record.meta()?.importer())
+    }
+
     pub fn imported(
         &self,
         reference: AssetProductRef,
