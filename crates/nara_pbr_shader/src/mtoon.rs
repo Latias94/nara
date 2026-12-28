@@ -2,7 +2,7 @@
 
 use core::mem::{align_of, offset_of, size_of};
 
-use nara_asset_core::BlendMode;
+use nara_asset_formats::BlendMode;
 use nara_asset_formats::model::{
     AlphaMode, MToonDescriptor, MToonOutlineWidthMode, Material3dDescriptor, TextureBinding3d,
     TextureUvSet, UvTransform2d,

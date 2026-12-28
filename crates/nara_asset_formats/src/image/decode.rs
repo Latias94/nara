@@ -41,6 +41,8 @@ pub fn encode_rgba8_png(width: u32, height: u32, rgba: &[u8]) -> Result<Vec<u8>,
 pub enum ImageDecodeError {
     #[error("encoded raster image exceeds the {limit}-byte limit")]
     EncodedTooLarge { limit: usize },
+    #[error("decoded RGBA8 image requires {required} bytes, exceeding the {limit}-byte budget")]
+    DecodedTooLarge { required: usize, limit: usize },
     #[error("raster image extent {extent:?} exceeds the {limit}-pixel limit")]
     TooManyPixels { extent: ImageExtent, limit: u64 },
     #[error("unsupported or unrecognized raster image format")]
@@ -96,6 +98,50 @@ fn validate_raster_decoder<D: ImageDecoder>(
     Ok(extent)
 }
 
+fn png_decoder(bytes: &[u8]) -> Result<(impl ImageDecoder + '_, ImageExtent), ImageDecodeError> {
+    if bytes.len() > MAX_PNG_BYTES {
+        return Err(ImageDecodeError::EncodedTooLarge {
+            limit: MAX_PNG_BYTES,
+        });
+    }
+    let mut decoder = PngDecoder::with_limits(Cursor::new(bytes), raster_dimension_limits())?;
+    if decoder.is_apng()? {
+        return Err(ImageDecodeError::AnimatedNotSupported { format: "APNG" });
+    }
+    let extent = validate_raster_decoder(&mut decoder)?;
+    Ok((decoder, extent))
+}
+
+/// Checks the static PNG header and import limits without decoding the pixel stream.
+#[cfg(feature = "image-import")]
+pub fn inspect_png_dimensions(bytes: &[u8]) -> Result<ImageExtent, ImageDecodeError> {
+    png_decoder(bytes).map(|(_, extent)| extent)
+}
+
+/// Decodes a static PNG only if its RGBA8 pixels fit the caller's remaining byte budget.
+/// Decoder scratch space and intermediate color conversion buffers have separate import limits.
+pub fn decode_png_rgba_within_budget(
+    bytes: &[u8],
+    color_space: ImageColorSpace,
+    max_decoded_bytes: usize,
+) -> Result<ImageAsset, ImageDecodeError> {
+    let (decoder, extent) = png_decoder(bytes)?;
+    let required = super::mip_byte_len(extent, ImageFormat::Rgba8)?;
+    if required > max_decoded_bytes {
+        return Err(ImageDecodeError::DecodedTooLarge {
+            required,
+            limit: max_decoded_bytes,
+        });
+    }
+    let pixels = DynamicImage::from_decoder(decoder)?.into_rgba8().into_raw();
+    Ok(ImageAsset::new(
+        extent,
+        ImageFormat::Rgba8,
+        color_space,
+        pixels,
+    )?)
+}
+
 impl ImageAsset {
     /// Decodes a static raster image (PNG, and JPEG/WebP when `image-import-raster` is enabled)
     /// selected by magic bytes into tightly packed RGBA8 pixels in the chosen color space.
@@ -130,18 +176,7 @@ impl ImageAsset {
     /// PNG input is limited to 16 MiB, each dimension to 16,384, and total area to 16,777,216
     /// pixels. Animated PNG (APNG) is rejected before pixel allocation.
     pub fn from_png(bytes: &[u8], color_space: ImageColorSpace) -> Result<Self, ImageDecodeError> {
-        if bytes.len() > MAX_PNG_BYTES {
-            return Err(ImageDecodeError::EncodedTooLarge {
-                limit: MAX_PNG_BYTES,
-            });
-        }
-        let mut decoder = PngDecoder::with_limits(Cursor::new(bytes), raster_dimension_limits())?;
-        if decoder.is_apng()? {
-            return Err(ImageDecodeError::AnimatedNotSupported { format: "APNG" });
-        }
-        let extent = validate_raster_decoder(&mut decoder)?;
-        let pixels = DynamicImage::from_decoder(decoder)?.into_rgba8().into_raw();
-        Ok(Self::new(extent, ImageFormat::Rgba8, color_space, pixels)?)
+        decode_png_rgba_within_budget(bytes, color_space, usize::MAX)
     }
 
     /// Decodes a JPEG into tightly packed RGBA8 pixels in the chosen color space.

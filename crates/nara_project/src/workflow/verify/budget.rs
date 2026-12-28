@@ -202,19 +202,9 @@ pub(super) fn prepare_inputs<'a>(
         .trace_out
         .as_deref()
         .map(|path| {
-            TraceDestination::open(
-                path,
-                &archive,
-                [
-                    Some(manifest.as_path()),
-                    options.budget_file(),
-                    source.as_ref().ok().map(EvidenceSource::path),
-                    options.helper.as_deref(),
-                    replay_log,
-                ]
-                .into_iter()
-                .flatten(),
-            )
+            let evidence = source.as_ref().ok().map(EvidenceSource::path);
+            let inputs = options.protected_inputs(&manifest, evidence, replay_log);
+            TraceDestination::open(path, &archive, inputs)
         })
         .transpose();
     Some(BudgetInputs { source, trace })

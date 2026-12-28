@@ -128,6 +128,25 @@ impl VerifyOptions {
                 .map_or_else(|| Cow::Owned(project.join("replay.json")), Cow::Borrowed)
         })
     }
+
+    fn protected_inputs<'a>(
+        &'a self,
+        manifest: &'a Path,
+        evidence: Option<&'a Path>,
+        gameplay_log: Option<&'a Path>,
+    ) -> impl Iterator<Item = &'a Path> {
+        // Replay opens explicit paths relative to the caller, including the Wasm module.
+        [
+            Some(manifest),
+            self.budget_file(),
+            evidence,
+            self.helper.as_deref(),
+            gameplay_log,
+            self.replay.wasm.as_deref(),
+        ]
+        .into_iter()
+        .flatten()
+    }
 }
 
 #[derive(Debug, Serialize)]

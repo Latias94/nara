@@ -1,8 +1,9 @@
 //! CPU asset values and their domain codecs.
+pub use nara_asset_core::MODEL_EXTENSIONS;
 use nara_asset_core::*;
-pub use nara_asset_core::{AlphaMode, MODEL_EXTENSIONS};
 #[cfg(feature = "cooked-portable")]
 use nara_asset_npak::{cooked, zstd_frame};
+mod alpha;
 mod asset_slot;
 #[cfg(feature = "authoring")]
 pub mod authoring;
@@ -19,6 +20,7 @@ mod texture_ref;
 pub mod tilemap;
 pub mod vfx;
 pub mod video;
+pub use alpha::{AlphaMode, BlendMode};
 #[cfg(feature = "runtime")]
 pub use asset_slot::resolve_slot;
 pub use asset_slot::{AssetResolution, AssetResolutionState, AssetSlot};

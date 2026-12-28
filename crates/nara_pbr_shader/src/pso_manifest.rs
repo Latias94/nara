@@ -2,8 +2,8 @@
 
 use std::{cmp::Ordering, collections::BTreeMap, ops::BitOr, sync::LazyLock};
 
-use nara_asset_core::{AlphaMode, AssetProductRef, BlendMode};
-use nara_asset_formats::model::MeshTopology;
+use nara_asset_core::AssetProductRef;
+use nara_asset_formats::{AlphaMode, BlendMode, model::MeshTopology};
 
 use super::MaterialLayoutTier;
 use crate::builtin::{MTOON, PBR, PBR_FALLBACK_UNLIT, PBR_LEAN};

@@ -15,7 +15,7 @@ use nara_core::vfs::verify_filesystem_path;
 pub(in crate::workflow::verify) struct TraceDestination {
     path: PathBuf,
     entry: FileEntry,
-    inputs: Vec<(PathBuf, FileEntry)>,
+    protected_inputs: Vec<(PathBuf, FileEntry)>,
     archive: PathBuf,
 }
 
@@ -43,7 +43,7 @@ impl TraceDestination {
         let entry = FileEntry::open(&path)?;
         let archive = path::absolute(archive)?;
         entry.protect_archive(&archive)?;
-        let mut protected = Vec::new();
+        let mut protected_inputs = Vec::new();
         for input in inputs {
             let input = path::absolute(input)?;
             let examined = FileEntry::resolve_input(&input)?;
@@ -53,12 +53,12 @@ impl TraceDestination {
                     input.display()
                 )));
             }
-            protected.push((input, examined));
+            protected_inputs.push((input, examined));
         }
         Ok(Self {
             path,
             entry,
-            inputs: protected,
+            protected_inputs,
             archive,
         })
     }
@@ -87,7 +87,7 @@ impl TraceDestination {
 
     fn revalidate(&self) -> io::Result<()> {
         self.entry.protect_archive(&self.archive)?;
-        for (path, initial) in &self.inputs {
+        for (path, initial) in &self.protected_inputs {
             let current = FileEntry::resolve_input(path)?;
             if !initial.directory.is_same_directory(&current.directory)?
                 || !same_optional(&initial.file, &current.file)?

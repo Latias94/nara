@@ -1,6 +1,5 @@
 //! Asset identity, in-memory storage, source catalogues and dependency contracts.
 
-mod alpha;
 mod assets;
 pub mod classification;
 mod database;
@@ -23,7 +22,6 @@ mod world_view;
 pub use world_view::AssetWorldView;
 pub mod source;
 
-pub use alpha::{AlphaMode, BlendMode};
 #[cfg(feature = "runtime")]
 pub use asset_set::*;
 pub use assets::{Asset, AssetSlotRevision, Assets, Handle, allocate_anonymous_handle};

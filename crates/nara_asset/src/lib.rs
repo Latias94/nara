@@ -27,14 +27,14 @@ pub use nara_asset_formats::authoring::{
 pub use nara_asset_formats::authoring::{AssetReferenceResolver, ProjectAssetDatabase};
 
 pub use nara_asset_core::{
-    AlphaMode, Asset, AssetDatabaseError, AssetDependencyEdge, AssetDependencyGraph,
-    AssetDependencyKind, AssetError, AssetEvent, AssetEventKind, AssetEvents, AssetHandleId,
-    AssetId, AssetLease, AssetLeaseRegistry, AssetPath, AssetPathError, AssetPathScope,
-    AssetProductIdentityError, AssetProductRef, AssetRef, AssetRefError, AssetRefExportPolicy,
-    AssetReferenceDemand, AssetResidencyEntry, AssetResidencyPolicy, AssetResidencyStats,
-    AssetSlotRevision, AssetSourceKind, AssetSourcePath, AssetState, AssetStateError, AssetVersion,
-    Assets, BlendMode, CUSTOM_TAG_BIT, CustomEntryKindError, Handle, ImportedProductId, LoadState,
-    NpakEntryKind, ProductCompression, allocate_anonymous_handle, classification::*, dependency,
+    Asset, AssetDatabaseError, AssetDependencyEdge, AssetDependencyGraph, AssetDependencyKind,
+    AssetError, AssetEvent, AssetEventKind, AssetEvents, AssetHandleId, AssetId, AssetLease,
+    AssetLeaseRegistry, AssetPath, AssetPathError, AssetPathScope, AssetProductIdentityError,
+    AssetProductRef, AssetRef, AssetRefError, AssetRefExportPolicy, AssetReferenceDemand,
+    AssetResidencyEntry, AssetResidencyPolicy, AssetResidencyStats, AssetSlotRevision,
+    AssetSourceKind, AssetSourcePath, AssetState, AssetStateError, AssetVersion, Assets,
+    CUSTOM_TAG_BIT, CustomEntryKindError, Handle, ImportedProductId, LoadState, NpakEntryKind,
+    ProductCompression, allocate_anonymous_handle, classification::*, dependency,
 };
 #[cfg(feature = "runtime")]
 pub use nara_asset_core::{
@@ -46,7 +46,8 @@ pub use nara_asset_core::{
     AssetRecord, AssetReferenceResolver, ProjectAssetDatabase, authoring_refs,
 };
 pub use nara_asset_formats::{
-    AssetResolution, AssetResolutionState, AssetSlot, RenderImage2d, TextureRef,
+    AlphaMode, AssetResolution, AssetResolutionState, AssetSlot, BlendMode, RenderImage2d,
+    TextureRef,
 };
 #[cfg(feature = "cooked-portable")]
 pub use nara_asset_npak::cooked;

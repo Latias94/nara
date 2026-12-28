@@ -2496,7 +2496,6 @@ name = "nara_asset_authoring"
 version = "0.1.0"
 dependencies = [
  "blake3",
- "image",
  "nara_asset_core",
  "nara_asset_formats",
  "nara_asset_npak",
@@ -2516,7 +2515,6 @@ dependencies = [
  "blake3",
  "nara_core",
  "nara_ecs",
- "nara_reflect",
  "serde",
  "thiserror 2.0.21",
 ]

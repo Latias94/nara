@@ -1,5 +1,5 @@
-use nara_asset_core::{AssetProductRef, BlendMode};
-use nara_asset_formats::model::MeshTopology;
+use nara_asset_core::AssetProductRef;
+use nara_asset_formats::{BlendMode, model::MeshTopology};
 use nara_pbr_shader::{
     MaterialLayoutTier,
     pso_manifest::{

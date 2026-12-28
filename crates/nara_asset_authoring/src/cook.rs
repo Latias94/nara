@@ -27,18 +27,12 @@ pub use cache::{
 
 #[cfg(feature = "cook")]
 use crate::{
-    AssetMeta, AssetProductRef, IMAGE_IMPORTER, ImportError, ImportedBundle, ImportedProduct,
-    ImporterRegistry, NpakEntryKind,
-    image::{ImageAsset, MAX_PNG_BYTES, NimgEncodeOptions, decode_image_with_settings},
-};
-#[cfg(all(
-    feature = "authoring",
-    feature = "cooked-portable",
-    feature = "hdr-import"
-))]
-use crate::{
-    HDR_IMAGE_EXTENSIONS, HDR_IMAGE_IMPORTER,
-    image::{MAX_HDR_BYTES, decode_hdr_with_settings},
+    AssetMeta, AssetProductRef, HDR_IMAGE_EXTENSIONS, HDR_IMAGE_IMPORTER, IMAGE_IMPORTER,
+    ImportError, ImportedBundle, ImportedProduct, ImporterRegistry, NpakEntryKind,
+    image::{
+        ImageAsset, MAX_HDR_BYTES, MAX_PNG_BYTES, NimgEncodeOptions, decode_hdr_with_settings,
+        decode_image_with_settings,
+    },
 };
 
 /// Version of the raster image-to-NIMG importer, for cache keys.
@@ -46,20 +40,14 @@ use crate::{
 pub const IMAGE_IMPORTER_VERSION: &str = "nara.image.nimg.v1.raster";
 
 /// Version of the HDR/EXR-to-NIMG importer, for cache keys.
-#[cfg(all(
-    feature = "authoring",
-    feature = "cooked-portable",
-    feature = "hdr-import"
-))]
+#[cfg(feature = "cook")]
 pub const HDR_IMAGE_IMPORTER_VERSION: &str = "nara.hdr-image.nimg.v1";
 
 #[cfg(feature = "cook")]
 const KTX2_IDENTIFIER: &[u8; 12] = b"\xabKTX 20\xbb\r\n\x1a\n";
 
-#[cfg(all(feature = "cook", feature = "image-import-raster"))]
+#[cfg(feature = "cook")]
 const BUILTIN_RASTER_EXTENSIONS: &[&str] = &["png", "jpg", "jpeg", "webp"];
-#[cfg(all(feature = "cook", not(feature = "image-import-raster")))]
-const BUILTIN_RASTER_EXTENSIONS: &[&str] = &["png"];
 
 /// Returns the native import target shared by host Cook and development mounts.
 #[must_use]
@@ -80,8 +68,7 @@ pub fn host_import_target() -> String {
     )
 }
 
-/// Registers the built-in static raster image importer (`png`, and `jpg`/`jpeg`/`webp` when
-/// `image-import-raster` is enabled). Leaves `ktx2` unclaimed for custom KTX2 importers.
+/// Registers PNG, JPEG and WebP importers, leaving KTX2 unclaimed for custom importers.
 #[cfg(feature = "cook")]
 pub fn register_image_importer(importers: &mut ImporterRegistry) -> Result<(), ImportError> {
     importers.register_limited_path_independent_adapter_with_extensions(
@@ -118,11 +105,7 @@ pub fn register_png_importer(importers: &mut ImporterRegistry) -> Result<(), Imp
 }
 
 /// Registers the built-in HDR/EXR environment importer (`nara.hdr-image`) on `.hdr` and `.exr`.
-#[cfg(all(
-    feature = "authoring",
-    feature = "cooked-portable",
-    feature = "hdr-import"
-))]
+#[cfg(feature = "cook")]
 pub fn register_hdr_image_importer(importers: &mut ImporterRegistry) -> Result<(), ImportError> {
     importers.register_limited_path_independent_adapter_with_extensions(
         HDR_IMAGE_IMPORTER,
@@ -164,11 +147,7 @@ pub fn cook_png(source: &[u8], meta: &AssetMeta) -> Result<Vec<u8>, ImageImportE
 }
 
 /// Decodes a Radiance `.hdr` or OpenEXR `.exr` source and encodes linear RGBA16F mips as NIMG v1.
-#[cfg(all(
-    feature = "authoring",
-    feature = "cooked-portable",
-    feature = "hdr-import"
-))]
+#[cfg(feature = "cook")]
 pub fn cook_hdr(source: &[u8], meta: &AssetMeta) -> Result<Vec<u8>, HdrImageImportError> {
     let settings = HdrImageImportSettings::from_meta(meta)?;
     let image = decode_hdr_with_settings(source, &settings)?;

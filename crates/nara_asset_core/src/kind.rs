@@ -80,6 +80,15 @@ pub enum NpakEntryKind {
 }
 
 impl NpakEntryKind {
+    /// Per-product admission limit from ADR-015 and ADR-019. Caller limits may be stricter.
+    #[must_use]
+    pub const fn default_max_product_bytes(self) -> Option<usize> {
+        match self {
+            Self::AiBundle | Self::Gameplay => Some(16 * 1024 * 1024),
+            _ => None,
+        }
+    }
+
     /// Derives a stable tag from a portable name such as `vendor.dialogue.v1`.
     /// The first eight bytes of BLAKE3 are interpreted as little-endian with the high bit set.
     pub fn custom(id: &str) -> Result<Self, CustomEntryKindError> {

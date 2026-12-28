@@ -2,6 +2,34 @@ use ::image::{ExtendedColorType, ImageEncoder, codecs::png::PngEncoder};
 
 use super::*;
 
+#[cfg(feature = "image-import")]
+#[test]
+fn png_budget_is_checked_before_reading_compressed_pixels() {
+    let size = 256 * 256 * 4;
+    let png = encode_rgba8_png(256, 256, &vec![0; size]).unwrap();
+    assert!(png.len() < size / 4);
+    // Truncating at the IDAT header makes any attempt to decode pixels fail.
+    let idat = png.windows(4).position(|tag| tag == b"IDAT").unwrap();
+    let header = &png[..idat + 4];
+    for bytes in [png.as_slice(), header] {
+        assert_eq!(
+            inspect_png_dimensions(bytes).unwrap(),
+            ImageExtent::new(256, 256)
+        );
+        assert!(matches!(
+            decode_png_rgba_within_budget(bytes, ImageColorSpace::Srgb, size - 1),
+            Err(ImageDecodeError::DecodedTooLarge { required, limit })
+                if required == size && limit == size - 1
+        ));
+    }
+    assert!(matches!(
+        decode_png_rgba_within_budget(header, ImageColorSpace::Srgb, size),
+        Err(ImageDecodeError::Decode(_))
+    ));
+    let image = decode_png_rgba_within_budget(&png, ImageColorSpace::Srgb, size).unwrap();
+    assert_eq!(image.pixels().len(), size);
+}
+
 #[test]
 fn png_at_the_pixel_limit_converts_16_bit_channels_to_rgba8() {
     let width = 4096;

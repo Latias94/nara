@@ -2474,7 +2474,26 @@ class Dw10ManifestTests(unittest.TestCase):
             rejected(f"crates/{owner}/src/lib.rs", lambda s: s.replace("#![forbid", "// #![forbid"), "unsafe_code")
         rejected("crates/nara_video_web/src/lib.rs", lambda s: s + "\n#[cfg(web_sys_unstable_apis)]", "unstable")
 
+    def test_asset_core_has_no_reflection_dependency(self):
+        def manifest(relative):
+            return check_boundaries.tomllib.loads((self.root / relative).read_text(encoding="utf-8"))
+
+        inherited = manifest("Cargo.toml")["workspace"]["dependencies"]
+        core = manifest("crates/nara_asset_core/Cargo.toml")
+        self.assertNotIn("nara_reflect", set(check_boundaries.dw10_dependencies(core, inherited)))
+
     def test_real_dag_counterexamples_in_memory(self):
+        # Two optional hops above the CLI restore the depth-18 negative cases without
+        # extending the required graph or changing the real workspace manifests.
+        temporary = tempfile.TemporaryDirectory()
+        self.addCleanup(temporary.cleanup)
+        manifests = list((self.root / "crates").glob("*/Cargo.toml"))
+        for name, target in (("hop1", "nara_cli"), ("hop2", "hop1")):
+            path = Path(temporary.name) / name / "Cargo.toml"
+            path.parent.mkdir()
+            path.write_text(f'[package]\nname="{name}"\n[dependencies.{target}]\noptional=true\n', encoding="utf-8")
+            manifests.append(path)
+
         for owner, dep, optional, error in (
             ("core", "telemetry", True, "Full DAG depth 18"), ("ecs", "telemetry", True, "Full DAG depth 18"),
             ("telemetry", "core", False, "Full DAG depth 18"), ("cook", "video_render", False, "Required DAG depth 8"),
@@ -2485,8 +2504,11 @@ class Dw10ManifestTests(unittest.TestCase):
                 if owner == "asset_formats":
                     return source.replace("nara_asset_npak = { workspace = true, optional = true }", "nara_asset_npak.workspace = true")
                 return source + f'\n[dependencies.dw10_test]\npackage="nara_{dep}"\noptional={str(optional).lower()}\n'
-            with self.subTest(owner=owner, dep=dep), self.mutation(f"crates/nara_{owner}/Cargo.toml", change), self.assertRaisesRegex(SystemExit, error):
-                check_boundaries.check_workspace_dag_health(self.root)
+            with self.subTest(owner=owner, dep=dep), self.mutation(f"crates/nara_{owner}/Cargo.toml", change), ExitStack() as stack:
+                if error.startswith("Full DAG"):
+                    stack.enter_context(patch.object(Path, "glob", return_value=manifests))
+                with self.assertRaisesRegex(SystemExit, error):
+                    check_boundaries.check_workspace_dag_health(self.root)
 
 
 class Dw10NextestTests(unittest.TestCase):

@@ -39,6 +39,8 @@ pub use cooked::{
 };
 #[cfg(any(feature = "image-import", feature = "heightfield-import"))]
 pub use decode::{ImageDecodeError, ImageEncodeError, encode_rgba8_png};
+#[cfg(feature = "image-import")]
+pub use decode::{decode_png_rgba_within_budget, inspect_png_dimensions};
 
 /// Storage compression inside the cooked image, applied independently to each mip.
 #[cfg(feature = "authoring")]
