@@ -9,6 +9,7 @@ use nara_core::{
     fs::{LinkedEntry, SafeDir, is_link, is_link_at},
     paths::{pipeline_cache_dir, shared_ddc_dir},
 };
+use nara_project::dev_session::rebuild::CleanupGuard;
 use serde::Serialize;
 
 use super::{Outcome, Report, args::CleanOptions};
@@ -1576,6 +1577,11 @@ pub(super) fn run(project: &Path, options: CleanOptions) -> Outcome {
                     };
 
                 if let Some(state_dir) = state_dir {
+                    // Serialize enumeration, .active probes and removal with staging and
+                    // retirement. Keep .nara/session-cleanup.lock and its parent in place.
+                    let cleanup_guard = (clean_rebuild || clean_run)
+                        .then(|| CleanupGuard::acquire(project))
+                        .transpose()?;
                     if clean_derived || clean_cache || clean_cook || clean_rebuild {
                         match open_child_safe(&state_dir, ProjectWorkspaceLayout::DERIVED_DIR)? {
                             OpenChild::Present(mut derived_dir) => {
@@ -1723,7 +1729,7 @@ pub(super) fn run(project: &Path, options: CleanOptions) -> Outcome {
 
                     drop(state_dir);
                     drop(project_dir);
-                    if !options.dry_run {
+                    if !options.dry_run && cleanup_guard.is_none() {
                         remove_dir_if_empty(&state_path)?;
                     }
                 }

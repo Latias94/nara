@@ -61,7 +61,7 @@ pub(crate) enum Decoded<'a> {
     TileSet(TileSetAsset),
     Mesh(MeshAsset),
     Model(ModelAsset),
-    Material3d(Box<Material3dAsset>),
+    Material(Box<Material3dAsset>),
     #[cfg(feature = "3d")]
     Shader3d(Shader3dAsset),
     AudioMix(AudioMixAsset, BTreeSet<AssetProductRef>),
@@ -267,7 +267,7 @@ pub(crate) fn decode<'a>(
             let material =
                 Material3dAsset::from_cooked(bytes).map_err(|error| error.to_string())?;
             refs.required_typed.extend(material.dependencies());
-            decoded = Decoded::Material3d(Box::new(material));
+            decoded = Decoded::Material(Box::new(material));
         }
         #[cfg(feature = "3d")]
         NpakEntryKind::Shader3d => {

@@ -363,7 +363,7 @@ impl Cooker {
                     links.character_rigs.push((reference, rig_ref));
                 }
             }
-            Decoded::Material3d(material) => {
+            Decoded::Material(material) => {
                 #[cfg(feature = "3d")]
                 links
                     .pso

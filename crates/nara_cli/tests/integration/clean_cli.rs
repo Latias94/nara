@@ -84,6 +84,55 @@ fn populate_all_tiers(root: &Path) {
 }
 
 #[test]
+fn clean_waits_for_session_staging_and_preserves_the_root_lock() {
+    use nara_project::dev_session::rebuild::CleanupGuard;
+
+    let tmp = tempfile::tempdir().unwrap();
+    let root = tmp.path();
+    let layout = ProjectWorkspaceLayout::new(root);
+    let lock = layout.state_dir().join("session-cleanup.lock");
+    let rebuild = layout.rebuild_generation_dir(1).join("game.bin");
+    let play = layout.run_dir().join("mcp-play-new/game.bin");
+    let scopes = [&[][..], &["--rebuild"], &["--run"], &["--all"]];
+    write_bytes(&lock, b"persistent");
+    let guard = CleanupGuard::acquire(root).unwrap();
+    // Staging has created both directories but has not acquired either .active lease.
+    write_bytes(&rebuild, b"building");
+    write_bytes(&play, b"starting");
+    std::thread::scope(|scope| {
+        for args in scopes {
+            scope.spawn(move || {
+                let mut command = vec!["clean", "--json"];
+                command.extend_from_slice(args);
+                let output = run_nara(root, &command);
+                assert!(!output.status.success(), "{command:?}");
+                let report: Value = serde_json::from_slice(&output.stdout).unwrap();
+                assert!(
+                    report
+                        .to_string()
+                        .contains("timed out waiting for file lock"),
+                    "{report}"
+                );
+            });
+        }
+    });
+    assert!(rebuild.exists() && play.exists());
+    drop(guard);
+
+    for args in scopes {
+        write_bytes(&rebuild, b"stale");
+        write_bytes(&play, b"stale");
+        clean_json(root, args);
+        assert_eq!(rebuild.exists(), args == ["--run"]);
+        assert_eq!(
+            play.exists(),
+            !args.contains(&"--run") && !args.contains(&"--all")
+        );
+        assert_eq!(fs::read(&lock).unwrap(), b"persistent");
+    }
+}
+
+#[test]
 fn clean_default_wipes_derived_preserves_local_and_run_and_dry_run_matches() {
     let tmp = tempfile::tempdir().unwrap();
     let root = tmp.path();

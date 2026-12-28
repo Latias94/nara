@@ -13,6 +13,20 @@ fn session_verbs_validate_json_before_attaching() {
             .output()
             .unwrap()
     };
+    // Foreground supervisors have no background op registry, even when attached.
+    for args in [&["cancel"][..], &["cancel", "--op", "job-1"]] {
+        let result = run(args);
+        assert!(!result.status.success());
+        let report: serde_json::Value = serde_json::from_slice(&result.stdout).unwrap();
+        let diagnostic = &report["diagnostics"][0];
+        assert_eq!(diagnostic["code"], "nara.session.unsupported");
+        assert!(
+            diagnostic["message"]
+                .as_str()
+                .unwrap()
+                .contains("originating MCP session")
+        );
+    }
     for args in [
         &[
             "observe",

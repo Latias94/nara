@@ -246,7 +246,7 @@ pub(crate) fn admit_payload(
         refs,
         #[cfg(feature = "3d")]
         material: match decoded {
-            product_validation::Decoded::Material3d(material) => Some(material),
+            product_validation::Decoded::Material(material) => Some(material),
             _ => None,
         },
     })

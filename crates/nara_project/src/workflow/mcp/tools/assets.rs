@@ -5,14 +5,17 @@ use std::{
 
 use nara_asset::{
     AssetSourcePath, FRET_SHADER_IMPORTER, POST_PROCESS_SHADER_IMPORTER, SHADER_2D_IMPORTER,
-    SHADER_3D_IMPORTER, SHADER_LIB_IMPORTER,
+    SHADER_3D_IMPORTER, SHADER_LIB_IMPORTER, image::inspect_png_dimensions,
 };
 use nara_cook::{
     import_2d::import_aseprite_json,
     source::{Inspection, InspectionMode, inspection_catalog},
-    sprite_atlas::{SpriteAtlasInput, SpriteAtlasPackConfig, pack_sprite_atlas},
+    sprite_atlas::{
+        MAX_OUTPUT_BYTES, MAX_SPRITES, SpriteAtlasInput, SpriteAtlasPackConfig, SpriteDecodeBudget,
+        pack_sprite_atlas,
+    },
 };
-use nara_core::{Vec2, fs::SafeDir};
+use nara_core::fs::SafeDir;
 use serde::Deserialize;
 use serde_json::json;
 
@@ -30,10 +33,34 @@ pub(super) fn sprite_atlas(
     options: AtlasOptions,
     control: &ToolControl<'_>,
 ) -> ToolOutput {
+    const { assert!(MAX_SPRITES >= 32) };
     if !(1..=32).contains(&options.inputs.len()) {
         return ToolOutput::invalid("Specify 1 to 32 sprite inputs");
     }
-    let mut inputs = Vec::new();
+    // Check the whole batch before decoding any pixels. Reopen each source so the
+    // encoded inputs do not have to coexist with the decoded atlas in memory.
+    let mut preflight = SpriteDecodeBudget::default();
+    for path in &options.inputs {
+        if control.stop() {
+            return ToolOutput::unsupported("Atlas packing was interrupted.");
+        }
+        let bytes = match read(project, path, 16 * 1024 * 1024) {
+            Ok(bytes) => bytes,
+            Err(error) => return asset_error(error),
+        };
+        let extent = match inspect_png_dimensions(&bytes) {
+            Ok(extent) => extent,
+            Err(error) => return asset_error(error),
+        };
+        if let Err(error) = preflight.reserve(extent) {
+            return asset_error(format!(
+                "Cumulative RGBA8 input exceeds the {MAX_OUTPUT_BYTES}-byte atlas budget at {path}: {error}"
+            ));
+        }
+    }
+    // Budget::decode checks the remaining bytes again before allocation if a file changed.
+    let mut budget = SpriteDecodeBudget::default();
+    let mut inputs = Vec::with_capacity(options.inputs.len());
     for path in options.inputs {
         if control.stop() {
             return ToolOutput::unsupported("Atlas packing was interrupted.");
@@ -42,10 +69,17 @@ pub(super) fn sprite_atlas(
             Ok(bytes) => bytes,
             Err(error) => return asset_error(error),
         };
-        match SpriteAtlasInput::from_png_bytes(path, &bytes, Vec2::splat(0.5)) {
-            Ok(input) => inputs.push(input),
+        let image = match budget.decode(&bytes) {
+            Ok(image) => image,
             Err(error) => return asset_error(error),
-        }
+        };
+        let size = image.extent();
+        inputs.push(SpriteAtlasInput::new(
+            path,
+            size.width,
+            size.height,
+            image.pixels().to_vec(),
+        ));
     }
     let config = SpriteAtlasPackConfig {
         max_pages: 1,

@@ -10,7 +10,7 @@ use nara_project::workflow::{
     events::{self, EventChannel, EventLevel, EventSpool, EventStamp},
 };
 use std::path::PathBuf;
-use std::time::Instant;
+use std::time::{Instant, SystemTime, UNIX_EPOCH};
 
 pub(super) fn run(
     project: &Path,
@@ -163,6 +163,15 @@ pub(super) fn run(
 
 const CONTROL_LIMIT: usize = nara_dev_protocol::session_rpc::MAX_SESSION_RPC_REQUEST_BYTES + 1024;
 const REPLY_LIMIT: usize = nara_dev_protocol::session_rpc::MAX_SESSION_RPC_RESPONSE_BYTES + 1024;
+
+// Only the absolute deadline crosses processes. Use monotonic time for local waits.
+fn unix_ms() -> io::Result<u64> {
+    let now = SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .map_err(io::Error::other)?;
+    u64::try_from(now.as_millis()).map_err(io::Error::other)
+}
+
 fn disconnected(action: &str) -> Report {
     let mut r = Report::new(json!({"action":action,"status":"disconnected","attached":false}));
     if action != "status" {
@@ -178,6 +187,15 @@ fn disconnected(action: &str) -> Report {
 pub(super) fn control(project: &Path, options: args::SessionOptions) -> Outcome {
     let layout = ProjectWorkspaceLayout::new(project);
     let action = options.action.as_str();
+    if action == "cancel" {
+        // Foreground requests hold the client lock until completion. Only MCP owns
+        // a registry of background operation IDs, scoped to the originating session.
+        return Ok(Report::error(
+            FailureKind::Tool,
+            "nara.session.unsupported",
+            "nara session cancel cannot cancel foreground requests. Cancel an MCP background operation with nara_session (op=cancel, op_id) in the originating MCP session.",
+        ));
+    }
     if action == "events" {
         let path = layout.session_events();
         let spool = if path.is_file() {
@@ -238,11 +256,6 @@ pub(super) fn control(project: &Path, options: args::SessionOptions) -> Outcome 
     let path = layout.session_request();
     let response = layout.session_reply();
     let nonce = nara_core::identity::try_uuid_v7()?.to_string();
-    let request = json!({"session_epoch":epoch,"pid":id,"nonce":nonce,"action":action,"ticks":options.ticks.unwrap_or(1),"arguments":options.arguments});
-    let bytes = serde_json::to_vec(&request)?;
-    if bytes.len() > CONTROL_LIMIT {
-        return Err("session request too large".into());
-    }
     let timeout = match action {
         "sync" => Duration::from_millis(options.arguments["timeout_ms"].as_u64().unwrap_or(5000))
             .saturating_add(Duration::from_secs(8)),
@@ -250,8 +263,19 @@ pub(super) fn control(project: &Path, options: args::SessionOptions) -> Outcome 
         "run" => Duration::from_secs(68),
         _ => Duration::from_secs(8),
     };
-    nara_core::vfs::write_atomic(&path, &bytes)?;
     let start = Instant::now();
+    let deadline = unix_ms()?
+        .checked_add(u64::try_from(timeout.as_millis())?)
+        .ok_or("session deadline out of range")?;
+    let request = json!({
+        "session_epoch":epoch, "pid":id, "nonce":nonce, "deadline_unix_ms":deadline,
+        "action":action, "ticks":options.ticks.unwrap_or(1), "arguments":options.arguments
+    });
+    let bytes = serde_json::to_vec(&request)?;
+    if bytes.len() > CONTROL_LIMIT {
+        return Err("session request too large".into());
+    }
+    nara_core::vfs::write_atomic(&path, &bytes)?;
     while start.elapsed() < timeout {
         if let Ok(bytes) = open_and_read_bounded(
             &response,
@@ -286,12 +310,26 @@ pub(super) fn control(project: &Path, options: args::SessionOptions) -> Outcome 
         }
         thread::sleep(Duration::from_millis(25));
     }
-    Ok(Report::error(
+    Ok(timeout_report(&path, action, &nonce))
+}
+
+fn timeout_report(path: &Path, action: &str, nonce: &str) -> Report {
+    // While we still own the client lock this can only withdraw our own request.
+    // Once claimed, an in-flight mutation may already have taken effect.
+    let withdrawn = fs::remove_file(path).is_ok();
+    let mut report = Report::error(
         FailureKind::Tool,
         "nara.session.timeout",
-        "No reply from supervisor",
-    ))
+        if withdrawn {
+            "Request timed out before dispatch and was withdrawn"
+        } else {
+            "No supervisor reply. The request outcome is unknown. Check session state before retrying."
+        },
+    );
+    report.data = json!({"action":action, "nonce":nonce, "outcome_unknown":!withdrawn});
+    report
 }
+
 fn client_lock(layout: &ProjectWorkspaceLayout<'_>) -> io::Result<fs::File> {
     fs::OpenOptions::new()
         .write(true)
@@ -304,6 +342,7 @@ fn dispatch_request(
     session: &mut DevSession,
     data: &Value,
     status: &mut &'static str,
+    deadline: Instant,
 ) -> Result<Option<Value>, DevSessionError> {
     let action = data["action"].as_str().unwrap_or_default();
     match action {
@@ -318,14 +357,21 @@ fn dispatch_request(
         "step" => {
             let ticks = serde_json::from_value(data["ticks"].clone())
                 .map_err(|e| DevSessionError::InvalidSpec(e.to_string()))?;
-            session.step_fixed(ticks)?;
+            session.step_fixed_with_timeout(
+                ticks,
+                deadline
+                    .saturating_duration_since(Instant::now())
+                    .min(Duration::from_secs(5)),
+            )?;
         }
         "stop" => {
             session.stop()?;
             *status = "stopped";
         }
         "observe" | "run" | "patch" | "sync" | "checkpoint" => {
-            let outcome = session.command(action, data["arguments"].clone())?;
+            let outcome = session.command_cancellable(action, data["arguments"].clone(), || {
+                Instant::now() >= deadline
+            })?;
             return Ok(Some(
                 json!({"result":outcome.value,"ok":outcome.ok,"error_code":outcome.error_code,"error":outcome.message}),
             ));
@@ -361,12 +407,20 @@ fn handle_request(
     path: &Path,
     epoch: &str,
     owner: &mut CandidateRebuildCoordinator,
-    rebuild: impl FnOnce(&mut CandidateRebuildCoordinator, Value) -> Result<Value, String>,
+    rebuild: impl FnOnce(&mut CandidateRebuildCoordinator, Value, Instant) -> Result<Value, String>,
     status: &mut &'static str,
     publish: impl Fn(&str, &DevSession) -> Value,
 ) -> io::Result<Option<Value>> {
-    let bytes = open_and_read_bounded(path, CONTROL_LIMIT);
-    fs::remove_file(path)?;
+    // Atomically compete with client withdrawal. Reading then unlinking the shared
+    // path could otherwise consume the next client's request after a timeout.
+    let claimed = path.with_extension("claimed");
+    match fs::rename(path, &claimed) {
+        Ok(()) => {}
+        Err(e) if e.kind() == io::ErrorKind::NotFound => return Ok(None),
+        Err(e) => return Err(e),
+    }
+    let bytes = open_and_read_bounded(&claimed, CONTROL_LIMIT);
+    fs::remove_file(claimed)?;
     let Ok(data) = bytes.and_then(|b| serde_json::from_slice::<Value>(&b).map_err(Into::into))
     else {
         return Ok(None);
@@ -377,10 +431,20 @@ fn handle_request(
     else {
         return Ok(None);
     };
+    let now = Instant::now();
+    let wall_ms = unix_ms()?;
+    let deadline = data["deadline_unix_ms"]
+        .as_u64()
+        .and_then(|end| end.checked_sub(wall_ms))
+        .and_then(|ms| now.checked_add(Duration::from_millis(ms)))
+        .unwrap_or(now);
     let mut reply = if data["session_epoch"] != epoch {
         json!({"error":"stale session epoch"})
+    } else if Instant::now() >= deadline {
+        json!({"error":"Missing or expired session deadline. Request was not dispatched.",
+            "error_code":"nara.session.expired", "tool":true, "outcome_unknown":false})
     } else if data["action"] == "rebuild" {
-        match rebuild(owner, data["arguments"].clone()) {
+        match rebuild(owner, data["arguments"].clone(), deadline) {
             Ok(result) => {
                 if result["status"] == json!(RebuildHandoverStatus::Switched) {
                     *status = "paused";
@@ -392,9 +456,19 @@ fn handle_request(
         }
     } else {
         let session = owner.active();
-        match dispatch_request(session, &data, status) {
+        match dispatch_request(session, &data, status, deadline) {
             Ok(Some(payload)) => payload,
             Ok(None) => publish(status, session),
+            Err(DevSessionError::RuntimeRejected { code, message }) => {
+                json!({"error":message, "error_code":code})
+            }
+            Err(DevSessionError::Rejected(reason)) => {
+                json!({"error":reason, "error_code":"nara.session.rejected"})
+            }
+            Err(DevSessionError::ControlTimedOut | DevSessionError::Cancelled) => {
+                json!({"error":"Session request timed out. Check runtime state before retrying.",
+                    "error_code":"nara.session.timeout", "tool":true, "outcome_unknown":true})
+            }
             Err(e) => json!({"error":e.to_string(),"tool":true}),
         }
     };
@@ -473,7 +547,11 @@ fn supervise(
                 &request,
                 &epoch,
                 &mut coordinator,
-                |owner, args| rebuild_session(project, options, owner, args, &stop),
+                |owner, args, deadline| {
+                    rebuild_session(project, options, owner, args, &|| {
+                        stop() || Instant::now() >= deadline
+                    })
+                },
                 &mut status,
                 publish,
             )?;
@@ -791,6 +869,14 @@ mod tests {
                             output_frame_index: Some(9),
                         })
                     }
+                    SessionRpcRequest::Checkpoint(q)
+                        if q.op == (CheckpointOp::Rollback { checkpoint_id: 35 }) =>
+                    {
+                        SessionRpcResponse::Error {
+                            code: "runtime.checkpoint.gone".into(),
+                            message: "Checkpoint already dropped".into(),
+                        }
+                    }
                     SessionRpcRequest::Checkpoint(q) => {
                         assert_eq!(q.lease_id, Some(42));
                         let rejected = q.op == CheckpointOp::Rollback { checkpoint_id: 34 };
@@ -858,6 +944,22 @@ mod tests {
     }
 
     #[test]
+    fn timeout_withdraws_queued_mutations_but_cannot_confirm_claimed_ones() {
+        let tmp = tempfile::tempdir().unwrap();
+        let request = tmp
+            .path()
+            .join(ProjectWorkspaceLayout::SESSION_REQUEST_FILE);
+        fs::write(&request, b"queued").unwrap();
+        let queued = timeout_report(&request, "stop", "first");
+        assert_eq!(queued.data["outcome_unknown"], false);
+        assert!(!request.exists());
+
+        let claimed = timeout_report(&request, "patch", "second");
+        assert_eq!(claimed.data["outcome_unknown"], true);
+        assert_eq!(claimed.diagnostics[0].code, "nara.session.timeout");
+    }
+
+    #[test]
     fn foreground_session_forwards_controls_with_one_lease() {
         let tmp = tempfile::tempdir().unwrap();
         let project = tmp.path();
@@ -920,6 +1022,35 @@ mod tests {
             let starting = send("status");
             assert_eq!(starting.data["session_epoch"], epoch);
             assert_eq!(starting.data["status"], "starting");
+            let submit = |data: Value| {
+                nara_core::vfs::write_atomic(&request, &serde_json::to_vec(&data).unwrap())
+                    .unwrap();
+                loop {
+                    assert!(!owner.is_finished() && start.elapsed() < Duration::from_secs(16));
+                    if let Ok(bytes) = fs::read(&response) {
+                        let reply: Value = serde_json::from_slice(&bytes).unwrap();
+                        if reply["nonce"] == data["nonce"] {
+                            assert_eq!(reply["session_epoch"], epoch);
+                            return reply;
+                        }
+                    }
+                    thread::sleep(Duration::from_millis(2));
+                }
+            };
+            // The first request releases the guest's startup barrier. A late stop must
+            // never reach the guest, even though the supervisor epoch still matches.
+            for action in ["stop", "patch"] {
+                let reply = submit(json!({
+                    "session_epoch":epoch, "nonce":action, "action":action,
+                    "deadline_unix_ms":unix_ms().unwrap() - 1,
+                    "arguments":{"op":"field_revert","key":{"session_epoch":1,"caller_id":2,"op_id":4},
+                        "target_operation":{"session_epoch":1,"caller_id":2,"op_id":3}}
+                }));
+                assert_eq!(reply["error_code"], "nara.session.expired");
+                assert_eq!(reply["outcome_unknown"], false);
+            }
+            let missing = submit(json!({"session_epoch":epoch,"nonce":"missing","action":"stop"}));
+            assert_eq!(missing["error_code"], "nara.session.expired");
             let first = send("resume");
             assert_eq!(first.data["session_epoch"], epoch);
             assert_eq!(first.data["status"], "running");
@@ -932,44 +1063,39 @@ mod tests {
             }
             for data in [
                 json!({"session_epoch":"old","nonce":"stale","action":"stop"}),
-                json!({"nonce":"invalid","action":"step","ticks":"three","session_epoch":epoch}),
+                json!({"nonce":"invalid","action":"step","ticks":"three","session_epoch":epoch,
+                    "deadline_unix_ms":unix_ms().unwrap() + 8000}),
             ] {
-                nara_core::vfs::write_atomic(&request, &serde_json::to_vec(&data).unwrap())
-                    .unwrap();
-                loop {
-                    assert!(!owner.is_finished() && start.elapsed() < Duration::from_secs(16));
-                    if let Ok(bytes) = fs::read(&response) {
-                        let reply: Value = serde_json::from_slice(&bytes).unwrap();
-                        if reply["nonce"] == data["nonce"] {
-                            assert!(reply["error"].is_string());
-                            assert_eq!(reply["session_epoch"], epoch);
-                            break;
-                        }
-                    }
-                    thread::sleep(Duration::from_millis(2));
-                }
+                assert!(submit(data)["error"].is_string());
             }
             for (action, arguments, code, key, expected) in [
+                (
+                    "checkpoint",
+                    json!({"op":"rollback","checkpoint_id":35}),
+                    "runtime.checkpoint.gone",
+                    "error",
+                    json!("Checkpoint already dropped"),
+                ),
                 (
                     "patch",
                     json!({"op":"lookup_op","key":{"session_epoch":1,"caller_id":2,"op_id":3}}),
                     "nara.patch.rejected",
                     "committed_prefix",
-                    2,
+                    json!(2),
                 ),
                 (
                     "checkpoint",
                     json!({"op":"rollback","checkpoint_id":34}),
                     "nara.checkpoint.rejected",
                     "checkpoint_id",
-                    33,
+                    json!(33),
                 ),
                 (
                     "sync",
                     json!({"stage":"presented","timeout_ms":150}),
                     "nara.sync.timed_out",
                     "request_id",
-                    3,
+                    json!(3),
                 ),
             ] {
                 let report = control(

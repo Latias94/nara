@@ -4,6 +4,59 @@ use nara_core::ProjectWorkspaceLayout;
 
 use super::*;
 
+#[test]
+fn sprite_atlas_checks_the_entire_rgba_budget_before_decoding_pixels() {
+    use crate::workflow::mcp::{McpOptions, Session};
+    use nara_asset::image::{encode_rgba8_png, inspect_png_dimensions};
+    use std::fs;
+
+    let project = tempfile::tempdir().unwrap();
+    let root = project.path();
+    let options = McpOptions {
+        trusted: true,
+        editor_ipc: false,
+    };
+    let mut session = Session::new(root, &options, None);
+    let flag = AtomicBool::new(false);
+    let control = ToolControl::new(&flag, Duration::from_secs(5));
+    let mut pack = |inputs: &[String]| {
+        session.call_tool(
+            Tool::Asset,
+            json!({"op":"sprite_atlas","options":{"inputs":inputs,"out":"atlas.png"}}),
+            &control,
+        )
+    };
+    // Valid 4096x4096 RGBA8 IHDR and IDAT prefix, deliberately missing pixel data.
+    // Decoding even the first PNG would return a stream error instead of the budget error.
+    let header = b"\x89PNG\r\n\x1a\n\0\0\0\rIHDR\0\0\x10\0\0\0\x10\0\x08\x06\0\0\0\xf2\xa3\x24\x17\0\0\0\x01IDAT";
+    assert_eq!(
+        inspect_png_dimensions(header).unwrap().pixel_count(),
+        4096 * 4096
+    );
+    let paths: Vec<_> = (1..=32).map(|i| format!("sprite-{i}.png")).collect();
+    for path in &paths {
+        fs::write(root.join(path), header).unwrap();
+    }
+    let rejected = pack(&paths);
+    assert!(!rejected.ok);
+    let diagnostic = &rejected.value["diagnostics"][0];
+    assert_eq!(diagnostic["code"], "nara.mcp.asset");
+    let message = diagnostic["message"].as_str().unwrap();
+    assert!(
+        message.contains("RGBA8") && message.contains("sprite-9.png"),
+        "{message}"
+    );
+    assert!(!root.join("atlas.png").exists());
+
+    for path in &paths[..2] {
+        fs::write(root.join(path), encode_rgba8_png(1, 1, &[255; 4]).unwrap()).unwrap();
+    }
+    let packed = pack(&paths[..2]);
+    assert!(packed.ok, "{}", packed.value);
+    assert_eq!(packed.value["sprites"].as_array().unwrap().len(), 2);
+    inspect_png_dimensions(&fs::read(root.join("atlas.png")).unwrap()).unwrap();
+}
+
 fn cook_with_timeout(project: &Path, timeout: Duration) -> ToolOutput {
     let cancelled = AtomicBool::new(false);
     let control = ToolControl::new(&cancelled, timeout);

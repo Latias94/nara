@@ -406,12 +406,17 @@ fn large_results_are_bounded_and_keep_error_status() {
             request(3, "ping", json!({})),
         ],
     );
-    let wire_bytes = serde_json::to_string(&replies[1]).unwrap().len();
+    // Ping has a dedicated control queue and may overtake the verification report.
+    assert_eq!(replies.len(), 3);
+    let verify = replies.iter().find(|reply| reply["id"] == 2).unwrap();
+    let ping = replies.iter().find(|reply| reply["id"] == 3).unwrap();
+    assert_eq!(ping["result"], json!({}));
+    let wire_bytes = serde_json::to_string(verify).unwrap().len();
     assert!(
         wire_bytes <= 4096,
         "summary response exceeded 4 KiB cap: {wire_bytes}"
     );
-    let report = payload(&replies[1]);
+    let report = payload(verify);
     assert_eq!(report["truncated"], true, "{report}");
     assert_eq!(report["ok"], false, "{report}");
     assert!(report["total_bytes"].as_u64().unwrap() > 262_144);
@@ -422,7 +427,6 @@ fn large_results_are_bounded_and_keep_error_status() {
         report["diagnostics"][0]["code"],
         "nara.assets.missing_sidecar"
     );
-    assert_eq!(replies[2]["id"], 3);
 }
 
 #[test]
