@@ -48,7 +48,7 @@ fn webgpu_core_vfx_layouts() {
     let scene = nara_render_3d::scene_lighting_layout_entries();
     let fog = [draw[4]];
     assert_eq!(budget(&[&compute], ShaderStages::COMPUTE), [6, 2, 7, 0, 1]);
-    assert_eq!(budget(&[&trail], ShaderStages::COMPUTE), [0, 0, 5, 0, 1]);
+    assert_eq!(budget(&[&trail], ShaderStages::COMPUTE), [0, 0, 6, 0, 1]);
     for ribbon in [false, true] {
         let draw = draw_entries(ribbon);
         let groups = [&scene[..], &draw];

@@ -53,7 +53,7 @@ struct Params {
     rules: array<vec4u, 16>,
     sdf_from_relative: mat4x4f,
     trail: vec4f,
-    trail_counts: vec4u,
+    trail_counts: vec4u, // Slot count, samples per slot, workgroup count, unused.
     scene_origin: vec4f,
     atlas: vec4u, // Columns, rows, random start, frame rate (f32 bits).
 }
@@ -204,12 +204,12 @@ fn rank_slot(slot: u32, lane: u32, group: u32, counted: u32) {
 @compute @workgroup_size(1)
 fn cs_prefix_dead() {
     if args.run == 0u || args.total_spawn_request == 0u { return; }
-    _ = prefix_groups();
+    _ = prefix_groups(p.control.z);
 }
 
-fn prefix_groups() -> u32 {
+fn prefix_groups(groups: u32) -> u32 {
     var offset = 0u;
-    for (var group = 0u; group < p.control.z; group += 1u) {
+    for (var group = 0u; group < groups; group += 1u) {
         let index = p.counts.x + group;
         let count = ranks[index];
         ranks[index] = offset;
@@ -671,7 +671,7 @@ fn cs_rank_alive(@builtin(global_invocation_id) id: vec3u, @builtin(local_invoca
 @compute @workgroup_size(1)
 fn cs_prefix_alive() {
     if args.run == 0u { return; }
-    args.instance_count = prefix_groups();
+    args.instance_count = prefix_groups(p.control.z);
 }
 
 @compute @workgroup_size(PARTICLE_GROUP_SIZE)
@@ -684,7 +684,7 @@ fn cs_scatter_alive(@builtin(global_invocation_id) id: vec3u, @builtin(workgroup
 @group(1) @binding(5) var draw_depth: texture_depth_2d;
 // Trail points store offsets from the immutable particle birth basis, never
 // camera-relative positions. A recycled slot invalidates its entire ring.
-struct TrailHeader { identity: vec3u, head: u32, count: u32, padding: u32, reserved: vec2u }
+struct TrailHeader { identity: vec3u, head: u32, count: u32, segment_count: u32, reserved: vec2u }
 struct Segment { identity: vec3u, first: u32 }
 struct TrailIndirect { vertices: u32, instances: atomic<u32>, first: u32, base: u32 }
 @group(0) @binding(6) var<storage, read> trail_particles: array<Particle>;
@@ -704,20 +704,13 @@ fn valid_trail(stream: u32, identity: vec3u, slot: u32, particle: Particle) -> b
         all(identity == vec3u(stream, slot, particle.generation));
 }
 
-@compute @workgroup_size(64)
-fn cs_trail_update(@builtin(global_invocation_id) id: vec3u) {
-    if id.x == 0u {
-        trail_args.vertices = 6u;
-        atomicStore(&trail_args.instances, 0u);
-    }
-    if id.x >= p.trail_counts.x { return; }
+fn update_trail(slot: u32) {
     // The bounded pool covers the first max_trails slots. Alive ranks move on every death.
-    let slot = id.x;
     let particle = trail_particles[slot];
     if particle.velocity_life.w <= 0.0 { headers[slot].count = 0u; return; }
     let n = p.trail_counts.y;
-    let base = id.x * n;
-    var header = headers[id.x];
+    let base = slot * n;
+    var header = headers[slot];
     if !valid_trail(p.stream.x,header.identity, slot, particle) {
         header.identity = vec3u(p.stream.x, slot, particle.generation);
         header.head = 0u;
@@ -731,22 +724,97 @@ fn cs_trail_update(@builtin(global_invocation_id) id: vec3u) {
         header.count = min(n, header.count + 1u);
         points[base + header.head] = sample;
     }
-    headers[id.x] = header;
+    headers[slot] = header;
 }
 
-@compute @workgroup_size(64)
-fn cs_trail_compact(@builtin(global_invocation_id) id: vec3u) {
-    if id.x >= p.trail_counts.x { return; }
-    let slot = id.x;
+@compute @workgroup_size(PARTICLE_GROUP_SIZE)
+fn cs_trail_update(@builtin(global_invocation_id) id: vec3u) {
+    if id.x == 0u {
+        trail_args.vertices = 6u;
+        atomicStore(&trail_args.instances, 0u);
+    }
+    if id.x < p.trail_counts.x { update_trail(id.x); }
+}
+
+fn trail_first(slot: u32, head: u32, j: u32) -> u32 {
+    let n = p.trail_counts.y;
+    return slot * n + (head + n - j) % n;
+}
+
+fn append_segment(segment: Segment) -> bool {
+    let max_segments = arrayLength(&segments);
+    // A full pool has room for every ring. Only a shortened binding needs a bounded reservation.
+    if max_segments >= p.trail_counts.x * (p.trail_counts.y - 1u) {
+        let index = atomicAdd(&trail_args.instances, 1u);
+        segments[index] = segment;
+        return true;
+    }
+    var index = atomicLoad(&trail_args.instances);
+    while index < max_segments {
+        let result = atomicCompareExchangeWeak(&trail_args.instances, index, index + 1u);
+        if result.exchanged {
+            segments[index] = segment;
+            return true;
+        }
+        index = result.old_value;
+    }
+    return false;
+}
+
+// Ring samples are newest first. Only additive blending can append in execution order.
+fn trail_segments(slot: u32, append: bool) -> u32 {
     let header = headers[slot];
     let particle = trail_particles[slot];
-    if !valid_trail(p.stream.x,header.identity,slot,particle) { return; }
-    let n = p.trail_counts.y;
+    if !valid_trail(p.stream.x, header.identity, slot, particle) { return 0u; }
+    var count = 0u;
     for (var j = 1u; j < header.count; j++) {
-        let first = id.x*n + (header.head + n - j) % n;
+        let first = trail_first(slot, header.head, j);
         if trail_age(particle) - points[first].w >= p.trail.x { break; }
-        let index = atomicAdd(&trail_args.instances,1u);
-        segments[index] = Segment(header.identity,first);
+        if append {
+            if !append_segment(Segment(header.identity, first)) { break; }
+        }
+        count++;
+    }
+    return count;
+}
+
+@compute @workgroup_size(PARTICLE_GROUP_SIZE)
+fn cs_trail_compact(@builtin(global_invocation_id) id: vec3u) {
+    if id.x < p.trail_counts.x { _ = trail_segments(id.x, true); }
+}
+
+// Alive scatter has finished, so the emitter's rank allocation is free for the trail scan.
+// All lanes participate, including the zero-count tail of the last workgroup.
+@compute @workgroup_size(PARTICLE_GROUP_SIZE)
+fn cs_trail_rank(@builtin(global_invocation_id) id: vec3u, @builtin(local_invocation_index) lane: u32,
+                 @builtin(workgroup_id) group: vec3u) {
+    var count = 0u;
+    if id.x < p.trail_counts.x {
+        update_trail(id.x);
+        count = trail_segments(id.x, false);
+        headers[id.x].segment_count = count;
+    }
+    rank_slot(id.x, lane, group.x, count);
+}
+
+@compute @workgroup_size(1)
+fn cs_trail_prefix() {
+    let total = prefix_groups(p.trail_counts.z);
+    trail_args.vertices = 6u;
+    atomicStore(&trail_args.instances, min(total, arrayLength(&segments)));
+}
+
+@compute @workgroup_size(PARTICLE_GROUP_SIZE)
+fn cs_trail_scatter(@builtin(global_invocation_id) id: vec3u, @builtin(workgroup_id) group: vec3u) {
+    let slot = id.x;
+    if slot >= p.trail_counts.x { return; }
+    let offset = ranks[slot] + ranks[p.counts.x + group.x];
+    let max_segments = arrayLength(&segments);
+    if offset >= max_segments { return; }
+    let header = headers[slot];
+    let count = min(header.segment_count, max_segments - offset);
+    for (var j = 0u; j < count; j++) {
+        segments[offset + j] = Segment(header.identity, trail_first(slot, header.head, j + 1u));
     }
 }
 
@@ -821,7 +889,8 @@ fn soft_fade(input: Vertex, opaque: f32) -> f32 {
     if (input.frame & 0x80000000u) != 0u {
         return 1.0;
     }
-    if opaque > 0.0 && raster.collision.w > 0.0 {
+    // A nearer resolved depth can belong to other MSAA samples at a silhouette.
+    if raster.collision.w > 0.0 && opaque > 0.0 && input.position.z >= opaque {
         let surface = raster_unproject(input.position.xy, opaque);
         return clamp(distance(surface, input.relative) / raster.collision.w, 0.0, 1.0);
     }
@@ -886,8 +955,8 @@ fn shade_particle(input: Vertex, rgb: vec3f, alpha: f32) -> vec4f {
 
 // Color and reactive coverage must sample the same atlas cell and depth.
 fn visible_alpha(input: Vertex, alpha: f32) -> f32 {
+    if alpha <= 0.0 { discard; }
     let opaque = textureLoad(draw_depth, vec2i(input.position.xy), 0);
-    if input.position.z < opaque || alpha <= 0.0 { discard; }
     return alpha * soft_fade(input, opaque);
 }
 

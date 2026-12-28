@@ -308,8 +308,13 @@ impl RenderFeature3d for GpuParticles {
         };
         for emitter in &self.emitters {
             let o = emitter.options;
-            for i in 0..if o.trail.is_some() { 10 } else { 8 } {
+            for i in 0..8 {
                 add(Pass::Compute, i);
+            }
+            if o.trail.is_some() {
+                for &i in trails::stages(emitter.settings.blend) {
+                    add(Pass::Compute, i as u64);
+                }
             }
             let geometry = match emitter.geometry {
                 ParticleGeometry::Billboard => 0,
@@ -607,11 +612,7 @@ impl RenderFeature3d for GpuParticles {
             .get_or_insert_with(|| DeviceParticles::new(device, context.pipeline_cache()));
         gpu.fields
             .upload(context, &self.interactions, self.capture)?;
-        for i in 0..if self.emitters.iter().any(|e| e.options.trail.is_some()) {
-            10
-        } else {
-            8
-        } {
+        for i in 0..8 {
             gpu.ensure_compute(i);
         }
         let fog = board.optional_read(nara_render_3d::AtmosphereLut::TEXTURE)?;
@@ -658,6 +659,11 @@ impl RenderFeature3d for GpuParticles {
                 .trail
                 .map(|t| TrailSize::checked(t, capacity, &device.limits()))
                 .transpose()?;
+            if trail_size.is_some() {
+                for &i in trails::stages(emitter.settings.blend) {
+                    gpu.ensure_compute(i);
+                }
+            }
             let state = gpu.emitters.entry(emitter.entity).or_insert_with(|| {
                 EmitterGpu::new(context, capacity, Arc::clone(&emitter.identity))
             });
@@ -882,8 +888,8 @@ impl RenderFeature3d for GpuParticles {
                 if let Some(wind) = wind {
                     params.globals = wind.globals(field_origin);
                 }
-                if let Some(t) = emitter.options.trail {
-                    params.trail_counts = [t.max_trails, t.samples_per_trail, 0, 0];
+                if let (Some(t), Some(size)) = (emitter.options.trail, trail_size) {
+                    params.trail_counts = [size.count, size.samples, size.groups, 0];
                     params.trail = [
                         nonnegative(t.lifetime),
                         nonnegative(t.width),
@@ -979,9 +985,9 @@ impl RenderFeature3d for GpuParticles {
                         timestamp_writes: None,
                     });
                     compute.set_bind_group(0, update, &[]);
-                    for i in [8, 9] {
+                    for (i, groups) in pool.size.dispatches(emitter.settings.blend) {
                         compute.set_pipeline(gpu.compute[i].as_ref().unwrap());
-                        compute.dispatch_workgroups(pool.size.count.div_ceil(64), 1, 1);
+                        compute.dispatch_workgroups(groups, 1, 1);
                     }
                 }
                 let key = DrawKey {
@@ -1252,7 +1258,7 @@ struct DeviceParticles {
     draw_layout: wgpu::BindGroupLayout,
     trail_layout: wgpu::BindGroupLayout,
     ribbon_layout: wgpu::BindGroupLayout,
-    compute: [Option<wgpu::ComputePipeline>; 10],
+    compute: [Option<wgpu::ComputePipeline>; COMPUTE.len()],
     fields: interactions::FieldsGpu,
     events: HashMap<Entity, EventQueue>,
     resetting: std::collections::HashSet<Entity>,
@@ -1267,7 +1273,7 @@ struct DeviceParticles {
     atlas_sampler: wgpu::Sampler,
 }
 
-const COMPUTE: [&str; 10] = [
+const COMPUTE: [&str; 13] = [
     "cs_begin",
     "cs_expand_events",
     "cs_rank_dead",
@@ -1278,6 +1284,9 @@ const COMPUTE: [&str; 10] = [
     "cs_scatter_alive",
     "cs_trail_update",
     "cs_trail_compact",
+    "cs_trail_rank",
+    "cs_trail_prefix",
+    "cs_trail_scatter",
 ];
 impl DeviceParticles {
     fn ensure_compute(&mut self, i: usize) {
