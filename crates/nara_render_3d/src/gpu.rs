@@ -74,7 +74,6 @@ mod reflectance;
 #[cfg(all(test, not(target_family = "wasm")))]
 #[path = "../tests/unit/gpu/reflections/tests.rs"]
 mod reflection_tests;
-mod reflections;
 mod scene;
 pub use nara_render_data_3d::ViewVisibility;
 pub use selection::{SelectionMask3dPass, SelectionMesh3d, SelectionSnapshot3d};
@@ -92,7 +91,7 @@ pub use gpu_driven::GpuDrivenConfig;
 use gpu_driven::{GpuDriven, IndirectView};
 use gtao::GtaoPipelines;
 pub(super) mod screen_lighting;
-use ibl::IblCache;
+use ibl::IblRenderer;
 pub use instances::MultiMesh3dUpdateMetrics;
 pub use lightmap::{LightAtlasAdmission, LightAtlasDrop, LightAtlasFallback, LightAtlasSource};
 use lightmap::{LightmapCache, LightmapViews};
@@ -112,7 +111,6 @@ pub use pso_delivery::configure_pso_prewarm;
 #[cfg(any(unix, windows))]
 pub use pso_delivery::read_pso_manifest;
 use raster::ColorBindings;
-use reflections::ProbeBuffer;
 pub use scene::CameraGeometry3d;
 use scene::{Background, Scene};
 use shadow_pass::ShadowCommand;
@@ -659,9 +657,8 @@ struct DeviceData {
     empty_froxel_lut: wgpu::TextureView,
     screen_fallbacks: Option<screen_lighting::ScreenLightingFallbacks>,
     transmission: batch::TransmissionScratch,
-    ibl: IblCache,
+    ibl: IblRenderer,
     lightmaps: LightmapCache,
-    probe_buffer: ProbeBuffer,
     gtao: Option<GtaoPipelines>,
     normal: gtao::NormalPipelines,
     surface_replay_resolve: [Option<reflectance::ResolvePipeline>; 2],
@@ -703,9 +700,8 @@ impl DeviceData {
             empty_froxel_lut: fog::empty_froxel_lut(device),
             screen_fallbacks: None,
             transmission: Default::default(),
-            ibl: IblCache::default(),
+            ibl: IblRenderer::default(),
             lightmaps: LightmapCache::default(),
-            probe_buffer: ProbeBuffer::default(),
             gtao: None,
             normal: gtao::NormalPipelines::default(),
             surface_replay_resolve: [None, None],

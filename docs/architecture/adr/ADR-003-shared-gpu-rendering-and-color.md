@@ -17,14 +17,12 @@ passes with validated hazards, color and coverage.
   caches, GPU readback, `SceneComposite`/bloom, and graphs. `nara_render_host` owns presentation,
   surfaces, `OffscreenRunner`, and PNG encoding. `nara_render_2d` and `nara_render_3d` own cameras,
   materials, and passes (`encase`/Naga); `nara_ui/wgpu` owns HUD encoding.
-- Nara owns cross-platform GPU and surface lifecycle (`Starting -> Live -> Lost -> Retiring ->
-  Starting / Closed` for devices; `SurfaceDetached`, `ZeroExtent`, `Occluded`, `Ready`, `Closing`
-  per window) across desktop, WebGPU, future mobile/console hosts, and the editor. Callbacks only
-  enqueue small events and wake the owner; GPU submission and destruction serialize at the owner
-  boundary without holding application locks. On device loss, close the old epoch immediately,
-  settle pending tickets as failed without fence/index waits, retire resources via RAII, and
-  rebuild GPU caches from CPU/re-fetchable products. Cooperating hosts share one `wgpu::Device`,
-  `wgpu::Queue`, and the engine callback hub. See [the editor contract](ADR-007-unified-ui-and-editor-architecture.md).
+- Devices follow `Starting -> Live -> Lost -> Retiring -> Starting / Closed`. Windows track
+  `SurfaceDetached`, `ZeroExtent`, `Occluded`, `Ready` and `Closing`. Callbacks enqueue events and wake
+  the owner, which serializes submission and destruction outside application locks. On loss, close
+  the epoch immediately, fail pending tickets without waiting, retire via RAII and rebuild caches
+  from CPU or refetched products. Hosts share a `wgpu::Device`, `wgpu::Queue` and callback hub
+  under [the editor contract](ADR-007-unified-ui-and-editor-architecture.md).
 - Present or discard any borrowed `SurfaceFrame` before reconfiguring or releasing its surface, and
   never acquire or configure `Detached`, `ZeroExtent`, `Occluded`, or `Closing` windows so stalled
   surfaces never block healthy sibling windows. Validate pipelines outside frame submission.
@@ -41,35 +39,36 @@ passes with validated hazards, color and coverage.
 
 ### Graph and render extensions
 
-- Compile one `CompiledRenderGraph` per physical destination. An in-place update writes a new
-  logical version and waits for readers of the prior version. Transients with identical descriptors
-  alias only across disjoint lifetimes. Keep `COPY_DST` scratch exclusive within a submission
-  because queue uploads precede encoded passes.
-- `RenderFrameBuilder` groups ordered views by destination and puts image producers before
-  consumers. Window and image targets record into one encoder and sample declared frame images
-  in the same submission. `StandardMaterial::with_base_color_render_image` binds an RTT through
-  the frame-image seam (`frame_image()`) with a declared producer dependency. 2D and 3D
-  `extract_views` feed the same ordered view and destination model.
-- 2D and 3D plugins declare `RenderViewPass` nodes and attachments. View overlays follow their
-  camera before compositing with read-only access to that view's reverse-Z depth (unlike
-  `RenderFeature3d`, which receives writable depth). Screen overlays load final color, including
-  on desktop windows with no cameras. `RenderPresentationHook` publishes hit geometry after
-  matching presentation. Recovery invalidates the geometry and retains input ownership until
-  presentation or detachment.
-- `Gpu3dPass` publishes `"3d.depth"` and `"3d.normal"` through `shared_transient` only when
-  `has_shared_transient_consumer` requests them. The stock path carries no publication work
-  without consumers. `RenderFeature3d` draws at `AfterOpaque` or `AfterTransparent` into the view's
-  linear HDR color and writable reverse-Z depth. GTAO uses the stock prepass before `AfterOpaque`.
-- `PostProcessPass` (with defaulted `collect_diagnostics`) runs in registration order around tone
-  mapping; each node reads prior color and writes a pooled target. `nara_post_process` owns shared
-  FXAA, 3D LUT grading, mask outlines, and custom fullscreen materials (`PostProcessPlugin` ahead of
-  3D passes); `nara_render_core` keeps `SceneComposite`/bloom. Scene images inherit the chain
-  (`PostProcessMode::Disabled` opts out); `nara_post_process_3d` owns TAA, SSR, motion blur, and DoF.
+- Compile one `CompiledRenderGraph` per destination. Validate all passes, then walk reads backward
+  from side effects, declared outputs, and external writes. Cull unreachable `side_effect: false`
+  passes. In-place writes wait for prior readers. Identical transients alias across disjoint
+  lifetimes. Keep `COPY_DST` scratch exclusive because queue uploads precede encoded passes.
+- Per-version `AttachmentIntent` and liveness determine `write_is_discardable` for dead local
+  writes without continuation. Only whitelisted, full-coverage, single-physical-pass `Clear + Discard`
+  attachments use TBDR `TRANSIENT_ATTACHMENT` (Metal `MTLStorageMode::Memoryless`). Require
+  `transient_saves_memory == Some(true)` for this path and its 0-byte `TextureCache` accounting.
+- `RenderFrameBuilder` groups ordered 2D and 3D views by destination. One encoder records image
+  producers before consumers, including `StandardMaterial::with_base_color_render_image` via
+  `frame_image()`. View overlays read reverse-Z depth before compositing. Screen overlays load
+  final color even on camera-free windows. `RenderPresentationHook` publishes matching hit geometry.
+  Recovery invalidates geometry and retains input ownership until presentation or detachment.
+
+### Composable Render Pipeline
+
+- L1 material hooks extend stock shading through `.3d.wesl` and `.2d.wesl` under the shader contracts below.
+- L2 `PostProcessPass` nodes read prior color and write pooled targets in registration order around
+  tone mapping. Scene images inherit the chain unless `PostProcessMode::Disabled` applies.
+  `nara_post_process` owns FXAA, LUT grading, outlines and custom fullscreen materials.
+  `nara_post_process_3d` owns TAA, SSR, motion blur and DoF.
+- L3 `RenderFeature3d` and `RenderEffects3d` declare lighting demand per view. Features draw into HDR
+  color and writable reverse-Z depth at `AfterOpaque` or `AfterTransparent`. GTAO uses the stock
+  prepass. `Gpu3dPass` publishes `3d.depth` and `3d.normal` only for declared shared transient consumers.
+- L4 custom `RenderViewPass` implementations declare graph nodes and attachments and can use
+  `ViewFrameContext3d::build` to construct the shared 3D view context.
 - `debug-draw` registers 2D and 3D line overlays with the view and fixed-canvas mapping.
   `gpu-timestamps` reports asynchronous timings on devices with native timestamp queries.
-- **GPU Debug Annotations**. Label GPU objects and encoders `nara_<domain>_<subject>` and preserve
-  telemetry labels. Use static `<domain>.<pass>[.<substage>]` markers and RAII groups from
-  `nara_render_core::gpu` on every backend. Only timing queries depend on timestamp support.
+- Preserve telemetry labels. Use `nara_<domain>_<subject>` GPU labels and static `<domain>.<pass>[.<substage>]`
+  markers with `nara_render_core::gpu` RAII groups on every backend.
 
 ### 2D and 3D passes
 
@@ -81,7 +80,8 @@ passes with validated hazards, color and coverage.
 - 3D uses metallic-roughness PBR. Camera IBL bakes diffuse irradiance coefficients and prefiltered
   GGX reflections with a shared BRDF lookup buffer and analytic fallback. Stabilized directional
   cascades and a reverse-Z local shadow tile atlas cover directional, point, and spot lights.
-  The graph owns IBL scratch. The 3D renderer owns cached environment products.
+  The graph lends scratch to `nara_render_3d`. Its internal `IblRenderer` owns IBL and probe caches
+  and stays in the crate at the workspace DAG depth limits of 7/17.
 - The opaque and masked reverse-Z prepass feeds shading, ordered translucency, and overlays.
   Compatible unskinned opaque and masked instances batch within a camera's visibility set.
   A 3D camera can use four coverage samples and resolve scene color and reverse-Z overlay depth.
@@ -115,13 +115,11 @@ passes with validated hazards, color and coverage.
   ambiguity checks when both extensions share a stem). Imports are module-local and cannot be
   re-exported. Lower imports and feature flags before material validation and report diagnostics
   with the resolved source file and declaration line.
-- `Material2dGeneration::from_shader_source` / `from_wesl` and `ShaderMaterial3d` accept plain WGSL and
-  lowered WESL through their shader contracts. Module-wide directives belong to the complete
-  shader. 2D opaque hooks preserve fragment coverage. A `ShaderMaterial3d` hook extends stock PBR color
-  with optional typed `MaterialParameters`, with Naga checking Group 3 uniform layout and opaque
-  coverage while stock vertex, depth, and shadow rules apply. Wave 3 adds `.3d.wesl` delivery
-  (`Shader3d`, tag 22) and three-tier WebGPU layouts (`FullPbr`, `LeanPbr`, `UnlitCustom`)
-  within the `16` textures / `16` samplers / `8` fragment storage buffers / `4` bind groups budget.
+- `Material2dGeneration::from_shader_source` / `from_wesl` and `ShaderMaterial3d` accept WGSL and
+  lowered WESL. Directives apply to the whole shader. Opaque hooks preserve coverage. Naga checks
+  3D coverage and Group 3 `MaterialParameters` for PBR color hooks. Stock vertex, depth and shadow
+  rules apply. `Shader3d` (tag 22) supports `FullPbr`, `LeanPbr` and `UnlitCustom` within WebGPU's
+  16 textures, 16 samplers, 8 fragment storage buffers and 4 bind groups.
 - `.post.wesl` and `.post.wgsl` produce `PostProcessShaderAsset` entries with source texture and
   sampler in group 0 and an optional typed uniform at binding 2. `CustomPostProcess` keeps the last
   validated effect active while validating a replacement shader or parameter layout.

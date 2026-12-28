@@ -17,9 +17,8 @@ use super::{
     batch::DrawBatch,
     custom_bindings::SceneColorViews,
     frame::{PbrLightingBindings, PbrViewGroups},
-    ibl::IblBindings,
+    ibl::{IblBindings, ProbeBinding, ProbeInputs},
     pipeline::{OpaqueMrt, PbrViewLayoutKey, Pipelines},
-    reflections::{ProbeBinding, ProbeInputs},
     scene::Background,
     schedule::{self, texture},
     set_viewport,
@@ -91,9 +90,9 @@ impl DeviceData {
             || matches!(record.background, Some(Background::Skybox { .. }))
         {
             let environments = record.scene.environments(context.device, Some(&self.ibl));
-            let probes = self.probe_buffer.upload(
+            let (ibl, probes) = self.ibl.view_bindings(
                 context,
-                &mut self.ibl,
+                record.view.id,
                 ProbeInputs {
                     environments,
                     view_order: &record.scene.view_order,
@@ -103,9 +102,6 @@ impl DeviceData {
                 },
                 |id| record.scene.camera_environment(id),
             )?;
-            let ibl = self
-                .ibl
-                .bindings(context, record.scene.camera_environment(record.view.id))?;
             if let Some(Background::Skybox { image, .. }) = record.background {
                 let pipeline = self.pipelines.sky(
                     attachments.color.format,

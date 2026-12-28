@@ -30,10 +30,9 @@ use super::{
     DrawPass,
     batch::DrawLayer,
     bindings::PassBindings,
-    ibl::VIEW_LAYOUT_ENTRIES,
+    ibl::{ProbeBufferLayout, VIEW_LAYOUT_ENTRIES},
     instances::{DrawAppearance, DrawData},
     material::{SurfaceData, stock_material_entries},
-    reflections::ProbeBufferLayout,
     scene::ViewData,
 };
 

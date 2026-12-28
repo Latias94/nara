@@ -6,7 +6,7 @@ use super::*;
 #[test]
 #[ignore = "requires a native WGPU adapter"]
 fn capture_cache_restarts_both_modes_on_a_domain_change_and_retries() {
-    crate::gpu::reflections::capture_cache_restarts_both_modes_on_a_domain_change_and_retries();
+    crate::gpu::ibl::capture_cache_restarts_both_modes_on_a_domain_change_and_retries();
 }
 
 #[test]

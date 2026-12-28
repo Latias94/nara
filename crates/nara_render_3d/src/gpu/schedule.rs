@@ -267,21 +267,13 @@ pub(super) fn plan(
     let replace_outline = (matches!(view.load, ViewLoadOp::ClearViewport(_))
         || preserves_outside && background.is_some_and(Background::is_opaque))
         && graph.has_shared_transient_producer(Outline3d::MASK_LABEL);
-    let baked = renderer
+    let ibl = renderer
         .gpu
         .as_ref()
-        .filter(|gpu| gpu.device == *graph.device());
-    let environments = scene.environments(graph.device(), baked.map(|gpu| &gpu.ibl));
-    if environments.capacity_exceeded {
-        return Err(WgpuRenderError::Capacity(
-            "3D camera environment cube array",
-        ));
-    }
-    if environments.bake_view == Some(view.id)
-        && scene
-            .environment_sources(environments)
-            .any(|source| baked.is_none_or(|gpu| gpu.ibl.needs_bake(source)))
-    {
+        .filter(|gpu| gpu.device == *graph.device())
+        .map(|gpu| &gpu.ibl);
+    let environments = scene.environments(graph.device(), ibl);
+    if environments.needs_bake(view.id, ibl, |id| scene.camera_environment(id))? {
         let scratch = graph.transient(texture::ENVIRONMENT_BAKE, ibl::radiance_descriptor());
         graph.add_pass(PassId("3d.ibl_bake"), IBL_BAKE, &[], &[scratch]);
     }
@@ -290,7 +282,14 @@ pub(super) fn plan(
         scene.specialization(view.id, batches),
     );
     shared_plan.metadata.insert(spec);
-    renderer.plan_probe_capture(graph, view.id, PROBE_CAPTURE, first_declaration)?;
+    if environments.bake_view == Some(view.id) {
+        renderer.plan_probe_capture(
+            graph,
+            PROBE_CAPTURE,
+            first_declaration,
+            ibl::IblRenderer::planned_captures(ibl, environments.probes()),
+        )?;
+    }
     if let Some(step) = steps.empty_step {
         match step {
             CLEAR => {

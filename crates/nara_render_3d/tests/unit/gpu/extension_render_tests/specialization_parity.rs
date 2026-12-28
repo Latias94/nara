@@ -974,6 +974,10 @@ fn capture_scene() -> (World, Entity, Entity, Entity) {
     (world, eye, probe_id, lamp)
 }
 
+fn capture_cache(renderer: &mut Renderer) -> &mut crate::gpu::ibl::IblCache {
+    pass(renderer).gpu.as_mut().unwrap().ibl.cache_mut()
+}
+
 #[test]
 #[ignore = "requires a native Vulkan adapter"]
 fn policy_switch_preserves_published_and_half_captured_probes() {
@@ -994,11 +998,11 @@ fn policy_switch_preserves_published_and_half_captured_probes() {
         pixels
     };
     let published = draw(&mut r, &world);
-    assert!(pass(&mut r).gpu.as_ref().unwrap().ibl.has_capture(key));
+    assert!(capture_cache(&mut r).has_capture(key));
     world.get_mut::<Transform>(lamp).unwrap().translation = Vec3::splat(20.);
     propagate_scene(&mut world);
     pass(&mut r).set_specialization_policy(CoarseLighting);
-    assert!(pass(&mut r).gpu.as_ref().unwrap().ibl.has_capture(key));
+    assert!(capture_cache(&mut r).has_capture(key));
     assert!(
         draw(&mut r, &world) == published,
         "OnDemand snapshot changed without refresh"
@@ -1017,26 +1021,13 @@ fn policy_switch_preserves_published_and_half_captured_probes() {
     )
     .unwrap();
     assert!(draw(&mut r, &world) == published);
-    let pending = pass(&mut r)
-        .gpu
-        .as_ref()
-        .unwrap()
-        .ibl
-        .pending_capture_targets(key)
-        .unwrap();
+    let pending = capture_cache(&mut r).pending_capture_targets(key).unwrap();
     pass(&mut r).set_specialization_policy(CoarseLighting);
-    let ibl = &pass(&mut r).gpu.as_ref().unwrap().ibl;
+    let ibl = capture_cache(&mut r);
     assert!(pending.ptr_eq(&ibl.pending_capture_targets(key).unwrap()));
     assert_eq!(IblCache::plan_capture(Some(ibl), request).unwrap().1, 3..6);
     let updated = draw(&mut r, &world);
-    assert!(
-        !pass(&mut r)
-            .gpu
-            .as_ref()
-            .unwrap()
-            .ibl
-            .has_pending_capture(key)
-    );
+    assert!(!capture_cache(&mut r).has_pending_capture(key));
     assert_ne!(
         published[2080], updated[2080],
         "the moved lamp must change the refreshed reflection"
@@ -1053,7 +1044,7 @@ fn parity_six_face_capture_with_cookie_and_lightmap_without_recursion() {
     let first = parity.draw("probe-six-faces", &world, &views, false);
     for (r, _) in &mut parity.sides {
         let p = pass(r);
-        let ibl = &p.gpu.as_ref().unwrap().ibl;
+        let ibl = p.gpu.as_mut().unwrap().ibl.cache_mut();
         assert!(ibl.has_capture((world.id(), probe_id)));
         assert!(!ibl.has_pending_capture((world.id(), probe_id)));
         assert!(p.light_atlas_admission().unwrap().admitted_sources > 0);
@@ -1071,7 +1062,7 @@ fn parity_six_face_capture_with_cookie_and_lightmap_without_recursion() {
         .mode = crate::ReflectionCaptureMode::RealtimeAmortized { faces_per_frame: 3 };
     parity.draw("probe-refresh-start", &world, &views, false);
     for (r, copies) in &mut parity.sides {
-        let ibl = &pass(r).gpu.as_ref().unwrap().ibl;
+        let ibl = capture_cache(r);
         let targets = ibl
             .pending_capture_targets((world.id(), probe_id))
             .unwrap()

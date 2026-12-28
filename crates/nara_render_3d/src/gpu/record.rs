@@ -698,11 +698,11 @@ impl Gpu3dPass {
                     .texture
                     .ok_or(WgpuRenderError::DeviceLost)?;
                 let environments = capture.scene.environments(context.device, Some(&gpu.ibl));
-                for source in capture.scene.environment_sources(environments) {
-                    gpu.ibl
-                        .bake(context, source, scratch, environments.keys())?;
-                }
-                return Ok(());
+                return gpu
+                    .ibl
+                    .bake_environments(context, scratch, environments, |id| {
+                        capture.scene.camera_environment(id)
+                    });
             }
             schedule::SSR_DELTA => return gpu.apply_ssr_delta(context, view, pass),
             schedule::MSAA_SEED | schedule::SCENE_COLOR_COPY => {
@@ -813,11 +813,6 @@ impl Gpu3dPass {
                 &mut self.scene.instances,
                 self.lightmap_views.get_mut(),
             );
-            let environments = capture.scene.environments(context.device, Some(&gpu.ibl));
-            for request in environments.captures() {
-                gpu.ibl
-                    .restore_capture(context, request.key(), environments.keys())?;
-            }
             let instances = gpu.instances.upload(context, &mut self.scene.instances)?;
             capture.uploaded = Some(FrameData::upload(
                 context,
@@ -825,7 +820,7 @@ impl Gpu3dPass {
                 (
                     &self.scene.view(&capture.scene),
                     &gpu.lightmaps,
-                    &gpu.ibl,
+                    &mut gpu.ibl,
                     self.effects
                         .as_ref()
                         .map_or(&[][..], |e| e.lit_decals_snapshot()),
@@ -951,8 +946,9 @@ impl Gpu3dPass {
                         .iter()
                         .position(|&id| id == view.id)
                 {
-                    status.ambient_cube_grids = gpu.probe_buffer.ambient_counts[index];
-                    if gpu.probe_buffer.ambient_dropped & (1 << index) != 0 {
+                    let (count, dropped) = gpu.ibl.ambient_coverage(index);
+                    status.ambient_cube_grids = count;
+                    if dropped {
                         status.degrade(crate::Gi3dIssue::AmbientCubeBudget);
                     }
                 }

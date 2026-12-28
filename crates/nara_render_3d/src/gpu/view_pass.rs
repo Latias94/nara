@@ -251,7 +251,7 @@ impl Gpu3dPass {
         }
         self.finish_target(frame, true, true);
         if let Some(gpu) = &mut self.gpu {
-            gpu.ibl.submitted(frame);
+            gpu.ibl.finish_target(frame, true);
             gpu.images.finish_target(frame, true);
         }
         let pool = self.driven.pool.stats();
@@ -654,7 +654,12 @@ impl RenderViewPass for Gpu3dPass {
             gpu.pipelines
                 .capture_last_good(world, &mut self.scene.instances.last_good);
         }
-        self.extract_probe_lods(world, frames);
+        self.scene.reflection_extractor.capture_lods(
+            world,
+            frames,
+            self.gpu.as_mut().map(|gpu| &mut gpu.ibl),
+            &mut self.lod_views.probes,
+        );
         self.scene.instances.begin_extraction();
         self.driven.pool.prune(self.frame.saturating_add(1));
         let budget = world
@@ -727,7 +732,7 @@ impl RenderViewPass for Gpu3dPass {
                 .current()
                 .filter(|capture| capture.selected)
                 .map(|capture| Arc::clone(&capture.selection));
-            gpu.probe_buffer.clear_target();
+            gpu.ibl.begin_target();
         }
     }
 
@@ -785,7 +790,6 @@ impl RenderViewPass for Gpu3dPass {
             gpu.geometry.discard_recording();
             gpu.ibl.abort_frame();
             gpu.images.abort_frame();
-            gpu.probe_buffer.clear_target();
 
             gpu.commands.clear();
             gpu.shadow_commands.clear();
@@ -801,14 +805,9 @@ impl RenderViewPass for Gpu3dPass {
         }
         if let Some(gpu) = &mut self.gpu {
             gpu.images.finish_target(frame, submitted);
-            if submitted {
-                gpu.ibl.submitted(frame);
-            } else {
+            gpu.ibl.finish_target(frame, submitted);
+            if !submitted {
                 gpu.geometry.discard_recording();
-                gpu.ibl.discard(
-                    frame.target().logical_id(),
-                    Some(frame.presentation_stamp()),
-                );
             }
         }
     }

@@ -1,6 +1,6 @@
 use std::collections::HashMap;
 
-use crate::gpu::ibl::{CaptureKey, CaptureRequest, IblCache};
+use super::super::{CaptureRequest, cache::IblCache, capture::CaptureKey};
 use nara_core::Vec3;
 use nara_ecs::{Allow, CachedQuery, Disabled, Entity, EntityRef, World};
 use nara_render_data_3d::{ReflectionCapture3d, ReflectionCaptureMode};

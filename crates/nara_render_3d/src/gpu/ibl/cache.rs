@@ -40,7 +40,7 @@ pub(crate) const STORAGE: wgpu::TextureUsages = wgpu::TextureUsages::STORAGE_BIN
 pub(crate) const OUTPUT: wgpu::TextureUsages =
     SAMPLED.union(STORAGE).union(wgpu::TextureUsages::COPY_SRC);
 
-pub(in crate::gpu) fn max_slots(device: &wgpu::Device) -> usize {
+pub(super) fn max_slots(device: &wgpu::Device) -> usize {
     SpecularAtlas::max_slots(device) as usize
 }
 
@@ -206,7 +206,7 @@ impl AtmosphericEnvironment {
 
     // Freeze the admitted content for this extracted view across planning, recording and replay.
     // Camera identity only controls refresh cadence, never the atlas key.
-    pub(in crate::gpu) fn select(&self, cache: Option<&IblCache>) {
+    pub(super) fn select(&self, cache: Option<&IblCache>) {
         let Some(cache) = cache else {
             return;
         };
@@ -278,7 +278,7 @@ pub(in crate::gpu) enum IblSource<'a> {
 }
 
 impl IblSource<'_> {
-    pub(in crate::gpu) fn key(self) -> CacheKey {
+    pub(super) fn key(self) -> CacheKey {
         match self {
             Self::Hdr(map) => CacheKey::Hdr(map.content_hash()),
             Self::Ldr(image) => CacheKey::Ldr(image.content_hash()),
@@ -288,7 +288,7 @@ impl IblSource<'_> {
 }
 
 #[derive(Clone, PartialEq, Eq, Hash)]
-pub(in crate::gpu) enum CacheKey {
+pub(super) enum CacheKey {
     Hdr([u8; 32]),
     Ldr(ImageContentHash),
     Atmospheric([u8; 32]),
@@ -327,7 +327,7 @@ pub(crate) struct Fallback {
 
 #[derive(Clone)]
 pub(crate) struct CacheEntry {
-    pub(crate) key: CacheKey,
+    pub(super) key: CacheKey,
     pub(crate) maps: EnvironmentViews,
     pub(crate) atmosphere: Option<BakedAtmosphere>,
 }
@@ -362,13 +362,13 @@ pub(in crate::gpu) struct IblCache {
 }
 
 impl IblCache {
-    pub(in crate::gpu) fn begin_frame(&mut self) {
+    pub(super) fn begin_frame(&mut self) {
         self.abort_frame();
         self.recycle_orphaned_atmospheric();
         self.frame = self.frame.saturating_add(1);
     }
 
-    pub(in crate::gpu) fn prune_captures(
+    pub(super) fn prune_captures(
         &mut self,
         live_camera: impl Fn(&(WorldId, Entity)) -> bool,
         live_capture: impl Fn(CaptureKey) -> bool,
@@ -401,7 +401,7 @@ impl IblCache {
         }
     }
 
-    pub(in crate::gpu) fn abort_frame(&mut self) {
+    pub(super) fn abort_frame(&mut self) {
         self.staged.clear();
         self.captured.clear();
         self.recorded = Arc::clone(&self.published);
@@ -422,7 +422,7 @@ impl IblCache {
         Arc::make_mut(&mut self.recorded)
     }
 
-    pub(in crate::gpu) fn submitted(&mut self, frame: &RenderFramePacket) {
+    pub(super) fn submitted(&mut self, frame: &RenderFramePacket) {
         let stamp = Self::target_stamp(frame);
         if let Some(index) = self.staged.iter().position(|target| target.stamp == stamp) {
             // The next target's starting state is this target's completed state. A rejected
@@ -469,11 +469,7 @@ impl IblCache {
         self.stage(frame).recycled.pop()
     }
 
-    pub(in crate::gpu) fn discard(
-        &mut self,
-        target: RenderTarget,
-        stamp: Option<RenderPresentationStamp>,
-    ) {
+    pub(super) fn discard(&mut self, target: RenderTarget, stamp: Option<RenderPresentationStamp>) {
         // A recording rejection is reported before the next target starts. Later presentation
         // invalidations can only refer to products that have already been submitted.
         if self.staged.back().is_some_and(|pending| {
@@ -485,10 +481,7 @@ impl IblCache {
         }
     }
 
-    pub(in crate::gpu) fn discard_matching(
-        &mut self,
-        mut predicate: impl FnMut(RenderTarget) -> bool,
-    ) {
+    pub(super) fn discard_matching(&mut self, mut predicate: impl FnMut(RenderTarget) -> bool) {
         while self
             .staged
             .back()
@@ -505,7 +498,7 @@ impl IblCache {
         (frame.target().logical_id(), frame.presentation_stamp())
     }
 
-    pub(in crate::gpu) fn needs_bake(&self, source: IblSource<'_>) -> bool {
+    pub(super) fn needs_bake(&self, source: IblSource<'_>) -> bool {
         Self::needs_bake_at(&self.published, source)
     }
 
@@ -514,11 +507,7 @@ impl IblCache {
         !residency.entries.iter().any(|entry| entry.key == key)
     }
 
-    pub(in crate::gpu) fn slot(
-        &mut self,
-        frame: &RenderFramePacket,
-        source: IblSource<'_>,
-    ) -> Option<u32> {
+    pub(super) fn slot(&mut self, frame: &RenderFramePacket, source: IblSource<'_>) -> Option<u32> {
         self.touch(frame, source).map(|maps| maps.slot)
     }
 
@@ -546,7 +535,7 @@ impl IblCache {
         self.recorded.entries.back().map(|entry| &entry.maps)
     }
 
-    pub(in crate::gpu) fn bake(
+    pub(super) fn bake(
         &mut self,
         context: &mut RenderPassContext<'_>,
         source: IblSource<'_>,
@@ -629,7 +618,7 @@ impl IblCache {
         Ok(())
     }
 
-    pub(in crate::gpu) fn restore(
+    pub(super) fn restore(
         &mut self,
         context: &mut RenderPassContext<'_>,
         source: IblSource<'_>,
@@ -678,7 +667,7 @@ impl IblCache {
         Ok(true)
     }
 
-    pub(crate) fn reserve_slot(
+    pub(super) fn reserve_slot(
         &mut self,
         context: &mut RenderPassContext<'_>,
         target_environments: &HashSet<CacheKey>,
@@ -737,7 +726,7 @@ impl IblCache {
         Ok(slot)
     }
 
-    pub(in crate::gpu) fn bindings(
+    pub(super) fn bindings(
         &mut self,
         context: &mut RenderPassContext<'_>,
         source: Option<IblSource<'_>>,

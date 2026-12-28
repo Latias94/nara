@@ -348,7 +348,7 @@ impl IblCache {
         })
     }
 
-    pub(in crate::gpu) fn restore_capture(
+    pub(super) fn restore_capture(
         &mut self,
         context: &mut RenderPassContext<'_>,
         capture: CaptureKey,

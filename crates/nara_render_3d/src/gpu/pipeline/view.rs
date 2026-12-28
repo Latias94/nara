@@ -8,12 +8,11 @@ use super::{
 use crate::gpu::{
     fog::froxel_lut_layout,
     frame::{SHADOW_UNIFORM_SIZE, SURFACE_VIEW_BINDING, SurfaceView},
-    ibl::VIEW_LAYOUT_ENTRIES,
+    ibl::{ProbeBufferLayout, VIEW_LAYOUT_ENTRIES},
     instances::DrawData,
     lighting::LightData,
     local_shadows::TileData,
     motion::{self, MotionUniform},
-    reflections::ProbeBufferLayout,
     scene::ViewData,
 };
 use nara_render_core::gpu::{sampler_layout_entry, texture_layout_entry};

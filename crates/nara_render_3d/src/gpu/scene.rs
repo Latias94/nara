@@ -30,14 +30,13 @@ use super::{
     batch::ViewDraws,
     clusters::ClusterView,
     fog::ViewFog,
-    ibl::{AtmosphericEnvironment, IblCache, IblSource},
+    ibl::{
+        AmbientCube, AmbientExtractor, AmbientGridIssues, AtmosphericEnvironment, Environments,
+        IblRenderer, IblSource, IrradianceExtractor, IrradianceProbe, Probe, ReflectionExtractor,
+    },
     instances::{Draw, InstanceTable, pack_outline_color},
     lighting::{SceneLights, ViewLights},
     lod::LodViews,
-    reflections::{
-        AmbientCube, AmbientExtractor, Environments, IrradianceExtractor, IrradianceProbe, Probe,
-        ReflectionExtractor,
-    },
     shadows::CASCADE_COUNT,
 };
 
@@ -140,7 +139,7 @@ pub(super) struct CapturedScene {
     probes: Vec<Probe>,
     pub(super) irradiance_probes: Vec<IrradianceProbe>,
     pub(super) ambient_cubes: Vec<AmbientCube>,
-    pub(super) ambient_issues: super::reflections::AmbientGridIssues,
+    pub(super) ambient_issues: AmbientGridIssues,
 }
 
 impl CapturedScene {
@@ -727,7 +726,7 @@ impl CapturedScene {
     pub(super) fn environments(
         &self,
         device: &wgpu::Device,
-        ibl: Option<&IblCache>,
+        ibl: Option<&IblRenderer>,
     ) -> &Environments {
         self.environments.get_or_init(|| {
             Environments::new(
@@ -738,13 +737,6 @@ impl CapturedScene {
                 ibl,
             )
         })
-    }
-
-    pub(super) fn environment_sources<'a>(
-        &'a self,
-        environments: &'a Environments,
-    ) -> impl Iterator<Item = IblSource<'a>> {
-        environments.sources(|id| self.camera_environment(id))
     }
 
     pub(super) fn view_fog(&self, id: RenderViewId, camera: ViewGeometry) -> ViewFog {

@@ -20,13 +20,12 @@ use super::{
     batch::ViewDraws,
     clusters::{ClusterGrid, ClusterLists},
     fog::froxel_lut_entry,
-    ibl::{IblBindings, IblCache},
+    ibl::{IblBindings, IblRenderer, ProbeBinding},
     lighting::{LightData, ViewLights},
     lightmap::LightmapCache,
     local_shadows::{AtlasLayout, LocalShadows, MAX_TILES, TileData},
     material::{ImageBindings, SurfaceData},
     pipeline::{PbrViewLayoutKey, PbrViewPass, Pipelines},
-    reflections::ProbeBinding,
     scene::{Background, Scene},
     shadows::CASCADE_COUNT,
 };
@@ -235,7 +234,7 @@ impl FrameData {
         (scene, lightmaps, ibl, decals): (
             &Scene,
             &LightmapCache,
-            &IblCache,
+            &mut IblRenderer,
             &[nara_render_data_3d::LitDecalItem3d],
         ),
         view_draws: &ViewDraws,
@@ -256,6 +255,7 @@ impl FrameData {
         let uniform_alignment = limits.min_uniform_buffer_offset_alignment as usize;
         let storage_alignment = limits.min_storage_buffer_offset_alignment as usize;
         let environments = scene.environments(context.device, Some(ibl));
+        let ready_probes = ibl.resolve_probes(context, environments)?;
         let empty_clusters = append(bytes, bytemuck::bytes_of(&0u32), storage_alignment)?;
         let empty_tiles = append_storage(bytes, bytemuck::bytes_of(&TileData::zeroed()), &limits)?;
 
@@ -360,8 +360,8 @@ impl FrameData {
             data.camera_world_origin = origin.extend(0.0).to_array();
             data.reflection_view[0] = view_index as u32;
             let view_mask = 1 << view_index;
-            let probes = environments
-                .ready_probes(ibl)
+            let probes = ready_probes
+                .clone()
                 .enumerate()
                 .filter(|(_, probe)| probe.views() & view_mask != 0);
             let has_lights = !local_lights.is_empty();
