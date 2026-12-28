@@ -664,19 +664,24 @@ impl From<PrefabError> for DeliveryError {
     }
 }
 
-// A cache from a gameplay-enabled host can also be opened by a stock Cook build.
+// ADR-015 sets the AI product ceiling independently of the codec's wire limits.
+const _: () = assert!(
+    nara_asset::NpakEntryKind::AiBundle
+        .default_max_product_bytes()
+        .unwrap()
+        == crate::AI_BUNDLE_MAX_BYTES
+);
 #[cfg(feature = "gameplay")]
-const MAX_GAMEPLAY_COOKED_BYTES: usize = nara_gameplay::GameplayLimits::MAX.max_cooked_bytes;
-#[cfg(not(feature = "gameplay"))]
-const MAX_GAMEPLAY_COOKED_BYTES: usize = 16 * 1024 * 1024;
+const _: () = assert!(
+    nara_asset::NpakEntryKind::Gameplay
+        .default_max_product_bytes()
+        .unwrap()
+        == nara_gameplay::GameplayLimits::MAX.max_cooked_bytes
+);
 
 /// Format limits apply equally to external tools and cached imports.
 pub(crate) fn product_byte_limit(kind: nara_asset::NpakEntryKind) -> Option<usize> {
-    match kind {
-        nara_asset::NpakEntryKind::AiBundle => Some(crate::AI_BUNDLE_MAX_BYTES),
-        nara_asset::NpakEntryKind::Gameplay => Some(MAX_GAMEPLAY_COOKED_BYTES),
-        _ => None,
-    }
+    kind.default_max_product_bytes()
 }
 
 fn raw_primary_forbidden(

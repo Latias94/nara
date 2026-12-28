@@ -61,10 +61,18 @@ impl ImportCache {
         &self,
         policy: ImportCacheGcPolicy,
     ) -> io::Result<Option<ImportCacheGcReport>> {
+        self.try_prune_until(policy, || false)
+    }
+
+    pub(crate) fn try_prune_until(
+        &self,
+        policy: ImportCacheGcPolicy,
+        stop: impl FnMut() -> bool,
+    ) -> io::Result<Option<ImportCacheGcReport>> {
         let Some(directory) = missing_as_none(self.directory(false))? else {
             return Ok(Some(ImportCacheGcReport::default()));
         };
-        try_prune_directory(directory, policy)
+        try_prune_directory(directory, policy, stop)
     }
 }
 
@@ -78,12 +86,13 @@ pub fn prune_shared_ddc(
     let Some(directory) = open_shared_ddc_dir(dir, false)? else {
         return Ok(ImportCacheGcReport::default());
     };
-    Ok(try_prune_directory(directory, policy)?.unwrap_or_default())
+    Ok(try_prune_directory(directory, policy, || false)?.unwrap_or_default())
 }
 
 fn try_prune_directory(
     mut directory: SourceDirectory,
     policy: ImportCacheGcPolicy,
+    mut stop: impl FnMut() -> bool,
 ) -> io::Result<Option<ImportCacheGcReport>> {
     let mut report = ImportCacheGcReport::default();
     let lock = coordination_file(&directory)?;
@@ -93,7 +102,13 @@ fn try_prune_directory(
         Err(TryLockError::Error(error)) => return Err(error),
     }
     let mut candidates = Vec::new();
+    if stop() {
+        return Err(io::ErrorKind::Interrupted.into());
+    }
     for entry in directory.read_dir()? {
+        if stop() {
+            return Err(io::ErrorKind::Interrupted.into());
+        }
         if entry.name == LOCK_FILE {
             continue;
         }
@@ -123,10 +138,11 @@ fn try_prune_directory(
         policy,
         SystemTime::now(),
         &mut report,
+        stop,
         |candidate| {
             directory.remove_file_entry(&candidate.name, candidate.entry, candidate.staging)
         },
-    );
+    )?;
     Ok(Some(report))
 }
 
@@ -135,8 +151,12 @@ fn sweep(
     policy: ImportCacheGcPolicy,
     now: SystemTime,
     report: &mut ImportCacheGcReport,
+    mut stop: impl FnMut() -> bool,
     mut remove: impl FnMut(&Candidate) -> io::Result<bool>,
-) {
+) -> io::Result<()> {
+    if stop() {
+        return Err(io::ErrorKind::Interrupted.into());
+    }
     let mut retained: u128 = candidates
         .iter()
         .map(|candidate| u128::from(candidate.entry.bytes))
@@ -150,6 +170,9 @@ fn sweep(
         ))
     });
     for candidate in candidates {
+        if stop() {
+            return Err(io::ErrorKind::Interrupted.into());
+        }
         let age = now.duration_since(candidate.entry.modified).ok();
         let eligible = if candidate.staging {
             age.is_some_and(|age| age >= STAGING_GRACE)
@@ -177,6 +200,7 @@ fn sweep(
     }
     report.retained_bytes = retained.try_into().unwrap_or(u64::MAX);
     report.reclaimed_bytes = reclaimed.try_into().unwrap_or(u64::MAX);
+    Ok(())
 }
 
 fn is_bundle_filename(name: &str) -> bool {

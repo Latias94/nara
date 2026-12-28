@@ -956,14 +956,17 @@ impl SegmentedArchive {
             self.start(request, sink);
         }
         let result = poll_fn(|context| {
-            let mut state = waiter.state.lock().unwrap_or_else(PoisonError::into_inner);
-            match &state.result {
-                Some(result) => Poll::Ready(result.clone()),
-                None => {
-                    state.waker = Some(context.waker().clone());
-                    Poll::Pending
+            // Both cloning and dropping a Waker can invoke executor code.
+            let waker = context.waker().clone();
+            let previous = {
+                let mut state = waiter.state.lock().unwrap_or_else(PoisonError::into_inner);
+                if let Some(result) = &state.result {
+                    return Poll::Ready(result.clone());
                 }
-            }
+                state.waker.replace(waker)
+            };
+            drop(previous);
+            Poll::Pending
         })
         .await;
         drop(subscription);

@@ -4,10 +4,7 @@ use std::{
 };
 
 #[cfg(feature = "cook")]
-use std::{
-    path::Path,
-    time::{Duration, Instant},
-};
+use std::{path::Path, time::Duration};
 
 use crate::{
     AssetDependencyEdge, AssetId, AssetProductRef, ImportContext, ImportedBundle, ImporterRegistry,
@@ -195,9 +192,9 @@ impl ProjectImports {
             && let Some(cache) = disk.open(root)
         {
             const DEV_CACHE_LOCK_TIMEOUT: Duration = Duration::from_millis(500);
-            let deadline = Instant::now() + DEV_CACHE_LOCK_TIMEOUT;
-            let mut stop = || Instant::now() >= deadline;
+            let mut stop = || false;
             let mut options = ImportCacheOptions::new(&mut stop);
+            options.lock_timeout = Some(DEV_CACHE_LOCK_TIMEOUT);
             match cache.get_or_import_bundle_observed_with_options(
                 &self.registry,
                 bytes,
@@ -215,19 +212,20 @@ impl ProjectImports {
                 Err(ImportCacheError::Produce(source)) => {
                     return Err(ProjectImportError::ImportProduct { reference, source });
                 }
-                Err(ImportCacheError::Io(source))
-                    if source.kind() == std::io::ErrorKind::Interrupted =>
-                {
-                    // A preview can still import directly while another process holds the cache.
-                }
                 Err(ImportCacheError::Io(source)) => {
                     return Err(ProjectImportError::ReadProduct { reference, source });
                 }
             }
         }
-        self.registry
+        let (bundle, dependencies) = self
+            .registry
             .import_with_dependencies(bytes, context)
-            .map_err(|source| ProjectImportError::ImportProduct { reference, source })
+            .map_err(|source| ProjectImportError::ImportProduct { reference, source })?;
+        for product in bundle.products() {
+            crate::importer::check_product_size(product.kind, product.bytes.len(), None)
+                .map_err(|source| ProjectImportError::ReadProduct { reference, source })?;
+        }
+        Ok((bundle, dependencies))
     }
 
     pub fn handles(&self, record: &crate::AssetRecord) -> bool {
@@ -238,6 +236,8 @@ impl ProjectImports {
 
     fn slot(&self, id: AssetId) -> BundleSlot {
         const MAX_RESIDENT_BUNDLES: usize = 16;
+        // This is a soft cap. Active slots must stay discoverable by concurrent callers.
+        let mut retired = Vec::new();
         let mut slots = self.bundles.lock().unwrap_or_else(PoisonError::into_inner);
         let slot = match slots.iter().position(|(asset, _)| *asset == id) {
             Some(position) => {
@@ -255,9 +255,11 @@ impl ProjectImports {
             else {
                 break;
             };
-            slots.remove(idle);
+            retired.push(slots.remove(idle).expect("idle slot exists"));
         }
         slots.push_back((id, Arc::clone(&slot)));
+        drop(slots);
+        drop(retired);
         slot
     }
 }
