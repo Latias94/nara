@@ -310,6 +310,12 @@ pub struct RenderReport {
 }
 
 impl RenderReport {
+    /// Renderer owner identity that produced this submission report.
+    #[cfg(feature = "gpu-resource-stats")]
+    pub fn telemetry_owner(&self) -> u64 {
+        self.telemetry_owner
+    }
+
     /// Complete allocation and upload evidence, when instrumentation was compiled in.
     pub fn resource_work(&self) -> Option<&WgpuNativeWorkStats> {
         cfg!(feature = "gpu-resource-stats").then_some(&self.work)
