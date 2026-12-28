@@ -9,7 +9,7 @@ use std::{
     time::Duration,
 };
 
-use kira::{Decibels, Frame, effect::Effect, info::Info};
+use kira::{Frame, effect::Effect, info::Info};
 
 use crate::{
     AudioError, AudioMixer, BusEffectConfig, FilterMode,
@@ -125,6 +125,7 @@ pub(super) struct SendPool {
 }
 
 struct SendSlot {
+    config: ReverbSendConfig,
     gain: Arc<std::sync::atomic::AtomicU32>,
     effects: EffectChainControl,
     revision: Arc<AtomicU64>,
@@ -175,6 +176,7 @@ impl SendPool {
                 gain: gain.clone(),
             }));
             slots.push(SendSlot {
+                config: ReverbSendConfig::default(),
                 gain,
                 effects,
                 revision,
@@ -204,6 +206,11 @@ impl SendPool {
         )
     }
 
+    pub(super) fn set_active_buses(&self, count: usize, used: &[bool]) {
+        if let Some(routing) = &self.routing {
+            routing.set_active_buses(count, used);
+        }
+    }
     pub(super) fn publish_bus(&self, index: usize, parent: Option<usize>) {
         if let Some(routing) = &self.routing {
             routing.publish_bus(index, parent);
@@ -216,6 +223,16 @@ impl SendPool {
 
     pub(super) fn contains(&self, id: &AudioSendId) -> bool {
         self.names.contains_key(id)
+    }
+
+    pub(super) fn definitions(&self) -> Vec<crate::ReverbSendDef> {
+        self.names
+            .iter()
+            .map(|(name, &i)| crate::ReverbSendDef {
+                name: name.to_string(),
+                config: self.slots[i].config,
+            })
+            .collect()
     }
 
     pub(super) fn names(&self) -> impl Iterator<Item = &AudioSendId> {
@@ -258,6 +275,7 @@ impl SendPool {
         slot.effects.configure(&configs[start..], format, || {
             send_input(routing, index, revision)
         });
+        slot.config = config;
         slot.gain.store(config.gain.to_bits(), Ordering::Release);
         self.names.insert(id, index);
         Ok(())
@@ -286,7 +304,7 @@ impl SendPool {
             .ok_or_else(|| AudioError::UnknownSend(id.clone()))
     }
 
-    fn route_named(&self, name: &str) -> Option<(usize, u64)> {
+    pub(super) fn route_named(&self, name: &str) -> Option<(usize, u64)> {
         let &index = self.names.get(name)?;
         Some((index, self.slots[index].revision.load(Ordering::Relaxed)))
     }
@@ -370,7 +388,7 @@ impl AudioMixer {
             .remove(id, self.master.effects.budget().format())?;
         for bus in self.buses.values_mut() {
             if let Some(routes) = &mut bus.send_routes {
-                routes.set(slot, revision, Decibels::SILENCE, tween(Duration::ZERO));
+                routes.set(slot, revision, 0., tween(Duration::ZERO));
             }
         }
         Ok(())
@@ -391,7 +409,7 @@ impl AudioMixer {
         self.sound_bus(bus)?
             .send_routes
             .as_mut()
-            .and_then(|routes| routes.set(slot, revision, decibels(level), tween(fade)))
+            .and_then(|routes| routes.set(slot, revision, level, tween(fade)))
             .ok_or_else(|| AudioError::MissingSendRoute {
                 bus: bus.clone(),
                 send: send.clone(),

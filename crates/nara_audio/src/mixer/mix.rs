@@ -1,123 +1,387 @@
-use std::time::Duration;
-
-use crate::{
-    AudioBusId, AudioError, AudioMixAsset, AudioMixSnapshot, AudioMixer, AudioSendId, BusDucking,
-    MAX_AUDIO_BUSES, dsp::chain_memory_bytes,
-};
-
-use super::tween;
+use super::{plan::*, *};
+use crate::{AudioBusDef, AudioGraphError, AudioMixAsset, AudioMixSnapshot};
+use std::sync::atomic::AtomicU32;
 
 impl AudioMixer {
-    /// Installs a mix's sends and buses and applies its master settings. Existing buses keep
-    /// their routes to parents, active voices, pause, mute, and solo state. Matching insert chains
-    /// keep their DSP history. Sends omitted from the mix are removed, and omitted send levels on
-    /// declared buses are set to silence.
-    pub fn apply_mix(&mut self, mix: &AudioMixAsset) -> Result<(), AudioError> {
-        let source = mix.source();
-        let new_buses = source
-            .buses
-            .iter()
-            .filter(|bus| !self.buses.contains_key(bus.name.as_str()))
-            .count();
-        if self.buses.len() + new_buses > MAX_AUDIO_BUSES {
-            return Err(AudioError::BusCapacity);
+    /// Runtime topology edits start with the latest control targets. A dry mixer
+    /// enters the same compiled schedule when it receives its first sidechain.
+    pub(super) fn live_source(&self) -> crate::AudioMixSource {
+        let mut source = self
+            .graph
+            .as_ref()
+            .map(|g| g.graph.source.clone())
+            .unwrap_or_default();
+        let effects = |m: &BusMix| {
+            m.effects
+                .controls
+                .iter()
+                .map(|c| c.config())
+                .collect::<Vec<_>>()
+        };
+        source.master.volume = self.master.settings.volume;
+        source.master.profile = Some(self.profile);
+        source.master.effects = effects(&self.master);
+        source.reverb_sends = self.sends.definitions();
+        // Snapshot validation belongs to the asset passed to the snapshot API.
+        source.snapshots.clear();
+        for (id, bus) in &self.buses {
+            let def = if let Some(def) = source.buses.iter_mut().find(|b| b.name == id.as_str()) {
+                def
+            } else {
+                source.buses.push(AudioBusDef {
+                    name: id.to_string(),
+                    parent: bus.parent.to_string(),
+                    ..Default::default()
+                });
+                source.buses.last_mut().unwrap()
+            };
+            def.effects = effects(&bus.mix);
+            def.volume = bus.settings().volume;
+            def.send_levels.clear();
+            if let Some(routes) = &bus.send_routes {
+                for send in &source.reverb_sends {
+                    if let Some((index, _)) = self.sends.route_named(&send.name)
+                        && routes.levels[index] != 0.
+                    {
+                        def.send_levels
+                            .insert(send.name.clone(), routes.levels[index]);
+                    }
+                }
+            }
         }
-        if source.sends.len() > self.sends.capacity() {
+        if let Some(g) = &self.graph {
+            for aux in &mut source.auxes {
+                let mix = &g.auxes[aux.name.as_str()];
+                aux.effects = effects(mix);
+                aux.volume = mix.settings.volume;
+            }
+        }
+        source
+    }
+
+    /// Validate the complete replacement before publishing any controls. A structural
+    /// revision owns independent processors and delay lines through retirement.
+    pub fn apply_mix(&mut self, mix: &AudioMixAsset) -> Result<(), AudioError> {
+        let mut source = mix.source().clone();
+        if source.reverb_sends.len() > self.sends.capacity() {
             return Err(AudioError::SendTrackCapacity);
         }
-
-        self.reap_dsp();
-        let budget = self.master.effects.budget();
-        let format = budget.format();
-        let mut requested = self
-            .master
-            .effects
-            .replacement_bytes(&source.master_effects, format);
-        for bus in &source.buses {
-            let bytes = if let Some(existing) = self.buses.get(bus.name.as_str()) {
-                existing.mix.effects.replacement_bytes(&bus.effects, format)
-            } else {
-                chain_memory_bytes(bus.effects.iter().copied(), format)
-            };
-            requested = requested.saturating_add(bytes);
+        for (id, bus) in &self.buses {
+            if source.buses.iter().any(|b| b.name == id.as_str()) {
+                continue;
+            }
+            if DEFAULT_BUSES.contains(id) {
+                source.buses.push(AudioBusDef {
+                    name: id.to_string(),
+                    ..Default::default()
+                });
+                continue;
+            }
+            if bus.authored {
+                if self.pool.lock().unwrap().has_voice(bus.index) {
+                    return Err(
+                        AudioGraphError::InvalidParameter("removed bus has live voices").into(),
+                    );
+                }
+                continue;
+            }
+            source.buses.push(AudioBusDef {
+                name: id.to_string(),
+                parent: bus.parent.to_string(),
+                volume: bus.settings().volume,
+                effects: bus
+                    .mix
+                    .effects
+                    .controls
+                    .iter()
+                    .map(|c| c.config())
+                    .collect(),
+                ..Default::default()
+            });
         }
-        for send in &source.sends {
+        if source.buses.len() > MAX_AUDIO_BUSES {
+            return Err(AudioError::BusCapacity);
+        }
+        let graph = AudioMixGraph::compile(&source)?;
+        self.install_graph(graph)
+    }
+    pub(super) fn install_graph(&mut self, graph: AudioMixGraph) -> Result<(), AudioError> {
+        self.reap_dsp();
+        let budget = self.master.effects.budget().clone();
+        let format = budget.format();
+        let source = &graph.source;
+        let same = self
+            .graph
+            .as_ref()
+            .is_some_and(|g| g.format == format && g.graph.matches_layout(&graph));
+        let plan = graph.prepare(format.sample_rate()).map_err(|e| match e {
+            AudioGraphError::DspBudgetExceeded {
+                required,
+                available,
+            } => AudioError::DspMemoryBudgetExceeded {
+                requested_bytes: required,
+                limit_bytes: available,
+            },
+            e => e.into(),
+        })?;
+        let mut requested = if same { 0 } else { plan.dsp_bytes };
+        for send in &source.reverb_sends {
             requested = requested.saturating_add(self.sends.replacement_bytes(
                 &send.name,
                 send.config,
                 format,
             ));
         }
-        budget.check(requested)?;
-
+        let mut muted = false;
+        if let Err(error) = budget.check(requested) {
+            let Some(old) = &self.graph else {
+                return Err(error);
+            };
+            // The replacement must fit by itself before asking for the active
+            // storage back. Never allocate the second set of delay lines first.
+            if same
+                || old.format != format
+                || budget.check(requested.saturating_sub(old.bytes)).is_err()
+            {
+                return Err(error);
+            }
+            let ack = old.exchange.clone();
+            ack.store(RELEASE, Ordering::Release);
+            self.backend.graph_boundary(format.sample_rate());
+            #[cfg(not(target_family = "wasm"))]
+            if self.output() == AudioOutput::Device {
+                let until = std::time::Instant::now() + Duration::from_millis(20);
+                while ack.load(Ordering::Acquire) == RELEASE && std::time::Instant::now() < until {
+                    std::thread::yield_now();
+                }
+            }
+            if ack
+                .compare_exchange(RELEASE, RUNNING, Ordering::AcqRel, Ordering::Acquire)
+                .is_ok()
+            {
+                return Err(error);
+            }
+            while ack.load(Ordering::Acquire) == RELEASING {
+                std::hint::spin_loop();
+            }
+            self.graph_sender.reap();
+            muted = true;
+        }
+        let exchange = Arc::new(AtomicU32::new(RUNNING));
+        let params = graph.parameters(format.sample_rate());
+        let mut prepared = None;
+        let mut controls = BTreeMap::new();
+        let mut reductions = BTreeMap::new();
+        // Only the dry bus indices cross the voice/plan boundary. Keep live
+        // slots stable and recycle holes without growing the render arena.
+        let mut slots = BTreeMap::new();
+        let mut used = [false; MAX_AUDIO_BUSES];
+        for b in &source.buses {
+            if let Some(bus) = self.buses.get(b.name.as_str()) {
+                slots.insert(b.name.clone(), bus.index);
+                used[bus.index] = true;
+            }
+        }
+        let mut vacant = used
+            .iter()
+            .enumerate()
+            .filter_map(|(i, &taken)| (!taken).then_some(i));
+        for b in &source.buses {
+            slots
+                .entry(b.name.clone())
+                .or_insert_with(|| vacant.next().expect("validated bus count"));
+        }
+        for &index in slots.values() {
+            used[index] = true;
+        }
+        let count = slots.values().max().copied().unwrap_or_default() + 1;
+        if !same {
+            let mut nodes = Vec::with_capacity(graph.names.len());
+            for (i, name) in graph.names.iter().enumerate() {
+                let mut effects = vec![];
+                let mut mix = BusMix::new(&mut effects, ChainKind::Bus, None, &budget);
+                if name == "master" {
+                    effects.pop();
+                    mix.meter = self.master.meter.clone();
+                }
+                let slot = slots.get(name).copied();
+                if let Some(bus) = self.buses.get(name.as_str()) {
+                    mix.settings = bus.settings();
+                }
+                mix.effects.configure(graph.effects(name), format, || None);
+                let reduction = Arc::new(AtomicU32::new(1f32.to_bits()));
+                reductions.insert(name.clone(), reduction.clone());
+                nodes.push(PlanNode {
+                    slot,
+                    effects,
+                    tap: None,
+                    gains: mix.fader.gains.clone(),
+                    direct: Delay::new(plan.inputs[i]),
+                    incoming: plan.routes(&graph, i, &params),
+                    pre: [Frame::ZERO; BLOCK_FRAMES],
+                    post: [Frame::ZERO; BLOCK_FRAMES],
+                    reduction,
+                });
+                controls.insert(AudioBusId::new(name.clone()), mix);
+            }
+            let (tx, updates) = crate::handoff::handoff();
+            let active = ActiveGraph {
+                exchange: exchange.clone(),
+                fade_in: if muted {
+                    (format.sample_rate() / 200).max(1) as usize
+                } else {
+                    0
+                },
+                format,
+                budget: budget.clone(),
+                nodes,
+                order: graph.order.clone(),
+                count,
+                updates,
+                targets: None,
+                ramp: 0,
+                latency: plan.latency_frames,
+                align: vec![Frame::ZERO; MAX_LATENCY],
+                elapsed: 0,
+                _memory: budget.reserve(plan.scratch),
+            };
+            prepared = Some((tx, Box::new(active)));
+        }
+        if !muted && budget.format() != format {
+            return Err(AudioGraphError::InvalidParameter("stale render format").into());
+        }
+        // All fallible resource checks are complete. Slot indices remain stable for live voices.
+        if let Some((_, active)) = &mut prepared {
+            self.buses.retain(|id, _| slots.contains_key(id.as_str()));
+            for (name, node) in graph.names.iter().zip(&mut active.nodes) {
+                let Some(index) = node.slot else { continue };
+                let def = source.buses.iter().find(|b| &b.name == name).unwrap();
+                let parent_index = slots.get(&def.parent).copied();
+                let parent = AudioBusId::new(def.parent.clone());
+                let (tap, send_routes) = self.sends.bus_routes(index, parent_index).unzip();
+                let mix = controls.remove(name.as_str()).unwrap();
+                if let Some(bus) = self.buses.get_mut(name.as_str()) {
+                    bus.parent = parent;
+                    bus.mix = mix;
+                    bus.send_routes = send_routes;
+                } else {
+                    let pause = PauseGate::new(self.paused.clone(), self.clock.clone(), None);
+                    let voices = VoiceSlots::new(
+                        self.render.0.clone(),
+                        self.pool.clone(),
+                        index,
+                        pause,
+                        true,
+                        tap.as_ref().map(|t| t.voice_bus(&budget)),
+                    );
+                    self.buses.insert(
+                        AudioBusId::new(name.clone()),
+                        AudioBus {
+                            authored: true,
+                            mix,
+                            parent,
+                            voices,
+                            index,
+                            send_routes,
+                        },
+                    );
+                }
+                node.tap = tap;
+            }
+            self.sends.set_active_buses(count, &used);
+            self.active.store(count, Ordering::Release);
+            self.master = controls.remove("master").unwrap();
+            self.refresh_routes();
+        }
         let obsolete: Vec<_> = self
             .sends
             .names()
-            .filter(|id| {
-                source
-                    .sends
-                    .binary_search_by(|send| send.name.as_str().cmp(id.as_str()))
-                    .is_err()
-            })
+            .filter(|id| !source.reverb_sends.iter().any(|s| s.name == id.as_str()))
             .cloned()
             .collect();
         for id in obsolete {
             self.remove_reverb_send(&id)?;
         }
-        for send in &source.sends {
+        for send in &source.reverb_sends {
             self.sends
                 .configure(AudioSendId::new(send.name.clone()), send.config, format)?;
         }
-        let send_names: Vec<_> = source
-            .sends
-            .iter()
-            .map(|send| AudioSendId::new(send.name.clone()))
-            .collect();
         for bus in &source.buses {
             let id = AudioBusId::new(bus.name.clone());
-            if let Some(existing) = self.buses.get_mut(&id) {
-                existing
-                    .mix
-                    .effects
-                    .configure(&bus.effects, format, || None);
+            for send in &source.reverb_sends {
+                let level = bus.send_levels.get(&send.name).copied().unwrap_or_default();
+                self.set_bus_send_level(
+                    &id,
+                    &AudioSendId::new(send.name.clone()),
+                    level,
+                    Duration::ZERO,
+                )?;
+            }
+        }
+        for name in &graph.names {
+            let id = AudioBusId::new(name.clone());
+            let volume = source.node_defaults(name).0;
+            let m = if !same && controls.contains_key(&id) {
+                controls.get_mut(&id).unwrap()
             } else {
-                self.install_bus(id.clone(), &AudioBusId::MASTER, &bus.effects, format)?;
+                self.mix_mut(&id)?
+            };
+            if same {
+                m.effects.configure(graph.effects(name), format, || None);
             }
-            self.set_bus_volume(&id, bus.volume)?;
-            for send in &send_names {
-                let level = bus
-                    .send_levels
-                    .get(send.as_str())
-                    .copied()
-                    .unwrap_or_default();
-                self.set_bus_send_level(&id, send, level, Duration::ZERO)?;
-            }
+            m.settings.volume = volume;
+            m.apply_gain(Some(if same {
+                Duration::from_millis(10)
+            } else {
+                Duration::ZERO
+            }));
         }
-        for bus in &source.buses {
-            let ducking = bus.ducking.as_ref().map(|ducking| BusDucking {
-                trigger: AudioBusId::new(ducking.trigger.clone()),
-                threshold: ducking.threshold,
-                duck_gain: ducking.duck_gain,
-                attack: Duration::from_secs_f64(f64::from(ducking.attack_ms) / 1000.0),
-                release: Duration::from_secs_f64(f64::from(ducking.release_ms) / 1000.0),
+        if let Some(profile) = source.master.profile {
+            self.set_mastering_profile(profile)?;
+        } else if matches!(self.profile, MasteringProfile::Custom(_)) {
+            self.set_mastering_profile(MasteringProfile::Measurement)?;
+        }
+        self.configure_admission(source);
+        if let Some((updates, active)) = prepared {
+            let generation = self.graph.as_ref().map_or(1, |g| g.generation + 1);
+            self.graph = Some(GraphControls {
+                exchange,
+                bytes: plan.dsp_bytes,
+                graph,
+                format,
+                updates,
+                reductions,
+                auxes: controls,
+                generation,
             });
-            self.set_bus_ducking(&AudioBusId::new(bus.name.clone()), ducking)?;
+            self.graph_sender.publish(active);
+        } else {
+            let g = self.graph.as_mut().unwrap();
+            g.graph = graph;
+            g.updates.publish(Box::new(RouteUpdate(params)));
         }
-        self.master
-            .effects
-            .configure(&source.master_effects, format, || None);
-        self.set_bus_volume(&AudioBusId::MASTER, source.master_volume)?;
-        if source.master_limiter.is_none()
-            && matches!(
-                self.profile,
-                crate::MasteringProfile::ProductionSafe | crate::MasteringProfile::LowLatency
-            )
-        {
-            return Ok(());
-        }
-        self.set_master_limiter(source.master_limiter)
+        Ok(())
     }
-
+    pub fn graph_generation(&self) -> u64 {
+        self.graph.as_ref().map_or(0, |g| g.generation)
+    }
+    pub fn sidechain_gain(&self, name: &str) -> Option<f32> {
+        Some(f32::from_bits(
+            self.graph
+                .as_ref()?
+                .reductions
+                .get(name)?
+                .load(Ordering::Relaxed),
+        ))
+    }
+    pub(super) fn sync_graph(&mut self) -> Result<(), AudioError> {
+        if let Some(g) = &self.graph
+            && g.format != self.master.effects.budget().format()
+        {
+            self.install_graph(AudioMixGraph::compile(&self.live_source())?)?;
+        }
+        Ok(())
+    }
     /// Tweens the named snapshot's sparse overrides on the render clock. Checks that every
     /// referenced control exists and each targeted insert matches the mix before sending updates.
     pub fn transition_to_snapshot(
@@ -129,6 +393,14 @@ impl AudioMixer {
         let snapshot = mix
             .snapshot(snapshot_name)
             .ok_or_else(|| AudioError::UnknownSnapshot(snapshot_name.to_owned()))?;
+        self.apply_snapshot(mix, snapshot, duration)
+    }
+    pub(super) fn apply_snapshot(
+        &mut self,
+        mix: &AudioMixAsset,
+        snapshot: &AudioMixSnapshot,
+        duration: Duration,
+    ) -> Result<(), AudioError> {
         self.check_snapshot_targets(mix, snapshot)?;
         let transition = tween(duration);
 
@@ -145,6 +417,9 @@ impl AudioMixer {
                 bus.apply_gain(Some(duration));
             }
             for (&index, effect) in &target.effects {
+                if let Some(hz) = effect.cutoff_hz {
+                    self.set_filter_cutoff(&id, index as usize, hz, duration)?;
+                }
                 self.effect_control(&id, usize::from(index))?.set_mix(
                     effect.mix,
                     effect.bypassed,
@@ -161,7 +436,7 @@ impl AudioMixer {
         Ok(())
     }
 
-    fn check_snapshot_targets(
+    pub(super) fn check_snapshot_targets(
         &self,
         asset: &AudioMixAsset,
         snapshot: &AudioMixSnapshot,
@@ -173,15 +448,7 @@ impl AudioMixer {
             let bus = AudioBusId::new(name.clone());
             let mix = self.mix(&bus)?;
             if !target.effects.is_empty() {
-                let source = asset.source();
-                let expected = if bus == AudioBusId::MASTER {
-                    &source.master_effects[..]
-                } else {
-                    source
-                        .buses
-                        .binary_search_by(|bus| bus.name.cmp(name))
-                        .map_or(&[][..], |index| &source.buses[index].effects[..])
-                };
+                let expected = asset.source().node_defaults(name).1;
                 for &index in target.effects.keys() {
                     let index = usize::from(index);
                     let control = mix.effects.controls.get(index).ok_or_else(|| {

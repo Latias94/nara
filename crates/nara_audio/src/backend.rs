@@ -235,6 +235,14 @@ impl OutputBackend {
             Self::StartingWebAudio(manager, _) => manager.backend_mut().clock.pump = pump,
         }
     }
+    pub(super) fn graph_boundary(&mut self, rate: u32) {
+        #[cfg(all(feature = "device", target_arch = "wasm32", target_os = "unknown"))]
+        if let Self::Device { manager, .. } = self {
+            manager.backend_mut().graph_boundary();
+            return;
+        }
+        self.advance_mock(Duration::ZERO, rate);
+    }
     pub(super) fn advance_mock(&mut self, elapsed: Duration, rate: u32) {
         if self.output() == AudioOutput::Device {
             return;

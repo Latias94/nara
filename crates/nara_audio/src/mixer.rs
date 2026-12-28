@@ -41,14 +41,24 @@ use crate::{
     spatial::OcclusionLowPass,
 };
 
+mod admission;
 mod dsp;
+mod graph;
+pub use admission::{VoiceAdmissionLimits, VoiceAdmissionPool, VoicePoolTotals};
+mod compile;
+mod plan;
+pub(crate) mod routing;
+mod snapshots;
+pub use graph::*;
+pub use plan::RenderPlan;
+pub use snapshots::SnapshotLayer;
 mod ducking;
 mod mix;
 mod sends;
 mod voice;
 
 pub use ducking::BusDucking;
-use ducking::{BusFader, BusFaderControl, DuckingInput};
+use ducking::{BusFader, BusFaderControl};
 pub use sends::{AudioSendId, MAX_SEND_TRACKS, ReverbSendConfig, SendPoolConfig};
 use sends::{SendPool, SendRouteControls, SendTap};
 pub use voice::AudioClockMode;
@@ -165,6 +175,8 @@ pub struct AudioBusMeter {
 
 #[derive(Debug, thiserror::Error)]
 pub enum AudioError {
+    #[error(transparent)]
+    Graph(#[from] crate::AudioMixError),
     #[error("could not load audio clip ({0})")]
     ClipLoadFailed(String),
     #[error("audio bus '{0}' is not registered")]
@@ -238,6 +250,7 @@ struct BusControls {
     voice_sends: Option<sends::VoiceSendBus>,
 }
 struct MainControls {
+    graph_sender: crate::handoff::AudioSender<plan::ActiveGraph>,
     profile: MasteringProfile,
     master: BusMix,
     limiter: LookaheadLimiterHandle,
@@ -268,6 +281,9 @@ impl Drop for ExitGuard {
 /// Owns audio output and routes sounds through the SFX, BGM, voice, and custom buses.
 #[derive(Resource)]
 pub struct AudioMixer {
+    pool: admission::SharedPool,
+    graph_sender: crate::handoff::AudioSender<plan::ActiveGraph>,
+    graph: Option<plan::GraphControls>,
     backend: OutputBackend,
     render: ExitGuard,
     pub(crate) pump: crate::stream::PcmPump,
@@ -355,6 +371,8 @@ impl AudioMixer {
         let budget =
             DspBudget::new(limiter_memory_bytes() + SendPool::memory_bytes(config.capacity));
         let mut routing = Routing::default();
+        let (graph_sender, rx) = crate::handoff::handoff();
+        routing.graph.receiver = Some(rx);
         let master = BusMix::new(&mut routing.master, ChainKind::Master, None, &budget);
         routing.meter = routing.master.pop();
         let sends = SendPool::new(&mut routing.sends, config, &budget);
@@ -383,6 +401,7 @@ impl AudioMixer {
         (
             builder,
             MainControls {
+                graph_sender,
                 profile,
                 master,
                 limiter,
@@ -400,6 +419,9 @@ impl AudioMixer {
         let pump = crate::stream::PcmPump::default();
         backend.attach_pump(pump.clone());
         let mut mixer = Self {
+            pool: Default::default(),
+            graph_sender: controls.graph_sender,
+            graph: None,
             pump,
             backend,
             render: ExitGuard(controls.control),
@@ -563,6 +585,18 @@ impl AudioMixer {
 
         let parent = parent.borrow();
         self.mix(parent)?;
+        if self.graph.is_some() {
+            let mut source = self.live_source();
+            source.buses.push(crate::AudioBusDef {
+                name: id.to_string(),
+                parent: parent.to_string(),
+                effects: effects.to_vec(),
+                ..Default::default()
+            });
+            self.install_graph(AudioMixGraph::compile(&source)?)?;
+            self.buses.get_mut(&id).unwrap().authored = false;
+            return Ok(());
+        }
         self.reap_dsp();
         let budget = self.master.effects.budget();
         let format = budget.format();
@@ -599,6 +633,7 @@ impl AudioMixer {
         );
         let voices = VoiceSlots::new(
             self.render.0.clone(),
+            self.pool.clone(),
             index,
             pause_gate,
             audible,
@@ -607,6 +642,7 @@ impl AudioMixer {
         self.buses.insert(
             id,
             AudioBus {
+                authored: false,
                 mix,
                 parent: parent.clone(),
                 voices,
@@ -638,7 +674,8 @@ impl AudioMixer {
         target: &AudioBusId,
         ducking: impl Into<Option<BusDucking>>,
     ) -> Result<(), AudioError> {
-        let input = ducking
+        self.mix(target)?;
+        let ducking = ducking
             .into()
             .map(|settings| {
                 if settings.trigger == *target
@@ -648,18 +685,27 @@ impl AudioMixer {
                 {
                     return Err(AudioError::InvalidDucking);
                 }
-                let meter = self.mix(&settings.trigger)?.meter.clone();
-                Ok(DuckingInput {
-                    meter,
+                self.mix(&settings.trigger)?;
+                Ok(crate::BusDuckingDef {
+                    trigger: settings.trigger.to_string(),
                     threshold: settings.threshold,
                     duck_gain: settings.duck_gain,
-                    attack: settings.attack,
-                    release: settings.release,
+                    attack_ms: settings.attack.as_secs_f32() * 1000.,
+                    release_ms: settings.release.as_secs_f32() * 1000.,
                 })
             })
             .transpose()?;
-        self.mix_mut(target)?.fader.set_ducking(input);
-        Ok(())
+        let mut source = self.live_source();
+        let bus = source
+            .buses
+            .iter_mut()
+            .find(|b| b.name == target.as_str())
+            .ok_or(AudioError::InvalidDucking)?;
+        if bus.ducking == ducking {
+            return Ok(());
+        }
+        bus.ducking = ducking;
+        self.install_graph(AudioMixGraph::compile(&source)?)
     }
 
     #[must_use]
@@ -667,7 +713,7 @@ impl AudioMixer {
         if *id == AudioBusId::MASTER {
             Some(self.master.settings)
         } else {
-            self.bus(id).map(AudioBus::settings)
+            self.mix(id).ok().map(|m| m.settings)
         }
     }
 
@@ -716,6 +762,7 @@ impl AudioMixer {
         } else {
             let bus = self.sound_bus(id)?;
             bus.voices.pause_gate.set_local(paused);
+            self.refresh_routes();
         }
         Ok(())
     }
@@ -771,9 +818,30 @@ impl AudioMixer {
                     .iter()
                     .map(|(id, bus)| (id.clone(), bus.mix.meter.read())),
             )
+            .chain(
+                self.graph
+                    .iter()
+                    .flat_map(|g| g.auxes.iter().map(|(id, m)| (id.clone(), m.meter.read()))),
+            )
             .collect()
     }
 
+    // Publish the inherited state to the same gate held by already-playing voices.
+    fn refresh_routes(&self) {
+        let solo = self.any_soloed();
+        for (id, bus) in &self.buses {
+            let mut next = self.bus(&bus.parent);
+            let mut paused = false;
+            while let Some(parent) = next {
+                paused |= parent.voices.pause_gate.local_paused();
+                next = self.bus(&parent.parent);
+            }
+            bus.voices.pause_gate.set_inherited(paused);
+            bus.voices
+                .audible
+                .store(!solo || self.soloed_branch(id), Ordering::Relaxed);
+        }
+    }
     fn any_soloed(&self) -> bool {
         self.buses.values().any(|bus| bus.mix.settings.soloed)
     }
@@ -796,6 +864,7 @@ impl AudioMixer {
             self.buses
                 .get(id)
                 .map(|bus| &bus.mix)
+                .or_else(|| self.graph.as_ref()?.auxes.get(id))
                 .ok_or_else(|| AudioError::UnknownBus(id.clone()))
         }
     }
@@ -804,7 +873,11 @@ impl AudioMixer {
         if *id == AudioBusId::MASTER {
             Ok(&mut self.master)
         } else {
-            Ok(&mut self.sound_bus(id)?.mix)
+            self.buses
+                .get_mut(id)
+                .map(|b| &mut b.mix)
+                .or_else(|| self.graph.as_mut()?.auxes.get_mut(id))
+                .ok_or_else(|| AudioError::UnknownBus(id.clone()))
         }
     }
 
@@ -838,9 +911,8 @@ impl AudioMixer {
     }
 
     pub(crate) fn voice_capacity(&self, id: &AudioBusId, priority: u8) -> (usize, usize) {
-        self.bus(id).map_or((0, 0), |bus| {
-            bus.voices.capacity(voice::BUS_VOICES, priority)
-        })
+        self.bus(id)
+            .map_or((0, 0), |bus| bus.voices.capacity(priority))
     }
 
     pub(super) fn start_sound(
@@ -849,6 +921,7 @@ impl AudioMixer {
         id: &AudioBusId,
         settings: VoiceSettings,
     ) -> Result<RoutedVoice<StaticSoundHandle>, AudioError> {
+        let gain = self.voice_route(id).map_or(0., |(_, g)| g * settings.gain);
         let bus = self.sound_bus(id)?;
         let sound = clip.0.with_settings(
             StaticSoundSettings::new()
@@ -861,6 +934,12 @@ impl AudioMixer {
         );
         let config = VoiceConfig {
             priority: Some(settings.priority),
+            gain: Some(gain),
+            source: settings.source,
+            fallback: settings.fallback,
+            promotion: settings.promotion,
+            stream: false,
+            stems: 0,
             clock_mode: settings.clock_mode,
             occlusion: settings
                 .clock_mode
@@ -874,6 +953,9 @@ impl AudioMixer {
     }
 
     pub(super) fn sound_bus(&mut self, id: &AudioBusId) -> Result<&mut AudioBus, AudioError> {
+        if *id == AudioBusId::MASTER || !self.buses.contains_key(id) {
+            self.rejected(id, crate::VoiceDecisionReason::InvalidRoute);
+        }
         if *id == AudioBusId::MASTER {
             return Err(AudioError::MasterIsOutputOnly);
         }
@@ -885,6 +967,7 @@ impl AudioMixer {
 
 /// A named routing node in the mixer. Change its controls through [`AudioMixer`].
 pub struct AudioBus {
+    authored: bool,
     mix: BusMix,
     parent: AudioBusId,
     voices: VoiceSlots,
@@ -908,6 +991,35 @@ impl AudioBus {
         self.voices.pause_gate.is_paused()
     }
 
+    pub(super) fn play_music<D: SoundData>(
+        &mut self,
+        data: impl FnOnce() -> D,
+        stems: usize,
+    ) -> Result<RoutedVoice<D::Handle>, PlaySoundError<D::Error>> {
+        self.voices.play_prepared(
+            data,
+            VoiceConfig {
+                clock_mode: Some(AudioClockMode::Realtime),
+                stems,
+                ..Default::default()
+            },
+        )
+    }
+    pub(super) fn play_stream<D: SoundData>(
+        &mut self,
+        data: D,
+        gain: f32,
+    ) -> Result<RoutedVoice<D::Handle>, PlaySoundError<D::Error>> {
+        self.voices.play(
+            data,
+            VoiceConfig {
+                stream: true,
+                gain: Some(gain),
+                ..Default::default()
+            },
+        )
+    }
+    #[cfg(test)]
     pub(super) fn play<D: SoundData>(
         &mut self,
         data: D,
@@ -920,11 +1032,14 @@ impl AudioBus {
         data: D,
         clock_mode: AudioClockMode,
         priority: u8,
+        gain: f32,
     ) -> Result<RoutedVoice<D::Handle>, PlaySoundError<D::Error>> {
         self.voices.play(
             data,
             VoiceConfig {
                 clock_mode: Some(clock_mode),
+                gain: Some(gain),
+                stream: true,
                 priority: Some(priority),
                 ..VoiceConfig::default()
             },
@@ -1006,6 +1121,9 @@ impl Effect for PeakMeter {
 
 #[derive(Clone, Copy, PartialEq)]
 pub(super) struct VoiceSettings {
+    pub(super) source: Option<crate::AudioSourceKey>,
+    pub(super) fallback: Option<crate::VoiceAdmissionOutcome>,
+    pub(super) promotion: bool,
     pub(super) gain: f32,
     pub(super) pitch: f32,
     pub(super) pan: f32,
@@ -1022,6 +1140,9 @@ impl Default for VoiceSettings {
     fn default() -> Self {
         Self {
             gain: 1.0,
+            source: None,
+            fallback: None,
+            promotion: false,
             pitch: 1.0,
             pan: 0.0,
             looping: false,

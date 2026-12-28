@@ -12,7 +12,7 @@ use kira::{
 use nara_asset::{AssetStates, Assets, Handle, LoadState};
 use nara_ecs::{Res, ResMut, Resource};
 
-use crate::{AudioBusId, AudioClip, AudioClockMode, AudioError, AudioMixer, mixer::RoutedVoice};
+use crate::{AudioBusId, AudioClip, AudioError, AudioMixer, mixer::RoutedVoice};
 
 mod sound;
 use sound::{MusicSound, Readers};
@@ -393,21 +393,19 @@ pub(crate) fn start_music_deck(
             return;
         }
     }
-    let (free, stealable) = mixer.voice_capacity(&AudioBusId::BGM, u8::MAX);
-    if free == 0 && stealable == 0 {
-        deck.error = Some(AudioError::SoundCapacity(AudioBusId::BGM));
-        return;
-    }
-    let Some(readers) = deck.readers.take() else {
-        return;
-    };
-    let sound = MusicSound::new(&deck, readers, &clips);
+    let stems = deck.stems.len();
     match mixer.sound_bus(&AudioBusId::BGM).and_then(|bus| {
-        bus.play_ecs_stream(sound, AudioClockMode::Realtime, u8::MAX)
-            .map_err(|error| match error {
-                PlaySoundError::SoundLimitReached => AudioError::SoundCapacity(AudioBusId::BGM),
-                PlaySoundError::IntoSoundError(never) => match never {},
-            })
+        bus.play_music(
+            || {
+                let readers = deck.readers.take().expect("checked before reservation");
+                MusicSound::new(&deck, readers, &clips)
+            },
+            stems,
+        )
+        .map_err(|error| match error {
+            PlaySoundError::SoundLimitReached => AudioError::SoundCapacity(AudioBusId::BGM),
+            PlaySoundError::IntoSoundError(never) => match never {},
+        })
     }) {
         Ok(voice) => {
             deck.voice = Some(voice);

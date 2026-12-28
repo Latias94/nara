@@ -11,6 +11,8 @@ use crate::{
 #[cfg(feature = "authoring")]
 mod authoring;
 mod cooked;
+pub(crate) mod definitions;
+pub use definitions::*;
 
 #[cfg(feature = "authoring")]
 pub use authoring::register_audio_mix_importer;
@@ -31,14 +33,20 @@ pub const MAX_AUDIO_MIX_COOKED_BYTES: usize = 8 * 1024 * 1024;
 #[cfg_attr(feature = "authoring", serde(deny_unknown_fields))]
 pub struct AudioMixSource {
     pub version: u16,
-    #[cfg_attr(feature = "authoring", serde(default = "unity"))]
-    pub master_volume: f32,
     #[cfg_attr(feature = "authoring", serde(default))]
-    pub master_limiter: Option<LookaheadLimiterSettings>,
+    pub master: MasterDef,
     #[cfg_attr(feature = "authoring", serde(default))]
-    pub master_effects: Vec<BusEffectConfig>,
+    pub auxes: Vec<AudioAuxDef>,
     #[cfg_attr(feature = "authoring", serde(default))]
-    pub sends: Vec<ReverbSendDef>,
+    pub sends: Vec<AudioSendDef>,
+    #[cfg_attr(feature = "authoring", serde(default))]
+    pub sidechains: Vec<SidechainDef>,
+    #[cfg_attr(feature = "authoring", serde(default))]
+    pub groups: Vec<ConcurrencyGroupDef>,
+    #[cfg_attr(feature = "authoring", serde(default))]
+    pub music: Option<MusicDirectorDef>,
+    #[cfg_attr(feature = "authoring", serde(default))]
+    pub reverb_sends: Vec<ReverbSendDef>,
     #[cfg_attr(feature = "authoring", serde(default))]
     pub buses: Vec<AudioBusDef>,
     #[cfg_attr(
@@ -52,16 +60,20 @@ impl Default for AudioMixSource {
     fn default() -> Self {
         Self {
             version: VERSION,
-            master_volume: unity(),
-            master_limiter: None,
-            master_effects: Vec::new(),
-            sends: Vec::new(),
+            master: Default::default(),
+            auxes: Default::default(),
+            sends: Default::default(),
+            sidechains: Default::default(),
+            groups: Default::default(),
+            music: Default::default(),
+            reverb_sends: Vec::new(),
             buses: Vec::new(),
             snapshots: BTreeMap::new(),
         }
     }
 }
 
+#[cfg(feature = "authoring")]
 fn unity() -> f32 {
     1.0
 }
@@ -81,6 +93,10 @@ pub struct ReverbSendDef {
 #[cfg_attr(feature = "authoring", derive(serde::Serialize, serde::Deserialize))]
 #[cfg_attr(feature = "authoring", serde(deny_unknown_fields))]
 pub struct AudioBusDef {
+    #[cfg_attr(feature = "authoring", serde(default = "master_name"))]
+    pub parent: String,
+    #[cfg_attr(feature = "authoring", serde(default))]
+    pub voice_limit: Option<u16>,
     pub name: String,
     #[cfg_attr(feature = "authoring", serde(default = "unity"))]
     pub volume: f32,
@@ -145,6 +161,7 @@ pub struct AudioBusSnapshot {
 #[cfg_attr(feature = "authoring", derive(serde::Serialize, serde::Deserialize))]
 #[cfg_attr(feature = "authoring", serde(default, deny_unknown_fields))]
 pub struct BusEffectSnapshot {
+    pub cutoff_hz: Option<f32>,
     pub mix: Option<f32>,
     pub bypassed: Option<bool>,
 }
@@ -154,6 +171,13 @@ pub struct BusEffectSnapshot {
 pub struct AudioMixAsset(AudioMixSource);
 
 impl AudioMixAsset {
+    /// Cook admission uses the engine reference rate. Devices repeat the
+    /// preparation check against their actual format and live DSP reservations.
+    fn from_document(source: AudioMixSource) -> Result<Self, AudioMixError> {
+        let graph = crate::AudioMixGraph::compile(&source)?;
+        graph.prepare(48_000)?;
+        Ok(Self(graph.into_source()))
+    }
     #[must_use]
     pub fn source(&self) -> &AudioMixSource {
         &self.0
@@ -168,16 +192,25 @@ impl AudioMixAsset {
 impl TryFrom<AudioMixSource> for AudioMixAsset {
     type Error = AudioMixError;
 
-    fn try_from(mut source: AudioMixSource) -> Result<Self, Self::Error> {
-        validate(&source)?;
-        source.sends.sort_unstable_by(|a, b| a.name.cmp(&b.name));
-        source.buses.sort_unstable_by(|a, b| a.name.cmp(&b.name));
-        Ok(Self(source))
+    fn try_from(source: AudioMixSource) -> Result<Self, Self::Error> {
+        Ok(Self(crate::AudioMixGraph::compile(&source)?.into_source()))
     }
 }
 
 #[derive(Debug, thiserror::Error)]
 pub enum AudioMixError {
+    #[error("audio graph cycle {path:?}")]
+    Cycle {
+        path: Vec<crate::GraphEdgeDescription>,
+    },
+    #[error("invalid audio route from {from} to {target}")]
+    InvalidRoute { from: String, target: String },
+    #[error("invalid audio graph parameter {0}")]
+    InvalidParameter(&'static str),
+    #[error("audio graph latency {frames} exceeds {limit} frames")]
+    LatencyExceeded { frames: usize, limit: usize },
+    #[error("graph DSP budget exceeded ({required} > {available})")]
+    DspBudgetExceeded { required: usize, available: usize },
     #[error("unsupported audio mix version {0}")]
     UnsupportedVersion(u16),
     #[error("invalid NAMX audio mix ({0})")]
@@ -224,26 +257,26 @@ pub enum AudioMixError {
     SourceRequiresAuthoring,
 }
 
-fn validate(source: &AudioMixSource) -> Result<(), AudioMixError> {
+pub(crate) fn validate(source: &AudioMixSource) -> Result<(), AudioMixError> {
     if source.version != VERSION {
         return Err(AudioMixError::UnsupportedVersion(source.version));
     }
-    check_count("send tracks", source.sends.len(), MAX_SEND_TRACKS)?;
+    check_count("send tracks", source.reverb_sends.len(), MAX_SEND_TRACKS)?;
     check_count("buses", source.buses.len(), MAX_AUDIO_BUSES)?;
     check_count("snapshots", source.snapshots.len(), MAX_SNAPSHOTS)?;
-    finite_range("master_volume", source.master_volume, 0.0..=2.0)?;
-    if let Some(limiter) = source.master_limiter {
+    finite_range("master_volume", source.master.volume, 0.0..=2.0)?;
+    if let Some(limiter) = source.master.limiter() {
         limiter.validate()?;
     }
-    validate_effects(&source.master_effects)?;
+    validate_effects(&source.master.effects)?;
 
     let mut send_names = BTreeSet::new();
-    for send in &source.sends {
+    for send in &source.reverb_sends {
         insert_name(&mut send_names, "send", &send.name)?;
         send.config.validate()?;
     }
     let master = AudioBusId::MASTER;
-    let mut bus_effect_counts = BTreeMap::from([(master.as_str(), source.master_effects.len())]);
+    let mut bus_effect_counts = BTreeMap::from([(master.as_str(), source.master.effects.len())]);
     for bus in &DEFAULT_BUSES {
         bus_effect_counts.insert(bus.as_str(), 0);
     }
@@ -278,13 +311,27 @@ fn validate(source: &AudioMixSource) -> Result<(), AudioMixError> {
             finite_range("ducking release_ms", ducking.release_ms, 0.0..=60_000.0)?;
         }
     }
+    for aux in &source.auxes {
+        validate_name("aux", &aux.name)?;
+        if bus_effect_counts
+            .insert(&aux.name, aux.effects.len())
+            .is_some()
+        {
+            return Err(AudioMixError::DuplicateName {
+                kind: "node",
+                name: aux.name.clone(),
+            });
+        }
+        finite_range("aux volume", aux.volume, 0.0..=2.0)?;
+        validate_effects(&aux.effects)?;
+    }
     for (name, snapshot) in &source.snapshots {
         validate_name("snapshot", name)?;
         validate_snapshot(
             snapshot,
             &bus_effect_counts,
             &send_names,
-            source.master_limiter.is_some(),
+            source.master.limiter().is_some(),
         )?;
     }
     Ok(())
@@ -299,7 +346,7 @@ fn validate_snapshot(
     check_count(
         "snapshot bus overrides",
         snapshot.buses.len(),
-        MAX_AUDIO_BUSES + 1,
+        MAX_AUDIO_BUSES + 9,
     )?;
     if snapshot.master_limiter_enabled.is_some() && !has_limiter {
         return Err(AudioMixError::MissingMasterLimiter);
@@ -327,6 +374,9 @@ fn validate_snapshot(
                     index,
                 });
             }
+            if let Some(hz) = effect.cutoff_hz {
+                crate::dsp::validate_frequency("cutoff_hz", hz)?;
+            }
             if let Some(mix) = effect.mix {
                 crate::dsp::validate_mix(mix)?;
             }
@@ -345,11 +395,11 @@ fn validate_effects(effects: &[BusEffectConfig]) -> Result<(), AudioMixError> {
 
 fn validate_send_levels(
     levels: &BTreeMap<String, f32>,
-    sends: &BTreeSet<&str>,
+    reverb_sends: &BTreeSet<&str>,
 ) -> Result<(), AudioMixError> {
     check_count("send levels per bus", levels.len(), MAX_SEND_TRACKS)?;
     for (send, &level) in levels {
-        if !sends.contains(send.as_str()) {
+        if !reverb_sends.contains(send.as_str()) {
             return Err(AudioMixError::UnknownSend(send.clone()));
         }
         finite_range("send level", level, 0.0..=2.0)?;
@@ -357,7 +407,11 @@ fn validate_send_levels(
     Ok(())
 }
 
-fn check_count(collection: &'static str, count: usize, limit: usize) -> Result<(), AudioMixError> {
+pub(crate) fn check_count(
+    collection: &'static str,
+    count: usize,
+    limit: usize,
+) -> Result<(), AudioMixError> {
     if count > limit {
         return Err(AudioMixError::Capacity { collection, limit });
     }
@@ -381,7 +435,7 @@ fn validate_name(kind: &'static str, name: &str) -> Result<(), AudioMixError> {
     Ok(())
 }
 
-fn insert_name<'a>(
+pub(crate) fn insert_name<'a>(
     names: &mut BTreeSet<&'a str>,
     kind: &'static str,
     name: &'a str,

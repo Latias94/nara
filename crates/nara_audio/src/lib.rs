@@ -56,6 +56,7 @@ pub use dsp::{
     LookaheadLimiterHandle, LookaheadLimiterSettings, MAX_EFFECTS_PER_BUS,
     MAX_MIXER_DSP_MEMORY_BYTES,
 };
+pub use mix_asset::definitions::*;
 #[cfg(feature = "authoring")]
 pub use mix_asset::register_audio_mix_importer;
 pub use mix_asset::{
@@ -64,9 +65,11 @@ pub use mix_asset::{
     MAX_AUDIO_MIX_SOURCE_BYTES, ReverbSendDef,
 };
 pub use mixer::{
-    AudioBus, AudioBusId, AudioBusMeter, AudioBusSettings, AudioClockMode, AudioError, AudioMixer,
-    AudioOutput, AudioSendId, BusDucking, MAX_AUDIO_BUSES, MAX_SEND_TRACKS, ReverbSendConfig,
-    SendPoolConfig,
+    AudioBus, AudioBusId, AudioBusMeter, AudioBusSettings, AudioClockMode, AudioError,
+    AudioGraphError, AudioMixGraph, AudioMixer, AudioOutput, AudioSendId, BusDucking,
+    GraphEdgeDescription, GraphEdgeKind, MAX_AUDIO_BUSES, MAX_SEND_TRACKS, RenderPlan,
+    ReverbSendConfig, SendPoolConfig, SnapshotLayer, VoiceAdmissionLimits, VoiceAdmissionPool,
+    VoicePoolTotals,
 };
 pub use music::{BeatQuantize, MusicClock, MusicDeck, MusicError, MusicStateMix, MusicStemSpec};
 pub use nara_scene::spatial::{

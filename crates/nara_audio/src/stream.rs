@@ -485,7 +485,7 @@ impl StreamPlayback {
     /// Returns the local transport state combined with the bus and mixer pause gates.
     #[must_use]
     pub fn state(&self) -> PlaybackState {
-        if self.voice.was_stolen() {
+        if self.voice.was_stolen() || (self.stopping && !self.voice.current()) {
             return PlaybackState::Stopped;
         }
         match self.voice.handle.state() {
@@ -581,7 +581,7 @@ impl StreamPlayback {
                 .filter(|&frame| frame < self.frames)
                 .ok_or(AudioStreamError::InvalidSeek)?
         };
-        if !self.stopping {
+        if !self.stopping && self.voice.current() {
             self.voice.handle.seek_to(frame);
         }
         Ok(())
@@ -599,7 +599,12 @@ impl StreamPlayback {
 
     fn stop_with(&mut self, fade: Tween) {
         self.stopping = true;
-        self.voice.handle.stop(fade);
+        if self.voice.current() {
+            self.voice.handle.stop(fade);
+            if fade.duration.is_zero() {
+                self.voice.release();
+            }
+        }
     }
 }
 
@@ -638,9 +643,12 @@ impl AudioMixer {
     ) -> Result<StreamPlayback, AudioError> {
         let settings = settings.resolve(stream.info)?.with_options(options)?;
         let output = (self.output(), self.pump.clone());
+        let gain = settings.volume * self.voice_route(bus).map_or(0., |(_, g)| g);
+        let decoder = open_decoder(stream)
+            .inspect_err(|_| self.rejected(bus, crate::VoiceDecisionReason::DecoderLimit))?;
         let route = self.sound_bus(bus)?;
-        start_stream(open_decoder(stream)?, bus, settings, output, |data| {
-            route.play(data)
+        start_stream(decoder, bus, settings, output, |data| {
+            route.play_stream(data, gain)
         })
     }
 
@@ -656,9 +664,12 @@ impl AudioMixer {
         settings.fade_in = duration;
         let id = &AudioBusId::BGM;
         let output = (self.output(), self.pump.clone());
+        let gain = settings.volume * self.voice_route(id).map_or(0., |(_, g)| g);
+        let decoder = open_decoder(stream)
+            .inspect_err(|_| self.rejected(id, crate::VoiceDecisionReason::DecoderLimit))?;
         let route = self.sound_bus(id)?;
-        let incoming = start_stream(open_decoder(stream)?, id, settings, output, |data| {
-            route.play(data)
+        let incoming = start_stream(decoder, id, settings, output, |data| {
+            route.play_stream(data, gain)
         })?;
         if let Some(mut outgoing) = self.bgm.replace(incoming) {
             outgoing.stop_with(Tween {

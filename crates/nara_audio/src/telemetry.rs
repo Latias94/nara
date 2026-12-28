@@ -18,6 +18,7 @@ pub struct AudioBusKey(pub u16);
 pub struct ConcurrencyGroupId(pub u16);
 
 #[derive(Debug, Clone, Copy, PartialEq, Default)]
+#[cfg_attr(feature = "authoring", derive(serde::Serialize, serde::Deserialize))]
 pub enum MasteringProfile {
     #[default]
     ProductionSafe,
@@ -250,17 +251,24 @@ impl AudioMixer {
             profile: self.mastering_profile(),
             master,
             realtime,
-            voices: AudioVoiceSummary {
-                physical: render.physical_voices(),
-                retiring: realtime.retirement_backlog as u32,
-                ..Default::default()
-            },
+            voices: self.voice_totals().voices,
             ..Default::default()
         }
     }
 
     /// Lookup uses the monotonic decision event ID, never a recycled slot number.
     pub fn causal_why(&self, _target_id: u64) -> Option<AudioWhyDecision> {
-        None
+        self.voice_decisions()
+            .into_iter()
+            .find(|d| d.request_id == _target_id)
+            .map(|decision| AudioWhyDecision::Voice {
+                event_id: _target_id,
+                requested_frame: decision.render_frame,
+                decision,
+                group_limit: None,
+                active_in_group: None,
+                candidate_gain_db: (decision.effective_gain > 0.)
+                    .then(|| 20. * decision.effective_gain.log10()),
+            })
     }
 }

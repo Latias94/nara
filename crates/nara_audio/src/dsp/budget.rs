@@ -12,6 +12,9 @@ pub const MAX_MIXER_DSP_MEMORY_BYTES: usize = 32 * 1024 * 1024;
 pub(crate) struct DspFormat(u64);
 
 impl DspFormat {
+    pub(crate) fn at_rate(rate: u32) -> Self {
+        Self(rate as u64)
+    }
     pub(crate) fn sample_rate(self) -> u32 {
         (self.0 as u32).max(1)
     }
@@ -35,7 +38,7 @@ impl DspBudget {
         }))
     }
 
-    pub(super) fn record_frames(&self, frames: usize) {
+    pub(crate) fn record_frames(&self, frames: usize) {
         self.0
             .rendered_frames
             .fetch_add(frames as u64, Ordering::Relaxed);

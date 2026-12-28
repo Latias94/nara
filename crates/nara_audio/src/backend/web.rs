@@ -116,6 +116,14 @@ impl WebAudioBackend {
     pub(super) fn attach_pump(&mut self, pump: PcmPump) {
         self.output.borrow_mut().silent_clock.pump = pump;
     }
+    pub(super) fn graph_boundary(&mut self) {
+        if self.output.valid()
+            && let Ok(mut output) = self.output.try_borrow_mut()
+            && let Some(renderer) = &mut output.renderer
+        {
+            renderer.on_start_processing();
+        }
+    }
     pub(super) fn advance_mock(&mut self, elapsed: Duration) {
         let mut output = self.output.borrow_mut();
         let Output {

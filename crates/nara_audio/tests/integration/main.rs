@@ -1,3 +1,4 @@
+mod audio_graph;
 #[cfg(feature = "occlusion-3d")]
 mod audio_occlusion;
 mod doppler_clocks;
@@ -12,4 +13,5 @@ mod realtime_commands;
 mod reverb_zones_doppler;
 mod soak;
 mod synth;
+mod unified_admission;
 mod virtualization;

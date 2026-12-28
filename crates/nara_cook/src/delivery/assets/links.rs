@@ -9,7 +9,7 @@ use nara_asset::{
     model::{CharacterRigAsset, MeshAsset, MeshTopology, ModelAsset, SkeletonAsset},
     tilemap::TileSetAsset,
 };
-use nara_audio::AudioCodec;
+use nara_audio::{AudioCodec, MusicSourceMode};
 use nara_core::{AssetId, EntityUuid};
 use nara_scene::components::{TilemapSource, TilemapTerrainIntent};
 use nara_sprite_anim::{SpriteAnimationSet, validate_sprite_animation_clip};
@@ -78,6 +78,7 @@ pub(super) struct ProductLinks {
     pub(super) tilesets: BTreeMap<AssetProductRef, TileSetAsset>,
     pub(super) sprite_animations: BTreeMap<AssetId, Vec<SpriteAnimationReference>>,
     pub(super) audio_streams: Vec<AudioStreamReference>,
+    pub(super) mix_audio: BTreeSet<(AssetProductRef, AssetProductRef, MusicSourceMode)>,
     pub(super) audio_products: BTreeMap<AssetProductRef, (AudioCodec, bool)>,
     pub(super) product_kinds: Vec<(AssetProductRef, AssetProductRef, NpakEntryKind, bool)>,
     pub(super) image_extents: BTreeMap<AssetProductRef, ImageExtent>,
@@ -544,6 +545,23 @@ impl ProductLinks {
                     "AudioStreamPlayer on {} field '{}' in product {} requires Ogg Vorbis or Opus audio, got {codec:?} from '{}'",
                     stream.entity, stream.field, stream.owner, stream.clip
                 )));
+            }
+        }
+        // Streaming-only links are deferred. Mixed-use products must satisfy
+        // both the streaming codec check here and static eligibility below.
+        for (owner, dependency, mode) in self.mix_audio {
+            check_stop(stop)?;
+            if mode != MusicSourceMode::Streaming {
+                continue;
+            }
+            let (codec, _) = self
+                .audio_products
+                .get(&dependency)
+                .ok_or_else(|| cooker.missing_product(dependency, Some(owner)))?;
+            if !matches!(codec, AudioCodec::OggVorbis | AudioCodec::Opus) {
+                return Err(cooker.asset(owner.source_id())?.error(format!(
+                "music stream {dependency} in {owner} requires Ogg Vorbis or Opus audio, got {codec:?}"
+            )));
             }
         }
         for (&owner, payload) in &pack {

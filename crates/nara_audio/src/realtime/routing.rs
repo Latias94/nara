@@ -15,6 +15,7 @@ pub(crate) struct Node {
 
 #[derive(Default)]
 pub(crate) struct Routing {
+    pub graph: crate::mixer::routing::GraphRenderer,
     pub buses: Vec<Node>,
     pub active: Arc<AtomicUsize>,
     pub sends: Vec<Box<dyn Effect>>,
@@ -41,7 +42,8 @@ impl Routing {
     }
 
     pub fn process(&mut self, output: &mut [Frame], dt: f64, info: &Info) {
-        for index in (0..self.active.load(Ordering::Acquire)).rev() {
+        let managed = self.graph.count();
+        for index in (managed..self.active.load(Ordering::Acquire)).rev() {
             let (previous, rest) = self.buses.split_at_mut(index);
             let node = &mut rest[0];
             let samples = &mut node.samples[..output.len()];
@@ -57,6 +59,11 @@ impl Routing {
             }
             samples.fill(Frame::ZERO);
         }
+        if managed > 0 {
+            self.graph
+                .process(&mut self.buses, &mut self.sends, output, dt, info);
+            return;
+        }
         for send in &mut self.sends {
             let mut scratch = [Frame::ZERO; BLOCK_FRAMES];
             send.process(&mut scratch[..output.len()], dt, info);
@@ -67,5 +74,6 @@ impl Routing {
         for effect in &mut self.master {
             effect.process(output, dt, info);
         }
+        self.graph.mute_swap(output);
     }
 }

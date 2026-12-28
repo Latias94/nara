@@ -476,6 +476,7 @@ impl Effect for AudioRenderEffect {
         if prepared == kernel.revision {
             kernel.shared.adopted.store(prepared, Ordering::Release);
         }
+        kernel.routing.graph.begin();
         kernel.limiter.on_start_processing();
         kernel.shared.meter.set_delay(kernel.limiter.delay());
     }

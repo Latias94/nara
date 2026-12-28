@@ -399,11 +399,13 @@ fn send_pool_caps_and_validates_slot_assignments() {
 
 fn snapshot_mix() -> AudioMixAsset {
     let source = AudioMixSource {
-        sends: vec![ReverbSendDef {
+        reverb_sends: vec![ReverbSendDef {
             name: "cave".into(),
             config: ReverbSendConfig::default(),
         }],
         buses: vec![AudioBusDef {
+            parent: "master".into(),
+            voice_limit: None,
             name: "sfx".into(),
             volume: 1.0,
             effects: vec![low_pass(700.0)],
@@ -422,6 +424,7 @@ fn snapshot_mix() -> AudioMixAsset {
                                 effects: BTreeMap::from([(
                                     0,
                                     BusEffectSnapshot {
+                                        cutoff_hz: None,
                                         mix: Some(1.0),
                                         bypassed: Some(true),
                                     },
@@ -534,17 +537,23 @@ fn snapshots_transition_send_levels_and_check_capacity_before_installing() {
 #[test]
 fn applied_mix_installs_the_master_chain_limiter_and_authored_ducking() {
     let mix = AudioMixAsset::try_from(AudioMixSource {
-        master_volume: 1.5,
-        master_limiter: Some(LookaheadLimiterSettings {
-            ceiling_db: -6.0,
-            ..Default::default()
-        }),
-        master_effects: vec![BusEffectConfig::Distortion {
-            kind: DistortionKind::HardClip,
-            drive_db: 6.0,
-            mix: 1.0,
-        }],
+        master: nara_audio::MasterDef {
+            volume: 1.5,
+            profile: Some(nara_audio::MasteringProfile::Custom(
+                LookaheadLimiterSettings {
+                    ceiling_db: -6.0,
+                    ..Default::default()
+                },
+            )),
+            effects: vec![BusEffectConfig::Distortion {
+                kind: DistortionKind::HardClip,
+                drive_db: 6.0,
+                mix: 1.0,
+            }],
+        },
         buses: vec![AudioBusDef {
+            parent: "master".into(),
+            voice_limit: None,
             name: "score".into(),
             volume: 1.0,
             effects: Vec::new(),
@@ -617,6 +626,8 @@ fn over_budget_mix_fails_before_replacing_live_sends_or_adding_buses() {
 
     let buses = (0..125)
         .map(|i| AudioBusDef {
+            parent: "master".into(),
+            voice_limit: None,
             name: format!("delay-{i}"),
             volume: 1.0,
             effects: vec![long_delay(); MAX_EFFECTS_PER_BUS],
@@ -625,9 +636,12 @@ fn over_budget_mix_fails_before_replacing_live_sends_or_adding_buses() {
         })
         .collect();
     let mix = AudioMixAsset::try_from(AudioMixSource {
-        master_volume: 0.5,
+        master: nara_audio::MasterDef {
+            volume: 0.5,
+            ..Default::default()
+        },
         buses,
-        sends: vec![ReverbSendDef {
+        reverb_sends: vec![ReverbSendDef {
             name: "cave".into(),
             config: ReverbSendConfig::default(),
         }],
@@ -766,7 +780,7 @@ fn capacity_one_mix_reclaims_a_send_without_carrying_routes_or_tail() {
     let mut mixer = AudioMixer::mock_with_send_pool(SendPoolConfig { capacity: 1 }).unwrap();
     let mix = |name: &str| {
         AudioMixAsset::try_from(AudioMixSource {
-            sends: vec![ReverbSendDef {
+            reverb_sends: vec![ReverbSendDef {
                 name: name.into(),
                 config: ReverbSendConfig::default(),
             }],
@@ -815,8 +829,13 @@ fn reapplying_a_mix_keeps_live_limiter_history_and_updates_matching_inserts() {
         ..Default::default()
     });
     let source = AudioMixSource {
-        master_effects: vec![limiter],
+        master: nara_audio::MasterDef {
+            effects: vec![limiter],
+            ..Default::default()
+        },
         buses: vec![AudioBusDef {
+            parent: "master".into(),
+            voice_limit: None,
             name: "sfx".into(),
             volume: 1.0,
             effects: vec![limiter],
@@ -840,13 +859,16 @@ fn reapplying_a_mix_keeps_live_limiter_history_and_updates_matching_inserts() {
     }
 
     let changed = AudioMixAsset::try_from(AudioMixSource {
-        master_effects: vec![BusEffectConfig::LookaheadLimiter(
-            LookaheadLimiterSettings {
-                ceiling_db: -6.0,
-                lookahead_ms: 20.0,
-                ..Default::default()
-            },
-        )],
+        master: nara_audio::MasterDef {
+            effects: vec![BusEffectConfig::LookaheadLimiter(
+                LookaheadLimiterSettings {
+                    ceiling_db: -6.0,
+                    lookahead_ms: 20.0,
+                    ..Default::default()
+                },
+            )],
+            ..Default::default()
+        },
         ..source
     })
     .unwrap();

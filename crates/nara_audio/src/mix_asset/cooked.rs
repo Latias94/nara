@@ -11,6 +11,8 @@ use super::{
     ReverbSendDef, VERSION, check_bytes, check_count,
 };
 
+use super::definitions::*;
+use crate::MasteringProfile;
 const MAGIC: &[u8; 4] = b"NAMX";
 
 impl AudioMixAsset {
@@ -21,11 +23,42 @@ impl AudioMixAsset {
         let source = self.source();
         let mut out = Encoder(MAGIC.to_vec());
         out.u16(VERSION);
-        out.f32(source.master_volume);
-        out.optional(source.master_limiter, Encoder::limiter);
-        out.effects(&source.master_effects);
-        out.list(&source.sends, Encoder::send);
+        out.f32(source.master.volume);
+        out.optional(source.master.profile, |o, p| match p {
+            MasteringProfile::ProductionSafe => o.byte(0),
+            MasteringProfile::LowLatency => o.byte(1),
+            MasteringProfile::Measurement => o.byte(2),
+            MasteringProfile::Custom(l) => {
+                o.byte(3);
+                o.limiter(l);
+            }
+        });
+        out.effects(&source.master.effects);
+        out.list(&source.reverb_sends, Encoder::send);
         out.list(&source.buses, Encoder::bus);
+        out.list(&source.auxes, |o, a| {
+            o.name(&a.name);
+            o.name(&a.output);
+            o.f32(a.volume);
+            o.effects(&a.effects);
+        });
+        out.list(&source.sends, |o, s| {
+            o.name(&s.source);
+            o.name(&s.target_aux);
+            o.byte(s.tap as u8);
+            o.f32(s.gain);
+        });
+        out.list(&source.sidechains, |o, s| {
+            o.name(&s.detector);
+            o.name(&s.target);
+            o.floats(&[s.threshold_db, s.reduction_db, s.attack_ms, s.release_ms]);
+        });
+        out.list(&source.groups, |o, g| {
+            o.name(&g.name);
+            o.u16(g.voice_limit);
+            o.list(&g.buses, |o, n| o.name(n));
+        });
+        out.optional(source.music.as_ref(), Encoder::music);
         out.map(&source.snapshots, |out, name, snapshot| {
             out.name(name);
             out.snapshot(snapshot);
@@ -47,24 +80,77 @@ impl AudioMixAsset {
         }
         let source = AudioMixSource {
             version,
-            master_volume: input.f32()?,
-            master_limiter: input.optional(Decoder::limiter)?,
-            master_effects: input.effects()?,
-            sends: input.list("send tracks", MAX_SEND_TRACKS, Decoder::send)?,
+            master: MasterDef {
+                volume: input.f32()?,
+                profile: input.optional(|d| {
+                    Ok(match d.byte()? {
+                        0 => MasteringProfile::ProductionSafe,
+                        1 => MasteringProfile::LowLatency,
+                        2 => MasteringProfile::Measurement,
+                        3 => MasteringProfile::Custom(d.limiter()?),
+                        _ => return Err(AudioMixError::InvalidCooked("master profile")),
+                    })
+                })?,
+                effects: input.effects()?,
+            },
+            reverb_sends: input.list("send tracks", MAX_SEND_TRACKS, Decoder::send)?,
             buses: input.list("buses", MAX_AUDIO_BUSES, Decoder::bus)?,
+            auxes: input.list("auxes", 8, |d| {
+                Ok(AudioAuxDef {
+                    name: d.name()?,
+                    output: d.name()?,
+                    volume: d.f32()?,
+                    effects: d.effects()?,
+                })
+            })?,
+            sends: input.list("sends", 256, |d| {
+                Ok(AudioSendDef {
+                    source: d.name()?,
+                    target_aux: d.name()?,
+                    tap: match d.byte()? {
+                        0 => SendTapPoint::PreFader,
+                        1 => SendTapPoint::PostFader,
+                        2 => SendTapPoint::PostPathGain,
+                        _ => return Err(AudioMixError::InvalidCooked("send tap")),
+                    },
+                    gain: d.f32()?,
+                })
+            })?,
+            sidechains: input.list("sidechains", 128, |d| {
+                Ok(SidechainDef {
+                    detector: d.name()?,
+                    target: d.name()?,
+                    threshold_db: d.f32()?,
+                    reduction_db: d.f32()?,
+                    attack_ms: d.f32()?,
+                    release_ms: d.f32()?,
+                })
+            })?,
+            groups: input.list("groups", 128, |d| {
+                Ok(ConcurrencyGroupDef {
+                    name: d.name()?,
+                    voice_limit: d.u16()?,
+                    buses: d.list("group buses", 128, Decoder::name)?,
+                })
+            })?,
+            music: input.optional(Decoder::music)?,
             snapshots: input.map("snapshots", MAX_SNAPSHOTS, Decoder::name, Decoder::snapshot)?,
         };
         if !input.0.is_empty() {
             return Err(AudioMixError::InvalidCooked("trailing bytes"));
         }
-        if !names_in_order(&source.sends, |send| &send.name)
+        if !names_in_order(&source.reverb_sends, |send| &send.name)
             || !names_in_order(&source.buses, |bus| &bus.name)
         {
             return Err(AudioMixError::InvalidCooked(
                 "bus or send names are out of order",
             ));
         }
-        source.try_into()
+        let asset = Self::from_document(source)?;
+        if asset.encode_cooked()? != bytes {
+            return Err(AudioMixError::InvalidCooked("noncanonical graph"));
+        }
+        Ok(asset)
     }
 }
 
@@ -154,6 +240,8 @@ impl Encoder {
 
     fn bus(&mut self, bus: &AudioBusDef) {
         self.name(&bus.name);
+        self.name(&bus.parent);
+        self.optional(bus.voice_limit, Self::u16);
         self.f32(bus.volume);
         self.effects(&bus.effects);
         self.levels(&bus.send_levels);
@@ -176,6 +264,7 @@ impl Encoder {
             out.optional(bus.muted, Self::bool);
             out.map(&bus.effects, |out, &index, effect| {
                 out.u16(index);
+                out.optional(effect.cutoff_hz, Self::f32);
                 out.optional(effect.mix, Self::f32);
                 out.optional(effect.bypassed, Self::bool);
             });
@@ -404,6 +493,8 @@ impl Decoder<'_> {
     fn bus(&mut self) -> Result<AudioBusDef, AudioMixError> {
         Ok(AudioBusDef {
             name: self.name()?,
+            parent: self.name()?,
+            voice_limit: self.optional(Self::u16)?,
             volume: self.f32()?,
             effects: self.effects()?,
             send_levels: self.levels()?,
@@ -426,7 +517,7 @@ impl Decoder<'_> {
             master_limiter_enabled: self.optional(Self::bool)?,
             buses: self.map(
                 "snapshot bus overrides",
-                MAX_AUDIO_BUSES + 1,
+                MAX_AUDIO_BUSES + 9,
                 Self::name,
                 |input| {
                     Ok(AudioBusSnapshot {
@@ -438,6 +529,7 @@ impl Decoder<'_> {
                             Self::u16,
                             |input| {
                                 Ok(BusEffectSnapshot {
+                                    cutoff_hz: input.optional(Self::f32)?,
                                     mix: input.optional(Self::f32)?,
                                     bypassed: input.optional(Self::bool)?,
                                 })
@@ -539,5 +631,106 @@ impl Decoder<'_> {
             _ => return Err(AudioMixError::InvalidCooked("unknown DSP insert tag")),
         };
         Ok(effect)
+    }
+}
+
+impl Encoder {
+    fn frame(&mut self, n: u64) {
+        self.0.extend(n.to_le_bytes())
+    }
+    fn stem(&mut self, s: &MusicStemDef) {
+        self.name(&s.name);
+        self.0.extend(s.clip.as_uuid().as_bytes());
+        self.byte(s.mode as u8);
+    }
+    fn music(&mut self, m: &MusicDirectorDef) {
+        self.0.extend(m.tempo.bpm_numerator.to_le_bytes());
+        self.0.extend(m.tempo.bpm_denominator.to_le_bytes());
+        self.u16(m.tempo.beats_per_bar);
+        self.name(&m.initial_state);
+        self.list(&m.stems, Self::stem);
+        self.list(&m.stingers, Self::stem);
+        self.list(&m.segments, |o, s| {
+            o.name(&s.name);
+            o.frame(s.start_frame);
+            o.frame(s.end_frame);
+            o.optional(s.loop_start, Self::frame);
+            o.optional(s.loop_end, Self::frame);
+            o.list(&s.markers, |o, m| {
+                o.name(&m.name);
+                o.frame(m.frame);
+            });
+        });
+        self.list(&m.states, |o, s| {
+            o.name(&s.name);
+            o.name(&s.segment);
+            o.map(&s.weights, |o, n, &w| {
+                o.name(n);
+                o.f32(w);
+            });
+        });
+        self.list(&m.transitions, |o, t| {
+            o.name(&t.from);
+            o.name(&t.to);
+            o.f32(t.fade_ms);
+        });
+    }
+}
+impl Decoder<'_> {
+    fn frame(&mut self) -> Result<u64, AudioMixError> {
+        Ok(u64::from_le_bytes(*self.take()?))
+    }
+    fn stem(&mut self) -> Result<MusicStemDef, AudioMixError> {
+        Ok(MusicStemDef {
+            name: self.name()?,
+            clip: nara_core::AssetId::try_from_bytes(*self.take()?)
+                .map_err(|_| AudioMixError::InvalidCooked("clip ID"))?,
+            mode: match self.byte()? {
+                0 => MusicSourceMode::Resident,
+                1 => MusicSourceMode::Streaming,
+                _ => return Err(AudioMixError::InvalidCooked("music source mode")),
+            },
+        })
+    }
+    fn music(&mut self) -> Result<MusicDirectorDef, AudioMixError> {
+        Ok(MusicDirectorDef {
+            tempo: TempoDef {
+                bpm_numerator: u32::from_le_bytes(*self.take()?),
+                bpm_denominator: u32::from_le_bytes(*self.take()?),
+                beats_per_bar: self.u16()?,
+            },
+            initial_state: self.name()?,
+            stems: self.list("stems", 32, Self::stem)?,
+            stingers: self.list("stingers", 64, Self::stem)?,
+            segments: self.list("segments", 128, |d| {
+                Ok(MusicSegmentDef {
+                    name: d.name()?,
+                    start_frame: d.frame()?,
+                    end_frame: d.frame()?,
+                    loop_start: d.optional(Self::frame)?,
+                    loop_end: d.optional(Self::frame)?,
+                    markers: d.list("markers", 64, |d| {
+                        Ok(MusicMarkerDef {
+                            name: d.name()?,
+                            frame: d.frame()?,
+                        })
+                    })?,
+                })
+            })?,
+            states: self.list("states", 64, |d| {
+                Ok(MusicStateDef {
+                    name: d.name()?,
+                    segment: d.name()?,
+                    weights: d.map("weights", 32, Self::name, Self::f32)?,
+                })
+            })?,
+            transitions: self.list("transitions", 256, |d| {
+                Ok(MusicTransitionDef {
+                    from: d.name()?,
+                    to: d.name()?,
+                    fade_ms: d.f32()?,
+                })
+            })?,
+        })
     }
 }

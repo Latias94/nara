@@ -35,6 +35,22 @@ impl<T: Send> AudioSender<T> {
 }
 
 impl<T: Send> AudioReceiver<T> {
+    /// A graph keeps the old value during its transition. Only this receiver can
+    /// populate the return slot, so a successful take reserves that slot.
+    pub(crate) fn can_retire(&self) -> bool {
+        self.0.retired.is_empty()
+    }
+    pub(crate) fn take_pending(&mut self) -> Option<Box<T>> {
+        self.0
+            .retired
+            .is_empty()
+            .then(|| self.0.pending.take())
+            .flatten()
+    }
+    pub(crate) fn retire(&mut self, item: Box<T>) {
+        let previous = self.0.retired.replace(item);
+        debug_assert!(previous.is_none());
+    }
     pub(crate) fn update(
         &mut self,
         current: &mut Option<Box<T>>,

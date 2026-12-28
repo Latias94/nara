@@ -95,6 +95,7 @@ pub struct AudioClipBank {
     last_start: Option<Duration>,
     voices: Vec<VoiceActivity>,
     cursor: usize,
+    missing_probe: Option<usize>,
     previous: Option<Handle<AudioClip>>,
     random: AudioRandom,
 }
@@ -105,6 +106,12 @@ impl Default for AudioClipBank {
     }
 }
 
+struct Selection {
+    next: usize,
+    clip: Handle<AudioClip>,
+    random: AudioRandom,
+    options: OneShotOptions,
+}
 impl AudioClipBank {
     #[must_use]
     pub fn new(clips: impl Into<Vec<Handle<AudioClip>>>) -> Self {
@@ -118,6 +125,7 @@ impl AudioClipBank {
             last_start: None,
             voices: Vec::new(),
             cursor: 0,
+            missing_probe: None,
             previous: None,
             random: AudioRandom::default(),
         }
@@ -170,22 +178,30 @@ impl AudioClipBank {
                 && let Some(elapsed) = mixer.cue_time.checked_sub(last)
                 && elapsed.as_secs_f32() < self.cooldown_secs
             {
+                mixer.rejected(&self.bus, crate::VoiceDecisionReason::Cooldown);
                 return Ok(None);
             }
         }
         if let Some(limit) = self.max_polyphony {
             self.voices.retain(VoiceActivity::active);
             if self.voices.len() >= limit as usize {
+                mixer.rejected(&self.bus, crate::VoiceDecisionReason::EmitterLimit);
                 return Ok(None);
             }
         }
-        let Some((handle, options)) = self.select()? else {
+        // A miss scans onward on the next probe without committing the
+        // round-robin cursor, previous selection or random stream.
+        let Some(choice) = self.prepare(self.missing_probe.unwrap_or(self.cursor))? else {
+            mixer.rejected(&self.bus, crate::VoiceDecisionReason::AssetNotResident);
             return Ok(None);
         };
-        let Some(clip) = clips.get(handle) else {
+        let Some(clip) = clips.get(choice.clip) else {
+            self.missing_probe = Some(choice.next);
+            mixer.rejected(&self.bus, crate::VoiceDecisionReason::AssetNotResident);
             return Ok(None);
         };
-        let shot = mixer.play_one_shot_with(clip, options)?;
+        let shot = mixer.play_one_shot_with(clip, choice.options.clone())?;
+        self.commit(&choice);
         if self.cooldown_secs > 0.0 {
             self.last_start = Some(mixer.cue_time);
         }
@@ -199,6 +215,19 @@ impl AudioClipBank {
     /// handle if another clip is available. The returned options contain the sampled settings.
     /// Selection alone does not start playback or apply bank playback limits.
     pub fn select(&mut self) -> Result<Option<(Handle<AudioClip>, OneShotOptions)>, AudioError> {
+        let Some(choice) = self.prepare(self.cursor)? else {
+            return Ok(None);
+        };
+        self.commit(&choice);
+        Ok(Some((choice.clip, choice.options)))
+    }
+    fn commit(&mut self, choice: &Selection) {
+        self.previous = Some(choice.clip);
+        self.cursor = choice.next;
+        self.random = choice.random.clone();
+        self.missing_probe = None;
+    }
+    fn prepare(&self, cursor: usize) -> Result<Option<Selection>, AudioError> {
         let len = self.clips.len();
         if len == 0 {
             return Ok(None);
@@ -212,23 +241,25 @@ impl AudioClipBank {
         if min_pitch > max_pitch || min_volume > max_volume {
             return Err(AudioError::InvalidVariation);
         }
-        let start = self.cursor % len;
+        let start = cursor % len;
         let index = (start..len)
             .chain(0..start)
             .find(|&index| Some(self.clips[index]) != self.previous)
             .unwrap_or(start);
         let clip = self.clips[index];
-        self.cursor = index + 1;
-        self.previous = Some(clip);
-        Ok(Some((
+        let mut random = self.random.clone();
+        let options = OneShotOptions {
+            pitch: random.between(min_pitch, max_pitch),
+            volume: random.between(min_volume, max_volume),
+            bus: self.bus.clone(),
+            ..Default::default()
+        };
+        Ok(Some(Selection {
+            next: index + 1,
             clip,
-            OneShotOptions {
-                pitch: self.random.between(min_pitch, max_pitch),
-                volume: self.random.between(min_volume, max_volume),
-                bus: self.bus.clone(),
-                ..OneShotOptions::default()
-            },
-        )))
+            random,
+            options,
+        }))
     }
 }
 
@@ -315,8 +346,9 @@ impl AudioMixer {
         {
             return Err(AudioError::InvalidVariation);
         }
-        let pitch = options.pitch + self.random.between(-1.0, 1.0) * options.pitch_jitter;
-        let gain = options.volume + self.random.between(-1.0, 1.0) * options.volume_jitter;
+        let mut random = self.random.clone();
+        let pitch = options.pitch + random.between(-1.0, 1.0) * options.pitch_jitter;
+        let gain = options.volume + random.between(-1.0, 1.0) * options.volume_jitter;
         self.start_sound(
             clip,
             &options.bus,
@@ -329,6 +361,7 @@ impl AudioMixer {
             },
         )
         .map(OneShot)
+        .inspect(|_| self.random = random)
     }
 }
 

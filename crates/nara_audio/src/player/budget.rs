@@ -1,4 +1,5 @@
 use super::*;
+use crate::{VoiceAdmissionOutcome as Outcome, VoiceDecisionReason as Reason};
 use nara_ecs::Resource;
 use std::cmp::Reverse;
 
@@ -11,8 +12,7 @@ pub enum VoiceVirtualization {
     Virtualize,
 }
 
-/// Shared by gameplay and realtime ECS clip players. Direct mixer calls and streams
-/// retain their independent per-track capacity and priority stealing rules.
+/// ECS clip quota within the global mixer admission limits.
 #[derive(Resource, Debug, Clone, Copy, PartialEq)]
 pub struct AudioVoiceBudget {
     pub max_physical_voices: usize,
@@ -113,6 +113,7 @@ pub(super) struct Candidate {
     bus: usize,
     eligible: bool,
     admitted: bool,
+    attempted: bool,
 }
 
 impl Candidate {
@@ -146,6 +147,7 @@ impl Candidate {
             eligible: !track.virtualizes
                 || (gain >= floor && !mixer.bus_paused(&track.bus).unwrap_or(false)),
             admitted: false,
+            attempted: false,
         })
     }
 }
@@ -179,6 +181,7 @@ impl AudioPlayback {
                     score: (0, 0, Reverse(EntityOrderKey::new(entity, identity))),
                     eligible: false,
                     admitted: false,
+                    attempted: false,
                 }),
                 Err(error) => self.fail(error),
             }
@@ -224,8 +227,13 @@ impl AudioPlayback {
         live: &mut PhysicalVoices,
         entity: Entity,
         mixer: &mut AudioMixer,
+        fallback: Option<Outcome>,
     ) -> Result<(), AudioError> {
         if !live.0.contains_key(&entity) {
+            let t = self.transport.as_mut().unwrap();
+            t.settings.source = Some(crate::AudioSourceKey(entity.to_bits()));
+            t.settings.fallback = fallback;
+            t.settings.promotion = self.residency == Residency::Virtual;
             live.0.insert(entity, self.materialize(mixer)?);
         }
         let mut voice = live.0[&entity]
@@ -273,6 +281,8 @@ impl AudioPlayerUpdate<'_, '_> {
                 && voice.routed.handle.state() != KiraPlaybackState::Stopped
                 && !(voice.stopping && p.resync)
         });
+        self.mixer.begin_admissions();
+        let virtual_limit = self.mixer.voice_limits().virtual_voices;
         let diagnostics = &mut *self.diagnostics;
         diagnostics.virtual_voices = 0;
         self.candidates.sort_unstable_by_key(|c| Reverse(c.score));
@@ -291,13 +301,27 @@ impl AudioPlayerUpdate<'_, '_> {
         // Monotonic reverse cursors cap the eviction scans at O(B * N).
         let mut bus_tails = [self.candidates.len(); crate::mixer::MAX_AUDIO_BUSES];
         let mut global_tail = self.candidates.len();
+        let mut virtual_free = virtual_limit;
         for i in 0..self.candidates.len() {
             let c = &self.candidates[i];
+            let (_, _, mut playback, ..) = self.players.get_mut(c.entity).unwrap();
+            let track = playback.transport.as_ref().unwrap();
+            // Reserve fallback residency in the same priority order used by the
+            // final placement pass. Physical admission returns this reservation.
+            let fallback = track.virtualizes.then(|| {
+                if virtual_free == 0 {
+                    return Outcome::Rejected;
+                }
+                virtual_free -= 1;
+                if playback.residency == Residency::Physical {
+                    Outcome::Demoted
+                } else {
+                    Outcome::Virtualized
+                }
+            });
             if !c.eligible || remaining == 0 {
                 continue;
             }
-            let (_, _, mut playback, ..) = self.players.get_mut(c.entity).unwrap();
-            let track = playback.transport.as_ref().unwrap();
             if !self.live.0.contains_key(&c.entity) {
                 let (free, stealable) = self
                     .mixer
@@ -334,8 +358,13 @@ impl AudioPlayerUpdate<'_, '_> {
                     }
                 }
             }
-            match playback.reconcile(&mut self.live, c.entity, &mut self.mixer) {
+            let entity = c.entity;
+            self.candidates[i].attempted = !self.live.0.contains_key(&entity);
+            match playback.reconcile(&mut self.live, entity, &mut self.mixer, fallback) {
                 Ok(()) => {
+                    if matches!(fallback, Some(Outcome::Demoted | Outcome::Virtualized)) {
+                        virtual_free += 1;
+                    }
                     remaining -= 1;
                     self.candidates[i].admitted = true;
                 }
@@ -362,7 +391,43 @@ impl AudioPlayerUpdate<'_, '_> {
                 continue;
             }
             self.live.0.remove(&c.entity);
-            if t.virtualizes {
+            let virtualize = t.virtualizes && diagnostics.virtual_voices < virtual_limit;
+            if !c.attempted && p.residency != Residency::Virtual {
+                let gain = self
+                    .mixer
+                    .voice_route(&t.bus)
+                    .map_or(0., |(_, v)| t.settings.gain * v);
+                let reason = if self.mixer.bus(&t.bus).is_none() {
+                    Reason::InvalidRoute
+                } else if !virtualize && t.virtualizes {
+                    Reason::VirtualLimit
+                } else if !c.eligible {
+                    if self.mixer.bus_paused(&t.bus) == Some(true) {
+                        Reason::PausedRoute
+                    } else if gain == 0. {
+                        Reason::MutedRoute
+                    } else {
+                        Reason::BelowAudibilityThreshold
+                    }
+                } else {
+                    Reason::GlobalPhysicalLimit
+                };
+                self.mixer.record_decision(
+                    &t.bus,
+                    reason,
+                    Some(crate::AudioSourceKey(c.entity.to_bits())),
+                    if !virtualize {
+                        Outcome::Rejected
+                    } else if p.residency == Residency::Physical {
+                        Outcome::Demoted
+                    } else {
+                        Outcome::Virtualized
+                    },
+                    t.settings.priority,
+                    gain,
+                );
+            }
+            if virtualize {
                 if p.residency == Residency::Physical {
                     diagnostics.demotions = diagnostics.demotions.saturating_add(1);
                 }
@@ -380,5 +445,6 @@ impl AudioPlayerUpdate<'_, '_> {
             }
         }
         diagnostics.physical_voices = self.live.0.len();
+        self.mixer.ecs_totals(diagnostics);
     }
 }
