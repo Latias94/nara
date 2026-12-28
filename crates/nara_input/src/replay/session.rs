@@ -4,7 +4,7 @@ use nara_app::{
 };
 use nara_ecs::{IntoScheduleConfigs, Res, ResMut, World, error::BevyError};
 
-use crate::{ActionBuffer, ActionState, FixedInputOverride, INPUT_PLUGIN_ID};
+use crate::{ActionBuffer, ActionState, INPUT_PLUGIN_ID, fixed::PublishedInput};
 
 use super::{
     FixedActionState, FixedInputReplay, FixedInputReplayPlugin, Mode, RecordedActions,
@@ -17,10 +17,13 @@ impl FixedInputReplay {
         matches!(self.mode, Mode::Live | Mode::Recording { .. })
     }
 
+    /// Start from a post-clear checkpoint. Replay log v1 records seat discards but
+    /// does not encode a session boundary's global buffer clear.
     pub fn start_recording(&mut self, observe: SimulationObserver) {
         self.begin_recording(observe, ReplayLog::default());
     }
 
+    /// As with [Self::start_recording], start only from a post-clear checkpoint.
     pub fn start_recording_with_metadata(
         &mut self,
         observe: SimulationObserver,
@@ -92,7 +95,7 @@ impl FixedInputReplay {
         let previous = std::mem::take(&mut self.mode);
         if matches!(previous, Mode::Playing { .. } | Mode::Reproducing { .. }) {
             self.clear_buffer = true;
-            self.staged_clear = false;
+            self.published = None;
         }
         self.error = None;
         self.causal_divergence = None;
@@ -110,7 +113,7 @@ impl FixedInputReplay {
                     *input = FixedActionState::default();
                 }
                 if let Some(mut buffer) = world.get_resource_mut::<ActionBuffer>()
-                    && replay.take_clear_buffer()
+                    && replay.buffer_clear_pending()
                 {
                     buffer.clear();
                 }
@@ -127,21 +130,29 @@ impl FixedInputReplay {
         self.clear_buffer
     }
 
-    pub(crate) fn stage_buffer_clear(&mut self) {
-        self.staged_clear = self.clear_buffer;
+    pub(crate) fn publish_input(&mut self, input: PublishedInput) {
+        self.published = Some(input);
     }
 
-    /// Only consume a request observed at input publication. A later stop belongs to the
-    /// next new tick, even when it happens inside a fixed gameplay system.
-    pub fn commit_buffer_clear(&mut self) {
-        if std::mem::take(&mut self.staged_clear) {
+    /// A later stop invalidates the publication and belongs to the next new tick.
+    pub(crate) fn commit_live_input(&mut self) {
+        if matches!(
+            self.published,
+            Some(
+                PublishedInput::Live { clear: true } | PublishedInput::LiveOverride { clear: true }
+            )
+        ) {
             self.clear_buffer = false;
         }
     }
 
-    pub(crate) fn take_clear_buffer(&mut self) -> bool {
-        self.staged_clear = false;
-        std::mem::take(&mut self.clear_buffer)
+    /// Explicit acknowledgement by a rollback host after its entire forward transaction
+    /// commits. The host supplies the clear in its frozen input and owns this decision.
+    /// Resimulation alone never acknowledges a pending live request.
+    pub fn commit_buffer_clear(&mut self) {
+        if self.published.is_some_and(PublishedInput::clear) {
+            self.clear_buffer = false;
+        }
     }
 
     #[must_use]
@@ -245,10 +256,10 @@ fn verify(world: &mut World) -> Result<(), BevyError> {
     };
     let time = *world.resource::<FixedTime>();
     let tick = time.tick();
-    if world
-        .get_resource::<FixedInputOverride>()
-        .is_some_and(|source| source.tick() == tick)
-    {
+    if matches!(
+        replay.published,
+        Some(PublishedInput::LiveOverride { .. } | PublishedInput::HistoricalOverride { .. })
+    ) {
         return Ok(());
     }
     let actual = observe(world).map_err(|source| ReplayError::InvalidSample { tick, source });

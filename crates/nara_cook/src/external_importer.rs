@@ -1101,11 +1101,8 @@ fn read_product_file(
     kind: NpakEntryKind,
     remaining: usize,
 ) -> io::Result<Vec<u8>> {
-    let limit = if kind == NpakEntryKind::AiBundle {
-        remaining.min(crate::AI_BUNDLE_MAX_BYTES)
-    } else {
-        remaining
-    };
+    let limit =
+        crate::delivery::product_byte_limit(kind).map_or(remaining, |limit| remaining.min(limit));
     read_bounded(file, limit)
 }
 
@@ -1127,6 +1124,13 @@ fn resolve_product_kind(raw: &str) -> Result<NpakEntryKind, ExternalToolError> {
 }
 
 fn ensure_builtin_kind_supported(raw: &str, kind: NpakEntryKind) -> Result<(), ExternalToolError> {
+    #[cfg(not(feature = "gameplay"))]
+    if kind == NpakEntryKind::Gameplay {
+        return Err(ExternalToolError::InvalidProductKind {
+            kind: raw.to_owned(),
+            reason: "Gameplay catalogs require the gameplay Cook feature",
+        });
+    }
     #[cfg(not(feature = "ai"))]
     if kind == NpakEntryKind::AiBundle {
         return Err(ExternalToolError::InvalidProductKind {
@@ -1441,6 +1445,20 @@ pub(crate) fn validate_product_payload(
         }
         NpakEntryKind::Dialogue => {
             nara_narrative::validate_cooked_dialogue(bytes).map_err(|e| invalid(&e))?;
+        }
+        NpakEntryKind::Gameplay => {
+            #[cfg(feature = "gameplay")]
+            {
+                if !product_dependencies.is_empty() {
+                    return Err(invalid(&"NGLY v1 forbids product dependencies"));
+                }
+                nara_gameplay::wire::validate_cooked(bytes).map_err(|e| invalid(&e))?;
+            }
+            #[cfg(not(feature = "gameplay"))]
+            return Err(ExternalToolError::InvalidProductKind {
+                kind: kind.to_string(),
+                reason: "Gameplay catalogs require the gameplay Cook feature",
+            });
         }
         NpakEntryKind::AiBundle => {
             #[cfg(feature = "ai")]
@@ -1944,6 +1962,28 @@ mod tests {
         assert!(
             matches!(validate(AiCookMode::DevelopmentWithSymbols),Err(ExternalToolError::InvalidProductPayload{reason,..}) if reason.contains("DEBUG_SYMBOLS"))
         );
+    }
+
+    #[test]
+    fn external_gameplay_requires_feature_and_bounded_product_files() {
+        #[cfg(not(feature = "gameplay"))]
+        assert!(matches!(
+            resolve_product_kind("gameplay"),
+            Err(ExternalToolError::InvalidProductKind { .. })
+        ));
+        #[cfg(feature = "gameplay")]
+        {
+            use std::io::Seek;
+            let kind = resolve_product_kind("gameplay").unwrap();
+            let limit = nara_gameplay::GameplayLimits::MAX.max_cooked_bytes;
+            for (len, remaining) in [(limit + 1, MAX_BUNDLE), (513, 512)] {
+                let mut file = tempfile::tempfile().unwrap();
+                file.set_len(len as u64).unwrap();
+                let error = read_product_file(&mut file, kind, remaining).unwrap_err();
+                assert_eq!(error.kind(), io::ErrorKind::FileTooLarge);
+                assert_eq!(file.stream_position().unwrap(), 0);
+            }
+        }
     }
 
     #[cfg(feature = "ai")]

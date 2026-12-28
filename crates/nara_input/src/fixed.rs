@@ -21,6 +21,47 @@ use crate::replay::FixedInputReplay;
 pub(crate) const MAX_FIXED_HELD_ACTIONS: usize = MAX_ACTION_BINDINGS * MAX_SEAT_ACTION_MAPS;
 pub(crate) const MAX_FIXED_EDGES: usize = 2 * MAX_FIXED_HELD_ACTIONS;
 
+/// Clear buffered gestures before processing the current fixed tick's edges.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct FixedBufferReset<'a> {
+    pub all: bool,
+    pub seats: &'a [InputSeatId],
+}
+
+/// A driver's override may change between publication and fixed commit.
+#[cfg(feature = "replay")]
+#[derive(Debug, Clone, Copy)]
+pub(crate) enum PublishedInput {
+    Live { clear: bool },
+    LiveOverride { clear: bool },
+    HistoricalOverride { clear: bool },
+    ReplayLog,
+}
+
+#[cfg(feature = "replay")]
+impl PublishedInput {
+    fn resolve(source: Option<&FixedInputOverride>, replay: Option<&FixedInputReplay>) -> Self {
+        let pending = || replay.is_some_and(FixedInputReplay::buffer_clear_pending);
+        match source {
+            Some(input) => match input.replay_buffer_clear {
+                Some(clear) => Self::HistoricalOverride { clear },
+                None => Self::LiveOverride { clear: pending() },
+            },
+            None if replay.is_some_and(|r| !r.accepts_live_input()) => Self::ReplayLog,
+            None => Self::Live { clear: pending() },
+        }
+    }
+
+    pub(crate) fn clear(self) -> bool {
+        match self {
+            Self::Live { clear }
+            | Self::LiveOverride { clear }
+            | Self::HistoricalOverride { clear } => clear,
+            Self::ReplayLog => false,
+        }
+    }
+}
+
 /// Resolved actions for `FixedUpdate`. Each tick sees the latest held values. Ordered edges,
 /// relative motion, and tap pulses accumulate between ticks and are consumed exactly once.
 /// Read [`ActionState`] instead for display-frame input in `Update`.
@@ -29,6 +70,8 @@ pub struct FixedActionState {
     state: ActionState,
     continuous: Option<Vec<RecordedHeldAction>>,
     buffer_discards: Vec<InputSeatId>,
+    #[cfg(feature = "replay")]
+    reset_all: bool,
     live_snapshot: Weak<RecordedActions>,
 }
 
@@ -41,6 +84,17 @@ impl Deref for FixedActionState {
 }
 
 impl FixedActionState {
+    /// A tick-local notification. Replay-stop clears are independent of recorded input.
+    pub fn buffer_reset(&self) -> FixedBufferReset<'_> {
+        FixedBufferReset {
+            #[cfg(feature = "replay")]
+            all: self.reset_all,
+            #[cfg(not(feature = "replay"))]
+            all: false,
+            seats: &self.buffer_discards,
+        }
+    }
+
     pub fn snapshot(&self) -> RecordedActions {
         let mut snapshot = self.state.recorded();
         snapshot.continuous.clone_from(&self.continuous);
@@ -49,6 +103,10 @@ impl FixedActionState {
     }
 
     pub fn restore(&mut self, snapshot: &RecordedActions) {
+        #[cfg(feature = "replay")]
+        {
+            self.reset_all = false;
+        }
         self.live_snapshot = Weak::new();
         self.state.load_recorded(snapshot);
         self.continuous.clone_from(&snapshot.continuous);
@@ -558,17 +616,11 @@ pub(crate) fn publish_fixed_actions(params: FixedPublication<'_>) -> Result<(), 
     } = params;
     let source = source.filter(|source| source.tick == time.tick());
     #[cfg(feature = "replay")]
-    let clear = source
-        .as_ref()
-        .and_then(|source| source.replay_buffer_clear)
-        .unwrap_or_else(|| {
-            replay
-                .as_deref()
-                .is_some_and(FixedInputReplay::buffer_clear_pending)
-        });
-    let live_tick = source.is_none();
+    let publication = PublishedInput::resolve(source.as_deref(), replay.as_deref());
     #[cfg(feature = "replay")]
-    let live_tick = live_tick && replay.as_ref().is_none_or(|r| r.accepts_live_input());
+    let live_tick = matches!(publication, PublishedInput::Live { .. });
+    #[cfg(not(feature = "replay"))]
+    let live_tick = source.is_none();
     if let Some(source) = source {
         fixed.restore(&source.actions);
     } else {
@@ -592,11 +644,16 @@ pub(crate) fn publish_fixed_actions(params: FixedPublication<'_>) -> Result<(), 
         }
     }
     #[cfg(feature = "replay")]
-    if clear {
+    {
+        // Publish even when capture_live reused a steady Arc. A failed tick never
+        // reaches the fixed commit hook, so the next attempt sees the same request.
+        fixed.reset_all = publication.clear();
         if let Some(replay) = replay.as_deref_mut() {
-            replay.stage_buffer_clear();
+            replay.publish_input(publication);
         }
-        buffer.clear();
+        if fixed.reset_all {
+            buffer.clear();
+        }
     }
     buffer.discard_seats(&fixed.buffer_discards);
     buffer.advance(time.delta(), fixed.edges());
@@ -608,19 +665,10 @@ pub(crate) fn publish_fixed_actions(params: FixedPublication<'_>) -> Result<(), 
 
 #[cfg(feature = "replay")]
 pub(crate) fn commit_buffer_clear(world: &mut nara_ecs::World) {
-    if world
-        .get_resource::<FixedInputOverride>()
-        .is_some_and(|source| {
-            source.tick == world.resource::<FixedTime>().tick()
-                && source.replay_buffer_clear.is_some()
-        })
-    {
-        return;
-    }
     if let Some(mut replay) = world.get_resource_mut::<FixedInputReplay>()
         && replay.buffer_clear_pending()
     {
-        replay.commit_buffer_clear();
+        replay.commit_live_input();
     }
 }
 
@@ -630,6 +678,54 @@ mod steady_tests {
     use crate::{
         ActionMapBuilder, AxisDirection, KeyCode, MouseAxis, MouseButton, VirtualActionPulse,
     };
+
+    #[cfg(feature = "replay")]
+    #[test]
+    fn replay_reset_expires_even_when_the_live_arc_is_reused() {
+        use crate::replay::{FixedInputReplayPlugin, ReplayObservation};
+        let mut app = nara_app::App::new();
+        app.add_plugins((crate::InputPlugin, FixedInputReplayPlugin))
+            .unwrap();
+        let observe = |_: &nara_ecs::World| Ok(ReplayObservation::digest_only([0; 32]));
+        app.world_mut()
+            .unwrap()
+            .resource_mut::<FixedInputReplay>()
+            .start_recording(observe);
+        app.step_fixed(FixedTime::DEFAULT_TIMESTEP).unwrap();
+        app.world_mut().unwrap().resource_scope(
+            |world, mut replay: nara_ecs::Mut<FixedInputReplay>| {
+                let log = replay.finish_recording().unwrap();
+                replay.start_playback(log, observe).unwrap();
+                replay.stop(&mut world.resource_mut::<FixedActionState>());
+            },
+        );
+        app.step_fixed(FixedTime::DEFAULT_TIMESTEP).unwrap();
+        let fixed = app.world().resource::<FixedActionState>();
+        let first = fixed.live_snapshot.clone();
+        assert!(fixed.buffer_reset().all);
+        app.step_fixed(FixedTime::DEFAULT_TIMESTEP).unwrap();
+        let fixed = app.world().resource::<FixedActionState>();
+        assert!(first.ptr_eq(&fixed.live_snapshot));
+        assert!(!fixed.buffer_reset().all);
+    }
+
+    #[test]
+    fn reset_exposes_recorded_seats_without_global_clear() {
+        let seats = [InputSeatId::PRIMARY];
+        let mut fixed = FixedActionState::default();
+        fixed.restore(
+            &RecordedActions::default()
+                .with_buffer_discards(seats)
+                .unwrap(),
+        );
+        assert_eq!(
+            fixed.buffer_reset(),
+            FixedBufferReset {
+                all: false,
+                seats: &seats
+            }
+        );
+    }
 
     #[test]
     fn gameplay_builder_builds_from_owned_and_chained_receivers() -> Result<(), Box<dyn Error>> {

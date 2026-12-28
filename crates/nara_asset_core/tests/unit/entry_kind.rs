@@ -41,13 +41,17 @@ fn built_in_wire_tags_remain_stable() {
         VfxEffect3d,
         AiBundle,
         Video,
+        Gameplay,
     ];
-    for (tag, kind) in (1..=37).zip(builtin) {
+    assert_eq!(builtin.len(), 38);
+    let mut names = std::collections::BTreeSet::new();
+    for (tag, kind) in (1..=38).zip(builtin) {
         assert_eq!(kind.to_wire(), tag);
         assert_eq!(kind.checked_to_wire(), Some(tag));
         assert_eq!(NpakEntryKind::from_wire(tag), Some(kind));
         assert_eq!(NpakEntryKind::custom_raw(tag), None);
         let name = kind.builtin_name().expect("built-in kind name");
+        assert!(names.insert(name));
         assert_eq!(NpakEntryKind::from_builtin_name(name), Some(kind));
         assert_eq!(kind.to_string(), name);
     }
@@ -60,7 +64,7 @@ fn built_in_wire_tags_remain_stable() {
     ] {
         assert_eq!(NpakEntryKind::from_builtin_name(invalid), None);
     }
-    for tag in [0, 38, 100, CUSTOM_TAG_BIT - 1] {
+    for tag in [0, 39, 100, CUSTOM_TAG_BIT - 1] {
         assert_eq!(NpakEntryKind::from_wire(tag), None);
         assert_eq!(NpakEntryKind::custom_raw(tag), None);
     }
@@ -84,6 +88,7 @@ fn built_in_wire_tags_remain_stable() {
         (VfxEffect3d, "vfx_effect3d"),
         (AiBundle, "ai_bundle"),
         (Video, "video"),
+        (Gameplay, "gameplay"),
     ] {
         assert_eq!(kind.builtin_name(), Some(name));
         assert_eq!(kind.to_string(), name);
@@ -154,6 +159,7 @@ fn graphs_ai_and_video_require_import_before_delivery() {
     use crate::classification::*;
     for (suffix, importer, kind) in [
         ("ai.ron", AI_IMPORTER, NpakEntryKind::AiBundle),
+        ("gameplay.ron", GAMEPLAY_IMPORTER, NpakEntryKind::Gameplay),
         ("webm", VIDEO_IMPORTER, NpakEntryKind::Video),
         (
             "shadergraph.ron",

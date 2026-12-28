@@ -389,6 +389,20 @@ jobs:
           cargo nextest run --locked -p nara_dev_runtime --no-default-features --no-tests fail
           cargo nextest run --locked -p nara_dev_runtime --all-features --no-tests fail
           cargo nextest run --locked -p nara_project --lib mcp managed_rpc --no-tests fail
+      - name: Test Wave 115 deterministic gameplay
+        if: matrix.suite == 'core' && runner.os == 'Linux'
+        run: |
+          cargo nextest run --locked --profile ci -p nara_gameplay --no-default-features --no-tests fail
+          cargo nextest run --locked --profile ci -p nara_gameplay --all-features --no-tests fail
+          cargo nextest run --locked --profile ci -p nara_cook --no-default-features --features 2d --lib --no-tests fail
+          cargo nextest run --locked --profile ci -p nara_cook --no-default-features --features 2d --test gameplay_delivery --no-tests fail
+          cargo nextest run --locked --profile ci -p nara_cook --no-default-features --features 2d,gameplay --lib --no-tests fail
+          cargo nextest run --locked --profile ci -p nara_cook --no-default-features --features 2d,gameplay --test gameplay_delivery --no-tests fail
+          cargo nextest run --locked --profile ci -p nara_cook --no-default-features --features 3d,gameplay --lib --no-tests fail
+          cargo nextest run --locked --profile ci -p nara_cook --no-default-features --features 3d,gameplay --test gameplay_delivery --no-tests fail
+          cargo nextest run --locked --profile ci -p nara_project --features gameplay --test contracts_anti_rot --no-tests fail
+          cargo check --locked -p nara_cli --no-default-features --features gameplay
+          cargo nextest run --locked --profile ci -p nara_test_support --no-default-features --features gameplay --test gameplay_cross_track --no-tests fail
       - name: Test DW-10 headless contracts
         if: matrix.suite == 'core' && runner.os == 'Linux'
         run: |
@@ -691,6 +705,12 @@ jobs:
           workspaces: . -> target
           save-if: ${{ github.ref == 'refs/heads/main' }}
           cache-on-failure: true
+      - name: Check headless gameplay on Wasm
+        run: |
+          cargo check --locked --target wasm32-unknown-unknown -p nara_gameplay --lib --no-default-features
+          cargo check --locked --target wasm32-unknown-unknown -p nara_gameplay --lib --no-default-features --features cooked
+          cargo check --locked --target wasm32-unknown-unknown -p nara_gameplay --lib --no-default-features --features runtime,rollback
+          cargo check --locked --target wasm32-unknown-unknown -p nara --lib --no-default-features --features headless,gameplay
       - name: Check DW-10 browser builds
         run: |
           cargo check --locked --target wasm32-unknown-unknown -p nara_video_web -p nara_platform -p nara_telemetry

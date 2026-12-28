@@ -20,6 +20,7 @@ test-fixtures = []
 parallel-hash = ["blake3/rayon", "nara_asset_authoring/parallel-hash"]
 private-tempdir = ["dep:tempfile"]
 web-export = ["delivery", "dep:brotli", "dep:flate2", "dep:wasmparser"]
+gameplay = ["delivery", "dep:nara_gameplay"]
 delivery = [
     "dep:nara_animation",
     "dep:nara_dev_protocol",
@@ -80,6 +81,7 @@ krisix = { workspace = true, optional = true, features = ["alloc"] }
 krisix-cook = { workspace = true, optional = true, features = ["alloc", "spatial", "htn", "crowd"] }
 krisix-htn = { workspace = true, optional = true, features = ["alloc"] }
 krisix-spatial = { workspace = true, optional = true, features = ["alloc"] }
+nara_gameplay = { workspace = true, optional = true, features = ["cook"] }
 nara_ai = { workspace = true, optional = true, features = ["runtime", "cooked", "spatial", "htn", "crowd"] }
 
 [target.'cfg(unix)'.dependencies]

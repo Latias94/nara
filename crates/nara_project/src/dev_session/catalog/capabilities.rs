@@ -24,6 +24,7 @@ const SUFFIXES: &[&[&str]] = &[
     SPRITE_ANIMATION_EXTENSIONS,
     PROPERTY_ANIMATION_EXTENSIONS,
     ANIMATION_GRAPH_EXTENSIONS,
+    GAMEPLAY_EXTENSIONS,
     AI_EXTENSIONS,
     TIMELINE_EXTENSIONS,
     LOCALIZATION_EXTENSIONS,
@@ -71,6 +72,7 @@ fn describe(ext: &str) -> Option<Value> {
             });
             match importer {
                 MODEL_IMPORTER => item["requires_feature"] = json!("nara_cook/baozi-importer"),
+                GAMEPLAY_IMPORTER => item["requires_feature"] = json!("nara_cook/gameplay"),
                 AI_IMPORTER => item["requires_feature"] = json!("nara_cook/ai"),
                 SHADER_GRAPH_IMPORTER | VFX_GRAPH_IMPORTER => {
                     item["requires_feature"] = json!("nara_cook/3d")
@@ -99,6 +101,16 @@ fn describe(ext: &str) -> Option<Value> {
         }
     }
     Some(item)
+}
+
+#[test]
+fn gameplay_authoring_is_import_only() {
+    let item = describe("gameplay.ron").unwrap();
+    assert_eq!(item["importer"], GAMEPLAY_IMPORTER);
+    assert_eq!(item["primary_kind"], "Gameplay");
+    assert_eq!(item["delivery"], "import-only");
+    assert_eq!(item["requires_cooked_importer"], true);
+    assert_eq!(item["requires_feature"], "nara_cook/gameplay");
 }
 
 #[test]

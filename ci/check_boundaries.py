@@ -1073,7 +1073,7 @@ def check_play_graph(graph, arguments, *, development=False):
             raise SystemExit(f"Unexpected debug features for {' '.join(arguments)}: {sorted(debug)}")
     if "--features" in arguments:
         profile = arguments[arguments.index("--features") + 1]
-        if profile in ("2d", "full-2d"):
+        if profile.split(",", 1)[0] in ("2d", "full-2d"):
             if "nara_pbr_shader" in graph:
                 raise SystemExit(f"Unexpected 3D material shaders for {' '.join(arguments)}")
             if "nara_vfx_3d" in graph:
@@ -2500,6 +2500,184 @@ def check_asset_classification(root=Path(".")):
         raise SystemExit(f"Asset suffix rules belong in {ASSET_CLASSIFICATION.as_posix()}")
 
 
+GAMEPLAY_ADR = Path("docs/architecture/adr/ADR-019-deterministic-gameplay-middleware.md")
+GAMEPLAY_DESKTOP = 'cfg(any(target_os = "linux", target_os = "macos", windows))'
+GAMEPLAY_FEATURES = {
+    "default": [], "serde": ["dep:serde", "nara_core/serde"], "cooked": ["dep:blake3"],
+    "authoring": ["serde", "dep:ron"], "cook": ["authoring", "cooked"],
+    "runtime": ["cooked", "dep:nara_app", "dep:nara_ecs", "dep:nara_asset", "nara_asset/runtime",
+                "nara_asset/cooked-portable", "dep:nara_reflect", "nara_reflect/runtime"],
+    "rollback": ["runtime", "nara_reflect/postcard"],
+}
+GAMEPLAY_BANS = re.compile(
+    rf"{SHIPPING_ASSET_BANS.pattern}|{UI_PACKAGE_PATTERN}|{STOCK_NET_BANS.pattern}|"
+    r"^(?:wgpu(?:-.*)?|winit|web-sys|nara_(?:window|render_.*|physics.*|world_.*|nav|ai|audio|ui|input|save|narrative))$"
+)
+# SHA-256 of sorted unique JSON tuples at 47b872210, independent of local path packages.
+GAMEPLAY_LOCKS = {
+    "Cargo.lock": (740, "e47e138d01afb6960d83e278070cc5f0e7be7ce968e7ec3bccf0b5d819bd817b"),
+    "reference-game/Cargo.lock": (527, "4a02a4fa6a35b85301c51587970c38cd4d0c239a82e209b1653a2d78fbbfcad4"),
+    "reference-game-3d/Cargo.lock": (549, "756f8d3978de7e0edc9fdffd89bca5108994fb5c99c671540798f45887c075f4"),
+}
+
+
+def check_gameplay_manifest(manifest, workspace):
+    required = {"workspace": True}
+    optional = {"workspace": True, "optional": True}
+    deps = dict.fromkeys(("blake3", "nara_app", "nara_asset", "nara_ecs", "nara_reflect", "serde"), optional)
+    deps.update(nara_core=required, thiserror=required)
+    dev = {"nara_input": {"workspace": True, "features": ["replay"]}, "nara_save": required}
+    if (manifest.get("dependencies") != deps or manifest.get("build-dependencies") or
+            manifest.get("target") != {GAMEPLAY_DESKTOP: {"dependencies": {"ron": optional}}}):
+        raise SystemExit("G1 gameplay production dependencies or desktop RON changed")
+    if manifest.get("dev-dependencies") != dev:
+        raise SystemExit("G1 gameplay dev dependencies must be input/replay and save only")
+    inherited = workspace["workspace"]["dependencies"]
+    for name in (*deps, *dev, "ron"):
+        spec = inherited.get(name)
+        if spec is None or (isinstance(spec, dict) and spec.get("package", name) != name):
+            raise SystemExit(f"G1 gameplay inherited dependency remapped: {name}")
+    if manifest.get("features") != GAMEPLAY_FEATURES:
+        raise SystemExit("G1 gameplay feature matrix changed")
+    if ("crates/nara_gameplay" not in workspace["workspace"]["members"] or
+            workspace["dependencies"].get("nara_gameplay") != optional or
+            workspace["features"].get("gameplay") != ["dep:nara_gameplay", "nara_gameplay/runtime"] or
+            inherited.get("nara_gameplay") != {"path": "crates/nara_gameplay", "version": "0.1.0",
+                                               "default-features": False}):
+        raise SystemExit("G1 root gameplay must be optional and select runtime")
+    for profile in ("default", *SHIPPING_PROFILES, *DEV_PROFILES):
+        pending, seen = [profile], set()
+        while pending:
+            feature = pending.pop()
+            if feature in seen:
+                continue
+            seen.add(feature)
+            if feature == "gameplay" or "nara_gameplay" in feature:
+                raise SystemExit(f"G1 gameplay enabled in {profile}")
+            pending.extend(workspace["features"].get(feature, ()))
+
+
+def check_gameplay_safety(source):
+    tokens = [token for token, _ in rust_tokens(source)]
+    if tokens[:8] != ["#", "!", "[", "forbid", "(", "unsafe_code", ")", "]"]:
+        raise SystemExit("G2 nara_gameplay requires unconditional #![forbid(unsafe_code)]")
+
+
+def check_gameplay_graphs():
+    stock = list(dw10_shipping_profiles())
+    for target in ((), WASM_TARGET):
+        for nav in ("nav-2d", "nav-3d"):
+            stock.append(("-p", "nara", *target, "--no-default-features", "--features", nav))
+    for args in stock:
+        graph = resolved_features(*args)
+        if "nara_gameplay" in graph or "gameplay" in graph.get("nara", ()):
+            raise SystemExit(f"G3 gameplay leak into stock profile {args}")
+
+    for target in ((), WASM_TARGET):
+        for features in ("", "runtime", "runtime,rollback"):
+            flags = ("--features", features) if features else ()
+            args = ("-p", "nara_gameplay", *target, "--no-default-features", *flags)
+            graph = resolved_features(*args)
+            check_dependency_bans("G4 gameplay", graph, GAMEPLAY_BANS, args)
+            enabled = graph.get("nara_gameplay", set())
+            required = set(features.split(",")) if features else set()
+            if ("nara_gameplay" not in graph or not required <= enabled or
+                    enabled & {"authoring", "cook", "serde"} or "serde" in graph.get("nara_reflect", ()) or
+                    (not features and (enabled or {"nara_asset", "nara_app", "nara_ecs", "nara_reflect"} & graph.keys()))):
+                raise SystemExit(f"G4 invalid standalone gameplay selection {args}")
+        for profile in ("headless", "full-2d", "full-3d"):
+            args = ("-p", "nara", *target, "--no-default-features", "--features", f"{profile},gameplay")
+            graph = resolved_features(*args)
+            enabled = graph.get("nara_gameplay", set())
+            if ("gameplay" not in graph.get("nara", ()) or "runtime" not in enabled or
+                    enabled & {"authoring", "cook", "rollback", "serde"}):
+                raise SystemExit(f"G4 expected gameplay runtime in {args}")
+            allowed = fret_bitmap_png("nara", *args[2:]) if "png" in graph and profile != "headless" else ()
+            check_dependency_bans("G4 gameplay", graph, re.compile(shipping_profile_bans(target)[profile]), args, allowed)
+            if profile != "headless":
+                check_play_graph(graph, ("G4", *args))
+                shaders = STOCK_WASM_SHADER_COMPILERS if target == WASM_TARGET else RUNTIME_WESL
+                check_dependency_bans("G4 gameplay", resolved_features(*args, edges="normal"), shaders, args)
+
+    for package in ("nara_cook", "nara_project", "nara_cli"):
+        check_gameplay_tool_graph(package)
+        if package == "nara_cook":
+            for profile in ("delivery", "2d", "3d", "schema-2d", "schema-3d", "2d,gameplay", "3d,gameplay"):
+                check_gameplay_tool_graph(package, "--no-default-features", "--features", profile)
+        else:
+            check_gameplay_tool_graph(package, "--features", "gameplay")
+            check_gameplay_tool_graph(package, "--no-default-features", "--features", "gameplay")
+
+
+def check_gameplay_tool_graph(package, *flags):
+    graph = resolved_features("-p", package, *flags)
+    enabled = graph.get("nara_gameplay", set())
+    if flags and "gameplay" in flags[-1].split(","):
+        if "cook" not in enabled or "runtime" in enabled:
+            raise SystemExit(f"G5 {package} {flags} requires gameplay/cook without runtime")
+    elif "nara_gameplay" in graph or "gameplay" in graph.get(package, ()):
+        raise SystemExit(f"G5 gameplay leak into {package} {flags}")
+
+
+def check_gameplay_sources(root=Path(".")):
+    def compact(path):
+        return "".join(token for token, _ in rust_tokens((root / path).read_text(encoding="utf-8")))
+
+    kind = compact(ASSET_CLASSIFICATION.with_name("kind.rs"))
+    for arm in ("Self::Gameplay=>38,", "38=>Some(Self::Gameplay),",
+                'Self::Gameplay=>"gameplay",', '"gameplay"=>Self::Gameplay,'):
+        if kind.count(arm) != 1:
+            raise SystemExit(f"G6 gameplay kind missing or duplicated: {arm}")
+    decoder = kind.partition("fnfrom_wire(")[2].partition("}")[0]
+    arms = decoder.partition("matchtag{")[2].removesuffix(",").split(",")
+    tags = [int(match[1]) for arm in arms if (match := re.fullmatch(r"(\d+)=>Some\(Self::\w+\)", arm))]
+    custom = "iftag&CUSTOM_TAG_BIT!=0{Some(Self::Custom(tag))}else{None}"
+    if (sorted(tags) != list(range(1, 39)) or "38=>Some(Self::Gameplay)" not in arms or
+            len(arms) != len(tags) + 1 or arms[-1] != "_=>Self::custom_raw(tag)" or kind.count("=>38,") != 1 or
+            "constCUSTOM_TAG_BIT:u64=1u64<<63;" not in kind or custom not in kind):
+        raise SystemExit("G6 built-in tags must be 1..38 with 39 reserved")
+    rules = compact(ASSET_CLASSIFICATION).partition("suffix_table!{importers{")[2]
+    expected = ('GAMEPLAY_IMPORTER="nara.gameplay",GAMEPLAY_EXTENSIONS=&["gameplay.ron"],'
+                'Imported(Gameplay),RequireCooked;')
+    if (rules.partition("}")[0].count(expected) != 1 or rules.lower().count('"gameplay.ron"') != 1 or
+            rules.count('"nara.gameplay"') != 1):
+        raise SystemExit("G6 expected one cooked .gameplay.ron suffix")
+    adr = root / GAMEPLAY_ADR
+    if not adr.is_file() or not 1 <= len(adr.read_text(encoding="utf-8").splitlines()) <= 150:
+        raise SystemExit("G6 ADR-019 must exist and contain at most 150 lines")
+    check_dw10_frozen_sources(root)
+    digest = hashlib.sha256()
+    for path in sorted((root / "src").rglob("*"), key=lambda p: p.as_posix()):
+        if path.is_file():
+            digest.update(path.relative_to(root).as_posix().encode() + b"\0")
+            digest.update(path.read_bytes().replace(b"\r\n", b"\n") + b"\0")
+    if digest.hexdigest() != "7241f4a90e37f7d5800ed98e0c52350739625cebc668d950c762d438130a992b":
+        raise SystemExit("G6 frozen root src changed")
+
+
+def check_gameplay_lock(path, entries):
+    wgpu = [(p["version"], p.get("source")) for p in entries if p["name"] == "wgpu"]
+    if wgpu != [("30.0.2", REGISTRY_SOURCE)]:
+        raise SystemExit(f"G7 {path} must resolve one crates.io wgpu 30.0.2")
+    keys = ("name", "version", "source", "checksum")
+    ids = {tuple(p.get(k) for k in keys) for p in entries if "source" in p}
+    encoded = json.dumps(sorted(ids, key=lambda row: (*row[:3], row[3] or "")), separators=(",", ":"))
+    if (len(ids), hashlib.sha256(encoded.encode()).hexdigest()) != GAMEPLAY_LOCKS[path]:
+        raise SystemExit(f"G7 external package identities changed in {path} ({len(ids)} packages)")
+
+
+def check_gameplay_boundaries(root=Path(".")):
+    crate = root / "crates/nara_gameplay"
+    manifest = tomllib.loads((crate / "Cargo.toml").read_text(encoding="utf-8"))
+    check_gameplay_manifest(manifest, tomllib.loads((root / "Cargo.toml").read_text(encoding="utf-8")))
+    library = crate / manifest.get("lib", {}).get("path", "src/lib.rs")
+    check_gameplay_safety(library.read_text(encoding="utf-8"))
+    check_gameplay_sources(root)
+    for path in LOCKFILES:
+        check_gameplay_lock(path, tomllib.loads((root / path).read_text(encoding="utf-8"))["package"])
+    check_gameplay_graphs()
+
+
 def check_linux_audio():
     target = ("--target", "x86_64-unknown-linux-gnu", "--no-default-features")
     for profile in ("audio-device", "full-2d", "full-3d"):
@@ -2525,6 +2703,7 @@ def main(argv=None):
     check_workspace_manifests()
     check_dw10_workspace_manifests()
     check_dw10_frozen_sources()
+    check_gameplay_boundaries()
     check_dw10_core_isolation()
     check_dw10_video_web_targets()
     check_dw10_profiler_features()

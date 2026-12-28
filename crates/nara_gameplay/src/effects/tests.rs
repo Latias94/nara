@@ -1,0 +1,374 @@
+use super::*;
+use fixture::*;
+
+fn setup() -> (GameplayCatalogAsset, GameplayState, ActorKey, ActorKey) {
+    let mut catalog = sample_catalog_asset();
+    let state = sample_gameplay_state();
+    let keys: Vec<_> = state.actors.keys().copied().collect();
+    let spec = &mut catalog.spec.effects[0];
+    spec.on_apply.clear();
+    spec.duration = EffectDuration::Finite(NonZeroU32::new(3).unwrap());
+    spec.stacking = Some(StackingPolicy::RefreshDuration);
+    spec.period = Some(NonZeroU32::MIN);
+    spec.periodic = vec![AttributeDelta {
+        attribute_id: "health".into(),
+        amount: GameplayValue::from_int_checked(-1).unwrap(),
+    }];
+    spec.grants = vec![TagId(2)];
+    (catalog, state, keys[0], keys[1])
+}
+
+#[test]
+fn local_periods_pause_and_expiry_wins_over_same_tick_refresh() {
+    let (mut catalog, mut state, a, b) = setup();
+    catalog.spec.effects[0].clock = EffectClock::TargetActorLocal;
+    let cmd = GameplayCommand::ApplyEffect {
+        source: a,
+        target: b,
+        effect_id: "heal".into(),
+    };
+    for (tick, health) in [100, 100, 100, 99, 98, 98].into_iter().enumerate() {
+        let commands = match tick {
+            0 => vec![
+                cmd.clone(),
+                GameplayCommand::Freeze {
+                    actor: b,
+                    ticks: TickSpan(2),
+                },
+            ],
+            5 => vec![cmd.clone()],
+            _ => vec![],
+        };
+        let result = step_tick(
+            &catalog,
+            &mut state,
+            &GameplayTickInput {
+                sim_tick: SimTick(tick as u64),
+                commands,
+                ..Default::default()
+            },
+        )
+        .unwrap();
+        let actor = &state.actors[&b];
+        assert_eq!(
+            actor.attributes.current[&"health".into()],
+            GameplayValue::from_int_checked(health).unwrap()
+        );
+        assert_eq!(
+            actor.tags.inherited_counts,
+            [(TagId(1), 1), (TagId(2), 1)].into()
+        );
+        if tick <= 2 {
+            assert_eq!(
+                actor.effects[&EffectInstanceId(1)].next_period_tick,
+                Some(2)
+            );
+        }
+        if tick == 5 {
+            assert!(matches!(
+                result.events[..],
+                [
+                    GameplayEvent::EffectExpired(_, EffectInstanceId(1)),
+                    GameplayEvent::EffectApplied(_, EffectInstanceId(2))
+                ]
+            ));
+        }
+    }
+}
+
+#[test]
+fn global_period_precedes_refresh_and_keeps_its_period_cursor() {
+    let (mut catalog, mut state, a, b) = setup();
+    catalog.spec.effects[0].stacking = Some(StackingPolicy::Stack {
+        max: NonZeroU32::new(2).unwrap(),
+        refresh_duration: true,
+    });
+    let cmd = GameplayCommand::ApplyEffect {
+        source: a,
+        target: b,
+        effect_id: "heal".into(),
+    };
+    for (tick, health) in [(0, 100), (1, 99), (2, 97)] {
+        step_tick(
+            &catalog,
+            &mut state,
+            &GameplayTickInput {
+                sim_tick: SimTick(tick),
+                commands: vec![
+                    cmd.clone(),
+                    GameplayCommand::Freeze {
+                        actor: b,
+                        ticks: TickSpan(1),
+                    },
+                ],
+                ..Default::default()
+            },
+        )
+        .unwrap();
+        assert_eq!(
+            state.actors[&b].attributes.base[&"health".into()],
+            GameplayValue::from_int_checked(health).unwrap()
+        );
+    }
+    let actor = &state.actors[&b];
+    assert_eq!(actor.clock.tick, ActorTick(1));
+    assert_eq!(
+        actor.attributes.base[&"health".into()],
+        GameplayValue::from_int_checked(97).unwrap()
+    );
+    let effect = &actor.effects[&EffectInstanceId(1)];
+    assert_eq!(effect.stacks.get(), 2);
+    assert_eq!(effect.expires_at, Some(5));
+    assert_eq!(effect.next_period_tick, Some(3));
+}
+
+#[test]
+fn remove_then_reapply_creates_a_new_instance_in_command_order() {
+    let (catalog, mut state, source, target) = setup();
+    let effect_id = "heal".into();
+    let instance = apply_effect(&catalog, &mut state, source, target, &effect_id)
+        .unwrap()
+        .unwrap();
+    let input = GameplayTickInput {
+        commands: vec![
+            GameplayCommand::RemoveEffect { target, instance },
+            GameplayCommand::ApplyEffect {
+                source,
+                target,
+                effect_id,
+            },
+        ],
+        ..Default::default()
+    };
+    step_tick(&catalog, &mut state, &input).unwrap();
+    assert_eq!(
+        state.actors[&target]
+            .effects
+            .keys()
+            .copied()
+            .collect::<Vec<_>>(),
+        [EffectInstanceId(2)]
+    );
+}
+
+#[test]
+fn scope_always_includes_target_and_duplicate_policies_preserve_identity() {
+    use StackingPolicy::*;
+    for (scope, policy, count) in [
+        (StackScope::BySource, RefreshDuration, 2),
+        (StackScope::ByTarget, RefreshDuration, 1),
+        (StackScope::ByTarget, Independent, 3),
+        (StackScope::ByTarget, RejectDuplicate, 1),
+        (
+            StackScope::ByTarget,
+            ReplaceStrongest {
+                group: "buff".into(),
+                strength: 1,
+            },
+            1,
+        ),
+    ] {
+        let (mut catalog, mut state, a, b) = setup();
+        catalog.spec.effects[0].scope = scope;
+        catalog.spec.effects[0].stacking = Some(policy);
+        catalog.spec.effects[0].duration = EffectDuration::Infinite;
+        for (source, target) in [(a, b), (a, b), (b, b), (a, a)] {
+            apply_effect(&catalog, &mut state, source, target, &"heal".into()).unwrap();
+        }
+        assert_eq!(state.actors[&a].effects.len(), 1);
+        assert_eq!(state.actors[&b].effects.len(), count);
+        assert!(state.actors[&b].effects.contains_key(&EffectInstanceId(1)));
+    }
+}
+
+#[test]
+fn conflicts_and_instant_reaction_cycles_roll_back_entire_application() {
+    let (mut catalog, mut state, a, b) = setup();
+    let before = state.clone();
+    catalog.spec.effects[0].modifiers.push(AttributeModifier {
+        attribute_id: "health".into(),
+        op: ModifierOp::Min,
+        value: GameplayValue::from_int_checked(101).unwrap(),
+        priority: 0,
+    });
+    assert_eq!(
+        apply_effect(&catalog, &mut state, a, b, &"heal".into()),
+        Err(GameplayError::InvalidRange)
+    );
+    assert_eq!(state, before);
+    catalog.spec.effects[0].duration = EffectDuration::Instant;
+    assert!(matches!(
+        apply_effect(&catalog, &mut state, a, b, &"heal".into()),
+        Err(GameplayError::InvalidCatalog { .. })
+    ));
+    catalog = sample_catalog_asset();
+    catalog.spec.effects[0].on_expire.push("heal".into());
+    catalog.spec.effects[0].on_apply[0].amount = GameplayValue::from_raw(-1);
+    assert!(matches!(
+        apply_effect(&catalog, &mut state, a, b, &"heal".into()),
+        Err(GameplayError::LimitExceeded {
+            budget: "reaction depth",
+            limit: 8,
+            ..
+        })
+    ));
+    assert_eq!(state, before);
+}
+
+#[test]
+fn simultaneous_expiration_removes_cancelling_modifiers_as_a_set() {
+    let (mut catalog, mut state, a, b) = setup();
+    let max = GameplayValue::from_raw(i64::MAX);
+    catalog.spec.attributes[0].max = max;
+    let values = &mut state.actors.get_mut(&b).unwrap().attributes;
+    values.base.insert("health".into(), max);
+    values.current.clone_from(&values.base);
+    let prototype = catalog.spec.effects.remove(0);
+    for (name, amount) in [("a", -1), ("b", 1)] {
+        let mut effect = prototype.clone();
+        effect.id = name.into();
+        effect.period = None;
+        effect.periodic.clear();
+        effect.modifiers.push(AttributeModifier {
+            attribute_id: "health".into(),
+            op: ModifierOp::Add,
+            value: GameplayValue::from_raw(amount),
+            priority: 0,
+        });
+        catalog.spec.effects.push(effect);
+        apply_effect(&catalog, &mut state, a, b, &name.into()).unwrap();
+    }
+    state.sim_tick = SimTick(3);
+    let mut out = GameplayTickOutput::default();
+    expire(&catalog, &mut state, &mut out).unwrap();
+    assert_eq!(out.events.len(), 2);
+    assert!(state.actors[&b].tags.grants.is_empty());
+    assert_eq!(state.actors[&b].attributes.current[&"health".into()], max);
+}
+
+#[test]
+fn exclusive_group_replaces_across_ids_and_preserves_ties() {
+    let (mut catalog, mut state, a, b) = setup();
+    let prototype = catalog.spec.effects.remove(0);
+    for (id, strength, tag) in [("haste_1", 10, 1), ("haste_2", 20, 2), ("haste_3", 20, 1)] {
+        let mut spec = prototype.clone();
+        spec.id = id.into();
+        spec.stacking = Some(StackingPolicy::ReplaceStrongest {
+            group: "haste".into(),
+            strength,
+        });
+        spec.grants = vec![TagId(tag)];
+        spec.modifiers.push(AttributeModifier {
+            attribute_id: "health".into(),
+            op: ModifierOp::Add,
+            value: GameplayValue::from_raw(-i64::from(strength)),
+            priority: 0,
+        });
+        catalog.spec.effects.push(spec);
+    }
+    apply_effect(&catalog, &mut state, a, b, &"haste_1".into()).unwrap();
+    let winner = apply_effect(&catalog, &mut state, b, b, &"haste_2".into())
+        .unwrap()
+        .unwrap();
+    let before = state.clone();
+    for id in ["haste_1", "haste_3"] {
+        assert_eq!(
+            apply_effect(&catalog, &mut state, a, b, &id.into()),
+            Ok(Some(winner))
+        );
+        assert_eq!(state, before);
+    }
+    let actor = &state.actors[&b];
+    assert_eq!(actor.effects.len(), 1);
+    assert_eq!(
+        actor.tags.grants,
+        [((TagId(2), TagSource::Effect(winner)), 1)].into()
+    );
+    assert_eq!(
+        actor.attributes.current[&"health".into()].raw(),
+        catalog.attributes[0].default_base.raw() - 20
+    );
+}
+
+#[test]
+fn reserved_sources_and_periodic_overcommit_fail_before_publish() {
+    let (mut catalog, mut state, a, b) = setup();
+    let spec = &mut catalog.spec.effects[0];
+    spec.stacking = Some(StackingPolicy::Independent);
+    spec.periodic = vec![spec.periodic[0].clone(); 2048];
+    let id = apply_effect(&catalog, &mut state, a, b, &"heal".into())
+        .unwrap()
+        .unwrap();
+    let before = state.clone();
+    assert!(matches!(
+        apply_effect(&catalog, &mut state, b, a, &"heal".into()),
+        Err(GameplayError::LimitExceeded {
+            budget: "periodic mutations",
+            ..
+        })
+    ));
+    for source in [
+        TagSource::Effect(id),
+        TagSource::Ability(AttackId {
+            source: AttackSource::Local,
+            actor: b,
+            activation_serial: 1,
+        }),
+    ] {
+        for command in [
+            GameplayCommand::Grant {
+                actor: b,
+                tag: TagId(2),
+                source,
+            },
+            GameplayCommand::Revoke {
+                actor: b,
+                tag: TagId(2),
+                source,
+            },
+        ] {
+            assert_eq!(
+                step_tick(
+                    &catalog,
+                    &mut state,
+                    &GameplayTickInput {
+                        commands: vec![command],
+                        ..Default::default()
+                    }
+                ),
+                Err(GameplayError::ReservedTagSource(source))
+            );
+            assert_eq!(state, before);
+        }
+    }
+}
+
+#[test]
+fn bulk_modifier_changes_share_the_write_budget() {
+    let (mut catalog, _, a, _) = setup();
+    let attr = catalog.spec.attributes.remove(0);
+    for i in 0..GameplayLimits::MAX.max_mutations_per_tick {
+        let id = AttributeId(format!("a{i:05}"));
+        catalog.spec.attributes.push(AttributeSpec {
+            id: id.clone(),
+            ..attr.clone()
+        });
+        catalog.spec.effects[0].modifiers.push(AttributeModifier {
+            attribute_id: id,
+            op: ModifierOp::Add,
+            value: GameplayValue::from_raw(-1),
+            priority: 0,
+        });
+    }
+    let mut state = GameplayState::new(catalog.binding());
+    state.actors.insert(a, GameplayActor::new(a, &catalog));
+    let before = state.clone();
+    assert!(matches!(
+        apply_effect(&catalog, &mut state, a, a, &"heal".into()),
+        Err(GameplayError::LimitExceeded {
+            budget: "mutations per tick",
+            ..
+        })
+    ));
+    assert_eq!(state, before);
+}

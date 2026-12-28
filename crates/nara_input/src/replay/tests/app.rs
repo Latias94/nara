@@ -1,6 +1,87 @@
 use super::*;
 
 #[test]
+fn publication_owns_reset_and_verification_across_driver_changes() {
+    use crate::FixedInputOverride;
+    #[derive(Clone, Copy, Debug)]
+    enum Driver {
+        Session,
+        NewTick,
+        History(bool),
+    }
+    impl Driver {
+        fn install(self, world: &mut World) {
+            let input = FixedInputOverride::new(1, RecordedActions::default()).unwrap();
+            match self {
+                Self::Session => {
+                    world.remove_resource::<FixedInputOverride>();
+                }
+                Self::NewTick => world.insert_resource(input),
+                Self::History(clear) => {
+                    world.insert_resource(input.with_replay_buffer_clear(clear))
+                }
+            }
+        }
+    }
+    use Driver::*;
+    let log = sample_log();
+    let drivers = [Session, NewTick, History(false), History(true)];
+    for pending in [false, true] {
+        for playback in [false, true] {
+            for original in drivers {
+                for replacement in drivers {
+                    let mut app = fixture();
+                    if pending {
+                        edit(&mut app).start_playback(log.clone(), digest).unwrap();
+                        app.world_mut().unwrap().resource_scope(
+                            |world, mut replay: nara_ecs::Mut<FixedInputReplay>| {
+                                replay.stop(&mut world.resource_mut::<FixedActionState>());
+                            },
+                        );
+                    }
+                    if playback {
+                        edit(&mut app).start_playback(log.clone(), digest).unwrap();
+                    } else {
+                        edit(&mut app).start_recording(digest);
+                    }
+                    original.install(app.world_mut().unwrap());
+                    app.add_systems(
+                        CoreStage::FixedUpdate,
+                        (move |world: &mut World| {
+                            replacement.install(world);
+                        })
+                        .in_set(FixedUpdateSet::Simulate),
+                    )
+                    .unwrap();
+                    app.step_fixed(FixedTime::DEFAULT_TIMESTEP).unwrap();
+                    let (clear, remaining) = match original {
+                        Session if playback => (false, pending),
+                        Session | NewTick => (pending, false),
+                        History(clear) => (clear, pending),
+                    };
+                    let published = app
+                        .world()
+                        .resource::<FixedActionState>()
+                        .buffer_reset()
+                        .all;
+                    let mut replay = edit(&mut app);
+                    let verified = if playback {
+                        replay.playback_progress().unwrap().0
+                    } else {
+                        replay.finish_recording().unwrap().ticks().len()
+                    };
+                    assert_eq!(
+                        (published, replay.buffer_clear_pending(), verified),
+                        (clear, remaining, usize::from(matches!(original, Session))),
+                        "{original:?} -> {replacement:?}, playback={playback}, pending={pending}"
+                    );
+                }
+            }
+        }
+    }
+}
+
+#[test]
 fn completed_and_interrupted_app_replays_clear_buffered_actions_before_live_ticks() {
     use nara_app::AppExitRequests;
 
@@ -86,7 +167,66 @@ fn app_with_buffer() -> App {
     app
 }
 
+#[test]
+fn early_stop_survives_a_fault_after_publication() {
+    let mut app = fixture();
+    edit(&mut app)
+        .start_playback(recording_with_buffered_press(), digest)
+        .unwrap();
+    app.world_mut().unwrap().resource_scope(
+        |world, mut replay: nara_ecs::Mut<FixedInputReplay>| {
+            replay.stop(&mut world.resource_mut::<FixedActionState>());
+        },
+    );
+    app.add_systems(
+        CoreStage::FixedUpdate,
+        || -> Result<(), nara_ecs::error::BevyError> {
+            Err(nara_ecs::error::BevyError::error(std::io::Error::other(
+                "failed step",
+            )))
+        },
+    )
+    .unwrap();
+    assert!(app.step_fixed(FixedTime::DEFAULT_TIMESTEP).is_err());
+    assert!(
+        app.world()
+            .resource::<FixedActionState>()
+            .buffer_reset()
+            .all
+    );
+    assert!(edit(&mut app).buffer_clear_pending());
+    let mut recovered = fixture();
+    recovered
+        .insert_resource(
+            app.world_mut()
+                .unwrap()
+                .remove_resource::<FixedInputReplay>()
+                .unwrap(),
+        )
+        .unwrap();
+    // A replay step may intervene before recovery reaches the first live tick.
+    edit(&mut recovered)
+        .start_playback(sample_log(), digest)
+        .unwrap();
+    recovered.step_fixed(FixedTime::DEFAULT_TIMESTEP).unwrap();
+    assert!(
+        !recovered
+            .world()
+            .resource::<FixedActionState>()
+            .buffer_reset()
+            .all
+    );
+    assert!(edit(&mut recovered).buffer_clear_pending());
+    recovered.world_mut().unwrap().resource_scope(
+        |world, mut replay: nara_ecs::Mut<FixedInputReplay>| {
+            replay.stop(&mut world.resource_mut::<FixedActionState>());
+        },
+    );
+    check_first_live_tick(&mut recovered);
+}
+
 fn check_first_live_tick(app: &mut App) {
+    assert!(edit(app).buffer_clear_pending());
     assert!(
         app.world()
             .resource::<FixedActionState>()
@@ -95,10 +235,25 @@ fn check_first_live_tick(app: &mut App) {
     );
     app.step_fixed(FixedTime::DEFAULT_TIMESTEP).unwrap();
     assert!(
+        app.world()
+            .resource::<FixedActionState>()
+            .buffer_reset()
+            .all
+    );
+    assert!(!edit(app).buffer_clear_pending());
+    assert!(
         !app.world_mut()
             .unwrap()
             .resource_mut::<crate::ActionBuffer>()
             .consume("fire")
+    );
+    // An unchanged live snapshot must not republish the previous clear.
+    app.step_fixed(FixedTime::DEFAULT_TIMESTEP).unwrap();
+    assert!(
+        !app.world()
+            .resource::<FixedActionState>()
+            .buffer_reset()
+            .all
     );
 }
 

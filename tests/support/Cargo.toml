@@ -12,6 +12,14 @@ default = ["scene-cook", "ui-source"]
 ui-source = ["dep:nara_ui"]
 scene-cook = ["nara_cook/2d", "nara_cook/3d", "nara_cook/baozi-importer", "dep:nara_editor_core", "dep:nara_manifest"]
 
+gameplay = [
+    "nara_gameplay/runtime", "nara_gameplay/rollback", "nara_gameplay/cook",
+    "nara_cook/2d", "nara_cook/gameplay", "nara_input/replay", "nara_input/serde",
+    "nara_net/rollback", "dep:nara_save", "nara_dev_runtime/scene",
+    "dep:nara_core", "dep:nara_ecs", "dep:nara_app", "dep:nara_asset", "dep:nara_reflect",
+    "dep:nara_scene", "dep:ron", "dep:tempfile", "dep:serde_json",
+]
+
 # CPU integration also exercises the video stream decoder and cook pipeline.
 cross-track = [
     "nara_app/telemetry", "nara_cook/delivery", "nara_dev_runtime/net",
@@ -26,6 +34,14 @@ desktop = [
 ]
 
 [target.'cfg(any(target_os = "linux", target_os = "macos", windows))'.dependencies]
+nara_asset = { workspace = true, optional = true }
+nara_core = { workspace = true, optional = true }
+nara_ecs = { workspace = true, optional = true }
+nara_gameplay = { workspace = true, optional = true }
+nara_reflect = { workspace = true, optional = true }
+nara_scene = { workspace = true, optional = true }
+ron = { workspace = true, optional = true }
+tempfile = { workspace = true, optional = true }
 nara_cook = { workspace = true, optional = true }
 nara_editor_core = { workspace = true, optional = true }
 nara_manifest = { workspace = true, optional = true }

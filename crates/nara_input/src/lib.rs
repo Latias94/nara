@@ -83,8 +83,9 @@ pub use events::{
     InputWindowEvent, InputWindowId, KeyboardContext, MouseButton,
 };
 pub use fixed::{
-    FixedActionState, FixedInputOverride, PendingInputLimitExceeded, RecordedActionProgress,
-    RecordedActions, RecordedActionsError, RecordedHeldAction, predict_next_tick_input,
+    FixedActionState, FixedBufferReset, FixedInputOverride, PendingInputLimitExceeded,
+    RecordedActionProgress, RecordedActions, RecordedActionsError, RecordedHeldAction,
+    predict_next_tick_input,
 };
 pub use gamepad::{GamepadAxis, GamepadButton, GamepadInput, GamepadInputKind, GamepadLayout};
 pub use keys::KeyCode;
@@ -131,9 +132,9 @@ pub mod prelude {
         Axis2dBinding, AxisDeadZone, AxisDirection, AxisValue, BindingId, BindingOverride,
         ButtonInput, ButtonTransition, ButtonTransitionPhase, CalibratedInput, CalibrationError,
         DeadZoneShape, DeviceCalibrationKey, DeviceCalibrationProfile, DeviceCalibrations,
-        FixedActionState, GamepadAxis, GamepadButton, GamepadInput, GamepadInputKind,
-        GamepadLayout, GamepadRumble, ImeEvent, ImeEventKind, InputBinding, InputCapture,
-        InputCaptureResult, InputContextId, InputContextLayer, InputContextStack,
+        FixedActionState, FixedBufferReset, GamepadAxis, GamepadButton, GamepadInput,
+        GamepadInputKind, GamepadLayout, GamepadRumble, ImeEvent, ImeEventKind, InputBinding,
+        InputCapture, InputCaptureResult, InputContextId, InputContextLayer, InputContextStack,
         InputContextToken, InputDeviceKind, InputEdge, InputEdgeKind, InputFrame, InputPlugin,
         InputPointerId, InputSeatId, InputSet, InputWindowEvent, InputWindowId, KeyCode,
         KeyboardContext, ModalPolicy, MouseAxis, MouseButton, MouseWheel, MouseWheelUnit,
