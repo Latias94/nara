@@ -187,9 +187,14 @@ impl TiledNavMesh3d {
             coord.write_digest(digest);
             digest.push_u64(slot.epoch);
             digest.push_bool(slot.loaded);
-            digest.push_u64(slot.owner.region);
-            digest.push_u64(slot.owner.instance);
-            digest.push_u64(slot.owner.generation);
+            if let SlotOwnership::External(owner) = slot.ownership {
+                digest.push_bool(true);
+                digest.push_u64(owner.region);
+                digest.push_u64(owner.instance);
+                digest.push_u64(owner.generation);
+            } else {
+                digest.push_bool(false);
+            }
         }
         self.dirty.write_digest(digest)?;
         self.obstacles.write_digest(digest, ordinal)
@@ -274,7 +279,19 @@ record!(NavTileRevision, coord, generation);
 record!(product::FaceId, tile, triangle);
 record!(links::Link, spec, snap, ready, anchors, policy);
 record!(hodox::TileOwner, region, instance, generation);
-record!(TileSlot, epoch, loaded, owner);
+impl Wire for SlotOwnership {
+    fn write(&self, w: &mut Writer) -> WireResult<()> {
+        w.put(&match self {
+            Self::Anonymous => None,
+            Self::External(owner) => Some(*owner),
+        })
+    }
+    fn read(r: &mut Reader<'_>) -> WireResult<Self> {
+        Ok(r.get::<Option<_>>()?
+            .map_or(Self::Anonymous, Self::External))
+    }
+}
+record!(TileSlot, epoch, loaded, ownership);
 record!(TileBatch, items, next_border, revision, owner, profile);
 impl TiledNavMesh3d {
     pub(crate) fn baker_signature(&self) -> Option<(Option<[u8; 32]>, f32)> {
@@ -431,7 +448,7 @@ impl Wire for TiledNavMesh3d {
         }
         check(g.tiles.keys().all(|c| {
             g.slots.get(c).is_some_and(|slot| {
-                slot.loaded && g.view().tile_owner((*c).into()) == Some(slot.owner)
+                slot.loaded && g.view().tile_owner((*c).into()) == Some(slot.product_owner())
             })
         }))?;
         if let Some(batch) = &g.staged {

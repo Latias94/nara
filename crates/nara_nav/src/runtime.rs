@@ -72,13 +72,33 @@ pub(crate) struct History<V> {
     pub window_digest: [u8; 32],
     #[cfg(feature = "rollback")]
     pub roots: Arc<VecDeque<Option<RootPair<V>>>>,
+    #[cfg(feature = "rollback")]
+    pub source: ProductSource,
     pub dimension: std::marker::PhantomData<V>,
     pub tick: u64,
     pub seq: u64,
     pub log: Arc<VecDeque<NavPublication>>,
 }
 #[cfg(feature = "rollback")]
-type RootPair<V> = (Arc<hodox::NavSnapshot<V>>, Arc<hodox::NavSnapshot<V>>);
+type RootPair<V> = (RetainedRoot<V>, RetainedRoot<V>);
+// Lineage (grid and source-edge witnesses) is not part of a Hodox snapshot.
+// Retain the immutable source with each historical root across asset reloads.
+#[cfg(feature = "rollback")]
+#[derive(Clone, Debug, Default)]
+pub(crate) enum ProductSource {
+    #[default]
+    Dynamic,
+    #[cfg(feature = "2d")]
+    Planar(Arc<hodox_cook::CookedBundle2d>),
+    #[cfg(feature = "3d")]
+    Spatial(Arc<hodox_cook::CookedBundle3d>),
+}
+#[cfg(feature = "rollback")]
+#[derive(Clone, Debug)]
+pub(crate) struct RetainedRoot<V> {
+    pub root: Arc<hodox::NavSnapshot<V>>,
+    pub source: ProductSource,
+}
 impl<V: SurfacePoint> History<V> {
     pub fn record(
         &mut self,
@@ -92,7 +112,18 @@ impl<V: SurfacePoint> History<V> {
             if roots.len() == 1024 {
                 roots.pop_front();
             }
-            roots.push_back((!delta.1.is_empty()).then(|| (_before, _after.capture())));
+            roots.push_back((!delta.1.is_empty()).then(|| {
+                (
+                    RetainedRoot {
+                        root: _before,
+                        source: self.source.clone(),
+                    },
+                    RetainedRoot {
+                        root: _after.capture(),
+                        source: self.source.clone(),
+                    },
+                )
+            }));
         }
         self.append((self.tick, self.seq, changes, delta));
     }
@@ -222,6 +253,7 @@ pub(crate) struct Planned<V> {
 #[cfg(feature = "rollback")]
 #[derive(Debug, Clone)]
 pub(crate) struct Recipe<V> {
+    pub source: ProductSource,
     pub root: Arc<hodox::NavSnapshot<V>>,
     pub profile: AgentProfile,
     pub start: SurfaceLocation<V>,
@@ -300,7 +332,13 @@ impl<V: SurfacePoint> Runtime<V> {
                 ))
             })
             .collect();
+        #[cfg(feature = "rollback")]
+        let source = self.history.source.clone();
         self.history = previous.history.clone();
+        #[cfg(feature = "rollback")]
+        {
+            self.history.source = source;
+        }
         self.history.record(
             (
                 NavChangeSet {
@@ -317,6 +355,10 @@ impl<V: SurfacePoint> Runtime<V> {
             previous.world.capture(),
             &self.world,
         );
+        #[cfg(feature = "rollback")]
+        if let Some(Some((before, _))) = Arc::make_mut(&mut self.history.roots).back_mut() {
+            before.source = previous.history.source.clone();
+        }
     }
     pub fn record_projection_change(&mut self) {
         let view = self.world.view();
@@ -671,6 +713,7 @@ impl<V: SurfacePoint> Runtime<V> {
                         path,
                         #[cfg(feature = "rollback")]
                         recipe: Recipe {
+                            source: self.history.source.clone(),
                             root: self.world.capture(),
                             profile: self.profile,
                             start,

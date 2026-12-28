@@ -26,6 +26,11 @@ pub(crate) fn write_motion<V: Copy>(
     digest.push_u64(motion.revision);
     digest.push_bool(motion.ready);
     digest.push_u8(motion.kind as u8);
+    digest.push_bool(motion.kind_overridden);
+    optional(digest, motion.published, |d, [a, b]| {
+        vector(d, a)?;
+        vector(d, b)
+    })?;
     if let Some(anchors) = motion.anchors {
         digest.push_bool(true);
         for anchor in anchors {
@@ -466,9 +471,18 @@ impl<V: hodox::SurfacePoint> crate::runtime::Runtime<V> {
         d.push_u64(self.history.tick);
         d.push_u64(self.history.seq);
         d.push_bytes(&self.history.window_digest);
+        // A staged change hides the root that cancellation would reveal. Its
+        // same-tick undo relationship still affects the next input.
         let effective = self.policy_edit.as_ref().filter(|edit| {
+            let mut committed = hodox::NavWorld::new();
+            committed.restore(&self.world.capture());
+            if let Some(token) = committed.provisional_token() {
+                committed
+                    .cancel_provisional(&token)
+                    .expect("fresh authority");
+            }
             edit.tick == self.history.tick
-                && std::sync::Arc::ptr_eq(&edit.after, &self.world.capture())
+                && std::sync::Arc::ptr_eq(&edit.after, &committed.capture())
         });
         optional(d, effective, |d, edit| {
             d.push_u64(edit.key.0);

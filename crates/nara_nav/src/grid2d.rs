@@ -431,3 +431,18 @@ fn weighted_summaries_follow_masks_block_batches_and_edits() {
     grid.set_cost(center, 0);
     assert_eq!(grid.cost_range(7), Some((10, 10)));
 }
+
+// Keep ordinary searches allocation-free after warmup, but never pin a large
+// map's frontier or cell arrays on a long-lived worker.
+const RETAIN_BYTES: usize = 1 << 20;
+trait SearchStorage: Default {
+    fn reserved_bytes(&self) -> usize;
+}
+struct SearchGuard<'a, T: SearchStorage>(&'a mut T);
+impl<T: SearchStorage> Drop for SearchGuard<'_, T> {
+    fn drop(&mut self) {
+        if self.0.reserved_bytes() > RETAIN_BYTES {
+            *self.0 = T::default();
+        }
+    }
+}

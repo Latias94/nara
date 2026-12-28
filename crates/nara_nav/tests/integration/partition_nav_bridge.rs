@@ -818,3 +818,185 @@ fn terminal_activations_never_displace_an_occupant_and_failed_retirement_retries
             .is_none()
     );
 }
+
+fn bridge_app() -> App {
+    let mut app = App::new();
+    app.add_plugins((
+        ComponentRegistryPlugin,
+        AssetPlugin,
+        ScenePlugin,
+        SpatialPlugin,
+        PartitionNav2dBridgePlugin,
+        PartitionNav3dBridgePlugin,
+    ))
+    .unwrap();
+    app.insert_resource(PartitionedGridNav2d::new(2, 2, 1., Vec2::ZERO).unwrap())
+        .unwrap();
+    app.insert_resource(TiledNavMesh3d::default()).unwrap();
+    app
+}
+fn emit(app: &mut App, k: SceneActivationKey, phase: SceneChunkLifecyclePhase) {
+    app.world_mut()
+        .unwrap()
+        .resource_mut::<Messages<SceneChunkLifecycleEvent>>()
+        .write(SceneChunkLifecycleEvent {
+            region: k.region,
+            instance: k.instance,
+            generation: k.generation,
+            phase,
+        });
+}
+fn visit(x: i32, generation: u64) -> SceneActivationKey {
+    SceneActivationKey::new(
+        RegionId::new(asset_id(17), [x, 0, 0]),
+        SceneInstanceId::from_raw(100 + generation + x as u64 * 10),
+        generation,
+    )
+}
+#[test]
+fn newer_terminal_does_not_consume_an_older_waiters_publish_barrier() {
+    use SceneChunkLifecyclePhase::*;
+    for phase in [Cancelled, Failed] {
+        let mut app = bridge_app();
+        let blocker = visit(1, 1);
+        let first = visit(0, 1);
+        let newer = visit(0, 2);
+        for k in [blocker, first] {
+            assert!(
+                app.world_mut()
+                    .unwrap()
+                    .resource_mut::<SceneActivationGate>()
+                    .prepare_publish(k)
+            );
+            emit(&mut app, k, PrePublish);
+        }
+        app.step_fixed(FixedTime::DEFAULT_TIMESTEP).unwrap();
+        assert!(
+            !app.world()
+                .resource::<SceneActivationGate>()
+                .is_publish_acked(first)
+        );
+        emit(&mut app, newer, phase);
+        app.step_fixed(FixedTime::DEFAULT_TIMESTEP).unwrap();
+        app.world_mut()
+            .unwrap()
+            .resource_mut::<SceneActivationGate>()
+            .cancel_publish(blocker);
+        app.step_fixed(FixedTime::DEFAULT_TIMESTEP).unwrap();
+        assert!(
+            app.world_mut()
+                .unwrap()
+                .resource_mut::<SceneActivationGate>()
+                .commit_publish(first)
+        );
+        emit(&mut app, first, Ready);
+        app.step_fixed(FixedTime::DEFAULT_TIMESTEP).unwrap();
+        assert!(
+            app.world()
+                .resource::<PartitionedGridNav2d>()
+                .chunk(Default::default())
+                .is_some()
+        );
+        let stale = visit(0, 0);
+        app.world_mut()
+            .unwrap()
+            .resource_mut::<SceneActivationGate>()
+            .prepare_publish(stale);
+        emit(&mut app, stale, PrePublish);
+        app.step_fixed(FixedTime::DEFAULT_TIMESTEP).unwrap();
+        assert!(
+            app.world()
+                .resource::<SceneActivationGate>()
+                .is_aborted(stale)
+        );
+    }
+}
+#[test]
+fn cancellation_before_first_read_reaches_both_participants_once() {
+    let mut app = bridge_app();
+    let k = visit(0, 1);
+    let coord = NavTileCoord::new(0, 0);
+    app.world_mut()
+        .unwrap()
+        .resource_mut::<PartitionNav3dProvider>()
+        .register_tiles(
+            k.region,
+            vec![(coord, flat_nav_tile(Default::default(), coord))],
+        );
+    app.world_mut()
+        .unwrap()
+        .resource_mut::<SceneActivationGate>()
+        .prepare_publish(k);
+    emit(&mut app, k, SceneChunkLifecyclePhase::PrePublish);
+    app.world_mut()
+        .unwrap()
+        .resource_mut::<SceneActivationGate>()
+        .cancel_publish(k);
+    app.step_fixed(FixedTime::DEFAULT_TIMESTEP).unwrap();
+    assert_eq!(
+        app.world()
+            .resource::<PartitionedGridNav2d>()
+            .resident_chunk_count(),
+        0
+    );
+    assert!(
+        app.world()
+            .resource::<TiledNavMesh3d>()
+            .tile(coord)
+            .is_none()
+    );
+    for p in [
+        "nara.nav.partition-bridge-2d",
+        "nara.nav.partition-bridge-3d",
+    ] {
+        assert!(
+            app.world_mut()
+                .unwrap()
+                .resource_mut::<SceneActivationGate>()
+                .take_cancelled_publishes(p)
+                .is_empty()
+        );
+    }
+}
+#[test]
+fn retiring_or_remapping_a_region_preserves_public_chunk_replacements() {
+    use SceneChunkLifecyclePhase::*;
+    for remap in [false, true] {
+        let mut app = bridge_app();
+        let old = visit(0, 1);
+        let c = NavChunkCoord2d::default();
+        emit(&mut app, old, PrePublish);
+        app.step_fixed(FixedTime::DEFAULT_TIMESTEP).unwrap();
+        let world = app.world_mut().unwrap();
+        if remap {
+            let grid = nara_nav::GridNav2d::new(2, 2, 1., Vec2::ZERO).unwrap();
+            world
+                .resource_mut::<PartitionedGridNav2d>()
+                .mount_chunk(c, grid)
+                .unwrap();
+            world
+                .resource_mut::<nara_nav::PartitionNav2dProvider>()
+                .set_region_mapper(|_| NavChunkCoord2d::new(1, 0));
+            emit(&mut app, visit(0, 2), PrePublish);
+        } else {
+            world
+                .resource_mut::<PartitionedGridNav2d>()
+                .mount_open_chunk(c)
+                .unwrap();
+            emit(&mut app, old, Retiring);
+        }
+        app.step_fixed(FixedTime::DEFAULT_TIMESTEP).unwrap();
+        assert!(
+            app.world()
+                .resource::<PartitionedGridNav2d>()
+                .chunk(c)
+                .is_some()
+        );
+        assert_eq!(
+            app.world()
+                .resource::<PartitionNav2dBridgeState>()
+                .owner_of_coord(c),
+            None
+        );
+    }
+}

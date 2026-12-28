@@ -575,7 +575,7 @@ fn publish_bake<const FIXED: bool>(
             DVec3::ZERO,
             generation,
             stamp.obstacle_revision,
-            grid.slots[&coord].owner,
+            grid.slots[&coord].product_owner(),
         )
         .map_err(Into::into)
     }) {
@@ -606,7 +606,7 @@ impl TiledNavMesh3d {
             if let Some(tile) = &mut tile {
                 Arc::make_mut(tile).set_source_to_local(self.source_to_local);
             }
-            let owner = self.slots[&coord].owner;
+            let owner = self.slots[&coord].product_owner();
             let published = match self.publish_product(coord, tile.as_deref(), owner) {
                 Ok(()) => {
                     self.install(coord, tile);

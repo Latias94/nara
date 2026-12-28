@@ -12,9 +12,9 @@ crate::traversal::motion_api!(
 );
 
 impl NavMesh3dQuery {
-    pub(super) fn restore_links(&mut self, old: &Self) {
+    pub(super) fn restore_links(&mut self, old: &Self) -> Result<(), NavQueryError> {
         let (Some(surface), Some(previous)) = (&mut self.surface, &old.surface) else {
-            return;
+            return Ok(());
         };
         let mut moving = Vec::new();
         let matches = crate::traversal::remap_authored(
@@ -48,19 +48,22 @@ impl NavMesh3dQuery {
                 .links
                 .insert(id, resolved, &surface.asset)
                 .expect("same baked indices");
-            if let Some(&motion) = old.motions.get(&id)
-                && motion.anchors.is_some()
-                && motion.ready
-            {
-                moving.push((id, Some(previous.links.entries[&id].endpoints)));
+            if let Some(points) = old.motions.get(&id).and_then(|m| m.published) {
+                moving.push((id, Some(points)));
             }
         }
         // A runtime link may occupy the original dock of a moving baked link.
-        let moved = self.move_links(&moving).unwrap_or_default();
+        let moved = self
+            .move_links(&moving)
+            .ok_or(NavQueryError::LinkUnavailable)?;
+        if moved.len() != moving.len() {
+            return Err(NavQueryError::InvalidLinkEndpoints);
+        }
         let surface = self.surface.as_mut().unwrap();
         for id in old.off_mesh_link_ids() {
             if old.gangplanks.contains_key(&id) {
-                continue;
+                // The fresh asset cannot bind a runtime island from the outgoing world.
+                return Err(NavQueryError::LinkUnavailable);
             }
             let authored = previous.authored.contains_key(&id);
             if authored {
@@ -69,30 +72,13 @@ impl NavMesh3dQuery {
                 }
             } else {
                 let prior = previous.links.entries[&id];
-                let Ok(link) = prior
+                let link = prior
                     .declaration
-                    .resolve_endpoints(surface.asset.surface_index(), prior.endpoints)
-                else {
-                    continue;
-                };
-                if surface.links.insert(id, link, &surface.asset).is_err() {
-                    continue;
-                }
-            }
-            if !authored
-                && self
-                    .runtime
-                    .insert(id, |tx, key| {
-                        tx.upsert_link(
-                            key,
-                            surface.links.entries[&id].desc(),
-                            hodox::filter::OffMeshLinkPolicy::Open,
-                        )
-                    })
-                    .is_err()
-            {
-                surface.links.remove_link(id, &surface.asset);
-                continue;
+                    .resolve_endpoints(surface.asset.surface_index(), prior.endpoints)?;
+                surface.links.insert(id, link, &surface.asset)?;
+                self.runtime.insert(id, |tx, key| {
+                    tx.upsert_link(key, link.desc(), hodox::filter::OffMeshLinkPolicy::Open)
+                })?;
             }
             let requested = previous
                 .links
@@ -104,22 +90,27 @@ impl NavMesh3dQuery {
                 surface.links.policies.insert(id, requested);
             }
             if let Some(mut motion) = old.motions.get(&id).copied() {
-                if authored && motion.anchors.is_some() && !moved.contains(&id) {
-                    motion.ready = false;
+                if authored {
+                    motion = motion.reloaded(self.motions.get(&id));
                 }
                 if !motion.ready {
                     surface.links.unavailable.insert(id);
                 }
                 self.motions.insert(id, motion);
+            } else if let Some(motion) = self.motions.get_mut(&id) {
+                motion.revision += 1;
             }
-            self.runtime.set_policy(
+            if !self.runtime.set_policy(
                 id,
                 crate::traversal::effective_policy(
                     requested,
                     !surface.links.unavailable.contains(&id),
                 ),
-            );
+            ) {
+                return Err(NavQueryError::LinkUnavailable);
+            }
         }
+        Ok(())
     }
 
     fn move_links(
@@ -190,7 +181,7 @@ impl NavMesh3dQuery {
             self.motion_changed(id);
         }
     }
-    fn motion_changed(&mut self, id: OffMeshLinkId) {
+    pub(super) fn motion_changed(&mut self, id: OffMeshLinkId) {
         let links = &mut self.surface.as_mut().unwrap().links;
         if self.motions[&id].ready {
             links.unavailable.remove(&id);
@@ -281,7 +272,7 @@ mod tests {
         let old = NavMesh3dQuery::new(mesh.clone()).unwrap();
         let id = old.off_mesh_link_ids()[0];
         let mut fresh = NavMesh3dQuery::new(mesh.clone()).unwrap();
-        fresh.restore_links(&old);
+        fresh.restore_links(&old).unwrap();
         assert_eq!(fresh.motions.keys().copied().collect::<Vec<_>>(), [id]);
         assert_eq!(
             fresh.off_mesh_link_kind(id),
@@ -294,6 +285,38 @@ mod tests {
         );
     }
 
+    #[test]
+    fn spatial_reload_preserves_only_explicit_kind_overrides() {
+        use crate::NavTraversalKind::*;
+        let mesh = strip_mesh(1)
+            .with_navigation(
+                vec![NavAreaId(0); 4],
+                crate::filter::DEFAULT_AREA_COSTS,
+                vec![LinkDeclaration {
+                    link: dock(1.),
+                    max_snap_distance: 0.,
+                }],
+            )
+            .unwrap();
+        let mut bundle = mesh.bundle().clone();
+        bundle.links.values_mut().next().unwrap().traversal =
+            hodox::filter::NavTraversalKind::OffMesh(1);
+        let mut old =
+            NavMesh3dQuery::new(Arc::new(NavMesh3dAsset::from_bundle(bundle).unwrap())).unwrap();
+        let id = old.off_mesh_link_ids()[0];
+        for explicit in [false, true] {
+            if explicit {
+                assert!(old.set_off_mesh_link_kind(id, Jump));
+            }
+            let mut fresh = NavMesh3dQuery::new(Arc::new(mesh.clone())).unwrap();
+            fresh.restore_links(&old).unwrap();
+            assert_eq!(
+                fresh.off_mesh_link_kind(id),
+                Some(if explicit { Jump } else { Linear })
+            );
+            assert_eq!(fresh.off_mesh_link_revision(id), Some(u64::from(!explicit)));
+        }
+    }
     #[test]
     fn incomplete_connectivity_is_not_disconnection() {
         let mut nav = NavMesh3dQuery::new(Arc::new(strip_mesh(1))).unwrap();

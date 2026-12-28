@@ -83,18 +83,29 @@ pub struct TiledNavMesh3d {
 struct TileSlot {
     epoch: u64,
     loaded: bool,
-    owner: hodox::TileOwner,
+    ownership: SlotOwnership,
+}
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum SlotOwnership {
+    Anonymous,
+    External(hodox::TileOwner),
 }
 impl TileSlot {
     fn anonymous(epoch: u64, loaded: bool) -> Self {
         Self {
             epoch,
             loaded,
-            owner: hodox::TileOwner {
+            ownership: SlotOwnership::Anonymous,
+        }
+    }
+    fn product_owner(self) -> hodox::TileOwner {
+        match self.ownership {
+            SlotOwnership::Anonymous => hodox::TileOwner {
                 region: 0,
                 instance: 0,
-                generation: epoch,
+                generation: self.epoch,
             },
+            SlotOwnership::External(owner) => owner,
         }
     }
 }
@@ -263,7 +274,7 @@ impl TiledNavMesh3d {
             -self.source_to_local,
             epoch,
             0,
-            slot.owner,
+            slot.product_owner(),
         )?;
         self.dirty.cancel(coord, self.source_config);
         self.set_slot(coord, slot);
@@ -275,7 +286,7 @@ impl TiledNavMesh3d {
 
     /// Removes a published tile and its connections to its neighbors.
     pub fn remove_tile(&mut self, coord: NavTileCoord) -> Option<NavMeshTile3d> {
-        let owner = self.slots.get(&coord)?.owner;
+        let owner = self.slots.get(&coord)?.product_owner();
         let previous = self.publish(coord, None, DVec3::ZERO, 0, 0, owner).ok()?;
         self.dirty.cancel(coord, self.source_config);
         self.remove_slot(coord);
@@ -327,7 +338,7 @@ impl TiledNavMesh3d {
             entry.local_to_source,
             entry.generation,
             self.obstacles.revision(),
-            self.slots[&coord].owner,
+            self.slots[&coord].product_owner(),
         )?;
         self.dirty.cancel(coord, self.source_config);
         self.finish_slot(coord, true);
@@ -453,7 +464,7 @@ impl TiledNavMesh3d {
         if let Some(slot) = self.slots.get(&coord).copied() {
             // A successful empty bake can still have source coverage under a door.
             if self.tiles.contains_key(&coord)
-                || slot.owner.region != 0
+                || matches!(slot.ownership, SlotOwnership::External(_))
                 || ((slot.loaded || published) && self.obstacle_footprint(coord).is_some())
             {
                 self.set_slot(
@@ -641,7 +652,11 @@ impl TiledNavMesh3d {
         }
         // Withdraw obsolete coordinates in the same provisional transaction.
         for (coord, previous) in outgoing {
-            if self.slots.get(&coord).is_some_and(|s| s.owner == previous) {
+            if self
+                .slots
+                .get(&coord)
+                .is_some_and(|s| s.ownership == SlotOwnership::External(previous))
+            {
                 items.entry(coord).or_insert(None);
             }
         }
@@ -687,7 +702,7 @@ impl TiledNavMesh3d {
                     coord,
                     TileSlot {
                         epoch: tile.generation,
-                        owner: batch.owner,
+                        ownership: SlotOwnership::External(batch.owner),
                         loaded: true,
                     },
                 );
@@ -711,7 +726,7 @@ impl TiledNavMesh3d {
         if self
             .slots
             .get(&coord)
-            .is_none_or(|slot| slot.owner != owner)
+            .is_none_or(|slot| slot.ownership != SlotOwnership::External(owner))
         {
             return StaleOwner;
         }

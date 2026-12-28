@@ -365,6 +365,11 @@ impl NavMesh3dQuery {
                 .copied()
                 .zip(surface.asset.bundle().links.keys().copied()),
         );
+        #[cfg(feature = "rollback")]
+        {
+            runtime.history.source =
+                crate::runtime::ProductSource::Spatial(surface.asset.shared_bundle());
+        }
         runtime.record_mount(&Default::default());
         if source_to_local != DVec3::ZERO {
             runtime.world.shift_origin(to_h(-source_to_local));
@@ -416,7 +421,18 @@ impl NavMesh3dQuery {
             let mut index = triangle as usize;
             let mut tx = self.runtime.tx();
             let state = self.runtime.world.logical_state();
-            for (&(island, coord), logical) in &state.tiles {
+            for key in surface
+                .asset
+                .bundle()
+                .tiles
+                .keys()
+                .filter(|k| k.variant.0 == 0)
+            {
+                let (island, coord) = (key.island, key.coord);
+                let logical = state
+                    .tiles
+                    .get(&(island, coord))
+                    .ok_or(NavQueryError::InvalidTriangle(triangle))?;
                 let tile = &logical.package.base;
                 if index >= tile.triangles().len() {
                     index -= tile.triangles().len();
@@ -460,10 +476,9 @@ impl NavMesh3dQuery {
                 }
                 break;
             }
-            self.runtime
-                .commit(tx)
+            self.publish_surface(|runtime| runtime.commit(tx))
                 .map_err(|_| NavQueryError::InvalidTriangle(triangle))?;
-            *current = area;
+            self.surface.as_mut().unwrap().areas[triangle as usize] = area;
             self.revision = Arc::new(());
         }
         Ok(())
@@ -505,12 +520,20 @@ impl NavMesh3dQuery {
         if !self.runtime.remove(id) {
             return false;
         }
+        self.retire_link_indices(id)
+    }
+
+    // Both explicit removal and island retirement arrive here after Hodox has
+    // retired the link. A gangplank has no entry in the static face index.
+    fn retire_link_indices(&mut self, id: OffMeshLinkId) -> bool {
+        self.runtime.ids.remove(&id);
+        self.motions.remove(&id);
+        let deck = self.gangplanks.remove(&id).is_some();
         let removed = self.surface.as_mut().is_some_and(|surface| {
             surface.authored.remove(&id);
-            surface.links.remove_link(id, &surface.asset) || self.gangplanks.remove(&id).is_some()
+            surface.links.remove_link(id, &surface.asset) || deck
         });
         if removed {
-            self.motions.remove(&id);
             // Deleting an edge cannot improve another route. Check only remaining handles.
             self.removal_ancestors
                 .push(std::mem::take(&mut self.removal_revision.token));

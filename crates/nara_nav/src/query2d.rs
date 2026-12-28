@@ -316,6 +316,11 @@ impl NavMesh2dQuery {
             .zip(mesh.bundle().links.keys().copied())
             .collect();
 
+        #[cfg(feature = "rollback")]
+        {
+            nav.runtime.history.source =
+                crate::runtime::ProductSource::Planar(mesh.shared_bundle());
+        }
         nav.runtime.record_mount(&Default::default());
         nav.mesh = Some(mesh);
         nav.reindex();

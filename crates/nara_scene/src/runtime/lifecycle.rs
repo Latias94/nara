@@ -254,6 +254,8 @@ pub struct SceneActivationGate {
     pending_publish: BTreeMap<SceneActivationKey, BTreeSet<String>>,
     pending_retire: BTreeMap<SceneActivationKey, BTreeSet<String>>,
     aborted: BTreeSet<SceneActivationKey>,
+    // Only late readers opt in. Ordinary gate users never accumulate receipts.
+    cancelled: BTreeMap<String, BTreeSet<SceneActivationKey>>,
 }
 
 impl SceneActivationGate {
@@ -262,6 +264,13 @@ impl SceneActivationGate {
         let name = participant.into();
         self.publish_participants.insert(name.clone());
         self.retire_participants.insert(name);
+    }
+
+    /// Register a lifecycle reader that also drains cancelled publishes each batch.
+    pub fn register_lifecycle_reader(&mut self, participant: impl Into<String>) {
+        let name = participant.into();
+        self.register_participant(name.clone());
+        self.cancelled.entry(name).or_default();
     }
 
     /// Registers a participant that gates only `PrePublish -> Ready`.
@@ -276,6 +285,7 @@ impl SceneActivationGate {
 
     /// Unregisters a participant and releases any in-flight barriers waiting on it.
     pub fn unregister_participant(&mut self, participant: &str) {
+        self.cancelled.remove(participant);
         self.publish_participants.remove(participant);
         self.retire_participants.remove(participant);
         for waiting in self.pending_publish.values_mut() {
@@ -299,6 +309,9 @@ impl SceneActivationGate {
     /// Opens a `PrePublish` barrier for `key`. Returns `true` when one or more participants must
     /// acknowledge before publish can proceed.
     pub fn prepare_publish(&mut self, key: SceneActivationKey) -> bool {
+        for keys in self.cancelled.values_mut() {
+            keys.remove(&key);
+        }
         self.aborted.remove(&key);
         if self.publish_participants.is_empty() {
             return false;
@@ -343,7 +356,7 @@ impl SceneActivationGate {
     /// Aborts a pending `PrePublish` barrier, causing `SceneManager` to fail the activation cleanly
     /// without spawning any entities.
     pub fn abort(&mut self, key: SceneActivationKey) {
-        self.pending_publish.remove(&key);
+        self.cancel_publish(key);
         self.aborted.insert(key);
     }
 
@@ -354,8 +367,23 @@ impl SceneActivationGate {
 
     /// Clears a `PrePublish` barrier when `SceneManager` cancels or fails a pending request.
     pub fn cancel_publish(&mut self, key: SceneActivationKey) {
-        self.pending_publish.remove(&key);
+        if let Some(waiting) = self.pending_publish.remove(&key) {
+            for participant in waiting {
+                if let Some(keys) = self.cancelled.get_mut(&participant) {
+                    keys.insert(key);
+                }
+            }
+        }
         self.aborted.remove(&key);
+    }
+
+    /// Consume cancellations alongside the participant's lifecycle event batch.
+    /// Each participant gets its own receipt even if the manager already cleared an abort.
+    pub fn take_cancelled_publishes(&mut self, participant: &str) -> BTreeSet<SceneActivationKey> {
+        self.cancelled
+            .get_mut(participant)
+            .map(std::mem::take)
+            .unwrap_or_default()
     }
 
     /// Opens a `Retiring` barrier for `key`. Returns `true` when one or more participants must

@@ -79,7 +79,7 @@ struct Activations<C> {
     regions: BTreeMap<RegionId, u64>,
     latest: BTreeMap<RegionId, u64>,
     // Remember terminal visits if their PrePublish was delayed across reader batches.
-    cancelled: BTreeMap<RegionId, (u64, BTreeSet<SceneInstanceId>)>,
+    cancelled: BTreeSet<Key>,
     waiting: Vec<(Event, bool)>,
     cursor: MessageCursor<Event>,
     ledger: Ledger<C>,
@@ -91,22 +91,9 @@ struct Activations<C> {
 }
 impl<C: Copy + Ord> Activations<C> {
     fn cancel(&mut self, k: Key) {
-        let (generation, instances) = self.cancelled.entry(k.region).or_default();
-        if k.generation > *generation {
-            *generation = k.generation;
-            instances.clear();
+        if self.latest.get(&k.region).is_none_or(|&g| g < k.generation) {
+            self.cancelled.insert(k);
         }
-        if k.generation == *generation {
-            instances.insert(k.instance);
-        }
-    }
-    fn cancelled(&self, k: Key) -> bool {
-        self.cancelled
-            .get(&k.region)
-            .is_some_and(|(generation, instances)| {
-                *generation > k.generation
-                    || (*generation == k.generation && instances.contains(&k.instance))
-            })
     }
     fn owner(&mut self, key: Key) -> hodox::TileOwner {
         let id = self.regions.len() as u64 + 1;
@@ -164,6 +151,9 @@ trait Bridge: Resource<Mutability = nara_ecs::bevy_ecs::component::Mutable> + Si
         let flow = self.flow();
         let (_, coords) = flow.pending.take().expect("resolved activation");
         if accept {
+            flow.latest.insert(k.region, k.generation);
+            flow.cancelled
+                .retain(|key| key.region != k.region || key.generation > k.generation);
             flow.mounted += coords.len() as u64;
             flow.unmounted += flow.ledger.publish(k, coords) as u64;
         } else {
@@ -204,6 +194,12 @@ trait Bridge: Resource<Mutability = nara_ecs::bevy_ecs::component::Mutable> + Si
         let flow = self.flow();
         let mut events = std::mem::take(&mut flow.waiting);
         events.extend(flow.cursor.read(messages).map(|&e| (e, false)));
+        for k in world
+            .resource_mut::<SceneActivationGate>()
+            .take_cancelled_publishes(Self::PARTICIPANT)
+        {
+            flow.cancel(k);
+        }
         if events.is_empty() && flow.pending.is_none() {
             return;
         }
@@ -219,6 +215,10 @@ trait Bridge: Resource<Mutability = nara_ecs::bevy_ecs::component::Mutable> + Si
             .collect::<BTreeSet<_>>();
         for &k in &terminal {
             flow.cancel(k);
+            let mut gate = world.resource_mut::<SceneActivationGate>();
+            if gate.is_publish_pending(k) {
+                gate.abort(k);
+            }
         }
         let _fp = hodox::verim::fp_guard::DeterministicFpGuard::enter();
         if let Some(tick) = world
@@ -244,7 +244,7 @@ trait Bridge: Resource<Mutability = nara_ecs::bevy_ecs::component::Mutable> + Si
             let k = key(&event);
             match event.phase {
                 Phase::PrePublish => {
-                    if self.flow().cancelled(k) {
+                    if self.flow().pending.as_ref().is_some_and(|(p, _)| *p == k) {
                         continue;
                     }
                     let mode = decision(world, k, gated);
@@ -253,14 +253,13 @@ trait Bridge: Resource<Mutability = nara_ecs::bevy_ecs::component::Mutable> + Si
                         continue;
                     }
                     let flow = self.flow();
-                    if flow
-                        .latest
-                        .get(&k.region)
-                        .is_some_and(|&g| g >= k.generation)
+                    if flow.cancelled.contains(&k)
+                        || flow
+                            .latest
+                            .get(&k.region)
+                            .is_some_and(|&g| g >= k.generation)
                     {
-                        if matches!(mode, Decision::Prepare)
-                            && flow.pending.as_ref().is_none_or(|(p, _)| *p != k)
-                        {
+                        if matches!(mode, Decision::Prepare) {
                             world.resource_mut::<SceneActivationGate>().abort(k);
                         }
                         continue;
@@ -278,7 +277,6 @@ trait Bridge: Resource<Mutability = nara_ecs::bevy_ecs::component::Mutable> + Si
                     }
                     match self.prepare(world, k, owner, old) {
                         Ok(coords) => {
-                            self.flow().latest.insert(k.region, k.generation);
                             self.flow().pending = Some((k, coords));
                             if matches!(mode, Decision::Prepare) {
                                 world
@@ -517,7 +515,7 @@ impl Plugin for PartitionNav2dBridgePlugin {
             )?;
         app.world_mut()?
             .resource_mut::<SceneActivationGate>()
-            .register_participant(PARTICIPANT_2D);
+            .register_lifecycle_reader(PARTICIPANT_2D);
         Ok(())
     }
 }
@@ -623,14 +621,13 @@ impl Bridge for PartitionNav2dBridgeState {
         }
         let staged = nav.staged.take();
         if accept {
-            if let Some((_, old)) = self.activations.ledger.regions.get(&k.region) {
+            if let Some((prior, old)) = self.activations.ledger.regions.get(&k.region) {
                 for &coord in old.difference(coords) {
-                    nav.unmount_chunk(coord);
+                    nav.unmount_owned(coord, *prior);
                 }
             }
             if let Some((coord, grid)) = staged {
-                nav.mount_chunk(coord, grid)
-                    .expect("validated chunk layout");
+                nav.mount_owned(coord, grid, *k);
             }
         }
         true
@@ -643,7 +640,10 @@ impl Bridge for PartitionNav2dBridgeState {
             .runtime
             .retire(hodox::identity::TileCoord(c.x, c.y), owner);
         if result == Retirement::Retired {
-            nav.unmount_chunk(c);
+            let key = self.activations.ledger.coords[&c];
+            if !nav.unmount_owned(c, key) {
+                return Retirement::StaleOwner;
+            }
         }
         result
     }
@@ -768,7 +768,7 @@ impl Plugin for PartitionNav3dBridgePlugin {
             )?;
         app.world_mut()?
             .resource_mut::<SceneActivationGate>()
-            .register_participant(PARTICIPANT_3D);
+            .register_lifecycle_reader(PARTICIPANT_3D);
         Ok(())
     }
 }
