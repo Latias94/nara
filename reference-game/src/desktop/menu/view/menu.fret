@@ -342,37 +342,40 @@ skin VolumeReadoutSkin {
 }
 
 skin VolumeSliderSkin {
+    h: 36px
+    align: .center
+    radius: 6px
+    border_width: 1px
+    border_color: #00000000
+    cursor: .ew_resize
     when .focused { border_color: $Palette.accent }
+    when .focus_visible { border_color: $Palette.accent }
 }
 
 skin VolumeTrackSkin {
     w: 100%
-    h: 100%
+    h: 6px
+    radius: 3px
+    bg: #10202a
+    border_width: 1px
+    border_color: $Palette.edge
     cursor: .ew_resize
 }
 
-skin VolumeRailSkin {
-    inset_top: 14px
-    inset_start: 0px
-    h: 6px
-    w: 100%
-    bg: #10202a
-    hit: .none
-}
-
 skin VolumeFillSkin {
-    inset_top: 14px
     h: 6px
+    radius: 3px
     bg: $Palette.accent
     hit: .none
 }
 
 skin VolumeThumbSkin {
-    inset_top: 7px
-    w: 6%
-    h: 20px
+    w: 16px
+    h: 16px
     bg: $Palette.ink
-    radius: 2px
+    border_width: 2px
+    border_color: $Palette.primary
+    radius: 8px
     cursor: .ew_resize
 }
 
@@ -416,7 +419,7 @@ export component Volume(inout! gain: Number, preview: Number?, label: String, tr
     row(skin: [RowSkin, SettingRowSkin]) {
         text(label, skin: [TextSkin, SettingLabelSkin])
         slider(
-            skin: [ControlSkin, StretchControlSkin, VolumeSliderSkin],
+            skin: [StretchControlSkin, VolumeSliderSkin],
             key: track_key,
             min: 0,
             max: 1,
@@ -425,7 +428,6 @@ export component Volume(inout! gain: Number, preview: Number?, label: String, tr
         ) {
             stack(skin: VolumeTrackSkin) as part track {
                 on pointer_down => emit menu_confirm()
-                frame(skin: VolumeRailSkin)
                 frame(skin: VolumeFillSkin) as part fill
                 frame(skin: VolumeThumbSkin, key: thumb_key, aria_label: label) as part thumb
             }
