@@ -244,13 +244,8 @@ impl Replay<'_> {
                     let partner_index = self
                         .index(partner_doc, forward)
                         .ok_or_else(|| blocked(PairedHistoryBlockReason::CursorNotAtBoundary))?;
-                    let matches = partner.history.entries[partner_index]
-                        .pair
-                        .as_ref()
-                        .is_some_and(|entry| {
-                            entry.transaction == link.transaction
-                                && entry.participants == link.participants
-                        });
+                    let matches =
+                        link.matches_boundary(partner.history.entries[partner_index].pair.as_ref());
                     if !matches {
                         if pending.contains(&partner_doc) {
                             return Err(blocked(PairedHistoryBlockReason::CursorNotAtBoundary));

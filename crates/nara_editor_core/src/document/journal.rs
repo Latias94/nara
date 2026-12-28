@@ -46,10 +46,12 @@ struct Entry {
 
 pub(crate) struct Journal {
     dir: SafeDir,
-    _lock: File,
     pub(super) deadline: Instant,
     pub(super) locks: Option<super::lock::DocumentLockSet>,
     staged: BTreeMap<nara_core::DocumentId, super::disk::StagedDocument>,
+    // Fields drop in declaration order. Retire all document guards before
+    // another process can acquire the outer project transaction lock.
+    _lock: File,
 }
 
 fn publish(dir: &SafeDir, name: &str, bytes: &[u8], replace: bool) -> io::Result<()> {
@@ -74,6 +76,19 @@ fn destination(assets: &Path, target: &str) -> io::Result<(SafeDir, String)> {
         .ok_or_else(|| io::Error::other("Missing target"))?;
     let dir = parts.try_fold(root, |parent, part| parent.open_dir(part))?;
     Ok((dir, name.to_owned()))
+}
+
+#[cfg(test)]
+thread_local! {
+    pub(super) static FAIL_MANIFEST_SYNC: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+}
+
+fn sync_removal(dir: &SafeDir) -> io::Result<()> {
+    #[cfg(test)]
+    if FAIL_MANIFEST_SYNC.replace(false) {
+        return Err(io::Error::other("injected manifest directory sync failure"));
+    }
+    dir.sync_entries()
 }
 
 impl Journal {
@@ -108,21 +123,15 @@ impl Journal {
     // A path-only save has no project catalog for realigning other sessions.
     // Hold the same lock through publication and defer recovery to the project.
     pub(super) fn guard_path(path: &Path) -> Result<Option<Self>, EditorError> {
-        let parent = path
-            .parent()
-            .filter(|p| !p.as_os_str().is_empty())
-            .unwrap_or(Path::new("."));
-        let directory = parent.canonicalize().map_err(EditorError::SaveJournal)?;
-        for root in directory.ancestors() {
-            if root
-                .join("nara.toml")
-                .try_exists()
-                .map_err(EditorError::SaveJournal)?
-            {
-                let journal = Self::at_root(root).map_err(EditorError::SaveJournal)?;
-                journal.require_clean().map_err(EditorError::SaveJournal)?;
-                return Ok(Some(journal));
-            }
+        let directory =
+            nara_core::fs::CanonicalPath::resolve_existing(super::lock::document_parent(path))
+                .map_err(EditorError::SaveJournal)?;
+        if let Some(root) =
+            super::lock::project_root(directory.as_path()).map_err(EditorError::SaveJournal)?
+        {
+            let journal = Self::at_root(root).map_err(EditorError::SaveJournal)?;
+            journal.require_clean().map_err(EditorError::SaveJournal)?;
+            return Ok(Some(journal));
         }
         Ok(None)
     }
@@ -200,22 +209,27 @@ impl Journal {
         publish(&self.dir, MANIFEST, bytes.as_bytes(), false)
     }
 
-    pub(super) fn finish(&self, count: usize) -> io::Result<()> {
+    pub(super) fn finish(&self, count: usize) -> io::Result<Option<String>> {
         self.dir.open_publish_file(MANIFEST)?.remove()?;
-        self.dir.sync_entries()?;
+        if let Err(error) = sync_removal(&self.dir) {
+            // Keep the backups in case a crash brings the manifest back.
+            return Ok(Some(format!(
+                "Save journal removed but durability is uncertain. Directory sync failed: {error}"
+            )));
+        }
         for index in 0..count {
             if let Ok(file) = self.dir.open_publish_file(&format!("backup-{index}.tmp")) {
                 let _ = file.remove();
             }
         }
-        Ok(())
+        Ok(None)
     }
 
     pub(super) fn recover(
         &self,
         assets: &Path,
         realign: impl FnOnce(&SaveRecoveryReport, Option<nara_core::EntityUuid>) -> io::Result<()>,
-    ) -> io::Result<SaveRecoveryReport> {
+    ) -> io::Result<(SaveRecoveryReport, Option<String>)> {
         self.recover_with_sync(assets, realign, SafeDir::sync_entries)
     }
 
@@ -224,10 +238,10 @@ impl Journal {
         assets: &Path,
         realign: impl FnOnce(&SaveRecoveryReport, Option<nara_core::EntityUuid>) -> io::Result<()>,
         sync: impl Fn(&SafeDir) -> io::Result<()>,
-    ) -> io::Result<SaveRecoveryReport> {
+    ) -> io::Result<(SaveRecoveryReport, Option<String>)> {
         let manifest = match self.dir.open_file(MANIFEST) {
             Err(error) if error.kind() == io::ErrorKind::NotFound => {
-                return Ok(SaveRecoveryReport::Clean);
+                return Ok((SaveRecoveryReport::Clean, None));
             }
             file => file?,
         };
@@ -323,8 +337,7 @@ impl Journal {
                     .all(|entry| entry.transaction_id == Some(*id))
             });
         realign(&report, transaction_id)?;
-        self.finish(entries.len())?;
-        Ok(report)
+        Ok((report, self.finish(entries.len())?))
     }
 }
 
@@ -341,13 +354,34 @@ pub fn recover_pending_save_journals(
         }
         result => result?,
     };
-    Journal::lock(dir)?.recover(assets, |_, _| Ok(()))
+    let (report, warning) = Journal::lock(dir)?.recover(assets, |_, _| Ok(()))?;
+    if let Some(warning) = warning {
+        eprintln!("{warning}");
+    }
+    Ok(report)
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
     use std::fs;
+
+    #[test]
+    fn journal_and_document_lock_ignore_a_non_file_manifest() {
+        let root = tempfile::tempdir().unwrap();
+        fs::write(root.path().join("nara.toml"), "").unwrap();
+        let assets = root.path().join("assets");
+        fs::create_dir_all(assets.join("nara.toml")).unwrap();
+        let path = assets.join("test.scene.ron");
+        let _journal = Journal::guard_path(&path).unwrap().unwrap();
+        let _lock = DocumentLock::lock_exclusive(&path).unwrap();
+        assert!(!assets.join(".nara").exists());
+        assert!(
+            ProjectWorkspaceLayout::new(root.path())
+                .locks_dir()
+                .exists()
+        );
+    }
 
     #[test]
     fn linked_dirty_tab_conflicts_without_blocking_clean_reload() {
@@ -700,7 +734,7 @@ mod tests {
         fs::write(root.join("doc0.scene.ron"), b"after").unwrap();
         journal.deadline = Instant::now();
         assert!(matches!(
-            journal.recover(root, |_, _| Ok(())).unwrap(),
+            journal.recover(root, |_, _| Ok(())).unwrap().0,
             SaveRecoveryReport::RolledBack(_)
         ));
         assert_eq!(fs::read(root.join("doc0.scene.ron")).unwrap(), b"before");

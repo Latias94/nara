@@ -266,6 +266,14 @@ impl ProposalWorkspace {
                 Ok(())
             },
         );
+        // Only an explicitly converged merge can be accepted without an
+        // effective edit. Other no-ops remain available for review.
+        if matches!(result, Ok(false)) && !review.converged {
+            return Err(ProposalError::new(
+                EditorIpcErrorCode::Conflict,
+                "the reviewed edit leaves the document unchanged",
+            ));
+        }
         let mut proposals = self.proposals.store();
         if let Err(error) = result {
             if let EditorError::DanglingConsumerReferences { entities, .. } = &error {
@@ -274,7 +282,6 @@ impl ProposalWorkspace {
             return Err(error.into());
         }
         let status = proposals.finish(&id, ProposalStateWire::Accepted)?;
-        proposals.invalidate_consumer_conflicts();
         Ok(ProposalDecisionResult {
             status,
             gizmo_lease: None,

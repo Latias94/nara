@@ -223,6 +223,8 @@ impl Receipt {
 
 pub(crate) struct PreparedReview {
     pub(crate) command: EditorCommand,
+    // A three-way merge can prove every proposed write already landed.
+    pub(crate) converged: bool,
 }
 
 impl ProposalStore {
@@ -478,6 +480,14 @@ impl ProposalStore {
             return Err(EditorError::StaleGesture);
         }
         self.validate_promotion(id, document, lease.entities())?;
+        let dangling =
+            operations::check_references(baseline.preview_scene(), candidate.preview_scene());
+        if !dangling.is_empty() {
+            return Err(EditorError::DanglingConsumerReferences {
+                document,
+                entities: dangling.into_iter().collect(),
+            });
+        }
         let entry = self.active.get_mut(id).ok_or(EditorError::StaleGesture)?;
         let before = baseline.authoring_snapshot();
         let live = SceneView::new(candidate);
@@ -691,32 +701,32 @@ impl QueuedProposal {
                 .verify_badges
                 .clone_from(&self.proposal.verify_badges);
         }
-        let result = self
-            .prepare(session, live, selected)
-            .and_then(|(command, auto_merge)| {
-                status.state = if auto_merge {
-                    State::AutoMergeable
-                } else {
-                    State::Pending
-                };
-                session
-                    .preview_edit(command.clone(), |proposed, next| {
-                        let before = session.preview_scene();
-                        let dangling = operations::check_references(before, proposed);
-                        if !dangling.is_empty() {
-                            return Err(Block::new(
-                                State::Conflict,
-                                dangling,
-                                "this selection leaves dangling entity references",
-                            ));
-                        }
-                        status.review_spatial(query, snapshot, &next, before, proposed, None)
-                    })
-                    .map_err(Block::invalid)??;
-                Ok(command)
-            });
+        let result =
+            self.prepare(session, live, selected)
+                .and_then(|(command, auto_merge, converged)| {
+                    status.state = if auto_merge {
+                        State::AutoMergeable
+                    } else {
+                        State::Pending
+                    };
+                    session
+                        .preview_edit(command.clone(), |proposed, next| {
+                            let before = session.preview_scene();
+                            let dangling = operations::check_references(before, proposed);
+                            if !dangling.is_empty() {
+                                return Err(Block::new(
+                                    State::Conflict,
+                                    dangling,
+                                    "this selection leaves dangling entity references",
+                                ));
+                            }
+                            status.review_spatial(query, snapshot, &next, before, proposed, None)
+                        })
+                        .map_err(Block::invalid)??;
+                    Ok(PreparedReview { command, converged })
+                });
         let result = match result {
-            Ok(command) => Ok(PreparedReview { command }),
+            Ok(review) => Ok(review),
             Err(mut block) => {
                 if block.state == State::Stale && key.is_tentative() {
                     block.state = State::DeferredByLease;
@@ -743,7 +753,7 @@ impl QueuedProposal {
         session: &EditorSession,
         live: &SceneView,
         selected: Option<&BTreeSet<EntityUuid>>,
-    ) -> Result<(EditorCommand, bool), Block> {
+    ) -> Result<(EditorCommand, bool, bool), Block> {
         let snapshot = &live.snapshot;
         let proposal = &self.proposal;
         let targets: BTreeSet<_> = proposal.ops.iter().map(operations::target).collect();
@@ -926,7 +936,12 @@ impl QueuedProposal {
         if !deletions.is_empty() {
             commands.push(EditorCommand::Delete(deletions.into_iter().collect()));
         }
-        Ok((EditorCommand::Batch(commands), !drifted.is_empty()))
+        let fully_converged = commands.is_empty() && !converged.is_empty();
+        Ok((
+            EditorCommand::Batch(commands),
+            !drifted.is_empty(),
+            fully_converged,
+        ))
     }
 }
 

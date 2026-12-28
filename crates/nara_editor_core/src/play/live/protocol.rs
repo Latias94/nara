@@ -370,7 +370,9 @@ impl Snapshot {
             }
             (_, Ok(LiveReply::Field(sample))) => {
                 if super::review::sample_bytes(sample) <= super::LIVE_SAMPLE_CACHE_MAX_BYTES {
-                    self.samples.record(sample.clone());
+                    let order =
+                        writes::CausalOrder::observation(sample.stamp, self.writes.next_sequence());
+                    self.samples.record_ordered(sample.clone(), order);
                 }
             }
             (

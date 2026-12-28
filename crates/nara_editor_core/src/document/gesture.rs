@@ -2,14 +2,16 @@ use std::collections::{BTreeMap, btree_map::Entry};
 
 use nara_scene::authoring::{SceneDocument, SceneEntity};
 
-use super::gizmo_lease::GizmoReservation;
+use super::GizmoLeaseInfo;
 use super::history::TilePatch;
 use super::{EditorGesture, RowSlot, SceneChangeSet, ScenePatch, SceneProjection};
+use std::sync::{Arc, Weak};
 
 #[derive(Clone)]
 pub(super) struct ActiveGesture {
     pub(super) owner: EditorGesture,
-    pub(super) lease: Option<GizmoReservation>,
+    live: Weak<()>,
+    pub(super) gizmo: Option<Arc<GizmoLeaseInfo>>,
     baseline: GestureBaseline,
 }
 
@@ -24,12 +26,21 @@ enum GestureBaseline {
 }
 
 impl ActiveGesture {
-    pub(super) fn new(owner: EditorGesture, lease: Option<GizmoReservation>) -> Self {
+    pub(super) fn new(
+        owner: &EditorGesture,
+        live: &Arc<()>,
+        gizmo: Option<Arc<GizmoLeaseInfo>>,
+    ) -> Self {
         Self {
-            owner,
-            lease,
+            owner: owner.identity_only(),
+            live: Arc::downgrade(live),
+            gizmo,
             baseline: GestureBaseline::Rows(BTreeMap::new()),
         }
+    }
+
+    pub(super) fn abandoned(&self) -> bool {
+        self.live.strong_count() == 0
     }
 
     pub(super) fn changed(&self, current: &SceneDocument) -> bool {

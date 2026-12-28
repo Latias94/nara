@@ -56,8 +56,6 @@ pub(crate) use reparent::validate_domains;
 use disk::ReadLockedDocument;
 #[cfg(any(unix, windows))]
 pub(crate) use disk::SceneDocumentLock;
-#[cfg(any(target_os = "linux", target_os = "macos", windows))]
-pub(crate) use disk::stage_new_file;
 pub use edits::contains_compact_assets;
 use edits::{RowSlot, row_index, row_mut};
 use gesture::ActiveGesture;
@@ -392,6 +390,8 @@ pub struct EditorSession {
     autosave: Option<autosave::AutosaveManager>,
     history: CommandHistory,
     gesture: Option<ActiveGesture>,
+    #[cfg(any(unix, windows))]
+    save_warning: Option<String>,
     saved_revision: Option<u64>,
     revision: DocumentRevision,
     changes: changes::PreviewHistory,
@@ -399,7 +399,21 @@ pub struct EditorSession {
 
 /// Identifies the owner of one continuous editor gesture.
 #[derive(Clone, Debug)]
-pub struct EditorGesture(Arc<()>);
+pub struct EditorGesture {
+    identity: Arc<()>,
+    // Only ordinary external tokens own the lease. GizmoLease owns it for
+    // gizmos, so copying reservation metadata cannot prolong a gesture.
+    _lease: Option<Arc<()>>,
+}
+
+impl EditorGesture {
+    fn identity_only(&self) -> Self {
+        Self {
+            identity: self.identity.clone(),
+            _lease: None,
+        }
+    }
+}
 
 #[derive(Clone, PartialEq)]
 enum SceneProjection {
@@ -475,6 +489,8 @@ impl EditorSession {
             autosave: None,
             history: CommandHistory::default(),
             gesture: None,
+            #[cfg(any(unix, windows))]
+            save_warning: None,
             saved_revision,
             revision: DocumentRevision::fresh(),
             changes: Default::default(),
@@ -589,6 +605,8 @@ impl EditorSession {
             autosave: self.autosave.clone(),
             history: self.history.clone(),
             gesture: self.gesture.clone(),
+            #[cfg(any(unix, windows))]
+            save_warning: self.save_warning.clone(),
             saved_revision: self.saved_revision,
             revision: self.revision,
             changes: self.changes.clone(),
@@ -743,7 +761,7 @@ impl EditorSession {
     pub fn owns_gesture(&self, owner: &EditorGesture) -> bool {
         self.gesture
             .as_ref()
-            .is_some_and(|gesture| Arc::ptr_eq(&gesture.owner.0, &owner.0))
+            .is_some_and(|gesture| Arc::ptr_eq(&gesture.owner.identity, &owner.identity))
     }
 
     pub fn apply_gesture(
@@ -828,8 +846,12 @@ impl EditorSession {
 
     pub fn begin_gesture(&mut self) -> Result<EditorGesture, EditorError> {
         self.require_idle_for_edit()?;
-        let owner = EditorGesture(Arc::new(()));
-        self.gesture = Some(ActiveGesture::new(owner.clone(), None));
+        let live = Arc::new(());
+        let owner = EditorGesture {
+            identity: Arc::new(()),
+            _lease: Some(live.clone()),
+        };
+        self.gesture = Some(ActiveGesture::new(&owner, &live, None));
         Ok(owner)
     }
 
@@ -855,14 +877,17 @@ impl EditorSession {
                 return Err(EditorError::MissingEntity(entity));
             }
         }
-        let owner = EditorGesture(Arc::new(()));
-        let lease = GizmoLease::new(owner.clone(), entities, proposal_id);
-        self.gesture = Some(ActiveGesture::new(owner, Some(lease.reservation())));
+        let owner = EditorGesture {
+            identity: Arc::new(()),
+            _lease: None,
+        };
+        let lease = GizmoLease::new(owner, entities, proposal_id);
+        self.gesture = Some(lease.reservation());
         Ok(lease)
     }
 
     pub fn gizmo_lease(&self) -> Option<&GizmoLeaseInfo> {
-        Some(&self.gesture.as_ref()?.lease.as_ref()?.info)
+        self.gesture.as_ref()?.gizmo.as_deref()
     }
 
     /// Restores the working preview if the host dropped the last lease handle.
@@ -876,11 +901,7 @@ impl EditorSession {
 
     fn abandoned_gesture(&self) -> Option<EditorGesture> {
         let gesture = self.gesture.as_ref()?;
-        gesture
-            .lease
-            .as_ref()?
-            .abandoned()
-            .then(|| gesture.owner.clone())
+        gesture.abandoned().then(|| gesture.owner.identity_only())
     }
 
     fn require_idle_for_edit(&mut self) -> Result<(), EditorError> {

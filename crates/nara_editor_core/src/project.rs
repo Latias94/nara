@@ -30,12 +30,40 @@ use serde::{
 };
 use thiserror::Error;
 
+#[cfg(any(target_os = "linux", target_os = "macos", windows))]
+use crate::EditorSession;
 use crate::{
     EditorDocument, EditorError,
     document::{DocumentLock, SceneDocumentLock, read_editor_source},
 };
+
+/// Only this phase can roll back an indexed scene's sidecar. The staging
+/// handle stays open across the scene rename so its identity cannot be reused.
 #[cfg(any(target_os = "linux", target_os = "macos", windows))]
-use crate::{EditorSession, document::stage_new_file};
+struct SidecarPublished<'a>(nara_core::fs::StagedFile<'a>);
+
+#[cfg(any(target_os = "linux", target_os = "macos", windows))]
+impl<'a> SidecarPublished<'a> {
+    fn publish(parent: &'a SafeDir, name: &str, meta: &str) -> io::Result<Self> {
+        use std::io::Write;
+        let mut staged = parent.stage_file(false)?;
+        staged.file().write_all(meta.as_bytes())?;
+        staged.file().sync_all()?;
+        staged.publish(name, false)?;
+        Ok(Self(staged))
+    }
+
+    fn rollback(mut self, parent: &SafeDir, name: &str, meta: &str) -> io::Result<()> {
+        use nara_core::fs::FileIdentity;
+        let current = parent.open_file(name)?;
+        if FileIdentity::of(&current)? == FileIdentity::of(self.0.file())?
+            && read_small_file(current)? == meta
+        {
+            self.0.remove()?;
+        }
+        Ok(())
+    }
+}
 
 const SMALL_FILE_LIMIT: u64 = 64 * 1024;
 
@@ -681,40 +709,35 @@ impl EditorProject {
         destination: &Path,
     ) -> Result<AssetId, ProjectError> {
         session.require_unmanaged()?;
+        session.poll_gizmo_lease();
+        within(destination, self.asset_directory())?;
         let journal = crate::document::journal::Journal::for_project(self)?;
         journal.require_clean()?;
-        session.poll_gizmo_lease();
         let mut staged = session.snapshot_for_background()?;
         staged.refresh_asset_hints(|id| self.asset_hint(id));
-        let asset = self.write_new_scene(&mut staged, destination)?;
+        let lock = DocumentLock::acquire(destination)?;
+        let asset = self.publish_new_locked(&mut staged, &lock)?;
         *session = staged;
         Ok(asset)
     }
 
     #[cfg(any(target_os = "linux", target_os = "macos", windows))]
-    pub(crate) fn write_new_scene(
+    pub(crate) fn publish_new_locked(
         &mut self,
         staged_session: &mut EditorSession,
-        destination: &Path,
+        lock: &DocumentLock,
     ) -> Result<AssetId, ProjectError> {
+        let destination = lock.target();
         let filename = destination
             .file_name()
             .and_then(|name| name.to_str())
-            .filter(|name| {
-                destination
-                    .as_os_str()
-                    .as_encoded_bytes()
-                    .ends_with(name.as_bytes())
-            })
             .ok_or_else(|| {
                 io::Error::new(io::ErrorKind::InvalidInput, "use a portable scene filename")
             })?;
         let parent = destination.parent().ok_or_else(|| {
             io::Error::new(io::ErrorKind::InvalidInput, "scene path has no parent")
         })?;
-        let parent = nara_core::fs::CanonicalPath::resolve_existing(parent)?;
-        let destination = parent.join_portable(filename);
-        let path = self.relative_document_path(&destination)?;
+        let path = self.relative_document_path(destination)?;
         if AssetKind::of(&path) != AssetKind::Scene
             || path.as_str().split('/').any(|part| part.starts_with('.'))
         {
@@ -722,7 +745,7 @@ impl EditorProject {
         }
         let folded_filename = filename.to_lowercase();
         let folded_sidecar = format!("{folded_filename}.meta");
-        for entry in fs::read_dir(&parent)? {
+        for entry in fs::read_dir(parent)? {
             let entry = entry?;
             let name = entry.file_name().to_string_lossy().to_lowercase();
             if name == folded_filename || name == folded_sidecar {
@@ -733,26 +756,21 @@ impl EditorProject {
         let mut database = self.database.clone();
         let key = self.project_asset_path(&path)?;
         let id = AssetId::try_from_uuid(nara_core::identity::try_uuid_v7()?)?;
-        self.remove_replaced_record(&mut database, &key, &destination)?;
+        self.remove_replaced_record(&mut database, &key, destination)?;
         let meta = format!("AssetMeta(id: \"{id}\", importer: \"nara.scene\", settings: ())\n");
         database.insert(AssetRecord::from_meta(key, AssetMeta::from_ron(&meta)?))?;
         let entry = self.resolve_entry(&database)?;
 
-        let staged_scene = staged_session.stage_new_admitted(&destination)?;
-        let sidecar = parent.join(format!("{filename}.meta"));
-        let staged_sidecar = stage_new_file(&sidecar, meta.as_bytes())?;
-        drop(
-            staged_sidecar
-                .persist_noclobber(&sidecar)
-                .map_err(|error| error.error)?,
-        );
-        if let Err(save) = staged_session.publish_new(&destination, staged_scene) {
-            if read_small(&sidecar).is_ok_and(|current| current == meta)
-                && let Err(source) = fs::remove_file(&sidecar)
+        let staged_scene = staged_session.stage_new_admitted(destination)?;
+        let name = format!("{filename}.meta");
+        let directory = SafeDir::open_root(parent)?;
+        let sidecar = SidecarPublished::publish(&directory, &name, &meta)?;
+        if let Err(save) = staged_session.publish_new_locked(destination, staged_scene, lock) {
+            if let Err(source) = sidecar.rollback(&directory, &name, &meta)
                 && source.kind() != io::ErrorKind::NotFound
             {
                 return Err(ProjectError::NewDocumentCleanup {
-                    path: sidecar,
+                    path: parent.join(name),
                     save: Box::new(save),
                     source,
                 });

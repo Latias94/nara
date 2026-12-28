@@ -1,7 +1,4 @@
-use std::{
-    collections::BTreeSet,
-    sync::{Arc, Weak},
-};
+use std::{collections::BTreeSet, sync::Arc};
 
 use nara_core::EntityUuid;
 
@@ -22,12 +19,6 @@ pub struct GizmoLeaseInfo {
     proposal_id: Option<String>,
 }
 
-#[derive(Clone)]
-pub(crate) struct GizmoReservation {
-    pub(crate) info: Arc<GizmoLeaseInfo>,
-    live: Weak<()>,
-}
-
 impl GizmoLease {
     pub(crate) fn new(
         gesture: EditorGesture,
@@ -44,11 +35,8 @@ impl GizmoLease {
         }
     }
 
-    pub(crate) fn reservation(&self) -> GizmoReservation {
-        GizmoReservation {
-            info: Arc::clone(&self.info),
-            live: Arc::downgrade(&self.live),
-        }
+    pub(super) fn reservation(&self) -> super::ActiveGesture {
+        super::ActiveGesture::new(self.gesture(), &self.live, Some(self.info.clone()))
     }
 }
 
@@ -57,12 +45,6 @@ impl std::ops::Deref for GizmoLease {
 
     fn deref(&self) -> &Self::Target {
         &self.info
-    }
-}
-
-impl GizmoReservation {
-    pub(crate) fn abandoned(&self) -> bool {
-        self.live.strong_count() == 0
     }
 }
 

@@ -103,6 +103,20 @@ impl PrefabApplyPlan {
     }
 }
 
+enum EditPublication {
+    Unchanged,
+    Local,
+    Published,
+}
+
+impl HistoryTransactionLink {
+    fn matches_boundary(&self, other: Option<&Self>) -> bool {
+        other.is_some_and(|entry| {
+            entry.transaction == self.transaction && entry.participants == self.participants
+        })
+    }
+}
+
 type Library = BTreeMap<AssetId, SceneDocument>;
 type Projections = BTreeMap<DocumentId, (Library, SceneProjection)>;
 
@@ -414,9 +428,6 @@ impl DocumentWorkspace {
             roots = clipboard.paste(session)?;
             Ok(!roots.is_empty())
         })?;
-        if !roots.is_empty() {
-            self.notify(DocumentWorkspaceChange::Edited);
-        }
         Ok(roots)
     }
 
@@ -435,13 +446,9 @@ impl DocumentWorkspace {
         document: DocumentId,
         project: &crate::EditorProject,
     ) -> Result<bool, EditorError> {
-        let changed = self.edit_local(document, |session| {
+        self.edit_local(document, |session| {
             session.restore_autosave_with(Some(project))
-        })?;
-        if changed {
-            self.notify(DocumentWorkspaceChange::Edited);
-        }
-        Ok(changed)
+        })
     }
 
     #[cfg(any(unix, windows))]
@@ -465,7 +472,7 @@ impl DocumentWorkspace {
         command: EditorCommand,
         mut validate: impl FnMut(DocumentId, &SceneDocument, &SceneDocument) -> Result<(), EditorError>,
     ) -> Result<bool, EditorError> {
-        let changed = self.edit_local_validated(
+        self.edit_local_validated(
             document,
             |session| session.apply(command),
             |workspace, projections| {
@@ -481,11 +488,7 @@ impl DocumentWorkspace {
                 }
                 Ok(())
             },
-        )?;
-        if changed {
-            self.notify(DocumentWorkspaceChange::Edited);
-        }
-        Ok(changed)
+        )
     }
 
     /// The shell supplies its active tab. A closed tab has no available actions.
@@ -520,19 +523,11 @@ impl DocumentWorkspace {
     }
 
     pub fn undo(&mut self, document: DocumentId) -> Result<bool, EditorError> {
-        let changed = self.step_history(document, false)?;
-        if changed {
-            self.notify(DocumentWorkspaceChange::Edited);
-        }
-        Ok(changed)
+        self.step_history(document, false)
     }
 
     pub fn redo(&mut self, document: DocumentId) -> Result<bool, EditorError> {
-        let changed = self.step_history(document, true)?;
-        if changed {
-            self.notify(DocumentWorkspaceChange::Edited);
-        }
-        Ok(changed)
+        self.step_history(document, true)
     }
 
     /// Adopts a clean tab's disk changes after validating its rebased history and all paired tabs.
@@ -731,6 +726,7 @@ impl DocumentWorkspace {
         &mut self,
         plan: PrefabApplyPlan,
     ) -> Result<PairedTransactionId, EditorError> {
+        self.poll_gizmo_lease()?;
         if plan.workspace != self.identity
             || plan.revisions != self.revisions()
             || self.sources.get(&plan.target.asset) != Some(&plan.target.source)
@@ -742,7 +738,7 @@ impl DocumentWorkspace {
                 return Err(EditorError::StalePrefabApplyPlan);
             }
         }
-        self.require_idle_for_edit()?;
+        self.require_idle()?;
         let participant_sessions: Vec<&EditorSession> = plan
             .target
             .participants
@@ -870,15 +866,32 @@ impl DocumentWorkspace {
         edit: impl FnOnce(&mut EditorSession) -> Result<bool, EditorError>,
         validate_consumers: impl FnOnce(&Self, &Projections) -> Result<(), EditorError>,
     ) -> Result<bool, EditorError> {
+        let outcome = self.stage_local_edit(document, edit, validate_consumers)?;
+        if matches!(outcome, EditPublication::Local) {
+            self.notify(DocumentWorkspaceChange::Edited);
+        }
+        Ok(!matches!(outcome, EditPublication::Unchanged))
+    }
+
+    fn stage_local_edit(
+        &mut self,
+        document: DocumentId,
+        edit: impl FnOnce(&mut EditorSession) -> Result<bool, EditorError>,
+        validate_consumers: impl FnOnce(&Self, &Projections) -> Result<(), EditorError>,
+    ) -> Result<EditPublication, EditorError> {
         self.require_idle_for_edit()?;
         let local = self.session(document)?;
         let is_source = self.sources.values().any(|id| *id == document);
         if !is_source && local.history.pairs_discarded_by_push().next().is_none() {
-            return edit(self.session_mut(document)?);
+            return Ok(if edit(self.session_mut(document)?)? {
+                EditPublication::Local
+            } else {
+                EditPublication::Unchanged
+            });
         }
         let mut staged = local.stage_edit();
         if !edit(&mut staged)? {
-            return Ok(false);
+            return Ok(EditPublication::Unchanged);
         }
         if local
             .history
@@ -903,7 +916,7 @@ impl DocumentWorkspace {
         };
         validate_consumers(self, &projections)?;
         self.publish([(document, staged)], projections);
-        Ok(true)
+        Ok(EditPublication::Published)
     }
 
     fn partner_steps(
@@ -929,13 +942,7 @@ impl DocumentWorkspace {
             let partner_index = partner
                 .history_index(forward)
                 .filter(|&index| {
-                    partner.history.entries[index]
-                        .pair
-                        .as_ref()
-                        .is_some_and(|entry| {
-                            entry.transaction == link.transaction
-                                && entry.participants == link.participants
-                        })
+                    link.matches_boundary(partner.history.entries[index].pair.as_ref())
                 })
                 .ok_or_else(|| blocked(PairedHistoryBlockReason::CursorNotAtBoundary))?;
             steps.push((partner, partner_index));

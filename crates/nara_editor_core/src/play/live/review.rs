@@ -7,8 +7,8 @@ use nara_reflect::{ComponentFieldPathSegment, ComponentTypeId, ComponentValue};
 use super::{
     BatchCaptureError, BatchCapturePolicy, BatchCaptureReport, CaptureComparison, CaptureError,
     DetachedLiveField, DetachedLiveReason, LIVE_SAMPLE_CACHE_CAPACITY, LIVE_SAMPLE_CACHE_MAX_BYTES,
-    LiveFieldAddress, LiveFieldDiff3Way, LiveFieldSample, LiveSampleCache, LiveSampleStamp,
-    PendingLiveChange, PlayBaselineSnapshot, PostPlayReview, capture::validate_batch_addresses,
+    LiveFieldAddress, LiveFieldDiff3Way, LiveFieldSample, LiveSampleCache, PendingLiveChange,
+    PlayBaselineSnapshot, PostPlayReview, capture::validate_batch_addresses, writes::CausalOrder,
 };
 use crate::EditorSession;
 use crate::play::{PlayModeSession, Snapshot};
@@ -98,10 +98,15 @@ pub(super) fn sample_bytes(sample: &LiveFieldSample) -> usize {
 
 impl LiveSampleCache {
     pub(super) fn record(&mut self, sample: LiveFieldSample) {
+        let order = CausalOrder::observation(sample.stamp, 0);
+        self.record_ordered(sample, order);
+    }
+
+    pub(super) fn record_ordered(&mut self, sample: LiveFieldSample, order: CausalOrder) {
         if self
             .invalidations
             .iter()
-            .any(|(field, stamp)| *stamp > sample.stamp && field.intersects(&sample.field))
+            .any(|(field, previous)| previous.newer_than(order) && field.intersects(&sample.field))
         {
             return;
         }
@@ -111,12 +116,12 @@ impl LiveSampleCache {
         }
         // Never mix a record and one of its leaves in the same Keep batch.
         // A delayed enclosing read cannot displace a newer concrete observation.
-        if self.samples.iter().any(|(seen, _)| {
-            seen.stamp > sample.stamp && fields_intersect(&seen.field, &sample.field)
+        if self.samples.iter().any(|(seen, _, previous)| {
+            previous.newer_than(order) && fields_intersect(&seen.field, &sample.field)
         }) {
             return;
         }
-        self.samples.retain(|(seen, bytes)| {
+        self.samples.retain(|(seen, bytes, _)| {
             if fields_intersect(&seen.field, &sample.field) {
                 self.total_bytes -= *bytes;
                 return false;
@@ -126,63 +131,59 @@ impl LiveSampleCache {
         while self.samples.len() >= LIVE_SAMPLE_CACHE_CAPACITY
             || self.total_bytes.saturating_add(bytes) > LIVE_SAMPLE_CACHE_MAX_BYTES
         {
-            let Some((_, evicted_bytes)) = self.samples.pop_front() else {
+            let Some((_, evicted_bytes, _)) = self.samples.pop_front() else {
                 break;
             };
             self.total_bytes = self.total_bytes.saturating_sub(evicted_bytes);
         }
-        // At the same runtime stamp, the last observation wins.
         self.total_bytes = self.total_bytes.saturating_add(bytes);
-        self.samples.push_back((sample, bytes));
+        self.samples.push_back((sample, bytes, order));
     }
 
-    pub(super) fn invalidate(&mut self, field: &LiveFieldAddress, stamp: LiveSampleStamp) {
-        self.invalidate_scope(super::writes::WriteScope::Field(field.clone()), stamp);
+    pub(super) fn invalidate(&mut self, field: &LiveFieldAddress, order: CausalOrder) {
+        self.invalidate_scope(super::writes::WriteScope::Field(field.clone()), order);
     }
 
     pub(super) fn invalidate_scope(
         &mut self,
         scope: super::writes::WriteScope,
-        stamp: LiveSampleStamp,
+        order: CausalOrder,
     ) {
         let mut preserved = None;
-        self.samples.retain(|(seen, bytes)| {
-            let keep = seen.stamp > stamp || !scope.intersects(&seen.field);
+        self.samples.retain(|(seen, bytes, previous)| {
+            let keep = previous.newer_than(order) || !scope.intersects(&seen.field);
             if !keep
                 && matches!(scope, super::writes::WriteScope::Xy(_))
                 && seen.field.path.top_level_field() == Some("translation")
             {
-                preserved = seen.leaf(nara_reflect::ComponentFieldPath::from_fields([
-                    "translation",
-                    "z",
-                ]));
+                preserved = seen
+                    .leaf(nara_reflect::ComponentFieldPath::from_fields([
+                        "translation",
+                        "z",
+                    ]))
+                    .map(|z| (z, *previous));
             }
             if !keep {
                 self.total_bytes = self.total_bytes.saturating_sub(*bytes);
             }
             keep
         });
-        if let Some(z) = preserved
-            && !self
-                .samples
-                .iter()
-                .any(|(sample, _)| sample.field == z.field && sample.stamp >= z.stamp)
-        {
-            self.record(z);
+        if let Some((z, previous)) = preserved {
+            self.record_ordered(z, previous);
         }
         if let Some(index) = self
             .invalidations
             .iter()
             .position(|(seen, _)| *seen == scope)
         {
-            if self.invalidations[index].1 > stamp {
+            if self.invalidations[index].1.newer_than(order) {
                 return;
             }
             self.invalidations.remove(index);
         } else if self.invalidations.len() == super::writes::MAX_WRITE_RECORDS {
             self.invalidations.pop_front();
         }
-        self.invalidations.push_back((scope, stamp));
+        self.invalidations.push_back((scope, order));
     }
 }
 
@@ -227,10 +228,10 @@ impl PostPlayReview {
         }
     }
 
-    /// Samples in observation order. Older stamps are ignored and equal stamps use last arrival.
+    /// Samples in observation order. Equal receipt stamps use submission and batch order.
     /// At capacity, the least recently updated field is evicted.
     pub fn latest_samples(&self) -> impl ExactSizeIterator<Item = &LiveFieldSample> {
-        self.samples.samples.iter().map(|(sample, _)| sample)
+        self.samples.samples.iter().map(|(sample, _, _)| sample)
     }
 
     /// Recomputes pending changes against current authoring, including detached sample diagnostics.
@@ -339,7 +340,8 @@ impl Snapshot {
         sample: &LiveFieldSample,
     ) -> Result<(), CaptureError> {
         self.baseline.check_sample_epoch(sample)?;
-        self.samples.record(sample.clone());
+        let order = CausalOrder::observation(sample.stamp, self.writes.next_sequence());
+        self.samples.record_ordered(sample.clone(), order);
         Ok(())
     }
 }
@@ -374,7 +376,7 @@ impl PlayModeSession {
             snapshot.baseline.check_sample_epoch(sample)?;
         }
         for sample in samples {
-            snapshot.samples.record(sample.clone());
+            snapshot.record_sample(sample)?;
         }
         Ok(())
     }
