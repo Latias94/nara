@@ -50,22 +50,12 @@ impl LifecycleInputPort {
             return Ok(TransitionOutcome::Rejected);
         };
         let mut state = r.lock().unwrap();
-        let event = match event {
-            LifecycleEvent::FocusChanged { .. } => event,
-            LifecycleEvent::ViewportChanged {
-                window, metrics, ..
-            } => {
-                let Some(w) = state.window(window) else {
-                    return Ok(TransitionOutcome::Rejected);
-                };
-                LifecycleEvent::ViewportChanged {
-                    window,
-                    generation: w.generation,
-                    metrics,
-                }
-            }
-            _ => return Ok(TransitionOutcome::Rejected),
-        };
+        if !matches!(
+            event,
+            LifecycleEvent::FocusChanged { .. } | LifecycleEvent::ViewportChanged { .. }
+        ) {
+            return Ok(TransitionOutcome::Rejected);
+        }
         state.record(event, 0)
     }
 }
@@ -278,6 +268,16 @@ impl LifecycleStateMachine {
         state.record(LifecycleEvent::RetryDue { ticket }, 0)?;
         Ok(state.recovery(owner).in_flight)
     }
+    #[cfg(feature = "runtime")]
+    pub(crate) fn observe_elapsed(&self, elapsed: std::time::Duration) {
+        // A native host already advances the common recovery clock from Instant.
+        #[cfg(any(feature = "winit", not(target_family = "wasm")))]
+        if self.clock_origin().is_some() {
+            return;
+        }
+        let mut state = self.read();
+        state.now = state.now.max(elapsed.as_millis() as u64);
+    }
     pub fn observed_ms(&self) -> u64 {
         self.read().now
     }
@@ -303,4 +303,32 @@ fn graphics_receipt_does_not_acknowledge_other_backends() {
     assert_eq!(machine.audio(), audio);
     assert_eq!(machine.gpu().phase, RecoveryPhase::Backoff);
     assert_eq!(machine.next_wake(), Some(100));
+}
+
+#[test]
+fn input_port_rejects_geometry_from_a_closed_generation() {
+    use LifecycleEvent::*;
+    let m = LifecycleStateMachine::default();
+    let window = WindowId::PRIMARY;
+    let generation = WindowGeneration::allocate().unwrap();
+    let port = m.input_port();
+    m.record(WindowCreated { window, generation }).unwrap();
+    m.record(WindowCloseCommitted { window, generation })
+        .unwrap();
+    m.record(WindowCreated {
+        window,
+        generation: WindowGeneration::allocate().unwrap(),
+    })
+    .unwrap();
+    let metrics = WindowViewportMetrics::from_resolution(Default::default(), 1).unwrap();
+    assert_eq!(
+        port.send(ViewportChanged {
+            window,
+            generation,
+            metrics
+        })
+        .unwrap(),
+        TransitionOutcome::Rejected
+    );
+    assert!(m.viewport(window).is_none());
 }

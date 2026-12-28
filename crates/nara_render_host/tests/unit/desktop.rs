@@ -1411,10 +1411,90 @@ fn only_confirmed_presentations_reset_bounded_recovery_deadlines() {
                 })
                 .unwrap();
         }
+        assert!(check_recovery(&machine, window).is_err());
+        assert_eq!(
+            check_recovery(&machine, WindowId::new(2)).is_err(),
+            domain == RecoveryDomain::Gpu
+        );
         for _ in 0..10000 {
             lose(&machine);
             assert_eq!(state(&machine).phase, Phase::Exhausted);
             assert_eq!(machine.next_wake(), None);
         }
+    }
+}
+
+#[test]
+fn startup_and_repeated_acquisition_failures_have_a_terminal_boundary() {
+    for (gpu, rebind) in [(true, false), (false, false), (false, true)] {
+        let machine = Lifecycle::default();
+        let window = WindowId::PRIMARY;
+        let generation = nara_window::WindowGeneration::allocate().unwrap();
+        machine.record(Event::ApplicationResumed).unwrap();
+        machine
+            .record(Event::WindowCreated { window, generation })
+            .unwrap();
+        machine
+            .record(Event::ViewportChanged {
+                window,
+                generation,
+                metrics: nara_window::WindowViewportMetrics::from_resolution(
+                    WindowResolution::default(),
+                    1,
+                )
+                .unwrap(),
+            })
+            .unwrap();
+        if gpu {
+            machine.record(Event::DeviceRequestFailed).unwrap();
+        } else if rebind {
+            machine
+                .record(Event::SurfaceBound {
+                    stamp: WindowSurfaceStamp::offscreen(window, 1, 1),
+                })
+                .unwrap();
+            surface_lost(&machine, window).unwrap();
+            surface_retired(&machine, window).unwrap();
+        } else {
+            machine
+                .record(Event::SurfaceCreationFailed { window })
+                .unwrap();
+        }
+        for i in 0..if gpu { 4 } else { 6 } {
+            assert!(check_recovery(&machine, window).is_ok());
+            let (due, ticket) = machine.next_retry().unwrap();
+            machine.record_at(Event::RetryDue { ticket }, due).unwrap();
+            let result = if rebind {
+                RecoveryResult::Recovered(std::num::NonZeroU64::new(i + 2).unwrap())
+            } else {
+                RecoveryResult::Failed
+            };
+            machine
+                .record(Event::RecoveryFinished { ticket, result })
+                .unwrap();
+            if rebind {
+                surface_lost(&machine, window).unwrap();
+                surface_retired(&machine, window).unwrap();
+            }
+        }
+        assert!(machine.next_wake().is_none());
+        let mut runtime = desktop_runtime(None, true);
+        runtime.drive(Duration::ZERO).unwrap();
+        runtime
+            .with_driver_scope(|scope| scope.with_world_mut(|w| w.insert_resource(machine)))
+            .unwrap();
+        let mut driver = DesktopPresentationDriver::default();
+        let error = driver
+            .maintain(
+                &mut runtime,
+                &BackendWindowHandles::default(),
+                Instant::now(),
+            )
+            .unwrap_err();
+        assert!(error.to_string().contains(if gpu {
+            "GPU device recovery exhausted"
+        } else {
+            "primary window surface recovery exhausted"
+        }));
     }
 }

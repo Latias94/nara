@@ -7,21 +7,62 @@ use nara_input::{
     MouseWheelUnit, TouchPhase,
 };
 
-use super::faults::{LifecycleTestHost, generation};
+use super::faults::LifecycleTestHost;
 use input::{
     ImeEventKind as Ime, InputConsumptionOwner, InputCorrelationId, InputCorrelationLedger,
     InputDispositionReason, InputDispositionRecord, InputWindowEvent as Window,
 };
 use nara_dev_protocol::session_rpc::{SyntheticKeyboardMode as Mode, SyntheticViewportMetrics};
+use nara_ecs::{DetectChanges, Messages};
 use nara_window::{
     InteractionRegionPolicy, KeyboardOcclusionMode, LifecycleEvent, WindowId, WindowLogicalRect,
     WindowResolution, WindowSafeAreaInsets, WindowViewportMetrics, WindowViewportRegistry,
 };
+use nara_window::{LifecycleStateMachine, WindowGeneration, WindowImeClient};
 use std::collections::{BTreeMap, BTreeSet};
 
 const INVALID: &str = "invalid_synthetic_input";
 const ABSENT: &str = "synthetic_input_unavailable";
 type TouchKey = (u32, u64, u64, u64);
+#[derive(Clone, Copy, PartialEq, Eq)]
+struct Client {
+    entity: nara_ecs::Entity,
+    client: WindowImeClient,
+    generation: u32,
+}
+fn ime_client(w: &World, id: u64) -> Result<Option<Client>, &'static str> {
+    let Some(e) = w.iter_entities().find(|e| {
+        e.get::<nara_window::Window>()
+            .is_some_and(|window| window.id.get() == id)
+    }) else {
+        // Logical test windows have no native text client.
+        return Ok(None);
+    };
+    if !e
+        .get::<nara_window::WindowImeState>()
+        .is_some_and(|ime| ime.enabled)
+        || !e
+            .get::<nara_window::Window>()
+            .is_some_and(|window| window.focused)
+    {
+        return Err(INVALID);
+    }
+    let client = e.get_ref::<WindowImeClient>().ok_or(INVALID)?;
+    if *client == WindowImeClient::default() {
+        return Err(INVALID);
+    }
+    Ok(Some(Client {
+        entity: e.id(),
+        client: *client,
+        generation: client.last_changed().get(),
+    }))
+}
+fn generation(w: &World, id: u64) -> Option<WindowGeneration> {
+    w.get_resource::<LifecycleStateMachine>()?
+        .window(WindowId::new(id))
+        .filter(|win| !win.closing)
+        .map(|win| win.generation)
+}
 #[derive(Clone, Default)]
 pub(crate) struct State {
     touches: BTreeMap<TouchKey, (Option<u64>, Vec2, u64)>,
@@ -29,9 +70,11 @@ pub(crate) struct State {
     last_contact: Option<u64>,
     last_incarnation: Option<u64>,
     last_composition: Option<u64>,
-    next_touch: u64,
-    compositions: BTreeMap<u64, (u32, u64)>,
-    gamepads: BTreeMap<u64, u32>,
+    compositions: BTreeMap<u64, (u32, u64, Option<Client>)>,
+    geometry: BTreeMap<u64, WindowViewportMetrics>,
+    next_gamepad: u64,
+    gamepads: BTreeMap<u64, (u32, u64)>,
+    held: Vec<InputEdge>,
     blurred: BTreeSet<u64>,
 }
 fn fresh(high: &mut Option<u64>, id: u64) -> Result<(), &'static str> {
@@ -72,27 +115,168 @@ fn viewport(v: &SyntheticViewportMetrics) -> Result<WindowViewportMetrics, &'sta
     }
     Ok(metrics)
 }
+// The physical projector drains the whole queue. Keep the cancellations for the
+// last projected prefix until the first message in this suffix has disappeared.
+#[derive(nara_ecs::Resource)]
+struct PendingProjection {
+    first: usize,
+    owned: BTreeSet<InputCorrelationId>,
+    cancellations: Vec<InputEdge>,
+}
+
 pub(crate) enum Prepared {
     Edge(u64, Edge),
-    Metrics(u64, WindowViewportMetrics),
+    Metrics(u64, WindowGeneration, WindowViewportMetrics, bool),
     Semantic,
 }
 impl State {
+    fn track_held(&mut self, window: u64, seat: u32, kind: &Edge) {
+        let mut release = kind.clone();
+        let phase = match &mut release {
+            Edge::Key { phase, .. }
+            | Edge::Gamepad {
+                kind: GamepadInputKind::Button { phase, .. },
+                ..
+            } => phase,
+            Edge::PointerButton {
+                phase, position, ..
+            } => {
+                *position = None;
+                phase
+            }
+            Edge::Gamepad {
+                kind: GamepadInputKind::Axis { value, .. },
+                ..
+            } => {
+                let active = *value != AxisValue::ZERO;
+                *value = AxisValue::ZERO;
+                self.set_release(window, seat, release, active);
+                return;
+            }
+            _ => return,
+        };
+        let active = *phase == Phase::Pressed;
+        *phase = Phase::Released;
+        self.set_release(window, seat, release, active);
+    }
+    fn set_release(&mut self, window: u64, seat: u32, release: Edge, active: bool) {
+        let edge = InputEdge::new(InputWindowId::new(window), InputSeatId::new(seat), release);
+        self.held.retain(|e| *e != edge);
+        if active {
+            self.held.push(edge);
+        }
+    }
+    fn cancellations(&self) -> Vec<InputEdge> {
+        let mut edges = self.held.clone();
+        let mut emit = |window, seat, kind| {
+            edges.push(InputEdge::new(
+                InputWindowId::new(window),
+                InputSeatId::new(seat),
+                kind,
+            ))
+        };
+        for (&(seat, window, _, _), &(_, position, id)) in &self.touches {
+            emit(
+                window,
+                seat,
+                Edge::Touch {
+                    id,
+                    position,
+                    force: None,
+                    phase: TouchPhase::Cancelled,
+                },
+            );
+        }
+        for (&window, &(seat, _, _)) in &self.compositions {
+            emit(window, seat, Edge::Ime(Ime::Disabled));
+        }
+        for &(seat, gamepad) in self.gamepads.values() {
+            emit(
+                1,
+                seat,
+                Edge::Gamepad {
+                    gamepad,
+                    kind: GamepadInputKind::Disconnected,
+                },
+            );
+        }
+        for &window in &self.blurred {
+            emit(window, 0, Edge::Window(Window::Focused(true)));
+        }
+        edges
+    }
+    pub(crate) fn release(&mut self, w: &mut World) {
+        let pending = w.remove_resource::<PendingProjection>();
+        if let Some(mut messages) = w.get_resource_mut::<Messages<InputEdge>>() {
+            let cancellations = if let Some(pending) =
+                pending.filter(|p| messages.get_message(p.first).is_some())
+            {
+                let others: Vec<_> = messages
+                    .drain()
+                    .filter(|edge| {
+                        edge.correlation
+                            .is_none_or(|id| !pending.owned.contains(&id))
+                    })
+                    .collect();
+                messages.write_batch(others);
+                pending.cancellations
+            } else {
+                self.cancellations()
+            };
+            messages.write_batch(cancellations);
+        }
+        if let Some(mut host) = w.get_resource_mut::<LifecycleTestHost>() {
+            for &id in &self.blurred {
+                host.emit(LifecycleEvent::FocusChanged {
+                    window: WindowId::new(id),
+                    focused: true,
+                });
+            }
+        }
+        self.revoke();
+    }
+    pub(crate) fn stale_ime(&self, w: &World) -> bool {
+        self.compositions
+            .iter()
+            .any(|(&id, &(_, _, client))| ime_client(w, id) != Ok(client))
+    }
+    pub(crate) fn reconcile_ime(&mut self, w: &mut World) {
+        self.compositions.retain(|&window, &mut (seat, _, client)| {
+            if ime_client(w, window) == Ok(client) {
+                return true;
+            }
+            if w.contains_resource::<Messages<InputEdge>>() {
+                w.write_message(InputEdge::new(
+                    InputWindowId::new(window),
+                    InputSeatId::new(seat),
+                    Edge::Ime(Ime::Disabled),
+                ));
+            }
+            false
+        });
+    }
     pub(crate) fn revoke(&mut self) {
         self.touches.clear();
         self.compositions.clear();
         self.gamepads.clear();
+        self.held.clear();
+        self.geometry.clear();
         self.blurred.clear();
     }
     pub(crate) fn blur(&mut self, window: u64) {
         self.touches.retain(|k, _| k.1 != window);
         self.compositions.remove(&window);
+        self.held.retain(|e| e.window.get() != window);
+    }
+    pub(crate) fn refresh_geometry(&mut self) {
+        self.geometry.clear();
     }
     pub(crate) fn prepare(
         &mut self,
         w: &World,
         event: &TickInputEvent,
         custom: bool,
+        reserved: Option<&Prepared>,
     ) -> Result<Prepared, &'static str> {
         let seat = event.seat;
         let host = w.get_resource::<LifecycleTestHost>();
@@ -132,7 +316,7 @@ impl State {
             }
             | Kind::GamepadAxis {
                 gamepad: Some(id), ..
-            } if self.gamepads.get(id) != Some(&seat) => return Err(INVALID),
+            } if self.gamepads.get(id).is_none_or(|g| g.0 != seat) => return Err(INVALID),
             Kind::PointerMove { x, y }
             | Kind::PointerDown { x, y, .. }
             | Kind::PointerUp { x, y, .. }
@@ -195,7 +379,7 @@ impl State {
                 button,
                 pressed,
             } => Edge::Gamepad {
-                gamepad: gamepad.unwrap_or(u64::from(event.seat)),
+                gamepad: gamepad.map_or(u64::from(seat), |id| self.gamepads[&id].1),
                 kind: GamepadInputKind::Button {
                     button: (0..=18)
                         .filter_map(input::GamepadButton::from_code)
@@ -209,7 +393,7 @@ impl State {
                 axis,
                 value,
             } => Edge::Gamepad {
-                gamepad: gamepad.unwrap_or(u64::from(event.seat)),
+                gamepad: gamepad.map_or(u64::from(seat), |id| self.gamepads[&id].1),
                 kind: GamepadInputKind::Axis {
                     axis: (0..=15)
                         .filter_map(input::GamepadAxis::from_code)
@@ -258,10 +442,18 @@ impl State {
                     } else {
                         fresh(&mut self.last_contact, *contact)?
                     }
-                    self.next_touch = self.next_touch.checked_add(1).ok_or(INVALID)?;
-                    self.touches
-                        .insert(key, (*incarnation, position, self.next_touch));
-                    (TouchPhase::Started, self.next_touch)
+                    let token = match reserved {
+                        Some(Prepared::Edge(_, Edge::Touch { id, .. })) => *id,
+                        _ => nara_window::TouchCaptureToken::allocate(
+                            WindowId::new(window),
+                            *contact,
+                        )
+                        .ok_or(INVALID)?
+                        .generation
+                        .get(),
+                    };
+                    self.touches.insert(key, (*incarnation, position, token));
+                    (TouchPhase::Started, token)
                 } else {
                     let entry = self
                         .touches
@@ -319,21 +511,13 @@ impl State {
                 composition,
             } => {
                 window = live(*id)?;
-                let denied = w
-                    .iter_entities()
-                    .find(|e| {
-                        e.get::<nara_window::Window>()
-                            .is_some_and(|v| v.id == WindowId::new(*id))
-                    })
-                    .is_some_and(|e| {
-                        e.get::<nara_window::WindowImeState>()
-                            .is_none_or(|ime| !ime.enabled)
-                    });
-                if denied || self.blurred.contains(id) || self.compositions.contains_key(id) {
+                let client = ime_client(w, window)?;
+                if self.blurred.contains(id) || self.compositions.contains_key(id) {
                     return Err(INVALID);
                 }
                 fresh(&mut self.last_composition, *composition)?;
-                self.compositions.insert(window, (seat, *composition));
+                self.compositions
+                    .insert(window, (seat, *composition, client));
                 Edge::Ime(Ime::Enabled)
             }
             Kind::ImePreedit {
@@ -351,7 +535,8 @@ impl State {
                 composition,
             } => {
                 window = live(*id)?;
-                if self.compositions.get(id) != Some(&(seat, *composition)) {
+                if self.compositions.get(id) != Some(&(seat, *composition, ime_client(w, window)?))
+                {
                     return Err(INVALID);
                 }
                 let ime = match &event.kind {
@@ -387,19 +572,38 @@ impl State {
                 if self.gamepads.len() >= 16 || self.gamepads.contains_key(gamepad) {
                     return Err(INVALID);
                 }
-                self.gamepads.insert(*gamepad, seat);
+                // Reserve IDs in batch order. A rejected earlier connect can leave a
+                // gap, but must never redirect a later sample to another connection.
+                let physical = match reserved {
+                    Some(Prepared::Edge(_, Edge::Gamepad { gamepad, .. })) => *gamepad,
+                    _ => self
+                        .next_gamepad
+                        .max(1 << 63)
+                        .checked_add(1)
+                        .ok_or(INVALID)?,
+                };
+                if physical <= self.next_gamepad {
+                    return Err(INVALID);
+                }
+                self.next_gamepad = physical;
+                self.gamepads.insert(*gamepad, (seat, physical));
                 Edge::Gamepad {
-                    gamepad: *gamepad,
+                    gamepad: physical,
                     kind: GamepadInputKind::Connected,
                 }
             }
             Kind::GamepadDisconnect { gamepad } => {
-                if self.gamepads.get(gamepad) != Some(&seat) {
-                    return Err(INVALID);
-                }
+                let &(_, physical) = self
+                    .gamepads
+                    .get(gamepad)
+                    .filter(|g| g.0 == seat)
+                    .ok_or(INVALID)?;
                 self.gamepads.remove(gamepad);
+                self.held.retain(
+                    |e| !matches!(e.kind,Edge::Gamepad {gamepad,..} if gamepad == physical),
+                );
                 Edge::Gamepad {
-                    gamepad: *gamepad,
+                    gamepad: physical,
                     kind: GamepadInputKind::Disconnected,
                 }
             }
@@ -424,21 +628,66 @@ impl State {
                 {
                     return Err(ABSENT);
                 }
-                return Ok(Prepared::Metrics(live(*id)?, viewport(metrics)?));
+                let id = live(*id)?;
+                let generation = generation(w, id).ok_or(INVALID)?;
+                let metrics = viewport(metrics)?;
+                let old = self.geometry.get(&id).or_else(|| {
+                    w.get_resource::<WindowViewportRegistry>()?
+                        .get(WindowId::new(id))
+                });
+                let changed = old.is_none_or(|old| {
+                    WindowViewportMetrics {
+                        geometry_revision: 0,
+                        ..*old
+                    } != metrics
+                });
+                if changed {
+                    self.touches.retain(|key, _| key.1 != id);
+                    self.held.retain(|e| {
+                        e.window.get() != id || !matches!(e.kind, Edge::PointerButton { .. })
+                    });
+                }
+                self.geometry.insert(id, metrics);
+                return Ok(Prepared::Metrics(id, generation, metrics, changed));
             }
             Kind::SemanticUiClick { .. } | Kind::SemanticUiText { .. } => {
                 return Ok(Prepared::Semantic);
             }
         };
+        self.track_held(window, seat, &kind);
         Ok(Prepared::Edge(window, kind))
     }
 }
 impl Prepared {
+    pub(crate) fn matches_plan(&self, planned: &Self) -> bool {
+        match (self, planned) {
+            (
+                Self::Metrics(_, generation, _, changed),
+                Self::Metrics(_, expected, _, planned_change),
+            ) => generation == expected && changed == planned_change,
+            (
+                Self::Edge(_, Edge::Gamepad { gamepad, .. }),
+                Self::Edge(
+                    _,
+                    Edge::Gamepad {
+                        gamepad: expected, ..
+                    },
+                ),
+            ) => gamepad == expected,
+            (
+                Self::Edge(_, Edge::Touch { id, .. }),
+                Self::Edge(_, Edge::Touch { id: expected, .. }),
+            ) => id == expected,
+            (Self::Edge(..), Self::Edge(..)) | (Self::Semantic, Self::Semantic) => true,
+            _ => false,
+        }
+    }
     pub(crate) fn send(
         self,
         w: &mut World,
         event: &TickInputEvent,
         correlation: InputCorrelationId,
+        prior: &State,
     ) -> Result<bool, &'static str> {
         let (id, edge) = match self {
             Self::Edge(id, kind) => {
@@ -458,7 +707,10 @@ impl Prepared {
                 #[cfg(not(feature = "ui-inspect"))]
                 return Err(ABSENT);
             }
-            Self::Metrics(id, mut metrics) => {
+            Self::Metrics(id, captured, mut metrics, expected) => {
+                if generation(w, id) != Some(captured) {
+                    return Err(INVALID);
+                }
                 let window = WindowId::new(id);
                 if w.get_resource::<nara_window::backend::BackendWindowHandles>()
                     .is_some_and(|handles| handles.is_registered(window))
@@ -475,6 +727,9 @@ impl Prepared {
                     }
                     Err(_) => return Err(INVALID),
                 };
+                if changed != expected {
+                    return Err(INVALID);
+                }
                 if !changed {
                     return Ok(false);
                 }
@@ -491,13 +746,17 @@ impl Prepared {
                     },
                 );
                 metrics.geometry_revision = rev;
-                w.get_resource_mut::<LifecycleTestHost>()
+                let outcome = w
+                    .get_resource_mut::<LifecycleTestHost>()
                     .ok_or(ABSENT)?
                     .emit(LifecycleEvent::ViewportChanged {
                         window,
-                        generation: generation(),
+                        generation: captured,
                         metrics,
                     });
+                if outcome == nara_window::TransitionOutcome::Rejected {
+                    return Err(INVALID);
+                }
                 let usable = metrics
                     .usable_region(InteractionRegionPolicy {
                         apply_safe_area: true,
@@ -526,6 +785,20 @@ impl Prepared {
                         .with_correlation(correlation),
                 )
                 .ok_or(ABSENT)?;
+            if w.get_resource::<PendingProjection>().is_none_or(|p| {
+                w.resource::<Messages<InputEdge>>()
+                    .get_message(p.first)
+                    .is_none()
+            }) {
+                w.insert_resource(PendingProjection {
+                    first: msg.id,
+                    owned: Default::default(),
+                    cancellations: prior.cancellations(),
+                });
+            }
+            w.resource_mut::<PendingProjection>()
+                .owned
+                .insert(correlation);
             w.get_resource_or_init::<crate::providers::SyntheticInputCorrelations>()
                 .record_message(msg.id, correlation);
             w.resource_mut::<InputCorrelationLedger>()

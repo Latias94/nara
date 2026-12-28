@@ -193,7 +193,7 @@ impl DevRuntimeHost {
             )
         {
             self.channel = None;
-            self.synthetic.revoke();
+            let _ = rpc::scoped(runtime, |w| self.synthetic.release(w));
             self.lease = None;
             self.pending = None;
             self.replies.clear();
@@ -211,6 +211,10 @@ impl DevRuntimeHost {
         // Queue final outcomes even under backpressure. A stopped runner only flushes
         // after this poll, and a later release cannot invalidate an applied ticket.
         self.complete_control(runtime);
+        if self.synthetic.stale_ime(runtime.world()) {
+            rpc::scoped(runtime, |w| self.synthetic.reconcile_ime(w))
+                .map_err(|_| io::Error::other("could not revoke stale composition"))?;
+        }
         if !self.send_replies()? {
             return Ok(());
         }
@@ -272,7 +276,7 @@ impl DevRuntimeHost {
         match request.command {
             Command::QueryReadiness => return Some(DevControlEvent::Readiness(self.readiness)),
             Command::AcquireLease { client_id } => return Some(self.acquire(client_id)),
-            Command::ReleaseLease { lease_id } => return Some(self.release(lease_id)),
+            Command::ReleaseLease { lease_id } => return Some(self.release(runtime, lease_id)),
             _ if self.lease.as_ref().map(|lease| lease.id) != request.lease_id
                 || request.lease_id.is_none() =>
             {
@@ -350,14 +354,16 @@ impl DevRuntimeHost {
         DevControlEvent::LeaseGranted { lease_id }
     }
 
-    fn release(&mut self, lease_id: u64) -> DevControlEvent {
+    fn release(&mut self, runtime: &mut impl DevRuntimeDriver, lease_id: u64) -> DevControlEvent {
         if self.lease.as_ref().is_none_or(|lease| lease.id != lease_id) {
             return rejection("mutation lease has been revoked or does not belong to the caller");
         }
         if self.pending.is_some() || self.run.is_some() || self.sync.is_some() {
             return rejection("cannot release a mutation lease while a control is pending");
         }
-        self.synthetic.revoke();
+        if rpc::scoped(runtime, |w| self.synthetic.release(w)).is_err() {
+            return rejection("cannot release synthetic input");
+        }
         self.lease = None;
         DevControlEvent::LeaseRevoked {
             reason: "released by client".into(),
@@ -395,7 +401,7 @@ impl DevRuntimeHost {
                 }
                 RuntimeControl::Stop => {
                     if self.lease.take().is_some() {
-                        self.synthetic.revoke();
+                        let _ = rpc::scoped(runtime, |w| self.synthetic.release(w));
                         self.replies.push_back((
                             0,
                             DevControlEvent::LeaseRevoked {

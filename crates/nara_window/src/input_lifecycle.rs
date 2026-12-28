@@ -88,7 +88,8 @@ pub struct TouchCaptureToken {
 }
 
 impl TouchCaptureToken {
-    pub(crate) fn allocate(window: WindowId, touch_id: u64) -> Option<Self> {
+    /// Native and injected contacts share one non-reusing physical ID allocator.
+    pub fn allocate(window: WindowId, touch_id: u64) -> Option<Self> {
         Some(Self {
             window,
             touch_id,

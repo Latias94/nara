@@ -637,3 +637,339 @@ fn plugin_inputs_faults_and_observations_use_one_sequence() {
     );
     assert_private(&result);
 }
+
+fn viewport_event() -> Value {
+    json!({"kind":"viewport_metrics_changed","window":1,"metrics":{"physical_width":800,"physical_height":600,"scale_factor":2.0,"safe_area_px":[1,2,3,4],"visible_rect":[0,0,400,300],"keyboard_mode":"hidden"}})
+}
+fn queued(s: &Session) -> Vec<nara_input::InputEdgeKind> {
+    let m = s.rt.world().resource::<Messages<InputEdge>>();
+    m.get_cursor().read(m).map(|e| e.kind.clone()).collect()
+}
+#[test]
+fn changed_viewport_revokes_contacts_in_preflight_but_duplicates_do_not() {
+    let mut s = host();
+    let inputs = [
+        touch("touch_start", 1),
+        viewport_event(),
+        touch("touch_move", 1),
+    ]
+    .map(input)
+    .to_vec();
+    assert_eq!(
+        rejected(&mut s, RunOp::Input { inputs }),
+        "invalid_synthetic_input"
+    );
+    assert!(queued(&s).is_empty());
+    immediate(
+        &mut s,
+        vec![
+            viewport_event(),
+            touch("touch_start", 1),
+            viewport_event(),
+            touch("touch_move", 1),
+        ],
+    );
+}
+#[test]
+fn native_contacts_and_reconnected_controllers_have_distinct_physical_ids() {
+    use nara_input::{GamepadInputKind as Pad, InputEdgeKind as Edge};
+    let mut s = host();
+    let mut native = nara_window::WindowInputLifecycle::new(nara_window::WindowId::PRIMARY);
+    native.set_focused(true);
+    let token = native.begin_touch(0).unwrap();
+    let connect = json!({"kind":"gamepad_connect","gamepad":42});
+    let button = json!({"kind":"gamepad_button","gamepad":42,"button":"South","pressed":true});
+    immediate(
+        &mut s,
+        vec![
+            touch("touch_start", 1),
+            touch("touch_move", 1),
+            touch("touch_end", 1),
+            connect.clone(),
+            button.clone(),
+            json!({"kind":"gamepad_disconnect","gamepad":42}),
+            connect,
+            button,
+        ],
+    );
+    let edges = queued(&s);
+    let Edge::Touch { id, .. } = edges[0] else {
+        panic!()
+    };
+    assert_ne!(token.generation.get(), id);
+    assert!(
+        edges[..3]
+            .iter()
+            .all(|e| matches!(e,Edge::Touch{id:other,..} if *other==id))
+    );
+    let Edge::Gamepad {
+        gamepad: first,
+        kind: Pad::Connected,
+    } = edges[3]
+    else {
+        panic!()
+    };
+    let Edge::Gamepad {
+        gamepad: second,
+        kind: Pad::Connected,
+    } = edges[6]
+    else {
+        panic!()
+    };
+    assert!(second > first);
+    for (edge, expected) in edges[3..].iter().zip([first, first, first, second, second]) {
+        assert!(matches!(edge,Edge::Gamepad{gamepad,..} if *gamepad==expected));
+    }
+}
+#[test]
+fn release_cancels_projected_inputs_and_discards_only_lease_owned_pending_edges() {
+    use nara_input::{
+        ButtonTransitionPhase as Phase, GamepadInputKind as Pad, ImeEventKind,
+        InputEdgeKind as Edge, TouchPhase,
+    };
+    let mut app = App::new();
+    app.add_plugin(nara_input::InputPlugin).unwrap();
+    app.insert_resource(LifecycleTestHost::default()).unwrap();
+    let mut s = Session::start(app);
+    let connect = json!({"kind":"gamepad_connect","gamepad":3});
+    let inputs = [
+        touch("touch_start", 1),
+        json!({"kind":"ime_begin","composition":1,"window":1}),
+        connect.clone(),
+        json!({"kind":"gamepad_button","gamepad":3,"button":"South","pressed":true}),
+        json!({"kind":"key_down","code":"KeyW"}),
+    ]
+    .map(input)
+    .to_vec();
+    let r = s.run(RunOp::StepFixed {
+        ticks: 1,
+        inputs,
+        actions: vec![],
+    });
+    assert!(r.input_receipts.iter().all(|r| r.accepted));
+    s.mutate(|w| {
+        w.write_message(InputEdge::primary(Edge::Text("native".into())));
+    });
+    immediate(
+        &mut s,
+        vec![
+            touch("touch_end", 1),
+            json!({"kind":"text","text":"discard"}),
+        ],
+    );
+    assert!(matches!(
+        s.control(Command::ReleaseLease { lease_id: s.lease }),
+        Event::LeaseRevoked { .. }
+    ));
+    let edges = queued(&s);
+    assert!(edges.contains(&Edge::Text("native".into())));
+    assert!(!edges.contains(&Edge::Text("discard".into())));
+    assert!(edges.iter().any(|e| matches!(
+        e,
+        Edge::Touch {
+            phase: TouchPhase::Cancelled,
+            ..
+        }
+    )));
+    assert!(edges.contains(&Edge::Ime(ImeEventKind::Disabled)));
+    assert!(edges.iter().any(|e| matches!(
+        e,
+        Edge::Gamepad {
+            kind: Pad::Button {
+                phase: Phase::Released,
+                ..
+            },
+            ..
+        }
+    )));
+    assert!(edges.iter().any(|e| matches!(
+        e,
+        Edge::Gamepad {
+            kind: Pad::Disconnected,
+            ..
+        }
+    )));
+    let Event::LeaseGranted { lease_id } = s.control(Command::AcquireLease {
+        client_id: "second".into(),
+    }) else {
+        panic!()
+    };
+    s.lease = lease_id;
+    for stale in [
+        touch("touch_start", 1),
+        touch("touch_move", 1),
+        json!({"kind":"ime_begin","composition":1,"window":1}),
+    ] {
+        rejected(
+            &mut s,
+            RunOp::Input {
+                inputs: vec![input(stale)],
+            },
+        );
+    }
+    immediate(
+        &mut s,
+        vec![
+            touch("touch_start", 2),
+            json!({"kind":"ime_begin","composition":2,"window":1}),
+            connect,
+        ],
+    );
+    s.run(step(1));
+    assert!(
+        !s.rt
+            .world()
+            .resource::<nara_input::ButtonInput<nara_input::KeyCode>>()
+            .pressed(nara_input::KeyCode::KeyW)
+    );
+}
+#[test]
+fn rejected_handler_does_not_commit_or_dispatch_dependent_samples() {
+    use std::sync::atomic::{AtomicUsize, Ordering};
+    for (start, dependent) in [
+        (
+            json!({"kind":"gamepad_connect","gamepad":1}),
+            json!({"kind":"gamepad_disconnect","gamepad":1}),
+        ),
+        (touch("touch_start", 1), touch("touch_move", 1)),
+    ] {
+        let mut s = host();
+        let count = Arc::new(AtomicUsize::default());
+        let calls = count.clone();
+        s.mutate(|w| {
+            w.resource_mut::<DevRuntimeProviders>()
+                .set_input_handler(Arc::new(move |_, index, tick, _| InputReceipt {
+                    index,
+                    tick,
+                    accepted: calls.fetch_add(1, Ordering::Relaxed) > 0,
+                    consumed_by_ui: false,
+                    detail: None,
+                }))
+        });
+        let r = s.run(RunOp::Input {
+            inputs: vec![input(start.clone()), input(dependent.clone())],
+        });
+        assert!(r.input_receipts.iter().all(|r| !r.accepted));
+        assert_eq!(count.load(Ordering::Relaxed), 1);
+        immediate(&mut s, vec![start, dependent]);
+    }
+}
+#[test]
+fn projected_rejections_are_visible_on_the_final_receipt() {
+    let mut app = App::new();
+    app.add_plugin(nara_input::InputPlugin).unwrap();
+    let mut s = Session::start(app);
+    let inputs = [
+        json!({"kind":"key_up","code":"KeyW"}),
+        json!({"kind":"window_blur","window":1}),
+        json!({"kind":"key_down","code":"KeyA","text":"a"}),
+    ]
+    .map(input)
+    .to_vec();
+    let r = s.run(RunOp::StepFixed {
+        ticks: 1,
+        inputs,
+        actions: vec![],
+    });
+    assert!(r.input_receipts[1].accepted);
+    for i in [0, 2] {
+        assert!(!r.input_receipts[i].accepted, "{r:?}");
+        assert_eq!(
+            r.input_receipts[i].detail.as_deref(),
+            Some("physical_input_rejected")
+        );
+    }
+}
+#[test]
+fn ime_revalidates_the_client_between_ticks_and_between_requests() {
+    use nara_window::{Window, WindowImeClient, WindowImeState};
+    for same_batch in [false, true] {
+        let mut s = host();
+        s.mutate(|w| {
+            w.spawn((
+                Window::default(),
+                WindowImeClient::allocate(),
+                WindowImeState {
+                    enabled: true,
+                    ..Default::default()
+                },
+            ));
+            w.resource_mut::<DevRuntimeProviders>()
+                .set_action_handler(Arc::new(|w, index, tick, id, _| {
+                    *w.query::<&mut WindowImeClient>().single_mut(w).unwrap() =
+                        WindowImeClient::allocate();
+                    ActionReceipt {
+                        index,
+                        tick,
+                        action_id: id.into(),
+                        ok: true,
+                        value: None,
+                        error: None,
+                    }
+                }));
+        });
+        let begin = input(json!({"kind":"ime_begin","composition":1,"window":1}));
+        let mut commit =
+            input(json!({"kind":"ime_commit","composition":1,"window":1,"text":"old"}));
+        let mut inputs = vec![begin];
+        if same_batch {
+            commit.tick_offset = 1;
+            inputs.push(commit.clone());
+        }
+        let r = s.run(RunOp::StepFixed {
+            ticks: 2,
+            inputs,
+            actions: vec![TickActionCall {
+                tick_offset: 0,
+                action_id: "switch_client".into(),
+                args: Default::default(),
+            }],
+        });
+        assert!(r.input_receipts[0].accepted);
+        if same_batch {
+            assert!(!r.input_receipts[1].accepted);
+        } else {
+            rejected(
+                &mut s,
+                RunOp::Input {
+                    inputs: vec![commit],
+                },
+            );
+        }
+        immediate(
+            &mut s,
+            vec![json!({"kind":"ime_begin","composition":2,"window":1})],
+        );
+    }
+}
+#[test]
+fn replay_rejects_a_bad_second_delta_before_advancing() {
+    let mut app = App::new();
+    app.add_plugin(nara_input::InputPlugin).unwrap();
+    let mut s = Session::start(app);
+    s.mutate(|w| {
+        w.resource_mut::<DevRuntimeProviders>()
+            .set_replay_observer(|_| Ok(([0; 32], vec![])))
+    });
+    let timestep = s.rt.world().resource::<FixedTime>().timestep();
+    let actions=[timestep,timestep+Duration::from_nanos(1)].into_iter().enumerate().map(|(i,delta)|TickActionCall{
+        tick_offset:i as u32,action_id:"nara.replay.fixed.v1".into(),args:from_value(json!({"tick":i+1,"delta":delta,"held":[],"continuous":[],"host_frame":false,"clear_buffer":false,"edges":[],"progress":[],"discard":[],"continuation":false,"strict":false})).unwrap()
+    }).collect();
+    assert_eq!(
+        rejected(
+            &mut s,
+            RunOp::StepFixed {
+                ticks: 2,
+                inputs: vec![],
+                actions
+            }
+        ),
+        "replay_failed"
+    );
+    assert_eq!(s.rt.world().resource::<FixedTime>().tick(), 0);
+    assert!(
+        !s.rt
+            .world()
+            .contains_resource::<nara_input::FixedInputOverride>()
+    );
+}

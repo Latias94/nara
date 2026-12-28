@@ -1019,3 +1019,62 @@ fn viewport_edge_preserves_composition_until_blur() {
     app.apply_focus_driver_event(id, false).unwrap();
     assert!(!app.window_input_state(id).lifecycle.accepts_preedit(token));
 }
+
+#[test]
+fn held_movement_survives_resize_but_not_zero_extent_or_rebinding() {
+    for zero in [true, false] {
+        let mut config = App::new();
+        config
+            .add_plugins((WindowPlugin::default(), InputPlugin))
+            .unwrap();
+        let mut app = WinitApp::new(
+            RuntimeInstance::start(config).unwrap(),
+            Box::new(NoPresentationDriver),
+            WinitControlFlow::Wait,
+            DEFAULT_NATIVE_RETIREMENT_BUDGET,
+        );
+        app.set_native_resumed(true);
+        let id = WindowId::PRIMARY;
+        app.backend_windows
+            .insert(id, crate::runtime::tests::provider())
+            .unwrap();
+        let binding = app.backend_windows.acquire_surface(id).unwrap();
+        app.apply_keyboard_event_with_origin(
+            id,
+            RawKeyEvent {
+                physical_key: PhysicalKey::Code(WinitKeyCode::KeyW),
+                state: ElementState::Pressed,
+            },
+            false,
+            false,
+            false,
+        )
+        .unwrap();
+        let held = |app: &WinitApp| {
+            app.runtime
+                .world()
+                .resource::<ButtonInput<KeyCode>>()
+                .pressed(KeyCode::KeyW)
+        };
+        app.run_frame_transition(Duration::ZERO);
+        assert!(held(&app));
+        app.backend_windows
+            .update_geometry(id, crate::WindowResolution::new(640, 480))
+            .unwrap();
+        app.sync_surface_input().unwrap();
+        app.run_frame_transition(Duration::ZERO);
+        assert!(held(&app));
+        let _replacement = if zero {
+            app.backend_windows
+                .update_geometry(id, crate::WindowResolution::new(0, 0))
+                .unwrap();
+            None
+        } else {
+            drop(binding);
+            Some(app.backend_windows.acquire_surface(id).unwrap())
+        };
+        app.sync_surface_input().unwrap();
+        app.run_frame_transition(Duration::ZERO);
+        assert!(!held(&app));
+    }
+}

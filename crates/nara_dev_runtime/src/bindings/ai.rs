@@ -111,6 +111,7 @@ impl PageWriter {
                 "total_agents": s.total_agents,
                 "total_crowd_units": s.total_crowd_units,
                 "matched_agents": s.matched_agents,
+                "ledger_pressure_events": s.ledger_pressure_events,
                 "truncated": false, "items": []
             }),
         };
@@ -217,6 +218,7 @@ mod tests {
             assert_eq!(r.data["total_agents"], 20);
             assert_eq!(r.data["total_crowd_units"], 20);
             assert_eq!(r.data["matched_agents"], 1);
+            assert_eq!(r.data["ledger_pressure_events"], 0);
             assert!(!r.truncated);
             let r = sample(&w, mode, None, Some(2), None);
             assert_eq!(r.data["items"].as_array().unwrap().len(), 2);

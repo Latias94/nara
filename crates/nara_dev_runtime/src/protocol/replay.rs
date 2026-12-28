@@ -162,10 +162,11 @@ impl StepInput {
             expected: step.expected,
         })
     }
-    pub(super) fn install(&self, w: &mut World) -> Result<(), String> {
-        if self
-            .delta
-            .is_some_and(|d| d != w.resource::<FixedTime>().timestep())
+    pub(super) fn validate(&self, w: &World) -> Result<FixedInputOverride, String> {
+        if self.host_frame && self.delta.is_none()
+            || self
+                .delta
+                .is_some_and(|d| d != w.resource::<FixedTime>().timestep())
         {
             return Err(format!("fixed delta mismatch at tick {}", self.tick));
         }
@@ -179,8 +180,10 @@ impl StepInput {
         {
             return Err("register a gameplay replay observer".into());
         }
-        let input =
-            FixedInputOverride::new(self.tick, self.input.clone()).map_err(|e| e.to_string())?;
+        FixedInputOverride::new(self.tick, self.input.clone()).map_err(|e| e.to_string())
+    }
+    pub(super) fn install(&self, w: &mut World) -> Result<(), String> {
+        let input = self.validate(w)?;
         if self.clear_buffer
             && let Some(mut buffer) = w.get_resource_mut::<ActionBuffer>()
         {

@@ -581,6 +581,8 @@ impl WinitApp {
         let Some(key) = convert_physical_key(event.physical_key) else {
             return Ok(None);
         };
+        // Keyboard-only windows also need a baseline for loss and resize detection.
+        self.window_input_state(window_id);
         let mut edge = window_input(
             window_id,
             InputEdgeKind::Key {

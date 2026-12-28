@@ -110,26 +110,28 @@ impl WinitApp {
     pub(super) fn sync_surface_input(&mut self) -> Result<(), AppRunError> {
         let mut invalidated = Vec::new();
         for (&id, input) in &mut self.input_windows {
-            let current = self
-                .backend_windows
-                .surface_lifecycle(id)
-                .map(|state| (state.stamp, state.state));
+            let surface = self.backend_windows.surface_lifecycle(id);
+            let current = surface.map(|state| (state.stamp, state.state));
             let viewport = self.backend_windows.viewport_metrics(id);
             if current != input.surface || viewport != input.viewport {
                 let binding = |surface: Option<(WindowSurfaceStamp, WindowSurfaceState)>| {
                     surface.map(|(stamp, _)| stamp.binding)
                 };
-                let detached = binding(current) != binding(input.surface)
-                    && current.is_none_or(|(_, state)| {
-                        matches!(
-                            state,
-                            WindowSurfaceState::SurfaceDetached | WindowSurfaceState::Closing
-                        )
-                    });
+                // A release and rebind can both happen between two input polls.
+                let detached = input.surface.is_some_and(|(old, state)| {
+                    old.binding.get() != 0
+                        && state != WindowSurfaceState::SurfaceDetached
+                        && (binding(current) != binding(input.surface)
+                            || current.is_some_and(|(_, state)| {
+                                state == WindowSurfaceState::SurfaceDetached
+                            }))
+                });
                 let reason = match current {
                     Some((_, WindowSurfaceState::Closing)) => Reason::WindowClosing,
                     _ if detached => Reason::SurfaceDetached,
-                    Some((_, WindowSurfaceState::ZeroExtent)) => Reason::ZeroExtent,
+                    _ if surface.is_some_and(|s| s.resolution.is_zero_sized()) => {
+                        Reason::ZeroExtent
+                    }
                     _ => Reason::GeometryChanged,
                 };
                 let changed = viewport.filter(|m| {
@@ -332,6 +334,14 @@ impl WinitApp {
         }
         if ime {
             self.submit_input(id, InputEdgeKind::Ime(ImeEventKind::Disabled))?;
+        }
+        if plan.clear_held_controls
+            && matches!(plan.reason, Reason::ZeroExtent | Reason::SurfaceDetached)
+        {
+            self.submit_input(
+                id,
+                InputEdgeKind::Window(nara_input::InputWindowEvent::SurfaceRetired),
+            )?;
         }
         self.window_input_state(id)
             .lifecycle
