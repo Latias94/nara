@@ -9,15 +9,10 @@ use std::{
     time::Duration,
 };
 
-use kira::{
-    Decibels,
-    effect::Effect,
-    track::{SendTrackBuilder, SendTrackHandle},
-};
+use kira::{Frame, effect::Effect, info::Info};
 
 use crate::{
     AudioError, AudioMixer, BusEffectConfig, FilterMode,
-    backend::OutputBackend,
     dsp::{
         ChainKind, DspBudget, DspFormat, DspParameterError, EffectChainControl, chain_memory_bytes,
         finite_range, validate_frequency, validate_reverb,
@@ -130,7 +125,8 @@ pub(super) struct SendPool {
 }
 
 struct SendSlot {
-    track: SendTrackHandle,
+    config: ReverbSendConfig,
+    gain: Arc<std::sync::atomic::AtomicU32>,
     effects: EffectChainControl,
     revision: Arc<AtomicU64>,
 }
@@ -165,24 +161,23 @@ impl SendPool {
     }
 
     pub(super) fn new(
-        backend: &mut OutputBackend,
+        returns: &mut Vec<Box<dyn Effect>>,
         config: SendPoolConfig,
         budget: &DspBudget,
-    ) -> Result<Self, AudioError> {
+    ) -> Self {
         let mut slots = Vec::with_capacity(config.capacity);
         for _ in 0..config.capacity {
             let revision = Arc::new(AtomicU64::new(0));
             let (effect, effects) =
                 EffectChainControl::new(ChainKind::Send(revision.clone()), budget);
-            let track = backend
-                .add_send_track(
-                    SendTrackBuilder::new()
-                        .volume(Decibels::SILENCE)
-                        .with_built_effect(effect),
-                )
-                .map_err(|_| AudioError::SendTrackCapacity)?;
+            let gain = Arc::new(std::sync::atomic::AtomicU32::new(0));
+            returns.push(Box::new(SendReturn {
+                effect,
+                gain: gain.clone(),
+            }));
             slots.push(SendSlot {
-                track,
+                config: ReverbSendConfig::default(),
+                gain,
                 effects,
                 revision,
             });
@@ -192,11 +187,11 @@ impl SendPool {
                 slots.iter().map(|slot| slot.revision.clone()).collect(),
             ))
         });
-        Ok(Self {
+        Self {
             slots,
             names: BTreeMap::new(),
             routing,
-        })
+        }
     }
 
     pub(super) fn bus_routes(
@@ -211,9 +206,14 @@ impl SendPool {
         )
     }
 
-    pub(super) fn publish_bus(&self, index: usize) {
+    pub(super) fn set_active_buses(&self, count: usize, used: &[bool]) {
         if let Some(routing) = &self.routing {
-            routing.publish_bus(index);
+            routing.set_active_buses(count, used);
+        }
+    }
+    pub(super) fn publish_bus(&self, index: usize, parent: Option<usize>) {
+        if let Some(routing) = &self.routing {
+            routing.publish_bus(index, parent);
         }
     }
 
@@ -223,6 +223,16 @@ impl SendPool {
 
     pub(super) fn contains(&self, id: &AudioSendId) -> bool {
         self.names.contains_key(id)
+    }
+
+    pub(super) fn definitions(&self) -> Vec<crate::ReverbSendDef> {
+        self.names
+            .iter()
+            .map(|(name, &i)| crate::ReverbSendDef {
+                name: name.to_string(),
+                config: self.slots[i].config,
+            })
+            .collect()
     }
 
     pub(super) fn names(&self) -> impl Iterator<Item = &AudioSendId> {
@@ -265,8 +275,8 @@ impl SendPool {
         slot.effects.configure(&configs[start..], format, || {
             send_input(routing, index, revision)
         });
-        slot.track
-            .set_volume(decibels(config.gain), tween(Duration::ZERO));
+        slot.config = config;
+        slot.gain.store(config.gain.to_bits(), Ordering::Release);
         self.names.insert(id, index);
         Ok(())
     }
@@ -285,8 +295,7 @@ impl SendPool {
         // and prevents the old return from running before the renderer adopts its replacement.
         let revision = slot.revision.fetch_add(1, Ordering::AcqRel).wrapping_add(1);
         slot.effects.configure(&[], format, || None);
-        slot.track
-            .set_volume(Decibels::SILENCE, tween(Duration::ZERO));
+        slot.gain.store(0, Ordering::Release);
         Ok((index, revision))
     }
 
@@ -295,7 +304,7 @@ impl SendPool {
             .ok_or_else(|| AudioError::UnknownSend(id.clone()))
     }
 
-    fn route_named(&self, name: &str) -> Option<(usize, u64)> {
+    pub(super) fn route_named(&self, name: &str) -> Option<(usize, u64)> {
         let &index = self.names.get(name)?;
         Some((index, self.slots[index].revision.load(Ordering::Relaxed)))
     }
@@ -379,7 +388,7 @@ impl AudioMixer {
             .remove(id, self.master.effects.budget().format())?;
         for bus in self.buses.values_mut() {
             if let Some(routes) = &mut bus.send_routes {
-                routes.set(slot, revision, Decibels::SILENCE, tween(Duration::ZERO));
+                routes.set(slot, revision, 0., tween(Duration::ZERO));
             }
         }
         Ok(())
@@ -400,10 +409,33 @@ impl AudioMixer {
         self.sound_bus(bus)?
             .send_routes
             .as_mut()
-            .and_then(|routes| routes.set(slot, revision, decibels(level), tween(fade)))
+            .and_then(|routes| routes.set(slot, revision, level, tween(fade)))
             .ok_or_else(|| AudioError::MissingSendRoute {
                 bus: bus.clone(),
                 send: send.clone(),
             })
+    }
+}
+
+struct SendReturn {
+    effect: Box<dyn Effect>,
+    gain: Arc<std::sync::atomic::AtomicU32>,
+}
+impl Effect for SendReturn {
+    fn init(&mut self, rate: u32, block: usize) {
+        self.effect.init(rate, block);
+    }
+    fn on_change_sample_rate(&mut self, rate: u32) {
+        self.effect.on_change_sample_rate(rate);
+    }
+    fn on_start_processing(&mut self) {
+        self.effect.on_start_processing();
+    }
+    fn process(&mut self, frames: &mut [Frame], dt: f64, info: &Info) {
+        self.effect.process(frames, dt, info);
+        let gain = f32::from_bits(self.gain.load(Ordering::Acquire));
+        for frame in frames {
+            *frame *= gain;
+        }
     }
 }

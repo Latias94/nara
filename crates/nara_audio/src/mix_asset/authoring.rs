@@ -17,7 +17,7 @@ impl AudioMixAsset {
     /// Parses a v1 source document and validates all mixer references and limits.
     pub fn from_ron(source: &str) -> Result<Self, AudioMixError> {
         check_bytes(source.len(), MAX_AUDIO_MIX_SOURCE_BYTES)?;
-        ron::from_str::<AudioMixSource>(source)?.try_into()
+        Self::from_document(ron::from_str::<AudioMixSource>(source)?)
     }
 }
 
@@ -30,18 +30,17 @@ pub(super) fn from_source_bytes(bytes: &[u8]) -> Result<AudioMixAsset, AudioMixE
 pub fn register_audio_mix_importer(importers: &mut ImporterRegistry) -> Result<(), ImportError> {
     importers.register_limited_path_independent_adapter_with_extensions(
         AUDIO_MIX_IMPORTER,
-        "nara.audio-mix.namx.v1",
+        "nara.audio-mix.graph.namx.v1",
         MAX_AUDIO_MIX_SOURCE_BYTES,
         AUDIO_MIX_EXTENSIONS,
         |bytes, context| {
-            let cooked = from_source_bytes(bytes)
-                .and_then(|mix| mix.encode_cooked())
-                .map_err(ImportError::adapter)?;
+            let mix = from_source_bytes(bytes).map_err(ImportError::adapter)?;
+            let cooked = mix.encode_cooked().map_err(ImportError::adapter)?;
             Ok(ImportedBundle::primary_only(
                 context.source_id(),
                 NpakEntryKind::AudioMix,
                 cooked,
-                Vec::new(),
+                mix.audio_dependencies(),
             ))
         },
     )

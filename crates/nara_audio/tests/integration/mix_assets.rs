@@ -17,53 +17,57 @@ const MIX_ID: &str = "0193a100-1111-7000-8000-000000000002";
 
 fn source() -> AudioMixSource {
     AudioMixSource {
-        master_volume: 0.8,
-        master_limiter: Some(LookaheadLimiterSettings::default()),
-        master_effects: vec![
-            BusEffectConfig::Filter {
-                mode: FilterMode::HighPass,
-                cutoff_hz: 80.0,
-                resonance: 0.1,
-                mix: 0.7,
-            },
-            BusEffectConfig::EqBand {
-                kind: EqBandKind::HighShelf,
-                frequency_hz: 8000.0,
-                gain_db: -4.0,
-                q: 1.0,
-            },
-            BusEffectConfig::Compressor {
-                threshold_db: -10.0,
-                ratio: 3.0,
-                attack_ms: 2.0,
-                release_ms: 125.0,
-                makeup_gain_db: -1.5,
-                mix: 0.8,
-            },
-            BusEffectConfig::Delay {
-                delay_seconds: 0.02,
-                feedback: 0.25,
-                damping_hz: Some(2000.0),
-                mix: 0.3,
-            },
-            BusEffectConfig::Distortion {
-                kind: DistortionKind::SoftClip,
-                drive_db: 2.0,
-                mix: 0.5,
-            },
-            BusEffectConfig::Reverb {
-                feedback: 0.3,
-                damping: 0.5,
-                stereo_width: 0.8,
-                mix: 0.2,
-            },
-            BusEffectConfig::LookaheadLimiter(LookaheadLimiterSettings {
-                release_ms: 150.0,
-                enabled: false,
-                ..Default::default()
-            }),
-        ],
-        sends: vec![
+        master: nara_audio::MasterDef {
+            volume: 0.8,
+            profile: Some(nara_audio::MasteringProfile::Custom(
+                LookaheadLimiterSettings::default(),
+            )),
+            effects: vec![
+                BusEffectConfig::Filter {
+                    mode: FilterMode::HighPass,
+                    cutoff_hz: 80.0,
+                    resonance: 0.1,
+                    mix: 0.7,
+                },
+                BusEffectConfig::EqBand {
+                    kind: EqBandKind::HighShelf,
+                    frequency_hz: 8000.0,
+                    gain_db: -4.0,
+                    q: 1.0,
+                },
+                BusEffectConfig::Compressor {
+                    threshold_db: -10.0,
+                    ratio: 3.0,
+                    attack_ms: 2.0,
+                    release_ms: 125.0,
+                    makeup_gain_db: -1.5,
+                    mix: 0.8,
+                },
+                BusEffectConfig::Delay {
+                    delay_seconds: 0.02,
+                    feedback: 0.25,
+                    damping_hz: Some(2000.0),
+                    mix: 0.3,
+                },
+                BusEffectConfig::Distortion {
+                    kind: DistortionKind::SoftClip,
+                    drive_db: 2.0,
+                    mix: 0.5,
+                },
+                BusEffectConfig::Reverb {
+                    feedback: 0.3,
+                    damping: 0.5,
+                    stereo_width: 0.8,
+                    mix: 0.2,
+                },
+                BusEffectConfig::LookaheadLimiter(LookaheadLimiterSettings {
+                    release_ms: 150.0,
+                    enabled: false,
+                    ..Default::default()
+                }),
+            ],
+        },
+        reverb_sends: vec![
             ReverbSendDef {
                 name: "tunnel".into(),
                 config: ReverbSendConfig::default(),
@@ -79,6 +83,8 @@ fn source() -> AudioMixSource {
         ],
         buses: vec![
             AudioBusDef {
+                parent: "master".into(),
+                voice_limit: None,
                 name: "voice".into(),
                 volume: 0.7,
                 effects: Vec::new(),
@@ -86,6 +92,8 @@ fn source() -> AudioMixSource {
                 ducking: None,
             },
             AudioBusDef {
+                parent: "master".into(),
+                voice_limit: None,
                 name: "sfx".into(),
                 volume: 0.9,
                 effects: Vec::new(),
@@ -111,6 +119,7 @@ fn source() -> AudioMixSource {
                         effects: BTreeMap::from([(
                             3,
                             BusEffectSnapshot {
+                                cutoff_hz: None,
                                 mix: Some(0.1),
                                 bypassed: Some(false),
                             },
@@ -127,7 +136,7 @@ fn source() -> AudioMixSource {
 #[test]
 fn namx_round_trips_every_descriptor_and_sorts_named_records() {
     let mut reordered = source();
-    reordered.sends.reverse();
+    reordered.reverb_sends.reverse();
     reordered.buses.reverse();
     let mix = AudioMixAsset::try_from(source()).unwrap();
     let encoded = mix.encode_cooked().unwrap();
@@ -141,7 +150,7 @@ fn namx_round_trips_every_descriptor_and_sorts_named_records() {
     );
     let decoded = AudioMixAsset::from_cooked(&encoded).unwrap();
     assert_eq!(mix, decoded);
-    assert_eq!(decoded.source().sends[0].name, "room");
+    assert_eq!(decoded.source().reverb_sends[0].name, "room");
     assert_eq!(decoded.source().buses[0].name, "sfx");
     assert_eq!(
         decoded.snapshot("interior").unwrap().master_limiter_enabled,
@@ -268,8 +277,8 @@ mod authoring {
 
     const RON: &str = r#"AudioMixSource(
         version: 1,
-        master_limiter: Some((ceiling_db: -1.0)),
-        sends: [(name: "cave", config: (pre_filter_hz: Some(5000.0)))],
+        master: (profile: Some(Custom((ceiling_db: -1.0)))),
+        reverb_sends: [(name: "cave", config: (pre_filter_hz: Some(5000.0)))],
         buses: [(
             name: "sfx",
             effects: [Filter(mode: LowPass, cutoff_hz: 1500.0, resonance: 0.0, mix: 0.8)],
@@ -287,7 +296,7 @@ mod authoring {
     #[test]
     fn authored_mix_cooks_to_canonical_namx_and_emits_a_bundle() {
         let mix = AudioMixAsset::from_ron(RON).unwrap();
-        assert_eq!(mix.source().master_volume, 1.0);
+        assert_eq!(mix.source().master.volume, 1.0);
         assert_eq!(mix.source().buses[0].volume, 1.0);
         let bytes = mix.encode_cooked().unwrap();
         let decoded = AudioMixAsset::from_cooked(&bytes).unwrap();
@@ -307,7 +316,7 @@ mod authoring {
         .unwrap();
         assert_eq!(
             registry.resolve(&meta).unwrap().version(),
-            "nara.audio-mix.namx.v1"
+            "nara.audio-mix.graph.namx.v1"
         );
         let bundle = registry
             .import(RON.as_bytes(), &ImportContext::new(&meta, "test"))
@@ -340,7 +349,7 @@ mod authoring {
             Err(AudioMixError::UnsupportedVersion(2))
         ));
         assert!(matches!(
-            AudioMixAsset::from_ron("(version: 1, master_volume: NaN)"),
+            AudioMixAsset::from_ron("(version: 1, master: (volume: NaN))"),
             Err(AudioMixError::InvalidDspEffect(_))
         ));
         for (kind, invalid) in [
@@ -350,7 +359,7 @@ mod authoring {
             ),
             (
                 "send",
-                r#"(version: 1, sends: [(name: "room"), (name: "room")])"#,
+                r#"(version: 1, reverb_sends: [(name: "room"), (name: "room")])"#,
             ),
         ] {
             assert!(

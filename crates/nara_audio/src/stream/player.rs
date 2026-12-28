@@ -402,7 +402,10 @@ impl AudioStreamPlayback {
         mixer: &mut AudioMixer,
         decoder: Result<StreamDecoder, AudioError>,
     ) {
-        match decoder.and_then(|decoder| PlayerVoice::start(player, decoder, mixer)) {
+        match decoder
+            .inspect_err(|_| mixer.rejected(&player.bus, crate::VoiceDecisionReason::DecoderLimit))
+            .and_then(|decoder| PlayerVoice::start(player, decoder, mixer))
+        {
             Ok(voice) => self.voice = Some(voice),
             Err(error) => self.fail(error),
         }
@@ -590,10 +593,11 @@ impl PlayerVoice {
             paused: controls.paused,
         })?;
         settings.loop_region = controls.looping.then_some(0..decoder.info().frames);
-        let output = mixer.output();
+        let output = (mixer.output(), mixer.pump.clone());
+        let gain = settings.volume * mixer.voice_route(&player.bus).map_or(0., |(_, g)| g);
         let route = mixer.sound_bus(&player.bus)?;
         let playback = start_stream(decoder, &player.bus, settings, output, |data| {
-            route.play_ecs_stream(data, controls.clock_mode, controls.priority)
+            route.play_ecs_stream(data, controls.clock_mode, controls.priority, gain)
         })?;
         Ok(Self { playback, controls })
     }
@@ -656,6 +660,9 @@ impl StreamPlayerUpdate<'_, '_> {
         );
         for (entity, player, mut playback) in &mut self.players {
             if player.clock_mode != clock_mode {
+                continue;
+            }
+            if self.mixer.backend.waiting() && playback.voice.is_none() {
                 continue;
             }
             playback.update(player, &mut self.mixer, assets);

@@ -186,3 +186,15 @@ test("Wasm target setter guards SendWrapper access before borrowing output", () 
     const setter = bridge.split("fn set_target(")[1].split("fn startup_error(")[0];
     assert.match(setter, /if !self[.]output[.]valid[(][)] [{]\s*return None;\s*[}]\s*let mut output = self[.]output[.]try_borrow_mut/);
 });
+
+test("replacement begins at the acknowledged stereo frame and drains to bounded silence", () => {
+    const { receive, quantum, returned, progress } = harness();
+    receive(17, Float32Array.of(1,-1,2,-2,3,-3,4,-4), 2);
+    assert.deepEqual(quantum(3), [[3,4,0],[-3,-4,0]]);
+    assert.equal(returned.length, 1);
+    const count = progress.length;
+    for (let i = 0; i < 256; i++) {
+        assert.ok(quantum(128).flat().every(x => x === 0));
+    }
+    assert.ok(progress.length <= count + 1);
+});

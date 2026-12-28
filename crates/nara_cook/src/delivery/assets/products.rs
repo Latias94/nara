@@ -544,8 +544,33 @@ impl Cooker {
                     .retain(|target| table.asset_dependencies().binary_search(target).is_err());
             }
             NpakEntryKind::AudioMix => {
-                nara_audio::AudioMixAsset::from_cooked(&bytes)
+                let mix = nara_audio::AudioMixAsset::from_cooked(&bytes)
                     .map_err(|error| asset.error(error))?;
+                for (target, mode) in mix.audio_references() {
+                    links.mix_audio.insert((reference, target, mode));
+                }
+                for target in mix.audio_dependencies() {
+                    if target == reference {
+                        return Err(asset.error(format!("audio mix {reference} links to itself")));
+                    }
+                    if !dependencies.contains(&target) {
+                        return Err(asset.error(format!("missing audio mix dependency {target}")));
+                    }
+                    let resident = links.mix_audio.contains(&(
+                        reference,
+                        target,
+                        nara_audio::MusicSourceMode::Resident,
+                    ));
+                    links
+                        .product_kinds
+                        .push((reference, target, NpakEntryKind::Audio, resident));
+                    if !resident {
+                        dependencies.retain(|id| *id != target);
+                        deferred_dependencies.push(target);
+                    }
+                }
+                dependencies.sort();
+                dependencies.dedup();
             }
             NpakEntryKind::Timeline => {
                 let timeline = nara_animation::timeline::TimelineAsset::from_cooked(&bytes)

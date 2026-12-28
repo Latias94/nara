@@ -30,7 +30,32 @@ use crate::{
 use self::decode::{StreamDecoder, StreamInfo};
 use self::transport::StreamSoundHandle;
 
+pub(crate) struct MusicDecoder(cooperative::DecodedWindow);
+impl MusicDecoder {
+    pub(crate) fn open(stream: &AudioStream, start: usize, end: usize) -> Result<Self, AudioError> {
+        if start >= end || end > stream.info.frames {
+            return Err(AudioStreamError::SourceChanged.into());
+        }
+        Ok(Self(cooperative::DecodedWindow::new(
+            open_decoder(stream)?,
+            transport::ReadRange {
+                start,
+                end,
+                loop_start: Some(start),
+            },
+        )?))
+    }
+    pub(crate) fn frame(&mut self, phase: u64) -> Result<kira::Frame, AudioStreamError> {
+        self.0.frame(phase)?.ok_or(AudioStreamError::SourceChanged)
+    }
+}
+impl AudioStream {
+    pub fn frame_count(&self) -> usize {
+        self.info.frames
+    }
+}
 mod cooperative;
+pub(crate) use cooperative::PcmPump;
 mod decode;
 #[cfg(not(target_arch = "wasm32"))]
 mod native;
@@ -52,7 +77,7 @@ pub enum AudioStreamFormat {
 /// Opus uses channel mapping family 0.
 /// Each playback holds a bounded PCM window. Native device playback prefetches on a decoder
 /// thread. Native playback has a process-wide decoder budget that includes retiring workers.
-/// Browsers and mock output decode on demand while rendering and retain two adjacent PCM packets
+/// Browsers and mock output prepare PCM before mixing and retain two adjacent PCM packets
 /// for interpolation and short loops.
 #[derive(Clone)]
 pub struct AudioStream {
@@ -484,7 +509,7 @@ impl StreamPlayback {
     /// Returns the local transport state combined with the bus and mixer pause gates.
     #[must_use]
     pub fn state(&self) -> PlaybackState {
-        if self.voice.was_stolen() {
+        if self.voice.was_stolen() || (self.stopping && !self.voice.current()) {
             return PlaybackState::Stopped;
         }
         match self.voice.handle.state() {
@@ -580,7 +605,7 @@ impl StreamPlayback {
                 .filter(|&frame| frame < self.frames)
                 .ok_or(AudioStreamError::InvalidSeek)?
         };
-        if !self.stopping {
+        if !self.stopping && self.voice.current() {
             self.voice.handle.seek_to(frame);
         }
         Ok(())
@@ -598,7 +623,12 @@ impl StreamPlayback {
 
     fn stop_with(&mut self, fade: Tween) {
         self.stopping = true;
-        self.voice.handle.stop(fade);
+        if self.voice.current() {
+            self.voice.handle.stop(fade);
+            if fade.duration.is_zero() {
+                self.voice.release();
+            }
+        }
     }
 }
 
@@ -636,10 +666,17 @@ impl AudioMixer {
         options: AudioStreamOptions,
     ) -> Result<StreamPlayback, AudioError> {
         let settings = settings.resolve(stream.info)?.with_options(options)?;
-        let output = self.output();
+        if self.backend.waiting() {
+            self.rejected(bus, crate::VoiceDecisionReason::PendingGesture);
+            return Err(AudioError::PendingGesture);
+        }
+        let output = (self.output(), self.pump.clone());
+        let gain = settings.volume * self.voice_route(bus).map_or(0., |(_, g)| g);
+        let decoder = open_decoder(stream)
+            .inspect_err(|_| self.rejected(bus, crate::VoiceDecisionReason::DecoderLimit))?;
         let route = self.sound_bus(bus)?;
-        start_stream(open_decoder(stream)?, bus, settings, output, |data| {
-            route.play(data)
+        start_stream(decoder, bus, settings, output, |data| {
+            route.play_stream(data, gain)
         })
     }
 
@@ -651,13 +688,36 @@ impl AudioMixer {
         settings: AudioStreamSettings,
         duration: Duration,
     ) -> Result<(), AudioError> {
+        if self.backend.waiting() {
+            settings.clone().resolve(stream.info)?;
+            self.queue_intent(
+                self.audio_epoch(),
+                crate::PendingAudioIntent {
+                    key: crate::IntentKey {
+                        emitter: crate::AudioSourceId(0),
+                        channel: 0,
+                    },
+                    class: crate::IntentClass::Music,
+                    at_ms: self.backend.now_ms(),
+                    target: crate::IntentTarget::Bgm {
+                        stream: stream.clone(),
+                        settings,
+                        fade: duration,
+                    },
+                },
+            );
+            return Ok(());
+        }
         let mut settings = settings.resolve(stream.info)?;
         settings.fade_in = duration;
         let id = &AudioBusId::BGM;
-        let output = self.output();
+        let output = (self.output(), self.pump.clone());
+        let gain = settings.volume * self.voice_route(id).map_or(0., |(_, g)| g);
+        let decoder = open_decoder(stream)
+            .inspect_err(|_| self.rejected(id, crate::VoiceDecisionReason::DecoderLimit))?;
         let route = self.sound_bus(id)?;
-        let incoming = start_stream(open_decoder(stream)?, id, settings, output, |data| {
-            route.play(data)
+        let incoming = start_stream(decoder, id, settings, output, |data| {
+            route.play_stream(data, gain)
         })?;
         if let Some(mut outgoing) = self.bgm.replace(incoming) {
             outgoing.stop_with(Tween {
@@ -686,14 +746,18 @@ enum StreamSoundData {
 }
 
 impl StreamSoundData {
-    fn new(decoder: StreamDecoder, settings: StreamSettings, output: AudioOutput) -> Self {
+    fn new(
+        decoder: StreamDecoder,
+        settings: StreamSettings,
+        (output, pump): (AudioOutput, PcmPump),
+    ) -> Self {
         #[cfg(not(target_arch = "wasm32"))]
         if output == AudioOutput::Device {
             return Self::Native(transport::StreamSoundData::new(decoder, settings));
         }
         #[cfg(target_arch = "wasm32")]
         let _ = output;
-        Self::Cooperative(transport::StreamSoundData::new(decoder, settings))
+        Self::Cooperative(transport::StreamSoundData::new(decoder, settings).with_pump(pump))
     }
 }
 
@@ -729,7 +793,7 @@ fn start_stream(
     decoder: StreamDecoder,
     id: &AudioBusId,
     settings: StreamSettings,
-    output: AudioOutput,
+    output: (AudioOutput, PcmPump),
     play: impl FnOnce(
         StreamSoundData,
     ) -> Result<RoutedVoice<StreamSoundHandle>, PlaySoundError<AudioStreamError>>,
@@ -821,5 +885,64 @@ pub(crate) mod test_ogg {
         let corrupt_checksum = pages[..6].iter().map(|page| page.len()).sum::<usize>() + 22;
         long[corrupt_checksum] ^= 1;
         long
+    }
+}
+
+#[cfg(all(test, not(target_arch = "wasm32")))]
+#[test]
+fn renderer_audits_native_cooperative_starvation_and_recovery() {
+    use crate::{
+        backend::OutputBackend,
+        realtime::AudioRenderEffect,
+        test_allocations::{CallbackCounts, measure_callback},
+    };
+    use kira::track::MainTrackBuilder;
+    for output in [AudioOutput::Mock, AudioOutput::Device] {
+        let mut main = MainTrackBuilder::new();
+        let mut control = AudioRenderEffect::install(&mut main);
+        let mut backend = OutputBackend::mock(main, 0);
+        let stream = AudioStream::from_bytes(test_ogg::fixture()).unwrap();
+        let pump = PcmPump::default();
+        let settings = AudioStreamSettings {
+            start_position: Duration::from_millis(2100),
+            ..Default::default()
+        }
+        .resolve(stream.info)
+        .unwrap();
+        let (sound, handle) = StreamSoundData::new(
+            open_decoder(&stream).unwrap(),
+            settings,
+            (output, pump.clone()),
+        )
+        .into_sound()
+        .unwrap();
+        control.test_sound(sound).unwrap();
+        let renderer = backend.mock_renderer();
+        let mut out = [0.; 256];
+        let mut cycle = || {
+            let counts = measure_callback(|| {
+                renderer.on_start_processing();
+                renderer.process(&mut out, 2);
+                renderer.on_start_processing();
+            });
+            assert_eq!(counts, CallbackCounts::default());
+            out.iter().any(|sample| sample.abs() > 1e-5)
+        };
+        let deadline = std::time::Instant::now() + Duration::from_secs(5);
+        while !cycle() {
+            assert!(std::time::Instant::now() < deadline);
+            std::thread::yield_now();
+        }
+        if output == AudioOutput::Mock {
+            for _ in 0..256 {
+                cycle();
+            }
+            let stalled = handle.position();
+            assert!(!cycle());
+            assert_eq!(handle.position(), stalled);
+            pump.fill();
+            assert!(cycle());
+            assert!(handle.position() > stalled);
+        }
     }
 }

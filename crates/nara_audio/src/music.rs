@@ -12,8 +12,21 @@ use kira::{
 use nara_asset::{AssetStates, Assets, Handle, LoadState};
 use nara_ecs::{Res, ResMut, Resource};
 
-use crate::{AudioBusId, AudioClip, AudioClockMode, AudioError, AudioMixer, mixer::RoutedVoice};
+use crate::{AudioBusId, AudioClip, AudioError, AudioMixer, mixer::RoutedVoice};
 
+mod definition;
+mod director;
+mod prefetch;
+mod stinger;
+mod transition;
+mod transport;
+pub use definition::*;
+pub(crate) use director::LiveMusic;
+pub use director::MusicDirector;
+pub use prefetch::*;
+pub use stinger::MusicStinger;
+pub use transition::*;
+pub use transport::*;
 mod sound;
 use sound::{MusicSound, Readers};
 
@@ -33,6 +46,12 @@ pub enum MusicError {
     UnknownStem(usize),
     #[error("unknown music state")]
     UnknownState,
+    #[error("no matching music transition")]
+    NoTransition,
+    #[error("unknown music marker")]
+    UnknownMarker,
+    #[error("music frame overflow")]
+    FrameOverflow,
 }
 
 /// A zero-based musical timeline. Next boundaries are strictly in the future.
@@ -177,7 +196,17 @@ struct Change {
 }
 
 #[derive(Clone, Copy)]
+struct Exact {
+    frame: u64,
+    rate: u32,
+    requested: u64,
+    quantize: MusicQuantization,
+    stinger: Option<usize>,
+    stream: bool,
+}
+#[derive(Clone, Copy)]
 struct Transition {
+    exact: Option<Exact>,
     order: u64,
     state: usize,
     start: f64,
@@ -203,6 +232,7 @@ struct Snapshot {
 /// Author stems with matching loop lengths or integer multiples of a common phrase.
 #[derive(Resource)]
 pub struct MusicDeck {
+    director: Option<Arc<LiveMusic>>,
     instance_id: u64,
     clock: MusicClock,
     stems: Vec<MusicStemSpec>,
@@ -258,6 +288,7 @@ impl MusicDeck {
         });
         static NEXT_ID: AtomicU64 = AtomicU64::new(1);
         Ok(Self {
+            director: None,
             instance_id: NEXT_ID.fetch_add(1, Ordering::Relaxed),
             clock,
             stems,
@@ -267,7 +298,11 @@ impl MusicDeck {
             cues: Cues::default(),
             transitions,
             changes,
-            readers: Some(Readers { cues, controls }),
+            readers: Some(Readers {
+                cues,
+                controls,
+                streams: None,
+            }),
             voice: None,
             error: None,
         })
@@ -344,6 +379,7 @@ impl MusicDeck {
         let duration = fade(fade_seconds)?;
         self.order += 1;
         let cue = Transition {
+            exact: None,
             order: self.order,
             state,
             start: self.clock().boundary(quantize),
@@ -370,10 +406,20 @@ impl Drop for MusicDeck {
 
 pub(crate) fn start_music_deck(
     deck: Option<ResMut<MusicDeck>>,
+    mut director: Option<ResMut<MusicDirector>>,
     clips: Res<Assets<AudioClip>>,
     states: Option<Res<AssetStates>>,
     mut mixer: ResMut<AudioMixer>,
 ) {
+    if mixer.backend.waiting() {
+        return;
+    }
+    if let Some(d) = director.as_mut() {
+        if let Err(e) = d.start(&mut mixer, &clips).and_then(|_| d.update()) {
+            d.deck.error = Some(e);
+        }
+        return;
+    }
     let Some(mut deck) = deck else {
         return;
     };
@@ -393,29 +439,55 @@ pub(crate) fn start_music_deck(
             return;
         }
     }
-    let (free, stealable) = mixer.voice_capacity(&AudioBusId::BGM, u8::MAX);
-    if free == 0 && stealable == 0 {
-        deck.error = Some(AudioError::SoundCapacity(AudioBusId::BGM));
-        return;
+    if let Err(error) = deck.start(&mut mixer, &clips) {
+        deck.error = Some(error);
     }
-    let Some(readers) = deck.readers.take() else {
-        return;
-    };
-    let sound = MusicSound::new(&deck, readers, &clips);
-    match mixer.sound_bus(&AudioBusId::BGM).and_then(|bus| {
-        bus.play_ecs_stream(sound, AudioClockMode::Realtime, u8::MAX)
+}
+impl MusicDeck {
+    fn start(
+        &mut self,
+        mixer: &mut AudioMixer,
+        clips: &Assets<AudioClip>,
+    ) -> Result<(), AudioError> {
+        let mut stems = self.stems.len();
+        if self.stems.iter().any(|s| clips.get(s.clip).is_none()) {
+            return Err(AudioError::ClipLoadFailed(
+                "music stems not resident".into(),
+            ));
+        }
+        if let Some(live) = &self.director {
+            if live
+                .def
+                .stingers
+                .iter()
+                .any(|s| clips.get(s.clip).is_none())
+            {
+                return Err(AudioError::ClipLoadFailed("stinger not resident".into()));
+            }
+            stems += live.def.stingers.len().min(4) + 1;
+        }
+        let voice = mixer
+            .sound_bus(&AudioBusId::BGM)?
+            .play_music(
+                || {
+                    let readers = self.readers.take().unwrap();
+                    MusicSound::new(self, readers, clips)
+                },
+                stems,
+            )
             .map_err(|error| match error {
                 PlaySoundError::SoundLimitReached => AudioError::SoundCapacity(AudioBusId::BGM),
                 PlaySoundError::IntoSoundError(never) => match never {},
-            })
-    }) {
-        Ok(voice) => {
-            deck.voice = Some(voice);
-            deck.error = None;
-        }
-        Err(error) => deck.error = Some(error),
+            })?;
+        mixer.music = self
+            .director
+            .as_ref()
+            .map(Arc::downgrade)
+            .unwrap_or_default();
+        self.voice = Some(voice);
+        self.error = None;
+        Ok(())
     }
 }
-
 #[cfg(test)]
 mod tests;

@@ -24,7 +24,7 @@ const VOICE_SEND_FADE_SECONDS: f64 = 0.010;
 // Budget Kira's cache-padded triple buffer and the shared reservation for its lifetime.
 const VOICE_SEND_COMMAND_BYTES: usize = 1536;
 
-/// Kira renders child buses before their parents and renders send returns after all buses.
+/// The main track renders child buses before their parents and renders send returns after all buses.
 /// Bus faders record their gains and post-fader audio here so returns can apply the complete
 /// ancestry, including the current block's ducking and gain ramps.
 pub(in crate::mixer) struct SendRouting {
@@ -80,31 +80,52 @@ impl SendRouting {
                 index,
                 routes,
             },
-            SendRouteControls(writers),
+            SendRouteControls {
+                writers,
+                levels: [0.; MAX_SEND_TRACKS],
+            },
         )
     }
 
-    pub(super) fn publish_bus(&self, index: usize) {
-        self.bus_count.store(index + 1, Ordering::Release);
+    pub(super) fn set_active_buses(&self, count: usize, used: &[bool]) {
+        // A surviving bus may have a higher slot than one removed by a reload.
+        // Never feed the removed slot's last published block back into a return.
+        for (bus, &active) in self.buses.iter().zip(used) {
+            bus.active.store(active, Ordering::Release);
+        }
+        self.bus_count.store(count, Ordering::Release);
+    }
+    pub(super) fn publish_bus(&self, index: usize, parent: Option<usize>) {
+        self.buses[index]
+            .parent
+            .store(parent.unwrap_or(NO_PARENT), Ordering::Relaxed);
+        self.buses[index].active.store(true, Ordering::Release);
+        self.bus_count.fetch_max(index + 1, Ordering::Release);
     }
 
     fn mix(&self, slot: usize, revision: u64, frames: &mut [Frame]) {
         let buses = &self.buses[..self.bus_count.load(Ordering::Acquire)];
         if self.gains_dirty.swap(false, Ordering::Relaxed) {
             for bus in buses {
-                if let Some(parent) = buses.get(bus.parent.load(Ordering::Relaxed)) {
-                    // Parent indices precede their children, so the parent's inherited gain
-                    // has already been updated for this block.
-                    for i in 0..frames.len() {
-                        let gain = f64::from_bits(parent.inherited_gain[i].load(Ordering::Relaxed))
-                            * f64::from(read_gain(&parent.local_gain[i]));
-                        bus.inherited_gain[i].store(gain.to_bits(), Ordering::Relaxed);
+                for i in 0..frames.len() {
+                    let mut gain = 1.0_f64;
+                    let mut next = bus;
+                    for _ in 0..buses.len() {
+                        let Some(parent) = buses.get(next.parent.load(Ordering::Relaxed)) else {
+                            break;
+                        };
+                        gain *= f64::from(read_gain(&parent.local_gain[i]));
+                        next = parent;
                     }
+                    bus.inherited_gain[i].store(gain.to_bits(), Ordering::Relaxed);
                 }
             }
         }
 
         for bus in buses {
+            if !bus.active.load(Ordering::Acquire) {
+                continue;
+            }
             let route = &bus.routes[slot];
             let level = if route.revision.load(Ordering::Relaxed) == revision {
                 read_gain(&route.level)
@@ -132,6 +153,7 @@ impl SendRouting {
 }
 
 struct BusBlock {
+    active: AtomicBool,
     parent: AtomicUsize,
     local_gain: [AtomicU32; BLOCK_FRAMES],
     inherited_gain: [AtomicU64; BLOCK_FRAMES],
@@ -145,6 +167,7 @@ struct BusBlock {
 impl BusBlock {
     fn new(capacity: usize) -> Self {
         Self {
+            active: AtomicBool::new(false),
             parent: AtomicUsize::new(NO_PARENT),
             local_gain: std::array::from_fn(|_| AtomicU32::new(1.0_f32.to_bits())),
             inherited_gain: std::array::from_fn(|_| AtomicU64::new(1.0_f64.to_bits())),
@@ -209,23 +232,27 @@ struct RouteUpdate {
     volume: ValueChangeCommand<Decibels>,
 }
 
-pub(in crate::mixer) struct SendRouteControls(Vec<CommandWriter<RouteUpdate>>);
+pub(in crate::mixer) struct SendRouteControls {
+    writers: Vec<CommandWriter<RouteUpdate>>,
+    pub(in crate::mixer) levels: [f32; MAX_SEND_TRACKS],
+}
 
 impl SendRouteControls {
     pub(in crate::mixer) fn set(
         &mut self,
         slot: usize,
         revision: u64,
-        level: Decibels,
+        level: f32,
         tween: Tween,
     ) -> Option<()> {
-        self.0.get_mut(slot)?.write(RouteUpdate {
+        self.writers.get_mut(slot)?.write(RouteUpdate {
             revision,
             volume: ValueChangeCommand {
-                target: level.into(),
+                target: super::decibels(level).into(),
                 tween,
             },
         });
+        self.levels[slot] = level;
         Some(())
     }
 }

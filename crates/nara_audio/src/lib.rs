@@ -16,10 +16,20 @@
 //! reads [`nara_scene::spatial::Transform`] and follows the propagated hierarchy.
 //! Static clips and mixer buses share the same implementation for desktop and Web Audio output.
 
+pub mod acoustics;
+pub use acoustics::*;
+pub mod rollback;
+pub use rollback::*;
 mod backend;
+pub use backend::pending::*;
 pub mod realtime;
 mod telemetry;
 pub use nara_app::AudioEpoch;
+const FIRST_EPOCH: AudioEpoch = AudioEpoch::new(std::num::NonZeroU64::MIN);
+#[cfg(any(test, feature = "device"))]
+fn next_epoch(epoch: AudioEpoch) -> Option<AudioEpoch> {
+    epoch.non_zero().checked_add(1).map(AudioEpoch::new)
+}
 pub use telemetry::*;
 mod clip;
 mod codec;
@@ -56,6 +66,7 @@ pub use dsp::{
     LookaheadLimiterHandle, LookaheadLimiterSettings, MAX_EFFECTS_PER_BUS,
     MAX_MIXER_DSP_MEMORY_BYTES,
 };
+pub use mix_asset::definitions::*;
 #[cfg(feature = "authoring")]
 pub use mix_asset::register_audio_mix_importer;
 pub use mix_asset::{
@@ -64,11 +75,13 @@ pub use mix_asset::{
     MAX_AUDIO_MIX_SOURCE_BYTES, ReverbSendDef,
 };
 pub use mixer::{
-    AudioBus, AudioBusId, AudioBusMeter, AudioBusSettings, AudioClockMode, AudioError, AudioMixer,
-    AudioOutput, AudioSendId, BusDucking, MAX_AUDIO_BUSES, MAX_SEND_TRACKS, ReverbSendConfig,
-    SendPoolConfig,
+    AudioBus, AudioBusId, AudioBusMeter, AudioBusSettings, AudioClockMode, AudioError,
+    AudioGraphError, AudioMixGraph, AudioMixer, AudioOutput, AudioSendId, BusDucking,
+    GraphEdgeDescription, GraphEdgeKind, MAX_AUDIO_BUSES, MAX_SEND_TRACKS, RenderPlan,
+    ReverbSendConfig, SendPoolConfig, SnapshotLayer, VoiceAdmissionLimits, VoiceAdmissionPool,
+    VoicePoolTotals,
 };
-pub use music::{BeatQuantize, MusicClock, MusicDeck, MusicError, MusicStateMix, MusicStemSpec};
+pub use music::*;
 pub use nara_scene::spatial::{
     AudioDopplerSettings, AudioListener3d, AudioReverbZone3d, AudioVelocity3d, SpatialAudio3d,
 };

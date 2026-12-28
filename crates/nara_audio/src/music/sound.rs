@@ -13,7 +13,9 @@ use nara_asset::Assets;
 
 use super::{AudioClip, Change, Cues, MusicClock, MusicDeck, MusicStateMix, Snapshot, Transition};
 
+use super::{LiveMusic, prefetch::StreamStem, stinger::Stingers, transport::scale};
 pub(super) struct Readers {
+    pub(super) streams: Option<crate::handoff::AudioReceiver<StreamStem>>,
     pub(super) cues: CommandReader<Cues>,
     pub(super) controls: Vec<CommandReader<Change>>,
 }
@@ -44,13 +46,13 @@ impl Stem {
         self.duration = duration;
     }
 
-    fn sample(&self, time: f64) -> Frame {
+    fn sample(&self, time: f64, phase: f64) -> Frame {
         let power = self.weight(time);
         if power == 0.0 || self.frames.is_empty() {
             return Frame::ZERO;
         }
         // Derive every phase from the same transport, even after long silent passages.
-        let position = (time * self.rate) % self.frames.len() as f64;
+        let position = (phase * self.rate) % self.frames.len() as f64;
         let index = position as usize;
         let fraction = position.fract() as f32;
         let a = self.frames[index];
@@ -73,6 +75,13 @@ pub(super) struct MusicSound {
     clock: MusicClock,
     pending: Option<Transition>,
     applied: u64,
+    live: Option<Arc<LiveMusic>>,
+    stingers: Option<Stingers>,
+    stream: Option<Box<StreamStem>>,
+    frame: u64,
+    rate: u32,
+    entered: u64,
+    state: u32,
 }
 
 impl MusicSound {
@@ -103,10 +112,52 @@ impl MusicSound {
             clock: deck.clock,
             pending: None,
             applied: 0,
+            live: deck.director.clone(),
+            stingers: deck.director.as_ref().map(|l| Stingers::new(&l.def, clips)),
+            stream: None,
+            frame: 0,
+            entered: 0,
+            rate: deck
+                .director
+                .as_ref()
+                .map_or(48000, |l| l.rate.load(Ordering::Acquire)),
+            state: deck.director.as_ref().map_or(0, |l| l.def.initial_state),
         }
     }
 
-    fn apply(&mut self, cue: Transition) {
+    fn apply(&mut self, mut cue: Transition) {
+        if let (Some(exact), Some(live)) = (cue.exact, &self.live) {
+            if exact.quantize != super::MusicQuantization::Immediate
+                && live.armed.load(Ordering::Acquire) != cue.order
+            {
+                return;
+            }
+            let receiver = self.readers.streams.as_mut().unwrap();
+            if exact.stream {
+                receiver.update(&mut self.stream, |s| s.order == cue.order, |_| true);
+                if self.stream.as_ref().is_none_or(|s| s.order != cue.order) {
+                    return;
+                }
+            } else if receiver.can_retire()
+                && let Some(old) = self.stream.take()
+            {
+                receiver.retire(old);
+            }
+            cue.start = self.clock.elapsed_seconds;
+            self.entered = self.frame;
+            self.state = cue.state as u32;
+            live.entered.store(self.frame, Ordering::Release);
+            live.state.store(self.state, Ordering::Release);
+            live.applied.store(cue.order, Ordering::Release);
+            if live.armed.load(Ordering::Acquire) == cue.order {
+                live.pending.store(u32::MAX, Ordering::Release);
+            }
+            if let Some(id) = exact.stinger
+                && self.stingers.as_mut().unwrap().trigger(id)
+            {
+                live.hits.fetch_add(1, Ordering::Relaxed);
+            }
+        }
         for (stem, &target) in self.stems.iter_mut().zip(&self.states[cue.state].weights) {
             stem.set(target, cue.start, cue.duration);
         }
@@ -115,7 +166,11 @@ impl MusicSound {
 
     fn activate_due(&mut self) {
         if let Some(cue) = self.pending
-            && self.clock.elapsed_seconds >= cue.start
+            && cue
+                .exact
+                .map_or(self.clock.elapsed_seconds >= cue.start, |e| {
+                    self.frame >= e.frame
+                })
         {
             self.pending = None;
             self.apply(cue);
@@ -123,6 +178,9 @@ impl MusicSound {
     }
 
     fn publish(&self) {
+        if let Some(l) = &self.live {
+            l.frame.store(self.frame, Ordering::Release);
+        }
         for (stem, weight) in self.stems.iter().zip(&self.snapshot.weights) {
             weight.store(
                 stem.weight(self.clock.elapsed_seconds).to_bits(),
@@ -167,12 +225,72 @@ impl Sound for MusicSound {
     }
 
     fn process(&mut self, out: &mut [Frame], dt: f64, _: &Info) {
-        for frame in out {
-            *frame = Frame::ZERO;
-            for stem in &self.stems {
-                *frame += stem.sample(self.clock.elapsed_seconds);
+        let rate = dt.recip().round() as u32;
+        if let Some(live) = &self.live
+            && self.rate != rate
+            && rate > 0
+        {
+            self.frame = scale(self.frame, self.rate, rate).unwrap_or(u64::MAX);
+            self.entered = scale(self.entered, self.rate, rate).unwrap_or(u64::MAX);
+            self.rate = rate;
+            live.rate.store(rate, Ordering::Release);
+            live.entered.store(self.entered, Ordering::Release);
+        }
+        if let Some(e) = self.pending.as_mut().and_then(|c| c.exact.as_mut())
+            && e.rate != self.rate
+            && let Some(live) = &self.live
+        {
+            let t = super::MusicTransport {
+                sample_rate: self.rate,
+                origin_frame: 0,
+                tempo: live.def.tempo,
+            };
+            e.requested = scale(e.requested, e.rate, self.rate).unwrap_or(self.frame);
+            e.frame = live
+                .def
+                .boundary(t, e.requested, self.state, self.entered, e.quantize)
+                .unwrap_or(u64::MAX);
+            e.rate = self.rate;
+            live.scheduled.store(e.frame, Ordering::Release);
+        }
+        // Split at an exact sample, including when a short final block ends at the cue.
+        self.activate_due();
+        let mut rest = out;
+        while !rest.is_empty() {
+            let count = self
+                .pending
+                .and_then(|cue| cue.exact)
+                .map_or(rest.len(), |cue| {
+                    cue.frame.saturating_sub(self.frame).min(rest.len() as u64) as usize
+                });
+            let (span, tail) = rest.split_at_mut(count);
+            rest = tail;
+            let segment = self
+                .live
+                .as_ref()
+                .and_then(|l| l.def.segments.iter().find(|s| s.state == self.state))
+                .map(|s| (s.sample_rate, s.start_frame, s.end_frame));
+            for frame in span {
+                *frame = Frame::ZERO;
+                let phase = segment.map_or(self.clock.elapsed_seconds, |(rate, start, end)| {
+                    let elapsed = (self.frame - self.entered) as f64 * dt * rate as f64;
+                    (start as f64 + elapsed % (end - start) as f64) / rate as f64
+                });
+                for stem in &self.stems {
+                    *frame += stem.sample(self.clock.elapsed_seconds, phase);
+                }
+                if let Some(hits) = &mut self.stingers {
+                    *frame += hits.sample(dt);
+                }
+                if let Some(stream) = &mut self.stream {
+                    *frame += stream.sample(self.frame - self.entered, self.rate);
+                }
+                self.frame = self.frame.saturating_add(1);
+                self.clock.advance_seconds(dt);
+                if self.live.is_none() {
+                    self.activate_due();
+                }
             }
-            self.clock.advance_seconds(dt);
             self.activate_due();
         }
         self.publish();

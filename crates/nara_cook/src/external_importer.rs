@@ -1340,7 +1340,16 @@ pub(crate) fn validate_product_payload(
             Mesh2dAsset::from_cooked(bytes).map_err(|e| invalid(&e))?;
         }
         NpakEntryKind::AudioMix => {
-            AudioMixAsset::from_cooked(bytes).map_err(|e| invalid(&e))?;
+            let mix = AudioMixAsset::from_cooked(bytes).map_err(|e| invalid(&e))?;
+            for target in mix.audio_dependencies() {
+                if target == product {
+                    return Err(invalid(&"audio mix links to itself"));
+                }
+                if !product_dependencies.contains(&target) {
+                    return Err(invalid(&format!("missing audio mix dependency {target}")));
+                }
+                embedded.push(target);
+            }
         }
         NpakEntryKind::Heightfield => {
             Heightfield3dAsset::from_cooked(bytes).map_err(|e| invalid(&e))?;

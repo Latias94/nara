@@ -20,7 +20,11 @@ use nara_scene::spatial::{
 
 use nara_physics3d::PhysicsProxyLookup3d;
 
-use crate::AudioOcclusionProbe3d;
+use crate::{
+    AudioAcousticBudget, AudioAcousticMaterial3d as Material, AudioAcousticQuality as Quality,
+    AudioOcclusionProbe3d, acoustics::AcousticCache,
+};
+use nara_ecs::ResMut;
 
 pub const AUDIO_OCCLUSION_3D_PLUGIN_ID: PluginId =
     PluginId::new("nara.gameplay.audio-occlusion-3d");
@@ -74,6 +78,10 @@ type Emitters<'w, 's> = Query<
 
 #[derive(SystemParam)]
 struct OcclusionUpdate<'w, 's> {
+    budget: Res<'w, AudioAcousticBudget>,
+    quality: Res<'w, Quality>,
+    cache: ResMut<'w, AcousticCache>,
+    mixer: ResMut<'w, crate::AudioMixer>,
     simulation: Option<Res<'w, nara_app::FixedSimulation>>,
     bodies: OcclusionBodies<'w, 's>,
     identities: Query<'w, 's, &'static nara_scene::EntityIdentity>,
@@ -83,15 +91,19 @@ struct OcclusionUpdate<'w, 's> {
 }
 
 fn update_gameplay_occlusion(time: Res<FixedTime>, mut update: OcclusionUpdate) {
-    update.run(AudioClockMode::Gameplay, time.delta().as_secs_f32());
+    update.run(
+        AudioClockMode::Gameplay,
+        time.delta().as_secs_f32(),
+        time.tick(),
+    );
 }
 
 fn update_realtime_occlusion(time: Res<RealTime>, mut update: OcclusionUpdate) {
-    update.run(AudioClockMode::Realtime, time.delta_seconds());
+    update.run(AudioClockMode::Realtime, time.delta_seconds(), time.frame);
 }
 
 impl OcclusionUpdate<'_, '_> {
-    fn run(&mut self, clock: AudioClockMode, dt: f32) {
+    fn run(&mut self, clock: AudioClockMode, dt: f32, tick: u64) {
         let listener = ordered_listener_3d(self.listeners.iter(), |e| self.identities.get(e).ok())
             .map(|(entity, global)| {
                 let pose = self
@@ -100,16 +112,51 @@ impl OcclusionUpdate<'_, '_> {
                     .map_or(*global, |poses| poses.resolve(entity, global));
                 (pose.translation(), self.bodies.for_endpoint(entity))
             });
-        for (entity, mut occlusion, global, probe, player) in &mut self.emitters {
-            if self.simulation.is_some() && !player.is_some_and(|p| p.virtualizes(true)) {
+        let fixed = clock == AudioClockMode::Gameplay;
+        let budget = if fixed {
+            self.budget.gameplay_rays_per_tick
+        } else {
+            self.budget.realtime_rays_per_frame
+        };
+        let mut remaining = budget;
+        let mut deferred = 0;
+        let mut order: Vec<_> = self
+            .emitters
+            .iter()
+            .filter(|(_, _, _, _, p)| p.map_or(AudioClockMode::Gameplay, |p| p.clock_mode) == clock)
+            .map(|(e, _, _, _, _)| e)
+            .collect();
+        order.sort_unstable_by_key(|e| {
+            nara_scene::EntityOrderKey::new(*e, self.identities.get(*e).ok())
+        });
+        // Reconstruct rotation from the tick so checkpoint restore needs no host cache.
+        let count = order.len();
+        let stride = (count.div_ceil(self.budget.max_stale_ticks.max(1) as usize))
+            .min(budget as usize)
+            .min(self.budget.max_active_probes as usize);
+        if count > 0 {
+            order.rotate_left((tick as usize).wrapping_mul(stride) % count);
+        }
+        let ceiling = if fixed { Quality::High } else { *self.quality };
+        let mut active = 0;
+        for (index, entity) in order.into_iter().enumerate() {
+            let Ok((_, mut occlusion, global, probe, player)) = self.emitters.get_mut(entity)
+            else {
+                continue;
+            };
+            let probe = probe.copied().unwrap_or_default();
+            let reserved = stride.saturating_sub(index + 1) as u16;
+            let quality = ceiling.fit(remaining.saturating_sub(reserved), probe.spread_radius);
+            if quality.rays() == 0 || active >= self.budget.max_active_probes {
+                deferred += 1;
                 continue;
             }
-            if player.map_or(AudioClockMode::Gameplay, |player| player.clock_mode) != clock {
-                continue;
-            }
-            let target = match (listener, global) {
+            let (target, high) = match (listener, global) {
                 (Some((origin, listener_body)), Some(global)) => {
-                    let probe = probe.copied().unwrap_or_default();
+                    if (global.translation() - origin).try_normalize().is_some() {
+                        remaining -= quality.rays();
+                        active += 1;
+                    }
                     let source_body = if probe.ignore_source_body {
                         self.bodies.for_endpoint(entity)
                     } else {
@@ -120,15 +167,20 @@ impl OcclusionUpdate<'_, '_> {
                     } else {
                         EndpointBody::default()
                     };
-                    self.bodies.probe_factor(
-                        origin,
-                        global.translation(),
-                        probe,
-                        listener_body,
-                        source_body,
-                    )
+                    self.bodies
+                        .probe_factor(
+                            origin,
+                            global.translation(),
+                            (probe, quality, tick),
+                            listener_body,
+                            source_body,
+                        )
+                        .unwrap_or_else(|| {
+                            self.cache.failures += 1;
+                            (occlusion.occlusion_factor, occlusion.occlusion_factor)
+                        })
                 }
-                _ => 0.0,
+                _ => (0., 0.),
             };
             let current = if occlusion.occlusion_factor.is_finite() {
                 occlusion.occlusion_factor.clamp(0.0, 1.0)
@@ -152,8 +204,27 @@ impl OcclusionUpdate<'_, '_> {
             } else {
                 next.clamp(0.0, 1.0)
             };
+            if self.simulation.is_some() && !player.is_some_and(|p| p.virtualizes(true)) {
+                continue;
+            }
+            if self.simulation.is_none() {
+                let h = self.cache.high.entry(entity).or_insert(current);
+                *h = if high == target {
+                    next
+                } else {
+                    *h + (high - *h) * alpha
+                };
+            }
             if occlusion.occlusion_factor != next {
                 occlusion.occlusion_factor = next;
+            }
+        }
+        if self.simulation.is_none() {
+            self.cache.high.retain(|e, _| self.emitters.contains(*e));
+            if fixed || count > 0 {
+                self.mixer.acoustics.rays_used = (budget - remaining) as u32;
+                self.mixer.acoustics.ray_budget = budget as u32;
+                self.mixer.acoustics.deferred = deferred;
             }
         }
     }
@@ -179,6 +250,7 @@ type Ancestors<'w, 's> = Query<
 
 #[derive(SystemParam)]
 struct OcclusionBodies<'w, 's> {
+    materials: Query<'w, 's, &'static Material>,
     physics: Res<'w, PhysicsWorld3d>,
     ancestors: Ancestors<'w, 's>,
     owners: Query<'w, 's, &'static PhysicsBodyOwner3d>,
@@ -238,13 +310,13 @@ impl OcclusionBodies<'_, '_> {
         &self,
         origin: Vec3,
         source: Vec3,
-        probe: AudioOcclusionProbe3d,
+        (probe, quality, tick): (AudioOcclusionProbe3d, Quality, u64),
         listener_body: EndpointBody,
         source_body: EndpointBody,
-    ) -> f32 {
+    ) -> Option<(f32, f32)> {
         let offset = source - origin;
         let Some(direction) = offset.try_normalize() else {
-            return 0.0;
+            return Some((0., 0.));
         };
         let distance = offset.length();
         let filter = PhysicsQueryFilter3d {
@@ -262,28 +334,37 @@ impl OcclusionBodies<'_, '_> {
                 source_body.owner == owner || listener_body.owner == owner
             })
         };
-        let hit = |offset| {
-            self.physics
-                .intersects_ray_with_predicate(
-                    origin + offset,
-                    direction,
-                    distance,
-                    filter,
-                    include,
-                )
-                .unwrap_or(false)
-        };
-        let radius = probe.spread_radius;
-        if !radius.is_finite() || radius <= 0.0 {
-            return u32::from(hit(Vec3::ZERO)) as f32;
-        }
         let side = direction.any_orthonormal_vector();
-        let right = side * radius;
-        let up = direction.cross(side) * radius;
-        [Vec3::ZERO, right, -right, up, -up]
-            .into_iter()
-            .filter(|&offset| hit(offset))
-            .count() as f32
-            / 5.0
+        let right = side * probe.spread_radius;
+        let up = direction.cross(side) * probe.spread_radius;
+        let mut offsets = [Vec3::ZERO, right, -right, up, -up];
+        if quality == Quality::Medium && tick % 2 == 1 {
+            offsets.swap(1, 3);
+            offsets.swap(2, 4);
+        }
+        let mut low = 0.;
+        let mut high = 0.;
+        let mut good = 0;
+        for offset in offsets.into_iter().take(quality.rays() as usize) {
+            let Ok(hit) = self.physics.cast_ray_with_predicate(
+                origin + offset,
+                direction,
+                distance,
+                filter,
+                include,
+            ) else {
+                continue;
+            };
+            let m = hit.map_or(Material::OPEN, |h| {
+                self.materials
+                    .get(h.entity)
+                    .copied()
+                    .unwrap_or(Material::UNKNOWN)
+            });
+            low += 1. - m.transmission();
+            high += 1. - m.high_frequency_transmission();
+            good += 1;
+        }
+        (good > 0).then(|| (low / good as f32, high / good as f32))
     }
 }

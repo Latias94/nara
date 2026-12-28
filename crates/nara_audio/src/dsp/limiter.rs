@@ -139,6 +139,12 @@ impl EffectBuilder for LookaheadLimiterBuilder {
     type Handle = LookaheadLimiterHandle;
 
     fn build(self) -> (Box<dyn Effect>, Self::Handle) {
+        let (processor, handle) = self.processor();
+        (Box::new(processor), handle)
+    }
+}
+impl LookaheadLimiterBuilder {
+    pub(crate) fn processor(self) -> (LookaheadLimiter, LookaheadLimiterHandle) {
         let (writer, reader) = command_writer_and_reader();
         let meter = Arc::new(AtomicU32::new(0));
         let mix = f64::from(self.mix);
@@ -165,7 +171,7 @@ impl EffectBuilder for LookaheadLimiterBuilder {
             commands: writer,
             meter,
         };
-        (Box::new(effect), handle)
+        (effect, handle)
     }
 }
 
@@ -183,7 +189,7 @@ pub(crate) const fn memory_bytes() -> usize {
         + MAX_LOOKAHEAD_FRAMES * size_of::<f64>()
 }
 
-struct LookaheadLimiter {
+pub(crate) struct LookaheadLimiter {
     settings: Option<LookaheadLimiterSettings>,
     commands: CommandReader<Update>,
     meter: Arc<AtomicU32>,
@@ -203,6 +209,16 @@ struct LookaheadLimiter {
 }
 
 impl LookaheadLimiter {
+    pub(crate) fn delay(&self) -> u32 {
+        if self.settings.is_some() {
+            self.delay_frames as u32
+        } else {
+            0
+        }
+    }
+    pub(crate) fn reduction(&self) -> f32 {
+        f32::from_bits(self.meter.load(Ordering::Relaxed))
+    }
     fn configure(&mut self, reset: bool) {
         let Some(settings) = self.settings else {
             self.history.clear();

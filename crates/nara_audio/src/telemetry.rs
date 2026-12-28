@@ -18,6 +18,7 @@ pub struct AudioBusKey(pub u16);
 pub struct ConcurrencyGroupId(pub u16);
 
 #[derive(Debug, Clone, Copy, PartialEq, Default)]
+#[cfg_attr(feature = "authoring", derive(serde::Serialize, serde::Deserialize))]
 pub enum MasteringProfile {
     #[default]
     ProductionSafe,
@@ -226,13 +227,66 @@ impl AudioCausalSnapshot {
 }
 
 impl AudioMixer {
-    /// Live publication begins when the renderer owns the mix graph.
+    /// Output, command and mastering measurements from the main-track renderer.
     pub fn causal_snapshot(&self) -> AudioCausalSnapshot {
-        AudioCausalSnapshot::unavailable()
+        let device = self.backend_diagnostics();
+        let render = self.render_control();
+        let master = render.meter();
+        let mut realtime = render.snapshot();
+        if device.context_state.is_some() {
+            realtime.underruns = Some(device.underrun_count);
+            realtime.underrun_frames = Some(device.underrun_frames);
+            realtime.buffered_frames = Some(device.buffered_frames as u32);
+            realtime.target_buffer_frames = Some(device.target_buffer_frames as u32);
+        }
+        AudioCausalSnapshot {
+            available: true,
+            audio_epoch: Some(render.epoch()),
+            transport: AudioTransportSnapshot {
+                sample_rate: render.sample_rate(),
+                rendered_frame: master.rendered_frame,
+                estimated_latency_ms: device.estimated_output_latency_ms.map(|v| v as f32),
+                estimated_audible_frame: device.estimated_output_latency_ms.map(|ms| {
+                    master
+                        .rendered_frame
+                        .saturating_sub((ms * render.sample_rate() as f64 / 1000.).round() as u64)
+                        .saturating_sub(master.limiter_delay_frames as u64)
+                        .saturating_sub(self.graph_latency_frames())
+                }),
+            },
+            profile: self.mastering_profile(),
+            master,
+            realtime,
+            voices: self.voice_totals().voices,
+            rollback: self.rollback,
+            acoustics: self.acoustics,
+            music: self
+                .music
+                .upgrade()
+                .map(|m| m.snapshot())
+                .unwrap_or_default(),
+        }
     }
 
-    /// Lookup uses the monotonic decision event ID, never a recycled slot number.
-    pub fn causal_why(&self, _target_id: u64) -> Option<AudioWhyDecision> {
-        None
+    /// Accepts an admission event ID or a live graph key from [Self::sidechain_target_id].
+    pub fn causal_why(&self, target_id: u64) -> Option<AudioWhyDecision> {
+        if target_id >> 63 != 0 {
+            return self.sidechain_why(target_id);
+        }
+        self.voice_decisions()
+            .into_iter()
+            .find(|d| d.request_id == target_id)
+            .map(|decision| {
+                let (group_limit, active_in_group) = self.decision_group(decision.group);
+                AudioWhyDecision::Voice {
+                    event_id: target_id,
+                    requested_frame: decision.render_frame,
+                    decision,
+                    group_limit,
+                    active_in_group,
+                    candidate_gain_db: (decision.effective_gain > 0.)
+                        .then(|| 20. * decision.effective_gain.log10()),
+                }
+            })
     }
 }

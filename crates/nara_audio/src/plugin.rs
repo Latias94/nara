@@ -95,7 +95,10 @@ impl Plugin for AudioPlugin {
 
     fn build(&self, app: &mut App) -> Result<(), PluginError> {
         let mixer = if self.device {
-            AudioMixer::new()
+            AudioMixer::new().and_then(|mut mixer| {
+                mixer.set_mastering_profile(crate::MasteringProfile::ProductionSafe)?;
+                Ok(mixer)
+            })
         } else {
             AudioMixer::mock()
         };
@@ -104,6 +107,8 @@ impl Plugin for AudioPlugin {
             message: error.to_string(),
         })?;
         setup_audio(app.world_mut()?, mixer);
+        app.world_mut()?
+            .init_resource::<nara_app::PlatformLifecycleBridge>();
         app.register_fixed_checkpoint_for_plugin::<crate::AudioPlayer>(AUDIO_PLUGIN_ID)
             .map_err(|error| PluginError::SetupFailed {
                 plugin: AUDIO_PLUGIN_ID,
@@ -152,6 +157,7 @@ impl Plugin for AudioPlugin {
         app.add_systems(
             CoreStage::Last,
             (
+                crate::backend::update_output,
                 crate::music::start_music_deck.in_set(MusicDeckSet::Start),
                 advance_realtime_clock,
                 update_realtime_players.in_set(AudioSpatialSet),
@@ -259,6 +265,11 @@ fn sync_gameplay_pause(
 fn advance_gameplay_clock(time: Res<FixedTime>, mut mixer: ResMut<AudioMixer>) {
     mixer.pause_gameplay(false);
     mixer.advance_clock(time.delta(), AudioClockMode::Gameplay);
+    // Exact headless steps omit First and Last. Each step supplies its own output
+    // interval instead of a display boundary, including inside an exact batch.
+    if time.is_exact_frame() {
+        mixer.advance_clock(time.delta(), AudioClockMode::Realtime);
+    }
 }
 
 fn advance_realtime_clock(time: Res<RealTime>, mut mixer: ResMut<AudioMixer>) {

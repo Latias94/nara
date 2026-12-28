@@ -10,7 +10,7 @@ pub(crate) struct CallbackCounts {
     pub reallocations: usize,
 }
 thread_local! {
-    static COUNTS: Cell<Option<CallbackCounts>> = const { Cell::new(None) };
+    pub(crate) static COUNTS: Cell<Option<CallbackCounts>> = const { Cell::new(None) };
     pub(crate) static CALLBACK_ALLOCATIONS: Cell<Option<usize>> = const { Cell::new(None) };
 }
 

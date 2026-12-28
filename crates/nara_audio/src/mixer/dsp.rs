@@ -30,6 +30,7 @@ impl AudioMixer {
     /// While waiting for preparation, buses pass dry audio and reverb returns stay silent.
     pub fn sync_dsp(&mut self) -> Result<(), AudioError> {
         self.reap_dsp();
+        let revision = self.render_control().stamp(0).format_revision;
         let format = self.master.effects.budget().format();
         self.master.effects.discard_stale_pending(format);
         self.sends.discard_stale_pending(format);
@@ -51,22 +52,32 @@ impl AudioMixer {
             });
             return Err(error);
         }
+        if let Err(error) = self.sync_graph() {
+            self.dsp_error.get_or_insert_with(|| error.to_string());
+            return Err(error);
+        }
         self.master.effects.reprepare(format, || None);
         for bus in self.buses.values_mut() {
             bus.mix.effects.reprepare(format, || None);
         }
         self.sends.reprepare(format);
+        self.render_control().prepared(revision);
         self.dsp_error = None;
         Ok(())
     }
 
     pub(super) fn reap_dsp(&self) {
+        self.reap_voices();
+        self.graph_sender.reap();
+        if let Some(g) = &self.graph {
+            g.updates.reap();
+            for m in g.auxes.values() {
+                m.effects.reap();
+            }
+        }
         self.master.effects.reap();
-        self.master.fader.reap();
         for bus in self.buses.values() {
             bus.mix.effects.reap();
-            bus.mix.fader.reap();
-            bus.voices.reap();
         }
         self.sends.reap();
     }
@@ -90,6 +101,10 @@ impl AudioMixer {
             settings.validate()?;
         }
         self.master_limiter.set_settings(settings);
+        self.profile = settings.map_or(
+            crate::MasteringProfile::Measurement,
+            crate::MasteringProfile::Custom,
+        );
         Ok(())
     }
 
@@ -114,6 +129,29 @@ impl AudioMixer {
         settings: LookaheadLimiterSettings,
     ) -> Result<(), AudioError> {
         settings.validate()?;
+        if self.graph.is_some()
+            && self
+                .bus_limiter(bus, index)
+                .and_then(|h| h.settings())
+                .is_some_and(|s| s.lookahead_ms != settings.lookahead_ms)
+        {
+            // A latency edit changes the delay on every converging edge.
+            let mut source = self.live_source();
+            let effects = if *bus == AudioBusId::MASTER {
+                &mut source.master.effects
+            } else if let Some(aux) = source.auxes.iter_mut().find(|a| a.name == bus.as_str()) {
+                &mut aux.effects
+            } else {
+                &mut source
+                    .buses
+                    .iter_mut()
+                    .find(|b| b.name == bus.as_str())
+                    .unwrap()
+                    .effects
+            };
+            effects[index] = BusEffectConfig::LookaheadLimiter(settings);
+            return self.install_graph(super::AudioMixGraph::compile(&source)?);
+        }
         self.effect_control(bus, index)?
             .set_limiter_settings(settings)
             .ok_or_else(|| AudioError::NotALimiter {

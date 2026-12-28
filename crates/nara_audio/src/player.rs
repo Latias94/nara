@@ -380,6 +380,10 @@ type ReverbZoneQuery = (
 pub struct AudioPlayerUpdate<'w, 's> {
     commands: Commands<'w, 's>,
     mixer: ResMut<'w, AudioMixer>,
+    acoustic_budget: Res<'w, crate::AudioAcousticBudget>,
+    acoustic_cache: Res<'w, crate::acoustics::AcousticCache>,
+    blends:
+        Local<'s, std::collections::HashMap<Entity, crate::ZoneBlend<{ crate::MAX_SEND_TRACKS }>>>,
     budget: Res<'w, AudioVoiceBudget>,
     diagnostics: ResMut<'w, AudioVoiceDiagnostics>,
     live: ResMut<'w, PhysicalVoices>,

@@ -163,16 +163,14 @@ fn wave6_loc_table_audiomix_and_nimg_v1_cook_and_pack_end_to_end() {
         assets.join("main.audiomix.ron"),
         r#"AudioMixSource(
     version: 1,
-    master_volume: 1.0,
-    master_limiter: Some((
+    master: (volume: 1.0, profile: Some(Custom((
         ceiling_db: -0.5,
         lookahead_ms: 5.0,
         attack_ms: 2.0,
         release_ms: 60.0,
         enabled: true,
-    )),
-    master_effects: [],
-    sends: [
+    ))), effects: []),
+    reverb_sends: [
         (name: "room", config: (feedback: 0.5, damping: 0.4, stereo_width: 1.0, pre_filter_hz: None, gain: 0.8)),
     ],
     buses: [
@@ -712,4 +710,209 @@ fn tilemap_terrain_intent_cooks_validates_and_matches_editor_preview_bit_for_bit
     bad_terrain_intent.set_terrain(0, Some(TileTerrainId(2)));
     write_scene(&map, &bad_terrain_intent);
     assert!(cook_project(project, ProjectTrust::Untrusted, || false, |_| {}).is_err());
+}
+
+#[test]
+fn namx_graph_fingerprint_invalidates_a_warm_pre_graph_cache_entry() {
+    use nara_asset::{
+        AUDIO_MIX_IMPORTER, AssetMeta, ImportContext, ImportedBundle, ImporterRegistry,
+        cook::ImportCache,
+    };
+    let temp = tempfile::tempdir().unwrap();
+    let cache = ImportCache::new(temp.path()).unwrap();
+    let mut old = ImporterRegistry::default();
+    old.register_limited_path_independent_adapter_with_extensions(
+        AUDIO_MIX_IMPORTER,
+        "nara.audio-mix.namx.v1",
+        nara_audio::MAX_AUDIO_MIX_SOURCE_BYTES,
+        nara_asset::AUDIO_MIX_EXTENSIONS,
+        |_, c| {
+            Ok(ImportedBundle::primary_only(
+                c.source_id(),
+                NpakEntryKind::AudioMix,
+                b"stale".to_vec(),
+                vec![],
+            ))
+        },
+    )
+    .unwrap();
+    let meta = AssetMeta::from_ron(format!(
+        r#"(id:"{ENTRY}", importer:"nara.audio-mix", settings:())"#
+    ))
+    .unwrap();
+    let ctx = ImportContext::new(&meta, "test");
+    let src = b"(version:1)";
+    let current = default_importers().unwrap();
+    assert_eq!(
+        current.get(AUDIO_MIX_IMPORTER).unwrap().version(),
+        "nara.audio-mix.graph.namx.v1"
+    );
+    for (registry, expected, valid) in [
+        (&old, false, false),
+        (&old, true, false),
+        (&current, false, true),
+        (&current, true, true),
+    ] {
+        let (bundle, hit) = cache.get_or_import_bundle(registry, src, &ctx).unwrap();
+        assert_eq!(hit, expected);
+        assert_eq!(
+            nara_audio::AudioMixAsset::from_cooked(&bundle.primary().bytes).is_ok(),
+            valid
+        );
+    }
+}
+#[test]
+fn namx_streaming_links_are_codec_checked_and_only_stream_exclusive_links_bypass_pcm_limit() {
+    use nara_asset::AssetProductRef;
+    use nara_audio::AudioMixAsset;
+    let temp = tempfile::tempdir().unwrap();
+    let root = temp.path();
+    let assets = root.join("assets");
+    fs::create_dir(&assets).unwrap();
+    fs::write(
+        root.join("nara.toml"),
+        format!(
+            "[project]\nname='Music'\nversion='0.1.0'\n[delivery]\nscenes=[]\nassets=['{ENTRY}']\n"
+        ),
+    )
+    .unwrap();
+    for (name, id, importer) in [
+        ("mix.audiomix.ron", ENTRY, "nara.audio-mix"),
+        ("long.ogg", PNG, "nara.audio"),
+        ("short.wav", MATERIAL, "nara.audio"),
+    ] {
+        fs::write(
+            assets.join(format!("{name}.meta")),
+            format!(r#"(id:"{id}",importer:"{importer}",settings:())"#),
+        )
+        .unwrap();
+    }
+    fs::write(
+        assets.join("long.ogg"),
+        include_bytes!("../../fixtures/long-stream.ogg"),
+    )
+    .unwrap();
+    fs::write(
+        assets.join("short.wav"),
+        include_bytes!("../../fixtures/cue.wav"),
+    )
+    .unwrap();
+    let source = |id: &str, mode: &str| {
+        format!(
+            r#"(version:1,music:Some((stems:[(name:"bed",clip:"{id}",mode:Streaming)],stingers:[(name:"cue",clip:"{id}",mode:{mode})])))"#
+        )
+    };
+    let cook = |id: &str, mode: &str| {
+        fs::write(assets.join("mix.audiomix.ron"), source(id, mode)).unwrap();
+        cook_project(root, ProjectTrust::Untrusted, || false, |_| {})
+    };
+    for hits in [0, 2] {
+        let report = cook(PNG, "Streaming").unwrap();
+        assert_eq!(report.cache_hits, hits);
+        assert_eq!(report.assets, 2);
+    }
+    for (id, mode, message) in [
+        (PNG, "Resident", "static PCM"),
+        (MATERIAL, "Streaming", "Ogg Vorbis"),
+        (UNUSED, "Streaming", UNUSED),
+    ] {
+        let err = cook(id, mode).err().unwrap().to_string();
+        assert!(err.contains(message), "{err}");
+    }
+    assert!(cook(ENTRY, "Streaming").is_err());
+    let owner = AssetProductRef::primary(ENTRY.parse().unwrap());
+    for id in [PNG, ENTRY] {
+        let mix = AudioMixAsset::from_ron(&source(id, "Streaming")).unwrap();
+        let bytes = mix.encode_cooked().unwrap();
+        let deps = mix.audio_dependencies();
+        assert_eq!(deps.len(), 1);
+        let validate = |deps: &[_]| {
+            crate::external_importer::validate_product_payload(
+                owner,
+                NpakEntryKind::AudioMix,
+                &bytes,
+                deps,
+            )
+        };
+        assert!(validate(&[]).is_err());
+        assert_eq!(validate(&deps).is_ok(), id != ENTRY);
+    }
+}
+#[test]
+fn namx_malformed_external_and_cached_products_use_the_authoring_compiler() {
+    use nara_asset::{AssetProductRef, ImportedBundle, ImporterRegistry};
+    use nara_audio::AudioMixAsset;
+    let owner = AssetProductRef::primary(ENTRY.parse().unwrap());
+    for oversized in [false, true] {
+        let src = r#"(version:1,buses:[(name:"aa",parent:"bb"),(name:"bb",parent:"master")])"#;
+        let mut bytes = AudioMixAsset::from_ron(src)
+            .unwrap()
+            .encode_cooked()
+            .unwrap();
+        let bad = if oversized {
+            bytes[15..17].copy_from_slice(&129u16.to_le_bytes());
+            format!(
+                "(version:1,buses:[{}])",
+                (0..129)
+                    .map(|i| format!(r#"(name:"b{i}"),"#))
+                    .collect::<String>()
+            )
+        } else {
+            let pos = bytes.windows(2).position(|w| w == b"bb").unwrap();
+            bytes[pos..pos + 2].copy_from_slice(b"aa");
+            src.replace("parent:\"bb\"", "parent:\"aa\"")
+        };
+        let error = AudioMixAsset::from_ron(&bad).unwrap_err().to_string();
+        assert_eq!(
+            AudioMixAsset::from_cooked(&bytes).unwrap_err().to_string(),
+            error
+        );
+        assert!(
+            crate::external_importer::validate_product_payload(
+                owner,
+                NpakEntryKind::AudioMix,
+                &bytes,
+                &[]
+            )
+            .unwrap_err()
+            .to_string()
+            .contains(&error)
+        );
+        let temp = tempfile::tempdir().unwrap();
+        let root = temp.path();
+        let assets = root.join("assets");
+        fs::create_dir(&assets).unwrap();
+        fs::write(root.join("nara.toml"),format!("[project]\nname='Graph'\nversion='0.1.0'\n[delivery]\nscenes=[]\nassets=['{ENTRY}']\n")).unwrap();
+        fs::write(assets.join("mix.audiomix.ron"), bad).unwrap();
+        fs::write(
+            assets.join("mix.audiomix.ron.meta"),
+            format!(r#"(id:"{ENTRY}",importer:"nara.audio-mix",settings:())"#),
+        )
+        .unwrap();
+        let mut injected = ImporterRegistry::new();
+        injected
+            .register_limited_path_independent_adapter_with_extensions(
+                nara_asset::AUDIO_MIX_IMPORTER,
+                "nara.audio-mix.graph.namx.v1",
+                nara_audio::MAX_AUDIO_MIX_SOURCE_BYTES,
+                nara_asset::AUDIO_MIX_EXTENSIONS,
+                move |_, ctx| {
+                    Ok(ImportedBundle::primary_only(
+                        ctx.source_id(),
+                        NpakEntryKind::AudioMix,
+                        bytes.clone(),
+                        vec![],
+                    ))
+                },
+            )
+            .unwrap();
+        for reg in [injected, default_importers().unwrap()] {
+            let err =
+                cook_project_with_importers(root, ProjectTrust::Untrusted, reg, || false, |_| {})
+                    .err()
+                    .unwrap()
+                    .to_string();
+            assert!(err.contains(&error), "{err}");
+        }
+    }
 }

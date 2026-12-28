@@ -15,7 +15,7 @@ use nara_asset::{
     register_raw_importer,
     tilemap::{MAX_TILESET_SOURCE_BYTES, TileSetAsset},
 };
-use nara_audio::register_audio_importer;
+use nara_audio::{register_audio_importer, register_audio_mix_importer};
 use nara_sprite_anim::MAX_SPRITE_ANIMATION_SOURCE_BYTES;
 
 use nara_asset::cooked::NpakEntryKind;
@@ -75,7 +75,7 @@ pub(in crate::delivery) fn registry() -> Result<ImporterRegistry, ImportError> {
     #[cfg(feature = "3d")]
     nara_nav_bake::register_nav_3d_importer(&mut importers)?;
     register_audio_importer(&mut importers)?;
-    nara_audio::register_audio_mix_importer(&mut importers)?;
+    register_audio_mix_importer(&mut importers)?;
     nara_content::loc::register_localization_importer(&mut importers)?;
     nara_content::table::register_data_table_importer(&mut importers)?;
     nara_narrative::register_dialogue_importer(&mut importers)?;

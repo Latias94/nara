@@ -78,25 +78,35 @@ fn mock_stream_repeats_pcm_positions_and_finish_at_identical_ticks() {
 fn renderer_rejects_a_pending_chain_at_the_wrong_rate_until_mixer_sync() {
     let mut mixer = AudioMixer::mock().unwrap();
     let mix = AudioMixAsset::try_from(AudioMixSource {
-        master_effects: vec![BusEffectConfig::Delay {
-            delay_seconds: 0.001,
-            feedback: 0.0,
-            damping_hz: None,
-            mix: 1.0,
-        }],
+        master: crate::MasterDef {
+            effects: vec![BusEffectConfig::Delay {
+                delay_seconds: 0.001,
+                feedback: 0.0,
+                damping_hz: None,
+                mix: 1.0,
+            }],
+            ..Default::default()
+        },
         ..Default::default()
     })
     .unwrap();
     mixer.apply_mix(&mix).unwrap(); // Prepared at 48 kHz, with no render callback yet.
     mixer.backend.mock_renderer().on_change_sample_rate(32_000);
+    use crate::realtime::FormatState;
+    assert_eq!(
+        mixer.render_control().format_state(),
+        FormatState::AwaitingDsp
+    );
     play(&mut mixer, 32_000, [Frame::from_mono(0.5); 256]);
     let mut dry = [0.0; 32];
     render(&mut mixer, &mut dry);
     assert_eq!(dry[30], 0.5); // The pending 48 kHz chain was neither adopted nor resized.
 
     mixer.sync_dsp().unwrap();
+    assert_eq!(mixer.render_control().format_state(), FormatState::Prepared);
     let mut wet = [0.0; 128];
     render(&mut mixer, &mut wet);
+    assert_eq!(mixer.render_control().format_state(), FormatState::Running);
     assert_eq!(&wet[..64], &[0.0; 64]);
     assert_eq!(&wet[64..], &[0.5; 64]); // The control thread prepared a 32-frame delay.
 
@@ -113,12 +123,15 @@ fn renderer_rejects_a_pending_chain_at_the_wrong_rate_until_mixer_sync() {
 fn automatic_dsp_sync_reports_the_first_failure_until_the_format_recovers() {
     let mut mixer = AudioMixer::mock().unwrap();
     let mix = AudioMixAsset::try_from(AudioMixSource {
-        master_effects: vec![BusEffectConfig::Delay {
-            delay_seconds: 1.0,
-            feedback: 0.0,
-            damping_hz: None,
-            mix: 1.0,
-        }],
+        master: crate::MasterDef {
+            effects: vec![BusEffectConfig::Delay {
+                delay_seconds: 1.0,
+                feedback: 0.0,
+                damping_hz: None,
+                mix: 1.0,
+            }],
+            ..Default::default()
+        },
         ..Default::default()
     })
     .unwrap();
@@ -151,12 +164,15 @@ fn high_pass_stays_bounded_when_swept_away_from_nyquist_at_32_khz() {
     let mut mixer = AudioMixer::mock().unwrap();
     mixer.backend.mock_renderer().on_change_sample_rate(32_000);
     let mix = AudioMixAsset::try_from(AudioMixSource {
-        master_effects: vec![BusEffectConfig::Filter {
-            mode: FilterMode::HighPass,
-            cutoff_hz: 20_000.0,
-            resonance: 0.0,
-            mix: 1.0,
-        }],
+        master: crate::MasterDef {
+            effects: vec![BusEffectConfig::Filter {
+                mode: FilterMode::HighPass,
+                cutoff_hz: 20_000.0,
+                resonance: 0.0,
+                mix: 1.0,
+            }],
+            ..Default::default()
+        },
         ..Default::default()
     })
     .unwrap();
@@ -188,13 +204,16 @@ fn high_pass_stays_bounded_when_swept_away_from_nyquist_at_32_khz() {
 fn master_filter_and_send_return_recover_after_nonfinite_and_extreme_pcm() {
     let mut mixer = AudioMixer::mock().unwrap();
     let mix = AudioMixAsset::try_from(AudioMixSource {
-        master_effects: vec![BusEffectConfig::Filter {
-            mode: FilterMode::LowPass,
-            cutoff_hz: 2_000.0,
-            resonance: 0.0,
-            mix: 1.0,
-        }],
-        sends: vec![ReverbSendDef {
+        master: crate::MasterDef {
+            effects: vec![BusEffectConfig::Filter {
+                mode: FilterMode::LowPass,
+                cutoff_hz: 2_000.0,
+                resonance: 0.0,
+                mix: 1.0,
+            }],
+            ..Default::default()
+        },
+        reverb_sends: vec![ReverbSendDef {
             name: "room".into(),
             config: ReverbSendConfig {
                 pre_filter_hz: Some(18_000.0),
@@ -245,4 +264,35 @@ fn master_filter_and_send_return_recover_after_nonfinite_and_extreme_pcm() {
         })
         .fold(0.0_f32, f32::max);
     assert!((0.0001..0.1).contains(&wet), "{wet}");
+}
+
+#[cfg(not(target_arch = "wasm32"))]
+#[test]
+fn latency_transition_and_retirement_are_heap_free_in_the_callback() {
+    use crate::test_allocations::{CallbackCounts, measure_callback};
+    let mut mixer = AudioMixer::mock().unwrap();
+    let flat = AudioMixAsset::try_from(AudioMixSource::default()).unwrap();
+    let mut source = AudioMixSource::default();
+    source
+        .master
+        .effects
+        .push(BusEffectConfig::LookaheadLimiter(
+            LookaheadLimiterSettings {
+                lookahead_ms: 20.,
+                ..Default::default()
+            },
+        ));
+    let delayed = AudioMixAsset::try_from(source).unwrap();
+    let mut samples = [0.; 128];
+    play(&mut mixer, 48_000, [Frame::from_mono(0.25); 12_000]);
+    for mix in [&flat, &delayed, &flat] {
+        mixer.apply_mix(mix).unwrap();
+        let counts = measure_callback(|| {
+            for _ in 0..60 {
+                render(&mut mixer, &mut samples);
+            }
+        });
+        assert_eq!(counts, CallbackCounts::default());
+        assert!((samples[127] - 0.25).abs() < 1e-5);
+    }
 }

@@ -291,9 +291,10 @@ fn direct_renderer_completion_without_any_reported_delta_does_not_restart() {
         .spawn(AudioPlayer::new(clip).with_virtualization(VoiceVirtualization::Virtualize))
         .id();
     world.run_system_once(update_audio_players).unwrap();
-    world
-        .resource_mut::<AudioMixer>()
-        .advance_clock(IMPULSE_DURATION * 3, AudioClockMode::Gameplay);
+    let mut mixer = world.resource_mut::<AudioMixer>();
+    mixer.advance_clock(IMPULSE_DURATION * 3, AudioClockMode::Gameplay);
+    assert_eq!(mixer.master_meter().rendered_frame, 0);
+    mixer.advance_clock(IMPULSE_DURATION * 3, AudioClockMode::Realtime);
     for _ in 0..2 {
         world.run_system_once(update_audio_players).unwrap();
         assert!(world.get::<AudioPlayback>(e).unwrap().is_finished());
