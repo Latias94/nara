@@ -293,7 +293,7 @@ fn tool_list_is_exact_and_below_eight_kib() {
         json!({}),
     );
     println!("tools/list with escaped ID: {long_id_bytes} bytes including LF");
-    assert!(long_id_bytes <= 8_185, "{long_id_bytes}");
+    assert_eq!(long_id_bytes, 8_185);
     assert_eq!(long_id_response["id"], "\u{0001}".repeat(256));
     let compact = long_id_response["result"]["tools"].as_array().unwrap();
     assert!(compact.iter().all(|tool| tool.get("description").is_none()));
@@ -306,7 +306,7 @@ fn tool_list_is_exact_and_below_eight_kib() {
     assert_eq!(full["result"], response["result"]);
     let next = critical + "e";
     let (size, fallback) = request(&mut session, json!(next), "tools/list", json!({}));
-    assert!(size < 8_192);
+    assert_eq!(size, 7_596);
     assert_eq!(fallback["id"], next);
     assert_eq!(fallback["result"], long_id_response["result"]);
     assert_eq!(compact.len(), tools.len());
@@ -1458,4 +1458,54 @@ fn inspect_preserves_ambiguous_graph_paths() {
         "{}",
         result.value
     );
+}
+
+#[test]
+fn wave113_trusted_list_and_fault_admission() {
+    let trusted = McpOptions {
+        trusted: true,
+        editor_ipc: false,
+    };
+    let mut session = Session::new(Path::new("."), &trusted, None);
+    session.lifecycle = Lifecycle::Ready;
+    let critical = "\u{0001}".repeat(157) + "abcd";
+    for (id, expected) in [
+        (json!(1), 7240),
+        (json!(critical), 8187),
+        (json!("\u{0001}".repeat(256)), 8181),
+    ] {
+        assert_eq!(
+            request(&mut session, id, "tools/list", json!({})).0,
+            expected
+        );
+    }
+    let untrusted = McpOptions::default();
+    for id in [
+        "test.surface_lost",
+        "test.device_lost",
+        "test.application_suspend",
+        "test.application_resume",
+        "test.audio_interrupted",
+        "test.audio_resume",
+        "test.memory_pressure",
+    ] {
+        for args in [
+            json!({"op":"action","action_id":id}),
+            json!({"op":"action","action":{"action_id":id}}),
+            json!({"op":"step_fixed","actions":[{"action_id":"game.ok"},{"action_id":id}]}),
+            json!({"op":"step_until","actions":[{"action_id":id}]}),
+        ] {
+            assert!(Tool::Run.access_denial(&trusted, &args).is_none());
+            assert_eq!(
+                Tool::Run.access_denial(&untrusted, &args).unwrap().value["diagnostics"][0]["code"],
+                "nara.mcp.trust_required"
+            );
+        }
+    }
+    assert!(
+        Tool::Run
+            .access_denial(&untrusted, &json!({"op":"action","action_id":"test.jump"}))
+            .is_none()
+    );
+    assert_eq!(rpc::call_cap(true, false), 16384);
 }

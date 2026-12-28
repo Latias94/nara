@@ -82,6 +82,27 @@ fn managed_peer() {
             continue;
         }
         let response = match wire::decode_request(&frame).unwrap() {
+            SessionRpcRequest::Observe(q) if q.filter.causal.is_some() => {
+                let c = q.filter.causal.unwrap();
+                let rows = vec![
+                    json!({"node_id":u64::MAX,"rank":1234,"eligible":true,"rect":[1,2,3,4]});
+                    128
+                ];
+                let section = json!({"available":true,"generations":[1,2,3,4,5],"why":{"target_id":42,"reason":3,"rect":[1,2,3,4],"candidates":rows},"history":rows,
+                    "password":SECRETS[0],"ime":{"preedit":SECRETS[1],"commit":SECRETS[2]},"clipboard":SECRETS[3],"key":SECRETS[4],"preview":SECRETS[5],"device":SECRETS[6],"path":SECRETS[7]});
+                let data = match c.domain {
+                    CausalDomain::Input => json!({"input":section}),
+                    CausalDomain::Lifecycle => json!({"lifecycle":section}),
+                    _ => section,
+                };
+                SessionRpcResponse::Observe(ObserveResponse {
+                    stamp,
+                    view: q.view,
+                    truncated: false,
+                    total_items: 128,
+                    data,
+                })
+            }
             SessionRpcRequest::Observe(q) if q.view == ObserveView::Ai => {
                 SessionRpcResponse::Observe(ObserveResponse {
                     stamp,
@@ -567,4 +588,75 @@ fn play_artifacts_hold_exclusive_active_lease_until_last_arc_drops() {
     // Dropping the final Arc releases `.active` before removing the staging directory.
     drop(reused);
     assert!(!dir_path.exists());
+}
+
+const SECRETS: [&str; 8] = [
+    "password_113",
+    "preedit_113",
+    "commit_113",
+    "clipboard_113",
+    "key_113",
+    "debug_113",
+    "device_113",
+    "path_113",
+];
+#[test]
+fn wave113_causal_wire_and_pre_store_privacy() {
+    let root = tempfile::tempdir().unwrap();
+    let options = McpOptions::default();
+    let mut session = managed(root.path(), &options);
+    let id = "\u{0001}".repeat(256);
+    for (view, domain) in [
+        ("audio", "audio"),
+        ("ui", "ui"),
+        ("status", "input"),
+        ("status", "lifecycle"),
+        ("perf", "input"),
+        ("perf", "lifecycle"),
+    ] {
+        for (detail, limit) in [("summary", 4096), ("focused", 8191)] {
+            let call=Call::parse(json!({"jsonrpc":"2.0","id":id,"method":"tools/call","params":{"name":"nara_observe","arguments":{"detail":detail,"view":view,"filter":{"causal":{"domain":domain,"mode":"why","target_id":42}}}}})).ok().unwrap();
+            let mut bytes = Vec::new();
+            session
+                .handle(
+                    call,
+                    &AtomicBool::new(false),
+                    &AtomicBool::new(false),
+                    &mut bytes,
+                )
+                .unwrap();
+            assert_eq!(bytes.last(), Some(&10));
+            assert!(bytes.len() <= limit);
+            let wire: Value = serde_json::from_slice(&bytes).unwrap();
+            assert_eq!(wire["id"], id);
+            let text = wire["result"]["content"][0]["text"].as_str().unwrap();
+            let result: Value = serde_json::from_str(text).unwrap();
+            assert_eq!(result["truncated"], true, "{result}");
+            assert_eq!(result["total_items"], 128);
+            let section = result["data"].get(domain).unwrap_or(&result["data"]);
+            assert_eq!(section["why"]["reason"], 3);
+            assert_eq!(section["why"]["rect"], json!([1, 2, 3, 4]));
+            assert_eq!(section["generations"], json!([1, 2, 3, 4, 5]));
+            let mut stored = String::new();
+            loop {
+                let page = session
+                    .ops
+                    .read_report_page(
+                        result["report_id"].as_str().unwrap(),
+                        None,
+                        stored.len(),
+                        4096,
+                    )
+                    .unwrap();
+                stored.push_str(&page.chunk);
+                if !page.has_more {
+                    break;
+                }
+            }
+            assert!(stored.contains("candidates"));
+            for secret in SECRETS {
+                assert!(!text.contains(secret) && !stored.contains(secret));
+            }
+        }
+    }
 }

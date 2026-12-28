@@ -19,6 +19,76 @@ GIT_SOURCE = "git+https://github.com/fret-ui/fret"
 PINNED_SOURCE = f"{GIT_SOURCE}?rev={PIN}#{PIN}"
 
 
+class Wave113DependencyBoundaryTests(unittest.TestCase):
+    def test_normal_and_build_edges_only(self):
+        for owner, bad in {
+            "nara_window": ["nara_ui"], "nara_audio": ["wgpu", "winit", "nara_net", "fret-core"],
+            "nara_input": ["nara_dev_protocol", "nara_render_core", "nara_audio", "nara_save"],
+            "nara_cook": ["nara_dev_runtime"], "nara_dev_runtime": ["wgpu", "winit"],
+        }.items():
+            for package in bad:
+                def graph(flag, name, *args, edges):
+                    self.assertEqual((flag, args, edges), ("-p", ("--all-features", "--target", "all"), "normal,build"))
+                    return {package} if name == owner else set()
+                with self.subTest(owner=owner, package=package), patch.object(check_boundaries, "packages", graph):
+                    with self.assertRaisesRegex(SystemExit, package):
+                        check_boundaries.check_wave113_dependencies()
+
+    def test_cook_protocol_and_audio_dev_deps(self):
+        def graph(flag, name, *args, edges):
+            if name == "nara_cook":
+                return {"nara_dev_protocol"}
+            return {"winit"} if name == "nara_audio" and "dev" in edges else set()
+        with patch.object(check_boundaries, "packages", graph):
+            check_boundaries.check_wave113_dependencies()
+
+
+class Wave113LifecycleBoundaryTests(unittest.TestCase):
+    def test_shipping_graph_mutations(self):
+        for profile in ("headless", "2d", "3d", "full-2d", "full-3d", "desktop", "web"):
+            for name in ("nara_dev_protocol", "nara_dev_runtime"):
+                with self.assertRaises(SystemExit):
+                    check_boundaries.check_play_graph({name: set()}, ("--features", profile))
+            for feature in ("dev-agent", "supervised-play", "dev-runtime", "ui-inspect"):
+                with self.assertRaises(SystemExit):
+                    check_boundaries.check_play_graph({"nara": {feature}}, ("--features", profile))
+
+    def test_native_full_profiles_exclude_browser_bindings(self):
+        for profile in ("full-2d", "full-3d"):
+            bans = re.compile(check_boundaries.shipping_profile_bans(())[profile])
+            with patch.object(check_boundaries, "resolved_features", return_value={"web-sys": set()}):
+                with self.assertRaisesRegex(SystemExit, "web-sys"):
+                    check_boundaries.check_shipping_profile_selection(profile, bans)
+
+    def test_rtrb_identity(self):
+        for path in check_boundaries.LOCKFILES:
+            with Path(path).open("rb") as source:
+                entries = check_boundaries.tomllib.load(source)["package"]
+            check_boundaries.check_registry_identities(path, entries)
+            entry = next(e for e in entries if e["name"] == "rtrb")
+            for change in ({"version": "0.4.0"}, {"source": "git+file:other"}):
+                with self.assertRaisesRegex(SystemExit, "rtrb"):
+                    check_boundaries.check_registry_identities(path, [e if e != entry else {**entry, **change} for e in entries])
+
+
+class Wave113FaultInjectionBoundaryTests(unittest.TestCase):
+    def test_fault_ownership(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            for file in (*check_boundaries.FAULT_OWNERS, "crates/nara_ui/tests/input.rs"):
+                path = root / file
+                path.parent.mkdir(parents=True, exist_ok=True)
+                path.write_text('register("test.surface_lost");', encoding="utf-8")
+            path = root / "crates/nara_ui/src/lib.rs"
+            path.parent.mkdir(parents=True)
+            path.write_text('register("test.jump"); // "test.audio_resume"', encoding="utf-8")
+            check_boundaries.check_fault_registrations(root)
+            for fault in check_boundaries.FAULT_ACTIONS:
+                path.write_text(f'register(r#"{fault}"#);', encoding="utf-8")
+                with self.assertRaisesRegex(SystemExit, "reserved lifecycle fault"):
+                    check_boundaries.check_fault_registrations(root)
+
+
 class RetiredMaterialTokenTests(unittest.TestCase):
     def test_retired_symbols_in_sources_fixtures_and_docs(self):
         retired_materials = ("StandardMaterial3d", "Mesh2dMaterial", "Material2dBinding", "SpriteMaterialData",
@@ -1059,7 +1129,7 @@ class NetworkLockfileTests(unittest.TestCase):
         for path in check_boundaries.LOCKFILES:
             with Path(path).open("rb") as stream:
                 entries = check_boundaries.tomllib.load(stream)["package"]
-            names = {"wgpu", "verim", "wasm-bindgen", "web-sys", "js-sys"}
+            names = {"wgpu", "verim", "wasm-bindgen", "web-sys", "js-sys", "rtrb"}
             if path == "Cargo.lock":
                 for prefix in ("reelback", "baryx-"):
                     family = {e["name"] for e in entries if e["name"].startswith(prefix)}

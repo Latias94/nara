@@ -20,6 +20,46 @@ use nara_dev_protocol::session_rpc::{
 use nara_ecs::{Resource, World};
 use serde_json::{Map, Value};
 
+/// Bounded bridge from the message IDs returned by the ECS to the input ledger.
+/// A single injection (for example a key with text) can produce several messages.
+#[derive(Resource, Default)]
+pub struct SyntheticInputCorrelations {
+    messages: BTreeMap<usize, nara_input::InputCorrelationId>,
+    pub(crate) injecting: Option<nara_input::InputCorrelationId>,
+}
+impl SyntheticInputCorrelations {
+    /// The ID of the event being admitted by a custom input handler.
+    pub fn injecting(&self) -> Option<nara_input::InputCorrelationId> {
+        self.injecting
+    }
+    pub fn for_message(&self, message: usize) -> Option<nara_input::InputCorrelationId> {
+        self.messages.get(&message).copied()
+    }
+    pub fn record_message(&mut self, message: usize, id: nara_input::InputCorrelationId) {
+        self.messages.insert(message, id);
+        if self.messages.len() > nara_input::InputCorrelationLedger::CAPACITY {
+            self.messages.pop_first();
+        }
+    }
+}
+
+/// Optional outer-world snapshots for isolated test hosts and producers in a separate world.
+/// Unpublished domains fall through to their live owner. No producer internals are required.
+#[derive(Resource, Default)]
+pub struct ObservedCausality {
+    pub input: Option<(
+        nara_input::InputCausalSnapshot,
+        Option<nara_input::InputWhyDecision>,
+    )>,
+    #[cfg(feature = "ui-inspect")]
+    pub ui: Option<(nara_ui::UiCausalSnapshot, Option<nara_ui::UiWhyDecision>)>,
+    #[cfg(feature = "audio")]
+    pub audio: Option<(
+        nara_audio::AudioCausalSnapshot,
+        Option<nara_audio::AudioWhyDecision>,
+    )>,
+}
+
 /// Reports whether the initial content owned by a subsystem is ready to use.
 pub trait DevRuntimeObservationProvider: Send + Sync + 'static {
     fn content_ready(&self, world: &World) -> bool;
@@ -144,7 +184,8 @@ pub type ReplayEvent = (String, Option<u64>, Option<u64>, Vec<i64>);
 pub type ReplayObserver = fn(&World) -> Result<([u8; 32], Vec<ReplayEvent>), String>;
 
 impl DevRuntimeProviders {
-    /// Causal queries only reach an explicitly registered domain provider.
+    /// Override one built-in domain, including for fixture producers. The RPC boundary
+    /// always projects the result onto the diagnostic allowlist before serialization.
     pub fn register_causal_view(&mut self, domain: CausalDomain, handler: ObserveViewHandler) {
         self.causal_views.insert(domain, handler);
     }

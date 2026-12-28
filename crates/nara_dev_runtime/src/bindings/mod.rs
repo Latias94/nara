@@ -1,3 +1,10 @@
+// Explicit field selection keeps diagnostics independent of producer serialization and Debug.
+macro_rules! diagnostic_fields {
+    ($value:expr; $($field:ident),+ $(,)?) => {{
+        let value = &$value;
+        serde_json::json!({ $((stringify!($field)): value.$field),+ })
+    }};
+}
 use crate::DevRuntimeProviders;
 #[cfg(feature = "ai")]
 mod ai;
@@ -17,7 +24,9 @@ mod camera_why;
 mod perf;
 #[cfg(feature = "net")]
 pub use view::{ObservedNetworkTelemetry, publish_network_telemetry};
+pub(crate) mod faults;
 pub(crate) mod input;
+pub(crate) mod lifecycle;
 #[cfg(any(feature = "physics-2d", feature = "physics-3d"))]
 mod physics;
 #[cfg(any(
@@ -32,43 +41,16 @@ mod scene;
 mod sync;
 #[cfg(feature = "ui-inspect")]
 mod ui;
-/// Reserve lifecycle operations until a test host can validate and execute them.
-pub(crate) fn preflight_run(
-    op: &nara_dev_protocol::session_rpc::RunOp,
-) -> Result<(), &'static str> {
-    use nara_dev_protocol::session_rpc::{DevelopmentActionClass, RunOp, classify_dev_action};
-    let gameplay = |id: &str| {
-        if classify_dev_action(id) == DevelopmentActionClass::Gameplay {
-            Ok(())
-        } else {
-            Err("fault_injection_unavailable")
-        }
-    };
-    let inputs = match op {
-        RunOp::StepFixed {
-            inputs, actions, ..
-        }
-        | RunOp::StepUntil {
-            inputs, actions, ..
-        } => {
-            for call in actions {
-                gameplay(&call.action_id)?;
-            }
-            inputs
-        }
-        RunOp::Input { inputs } | RunOp::HostFrame { inputs } => inputs,
-        RunOp::Action { action_id, .. } => return gameplay(action_id),
-    };
-    for event in inputs {
-        input::preflight(event).map_err(|_| "synthetic_input_unavailable")?;
-    }
-    Ok(())
-}
 pub(crate) fn install(p: &mut DevRuntimeProviders) {
+    p.causal_views
+        .entry(view::CausalDomain::Input)
+        .or_insert_with(|| Arc::new(input::observe));
+    p.causal_views
+        .entry(view::CausalDomain::Lifecycle)
+        .or_insert_with(|| Arc::new(lifecycle::observe));
     #[cfg(feature = "ai")]
     ai::install(p);
-    p.input_handler
-        .get_or_insert_with(|| Arc::new(input::inject));
+
     #[cfg(feature = "scene")]
     scene::install(p);
     #[cfg(feature = "asset")]
@@ -92,18 +74,4 @@ pub(crate) fn install(p: &mut DevRuntimeProviders) {
     ))]
     picking::install(p);
 }
-#[cfg(any(
-    feature = "scene",
-    feature = "render-data",
-    feature = "net",
-    feature = "ui-inspect",
-    feature = "audio",
-    any(feature = "sprite-anim", feature = "animation"),
-    any(feature = "physics-2d", feature = "physics-3d"),
-    any(
-        feature = "picking-2d",
-        feature = "picking-3d",
-        all(feature = "render-data", feature = "physics-3d")
-    )
-))]
-mod view;
+pub(crate) mod view;

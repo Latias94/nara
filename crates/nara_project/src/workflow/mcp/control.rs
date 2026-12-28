@@ -709,7 +709,34 @@ pub(super) fn execute_rpc(
     let result = host.command_cancellable(method, args.clone(), cancel);
     let _ = host.drain_events(spool);
     match result {
-        Ok(outcome) => {
+        Ok(mut outcome) => {
+            if tool == Tool::Run {
+                // Gameplay replay arguments belong to the recording transport, not diagnostic storage.
+                if let Some(records) = outcome.value["replay_records"].as_array_mut() {
+                    for record in records {
+                        record["args"] = json!({});
+                    }
+                }
+                if let Some(inputs) = outcome.value["input_receipts"].as_array_mut() {
+                    for input in inputs {
+                        input["detail"] = Value::Null;
+                    }
+                }
+                if let Some(actions) = outcome.value["action_receipts"].as_array_mut() {
+                    for receipt in actions {
+                        receipt["error"] = Value::Null;
+                        let value = &mut receipt["value"];
+                        if value.is_object() {
+                            nara_dev_protocol::session_rpc::project_causal(value);
+                        } else if !value.is_number() && !value.is_boolean() {
+                            *value = Value::Null;
+                        }
+                    }
+                }
+                if !outcome.ok {
+                    outcome.message = Some("Run failed".into());
+                }
+            }
             let diagnostic = outcome
                 .error_code
                 .map(|code| Diagnostic::error(code, method, outcome.message.unwrap_or_default()));
@@ -722,6 +749,43 @@ pub(super) fn execute_rpc(
             ToolOutput::error("nara.mcp.cancelled", "Session request cancelled"),
             true,
         ),
+        Err(error)
+            if rpc::causal_call(tool, args)
+                || tool == Tool::Run
+                || (tool == Tool::Observe
+                    && matches!(
+                        args["view"].as_str(),
+                        None | Some("ui" | "audio" | "status" | "perf" | "snapshot")
+                    )) =>
+        {
+            let code = match &error {
+                DevSessionError::Rejected(message) => message
+                    .split_once(':')
+                    .map(|(code, _)| code)
+                    .filter(|code| {
+                        matches!(
+                            *code,
+                            "budget_too_small"
+                                | "fault_injection_unavailable"
+                                | "invalid_causal_query"
+                                | "invalid_fault_arguments"
+                                | "application_suspended"
+                                | "invalid_synthetic_input"
+                                | "synthetic_input_unavailable"
+                                | "invalid_run"
+                                | "invalid_resume"
+                                | "resume_requires_authority"
+                                | "fence_mismatch"
+                        )
+                    })
+                    .unwrap_or("request_rejected"),
+                _ => "invalid_arguments",
+            };
+            (
+                ToolOutput::error(code, "Session request rejected"),
+                is_terminal_session_error(&error),
+            )
+        }
         Err(DevSessionError::InvalidSpec(message)) => (ToolOutput::invalid(message), false),
         Err(error) => {
             let dead = is_terminal_session_error(&error);

@@ -113,7 +113,23 @@ def check_dependencies(package, forbidden, *features, edges="normal,build", requ
 DEV_PROFILES = ("dev-2d", "dev-3d")
 
 
+WAVE113_BANS = {
+    "nara_input": r"fret[-_].*|nara_(?:ui|window|render_.*|audio|save|narrative|dev_.*)|wgpu|winit",
+    "nara_window": r"nara_ui",
+    "nara_audio": r"wgpu|winit|fret[-_].*|nara_net|nara_window",
+    "nara_dev_runtime": r"wgpu|winit",
+    "nara_cook": r"wgpu|winit|nara_dev_runtime",
+}
+
+
+def check_wave113_dependencies():
+    for package, forbidden in WAVE113_BANS.items():
+        check_dependencies(package, re.compile(rf"^(?:{forbidden})$"),
+                           "--all-features", "--target", "all", edges="normal,build")
+
+
 def check_core_dependency_boundaries():
+    check_wave113_dependencies()
     no_app = re.compile(r"^nara_app$")
     for package in ("nara_reflect", "nara_asset", "nara_manifest", "nara_render_settings", "nara_dev_protocol"):
         check_dependencies(package, no_app, "--no-default-features", "--target", "all")
@@ -920,6 +936,10 @@ def check_play_graph(graph, arguments, *, development=False):
             if "nara_vfx_3d" in graph:
                 raise SystemExit(f"Unexpected 3D VFX for {' '.join(arguments)}")
     play = found & {"nara_window/supervised-play", "nara/dev-agent", "nara_render_host/dev-runtime"}
+    if not development:
+        play.update(item for item in found if item.rsplit("/", 1)[1] in {
+            "ui-inspect", "dev-agent", "supervised-play", "dev-runtime",
+        })
     play.update(DEV_SESSION_PACKAGES & graph.keys())
     if "nara_dev_protocol" in graph:
         play.add("nara_dev_protocol")
@@ -1183,7 +1203,7 @@ def check_tool_targets(root, packages):
 REGISTRY_SOURCE = "registry+https://github.com/rust-lang/crates.io-index"
 COMMON_PINS = {
     "wgpu": "30.0.2", "verim": "0.4.1", "wasm-bindgen": "0.2.130",
-    "web-sys": "0.3.107", "js-sys": "0.3.107",
+    "web-sys": "0.3.107", "js-sys": "0.3.107", "rtrb": "0.4.1",
 }
 REELBACK_PACKAGES = (*NET_CORE, "reelback-baryx", "reelback-relay", "reelback-simnet", "reelback-trace", "reelback-udp")
 BARYX_PACKAGES = ("baryx-2d", "baryx-3d", "baryx-character", "baryx-core", "baryx-foundation",
@@ -2216,6 +2236,32 @@ def read_rust_sources(directory):
     return {path: path.read_text(encoding="utf-8") for path in directory.rglob("*.rs")}
 
 
+FAULT_ACTIONS = {"test." + name for name in (
+    "surface_lost", "device_lost", "application_suspend", "application_resume",
+    "audio_interrupted", "audio_resume", "memory_pressure",
+)}
+FAULT_OWNERS = {
+    "crates/nara_dev_protocol/src/session_rpc.rs",
+    "crates/nara_dev_runtime/src/bindings/faults.rs",
+    "crates/nara_project/src/dev_session/catalog/actions.rs",
+}
+
+
+def check_fault_registrations(root=Path(".")):
+    for directory in ("src", "crates", "tools", "examples", "reference-game", "reference-game-3d"):
+        for path in (root / directory).rglob("*.rs"):
+            relative = path.relative_to(root)
+            if relative.as_posix() in FAULT_OWNERS or {"tests", "target"} & set(relative.parts):
+                continue
+            source = path.read_text(encoding="utf-8")
+            if 'test' not in source and r'\x' not in source and r'\u' not in source:
+                continue
+            for token, offset in rust_tokens(source):
+                if rust_string_value(token) in FAULT_ACTIONS:
+                    line = source.count(chr(10), 0, offset) + 1
+                    raise SystemExit(f"{relative}:{line} reserved lifecycle fault outside dev host")
+
+
 ROOT_SOURCE_LIMIT = 1_500
 CRATE_PRODUCTION_WARN = 45_000
 
@@ -2326,6 +2372,7 @@ def main(argv=None):
     check_workspace_manifests()
     check_workspace_dag_health()
     check_packaging_escapes()
+    check_fault_registrations()
     check_nextest_gpu_coverage()
     check_core_dependency_boundaries()
     check_asset_watch_boundaries()

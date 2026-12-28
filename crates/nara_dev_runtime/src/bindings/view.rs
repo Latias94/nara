@@ -47,7 +47,6 @@ pub(super) fn entities(w: &World) -> impl Iterator<Item = nara_ecs::Entity> + '_
 }
 #[cfg(any(
     feature = "scene",
-    feature = "audio",
     feature = "render-data",
     feature = "animation",
     feature = "sprite-anim",
@@ -90,4 +89,18 @@ pub(super) fn find(w: &World, id: &str) -> Result<nara_ecs::Entity, String> {
         return Err(format!("ambiguous entity {id}"));
     }
     Ok(e)
+}
+
+pub(crate) fn missing_target() -> Value {
+    json!({"available":false,"reason":"target_unavailable"})
+}
+pub(crate) fn unavailable(q: &ObserveRequest, s: SessionSampleStamp) -> ObserveResponse {
+    let domain = q.filter.causal.as_ref().unwrap().domain;
+    let absent = json!({"domain":domain,"available":false,"reason":"provider_unavailable"});
+    let data = match domain {
+        CausalDomain::Lifecycle => json!({"lifecycle":absent}),
+        CausalDomain::Input => json!({"input":absent}),
+        _ => absent,
+    };
+    response(q, s, 0, 0, data)
 }

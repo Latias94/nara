@@ -115,6 +115,21 @@ impl Tool {
         };
         let trusted = editor
             || match self {
+                Self::Run => {
+                    use nara_dev_protocol::session_rpc::{
+                        DevelopmentActionClass, classify_dev_action,
+                    };
+                    let fault = |call: &Value| {
+                        call["action_id"].as_str().is_some_and(|id| {
+                            classify_dev_action(id) == DevelopmentActionClass::LifecycleFault
+                        })
+                    };
+                    fault(args)
+                        || fault(&args["action"])
+                        || args["actions"]
+                            .as_array()
+                            .is_some_and(|calls| calls.iter().any(fault))
+                }
                 Self::Capture | Self::Checkpoint | Self::Patch => true,
                 Self::Session => matches!(
                     op,

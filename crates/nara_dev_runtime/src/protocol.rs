@@ -27,6 +27,11 @@ use crate::{DevLaunchMode, DevRuntimeProviders, SessionReadiness};
 /// The runtime boundary needed by both app-owned and window-owned event loops.
 pub trait DevRuntimeDriver {
     fn world(&self) -> &World;
+    /// Only an isolated simulation driver may opt into simulated suspend/resume.
+    /// A native window driver has no authority to manufacture OS lifecycle events.
+    fn test_simulation(&mut self) -> Option<&mut RuntimeInstance> {
+        None
+    }
     fn with_driver_scope<R>(
         &mut self,
         operation: impl FnOnce(&mut RuntimeDriverScope<'_>) -> R,
@@ -42,6 +47,9 @@ pub trait DevRuntimeDriver {
 }
 
 impl DevRuntimeDriver for RuntimeInstance {
+    fn test_simulation(&mut self) -> Option<&mut RuntimeInstance> {
+        Some(self)
+    }
     fn world(&self) -> &World {
         self.world()
     }
@@ -100,6 +108,7 @@ pub struct DevRuntimeHost {
     run: Option<ActiveRun>,
     sync: Option<(u64, u64)>,
     sync_wake_sent: bool,
+    synthetic: crate::bindings::input::State,
     replay_order: (u64, u32),
     pending_events: VecDeque<DevChannelFrame>,
     runtime_dropped_events: u64,
@@ -139,6 +148,7 @@ impl DevRuntimeHost {
             run: None,
             sync: None,
             sync_wake_sent: false,
+            synthetic: Default::default(),
             replay_order: (0, 0),
             pending_events: VecDeque::new(),
             runtime_dropped_events: 0,
@@ -183,6 +193,7 @@ impl DevRuntimeHost {
             )
         {
             self.channel = None;
+            self.synthetic.revoke();
             self.lease = None;
             self.pending = None;
             self.replies.clear();
@@ -346,6 +357,7 @@ impl DevRuntimeHost {
         if self.pending.is_some() || self.run.is_some() || self.sync.is_some() {
             return rejection("cannot release a mutation lease while a control is pending");
         }
+        self.synthetic.revoke();
         self.lease = None;
         DevControlEvent::LeaseRevoked {
             reason: "released by client".into(),
@@ -383,6 +395,7 @@ impl DevRuntimeHost {
                 }
                 RuntimeControl::Stop => {
                     if self.lease.take().is_some() {
+                        self.synthetic.revoke();
                         self.replies.push_back((
                             0,
                             DevControlEvent::LeaseRevoked {

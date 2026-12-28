@@ -266,6 +266,7 @@ enum Reply {
 }
 
 struct InFlightMeta {
+    causal: bool,
     id: Value,
     tool: Tool,
     cap: usize,
@@ -554,13 +555,15 @@ impl Session<'_> {
                 && should_run_non_blocking(parsed.tool, &parsed.arguments, self.options);
             if slow_sync {
                 let id = call.id.clone().unwrap();
-                let cap = rpc::response_cap(detail == "focused");
+                let causal = rpc::causal_call(parsed.tool, &parsed.arguments);
+                let cap = rpc::call_cap(detail == "focused", causal);
                 let tool = parsed.tool;
                 let _ = tools::take(&mut parsed.arguments, "async");
                 let cancel_flag = Arc::clone(cancelled);
                 let shutdown_flag = Arc::clone(shutdown);
                 let (tx, rx) = mpsc::sync_channel(1);
                 let mut meta = InFlightMeta {
+                    causal,
                     id,
                     tool,
                     cap,
@@ -636,13 +639,16 @@ impl Session<'_> {
         output: &mut impl Write,
     ) -> io::Result<()> {
         self.worker_cancel = None;
-        let result = match finished {
+        let mut result = match finished {
             InFlightResult::Tool(result) => result,
             InFlightResult::Game(result, generation, game) => {
                 self.restore_active_game(generation, game);
                 result
             }
         };
+        if meta.causal {
+            rpc::fit_causal(&meta.id, &mut result, &self.ops, meta.cap);
+        }
         self.finish_call(meta.tool, meta.channel, meta.fingerprint, &result);
         rpc::send_tool(output, &meta.id, meta.tool, &result, &self.ops, meta.cap)
     }
@@ -687,7 +693,8 @@ impl Session<'_> {
                     let mut control = ToolControl::new(cancelled, TOOL_TIMEOUT);
                     control.shutdown = Some(shutdown);
                     let detail = tools::take(&mut call.arguments, "detail");
-                    let cap = rpc::response_cap(detail == "focused");
+                    let causal = rpc::causal_call(call.tool, &call.arguments);
+                    let cap = rpc::call_cap(detail == "focused", causal);
                     let mut result =
                         if detail.is_null() || detail == "summary" || detail == "focused" {
                             self.call_tool(call.tool, call.arguments, &control)
@@ -695,6 +702,9 @@ impl Session<'_> {
                             ToolOutput::invalid("detail must be summary or focused")
                         };
                     match call.tool {
+                        Tool::Observe if causal => {
+                            rpc::fit_causal(&id, &mut result, &self.ops, cap)
+                        }
                         Tool::Events => control::fit_events(&id, &mut result, cap),
                         Tool::Read => rpc::fit_report_page(&id, &mut result, cap),
                         _ => {}
@@ -745,7 +755,11 @@ impl Session<'_> {
             record_outcome(
                 &self.spool,
                 channel,
-                args["op"].as_str().unwrap_or(tool.name()),
+                if matches!(tool, Tool::Run | Tool::Observe) {
+                    tool.name()
+                } else {
+                    args["op"].as_str().unwrap_or(tool.name())
+                },
                 result,
             );
         }

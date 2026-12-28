@@ -56,7 +56,8 @@ impl Inbox {
                 }
             }
             TOPIC_EVENTS => match wire::decode_event(&frame) {
-                Ok(event) => {
+                Ok(mut event) => {
+                    event.project_diagnostic();
                     if self.events.len() == EVENT_CAPACITY {
                         self.events.pop_front();
                         self.local_drops = self.local_drops.saturating_add(1);
@@ -134,8 +135,22 @@ impl DevSession {
         request: ObserveRequest,
         cancel: impl Fn() -> bool,
     ) -> Result<ObserveResponse, DevSessionError> {
+        let protected = request.filter.causal.is_some()
+            || matches!(
+                request.view,
+                ObserveView::Ui
+                    | ObserveView::Audio
+                    | ObserveView::Perf
+                    | ObserveView::Status
+                    | ObserveView::Snapshot
+            );
         match self.rpc(SessionRpcRequest::Observe(request), CONTROL_TIMEOUT, cancel)? {
-            SessionRpcResponse::Observe(response) => Ok(response),
+            SessionRpcResponse::Observe(mut response) => {
+                if protected {
+                    project_causal(&mut response.data);
+                }
+                Ok(response)
+            }
             _ => Err(wrong_reply()),
         }
     }
@@ -370,7 +385,9 @@ fn parse(method: &str, mut args: Value) -> Result<Command, DevSessionError> {
             {
                 fields.insert("max_ticks".into(), ticks);
             }
-            serde_json::from_value(args).map(Command::Run)
+            serde_json::from_value(args)
+                .map(Command::Run)
+                .map_err(|_| serde::de::Error::custom("invalid run arguments"))
         }
         "patch" => {
             if fields.get("op").is_some_and(|op| op == "multi_mesh_write") {

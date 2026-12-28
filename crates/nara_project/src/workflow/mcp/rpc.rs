@@ -145,6 +145,56 @@ pub(super) const fn response_cap(focused: bool) -> usize {
     if focused { 16 * 1024 } else { 4 * 1024 }
 }
 
+pub(super) fn causal_call(tool: Tool, args: &Value) -> bool {
+    tool == Tool::Observe && !args["filter"]["causal"].is_null()
+}
+pub(super) fn call_cap(focused: bool, causal: bool) -> usize {
+    if focused && causal {
+        8191
+    } else {
+        response_cap(focused)
+    }
+}
+/// Measure the escaped text with the actual request ID and LF. Only retain a report
+/// after projection. A generic pagination summary would erase the requested decision.
+pub(super) fn fit_causal(
+    id: &Value,
+    result: &mut ToolOutput,
+    ops: &BackgroundOpManager,
+    cap: usize,
+) {
+    use nara_dev_protocol::session_rpc::{project_causal, shrink_causal};
+    if !result.ok {
+        return;
+    }
+    project_causal(&mut result.value["data"]);
+    if fits_tool(id, result, cap) {
+        return;
+    }
+    let revision = ops.next_revision();
+    if let Some(report) = ops.store_report(&result.value, &revision) {
+        result.value["report_id"] = json!(report);
+        result.value["revision"] = json!(revision);
+        result.value["next_cursor"] = json!(0);
+    }
+    result.value["truncated"] = json!(true);
+    while !fits_tool(id, result, cap) {
+        if !shrink_causal(&mut result.value["data"]) {
+            let fields = result.value.as_object_mut().unwrap();
+            if fields.remove("report_id").is_some() {
+                fields.remove("revision");
+                fields.remove("next_cursor");
+                continue;
+            }
+            *result = ToolOutput::error(
+                "budget_too_small",
+                "Causal decision exceeds response budget",
+            );
+            break;
+        }
+    }
+}
+
 pub(super) fn send_tool(
     output: &mut impl Write,
     id: &Value,
