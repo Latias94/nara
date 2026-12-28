@@ -8,7 +8,7 @@ use nara_core::{Vec2, Vec3};
 
 use crate::{NavAreaId, NavMesh3dAsset, NavMeshError, asset::MAX_ROWS};
 
-use super::{NavMeshTile3d, seam::SeamSource};
+use super::{NavMeshTile3d, product::SeamSource};
 
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq, PartialOrd, Ord, Hash)]
 pub struct NavTileCoord {
@@ -115,6 +115,8 @@ impl Default for NavTileConfig {
 #[derive(Debug, thiserror::Error)]
 #[non_exhaustive]
 pub enum NavTileError {
+    #[error("tile transaction rejected: {0:?}")]
+    Publication(hodox::TransactionError),
     #[error("invalid navigation tile size, origin, border, or seam tolerance")]
     InvalidConfig,
     #[error("navigation tile {0:?} has unrepresentable world bounds")]
@@ -304,17 +306,6 @@ impl TileRange {
 
     pub(super) fn envelope(self) -> rstar::AABB<[f64; 2]> {
         rstar::AABB::from_corners(self.min.index_point(), self.max.index_point())
-    }
-
-    pub(crate) fn iter(self) -> impl Iterator<Item = NavTileCoord> {
-        (self.min.x..=self.max.x)
-            .flat_map(move |x| (self.min.z..=self.max.z).map(move |z| NavTileCoord::new(x, z)))
-    }
-
-    pub(crate) fn len(self) -> u64 {
-        let width = self.min.x.abs_diff(self.max.x);
-        let depth = self.min.z.abs_diff(self.max.z);
-        (u64::from(width) + 1).saturating_mul(u64::from(depth) + 1)
     }
 
     pub(super) fn contains(self, coord: NavTileCoord) -> bool {
@@ -584,5 +575,16 @@ impl MeshBuilder {
             NavMesh3dAsset::new_with_profile(self.vertices, self.faces, source.profile_product())?
                 .with_areas(self.areas, *source.area_costs())?;
         Ok(Some((mesh, self.seams)))
+    }
+}
+
+impl From<NavTileCoord> for hodox::identity::TileCoord {
+    fn from(c: NavTileCoord) -> Self {
+        Self(c.x, c.z)
+    }
+}
+impl From<hodox::identity::TileCoord> for NavTileCoord {
+    fn from(c: hodox::identity::TileCoord) -> Self {
+        Self::new(c.0, c.1)
     }
 }

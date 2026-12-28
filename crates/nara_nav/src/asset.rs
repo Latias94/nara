@@ -23,10 +23,12 @@ use crate::{
 mod cooked;
 pub use cooked::SURFACE_GRID;
 #[cfg(feature = "2d")]
+mod anchors2d;
+#[cfg(feature = "2d")]
 mod two_d;
 
 #[cfg(feature = "2d")]
-pub(crate) use two_d::{LinkAnchor2d, ResolvedLink2d};
+pub(crate) use two_d::ResolvedLink2d;
 #[cfg(feature = "2d")]
 pub use two_d::{NavMesh2dAsset, OffMeshLink2d};
 
@@ -81,10 +83,6 @@ pub enum NavMeshError {
     InvalidCooked,
     #[error("invalid HODXBN navigation product: {0:?}")]
     Cook(hodox_cook::CookError),
-    #[error(
-        "navigation surface requires one island, profile and cost table with matching seam endpoints"
-    )]
-    UnsupportedSurface,
     #[error("unsupported HODXBN version {0}")]
     UnsupportedVersion(u32),
     #[error("HODXBN dimension {actual} does not match expected dimension {expected}")]
@@ -342,10 +340,6 @@ impl NavMesh3dAsset {
 
     pub(crate) fn component(&self, triangle: u32) -> usize {
         self.topology.components[triangle as usize]
-    }
-
-    pub(crate) fn same_component(&self, first: u32, second: u32) -> bool {
-        self.component(first) == self.component(second)
     }
 
     pub(crate) fn edge(&self, id: usize) -> [u32; 2] {

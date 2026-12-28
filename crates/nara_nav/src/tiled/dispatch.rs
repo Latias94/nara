@@ -90,6 +90,7 @@ pub struct TiledNavMeshStats {
     pub active_tiles: usize,
     pub dirty_queue_len: usize,
     pub in_flight_bakes: usize,
+    /// Completed producer swaps, including those awaiting the fixed publication barrier.
     pub completed_swaps: u64,
     pub discarded_stale_bakes: u64,
     pub failed_bakes: u64,
@@ -276,6 +277,9 @@ pub(super) fn bakes_are_checkpointable(world: &nara_ecs::World) -> bool {
     world.get_resource::<BakeState>().is_none_or(|state| {
         state.in_flight.is_empty()
             && world
+                .get_resource::<TiledNavMesh3d>()
+                .is_none_or(|grid| grid.completed.is_empty())
+            && world
                 .get_resource::<TiledNavMeshBakeSettings>()
                 .is_some_and(|settings| settings.deterministic)
     })
@@ -348,6 +352,7 @@ fn dispatch_bakes<const FIXED: bool>(
     identities: Query<&EntityIdentity>,
     poses: PoseQuery<'_, '_>,
 ) {
+    let _fp = hodox::verim::fp_guard::DeterministicFpGuard::enter();
     let BakeResources {
         mut grid,
         mut stats,
@@ -356,10 +361,17 @@ fn dispatch_bakes<const FIXED: bool>(
         origins,
         time,
     } = resources;
-    if FIXED != settings.deterministic || FIXED && !grid.dirty.enter_fixed_tick(time.tick()) {
+    grid.runtime.history.tick = grid.runtime.history.tick.max(time.tick());
+    if (!FIXED && (settings.deterministic || grid.baker.is_none()))
+        || FIXED && !grid.dirty.enter_fixed_tick(time.tick())
+    {
         return;
     }
-    if FIXED && !state.in_flight.is_empty() {
+    if FIXED
+        && settings.deterministic
+        && (!state.in_flight.is_empty() || !grid.completed.is_empty())
+    {
+        grid.completed.clear();
         // Changing modes must not publish a result on whichever tick the worker finishes.
         state.in_flight.clear();
         let config = grid.source_config;
@@ -377,7 +389,15 @@ fn dispatch_bakes<const FIXED: bool>(
         )
     });
     grid.track_obstacles(settings.obstacle_change_epsilon.max(0.0), obstacles);
-    state.run_frame_ordered(
+    if FIXED && !settings.deterministic {
+        if grid.runtime.world.provisional_token().is_none() {
+            grid.publish_completed(&mut stats);
+        }
+        grid.step_obstacles(|entity| EntityOrderKey::new(entity, identities.get(entity).ok()));
+        stats.active_tiles = grid.tile_count();
+        return;
+    }
+    state.run_frame_ordered::<FIXED>(
         &mut grid,
         &mut stats,
         &settings,
@@ -397,10 +417,17 @@ impl BakeState {
         focus: NavTileBakeFocus,
         spawn: impl FnMut(Arc<dyn NavTileBaker>, NavTileCoord, NavTileBakeRequest) -> BakeTask,
     ) {
-        self.run_frame_ordered(grid, stats, settings, focus, EntityOrderKey::Runtime, spawn);
+        self.run_frame_ordered::<true>(
+            grid,
+            stats,
+            settings,
+            focus,
+            EntityOrderKey::Runtime,
+            spawn,
+        );
     }
 
-    fn run_frame_ordered(
+    fn run_frame_ordered<const FIXED: bool>(
         &mut self,
         grid: &mut TiledNavMesh3d,
         stats: &mut TiledNavMeshStats,
@@ -409,6 +436,12 @@ impl BakeState {
         order: impl Fn(Entity) -> EntityOrderKey,
         mut spawn: impl FnMut(Arc<dyn NavTileBaker>, NavTileCoord, NavTileBakeRequest) -> BakeTask,
     ) {
+        if grid.runtime.world.provisional_token().is_some() {
+            if FIXED {
+                grid.step_obstacles(order);
+            }
+            return;
+        }
         let focus = focus
             .0
             .filter(|point| point.is_finite())
@@ -416,7 +449,7 @@ impl BakeState {
         grid.dirty.advance(grid.source_config);
         self.in_flight.retain_mut(|(stamp, task)| {
             if let Some(result) = task.poll() {
-                publish_bake(grid, stats, stamp, result);
+                publish_bake::<FIXED>(grid, stats, stamp, result);
                 false
             } else {
                 true
@@ -438,7 +471,7 @@ impl BakeState {
                     obstacle_revision: grid.obstacles.revision(),
                 };
                 let Some(bounds) = grid.source_config.tile_bounds(coord) else {
-                    publish_bake(
+                    publish_bake::<FIXED>(
                         grid,
                         stats,
                         &stamp,
@@ -465,12 +498,15 @@ impl BakeState {
                 );
                 if matches!(task, BakeTask::Ready(_)) {
                     if let Some(result) = task.poll() {
-                        publish_bake(grid, stats, &stamp, result);
+                        publish_bake::<FIXED>(grid, stats, &stamp, result);
                     }
                 } else {
                     self.in_flight.push((stamp, task));
                 }
             }
+        }
+        if FIXED {
+            grid.step_obstacles(order);
         }
         stats.active_tiles = grid.tile_count();
         stats.dirty_queue_len = grid.dirty.queued();
@@ -483,11 +519,12 @@ fn run_bake(
     coord: NavTileCoord,
     request: NavTileBakeRequest,
 ) -> BakeResult {
+    let _fp = hodox::verim::fp_guard::DeterministicFpGuard::enter();
     catch_unwind(AssertUnwindSafe(|| baker.bake(coord, request)))
         .unwrap_or(Err(NavTileBakeError::Panicked))
 }
 
-fn publish_bake(
+fn publish_bake<const FIXED: bool>(
     grid: &mut TiledNavMesh3d,
     stats: &mut TiledNavMeshStats,
     stamp: &BakeStamp,
@@ -512,6 +549,25 @@ fn publish_bake(
         }
         return;
     }
+    let result = if !FIXED && let Ok(mut tile) = result {
+        match grid.prepare_product(
+            coord,
+            &mut tile,
+            DVec3::ZERO,
+            generation,
+            stamp.obstacle_revision,
+        ) {
+            Ok(()) => {
+                grid.completed
+                    .insert(coord, (stamp.entry, tile.map(Arc::new)));
+                stats.completed_swaps += 1;
+                return;
+            }
+            Err(error) => Err(error.into()),
+        }
+    } else {
+        result
+    };
     let (published, retry) = match result.and_then(|tile| {
         grid.publish(
             coord,
@@ -536,6 +592,42 @@ fn publish_bake(
     grid.dirty
         .finish(coord, grid.source_config, stamp.entry, retry);
     grid.finish_slot(coord, published);
+}
+
+impl TiledNavMesh3d {
+    // The BTreeMap fixes publication order independently of worker completion order.
+    fn publish_completed(&mut self, stats: &mut TiledNavMeshStats) {
+        for (coord, (entry, mut tile)) in std::mem::take(&mut self.completed) {
+            if !self.accepts_rebuild(coord, entry) {
+                stats.discarded_stale_bakes += 1;
+                continue;
+            }
+            if let Some(tile) = &mut tile {
+                Arc::make_mut(tile).set_source_to_local(self.source_to_local);
+            }
+            let owner = self
+                .view()
+                .tile_owner(coord.into())
+                .unwrap_or(hodox::TileOwner {
+                    region: 0,
+                    instance: 0,
+                    generation: entry.generation,
+                });
+            let published = match self.publish_product(coord, tile.as_deref(), owner) {
+                Ok(()) => {
+                    self.install(coord, tile);
+                    true
+                }
+                Err(error) => {
+                    stats.last_failure = Some((coord, entry.generation, error.into()));
+                    stats.failed_bakes += 1;
+                    false
+                }
+            };
+            self.dirty.finish(coord, self.source_config, entry, false);
+            self.finish_slot(coord, published);
+        }
+    }
 }
 
 #[cfg(test)]

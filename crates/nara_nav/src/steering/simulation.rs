@@ -35,6 +35,7 @@ type TransformAccess<'w, 's> = ParamSet<
 >;
 
 struct AgentFrame {
+    platform: Option<super::platform::Platform>,
     entity: Entity,
     position: DVec3,
     depth: usize,
@@ -42,6 +43,7 @@ struct AgentFrame {
     solved: (DVec3, Option<f64>),
     steering: Steering,
     body: Option<usize>,
+    filter: hodox::filter::NavQueryFilter,
 }
 
 struct Motion {
@@ -101,6 +103,13 @@ pub(crate) fn update(
         ResMut<crate::NavStepMetrics3d>,
     ),
 ) {
+    let _fp = hodox::verim::fp_guard::DeterministicFpGuard::enter();
+    nav.bypass_change_detection().update_gangplanks(
+        time.tick(),
+        agents
+            .iter()
+            .filter_map(|(_, agent)| agent.active_off_mesh_link()),
+    );
     *metrics = Default::default();
     let mut clock = crate::metrics::PhaseClock::start();
     let dt = time.delta().as_secs_f64();
@@ -128,7 +137,7 @@ pub(crate) fn update(
     let active = agents.iter().any(|(_, agent)| {
         agent.enabled
             && agent.motion_mode != MotionMode::Manual
-            && (agent.target.is_some() || agent.has_path())
+            && (agent.target.is_some() || agent.has_path() || agent.passenger.is_some())
     });
     crowd.bodies.clear();
     moving.clear();
@@ -185,7 +194,11 @@ pub(crate) fn update(
             let position = Vec3::from(pose.affine.translation);
             current.insert(entity, position);
             let velocity = measured_velocity(previous, entity, position, dt);
-            if active && tiled.is_some() {
+            if active
+                && tiled.is_some_and(|g| {
+                    !obstacle.carve || velocity != DVec3::ZERO || !g.obstacle_is_baked(entity)
+                })
+            {
                 shapes.push(ShapeBody {
                     entity,
                     order: order(entity).0,
@@ -285,6 +298,12 @@ pub(crate) fn update(
                 Vec3::from(world.affine.translation),
                 super::crossing_surface(&nav, tiled),
             );
+            let (position, mut platform) =
+                if tiled.is_none() && agent.motion_mode != MotionMode::Manual {
+                    agent.carry(&nav, position, dt)
+                } else {
+                    (position, None)
+                };
             current.insert(entity, position);
             let move_transform = agent.motion_mode == MotionMode::Transform;
             if agent.motion_mode != MotionMode::Manual
@@ -296,6 +315,25 @@ pub(crate) fn update(
                 agent.motion_remainder = None;
             }
             filter.area_mask = NavAreaMask(default_mask & agent.area_mask.0);
+            if agent.motion_mode == MotionMode::Velocity
+                && tiled.is_none()
+                && agent.current_face.is_some()
+                && let Some(&last) = previous.get(&entity)
+                && position != last
+            {
+                let mut reached = agent.current_face;
+                if nav
+                    .constrain_step(
+                        last.as_dvec3(),
+                        position.as_dvec3().xz(),
+                        &filter,
+                        &mut reached,
+                    )
+                    .is_some_and(|(point, _)| point.as_vec3() == position)
+                {
+                    agent.current_face = reached;
+                }
+            }
             let can_move = agent.motion_mode != MotionMode::Manual
                 && (agent.target.is_some() || agent.has_path())
                 && (!move_transform
@@ -304,6 +342,15 @@ pub(crate) fn update(
                         .parent(entity, &poses)
                         .and_then(|parent| pose::inverse(parent.affine))
                         .is_some());
+            // Acceleration is relative to the supporting deck. The published
+            // velocity includes transport, which must not feed the speed limit.
+            if let Some((deck, passenger)) = platform.zip(agent.passenger)
+                && move_transform
+            {
+                agent.velocity = (deck.world(passenger.local_velocity)
+                    - deck.world(hodox::verim::Vec3::ZERO))
+                .as_vec3();
+            }
             let steering = if can_move {
                 agent.prepare(
                     &nav,
@@ -316,12 +363,22 @@ pub(crate) fn update(
             } else {
                 None
             };
+            if platform.is_none()
+                && tiled.is_none()
+                && can_move
+                && agent.current_face.is_some_and(|k| k.island.0 != 0)
+            {
+                platform = agent.carry(&nav, position, dt).1;
+            }
             let radius = nonnegative(agent.radius);
             let height = nonnegative(agent.height);
             let precise_position = agent.precise_position(position);
             let body = (radius > 0.0 && height > 0.0).then(|| {
                 let velocity = if steering.is_some() && move_transform {
-                    agent.velocity.as_dvec3()
+                    platform.zip(agent.passenger).map_or_else(
+                        || agent.velocity.as_dvec3(),
+                        |(p, s)| p.world(s.local_velocity),
+                    )
                 } else {
                     measured_velocity(previous, entity, position, dt)
                 };
@@ -335,7 +392,10 @@ pub(crate) fn update(
                     intent: steering
                         .filter(|steering| steering.travel != Travel::Link)
                         .map(|steering| Intent {
-                            desired: steering.desired.xz(),
+                            desired: steering.desired.xz()
+                                + platform.map_or(glam::DVec2::ZERO, |deck| {
+                                    deck.world(hodox::verim::Vec3::ZERO).xz()
+                                }),
                             priority: agent.avoidance_priority,
                             neighbor_distance: nonnegative(agent.neighbor_distance),
                             time_horizon: nonnegative(agent.time_horizon),
@@ -349,6 +409,7 @@ pub(crate) fn update(
             });
             if let Some(steering) = steering {
                 moving.push(AgentFrame {
+                    platform,
                     entity,
                     position: precise_position,
                     depth: world.depth,
@@ -356,6 +417,25 @@ pub(crate) fn update(
                     solved: (DVec3::ZERO, None),
                     steering,
                     body,
+                    filter: tiled.map_or(&nav.runtime, |g| &g.runtime).filter(&filter),
+                });
+            } else if let Some(deck) = platform
+                && move_transform
+            {
+                let velocity = deck.world(hodox::verim::Vec3::ZERO).as_vec3();
+                if let Some(passenger) = &mut agent.passenger {
+                    passenger.local_velocity = hodox::verim::Vec3::ZERO;
+                }
+                agent.velocity = velocity;
+                agent.desired_velocity = velocity;
+                motions.push(Motion {
+                    entity,
+                    depth: world.depth,
+                    to: precise_position,
+                    clamped: false,
+                    velocity,
+                    turn: 0.,
+                    corridor: None,
                 });
             } else {
                 zero_velocity(&mut agent);
@@ -369,13 +449,24 @@ pub(crate) fn update(
     metrics.path_planning_us = clock.lap();
     metrics.active_agents = moving.len();
     metrics.searches_performed = budget.attempts.min(budget.config.searches_per_tick) - initial;
-    if moving.is_empty() {
+    if moving.is_empty() && motions.is_empty() {
         return;
     }
     crowd.rebuild();
     let shapes = tiled.map(|_| RTree::bulk_load(shapes));
     metrics.spatial_index_us = clock.lap();
-    metrics.avoidance_neighbors_tested = solve_crowd(moving, dt, crowd, shapes.as_ref(), orca);
+    for worker in orca.iter_mut() {
+        worker.infeasible = 0;
+    }
+    metrics.avoidance_neighbors_tested = solve_crowd(
+        moving,
+        dt,
+        crowd,
+        shapes.as_ref(),
+        orca,
+        &tiled.map_or(&nav.runtime, |g| &g.runtime).world.view(),
+    );
+    metrics.avoidance_infeasible = orca.iter().map(|w| w.infeasible).sum();
     metrics.avoidance_us = clock.lap();
     for frame in moving.iter() {
         let Ok((entity, mut agent)) = agents.get_mut(frame.entity) else {
@@ -391,6 +482,7 @@ pub(crate) fn update(
                         agent.corridor,
                         frame.position,
                         SurfaceStep {
+                            filter: frame.filter,
                             end: destination.xz(),
                             target: frame.steering.target,
                             distance: step,
@@ -405,17 +497,19 @@ pub(crate) fn update(
                 };
                 (position, Some(cursor), clamped)
             } else {
+                let mut reached = agent.current_face;
                 let (position, clamped) = nav
-                    .constrain_step(
-                        frame.position,
-                        destination.xz(),
-                        &filter,
-                        &mut agent.current_face,
-                    )
+                    .constrain_step(frame.position, destination.xz(), &filter, &mut reached)
                     .unwrap_or((frame.position, true));
+                if agent.motion_mode == MotionMode::Transform {
+                    agent.current_face = reached;
+                }
                 (position, None, clamped)
             }
         } else {
+            if frame.steering.travel == Travel::Link {
+                agent.current_face = None;
+            }
             (destination, None, false)
         };
         let move_transform = agent.motion_mode == MotionMode::Transform;
@@ -424,10 +518,26 @@ pub(crate) fn update(
         } else {
             destination.as_vec3().as_dvec3()
         };
-        let velocity = ((solved - frame.position) / dt).as_vec3();
-        agent.desired_velocity = frame.steering.desired.as_vec3();
+        let velocity = (solved - frame.position) / dt;
+        let transport = frame
+            .platform
+            .map_or(DVec3::ZERO, |p| p.world(hodox::verim::Vec3::ZERO));
+        let velocity = velocity + transport;
+        if let Some(p) = frame.platform
+            && let Some(passenger) = &mut agent.passenger
+        {
+            passenger.local_velocity = p.local(velocity);
+        }
+        if let Some(key) = agent.current_face
+            && let Some(path) = &mut agent.path
+            && path.tiled_corridor().is_none()
+            && path.corridor.current_surface() != Some(key)
+        {
+            path.corridor.advance(key);
+        }
+        agent.desired_velocity = (frame.steering.desired + transport).as_vec3();
         agent.velocity = if velocity.is_finite() {
-            velocity
+            velocity.as_vec3()
         } else {
             Vec3::ZERO
         };
@@ -488,8 +598,9 @@ pub(crate) fn update(
                 // Retain its exact start projection across large world rebases.
                 let resumed = agent.resumed.is_some();
                 agent.commit_travel(motion.to, motion.corridor);
-                agent.motion_remainder = (!motion.clamped && (resumed || agent.has_path()))
-                    .then_some((applied, motion.to - applied.as_dvec3()));
+                agent.motion_remainder = (!motion.clamped
+                    && (resumed || agent.has_path() || agent.passenger.is_some()))
+                .then_some((applied, motion.to - applied.as_dvec3()));
             } else {
                 agent.velocity = Vec3::ZERO;
                 agent.motion_remainder = None;
@@ -513,10 +624,26 @@ fn solve_crowd(
     crowd: &Crowd,
     shapes: Option<&RTree<ShapeBody>>,
     scratch: &mut Vec<OrcaScratch>,
+    view: &hodox::NavView3d,
 ) -> usize {
     let solve = |chunk: &mut [AgentFrame], orca: &mut OrcaScratch| {
+        let _fp = hodox::verim::fp_guard::DeterministicFpGuard::enter();
         orca.tested = 0;
         for frame in chunk {
+            orca.frame_velocity = frame
+                .platform
+                .map_or(DVec3::ZERO, |p| p.world(hodox::verim::Vec3::ZERO))
+                .xz();
+            if frame.steering.travel != Travel::Surface {
+                orca.clear_walls();
+            }
+            if let Some(index) = frame.body
+                && frame.steering.travel == Travel::Surface
+                && !orca.walls3(view, frame.filter, crowd.bodies[index], frame.speed, dt)
+            {
+                frame.solved = (frame.position, Some(0.));
+                continue;
+            }
             frame.solved = destination(frame, frame.speed, dt, crowd, shapes, orca);
         }
     };

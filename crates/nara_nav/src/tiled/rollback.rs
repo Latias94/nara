@@ -19,6 +19,10 @@ impl TiledNavMesh3d {
 
     pub(crate) fn checkpoint_clone(&self) -> Self {
         Self {
+            runtime: self.runtime.clone(),
+            staged: self.staged.clone(),
+            completed: self.completed.clone(),
+            next_border: self.next_border,
             source_config: self.source_config,
             source_to_local: self.source_to_local,
             tiles: self.tiles.clone(),
@@ -41,8 +45,13 @@ impl TiledNavMesh3d {
         }
     }
 
-    pub(crate) fn restore_checkpoint(&self, world: &mut World) {
+    pub(crate) fn restore_checkpoint(
+        &self,
+        world: &mut World,
+        snapshot: &Arc<hodox::NavSnapshot3d>,
+    ) {
         let mut grid = self.checkpoint_clone();
+        grid.runtime.world.restore(snapshot);
         grid.dirty.renew_publication_epoch();
         world.insert_resource(grid);
     }
@@ -52,6 +61,8 @@ impl TiledNavMesh3d {
         digest: &mut CanonicalDigest,
         ordinal: &impl Fn(Entity) -> Option<u64>,
     ) -> DigestResult {
+        digest.push_bytes(&self.runtime.world.digest());
+        digest.push_u64(self.next_border);
         let config = self.source_config;
         for value in [
             config.tile_size,

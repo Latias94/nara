@@ -130,7 +130,6 @@ struct Motion {
     entity: Entity,
     depth: usize,
     to: DVec2,
-    clamped: bool,
 }
 
 struct MovingAgent {
@@ -141,6 +140,7 @@ struct MovingAgent {
     velocity: DVec2,
     travel: Travel,
     body: Option<usize>,
+    mask: NavAreaMask,
 }
 
 /// Position history and remaining replans for a fixed-step XY navigation snapshot.
@@ -160,6 +160,8 @@ pub(crate) struct Scratch {
     motions: Vec<Motion>,
     staged: Vec<(Entity, Transform)>,
     orca: OrcaScratch,
+    footprints: Vec<[DVec2; 2]>,
+    obstacle_order: Vec<Entity>,
 }
 
 pub(crate) fn update(
@@ -175,6 +177,8 @@ pub(crate) fn update(
         ResMut<crate::NavStepMetrics2d>,
     ),
 ) {
+    let _fp = hodox::verim::fp_guard::DeterministicFpGuard::enter();
+    nav.bypass_change_detection().begin_tick(time.tick());
     *metrics = Default::default();
     let mut clock = crate::metrics::PhaseClock::start();
     let dt = time.delta().as_secs_f64();
@@ -191,9 +195,12 @@ pub(crate) fn update(
         motions,
         staged,
         orca,
+        footprints,
+        obstacle_order,
     } = &mut *scratch;
     budget.begin_tick(time.tick(), latch.at(time.tick(), repath.as_deref()));
     orca.tested = 0;
+    orca.infeasible = 0;
     let initial = budget.attempts.min(budget.config.searches_per_tick);
     current.clear();
     cache.entries.clear();
@@ -217,12 +224,16 @@ pub(crate) fn update(
     };
     {
         let poses = transforms.p0();
-        let mut rings = Vec::new();
-        let mut ordered_obstacles: Vec<_> = obstacles.iter().collect();
-        ordered_obstacles.sort_unstable_by_key(|(entity, _)| order(*entity));
-        for (entity, obstacle) in ordered_obstacles {
+        footprints.clear();
+        obstacle_order.clear();
+        obstacle_order.extend(obstacles.iter().map(|(e, _)| e));
+        obstacle_order.sort_unstable_by_key(|&entity| order(entity));
+        for (entity, obstacle) in obstacles
+            .iter_many(obstacle_order.iter().copied())
+            .flatten()
+        {
             if let Some(pose) = cache.resolve(entity, &poses)
-                && let Some(radius) = obstacle.world_shape(pose.affine, &mut rings)
+                && let Some(radius) = obstacle.world_shape(pose.affine, footprints)
                 && obstacle.avoid
             {
                 let radius = f64::from(radius);
@@ -242,7 +253,7 @@ pub(crate) fn update(
                 });
             }
         }
-        let carved = nav.bypass_change_detection().set_ecs_carves(rings);
+        let carved = nav.bypass_change_detection().set_ecs_carves(footprints);
         let moved = nav
             .bypass_change_detection()
             .update_link_anchors(|entity, offset| {
@@ -307,6 +318,27 @@ pub(crate) fn update(
             };
             let position = agent.restored_position(pose.affine.translation, &nav);
             current.insert(entity, position);
+            // An external edit can cross a portal just before the filter changes.
+            // Trace from the last applied location to retain the departure sheet.
+            if let Some((applied, remainder)) = agent
+                .motion_remainder
+                .or_else(|| previous.get(&entity).map(|&p| (p, DVec2::ZERO)))
+                && applied != position
+                && agent.current_face.is_some()
+            {
+                let mut reached = agent.current_face;
+                if nav
+                    .constrain_step(
+                        applied.as_dvec2() + remainder,
+                        position.as_dvec2(),
+                        &Default::default(),
+                        &mut reached,
+                    )
+                    .is_some_and(|(p, _)| p.as_vec2() == position)
+                {
+                    agent.current_face = reached;
+                }
+            }
             let move_transform = agent.motion_mode == MotionMode::Transform;
             if agent.motion_mode != MotionMode::Manual
                 && let Some((applied, _)) = agent.motion_remainder
@@ -364,6 +396,7 @@ pub(crate) fn update(
                     velocity: DVec2::ZERO,
                     travel,
                     body,
+                    mask: filter.area_mask,
                 });
             } else {
                 stop_steering(&mut agent);
@@ -382,9 +415,20 @@ pub(crate) fn update(
     }
     crowd.rebuild();
     metrics.spatial_index_us = clock.lap();
+    let view = nav.view();
     for frame in moving.iter_mut() {
         let travel = frame.travel;
         frame.velocity = frame.body.map_or(travel.preferred, |body| {
+            filter.area_mask = frame.mask;
+            if !orca.walls2(
+                &view,
+                nav.runtime.filter(&filter),
+                crowd.bodies[body],
+                frame.speed,
+                dt,
+            ) {
+                return DVec2::ZERO;
+            }
             orca.solve(
                 crowd.bodies[body],
                 travel.preferred,
@@ -398,6 +442,7 @@ pub(crate) fn update(
     }
     metrics.avoidance_us = clock.lap();
     metrics.avoidance_neighbors_tested = orca.tested;
+    metrics.avoidance_infeasible = orca.infeasible;
     for MovingAgent {
         entity,
         from,
@@ -413,21 +458,29 @@ pub(crate) fn update(
 
         let goal = from + velocity * dt;
         filter.area_mask = NavAreaMask(default_mask & agent.area_mask.0);
-        let (to, clamped) = if travel.approach || travel.crossing {
+        let original_face = agent.current_face;
+        let (to, _) = if travel.approach || travel.crossing {
+            if travel.crossing {
+                agent.current_face = None;
+            }
             (goal, false)
         } else {
-            nav.constrain_step(from, goal, &filter)
+            nav.constrain_step(from, goal, &filter, &mut agent.current_face)
                 .unwrap_or((from, true))
         };
+        if agent.motion_mode == MotionMode::Velocity && !travel.crossing {
+            agent.current_face = original_face;
+        }
+        if let Some(key) = agent.current_face
+            && let Some(path) = &mut agent.path
+            && path.corridor.current_surface() != Some(key)
+        {
+            path.corridor.advance(key);
+        }
         agent.desired_velocity = travel.desired.as_vec2();
         if agent.motion_mode == MotionMode::Transform {
             agent.velocity = measured_velocity(from, to, dt);
-            motions.push(Motion {
-                entity,
-                to,
-                clamped,
-                depth,
-            });
+            motions.push(Motion { entity, to, depth });
         } else {
             agent.velocity = measured_velocity(from, to.as_vec2().as_dvec2(), dt);
         }
@@ -466,7 +519,8 @@ pub(crate) fn update(
                 }
                 agent.commit_link_motion(motion.to, false);
                 agent.consume_waypoints(motion.to);
-                agent.motion_remainder = (!motion.clamped && agent.has_path())
+                agent.motion_remainder = agent
+                    .has_path()
                     .then_some((applied, motion.to - applied.as_dvec2()));
             } else {
                 agent.velocity = Vec2::ZERO;

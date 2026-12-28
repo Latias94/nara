@@ -60,9 +60,16 @@ impl NavAgent3d {
         }
         digest.push_u8(self.outcome.digest_tag());
         digest.push_u64(self.next as u64);
-        optional(digest, self.current_face, |digest, id| {
-            digest.push_u32(id);
-            Ok(())
+        optional(digest, self.current_face, crate::rollback::surface_key)?;
+        optional(digest, self.passenger, |d, p| {
+            crate::rollback::surface_key(d, p.key)?;
+            dvec3(d, crate::query::from_h(p.pose.translation))?;
+            d.push_f64(p.pose.yaw_rad)?;
+            d.push_vec3(Vec3::new(
+                p.local_velocity.x,
+                p.local_velocity.y,
+                p.local_velocity.z,
+            ))
         })?;
         optional(digest, self.committed_progress, CanonicalDigest::push_f32)?;
         optional(digest, self.resumed.as_deref(), |digest, resume| {

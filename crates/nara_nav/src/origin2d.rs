@@ -40,11 +40,11 @@ pub(crate) fn rebase_navigation(world: &mut World) {
     });
     let carves =
         (!obstacles.is_empty() || world.resource::<NavMesh2dQuery>().ecs_carves).then(|| {
-            let mut rings = Vec::new();
+            let mut footprints = Vec::new();
             for (_, obstacle, global, _) in obstacles {
-                obstacle.world_shape(planar_affine(global), &mut rings);
+                obstacle.world_shape(planar_affine(global), &mut footprints);
             }
-            rings
+            footprints
         });
     world.resource_scope(|world, mut query: Mut<NavMesh2dQuery>| {
         query.sync_origin(translation(event.accumulated_offset), carves);

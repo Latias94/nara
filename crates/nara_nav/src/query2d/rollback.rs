@@ -23,7 +23,10 @@ impl NavMesh2dQuery {
     }
 
     pub(crate) fn checkpoint_eq(&self, other: &Self) -> bool {
-        self.origin_translation == other.origin_translation
+        Arc::ptr_eq(
+            &self.runtime.world.capture(),
+            &other.runtime.world.capture(),
+        ) && self.origin_translation == other.origin_translation
             && self.ecs_carves == other.ecs_carves
             && Arc::ptr_eq(&self.publication, &other.publication)
             && self.policies == other.policies
@@ -37,19 +40,19 @@ impl NavMesh2dQuery {
         digest: &mut CanonicalDigest,
         ordinal: &impl Fn(nara_ecs::Entity) -> Option<u64>,
     ) -> DigestResult {
+        digest.push_bytes(&self.runtime.world.digest());
         self.filter.write_digest(digest)?;
         crate::rollback::dvec2(digest, self.origin_translation)?;
         digest.push_bool(self.ecs_carves);
         // The publication counter is history. Only plan validity affects replay.
-        digest.push_u64(self.rings.len() as u64);
-        for ring in &self.rings {
-            digest.push_u64(ring.len() as u64);
-            for &point in ring {
+        digest.push_u64(self.footprints.len() as u64);
+        for bounds in &self.footprints {
+            for &point in bounds {
                 crate::rollback::dvec2(digest, point)?;
             }
         }
-        digest.push_bool(self.base.is_some());
-        if let Some(mesh) = &self.base {
+        digest.push_bool(self.mesh.is_some());
+        if let Some(mesh) = &self.mesh {
             digest.push_bytes(&mesh.digest());
             digest.push_u64(self.declarations.len() as u64);
             for (&id, declaration) in &self.declarations {
@@ -87,6 +90,10 @@ impl NavPath2d {
     ) -> DigestResult {
         digest.push_bool(query.is_some_and(|q| self.belongs_to(q)));
         digest.push_bool(query.is_some_and(|q| q.is_path_current(self)));
+        digest.push_u64(self.corridor.len() as u64);
+        for key in self.corridor.surfaces() {
+            crate::rollback::surface_key(digest, key)?;
+        }
         digest.push_u64(self.points.len() as u64);
         for &point in &self.precise {
             crate::rollback::dvec2(digest, point)?;

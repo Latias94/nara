@@ -50,6 +50,7 @@ impl NavAgent2d {
         }
         digest.push_u8(self.outcome.digest_tag());
         digest.push_u64(self.next as u64);
+        optional(digest, self.current_face, crate::rollback::surface_key)?;
         optional(digest, self.committed_progress, CanonicalDigest::push_f32)?;
         optional(digest, self.resumed.as_deref(), |digest, resume| {
             let link = resume.link;

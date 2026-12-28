@@ -134,6 +134,23 @@ fn register_2d(runner: &mut RollbackWorldRunner) -> Result<(), NetError> {
         write_rows(world, scope, digest, |obstacle: &NavObstacle2d, digest| {
             digest.push_bool(obstacle.enabled);
             digest.push_f32(obstacle.radius)?;
+            digest.push_bool(obstacle.avoid);
+            digest.push_bool(obstacle.carve);
+            digest.push_f32(obstacle.padding)?;
+            match obstacle.shape {
+                nara_nav::NavObstacleShape2d::Circle => digest.push_u8(0),
+                nara_nav::NavObstacleShape2d::Box { half_extents } => {
+                    digest.push_u8(1);
+                    digest.push_vec2(half_extents)?;
+                }
+                nara_nav::NavObstacleShape2d::Polygon(polygon) => {
+                    digest.push_u8(2);
+                    digest.push_u64(polygon.vertices().len() as u64);
+                    for &vertex in polygon.vertices() {
+                        digest.push_vec2(vertex)?;
+                    }
+                }
+            }
             Ok(())
         })
     })?;

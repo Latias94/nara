@@ -7,7 +7,8 @@ crate::traversal::motion_api!(
     DVec3,
     as_dvec3,
     as_vec3,
-    |q: &NavMesh3dQuery| q.source_to_local
+    |q: &NavMesh3dQuery| q.source_to_local,
+    |q: &NavMesh3dQuery, id| !q.gangplanks.contains_key(&id)
 );
 
 impl NavMesh3dQuery {
@@ -21,6 +22,8 @@ impl NavMesh3dQuery {
                 continue;
             };
             let resolved = surface.links.unindex(new, &surface.asset).unwrap();
+            let key = self.runtime.ids.remove(&new).unwrap();
+            self.runtime.ids.insert(id, key);
             surface.authored.remove(&new);
             surface.authored.insert(id, spec);
             surface
@@ -37,6 +40,9 @@ impl NavMesh3dQuery {
         let moved = self.move_links(&moving);
         let surface = self.surface.as_mut().unwrap();
         for id in old.off_mesh_link_ids() {
+            if old.gangplanks.contains_key(&id) {
+                continue;
+            }
             let authored = previous.authored.contains_key(&id);
             if authored {
                 if !surface.authored.contains_key(&id) {
@@ -54,7 +60,23 @@ impl NavMesh3dQuery {
                     continue;
                 }
             }
+            if !authored
+                && self
+                    .runtime
+                    .insert(id, |tx, key| {
+                        tx.upsert_link(
+                            key,
+                            surface.links.entries[&id].desc(),
+                            hodox::filter::OffMeshLinkPolicy::Open,
+                        )
+                    })
+                    .is_err()
+            {
+                surface.links.remove_link(id, &surface.asset);
+                continue;
+            }
             if let Some(&policy) = previous.links.policies.get(&id) {
+                self.runtime.set_policy(id, policy);
                 surface.links.policies.insert(id, policy);
             }
             if let Some(mut motion) = old.motions.get(&id).copied() {
@@ -63,6 +85,7 @@ impl NavMesh3dQuery {
                 }
                 if !motion.ready {
                     surface.links.unavailable.insert(id);
+                    self.runtime.set_policy(id, OffMeshLinkPolicy::Closed);
                 }
                 self.motions.insert(id, motion);
             }
@@ -98,8 +121,10 @@ impl NavMesh3dQuery {
                 key: link.key(),
                 faces: crate::traversal::PlacementFaces::from_iter(link.incident_faces()),
             },
-            corridor::OffMeshLinks::contains_key,
-            corridor::OffMeshLinks::face_degree,
+            (
+                links::OffMeshLinks::contains_key,
+                links::OffMeshLinks::face_degree,
+            ),
             |conflict| match conflict {
                 crate::traversal::BatchConflict::Duplicate => NavQueryError::DuplicateLink,
                 crate::traversal::BatchConflict::FaceDegree(face) => {
@@ -108,6 +133,19 @@ impl NavMesh3dQuery {
             },
             |links, id, next| links.insert(id, next, asset),
         );
+        if !moved.is_empty() {
+            let mut tx = self.runtime.tx();
+            for &id in &moved {
+                tx.upsert_link(
+                    self.runtime.ids[&id],
+                    links.entries[&id].desc(),
+                    links.policies.get(&id).copied().unwrap_or_default().into(),
+                );
+            }
+            if self.runtime.commit(tx).is_err() {
+                return BTreeSet::new();
+            }
+        }
         moved
     }
 
@@ -118,6 +156,14 @@ impl NavMesh3dQuery {
         } else {
             links.unavailable.insert(id);
         }
+        self.runtime.set_policy(
+            id,
+            if self.motions[&id].ready {
+                links.policies.get(&id).copied().unwrap_or_default()
+            } else {
+                OffMeshLinkPolicy::Closed
+            },
+        );
         self.removal_ancestors.clear();
         self.removal_revision = RemovalRevision::default();
     }
@@ -202,8 +248,10 @@ mod tests {
                 key: link.key(),
                 faces: crate::traversal::PlacementFaces::from_iter(link.incident_faces()),
             },
-            corridor::OffMeshLinks::contains_key,
-            corridor::OffMeshLinks::face_degree,
+            (
+                links::OffMeshLinks::contains_key,
+                links::OffMeshLinks::face_degree,
+            ),
             |conflict| match conflict {
                 crate::traversal::BatchConflict::Duplicate => NavQueryError::DuplicateLink,
                 crate::traversal::BatchConflict::FaceDegree(face) => {

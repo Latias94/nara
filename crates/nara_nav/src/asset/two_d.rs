@@ -4,13 +4,14 @@ use glam::DVec2;
 use nara_core::Vec2;
 
 use super::{
-    LinkBudget, LinkKey, MAX_COORDINATE, NavMeshError, Topology, cooked, directed_edge, link_error,
+    LinkBudget, LinkKey, MAX_COORDINATE, NavMeshError, Topology, cooked, link_error,
     validate_counts, validate_navigation,
 };
 use crate::{
     NavAreaId, NavAreaMask, NavQueryError,
+    asset::anchors2d::{AnchorFeature, SurfaceIndex},
     filter::{AREA_COUNT, DEFAULT_AREA_COSTS, valid_cost},
-    query2d::surface::{AnchorFeature, SurfaceIndex, orient},
+    orient_2d as orient,
 };
 
 /// A directed crossing in world XY. Endpoints are projected within `max_snap_distance`.
@@ -121,10 +122,7 @@ impl NavMesh2dAsset {
                 cooked::Product::compile(
                     vertices.iter().map(|v| v.to_array()).collect(),
                     triangles,
-                    hodox_cook::ProfileProduct {
-                        profile: hodox::identity::AgentProfile::humanoid_default(),
-                        wall_clearance: hodox::identity::WallClearanceConvention::SolidBoundary,
-                    },
+                    cooked::default_profile(),
                 )
             },
         )
@@ -166,45 +164,6 @@ impl NavMesh2dAsset {
             triangle_areas: vec![NavAreaId::default(); triangles.len()].into(),
             triangles: triangles.into(),
             area_costs: DEFAULT_AREA_COSTS,
-            links: Arc::default(),
-            topology,
-            surfaces: Arc::default(),
-            faces: Arc::default(),
-        })
-    }
-
-    pub(crate) fn carved(
-        &self,
-        points: Vec<DVec2>,
-        triangles: Vec<[u32; 3]>,
-        areas: Vec<NavAreaId>,
-    ) -> Option<Self> {
-        validate_counts(points.len(), triangles.len()).ok()?;
-        // Never normalize an inverted child independently of its neighbors.
-        for face in &triangles {
-            let [a, b, c] = face.map(|i| points[i as usize]);
-            if !a.is_finite() || !b.is_finite() || !c.is_finite() || orient(a, b, c) <= 0. {
-                return None;
-            }
-        }
-        // Topology checks directed edge incidence and pairs opposite half-edges.
-        let topology = Arc::new(Topology::new(&triangles).ok()?);
-        let mut product = cooked::Product::compile(
-            points.iter().map(|p| p.to_array()).collect(),
-            &triangles,
-            self.product.profile,
-        )
-        .ok()?;
-        product
-            .annotate(&areas, self.area_costs, std::iter::empty())
-            .ok()?;
-        Some(Self {
-            product,
-            vertices: points.iter().map(|p| p.as_vec2()).collect(),
-            precise: Some(points.into()),
-            triangles: triangles.into(),
-            triangle_areas: areas.into(),
-            area_costs: self.area_costs,
             links: Arc::default(),
             topology,
             surfaces: Arc::default(),
@@ -366,10 +325,6 @@ impl NavMesh2dAsset {
             .map(|&(edge, portal)| (edge.map(|index| self.vertices[index as usize]), portal))
     }
 
-    pub(crate) fn costs(&self) -> &[f32; AREA_COUNT] {
-        &self.area_costs
-    }
-
     pub(crate) fn resolved_links(&self) -> &[ResolvedLink2d] {
         &self.links
     }
@@ -380,9 +335,5 @@ impl NavMesh2dAsset {
 
     pub(crate) fn portals(&self, triangle: u32) -> &[Option<usize>; 3] {
         &self.topology.opposite[triangle as usize]
-    }
-
-    pub(crate) fn edge(&self, id: usize) -> [DVec2; 2] {
-        directed_edge(self.triangles[id / 3], id % 3).map(|index| self.vertex(index))
     }
 }

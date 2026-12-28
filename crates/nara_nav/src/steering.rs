@@ -10,6 +10,7 @@ use crate::tiled::query::{CorridorCursor, SearchWatch};
 use crate::{MotionMode, NavAreaMask, NavObstacleShape3d, NavPath3d, NavPathStatus};
 
 mod planner;
+mod platform;
 pub(crate) mod pose;
 #[cfg(feature = "rollback")]
 mod rollback;
@@ -104,7 +105,8 @@ pub struct NavAgent3d {
     /// Maximum 3D snap distance when binding a target or finding the current surface.
     pub max_snap_distance: f32,
     path: Option<NavPath3d>,
-    current_face: Option<u32>,
+    current_face: Option<hodox::identity::SurfaceKey>,
+    passenger: Option<platform::Passenger>,
     // Set only by a committed step, a confirmed external pose or a saved crossing.
     committed_progress: Option<f32>,
     resumed: Option<Box<crate::traversal::Resumed<Vec3, DVec3>>>,
@@ -164,6 +166,13 @@ crate::traversal::traversal!(
 
 // Keep concrete public query parameters for ECS resource type inference.
 trait CrossingSurface {
+    fn trace(
+        &self,
+        agent: &mut NavAgent3d,
+        from: DVec3,
+        end: DVec3,
+        target: DVec3,
+    ) -> Option<DVec3>;
     fn filter(&self) -> &crate::NavQueryFilter;
     fn link_motion(&self, id: crate::OffMeshLinkId) -> Option<crate::traversal::LinkMotion<DVec3>>;
     fn off_mesh_link_policy(&self, id: crate::OffMeshLinkId) -> Option<crate::OffMeshLinkPolicy>;
@@ -176,8 +185,19 @@ trait CrossingSurface {
 }
 
 macro_rules! crossing_surface {
-    ($query:ty) => {
+    ($query:ty,$trace:expr) => {
         impl CrossingSurface for $query {
+            fn trace(
+                &self,
+                agent: &mut NavAgent3d,
+                from: DVec3,
+                end: DVec3,
+                target: DVec3,
+            ) -> Option<DVec3> {
+                let mut filter = self.filter().clone();
+                filter.area_mask.0 &= agent.area_mask.0;
+                ($trace)(self, agent, from, end, target, &filter)
+            }
             fn link_motion(
                 &self,
                 id: crate::OffMeshLinkId,
@@ -204,8 +224,50 @@ macro_rules! crossing_surface {
         }
     };
 }
-crossing_surface!(crate::NavMesh3dQuery);
-crossing_surface!(crate::TiledNavMesh3d);
+crossing_surface!(
+    crate::NavMesh3dQuery,
+    |nav: &crate::NavMesh3dQuery,
+     agent: &mut NavAgent3d,
+     from: DVec3,
+     end: DVec3,
+     _,
+     filter: &crate::NavQueryFilter| {
+        use glam::Vec3Swizzles;
+        let (point, _) = nav.constrain_step(from, end.xz(), filter, &mut agent.current_face)?;
+        if let Some(key) = agent.current_face
+            && let Some(path) = &mut agent.path
+            && path.corridor.current_surface() != Some(key)
+        {
+            path.corridor.advance(key);
+        }
+        Some(point)
+    }
+);
+crossing_surface!(
+    crate::TiledNavMesh3d,
+    |nav: &crate::TiledNavMesh3d,
+     agent: &mut NavAgent3d,
+     from: DVec3,
+     end: DVec3,
+     target: DVec3,
+     filter: &crate::NavQueryFilter| {
+        use glam::Vec3Swizzles;
+        let (point, cursor, _) = nav.constrain_step(
+            agent.path.as_ref()?,
+            agent.corridor,
+            from,
+            crate::tiled::query::SurfaceStep {
+                filter: nav.runtime.filter(filter),
+                end: end.xz(),
+                target,
+                distance: from.distance(end),
+                max_snap_distance: agent.max_snap_distance,
+            },
+        )?;
+        agent.corridor = cursor;
+        Some(point)
+    }
+);
 
 fn crossing_surface<'a>(
     nav: &'a crate::NavMesh3dQuery,
@@ -298,6 +360,7 @@ impl Default for NavAgent3d {
             max_snap_distance: 0.5,
             path: None,
             current_face: None,
+            passenger: None,
             committed_progress: None,
             resumed: None,
             next: 0,
@@ -485,6 +548,7 @@ impl NavAgent3d {
         self.corridor = CorridorCursor::default();
         self.external_step = None;
         self.current_face = None;
+        self.passenger = None;
         self.committed_progress = None;
         self.resumed = None;
         self.next = 0;
@@ -621,9 +685,27 @@ impl NavAgent3d {
             };
             let offset = waypoint - position;
             let remaining = offset.length();
+            let mut proposed = position + offset.clamp_length_max(distance);
+            if self.next > 0
+                && self.link_entry().is_none()
+                && remaining > 0.
+                && let Some(nav) = query
+            {
+                let Some(mut point) = nav.trace(self, position, proposed, target) else {
+                    break;
+                };
+                if vertical_tolerance.is_some() {
+                    point.y = position.y;
+                }
+                if point.distance(proposed) > crate::traversal::WAYPOINT_TOLERANCE {
+                    position = point;
+                    break;
+                }
+                proposed = point;
+            }
             if distance < remaining {
                 if distance > 0. {
-                    position += offset * (distance / remaining);
+                    position = proposed;
                     self.commit_link_motion(position, false);
                 }
                 break;
@@ -644,6 +726,14 @@ impl NavAgent3d {
             }
             if let Some(cursor) = self.landing_cursor() {
                 self.corridor = cursor;
+            }
+            if let Some(path) = &mut self.path
+                && path.tiled_corridor().is_none()
+                && path.active_link(self.next).is_some()
+                && let Some((key, _)) = path.corridor.next_link()
+                && path.corridor.complete_next_link(key)
+            {
+                self.current_face = path.corridor.current_surface();
             }
             self.committed_progress = None;
             self.next += 1;

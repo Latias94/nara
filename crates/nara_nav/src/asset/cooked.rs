@@ -1,4 +1,6 @@
-use std::{collections::BTreeMap, sync::Arc};
+#[cfg(all(test, feature = "3d"))]
+use std::collections::BTreeMap;
+use std::sync::Arc;
 
 use hodox::{
     filter::{NavAreaId as Area, NavTraversalKind as Traversal},
@@ -76,7 +78,7 @@ impl<const D: usize> Product<D> {
         tile.vertex_sources = (0..vertices.len() as u64).map(|i| (i << 32) | i).collect();
         tile.vertices = vertices;
         if tile.triangles.len() != triangles.len() {
-            return Err(NavMeshError::UnsupportedSurface);
+            return Err(NavMeshError::InvalidCooked);
         }
         tile.triangles.copy_from_slice(triangles);
         Self::checked(bundle)
@@ -90,8 +92,11 @@ impl<const D: usize> Product<D> {
     ) -> Result<(), NavMeshError> {
         let bundle = Arc::make_mut(&mut self.bundle);
         let mut areas = areas.iter().copied().map(area);
-        for tile in bundle.tiles.values_mut() {
+        for (key, tile) in &mut bundle.tiles {
             tile.area_costs = costs.map(f64::from);
+            if key.variant.0 != 0 {
+                continue;
+            }
             for id in &mut tile.areas {
                 *id = areas.next().expect("one area per face");
             }
@@ -105,19 +110,13 @@ impl<const D: usize> Product<D> {
     }
 }
 
-#[cfg(feature = "3d")]
 pub(super) fn default_profile() -> ProfileProduct {
     let p = AgentProfile::humanoid_default();
     // Programmatic XYZ surfaces historically admit every nonvertical slope.
     ProfileProduct {
-        profile: AgentProfile::new(
-            p.radius(),
-            p.height(),
-            p.max_climb(),
-            std::f64::consts::FRAC_PI_2,
-        )
-        .unwrap(),
-        wall_clearance: WallClearanceConvention::SolidBoundary,
+        profile: AgentProfile::new(0.25, p.height(), p.max_climb(), std::f64::consts::FRAC_PI_2)
+            .unwrap(),
+        wall_clearance: WallClearanceConvention::ErodedAgentCenter,
     }
 }
 
@@ -153,8 +152,8 @@ fn traversal(link: &AuthoredLink) -> NavTraversalKind {
     }
 }
 
-// The current query owns one indexed surface. Join exact seam endpoints only,
-// never coincident walls. Differing products or stepped seams need a tiled world.
+// Flatten base products only for host inspection. Connectivity, variant selection
+// and the admitted intervals of seams belong to the mounted world.
 struct Surface<const D: usize> {
     vertices: Vec<[f64; D]>,
     triangles: Vec<[u32; 3]>,
@@ -168,7 +167,7 @@ impl<const D: usize> Product<D> {
         if bundle.links.len() > MAX_ROWS {
             return Err(NavMeshError::TooManyLinks);
         }
-        let (first_key, first) = bundle
+        let (_, first) = bundle
             .tiles
             .first_key_value()
             .ok_or(NavMeshError::InvalidCount)?;
@@ -178,21 +177,13 @@ impl<const D: usize> Product<D> {
             areas: Vec::new(),
             costs: first.area_costs.map(|v| v as f32),
         };
-        let mut offsets = BTreeMap::new();
-        for (&key, tile) in &bundle.tiles {
-            if key.variant.0 != 0
-                || key.island != first_key.island
-                || tile.profile_index != first.profile_index
-                || tile.area_costs != first.area_costs
-            {
-                return Err(NavMeshError::UnsupportedSurface);
-            }
+        for (_, tile) in bundle.tiles.iter().filter(|(key, _)| key.variant.0 == 0) {
             validate_counts(
                 surface.vertices.len() + tile.vertices.len(),
                 surface.triangles.len() + tile.triangles.len(),
             )?;
             let offset = surface.vertices.len() as u32;
-            offsets.insert(key, offset);
+
             surface.vertices.extend_from_slice(&tile.vertices);
             surface
                 .triangles
@@ -201,44 +192,8 @@ impl<const D: usize> Product<D> {
                 .areas
                 .extend(tile.areas.iter().map(|id| NavAreaId(id.index() as u8)));
         }
-        if !bundle.seams.is_empty() {
-            let mut parent: Vec<_> = (0..surface.vertices.len() as u32).collect();
-            let edge = |key, (face, side): (u32, u8)| {
-                let t = bundle.tiles[&key].triangles[face as usize];
-                [side, (side + 1) % 3].map(|i| offsets[&key] + t[i as usize])
-            };
-            for seam in bundle.seams.values() {
-                // A shared index opens the entire edge in the current query.
-                // A partial crossing or interior step cannot be represented.
-                let span = &seam.seam;
-                if !matches!(span.interval, [0., 1.] | [1., 0.]) || span.outgoing != span.incoming {
-                    return Err(NavMeshError::UnsupportedSurface);
-                }
-                let a = edge(seam.tile_a, seam.edge_a);
-                let b = edge(seam.tile_b, seam.edge_b);
-                for (i, j) in a.into_iter().zip(b.into_iter().rev()) {
-                    if surface.vertices[i as usize] != surface.vertices[j as usize] {
-                        return Err(NavMeshError::UnsupportedSurface);
-                    }
-                    let (i, j) = (root(&mut parent, i), root(&mut parent, j));
-                    parent[j as usize] = i;
-                }
-            }
-            for v in surface.triangles.iter_mut().flatten() {
-                *v = root(&mut parent, *v);
-            }
-        }
         Ok(surface)
     }
-}
-
-fn root(parent: &mut [u32], mut i: u32) -> u32 {
-    while parent[i as usize] != i {
-        let next = parent[i as usize];
-        parent[i as usize] = parent[next as usize];
-        i = next;
-    }
-    i
 }
 
 macro_rules! cooked_asset {
@@ -593,10 +548,12 @@ mod tests {
         assert_eq!(mesh.encode_cooked(), bytes);
         let mut partial = bundle.clone();
         partial.seams.values_mut().next().unwrap().seam.interval = [0.25, 0.75];
-        assert!(matches!(
-            NavMesh3dAsset::from_cooked(&partial.encode().unwrap()),
-            Err(NavMeshError::UnsupportedSurface)
-        ));
+        let partial = NavMesh3dAsset::from_cooked(&partial.encode().unwrap()).unwrap();
+        let query = crate::NavMesh3dQuery::new(Arc::new(partial)).unwrap();
+        let trace =
+            |z| query.raycast_outcome(glam::Vec3::new(0.9, 0., z), glam::Vec3::new(1.1, 0., z));
+        assert_eq!(trace(0.25), crate::NavRaycastOutcome3d::Clear);
+        assert!(matches!(trace(0.05), crate::NavRaycastOutcome3d::Hit(_)));
         bundle.debug_symbols = Some(BTreeMap::from([(1, "floor".into())]));
         assert_eq!(
             mesh.digest(),

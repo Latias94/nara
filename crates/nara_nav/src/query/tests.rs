@@ -403,7 +403,13 @@ fn hinted_face_matches_vertical_projection_in_seam_rounding_band() {
         let mut reference = None;
         let expected = nav.constrain_step(start, DVec2::new(1., 2.), nav.filter(), &mut reference);
         for id in [0, 1] {
-            let mut hint = Some(id);
+            let view = nav.view();
+            let tile = view.tile(Default::default()).unwrap();
+            let mut hint = Some(hodox::identity::SurfaceKey {
+                face: tile.logical_faces()[id],
+                sheet: tile.sheets()[id],
+                ..reference.unwrap()
+            });
             assert_eq!(
                 nav.constrain_step(start, DVec2::new(1., 2.), nav.filter(), &mut hint),
                 expected

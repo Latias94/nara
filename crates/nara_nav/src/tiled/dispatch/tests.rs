@@ -32,6 +32,56 @@ fn tile_in(NavTileBounds { min, max }: NavTileBounds, height: f32) -> NavMeshTil
     )
 }
 
+#[test]
+fn variant_switch_rejects_stale_corridors_and_invalid_ids_atomically() {
+    use hodox::identity::TileVariantId;
+    let mut grid = TiledNavMesh3d::default();
+    let raised = TileVariantId(1);
+    let product = tile(WEST, 0.)
+        .with_variant(raised, tile(WEST, 2.).mesh().clone())
+        .unwrap();
+    grid.insert_tile(WEST, product).unwrap();
+    let start = Vec3::new(2., 0., 2.);
+    let path = grid.find_path(start, start + Vec3::X, 0.).unwrap();
+    assert!(grid.is_path_current(&path));
+    grid.set_tile_variant(WEST, raised).unwrap();
+    assert!(!grid.is_path_current(&path));
+    assert_eq!(grid.find_nearest_point(start, 0.), None);
+    assert_eq!(
+        grid.find_nearest_point(start, 2.),
+        Some(start + Vec3::Y * 2.)
+    );
+    let count = grid.publications().len();
+    assert!(grid.set_tile_variant(WEST, TileVariantId(2)).is_err());
+    assert_eq!(grid.publications().len(), count);
+    assert_eq!(grid.view().tile_variant(WEST.into()), Some(raised));
+}
+
+#[test]
+fn completed_async_products_enter_the_world_only_at_the_fixed_barrier() {
+    let mut grid = TiledNavMesh3d::default().with_baker(ShapeBake(1.));
+    grid.insert_tile(WEST, tile(WEST, 0.)).unwrap();
+    grid.mark_dirty(WEST).unwrap();
+    let mut stats = TiledNavMeshStats::default();
+    let mut state = BakeState::default();
+    let count = grid.publications().len();
+    state.run_frame_ordered::<false>(
+        &mut grid,
+        &mut stats,
+        &Default::default(),
+        Default::default(),
+        EntityOrderKey::Runtime,
+        |_, coord, _| BakeTask::Ready(Some(Box::new(Ok(Some(tile(coord, 1.)))))),
+    );
+    let p = Vec3::new(2., 0., 3.);
+    assert_eq!(grid.find_nearest_point(p, 0.), Some(p));
+    assert_eq!(grid.publications().len(), count);
+    grid.runtime.history.tick = 5;
+    grid.publish_completed(&mut stats);
+    assert_eq!(grid.find_nearest_point(p, 1.), Some(p + Vec3::Y));
+    assert_eq!(grid.publications().back().unwrap().0, 5);
+}
+
 struct ShapeBake(f32);
 
 impl NavTileBaker for ShapeBake {

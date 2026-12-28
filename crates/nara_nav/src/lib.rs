@@ -30,12 +30,21 @@ mod origin2d;
 mod partition_bridge;
 #[cfg(feature = "3d")]
 mod query;
+#[cfg(feature = "3d")]
+pub use query::GangplankSettings;
 #[cfg(feature = "2d")]
 mod query2d;
+#[cfg(feature = "2d")]
+pub fn orient_2d(a: glam::DVec2, b: glam::DVec2, c: glam::DVec2) -> f64 {
+    hodox::math::orient_2d([a, b, c].map(|v| v.to_array()))
+}
+
 mod repath;
 #[cfg(feature = "rollback")]
 pub mod rollback;
-mod search;
+mod runtime;
+pub use runtime::NavPublication;
+
 mod traversal;
 pub use traversal::{
     ActiveOffMeshLink, NavLinkAnchor, NavTraversalKind, NavTraversalRequest, OffMeshLinkSnapshot,
@@ -76,8 +85,7 @@ pub use query::{
 };
 #[cfg(feature = "2d")]
 pub use query2d::{
-    NavMesh2dQuery, NavPath2d, NavPath2dResult, NavPathLink2d, NavRaycastHit2d,
-    NavRaycastOutcome2d, surface::orient as orient_2d,
+    NavMesh2dQuery, NavPath2d, NavPath2dResult, NavPathLink2d, NavRaycastHit2d, NavRaycastOutcome2d,
 };
 #[cfg(feature = "3d")]
 pub use steering::{

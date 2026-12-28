@@ -54,6 +54,7 @@ impl NavMesh3dQuery {
         };
         let (changed, candidate) = binding.poll(server, assets, Self::new);
         if let Some(mut candidate) = candidate {
+            candidate.runtime.record_mount(&self.runtime);
             candidate.filter = self.filter.clone();
             candidate.set_source_to_local(self.source_to_local);
             if let Some(surface) = &self.surface {

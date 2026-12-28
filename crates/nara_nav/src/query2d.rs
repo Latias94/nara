@@ -7,24 +7,33 @@ use nara_ecs::{DetectChangesMut, Res, ResMut, Resource};
 
 use crate::{NavQueryError, OffMeshLink2d, OffMeshLinkPolicy};
 use std::collections::BTreeMap;
-mod carve;
+
 mod links;
 use crate::{
     NavBinding, NavBindingTarget, NavMesh2dAsset, NavMeshError, NavQueryFilter, NavReachability,
-    OffMeshLinkId,
-    asset::{LinkAnchor2d, ResolvedLink2d},
-    search::{ArrivalId, DirectedLink, SearchQueue},
+    OffMeshLinkId, asset::ResolvedLink2d,
 };
 
-mod funnel;
-pub(crate) mod surface;
+/// The first boundary of a walkable XY surface along a ray segment.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct NavRaycastHit2d {
+    pub point: Vec2,
+    pub t: f32,
+    pub triangle: u32,
+}
 
-pub use surface::{NavRaycastHit2d, NavRaycastOutcome2d};
-use surface::{Projection, Triangle, walkable};
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub enum NavRaycastOutcome2d {
+    NoSurface,
+    Clear,
+    Hit(NavRaycastHit2d),
+}
 
 /// World-space XY waypoints and the off-mesh segments between them.
 #[derive(Clone, Debug)]
 pub struct NavPath2d {
+    pub(crate) corridor: hodox::PathCorridor,
+    pub(crate) sequence: u64,
     points: Vec<Vec2>,
     precise: Vec<DVec2>,
     links: Vec<NavPathLink2d>,
@@ -115,17 +124,17 @@ impl LinkDeclaration {
 pub struct NavMesh2dQuery {
     origin_translation: DVec2,
     mesh: Option<Arc<NavMesh2dAsset>>,
-    base: Option<Arc<NavMesh2dAsset>>,
-    rings: Vec<Vec<DVec2>>,
+
+    footprints: Vec<[DVec2; 2]>,
     pub(crate) ecs_carves: bool,
     declarations: BTreeMap<OffMeshLinkId, LinkDeclaration>,
     motions: crate::traversal::Motions<DVec2>,
     links: Arc<BTreeMap<OffMeshLinkId, ResolvedLink2d>>,
     topology: u64,
     publication: Arc<()>,
-    outgoing: Arc<HashMap<u32, Vec<DirectedLink>>>,
+    pub(crate) runtime: crate::runtime::Runtime<hodox::verim::DVec2>,
     policies: HashMap<OffMeshLinkId, OffMeshLinkPolicy>,
-    link_bound: f64,
+
     generation: Arc<()>,
     carve_revision: Arc<()>,
     filter: NavQueryFilter,
@@ -134,42 +143,46 @@ pub struct NavMesh2dQuery {
 }
 
 impl NavMesh2dQuery {
-    pub(crate) fn sync_origin(&mut self, translation: DVec2, carves: Option<Vec<Vec<DVec2>>>) {
+    pub(crate) fn sync_origin(&mut self, translation: DVec2, carves: Option<Vec<[DVec2; 2]>>) {
         let delta = translation - self.origin_translation;
         if delta == DVec2::ZERO {
-            if let Some(rings) = carves {
-                self.set_ecs_carves(rings);
+            if let Some(mut footprints) = carves {
+                self.set_ecs_carves(&mut footprints);
             }
             return;
         }
         self.origin_translation = translation;
-        if let Some(base) = &mut self.base {
-            Arc::make_mut(base).translate_origin(delta);
+        self.runtime.world.shift_origin(to_h(-translation));
+        self.runtime.record_origin();
+        if let Some(mesh) = &mut self.mesh {
+            Arc::make_mut(mesh).translate_origin(delta);
         }
-        if let Some(rings) = carves {
+        if let Some(footprints) = carves {
             self.ecs_carves = true;
-            let uniformly_shifted = self.rings.len() == rings.len()
-                && self.rings.iter().zip(&rings).all(|(before, after)| {
-                    before
-                        .iter()
-                        .map(|point| *point + delta)
-                        .eq(after.iter().copied())
-                });
+            let uniformly_shifted = self.footprints.len() == footprints.len()
+                && self
+                    .footprints
+                    .iter()
+                    .zip(&footprints)
+                    .all(|(before, after)| {
+                        before
+                            .iter()
+                            .map(|point| *point + delta)
+                            .eq(after.iter().copied())
+                    });
             if !uniformly_shifted {
-                self.publish_carves(rings);
+                self.publish_carves(footprints);
                 return;
             }
-            self.rings = rings;
+            self.footprints = footprints;
         } else {
-            for ring in &mut self.rings {
+            for ring in &mut self.footprints {
                 for point in ring {
                     *point += delta;
                 }
             }
         }
-        if let Some(mesh) = &mut self.mesh {
-            Arc::make_mut(mesh).translate_origin(delta);
-        }
+
         self.reindex();
     }
     pub(crate) fn resolve_crossing(
@@ -247,6 +260,9 @@ impl NavMesh2dQuery {
             return false;
         };
         if old != policy {
+            if !self.runtime.set_policy(id, policy) {
+                return false;
+            }
             self.bump();
             let policies = &mut self.policies;
             if policy == OffMeshLinkPolicy::Open {
@@ -264,7 +280,11 @@ impl NavMesh2dQuery {
             return Err(NavMeshError::InvalidAreaCount);
         }
         let mut nav = Self {
-            link_bound: 1.0,
+            runtime: crate::runtime::Runtime::mounted(
+                hodox_cook::mount_bundle_2d(mesh.bundle())?,
+                mesh.agent_profile(),
+                std::iter::empty(),
+            ),
             ..Self::default()
         };
         for (link, kind) in mesh.resolved_links().iter().zip(mesh.traversal_kinds()) {
@@ -281,7 +301,14 @@ impl NavMesh2dQuery {
             nav.declarations
                 .insert(id, LinkDeclaration::new(link.declaration, link.endpoints));
         }
-        nav.base = Some(mesh.clone());
+        nav.runtime.ids = nav
+            .declarations
+            .keys()
+            .copied()
+            .zip(mesh.bundle().links.keys().copied())
+            .collect();
+
+        nav.runtime.record_mount(&Default::default());
         nav.mesh = Some(mesh);
         nav.reindex();
         Ok(nav)
@@ -356,6 +383,7 @@ impl NavMesh2dQuery {
         let (changed, candidate) = binding.poll(server, assets, Self::new);
         if let Some(mut candidate) = candidate {
             candidate.sync_origin(self.origin_translation, None);
+            candidate.runtime.record_mount(&self.runtime);
             candidate.restore_links(self);
             candidate.binding = self.binding.take();
             candidate.filter = std::mem::take(&mut self.filter);
@@ -368,22 +396,21 @@ impl NavMesh2dQuery {
     /// Finds the nearest point on triangles whose area passes `filter`.
     #[must_use]
     pub fn closest_point(&self, point: Vec2, filter: &NavQueryFilter) -> Option<Vec2> {
-        let mesh = self.mesh()?;
-        mesh.surface_index()
-            .project(point, f32::INFINITY, |id| {
-                walkable(mesh, id, filter).then_some(true)
-            })
-            .map(|hit| hit.position.as_vec2())
+        self.runtime
+            .nearest(
+                to_h(point.as_dvec2() - self.origin_translation),
+                f32::INFINITY,
+                filter,
+            )
+            .map(|hit| (from_h(hit.point) + self.origin_translation).as_vec2())
     }
 
     /// Includes the edges of allowed triangles.
     #[must_use]
     pub fn contains_point(&self, point: Vec2, filter: &NavQueryFilter) -> bool {
-        self.mesh().is_some_and(|mesh| {
-            mesh.surface_index()
-                .containing(point, |id| walkable(mesh, id, filter))
-                .is_some()
-        })
+        self.runtime
+            .nearest(to_h(point.as_dvec2() - self.origin_translation), 0., filter)
+            .is_some()
     }
 
     /// Finds a complete route between the projected start and goal.
@@ -400,7 +427,7 @@ impl NavMesh2dQuery {
         goal: Vec2,
         filter: &NavQueryFilter,
     ) -> NavReachability<NavPath2d> {
-        if self.base.is_none() {
+        if self.mesh.is_none() {
             return NavReachability::Unknown;
         }
         match self.find_path_with_options(start, goal, f32::INFINITY, filter, true) {
@@ -423,124 +450,93 @@ impl NavMesh2dQuery {
         filter: &NavQueryFilter,
         allow_partial: bool,
     ) -> Option<NavPath2dResult> {
-        let mesh = self.mesh()?;
-        if !goal.is_finite() {
+        let start = self.project_endpoint(start, max_snap_distance, filter)?;
+        let end = self.project_endpoint(goal, max_snap_distance, filter);
+        let fork = self.incident_links(filter);
+        let runtime = fork.as_ref().unwrap_or(&self.runtime);
+        let (output, is_partial) = runtime.plan(
+            start,
+            to_h(goal.as_dvec2() - self.origin_translation),
+            end,
+            filter,
+            allow_partial,
+        )?;
+        self.build_path(runtime, output, is_partial, fork.is_some())
+    }
+    /// Refresh retained corners from the current published geometry.
+    pub fn pull_funnel(&self, path: &NavPath2d) -> Option<NavPath2d> {
+        if !path.belongs_to(self) || !self.runtime.valid_since(&path.corridor, path.sequence) {
             return None;
         }
-        let project = |point| self.project_endpoint(point, max_snap_distance, filter);
-        let start = project(start)?;
-        let end = project(goal);
-        if !allow_partial {
-            let end = end?;
-            if self.links.is_empty()
-                && mesh.component_id(start.triangle) != mesh.component_id(end.triangle)
-            {
-                return None;
-            }
-        }
-
-        let destination = goal.as_dvec2();
-        let estimate_end = end.map_or(destination, |end| end.position);
-        let lower_bound = filter.minimum_cost(mesh.costs()) * self.link_bound;
-        let estimate = |position: DVec2| lower_bound * position.distance(estimate_end);
-        let midpoint = |edge| {
-            let [a, b] = mesh.edge(edge);
-            (a + b) * 0.5
-        };
-        let mut queue = SearchQueue::default();
-        queue.offer(
-            ArrivalId::Start,
-            0.0,
-            estimate(start.position),
-            ArrivalId::Start,
-        );
-        let mut partial = None;
-        while let Some((id, cost)) = queue.pop() {
-            let single;
-            let (position, faces): (DVec2, &[u32]) = match id {
-                ArrivalId::Start => {
-                    single = [start.triangle];
-                    (start.position, &single)
-                }
-                ArrivalId::Goal => {
-                    return Some(NavPath2dResult {
-                        path: self.make_path(mesh, start.position, queue.trace(id), end?.position),
-                        is_partial: false,
-                    });
-                }
-                ArrivalId::Portal(edge) => {
-                    single = [(edge / 3) as u32];
-                    (midpoint(edge), &single)
-                }
-                ArrivalId::Link(key) => {
-                    let (_, _, to) = self.crossing(key);
-                    (to.position, &to.faces)
-                }
-            };
-            // All allowed destination faces share one link arrival and one crossing cost.
-            // Expanding that arrival once avoids pairing every source face with every exit.
-            for triangle in faces
-                .iter()
-                .copied()
-                .filter(|&face| walkable(mesh, face, filter))
-            {
-                let area_cost = filter.cost(mesh.triangle_areas()[triangle as usize], mesh.costs());
-                let cost_to = |point| cost + position.distance(point) * area_cost;
-                if let Some(end) = end.filter(|end| end.triangle == triangle) {
-                    queue.offer(ArrivalId::Goal, cost_to(end.position), 0.0, id);
-                }
-                if allow_partial {
-                    let point = Triangle::new(mesh, triangle).closest(destination);
-                    let score = (point.distance_squared(destination), cost_to(point), id);
-                    if partial.as_ref().is_none_or(|(best, _)| score < *best) {
-                        partial = Some((score, point));
-                    }
-                }
-                for (side, &portal) in mesh.portals(triangle).iter().enumerate() {
-                    if id == ArrivalId::Portal(triangle as usize * 3 + side) {
-                        continue;
-                    }
-                    if let Some(portal) =
-                        portal.filter(|edge| walkable(mesh, (edge / 3) as u32, filter))
-                    {
-                        let point = midpoint(portal);
-                        queue.offer(
-                            ArrivalId::Portal(portal),
-                            cost_to(point),
-                            estimate(point),
-                            id,
-                        );
-                    }
-                }
-                for &key in self.outgoing.get(&triangle).into_iter().flatten() {
-                    if self.policies.contains_key(&key.id)
-                        || self.motions.get(&key.id).is_some_and(|m| !m.ready)
-                    {
-                        continue;
-                    }
-                    let (link, from, to) = self.crossing(key);
-                    let area = link.declaration.area;
-                    if filter.area_mask.contains(area) {
-                        let crossing = from.position.distance(to.position)
-                            * f64::from(link.declaration.cost_multiplier)
-                            * filter.cost(area, mesh.costs());
-                        queue.offer(
-                            ArrivalId::Link(key),
-                            cost_to(from.position) + crossing,
-                            estimate(to.position),
-                            id,
-                        );
-                    }
-                }
-            }
-        }
-        let ((_, _, id), point) = partial?;
-        Some(NavPath2dResult {
-            path: self.make_path(mesh, start.position, queue.trace(id), point),
-            is_partial: true,
-        })
+        self.build_path(
+            &self.runtime,
+            self.runtime.pull(&path.corridor)?,
+            false,
+            false,
+        )
+        .map(|r| r.path)
     }
-
+    fn build_path(
+        &self,
+        runtime: &crate::runtime::Runtime<hodox::verim::DVec2>,
+        output: hodox::PathOutput2d,
+        is_partial: bool,
+        incident: bool,
+    ) -> Option<NavPath2dResult> {
+        let mut precise = Vec::new();
+        let mut links = Vec::new();
+        for step in output.steps {
+            match step {
+                hodox::NavPathStep::Surface(p) => {
+                    let p = from_h(p) + self.origin_translation;
+                    if precise.last() != Some(&p) {
+                        precise.push(p);
+                    }
+                }
+                hodox::NavPathStep::OffMeshLink {
+                    id: key,
+                    start,
+                    end,
+                    tag,
+                    ..
+                } => {
+                    let (id, reverse, area) = runtime.marker(key, start)?;
+                    let [p, exit] = if incident {
+                        let link = self.links.get(&id)?;
+                        let mut pair = [link.start.position, link.end.position];
+                        if reverse {
+                            pair.reverse();
+                        }
+                        pair
+                    } else {
+                        [start, end].map(|v| from_h(v) + self.origin_translation)
+                    };
+                    if precise.last() != Some(&p) {
+                        precise.push(p);
+                    }
+                    links.push(NavPathLink2d {
+                        id,
+                        reverse,
+                        area,
+                        tag,
+                        revision: self.off_mesh_link_revision(id)?,
+                        start_index: precise.len() - 1,
+                    });
+                    precise.push(exit);
+                }
+            }
+        }
+        let path = NavPath2d {
+            sequence: self.runtime.history.seq,
+            points: precise.iter().map(|p| p.as_vec2()).collect(),
+            precise,
+            links,
+            corridor: output.corridor,
+            generation: self.generation.clone(),
+            carve_revision: self.carve_revision.clone(),
+        };
+        Some(NavPath2dResult { path, is_partial })
+    }
     #[must_use]
     pub fn is_path_current(&self, path: &NavPath2d) -> bool {
         Arc::ptr_eq(&self.generation, &path.generation)
@@ -577,10 +573,13 @@ impl NavMesh2dQuery {
             return false;
         };
 
+        if !path.carve_changed(self) && !self.runtime.valid_since(&path.corridor, path.sequence) {
+            return false;
+        }
         if next >= path.points.len() {
             return true;
         }
-        if next == 0 && surface::published_projection(mesh, path.precise[0], filter).is_none() {
+        if next == 0 && self.location(path.precise[0], filter).is_none() {
             return false;
         }
         let mut position = if next == 0 { path.precise[0] } else { position };
@@ -601,7 +600,9 @@ impl NavMesh2dQuery {
                                 .any(|&face| walkable(mesh, face, filter))
                         })
                 }
-                Err(_) => surface::segment_is_open(mesh, position, waypoint, filter),
+                Err(_) => self
+                    .constrain_step(position, waypoint, filter, &mut None)
+                    .is_some_and(|(hit, blocked)| !blocked || hit.as_vec2() == waypoint.as_vec2()),
             };
             if !open {
                 return false;
@@ -628,15 +629,15 @@ impl NavMesh2dQuery {
         &self,
         point: Vec2,
         snap: f32,
-        filter: &NavQueryFilter,
-    ) -> Option<Projection> {
-        let mesh = self.mesh()?;
-        let hit = project_endpoint(mesh, point, snap, filter)?;
-        // A carved target is excluded, even when the snap radius reaches the opposite bank.
-        if !self.rings.is_empty()
-            && hit.position.as_vec2() != point
+        f: &NavQueryFilter,
+    ) -> Option<hodox::SurfaceLocation2d> {
+        let hit =
+            self.runtime
+                .endpoint(to_h(point.as_dvec2() - self.origin_translation), snap, f)?;
+        if !self.footprints.is_empty()
+            && (from_h(hit.point) + self.origin_translation).as_vec2() != point
             && self
-                .base
+                .mesh
                 .as_ref()?
                 .surface_index()
                 .containing(point, |_| true)
@@ -646,68 +647,166 @@ impl NavMesh2dQuery {
         }
         Some(hit)
     }
-
-    fn crossing(&self, key: DirectedLink) -> (&ResolvedLink2d, &LinkAnchor2d, &LinkAnchor2d) {
-        let link = &self.links[&key.id];
-        if key.reverse {
-            (link, &link.end, &link.start)
+    fn location(&self, p: DVec2, f: &NavQueryFilter) -> Option<hodox::SurfaceLocation2d> {
+        let hit = self
+            .runtime
+            .nearest(to_h(p - self.origin_translation), f32::INFINITY, f)?;
+        ((from_h(hit.point) + self.origin_translation).as_vec2() == p.as_vec2()).then_some(hit)
+    }
+    pub fn view(&self) -> hodox::NavView2d {
+        self.runtime.world.view()
+    }
+    pub fn publications(&self) -> &std::collections::VecDeque<crate::NavPublication> {
+        &self.runtime.history.log
+    }
+    pub fn random_reachable_point(&self, center: Vec2, radius: f32, seed: u64) -> Option<Vec2> {
+        let origin = to_h(center.as_dvec2() - self.origin_translation);
+        let start = self.runtime.endpoint(origin, radius, &self.filter)?;
+        let view = self.view();
+        let mut scratch = hodox::QueryScratch::with_capacity(
+            view.tiles()
+                .iter()
+                .map(|(_, t)| t.triangles().len())
+                .sum::<usize>()
+                .max(1),
+            1,
+        );
+        let hit = view
+            .query()
+            .sample_reachable(
+                start.point,
+                self.runtime.filter(&self.filter),
+                seed,
+                hodox::QueryBudget(u32::MAX),
+                &mut scratch,
+            )
+            .ok()??;
+        let candidate = from_h(hit.point);
+        let point = if candidate.distance(from_h(origin)) <= f64::from(radius) {
+            candidate
         } else {
-            (link, &link.start, &link.end)
+            let towards = from_h(start.point)
+                + (candidate - from_h(start.point)).clamp_length_max(
+                    (f64::from(radius) - from_h(start.point).distance(from_h(origin))).max(0.),
+                );
+            from_h(
+                view.query()
+                    .nav_raycast_from(start, to_h(towards), self.runtime.filter(&self.filter))
+                    .position,
+            )
+        };
+        Some((point + self.origin_translation).as_vec2())
+    }
+    pub fn first_unreachable_triangle(&self, start: u32) -> Result<Option<u32>, NavQueryError> {
+        let mesh = self.mesh().ok_or(NavQueryError::NoMesh)?;
+        let tri = mesh
+            .triangles()
+            .get(start as usize)
+            .ok_or(NavQueryError::InvalidTriangle(start))?;
+        let p = tri
+            .map(|i| mesh.vertex(i) - self.origin_translation)
+            .into_iter()
+            .sum::<DVec2>()
+            / 3.;
+        let view = self.view();
+        let mut scratch = hodox::QueryScratch::with_capacity(
+            view.tiles()
+                .iter()
+                .map(|(_, t)| t.triangles().len())
+                .sum::<usize>()
+                .max(1),
+            1,
+        );
+        let key = view
+            .query()
+            .find_first_unreachable_face(to_h(p), self.runtime.filter(&self.filter), &mut scratch)
+            .map_err(|_| NavQueryError::InvalidTriangle(start))?;
+        Ok(key.and_then(|k| self.runtime.face_index(k)))
+    }
+    pub fn begin_tick(&mut self, tick: u64) {
+        self.runtime.history.tick = self.runtime.history.tick.max(tick);
+    }
+    pub fn raycast(
+        &self,
+        start: Vec2,
+        end: Vec2,
+        filter: &NavQueryFilter,
+    ) -> Option<NavRaycastHit2d> {
+        match self.raycast_outcome(start, end, filter) {
+            NavRaycastOutcome2d::Hit(hit) => Some(hit),
+            _ => None,
         }
     }
-
-    fn make_path(
+    pub fn raycast_outcome(
         &self,
-        mesh: &NavMesh2dAsset,
-        start: DVec2,
-        route: Vec<ArrivalId>,
-        end: DVec2,
-    ) -> NavPath2d {
-        let mut path = NavPath2d {
-            points: Vec::new(),
-            precise: vec![start],
-            links: Vec::new(),
-            generation: Arc::clone(&self.generation),
-            carve_revision: self.carve_revision.clone(),
-        };
-        let mut portals = Vec::new();
-        let mut section_start = start;
-        for entry in route {
-            match entry {
-                ArrivalId::Portal(edge) => portals.push(mesh.edge(edge)),
-                ArrivalId::Link(key) => {
-                    let (link, from, to) = self.crossing(key);
-                    funnel::append(&mut path.precise, &portals, section_start, from.position);
-                    path.links.push(NavPathLink2d {
-                        id: key.id,
-                        reverse: key.reverse,
-                        revision: self.off_mesh_link_revision(key.id).unwrap(),
-                        tag: link.declaration.tag,
-                        area: link.declaration.area,
-                        start_index: path.precise.len() - 1,
-                    });
-                    path.precise.push(to.position);
-                    section_start = to.position;
-                    portals.clear();
-                }
-                ArrivalId::Start | ArrivalId::Goal => {}
-            }
+        start: Vec2,
+        end: Vec2,
+        filter: &NavQueryFilter,
+    ) -> NavRaycastOutcome2d {
+        let view = self.view();
+        let ray = view.query().nav_raycast(
+            to_h(start.as_dvec2() - self.origin_translation),
+            to_h(end.as_dvec2() - self.origin_translation),
+            self.runtime.filter(filter),
+        );
+        match ray.outcome {
+            hodox::NavRaycastOutcome::NoSurface => NavRaycastOutcome2d::NoSurface,
+            hodox::NavRaycastOutcome::Clear => NavRaycastOutcome2d::Clear,
+            hodox::NavRaycastOutcome::Hit => NavRaycastOutcome2d::Hit(NavRaycastHit2d {
+                point: (from_h(ray.position) + self.origin_translation).as_vec2(),
+                t: ray.t as f32,
+                triangle: ray
+                    .last
+                    .and_then(|k| self.runtime.face_index(k))
+                    .unwrap_or_default(),
+            }),
         }
-        funnel::append(&mut path.precise, &portals, section_start, end);
-        path.points = path.precise.iter().map(|p| p.as_vec2()).collect();
-        path
+    }
+    pub(crate) fn constrain_step(
+        &self,
+        start: DVec2,
+        end: DVec2,
+        f: &NavQueryFilter,
+        current: &mut Option<hodox::identity::SurfaceKey>,
+    ) -> Option<(DVec2, bool)> {
+        let p = match *current {
+            Some(key) => hodox::SurfaceLocation2d {
+                key,
+                point: to_h(start - self.origin_translation),
+            },
+            None => self.location(start, f)?,
+        };
+        let view = self.view();
+        let p = view
+            .query()
+            .validate_location(p, self.runtime.filter(f))
+            .or_else(|| {
+                let hit = self.location(start, f)?;
+                (hit.key.tile_key() == p.key.tile_key()
+                    && hit.key.incarnation == p.key.incarnation
+                    && hit.key.sheet == p.key.sheet)
+                    .then_some(hit)
+            })?;
+        let ray = view.query().nav_raycast_from(
+            p,
+            to_h(end - self.origin_translation),
+            self.runtime.filter(f),
+        );
+        *current = Some(ray.last?);
+        Some((
+            from_h(ray.position) + self.origin_translation,
+            ray.outcome == hodox::NavRaycastOutcome::Hit,
+        ))
     }
 }
-
-fn project_endpoint(
-    mesh: &NavMesh2dAsset,
-    point: Vec2,
-    snap: f32,
-    filter: &NavQueryFilter,
-) -> Option<Projection> {
-    mesh.surface_index()
-        .project(point, snap, |id| Some(walkable(mesh, id, filter)))
-        .filter(|hit| walkable(mesh, hit.triangle, filter))
+fn walkable(mesh: &NavMesh2dAsset, i: u32, f: &NavQueryFilter) -> bool {
+    f.area_mask.contains(mesh.triangle_areas()[i as usize])
+}
+pub(crate) fn to_h(p: DVec2) -> hodox::verim::DVec2 {
+    hodox::verim::DVec2::new(p.x, p.y)
+}
+fn from_h(p: hodox::verim::DVec2) -> DVec2 {
+    DVec2::new(p.x, p.y)
 }
 
 pub(crate) fn refresh_bound_mesh(
@@ -730,3 +829,5 @@ pub(crate) fn refresh_bound_mesh(
 
 #[cfg(feature = "rollback")]
 mod rollback;
+#[cfg(test)]
+mod tests;

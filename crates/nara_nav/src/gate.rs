@@ -61,6 +61,15 @@ impl OffMeshLinkController3d {
         self.policy
     }
 
+    #[cfg(feature = "3d")]
+    pub(crate) fn set_deck_policy(&mut self, policy: OffMeshLinkPolicy) {
+        self.set_progress(match policy {
+            OffMeshLinkPolicy::Open => 0.,
+            OffMeshLinkPolicy::DrainOnly => self.drain_threshold,
+            OffMeshLinkPolicy::Closed => 1.,
+        });
+    }
+
     /// Restores the physical pose before the next occupancy check.
     pub fn set_progress(&mut self, progress: f32) {
         self.progress = if progress.is_finite() {

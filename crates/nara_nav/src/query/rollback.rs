@@ -11,7 +11,7 @@ use super::*;
 
 impl NavMesh3dQuery {
     pub(crate) fn link_ordinal(&self, id: OffMeshLinkId) -> Option<usize> {
-        let entries = &self.surface.as_ref()?.links.entries;
+        let entries = &self.runtime.ids;
         entries
             .contains_key(&id)
             .then(|| entries.keys().filter(|&&key| key < id).count())
@@ -30,8 +30,11 @@ impl NavMesh3dQuery {
     }
 
     pub(crate) fn checkpoint_eq(&self, other: &Self) -> bool {
-        self.surface.as_ref().map(|s| &s.links.policies)
-            == other.surface.as_ref().map(|s| &s.links.policies)
+        // Snapshot and publication history are restored independently of the host.
+        self.runtime.ids == other.runtime.ids
+            && self.surface.as_ref().map(|s| &s.links.policies)
+                == other.surface.as_ref().map(|s| &s.links.policies)
+            && self.gangplanks == other.gangplanks
             && self.motions == other.motions
             && self.binding == other.binding
             && self.source_to_local == other.source_to_local
@@ -46,6 +49,16 @@ impl NavMesh3dQuery {
         digest: &mut CanonicalDigest,
         ordinal: &impl Fn(nara_ecs::Entity) -> Option<u64>,
     ) -> DigestResult {
+        digest.push_bytes(&self.runtime.world.digest());
+        digest.push_u64(self.gangplanks.len() as u64);
+        for (id, plank) in &self.gangplanks {
+            digest.push_f64(plank.settings.engage)?;
+            digest.push_f64(plank.settings.release)?;
+            digest.push_u64(plank.settings.min_dwell_ticks);
+            digest.push_u64(plank.since);
+            digest.push_u8(plank.gate.policy() as u8);
+            crate::rollback::write_motion(digest, self.motions.get(id), ordinal, dvec3)?;
+        }
         dvec3(digest, self.source_to_local)?;
         self.filter.write_digest(digest)?;
         optional(digest, self.surface.as_ref(), |digest, surface| {
@@ -112,9 +125,9 @@ impl NavPath3d {
         for &point in self.source_points.iter() {
             dvec3(digest, point)?;
         }
-        digest.push_u64(self.triangles.len() as u64);
-        for &triangle in &self.triangles {
-            digest.push_u32(triangle);
+        digest.push_u64(self.corridor.len() as u64);
+        for key in self.corridor.surfaces() {
+            crate::rollback::surface_key(digest, key)?;
         }
         digest.push_u64(self.links.len() as u64);
         for link in &self.links {

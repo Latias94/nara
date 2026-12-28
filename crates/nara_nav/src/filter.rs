@@ -99,17 +99,28 @@ impl NavQueryFilter {
             .map(|cost| cost.unwrap_or(1.0))
     }
 
+    pub(crate) fn hodox(
+        &self,
+        profile: hodox::identity::AgentProfile,
+    ) -> hodox::filter::NavQueryFilter {
+        let mut filter = hodox::filter::NavQueryFilter::new(
+            profile,
+            hodox::filter::NavAreaMask(self.area_mask.0),
+        );
+        for (i, value) in self.overrides.iter().enumerate() {
+            if let Some(cost) = value {
+                filter.set_area_cost(
+                    hodox::filter::NavAreaId::new(i as u8).unwrap(),
+                    f64::from(*cost),
+                );
+            }
+        }
+        filter
+    }
+    #[cfg(feature = "3d")]
     pub(crate) fn cost(&self, area: NavAreaId, cooked: &[f32; AREA_COUNT]) -> f64 {
         let index = usize::from(area.0);
         f64::from(self.overrides[index].unwrap_or(cooked[index]))
-    }
-
-    pub(crate) fn minimum_cost(&self, cooked: &[f32; AREA_COUNT]) -> f64 {
-        (0..AREA_COUNT)
-            .map(|index| NavAreaId(index as u8))
-            .filter(|&area| self.area_mask.contains(area))
-            .map(|area| self.cost(area, cooked))
-            .fold(f64::INFINITY, f64::min)
     }
 
     #[cfg(feature = "3d")]
