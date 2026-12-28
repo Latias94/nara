@@ -3,7 +3,10 @@ use std::sync::Arc;
 use nara::{
     audio::AudioBusId,
     ecs::bevy_ecs::{error::Result as SystemResult, message::Messages},
-    input::InputSeatId,
+    input::{
+        ActionMap, ActionState, ConfirmConvention, DeviceCalibrations, HapticPreferences,
+        HapticsMixer, InputSeatId,
+    },
     prelude::{ActionMaps, AudioMixer, GamepadRumble, Resource, World},
     save::prelude::*,
     window::{PrimaryWindowId, Window, WindowId, WindowMode},
@@ -27,6 +30,7 @@ mod tests;
 
 use controls::Bindings;
 pub use controls::{BindDevice, BindingSlot, ControlAction};
+pub(super) use controls::{PromptDevices, Prompts, menu_context};
 pub(super) use snapshot::SettingsSnapshot;
 
 const SAVE_SLOT: &str = "settings";
@@ -41,6 +45,9 @@ pub(super) struct Settings {
     pub(super) bloom: bool,
     pub(super) shake: bool,
     pub(super) rumble: bool,
+    pub(super) rumble_intensity: f32,
+    pub(super) reduce_motion: bool,
+    pub(super) confirm_convention: ConfirmConvention,
     pub(super) callsign: String,
     bindings: Bindings,
 }
@@ -55,8 +62,11 @@ impl Default for Settings {
             bloom: true,
             shake: true,
             rumble: true,
+            rumble_intensity: 1.0,
+            reduce_motion: false,
+            confirm_convention: ConfirmConvention::SouthConfirm,
             callsign: "PILOT".into(),
-            bindings: Bindings::DEFAULT,
+            bindings: Bindings::default(),
         }
     }
 }
@@ -67,6 +77,7 @@ impl Settings {
     }
 
     fn normalize(&mut self, previous: &Self) {
+        self.rumble_intensity = unit_gain(self.rumble_intensity, previous.rumble_intensity);
         self.master = unit_gain(self.master, previous.master);
         self.sfx = unit_gain(self.sfx, previous.sfx);
         self.callsign = bounded_callsign(&self.callsign);
@@ -104,6 +115,7 @@ pub(super) fn save_config() -> Result<SaveManagerConfig<SettingsSnapshot>, SaveE
         .map_err(|_| SaveError::InvalidAppId(PROJECT_ID.into()))?;
     Ok(
         SaveManagerConfig::new(project, SaveSlotKey::new(SAVE_SLOT)?)
+            .with_migration::<snapshot::SettingsSnapshotV1>(|old| Ok(old.migrate()))
             .with_merge(SettingsSnapshot::merge),
     )
 }
@@ -150,6 +162,9 @@ fn merge_settings_edits(
         bloom,
         shake,
         rumble,
+        rumble_intensity,
+        reduce_motion,
+        confirm_convention,
         callsign,
         bindings.keyboard,
         bindings.gamepad
@@ -169,19 +184,35 @@ pub(super) fn apply(world: &mut World) -> SystemResult {
 
     let mut settings = current.clone();
     settings.normalize(previous.unwrap_or(&storage.saved));
-    let bindings_changed = previous.is_none_or(|prior| prior.bindings != settings.bindings);
+    let bindings_changed = previous.is_none_or(|prior| {
+        prior.bindings != settings.bindings
+            || prior.confirm_convention != settings.confirm_convention
+    });
     let stop_rumble = !settings.rumble && previous.is_none_or(|prior| prior.rumble);
     if bindings_changed || !has_primary_map {
-        let map = settings.action_map()?;
-        if let Some(mut maps) = world.get_resource_mut::<ActionMaps>() {
-            if let Some(primary) = maps.get_mut(InputSeatId::PRIMARY) {
-                primary.replace_bindings(map.bindings_handle());
-            } else {
-                maps.insert(InputSeatId::PRIMARY, map)?;
-            }
-        } else {
-            world.insert_resource(ActionMaps::new(map));
-        }
+        let mut model = settings.model()?;
+        world.init_resource::<ActionMaps>();
+        world.init_resource::<ActionState>();
+        world.init_resource::<DeviceCalibrations>();
+        world.resource_scope(
+            |world, mut maps: nara::ecs::Mut<ActionMaps>| -> SystemResult {
+                if maps.primary().is_none() {
+                    maps.set_primary(ActionMap::default())?;
+                }
+                maps.set_confirm_convention(InputSeatId::PRIMARY, settings.confirm_convention)?;
+                // Replacing the live bindings advances BindingRevision and invalidates this frame's contributions.
+                world.resource_scope(
+                    |world, mut profiles: nara::ecs::Mut<DeviceCalibrations>| {
+                        model.apply_live(
+                            &mut maps,
+                            &mut profiles,
+                            &mut world.resource_mut::<ActionState>(),
+                        )
+                    },
+                )?;
+                Ok(())
+            },
+        )?;
     }
 
     if let Some(mut mixer) = world.get_resource_mut::<AudioMixer>() {
@@ -223,7 +254,17 @@ pub(super) fn apply(world: &mut World) -> SystemResult {
 
     #[cfg(feature = "desktop")]
     apply_camera_settings(world, &settings);
-    if stop_rumble && let Some(mut messages) = world.get_resource_mut::<Messages<GamepadRumble>>() {
+    if let Some(mut haptics) = world.get_resource_mut::<HapticsMixer>() {
+        haptics.set_preferences(
+            InputSeatId::PRIMARY,
+            HapticPreferences {
+                enabled: settings.rumble,
+                intensity: settings.rumble_intensity,
+            },
+        );
+    } else if stop_rumble
+        && let Some(mut messages) = world.get_resource_mut::<Messages<GamepadRumble>>()
+    {
         messages.write(GamepadRumble::Stop { gamepad: None });
     }
 
@@ -250,7 +291,7 @@ fn apply_camera_settings(world: &mut World, settings: &Settings) {
         }
     }
 
-    if !settings.shake {
+    if !settings.shake || settings.reduce_motion {
         for (settings, mut state) in world
             .query::<(&CameraShake, &mut CameraShakeState)>()
             .iter_mut(world)

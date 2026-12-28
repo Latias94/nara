@@ -2,7 +2,10 @@ use std::{f32::consts::FRAC_PI_2, time::Duration};
 
 use nara::{
     camera_rig::{CameraConfiner, CameraFollow, CameraFollowTarget, CameraShake, CameraShakeState},
-    ecs::bevy_ecs::{error::Result as SystemResult, message::MessageWriter, query::Without},
+    ecs::bevy_ecs::{error::Result as SystemResult, query::Without},
+    input::{
+        HapticCommand, HapticRequest, HapticSourceId, HapticTarget, HapticsMixer, InputSeatId,
+    },
     prelude::*,
     render_wgpu::{BloomSettings, ScreenFadeSettings},
     render2d::{
@@ -445,8 +448,8 @@ pub(super) fn update_appearance(
         Query<&mut CameraShakeState>,
     ),
     mut gates: Query<(&SpriteSource, &mut Sprite, &mut Transform)>,
-    (settings, device): (Option<Res<Settings>>, Option<Res<ActiveInputDevice>>),
-    mut rumble: Option<MessageWriter<GamepadRumble>>,
+    settings: Option<Res<Settings>>,
+    mut rumble: Option<ResMut<HapticsMixer>>,
 ) -> SystemResult {
     let Some(mut effects) = effects else {
         return Ok(());
@@ -469,7 +472,9 @@ pub(super) fn update_appearance(
     let shields = round.shields();
     let damaged = shields < effects.shields;
     if damaged
-        && settings.as_ref().is_none_or(|settings| settings.shake)
+        && settings
+            .as_ref()
+            .is_none_or(|settings| settings.shake && !settings.reduce_motion)
         && let Some(camera) = effects.camera
         && let Ok(mut shake) = shakes.get_mut(camera)
     {
@@ -490,20 +495,9 @@ pub(super) fn update_appearance(
     let powered = round.can_extract();
     let unlocked_gate = powered && !effects.powered;
     if settings.is_some_and(|settings| settings.rumble)
-        && let Some(rumble) = &mut rumble
-        && let Some((strong, weak, milliseconds)) =
-            flight_rumble(damaged, picked_up_cell, unlocked_gate)
+        && let Some(mixer) = &mut rumble
     {
-        let gamepad = match device.as_deref().map(ActiveInputDevice::primary) {
-            Some(InputDeviceKind::Gamepad(id)) => Some(id),
-            _ => None,
-        };
-        rumble.write(GamepadRumble::Pulse {
-            gamepad,
-            strong,
-            weak,
-            duration: Duration::from_millis(milliseconds),
-        });
+        play_flight_haptics(mixer, damaged, picked_up_cell, unlocked_gate);
     }
     if powered != effects.powered
         && let Some(gate) = effects.gate
@@ -528,14 +522,63 @@ pub(super) fn update_appearance(
     Ok(())
 }
 
-fn flight_rumble(damaged: bool, pickup: bool, gate: bool) -> Option<(f32, f32, u64)> {
-    if damaged {
-        Some((0.66, 0.27, 175))
-    } else if gate {
-        Some((0.42, 0.58, 200))
-    } else if pickup {
-        Some((0.10, 0.35, 110))
-    } else {
-        None
+fn play_flight_haptics(
+    mixer: &mut HapticsMixer,
+    damaged: bool,
+    picked_up_cell: bool,
+    unlocked_gate: bool,
+) {
+    for (active, source, priority, strong, weak, ms) in [
+        (damaged, HapticSourceId(1), 30, 0.66, 0.27, 175),
+        (picked_up_cell, HapticSourceId(2), 10, 0.10, 0.35, 110),
+        (unlocked_gate, HapticSourceId(3), 20, 0.42, 0.58, 200),
+    ] {
+        if active {
+            mixer.submit(HapticCommand::Play(HapticRequest {
+                source,
+                priority,
+                strong,
+                weak,
+                duration: Duration::from_millis(ms),
+                target: HapticTarget::Seat(InputSeatId::PRIMARY),
+            }));
+        }
     }
+}
+
+#[test]
+fn damage_preempts_unlock_without_erasing_it_or_vibrating_other_seats() {
+    use nara::input::{HapticCapability, HapticPreferences};
+    let mut mixer = HapticsMixer::default();
+    mixer.route_device(1, 1, InputSeatId::PRIMARY, HapticCapability::Available);
+    mixer.route_device(2, 1, InputSeatId::new(2), HapticCapability::Available);
+    mixer.set_preferences(
+        InputSeatId::PRIMARY,
+        HapticPreferences {
+            enabled: true,
+            intensity: 0.5,
+        },
+    );
+    play_flight_haptics(&mut mixer, true, true, true);
+    assert_eq!(mixer.active_sources(1), 3);
+    assert_eq!(mixer.active_sources(2), 0);
+    assert_eq!(
+        mixer.finish_frame(),
+        &[GamepadRumble::Pulse {
+            gamepad: Some(1),
+            strong: 0.33,
+            weak: 0.135,
+            duration: Duration::from_millis(175)
+        }]
+    );
+    mixer.begin_frame(Duration::from_millis(175));
+    assert_eq!(
+        mixer.finish_frame(),
+        &[GamepadRumble::Pulse {
+            gamepad: Some(1),
+            strong: 0.21,
+            weak: 0.29,
+            duration: Duration::from_millis(25)
+        }]
+    );
 }

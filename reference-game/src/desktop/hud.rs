@@ -3,7 +3,9 @@ use nara::{
         DetectChanges, NonSendMut, Res, ResMut, Resource, World,
         bevy_ecs::{change_detection::Tick, error::Result as SystemResult},
     },
-    input::{ActiveInputDevice, InputDeviceKind},
+    input::{
+        ActionMaps, ActiveInputDevice, BindingRevision, GamepadDevices, InputSeatId, PromptFamily,
+    },
     prelude::RenderTarget,
     ui::{FretHostBindings, Ui, UiDocument, UiId, UiValue},
 };
@@ -14,7 +16,7 @@ use crate::{
     simulation::GameplayActive,
 };
 
-use super::settings::Settings;
+use super::settings::{PromptDevices, Prompts, Settings};
 
 // Rebuild with the nara_ui example `rebuild_fretb -- --write`.
 const HUD: &[u8] = include_bytes!("hud.fretb");
@@ -38,7 +40,7 @@ struct Readout {
 pub(super) struct HudState {
     id: UiId,
     round: Option<Readout>,
-    controls: Option<(Option<Tick>, InputDeviceKind)>,
+    controls: Option<(Option<Tick>, PromptFamily, BindingRevision)>,
 }
 
 impl HudState {
@@ -88,7 +90,9 @@ pub(super) fn setup(world: &mut World, target: RenderTarget) -> SystemResult {
 pub(super) fn update(
     (round, campaign): (Res<Round>, Res<Campaign>),
     (active, settings): (Option<Res<GameplayActive>>, Option<Res<Settings>>),
-    device: Option<Res<ActiveInputDevice>>,
+    maps: Res<ActionMaps>,
+    device: Res<ActiveInputDevice>,
+    (pads, extra): (Option<Res<GamepadDevices>>, Option<Res<PromptDevices>>),
     mut ui: NonSendMut<Ui>,
     mut state: ResMut<HudState>,
 ) {
@@ -102,10 +106,12 @@ pub(super) fn update(
     };
 
     let controls = active.as_ref().and(settings.as_ref());
-    let device = device
-        .as_deref()
-        .map_or(InputDeviceKind::default(), ActiveInputDevice::primary);
-    let control_source = (controls.map(|settings| settings.last_changed()), device);
+    let prompts = Prompts::new(&maps, &device, pads.as_deref(), extra.as_deref());
+    let control_source = (
+        controls.map(|settings| settings.last_changed()),
+        prompts.family,
+        maps.evaluator().revision(InputSeatId::PRIMARY),
+    );
     if state.controls != Some(control_source) {
         let (prompt, callsign) = controls.map_or_else(
             || (DEFAULT_CONTROLS.into(), "".into()),
@@ -116,7 +122,7 @@ pub(super) fn update(
                     &settings.callsign
                 };
                 (
-                    settings.prompt(device).into(),
+                    prompts.hud(settings).into(),
                     format!("Callsign  {name}").into(),
                 )
             },

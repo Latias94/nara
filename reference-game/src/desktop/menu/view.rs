@@ -9,7 +9,8 @@ use nara::{
     },
 };
 
-use crate::desktop::settings::{BindingSlot, Settings};
+use crate::desktop::settings::{BindingSlot, Prompts, Settings};
+use nara::input::{ActionMaps, ActiveInputDevice};
 
 #[cfg(test)]
 use nara::ui::core::NodeId;
@@ -64,6 +65,16 @@ impl View {
         if page == Page::Settings {
             crate::desktop::fonts::register(world, &mut document);
         }
+        // Retry is conditional and Continue starts disabled. Resolve those bindings before
+        // the coordinator validates focus, even before the first window presentation.
+        if matches!(page, Page::Title | Page::Result { .. }) {
+            let (w, h) = crate::WINDOW_SIZE;
+            document.prepare(
+                nara::ui::core::layout::ViewportMetrics::new([w as f32, h as f32]),
+                1.0,
+                0.0,
+            )?;
+        }
         let id = world.non_send_mut::<Ui>().mount(
             document,
             UiSurfaceMode::ScreenOverlay {
@@ -98,6 +109,10 @@ impl View {
                     "settings.bloom",
                     "settings.shake",
                     "settings.rumble",
+                    "settings.intensity",
+                    "settings.reduce_motion",
+                    "settings.east_confirm",
+                    "settings.preview",
                     "settings.callsign",
                     "bindings.up_keyboard",
                     "bindings.up_gamepad",
@@ -148,7 +163,18 @@ impl View {
         document.set_control_input_handler(input::dispatch);
         let data = document.data_mut();
         if page == Page::Settings {
-            settings::sync(data, settings, None);
+            let maps = ActionMaps::new(settings.action_map()?);
+            settings::sync(
+                data,
+                settings,
+                None,
+                settings::labels(&Prompts::new(
+                    &maps,
+                    &ActiveInputDevice::default(),
+                    None,
+                    None,
+                )),
+            );
         }
         set(data, "menu.note", UiValue::Str(note.into()));
         match page {
@@ -245,6 +271,15 @@ impl View {
         note: &str,
         capture: Option<BindingSlot>,
     ) -> SystemResult {
+        let fallback;
+        let active = ActiveInputDevice::default();
+        let prompts = if let Some(live) = Prompts::from_world(world) {
+            live
+        } else {
+            fallback = ActionMaps::new(settings.action_map()?);
+            Prompts::new(&fallback, &active, None, None)
+        };
+        let labels = settings::labels(&prompts);
         let mut ui = world.non_send_mut::<Ui>();
         let Some(mut document) = ui.document_mut(self.id) else {
             return Ok(());
@@ -252,7 +287,7 @@ impl View {
         let data = document.data_mut();
         set(data, "menu.note", UiValue::Str(note.into()));
         if self.page == Page::Settings {
-            settings::sync(data, settings, capture);
+            settings::sync(data, settings, capture, labels);
         }
         Ok(())
     }

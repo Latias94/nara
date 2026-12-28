@@ -1,12 +1,9 @@
 use std::{error::Error, fmt};
 
-use nara::input::{
-    ActionBinding, ActionContext, ActionId, ActionIdError, ActionMap, ActionMapError,
-    ActionTransform, AxisDeadZone, AxisDirection, GamepadAxis, GamepadButton, InputBinding,
-    InputDeviceKind, KeyCode, RebindPolicy,
-};
-
 use super::Settings;
+use nara::input::*;
+#[cfg(feature = "desktop")]
+use nara::ui::PromptCatalog;
 
 const MOVE_X: &str = "move.x";
 const MOVE_Y: &str = "move.y";
@@ -97,9 +94,62 @@ pub struct BindingSlot {
 }
 
 impl BindingSlot {
-    const fn index(self) -> usize {
-        self.device as usize * CONTROL_COUNT + self.action.index()
+    pub(in crate::desktop) fn all() -> impl Iterator<Item = Self> {
+        [BindDevice::Keyboard, BindDevice::Gamepad]
+            .into_iter()
+            .flat_map(|device| ControlAction::ALL.map(|action| Self { action, device }))
     }
+    pub(in crate::desktop) fn key(self) -> String {
+        let action = match self.action {
+            ControlAction::Up => "up",
+            ControlAction::Down => "down",
+            ControlAction::Left => "left",
+            ControlAction::Right => "right",
+            ControlAction::Restart => "restart",
+            ControlAction::Pause => "pause",
+        };
+        let device = match self.device {
+            BindDevice::Keyboard => "keyboard",
+            BindDevice::Gamepad => "gamepad",
+        };
+        format!("{action}.{device}")
+    }
+    pub(super) fn id(self) -> BindingId {
+        BindingId::new(format!("pilot.{}", self.key())).expect("static pilot binding ID")
+    }
+    pub(super) fn default_input(self) -> InputBinding {
+        match self.device {
+            BindDevice::Keyboard => InputBinding::Key(KEYS[self.action.index()]),
+            BindDevice::Gamepad => InputBinding::GamepadButton(BUTTONS[self.action.index()].code()),
+        }
+    }
+    pub(super) fn validate(self, input: InputBinding) -> Result<(), BindingError> {
+        match (self.device, input) {
+            (BindDevice::Keyboard, InputBinding::Key(KeyCode::Escape)) => {
+                return if self.action == ControlAction::Pause {
+                    Ok(())
+                } else {
+                    Err(BindingError::ReservedEscape)
+                };
+            }
+            (BindDevice::Keyboard, InputBinding::Key(_)) => (),
+            (BindDevice::Gamepad, InputBinding::GamepadButton(code)) => {
+                GamepadButton::from_code(code).ok_or(BindingError::UnknownGamepadButton(code))?;
+            }
+            _ => return Err(BindingError::WrongDevice),
+        }
+        if self.action == ControlAction::Pause && menu_control(input) {
+            return Err(BindingError::ReservedForUi);
+        }
+        Ok(())
+    }
+}
+
+pub(super) fn menu_control(input: InputBinding) -> bool {
+    ActionMaps::default()
+        .evaluator()
+        .navigation_button(InputSeatId::PRIMARY, input)
+        .is_some()
 }
 
 #[derive(Debug)]
@@ -107,7 +157,7 @@ pub(in crate::desktop) enum BindingError {
     WrongDevice,
     UnknownGamepadButton(u16),
     ReservedEscape,
-    ReservedEast,
+    ReservedCancel,
     ReservedForUi,
     ActionId(ActionIdError),
     Map(ActionMapError),
@@ -119,8 +169,8 @@ impl fmt::Display for BindingError {
             Self::WrongDevice => formatter.write_str("Use a key or button on the selected device."),
             Self::UnknownGamepadButton(code) => write!(formatter, "Unknown gamepad button {code}."),
             Self::ReservedEscape => formatter.write_str("Escape can only be assigned to Pause."),
-            Self::ReservedEast => {
-                formatter.write_str("Gamepad East is reserved for cancelling capture.")
+            Self::ReservedCancel => {
+                formatter.write_str("This control is reserved for cancelling capture.")
             }
             Self::ReservedForUi => {
                 formatter.write_str("Choose a Pause binding outside the menu controls.")
@@ -145,187 +195,84 @@ impl From<ActionMapError> for BindingError {
     }
 }
 
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(super) const KEYS: [KeyCode; CONTROL_COUNT] = [
+    KeyCode::KeyW,
+    KeyCode::KeyS,
+    KeyCode::KeyA,
+    KeyCode::KeyD,
+    KeyCode::KeyR,
+    KeyCode::Escape,
+];
+pub(super) const BUTTONS: [GamepadButton; CONTROL_COUNT] = [
+    GamepadButton::DPadUp,
+    GamepadButton::DPadDown,
+    GamepadButton::DPadLeft,
+    GamepadButton::DPadRight,
+    GamepadButton::West,
+    GamepadButton::Start,
+];
+
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
 pub(super) struct Bindings {
-    pub(super) keyboard: [KeyCode; CONTROL_COUNT],
-    pub(super) gamepad: [GamepadButton; CONTROL_COUNT],
+    pub(super) keyboard: RebindOverrides,
+    pub(super) gamepad: RebindOverrides,
 }
 
 impl Bindings {
-    pub(super) const DEFAULT: Self = Self {
-        keyboard: [
-            KeyCode::KeyW,
-            KeyCode::KeyS,
-            KeyCode::KeyA,
-            KeyCode::KeyD,
-            KeyCode::KeyR,
-            KeyCode::Escape,
-        ],
-        gamepad: [
-            GamepadButton::DPadUp,
-            GamepadButton::DPadDown,
-            GamepadButton::DPadLeft,
-            GamepadButton::DPadRight,
-            GamepadButton::West,
-            GamepadButton::Start,
-        ],
-    };
-
-    fn binding(&self, slot: BindingSlot) -> InputBinding {
-        match slot.device {
-            BindDevice::Keyboard => InputBinding::Key(self.keyboard[slot.action.index()]),
-            BindDevice::Gamepad => {
-                InputBinding::GamepadButton(self.gamepad[slot.action.index()].code())
-            }
+    fn get(&self, slot: BindingSlot) -> InputBinding {
+        let overrides = match slot.device {
+            BindDevice::Keyboard => &self.keyboard,
+            BindDevice::Gamepad => &self.gamepad,
+        };
+        match overrides.get(&slot.id()) {
+            Some(BindingOverride::Input(input)) => input,
+            _ => slot.default_input(),
         }
     }
-
-    fn set(&mut self, slot: BindingSlot, input: InputBinding) -> Result<(), BindingError> {
-        let index = slot.action.index();
-        let is_pause = slot.action == ControlAction::Pause;
-        match (slot.device, input) {
-            (BindDevice::Keyboard, InputBinding::Key(key)) => {
-                if key == KeyCode::Escape && !is_pause {
-                    return Err(BindingError::ReservedEscape);
-                }
-                if is_pause && is_focus_action_key(key) {
-                    return Err(BindingError::ReservedForUi);
-                }
-                self.keyboard[index] = key;
-            }
-            (BindDevice::Gamepad, InputBinding::GamepadButton(code)) => {
-                let button = GamepadButton::from_code(code)
-                    .ok_or(BindingError::UnknownGamepadButton(code))?;
-                if button == GamepadButton::East {
-                    return Err(BindingError::ReservedEast);
-                }
-                if is_pause && is_focus_action_button(button) {
-                    return Err(BindingError::ReservedForUi);
-                }
-                self.gamepad[index] = button;
-            }
-            _ => return Err(BindingError::WrongDevice),
-        }
-        Ok(())
-    }
-
-    pub(super) fn recover_keyboard(
-        mut keys: [KeyCode; CONTROL_COUNT],
-    ) -> Option<[KeyCode; CONTROL_COUNT]> {
-        if !distinct(&keys) {
-            return None;
-        }
-        let pause = ControlAction::Pause.index();
-        if let Some(escape) = keys.iter().position(|&key| key == KeyCode::Escape) {
-            keys.swap(pause, escape);
-        } else if is_focus_action_key(keys[pause]) {
-            keys[pause] = KeyCode::Escape;
-        }
-        Some(keys)
-    }
-
-    pub(super) fn recover_gamepad(
-        mut buttons: [GamepadButton; CONTROL_COUNT],
-    ) -> Option<[GamepadButton; CONTROL_COUNT]> {
-        if !distinct(&buttons) || buttons.contains(&GamepadButton::East) {
-            return None;
-        }
-        let pause = ControlAction::Pause.index();
-        if is_focus_action_button(buttons[pause]) {
-            if let Some(start) = buttons
-                .iter()
-                .position(|&button| button == GamepadButton::Start)
-            {
-                buttons.swap(pause, start);
-            } else {
-                buttons[pause] = GamepadButton::Start;
+    pub(super) fn from_model(model: &InputSettingsModel) -> Result<Self, BindingError> {
+        let mut result = Self::default();
+        for slot in BindingSlot::all() {
+            let id = slot.id();
+            let input = model
+                .binding_by_id(&id)
+                .and_then(|row| row.input)
+                .ok_or(BindingError::WrongDevice)?;
+            slot.validate(input)?;
+            if input != slot.default_input() {
+                let device = match slot.device {
+                    BindDevice::Keyboard => &mut result.keyboard,
+                    BindDevice::Gamepad => &mut result.gamepad,
+                };
+                device.insert(id, BindingOverride::Input(input))?;
             }
         }
-        Some(buttons)
+        Ok(result)
     }
-
-    fn primary_bindings(&self) -> Result<Vec<ActionBinding>, ActionIdError> {
-        [BindDevice::Keyboard, BindDevice::Gamepad]
-            .into_iter()
-            .flat_map(|device| {
-                ControlAction::ALL
-                    .into_iter()
-                    .map(move |action| BindingSlot { action, device })
-            })
-            .map(|slot| slot.action.action_binding(self.binding(slot)))
-            .collect()
-    }
-
-    fn action_map(&self) -> Result<ActionMap, BindingError> {
-        let mut bindings = self.primary_bindings()?;
-        for (action, key) in ARROW_BINDINGS
-            .into_iter()
-            .chain([(ControlAction::Restart, KeyCode::Enter)])
-        {
-            if !self.keyboard.contains(&key) {
-                bindings.push(action.action_binding(InputBinding::Key(key))?);
-            }
+    pub(super) fn defaults() -> Result<ActionMapBuilder, ActionMapError> {
+        let mut builder = ActionMapBuilder::gameplay();
+        for slot in BindingSlot::all() {
+            builder.bind_with_id(slot.id(), slot.action.action_binding(slot.default_input())?)?;
         }
-        for (name, axis) in [
-            (MOVE_X, GamepadAxis::LeftStickX),
-            (MOVE_Y, GamepadAxis::LeftStickY),
-        ] {
-            bindings.push(ActionBinding::gamepad_axis(
-                ActionId::new(name)?,
-                axis,
-                AxisDeadZone::NONE,
-                false,
-            ));
-        }
-        Ok(ActionMap::from_bindings(bindings)?)
+        Ok(builder)
     }
 }
 
-fn distinct<T: Eq>(values: &[T]) -> bool {
-    values
-        .iter()
-        .enumerate()
-        .all(|(index, value)| !values[..index].contains(value))
-}
-
-fn is_focus_action_key(key: KeyCode) -> bool {
-    matches!(
-        key,
-        KeyCode::Tab
-            | KeyCode::ArrowLeft
-            | KeyCode::ArrowRight
-            | KeyCode::ArrowUp
-            | KeyCode::ArrowDown
-            | KeyCode::Enter
-            | KeyCode::NumpadEnter
-            | KeyCode::Space
-    )
-}
-
-fn is_focus_action_button(button: GamepadButton) -> bool {
-    matches!(
-        button,
-        GamepadButton::DPadLeft
-            | GamepadButton::DPadRight
-            | GamepadButton::DPadUp
-            | GamepadButton::DPadDown
-            | GamepadButton::South
-    )
+pub(in crate::desktop) fn menu_context() -> ActionContext {
+    ActionContext::new("ui.menu").expect("static menu context")
 }
 
 impl Settings {
     pub(in crate::desktop) fn binding(&self, slot: BindingSlot) -> InputBinding {
-        self.bindings.binding(slot)
+        self.bindings.get(slot)
     }
-
-    pub(in crate::desktop) fn binding_label(&self, slot: BindingSlot) -> String {
-        match slot.device {
-            BindDevice::Keyboard => key_label(self.bindings.keyboard[slot.action.index()]).into(),
-            BindDevice::Gamepad => button_label(self.bindings.gamepad[slot.action.index()]).into(),
-        }
+    fn uses_key(&self, key: KeyCode) -> bool {
+        ControlAction::ALL.into_iter().any(|action| {
+            self.binding(BindingSlot {
+                action,
+                device: BindDevice::Keyboard,
+            }) == InputBinding::Key(key)
+        })
     }
-
-    #[cfg(all(test, not(target_arch = "wasm32")))]
     pub(in crate::desktop) fn pause_bindings(&self) -> [InputBinding; 2] {
         [BindDevice::Keyboard, BindDevice::Gamepad].map(|device| {
             self.binding(BindingSlot {
@@ -334,7 +281,61 @@ impl Settings {
             })
         })
     }
-
+    // Edit just the named primary controls. Derived fallbacks must never take part in swaps.
+    fn definition(&self, live: bool) -> Result<ActionMapDefinition, ActionMapError> {
+        let mut builder = Bindings::defaults()?;
+        builder.default_navigation()?;
+        if live {
+            for (action, key) in ARROW_BINDINGS
+                .into_iter()
+                .chain([(ControlAction::Restart, KeyCode::Enter)])
+            {
+                if !self.uses_key(key) {
+                    builder.bind(action.action_binding(InputBinding::Key(key))?)?;
+                }
+            }
+            for (name, axis) in [
+                (MOVE_X, GamepadAxis::LeftStickX),
+                (MOVE_Y, GamepadAxis::LeftStickY),
+            ] {
+                builder.bind(ActionBinding::gamepad_axis(
+                    ActionId::new(name)?,
+                    axis,
+                    AxisDeadZone::NONE,
+                    false,
+                ))?;
+            }
+            builder.declare_context_with_pause(menu_context(), false, PausePolicy::Continue)?;
+            for input in self.pause_bindings() {
+                builder.bind(ActionBinding {
+                    action: ActionId::new("ui.pause_toggle")?,
+                    input,
+                    transform: ActionTransform::Button,
+                    context: menu_context(),
+                })?;
+            }
+        }
+        let defaults = builder.compile()?;
+        let mut navigation = ActionMaps::default();
+        navigation.set_confirm_convention(InputSeatId::PRIMARY, self.confirm_convention)?;
+        let mut changes = navigation
+            .navigation_map(InputSeatId::PRIMARY)
+            .definition()
+            .rebind_overrides()?;
+        for slot in BindingSlot::all() {
+            let input = self.binding(slot);
+            if input != slot.default_input() {
+                changes.insert(slot.id(), BindingOverride::Input(input))?;
+            }
+        }
+        defaults.compile_overrides(&changes, defaults.limits())
+    }
+    pub(super) fn model(&self) -> Result<InputSettingsModel, ActionMapError> {
+        Ok(InputSettingsModel::new(
+            InputSeatId::PRIMARY,
+            self.definition(true)?,
+        ))
+    }
     pub(in crate::desktop) fn rebind(
         &mut self,
         slot: BindingSlot,
@@ -343,65 +344,160 @@ impl Settings {
         if self.binding(slot) == input {
             return Ok(());
         }
-        let mut candidate = self.bindings;
-        candidate.set(slot, input)?;
-
-        // Fallbacks are regenerated after the primary slots have exchanged inputs.
-        let mut primary = ActionMap::from_bindings(self.bindings.primary_bindings()?)?;
-        let index = slot.index();
-        let expected = primary.bindings()[index].clone();
-        primary.rebind(index, &expected, input, RebindPolicy::Swap)?;
-        for action in ControlAction::ALL {
-            let affected = BindingSlot { action, ..slot };
-            candidate.set(affected, primary.bindings()[affected.index()].input)?;
+        slot.validate(input)?;
+        let mut model = InputSettingsModel::new(InputSeatId::PRIMARY, self.definition(false)?);
+        model.conflict_policy = RebindConflictPolicy::Swap;
+        model.begin_rebind_by_id(&slot.id())?;
+        if model.feed_input(input) != RebindResult::Applied {
+            return Err(BindingError::ReservedCancel);
         }
-
-        candidate.action_map()?;
-        self.bindings = candidate;
+        self.bindings = Bindings::from_model(&model)?;
         Ok(())
     }
-
     pub(in crate::desktop) fn reset_bindings(&mut self) {
-        self.bindings = Bindings::DEFAULT;
+        self.bindings = Bindings::default();
     }
+    pub(in crate::desktop) fn action_map(&self) -> Result<ActionMap, ActionMapError> {
+        let mut map = ActionMap::default();
+        map.replace_bindings(self.definition(true)?.into_bindings());
+        Ok(map)
+    }
+}
 
-    pub(in crate::desktop) fn prompt(&self, active: InputDeviceKind) -> String {
-        use ControlAction::{Down, Left, Pause, Restart, Right, Up};
+#[derive(Default, nara::ecs::Resource)]
+pub(in crate::desktop) struct PromptDevices(pub Vec<PromptDevice>);
 
-        let device = match active {
-            InputDeviceKind::KeyboardMouse => BindDevice::Keyboard,
-            InputDeviceKind::Gamepad(_) => BindDevice::Gamepad,
+pub(in crate::desktop) struct Prompts<'a> {
+    resolver: PromptResolver<'a>,
+    pub family: PromptFamily,
+}
+impl<'a> Prompts<'a> {
+    #[cfg(feature = "desktop")]
+    pub(in crate::desktop) fn new(
+        maps: &'a ActionMaps,
+        active: &'a ActiveInputDevice,
+        gamepads: Option<&GamepadDevices>,
+        extra: Option<&PromptDevices>,
+    ) -> Self {
+        let mut resolver = PromptResolver::new(maps, active);
+        if let Some(pads) = gamepads {
+            resolver = resolver.with_gamepads(pads);
+        }
+        if let Some(extra) = extra {
+            resolver = resolver.with_devices(extra.0.iter().copied());
+        }
+        let family = resolver.family(InputSeatId::PRIMARY);
+        Self { resolver, family }
+    }
+    #[cfg(feature = "desktop")]
+    pub(in crate::desktop) fn from_world(world: &'a nara::ecs::World) -> Option<Self> {
+        Some(Self::new(
+            world.get_resource()?,
+            world.get_resource()?,
+            world.get_resource(),
+            world.get_resource(),
+        ))
+    }
+    fn label(&self, mut query: BindingQuery<'_>, family: PromptFamily) -> String {
+        query.include_inactive_contexts = true;
+        let prompt = self.resolver.resolve(query, Some(family));
+        if let [PromptPart::Key(key)] = prompt.parts.as_slice() {
+            return InputBinding::Key(*key).label();
+        }
+        #[cfg(not(feature = "desktop"))]
+        if let [PromptPart::GamepadButton { family, button }] = prompt.parts.as_slice() {
+            family.button_label(*button).unwrap_or("?").to_string()
+        } else {
+            "?".into()
+        }
+        #[cfg(feature = "desktop")]
+        PromptCatalog::default()
+            .assemble(&prompt, "", "")
+            .map_or_else(|| "?".into(), |rich| rich.accessible_text().to_owned())
+    }
+    pub(in crate::desktop) fn binding_label(&self, slot: BindingSlot) -> String {
+        let id = slot.id();
+        let binding = slot
+            .action
+            .action_binding(slot.default_input())
+            .expect("static action");
+        let mut query = BindingQuery::new(
+            InputSeatId::PRIMARY,
+            &binding.context,
+            binding.action.as_str(),
+        );
+        query.slot = Some(&id);
+        self.label(
+            query,
+            match (slot.device, self.family) {
+                (BindDevice::Keyboard, _) => PromptFamily::KeyboardMouse,
+                (_, PromptFamily::KeyboardMouse) => PromptFamily::GenericGamepad,
+                (_, family) => family,
+            },
+        )
+    }
+    pub(in crate::desktop) fn navigation(&self, name: &str) -> String {
+        self.label(
+            BindingQuery::new(InputSeatId::PRIMARY, &ActionContext::navigation(), name),
+            self.family,
+        )
+    }
+    pub(in crate::desktop) fn preview(&self) -> String {
+        let device = if self.family == PromptFamily::KeyboardMouse {
+            BindDevice::Keyboard
+        } else {
+            BindDevice::Gamepad
+        };
+        let restart = self.binding_label(BindingSlot {
+            action: ControlAction::Restart,
+            device,
+        });
+        format!(
+            "{}  Confirm       {}  Cancel       {restart}  Restart",
+            self.navigation("ui.confirm"),
+            self.navigation("ui.cancel")
+        )
+    }
+    pub(in crate::desktop) fn hud(&self, settings: &Settings) -> String {
+        use ControlAction::*;
+        let device = if self.family == PromptFamily::KeyboardMouse {
+            BindDevice::Keyboard
+        } else {
+            BindDevice::Gamepad
         };
         let label = |action| self.binding_label(BindingSlot { action, device });
+        let directions = || [Up, Left, Down, Right].map(label).join("/");
         let movement = match device {
             BindDevice::Keyboard => {
-                let keys = [Up, Left, Down, Right].map(&label).join("/");
-                let keyboard = &self.bindings.keyboard;
-                let has_all_arrows = ARROW_BINDINGS.iter().all(|&(action, key)| {
-                    keyboard[action.index()] == key || !keyboard.contains(&key)
+                let all = ARROW_BINDINGS.iter().all(|&(action, key)| {
+                    !settings.uses_key(key)
+                        || settings.binding(BindingSlot { action, device })
+                            == InputBinding::Key(key)
                 });
-                let has_arrow_fallback = ARROW_BINDINGS
-                    .iter()
-                    .any(|&(_, key)| !keyboard.contains(&key));
-                if has_all_arrows && has_arrow_fallback {
-                    format!("{keys} / Arrows")
+                if all
+                    && ARROW_BINDINGS
+                        .iter()
+                        .any(|&(_, key)| !settings.uses_key(key))
+                {
+                    format!("{} / Arrows", directions())
                 } else {
-                    keys
+                    directions()
                 }
             }
             BindDevice::Gamepad => {
-                let pad = &self.bindings.gamepad;
-                let dpad = if pad[..Restart.index()] == Bindings::DEFAULT.gamepad[..Restart.index()]
-                {
-                    "D-Pad".into()
+                let dpad = if [Up, Left, Down, Right].into_iter().all(|action| {
+                    let slot = BindingSlot { action, device };
+                    settings.binding(slot) == slot.default_input()
+                }) {
+                    "D-Pad".to_owned()
                 } else {
-                    [Up, Left, Down, Right].map(&label).join("/")
+                    directions()
                 };
                 format!("Left Stick / {dpad}")
             }
         };
         let mut retry = label(Restart);
-        if device == BindDevice::Keyboard && !self.bindings.keyboard.contains(&KeyCode::Enter) {
+        if device == BindDevice::Keyboard && !settings.uses_key(KeyCode::Enter) {
             retry.push_str(" / Enter");
         }
         format!(
@@ -409,50 +505,20 @@ impl Settings {
             label(Pause)
         )
     }
-
-    pub(in crate::desktop) fn action_map(&self) -> Result<ActionMap, BindingError> {
-        self.bindings.action_map()
-    }
 }
 
-fn key_label(key: KeyCode) -> &'static str {
-    match key {
-        KeyCode::Escape => "Esc",
-        KeyCode::ArrowUp => "Up Arrow",
-        KeyCode::ArrowDown => "Down Arrow",
-        KeyCode::ArrowLeft => "Left Arrow",
-        KeyCode::ArrowRight => "Right Arrow",
-        _ => {
-            let name = key.wire_name();
-            name.strip_prefix("Key")
-                .or_else(|| name.strip_prefix("Digit"))
-                .unwrap_or(name)
+#[cfg(test)]
+impl Settings {
+    pub(in crate::desktop) fn prompt(&self, device: InputDeviceKind) -> String {
+        let maps = ActionMaps::new(self.action_map().unwrap());
+        let active = ActiveInputDevice::default();
+        let mut prompts = Prompts {
+            resolver: PromptResolver::new(&maps, &active),
+            family: PromptFamily::KeyboardMouse,
+        };
+        if matches!(device, InputDeviceKind::Gamepad(_)) {
+            prompts.family = PromptFamily::GenericGamepad;
         }
-    }
-}
-
-fn button_label(button: GamepadButton) -> &'static str {
-    use GamepadButton::*;
-
-    match button {
-        South => "South",
-        East => "East",
-        West => "West",
-        North => "North",
-        LeftShoulder => "Left Shoulder",
-        RightShoulder => "Right Shoulder",
-        LeftTrigger => "Left Trigger",
-        RightTrigger => "Right Trigger",
-        Select => "Select",
-        Start => "Start",
-        Mode => "Mode",
-        LeftThumb => "Left Stick Press",
-        RightThumb => "Right Stick Press",
-        DPadUp => "D-Pad Up",
-        DPadDown => "D-Pad Down",
-        DPadLeft => "D-Pad Left",
-        DPadRight => "D-Pad Right",
-        C => "C",
-        Z => "Z",
+        prompts.hud(self)
     }
 }

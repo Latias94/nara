@@ -220,6 +220,44 @@ fn recovered_campaign_unlocks_continue_on_the_mounted_title() {
 }
 
 #[test]
+fn conditional_focus_targets_exist_before_first_presentation() {
+    let mut world = World::new();
+    world.insert_non_send(Ui::default());
+    for (page, key) in [
+        (Page::Title, "continue"),
+        (Page::Result { cleared: false }, "retry"),
+        (Page::Result { cleared: true }, "title"),
+    ] {
+        let view = View::mount(&mut world, page, &Settings::default(), true, 0, "").unwrap();
+        let doc = view.document(&world).unwrap();
+        let order = doc
+            .tree()
+            .sequential_focus_order(doc.root(), SeatId::PRIMARY);
+        assert!(order.contains(&node(&doc, key)));
+        drop(doc);
+        view.unmount(&mut world);
+    }
+}
+
+#[test]
+fn pause_page_leaves_default_and_rebound_resume_keys_for_action_resolution() {
+    let mut doc = View::build(Page::Paused, &Settings::default(), false, 0, "").unwrap();
+    prepare(&mut doc);
+    doc.set_focus(Some(node(&doc, "settings")));
+    for event in [
+        key_down(KeyCode::Character("p".into())),
+        InputEvent::Cancel {
+            device: ActiveInputDevice::Keyboard,
+            seat: SeatId::PRIMARY,
+        },
+    ] {
+        assert!(!doc.dispatch(event).consumed);
+    }
+    assert!(doc.dispatch(gamepad_confirm(SeatId::PRIMARY)).consumed);
+    assert!(has_trigger(&mut doc, "settings"));
+}
+
+#[test]
 fn menu_confirmation_and_cancel_emit_the_page_actions() {
     for (page, event, action) in [
         (
@@ -858,4 +896,30 @@ fn has_trigger(document: &mut UiDocument, expected: &str) -> bool {
     document.drain_actions().into_iter().any(|action| {
         matches!(action, UiAction::Trigger { action, .. } if document.data().action_interner().resolve(action) == Some(expected))
     })
+}
+
+#[test]
+fn gamepad_adjusts_vibration_independently_of_audio_and_toggles_reduced_motion() {
+    let (mut app, id, mut schedule) = settings_menu();
+    let world = app.world_mut().unwrap();
+    let commits = publish_input_batch(world, id, |document| {
+        document.set_focus(Some(node(document, "intensity-thumb")));
+        vec![
+            gamepad_confirm(SeatId::PRIMARY),
+            gamepad_navigate(SeatId::PRIMARY, NavDirection::Left),
+            gamepad_cancel(SeatId::PRIMARY),
+        ]
+    });
+    assert_eq!(commits, [UiValue::F64(0.95)]);
+    schedule.run(world);
+    let commits = publish_input_batch(world, id, |document| {
+        document.set_focus(Some(node(document, "reduce-motion")));
+        vec![gamepad_confirm(SeatId::PRIMARY)]
+    });
+    assert_eq!(commits, [UiValue::Bool(true)]);
+    schedule.run(world);
+    let settings = world.resource::<Settings>();
+    assert_eq!(settings.rumble_intensity, 0.95);
+    assert!(settings.reduce_motion && settings.shake);
+    assert_eq!((settings.master, settings.sfx), (0.5, 0.5));
 }
