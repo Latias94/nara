@@ -79,6 +79,7 @@ pub(super) enum Auxiliary {
     ShadowCull(ShadowCullStage),
     OitComposite(wgpu::TextureFormat, u32),
     SurfaceResolve(SurfaceReplay),
+    SsrDelta,
     Gtao(usize),
     Motion(super::motion::Fullscreen),
     DepthResolve,
@@ -86,6 +87,7 @@ pub(super) enum Auxiliary {
     OutlineClear,
     Color(wgpu::TextureFormat, u32, Option<bool>),
     FeatureSurface(bool, bool),
+    MrtClear(wgpu::TextureFormat, super::pipeline::OpaqueMrt),
     Normal,
     Exposure(usize),
     Scalar,
@@ -771,6 +773,9 @@ impl Gpu3dPass {
                                 "oit_composite",
                                 device.oit.prewarm(d, cache, format, samples),
                             ),
+                            Auxiliary::SsrDelta => {
+                                ("ssr_delta", pipelines.ssr_delta_pipelines(d, cache).1)
+                            }
                             Auxiliary::SurfaceResolve(output) => (
                                 "surface_resolve",
                                 output
@@ -802,6 +807,12 @@ impl Gpu3dPass {
                                 match device.normal.prewarm_feature(d, cache, normal, velocity) {
                                     Ok((_, hit)) => ("feature_surface", hit),
                                     Err(_) => return Some(Outcome::Unsupported),
+                                }
+                            }
+                            Auxiliary::MrtClear(format, mrt) => {
+                                match pipelines.mrt_clear_pipeline(format, mrt, frame) {
+                                    Ok((_, hit)) => ("mrt_clear", hit),
+                                    Err(_) => return Some(Outcome::Failed),
                                 }
                             }
                             Auxiliary::Color(format, samples, clear) => match device

@@ -6,8 +6,8 @@ use nara_render_core::gpu::mesh_asset::{AuxVertex, Vertex};
 use std::borrow::Cow;
 
 use super::{
-    DEPTH_FORMAT, DrawLayer, MaterialLayoutTier, MsaaSamples, OUTLINE_FORMAT, OpaqueMrt,
-    PassPipeline, Pipelines, RasterPipeline, depth_state,
+    BackgroundPass, DEPTH_FORMAT, DrawLayer, MaterialLayoutTier, MsaaSamples, OUTLINE_FORMAT,
+    OpaqueMrt, PassPipeline, Pipelines, RasterPipeline, depth_state,
 };
 use crate::gpu::{
     motion, oit,
@@ -94,7 +94,7 @@ impl PipelineCompiler {
                 wgpu::CompareFunction::GreaterEqual,
                 Some(color_target(format, None)),
             ),
-            PassPipeline::Sky(format, _, atmosphere) => (
+            PassPipeline::Sky(format, _, atmosphere, mrt) => (
                 if atmosphere {
                     &self.atmosphere
                 } else {
@@ -102,7 +102,11 @@ impl PipelineCompiler {
                 },
                 false,
                 "vs_sky",
-                Some("fs_sky"),
+                Some(mrt.background_entry(if atmosphere {
+                    BackgroundPass::Atmosphere
+                } else {
+                    BackgroundPass::Skybox
+                })),
                 wgpu::PrimitiveState::default(),
                 false,
                 wgpu::CompareFunction::Always,
@@ -126,7 +130,7 @@ impl PipelineCompiler {
                 wgpu::CompareFunction::GreaterEqual,
                 None,
             ),
-            PassPipeline::Motion(key, _, wireframe) => (
+            PassPipeline::Motion(key, samples, wireframe) => (
                 view_layout,
                 key.alpha == PsoAlphaMode::Mask,
                 "vs",
@@ -143,7 +147,14 @@ impl PipelineCompiler {
                 } else {
                     wgpu::CompareFunction::Equal
                 },
-                Some(color_target(motion::FORMAT, None)),
+                Some(color_target(
+                    if samples == MsaaSamples::X4 {
+                        motion::MSAA_FORMAT
+                    } else {
+                        motion::FORMAT
+                    },
+                    None,
+                )),
             ),
             PassPipeline::SurfaceReplay(key, _, output, _) => (
                 view_layout,
@@ -151,10 +162,18 @@ impl PipelineCompiler {
                 "vs_mesh",
                 Some(
                     match (output, key.alpha == PsoAlphaMode::Mask, key.dithered) {
-                        (SurfaceReplay::Reflectance, false, false) => "fs_opaque",
-                        (SurfaceReplay::Reflectance, true, false) => "fs_mask",
-                        (SurfaceReplay::Reflectance, false, true) => "fs_opaque_lod",
-                        (SurfaceReplay::Reflectance, true, true) => "fs_mask_lod",
+                        (SurfaceReplay::Reflectance | SurfaceReplay::Center, false, false) => {
+                            "fs_opaque"
+                        }
+                        (SurfaceReplay::Reflectance | SurfaceReplay::Center, true, false) => {
+                            "fs_mask"
+                        }
+                        (SurfaceReplay::Reflectance | SurfaceReplay::Center, false, true) => {
+                            "fs_opaque_lod"
+                        }
+                        (SurfaceReplay::Reflectance | SurfaceReplay::Center, true, true) => {
+                            "fs_mask_lod"
+                        }
                         (SurfaceReplay::Normals, false, false) => "fs_normal_opaque",
                         (SurfaceReplay::Normals, true, false) => "fs_normal_mask",
                         (SurfaceReplay::Normals, false, true) => "fs_normal_opaque_lod",
@@ -162,8 +181,12 @@ impl PipelineCompiler {
                     },
                 ),
                 key.primitive(),
-                false,
-                wgpu::CompareFunction::Equal,
+                output == SurfaceReplay::Center,
+                if output == SurfaceReplay::Center {
+                    wgpu::CompareFunction::GreaterEqual
+                } else {
+                    wgpu::CompareFunction::Equal
+                },
                 Some(color_target(reflectance::FORMAT, None)),
             ),
             PassPipeline::Outline(key, _, occluded) => (
@@ -245,7 +268,11 @@ impl PipelineCompiler {
             PassPipeline::Sky(..) => false,
         };
         let mrt = kind.mrt();
-        let vertex = if mrt.velocity { "vs" } else { vertex };
+        let vertex = if mrt.velocity && !matches!(kind, PassPipeline::Sky(..)) {
+            "vs"
+        } else {
+            vertex
+        };
         let vertex = nara_pbr_shader::replay::vertex_entry(vertex, indirect, has_aux);
         let replay_vertex = replay
             .filter(|_| kind.uses_motion())
@@ -273,11 +300,15 @@ impl PipelineCompiler {
         };
         let has_color = target.is_some();
         let mut targets = [target.clone(), target.clone(), target];
-        if mrt.normal {
-            targets[1] = Some(reflectance::FORMAT.into());
-        }
-        if mrt.velocity {
-            targets[mrt.count() - 1] = Some(motion::FORMAT.into());
+        if let PassPipeline::Sky(format, ..) = kind {
+            targets = mrt.background_targets(format);
+        } else {
+            if mrt.normal {
+                targets[1] = Some(reflectance::FORMAT.into());
+            }
+            if mrt.velocity {
+                targets[mrt.count() - 1] = Some(motion::FORMAT.into());
+            }
         }
         let target_count = match kind {
             PassPipeline::Mesh(_, _, _, DrawLayer::Oit, ..)
@@ -300,7 +331,7 @@ impl PipelineCompiler {
         let samples = match kind {
             PassPipeline::Mesh(_, _, samples, ..)
             | PassPipeline::Wireframe(_, _, samples)
-            | PassPipeline::Sky(_, samples, _)
+            | PassPipeline::Sky(_, samples, ..)
             | PassPipeline::Depth(_, samples, _)
             | PassPipeline::Motion(_, samples, _)
             | PassPipeline::SurfaceReplay(_, samples, ..)
@@ -473,12 +504,16 @@ impl ReplayShaders {
             }
             PassPipeline::SurfaceReplay(_, _, output, _) => {
                 let extension = match output {
-                    SurfaceReplay::Reflectance => crate::gpu::reflectance::reflectance_replay(tier),
+                    SurfaceReplay::Reflectance | SurfaceReplay::Center => {
+                        crate::gpu::reflectance::reflectance_replay(tier)
+                    }
                     SurfaceReplay::Normals => crate::shader::builtin::normal_material(),
                 };
-                Some(self.surface[output as usize].get_or_insert_with(|| {
-                    ReplayShader::append(device, source, "nara_surface_", extension)
-                }))
+                Some(
+                    self.surface[usize::from(output == SurfaceReplay::Normals)].get_or_insert_with(
+                        || ReplayShader::append(device, source, "nara_surface_", extension),
+                    ),
+                )
             }
             PassPipeline::Mesh(..) if pass.mrt() != OpaqueMrt::COLOR => {
                 Some(self.mrt_shader(device, pass, source, self.has_surface_view))

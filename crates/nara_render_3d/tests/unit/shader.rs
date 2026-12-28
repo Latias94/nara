@@ -244,3 +244,26 @@ fn material_bases_and_view_variants_lower_to_msl() {
         }
     }
 }
+
+#[test]
+fn mrt_background_locations_lower_to_msl() {
+    let source = builtin::ATMOSPHERIC_SKY();
+    assert_msl("mrt background", source);
+    let module = parse_wgsl(source).unwrap();
+    for pass in ["sky", "box", "clear"] {
+        for (suffix, count) in [("pair", 2), ("triple", 3)] {
+            let name = format!("fs_{pass}_{suffix}");
+            let entry = module.entry_points.iter().find(|e| e.name == name).unwrap();
+            let ty = entry.function.result.as_ref().unwrap().ty;
+            let TypeInner::Struct { members, .. } = &module.types[ty].inner else {
+                panic!("{name}")
+            };
+            assert_eq!(members.len(), count);
+            for (i, member) in members.iter().enumerate() {
+                assert!(
+                    matches!(member.binding, Some(naga::Binding::Location { location, .. }) if location as usize == i)
+                );
+            }
+        }
+    }
+}

@@ -11,6 +11,7 @@ fn inputs() -> ChainInputs {
         wants_scene_color: false,
         needs_screen_depth: false,
         needs_final_depth: false,
+        prior_depth: false,
         surface_depth: false,
         opaque_history: false,
         feature_needs_opaque_depth: false,
@@ -74,8 +75,13 @@ fn repeated_plan_keeps_attachment_topology_across_view_variants() {
             assert_eq!(copy.format, format);
             assert!(copy.usage.contains(Usage::TEXTURE_BINDING));
         }
-        assert_eq!(depth.resolve_final, msaa && overlay && z_write);
-        assert_eq!(depth.resolve_early, msaa && (screen || overlay && !z_write));
+        let reuse = msaa && ssr && overlay && !screen;
+        assert_eq!(depth.reuse_reflection_depth, reuse);
+        assert_eq!(depth.resolve_final, msaa && overlay && (z_write || reuse));
+        assert_eq!(
+            depth.resolve_early,
+            msaa && (screen || overlay && !z_write && !reuse)
+        );
         assert_eq!(
             depth.raster.usage.contains(Usage::TEXTURE_BINDING),
             msaa && overlay || screen || decals || ssr
@@ -154,6 +160,9 @@ type CpuGraph = RenderGraph<PooledTextureDescriptor, ViewStepId>;
 
 impl ColorGraph for CpuGraph {
     type Handle = ResourceId;
+    fn delta(&mut self, id: PassId, reads: [ResourceId; 3], dest: ResourceId) {
+        self.add_pass(id, SSR_DELTA, &reads, &[dest], &[]);
+    }
     fn allocate(&mut self, key: GraphResourceKey, desc: PooledTextureDescriptor) -> ResourceId {
         self.transient(key.name, desc)
     }
@@ -235,5 +244,313 @@ fn empty_msaa_views_use_single_sample_attachments_and_no_resolves() {
         assert_eq!(plan.depth.raster.sample_count, 1);
         assert!(!plan.depth.resolve_early && !plan.depth.resolve_final);
         assert!(plan.steps.motion);
+    }
+}
+
+#[test]
+fn isolated_layers_start_transparent_and_shared_loads_seed_once() {
+    use nara_render_core::Color;
+    for (load, index, isolated, full, expected) in [
+        (ViewLoadOp::Clear(Color::BLACK), 1, false, false, false),
+        (
+            ViewLoadOp::ClearViewport(Color::BLACK),
+            1,
+            true,
+            false,
+            false,
+        ),
+        (
+            ViewLoadOp::ClearViewport(Color::BLACK),
+            1,
+            false,
+            true,
+            false,
+        ),
+        (
+            ViewLoadOp::ClearViewport(Color::BLACK),
+            1,
+            false,
+            false,
+            true,
+        ),
+        (ViewLoadOp::Load, 1, true, false, false),
+        (ViewLoadOp::Load, 0, false, true, false),
+        (ViewLoadOp::Load, 1, false, true, true),
+    ] {
+        let plan = ChainInputs {
+            samples: MsaaSamples::X4,
+            seed_prior: needs_prior_color(load, index, isolated, full),
+            ..inputs()
+        }
+        .plan();
+        let mut graph = CpuGraph::new();
+        let scene = graph.import("scene");
+        let color = plan.color.plan(&mut graph, scene, || {});
+        graph.add_pass(
+            PassId("3d.opaque_sky"),
+            OPAQUE,
+            color.input.as_slice(),
+            &[color.output],
+            &[],
+        );
+        let compiled = graph.compile().unwrap();
+        assert_eq!(
+            compiled
+                .passes()
+                .iter()
+                .filter(|p| p.id == PassId("3d.msaa_seed"))
+                .count(),
+            usize::from(expected)
+        );
+    }
+}
+
+#[test]
+fn glass_owns_only_the_last_sorted_resolve() {
+    for after_transparent in [false, true] {
+        let plan = ChainInputs {
+            samples: MsaaSamples::X4,
+            steps: RasterSteps {
+                sorted: true,
+                transmission_depth: true,
+                after_transparent,
+                ..Default::default()
+            },
+            ..inputs()
+        }
+        .plan();
+        assert!(plan.glass_finishes_sorted(true, false));
+        assert!(!plan.glass_finishes_sorted(false, false));
+        assert!(!plan.glass_finishes_sorted(true, true));
+        assert_eq!(plan.sorted_resolves(), !after_transparent);
+        assert_eq!(plan.feature_resolves(AFTER_TRANSPARENT), after_transparent);
+    }
+}
+
+#[test]
+fn opaque_background_uses_the_mesh_attachment_set() {
+    for (normal, velocity) in [(true, false), (false, true), (true, true)] {
+        let plan = ChainInputs {
+            fuse_surfaces: true,
+            steps: RasterSteps {
+                shading_normals: normal,
+                motion: velocity,
+                ..Default::default()
+            },
+            ..inputs()
+        }
+        .plan();
+        assert_eq!(
+            plan.mrt.count(),
+            1 + usize::from(normal) + usize::from(velocity)
+        );
+        assert_eq!((plan.mrt.normal, plan.mrt.velocity), (normal, velocity));
+        assert!(!plan.color.surface_replay);
+    }
+}
+
+#[test]
+fn ssr_four_sample_graph_reuses_slots_within_desktop_surface_budget() {
+    use nara_render_core::gpu::RenderMemoryBudget;
+    for (w, h) in [(2560, 1440), (3840, 2160)] {
+        let extent = Extent2d::new(w, h).unwrap();
+        let pixels = u64::from(w) * u64::from(h);
+        let budget = RenderMemoryBudget::desktop().for_surfaces(pixels);
+        let transient = budget - budget / 4;
+        for surfaces in [false, true] {
+            let plan = ChainInputs {
+                extent,
+                samples: MsaaSamples::X4,
+                needs_final_depth: surfaces,
+                surface_depth: surfaces,
+                steps: RasterSteps {
+                    reflectance: true,
+                    sorted: true,
+                    motion: surfaces,
+                    shading_normals: surfaces,
+                    ..Default::default()
+                },
+                ..inputs()
+            }
+            .plan();
+            assert!(plan.color.apply_ssr_delta && plan.color.preserve_decal_color);
+            let hdr = PooledTextureDescriptor::target(extent, reflectance::FORMAT);
+            let mut graph = CpuGraph::new();
+            let scene = graph.transient("scene.color", hdr);
+            let depth = graph.transient("depth", plan.depth.raster);
+            graph.add_pass(PassId("3d.depth_prepass"), DEPTH, &[], &[depth], &[]);
+            let color = plan.color.plan(&mut graph, scene, || panic!("fresh layer"));
+            let opaque = color.snapshot.unwrap();
+            graph.add_pass(
+                PassId("3d.opaque_sky"),
+                OPAQUE,
+                &[depth],
+                &[color.output, opaque],
+                &[],
+            );
+            let center = graph.transient("center", plan.depth.reflection_depth.unwrap());
+            let [surface, f0, env] =
+                ["surface", "f0", "environment"].map(|name| graph.transient(name, hdr));
+            graph.add_pass(
+                PassId("3d.reflectance"),
+                REFLECTANCE,
+                &[depth],
+                &[surface, f0, env, center],
+                &[],
+            );
+            let composite = graph.transient("post.color", hdr);
+            graph.add_pass(
+                PassId("nara.3d.ssr"),
+                ViewStepId::new("ssr"),
+                &[opaque, center, surface, f0, env],
+                &[composite],
+                &[],
+            );
+            let updated = plan
+                .color
+                .apply_delta(&mut graph, color.output, opaque, composite);
+            assert!(graph.same_root(color.output, updated));
+            let resolved = graph.next_version(scene);
+            let last = graph.next_version(updated);
+            graph.add_pass(
+                PassId("3d.transparent"),
+                TRANSPARENT,
+                &[depth, updated],
+                &[last, resolved],
+                &[],
+            );
+            let mut outputs = vec![resolved];
+            if surfaces {
+                let mut msaa_scratch =
+                    multisampled_color_descriptor(extent, reflectance::FORMAT, 4);
+                msaa_scratch.usage |= Usage::TEXTURE_BINDING;
+                let velocity_samples = graph.transient("velocity samples", msaa_scratch);
+                graph.add_pass(
+                    PassId("3d.velocity_samples"),
+                    MOTION,
+                    &[depth],
+                    &[velocity_samples],
+                    &[],
+                );
+                let motion = graph.transient(
+                    "motion",
+                    PooledTextureDescriptor::target(extent, crate::gpu::motion::FORMAT),
+                );
+                graph.add_pass(
+                    PassId("velocity"),
+                    MOTION_RESOLVE,
+                    &[velocity_samples, depth],
+                    &[motion],
+                    &[],
+                );
+                assert!(plan.depth.reuse_reflection_depth);
+                let closest = graph.next_version(center);
+                graph.add_pass(
+                    PassId("3d.depth_resolve"),
+                    DEPTH_RESOLVE,
+                    &[depth],
+                    &[closest],
+                    &[],
+                );
+                let normals = graph.transient("normals", gtao::normal_descriptor(extent));
+                graph.add_pass(PassId("normal"), NORMAL, &[closest], &[normals], &[]);
+                let scratch = graph.transient("normal samples", msaa_scratch);
+                graph.add_pass(
+                    PassId("3d.shading_normals"),
+                    SHADING_NORMALS,
+                    &[depth],
+                    &[scratch],
+                    &[],
+                );
+                let shaded = graph.next_version(normals);
+                graph.add_pass(
+                    PassId("3d.shading_normals_resolve"),
+                    SHADING_NORMALS_RESOLVE,
+                    &[depth, scratch, normals],
+                    &[shaded],
+                    &[],
+                );
+                outputs.extend([motion, shaded, closest]);
+            }
+            graph.add_pass(PassId("post"), VIEW_METADATA, &outputs, &[], &[]);
+            let compiled = graph
+                .compile_with_reuse(|d| !d.usage.contains(Usage::COPY_DST))
+                .unwrap();
+            assert!(
+                !compiled
+                    .passes()
+                    .iter()
+                    .any(|p| p.id == PassId("3d.ssr_msaa_seed"))
+            );
+            let slots = compiled.slot_descriptors();
+            assert_eq!(
+                slots
+                    .iter()
+                    .filter(|d| d.sample_count == 4 && d.format == hdr.format)
+                    .count(),
+                1
+            );
+            let size = |d: &PooledTextureDescriptor| {
+                assert_eq!(d.mip_level_count, 1);
+                d.format.theoretical_memory_footprint(d.size) * u64::from(d.sample_count)
+            };
+            let bytes: u64 = slots.iter().map(size).sum();
+            assert_eq!(bytes, pixels * if surfaces { 96 } else { 92 });
+            assert!(bytes <= transient, "{bytes} > {transient}");
+            assert!(2 * 8 * pixels <= budget / 4);
+            // A frame leases all physical slots at once. Model descriptor-matched
+            // acquisition and byte-capped FIFO eviction at submission retirement.
+            let misses = |limit: u64| {
+                let mut idle = std::collections::VecDeque::new();
+                let mut misses = [0usize; 3];
+                for count in &mut misses {
+                    for &desc in slots {
+                        if let Some(i) = idle.iter().position(|d| *d == desc) {
+                            idle.remove(i);
+                        } else {
+                            *count += 1;
+                        }
+                    }
+                    for &desc in slots {
+                        idle.push_back(desc);
+                        while idle.iter().map(size).sum::<u64>() > limit {
+                            idle.pop_front();
+                        }
+                    }
+                }
+                misses
+            };
+            assert_eq!(misses(transient), [slots.len(), 0, 0]);
+            assert!(misses(bytes - 1)[2] > 0);
+        }
+    }
+}
+
+#[test]
+fn signed_ssr_blending_preserves_sample_contrast_and_alpha() {
+    let [subtract, add] = reflectance::delta_targets();
+    for target in [&subtract, &add] {
+        assert_eq!(target.format, reflectance::FORMAT);
+        assert_eq!(target.write_mask, wgpu::ColorWrites::COLOR);
+        let blend = target.blend.unwrap().color;
+        assert_eq!(blend.src_factor, wgpu::BlendFactor::One);
+        assert_eq!(blend.dst_factor, wgpu::BlendFactor::One);
+    }
+    let apply = |target: &wgpu::ColorTargetState, dst: f32, src: f32| match target
+        .blend
+        .unwrap()
+        .color
+        .operation
+    {
+        wgpu::BlendOperation::ReverseSubtract => dst - src,
+        wgpu::BlendOperation::Add => dst + src,
+        other => panic!("unexpected blend {other:?}"),
+    };
+    let opaque = [1., 0.5, 1., 0.5];
+    let mean = opaque.iter().sum::<f32>() / 4.;
+    for composite in [0.25, mean, 1.25] {
+        let updated = opaque.map(|c| apply(&add, apply(&subtract, c, mean), composite));
+        assert_eq!(updated.iter().sum::<f32>() / 4., composite);
+        assert_eq!(updated[0] - updated[1], opaque[0] - opaque[1]);
     }
 }

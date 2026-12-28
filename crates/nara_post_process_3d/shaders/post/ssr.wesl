@@ -1,5 +1,5 @@
 import package::post::camera_inputs::{aux_at, camera, clamp_pixel, depth_at, interleaved_gradient_noise,
-    linear_depth, linear_sampler, scene_at, scene_sample, scratch, specular_environment_buffer};
+    linear_depth, scene_sample, specular_environment_buffer};
 import package::pbr::reflection_basis::nara_surface_reflection_basis;
 
 fn viewport_uv(ndc: vec2f) -> vec2f {
@@ -30,18 +30,12 @@ fn gap(ray: RaySegment, t: f32) -> f32 {
 
 @group(0) @binding(7) var reflection_history: texture_2d<f32>;
 @group(0) @binding(8) var reflection_current: texture_storage_2d<rgba16float, write>;
-@group(0) @binding(9) var composited: texture_storage_2d<rgba16float, write>;
 
 var<workgroup> has_reflector: atomic<u32>;
 
 struct ReflectionHit {
     color: vec4f,
     position: vec3f,
-};
-
-struct ReflectionResult {
-    color: vec4f,
-    history: vec4f,
 };
 
 fn eligible(z: f32, surface: vec4f) -> bool {
@@ -51,6 +45,13 @@ fn eligible(z: f32, surface: vec4f) -> bool {
 fn view_position(uv: vec2f, z: f32) -> vec3f {
     let pos = camera.inverse_projection * vec4f(uv * vec2f(2.0, -2.0) + vec2f(-1.0, 1.0), z, 1.0);
     return pos.xyz / pos.w;
+}
+
+// Reject rough hits before filtering. Mixing negative confidence across a
+// material boundary would otherwise tint a neighboring glossy history sample.
+fn glossy_at(pixel: vec2i) -> vec4f {
+    let value = textureLoad(reflection_history, clamp(pixel, vec2i(0), vec2i(camera.viewport.zw) - 1), 0);
+    return select(vec4f(0.0), value, value.a > 0.0);
 }
 
 fn virtual_history(hit: ReflectionHit, origin: vec3f, normal: vec3f, reflection: vec4f) -> vec4f {
@@ -69,7 +70,12 @@ fn virtual_history(hit: ReflectionHit, origin: vec3f, normal: vec3f, reflection:
     if any(uv < border) || any(uv > 1.0 - border) {
         return reflection;
     }
-    let history = textureSampleLevel(reflection_history, linear_sampler, uv, 0.0);
+    let coord = uv * camera.viewport.zw - 0.5;
+    let base = vec2i(floor(coord));
+    let t = fract(coord);
+    let history = mix(mix(glossy_at(base), glossy_at(base + vec2i(1, 0)), t.x),
+        mix(glossy_at(base + vec2i(0, 1)), glossy_at(base + vec2i(1, 1)), t.x), t.y);
+    if history.a <= 0.0 { return reflection; }
     let color = reflection.rgb / max(reflection.a, 1e-5);
     let old_color = history.rgb / max(history.a, 1e-5);
     let radius = max(color * 0.25, vec3f(0.015));
@@ -78,10 +84,8 @@ fn virtual_history(hit: ReflectionHit, origin: vec3f, normal: vec3f, reflection:
     return vec4f(mix(color, bounded, weight) * reflection.a, reflection.a);
 }
 
-fn reflect_scene(pixel: vec2f, z: f32, surface: vec4f, scene: vec4f) -> ReflectionResult {
-    let cutoff = camera.parameters.w;
+fn reflect_scene(pixel: vec2f, z: f32, surface: vec4f) -> vec4f {
     let texel = clamp_pixel(vec2i(pixel));
-    let material = textureLoad(scratch, texel, 0);
 
     let uv = (pixel - camera.viewport.xy) / camera.viewport.zw;
     let origin = view_position(uv, z);
@@ -101,15 +105,9 @@ fn reflect_scene(pixel: vec2f, z: f32, surface: vec4f, scene: vec4f) -> Reflecti
     if surface.w < 0.28 {
         reflection = virtual_history(hit, origin, normal, reflection);
     }
-    let gloss = 1.0 - smoothstep(0.0, cutoff, surface.w);
-    let no_v = clamp(dot(-incident, normal), 0.0, 1.0);
-    let fresnel = material.rgb + (1.0 - material.rgb) * pow(1.0 - no_v, 5.0);
-    let intensity = camera.extra.x;
-    let weight = gloss * min(intensity, 1.0);
-    let reflected = reflection.rgb * fresnel * (material.a * max(intensity, 1.0));
-    let color = scene.rgb + (reflected - environment.rgb * reflection.a) * (weight * scene.a);
-    return ReflectionResult(vec4f(clamp(color, vec3f(0.0), vec3f(65504.0)), scene.a),
-        select(vec4f(0.0), reflection, surface.w < 0.28));
+    // Rough hits are consumed by this frame only. Negative confidence marks
+    // them invalid for the next frame's glossy reprojection.
+    return vec4f(reflection.rgb, select(-reflection.a, reflection.a, surface.w < 0.28));
 }
 
 fn trace_reflection(pixel: vec2f, origin: vec3f, incident: vec3f, normal: vec3f) -> ReflectionHit {
@@ -209,16 +207,9 @@ fn cs_ssr(@builtin(global_invocation_id) id: vec3u, @builtin(local_invocation_in
     if !inside {
         return;
     }
-    let scene = scene_at(pixel);
-    if atomicLoad(&has_reflector) == 0u {
-        textureStore(composited, texel, scene);
-        textureStore(reflection_current, texel, vec4f(0.0));
-        return;
+    var reflection = vec4f(0.0);
+    if atomicLoad(&has_reflector) != 0u && eligible(z, surface) {
+        reflection = reflect_scene(vec2f(pixel) + 0.5, z, surface);
     }
-    var result = ReflectionResult(scene, vec4f(0.0));
-    if eligible(z, surface) {
-        result = reflect_scene(vec2f(pixel) + 0.5, z, surface, scene);
-    }
-    textureStore(composited, texel, result.color);
-    textureStore(reflection_current, texel, result.history);
+    textureStore(reflection_current, texel, reflection);
 }

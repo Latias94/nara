@@ -106,8 +106,14 @@ pub(super) fn plan(
     let motion = settings.is_some_and(|settings| settings.motion_vectors);
     let background = settings.and_then(|settings| settings.background.as_ref());
     let preserves_outside = view.load.preserves_outside();
-    let seed_prior = matches!(view.load, ViewLoadOp::Load)
-        || (matches!(view.load, ViewLoadOp::ClearViewport(_)) && graph.view_index() > 0);
+    // HDR 3D cameras with inherited post processing render to an isolated layer.
+    let isolated = target.camera_layers && graph.format() == reflectance::FORMAT;
+    let seed_prior = chains::needs_prior_color(
+        view.load,
+        graph.view_index(),
+        isolated,
+        Some(view.viewport) == nara_render_core::ViewportRect::from_extent(extent),
+    );
     let publish_csm = graph.has_shared_transient_consumer(Render3dShared::CSM_LABEL);
     let resolution = shadows::resolution(scene.shadow_config, graph.device());
     let has_csm = batches.shadows.cascades.is_some();
@@ -168,7 +174,8 @@ pub(super) fn plan(
     let keep_depth = graph.has_view_overlays();
     let publish_depth = graph.has_shared_transient_consumer(Render3dShared::DEPTH_LABEL);
     let publish_normal = graph.has_shared_transient_consumer(Render3dShared::NORMAL_LABEL);
-    let reflectance = graph.has_shared_transient_consumer(Render3dShared::SSR_SURFACE_LABEL)
+    let reflectance = graph.format() == reflectance::FORMAT
+        && graph.has_shared_transient_consumer(Render3dShared::SSR_SURFACE_LABEL)
         && settings.is_some_and(|settings| settings.ssr)
         && !batches.all_opaque().is_empty();
 
@@ -201,6 +208,9 @@ pub(super) fn plan(
         wants_scene_color,
         needs_screen_depth,
         needs_final_depth,
+        prior_depth: publish_depth
+            && preserves_outside
+            && graph.has_shared_transient_producer(Render3dShared::DEPTH_LABEL),
         surface_depth,
         opaque_history,
         feature_needs_opaque_depth,
@@ -410,6 +420,7 @@ pub(super) fn plan(
             graph,
             depth,
             needs_screen_depth
+                || steps.reflectance
                 || opaque_history && !steps.after_opaque
                 || !resolve_final && surface_depth,
             publish_depth && !resolve_final,
@@ -470,11 +481,11 @@ pub(super) fn plan(
     let mrt = topology.mrt;
     renderer.plan_auxiliary(batches, needs_gtao, opaque_history);
     if matches!(view.load, ViewLoadOp::ClearViewport(_)) {
-        renderer.plan_step(Auxiliary::Color(
-            graph.format(),
-            samples.count(),
-            Some(true),
-        ));
+        renderer.plan_step(if mrt.count() > 1 {
+            Auxiliary::MrtClear(graph.format(), mrt)
+        } else {
+            Auxiliary::Color(graph.format(), samples.count(), Some(true))
+        });
     }
     if steps.motion {
         if multisampled {
@@ -732,44 +743,62 @@ pub(super) fn plan(
             .chain(lighting_inputs.into_iter().flatten())
             .chain(shared_plan.bindings(step, &shared).0)
     };
+    let center_depth = depth_chain
+        .reflection_depth
+        .map(|desc| {
+            plan_attachment(
+                graph,
+                Render3dShared::DEPTH_LABEL,
+                texture::DEPTH,
+                desc,
+                depth_chain.reuse_reflection_depth && publish_depth,
+                false,
+            )
+            .map(|(texture, _)| texture)
+        })
+        .transpose()?;
     if steps.reflectance {
-        if multisampled {
+        if multisampled && center_depth.is_none() {
             renderer.plan_step(Auxiliary::SurfaceResolve(SurfaceReplay::Reflectance));
         }
         plan_reflectance(
             graph,
             raster_depth,
             samples,
+            center_depth,
             replay_reads(raster_depth, REFLECTANCE),
         )?;
+        let replay = if center_depth.is_some() {
+            SurfaceReplay::Center
+        } else {
+            SurfaceReplay::Reflectance
+        };
         capture(
-            DrawPass::SurfaceReplay(samples, SurfaceReplay::Reflectance),
+            DrawPass::SurfaceReplay(replay.samples(samples), replay),
             cloud,
         );
-        let (opaque_color, depth) = if multisampled {
-            (
-                feature_scene_color.expect("planned opaque resolve"),
-                plan_depth_resolve(renderer, graph, raster_depth, true, false, false)?,
-            )
+        let opaque_color = if multisampled {
+            feature_scene_color.expect("planned opaque resolve")
         } else {
-            (mesh_color, raster_depth)
+            mesh_color
+        };
+        let depth = if let Some(center) = center_depth {
+            center
+        } else if !multisampled {
+            raster_depth
+        } else if resolve_early && raster_depth == depth {
+            resolved_depth
+        } else {
+            plan_depth_resolve(renderer, graph, raster_depth, true, false, false)?
         };
         surfaces.finish_features(renderer, mrt, graph, raster_depth);
         let color = graph
             .process_opaque_color(opaque_color, &[(Render3dShared::SSR_DEPTH_LABEL, depth)])?;
-        if multisampled && after_ssr {
-            let seeded = graph.transient(
-                texture::COLOR,
-                multisampled_color_descriptor(extent, graph.format(), 4),
-            );
-            renderer.plan_step(Auxiliary::Color(graph.format(), 4, None));
-            graph.add_pass(
-                PassId("3d.ssr_msaa_seed"),
-                MSAA_SEED,
-                &[color.with_key(texture::COPY_SOURCE)],
-                &[seeded.with_key(texture::COPY_DESTINATION)],
-            );
-            mesh_color = seeded;
+        if color_chain.apply_ssr_delta {
+            if color != opaque_color {
+                renderer.plan_step(Auxiliary::SsrDelta);
+                mesh_color = color_chain.apply_delta(graph, mesh_color, opaque_color, color);
+            }
         } else if multisampled || color != opaque_color {
             // Preserve the scene attachment's lineage for overlays and later views.
             let destination = graph.next_version(if multisampled {
@@ -1004,7 +1033,7 @@ pub(super) fn plan(
     }
     if steps.sorted {
         let color = graph.next_version(mesh_color);
-        let resolves = multisampled && !steps.after_transparent;
+        let resolves = topology.sorted_resolves();
         scene_color = if resolves {
             graph.next_version(prior_scene)
         } else {
@@ -1059,7 +1088,33 @@ pub(super) fn plan(
     surfaces.finish_features(renderer, mrt, graph, raster_depth);
     graph.set_scene_color(scene_color);
 
-    let final_depth = if resolve_final {
+    if mrt.velocity && shared_plan.motion_inputs {
+        // Motion hooks may consume outputs produced after opaque rasterization.
+        let (reads, _) = shared_plan.bindings(MOTION, &shared);
+        graph.add_pass(PassId("3d.motion_inputs"), MOTION_INPUTS, &reads, &[]);
+    } else if steps.motion && !mrt.velocity {
+        // Features and scene-color opaque draws can advance the raster depth after the prepass.
+        plan_motion(
+            graph,
+            Some((raster_depth, samples)),
+            opaque_snapshot,
+            preserves_outside,
+            shared_plan.bindings(MOTION, &shared).0,
+        )?;
+        let wireframe = batches.shading == crate::CameraShading3d::Wireframe;
+        capture(DrawPass::Motion(samples, wireframe), false);
+    }
+    let final_depth = if depth_chain.reuse_reflection_depth {
+        let resolved = graph.next_version(center_depth.expect("planned SSR depth"));
+        renderer.plan_step(Auxiliary::DepthResolve);
+        graph.add_pass(
+            PassId("3d.depth_resolve"),
+            DEPTH_RESOLVE,
+            &[raster_depth],
+            &[resolved],
+        );
+        resolved
+    } else if resolve_final {
         plan_depth_resolve(
             renderer,
             graph,
@@ -1092,22 +1147,6 @@ pub(super) fn plan(
             );
         }
     }
-    if mrt.velocity && shared_plan.motion_inputs {
-        // Motion hooks may consume outputs produced after opaque rasterization.
-        let (reads, _) = shared_plan.bindings(MOTION, &shared);
-        graph.add_pass(PassId("3d.motion_inputs"), MOTION_INPUTS, &reads, &[]);
-    } else if steps.motion && !mrt.velocity {
-        // Features and scene-color opaque draws can advance the raster depth after the prepass.
-        plan_motion(
-            graph,
-            Some((raster_depth, samples)),
-            opaque_snapshot,
-            preserves_outside,
-            shared_plan.bindings(MOTION, &shared).0,
-        )?;
-        let wireframe = batches.shading == crate::CameraShading3d::Wireframe;
-        capture(DrawPass::Motion(samples, wireframe), false);
-    }
     for (output, enabled) in SURFACES.into_iter().zip([
         features && publish_normal,
         features && steps.motion,
@@ -1119,8 +1158,8 @@ pub(super) fn plan(
     }
     if let Some(warm) = &mut materials.concrete {
         match background {
-            Some(Background::Skybox { .. }) => warm.sky(graph.format(), samples, false),
-            Some(Background::Atmosphere(_)) => warm.sky(graph.format(), samples, true),
+            Some(Background::Skybox { .. }) => warm.sky(graph.format(), samples, false, mrt),
+            Some(Background::Atmosphere(_)) => warm.sky(graph.format(), samples, true, mrt),
             _ => {}
         }
     }

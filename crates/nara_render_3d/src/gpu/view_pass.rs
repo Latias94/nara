@@ -43,6 +43,7 @@ pub(super) struct CapturedTarget {
     target: Option<RenderFrameTarget>,
     views: Option<Arc<[ExtractedView]>>,
     outlines: bool,
+    pub(super) camera_layers: bool,
     override_generation: u64,
     pub(super) scene: CapturedScene,
     pub(super) draws: ViewDraws,
@@ -149,6 +150,8 @@ impl FrameTargets {
         let key = frame.target().logical_id();
         self.active = Some(key);
         let capture = self.targets.entry(key).or_default();
+        capture.camera_layers =
+            frame.post_process_mode() == nara_render_core::PostProcessMode::Inherit;
         let same = capture.target == Some(frame.target())
             && capture.override_generation == frame.override_generation()
             && capture.views.as_deref() == Some(frame.views());

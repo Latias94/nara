@@ -704,6 +704,7 @@ impl Gpu3dPass {
                 }
                 return Ok(());
             }
+            schedule::SSR_DELTA => return gpu.apply_ssr_delta(context, view, pass),
             schedule::MSAA_SEED | schedule::SCENE_COLOR_COPY => {
                 let source = pass.read(texture::COPY_SOURCE)?;
                 return gpu.raster_msaa(context.device).copy_color_with_allocation(
@@ -899,9 +900,16 @@ impl Gpu3dPass {
             ..record
         };
         match step {
-            schedule::REFLECTANCE => {
-                gpu.record_surface_replay(context, record, pass, SurfaceReplay::Reflectance)
-            }
+            schedule::REFLECTANCE => gpu.record_surface_replay(
+                context,
+                record,
+                pass,
+                if topology.depth.reflection_depth.is_some() {
+                    SurfaceReplay::Center
+                } else {
+                    SurfaceReplay::Reflectance
+                },
+            ),
             schedule::SHADING_NORMALS => {
                 gpu.record_surface_replay(context, record, pass, SurfaceReplay::Normals)
             }

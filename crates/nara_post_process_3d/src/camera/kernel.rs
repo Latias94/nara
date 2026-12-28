@@ -160,7 +160,7 @@ struct DeviceKernel {
     pipeline: wgpu::RenderPipeline,
     secondary: Option<wgpu::RenderPipeline>,
     dof: Option<[wgpu::RenderPipeline; 2]>,
-    bindings: BindingCache<[wgpu::TextureView; 5], wgpu::BindGroup>,
+    bindings: BindingCache<[Option<wgpu::TextureView>; 6], wgpu::BindGroup>,
     ssr: Option<ssr::SsrKernel>,
 }
 
@@ -208,9 +208,13 @@ impl DeviceKernel {
             device.limits().min_uniform_buffer_offset_alignment,
         ));
         let uniforms = uniform_buffer(context, stride);
+        let mut entries = input_layout(wgpu::ShaderStages::FRAGMENT).to_vec();
+        if matches!(kind, Kernel::Ssr) {
+            entries.push(texture_layout_entry(7));
+        }
         let layout = device.create_bind_group_layout(&wgpu::BindGroupLayoutDescriptor {
             label: Some("nara_camera_post"),
-            entries: &input_layout(wgpu::ShaderStages::FRAGMENT),
+            entries: &entries,
         });
         let pipeline_layout = device.create_pipeline_layout(&wgpu::PipelineLayoutDescriptor {
             label: Some("nara_camera_post"),
@@ -275,15 +279,17 @@ pub(super) struct CameraDraw<'a> {
 }
 
 impl CameraDraw<'_> {
-    fn bindings(
+    fn bindings<const N: usize>(
         &mut self,
         context: &mut RenderPassContext<'_>,
-        textures: [&wgpu::TextureView; 5],
+        textures: [&wgpu::TextureView; N],
     ) -> wgpu::BindGroup {
         let device = &mut self.device;
+        debug_assert_eq!(N, if device.ssr.is_some() { 6 } else { 5 });
+        let key = std::array::from_fn(|i| textures.get(i).copied().cloned());
         device
             .bindings
-            .get_or_create(&textures.map(Clone::clone), self.frame, || {
+            .get_or_create(&key, self.frame, || {
                 context.record_post_process_bind_group_creation();
                 bind_group(
                     context.device,
@@ -304,7 +310,8 @@ impl CameraDraw<'_> {
                         binding(4, wgpu::BindingResource::TextureView(textures[2])),
                         binding(5, wgpu::BindingResource::TextureView(textures[3])),
                         binding(6, wgpu::BindingResource::TextureView(textures[4])),
-                    ],
+                        binding(7, wgpu::BindingResource::TextureView(textures[N - 1])),
+                    ][..N + 2],
                 )
             })
             .clone()
@@ -328,12 +335,12 @@ impl CameraDraw<'_> {
         context.record_draw_calls(1);
     }
 
-    pub(super) fn draw(
+    pub(super) fn draw<const N: usize>(
         &mut self,
         context: &mut RenderPassContext<'_>,
         secondary: bool,
         (target, [x, y, width, height]): (&wgpu::TextureView, [u32; 4]),
-        textures: [&wgpu::TextureView; 5],
+        textures: [&wgpu::TextureView; N],
     ) {
         let group = self.bindings(context, textures);
         let device = &self.device;

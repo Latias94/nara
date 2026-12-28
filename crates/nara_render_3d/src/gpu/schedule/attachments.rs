@@ -120,15 +120,10 @@ pub(super) fn plan_motion(
     reads.push(depth);
     reads.extend(scene_color);
     if samples == MsaaSamples::X4 {
-        let multisampled = graph.transient(
-            texture::VELOCITY_SAMPLES,
-            PooledTextureDescriptor {
-                sample_count: samples.count(),
-                usage: wgpu::TextureUsages::RENDER_ATTACHMENT
-                    | wgpu::TextureUsages::TEXTURE_BINDING,
-                ..descriptor
-            },
-        );
+        let mut msaa_descriptor =
+            multisampled_color_descriptor(graph.extent(), motion::MSAA_FORMAT, samples.count());
+        msaa_descriptor.usage |= wgpu::TextureUsages::TEXTURE_BINDING;
+        let multisampled = graph.transient(texture::VELOCITY_SAMPLES, msaa_descriptor);
         graph.add_pass(
             PassId("3d.velocity_samples"),
             MOTION,
@@ -293,6 +288,7 @@ pub(super) fn plan_reflectance(
     graph: &mut ViewGraph<'_>,
     depth: GraphTextureHandle,
     samples: MsaaSamples,
+    center_depth: Option<GraphTextureHandle>,
     reads: impl Iterator<Item = GraphTextureHandle>,
 ) -> Result<(), WgpuRenderError> {
     let labels = [
@@ -307,7 +303,7 @@ pub(super) fn plan_reflectance(
     ];
     let reads: Vec<_> = reads.collect();
     let extent = graph.extent();
-    let targets = labels
+    let mut targets = labels
         .into_iter()
         .zip(keys)
         .map(|(label, key)| {
@@ -322,7 +318,10 @@ pub(super) fn plan_reflectance(
             .map(|(target, _)| target)
         })
         .collect::<Result<Vec<_>, _>>()?;
-    if samples == MsaaSamples::X4 {
+    if let Some(center) = center_depth {
+        targets.push(center);
+        graph.add_pass(PassId("3d.reflectance"), REFLECTANCE, &reads, &targets);
+    } else if samples == MsaaSamples::X4 {
         let mut descriptor = multisampled_color_descriptor(extent, reflectance::FORMAT, 4);
         descriptor.usage |= wgpu::TextureUsages::TEXTURE_BINDING;
         let multisampled = keys.map(|key| graph.transient(key, descriptor));

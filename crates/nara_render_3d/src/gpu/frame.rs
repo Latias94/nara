@@ -213,6 +213,14 @@ impl ShadowCamera {
     }
 }
 
+impl decals::DecalScratch {
+    // Upload can trim this list to the remaining frame budget. Planning is
+    // a conservative bound even after packing drains the selected entries.
+    pub(super) fn has_clustered_decals(&self) -> bool {
+        !self.planned.is_empty()
+    }
+}
+
 impl FrameData {
     pub(super) fn upload<'a>(
         context: &mut RenderPassContext<'_>,

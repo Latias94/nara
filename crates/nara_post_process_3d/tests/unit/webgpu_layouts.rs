@@ -10,6 +10,7 @@ fn webgpu_core_post_process_layouts() {
     }
     let camera = assert_webgpu_core("camera", crate::builtin::CAMERA_POST(), false);
     for (name, counts) in [
+        ("fs_ssr", [6, 0, 0, 0, 1]),
         ("fs_dof_prefilter", [2, 0, 0, 0, 1]),
         ("fs_dof_gather", [3, 1, 0, 0, 1]),
         ("fs_depth_of_field", [4, 1, 0, 0, 1]),

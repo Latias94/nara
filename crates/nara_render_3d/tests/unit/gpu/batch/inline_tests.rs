@@ -154,6 +154,7 @@ fn frozen_resource_plan_survives_material_rebatch() {
             wants_scene_color: batches.uses_scene_color,
             needs_screen_depth: false,
             needs_final_depth: true,
+            prior_depth: false,
             surface_depth: true,
             opaque_history: false,
             feature_needs_opaque_depth: false,

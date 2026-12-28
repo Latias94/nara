@@ -190,7 +190,7 @@ impl ViewSupport {
                 && gpu.linear_scene_format().is_some_and(|color| {
                     gpu.supports_msaa_4x(&[color, super::pipeline::DEPTH_FORMAT])
                 }),
-            msaa_velocity: gpu.supports_msaa_4x(&[super::motion::FORMAT]),
+            msaa_velocity: gpu.supports_msaa_4x(&[super::motion::MSAA_FORMAT]),
             msaa_outline: gpu.supports_msaa_4x(&[super::pipeline::OUTLINE_FORMAT]),
             storage_compute: caps.supports_compute_storage_textures(),
         }

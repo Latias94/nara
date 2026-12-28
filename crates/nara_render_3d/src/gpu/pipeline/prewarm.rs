@@ -222,10 +222,11 @@ impl Concrete {
         format: wgpu::TextureFormat,
         samples: MsaaSamples,
         atmosphere: bool,
+        mrt: super::OpaqueMrt,
     ) {
         self.keys.insert(
             MaterialPipelineKey::stock(super::MaterialLayoutTier::FullPbr, false, true)
-                .physical(PassPipeline::Sky(format, samples, atmosphere)),
+                .physical(PassPipeline::Sky(format, samples, atmosphere, mrt)),
         );
     }
 

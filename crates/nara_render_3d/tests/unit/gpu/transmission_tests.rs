@@ -57,3 +57,44 @@ fn spatial_layers_match_pairwise_reference() {
         rest = &rest[count..];
     }
 }
+
+#[test]
+fn clustered_decal_overrides_the_zero_roughness_mip_bound() {
+    assert_eq!(transmission_mip_level(11, 0.0, false, false), 0);
+    assert_eq!(transmission_mip_level(11, 0.0, false, true), 11);
+    assert_eq!(transmission_mip_level(11, 0.1, false, false), 2);
+    assert_eq!(transmission_mip_level(11, 0.0, true, false), 11);
+}
+
+#[test]
+fn refraction_exit_overlap_splits_disjoint_glass_writes() {
+    use crate::gpu::batch::refraction_footprint;
+    use nara_asset::model::Material3dDescriptor;
+    use nara_core::{Aabb3d, Affine3A, Mat4, Vec3};
+    use nara_render_core::ViewportRect;
+    let viewport = ViewportRect::new(16, 32, 1000, 500).unwrap();
+    let rect = |x, thickness_factor, level| {
+        let bounds = Aabb3d::from_center_half_extents(Vec3::new(x, 0., 0.5), Vec3::splat(0.05));
+        refraction_footprint(
+            Mat4::IDENTITY,
+            viewport,
+            [(bounds, &Affine3A::IDENTITY)].into_iter(),
+            level,
+            Some(&Material3dDescriptor {
+                ior: 1.5,
+                thickness_factor,
+                ..Default::default()
+            }),
+        )
+    };
+    let mut grid = Default::default();
+    for (x, thickness, level, expected) in [
+        (0.0, 0.0, 0, 2),
+        (0.0, 0.0001, 0, 1),
+        (0.6, 0.0001, 0, 2),
+        (0.0, 0.0, 6, 1),
+    ] {
+        let draws = [-0.4, x].map(|x| (rect(x, thickness, level), level));
+        assert_eq!(transmission_layer(&mut grid, draws.into_iter()).0, expected);
+    }
+}

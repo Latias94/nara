@@ -31,6 +31,9 @@ use super::{
 };
 
 pub(super) const FORMAT: wgpu::TextureFormat = wgpu::TextureFormat::Rg16Float;
+// Alias the 4x HDR color slot after transparent resolve instead of allocating a
+// separate 4x Rg16Float attachment on 4K MSAA views.
+pub(super) const MSAA_FORMAT: wgpu::TextureFormat = super::reflectance::FORMAT;
 pub(super) const FEATURE_VELOCITY: super::schedule::SurfaceOutput = (
     crate::FeatureSurfaceOutputs::Velocity,
     crate::Render3dShared::VELOCITY_LABEL,
@@ -1170,11 +1173,11 @@ fn fullscreen_pipeline(
     shader: &wgpu::ShaderModule,
     mode: Fullscreen,
 ) -> wgpu::RenderPipeline {
-    let (fragment, samples) = match mode {
-        Fullscreen::Sky => ("fs_background", None),
-        Fullscreen::Surface => ("fs_surface", Some(MsaaSamples::Off)),
-        Fullscreen::SurfaceMsaa => ("fs_surface_msaa", Some(MsaaSamples::X4)),
-        Fullscreen::Resolve => ("fs_resolve", None),
+    let (fragment, samples, format) = match mode {
+        Fullscreen::Sky => ("fs_background", None, FORMAT),
+        Fullscreen::Surface => ("fs_surface", Some(MsaaSamples::Off), FORMAT),
+        Fullscreen::SurfaceMsaa => ("fs_surface_msaa", Some(MsaaSamples::X4), MSAA_FORMAT),
+        Fullscreen::Resolve => ("fs_resolve", None, FORMAT),
     };
     let vertex = if samples == Some(MsaaSamples::X4) {
         "vs_fullscreen_msaa"
@@ -1190,7 +1193,7 @@ fn fullscreen_pipeline(
             "nara_3d_motion_fullscreen",
             shader,
             fragment,
-            &[Some(FORMAT.into())],
+            &[Some(format.into())],
         )
     }
     .create(device)

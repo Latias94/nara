@@ -150,26 +150,26 @@ fn nara_motion_velocity(input: nara_motion_varyings) -> vec2f {
 }
 
 @fragment
-fn nara_motion_fs_opaque(input: nara_motion_varyings) -> @location(0) vec2f {
-    return nara_motion_velocity(input);
+fn nara_motion_fs_opaque(input: nara_motion_varyings) -> @location(0) vec4f {
+    return vec4f(nara_motion_velocity(input), 0.0, 0.0);
 }
 
 @fragment
-fn nara_motion_fs_mask(input: nara_motion_varyings, @builtin(front_facing) front: bool) -> @location(0) vec2f {
+fn nara_motion_fs_mask(input: nara_motion_varyings, @builtin(front_facing) front: bool) -> @location(0) vec4f {
     clip_alpha(coverage_surface(nara_motion_coverage(input), front));
-    return nara_motion_velocity(input);
+    return vec4f(nara_motion_velocity(input), 0.0, 0.0);
 }
 
 @fragment
-fn nara_motion_fs_opaque_lod(input: nara_motion_varyings) -> @location(0) vec2f {
+fn nara_motion_fs_opaque_lod(input: nara_motion_varyings) -> @location(0) vec4f {
     clip_lod(nara_motion_coverage(input));
-    return nara_motion_velocity(input);
+    return vec4f(nara_motion_velocity(input), 0.0, 0.0);
 }
 
 @fragment
-fn nara_motion_fs_mask_lod(input: nara_motion_varyings, @builtin(front_facing) front: bool) -> @location(0) vec2f {
+fn nara_motion_fs_mask_lod(input: nara_motion_varyings, @builtin(front_facing) front: bool) -> @location(0) vec4f {
     let coverage = nara_motion_coverage(input);
     clip_alpha(coverage_surface(coverage, front));
     clip_lod(coverage);
-    return nara_motion_velocity(input);
+    return vec4f(nara_motion_velocity(input), 0.0, 0.0);
 }

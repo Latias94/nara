@@ -1089,6 +1089,65 @@ pub(super) struct TransmissionScratch {
     pub footprints: FootprintGrid,
 }
 
+pub(super) fn refraction_footprint<'a>(
+    clip: Mat4,
+    viewport: nara_render_core::ViewportRect,
+    draws: impl Iterator<Item = (Option<Aabb3d>, &'a nara_core::Affine3A)>,
+    level: u32,
+    material: Option<&nara_asset::model::Material3dDescriptor>,
+) -> nara_render_core::ViewportRect {
+    let Some(desc) = material else {
+        return viewport;
+    };
+    let mut unknown = false;
+    let boxes = draws.map_while(|(bounds, transform)| {
+        let bounds = bounds.and_then(|bounds| {
+            if desc.ior == 0.0 || desc.thickness_factor == 0.0 {
+                return Some(bounds);
+            }
+            // Perturbed normals can send a ray along the slab. Use the grazing clamp
+            // from transmit_scene and bound transformed thickness by the Frobenius norm.
+            let m = &transform.matrix3;
+            let scale =
+                (m.x_axis.length_squared() + m.y_axis.length_squared() + m.z_axis.length_squared())
+                    .sqrt();
+            let margin = Vec3::splat(desc.thickness_factor * scale / 0.001);
+            Aabb3d::new(bounds.min() - margin, bounds.max() + margin)
+        });
+        unknown |= bounds.is_none();
+        bounds
+    });
+    let Some(rect) = nara_render_core::gpu::projected_scissor(clip, viewport, boxes) else {
+        return viewport;
+    };
+    if unknown {
+        return viewport;
+    }
+    // Include bilinear taps and downsample support at the coarsest trilinear level.
+    let margin = 2u32.checked_shl(level).unwrap_or(u32::MAX);
+    let axis = |x: u32, width: u32, start: u32, size: u32| {
+        let lo = x.saturating_sub(margin).max(start);
+        let hi = x
+            .saturating_add(width)
+            .saturating_add(margin)
+            .min(start.saturating_add(size));
+        (lo, hi.saturating_sub(lo))
+    };
+    let (x, w) = axis(
+        rect.physical_x,
+        rect.physical_width,
+        viewport.physical_x,
+        viewport.physical_width,
+    );
+    let (y, h) = axis(
+        rect.physical_y,
+        rect.physical_height,
+        viewport.physical_y,
+        viewport.physical_height,
+    );
+    nara_render_core::ViewportRect::new(x, y, w, h).unwrap_or(viewport)
+}
+
 /// Rectangles are half-open in physical pixels. Grid cells only reject distant
 /// candidates. Exact tests preserve the original greedy layer boundaries.
 #[derive(Default)]

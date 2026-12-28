@@ -258,7 +258,48 @@ pub struct OpaqueMrt {
     pub velocity: bool,
 }
 
+enum BackgroundPass {
+    Skybox,
+    Atmosphere,
+    Clear,
+}
+
 impl OpaqueMrt {
+    // A clear load or the depth/motion seed already supplies the background.
+    // Preserve geometric normals of depth-only features and camera sky motion.
+    fn background_targets(
+        self,
+        format: wgpu::TextureFormat,
+    ) -> [Option<wgpu::ColorTargetState>; 3] {
+        let preserve = |format| {
+            Some(wgpu::ColorTargetState {
+                format,
+                write_mask: wgpu::ColorWrites::empty(),
+                blend: None,
+            })
+        };
+        let mut targets = [Some(format.into()), None, None];
+        if self.normal {
+            targets[1] = preserve(super::gtao::NORMAL_FORMAT);
+        }
+        if self.velocity {
+            targets[self.count() - 1] = preserve(super::motion::FORMAT);
+        }
+        targets
+    }
+
+    fn background_entry(self, pass: BackgroundPass) -> &'static str {
+        match (pass, self.count()) {
+            (_, 1) => "fs_sky",
+            (BackgroundPass::Skybox, 2) => "fs_box_pair",
+            (BackgroundPass::Skybox, _) => "fs_box_triple",
+            (BackgroundPass::Atmosphere, 2) => "fs_sky_pair",
+            (BackgroundPass::Atmosphere, _) => "fs_sky_triple",
+            (BackgroundPass::Clear, 2) => "fs_clear_pair",
+            (BackgroundPass::Clear, _) => "fs_clear_triple",
+        }
+    }
+
     pub const COLOR: Self = Self {
         normal: false,
         velocity: false,
@@ -280,7 +321,7 @@ pub(super) enum PassPipeline {
         bool,
     ),
     Wireframe(MeshPipeline, wgpu::TextureFormat, MsaaSamples),
-    Sky(wgpu::TextureFormat, MsaaSamples, bool),
+    Sky(wgpu::TextureFormat, MsaaSamples, bool, OpaqueMrt),
     Depth(MeshPipeline, MsaaSamples, bool),
     Motion(MeshPipeline, MsaaSamples, bool),
     SurfaceReplay(
@@ -461,13 +502,13 @@ impl PassPipeline {
 
     fn mrt(self) -> OpaqueMrt {
         match self {
-            Self::Mesh(.., mrt, _) => mrt,
+            Self::Mesh(.., mrt, _) | Self::Sky(.., mrt) => mrt,
             _ => OpaqueMrt::COLOR,
         }
     }
 
     fn uses_motion(self) -> bool {
-        matches!(self, Self::Motion(..)) || self.mrt().velocity
+        matches!(self, Self::Motion(..)) || matches!(self, Self::Mesh(.., mrt, _) if mrt.velocity)
     }
 
     fn has_cloud(self) -> bool {
@@ -554,6 +595,8 @@ pub(super) struct Pipelines {
     custom_shaders: HashMap<([u8; 32], bool), groups::CustomShaderEntry>,
     pub(super) view_specialization: ResolvedLighting,
     atmospheric_shader: Option<wgpu::ShaderModule>,
+    pub(super) ssr_delta: Option<[super::reflectance::ResolvePipeline; 2]>,
+    mrt_clears: RenderPipelineCache<(wgpu::TextureFormat, OpaqueMrt), wgpu::BindGroupLayout>,
     transmission_layout: Option<wgpu::BindGroupLayout>,
     pub(super) scene_color_mips: nara_render_core::gpu::SceneColorMips,
     view_layouts: [OnceCell<wgpu::BindGroupLayout>; PbrViewLayoutKey::COUNT],
@@ -630,6 +673,8 @@ impl Pipelines {
             pipeline_cache,
             stock_shaders: Default::default(),
             atmospheric_shader: None,
+            ssr_delta: None,
+            mrt_clears: RenderPipelineCache::new(device, 12),
             custom_shaders: Default::default(),
             view_specialization: Default::default(),
             transmission_layout: None,
@@ -732,16 +777,96 @@ impl Pipelines {
         Some(cached.clone())
     }
 
+    fn mrt_clear_entry(
+        &mut self,
+        format: wgpu::TextureFormat,
+        mrt: OpaqueMrt,
+        frame: u64,
+    ) -> Result<(wgpu::RenderPipeline, wgpu::BindGroupLayout, bool), WgpuRenderError> {
+        let shader = tier_shader(
+            &self.device,
+            &mut self.atmospheric_shader,
+            ATMOSPHERIC_SKY(),
+        );
+        let mut hit = true;
+        let (pipeline, layout) =
+            self.mrt_clears
+                .get_or_try_create((format, mrt), frame, |device| {
+                    hit = false;
+                    let targets = mrt.background_targets(format);
+                    let pipeline = RasterPipeline {
+                        vertex: (shader, "vs_sky"),
+                        depth: Some(depth_state(
+                            DEPTH_FORMAT,
+                            false,
+                            wgpu::CompareFunction::Always,
+                        )),
+                        cache: self.pipeline_cache.as_ref(),
+                        ..RasterPipeline::fullscreen(
+                            "nara_mrt_clear",
+                            shader,
+                            mrt.background_entry(BackgroundPass::Clear),
+                            &targets[..mrt.count()],
+                        )
+                    }
+                    .create(device);
+                    let layout = pipeline.get_bind_group_layout(0);
+                    Ok((pipeline, layout))
+                })?;
+        Ok((pipeline, layout, hit))
+    }
+
+    pub(super) fn mrt_clear_pipeline(
+        &mut self,
+        format: wgpu::TextureFormat,
+        mrt: OpaqueMrt,
+        frame: u64,
+    ) -> Result<(wgpu::RenderPipeline, bool), WgpuRenderError> {
+        let (pipeline, _, hit) = self.mrt_clear_entry(format, mrt, frame)?;
+        Ok((pipeline, hit))
+    }
+
+    pub(super) fn mrt_clear(
+        &mut self,
+        context: &mut nara_render_core::gpu::RenderPassContext<'_>,
+        format: wgpu::TextureFormat,
+        mrt: OpaqueMrt,
+        color: nara_render_core::Color,
+        frame: u64,
+    ) -> Result<(wgpu::RenderPipeline, wgpu::BindGroup), WgpuRenderError> {
+        use nara_render_core::gpu::{BindGroupKind, binding, premultiplied_clear_color};
+        let (pipeline, layout, _) = self.mrt_clear_entry(format, mrt, frame)?;
+        let c = premultiplied_clear_color(color);
+        let rgba = [c.r, c.g, c.b, c.a].map(|x| x as f32);
+        let (uniform, id) = context.upload_buffer_with_allocation(
+            "nara_mrt_clear",
+            wgpu::BufferUsages::UNIFORM,
+            bytemuck::bytes_of(&rgba),
+        )?;
+        let group = self.view_groups.borrow_mut().group(
+            context.device,
+            &layout,
+            (
+                BindGroupKind::Geometry,
+                "nara_mrt_clear",
+                &[binding(17, uniform.as_entire_binding())],
+            ),
+            [Some(id)],
+        );
+        Ok((pipeline, group))
+    }
+
     pub(super) fn sky(
         &mut self,
         format: wgpu::TextureFormat,
         samples: MsaaSamples,
         atmosphere: bool,
+        mrt: OpaqueMrt,
         frame: u64,
     ) -> Result<wgpu::RenderPipeline, WgpuRenderError> {
         Ok(self
             .fallback(
-                PassPipeline::Sky(format, samples, atmosphere),
+                PassPipeline::Sky(format, samples, atmosphere, mrt),
                 MaterialLayoutTier::FullPbr,
                 false,
                 frame,
@@ -859,7 +984,9 @@ impl Pipelines {
             let replay = (kind.mrt() != OpaqueMrt::COLOR)
                 .then(|| replays.mrt_shader(&self.device, kind, source, true));
             (shader, Some(layout), replay)
-        } else if matches!(kind, PassPipeline::Sky(_, _, true)) {
+        } else if matches!(kind, PassPipeline::Sky(_, _, true, _))
+            || matches!(kind, PassPipeline::Sky(..)) && kind.mrt().count() > 1
+        {
             let shader = tier_shader(
                 &self.device,
                 &mut self.atmospheric_shader,

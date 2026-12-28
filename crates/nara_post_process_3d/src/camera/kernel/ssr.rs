@@ -8,7 +8,7 @@ use super::{BindingCache, CameraDraw, UNIFORM_SIZE, input_layout};
 pub(super) struct SsrKernel {
     pipeline: wgpu::ComputePipeline,
     layout: wgpu::BindGroupLayout,
-    bindings: BindingCache<[wgpu::TextureView; 8], wgpu::BindGroup>,
+    bindings: BindingCache<[wgpu::TextureView; 7], wgpu::BindGroup>,
 }
 
 pub(super) fn ssr_layout_entries() -> Vec<wgpu::BindGroupLayoutEntry> {
@@ -16,8 +16,8 @@ pub(super) fn ssr_layout_entries() -> Vec<wgpu::BindGroupLayoutEntry> {
     let mut history = texture_layout_entry(7);
     history.visibility = wgpu::ShaderStages::COMPUTE;
     entries.push(history);
-    entries.extend([8, 9].map(|binding| wgpu::BindGroupLayoutEntry {
-        binding,
+    entries.push(wgpu::BindGroupLayoutEntry {
+        binding: 8,
         visibility: wgpu::ShaderStages::COMPUTE,
         ty: wgpu::BindingType::StorageTexture {
             access: wgpu::StorageTextureAccess::WriteOnly,
@@ -25,7 +25,7 @@ pub(super) fn ssr_layout_entries() -> Vec<wgpu::BindGroupLayoutEntry> {
             view_dimension: wgpu::TextureViewDimension::D2,
         },
         count: None,
-    }));
+    });
     entries
 }
 
@@ -75,7 +75,7 @@ impl CameraDraw<'_> {
         &mut self,
         context: &mut RenderPassContext<'_>,
         extent: Extent2d,
-        textures: [&wgpu::TextureView; 8],
+        textures: [&wgpu::TextureView; 7],
     ) {
         use wgpu::BindingResource::{Buffer, Sampler, TextureView};
         let device = &mut *self.device;
@@ -84,7 +84,7 @@ impl CameraDraw<'_> {
             ssr.bindings
                 .get_or_create(&textures.map(Clone::clone), self.frame, || {
                     context.record_post_process_bind_group_creation();
-                    let mut entries = Vec::with_capacity(10);
+                    let mut entries = Vec::with_capacity(9);
                     entries.extend([
                         binding(
                             0,

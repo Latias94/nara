@@ -52,7 +52,7 @@ impl DeviceData {
         let has_mtoon_outline = record.plan.steps.has_mtoon_outline;
         let post_snapshot = record.plan.steps.scene_color_opaque;
         let load = match record.view.load {
-            ViewLoadOp::ClearViewport(_) => {
+            ViewLoadOp::ClearViewport(_) | ViewLoadOp::Load => {
                 if record.plan.color.seed_prior {
                     wgpu::LoadOp::Load
                 } else {
@@ -71,6 +71,15 @@ impl DeviceData {
         attachments.preserve_color =
             record.plan.color.preserve_decal_color || record.plan.steps.needs_decals;
         let viewport_clear = match record.view.load {
+            ViewLoadOp::ClearViewport(color) if record.plan.mrt.count() > 1 => {
+                Some(self.pipelines.mrt_clear(
+                    context,
+                    attachments.color.format,
+                    record.plan.mrt,
+                    color,
+                    record.frame,
+                )?)
+            }
             ViewLoadOp::ClearViewport(color) => {
                 Some(self.raster_msaa(context.device).prepare_clear_color(
                     context,
@@ -113,6 +122,7 @@ impl DeviceData {
                     attachments.color.format,
                     record.samples,
                     false,
+                    record.plan.mrt,
                     record.frame,
                 )?;
                 let binding = record.data.sky_view(
@@ -140,9 +150,13 @@ impl DeviceData {
             }
         }
         if matches!(record.background, Some(Background::Atmosphere(_))) {
-            let pipeline =
-                self.pipelines
-                    .sky(attachments.color.format, record.samples, true, record.frame)?;
+            let pipeline = self.pipelines.sky(
+                attachments.color.format,
+                record.samples,
+                true,
+                record.plan.mrt,
+                record.frame,
+            )?;
             let binding = record.data.atmospheric_sky_view(
                 &mut self.sky_groups,
                 context.device,
@@ -476,8 +490,9 @@ impl DeviceData {
         scratch: &mut super::batch::TransmissionScratch,
     ) -> Result<(), WgpuRenderError> {
         let mut bindings = Self::transparent_bindings(record, graph)?;
+        vfx = vfx.filter(|v| v.instance_count() != 0);
         let multisampled = record.samples == MsaaSamples::X4;
-        let resolves = multisampled && !record.plan.steps.after_transparent;
+        let resolves = record.plan.sorted_resolves();
         let writes_depth = record.plan.steps.transmission_depth;
         let mut attachments = ColorAttachments::new(
             graph,
@@ -529,6 +544,7 @@ impl DeviceData {
             });
             batches = ordered;
         }
+        let mut finished = false;
         if record.batches.stock_transmission {
             let source = graph.write(if multisampled {
                 texture::TRANSMISSION_RESOLVE
@@ -549,6 +565,7 @@ impl DeviceData {
                 || record.batches.camera.mapping.world_to_clip_matrix(),
                 |v| v.view_proj,
             );
+            let clustered_decals = record.batches.decals.borrow().has_clustered_decals();
             let max_level = mips
                 .texture
                 .ok_or(WgpuRenderError::DeviceLost)?
@@ -564,8 +581,7 @@ impl DeviceData {
                 let first = table.materials.get(table.draws[remaining[0].draw].material);
                 let depth_write = first.alpha.blend().is_none();
                 // Unknown custom sampling and interleaved VFX require their original layer boundaries.
-                let isolated =
-                    first.custom.is_some() || vfx.as_ref().is_some_and(|v| v.instance_count() != 0);
+                let isolated = first.custom.is_some() || vfx.is_some();
                 let (count, last_level) = transmission_layer(
                     &mut scratch.footprints,
                     remaining
@@ -583,33 +599,32 @@ impl DeviceData {
                             let viewport = record.view.viewport;
                             let indices = &record.draw_indices
                                 [batch.instances.start as usize..batch.instances.end as usize];
-                            let rect = if indices
-                                .iter()
-                                .any(|&i| table.draws[i as usize].bounds.is_none())
-                            {
-                                viewport
-                            } else {
-                                nara_render_core::gpu::projected_scissor(
-                                    clip,
-                                    viewport,
-                                    indices
+                            let level = transmission_mip_level(
+                                max_level,
+                                table.materials.surfaces[draw.material].transmission_lod_fraction(),
+                                material.custom.is_some(),
+                                clustered_decals
+                                    && indices
                                         .iter()
-                                        .filter_map(|&i| table.draws[i as usize].bounds),
-                                )
-                                .unwrap_or(viewport)
-                            };
-                            let level = if material.custom.is_some() {
-                                max_level
-                            } else {
-                                (table.materials.surfaces[draw.material]
-                                    .transmission_lod_fraction()
-                                    * max_level as f32)
-                                    .ceil() as u32
-                            };
+                                        .any(|&i| !table.draws[i as usize].no_decal_receiver),
+                            );
+                            let rect = super::batch::refraction_footprint(
+                                clip,
+                                viewport,
+                                indices.iter().map(|&i| {
+                                    let instance = &table.draws[i as usize];
+                                    (instance.bounds, &instance.transform)
+                                }),
+                                level,
+                                material.source.as_ref().map(|asset| asset.descriptor()),
+                            );
                             Some((rect, level))
                         }),
                 );
                 let (glass, after) = remaining.split_at(count);
+                finished = record
+                    .plan
+                    .glass_finishes_sorted(after.is_empty(), vfx.is_some());
                 if !before.is_empty() || vfx.is_some() || multisampled {
                     self.record_color(
                         context,
@@ -648,7 +663,7 @@ impl DeviceData {
                         } else {
                             Default::default()
                         },
-                        ..intermediate
+                        ..if finished { attachments } else { intermediate }
                     },
                     &mut bindings,
                     ColorLayer::Transparent {
@@ -662,19 +677,21 @@ impl DeviceData {
                 batches = after;
             }
         }
-        self.record_color(
-            context,
-            record,
-            attachments,
-            &mut bindings,
-            ColorLayer::Transparent {
-                batches,
-                vfx: vfx.as_deref_mut(),
-                until: f32::NEG_INFINITY,
-                scene_color: (snapshot, None),
-            },
-            None,
-        )?;
+        if !finished {
+            self.record_color(
+                context,
+                record,
+                attachments,
+                &mut bindings,
+                ColorLayer::Transparent {
+                    batches,
+                    vfx: vfx.as_deref_mut(),
+                    until: f32::NEG_INFINITY,
+                    scene_color: (snapshot, None),
+                },
+                None,
+            )?;
+        }
         if let Some(vfx) = vfx {
             context.record_world_instances(vfx.instance_count());
         }
@@ -785,10 +802,8 @@ impl DeviceData {
                 .then(|| self.pipelines.view_layout(PbrViewLayoutKey::LIT));
             prepare_features(context, view, features, *graph, metadata, layout)?;
         }
-        // Sky, viewport clears and third-party features use a single color target.
+        // Only third-party features still require a color-only pass.
         let fused = attachments.surfaces.mrt() != OpaqueMrt::COLOR;
-        let separate_sky = fused
-            && matches!(&layer, ColorLayer::Opaque { viewport_clear, sky } if viewport_clear.is_some() || sky.is_some());
         let mut pass = if let ColorLayer::Oit(reveal) = &layer {
             let clear = wgpu::Color {
                 r: 1.0,
@@ -809,8 +824,6 @@ impl DeviceData {
                     wgpu::StoreOp::Store,
                 )),
             )
-        } else if separate_sky {
-            attachments.color_only().begin(context.encoder, label)
         } else {
             attachments.begin(context.encoder, label)
         };
@@ -833,12 +846,6 @@ impl DeviceData {
                 pass.draw(0..3, 0..1);
                 draws += 1;
             }
-        }
-        if separate_sky {
-            drop(pass);
-            attachments.load = wgpu::LoadOp::Load;
-            pass = attachments.begin(context.encoder, label);
-            set_viewport(&mut pass, record.view.viewport);
         }
         let transparent = matches!(
             layer,
@@ -1270,6 +1277,14 @@ impl SurfaceAttachments<'_> {
             normal: self.normal.is_some(),
             velocity: self.velocity.is_some(),
         }
+    }
+}
+
+fn transmission_mip_level(max: u32, fraction: f32, custom: bool, clustered_decals: bool) -> u32 {
+    if custom || clustered_decals {
+        max
+    } else {
+        (fraction * max as f32).ceil() as u32
     }
 }
 

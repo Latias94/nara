@@ -87,7 +87,12 @@ impl Telemetry {
             PassPipeline::Depth(..) => "depth",
             PassPipeline::Shadow(..) => "shadow",
             PassPipeline::SurfaceReplay(_, _, SurfaceReplay::Normals, _) => "normals",
-            PassPipeline::SurfaceReplay(_, _, SurfaceReplay::Reflectance, _) => "reflectance",
+            PassPipeline::SurfaceReplay(
+                _,
+                _,
+                SurfaceReplay::Reflectance | SurfaceReplay::Center,
+                _,
+            ) => "reflectance",
             PassPipeline::Motion(..) => "motion",
             PassPipeline::Outline(..) => "outline",
             PassPipeline::MToonOutline(..) => "mtoon_outline",
