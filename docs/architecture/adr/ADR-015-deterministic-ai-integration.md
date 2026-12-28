@@ -41,7 +41,8 @@ compilers into shipping or Wasm binaries, breaking rollback admission honesty, e
 - `AiRuntime` uses `DeterministicFpGuard` on every simulation and codec boundary, maintains a
   monotonic off-branch settlement watermark so restored anchors never re-deliver settled
   `DeferredUntilSettlement` effects, prunes `DeduplicatedEdge` records strictly by settlement
-  watermark (failing closed before commit if full), stages effect routing before fallible
+  watermark (recording local `ledger_pressure_events` backpressure without faulting deterministic
+  `advance()`, as refined by ADR-017), stages effect routing before fallible
   `stage`/`capture` steps, validates/pre-allocates matching slots before portable `AiSnapshot`
   (`KRISIXCP`) publish, and propagates fixed-step failures via `BevyError::error` while clearing
   published effects, observations (`AiObserveStatus::Faulted`), and debug overlays.
