@@ -102,6 +102,12 @@ struct PendingFixedInput {
 
 #[derive(Debug)]
 enum PendingEvent {
+    Look {
+        key: ActionKey,
+        control: crate::VirtualControlId,
+        touch: crate::TouchKey,
+        delta: Vec2,
+    },
     #[cfg(feature = "replay")]
     Edge(ActionEdge),
     Continuous {
@@ -187,6 +193,7 @@ impl PendingFixedInput {
                 #[cfg(feature = "replay")]
                 PendingEvent::Edge(edge) => (edge.seat, &edge.context),
                 PendingEvent::Continuous { key, .. }
+                | PendingEvent::Look { key, .. }
                 | PendingEvent::Relative { key, .. }
                 | PendingEvent::Pulse { key, .. } => (key.seat, &key.context),
             };
@@ -443,6 +450,7 @@ impl ActionState {
                     );
                     continue;
                 }
+                PendingEvent::Look { key, delta, .. } => (key, ActionValue::Axis2d(*delta), None),
                 PendingEvent::Pulse {
                     key,
                     value,
@@ -636,6 +644,14 @@ impl<'a> RelativeTotals<'a> {
     }
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
+enum ActionSource {
+    Physical(Control),
+    Virtual {
+        control: crate::VirtualControlId,
+        touch: crate::TouchKey,
+    },
+}
 #[derive(Debug)]
 struct HeldAction {
     value: ActionValue,
@@ -643,7 +659,7 @@ struct HeldAction {
     progress: f32,
     map: Weak<()>,
     context: Weak<()>,
-    contributions: BTreeMap<Control, Contribution>,
+    contributions: BTreeMap<ActionSource, Contribution>,
     continuous: ActionTotals,
 }
 
@@ -689,7 +705,9 @@ impl HeldAction {
     fn continuous_totals(&self) -> ActionTotals {
         let mut totals = ActionTotals::default();
         for (control, contribution) in &self.contributions {
-            if !control.binding.is_relative() && !contribution.pulse {
+            if !matches!(control,ActionSource::Physical(c) if c.binding.is_relative())
+                && !contribution.pulse
+            {
                 totals.add(contribution.value, contribution.progress);
             }
         }

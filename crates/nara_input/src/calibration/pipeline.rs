@@ -26,6 +26,7 @@ pub struct CalibratedInput {
 type PadAddress = (InputWindowId, InputSeatId, u64);
 
 pub(crate) enum CalibratedEdge {
+    Virtual(usize),
     Control {
         seat: InputSeatId,
         control: Control,
@@ -436,6 +437,15 @@ pub(crate) fn calibrate_input(
 
     for (index, edge) in frame.edges().iter().enumerate() {
         let consumed = frame.is_consumed(index);
+        if frame.virtual_samples.contains_key(&index)
+            && crate::virtual_controls::valid_sequence(
+                &maps,
+                edge.seat,
+                frame.event_id(index).unwrap_or_default(),
+            )
+        {
+            output.edges.push(CalibratedEdge::Virtual(index));
+        }
         if let InputEdgeKind::Gamepad {
             gamepad,
             kind: GamepadInputKind::Axis { axis, value },

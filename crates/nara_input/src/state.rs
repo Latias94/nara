@@ -436,6 +436,15 @@ impl ActionMaps {
         &mut self,
         layer: InputContextLayer,
     ) -> Result<InputContextToken, ActionMapError> {
+        self.push_context_if(layer, || true)
+            .map(|t| t.expect("unconditional context"))
+    }
+    /// Validate first. A declined transaction allocates no token and publishes no barrier.
+    pub fn push_context_if(
+        &mut self,
+        layer: InputContextLayer,
+        commit: impl FnOnce() -> bool,
+    ) -> Result<Option<InputContextToken>, ActionMapError> {
         if layer.context.as_str() != crate::NAVIGATION_CONTEXT
             && !self.maps.iter().any(|(&seat, map)| {
                 layer.seat.is_none_or(|s| s == seat)
@@ -449,12 +458,16 @@ impl ActionMaps {
             self.stack.entries.len() + 1,
             MAX_ACTION_CONTEXTS,
         )?;
-        self.stack.next = self
+        let next = self
             .stack
             .next
             .checked_add(1)
             .ok_or(ActionMapError::CostOverflow)?;
-        let token = InputContextToken(self.stack.next);
+        if !commit() {
+            return Ok(None);
+        }
+        self.stack.next = next;
+        let token = InputContextToken(next);
         let scope = layer.seat;
         self.stack.entries.push(Entry {
             layer,
@@ -462,7 +475,7 @@ impl ActionMaps {
             lifetime: Arc::new(()),
         });
         self.routing_changed(scope);
-        Ok(token)
+        Ok(Some(token))
     }
 
     /// Removes exactly one layer, including when a newer menu is still open.

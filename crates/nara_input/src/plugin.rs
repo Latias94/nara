@@ -26,6 +26,7 @@ pub enum InputSet {
     CaptureInput,
     /// Routes `InputFrame` before gameplay resolution. Exact steps route in `FrameIntent`.
     RouteUi,
+    RouteVirtualControls,
     /// Projects unclaimed pointer edges through the displayed 3D views.
     QueryWorldPointer,
     /// Offers projected pointer edges to depth-sorted world-space UI.
@@ -56,9 +57,22 @@ impl Plugin for InputPlugin {
     fn build(&self, app: &mut App) -> Result<(), PluginError> {
         #[cfg(feature = "replay")]
         app.on_fixed_commit(crate::fixed::commit_buffer_clear);
+        app.init_resource::<crate::HapticsMixer>()?;
+        app.add_systems(
+            FixedPreStep,
+            crate::haptics::fence_tick.before(publish_fixed_actions),
+        )?;
+        app.add_systems(
+            FrameCleanup,
+            (crate::haptics::fence_tick, crate::haptics::finish)
+                .chain()
+                .after(resolve_actions)
+                .before(clear_frame),
+        )?;
         app.init_resource::<ActionMaps>()?;
         app.init_resource::<ActionBuffer>()?;
         app.init_resource::<InputFrame>()?;
+        app.init_resource::<crate::VirtualControls>()?;
         app.init_resource::<crate::InputCausalState>()?;
         app.init_resource::<crate::InputTrace>()?;
         app.init_resource::<crate::trace::InputParents>()?;
@@ -86,14 +100,19 @@ impl Plugin for InputPlugin {
             InputSet::ProjectInput,
             InputSet::CaptureInput,
             InputSet::RouteUi,
+            InputSet::RouteVirtualControls,
             InputSet::QueryWorldPointer,
             InputSet::RouteWorldUi,
             InputSet::PickWorld,
         );
         let ingress = || {
             (
+                crate::haptics::begin
+                    .in_set(InputSet::ProjectInput)
+                    .before(project_input),
                 project_input.in_set(InputSet::ProjectInput),
                 capture_input.in_set(InputSet::CaptureInput),
+                crate::virtual_controls::route.in_set(InputSet::RouteVirtualControls),
             )
         };
         app.configure_sets(CoreStage::First, arbitration.chain().after(FrameIngress))?
@@ -147,6 +166,7 @@ impl Plugin for InputPlugin {
                     resolve_actions.in_set(InputSet::ResolveActions),
                     (crate::trace::summarize, clear_frame)
                         .chain()
+                        .after(crate::haptics::finish)
                         .after(InputSet::ResolveActions),
                 )
                     .in_set(FrameCleanupSet::Prepare),

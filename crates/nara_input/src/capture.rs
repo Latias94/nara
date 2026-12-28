@@ -96,6 +96,7 @@ struct Request {
 pub struct InputCapture {
     request: Option<Request>,
     result: Option<InputCaptureResult>,
+    last_cancel: Option<(Endpoint, u64)>,
     held: BTreeMap<SeatControl, Sample>,
     suppressed: BTreeSet<SeatControl>,
     navigation: crate::navigation::NavigationState,
@@ -137,13 +138,27 @@ impl InputCapture {
     }
     /// Cancels the active operation, keeping any consumed controls suppressed until release.
     pub fn cancel(&mut self) -> bool {
-        if self.request.take().is_none() {
+        let Some(request) = self.request.take() else {
             return false;
-        }
+        };
+        self.last_cancel = Some((request.endpoint, crate::state::next_revision().0));
         self.result = Some(InputCaptureResult::Cancelled);
         true
     }
 
+    pub fn last_cancellation(&self, window: InputWindowId, seat: InputSeatId) -> Option<u64> {
+        self.last_cancel
+            .filter(|(e, _)| *e == (window, seat))
+            .map(|(_, n)| n)
+    }
+    pub fn suppress_held(&mut self, window: InputWindowId, seat: InputSeatId) {
+        self.suppressed.extend(
+            self.held
+                .keys()
+                .copied()
+                .filter(|(s, c)| (*s, c.window) == (seat, window)),
+        );
+    }
     pub fn take_result(&mut self) -> Option<InputCaptureResult> {
         self.result.take()
     }
@@ -383,6 +398,10 @@ pub(crate) fn capture_input(
         .as_ref()
         .and_then(|request| request.pending_result)
     {
+        if result == InputCaptureResult::Cancelled {
+            let endpoint = capture.request.as_ref().unwrap().endpoint;
+            capture.last_cancel = Some((endpoint, crate::state::next_revision().0));
+        }
         capture.request = None;
         capture.result = Some(result);
     }

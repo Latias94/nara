@@ -144,10 +144,6 @@ impl Backend {
         }
     }
 
-    pub(super) fn stop_all_rumble(&mut self) {
-        let _ = self.poll_stop_output();
-    }
-
     pub(super) fn begin_stop_output(&mut self) {
         // Keep even disconnecting devices owned by this close until their haptic stop settles.
         drop(self.disarm.take());

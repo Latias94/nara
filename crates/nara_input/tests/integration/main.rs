@@ -5,6 +5,8 @@ mod direct_input;
 mod fixed_actions;
 #[cfg(feature = "replay")]
 mod fixed_input;
+mod haptic_mixer;
+mod haptic_replay;
 mod rebind_overrides;
 #[cfg(feature = "replay")]
 mod replay_app;
@@ -14,3 +16,4 @@ mod settings;
 #[cfg(feature = "replay")]
 mod tick_gap_review;
 mod unified_input;
+mod virtual_controls;

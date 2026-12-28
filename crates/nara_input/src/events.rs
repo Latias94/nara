@@ -194,9 +194,20 @@ pub struct InputFrame {
     pub(crate) navigation: Vec<Option<(crate::NavigationSample, usize)>>,
     pub(crate) event_ids: Vec<u64>,
     pub(crate) resolved: bool,
+    pub(crate) deferred_touch: bool,
+    pub(crate) touch_owners: std::collections::BTreeMap<usize, crate::TouchOwner>,
+    pub(crate) virtual_samples:
+        std::collections::BTreeMap<usize, crate::virtual_controls::VirtualSample>,
 }
 
 impl InputFrame {
+    /// The UI router will arbitrate the entire batch at the world routing boundary.
+    pub fn defer_touch_routing(&mut self) {
+        self.deferred_touch = true;
+    }
+    pub fn touch_owner(&self, index: usize) -> Option<crate::TouchOwner> {
+        self.touch_owners.get(&index).copied()
+    }
     #[must_use]
     pub fn edges(&self) -> &[InputEdge] {
         &self.edges
@@ -244,6 +255,9 @@ impl InputFrame {
 
     pub(crate) fn clear(&mut self) {
         self.edges.clear();
+        self.virtual_samples.clear();
+        self.touch_owners.clear();
+        self.deferred_touch = false;
         self.consumed.clear();
         self.pointer_deltas.clear();
         self.projected = false;

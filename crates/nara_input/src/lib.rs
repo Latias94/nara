@@ -16,6 +16,8 @@ mod devices;
 mod events;
 mod fixed;
 mod gamepad;
+mod haptics;
+pub use haptics::*;
 mod keys;
 #[cfg(all(
     feature = "gamepad",
@@ -45,7 +47,9 @@ mod settings;
 mod state;
 mod telemetry;
 mod trigger;
+mod virtual_controls;
 pub use telemetry::*;
+pub use virtual_controls::*;
 
 /// Identifier used by both static bindings and dynamic context layers.
 pub use action_types::ActionContext as InputContextId;
@@ -113,9 +117,12 @@ pub use trigger::{ActionTrigger, PausePolicy};
 
 /// Actions, physical controls, and the systems and events used by games.
 pub mod prelude {
+    pub use crate::HapticCapability;
+    pub use crate::haptics::*;
     #[cfg(feature = "replay")]
     pub use crate::replay::{FixedInputReplay, FixedInputReplayPlugin, ReplayError, ReplayLog};
     pub use crate::settings::*;
+    pub use crate::virtual_controls::*;
     pub use crate::{
         ActionBinding, ActionBuffer, ActionContext, ActionContextDefinition, ActionEdge, ActionId,
         ActionIdError, ActionMap, ActionMapBuilder, ActionMapDefinition, ActionMapError,

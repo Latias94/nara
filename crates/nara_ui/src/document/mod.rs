@@ -122,6 +122,9 @@ impl Drop for UiDocumentInner {
 }
 
 impl UiDocument {
+    pub(crate) fn focus_tree(&mut self) -> &mut UiTree {
+        &mut self.inner.tree
+    }
     pub fn root(&self) -> NodeId {
         self.inner.mount().root()
     }

@@ -85,6 +85,9 @@ impl ActionState {
                 continue;
             }
             for (&source, c) in &held.contributions {
+                let ActionSource::Physical(source) = source else {
+                    continue;
+                };
                 let binding = &map.bindings()[c.slot];
                 // The incoming sample decides this binding's claim anew, including
                 // when it crosses back inside a dead zone or releases a chord.
@@ -120,6 +123,9 @@ impl ActionState {
             }
             let count = held.contributions.len();
             held.contributions.retain(|&source, c| {
+                let ActionSource::Physical(source) = source else {
+                    return true;
+                };
                 !claims.suppresses(maps, seat, source, &map.bindings()[c.slot])
             });
             if count != held.contributions.len() {
@@ -163,7 +169,7 @@ impl ActionState {
         });
         let contribution = held
             .contributions
-            .entry(control)
+            .entry(ActionSource::Physical(control))
             .or_insert_with(|| Contribution::new(slot, ActionValue::neutral(value.kind())));
         contribution.set_input(binding.trigger(), Duration::ZERO, frame, value, true);
         held.publish(&mut self.edges, &key, Some(control.binding));
@@ -223,6 +229,9 @@ impl ActionState {
                 return true;
             }
             for (&c, contribution) in &held.contributions {
+                let ActionSource::Physical(c) = c else {
+                    continue;
+                };
                 if !c.binding.is_relative()
                     && (contribution.input.is_active() || contribution.vector != Vec2::ZERO)
                 {
@@ -244,7 +253,9 @@ impl ActionState {
                     .max(maps.barriers.get(&key.seat).map_or(0, |b| b.sequence));
                 *sequence > fence && !maps.blocked(key.seat, &key.context)
             }
-            PendingEvent::Relative { key, .. } => !affected(key.seat, &key.context),
+            PendingEvent::Look { key, .. } | PendingEvent::Relative { key, .. } => {
+                !affected(key.seat, &key.context)
+            }
             PendingEvent::Continuous {
                 key, before, after, ..
             } if affected(key.seat, &key.context) => {
@@ -323,7 +334,10 @@ impl ActionState {
                 }
                 return false;
             };
-            held.contributions.retain(|_, contribution| {
+            held.contributions.retain(|source, contribution| {
+                if matches!(source, ActionSource::Virtual { .. }) {
+                    return true;
+                }
                 if let Some(binding) = map.binding_at(contribution.slot) {
                     contribution.advance(binding.trigger(), times.now(binding.trigger(), policy));
                 }
@@ -355,7 +369,10 @@ impl ActionState {
                 return false;
             }
             let mut sampled = false;
-            held.contributions.retain(|_, contribution| {
+            held.contributions.retain(|source, contribution| {
+                if matches!(source, ActionSource::Virtual { .. }) {
+                    return true;
+                }
                 if let Some(binding) = map.binding_at(contribution.slot)
                     && binding.trigger().clock() == Some(SimClock::Fixed)
                     && !(contribution.pulse && contribution.value.is_active())
@@ -385,9 +402,9 @@ impl ActionState {
             }
             let mut seen = BTreeSet::new();
             pending.events.retain_mut(|event| match event {
-                PendingEvent::Pulse { key, .. } | PendingEvent::Relative { key, .. } => {
-                    !maps.blocked(key.seat, &key.context)
-                }
+                PendingEvent::Pulse { key, .. }
+                | PendingEvent::Look { key, .. }
+                | PendingEvent::Relative { key, .. } => !maps.blocked(key.seat, &key.context),
                 PendingEvent::Continuous {
                     key, before, after, ..
                 } if maps.blocked(key.seat, &key.context) => {
@@ -416,6 +433,9 @@ impl ActionState {
                 .get(key.seat)
                 .filter(|map| held.matches_map(key, map, maps));
             held.contributions.retain(|&control, contribution| {
+                let ActionSource::Physical(control) = control else {
+                    return true;
+                };
                 if matches(key.seat, control) {
                     return false;
                 }
@@ -496,6 +516,9 @@ impl ActionState {
                 {
                     // Modifiers can change after the primary input is held, including across devices.
                     for (&source, contribution) in &mut held.contributions {
+                        let ActionSource::Physical(source) = source else {
+                            continue;
+                        };
                         if contribution.slot == slot
                             && source.window == control.window
                             && !claims.suppresses(maps, seat, source, binding)
@@ -523,7 +546,7 @@ impl ActionState {
             let vector = self
                 .held
                 .get(&key)
-                .and_then(|held| held.contributions.get(&source))
+                .and_then(|held| held.contributions.get(&ActionSource::Physical(source)))
                 .map_or(Vec2::ZERO, |contribution| contribution.vector);
             let Some((value, vector)) = sample.value(control, binding, vector) else {
                 continue;
@@ -555,7 +578,7 @@ impl ActionState {
             };
             let contribution = held
                 .contributions
-                .entry(source)
+                .entry(ActionSource::Physical(source))
                 .or_insert_with(|| Contribution::new(slot, neutral));
             contribution.vector = vector;
             if consumed && !value.is_active() {
@@ -588,7 +611,7 @@ impl ActionState {
                 });
             }
             if !contribution.is_retained() {
-                held.contributions.remove(&source);
+                held.contributions.remove(&ActionSource::Physical(source));
             }
             held.publish(&mut self.edges, &key, Some(control.binding));
             if held.contributions.is_empty() {
@@ -602,7 +625,9 @@ impl ActionState {
         self.held.retain(|key, held| {
             let count = held.contributions.len();
             held.contributions.retain(|control, contribution| {
-                !control.binding.is_relative() || contribution.last_frame == frame
+                !matches!(control,ActionSource::Physical(c) if c.binding.is_relative())
+                    && !matches!(control,ActionSource::Virtual{..} if contribution.pulse)
+                    || contribution.last_frame == frame
             });
             if held.contributions.len() != count {
                 held.publish(&mut self.edges, key, None);
@@ -668,7 +693,11 @@ pub(crate) fn resolve_actions(
                 suppressed = state.suppressed(seat, control);
                 state.apply(&maps, seat, control, sample, consumed, &times, &mut slots);
             }
+            CalibratedEdge::Virtual(index) => {
+                state.apply_virtual(&maps, &frame.virtual_samples[&index], &times)
+            }
             CalibratedEdge::Loss(loss) => {
+                state.cancel_virtual(|key, _| crate::virtual_controls::lost(loss, key));
                 state.release(&maps, |seat, control| loss.affects(seat, control));
                 relative.retain(|&(seat, control, _), _| !loss.affects(seat, control));
                 if let Some(pending) = &mut state.edges.pending {
@@ -775,4 +804,99 @@ pub(crate) fn resolve_actions(
         state.publish_relative(&maps, seat, control, slot, delta, times.frame);
     }
     state.expire_relative(times.frame);
+}
+impl ActionState {
+    pub(crate) fn cancel_virtual(
+        &mut self,
+        matches: impl Fn(crate::TouchKey, crate::VirtualControlId) -> bool,
+    ) {
+        if let Some(pending) = &mut self.edges.pending {
+            pending.events.retain(
+                |e| !matches!(e,PendingEvent::Look{touch,control,..} if matches(*touch,*control)),
+            );
+        }
+        self.held.retain(|key, held| {
+            let count = held.contributions.len();
+            held.contributions.retain(|source, _| match *source {
+                ActionSource::Physical(_) => true,
+                ActionSource::Virtual { control, touch } => !matches(touch, control),
+            });
+            if count == held.contributions.len() {
+                return true;
+            }
+            held.publish(&mut self.edges, key, None);
+            !held.contributions.is_empty()
+        });
+    }
+    fn apply_virtual(
+        &mut self,
+        maps: &ActionMaps,
+        s: &crate::virtual_controls::VirtualSample,
+        times: &TriggerTimes,
+    ) {
+        let seat = s.touch.seat;
+        let Some(map) = maps.get(seat) else { return };
+        let Some(context) = maps.effective_token(seat, &s.context) else {
+            return;
+        };
+        if times.paused && map.pause_policy(&s.context) == Some(PausePolicy::Discard) {
+            return;
+        }
+        if s.cancelled {
+            self.cancel_virtual(|key, id| key == s.touch && id == s.control);
+            return;
+        }
+        let key = ActionKey {
+            seat,
+            context: s.context.clone(),
+            action: s.action.clone(),
+        };
+        let source = ActionSource::Virtual {
+            control: s.control,
+            touch: s.touch,
+        };
+        let neutral = ActionValue::neutral(s.value.kind());
+        let held = self.held.entry(key.clone()).or_insert_with(|| {
+            HeldAction::new(
+                neutral,
+                Arc::downgrade(&map.revision),
+                Arc::downgrade(context),
+            )
+        });
+        if s.relative
+            && let ActionValue::Axis2d(delta) = s.value
+        {
+            if delta != Vec2::ZERO {
+                let c = held
+                    .contributions
+                    .entry(source)
+                    .or_insert_with(|| Contribution::new(0, neutral));
+                if c.last_frame != times.frame {
+                    c.vector = Vec2::ZERO;
+                }
+                c.vector += delta;
+                c.value = ActionValue::Axis2d(c.vector);
+                c.pulse = true;
+                c.last_frame = times.frame;
+                if let Some(pending) = &mut self.edges.pending {
+                    pending.push(PendingEvent::Look {
+                        key: key.clone(),
+                        control: s.control,
+                        touch: s.touch,
+                        delta,
+                    });
+                }
+            }
+        } else if s.value.is_active() {
+            let mut c = Contribution::new(0, neutral);
+            c.value = s.value;
+            held.contributions.insert(source, c);
+        } else {
+            held.contributions.remove(&source);
+        }
+        held.publish(&mut self.edges, &key, None);
+        if held.contributions.is_empty() {
+            self.held.remove(&key);
+        }
+    }
 }

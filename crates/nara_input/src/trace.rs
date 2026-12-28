@@ -444,6 +444,7 @@ impl Diagnostics<'_> {
     }
 }
 pub(crate) fn summarize(
+    mixer: nara_ecs::Res<crate::HapticsMixer>,
     mut diagnostics: Diagnostics,
     maps: nara_ecs::Res<ActionMaps>,
     active: nara_ecs::Res<ActiveInputDevice>,
@@ -467,6 +468,7 @@ pub(crate) fn summarize(
     };
     s.layout = Some(resolver.family(seat));
     s.buffers = buffer.summary();
+    s.haptics = Some(mixer.summary(seat));
     s.capture.remapping = capture.is_active(seat);
     s.contexts.clear();
     if let Some(map) = maps.get(seat) {

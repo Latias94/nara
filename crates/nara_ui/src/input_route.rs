@@ -47,6 +47,9 @@ pub(crate) struct RouteState {
 }
 
 impl RouteState {
+    pub(crate) fn forget_touch(&mut self, id: u64) {
+        self.touches.remove(&id);
+    }
     /// Resets native state on a surface, window, or seat rebind. The caller owns focus delivery
     /// to the affected trees and clears the previous window's cursor hint.
     pub(crate) fn reset(&mut self, seat: InputSeatId, focused: bool) {

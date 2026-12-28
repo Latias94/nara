@@ -158,10 +158,6 @@ impl Backend {
         self.rumble.stop(device.id());
     }
 
-    pub(super) fn stop_all_rumble(&mut self) {
-        self.rumble.stop_all();
-    }
-
     pub(super) fn begin_stop_output(&mut self) {
         self.close_after = self.rumble.close().then(|| Instant::now() + FF_CLOSE_GRACE);
     }

@@ -40,6 +40,10 @@ mod mount;
 mod mounted_asset;
 #[cfg(feature = "wgpu")]
 mod native_ui;
+#[cfg(feature = "runtime")]
+pub mod navigation;
+#[cfg(feature = "runtime")]
+pub use navigation::*;
 #[cfg(feature = "wgpu")]
 mod overlay;
 #[cfg(feature = "runtime")]
