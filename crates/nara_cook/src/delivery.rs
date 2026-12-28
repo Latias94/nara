@@ -186,8 +186,20 @@ fn open_receipted_archive(
         freshness::verify(project, asset_root, receipt, archive)
             .map_err(DeliveryError::RecookRequired)?;
     check_stop(stop)?;
+    let archive = NpakArchive::from_file(file)?;
+    #[cfg(not(feature = "gameplay"))]
+    if archive
+        .entries()
+        .iter()
+        .any(|entry| entry.kind == nara_asset::NpakEntryKind::Gameplay)
+    {
+        return Err(DeliveryError::RecookRequired(io::Error::new(
+            io::ErrorKind::InvalidData,
+            "Gameplay catalogs require the gameplay Cook feature",
+        )));
+    }
     Ok(Some(BakeArchive {
-        archive: NpakArchive::from_file(file)?,
+        archive,
         receipt,
         size_bytes,
         blake3,

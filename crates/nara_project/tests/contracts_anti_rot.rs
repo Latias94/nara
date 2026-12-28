@@ -271,6 +271,12 @@ fn capabilities_matrix_matches_classification_ssot() {
         .map(|s| format!(".{s}"))
         .collect::<BTreeSet<_>>();
     assert_eq!(seen, expected);
+    let gameplay = one(FindTopic::Capabilities, ".gameplay.ron");
+    assert_eq!(
+        gameplay["requires_feature"].as_str(),
+        Some("nara_cook/gameplay")
+    );
+    assert_eq!(gameplay["delivery"], "import-only");
     assert_eq!(
         one(FindTopic::Capabilities, ".ktx2")["builtin_decoder"],
         false

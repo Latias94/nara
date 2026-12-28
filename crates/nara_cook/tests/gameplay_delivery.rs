@@ -1,0 +1,337 @@
+#![cfg(all(
+    feature = "delivery",
+    any(target_os = "linux", target_os = "macos", windows)
+))]
+
+use nara_asset::{
+    AssetMeta, AssetProductRef, GAMEPLAY_IMPORTER, NpakEntryKind, RAW_IMPORTER, cook::hash,
+};
+use nara_cook::{delivery::*, process::ProjectTrust};
+use std::{fs, path::Path};
+
+const ID: &str = "0193a100-1111-7000-8000-000000000001";
+const SOURCE: &str = r#"(catalog_id:"relay",rules_version:1,tags:[],attributes:[],effects:[],abilities:[],interactables:[])"#;
+const NAME: &str = "relay.gameplay.ron";
+
+fn meta(importer: &str) -> AssetMeta {
+    AssetMeta::from_ron(format!(
+        r#"AssetMeta(id:"{ID}",importer:"{importer}",settings:())"#
+    ))
+    .unwrap()
+}
+fn project(name: &str, importer: &str) -> tempfile::TempDir {
+    let dir = tempfile::tempdir().unwrap();
+    let root = dir.path();
+    let assets = root.join("assets");
+    fs::create_dir(&assets).unwrap();
+    fs::write(
+        root.join("nara.toml"),
+        format!("[project]\nname='Game'\nversion='1.0.0'\n[delivery]\nassets=['{ID}']\n"),
+    )
+    .unwrap();
+    fs::write(assets.join(name), SOURCE).unwrap();
+    fs::write(assets.join(format!("{name}.meta")), meta(importer).as_ron()).unwrap();
+    dir
+}
+fn cook(root: &Path) -> Result<DeliveryReport, DeliveryError> {
+    cook_project(root, ProjectTrust::Untrusted, || false, |_| {})
+}
+fn recook_reason(root: &Path) -> String {
+    match verify_bake_archive(root, &root.join("assets")) {
+        Err(DeliveryError::RecookRequired(err)) => err.to_string(),
+        _ => panic!("expected RecookRequired"),
+    }
+}
+
+#[test]
+fn raw_override_and_pre_upgrade_raw_receipts_are_rejected() {
+    let dir = project("relay.bin", RAW_IMPORTER);
+    let root = dir.path();
+    let report = cook(root).unwrap();
+    verify_bake_archive(root, &root.join("assets")).unwrap();
+    for suffix in ["", ".meta"] {
+        fs::rename(
+            root.join(format!("assets/relay.bin{suffix}")),
+            root.join(format!("assets/{NAME}{suffix}")),
+        )
+        .unwrap();
+    }
+    let receipt = report.archive.with_file_name("game.npak.receipt.json");
+    let old = fs::read_to_string(&receipt).unwrap();
+    fs::write(receipt, old.replace("relay.bin", NAME)).unwrap();
+    let reason = recook_reason(root);
+    assert!(reason.contains("requires a cooked importer"), "{reason}");
+    let error = cook(root).unwrap_err();
+    assert!(
+        error.to_string().contains("require a cooked importer"),
+        "{error}"
+    );
+}
+
+#[cfg(not(feature = "gameplay"))]
+mod disabled {
+    use super::*;
+    use nara_asset::{
+        ImportError,
+        cooked::{NpakCompression, NpakInput, encode_npak},
+    };
+
+    #[test]
+    fn gameplay_importer_is_unavailable_even_for_old_evidence() {
+        assert!(
+            default_importers()
+                .unwrap()
+                .get(GAMEPLAY_IMPORTER)
+                .is_none()
+        );
+        let dir = project(NAME, GAMEPLAY_IMPORTER);
+        let error = cook(dir.path()).unwrap_err();
+        let cause = match &error {
+            DeliveryError::Dependency { source, .. } => source.as_ref(),
+            _ => &error,
+        };
+        assert!(
+            matches!(cause, DeliveryError::AssetImport { source, .. } if matches!(source.as_ref(), ImportError::UnknownImporter(_))),
+            "{error}"
+        );
+
+        let old = project("relay.bin", RAW_IMPORTER);
+        let root = old.path();
+        let report = cook(root).unwrap();
+        let sidecar = meta(GAMEPLAY_IMPORTER);
+        fs::write(root.join("assets/relay.bin.meta"), sidecar.as_ron()).unwrap();
+        let receipt = report.archive.with_file_name("game.npak.receipt.json");
+        let mut data: serde_json::Value =
+            serde_json::from_slice(&fs::read(&receipt).unwrap()).unwrap();
+        data["cook"]["inputs"]["files"]["assets/relay.bin"]["sidecar_hash"] =
+            hash::hash_bytes(sidecar.as_ron().as_bytes())
+                .to_hex()
+                .to_string()
+                .into();
+        fs::write(receipt, serde_json::to_vec(&data).unwrap()).unwrap();
+        let reason = recook_reason(root);
+        assert!(
+            reason.contains("'nara.gameplay' is unavailable"),
+            "{reason}"
+        );
+    }
+
+    #[test]
+    fn archive_gate_checks_named_products_even_with_a_valid_raw_receipt() {
+        let dir = project("relay.bin", RAW_IMPORTER);
+        let root = dir.path();
+        let report = cook(root).unwrap();
+        let id = ID.parse().unwrap();
+        let archive = encode_npak(&[
+            NpakInput::new(
+                id,
+                NpakEntryKind::Raw,
+                SOURCE.as_bytes(),
+                NpakCompression::None,
+            ),
+            NpakInput::for_product(
+                AssetProductRef::named(id, "catalog").unwrap(),
+                NpakEntryKind::Gameplay,
+                b"NGLY",
+                NpakCompression::None,
+            ),
+        ])
+        .unwrap();
+        fs::write(&report.archive, &archive).unwrap();
+        let receipt = report.archive.with_file_name("game.npak.receipt.json");
+        let mut data: serde_json::Value =
+            serde_json::from_slice(&fs::read(&receipt).unwrap()).unwrap();
+        data["archive"]["len"] = archive.len().into();
+        data["archive"]["hash"] = hash::hash_bytes(&archive).to_hex().to_string().into();
+        fs::write(receipt, serde_json::to_vec(&data).unwrap()).unwrap();
+        let reason = recook_reason(root);
+        assert!(reason.contains("gameplay Cook feature"), "{reason}");
+    }
+}
+
+#[cfg(feature = "gameplay")]
+mod enabled {
+    use super::*;
+    use nara_asset::{ImportContext, ImportedBundle, ImporterRegistry};
+    use nara_cook::external_importer::{ExternalImporterBridge, ExternalToolError};
+    use nara_dev_protocol::external_tool::*;
+    use nara_gameplay::{compile_ron, decode_cooked};
+
+    #[test]
+    fn cold_and_warm_nic1_publish_identical_receipted_archives() {
+        let dir = project(NAME, GAMEPLAY_IMPORTER);
+        let root = dir.path();
+        let cold = cook(root).unwrap();
+        assert_eq!((cold.cache_hits, cold.cache_misses), (0, 1));
+        let first = fs::read(&cold.archive).unwrap();
+        let warm = cook(root).unwrap();
+        assert_eq!((warm.cache_hits, warm.cache_misses), (1, 0));
+        assert_eq!(first, fs::read(&warm.archive).unwrap());
+        let npak = verify_bake_archive(root, &root.join("assets")).unwrap();
+        let bytes = npak
+            .read_kind(ID.parse().unwrap(), NpakEntryKind::Gameplay)
+            .unwrap();
+        assert_eq!(bytes, compile_ron(SOURCE).unwrap());
+        assert_eq!(
+            decode_cooked(&bytes).unwrap().digest().0,
+            *hash::hash_bytes(&bytes).as_bytes()
+        );
+    }
+
+    #[test]
+    fn corrupt_products_with_valid_nic1_envelopes_fail_on_warm_hits() {
+        let other =
+            AssetProductRef::primary("0193a100-1111-7000-8000-000000000002".parse().unwrap());
+        for (kind, bytes, deps, reason) in [
+            (NpakEntryKind::Gameplay, b"bad!".to_vec(), vec![], "magic"),
+            (
+                NpakEntryKind::Gameplay,
+                compile_ron(SOURCE).unwrap(),
+                vec![other],
+                "forbids product dependencies",
+            ),
+            (
+                NpakEntryKind::Raw,
+                b"raw".to_vec(),
+                vec![],
+                "must emit Gameplay",
+            ),
+        ] {
+            // A faulty adapter with the stock version writes a checksummed NIC1 entry.
+            // The second Cook uses only stock importers, which would succeed on a miss.
+            let dir = project(NAME, GAMEPLAY_IMPORTER);
+            let mut registry = ImporterRegistry::new();
+            registry
+                .register_path_independent_adapter(
+                    GAMEPLAY_IMPORTER,
+                    "nara.gameplay.ngly.v1",
+                    move |_, ctx| {
+                        Ok(ImportedBundle::primary_only(
+                            ctx.source_id(),
+                            kind,
+                            bytes.clone(),
+                            deps.clone(),
+                        ))
+                    },
+                )
+                .unwrap();
+            let cold = cook_project_with_importers(
+                dir.path(),
+                ProjectTrust::Untrusted,
+                registry,
+                || false,
+                |_| {},
+            )
+            .unwrap_err();
+            assert!(cold.to_string().contains(reason), "{cold}");
+            let warm = cook(dir.path()).unwrap_err();
+            assert!(warm.to_string().contains(reason), "{warm}");
+        }
+    }
+
+    #[test]
+    fn external_bridge_validates_primary_and_named_products_before_caching() {
+        use std::{
+            io::Write,
+            process::{Command, Stdio},
+        };
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path();
+        let spec = ExternalToolSpec {
+            tool_id: "studio.rules".into(),
+            executable: format!("helper{}", std::env::consts::EXE_SUFFIX).into(),
+            args: vec![root.display().to_string()],
+            extensions: vec!["rules".into()],
+            version: "v1".into(),
+            content_digest: None,
+            timeout_ms: 10000,
+            max_stdout_bytes: 8192,
+            max_stderr_bytes: 8192,
+        };
+        let mut rustc = Command::new("rustc")
+            .current_dir(root)
+            .args(["--edition=2024", "--crate-name=helper", "-", "-o"])
+            .arg(&spec.executable)
+            .stdin(Stdio::piped())
+            .spawn()
+            .unwrap();
+        rustc
+            .stdin
+            .take()
+            .unwrap()
+            .write_all(
+                br#"
+            use std::{fs, io::Write, path::PathBuf};
+            fn main() {
+                let root = PathBuf::from(std::env::args_os().nth(1).unwrap());
+                std::io::stdin().read_line(&mut String::new()).unwrap();
+                fs::copy(root.join("catalog"), "out/catalog").unwrap();
+                fs::write("out/raw", b"raw").unwrap();
+                std::io::stdout().write_all(&fs::read(root.join("response")).unwrap()).unwrap();
+            }
+        "#,
+            )
+            .unwrap();
+        assert!(rustc.wait().unwrap().success());
+        let bridge = ExternalImporterBridge::new_with_scratch_dir(
+            root,
+            &spec,
+            ProjectTrust::Trusted,
+            Some(root),
+        )
+        .unwrap();
+        let meta = meta(&spec.tool_id);
+        let ctx = ImportContext::new(&meta, "desktop");
+        let valid = compile_ron(SOURCE).unwrap();
+        let other =
+            AssetProductRef::primary("0193a100-1111-7000-8000-000000000002".parse().unwrap());
+        for named in [false, true] {
+            for (payload, deps, expected) in [
+                (valid.as_slice(), vec![], None),
+                (b"bad!", vec![], Some("magic")),
+                (&valid, vec![other], Some("forbids product dependencies")),
+            ] {
+                fs::write(root.join("catalog"), payload).unwrap();
+                let mut products = vec![ExternalProducedProduct {
+                    name: named.then(|| "sub".into()),
+                    kind: "gameplay".into(),
+                    path: "catalog".into(),
+                    product_dependencies: deps,
+                    compression: Default::default(),
+                }];
+                if named {
+                    products.push(ExternalProducedProduct {
+                        name: None,
+                        kind: "raw".into(),
+                        path: "raw".into(),
+                        product_dependencies: vec![],
+                        compression: Default::default(),
+                    });
+                }
+                let response = ExternalImporterResponse {
+                    protocol_version: EXTERNAL_IMPORTER_PROTOCOL_VERSION,
+                    status: ExternalToolStatus::Ok,
+                    products,
+                    dependencies: vec![],
+                    diagnostics: vec![],
+                    tool_fingerprint: spec.version.clone(),
+                };
+                fs::write(
+                    root.join("response"),
+                    serde_json::to_vec(&response).unwrap(),
+                )
+                .unwrap();
+                let result = bridge.import_checked(b"input", &ctx);
+                if let Some(message) = expected {
+                    let error = result.unwrap_err();
+                    assert!(
+                        matches!(&error,ExternalToolError::InvalidProductPayload { product, reason, .. } if product.is_primary() != named && reason.contains(message)),
+                        "{error}"
+                    );
+                } else {
+                    result.unwrap();
+                }
+            }
+        }
+    }
+}

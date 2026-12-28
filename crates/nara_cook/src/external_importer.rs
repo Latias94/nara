@@ -1101,10 +1101,13 @@ fn read_product_file(
     kind: NpakEntryKind,
     remaining: usize,
 ) -> io::Result<Vec<u8>> {
-    let limit = if kind == NpakEntryKind::AiBundle {
-        remaining.min(crate::AI_BUNDLE_MAX_BYTES)
-    } else {
-        remaining
+    let limit = match kind {
+        NpakEntryKind::AiBundle => remaining.min(crate::AI_BUNDLE_MAX_BYTES),
+        #[cfg(feature = "gameplay")]
+        NpakEntryKind::Gameplay => {
+            remaining.min(nara_gameplay::GameplayLimits::MAX.max_cooked_bytes)
+        }
+        _ => remaining,
     };
     read_bounded(file, limit)
 }
@@ -1965,6 +1968,28 @@ mod tests {
         assert!(
             matches!(validate(AiCookMode::DevelopmentWithSymbols),Err(ExternalToolError::InvalidProductPayload{reason,..}) if reason.contains("DEBUG_SYMBOLS"))
         );
+    }
+
+    #[test]
+    fn external_gameplay_requires_feature_and_bounded_product_files() {
+        #[cfg(not(feature = "gameplay"))]
+        assert!(matches!(
+            resolve_product_kind("gameplay"),
+            Err(ExternalToolError::InvalidProductKind { .. })
+        ));
+        #[cfg(feature = "gameplay")]
+        {
+            use std::io::Seek;
+            let kind = resolve_product_kind("gameplay").unwrap();
+            let limit = nara_gameplay::GameplayLimits::MAX.max_cooked_bytes;
+            for (len, remaining) in [(limit + 1, MAX_BUNDLE), (513, 512)] {
+                let mut file = tempfile::tempfile().unwrap();
+                file.set_len(len as u64).unwrap();
+                let error = read_product_file(&mut file, kind, remaining).unwrap_err();
+                assert_eq!(error.kind(), io::ErrorKind::FileTooLarge);
+                assert_eq!(file.stream_position().unwrap(), 0);
+            }
+        }
     }
 
     #[cfg(feature = "ai")]

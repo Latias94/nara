@@ -32,6 +32,20 @@ pub(in crate::delivery) fn registry() -> Result<ImporterRegistry, ImportError> {
     let mut importers = ImporterRegistry::new();
     #[cfg(all(not(target_family = "wasm"), feature = "ai"))]
     crate::ai::register(&mut importers, crate::ai::AiCookMode::Shipping)?;
+    #[cfg(feature = "gameplay")]
+    register(
+        &mut importers,
+        nara_asset::GAMEPLAY_IMPORTER,
+        nara_asset::GAMEPLAY_EXTENSIONS,
+        "nara.gameplay.ngly.v1",
+        nara_gameplay::MAX_GAMEPLAY_SOURCE_BYTES,
+        NpakEntryKind::Gameplay,
+        |bytes, _| {
+            let cooked =
+                nara_gameplay::cook::compile_ron(utf8(bytes)?).map_err(ImportError::adapter)?;
+            Ok((cooked, Vec::new()))
+        },
+    )?;
     register_image_importer(&mut importers)?;
     register_hdr_image_importer(&mut importers)?;
     crate::import_2d::cook::register(&mut importers)?;
