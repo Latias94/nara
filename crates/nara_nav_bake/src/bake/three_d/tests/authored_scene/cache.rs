@@ -91,10 +91,10 @@ fn legacy_cache_cannot_bypass_scene_or_prefab_migration() {
     };
     let cache = ImportCache::new(&fixture.0).unwrap();
 
-    // Seed a real v0 cache hit using the geometry that legacy transforms left at identity.
+    // Seed a real pre-HODXBN cache hit using the geometry that legacy transforms left at identity.
     let mut legacy = ImporterRegistry::default();
     legacy
-        .register_adapter(NAV_MESH_3D_IMPORTER, "nara.nav-mesh-3d.nnav.v0", move |_, ctx| {
+        .register_adapter(NAV_MESH_3D_IMPORTER, "nara.nav-mesh-3d.nnav.v1", move |_, ctx| {
             ctx.dependency_io()
                 .unwrap()
                 .read_path("room.scene.ron", 4096)
@@ -123,6 +123,10 @@ fn legacy_cache_cannot_bypass_scene_or_prefab_migration() {
 
     let mut current = ImporterRegistry::default();
     register_nav_3d_importer(&mut current).unwrap();
+    assert_eq!(
+        current.get(NAV_MESH_3D_IMPORTER).unwrap().version(),
+        "nara.nav-mesh-3d.hodxbn.v1"
+    );
     let bake = || cache.get_or_import_bundle(&current, recipe, &context());
     let assert_rejected = |document: &str, retired: &str| {
         let error = bake().unwrap_err();

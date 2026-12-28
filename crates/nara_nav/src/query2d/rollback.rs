@@ -50,12 +50,7 @@ impl NavMesh2dQuery {
         }
         digest.push_bool(self.base.is_some());
         if let Some(mesh) = &self.base {
-            let hash = self.rollback_digest.get_or_init(|| {
-                let mut digest = CanonicalDigest::new("nara.nav.mesh2d.v1");
-                digest.push_bytes(&mesh.encode_cooked());
-                digest.finish()
-            });
-            digest.push_bytes(hash);
+            digest.push_bytes(&mesh.digest());
             digest.push_u64(self.declarations.len() as u64);
             for (&id, declaration) in &self.declarations {
                 let spec = declaration.spec;

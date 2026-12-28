@@ -1,5 +1,5 @@
 use std::sync::Arc;
-use std::{mem::size_of, time::Duration};
+use std::time::Duration;
 
 use nara_app::App;
 use nara_asset::{
@@ -110,10 +110,11 @@ fn runtime_reload_preserves_last_good_link_and_invalidates_handles_on_commit() {
         old_link.id
     );
 
-    let replacement = islands(20).encode_cooked();
-    let mut bad_link = replacement.clone();
-    let start_x = bad_link.len() - 11 * size_of::<u32>();
-    bad_link[start_x..start_x + 4].copy_from_slice(&100.0_f32.to_le_bytes());
+    let replacement = islands(20);
+    let mut bad_link = replacement.bundle().clone();
+    bad_link.links.values_mut().next().unwrap().start[0] = 100.;
+    let bad_link = bad_link.encode().unwrap();
+    let replacement = replacement.encode_cooked();
     app.set_asset_source(source(product, &bad_link)).unwrap();
     let error =
         reload_asset_product_sync::<NavMesh3dAsset>(app.world_mut().unwrap(), product).unwrap_err();

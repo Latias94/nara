@@ -27,7 +27,7 @@ impl AssetImporter for NavImporter2d {
     }
 
     fn version(&self) -> &str {
-        "nara.nav-mesh-2d.nnav.v1"
+        "nara.nav-mesh-2d.hodxbn.v1"
     }
 
     fn extensions(&self) -> &[&str] {
@@ -76,6 +76,7 @@ impl Recipe2d {
     fn bake(self) -> Result<Vec<u8>, ImportError> {
         let polygon = |points: Vec<[f32; 2]>| points.into_iter().map(Vec2::from_array).collect();
         let input = NavBake2dInput {
+            grid: None,
             walkable: self.walkable.into_iter().map(polygon).collect(),
             holes: self.holes.into_iter().map(polygon).collect(),
             regions: self
@@ -132,6 +133,10 @@ mod tests {
         let context = ImportContext::new(&meta, "test");
         let mut registry = ImporterRegistry::default();
         register_nav_2d_importer(&mut registry).unwrap();
+        assert_eq!(
+            registry.get(NAV_MESH_2D_IMPORTER).unwrap().version(),
+            "nara.nav-mesh-2d.hodxbn.v1"
+        );
         let recipe = br#"(
             version: 1,
             area_costs: {3: 2.0},

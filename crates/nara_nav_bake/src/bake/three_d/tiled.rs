@@ -4,12 +4,12 @@ use std::{
 };
 
 use glam::{DVec3, Vec3Swizzles};
+use hodox_bake::rerecast::{Aabb3d, AreaType, CompactHeightfield, ConfigBuilder, TriMesh};
 use nara_core::Vec3;
 use nara_nav::{
     MAX_NAV_MESH_ROWS as MAX_ROWS, NavMeshTile3d, NavTileBakeError, NavTileBakeRequest,
     NavTileBaker, NavTileConfig, NavTileCoord, NavTileError, NavTileObstacle, TiledNavMesh3d,
 };
-use rerecast::{Aabb3d, AreaType, CompactHeightfield, ConfigBuilder, TriMesh};
 use rstar::{AABB, RTree, RTreeObject};
 
 use super::{NavBake3dGeometry, NavBake3dSettings, NavBakeError, build_polygons, polygon_asset};
@@ -47,7 +47,7 @@ impl RerecastTileBaker {
         settings: NavBake3dSettings,
     ) -> Result<Self, NavBakeError> {
         let default_fraction = ConfigBuilder::default().cell_size_fraction;
-        let cell_size = settings.agent_radius / default_fraction;
+        let cell_size = settings.sampling_radius() / default_fraction;
         let triangles = RTree::bulk_load(
             geometry
                 .indices
@@ -207,7 +207,7 @@ impl RerecastTileBaker {
         let polygons = build_polygons(mesh, config, &regions, |field| {
             carve_spans(field, &request.obstacles)
         })?;
-        match polygon_asset(polygons, self.geometry.areas.costs, Vec::new()) {
+        match polygon_asset(polygons, self.geometry.areas.costs, self.settings) {
             Ok(mesh) => Ok(NavMeshTile3d::from_clipped_mesh(&mesh, request.bounds)?),
             Err(NavBakeError::Empty) => Ok(None),
             Err(error) => Err(error.into()),

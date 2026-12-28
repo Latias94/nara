@@ -1892,6 +1892,28 @@ mod tests {
         ));
     }
 
+    #[cfg(all(feature = "2d", feature = "3d"))]
+    #[test]
+    fn external_navigation_requires_a_complete_hodxbn_frame_of_the_declared_dimension() {
+        use nara_core::Vec2;
+        let product =
+            AssetProductRef::primary("0193a100-1111-7000-8000-000000000001".parse().unwrap());
+        let mesh =
+            nara_nav::NavMesh2dAsset::new(vec![Vec2::ZERO, Vec2::X, Vec2::Y], vec![[0, 1, 2]])
+                .unwrap();
+        let mut bytes = mesh.to_cooked();
+        let validate = |kind, data: &[u8]| validate_product_payload(product, kind, data, &[]);
+        assert!(
+            validate(NpakEntryKind::NavMesh2d, &bytes)
+                .unwrap()
+                .is_empty()
+        );
+        assert!(validate(NpakEntryKind::NavMesh3d, &bytes).is_err());
+        assert!(validate(NpakEntryKind::NavMesh2d, &bytes[..bytes.len() - 1]).is_err());
+        bytes.push(0);
+        assert!(validate(NpakEntryKind::NavMesh2d, &bytes).is_err());
+    }
+
     #[cfg(feature = "ai")]
     #[test]
     fn external_ai_products_never_admit_dev_symbols() {

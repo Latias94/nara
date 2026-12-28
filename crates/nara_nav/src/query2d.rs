@@ -131,8 +131,6 @@ pub struct NavMesh2dQuery {
     filter: NavQueryFilter,
     filter_revision: Arc<()>,
     binding: Option<NavBinding<NavMesh2dAsset>>,
-    #[cfg(feature = "rollback")]
-    rollback_digest: std::sync::OnceLock<[u8; 32]>,
 }
 
 impl NavMesh2dQuery {
@@ -145,10 +143,6 @@ impl NavMesh2dQuery {
             return;
         }
         self.origin_translation = translation;
-        #[cfg(feature = "rollback")]
-        {
-            self.rollback_digest = Default::default();
-        }
         if let Some(base) = &mut self.base {
             Arc::make_mut(base).translate_origin(delta);
         }
@@ -273,11 +267,19 @@ impl NavMesh2dQuery {
             link_bound: 1.0,
             ..Self::default()
         };
-        for link in mesh.resolved_links() {
-            nav.declarations.insert(
-                OffMeshLinkId::allocate()?,
-                LinkDeclaration::new(link.declaration, link.endpoints),
-            );
+        for (link, kind) in mesh.resolved_links().iter().zip(mesh.traversal_kinds()) {
+            let id = OffMeshLinkId::allocate()?;
+            if kind != crate::NavTraversalKind::Linear {
+                nav.motions.insert(
+                    id,
+                    crate::traversal::LinkMotion {
+                        kind,
+                        ..Default::default()
+                    },
+                );
+            }
+            nav.declarations
+                .insert(id, LinkDeclaration::new(link.declaration, link.endpoints));
         }
         nav.base = Some(mesh.clone());
         nav.mesh = Some(mesh);

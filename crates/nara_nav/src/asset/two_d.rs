@@ -4,7 +4,7 @@ use glam::DVec2;
 use nara_core::Vec2;
 
 use super::{
-    LinkBudget, LinkKey, MAX_COORDINATE, NavMeshError, Topology, directed_edge, link_error,
+    LinkBudget, LinkKey, MAX_COORDINATE, NavMeshError, Topology, cooked, directed_edge, link_error,
     validate_counts, validate_navigation,
 };
 use crate::{
@@ -64,6 +64,7 @@ impl ResolvedLink2d {
 /// A walkable triangle surface in XY. Shared indexed edges act as portals.
 #[derive(Clone, Debug)]
 pub struct NavMesh2dAsset {
+    pub(super) product: cooked::Product<2>,
     pub(super) vertices: Arc<[Vec2]>,
     // Runtime cuts may share a rounded Vec2 while defining distinct portals.
     precise: Option<Arc<[DVec2]>>,
@@ -78,7 +79,8 @@ pub struct NavMesh2dAsset {
 
 impl PartialEq for NavMesh2dAsset {
     fn eq(&self, other: &Self) -> bool {
-        self.vertices == other.vertices
+        self.digest() == other.digest()
+            && self.vertices == other.vertices
             && self.precise == other.precise
             && self.triangles == other.triangles
             && self.triangle_areas == other.triangle_areas
@@ -111,13 +113,31 @@ impl NavMesh2dAsset {
     }
 
     /// Validates a planar mesh and normalizes triangle winding to counterclockwise.
-    pub fn new(
-        mut vertices: Vec<Vec2>,
+    pub fn new(vertices: Vec<Vec2>, triangles: Vec<[u32; 3]>) -> Result<Self, NavMeshError> {
+        Self::from_points(
+            vertices.into_iter().map(Vec2::as_dvec2).collect(),
+            triangles,
+            |vertices, triangles| {
+                cooked::Product::compile(
+                    vertices.iter().map(|v| v.to_array()).collect(),
+                    triangles,
+                    hodox_cook::ProfileProduct {
+                        profile: hodox::identity::AgentProfile::humanoid_default(),
+                        wall_clearance: hodox::identity::WallClearanceConvention::SolidBoundary,
+                    },
+                )
+            },
+        )
+    }
+
+    pub(super) fn from_points(
+        mut vertices: Vec<DVec2>,
         mut triangles: Vec<[u32; 3]>,
+        product: impl FnOnce(&[DVec2], &[[u32; 3]]) -> Result<cooked::Product<2>, NavMeshError>,
     ) -> Result<Self, NavMeshError> {
         validate_counts(vertices.len(), triangles.len())?;
         for (index, vertex) in vertices.iter_mut().enumerate() {
-            if !vertex.is_finite() || vertex.abs().max_element() > MAX_COORDINATE {
+            if !vertex.is_finite() || vertex.abs().max_element() > f64::from(MAX_COORDINATE) {
                 return Err(NavMeshError::InvalidVertex(index));
             }
             *vertex = vertex.map(|coordinate| if coordinate == 0.0 { 0.0 } else { coordinate });
@@ -126,7 +146,7 @@ impl NavMesh2dAsset {
             let [Some(&a), Some(&b), Some(&c)] = triangle.map(|i| vertices.get(i as usize)) else {
                 return Err(NavMeshError::InvalidTriangle(index));
             };
-            let area = orient(a.as_dvec2(), b.as_dvec2(), c.as_dvec2());
+            let area = orient(a, b, c);
             if area == 0.0 {
                 return Err(NavMeshError::InvalidTriangle(index));
             }
@@ -135,9 +155,14 @@ impl NavMesh2dAsset {
             }
         }
         let topology = Arc::new(Topology::new(&triangles)?);
+        let product = product(&vertices, &triangles)?;
         Ok(Self {
-            vertices: vertices.into(),
-            precise: None,
+            product,
+            vertices: vertices.iter().map(|p| p.as_vec2()).collect(),
+            precise: vertices
+                .iter()
+                .any(|p| p.as_vec2().as_dvec2() != *p)
+                .then(|| vertices.into()),
             triangle_areas: vec![NavAreaId::default(); triangles.len()].into(),
             triangles: triangles.into(),
             area_costs: DEFAULT_AREA_COSTS,
@@ -164,7 +189,17 @@ impl NavMesh2dAsset {
         }
         // Topology checks directed edge incidence and pairs opposite half-edges.
         let topology = Arc::new(Topology::new(&triangles).ok()?);
+        let mut product = cooked::Product::compile(
+            points.iter().map(|p| p.to_array()).collect(),
+            &triangles,
+            self.product.profile,
+        )
+        .ok()?;
+        product
+            .annotate(&areas, self.area_costs, std::iter::empty())
+            .ok()?;
         Some(Self {
+            product,
             vertices: points.iter().map(|p| p.as_vec2()).collect(),
             precise: Some(points.into()),
             triangles: triangles.into(),
@@ -186,6 +221,21 @@ impl NavMesh2dAsset {
 
     /// Validates area labels, traversal costs, and off-mesh anchors against the surface.
     pub fn with_navigation(
+        self,
+        triangle_areas: Vec<NavAreaId>,
+        area_costs: [f32; AREA_COUNT],
+        links: Vec<OffMeshLink2d>,
+    ) -> Result<Self, NavMeshError> {
+        let mut mesh = self.resolve_navigation(triangle_areas, area_costs, links)?;
+        mesh.product.annotate(
+            &mesh.triangle_areas,
+            area_costs,
+            mesh.links.iter().map(|l| cooked::link2d(l.declaration)),
+        )?;
+        Ok(mesh)
+    }
+
+    pub(super) fn resolve_navigation(
         mut self,
         triangle_areas: Vec<NavAreaId>,
         area_costs: [f32; AREA_COUNT],

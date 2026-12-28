@@ -1619,6 +1619,38 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "e17592d60ebacc7d5e169f4663c5f84f9161cc90328abcfe8456f41e4dfcb284"
 
 [[package]]
+name = "hodox"
+version = "0.1.0"
+dependencies = [
+ "blake3",
+ "verim",
+]
+
+[[package]]
+name = "hodox-avoid"
+version = "0.1.0"
+dependencies = [
+ "verim",
+]
+
+[[package]]
+name = "hodox-bake"
+version = "0.1.0"
+dependencies = [
+ "hodox-cook",
+ "spade",
+]
+
+[[package]]
+name = "hodox-cook"
+version = "0.1.0"
+dependencies = [
+ "blake3",
+ "hodox",
+ "verim",
+]
+
+[[package]]
 name = "icu_collections"
 version = "2.4.0"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -2756,6 +2788,9 @@ name = "nara_nav"
 version = "0.1.0"
 dependencies = [
  "glam 0.34.3",
+ "hodox",
+ "hodox-avoid",
+ "hodox-cook",
  "nara_app",
  "nara_asset",
  "nara_core",
@@ -2770,6 +2805,8 @@ name = "nara_nav_bake"
 version = "0.1.0"
 dependencies = [
  "glam 0.34.3",
+ "hodox-bake",
+ "hodox-cook",
  "nara_asset",
  "nara_core",
  "nara_nav",
@@ -3939,7 +3976,6 @@ dependencies = [
  "bitflags 2.13.2",
  "downcast-rs 2.0.2",
  "either",
- "ena",
  "foldhash",
  "glamx",
  "hashbrown 0.17.2",
@@ -3949,9 +3985,7 @@ dependencies = [
  "num-traits",
  "ordered-float",
  "simba",
- "slab",
  "smallvec",
- "spade",
  "thiserror 2.0.21",
 ]
 

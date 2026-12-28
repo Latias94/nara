@@ -1,3 +1,5 @@
+#![forbid(unsafe_code)]
+
 //! Cooked walkable surfaces, any-angle paths, and fixed-step crowd steering.
 //!
 //! Enable `2d` for XY navigation or `3d` for XYZ navigation and streamed tiles.
@@ -49,6 +51,7 @@ mod tiled;
 pub use asset::NavMesh3dAsset;
 pub use asset::{
     MAX_COORDINATE as MAX_NAV_MESH_COORDINATE, MAX_ROWS as MAX_NAV_MESH_ROWS, NavMeshError,
+    SURFACE_GRID as NAV_SURFACE_GRID,
     binding::{NavBinding, NavBindingTarget},
 };
 #[cfg(feature = "2d")]

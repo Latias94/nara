@@ -1,6 +1,8 @@
 use std::collections::{BTreeMap, BTreeSet};
 
 use glam::DVec2;
+use hodox_bake::{AgentProfile, Tilemap2d, WallClearanceConvention, bake_tilemap_2d_to_bundle};
+use hodox_cook::RawMesh2d;
 use nara_asset::tilemap::TileSetAsset;
 use nara_core::Vec2;
 use nara_nav::{
@@ -44,6 +46,19 @@ pub struct NavBake2dInput {
     pub area_costs: [f32; AREA_COUNT],
     /// Link endpoints are resolved against the baked surface, including its clearance.
     pub off_mesh_links: Vec<OffMeshLink2d>,
+    /// Original cell layout for direct grid baking. Editing the extracted rings
+    /// automatically selects contour baking instead.
+    pub grid: Option<NavBake2dGrid>,
+}
+
+/// Cell topology plus the original editable boundary of a tilemap.
+#[derive(Clone, Debug)]
+pub struct NavBake2dGrid {
+    map: Tilemap2d,
+    walkable: Vec<Vec<Vec2>>,
+    holes: Vec<Vec<Vec2>>,
+    tile_size: Vec2,
+    origin: DVec2,
 }
 
 impl Default for NavBake2dInput {
@@ -54,6 +69,7 @@ impl Default for NavBake2dInput {
             regions: Vec::new(),
             area_costs: DEFAULT_AREA_COSTS,
             off_mesh_links: Vec::new(),
+            grid: None,
         }
     }
 }
@@ -253,8 +269,34 @@ impl NavBake2dInput {
         };
         let columns = axis(origin.x, tile_size.x, width)?;
         let rows = axis(origin.y, tile_size.y, height)?;
-        let rings = grid::extract(&columns, &rows, |column, row| !is_solid(column, row))?;
+        let open: Vec<_> = (0..height)
+            .flat_map(|row| (0..width).map(move |col| (col, row)))
+            .map(|(col, row)| !is_solid(col, row))
+            .collect();
+        let rings = grid::extract(&columns, &rows, |col, row| open[row * width + col])?;
+        // Oversized open grids can still fit the mesh budget after contour simplification.
+        let grid = (open.iter().filter(|&&cell| cell).count() <= MAX_ROWS / 4).then(|| {
+            let square = tile_size.x == tile_size.y;
+            let mut map = Tilemap2d::from_bool_grid(
+                width,
+                height,
+                if square { tile_size.x.into() } else { 1. },
+                &open,
+                AgentProfile::humanoid_default(),
+            );
+            if square {
+                map.origin = origin.to_array();
+            }
+            NavBake2dGrid {
+                map,
+                walkable: rings.filled.clone(),
+                holes: rings.cutouts.clone(),
+                tile_size,
+                origin,
+            }
+        });
         Ok(Self {
+            grid,
             walkable: rings.filled,
             holes: rings.cutouts,
             ..Self::default()
@@ -333,7 +375,8 @@ pub enum NavBake2dError {
     Asset(#[from] NavMeshError),
 }
 
-/// Bakes a constrained Delaunay triangle mesh. The clearance offset shrinks islands and
+/// Bakes unmodified grids as indexed cells and authored boundaries with constrained
+/// Delaunay triangulation. The clearance offset shrinks islands and
 /// expands holes with mitered corners. Offsets that change the boundary topology are rejected.
 ///
 /// Region boundaries may cross or share edges with other regions and with walls or holes.
@@ -349,6 +392,36 @@ pub fn bake_nav_mesh_2d(
     }
     if input.walkable.is_empty() {
         return Err(NavBake2dError::Empty);
+    }
+    if radius == 0.
+        && input.regions.is_empty()
+        && let Some(grid) = input.grid.take()
+        && grid.walkable == input.walkable
+        && grid.holes == input.holes
+    {
+        let mut bundle =
+            bake_tilemap_2d_to_bundle(&grid.map, nara_nav::NAV_SURFACE_GRID).map_err(|error| {
+                match error {
+                    hodox_bake::BakeError::Cook(error) => NavBake2dError::Asset(error.into()),
+                    _ => NavBake2dError::InvalidGrid,
+                }
+            })?;
+        // Tilemap2d uses square cells. Restore rectangular scene units after
+        // compiling their topology in unit cell space.
+        if grid.tile_size.x != grid.tile_size.y {
+            for tile in bundle.tiles.values_mut() {
+                for point in &mut tile.vertices {
+                    *point = (grid.origin + DVec2::from_array(*point) * grid.tile_size.as_dvec2())
+                        .to_array();
+                }
+            }
+        }
+        let mesh = NavMesh2dAsset::from_bundle(bundle)?;
+        if input.off_mesh_links.is_empty() && input.area_costs == DEFAULT_AREA_COSTS {
+            return Ok(mesh);
+        }
+        let areas = mesh.triangle_areas().to_vec();
+        return Ok(mesh.with_navigation(areas, input.area_costs, input.off_mesh_links)?);
     }
     let mut contours = input_contours(&input)?;
     let walkable_count = input.walkable.len();
@@ -367,7 +440,32 @@ pub fn bake_nav_mesh_2d(
         triangles,
         areas,
     } = triangulate(&contours, &edges)?;
-    Ok(NavMesh2dAsset::new(vertices, triangles)?.with_navigation(
+    let mut profile = AgentProfile::humanoid_default();
+    let clearance = if radius > 0. {
+        profile = AgentProfile::new(
+            radius,
+            profile.height(),
+            profile.max_climb(),
+            profile.max_slope_rad(),
+        )
+        .ok_or(NavBake2dError::InvalidSettings)?;
+        WallClearanceConvention::ErodedAgentCenter
+    } else {
+        WallClearanceConvention::SolidBoundary
+    };
+    let raw = RawMesh2d::new(
+        vertices
+            .into_iter()
+            .map(|v| v.as_dvec2().to_array())
+            .collect(),
+        triangles,
+        profile,
+    )
+    .with_wall_clearance(clearance);
+    let bundle = raw
+        .compile(nara_nav::NAV_SURFACE_GRID)
+        .map_err(NavMeshError::from)?;
+    Ok(NavMesh2dAsset::from_bundle(bundle)?.with_navigation(
         areas,
         input.area_costs,
         input.off_mesh_links,

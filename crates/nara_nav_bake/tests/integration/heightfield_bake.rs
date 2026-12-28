@@ -24,7 +24,7 @@ fn gentle_hill_bakes_a_connected_walkable_surface() {
     let mesh =
         bake_nav_mesh_from_heightfield(&hill, transform, NavBake3dSettings::default()).unwrap();
     let cooked = mesh.encode_cooked();
-    assert_eq!(&cooked[..6], b"NNAV\x01\x00");
+    assert_eq!(&cooked[..8], b"HODXBN\x01\x00");
     let query =
         NavMesh3dQuery::new(Arc::new(NavMesh3dAsset::from_cooked(&cooked).unwrap())).unwrap();
     assert!(query.project(crest, 0.35).is_some());

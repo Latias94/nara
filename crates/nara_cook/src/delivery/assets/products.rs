@@ -406,6 +406,8 @@ impl Cooker {
                         .map(|&clip| (clip, NpakEntryKind::PropertyAnimation)),
                 );
             }
+            // Both NPAK kinds carry bare HODXBN frames. Validate against the
+            // declared dimension even when the importer supplied cached bytes.
             NpakEntryKind::NavMesh2d => {
                 #[cfg(feature = "2d")]
                 nara_nav::NavMesh2dAsset::from_cooked(&bytes)

@@ -13,6 +13,6 @@ pub use recipe::MAX_NAV_RECIPE_SOURCE_BYTES;
 pub use three_d::*;
 #[cfg(feature = "2d")]
 pub use two_d::{
-    NavAreaPolygon2d, NavBake2dContour, NavBake2dError, NavBake2dInput, NavBake2dSettings,
-    bake_nav_mesh_2d, register_nav_2d_importer,
+    NavAreaPolygon2d, NavBake2dContour, NavBake2dError, NavBake2dGrid, NavBake2dInput,
+    NavBake2dSettings, bake_nav_mesh_2d, register_nav_2d_importer,
 };

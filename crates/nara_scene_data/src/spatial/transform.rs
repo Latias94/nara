@@ -147,6 +147,10 @@ impl Transform {
         let axis = self.local_x().truncate();
         if axis.length_squared() <= f32::EPSILON.powi(2) {
             0.0
+        } else if axis.y == 0.0 && axis.x < 0.0 {
+            // Antipodal quaternions can project to opposite signed zeros.
+            // Pick one half-turn before atan2 rounds the branch cut.
+            std::f32::consts::PI
         } else {
             axis.y.atan2(axis.x)
         }
@@ -548,6 +552,14 @@ impl From<&GlobalTransform> for Affine3A {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn antipodal_half_turns_have_one_planar_angle() {
+        let rotation = Quat::from_xyzw(0.0, -0.0, -1.0, 0.0);
+        for q in [rotation, -rotation] {
+            assert_eq!(Transform::from_rotation(q).z_angle(), std::f32::consts::PI);
+        }
+    }
 
     #[test]
     fn global_directions_follow_rotated_and_reflected_axes() {

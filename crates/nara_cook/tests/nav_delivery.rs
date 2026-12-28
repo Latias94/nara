@@ -72,7 +72,7 @@ fn cooks_and_loads_the_navigation_dimensions_enabled_by_the_profile() {
 
         let id = ids[0];
         let bytes = archive.read_kind(id, NpakEntryKind::NavMesh2d).unwrap();
-        assert_eq!(&bytes[..12], b"NNAV\x01\0\0\0\x02\0\0\0");
+        assert_eq!(&bytes[..8], b"HODXBN\x01\x00");
         assert!(archive.read_kind(id, NpakEntryKind::NavMesh3d).is_err());
         let asset = load_both::<NavMesh2dAsset>(&mut app, id);
         assert_eq!(asset.encode_cooked(), bytes);
@@ -89,7 +89,7 @@ fn cooks_and_loads_the_navigation_dimensions_enabled_by_the_profile() {
 
         let id = *ids.last().unwrap();
         let bytes = archive.read_kind(id, NpakEntryKind::NavMesh3d).unwrap();
-        assert_eq!(&bytes[..12], b"NNAV\x01\0\0\0\x03\0\0\0");
+        assert_eq!(&bytes[..8], b"HODXBN\x01\x00");
         assert!(archive.read_kind(id, NpakEntryKind::NavMesh2d).is_err());
         let asset = load_both::<NavMesh3dAsset>(&mut app, id);
         assert_eq!(asset.encode_cooked(), bytes);

@@ -1217,6 +1217,11 @@ class CoreDependencyTests(unittest.TestCase):
         },
     }
 
+    nav_profiles = {
+        key: graph | {name: graph["nara_nav"] for name in ("hodox", "hodox-cook")}
+        for key, graph in nav_profiles.items()
+    }
+
     def test_asset_authoring_is_native_and_optional(self):
         cases = [
             ("nara_asset", ("--all-features", "--target", "wasm32-unknown-unknown"), "nara_asset_authoring"),
@@ -1557,11 +1562,13 @@ class CoreDependencyTests(unittest.TestCase):
             self.assertRegex("krisix-cook", pattern)
 
     def test_navigation_graphs_reject_unselected_dimension_and_baking_dependencies(self):
+        for name in ("hodox-bake", "hodox-oracle", "rerecast", "spade"):
+            self.assertRegex(name, check_boundaries.SHIPPING_BANS)
         three_d = ("nara_physics3d", "rapier3d", "parry3d", "rerecast")
         other_2d = ("nara_physics2d", "rapier2d", "parry2d", "spade")
         cases = (
-            ("nara_nav", "2d", (*three_d, "nara_nav_bake", "spade", "ron")),
-            ("nara_nav", "3d", (*other_2d, "nara_nav_bake", "rerecast", "ron")),
+            ("nara_nav", "2d", (*three_d, "nara_nav_bake", "hodox-bake", "hodox-oracle", "spade", "ron")),
+            ("nara_nav", "3d", (*other_2d, "nara_nav_bake", "hodox-bake", "hodox-oracle", "rerecast", "ron")),
             ("nara_nav_bake", "2d", three_d),
             ("nara_nav_bake", "3d", (*other_2d, "nara_physics3d")),
             ("nara_nav_bake", "physics-3d", other_2d),
@@ -1581,19 +1588,20 @@ class CoreDependencyTests(unittest.TestCase):
                             check_boundaries.check_navigation_boundaries()
 
     def test_navigation_does_not_activate_the_opposite_runtime_feature(self):
-        for package, feature in self.nav_profiles:
-            with self.subTest(package=package, feature=feature):
-                def graph(*args):
-                    selected = (args[1], args[4])
-                    packages = self.nav_profiles[selected]
-                    if selected == (package, feature):
-                        return packages | {"nara_nav": {"2d", "3d"}}
-                    return packages
+        for dependency in ("nara_nav", "hodox", "hodox-cook"):
+            for package, feature in self.nav_profiles:
+                with self.subTest(package=package, feature=feature, dependency=dependency):
+                    def graph(*args):
+                        selected = (args[1], args[4])
+                        packages = self.nav_profiles[selected]
+                        if selected == (package, feature):
+                            return packages | {dependency: {"2d", "3d"}}
+                        return packages
 
-                with patch.object(check_boundaries, "packages", return_value={"nara_nav"}), \
-                        patch.object(check_boundaries, "resolved_features", side_effect=graph):
-                    with self.assertRaisesRegex(SystemExit, rf"{package} {feature} resolves nara_nav features"):
-                        check_boundaries.check_navigation_boundaries()
+                    with patch.object(check_boundaries, "packages", return_value={"nara_nav"}), \
+                            patch.object(check_boundaries, "resolved_features", side_effect=graph):
+                        with self.assertRaisesRegex(SystemExit, rf"{package} {feature} resolves {dependency} features"):
+                            check_boundaries.check_navigation_boundaries()
 
     def test_play_requires_the_protocol_package_and_the_window_feature(self):
         with patch.object(check_boundaries, "resolved_features") as graph:

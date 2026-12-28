@@ -49,7 +49,7 @@ impl NavMesh3dQuery {
         dvec3(digest, self.source_to_local)?;
         self.filter.write_digest(digest)?;
         optional(digest, self.surface.as_ref(), |digest, surface| {
-            digest.push_bytes(surface.asset.rollback_digest());
+            digest.push_bytes(&surface.asset.digest());
             digest.push_u64(surface.areas.len() as u64);
             for area in &surface.areas {
                 digest.push_u8(area.0);

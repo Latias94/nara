@@ -91,7 +91,7 @@ fn loose_contour_faces_are_filtered_without_losing_shared_portals() {
             faces,
             areas,
             DEFAULT_AREA_COSTS,
-            Vec::new(),
+            NavBake3dSettings::default(),
         )
     };
     assert!(matches!(
@@ -147,11 +147,16 @@ fn recast_cooks_a_deterministic_route_around_a_solid_obstacle() {
 
 #[test]
 fn excessively_fine_voxels_are_rejected_before_building_the_heightfield() {
+    let field = Heightfield3dAsset::flat(2, 2, nara_core::Vec2::splat(8.), 0.).unwrap();
     assert!(matches!(
-        obstacle().bake(NavBake3dSettings {
-            agent_radius: 1e-8,
-            ..Default::default()
-        }),
+        bake_nav_mesh_from_heightfield(
+            &field,
+            Transform::IDENTITY,
+            NavBake3dSettings {
+                agent_radius: 1e-8,
+                ..Default::default()
+            }
+        ),
         Err(NavBakeError::TooLarge)
     ));
 }
@@ -183,35 +188,12 @@ fn a_thin_tall_agent_can_cross_every_region_portal_on_a_sloped_ramp() {
         agent_height: 1.75,
         ..Default::default()
     };
-    let source = geometry.clone().build_polygons(settings).unwrap();
     let mesh = geometry.bake(settings).unwrap();
-    assert_eq!(mesh.triangles().len(), source.polygon_count());
-    let mut portals = 0;
-    let mut crosses_region = false;
-    for (polygon, neighbors) in source
-        .polygon_neighbors
-        .as_chunks::<3>()
-        .0
-        .iter()
-        .enumerate()
-    {
-        for &neighbor in neighbors {
-            if neighbor == PolygonNavmesh::NO_CONNECTION || usize::from(neighbor) <= polygon {
-                continue;
-            }
-            let neighbor = usize::from(neighbor);
-            let other = &mesh.triangles()[neighbor];
-            let shared = mesh.triangles()[polygon]
-                .iter()
-                .filter(|vertex| other.contains(vertex))
-                .count();
-            assert_eq!(shared, 2, "broken portal between {polygon} and {neighbor}");
-            crosses_region |= source.regions[polygon] != source.regions[neighbor];
-            portals += 1;
-        }
-    }
-    assert!(crosses_region, "the ramp must join distinct Recast regions");
-    assert_eq!(mesh.edges().filter(|(_, portal)| *portal).count(), portals);
+    // Detail triangulation can subdivide a Recast polygon. Every output face
+    // must still be connected across both landings and the narrow ramp.
+    let tile = mesh.bundle().tiles.values().next().unwrap();
+    assert!(tile.sheets.iter().all(|s| *s == tile.sheets[0]));
+    assert!(mesh.edges().filter(|(_, portal)| *portal).count() >= mesh.triangles().len() - 1);
 
     let nav = NavMesh3dQuery::new(Arc::new(mesh)).unwrap();
     let low = Vec3::new(-0.7, 0.0, 0.0);
@@ -447,4 +429,34 @@ fn static_compound_bake_composes_body_collider_and_part_poses() {
             .zip(expected.vertices)
             .all(|(a, b)| a.abs_diff_eq(b, 1e-5))
     );
+}
+
+#[test]
+fn zero_radius_keeps_physical_walls_and_zero_climb_stays_zero_in_voxels() {
+    let field = Heightfield3dAsset::flat(2, 2, nara_core::Vec2::splat(8.), 0.).unwrap();
+    let settings = NavBake3dSettings {
+        agent_radius: 0.,
+        max_step_height: 0.,
+        ..Default::default()
+    };
+    let mesh = bake_nav_mesh_from_heightfield(&field, Transform::IDENTITY, settings).unwrap();
+    assert_eq!(mesh.agent_profile().max_climb() as f32, 0.);
+    assert_eq!(
+        mesh.wall_clearance(),
+        WallClearanceConvention::SolidBoundary
+    );
+    let eroded =
+        bake_nav_mesh_from_heightfield(&field, Transform::IDENTITY, NavBake3dSettings::default())
+            .unwrap();
+    assert_eq!(
+        eroded.wall_clearance(),
+        WallClearanceConvention::ErodedAgentCenter
+    );
+    let width = |m: &NavMesh3dAsset| {
+        m.vertices()
+            .iter()
+            .map(|p| p.x)
+            .fold(f32::NEG_INFINITY, f32::max)
+    };
+    assert!(width(&mesh) > width(&eroded));
 }

@@ -90,7 +90,7 @@ for incompatible additions. Most products use a four-byte magic and u16 version.
 | `NPAN` | nara_animation | Property tracks, keys and markers in u64 nanoseconds |
 | `NAGR` | nara_animation | Animation graph parameters, clip references, nodes and transitions |
 | `NTML` | nara_animation | Timeline tracks and keys in f32 seconds |
-| `NNAV` | nara_nav | u32 version and dimension, vertices, triangles and links |
+| `HODXBN` | hodox-cook / nara_nav | Bare v1 bundle (six-byte magic, u16 version, u64 payload length) with profiles, tiles, seams and links. NPAK tags 29 (`NavMesh2d`) and 19 (`NavMesh3d`) select XY and XYZ respectively. |
 | `NAUD` | nara_audio | Audio codec, sample rate, channels, frame count and encoded bytes |
 | `NAMX` | nara_audio | Master gain, limiter, buses, effects, sends and snapshots |
 | `NLOC` | nara_content | Locale, fallbacks and text or plural entries |

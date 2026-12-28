@@ -44,7 +44,7 @@ DEV_SESSION_PACKAGES = {"nara_dev_runtime"}
 FRET_SOURCE_BANS = r"^fret[-_](?:compiler|syntax)$"
 ATLAS_TOOLS = r"^(?:tex-packer-core|tex-packer-layout|jagua-rs)$"
 SPRITE_ANIM_BANS = re.compile(rf"{ATLAS_TOOLS}|^(?:wgpu|winit|nara_render_core|nara_render_2d|nara_render_3d|image)$")
-SHIPPING_BANS = re.compile(rf"{DEPENDENCY_BANS.pattern}|{ATLAS_TOOLS}|{FRET_SOURCE_BANS}|^(?:nara_nav_bake|rerecast|nara_dev_protocol|nara_dev_runtime|krisix-cook)$")
+SHIPPING_BANS = re.compile(rf"{DEPENDENCY_BANS.pattern}|{ATLAS_TOOLS}|{FRET_SOURCE_BANS}|^(?:nara_nav_bake|hodox-bake|hodox-oracle|rerecast|spade|nara_dev_protocol|nara_dev_runtime|krisix-cook)$")
 ASSET_CRATES = ("nara_asset", "nara_asset_core", "nara_asset_npak", "nara_asset_formats", "nara_asset_authoring")
 ASSET_CLASSIFICATION = Path("crates/nara_asset_core/src/classification.rs")
 SHIPPING_ASSET_BANS = re.compile(
@@ -472,9 +472,6 @@ def shipping_profile_bans(target):
         profile_bans[profile] = rf"{opposite}|{desktop}|{fret}"
         profile_bans[f"full-{profile}"] = opposite
     for profile, forbidden in profile_bans.items():
-        # Rapier 2D still uses Spade through Parry, independently of animation graphs.
-        if profile in ("headless", "3d", "full-3d", "nav-2d", "nav-3d"):
-            forbidden += r"|^spade$"
         if target == wasm:
             forbidden += r"|^zstd-sys$"
         elif profile in ("full-2d", "full-3d"):
@@ -507,7 +504,7 @@ def check_ai_boundaries():
 def check_navigation_boundaries():
     presentation = r"fret(?:[-_]|$)|^(?:wgpu|winit|nara_ui|nara_render_.*)$"
     runtime_bans = (
-        rf"^(?:nara_nav_bake|rerecast|spade|polyanya|geo|rayon|ron|serde|nara_physics[23]d|(?:rapier|parry)[23]d.*|{BARYX_ANY}|zstd-sys)$"
+        rf"^(?:nara_nav_bake|hodox-bake|hodox-oracle|rerecast|spade|polyanya|geo|rayon|ron|serde|nara_physics[23]d|(?:rapier|parry)[23]d.*|{BARYX_ANY}|zstd-sys)$"
     )
     # The optional developer overlay shares the CPU drawing queues with other domains.
     check_dependencies("nara_nav", re.compile(rf"{presentation}|{runtime_bans}"),
@@ -523,9 +520,10 @@ def check_navigation_boundaries():
     ):
         options = ("--no-default-features", "--features", profile, "--target", "all")
         graph = resolved_features("-p", package, *options)
-        actual = graph.get("nara_nav", set())
-        if actual != {dimension}:
-            raise SystemExit(f"{package} {profile} resolves nara_nav features {sorted(actual)}, expected {dimension}")
+        for dependency in ("nara_nav", "hodox", "hodox-cook"):
+            actual = graph.get(dependency, set())
+            if actual != {dimension}:
+                raise SystemExit(f"{package} {profile} resolves {dependency} features {sorted(actual)}, expected {dimension}")
         check_dependency_bans(package, graph, re.compile(rf"{presentation}|{banned}"), options)
         missing = sorted(set(required) - graph.keys())
         if missing:
@@ -877,9 +875,7 @@ def check_reference_game_profiles(game):
         options = (*manifest, "--features", feature, *target)
         graph = check_game_ui(package, *options)
         forbidden = rf"{SHIPPING_ASSET_BANS.pattern}|{STOCK_AI_BANS.pattern}|{STOCK_NET_BANS.pattern}|^{'zstd-sys' if feature == 'web' else 'web-sys'}$"
-        if game == "reference-game-3d":
-            forbidden += r"|^spade$"
-        else:
+        if game == "reference-game":
             forbidden += rf"|^(?:{FLAT_PROFILE_BANS})$"
         allowed = fret_bitmap_png(package, *options) if "png" in graph else ()
         check_dependencies(package, re.compile(forbidden), *options, allowed=allowed)

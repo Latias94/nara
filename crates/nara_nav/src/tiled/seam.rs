@@ -148,7 +148,7 @@ impl NavMeshTile3d {
     ) -> crate::rollback::DigestResult {
         use crate::rollback::{dvec3, optional};
 
-        digest.push_bytes(self.mesh.rollback_digest());
+        digest.push_bytes(&self.mesh.digest());
         digest.push_u64(self.generation);
         digest.push_u64(self.obstacle_revision);
         digest.push_bool(self.clipped);
@@ -327,9 +327,12 @@ impl NavMeshTile3d {
             vertices = self.snap_edges(bounds, tolerance, vertices);
         }
         if vertices != self.mesh.source_vertices() {
-            self.mesh =
-                NavMesh3dAsset::from_source_vertices(vertices, self.mesh.triangles().to_vec())?
-                    .with_areas(self.mesh.triangle_areas().to_vec(), *self.mesh.area_costs())?;
+            self.mesh = NavMesh3dAsset::from_source_vertices(
+                vertices,
+                self.mesh.triangles().to_vec(),
+                self.mesh.profile_product(),
+            )?
+            .with_areas(self.mesh.triangle_areas().to_vec(), *self.mesh.area_costs())?;
             self.mesh.surface_index();
         }
 

@@ -6,7 +6,7 @@ use std::{
 use glam::{DVec2, DVec3, Vec3Swizzles};
 use nara_core::{Vec2, Vec3};
 
-use crate::{NavAreaId, NavMesh3dAsset, NavMeshError, asset::MAX_ROWS, filter::AREA_COUNT};
+use crate::{NavAreaId, NavMesh3dAsset, NavMeshError, asset::MAX_ROWS};
 
 use super::{NavMeshTile3d, seam::SeamSource};
 
@@ -349,7 +349,7 @@ pub(super) fn split_mesh(
     let identity = Arc::new(());
     let mut output = Vec::new();
     for (coord, builder) in tiles {
-        if let Some((mesh, seams)) = builder.finish(*mesh.area_costs())? {
+        if let Some((mesh, seams)) = builder.finish(mesh)? {
             output.push((
                 coord,
                 NavMeshTile3d::from_source(mesh, Arc::clone(&identity), seams),
@@ -369,7 +369,7 @@ pub(super) fn clip_mesh(
         builder.push_polygon(&clip(source.points, bounds), source, area)?;
     }
     Ok(builder
-        .finish(*mesh.area_costs())?
+        .finish(mesh)?
         .map(|(mesh, _)| NavMeshTile3d::clipped(mesh)))
 }
 
@@ -575,12 +575,14 @@ impl MeshBuilder {
 
     fn finish(
         self,
-        costs: [f32; AREA_COUNT],
+        source: &NavMesh3dAsset,
     ) -> Result<Option<(NavMesh3dAsset, SourceSeams)>, NavTileError> {
         if self.faces.is_empty() {
             return Ok(None);
         }
-        let mesh = NavMesh3dAsset::new(self.vertices, self.faces)?.with_areas(self.areas, costs)?;
+        let mesh =
+            NavMesh3dAsset::new_with_profile(self.vertices, self.faces, source.profile_product())?
+                .with_areas(self.areas, *source.area_costs())?;
         Ok(Some((mesh, self.seams)))
     }
 }

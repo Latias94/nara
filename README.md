@@ -202,7 +202,7 @@ register `render2d::material::register_wesl_importers` and watch entry and modul
 [shader architecture](docs/architecture/adr/ADR-003-shared-gpu-rendering-and-color.md#shader-modules).
 
 Add `.nav2d.ron` or `.nav3d.ron` recipes to the delivery assets for the selected dimension. Cook
-stores NNAV products with distinct `NavMesh2d` and `NavMesh3d` archive kinds. In 2D, load
+stores HODXBN v1 products with distinct `NavMesh2d` and `NavMesh3d` archive kinds. In 2D, load
 `NavMesh2dAsset` and query it with `NavMesh2dQuery`. In 3D, load `NavMesh3dAsset`, build a
 `NavMesh3dQuery`, and pass the resulting paths to `NavAgent3d`. The Relay Vault recipe defines agent
 clearance and static geometry. [Relay Vault recipe](reference-game-3d/assets/vault.nav3d.ron)

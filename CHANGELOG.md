@@ -36,7 +36,7 @@ Changes are grouped by release using [Keep a Changelog](https://keepachangelog.c
 - Enable `debug-hud` and add `UiDebugHudPlugin` for F3 frame and GPU pass metrics and F12 inspection of game UI geometry.
 - Orbit, fly, and spring-arm cameras, with sphere-sweep collision for third-person follow. `RayPick3d`
   routes pointer input through the presented Fret overlays before collider and opt-in mesh picks.
-- `nav-2d` and `nav-3d` load dimension-specific NNAV surfaces for any-angle paths. Agents support
+- `nav-2d` and `nav-3d` load dimension-specific HODXBN v1 surfaces for any-angle paths. Agents support
   RVO avoidance, dynamic obstacles, and off-mesh links. Cook bakes `.nav2d.ron` and `.nav3d.ron`
   recipes. `nav-bake-2d` and `nav-bake-3d` expose the bakers in Rust.
 - Relay Vault exercises world-terminal input, visor morphs, spatial footsteps, a navigation patrol,

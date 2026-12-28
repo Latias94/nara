@@ -97,6 +97,14 @@ fn a_two_centimeter_wall_between_voxel_centers_blocks_a_clearance_column() {
             )
             .unwrap()
             .unwrap();
+        assert_eq!(
+            tile.mesh().agent_profile().radius(),
+            f64::from(settings.agent_radius)
+        );
+        assert_eq!(
+            tile.mesh().wall_clearance(),
+            hodox_bake::WallClearanceConvention::ErodedAgentCenter
+        );
         grid.insert_tile(CENTER, tile).unwrap();
         for side in [west, east] {
             assert!(grid.find_nearest_point(side, 0.15).is_some());

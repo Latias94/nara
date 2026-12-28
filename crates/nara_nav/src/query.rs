@@ -309,8 +309,26 @@ impl NavMesh3dQuery {
             return Err(NavMeshError::InvalidAreaCount);
         }
         let source_to_local = asset.source_to_local();
+        let surface = SurfaceQuery::new(asset)?;
+        let motions = surface
+            .authored
+            .keys()
+            .copied()
+            .zip(surface.asset.traversal_kinds())
+            .filter(|(_, kind)| *kind != crate::NavTraversalKind::Linear)
+            .map(|(id, kind)| {
+                (
+                    id,
+                    crate::traversal::LinkMotion {
+                        kind,
+                        ..Default::default()
+                    },
+                )
+            })
+            .collect();
         Ok(Self {
-            surface: Some(SurfaceQuery::new(asset)?),
+            motions,
+            surface: Some(surface),
             source_to_local,
             ..Self::default()
         })

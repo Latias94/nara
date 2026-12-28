@@ -35,7 +35,7 @@ pub enum NpakEntryKind {
     FretAtlas,
     /// A complete cooked WGSL module with Fret's `QUAD_SHADER_PRELUDE` prepended.
     FretShader,
-    /// An indexed walkable 3D surface encoded as NNAV.
+    /// An indexed walkable 3D surface encoded as HODXBN v1.
     NavMesh3d,
     /// A pre-flattened runtime-instantiable prefab encoded as NPRF.
     Prefab,
@@ -55,7 +55,7 @@ pub enum NpakEntryKind {
     AudioMix,
     /// A cooked NTER terrain heightfield.
     Heightfield,
-    /// An indexed walkable XY surface encoded as NNAV.
+    /// An indexed walkable XY surface encoded as HODXBN v1.
     NavMesh2d,
     /// A compressed skeletal and morph animation clip encoded as PCLIP.
     SkeletalClip,

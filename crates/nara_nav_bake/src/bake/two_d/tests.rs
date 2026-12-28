@@ -55,6 +55,15 @@ fn tilemap_and_polygon_obstacles_bake_in_the_same_xy_space() {
         cells: vec![0, 0, 0, 0, 0, 1, 2, 0, 0, 0, 0, 0].into(),
     };
     let mut input = NavBake2dInput::from_tilemap(&tilemap, &tileset).unwrap();
+    let cells = bake_nav_mesh_2d(input.clone(), NavBake2dSettings::default()).unwrap();
+    assert_eq!(cells.triangles().len(), 22);
+    assert_eq!(
+        cells.wall_clearance(),
+        WallClearanceConvention::SolidBoundary
+    );
+    assert_eq!(total_area(&cells, 0), 66.);
+    assert!(area_at(&cells, Vec2::new(-1., 7.)).is_none());
+    assert!(area_at(&cells, Vec2::new(1., 7.)).is_some());
     input
         .add_polygon_obstacle(&polygon([[2.5, 7.0], [3.5, 7.0], [3.0, 8.0]]))
         .unwrap();
@@ -413,6 +422,11 @@ fn shares_collinear_constraints_and_splits_t_junctions() {
 fn raises_clearance_at_walls_and_holes() {
     let settings = NavBake2dSettings { agent_radius: 1.0 };
     let mesh = bake_nav_mesh_2d(room(), settings).unwrap();
+    assert_eq!(
+        mesh.wall_clearance(),
+        WallClearanceConvention::ErodedAgentCenter
+    );
+    assert_eq!(mesh.agent_profile().radius(), 1.);
     assert_eq!(total_area(&mesh, 0), 48.0);
     for point in [[1.0, 1.0], [9.0, 9.0], [3.0, 3.0], [7.0, 7.0]] {
         assert!(mesh.vertices().contains(&Vec2::from_array(point)));
