@@ -1,17 +1,214 @@
 use crate::*;
+use std::collections::BTreeSet;
+
+/// Standalone reset invalidates plans that captured the previous buffer.
+pub fn apply_buffer_reset(
+    state: &mut GameplayState,
+    all: bool,
+    seats: &[InputSeatId],
+) -> Result<(), GameplayError> {
+    sim::bump(&mut state.revision)?;
+    reset(state, all, seats);
+    Ok(())
+}
+
+pub(crate) fn reset(state: &mut GameplayState, all: bool, seats: &[InputSeatId]) {
+    let seats: BTreeSet<_> = seats.iter().copied().collect();
+    let keep = |s: &InputSeatId| !all && !seats.contains(s);
+    state.input.seats.retain(|seat, _| keep(seat));
+    state.input.held.retain(|(seat, _), _| keep(seat));
+    state.interactions.holds.retain(|seat, _| keep(seat));
+    state
+        .interactions
+        .release_latches
+        .retain(|(seat, _)| keep(seat));
+}
 
 pub fn ingest(
-    _state: &mut GameplayState,
-    _frame: &GameplayInputFrame,
-    _ttl: NonZeroTickSpan,
+    state: &mut GameplayState,
+    frame: &GameplayInputFrame,
+    ttl: NonZeroTickSpan,
 ) -> Result<(), GameplayError> {
-    Err(GameplayError::InvalidState)
+    let mut next = state.clone();
+    ingest_into(&mut next, frame, ttl)?;
+    expire(&mut next);
+    sim::bump(&mut next.revision)?;
+    *state = next;
+    Ok(())
+}
+
+pub(crate) fn ingest_into(
+    state: &mut GameplayState,
+    frame: &GameplayInputFrame,
+    ttl: NonZeroTickSpan,
+) -> Result<(), GameplayError> {
+    let mut reset_seats = frame.reset_seats.clone();
+    let mut seen = BTreeSet::new();
+    for (ordinal, &(seat, key)) in frame.seat_bindings.iter().enumerate() {
+        if !seen.insert(seat) {
+            return Err(GameplayError::InvalidInput {
+                ordinal,
+                reason: "duplicate seat binding",
+            });
+        }
+        if !state.actors.contains_key(&key) {
+            return Err(GameplayError::UnknownActor(key));
+        }
+        if state
+            .input
+            .seat_bindings
+            .insert(seat, key)
+            .is_some_and(|old| old != key)
+        {
+            reset_seats.push(seat);
+        }
+    }
+    reset(state, frame.reset_all, &reset_seats);
+    let buffer = &mut state.input;
+    // Held values describe the final sample. A start without a sample is also
+    // usable on its own tick. An explicit release always breaks a prior hold.
+    buffer.held.clear();
+    let binding = |seat: &InputSeatId, action: &ActionId, ordinal| {
+        if action.0.is_empty() || action.0.len() > GameplayLimits::MAX.max_id_bytes {
+            return Err(GameplayError::InvalidInput {
+                ordinal,
+                reason: "invalid action",
+            });
+        }
+        buffer
+            .seat_bindings
+            .get(seat)
+            .copied()
+            .ok_or(GameplayError::InvalidInput {
+                ordinal,
+                reason: "unbound seat",
+            })
+    };
+    for (ordinal, edge) in frame.edges.iter().enumerate() {
+        let actor = binding(&edge.seat, &edge.action_id, ordinal)?;
+        let clock = &state
+            .actors
+            .get(&actor)
+            .ok_or(GameplayError::UnknownActor(actor))?
+            .clock;
+        let expires_at = ActorTick(
+            clock
+                .tick
+                .0
+                .checked_add(u64::from(ttl.get()))
+                .ok_or(GameplayError::Overflow)?,
+        );
+        let queue = buffer.seats.entry(edge.seat).or_default();
+        sim::limit(
+            "buffer per seat",
+            GameplayLimits::MAX.max_buffer_per_seat,
+            queue.len() + 1,
+        )?;
+        let token = buffer.next_token;
+        sim::bump(&mut buffer.next_token.0)?;
+        queue.push_back(BufferedIntent {
+            actor,
+            token,
+            action_id: edge.action_id.clone(),
+            phase: edge.phase,
+            value: edge.value,
+            expires_at,
+        });
+        let key = (edge.seat, edge.action_id.clone());
+        match edge.phase {
+            GameplayInputPhase::Started | GameplayInputPhase::Changed => {
+                buffer.held.insert(key, edge.value);
+            }
+            GameplayInputPhase::Released => {
+                buffer.held.remove(&key);
+                state.interactions.release_latches.remove(&key);
+                if state
+                    .interactions
+                    .holds
+                    .get(&edge.seat)
+                    .is_some_and(|h| h.action_id == edge.action_id)
+                {
+                    state.interactions.holds.remove(&edge.seat);
+                }
+            }
+        }
+    }
+    let mut samples = BTreeSet::new();
+    for (ordinal, held) in frame.held.iter().enumerate() {
+        let actor = binding(&held.seat, &held.action_id, ordinal)?;
+        if !state.actors.contains_key(&actor) {
+            return Err(GameplayError::UnknownActor(actor));
+        }
+        if !samples.insert((held.seat, &held.action_id)) {
+            return Err(GameplayError::InvalidInput {
+                ordinal,
+                reason: "duplicate held action",
+            });
+        }
+        buffer
+            .held
+            .insert((held.seat, held.action_id.clone()), held.value);
+    }
+    state
+        .interactions
+        .release_latches
+        .retain(|k| buffer.held.contains_key(k));
+    state
+        .interactions
+        .holds
+        .retain(|seat, h| buffer.held.contains_key(&(*seat, h.action_id.clone())));
+    Ok(())
+}
+
+pub(crate) fn expire(state: &mut GameplayState) {
+    state.input.seats.retain(|seat, queue| {
+        queue.retain(|intent| {
+            state.input.seat_bindings.get(seat) == Some(&intent.actor)
+                && state
+                    .actors
+                    .get(&intent.actor)
+                    .is_some_and(|a| a.clock.tick < intent.expires_at)
+        });
+        !queue.is_empty()
+    });
 }
 
 pub fn consume(
-    _buffer: &mut GameplayInputBuffer,
-    _actor: ActorKey,
-    _token: InputToken,
+    buffer: &mut GameplayInputBuffer,
+    actor: ActorKey,
+    token: InputToken,
 ) -> Result<BufferedIntent, GameplayError> {
-    Err(GameplayError::InvalidState)
+    for (seat, queue) in &mut buffer.seats {
+        if buffer.seat_bindings.get(seat) == Some(&actor)
+            && let Some(i) = queue
+                .iter()
+                .position(|i| i.actor == actor && i.token == token)
+        {
+            return queue.remove(i).ok_or(GameplayError::StaleRevision);
+        }
+    }
+    Err(GameplayError::StaleRevision)
+}
+
+impl CoyoteState {
+    pub fn observe_grounded(&mut self, grounded: bool, tick: ActorTick) {
+        self.grounded = grounded;
+        if grounded {
+            self.last_grounded = Some(tick);
+            self.consumed = false;
+        }
+    }
+    pub fn try_consume(&mut self, tick: ActorTick, grace: TickSpan) -> bool {
+        if self.consumed
+            || !self.last_grounded.is_some_and(|last| {
+                tick.0
+                    .checked_sub(last.0)
+                    .is_some_and(|elapsed| elapsed <= u64::from(grace.0))
+            })
+        {
+            return false;
+        }
+        self.consumed = true;
+        true
+    }
 }

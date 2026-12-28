@@ -1,9 +1,401 @@
+//! Focus uses the volume center (AABB midpoint truncated toward zero).
+//! Proximity triggers run independently of the manual press/hold focus.
 use crate::*;
+use std::cmp::Ordering;
+use std::collections::{BTreeMap, BTreeSet};
+
+struct Focus<'a> {
+    spec: &'a InteractableSpec,
+    target: GameplayEntityKey,
+    distance: u128,
+    facing: FacingRank,
+}
+impl Focus<'_> {
+    fn compare(&self, other: &Self) -> Ordering {
+        self.spec
+            .priority
+            .cmp(&other.spec.priority)
+            .then_with(|| self.facing.compare(other.facing))
+            .then_with(|| other.distance.cmp(&self.distance))
+            .then_with(|| other.target.cmp(&self.target))
+    }
+}
+
+fn key(actor: ActorKey, target: GameplayEntityKey, spec: &InteractableSpec) -> InteractionKey {
+    InteractionKey {
+        target,
+        actor: (spec.cooldown_scope == CooldownScope::PerActor).then_some(actor),
+    }
+}
+fn available(
+    state: &GameplayState,
+    actor: ActorKey,
+    target: GameplayEntityKey,
+    spec: &InteractableSpec,
+) -> Result<bool, GameplayError> {
+    let key = key(actor, target, spec);
+    Ok(!state.interactions.consumed_one_shots.contains(&key)
+        && state
+            .interactions
+            .cooldowns
+            .get(&key)
+            .is_none_or(|&until| until <= state.sim_tick)
+        && tags::satisfies(&state.actors[&actor].tags, &spec.requires)?)
+}
+fn later(now: SimTick, span: u32) -> Result<SimTick, GameplayError> {
+    now.0
+        .checked_add(u64::from(span))
+        .map(SimTick)
+        .ok_or(GameplayError::Overflow)
+}
+fn template<'a>(
+    catalog: &'a GameplayCatalogAsset,
+    id: &InteractableTemplateId,
+) -> Result<&'a InteractableSpec, GameplayError> {
+    catalog
+        .interactable(id)
+        .ok_or_else(|| GameplayError::UnknownReference {
+            domain: "interactable",
+            id: id.0.clone(),
+        })
+}
+
+pub(crate) fn press(
+    state: &GameplayState,
+    actor: ActorKey,
+    action: &ActionId,
+) -> Option<InputToken> {
+    state
+        .input
+        .seats
+        .iter()
+        .filter(|(seat, _)| state.input.seat_bindings.get(seat) == Some(&actor))
+        .flat_map(|(_, queue)| queue)
+        .filter(|i| {
+            i.actor == actor
+                && i.action_id == *action
+                && i.phase == GameplayInputPhase::Started
+                && i.expires_at > state.actors[&actor].clock.tick
+        })
+        .map(|i| i.token)
+        .min()
+}
+
+fn manual(state: &GameplayState, plan: &mut InteractionPlan, actor: ActorKey, focus: Focus<'_>) {
+    let Focus { spec, target, .. } = focus;
+    let action = &spec.action_id;
+    let required_ticks = TickSpan(if spec.mode == InteractionMode::Hold {
+        spec.required_ticks.get()
+    } else {
+        1
+    });
+    let mut held_ticks = TickSpan(0);
+    let mut trigger = false;
+    if spec.mode == InteractionMode::Press {
+        trigger = press(state, actor, action).is_some();
+    } else if let Some((&seat, _)) = state.input.seat_bindings.iter().find(|(seat, bound)| {
+        let k = (**seat, action.clone());
+        **bound == actor
+            && state.input.held.contains_key(&k)
+            && !plan.next.release_latches.contains(&k)
+    }) {
+        let old = state
+            .interactions
+            .holds
+            .get(&seat)
+            .filter(|h| h.actor == actor && h.target == target && h.action_id == *action);
+        held_ticks = TickSpan(old.map_or(1, |h| h.held_ticks.0.saturating_add(1)));
+        if held_ticks >= required_ticks {
+            trigger = true;
+            plan.next.release_latches.insert((seat, action.clone()));
+        } else {
+            plan.next.holds.insert(
+                seat,
+                InteractionHold {
+                    seat,
+                    actor,
+                    target,
+                    action_id: action.clone(),
+                    held_ticks,
+                },
+            );
+        }
+    }
+    plan.prompts.push(InteractionPrompt {
+        actor,
+        target,
+        action_id: action.clone(),
+        prompt_key: spec.prompt_key.clone(),
+        held_ticks,
+        required_ticks,
+        cooldown_remaining: TickSpan(0),
+        enabled: true,
+    });
+    if trigger {
+        plan.triggered.push((actor, target, spec.id.clone()));
+    }
+}
 
 pub fn plan_interactions(
-    _catalog: &GameplayCatalogAsset,
-    _state: &GameplayState,
-    _frame: &InteractionFrame,
+    catalog: &GameplayCatalogAsset,
+    state: &GameplayState,
+    frame: &InteractionFrame,
 ) -> Result<InteractionPlan, GameplayError> {
-    Err(GameplayError::InvalidState)
+    sim::limit(
+        "interaction candidates",
+        GameplayLimits::MAX.max_interaction_candidates,
+        frame.candidates.len(),
+    )?;
+    let mut actors = BTreeMap::new();
+    for projection in &frame.actors {
+        if !state.actors.contains_key(&projection.actor) {
+            return Err(GameplayError::UnknownActor(projection.actor));
+        }
+        if actors.insert(projection.actor, projection).is_some() {
+            return Err(GameplayError::InvalidState);
+        }
+    }
+    let mut candidates = BTreeMap::new();
+    for c in &frame.candidates {
+        c.volume.validate()?;
+        if candidates
+            .insert(c.target, (c, template(catalog, &c.template)?))
+            .is_some()
+        {
+            return Err(GameplayError::InvalidState);
+        }
+    }
+    let now = state.sim_tick;
+    let mut plan = InteractionPlan {
+        next: state.interactions.clone(),
+        ..Default::default()
+    };
+    plan.next.cooldowns.retain(|_, until| *until > now);
+    plan.next.previous_inside.clear();
+    plan.next.holds.clear();
+    for (&actor, projection) in &actors {
+        let mut best: Option<Focus<'_>> = None;
+        for (&target, &(candidate, spec)) in &candidates {
+            let mut origin = projection.position;
+            let center = match candidate.volume {
+                HitShape::TwoD(shape) => {
+                    origin.z = SpatialUnits::ZERO;
+                    if !shape.contains(
+                        Position2 {
+                            x: origin.x,
+                            y: origin.y,
+                        },
+                        spec.boundary,
+                    )? {
+                        continue;
+                    }
+                    Position3::from(shape.center())
+                }
+                HitShape::ThreeD(shape) => {
+                    if !shape.contains(origin, spec.boundary)? {
+                        continue;
+                    }
+                    shape.center()
+                }
+            };
+            let previous = state
+                .interactions
+                .previous_inside
+                .get(&(actor, target))
+                .filter(|v| v.template == spec.id);
+            sim::limit(
+                "inside interactions",
+                GameplayLimits::MAX.max_records,
+                plan.next.previous_inside.len() + 1,
+            )?;
+            let inside = plan
+                .next
+                .previous_inside
+                .entry((actor, target))
+                .or_insert_with(|| {
+                    previous.cloned().unwrap_or_else(|| InsideInteraction {
+                        template: spec.id.clone(),
+                        entered: now,
+                        next_trigger: None,
+                    })
+                });
+            if !candidate.enabled || !available(state, actor, target, spec)? {
+                continue;
+            }
+            let Some(facing) = projection
+                .facing
+                .rank(origin, center, spec.minimum_facing_q15)?
+            else {
+                continue;
+            };
+            let trigger = match spec.mode {
+                InteractionMode::OnExit => false,
+                InteractionMode::OnEnter => previous.is_none(),
+                InteractionMode::WhileInside { interval } => {
+                    if inside.next_trigger.is_some_and(|t| t > now) {
+                        continue;
+                    }
+                    inside.next_trigger = Some(later(now, interval.get())?);
+                    true
+                }
+                InteractionMode::Press | InteractionMode::Hold => {
+                    let focus = Focus {
+                        spec,
+                        target,
+                        distance: origin.distance_squared(center),
+                        facing,
+                    };
+                    if best.as_ref().is_none_or(|old| focus.compare(old).is_gt()) {
+                        best = Some(focus);
+                    }
+                    false
+                }
+            };
+            if trigger {
+                plan.triggered.push((actor, target, spec.id.clone()));
+            }
+        }
+        if let Some(focus) = best {
+            manual(state, &mut plan, actor, focus);
+        }
+    }
+    for (&(actor, target), previous) in &state.interactions.previous_inside {
+        if !state.actors.contains_key(&actor)
+            || plan.next.previous_inside.contains_key(&(actor, target))
+            || candidates.get(&target).is_some_and(|(c, _)| !c.enabled)
+        {
+            continue;
+        }
+        let spec = template(catalog, &previous.template)?;
+        if spec.mode == InteractionMode::OnExit && available(state, actor, target, spec)? {
+            plan.triggered.push((actor, target, spec.id.clone()));
+        }
+    }
+    // Resolve competing triggers after every actor has sampled the same snapshot.
+    plan.triggered.sort_unstable();
+    let mut claimed = BTreeSet::new();
+    for (actor, target, id) in std::mem::take(&mut plan.triggered) {
+        let spec = template(catalog, &id)?;
+        let key = key(actor, target, spec);
+        if (spec.one_shot || spec.cooldown.0 != 0) && !claimed.insert(key) {
+            plan.prompts
+                .retain(|p| p.actor != actor || p.target != target);
+            if spec.mode == InteractionMode::Hold {
+                plan.next.release_latches.retain(|(seat, action)| {
+                    state.input.seat_bindings.get(seat) != Some(&actor)
+                        || action != &spec.action_id
+                        || state
+                            .interactions
+                            .release_latches
+                            .contains(&(*seat, action.clone()))
+                });
+            }
+            continue;
+        }
+        if spec.one_shot {
+            plan.next.consumed_one_shots.insert(key);
+        }
+        if spec.cooldown.0 > 0 {
+            plan.next
+                .cooldowns
+                .insert(key, later(now, spec.cooldown.0)?);
+        }
+        plan.triggered.push((actor, target, id));
+    }
+    Ok(plan)
+}
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use fixture::*;
+    #[test]
+    fn proximity_modes_use_geometric_membership_and_exit_survives_candidate_removal() {
+        for (mode, expected) in [
+            (InteractionMode::OnExit, vec![3]),
+            (InteractionMode::OnEnter, vec![0]),
+            (
+                InteractionMode::WhileInside {
+                    interval: std::num::NonZeroU32::new(2).unwrap(),
+                },
+                vec![0, 2],
+            ),
+        ] {
+            let mut catalog = sample_catalog_asset();
+            let spec = &mut catalog.spec.interactables[0];
+            spec.mode = mode;
+            spec.one_shot = false;
+            spec.cooldown = TickSpan(0);
+            let mut state = sample_gameplay_state();
+            let actor = *state.actors.keys().next().unwrap();
+            let mut frame = InteractionFrame {
+                actors: vec![InteractionActor {
+                    actor,
+                    position: Position3::new(1024, 0, 0).unwrap(),
+                    facing: FacingQ15::new(0, 0, 0).unwrap(),
+                }],
+                candidates: vec![InteractionCandidate {
+                    target: actor.entity,
+                    template: spec.id.clone(),
+                    volume: spec.volume,
+                    enabled: true,
+                }],
+            };
+            catalog.spec.interactables[0].boundary = BoundaryPolicy::Exclusive;
+            assert!(
+                plan_interactions(&catalog, &state, &frame)
+                    .unwrap()
+                    .next
+                    .previous_inside
+                    .is_empty()
+            );
+            catalog.spec.interactables[0].boundary = BoundaryPolicy::Inclusive;
+            let mut actual = Vec::new();
+            for tick in 0..5 {
+                state.sim_tick = SimTick(tick);
+                if tick == 3 {
+                    frame.candidates.clear();
+                }
+                let plan = plan_interactions(&catalog, &state, &frame).unwrap();
+                if !plan.triggered.is_empty() {
+                    actual.push(tick);
+                }
+                state.interactions = plan.next;
+            }
+            assert_eq!(actual, expected);
+        }
+    }
+    #[test]
+    fn per_actor_press_spends_the_winning_token_once() {
+        let mut catalog = sample_catalog_asset();
+        let mut state = sample_gameplay_state();
+        let spec = &mut catalog.spec.interactables[0];
+        spec.mode = InteractionMode::Press;
+        spec.cooldown_scope = CooldownScope::PerActor;
+        let mut input = GameplayTickInput::default();
+        for (i, &actor) in state.actors.keys().enumerate() {
+            let seat = InputSeatId::new(i as u32);
+            input.interaction.actors.push(InteractionActor {
+                actor,
+                position: Position3::default(),
+                facing: FacingQ15::new(1, 0, 0).unwrap(),
+            });
+            input.input.seat_bindings.push((seat, actor));
+            input.input.edges.push(GameplayInputEdge {
+                seat,
+                action_id: spec.action_id.clone(),
+                phase: GameplayInputPhase::Started,
+                value: GameplayValue::ONE,
+            });
+        }
+        input.interaction.candidates.push(InteractionCandidate {
+            target: input.interaction.actors[0].actor.entity,
+            template: spec.id.clone(),
+            volume: spec.volume,
+            enabled: true,
+        });
+        let out = step_tick(&catalog, &mut state, &input).unwrap();
+        assert_eq!(out.prompts.len(), 2);
+        assert!(state.input.seats.values().all(|q| q.is_empty()));
+        assert_eq!(state.interactions.consumed_one_shots.len(), 2);
+    }
 }
