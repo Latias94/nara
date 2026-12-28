@@ -1,10 +1,8 @@
 use nara_render_core::gpu::{GpuAllocation, GpuAllocationId, PhysicalImageRevision};
+use nara_render_settings::{GpuByteBudget, GpuByteReservation};
 use std::{
     collections::{HashMap, hash_map::Entry},
-    sync::{
-        Arc, OnceLock,
-        atomic::{AtomicU64, Ordering},
-    },
+    sync::{Arc, OnceLock},
 };
 
 #[cfg(all(test, not(target_family = "wasm")))]
@@ -38,63 +36,6 @@ const MAX_MATERIAL_BINDINGS: usize = 1024;
 const SCALAR_ATLAS_BINDING: u32 = 10;
 const SCALAR_ATLAS_BYTES: u64 =
     nara_render_core::gpu::RenderMemoryBudget::DEFAULT_DESKTOP_SCALAR_ATLAS_BUDGET_BYTES;
-
-/// Dynamic GPU byte budget whose limit can shrink or grow at runtime while preserving the
-/// exact balance of all outstanding and in-flight [`DynamicByteReservation`] tokens.
-struct DynamicByteBudget {
-    limit: u64,
-    used: Arc<AtomicU64>,
-}
-
-impl DynamicByteBudget {
-    fn new(limit: u64) -> Self {
-        Self {
-            limit,
-            used: Arc::default(),
-        }
-    }
-
-    const fn limit(&self) -> u64 {
-        self.limit
-    }
-
-    fn set_limit(&mut self, limit: u64) {
-        self.limit = limit;
-    }
-
-    fn used(&self) -> u64 {
-        self.used.load(Ordering::Relaxed)
-    }
-
-    fn reserve(&self, bytes: u64) -> Option<DynamicByteReservation> {
-        self.used
-            .try_update(Ordering::Relaxed, Ordering::Relaxed, |used| {
-                used.checked_add(bytes).filter(|&next| next <= self.limit)
-            })
-            .ok()?;
-        Some(DynamicByteReservation(Arc::new(DynamicReservedBytes {
-            bytes,
-            used: Arc::clone(&self.used),
-        })))
-    }
-}
-
-#[derive(Clone)]
-struct DynamicByteReservation(
-    #[expect(dead_code, reason = "RAII guard holding reservation alive until drop")]
-    Arc<DynamicReservedBytes>,
-);
-
-struct DynamicReservedBytes {
-    bytes: u64,
-    used: Arc<AtomicU64>,
-}
-
-impl Drop for DynamicReservedBytes {
-    fn drop(&mut self) {
-        self.used.fetch_sub(self.bytes, Ordering::Relaxed);
-    }
-}
 
 #[derive(Clone, Copy, PartialEq, Eq)]
 enum FallbackTexture {
@@ -253,7 +194,7 @@ pub(super) struct ImageBindings {
     packer: Option<ScalarPacker>,
     packed: HashMap<ScalarImages, PackedScalars>,
     pending: HashMap<ScalarImages, (TargetEncoder, PackedScalars)>,
-    scalar_budget: DynamicByteBudget,
+    scalar_budget: GpuByteBudget,
     #[cfg(test)]
     pub(super) mtoon_buffers_created: usize,
     #[cfg(test)]
@@ -305,7 +246,7 @@ impl ImageBindings {
             packer: None,
             packed: HashMap::new(),
             pending: HashMap::new(),
-            scalar_budget: DynamicByteBudget::new(SCALAR_ATLAS_BYTES),
+            scalar_budget: GpuByteBudget::new(SCALAR_ATLAS_BYTES),
             #[cfg(test)]
             mtoon_buffers_created: 0,
             #[cfg(test)]
@@ -414,7 +355,7 @@ impl ImageBindings {
         &mut self,
         bytes: u64,
         frame: u64,
-    ) -> Result<DynamicByteReservation, WgpuRenderError> {
+    ) -> Result<GpuByteReservation, WgpuRenderError> {
         if bytes <= self.scalar_budget.limit() {
             loop {
                 if let Some(reservation) = self.scalar_budget.reserve(bytes) {
@@ -878,7 +819,7 @@ struct PackedScalars {
     view: wgpu::TextureView,
     residency: Arc<GpuAllocation>,
     used: u64,
-    reservation: DynamicByteReservation,
+    reservation: GpuByteReservation,
 }
 
 struct ScalarPacker {
@@ -954,7 +895,7 @@ impl ScalarPacker {
         views: &HashMap<ImageContentHash, wgpu::TextureView>,
         layout: ScalarLayout,
         size: wgpu::Extent3d,
-        reservation: DynamicByteReservation,
+        reservation: GpuByteReservation,
     ) -> Result<PackedScalars, WgpuRenderError> {
         const PARAM_BYTES: u64 = 32;
         let alignment =

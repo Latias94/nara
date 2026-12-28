@@ -2,13 +2,12 @@ use crate::gpu::screen_lighting::{INDIRECT_FORMAT as FORMAT, NEUTRAL_INDIRECT};
 use crate::shader::builtin::GTAO;
 use bytemuck::{Pod, Zeroable};
 use nara_core::{Mat4, Vec3};
-use nara_render_core::gpu::{GpuAllocationId, ResidencyBindGroupCache};
+use nara_render_core::gpu::{GpuAllocationId, LayoutEntries};
 use nara_render_core::{
-    Extent2d, ExtractedView, RenderViewId, ViewportRect,
+    Extent2d, ExtractedView, ViewportRect,
     gpu::{
         BindGroupKind, GraphTexture, PooledTextureDescriptor, RenderPassContext, RenderTargetView,
-        ViewTemporalContext, WgpuRenderError, begin_color_pass, bind_group, buffer_binding,
-        texture_binding,
+        ViewTemporalContext, WgpuRenderError, begin_color_pass, buffer_binding, texture_binding,
     },
 };
 
@@ -52,27 +51,19 @@ pub(super) const fn normal_descriptor(extent: Extent2d) -> PooledTextureDescript
     PooledTextureDescriptor::target(extent, NORMAL_FORMAT)
 }
 
-#[derive(Clone, Hash, PartialEq, Eq)]
-struct GtaoEvalKey {
+pub(super) struct Evaluation {
     uniform: wgpu::Buffer,
-    depth: wgpu::TextureView,
-    history: [wgpu::TextureView; 3],
-}
-
-#[derive(Clone, Hash, PartialEq, Eq)]
-struct GtaoBlurKey {
-    uniform: wgpu::Buffer,
-    depth: wgpu::TextureView,
-    raw: wgpu::TextureView,
+    uniform_alloc: GpuAllocationId,
+    extent: Extent2d,
 }
 
 pub(super) struct GtaoPipelines {
     shader: wgpu::ShaderModule,
     cache: Option<wgpu::PipelineCache>,
     variants: [Option<(wgpu::RenderPipeline, wgpu::BindGroupLayout)>; 2],
-    evaluate_groups: ResidencyBindGroupCache<GtaoEvalKey>,
-    blur_groups: ResidencyBindGroupCache<GtaoBlurKey>,
-    pending: Option<(RenderViewId, wgpu::Buffer, GpuAllocationId, Extent2d)>,
+    evaluate_groups: PassBindings,
+    blur_groups: PassBindings,
+
     history: Option<history::OpaqueHistory>,
 }
 
@@ -95,7 +86,7 @@ impl GtaoPipelines {
             variants: Default::default(),
             evaluate_groups: Default::default(),
             blur_groups: Default::default(),
-            pending: None,
+
             history: None,
         }
     }
@@ -131,10 +122,6 @@ impl GtaoPipelines {
         }
     }
 
-    pub(super) fn clear_pending(&mut self) {
-        self.pending = None;
-    }
-
     /// Estimates ambient visibility from single-sample reverse-Z depth.
     pub(super) fn evaluate(
         &mut self,
@@ -147,8 +134,7 @@ impl GtaoPipelines {
             RenderTargetView<'_>,
         ),
         neutral: &wgpu::TextureView,
-    ) -> Result<SsilHistoryAdmission, WgpuRenderError> {
-        self.clear_pending();
+    ) -> Result<(SsilHistoryAdmission, Evaluation), WgpuRenderError> {
         let extent = raw_extent(view.viewport, depth.extent, ao);
         validate_viewport(view.viewport, depth.extent)?;
         if raw.extent != extent || raw.format != FORMAT || depth.format != DEPTH_FORMAT {
@@ -207,13 +193,17 @@ impl GtaoPipelines {
         )?;
         self.prewarm(context.device, 0);
         let (pipeline, layout) = self.variants[0].as_ref().expect("prepared GTAO pipeline");
-        let key = GtaoEvalKey {
-            uniform: uniform.clone(),
-            depth: depth.view.clone(),
-            history: history.clone(),
-        };
-        let binding = self.evaluate_groups.optional(
-            key,
+        let entries = [
+            buffer_binding(0, &uniform, 0, VIEW_SIZE),
+            texture_binding(1, depth.view),
+            texture_binding(3, &history[0]),
+            texture_binding(4, &history[1]),
+            texture_binding(5, &history[2]),
+        ];
+        let binding = self.evaluate_groups.group(
+            context.device,
+            layout,
+            (BindGroupKind::Other, EVALUATE, &entries),
             [
                 Some(uniform_alloc),
                 depth_alloc,
@@ -221,16 +211,6 @@ impl GtaoPipelines {
                 history_residencies[1],
                 history_residencies[2],
             ],
-            || {
-                let entries = [
-                    buffer_binding(0, &uniform, 0, VIEW_SIZE),
-                    texture_binding(1, depth.view),
-                    texture_binding(3, &history[0]),
-                    texture_binding(4, &history[1]),
-                    texture_binding(5, &history[2]),
-                ];
-                bind_group(context.device, EVALUATE, layout, &entries)
-            },
         );
         record_bound(
             context,
@@ -243,9 +223,14 @@ impl GtaoPipelines {
             &binding,
             raw,
         );
-        // The graph records evaluate and then blur before advancing to the next view.
-        self.pending = Some((view.id, uniform, uniform_alloc, extent));
-        Ok(admission)
+        Ok((
+            admission,
+            Evaluation {
+                uniform,
+                uniform_alloc,
+                extent,
+            },
+        ))
     }
 
     /// Filters visibility against the same depth, writing the input for indirect PBR lighting.
@@ -256,32 +241,26 @@ impl GtaoPipelines {
         (depth, depth_alloc): (RenderTargetView<'_>, Option<GpuAllocationId>),
         (raw, raw_alloc): (RenderTargetView<'_>, Option<GpuAllocationId>),
         filtered: RenderTargetView<'_>,
+        Evaluation {
+            uniform,
+            uniform_alloc,
+            extent,
+        }: Evaluation,
     ) -> Result<(), WgpuRenderError> {
-        let (_, uniform, uniform_alloc, extent) = self
-            .pending
-            .take()
-            .filter(|(id, ..)| *id == view.id)
-            .ok_or(WgpuRenderError::InvalidTarget(
-                "3D GTAO blur requires evaluation of the same view",
-            ))?;
         validate_attachments(view.viewport, depth, raw, extent, filtered)?;
         self.prewarm(context.device, 1);
         let (pipeline, layout) = self.variants[1].as_ref().expect("prepared GTAO pipeline");
-        let key = GtaoBlurKey {
-            uniform: uniform.clone(),
-            depth: depth.view.clone(),
-            raw: raw.view.clone(),
-        };
-        let binding =
-            self.blur_groups
-                .optional(key, [Some(uniform_alloc), depth_alloc, raw_alloc], || {
-                    let entries = [
-                        buffer_binding(0, &uniform, 0, VIEW_SIZE),
-                        texture_binding(1, depth.view),
-                        texture_binding(2, raw.view),
-                    ];
-                    bind_group(context.device, BLUR, layout, &entries)
-                });
+        let entries = [
+            buffer_binding(0, &uniform, 0, VIEW_SIZE),
+            texture_binding(1, depth.view),
+            texture_binding(2, raw.view),
+        ];
+        let binding = self.blur_groups.group(
+            context.device,
+            layout,
+            (BindGroupKind::Other, BLUR, &entries),
+            [Some(uniform_alloc), depth_alloc, raw_alloc],
+        );
         record_bound(
             context,
             (pipeline, BLUR, wgpu::LoadOp::Clear(NEUTRAL_INDIRECT)),
@@ -521,15 +500,15 @@ fn layout_entries(fragment: &str) -> Vec<wgpu::BindGroupLayoutEntry> {
     let stage = wgpu::ShaderStages::FRAGMENT;
     let uniform = wgpu::BufferBindingType::Uniform;
     let depth = depth_texture_entry(1, wgpu::TextureViewDimension::D2);
-    let texture = |binding| wgpu::BindGroupLayoutEntry {
-        binding,
-        visibility: stage,
-        ty: wgpu::BindingType::Texture {
-            sample_type: wgpu::TextureSampleType::Float { filterable: false },
-            view_dimension: wgpu::TextureViewDimension::D2,
-            multisampled: false,
-        },
-        count: None,
+    let texture = |binding| {
+        LayoutEntries(stage).at(
+            binding,
+            LayoutEntries::sampled(
+                wgpu::TextureSampleType::Float { filterable: false },
+                wgpu::TextureViewDimension::D2,
+                false,
+            ),
+        )
     };
     let view = buffer_entry::<GtaoView>(0, stage, uniform);
     match fragment {

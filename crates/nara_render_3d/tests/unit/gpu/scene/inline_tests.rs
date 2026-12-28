@@ -113,7 +113,7 @@ fn negative_joints_can_blend_into_positive_winding() {
         GlobalTransform::IDENTITY,
         InheritedVisibility::VISIBLE,
     ));
-    let mut scene = Scene::default();
+    let mut scene = SceneWorld::default();
     scene.instances.sync(&world, &LodViews::default());
 
     assert!(scene.instances.draws[0].double_sided);

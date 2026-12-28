@@ -1,5 +1,5 @@
 use nara_render_core::{
-    ExtractedView, ViewLoadOp,
+    ExtractedView,
     gpu::{
         GraphResourceKey, RenderPassContext, SubmissionPassContext, ViewFrameContext3d,
         ViewPassResources, ViewStepId, WgpuRenderError, begin_color_pass, begin_raster_pass,
@@ -45,8 +45,9 @@ impl Gpu3dPass {
         if let Some(metadata) = context.view_frame_context_3d(view.id) {
             return Ok(*metadata);
         }
-        let camera = self.draws.view(view.id)?.camera;
-        let settings = self.scene.target.views.get(&view.id);
+        let capture = self.target_captures.active();
+        let camera = capture.draws.view(view.id)?.camera;
+        let settings = capture.scene.views.get(&view.id);
         let attachment_extent = context.target.extent;
         let temporal =
             super::scene::prepare_temporal(camera, context, view, attachment_extent, settings);
@@ -61,9 +62,9 @@ impl Gpu3dPass {
         let jitter = self.view_jitters.get(view.id).unwrap_or_default();
         let viewport = view.viewport;
         let (bounds, _) = super::scene::scene_viewport(viewport, attachment_extent);
-        let lighting = self.scene.feature_lighting(view.id);
+        let lighting = capture.scene.feature_lighting(view.id);
         let (fog_color, fog_params, fog_mode) =
-            self.scene.view_fog(view.id, camera).metadata_fields();
+            capture.scene.view_fog(view.id, camera).metadata_fields();
         let origin = camera.relative_origin(settings.and_then(|settings| settings.camera_position));
         let projection = jitter.raster_clip(super::scene::post_projection(camera, settings));
         let current = jitter.raster_clip(camera.relative_clip(origin));
@@ -107,11 +108,12 @@ impl Gpu3dPass {
         if step == schedule::FEATURE_SCRATCH {
             return Ok(());
         }
+        let capture = self.target_captures.for_recording(context.frame.target())?;
         let metadata = self.prepare_view_metadata(context, view)?;
         let temporal = metadata.temporal;
         if step == schedule::AUTO_EXPOSURE {
-            let settings = self.scene.views.get(&view.id);
-            let color = pass.read(GraphResourceKey::SCENE_COLOR)?.target;
+            let settings = capture.scene.views.get(&view.id);
+            let color = pass.read(GraphResourceKey::SCENE_COLOR)?;
             if let Some(exposure) = settings.and_then(|settings| settings.auto_exposure) {
                 context.record_scope("3d.auto_exposure", |context| {
                     self.device_data(context.gpu_context())?
@@ -119,7 +121,7 @@ impl Gpu3dPass {
                         .get_or_insert_with(|| {
                             auto_exposure::Exposure::new(context.device, context.pipeline_cache())
                         })
-                        .record(context, view, color.view, temporal, exposure)
+                        .record(context, view, color, temporal, exposure)
                 })?;
             }
             return Ok(());
@@ -174,15 +176,18 @@ impl Gpu3dPass {
             );
             return Ok(());
         }
-        if !self.selected_for_target {
+        if !capture.selected {
             self.device_data(context.gpu_context())?;
             let gpu = self.gpu.as_mut().expect("3D device data initialized");
-            let mut requests = self.target_captures.requests().borrow_mut();
+            let capture = self.target_captures.active_mut();
+            let scene = self.scene.view(&capture.scene);
+            let mut requests = capture.material_requests.borrow_mut();
             gpu.pipelines.probe_demands(requests.probes.drain());
-            requests.finish(&self.scene);
+            requests.finish(&scene);
             let fallback = gpu.pipelines.select_groups(
                 &requests,
-                &self.scene,
+                &mut capture.selection,
+                &scene,
                 context,
                 &mut gpu.images,
                 self.frame,
@@ -192,17 +197,18 @@ impl Gpu3dPass {
                 self.prepare_fallbacks(context.gpu_context(), fallback)?;
             }
             let gpu = self.gpu.as_mut().expect("3D device data initialized");
-            self.draws
-                .select_materials(&self.scene, |entity, material| {
-                    gpu.pipelines.frame_material(entity, material)
-                });
+            let capture = self.target_captures.active_mut();
+            let scene = self.scene.view(&capture.scene);
+            capture.draws.select_materials(&scene, |entity, material| {
+                gpu.pipelines.frame_material(entity, material)
+            });
             super::gpu_driven::record_counts(
                 &mut self.driven,
                 context.frame,
-                &self.draws,
-                &self.scene,
+                &capture.draws,
+                &scene,
             );
-            self.selected_for_target = true;
+            capture.selected = true;
         }
         if step == schedule::PROBE_CAPTURE {
             self.gpu
@@ -211,22 +217,25 @@ impl Gpu3dPass {
                 .pipelines
                 .view_specialization = self
                 .target_captures
-                .requests()
+                .active()
+                .material_requests
                 .borrow()
                 .probe_specialization;
             return self.record_probe_capture(context, pass, temporal.time_seconds);
         }
-        let batches = self.draws.view(view.id)?;
-        let settings = self.scene.target.views.get(&view.id);
-        let samples = settings.map_or(MsaaSamples::Off, |view| view.samples);
-        let transparent = self.has_transparency(batches);
+        let capture = self.target_captures.active_mut();
+        let batches = capture.draws.view(view.id)?;
+        let settings = capture.scene.views.get(&view.id);
         let active_cascades = batches.shadows.cascades.as_ref();
-        let shared_plans = self.shared_plans.get_mut();
-        let shared_plan = shared_plans
-            .get(&view.id)
+        let plans = capture.plans.get_mut();
+        let plan = plans
+            .get_mut(&view.id)
             .ok_or(WgpuRenderError::InvalidTarget("missing 3D view plan"))?;
+        let topology = plan.topology;
+        let samples = topology.color.samples;
+        let shared_plan = &mut plan.shared;
         let [opaque, before, composite, after] = shared_plan.stages;
-        let mrt = shared_plan.mrt;
+
         self.gpu
             .as_mut()
             .expect("3D device data initialized")
@@ -235,19 +244,8 @@ impl Gpu3dPass {
             .metadata
             .get::<super::pipeline::ResolvedLighting>()
             .expect("planned mesh lighting");
-        let has_decals = batches.has_decal_receivers(opaque.active)
-            && self
-                .effects
-                .as_ref()
-                .is_some_and(|effects| effects.has_decals(&batches.visibility, &batches.frustum));
-        let before_transparent = before.active || composite.active;
-        let after_transparent = after.active;
-        let feature_depth = shared_plan.stages.iter().any(|stage| stage.depth_prepass);
-        let continues_color = !batches.mtoon_outlines.is_empty()
-            || !batches.scene_color_opaque().is_empty()
-            || before_transparent
-            || transparent
-            || after_transparent;
+
+        let feature_depth = topology.steps.feature_depth;
         if step == schedule::DEPTH && batches.opaque().is_empty() && !feature_depth {
             begin_depth_pass(
                 context.encoder,
@@ -257,7 +255,7 @@ impl Gpu3dPass {
             return Ok(());
         }
 
-        let feature_lighting = self.scene.feature_lighting(view.id);
+        let feature_lighting = capture.scene.feature_lighting(view.id);
         let jitter = self.view_jitters.get(view.id).unwrap_or_default();
         let motion_inputs = || {
             motion::MotionInputs::new(
@@ -265,7 +263,7 @@ impl Gpu3dPass {
                 settings,
                 jitter,
                 temporal,
-                self.wind.at_time(temporal.time_seconds),
+                capture.wind.at_time(temporal.time_seconds),
             )
         };
         if step == schedule::MOTION_BACKGROUND {
@@ -290,8 +288,9 @@ impl Gpu3dPass {
                 .transpose()?
                 .map(|output| output.target);
             let depth = pass.read(texture::DEPTH)?;
-            let excluded = batches
-                .has_decal_exclusions
+            let excluded = topology
+                .steps
+                .decal_exclusions
                 .then(|| pass.read(texture::DECAL_EXCLUSIONS))
                 .transpose()?;
             let effects = self.effects.as_mut().expect("planned decal effects");
@@ -303,7 +302,7 @@ impl Gpu3dPass {
                     view,
                     visibility: &batches.visibility,
                     jitter,
-                    fog: self.scene.view_fog(view.id, batches.camera),
+                    fog: capture.scene.view_fog(view.id, batches.camera),
                     frame: self.frame,
                 },
                 DecalTargets3d {
@@ -311,7 +310,7 @@ impl Gpu3dPass {
                     depth_residency: depth.allocation_id,
                     color: pass.write(texture::COLOR)?.target,
                     resolve,
-                    preserve_color: continues_color,
+                    preserve_color: topology.color.preserve_decal_color,
                     excluded: excluded.as_ref().map(|read| read.target),
                     excluded_residency: excluded.and_then(|read| read.allocation_id),
                 },
@@ -331,11 +330,11 @@ impl Gpu3dPass {
             .expect("3D wind texture initialized");
         let stage = schedule::feature_stage(step);
         let cloud_shadow = shared_plan.metadata.get::<ProjectedLightMask>().is_some();
-        let shared_plan = shared_plans.get_mut(&view.id).expect("planned view");
+
         if shared_plan.metadata.get::<WindField3d>().is_none() {
             shared_plan
                 .metadata
-                .insert(wind_noise.view(self.wind.at_time(temporal.time_seconds)));
+                .insert(wind_noise.view(capture.wind.at_time(temporal.time_seconds)));
             if let Some(mask) = shared_plan.metadata.get::<ProjectedLightMask>().copied() {
                 shared_plan
                     .metadata
@@ -354,7 +353,7 @@ impl Gpu3dPass {
             camera: batches.camera,
             samples,
             lighting: feature_lighting,
-            fog_uniform: bytemuck::cast(self.scene.view_fog(view.id, batches.camera)),
+            fog_uniform: bytemuck::cast(capture.scene.view_fog(view.id, batches.camera)),
             active_cascades,
         };
         if let Some((output, label, _)) = schedule::SURFACES
@@ -414,23 +413,7 @@ impl Gpu3dPass {
             schedule::ATLAS => Some(FeatureHook::LocalShadow),
             schedule::CULL_MAIN => Some(FeatureHook::Cull),
             schedule::MOTION | schedule::MOTION_INPUTS => Some(FeatureHook::Motion),
-            schedule::TRANSPARENT_Z_WRITE => Some(FeatureHook::Transparent),
-            schedule::TRANSPARENT_PRE_OIT if batches.transparent_z_write().is_empty() => {
-                Some(FeatureHook::Transparent)
-            }
-            schedule::OIT_ACCUM
-                if batches.transparent_z_write().is_empty()
-                    && !batches.has_pre_oit_transparent() =>
-            {
-                Some(FeatureHook::Transparent)
-            }
-            schedule::TRANSPARENT
-                if batches.transparent_z_write().is_empty()
-                    && !batches.has_pre_oit_transparent()
-                    && batches.oit().is_empty() =>
-            {
-                Some(FeatureHook::Transparent)
-            }
+            _ if topology.first_transparent == Some(step) => Some(FeatureHook::Transparent),
             _ => None,
         };
         if let Some(hook) = input_hook {
@@ -510,30 +493,21 @@ impl Gpu3dPass {
             return Ok(());
         }
         let late_stage = match step {
-            schedule::BEFORE_TRANSPARENT => Some((
-                "nara_3d_before_transparent",
-                before,
-                !composite.active && !transparent && !after_transparent,
-            )),
-            schedule::OPAQUE_COMPOSITE => Some((
-                "nara_3d_opaque_composite",
-                composite,
-                !transparent && !after_transparent,
-            )),
-            schedule::AFTER_TRANSPARENT => Some(("nara_3d_after_transparent", after, true)),
+            schedule::BEFORE_TRANSPARENT => Some(("nara_3d_before_transparent", before)),
+            schedule::OPAQUE_COMPOSITE => Some(("nara_3d_opaque_composite", composite)),
+            schedule::AFTER_TRANSPARENT => Some(("nara_3d_after_transparent", after)),
             _ => None,
         };
-        if let Some(((label, needs, final_color), stage)) = late_stage.zip(stage) {
+        if let Some(((label, needs), stage)) = late_stage.zip(stage) {
             let features = &mut self.features[stage as usize];
             let gpu = self.gpu.as_mut().expect("3D device data initialized");
             let scene_lighting = if needs.scene_lighting {
                 let key = super::pipeline::PbrViewLayoutKey::LIT;
-                let bindings =
-                    gpu.color_bindings
-                        .as_ref()
-                        .ok_or(WgpuRenderError::InvalidTarget(
-                            "3D feature stage requires scene lighting bindings",
-                        ))?;
+                let bindings = plan.recording.color.get_mut().as_ref().ok_or(
+                    WgpuRenderError::InvalidTarget(
+                        "3D feature stage requires scene lighting bindings",
+                    ),
+                )?;
                 Some((gpu.pipelines.view_layout(key), bindings.groups.get(key)?))
             } else {
                 None
@@ -543,7 +517,7 @@ impl Gpu3dPass {
                 view,
                 active_cascades.is_some(),
             ) {
-                let data = self
+                let data = capture
                     .uploaded
                     .as_ref()
                     .ok_or(WgpuRenderError::InvalidTarget(
@@ -563,7 +537,7 @@ impl Gpu3dPass {
                         .staged(view.id)
                         .filter(|_| needs.cascades || needs.scene_lighting)
                         .map(|cache| &*cache.depth),
-                    resolves: samples == MsaaSamples::X4 && final_color,
+                    resolves: topology.feature_resolves(step),
                     read_only_depth: step == schedule::OPAQUE_COMPOSITE,
                     scene_lighting,
                     light_cookies,
@@ -576,14 +550,15 @@ impl Gpu3dPass {
             // no mesh batches of their own to trigger a material layout change.
             if step == schedule::OPAQUE_COMPOSITE
                 && pass.has_write(crate::AtmosphereLut::TEXTURE)
-                && let Some(bindings) = gpu.color_bindings.as_mut()
+                && let Some(bindings) = plan.recording.color.get_mut().as_mut()
             {
                 bindings.set_fog(pass.write(crate::AtmosphereLut::TEXTURE)?);
                 if batches.shadows.feature_lighting {
                     bindings.ensure_lit(
                         context,
                         &gpu.pipelines,
-                        self.uploaded
+                        capture
+                            .uploaded
                             .as_ref()
                             .ok_or(WgpuRenderError::InvalidTarget("missing atmosphere view"))?,
                         view.id,
@@ -620,7 +595,11 @@ impl Gpu3dPass {
                     &mut self.driven,
                     context,
                     (view, samples),
-                    (batches, &self.scene, &self.draws.instances),
+                    (
+                        batches,
+                        &self.scene.view(&capture.scene),
+                        &capture.draws.instances,
+                    ),
                     &mut gpu.vertex_scratch,
                 );
             }
@@ -656,7 +635,7 @@ impl Gpu3dPass {
                     let fallback = gpu.screen_fallbacks.get_or_insert_with(|| {
                         crate::ScreenLightingFallbacks::new(context.device, context.queue)
                     });
-                    let admission = pipelines.evaluate(
+                    let (admission, evaluation) = pipelines.evaluate(
                         context,
                         (view, jitter, temporal),
                         (
@@ -666,6 +645,7 @@ impl Gpu3dPass {
                         (depth, depth_alloc, output),
                         &fallback.indirect,
                     )?;
+                    plan.recording.gtao = Some(evaluation);
                     if let Some(status) = self.gi.pending.get_mut(&view.id) {
                         status.ssil_active = admission == SsilHistoryAdmission::Reserved;
                         if admission == SsilHistoryAdmission::Exhausted {
@@ -681,6 +661,12 @@ impl Gpu3dPass {
                         (depth, depth_alloc),
                         (raw_res.target, raw_res.allocation_id),
                         output,
+                        plan.recording
+                            .gtao
+                            .take()
+                            .ok_or(WgpuRenderError::InvalidTarget(
+                                "3D GTAO blur requires evaluation of the same view",
+                            ))?,
                     )
                 };
             }
@@ -711,8 +697,8 @@ impl Gpu3dPass {
                     .write(texture::ENVIRONMENT_BAKE)?
                     .texture
                     .ok_or(WgpuRenderError::DeviceLost)?;
-                let environments = self.scene.environments(context.device, Some(&gpu.ibl));
-                for source in self.scene.environment_sources(environments) {
+                let environments = capture.scene.environments(context.device, Some(&gpu.ibl));
+                for source in capture.scene.environment_sources(environments) {
                     gpu.ibl
                         .bake(context, source, scratch, environments.keys())?;
                 }
@@ -752,9 +738,10 @@ impl Gpu3dPass {
                             .has_write(texture::VELOCITY)
                             .then(|| pass.write(texture::VELOCITY).map(|texture| texture.target))
                             .transpose()?,
-                        motion: gpu
+                        motion: plan
+                            .recording
                             .motion
-                            .prepared
+                            .get_mut()
                             .as_ref()
                             .map(|geometry| (geometry.view(), geometry.residency())),
                     },
@@ -777,7 +764,7 @@ impl Gpu3dPass {
                 } else {
                     SurfaceReplay::Normals
                 };
-                return gpu.resolve_surface_replay(context, view, pass, output, self.frame);
+                return gpu.resolve_surface_replay(context, view, pass, output);
             }
             schedule::OUTLINE_CLEAR => {
                 gpu.raster_msaa(context.device).clear_outline(
@@ -813,86 +800,72 @@ impl Gpu3dPass {
             return Ok(());
         }
 
-        if self.uploaded.is_none() {
+        if capture.uploaded.is_none() {
             self.motion.prepare_morphs(
                 context,
-                &self.scene.target.views,
+                &capture.scene.views,
                 &mut self.scene.instances,
-                &self.draws,
+                &capture.draws,
             )?;
             gpu.lightmaps.prepare(
                 context,
                 &mut self.scene.instances,
                 self.lightmap_views.get_mut(),
             );
-            let environments = self.scene.environments(context.device, Some(&gpu.ibl));
+            let environments = capture.scene.environments(context.device, Some(&gpu.ibl));
             for request in environments.captures() {
                 gpu.ibl
                     .restore_capture(context, request.key(), environments.keys())?;
             }
             let instances = gpu.instances.upload(context, &mut self.scene.instances)?;
-            self.uploaded = Some(FrameData::upload(
+            capture.uploaded = Some(FrameData::upload(
                 context,
                 &gpu.pipelines,
                 (
-                    &self.scene,
+                    &self.scene.view(&capture.scene),
                     &gpu.lightmaps,
                     &gpu.ibl,
                     self.effects
                         .as_ref()
                         .map_or(&[][..], |e| e.lit_decals_snapshot()),
                 ),
-                &self.draws,
+                &capture.draws,
                 &mut self.light_clusters,
                 &mut self.upload_bytes,
                 (
                     instances,
                     &mut gpu.geometry,
-                    wind_noise.view(self.wind.at_time(temporal.time_seconds)),
-                    |view| shared_plans.get(&view.id).map(|plan| &plan.metadata),
+                    wind_noise.view(capture.wind.at_time(temporal.time_seconds)),
+                    |view| plans.get(&view.id).map(|plan| &plan.shared.metadata),
                 ),
             )?);
         }
-        let data = self
+        let data = capture
             .uploaded
             .as_ref()
             .ok_or(WgpuRenderError::InvalidTarget(
                 "3D view requires uploaded frame data",
             ))?;
-        let first = context.frame.views().first().map(|v| v.id);
-        let seed_prior = matches!(view.load, ViewLoadOp::Load)
-            || (matches!(view.load, ViewLoadOp::ClearViewport(_)) && first != Some(view.id));
+        let plan = plans.get_mut(&view.id).expect("planned view");
+        let scene = self.scene.view(&capture.scene);
         let record = ViewRecord {
             indirect: None,
             pool: None,
             csm: None,
-            scene: &self.scene,
+            scene: &scene,
             batches,
-            draw_indices: &self.draws.instances,
+            draw_indices: &capture.draws.instances,
             data,
             view,
             background,
             samples,
-            before_transparent,
-            transparent,
-            after_transparent,
+            plan: &plan.topology,
+            recording: &plan.recording,
             after_opaque_needs_cascades: opaque.cascades,
-            after_opaque: opaque.active,
-            has_decals,
             cloud_shadow,
-            mrt,
-            surface_replay: ((samples == MsaaSamples::X4
-                && self.normal_views.contains(&view.id)
-                && batches.shading != crate::CameraShading3d::Wireframe)
-                || settings.is_some_and(|settings| settings.ssr))
-                && !batches.all_opaque().is_empty(),
-            seed_prior,
             frame: self.frame,
         };
-        let extensions = &mut shared_plans
-            .get_mut(&view.id)
-            .expect("planned view")
-            .metadata;
+        let extensions = &mut plan.shared.metadata;
         let mut phases = self.features.each_mut().map(Vec::as_mut_slice);
         if matches!(step, schedule::CSM | schedule::ATLAS) {
             let hooks = (feature_base, &mut phases[..], extensions);
@@ -905,7 +878,7 @@ impl Gpu3dPass {
                 &mut self.csm,
             );
         }
-        let indirect = (batches.indirect_arguments != 0
+        let indirect = (topology.steps.indirect
             && matches!(
                 step,
                 schedule::DEPTH
@@ -964,7 +937,11 @@ impl Gpu3dPass {
             schedule::OPAQUE => {
                 gpu.record_opaque(context, record, pass, feature_base, phases[0], extensions)?;
                 if let Some(status) = self.gi.pending.get_mut(&view.id)
-                    && let Some(index) = self.scene.view_order.iter().position(|&id| id == view.id)
+                    && let Some(index) = capture
+                        .scene
+                        .view_order
+                        .iter()
+                        .position(|&id| id == view.id)
                 {
                     status.ambient_cube_grids = gpu.probe_buffer.ambient_counts[index];
                     if gpu.probe_buffer.ambient_dropped & (1 << index) != 0 {
@@ -976,40 +953,33 @@ impl Gpu3dPass {
                     context.frame,
                     view.id,
                     &self.scene.instances,
-                    Some((batches, &self.draws.instances)),
+                    Some((batches, &capture.draws.instances)),
                 );
                 Ok(())
             }
             schedule::MTOON_OUTLINE => gpu.record_mtoon_outline(context, record, pass),
             schedule::SCENE_COLOR_OPAQUE => gpu.record_scene_color_opaque(context, record, pass),
             schedule::TRANSPARENT_Z_WRITE => {
-                let later_transparent = batches.has_pre_oit_transparent()
-                    || !batches.oit().is_empty()
-                    || batches.has_sorted()
-                    || self
-                        .effects
-                        .as_ref()
-                        .is_some_and(|effects| effects.has_transparency(&batches.visibility));
-                gpu.record_transparent_z_write(context, record, pass, later_transparent)
+                gpu.record_transparent_z_write(context, record, pass, topology.later_transparent)
             }
             schedule::TRANSPARENT_PRE_OIT => gpu.record_transparent_pre_oit(context, record, pass),
             schedule::OIT_ACCUM => gpu.record_oit_accum(context, record, pass),
             schedule::TRANSPARENT => {
                 let effects = if let Some(effects) = &mut self.effects
-                    && effects.has_transparency(&batches.visibility)
+                    && topology.steps.transparency_effects
                 {
                     let depth = pass.read(texture::DEPTH)?;
                     let key = super::pipeline::PbrViewLayoutKey::LIT;
-                    let group =
-                        if self.draws.effect_lighting {
-                            let bindings = gpu.color_bindings.as_mut().ok_or(
-                                WgpuRenderError::InvalidTarget("missing transparent lighting"),
-                            )?;
-                            bindings.ensure_lit(context, &gpu.pipelines, data, view.id)?;
-                            Some(bindings.groups.get(key)?)
-                        } else {
-                            None
-                        };
+                    let mut color = record.recording.color.borrow_mut();
+                    let group = if capture.draws.effect_lighting {
+                        let bindings = color.as_mut().ok_or(WgpuRenderError::InvalidTarget(
+                            "missing transparent lighting",
+                        ))?;
+                        bindings.ensure_lit(context, &gpu.pipelines, data, view.id)?;
+                        Some(bindings.groups.get(key)?)
+                    } else {
+                        None
+                    };
                     effects.prepare_transparency(
                         context,
                         EffectView3d {
@@ -1018,7 +988,7 @@ impl Gpu3dPass {
                             view,
                             visibility: &batches.visibility,
                             jitter,
-                            fog: self.scene.view_fog(view.id, batches.camera),
+                            fog: capture.scene.view_fog(view.id, batches.camera),
                             frame: self.frame,
                         },
                         pass.write(texture::COLOR)?.target,

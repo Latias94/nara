@@ -53,8 +53,9 @@ impl RenderViewPass for SceneColorGraphProbe {
         step: nara_render_core::gpu::ViewStepId,
         graph: nara_render_core::gpu::ViewPassResources<'_>,
     ) -> Result<(), WgpuRenderError> {
-        let batches = self.renderer.draws.view(view.id)?;
-        let multisampled = self.renderer.scene.views[&view.id].samples == MsaaSamples::X4;
+        let batches = self.renderer.target_captures.active().draws.view(view.id)?;
+        let multisampled =
+            self.renderer.target_captures.active().scene.views[&view.id].samples == MsaaSamples::X4;
         let decals = self.renderer.has_decals(batches, false);
         if step == SCENE_COLOR_COPY
             || (multisampled && (step == DECALS || step == OPAQUE && !decals))

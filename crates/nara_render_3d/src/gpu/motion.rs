@@ -1,5 +1,7 @@
 use super::schedule::texture;
-use nara_render_core::gpu::{GpuAllocationId, mesh_asset::MeshKey};
+use nara_render_core::gpu::{
+    DirtyRangePolicy, FrameUploadBuilder, GpuAllocationId, ResidentBuffer, mesh_asset::MeshKey,
+};
 use std::{collections::HashMap, ops::Range, sync::Arc};
 
 use crate::gpu::bindings::PassBindings;
@@ -21,7 +23,7 @@ use super::{
     DeviceData, DrawPass, ViewDraws, ViewRecord,
     batch::DrawBatch,
     custom_bindings::PreparedResourceKey,
-    frame::{Binding, append, append_storage, nonempty},
+    frame::Binding,
     instances::{DrawData, InstanceTable},
     pipeline::{DEPTH_FORMAT, Pipelines, RasterPipeline, depth_state},
     scene::{Matrix, ViewGeometry, ViewSettings},
@@ -50,7 +52,7 @@ pub(super) struct MotionFrame {
     previous_poses: Vec<DrawData>,
     revisions: Vec<u64>,
     previous_parameters: HashMap<super::instances::MaterialId, Arc<[u8]>>,
-    bytes: Vec<u8>,
+    payload: Option<FrameUploadBuilder>,
 }
 
 #[derive(Default)]
@@ -471,9 +473,12 @@ impl MotionFrame {
         self.previous_poses.resize(replay, DrawData::zeroed());
         self.revisions.resize(replay, 0);
         self.previous_parameters.clear();
-        self.bytes.clear();
+        let payload = self
+            .payload
+            .get_or_insert_with(|| FrameUploadBuilder::new(&context.device.limits()));
+        payload.clear();
         let uniform = MotionUniform::new(inputs, previous, draws.map_or(0, |(_, _, first)| first));
-        let uniform = append(&mut self.bytes, bytemuck::bytes_of(&uniform), 1)?;
+        let uniform = payload.push_uniform(&uniform)?.into();
         let mut replay_bytes = 0;
         let joints = if let Some((table, indices, _)) = draws {
             let mut rebuild = next.poses.len() != indices.len();
@@ -646,11 +651,10 @@ impl MotionFrame {
             } else {
                 let palette = previous.map_or(&[][..], |frame| frame.skin.matrices.as_slice());
                 replay_bytes = std::mem::size_of_val(palette);
-                Some(MotionPalette::Frame(append_storage(
-                    &mut self.bytes,
-                    nonempty(palette, &Matrix::zeroed()),
-                    &context.device.limits(),
-                )?))
+                let empty = [Matrix::zeroed()];
+                let slice =
+                    payload.push_storage(if palette.is_empty() { &empty } else { palette })?;
+                Some(MotionPalette::Frame(slice.into()))
             }
         } else {
             next.displacement = None;
@@ -666,7 +670,7 @@ impl MotionFrame {
                 wgpu::BufferUsages::empty()
             };
         let (buffer, residency) =
-            context.upload_buffer_with_allocation("3D motion frame", usage, &self.bytes)?;
+            context.upload_buffer_with_allocation("3D motion frame", usage, payload.bytes())?;
         self.pose_upload_bytes += replay_bytes;
         self.history
             .stage(context.frame, view, inputs.temporal, next);
@@ -684,7 +688,8 @@ impl MotionFrame {
 #[derive(Default)]
 struct PoseBuffer {
     used: u64,
-    buffer: Option<wgpu::Buffer>,
+    buffer: Option<ResidentBuffer>,
+    dirty: DirtyRangePolicy,
     mirror: PoseMirror,
 }
 
@@ -778,27 +783,26 @@ impl PoseBuffer {
         if bytes == 0 || bytes > limit {
             return Err(HISTORY_CAPACITY);
         }
-        if self
-            .buffer
-            .as_ref()
-            .is_none_or(|buffer| buffer.size() < bytes)
-        {
-            self.buffer = Some(context.create_buffer(&wgpu::BufferDescriptor {
-                label: Some("nara_3d_previous_poses"),
-                size: bytes.next_power_of_two().min(limit),
-                usage: wgpu::BufferUsages::STORAGE
-                    | wgpu::BufferUsages::COPY_DST
-                    | wgpu::BufferUsages::COPY_SRC,
-                mapped_at_creation: false,
-            }));
+        if self.buffer.is_none() {
+            // PoseMirror already bounds the span count and decides when to refresh
+            // the entire stream. Keep its byte counters exact.
+            self.dirty = DirtyRangePolicy::new(1.0);
+            self.buffer = Some(ResidentBuffer::new(
+                "nara_3d_previous_poses",
+                wgpu::BufferUsages::STORAGE | wgpu::BufferUsages::COPY_SRC,
+            )?);
+        }
+        let buffer = self.buffer.as_mut().ok_or(HISTORY_CAPACITY)?;
+        if buffer.capacity_bytes() < bytes {
             self.mirror.resident.clear();
             self.mirror.revisions.clear();
         }
-        let buffer = self.buffer.as_ref().unwrap();
         self.mirror.update(data, revisions, |offset, bytes| {
-            context.write_buffer(buffer, offset, bytes)
+            let start = offset as usize;
+            self.dirty.mark(start..start + bytes.len());
         })?;
-        Ok(buffer)
+        buffer.upload(context, data, &mut self.dirty)?;
+        buffer.buffer().ok_or(HISTORY_CAPACITY)
     }
 }
 
@@ -835,7 +839,6 @@ impl PoseMirror {
 
 #[derive(Default)]
 pub(super) struct MotionPipelines {
-    pub(super) prepared: Option<MotionGeometry>,
     poses: HashMap<(nara_render_core::RenderTarget, RenderViewId), PoseBuffer>,
     shader: Option<wgpu::ShaderModule>,
     fullscreen: [Option<(wgpu::RenderPipeline, wgpu::BindGroupLayout)>; 4],
@@ -854,7 +857,6 @@ type Residency = [Option<GpuAllocationId>; 2];
 
 impl MotionPipelines {
     pub(super) fn prune(&mut self, frame: u64) {
-        self.prepared = None;
         self.groups.begin_frame();
         self.poses
             .retain(|_, poses| frame.saturating_sub(poses.used) <= 3);
@@ -988,7 +990,7 @@ impl DeviceData {
         let batches = record.batches.all_opaque();
         let instances = instance_range(batches).map(|range| {
             (
-                &record.scene.instances,
+                record.scene.instances,
                 &record.draw_indices[range.start as usize..range.end as usize],
                 range.start,
             )
@@ -1123,7 +1125,7 @@ impl DeviceData {
         self.commands.clear();
         context.record_draw_calls(draws);
         if seed_mrt {
-            self.motion.prepared = Some(geometry);
+            *record.recording.motion.borrow_mut() = Some(geometry);
         }
         Ok(())
     }

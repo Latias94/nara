@@ -29,7 +29,7 @@ use crate::{MsaaSamples, sky::AtmosphereParams};
 use super::{
     DrawPass,
     batch::DrawLayer,
-    frame::PbrViewGroupKey,
+    bindings::PassBindings,
     ibl::VIEW_LAYOUT_ENTRIES,
     instances::{DrawAppearance, DrawData},
     material::{SurfaceData, stock_material_entries},
@@ -533,8 +533,8 @@ mod requests;
 mod view;
 
 use compiler::ReplayShaders;
-pub(super) use groups::{DrawPipeline, FrameMaterial};
-use groups::{GroupKey, MaterialState, TrackedGroup, ValidatedMaterial};
+pub(super) use groups::{DrawPipeline, FrameMaterial, MaterialSelection};
+use groups::{GroupKey, MaterialState, TrackedGroup};
 pub(super) use prewarm::{Concrete, ViewPrewarm, WarmCapacity, WarmPlan};
 pub use prewarm::{PsoPrewarmDemand, PsoPrewarmTarget};
 pub(super) use requests::MaterialRequests;
@@ -557,8 +557,7 @@ pub(super) struct Pipelines {
     transmission_layout: Option<wgpu::BindGroupLayout>,
     pub(super) scene_color_mips: nara_render_core::gpu::SceneColorMips,
     view_layouts: [OnceCell<wgpu::BindGroupLayout>; PbrViewLayoutKey::COUNT],
-    pub(super) view_groups: RefCell<HashMap<PbrViewGroupKey, (wgpu::BindGroup, u64)>>,
-    pub(super) view_group_frame: u64,
+    pub(super) view_groups: RefCell<PassBindings>,
     pub(super) sky_view_layout: wgpu::BindGroupLayout,
     pub(super) atmospheric_sky_layout: wgpu::BindGroupLayout,
     pub(super) geometry_layout: wgpu::BindGroupLayout,
@@ -576,7 +575,7 @@ pub(super) struct Pipelines {
     entries: PipelineCache,
     depth_entries: PipelineCache,
     promotions: HashMap<MaterialId, MaterialState>,
-    material_selection: HashMap<MaterialId, ValidatedMaterial>,
+    pub(super) material_selection: Option<std::sync::Arc<MaterialSelection>>,
     groups: HashMap<GroupKey, TrackedGroup>,
     pending_groups: Vec<GroupKey>,
     pub(super) redraw_waker: Option<Waker>,
@@ -636,8 +635,7 @@ impl Pipelines {
             transmission_layout: None,
             scene_color_mips: Default::default(),
             view_layouts: std::array::from_fn(|_| OnceCell::new()),
-            view_groups: RefCell::default(),
-            view_group_frame: 0,
+            view_groups: RefCell::new(PassBindings::new(128, 4)),
             sky_view_layout,
             atmospheric_sky_layout,
             geometry_layout,
@@ -655,7 +653,7 @@ impl Pipelines {
             entries: RenderPipelineCache::new(device, main_capacity),
             depth_entries: RenderPipelineCache::new(device, depth_capacity),
             promotions: HashMap::new(),
-            material_selection: HashMap::new(),
+            material_selection: None,
             groups: HashMap::new(),
             pending_groups: Vec::new(),
             redraw_waker: None,
@@ -673,7 +671,7 @@ impl Pipelines {
         self.entries.clear();
         self.depth_entries.clear();
         self.promotions.clear();
-        self.material_selection.clear();
+        self.material_selection = None;
         self.groups.clear();
         self.pending_groups.clear();
         self.reserved = Default::default();
@@ -697,11 +695,8 @@ impl Pipelines {
     pub(super) fn begin_frame(&mut self, frame: u64, startup: Option<&super::StartupPrewarm>) {
         self.stats = Default::default();
         self.telemetry.begin_frame();
-        self.view_group_frame = frame;
-        self.view_groups.get_mut().retain(|(_, _, ids), (_, used)| {
-            frame.saturating_sub(*used) <= 4 && ids.iter().flatten().all(|id| id.is_live())
-        });
-        self.material_selection.clear();
+        self.view_groups.get_mut().begin_frame();
+        self.material_selection = None;
         self.poll_groups(frame);
         self.scene_color_mips.prune();
         self.prune_custom_shaders(frame, startup);

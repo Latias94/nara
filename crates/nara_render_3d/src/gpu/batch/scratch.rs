@@ -807,8 +807,16 @@ mod parity_tests {
         ));
 
         let frame = test_frame(&mut world);
-        let mut scene = Scene::default();
-        scene.capture(&world, &frame, false, &crate::gpu::LodViews::default());
+        let mut state = crate::gpu::scene::SceneWorld::default();
+        let mut target = crate::gpu::scene::CapturedScene::default();
+        state.capture(
+            &mut target,
+            &world,
+            &frame,
+            false,
+            &crate::gpu::LodViews::default(),
+        );
+        let scene = state.view(&target);
         let view_id = frame.views()[0].id;
 
         // Test 3 modes: direct-only, partial indirect budget (triggers admission order & budget cliff), and generous indirect.

@@ -199,23 +199,105 @@ fn image_capture_cache_restores_targets_in_dependency_order() {
     let (producer, producer_id) = frame();
     let mut pass = Gpu3dPass::default();
     let world = World::new();
-    for frame in [&consumer, &producer] {
-        let (index, reused) = pass.target_captures.capture_index(frame, false);
-        assert!(!reused);
-        pass.select_capture(index);
-        pass.scene
-            .capture(&world, frame, false, &LodViews::default());
-        pass.draws.prepare(&pass.scene, frame, None, 0.0);
+    let (feed, feed_id) = frame();
+    let frames = [&consumer, &producer, &feed];
+    pass.begin_frame_extraction(&world, &frames, true);
+    for frame in frames {
+        pass.inspect_image_reads(&world, frame, &|_, _| false, &mut |_| {})
+            .unwrap();
     }
-    for (frame, id) in [(producer, producer_id), (consumer.clone(), consumer_id)] {
-        assert!(pass.target_captures.capture_index(&frame, false).1);
+    pass.begin_frame(&world, &frames);
+    for frame in [&producer, &consumer.clone(), &feed] {
+        pass.extract(&world, frame, &|_, label| {
+            label == crate::Outline3d::MASK_LABEL && frame.target() == consumer.target()
+        });
+        assert!(
+            pass.target_captures
+                .active()
+                .draws
+                .inspected_image_reads
+                .is_some()
+        );
+    }
+    let mut selections = std::collections::HashMap::new();
+    for (frame, id, revisit) in [
+        (&producer, producer_id, false),
+        (&consumer, consumer_id, false),
+        (&feed, feed_id, false),
+        (&producer, producer_id, true),
+        (&consumer, consumer_id, true),
+        (&feed, feed_id, true),
+    ] {
         pass.begin_target(frame.target());
-        assert_eq!(pass.scene.view_order, [id]);
-        assert!(pass.draws.view(id).is_ok());
+        for other in frames {
+            assert_eq!(
+                pass.target_captures.for_recording(other.target()).is_ok(),
+                other.target() == frame.target()
+            );
+        }
+        let capture = pass.target_captures.active_mut();
+        assert_eq!(capture.scene.view_order, [id]);
+        for other in [consumer_id, producer_id, feed_id] {
+            assert_eq!(capture.draws.view(other).is_ok(), other == id);
+        }
+        assert_eq!(capture.selected, revisit);
+        assert_eq!(
+            capture.active_features_for_target,
+            revisit && id == producer_id
+        );
+        let selection = std::sync::Arc::as_ptr(&capture.selection);
+        if revisit {
+            assert_eq!(selections[&id], selection);
+        } else {
+            assert!(!selections.values().any(|prior| *prior == selection));
+            selections.insert(id, selection);
+        }
+        capture.active_features_for_target = id == producer_id;
+        capture.selected = true;
     }
-    assert!(!pass.target_captures.capture_index(&consumer, true).1);
-    pass.target_captures.clear();
-    assert!(!pass.target_captures.capture_index(&consumer, false).1);
+    pass.finish_unpresented_target(&producer, false);
+    pass.begin_target(producer.target());
+    assert!(pass.target_captures.current().is_none());
+    assert!(!pass.requires_linear_scene());
+    pass.begin_target(feed.target());
+    assert!(pass.target_captures.active().selected);
+    pass.extract(&world, &producer, &|_, _| false);
+    assert!(!pass.target_captures.active().selected);
+    assert_eq!(
+        pass.target_captures.active().scene.view_order,
+        [producer_id]
+    );
+    pass.target_captures.invalidate_pipelines();
+    let retried = pass
+        .target_captures
+        .for_recording(producer.target())
+        .unwrap();
+    assert!(!retried.selected);
+    pass.begin_target(feed.target());
+    assert!(
+        !pass
+            .target_captures
+            .for_recording(feed.target())
+            .unwrap()
+            .selected
+    );
+    pass.finish_frame_extraction(false);
+    pass.begin_target(feed.target());
+    assert!(pass.target_captures.current().is_none());
+    pass.begin_frame_extraction(&world, &frames, true);
+    pass.begin_frame(&world, &frames);
+    pass.extract(&world, &consumer, &|_, _| false);
+    assert!(!pass.target_captures.active().selected);
+    assert!(
+        pass.target_captures
+            .active()
+            .draws
+            .inspected_image_reads
+            .is_none()
+    );
+    pass.abort_frame();
+    pass.begin_target(consumer.target());
+    assert!(pass.target_captures.current().is_none());
 }
 
 #[test]
@@ -651,14 +733,22 @@ fn check_effect_lighting(flip: bool, with_caster: bool) {
         for (frame, id, lit) in [(&a, aid, false), (&b, bid, true)] {
             pass.begin_target(frame.target());
             assert_eq!(extracts.load(Relaxed), frames.len());
-            assert_eq!(pass.draws.shadow_image_reads_changed, flip && with_caster);
+            assert_eq!(
+                pass.target_captures
+                    .active()
+                    .draws
+                    .shadow_image_reads_changed,
+                flip && with_caster
+            );
             if flip && with_caster {
                 assert!(matches!(
                     pass.validate_shadow_image_reads(),
                     Err(WgpuRenderError::InvalidTarget(_))
                 ));
                 assert_eq!(
-                    pass.draws
+                    pass.target_captures
+                        .active()
+                        .draws
                         .inspected_image_reads
                         .as_ref()
                         .unwrap()
@@ -669,7 +759,7 @@ fn check_effect_lighting(flip: bool, with_caster: bool) {
                 pass.validate_shadow_image_reads().unwrap();
             }
             let view = &frame.views()[0];
-            let settings = &pass.scene.views[&id];
+            let settings = &pass.target_captures.active().scene.views[&id];
             assert_eq!(
                 settings.lighting_cut,
                 Some(scene::lighting_revision(
@@ -684,25 +774,30 @@ fn check_effect_lighting(flip: bool, with_caster: bool) {
                 ))
             );
             assert_eq!(
-                pass.scene
-                    .specialization(id, pass.draws.view(id).unwrap())
+                pass.target_captures
+                    .active()
+                    .scene
+                    .specialization(id, pass.target_captures.active().draws.view(id).unwrap())
                     .contains(PbrSpecialization::PROBES),
                 lit
             );
             assert_eq!(
-                pass.scene
+                pass.target_captures
+                    .active()
+                    .scene
                     .probe_specialization
                     .contains(PbrSpecialization::AREA_LIGHTS),
                 lit
             );
             assert_eq!(
                 pass.target_captures
-                    .requests()
+                    .active()
+                    .material_requests
                     .borrow()
                     .probe_specialization,
                 pipeline::ResolvedLighting::new(
                     pass.specialization_policy,
-                    pass.scene.probe_specialization
+                    pass.target_captures.active().scene.probe_specialization
                 )
             );
             assert_eq!(
@@ -714,8 +809,16 @@ fn check_effect_lighting(flip: bool, with_caster: bool) {
             if !with_caster {
                 assert!(pass.scene.instances.draws.is_empty());
             }
-            assert_eq!(pass.draws.effect_lighting, lit);
-            assert_eq!(pass.draws.view(id).unwrap().needs_lighting(), lit);
+            assert_eq!(pass.target_captures.active().draws.effect_lighting, lit);
+            assert_eq!(
+                pass.target_captures
+                    .active()
+                    .draws
+                    .view(id)
+                    .unwrap()
+                    .needs_lighting(),
+                lit
+            );
         }
     }
 }

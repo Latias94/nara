@@ -20,8 +20,10 @@ use crate::{
 };
 
 mod attachments;
+pub(super) mod chains;
 mod features;
 mod resources;
+pub(super) use chains::{PlannedView, RasterSteps};
 
 pub(super) use resources::*;
 
@@ -90,26 +92,40 @@ pub(super) fn plan(
 ) -> Result<(), WgpuRenderError> {
     let extent = graph.extent();
     validate_viewport(view.viewport, extent)?;
-    let batches = renderer.draws.view(view.id)?;
-    let settings = renderer.scene.views.get(&view.id);
+    let target = renderer.target_captures.active();
+    let scene = renderer.scene.view(&target.scene);
+    let batches = target.draws.view(view.id)?;
+    // A fallback declaration starts a fresh pass over the same target. Keep prior-frame
+    // material history, but never append the same view requests twice.
+    if graph.pipeline_view_index() == 0 {
+        let mut requests = target.material_requests.borrow_mut();
+        requests.begin();
+        requests.concrete = renderer.starting_pso().then(Default::default);
+    }
+    let settings = scene.views.get(&view.id);
     let motion = settings.is_some_and(|settings| settings.motion_vectors);
     let background = settings.and_then(|settings| settings.background.as_ref());
     let preserves_outside = view.load.preserves_outside();
     let seed_prior = matches!(view.load, ViewLoadOp::Load)
         || (matches!(view.load, ViewLoadOp::ClearViewport(_)) && graph.view_index() > 0);
     let publish_csm = graph.has_shared_transient_consumer(Render3dShared::CSM_LABEL);
-    let resolution = shadows::resolution(renderer.scene.shadow_config, graph.device());
+    let resolution = shadows::resolution(scene.shadow_config, graph.device());
     let has_csm = batches.shadows.cascades.is_some();
-    let directional_cookies = renderer
-        .feature_stages()
-        .into_iter()
-        .any(|features| raster::feature_uses_directional_cookies(features, view, has_csm));
-    renderer.plan_lightmaps(
-        batches,
-        directional_cookies,
-        view,
-        graph.device().limits().max_storage_buffer_binding_size,
-    );
+    // Lightmap and decal requests are submission-wide. Their visibility inputs
+    // are independent of the graph's fallback format and must only be counted once.
+    let first_declaration = !target.plans.borrow().contains_key(&view.id);
+    if first_declaration {
+        let directional_cookies = renderer
+            .feature_stages()
+            .into_iter()
+            .any(|features| raster::feature_uses_directional_cookies(features, view, has_csm));
+        renderer.plan_lightmaps(
+            batches,
+            directional_cookies,
+            view,
+            graph.device().limits().max_storage_buffer_binding_size,
+        );
+    }
     let feature_stages = renderer.feature_stages();
     let mut metadata = crate::ViewMetadata::default();
     for feature in &renderer.pre_visibility {
@@ -140,7 +156,7 @@ pub(super) fn plan(
     let transparency_effects = renderer.has_transparency_effects(batches);
     let sorted = batches.has_sorted() || transparency_effects;
     let weighted = !batches.oit().is_empty();
-    let transparent = has_transparent_z_write || has_pre_oit_transparent || sorted || weighted;
+
     let after_opaque = opaque.active;
     let before_transparent = before.active || composite.active;
     let after_transparent = after.active;
@@ -155,8 +171,7 @@ pub(super) fn plan(
     let reflectance = graph.has_shared_transient_consumer(Render3dShared::SSR_SURFACE_LABEL)
         && settings.is_some_and(|settings| settings.ssr)
         && !batches.all_opaque().is_empty();
-    let after_ssr = before_transparent || transparent || after_transparent;
-    let continues_color = has_mtoon_outline || scene_color_opaque || reflectance || after_ssr;
+
     let shading_normals = publish_normal
         && batches.shading != crate::CameraShading3d::Wireframe
         && !batches.all_opaque().is_empty();
@@ -167,6 +182,61 @@ pub(super) fn plan(
         .any(|f| surface_feature(f.as_ref(), view, has_csm));
     let surface_depth = publish_depth || publish_normal || reactive || features && motion;
     let needs_final_depth = keep_depth || surface_depth;
+    let samples = settings.map_or(MsaaSamples::Off, |settings| settings.samples);
+    let indirect = batches.indirect_arguments != 0;
+    let empty = batches.is_empty()
+        && !(has_csm && publish_csm)
+        && background.is_none()
+        && !transparency_effects
+        && !after_opaque
+        && !before_transparent
+        && !after_transparent
+        && !opaque_history
+        && shared_plan.order.is_empty();
+    let topology = chains::ChainInputs {
+        extent,
+        format: graph.format(),
+        samples,
+        seed_prior,
+        wants_scene_color,
+        needs_screen_depth,
+        needs_final_depth,
+        surface_depth,
+        opaque_history,
+        feature_needs_opaque_depth,
+        fuse_surfaces: samples == MsaaSamples::Off
+            && batches.shading != crate::CameraShading3d::Wireframe
+            && !batches.all_opaque().is_empty(),
+        steps: RasterSteps {
+            empty_step: empty.then_some(match view.load {
+                ViewLoadOp::Clear(_) => CLEAR,
+                ViewLoadOp::ClearViewport(_) => CLEAR_VIEWPORT,
+                ViewLoadOp::Load => VIEW_METADATA,
+            }),
+            needs_decals,
+            has_mtoon_outline,
+            scene_color_opaque,
+            reflectance,
+            before_transparent,
+            after_transparent,
+            has_transparent_z_write,
+            has_pre_oit_transparent,
+            weighted,
+            sorted,
+            transparency_effects,
+            after_opaque,
+            transmission_depth,
+            composite: composite.active,
+            motion,
+            indirect,
+            shading_normals,
+            feature_depth,
+            decal_exclusions: needs_decals && batches.has_decal_exclusions,
+        },
+    }
+    .plan();
+    let steps = topology.steps;
+    let after_ssr = topology.color.after_ssr;
     let plan_surface = |graph: &mut ViewGraph<'_>,
                         depth,
                         (output, label, format): SurfaceOutput|
@@ -190,17 +260,14 @@ pub(super) fn plan(
         .gpu
         .as_ref()
         .filter(|gpu| gpu.device == *graph.device());
-    let environments = renderer
-        .scene
-        .environments(graph.device(), baked.map(|gpu| &gpu.ibl));
+    let environments = scene.environments(graph.device(), baked.map(|gpu| &gpu.ibl));
     if environments.capacity_exceeded {
         return Err(WgpuRenderError::Capacity(
             "3D camera environment cube array",
         ));
     }
     if environments.bake_view == Some(view.id)
-        && renderer
-            .scene
+        && scene
             .environment_sources(environments)
             .any(|source| baked.is_none_or(|gpu| gpu.ibl.needs_bake(source)))
     {
@@ -209,29 +276,20 @@ pub(super) fn plan(
     }
     let spec = super::pipeline::ResolvedLighting::new(
         renderer.specialization_policy,
-        renderer.scene.specialization(view.id, batches),
+        scene.specialization(view.id, batches),
     );
     shared_plan.metadata.insert(spec);
-    renderer.plan_probe_capture(graph, view.id, PROBE_CAPTURE)?;
-    if batches.is_empty()
-        && !(has_csm && publish_csm)
-        && background.is_none()
-        && !transparency_effects
-        && !after_opaque
-        && !before_transparent
-        && !after_transparent
-        && !opaque_history
-        && shared_plan.order.is_empty()
-    {
-        match view.load {
-            ViewLoadOp::Clear(_) => {
+    renderer.plan_probe_capture(graph, view.id, PROBE_CAPTURE, first_declaration)?;
+    if let Some(step) = steps.empty_step {
+        match step {
+            CLEAR => {
                 let scene = graph.next_version(prior_scene);
                 graph.add_pass(PassId("3d.clear"), CLEAR, &[], &[scene]);
                 graph.set_scene_color(scene);
             }
-            ViewLoadOp::ClearViewport(_) => {
+            CLEAR_VIEWPORT => {
                 let scene = graph.next_version(prior_scene);
-                let reads = seed_prior.then_some(prior_scene);
+                let reads = topology.color.seed_prior.then_some(prior_scene);
                 renderer.plan_step(Auxiliary::Color(graph.format(), 1, Some(false)));
                 graph.add_pass(
                     PassId("3d.clear_viewport"),
@@ -241,7 +299,7 @@ pub(super) fn plan(
                 );
                 graph.set_scene_color(scene);
             }
-            ViewLoadOp::Load => {
+            _ => {
                 graph.add_pass(PassId("3d.view_metadata"), VIEW_METADATA, &[], &[]);
             }
         }
@@ -252,8 +310,7 @@ pub(super) fn plan(
             let depth = plan_depth(
                 renderer,
                 graph,
-                MsaaSamples::Off,
-                surface_depth,
+                topology.depth.raster,
                 publish_depth,
                 preserves_outside,
                 (Vec::new(), Vec::new()),
@@ -268,17 +325,21 @@ pub(super) fn plan(
                 graph.set_view_depth(depth);
             }
         }
-        if motion
+        if steps.motion
             && !(matches!(view.load, ViewLoadOp::Load)
                 && graph.has_shared_transient_producer(Render3dShared::VELOCITY_LABEL))
         {
             renderer.plan_step(Auxiliary::Motion(Fullscreen::Sky));
             plan_motion(graph, None, None, preserves_outside, Vec::new())?;
         }
-        renderer
-            .shared_plans
-            .borrow_mut()
-            .insert(view.id, shared_plan);
+        target.plans.borrow_mut().insert(
+            view.id,
+            PlannedView {
+                topology,
+                shared: shared_plan,
+                recording: Default::default(),
+            },
+        );
         return Ok(());
     }
 
@@ -299,7 +360,7 @@ pub(super) fn plan(
     }
     if let Some(plan) = &batches.shadows.local {
         let descriptor = local_shadows::descriptor(plan.layout);
-        let (map, first) = if renderer.draws.shared_atlas_owner(&renderer.scene).is_some() {
+        let (map, first) = if target.draws.shared_atlas_owner(&scene).is_some() {
             graph.shared_transient("3d.local_shadow_atlas", texture::ATLAS, descriptor)?
         } else {
             (graph.transient(texture::ATLAS, descriptor), true)
@@ -311,46 +372,26 @@ pub(super) fn plan(
         atlas = Some(map);
     }
 
-    let samples = settings.map_or(MsaaSamples::Off, |settings| settings.samples);
-    renderer.plan_effects(graph.format(), samples, false);
+    let color_chain = topology.color;
+    let depth_chain = topology.depth;
+    let samples = color_chain.samples;
+    renderer.plan_effects(color_chain.raster.format, samples, false);
     let multisampled = samples == MsaaSamples::X4;
-    let mut resolve_final = multisampled
-        && needs_final_depth
-        && (after_opaque
-            || has_mtoon_outline
-            || scene_color_opaque
-            || before_transparent
-            || has_transparent_z_write
-            || transmission_depth
-            || after_transparent);
-    let resolve_early = multisampled && (needs_screen_depth || needs_final_depth && !resolve_final);
-    let indirect = batches.indirect_arguments != 0;
-    if indirect {
+    let mut resolve_final = depth_chain.resolve_final;
+    let resolve_early = depth_chain.resolve_early;
+    if steps.indirect {
         let (reads, _) = shared_plan.bindings(CULL_MAIN, &shared);
         graph.add_pass(PassId("3d.cull_main"), CULL_MAIN, &reads, &[]);
     }
     let mut depth = plan_depth(
         renderer,
         graph,
-        samples,
-        indirect
-            || resolve_early
-            || resolve_final
-            || multisampled && weighted
-            || needs_screen_depth
-            || opaque_history
-            || needs_decals
-            || transparency_effects
-            || feature_needs_opaque_depth
-            || composite.active
-            || reflectance
-            || surface_depth
-            || motion,
+        depth_chain.raster,
         !multisampled && publish_depth,
         preserves_outside,
         shared_plan.bindings(DEPTH, &shared),
     )?;
-    if indirect {
+    if steps.indirect {
         graph.add_pass(PassId("3d.hiz_pass_one"), HIZ_PASS_ONE, &[depth], &[]);
         graph.add_pass(PassId("3d.cull_recover"), CULL_RECOVER, &[], &[]);
         let recovered = graph.next_version(depth);
@@ -369,7 +410,7 @@ pub(super) fn plan(
             graph,
             depth,
             needs_screen_depth
-                || opaque_history && !after_opaque
+                || opaque_history && !steps.after_opaque
                 || !resolve_final && surface_depth,
             publish_depth && !resolve_final,
             preserves_outside,
@@ -385,40 +426,13 @@ pub(super) fn plan(
         )
     });
 
-    let (opaque_color, color_input) = if multisampled {
-        let mut descriptor = multisampled_color_descriptor(extent, graph.format(), 4);
-        if reflectance && graph.format() == reflectance::FORMAT {
-            // The replay can reuse the MSAA color allocation after its final resolve.
-            descriptor.usage |= wgpu::TextureUsages::TEXTURE_BINDING;
-        }
-        let color = graph.transient(texture::COLOR, descriptor);
-        if seed_prior {
-            renderer.plan_step(Auxiliary::Color(graph.format(), 4, None));
-            graph.add_pass(
-                PassId("3d.msaa_seed"),
-                MSAA_SEED,
-                &[prior_scene.with_key(texture::COPY_SOURCE)],
-                &[color.with_key(texture::COPY_DESTINATION)],
-            );
-            (graph.next_version(color), Some(color))
-        } else {
-            (color, None)
-        }
-    } else {
-        (
-            graph.next_version(prior_scene),
-            seed_prior.then_some(prior_scene),
-        )
-    };
-
-    let scene_color_copy = ((wants_scene_color && continues_color)
-        || (reflectance && multisampled && !scene_color_opaque))
-        .then(|| {
-            graph.transient(
-                texture::OPAQUE_COLOR,
-                PooledTextureDescriptor::target(extent, graph.format()),
-            )
-        });
+    let chains::OpaqueColor {
+        output: opaque_color,
+        input: color_input,
+        snapshot: scene_color_copy,
+    } = color_chain.plan(graph, prior_scene, || {
+        renderer.plan_step(Auxiliary::Color(color_chain.raster.format, 4, None))
+    });
     let snapshot_resolve = scene_color_copy.filter(|_| multisampled);
     if !shared_plan.order.is_empty() {
         let (mut reads, writes) = shared_plan.bindings(SHARED_PREPARE, &shared);
@@ -429,15 +443,16 @@ pub(super) fn plan(
         graph.add_pass(PassId("3d.shared_prepare"), SHARED_PREPARE, &reads, &writes);
     }
     let lighting_inputs = [atlas, ao];
-    let opaque_resolves_final = multisampled && !continues_color && !needs_decals;
-    let snapshot_from_opaque = snapshot_resolve.is_some() && !needs_decals && !has_mtoon_outline;
+    let opaque_resolves_final = color_chain.opaque_resolves_final;
+    let snapshot_from_opaque =
+        snapshot_resolve.is_some() && !steps.needs_decals && !steps.has_mtoon_outline;
     let mut scene_color = if opaque_resolves_final {
         graph.next_version(prior_scene)
     } else {
         opaque_color
     };
     let mut raster_depth = depth;
-    if after_opaque {
+    if steps.after_opaque {
         raster_depth = graph.next_version(depth);
     }
     let opaque_resolve = if snapshot_from_opaque {
@@ -452,13 +467,7 @@ pub(super) fn plan(
             })
         })
     };
-    let fuse = !multisampled
-        && batches.shading != crate::CameraShading3d::Wireframe
-        && !batches.all_opaque().is_empty();
-    let mrt = super::pipeline::OpaqueMrt {
-        normal: fuse && publish_normal,
-        velocity: fuse && motion,
-    };
+    let mrt = topology.mrt;
     renderer.plan_auxiliary(batches, needs_gtao, opaque_history);
     if matches!(view.load, ViewLoadOp::ClearViewport(_)) {
         renderer.plan_step(Auxiliary::Color(
@@ -467,7 +476,7 @@ pub(super) fn plan(
             Some(true),
         ));
     }
-    if motion {
+    if steps.motion {
         if multisampled {
             renderer.plan_step(Auxiliary::Motion(Fullscreen::SurfaceMsaa));
             renderer.plan_step(Auxiliary::Motion(Fullscreen::Resolve));
@@ -475,12 +484,12 @@ pub(super) fn plan(
             renderer.plan_step(Auxiliary::Motion(Fullscreen::Surface));
         }
     }
-    shared_plan.mrt = mrt;
+
     let (mut opaque_inputs, mut opaque_writes) = shared_plan.bindings(OPAQUE, &shared);
     let mut surfaces = attachments::SurfaceLayers::default();
     if mrt.normal {
         // Depth-only features need geometric normals. A viewport must also clear just its own pixels.
-        let normal = if feature_depth || preserves_outside {
+        let normal = if steps.feature_depth || preserves_outside {
             let seed = plan_normals(renderer, graph, depth, preserves_outside)?;
             opaque_inputs.push(seed);
             graph.next_version(seed)
@@ -516,7 +525,7 @@ pub(super) fn plan(
         opaque_inputs.push(seed);
         surfaces.handles.push(graph.next_version(seed));
     }
-    if after_opaque {
+    if steps.after_opaque {
         surfaces.before_feature(graph, depth, None);
     }
     opaque_writes.extend_from_slice(&surfaces.handles);
@@ -528,7 +537,7 @@ pub(super) fn plan(
     opaque_inputs.extend(color_input);
     opaque_writes.push(opaque_color.with_key(texture::COLOR));
     opaque_writes.extend(opaque_resolve.map(|target| target.with_key(texture::RESOLVE_COLOR)));
-    opaque_writes.extend(after_opaque.then_some(raster_depth));
+    opaque_writes.extend(steps.after_opaque.then_some(raster_depth));
     let opaque_reads =
         with_feature_scratch(graph, view, feature_stages[0], has_csm, &opaque_inputs);
     graph.add_pass(
@@ -537,6 +546,13 @@ pub(super) fn plan(
         &opaque_reads,
         &opaque_writes,
     );
+    graph.set_attachment_intent(
+        opaque_color,
+        chains::attachment_intent(
+            nara_render_core::gpu::AttachmentRole::Color,
+            color_input.is_some(),
+        ),
+    )?;
     if opaque_history {
         graph.history_textures(gtao::history_descriptors(extent), true);
         let history_color = opaque_resolve
@@ -545,7 +561,7 @@ pub(super) fn plan(
         // The history color includes the AfterOpaque draws. Sample the matching depth version.
         let history_depth = if !multisampled {
             raster_depth
-        } else if after_opaque || !resolve_early {
+        } else if steps.after_opaque || !resolve_early {
             plan_depth_resolve(renderer, graph, raster_depth, true, false, false)?
         } else {
             resolved_depth
@@ -555,8 +571,8 @@ pub(super) fn plan(
         graph.add_pass(PassId("3d.opaque_history"), OPAQUE_HISTORY, &reads, &[]);
     }
     let mut mesh_color = opaque_color;
-    if needs_decals {
-        let excluded = batches.has_decal_exclusions.then(|| {
+    if steps.needs_decals {
+        let excluded = steps.decal_exclusions.then(|| {
             let mask = graph.transient(
                 texture::DECAL_EXCLUSIONS,
                 depth_descriptor(extent, samples, true),
@@ -570,7 +586,7 @@ pub(super) fn plan(
             mask
         });
         mesh_color = graph.next_version(opaque_color);
-        let decal_resolves_final = multisampled && !continues_color;
+        let decal_resolves_final = color_chain.decal_resolves_final;
         scene_color = if decal_resolves_final {
             graph.next_version(prior_scene)
         } else {
@@ -578,7 +594,7 @@ pub(super) fn plan(
         };
         let decal_resolve = decal_resolves_final
             .then_some(scene_color)
-            .or(snapshot_resolve.filter(|_| !has_mtoon_outline));
+            .or(snapshot_resolve.filter(|_| !steps.has_mtoon_outline));
         graph.add_pass(
             PassId("3d.decals"),
             DECALS,
@@ -592,9 +608,9 @@ pub(super) fn plan(
             ][..1 + usize::from(decal_resolve.is_some())],
         );
     }
-    if has_mtoon_outline {
+    if steps.has_mtoon_outline {
         let color = graph.next_version(mesh_color);
-        let later_after_outline = scene_color_opaque || reflectance || after_ssr;
+        let later_after_outline = steps.scene_color_opaque || steps.reflectance || after_ssr;
         let resolves_final = multisampled && !later_after_outline;
         scene_color = if resolves_final {
             graph.next_version(prior_scene)
@@ -623,16 +639,16 @@ pub(super) fn plan(
         );
     }
     let mut feature_scene_color = scene_color_copy;
-    if scene_color_opaque {
+    if steps.scene_color_opaque {
         let copy = scene_color_copy.ok_or(WgpuRenderError::InvalidTarget(
             "3D scene-color opaque pass requires a color snapshot",
         ))?;
         let color = graph.next_version(mesh_color);
         let next_depth = graph.next_version(raster_depth);
-        let later_after_scene_color_opaque = reflectance || after_ssr;
+        let later_after_scene_color_opaque = steps.reflectance || after_ssr;
         let resolves_final = multisampled && !later_after_scene_color_opaque;
         let post_opaque_copy = ((after_ssr && feature_needs_scene_color)
-            || (multisampled && reflectance))
+            || (multisampled && steps.reflectance))
             .then(|| {
                 graph.transient(
                     texture::OPAQUE_COLOR,
@@ -696,19 +712,19 @@ pub(super) fn plan(
             Ok(())
         }
     };
-    if !transmission_depth {
+    if !steps.transmission_depth {
         outlines(graph, raster_depth)?;
     }
-    let mut materials = renderer.target_captures.requests().borrow_mut();
+    let mut materials = target.material_requests.borrow_mut();
     materials.specialization = spec;
     materials.indirect_shadows = renderer.driven.shadow_limits().is_some();
     let cloud = shared_plan
         .metadata
         .get::<crate::ProjectedLightMask>()
         .is_some();
-    let opaque_snapshot = scene_color_copy.filter(|_| scene_color_opaque);
+    let opaque_snapshot = scene_color_copy.filter(|_| steps.scene_color_opaque);
     let mut capture = |pass, cloud| {
-        materials.capture_opaque_replay(&renderer.scene, batches, pass, cloud);
+        materials.capture_opaque_replay(&scene, batches, pass, cloud);
     };
     let replay_reads = |depth, step| {
         std::iter::once(depth)
@@ -716,7 +732,7 @@ pub(super) fn plan(
             .chain(lighting_inputs.into_iter().flatten())
             .chain(shared_plan.bindings(step, &shared).0)
     };
-    if reflectance {
+    if steps.reflectance {
         if multisampled {
             renderer.plan_step(Auxiliary::SurfaceResolve(SurfaceReplay::Reflectance));
         }
@@ -783,7 +799,6 @@ pub(super) fn plan(
          (step, name): (ViewStepId, &'static str),
          surfaces: &mut attachments::SurfaceLayers,
          needs: StageNeeds,
-         final_color: bool,
          stage_scene_color: Option<GraphTextureHandle>,
          (color, depth): (GraphTextureHandle, GraphTextureHandle)| {
             let stage = feature_stage(step).expect("feature step");
@@ -823,7 +838,9 @@ pub(super) fn plan(
                 surfaces.before_feature(graph, depth, prior_depth);
             }
             let color = graph.next_version(color);
-            let resolved = (multisampled && final_color).then(|| graph.next_version(prior_scene));
+            let resolved = topology
+                .feature_resolves(step)
+                .then(|| graph.next_version(prior_scene));
             let next_depth = if read_only {
                 depth
             } else {
@@ -849,18 +866,9 @@ pub(super) fn plan(
             graph.add_pass(PassId(name), step, &reads, &writes);
             (color, next_depth, resolved.unwrap_or(color))
         };
-    let ends_before_transparency = !transparent && !after_transparent;
-    for (stage, needs, final_color) in [
-        (
-            (BEFORE_TRANSPARENT, "3d.before_transparent"),
-            before,
-            !composite.active && ends_before_transparency,
-        ),
-        (
-            (OPAQUE_COMPOSITE, "3d.opaque_composite"),
-            composite,
-            ends_before_transparency,
-        ),
+    for (stage, needs) in [
+        ((BEFORE_TRANSPARENT, "3d.before_transparent"), before),
+        ((OPAQUE_COMPOSITE, "3d.opaque_composite"), composite),
     ] {
         if needs.active {
             (mesh_color, raster_depth, scene_color) = plan_feature_layer(
@@ -868,18 +876,18 @@ pub(super) fn plan(
                 stage,
                 &mut surfaces,
                 needs,
-                final_color,
                 feature_scene_color,
                 (mesh_color, raster_depth),
             );
         }
     }
     let mut transparent_scene_color = scene_color_copy;
-    if has_transparent_z_write {
+    if steps.has_transparent_z_write {
         let color = graph.next_version(mesh_color);
-        let later = has_pre_oit_transparent || weighted || sorted || after_transparent;
+        let later = topology.later_transparent || steps.after_transparent;
         let resolves_final = multisampled && !later;
-        let post_z_write_copy = (((has_pre_oit_transparent || sorted) && batches.uses_scene_color)
+        let post_z_write_copy = (((steps.has_pre_oit_transparent || steps.sorted)
+            && batches.uses_scene_color)
             || after.scene_color)
             .then(|| {
                 graph.transient(
@@ -930,7 +938,7 @@ pub(super) fn plan(
             }
         }
     }
-    if has_pre_oit_transparent {
+    if steps.has_pre_oit_transparent {
         let color = graph.next_version(mesh_color);
         let (mut inputs, _) = shared_plan.bindings(TRANSPARENT, &shared);
         inputs.extend([raster_depth, mesh_color]);
@@ -944,11 +952,11 @@ pub(super) fn plan(
         );
         mesh_color = color;
     }
-    if weighted {
+    if steps.weighted {
         // Accumulate against the latest single-sample reverse-Z depth. Reuse this
         // resolve for overlays and post effects when no later stage can write depth.
         if multisampled && (!resolve_early || raster_depth != depth) {
-            let final_here = !transmission_depth && !after_transparent;
+            let final_here = !steps.transmission_depth && !steps.after_transparent;
             resolved_depth = plan_depth_resolve(
                 renderer,
                 graph,
@@ -981,7 +989,7 @@ pub(super) fn plan(
         // and subsequent features retain their original multisample color and depth.
         renderer.plan_step(Auxiliary::OitComposite(graph.format(), samples.count()));
         let color = graph.next_version(mesh_color);
-        let resolve = (multisampled && !sorted && !after_transparent)
+        let resolve = (multisampled && !steps.sorted && !steps.after_transparent)
             .then(|| graph.next_version(prior_scene));
         let mut outputs = vec![color.with_key(texture::COLOR)];
         outputs.extend(resolve.map(|target| target.with_key(texture::RESOLVE_COLOR)));
@@ -994,9 +1002,9 @@ pub(super) fn plan(
         mesh_color = color;
         scene_color = resolve.unwrap_or(color);
     }
-    if sorted {
+    if steps.sorted {
         let color = graph.next_version(mesh_color);
-        let resolves = multisampled && !after_transparent;
+        let resolves = multisampled && !steps.after_transparent;
         scene_color = if resolves {
             graph.next_version(prior_scene)
         } else {
@@ -1008,7 +1016,7 @@ pub(super) fn plan(
         inputs.extend(lighting_inputs.into_iter().flatten());
         let mut outputs = vec![color.with_key(texture::COLOR)];
         outputs.extend(resolves.then_some(scene_color.with_key(texture::RESOLVE_COLOR)));
-        if transmission_depth {
+        if steps.transmission_depth {
             surfaces.finish_features(renderer, mrt, graph, raster_depth);
             raster_depth = graph.next_version(raster_depth);
             outputs.push(raster_depth);
@@ -1033,10 +1041,10 @@ pub(super) fn plan(
         graph.add_pass(PassId(label), TRANSPARENT, &inputs, &outputs);
         mesh_color = color;
     }
-    if transmission_depth {
+    if steps.transmission_depth {
         outlines(graph, raster_depth)?;
     }
-    if after_transparent {
+    if steps.after_transparent {
         // VFX reads the attached depth as a texture. Close that read-only pass before
         // granting writable depth to features.
         (_, raster_depth, scene_color) = plan_feature_layer(
@@ -1044,7 +1052,6 @@ pub(super) fn plan(
             (AFTER_TRANSPARENT, "3d.after_transparent"),
             &mut surfaces,
             after,
-            true,
             feature_scene_color,
             (mesh_color, raster_depth),
         );
@@ -1071,7 +1078,7 @@ pub(super) fn plan(
     }
     if publish_normal && !mrt.normal {
         let normals = plan_normals(renderer, graph, final_depth, preserves_outside)?;
-        if shading_normals {
+        if steps.shading_normals {
             renderer.plan_step(Auxiliary::SurfaceResolve(SurfaceReplay::Normals));
             plan_shading_normals(
                 graph,
@@ -1089,7 +1096,7 @@ pub(super) fn plan(
         // Motion hooks may consume outputs produced after opaque rasterization.
         let (reads, _) = shared_plan.bindings(MOTION, &shared);
         graph.add_pass(PassId("3d.motion_inputs"), MOTION_INPUTS, &reads, &[]);
-    } else if motion && !mrt.velocity {
+    } else if steps.motion && !mrt.velocity {
         // Features and scene-color opaque draws can advance the raster depth after the prepass.
         plan_motion(
             graph,
@@ -1101,11 +1108,11 @@ pub(super) fn plan(
         let wireframe = batches.shading == crate::CameraShading3d::Wireframe;
         capture(DrawPass::Motion(samples, wireframe), false);
     }
-    for (output, enabled) in
-        SURFACES
-            .into_iter()
-            .zip([features && publish_normal, features && motion, reactive])
-    {
+    for (output, enabled) in SURFACES.into_iter().zip([
+        features && publish_normal,
+        features && steps.motion,
+        reactive,
+    ]) {
         if enabled {
             plan_surface(graph, final_depth, output)?;
         }
@@ -1117,16 +1124,11 @@ pub(super) fn plan(
             _ => {}
         }
     }
-    if needs_decals && batches.has_decal_exclusions {
-        materials.capture_decal_exclusions(
-            &renderer.scene,
-            batches,
-            &renderer.draws.instances,
-            samples,
-        );
+    if steps.decal_exclusions {
+        materials.capture_decal_exclusions(&scene, batches, &target.draws.instances, samples);
     }
     materials.capture(
-        &renderer.scene,
+        &scene,
         batches,
         (graph.format(), samples, mrt),
         (
@@ -1134,10 +1136,14 @@ pub(super) fn plan(
             cloud,
         ),
     );
-    renderer
-        .shared_plans
-        .borrow_mut()
-        .insert(view.id, shared_plan);
+    target.plans.borrow_mut().insert(
+        view.id,
+        PlannedView {
+            topology,
+            shared: shared_plan,
+            recording: Default::default(),
+        },
+    );
     Ok(())
 }
 

@@ -2,7 +2,6 @@ use nara_render_core::gpu::ViewStepId;
 use std::{
     cell::RefCell,
     collections::{HashMap, HashSet},
-    mem::swap,
     sync::Arc,
 };
 
@@ -33,114 +32,156 @@ use super::{
 };
 
 #[derive(Default)]
-pub(super) struct TargetCaptures {
+pub(super) struct FrameTargets {
     stamp: Option<(WorldId, Tick)>,
-    active: Option<usize>,
-    used: usize,
-    targets: Vec<CapturedTarget>,
-    indices: HashMap<RenderTarget, usize>,
-    available: HashMap<RenderTarget, usize>,
+    active: Option<RenderTarget>,
+    targets: HashMap<RenderTarget, Box<CapturedTarget>>,
 }
 
 #[derive(Default)]
-struct CapturedTarget {
+pub(super) struct CapturedTarget {
     target: Option<RenderFrameTarget>,
     views: Option<Arc<[ExtractedView]>>,
     outlines: bool,
-    scene: CapturedScene,
-    draws: ViewDraws,
-    material_requests: RefCell<MaterialRequests>,
-    shared_plans: HashMap<RenderViewId, schedule::SharedPlan>,
-    normal_views: Vec<RenderViewId>,
+    override_generation: u64,
+    pub(super) scene: CapturedScene,
+    pub(super) draws: ViewDraws,
+    pub(super) material_requests: RefCell<MaterialRequests>,
+    pub(super) plans: RefCell<HashMap<RenderViewId, schedule::PlannedView>>,
+    pub(super) wind: crate::wind::ExtractedWind3d,
+    pub(super) uploaded: Option<super::FrameData>,
+    pub(super) selected: bool,
+    pub(super) selection: Arc<super::pipeline::MaterialSelection>,
+    pub(super) active_features_for_target: bool,
 }
 
-impl TargetCaptures {
-    // Only targets actually planned for this submission contribute, including RTT producers.
+impl CapturedTarget {
+    pub(super) fn matches(&self, target: RenderFrameTarget) -> bool {
+        self.target == Some(target) && self.views.is_some()
+    }
+    fn reset(&mut self) {
+        self.views = None;
+        self.scene.clear();
+        self.plans.get_mut().clear();
+        self.active_features_for_target = false;
+        self.selected = false;
+        self.uploaded = None;
+        self.draws.inspected_image_reads = None;
+        let requests = self.material_requests.get_mut();
+        requests.begin();
+        requests.concrete = None;
+    }
+}
+
+impl FrameTargets {
     pub(super) fn probe_demands(&mut self) -> impl Iterator<Item = super::pipeline::ProbeDemand> {
-        self.targets[..self.used]
-            .iter_mut()
+        self.targets
+            .values_mut()
+            .filter(|t| t.views.is_some())
             .flat_map(|target| target.material_requests.get_mut().probes.drain())
     }
 
     pub(super) fn concrete(&mut self) -> impl Iterator<Item = &mut super::pipeline::Concrete> {
-        self.targets[..self.used]
-            .iter_mut()
+        self.targets
+            .values_mut()
+            .filter(|t| t.views.is_some())
             .filter_map(|target| target.material_requests.get_mut().concrete.as_mut())
     }
 
-    pub(super) fn requests(&self) -> &RefCell<MaterialRequests> {
-        &self.targets[self.active.expect("active 3D target")].material_requests
+    pub(super) fn current(&self) -> Option<&CapturedTarget> {
+        self.targets.get(&self.active?).map(Box::as_ref)
+    }
+
+    pub(super) fn for_recording(
+        &self,
+        target: RenderFrameTarget,
+    ) -> Result<&CapturedTarget, WgpuRenderError> {
+        self.current()
+            .filter(|capture| capture.matches(target))
+            .ok_or(WgpuRenderError::InvalidTarget("missing 3D target capture"))
+    }
+
+    pub(super) fn active(&self) -> &CapturedTarget {
+        self.current()
+            .expect("3D target selected during extraction")
+    }
+
+    pub(super) fn active_mut(&mut self) -> &mut CapturedTarget {
+        self.targets
+            .get_mut(&self.active.expect("selected target"))
+            .expect("captured target")
     }
 
     pub(super) fn invalidate_materials(&mut self, retired: impl Fn(RenderTarget) -> bool) {
-        for capture in &mut self.targets {
-            if capture
-                .target
-                .is_some_and(|target| retired(target.logical_id()))
-            {
+        for (&key, capture) in &mut self.targets {
+            if retired(key) {
                 capture.material_requests.get_mut().invalidate();
             }
         }
     }
 
-    pub(super) fn clear(&mut self) {
-        self.targets.truncate(self.used);
-        self.available.clear();
-        std::mem::swap(&mut self.available, &mut self.indices);
-        for target in &mut self.targets {
-            target.views = None;
-            target.scene.clear();
-            target.shared_plans.clear();
+    // Device handles must never survive a pipeline epoch change. Retain the CPU
+    // capture and graph inputs in case device initialization occurs during recording.
+    pub(super) fn invalidate_pipelines(&mut self) {
+        for capture in self.targets.values_mut() {
+            capture.material_requests.get_mut().invalidate();
+            capture.uploaded = None;
+            capture.selection = Default::default();
+            capture.selected = false;
+            for view in capture.plans.get_mut().values_mut() {
+                view.recording = Default::default();
+            }
         }
-        if self.targets.is_empty() {
-            self.targets.shrink_to_fit();
-        }
-        self.stamp = None;
-        self.active = None;
-        self.used = 0;
     }
 
-    pub(super) fn capture_index(
-        &mut self,
-        frame: &RenderFramePacket,
-        outlines: bool,
-    ) -> (usize, bool) {
-        // Resolving target dependencies clones packets and keeps their shared view slices.
+    pub(super) fn clear(&mut self) {
+        // Retain allocations and material history for one extraction, keyed by identity.
+        self.targets.retain(|_, capture| {
+            let used = capture.views.is_some();
+            capture.reset();
+            used
+        });
+        self.stamp = None;
+        self.active = None;
+    }
+
+    fn prepare(&mut self, frame: &RenderFramePacket, outlines: bool) -> bool {
         let key = frame.target().logical_id();
-        let found = self.indices.get(&key).copied().filter(|&index| {
-            let target = &self.targets[index];
-            target.target == Some(frame.target()) && target.views.as_deref() == Some(frame.views())
-        });
-        let index = found.unwrap_or_else(|| {
-            let index = self.used;
-            self.used += 1;
-            self.indices.insert(key, index);
-            if index == self.targets.len() {
-                self.targets.push(CapturedTarget::default());
-            } else {
-                let previous = self.targets[index].target.map(|target| target.logical_id());
-                if let Some(slot) = self.available.remove(&key) {
-                    self.targets.swap(index, slot);
-                    if slot != index
-                        && let Some(displaced) = previous
-                    {
-                        self.available.insert(displaced, slot);
-                    }
-                } else {
-                    if let Some(previous) = previous {
-                        self.available.remove(&previous);
-                    }
-                    self.targets[index].material_requests.get_mut().invalidate();
-                }
+        self.active = Some(key);
+        let capture = self.targets.entry(key).or_default();
+        let same = capture.target == Some(frame.target())
+            && capture.override_generation == frame.override_generation()
+            && capture.views.as_deref() == Some(frame.views());
+        if !same {
+            capture.reset();
+            capture.target = Some(frame.target());
+            capture.override_generation = frame.override_generation();
+            capture.views = Some(frame.shared_views());
+        }
+        let reused = same && capture.outlines == outlines;
+        capture.outlines = outlines;
+        reused
+    }
+
+    fn select(&mut self, target: RenderFrameTarget) {
+        let key = target.logical_id();
+        self.active = self
+            .targets
+            .get(&key)
+            .filter(|t| t.matches(target))
+            .map(|_| key);
+    }
+
+    fn discard(&mut self, target: RenderFrameTarget) {
+        let key = target.logical_id();
+        if let Some(capture) = self.targets.get_mut(&key)
+            && capture.target == Some(target)
+        {
+            capture.reset();
+            if self.active == Some(key) {
+                self.active = None;
             }
-            self.targets[index].target = Some(frame.target());
-            self.targets[index].views = Some(frame.shared_views());
-            index
-        });
-        let target = &mut self.targets[index];
-        let reused = found.is_some() && target.outlines == outlines;
-        target.outlines = outlines;
-        (index, reused)
+        }
     }
 }
 
@@ -198,8 +239,9 @@ impl Gpu3dPass {
     fn publish_submitted_target(&mut self, frame: &RenderFramePacket) {
         if self
             .target_captures
-            .indices
-            .contains_key(&frame.target().logical_id())
+            .targets
+            .get(&frame.target().logical_id())
+            .is_some_and(|t| t.views.is_some())
             && let Some(warm) = &mut self.startup_prewarm
         {
             warm.submitted = true;
@@ -211,20 +253,6 @@ impl Gpu3dPass {
         }
         let pool = self.driven.pool.stats();
         self.driven.publish(frame, pool);
-    }
-
-    pub(super) fn select_capture(&mut self, index: usize) {
-        if let Some(previous) = self.target_captures.active.replace(index)
-            && previous != index
-        {
-            for index in [previous, index] {
-                let capture = &mut self.target_captures.targets[index];
-                swap(&mut capture.scene, &mut self.scene.target);
-                swap(&mut capture.draws, &mut self.draws);
-                swap(&mut capture.shared_plans, self.shared_plans.get_mut());
-                swap(&mut capture.normal_views, &mut self.normal_views);
-            }
-        }
     }
 
     fn capture_draws(
@@ -245,23 +273,18 @@ impl Gpu3dPass {
             self.target_captures.clear();
         }
         self.target_captures.stamp = Some(stamp);
-        let previous_count = self.target_captures.used;
-        let (index, reused) = self.target_captures.capture_index(frame, outlines);
-        self.select_capture(index);
+        let reused = self.target_captures.prepare(frame, outlines);
         if !reused {
-            // A changed outline consumer rebuilds batches in an existing capture. Keep
-            // the dependencies inspected for that target, never a recycled slot's reads.
-            let inspected = if index < previous_count {
-                self.draws.inspected_image_reads.take()
-            } else {
-                None
-            };
-            self.scene.capture(world, frame, outlines, &self.lod_views);
-            self.scene.target.disable_ibl = !self.view_support.storage_compute;
+            let starting = self.starting_pso();
+            let capture = self.target_captures.active_mut();
+            let inspected = capture.draws.inspected_image_reads.take();
+            self.scene
+                .capture(&mut capture.scene, world, frame, outlines, &self.lod_views);
+            capture.scene.disable_ibl = !self.view_support.storage_compute;
             use nara_render_core::gpu::post_process::{MOTION_VECTORS_DEMAND, TEMPORAL_AA_DEMAND};
             // Visibility, raster uploads and temporal metadata must agree before batching.
             for view in frame.views() {
-                let Some(settings) = self.scene.target.views.get_mut(&view.id) else {
+                let Some(settings) = capture.scene.views.get_mut(&view.id) else {
                     continue;
                 };
                 let velocity_demand = has_consumer(view.id, MOTION_VECTORS_DEMAND);
@@ -280,19 +303,23 @@ impl Gpu3dPass {
                 gpu.clear_instance_bindings();
                 // The old instance table still held mesh keys during the initial prune.
                 self.driven.pool.prune(self.frame);
-                self.draws = ViewDraws::default();
+                capture.draws = ViewDraws::default();
                 self.upload_bytes = Vec::new();
             }
             let min_screen_pixels = self.driven.config.resolved_min_screen_pixels();
-            self.draws.stock_shadows = self.starting_pso();
+            capture.draws.stock_shadows = starting;
             let culling = self.driven.cull_limits().map(|limits| CullAdmission {
                 limits,
                 pool: &mut self.driven.pool,
                 frame: self.frame,
             });
-            self.draws
-                .prepare(&self.scene, frame, culling, min_screen_pixels);
-            self.draws.inspected_image_reads = inspected;
+            capture.draws.prepare(
+                &self.scene.view(&capture.scene),
+                frame,
+                culling,
+                min_screen_pixels,
+            );
+            capture.draws.inspected_image_reads = inspected;
         }
         self.refresh_shadows(effect_lighting, world, frame, has_consumer);
     }
@@ -304,15 +331,16 @@ impl Gpu3dPass {
         frame: &RenderFramePacket,
         has_consumer: &dyn Fn(RenderViewId, &'static str) -> bool,
     ) {
-        self.draws.effect_lighting = effect_lighting;
-        let changed = self.draws.plan_shadows_with_static_cache(
-            &self.scene,
+        let capture = self.target_captures.active_mut();
+        capture.draws.effect_lighting = effect_lighting;
+        let changed = capture.draws.plan_shadows_with_static_cache(
+            &self.scene.view(&capture.scene),
             frame.views(),
             self.features.each_ref().map(Vec::as_slice),
             self.shadow_texture_limit.unwrap_or(u32::MAX),
             |v| has_consumer(v.id, Render3dShared::CSM_LABEL),
             |v| {
-                let cut = self.scene.views.get(&v.id).and_then(|s| s.cut);
+                let cut = capture.scene.views.get(&v.id).and_then(|s| s.cut);
                 let lighting_cut = world
                     .get::<crate::CameraLightingCut3d>(v.camera_entity)
                     .map(|c| c.revision());
@@ -323,17 +351,25 @@ impl Gpu3dPass {
                 (hint, lighting_cut)
             },
         );
-        if changed && let Some(inspected) = &self.draws.inspected_image_reads {
+        if changed && let Some(inspected) = &capture.draws.inspected_image_reads {
             let mut reads = HashSet::new();
-            let result = frame_images::declare(&self.scene, &self.draws, &mut |image| {
-                reads.insert(image);
-            });
-            self.draws.shadow_image_reads_changed = result.is_err() || reads != *inspected;
+            let result = frame_images::declare(
+                &self.scene.view(&capture.scene),
+                &capture.draws,
+                &mut |image| {
+                    reads.insert(image);
+                },
+            );
+            capture.draws.shadow_image_reads_changed = result.is_err() || reads != *inspected;
         }
     }
 
     pub(super) fn validate_shadow_image_reads(&self) -> Result<(), WgpuRenderError> {
-        if self.draws.shadow_image_reads_changed {
+        let capture = self
+            .target_captures
+            .current()
+            .ok_or(WgpuRenderError::InvalidTarget("missing 3D target capture"))?;
+        if capture.draws.shadow_image_reads_changed {
             return Err(WgpuRenderError::InvalidTarget(
                 "3D feature changed shadow image reads after demand inspection",
             ));
@@ -354,13 +390,18 @@ impl Gpu3dPass {
             .is_some_and(|e| e.inspect_lighting_demand(world, frame.target().logical_id()));
         self.capture_draws(demand, world, frame, has_consumer);
         let mut reads = HashSet::new();
-        frame_images::declare(&self.scene, &self.draws, &mut |image| {
-            if reads.insert(image) {
-                read(image);
-            }
-        })?;
-        self.draws.inspected_image_reads = Some(reads);
-        self.draws.shadow_image_reads_changed = false;
+        let capture = self.target_captures.active_mut();
+        frame_images::declare(
+            &self.scene.view(&capture.scene),
+            &capture.draws,
+            &mut |image| {
+                if reads.insert(image) {
+                    read(image);
+                }
+            },
+        )?;
+        capture.draws.inspected_image_reads = Some(reads);
+        capture.draws.shadow_image_reads_changed = false;
         Ok(())
     }
 
@@ -377,9 +418,10 @@ impl Gpu3dPass {
             .is_some_and(|e| e.inspect_lighting_demand(world, frame.target().logical_id()));
         self.capture_draws(provisional_demand, world, frame, has_consumer);
 
+        let capture = self.target_captures.active();
         // 2. Extract effects once against those batches and freeze their target demand.
         if let Some(effects) = &mut self.effects {
-            let layers = self
+            let layers = capture
                 .scene
                 .views
                 .values()
@@ -387,7 +429,7 @@ impl Gpu3dPass {
                     layers.union(view.visibility.layers)
                 });
             let mut receivers = frame.views().iter().filter_map(|view| {
-                let batches = self.draws.view(view.id).ok()?;
+                let batches = capture.draws.view(view.id).ok()?;
                 let after_opaque = self.features[RenderFeature3dStage::AfterOpaque as usize]
                     .iter()
                     .any(|feature| feature.is_active_for_view(view));
@@ -398,7 +440,7 @@ impl Gpu3dPass {
             let target = frame.target().logical_id();
             let eligible = |entity, layers, bounds: Option<nara_core::BoundingSphere>| {
                 frame.composited_views().iter().any(|view| {
-                    self.draws.view(view.id).is_ok_and(|batch| {
+                    capture.draws.view(view.id).is_ok_and(|batch| {
                         batch.visibility.sees_sphere(
                             entity,
                             layers,
@@ -416,15 +458,10 @@ impl Gpu3dPass {
         }
 
         // 3. All downstream decisions observe the same final shadow plan.
-        self.finalize_target_plan(world, frame, has_consumer);
+        self.finalize_target_plan(world, frame);
     }
 
-    fn finalize_target_plan(
-        &mut self,
-        world: &World,
-        frame: &RenderFramePacket,
-        has_consumer: &dyn Fn(RenderViewId, &'static str) -> bool,
-    ) {
+    fn finalize_target_plan(&mut self, world: &World, frame: &RenderFramePacket) {
         if !self.has_hdr_format
             && frame.post_process_mode() == nara_render_core::PostProcessMode::Inherit
         {
@@ -436,18 +473,21 @@ impl Gpu3dPass {
                 }
             }
         }
-        self.shared_plans.get_mut().clear();
-        self.wind = crate::wind::ExtractedWind3d::capture(world);
-        self.normal_views.clear();
+        let starting = self.starting_pso();
+        let capture = self.target_captures.active_mut();
+        capture.plans.get_mut().clear();
+        capture.selected = false;
+        capture.uploaded = None;
+        capture.wind = crate::wind::ExtractedWind3d::capture(world);
         for view in frame
             .views()
             .iter()
             .filter(|view| view.mapping_3d().is_some())
         {
-            if let Some(settings) = self.scene.target.views.get_mut(&view.id) {
+            if let Some(settings) = capture.scene.views.get_mut(&view.id) {
                 // Match the scheduler's raster admission after shadow planning. An admitted
                 // OPAQUE_DEPTH feature requests its own resolved depth in that same stage.
-                let has_csm = self
+                let has_csm = capture
                     .draws
                     .view(view.id)
                     .is_ok_and(|b| b.shadows.cascades.is_some());
@@ -464,28 +504,26 @@ impl Gpu3dPass {
                     revisions,
                 ));
             }
-            if has_consumer(view.id, Render3dShared::NORMAL_LABEL) {
-                self.normal_views.push(view.id);
-            }
         }
-        self.active_features_for_target = frame.views().iter().any(|view| {
-            self.draws.view(view.id).is_ok_and(|b| {
-                self.feature_stages().into_iter().flatten().any(|f| {
+        capture.active_features_for_target = frame.views().iter().any(|view| {
+            capture.draws.view(view.id).is_ok_and(|b| {
+                self.features.iter().flatten().any(|f| {
                     schedule::feature_active(f.as_ref(), view, b.shadows.cascades.is_some())
                 })
             })
         });
-        self.scene.capture_probes(world, &self.draws);
+        self.scene
+            .capture_probes(&mut capture.scene, world, &capture.draws);
         {
-            let mut requests = self.target_captures.requests().borrow_mut();
+            let requests = capture.material_requests.get_mut();
             requests.begin();
             // Capture lights and lightmaps are known only after capture_probes.
             // Freeze the same lighting for request deduplication and face recording.
             requests.probe_specialization = super::pipeline::ResolvedLighting::new(
                 self.specialization_policy,
-                self.scene.probe_specialization,
+                capture.scene.probe_specialization,
             );
-            requests.concrete = self.starting_pso().then(Default::default);
+            requests.concrete = starting.then(Default::default);
         }
         self.prepare_gi_status(world, frame);
     }
@@ -595,10 +633,10 @@ impl RenderViewPass for Gpu3dPass {
             };
             self.driven.pool = MeshPool::default();
             self.scene.reset(instances);
-            self.draws = ViewDraws::default();
-            self.target_captures = TargetCaptures::default();
+
+            self.target_captures = FrameTargets::default();
             self.upload_bytes = Vec::new();
-            self.uploaded = None;
+
             if let Some(gpu) = &mut self.gpu {
                 gpu.instances = InstanceBuffer::default();
                 gpu.clear_instance_bindings();
@@ -644,7 +682,7 @@ impl RenderViewPass for Gpu3dPass {
         }
 
         self.mesh_presentation.abort_recording();
-        self.uploaded = None;
+
         if let Some(effects) = &mut self.effects {
             effects.begin_frame(self.frame, frames);
         }
@@ -665,27 +703,25 @@ impl RenderViewPass for Gpu3dPass {
             }
             gpu.normal.begin_frame();
             gpu.sky_groups.begin_frame();
-            gpu.prune_surface_resolve_groups(self.frame);
+            gpu.surface_resolve_groups.begin_frame();
             gpu.images.begin_frame(self.frame);
             gpu.custom_bindings.begin_frame(world, self.frame);
             gpu.ibl.begin_frame();
             gpu.lightmaps.begin_frame();
-            gpu.color_bindings = None;
         }
     }
 
     fn begin_target(&mut self, target: RenderFrameTarget) {
-        if let Some(&index) = self.target_captures.indices.get(&target.logical_id())
-            && self.target_captures.targets[index].target == Some(target)
-        {
-            self.select_capture(index);
-        }
-        self.uploaded = None;
-        self.selected_for_target = false;
+        self.target_captures.select(target);
         if let Some(effects) = &mut self.effects {
             effects.select_target(target.logical_id());
         }
         if let Some(gpu) = &mut self.gpu {
+            gpu.pipelines.material_selection = self
+                .target_captures
+                .current()
+                .filter(|capture| capture.selected)
+                .map(|capture| Arc::clone(&capture.selection));
             gpu.probe_buffer.clear_target();
         }
     }
@@ -694,6 +730,9 @@ impl RenderViewPass for Gpu3dPass {
         // Successful targets publish their observations after frame extraction finishes.
         if !submitted {
             self.gi.pending.clear();
+            if self.target_captures.stamp.is_some() {
+                self.target_captures.clear();
+            }
             // Target validation can reject a plan after inspecting its draws, before begin_frame.
             if self.extraction_started {
                 self.reset_update_metrics();
@@ -724,7 +763,7 @@ impl RenderViewPass for Gpu3dPass {
         self.view_jitters.lock().abort();
         self.motion.history.abort();
         self.csm.abort();
-        for capture in &self.target_captures.targets {
+        for capture in self.target_captures.targets.values() {
             for view in capture.views.as_deref().unwrap_or_default() {
                 self.csm.take_recycled(view.id);
             }
@@ -732,7 +771,7 @@ impl RenderViewPass for Gpu3dPass {
         self.scene.instances.lods.finish_extraction(false);
         self.mesh_presentation.abort_recording();
         self.target_captures.clear();
-        self.uploaded = None;
+
         if let Some(effects) = &mut self.effects {
             effects.abort_frame();
         }
@@ -742,16 +781,14 @@ impl RenderViewPass for Gpu3dPass {
             gpu.ibl.abort_frame();
             gpu.images.abort_frame();
             gpu.probe_buffer.clear_target();
-            if let Some(gtao) = &mut gpu.gtao {
-                gtao.clear_pending();
-            }
-            gpu.color_bindings = None;
+
             gpu.commands.clear();
             gpu.shadow_commands.clear();
         }
     }
 
     fn finish_unpresented_target(&mut self, frame: &RenderFramePacket, submitted: bool) {
+        self.target_captures.discard(frame.target());
         self.driven.discard(frame);
         self.finish_target(frame, false, submitted);
         if submitted {
@@ -793,15 +830,12 @@ impl RenderViewPass for Gpu3dPass {
                 }
             }
         }
-        out.extend(self.draws.mip_demands.values().copied());
-        emit_scene(&self.scene.target, out);
-        for (index, capture) in self.target_captures.targets[..self.target_captures.used]
-            .iter()
-            .enumerate()
+        for capture in self
+            .target_captures
+            .targets
+            .values()
+            .filter(|t| t.views.is_some())
         {
-            if self.target_captures.active == Some(index) {
-                continue;
-            }
             out.extend(capture.draws.mip_demands.values().copied());
             emit_scene(&capture.scene, out);
         }
@@ -819,9 +853,12 @@ impl RenderViewPass for Gpu3dPass {
     }
 
     fn requires_linear_scene(&self) -> bool {
-        self.active_features_for_target
-            || self.draws.uses_scene_color()
-            || self.scene.views.values().any(|view| {
+        let Some(capture) = self.target_captures.current() else {
+            return false;
+        };
+        capture.active_features_for_target
+            || capture.draws.uses_scene_color()
+            || capture.scene.views.values().any(|view| {
                 view.auto_exposure.is_some()
                     || view.ssil.is_some()
                     || matches!(view.background, Some(Background::Atmosphere(_)))
@@ -853,6 +890,8 @@ impl RenderViewPass for Gpu3dPass {
             }
         }
         if self
+            .target_captures
+            .active()
             .scene
             .views
             .get(&view.id)
@@ -921,14 +960,14 @@ impl RenderViewPass for Gpu3dPass {
         self.csm = Default::default();
         self.wind_noise = None;
         self.mesh_presentation = presentation::MeshPresentation::default();
-        self.target_captures = TargetCaptures::default();
+        self.target_captures = FrameTargets::default();
         if let Some(warm) = &mut self.startup_prewarm {
             warm.invalidate_epoch();
         }
         self.scene.instances.last_good.clear();
         self.gpu = None;
         self.pipeline_cache = None;
-        self.uploaded = None;
+
         self.driven = GpuDriven::default();
         if let Some(effects) = &mut self.effects {
             effects.clear_caches();

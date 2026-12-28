@@ -960,10 +960,6 @@ impl ViewBatches {
         &self.batches
     }
 
-    pub(super) fn transparent(&self) -> &[DrawBatch] {
-        &self.batches[self.transmission_opaque..]
-    }
-
     pub(super) fn transparent_z_write(&self) -> &[DrawBatch] {
         &self.batches[self.transparent_z_write..self.transparent]
     }

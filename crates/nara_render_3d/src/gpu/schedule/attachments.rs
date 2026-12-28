@@ -161,8 +161,7 @@ pub(super) fn plan_motion(
 pub(super) fn plan_depth(
     renderer: &Gpu3dPass,
     graph: &mut ViewGraph<'_>,
-    samples: MsaaSamples,
-    sampled: bool,
+    descriptor: PooledTextureDescriptor,
     shared: bool,
     load: bool,
     (mut reads, mut writes): (Vec<GraphTextureHandle>, Vec<GraphTextureHandle>),
@@ -171,7 +170,7 @@ pub(super) fn plan_depth(
         graph,
         Render3dShared::DEPTH_LABEL,
         texture::DEPTH,
-        depth_descriptor(graph.extent(), samples, sampled),
+        descriptor,
         shared,
         load,
     )?;
@@ -186,6 +185,13 @@ pub(super) fn plan_depth(
         &reads,
         &writes,
     );
+    graph.set_attachment_intent(
+        depth,
+        chains::attachment_intent(
+            nara_render_core::gpu::AttachmentRole::Depth,
+            prior.is_some(),
+        ),
+    )?;
     Ok(depth)
 }
 

@@ -110,7 +110,14 @@ impl Gpu3dPass {
         };
         let has_contact = has_feature(Render3dShared::CONTACT_SHADOWS);
         let has_probes = has_feature(Render3dShared::SCREEN_INDIRECT);
-        for (i, &id) in self.scene.view_order.iter().enumerate() {
+        for (i, &id) in self
+            .target_captures
+            .active()
+            .scene
+            .view_order
+            .iter()
+            .enumerate()
+        {
             let Some(camera) = frame
                 .views()
                 .iter()
@@ -140,10 +147,10 @@ impl Gpu3dPass {
             {
                 status.degrade(Gi3dIssue::MissingDiffuseProbesFeature);
             }
-            if self.scene.ambient_issues.invalid & (1 << i) != 0 {
+            if self.target_captures.active().scene.ambient_issues.invalid & (1 << i) != 0 {
                 status.degrade(Gi3dIssue::InvalidAmbientCubeGrid);
             }
-            if self.scene.ambient_issues.capacity & (1 << i) != 0 {
+            if self.target_captures.active().scene.ambient_issues.capacity & (1 << i) != 0 {
                 status.degrade(Gi3dIssue::AmbientCubeBudget);
             }
             self.gi.pending.insert(id, status);

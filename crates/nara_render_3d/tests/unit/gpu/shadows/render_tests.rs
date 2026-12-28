@@ -28,7 +28,7 @@ use crate::{
     gpu::{
         lod::LodViews,
         readback::{capture_pixels, read_image},
-        scene::{Scene, ViewGeometry, ViewVisibility},
+        scene::{SceneWorld, ViewGeometry, ViewVisibility},
     },
 };
 
@@ -101,13 +101,15 @@ fn cascade_frame(
         .unwrap()
 }
 
-fn fit_scene(scene: &mut Scene, world: &World, packet: &RenderFramePacket) -> Cascades {
-    scene.capture(world, packet, false, &LodViews::default());
+fn fit_scene(scene: &mut SceneWorld, world: &World, packet: &RenderFramePacket) -> Cascades {
+    let mut target = Default::default();
+    scene.capture(&mut target, world, packet, false, &LodViews::default());
+    let scene = &scene.view(&target);
     let camera = ViewGeometry::new(packet.views()[0].mapping_3d().unwrap()).unwrap();
     Cascades::new(
         scene,
         camera,
-        &super::CascadeProjection::new(camera, scene.shadow_config).unwrap(),
+        &super::CascadeProjection::new(camera, target.shadow_config).unwrap(),
         &ViewVisibility::default(),
         CASCADE_RESOLUTION,
         &[],
@@ -136,7 +138,7 @@ fn mixed_proxy_overflow_selects_and_fits_the_ordinary_mesh() {
         1,
         Vec3::ZERO,
     );
-    let mut scene = Scene::default();
+    let mut scene = SceneWorld::default();
     let light = fit_scene(&mut scene, &world, &packet).toward_light();
     let normal = MultiMesh3dInstance {
         transform: Affine3A::from_translation(light * 48.0 - Vec3::Z * 13.0),
@@ -181,8 +183,8 @@ fn bucket_overflow_preserves_cold_cascade_depth_for_normal_and_proxy_bounds() {
             eye,
         );
         let camera = ViewGeometry::new(packet.views()[0].mapping_3d().unwrap()).unwrap();
-        let fit = |scene: &mut Scene, world: &World| fit_scene(scene, world, &packet);
-        let mut scene = Scene::default();
+        let fit = |scene: &mut SceneWorld, world: &World| fit_scene(scene, world, &packet);
+        let mut scene = SceneWorld::default();
         let empty = fit(&mut scene, &world);
         let normal = eye - Vec3::Z * 13.0 + empty.toward_light() * 48.0;
         let at = |position| MultiMesh3dInstance {
@@ -213,7 +215,7 @@ fn bucket_overflow_preserves_cold_cascade_depth_for_normal_and_proxy_bounds() {
             .set_range(0, &[anchor(80.0)])
             .unwrap();
         let warm = fit(&mut scene, &world);
-        let mut fresh = Scene::default();
+        let mut fresh = SceneWorld::default();
         let cold = fit(&mut fresh, &world);
         assert_eq!(
             scene.instances.multi_caster_buckets(owner).unwrap().len(),
@@ -253,16 +255,17 @@ fn cascade_texel_phase_survives_an_oblique_non_texel_rebase() {
         accumulated_offset: [8e9, -4e9, 6e9],
         ..Default::default()
     };
-    let mut scene = Scene::default();
+    let mut scene = SceneWorld::default();
     let mut sample = |frame, eye, origin| {
         world.insert_resource(origin);
         let packet = cascade_frame(image, view, generation, frame, eye);
-        scene.capture(&world, &packet, false, &LodViews::default());
+        let mut target = Default::default();
+        scene.capture(&mut target, &world, &packet, false, &LodViews::default());
         let camera = ViewGeometry::new(packet.views()[0].mapping_3d().unwrap()).unwrap();
         Cascades::new(
-            &scene,
+            &scene.view(&target),
             camera,
-            &super::CascadeProjection::new(camera, scene.shadow_config).unwrap(),
+            &super::CascadeProjection::new(camera, target.shadow_config).unwrap(),
             &ViewVisibility::default(),
             CASCADE_RESOLUTION,
             &[],
@@ -1375,7 +1378,7 @@ fn directional_filter_round_trips_through_view_padding() {
         Vec3::ZERO,
     );
     let camera = ViewGeometry::new(packet.views()[0].mapping_3d().unwrap()).unwrap();
-    let mut scene = Scene::default();
+    let mut scene = SceneWorld::default();
     let mut data = super::ViewData::zeroed();
     assert_eq!(ShadowFilterMode::default(), ShadowFilterMode::Pcf);
     for (mode, expected) in [
@@ -1451,15 +1454,16 @@ fn frozen_static_cascade_shadow_depth_axis_tracks_current_camera_and_matches_fea
             .unwrap()
     };
 
-    let mut scene = Scene::default();
+    let mut scene = SceneWorld::default();
     let eye0 = Vec3::new(0.0, 2.0, 0.0);
     let pkt0 = make_pkt(1, eye0);
-    scene.capture(&world, &pkt0, false, &LodViews::default());
+    let mut target = Default::default();
+    scene.capture(&mut target, &world, &pkt0, false, &LodViews::default());
     let cam0 = ViewGeometry::new(pkt0.views()[0].mapping_3d().unwrap()).unwrap();
     let c0 = Cascades::new_with_cache(
-        &scene,
+        &scene.view(&target),
         cam0,
-        &super::CascadeProjection::new(cam0, scene.shadow_config).unwrap(),
+        &super::CascadeProjection::new(cam0, target.shadow_config).unwrap(),
         &ViewVisibility::default(),
         config.cascade_resolution,
         &[],
@@ -1472,7 +1476,7 @@ fn frozen_static_cascade_shadow_depth_axis_tracks_current_camera_and_matches_fea
     let hint = super::StaticPlanHint {
         resolution: config.cascade_resolution,
         config,
-        light_entity: scene.lighting(RenderLayers::DEFAULT).sun_entity(),
+        light_entity: target.lighting(RenderLayers::DEFAULT).sun_entity(),
         light_direction: c0.light_direction,
         filter: c0.filter,
         pcss: c0.pcss,
@@ -1483,12 +1487,13 @@ fn frozen_static_cascade_shadow_depth_axis_tracks_current_camera_and_matches_fea
     // Walk camera forward along its view direction (-Z) strictly inside C0's guard band.
     let eye1 = eye0 + Vec3::new(0.0, 0.0, -0.35);
     let pkt1 = make_pkt(2, eye1);
-    scene.capture(&world, &pkt1, false, &LodViews::default());
+    let mut target = Default::default();
+    scene.capture(&mut target, &world, &pkt1, false, &LodViews::default());
     let cam1 = ViewGeometry::new(pkt1.views()[0].mapping_3d().unwrap()).unwrap();
     let c1 = Cascades::new_with_cache(
-        &scene,
+        &scene.view(&target),
         cam1,
-        &super::CascadeProjection::new(cam1, scene.shadow_config).unwrap(),
+        &super::CascadeProjection::new(cam1, target.shadow_config).unwrap(),
         &ViewVisibility::default(),
         config.cascade_resolution,
         &[],

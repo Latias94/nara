@@ -107,10 +107,10 @@ pub(super) fn scene_viewport(viewport: ViewportRect, extent: Extent2d) -> ([f32;
 }
 
 #[derive(Default)]
-pub(super) struct Scene {
+pub(super) struct SceneWorld {
     pub(super) cpu_visibility: nara_render_data_3d::VisibilityScene3d,
     pub(super) instances: InstanceTable,
-    pub(super) target: CapturedScene,
+
     outline_markers: CachedQuery<(Entity, &'static Outline3d)>,
     outlined: Option<HashMap<Entity, Outline3d>>,
     light_scene: SceneLights,
@@ -158,11 +158,19 @@ impl CapturedScene {
     }
 }
 
-impl Deref for Scene {
+/// Borrowed join for batching and encoding. Neither owner moves on target switches.
+pub(super) struct Scene<'a> {
+    world: &'a SceneWorld,
+    pub(super) target: &'a CapturedScene,
+    pub(super) instances: &'a InstanceTable,
+    pub(super) cpu_visibility: &'a nara_render_data_3d::VisibilityScene3d,
+}
+
+impl Deref for Scene<'_> {
     type Target = CapturedScene;
 
     fn deref(&self) -> &Self::Target {
-        &self.target
+        self.target
     }
 }
 
@@ -368,7 +376,16 @@ pub(super) fn lighting_revision(
     key.finish()
 }
 
-impl Scene {
+impl SceneWorld {
+    pub(super) fn view<'a>(&'a self, target: &'a CapturedScene) -> Scene<'a> {
+        Scene {
+            world: self,
+            target,
+            instances: &self.instances,
+            cpu_visibility: &self.cpu_visibility,
+        }
+    }
+
     pub(super) fn reset(&mut self, instances: InstanceTable) {
         let reflection_extractor = std::mem::take(&mut self.reflection_extractor);
         *self = Self::default();
@@ -378,21 +395,22 @@ impl Scene {
 
     pub(super) fn capture(
         &mut self,
+        target: &mut CapturedScene,
         world: &World,
         frame: &RenderFramePacket,
         outlines: bool,
         submission_views: &LodViews,
     ) {
         nara_app::profile_scope!("nara.render3d.scene_prepare");
-        self.target.clear();
-        self.target.world_origin = world
+        target.clear();
+        target.world_origin = world
             .get_resource::<WorldOriginOffset3d>()
             .copied()
             .unwrap_or_default();
         if frame.override_generation() != 0
             || world.contains_resource::<nara_render_core::view::RenderWorldOrigin>()
         {
-            self.target.world_origin.accumulated_offset = frame.resolve_world_origin(world);
+            target.world_origin.accumulated_offset = frame.resolve_world_origin(world);
         }
         for view in frame
             .views()
@@ -411,8 +429,8 @@ impl Scene {
                     || crate::fog_for_view(world, view.camera_entity),
                     |value| value.fog.map(Into::into),
                 );
-            self.target.view_order.push(view.id);
-            self.target.views.insert(
+            target.view_order.push(view.id);
+            target.views.insert(
                 view.id,
                 ViewSettings {
                     portals: world
@@ -496,7 +514,7 @@ impl Scene {
                 },
             );
         }
-        if self.views.is_empty() {
+        if target.views.is_empty() {
             return;
         }
         self.cpu_visibility.capture(world);
@@ -520,7 +538,7 @@ impl Scene {
         }
         if outlines {
             // A later scene clear replaces the entire attachment, including earlier view color.
-            self.target.first_outline_view = frame
+            target.first_outline_view = frame
                 .views()
                 .iter()
                 .rposition(|view| matches!(view.load, ViewLoadOp::Clear(_)))
@@ -528,20 +546,20 @@ impl Scene {
             let outlined = self
                 .outlined
                 .get_or_insert_with(|| capture_outlines(world, self.outline_markers.iter(world)));
-            self.target.has_outlines =
+            target.has_outlines =
                 !outlined.is_empty() && self.instances.set_outline_colors(outlined);
         }
-        self.target.quality = world.get_resource().copied().unwrap_or_default();
-        self.target.shadow_filter = world.get_resource().copied().unwrap_or_default();
-        self.target.transparency = world.get_resource().copied().unwrap_or_default();
-        self.target.shadow_config = world
+        target.quality = world.get_resource().copied().unwrap_or_default();
+        target.shadow_filter = world.get_resource().copied().unwrap_or_default();
+        target.transparency = world.get_resource().copied().unwrap_or_default();
+        target.shadow_config = world
             .get_resource::<ShadowConfig3d>()
             .copied()
             .unwrap_or_default()
             .resolved();
-        self.target.has_lightmaps = super::instances::has_lightmaps(world)
+        target.has_lightmaps = super::instances::has_lightmaps(world)
             && self.instances.draws.iter().any(Draw::has_lightmap_request);
-        self.target.area_layers.extend(
+        target.area_layers.extend(
             self.area_lights
                 .iter(world)
                 .filter(|(entity, light)| light.visible && super::lighting::visible(entity))
@@ -554,18 +572,20 @@ impl Scene {
         );
         self.light_scene.capture(
             world,
-            self.target.shadow_config,
+            target.shadow_config,
             nara_app::diagnostics::emit_diagnostic_to_tracing,
             super::lightmap::shadowmask_key,
         );
-        for view in self.target.views.values() {
-            self.target
+        for view in target.views.values() {
+            target
                 .lights
                 .entry(view.visibility.layers)
                 .or_insert_with(|| self.light_scene.for_layers(view.visibility.layers));
         }
     }
+}
 
+impl CapturedScene {
     pub(super) fn specialization(
         &self,
         id: RenderViewId,
@@ -616,28 +636,38 @@ impl Scene {
         static EMPTY: ViewLights = ViewLights::EMPTY;
         self.lights.get(&layers).unwrap_or(&EMPTY)
     }
+}
 
+impl Scene<'_> {
     pub(super) fn capture_lighting(&self, layers: RenderLayers) -> ViewLights {
-        self.light_scene.for_layers(layers)
+        self.world.light_scene.for_layers(layers)
     }
 
     pub(super) fn outline(&self, slot: usize) -> Option<bool> {
-        self.outlined
+        self.world
+            .outlined
             .as_ref()?
             .get(&self.instances.draws[slot].entity)
             .map(|outline| outline.occluded)
             .filter(|_| self.has_outlines)
     }
+}
 
-    pub(super) fn capture_probes(&mut self, world: &World, draws: &ViewDraws) {
-        self.target.environments.take();
-        self.target.probes.clear();
-        self.target.probe_specialization = Default::default();
-        self.target.irradiance_probes.clear();
-        self.target.ambient_cubes.clear();
-        self.target.ambient_issues = Default::default();
+impl SceneWorld {
+    pub(super) fn capture_probes(
+        &mut self,
+        target: &mut CapturedScene,
+        world: &World,
+        draws: &ViewDraws,
+    ) {
+        target.environments.take();
+        target.probes.clear();
+        target.probe_specialization = Default::default();
+        target.irradiance_probes.clear();
+        target.ambient_cubes.clear();
+        target.ambient_issues = Default::default();
         let lit_views: [_; MAX_VIEWS_PER_TARGET] = std::array::from_fn(|index| {
-            let &id = self.view_order.get(index)?;
+            let &id = target.view_order.get(index)?;
             let view = draws.view(id).ok()?;
             view.needs_lighting()
                 .then_some((view.visibility.layers, view.frustum))
@@ -646,42 +676,42 @@ impl Scene {
             view.map(|(layers, frustum)| (1 << index, layers, frustum))
         });
         if views.clone().next().is_some() {
-            if !self.disable_ibl {
+            if !target.disable_ibl {
                 self.reflection_extractor
-                    .capture(world, views, &mut self.target.probes);
+                    .capture(world, views, &mut target.probes);
             }
             // Capture faces share the same material groups. They have no shadow maps,
             // fog, screen lighting or recursive reflection probes.
             use super::pipeline::PbrSpecialization as Spec;
             let mut area = false;
             let mut cookies = false;
-            for request in self.probes.iter().filter_map(Probe::capture_request) {
+            for request in target.probes.iter().filter_map(Probe::capture_request) {
                 let layers = request.settings().capture_layers;
-                area |= self.area_layers.iter().any(|&v| v.intersects(layers));
+                area |= target.area_layers.iter().any(|&v| v.intersects(layers));
                 cookies |= self
-                    .capture_lighting(layers)
+                    .light_scene
+                    .for_layers(layers)
                     .visible_cookies(|_, _| true)
                     .next()
                     .is_some();
             }
-            self.target.probe_specialization = Spec::default()
+            target.probe_specialization = Spec::default()
                 .with(Spec::AREA_LIGHTS, area)
                 .with(Spec::COOKIES, cookies)
-                .with(Spec::GI, self.has_lightmaps);
-            self.irradiance_extractor.capture(
+                .with(Spec::GI, target.has_lightmaps);
+            self.irradiance_extractor
+                .capture(world, &lit_views, &mut target.irradiance_probes);
+            target.ambient_issues = self.ambient_extractor.capture(
                 world,
+                target.world_origin,
                 &lit_views,
-                &mut self.target.irradiance_probes,
-            );
-            self.target.ambient_issues = self.ambient_extractor.capture(
-                world,
-                self.target.world_origin,
-                &lit_views,
-                &mut self.target.ambient_cubes,
+                &mut target.ambient_cubes,
             );
         }
     }
+}
 
+impl CapturedScene {
     pub(super) fn camera_environment(&self, id: RenderViewId) -> Option<IblSource<'_>> {
         if self.disable_ibl {
             return None;

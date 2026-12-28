@@ -893,7 +893,7 @@ mod shadow_prewarm_tests {
     use crate::{
         DirectionalLight, MultiMesh3d, MultiMesh3dInstance, MultiMesh3dInstances, MultiMeshLod3d,
         StandardMaterial, geometry,
-        gpu::{LodViews, MaterialRequests, batch::ViewDraws, scene::Scene},
+        gpu::{LodViews, MaterialRequests, batch::ViewDraws},
     };
 
     #[test]
@@ -970,9 +970,11 @@ mod shadow_prewarm_tests {
         .unwrap()
         .unwrap();
 
-        let mut scene = Scene::default();
-        scene.instances.begin_extraction();
-        scene.capture(&world, &frame, false, &LodViews::default());
+        let mut state = crate::gpu::scene::SceneWorld::default();
+        let mut target = crate::gpu::scene::CapturedScene::default();
+        state.instances.begin_extraction();
+        state.capture(&mut target, &world, &frame, false, &LodViews::default());
+        let scene = state.view(&target);
         let mut draws = ViewDraws::default();
         draws.prepare(&scene, &frame, None, 0.0);
         let view = draws.view(frame.views()[0].id).unwrap();

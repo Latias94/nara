@@ -1,7 +1,6 @@
 use nara_render_core::gpu::{
-    BindGroupKind, GpuAllocationId, GpuEpoch, RenderPassContext, ViewPassResources,
-    WgpuRenderError, begin_raster_pass, bind_group_with_kind, color_attachment, depth_attachment,
-    texture_binding,
+    BindGroupKind, RenderPassContext, ViewPassResources, WgpuRenderError, begin_raster_pass,
+    color_attachment, depth_attachment, texture_binding,
 };
 
 use super::schedule::texture;
@@ -31,11 +30,9 @@ pub(super) enum SurfaceReplay {
     Normals,
 }
 
-#[derive(Clone, Copy, PartialEq, Eq, Hash)]
-pub(super) struct SurfaceResolveKey {
-    epoch: GpuEpoch,
-    kind: SurfaceReplay,
-    inputs: [Option<GpuAllocationId>; 4],
+pub(super) struct ResolvePipeline {
+    pipeline: wgpu::RenderPipeline,
+    layout: wgpu::BindGroupLayout,
 }
 
 impl SurfaceReplay {
@@ -48,10 +45,10 @@ impl SurfaceReplay {
 
     pub(super) fn resolve_pipeline<'a>(
         self,
-        pipelines: &'a mut [Option<wgpu::RenderPipeline>; 2],
+        pipelines: &'a mut [Option<ResolvePipeline>; 2],
         device: &wgpu::Device,
         cache: Option<&wgpu::PipelineCache>,
-    ) -> (&'a wgpu::RenderPipeline, bool) {
+    ) -> (&'a ResolvePipeline, bool) {
         let slot = &mut pipelines[self as usize];
         let hit = slot.is_some();
         let pipeline = slot.get_or_insert_with(|| {
@@ -68,7 +65,7 @@ impl SurfaceReplay {
                 SurfaceReplay::Reflectance => "fs_main",
                 SurfaceReplay::Normals => "fs_normal",
             };
-            RasterPipeline {
+            let pipeline = RasterPipeline {
                 vertex: (&shader, "vs_main"),
                 cache,
                 ..RasterPipeline::fullscreen(
@@ -78,7 +75,11 @@ impl SurfaceReplay {
                     &targets[..self.target_count()],
                 )
             }
-            .create(device)
+            .create(device);
+            ResolvePipeline {
+                layout: pipeline.get_bind_group_layout(0),
+                pipeline,
+            }
         });
         (pipeline, hit)
     }
@@ -96,13 +97,6 @@ impl SurfaceReplay {
 }
 
 impl DeviceData {
-    pub(super) fn prune_surface_resolve_groups(&mut self, frame: u64) {
-        self.surface_resolve_groups.retain(|key| {
-            key.epoch == self.epoch && key.inputs.iter().flatten().all(|id| id.is_live())
-        });
-        self.surface_resolve_groups.prune(frame);
-    }
-
     pub(super) fn record_surface_replay(
         &mut self,
         context: &mut RenderPassContext<'_>,
@@ -111,10 +105,8 @@ impl DeviceData {
         output: SurfaceReplay,
     ) -> Result<(), WgpuRenderError> {
         let batches = record.batches.all_opaque();
-        let scene_color = super::raster::opaque_scene_color(
-            graph,
-            !record.batches.scene_color_opaque().is_empty(),
-        )?;
+        let scene_color =
+            super::raster::opaque_scene_color(graph, record.plan.steps.scene_color_opaque)?;
         self.prepare_commands(
             context,
             record,
@@ -122,12 +114,10 @@ impl DeviceData {
             DrawPass::SurfaceReplay(record.samples, output),
             (scene_color, None),
         )?;
-        let bindings = self
-            .color_bindings
-            .as_mut()
-            .ok_or(WgpuRenderError::InvalidTarget(
-                "3D surface replay requires its view bindings",
-            ))?;
+        let mut color = record.recording.color.borrow_mut();
+        let bindings = color.as_mut().ok_or(WgpuRenderError::InvalidTarget(
+            "3D surface replay requires its view bindings",
+        ))?;
         bindings.prepare(
             context,
             &self.pipelines,
@@ -170,7 +160,6 @@ impl DeviceData {
         view: &nara_render_core::ExtractedView,
         graph: ViewPassResources<'_>,
         output: SurfaceReplay,
-        frame: u64,
     ) -> Result<(), WgpuRenderError> {
         let device = context.device;
         let count = output.target_count();
@@ -194,31 +183,12 @@ impl DeviceData {
             inputs[index + 1] = input.allocation_id;
             *entry = texture_binding(index as u32 + 1, input.target.view);
         }
-        let epoch = context.epoch;
-        let create = || {
-            bind_group_with_kind(
-                device,
-                BindGroupKind::PostProcess,
-                LABEL,
-                &pipeline.get_bind_group_layout(0),
-                &entries[..=count],
-            )
-        };
-        let group = if inputs[..=count].iter().all(Option::is_some) {
-            self.surface_resolve_groups
-                .get_or_create(
-                    &SurfaceResolveKey {
-                        epoch,
-                        kind: output,
-                        inputs,
-                    },
-                    frame,
-                    create,
-                )
-                .clone()
-        } else {
-            create()
-        };
+        let group = self.surface_resolve_groups.group(
+            device,
+            &pipeline.layout,
+            (BindGroupKind::PostProcess, LABEL, &entries[..=count]),
+            inputs,
+        );
         // The normal resolve discards uncovered samples, preserving reconstructed normals.
         let load = match output {
             SurfaceReplay::Normals => wgpu::LoadOp::Load,
@@ -227,7 +197,7 @@ impl DeviceData {
         let attachments = attachments(graph, output, load)?;
         let mut pass = begin_raster_pass(context.encoder, LABEL, &attachments[..count], None);
         set_viewport(&mut pass, view.viewport);
-        pass.set_pipeline(pipeline);
+        pass.set_pipeline(&pipeline.pipeline);
         pass.set_bind_group(0, &group, &[]);
         pass.draw(0..3, 0..1);
         drop(pass);

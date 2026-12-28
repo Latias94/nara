@@ -50,7 +50,7 @@ fn changing_the_seventh_binding_creates_a_distinct_cached_group() {
         std::array::from_fn(|index| binding(index as u32, shared.as_entire_binding()));
     let mut second = first.clone();
     second[6] = binding(6, replacement.as_entire_binding());
-    let mut group = |entries: &[wgpu::BindGroupEntry<'_>]| {
+    let group = |bindings: &mut PassBindings, entries: &[wgpu::BindGroupEntry<'_>]| {
         bindings.group(
             device,
             &layout,
@@ -58,9 +58,17 @@ fn changing_the_seventh_binding_creates_a_distinct_cached_group() {
             residency,
         )
     };
-    let original = group(&first);
-    let changed = group(&second);
+    let original = group(&mut bindings, &first);
+    let changed = group(&mut bindings, &second);
     assert_ne!(original, changed);
-    assert_eq!(group(&first), original);
-    assert_eq!(group(&second), changed);
+    let capacity = bindings.scratch.capacity();
+    for _ in 0..100 {
+        bindings.begin_frame();
+        assert_eq!(group(&mut bindings, &first), original);
+        assert_eq!(group(&mut bindings, &second), changed);
+        assert_eq!(bindings.scratch.capacity(), capacity);
+        assert!(bindings.scratch.is_empty());
+    }
+    drop(allocation);
+    assert_ne!(group(&mut bindings, &first), original);
 }

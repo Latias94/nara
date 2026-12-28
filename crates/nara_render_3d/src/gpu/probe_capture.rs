@@ -107,7 +107,9 @@ impl Gpu3dPass {
         }
         let mut lightmaps = self.lightmap_views.borrow_mut();
         lightmaps.add_cookies(
-            self.scene
+            self.target_captures
+                .active()
+                .scene
                 .lighting(batches.visibility.layers)
                 .visible_cookies(|center, radius| {
                     lit && BoundingSphere::new(center, radius)
@@ -118,7 +120,7 @@ impl Gpu3dPass {
         if !lit {
             return;
         }
-        for (index, _) in batches.mesh_slots(&self.draws.instances) {
+        for (index, _) in batches.mesh_slots(&self.target_captures.active().draws.instances) {
             let draw = &self.scene.instances.draws[index];
             if draw.has_lightmap_request()
                 && draw
@@ -135,17 +137,20 @@ impl Gpu3dPass {
         graph: &mut ViewGraph<'_>,
         view: RenderViewId,
         step: ViewStepId,
+        first_declaration: bool,
     ) -> Result<(), WgpuRenderError> {
         let ibl = self
             .gpu
             .as_ref()
             .filter(|gpu| gpu.device == *graph.device())
             .map(|gpu| &gpu.ibl);
-        let environments = self.scene.environments(graph.device(), ibl);
+        let capture = self.target_captures.active();
+        let scene = self.scene.view(&capture.scene);
+        let environments = scene.environments(graph.device(), ibl);
         if environments.bake_view != Some(view) {
             return Ok(());
         }
-        let mut materials = self.target_captures.requests().borrow_mut();
+        let mut materials = capture.material_requests.borrow_mut();
         let mut lightmaps = self.lightmap_views.borrow_mut();
         let mut scheduled = false;
         for capture in environments.probes().filter_map(Probe::dynamic_capture) {
@@ -157,45 +162,38 @@ impl Gpu3dPass {
             let faces = faces
                 .map(|index| face_camera(request, origin, index))
                 .collect::<Result<Vec<_>, _>>()?;
-            let lights = self
-                .scene
-                .capture_lighting(request.settings().capture_layers);
-            lightmaps.add_cookies(
-                lights.visible_cookies(|center, radius| {
-                    let relative = center - origin;
-                    BoundingSphere::new(relative, radius).is_none_or(|sphere| {
-                        faces
-                            .iter()
-                            .any(|(_, frustum)| frustum.intersects_sphere(sphere))
-                    })
-                }),
-                false,
-            );
-            let visible = self
-                .scene
+            if first_declaration {
+                let lights = scene.capture_lighting(request.settings().capture_layers);
+                lightmaps.add_cookies(
+                    lights.visible_cookies(|center, radius| {
+                        let relative = center - origin;
+                        BoundingSphere::new(relative, radius).is_none_or(|sphere| {
+                            faces
+                                .iter()
+                                .any(|(_, frustum)| frustum.intersects_sphere(sphere))
+                        })
+                    }),
+                    false,
+                );
+            }
+            let visible = scene
                 .instances
                 .order
                 .iter()
                 .copied()
                 .filter(|&index| {
-                    captures_draw(&self.scene, index, request)
+                    captures_draw(&scene, index, request)
                         && faces.iter().any(|(camera, frustum)| {
-                            face_sees(&self.scene, index, origin, *camera, frustum)
+                            face_sees(&scene, index, origin, *camera, frustum)
                         })
                 })
                 .inspect(|&index| {
-                    if self.scene.instances.draws[index].has_lightmap_request() {
+                    if first_declaration && scene.instances.draws[index].has_lightmap_request() {
                         lightmaps.add_draw(index, false);
                     }
                 });
-            for index in self.scene.instances.host_variants(visible) {
-                materials.add(
-                    &self.scene,
-                    index,
-                    DrawPass::Probe,
-                    (false, false, false),
-                    false,
-                );
+            for index in scene.instances.host_variants(visible) {
+                materials.add(&scene, index, DrawPass::Probe, (false, false, false), false);
             }
         }
         if scheduled {
@@ -215,7 +213,8 @@ impl Gpu3dPass {
         time_seconds: f64,
     ) -> Result<(), WgpuRenderError> {
         let gpu = self.gpu.as_mut().expect("3D device data initialized");
-        let environments = self.scene.environments(context.device, Some(&gpu.ibl));
+        let capture = self.target_captures.active();
+        let environments = capture.scene.environments(context.device, Some(&gpu.ibl));
         let Some(view) = environments.bake_view else {
             return Ok(());
         };
@@ -244,7 +243,7 @@ impl Gpu3dPass {
             .wind_noise
             .as_ref()
             .expect("3D wind texture initialized")
-            .view(self.wind.at_time(time_seconds));
+            .view(capture.wind.at_time(time_seconds));
         gpu.lightmaps.prepare(
             context,
             &mut self.scene.instances,
@@ -257,7 +256,12 @@ impl Gpu3dPass {
         for (work, origin) in captures {
             gpu.capture_probe(
                 context,
-                (&self.scene, &self.driven.pool, self.frame, view),
+                (
+                    &self.scene.view(&capture.scene),
+                    &self.driven.pool,
+                    self.frame,
+                    view,
+                ),
                 (
                     &draws,
                     &wind,

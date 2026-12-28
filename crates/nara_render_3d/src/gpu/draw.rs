@@ -17,7 +17,7 @@ use super::{
 
 #[derive(Clone, Copy)]
 pub(super) struct MeshDrawContext<'a> {
-    pub(super) scene: &'a Scene,
+    pub(super) scene: &'a Scene<'a>,
     pub(super) pool: Option<&'a MeshPool>,
     pub(super) frame: u64,
     pub(super) wireframe: bool,
@@ -26,7 +26,7 @@ pub(super) struct MeshDrawContext<'a> {
 }
 
 impl<'a> MeshDrawContext<'a> {
-    pub(super) fn new(scene: &'a Scene, pool: Option<&'a MeshPool>, frame: u64) -> Self {
+    pub(super) fn new(scene: &'a Scene<'a>, pool: Option<&'a MeshPool>, frame: u64) -> Self {
         Self {
             scene,
             pool,
@@ -395,7 +395,7 @@ impl DrawCommand {
 
     pub(super) fn lod_mesh_offsets<'a>(
         &'a self,
-        scene: &'a Scene,
+        scene: &'a Scene<'a>,
         level: usize,
     ) -> (&'a std::sync::Arc<nara_asset::model::MeshAsset>, u32, i32) {
         if level == 0 {
