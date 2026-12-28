@@ -67,6 +67,8 @@ pub struct AiObservationSummary {
     pub status: AiObserveStatus,
     pub tick: u64,
     pub digest: [u8; 32],
+    /// Cumulative local edge delivery attempts suppressed by ledger capacity.
+    pub ledger_pressure_events: u64,
     /// All published core AI agents, before filtering.
     pub total_agents: usize,
     /// All published crowd units, before filtering.
@@ -95,6 +97,7 @@ pub struct AiObserveSnapshotSource {
     status: AiObserveStatus,
     tick: u64,
     digest: [u8; 32],
+    ledger_pressure_events: u64,
     agents: BTreeMap<u64, AiAgentObservation>,
     crowd_units: BTreeMap<u64, AiCrowdEntry>,
     decision_index: Vec<(u64, usize)>,
@@ -128,6 +131,7 @@ impl AiObserveSnapshotSource {
             status: AiObserveStatus::Live,
             tick,
             digest,
+            ledger_pressure_events: 0,
             agents,
             crowd_units,
             decision_index,
@@ -146,6 +150,11 @@ impl AiObserveSnapshotSource {
         }
     }
 
+    pub(crate) fn with_ledger_pressure(mut self, events: u64) -> Self {
+        self.ledger_pressure_events = events;
+        self
+    }
+
     pub const fn status(&self) -> AiObserveStatus {
         self.status
     }
@@ -155,6 +164,7 @@ impl AiObserveSnapshotSource {
             status: self.status,
             tick: self.tick,
             digest: self.digest,
+            ledger_pressure_events: self.ledger_pressure_events,
             total_agents: self.agents.len(),
             total_crowd_units: self.crowd_units.len(),
             matched_agents,

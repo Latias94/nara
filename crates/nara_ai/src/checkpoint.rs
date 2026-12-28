@@ -180,7 +180,6 @@ pub struct AiSnapshotLease {
     pub(crate) generation: u64,
     pub(crate) digest: [u8; 32],
     simulation: [u8; 32],
-    effect_intent_digest: [u8; 32],
     pub(crate) slot: Option<Slot>,
     returns: Returns,
 }
@@ -200,10 +199,7 @@ impl AiSnapshotLease {
     /// Recompute the lease from immutable participant digests and host data.
     pub fn verify_snapshot_digest(&self) -> Result<(), AiError> {
         let slot = self.slot.as_ref().ok_or(AiError::InvalidSnapshot)?;
-        let sim = slot.simulation_digest(
-            self.effect_intent_digest,
-            &slot.host.encode_with_queue(&VecDeque::new())?,
-        );
+        let sim = slot.simulation_digest(&slot.host.encode_with_queue(&VecDeque::new())?);
         if sim != self.simulation || local_digest(sim, &slot.host.encode()?) != self.digest {
             return Err(AiError::InvalidSnapshot);
         }
@@ -326,7 +322,7 @@ impl AiRuntime {
         if std::mem::take(&mut self.pool.fail_capture) {
             return Err(AiError::SnapshotPoolExhausted);
         }
-        Ok(self.finish_lease(lease, &bytes, &simulation))
+        Ok(Self::finish_lease(lease, &bytes, &simulation))
     }
     pub(crate) fn take_lease(&mut self) -> Result<AiSnapshotLease, AiError> {
         self.reserve_snapshot()?;
@@ -361,44 +357,17 @@ impl AiRuntime {
             generation: self.pool.next + 1,
             digest: [0; 32],
             simulation: [0; 32],
-            effect_intent_digest: [0; 32],
             slot: self.pool.free.pop(),
             returns: self.pool.returns.clone(),
         })
     }
     pub(crate) fn finish_lease(
-        &self,
         mut lease: AiSnapshotLease,
         host_bytes: &[u8],
         simulation_bytes: &[u8],
     ) -> Arc<AiSnapshotLease> {
         let slot = lease.slot.as_ref().expect("reserved lease");
-        // Core already hashes raw committed_events, agent IDs, cadence and executions.
-        // Add ordered committed slots before filtering, including on portable restore.
-        let mut h = CanonicalHasher::new(b"nara.ai.effect-intent.v1");
-        let slots = self.kernel.committed_slots();
-        h.update(&(slots.len() as u64).to_le_bytes());
-        for s in slots {
-            h.update(&s.key.agent.0.to_le_bytes());
-            h.update(&s.key.activation.0.to_le_bytes());
-            h.update(&[s.key.channel.0]);
-            h.update(&s.key.execution.0.to_le_bytes());
-            h.update(&s.action.0.to_le_bytes());
-            h.update_target_key(s.target);
-            h.update(&s.resources.0.to_le_bytes());
-        }
-        // Events are fully covered by Core. Bind their pre-filter routing to
-        // the committed slot stream without re-encoding payloads or effect IDs.
-        for event in self.kernel.committed_events() {
-            h.update(&[match event {
-                IntentEvent::Enter(_, EffectDelivery::Continuous) => 0,
-                IntentEvent::Enter(_, EffectDelivery::DeduplicatedEdge { .. }) => 1,
-                IntentEvent::Enter(_, EffectDelivery::DeferredUntilSettlement) => 2,
-                IntentEvent::Exit(..) => 3,
-            }]);
-        }
-        lease.effect_intent_digest = h.finalize();
-        lease.simulation = slot.simulation_digest(lease.effect_intent_digest, simulation_bytes);
+        lease.simulation = slot.simulation_digest(simulation_bytes);
         lease.digest = local_digest(lease.simulation, host_bytes);
         Arc::new(lease)
     }
@@ -490,10 +459,11 @@ fn local_digest(simulation: [u8; 32], host: &[u8]) -> [u8; 32] {
     h.finalize()
 }
 impl Slot {
-    fn simulation_digest(&self, intents: [u8; 32], host_bytes: &[u8]) -> [u8; 32] {
-        let mut h = CanonicalHasher::new(b"nara.ai.simulation.v2");
+    fn simulation_digest(&self, host_bytes: &[u8]) -> [u8; 32] {
+        let mut h = CanonicalHasher::new(b"nara.ai.simulation.v3");
+        // Krisix captures the kernel digest, including active executions and the
+        // full intent events (delivery policies and effect IDs) before host filtering.
         h.update(&self.core.canonical_digest());
-        h.update(&intents);
         h.update(host_bytes);
         #[cfg(feature = "htn")]
         for (id, s) in &self.plans {

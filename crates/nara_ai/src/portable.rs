@@ -338,7 +338,7 @@ impl AiSnapshot {
                 .expect("preflighted crowd slot");
         }
         host.publish_restore(rt, epoch);
-        let lease = rt.finish_lease(lease, &host_bytes, &simulation_bytes);
+        let lease = AiRuntime::finish_lease(lease, &host_bytes, &simulation_bytes);
         rt.publish_lease(lease);
         Ok(())
     }
