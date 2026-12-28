@@ -1,19 +1,21 @@
-use super::super::frame_cache::FrameCache;
-
 use crate::shader::builtin::{
     LIGHTING_2D, LIGHTING_2D_RASTER, SHADOW_FIELD_2D, SHADOW_FIELD_2D_EVALUATE_WORKGROUP_SIZE,
     SHADOW_FIELD_2D_FLOOD_WORKGROUP_SIZE, SHADOW_FIELD_2D_SEED_WORKGROUP_SIZE, TILED_LIGHTS_2D,
     TILED_LIGHTS_2D_BIN_LIGHTS_WORKGROUP_SIZE,
     dispatch::{dispatch_workgroups_2d, dispatch_workgroups_3d},
 };
+use crate::sprite_render::surface::LightingDraw2d;
 use nara_render_core::{
     ViewportRect,
-    gpu::{RenderPipelineCache, texture_layout_entry},
+    gpu::{
+        BindGroupKey, BindGroupResource, LayoutEntries, PhysicalImageRevision, RenderPipelineCache,
+        ResidencyBindGroupCache, texture_layout_entry,
+    },
 };
 
 use super::resources::{DISTANCE_FORMAT, GpuView, JUMP_COUNT, SEED_FORMAT, TILE_WORDS, tile_grid};
 use super::{
-    LABEL, LightingLayers, LightingTier, RenderPassContext, ShadowGrid, ShadowViews,
+    LABEL, LightingLayers, LightingTier, RenderPassContext, ShadowGrid, ShadowViews, SurfaceMap,
     WgpuRenderError,
 };
 
@@ -41,11 +43,16 @@ impl UnlitComposite {
         }
     }
 
+    pub(super) fn begin_frame(&mut self) {
+        self.groups.begin_frame();
+    }
+
     pub(super) fn draw(
         &mut self,
         ctx: &mut RenderPassContext<'_>,
         view: &nara_render_core::ExtractedView,
-        source: &wgpu::TextureView,
+        layers: &LightingLayers<'_>,
+        frame: u64,
     ) -> Result<(), WgpuRenderError> {
         use nara_render_core::{
             ViewLoadOp,
@@ -53,11 +60,10 @@ impl UnlitComposite {
             shader::builtin::POST_PROCESS,
         };
         const COPY: &str = "nara.2d.lighting.unlit";
-        self.groups.begin_frame();
         let pipeline_cache = ctx.pipeline_cache();
         let (pipeline, layout) =
             self.cache
-                .get_or_try_create(ctx.target.format, self.groups.frame, |device| {
+                .get_or_try_create(ctx.target.format, frame, |device| {
                     let module = shader(device, COPY, POST_PROCESS);
                     let colors = [Some(wgpu::ColorTargetState {
                         format: ctx.target.format,
@@ -72,9 +78,12 @@ impl UnlitComposite {
                     let layout = pipeline.get_bind_group_layout(0);
                     Ok((pipeline, layout))
                 })?;
-        let group = self
-            .groups
-            .get(ctx.device, &layout, [None; 2], &[texture(0, source)]);
+        let group = self.groups.get(
+            ctx.device,
+            &layout,
+            [layers.residency[0], None],
+            &[texture(0, layers.lit.view)],
+        );
         let load = match view.load {
             ViewLoadOp::Clear(color) => wgpu::LoadOp::Clear(premultiplied_clear_color(color)),
             _ => wgpu::LoadOp::Load,
@@ -230,17 +239,28 @@ impl Pipelines {
         };
         let pipeline = self.composite.get(ctx.target.format, mode)?;
         let fallback = layers.lit.view;
-        let mut entries = vec![
-            texture(0, layers.lit.view),
-            texture(2, layers.unlit.unwrap_or(layers.lit).view),
-        ];
-        self.light_entries(view, distance.unwrap_or(fallback), fallback, &mut entries)?;
-        let group = self.composite.rgb_groups.get(
-            ctx.device,
-            &self.composite.rgb_layout,
-            layers.residency,
-            &entries,
-        );
+        let lit = texture(0, layers.lit.view);
+        let unlit = texture(2, layers.unlit.unwrap_or(layers.lit).view);
+        let [params, lights, geometry, cookies] = self.light_entries(view, fallback)?;
+        let groups = &mut self.composite.rgb_groups;
+        let layout = &self.composite.rgb_layout;
+        let group = if self.tier == LightingTier::Raster {
+            groups.get(
+                ctx.device,
+                layout,
+                layers.residency,
+                &[lit, unlit, params, lights, geometry, cookies],
+            )
+        } else {
+            let tiles = view.tiles.binding(4)?;
+            let field = texture(5, distance.unwrap_or(fallback));
+            groups.get(
+                ctx.device,
+                layout,
+                layers.residency,
+                &[lit, unlit, params, lights, tiles, field, geometry, cookies],
+            )
+        };
         composite_pass(ctx, viewport, load, &pipeline, &group);
         if layers.separate_alpha {
             let alpha = layers
@@ -267,41 +287,65 @@ impl Pipelines {
         view: &GpuView,
         distance: Option<&wgpu::TextureView>,
         draw: wgpu::BufferBinding<'_>,
-        [normal, specular, mask]: [&wgpu::TextureView; 3],
+        maps: [&SurfaceMap; 3],
     ) -> Result<wgpu::BindGroup, WgpuRenderError> {
-        let mut entries = Vec::with_capacity(10);
-        entries.extend([
-            wgpu::BindGroupEntry {
-                binding: 0,
-                resource: wgpu::BindingResource::Buffer(draw),
-            },
-            texture(6, normal),
-            texture(9, specular),
-            texture(12, mask),
-        ]);
-        self.light_entries(view, distance.unwrap_or(normal), mask, &mut entries)?;
-        Ok(self.normal_groups.get(device, layout, [None; 2], &entries))
+        let draw = wgpu::BindGroupEntry {
+            binding: 0,
+            resource: wgpu::BindingResource::Buffer(draw),
+        };
+        let [normal, specular, mask] = maps;
+        let [params, lights, geometry, cookies] = self.light_entries(view, &mask.view)?;
+        let ids = maps.map(|map| map.allocation);
+        let revisions = maps.map(|map| map.revision);
+        let revision = |binding| surface_revision(binding, revisions);
+        let field = texture(5, distance.unwrap_or(&normal.view));
+        let normal = texture(NORMAL, &normal.view);
+        let specular = texture(SPECULAR, &specular.view);
+        let mask = texture(MASK, &mask.view);
+        let groups = &mut self.normal_groups;
+        Ok(if self.tier == LightingTier::Raster {
+            groups.get_with_revisions(
+                device,
+                layout,
+                ids,
+                &[
+                    draw, normal, specular, mask, params, lights, geometry, cookies,
+                ],
+                revision,
+            )
+        } else {
+            let tiles = view.tiles.binding(4)?;
+            groups.get_with_revisions(
+                device,
+                layout,
+                ids,
+                &[
+                    draw, normal, specular, mask, params, lights, tiles, field, geometry, cookies,
+                ],
+                revision,
+            )
+        })
     }
 
     fn light_entries<'a>(
         &self,
         view: &'a GpuView,
-        distance: &'a wgpu::TextureView,
         fallback_cookie: &'a wgpu::TextureView,
-        entries: &mut Vec<wgpu::BindGroupEntry<'a>>,
-    ) -> Result<(), WgpuRenderError> {
-        entries.push(view.uniform.binding(1)?);
-        if self.tier == LightingTier::Raster {
-            entries.push(view.light_records.binding(3)?);
-            entries.push(view.geometry_records.binding(7)?);
+    ) -> Result<[wgpu::BindGroupEntry<'a>; 4], WgpuRenderError> {
+        let (lights, geometry) = if self.tier == LightingTier::Raster {
+            (
+                view.light_records.binding(3)?,
+                view.geometry_records.binding(7)?,
+            )
         } else {
-            entries.push(view.lights.binding(3)?);
-            entries.push(view.tiles.binding(4)?);
-            entries.push(texture(5, distance));
-            entries.push(view.geometry.binding(7)?);
-        }
-        entries.push(texture(8, view.cookies.view().unwrap_or(fallback_cookie)));
-        Ok(())
+            (view.lights.binding(3)?, view.geometry.binding(7)?)
+        };
+        Ok([
+            view.uniform.binding(1)?,
+            lights,
+            geometry,
+            texture(8, view.cookies.view().unwrap_or(fallback_cookie)),
+        ])
     }
 }
 
@@ -398,12 +442,12 @@ impl ComputeKernel {
         }
     }
 
-    fn dispatch(
+    fn dispatch<const N: usize>(
         &mut self,
         ctx: &mut RenderPassContext<'_>,
-        residency: [Option<super::GpuAllocationId>; 2],
+        residency: Residency,
         [x, y, z]: [u32; 3],
-        entries: &[wgpu::BindGroupEntry<'_>],
+        entries: &[wgpu::BindGroupEntry<'_>; N],
     ) {
         let group = self
             .groups
@@ -575,63 +619,50 @@ fn shader(device: &wgpu::Device, label: &'static str, source: &'static str) -> w
 
 const MAX_BIND_GROUPS: usize = 4_096;
 
-#[derive(Clone, PartialEq, Eq, Hash)]
-enum BindingKey {
-    Buffer(wgpu::Buffer, u64, Option<wgpu::BufferSize>),
-    Texture(wgpu::TextureView),
-}
-
-// Each cache serves one layout. Bound the lifetime so cached views cannot retain evicted
-// graph textures indefinitely.
-type GroupKey = (wgpu::BindGroupLayout, [Option<(u32, BindingKey)>; 10]);
 type Residency = [Option<super::GpuAllocationId>; 2];
 
-#[derive(Default)]
-struct BindGroups {
-    groups: FrameCache<GroupKey, (Residency, wgpu::BindGroup), 512, MAX_BIND_GROUPS>,
-    frame: u64,
+struct BindGroups(ResidencyBindGroupCache<BindGroupKey>);
+
+impl Default for BindGroups {
+    fn default() -> Self {
+        Self(ResidencyBindGroupCache::new(MAX_BIND_GROUPS, 2))
+    }
 }
 
 impl BindGroups {
     fn begin_frame(&mut self) {
-        self.frame = self.frame.saturating_add(1);
-        self.groups
-            .retain(|_, (ids, _), _| ids.iter().flatten().all(|id| id.is_live()));
-        self.groups.prune(self.frame, 2);
+        self.0.begin_frame();
     }
 
-    fn get(
+    fn get<const N: usize>(
         &mut self,
         device: &wgpu::Device,
         layout: &wgpu::BindGroupLayout,
         residency: Residency,
-        entries: &[wgpu::BindGroupEntry<'_>],
+        entries: &[wgpu::BindGroupEntry<'_>; N],
     ) -> wgpu::BindGroup {
-        // Keep cache hits heap-free, including the full surface layout.
-        let mut bindings = std::array::from_fn(|_| None);
-        if entries.len() > bindings.len() || !residency.iter().flatten().all(|id| id.is_live()) {
-            return bind(device, layout, entries);
+        self.get_with_revisions(device, layout, residency, entries, |_| {
+            PhysicalImageRevision::ZERO
+        })
+    }
+
+    fn get_with_revisions<const N: usize, const M: usize>(
+        &mut self,
+        device: &wgpu::Device,
+        layout: &wgpu::BindGroupLayout,
+        residency: [Option<super::GpuAllocationId>; M],
+        entries: &[wgpu::BindGroupEntry<'_>; N],
+        revision: impl Fn(u32) -> PhysicalImageRevision,
+    ) -> wgpu::BindGroup {
+        let resources = entries
+            .each_ref()
+            .map(|entry| BindGroupResource::from_entry(entry, revision(entry.binding)));
+        let create = || bind(device, layout, entries);
+        if resources.iter().any(Option::is_none) {
+            return create();
         }
-        for (slot, entry) in bindings.iter_mut().zip(entries) {
-            let key = match &entry.resource {
-                wgpu::BindingResource::Buffer(buffer) => {
-                    BindingKey::Buffer(buffer.buffer.clone(), buffer.offset, buffer.size)
-                }
-                wgpu::BindingResource::TextureView(view) => BindingKey::Texture((*view).clone()),
-                _ => return bind(device, layout, entries),
-            };
-            *slot = Some((entry.binding, key));
-        }
-        let key = (layout.clone(), bindings);
-        if let Some((ids, group)) = self.groups.get_mut(&key, self.frame)
-            && *ids == residency
-        {
-            return group.clone();
-        }
-        let group = bind(device, layout, entries);
-        self.groups
-            .insert(key, (residency, group.clone()), self.frame);
-        group
+        self.0
+            .get_or_create_borrowed(layout, &resources.map(Option::unwrap), residency, create)
     }
 }
 
@@ -657,122 +688,79 @@ fn texture(binding: u32, view: &wgpu::TextureView) -> wgpu::BindGroupEntry<'_> {
     }
 }
 
-fn texture_layout(binding: u32, visibility: wgpu::ShaderStages) -> wgpu::BindGroupLayoutEntry {
-    wgpu::BindGroupLayoutEntry {
-        binding,
-        visibility,
-        count: None,
-        ty: wgpu::BindingType::Texture {
-            sample_type: wgpu::TextureSampleType::Float { filterable: false },
-            view_dimension: wgpu::TextureViewDimension::D2,
-            multisampled: false,
-        },
-    }
-}
+const NORMAL: u32 = 6;
+const SPECULAR: u32 = 9;
+const MASK: u32 = 12;
 
-fn storage_texture_layout(binding: u32, format: wgpu::TextureFormat) -> wgpu::BindGroupLayoutEntry {
-    wgpu::BindGroupLayoutEntry {
-        binding,
-        visibility: wgpu::ShaderStages::COMPUTE,
-        count: None,
-        ty: wgpu::BindingType::StorageTexture {
-            access: wgpu::StorageTextureAccess::WriteOnly,
-            format,
-            view_dimension: wgpu::TextureViewDimension::D2,
-        },
-    }
-}
-
-fn storage_layout(
+fn surface_revision(
     binding: u32,
-    visibility: wgpu::ShaderStages,
-    read_only: bool,
-) -> wgpu::BindGroupLayoutEntry {
-    buffer_layout(
-        binding,
-        visibility,
-        wgpu::BufferBindingType::Storage { read_only },
-    )
-}
-
-fn buffer_layout(
-    binding: u32,
-    visibility: wgpu::ShaderStages,
-    ty: wgpu::BufferBindingType,
-) -> wgpu::BindGroupLayoutEntry {
-    wgpu::BindGroupLayoutEntry {
-        binding,
-        visibility,
-        count: None,
-        ty: wgpu::BindingType::Buffer {
-            ty,
-            has_dynamic_offset: false,
-            min_binding_size: None,
-        },
+    [normal, specular, mask]: [PhysicalImageRevision; 3],
+) -> PhysicalImageRevision {
+    match binding {
+        NORMAL => normal,
+        SPECULAR => specular,
+        MASK => mask,
+        _ => PhysicalImageRevision::ZERO,
     }
 }
+
+const FRAGMENT: LayoutEntries = LayoutEntries(wgpu::ShaderStages::FRAGMENT);
+const COMPUTE: LayoutEntries = LayoutEntries(wgpu::ShaderStages::COMPUTE);
+const FLOAT: wgpu::BindingType = LayoutEntries::sampled(
+    wgpu::TextureSampleType::Float { filterable: false },
+    wgpu::TextureViewDimension::D2,
+    false,
+);
+// The untyped view buffers keep their minimum binding sizes shader-defined.
+const UNIFORM: wgpu::BindingType = LayoutEntries::uniform::<()>(false);
+const READ_STORAGE: wgpu::BindingType = LayoutEntries::storage::<()>(true, false);
 
 pub(in crate::gpu) fn normal_entries(tier: LightingTier) -> Vec<wgpu::BindGroupLayoutEntry> {
-    let stage = wgpu::ShaderStages::FRAGMENT;
-    let mut draw = buffer_layout(0, stage, wgpu::BufferBindingType::Uniform);
-    draw.ty = wgpu::BindingType::Buffer {
-        ty: wgpu::BufferBindingType::Uniform,
-        has_dynamic_offset: true,
-        min_binding_size: wgpu::BufferSize::new(64),
-    };
     let mut entries = lighting_entries(tier);
     entries.extend([
-        draw,
-        texture_layout_entry(6),
-        texture_layout_entry(9),
-        texture_layout_entry(12),
+        FRAGMENT.at(0, LayoutEntries::uniform::<LightingDraw2d>(true)),
+        texture_layout_entry(NORMAL),
+        texture_layout_entry(SPECULAR),
+        texture_layout_entry(MASK),
     ]);
     entries
 }
 
 fn composite_entries(tier: LightingTier) -> Vec<wgpu::BindGroupLayoutEntry> {
-    let stage = wgpu::ShaderStages::FRAGMENT;
     let mut entries = lighting_entries(tier);
-    entries.extend([texture_layout(0, stage), texture_layout(2, stage)]);
+    entries.extend([FRAGMENT.at(0, FLOAT), FRAGMENT.at(2, FLOAT)]);
     entries
 }
 
 fn composite_alpha_entries() -> [wgpu::BindGroupLayoutEntry; 1] {
-    [texture_layout(6, wgpu::ShaderStages::FRAGMENT)]
+    [FRAGMENT.at(6, FLOAT)]
 }
 
 fn lighting_entries(tier: LightingTier) -> Vec<wgpu::BindGroupLayoutEntry> {
-    let stage = wgpu::ShaderStages::FRAGMENT;
-    let mut entries = vec![
-        buffer_layout(1, stage, wgpu::BufferBindingType::Uniform),
-        texture_layout(8, stage),
-    ];
+    let mut entries = vec![FRAGMENT.at(1, UNIFORM), FRAGMENT.at(8, FLOAT)];
     if tier == LightingTier::Raster {
-        entries.extend([3, 7].map(|binding| wgpu::BindGroupLayoutEntry {
-            ty: wgpu::BindingType::Texture {
-                sample_type: wgpu::TextureSampleType::Uint,
-                view_dimension: wgpu::TextureViewDimension::D2,
-                multisampled: false,
-            },
-            ..texture_layout(binding, stage)
-        }));
+        let records = LayoutEntries::sampled(
+            wgpu::TextureSampleType::Uint,
+            wgpu::TextureViewDimension::D2,
+            false,
+        );
+        entries.extend([FRAGMENT.at(3, records), FRAGMENT.at(7, records)]);
     } else {
         entries.extend([
-            storage_layout(3, stage, true),
-            storage_layout(4, stage, true),
-            texture_layout(5, stage),
-            storage_layout(7, stage, true),
+            FRAGMENT.at(3, READ_STORAGE),
+            FRAGMENT.at(4, READ_STORAGE),
+            FRAGMENT.at(5, FLOAT),
+            FRAGMENT.at(7, READ_STORAGE),
         ]);
     }
     entries
 }
 
 fn bin_entries() -> [wgpu::BindGroupLayoutEntry; 3] {
-    let stage = wgpu::ShaderStages::COMPUTE;
     [
-        buffer_layout(1, stage, wgpu::BufferBindingType::Uniform),
-        storage_layout(3, stage, true),
-        storage_layout(4, stage, false),
+        COMPUTE.at(1, UNIFORM),
+        COMPUTE.at(3, READ_STORAGE),
+        COMPUTE.at(4, LayoutEntries::storage::<()>(false, false)),
     ]
 }
 
@@ -781,20 +769,50 @@ fn shadow_entries() -> (
     [wgpu::BindGroupLayoutEntry; 4],
     [wgpu::BindGroupLayoutEntry; 3],
 ) {
-    let stage = wgpu::ShaderStages::COMPUTE;
-    let params = buffer_layout(1, stage, wgpu::BufferBindingType::Uniform);
-    let dest = storage_texture_layout(3, SEED_FORMAT);
-    let source = texture_layout(4, stage);
+    let output = |format| {
+        LayoutEntries::storage_texture(
+            wgpu::StorageTextureAccess::WriteOnly,
+            format,
+            wgpu::TextureViewDimension::D2,
+        )
+    };
+    let params = COMPUTE.at(1, UNIFORM);
+    let dest = COMPUTE.at(3, output(SEED_FORMAT));
+    let source = COMPUTE.at(4, FLOAT);
     (
-        [storage_layout(0, stage, true), params, dest],
-        [
-            params,
-            dest,
-            source,
-            buffer_layout(5, stage, wgpu::BufferBindingType::Uniform),
-        ],
-        [params, source, storage_texture_layout(6, DISTANCE_FORMAT)],
+        [COMPUTE.at(0, READ_STORAGE), params, dest],
+        [params, dest, source, COMPUTE.at(5, UNIFORM)],
+        [params, source, COMPUTE.at(6, output(DISTANCE_FORMAT))],
     )
+}
+
+#[test]
+fn surface_layout_tracks_only_sampled_map_revisions() {
+    let first = PhysicalImageRevision::ZERO.next();
+    let revisions = [first, first.next(), first.next().next()];
+    for tier in [LightingTier::Tiled, LightingTier::Raster] {
+        let entries = normal_entries(tier);
+        let tracked: Vec<_> = entries
+            .iter()
+            .filter_map(|entry| {
+                let revision = surface_revision(entry.binding, revisions);
+                (revision != PhysicalImageRevision::ZERO).then_some((entry.binding, revision))
+            })
+            .collect();
+        assert_eq!(
+            tracked,
+            [(6, revisions[0]), (9, revisions[1]), (12, revisions[2])]
+        );
+        let draw = entries.iter().find(|entry| entry.binding == 0).unwrap();
+        assert_eq!(
+            draw.ty,
+            wgpu::BindingType::Buffer {
+                ty: wgpu::BufferBindingType::Uniform,
+                has_dynamic_offset: true,
+                min_binding_size: wgpu::BufferSize::new(64),
+            }
+        );
+    }
 }
 
 #[test]

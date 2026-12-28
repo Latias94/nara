@@ -28,10 +28,11 @@ use std::{collections::HashMap, sync::Arc};
 
 use nara::{
     prelude::*,
-    render_core::{ExtractedView, RenderFramePacket, RenderViewId, ViewMapping, graph::PassId},
+    render_core::{ExtractedView, RenderFramePacket, RenderViewId, graph::PassId},
     render_wgpu::{
         GraphPass, GraphResourceKey, PooledTextureDescriptor, PostProcessPass, RenderPassContext,
-        RenderViewPass, ViewGraph, ViewPassResources, ViewStepId, WgpuRenderError, wgpu,
+        RenderViewPass, ViewFrameInputs3d, ViewGraph, ViewPassResources, ViewStepId,
+        ViewTemporalCuts, WgpuRenderError, wgpu,
     },
 };
 
@@ -1258,21 +1259,30 @@ impl ToonShrinePipeline {
             .unwrap_or_else(|| ToonSettings::new(ToonStyle::AnimeCel, TimeOfDay::Noon));
         let preset = settings.time_of_day.lighting();
 
-        let ViewMapping::ThreeD(mapping3d) = view.mapping else {
-            return Err(WgpuRenderError::InvalidTarget(
-                "Toon Shrine requires a 3D view",
-            ));
-        };
-        let view_proj = mapping3d.world_to_clip_matrix();
-        let inv_view_proj = mapping3d.clip_to_world_matrix();
-        let normal_m3 = mapping3d
-            .world_to_view_normal_matrix()
-            .unwrap_or(Mat3::IDENTITY);
-        let view_rot = Mat4::from_mat3(normal_m3);
-        let eye = mapping3d
-            .camera_world_position()
-            .or_else(|| mapping3d.ray(Vec2::ZERO).map(|ray| ray.origin()))
-            .unwrap_or(Vec3::new(0.0, 5.0, 14.0));
+        let frame = ViewFrameContext3d::build(
+            context,
+            view,
+            ViewFrameInputs3d {
+                cuts: ViewTemporalCuts {
+                    geometry: self.cuts.get(&view.camera_entity).copied().flatten(),
+                    lighting: None,
+                },
+                sun_direction: preset.sun_dir,
+                sun_radiance: preset.sun_color.into(),
+                ambient_color: preset.bounce_tint.into(),
+                sky_horizon: preset.sky_horizon.into(),
+                sky_zenith: preset.sky_zenith.into(),
+                fog_color: preset.fog_color.into(),
+                fog_params: Vec4::new(0.0, 0.0, preset.fog_density, FOG_START),
+                fog_mode: 2,
+                ..Default::default()
+            },
+        )?;
+        let view_rot = Mat4::from_mat3(
+            view.mapping_3d()
+                .and_then(|mapping| mapping.world_to_view_normal_matrix())
+                .unwrap_or(Mat3::IDENTITY),
+        );
         let shadow_view_proj = Self::build_shadow_matrix(preset.sun_dir);
 
         let mut lights = [GpuPointLight {
@@ -1284,11 +1294,11 @@ impl ToonShrinePipeline {
         }
 
         let uniform = ToonSceneUniform {
-            view_proj: view_proj.to_cols_array_2d(),
-            inv_view_proj: inv_view_proj.to_cols_array_2d(),
+            view_proj: frame.view_proj.to_cols_array_2d(),
+            inv_view_proj: frame.inv_view_proj.to_cols_array_2d(),
             view_rot: view_rot.to_cols_array_2d(),
             shadow_view_proj: shadow_view_proj.to_cols_array_2d(),
-            camera_pos: [eye.x, eye.y, eye.z, 1.0],
+            camera_pos: frame.camera_position.extend(1.0).to_array(),
             sun_dir_shadow: [
                 preset.sun_dir.x,
                 preset.sun_dir.y,
@@ -1413,64 +1423,7 @@ impl ToonShrinePipeline {
             })
             .clone();
         self.cached_scene_bg = Some(scene_bg);
-        let viewport = view.viewport;
-        let attachment_extent = context.target.extent;
-        let size = Vec2::new(
-            attachment_extent.width as f32,
-            attachment_extent.height as f32,
-        );
-        let origin = Vec2::new(viewport.physical_x as f32, viewport.physical_y as f32);
-        let viewport_size = Vec2::new(
-            viewport.physical_width as f32,
-            viewport.physical_height as f32,
-        );
-        let min = (origin + 0.5) / size;
-        let max = (origin + viewport_size - 0.5) / size;
-        let relative = view_proj * Mat4::from_translation(eye);
-        let temporal = context.prepare_view_temporal(
-            view,
-            nara::core::RenderLayerMask::DEFAULT,
-            nara::render_wgpu::ViewTemporalCamera {
-                world_to_clip: view_proj,
-                relative_world_to_clip: relative,
-                projection: Some(relative * view_rot.transpose()),
-                position: eye,
-                forward: mapping3d
-                    .ray(Vec2::ZERO)
-                    .map_or(Vec3::NEG_Z, |ray| ray.direction()),
-                right: normal_m3.row(0),
-                extent: attachment_extent,
-                viewport,
-            },
-            false,
-            nara::render_wgpu::ViewTemporalCuts {
-                geometry: self.cuts.get(&view.camera_entity).copied().flatten(),
-                lighting: None,
-            },
-        );
-        Ok(ViewFrameContext3d {
-            view_proj,
-            inv_view_proj,
-            projection: view_proj * Mat4::from_translation(eye) * view_rot.transpose(),
-            jitter_pixels: Vec2::ZERO,
-            previous_jitter_pixels: Vec2::ZERO,
-            view_to_prev_clip: temporal.prev_relative_world_to_clip
-                * Mat4::from_translation(eye - temporal.prev_origin)
-                * view_rot.transpose(),
-            camera_position: eye,
-            viewport,
-            attachment_extent,
-            scene_color_bounds: Vec4::new(min.x, min.y, max.x, max.y),
-            sun_direction: preset.sun_dir,
-            sun_radiance: preset.sun_color.into(),
-            ambient_color: preset.bounce_tint.into(),
-            sky_horizon: preset.sky_horizon.into(),
-            sky_zenith: preset.sky_zenith.into(),
-            fog_color: preset.fog_color.into(),
-            fog_params: Vec4::new(0.0, 0.0, preset.fog_density, FOG_START),
-            fog_mode: 2,
-            temporal,
-        })
+        Ok(frame)
     }
 }
 

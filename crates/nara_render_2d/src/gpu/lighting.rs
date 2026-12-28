@@ -2,7 +2,9 @@
 use std::io::{self, Write};
 use std::{collections::HashMap, sync::Arc};
 
-use nara_render_core::gpu::{GpuAllocationId, GraphTexture, premultiplied_clear_color};
+use nara_render_core::gpu::{
+    GpuAllocationId, GraphTexture, PhysicalImageRevision, premultiplied_clear_color,
+};
 use nara_render_core::{ExtractedView, RenderTarget, RenderViewId, ViewLoadOp};
 use nara_window::WindowId;
 
@@ -166,6 +168,13 @@ pub(super) struct LightingLayers<'a> {
     pub residency: [Option<GpuAllocationId>; 2],
 }
 
+#[derive(Clone)]
+pub(super) struct SurfaceMap {
+    pub view: wgpu::TextureView,
+    pub allocation: Option<GpuAllocationId>,
+    pub revision: PhysicalImageRevision,
+}
+
 pub(super) struct PreparedLighting {
     key: ViewKey,
     slot: usize,
@@ -184,6 +193,9 @@ impl LightPass2d {
     pub fn begin_frame(&mut self) {
         self.diagnostics_frame = None;
         self.frame = self.frame.saturating_add(1);
+        if let Some(unlit) = &mut self.unlit {
+            unlit.begin_frame();
+        }
         for pipelines in self.pipelines.values_mut() {
             pipelines.begin_frame();
         }
@@ -288,7 +300,7 @@ impl LightPass2d {
             return self
                 .unlit
                 .get_or_insert_with(|| pipelines::UnlitComposite::new(context.device))
-                .draw(context, view, layers.lit.view);
+                .draw(context, view, &layers, self.frame);
         }
         let prepared = self.prepare_view(context, view, lighting, layers.shadow.take())?;
         self.composite_prepared(context, view, &layers, &prepared)
@@ -376,7 +388,7 @@ impl LightPass2d {
         prepared: &PreparedLighting,
         layout: &wgpu::BindGroupLayout,
         draw: wgpu::BufferBinding<'_>,
-        maps: [&wgpu::TextureView; 3],
+        maps: [&SurfaceMap; 3],
     ) -> Result<wgpu::BindGroup, WgpuRenderError> {
         let capture = &self.views[&prepared.key][prepared.slot];
         self.pipelines

@@ -1,6 +1,7 @@
 use std::collections::HashMap;
 
 use super::super::frame_cache::FrameCache;
+use crate::gpu::lighting::SurfaceMap;
 use crate::material::SamplerDescriptor;
 use crate::sprite_render::batching::{NormalMapState, PreparedTexture2d};
 use crate::sprite_render::surface::CapturedSurface2d;
@@ -71,56 +72,46 @@ impl SpriteTextureCache {
         }
     }
 
-    pub(super) fn normal_view(
-        &self,
-        ctx: &mut RenderPassContext<'_>,
-        state: &NormalMapState,
-    ) -> Result<wgpu::TextureView, WgpuRenderError> {
-        let NormalMapState::Ready(snapshot) = state else {
-            return Ok(self.flat_normal_linear.clone());
-        };
-        match ctx.sampled_prepared_image(snapshot) {
-            Err(error @ (WgpuRenderError::TargetsBusy | WgpuRenderError::Capacity(_))) => {
-                if matches!(error, WgpuRenderError::TargetsBusy)
-                    && let Some(waker) = ctx.gpu_context().callbacks().redraw_waker()
-                {
-                    waker.wake_by_ref();
-                }
-                Ok(self.flat_normal(snapshot.color_space()).clone())
-            }
-            result => result,
-        }
-    }
-
     pub(super) fn surface_views(
         &self,
         ctx: &mut RenderPassContext<'_>,
         normal: &NormalMapState,
         surface: &CapturedSurface2d,
-    ) -> Result<[wgpu::TextureView; 3], WgpuRenderError> {
-        let normal = self.normal_view(ctx, normal)?;
+    ) -> Result<[SurfaceMap; 3], WgpuRenderError> {
         let mut map = |image: Option<&PreparedImageResource>,
                        fallback: Option<&wgpu::TextureView>| {
             if let Some(image) = image {
-                match ctx.sampled_prepared_image(image) {
-                    Ok(view) => return Ok(view),
+                match ctx.sampled_prepared_image_with_residency(image) {
+                    Ok((view, id, revision)) => {
+                        return Ok(SurfaceMap {
+                            view,
+                            allocation: Some(id),
+                            revision,
+                        });
+                    }
                     Err(WgpuRenderError::TargetsBusy) => {
                         if let Some(waker) = ctx.gpu_context().callbacks().redraw_waker() {
                             waker.wake_by_ref();
                         }
-                        if let Some(fallback) = fallback {
-                            return Ok(fallback.clone());
-                        }
                     }
-                    Err(WgpuRenderError::Capacity(_)) => {
-                        if let Some(fallback) = fallback {
-                            return Ok(fallback.clone());
-                        }
-                    }
+                    Err(WgpuRenderError::Capacity(_)) => {}
                     Err(error) => return Err(error),
                 }
             }
-            ctx.white_image()
+            Ok(SurfaceMap {
+                view: match fallback {
+                    Some(view) => view.clone(),
+                    None => ctx.white_image()?,
+                },
+                allocation: None,
+                revision: PhysicalImageRevision::ZERO,
+            })
+        };
+        let normal = match normal {
+            NormalMapState::Ready(image) => {
+                map(Some(image), Some(self.flat_normal(image.color_space())))?
+            }
+            _ => map(None, Some(&self.flat_normal_linear))?,
         };
         Ok([
             normal,

@@ -56,7 +56,7 @@ pub(super) struct Draw {
 
 #[derive(Clone)]
 pub(super) struct DrawLighting {
-    pub(super) maps: [wgpu::TextureView; 3],
+    pub(super) maps: [crate::gpu::lighting::SurfaceMap; 3],
     pub(super) offset: u32,
     pub(super) binding: Option<wgpu::BindGroup>,
 }
