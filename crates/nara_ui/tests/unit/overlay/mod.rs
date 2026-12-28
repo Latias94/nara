@@ -1168,3 +1168,252 @@ fn inspection_retires_replaced_images_and_detached_overlays() {
     overlay.on_surface_detached(&mut World::new());
     retired(&ui);
 }
+
+#[test]
+fn world_ime_resize_preserves_only_the_live_client_and_refreshes_candidate() {
+    use fret_core::{FocusMode, InputEvent};
+    let mut ui = Ui::default();
+    let mut doc =
+        UiDocument::from_fretb(include_bytes!("../../fixtures/panel.fretb"), "Panel").unwrap();
+    let node = doc.tree().find_by_key(doc.root(), "panel").unwrap();
+    doc.focus_tree()
+        .node_mut(node)
+        .unwrap()
+        .edit_style(|s| s.focus_mode = FocusMode::All)
+        .unwrap();
+    doc.focus_tree()
+        .set_text_input(node, Some(Default::default()));
+    doc.prepare(ViewportMetrics::new([100., 100.]), 1., 0.)
+        .unwrap();
+    let root = doc.root();
+    assert!(doc.focus_tree().set_focus_in(root, node));
+    doc.focus_tree().set_text_editing(node, true);
+    doc.dispatch(InputEvent::ImePreedit {
+        text: "秘密_IME_SENTINEL".into(),
+        selection_utf16: None,
+    });
+    let mode = panel(Mat4::from_translation(Vec3::Z * 0.5));
+    let id = ui.mount(doc, mode);
+    let window = Window {
+        focused: true,
+        resolution: WindowResolution::new(100, 100),
+        ..Default::default()
+    };
+    let mut world = World::new();
+    let entity = world
+        .spawn((
+            window.clone(),
+            WindowImeState::default(),
+            WindowImeClient::default(),
+        ))
+        .id();
+    let mut overlay = FretOverlay::new(&ui, OverlayKind::World);
+    let target = RenderTarget::Window(window.id);
+    let view = view(Mat4::IDENTITY);
+    let mut views = ExtractedViews::default();
+    views.push(view);
+    let source = RenderFrameSourceGeneration::try_acquire().unwrap();
+    let mut owner = None;
+    for (frame, scale) in [1., 1.5, 2.].into_iter().enumerate() {
+        let packet = build_render_frame_packet_for_source(
+            source,
+            frame as u64 + 1,
+            Some(window.id),
+            [&window],
+            &views,
+            None,
+            None,
+        )
+        .unwrap()
+        .unwrap();
+        let stamp = packet.presentation_stamp();
+        let mut surfaces = ui.surfaces.borrow_mut();
+        let s = surfaces.get_mut(&id).unwrap();
+        s.world_focus = Some((window.id, view.id));
+        let layout_revision = s.document.settled_layout_revision();
+        overlay.pending.insert(
+            (window.id, stamp),
+            vec![RecordedSurface {
+                id,
+                target,
+                stamp,
+                work: Default::default(),
+                world: Some(WorldUiPresentation {
+                    view,
+                    mode,
+                    layout_revision,
+                    work: Default::default(),
+                    painter_depth: 1.,
+                }),
+                world_input_revision: s.world_input_revision,
+                #[cfg(feature = "ui-inspect")]
+                layout_revision,
+            }],
+        );
+        drop(surfaces);
+        overlay.on_presented(&mut world, &packet).unwrap();
+        let client = *world.get::<WindowImeClient>(entity).unwrap();
+        assert_ne!(client, WindowImeClient::default());
+        assert_eq!(*owner.get_or_insert(client), client);
+        let before = world
+            .get::<WindowImeState>(entity)
+            .unwrap()
+            .candidate_rect
+            .unwrap();
+        let scaled = window_ime(
+            &mut ui.surfaces.borrow_mut(),
+            window.id,
+            Some(stamp),
+            scale,
+            client,
+        )
+        .unwrap()
+        .0
+        .candidate_rect
+        .unwrap();
+        assert!((scaled.position[0] * scale - before.position[0]).abs() < 0.001);
+        overlay.on_surface_invalidated(&mut world, window.id);
+        let ime = *world.get::<WindowImeState>(entity).unwrap();
+        assert!(ime.enabled && ime.candidate_rect.is_none());
+        assert_eq!(
+            window_ime(
+                &mut ui.surfaces.borrow_mut(),
+                window.id,
+                None,
+                scale,
+                client
+            ),
+            Some((ime, client))
+        );
+        assert!(
+            window_ime(
+                &mut ui.surfaces.borrow_mut(),
+                window.id,
+                None,
+                scale,
+                WindowImeClient::allocate()
+            )
+            .is_none()
+        );
+        let snapshot = ui.causal_snapshot();
+        assert!(
+            snapshot.ime.enabled
+                && snapshot.ime.client_current
+                && snapshot.ime.composing
+                && !snapshot.ime.candidate_valid
+        );
+        assert!(!snapshot.presentation.geometry_valid);
+        assert!(!format!("{snapshot:?}").contains("IME_SENTINEL"));
+    }
+    ui.document_mut(id)
+        .unwrap()
+        .dispatch(InputEvent::WindowFocus(false));
+    assert!(
+        window_ime(
+            &mut ui.surfaces.borrow_mut(),
+            window.id,
+            None,
+            1.,
+            owner.unwrap()
+        )
+        .is_none()
+    );
+}
+
+#[cfg(not(target_family = "wasm"))]
+#[test]
+#[ignore = "requires a native WGPU adapter"]
+fn windowed_collection_readback() {
+    use nara_render_core::gpu::{RenderInput, RenderTargetView, Renderer};
+    let gpu = ui_gpu();
+    let window = Window {
+        resolution: WindowResolution::new(320, 160),
+        ..Default::default()
+    };
+    let extent = Extent2d::new(320, 160).unwrap();
+    let format = wgpu::TextureFormat::Rgba8UnormSrgb;
+    let color = gpu.device().create_texture(&wgpu::TextureDescriptor {
+        label: Some("Fret overlay test color"),
+        size: wgpu::Extent3d {
+            width: extent.width,
+            height: extent.height,
+            depth_or_array_layers: 1,
+        },
+        mip_level_count: 1,
+        sample_count: 1,
+        dimension: wgpu::TextureDimension::D2,
+        format,
+        usage: wgpu::TextureUsages::RENDER_ATTACHMENT | wgpu::TextureUsages::COPY_SRC,
+        view_formats: &[],
+    });
+    let color_view = color.create_view(&Default::default());
+    let mut ui = Ui::default();
+
+    let mut doc = UiDocument::from_fretb(
+        include_bytes!("../../fixtures/overlay_background.fretb"),
+        "Hud",
+    )
+    .unwrap();
+    doc.prepare(ViewportMetrics::new([320., 160.]), 1., 0.)
+        .unwrap();
+    let source = crate::IndexedCollectionSource::new((0..10_000).map(|i| (i, i))).unwrap();
+    let mut list = doc
+        .attach_collection(
+            doc.root(),
+            crate::CollectionConfig {
+                lanes: 2,
+                text_color: fret_render::Color::WHITE,
+                padding: 10.,
+                ..Default::default()
+            },
+        )
+        .unwrap();
+    list.project(&mut doc, &source, 3710. * 40., |_, n| format!("Item {n}"))
+        .unwrap();
+    ui.mount_overlay(doc);
+    let mut renderer = Renderer::new(gpu.clone());
+    ui.install_overlays(renderer.passes_mut()).unwrap();
+    let generation = RenderFrameSourceGeneration::try_acquire().unwrap();
+    let world = World::new();
+    let mut views = ExtractedViews::default();
+    views.push(ExtractedView {
+        viewport: ViewportRect::from_extent(extent).unwrap(),
+        ..view(Mat4::IDENTITY)
+    });
+
+    let index = 1;
+    let packet = build_render_frame_packet_for_source(
+        generation,
+        index,
+        Some(window.id),
+        [&window],
+        &views,
+        None,
+        None,
+    )
+    .unwrap()
+    .unwrap();
+    let input = RenderInput::capture(&world, packet);
+    renderer
+        .render_to_view(
+            &world,
+            &input,
+            RenderTargetView {
+                view: &color_view,
+                format,
+                extent,
+            },
+        )
+        .unwrap();
+    gpu.device()
+        .poll(wgpu::PollType::wait_indefinitely())
+        .unwrap();
+    renderer.check_errors().unwrap();
+    let pixels = readback(&gpu, &color, extent);
+    if let Some(path) = std::env::var_os("NARA_UI_CAPTURE_PNG") {
+        nara_render_host::write_rgba8_png(path, extent.width, extent.height, &pixels).unwrap();
+    }
+    for band in pixels.as_chunks::<{ 320 * 40 * 4 }>().0 {
+        assert!(band.as_chunks::<4>().0.iter().any(|px| px[0] > 100));
+    }
+}

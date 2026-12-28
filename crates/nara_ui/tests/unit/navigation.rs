@@ -1,20 +1,20 @@
 use super::*;
-use GamepadAxis::{LeftStickX, LeftStickY};
+use nara_input::GamepadAxis::LeftStickY;
 
 #[test]
 fn stick_enters_and_leaves_diagonals_with_hysteresis() {
     let mut stick = Stick::default();
-    assert!(stick.update(LeftStickX, 0.8));
+    assert!(stick.update_vector(Vec2::new(0.8, 0.)));
     assert_eq!(stick.direction, Some(NavDirection::Right));
-    assert!(!stick.update(LeftStickY, 0.35));
-    assert!(stick.update(LeftStickY, 0.5));
+    assert!(!stick.update_vector(Vec2::new(0.8, 0.35)));
+    assert!(stick.update_vector(Vec2::new(0.8, 0.5)));
     assert_eq!(stick.direction, Some(NavDirection::UpRight));
-    assert!(!stick.update(LeftStickY, 0.3));
-    assert!(stick.update(LeftStickY, 0.2));
+    assert!(!stick.update_vector(Vec2::new(0.8, 0.3)));
+    assert!(stick.update_vector(Vec2::new(0.8, 0.2)));
     assert_eq!(stick.direction, Some(NavDirection::Right));
-    assert!(stick.update(LeftStickY, -0.6));
+    assert!(stick.update_vector(Vec2::new(0.8, -0.6)));
     assert_eq!(stick.direction, Some(NavDirection::DownRight));
-    assert!(stick.update(LeftStickX, -0.8));
+    assert!(stick.update_vector(Vec2::new(-0.8, -0.6)));
     assert_eq!(stick.direction, Some(NavDirection::DownLeft));
 }
 
@@ -49,6 +49,8 @@ fn repeat_threads_source_polarity_and_cancels_each_control_independently() {
             },
         ),
         false,
+        Some(NavigationSample::Button(nara_input::NavigationAction::Down)),
+        false,
         Duration::ZERO,
         settings,
         |_, gamepad| {
@@ -69,6 +71,8 @@ fn repeat_threads_source_polarity_and_cancels_each_control_independently() {
             },
         ),
         false,
+        Some(NavigationSample::Button(nara_input::NavigationAction::Down)),
+        false,
         Duration::ZERO,
         settings,
         |_, gamepad| {
@@ -88,6 +92,8 @@ fn repeat_threads_source_polarity_and_cancels_each_control_independently() {
                 },
             },
         ),
+        false,
+        Some(NavigationSample::Vector(Vec2::new(0., -0.9))),
         false,
         Duration::ZERO,
         settings,
@@ -142,4 +148,53 @@ fn repeat_threads_source_polarity_and_cancels_each_control_independently() {
         },
     );
     assert_eq!(fired, vec![(kb_owner, false, Some(None))]);
+}
+
+#[test]
+fn exact_stick_enter_release_and_long_frame_repeat() {
+    let mut stick = Stick::default();
+    assert!(!stick.update_vector(Vec2::new(0.549, 0.)));
+    assert!(stick.update_vector(Vec2::new(0.55, 0.)));
+    assert!(!stick.update_vector(Vec2::new(0.40, 0.)));
+    assert!(stick.update_vector(Vec2::new(0.399, 0.)));
+    assert_eq!(stick.direction, None);
+    let mut route = NavigationRoute::new(WindowId::new(1), InputSeatId::new(3));
+    let settings = UiNavigationRepeatSettings::default();
+    let edge = InputEdge::new(
+        nara_input::InputWindowId::PRIMARY,
+        InputSeatId::new(3),
+        InputEdgeKind::Key {
+            key: KeyCode::KeyJ,
+            phase: Pressed,
+        },
+    );
+    assert!(route.route_edge(
+        &edge,
+        false,
+        Some(NavigationSample::Button(nara_input::NavigationAction::Down)),
+        false,
+        Duration::ZERO,
+        settings,
+        |event, _| {
+            assert!(matches!(
+                event,
+                InputEvent::Navigate {
+                    seat: SeatId(3),
+                    device: ActiveInputDevice::Keyboard,
+                    direction: NavDirection::Down
+                }
+            ));
+            let mut response = InputResponse::default();
+            response.consumed = true;
+            (response, Some(UiId(1)))
+        }
+    ));
+    for (ms, expected) in [(399, 0), (400, 1), (479, 0), (480, 1), (2500, 1), (2501, 0)] {
+        let mut events = 0;
+        route.repeat(Duration::from_millis(ms), settings, |_, _, event| {
+            events += usize::from(event.is_some());
+            true
+        });
+        assert_eq!(events, expected);
+    }
 }

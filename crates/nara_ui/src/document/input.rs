@@ -121,10 +121,20 @@ impl UiDocument {
         {
             let _ = self.inner.tree.set_focus_for_seat(root, seat, node);
         }
+        let pointer = matches!(
+            &event,
+            InputEvent::PointerDown { .. }
+                | InputEvent::PointerUp { .. }
+                | InputEvent::PointerMove { .. }
+        );
         if let Some(DocumentInputHandler::Tree(handler)) = self.inner.input_handler {
-            return self.inner.tree.with_input_origin(root, seat, |tree| {
+            let response = self.inner.tree.with_input_origin(root, seat, |tree| {
                 handler(tree, &mut self.inner.data, root, event)
             });
+            if pointer {
+                self.hit_decision(response.target, response.consumed, false, None);
+            }
+            return response;
         }
         let unclaimed_press = match event {
             InputEvent::PointerDown { id, .. } if !self.captures_pointer(id) => Some(id),
@@ -163,6 +173,9 @@ impl UiDocument {
                 InputEvent::PointerCancel { id },
                 Default::default(),
             );
+        }
+        if pointer {
+            self.hit_decision(response.target, response.consumed, false, None);
         }
         response
     }

@@ -1,4 +1,8 @@
-use std::{any::Any, collections::BTreeMap, sync::Arc};
+use std::{
+    any::Any,
+    collections::{BTreeMap, BTreeSet},
+    sync::Arc,
+};
 
 use nara_core::ByteLimit;
 use nara_ecs::Resource;
@@ -16,6 +20,8 @@ pub struct ActionMap {
     bindings: ActionMapBindings,
     enabled: Box<[Option<Arc<()>>]>,
     pub(crate) revision: Arc<()>,
+    pub(crate) generation: crate::BindingRevision,
+    pub(crate) flags_revision: crate::BindingRevision,
     _state_owner: Option<Arc<dyn Any + Send + Sync>>,
 }
 
@@ -30,6 +36,10 @@ pub const MAX_SEAT_ACTION_MAPS: usize = 64;
 pub struct ActionMaps {
     maps: BTreeMap<InputSeatId, ActionMap>,
     stack: InputContextStack,
+    pub(crate) navigation: crate::navigation::NavigationBindings,
+    pub(crate) barriers: BTreeMap<InputSeatId, InputCancellationBarrier>,
+    context_revision: crate::BindingRevision,
+    seat_revisions: BTreeMap<InputSeatId, crate::BindingRevision>,
 }
 
 impl Default for ActionMaps {
@@ -45,6 +55,10 @@ impl ActionMaps {
         Self {
             maps: BTreeMap::from([(InputSeatId::PRIMARY, primary)]),
             stack: InputContextStack::default(),
+            navigation: Default::default(),
+            barriers: Default::default(),
+            context_revision: Default::default(),
+            seat_revisions: Default::default(),
         }
     }
 
@@ -97,12 +111,15 @@ impl ActionMaps {
         // Even reinstalling the same owned map starts a new seat lifetime.
         let mut map = map;
         map.revision = Arc::new(());
+        map.generation = next_revision();
         Ok(self.maps.insert(seat, map))
     }
 
     /// Returns the original owned state. The next input resolution releases its active actions.
     pub fn remove(&mut self, seat: InputSeatId) -> Option<ActionMap> {
-        self.maps.remove(&seat)
+        let removed = self.maps.remove(&seat)?;
+        self.seat_revisions.insert(seat, next_revision());
+        Some(removed)
     }
 }
 
@@ -194,6 +211,8 @@ impl ActionMap {
             enabled: enabled_contexts(&bindings),
             bindings,
             revision: Arc::new(()),
+            generation: next_revision(),
+            flags_revision: Default::default(),
             _state_owner: state_owner,
         })
     }
@@ -235,6 +254,7 @@ impl ActionMap {
             .collect();
         self.bindings = bindings;
         self.revision = Arc::new(());
+        self.generation = next_revision();
     }
 
     /// Compiles and installs a rebind while preserving the current context flags.
@@ -279,6 +299,7 @@ impl ActionMap {
             return Ok(false);
         }
         self.enabled[slot] = enabled.then(|| Arc::new(()));
+        self.flags_revision = next_revision();
         Ok(true)
     }
 
@@ -415,10 +436,21 @@ impl ActionMaps {
         &mut self,
         layer: InputContextLayer,
     ) -> Result<InputContextToken, ActionMapError> {
-        if !self.maps.iter().any(|(&seat, map)| {
-            layer.seat.is_none_or(|s| s == seat)
-                && map.definition().context_index(&layer.context).is_some()
-        }) {
+        self.push_context_if(layer, || true)
+            .map(|t| t.expect("unconditional context"))
+    }
+    /// Validate first. A declined transaction allocates no token and publishes no barrier.
+    pub fn push_context_if(
+        &mut self,
+        layer: InputContextLayer,
+        commit: impl FnOnce() -> bool,
+    ) -> Result<Option<InputContextToken>, ActionMapError> {
+        if layer.context.as_str() != crate::NAVIGATION_CONTEXT
+            && !self.maps.iter().any(|(&seat, map)| {
+                layer.seat.is_none_or(|s| s == seat)
+                    && map.definition().context_index(&layer.context).is_some()
+            })
+        {
             return Err(ActionMapError::UnknownContext(layer.context));
         }
         check_limit(
@@ -426,18 +458,24 @@ impl ActionMaps {
             self.stack.entries.len() + 1,
             MAX_ACTION_CONTEXTS,
         )?;
-        self.stack.next = self
+        let next = self
             .stack
             .next
             .checked_add(1)
             .ok_or(ActionMapError::CostOverflow)?;
-        let token = InputContextToken(self.stack.next);
+        if !commit() {
+            return Ok(None);
+        }
+        self.stack.next = next;
+        let token = InputContextToken(next);
+        let scope = layer.seat;
         self.stack.entries.push(Entry {
             layer,
             token,
             lifetime: Arc::new(()),
         });
-        Ok(token)
+        self.routing_changed(scope);
+        Ok(Some(token))
     }
 
     /// Removes exactly one layer, including when a newer menu is still open.
@@ -445,7 +483,8 @@ impl ActionMaps {
         let Some(index) = self.stack.entries.iter().position(|e| e.token == token) else {
             return false;
         };
-        self.stack.entries.remove(index);
+        let removed = self.stack.entries.remove(index);
+        self.routing_changed(removed.layer.seat);
         true
     }
 
@@ -463,8 +502,60 @@ impl ActionMaps {
     pub fn restore_context_stack(&mut self, mut stack: InputContextStack) {
         stack.next = stack.next.max(self.stack.next);
         self.stack = stack;
+        self.routing_changed(None);
     }
 
+    pub(crate) fn seats(&self) -> impl Iterator<Item = InputSeatId> + '_ {
+        self.maps.keys().copied()
+    }
+    pub(crate) fn context_revision(&self, seat: InputSeatId) -> crate::BindingRevision {
+        self.seat_revisions
+            .get(&seat)
+            .copied()
+            .unwrap_or(self.context_revision)
+    }
+    fn routing_changed(&mut self, scope: Option<InputSeatId>) {
+        let revision = next_revision();
+        if let Some(seat) = scope {
+            self.seat_revisions.insert(seat, revision);
+        } else {
+            self.context_revision = revision;
+            self.seat_revisions.clear();
+        }
+        let seats: BTreeSet<_> = self
+            .maps
+            .keys()
+            .copied()
+            .chain(
+                self.stack
+                    .entries
+                    .iter()
+                    .filter_map(|entry| entry.layer.seat),
+            )
+            .chain(
+                self.barriers
+                    .values()
+                    .filter(|b| b.blocking)
+                    .map(|b| b.seat),
+            )
+            .chain([InputSeatId::PRIMARY])
+            .collect();
+        for seat in seats {
+            let blocking = self.blocked(seat, &ActionContext::gameplay());
+            // Fence both transitions so pulses submitted while a modal was open
+            // cannot survive a close that precedes the next live capture.
+            if blocking != self.barriers.get(&seat).is_some_and(|b| b.blocking) {
+                self.barriers.insert(
+                    seat,
+                    InputCancellationBarrier {
+                        seat,
+                        sequence: revision.0,
+                        blocking,
+                    },
+                );
+            }
+        }
+    }
     fn entry(&self, seat: InputSeatId, context: &ActionContext) -> Option<&Entry> {
         self.stack
             .entries
@@ -512,9 +603,10 @@ impl ActionMaps {
                 && self
                     .entry(seat, &layer.context)
                     .is_some_and(|active| active.token == e.token)
-                && self
-                    .get(seat)
-                    .is_some_and(|map| map.definition().context_index(&layer.context).is_some())
+                && (layer.context.as_str() == crate::NAVIGATION_CONTEXT
+                    || self.get(seat).is_some_and(|map| {
+                        map.definition().context_index(&layer.context).is_some()
+                    }))
                 && self.order(seat, &layer.context) < self.order(seat, context)
         })
     }
@@ -538,4 +630,19 @@ impl ActionMaps {
             Some(&entry.lifetime)
         })
     }
+}
+
+/// Sequence fence independent of frame edges and pending fixed snapshots.
+#[derive(Debug, Clone, Copy)]
+pub struct InputCancellationBarrier {
+    pub seat: InputSeatId,
+    pub sequence: u64,
+    blocking: bool,
+}
+
+// Shared by independently owned maps and live input. Never persisted in replay data.
+pub(crate) fn next_revision() -> crate::BindingRevision {
+    use std::sync::atomic::{AtomicU64, Ordering};
+    static NEXT: AtomicU64 = AtomicU64::new(1);
+    crate::BindingRevision(NEXT.fetch_add(1, Ordering::Relaxed))
 }

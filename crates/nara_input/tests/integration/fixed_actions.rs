@@ -423,3 +423,77 @@ fn paused_dual_axis_relative_motion_coalesces_without_overflow() {
         Vec2::new(70_000.0 * dx, 70_000.0 * dy)
     );
 }
+
+#[test]
+fn exact_buffer_deadline_ages_before_recording_each_tick() {
+    let mut app = fixture();
+    app.insert_resource(ActionBuffer::default().with_window("jump", STEP * 5))
+        .unwrap();
+    let remaining = |app: &App| {
+        app.world()
+            .resource::<ActionBuffer>()
+            .snapshot()
+            .presses()
+            .next()
+            .map(|p| p.2)
+    };
+    send(
+        &mut app,
+        InputSeatId::PRIMARY,
+        KeyCode::Space,
+        ButtonTransitionPhase::Pressed,
+    );
+    assert_eq!(
+        app.update_with_delta(Duration::ZERO)
+            .unwrap()
+            .status
+            .fixed_steps,
+        0
+    );
+    assert_eq!(remaining(&app), None);
+    app.step_fixed(STEP).unwrap();
+    assert_eq!(remaining(&app), Some(STEP * 5));
+    assert_eq!(
+        app.update_with_delta(STEP * 4).unwrap().status.fixed_steps,
+        4
+    );
+    assert_eq!(remaining(&app), Some(STEP));
+    app.world_mut()
+        .unwrap()
+        .resource_mut::<RuntimeTimeSettings>()
+        .set_time_scale(0.)
+        .unwrap();
+    assert_eq!(
+        app.update_with_delta(STEP * 10).unwrap().status.fixed_steps,
+        0
+    );
+    assert_eq!(remaining(&app), Some(STEP));
+    app.step_fixed(STEP).unwrap();
+    assert_eq!(remaining(&app), None);
+}
+#[test]
+fn exact_pause_discard_is_published_before_the_next_press() {
+    for policy in [PausePolicy::Discard, PausePolicy::Freeze] {
+        let mut app = charging_app(policy, SimClock::Real);
+        charge_partially(&mut app);
+        app.world_mut()
+            .unwrap()
+            .resource_mut::<RuntimeTimeSettings>()
+            .set_paused(true);
+        app.update_with_delta(STEP * 8).unwrap();
+        app.world_mut()
+            .unwrap()
+            .resource_mut::<RuntimeTimeSettings>()
+            .set_paused(false);
+        app.step_fixed(STEP).unwrap();
+        assert_eq!(
+            app.world()
+                .resource::<ActionBuffer>()
+                .snapshot()
+                .presses()
+                .next()
+                .map(|p| p.2),
+            (policy == PausePolicy::Freeze).then_some(STEP)
+        );
+    }
+}

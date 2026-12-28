@@ -111,10 +111,11 @@ impl<'a, 'w> KeyboardBatch<'a, 'w> {
             }
             let seat = SeatId(self.seat.get());
             let binding_generation = surface.binding_generation;
-            let result = if gamepad.is_some()
-                && seat != SeatId::PRIMARY
-                && let InputEvent::KeyDown { stroke, .. } = &event
+            let result = if let InputEvent::KeyDown { stroke, .. } = &event
                 && stroke.key == KeyCode::Tab
+                && !stroke.modifiers.ctrl
+                && !stroke.modifiers.alt
+                && !stroke.modifiers.meta
             {
                 let result = surface
                     .document
@@ -122,11 +123,22 @@ impl<'a, 'w> KeyboardBatch<'a, 'w> {
                 output.drain(id, &mut surface.document, binding_generation, gamepad);
                 result
             } else {
+                let mut routed = event.clone();
+                // A native keyboard can own the primary text/pointer cursor while a
+                // controller for the same input seat navigates another surface.
+                if gamepad.is_none()
+                    && surface.document.tree().focused().is_some()
+                    && let InputEvent::Navigate { seat, .. }
+                    | InputEvent::Confirm { seat, .. }
+                    | InputEvent::Cancel { seat, .. } = &mut routed
+                {
+                    *seat = SeatId::PRIMARY;
+                }
                 output.dispatch(
                     id,
                     &mut surface.document,
                     binding_generation,
-                    event.clone(),
+                    routed,
                     gamepad,
                 )
             };

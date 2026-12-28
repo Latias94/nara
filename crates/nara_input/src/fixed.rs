@@ -532,12 +532,14 @@ impl ActionState {
     }
 }
 
+#[allow(clippy::too_many_arguments)]
 pub(crate) fn publish_fixed_actions(
     time: Res<FixedTime>,
     maps: Res<ActionMaps>,
     mut live: ResMut<ActionState>,
     mut fixed: ResMut<FixedActionState>,
     mut buffer: ResMut<ActionBuffer>,
+    mut diagnostics: crate::trace::Diagnostics,
     source: Option<Res<FixedInputOverride>>,
     #[cfg(feature = "replay")] mut replay: Option<ResMut<FixedInputReplay>>,
 ) -> Result<(), BevyError> {
@@ -551,6 +553,9 @@ pub(crate) fn publish_fixed_actions(
                 .as_deref()
                 .is_some_and(FixedInputReplay::buffer_clear_pending)
         });
+    let live_tick = source.is_none();
+    #[cfg(feature = "replay")]
+    let live_tick = live_tick && replay.as_ref().is_none_or(|r| r.accepts_live_input());
     if let Some(source) = source {
         fixed.restore(&source.actions);
     } else {
@@ -582,6 +587,9 @@ pub(crate) fn publish_fixed_actions(
     }
     buffer.discard_seats(&fixed.buffer_discards);
     buffer.advance(time.delta(), fixed.edges());
+    if live_tick {
+        diagnostics.fixed(time.tick(), &fixed, &buffer, &maps);
+    }
     Ok(())
 }
 

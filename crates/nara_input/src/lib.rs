@@ -16,6 +16,8 @@ mod devices;
 mod events;
 mod fixed;
 mod gamepad;
+mod haptics;
+pub use haptics::*;
 mod keys;
 #[cfg(all(
     feature = "gamepad",
@@ -27,6 +29,13 @@ mod keys;
     )
 ))]
 mod native_gamepad;
+mod navigation;
+mod prompt;
+mod trace;
+pub use actions::evaluation::*;
+pub use navigation::*;
+pub use prompt::*;
+pub use trace::*;
 mod overrides;
 mod physical;
 mod plugin;
@@ -38,7 +47,9 @@ mod settings;
 mod state;
 mod telemetry;
 mod trigger;
+mod virtual_controls;
 pub use telemetry::*;
+pub use virtual_controls::*;
 
 /// Identifier used by both static bindings and dynamic context layers.
 pub use action_types::ActionContext as InputContextId;
@@ -57,7 +68,7 @@ pub use calibration::{
     DeviceCalibrations, PointerCalibration, StickCalibration, StickCalibrationSession,
     TriggerCalibration,
 };
-pub use capture::{InputCapture, InputCaptureResult};
+pub use capture::{CaptureDevices, CapturePolicy, InputCapture, InputCaptureResult};
 pub use definition::ActionMapLimits as InputLimits;
 pub use definition::{
     ActionContextDefinition, ActionMapBindings, ActionMapBuilder, ActionMapCompileCost,
@@ -90,22 +101,28 @@ pub use native_gamepad::{
     GAMEPAD_PLUGIN_ID, GamepadAssignmentError, GamepadDevice, GamepadDeviceToken, GamepadDevices,
     GamepadPlugin, GamepadRoute,
 };
-pub use overrides::{BindingOverride, RebindOverrideRecovery, RebindOverrides};
+pub use overrides::{
+    BindingOverride, InputSettingsRecovery, OverrideRejection, RebindOverrideRecovery,
+    RebindOverrides, RejectedInputSetting,
+};
 pub use physical::{ButtonInput, ButtonTransition, PointerState};
 pub use plugin::{INPUT_PLUGIN_DECLARATION, INPUT_PLUGIN_ID, InputPlugin, InputSet};
 pub use rumble::{GamepadRumble, MAX_GAMEPAD_RUMBLE_DURATION};
 pub use settings::*;
 pub use state::{
-    ActionMap, ActionMapInstallError, ActionMaps, InputContextLayer, InputContextStack,
-    InputContextToken, MAX_SEAT_ACTION_MAPS, ModalPolicy,
+    ActionMap, ActionMapInstallError, ActionMaps, InputCancellationBarrier, InputContextLayer,
+    InputContextStack, InputContextToken, MAX_SEAT_ACTION_MAPS, ModalPolicy,
 };
 pub use trigger::{ActionTrigger, PausePolicy};
 
 /// Actions, physical controls, and the systems and events used by games.
 pub mod prelude {
+    pub use crate::HapticCapability;
+    pub use crate::haptics::*;
     #[cfg(feature = "replay")]
     pub use crate::replay::{FixedInputReplay, FixedInputReplayPlugin, ReplayError, ReplayLog};
     pub use crate::settings::*;
+    pub use crate::virtual_controls::*;
     pub use crate::{
         ActionBinding, ActionBuffer, ActionContext, ActionContextDefinition, ActionEdge, ActionId,
         ActionIdError, ActionMap, ActionMapBuilder, ActionMapDefinition, ActionMapError,
@@ -123,6 +140,14 @@ pub mod prelude {
         PausePolicy, PointerCalibration, PointerState, RadialDeadZone, RebindOverrides,
         RebindPolicy, StickCalibration, StickCalibrationSession, TextInput, TouchInput, TouchPhase,
         TriggerCalibration, VirtualActionPulse,
+    };
+    pub use crate::{
+        BindingCandidate, BindingEvaluator, BindingPurpose, BindingQuery, BindingRevision,
+        CaptureDevices, CapturePolicy, ConfirmConvention, EffectiveBinding,
+        InputCancellationBarrier, InputCausalState, InputConsumptionOwner, InputCorrelationLedger,
+        InputSettingsRecovery, InputTrace, InputTraceRecord, InputTraceStage, NavigationAction,
+        NavigationSample, OverrideRejection, PromptAlternative, PromptDevice, PromptFamily,
+        PromptPart, PromptResolver, RejectedInputSetting, ResolvedPrompt,
     };
     #[cfg(all(
         feature = "gamepad",

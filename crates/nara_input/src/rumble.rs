@@ -74,7 +74,7 @@ impl GamepadRumble {
     }
 }
 
-fn motor_strength(strength: f32) -> f32 {
+pub(crate) fn motor_strength(strength: f32) -> f32 {
     if strength.is_nan() {
         0.0
     } else {

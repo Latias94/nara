@@ -187,6 +187,7 @@ pub struct UiActionEvent {
 #[derive(Default)]
 pub struct Ui {
     pub(crate) causal: crate::UiCausalState,
+    pub(crate) active_scopes: crate::collection::ActiveScopes,
     pub(crate) surfaces: Rc<RefCell<BTreeMap<UiId, Surface>>>,
     #[cfg(feature = "world-ui")]
     pub(crate) world_mounts: BTreeMap<Entity, MountedWorldSurface>,
@@ -248,6 +249,12 @@ impl Ui {
         for font in &self.fallback_fonts {
             document.register_font_face(font);
         }
+        document.inner.collections.rebind(Some(id));
+        document
+            .inner
+            .collections
+            .scopes
+            .clone_from(&self.active_scopes);
         self.mount_order = self.mount_order.wrapping_add(1);
         self.surfaces.borrow_mut().insert(
             id,
@@ -314,7 +321,9 @@ impl Ui {
             surface.document.clear_inspection();
             surface
         };
-        Some(surface.document)
+        let mut document = surface.document;
+        document.inner.collections.rebind(None);
+        Some(document)
     }
 
     pub fn document(&self, id: UiId) -> Option<Ref<'_, UiDocument>> {
@@ -434,6 +443,7 @@ impl Ui {
             return false;
         };
         if surface.bound_entity != Some(entity) {
+            surface.document.inner.collections.generation = crate::collection::identity();
             surface.bound_entity = Some(entity);
             surface.binding_generation = surface.binding_generation.wrapping_add(1);
         }
@@ -470,6 +480,7 @@ impl Ui {
         if mode != surface.mode {
             #[cfg(feature = "wgpu")]
             surface.invalidate_world_input();
+            surface.document.inner.collections.generation = crate::collection::identity();
             surface.mode = mode;
             surface.presented = None;
             #[cfg(feature = "wgpu")]
@@ -577,7 +588,7 @@ pub(crate) struct Surface {
     pub(crate) screen_owner: Option<WindowId>,
     #[cfg(feature = "wgpu")]
     pub(crate) ime_client: Option<(
-        fret_core::tree::TreeId,
+        fret_core::OccupantId,
         fret_core::NodeId,
         nara_window::WindowImeClient,
     )>,

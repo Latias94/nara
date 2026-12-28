@@ -1,15 +1,15 @@
 use std::{collections::BTreeMap, time::Duration};
 
 use fret_core::{
-    InputEvent, InputResponse, PointerButton, PointerId, SeatId, Utf16Range,
+    InputEvent, InputResponse, PointerButton, PointerId, Utf16Range,
     input::CursorIcon as FretCursor,
 };
 use nara_core::Vec2;
 use nara_ecs::Resource;
 use nara_input::{
     ButtonTransitionPhase::{Pressed, Released},
-    GamepadInputKind, ImeEventKind, InputEdge, InputEdgeKind, InputPointerId, InputSeatId,
-    InputWindowEvent, KeyCode, KeyboardContext, TouchPhase,
+    ImeEventKind, InputEdge, InputEdgeKind, InputPointerId, InputSeatId, InputWindowEvent, KeyCode,
+    KeyboardContext, TouchPhase,
 };
 use nara_window::{WindowCursorHint, WindowId};
 
@@ -18,8 +18,8 @@ use crate::UiDocument;
 mod convert;
 mod navigation;
 
+use convert::pointer_button;
 pub(crate) use convert::{ModifierState, cursor_hint, haptic_pulse, mouse_button, wheel_delta};
-use convert::{gamepad_event, pointer_button};
 pub(crate) use navigation::NavigationRoute;
 
 /// Real-time repeat cadence for held directional controls and Backspace.
@@ -47,6 +47,9 @@ pub(crate) struct RouteState {
 }
 
 impl RouteState {
+    pub(crate) fn forget_touch(&mut self, id: u64) {
+        self.touches.remove(&id);
+    }
     /// Resets native state on a surface, window, or seat rebind. The caller owns focus delivery
     /// to the affected trees and clears the previous window's cursor hint.
     pub(crate) fn reset(&mut self, seat: InputSeatId, focused: bool) {
@@ -375,14 +378,6 @@ impl RouteState {
                 text: "".into(),
                 selection_utf16: None,
             }),
-            Gamepad {
-                kind:
-                    GamepadInputKind::Button {
-                        button,
-                        phase: Pressed,
-                    },
-                ..
-            } => gamepad_event(*button, SeatId(self.seat.get())),
             _ => None,
         }
     }

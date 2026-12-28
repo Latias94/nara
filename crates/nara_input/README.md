@@ -26,9 +26,11 @@ Binding triggers default to `Down`. `with_hold` starts once at its threshold and
 The double-tap gap is measured from the first release to the second press. Timed triggers use real
 frame time, including the supplied delta in exact steps. `with_chord` requires its modifiers in the
 same window and seat. Use `ActionBuffer::record_for_seat` and `consume_for_seat` to keep a press for
-one use. `InputPlugin` ages buffer entries once per input frame using virtual time.
+one use. `InputPlugin` ages buffered presses once per fixed simulation tick using `FixedTime::delta()`,
+before recording that tick's gameplay `Started` edges. A display frame with no fixed step does not
+age the buffer.
 
-UI adapters inspect `InputFrame::edges()` in `InputSet::RouteUi` and call `consume(index)` for an
+UI adapters inspect `InputFrame::edges()` in `InputSet::RouteUi` and call `consume_by(index, owner)` for an
 edge the UI handles. Register the routing system in `First` and `FrameIntent` to cover frame updates
 and exact fixed steps. Skip routing when `InputFrame::is_resolved()` is true. The raw `ButtonInput`
 resources still show physical input after consumption. A release always clears an existing gameplay
@@ -44,10 +46,29 @@ This RON definition binds Space to `jump`.
 )
 ```
 
-To edit a binding, start a window-and-seat scoped `InputCapture` from the rebind control. Read its
-result and pass the selected slot, the original `ActionBinding`, the captured input, and a
-`RebindPolicy` to `ActionMap::rebind`. A successful change releases actions held by the previous
-configuration during the next resolution. Read fresh slots after each edit.
+## Navigation, settings and diagnostics
+
+`InputPlugin` supplies `ui.navigation` even for seats without a gameplay map. Read
+`InputFrame::navigation_sample` in projected edge order. A screen that accepts the event calls
+`consume_by(index, InputConsumptionOwner::Ui)`. The stick preview has its own axis history.
+Push `InputContextLayer::new(ActionContext::navigation(), 300, ModalPolicy::BlockLower)` for a
+modal and keep its token for removal. The next live fixed capture discards pre-modal gameplay
+presses even when both transitions happen between ticks.
+
+To customize navigation, include `ActionMapBuilder::default_navigation` in the seat definition.
+Use `ActionMaps::set_confirm_convention` to swap the UI face buttons. `PromptResolver` reads
+these effective bindings and accepts headless layout descriptions through `with_devices`.
+Use `InputSettingsModel::begin_rebind_by_id` for named slots, then `RebindSession::listen` and
+`InputSettingsModel::feed_input`. The session freezes its cancellation controls. Apply edits
+with `apply_live` before reading actions in the same system. After direct map replacement call
+`ActionState::invalidate_mappings` before those reads. Live fixed capture also checks revisions.
+Use `recover_overrides` for typed settings or `recover_entries` for independently decoded records.
+
+`InputTrace` starts disabled. Call `enable(InputTrace::DEFAULT_CAPACITY)` to retain a rolling
+history. To correlate a synthetic batch, allocate one ID from `InputCorrelationLedger` and attach
+it to every source edge with `InputEdge::with_correlation`. After routing, use each record's
+`edge_id` with `InputCausalState::why`. The receipt producer owns finalization. Text and IME
+payloads never enter trace records.
 
 ## Native gamepads
 

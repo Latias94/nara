@@ -1,19 +1,20 @@
 use std::{collections::BTreeMap, time::Duration};
 
 use fret_core::{
-    InputEvent, InputResponse, NavDirection,
+    ActiveInputDevice, InputEvent, InputResponse, NavDirection, SeatId,
     input::{CursorIcon as FretCursor, KeyStroke, Modifiers},
 };
 use nara_core::Vec2;
 use nara_input::{
     ButtonTransitionPhase::{Pressed, Released},
-    GamepadAxis, GamepadButton, GamepadInputKind, InputEdge, InputEdgeKind, InputSeatId, KeyCode,
+    GamepadButton, GamepadInputKind, InputEdge, InputEdgeKind, InputSeatId, KeyCode,
+    NavigationSample,
 };
 use nara_window::WindowId;
 
 use super::{
     RouteState, UiNavigationRepeatSettings,
-    convert::{dpad_direction, fret_key, navigate},
+    convert::{fret_key, navigation_event},
 };
 use crate::UiId;
 
@@ -29,6 +30,7 @@ impl Default for UiNavigationRepeatSettings {
 #[derive(Default)]
 pub(crate) struct NavigationRoute {
     translation: RouteState,
+    revision: nara_input::BindingRevision,
     held: BTreeMap<RepeatControl, HeldControl>,
     sticks: BTreeMap<u64, Stick>,
 }
@@ -43,6 +45,7 @@ enum RepeatControl {
 struct HeldControl {
     owner: UiId,
     due: Duration,
+    event: InputEvent,
 }
 
 #[derive(Default)]
@@ -52,16 +55,12 @@ struct Stick {
 }
 
 impl Stick {
-    fn update(&mut self, axis: GamepadAxis, value: f32) -> bool {
+    fn update_vector(&mut self, vector: Vec2) -> bool {
+        self.axes = vector;
         const ENGAGE: f32 = 0.55;
         const RELEASE: f32 = 0.40;
         const OCTANT_RATIO: f32 = 0.414_213_57; // tan(22.5°)
         const SWITCH_MARGIN: f32 = 0.10;
-        match axis {
-            GamepadAxis::LeftStickX => self.axes.x = value,
-            GamepadAxis::LeftStickY => self.axes.y = value,
-            _ => return false,
-        }
         let x = self.axes.x.abs();
         let y = self.axes.y.abs();
         let threshold = if self.direction.is_some() {
@@ -112,7 +111,15 @@ impl NavigationRoute {
         route
     }
 
-    pub(crate) fn begin_batch(&mut self) {
+    pub(crate) fn sync_revision(&mut self, revision: nara_input::BindingRevision) {
+        if self.revision != revision {
+            self.held.clear();
+            self.sticks.clear();
+            self.revision = revision;
+        }
+    }
+    pub(crate) fn begin_batch(&mut self, revision: nara_input::BindingRevision) {
+        self.sync_revision(revision);
         self.translation.last_key_accepts_text = None;
     }
 
@@ -120,73 +127,139 @@ impl NavigationRoute {
         self.translation.modifiers.current()
     }
 
+    #[allow(clippy::too_many_arguments)]
     pub(crate) fn route_edge(
         &mut self,
         edge: &InputEdge,
         consumed: bool,
+        sample: Option<NavigationSample>,
+        editing: bool,
         now: Duration,
         settings: UiNavigationRepeatSettings,
         mut dispatch: impl FnMut(InputEvent, Option<u64>) -> (InputResponse, Option<UiId>),
     ) -> bool {
-        let transition = match edge.kind {
-            InputEdgeKind::Key { key, phase } if repeatable_key(key) => {
-                Some((RepeatControl::Key(key), phase))
-            }
-            InputEdgeKind::Gamepad {
-                gamepad,
-                kind: GamepadInputKind::Button { button, phase },
-            } if dpad_direction(button).is_some() => {
-                Some((RepeatControl::Button(gamepad, button), phase))
-            }
-            InputEdgeKind::Gamepad {
-                gamepad,
-                kind: GamepadInputKind::Axis { axis, value },
-            } if matches!(axis, GamepadAxis::LeftStickX | GamepadAxis::LeftStickY) => {
-                self.translation.last_key_accepts_text = None;
-                let control = RepeatControl::Stick(gamepad);
-                let stick = self.sticks.entry(gamepad).or_default();
-                let changed = stick.update(axis, value.get());
-                let Some(direction) = stick.direction.filter(|_| !consumed) else {
-                    self.held.remove(&control);
-                    return false;
-                };
-                if !changed {
-                    return self.held.contains_key(&control);
+        let mut pad = None;
+        let mut transition = None;
+        match edge.kind {
+            InputEdgeKind::Gamepad { gamepad, kind } => {
+                pad = Some(gamepad);
+                match kind {
+                    GamepadInputKind::Disconnected => {
+                        self.sticks.remove(&gamepad);
+                        self.held.retain(|control, _| control.gamepad() != pad);
+                        return false;
+                    }
+                    GamepadInputKind::Axis { .. } => {
+                        self.translation.last_key_accepts_text = None;
+                        let control = RepeatControl::Stick(gamepad);
+                        if consumed {
+                            self.held.remove(&control);
+                            self.sticks.remove(&gamepad);
+                            return false;
+                        }
+                        let Some(NavigationSample::Vector(vector)) = sample else {
+                            return false;
+                        };
+                        let stick = self.sticks.entry(gamepad).or_default();
+                        let changed = stick.update_vector(vector);
+                        if !changed {
+                            return self.held.contains_key(&control);
+                        }
+                        self.held.remove(&control);
+                        let Some(direction) = stick.direction else {
+                            return false;
+                        };
+                        let event = InputEvent::Navigate {
+                            direction,
+                            device: ActiveInputDevice::Gamepad,
+                            seat: SeatId(edge.seat.get()),
+                        };
+                        let (response, owner) = dispatch(event.clone(), pad);
+                        self.start_repeat(control, owner, event, now, settings);
+                        return response.consumed;
+                    }
+                    GamepadInputKind::Button { button, phase } => {
+                        transition = Some((RepeatControl::Button(gamepad, button), phase))
+                    }
+                    _ => return false,
                 }
-                self.held.remove(&control);
-                let (response, owner) = dispatch(navigate(direction, edge.seat), Some(gamepad));
-                self.start_repeat(control, owner, now, settings);
-                return response.consumed;
             }
-            InputEdgeKind::Gamepad {
-                gamepad,
-                kind: GamepadInputKind::Disconnected,
-            } => {
-                self.sticks.remove(&gamepad);
-                self.held
-                    .retain(|control, _| control.gamepad() != Some(gamepad));
-                None
+            InputEdgeKind::Key { key, phase } => {
+                transition = Some((RepeatControl::Key(key), phase))
             }
-            _ => None,
-        };
+            _ => {}
+        }
         if let Some((control, phase)) = transition {
             if phase == Released || consumed {
                 self.held.remove(&control);
             } else if self.held.contains_key(&control) {
-                self.translation.last_key_accepts_text = None;
                 return true;
             }
         }
-        let mut owner = None;
-        let claimed = self
-            .translation
-            .route_edge(edge, consumed, None, |event, gamepad| {
-                let (response, target) = dispatch(event, gamepad);
-                owner = target;
-                (response, FretCursor::Default)
-            });
-        if let Some((control, Pressed)) = transition {
-            self.start_repeat(control, owner, now, settings);
+        if !consumed
+            && (!editing || pad.is_some())
+            && let Some(NavigationSample::Button(action)) = sample
+        {
+            let event = navigation_event(
+                action,
+                SeatId(edge.seat.get()),
+                if pad.is_some() {
+                    ActiveInputDevice::Gamepad
+                } else {
+                    ActiveInputDevice::Keyboard
+                },
+            );
+            let (response, owner) = dispatch(event.clone(), pad);
+            self.translation.last_key_accepts_text = match edge.kind {
+                InputEdgeKind::Key { key, .. } => Some((key, response.accepts_text)),
+                _ => None,
+            };
+            if matches!(event, InputEvent::Navigate { .. })
+                && let Some((control, Pressed)) = transition
+            {
+                self.start_repeat(control, owner, event, now, settings);
+            }
+            return response.consumed;
+        }
+        if pad.is_some() {
+            self.translation.last_key_accepts_text = None;
+            return false;
+        }
+        let modifiers = self.modifiers();
+        // An unbound navigation key must not re-enter through Fret's default key map.
+        let unmapped = !editing
+            && !modifiers.ctrl
+            && !modifiers.alt
+            && !modifiers.meta
+            && matches!(
+                edge.kind,
+                InputEdgeKind::Key {
+                    key: KeyCode::Tab
+                        | KeyCode::Enter
+                        | KeyCode::NumpadEnter
+                        | KeyCode::Space
+                        | KeyCode::Escape
+                        | KeyCode::ArrowUp
+                        | KeyCode::ArrowDown
+                        | KeyCode::ArrowLeft
+                        | KeyCode::ArrowRight,
+                    ..
+                }
+            );
+        let mut repeated = None;
+        let claimed =
+            self.translation
+                .route_edge(edge, consumed || unmapped, None, |event, gamepad| {
+                    let (response, target) = dispatch(event.clone(), gamepad);
+                    if let Some((RepeatControl::Key(key), Pressed)) = transition
+                        && repeatable_key(key)
+                    {
+                        repeated = Some((key, target, event));
+                    }
+                    (response, FretCursor::Default)
+                });
+        if let Some((key, target, event)) = repeated {
+            self.start_repeat(RepeatControl::Key(key), target, event, now, settings);
         }
         claimed
     }
@@ -198,23 +271,18 @@ impl NavigationRoute {
         mut dispatch: impl FnMut(UiId, bool, Option<(InputEvent, Option<u64>)>) -> bool,
     ) {
         let modifiers = self.translation.modifiers.current();
-        let seat = self.translation.seat;
+
         self.held.retain(|control, held| {
             let is_gamepad = control.gamepad().is_some();
             let event = (!settings.repeat_interval.is_zero() && now >= held.due)
                 .then(|| match *control {
-                    RepeatControl::Key(key) => fret_key(key).map(|key| InputEvent::KeyDown {
-                        stroke: KeyStroke::logical(key, modifiers),
-                        repeat: true,
-                    }),
-                    RepeatControl::Button(_, button) => {
-                        dpad_direction(button).map(|direction| navigate(direction, seat))
+                    RepeatControl::Key(key) if matches!(held.event, InputEvent::KeyDown { .. }) => {
+                        fret_key(key).map(|key| InputEvent::KeyDown {
+                            stroke: KeyStroke::logical(key, modifiers),
+                            repeat: true,
+                        })
                     }
-                    RepeatControl::Stick(gamepad) => self
-                        .sticks
-                        .get(&gamepad)?
-                        .direction
-                        .map(|direction| navigate(direction, seat)),
+                    _ => Some(held.event.clone()),
                 })
                 .flatten()
                 .map(|event| (event, control.gamepad()));
@@ -233,6 +301,7 @@ impl NavigationRoute {
         &mut self,
         control: RepeatControl,
         owner: Option<UiId>,
+        event: InputEvent,
         now: Duration,
         settings: UiNavigationRepeatSettings,
     ) {
@@ -241,6 +310,7 @@ impl NavigationRoute {
                 control,
                 HeldControl {
                     owner,
+                    event,
                     due: now.saturating_add(settings.initial_delay),
                 },
             );

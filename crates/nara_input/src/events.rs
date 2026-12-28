@@ -98,6 +98,7 @@ pub struct InputEdge {
     pub kind: InputEdgeKind,
     /// Optional layout information for the accompanying key or text edge.
     pub keyboard_context: Option<KeyboardContext>,
+    pub correlation: Option<crate::InputCorrelationId>,
 }
 
 impl InputEdge {
@@ -108,7 +109,14 @@ impl InputEdge {
             seat,
             kind,
             keyboard_context: None,
+            correlation: None,
         }
+    }
+
+    #[must_use]
+    pub const fn with_correlation(mut self, id: crate::InputCorrelationId) -> Self {
+        self.correlation = Some(id);
+        self
     }
 
     #[must_use]
@@ -181,10 +189,25 @@ pub struct InputFrame {
     pub(crate) consumed: Vec<bool>,
     pub(crate) pointer_deltas: Vec<(usize, Vec2)>,
     pub(crate) projected: bool,
+    pub(crate) captured: bool,
+    pub(crate) owners: Vec<crate::InputConsumptionOwner>,
+    pub(crate) navigation: Vec<Option<(crate::NavigationSample, usize)>>,
+    pub(crate) event_ids: Vec<u64>,
     pub(crate) resolved: bool,
+    pub(crate) deferred_touch: bool,
+    pub(crate) touch_owners: std::collections::BTreeMap<usize, crate::TouchOwner>,
+    pub(crate) virtual_samples:
+        std::collections::BTreeMap<usize, crate::virtual_controls::VirtualSample>,
 }
 
 impl InputFrame {
+    /// The UI router will arbitrate the entire batch at the world routing boundary.
+    pub fn defer_touch_routing(&mut self) {
+        self.deferred_touch = true;
+    }
+    pub fn touch_owner(&self, index: usize) -> Option<crate::TouchOwner> {
+        self.touch_owners.get(&index).copied()
+    }
     #[must_use]
     pub fn edges(&self) -> &[InputEdge] {
         &self.edges
@@ -199,10 +222,24 @@ impl InputFrame {
     /// Prevents this frame-local edge from starting or updating a gameplay action. A release
     /// still ends gameplay input previously started by this control.
     pub fn consume(&mut self, index: usize) -> bool {
+        self.consume_by(index, crate::InputConsumptionOwner::System)
+    }
+    pub fn navigation_sample(&self, index: usize) -> Option<crate::NavigationSample> {
+        self.navigation.get(index)?.map(|v| v.0)
+    }
+    pub fn event_id(&self, index: usize) -> Option<u64> {
+        self.event_ids.get(index).copied()
+    }
+    pub fn consume_by(&mut self, index: usize, owner: crate::InputConsumptionOwner) -> bool {
         let Some(consumed) = self.consumed.get_mut(index).filter(|_| !self.resolved) else {
             return false;
         };
-        !std::mem::replace(consumed, true)
+        if *consumed {
+            return false;
+        }
+        *consumed = true;
+        self.owners[index] = owner;
+        true
     }
 
     #[must_use]
@@ -218,9 +255,16 @@ impl InputFrame {
 
     pub(crate) fn clear(&mut self) {
         self.edges.clear();
+        self.virtual_samples.clear();
+        self.touch_owners.clear();
+        self.deferred_touch = false;
         self.consumed.clear();
         self.pointer_deltas.clear();
         self.projected = false;
+        self.captured = false;
+        self.navigation.clear();
+        self.owners.clear();
+        self.event_ids.clear();
         self.resolved = false;
     }
 }

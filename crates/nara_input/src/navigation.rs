@@ -1,0 +1,314 @@
+use crate::calibration::pipeline::CalibratedSample;
+use crate::control::{Control, ControlLoss};
+use crate::*;
+use std::collections::{BTreeMap, BTreeSet};
+
+pub const NAVIGATION_CONTEXT: &str = "ui.navigation";
+impl ActionContext {
+    pub fn navigation() -> Self {
+        Self::new(NAVIGATION_CONTEXT).unwrap()
+    }
+}
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+pub enum NavigationAction {
+    Confirm,
+    Cancel,
+    TabNext,
+    TabPrevious,
+    Up,
+    Down,
+    Left,
+    Right,
+    UpLeft,
+    UpRight,
+    DownLeft,
+    DownRight,
+}
+impl NavigationAction {
+    pub fn from_action(action: &str) -> Option<Self> {
+        use NavigationAction::*;
+        Some(match action {
+            "ui.confirm" => Confirm,
+            "ui.cancel" => Cancel,
+            "ui.tab_next" => TabNext,
+            "ui.tab_previous" => TabPrevious,
+            "ui.nav_up" => Up,
+            "ui.nav_down" => Down,
+            "ui.nav_left" => Left,
+            "ui.nav_right" => Right,
+            "ui.nav_up_left" => UpLeft,
+            "ui.nav_up_right" => UpRight,
+            "ui.nav_down_left" => DownLeft,
+            "ui.nav_down_right" => DownRight,
+            _ => return None,
+        })
+    }
+}
+impl ActionMapBuilder {
+    pub fn default_navigation(&mut self) -> Result<&mut Self, ActionMapError> {
+        use GamepadButton as G;
+        use KeyCode as K;
+        let context = ActionContext::navigation();
+        self.declare_context_with_pause(context.clone(), true, PausePolicy::Continue)?;
+        for (name, key, button) in [
+            ("ui.confirm", K::Enter, G::South),
+            ("ui.cancel", K::Escape, G::East),
+            ("ui.tab_next", K::Tab, G::RightShoulder),
+            ("ui.tab_previous", K::Tab, G::LeftShoulder),
+            ("ui.nav_up", K::ArrowUp, G::DPadUp),
+            ("ui.nav_down", K::ArrowDown, G::DPadDown),
+            ("ui.nav_left", K::ArrowLeft, G::DPadLeft),
+            ("ui.nav_right", K::ArrowRight, G::DPadRight),
+        ] {
+            let mut keyboard = ActionBinding::key(ActionId::new(name)?, key);
+            if name == "ui.tab_previous" {
+                keyboard = keyboard.with_chord(&[InputBinding::Key(K::ShiftLeft)]);
+            }
+            self.bind_with_id(
+                BindingId::new(format!("{name}.keyboard.primary"))?,
+                keyboard.with_context(context.clone()),
+            )?;
+            self.bind_with_id(
+                BindingId::new(format!("{name}.gamepad.primary"))?,
+                ActionBinding::gamepad_button(ActionId::new(name)?, button)
+                    .with_context(context.clone()),
+            )?;
+        }
+        for (suffix, key) in [("alternate", K::NumpadEnter), ("space", K::Space)] {
+            self.bind_with_id(
+                BindingId::new(format!("ui.confirm.keyboard.{suffix}"))?,
+                ActionBinding::key(ActionId::new("ui.confirm")?, key).with_context(context.clone()),
+            )?;
+        }
+        self.bind_with_id(
+            BindingId::new("ui.nav_vector.gamepad.primary")?,
+            ActionBinding::new(
+                ActionId::new("ui.nav_vector")?,
+                InputBinding::GamepadAxis(GamepadAxis::LeftStickX.code()),
+                ActionTransform::Axis2d {
+                    y: InputBinding::GamepadAxis(GamepadAxis::LeftStickY.code()),
+                    dead_zone: RadialDeadZone::NONE,
+                },
+            )
+            .with_context(context),
+        )
+    }
+}
+#[derive(Debug)]
+pub(crate) struct NavigationBindings {
+    base: ActionMap,
+    seats: BTreeMap<InputSeatId, (ActionMap, ConfirmConvention)>,
+}
+impl Default for NavigationBindings {
+    fn default() -> Self {
+        Self {
+            base: ActionMapBuilder::default()
+                .default_navigation()
+                .unwrap()
+                .build()
+                .unwrap(),
+            seats: BTreeMap::new(),
+        }
+    }
+}
+impl ActionMaps {
+    pub fn evaluator(&self) -> BindingEvaluator<'_> {
+        BindingEvaluator::new(self)
+    }
+    pub fn navigation_map(&self, seat: InputSeatId) -> &ActionMap {
+        self.get(seat)
+            .filter(|m| {
+                m.definition()
+                    .contexts()
+                    .iter()
+                    .any(|c| c.context.as_str() == NAVIGATION_CONTEXT)
+            })
+            .unwrap_or_else(|| {
+                self.navigation
+                    .seats
+                    .get(&seat)
+                    .map_or(&self.navigation.base, |v| &v.0)
+            })
+    }
+    pub fn confirm_convention(&self, seat: InputSeatId) -> ConfirmConvention {
+        self.navigation
+            .seats
+            .get(&seat)
+            .map_or(ConfirmConvention::SouthConfirm, |v| v.1)
+    }
+    pub fn set_confirm_convention(
+        &mut self,
+        seat: InputSeatId,
+        choice: ConfirmConvention,
+    ) -> Result<(), ActionMapError> {
+        if self.confirm_convention(seat) == choice {
+            return Ok(());
+        }
+        let map = self.navigation_map(seat);
+        let definition = map.definition();
+        let mut edits = definition.rebind_overrides()?;
+        let (confirm, cancel) = match choice {
+            ConfirmConvention::SouthConfirm => (GamepadButton::South, GamepadButton::East),
+            ConfirmConvention::EastConfirm => (GamepadButton::East, GamepadButton::South),
+        };
+        for (name, button) in [
+            ("ui.confirm.gamepad.primary", confirm),
+            ("ui.cancel.gamepad.primary", cancel),
+        ] {
+            let id = BindingId::new(name)?;
+            let index = definition
+                .binding_slot(&id)
+                .ok_or_else(|| ActionMapError::UnknownBindingId(id.clone()))?;
+            if !definition.is_binding_active(index)
+                || !matches!(
+                    definition.bindings()[index].input,
+                    InputBinding::GamepadButton(0 | 1)
+                )
+            {
+                continue;
+            }
+            edits.insert(
+                id,
+                BindingOverride::Input(InputBinding::GamepadButton(button.code())),
+            )?;
+        }
+        let next = definition.compile_overrides(&edits, definition.limits())?;
+        validate_navigation(&next)?;
+        let mut nav = ActionMap::default();
+        nav.replace_bindings(next.into_bindings());
+        if let Some(m) = self.get_mut(seat).filter(|m| {
+            m.definition()
+                .context_index(&ActionContext::navigation())
+                .is_some()
+        }) {
+            m.replace_bindings(nav.bindings_handle());
+        }
+        self.navigation.seats.insert(seat, (nav, choice));
+        Ok(())
+    }
+}
+pub(crate) fn validate_navigation(d: &ActionMapDefinition) -> Result<(), ActionMapError> {
+    if d.context_index(&ActionContext::navigation()).is_none() {
+        return Ok(());
+    }
+    for name in ["ui.confirm", "ui.cancel"] {
+        if !d.bindings().iter().enumerate().any(|(i, b)| {
+            d.is_binding_active(i)
+                && b.context.as_str() == NAVIGATION_CONTEXT
+                && b.action.as_str() == name
+                && b.input.is_button()
+                && !d.affected_by_input(b.input).any(|j| {
+                    i != j
+                        && d.bindings()[j].context == b.context
+                        && d.bindings()[j].trigger() == b.trigger()
+                })
+        }) {
+            return Err(ActionMapError::InvalidOverrides(format!(
+                "unreachable {name}"
+            )));
+        }
+    }
+    Ok(())
+}
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub enum NavigationSample {
+    Button(NavigationAction),
+    Vector(nara_core::Vec2),
+}
+#[derive(Default, Debug)]
+pub(crate) struct NavigationState {
+    pressed: BTreeSet<(InputSeatId, Control)>,
+}
+impl NavigationState {
+    pub(crate) fn evaluate(
+        &mut self,
+        maps: &ActionMaps,
+        edge: &InputEdge,
+        sample: Option<CalibratedSample>,
+        consumed: bool,
+    ) -> Option<(NavigationSample, usize)> {
+        if let Some(loss) = ControlLoss::from_edge(edge) {
+            self.pressed.retain(|&(seat, c)| !loss.affects(seat, c));
+        }
+        let (control, _) = Control::sample(edge)?;
+        let seat = edge.seat;
+        let sample = sample?;
+        if let CalibratedSample::Button(phase) = sample {
+            if phase == ButtonTransitionPhase::Released {
+                self.pressed.remove(&(seat, control));
+                return None;
+            }
+            if consumed || !self.pressed.insert((seat, control)) {
+                return None;
+            }
+        }
+        if consumed {
+            return None;
+        }
+        let held = |key| {
+            self.pressed
+                .iter()
+                .any(|&(s, c)| s == seat && c.window == edge.window && c.binding == key)
+        };
+        let keyboard = matches!(control.binding, InputBinding::Key(_));
+        if keyboard
+            && (edge.keyboard_context == Some(KeyboardContext::AltGraph)
+                || [
+                    KeyCode::ControlLeft,
+                    KeyCode::ControlRight,
+                    KeyCode::MetaLeft,
+                    KeyCode::MetaRight,
+                    KeyCode::AltLeft,
+                    KeyCode::AltRight,
+                ]
+                .into_iter()
+                .any(|key| held(InputBinding::Key(key))))
+        {
+            return None;
+        }
+        maps.evaluator()
+            .candidates(seat, control.binding, BindingPurpose::Navigation)
+            .filter_map(|candidate| {
+                let b = candidate.binding;
+                let modifiers = b.trigger().modifiers();
+                if b.trigger().is_timed()
+                    || modifiers.contains(&control.binding)
+                    || !modifiers.iter().all(|&key| {
+                        held(key)
+                            || (key == InputBinding::Key(KeyCode::ShiftLeft)
+                                && held(InputBinding::Key(KeyCode::ShiftRight)))
+                    })
+                {
+                    return None;
+                }
+                let (value, _) = sample.value(control, b, nara_core::Vec2::ZERO)?;
+                let result = if b.action.as_str() == "ui.nav_vector" {
+                    NavigationSample::Vector(value.as_axis_2d()?)
+                } else {
+                    if !value.is_active() {
+                        return None;
+                    }
+                    NavigationSample::Button(NavigationAction::from_action(b.action.as_str())?)
+                };
+                Some((modifiers.len(), result, candidate.slot))
+            })
+            .max_by_key(|v| (v.0, std::cmp::Reverse(v.2)))
+            .map(|(_, v, slot)| (v, slot))
+    }
+}
+
+impl BindingEvaluator<'_> {
+    /// Resolve a single button without held modifiers for standalone event adapters.
+    pub fn navigation_button(
+        self,
+        seat: InputSeatId,
+        input: InputBinding,
+    ) -> Option<NavigationAction> {
+        self.candidates(seat, input, BindingPurpose::Navigation)
+            .find_map(|c| {
+                (c.binding.input == input && matches!(c.binding.trigger(), ActionTrigger::Down))
+                    .then(|| NavigationAction::from_action(c.binding.action.as_str()))
+                    .flatten()
+            })
+    }
+}

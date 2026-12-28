@@ -70,11 +70,13 @@ impl DocumentMount {
 /// `UiDocument::new` and `patch` requires `fret-source` (`nara/ui-source`).
 #[derive(Debug)]
 pub struct UiDocument {
-    inner: Box<UiDocumentInner>,
+    pub(crate) inner: Box<UiDocumentInner>,
 }
 
 #[derive(Debug)]
-struct UiDocumentInner {
+pub(crate) struct UiDocumentInner {
+    pub(crate) observation: crate::causality::DocumentObservation,
+    pub(crate) collections: crate::collection::CollectionRegistry,
     contract_revision: u64,
     tree: Box<UiTree>,
     data: Box<DataStore>,
@@ -122,6 +124,9 @@ impl Drop for UiDocumentInner {
 }
 
 impl UiDocument {
+    pub(crate) fn focus_tree(&mut self) -> &mut UiTree {
+        &mut self.inner.tree
+    }
     pub fn root(&self) -> NodeId {
         self.inner.mount().root()
     }
@@ -160,5 +165,11 @@ impl UiDocument {
 mod tests;
 
 #[cfg(test)]
+#[path = "../../tests/unit/dialogue_presentation.rs"]
+mod dialogue_presentation;
+#[cfg(test)]
 #[path = "../../tests/unit/document_fonts.rs"]
 mod font_tests;
+#[cfg(test)]
+#[path = "../../tests/unit/prompt_inline.rs"]
+mod prompt_inline;

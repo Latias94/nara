@@ -17,6 +17,18 @@ pub use authoring::compile_fret_project_blueprint;
 #[cfg(feature = "runtime")]
 pub mod binding;
 #[cfg(feature = "runtime")]
+pub mod collection;
+#[cfg(feature = "runtime")]
+pub use collection::*;
+#[cfg(feature = "runtime")]
+pub mod prompt;
+#[cfg(feature = "runtime")]
+pub use prompt::*;
+#[cfg(feature = "runtime")]
+pub mod dialogue;
+#[cfg(feature = "runtime")]
+pub use dialogue::*;
+#[cfg(feature = "runtime")]
 mod causality;
 #[cfg(feature = "runtime")]
 pub use causality::*;
@@ -40,6 +52,10 @@ mod mount;
 mod mounted_asset;
 #[cfg(feature = "wgpu")]
 mod native_ui;
+#[cfg(feature = "runtime")]
+pub mod navigation;
+#[cfg(feature = "runtime")]
+pub use navigation::*;
 #[cfg(feature = "wgpu")]
 mod overlay;
 #[cfg(feature = "runtime")]

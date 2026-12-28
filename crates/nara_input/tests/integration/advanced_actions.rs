@@ -664,3 +664,107 @@ fn tap_respects_a_consumed_release_and_context_changes_cancel_timing() {
     assert_eq!(state.hold_progress, 0.0);
     assert!(state.edges.is_empty());
 }
+
+#[test]
+fn nanosecond_hold_and_double_tap_boundaries_are_seat_and_pad_local() {
+    use nara_input::GamepadButton;
+    let player = InputSeatId::PRIMARY;
+    let deadline = Duration::from_millis(10);
+    for dt in [
+        deadline - Duration::from_nanos(1),
+        deadline,
+        deadline + Duration::from_nanos(1),
+    ] {
+        let build = || {
+            ActionMap::from_bindings([
+                ActionBinding::key(action("hold"), KeyCode::KeyH).with_hold(deadline),
+                ActionBinding::gamepad_button(action("twice"), GamepadButton::West)
+                    .with_double_tap(deadline, deadline),
+            ])
+            .unwrap()
+        };
+        let mut app = app_with(build());
+        app.world_mut()
+            .unwrap()
+            .resource_mut::<ActionMaps>()
+            .insert(PLAYER_TWO, build())
+            .unwrap();
+        let tap = |gamepad| {
+            [
+                ButtonTransitionPhase::Pressed,
+                ButtonTransitionPhase::Released,
+            ]
+            .map(|phase| InputEdgeKind::Gamepad {
+                gamepad,
+                kind: GamepadInputKind::Button {
+                    button: GamepadButton::West,
+                    phase,
+                },
+            })
+        };
+        send(&mut app, player, [key(KeyCode::KeyH, true)]);
+        send(&mut app, player, tap(1));
+        advance(&mut app, 0);
+        send(&mut app, PLAYER_TWO, tap(1));
+        send(&mut app, PLAYER_TWO, [key(KeyCode::KeyH, true)]);
+        send(&mut app, player, tap(2));
+        app.update_with_delta(dt).unwrap();
+        let seen = app.world().resource::<Observed>();
+        assert_eq!(
+            phases(seen, player, "hold").len(),
+            usize::from(dt >= deadline)
+        );
+        assert_eq!(seen.other_hold_progress, 0.);
+        assert!(phases(seen, player, "twice").is_empty());
+        assert!(phases(seen, PLAYER_TWO, "twice").is_empty());
+        send(&mut app, player, tap(1));
+        let seen = advance(&mut app, 0);
+        assert_eq!(
+            phases(seen, player, "twice").len(),
+            usize::from(dt <= deadline)
+        );
+    }
+}
+#[test]
+fn lifecycle_revocations_release_once_without_completing_a_gesture() {
+    use nara_input::GamepadButton;
+    for loss in [
+        InputEdgeKind::Window(InputWindowEvent::Focused(false)),
+        InputEdgeKind::Window(InputWindowEvent::ApplicationSuspended),
+        InputEdgeKind::Window(InputWindowEvent::CloseRequested),
+        InputEdgeKind::Gamepad {
+            gamepad: 17,
+            kind: GamepadInputKind::Disconnected,
+        },
+    ] {
+        let mut app = app_with(
+            ActionMap::from_bindings([
+                ActionBinding::gamepad_button(action("held"), GamepadButton::South),
+                ActionBinding::gamepad_button(action("tap"), GamepadButton::South)
+                    .with_tap(Duration::from_secs(1)),
+            ])
+            .unwrap(),
+        );
+        let seat = InputSeatId::PRIMARY;
+        send(
+            &mut app,
+            seat,
+            [InputEdgeKind::Gamepad {
+                gamepad: 17,
+                kind: GamepadInputKind::Button {
+                    button: GamepadButton::South,
+                    phase: ButtonTransitionPhase::Pressed,
+                },
+            }],
+        );
+        assert_eq!(
+            phases(advance(&mut app, 0), seat, "held"),
+            [ActionPhase::Started]
+        );
+        send(&mut app, seat, [loss]);
+        let seen = advance(&mut app, 1);
+        assert_eq!(phases(seen, seat, "held"), [ActionPhase::Released]);
+        assert!(phases(seen, seat, "tap").is_empty());
+        assert!(advance(&mut app, 1).edges.is_empty());
+    }
+}

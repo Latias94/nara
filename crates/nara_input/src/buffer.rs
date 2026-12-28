@@ -11,6 +11,8 @@ use crate::{ActionContext, ActionEdge, ActionPhase, InputSeatId};
 #[derive(Debug, Default, Resource)]
 pub struct ActionBuffer {
     windows: BTreeMap<Box<str>, Duration>,
+    expired: u64,
+    discarded: u64,
     pending: BTreeMap<InputSeatId, BTreeMap<Box<str>, Duration>>,
 }
 
@@ -76,6 +78,7 @@ impl ActionBuffer {
         self.pending.retain(|_, actions| {
             actions.retain(|_, remaining| {
                 *remaining = remaining.saturating_sub(delta);
+                self.expired = self.expired.saturating_add(u64::from(remaining.is_zero()));
                 !remaining.is_zero()
             });
             !actions.is_empty()
@@ -99,15 +102,33 @@ impl ActionBuffer {
 
     /// Discards every pending buffered press across all seats while keeping window definitions.
     pub fn clear(&mut self) {
+        self.discarded = self.discarded.saturating_add(self.count() as u64);
         self.pending.clear();
     }
 
     pub(crate) fn discard_seats(&mut self, seats: &[InputSeatId]) {
         for seat in seats {
-            self.pending.remove(seat);
+            if let Some(p) = self.pending.remove(seat) {
+                self.discarded = self.discarded.saturating_add(p.len() as u64);
+            }
         }
     }
 
+    fn count(&self) -> usize {
+        self.pending.values().map(BTreeMap::len).sum()
+    }
+    pub(crate) fn summary(&self) -> crate::InputBufferSummary {
+        crate::InputBufferSummary {
+            pending: self.count().try_into().unwrap_or(u32::MAX),
+            expired: self.expired,
+            discarded: self.discarded,
+        }
+    }
+    pub(crate) fn buffers(&self, edge: &ActionEdge) -> bool {
+        edge.phase == ActionPhase::Started
+            && edge.context.as_str() == ActionContext::GAMEPLAY_NAME
+            && self.windows.contains_key(edge.action.as_str())
+    }
     pub fn consume(&mut self, action: &str) -> bool {
         self.consume_for_seat(InputSeatId::PRIMARY, action)
     }

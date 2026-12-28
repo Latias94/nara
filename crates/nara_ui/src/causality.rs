@@ -150,12 +150,276 @@ impl UiCausalState {
     }
 }
 
+use crate::{MenuScopeId, UiDocument, UiId};
+use fret_core::{NodeId, SeatId};
+use nara_input::InputSeatId;
+use nara_window::WindowId;
+
+#[derive(Default, Debug)]
+pub(crate) struct DocumentObservation {
+    pub(crate) presentation: UiPresentationSnapshot,
+    pub(crate) ime: UiImeSnapshot,
+    pub(crate) hit: std::sync::Mutex<Option<UiWhyDecision>>,
+    pub(crate) diagnostics: Vec<UiBindingDiagnosticSummary>,
+}
+impl UiDocument {
+    pub(crate) fn hit_decision(
+        &self,
+        node: Option<NodeId>,
+        consumed: bool,
+        stale: bool,
+        requested: Option<u64>,
+    ) {
+        let tree = self.tree();
+        let id = tree.semantics_id(node.unwrap_or(self.root()));
+        let mut decision = self.decision(id, node);
+        decision.requested_geometry = requested;
+        decision.decision = if stale {
+            decision.reason = UiWhyReason::StaleGeometry;
+            UiWhyDecisionKind::HitRejected
+        } else if node.is_none() {
+            decision.reason = UiWhyReason::NoTarget;
+            UiWhyDecisionKind::Miss
+        } else if consumed {
+            UiWhyDecisionKind::Consumed
+        } else if !decision.enabled || !decision.visible {
+            UiWhyDecisionKind::HitRejected
+        } else {
+            UiWhyDecisionKind::Hit
+        };
+        *self.inner.observation.hit.lock().unwrap() = Some(decision);
+    }
+    fn decision(&self, id: u64, node: Option<NodeId>) -> UiWhyDecision {
+        let tree = self.tree();
+        let visible = node.is_some_and(|n| tree.eligibility(n).is_painted());
+        let enabled = node.is_some_and(|n| {
+            !tree
+                .semantic_flags(n)
+                .contains(fret_core::semantics::SemanticsFlags::DISABLED)
+        });
+        let reason = if node.is_none() {
+            UiWhyReason::NotMaterialized
+        } else if !visible {
+            UiWhyReason::Hidden
+        } else if !enabled {
+            UiWhyReason::Disabled
+        } else {
+            UiWhyReason::Eligible
+        };
+        let p = self.inner.observation.presentation;
+        UiWhyDecision {
+            target_id: id,
+            decision: UiWhyDecisionKind::FocusDenied,
+            reason,
+            scope_id: None,
+            blocking_scope_id: None,
+            materialized: node.is_some(),
+            enabled,
+            visible,
+            candidates: node
+                .map(|_| UiWhyCandidate {
+                    node_id: id,
+                    eligible: visible && enabled,
+                    rank: 0,
+                })
+                .into_iter()
+                .collect(),
+            top_interactive_id: (visible && enabled).then_some(id),
+            requested_geometry: None,
+            current_geometry: Some(self.layout_revision()),
+            presented_geometry: p.geometry_valid.then_some(p.layout_revision),
+            consumed_by_scope: None,
+        }
+    }
+}
+impl UiCausalState {
+    pub(crate) fn menu(
+        &mut self,
+        window: WindowId,
+        seat: InputSeatId,
+        top: Option<(UiId, MenuScopeId)>,
+        depth: u32,
+        restore: Option<u64>,
+    ) {
+        self.snapshot.window = window.get();
+        self.snapshot.seat = seat.get();
+        self.snapshot.surface_id = top.map(|t| t.0.raw());
+        self.snapshot.focus = UiFocusSnapshot {
+            scope_id: top.map(|t| t.1.0),
+            modal_depth: depth,
+            trapped: depth != 0,
+            restore_node_id: restore,
+            ..Default::default()
+        };
+    }
+}
 impl Ui {
     pub fn causal_snapshot(&self) -> UiCausalSnapshot {
-        self.causal.snapshot()
+        let surfaces = self.surfaces.borrow();
+        if surfaces.is_empty() {
+            return UiCausalSnapshot::unavailable();
+        }
+        let mut s = self.causal.snapshot();
+        if s.surface_id
+            .is_some_and(|id| !surfaces.contains_key(&UiId(id)))
+        {
+            s = UiCausalSnapshot::default();
+        }
+        s.available = true;
+        let seat = SeatId(s.seat);
+        let mut selected = None;
+        let mut best = 0;
+        for (&id, surface) in surfaces.iter() {
+            let doc = &surface.document;
+            let tree = doc.tree();
+            let visible = surface.world.visible;
+            s.surfaces.push(UiSurfaceSummary {
+                surface_id: id.raw(),
+                layout_revision: doc.layout_revision(),
+                node_count: tree.len() as u32,
+                visible,
+            });
+            s.binding_diagnostics
+                .extend_from_slice(&doc.inner.observation.diagnostics);
+            let rank = if Some(id.raw()) == s.surface_id {
+                6
+            } else if doc.inner.observation.ime.client_current {
+                5
+            } else if tree.focused_for_seat(seat).is_some() {
+                4
+            } else if doc.inner.observation.hit.lock().unwrap().is_some() {
+                3
+            } else if visible {
+                2
+            } else {
+                1
+            };
+            if rank >= best {
+                selected = Some((id, surface));
+                best = rank;
+            }
+        }
+        let Some((id, surface)) = selected else {
+            return s;
+        };
+        let doc = &surface.document;
+        let tree = doc.tree();
+        s.surface_id = Some(id.raw());
+        let focused = tree.focused_for_seat(seat);
+        s.focus.node_id = focused.map(|n| tree.semantics_id(n));
+        s.presentation = doc.inner.observation.presentation;
+        if let Some(frame) = surface.presented {
+            s.window = frame.window.get();
+            s.presentation.frame_index = frame.frame_index;
+        }
+        if s.window == 0 {
+            s.window = WindowId::PRIMARY.get();
+        }
+        if s.presentation.frame_index == 0 && surface.presented.is_none() {
+            s.presentation.layout_revision = doc.layout_revision();
+            s.presentation.geometry_valid =
+                doc.prepared_revision() != 0 && tree.has_settled_surface_layout(doc.root());
+        } else {
+            s.presentation.geometry_valid &=
+                s.presentation.layout_revision == doc.layout_revision();
+        }
+        s.ime = doc.inner.observation.ime;
+        if let Some(node) = tree.ime_target_for_seat(doc.root(), SeatId::PRIMARY) {
+            s.ime.composing = tree.marked_range_utf16(node).is_some();
+            #[cfg(not(feature = "wgpu"))]
+            {
+                s.ime.enabled = true;
+            }
+        } else {
+            s.ime = UiImeSnapshot::default();
+        }
+        for &(owner, frame) in doc.inner.collections.frames.values() {
+            if tree.kind(owner).is_none() {
+                continue;
+            }
+            let v = &mut s.virtualization;
+            v.total_items += frame.total as u64;
+            v.visible_items += frame.visible as u32;
+            v.mounted_items += frame.mounted as u32;
+            v.pinned_items += frame.pinned as u32;
+            v.first_visible = v
+                .first_visible
+                .into_iter()
+                .chain(frame.first_visible.map(|i| i as u64))
+                .min();
+        }
+        s
     }
-
     pub fn causal_why(&self, target_id: u64) -> Option<UiWhyDecision> {
-        self.causal.why(target_id)
+        self.explain(&self.causal_snapshot(), target_id)
     }
+    fn explain(&self, s: &UiCausalSnapshot, target_id: u64) -> Option<UiWhyDecision> {
+        let surfaces = self.surfaces.borrow();
+        let active = UiId(s.surface_id?);
+        let doc = &surfaces.get(&active)?.document;
+        let mut d = if let Some(hit) = doc
+            .inner
+            .observation
+            .hit
+            .lock()
+            .unwrap()
+            .as_ref()
+            .filter(|d| d.target_id == target_id)
+        {
+            hit.clone()
+        } else if let Some(node) = doc.tree().node_for_semantics_id(target_id) {
+            let mut decision = doc.decision(target_id, Some(node));
+            if s.focus.node_id == Some(target_id) {
+                decision.decision = UiWhyDecisionKind::FocusGranted;
+            } else if decision.reason == UiWhyReason::Eligible {
+                decision.reason = UiWhyReason::NoTarget;
+            }
+            decision
+        } else if s.focus.trapped
+            && let Some((other, node)) = surfaces.values().find_map(|other| {
+                Some((
+                    other,
+                    other.document.tree().node_for_semantics_id(target_id)?,
+                ))
+            })
+        {
+            let mut decision = other.document.decision(target_id, Some(node));
+            decision.reason = UiWhyReason::ModalScope;
+            decision.blocking_scope_id = s.focus.scope_id;
+            decision
+        } else {
+            return self.causal.why(target_id);
+        };
+        d.scope_id = s.focus.scope_id;
+        if d.decision == UiWhyDecisionKind::Consumed {
+            d.consumed_by_scope = d.scope_id;
+        }
+        Some(d)
+    }
+}
+
+/// Publish a bounded, text-free copy for ECS readers after menu cleanup. Direct
+/// access through Ui also observes changes made after the last scheduled frame.
+pub(crate) fn publish(ui: nara_ecs::NonSend<Ui>, mut state: nara_ecs::ResMut<UiCausalState>) {
+    let snapshot = ui.causal_snapshot();
+    state.decisions.clear();
+    let hit = snapshot.surface_id.and_then(|id| {
+        let surfaces = ui.surfaces.borrow();
+        let doc = &surfaces.get(&UiId(id))?.document;
+        doc.inner
+            .observation
+            .hit
+            .lock()
+            .unwrap()
+            .as_ref()
+            .map(|d| d.target_id)
+    });
+    for target in [snapshot.focus.node_id, hit].into_iter().flatten() {
+        if state.why(target).is_none()
+            && let Some(d) = ui.explain(&snapshot, target)
+        {
+            state.decisions.push(d);
+        }
+    }
+    state.snapshot = snapshot;
 }

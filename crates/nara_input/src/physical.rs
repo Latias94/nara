@@ -291,6 +291,7 @@ impl PhysicalInput {
     }
 }
 
+#[allow(clippy::too_many_arguments)]
 pub(crate) fn project_input(
     mut incoming: ResMut<Messages<InputEdge>>,
     mut physical: ResMut<PhysicalInput>,
@@ -299,12 +300,25 @@ pub(crate) fn project_input(
     mut mouse: ResMut<ButtonInput<MouseButton>>,
     mut pointers: ResMut<PointerState>,
     mut active: ResMut<ActiveInputDevice>,
+    mut ledger: ResMut<crate::InputCorrelationLedger>,
 ) {
     if frame.projected {
         return;
     }
     frame.projected = true;
     for mut edge in incoming.drain() {
+        let correlation = edge.correlation;
+        let mut reject = || {
+            if let Some(correlation) = correlation {
+                ledger.record(crate::InputDispositionRecord {
+                    correlation,
+                    edge_id: crate::state::next_revision().0,
+                    contribution_id: None,
+                    owner: crate::InputConsumptionOwner::System,
+                    reason: crate::InputDispositionReason::Rejected,
+                });
+            }
+        };
         let endpoint = (edge.window, edge.seat);
         if physical.blurred.contains(&edge.window)
             && !matches!(
@@ -319,17 +333,20 @@ pub(crate) fn project_input(
                     }
             )
         {
+            reject();
             continue;
         }
         let loss = match &mut edge.kind {
             InputEdgeKind::Key { key, phase } => {
                 if !keyboard.apply((endpoint, None), *key, *phase) {
+                    reject();
                     continue;
                 }
                 None
             }
             InputEdgeKind::PointerMoved { pointer, position } => {
                 if !position.is_finite() {
+                    reject();
                     continue;
                 }
                 let owner = (endpoint, *pointer);
@@ -348,6 +365,7 @@ pub(crate) fn project_input(
             }
             InputEdgeKind::MouseMotion { pointer, delta } => {
                 if !delta.is_finite() || *delta == Vec2::ZERO {
+                    reject();
                     continue;
                 }
                 let owner = (endpoint, *pointer);
@@ -362,6 +380,7 @@ pub(crate) fn project_input(
                 position,
             } => {
                 if !mouse.apply((endpoint, Some(*pointer)), *button, *phase) {
+                    reject();
                     continue;
                 }
                 *position = position
@@ -376,6 +395,7 @@ pub(crate) fn project_input(
                 ..
             } => {
                 if !delta.is_finite() {
+                    reject();
                     continue;
                 }
                 *position = position
@@ -429,10 +449,14 @@ pub(crate) fn project_input(
                 {
                     Some(PhysicalLoss::WindowPointers)
                 }
-                _ => continue,
+                _ => {
+                    reject();
+                    continue;
+                }
             },
             _ => {
                 if !physical.samples.accept(&mut edge) {
+                    reject();
                     continue;
                 }
                 None
@@ -447,6 +471,8 @@ pub(crate) fn project_input(
         // stay O(1) per frame without reordering across button or key transitions.
         if let InputEdgeKind::MouseMotion { pointer, delta } = edge.kind
             && let Some(last) = frame.edges.last_mut()
+            && correlation.is_none()
+            && last.correlation.is_none()
             && last.window == edge.window
             && last.seat == edge.seat
             && let InputEdgeKind::MouseMotion {
@@ -463,7 +489,9 @@ pub(crate) fn project_input(
             continue;
         };
         let mut emit = |window, seat, kind| {
-            frame.edges.push(InputEdge::new(window, seat, kind));
+            let mut projected = InputEdge::new(window, seat, kind);
+            projected.correlation = correlation;
+            frame.edges.push(projected);
         };
         let affected = |(owner, pointer): ButtonOwner| {
             (matches!(loss, PhysicalLoss::Application) || owner.0 == endpoint.0)
@@ -515,6 +543,12 @@ pub(crate) fn project_input(
     }
     let edge_count = frame.edges.len();
     frame.consumed.resize(edge_count, false);
+    frame
+        .owners
+        .resize(edge_count, crate::InputConsumptionOwner::Unclaimed);
+    frame
+        .event_ids
+        .extend((0..edge_count).map(|_| crate::state::next_revision().0));
 }
 
 #[derive(Clone, Copy)]

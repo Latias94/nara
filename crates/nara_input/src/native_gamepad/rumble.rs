@@ -10,39 +10,81 @@ use crate::{
 };
 
 pub(super) fn apply_native_rumble(
-    native: NonSendMut<NativeGamepads>,
+    mut mixer: nara_ecs::ResMut<crate::HapticsMixer>,
     devices: Res<GamepadDevices>,
     frame: Res<InputFrame>,
     exit: Res<AppExitRequests>,
     mut focus: Local<RumbleFocus>,
     mut messages: MessageReader<GamepadRumble>,
 ) {
-    let mut native = native.0.borrow_mut();
-    let Some(backend) = native.backend.as_mut() else {
-        messages.clear();
-        return;
-    };
+    use crate::{HapticCommand as Command, HapticRequest, HapticSourceId, HapticTarget};
     focus.observe(frame.edges());
-    if exit.requested().is_some() {
-        backend.stop_all_rumble();
+    if mixer.suppressed() {
         messages.clear();
         return;
     }
-
+    if exit.requested().is_some() {
+        mixer.submit(Command::StopAll);
+        messages.clear();
+        return;
+    }
     let devices = devices.connected();
     let pending = pending_requests(
-        devices
-            .iter()
-            .map(|device| (device.id(), device.route().map(|route| route.seat))),
+        devices.iter().map(|d| (d.id(), d.route().map(|r| r.seat))),
         messages.read().copied(),
     );
     for (device, request) in devices.iter().zip(pending) {
-        let permitted =
-            device.supports_rumble() && focus.permits(device.route, device.emitted_route);
-        match (permitted, request) {
-            (false, _) | (_, Some(Request::Stop)) => backend.stop_rumble(device),
-            (true, Some(Request::Play(pulse))) => backend.update_rumble(device, Some(pulse)),
-            (true, None) => backend.update_rumble(device, None),
+        let target = HapticTarget::Device(device.id());
+        if !focus.permits(device.route, device.emitted_route) || request == Some(Request::Stop) {
+            mixer.submit(Command::StopTarget(target));
+        } else if let Some(Request::Play(pulse)) = request {
+            mixer.submit(Command::Play(HapticRequest {
+                source: HapticSourceId(0),
+                priority: 100,
+                target,
+                strong: pulse.strong,
+                weak: pulse.weak,
+                duration: pulse.duration,
+            }));
+        }
+    }
+}
+pub(super) fn dispatch(
+    native: NonSendMut<NativeGamepads>,
+    devices: Res<GamepadDevices>,
+    mixer: Res<crate::HapticsMixer>,
+) {
+    if mixer.frame_suppressed() {
+        return;
+    }
+    let mut native = native.0.borrow_mut();
+    let Some(backend) = native.backend.as_mut() else {
+        return;
+    };
+    for d in devices.connected() {
+        let id = d.id();
+        let submission = mixer.submissions().iter().find(|s| match s {
+            GamepadRumble::Pulse { gamepad, .. } | GamepadRumble::Stop { gamepad } => {
+                *gamepad == Some(id)
+            }
+            GamepadRumble::PulseForSeat { .. } => false,
+        });
+        match submission.copied() {
+            Some(GamepadRumble::Pulse {
+                strong,
+                weak,
+                duration,
+                ..
+            }) => backend.update_rumble(
+                d,
+                Some(Pulse {
+                    strong,
+                    weak,
+                    duration,
+                }),
+            ),
+            Some(_) => backend.stop_rumble(d),
+            None => backend.update_rumble(d, None),
         }
     }
 }

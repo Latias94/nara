@@ -199,6 +199,14 @@ impl UiDocument {
         self.inner.consumed_extraction.is_some()
     }
 
+    pub(crate) fn settle_collection(&mut self) -> Result<(), crate::UiCollectionError> {
+        let frame = self
+            .inner
+            .prepared
+            .ok_or(crate::UiCollectionError::Unprepared)?;
+        self.present_surface(frame.viewport, frame.render_surface())
+            .map_err(|_| crate::UiCollectionError::Unprepared)
+    }
     fn present_surface(
         &mut self,
         metrics: ViewportMetrics,

@@ -61,6 +61,16 @@ impl ActiveInputDevice {
     pub(crate) fn observe(&mut self, edge: &InputEdge) {
         let InputEdge { window, seat, .. } = *edge;
         if let Some(loss) = ControlLoss::from_edge(edge) {
+            self.seats.retain(|&seat, &mut (window, device)| {
+                !loss.affects_device(
+                    window,
+                    seat,
+                    match device {
+                        InputDeviceKind::KeyboardMouse => Device::Keyboard,
+                        InputDeviceKind::Gamepad(id) => Device::Gamepad(id),
+                    },
+                )
+            });
             self.pointer_motion.retain(|&(window, seat, pointer), _| {
                 !loss.affects_device(window, seat, Device::Pointer(pointer))
             });

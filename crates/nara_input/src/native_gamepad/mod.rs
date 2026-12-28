@@ -20,11 +20,7 @@ use crate::{
     GamepadInputKind, GamepadLayout, INPUT_PLUGIN_ID, InputEdge, InputEdgeKind, InputSeatId,
     InputSet, InputWindowId, plugin::needs_input_projection,
 };
-#[cfg(not(target_arch = "wasm32"))]
-use {
-    crate::{actions::resolve_actions, plugin::clear_frame},
-    nara_app::FrameCleanup,
-};
+use {crate::plugin::clear_frame, nara_app::FrameCleanup};
 
 #[cfg(target_os = "macos")]
 mod apple;
@@ -33,7 +29,6 @@ mod controls;
 mod devices;
 #[cfg(any(windows, target_os = "linux"))]
 mod gilrs;
-#[cfg(not(target_arch = "wasm32"))]
 mod rumble;
 #[cfg(all(test, not(target_arch = "wasm32")))]
 mod tests;
@@ -114,7 +109,7 @@ impl GamepadPlugin {
     /// for final shutdown. Enable force feedback to request rumble on capable devices.
     /// Gilrs rounds pulses to its 50 ms tick with a minimum of two ticks.
     /// On macOS, compatible GameController devices use CoreHaptics when opted in.
-    /// On the web, this selects the same input provider as the default and rumble is unavailable.
+    /// On the web, this selects the same input provider as the default and feature-detects dual rumble.
     #[must_use]
     pub const fn process_owned(force_feedback: bool) -> Self {
         #[cfg(target_arch = "wasm32")]
@@ -180,22 +175,33 @@ impl GamepadPlugin {
         .add_systems(
             CoreStage::First,
             poll_native
-                .before(InputSet::ProjectInput)
+                .in_set(InputSet::ProjectInput)
+                .after(crate::haptics::begin)
+                .before(crate::physical::project_input)
                 .run_if(needs_input_projection),
         )?
         .add_systems(
             FrameIntent,
             poll_native
                 .in_set(FrameIntentSet::Prepare)
-                .before(InputSet::ProjectInput)
+                .in_set(InputSet::ProjectInput)
+                .after(crate::haptics::begin)
+                .before(crate::physical::project_input)
                 .run_if(needs_input_projection),
         )?;
         #[cfg(not(target_arch = "wasm32"))]
-        if self.force_feedback() {
+        let enable = self.force_feedback();
+        #[cfg(target_arch = "wasm32")]
+        let enable = true;
+        if enable {
             app.add_systems(
                 FrameCleanup,
-                rumble::apply_native_rumble
-                    .after(resolve_actions)
+                (
+                    rumble::apply_native_rumble
+                        .after(crate::haptics::fence_tick)
+                        .before(crate::haptics::finish),
+                    rumble::dispatch.after(crate::haptics::finish),
+                )
                     .before(clear_frame),
             )?;
         }
@@ -357,13 +363,18 @@ fn update_route(
     output: &mut Messages<InputEdge>,
     device: &mut GamepadDevice,
     backend: &mut Backend,
+    mixer: &mut crate::HapticsMixer,
 ) {
     if device.route == device.emitted_route {
         return;
     }
     if let Some(route) = device.emitted_route {
-        #[cfg(not(target_arch = "wasm32"))]
-        backend.stop_rumble(device);
+        mixer.disconnect(device.id(), device.id());
+        if !mixer.suppressed() {
+            backend.stop_rumble(device);
+        }
+        #[cfg(target_arch = "wasm32")]
+        backend.retire(device);
         send(output, route, device.id(), GamepadInputKind::Disconnected);
     }
     if let Some(route) = device.route {
@@ -382,6 +393,7 @@ fn poll_native(
     native: NonSendMut<NativeGamepads>,
     mut devices: ResMut<GamepadDevices>,
     mut output: ResMut<Messages<InputEdge>>,
+    mut mixer: ResMut<crate::HapticsMixer>,
 ) -> Result<(), BevyError> {
     let Native {
         backend,
@@ -399,7 +411,7 @@ fn poll_native(
     #[cfg(target_arch = "wasm32")]
     backend.begin_poll();
     for device in &mut devices.devices {
-        update_route(&mut output, device, backend);
+        update_route(&mut output, device, backend, &mut mixer);
     }
     for _ in 0..config.max_events_per_frame {
         #[cfg(target_arch = "wasm32")]
@@ -414,7 +426,12 @@ fn poll_native(
         match event {
             Some(BackendEvent::Connected(info)) => {
                 if let Some(index) = connect(&mut devices, config, next_id, info).map_err(fault)? {
-                    update_route(&mut output, &mut devices.devices[index], backend);
+                    update_route(
+                        &mut output,
+                        &mut devices.devices[index],
+                        backend,
+                        &mut mixer,
+                    );
                 }
             }
             Some(BackendEvent::Disconnected(id)) => {
@@ -424,8 +441,12 @@ fn poll_native(
                     .position(|device| device.native == id)
                 {
                     let device = devices.devices.remove(index);
-                    #[cfg(not(target_arch = "wasm32"))]
-                    backend.stop_rumble(&device);
+                    mixer.disconnect(device.id(), device.id());
+                    if !mixer.suppressed() {
+                        backend.stop_rumble(&device);
+                    }
+                    #[cfg(target_arch = "wasm32")]
+                    backend.retire(&device);
                     if let Some(route) = device.emitted_route {
                         send(
                             &mut output,
@@ -445,7 +466,12 @@ fn poll_native(
                             && let Some(index) =
                                 connect(&mut devices, config, next_id, info).map_err(fault)?
                         {
-                            update_route(&mut output, &mut devices.devices[index], backend);
+                            update_route(
+                                &mut output,
+                                &mut devices.devices[index],
+                                backend,
+                                &mut mixer,
+                            );
                         }
                     }
                 }
@@ -464,6 +490,22 @@ fn poll_native(
     }
     #[cfg(not(target_arch = "wasm32"))]
     backend.finish_poll();
+    for device in &devices.devices {
+        let id = device.id();
+        if let Some(route) = device.emitted_route {
+            #[cfg(target_arch = "wasm32")]
+            let capability = backend.capability(device);
+            #[cfg(not(target_arch = "wasm32"))]
+            let capability = if device.supports_rumble() {
+                crate::HapticCapability::Available
+            } else {
+                crate::HapticCapability::Unsupported
+            };
+            mixer.route_device(id, id, route.seat, capability);
+        } else {
+            mixer.disconnect(id, id);
+        }
+    }
     Ok(())
 }
 
@@ -473,13 +515,15 @@ impl RuntimeCloseParticipant for NativeGamepads {
         context: &mut RuntimeCloseContext<'_>,
     ) -> Result<RuntimeCloseProgress, RuntimeCloseParticipantError> {
         let mut native = self.0.borrow_mut();
+        if let Ok(Some(mut mixer)) = context.get_resource_mut::<crate::HapticsMixer>() {
+            mixer.retire_devices();
+        }
         if let Ok(Some(mut devices)) = context.get_resource_mut::<GamepadDevices>()
             && Arc::ptr_eq(&devices.owner, &native.owner)
         {
             devices.devices.clear();
             devices.state = InventoryState::Closed;
         }
-        #[cfg(not(target_arch = "wasm32"))]
         if let Some(backend) = &mut native.backend {
             backend.begin_stop_output();
         }

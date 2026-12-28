@@ -44,6 +44,15 @@ pub(crate) struct WorldUiRoutes {
 }
 
 impl WorldUiRoutes {
+    #[cfg(test)]
+    pub(crate) fn navigation_for_test(
+        &mut self,
+    ) -> &mut BTreeMap<(WindowId, InputSeatId), NavigationRoute> {
+        &mut self.navigation
+    }
+    pub(crate) fn reset_navigation(&mut self, window: WindowId, seat: InputSeatId) {
+        self.navigation.remove(&(window, seat));
+    }
     pub(crate) fn window_focused(&self, window: WindowId, native_focused: bool) -> bool {
         self.window_focus
             .get(&window)
@@ -64,10 +73,16 @@ impl WorldUiRoutes {
 
 #[derive(SystemParam)]
 pub(super) struct RoutingSettings<'w> {
+    metrics: Option<Res<'w, nara_window::WindowViewportRegistry>>,
+    causal: Option<ResMut<'w, nara_input::InputCausalState>>,
+    controls: ResMut<'w, nara_input::VirtualControls>,
     seats: ActiveUiSeats<'w>,
     state: ResMut<'w, UiPointerState>,
     time: Res<'w, RealTime>,
     repeat: Res<'w, UiNavigationRepeatSettings>,
+    maps: Res<'w, nara_input::ActionMaps>,
+    menus: Option<Res<'w, crate::navigation::MenuScopes>>,
+    capture: Res<'w, nara_input::InputCapture>,
 }
 
 #[derive(SystemParam)]
@@ -183,6 +198,7 @@ pub(super) fn route_world_ui(
         ime_windows,
         window_focus,
     } = &mut *routes;
+    let controls = &mut settings.controls;
     let seats = &settings.seats;
     let single = if seats.multiple.seats.is_none() {
         seats.single.0
@@ -195,9 +211,10 @@ pub(super) fn route_world_ui(
         navigation.clear();
         blur_presented(&mut surfaces, &mut output, None);
     }
-    for route in navigation.values_mut() {
-        route.begin_batch();
-    }
+    navigation.retain(|&(_, seat), route| {
+        route.begin_batch(settings.maps.evaluator().revision(seat));
+        !settings.capture.is_active(seat)
+    });
     stale.retain(|window, stamp| projection.pointer.presentation_stamp(*window) == Some(*stamp));
     active.retain(|&(window, _, pointer), route| {
         let valid = !seat_changed
@@ -244,10 +261,29 @@ pub(super) fn route_world_ui(
     }
     window_focus.retain(|id, _| seen_windows.contains(id));
     for index in 0..input.edges().len() {
-        let screen_continues = if index >= projection.screen.deferred_from {
+        use nara_input::{TouchKey, TouchOwner, UiRouteToken};
+        let edge = &input.edges()[index];
+        let touch = TouchKey::from_edge(edge);
+        let owner = touch.and_then(|key| controls.owner(key));
+        let mut target = if let Some(TouchOwner::ScreenUi(token)) = owner {
+            Some(token)
+        } else {
+            None
+        };
+        let offer_screen = touch.is_none()
+            || target.is_some()
+            || (owner.is_none()
+                && matches!(
+                    edge.kind,
+                    InputEdgeKind::Touch {
+                        phase: TouchPhase::Started,
+                        ..
+                    }
+                ));
+        let screen_continues = if offer_screen && index >= projection.screen.deferred_from {
             projection
                 .screen
-                .route_edge(&mut surfaces, &mut input, &mut output, index)
+                .route_edge(&mut surfaces, &mut input, &mut output, index, &mut target)
         } else {
             projection
                 .screen
@@ -255,8 +291,11 @@ pub(super) fn route_world_ui(
                 .binary_search(&index)
                 .is_ok()
         };
+        if !controls.after_screen(&mut input, index, &settings.maps, target) {
+            continue;
+        }
         if screen_continues {
-            input.consume(index);
+            input.consume_by(index, nara_input::InputConsumptionOwner::Ui);
         }
         let edge = &input.edges()[index];
         let window = WindowId::new(edge.window.get());
@@ -284,6 +323,20 @@ pub(super) fn route_world_ui(
                     .or_insert((focused, native));
             } else if let Some(stamp) = projection.pointer.presentation_stamp(window) {
                 stale.insert(window, stamp);
+            }
+            if !matches!(event, InputWindowEvent::Focused(true)) {
+                for surface in surfaces.values_mut().filter(|s| {
+                    s.routes_world_window(window) || s.presented.is_some_and(|p| p.window == window)
+                }) {
+                    let presentation = &mut surface.document.inner.observation.presentation;
+                    presentation.geometry_valid = false;
+                    if let InputWindowEvent::ViewportMetricsChanged {
+                        geometry_revision, ..
+                    } = event
+                    {
+                        presentation.geometry_revision = geometry_revision;
+                    }
+                }
             }
             let lost = matches!(
                 event,
@@ -323,6 +376,7 @@ pub(super) fn route_world_ui(
         }
         let seat = edge.seat;
         if !seats.contains(seat) {
+            controls.after_world(&mut input, index, None);
             continue;
         }
         let focused = window_focus
@@ -344,26 +398,70 @@ pub(super) fn route_world_ui(
                 let route = navigation
                     .entry((window, seat))
                     .or_insert_with(|| NavigationRoute::new(window, seat));
+                route.sync_revision(settings.maps.evaluator().revision(seat));
                 let keyboard =
                     KeyboardBatch::new(window, seat, world_stamp, seats, &projection.screen.order);
                 let gamepad = matches!(edge.kind, InputEdgeKind::Gamepad { .. });
                 keyboard.find_targets(&surfaces, gamepad, keyboard_targets);
+                if matches!(
+                    edge.kind,
+                    InputEdgeKind::Ime(_) | InputEdgeKind::Text(_) | InputEdgeKind::Key { .. }
+                ) && !gamepad
+                    && !keyboard_targets
+                        .iter()
+                        .any(|id| surfaces.get(id).is_some_and(Surface::has_interactive_modal))
+                    && let Some((_, _, _, client)) = windows.iter().find(|(w, ..)| w.id == window)
+                    && let Some((&id, _)) = surfaces.iter().find(|(id, s)| {
+                        seats.pointer_seat(**id) == Some(seat)
+                            && s.owns_world_ime(window, *client)
+                            && world_stamp.is_none_or(|stamp| {
+                                s.world_focus_presentation(window, stamp).is_none()
+                            })
+                    })
+                {
+                    keyboard_targets.clear();
+                    keyboard_targets.push(id);
+                }
+                if let Some(target) = settings.menus.as_ref().and_then(|m| m.target(window, seat)) {
+                    keyboard_targets.retain(|id| *id == target);
+                }
+                let editing = !gamepad
+                    && matches!(edge.kind, InputEdgeKind::Key { .. })
+                    && keyboard_targets.iter().any(|id| {
+                        surfaces
+                            .get_mut(id)
+                            .is_some_and(|s| s.document.ime_query().is_some())
+                    });
+                let mut world_owner = false;
                 if route.route_edge(
                     edge,
                     claimed,
+                    input.navigation_sample(index),
+                    editing,
                     settings.time.elapsed,
                     *settings.repeat,
                     |event, gamepad| {
-                        keyboard.dispatch(
+                        let result = keyboard.dispatch(
                             &mut surfaces,
                             &mut output,
                             keyboard_targets,
                             event,
                             gamepad,
-                        )
+                        );
+                        world_owner = result
+                            .1
+                            .is_some_and(|id| !projection.screen.order.contains(&id));
+                        result
                     },
                 ) {
-                    input.consume(index);
+                    input.consume_by(
+                        index,
+                        if world_owner {
+                            nara_input::InputConsumptionOwner::WorldUi
+                        } else {
+                            nara_input::InputConsumptionOwner::Ui
+                        },
+                    );
                 }
             }
             continue;
@@ -377,9 +475,26 @@ pub(super) fn route_world_ui(
         let key = (window, seat, pointer);
         let old = active.remove(&key);
         let available = focused && world_stamp.is_some() && !matches!(intent, Intent::Cancel);
-        let captured = old.filter(|route| route.captured);
+        let captured = old.filter(|route| {
+            route.captured
+                || matches!(owner,Some(TouchOwner::WorldUi(token)) if token.0==route.ui.raw())
+        });
         let continues = captured.is_some() && screen_continues;
-        let position = position.filter(|_| available && (!claimed || continues));
+        // UI layout already applies safe-area padding. Only clip fresh world hits to
+        // the host's usable region, in unmodified window logical coordinates.
+        let position = position.filter(|p| {
+            available
+                && (!claimed || continues)
+                && (captured.is_some()
+                    || settings
+                        .metrics
+                        .as_ref()
+                        .and_then(|m| m.get(window))
+                        .is_none_or(|m| {
+                            m.usable_region(Default::default())
+                                .contains([p.x as f64, p.y as f64])
+                        }))
+        });
         let query = position
             .and_then(|position| match &projection.queries {
                 Some(queries) => queries
@@ -401,7 +516,10 @@ pub(super) fn route_world_ui(
             output: &mut output,
             pointer,
             intent: &intent,
-            accepts: &|ui| seats.pointer_seat(ui) == Some(seat),
+            accepts: &|ui| {
+                seats.pointer_seat(ui) == Some(seat)
+                    && !matches!(owner,Some(TouchOwner::WorldUi(token)) if token.0!=ui.raw())
+            },
         };
         let (next, consumed) = if !available {
             if let Some(route) = old {
@@ -450,8 +568,15 @@ pub(super) fn route_world_ui(
         if let Some(next) = next {
             active.insert(key, next);
         }
+        if touch.is_some() {
+            controls.after_world(
+                &mut input,
+                index,
+                next.filter(|_| consumed).map(|r| UiRouteToken(r.ui.raw())),
+            );
+        }
         if consumed {
-            input.consume(index);
+            input.consume_by(index, nara_input::InputConsumptionOwner::WorldUi);
         }
         if pointer == Pointer::Mouse && (old.is_some() || next.is_some()) {
             dirty_cursors.insert(window);
@@ -484,6 +609,11 @@ pub(super) fn route_world_ui(
                 let slot = usize::from(is_gamepad);
                 let target = *target_for_polarity[slot].get_or_insert_with(|| {
                     keyboard.find_targets(&surfaces, is_gamepad, keyboard_targets);
+                    if let Some(target) =
+                        settings.menus.as_ref().and_then(|m| m.target(window, seat))
+                    {
+                        keyboard_targets.retain(|id| *id == target);
+                    }
                     keyboard_targets.first().copied()
                 });
                 if target != Some(owner) {
@@ -590,6 +720,15 @@ pub(super) fn route_world_ui(
                 record_keyboard_state(&mut state, window_id, id, surface, seats);
             }
         }
+        if focused
+            && let Some((&id, surface)) = surfaces.iter().find(|(_, s)| {
+                s.owns_world_ime(window_id, *client)
+                    && world_stamp
+                        .is_none_or(|stamp| s.world_focus_presentation(window_id, stamp).is_none())
+            })
+        {
+            record_keyboard_state(&mut state, window_id, id, surface, seats);
+        }
         if cursor_invalidated || has_screen_route || world_mouse.is_some() {
             let cursor = world_mouse
                 .filter(|(captured, _)| *captured)
@@ -604,10 +743,20 @@ pub(super) fn route_world_ui(
                 window_id,
                 world_stamp,
                 window.resolution.scale_factor as f32,
+                *client,
             )
         } else {
             None
         };
+        if !focused {
+            for surface in surfaces
+                .values_mut()
+                .filter(|s| s.ime_client.is_some_and(|(_, _, id)| id == *client))
+            {
+                surface.ime_client = None;
+                surface.document.inner.observation.ime = Default::default();
+            }
+        }
         if let Some((intent, owner)) = next_ime {
             ime_windows.insert(window_id);
             ime.set_if_neq(intent);
@@ -616,6 +765,13 @@ pub(super) fn route_world_ui(
             ime.set_if_neq(WindowImeState::default());
             client.set_if_neq(WindowImeClient::default());
         }
+    }
+    if let Some(causal) = settings.causal.as_mut() {
+        causal.update_pointer_capture(|w, s| {
+            state
+                .for_seat(WindowId::new(w.get()), s)
+                .is_capturing_pointer()
+        });
     }
     settings.state.set_if_neq(state);
     dirty_cursors.clear();

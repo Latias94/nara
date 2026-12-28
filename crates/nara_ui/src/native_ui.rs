@@ -49,6 +49,11 @@ pub struct UiInputSeats {
 }
 
 impl UiInputSeats {
+    pub(crate) fn contains(&self, seat: InputSeatId, single: InputSeatId) -> bool {
+        self.seats
+            .as_ref()
+            .map_or(seat == single, |s| s.contains_key(&seat))
+    }
     pub fn new(seats: impl IntoIterator<Item = InputSeatId>) -> Self {
         Self {
             seats: Some(seats.into_iter().map(|seat| (seat, None)).collect()),
@@ -226,6 +231,7 @@ impl ScreenRoutes {
         input: &mut InputFrame,
         output: &mut Output<'_>,
         index: usize,
+        touch_target: &mut Option<nara_input::UiRouteToken>,
     ) -> bool {
         let mut claimed = input.is_consumed(index);
         let edge = &input.edges()[index];
@@ -247,6 +253,9 @@ impl ScreenRoutes {
             let Some(surface) = surfaces.get_mut(&id) else {
                 continue;
             };
+            if touch_target.is_some_and(|t| t.0 != id.raw()) {
+                continue;
+            }
             let edge = &input.edges()[index];
             let incidental =
                 continuation.filter(|(pointer, _)| !surface.document.captures_pointer(*pointer));
@@ -259,7 +268,7 @@ impl ScreenRoutes {
                 _ => None,
             };
             let binding_generation = surface.binding_generation;
-            if surface
+            let accepted = surface
                 .routing
                 .route_edge(edge, claimed, capture, |event, gamepad| {
                     let response = output.dispatch(
@@ -273,9 +282,25 @@ impl ScreenRoutes {
                         response,
                         surface.document.tree().cursor_icon(PointerId::Mouse),
                     )
-                })
-                && !claimed
+                });
+            let captured = if let InputEdgeKind::Touch {
+                id,
+                phase: TouchPhase::Started,
+                ..
+            } = edge.kind
             {
+                let captured = surface.document.captures_pointer(PointerId::Touch(id));
+                if !accepted && !captured {
+                    surface.routing.forget_touch(id);
+                }
+                captured
+            } else {
+                false
+            };
+            if (accepted || captured) && !claimed {
+                if matches!(edge.kind, InputEdgeKind::Touch { .. }) {
+                    *touch_target = Some(nara_input::UiRouteToken(id.raw()));
+                }
                 claimed = true;
                 if primary_press(&edge.kind) {
                     pressed = Some((id, edge.window, edge.seat));
@@ -289,7 +314,7 @@ impl ScreenRoutes {
                         continue;
                     }
                 }
-                input.consume(index);
+                input.consume_by(index, nara_input::InputConsumptionOwner::Ui);
             }
         }
         if let Some((owner, window, seat)) = pressed {
@@ -391,7 +416,7 @@ pub(crate) struct Output<'w> {
     actions: MessageWriter<'w, UiActionEvent>,
     commit_origins: Option<ResMut<'w, crate::binding::CommitOrigins>>,
     cues: MessageWriter<'w, UiCueEvent>,
-    rumble: MessageWriter<'w, GamepadRumble>,
+    rumble: ResMut<'w, nara_input::HapticsMixer>,
     #[cfg(feature = "audio")]
     sounds: Res<'w, UiSounds>,
     #[cfg(feature = "audio")]
@@ -443,9 +468,22 @@ impl Output<'_> {
             #[cfg(not(feature = "audio"))]
             let audio_started = false;
             if cue.source_kind == ChangeSource::Gamepad
-                && let Some(command) = gamepad.and_then(|gamepad| haptic_pulse(gamepad, cue.haptic))
+                && let Some(GamepadRumble::Pulse {
+                    gamepad: Some(id),
+                    strong,
+                    weak,
+                    duration,
+                }) = gamepad.and_then(|gamepad| haptic_pulse(gamepad, cue.haptic))
             {
-                self.rumble.write(command);
+                self.rumble
+                    .submit(nara_input::HapticCommand::Play(nara_input::HapticRequest {
+                        target: nara_input::HapticTarget::Device(id),
+                        source: nara_input::HapticSourceId(1),
+                        priority: 20,
+                        strong,
+                        weak,
+                        duration,
+                    }));
             }
             self.cues.write(UiCueEvent {
                 ui: id,
@@ -544,13 +582,18 @@ fn route_ui(
     routes
         .order
         .sort_unstable_by_key(|id| std::cmp::Reverse(surfaces[id].overlay_order()));
+    // A contact may change the owner of later edges. Resume at the first touch,
+    // retaining the original order relative to navigation and world presses.
+    input.defer_touch_routing();
     routes.deferred_from = input.edges().len();
     for index in 0..input.edges().len() {
-        if navigation_edge(&input.edges()[index].kind) {
+        if navigation_edge(&input.edges()[index].kind)
+            || matches!(input.edges()[index].kind, InputEdgeKind::Touch { .. })
+        {
             routes.deferred_from = index;
             break;
         }
-        if routes.route_edge(&mut surfaces, &mut input, &mut output, index) {
+        if routes.route_edge(&mut surfaces, &mut input, &mut output, index, &mut None) {
             routes.continuations.push(index);
         }
         if routes.has_world

@@ -360,59 +360,79 @@ fn wheel_y(y: f32) -> InputEdgeKind {
 
 #[test]
 fn pending_wheel_keeps_its_binding_and_precedes_a_later_digital_edge() {
-    let mut app = fixture();
-    app.world_mut()
-        .unwrap()
-        .resource_mut::<FixedInputReplay>()
-        .start_recording(observe);
-    send(&mut app, [wheel_y(0.75)]);
-    app.update_with_delta(STEP / 2).unwrap();
-    let mut maps = app.world_mut().unwrap().resource_mut::<ActionMaps>();
-    let map = maps.get_mut(InputSeatId::PRIMARY).unwrap();
-    let (slot, binding) = map
-        .bindings()
-        .iter()
-        .enumerate()
-        .find(|(_, binding)| binding.action.as_str() == "wheel")
-        .unwrap();
-    let binding = binding.clone();
-    map.rebind(
-        slot,
-        &binding,
-        InputBinding::MouseWheelAxis(MouseAxis::X),
-        RebindPolicy::Replace,
-    )
-    .unwrap();
-    send(
-        &mut app,
-        [
-            wheel_y(1.0),
-            key(KeyCode::Space, ButtonTransitionPhase::Pressed),
-        ],
-    );
-    app.update_with_delta(STEP - STEP / 2).unwrap();
-    let tick = &app.world().resource::<Seen>().0[0];
-    assert_eq!(tick.wheel, 0.75);
-    let live = tick.edges.clone();
-    let log = app
-        .world_mut()
-        .unwrap()
-        .resource_mut::<FixedInputReplay>()
-        .finish_recording()
-        .unwrap();
-    let mut recorded = ActionState::default();
-    log.ticks()[0].load_input(&mut recorded);
-    for edges in [live.as_slice(), recorded.edges()] {
-        assert!(
-            edges
+    for rebind in [false, true] {
+        let mut app = fixture();
+        app.world_mut()
+            .unwrap()
+            .resource_mut::<FixedInputReplay>()
+            .start_recording(observe);
+        send(&mut app, [wheel_y(0.75)]);
+        app.update_with_delta(STEP / 2).unwrap();
+        if rebind {
+            let mut maps = app.world_mut().unwrap().resource_mut::<ActionMaps>();
+            let map = maps.get_mut(InputSeatId::PRIMARY).unwrap();
+            let (slot, binding) = map
+                .bindings()
                 .iter()
-                .map(|edge| edge.action.as_str())
-                .eq(["wheel", "tap"])
+                .enumerate()
+                .find(|(_, binding)| binding.action.as_str() == "wheel")
+                .unwrap();
+            let binding = binding.clone();
+            map.rebind(
+                slot,
+                &binding,
+                InputBinding::MouseWheelAxis(MouseAxis::X),
+                RebindPolicy::Replace,
+            )
+            .unwrap();
+            send(
+                &mut app,
+                [
+                    wheel_y(1.0),
+                    InputEdgeKind::Wheel {
+                        pointer: POINTER,
+                        delta: Vec2::new(0.25, 0.),
+                        unit: MouseWheelUnit::Lines,
+                        phase: TouchPhase::Moved,
+                        position: None,
+                    },
+                ],
+            );
+        }
+        send(
+            &mut app,
+            [key(KeyCode::Space, ButtonTransitionPhase::Pressed)],
         );
-        assert_eq!(
-            edges[0].binding,
-            Some(InputBinding::MouseWheelAxis(MouseAxis::Y))
-        );
+        app.update_with_delta(STEP - STEP / 2).unwrap();
+        let tick = &app.world().resource::<Seen>().0[0];
+        assert_eq!(tick.wheel, if rebind { 0.25 } else { 0.75 });
+        let tick_value = tick.wheel;
+        let live = tick.edges.clone();
+        let log = app
+            .world_mut()
+            .unwrap()
+            .resource_mut::<FixedInputReplay>()
+            .finish_recording()
+            .unwrap();
+        let mut recorded = ActionState::default();
+        log.ticks()[0].load_input(&mut recorded);
+        for edges in [live.as_slice(), recorded.edges()] {
+            assert!(
+                edges
+                    .iter()
+                    .map(|edge| edge.action.as_str())
+                    .eq(["wheel", "tap"])
+            );
+            assert_eq!(edges[0].value.as_axis().unwrap().get(), tick_value);
+            assert_eq!(
+                edges[0].binding,
+                Some(InputBinding::MouseWheelAxis(if rebind {
+                    MouseAxis::X
+                } else {
+                    MouseAxis::Y
+                }))
+            );
+        }
     }
 }
 

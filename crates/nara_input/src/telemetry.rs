@@ -182,11 +182,19 @@ impl InputCausalSnapshot {
 /// Event IDs are monotonic producer IDs, independent of frame-local edge indices.
 #[derive(Resource, Default)]
 pub struct InputCausalState {
-    snapshot: InputCausalSnapshot,
-    decisions: VecDeque<InputWhyDecision>,
+    pub(crate) snapshot: InputCausalSnapshot,
+    pub(crate) decisions: VecDeque<InputWhyDecision>,
 }
 
 impl InputCausalState {
+    /// Publish capture for the endpoint of the most recent input decision.
+    pub fn update_pointer_capture(
+        &mut self,
+        captured: impl FnOnce(InputWindowId, InputSeatId) -> bool,
+    ) {
+        self.snapshot.capture.pointer = captured(self.snapshot.window, self.snapshot.seat);
+    }
+
     pub fn snapshot(&self) -> InputCausalSnapshot {
         self.snapshot.clone()
     }

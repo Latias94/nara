@@ -718,6 +718,34 @@ pub(crate) fn window_ime(
     window: WindowId,
     stamp: Option<RenderPresentationStamp>,
     scale: f32,
+    current: WindowImeClient,
+) -> Option<(WindowImeState, WindowImeClient)> {
+    let next = resolve_window_ime(surfaces, window, stamp, scale, current);
+    for surface in surfaces.values_mut() {
+        if let Some((_, _, client)) = surface.ime_client {
+            if let Some((state, owner)) = next
+                && owner == client
+            {
+                surface.document.inner.observation.ime = crate::UiImeSnapshot {
+                    enabled: state.enabled,
+                    candidate_valid: state.candidate_rect.is_some(),
+                    client_current: true,
+                    composing: false,
+                };
+            } else if client == current {
+                surface.document.inner.observation.ime = Default::default();
+                surface.ime_client = None;
+            }
+        }
+    }
+    next
+}
+fn resolve_window_ime(
+    surfaces: &mut BTreeMap<UiId, Surface>,
+    window: WindowId,
+    stamp: Option<RenderPresentationStamp>,
+    scale: f32,
+    current: WindowImeClient,
 ) -> Option<(WindowImeState, WindowImeClient)> {
     let screen_modal = surfaces
         .iter()
@@ -738,6 +766,22 @@ pub(crate) fn window_ime(
             .is_some_and(|surface| surface.document.tree().focused().is_some())
             .then_some(modal_id)?
     } else {
+        // Between resize and the next confirmed world frame, retain only the exact
+        // editor that already owns this window. Never select a different stale panel.
+        if let Some(id) = surfaces.iter().find_map(|(&id, s)| {
+            (s.owns_world_ime(window, current)
+                && stamp.is_none_or(|stamp| s.world_focus_presentation(window, stamp).is_none()))
+            .then_some(id)
+        }) {
+            let surface = surfaces.get(&id)?;
+            return Some((
+                WindowImeState {
+                    enabled: true,
+                    candidate_rect: None,
+                },
+                surface.ime_client?.2,
+            ));
+        }
         let world = surfaces.iter().rev().find_map(|(&id, surface)| {
             (surface.document.tree().focused().is_some()
                 && stamp
@@ -763,6 +807,21 @@ pub(crate) fn window_ime(
     ime_state(surfaces.get_mut(&id)?, window, stamp, scale)
 }
 
+impl Surface {
+    pub(crate) fn owns_world_ime(&self, window: WindowId, current: WindowImeClient) -> bool {
+        self.world.visible
+            && self.world.interactive
+            && matches!(self.mode, UiSurfaceMode::WorldSpace3d { .. })
+            && self.world_focus.is_some_and(|(w, _)| w == window)
+            && self.ime_client.is_some_and(|(occupant, node, client)| {
+                let tree = self.document.tree();
+                client == current
+                    && occupant.is_live_in(tree)
+                    && tree.ime_target_for_seat(self.document.root(), fret_core::SeatId::PRIMARY)
+                        == Some(node)
+            })
+    }
+}
 fn ime_state(
     surface: &mut Surface,
     window: WindowId,
@@ -770,7 +829,7 @@ fn ime_state(
     scale: f32,
 ) -> Option<(WindowImeState, WindowImeClient)> {
     let query = surface.document.ime_query()?;
-    let tree = surface.document.tree().id();
+    let tree = surface.document.tree().occupant_id(query.node)?;
     if !surface
         .ime_client
         .is_some_and(|(previous_tree, node, _)| previous_tree == tree && node == query.node)
@@ -779,8 +838,9 @@ fn ime_state(
     }
     let area = query.cursor_area;
     let candidate_rect = if matches!(surface.mode, UiSurfaceMode::WorldSpace3d { .. }) {
-        let presented = surface.world_focus_presentation(window, stamp?)?;
-        project_ime_rect(&presented.view, presented.mode, area, scale)
+        stamp
+            .and_then(|stamp| surface.world_focus_presentation(window, stamp))
+            .and_then(|presented| project_ime_rect(&presented.view, presented.mode, area, scale))
     } else {
         [area.x, area.y, area.width, area.height]
             .into_iter()

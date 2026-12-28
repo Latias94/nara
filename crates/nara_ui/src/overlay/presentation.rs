@@ -23,6 +23,12 @@ impl FretOverlay {
                     .presented
                     .is_some_and(|previous| previous.window == window)
                 {
+                    surface
+                        .document
+                        .inner
+                        .observation
+                        .presentation
+                        .geometry_valid = false;
                     surface.presented = None;
                 }
                 if !world_overlay && surface.screen_owner == Some(window) {
@@ -63,6 +69,16 @@ impl FretOverlay {
                     });
                 }
                 if let Some(window) = window {
+                    surface.document.inner.observation.presentation =
+                        crate::UiPresentationSnapshot {
+                            geometry_valid: true,
+                            layout_revision: surface.document.layout_revision(),
+                            frame_index: stamp.frame_index,
+                            presentation_sequence: stamp
+                                .submission_id
+                                .map_or(stamp.frame_index, |id| id.get()),
+                            ..Default::default()
+                        };
                     surface.presented = Some(UiPresentation {
                         window,
                         frame_index: stamp.frame_index,
@@ -153,11 +169,44 @@ impl RenderPresentationHook for FretOverlay {
                 });
             PresentedDepthPanels::publish(world, window.id, stamp, views);
         }
+        let lifecycle = world.get_resource::<nara_window::LifecycleStateMachine>();
+        let metrics = world
+            .get_resource::<nara_window::WindowViewportRegistry>()
+            .and_then(|r| r.get(window.id));
+        for surface in surfaces.values_mut().filter(|s| {
+            s.presented
+                .is_some_and(|p| p.window == window.id && p.frame_index == stamp.frame_index)
+        }) {
+            let p = &mut surface.document.inner.observation.presentation;
+            if let Some(lifecycle) = lifecycle {
+                let g = lifecycle.snapshot(Some(window.id));
+                p.surface_generation = g.surface_generation;
+                p.gpu_epoch = g.gpu_epoch.map(|v| v.get());
+                p.geometry_revision = g.geometry_revision.unwrap_or_default();
+                if let Some(last) = lifecycle
+                    .window(window.id)
+                    .and_then(|w| w.last_presented)
+                    .filter(|last| last.frame_index == stamp.frame_index)
+                {
+                    p.presentation_sequence = last.presentation_sequence;
+                }
+            }
+            if let Some(metrics) = metrics {
+                p.geometry_revision = metrics.geometry_revision;
+            }
+        }
+        let current = world
+            .query::<(&Window, &WindowImeClient)>()
+            .iter(world)
+            .find(|(w, _)| w.id == window.id)
+            .map(|(_, c)| *c)
+            .unwrap_or_default();
         let ime = window_ime(
             &mut surfaces,
             window.id,
             Some(stamp),
             window.resolution.scale_factor as f32,
+            current,
         );
         set_ime(world, window.id, ime.unwrap_or_default());
         // The screen hook runs first. The world hook settles the cursor once its views are published.
@@ -244,11 +293,32 @@ impl RenderPresentationHook for FretOverlay {
             .values_mut()
             .filter(|surface| self.kind.owns(surface.mode))
         {
-            surface.retire_world_window(window);
+            let editor = surface
+                .ime_client
+                .map(|(_, _, client)| client)
+                .filter(|&c| surface.owns_world_ime(window, c));
+            if let Some(client) = editor
+                && let Some((_, mut ime, _)) = world
+                    .query::<(&Window, &mut WindowImeState, &WindowImeClient)>()
+                    .iter_mut(world)
+                    .find(|(w, ime, c)| w.id == window && ime.enabled && **c == client && w.focused)
+            {
+                surface.clear_world_target_views(target);
+                ime.candidate_rect = None;
+                surface.document.inner.observation.ime.candidate_valid = false;
+            } else {
+                surface.retire_world_window(window);
+            }
             if surface
                 .presented
                 .is_some_and(|previous| previous.window == window)
             {
+                surface
+                    .document
+                    .inner
+                    .observation
+                    .presentation
+                    .geometry_valid = false;
                 surface.presented = None;
             }
         }
@@ -277,6 +347,11 @@ impl RenderPresentationHook for FretOverlay {
             hud.clear_presentations();
         }
         for window in std::mem::take(&mut self.windows) {
+            if matches!(self.kind, OverlayKind::World) {
+                for surface in self.surfaces.borrow_mut().values_mut() {
+                    surface.retire_world_window(window);
+                }
+            }
             self.on_surface_invalidated(world, window);
             if matches!(self.kind, OverlayKind::Screen) {
                 for surface in self.surfaces.borrow_mut().values_mut() {
