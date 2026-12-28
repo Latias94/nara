@@ -257,7 +257,18 @@ impl DevSession {
     }
 
     pub fn resume(&mut self) -> Result<(), DevSessionError> {
-        self.mutate(DevControlCommand::Resume, DevControlEvent::Running)
+        self.resume_effectively_paused().map(drop)
+    }
+
+    /// Clears explicit pause and returns whether a policy still suspends simulation.
+    pub fn resume_effectively_paused(&mut self) -> Result<bool, DevSessionError> {
+        self.reconcile_lease(CONTROL_TIMEOUT)?;
+        let lease = self.lease_id.ok_or(DevSessionError::LeaseRequired)?;
+        match self.request(DevControlCommand::Resume, Some(lease), CONTROL_TIMEOUT)? {
+            DevControlEvent::Running => Ok(false),
+            DevControlEvent::ResumedPolicyPaused => Ok(true),
+            other => Err(unexpected(other)),
+        }
     }
 
     pub fn step_fixed(&mut self, ticks: u32) -> Result<(), DevSessionError> {

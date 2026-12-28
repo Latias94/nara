@@ -94,6 +94,8 @@ struct PendingControl {
 
 /// Drives NDC1 at host boundaries. Only the authenticated supervisor can request a lease.
 pub struct DevRuntimeHost {
+    perf: nara_dev_protocol::dev_channel::PerfPublisher,
+    stepped: bool,
     channel: Option<DevChannelClient>,
     readiness: SessionReadiness,
     last_reported: Option<SessionReadiness>,
@@ -142,6 +144,8 @@ impl DevRuntimeHost {
             next_lease: 1,
             pending: None,
             session_epoch,
+            perf: Default::default(),
+            stepped: false,
             control_gen: 0,
             checkpoints: BTreeMap::new(),
             next_checkpoint_id: 1,
@@ -238,7 +242,36 @@ impl DevRuntimeHost {
             }
         }
         self.send_replies()?;
-        self.poll_rpc(runtime)
+        self.poll_rpc(runtime)?;
+        // Bootstrap consumers expect readiness before the first telemetry event.
+        if !self.readiness.is_ready() {
+            return Ok(());
+        }
+        let stamp = self.stamp(runtime.world());
+        let Some(channel) = &self.channel else {
+            return Ok(());
+        };
+        self.perf.flush(channel.sender())?;
+        let base = nara_dev_protocol::dev_channel::DevTelemetrySample {
+            frame_index: stamp.frame_index,
+            fixed_tick: stamp.fixed_tick,
+            paused: stamp.paused,
+            frame_dt_ms: runtime
+                .world()
+                .get_resource::<nara_app::RealTime>()
+                .map_or(0., |t| t.delta.as_secs_f32() * 1000.),
+        };
+        self.perf.publish(
+            channel.sender(),
+            base,
+            std::mem::take(&mut self.stepped),
+            || {
+                runtime
+                    .world()
+                    .get_resource::<nara_app::RuntimeTelemetry>()
+                    .map(|t| t.capture())
+            },
+        )
     }
 
     fn observe(&mut self, world: &World) {
@@ -295,7 +328,12 @@ impl DevRuntimeHost {
         if matches!(action, RuntimeControl::Pause | RuntimeControl::Stop) {
             let interrupted = self.run.is_some();
             self.interrupt_run(runtime);
-            if interrupted && action == RuntimeControl::Pause && self.stamp(runtime.world()).paused
+            if interrupted
+                && action == RuntimeControl::Pause
+                && runtime
+                    .world()
+                    .get_resource::<nara_app::RuntimeTimeSettings>()
+                    .is_some_and(|s| s.explicit_paused())
             {
                 self.control_gen += 1;
                 return Some(DevControlEvent::Paused);
@@ -395,8 +433,12 @@ impl DevRuntimeHost {
             }
             Some(RuntimeControlStatus::Applied) => match pending.action {
                 RuntimeControl::Pause => DevControlEvent::Paused,
+                RuntimeControl::Resume if self.stamp(runtime.world()).paused => {
+                    DevControlEvent::ResumedPolicyPaused
+                }
                 RuntimeControl::Resume => DevControlEvent::Running,
                 RuntimeControl::StepFixedTick | RuntimeControl::StepHostFrame => {
+                    self.stepped = true;
                     DevControlEvent::Stepped
                 }
                 RuntimeControl::Stop => {
@@ -567,4 +609,56 @@ fn flush_reports_undelivered_replies_and_drains_multiple_control_queues() {
             std::thread::yield_now();
         }
     }
+}
+
+#[test]
+fn resume_ack_preserves_policy_pause() {
+    use nara_app::{App, PauseOwnerId, PauseReason, PauseReasonSet, RuntimeTimeSettings};
+    let mut app = App::new();
+    app.world_mut()
+        .unwrap()
+        .resource_mut::<PauseReasonSet>()
+        .acquire(PauseReason::PlatformOverlay, PauseOwnerId(1));
+    let mut runtime = RuntimeInstance::start(app).unwrap();
+    runtime.drive(Duration::ZERO).unwrap();
+    let mut host = DevRuntimeHost::new(DevLaunchMode::Headless, None);
+    let Some(DevControlEvent::LeaseGranted { lease_id }) = host.handle(
+        &mut runtime,
+        1,
+        DevControlRequest {
+            command: DevControlCommand::AcquireLease {
+                client_id: "profiler".into(),
+            },
+            lease_id: None,
+        },
+    ) else {
+        panic!("missing lease")
+    };
+    for (seq, command, ack) in [
+        (2, DevControlCommand::Pause, DevControlEvent::Paused),
+        (
+            3,
+            DevControlCommand::Resume,
+            DevControlEvent::ResumedPolicyPaused,
+        ),
+    ] {
+        assert_eq!(
+            host.handle(
+                &mut runtime,
+                seq,
+                DevControlRequest {
+                    command,
+                    lease_id: Some(lease_id)
+                }
+            ),
+            None
+        );
+        runtime.drive(Duration::ZERO).unwrap();
+        host.complete_control(&mut runtime);
+        assert_eq!(host.replies.pop_front(), Some((seq, ack)));
+    }
+    let settings = runtime.world().resource::<RuntimeTimeSettings>();
+    assert!(settings.paused());
+    assert!(!settings.explicit_paused());
+    runtime.finish().unwrap();
 }

@@ -6,17 +6,16 @@
 
 use nara_ecs::World;
 
-/// Shared frame identity for runtime instrumentation and supervised hosts.
 #[cfg(feature = "telemetry")]
-#[derive(Debug, Default, nara_ecs::Resource)]
-pub struct RuntimeTelemetry {
-    pub frame: Option<nara_telemetry::FrameKey>,
-}
-
+mod runtime;
 #[cfg(feature = "profiling")]
 use crate::{FixedTime, FrameExecutionStart};
 #[cfg(feature = "profiling")]
 use nara_ecs::bevy_ecs::schedule::InternedScheduleLabel;
+#[cfg(feature = "profiling")]
+pub(crate) use runtime::Invocation;
+#[cfg(feature = "telemetry")]
+pub use runtime::RuntimeTelemetry;
 
 /// Enter a CPU phase until the end of the enclosing block. Without the app's
 /// profiling feature the span and its fields compile away in all consumers.
@@ -235,4 +234,24 @@ impl RuntimeBudgetSnapshot {
             Err(violations)
         }
     }
+}
+
+/// Compile a host instrumentation block only when the runtime collector is linked.
+#[cfg(feature = "telemetry")]
+#[macro_export]
+macro_rules! with_telemetry {
+    ($body:block) => {
+        $body
+    };
+    ($body:block,$fallback:expr) => {
+        $body
+    };
+}
+#[cfg(not(feature = "telemetry"))]
+#[macro_export]
+macro_rules! with_telemetry {
+    ($body:block) => {{}};
+    ($body:block,$fallback:expr) => {
+        $fallback
+    };
 }

@@ -199,6 +199,8 @@ pub struct GpuTimestampProfiler {
     encoder_timestamps: bool,
     sample_period_ns: f64,
     completed: CompletedTimings,
+    failures: VecDeque<SubmissionTicket>,
+    overflow: VecDeque<(SubmissionTicket, u32)>,
 }
 
 #[derive(Clone)]
@@ -209,10 +211,33 @@ struct CompletedTiming {
 
 #[derive(Default)]
 struct CompletedTimings {
+    stream: VecDeque<(SubmissionTicket, CompletedTiming)>,
     recent: VecDeque<(SubmissionTicket, CompletedTiming)>,
     latest: Option<CompletedTiming>,
 }
 
+#[test]
+fn completion_export_preserves_ticket_cache() {
+    let mut c = CompletedTimings::default();
+    let ticket = SubmissionTicket {
+        epoch: GpuEpoch::next().unwrap(),
+        serial: 9,
+    };
+    let frame = GpuFrameTiming {
+        source: RenderFrameSourceGeneration::try_acquire().unwrap(),
+        frame_index: 7,
+        duration: Duration::from_nanos(33),
+    };
+    c.publish(
+        ticket,
+        CompletedTiming {
+            frame,
+            passes: None,
+        },
+    );
+    assert_eq!(c.stream.drain(..).count(), 1);
+    assert_eq!(c.for_submission(ticket).unwrap().frame, frame);
+}
 impl CompletedTimings {
     fn publish(&mut self, ticket: SubmissionTicket, sample: CompletedTiming) {
         if self.latest.as_ref().is_none_or(|current| {
@@ -224,6 +249,10 @@ impl CompletedTimings {
         if self.recent.len() == COMPLETED_TIMING_LIMIT {
             self.recent.pop_front();
         }
+        if self.stream.len() == COMPLETED_TIMING_LIMIT {
+            self.stream.pop_front();
+        }
+        self.stream.push_back((ticket, sample.clone()));
         self.recent.push_back((ticket, sample));
     }
 
@@ -277,6 +306,7 @@ pub(super) struct TimestampRecording {
     queries: wgpu::QuerySet,
     scopes: Vec<GpuTimingScope>,
     active: Option<u16>,
+    dropped: u32,
     profile_subpasses: bool,
 }
 
@@ -301,6 +331,7 @@ impl TimestampRecording {
         kind: GpuScopeKind,
     ) -> Option<u16> {
         if self.scopes.len() == MAX_PROFILED_SCOPES {
+            self.dropped = self.dropped.saturating_add(1);
             return None;
         }
         let parent = self.active;
@@ -356,30 +387,73 @@ impl TimestampRecording {
     }
 }
 
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(super) enum TimestampError {
+    Disabled,
+    UnsupportedAdapter,
+    InvalidTimestampPeriod,
+}
+
+#[cfg(feature = "gpu-resource-stats")]
+impl TimestampError {
+    pub(super) fn measurement(self) -> nara_telemetry::Measurement<u64> {
+        use nara_telemetry::{Measurement, ReasonCode};
+        match self {
+            Self::Disabled => Measurement::Disabled,
+            Self::UnsupportedAdapter => Measurement::Unavailable(ReasonCode::UnsupportedAdapter),
+            Self::InvalidTimestampPeriod => {
+                Measurement::Unavailable(ReasonCode::InvalidTimestampPeriod)
+            }
+        }
+    }
+}
+
+#[cfg(all(test, feature = "gpu-resource-stats"))]
+#[test]
+fn disabled_policy_is_distinct_from_unsupported_adapter() {
+    use nara_telemetry::{Measurement, ReasonCode};
+    assert_eq!(
+        TimestampError::Disabled.measurement(),
+        Measurement::Disabled
+    );
+    assert_eq!(
+        TimestampError::UnsupportedAdapter.measurement(),
+        Measurement::Unavailable(ReasonCode::UnsupportedAdapter)
+    );
+    assert_eq!(
+        TimestampError::InvalidTimestampPeriod.measurement(),
+        Measurement::Unavailable(ReasonCode::InvalidTimestampPeriod)
+    );
+}
+
 impl GpuTimestampProfiler {
     /// Drains completed samples for tracing. The latest observation remains available.
     pub fn drain_completed(
         &mut self,
     ) -> impl Iterator<Item = (SubmissionTicket, GpuFrameTiming, Option<GpuPassTimings>)> + '_ {
         self.completed
-            .recent
+            .stream
             .drain(..)
             .map(|(ticket, timing)| (ticket, timing.frame, timing.passes))
     }
 
     pub fn new(context: &GpuContext) -> Option<Self> {
+        Self::try_new(context).ok()
+    }
+
+    pub(super) fn try_new(context: &GpuContext) -> Result<Self, TimestampError> {
         // A shared device may advertise timestamps even when this host opted out.
         if !super::device::timestamp_policy_enabled() {
-            return None;
+            return Err(TimestampError::Disabled);
         }
         let device = context.device();
         let features = device.features();
+        if !features.contains(wgpu::Features::TIMESTAMP_QUERY) {
+            return Err(TimestampError::UnsupportedAdapter);
+        }
         let sample_period_ns = f64::from(context.queue().get_timestamp_period());
-        if !features.contains(wgpu::Features::TIMESTAMP_QUERY)
-            || !sample_period_ns.is_finite()
-            || sample_period_ns <= 0.0
-        {
-            return None;
+        if !sample_period_ns.is_finite() || sample_period_ns <= 0.0 {
+            return Err(TimestampError::InvalidTimestampPeriod);
         }
         let size = QUERY_SIZE * u64::from(QUERY_COUNT);
         let slots = std::array::from_fn(|_| Slot {
@@ -402,12 +476,14 @@ impl GpuTimestampProfiler {
             }),
             pending: None,
         });
-        Some(Self {
+        Ok(Self {
             epoch: context.epoch(),
             slots,
             encoder_timestamps: features.contains(wgpu::Features::TIMESTAMP_QUERY_INSIDE_ENCODERS),
             sample_period_ns,
             completed: CompletedTimings::default(),
+            failures: VecDeque::new(),
+            overflow: VecDeque::new(),
         })
     }
 
@@ -424,6 +500,7 @@ impl GpuTimestampProfiler {
             queries: self.slots[index].queries.clone(),
             scopes: Vec::new(),
             active: None,
+            dropped: 0,
             profile_subpasses,
         };
         if profile_passes || profile_subpasses {
@@ -460,6 +537,11 @@ impl GpuTimestampProfiler {
         ticket: &GpuSubmission,
     ) {
         let (packet, submitted_at) = frame;
+        if self.overflow.len() == COMPLETED_TIMING_LIMIT {
+            self.overflow.pop_front();
+        }
+        self.overflow
+            .push_back((ticket.ticket(), recording.dropped));
         let slot = &mut self.slots[recording.index];
         if let Ok(map) =
             context.map_buffer_owned(owner, ticket, &slot.readback, wgpu::MapMode::Read)
@@ -471,9 +553,39 @@ impl GpuTimestampProfiler {
                 map,
                 scopes: recording.scopes,
             });
+        } else {
+            if self.failures.len() == COMPLETED_TIMING_LIMIT {
+                self.failures.pop_front();
+            }
+            self.failures.push_back(ticket.ticket());
         }
     }
 
+    #[cfg(feature = "gpu-resource-stats")]
+    pub(super) fn status(&self, ticket: SubmissionTicket) -> nara_telemetry::Measurement<u64> {
+        use nara_telemetry::{Measurement::*, ReasonCode::*};
+        if let Some(sample) = self.completed.for_submission(ticket) {
+            Measured(sample.frame.duration.as_nanos() as u64)
+        } else if self.failures.contains(&ticket) {
+            Unavailable(MapFailed)
+        } else if self
+            .slots
+            .iter()
+            .any(|s| s.pending.as_ref().is_some_and(|p| p.map.ticket() == ticket))
+        {
+            Pending
+        } else if self.overflow.iter().any(|(id, _)| *id == ticket) {
+            Expired(HistoryEvicted)
+        } else {
+            Overflowed(SlotExhausted)
+        }
+    }
+    pub fn dropped_scopes(&self, ticket: SubmissionTicket) -> u32 {
+        self.overflow
+            .iter()
+            .find(|(t, _)| *t == ticket)
+            .map_or(0, |v| v.1)
+    }
     pub fn collect(&mut self, epoch: GpuEpoch) {
         if self.epoch != epoch {
             return;
@@ -534,6 +646,11 @@ impl GpuTimestampProfiler {
             });
             if let Some(sample) = sample {
                 self.completed.publish(pending.map.ticket(), sample);
+            } else {
+                if self.failures.len() == COMPLETED_TIMING_LIMIT {
+                    self.failures.pop_front();
+                }
+                self.failures.push_back(pending.map.ticket());
             }
         }
     }

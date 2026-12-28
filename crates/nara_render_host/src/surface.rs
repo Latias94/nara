@@ -189,6 +189,19 @@ impl SurfaceFrame<'_> {
         context: &GpuContext,
         frame_index: u64,
     ) -> Result<Option<WindowPresentationStamp>, WgpuRenderError> {
+        self.present_timed(
+            context,
+            frame_index,
+            #[cfg(feature = "gpu-resource-stats")]
+            &mut 0,
+        )
+    }
+    pub(crate) fn present_timed(
+        self,
+        context: &GpuContext,
+        frame_index: u64,
+        #[cfg(feature = "gpu-resource-stats")] wait_ns: &mut u64,
+    ) -> Result<Option<WindowPresentationStamp>, WgpuRenderError> {
         let permit = self.acquisition.permit;
         let stamp = WindowPresentationStamp {
             surface: permit.surface(),
@@ -199,7 +212,13 @@ impl SurfaceFrame<'_> {
         };
         context
             .present_with(self.acquisition.lease, permit, stamp, |queue| {
-                queue.present(self.texture)
+                #[cfg(feature = "gpu-resource-stats")]
+                let start = bevy_platform::time::Instant::now();
+                queue.present(self.texture);
+                #[cfg(feature = "gpu-resource-stats")]
+                {
+                    *wait_ns += start.elapsed().as_nanos() as u64;
+                }
             })
             .map(|confirmed| confirmed.then_some(stamp))
     }
@@ -315,6 +334,8 @@ impl DesktopSurface {
             context,
             current,
             &owner,
+            #[cfg(feature = "gpu-resource-stats")]
+            &mut 0,
         )
     }
 
@@ -323,6 +344,7 @@ impl DesktopSurface {
         context: &GpuContext,
         owner: &GpuBoundary<'_>,
         expected: nara_window::backend::WindowSurfaceStamp,
+        #[cfg(feature = "gpu-resource-stats")] wait_ns: &mut u64,
     ) -> Result<SurfaceAcquisition<'_>, SurfaceError> {
         let _operation = self.lease.lock_operations();
         let Some(current) = self.lease.ready().filter(|c| c.stamp == expected) else {
@@ -337,6 +359,8 @@ impl DesktopSurface {
             context,
             current,
             owner,
+            #[cfg(feature = "gpu-resource-stats")]
+            wait_ns,
         )
     }
 
@@ -351,6 +375,7 @@ impl DesktopSurface {
     }
 }
 
+#[allow(clippy::too_many_arguments)]
 fn acquire_with_boundary<'surface>(
     handle: &'surface wgpu::Surface<'static>,
     lease: &'surface WindowSurfaceLease,
@@ -359,6 +384,7 @@ fn acquire_with_boundary<'surface>(
     context: &GpuContext,
     current: WindowSurfaceLifecycle,
     owner: &GpuBoundary<'_>,
+    #[cfg(feature = "gpu-resource-stats")] wait_ns: &mut u64,
 ) -> Result<SurfaceAcquisition<'surface>, SurfaceError> {
     use wgpu::CurrentSurfaceTexture;
 
@@ -368,7 +394,14 @@ fn acquire_with_boundary<'surface>(
         return Ok(SurfaceAcquisition::Reconfigure);
     };
     context.check_device_health(owner)?;
-    let texture = match handle.get_current_texture() {
+    #[cfg(feature = "gpu-resource-stats")]
+    let start = bevy_platform::time::Instant::now();
+    let acquired = handle.get_current_texture();
+    #[cfg(feature = "gpu-resource-stats")]
+    {
+        *wait_ns += start.elapsed().as_nanos() as u64;
+    }
+    let texture = match acquired {
         CurrentSurfaceTexture::Success(texture) => texture,
         CurrentSurfaceTexture::Suboptimal(texture) => {
             *configured_slot = None;

@@ -324,3 +324,76 @@ impl Write for Encoded {
         Ok(())
     }
 }
+
+pub(super) fn fit_perf(id: &Value, result: &mut ToolOutput, cap: usize) {
+    use nara_dev_protocol::session_rpc::{project_perf, shrink_perf};
+    if result.ok {
+        project_perf(&mut result.value["data"]);
+    }
+    while !fits_tool(id, result, cap) {
+        if !result.ok {
+            break;
+        }
+        result.value["truncated"] = json!(true);
+        let data = &mut result.value["data"];
+        if shrink_perf(data) {
+            continue;
+        }
+        if let Some(o) = data.as_object_mut()
+            && let Some(key) = o.keys().find(|k| k.as_str() != "profiler").cloned()
+        {
+            o.remove(&key);
+            continue;
+        }
+        if let Some(o) = data.get_mut("profiler").and_then(Value::as_object_mut)
+            && o.remove("sample").is_some()
+        {
+            continue;
+        }
+        *result = ToolOutput::error(
+            "budget_too_small",
+            "Profiler summary exceeds response budget",
+        );
+        break;
+    }
+}
+
+#[cfg(test)]
+#[test]
+fn mcp_perf_default_and_focused_wire() {
+    use nara_dev_protocol::session_rpc::{PerfObservation, PerfQuery, project_perf};
+    use nara_telemetry::*;
+    let capture = PerfCapture {
+        frames: vec![
+            FrameSample {
+                cpu_work_ns: Measurement::Measured(18_000_000),
+                ..Default::default()
+            };
+            240
+        ],
+        ..Default::default()
+    };
+    for cap in [4096, 16384] {
+        let mut p = PerfObservation::from_capture(&capture, &PerfQuery::default()).unwrap();
+        p.spans = vec![SpanRecord::default(); 128];
+        let mut result = ToolOutput {
+            ok: true,
+            value: json!({"data":{"profiler":p,"secret":"untrusted"},"stamp":{"session_epoch":88}}),
+        };
+        project_perf(&mut result.value["data"]);
+        let id = json!("\\\"雪".repeat(50));
+        fit_perf(&id, &mut result, cap);
+        assert_eq!(
+            result.value["data"]["profiler"]["report"]["verdict"],
+            "exceeded"
+        );
+        assert!(result.value["data"]["secret"].is_null());
+        let mut wire = Vec::new();
+        encode_tool(&id, result.ok, &result.value.to_string())
+            .unwrap()
+            .send(&mut wire)
+            .unwrap();
+        assert_eq!(wire.last(), Some(&10));
+        assert!(wire.len() <= cap);
+    }
+}

@@ -162,10 +162,7 @@ enum EvidenceFormat {
 pub(super) struct Samples {
     pub(super) count: usize,
     pub(super) frame_times: Vec<f64>,
-    pub(super) vram_bytes: Option<u64>,
-    pub(super) gpu_allocs: Option<u64>,
-    pub(super) entities: Option<u64>,
-    pub(super) resident_assets: Option<u64>,
+    pub(super) frames: Vec<nara_telemetry::FrameSample>,
 }
 
 impl Samples {
@@ -179,19 +176,25 @@ impl Samples {
             .gpu_created_buffers
             .zip(sample.gpu_created_textures)
             .and_then(|(buffers, textures)| buffers.checked_add(textures));
-        for (peak, measurement) in [
-            (&mut self.vram_bytes, sample.vram_bytes),
-            (&mut self.gpu_allocs, allocs),
-            (&mut self.entities, sample.entity_count),
-            (&mut self.resident_assets, sample.resident_asset_count),
-        ] {
-            *peak = if self.count == 0 {
-                measurement
-            } else {
-                peak.zip(measurement)
-                    .map(|(peak, measured)| peak.max(measured))
-            };
-        }
+        use nara_telemetry::{FrameKey, FrameSample, Measurement, VramLedgerSnapshot};
+        let measured = |x: Option<u64>| x.map(Measurement::Measured).unwrap_or_default();
+        self.frames.push(FrameSample {
+            key: FrameKey {
+                sequence: self.count as u64 + 1,
+                ..Default::default()
+            },
+            runtime_frame: sample.frame_index.unwrap_or_default(),
+            cpu_work_ns: measured(sample.cpu_frame_ms.map(|x| (x * 1e6).round() as u64)),
+            gpu_ns: measured(sample.gpu_frame_ms.map(|x| (x * 1e6).round() as u64)),
+            vram: VramLedgerSnapshot {
+                allocator_reserved: measured(sample.vram_bytes),
+                ..Default::default()
+            },
+            allocations: measured(allocs),
+            entity_count: measured(sample.entity_count),
+            resident_assets: measured(sample.resident_asset_count),
+            ..Default::default()
+        });
         self.count += 1;
         self.frame_times.extend(sample.cpu_frame_ms);
         Ok(())

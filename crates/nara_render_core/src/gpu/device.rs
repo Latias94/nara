@@ -1197,6 +1197,16 @@ pub fn validate_custom_pipeline<T>(
     Ok(create())
 }
 
+// The disabled binary must not contain an environment-based opt-in.
+#[cfg(all(test, not(feature = "timestamp-support")))]
+#[allow(non_upper_case_globals)]
+const render_stats_enabled: () = ();
+#[cfg(all(test, not(feature = "timestamp-support")))]
+#[test]
+fn disabled_profiler_has_no_environment_reader() {
+    let () = render_stats_enabled;
+}
+
 #[cfg(all(test, not(target_arch = "wasm32")))]
 #[path = "../../tests/unit/gpu/device.rs"]
 mod tests;

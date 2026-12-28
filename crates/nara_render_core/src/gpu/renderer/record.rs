@@ -315,3 +315,31 @@ fn scope_view(node: FrameNode) -> Option<usize> {
         FrameNode::ClearTransparent | FrameNode::BlitScene | FrameNode::Overlay(_) => None,
     }
 }
+
+/// Capture identity before reordering, deferred acquisition or producer reuse.
+/// A submission spanning different frame keys has no single owner.
+#[cfg(feature = "gpu-resource-stats")]
+pub(super) fn capture_key(
+    _world: &World,
+    packet: &RenderFramePacket,
+) -> Option<nara_telemetry::FrameKey> {
+    use nara_telemetry::{FrameKey, FrameSource};
+    let source = packet.source_generation();
+    let current: Option<FrameKey> = nara_app::with_telemetry!(
+        {
+            _world
+                .get_resource::<nara_app::RuntimeTelemetry>()
+                .and_then(|t| t.frame)
+        },
+        None
+    );
+    if let Some(g) = source.runtime_generation() {
+        return current.filter(|key| key.source == FrameSource::Runtime(g.get()));
+    }
+    let generation = source.independent_generation()?;
+    Some(FrameKey {
+        session_epoch: current.map_or(generation, |k| k.session_epoch),
+        source: FrameSource::Independent(generation),
+        sequence: packet.frame_index(),
+    })
+}

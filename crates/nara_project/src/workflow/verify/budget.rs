@@ -495,60 +495,100 @@ fn run_probe(
     Ok(bytes)
 }
 
+impl BudgetReport {
+    /// Evaluate a typed capture before projecting legacy CLI units and diagnostics.
+    pub fn evaluate_capture(
+        capture: &nara_telemetry::PerfCapture,
+        spec: &nara_telemetry::PerfBudgetSpec,
+    ) -> nara_telemetry::PerfBudgetReport {
+        nara_telemetry::evaluate_budget(capture, spec)
+    }
+}
 fn evaluate(evidence: &mut BudgetEvidence, limits: &BudgetLimits) -> BudgetReport {
-    let mut checks = Vec::with_capacity(5);
+    use nara_telemetry::{Aggregation::*, PerfMetric::*, *};
     let samples = &mut evidence.samples;
-    let frame_times = &mut samples.frame_times;
-    let frame_sample_count = frame_times.len();
-    frame_times.sort_unstable_by(f64::total_cmp);
-    let p95 = if frame_sample_count == 0 {
-        None
-    } else {
-        // ceil(0.95 * n) == n - floor(n / 20).
-        Some(frame_times[frame_sample_count - frame_sample_count / 20 - 1])
+    let frame_sample_count = samples.frame_times.len();
+    let mut frames = std::mem::take(&mut samples.frames);
+    // A trace can supply CPU intervals without budget counter events.
+    if frames.is_empty() {
+        frames.resize_with(frame_sample_count, FrameSample::default);
+    }
+    if frames.len() == frame_sample_count {
+        for (i, (frame, time)) in frames.iter_mut().zip(&samples.frame_times).enumerate() {
+            frame.key.sequence = i as u64 + 1;
+            frame.cpu_work_ns = Measurement::Measured((time * 1e6).round() as u64);
+        }
+    }
+    let capture = PerfCapture {
+        frames,
+        ..Default::default()
     };
-    let vram_mb = samples.vram_bytes.map(|bytes| bytes as f64 / 1_048_576.0);
-    add_check(&mut checks, "vram_mb", vram_mb, limits.max_vram_mb);
-    add_check(
-        &mut checks,
-        "steady_gpu_allocs",
-        samples.gpu_allocs,
-        limits.max_steady_gpu_allocs,
-    );
-    add_check(&mut checks, "frame_p95_ms", p95, limits.max_frame_p95_ms);
-    add_check(
-        &mut checks,
-        "entities",
-        samples.entities,
-        limits.max_entities,
-    );
-    add_check(
-        &mut checks,
-        "resident_assets",
-        samples.resident_assets,
-        limits.max_resident_assets,
-    );
+    let mut spec = PerfBudgetSpec::default();
+    let mut names = Vec::new();
+    for (metric, name, limit, scale) in [
+        (
+            AllocatorReserved,
+            "vram_mb",
+            limits.max_vram_mb.map(BudgetValue::Number),
+            1048576.,
+        ),
+        (
+            Allocations,
+            "steady_gpu_allocs",
+            limits.max_steady_gpu_allocs.map(BudgetValue::Count),
+            1.,
+        ),
+        (
+            CpuWork,
+            "frame_p95_ms",
+            limits.max_frame_p95_ms.map(BudgetValue::Number),
+            1e6,
+        ),
+        (
+            Entities,
+            "entities",
+            limits.max_entities.map(BudgetValue::Count),
+            1.,
+        ),
+        (
+            ResidentAssets,
+            "resident_assets",
+            limits.max_resident_assets.map(BudgetValue::Count),
+            1.,
+        ),
+    ] {
+        if let Some(limit) = limit {
+            names.push((name, limit, scale));
+            spec.limits.push(MetricLimit {
+                metric,
+                aggregation: if metric == CpuWork { P95 } else { Peak },
+                maximum: match limit {
+                    BudgetValue::Number(x) => (x * scale).round() as u64,
+                    BudgetValue::Count(x) => x,
+                },
+            });
+        }
+    }
+    let canonical = BudgetReport::evaluate_capture(&capture, &spec);
+    let checks = canonical
+        .checks
+        .iter()
+        .zip(names)
+        .map(|(check, (metric, limit, scale))| self::BudgetCheck {
+            metric,
+            limit,
+            ok: check.verdict == BudgetVerdict::Passed,
+            observed: check.observed.map(|v| match limit {
+                BudgetValue::Number(_) => BudgetValue::Number(v as f64 / scale),
+                BudgetValue::Count(_) => BudgetValue::Count(v),
+            }),
+        })
+        .collect::<Vec<_>>();
     BudgetReport {
         ok: diagnostics_ok(&evidence.diagnostics) && checks.iter().all(|check| check.ok),
         snapshot_count: samples.count,
         frame_sample_count,
         checks,
         capture: evidence.capture.take(),
-    }
-}
-
-fn add_check<T: Copy + PartialOrd + Into<BudgetValue>>(
-    checks: &mut Vec<BudgetCheck>,
-    metric: &'static str,
-    observed: Option<T>,
-    limit: Option<T>,
-) {
-    if let Some(limit) = limit {
-        checks.push(BudgetCheck {
-            metric,
-            observed: observed.map(Into::into),
-            limit: limit.into(),
-            ok: observed.is_some_and(|observed| observed <= limit),
-        });
     }
 }

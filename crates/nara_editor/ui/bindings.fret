@@ -51,6 +51,10 @@ struct PassTimingItem {
     label: String
     time: String
 }
+extern readonly profiler_verdict: String = "nara.profiler.verdict"
+extern readonly profiler_hitch: String = "nara.profiler.hitch"
+extern readonly profiler_failed: Bool = "nara.profiler.failed"
+extern readonly profiler_gpu_error: Bool = "nara.profiler.gpu_error"
 extern readonly profiler_source: String = "nara.profiler.source"
 extern readonly profiler_present: String = "nara.profiler.present"
 extern readonly profiler_gpu: String = "nara.profiler.gpu"

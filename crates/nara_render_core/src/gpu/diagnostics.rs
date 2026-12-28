@@ -103,11 +103,8 @@ impl RenderDiagnostics {
         self.gpu = self.latest_frame().and_then(|frame| {
             self.presented_ticket
                 .and_then(|ticket| renderer.gpu_timings_for_submission(ticket)?.1)
-                .or_else(|| {
-                    renderer.latest_gpu_pass_timings().filter(|timings| {
-                        timings.frame.source == frame.source
-                            && timings.frame.frame_index < frame.frame_index
-                    })
+                .filter(|t| {
+                    t.frame.source == frame.source && t.frame.frame_index == frame.frame_index
                 })
                 .cloned()
         });

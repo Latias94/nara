@@ -44,6 +44,11 @@ pub use spatial::clearance_overlay_from_report;
 
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub struct ViewportStats {
+    pub ledger: nara_telemetry::VramLedgerSnapshot,
+    submission: Option<(
+        nara_telemetry::SubmissionTicket,
+        nara_telemetry::Measurement<u64>,
+    )>,
     pub rendered_frames: u64,
     pub targets_busy: u64,
     pub image_imports: u64,
@@ -279,19 +284,56 @@ impl EditorViewport {
             .is_some_and(|gpu| gpu.renderer.timestamps_supported())
     }
 
-    pub(crate) fn sample_gpu(&mut self, sample: &mut nara_editor_core::ProfilerFrameSample) {
-        if let Some(gpu) = &mut self.gpu {
-            sample.gpu_timestamps_supported = gpu.renderer.timestamps_supported();
-            if let Some(timing) = gpu.renderer.sample_gpu() {
+    pub(crate) fn sample_gpu(
+        &mut self,
+        sample: &mut nara_editor_core::ProfilerFrameSample,
+        history: &mut nara_editor_core::ProfilerHistory,
+    ) {
+        use nara_telemetry::*;
+        let Some(gpu) = self.gpu.as_mut() else { return };
+        let session = gpu.renderer.gpu_context().epoch().get();
+        sample.evidence.key.session_epoch = session;
+        sample.evidence.vram = self.stats.ledger;
+        sample.gpu_timestamps_supported = gpu.renderer.timestamps_supported();
+        if let Some((ticket, state)) = self.stats.submission.take() {
+            sample.ticket = Some(ticket);
+            sample.evidence.gpu_ns = state;
+        }
+        if history.is_paused() {
+            return;
+        }
+        while let Some((owner, id)) = gpu.renderer.take_failed_timing() {
+            let ticket = SubmissionTicket {
+                epoch: id.epoch.get(),
+                serial: id.serial,
+            };
+            let state = gpu.renderer.renderer_mut().timing_status(id);
+            if sample.ticket == Some(ticket) && session == owner {
+                sample.evidence.gpu_ns = state;
+            } else {
+                history.patch_gpu(owner, ticket, state, vec![]);
+            }
+        }
+        while let Some(timing) = gpu.renderer.sample_gpu() {
+            let ticket = SubmissionTicket {
+                epoch: timing.epoch,
+                serial: timing.serial,
+            };
+            let passes = timing
+                .passes
+                .into_iter()
+                .map(|s| nara_editor_core::GpuPassTimingSample {
+                    label: s.label,
+                    gpu_ms: s.duration_us as f32 / 1000.,
+                })
+                .collect();
+            let ns = Measurement::Measured(timing.duration_ns);
+            if sample.ticket == Some(ticket) && session == timing.session_epoch {
+                sample.evidence.gpu_ns = ns;
                 sample.gpu_ms = timing.frame_ms;
-                sample.gpu_passes = timing
-                    .passes
-                    .into_iter()
-                    .map(|span| nara_editor_core::GpuPassTimingSample {
-                        label: span.label,
-                        gpu_ms: span.duration_us as f32 / 1000.,
-                    })
-                    .collect();
+                sample.gpu_passes = passes;
+            } else {
+                history.patch_gpu(timing.session_epoch, ticket, ns, passes);
             }
         }
     }
@@ -891,6 +933,17 @@ impl EditorViewport {
                 self.stats.created_buffer_calls += rendered.report.work.created_buffer_calls;
                 self.stats.texture_cache = rendered.texture_cache;
                 self.stats.extraction = extraction;
+                let id = rendered.report.ticket.ticket();
+                let renderer = gpu.renderer.renderer_mut();
+                self.stats.submission = Some((
+                    nara_telemetry::SubmissionTicket {
+                        epoch: id.epoch.get(),
+                        serial: id.serial,
+                    },
+                    renderer.timing_status(id),
+                ));
+                self.stats.ledger = renderer
+                    .vram_ledger_with_residency(rendered.residency, rendered.sample_age_frames);
                 self.stats.residency = rendered.residency;
                 gpu.renderer
                     .retain_report(input.packet().frame_index(), rendered.report);

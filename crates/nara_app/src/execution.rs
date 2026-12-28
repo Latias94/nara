@@ -82,12 +82,16 @@ pub(crate) struct ScheduleExecution {
     reporter: RuntimeFaultReporter,
     enabled: Arc<AtomicBool>,
     is_lifecycle: bool,
+    #[cfg(feature = "profiling")]
+    invocation: Arc<crate::profiling::Invocation>,
 }
 
 impl ScheduleExecution {
     pub(crate) fn new(reporter: RuntimeFaultReporter, is_lifecycle: bool) -> Self {
         Self {
             reporter,
+            #[cfg(feature = "profiling")]
+            invocation: Arc::default(),
             enabled: Arc::new(AtomicBool::new(!is_lifecycle)),
             is_lifecycle,
         }
@@ -120,6 +124,8 @@ impl ScheduleExecution {
         if !schedule.is_changed() {
             return;
         }
+        #[cfg(feature = "profiling")]
+        self.invocation.schedule(format!("{:?}", schedule.label()));
         let graph = schedule.graph_mut();
         let keys: Vec<_> = graph.systems.iter().map(|(key, _, _)| key).collect();
         for key in keys {
@@ -134,6 +140,8 @@ impl ScheduleExecution {
                 let placeholder = SystemWithAccess::new(Box::new(IntoSystem::into_system(|| ())));
                 let inner = Box::new(std::mem::replace(system, placeholder));
                 *system = SystemWithAccess::new(Box::new(GuardedSystem {
+                    #[cfg(feature = "profiling")]
+                    name_id: self.invocation.intern(inner.name().to_string()),
                     inner,
                     execution: self.clone(),
                     kind: RuntimeFaultKind::System,
@@ -156,6 +164,10 @@ impl ScheduleExecution {
             if !condition.flags().contains(GUARDED) {
                 let placeholder = Box::new(IntoSystem::into_system(|| false));
                 condition.condition = Box::new(GuardedCondition {
+                    #[cfg(feature = "profiling")]
+                    name_id: self
+                        .invocation
+                        .intern(condition.condition.name().to_string()),
                     inner: std::mem::replace(&mut condition.condition, placeholder),
                     execution: self.clone(),
                     kind: RuntimeFaultKind::RunCondition,
@@ -188,6 +200,8 @@ impl<E: SystemExecutor> SystemExecutor for PermitExecutor<E> {
     ) {
         if self.execution.can_run() {
             let _scope = self.execution.reporter.scope();
+            #[cfg(feature = "profiling")]
+            let _schedule = self.execution.invocation.publish(world);
             self.inner.run(schedule, world, skip_systems, error_handler);
         }
     }
@@ -210,6 +224,8 @@ type GuardedCondition = GuardedSystem<dyn ReadOnlySystem<In = (), Out = bool>>;
 /// Keeps Bevy's access, change ticks and deferred buffers on the wrapped system.
 struct GuardedSystem<S: ?Sized> {
     inner: Box<S>,
+    #[cfg(feature = "profiling")]
+    name_id: u32,
     execution: ScheduleExecution,
     kind: RuntimeFaultKind,
 }
@@ -242,6 +258,15 @@ where
             return Ok(Self::Out::default());
         }
         let _scope = self.execution.reporter.scope();
+        #[cfg(feature = "profiling")]
+        let _span = self.execution.invocation.begin(
+            self.name_id,
+            if matches!(self.kind, RuntimeFaultKind::RunCondition) {
+                2
+            } else {
+                1
+            },
+        );
         // SAFETY: Initialization returns exactly the inner system's access.
         match unsafe { self.inner.run_unsafe(input, world) } {
             Err(RunSystemError::Failed(error))
@@ -256,6 +281,8 @@ where
     fn apply_deferred(&mut self, world: &mut World) {
         if self.execution.can_run() {
             let _scope = self.execution.reporter.scope();
+            #[cfg(feature = "profiling")]
+            let _span = self.execution.invocation.begin(self.name_id, 3);
             self.inner.apply_deferred(world);
         }
     }
@@ -315,6 +342,8 @@ where
         reporter: RuntimeFaultReporter,
     ) -> nara_ecs::bevy_ecs::observer::Observer {
         nara_ecs::bevy_ecs::observer::Observer::new(GuardedSystem {
+            #[cfg(feature = "profiling")]
+            name_id: 0,
             inner: Box::new(O::into_system(self)),
             execution: ScheduleExecution::new(reporter, false),
             kind: RuntimeFaultKind::Observer,

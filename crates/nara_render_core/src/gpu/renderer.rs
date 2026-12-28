@@ -141,6 +141,8 @@ pub struct DesktopSubmission<F> {
 /// Immutable view packet and captured stock camera settings for one destination.
 #[derive(Clone)]
 pub struct RenderInput {
+    #[cfg(feature = "gpu-resource-stats")]
+    frame_key: Option<nara_telemetry::FrameKey>,
     packet: RenderFramePacket,
     clear: Color,
     cameras: Vec<CameraPostProcess>,
@@ -201,6 +203,8 @@ impl RenderInput {
             Vec::new()
         };
         Self {
+            #[cfg(feature = "gpu-resource-stats")]
+            frame_key: record::capture_key(world, &packet),
             packet,
             clear,
             cameras,
@@ -276,6 +280,8 @@ impl ScopeContext for SubmissionRecording<'_> {
 }
 
 struct TargetReport {
+    #[cfg(feature = "gpu-resource-stats")]
+    frame_key: Option<nara_telemetry::FrameKey>,
     packet: RenderFramePacket,
     image_output: Option<usize>,
     views: usize,
@@ -289,6 +295,8 @@ struct TargetReport {
 
 /// Facts returned after successfully submitting the frame.
 pub struct RenderReport {
+    #[cfg(feature = "gpu-resource-stats")]
+    pub frame_key: Option<nara_telemetry::FrameKey>,
     pub ticket: GpuSubmission,
     /// Raw index for callers performing explicit native diagnostics. The engine tracks `ticket`.
     pub submission: wgpu::SubmissionIndex,
@@ -397,6 +405,8 @@ pub struct Renderer {
     native_work: Option<(super::SubmissionTicket, WgpuNativeWorkStats)>,
     #[cfg(feature = "timestamp-support")]
     timing: Option<super::GpuTimestampProfiler>,
+    #[cfg(all(feature = "timestamp-support", feature = "gpu-resource-stats"))]
+    timing_error: Option<timing::TimestampError>,
     #[cfg(feature = "timestamp-support")]
     counters: Option<GpuCounterPool>,
     error_cursor: u64,
@@ -416,9 +426,13 @@ impl Renderer {
 
     pub fn new(context: GpuContext) -> Self {
         let resources = GpuFrameResources::new(&context);
+        #[cfg(feature = "timestamp-support")]
+        let timing = super::GpuTimestampProfiler::try_new(&context);
         Self {
+            #[cfg(all(feature = "timestamp-support", feature = "gpu-resource-stats"))]
+            timing_error: timing.as_ref().err().copied(),
             #[cfg(feature = "timestamp-support")]
-            timing: super::GpuTimestampProfiler::new(&context),
+            timing: timing.ok(),
             #[cfg(feature = "timestamp-support")]
             counters: None,
             context,
@@ -621,17 +635,225 @@ impl Renderer {
         Some(self.latest_gpu_pass_timings()?.scopes())
     }
 
+    #[cfg(feature = "gpu-resource-stats")]
+    pub fn vram_ledger(&self) -> nara_telemetry::VramLedgerSnapshot {
+        self.vram_ledger_with_residency(self.residency_snapshot(), 0)
+    }
+
+    /// Reuse a throttled allocator report while updating the pool totals every frame.
+    #[cfg(feature = "gpu-resource-stats")]
+    pub fn vram_ledger_with_residency(
+        &self,
+        residency: Option<super::GpuResidencySnapshot>,
+        sample_age_frames: u32,
+    ) -> nara_telemetry::VramLedgerSnapshot {
+        use nara_telemetry::{Measurement::Measured, VramLedgerSnapshot};
+        let (active, idle) = self.resources.textures.tracked_bytes();
+        let mut v = VramLedgerSnapshot {
+            transient_targets: Measured(active),
+            idle_pool: Measured(idle),
+            nara_tracked_bytes: Measured(active.saturating_add(idle)),
+            sample_age_frames,
+            ..Default::default()
+        };
+        if let Some(r) = residency {
+            v.allocator_active = Measured(r.active_bytes);
+            v.allocator_reserved = Measured(r.reserved_bytes);
+        }
+        v
+    }
+    #[cfg(feature = "gpu-resource-stats")]
+    pub fn timing_status(
+        &self,
+        ticket: super::SubmissionTicket,
+    ) -> nara_telemetry::Measurement<u64> {
+        #[cfg(feature = "timestamp-support")]
+        {
+            use nara_telemetry::{Measurement, ReasonCode};
+            if let Some(error) = self.timing_error {
+                error.measurement()
+            } else if ticket.epoch != self.context.epoch() {
+                Measurement::Expired(ReasonCode::EpochReplaced)
+            } else if self.context.is_lost() {
+                Measurement::Expired(ReasonCode::DeviceLost)
+            } else {
+                self.timing
+                    .as_ref()
+                    .map_or(Measurement::Expired(ReasonCode::DeviceLost), |p| {
+                        p.status(ticket)
+                    })
+            }
+        }
+        #[cfg(not(feature = "timestamp-support"))]
+        {
+            let _ = ticket;
+            nara_telemetry::Measurement::Disabled
+        }
+    }
+    #[cfg(feature = "gpu-resource-stats")]
+    pub fn publish_submission(&self, _world: &mut World, _report: &RenderReport, _capture: bool) {
+        nara_app::with_telemetry!({
+            use nara_telemetry::{Measurement::Measured, SubmissionTicket};
+            let Some(key) = _report.frame_key else { return };
+            let Some(mut t) = _world.get_resource_mut::<nara_app::RuntimeTelemetry>() else {
+                return;
+            };
+            let id = _report.ticket.ticket();
+            let ticket = SubmissionTicket {
+                epoch: id.epoch.get(),
+                serial: id.serial,
+            };
+            if t.submissions
+                .iter()
+                .any(|(k, x, _)| k.session_epoch == key.session_epoch && *x == ticket)
+            {
+                return;
+            }
+            let v = match t.allocator {
+                Some((epoch, n, mut v))
+                    if !_capture
+                        && !t.capture_mode
+                        && epoch == ticket.epoch
+                        && key.sequence.saturating_sub(n) < 30 =>
+                {
+                    v.sample_age_frames = key.sequence.saturating_sub(n) as u32;
+                    v
+                }
+                _ => {
+                    let v = self.vram_ledger();
+                    t.allocator = Some((ticket.epoch, key.sequence, v));
+                    v
+                }
+            };
+            let Some(f) = t.history.iter_mut().find(|f| f.key == key) else {
+                return;
+            };
+            f.vram = v;
+            let work = _report.work;
+            let add = |m: &mut nara_telemetry::Measurement<u64>, n: u64| {
+                *m = Measured(m.value().copied().unwrap_or_default().saturating_add(n))
+            };
+            add(
+                &mut f.allocations,
+                work.created_texture_calls
+                    .saturating_add(work.created_buffer_calls),
+            );
+            add(&mut f.uploaded_bytes, work.total_uploaded_bytes);
+            add(
+                &mut f.draw_calls,
+                _report
+                    .targets
+                    .iter()
+                    .map(|r| _report.draw_calls(r.packet.target()) as u64)
+                    .sum(),
+            );
+            if t.submissions.len() >= 1024 {
+                t.submissions.pop_front();
+            }
+            t.submissions
+                .push_back((key, ticket, nara_telemetry::Measurement::Pending));
+        });
+    }
+    #[cfg(feature = "gpu-resource-stats")]
+    fn publish_completions(&self, _world: &mut World) {
+        nara_app::with_telemetry!({
+            use nara_telemetry::{Measurement::*, ReasonCode};
+            let Some(mut t) = _world.get_resource_mut::<nara_app::RuntimeTelemetry>() else {
+                return;
+            };
+            let t = &mut *t;
+            let epoch = self.context.epoch();
+            while t.submissions.front().is_some_and(|(k, _, _)| {
+                t.history
+                    .front()
+                    .is_none_or(|f| f.key.sequence > k.sequence)
+            }) {
+                t.submissions.pop_front();
+            }
+            let mut changed = Vec::new();
+            for (key, ticket, state) in &mut t.submissions {
+                if *state != Pending {
+                    continue;
+                }
+                let raw = super::SubmissionTicket {
+                    epoch,
+                    serial: ticket.serial,
+                };
+                *state = if ticket.epoch != epoch.get() {
+                    Expired(ReasonCode::EpochReplaced)
+                } else {
+                    self.timing_status(raw)
+                };
+                changed.push(*key);
+                #[cfg(feature = "timestamp-support")]
+                if let Some((_, Some(passes))) = self.gpu_timings_for_submission(raw)
+                    && ticket.epoch == epoch.get()
+                {
+                    let scopes = passes
+                        .scopes()
+                        .flat()
+                        .iter()
+                        .filter_map(|s| {
+                            Some(nara_telemetry::GpuScope {
+                                index: s.index,
+                                parent: s.parent,
+                                name: s.label.into(),
+                                start_ns: s.gpu_start_offset?.as_nanos() as u64,
+                                duration_ns: s.gpu_duration?.as_nanos() as u64,
+                            })
+                        })
+                        .collect();
+                    if t.gpu_details.len() >= 32 {
+                        t.gpu_details.pop_front();
+                    }
+                    t.gpu_details.push_back(nara_telemetry::GpuPassTree {
+                        ticket: *ticket,
+                        frame_key: *key,
+                        gpu_duration_ns: *state,
+                        scopes,
+                        alignment: nara_telemetry::ClockAlignment::EstimatedSubmission,
+                        dropped_scopes: self.timing.as_ref().map_or(0, |p| p.dropped_scopes(raw)),
+                    });
+                }
+            }
+            for key in changed {
+                if let Some(f) = t.history.iter_mut().find(|f| f.key == key) {
+                    let total = t.submissions.iter().filter(|(k, _, _)| *k == key).try_fold(
+                        0u64,
+                        |n, (_, _, s)| match s {
+                            Measured(v) => Ok(n.saturating_add(*v)),
+                            other => Err(*other),
+                        },
+                    );
+                    let next = total.map_or_else(|s| s, Measured);
+                    if f.gpu_ns != next {
+                        t.revision += 1;
+                        f.gpu_ns = next;
+                    }
+                }
+            }
+        });
+    }
     /// Publishes the same ECS snapshot for window and offscreen hosts. A manual host can
     /// call this after a submission attempt and after servicing GPU completion callbacks.
     pub fn publish_telemetry(&self, world: &mut World) {
+        #[cfg(feature = "gpu-resource-stats")]
+        self.publish_completions(world);
         world.init_resource::<GpuTelemetry>();
         world.resource_scope(|world, mut telemetry: nara_ecs::Mut<GpuTelemetry>| {
             telemetry.native_work = self.native_work;
             #[cfg(feature = "timestamp-support")]
             {
-                telemetry.frame_timing = self.latest_gpu_timing();
-                telemetry.pass_timings = self.latest_gpu_pass_timings().cloned();
-                telemetry.counters = self.counters.as_ref().and_then(GpuCounterPool::latest);
+                let exact = self
+                    .native_work
+                    .and_then(|(ticket, _)| self.gpu_timings_for_submission(ticket));
+                telemetry.frame_timing = exact.map(|v| v.0);
+                telemetry.pass_timings = exact.and_then(|v| v.1.cloned());
+                telemetry.counters = self
+                    .counters
+                    .as_ref()
+                    .and_then(GpuCounterPool::latest)
+                    .filter(|c| self.native_work.is_some_and(|(id, _)| id == c.ticket));
             }
             let mut errors = world.get_resource_or_init::<RenderShaderErrors>();
             self.passes.collect_telemetry(&mut telemetry, &mut errors);

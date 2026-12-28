@@ -3,7 +3,9 @@
 mod handshake;
 mod lanes;
 mod launch;
+mod perf;
 mod wire;
+pub use perf::*;
 
 use std::{
     env,

@@ -1309,6 +1309,16 @@ fn lock<T>(mutex: &Mutex<T>) -> std::sync::MutexGuard<'_, T> {
         .unwrap_or_else(std::sync::PoisonError::into_inner)
 }
 
+// A second value in this namespace makes the disabled test build fail if
+// the production TLS declaration ever loses its feature gate.
+#[cfg(all(test, not(feature = "gpu-resource-stats")))]
+const FRAME_WORK: () = ();
+#[cfg(all(test, not(feature = "gpu-resource-stats")))]
+#[test]
+fn disabled_profiler_has_no_frame_work_tls() {
+    let () = FRAME_WORK;
+}
+
 #[cfg(test)]
 #[path = "../../tests/unit/gpu/work.rs"]
 mod tests;

@@ -359,6 +359,7 @@ pub enum DevControlEvent {
     Ready,
     Paused,
     Running,
+    ResumedPolicyPaused,
     Stepped,
     Stopped,
     Rejected { reason: String },
@@ -377,6 +378,7 @@ impl DevControlEvent {
             }
             Self::Paused => vec![1],
             Self::Running => vec![2],
+            Self::ResumedPolicyPaused => vec![10],
             Self::Stepped => vec![3],
             Self::Stopped => vec![4],
             Self::Rejected { reason } => text_payload(5, reason),
@@ -414,6 +416,7 @@ impl DevControlEvent {
             [0] if event => Ok(Self::Ready),
             [1] if ack => Ok(Self::Paused),
             [2] if ack => Ok(Self::Running),
+            [10] if ack => Ok(Self::ResumedPolicyPaused),
             [3] if ack => Ok(Self::Stepped),
             [4] if ack => Ok(Self::Stopped),
             [5, reason @ ..] if ack => Ok(Self::Rejected {
@@ -513,7 +516,12 @@ impl DevTelemetrySample {
             return Err(invalid("expected a development telemetry event"));
         }
         let malformed = || invalid("invalid development telemetry sample");
-        let (frame, remaining) = frame.payload.split_first_chunk().ok_or_else(malformed)?;
+        let payload = if super::PerfSummaryV2::decode(frame).is_some() {
+            &frame.payload[..21]
+        } else {
+            &frame.payload
+        };
+        let (frame, remaining) = payload.split_first_chunk().ok_or_else(malformed)?;
         let (tick, [paused, dt1, dt2, dt3, dt4]) =
             remaining.split_first_chunk().ok_or_else(malformed)?
         else {
