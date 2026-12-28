@@ -62,6 +62,7 @@ pub struct VoiceAdmissionPool {
     history: VecDeque<Decision>,
     summary: AudioVoiceSummary,
     starts: usize,
+    prefetch: Vec<std::sync::Weak<()>>,
 }
 impl VoiceAdmissionPool {
     pub(super) fn has_voice(&self, bus: usize) -> bool {
@@ -79,6 +80,11 @@ impl VoiceAdmissionPool {
     pub fn totals(&self) -> VoicePoolTotals {
         let mut total = VoicePoolTotals {
             voices: self.summary,
+            streaming: self
+                .prefetch
+                .iter()
+                .filter(|p| p.strong_count() > 0)
+                .count(),
             ..Default::default()
         };
         for s in self.active() {
@@ -132,9 +138,7 @@ impl VoiceAdmissionPool {
             group: self.group(bus),
             sim_tick: None,
             render_frame: render.meter().rendered_frame,
-            epoch: crate::AudioEpoch::new(
-                std::num::NonZeroU64::new(render.stamp(0).epoch).unwrap(),
-            ),
+            epoch: render.epoch(),
         }
     }
     fn record(&mut self, d: Decision) {
@@ -293,6 +297,16 @@ impl AudioMixer {
     pub fn voice_totals(&self) -> VoicePoolTotals {
         self.pool.lock().unwrap().totals()
     }
+    pub(crate) fn reserve_music_decoder(&self) -> Result<Arc<()>, AudioError> {
+        let mut pool = self.pool.lock().unwrap();
+        pool.prefetch.retain(|p| p.strong_count() > 0);
+        if pool.totals().streaming >= pool.limits.streams {
+            return Err(AudioError::SoundCapacity(AudioBusId::BGM));
+        }
+        let lease = Arc::new(());
+        pool.prefetch.push(Arc::downgrade(&lease));
+        Ok(lease)
+    }
     pub fn voice_limits(&self) -> VoiceAdmissionLimits {
         self.pool.lock().unwrap().limits
     }
@@ -310,6 +324,34 @@ impl AudioMixer {
         }
         self.pool.lock().unwrap().limits = limits;
         Ok(())
+    }
+    pub(crate) fn decision_group(
+        &self,
+        group: Option<ConcurrencyGroupId>,
+    ) -> (Option<u32>, Option<u32>) {
+        let Some(group) = group else {
+            return (None, None);
+        };
+        let pool = self.pool.lock().unwrap();
+        let limit = pool
+            .rules
+            .values()
+            .filter_map(|r| r.1)
+            .find(|(id, _)| *id == group)
+            .map(|(_, limit)| limit as u32);
+        let active = pool
+            .active()
+            .filter(|s| pool.group(s.bus) == Some(group))
+            .map(|s| s.cost as u32)
+            .sum();
+        (limit, Some(active))
+    }
+    pub(crate) fn annotate_cue(&self, key: crate::AudioCueKey) {
+        let mut pool = self.pool.lock().unwrap();
+        if let Some(last) = pool.history.back_mut() {
+            last.sim_tick = Some(key.sim_tick);
+            last.source = AudioSourceKey(key.source.0 as u64);
+        }
     }
     pub fn voice_decisions(&self) -> Vec<Decision> {
         self.pool.lock().unwrap().history.iter().copied().collect()

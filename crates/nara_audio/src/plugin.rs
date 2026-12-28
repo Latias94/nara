@@ -107,6 +107,8 @@ impl Plugin for AudioPlugin {
             message: error.to_string(),
         })?;
         setup_audio(app.world_mut()?, mixer);
+        app.world_mut()?
+            .init_resource::<nara_app::PlatformLifecycleBridge>();
         app.register_fixed_checkpoint_for_plugin::<crate::AudioPlayer>(AUDIO_PLUGIN_ID)
             .map_err(|error| PluginError::SetupFailed {
                 plugin: AUDIO_PLUGIN_ID,
@@ -155,6 +157,7 @@ impl Plugin for AudioPlugin {
         app.add_systems(
             CoreStage::Last,
             (
+                crate::backend::update_output,
                 crate::music::start_music_deck.in_set(MusicDeckSet::Start),
                 advance_realtime_clock,
                 update_realtime_players.in_set(AudioSpatialSet),

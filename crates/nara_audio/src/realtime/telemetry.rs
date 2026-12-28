@@ -21,7 +21,7 @@ impl MasteringProfile {
 }
 
 pub(super) struct Shared {
-    pub epoch: AtomicU64,
+    pub epoch: std::sync::Arc<AtomicU64>,
     pub plan: AtomicU64,
     pub prepared: AtomicU32,
     pub adopted: AtomicU32,
@@ -42,7 +42,7 @@ pub(super) struct Shared {
 impl Default for Shared {
     fn default() -> Self {
         Self {
-            epoch: AtomicU64::new(1),
+            epoch: AtomicU64::new(1).into(),
             plan: AtomicU64::new(1),
             prepared: AtomicU32::new(0),
             adopted: AtomicU32::new(0),
@@ -103,5 +103,13 @@ impl Meter {
             hard_clip_samples: self.clips.load(Ordering::Relaxed),
             limiter_delay_frames: self.delay.load(Ordering::Relaxed),
         }
+    }
+}
+impl Shared {
+    pub(super) fn output_epoch(&self) -> crate::AudioEpoch {
+        crate::AudioEpoch::new(
+            std::num::NonZeroU64::new(self.epoch.load(std::sync::atomic::Ordering::Acquire))
+                .expect("nonzero output epoch"),
+        )
     }
 }

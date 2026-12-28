@@ -175,6 +175,10 @@ pub struct AudioBusMeter {
 
 #[derive(Debug, thiserror::Error)]
 pub enum AudioError {
+    #[error("browser audio is waiting for a trusted gesture")]
+    PendingGesture,
+    #[error("audio output epoch exhausted")]
+    EpochExhausted,
     #[error(transparent)]
     Graph(#[from] crate::AudioMixError),
     #[error("could not load audio clip ({0})")]
@@ -281,10 +285,15 @@ impl Drop for ExitGuard {
 /// Owns audio output and routes sounds through the SFX, BGM, voice, and custom buses.
 #[derive(Resource)]
 pub struct AudioMixer {
+    pub(crate) music: std::sync::Weak<crate::music::LiveMusic>,
+    pub(crate) rollback: crate::AudioRollbackSnapshot,
+    pub(crate) acoustics: crate::AudioAcousticsSnapshot,
     pool: admission::SharedPool,
     graph_sender: crate::handoff::AudioSender<plan::ActiveGraph>,
     graph: Option<plan::GraphControls>,
-    backend: OutputBackend,
+    pub(crate) backend: OutputBackend,
+    pub(crate) lifecycle: crate::backend::Lifecycle,
+    pub(crate) intents: crate::PendingAudioIntents,
     render: ExitGuard,
     pub(crate) pump: crate::stream::PcmPump,
     active: Arc<AtomicUsize>,
@@ -320,7 +329,7 @@ impl AudioMixer {
             Self::open_device(
                 sends,
                 MasteringProfile::ProductionSafe,
-                1,
+                crate::FIRST_EPOCH,
                 OutputBackend::device,
             )
         }
@@ -332,7 +341,7 @@ impl AudioMixer {
     fn open_device(
         sends: SendPoolConfig,
         profile: MasteringProfile,
-        epoch: u64,
+        epoch: crate::AudioEpoch,
         open: impl FnOnce(MainTrackBuilder, usize) -> Result<OutputBackend, String>,
     ) -> Result<Self, AudioError> {
         sends.validate()?;
@@ -358,14 +367,15 @@ impl AudioMixer {
     /// Creates a mock mixer with a fixed number of available send slots.
     pub fn mock_with_send_pool(sends: SendPoolConfig) -> Result<Self, AudioError> {
         sends.validate()?;
-        let (builder, controls) = Self::main_track(sends, MasteringProfile::Measurement, 1);
+        let (builder, controls) =
+            Self::main_track(sends, MasteringProfile::Measurement, crate::FIRST_EPOCH);
         Self::with_backend(OutputBackend::mock(builder, sends.capacity), controls)
     }
 
     fn main_track(
         config: SendPoolConfig,
         profile: MasteringProfile,
-        epoch: u64,
+        epoch: crate::AudioEpoch,
     ) -> (MainTrackBuilder, MainControls) {
         let mut builder = MainTrackBuilder::new();
         let budget =
@@ -418,12 +428,19 @@ impl AudioMixer {
     ) -> Result<Self, AudioError> {
         let pump = crate::stream::PcmPump::default();
         backend.attach_pump(pump.clone());
+        #[cfg(all(feature = "device", target_arch = "wasm32", target_os = "unknown"))]
+        backend.bind_epoch(controls.control.lock().unwrap().epoch_counter());
         let mut mixer = Self {
+            music: Default::default(),
+            rollback: Default::default(),
+            acoustics: Default::default(),
             pool: Default::default(),
             graph_sender: controls.graph_sender,
             graph: None,
             pump,
             backend,
+            lifecycle: Default::default(),
+            intents: Default::default(),
             render: ExitGuard(controls.control),
             master: controls.master,
             master_limiter: controls.limiter,
@@ -494,6 +511,30 @@ impl AudioMixer {
         self.reap_voices();
     }
 
+    /// Render interleaved stereo samples on a mock output for offline verification.
+    pub fn render_mock_pcm(&mut self, out: &mut [f32]) -> bool {
+        if !self.backend.is_mock() || !out.len().is_multiple_of(2) {
+            return false;
+        }
+        let _ = self.sync_dsp();
+        let renderer = self.backend.mock_renderer();
+        renderer.on_start_processing();
+        for chunk in out.chunks_mut(crate::backend::BLOCK_FRAMES * 2) {
+            self.pump.fill();
+            renderer.process(chunk, 2);
+        }
+        renderer.on_start_processing();
+        self.reap_voices();
+        true
+    }
+    pub fn set_mock_sample_rate(&mut self, rate: u32) -> bool {
+        if !self.backend.is_mock() || !(8000..=192000).contains(&rate) {
+            return false;
+        }
+        self.backend.mock_renderer().on_change_sample_rate(rate);
+        let _ = self.sync_dsp();
+        true
+    }
     /// Supplies elapsed time to the next directly scheduled player update on any
     /// output device. Mock hosts already supply it through advance_mock.
     pub fn advance_logical(&mut self, delta: Duration) {
@@ -514,6 +555,9 @@ impl AudioMixer {
     fn reap_voices(&self) {
         self.render_control().reclaim();
         self.pump.reap();
+    }
+    pub(crate) fn graph_latency_frames(&self) -> u64 {
+        self.graph.as_ref().map_or(0, |g| g.latency_frames as u64)
     }
     pub fn master_meter(&self) -> crate::MasterMeterSnapshot {
         self.render.0.lock().unwrap().meter()
@@ -541,7 +585,7 @@ impl AudioMixer {
             capacity: self.sends.capacity(),
         };
         let profile = self.profile;
-        let epoch = self.render_control().stamp(0).epoch + 1;
+        let epoch = crate::next_epoch(self.audio_epoch()).ok_or(AudioError::EpochExhausted)?;
         drop(self);
         Self::open_device(config, profile, epoch, OutputBackend::device)
     }
@@ -1413,7 +1457,7 @@ mod tests {
         let mut mixer = AudioMixer::open_device(
             SendPoolConfig::default(),
             MasteringProfile::Measurement,
-            1,
+            crate::FIRST_EPOCH,
             |_, _| Err(String::from("no output device")),
         )
         .unwrap();
@@ -1428,7 +1472,8 @@ mod tests {
     #[test]
     fn asynchronous_worklet_rejection_exposes_fallback_and_keeps_voices() {
         let sends = SendPoolConfig::default();
-        let (builder, controls) = AudioMixer::main_track(sends, MasteringProfile::Measurement, 1);
+        let (builder, controls) =
+            AudioMixer::main_track(sends, MasteringProfile::Measurement, crate::FIRST_EPOCH);
         let failure = Arc::new(std::sync::OnceLock::new());
         let backend =
             OutputBackend::starting_web_audio(builder, sends.capacity, Arc::clone(&failure));

@@ -144,6 +144,7 @@ pub type MusicStingerDef = MusicStemDef;
     derive(serde::Serialize, serde::Deserialize),
     serde(deny_unknown_fields)
 )]
+#[derive(Copy)]
 pub struct TempoDef {
     pub bpm_numerator: u32,
     pub bpm_denominator: u32,

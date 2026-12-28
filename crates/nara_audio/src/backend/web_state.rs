@@ -13,8 +13,7 @@ const REBUILD_INTERVAL_MS: f64 = 5_000.0;
 const HEALTHY_MS: f64 = 3_000.0;
 const MAX_REBUILDS: u8 = 3;
 
-#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
-pub(super) struct AudioEpoch(u64);
+pub(super) use crate::AudioEpoch;
 
 pub(super) use crate::AudioContextState as ContextState;
 
@@ -98,7 +97,7 @@ struct Probe {
 impl AudioLifecycle {
     pub(super) fn new() -> Self {
         Self {
-            epoch: AudioEpoch::default(),
+            epoch: crate::FIRST_EPOCH,
             phase: Phase::Opening,
             phase_since: None,
             context: ContextState::Suspended,
@@ -177,7 +176,7 @@ impl AudioLifecycle {
             return None;
         }
         if self.phase == Phase::AwaitingGesture {
-            self.epoch.0 += 1;
+            self.epoch = crate::next_epoch(self.epoch)?;
             self.phase = Phase::Opening;
             return Some(GestureAction::Open(self.epoch));
         }

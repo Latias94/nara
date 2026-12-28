@@ -662,6 +662,9 @@ impl StreamPlayerUpdate<'_, '_> {
             if player.clock_mode != clock_mode {
                 continue;
             }
+            if self.mixer.backend.waiting() && playback.voice.is_none() {
+                continue;
+            }
             playback.update(player, &mut self.mixer, assets);
             if player.despawn_on_finish && playback.state == PlaybackState::Finished {
                 self.commands.entity(entity).try_despawn();

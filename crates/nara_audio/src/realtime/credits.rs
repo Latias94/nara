@@ -66,6 +66,13 @@ impl AudioRenderControl {
         }
     }
 
+    pub fn epoch(&self) -> crate::AudioEpoch {
+        self.shared.output_epoch()
+    }
+    #[cfg(all(feature = "device", target_arch = "wasm32", target_os = "unknown"))]
+    pub(crate) fn epoch_counter(&self) -> std::sync::Arc<std::sync::atomic::AtomicU64> {
+        self.shared.epoch.clone()
+    }
     pub fn stamp(&self, target_frame: u64) -> RenderStamp {
         RenderStamp {
             target_frame,

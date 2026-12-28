@@ -148,6 +148,7 @@ impl VoiceActivity {
 
 pub(crate) struct RoutedVoice<H> {
     pub(crate) handle: H,
+    pub(crate) reconcile: kira::command::CommandWriter<Option<(u32, u32)>>,
     id: crate::VoiceId,
     pause_gate: PauseGate,
     status: Arc<VoiceStatus>,
@@ -321,7 +322,10 @@ impl VoiceSlots {
             .zip(config.spatial_sends.filter(has_wet_send))
             .and_then(|(bus, levels)| bus.voice(levels))
             .unzip();
+        let (reconcile, reader) = kira::command::command_writer_and_reader();
         let sound = RoutedSound {
+            reader,
+            correction: Default::default(),
             sound,
             effect,
             status: status.clone(),
@@ -340,6 +344,7 @@ impl VoiceSlots {
         status.generation.store(id.generation, Ordering::Release);
         pool.commit(decision, config, id, status.clone(), reservation);
         Ok(RoutedVoice {
+            reconcile,
             id,
             handle,
             pause_gate: self.pause_gate.clone(),
@@ -352,6 +357,8 @@ impl VoiceSlots {
 }
 
 struct RoutedSound {
+    reader: kira::command::CommandReader<Option<(u32, u32)>>,
+    correction: crate::rollback::Correction,
     sound: Box<dyn Sound>,
     effect: Option<Box<dyn Effect>>,
     status: Arc<VoiceStatus>,
@@ -370,6 +377,9 @@ impl Sound for RoutedSound {
                 || self.release <= 0.)
     }
     fn on_start_processing(&mut self) {
+        if let Some(update) = self.reader.read() {
+            self.correction.set(update);
+        }
         self.paused = self.status.is_paused(&self.pause_gate);
         self.sound.on_start_processing();
         if let Some(effect) = &mut self.effect {
@@ -397,6 +407,9 @@ impl Sound for RoutedSound {
             out.fill(Frame::ZERO);
         } else {
             self.sound.process(out, dt, info);
+            if self.correction.apply(out) {
+                self.status.end(FINISHED);
+            }
             if let Some(effect) = &mut self.effect {
                 effect.process(out, dt, info);
             }
@@ -410,7 +423,7 @@ impl Sound for RoutedSound {
                 out.fill(Frame::ZERO);
             }
         }
-        if !self.status.active() {
+        if self.status.state.load(Ordering::Relaxed) == STOLEN {
             for frame in out {
                 self.release = (self.release - (dt * 200.) as f32).max(0.);
                 *frame *= self.release;

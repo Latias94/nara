@@ -204,6 +204,18 @@ fn same_block_stereo_linked_minimum_gain_and_aligned_detector() {
         let level = m.meter_snapshot()[&AudioBusId::SFX];
         let gain = 10f32.powf(-12. / 20.);
         assert_eq!(m.sidechain_gain("sfx"), Some(gain));
+        let id = m.sidechain_target_id("voice", "sfx").unwrap();
+        let Some(AudioWhyDecision::SidechainActive {
+            detector_db,
+            threshold_db,
+            gain_reduction_db,
+            ..
+        }) = m.causal_why(id)
+        else {
+            panic!("missing active detector")
+        };
+        assert!(detector_db > threshold_db);
+        assert!((gain_reduction_db - 12.).abs() < 1e-4);
         assert!((level.peak_left - 0.4 * gain).abs() < 1e-5);
         assert_eq!(level.peak_left, level.peak_right);
     }

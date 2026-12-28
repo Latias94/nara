@@ -172,6 +172,7 @@ impl AudioMixer {
         let mut prepared = None;
         let mut controls = BTreeMap::new();
         let mut reductions = BTreeMap::new();
+        let mut detectors = Vec::new();
         // Only the dry bus indices cross the voice/plan boundary. Keep live
         // slots stable and recycle holes without growing the render arena.
         let mut slots = BTreeMap::new();
@@ -196,6 +197,7 @@ impl AudioMixer {
         }
         let count = slots.values().max().copied().unwrap_or_default() + 1;
         if !same {
+            detectors.resize_with(graph.source.sidechains.len(), Arc::default);
             let mut nodes = Vec::with_capacity(graph.names.len());
             for (i, name) in graph.names.iter().enumerate() {
                 let mut effects = vec![];
@@ -217,7 +219,7 @@ impl AudioMixer {
                     tap: None,
                     gains: mix.fader.gains.clone(),
                     direct: Delay::new(plan.inputs[i]),
-                    incoming: plan.routes(&graph, i, &params),
+                    incoming: plan.routes(&graph, i, &params, &detectors),
                     pre: [Frame::ZERO; BLOCK_FRAMES],
                     post: [Frame::ZERO; BLOCK_FRAMES],
                     reduction,
@@ -345,12 +347,14 @@ impl AudioMixer {
         if let Some((updates, active)) = prepared {
             let generation = self.graph.as_ref().map_or(1, |g| g.generation + 1);
             self.graph = Some(GraphControls {
+                latency_frames: plan.latency_frames,
                 exchange,
                 bytes: plan.dsp_bytes,
                 graph,
                 format,
                 updates,
                 reductions,
+                detectors,
                 auxes: controls,
                 generation,
             });
@@ -364,6 +368,48 @@ impl AudioMixer {
     }
     pub fn graph_generation(&self) -> u64 {
         self.graph.as_ref().map_or(0, |g| g.generation)
+    }
+    /// Lookup key for the current graph's explicit sidechain. A new graph invalidates it.
+    pub fn sidechain_target_id(&self, detector: &str, target: &str) -> Option<u64> {
+        let controls = self.graph.as_ref()?;
+        let index = controls
+            .graph
+            .source
+            .sidechains
+            .iter()
+            .position(|s| s.detector == detector && s.target == target)?;
+        // Reserve the upper half of the ID space for graph telemetry.
+        Some((1_u64 << 63) | (controls.generation << 16) | index as u64)
+    }
+    pub(crate) fn sidechain_why(&self, event_id: u64) -> Option<crate::AudioWhyDecision> {
+        let controls = self.graph.as_ref()?;
+        let index = (event_id & 0xffff) as usize;
+        let def = controls.graph.source.sidechains.get(index)?;
+        if self.sidechain_target_id(&def.detector, &def.target)? != event_id {
+            return None;
+        }
+        let sample = controls.detectors[index].load(Ordering::Acquire);
+        let gain = f32::from_bits(sample as u32);
+        if sample == 0 || gain >= 1. {
+            return None;
+        }
+        let db = |v: f32| 20. * v.max(1e-8).log10();
+        let frames = |ms: f32| (ms * controls.format.sample_rate() as f32 / 1000.).round() as u32;
+        let key = |name: &str| {
+            self.buses
+                .get(name)
+                .map(|b| crate::AudioBusKey(b.index as u16))
+        };
+        Some(crate::AudioWhyDecision::SidechainActive {
+            event_id,
+            bus_id: key(&def.target)?,
+            sidechain_bus_id: key(&def.detector)?,
+            threshold_db: def.threshold_db,
+            detector_db: db(f32::from_bits((sample >> 32) as u32)),
+            gain_reduction_db: -db(gain),
+            attack_frames: frames(def.attack_ms),
+            release_frames: frames(def.release_ms),
+        })
     }
     pub fn sidechain_gain(&self, name: &str) -> Option<f32> {
         Some(f32::from_bits(

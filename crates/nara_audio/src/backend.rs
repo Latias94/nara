@@ -14,6 +14,9 @@ use kira::{
 };
 
 use crate::{AudioOutput, stream::PcmPump};
+mod lifecycle;
+pub(crate) mod pending;
+pub(crate) use lifecycle::{Lifecycle, update_output};
 
 #[cfg(all(feature = "device", target_arch = "wasm32", target_os = "unknown"))]
 mod web;
@@ -99,6 +102,38 @@ pub(super) enum OutputBackend {
 }
 
 impl OutputBackend {
+    #[cfg(all(feature = "device", target_arch = "wasm32", target_os = "unknown"))]
+    pub(crate) fn bind_epoch(&mut self, counter: Arc<std::sync::atomic::AtomicU64>) {
+        if let Self::Device { manager, .. } = self {
+            manager.backend_mut().bind_epoch(counter);
+        }
+    }
+    pub(crate) fn recover_web(&mut self) {
+        #[cfg(all(feature = "device", target_arch = "wasm32", target_os = "unknown"))]
+        if let Self::Device { manager, .. } = self {
+            manager.backend_mut().recover();
+        }
+    }
+    pub(crate) fn now_ms(&self) -> u64 {
+        #[cfg(all(feature = "device", target_arch = "wasm32", target_os = "unknown"))]
+        if let Self::Device { monitor, .. } = self {
+            return monitor.now_ms();
+        }
+        0
+    }
+    pub(crate) fn waiting(&self) -> bool {
+        #[cfg(all(feature = "device", target_arch = "wasm32", target_os = "unknown"))]
+        if let Self::Device {
+            monitor,
+            startup_error,
+            ..
+        } = self
+        {
+            return startup_error.get().is_none() && !monitor.ready();
+        }
+        false
+    }
+
     #[cfg(all(
         feature = "device",
         any(
@@ -210,10 +245,20 @@ impl OutputBackend {
         }
     }
 
-    #[cfg(test)]
     pub(super) fn mock_renderer(&mut self) -> &mut Renderer {
-        let Self::Mock(manager) = self else {
-            panic!("expected mock output")
+        let manager = match self {
+            Self::Mock(manager) => manager,
+            #[cfg(any(
+                test,
+                all(
+                    feature = "device",
+                    any(
+                        not(target_family = "wasm"),
+                        all(target_arch = "wasm32", target_os = "unknown")
+                    )
+                )
+            ))]
+            _ => panic!("expected mock output"),
         };
         manager
             .backend_mut()
@@ -224,6 +269,9 @@ impl OutputBackend {
             .unwrap()
     }
 
+    pub(super) fn is_mock(&self) -> bool {
+        matches!(self, Self::Mock(_))
+    }
     pub(super) fn attach_pump(&mut self, pump: PcmPump) {
         match self {
             #[cfg(all(feature = "device", target_arch = "wasm32", target_os = "unknown"))]

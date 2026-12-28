@@ -267,7 +267,11 @@ fn close_timeout_keeps_the_epoch_barrier_even_after_terminal_failure() {
     assert_eq!(lifecycle.pending_timeout(epoch, false, 10_000.0), None);
     assert_eq!(lifecycle.pending_timeout(epoch, true, 20_000.0), None);
     assert_eq!(
-        lifecycle.pending_timeout(AudioEpoch(42), true, 20_000.0 + CLOSE_TIMEOUT_MS),
+        lifecycle.pending_timeout(
+            AudioEpoch::new(std::num::NonZeroU64::new(42).unwrap()),
+            true,
+            20_000.0 + CLOSE_TIMEOUT_MS
+        ),
         None
     );
     assert_eq!(
@@ -289,7 +293,10 @@ fn close_timeout_keeps_the_epoch_barrier_even_after_terminal_failure() {
     );
     assert_eq!(lifecycle.pending_timeout(epoch, true, 30_000.0), None);
     assert_eq!(lifecycle.gesture(true, 30_000.0, 0, true), None);
-    assert!(!lifecycle.close_finished(AudioEpoch(42), true));
+    assert!(!lifecycle.close_finished(
+        AudioEpoch::new(std::num::NonZeroU64::new(42).unwrap()),
+        true
+    ));
     assert!(lifecycle.close_finished(epoch, true));
     assert_eq!(lifecycle.phase, Phase::Closed);
     assert_eq!(lifecycle.gesture(true, 30_001.0, 0, true), None);
@@ -413,7 +420,10 @@ fn replacement_waits_for_the_matching_close_and_a_new_trusted_gesture() {
     assert_eq!(lifecycle.observe(old, true, 30.0, 0, true), None);
     assert!(!lifecycle.attach(old, ContextState::Running));
     assert!(!lifecycle.ready(old, 0.0, 0));
-    assert!(!lifecycle.close_finished(AudioEpoch(10), true));
+    assert!(!lifecycle.close_finished(
+        AudioEpoch::new(std::num::NonZeroU64::new(10).unwrap()),
+        true
+    ));
     assert_eq!(lifecycle.gesture(true, 35.0, 0, true), None);
 
     assert!(lifecycle.close_finished(old, true));

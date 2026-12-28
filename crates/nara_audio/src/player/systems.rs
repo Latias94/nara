@@ -7,6 +7,10 @@ pub fn setup_audio(world: &mut World, mixer: AudioMixer) {
     world.init_resource::<crate::AudioClipPcmTracker>();
     world.init_resource::<AudioDopplerSettings>();
     world.init_resource::<PhysicalVoices>();
+    world.init_resource::<crate::AudioRollbackReconciler>();
+    world.init_resource::<crate::AudioAcousticBudget>();
+    world.init_resource::<crate::AudioAcousticQuality>();
+    world.init_resource::<crate::acoustics::AcousticCache>();
     world.init_resource::<AudioVoiceBudget>();
     world.init_resource::<AudioVoiceDiagnostics>();
     if !world.contains_resource::<DopplerHistory>() {
@@ -119,6 +123,10 @@ impl AudioPlayerUpdate<'_, '_> {
             });
         let zones_active = !simulation && self.mixer.has_reverb_sends();
         let mut zones_resolved = false;
+        let mut wet_sends = 0;
+        if !simulation {
+            self.blends.retain(|id, _| self.players.contains(*id));
+        }
 
         for (
             entity,
@@ -173,6 +181,14 @@ impl AudioPlayerUpdate<'_, '_> {
                     history.sample(entity, pose.translation(), elapsed?)
                 });
             let velocity = velocity.or(estimated.as_ref());
+            // Transient voices need the room impulse at onset. Their route changes
+            // still pass through the renderer's ten millisecond ramp.
+            let reset =
+                !player.looping || playback.seek.is_some() || !self.blends.contains_key(&entity);
+            let delta = match player.clock_mode {
+                Gameplay => gameplay_delta,
+                Realtime => realtime_delta,
+            };
             let settings = |mixer: &AudioMixer| {
                 let attenuation = attenuation.copied().unwrap_or_default();
                 let spatial = if let Some(spatial_3d) = spatial_3d {
@@ -212,12 +228,41 @@ impl AudioPlayerUpdate<'_, '_> {
                     }
                     _ => SpatialSendLevels::default(),
                 };
-                player.voice_settings(
+                let mut sends = sends;
+                if zones_active && spatial_3d.is_some() {
+                    let blend = self.blends.entry(entity).or_default();
+                    crate::spatial::blend_zones(
+                        blend,
+                        &mut sends,
+                        if reset { 1. } else { delta.as_secs_f32() },
+                        self.acoustic_budget.max_zone_sends_per_voice as usize,
+                    );
+                    wet_sends += sends.iter().filter(|s| s.level > 0.).count() as u32;
+                }
+                let mut settings = player.voice_settings(
                     spatial,
                     occlusion.copied().unwrap_or_default(),
                     spatial_3d.and(occlusion_3d),
                     sends,
-                )
+                )?;
+                if !simulation
+                    && let Some(o) = spatial_3d.and(occlusion_3d)
+                    && let Some(&high) = self.acoustic_cache.high.get(&entity)
+                    && high != o.occlusion_factor
+                {
+                    let (_, filter) = AudioOcclusion3d {
+                        occlusion_factor: high,
+                        ..*o
+                    }
+                    .mix();
+                    settings.occlusion = Some(
+                        occlusion
+                            .and_then(|m| m.mix().1)
+                            .filter(|m| m.cutoff_hz < filter.cutoff_hz)
+                            .unwrap_or(filter),
+                    );
+                }
+                Ok(settings)
             };
             let delta = match player.clock_mode {
                 Gameplay => gameplay_delta,
@@ -254,6 +299,14 @@ impl AudioPlayerUpdate<'_, '_> {
             }
         }
         if !simulation {
+            if zones_resolved || clock != Some(Realtime) {
+                self.mixer.acoustics.active_zones = if zones_resolved {
+                    self.resolved_zones.len() as u32
+                } else {
+                    0
+                };
+                self.mixer.acoustics.wet_sends = wet_sends;
+            }
             self.allocate();
         }
         for mode in [Gameplay, Realtime] {

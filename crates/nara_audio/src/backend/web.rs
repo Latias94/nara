@@ -44,6 +44,7 @@ pub(crate) struct WebAudioBackend {
 }
 
 struct Output {
+    epoch_counter: Option<Arc<std::sync::atomic::AtomicU64>>,
     lifecycle: AudioLifecycle,
     rate: u32,
     renderer: Option<Renderer>,
@@ -61,6 +62,22 @@ struct Output {
 pub(crate) struct WebMonitor(SendWrapper<Weak<RefCell<Output>>>);
 
 impl WebMonitor {
+    pub(super) fn now_ms(&self) -> u64 {
+        if self.0.valid()
+            && let Some(owner) = self.0.upgrade()
+            && let Ok(out) = owner.try_borrow()
+        {
+            return out.performance.now() as u64;
+        }
+        0
+    }
+    pub(super) fn ready(&self) -> bool {
+        self.0.valid()
+            && self
+                .0
+                .upgrade()
+                .is_some_and(|owner| owner.try_borrow().is_ok_and(|out| out.lifecycle.can_pump()))
+    }
     pub(super) fn snapshot(
         &self,
         base: crate::AudioBackendDiagnostics,
@@ -83,18 +100,32 @@ impl WebMonitor {
                 .and_then(|c| property(c.audio.as_ref(), name))
                 .and_then(|v| v.as_f64())
                 .filter(|v| v.is_finite() && *v >= 0.0)
-                .unwrap_or(0.0)
         };
-        output.credits.snapshot(
+        let mut snapshot = output.credits.snapshot(
             base,
             state,
             active,
-            latency("baseLatency") + latency("outputLatency"),
-        )
+            latency("baseLatency").unwrap_or(0.) + latency("outputLatency").unwrap_or(0.),
+        );
+        if latency("outputLatency").is_none() {
+            snapshot.estimated_output_latency_ms = None;
+        }
+        snapshot
     }
 }
 
 impl WebAudioBackend {
+    pub(super) fn bind_epoch(&mut self, counter: Arc<std::sync::atomic::AtomicU64>) {
+        self.output.borrow_mut().epoch_counter = Some(counter);
+    }
+    pub(super) fn recover(&mut self) {
+        if self.output.valid()
+            && let Ok(mut out) = self.output.try_borrow_mut()
+        {
+            let epoch = out.lifecycle.epoch();
+            out.fail(&self.output, epoch, "WebAudio output recovery requested");
+        }
+    }
     pub(super) fn monitor(&self) -> WebMonitor {
         WebMonitor(SendWrapper::new(Rc::downgrade(&self.output)))
     }
@@ -165,6 +196,7 @@ impl Backend for WebAudioBackend {
         Ok((
             Self {
                 output: SendWrapper::new(Rc::new(RefCell::new(Output {
+                    epoch_counter: None,
                     lifecycle: AudioLifecycle::new(),
                     rate,
                     renderer: None,
@@ -219,6 +251,9 @@ impl Output {
     fn attach(&mut self, owner: &Owner, epoch: AudioEpoch, context: Context) -> Result<(), String> {
         if !self.lifecycle.attach(epoch, context.state()) {
             return Err("WebAudio rejected a stale context".into());
+        }
+        if let Some(counter) = &self.epoch_counter {
+            counter.store(epoch.get(), std::sync::atomic::Ordering::Release);
         }
         self.credits.begin_epoch();
         let context = &self.context.insert(context).audio;

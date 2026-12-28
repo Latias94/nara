@@ -16,10 +16,20 @@
 //! reads [`nara_scene::spatial::Transform`] and follows the propagated hierarchy.
 //! Static clips and mixer buses share the same implementation for desktop and Web Audio output.
 
+pub mod acoustics;
+pub use acoustics::*;
+pub mod rollback;
+pub use rollback::*;
 mod backend;
+pub use backend::pending::*;
 pub mod realtime;
 mod telemetry;
 pub use nara_app::AudioEpoch;
+const FIRST_EPOCH: AudioEpoch = AudioEpoch::new(std::num::NonZeroU64::MIN);
+#[cfg(any(test, feature = "device"))]
+fn next_epoch(epoch: AudioEpoch) -> Option<AudioEpoch> {
+    epoch.non_zero().checked_add(1).map(AudioEpoch::new)
+}
 pub use telemetry::*;
 mod clip;
 mod codec;
@@ -71,7 +81,7 @@ pub use mixer::{
     ReverbSendConfig, SendPoolConfig, SnapshotLayer, VoiceAdmissionLimits, VoiceAdmissionPool,
     VoicePoolTotals,
 };
-pub use music::{BeatQuantize, MusicClock, MusicDeck, MusicError, MusicStateMix, MusicStemSpec};
+pub use music::*;
 pub use nara_scene::spatial::{
     AudioDopplerSettings, AudioListener3d, AudioReverbZone3d, AudioVelocity3d, SpatialAudio3d,
 };

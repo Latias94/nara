@@ -30,6 +30,30 @@ use crate::{
 use self::decode::{StreamDecoder, StreamInfo};
 use self::transport::StreamSoundHandle;
 
+pub(crate) struct MusicDecoder(cooperative::DecodedWindow);
+impl MusicDecoder {
+    pub(crate) fn open(stream: &AudioStream, start: usize, end: usize) -> Result<Self, AudioError> {
+        if start >= end || end > stream.info.frames {
+            return Err(AudioStreamError::SourceChanged.into());
+        }
+        Ok(Self(cooperative::DecodedWindow::new(
+            open_decoder(stream)?,
+            transport::ReadRange {
+                start,
+                end,
+                loop_start: Some(start),
+            },
+        )?))
+    }
+    pub(crate) fn frame(&mut self, phase: u64) -> Result<kira::Frame, AudioStreamError> {
+        self.0.frame(phase)?.ok_or(AudioStreamError::SourceChanged)
+    }
+}
+impl AudioStream {
+    pub fn frame_count(&self) -> usize {
+        self.info.frames
+    }
+}
 mod cooperative;
 pub(crate) use cooperative::PcmPump;
 mod decode;
@@ -642,6 +666,10 @@ impl AudioMixer {
         options: AudioStreamOptions,
     ) -> Result<StreamPlayback, AudioError> {
         let settings = settings.resolve(stream.info)?.with_options(options)?;
+        if self.backend.waiting() {
+            self.rejected(bus, crate::VoiceDecisionReason::PendingGesture);
+            return Err(AudioError::PendingGesture);
+        }
         let output = (self.output(), self.pump.clone());
         let gain = settings.volume * self.voice_route(bus).map_or(0., |(_, g)| g);
         let decoder = open_decoder(stream)
@@ -660,6 +688,26 @@ impl AudioMixer {
         settings: AudioStreamSettings,
         duration: Duration,
     ) -> Result<(), AudioError> {
+        if self.backend.waiting() {
+            settings.clone().resolve(stream.info)?;
+            self.queue_intent(
+                self.audio_epoch(),
+                crate::PendingAudioIntent {
+                    key: crate::IntentKey {
+                        emitter: crate::AudioSourceId(0),
+                        channel: 0,
+                    },
+                    class: crate::IntentClass::Music,
+                    at_ms: self.backend.now_ms(),
+                    target: crate::IntentTarget::Bgm {
+                        stream: stream.clone(),
+                        settings,
+                        fade: duration,
+                    },
+                },
+            );
+            return Ok(());
+        }
         let mut settings = settings.resolve(stream.info)?;
         settings.fade_in = duration;
         let id = &AudioBusId::BGM;

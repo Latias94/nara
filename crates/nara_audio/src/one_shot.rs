@@ -205,8 +205,10 @@ impl AudioClipBank {
         if self.cooldown_secs > 0.0 {
             self.last_start = Some(mixer.cue_time);
         }
-        if self.max_polyphony.is_some() {
-            self.voices.push(shot.0.activity());
+        if self.max_polyphony.is_some()
+            && let Some(v) = shot.activity()
+        {
+            self.voices.push(v);
         }
         Ok(Some(shot))
     }
@@ -264,7 +266,40 @@ impl AudioClipBank {
 }
 
 /// Observes a one-shot. Dropping it leaves the sound playing on its bus.
-pub struct OneShot(RoutedVoice<StaticSoundHandle>);
+pub struct OneShot(Shot);
+enum Shot {
+    Active(Box<RoutedVoice<StaticSoundHandle>>),
+    Pending(DeferredShot),
+}
+#[derive(Clone, Default)]
+pub(crate) struct DeferredShot(std::sync::Arc<std::sync::Mutex<DeferredState>>);
+#[derive(Default)]
+enum DeferredState {
+    #[default]
+    Waiting,
+    Playing(OneShot),
+    Stopped,
+}
+impl DeferredShot {
+    pub(crate) fn waiting(&self) -> bool {
+        matches!(*self.0.lock().unwrap(), DeferredState::Waiting)
+    }
+    pub(crate) fn realize(&self, shot: OneShot) {
+        let mut state = self.0.lock().unwrap();
+        if matches!(*state, DeferredState::Waiting) {
+            *state = DeferredState::Playing(shot);
+        } else {
+            shot.stop();
+        }
+    }
+    pub(crate) fn cancel(&self) {
+        let mut state = self.0.lock().unwrap();
+        if let DeferredState::Playing(shot) = &*state {
+            shot.stop();
+        }
+        *state = DeferredState::Stopped;
+    }
+}
 
 impl fmt::Debug for OneShot {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
@@ -276,18 +311,59 @@ impl fmt::Debug for OneShot {
 }
 
 impl OneShot {
+    fn activity(&self) -> Option<VoiceActivity> {
+        match &self.0 {
+            Shot::Active(v) => Some(v.activity()),
+            Shot::Pending(_) => None,
+        }
+    }
+    pub(crate) fn reconcile(&mut self, envelope: Option<(u32, u32)>) {
+        match &mut self.0 {
+            Shot::Active(v) => v.reconcile.write(envelope),
+            Shot::Pending(p) => {
+                let mut s = p.0.lock().unwrap();
+                if let DeferredState::Playing(shot) = &mut *s {
+                    shot.reconcile(envelope);
+                } else if envelope.is_some() {
+                    *s = DeferredState::Stopped;
+                }
+            }
+        }
+    }
+    pub(crate) fn live(&self) -> bool {
+        match &self.0 {
+            Shot::Active(v) => v.current(),
+            Shot::Pending(_) => matches!(
+                self.state(),
+                PlaybackState::WaitingForClip | PlaybackState::Playing | PlaybackState::Paused
+            ),
+        }
+    }
     /// Stops this voice and immediately releases its mixer and bank slots.
     pub fn stop(&self) {
-        self.0.stop();
+        match &self.0 {
+            Shot::Active(v) => v.stop(),
+            Shot::Pending(p) => p.cancel(),
+        }
     }
 
     #[must_use]
     pub fn state(&self) -> PlaybackState {
-        if self.0.was_stolen() {
+        let voice = match &self.0 {
+            Shot::Active(v) => v,
+            Shot::Pending(p) => {
+                return match &*p.0.lock().unwrap() {
+                    DeferredState::Waiting => PlaybackState::WaitingForClip,
+                    DeferredState::Stopped => PlaybackState::Stopped,
+                    DeferredState::Playing(s) => s.state(),
+                };
+            }
+        };
+        if voice.was_stolen() {
             PlaybackState::Stopped
-        } else if self.0.handle.state() == KiraPlaybackState::Stopped {
+        } else if voice.handle.state() == KiraPlaybackState::Stopped {
             PlaybackState::Finished
-        } else if self.0.is_paused() {
+        } else if voice.is_paused() {
             PlaybackState::Paused
         } else {
             PlaybackState::Playing
@@ -312,19 +388,62 @@ impl OneShot {
     /// Returns the last published playback position on the audio clock.
     #[must_use]
     pub fn position(&self) -> Duration {
-        Duration::from_secs_f64(self.0.handle.position())
+        match &self.0 {
+            Shot::Active(v) => Duration::from_secs_f64(v.handle.position()),
+            Shot::Pending(p) => match &*p.0.lock().unwrap() {
+                DeferredState::Playing(s) => s.position(),
+                _ => Duration::ZERO,
+            },
+        }
     }
 }
 
 impl AudioMixer {
+    fn start_one_shot(
+        &mut self,
+        clip: &AudioClip,
+        bus: &AudioBusId,
+        settings: VoiceSettings,
+    ) -> Result<OneShot, AudioError> {
+        if self.backend.waiting() {
+            let pending = DeferredShot::default();
+            let now = self.backend.now_ms();
+            if !self
+                .intents
+                .defer(clip, bus, settings, pending.clone(), now)
+            {
+                self.rejected(bus, crate::VoiceDecisionReason::EmitterLimit);
+                return Err(AudioError::SoundCapacity(bus.clone()));
+            }
+            self.record_decision(
+                bus,
+                crate::VoiceDecisionReason::PendingGesture,
+                settings.source,
+                crate::VoiceAdmissionOutcome::Deferred,
+                settings.priority,
+                settings.gain,
+            );
+            return Ok(OneShot(Shot::Pending(pending)));
+        }
+        self.start_sound(clip, bus, settings)
+            .map(|v| OneShot(Shot::Active(Box::new(v))))
+    }
+    pub(crate) fn realize_shot(
+        &mut self,
+        clip: &AudioClip,
+        bus: &AudioBusId,
+        settings: VoiceSettings,
+    ) -> Result<OneShot, AudioError> {
+        self.start_sound(clip, bus, settings)
+            .map(|v| OneShot(Shot::Active(Box::new(v))))
+    }
     /// Starts a non-looping clip immediately at normal volume and pitch.
     pub fn play_one_shot(
         &mut self,
         clip: &AudioClip,
         bus: &AudioBusId,
     ) -> Result<OneShot, AudioError> {
-        self.start_sound(clip, bus, VoiceSettings::default())
-            .map(OneShot)
+        self.start_one_shot(clip, bus, VoiceSettings::default())
     }
 
     /// Plays a clip with variation and priority. On a full bus, the oldest voice among the
@@ -349,7 +468,7 @@ impl AudioMixer {
         let mut random = self.random.clone();
         let pitch = options.pitch + random.between(-1.0, 1.0) * options.pitch_jitter;
         let gain = options.volume + random.between(-1.0, 1.0) * options.volume_jitter;
-        self.start_sound(
+        self.start_one_shot(
             clip,
             &options.bus,
             VoiceSettings {
@@ -360,7 +479,6 @@ impl AudioMixer {
                 ..VoiceSettings::default()
             },
         )
-        .map(OneShot)
         .inspect(|_| self.random = random)
     }
 }

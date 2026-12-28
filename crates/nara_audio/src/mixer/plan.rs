@@ -1,6 +1,6 @@
 use super::{graph::*, *};
 use crate::{MAX_MIXER_DSP_MEMORY_BYTES, SendTapPoint, dsp::DspReservation};
-use std::sync::atomic::AtomicU32;
+use std::sync::atomic::{AtomicU32, AtomicU64};
 
 pub(super) const MAX_LATENCY: usize = 8192;
 pub(super) type Block = [Frame; BLOCK_FRAMES];
@@ -68,6 +68,7 @@ impl AudioMixGraph {
                 .sum::<usize>();
         let scratch = self.names.len() * (size_of::<PlanNode>() + BLOCK_FRAMES * 4 + 2048)
             + self.edges.len() * size_of::<Route>()
+            + self.source.sidechains.len() * size_of::<AtomicU64>()
             + (frames + MAX_LATENCY) * size_of::<Frame>();
         let dsp_bytes = inserts.saturating_add(scratch);
         if dsp_bytes > MAX_MIXER_DSP_MEMORY_BYTES {
@@ -198,6 +199,7 @@ impl AudioMixGraph {
     }
 }
 pub(super) struct Route {
+    pub detector: Option<Arc<AtomicU64>>,
     pub from: usize,
     pub kind: GraphEdgeKind,
     pub index: usize,
@@ -242,6 +244,8 @@ pub(super) struct ActiveGraph {
     pub _memory: DspReservation,
 }
 pub(super) struct GraphControls {
+    pub detectors: Vec<Arc<AtomicU64>>,
+    pub latency_frames: usize,
     pub exchange: Arc<AtomicU32>,
     pub bytes: usize,
     pub graph: AudioMixGraph,
@@ -257,6 +261,7 @@ impl RenderPlan {
         graph: &AudioMixGraph,
         i: usize,
         params: &[Parameters],
+        detectors: &[Arc<AtomicU64>],
     ) -> Vec<Route> {
         graph
             .edges
@@ -284,6 +289,11 @@ impl RenderPlan {
                     self.inputs[i]
                 };
                 Route {
+                    detector: if e.kind == GraphEdgeKind::Sidechain {
+                        detectors.get(e.index).cloned()
+                    } else {
+                        None
+                    },
                     from: e.from,
                     kind: e.kind,
                     index,

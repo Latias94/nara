@@ -22,7 +22,13 @@ pub struct AudioRenderEffect {
 
 impl AudioRenderEffect {
     pub fn install(main: &mut MainTrackBuilder) -> AudioRenderControl {
-        Self::build(main, Routing::default(), MasteringProfile::Measurement, 1).0
+        Self::build(
+            main,
+            Routing::default(),
+            MasteringProfile::Measurement,
+            crate::FIRST_EPOCH,
+        )
+        .0
     }
 
     pub fn install_with_profile(
@@ -32,21 +38,21 @@ impl AudioRenderEffect {
         if let Some(settings) = profile.settings() {
             settings.validate()?;
         }
-        Ok(Self::build(main, Routing::default(), profile, 1).0)
+        Ok(Self::build(main, Routing::default(), profile, crate::FIRST_EPOCH).0)
     }
 
     pub(crate) fn build(
         main: &mut MainTrackBuilder,
         routing: Routing,
         profile: MasteringProfile,
-        epoch: u64,
+        epoch: crate::AudioEpoch,
     ) -> (AudioRenderControl, LookaheadLimiterHandle) {
         let (commands, rx) = RingBuffer::new(COMMAND_CAPACITY);
         let (completed, acks) = RingBuffer::new(COMMAND_CAPACITY);
         let (tx, retired) = RingBuffer::new(RETIREMENT_CAPACITY);
         let (exit, receipt) = RingBuffer::new(1);
         let shared = Arc::new(Shared::default());
-        shared.epoch.store(epoch, Ordering::Relaxed);
+        shared.epoch.store(epoch.get(), Ordering::Relaxed);
         let (limiter, handle) = LookaheadLimiterBuilder::new(profile.settings()).processor();
         let kernel = Kernel {
             commands: rx,
@@ -99,7 +105,7 @@ pub(super) struct Kernel {
     revision: u32,
     frame: u64,
     position: Position,
-    epoch: u64,
+    epoch: crate::AudioEpoch,
     plan: u64,
 }
 
@@ -138,6 +144,9 @@ impl Kernel {
     }
 
     fn ingest(&mut self) {
+        // Context replacement preserves active voices and queued PCM. Commands still
+        // addressed to the retired sink fail the ordinary stamp check.
+        self.epoch = self.shared.output_epoch();
         for _ in 0..COMMANDS_PER_BLOCK {
             let Ok(mut command) = self.commands.pop() else {
                 break;
@@ -178,7 +187,7 @@ impl Kernel {
         if self.scheduled.is_empty() {
             return;
         }
-        let (epoch, plan) = (self.epoch, self.plan);
+        let (epoch, plan) = (self.epoch.get(), self.plan);
         let shared = &self.shared;
         let generations = &self.generations;
         let obsolete = |command: &mut Command| {
@@ -211,7 +220,7 @@ impl Kernel {
 
     fn execute(&mut self, command: Command) {
         let stamp = command.stamp;
-        if stamp.epoch != self.epoch
+        if stamp.epoch != self.epoch.get()
             || stamp.plan_revision != self.plan
             || self.shared.cancelled[command.ticket].load(Ordering::Acquire)
         {
@@ -220,8 +229,10 @@ impl Kernel {
         }
         let mut valid = true;
         match command.op {
-            Op::Invalidate(epoch) if epoch > self.epoch => {
-                self.epoch = epoch;
+            Op::Invalidate(epoch) if epoch > self.epoch.get() => {
+                self.epoch = crate::AudioEpoch::new(
+                    std::num::NonZeroU64::new(epoch).expect("strictly newer epoch"),
+                );
                 for i in 0..VOICES {
                     self.end(i);
                     self.generations[i] = 0;

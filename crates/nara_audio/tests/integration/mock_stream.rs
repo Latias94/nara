@@ -1031,6 +1031,20 @@ fn audio_stream_player_cold_loads_via_segmented_slice_and_releases_backing_on_fi
         SegmentedAssetBackend::new(manifest, transport, SegmentBudgetConfig::wasm_standard());
     let expected_audio_cost =
         SegmentBudgetConfig::resident_product_bytes(cooked_vorbis.len() as u64) as usize;
+    // Exercise the director from a completely cold segment, then restore the cold
+    // fixture for the ECS stream path below.
+    {
+        let mut prefetch = nara_audio::MusicPrefetch::default();
+        let source = RuntimeAssetSource::new(backend.clone());
+        nara_app::tasks::block_on(prefetch.open(&source, AssetProductRef::primary(audio_id)))
+            .unwrap();
+        let mixer = AudioMixer::mock().unwrap();
+        prefetch.prime(&mixer, 0..1280).unwrap();
+        assert_eq!(prefetch.state(), nara_audio::MusicPrefetchState::Ready);
+        assert_eq!(mixer.voice_totals().streaming, 1);
+        assert!(backend.evict_segment(SegmentId(1)));
+    }
+    assert_eq!(backend.budget_used(SegmentMemory::ResidentOutput), 0);
 
     let mut app = App::new();
     app.add_plugins((AssetPlugin, AudioPlugin::mock()))

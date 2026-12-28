@@ -266,6 +266,9 @@ impl AudioPlayback {
 
 impl AudioPlayerUpdate<'_, '_> {
     pub(super) fn allocate(&mut self) {
+        if self.mixer.backend.waiting() {
+            return;
+        }
         // The enabled query is the authoritative set, including custom disabling filters.
         // This also retires handles orphaned by component removal during simulation.
         let players = &self.players;

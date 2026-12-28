@@ -574,6 +574,18 @@ pub(super) fn resolve_reverb_zones<'a>(
     }));
 }
 
+pub(super) fn blend_zones(
+    blend: &mut crate::ZoneBlend<{ crate::MAX_SEND_TRACKS }>,
+    sends: &mut SpatialSendLevels,
+    seconds: f32,
+    limit: usize,
+) {
+    let gains = blend.advance(sends.map(|s| (s.revision, s.level)), seconds, limit);
+    for (i, send) in sends.iter_mut().enumerate() {
+        send.level = gains[i];
+        send.revision = blend.revision(i);
+    }
+}
 pub(super) fn reverb_sends(zones: &[ResolvedReverbZone], emitter: Vec3) -> SpatialSendLevels {
     let mut levels = SpatialSendLevels::default();
     if !emitter.is_finite() {

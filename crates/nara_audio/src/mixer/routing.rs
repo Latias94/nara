@@ -191,6 +191,7 @@ impl ActiveGraph {
             };
             for edge in &mut node.incoming {
                 let src = get(edge.from);
+                let mut detector = 0.0_f32;
                 let pre = edge.kind == GraphEdgeKind::Send(SendTapPoint::PreFader);
                 let target = self
                     .targets
@@ -211,7 +212,9 @@ impl ActiveGraph {
                     }
                     let sample = edge.delay.push(sample);
                     if edge.kind == GraphEdgeKind::Sidechain {
-                        let above = sample.left.abs().max(sample.right.abs()) > p.threshold;
+                        let level = sample.left.abs().max(sample.right.abs());
+                        detector = detector.max(level);
+                        let above = level > p.threshold;
                         let (gain, c) = if above {
                             (p.level, p.attack)
                         } else {
@@ -226,6 +229,13 @@ impl ActiveGraph {
                     } else {
                         buf[j] += sample * p.level;
                     }
+                }
+                if let Some(readout) = &edge.detector {
+                    // Publish this edge's peak and final envelope as one coherent pair.
+                    readout.store(
+                        (u64::from(detector.to_bits()) << 32) | u64::from(edge.envelope.to_bits()),
+                        Ordering::Release,
+                    );
                 }
             }
             if master {
