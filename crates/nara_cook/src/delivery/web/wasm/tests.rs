@@ -166,3 +166,16 @@ fn compressed_variants_round_trip_to_the_same_wasm() {
         .unwrap();
     assert_eq!(decoded, bytes);
 }
+
+#[test]
+fn oversized_html_is_rejected_before_size_rewrite() {
+    let root = tempfile::tempdir().unwrap();
+    let page = root.path().join("index.html");
+    let len = super::super::MAX_HTML_BYTES as u64 + 1;
+    File::create(&page).unwrap().set_len(len).unwrap();
+    assert_eq!(
+        record_wasm_size(root.path(), 1).unwrap_err().kind(),
+        io::ErrorKind::FileTooLarge
+    );
+    assert_eq!(page.metadata().unwrap().len(), len);
+}

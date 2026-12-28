@@ -309,31 +309,52 @@ fn bounded_decode_rejects_a_product_before_reading_its_payload() {
 }
 
 #[test]
-fn kind_limit_rejects_oversized_gameplay_from_the_nic1_header_alone() {
+fn kind_limits_apply_to_primary_and_named_headers_before_payload_io() {
     const LIMIT: usize = 16 * 1024 * 1024;
     let mut stop = || false;
     let mut options = ImportCacheOptions::new(&mut stop);
-    options.product_byte_limit = |kind| (kind == NpakEntryKind::Gameplay).then_some(LIMIT);
-    let product = ImportedBundle::primary_only(
-        bundle(&[]).source_id(),
-        NpakEntryKind::Gameplay,
-        vec![],
-        vec![],
-    );
-    let mut encoded = Vec::new();
-    bundle::write(&mut encoded, &product).unwrap();
-    let length = encoded.len() - 4;
-    encoded[length..].copy_from_slice(&((LIMIT + 1) as u32).to_le_bytes());
-    let mut header = encoded.as_slice();
-    let mut input = PayloadReader::new(&mut header, (encoded.len() + LIMIT + 1) as u64);
-    let error = bundle::read(&mut input, &mut options).unwrap_err();
-    assert_eq!(error.kind(), io::ErrorKind::FileTooLarge);
-    assert_eq!(input.remaining(), (LIMIT + 1) as u64);
-    options
-        .check_product_size(NpakEntryKind::Gameplay, LIMIT)
-        .unwrap();
+    let id = bundle(&[]).source_id();
+    for kind in [NpakEntryKind::Gameplay, NpakEntryKind::AiBundle] {
+        for named in [false, true] {
+            let product = if named {
+                let reference = crate::AssetProductRef::named(id, "extra").unwrap();
+                ImportedBundle::new(
+                    bundle(&[]).primary().clone(),
+                    vec![crate::ImportedProduct::new(reference, kind, vec![], vec![])],
+                )
+                .unwrap()
+            } else {
+                ImportedBundle::primary_only(id, kind, vec![], vec![])
+            };
+            let mut encoded = Vec::new();
+            bundle::write(&mut encoded, &product).unwrap();
+            let length = encoded.len() - 4;
+            encoded[length..].copy_from_slice(&((LIMIT + 1) as u32).to_le_bytes());
+            let mut header = encoded.as_slice();
+            let mut input = PayloadReader::new(&mut header, (encoded.len() + LIMIT + 1) as u64);
+            let error = bundle::read(&mut input, &mut options).unwrap_err();
+            assert_eq!(error.kind(), io::ErrorKind::FileTooLarge);
+            assert_eq!(input.remaining(), (LIMIT + 1) as u64);
+        }
+        options.check_product_size(kind, LIMIT).unwrap();
+    }
     options
         .check_product_size(NpakEntryKind::Raw, LIMIT + 1)
+        .unwrap();
+    options.product_byte_limit = |_| Some(usize::MAX);
+    assert!(
+        options
+            .check_product_size(NpakEntryKind::AiBundle, LIMIT + 1)
+            .is_err()
+    );
+    options.product_byte_limit = |_| Some(5);
+    assert!(
+        options
+            .check_product_size(NpakEntryKind::Gameplay, 6)
+            .is_err()
+    );
+    options
+        .check_product_size(NpakEntryKind::Gameplay, 5)
         .unwrap();
 }
 
@@ -395,4 +416,49 @@ fn dependency_only_products_are_charged_before_allocation() {
     );
     options.max_bytes += 1;
     options.check_bundle(&product).unwrap();
+}
+
+#[test]
+fn filesystem_errors_do_not_masquerade_as_cancellation_or_admission_failure() {
+    let project = tempfile::tempdir().unwrap();
+    let cache = ImportCache::new(project.path()).unwrap().best_effort();
+    for kind in [io::ErrorKind::Interrupted, io::ErrorKind::FileTooLarge] {
+        let mut stop = || false;
+        let mut options = ImportCacheOptions::new(&mut stop);
+        let outcome = cache
+            .publish_with_recovery(&mut options, |_| Err::<(), _>(kind.into()))
+            .unwrap();
+        assert!(outcome.is_none());
+    }
+    assert_eq!(cache.publish_failures(), 2);
+}
+
+#[test]
+fn cancellation_during_l2_publication_is_not_a_best_effort_failure() {
+    let project = tempfile::tempdir().unwrap();
+    let shared = tempfile::tempdir().unwrap();
+    let cache = ImportCache::new(project.path())
+        .unwrap()
+        .best_effort()
+        .with_shared_ddc(SharedDdcConfig::read_write(shared.path().to_owned()));
+    let path = ProjectWorkspaceLayout::new(project.path())
+        .import_cache_dir()
+        .join(key().filename());
+    let mut stop = || path.exists();
+    let mut options = ImportCacheOptions::new(&mut stop);
+    let calls = AtomicUsize::new(0);
+    let result = cache.get_or_insert_bundle_bounded(
+        key(),
+        || {
+            calls.fetch_add(1, Ordering::Relaxed);
+            Ok::<_, io::Error>(bundle(b"data"))
+        },
+        &mut options,
+    );
+    assert!(
+        matches!(result, Err(ImportCacheError::Io(error)) if error.kind() == io::ErrorKind::Interrupted)
+    );
+    assert_eq!(calls.load(Ordering::Relaxed), 1);
+    assert_eq!(cache.stats().l2_writes, 0);
+    assert_eq!(cache.publish_failures(), 0);
 }

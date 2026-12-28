@@ -107,18 +107,15 @@ pub(super) fn stage(
     } else {
         None
     };
-    validate_startup(staging)?;
-    if optimizer_version.is_none() {
-        nara_core::vfs::sync_file_path(&wasm)?;
-    }
-    let bytes = artifact_size(&wasm)?;
+    let validated = validate_startup(staging)?;
+    let bytes = validated.len() as u64;
     record_wasm_size(staging, bytes)?;
     Ok(StagedWasm {
         bytes,
         optimizer_version,
         brotli: compress(
             brotli::CompressorReader::new(
-                File::open(&wasm)?,
+                validated.as_slice(),
                 BUFFER_SIZE,
                 BROTLI_QUALITY,
                 BROTLI_WINDOW,
@@ -127,7 +124,7 @@ pub(super) fn stage(
             stop,
         )?,
         gzip: compress(
-            GzEncoder::new(File::open(&wasm)?, Compression::best()),
+            GzEncoder::new(validated.as_slice(), Compression::best()),
             &staging.join(GZIP_WASM),
             stop,
         )?,
@@ -137,7 +134,7 @@ pub(super) fn stage(
 // The template puts the size before any user-supplied title or boot module.
 fn record_wasm_size(staging: &Path, bytes: u64) -> io::Result<()> {
     let page = staging.join("index.html");
-    let html = fs::read_to_string(&page)?;
+    let html = super::read_text(&page, super::MAX_HTML_BYTES)?;
     fs::write(page, html.replacen("{wasm_bytes}", &bytes.to_string(), 1))
 }
 
@@ -189,15 +186,27 @@ fn optimize(
         Ok((status, ()))
     })?;
     artifact_size(&optimized)?;
-    nara_core::vfs::sync_file_path(&optimized)?;
     fs::rename(optimized, wasm)?;
     Ok(())
 }
 
 pub(super) fn artifact_size(path: &Path) -> Result<u64, DeliveryError> {
-    path.metadata()
+    let limit = if path.ends_with(super::GAME_JS) {
+        super::MAX_JS_BYTES
+    } else {
+        super::MAX_WASM_BYTES
+    };
+    let metadata = fs::symlink_metadata(path)
         .ok()
-        .filter(|metadata| metadata.is_file() && metadata.len() > 0)
+        .filter(|m| !nara_core::fs::is_link(m) && m.is_file() && m.len() > 0);
+    if metadata.as_ref().is_some_and(|m| m.len() > limit as u64) {
+        return Err(io::Error::new(
+            io::ErrorKind::FileTooLarge,
+            format!("{} exceeds {limit} bytes", path.display()),
+        )
+        .into());
+    }
+    metadata
         .map(|metadata| metadata.len())
         .ok_or_else(|| DeliveryError::IncompleteWebBundle(path.to_owned()))
 }
@@ -215,7 +224,6 @@ fn compress(
         check_export_stop(stop)?;
         let count = encoder.read(&mut buffer)?;
         if count == 0 {
-            output.sync_all()?;
             return Ok(bytes);
         }
         output.write_all(&buffer[..count])?;

@@ -903,7 +903,7 @@ fn namx_streaming_links_are_codec_checked_and_only_stream_exclusive_links_bypass
         let deps = mix.audio_dependencies();
         assert_eq!(deps.len(), 1);
         let validate = |deps: &[_]| {
-            crate::external_importer::validate_product_payload(
+            crate::external_importer::response::admit_payload(
                 owner,
                 NpakEntryKind::AudioMix,
                 &bytes,
@@ -944,7 +944,7 @@ fn namx_malformed_external_and_cached_products_use_the_authoring_compiler() {
             error
         );
         assert!(
-            crate::external_importer::validate_product_payload(
+            crate::external_importer::response::admit_payload(
                 owner,
                 NpakEntryKind::AudioMix,
                 &bytes,

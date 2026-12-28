@@ -466,7 +466,7 @@ fn external_htn_uses_dynamic_slot_fact_for_keyed_quota() {
     let bytes = dynamic_target_bundle(TargetKey::Slot(SlotId(1)));
     validate_shipping(&bytes).unwrap();
     #[cfg(feature = "delivery")]
-    crate::external_importer::validate_product_payload(
+    crate::external_importer::response::admit_payload(
         nara_asset::AssetProductRef::primary(meta().id()),
         NpakEntryKind::AiBundle,
         &bytes,
@@ -477,7 +477,7 @@ fn external_htn_uses_dynamic_slot_fact_for_keyed_quota() {
     let fallback_bytes = dynamic_target_bundle(TargetKey::Entity(5));
     validate_shipping(&fallback_bytes).unwrap();
     #[cfg(feature = "delivery")]
-    crate::external_importer::validate_product_payload(
+    crate::external_importer::response::admit_payload(
         nara_asset::AssetProductRef::primary(meta().id()),
         NpakEntryKind::AiBundle,
         &fallback_bytes,

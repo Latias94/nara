@@ -45,10 +45,7 @@ impl Cooker {
             .resolve(source.meta)
             .map_err(|error| source.error(error))?;
         // A host can supply a different adapter under the same ID.
-        if !crate::delivery::stock_importers()?
-            .get(importer)
-            .is_some_and(|stock| std::ptr::addr_eq(adapter, stock))
-        {
+        if !super::importers::is_stock(adapter)? {
             return Ok(None);
         }
         if importer == nara_asset::IMAGE_IMPORTER {
@@ -175,10 +172,15 @@ impl Cooker {
                     ImportCacheError::Io(error) => asset.cache_error(error),
                     ImportCacheError::Produce(error) => asset.import_error(error),
                 }),
-            None => registry
-                .import_with_dependencies(&bytes, &context)
-                .map(|(bundle, dependencies)| (bundle, dependencies, false))
-                .map_err(|error| asset.import_error(error)),
+            None => {
+                let (bundle, dependencies) = registry
+                    .import_with_dependencies(&bytes, &context)
+                    .map_err(|error| asset.import_error(error))?;
+                options
+                    .check_bundle(&bundle)
+                    .map_err(|error| asset.cache_error(error))?;
+                Ok((bundle, dependencies, false))
+            }
         };
         // AssetImporter is 'static. Keep the caller's borrowed cancellation callback
         // on this thread while an external import (including its cache lookup) runs.
@@ -188,6 +190,7 @@ impl Cooker {
             let max_bytes = options.max_bytes;
             let max_entries = options.max_entries;
             let product_byte_limit = options.product_byte_limit;
+            let lock_timeout = options.lock_timeout;
             let shared_ddc = options.shared_ddc.clone();
             let bypass_cache = options.bypass_cache;
             thread::scope(|scope| {
@@ -198,6 +201,7 @@ impl Cooker {
                             .with_optional_shared_ddc(shared_ddc)
                             .with_bypass_cache(bypass_cache);
                     worker_options.product_byte_limit = product_byte_limit;
+                    worker_options.lock_timeout = lock_timeout;
                     import(&mut worker_options)
                 })?;
                 while !worker.is_finished() {
@@ -255,6 +259,7 @@ impl Cooker {
             inputs.record_dependencies(
                 asset.record.path(),
                 asset.id,
+                super::importers::ImportOrigin::capture(adapter, &self.tools)?,
                 adapter.version(),
                 context.target(),
                 dependencies.as_ref(),

@@ -377,3 +377,98 @@ fn rotated_rectangle_preserves_pixel_orientation_in_every_channel() {
         }
     }
 }
+
+#[test]
+fn atlas_preflights_all_channels_including_shadowed_roughness_before_decoding() {
+    let tmp = tempfile::tempdir().unwrap();
+    let req = atlas_request(tmp.path());
+    // Nine individually legal 64 MiB images. Decoding even the first would
+    // instead hit the default 2048 page limit before the cumulative check.
+    let bytes = encode_rgba8_png(4096, 4096, &vec![0; 4096 * 4096 * 4]).unwrap();
+    for name in [
+        "a",
+        "a_normal",
+        "a_emissive",
+        "a_orm",
+        "a_roughness",
+        "b",
+        "b_normal",
+        "b_emissive",
+        "b_orm",
+    ] {
+        fs::write(req.source_dir.join(format!("{name}.png")), &bytes).unwrap();
+    }
+    assert!(
+        matches!(sprite_atlas(&req), Err(SpriteToolError::Oversized(issue)) if issue.code=="nara.atlas.decoded_budget")
+    );
+}
+
+#[test]
+fn same_directory_recovery_precedes_bounded_manifest_scan() {
+    let tmp = tempfile::tempdir().unwrap();
+    let mut req = atlas_request(tmp.path());
+    req.output_dir = req.source_dir.clone();
+    req.dry_run = false;
+    req.overwrite = true;
+    png(&req.source_dir.join("tile.png"), 1, 1, &[255; 4]);
+    let expected = sprite_atlas(&req).unwrap();
+    let plan = req.source_dir.join(".nara-sprite-plan");
+    fs::File::create(&plan).unwrap().set_len(128 << 20).unwrap();
+    assert!(matches!(
+        sprite_atlas(&req),
+        Err(SpriteToolError::Oversized(_))
+    ));
+    fs::write(&plan, r#"{"sprite_targets":["hero.json"]}"#).unwrap();
+    assert_eq!(sprite_atlas(&req).unwrap(), expected);
+    assert!(!plan.exists());
+    fs::File::create(req.source_dir.join("hero.json"))
+        .unwrap()
+        .set_len(128 << 20)
+        .unwrap();
+    assert!(matches!(
+        sprite_atlas(&req),
+        Err(SpriteToolError::Oversized(_))
+    ));
+}
+
+#[test]
+fn atlas_skips_nested_output_and_rejects_linked_input() {
+    let tmp = tempfile::tempdir().unwrap();
+    let mut req = atlas_request(tmp.path());
+    req.output_dir = req.source_dir.join("nested");
+    fs::create_dir(&req.output_dir).unwrap();
+    png(&req.source_dir.join("tile.png"), 1, 1, &[255; 4]);
+    png(&req.output_dir.join("other.png"), 1, 1, &[255; 4]);
+    assert_eq!(sprite_atlas(&req).unwrap().frames.len(), 1);
+    #[cfg(windows)]
+    assert!(
+        std::process::Command::new("cmd.exe")
+            .current_dir(&req.source_dir)
+            .args(["/D", "/C", "mklink", "/J", "linked", "nested"])
+            .output()
+            .unwrap()
+            .status
+            .success()
+    );
+    #[cfg(unix)]
+    std::os::unix::fs::symlink(
+        req.output_dir.join("other.png"),
+        req.source_dir.join("linked.png"),
+    )
+    .unwrap();
+    assert!(matches!(sprite_atlas(&req), Err(SpriteToolError::Io(_))));
+}
+
+#[cfg(windows)]
+#[test]
+fn atlas_rejects_a_symlinked_source_png() {
+    let tmp = tempfile::tempdir().unwrap();
+    let req = atlas_request(tmp.path());
+    let outside = tmp.path().join("outside.png");
+    png(&outside, 1, 1, &[255; 4]);
+    match std::os::windows::fs::symlink_file(outside, req.source_dir.join("tile.png")) {
+        Ok(()) => assert!(matches!(sprite_atlas(&req), Err(SpriteToolError::Io(_)))),
+        Err(error) if error.raw_os_error() == Some(1314) => {} // No symlink privilege.
+        Err(error) => panic!("{error}"),
+    }
+}

@@ -4,13 +4,18 @@ mod publish;
 use publish::publish;
 
 use crate::sprite_atlas::{
-    PbrSpriteAtlasInput, SpriteAtlasInput, SpriteAtlasPackConfig, pack_source_pages,
+    MAX_ATLAS_PAGE_SIDE, MAX_SPRITES, PbrSpriteAtlasInput, SpriteAtlasInput, SpriteAtlasPackConfig,
+    SpriteDecodeBudget, pack_source_pages,
 };
-use nara_asset::image::{ImageAsset, ImageColorSpace};
-use nara_core::Vec2;
+use nara_asset::image::{ImageAsset, ImageColorSpace, ImageDecodeError, inspect_png_dimensions};
+use nara_core::{
+    Vec2,
+    fs::{SafeDir, journal::optional_not_found},
+    vfs::read_bounded,
+};
 use std::{
     collections::{BTreeMap, BTreeSet},
-    fs,
+    io,
     path::{Path, PathBuf},
 };
 
@@ -166,7 +171,17 @@ pub fn sprite_slice(request: &SpriteSliceRequest) -> Result<SpriteSliceReport, S
     {
         return Err(invalid("choose a separate .flipbook.ron output"));
     }
-    let image = read_png(&request.source)?;
+    let parent = request
+        .source
+        .parent()
+        .filter(|p| !p.as_os_str().is_empty())
+        .unwrap_or(Path::new("."));
+    let dir = SafeDir::open_for_lookup(parent)?;
+    let name = request
+        .source
+        .file_name()
+        .ok_or_else(|| invalid("missing PNG filename"))?;
+    let image = SpriteDecodeBudget::default().decode(&png_bytes(&dir, Path::new(name))?)?;
     let (width, height) = (image.extent().width, image.extent().height);
     let rects = slice_rects(width, height, image.pixels(), request.mode)?;
     let mut frames = Vec::with_capacity(rects.len());
@@ -185,6 +200,7 @@ pub fn sprite_slice(request: &SpriteSliceRequest) -> Result<SpriteSliceReport, S
         publish(
             &[(request.output.clone(), flipbook_ron.as_bytes().to_vec())],
             request.overwrite,
+            None,
         )?;
     }
     Ok(SpriteSliceReport {
@@ -199,14 +215,79 @@ fn invalid(message: &str) -> SpriteToolError {
     SpriteToolError::InvalidRequest(message.into())
 }
 
-fn read_png(path: &Path) -> Result<ImageAsset, SpriteToolError> {
-    Ok(ImageAsset::from_png(
-        &nara_core::vfs::read_bounded(
-            &mut fs::File::open(path)?,
-            nara_asset::image::MAX_PNG_BYTES,
-        )?,
-        ImageColorSpace::Srgb,
-    )?)
+// Allow 4 KiB per sprite for pretty JSON, paths and layer names.
+const MAX_MANIFEST_BYTES: usize = MAX_SPRITES * 4096;
+
+fn oversized(name: &str, code: &str, message: &str) -> SpriteToolError {
+    let mut error = issue(code, name, message);
+    error.severity = "error".into();
+    SpriteToolError::Oversized(error)
+}
+
+fn bounded_io(err: io::Error) -> SpriteToolError {
+    if err.kind() == io::ErrorKind::FileTooLarge {
+        oversized("atlas", "input_limit", &err.to_string())
+    } else {
+        err.into()
+    }
+}
+
+fn utf8(name: &std::ffi::OsStr) -> Result<&str, SpriteToolError> {
+    name.to_str()
+        .ok_or_else(|| invalid("sprite names must be UTF-8"))
+}
+
+fn open_relative(root: &SafeDir, path: &Path) -> Result<SafeDir, SpriteToolError> {
+    let mut parts = path.iter();
+    let first = parts
+        .next()
+        .ok_or_else(|| invalid("missing sprite directory"))?;
+    let mut dir = root.open_dir(utf8(first)?)?;
+    for part in parts {
+        dir = dir.open_dir(utf8(part)?)?;
+    }
+    Ok(dir)
+}
+
+fn png_bytes(root: &SafeDir, path: &Path) -> Result<Vec<u8>, SpriteToolError> {
+    let parent = path
+        .parent()
+        .filter(|p| !p.as_os_str().is_empty())
+        .map(|p| open_relative(root, p))
+        .transpose()?;
+    let name = utf8(
+        path.file_name()
+            .ok_or_else(|| invalid("missing sprite name"))?,
+    )?;
+    let mut file = parent.as_ref().unwrap_or(root).open_file(name)?;
+    read_bounded(&mut file, nara_asset::image::MAX_PNG_BYTES).map_err(SpriteToolError::Io)
+}
+
+// The PNG preflight API is exported by image-import, while the accounting
+// and in-memory packer are also available to schema-only builds.
+impl SpriteDecodeBudget {
+    /// Decode a bounded PNG and reserve its pixels. Use a fresh budget after preflight.
+    pub fn decode(&mut self, bytes: &[u8]) -> Result<ImageAsset, ImageDecodeError> {
+        let image = nara_asset::image::decode_png_rgba_within_budget(
+            bytes,
+            ImageColorSpace::Srgb,
+            self.remaining_bytes(),
+        )?;
+        self.reserve(image.extent())?;
+        Ok(image)
+    }
+}
+
+fn decode_error(name: &str, error: ImageDecodeError) -> SpriteToolError {
+    if matches!(error, ImageDecodeError::DecodedTooLarge { .. }) {
+        oversized(
+            name,
+            "decoded_budget",
+            "cumulative RGBA8 input exceeds the atlas budget",
+        )
+    } else {
+        error.into()
+    }
 }
 
 fn slice_rects(
@@ -344,15 +425,12 @@ struct AtlasManifest {
 }
 
 // A filename prefix alone never establishes ownership of source artwork.
-fn generated_pages(root: &Path, stem: &str) -> Result<BTreeSet<String>, SpriteToolError> {
-    let Some(file) = nara_core::fs::journal::optional_not_found(fs::File::open(
-        root.join(format!("{stem}.json")),
-    ))?
-    else {
+fn generated_pages(root: &SafeDir, stem: &str) -> Result<BTreeSet<String>, SpriteToolError> {
+    let Some(mut file) = optional_not_found(root.open_file(&format!("{stem}.json")))? else {
         return Ok(BTreeSet::new());
     };
-    let Ok(manifest) = serde_json::from_reader::<_, AtlasManifest>(std::io::BufReader::new(file))
-    else {
+    let bytes = read_bounded(&mut file, MAX_MANIFEST_BYTES).map_err(bounded_io)?;
+    let Ok(manifest) = serde_json::from_slice::<AtlasManifest>(&bytes) else {
         return Ok(BTreeSet::new());
     };
     let valid_frame = |frame: &SpriteAtlasFrame| {
@@ -367,7 +445,9 @@ fn generated_pages(root: &Path, stem: &str) -> Result<BTreeSet<String>, SpriteTo
                     && y.checked_add(h).is_some_and(|v| v <= height)
             })
     };
-    if manifest.frames.is_empty()
+    if manifest.pages.len() > MAX_SPRITES
+        || manifest.frames.len() > MAX_SPRITES
+        || manifest.frames.is_empty()
         || !manifest.frames.iter().all(valid_frame)
         || !manifest.layers.contains_key("albedo")
     {
@@ -396,70 +476,120 @@ fn generated_pages(root: &Path, stem: &str) -> Result<BTreeSet<String>, SpriteTo
 }
 
 fn scan(
-    root: &Path,
-    output: Option<&Path>,
+    root: &mut SafeDir,
+    output: Option<&SafeDir>,
     generated: &BTreeSet<String>,
 ) -> Result<BTreeMap<String, Sources>, SpriteToolError> {
-    let mut dirs = vec![root.to_owned()];
+    // Keep only the active ancestors' enumerations, not every sibling subtree.
+    let mut dirs = vec![(
+        PathBuf::new(),
+        None::<SafeDir>,
+        root.read_dir()?.into_iter(),
+    )];
     let mut result = BTreeMap::<String, Sources>::new();
-    while let Some(dir) = dirs.pop() {
-        for entry in fs::read_dir(&dir)? {
-            let entry = entry?;
-            let path = entry.path();
-            let kind = entry.file_type()?;
-            if kind.is_dir() && !output.is_some_and(|out| nara_core::vfs::same_path(out, &path)) {
-                dirs.push(path);
-                continue;
-            }
-            if !kind.is_file()
-                || !path
-                    .extension()
-                    .is_some_and(|x| x.eq_ignore_ascii_case("png"))
+    while let Some((dir, handle, entries)) = dirs.last_mut() {
+        let Some(entry) = entries.next() else {
+            dirs.pop();
+            continue;
+        };
+        let path = dir.join(&entry.name);
+        if entry.is_dir {
+            let mut child = handle
+                .as_ref()
+                .unwrap_or(root)
+                .open_dir(utf8(&entry.name)?)?;
+            if let Some(out) = output
+                && out.is_same_directory(&child)?
             {
                 continue;
             }
-            let relative = path
-                .strip_prefix(root)
-                .map_err(|_| invalid("unexpected sprite path"))?
-                .with_extension("");
-            let key = relative
-                .to_str()
-                .ok_or_else(|| invalid("sprite names must be UTF-8"))?
-                .replace('\\', "/");
-            if dir == root
-                && entry
-                    .file_name()
-                    .to_str()
-                    .is_some_and(|name| generated.contains(name))
-            {
-                continue;
-            }
-            let (name, channel) = ["normal", "emissive", "orm", "roughness"]
-                .into_iter()
-                .find_map(|map| {
-                    key.strip_suffix(&format!("_{map}"))
-                        .map(|base| (base, Some(map)))
-                })
-                .unwrap_or((&key, None));
-            let group = result.entry(name.to_owned()).or_default();
-            let old = if let Some(map) = channel {
-                group.maps.insert(map, path)
-            } else {
-                group.albedo.replace(path)
-            };
-            if old.is_some() {
-                return Err(invalid("duplicate sprite or companion name"));
-            }
+            let children = child.read_dir()?;
+            dirs.push((path, Some(child), children.into_iter()));
+            continue;
         }
+        if !path
+            .extension()
+            .is_some_and(|x| x.eq_ignore_ascii_case("png"))
+        {
+            continue;
+        }
+        if dir.as_os_str().is_empty()
+            && entry
+                .name
+                .to_str()
+                .is_some_and(|name| generated.contains(name))
+        {
+            continue;
+        }
+        record_png(&mut result, path)?;
     }
     Ok(result)
 }
 
+fn record_png(
+    result: &mut BTreeMap<String, Sources>,
+    path: PathBuf,
+) -> Result<(), SpriteToolError> {
+    let relative = path.with_extension("");
+    let key = relative
+        .to_str()
+        .ok_or_else(|| invalid("sprite names must be UTF-8"))?
+        .replace('\\', "/");
+    let (name, channel) = ["normal", "emissive", "orm", "roughness"]
+        .into_iter()
+        .find_map(|map| {
+            key.strip_suffix(&format!("_{map}"))
+                .map(|base| (base, Some(map)))
+        })
+        .unwrap_or((&key, None));
+    if result.len() == MAX_SPRITES && !result.contains_key(name) {
+        return Err(oversized(name, "sprite_count", "too many sprites in atlas"));
+    }
+    let group = result.entry(name.to_owned()).or_default();
+    let old = if let Some(map) = channel {
+        group.maps.insert(map, path)
+    } else {
+        group.albedo.replace(path)
+    };
+    if old.is_some() {
+        return Err(invalid("duplicate sprite or companion name"));
+    }
+    Ok(())
+}
+
+#[test]
+fn scan_counts_distinct_sprites_before_any_file_is_opened() {
+    let mut sources = BTreeMap::new();
+    for i in 0..MAX_SPRITES {
+        record_png(&mut sources, format!("sprite{i}.png").into()).unwrap();
+    }
+    record_png(&mut sources, "sprite0_normal.png".into()).unwrap();
+    assert!(
+        matches!(record_png(&mut sources, "extra_orm.png".into()),Err(SpriteToolError::Oversized(issue)) if issue.code == "nara.atlas.sprite_count")
+    );
+    assert_eq!(sources.len(), MAX_SPRITES);
+}
+
 fn inputs(
+    root: &SafeDir,
     sources: BTreeMap<String, Sources>,
     request: &SpriteAtlasRequest,
     hygiene: &mut Vec<AtlasHygieneIssue>,
 ) -> Result<Vec<PbrSpriteAtlasInput>, SpriteToolError> {
+    // Reject an over-budget set before allocating even the first pixel buffer.
+    let mut preflight = SpriteDecodeBudget::default();
+    for (name, group) in &sources {
+        if let Some(source) = &group.albedo {
+            for path in std::iter::once(source).chain(group.maps.values()) {
+                let extent = inspect_png_dimensions(&png_bytes(root, path)?)?;
+                preflight
+                    .reserve(extent)
+                    .map_err(|e| decode_error(name, e))?;
+            }
+        }
+    }
+    // Files can change between passes. The decoder rechecks its own byte buffer.
+    let mut budget = SpriteDecodeBudget::default();
     let mut inputs = Vec::new();
     for (name, group) in sources {
         let Some(source) = group.albedo else {
@@ -473,19 +603,19 @@ fn inputs(
             }
             continue;
         };
-        let image = read_png(&source)?;
+        let image = budget
+            .decode(&png_bytes(root, &source)?)
+            .map_err(|e| decode_error(&name, e))?;
         let size = image.extent();
         if u64::from(size.width.max(size.height))
             + 2 * (u64::from(request.padding) + u64::from(request.extrude))
             > u64::from(request.max_page_size)
         {
-            let mut error = issue(
-                "oversized_page",
+            return Err(oversized(
                 &name,
+                "oversized_page",
                 "sprite including border exceeds the requested page size",
-            );
-            error.severity = "error".into();
-            return Err(SpriteToolError::Oversized(error));
+            ));
         }
         let mut item = PbrSpriteAtlasInput::new(SpriteAtlasInput::new(
             &name,
@@ -493,6 +623,7 @@ fn inputs(
             size.height,
             image.pixels().to_vec(),
         ));
+        drop(image);
         if dirty_edges(&item.albedo) {
             hygiene.push(issue(
                 "alpha_bleed_risk",
@@ -501,7 +632,9 @@ fn inputs(
             ));
         }
         for (role, path) in group.maps {
-            let map = read_png(&path)?;
+            let map = budget
+                .decode(&png_bytes(root, &path)?)
+                .map_err(|e| decode_error(&name, e))?;
             if map.extent() != size {
                 hygiene.push(issue(
                     "companion_dimension_mismatch",
@@ -556,21 +689,23 @@ pub fn sprite_atlas(request: &SpriteAtlasRequest) -> Result<SpriteAtlasReport, S
             "requested page exceeds 4096 pixels",
         ));
     }
-    let root = request.source_dir.canonicalize()?;
-    let output = nara_core::fs::journal::optional_not_found(request.output_dir.canonicalize())?;
+    let mut root = SafeDir::open_root(&request.source_dir)?;
+    let output = optional_not_found(SafeDir::open_root(&request.output_dir))?;
     let same_dir = output
         .as_ref()
-        .is_some_and(|out| nara_core::vfs::same_path(out, &root));
+        .map(|out| out.is_same_directory(&root))
+        .transpose()?
+        .unwrap_or(false);
     let generated = if same_dir {
         // An interrupted publication may have withdrawn the old manifest.
-        publish::recover_before_scan(&root, request.dry_run)?;
+        publish::recover_before_scan(&mut root, request.dry_run).map_err(bounded_io)?;
         generated_pages(&root, stem)?
     } else {
         BTreeSet::new()
     };
-    let sources = scan(&root, output.as_deref(), &generated)?;
-    let inputs = inputs(sources, request, &mut hygiene)?;
-    let side = request.max_page_size.min(8192);
+    let sources = scan(&mut root, output.as_ref(), &generated)?;
+    let inputs = inputs(&root, sources, request, &mut hygiene)?;
+    let side = request.max_page_size.min(MAX_ATLAS_PAGE_SIDE);
     let atlas = pack_source_pages(
         &inputs,
         SpriteAtlasPackConfig {
@@ -650,7 +785,10 @@ pub fn sprite_atlas(request: &SpriteAtlasRequest) -> Result<SpriteAtlasReport, S
         let mut names = Vec::new();
         for (i, page) in images.iter().enumerate() {
             let filename = format!("{stem}_page{i}{suffix}.png");
-            if same_dir && !generated.contains(&filename) && root.join(&filename).try_exists()? {
+            if same_dir
+                && !generated.contains(&filename)
+                && optional_not_found(root.file_entry(&filename))?.is_some()
+            {
                 return Err(invalid(&format!(
                     "atlas output would overwrite source art: {filename}"
                 )));
@@ -665,12 +803,19 @@ pub fn sprite_atlas(request: &SpriteAtlasRequest) -> Result<SpriteAtlasReport, S
     let manifest = serde_json::to_string_pretty(
         &serde_json::json!({"pages":pages,"frames":frames,"layers":layers}),
     )? + "\n";
+    if manifest.len() > MAX_MANIFEST_BYTES {
+        return Err(oversized(
+            stem,
+            "manifest_limit",
+            "atlas manifest exceeds size limit",
+        ));
+    }
     if !request.dry_run {
         files.push((
             request.output_dir.join(format!("{stem}.json")),
             manifest.as_bytes().to_vec(),
         ));
-        publish(&files, request.overwrite)?;
+        publish(&files, request.overwrite, output.as_ref()).map_err(bounded_io)?;
     }
     Ok(SpriteAtlasReport {
         pages,
