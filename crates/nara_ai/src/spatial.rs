@@ -2,7 +2,16 @@ use crate::*;
 use krisix::prelude::*;
 use krisix_spatial::prelude::*;
 
+use std::{collections::BTreeMap, num::NonZeroU16};
+pub(crate) type Portals = BTreeMap<(CellKey, CellKey), NonZeroU16>;
+#[derive(Default, Clone)]
+pub(crate) struct Navigation {
+    pub portals: Portals,
+    pub source: u8,
+    pub next: u64,
+}
 pub struct SpatialAiWorld {
+    pub(crate) navigation: Navigation,
     pub grid: ChunkedGridField<'static>,
     pub flow: FlowField<'static>,
     pub graph: TacticalGraphField<'static>,
@@ -28,6 +37,10 @@ impl SpatialAiWorld {
             eqs.capacity()
         ];
         Self {
+            navigation: Navigation {
+                portals: flow.portals().map(|p| ((p.from, p.to), p.cost)).collect(),
+                ..Default::default()
+            },
             grid,
             flow,
             graph,
@@ -38,6 +51,13 @@ impl SpatialAiWorld {
             edge_budget: u32::MAX,
             query_budget: 1024,
         }
+    }
+    /// Sequence to consume next from the selected navigation publication ring.
+    pub fn nav_pub_next_seq(&self) -> u64 {
+        self.navigation.next
+    }
+    pub fn portals(&self) -> &BTreeMap<(CellKey, CellKey), NonZeroU16> {
+        &self.navigation.portals
     }
     pub fn publish_front(&mut self, tick: Tick) -> Result<(), AiError> {
         let _fp = DeterministicFpGuard::enter();
@@ -129,6 +149,17 @@ impl SpatialAiWorld {
                 let (x, y) = dir.delta();
                 [x as f32, y as f32]
             }
+            Some(FlowNext::Portal(to)) => {
+                let (_, y, x) = self.flow.cell_to_local(cell)?;
+                let (_, v, u) = self.flow.cell_to_local(to)?;
+                let (dx, dy) = ((u as i64 - x as i64) as f32, (v as i64 - y as i64) as f32);
+                let distance = (dx * dx + dy * dy).sqrt();
+                if distance > 0. {
+                    [dx / distance, dy / distance]
+                } else {
+                    [0., if to.floor > cell.floor { 1. } else { -1. }]
+                }
+            }
             _ => [0.; 2],
         };
         let eqs_candidates = v
@@ -178,6 +209,56 @@ impl std::ops::Deref for SpatialEdit<'_> {
     }
 }
 impl SpatialEdit<'_> {
+    #[cfg(any(feature = "nav-2d", feature = "nav-3d"))]
+    pub(crate) fn consumed(&mut self, source: u8, next: u64) {
+        self.0.navigation.source = source;
+        self.0.navigation.next = next;
+    }
+    pub fn upsert_portal(
+        &mut self,
+        from: CellKey,
+        to: CellKey,
+        cost: NonZeroU16,
+    ) -> Result<(), AiError> {
+        let mut next = self.navigation.portals.clone();
+        next.insert((from, to), cost);
+        self.replace_portals(next)
+    }
+    pub fn remove_portal(&mut self, from: CellKey, to: CellKey) -> Result<(), AiError> {
+        let mut next = self.navigation.portals.clone();
+        next.remove(&(from, to));
+        self.replace_portals(next)
+    }
+    /// Replace all directed links in key order. Preflight every failure condition
+    /// before clearing the live field, including revision exhaustion.
+    pub fn replace_portals(
+        &mut self,
+        portals: BTreeMap<(CellKey, CellKey), NonZeroU16>,
+    ) -> Result<(), AiError> {
+        if portals == self.navigation.portals {
+            return Ok(());
+        }
+        let flow = &mut self.0.flow;
+        if portals.len() > usize::from(flow.config().max_portals) {
+            return Err(SpatialError::CapacityExceeded.into());
+        }
+        if portals.keys().any(|&(a, b)| {
+            a == b || flow.cell_to_local(a).is_none() || flow.cell_to_local(b).is_none()
+        }) {
+            return Err(SpatialError::InvalidField.into());
+        }
+        let edits = portals.len() as u64 + u64::from(flow.portals().len() != 0);
+        flow.topology_revision()
+            .0
+            .checked_add(edits)
+            .ok_or(SpatialError::RevisionOverflow)?;
+        flow.clear_portals()?;
+        for (&(from, to), &cost) in &portals {
+            flow.add_portal(FlowPortal { from, to, cost })?;
+        }
+        self.0.navigation.portals = portals;
+        Ok(())
+    }
     pub fn set_cost(&mut self, cell: CellKey, cost: u8) -> Result<(), AiError> {
         self.0.set_cost(cell, cost)
     }

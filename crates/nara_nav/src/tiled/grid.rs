@@ -588,3 +588,7 @@ impl From<hodox::identity::TileCoord> for NavTileCoord {
         Self::new(c.0, c.1)
     }
 }
+#[cfg(feature = "rollback")]
+crate::portable::record!(TileRange, min, max);
+#[cfg(feature = "rollback")]
+crate::portable::record!(SourceBounds, min, max);

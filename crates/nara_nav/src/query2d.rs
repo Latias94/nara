@@ -32,6 +32,8 @@ pub enum NavRaycastOutcome2d {
 /// World-space XY waypoints and the off-mesh segments between them.
 #[derive(Clone, Debug)]
 pub struct NavPath2d {
+    #[cfg(feature = "rollback")]
+    recipe: Option<crate::runtime::Recipe<hodox::verim::DVec2>>,
     pub(crate) corridor: hodox::PathCorridor,
     pub(crate) sequence: u64,
     points: Vec<Vec2>,
@@ -153,7 +155,7 @@ impl NavMesh2dQuery {
         }
         self.origin_translation = translation;
         self.runtime.world.shift_origin(to_h(-translation));
-        self.runtime.record_origin();
+        self.runtime.record_projection_change();
         if let Some(mesh) = &mut self.mesh {
             Arc::make_mut(mesh).translate_origin(delta);
         }
@@ -327,6 +329,7 @@ impl NavMesh2dQuery {
 
     pub fn set_filter(&mut self, filter: NavQueryFilter) {
         if self.filter != filter {
+            self.runtime.record_projection_change();
             self.filter = filter;
             self.filter_revision = Arc::new(());
         }
@@ -470,7 +473,11 @@ impl NavMesh2dQuery {
         }
         self.build_path(
             &self.runtime,
-            self.runtime.pull(&path.corridor)?,
+            self.runtime.pull(
+                &path.corridor,
+                #[cfg(feature = "rollback")]
+                &path.recipe,
+            )?,
             false,
             false,
         )
@@ -479,13 +486,13 @@ impl NavMesh2dQuery {
     fn build_path(
         &self,
         runtime: &crate::runtime::Runtime<hodox::verim::DVec2>,
-        output: hodox::PathOutput2d,
+        output: crate::runtime::Planned<hodox::verim::DVec2>,
         is_partial: bool,
         incident: bool,
     ) -> Option<NavPath2dResult> {
         let mut precise = Vec::new();
         let mut links = Vec::new();
-        for step in output.steps {
+        for step in output.path.steps {
             match step {
                 hodox::NavPathStep::Surface(p) => {
                     let p = from_h(p) + self.origin_translation;
@@ -531,7 +538,9 @@ impl NavMesh2dQuery {
             points: precise.iter().map(|p| p.as_vec2()).collect(),
             precise,
             links,
-            corridor: output.corridor,
+            #[cfg(feature = "rollback")]
+            recipe: Some(output.recipe),
+            corridor: output.path.corridor,
             generation: self.generation.clone(),
             carve_revision: self.carve_revision.clone(),
         };
@@ -652,6 +661,10 @@ impl NavMesh2dQuery {
             .runtime
             .nearest(to_h(p - self.origin_translation), f32::INFINITY, f)?;
         ((from_h(hit.point) + self.origin_translation).as_vec2() == p.as_vec2()).then_some(hit)
+    }
+    /// Admission and area overrides for projecting the committed view in source coordinates.
+    pub fn view_filter(&self) -> hodox::filter::NavQueryFilter {
+        self.runtime.filter(self.filter())
     }
     pub fn view(&self) -> hodox::NavView2d {
         self.runtime.world.view()

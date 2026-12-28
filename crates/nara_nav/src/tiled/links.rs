@@ -79,7 +79,7 @@ impl Links {
         self.incident.get(&face).map_or(0, Vec::len)
     }
 
-    fn insert(&mut self, id: OffMeshLinkId, link: Link) -> Result<(), NavQueryError> {
+    pub(super) fn insert(&mut self, id: OffMeshLinkId, link: Link) -> Result<(), NavQueryError> {
         for face in Self::faces(link.anchors) {
             if let Some(ids) = self.incident.get(&face) {
                 for id in ids {

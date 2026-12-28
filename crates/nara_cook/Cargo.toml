@@ -107,11 +107,6 @@ nara_scene = { workspace = true, features = ["runtime"] }
 nara_ui = { workspace = true, features = ["runtime"] }
 tempfile.workspace = true
 
-# Exercise real filesystem notifications in sandboxed macOS test runs where
-# the system FSEvents service is unavailable. Production keeps its native default.
-[target.'cfg(target_os = "macos")'.dev-dependencies]
-notify = { workspace = true, features = ["macos_kqueue"] }
-
 [[example]]
 name = "cook_pbr_fixture"
 required-features = ["2d", "3d"]

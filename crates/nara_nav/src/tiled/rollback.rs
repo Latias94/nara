@@ -22,6 +22,7 @@ impl TiledNavMesh3d {
             runtime: self.runtime.clone(),
             staged: self.staged.clone(),
             completed: self.completed.clone(),
+            carve_budget: self.carve_budget,
             next_border: self.next_border,
             source_config: self.source_config,
             source_to_local: self.source_to_local,
@@ -63,6 +64,15 @@ impl TiledNavMesh3d {
     ) -> DigestResult {
         digest.push_bytes(&self.runtime.world.digest());
         digest.push_u64(self.next_border);
+        let (count, b) = self.carve_budget;
+        for n in [
+            count,
+            b.max_pieces_per_face,
+            b.max_output_faces,
+            b.max_limbs,
+        ] {
+            digest.push_u64(n as u64);
+        }
         let config = self.source_config;
         for value in [
             config.tile_size,
@@ -199,3 +209,191 @@ mod tests {
         );
     }
 }
+use crate::portable::{
+    PortableNavError::{Bundle, Invalid},
+    Reader, Result as WireResult, Wire, Writer, check, record,
+};
+record!(
+    NavTileConfig,
+    tile_size,
+    tile_border,
+    origin,
+    portal_edge_tolerance,
+    portal_height_tolerance
+);
+record!(NavTileBounds, min, max);
+record!(NavTileCoord, x, z);
+record!(NavTileRevision, coord, generation);
+record!(product::FaceId, tile, triangle);
+record!(links::Link, spec, snap, ready, anchors, policy);
+record!(TileSlot, epoch, loaded);
+record!(TileBatch, items, next_border, revision);
+impl TiledNavMesh3d {
+    pub(crate) fn baker_signature(&self) -> Option<(Option<[u8; 32]>, f32)> {
+        self.baker
+            .as_ref()
+            .map(|b| (b.0.fingerprint(), b.0.obstacle_clearance_height()))
+    }
+    fn grid_spec(&self) -> hodox_cook::TileGridSpec {
+        hodox_cook::TileGridSpec::new(
+            self.source_config.origin.as_dvec2().to_array(),
+            self.source_config.tile_size.into(),
+        )
+    }
+    pub fn portable_checkpoint(&self) -> WireResult<hodox_cook::PortableCheckpoint> {
+        self.runtime.portable_root(None, Some(self.grid_spec()))
+    }
+    pub fn world_digest(&self) -> [u8; 32] {
+        self.runtime.world.digest()
+    }
+    pub(crate) fn bind_installed(&mut self, installed: &Self, r: &Reader<'_>) -> WireResult<()> {
+        if self.source_config != installed.source_config
+            || self.tiles.len() != installed.tiles.len()
+            || self.tiles.iter().any(|(c, t)| {
+                installed
+                    .tiles
+                    .get(c)
+                    .is_none_or(|v| t.mesh.digest() != v.mesh.digest())
+            })
+        {
+            return Err(Bundle);
+        }
+        if self.tiles.is_empty() {
+            self.runtime.verify_binding(r, None)?;
+        } else {
+            let bundle = installed.portable_checkpoint()?.meta.bundle_digest;
+            self.runtime.verify_binding(r, Some(bundle))?;
+            if self.portable_checkpoint()?.meta.bundle_digest != bundle {
+                return Err(Bundle);
+            }
+        }
+        check(self.runtime.profile == installed.runtime.profile || self.tiles.is_empty())?;
+        self.baker = installed.baker.clone();
+        Ok(())
+    }
+}
+impl Wire for TiledNavMesh3d {
+    fn write(&self, w: &mut Writer) -> WireResult<()> {
+        check(self.completed.is_empty())?;
+        w.put(&self.source_config)?;
+        w.put(&self.source_to_local)?;
+        w.put(&self.next_border)?;
+        w.put(&self.carve_budget)?;
+        w.put(&self.baker_generation)?;
+        self.runtime.write_root(w, None, Some(self.grid_spec()))?;
+        w.put(
+            &self
+                .tiles
+                .iter()
+                .map(|(&c, t)| (c, t.clone()))
+                .collect::<BTreeMap<_, _>>(),
+        )?;
+        w.put(&self.staged)?;
+        w.put(&self.links.entries)?;
+        w.put(&self.motions)?;
+        w.put(
+            &self
+                .slots
+                .iter()
+                .map(|(&c, &s)| (c, s))
+                .collect::<BTreeMap<_, _>>(),
+        )?;
+        w.put(&self.dirty)?;
+        w.put(&self.obstacles)?;
+        w.put(&self.filter)?;
+        w.put(&self.identity)?;
+        w.put(&self.filter_revision)?;
+        w.put(&self.tile_revision)?;
+        w.put(&self.surface_revision)?;
+        w.put(&self.surface_publication)?;
+        w.put(&self.surface_changes)?;
+        w.put(&self.baker_signature())
+    }
+    fn read(r: &mut Reader<'_>) -> WireResult<Self> {
+        let mut g = Self::new(r.get()?).map_err(|_| Invalid)?;
+        g.source_to_local = r.get()?;
+        g.next_border = r.get()?;
+        g.carve_budget = r.get()?;
+        g.baker_generation = r.get()?;
+        g.runtime = crate::runtime::Runtime::<hodox::verim::DVec3>::read_root(r)?;
+        check(*g.view().origin() == crate::query::to_h(-g.source_to_local))?;
+        let prepare = |c: NavTileCoord, t: &mut Arc<NavMeshTile3d>| -> WireResult<()> {
+            let bounds = g.source_config.tile_bounds(c).ok_or(Invalid)?;
+            let tile = Arc::make_mut(t);
+            tile.prepare(
+                c,
+                bounds,
+                None,
+                g.source_config.portal_edge_tolerance,
+                DVec3::ZERO,
+            )
+            .map_err(|_| Invalid)?;
+            tile.set_source_to_local(g.source_to_local);
+            Ok(())
+        };
+        let mut tiles = r.get::<BTreeMap<NavTileCoord, Arc<NavMeshTile3d>>>()?;
+        for (&c, t) in &mut tiles {
+            prepare(c, t)?;
+        }
+        g.staged = r.get()?;
+        if let Some(batch) = &mut g.staged {
+            for (&c, t) in &mut batch.items {
+                if let Some(t) = t {
+                    prepare(c, t)?;
+                }
+            }
+        }
+        check(g.staged.is_some() == g.runtime.world.provisional_token().is_some())?;
+        for (c, t) in tiles {
+            g.adjust_costs(&t, true);
+            g.tiles.insert(c, t);
+        }
+        for (id, l) in r.get::<BTreeMap<_, links::Link>>()? {
+            check(g.runtime.ids.contains_key(&id))?;
+            l.spec.validate().map_err(|_| Invalid)?;
+            g.links.insert(id, l).map_err(|_| Invalid)?;
+        }
+        g.motions = r.get()?;
+        check(
+            g.links.entries.len() == g.runtime.ids.len()
+                && g.motions.keys().all(|id| g.runtime.ids.contains_key(id))
+                && g.links.entries.values().all(|link| {
+                    link.snap >= 0.
+                        && link.anchors.iter().all(|a| {
+                            g.tiles.get(&a.face.tile).is_some_and(|t| {
+                                (a.face.triangle as usize) < t.mesh.triangles().len()
+                            })
+                        })
+                }),
+        )?;
+        for (c, s) in r.get::<BTreeMap<_, _>>()? {
+            g.set_slot(c, s);
+        }
+        g.dirty = r.get()?;
+        g.dirty.rebuild(g.source_config);
+        g.obstacles = r.get()?;
+        g.filter = r.get()?;
+        g.identity = r.get()?;
+        g.filter_revision = r.get()?;
+        g.tile_revision = r.get()?;
+        g.surface_revision = r.get()?;
+        g.surface_publication = r.get()?;
+        g.surface_changes = r.get()?;
+        check(
+            g.surface_changes.len() as u64 == g.surface_revision.min(256)
+                && g.surface_revision < u64::MAX
+                && g.surface_changes
+                    .iter()
+                    .rev()
+                    .enumerate()
+                    .all(|(i, (rev, _))| *rev == g.surface_revision - i as u64),
+        )?;
+        Ok(g)
+    }
+}
+record!(
+    hodox::CarveBudget,
+    max_pieces_per_face,
+    max_output_faces,
+    max_limbs
+);

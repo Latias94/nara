@@ -39,9 +39,12 @@ pub fn orient_2d(a: glam::DVec2, b: glam::DVec2, c: glam::DVec2) -> f64 {
     hodox::math::orient_2d([a, b, c].map(|v| v.to_array()))
 }
 
+#[cfg(feature = "rollback")]
+pub mod portable;
 mod repath;
 #[cfg(feature = "rollback")]
 pub mod rollback;
+pub use hodox;
 mod runtime;
 pub use runtime::NavPublication;
 
@@ -80,8 +83,8 @@ pub use grid2d::{
 };
 #[cfg(feature = "3d")]
 pub use query::{
-    LinkDeclaration as OffMeshLinkDeclaration3d, NavMesh3dQuery, NavPath3d, NavPath3dResult,
-    NavPathLink3d, NavRaycastHit3d, NavRaycastOutcome3d,
+    ConnectivityEdit3d, LinkDeclaration as OffMeshLinkDeclaration3d, NavMesh3dQuery, NavPath3d,
+    NavPath3dResult, NavPathLink3d, NavRaycastHit3d, NavRaycastOutcome3d,
 };
 #[cfg(feature = "2d")]
 pub use query2d::{
@@ -176,7 +179,8 @@ use nara_scene::spatial::{OriginRebaseHandlerSet, SpatialConsumerSet, SpatialFix
 struct SolveNavigation;
 
 #[cfg(feature = "3d")]
-/// Registers the cooked asset loader, an initially empty query, and fixed-step navigation.
+/// Installs fixed-step navigation. Install AssetPlugin first for live cooked asset loading.
+/// Networked worlds can install the query directly without any asynchronous asset I/O.
 #[derive(Clone, Copy, Debug, Default)]
 pub struct Nav3dPlugin;
 
@@ -185,8 +189,7 @@ impl Plugin for Nav3dPlugin {
     fn declaration() -> &'static PluginDeclaration {
         const DECLARATION: PluginDeclaration =
             PluginDeclaration::new(PluginId::new("nara.nav.3d"), PluginCategory::Runtime)
-                .with_rollback_compatibility(nara_app::RollbackCompatibility::Checkpointable)
-                .requires_plugins(&[nara_asset::ASSET_PLUGIN_ID]);
+                .with_rollback_compatibility(nara_app::RollbackCompatibility::Checkpointable);
         &DECLARATION
     }
 
@@ -194,21 +197,23 @@ impl Plugin for Nav3dPlugin {
         app.register_required_components::<NavObstacle3d, nara_scene::spatial::Transform>(
             Nav3dPlugin::declaration().id,
         )?;
-        app.register_asset_loader(NavMesh3dLoader)?
-            .init_resource::<NavMesh3dQuery>()?
-            .add_systems(
-                CoreStage::TaskUpdate,
-                query::refresh_bound_mesh
-                    .after(origin::sync_navigation)
-                    .in_set(AssetLoadSet::Refresh),
-            )?
-            .add_systems(
-                CoreStage::FixedUpdate,
-                query::refresh_bound_mesh
-                    .after(origin::sync_navigation)
-                    .before(SolveNavigation)
-                    .in_set(Nav3dUpdateSet),
-            )?;
+        app.init_resource::<NavMesh3dQuery>()?;
+        if app.has_plugin(nara_asset::ASSET_PLUGIN_ID) {
+            app.register_asset_loader(NavMesh3dLoader)?
+                .add_systems(
+                    CoreStage::TaskUpdate,
+                    query::refresh_bound_mesh
+                        .after(origin::sync_navigation)
+                        .in_set(AssetLoadSet::Refresh),
+                )?
+                .add_systems(
+                    CoreStage::FixedUpdate,
+                    query::refresh_bound_mesh
+                        .after(origin::sync_navigation)
+                        .before(SolveNavigation)
+                        .in_set(Nav3dUpdateSet),
+                )?;
+        }
         if !app.has_plugin(TiledNavMesh3dPlugin::declaration().id) {
             install_steering(app)?;
         }
@@ -307,7 +312,8 @@ impl AssetLoader for NavMesh3dLoader {
 struct Nav2dRollbackGuard;
 
 #[cfg(feature = "2d")]
-/// Installs typed cooked XY loading and fixed-step steering.
+/// Installs fixed-step XY steering. Install AssetPlugin first for live cooked asset loading.
+/// Networked worlds can install the query directly without any asynchronous asset I/O.
 #[derive(Clone, Copy, Debug, Default)]
 pub struct Nav2dPlugin;
 
@@ -316,14 +322,26 @@ impl Plugin for Nav2dPlugin {
     fn declaration() -> &'static PluginDeclaration {
         const DECLARATION: PluginDeclaration =
             PluginDeclaration::new(PluginId::new("nara.nav.2d"), PluginCategory::Runtime)
-                .with_rollback_compatibility(nara_app::RollbackCompatibility::Checkpointable)
-                .requires_plugins(&[nara_asset::ASSET_PLUGIN_ID]);
+                .with_rollback_compatibility(nara_app::RollbackCompatibility::Checkpointable);
         &DECLARATION
     }
 
     fn build(&self, app: &mut App) -> Result<(), PluginError> {
-        app.register_asset_loader(NavMesh2dLoader)?
-            .init_resource::<NavMesh2dQuery>()?
+        if app.has_plugin(nara_asset::ASSET_PLUGIN_ID) {
+            app.register_asset_loader(NavMesh2dLoader)?
+                .add_systems(
+                    CoreStage::TaskUpdate,
+                    query2d::refresh_bound_mesh.in_set(AssetLoadSet::Refresh),
+                )?
+                .add_systems(
+                    CoreStage::FixedUpdate,
+                    query2d::refresh_bound_mesh
+                        .after(origin2d::sync_navigation)
+                        .before(steering2d::update)
+                        .in_set(Nav2dUpdateSet),
+                )?;
+        }
+        app.init_resource::<NavMesh2dQuery>()?
             .init_resource::<NavRepathConfig>()?
             .init_resource::<repath::RepathLatch>()?
             .init_resource::<NavStepMetrics2d>()?
@@ -345,16 +363,8 @@ impl Plugin for Nav2dPlugin {
                     .before(SpatialFixedSet::Nav3d),
             )?
             .add_systems(
-                CoreStage::TaskUpdate,
-                query2d::refresh_bound_mesh.in_set(AssetLoadSet::Refresh),
-            )?
-            .add_systems(
                 CoreStage::FixedUpdate,
-                (
-                    origin2d::sync_navigation,
-                    query2d::refresh_bound_mesh,
-                    steering2d::update,
-                )
+                (origin2d::sync_navigation, steering2d::update)
                     .chain()
                     .in_set(Nav2dUpdateSet),
             )?;

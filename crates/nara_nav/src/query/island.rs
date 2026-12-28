@@ -156,7 +156,11 @@ impl NavMesh3dQuery {
         }
         NavPath3d::from_output(
             &self.runtime,
-            self.runtime.pull(&path.corridor)?,
+            self.runtime.pull(
+                &path.corridor,
+                #[cfg(feature = "rollback")]
+                &path.recipe,
+            )?,
             self.source_to_local,
             surface.generation.clone(),
             |id| self.off_mesh_link_revision(id),

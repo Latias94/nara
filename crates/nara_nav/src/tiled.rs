@@ -49,6 +49,7 @@ pub struct NavTileRevision {
 #[component(on_insert = crate::origin::sync_inserted_grid)]
 pub struct TiledNavMesh3d {
     pub(crate) runtime: crate::runtime::Runtime<hodox::verim::DVec3>,
+    carve_budget: (usize, hodox::CarveBudget),
     next_border: u64,
     staged: Option<TileBatch>,
     // Host products may complete between ticks. Readers only see the committed world.
@@ -101,7 +102,7 @@ impl TiledNavMesh3d {
         self.runtime
             .world
             .shift_origin(crate::query::to_h(-translation));
-        self.runtime.record_origin();
+        self.runtime.record_projection_change();
         self.source_to_local = translation;
         for tile in self.tiles.values_mut() {
             Arc::make_mut(tile).set_source_to_local(translation);
@@ -118,6 +119,7 @@ impl TiledNavMesh3d {
     fn empty(config: NavTileConfig) -> Self {
         Self {
             runtime: Default::default(),
+            carve_budget: (32, Default::default()),
             next_border: 0,
             staged: None,
             completed: BTreeMap::new(),
@@ -289,6 +291,7 @@ impl TiledNavMesh3d {
 
     pub fn set_filter(&mut self, filter: NavQueryFilter) {
         if self.filter != filter {
+            self.runtime.record_projection_change();
             self.filter = filter;
             self.filter_revision = Arc::new(());
         }
@@ -484,12 +487,8 @@ impl TiledNavMesh3d {
                 input_to_source,
             )?;
             tile.set_source_to_local(self.source_to_local);
-            static NEXT_PUBLICATION: AtomicU64 = AtomicU64::new(1);
-            tile.publication = NEXT_PUBLICATION
-                .try_update(Ordering::Relaxed, Ordering::Relaxed, |next| {
-                    next.checked_add(1)
-                })
-                .map_err(|_| NavTileError::GenerationExhausted(coord))?;
+            tile.publication =
+                fresh_publication().ok_or(NavTileError::GenerationExhausted(coord))?;
             tile.generation = generation;
             tile.obstacle_revision = obstacle_revision;
         }
@@ -583,7 +582,19 @@ struct TileBatch {
     revision: u64,
 }
 impl TiledNavMesh3d {
-    pub(crate) fn prepare_batch(
+    /// Zero tile allowance keeps immediate masks active without spending rebuild work.
+    pub fn set_carve_budget(&mut self, tiles: usize, limits: hodox::CarveBudget) {
+        self.carve_budget = (tiles, limits);
+    }
+    /// Source-space footprint, including the portion removed by a replacement or a carve.
+    pub fn source_tile_bounds(&self, coord: NavTileCoord) -> Option<NavTileBounds> {
+        self.source_config.tile_bounds(coord)
+    }
+    /// Read the staged product without exposing it to normal queries or steering.
+    pub fn provisional_view(&self) -> Option<hodox::NavView3d> {
+        self.runtime.world.provisional_view()
+    }
+    pub fn prepare_batch(
         &mut self,
         tiles: impl IntoIterator<Item = (NavTileCoord, NavMeshTile3d)>,
         owner: hodox::TileOwner,
@@ -609,7 +620,8 @@ impl TiledNavMesh3d {
         });
         Ok(())
     }
-    pub(crate) fn decide_batch(&mut self, accept: bool) -> Result<(), hodox::TransactionError> {
+    /// Resolve the currently staged batch for a synchronous owner.
+    pub fn decide_batch(&mut self, accept: bool) -> Result<(), hodox::TransactionError> {
         self.runtime.decide(accept)?;
         let batch = self.staged.take().expect("paired provisional resources");
         if accept {
@@ -635,8 +647,7 @@ impl TiledNavMesh3d {
         }
         Ok(())
     }
-    #[cfg(feature = "scene-runtime")]
-    pub(crate) fn retire_owned(&mut self, coord: NavTileCoord, owner: hodox::TileOwner) -> bool {
+    pub fn retire_owned(&mut self, coord: NavTileCoord, owner: hodox::TileOwner) -> bool {
         let matched = self.view().tile_owner(coord.into()) == Some(owner);
         let mut tx = self.runtime.tx();
         tx.retire_tile(coord.into(), owner);
@@ -689,4 +700,11 @@ fn cancellation_retains_safety_and_retirement_checks_the_owner() {
     grid.decide_batch(true).unwrap();
     assert!(!grid.retire_owned(coord, old));
     assert_eq!(grid.view().tile_owner(coord.into()), Some(new));
+}
+
+pub(crate) fn fresh_publication() -> Option<u64> {
+    static NEXT_PUBLICATION: AtomicU64 = AtomicU64::new(1);
+    NEXT_PUBLICATION
+        .try_update(Ordering::Relaxed, Ordering::Relaxed, |n| n.checked_add(1))
+        .ok()
 }

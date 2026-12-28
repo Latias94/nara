@@ -341,3 +341,67 @@ impl DirtyNavTiles {
         self.delayed.remove(&(entry.ready_at, coord));
     }
 }
+#[cfg(feature = "rollback")]
+mod portable {
+    use super::*;
+    use crate::portable::{Reader, Result, Wire, Writer, check, record};
+    record!(
+        PendingTile,
+        epoch,
+        generation,
+        local_to_source,
+        footprint,
+        local_footprint,
+        sequence,
+        enqueued_at,
+        ready_at,
+        retries
+    );
+    impl Wire for DirtyNavTiles {
+        fn write(&self, w: &mut Writer) -> Result<()> {
+            w.put(&self.frame)?;
+            w.put(&self.last_fixed_tick)?;
+            w.put(&self.source_to_local)?;
+            for map in [&self.pending, &self.running] {
+                w.put(
+                    &map.iter()
+                        .map(|(&k, &v)| (k, v))
+                        .collect::<std::collections::BTreeMap<_, _>>(),
+                )?;
+            }
+            Ok(())
+        }
+        fn read(r: &mut Reader<'_>) -> Result<Self> {
+            let frame = r.get()?;
+            check(frame < u64::MAX - 64)?;
+            Ok(Self {
+                frame,
+                last_fixed_tick: r.get()?,
+                source_to_local: r.get()?,
+                pending: r
+                    .get::<std::collections::BTreeMap<_, _>>()?
+                    .into_iter()
+                    .collect(),
+                running: r
+                    .get::<std::collections::BTreeMap<_, _>>()?
+                    .into_iter()
+                    .collect(),
+                ..Default::default()
+            })
+        }
+    }
+}
+#[cfg(feature = "rollback")]
+impl DirtyNavTiles {
+    pub(super) fn rebuild(&mut self, config: NavTileConfig) {
+        for (c, e) in self.pending.clone() {
+            if !self.running.contains_key(&c) {
+                if e.ready_at > self.frame {
+                    self.delayed.insert((e.ready_at, c));
+                } else {
+                    self.ready(c, config, e)
+                }
+            }
+        }
+    }
+}

@@ -165,7 +165,13 @@ impl AiSnapshot {
         for (kind, payload) in parts {
             writer.push(kind, 1, SectionFlags::REQUIRED, &payload)?;
         }
-        let bytes = writer.finish()?;
+        Self::from_bytes(writer.finish()?)
+    }
+    /// Pack a bounded KRISIXCP frame. Restore validates the envelope and all runtime bindings.
+    pub fn from_bytes(bytes: &[u8]) -> Result<Self, AiError> {
+        if bytes.len() as u64 > WireLimits::default().max_bytes {
+            return Err(WireError::LimitExceeded.into());
+        }
         let payload_words = bytes
             .chunks(8)
             .map(|c| {
@@ -176,7 +182,10 @@ impl AiSnapshot {
             .collect();
         Ok(Self {
             payload_words,
-            payload_byte_len: bytes.len() as u32,
+            payload_byte_len: bytes
+                .len()
+                .try_into()
+                .map_err(|_| WireError::LimitExceeded)?,
         })
     }
     pub fn bytes(&self) -> Result<Vec<u8>, AiError> {
@@ -265,6 +274,17 @@ impl AiSnapshot {
         // both storage dimensions and retain headroom before wire token creation.
         #[cfg(feature = "spatial")]
         let spatial = if let Some(s) = &mut rt.spatial {
+            // Validate the redundant HOST table against the prepared wire field before publishing either.
+            let payload = required(&v, SectionKind::SPATIAL_FLOW_FIELD)?;
+            let mut probe = krisix_spatial::prelude::FlowField::new_owned(s.flow.config())?;
+            restore_flow_wire(&mut probe, payload)?;
+            if probe.portals().len() != host.navigation.portals.len()
+                || probe
+                    .portals()
+                    .any(|p| host.navigation.portals.get(&(p.from, p.to)) != Some(&p.cost))
+            {
+                return Err(AiError::InvalidSnapshot);
+            }
             let f = slot.fields.as_mut().ok_or(AiError::InvalidSnapshot)?;
             f.graph = s.graph.alloc_snapshot();
             f.eqs = s.eqs.alloc_snapshot();
@@ -373,7 +393,40 @@ fn decode_host(data: &[u8], _rt: &AiRuntime) -> Result<HostState, AiError> {
         });
     }
     #[cfg(feature = "spatial")]
-    if _rt.spatial.is_some() {
+    if let Some(s) = &_rt.spatial {
+        let nav = &mut host.navigation;
+        nav.source = r.u8()?;
+        nav.next = r.u64()?;
+        let count = r.count()?;
+        if nav.source > 3
+            || (nav.source == 0 && nav.next != 0)
+            || count > usize::from(s.flow.config().max_portals)
+        {
+            return Err(AiError::InvalidSnapshot);
+        }
+        for _ in 0..count {
+            let mut cell = || -> Result<CellKey, WireError> {
+                Ok(CellKey {
+                    chunk_x: r.u32()? as i32,
+                    chunk_y: r.u32()? as i32,
+                    floor: r.u16()?,
+                    local_x: r.u16()?,
+                    local_y: r.u16()?,
+                })
+            };
+            let pair = (cell()?, cell()?);
+            if nav
+                .portals
+                .last_key_value()
+                .is_some_and(|(&last, _)| last >= pair)
+            {
+                return Err(AiError::InvalidSnapshot);
+            }
+            nav.portals.insert(
+                pair,
+                std::num::NonZeroU16::new(r.u16()?).ok_or(AiError::InvalidSnapshot)?,
+            );
+        }
         host.budgets = Some([r.u32()?, r.u32()?, r.u32()?, r.u32()?]);
     }
     #[cfg(feature = "crowd")]

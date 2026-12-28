@@ -23,13 +23,31 @@ thread_local! {
 /// rebuild from the committed view before consuming further changes.
 pub type NavPublication = (u64, u64, NavChangeSet, PortalDelta);
 #[derive(Debug, Default, Clone)]
-pub(crate) struct History {
+pub(crate) struct History<V> {
+    #[cfg(feature = "rollback")]
+    pub roots: Arc<VecDeque<Option<RootPair<V>>>>,
+    pub dimension: std::marker::PhantomData<V>,
     pub tick: u64,
     pub seq: u64,
     pub log: Arc<VecDeque<NavPublication>>,
 }
-impl History {
-    pub fn record(&mut self, (changes, delta): (NavChangeSet, PortalDelta)) {
+#[cfg(feature = "rollback")]
+type RootPair<V> = (Arc<hodox::NavSnapshot<V>>, Arc<hodox::NavSnapshot<V>>);
+impl<V: SurfacePoint> History<V> {
+    pub fn record(
+        &mut self,
+        (changes, delta): (NavChangeSet, PortalDelta),
+        _before: Arc<hodox::NavSnapshot<V>>,
+        _after: &NavWorld<V>,
+    ) {
+        #[cfg(feature = "rollback")]
+        {
+            let roots = Arc::make_mut(&mut self.roots);
+            if roots.len() == 1024 {
+                roots.pop_front();
+            }
+            roots.push_back((!delta.1.is_empty()).then(|| (_before, _after.capture())));
+        }
         let log = Arc::make_mut(&mut self.log);
         if log.len() == 1024 {
             log.pop_front();
@@ -39,21 +57,21 @@ impl History {
     }
 }
 #[derive(Debug, Clone)]
-struct PolicyEdit<V> {
-    tick: u64,
-    before: Arc<hodox::NavSnapshot<V>>,
-    after: Arc<hodox::NavSnapshot<V>>,
-    key: LinkId,
-    previous: hodox::filter::OffMeshLinkPolicy,
+pub(crate) struct PolicyEdit<V> {
+    pub(crate) tick: u64,
+    pub(crate) before: Arc<hodox::NavSnapshot<V>>,
+    pub(crate) after: Arc<hodox::NavSnapshot<V>>,
+    pub(crate) key: LinkId,
+    pub(crate) previous: hodox::filter::OffMeshLinkPolicy,
 }
 #[derive(Debug)]
 pub(crate) struct Runtime<V: SurfacePoint> {
     pub world: NavWorld<V>,
-    pub history: History,
+    pub history: History<V>,
     pub ids: BTreeMap<OffMeshLinkId, LinkId>,
     pub profile: AgentProfile,
-    obstacles: Vec<hodox::DynamicObstacle<V>>,
-    policy_edit: Option<PolicyEdit<V>>,
+    pub(crate) obstacles: Vec<hodox::DynamicObstacle<V>>,
+    pub(crate) policy_edit: Option<PolicyEdit<V>>,
 }
 impl<V: SurfacePoint> Default for Runtime<V> {
     fn default() -> Self {
@@ -89,6 +107,35 @@ impl From<OffMeshLinkPolicy> for hodox::filter::OffMeshLinkPolicy {
             OffMeshLinkPolicy::Closed => Self::Closed,
             OffMeshLinkPolicy::DrainOnly => Self::DrainOnly,
         }
+    }
+}
+pub(crate) struct Planned<V> {
+    pub path: PathOutput<V>,
+    #[cfg(feature = "rollback")]
+    pub recipe: Recipe<V>,
+}
+/// Re-run the original request against its immutable root, then consume the
+/// recorded prefix. The private funnel dependencies never cross the wire.
+#[cfg(feature = "rollback")]
+#[derive(Debug, Clone)]
+pub(crate) struct Recipe<V> {
+    pub root: Arc<hodox::NavSnapshot<V>>,
+    pub profile: AgentProfile,
+    pub start: SurfaceLocation<V>,
+    pub goal: V,
+    pub end: Option<SurfaceLocation<V>>,
+    pub filter: NavQueryFilter,
+    pub partial: bool,
+}
+#[cfg(feature = "rollback")]
+impl<V: PartialEq> PartialEq for Recipe<V> {
+    fn eq(&self, other: &Self) -> bool {
+        self.start == other.start
+            && self.goal == other.goal
+            && self.end == other.end
+            && self.filter == other.filter
+            && self.partial == other.partial
+            && self.profile == other.profile
     }
 }
 impl<V: SurfacePoint> Runtime<V> {
@@ -145,40 +192,49 @@ impl<V: SurfacePoint> Runtime<V> {
             })
             .collect();
         self.history = previous.history.clone();
-        self.history.record((
-            NavChangeSet {
-                admission: view.admission_revision(),
-                topology: view.topology_revision(),
-                pose: view.pose_revision(),
-                moved: Vec::new(),
-                tiles: keys.iter().filter(|k| k.0.0 == 0).map(|k| k.1).collect(),
-                tile_keys: keys.into_iter().collect(),
-                links: links.into_iter().collect(),
-            },
-            PortalDelta(policies, portals),
-        ));
+        self.history.record(
+            (
+                NavChangeSet {
+                    admission: view.admission_revision(),
+                    topology: view.topology_revision(),
+                    pose: view.pose_revision(),
+                    moved: Vec::new(),
+                    tiles: keys.iter().filter(|k| k.0.0 == 0).map(|k| k.1).collect(),
+                    tile_keys: keys.into_iter().collect(),
+                    links: links.into_iter().collect(),
+                },
+                PortalDelta(policies, portals),
+            ),
+            previous.world.capture(),
+            &self.world,
+        );
     }
-    pub fn record_origin(&mut self) {
+    pub fn record_projection_change(&mut self) {
         let view = self.world.view();
-        self.history.record((
-            NavChangeSet {
-                admission: view.admission_revision(),
-                topology: view.topology_revision(),
-                pose: view.pose_revision(),
-                moved: Vec::new(),
-                tile_keys: Vec::new(),
-                tiles: Vec::new(),
-                links: Vec::new(),
-            },
-            PortalDelta(Vec::new(), Vec::new()),
-        ));
+        self.history.record(
+            (
+                NavChangeSet {
+                    admission: view.admission_revision(),
+                    topology: view.topology_revision(),
+                    pose: view.pose_revision(),
+                    moved: Vec::new(),
+                    tile_keys: Vec::new(),
+                    tiles: Vec::new(),
+                    links: Vec::new(),
+                },
+                PortalDelta(Vec::new(), Vec::new()),
+            ),
+            self.world.capture(),
+            &self.world,
+        );
     }
     pub fn tx(&self) -> NavTransaction<V> {
         self.world.begin_transaction_at(self.history.tick)
     }
     pub fn commit(&mut self, tx: NavTransaction<V>) -> Result<(), TransactionError> {
+        let before = self.world.capture();
         let publication = self.world.commit(tx)?;
-        self.history.record(publication);
+        self.history.record(publication, before, &self.world);
         Ok(())
     }
     #[cfg(any(feature = "3d", feature = "scene-runtime"))]
@@ -211,8 +267,12 @@ impl<V: SurfacePoint> Runtime<V> {
             .provisional_token()
             .ok_or(TransactionError::StaleToken)?;
         if accept {
-            self.history
-                .record(self.world.finalize_provisional(&token)?);
+            let before = self.world.capture();
+            self.history.record(
+                self.world.finalize_provisional(&token)?,
+                before,
+                &self.world,
+            );
         } else {
             self.world.cancel_provisional(&token)?;
         }
@@ -366,13 +426,23 @@ impl<V: SurfacePoint> Runtime<V> {
         Ok(true)
     }
     pub fn carve(&mut self, budget: usize) -> Result<hodox::StepCarveReport, TransactionError> {
-        let report = self.world.step_tier1_carving_at(
-            self.history.tick,
-            budget,
-            hodox::CarveBudget::default(),
-        )?;
+        self.carve_with_limits(budget, Default::default())
+    }
+    pub fn carve_with_limits(
+        &mut self,
+        budget: usize,
+        limits: hodox::CarveBudget,
+    ) -> Result<hodox::StepCarveReport, TransactionError> {
+        let before = self.world.capture();
+        let report = self
+            .world
+            .step_tier1_carving_at(self.history.tick, budget, limits)?;
         for p in &report.publications {
-            self.history.record((p.changes.clone(), p.delta.clone()));
+            self.history.record(
+                (p.changes.clone(), p.delta.clone()),
+                before.clone(),
+                &self.world,
+            );
         }
         Ok(report)
     }
@@ -411,7 +481,7 @@ impl<V: SurfacePoint> Runtime<V> {
         end: Option<SurfaceLocation<V>>,
         filter: &NavQueryFilter,
         partial: bool,
-    ) -> Option<(PathOutput<V>, bool)> {
+    ) -> Option<(Planned<V>, bool)> {
         if !goal.xyz().is_finite() || (!partial && end.is_none()) {
             return None;
         }
@@ -438,14 +508,33 @@ impl<V: SurfacePoint> Runtime<V> {
                         *scratch = QueryScratch::with_capacity(*n * 4, *n);
                     }
                     SearchOutcome::Complete | SearchOutcome::Partial => {
-                        return Some((path, end.is_none() || outcome == SearchOutcome::Partial));
+                        return Some((
+                            Planned {
+                                path,
+                                #[cfg(feature = "rollback")]
+                                recipe: Recipe {
+                                    root: self.world.capture(),
+                                    profile: self.profile,
+                                    start,
+                                    goal,
+                                    end,
+                                    filter: filter.clone(),
+                                    partial,
+                                },
+                            },
+                            end.is_none() || outcome == SearchOutcome::Partial,
+                        ));
                     }
                     _ => return None,
                 }
             }
         })
     }
-    pub fn pull(&self, corridor: &hodox::PathCorridor) -> Option<PathOutput<V>> {
+    pub fn pull(
+        &self,
+        corridor: &hodox::PathCorridor,
+        #[cfg(feature = "rollback")] recipe: &Option<Recipe<V>>,
+    ) -> Option<Planned<V>> {
         let view = self.world.view();
         SEARCH.with_borrow_mut(|(n, scratch)| {
             loop {
@@ -458,7 +547,11 @@ impl<V: SurfacePoint> Runtime<V> {
                 ) {
                     SearchOutcome::Complete => {
                         path.corridor = corridor.clone();
-                        return Some(path);
+                        return Some(Planned {
+                            path,
+                            #[cfg(feature = "rollback")]
+                            recipe: recipe.clone()?,
+                        });
                     }
                     SearchOutcome::ScratchTooSmall if *n < 1 << 20 => {
                         *n *= 2;

@@ -484,7 +484,7 @@ def check_ai_boundaries():
     runtime = ("krisix", "krisix-spatial", "krisix-htn", "krisix-crowd")
     headless = re.compile(
         rf"{SHIPPING_BANS.pattern}|^(?:wgpu|winit|fret)(?:[-_]|$)"
-        r"|^(?:nara_window|nara_render_core|nara_render_host|nara_asset_authoring|ron|notify)$"
+        r"|^(?:nara_window|nara_render_core|nara_render_host|nara_asset_authoring|nara_nav|ron|notify)$"
     )
     for target in ((), ("--target", "wasm32-unknown-unknown")):
         for profile in ("default", *SHIPPING_PROFILES):
@@ -499,6 +499,12 @@ def check_ai_boundaries():
             options = (*target, "--no-default-features", "--features", f"{profile},ai-spatial,ai-htn,ai-crowd")
             check_dependencies("nara", re.compile(bans[profile]), *options,
                                required=("nara_ai", *runtime), allow_fret_png=True)
+            dimension = profile.removeprefix("full-")
+            check_dependencies(
+                "nara", re.compile(bans[profile]), *target, "--no-default-features",
+                "--features", f"{profile},ai-nav-{dimension}",
+                required=("nara_ai", "nara_nav", "hodox", "krisix-spatial"), allow_fret_png=True,
+            )
 
 
 def check_navigation_boundaries():

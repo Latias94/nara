@@ -15,6 +15,8 @@ pub(crate) struct HostState {
     pub budget: u32,
     pub deferred: VecDeque<AiEffect>,
     #[cfg(feature = "spatial")]
+    pub navigation: spatial::Navigation,
+    #[cfg(feature = "spatial")]
     pub budgets: Option<[u32; 4]>,
     #[cfg(feature = "crowd")]
     pub motion: Option<(f32, CrowdKinematics)>,
@@ -24,6 +26,12 @@ impl HostState {
         Self {
             budget: rt.optional_budget,
             deferred: rt.delivery.deferred.clone(),
+            #[cfg(feature = "spatial")]
+            navigation: rt
+                .spatial
+                .as_ref()
+                .map(|s| s.navigation.clone())
+                .unwrap_or_default(),
             #[cfg(feature = "spatial")]
             budgets: rt
                 .spatial
@@ -39,6 +47,17 @@ impl HostState {
     pub fn prepare_restore(&self, rt: &AiRuntime) -> Result<Self, AiError> {
         #[cfg(feature = "spatial")]
         if self.budgets.is_some() != rt.spatial.is_some() {
+            return Err(AiError::InvalidSnapshot);
+        }
+        #[cfg(feature = "spatial")]
+        if let Some(field) = &rt.spatial
+            && (self.navigation.portals.len() > usize::from(field.flow.config().max_portals)
+                || self.navigation.portals.keys().any(|&(from, to)| {
+                    from == to
+                        || field.flow.cell_to_local(from).is_none()
+                        || field.flow.cell_to_local(to).is_none()
+                }))
+        {
             return Err(AiError::InvalidSnapshot);
         }
         #[cfg(feature = "crowd")]
@@ -71,6 +90,7 @@ impl HostState {
         rt.delivery.deferred = self.deferred;
         #[cfg(feature = "spatial")]
         if let (Some(s), Some([a, b, c, d])) = (&mut rt.spatial, self.budgets) {
+            s.navigation = self.navigation;
             s.grid_budget = a;
             s.flow_budget = b;
             s.edge_budget = c;
@@ -109,6 +129,19 @@ impl HostState {
             }
             #[cfg(feature = "spatial")]
             if let Some(b) = self.budgets {
+                w.u8(self.navigation.source)?;
+                w.u64(self.navigation.next)?;
+                w.count(self.navigation.portals.len())?;
+                for (&(from, to), &cost) in &self.navigation.portals {
+                    for key in [from, to] {
+                        w.u32(key.chunk_x as u32)?;
+                        w.u32(key.chunk_y as u32)?;
+                        w.u16(key.floor)?;
+                        w.u16(key.local_x)?;
+                        w.u16(key.local_y)?;
+                    }
+                    w.u16(cost.get())?;
+                }
                 for n in b {
                     w.u32(n)?;
                 }

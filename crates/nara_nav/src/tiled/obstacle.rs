@@ -346,7 +346,10 @@ impl TiledNavMesh3d {
             return;
         }
         if self.runtime.world.next_dirty_tile().is_some()
-            && let Ok(report) = self.runtime.carve(32)
+            && self.carve_budget.0 > 0
+            && let Ok(report) = self
+                .runtime
+                .carve_with_limits(self.carve_budget.0, self.carve_budget.1)
         {
             for publication in report.publications {
                 for coord in publication.changes.tiles {
@@ -368,4 +371,48 @@ fn indexed(obstacle: SourceObstacle) -> GeomWithData<Rectangle<[f64; 2]>, Entity
 fn overlap(config: NavTileConfig, bounds: SourceBounds) -> Option<super::grid::TileRange> {
     let border = DVec2::splat(f64::from(config.tile_border));
     config.overlapping(bounds.min - border, bounds.max + border)
+}
+#[cfg(feature = "rollback")]
+mod portable {
+    use super::*;
+    use crate::portable::{PortableNavError::Invalid, Reader, Result, Wire, Writer, check};
+    impl Wire for ObstacleTracking {
+        fn write(&self, w: &mut Writer) -> Result<()> {
+            w.put(&self.revision)?;
+            w.put(&self.seen_generation)?;
+            w.rows(
+                &self
+                    .active
+                    .iter()
+                    .map(|(&e, &(s, rev, seen))| {
+                        (
+                            e,
+                            (
+                                (s.obstacle, s.affine.to_cols_array()),
+                                (s.center, (rev, seen)),
+                            ),
+                        )
+                    })
+                    .collect(),
+            )
+        }
+        fn read(r: &mut Reader<'_>) -> Result<Self> {
+            let mut state = Self {
+                revision: r.get()?,
+                seen_generation: r.get()?,
+                ..Default::default()
+            };
+            check(state.revision < u64::MAX)?;
+            for (e, ((obstacle, a), (center, (rev, seen)))) in r.rows()? {
+                let source =
+                    SourceObstacle::new(e, obstacle, Affine3A::from_cols_array(&a), center)
+                        .ok_or(Invalid)?;
+                check(rev <= state.revision && seen == state.seen_generation && obstacle.carve)?;
+                obstacle.validate_portable()?;
+                state.index.insert(indexed(source));
+                state.active.insert(e, (source, rev, seen));
+            }
+            Ok(state)
+        }
+    }
 }

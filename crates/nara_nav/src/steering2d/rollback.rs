@@ -116,3 +116,106 @@ impl NavAgent2d {
         })
     }
 }
+use crate::portable::{
+    PortableNavError::Invalid, Reader, Result as WireResult, Wire, Writer, check, record,
+};
+record!(
+    Plan,
+    generation,
+    publication,
+    carve_revision,
+    filter_revision,
+    effective_mask,
+    policy,
+    waiting_for_surface,
+    blocked_direct
+);
+record!(
+    NavAgent2d,
+    speed,
+    acceleration,
+    arrival_distance,
+    radius,
+    area_mask,
+    max_snap_distance,
+    auto_repath,
+    motion_mode,
+    enabled,
+    neighbor_distance,
+    time_horizon,
+    avoidance_priority,
+    current_face,
+    path,
+    committed_progress,
+    resumed,
+    next,
+    target,
+    plan,
+    outcome,
+    retreat,
+    velocity,
+    desired_velocity,
+    motion_remainder
+);
+impl NavAgent2d {
+    pub(crate) fn validate_portable(&self) -> WireResult<()> {
+        check(
+            [
+                self.speed,
+                self.acceleration,
+                self.arrival_distance,
+                self.radius,
+                self.max_snap_distance,
+                self.neighbor_distance,
+                self.time_horizon,
+            ]
+            .iter()
+            .all(|v| *v >= 0.)
+                && self
+                    .committed_progress
+                    .is_none_or(|p| (0. ..=1.).contains(&p))
+                && self
+                    .resumed
+                    .as_ref()
+                    .is_none_or(|s| (0. ..=1.).contains(&s.link.progress))
+                && self.next <= self.path.as_ref().map_or(0, |p| p.points().len()),
+        )
+    }
+}
+record!(NavObstacle2d, radius, shape, avoid, carve, enabled, padding);
+impl NavObstacle2d {
+    pub(crate) fn validate_portable(&self) -> WireResult<()> {
+        check(
+            self.radius >= 0.
+                && self.padding >= 0.
+                && !matches!(self.shape,NavObstacleShape2d::Box{half_extents} if half_extents.min_element()<=0.),
+        )
+    }
+}
+impl Wire for NavObstacleShape2d {
+    fn write(&self, w: &mut Writer) -> WireResult<()> {
+        match self {
+            Self::Circle => w.put(&0u8),
+            Self::Box { half_extents } => {
+                w.put(&1u8)?;
+                w.put(half_extents)
+            }
+            Self::Polygon(p) => {
+                w.put(&2u8)?;
+                w.put(&p.vertices().to_vec())
+            }
+        }
+    }
+    fn read(r: &mut Reader<'_>) -> WireResult<Self> {
+        match r.get::<u8>()? {
+            0 => Ok(Self::Circle),
+            1 => Ok(Self::Box {
+                half_extents: r.get()?,
+            }),
+            2 => Ok(Self::Polygon(
+                NavPolygon2d::new(&r.get::<Vec<_>>()?).ok_or(Invalid)?,
+            )),
+            _ => Err(Invalid),
+        }
+    }
+}

@@ -152,6 +152,10 @@ impl NavMesh3dQuery {
     pub fn begin_tick(&mut self, tick: u64) {
         self.runtime.history.tick = self.runtime.history.tick.max(tick);
     }
+    /// Admission and area overrides for projecting the committed view in source coordinates.
+    pub fn view_filter(&self) -> hodox::filter::NavQueryFilter {
+        self.runtime.filter(self.filter())
+    }
     pub fn view(&self) -> hodox::NavView3d {
         self.runtime.world.view()
     }
@@ -330,3 +334,45 @@ impl SurfaceQuery {
         changed
     }
 }
+impl NavMesh3dQuery {
+    /// Stage a connectivity declaration without admitting it to ordinary readers.
+    pub fn stage_connectivity(
+        &mut self,
+        complete: bool,
+    ) -> Result<hodox::ProvisionalToken, TransactionError> {
+        let mut tx = self.runtime.tx();
+        tx.set_connectivity_complete(complete);
+        self.runtime.world.publish_provisional(tx)
+    }
+    /// Resolve a staged change on the current branch, recording its publication.
+    pub fn finalize_connectivity(
+        &mut self,
+        token: &hodox::ProvisionalToken,
+    ) -> Result<(), TransactionError> {
+        let before = self.runtime.world.capture();
+        let publication = self.runtime.world.finalize_provisional(token)?;
+        self.runtime
+            .history
+            .record(publication, before, &self.runtime.world);
+        Ok(())
+    }
+    pub fn cancel_connectivity(
+        &mut self,
+        token: &hodox::ProvisionalToken,
+    ) -> Result<(), TransactionError> {
+        self.runtime.world.cancel_provisional(token)
+    }
+    /// Prepare a branch-bound connectivity change for deferred publication.
+    pub fn prepare_connectivity(&self, complete: bool) -> ConnectivityEdit3d {
+        let mut tx = self.runtime.tx();
+        tx.set_connectivity_complete(complete);
+        ConnectivityEdit3d(tx)
+    }
+    pub fn publish_connectivity(
+        &mut self,
+        edit: ConnectivityEdit3d,
+    ) -> Result<(), TransactionError> {
+        self.runtime.commit(edit.0)
+    }
+}
+pub struct ConnectivityEdit3d(hodox::NavTransaction<H>);

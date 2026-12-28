@@ -53,7 +53,7 @@ impl std::ops::BitOr for NavAreaMask {
 #[derive(Clone, Debug, PartialEq)]
 pub struct NavQueryFilter {
     pub area_mask: NavAreaMask,
-    overrides: [Option<f32>; AREA_COUNT],
+    pub(crate) overrides: [Option<f32>; AREA_COUNT],
 }
 
 impl Default for NavQueryFilter {

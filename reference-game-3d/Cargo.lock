@@ -2601,7 +2601,6 @@ dependencies = [
  "nara_cook",
  "nara_import_baozi",
  "nara_manifest",
- "notify",
  "tempfile",
  "wasm-bindgen",
  "wasm-bindgen-futures",

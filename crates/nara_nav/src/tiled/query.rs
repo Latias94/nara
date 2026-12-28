@@ -697,3 +697,29 @@ mod tests {
         assert_eq!(grid.minimum_cost(&filter), 4.0);
     }
 }
+#[cfg(feature = "rollback")]
+mod portable {
+    use super::*;
+    use crate::portable::{Reader, Result, Wire, Writer, check, record};
+    record!(CorridorCursor, face, crossing, last);
+    record!(SearchWatch, endpoints, reached);
+    record!(Projection, position, face);
+    impl Wire for TiledCorridor {
+        fn write(&self, w: &mut Writer) -> Result<()> {
+            w.put(&self.faces.len())?;
+            for (f, p) in &self.faces {
+                w.put(f)?;
+                w.publication(*p)?;
+            }
+            w.put(&self.landings)
+        }
+        fn read(r: &mut Reader<'_>) -> Result<Self> {
+            let faces = (0..r.count::<(FaceId, u64)>()?)
+                .map(|_| Ok((r.get()?, r.publication()?)))
+                .collect::<Result<Vec<_>>>()?;
+            let landings = r.get::<Vec<(usize, usize)>>()?;
+            check(landings.iter().all(|&(_, i)| i < faces.len()))?;
+            Ok(Self { faces, landings })
+        }
+    }
+}

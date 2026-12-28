@@ -60,10 +60,6 @@ nara_manifest = { path = "../crates/nara_manifest" }
 nara = { path = "..", default-features = false, features = ["audio-authoring", "scene-cook"] }
 tempfile = "3.27"
 
-# Keep editor-play file watching available in sandboxed macOS tests.
-[target.'cfg(target_os = "macos")'.dev-dependencies]
-notify = { version = "=9.0.0", features = ["macos_kqueue"] }
-
 [[bin]]
 name = "relay-vault"
 path = "src/main.rs"

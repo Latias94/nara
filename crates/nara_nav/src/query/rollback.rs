@@ -155,3 +155,197 @@ impl NavPath3d {
         })
     }
 }
+use crate::portable::{
+    PortableNavError::{Bundle, Invalid},
+    Reader, Result as WireResult, Wire, Writer, check, record,
+};
+use std::collections::BTreeMap;
+record!(NavPathLink3d, id, tag, area, start_index, reverse, revision);
+record!(RemovalRevision, token, depth);
+record!(LinkDeclaration, link, max_snap_distance);
+record!(Projection, position, triangle);
+record!(ResolvedLink, declaration, endpoints, start, end);
+record!(Carve, base, radius, height);
+record!(GangplankSettings, engage, release, min_dwell_ticks);
+impl Wire for NavPath3d {
+    fn write(&self, w: &mut Writer) -> WireResult<()> {
+        w.put(self.recipe.as_ref().ok_or(Invalid)?)?;
+        w.put(&self.corridor.surfaces().collect::<Vec<_>>())?;
+        w.put(&self.sequence)?;
+        w.put(&self.source_points.to_vec())?;
+        w.put(&self.source_to_local)?;
+        w.put(&self.links)?;
+        w.put(&self.surface_generation)?;
+        w.put(&self.tile_corridor)?;
+        w.put(&self.tiled)
+    }
+    fn read(r: &mut Reader<'_>) -> WireResult<Self> {
+        let recipe = r.get::<crate::runtime::Recipe<hodox::verim::DVec3>>()?;
+        let corridor = recipe.corridor(&r.get::<Vec<_>>()?)?;
+        let sequence = r.get()?;
+        let source_points = r.get::<Vec<DVec3>>()?;
+        let source_to_local = r.get()?;
+        let links = r.get::<Vec<NavPathLink3d>>()?;
+        check(
+            !source_points.is_empty()
+                && links
+                    .iter()
+                    .all(|l| l.start_index < source_points.len() - 1),
+        )?;
+        Ok(Self {
+            recipe: Some(recipe),
+            corridor,
+            sequence,
+            points: local_waypoints(&source_points, source_to_local),
+            suffix_lengths: suffix_lengths(&source_points),
+            source_points: source_points.into(),
+            source_to_local,
+            links,
+            surface_generation: r.get()?,
+            tile_corridor: r.get()?,
+            tiled: r.get()?,
+        })
+    }
+}
+impl NavMesh3dQuery {
+    pub fn portable_checkpoint(&self) -> WireResult<hodox_cook::PortableCheckpoint> {
+        self.runtime
+            .portable_root(self.mesh().map(|a| a.bundle()), None)
+    }
+    pub fn world_digest(&self) -> [u8; 32] {
+        self.runtime.world.digest()
+    }
+    pub(crate) fn write_host(&self, w: &mut Writer) -> WireResult<()> {
+        w.put(&self.mesh().map(|a| a.digest()))?;
+        self.runtime
+            .write_root(w, self.mesh().map(|a| a.bundle()), None)?;
+        w.put(&self.source_to_local)?;
+        w.put(&self.filter)?;
+        w.put(&self.revision)?;
+        w.put(&self.removal_revision)?;
+        w.put(&self.removal_ancestors)?;
+        w.put(&self.carve_revision)?;
+        w.put(&self.motions)?;
+        w.put(&self.gangplanks.len())?;
+        for (id, p) in &self.gangplanks {
+            w.put(id)?;
+            w.put(&p.settings)?;
+            w.put(&p.gate.policy())?;
+            w.put(&p.since)?;
+        }
+        if let Some(s) = &self.surface {
+            w.put(&s.generation)?;
+            w.put(&s.areas)?;
+            w.put(&s.carved)?;
+            w.put(&s.carves)?;
+            w.put(&s.authored)?;
+            w.put(
+                &s.links
+                    .entries
+                    .iter()
+                    .map(|(&k, &v)| (k, v))
+                    .collect::<BTreeMap<_, _>>(),
+            )?;
+            w.put(
+                &s.links
+                    .policies
+                    .iter()
+                    .map(|(&k, &v)| (k, v))
+                    .collect::<BTreeMap<_, _>>(),
+            )?;
+            let mut unavailable = s.links.unavailable.iter().copied().collect::<Vec<_>>();
+            unavailable.sort();
+            w.put(&unavailable)?;
+        }
+        Ok(())
+    }
+    pub(crate) fn read_host(r: &mut Reader<'_>, candidate: &Self) -> WireResult<Self> {
+        if r.get::<Option<[u8; 32]>>()? != candidate.mesh().map(|a| a.digest()) {
+            return Err(Bundle);
+        }
+        let mut q = candidate.clone();
+        let runtime = crate::runtime::Runtime::<hodox::verim::DVec3>::read_root(r)?;
+        let expected = candidate
+            .mesh()
+            .map(|_| {
+                candidate
+                    .portable_checkpoint()
+                    .map(|c| c.meta.bundle_digest)
+            })
+            .transpose()?;
+        runtime.verify_binding(r, expected)?;
+        q.set_source_to_local(r.get()?);
+        check(*runtime.world.view().origin() == to_h(-q.source_to_local))?;
+        q.runtime = runtime;
+        q.filter = r.get()?;
+        q.revision = r.get()?;
+        q.removal_revision = r.get()?;
+        q.removal_ancestors = r.get()?;
+        check(q.removal_revision.depth == q.removal_ancestors.len())?;
+        q.carve_revision = r.get()?;
+        q.motions = r.get()?;
+        q.gangplanks.clear();
+        for _ in 0..r.count::<island::Gangplank>()? {
+            let id = r.get()?;
+            let settings = r.get::<GangplankSettings>()?;
+            let mut gate = crate::OffMeshLinkController3d::new(id);
+            gate.set_deck_policy(r.get()?);
+            let since = r.get()?;
+            check(
+                settings.engage >= 0.
+                    && settings.release > settings.engage
+                    && settings.min_dwell_ticks > 0
+                    && since <= q.runtime.history.tick
+                    && q.motions.contains_key(&id)
+                    && q.runtime
+                        .ids
+                        .get(&id)
+                        .is_some_and(|&k| q.view().policy(k) == Some(gate.policy().into())),
+            )?;
+            check(
+                q.gangplanks
+                    .insert(
+                        id,
+                        island::Gangplank {
+                            settings,
+                            gate,
+                            since,
+                        },
+                    )
+                    .is_none(),
+            )?;
+        }
+        if let Some(s) = &mut q.surface {
+            check(q.runtime.profile == s.asset.agent_profile())?;
+            s.generation = r.get()?;
+            s.areas = r.get()?;
+            s.carved = r.get()?;
+            s.carves = r.get()?;
+            s.authored = r.get()?;
+            check(s.areas.len() == s.asset.triangles().len() && s.carved.len() == s.areas.len())?;
+            s.links = Default::default();
+            for (id, l) in r.get::<BTreeMap<OffMeshLinkId, ResolvedLink>>()? {
+                l.declaration.link.validate().map_err(|_| Invalid)?;
+                check(
+                    q.runtime.ids.contains_key(&id)
+                        && [l.start, l.end]
+                            .iter()
+                            .all(|p| (p.triangle as usize) < s.areas.len()),
+                )?;
+                s.links.insert(id, l, &s.asset).map_err(|_| Invalid)?;
+            }
+            s.links.policies = r.get::<BTreeMap<_, _>>()?.into_iter().collect();
+            s.links.unavailable = r.get::<Vec<_>>()?.into_iter().collect();
+            check(
+                s.links.entries.len() + q.gangplanks.len() == q.runtime.ids.len()
+                    && s.links
+                        .policies
+                        .keys()
+                        .chain(q.motions.keys())
+                        .all(|k| q.runtime.ids.contains_key(k)),
+            )?;
+            q.portable_checkpoint()?;
+        }
+        Ok(q)
+    }
+}

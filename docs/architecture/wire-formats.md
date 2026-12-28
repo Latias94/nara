@@ -228,3 +228,34 @@ Defaults reserve at most 8 MiB per transfer, 16 MiB per peer and 64 MiB globally
 active or recently closed transfers and a 30-second timeout. Accept out-of-order parts and
 identical duplicates. Reject conflicting headers, bytes or geometry. Decode only after complete
 reassembly and checksum verification.
+
+### Navigation and AI rollback
+
+`RollbackWorldRunner` installs `navigation-2d` for `Nav2dPlugin` and `navigation-3d` for
+`Nav3dPlugin` or `TiledNavMesh3dPlugin`. Install preloaded queries directly in the fixed
+simulation and use deterministic tile baking. Keep asynchronous `AssetPlugin` publication
+outside that simulation. Give networked agents and obstacles a stable `EntityIdentity`.
+The candidate factory must install the same committed products, baker, entity bindings and
+plugin configuration. Networked Baryx bodies must have their authored topology initialized.
+
+Each [navigation section](../../crates/nara_nav/src/portable.rs) starts with `NARNAV`,
+little-endian u16 version 1, u8 dimension and a u32 entity count. A trailing BLAKE3 digest
+covers the section. Rows use stable entity ordinals and local reference tables. Mounted
+roots carry `HODXCP` v1 frames with stripped `HODXBN` products interned by digest. A private
+replacement can reuse an address with different geometry, so its frame has its own product
+binding. The host retains the search inputs and immutable roots needed to reconstruct
+corridors and the last 1,024 ordered publications. Decode checks the cumulative budget,
+installed products and canonical re-encoding before publishing with fresh authority.
+`portable_checkpoint()` on a mounted query or grid exposes the committed Hodox state for
+`HODXDL` v1 comparisons. A full restore also needs the enclosing host section.
+
+Enable `ai-nav-2d` or `ai-nav-3d` and install the matching `NavSpatialBridge2dPlugin` or
+`NavSpatialBridge3dPlugin` after `AiPlugin`. Use one bridge per field. A populated tiled
+world takes precedence over a standalone 3D query. `NavFlowGridMapping` supplies the source
+origin, spacing and costs. The flow configuration supplies grid dimensions and floors.
+The bridge reads committed publications after `NavPlan`, rebuilding on a source switch or
+a missed sequence. `AiSet` stages the result for publication on a subsequent fixed tick.
+Register a `PortableParticipant` for `AiAgent::KEY` wrapping `AiSnapshot::capture` and
+`AiSnapshot::from_bytes`/`restore_world` on both runners when using AI with `net-rollback`. The
+`KRISIXCP` host section stores directed portals and the next publication sequence alongside
+the spatial field state. See the [Gate B replay](../../tests/hodox_gate_b/rollback.rs).

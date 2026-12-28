@@ -35,7 +35,7 @@ pub(crate) fn desc(spec: OffMeshLink3d, a: DVec3, b: DVec3, snap: f32) -> hodox:
 pub(crate) use binding::refresh_bound_mesh;
 use links::OffMeshLinks;
 pub(crate) use world::{Carve, from_h, to_h};
-pub use world::{NavRaycastHit3d, NavRaycastOutcome3d};
+pub use world::{ConnectivityEdit3d, NavRaycastHit3d, NavRaycastOutcome3d};
 
 /// Terrain-height waypoints and any off-mesh crossings between them.
 #[derive(Clone, Debug, PartialEq)]
@@ -45,6 +45,8 @@ pub struct NavPath3d {
     suffix_lengths: Arc<[f64]>,
     source_to_local: DVec3,
     links: Vec<NavPathLink3d>,
+    #[cfg(feature = "rollback")]
+    recipe: Option<crate::runtime::Recipe<hodox::verim::DVec3>>,
     pub(crate) corridor: hodox::PathCorridor,
     pub(crate) sequence: u64,
     surface_generation: Arc<()>,
@@ -118,6 +120,8 @@ impl NavPath3d {
             source_points: source_points.into(),
             source_to_local,
             links,
+            #[cfg(feature = "rollback")]
+            recipe: None,
             corridor: Default::default(),
             sequence: 0,
             surface_generation: identity,
@@ -207,7 +211,7 @@ impl NavMesh3dQuery {
         }
         self.source_to_local = translation;
         self.runtime.world.shift_origin(to_h(-translation));
-        self.runtime.record_origin();
+        self.runtime.record_projection_change();
         if let Some(surface) = &mut self.surface {
             Arc::make_mut(&mut surface.asset).set_source_to_local(translation);
             surface.links.set_presentation_basis(translation);
@@ -365,7 +369,7 @@ impl NavMesh3dQuery {
         runtime.record_mount(&Default::default());
         if source_to_local != DVec3::ZERO {
             runtime.world.shift_origin(to_h(-source_to_local));
-            runtime.record_origin();
+            runtime.record_projection_change();
         }
         Ok(Self {
             runtime,
@@ -389,6 +393,7 @@ impl NavMesh3dQuery {
     /// Sets the default for queries and autonomous steering. Explicit filters can override it.
     pub fn set_filter(&mut self, filter: NavQueryFilter) {
         if self.filter != filter {
+            self.runtime.record_projection_change();
             self.filter = filter;
             self.revision = Arc::new(());
         }
@@ -853,14 +858,14 @@ impl SurfaceQuery {
 impl NavPath3d {
     pub(crate) fn from_output(
         runtime: &crate::runtime::Runtime<hodox::verim::DVec3>,
-        output: hodox::PathOutput3d,
+        output: crate::runtime::Planned<hodox::verim::DVec3>,
         source_to_local: DVec3,
         surface_generation: Arc<()>,
         revision: impl Fn(OffMeshLinkId) -> Option<u64>,
     ) -> Option<Self> {
         let mut points = Vec::new();
         let mut links = Vec::new();
-        for step in output.steps {
+        for step in output.path.steps {
             match step {
                 hodox::NavPathStep::Surface(p) => {
                     let p = from_h(p);
@@ -901,7 +906,9 @@ impl NavPath3d {
             source_points: points.into(),
             source_to_local,
             links,
-            corridor: output.corridor,
+            #[cfg(feature = "rollback")]
+            recipe: Some(output.recipe),
+            corridor: output.path.corridor,
             sequence: runtime.history.seq,
             surface_generation,
             tile_corridor: Vec::new(),

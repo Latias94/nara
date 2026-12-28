@@ -3693,6 +3693,7 @@ dependencies = [
  "nara_asset_core",
  "nara_core",
  "nara_ecs",
+ "nara_nav",
  "nara_reflect",
  "nara_render_frame",
  "verim",
@@ -3974,7 +3975,6 @@ dependencies = [
  "nara_scene",
  "nara_sprite_anim",
  "nara_ui",
- "notify",
  "serde",
  "serde_json",
  "tempfile",
@@ -4364,6 +4364,7 @@ dependencies = [
 name = "nara_nav"
 version = "0.1.0"
 dependencies = [
+ "blake3",
  "glam 0.34.3",
  "hodox",
  "hodox-avoid",

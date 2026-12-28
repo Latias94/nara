@@ -115,3 +115,118 @@ impl NavPath2d {
         Ok(())
     }
 }
+use crate::portable::{
+    PortableNavError::{Bundle, Invalid},
+    Reader, Result as WireResult, Wire, Writer, check, record,
+};
+record!(LinkDeclaration, spec, source_endpoints);
+record!(NavPathLink2d, id, tag, area, start_index, reverse, revision);
+impl Wire for NavPath2d {
+    fn write(&self, w: &mut Writer) -> WireResult<()> {
+        w.put(self.recipe.as_ref().ok_or(Invalid)?)?;
+        w.put(&self.corridor.surfaces().collect::<Vec<_>>())?;
+        w.put(&self.sequence)?;
+        w.put(&self.precise)?;
+        w.put(&self.links)?;
+        w.put(&self.generation)?;
+        w.put(&self.carve_revision)
+    }
+    fn read(r: &mut Reader<'_>) -> WireResult<Self> {
+        let recipe = r.get::<crate::runtime::Recipe<hodox::verim::DVec2>>()?;
+        let corridor = recipe.corridor(&r.get::<Vec<_>>()?)?;
+        let sequence = r.get()?;
+        let precise = r.get::<Vec<DVec2>>()?;
+        let links = r.get::<Vec<NavPathLink2d>>()?;
+        check(!precise.is_empty() && links.iter().all(|l| l.start_index < precise.len() - 1))?;
+        Ok(Self {
+            recipe: Some(recipe),
+            corridor,
+            sequence,
+            points: precise.iter().map(|v| v.as_vec2()).collect(),
+            precise,
+            links,
+            generation: r.get()?,
+            carve_revision: r.get()?,
+        })
+    }
+}
+impl NavMesh2dQuery {
+    pub fn portable_checkpoint(&self) -> WireResult<hodox_cook::PortableCheckpoint> {
+        self.runtime
+            .portable_root(self.mesh().map(|a| a.bundle()), None)
+    }
+    pub fn world_digest(&self) -> [u8; 32] {
+        self.runtime.world.digest()
+    }
+    pub(crate) fn write_host(&self, w: &mut Writer) -> WireResult<()> {
+        w.put(&self.mesh().map(|a| a.digest()))?;
+        self.runtime
+            .write_root(w, self.mesh().map(|a| a.bundle()), None)?;
+        w.put(&self.origin_translation)?;
+        w.put(&self.filter)?;
+        w.put(&self.footprints)?;
+        w.put(&self.ecs_carves)?;
+        w.put(&self.declarations)?;
+        w.put(&self.motions)?;
+        w.put(
+            &self
+                .policies
+                .iter()
+                .map(|(&k, &v)| (k, v))
+                .collect::<BTreeMap<_, _>>(),
+        )?;
+        w.put(&self.topology)?;
+        w.put(&self.publication)?;
+        w.put(&self.generation)?;
+        w.put(&self.carve_revision)?;
+        w.put(&self.filter_revision)
+    }
+    pub(crate) fn read_host(r: &mut Reader<'_>, candidate: &Self) -> WireResult<Self> {
+        if r.get::<Option<[u8; 32]>>()? != candidate.mesh().map(|a| a.digest()) {
+            return Err(Bundle);
+        }
+        let mut q = candidate.clone();
+        let runtime = crate::runtime::Runtime::<hodox::verim::DVec2>::read_root(r)?;
+        let expected = candidate
+            .mesh()
+            .map(|_| {
+                candidate
+                    .portable_checkpoint()
+                    .map(|c| c.meta.bundle_digest)
+            })
+            .transpose()?;
+        runtime.verify_binding(r, expected)?;
+        q.sync_origin(r.get()?, None);
+        q.filter = r.get()?;
+        check(*runtime.world.view().origin() == to_h(-q.origin_translation))?;
+        q.footprints = r.get()?;
+        q.ecs_carves = r.get()?;
+        q.declarations = r.get()?;
+        q.motions = r.get()?;
+        q.policies = r.get::<BTreeMap<_, _>>()?.into_iter().collect();
+        q.topology = r.get()?;
+        check(q.topology < u64::MAX)?;
+        q.publication = r.get()?;
+        q.generation = r.get()?;
+        q.carve_revision = r.get()?;
+        q.filter_revision = r.get()?;
+        check(
+            q.declarations.keys().eq(runtime.ids.keys())
+                && q.motions
+                    .keys()
+                    .chain(q.policies.keys())
+                    .all(|k| runtime.ids.contains_key(k)),
+        )?;
+        check(q.declarations.values().all(|d| {
+            crate::filter::valid_cost(d.spec.cost_multiplier) && d.spec.max_snap_distance >= 0.
+        }))?;
+        q.runtime = runtime.clone();
+        q.reindex();
+        q.runtime = runtime;
+        if let Some(asset) = q.mesh() {
+            hodox_cook::export_checkpoint_2d(&q.runtime.world, asset.bundle())?;
+            check(q.runtime.profile == asset.agent_profile())?;
+        }
+        Ok(q)
+    }
+}

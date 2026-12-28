@@ -564,6 +564,10 @@ impl TiledNavMesh3d {
         self.record_surface_change(coord);
         Ok(())
     }
+    /// Admission and area overrides for projecting the committed view in source coordinates.
+    pub fn view_filter(&self) -> hodox::filter::NavQueryFilter {
+        self.runtime.filter(self.filter())
+    }
     pub fn view(&self) -> hodox::NavView3d {
         self.runtime.world.view()
     }
@@ -678,17 +682,10 @@ impl TiledNavMesh3d {
                         {
                             continue;
                         }
-                        let provenance = match (src, dst) {
-                            (Some(SeamSource::Face(f)), Some(SeamSource::Face(g))) if f == g => {
-                                SeamProvenance::ContinuousSourceFace(f as u64)
-                            }
-                            (Some(SeamSource::Edge([x, y])), Some(SeamSource::Edge(_))) => {
-                                SeamProvenance::SharedSourceEdge(
-                                    (u64::from(x) << 32) | u64::from(y),
-                                )
-                            }
-                            _ => SeamProvenance::ExplicitBorderContract(next),
-                        };
+                        // Matching above establishes source provenance. Fragment splitting
+                        // assigns new local faces, so the resulting products share an explicit
+                        // border contract, independent of the original mesh's parent IDs.
+                        let provenance = SeamProvenance::ExplicitBorderContract(next);
                         let seam = CanonicalSeam {
                             border: next,
                             interval: [0., 1.],
@@ -745,5 +742,71 @@ impl TiledNavMesh3d {
             }
         }
         Ok((tx, next))
+    }
+}
+#[cfg(feature = "rollback")]
+mod portable {
+    use super::*;
+    use crate::portable::{PortableNavError::Invalid, Reader, Result, Wire, Writer, check};
+    impl Wire for SeamSource {
+        fn write(&self, w: &mut Writer) -> Result<()> {
+            match self {
+                Self::Face(f) => {
+                    w.put(&false)?;
+                    w.put(f)
+                }
+                Self::Edge(e) => {
+                    w.put(&true)?;
+                    w.put(e)
+                }
+            }
+        }
+        fn read(r: &mut Reader<'_>) -> Result<Self> {
+            Ok(if r.get()? {
+                Self::Edge(r.get()?)
+            } else {
+                Self::Face(r.get()?)
+            })
+        }
+    }
+    crate::portable::record!(SourceSeams, identity, edges);
+    fn mesh(r: &mut Reader<'_>) -> Result<NavMesh3dAsset> {
+        let bundle = hodox_cook::CookedBundle3d::decode_with_budget(r.blob()?, &mut r.budget)?;
+        NavMesh3dAsset::from_bundle(bundle).map_err(|_| Invalid)
+    }
+    impl Wire for Arc<NavMeshTile3d> {
+        fn write(&self, w: &mut Writer) -> Result<()> {
+            w.blob(&self.mesh.encode_cooked())?;
+            w.put(&self.generation)?;
+            w.publication(self.publication)?;
+            w.put(&self.obstacle_revision)?;
+            w.put(&self.clipped)?;
+            w.put(&self.source)?;
+            w.put(&self.variants.len())?;
+            for (k, v) in &self.variants {
+                w.put(&k.0)?;
+                w.blob(&v.mesh.encode_cooked())?;
+            }
+            Ok(())
+        }
+        fn read(r: &mut Reader<'_>) -> Result<Self> {
+            let mut t = NavMeshTile3d::new(mesh(r)?);
+            t.generation = r.get()?;
+            t.publication = r.publication()?;
+            t.obstacle_revision = r.get()?;
+            t.clipped = r.get()?;
+            t.source = r.get()?;
+            check(
+                t.source
+                    .as_ref()
+                    .is_none_or(|s| s.edges.len() == t.mesh.triangles().len()),
+            )?;
+            for _ in 0..r.count::<NavMeshTile3d>()? {
+                t = t
+                    .with_variant(hodox::identity::TileVariantId(r.get()?), mesh(r)?)
+                    .map_err(|_| Invalid)?;
+            }
+            Ok(Arc::new(t))
+        }
     }
 }

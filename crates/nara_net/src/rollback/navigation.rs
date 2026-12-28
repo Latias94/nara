@@ -49,6 +49,7 @@ pub(super) fn register(runner: &mut RollbackWorldRunner) -> Result<(), NetError>
         register_2d(runner)?;
         runner.cover_plugin(nara_nav::Nav2dPlugin::declaration().id);
         runner.portable_keys.insert("navigation-2d");
+        runner.register_portable(Planar)?;
         installed = true;
     }
     #[cfg(feature = "nav-3d")]
@@ -69,6 +70,7 @@ pub(super) fn register(runner: &mut RollbackWorldRunner) -> Result<(), NetError>
             }
         }
         runner.portable_keys.insert("navigation-3d");
+        runner.register_portable(Spatial)?;
         installed = true;
     }
     if installed {
@@ -207,3 +209,42 @@ fn write_rows<T: Component>(
     }
     Ok(())
 }
+
+fn portable_entities(world: &World) -> Result<Vec<nara_ecs::Entity>, NetError> {
+    // Entity-local link anchors can target a networked parent without an authored UUID.
+    let mut entities = Vec::new();
+    for row in world.iter_entities() {
+        let e = row.id();
+        if !row.contains::<super::RollbackLocal>()
+            && (row.contains::<nara_scene_data::EntityIdentity>()
+                || super::scope::network_key(world, e)?.is_some())
+        {
+            entities.push(e);
+        }
+    }
+    super::scope::sort_entities(world, &mut entities)?;
+    Ok(entities)
+}
+macro_rules! navigation_section {
+    ($name:ident,$id:literal,$export:ident,$import:ident) => {
+        struct $name;
+        impl crate::participant::PortableParticipant for $name {
+            fn section_id(&self) -> &'static str {
+                $id
+            }
+            fn export(&self, world: &World) -> Result<Vec<u8>, NetError> {
+                nara_nav::portable::$export(world, &portable_entities(world)?)
+                    .map_err(|e| NetError::PortableCheckpoint(e.to_string()))
+            }
+            fn import(&self, world: &mut World, bytes: &[u8]) -> Result<(), NetError> {
+                let entities = portable_entities(world)?;
+                nara_nav::portable::$import(world, &entities, bytes, Default::default())
+                    .map_err(|e| NetError::PortableCheckpoint(e.to_string()))
+            }
+        }
+    };
+}
+#[cfg(feature = "nav-2d")]
+navigation_section!(Planar, "navigation-2d", export_2d, import_2d);
+#[cfg(feature = "nav-3d")]
+navigation_section!(Spatial, "navigation-3d", export_3d, import_3d);
