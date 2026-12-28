@@ -953,7 +953,7 @@ fn resolve_asset_mip<'a>(
 #[allow(clippy::too_many_arguments)]
 fn create_image_texture_with_plan(
     context: &GpuContext,
-    work: &mut WgpuNativeWorkStats,
+    _work: &mut WgpuNativeWorkStats,
     label: &'static str,
     extent: ImageExtent,
     format: wgpu::TextureFormat,
@@ -979,7 +979,10 @@ fn create_image_texture_with_plan(
         usage,
         view_formats: &[],
     });
-    work.created_texture_calls += 1;
+    #[cfg(feature = "gpu-resource-stats")]
+    {
+        _work.created_texture_calls += 1;
+    }
     Ok(texture)
 }
 

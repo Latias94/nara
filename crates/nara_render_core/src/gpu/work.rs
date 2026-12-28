@@ -1184,6 +1184,11 @@ impl GpuBoundary<'_> {
         Ok(())
     }
 
+    #[cfg(test)]
+    pub(super) fn verify_for_test(&self, ticket: SubmissionTicket, ok: bool) {
+        self.verify(ticket, ok);
+    }
+
     fn verify(&self, ticket: SubmissionTicket, succeeded: bool) {
         let mut work = lock(&self.0.work);
         if self.check_live().is_err() {

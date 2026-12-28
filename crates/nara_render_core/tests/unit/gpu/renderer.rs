@@ -873,4 +873,147 @@ fn disabled_profiler_shared_device_has_zero_queries() {
     });
     assert_eq!(device.get_internal_counters().hal.query_sets.read(), 1);
     drop(probe);
+    #[cfg(feature = "timestamp-support")]
+    {
+        let mut renderer = renderer;
+        let reads = crate::gpu::device::STATS_READS.get();
+        assert!(reads > 0);
+        let frame = RenderFrameBuilder::new(
+            RenderFrameSourceGeneration::try_acquire().unwrap(),
+            1,
+            &ExtractedViews::default(),
+        )
+        .build()
+        .unwrap();
+        let world = World::new();
+        for _ in 0..8 {
+            renderer.render_frame(&world, &frame, &[]).unwrap();
+        }
+        assert_eq!(crate::gpu::device::STATS_READS.get(), reads);
+    }
+}
+
+#[cfg(feature = "gpu-resource-stats")]
+#[test]
+fn stale_packet_redraw_and_post_rollback_keep_extraction_key() {
+    nara_app::with_telemetry!({
+        use nara_app::{App, FixedTime, RuntimeGeneration, RuntimeTelemetry};
+        let mut app = App::new();
+        app.add_plugins(crate::RenderPlugin::default()).unwrap();
+        app.update_with_delta(Duration::ZERO).unwrap();
+        let world = app.world();
+        let generation = *world.resource::<RuntimeGeneration>();
+        let expected = world.resource::<RuntimeTelemetry>().frame.unwrap();
+        let views = world.resource::<ExtractedViews>();
+        let mut builder = RenderFrameBuilder::new(generation.into(), 77, views);
+        builder.add_image(
+            RenderImagePacket::new(
+                RenderImage2d::allocate_handle().unwrap(),
+                Extent2d::new(4, 4).unwrap(),
+            )
+            .unwrap(),
+        );
+        let frame = builder.build().unwrap();
+        let check = |world: &World| {
+            assert_eq!(
+                RenderInput::capture_batch(world, &frame)[0].frame_key,
+                Some(expected)
+            );
+        };
+        check(world);
+        app.step_fixed_simulation_batch(
+            FixedTime::DEFAULT_TIMESTEP,
+            std::num::NonZeroU32::new(3).unwrap(),
+        )
+        .unwrap();
+        assert_ne!(
+            app.world().resource::<RuntimeTelemetry>().frame,
+            Some(expected)
+        );
+        check(app.world());
+        app.update_with_delta(Duration::ZERO).unwrap();
+        check(app.world());
+    });
+}
+
+#[cfg(feature = "gpu-resource-stats")]
+#[test]
+#[ignore = "requires a native Vulkan adapter and nara_app/telemetry"]
+fn shared_world_renderers_and_live_pool_during_allocator_throttle() {
+    nara_app::with_telemetry!({
+        use nara_app::{App, RuntimeInstance, RuntimeTelemetry};
+        use nara_telemetry::{Measurement, ReasonCode};
+        let mut runtime = RuntimeInstance::start(App::new()).unwrap();
+        let mut a = gpu();
+        let b = Renderer::new(a.context().clone());
+        let c = gpu();
+        assert_ne!(a.context().epoch(), c.context().epoch());
+        let generation = runtime.generation();
+        let views = ExtractedViews::default();
+        let frame = |index| {
+            let mut builder = RenderFrameBuilder::new(generation.into(), index, &views);
+            builder.add_image(
+                RenderImagePacket::new(
+                    RenderImage2d::allocate_handle().unwrap(),
+                    Extent2d::new(8, 8).unwrap(),
+                )
+                .unwrap(),
+            );
+            builder.build().unwrap()
+        };
+        runtime.drive(Duration::ZERO).unwrap();
+        let first = a.render_frame(runtime.world(), &frame(1), &[]).unwrap();
+        runtime
+            .with_driver_scope(|scope| {
+                scope.with_world_mut(|world| {
+                    b.publish_submission(world, &first.report, false);
+                    assert!(world.resource::<RuntimeTelemetry>().submissions.is_empty());
+                    a.publish_submission(world, &first.report, false);
+                    let t = world.resource::<RuntimeTelemetry>();
+                    assert_eq!(t.submissions.len(), 1);
+                    b.publish_telemetry(world);
+                    c.publish_telemetry(world);
+                    assert_eq!(
+                        world.resource::<RuntimeTelemetry>().submissions[0].2,
+                        Measurement::Pending
+                    );
+                    b.retire_telemetry(world);
+                    assert_eq!(
+                        world.resource::<RuntimeTelemetry>().submissions[0].2,
+                        Measurement::Pending
+                    );
+                })
+            })
+            .unwrap();
+        runtime.drive(Duration::ZERO).unwrap();
+        let spike = a.render_frame(runtime.world(), &frame(2), &[]).unwrap();
+        let stale = a.render_frame(runtime.world(), &frame(1), &[]).unwrap();
+        runtime
+            .with_driver_scope(|scope| {
+                scope.with_world_mut(|world| {
+                    a.publish_submission(world, &spike.report, false);
+                    let t = world.resource::<RuntimeTelemetry>();
+                    let base = t.history[0].vram;
+                    let live = t.history[1].vram;
+                    assert_eq!(live.sample_age_frames, 1);
+                    assert_eq!(live.allocator_reserved, base.allocator_reserved);
+                    assert!(
+                        live.transient_targets.value().unwrap()
+                            > base.transient_targets.value().unwrap()
+                    );
+                    assert!(
+                        live.nara_tracked_bytes.value().unwrap()
+                            > base.nara_tracked_bytes.value().unwrap()
+                    );
+                    a.publish_submission(world, &stale.report, false);
+                    a.retire_telemetry(world);
+                    assert_eq!(
+                        world.resource::<RuntimeTelemetry>().submissions[0].2,
+                        Measurement::Expired(ReasonCode::EpochReplaced)
+                    );
+                })
+            })
+            .unwrap();
+        runtime.finish().unwrap();
+    });
 }

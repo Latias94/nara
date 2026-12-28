@@ -1564,7 +1564,10 @@ impl GpuImageCache {
                 | wgpu::TextureUsages::COPY_SRC,
             view_formats: &[],
         });
-        work.created_texture_calls += 1;
+        #[cfg(feature = "gpu-resource-stats")]
+        {
+            work.created_texture_calls += 1;
+        }
 
         for (level, bytes) in &decoded_mips {
             let ext = old
@@ -1697,7 +1700,10 @@ impl GpuImageCache {
                 | wgpu::TextureUsages::COPY_SRC,
             view_formats: &[],
         });
-        work.created_texture_calls += 1;
+        #[cfg(feature = "gpu-resource-stats")]
+        {
+            work.created_texture_calls += 1;
+        }
 
         for (layer_idx, level, bytes) in &decoded_layers {
             let ext = first

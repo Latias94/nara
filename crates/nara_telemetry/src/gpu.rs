@@ -18,6 +18,8 @@ pub enum ClockAlignment {
 )]
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct GpuScope {
+    #[cfg_attr(feature = "serde", serde(default))]
+    pub has_missing_children: bool,
     pub index: u16,
     pub parent: Option<u16>,
     pub name: String,
@@ -35,12 +37,20 @@ pub struct GpuPassTree {
     pub frame_key: FrameKey,
     pub gpu_duration_ns: Measurement<u64>,
     pub scopes: Vec<GpuScope>,
+    #[cfg_attr(feature = "serde", serde(default))]
+    pub complete: bool,
     pub dropped_scopes: u32,
     pub alignment: ClockAlignment,
 }
 impl GpuPassTree {
     pub fn exclusive_ns(&self, index: u16) -> Option<u64> {
         let parent = self.scopes.iter().find(|s| s.index == index)?;
+        // Older captures can report overflow without identifying the affected parents.
+        if parent.has_missing_children
+            || (self.dropped_scopes != 0 && !self.scopes.iter().any(|s| s.has_missing_children))
+        {
+            return None;
+        }
         let end = parent.start_ns.checked_add(parent.duration_ns)?;
         let mut spans = Vec::new();
         for child in self.scopes.iter().filter(|s| s.parent == Some(index)) {
@@ -70,6 +80,8 @@ type Key = (u64, SubmissionTicket);
 #[derive(Debug)]
 pub struct SubmissionCorrelator {
     capacity: usize,
+    // Serials are issued monotonically per session/device. Completions can arrive in any order.
+    registered: HashMap<(u64, u64), u64>,
     pending: HashMap<Key, (FrameKey, Vec<u64>)>,
     recent: HashMap<Key, Completion>,
     order: VecDeque<Key>,
@@ -81,6 +93,7 @@ impl SubmissionCorrelator {
     pub fn new(capacity: usize) -> Self {
         Self {
             capacity,
+            registered: HashMap::new(),
             pending: HashMap::new(),
             recent: HashMap::new(),
             order: VecDeque::new(),
@@ -96,7 +109,12 @@ impl SubmissionCorrelator {
         targets: &[u64],
     ) -> Measurement<u64> {
         let key = (frame.session_epoch, ticket);
-        if self.pending.contains_key(&key) || self.recent.contains_key(&key) {
+        let stream = (frame.session_epoch, ticket.epoch);
+        if self
+            .registered
+            .get(&stream)
+            .is_some_and(|&n| n >= ticket.serial)
+        {
             self.rejected += 1;
             return Measurement::Unavailable(ReasonCode::InvalidSample);
         }
@@ -104,6 +122,7 @@ impl SubmissionCorrelator {
             self.dropped += 1;
             return Measurement::Overflowed(ReasonCode::SlotExhausted);
         }
+        self.registered.insert(stream, ticket.serial);
         self.pending.insert(key, (frame, targets.to_vec()));
         Measurement::Pending
     }

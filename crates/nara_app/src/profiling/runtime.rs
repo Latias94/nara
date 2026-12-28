@@ -6,7 +6,7 @@ use std::collections::{BTreeMap, VecDeque};
 #[cfg(feature = "profiling")]
 use std::sync::{
     Arc, Mutex, OnceLock,
-    atomic::{AtomicU32, AtomicU64, Ordering::*},
+    atomic::{AtomicBool, AtomicU32, AtomicU64, Ordering::*},
 };
 #[derive(Debug, Default, nara_ecs::Resource)]
 pub struct RuntimeTelemetry {
@@ -19,16 +19,123 @@ pub struct RuntimeTelemetry {
     expired_through: Option<u64>,
     pub expired_steps: u64,
     pub spans: Vec<SpanRecord>,
+    /// Spans dropped during the most recently finished frame.
+    pub overflow_count: u64,
+    #[cfg(feature = "profiling")]
+    overflow_start: u64,
+    display_keys: BTreeMap<(u64, u64), FrameKey>,
     pub names: BTreeMap<u32, String>,
     pub gpu_details: VecDeque<GpuPassTree>,
     pub submissions: VecDeque<(FrameKey, SubmissionTicket, Measurement<u64>)>,
     pub last_present: Option<Instant>,
     pub capture_mode: bool,
-    pub allocator: Option<(u64, u64, VramLedgerSnapshot)>,
+    /// Device epoch, sample sequence and optional allocator (active, reserved) bytes.
+    pub allocator: Option<AllocatorSample>,
+    gpu_owners: BTreeMap<(u64, SubmissionTicket), u64>,
+    gpu_totals: BTreeMap<FrameKey, GpuTotal>,
+    evicted_through: BTreeMap<(u64, u64), u64>,
+    pub last_gpu_eviction: Option<(FrameKey, SubmissionTicket, Measurement<u64>)>,
     #[cfg(feature = "profiling")]
     pool: Arc<SpanRecorder>,
 }
+#[derive(Default, Debug)]
+struct GpuTotal {
+    completed: u64,
+    pending: usize,
+    incomplete: Option<Measurement<u64>>,
+}
 impl RuntimeTelemetry {
+    fn refresh_gpu(&mut self, key: FrameKey) {
+        let Some(total) = self.gpu_totals.get(&key) else {
+            return;
+        };
+        let next = total.incomplete.unwrap_or(if total.pending > 0 {
+            Measurement::Pending
+        } else {
+            Measurement::Measured(total.completed)
+        });
+        if let Some(f) = self.history.iter_mut().find(|f| f.key == key)
+            && f.gpu_ns != next
+        {
+            f.gpu_ns = next;
+            self.revision += 1;
+        }
+    }
+    /// Admit a report once. Keep the public ticket history independent of frame totals.
+    pub fn register_gpu(&mut self, owner: u64, key: FrameKey, ticket: SubmissionTicket) -> bool {
+        let session = key.session_epoch;
+        if !self.history.iter().any(|f| f.key == key)
+            || self
+                .evicted_through
+                .get(&(session, ticket.epoch))
+                .is_some_and(|&n| ticket.serial <= n)
+            || self
+                .submissions
+                .iter()
+                .any(|(k, id, _)| k.session_epoch == session && *id == ticket)
+        {
+            return false;
+        }
+        while self.submissions.len() >= 1024 {
+            let (old, id, status) = self.submissions.pop_front().unwrap();
+            self.gpu_owners.remove(&(old.session_epoch, id));
+            let watermark = self
+                .evicted_through
+                .entry((old.session_epoch, id.epoch))
+                .or_default();
+            *watermark = (*watermark).max(id.serial);
+            if status == Measurement::Pending {
+                let state = Measurement::Overflowed(ReasonCode::SlotExhausted);
+                self.last_gpu_eviction = Some((old, id, state));
+                self.credit_gpu(old, state);
+            }
+        }
+        self.gpu_owners.insert((session, ticket), owner);
+        self.submissions
+            .push_back((key, ticket, Measurement::Pending));
+        self.gpu_totals.entry(key).or_default().pending += 1;
+        self.refresh_gpu(key);
+        true
+    }
+    fn credit_gpu(&mut self, key: FrameKey, state: Measurement<u64>) {
+        let Some(total) = self.gpu_totals.get_mut(&key) else {
+            return;
+        };
+        total.pending = total.pending.saturating_sub(1);
+        if let Measurement::Measured(ns) = state {
+            if let Some(sum) = total.completed.checked_add(ns) {
+                total.completed = sum;
+            } else {
+                total.incomplete = Some(Measurement::Overflowed(ReasonCode::InvalidSample));
+            }
+        } else {
+            total.incomplete = Some(state);
+        }
+        self.refresh_gpu(key);
+    }
+    /// Only the query pool that issued a ticket may resolve it, including on device retirement.
+    pub fn resolve_gpu(
+        &mut self,
+        owner: u64,
+        epoch: u64,
+        mut resolve: impl FnMut(FrameKey, SubmissionTicket) -> Measurement<u64>,
+    ) {
+        for index in 0..self.submissions.len() {
+            let (key, ticket, status) = self.submissions[index];
+            if status != Measurement::Pending
+                || ticket.epoch != epoch
+                || self.gpu_owners.get(&(key.session_epoch, ticket)) != Some(&owner)
+            {
+                continue;
+            }
+            let next = resolve(key, ticket);
+            if next != Measurement::Pending {
+                self.submissions[index].2 = next;
+                self.gpu_owners.remove(&(key.session_epoch, ticket));
+                self.credit_gpu(key, next);
+            }
+        }
+    }
     pub fn presented(&mut self, key: FrameKey, wait: u64, at: Option<Instant>) {
         if let Some(f) = self.history.iter_mut().find(|f| f.key == key) {
             f.present_wait_ns = Measurement::Measured(wait);
@@ -47,7 +154,18 @@ impl RuntimeTelemetry {
             frames: self.history.iter().copied().collect(),
         }
     }
+    /// Resolve the immutable real-frame index captured during extraction. Fixed-only drives
+    /// share that index but never publish a display frame.
+    pub fn display_key(&self, generation: u64, index: u64) -> Option<FrameKey> {
+        self.display_keys.get(&(generation, index)).copied()
+    }
     pub(crate) fn open(world: &mut World) {
+        Self::open_frame(world, true);
+    }
+    pub(crate) fn open_fixed(world: &mut World) {
+        Self::open_frame(world, false);
+    }
+    fn open_frame(world: &mut World, display: bool) {
         let epoch = world
             .get_resource::<RuntimeGeneration>()
             .map_or(0, |g| g.get());
@@ -64,8 +182,21 @@ impl RuntimeTelemetry {
         t.frame = Some(key);
         t.steps.clear();
         t.current_step = 0;
-        if t.history.len() >= 240 {
-            t.history.pop_front();
+        #[cfg(feature = "profiling")]
+        {
+            t.overflow_start = t.pool.overflow_count();
+        }
+        if t.history.len() >= 240
+            && let Some(old) = t.history.pop_front()
+        {
+            t.gpu_totals.remove(&old.key);
+            let id = (old.key.session_epoch, old.runtime_frame);
+            if t.display_keys.get(&id) == Some(&old.key) {
+                t.display_keys.remove(&id);
+            }
+        }
+        if display {
+            t.display_keys.insert((epoch, runtime_frame), key);
         }
         t.history.push_back(FrameSample {
             key,
@@ -88,6 +219,7 @@ impl RuntimeTelemetry {
         t.revision += 1;
         #[cfg(feature = "profiling")]
         {
+            t.overflow_count = t.pool.overflow_count().saturating_sub(t.overflow_start);
             t.spans.clear();
             let pool = t.pool.clone();
             pool.drain(|s| {
@@ -103,7 +235,14 @@ impl RuntimeTelemetry {
             return;
         };
         let Some(frame_key) = t.frame else { return };
-        if t.expired_through.is_some_and(|n| tick <= n) {
+        let expired = t.expired_through.is_some_and(|n| tick <= n);
+        t.current_step = 0;
+        if let Some(f) = t.history.back_mut() {
+            f.fixed_tick = tick;
+            f.fixed_steps += 1;
+            f.replay_history_incomplete |= expired;
+        }
+        if expired {
             t.expired_steps += 1;
             return;
         }
@@ -124,8 +263,6 @@ impl RuntimeTelemetry {
             t.expired_steps += 1;
         }
         if let Some(f) = t.history.back_mut() {
-            f.fixed_tick = tick;
-            f.fixed_steps += 1;
             f.replay_steps += u32::from(attempt > 0);
         }
     }
@@ -153,6 +290,8 @@ pub(crate) struct Invocation {
     frame: AtomicU64,
     context: AtomicU32,
     schedule: OnceLock<u32>,
+    parent: AtomicU32,
+    names_dirty: AtomicBool,
     names: Mutex<Vec<(u32, String)>>,
 }
 #[cfg(feature = "profiling")]
@@ -166,25 +305,31 @@ impl Invocation {
         let mut names = self.names.lock().unwrap_or_else(|e| e.into_inner());
         if names.len() < 8192 {
             names.push((id, name));
+            self.names_dirty.store(true, Release);
         }
         id
     }
     pub fn publish(&self, world: &mut World) -> Option<SpanGuard<'_>> {
         let mut t = world.get_resource_mut::<RuntimeTelemetry>()?;
         self.pool.get_or_init(|| t.pool.clone());
-        for (id, name) in self
-            .names
-            .lock()
-            .unwrap_or_else(|e| e.into_inner())
-            .drain(..)
-        {
-            if t.names.len() < 8192 {
-                t.names.insert(id, name);
+        if self.names_dirty.load(Acquire) && self.names_dirty.swap(false, AcqRel) {
+            for (id, name) in self
+                .names
+                .lock()
+                .unwrap_or_else(|e| e.into_inner())
+                .drain(..)
+            {
+                if t.names.len() < 8192 {
+                    t.names.insert(id, name);
+                }
             }
         }
         self.context.store(t.current_step, Relaxed);
         self.frame.store(t.frame?.sequence, Release);
-        self.begin(*self.schedule.get()?, 0)
+        let guard = self.begin(*self.schedule.get()?, 0);
+        self.parent
+            .store(guard.as_ref().map_or(0, SpanGuard::span_id), Release);
+        guard
     }
     pub fn begin(&self, name_id: u32, flags: u32) -> Option<SpanGuard<'_>> {
         fn now() -> u64 {
@@ -195,6 +340,11 @@ impl Invocation {
             SpanRecord {
                 frame_sequence: self.frame.load(Acquire),
                 context_id: self.context.load(Relaxed),
+                parent_id: if flags == 0 {
+                    0
+                } else {
+                    self.parent.load(Acquire)
+                },
                 name_id,
                 flags,
                 ..Default::default()
@@ -243,5 +393,130 @@ mod tests {
                 >= 2
         );
         assert!(t.spans.iter().any(|s| s.context_id == 0 && s.flags == 1));
+    }
+}
+
+#[cfg(test)]
+mod regression {
+    use super::*;
+    #[test]
+    fn two_query_owners_share_world_and_only_retire_their_own_epoch() {
+        let mut world = World::new();
+        world.init_resource::<RuntimeTelemetry>();
+        RuntimeTelemetry::open(&mut world);
+        let mut t = world.resource_mut::<RuntimeTelemetry>();
+        let key = t.frame.unwrap();
+        for (owner, epoch, serial) in [(1, 7, 1), (2, 7, 2), (2, 8, 1)] {
+            assert!(t.register_gpu(owner, key, SubmissionTicket { epoch, serial }));
+        }
+        t.resolve_gpu(1, 7, |_, _| Measurement::Measured(4));
+        assert_eq!(t.submissions[1].2, Measurement::Pending);
+        assert_eq!(t.submissions[2].2, Measurement::Pending);
+        t.resolve_gpu(2, 7, |_, _| Measurement::Expired(ReasonCode::EpochReplaced));
+        assert_eq!(t.submissions[2].2, Measurement::Pending);
+        t.resolve_gpu(2, 8, |_, _| Measurement::Measured(7));
+        assert_eq!(t.submissions[2].2, Measurement::Measured(7));
+    }
+    #[test]
+    fn repeated_redraw_keeps_totals_and_marks_pending_eviction() {
+        let mut t = RuntimeTelemetry::default();
+        let key = FrameKey::default();
+        t.history.push_back(FrameSample::default());
+        let id = |serial| SubmissionTicket { epoch: 1, serial };
+        for serial in 1..=1030 {
+            assert!(t.register_gpu(1, key, id(serial)));
+            t.resolve_gpu(1, 1, |_, _| Measurement::Measured(2));
+        }
+        assert_eq!(t.history[0].gpu_ns, Measurement::Measured(2060));
+        assert!(!t.register_gpu(1, key, id(1)));
+        for serial in 1031..=2055 {
+            assert!(t.register_gpu(1, key, id(serial)));
+        }
+        t.resolve_gpu(1, 1, |_, _| Measurement::Measured(1));
+        let overflow = Measurement::Overflowed(ReasonCode::SlotExhausted);
+        assert_eq!(t.last_gpu_eviction, Some((key, id(1031), overflow)));
+        assert_eq!(t.history[0].gpu_ns, overflow);
+    }
+    #[test]
+    fn rollback_beyond_attempt_window_counts_ticks_without_claiming_zero_replay() {
+        let mut world = World::new();
+        world.init_resource::<RuntimeTelemetry>();
+        world.init_resource::<FixedTime>();
+        RuntimeTelemetry::open(&mut world);
+        for _ in 0..4098 {
+            world
+                .resource_mut::<FixedTime>()
+                .advance_tick(FixedTime::DEFAULT_TIMESTEP);
+            RuntimeTelemetry::step(&mut world);
+        }
+        world.insert_resource(FixedTime::default());
+        RuntimeTelemetry::open_fixed(&mut world);
+        world
+            .resource_mut::<FixedTime>()
+            .advance_tick(FixedTime::DEFAULT_TIMESTEP);
+        RuntimeTelemetry::step(&mut world);
+        let f = *world.resource::<RuntimeTelemetry>().history.back().unwrap();
+        assert_eq!((f.fixed_steps, f.fixed_tick), (1, 1));
+        let spec = PerfBudgetSpec {
+            limits: vec![MetricLimit {
+                metric: PerfMetric::ReplaySteps,
+                aggregation: Aggregation::Sum,
+                maximum: 0,
+            }],
+            ..Default::default()
+        };
+        assert_eq!(
+            evaluate_budget(
+                &PerfCapture {
+                    frames: vec![f],
+                    ..Default::default()
+                },
+                &spec
+            )
+            .verdict,
+            BudgetVerdict::InsufficientEvidence
+        );
+    }
+    #[cfg(feature = "profiling")]
+    #[test]
+    fn schedule_parent_reaches_worker_and_clean_names_need_no_lock() {
+        let mut world = World::new();
+        world.init_resource::<RuntimeTelemetry>();
+        RuntimeTelemetry::open(&mut world);
+        let invocation = Invocation::default();
+        invocation.schedule("schedule".into());
+        let name = invocation.intern("worker".into());
+        drop(invocation.publish(&mut world));
+        let _locked = invocation.names.lock().unwrap();
+        let parent = invocation.publish(&mut world).unwrap();
+        let id = parent.span_id();
+        std::thread::scope(|s| {
+            s.spawn(|| drop(invocation.begin(name, 1)));
+        });
+        drop(parent);
+        RuntimeTelemetry::finish(&mut world, Instant::now());
+        let spans = &world.resource::<RuntimeTelemetry>().spans;
+        let child = spans.iter().find(|s| s.name_id == name).unwrap();
+        assert_eq!(child.parent_id, id);
+        assert_ne!(
+            child.thread_id,
+            spans.iter().find(|s| s.span_id == id).unwrap().thread_id
+        );
+    }
+    #[cfg(feature = "profiling")]
+    #[test]
+    fn span_loss_is_a_per_frame_delta() {
+        let mut world = World::new();
+        world.init_resource::<RuntimeTelemetry>();
+        RuntimeTelemetry::open(&mut world);
+        let pool = world.resource::<RuntimeTelemetry>().pool.clone();
+        for _ in 0..131075 {
+            drop(pool.begin(Default::default(), || 1));
+        }
+        RuntimeTelemetry::finish(&mut world, Instant::now());
+        assert_eq!(world.resource::<RuntimeTelemetry>().overflow_count, 3);
+        RuntimeTelemetry::open(&mut world);
+        RuntimeTelemetry::finish(&mut world, Instant::now());
+        assert_eq!(world.resource::<RuntimeTelemetry>().overflow_count, 0);
     }
 }

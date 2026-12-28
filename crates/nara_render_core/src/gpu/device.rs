@@ -1216,9 +1216,16 @@ pub(super) fn timestamp_policy_enabled() -> bool {
     cfg!(feature = "gpu-timestamps") || render_stats_enabled()
 }
 
+#[cfg(all(test, feature = "timestamp-support"))]
+thread_local! {
+    pub(super) static STATS_READS: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+}
+
 /// Returns whether periodic native render stats logging is requested via `NARA_RENDER_STATS=1`.
 #[cfg(feature = "timestamp-support")]
 pub fn render_stats_enabled() -> bool {
+    #[cfg(test)]
+    STATS_READS.update(|n| n + 1);
     cfg!(not(target_family = "wasm"))
         && std::env::var_os("NARA_RENDER_STATS").is_some_and(|v| v == "1")
 }

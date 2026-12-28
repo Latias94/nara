@@ -81,11 +81,11 @@ impl SpanRecorder {
         }
         record.thread_id = THREAD.with(|t| *t);
         record.span_id = i as u32 + 1;
+        record.start_ns = clock();
         let previous = PARENT.with(|p| p.replace((generation, record.span_id)));
         if previous.0 == generation {
             record.parent_id = previous.1;
         }
-        record.start_ns = clock();
         Some(SpanGuard {
             pool: self,
             generation,
@@ -129,11 +129,16 @@ pub struct SpanGuard<'a> {
     previous: (u64, u32),
     _thread: PhantomData<Rc<()>>,
 }
+impl SpanGuard<'_> {
+    pub fn span_id(&self) -> u32 {
+        self.record.span_id
+    }
+}
 impl Drop for SpanGuard<'_> {
     fn drop(&mut self) {
         let r = self.record;
-        let elapsed = (self.clock)().saturating_sub(r.start_ns);
         PARENT.with(|p| p.set(self.previous));
+        let elapsed = (self.clock)().saturating_sub(r.start_ns);
         if self.pool.generation.load(Acquire) != self.generation {
             return;
         }

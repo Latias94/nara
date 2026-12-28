@@ -21,6 +21,8 @@ pub struct GpuTelemetry {
     /// CPU-side work and its submission identity, available before GPU timings settle.
     pub native_work: Option<(SubmissionTicket, WgpuNativeWorkStats)>,
     #[cfg(feature = "timestamp-support")]
+    pub timing_ticket: Option<SubmissionTicket>,
+    #[cfg(feature = "timestamp-support")]
     pub frame_timing: Option<GpuFrameTiming>,
     #[cfg(feature = "timestamp-support")]
     pub pass_timings: Option<GpuPassTimings>,
@@ -46,6 +48,17 @@ impl DisabledGpuDrivenStats {
     }
 }
 impl GpuTelemetry {
+    #[cfg(feature = "timestamp-support")]
+    pub(super) fn publish_completed(
+        &mut self,
+        timing: Option<(SubmissionTicket, GpuFrameTiming, Option<&GpuPassTimings>)>,
+        counters: Option<GpuCounterSample>,
+    ) {
+        self.timing_ticket = timing.map(|t| t.0);
+        self.frame_timing = timing.map(|t| t.1);
+        self.pass_timings = timing.and_then(|t| t.2.cloned());
+        self.counters = counters;
+    }
     #[cfg(feature = "timestamp-support")]
     pub fn scope_timings(&self) -> Option<&GpuScopeTimings> {
         Some(self.pass_timings.as_ref()?.scopes())

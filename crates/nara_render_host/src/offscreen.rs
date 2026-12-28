@@ -2,6 +2,7 @@
 
 use std::{
     cell::RefCell,
+    collections::VecDeque,
     fmt,
     path::Path,
     time::{Duration, Instant},
@@ -941,10 +942,7 @@ impl OffscreenRunner {
             self.publish_diagnostics(&output, primary)?;
         }
         if cfg!(feature = "gpu-resource-stats") && steady && self.config.collect_timings {
-            if self.samples.cpu.len() >= 100_000 {
-                self.clear_timings();
-            }
-            self.samples.cpu.push(elapsed);
+            self.samples.record_cpu(elapsed);
             #[cfg(feature = "timestamp-support")]
             self.samples
                 .record_gpu(&self.renderer, output.report.ticket.ticket());
@@ -1133,6 +1131,10 @@ pub struct OffscreenPassSummary {
 
 #[derive(Debug, Default, Clone, PartialEq)]
 pub struct OffscreenTimingSummary {
+    /// Number of steady samples evicted since the last explicit reset.
+    pub dropped_timing_samples: u64,
+    /// Zero-based steady sample indices, inclusive.
+    pub retained_range: Option<std::ops::RangeInclusive<u64>>,
     /// CPU time includes submission and, for `step`, runtime update. GPU waits are excluded.
     pub cpu: Option<OffscreenDurationSummary>,
     #[cfg(feature = "timestamp-support")]
@@ -1179,24 +1181,61 @@ impl fmt::Display for OffscreenTimingSummary {
     }
 }
 
+const TIMING_CAPACITY: usize = 100_000;
+
+#[cfg(feature = "timestamp-support")]
+#[derive(Default)]
+struct TimingSeries(VecDeque<(u64, Duration)>);
+#[cfg(feature = "timestamp-support")]
+impl TimingSeries {
+    fn retain_from(&mut self, first: u64) -> bool {
+        while self.0.front().is_some_and(|(index, _)| *index < first) {
+            self.0.pop_front();
+        }
+        !self.0.is_empty()
+    }
+    fn summary(&self) -> Option<OffscreenDurationSummary> {
+        OffscreenDurationSummary::from_samples(&self.0.iter().map(|(_, d)| *d).collect::<Vec<_>>())
+    }
+}
 #[derive(Default)]
 struct TimingSamples {
-    cpu: Vec<Duration>,
+    dropped: u64,
+    cpu: VecDeque<Duration>,
     #[cfg(feature = "timestamp-support")]
-    gpu: Vec<Duration>,
+    gpu: TimingSeries,
     #[cfg(feature = "timestamp-support")]
-    scopes: BTreeMap<&'static str, Vec<Duration>>,
+    scopes: BTreeMap<&'static str, TimingSeries>,
     #[cfg(feature = "timestamp-support")]
-    passes: Vec<(RenderTarget, PassId, Vec<Duration>)>,
+    passes: Vec<(RenderTarget, PassId, TimingSeries)>,
 }
 
 impl TimingSamples {
+    fn record_cpu(&mut self, elapsed: Duration) {
+        if self.cpu.len() == TIMING_CAPACITY {
+            self.cpu.pop_front();
+            self.dropped += 1;
+            #[cfg(feature = "timestamp-support")]
+            {
+                self.gpu.retain_from(self.dropped);
+                self.scopes.retain(|_, s| s.retain_from(self.dropped));
+                self.passes
+                    .retain_mut(|(_, _, s)| s.retain_from(self.dropped));
+            }
+        }
+        self.cpu.push_back(elapsed);
+    }
+    fn current_index(&self) -> u64 {
+        self.dropped + self.cpu.len().saturating_sub(1) as u64
+    }
+
     #[cfg(feature = "timestamp-support")]
     fn record_gpu(&mut self, renderer: &Renderer, ticket: SubmissionTicket) {
         let Some((timing, passes)) = renderer.gpu_timings_for_submission(ticket) else {
             return;
         };
-        self.gpu.push(timing.duration);
+        let index = self.current_index();
+        self.gpu.0.push_back((index, timing.duration));
         if let Some(timings) = passes {
             // Use this ticket's tree. The latest completed sample may belong to another frame.
             self.record_scopes(
@@ -1213,9 +1252,13 @@ impl TimingSamples {
                         .iter_mut()
                         .find(|(target, id, _)| *target == pass.target && *id == pass.id)
                     {
-                        samples.push(duration);
+                        samples.0.push_back((index, duration));
                     } else {
-                        self.passes.push((pass.target, pass.id, vec![duration]));
+                        self.passes.push((
+                            pass.target,
+                            pass.id,
+                            TimingSeries(VecDeque::from([(index, duration)])),
+                        ));
                     }
                 }
             }
@@ -1231,25 +1274,29 @@ impl TimingSamples {
             }
         }
         for (label, elapsed) in frame {
-            self.scopes.entry(label).or_default().push(elapsed);
+            let index = self.current_index();
+            self.scopes
+                .entry(label)
+                .or_default()
+                .0
+                .push_back((index, elapsed));
         }
     }
 
     fn summarize(&self) -> OffscreenTimingSummary {
         OffscreenTimingSummary {
-            cpu: OffscreenDurationSummary::from_samples(&self.cpu),
+            dropped_timing_samples: self.dropped,
+            retained_range: (!self.cpu.is_empty()).then(|| self.dropped..=self.current_index()),
+            cpu: OffscreenDurationSummary::from_samples(
+                &self.cpu.iter().copied().collect::<Vec<_>>(),
+            ),
             #[cfg(feature = "timestamp-support")]
-            gpu: OffscreenDurationSummary::from_samples(&self.gpu),
+            gpu: self.gpu.summary(),
             #[cfg(feature = "timestamp-support")]
             scope_timings: self
                 .scopes
                 .iter()
-                .filter_map(|(&label, samples)| {
-                    Some((
-                        label.to_owned(),
-                        OffscreenDurationSummary::from_samples(samples)?,
-                    ))
-                })
+                .filter_map(|(&label, samples)| Some((label.to_owned(), samples.summary()?)))
                 .collect(),
             #[cfg(feature = "timestamp-support")]
             passes: self
@@ -1259,7 +1306,7 @@ impl TimingSamples {
                     Some(OffscreenPassSummary {
                         target: *target,
                         id: *id,
-                        duration: OffscreenDurationSummary::from_samples(samples)?,
+                        duration: samples.summary()?,
                     })
                 })
                 .collect(),
@@ -1339,4 +1386,27 @@ fn offscreen_device_requirements_include_registered_shader_owners() {
             .shader_fingerprint
     };
     assert_ne!(key(1), key(2));
+}
+
+#[test]
+fn steady_timings_slide_without_clearing_or_retaining_sparse_old_scopes() {
+    let mut samples = TimingSamples::default();
+    samples.record_cpu(Duration::from_secs(5));
+    #[cfg(feature = "timestamp-support")]
+    samples.record_scopes(std::iter::once((
+        GpuScopeKind::Subpass("old"),
+        Some(Duration::ZERO),
+    )));
+    for ns in 1..=100_001 {
+        samples.record_cpu(Duration::from_nanos(ns));
+    }
+    let summary = samples.summarize();
+    assert_eq!(summary.dropped_timing_samples, 2);
+    assert_eq!(summary.retained_range, Some(2..=100_001));
+    let cpu = summary.cpu.unwrap();
+    assert_eq!(cpu.samples, 100_000);
+    assert_eq!(cpu.min, Duration::from_nanos(2));
+    assert_eq!(cpu.max, Duration::from_nanos(100_001));
+    #[cfg(feature = "timestamp-support")]
+    assert!(summary.scope_timings.is_empty());
 }

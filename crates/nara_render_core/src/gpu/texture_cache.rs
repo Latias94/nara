@@ -478,7 +478,7 @@ impl TextureCache {
         &self,
         context: &GpuContext,
         descriptor: PooledTextureDescriptor,
-        work: &mut WgpuNativeWorkStats,
+        _work: &mut WgpuNativeWorkStats,
     ) -> Result<Arc<TextureLease>, WgpuRenderError> {
         context.callbacks().check_live()?;
         let device = context.device();
@@ -520,7 +520,10 @@ impl TextureCache {
                 view_formats: &[],
             };
             let texture = device.create_texture(&allocation);
-            work.created_texture_calls += 1;
+            #[cfg(feature = "gpu-resource-stats")]
+            {
+                _work.created_texture_calls += 1;
+            }
             let view = texture.create_view(&wgpu::TextureViewDescriptor {
                 dimension: descriptor.view_dimension,
                 aspect: descriptor.view_aspect,

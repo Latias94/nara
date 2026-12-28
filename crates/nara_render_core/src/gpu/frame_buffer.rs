@@ -280,7 +280,10 @@ impl FrameRingBuffer {
                 usage: wgpu::BufferUsages::MAP_WRITE | wgpu::BufferUsages::COPY_SRC,
                 mapped_at_creation: true,
             });
-            work.created_buffer_calls += 2;
+            #[cfg(feature = "gpu-resource-stats")]
+            {
+                work.created_buffer_calls += 2;
+            }
             (
                 Upload {
                     staging,

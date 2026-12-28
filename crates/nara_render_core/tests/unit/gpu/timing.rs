@@ -120,6 +120,49 @@ mod native {
         renderer.poll_gpu().unwrap();
     }
 
+    #[cfg(not(feature = "gpu-resource-stats"))]
+    #[test]
+    #[ignore = "requires a native Vulkan timestamp-query adapter"]
+    fn timestamp_only_publishes_gpu_samples_without_native_work() {
+        if !crate::gpu::device::render_stats_enabled() {
+            let status = std::process::Command::new(std::env::current_exe().unwrap())
+                .args([
+                    "--ignored",
+                    "timestamp_only_publishes_gpu_samples_without_native_work",
+                ])
+                .env("NARA_RENDER_STATS", "1")
+                .status()
+                .unwrap();
+            assert!(status.success());
+            return;
+        }
+        let mut renderer = Renderer::new(gpu(wgpu::Features::TIMESTAMP_QUERY));
+        let mut world = World::new();
+        let mut config = GpuProfilerConfig::default();
+        config.pass_profiling = true;
+        world.insert_resource(config);
+        let source = RenderFrameSourceGeneration::try_acquire().unwrap();
+        let views = ExtractedViews::default();
+        let target = image();
+        for index in 1..=4 {
+            let mut builder = RenderFrameBuilder::new(source, index, &views);
+            builder.add_image(target);
+            let output = renderer
+                .render_frame(&world, &builder.build().unwrap(), &[])
+                .unwrap();
+            wait(&mut renderer, &output.report);
+            renderer.publish_telemetry(&mut world);
+            let t = world.resource::<crate::gpu::GpuTelemetry>();
+            assert!(t.native_work.is_none());
+            assert_eq!(t.timing_ticket, Some(output.report.ticket.ticket()));
+            assert_eq!(t.frame_timing.unwrap().frame_index, index);
+            assert_eq!(
+                t.pass_timings.as_ref().unwrap().frame,
+                t.frame_timing.unwrap()
+            );
+        }
+    }
+
     struct TimedView {
         reject: RenderTarget,
         executed: Rc<Cell<usize>>,
@@ -510,4 +553,98 @@ fn completed_timing_history_is_bounded_and_keeps_the_latest_frame() {
         assert_eq!(sample.frame.duration, Duration::from_nanos(serial));
     }
     assert_eq!(completed.latest.unwrap().frame.frame_index, count - 1);
+}
+
+#[test]
+fn continuous_gpu_lag_and_timestamp_only_publish_completed_tickets() {
+    let epoch = GpuEpoch::next().unwrap();
+    let source = RenderFrameSourceGeneration::try_acquire().unwrap();
+    let ticket = |serial| SubmissionTicket { epoch, serial };
+    for lag in 1..=3 {
+        let mut c = CompletedTimings::default();
+        let mut telemetry = crate::gpu::GpuTelemetry::default();
+        for serial in 1..=32 {
+            let frame = GpuFrameTiming {
+                source,
+                frame_index: 1,
+                duration: Duration::from_nanos(serial),
+            };
+            c.publish(
+                ticket(serial),
+                CompletedTiming {
+                    frame,
+                    passes: Some(GpuPassTimings {
+                        frame,
+                        passes: Arc::from([]),
+                        submitted_at: TraceInstant::now(),
+                        scopes: GpuScopeTimings {
+                            scopes: Arc::from([]),
+                            frame_index: frame.frame_index,
+                            submitted_at: TraceInstant::now(),
+                        },
+                    }),
+                },
+            );
+            for native in [true, false] {
+                telemetry.native_work = native.then(|| (ticket(serial + lag), Default::default()));
+                telemetry.publish_completed(
+                    c.latest_submission(),
+                    Some(GpuCounterSample {
+                        ticket: ticket(serial),
+                        values: [0; GPU_COUNTER_COUNT],
+                    }),
+                );
+                assert_eq!(telemetry.timing_ticket, Some(ticket(serial)));
+                assert_eq!(telemetry.frame_timing, Some(frame));
+                assert_eq!(telemetry.pass_timings.as_ref().unwrap().frame, frame);
+                assert_eq!(telemetry.counters.as_ref().unwrap().ticket, ticket(serial));
+                assert_eq!(
+                    telemetry.native_work.map(|w| w.0),
+                    native.then(|| ticket(serial + lag))
+                );
+            }
+        }
+    }
+}
+
+#[cfg(feature = "gpu-resource-stats")]
+#[test]
+fn dropped_and_invalid_children_only_invalidate_their_own_parent() {
+    let now = TraceInstant::now();
+    let scope = |index, parent, dropped_children, gpu_duration| GpuTimingScope {
+        index,
+        parent,
+        dropped_children,
+        depth: 0,
+        kind: GpuScopeKind::Frame,
+        label: "test",
+        target: None,
+        cpu_start: now,
+        cpu_duration: Duration::ZERO,
+        gpu_start_offset: Some(Duration::ZERO),
+        gpu_duration,
+    };
+    let sample = GpuScopeTimings {
+        frame_index: 7,
+        submitted_at: now,
+        scopes: Arc::from([
+            scope(0, None, 0, Some(Duration::from_nanos(100))),
+            scope(1, Some(0), 1, Some(Duration::from_nanos(10))),
+            scope(2, Some(0), 0, Some(Duration::from_nanos(25))),
+            scope(3, Some(2), 0, None),
+        ]),
+    };
+    let tree = sample.pass_tree(
+        Default::default(),
+        nara_telemetry::SubmissionTicket {
+            epoch: 1,
+            serial: 7,
+        },
+        nara_telemetry::Measurement::Measured(100),
+    );
+    assert!(!tree.complete);
+    assert_eq!(tree.dropped_scopes, 1);
+    assert_eq!(tree.exclusive_ns(1), None);
+    assert_eq!(tree.exclusive_ns(2), None);
+    assert_eq!(tree.exclusive_ns(0), Some(75));
 }

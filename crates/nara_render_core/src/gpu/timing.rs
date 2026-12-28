@@ -109,6 +109,8 @@ impl GpuPassTimings {
 /// One interval in submission order. The CPU interval measures command encoding.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct GpuTimingScope {
+    /// Direct children omitted when the query set filled up.
+    pub dropped_children: u32,
     pub index: u16,
     pub parent: Option<u16>,
     pub depth: u8,
@@ -130,6 +132,56 @@ pub struct GpuScopeTimings {
 }
 
 impl GpuScopeTimings {
+    /// Project a completed submission without assigning unmeasured child work to its parent.
+    #[cfg(feature = "gpu-resource-stats")]
+    pub fn pass_tree(
+        &self,
+        frame_key: nara_telemetry::FrameKey,
+        ticket: nara_telemetry::SubmissionTicket,
+        gpu_duration_ns: nara_telemetry::Measurement<u64>,
+    ) -> nara_telemetry::GpuPassTree {
+        use nara_telemetry::{ClockAlignment, GpuPassTree, GpuScope};
+        let mut dropped_scopes = 0u32;
+        let mut missing = std::collections::HashSet::new();
+        let mut scopes = Vec::with_capacity(self.scopes.len());
+        for s in self.flat() {
+            dropped_scopes = dropped_scopes.saturating_add(s.dropped_children);
+            let nanos = |d: Duration| u64::try_from(d.as_nanos()).ok();
+            let interval = s
+                .gpu_start_offset
+                .and_then(nanos)
+                .zip(s.gpu_duration.and_then(nanos));
+            let Some((start_ns, duration_ns)) =
+                interval.filter(|(start, duration)| start.checked_add(*duration).is_some())
+            else {
+                if let Some(parent) = s.parent {
+                    missing.insert(parent);
+                }
+                continue;
+            };
+            scopes.push(GpuScope {
+                index: s.index,
+                parent: s.parent,
+                name: s.label.into(),
+                start_ns,
+                duration_ns,
+                has_missing_children: s.dropped_children != 0,
+            });
+        }
+        for scope in &mut scopes {
+            scope.has_missing_children |= missing.contains(&scope.index);
+        }
+        GpuPassTree {
+            ticket,
+            frame_key,
+            gpu_duration_ns,
+            complete: dropped_scopes == 0 && scopes.len() == self.scopes.len(),
+            scopes,
+            alignment: ClockAlignment::EstimatedSubmission,
+            dropped_scopes,
+        }
+    }
+
     /// Returns the recorded prefix, starting with the frame scope.
     pub fn flat(&self) -> &[GpuTimingScope] {
         &self.scopes
@@ -239,6 +291,12 @@ fn completion_export_preserves_ticket_cache() {
     assert_eq!(c.for_submission(ticket).unwrap().frame, frame);
 }
 impl CompletedTimings {
+    fn latest_submission(
+        &self,
+    ) -> Option<(SubmissionTicket, GpuFrameTiming, Option<&GpuPassTimings>)> {
+        let (ticket, sample) = self.recent.iter().max_by_key(|(ticket, _)| *ticket)?;
+        Some((*ticket, sample.frame, sample.passes.as_ref()))
+    }
     fn publish(&mut self, ticket: SubmissionTicket, sample: CompletedTiming) {
         if self.latest.as_ref().is_none_or(|current| {
             (current.frame.source, current.frame.frame_index)
@@ -332,12 +390,19 @@ impl TimestampRecording {
     ) -> Option<u16> {
         if self.scopes.len() == MAX_PROFILED_SCOPES {
             self.dropped = self.dropped.saturating_add(1);
+            if let Some(parent) = self
+                .active
+                .and_then(|index| self.scopes.get_mut(usize::from(index)))
+            {
+                parent.dropped_children = parent.dropped_children.saturating_add(1);
+            }
             return None;
         }
         let parent = self.active;
         let parent_scope = parent.and_then(|index| self.scopes.get(usize::from(index)));
         let index = self.scopes.len() as u16;
         self.scopes.push(GpuTimingScope {
+            dropped_children: 0,
             index,
             parent,
             depth: parent_scope.map_or(0, |scope| scope.depth + 1),
@@ -438,12 +503,12 @@ impl GpuTimestampProfiler {
     }
 
     pub fn new(context: &GpuContext) -> Option<Self> {
-        Self::try_new(context).ok()
+        Self::try_new(context, super::device::timestamp_policy_enabled()).ok()
     }
 
-    pub(super) fn try_new(context: &GpuContext) -> Result<Self, TimestampError> {
+    pub(super) fn try_new(context: &GpuContext, enabled: bool) -> Result<Self, TimestampError> {
         // A shared device may advertise timestamps even when this host opted out.
-        if !super::device::timestamp_policy_enabled() {
+        if !enabled {
             return Err(TimestampError::Disabled);
         }
         let device = context.device();
@@ -655,7 +720,12 @@ impl GpuTimestampProfiler {
         }
     }
 
-    /// Returns the completed sample with the greatest `(source, frame_index)` observed so far.
+    pub(super) fn latest_submission(
+        &self,
+    ) -> Option<(SubmissionTicket, GpuFrameTiming, Option<&GpuPassTimings>)> {
+        self.completed.latest_submission()
+    }
+    /// Returns the completed sample with the greatest (source, frame_index) observed so far.
     #[must_use]
     pub const fn latest(&self) -> Option<GpuFrameTiming> {
         match &self.completed.latest {

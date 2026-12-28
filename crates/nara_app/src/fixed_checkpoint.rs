@@ -524,7 +524,7 @@ impl App {
         #[cfg(feature = "telemetry")]
         let started_at = bevy_platform::time::Instant::now();
         #[cfg(feature = "telemetry")]
-        crate::RuntimeTelemetry::open(&mut self.world);
+        crate::RuntimeTelemetry::open_fixed(&mut self.world);
         let host_exit = std::mem::take(&mut *time::get_mut::<AppExitRequests>(&mut self.world)?);
         let result = (|| {
             for _ in 0..steps.get() {
