@@ -9,7 +9,7 @@ use nara_window::{
     PresentMode, WindowId,
     backend::{
         BackendWindowHandles, WindowPresentationStamp, WindowSurfaceLease, WindowSurfaceLifecycle,
-        WindowSurfaceStamp, WindowTargetError,
+        WindowTargetError,
     },
 };
 
@@ -37,12 +37,44 @@ pub struct DesktopSurface {
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 struct ConfiguredSurface {
-    surface: WindowSurfaceStamp,
+    binding: nara_window::SurfaceBindingGen,
     epoch: GpuEpoch,
     extent: Extent2d,
     requested: PresentMode,
     format: wgpu::TextureFormat,
     present_mode: wgpu::PresentMode,
+}
+
+impl ConfiguredSurface {
+    // Format and resolved present mode belong to this binding and adapter.
+    // Outdated/lost textures clear the cache before capabilities are re-read.
+    fn reusable(
+        &self,
+        current: &WindowSurfaceLifecycle,
+        epoch: GpuEpoch,
+        requested: PresentMode,
+    ) -> bool {
+        self.matches(current, epoch) && self.requested == requested
+    }
+    fn matches(&self, current: &WindowSurfaceLifecycle, epoch: GpuEpoch) -> bool {
+        self.binding == current.stamp.binding
+            && self.epoch == epoch
+            && (self.extent.width, self.extent.height)
+                == (
+                    current.resolution.physical_width,
+                    current.resolution.physical_height,
+                )
+    }
+}
+
+struct Acquisition<'a> {
+    lease: &'a WindowSurfaceLease,
+    permit: nara_window::PresentationPermit,
+}
+impl Drop for Acquisition<'_> {
+    fn drop(&mut self) {
+        self.lease.discard_permit(self.permit);
+    }
 }
 
 pub enum SurfaceAcquisition<'surface> {
@@ -57,10 +89,11 @@ pub enum SurfaceAcquisition<'surface> {
 /// A drawable frame that keeps its surface borrowed through presentation or discard.
 pub struct SurfaceFrame<'surface> {
     texture: wgpu::SurfaceTexture,
-    configured: ConfiguredSurface,
+    format: wgpu::TextureFormat,
+    present_mode: wgpu::PresentMode,
     presentation_sequence: u64,
     _surface: &'surface wgpu::Surface<'static>,
-    lease: &'surface WindowSurfaceLease,
+    acquisition: Acquisition<'surface>,
     _image: SurfaceImageLease,
 }
 
@@ -100,11 +133,11 @@ impl SurfaceFrameTarget for SurfaceFrame<'_> {
 
 impl SurfaceFrame<'_> {
     pub fn format(&self) -> wgpu::TextureFormat {
-        self.configured.format
+        self.format
     }
 
     pub fn present_mode(&self) -> wgpu::PresentMode {
-        self.configured.present_mode
+        self.present_mode
     }
 
     pub fn extent(&self) -> Extent2d {
@@ -151,22 +184,18 @@ impl SurfaceFrame<'_> {
         context: &GpuContext,
         frame_index: u64,
     ) -> Result<Option<WindowPresentationStamp>, WgpuRenderError> {
-        let owner = context.owner()?;
-        context.collect(&owner)?;
-        let _operation = self.lease.lock_operations();
+        let permit = self.acquisition.permit;
         let stamp = WindowPresentationStamp {
-            surface: self.configured.surface,
-            gpu_epoch: self.configured.epoch.nonzero(),
+            surface: permit.surface(),
+            gpu_epoch: permit.gpu_epoch(),
             frame_index,
             presentation_sequence: self.presentation_sequence,
             external_texture_revision: None,
         };
-        if self.configured.epoch != context.epoch() || !self.lease.admits_presentation(stamp) {
-            return Ok(None);
-        }
-        context.queue().present(self.texture);
         context
-            .confirm_presentation_owned(&owner, self.lease, stamp)
+            .present_with(self.acquisition.lease, permit, stamp, |queue| {
+                queue.present(self.texture)
+            })
             .map(|confirmed| confirmed.then_some(stamp))
     }
 }
@@ -223,12 +252,10 @@ impl DesktopSurface {
         {
             return Ok(false);
         }
-        if self.configured.is_some_and(|config| {
-            config.surface == current.stamp
-                && config.epoch == context.epoch()
-                && config.extent == extent
-                && config.requested == requested
-        }) {
+        if self
+            .configured
+            .is_some_and(|config| config.reusable(&current, context.epoch(), requested))
+        {
             return Ok(false);
         }
         let maximum = context.device().limits().max_texture_dimension_2d;
@@ -244,7 +271,7 @@ impl DesktopSurface {
         context.check_device_health(&owner)?;
         self.handle.configure(context.device(), &config);
         self.configured = Some(ConfiguredSurface {
-            surface: current.stamp,
+            binding: current.stamp.binding,
             epoch: context.epoch(),
             extent,
             requested,
@@ -290,9 +317,10 @@ impl DesktopSurface {
         &mut self,
         context: &GpuContext,
         owner: &GpuBoundary<'_>,
+        expected: nara_window::backend::WindowSurfaceStamp,
     ) -> Result<SurfaceAcquisition<'_>, SurfaceError> {
         let _operation = self.lease.lock_operations();
-        let Some(current) = self.lease.ready() else {
+        let Some(current) = self.lease.ready().filter(|c| c.stamp == expected) else {
             return Ok(SurfaceAcquisition::Skipped);
         };
         owner.check_live()?;
@@ -329,8 +357,8 @@ fn acquire_with_boundary<'surface>(
 ) -> Result<SurfaceAcquisition<'surface>, SurfaceError> {
     use wgpu::CurrentSurfaceTexture;
 
-    let Some(configured) = (*configured_slot)
-        .filter(|config| config.surface == current.stamp && config.epoch == context.epoch())
+    let Some(configured) =
+        (*configured_slot).filter(|config| config.matches(&current, context.epoch()))
     else {
         return Ok(SurfaceAcquisition::Reconfigure);
     };
@@ -358,13 +386,19 @@ fn acquire_with_boundary<'surface>(
         CurrentSurfaceTexture::Validation => return Err(SurfaceError::Validation),
     };
     let presentation_sequence = *next_presentation_sequence;
-    *next_presentation_sequence = presentation_sequence.saturating_add(1);
+    *next_presentation_sequence = presentation_sequence
+        .checked_add(1)
+        .ok_or(SurfaceError::Validation)?;
+    let permit = lease
+        .acquire_permit(current.stamp, context.epoch().nonzero())
+        .ok_or(SurfaceError::Validation)?;
     Ok(SurfaceAcquisition::Ready(SurfaceFrame {
         texture,
-        configured,
+        format: configured.format,
+        present_mode: configured.present_mode,
         presentation_sequence,
         _surface: handle,
-        lease,
+        acquisition: Acquisition { lease, permit },
         _image: owner.track_surface_image(),
     }))
 }
@@ -451,3 +485,7 @@ fn configuration(
 #[cfg(test)]
 #[path = "../tests/unit/surface.rs"]
 mod tests;
+
+#[cfg(all(test, not(target_family = "wasm")))]
+#[path = "../tests/unit/recovery_model.rs"]
+mod recovery_model;

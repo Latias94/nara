@@ -20,10 +20,15 @@ impl Owner {
         }
     }
     fn delays(self) -> &'static [u64] {
+        self.domain().delays_ms()
+    }
+}
+impl RecoveryDomain {
+    pub const fn delays_ms(self) -> &'static [u64] {
         match self {
-            Surface(_) => &[16, 32, 64, 128, 256, 512],
-            Gpu => &[100, 250, 500, 1000],
-            Audio => &[100, 250, 500],
+            Self::Surface => &[16, 32, 64, 128, 256, 512],
+            Self::Gpu => &[100, 250, 500, 1000],
+            Self::Audio => &[100, 250, 500],
         }
     }
 }

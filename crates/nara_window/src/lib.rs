@@ -784,6 +784,9 @@ impl WindowCloseRequests {
 }
 
 #[cfg(test)]
+#[path = "../tests/unit/lifecycle_model.rs"]
+mod lifecycle_model;
+#[cfg(test)]
 #[path = "../tests/unit/lifecycle_sequences.rs"]
 mod lifecycle_sequences;
 #[cfg(test)]

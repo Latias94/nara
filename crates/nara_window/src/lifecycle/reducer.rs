@@ -53,7 +53,7 @@ impl LifecycleStateMachine {
             FocusChanged { window, .. } => (Kind::Focus, Some(window)),
             OcclusionChanged { window, .. } => (Kind::Occlusion, Some(window)),
             SurfaceLost { stamp } | SurfaceBound { stamp } => (Kind::Surface, Some(stamp.window)),
-            PresentationConfirmed { stamp } => (Kind::Recovery, Some(stamp.surface.window)),
+            PresentationConfirmed { stamp, .. } => (Kind::Recovery, Some(stamp.surface.window)),
             DeviceLost { .. } | DeviceAvailable { .. } => {
                 return (Kind::Device, None, Some(Owner::Gpu));
             }
@@ -156,6 +156,28 @@ impl LifecycleStateMachine {
         } else {
             self.reduce(event, sink)?
         };
+        if outcome == Outcome::Applied {
+            match event {
+                WindowCreated { window, .. } => {
+                    self.presentations.remove(&window);
+                }
+                ApplicationSuspended | EnteringBackground | DeviceLost { .. } | Close => {
+                    for owner in self.presentations.values_mut() {
+                        owner.invalidate();
+                    }
+                }
+                ViewportChanged { .. }
+                | OcclusionChanged { occluded: true, .. }
+                | SurfaceBound { .. }
+                | SurfaceLost { .. }
+                | WindowCloseCommitted { .. } => {
+                    if let Some(owner) = id.and_then(|id| self.presentations.get_mut(&id)) {
+                        owner.invalidate();
+                    }
+                }
+                _ => {}
+            }
+        }
         if let Some((deadline, ticket)) = self.next_retry()
             && Some((deadline, ticket)) != old_retry
         {
@@ -395,23 +417,10 @@ impl LifecycleStateMachine {
                     _ => return Ok(DUPLICATE),
                 }
             }
-            PresentationConfirmed { stamp } => {
-                let id = stamp.surface.window;
-                if !self.can_acquire(id) || self.gpu_epoch != Some(stamp.gpu_epoch) {
+            PresentationConfirmed { permit, stamp } => {
+                if self.present(permit, stamp).is_err() {
                     return Ok(STALE);
                 }
-                let w = self.windows.get_mut(&id).unwrap();
-                if w.surface_generation != Some(stamp.surface.binding.get())
-                    || w.geometry_revision != stamp.surface.geometry.get()
-                    || w.last_presented.is_some_and(|last| {
-                        last.presentation_sequence >= stamp.presentation_sequence
-                    })
-                {
-                    return Ok((Outcome::Rejected, Reason::StaleGeometry));
-                }
-                w.last_presented = Some(stamp);
-                w.recovery.attempts = 0;
-                self.gpu.attempts = 0;
             }
             MemoryPressure { level } => sink.emit(Effect::TrimCaches(level))?,
             RetryDue { ticket } => return self.retry(ticket, sink),

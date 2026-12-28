@@ -131,6 +131,17 @@ pub struct WindowSurfaceLease {
     operations: Arc<Mutex<()>>,
 }
 
+/// Non-cloneable evidence of a validated handoff. A raw stamp cannot publish a frame.
+pub struct PresentationReceipt {
+    stamp: WindowPresentationStamp,
+    permit: crate::PresentationPermit,
+}
+impl PresentationReceipt {
+    pub fn stamp(&self) -> WindowPresentationStamp {
+        self.stamp
+    }
+}
+
 impl WindowSurfaceLease {
     /// Returns the exact surface-owner generation captured by this lease.
     ///
@@ -174,19 +185,109 @@ impl WindowSurfaceLease {
         if let Some(entry) = self.authority.lock().entries.get_mut(&self.window_id)
             && entry.binding == self.generation
         {
+            entry.owner.invalidate();
             entry.presented = None;
         }
     }
 
-    pub fn publish_presented(
+    /// Issue only after acquiring a drawable under the operation lock.
+    pub fn acquire_permit(
+        &self,
+        surface: WindowSurfaceStamp,
+        epoch: std::num::NonZeroU64,
+    ) -> Option<crate::PresentationPermit> {
+        self.acquire_for_revision(surface, epoch, None)
+    }
+
+    /// Captures the producer's immutable external texture revision at acquisition.
+    pub fn acquire_for_revision(
+        &self,
+        surface: WindowSurfaceStamp,
+        epoch: std::num::NonZeroU64,
+        revision: Option<u64>,
+    ) -> Option<crate::PresentationPermit> {
+        let mut registry = self.authority.lock();
+        let entry = registry.entries.get_mut(&self.window_id)?;
+        let current = entry.lifecycle(self.window_id);
+        if current.state != WindowSurfaceState::Ready
+            || surface != current.stamp
+            || surface.binding != self.generation
+        {
+            return None;
+        }
+        let permit = entry
+            .owner
+            .acquire(entry.incarnation, surface, epoch)
+            .ok()?;
+        entry.acquired_revision = revision;
+        Some(permit)
+    }
+
+    pub fn discard_permit(&self, permit: crate::PresentationPermit) -> bool {
+        self.authority
+            .lock()
+            .entries
+            .get_mut(&self.window_id)
+            .is_some_and(|entry| {
+                self.generation == permit.surface().binding && entry.owner.discard(permit)
+            })
+    }
+
+    /// Must be called under lock_operations, immediately before the physical handoff.
+    pub fn consume_permit(
+        &self,
+        permit: crate::PresentationPermit,
+        epoch: std::num::NonZeroU64,
+        stamp: WindowPresentationStamp,
+    ) -> Option<PresentationReceipt> {
+        let mut registry = self.authority.lock();
+        let entry = registry.entries.get_mut(&self.window_id)?;
+        if stamp.external_texture_revision != entry.acquired_revision
+            || stamp.surface.window != self.window_id
+            || self.generation != stamp.surface.binding
+            || !entry.admits_presentation(stamp)
+        {
+            return None;
+        }
+        let current = entry.lifecycle(self.window_id);
+        entry
+            .owner
+            .consume(permit, entry.incarnation, current.stamp, epoch, stamp)
+            .ok()?;
+        Some(PresentationReceipt { stamp, permit })
+    }
+
+    pub fn confirm_presented(
+        &self,
+        receipt: PresentationReceipt,
+        unavailable: &Arc<AtomicBool>,
+    ) -> bool {
+        let stamp = receipt.stamp;
+        if stamp.surface.window != self.window_id || stamp.surface.binding != self.generation {
+            return false;
+        }
+        self.authority.publish_presented(receipt, unavailable)
+    }
+
+    #[cfg(test)]
+    pub(crate) fn publish_presented(
         &self,
         stamp: WindowPresentationStamp,
         unavailable: &Arc<AtomicBool>,
     ) -> bool {
-        if stamp.surface.window != self.window_id || stamp.surface.binding != self.generation {
+        let _operation = self.lock_operations();
+        let Some(p) = self.acquire_for_revision(
+            stamp.surface,
+            stamp.gpu_epoch,
+            stamp.external_texture_revision,
+        ) else {
             return false;
-        }
-        self.authority.publish_presented(stamp, unavailable)
+        };
+        let Some(receipt) = self.consume_permit(p, stamp.gpu_epoch, stamp) else {
+            self.discard_permit(p);
+            return false;
+        };
+        self.confirm_presented(receipt, unavailable)
     }
 
     pub fn admits_presentation(&self, stamp: WindowPresentationStamp) -> bool {
@@ -321,6 +422,9 @@ impl WindowPresentationRequirement {
 }
 
 struct BackendWindowEntry {
+    incarnation: crate::WindowGeneration,
+    owner: crate::PresentationOwner,
+    acquired_revision: Option<u64>,
     operations: Arc<Mutex<()>>,
     provider: Option<WindowHandleProvider>,
     phase: WindowTargetPhase,
@@ -341,8 +445,15 @@ struct BackendWindowEntry {
 }
 
 impl BackendWindowEntry {
-    fn new(provider: WindowHandleProvider, resolution: WindowResolution) -> Self {
+    fn new(
+        provider: WindowHandleProvider,
+        resolution: WindowResolution,
+        incarnation: crate::WindowGeneration,
+    ) -> Self {
         Self {
+            incarnation,
+            owner: Default::default(),
+            acquired_revision: None,
             operations: Arc::default(),
             provider: Some(provider),
             phase: WindowTargetPhase::Active,
@@ -409,6 +520,7 @@ impl BackendWindowEntry {
 
     fn detach_binding(&mut self) {
         if self.surface_owned && self.last_owner == Some(self.binding) {
+            self.owner.invalidate();
             self.binding.0 += 1;
             self.presented = None;
         }
@@ -416,6 +528,7 @@ impl BackendWindowEntry {
 
     fn set_occluded(&mut self, occluded: bool) {
         if self.occluded != occluded {
+            self.owner.invalidate();
             self.occluded = occluded;
             self.presented = None;
             self.geometry.0 = self.geometry.0.saturating_add(1);
@@ -447,6 +560,7 @@ impl BackendWindowEntry {
         if self.phase != WindowTargetPhase::Active {
             return WindowTargetTransition::Unchanged;
         }
+        self.owner.invalidate();
         self.presented = None;
         self.phase = if self.surface_owned {
             WindowTargetPhase::RetireRequested
@@ -520,7 +634,9 @@ impl BackendWindowHandles {
         let mut registry = self.lock();
         match registry.entries.entry(window_id) {
             Entry::Vacant(entry) => {
-                entry.insert(BackendWindowEntry::new(provider, resolution));
+                let generation = crate::WindowGeneration::allocate()
+                    .map_err(|_| WindowTargetError::SurfaceGenerationExhausted { window_id })?;
+                entry.insert(BackendWindowEntry::new(provider, resolution, generation));
                 Ok(())
             }
             Entry::Occupied(_) => Err(WindowTargetError::DuplicateWindow { window_id }),
@@ -616,6 +732,7 @@ impl BackendWindowHandles {
             .0
             .checked_add(1)
             .ok_or(WindowTargetError::GeometryGenerationExhausted { window_id })?;
+        entry.owner.invalidate();
         entry.resolution = resolution;
         entry.viewport = Some(metrics);
         entry.presented = None;
@@ -746,6 +863,7 @@ impl BackendWindowHandles {
 
     pub fn clear_presentation(&self, window_id: WindowId) {
         if let Some(entry) = self.lock().entries.get_mut(&window_id) {
+            entry.owner.invalidate();
             entry.presented = None;
         }
     }
@@ -766,14 +884,19 @@ impl BackendWindowHandles {
 
     fn publish_presented(
         &self,
-        stamp: WindowPresentationStamp,
+        receipt: PresentationReceipt,
         unavailable: &Arc<AtomicBool>,
     ) -> bool {
+        let stamp = receipt.stamp;
         let mut registry = self.lock();
         let Some(entry) = registry.entries.get_mut(&stamp.surface.window) else {
             return false;
         };
-        if !entry.admits_presentation(stamp) || unavailable.load(Ordering::Acquire) {
+        if entry.incarnation != receipt.permit.window_generation()
+            || !entry.owner.was_consumed(receipt.permit)
+            || !entry.admits_presentation(stamp)
+            || unavailable.load(Ordering::Acquire)
+        {
             return false;
         }
         entry.last_presented = Some(stamp);
@@ -821,6 +944,7 @@ impl BackendWindowHandles {
                 .ok_or(WindowTargetError::SurfaceActivationAfterRetirement { window_id })?
                 .source,
         );
+        entry.owner.invalidate();
         entry.binding_reserved = false;
         entry.binding = generation;
         entry.last_owner = Some(generation);

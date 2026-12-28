@@ -165,7 +165,8 @@ fn device_recovery_waits_for_visibility_and_current_presentation() {
     assert_eq!(t.source_epoch, Some(epoch(31)));
     m.finish(t, RecoveryResult::Recovered(epoch(9)));
     assert!(m.machine.can_acquire(ID));
-    let present = |gpu, seq| PresentationConfirmed {
+    let present = |permit, gpu, seq| PresentationConfirmed {
+        permit,
         stamp: WindowPresentationStamp {
             surface: stamp(9, 3),
             gpu_epoch: epoch(gpu),
@@ -174,14 +175,16 @@ fn device_recovery_waits_for_visibility_and_current_presentation() {
             external_texture_revision: None,
         },
     };
-    assert_eq!(m.send(present(8, 1)), Outcome::Rejected);
+    let permit = m.machine.acquire(ID).unwrap();
+    assert_eq!(m.send(present(permit, 8, 1)), Outcome::Rejected);
     assert_eq!(m.machine.gpu().attempts, 1);
-    assert_eq!(m.send(present(31, 2)), Outcome::Applied);
+    assert_eq!(m.send(present(permit, 31, 2)), Outcome::Applied);
     assert_eq!(m.machine.gpu().attempts, 0);
     assert_eq!(m.machine.window(ID).unwrap().recovery.attempts, 0);
     let len = m.machine.history().len();
     for seq in 3..500 {
-        assert_eq!(m.send(present(31, seq)), Outcome::Applied);
+        let permit = m.machine.acquire(ID).unwrap();
+        assert_eq!(m.send(present(permit, 31, seq)), Outcome::Applied);
     }
     assert_eq!(m.machine.history().len(), len);
 }

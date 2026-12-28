@@ -858,29 +858,26 @@ impl GpuContext {
         owner.check_live()
     }
 
-    /// Confirms a frame after a cooperating host hands it off for presentation. The host must
-    /// supply the original window/epoch/geometry stamp and any external texture revision.
-    pub fn confirm_presentation(
+    /// Keep both owners through handoff and confirmation. External texture producers
+    /// supply the original revision in the stamp and perform the handoff in submit.
+    pub fn present_with(
         &self,
         lease: &WindowSurfaceLease,
+        permit: nara_window::PresentationPermit,
         stamp: WindowPresentationStamp,
+        submit: impl FnOnce(&wgpu::Queue),
     ) -> Result<bool, WgpuRenderError> {
         let owner = self.owner()?;
+        self.collect(&owner)?;
         let _operation = lease.lock_operations();
-        self.confirm_presentation_owned(&owner, lease, stamp)
-    }
-
-    /// Confirms a presented frame while the caller already holds the epoch owner boundary and
-    /// surface operation lock.
-    pub fn confirm_presentation_owned(
-        &self,
-        owner: &GpuBoundary<'_>,
-        lease: &WindowSurfaceLease,
-        stamp: WindowPresentationStamp,
-    ) -> Result<bool, WgpuRenderError> {
-        self.check_device_health(owner)?;
-        Ok(stamp.gpu_epoch == self.epoch().nonzero()
-            && lease.publish_presented(stamp, self.unavailable_signal()))
+        self.check_device_health(&owner)?;
+        let Some(receipt) = lease.consume_permit(permit, self.epoch().nonzero(), stamp) else {
+            return Ok(false);
+        };
+        owner.check_live()?;
+        submit(self.queue());
+        self.check_device_health(&owner)?;
+        Ok(lease.confirm_presented(receipt, self.unavailable_signal()))
     }
 
     fn device_removed(&self) -> bool {

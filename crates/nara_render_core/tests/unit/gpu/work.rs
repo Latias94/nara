@@ -150,7 +150,11 @@ fn a2_submission_holes_and_wake_only_callbacks_cannot_recycle_dual_end_leases() 
 fn a2_loss_wins_over_completion_and_late_maps_and_allows_a_fresh_epoch() {
     let mut lifecycle = DeviceLifecycle::default();
     let stale_request = lifecycle.begin_request().unwrap();
+    assert!(lifecycle.begin_request().is_err());
+    assert_eq!(lifecycle.pending_request(), Some(stale_request));
+    assert!(lifecycle.cancel_request(stale_request));
     let old_epoch = lifecycle.begin_request().unwrap();
+    assert!(!lifecycle.cancel_request(stale_request));
     assert!(!lifecycle.install(stale_request));
     assert!(lifecycle.install(old_epoch));
 

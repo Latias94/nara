@@ -1,5 +1,7 @@
 //! Portable lifecycle identities and bounded recovery history. Backend resources stay with owners.
+mod presentation;
 mod recovery;
+pub use presentation::{PresentationOwner, PresentationRejection};
 mod reducer;
 use crate::{InputRevocation, MemoryPressureLevel, WindowId, WindowViewportMetrics};
 use std::{collections::BTreeMap, num::NonZeroU64};
@@ -264,6 +266,7 @@ pub enum LifecycleEvent {
         epoch: NonZeroU64,
     },
     PresentationConfirmed {
+        permit: PresentationPermit,
         stamp: WindowPresentationStamp,
     },
     SurfaceLost {
@@ -352,6 +355,7 @@ pub struct LifecycleTransition {
     pub retry_after_ms: Option<u32>,
 }
 
+#[cfg_attr(test, derive(Clone))]
 pub struct LifecycleTransitionRing {
     entries: [Option<LifecycleTransition>; LIFECYCLE_HISTORY_CAPACITY],
     next: usize,
@@ -409,7 +413,7 @@ pub struct PresentationPermit {
 }
 
 impl PresentationPermit {
-    pub fn new(
+    fn new(
         window_generation: WindowGeneration,
         surface: WindowSurfaceStamp,
         gpu_epoch: NonZeroU64,
@@ -444,7 +448,9 @@ impl PresentationPermit {
 }
 
 #[cfg_attr(feature = "runtime", derive(nara_ecs::Resource))]
+#[cfg_attr(test, derive(Clone))]
 pub struct LifecycleStateMachine {
+    presentations: BTreeMap<WindowId, PresentationOwner>,
     application: ApplicationPhase,
     windows: BTreeMap<WindowId, WindowLifecycleState>,
     gpu: RecoveryState,
@@ -471,6 +477,7 @@ impl Default for LifecycleStateMachine {
             in_flight: None,
         };
         Self {
+            presentations: BTreeMap::new(),
             application: ApplicationPhase::Starting,
             windows: BTreeMap::new(),
             gpu: idle,

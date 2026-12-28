@@ -174,7 +174,7 @@ fn a1_fake_windows_skip_non_ready_surfaces_and_reject_stale_geometry() {
         stamps
     };
     let before = submit([&first_lease, &sibling_lease], 1)[0];
-    assert!(first_lease.publish_presented(before, &signal));
+    assert!(publish_mock(&first_lease, before, &signal));
     let original_gen = before.surface.geometry;
 
     handles
@@ -231,8 +231,8 @@ fn a1_fake_windows_skip_non_ready_surfaces_and_reject_stale_geometry() {
     assert!(after.surface.geometry > original_gen);
     assert_eq!(after.surface.geometry.get(), before_resize + 3);
     assert!(after.surface.binding > before.surface.binding);
-    assert!(first_lease.publish_presented(after, &signal));
-    assert!(!first_lease.publish_presented(before, &signal));
+    assert!(publish_mock(&first_lease, after, &signal));
+    assert!(!publish_mock(&first_lease, before, &signal));
 
     let mut runtime = desktop_runtime(None, true);
     runtime.drive(Duration::ZERO).unwrap();
@@ -515,7 +515,7 @@ fn gpu_occlusion_retries_and_recovers_without_a_platform_callback() {
         external_texture_revision: None,
     };
     let available = Arc::new(AtomicBool::new(false));
-    assert!(lease.publish_presented(presentation, &available));
+    assert!(publish_mock(&lease, presentation, &available));
     assert!(matches!(
         transient_occlusion(&lease),
         SurfaceAcquisition::Occluded
@@ -543,7 +543,14 @@ fn gpu_occlusion_retries_and_recovers_without_a_platform_callback() {
     }
     assert!(healthy.take_attempt(sibling, true, true, deadline));
     assert!(slot.take_attempt(stamp, true, false, deadline));
-    assert!(lease.publish_presented(presentation, &available));
+    assert!(publish_mock(
+        &lease,
+        WindowPresentationStamp {
+            presentation_sequence: 2,
+            ..presentation
+        },
+        &available
+    ));
     assert!(!slot.take_attempt(stamp, true, false, deadline));
 
     slot.retry = SurfaceRetry::after_attempt(stamp, now);
@@ -574,16 +581,19 @@ fn a_lost_device_retires_its_epoch_without_closing_the_runtime() {
             .maintain(&mut runtime, &handles, now)
             .unwrap()
             .next_wake,
-        Some(now)
+        Some(now + Duration::from_millis(100))
     );
     assert_eq!(runtime.state(), RuntimeState::Running);
     assert!(driver.renderer.is_none());
     assert_eq!(driver.device.state(), DeviceLifecycleState::Starting);
-    assert!(
-        driver
-            .retire(&mut runtime, &handles, &[WindowId::PRIMARY], now)
-            .unwrap()
-    );
+    let deadline = now + Duration::from_secs(5);
+    while !driver
+        .retire(&mut runtime, &handles, &[WindowId::PRIMARY], Instant::now())
+        .unwrap()
+    {
+        assert!(Instant::now() < deadline);
+        std::thread::sleep(Duration::from_millis(10));
+    }
     assert!(driver.renderer.is_none());
 }
 
@@ -719,7 +729,11 @@ fn render_stats_enables_desktop_pass_timing() {
     let mut world = World::new();
     let instance =
         wgpu::Instance::new(wgpu::InstanceDescriptor::new_without_display_handle_from_env());
-    assert!(driver.ensure_renderer(&mut world, instance, None).unwrap());
+    assert!(
+        driver
+            .ensure_renderer(&mut world, instance, None, Instant::now())
+            .unwrap()
+    );
     assert!(world.resource::<GpuProfilerConfig>().pass_profiling);
     let renderer = driver.renderer.as_mut().unwrap();
     let extent = Extent2d::new(8, 8).unwrap();
@@ -1074,6 +1088,8 @@ fn render_desktop_frame_prewarm_slice_skips_acquire_and_aborts_frame() {
                     resident: 1,
                     compiled: 1,
                     pending: 2,
+                    blocking: 2,
+                    queued: 2,
                     ..Default::default()
                 }),
             },
@@ -1120,6 +1136,8 @@ fn render_desktop_frame_prewarm_slice_skips_acquire_and_aborts_frame() {
                         resident: 1,
                         compiled: 1,
                         pending: 2,
+                        blocking: 2,
+                        queued: 2,
                         ..Default::default()
                     })
                 );
@@ -1274,4 +1292,78 @@ fn desktop_pipeline_cache_resolution_respects_world_explicit_disable_over_driver
     let expected_default = desktop_pipeline_cache_config(&mut world);
     let resolved = default_driver.resolve_device_requirements(&mut world);
     assert_eq!(resolved.pipeline_cache, Some(expected_default));
+}
+
+fn publish_mock(
+    lease: &nara_window::backend::WindowSurfaceLease,
+    stamp: WindowPresentationStamp,
+    signal: &Arc<std::sync::atomic::AtomicBool>,
+) -> bool {
+    let _operation = lease.lock_operations();
+    let Some(p) = lease.acquire_for_revision(
+        stamp.surface,
+        stamp.gpu_epoch,
+        stamp.external_texture_revision,
+    ) else {
+        return false;
+    };
+    let Some(r) = lease.consume_permit(p, stamp.gpu_epoch, stamp) else {
+        lease.discard_permit(p);
+        return false;
+    };
+    lease.confirm_presented(r, signal)
+}
+
+#[test]
+fn only_confirmed_presentations_reset_bounded_recovery_deadlines() {
+    use nara_window::RecoveryDomain;
+    for (domain, delays) in [
+        (RecoveryDomain::Surface, &[16, 32, 64, 128, 256, 512][..]),
+        (RecoveryDomain::Gpu, &[100, 250, 500, 1000][..]),
+    ] {
+        let mut now = Instant::now();
+        let mut driver = DesktopPresentationDriver::default();
+        let id = WindowId::PRIMARY;
+        driver.surfaces.insert(id, SurfaceSlot::default());
+        for (i, &ms) in delays.iter().enumerate() {
+            let budget = if domain == RecoveryDomain::Gpu {
+                &mut driver.device_retry
+            } else {
+                &mut driver.surfaces.get_mut(&id).unwrap().recovery
+            };
+            budget.fail(domain, now);
+            budget.fail(domain, now);
+            let deadline = now + Duration::from_millis(ms);
+            assert!(!budget.ready(deadline - Duration::from_millis(1)));
+            assert_eq!(budget.attempts, i);
+            assert_eq!(driver.next_retry(), Some(deadline));
+            if domain == RecoveryDomain::Surface {
+                driver.surfaces.get_mut(&id).unwrap().blocked = true;
+                assert_eq!(driver.next_retry(), None);
+                driver.surfaces.get_mut(&id).unwrap().blocked = false;
+            }
+            let budget = if domain == RecoveryDomain::Gpu {
+                &mut driver.device_retry
+            } else {
+                &mut driver.surfaces.get_mut(&id).unwrap().recovery
+            };
+            now = deadline;
+            assert!(budget.ready(now));
+            budget.dispatch();
+            assert_eq!(budget.attempts, i + 1);
+        }
+        let budget = if domain == RecoveryDomain::Gpu {
+            &mut driver.device_retry
+        } else {
+            &mut driver.surfaces.get_mut(&id).unwrap().recovery
+        };
+        for _ in 0..10000 {
+            budget.fail(domain, now);
+            assert!(!budget.ready(now));
+            assert_eq!(budget.deadline, None);
+        }
+        budget.confirmed();
+        assert_eq!(budget.attempts, 0);
+        assert!(budget.ready(now));
+    }
 }

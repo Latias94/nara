@@ -251,10 +251,30 @@ pub fn apply_window_event(world: &mut World, event: &WindowEvent) {
     }
 
     let mut query = world.query::<&mut Window>();
-
+    let mut geometry = None;
     for mut window in query.iter_mut(world) {
         if window_event_changes_window(&window, event) {
+            let before = window.resolution;
             apply_window_event_to_window(&mut window, event);
+            if before != window.resolution {
+                geometry = Some(window.resolution);
+            }
+        }
+    }
+    // Logical windows may receive A -> B -> A between two extraction passes.
+    // Preserve each edge just as the native surface authority does.
+    if let Some(resolution) = geometry
+        && !world
+            .get_resource::<backend::BackendWindowHandles>()
+            .is_some_and(|h| h.is_registered(window_id))
+    {
+        let metrics = world
+            .get_resource::<crate::WindowViewportRegistry>()
+            .and_then(|r| r.get(window_id))
+            .map(|m| m.with_resolution(resolution))
+            .or_else(|| crate::WindowViewportMetrics::from_resolution(resolution, 0).ok());
+        if let Some(metrics) = metrics {
+            let _ = set_window_viewport(world, window_id, metrics);
         }
     }
 }

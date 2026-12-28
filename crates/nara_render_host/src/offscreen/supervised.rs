@@ -108,7 +108,6 @@ impl SupervisedOffscreenRunner {
             app,
             OffscreenRunnerConfig::default().with_collect_timings(false),
         )?;
-        output.renderer_generation.store(1, Ordering::Release);
         Ok(Self {
             runner,
             output,
@@ -226,9 +225,6 @@ impl SupervisedOffscreenRunner {
         }
         match self.runner.submit() {
             Ok((frame, output)) => {
-                self.output
-                    .max_submitted_frame
-                    .fetch_max(self.runner.frame_index(), Ordering::Release);
                 self.pending = Some(PendingFrame {
                     frame,
                     output,
@@ -280,6 +276,10 @@ impl SupervisedOffscreenRunner {
         {
             Ok(output) => {
                 self.output.fallback.store(false, Ordering::Release);
+                self.output.renderer_generation.store(1, Ordering::Release);
+                self.output
+                    .max_submitted_frame
+                    .fetch_max(self.runner.frame_index(), Ordering::Release);
                 self.latest = Some(output)
             }
             Err(OffscreenRunnerError::WindowSuspended) => self.latest = None,
