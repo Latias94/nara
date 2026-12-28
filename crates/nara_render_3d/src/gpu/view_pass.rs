@@ -164,7 +164,7 @@ impl Gpu3dPass {
         self.view_jitters.lock().retire_target(target, stamp);
         self.motion.history.retire_target(target, stamp);
         self.csm.retire_target(target, stamp);
-        for feature in self.features_mut() {
+        for feature in self.submission_features_mut() {
             feature.retire_targets(&matches);
         }
         if let Some(gpu) = &mut self.gpu {
@@ -190,7 +190,7 @@ impl Gpu3dPass {
         for view in frame.views() {
             self.csm.take_recycled(view.id);
         }
-        for feature in self.features_mut() {
+        for feature in self.submission_features_mut() {
             feature.finish_target(frame, submitted);
         }
     }
@@ -245,9 +245,17 @@ impl Gpu3dPass {
             self.target_captures.clear();
         }
         self.target_captures.stamp = Some(stamp);
+        let previous_count = self.target_captures.used;
         let (index, reused) = self.target_captures.capture_index(frame, outlines);
         self.select_capture(index);
         if !reused {
+            // A changed outline consumer rebuilds batches in an existing capture. Keep
+            // the dependencies inspected for that target, never a recycled slot's reads.
+            let inspected = if index < previous_count {
+                self.draws.inspected_image_reads.take()
+            } else {
+                None
+            };
             self.scene.capture(world, frame, outlines, &self.lod_views);
             self.scene.target.disable_ibl = !self.view_support.storage_compute;
             use nara_render_core::gpu::post_process::{MOTION_VECTORS_DEMAND, TEMPORAL_AA_DEMAND};
@@ -284,7 +292,18 @@ impl Gpu3dPass {
             });
             self.draws
                 .prepare(&self.scene, frame, culling, min_screen_pixels);
+            self.draws.inspected_image_reads = inspected;
         }
+        self.refresh_shadows(effect_lighting, world, frame, has_consumer);
+    }
+
+    fn refresh_shadows(
+        &mut self,
+        effect_lighting: bool,
+        world: &World,
+        frame: &RenderFramePacket,
+        has_consumer: &dyn Fn(RenderViewId, &'static str) -> bool,
+    ) {
         self.draws.effect_lighting = effect_lighting;
         let changed = self.draws.plan_shadows_with_static_cache(
             &self.scene,
@@ -304,16 +323,22 @@ impl Gpu3dPass {
                 (hint, lighting_cut)
             },
         );
-        if reused
-            && changed
-            && let Some(inspected) = &self.draws.inspected_image_reads
-        {
+        if changed && let Some(inspected) = &self.draws.inspected_image_reads {
             let mut reads = HashSet::new();
             let result = frame_images::declare(&self.scene, &self.draws, &mut |image| {
                 reads.insert(image);
             });
             self.draws.shadow_image_reads_changed = result.is_err() || reads != *inspected;
         }
+    }
+
+    pub(super) fn validate_shadow_image_reads(&self) -> Result<(), WgpuRenderError> {
+        if self.draws.shadow_image_reads_changed {
+            return Err(WgpuRenderError::InvalidTarget(
+                "3D feature changed shadow image reads after demand inspection",
+            ));
+        }
+        Ok(())
     }
 
     pub(super) fn inspect_image_reads(
@@ -335,6 +360,7 @@ impl Gpu3dPass {
             }
         })?;
         self.draws.inspected_image_reads = Some(reads);
+        self.draws.shadow_image_reads_changed = false;
         Ok(())
     }
 
@@ -344,11 +370,61 @@ impl Gpu3dPass {
         frame: &RenderFramePacket,
         has_consumer: &dyn Fn(RenderViewId, &'static str) -> bool,
     ) {
-        let demand = self
+        // 1. Establish visibility and receiver batches, reusing any RTT inspection.
+        let provisional_demand = self
             .effects
             .as_ref()
             .is_some_and(|e| e.inspect_lighting_demand(world, frame.target().logical_id()));
-        self.capture_draws(demand, world, frame, has_consumer);
+        self.capture_draws(provisional_demand, world, frame, has_consumer);
+
+        // 2. Extract effects once against those batches and freeze their target demand.
+        if let Some(effects) = &mut self.effects {
+            let layers = self
+                .scene
+                .views
+                .values()
+                .fold(RenderLayers::NONE, |layers, view| {
+                    layers.union(view.visibility.layers)
+                });
+            let mut receivers = frame.views().iter().filter_map(|view| {
+                let batches = self.draws.view(view.id).ok()?;
+                let after_opaque = self.features[RenderFeature3dStage::AfterOpaque as usize]
+                    .iter()
+                    .any(|feature| feature.is_active_for_view(view));
+                batches
+                    .has_decal_receivers(after_opaque)
+                    .then_some((batches.visibility.layers, batches.frustum))
+            });
+            let target = frame.target().logical_id();
+            let eligible = |entity, layers, bounds: Option<nara_core::BoundingSphere>| {
+                frame.composited_views().iter().any(|view| {
+                    self.draws.view(view.id).is_ok_and(|batch| {
+                        batch.visibility.sees_sphere(
+                            entity,
+                            layers,
+                            bounds.map(|sphere| (&batch.frustum, sphere)),
+                        )
+                    })
+                })
+            };
+            effects.extract(world, target, layers, &eligible, &mut receivers);
+            effects.select_target(target);
+            let frozen = effects.needs_scene_lighting_for_target(target);
+            if frozen != provisional_demand {
+                self.refresh_shadows(frozen, world, frame, has_consumer);
+            }
+        }
+
+        // 3. All downstream decisions observe the same final shadow plan.
+        self.finalize_target_plan(world, frame, has_consumer);
+    }
+
+    fn finalize_target_plan(
+        &mut self,
+        world: &World,
+        frame: &RenderFramePacket,
+        has_consumer: &dyn Fn(RenderViewId, &'static str) -> bool,
+    ) {
         if !self.has_hdr_format
             && frame.post_process_mode() == nara_render_core::PostProcessMode::Inherit
         {
@@ -412,45 +488,6 @@ impl Gpu3dPass {
             requests.concrete = self.starting_pso().then(Default::default);
         }
         self.prepare_gi_status(world, frame);
-        if let Some(effects) = &mut self.effects {
-            let layers = self
-                .scene
-                .views
-                .values()
-                .fold(RenderLayers::NONE, |layers, view| {
-                    layers.union(view.visibility.layers)
-                });
-            let mut receivers = frame.views().iter().filter_map(|view| {
-                let batches = self.draws.view(view.id).ok()?;
-                let after_opaque = self.features[RenderFeature3dStage::AfterOpaque as usize]
-                    .iter()
-                    .any(|feature| feature.is_active_for_view(view));
-                batches
-                    .has_decal_receivers(after_opaque)
-                    .then_some((batches.visibility.layers, batches.frustum))
-            });
-            let target = frame.target().logical_id();
-            let eligible = |entity, layers, bounds: Option<nara_core::BoundingSphere>| {
-                frame.composited_views().iter().any(|view| {
-                    self.draws.view(view.id).is_ok_and(|batch| {
-                        batch.visibility.sees_sphere(
-                            entity,
-                            layers,
-                            bounds.map(|sphere| (&batch.frustum, sphere)),
-                        )
-                    })
-                })
-            };
-            effects.extract(world, target, layers, &eligible, &mut receivers);
-            effects.select_target(target);
-            // Owners may discover lit emitters during extraction. Refresh only the
-            // shadow demand on the already captured target when that happens.
-            let frozen = effects.needs_scene_lighting_for_target(target);
-            if frozen != self.draws.effect_lighting {
-                self.capture_draws(frozen, world, frame, has_consumer);
-                self.scene.capture_probes(world, &self.draws);
-            }
-        }
     }
 }
 
@@ -668,6 +705,8 @@ impl RenderViewPass for Gpu3dPass {
         self.csm.finish_retirements(submitted);
         self.driven.finish_retirements(submitted);
         self.scene.instances.lods.finish_extraction(submitted);
+        // The renderer settles extraction even after abort_frame or early validation
+        // failure. This is the sole commit/rollback callback for submission features.
         for feature in self.submission_features_mut() {
             feature.finish_frame_extraction(submitted);
         }
@@ -802,11 +841,7 @@ impl RenderViewPass for Gpu3dPass {
     }
 
     fn plan(&self, graph: &mut ViewGraph<'_>, view: &ExtractedView) -> Result<(), WgpuRenderError> {
-        if self.draws.shadow_image_reads_changed {
-            return Err(WgpuRenderError::InvalidTarget(
-                "3D feature changed shadow image reads after demand inspection",
-            ));
-        }
+        self.validate_shadow_image_reads()?;
         schedule::plan(self, graph, view)?;
         // Missing shared writers remove the candidate before its record hook runs.
         for check in &self.depth_effect_diagnostics {
@@ -960,7 +995,7 @@ impl RenderPresentationHook for Gpu3dPass {
         self.csm.retire_windows();
         self.driven.retire_targets(window_target, None);
         self.scene.instances.lods.retire_targets(window_target);
-        for feature in self.features_mut() {
+        for feature in self.submission_features_mut() {
             feature.retire_targets(&|target, _| window_target(target));
         }
 

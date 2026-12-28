@@ -1,4 +1,4 @@
-use std::{borrow::Cow, mem::size_of};
+use std::{borrow::Cow, mem::size_of, sync::OnceLock};
 
 use bytemuck::{Pod, Zeroable};
 use nara_core::{Aabb3d, Mat4, Vec3};
@@ -6,17 +6,32 @@ use nara_render_core::gpu::{
     RenderPassContext, WgpuRenderError, compute_pipeline, dispatch_compute,
 };
 
-use crate::shader::builtin::{
-    PBR_SHADOW_CULL, PBR_SHADOW_CULL_CLEAR_SHADOW_ARGS_WORKGROUP_SIZE,
-    PBR_SHADOW_CULL_CULL_SHADOW_WORKGROUP_SIZE,
-    PBR_SHADOW_CULL_FINALIZE_SHADOW_ARGS_WORKGROUP_SIZE, dispatch,
+use crate::shader::builtin::culling::{
+    PBR_SHADOW_CULL, PBR_SHADOW_CULL_CLEAR_SHADOW_ARGS_REFLECTION,
+    PBR_SHADOW_CULL_CULL_SHADOW_REFLECTION, PBR_SHADOW_CULL_FINALIZE_SHADOW_ARGS_REFLECTION,
+    dispatch,
 };
 
 use super::{ARG_STRIDE, INDIRECT_INSTANCE_STRIDE, UploadCache, missing_cull_data};
 
-const CLEAR_WG: [u32; 3] = PBR_SHADOW_CULL_CLEAR_SHADOW_ARGS_WORKGROUP_SIZE;
-const CULL_WG: [u32; 3] = PBR_SHADOW_CULL_CULL_SHADOW_WORKGROUP_SIZE;
-const FINALIZE_WG: [u32; 3] = PBR_SHADOW_CULL_FINALIZE_SHADOW_ARGS_WORKGROUP_SIZE;
+#[derive(Clone, Copy, PartialEq, Eq, Hash)]
+pub(in crate::gpu) enum ShadowCullStage {
+    Clear,
+    Cull,
+    Finalize,
+}
+
+impl ShadowCullStage {
+    pub(in crate::gpu) const ALL: [Self; 3] = [Self::Clear, Self::Cull, Self::Finalize];
+
+    fn reflection(self) -> &'static nara_render_core::ComputeEntryReflection {
+        match self {
+            Self::Clear => &PBR_SHADOW_CULL_CLEAR_SHADOW_ARGS_REFLECTION,
+            Self::Cull => &PBR_SHADOW_CULL_CULL_SHADOW_REFLECTION,
+            Self::Finalize => &PBR_SHADOW_CULL_FINALIZE_SHADOW_ARGS_REFLECTION,
+        }
+    }
+}
 
 // Indirect args region + native multi-draw count region (each 5 u32 words = ARG_STRIDE bytes).
 const SHADOW_COMMAND_BYTES: u64 = 2 * ARG_STRIDE;
@@ -464,9 +479,9 @@ impl ShadowCullBuffers {
 
 pub(super) struct ShadowCullPipeline {
     layout: wgpu::BindGroupLayout,
-    clear: wgpu::ComputePipeline,
-    cull: wgpu::ComputePipeline,
-    finalize: wgpu::ComputePipeline,
+    shader: wgpu::ShaderModule,
+    cache: Option<wgpu::PipelineCache>,
+    variants: [OnceLock<wgpu::ComputePipeline>; ShadowCullStage::ALL.len()],
 }
 
 impl ShadowCullPipeline {
@@ -489,11 +504,30 @@ impl ShadowCullPipeline {
             source: wgpu::ShaderSource::Wgsl(Cow::Borrowed(PBR_SHADOW_CULL())),
         });
         Self {
-            clear: compute_pipeline(device, &shader, &layout, "clear_shadow_args", cache),
-            cull: compute_pipeline(device, &shader, &layout, "cull_shadow", cache),
-            finalize: compute_pipeline(device, &shader, &layout, "finalize_shadow_args", cache),
             layout,
+            shader,
+            cache: cache.cloned(),
+            variants: Default::default(),
         }
+    }
+
+    pub(super) fn pipeline(
+        &self,
+        device: &wgpu::Device,
+        stage: ShadowCullStage,
+    ) -> (&wgpu::ComputePipeline, bool) {
+        let slot = &self.variants[stage as usize];
+        let hit = slot.get().is_some();
+        let pipeline = slot.get_or_init(|| {
+            compute_pipeline(
+                device,
+                &self.shader,
+                &self.layout,
+                stage.reflection().entry_point,
+                self.cache.as_ref(),
+            )
+        });
+        (pipeline, hit)
     }
 
     pub(super) fn dispatch(
@@ -504,29 +538,24 @@ impl ShadowCullPipeline {
     ) -> Result<(), WgpuRenderError> {
         let group = buffers.bind_group.as_ref().ok_or(missing_cull_data())?;
         let max_groups = context.device.limits().max_compute_workgroups_per_dimension;
-        let mut run = |pipeline, workgroups: u32| {
+        for stage in ShadowCullStage::ALL {
+            let count = match stage {
+                ShadowCullStage::Clear | ShadowCullStage::Finalize => {
+                    params.layer_count * params.command_count
+                }
+                ShadowCullStage::Cull => params.instance_count,
+            };
+            let workgroups =
+                dispatch::dispatch_workgroups_1d(count, stage.reflection().workgroup_size)[0];
             let x = workgroups.min(max_groups).max(1);
             dispatch_compute(
                 context.encoder,
                 Some("nara_3d_shadow_cull"),
-                pipeline,
+                self.pipeline(context.device, stage).0,
                 group,
                 [x, workgroups.div_ceil(x), 1],
             );
-        };
-        let total_cmds = params.layer_count * params.command_count;
-        run(
-            &self.clear,
-            dispatch::dispatch_workgroups_1d(total_cmds, CLEAR_WG)[0],
-        );
-        run(
-            &self.cull,
-            dispatch::dispatch_workgroups_1d(params.instance_count, CULL_WG)[0],
-        );
-        run(
-            &self.finalize,
-            dispatch::dispatch_workgroups_1d(total_cmds, FINALIZE_WG)[0],
-        );
+        }
         Ok(())
     }
 }

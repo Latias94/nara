@@ -14,6 +14,7 @@ use super::{
     Gpu3dPass, MsaaSamples, PsoPrewarmDemand, PsoPrewarmOutcome as Outcome, PsoPrewarmReport,
     PsoPrewarmTarget,
 };
+use super::{gpu_driven::ShadowCullStage, reflectance::SurfaceReplay};
 
 // Keep view combinations intact. Two cameras must not warm each other's outputs.
 type ViewDemand = (wgpu::TextureFormat, MsaaSamples, PsoPrewarmDemand);
@@ -75,6 +76,9 @@ impl From<PsoManifestEntry> for WarmMaterial {
 #[derive(Clone, Copy, PartialEq, Eq, Hash)]
 pub(super) enum Auxiliary {
     Driven(usize),
+    ShadowCull(ShadowCullStage),
+    OitComposite(wgpu::TextureFormat, u32),
+    SurfaceResolve(SurfaceReplay),
     Gtao(usize),
     Motion(super::motion::Fullscreen),
     DepthResolve,
@@ -85,6 +89,29 @@ pub(super) enum Auxiliary {
     Normal,
     Exposure(usize),
     Scalar,
+}
+
+impl super::pipeline::ViewPrewarm {
+    pub(super) fn steps(
+        &self,
+        format: wgpu::TextureFormat,
+        samples: MsaaSamples,
+        mut emit: impl FnMut(Auxiliary),
+    ) {
+        if self.shadow_cull {
+            for stage in ShadowCullStage::ALL {
+                emit(Auxiliary::ShadowCull(stage));
+            }
+        }
+        if self.oit {
+            emit(Auxiliary::OitComposite(format, samples.count()));
+        }
+        if self.surface_resolve && samples == MsaaSamples::X4 {
+            for output in [SurfaceReplay::Reflectance, SurfaceReplay::Normals] {
+                emit(Auxiliary::SurfaceResolve(output));
+            }
+        }
+    }
 }
 
 enum PrewarmKey3d {
@@ -119,6 +146,13 @@ struct Lane {
 }
 
 impl Lane {
+    fn plan_step(&self, key: Auxiliary) {
+        let mut keys = self.auxiliary.borrow_mut();
+        if !keys.contains(&key) {
+            keys.push(key);
+        }
+    }
+
     fn recover(&mut self) -> usize {
         let mut recovered = std::collections::VecDeque::new();
         self.capacity.recover(&mut recovered);
@@ -195,7 +229,12 @@ impl StartupPrewarm {
         self.invalidate_epoch();
         for lane in [&mut self.critical, &mut self.background] {
             let requested = std::mem::take(&mut lane.target.get_mut().requested);
-            *lane = Lane::default();
+            // Lighting policy only changes mesh specializations.
+            let auxiliary = std::mem::take(&mut lane.auxiliary);
+            *lane = Lane {
+                auxiliary,
+                ..Default::default()
+            };
             let planned = lane.target.get_mut();
             for (&view, rows) in &requested {
                 for &row in rows {
@@ -235,6 +274,8 @@ impl StartupPrewarm {
             for &row in rows {
                 if planned.requested.entry(view).or_default().insert(row) {
                     planned.schedule(self.policy, view, row);
+                    let plan = super::pipeline::ViewPrewarm::for_manifest(&[row], Some(demand));
+                    plan.steps(format, samples, |step| lane.plan_step(step));
                 }
             }
         }
@@ -445,10 +486,7 @@ impl Gpu3dPass {
     // Keep graph order while deduplicating physical attachment variants across cameras.
     pub(super) fn plan_step(&self, key: Auxiliary) {
         if let Some(warm) = &self.startup_prewarm {
-            let mut keys = warm.critical.auxiliary.borrow_mut();
-            if !keys.contains(&key) {
-                keys.push(key);
-            }
+            warm.critical.plan_step(key);
         }
     }
 
@@ -458,6 +496,13 @@ impl Gpu3dPass {
         gtao: bool,
         history: bool,
     ) {
+        if (batches.shadows.cascades.is_some() || batches.shadows.local.is_some())
+            && self.driven.shadow_limits().is_some()
+        {
+            for stage in ShadowCullStage::ALL {
+                self.plan_step(Auxiliary::ShadowCull(stage));
+            }
+        }
         if batches.indirect_arguments != 0 {
             for index in 0..7 {
                 self.plan_step(Auxiliary::Driven(index));
@@ -623,9 +668,10 @@ impl Gpu3dPass {
             });
         }
         for &key in lane.auxiliary.get_mut().iter() {
-            if lane.scheduled_auxiliary.insert(key)
-                && (key != Auxiliary::Scalar
-                    || gpu.capabilities().supports_compute_storage_textures())
+            if (key != Auxiliary::Scalar || gpu.capabilities().supports_compute_storage_textures())
+                && (!matches!(key, Auxiliary::ShadowCull(_))
+                    || self.driven.shadow_limits().is_some())
+                && lane.scheduled_auxiliary.insert(key)
             {
                 lane.queue.begin().push_back(PrewarmKey3d::Auxiliary(key));
             }
@@ -717,6 +763,20 @@ impl Gpu3dPass {
                             Auxiliary::Driven(i) => {
                                 ("gpu_driven", self.driven.prewarm_variant(d, cache, i))
                             }
+                            Auxiliary::ShadowCull(stage) => (
+                                "shadow_cull",
+                                self.driven.prewarm_shadow_cull(d, cache, stage),
+                            ),
+                            Auxiliary::OitComposite(format, samples) => (
+                                "oit_composite",
+                                device.oit.prewarm(d, cache, format, samples),
+                            ),
+                            Auxiliary::SurfaceResolve(output) => (
+                                "surface_resolve",
+                                output
+                                    .resolve_pipeline(&mut device.surface_replay_resolve, d, cache)
+                                    .1,
+                            ),
                             Auxiliary::Gtao(i) => (
                                 "gtao",
                                 device

@@ -95,6 +95,43 @@ impl PsoPrewarmDemand {
     lighting_option!(fog, FOG);
 }
 
+// A manifest has no post-process graph or transparency mode. Include the possible
+// consumers of its admitted mesh rows. Live graph planning requests only actual passes.
+#[derive(Default)]
+pub(in crate::gpu) struct ViewPrewarm {
+    pub(in crate::gpu) shadow_cull: bool,
+    pub(in crate::gpu) oit: bool,
+    pub(in crate::gpu) surface_resolve: bool,
+}
+
+impl ViewPrewarm {
+    pub(in crate::gpu) fn for_manifest(
+        entries: &[PsoManifestEntry],
+        demand: Option<PsoPrewarmDemand>,
+    ) -> Self {
+        use nara_asset::BlendMode;
+        let mut plan = Self::default();
+        for entry in entries {
+            plan.shadow_cull |= entry.passes.contains(PsoPassMask::SHADOW)
+                && demand.is_none_or(|view| view.shadows == ShadowDemand::Both);
+            if entry.passes.contains(PsoPassMask::MESH) && demand.is_none_or(|view| !view.wireframe)
+            {
+                // Exact color-only mesh requests do not imply MSAA surface outputs.
+                // The graph also schedules SSR independently when a consumer exists.
+                plan.surface_resolve |=
+                    entry.alpha.blend().is_none() && demand.is_none_or(|view| view.mrt.normal);
+                plan.oit |= !entry.uses_scene_color
+                    && entry.custom_shader.is_none()
+                    && matches!(
+                        entry.alpha.blend(),
+                        Some(BlendMode::Straight | BlendMode::Premultiplied)
+                    );
+            }
+        }
+        plan
+    }
+}
+
 impl PsoPrewarmTarget {
     /// Start with a direct color-only view and enable the features used by that view.
     pub fn view(&self) -> PsoPrewarmDemand {

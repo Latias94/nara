@@ -123,16 +123,6 @@ impl RenderFeature3d for VolumetricFogFeature3d {
             self.recipes(view, out);
         }
     }
-    fn collect_pso_recipes_for_world(
-        &self,
-        world: &World,
-        view: &EffectPsoView3d,
-        out: &mut Vec<EffectPsoRecipeKey3d>,
-    ) {
-        if super::extraction::has_demand(world) {
-            self.recipes(view, out);
-        }
-    }
     fn prewarm_pso(
         &mut self,
         ctx: &EffectPsoContext3d<'_>,
@@ -274,6 +264,7 @@ impl RenderFeature3d for VolumetricFogFeature3d {
         }
         self.binding_stats = world.get_resource::<FroxelBindingStats>().cloned();
         self.extraction.capture(world, frames);
+        debug_assert!(self.extraction.views.is_empty() || super::extraction::has_demand(world));
         self.world = Some(world.id());
     }
     fn extract(&mut self, world: &World, frames: &[&RenderFramePacket]) {

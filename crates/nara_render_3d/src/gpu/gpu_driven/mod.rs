@@ -43,8 +43,8 @@ use cull::{
 pub(super) use cull::{CullScratch, InstanceBounds};
 use shadow_cull::{ShadowCullBuffers, ShadowCullPipeline};
 pub(super) use shadow_cull::{
-    ShadowCullParams, ShadowCullScratch, ShadowDrawTemplate, ShadowHostGroup, ShadowIndirectView,
-    ShadowInstanceBounds, ShadowLayerCamera, ShadowTarget,
+    ShadowCullParams, ShadowCullScratch, ShadowCullStage, ShadowDrawTemplate, ShadowHostGroup,
+    ShadowIndirectView, ShadowInstanceBounds, ShadowLayerCamera, ShadowTarget,
 };
 
 #[cfg(test)]
@@ -80,6 +80,14 @@ pub(super) struct IndirectBatch {
 /// Extra indirect batch ranges reserved for MultiMesh3d LOD levels 1 and 2.
 pub(super) type LodCommands = HashMap<usize, [Option<IndirectBatch>; 2]>;
 
+const CULL_WORKGROUP_BYTES: u32 =
+    crate::shader::builtin::culling::PBR_CULL_COMPACT_MAIN_REFLECTION.workgroup_storage_bytes;
+const _: () = assert!(
+    CULL_WORKGROUP_BYTES
+        == crate::shader::builtin::culling::PBR_CULL_COMPACT_RECOVERED_REFLECTION
+            .workgroup_storage_bytes
+);
+
 /// Hardware limits and capacities supporting GPU-driven indirect culling on a device.
 #[derive(Clone, Copy)]
 pub(super) struct CullLimits {
@@ -87,7 +95,6 @@ pub(super) struct CullLimits {
     pub(super) arguments: usize,
     pub(super) instances: usize,
     pub(super) max_storage_bytes: u64,
-    pub(super) shadow_indirect: bool,
     vertex_buffers: u32,
     attributes: u32,
     combined: u32,
@@ -141,7 +148,7 @@ impl CullLimits {
                 >= limits.max_texture_dimension_2d.div_ceil(
                     nara_render_core::shader::builtin::DEPTH_PYRAMID_REDUCE_WORKGROUP_SIZE[0],
                 )
-            && limits.max_compute_workgroup_storage_size >= 528
+            && limits.max_compute_workgroup_storage_size >= CULL_WORKGROUP_BYTES
             && limits.max_compute_invocations_per_workgroup >= WORKGROUP_SIZE
             && limits.max_compute_workgroup_size_x >= WORKGROUP_SIZE
             && limits.max_compute_workgroup_size_y
@@ -151,7 +158,6 @@ impl CullLimits {
                 arguments,
                 instances,
                 max_storage_bytes: storage,
-                shadow_indirect: limits.max_storage_buffers_per_shader_stage >= 6,
                 vertex_buffers: limits.max_vertex_buffers,
                 attributes: limits.max_vertex_attributes,
                 combined: limits.max_bind_groups_plus_vertex_buffers,
@@ -362,6 +368,21 @@ impl GpuDriven {
         }
     }
 
+    pub(super) fn prewarm_shadow_cull(
+        &mut self,
+        device: &wgpu::Device,
+        cache: Option<&wgpu::PipelineCache>,
+        stage: ShadowCullStage,
+    ) -> bool {
+        if self.shadow_limits().is_none() {
+            return true;
+        }
+        self.shadow_pipeline
+            .get_or_insert_with(|| ShadowCullPipeline::new(device, cache))
+            .pipeline(device, stage)
+            .1
+    }
+
     pub(super) fn supports_indirect(&self) -> bool {
         self.limits.is_some()
     }
@@ -378,8 +399,7 @@ impl GpuDriven {
     }
 
     pub(super) fn shadow_limits(&self) -> Option<CullLimits> {
-        self.cull_limits()
-            .filter(|limits| self.config.shadow_indirect && limits.shadow_indirect)
+        self.cull_limits().filter(|_| self.config.shadow_indirect)
     }
 
     pub(super) fn stage_retirements_retaining(

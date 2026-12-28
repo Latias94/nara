@@ -2,7 +2,7 @@ use nara_render_core::gpu::mesh_asset::index_ranges;
 use nara_render_core::gpu::{compute_pipeline, dispatch_compute, sampled_texture_layout};
 use std::{borrow::Cow, mem::size_of};
 
-use crate::shader::builtin::PBR_CULL;
+use crate::shader::builtin::culling::PBR_CULL;
 use bytemuck::{Pod, Zeroable};
 use nara_core::{Aabb3d, Mat4, Vec3};
 use nara_render_core::{
@@ -14,7 +14,7 @@ use wgpu::util::DrawIndexedIndirectArgs;
 use super::{IndirectBatch, missing_cull_data};
 
 pub(super) const ARG_STRIDE: u64 = size_of::<DrawIndexedIndirectArgs>() as u64;
-use crate::shader::builtin::{
+use crate::shader::builtin::culling::{
     PBR_CULL_CULL_MAIN_WORKGROUP_SIZE, PBR_CULL_CULL_RECOVER_WORKGROUP_SIZE, dispatch,
 };
 pub(super) const WORKGROUP_SIZE: u32 = PBR_CULL_CULL_MAIN_WORKGROUP_SIZE[0];

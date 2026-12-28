@@ -347,7 +347,35 @@ impl Gpu3dPass {
         let gpu = self.gpu.as_mut().expect("3D device data initialized");
         gpu.pipelines.poll_groups(frame);
         let pipeline_cache = gpu.pipeline_cache.as_ref().or(context.pipeline_cache());
+        let view = pipeline::ViewPrewarm::for_manifest(entries, demand);
+        if view.shadow_cull && !target.sample_counts.is_empty() && !target.color_formats.is_empty()
+        {
+            for stage in gpu_driven::ShadowCullStage::ALL {
+                self.driven
+                    .prewarm_shadow_cull(context.device(), pipeline_cache, stage);
+            }
+        }
+        if view.oit {
+            for &format in &target.color_formats {
+                for &samples in &target.sample_counts {
+                    gpu.oit
+                        .prewarm(context.device(), pipeline_cache, format, samples.count());
+                }
+            }
+        }
         if target.sample_counts.contains(&MsaaSamples::X4) && !target.color_formats.is_empty() {
+            if view.surface_resolve {
+                for output in [
+                    reflectance::SurfaceReplay::Reflectance,
+                    reflectance::SurfaceReplay::Normals,
+                ] {
+                    output.resolve_pipeline(
+                        &mut gpu.surface_replay_resolve,
+                        context.device(),
+                        pipeline_cache,
+                    );
+                }
+            }
             gpu.msaa
                 .get_or_insert_with(|| MsaaPipelines::new(context.device(), pipeline_cache))
                 .prewarm_depth(context.device());
@@ -607,10 +635,6 @@ impl Gpu3dPass {
 
     fn feature_stages(&self) -> [&[Box<dyn RenderFeature3d>]; 4] {
         self.features.each_ref().map(Vec::as_slice)
-    }
-
-    fn features_mut(&mut self) -> impl Iterator<Item = &mut Box<dyn RenderFeature3d>> {
-        self.features.iter_mut().flatten()
     }
 
     fn submission_features_mut(&mut self) -> impl Iterator<Item = &mut Box<dyn RenderFeature3d>> {

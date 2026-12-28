@@ -632,6 +632,7 @@ impl Scene {
     pub(super) fn capture_probes(&mut self, world: &World, draws: &ViewDraws) {
         self.target.environments.take();
         self.target.probes.clear();
+        self.target.probe_specialization = Default::default();
         self.target.irradiance_probes.clear();
         self.target.ambient_cubes.clear();
         self.target.ambient_issues = Default::default();

@@ -535,7 +535,7 @@ mod view;
 use compiler::ReplayShaders;
 pub(super) use groups::{DrawPipeline, FrameMaterial};
 use groups::{GroupKey, MaterialState, TrackedGroup, ValidatedMaterial};
-pub(super) use prewarm::{Concrete, WarmCapacity, WarmPlan};
+pub(super) use prewarm::{Concrete, ViewPrewarm, WarmCapacity, WarmPlan};
 pub use prewarm::{PsoPrewarmDemand, PsoPrewarmTarget};
 pub(super) use requests::MaterialRequests;
 pub use view::scene_lighting_layout_entries;

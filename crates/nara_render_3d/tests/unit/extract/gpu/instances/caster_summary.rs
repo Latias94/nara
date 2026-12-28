@@ -583,3 +583,122 @@ fn rejected_composed_transform_compacts_the_suffix_and_requires_recovery() {
     work(&table, 256, 1);
     check_full(&table, owner, 0.0, None);
 }
+
+#[test]
+fn static_multimesh_ignores_rgb_but_tracks_geometry_lod_proxy_and_mobility() {
+    use crate::{MultiMeshLod3d, ShadowMobility3d};
+    let mut world = World::new();
+    let owner = world.spawn((forest(2), ShadowMobility3d::Static)).id();
+    let mut table = InstanceTable::default();
+    refresh(&mut table, &world);
+    let mut check = |world: &World, changed: bool, label: &str| {
+        let before = table.static_caster_revision;
+        refresh(&mut table, world);
+        assert_eq!(before != table.static_caster_revision, changed, "{label}");
+    };
+    world
+        .get_mut::<MultiMesh3d>(owner)
+        .unwrap()
+        .instances
+        .set_colors(0, &[Vec4::W])
+        .unwrap();
+    check(&world, false, "opaque RGB");
+    world.spawn((
+        Mesh3d::from_mesh(triangle(MeshAttributes::default())),
+        ShadowMobility3d::Dynamic,
+    ));
+    world
+        .get_mut::<MultiMesh3d>(owner)
+        .unwrap()
+        .instances
+        .set_colors(0, &[Vec4::ONE])
+        .unwrap();
+    check(&world, false, "opaque RGB with shifted prefix");
+    edit(&mut world, owner, 0, at(1.0, 0.0));
+    check(&world, true, "geometry");
+    world.get_mut::<MultiMesh3d>(owner).unwrap().mesh = triangle(MeshAttributes::default()).into();
+    check(&world, true, "mesh identity");
+    world
+        .get_mut::<MultiMesh3d>(owner)
+        .unwrap()
+        .lods
+        .push(MultiMeshLod3d {
+            mesh: triangle(MeshAttributes::default()).into(),
+            min_distance: 10.0,
+            max_screen_fraction: None,
+        });
+    check(&world, true, "LOD");
+    world.get_mut::<MultiMesh3d>(owner).unwrap().shadow_proxy = None;
+    check(&world, true, "proxy");
+    for mobility in [ShadowMobility3d::Dynamic, ShadowMobility3d::Static] {
+        world.entity_mut(owner).insert(mobility);
+        check(&world, true, "mobility");
+        check(&world, false, "unchanged");
+    }
+}
+
+#[test]
+fn static_multimesh_mask_tracks_alpha_across_prefix_changes() {
+    let mut world = World::new();
+    let owner = world
+        .spawn((
+            forest(1),
+            crate::ShadowMobility3d::Static,
+            StandardMaterial::default().alpha_mode(AlphaMode::Mask { cutoff: 0.5 }),
+        ))
+        .id();
+    let mut table = InstanceTable::default();
+    refresh(&mut table, &world);
+    for (color, shifted, changed) in [
+        (Vec4::W, false, false),
+        (Vec4::ZERO, false, true),
+        (Vec4::ONE, true, true),
+    ] {
+        let before = table.static_caster_revision;
+        if shifted {
+            world.spawn((
+                Mesh3d::from_mesh(triangle(MeshAttributes::default())),
+                crate::ShadowMobility3d::Dynamic,
+            ));
+        }
+        world
+            .get_mut::<MultiMesh3d>(owner)
+            .unwrap()
+            .instances
+            .set_colors(0, &[color])
+            .unwrap();
+        refresh(&mut table, &world);
+        assert_eq!(before != table.static_caster_revision, changed);
+    }
+}
+
+#[test]
+#[cfg(feature = "shader-reflect")]
+fn static_multimesh_custom_appearance_invalidates_cascades() {
+    let mut world = World::new();
+    let shader = ShaderMaterial3d::from_wgsl(
+        "fn vertex_displace(input: VertexDisplaceInput) -> VertexDisplacement {
+            return VertexDisplacement(input.instance_custom.xyz + input.instance_color.xyz, input.world_normal, input.world_tangent);
+        }",
+    ).unwrap();
+    let owner = world
+        .spawn((forest(1), crate::ShadowMobility3d::Static, shader))
+        .id();
+    let mut table = InstanceTable::default();
+    refresh(&mut table, &world);
+    for color in [Vec4::ONE, Vec4::W] {
+        let before = table.static_caster_revision;
+        edit(
+            &mut world,
+            owner,
+            0,
+            MultiMesh3dInstance {
+                custom: Vec4::X,
+                color,
+                ..Default::default()
+            },
+        );
+        refresh(&mut table, &world);
+        assert_ne!(before, table.static_caster_revision);
+    }
+}

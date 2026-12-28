@@ -46,6 +46,43 @@ impl SurfaceReplay {
         }
     }
 
+    pub(super) fn resolve_pipeline<'a>(
+        self,
+        pipelines: &'a mut [Option<wgpu::RenderPipeline>; 2],
+        device: &wgpu::Device,
+        cache: Option<&wgpu::PipelineCache>,
+    ) -> (&'a wgpu::RenderPipeline, bool) {
+        let slot = &mut pipelines[self as usize];
+        let hit = slot.is_some();
+        let pipeline = slot.get_or_insert_with(|| {
+            let shader = device.create_shader_module(wgpu::ShaderModuleDescriptor {
+                label: Some(LABEL),
+                source: wgpu::ShaderSource::Wgsl(crate::shader::builtin::SSR_RESOLVE().into()),
+            });
+            let targets = [
+                Some(FORMAT.into()),
+                Some(FORMAT.into()),
+                Some(FORMAT.into()),
+            ];
+            let fragment = match self {
+                SurfaceReplay::Reflectance => "fs_main",
+                SurfaceReplay::Normals => "fs_normal",
+            };
+            RasterPipeline {
+                vertex: (&shader, "vs_main"),
+                cache,
+                ..RasterPipeline::fullscreen(
+                    LABEL,
+                    &shader,
+                    fragment,
+                    &targets[..self.target_count()],
+                )
+            }
+            .create(device)
+        });
+        (pipeline, hit)
+    }
+
     fn texture_keys(self) -> &'static [nara_render_core::gpu::GraphResourceKey] {
         match self {
             Self::Reflectance => &[
@@ -137,27 +174,11 @@ impl DeviceData {
     ) -> Result<(), WgpuRenderError> {
         let device = context.device;
         let count = output.target_count();
-        let pipeline = self.surface_replay_resolve[output as usize].get_or_insert_with(|| {
-            let shader = device.create_shader_module(wgpu::ShaderModuleDescriptor {
-                label: Some(LABEL),
-                source: wgpu::ShaderSource::Wgsl(crate::shader::builtin::SSR_RESOLVE().into()),
-            });
-            let targets = [
-                Some(FORMAT.into()),
-                Some(FORMAT.into()),
-                Some(FORMAT.into()),
-            ];
-            let fragment = match output {
-                SurfaceReplay::Reflectance => "fs_main",
-                SurfaceReplay::Normals => "fs_normal",
-            };
-            RasterPipeline {
-                vertex: (&shader, "vs_main"),
-                cache: context.pipeline_cache(),
-                ..RasterPipeline::fullscreen(LABEL, &shader, fragment, &targets[..count])
-            }
-            .create(device)
-        });
+        let (pipeline, _) = output.resolve_pipeline(
+            &mut self.surface_replay_resolve,
+            device,
+            context.pipeline_cache(),
+        );
         let depth_input = graph.read(texture::DEPTH)?;
         let depth = texture_binding(0, depth_input.target.view);
         let mut entries = [depth.clone(), depth.clone(), depth.clone(), depth];

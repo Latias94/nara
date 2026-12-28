@@ -3,7 +3,7 @@ use std::{env, error::Error, path::PathBuf};
 #[cfg(feature = "wgpu")]
 use nara_shader_build::build::{
     BuiltinCapabilities, BuiltinShader, HookMetadata, MultiRootResolver, dependency_shaders_dir,
-    write_builtins_dedup_with_fragments,
+    write_builtins_dedup_with_compute_reflections, write_builtins_dedup_with_fragments,
 };
 #[cfg(feature = "wgpu")]
 use std::fs;
@@ -94,6 +94,10 @@ const SHADERS: &[BuiltinShader] = &[
         features: &[("ATMOSPHERIC_IBL", true)],
         capabilities: BuiltinCapabilities::Default,
     },
+];
+
+#[cfg(feature = "wgpu")]
+const CULL_SHADERS: &[BuiltinShader] = &[
     BuiltinShader::stock("PBR_CULL", "cull"),
     BuiltinShader::stock("PBR_SHADOW_CULL", "shadow_cull"),
 ];
@@ -198,6 +202,18 @@ fn compile_shaders(shaders: PathBuf) -> Result<(), Box<dyn Error>> {
             &replay,
             &[("PBR_FULL", full), ("PBR_LIT", lit)],
         )?;
+    }
+    // The shader builder exposes separate catalogs for reflected compute entries and
+    // material fragments. Keep the entire reflected pool together for relative includes.
+    let out = write_builtins_dedup_with_compute_reflections(
+        &resolver,
+        CULL_SHADERS,
+        "::nara_render_core",
+    )?;
+    let culling = out.join("culling");
+    fs::create_dir_all(&culling)?;
+    for file in ["builtins.rs", "builtins.pool.wgsl", "builtins.ops.bin"] {
+        fs::rename(out.join(file), culling.join(file))?;
     }
     write_builtins_dedup_with_fragments(&resolver, SHADERS, fragments)?;
     Ok(())

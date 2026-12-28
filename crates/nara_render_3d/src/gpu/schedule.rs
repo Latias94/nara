@@ -717,6 +717,9 @@ pub(super) fn plan(
             .chain(shared_plan.bindings(step, &shared).0)
     };
     if reflectance {
+        if multisampled {
+            renderer.plan_step(Auxiliary::SurfaceResolve(SurfaceReplay::Reflectance));
+        }
         plan_reflectance(
             graph,
             raster_depth,
@@ -976,6 +979,7 @@ pub(super) fn plan(
 
         // Blend into the current raster attachment so refraction sees the composite
         // and subsequent features retain their original multisample color and depth.
+        renderer.plan_step(Auxiliary::OitComposite(graph.format(), samples.count()));
         let color = graph.next_version(mesh_color);
         let resolve = (multisampled && !sorted && !after_transparent)
             .then(|| graph.next_version(prior_scene));
@@ -1068,6 +1072,7 @@ pub(super) fn plan(
     if publish_normal && !mrt.normal {
         let normals = plan_normals(renderer, graph, final_depth, preserves_outside)?;
         if shading_normals {
+            renderer.plan_step(Auxiliary::SurfaceResolve(SurfaceReplay::Normals));
             plan_shading_normals(
                 graph,
                 raster_depth,

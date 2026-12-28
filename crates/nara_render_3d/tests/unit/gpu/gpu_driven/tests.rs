@@ -5,6 +5,20 @@ use nara_scene::spatial::Frustum;
 use super::*;
 
 #[test]
+fn cull_limits_require_reflected_compaction_storage() {
+    assert_eq!(CULL_WORKGROUP_BYTES, 544);
+    let supported = |bytes| {
+        let limits = wgpu::Limits {
+            max_compute_workgroup_storage_size: bytes,
+            ..Default::default()
+        };
+        CullLimits::new(&limits, wgpu::DownlevelFlags::all(), DepthPyramid::USAGE).is_some()
+    };
+    assert!(!supported(CULL_WORKGROUP_BYTES - 1));
+    assert!(supported(CULL_WORKGROUP_BYTES));
+}
+
+#[test]
 fn mode_resolves_against_device_limits_and_downlevel_capabilities() {
     let mut limits = wgpu::Limits::default();
     let flags = wgpu::DownlevelFlags::all();
@@ -590,7 +604,7 @@ fn frustum_and_reverse_z_bounds_are_conservative_at_clip_edges() {
 
 #[test]
 fn webgpu_core_gpu_lod_shader_validates() {
-    let source = crate::shader::builtin::PBR_CULL();
+    let source = crate::shader::builtin::culling::PBR_CULL();
     let module = naga::front::wgsl::parse_str(source)
         .unwrap_or_else(|e| panic!("{}", e.emit_to_string(source)));
     naga::valid::Validator::new(
