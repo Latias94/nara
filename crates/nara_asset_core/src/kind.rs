@@ -73,6 +73,8 @@ pub enum NpakEntryKind {
     AiBundle,
     /// A cooked video manifest with streaming payloads.
     Video,
+    /// A deterministic NGLY gameplay catalog.
+    Gameplay,
     /// An extension-defined wire tag with [`CUSTOM_TAG_BIT`] set.
     Custom(u64),
 }
@@ -149,6 +151,7 @@ impl NpakEntryKind {
             Self::VfxEffect3d => 35,
             Self::AiBundle => 36,
             Self::Video => 37,
+            Self::Gameplay => 38,
             Self::Custom(tag) => tag | CUSTOM_TAG_BIT,
         }
     }
@@ -203,6 +206,7 @@ impl NpakEntryKind {
             35 => Some(Self::VfxEffect3d),
             36 => Some(Self::AiBundle),
             37 => Some(Self::Video),
+            38 => Some(Self::Gameplay),
             _ => Self::custom_raw(tag),
         }
     }
@@ -246,6 +250,7 @@ impl NpakEntryKind {
             Self::VfxEffect3d => "vfx_effect3d",
             Self::AiBundle => "ai_bundle",
             Self::Video => "video",
+            Self::Gameplay => "gameplay",
             Self::Custom(_) => return None,
         })
     }
@@ -291,6 +296,7 @@ impl NpakEntryKind {
             "vfx_effect3d" => Self::VfxEffect3d,
             "ai_bundle" => Self::AiBundle,
             "video" => Self::Video,
+            "gameplay" => Self::Gameplay,
             _ => return None,
         })
     }

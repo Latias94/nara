@@ -86,7 +86,66 @@ fn app_with_buffer() -> App {
     app
 }
 
+#[test]
+fn early_stop_survives_a_fault_after_publication() {
+    let mut app = fixture();
+    edit(&mut app)
+        .start_playback(recording_with_buffered_press(), digest)
+        .unwrap();
+    app.world_mut().unwrap().resource_scope(
+        |world, mut replay: nara_ecs::Mut<FixedInputReplay>| {
+            replay.stop(&mut world.resource_mut::<FixedActionState>());
+        },
+    );
+    app.add_systems(
+        CoreStage::FixedUpdate,
+        || -> Result<(), nara_ecs::error::BevyError> {
+            Err(nara_ecs::error::BevyError::error(std::io::Error::other(
+                "failed step",
+            )))
+        },
+    )
+    .unwrap();
+    assert!(app.step_fixed(FixedTime::DEFAULT_TIMESTEP).is_err());
+    assert!(
+        app.world()
+            .resource::<FixedActionState>()
+            .buffer_reset()
+            .all
+    );
+    assert!(edit(&mut app).buffer_clear_pending());
+    let mut recovered = fixture();
+    recovered
+        .insert_resource(
+            app.world_mut()
+                .unwrap()
+                .remove_resource::<FixedInputReplay>()
+                .unwrap(),
+        )
+        .unwrap();
+    // A replay step may intervene before recovery reaches the first live tick.
+    edit(&mut recovered)
+        .start_playback(sample_log(), digest)
+        .unwrap();
+    recovered.step_fixed(FixedTime::DEFAULT_TIMESTEP).unwrap();
+    assert!(
+        !recovered
+            .world()
+            .resource::<FixedActionState>()
+            .buffer_reset()
+            .all
+    );
+    assert!(edit(&mut recovered).buffer_clear_pending());
+    recovered.world_mut().unwrap().resource_scope(
+        |world, mut replay: nara_ecs::Mut<FixedInputReplay>| {
+            replay.stop(&mut world.resource_mut::<FixedActionState>());
+        },
+    );
+    check_first_live_tick(&mut recovered);
+}
+
 fn check_first_live_tick(app: &mut App) {
+    assert!(edit(app).buffer_clear_pending());
     assert!(
         app.world()
             .resource::<FixedActionState>()
@@ -95,10 +154,25 @@ fn check_first_live_tick(app: &mut App) {
     );
     app.step_fixed(FixedTime::DEFAULT_TIMESTEP).unwrap();
     assert!(
+        app.world()
+            .resource::<FixedActionState>()
+            .buffer_reset()
+            .all
+    );
+    assert!(!edit(app).buffer_clear_pending());
+    assert!(
         !app.world_mut()
             .unwrap()
             .resource_mut::<crate::ActionBuffer>()
             .consume("fire")
+    );
+    // An unchanged live snapshot must not republish the previous clear.
+    app.step_fixed(FixedTime::DEFAULT_TIMESTEP).unwrap();
+    assert!(
+        !app.world()
+            .resource::<FixedActionState>()
+            .buffer_reset()
+            .all
     );
 }
 

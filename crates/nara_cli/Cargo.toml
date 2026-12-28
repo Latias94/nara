@@ -10,6 +10,7 @@ repository.workspace = true
 [features]
 default = ["baozi-importer"]
 baozi-importer = ["delivery", "nara_project/baozi-importer"]
+gameplay = ["delivery", "nara_project/gameplay"]
 delivery = ["dep:nara_bake_lighting", "nara_project/delivery"]
 
 [target.'cfg(any(target_os = "linux", target_os = "macos", windows))'.dependencies]

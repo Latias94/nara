@@ -862,6 +862,7 @@ class BoundaryCliTests(unittest.TestCase):
             self.assertIn("nara_vfx_3d", command)
             self.assertIn("nara_post_process_3d", command)
             self.assertIn("nara_vfx_3d/wgpu", command[command.index("--features") + 1].split(","))
+            checks["check_gameplay_boundaries"].assert_called_once_with()
             checks["check_workspace_dag_health"].assert_called_once_with()
             for gate in ("workspace_manifests", "frozen_sources", "core_isolation", "video_web_targets", "profiler_features"):
                 checks[f"check_dw10_{gate}"].assert_called_once_with()
@@ -2544,6 +2545,141 @@ class Dw10FrozenTests(unittest.TestCase):
             check_boundaries.check_dw10_frozen_sources()
         with patch.object(check_boundaries, "read_rust_sources", return_value={"lib": "x\n" * 1501}), self.assertRaisesRegex(SystemExit, "1,500"):
             check_boundaries.check_dw10_frozen_sources()
+
+
+class GameplayBoundaryTests(unittest.TestCase):
+    def test_production_and_dev_dependencies_are_independent(self):
+        def manifest(path):
+            return check_boundaries.tomllib.loads(Path(path).read_text(encoding="utf-8"))
+
+        workspace = manifest("Cargo.toml")
+        path = "crates/nara_gameplay/Cargo.toml"
+        check_boundaries.check_gameplay_manifest(manifest(path), workspace)
+        for section, key in (("dependencies", "nara_input"), ("build-dependencies", "nara_save"),
+                             ("dev-dependencies", "nara_net"), ("dev-dependencies", "nara_narrative"),
+                             ("target", "cfg(windows)"), ("dependencies", "ron"), ("features", "default")):
+            mutated = manifest(path)
+            mutated.setdefault(section, {})[key] = {"workspace": True}
+            with self.subTest(section=section, key=key), self.assertRaisesRegex(SystemExit, "G1"):
+                check_boundaries.check_gameplay_manifest(mutated, workspace)
+        for profile in ("dev-2d", "dev-3d", "headless", "default"):
+            mutated = manifest("Cargo.toml")
+            mutated["features"][profile].append("gameplay")
+            with self.subTest(profile=profile), self.assertRaisesRegex(SystemExit, "G1"):
+                check_boundaries.check_gameplay_manifest(manifest(path), mutated)
+        mutated = manifest("Cargo.toml")
+        mutated["features"]["dev-2d"].append("indirect")
+        mutated["features"]["indirect"] = ["gameplay"]
+        with self.assertRaisesRegex(SystemExit, "G1"):
+            check_boundaries.check_gameplay_manifest(manifest(path), mutated)
+        workspace["workspace"]["dependencies"]["nara_save"]["package"] = "nara_net"
+        with self.assertRaisesRegex(SystemExit, "remapped"):
+            check_boundaries.check_gameplay_manifest(manifest(path), workspace)
+
+    def test_forbid_is_first_and_unconditional(self):
+        attr = "#![forbid(unsafe_code)]"
+        check_boundaries.check_gameplay_safety("/* doc */\n" + attr)
+        for source in ("// " + attr, 'const S: &str = "' + attr + '";', "#![deny(unsafe_code)]",
+                       "#![cfg_attr(test, forbid(unsafe_code))]", "#![cfg(unix)]" + attr):
+            with self.subTest(source=source), self.assertRaisesRegex(SystemExit, "G2"):
+                check_boundaries.check_gameplay_safety(source)
+
+    @staticmethod
+    def graph(*args):
+        features = set(args[args.index("--features") + 1].split(",")) if "--features" in args else set()
+        if args[:2] == ("-p", "nara_gameplay"):
+            return {"nara_gameplay": features}
+        if "gameplay" in features:
+            if args[1] == "nara_cook":
+                return {"nara_gameplay": {"cook"}}
+            return {"nara": features, "nara_gameplay": {"runtime"}}
+        return {}
+
+    def assert_graph_rejected(self, args, mutation, gate):
+        def graph(*request):
+            return mutation if request == args else self.graph(*request)
+        with self.subTest(args=args, mutation=mutation), patch.object(check_boundaries, "resolved_features", graph):
+            with self.assertRaisesRegex(SystemExit, gate):
+                check_boundaries.check_gameplay_graphs()
+
+    def test_stock_and_navigation_profiles(self):
+        stock = list(check_boundaries.dw10_shipping_profiles())
+        self.assertEqual(len(stock), 20)
+        for target in ((), check_boundaries.WASM_TARGET):
+            for nav in ("nav-2d", "nav-3d"):
+                stock.append(("-p", "nara", *target, "--no-default-features", "--features", nav))
+        for args in stock:
+            for leak in ({"nara_gameplay": set()}, {"nara": {"gameplay"}}):
+                self.assert_graph_rejected(args, leak, "G3")
+
+    def test_positive_profiles_distinguish_gameplay_from_rendering(self):
+        with patch.object(check_boundaries, "resolved_features", self.graph):
+            check_boundaries.check_gameplay_graphs()
+        for target in ((), check_boundaries.WASM_TARGET):
+            for features in ("", "runtime", "runtime,rollback"):
+                args = ("-p", "nara_gameplay", *target, "--no-default-features")
+                if features:
+                    args += ("--features", features)
+                self.assert_graph_rejected(args, {**self.graph(*args), "nara_reflect": {"serde"}}, "G4")
+                for dep in ("wgpu", "winit", "web-sys", "nara_input", "nara_net", "nara_narrative", "ron", "nara_editor"):
+                    self.assert_graph_rejected(args, {**self.graph(*args), dep: set()}, "G4")
+            for profile in ("headless", "full-2d", "full-3d"):
+                args = ("-p", "nara", *target, "--no-default-features", "--features", f"{profile},gameplay")
+                for leak in ({"ron": set()}, {"nara_gameplay": {"cook"}}, {"nara": set()}):
+                    self.assert_graph_rejected(args, {**self.graph(*args), **leak}, "G4")
+
+    def test_cook_requires_explicit_opt_in_without_runtime(self):
+        for profile in ("default", "delivery", "2d", "3d", "schema-2d", "schema-3d", "2d,gameplay", "3d,gameplay"):
+            args = ("-p", "nara_cook")
+            if profile != "default":
+                args += ("--no-default-features", "--features", profile)
+            if "gameplay" in profile:
+                self.assert_graph_rejected(args, {}, "G5")
+                self.assert_graph_rejected(args, {"nara_gameplay": {"runtime", "cook"}}, "G5")
+            else:
+                self.assert_graph_rejected(args, {"nara_gameplay": set()}, "G5")
+
+    def test_asset_kind_suffix_and_adr(self):
+        rules = check_boundaries.ASSET_CLASSIFICATION
+        kind = rules.with_name("kind.rs")
+        adr = check_boundaries.GAMEPLAY_ADR
+        read = Path.read_text
+        check_boundaries.check_gameplay_sources()
+        for path, old, new in (
+            (kind, "Self::Gameplay => 38,", "Self::Gameplay => 39,"),
+            (kind, "1u64 << 63", "1u64 << 1"),
+            (kind, "tag & CUSTOM_TAG_BIT != 0", "tag == 39 || tag & CUSTOM_TAG_BIT != 0"),
+            (kind, "38 => Some(Self::Gameplay),", "38 => Some(Self::Video),"),
+            (kind, "_ => Self::custom_raw(tag)", "39 => Some(Self::Video), _ => Self::custom_raw(tag)"),
+            (kind, '"gameplay" => Self::Gameplay', '"gp" => Self::Gameplay'),
+            (rules, '"ai.ron"', '"gameplay.ron"'),
+            (rules, "Imported(Gameplay), RequireCooked", "Imported(Gameplay), Inherit"),
+            (adr, "# ADR-019", "x\n" * 151),
+        ):
+            def changed(p, *args, **kwargs):
+                text = read(p, *args, **kwargs)
+                return text.replace(old, new) if p == path else text
+            with self.subTest(old=old), patch.object(Path, "read_text", changed), self.assertRaisesRegex(SystemExit, "G6"):
+                check_boundaries.check_gameplay_sources()
+        with patch.object(Path, "is_file", return_value=False), self.assertRaisesRegex(SystemExit, "ADR-019"):
+            check_boundaries.check_gameplay_sources()
+        original = Path.read_bytes
+        with patch.object(Path, "read_bytes", lambda p: original(p) + (b" " if p == Path("src/lib.rs") else b"")):
+            with self.assertRaisesRegex(SystemExit, "root src"):
+                check_boundaries.check_gameplay_sources()
+
+    def test_lock_identity_includes_source_and_checksum_and_ignores_local_packages(self):
+        for path in check_boundaries.LOCKFILES:
+            entries = check_boundaries.tomllib.loads(Path(path).read_text(encoding="utf-8"))["package"]
+            check_boundaries.check_gameplay_lock(path, [*reversed(entries), {"name": "local"}])
+            package = next(p for p in entries if "checksum" in p and p["name"] != "wgpu")
+            for field in ("name", "version", "source", "checksum"):
+                with self.subTest(path=path, field=field), patch.dict(package, {field: "changed"}):
+                    with self.assertRaisesRegex(SystemExit, "G7"):
+                        check_boundaries.check_gameplay_lock(path, entries)
+            wgpu = next(p for p in entries if p["name"] == "wgpu")
+            with self.assertRaisesRegex(SystemExit, "wgpu"):
+                check_boundaries.check_gameplay_lock(path, [*entries, wgpu])
 
 
 if __name__ == "__main__":

@@ -677,6 +677,18 @@ impl Cooker {
                 nara_narrative::validate_cooked_dialogue(&bytes)
                     .map_err(|error| asset.error(error))?;
             }
+            NpakEntryKind::Gameplay => {
+                #[cfg(feature = "gameplay")]
+                {
+                    if !dependencies.is_empty() {
+                        return Err(asset.error("NGLY v1 forbids product dependencies"));
+                    }
+                    nara_gameplay::wire::validate_cooked(&bytes)
+                        .map_err(|error| asset.error(error))?;
+                }
+                #[cfg(not(feature = "gameplay"))]
+                return Err(asset.error("Gameplay catalogs require the gameplay Cook feature"));
+            }
             NpakEntryKind::AiBundle => {
                 #[cfg(feature = "ai")]
                 crate::ai::validate_shipping(&bytes).map_err(|error| asset.error(error))?;

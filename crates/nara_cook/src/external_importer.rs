@@ -1127,6 +1127,13 @@ fn resolve_product_kind(raw: &str) -> Result<NpakEntryKind, ExternalToolError> {
 }
 
 fn ensure_builtin_kind_supported(raw: &str, kind: NpakEntryKind) -> Result<(), ExternalToolError> {
+    #[cfg(not(feature = "gameplay"))]
+    if kind == NpakEntryKind::Gameplay {
+        return Err(ExternalToolError::InvalidProductKind {
+            kind: raw.to_owned(),
+            reason: "Gameplay catalogs require the gameplay Cook feature",
+        });
+    }
     #[cfg(not(feature = "ai"))]
     if kind == NpakEntryKind::AiBundle {
         return Err(ExternalToolError::InvalidProductKind {
@@ -1441,6 +1448,20 @@ pub(crate) fn validate_product_payload(
         }
         NpakEntryKind::Dialogue => {
             nara_narrative::validate_cooked_dialogue(bytes).map_err(|e| invalid(&e))?;
+        }
+        NpakEntryKind::Gameplay => {
+            #[cfg(feature = "gameplay")]
+            {
+                if !product_dependencies.is_empty() {
+                    return Err(invalid(&"NGLY v1 forbids product dependencies"));
+                }
+                nara_gameplay::wire::validate_cooked(bytes).map_err(|e| invalid(&e))?;
+            }
+            #[cfg(not(feature = "gameplay"))]
+            return Err(ExternalToolError::InvalidProductKind {
+                kind: kind.to_string(),
+                reason: "Gameplay catalogs require the gameplay Cook feature",
+            });
         }
         NpakEntryKind::AiBundle => {
             #[cfg(feature = "ai")]

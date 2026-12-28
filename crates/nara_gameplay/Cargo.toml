@@ -1,0 +1,43 @@
+[package]
+name = "nara_gameplay"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+repository.workspace = true
+description = "Opt-in deterministic gameplay middleware for Nara."
+
+[features]
+default = []
+serde = ["dep:serde", "nara_core/serde"]
+cooked = ["dep:blake3"]
+authoring = ["serde", "dep:ron"]
+cook = ["authoring", "cooked"]
+runtime = [
+    "cooked",
+    "dep:nara_app",
+    "dep:nara_ecs",
+    "dep:nara_asset",
+    "nara_asset/runtime",
+    "nara_asset/cooked-portable",
+    "dep:nara_reflect",
+    "nara_reflect/runtime",
+]
+rollback = ["runtime", "nara_reflect/postcard"]
+
+[dependencies]
+nara_core.workspace = true
+thiserror.workspace = true
+blake3 = { workspace = true, optional = true }
+nara_app = { workspace = true, optional = true }
+nara_asset = { workspace = true, optional = true }
+nara_ecs = { workspace = true, optional = true }
+nara_reflect = { workspace = true, optional = true }
+serde = { workspace = true, optional = true }
+
+[target.'cfg(any(target_os = "linux", target_os = "macos", windows))'.dependencies]
+ron = { workspace = true, optional = true }
+
+[dev-dependencies]
+nara_input = { workspace = true, features = ["replay"] }
+nara_save.workspace = true

@@ -27,6 +27,7 @@ members = [
     "crates/nara_animation",
     "crates/nara_sprite_anim",
     "crates/nara_ai",
+    "crates/nara_gameplay",
     "crates/nara_app",
     "crates/nara_asset",
     "crates/nara_asset_authoring",
@@ -120,6 +121,7 @@ verim = { version = "0.4.1", default-features = false }
 nara_sprite_anim = { version = "0.1.0", path = "crates/nara_sprite_anim", default-features = false }
 nara_animation = { version = "0.1.0", path = "crates/nara_animation" }
 nara_ai = { version = "0.1.0", path = "crates/nara_ai", default-features = false }
+nara_gameplay = { version = "0.1.0", path = "crates/nara_gameplay", default-features = false }
 nara_app = { version = "0.1.0", path = "crates/nara_app" }
 nara_asset = { version = "0.1.0", path = "crates/nara_asset" }
 nara_asset_authoring = { version = "0.1.0", path = "crates/nara_asset_authoring" }
@@ -282,6 +284,7 @@ nara_video_render = { workspace = true, optional = true }
 nara_sprite_anim = { workspace = true, optional = true }
 nara_animation = { workspace = true, optional = true }
 nara_ai = { workspace = true, optional = true }
+nara_gameplay = { workspace = true, optional = true }
 nara_app = { workspace = true, optional = true }
 nara_asset = { workspace = true, optional = true, features = ["runtime"] }
 nara_audio = { workspace = true, optional = true }
@@ -389,6 +392,7 @@ scene-3d = ["runtime-core", "nara_ui?/world-ui"]
 scene-hot-reload = ["scene-cook", "asset-watch", "nara_scene/hot-reload"]
 scene-cook = ["nara_test_support/scene-cook", "scene-authoring", "scene-cooked", "nara_scene/cook", "nara_animation/cook", "nara_sprite_anim?/authoring", "nara_render_2d?/animation-authoring", "nara_content?/cook", "asset-authoring"]
 content = ["runtime-core", "dep:nara_content", "nara_content/runtime", "nara_narrative?/localization"]
+gameplay = ["dep:nara_gameplay", "nara_gameplay/runtime"]
 ai = ["dep:nara_ai", "nara_ai/runtime", "nara_ai/cooked", "nara_dev_runtime?/ai"]
 ai-nav-2d = ["ai-spatial", "nav-2d", "nara_ai/nav-2d"]
 ai-nav-3d = ["ai-spatial", "nav-3d", "nara_ai/nav-3d"]

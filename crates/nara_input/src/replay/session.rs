@@ -17,10 +17,13 @@ impl FixedInputReplay {
         matches!(self.mode, Mode::Live | Mode::Recording { .. })
     }
 
+    /// Start from a post-clear checkpoint. Replay log v1 records seat discards but
+    /// does not encode a session boundary's global buffer clear.
     pub fn start_recording(&mut self, observe: SimulationObserver) {
         self.begin_recording(observe, ReplayLog::default());
     }
 
+    /// As with [Self::start_recording], start only from a post-clear checkpoint.
     pub fn start_recording_with_metadata(
         &mut self,
         observe: SimulationObserver,
@@ -110,7 +113,7 @@ impl FixedInputReplay {
                     *input = FixedActionState::default();
                 }
                 if let Some(mut buffer) = world.get_resource_mut::<ActionBuffer>()
-                    && replay.take_clear_buffer()
+                    && replay.buffer_clear_pending()
                 {
                     buffer.clear();
                 }
@@ -127,8 +130,9 @@ impl FixedInputReplay {
         self.clear_buffer
     }
 
-    pub(crate) fn stage_buffer_clear(&mut self) {
-        self.staged_clear = self.clear_buffer;
+    pub(crate) fn stage_buffer_clear(&mut self, published: bool) {
+        // A failed publication may be followed by playback before live input resumes.
+        self.staged_clear = published && self.clear_buffer;
     }
 
     /// Only consume a request observed at input publication. A later stop belongs to the
@@ -137,11 +141,6 @@ impl FixedInputReplay {
         if std::mem::take(&mut self.staged_clear) {
             self.clear_buffer = false;
         }
-    }
-
-    pub(crate) fn take_clear_buffer(&mut self) -> bool {
-        self.staged_clear = false;
-        std::mem::take(&mut self.clear_buffer)
     }
 
     #[must_use]

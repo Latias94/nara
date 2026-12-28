@@ -55,6 +55,7 @@ libc.workspace = true
 default = ["baozi-importer"]
 baozi-importer = ["delivery", "nara_bake_lighting/baozi-importer", "nara_cook/baozi-importer"]
 replay = ["workflow", "dep:tempfile"]
+gameplay = ["delivery", "nara_cook/gameplay"]
 delivery = [
     "replay",
     "dep:nara_bake_lighting",
