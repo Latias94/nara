@@ -4997,10 +4997,24 @@ dependencies = [
 name = "nara_test_support"
 version = "0.1.0"
 dependencies = [
+ "nara_app",
  "nara_cook",
+ "nara_dev_runtime",
  "nara_editor_core",
+ "nara_input",
  "nara_manifest",
+ "nara_net",
+ "nara_platform",
+ "nara_project",
+ "nara_render_core",
+ "nara_render_host",
+ "nara_save",
+ "nara_telemetry",
  "nara_ui",
+ "nara_video",
+ "nara_video_render",
+ "serde_json",
+ "wgpu",
 ]
 
 [[package]]
@@ -5101,7 +5115,6 @@ dependencies = [
  "nara_render_core",
  "nara_render_frame",
  "nara_render_host",
- "nara_render_shaders",
  "nara_shader_build",
  "nara_ui",
  "nara_video",

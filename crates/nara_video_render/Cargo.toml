@@ -22,7 +22,6 @@ bytemuck.workspace = true
 
 [build-dependencies]
 nara_shader_build = { workspace = true, features = ["wesl"] }
-nara_render_shaders.workspace = true
 
 [dev-dependencies]
 nara_render_host = { workspace = true, features = ["offscreen"] }

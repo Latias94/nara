@@ -62,11 +62,9 @@ fn setup(
         )
         .unwrap();
     if ui {
-        let mut doc = nara_ui::UiDocument::from_fretb(
-            include_bytes!("../../nara_ui/tests/fixtures/warm_sprite.fretb"),
-            "Hud",
-        )
-        .unwrap();
+        let mut doc =
+            nara_ui::UiDocument::from_fretb(include_bytes!("fixtures/warm_sprite.fretb"), "Hud")
+                .unwrap();
         doc.set_frame_image("color.png", texture.image());
         let mut ui = nara_ui::Ui::default();
         ui.mount(doc, nara_ui::UiSurfaceMode::Offscreen(primary));

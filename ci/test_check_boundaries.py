@@ -2489,6 +2489,25 @@ class Dw10ManifestTests(unittest.TestCase):
 
 
 class Dw10NextestTests(unittest.TestCase):
+    def test_merged_gpu_cases_are_excluded_from_fast(self):
+        root = Path.cwd()
+        profiles = check_boundaries.tomllib.loads((root / ".config/nextest.toml").read_text())["profile"]
+        lines = profiles["fast"]["default-filter"].splitlines()
+        rules = [line for line in lines if "binary_id(" in line]
+        for path, binary in (
+            ("tests/dw10_cross_track.rs", "nara::dw10_cross_track"),
+            ("crates/nara_video_render/tests/video.rs", "nara_video_render::video"),
+            ("crates/nara_ui/tests/frame_image.rs", "nara_ui::frame_image"),
+            ("crates/nara_editor/src/lib.rs", "nara_editor"),
+            ("crates/nara_editor/tests/integration/main.rs", "nara_editor::integration"),
+        ):
+            cases = list(check_boundaries.rust_test_cases(root / path, binary))
+            self.assertTrue(cases, path)
+            for _, name, _, gpu, _ in cases:
+                with self.subTest(binary=binary, test=name):
+                    self.assertEqual(any(check_boundaries.gpu_rule_matches(rule, binary, name)
+                                         for rule in rules), gpu)
+
     def test_staged_binaries_have_exact_gpu_coverage(self):
         profiles = check_boundaries.tomllib.loads(Path(".config/nextest.toml").read_text())["profile"]
         filters = [profiles["fast"]["default-filter"]]
