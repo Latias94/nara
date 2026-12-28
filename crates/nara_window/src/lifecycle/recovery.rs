@@ -283,7 +283,9 @@ impl Reducer {
                         t.source_binding.is_none_or(|b| epoch.get() > b)
                             && t.source_epoch == self.gpu_epoch
                     }
-                    _ => Some(epoch) > t.source_epoch,
+                    // The audio owner may resume an existing sink in place.
+                    Audio => Some(epoch) >= t.source_epoch,
+                    Gpu => Some(epoch) > t.source_epoch,
                 };
                 if !fresh || !self.eligible(owner) {
                     sink.emit(Effect::RetireResult(t, epoch))?;

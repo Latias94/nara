@@ -186,17 +186,20 @@ impl Fault {
         state: &mut super::input::State,
     ) -> Result<(), &'static str> {
         match self.event {
-            Event::ApplicationSuspended => {
-                *suspended = true;
-                state.revoke();
-            }
+            Event::ApplicationSuspended => *suspended = true,
             Event::ApplicationResumed if !*suspended => return Err("invalid_resume"),
             Event::ApplicationResumed => *suspended = false,
-            Event::DeviceLost { .. } => state.revoke(),
+            _ => (),
+        }
+        self.commit_input(state);
+        Ok(())
+    }
+    pub(crate) fn commit_input(self, state: &mut super::input::State) {
+        match self.event {
+            Event::ApplicationSuspended | Event::DeviceLost { .. } => state.revoke(),
             Event::SurfaceLost { stamp } => state.blur(stamp.window.get()),
             _ => (),
         }
-        Ok(())
     }
     pub(crate) fn apply(
         self,

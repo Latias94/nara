@@ -58,7 +58,7 @@ impl Default for PlatformServiceState {
 }
 
 #[cfg(feature = "runtime")]
-pub(crate) use delivery::install;
+pub(crate) use delivery::{consume, install};
 #[cfg(feature = "runtime")]
 pub use delivery::{push_audio_focus_event, push_memory_warning, push_platform_lifecycle_event};
 
@@ -68,6 +68,7 @@ mod delivery {
         AudioFocusState, MemoryPressureLevel, PlatformAudioFocusEvent, PlatformLifecycleEvent,
         PlatformMemoryWarning, PlatformServiceState,
     };
+    use crate::{LifecycleEvent as Event, LifecycleStateMachine, RecoveryPhase, RecoveryResult};
     use crate::{WindowDriverEventError, WindowSet, runtime::MAX_PENDING_WINDOW_EVENTS};
     use nara_app::{
         App, CoreStage, PlatformLifecycleBridge, PlatformLifecycleKind as Kind, PluginError,
@@ -89,6 +90,141 @@ mod delivery {
         app.add_message::<PlatformAudioFocusEvent>()?;
         app.add_message::<PlatformLifecycleEvent>()?;
         app.add_systems(CoreStage::First, publish.in_set(WindowSet::ApplyEvents))?;
+        Ok(())
+    }
+
+    fn record_platform(
+        machine: &LifecycleStateMachine,
+        kind: Kind,
+        ms: u64,
+    ) -> Result<(), crate::LifecycleError> {
+        let event = match kind {
+            Kind::ApplicationResumed => Some(Event::ApplicationResumed),
+            Kind::ApplicationSuspended => Some(Event::ApplicationSuspended),
+            Kind::EnteringBackground => Some(Event::EnteringBackground),
+            Kind::EnteringForeground => Some(Event::EnteringForeground),
+            Kind::MemoryPressure(level) => Some(Event::MemoryPressure {
+                level: match level {
+                    0 => MemoryPressureLevel::Normal,
+                    1 => MemoryPressureLevel::Warning,
+                    _ => MemoryPressureLevel::Critical,
+                },
+            }),
+            Kind::AudioInterrupted => machine
+                .snapshot(None)
+                .audio_epoch
+                .map(|epoch| Event::AudioInterrupted { epoch }),
+            Kind::AudioResumed => machine
+                .snapshot(None)
+                .audio_epoch
+                .map(|epoch| Event::AudioResumed { epoch }),
+            Kind::Closing => Some(Event::Close),
+        };
+        if let Some(event) = event {
+            machine.record_at(event, ms)?;
+        }
+        Ok(())
+    }
+
+    // The bridge and the reducer have separate sequence spaces. Use the reducer's
+    // allocator so native window and graphics transitions can interleave safely.
+    pub(crate) fn consume(
+        bridge: Option<ResMut<PlatformLifecycleBridge>>,
+        machine: nara_ecs::Res<LifecycleStateMachine>,
+        time: nara_ecs::Res<nara_app::RealTime>,
+        mut pending_focus: nara_ecs::Local<Option<Kind>>,
+        mut forwarded: nara_ecs::Local<Option<std::num::NonZeroU64>>,
+    ) -> nara_ecs::SystemResult {
+        use nara_app::{AudioEpoch, AudioOutputPhase as Output, AudioRecoveryDirective};
+        let Some(mut bridge) = bridge else {
+            return Ok(());
+        };
+        machine.observe_elapsed(time.elapsed);
+        while let Some(fact) = bridge.pop_platform() {
+            if matches!(fact.kind, Kind::AudioInterrupted | Kind::AudioResumed)
+                && machine.snapshot(None).audio_epoch.is_none()
+            {
+                // Initial output is first reported in Last, possibly a frame later.
+                *pending_focus = Some(fact.kind);
+            } else {
+                record_platform(&machine, fact.kind, fact.observed_ms)?;
+            }
+        }
+        while let Some(fact) = bridge.pop_audio() {
+            let epoch = fact.epoch.non_zero();
+            if machine.snapshot(None).audio_epoch.is_none() {
+                machine.record(Event::AudioAvailable { epoch })?;
+            }
+            if machine.snapshot(None).audio_epoch != Some(epoch) {
+                continue;
+            }
+            match fact.phase {
+                Output::Running => {
+                    machine.record(Event::AudioResumed { epoch })?;
+                    machine.record(Event::AudioHealthy { epoch })?;
+                }
+                Output::Interrupted => {
+                    machine.record(Event::AudioInterrupted { epoch })?;
+                }
+                phase => {
+                    machine.record(Event::AudioClosed { epoch })?;
+                    let audio = machine.audio();
+                    if phase != Output::Retiring
+                        && audio.phase == RecoveryPhase::WaitingForRetirement
+                        && let Some(ticket) = audio.scheduled
+                    {
+                        machine.record(Event::RecoveryFinished {
+                            ticket,
+                            result: RecoveryResult::Retired,
+                        })?;
+                    }
+                }
+            }
+        }
+        if machine.snapshot(None).audio_epoch.is_some()
+            && let Some(kind) = pending_focus.take()
+        {
+            record_platform(&machine, kind, 0)?;
+        }
+        while let Some(receipt) = bridge.pop_receipt() {
+            let Some(ticket) = machine.audio().in_flight.filter(|ticket| {
+                ticket.request_serial == receipt.request_serial
+                    && ticket.source_epoch == Some(receipt.source_epoch.non_zero())
+            }) else {
+                continue;
+            };
+            let result = match (receipt.phase, receipt.output_epoch) {
+                (Output::Running, Some(epoch)) => RecoveryResult::Recovered(epoch.non_zero()),
+                (Output::AwaitingGesture | Output::Interrupted, _) => {
+                    RecoveryResult::AwaitingGesture
+                }
+                _ => RecoveryResult::Failed,
+            };
+            machine.record(Event::RecoveryFinished { ticket, result })?;
+            if let RecoveryResult::Recovered(epoch) = result {
+                machine.record(Event::AudioHealthy { epoch })?;
+            }
+        }
+        let audio = machine.audio();
+        if audio.phase == RecoveryPhase::Backoff {
+            machine.dispatch_due(audio.scheduled)?;
+        }
+        // A full mailbox retains the in-flight ticket for the next frame. Never
+        // issue it twice while the backend is processing the first directive.
+        if let Some(ticket) = machine.audio().in_flight
+            && *forwarded != Some(ticket.request_serial)
+            && let Some(epoch) = ticket.source_epoch
+        {
+            match bridge.request_recovery(AudioRecoveryDirective {
+                sequence: machine.sequence(),
+                request_serial: ticket.request_serial,
+                source_epoch: AudioEpoch::new(epoch),
+            }) {
+                Ok(()) => *forwarded = Some(ticket.request_serial),
+                Err(nara_app::LifecycleBridgeError::Full) => (),
+                Err(error) => return Err(error.into()),
+            }
+        }
         Ok(())
     }
 
@@ -125,38 +261,10 @@ mod delivery {
                 .resource_mut::<PlatformLifecycleBridge>()
                 .push_platform_now(kind)
                 .map_err(|_| WindowDriverEventError::CapacityExceeded)?;
-        }
-        if let Some(kind) = fact
+        } else if let Some(kind) = fact
             && let Some(machine) = world.get_resource::<crate::LifecycleStateMachine>()
         {
-            use crate::LifecycleEvent as Event;
-            let event = match kind {
-                Kind::ApplicationResumed => Some(Event::ApplicationResumed),
-                Kind::ApplicationSuspended => Some(Event::ApplicationSuspended),
-                Kind::EnteringBackground => Some(Event::EnteringBackground),
-                Kind::EnteringForeground => Some(Event::EnteringForeground),
-                Kind::MemoryPressure(level) => Some(Event::MemoryPressure {
-                    level: match level {
-                        0 => MemoryPressureLevel::Normal,
-                        1 => MemoryPressureLevel::Warning,
-                        _ => MemoryPressureLevel::Critical,
-                    },
-                }),
-                Kind::AudioInterrupted => machine
-                    .snapshot(None)
-                    .audio_epoch
-                    .map(|epoch| Event::AudioInterrupted { epoch }),
-                Kind::AudioResumed => machine
-                    .snapshot(None)
-                    .audio_epoch
-                    .map(|epoch| Event::AudioResumed { epoch }),
-                _ => None,
-            };
-            if let Some(event) = event {
-                machine
-                    .record(event)
-                    .map_err(crate::backend::WindowTargetError::from)?;
-            }
+            record_platform(machine, kind, 0).map_err(crate::backend::WindowTargetError::from)?;
         }
         queue(&mut world.resource_mut::<Pending>()).push(event);
         Ok(())

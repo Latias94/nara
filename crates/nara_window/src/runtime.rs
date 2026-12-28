@@ -695,6 +695,7 @@ impl Plugin for WindowPlugin {
                 apply_pending_window_events,
                 publish_soft_keyboard_insets,
                 sync_viewports.after(apply_pending_window_events),
+                crate::platform_services::consume.after(sync_viewports),
             )
                 .in_set(WindowSet::ApplyEvents),
         )?;

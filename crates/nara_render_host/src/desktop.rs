@@ -462,6 +462,7 @@ struct SurfaceRetry {
 }
 
 impl SurfaceRetry {
+    #[cfg(test)]
     fn after_attempt(stamp: WindowSurfaceStamp, now: Instant) -> Option<Self> {
         Some(Self {
             stamp,
@@ -502,6 +503,18 @@ fn release_surface(
     surface.release().map_err(desktop_error)?;
     if let Some(machine) = lifecycle {
         surface_retired(machine, id)?;
+    }
+    Ok(())
+}
+fn check_recovery(machine: &Lifecycle, primary: WindowId) -> Result<(), AppRunError> {
+    if machine.gpu().phase == Phase::Exhausted {
+        return Err(desktop_error("GPU device recovery exhausted"));
+    }
+    if machine
+        .window(primary)
+        .is_some_and(|w| !w.closing && w.recovery.phase == Phase::Exhausted)
+    {
+        return Err(desktop_error("primary window surface recovery exhausted"));
     }
     Ok(())
 }
@@ -1056,13 +1069,13 @@ impl DesktopPresentationDriver {
                             Ok(SurfaceAcquisition::Reconfigure) => {
                                 detached.push(id);
                             }
-                            Ok(SurfaceAcquisition::Occluded) => {
-                                slot.retry = SurfaceRetry::after_attempt(stamp, now);
-                                invalidated.push(id);
+                            // The surface retirement path owns bounded retries. Only a
+                            // confirmed present resets its budget across rebindings.
+                            Ok(SurfaceAcquisition::Occluded | SurfaceAcquisition::Retry) => {
+                                detached.push(id)
                             }
-                            Ok(SurfaceAcquisition::Retry)
-                            | Err(SurfaceError::Gpu(WgpuRenderError::GpuBoundaryBusy)) => {
-                                slot.retry = SurfaceRetry::after_attempt(stamp, now);
+                            Err(SurfaceError::Gpu(WgpuRenderError::GpuBoundaryBusy)) => {
+                                slot.retry = SurfaceRetry::after_gpu_busy(stamp, now);
                             }
                             Ok(SurfaceAcquisition::Skipped) => invalidated.push(id),
                             Ok(SurfaceAcquisition::Lost) => {
@@ -1835,6 +1848,16 @@ impl WinitPresentationDriver for DesktopPresentationDriver {
                         progress = self
                             .recover_device(world, handles)
                             .map(|()| Default::default());
+                    }
+                    // Both synchronous startup and asynchronous web completions can
+                    // exhaust the final ticket without leaving another wake deadline.
+                    if live && active && progress.is_ok() {
+                        let primary = world
+                            .get_resource::<nara_window::PrimaryWindowId>()
+                            .map_or(WindowId::PRIMARY, |p| p.0);
+                        if let Err(error) = check_recovery(world.resource::<Lifecycle>(), primary) {
+                            progress = Err(error);
+                        }
                     }
                     if let Ok(progress) = &mut progress
                         && live

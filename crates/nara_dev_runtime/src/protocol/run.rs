@@ -17,7 +17,6 @@ use nara_input::{
 pub(super) struct ActiveRun {
     prepared: BTreeMap<usize, Prepared>,
     faults: BTreeMap<usize, Fault>,
-    states: BTreeMap<u32, State>,
     correlations: Vec<(usize, InputCorrelationId)>,
     sequence: u64,
     control: Option<RuntimeControl>,
@@ -123,7 +122,6 @@ impl ActiveRun {
         Ok(Self {
             prepared: Default::default(),
             faults: Default::default(),
-            states: Default::default(),
             correlations: vec![],
             receipt_bytes: 0,
             paused_boundary,
@@ -157,7 +155,11 @@ impl ActiveRun {
         let custom = w
             .get_resource::<DevRuntimeProviders>()
             .is_some_and(|p| p.input_handler.is_some());
+        for step in &self.replay {
+            step.validate(w).map_err(|_| "replay_failed")?;
+        }
         let mut state = start.clone();
+        state.refresh_geometry();
         let mut suspended = w
             .get_resource::<crate::LifecycleTestHost>()
             .is_some_and(|h| {
@@ -196,7 +198,7 @@ impl ActiveRun {
                 if suspended {
                     return Err("application_suspended");
                 }
-                self.prepared.insert(i, state.prepare(w, e, custom)?);
+                self.prepared.insert(i, state.prepare(w, e, custom, None)?);
             }
             for (i, _) in self
                 .actions
@@ -213,7 +215,6 @@ impl ActiveRun {
             if suspended && self.control.is_some() {
                 return Err("application_suspended");
             }
-            self.states.insert(offset, state.clone());
         }
         Ok(())
     }
@@ -230,6 +231,17 @@ impl ActiveRun {
             };
             // A key and its text share one receipt. A later unbound text edge must
             // not hide a consumed key. Respect an explicit host decision first.
+            let rejected = ledger
+                .records(id)
+                .filter(|r| {
+                    r.contribution_id.is_none() && r.reason != InputDispositionReason::Pending
+                })
+                .map(|r| r.reason == InputDispositionReason::Rejected)
+                .reduce(|a, b| a && b);
+            if rejected == Some(true) {
+                self.result.input_receipts[index].accepted = false;
+                self.result.input_receipts[index].detail = Some("physical_input_rejected".into());
+            }
             if ledger.disposition(id).is_none() {
                 let routed = ledger
                     .records(id)
@@ -282,16 +294,38 @@ impl ActiveRun {
         let input = p.and_then(|p| p.input_handler.clone());
         let action = p.and_then(|p| p.action_handler.clone());
         let offset = self.result.ticks_executed;
+        state.refresh_geometry();
         for (i, e) in self
             .inputs
             .iter()
             .enumerate()
             .filter(|(_, e)| e.tick_offset == offset)
         {
-            let plan = self
+            let planned = self
                 .prepared
                 .remove(&i)
                 .expect("preflight prepared each input");
+            // Rebuild against the accepted prefix. A rejected handler or a client
+            // change between ticks invalidates only dependent events.
+            state.reconcile_ime(w);
+            let mut candidate = state.clone();
+            let Ok(plan) = candidate
+                .prepare(w, e, input.is_some(), Some(&planned))
+                .and_then(|plan| {
+                    plan.matches_plan(&planned)
+                        .then_some(plan)
+                        .ok_or("stale_input")
+                })
+            else {
+                self.result.input_receipts.push(InputReceipt {
+                    index: i,
+                    tick,
+                    accepted: false,
+                    consumed_by_ui: false,
+                    detail: Some("invalid_synthetic_input".into()),
+                });
+                continue;
+            };
             let Some(id) = w
                 .get_resource_or_init::<InputCorrelationLedger>()
                 .allocate()
@@ -318,7 +352,7 @@ impl ActiveRun {
                 receipt.consumed_by_ui = false;
                 receipt
             } else {
-                let result = plan.send(w, e, id);
+                let result = plan.send(w, e, id, state);
                 InputReceipt {
                     index: i,
                     tick,
@@ -327,12 +361,12 @@ impl ActiveRun {
                     detail: result.err().map(str::to_owned),
                 }
             };
+            if receipt.accepted {
+                *state = candidate;
+            }
             self.correlations
                 .push((self.result.input_receipts.len(), id));
             self.result.input_receipts.push(receipt);
-        }
-        if let Some(next) = self.states.remove(&offset) {
-            *state = next;
         }
         for (index, a) in self
             .actions
@@ -341,7 +375,11 @@ impl ActiveRun {
             .filter(|(_, a)| a.tick_offset == offset)
         {
             let mut receipt = if let Some(f) = self.faults.get(&index) {
-                f.apply(w, index, tick, a)
+                let receipt = f.apply(w, index, tick, a);
+                if receipt.ok {
+                    f.commit_input(state);
+                }
+                receipt
             } else if let Some(f) = &action {
                 f(w, index, tick, &a.action_id, &a.args)
             } else {
