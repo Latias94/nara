@@ -521,11 +521,10 @@ impl Prepared {
         };
         let mut send = |kind| {
             let msg = w
-                .write_message(InputEdge::new(
-                    InputWindowId::new(id),
-                    InputSeatId::new(event.seat),
-                    kind,
-                ))
+                .write_message(
+                    InputEdge::new(InputWindowId::new(id), InputSeatId::new(event.seat), kind)
+                        .with_correlation(correlation),
+                )
                 .ok_or(ABSENT)?;
             w.get_resource_or_init::<crate::providers::SyntheticInputCorrelations>()
                 .record_message(msg.id, correlation);
