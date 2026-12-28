@@ -6,13 +6,16 @@ the gate to the exit.
 
 | Control | Action |
 | --- | --- |
-| **WASD** or **arrows** | Move |
-| **Space** | Jump |
-| **E** | Fire the relay pulse after collecting the power cell |
-| **F** or click **Activate relay** | Use the world terminal after collecting the power cell |
-| **Esc** | Pause or resume |
-| **R** | Restart the run |
+| **WASD**, **arrows**, left stick or D-pad | Move |
+| **Space** or South | Jump |
+| **E**, right trigger or right shoulder | Fire the relay pulse after collecting the power cell |
+| **F**, West or click **Activate relay** | Use the world terminal after collecting the power cell |
+| **Esc** or Start | Pause or resume |
+| **R** or North | Restart the run |
 | **F3** | Open developer controls, including navigation geometry and active routes (build with `--features debug-hud`) |
+
+South confirms the focused terminal or menu button. Pause blocks gameplay and terminal input.
+Touch controls use the lower-left corner for movement and the lower-right corner for fire.
 
 ## Play from the repository
 
@@ -64,9 +67,12 @@ Plain HTTP GET works without Range support or cross-origin isolation.
 - `--verify-3d` drives Idle, Run, and Jump, verifies the visor morph and footstep markers, and
   checks the cooked patrol, pulse particles, objective mask, and steady GPU allocations.
 - `--verify-audio` runs both packaged streams on the mock mixer and checks pause, crossfade,
-  and the effect of rotating the 3D listener.
+  footsteps, listener rotation, bar timing, material transmission, and overlapping room sends.
+  It prints one JSON record for the 256-request burst, including measured voice peaks, limiter
+  counters, dialogue protection, music timing error, and duplicate starts after five replayed ticks.
 - `--verify-window` verifies the screen HUD intercepts clicks, a collider blocks the terminal from
-  receiving clicks, and a visible terminal releases the gate. It then waits for eight consecutive
+  receiving clicks, and stale input is discarded on surface retirement. A gamepad confirmation
+  and a fresh click each release the gate in separate runs. It then waits for eight consecutive
   presentations with no new GPU buffers or textures.
 
 ## Engine paths
@@ -96,7 +102,10 @@ The lighting scene mounts a work-light prefab and overrides its intensity and po
 The character controller queries triangle-mesh and convex geometry on fixed ticks. A CCD
 projectile triggers the relay through the shared collision event stream and releases a revolute
 joint. An oriented camera supplies the spatial audio listener. The Vorbis and Opus music tracks
-crossfade when the gate opens, and pausing suspends the master bus.
+are four-bar resident stems in the cooked NAMX score. On a gate change the director fades
+between them for 650 ms starting at the next 120 BPM bar. The charged transition also plays a
+relay stinger. Pausing suspends the master bus. The gameplay bus feeds SFX and the vault reverb
+return. Voice ducks BGM before the ProductionSafe master limiter (−1 dBFS, 5 ms lookahead).
 
 The maintenance drone follows Polyanya routes over the cooked `vault.nav3d.ron` surface. Its patrol
 stays on the near side of the movable gate and routes around the static maintenance station.

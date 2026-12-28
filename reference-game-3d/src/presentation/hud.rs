@@ -3,20 +3,28 @@ use std::error::Error;
 #[cfg(not(target_arch = "wasm32"))]
 use nara::ui::core::{NodeId, UiTree};
 use nara::{
+    app::FrameIntent,
     asset::AssetProductRef,
     core::Mat4,
-    ecs::{Local, NonSendMut, With, bevy_ecs::message::MessageReader},
-    input::{ActionId, ActionState, InputSeatId, VirtualActionPulse},
+    ecs::{
+        Local, NonSendMut, With,
+        bevy_ecs::message::{MessageCursor, Messages},
+        schedule::IntoScheduleConfigs,
+    },
+    input::{ActionContext, ActionId, ActionState, InputSeatId, InputSet, VirtualActionPulse},
     prelude::*,
-    ui::{FretAction, Ui, UiActionEvent, UiId, UiSurfaceMode, UiValue, mount_ui_asset},
+    ui::{
+        FocusKey, FretAction, MenuFocusCoordinator, MenuFocusError, MenuFocusScope, MenuScopeId,
+        Ui, UiActionEvent, UiId, UiSurfaceMode, UiValue, mount_ui_asset,
+    },
+    window::WindowId,
 };
 
-use crate::simulation::{PAUSE, Phase, Pulse, RESTART, Run, TERMINAL};
+use crate::simulation::{PAUSE, Phase, Pulse, RESTART, RESUME, Run, TERMINAL, command_context};
 
 use super::{TERMINAL_POSITION, TERMINAL_SIZE};
 
 pub(crate) const VAULT_UI: &str = "0193f300-657f-7000-8000-000000000007";
-#[cfg(not(target_arch = "wasm32"))]
 pub(crate) const TERMINAL_BUTTON: &str = "activate-terminal";
 pub(crate) const TERMINAL_ACTION: &str = "vault.activate-terminal";
 
@@ -59,7 +67,7 @@ pub(crate) fn mount_hud(world: &mut World, target: RenderTarget) -> Result<UiId,
     )?)
 }
 
-pub(super) fn install(app: &mut App, target: RenderTarget) -> Result<(), Box<dyn Error>> {
+pub(crate) fn install(app: &mut App, target: RenderTarget) -> Result<(), Box<dyn Error>> {
     let world = app.world_mut()?;
     let reference = AssetProductRef::primary(VAULT_UI.parse()?);
     let hud = target
@@ -72,7 +80,25 @@ pub(super) fn install(app: &mut App, target: RenderTarget) -> Result<(), Box<dyn
 }
 
 pub(super) fn install_systems(app: &mut App) -> Result<(), Box<dyn Error>> {
-    app.add_systems(Update, (update_status, route_menu_actions))?;
+    app.init_resource::<MenuEvents>()?
+        .init_resource::<touch::Layout>()?
+        .add_systems(Update, (update_status, route_menu_actions).chain())?
+        .add_systems(
+            First,
+            (touch::layout, sync_focus, route_cancel)
+                .chain()
+                .after(InputSet::CaptureInput)
+                .before(InputSet::RouteUi),
+        )?
+        .add_systems(
+            FrameIntent,
+            (update_status, touch::layout, sync_focus, route_cancel)
+                .chain()
+                .after(InputSet::CaptureInput)
+                .before(InputSet::RouteUi)
+                .in_set(nara::app::FrameIntentSet::Prepare),
+        )?
+        .add_systems(FrameIntent, route_menu_actions.in_set(InputSet::PickWorld))?;
     Ok(())
 }
 
@@ -124,13 +150,79 @@ fn update_status(
     }
 }
 
+const TERMINAL_SCOPE: MenuScopeId = MenuScopeId(1);
+const OVERLAY_SCOPE: MenuScopeId = MenuScopeId(2);
+
+pub(crate) fn sync_focus(
+    run: Res<Run>,
+    surfaces: Res<VaultUi>,
+    mut menu: MenuFocusCoordinator,
+) -> nara::ecs::bevy_ecs::error::Result {
+    let window = WindowId::PRIMARY;
+    let seat = InputSeatId::PRIMARY;
+    let overlay = run.paused || run.phase == Phase::Won;
+    if !overlay {
+        menu.close(OVERLAY_SCOPE);
+    }
+    // Pausing disables the Fret button. Reopen it only when the new layout
+    // accepts focus, as restoring a disabled bookmark leaves a focusless scope.
+    if overlay || run.phase != Phase::ChargeGate {
+        menu.close(TERMINAL_SCOPE);
+    }
+    let (id, surface, item, priority) = if overlay {
+        let Some(hud) = surfaces.hud else {
+            return Ok(());
+        };
+        (
+            OVERLAY_SCOPE,
+            hud,
+            if run.paused { "resume" } else { "restart" },
+            300,
+        )
+    } else if run.phase == Phase::ChargeGate {
+        (TERMINAL_SCOPE, surfaces.terminal, TERMINAL_BUTTON, 200)
+    } else {
+        return Ok(());
+    };
+    if menu
+        .active(window, seat)
+        .is_some_and(|scope| scope.id == id || !matches!(scope.id, TERMINAL_SCOPE | OVERLAY_SCOPE))
+    {
+        return Ok(());
+    }
+    let scope = MenuFocusScope {
+        id,
+        surface,
+        window,
+        seat,
+        priority,
+        context: ActionContext::navigation(),
+        modal: overlay,
+        initial_focus: FocusKey {
+            scope: "vault".into(),
+            item: item.into(),
+        },
+        return_focus: None,
+    };
+    match menu.open(scope) {
+        // Conditional Fret nodes become focusable after the next document preparation.
+        Ok(()) | Err(MenuFocusError::InvalidFocus) => Ok(()),
+        Err(error) => Err(error.into()),
+    }
+}
+
+// Both schedules can see the same retained messages. Share one cursor.
+#[derive(Resource, Default)]
+struct MenuEvents(MessageCursor<UiActionEvent>);
+
 fn route_menu_actions(
     run: Res<Run>,
     surfaces: Res<VaultUi>,
-    mut actions: MessageReader<UiActionEvent>,
+    mut cursor: ResMut<MenuEvents>,
+    actions: Res<Messages<UiActionEvent>>,
     mut action_state: ResMut<ActionState>,
 ) {
-    for event in actions.read() {
+    for event in cursor.0.read(&actions) {
         if !matches!(event.action, FretAction::Trigger { .. }) {
             continue;
         }
@@ -142,7 +234,7 @@ fn route_menu_actions(
             {
                 TERMINAL
             }
-            Some("vault.resume") if Some(event.ui) == surfaces.hud && run.paused => PAUSE,
+            Some("vault.resume") if Some(event.ui) == surfaces.hud && run.paused => RESUME,
             Some("vault.restart")
                 if Some(event.ui) == surfaces.hud && (run.paused || run.phase == Phase::Won) =>
             {
@@ -151,7 +243,42 @@ fn route_menu_actions(
             _ => continue,
         };
         if let Ok(action_id) = ActionId::new(action) {
-            action_state.pulse(VirtualActionPulse::new(InputSeatId::PRIMARY, action_id));
+            action_state.pulse(
+                VirtualActionPulse::new(InputSeatId::PRIMARY, action_id)
+                    .with_context(command_context()),
+            );
+        }
+    }
+}
+
+pub(crate) mod touch;
+
+// Claim Cancel before Fret consumes it. A resume pulse is idempotent even
+// if the HUD also emits its resume action before the next fixed tick.
+fn route_cancel(
+    run: Res<Run>,
+    mut frame: ResMut<nara::input::InputFrame>,
+    mut state: ResMut<ActionState>,
+) {
+    use nara::input::{InputConsumptionOwner, NavigationAction, NavigationSample};
+    if frame.is_resolved() || run.phase == Phase::Won {
+        return;
+    }
+    for i in 0..frame.edges().len() {
+        if frame.edges()[i].seat == InputSeatId::PRIMARY
+            && frame.edges()[i].window == nara::input::InputWindowId::PRIMARY
+            && !frame.is_consumed(i)
+            && frame.navigation_sample(i)
+                == Some(NavigationSample::Button(NavigationAction::Cancel))
+        {
+            frame.consume_by(i, InputConsumptionOwner::Ui);
+            state.pulse(
+                VirtualActionPulse::new(
+                    InputSeatId::PRIMARY,
+                    ActionId::new(if run.paused { RESUME } else { PAUSE }).unwrap(),
+                )
+                .with_context(command_context()),
+            );
         }
     }
 }

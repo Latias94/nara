@@ -114,8 +114,19 @@ pub(crate) fn install_footstep_audio(app: &mut App) -> GameResult<()> {
         .ok_or("install the Relay Vault pilot before its footstep audio")?
         .player;
     let clip = load_asset_sync::<AudioClip>(world, FOOTSTEP_CLIP.parse()?)?;
+    let gameplay = nara::audio::AudioBusId::new("gameplay");
+    let bus = if world
+        .resource::<nara::audio::AudioMixer>()
+        .bus(&gameplay)
+        .is_some()
+    {
+        gameplay
+    } else {
+        nara::audio::AudioBusId::SFX
+    };
     world.entity_mut(emitter).insert((
         AudioPlayer {
+            bus,
             autoplay: false,
             volume: 0.64,
             ..AudioPlayer::new(clip)

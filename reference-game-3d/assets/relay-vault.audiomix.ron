@@ -1,0 +1,38 @@
+(
+    version: 1,
+    master: (profile: Some(ProductionSafe)),
+    buses: [
+        (name: "gameplay", parent: "sfx"),
+        (name: "sfx"), (name: "bgm", volume: 0.42), (name: "voice"), (name: "ui"),
+    ],
+    auxes: [
+        (name: "vault_reverb", output: "master", effects: [
+            Reverb(feedback: 0.45, damping: 0.5, stereo_width: 0.8, mix: 1.0),
+        ]),
+    ],
+    sends: [(source: "gameplay", target_aux: "vault_reverb", gain: 0.16)],
+    reverb_sends: [(name: "entry"), (name: "chamber")],
+    sidechains: [
+        (detector: "voice", target: "bgm", threshold_db: -42.0, reduction_db: 12.0,
+         attack_ms: 2.0, release_ms: 250.0),
+    ],
+    music: Some((
+        tempo: (bpm_numerator: 120, bpm_denominator: 1, beats_per_bar: 4),
+        initial_state: "idle",
+        // Four 48 kHz bars. The deck fades the two phase-aligned resident loops.
+        stems: [
+            (name: "idle", clip: "0193f300-657f-7000-8000-000000000002", mode: Resident),
+            (name: "charged", clip: "0193f300-657f-7000-8000-000000000003", mode: Resident),
+        ],
+        segments: [(name: "loop", start_frame: 0, end_frame: 384000)],
+        states: [
+            (name: "idle", segment: "loop", weights: {"idle": 1.0}),
+            (name: "charged", segment: "loop", weights: {"charged": 1.0}),
+        ],
+        transitions: [
+            (from: "idle", to: "charged", fade_ms: 650.0),
+            (from: "charged", to: "idle", fade_ms: 650.0),
+        ],
+        stingers: [(name: "relay", clip: "0193f300-657f-7000-8000-000000000004")],
+    )),
+)

@@ -1,4 +1,4 @@
-use std::path::Path;
+use std::{fs, io, path::Path};
 
 use nara::{
     asset::{
@@ -45,4 +45,45 @@ pub(crate) fn cooked_room_archive() -> GameResult<Vec<u8>> {
         ),
         NpakInput::new(ui_id, NpakEntryKind::FretBundle, &ui, NpakCompression::None),
     ])?)
+}
+
+pub(crate) fn copy_project() -> GameResult<tempfile::TempDir> {
+    let temporary = tempfile::tempdir()?;
+    let source = Path::new(env!("CARGO_MANIFEST_DIR"));
+    fs::copy(source.join("nara.toml"), temporary.path().join("nara.toml"))?;
+    copy_assets(&source.join("assets"), &temporary.path().join("assets"))?;
+    Ok(temporary)
+}
+
+fn copy_assets(source: &Path, destination: &Path) -> io::Result<()> {
+    fs::create_dir(destination)?;
+    for entry in fs::read_dir(source)? {
+        let entry = entry?;
+        let target = destination.join(entry.file_name());
+        let kind = entry.file_type()?;
+        if kind.is_dir() {
+            copy_assets(&entry.path(), &target)?;
+        } else if kind.is_file() {
+            fs::copy(entry.path(), target)?;
+        }
+    }
+    Ok(())
+}
+
+#[test]
+fn packaged_audio_graph_and_score() -> GameResult<()> {
+    use nara::audio::AudioMixAsset;
+    use nara_cook::{delivery::cook_project, process::ProjectTrust};
+    let project = copy_project()?;
+    let report = cook_project(project.path(), ProjectTrust::Untrusted, || false, |_| {})?;
+    let source = RuntimeAssetSource::from_npak_bytes(fs::read(&report.archive)?)?;
+    let bytes = source.backend().read_asset(
+        crate::presentation::MIX.parse()?,
+        Some(NpakEntryKind::AudioMix),
+    )?;
+    assert!(bytes.starts_with(b"NAMX"));
+    let mix = AudioMixAsset::from_cooked(&bytes)?;
+    assert_eq!(mix.source().version, 1);
+    assert_eq!(mix.audio_references().len(), 3);
+    crate::presentation::verify_audio(source)
 }
