@@ -1,5 +1,6 @@
-//! Run with tests/support/lifecycle_ui.py. The three shipping crates deliberately
-//! do not depend on one another's test-only UI, GPU and RPC features.
+//! Cross-crate GPU proof that WindowPlugin, OffscreenRunner, UiPlugin, and DevRuntimeHost
+//! observe and recover through the single authoritative ECS `LifecycleStateMachine`.
+
 use nara_app::App;
 use nara_dev_runtime::{
     DevLaunchMode, DevRuntimeBindingsPlugin, DevRuntimeHost,
@@ -16,6 +17,7 @@ use nara_window::{LifecycleStateMachine, WindowEvent, WindowId, WindowPlugin};
 use std::time::{Duration, Instant};
 
 #[test]
+#[ignore = "requires a Vulkan GPU adapter"]
 fn one_window_one_presentation_across_ui_and_rpc() {
     let mut app = App::new();
     app.add_plugins((

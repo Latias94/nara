@@ -1,0 +1,6 @@
+@fret(1)
+
+export component Panel() {
+    text("A", key: "panel", color: #ffffff, w: 112px, h: 32px)
+}
+

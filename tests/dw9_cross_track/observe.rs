@@ -146,11 +146,8 @@ impl Channel {
 }
 
 fn menu(app: &mut App) -> CollectionFrame {
-    let mut doc = UiDocument::from_fretb(
-        include_bytes!("../../crates/nara_ui/tests/fixtures/control_reload.fretb"),
-        "Hud",
-    )
-    .unwrap();
+    let mut doc =
+        UiDocument::from_fretb(include_bytes!("../fixtures/control_reload.fretb"), "Hud").unwrap();
     doc.prepare(ViewportMetrics::new([480., 320.]), 1., 0.)
         .unwrap();
     let mut list = doc

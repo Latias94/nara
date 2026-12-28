@@ -26,7 +26,8 @@ test-group = "subprocess-tools"
 # Keep one binary selector per line, identical to ci-sw-gpu. CI checks both against Rust tests.
 [[profile.default.overrides]]
 filter = '''
-  binary_id(=nara::gallery_first_game_capture)
+  (binary_id(=nara::dw9_cross_track) & test(/^lifecycle_gpu::/))
+  | binary_id(=nara::gallery_first_game_capture)
   | (binary_id(=nara::integration) & test(/^(builtin_schema_round_trip::planar_gpu|camera_post_process|ordered_hierarchy|scene_physics::gpu|wave21b_world_vfx_interop)::/))
   | (binary_id(=nara::integration) & test(/^builtin_schema_round_trip::(cooked_unbounded_|presented_lod_)/))
   | binary_id(=nara_dev_capture::capture_gpu)
@@ -173,7 +174,8 @@ inherits = "ci"
 # Use the same GPU selection as the default profile, serialized for software Vulkan.
 [[profile.ci-sw-gpu.overrides]]
 filter = '''
-  binary_id(=nara::gallery_first_game_capture)
+  (binary_id(=nara::dw9_cross_track) & test(/^lifecycle_gpu::/))
+  | binary_id(=nara::gallery_first_game_capture)
   | (binary_id(=nara::integration) & test(/^(builtin_schema_round_trip::planar_gpu|camera_post_process|ordered_hierarchy|scene_physics::gpu|wave21b_world_vfx_interop)::/))
   | (binary_id(=nara::integration) & test(/^builtin_schema_round_trip::(cooked_unbounded_|presented_lod_)/))
   | binary_id(=nara_dev_capture::capture_gpu)

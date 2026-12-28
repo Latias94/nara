@@ -1,0 +1,11 @@
+@fret(1)
+
+export component Hud() { frame }
+
+export component Marker() { frame(key: "marker", w: 100px, h: 60px, hit: .none) }
+
+export component PanelButton() { button(label: "Panel", w: 100px, h: 100px) }
+
+export component SmallPanelButton() { button(label: "Panel", w: 40px, h: 40px) }
+
+export component Panel() { frame(key: "panel", w: 40px, h: 40px) }

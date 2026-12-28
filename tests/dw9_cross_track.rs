@@ -20,3 +20,12 @@ mod dialogue;
 #[cfg(all(feature = "audio", feature = "runtime-window"))]
 #[path = "dw9_cross_track/shipping.rs"]
 mod shipping;
+
+#[cfg(all(
+    feature = "presentation-ui",
+    feature = "ui-source",
+    feature = "dev-agent",
+    any(windows, target_os = "linux", target_os = "macos")
+))]
+#[path = "dw9_cross_track/lifecycle_gpu.rs"]
+mod lifecycle_gpu;

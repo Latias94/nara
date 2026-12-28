@@ -120,11 +120,8 @@ fn reveal_and_choice_compose_with_localization_and_command_restore() {
     state.start_dialogue(asset, &graph);
     let line = state.step_dialogue(1, &graph, &mut effects, None).unwrap();
     let before = state.capture_snapshot().unwrap();
-    let mut doc = UiDocument::from_fretb(
-        include_bytes!("../../crates/nara_ui/tests/fixtures/panel.fretb"),
-        "Panel",
-    )
-    .unwrap();
+    let mut doc =
+        UiDocument::from_fretb(include_bytes!("../fixtures/panel.fretb"), "Panel").unwrap();
     let node = doc.tree().find_by_key(doc.root(), "panel").unwrap();
     let view = present(
         &loc,
