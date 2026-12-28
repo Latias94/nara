@@ -28,7 +28,54 @@ pub struct LoadedSaveSlot {
     location: SaveLocation,
 }
 
+/// A single storage observation. Only an unversioned absence has no incarnation.
+#[derive(Debug)]
+pub enum VerifiedExport<T> {
+    Empty {
+        revision: Option<SaveRevision>,
+    },
+    Tombstone {
+        revision: SaveRevision,
+    },
+    Snapshot {
+        bytes: Vec<u8>,
+        revision: SaveRevision,
+        source: SaveRecoverySource,
+        content_digest: [u8; 32],
+        value: T,
+    },
+}
+
 impl LoadedSaveSlot {
+    pub fn into_verified_export<T: Schema>(self) -> Result<VerifiedExport<T>, SaveError> {
+        let revision = self.revision;
+        let schema = SaveSchema::of::<T>()?;
+        let selected = self.select_copy(true, |file| {
+            file.decode_with_limits(schema, self.limits, || self.location.clone())
+        })?;
+        let Some((value, source)) = selected else {
+            return Ok(if self.is_tombstone() {
+                VerifiedExport::Tombstone { revision }
+            } else {
+                VerifiedExport::Empty {
+                    revision: Some(revision),
+                }
+            });
+        };
+        let bytes = match source {
+            SaveRecoverySource::Primary => self.primary,
+            SaveRecoverySource::Backup => self.backup,
+        }
+        .ok_or(SaveError::NotFound(self.location))?;
+        Ok(VerifiedExport::Snapshot {
+            content_digest: blake3::hash(&bytes).into(),
+            bytes,
+            revision,
+            source,
+            value,
+        })
+    }
+
     pub fn empty(incarnation: u64, capabilities: SaveCapabilities, location: SaveLocation) -> Self {
         Self::new(
             SaveRevision {
@@ -613,6 +660,16 @@ impl<B: SaveBackend> SaveStore<B> {
         }
     }
 
+    pub async fn export_verified_async<T: Schema>(
+        &self,
+        key: &SaveSlotKey,
+    ) -> Result<VerifiedExport<T>, SaveError> {
+        match self.load_raw(key).await? {
+            Some(slot) => slot.into_verified_export(),
+            None => Ok(VerifiedExport::Empty { revision: None }),
+        }
+    }
+
     /// Exports a standalone NSAV v1 envelope, with no storage-specific metadata.
     pub async fn export_async(&self, key: &SaveSlotKey) -> Result<Option<Vec<u8>>, SaveError> {
         match self.load_raw(key).await? {
@@ -689,6 +746,16 @@ impl<B: SaveBackend> SaveStore<B> {
 
 #[cfg(any(unix, windows))]
 impl<B: SaveBackend> SaveStore<B> {
+    pub fn export_verified_blocking<T: Schema>(
+        &self,
+        key: &SaveSlotKey,
+    ) -> Result<VerifiedExport<T>, SaveError> {
+        match self.backend.load_slot_blocking(key)? {
+            Some(slot) => slot.with_limits(self.limits).into_verified_export(),
+            None => Ok(VerifiedExport::Empty { revision: None }),
+        }
+    }
+
     /// The blocking convenience methods remember the baseline of their last successful load
     /// or commit on this store. Without a baseline, `save` can only create a new slot.
     /// After an indeterminate write they recover or retry the original request before a new write.
@@ -879,6 +946,16 @@ impl<B: SaveBackend> SaveStore<B> {
             }
             recovery => recovery.into_result(request.operation_id),
         }
+    }
+
+    pub(crate) fn recover_commit_blocking(
+        &self,
+        key: &SaveSlotKey,
+        expected: Option<SaveRevision>,
+        id: SaveOperationId,
+    ) -> Result<SaveCommitReceipt, SaveError> {
+        self.observe_operation_blocking(key, expected, id)?
+            .into_result(id)
     }
 
     fn observe_operation_blocking(

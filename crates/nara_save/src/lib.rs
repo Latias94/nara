@@ -31,7 +31,10 @@ mod wire;
 pub use file::FileSaveBackend;
 #[cfg(all(feature = "web-save", target_arch = "wasm32", target_os = "unknown"))]
 pub use indexed_db::IndexedDbSaveBackend;
-pub use manager::{SaveFailure, SaveLifecycleEvent, SaveManager, SaveManagerConfig, SaveReadiness};
+pub use manager::{
+    ManagedImportPolicy, ManagedImportRequest, ManagedImportStatus, SaveFailure,
+    SaveLifecycleEvent, SaveManager, SaveManagerConfig, SaveReadiness,
+};
 pub use memory::{MemorySaveBackend, MemorySaveFault};
 pub use record::{PreparedSaveCommit, SaveSlotRecord, VerifiedSavePrimary};
 #[cfg(all(feature = "web-save", target_arch = "wasm32", target_os = "unknown"))]
@@ -44,9 +47,10 @@ pub use settings::{
     SettingsError, SettingsGroup, SettingsLayer, SettingsRegistry, SettingsSnapshot,
 };
 pub use snapshot::{
-    SnapshotRecord, SnapshotRecords, decode_typed_snapshot, round_trip_typed_snapshot,
+    SnapshotRecord, SnapshotRecords, decode_typed_snapshot, decode_typed_snapshot_with_limits,
+    round_trip_typed_snapshot,
 };
-pub use store::{LoadedSave, LoadedSaveSlot, SaveStore};
+pub use store::{LoadedSave, LoadedSaveSlot, SaveStore, VerifiedExport};
 pub use wire::{
     DEFAULT_MAX_COLLECTION_ELEMENTS, DEFAULT_MAX_PAYLOAD_BYTES, HARD_MAX_COLLECTION_ELEMENTS,
     HARD_MAX_PAYLOAD_BYTES, MAX_SAVE_BYTES, SaveLimits,
@@ -72,6 +76,10 @@ pub mod prelude {
         LoadedSave, SaveBackend, SaveCommitReceipt, SaveError, SaveLimits, SaveRevision,
         SaveSlotKey, SaveStore, SnapshotRecord, SnapshotRecords, decode_typed_snapshot,
         round_trip_typed_snapshot,
+    };
+    pub use crate::{
+        ManagedImportPolicy, ManagedImportRequest, ManagedImportStatus, VerifiedExport,
+        decode_typed_snapshot_with_limits,
     };
 }
 
@@ -352,6 +360,8 @@ pub enum SaveError {
     RevisionExhausted,
     #[error("operation {0:?} already committed; inspect its receipt")]
     OperationAlreadyCommitted(SaveOperationId),
+    #[error("managed save slot is busy or has no verified baseline")]
+    SlotBusy,
     #[error("save transaction aborted")]
     Aborted,
     #[error("save storage quota exceeded")]

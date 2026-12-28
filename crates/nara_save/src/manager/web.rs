@@ -87,7 +87,7 @@ pub struct WebSaveSlot<T, B = super::PlatformBackend> {
     startup: Option<StartupDeadline>,
     pub(super) view: SaveView<T>,
     task: Option<Work<T, B>>,
-    idle: Option<Session<T, B>>,
+    pub(super) idle: Option<Session<T, B>>,
     queued: Option<(Option<T>, u64)>,
     retry_in: Duration,
     retry_open: bool,
@@ -352,7 +352,20 @@ impl<T: Schema, B: ManagedBackend> WebSaveSlot<T, B> {
         self.enqueue(None)
     }
 
+    pub(super) fn start_import(&mut self) {
+        self.retry_in = Duration::ZERO;
+        self.start_write();
+    }
+
     fn enqueue(&mut self, value: Option<T>) -> Result<(), SaveError> {
+        if self
+            .view
+            .import
+            .as_ref()
+            .is_some_and(|(_, status)| status.active())
+        {
+            return Err(SaveError::SlotBusy);
+        }
         if self
             .idle
             .as_ref()

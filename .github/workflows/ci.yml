@@ -113,6 +113,12 @@ jobs:
         run: python -m unittest ci.test_check_boundaries
       - name: Test Web Export bootstrap and WebGPU telemetry
         run: node --test crates/nara_cook/src/delivery/web/boot.test.mjs tools/webgpu_e2e/telemetry.test.mjs
+      - name: Check DW-10 narrow native features
+        run: |
+          cargo check --locked -p nara_render_host --no-default-features --features winit
+          cargo check --locked -p nara_render_host --no-default-features --features winit,gpu-timestamps
+          cargo check --locked -p nara_platform -p nara_telemetry -p nara_video -p nara_video_web --all-features
+          cargo check --locked -p nara --no-default-features --features video-web
       - name: Check development feature profiles
         run: |
           cargo check --locked -p nara --no-default-features --features dev-2d
@@ -383,6 +389,13 @@ jobs:
           cargo nextest run --locked -p nara_dev_runtime --no-default-features --no-tests fail
           cargo nextest run --locked -p nara_dev_runtime --all-features --no-tests fail
           cargo nextest run --locked -p nara_project --lib mcp managed_rpc --no-tests fail
+      - name: Test DW-10 headless contracts
+        if: matrix.suite == 'core' && runner.os == 'Linux'
+        run: |
+          cargo nextest run --locked --profile ci -p nara_app -p nara_save -p nara_platform -p nara_video -p nara_telemetry --all-features --no-tests fail
+          if test -f tests/dw10_cross_track.rs; then
+            cargo nextest run --locked --profile ci -p nara --test dw10_cross_track --no-default-features --features headless,runtime-input,save,net-rollback,telemetry,video,platform-mock --no-tests fail
+          fi
       - name: Test Wave 113 cross-track CPU contracts
         if: matrix.suite == 'core' && runner.os == 'Linux'
         run: cargo nextest run --locked --profile ci --test dw9_cross_track --features audio,presentation-ui,ui-source,dev-agent,net-rollback,narrative,content --no-tests fail
@@ -460,6 +473,10 @@ jobs:
           WGPU_BACKEND: vulkan
           NARA_WGPU_FORCE_FALLBACK: "1"
         run: |
+          cargo nextest run --locked --profile ci-sw-gpu -p nara_video_render --all-features --run-ignored all --no-tests pass
+          if test -f tests/dw10_cross_track.rs; then
+            cargo nextest run --locked --profile ci-sw-gpu -p nara --test dw10_cross_track --no-default-features --features render-wgpu,video-render,telemetry,gpu-timestamps,platform-mock --run-ignored only --no-tests fail
+          fi
           cargo nextest run --locked --profile ci-sw-gpu --test dw9_cross_track --features presentation-ui,ui-source,dev-agent --run-ignored only --no-tests fail
           cargo nextest run --locked --profile ci-sw-gpu -p nara_shot --run-ignored only --no-tests=fail
           cargo nextest run --locked --profile ci-sw-gpu -p nara_dev_capture --all-features --test capture_gpu --run-ignored only --no-tests=fail
@@ -665,6 +682,10 @@ jobs:
           workspaces: . -> target
           save-if: ${{ github.ref == 'refs/heads/main' }}
           cache-on-failure: true
+      - name: Check DW-10 browser builds
+        run: |
+          cargo check --locked --target wasm32-unknown-unknown -p nara_video_web -p nara_platform -p nara_telemetry
+          cargo check --locked --target wasm32-unknown-unknown -p nara --no-default-features --features video-web
       - run: cargo check -p nara --locked --no-default-features --features runtime-core --lib --target wasm32-unknown-unknown
       - run: cargo check -p nara --locked --no-default-features --features headless --lib --target wasm32-unknown-unknown
       - run: cargo check -p nara --locked --no-default-features --features headless,net,net-rollback,physics-2d,physics-3d --lib --target wasm32-unknown-unknown
