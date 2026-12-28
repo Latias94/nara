@@ -1,7 +1,7 @@
 //! Main-thread, transactional producers of persistent frame images.
 use super::{
-    GpuContext, GpuEpoch, GpuFrameResources, GpuSubmission, PooledTextureDescriptor, TextureLease,
-    WgpuImageOutput, WgpuNativeWorkStats, WgpuRenderError,
+    GpuContext, GpuEpoch, GpuFrameResources, GpuSubmission, GpuWorkStatus, PooledTextureDescriptor,
+    TextureLease, WgpuImageOutput, WgpuNativeWorkStats, WgpuRenderError,
 };
 use crate::{RenderFramePacket, RenderImagePacket};
 use nara_ecs::World;
@@ -119,6 +119,45 @@ pub trait PersistentImageProducer {
 pub(super) struct ProducerState {
     pub committed: Option<(WgpuImageOutput, RenderFramePacket)>,
     pub pending: bool,
+    pub registration: Option<crate::RenderImageRegistration>,
+    queued: Option<Queued<(WgpuImageOutput, RenderFramePacket)>>,
+}
+
+struct Queued<T> {
+    candidate: T,
+    ticket: GpuSubmission,
+    updated: bool,
+}
+
+impl ProducerState {
+    pub fn verifying(&self) -> bool {
+        self.queued.is_some()
+    }
+}
+
+// A producer has a single uncommitted update. Do not start another transaction
+// until the owner has consumed the WebGPU proof for this one.
+fn settle<T>(
+    queued: &mut Option<Queued<T>>,
+    committed: &mut Option<T>,
+    producer: &mut dyn PersistentImageProducer,
+) {
+    let Some(candidate) = queued.as_ref() else {
+        return;
+    };
+    let status = candidate.ticket.status();
+    if status == GpuWorkStatus::Pending {
+        return;
+    }
+    let candidate = queued.take().unwrap();
+    if status == GpuWorkStatus::Complete {
+        *committed = Some(candidate.candidate);
+        if candidate.updated {
+            producer.commit(&candidate.ticket);
+        }
+    } else if candidate.updated {
+        producer.abort();
+    }
 }
 pub(super) struct ProducerEntry {
     pub producer: Box<dyn PersistentImageProducer>,
@@ -134,8 +173,34 @@ impl ProducerEntry {
 
     pub fn clear(&mut self) {
         self.abort();
+        if self.state.queued.take().is_some_and(|q| q.updated) {
+            self.producer.abort();
+        }
+        self.state.registration = None;
         self.state.committed = None;
         self.producer.clear_caches();
+    }
+
+    pub fn settle(&mut self) {
+        settle(
+            &mut self.state.queued,
+            &mut self.state.committed,
+            self.producer.as_mut(),
+        );
+    }
+
+    fn await_verification(
+        &mut self,
+        candidate: (WgpuImageOutput, RenderFramePacket),
+        ticket: &GpuSubmission,
+        updated: bool,
+    ) {
+        self.state.queued = Some(Queued {
+            candidate,
+            ticket: ticket.clone(),
+            updated,
+        });
+        self.settle();
     }
 
     pub fn submitted(
@@ -144,9 +209,21 @@ impl ProducerEntry {
         packet: &RenderFramePacket,
         ticket: &GpuSubmission,
     ) {
-        self.state.committed = Some((output.clone(), packet.clone()));
-        if std::mem::take(&mut self.state.pending) {
-            self.producer.commit(ticket);
+        let updated = std::mem::take(&mut self.state.pending);
+        let candidate = (output.clone(), packet.clone());
+        // Native submission is checked synchronously. Only WebGPU requires an
+        // asynchronous proof in addition to queue acceptance.
+        if cfg!(target_arch = "wasm32") {
+            self.await_verification(candidate, ticket, updated);
+        } else {
+            self.state.committed = Some(candidate);
+            if updated {
+                self.producer.commit(ticket);
+            }
         }
     }
 }
+
+#[cfg(test)]
+#[path = "../../tests/unit/gpu/producer.rs"]
+mod tests;

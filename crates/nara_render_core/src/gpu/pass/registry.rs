@@ -813,6 +813,18 @@ impl RenderPassRegistry {
         world: &World,
         mut retire_history: impl FnMut(Handle<RenderImage2d>),
     ) {
+        // Producers may own pooled slots even after an aborted first update or after
+        // the presentation history has been pruned. Follow their own registration.
+        for entry in self.producers.values_mut() {
+            if entry
+                .state
+                .registration
+                .as_ref()
+                .is_some_and(|r| !r.is_live())
+            {
+                entry.clear();
+            }
+        }
         let mut index = 0;
         while let Some(presented) = self.image_outputs.get(index) {
             if matches!(&presented.lifetime,
@@ -856,6 +868,9 @@ impl RenderPassRegistry {
         world: &World,
         image: Handle<RenderImage2d>,
     ) {
+        if let Some(entry) = self.producers.get_mut(&image) {
+            entry.clear();
+        }
         self.image_outputs
             .retain(|presented| presented.image != image);
         self.notify_image_invalidated(world, image, None);

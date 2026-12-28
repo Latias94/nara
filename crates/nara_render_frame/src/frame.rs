@@ -465,6 +465,20 @@ impl RenderFramePacket {
         self.world_canvas
     }
 
+    /// Identity frozen by Extract, or the explicit runtime index of a manual packet.
+    #[must_use]
+    pub const fn runtime_frame_identity(&self) -> Option<(RuntimeGeneration, u64)> {
+        let Some(generation) = self.source_generation.runtime_generation() else {
+            return None;
+        };
+        // The host may number redraws independently of the extracted real clock.
+        let index = match self.captured_time {
+            Some(time) => time.real().frame,
+            None => self.frame_index,
+        };
+        Some((generation, index))
+    }
+
     /// The frozen original Extract sample, unavailable for manually supplied views.
     ///
     /// Packet construction and target adaptation never sample current World clocks. The packet's

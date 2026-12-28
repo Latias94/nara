@@ -208,6 +208,8 @@ pub struct FrameSample {
     pub fixed_tick: u64,
     pub fixed_steps: u32,
     pub replay_steps: u32,
+    #[cfg_attr(feature = "serde", serde(default))]
+    pub replay_history_incomplete: bool,
     pub cpu_work_ns: Measurement<u64>,
     pub fixed_sim_ns: Measurement<u64>,
     pub gpu_ns: Measurement<u64>,
@@ -234,3 +236,17 @@ pub struct PerfCapture {
 
 #[cfg(test)]
 mod tests;
+
+/// Only device-wide allocator reports are throttled. Pool counters are sampled live.
+#[derive(Debug, Clone, Copy)]
+pub struct AllocatorSample {
+    pub epoch: u64,
+    pub sequence: u64,
+    pub bytes: Option<(u64, u64)>,
+}
+impl AllocatorSample {
+    pub fn age(self, epoch: u64, sequence: u64) -> Option<u32> {
+        let age = sequence.checked_sub(self.sequence)?;
+        (self.epoch == epoch && age < 30).then_some(age as u32)
+    }
+}

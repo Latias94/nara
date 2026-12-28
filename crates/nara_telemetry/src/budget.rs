@@ -28,13 +28,16 @@ impl HitchAttribution {
     /// Denominators are positive. Compare excess ratios without rounding or float ties.
     pub fn classify(f: &FrameSample, limits: [u64; 4]) -> Option<Self> {
         use HitchClass::*;
-        let fixed = f.fixed_sim_ns.value().copied().unwrap_or_default();
+        let fixed = f.fixed_sim_ns.value().copied();
         let mut scores = [
             (
                 CpuWork,
-                f.cpu_work_ns.value().map(|n| n.saturating_sub(fixed)),
+                f.cpu_work_ns
+                    .value()
+                    .zip(fixed)
+                    .map(|(n, fixed)| n.saturating_sub(fixed)),
             ),
-            (FixedSimulation, Some(fixed)),
+            (FixedSimulation, fixed),
             (GpuBound, f.gpu_ns.value().copied()),
             (PresentWait, f.present_wait_ns.value().copied()),
         ]
@@ -102,6 +105,9 @@ impl PerfMetric {
             Allocations => f.allocations,
             UploadedBytes => f.uploaded_bytes,
             DrawCalls => f.draw_calls,
+            ReplaySteps if f.replay_history_incomplete => {
+                Measurement::Expired(ReasonCode::HistoryEvicted)
+            }
             ReplaySteps => Measurement::Measured(f.replay_steps.into()),
         }
     }
@@ -215,14 +221,24 @@ pub fn evaluate_budget(c: &PerfCapture, s: &PerfBudgetSpec) -> PerfBudgetReport 
         .iter()
         .filter_map(|f| HitchAttribution::classify(f, s.hitch_limits_ns.unwrap_or([16_666_667; 4])))
         .collect();
-    let mut verdict =
-        if frames.is_empty() || frames.len() < count || coverage < s.min_gpu_coverage_bps {
-            InsufficientEvidence
-        } else if s.max_hitches.is_some_and(|n| hitches.len() > n as usize) {
-            Exceeded
-        } else {
-            Passed
-        };
+    // A hitch limit covers every domain in every sampled frame, including measured zeroes.
+    let missing_hitch_evidence = s.max_hitches.is_some()
+        && frames.iter().any(|f| {
+            [f.cpu_work_ns, f.fixed_sim_ns, f.gpu_ns, f.present_wait_ns]
+                .iter()
+                .any(|m| m.value().is_none())
+        });
+    let mut verdict = if missing_hitch_evidence
+        || frames.is_empty()
+        || frames.len() < count
+        || coverage < s.min_gpu_coverage_bps
+    {
+        InsufficientEvidence
+    } else if s.max_hitches.is_some_and(|n| hitches.len() > n as usize) {
+        Exceeded
+    } else {
+        Passed
+    };
     let checks = s
         .limits
         .iter()

@@ -73,7 +73,7 @@ impl Renderer {
         self.refresh_memory_budget(world.get_resource());
         self.prune_image_presentations(world);
         #[cfg(feature = "timestamp-support")]
-        if super::super::device::timestamp_policy_enabled()
+        if self.timestamp_policy
             && self.counters.is_none()
             && world
                 .get_resource::<crate::gpu::GpuProfilerConfig>()
@@ -731,6 +731,8 @@ impl Renderer {
                     .saturating_add(context.take_compute_buffer_creations());
             }
             Ok(RenderReport {
+                #[cfg(feature = "gpu-resource-stats")]
+                telemetry_owner: self.telemetry_owner,
                 #[cfg(feature = "gpu-resource-stats")]
                 frame_key: targets
                     .first()

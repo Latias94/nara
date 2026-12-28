@@ -674,13 +674,19 @@ impl<'a> RenderPassContext<'a> {
     }
 
     pub fn create_buffer(&mut self, desc: &wgpu::BufferDescriptor<'_>) -> wgpu::Buffer {
-        self.work.created_buffer_calls += 1;
+        #[cfg(feature = "gpu-resource-stats")]
+        {
+            self.work.created_buffer_calls += 1;
+        }
         self.device.create_buffer(desc)
     }
 
     /// Creates a persistent texture owned by the pass and records it in the frame statistics.
     pub fn create_texture(&mut self, desc: &wgpu::TextureDescriptor<'_>) -> wgpu::Texture {
-        self.work.created_texture_calls += 1;
+        #[cfg(feature = "gpu-resource-stats")]
+        {
+            self.work.created_texture_calls += 1;
+        }
         self.device.create_texture(desc)
     }
 
@@ -726,7 +732,10 @@ impl<'a> RenderPassContext<'a> {
         size: wgpu::Extent3d,
         format: wgpu::TextureFormat,
     ) -> wgpu::Texture {
-        self.work.created_texture_calls += 1;
+        #[cfg(feature = "gpu-resource-stats")]
+        {
+            self.work.created_texture_calls += 1;
+        }
         create_sampled_texture(self.device, label, size, format)
     }
 

@@ -1748,6 +1748,8 @@ impl DesktopPresentationDriver {
         }
         self.image_retries.clear();
         self.recovery_passes = self.renderer.take().map(|mut renderer| {
+            #[cfg(feature = "gpu-resource-stats")]
+            renderer.retire_telemetry(world);
             renderer.passes_mut().revoke_image_presentations(world);
             renderer.retire_lost()
         });

@@ -79,6 +79,13 @@ impl Renderer {
         input: &RenderInput,
         target: RenderTargetView<'_>,
     ) -> Result<(), WgpuRenderError> {
+        if let RenderFrameTarget::Image(image) = input.packet.target()
+            && self.passes.producers.contains_key(&image.image())
+        {
+            return Err(WgpuRenderError::InvalidTarget(
+                "persistent producer cannot render to an external attachment",
+            ));
+        }
         if target.view.texture().sample_count() != 1 {
             return Err(WgpuRenderError::InvalidTarget(
                 "external render attachments must be single-sampled",
@@ -121,6 +128,9 @@ impl Renderer {
         if let RenderFrameTarget::Image(image) = frame.packet.target()
             && let Some(entry) = self.passes.producers.get(&image.image())
         {
+            if entry.state.verifying() {
+                return Ok(TargetPlan::Producer(Default::default()));
+            }
             let mut plan = entry.producer.plan(&super::super::ImagePlanContext {
                 world,
                 frame: frame.packet(),

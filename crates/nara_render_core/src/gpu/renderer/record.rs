@@ -24,6 +24,17 @@ impl Renderer {
                     .producers
                     .get_mut(&image.image())
                     .expect("planned producer");
+                if entry.state.verifying() {
+                    let (output, _) = entry
+                        .state
+                        .committed
+                        .as_ref()
+                        .ok_or(WgpuRenderError::TargetsBusy)?;
+                    output.texture_for_submission(&self.context)?;
+                    images.push((image, output.clone()));
+                    return Ok((0, 0, 0));
+                }
+                entry.state.registration = frame.packet.image_registration().cloned();
                 entry.state.pending = true;
                 let mut context = ImageProducerContext {
                     world,
@@ -325,6 +336,16 @@ pub(super) fn capture_key(
 ) -> Option<nara_telemetry::FrameKey> {
     use nara_telemetry::{FrameKey, FrameSource};
     let source = packet.source_generation();
+    if let Some((_generation, _index)) = packet.runtime_frame_identity() {
+        return nara_app::with_telemetry!(
+            {
+                _world
+                    .get_resource::<nara_app::RuntimeTelemetry>()?
+                    .display_key(_generation.get(), _index)
+            },
+            None
+        );
+    }
     let current: Option<FrameKey> = nara_app::with_telemetry!(
         {
             _world
@@ -333,9 +354,6 @@ pub(super) fn capture_key(
         },
         None
     );
-    if let Some(g) = source.runtime_generation() {
-        return current.filter(|key| key.source == FrameSource::Runtime(g.get()));
-    }
     let generation = source.independent_generation()?;
     Some(FrameKey {
         session_epoch: current.map_or(generation, |k| k.session_epoch),
