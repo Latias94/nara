@@ -270,6 +270,7 @@ fn rejects_excessive_depth_latency_bad_layout_and_unresolved_routes() {
         AudioMixGraph::compile(&s).unwrap().prepare(48000),
         Err(AudioGraphError::LatencyExceeded { .. })
     ));
+    assert!(AudioMixAsset::try_from(s).is_err());
     for s in [
         AudioMixSource {
             buses: vec![bus("a", "unknown")],
@@ -358,11 +359,16 @@ fn live_reparent_updates_pause_gates_and_invalid_replacement_keeps_the_plan() {
         .unwrap();
     m.pause_bus(&AudioBusId::new("fx")).unwrap();
     assert!(shot.is_paused());
+    assert!(m.set_mock_sample_rate(96_000));
     let generation = m.graph_generation();
-    for bus in &mut s.buses {
-        bus.effects = vec![limit(); 8];
-    }
-    assert!(m.apply_mix(&AudioMixAsset::try_from(s).unwrap()).is_err());
+    s.buses[0].effects = vec![limit(); 8];
+    let valid_at_reference_rate = AudioMixAsset::try_from(s.clone()).unwrap();
+    assert!(m.apply_mix(&valid_at_reference_rate).is_err());
+    s.buses[1].effects = vec![limit(); 8];
+    assert!(matches!(
+        AudioMixAsset::try_from(s),
+        Err(AudioMixError::LatencyExceeded { .. })
+    ));
     assert_eq!(generation, m.graph_generation());
     m.resume_bus(&AudioBusId::new("fx")).unwrap();
     m.advance_mock(Duration::from_millis(2));
@@ -405,4 +411,152 @@ fn director_and_snapshot_layout_validate_before_cooking() {
         ),
         Err(AudioMixError::UnknownEffect { .. })
     ));
+}
+
+#[test]
+fn retiring_voice_keeps_its_bus_until_the_release_is_reclaimed() {
+    let mut m = AudioMixer::mock().unwrap();
+    let mut old = bus("old", "master");
+    old.voice_limit = Some(1);
+    let mix = AudioMixAsset::try_from(AudioMixSource {
+        buses: vec![old],
+        ..Default::default()
+    })
+    .unwrap();
+    let replacement = AudioMixAsset::try_from(AudioMixSource::default()).unwrap();
+    let options = |p| OneShotOptions::default().with_bus("old").with_priority(p);
+    m.apply_mix(&mix).unwrap();
+    m.play_one_shot_with(&clip(0.5), options(1)).unwrap();
+    m.advance_mock(Duration::from_millis(2));
+    let next = m.play_one_shot_with(&clip(0.1), options(2)).unwrap();
+    next.stop();
+    assert!(m.apply_mix(&replacement).is_err());
+    m.advance_mock(Duration::from_millis(10));
+    m.apply_mix(&replacement).unwrap();
+}
+#[test]
+fn recycled_slots_never_feed_the_previous_path() {
+    for (old_muted, new_muted) in [(false, true), (true, false), (false, false)] {
+        let mut m = AudioMixer::mock().unwrap();
+        let mut old = bus("old", "voice");
+        old.effects.push(BusEffectConfig::Delay {
+            delay_seconds: 0.001,
+            feedback: 0.,
+            damping_hz: None,
+            mix: 1.,
+        });
+        let mut parent = bus("voice", "master");
+        parent.volume = 0.1;
+        m.apply_mix(
+            &AudioMixAsset::try_from(AudioMixSource {
+                buses: vec![old, parent],
+                ..Default::default()
+            })
+            .unwrap(),
+        )
+        .unwrap();
+        m.set_bus_muted(&AudioBusId::new("old"), old_muted).unwrap();
+        m.render_mock_pcm(&mut [0.; 256]);
+        m.apply_mix(
+            &AudioMixAsset::try_from(AudioMixSource {
+                buses: vec![bus("new", "sfx")],
+                ..Default::default()
+            })
+            .unwrap(),
+        )
+        .unwrap();
+        let new = AudioBusId::new("new");
+        m.set_bus_muted(&new, new_muted).unwrap();
+        m.play_one_shot(&clip(0.5), &new).unwrap();
+        let mut pcm = vec![0.; 4800];
+        m.render_mock_pcm(&mut pcm);
+
+        if new_muted {
+            assert!(pcm.iter().all(|x| x.abs() < 1e-6));
+        } else {
+            assert!((pcm[4798] - 0.5).abs() < 1e-5);
+            // Delay is a wet insert, not lookahead. The new dry path fades
+            // in linearly from zero with no contribution from the old path.
+            for (frame, sample) in pcm.iter().step_by(2).take(960).enumerate() {
+                assert!(
+                    (*sample - 0.5 * frame as f32 / 960.).abs() < 1e-5,
+                    "{frame}: {sample}"
+                );
+            }
+        }
+    }
+}
+#[test]
+fn structural_edits_preserve_runtime_mutes_across_rebuilds() {
+    let mut m = AudioMixer::mock().unwrap();
+    let ids = [AudioBusId::MASTER, AudioBusId::SFX, AudioBusId::new("wet")];
+    for id in &ids[..2] {
+        m.set_bus_muted(id, true).unwrap();
+    }
+    let mut s = AudioMixSource {
+        auxes: vec![aux("wet", "master")],
+        ..Default::default()
+    };
+    for step in 0..4 {
+        match step {
+            1 => s.buses.push(bus("extra", "sfx")),
+            2 => s.master.effects.push(limit()),
+            3 => assert!(m.set_mock_sample_rate(96000)),
+            _ => (),
+        }
+        if step != 3 {
+            m.apply_mix(&AudioMixAsset::try_from(s.clone()).unwrap())
+                .unwrap();
+        }
+        if step == 0 {
+            m.set_bus_muted(&ids[2], true).unwrap();
+        }
+        for id in &ids {
+            assert!(m.bus_settings(id).unwrap().muted);
+        }
+        m.advance_mock(Duration::from_millis(60));
+    }
+}
+#[test]
+fn over_budget_format_is_silent_until_a_valid_plan_returns() {
+    let mut m = AudioMixer::mock().unwrap();
+    let mut s = AudioMixSource::default();
+    s.master.effects = vec![limit(); 8];
+    m.apply_mix(&AudioMixAsset::try_from(s).unwrap()).unwrap();
+    m.play_one_shot(&clip(0.4), &AudioBusId::SFX).unwrap();
+    m.advance_mock(Duration::from_millis(200));
+    assert!(!m.set_mock_sample_rate(96000));
+    assert!(m.dsp_error().is_some());
+    let mut pcm = [1.; 512];
+    m.render_mock_pcm(&mut pcm);
+    assert_eq!(pcm, [0.; 512]);
+    assert!(m.set_mock_sample_rate(48000));
+    assert!(m.dsp_error().is_none());
+    m.advance_mock(Duration::from_millis(200));
+    m.render_mock_pcm(&mut pcm);
+    assert!(pcm[510] > 0.3);
+}
+#[test]
+fn profile_removal_restores_host_ceiling_and_delay() {
+    let mut m = AudioMixer::mock().unwrap();
+    m.set_mastering_profile(MasteringProfile::ProductionSafe)
+        .unwrap();
+    let mut s = AudioMixSource::default();
+    s.master.profile = Some(MasteringProfile::Custom(LookaheadLimiterSettings {
+        lookahead_ms: 1.,
+        ..Default::default()
+    }));
+    m.apply_mix(&AudioMixAsset::try_from(s).unwrap()).unwrap();
+    m.advance_mock(Duration::from_millis(10));
+    assert_eq!(m.master_meter().limiter_delay_frames, 48);
+    m.apply_mix(&AudioMixAsset::try_from(AudioMixSource::default()).unwrap())
+        .unwrap();
+    assert_eq!(m.mastering_profile(), MasteringProfile::ProductionSafe);
+    for _ in 0..3 {
+        m.play_one_shot(&clip(0.8), &AudioBusId::SFX).unwrap();
+    }
+    let mut pcm = vec![0.; 4800];
+    m.render_mock_pcm(&mut pcm);
+    assert_eq!(m.master_meter().limiter_delay_frames, 240);
+    assert!(pcm[4798] > 0.7 && pcm.iter().all(|x| x.abs() <= 0.892));
 }

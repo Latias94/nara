@@ -200,3 +200,106 @@ fn terminal_fallback_progresses_once() {
     assert_eq!(q.stats.realized, 1);
     assert_eq!(m.voice_totals().voices.physical, 0);
 }
+
+fn gesture(m: &mut AudioMixer, waiting: bool) {
+    use crate::backend::OutputBackend;
+    m.backend = match std::mem::replace(
+        &mut m.backend,
+        OutputBackend::mock(kira::track::MainTrackBuilder::new(), 0),
+    ) {
+        OutputBackend::Mock(manager) if waiting => {
+            OutputBackend::StartingWebAudio(manager, Default::default())
+        }
+        OutputBackend::StartingWebAudio(manager, _) if !waiting => OutputBackend::Mock(manager),
+        _ => unreachable!(),
+    };
+}
+#[test]
+fn waiting_bank_reserves_polyphony_and_expiry_does_not_commit_selection() {
+    let (mut m, mut clips, i) = setup();
+    let IntentTarget::Clip { handle, .. } = i.target else {
+        unreachable!()
+    };
+    let other = nara_asset::allocate_anonymous_handle().unwrap();
+    clips.insert(
+        other,
+        AudioClip::from_mono_f32(48000, &[0.3; 1024]).unwrap(),
+    );
+    let mut bank = crate::AudioClipBank::new([handle, other]).with_max_polyphony(1);
+    gesture(&mut m, true);
+    let shot = bank.play_one_shot(&mut m, &clips).unwrap().unwrap();
+    assert!(bank.play_one_shot(&mut m, &clips).unwrap().is_none());
+    assert_eq!(
+        m.voice_decisions().last().unwrap().reason,
+        Reason::EmitterLimit
+    );
+    std::mem::take(&mut m.intents).update(300, false, &mut m, &clips, None);
+    assert_eq!(shot.state(), crate::PlaybackState::Stopped);
+    assert_eq!(bank.clone().select().unwrap().unwrap().0, handle);
+    bank.cooldown_secs = 0.2;
+    let pending = bank.play_one_shot(&mut m, &clips).unwrap().unwrap();
+    m.advance_logical(std::time::Duration::from_secs(1));
+    gesture(&mut m, false);
+    std::mem::take(&mut m.intents).update(1, true, &mut m, &clips, None);
+    assert!(pending.is_playing());
+    assert!(bank.play_one_shot(&mut m, &clips).unwrap().is_none());
+    assert_eq!(bank.select().unwrap().unwrap().0, other);
+    pending.stop();
+    m.advance_logical(std::time::Duration::from_secs(1));
+    assert!(bank.play_one_shot(&mut m, &clips).unwrap().is_some());
+}
+#[test]
+fn cancelling_a_later_waiting_shot_releases_its_bank_slot() {
+    let (mut m, clips, i) = setup();
+    let IntentTarget::Clip { handle, .. } = i.target else {
+        unreachable!()
+    };
+    let mut bank = crate::AudioClipBank::new([handle]).with_max_polyphony(2);
+    gesture(&mut m, true);
+    let _first = bank.play_one_shot(&mut m, &clips).unwrap().unwrap();
+    let later = bank.play_one_shot(&mut m, &clips).unwrap().unwrap();
+    later.stop();
+    assert!(bank.play_one_shot(&mut m, &clips).unwrap().is_some());
+    assert!(bank.play_one_shot(&mut m, &clips).unwrap().is_none());
+}
+#[test]
+fn speculative_wait_revoke_and_restore_before_unlock_plays_once() {
+    use crate::{
+        AudioConfirmationPolicy, AudioCueIntent, AudioCueKey, AudioRollbackReconciler, CueId,
+    };
+    let (mut m, clips, i) = setup();
+    let IntentTarget::Clip { handle, .. } = i.target else {
+        unreachable!()
+    };
+    let key = AudioCueKey {
+        sim_tick: 1,
+        source: AudioSourceId(1),
+        cue: CueId(2),
+    };
+    let cue = AudioCueIntent {
+        key,
+        clip: handle,
+        bus: AudioBusId::SFX,
+        priority: 1,
+        payload_fingerprint: 3,
+        policy: AudioConfirmationPolicy::Speculative {
+            grace_frames: 12,
+            fade_frames: 12,
+        },
+    };
+    let mut ledger = AudioRollbackReconciler::default();
+    gesture(&mut m, true);
+    for batch in [vec![cue.clone()], vec![], vec![cue]] {
+        ledger.begin_replay_batch(1, 1, 0).unwrap();
+        ledger.record_tick_cues(1, &batch).unwrap();
+        ledger.finish_replay_batch(&mut m, &clips).unwrap();
+        assert_eq!(ledger.physical_starts(key), 0);
+    }
+    gesture(&mut m, false);
+    std::mem::take(&mut m.intents).update(1, true, &mut m, &clips, None);
+    let mut pcm = [0.; 128];
+    assert!(m.render_mock_pcm(&mut pcm));
+    assert!((pcm[120] - 0.1).abs() < 1e-5);
+    assert_eq!(ledger.physical_starts(key), 1);
+    assert_eq!(ledger.snapshot().duplicate_starts, 0);
+}

@@ -122,6 +122,10 @@ impl OutputBackend {
         0
     }
     pub(crate) fn waiting(&self) -> bool {
+        #[cfg(test)]
+        if let Self::StartingWebAudio(_, failure) = self {
+            return failure.get().is_none();
+        }
         #[cfg(all(feature = "device", target_arch = "wasm32", target_os = "unknown"))]
         if let Self::Device {
             monitor,

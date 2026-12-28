@@ -100,6 +100,20 @@ impl<T> AudioReceiver<T> {
             self.retire(stale);
         }
     }
+    /// Leave a newer handoff queued if publication races an obsolete cue.
+    pub(crate) fn take_matching(&mut self, matches: impl FnOnce(&T) -> bool) -> Option<Box<T>> {
+        self.discard_stale();
+        if !self.can_retire() || !matches(&self.pending.peek().ok()?.1) {
+            return None;
+        }
+        let (revision, item) = self.pending.pop().ok()?;
+        if revision == self.revision.load(Ordering::Acquire) {
+            Some(item)
+        } else {
+            self.retire(item);
+            None
+        }
+    }
     pub(crate) fn take_pending(&mut self) -> Option<Box<T>> {
         self.discard_stale();
         if !self.can_retire() {

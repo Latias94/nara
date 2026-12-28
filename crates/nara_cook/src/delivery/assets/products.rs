@@ -549,18 +549,15 @@ impl Cooker {
                 for (target, mode) in mix.audio_references() {
                     links.mix_audio.insert((reference, target, mode));
                 }
-                for target in mix.audio_dependencies() {
+                for edge in mix.audio_edges() {
+                    let target = edge.target;
                     if target == reference {
                         return Err(asset.error(format!("audio mix {reference} links to itself")));
                     }
                     if !dependencies.contains(&target) {
                         return Err(asset.error(format!("missing audio mix dependency {target}")));
                     }
-                    let resident = links.mix_audio.contains(&(
-                        reference,
-                        target,
-                        nara_audio::MusicSourceMode::Resident,
-                    ));
+                    let resident = edge.kind.is_required();
                     links
                         .product_kinds
                         .push((reference, target, NpakEntryKind::Audio, resident));

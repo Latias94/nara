@@ -30,6 +30,9 @@ impl CuePresenter<Intent, u8> for Output {
         self.actions.push((cue.1, action));
         Ok(cue.3)
     }
+    fn unstarted(&self, binding: &u8) -> bool {
+        *binding == u8::MAX
+    }
     fn correct(&mut self, action: CueReconcileAction, cue: &Intent, binding: Option<&mut u8>) {
         if let Some(binding) = binding {
             assert_eq!(*binding, cue.3);
@@ -196,4 +199,18 @@ fn direct_journal_never_evicts_or_publishes_under_pressure() {
     );
     ledger.retire_where(|id| *id == 0);
     assert_eq!(ledger.submit_confirmed(usize::MAX, ok), Ok(AdmitConfirmed));
+}
+
+#[test]
+fn revoking_an_unstarted_binding_allows_fresh_admission() {
+    let mut h = History::default();
+    let mut out = Output::default();
+    let a = Intent(1, 1, Speculative, u8::MAX);
+    for (batch, expected) in [(vec![a], 1), (vec![], 0), (vec![a], 1)] {
+        h.begin_replay_batch(1, 1, 0).unwrap();
+        h.record_tick_cues(1, &batch).unwrap();
+        h.finish_replay_batch(&mut out).unwrap();
+        assert_eq!(h.physical_starts(a.key()), expected);
+    }
+    assert_eq!(out.actions.last(), Some(&(1, AdmitSpeculative)));
 }

@@ -25,6 +25,15 @@ fn harbor_500_spatial_loops_keep_phase_and_replay_every_allocation() {
             max_physical_voices: limit,
             audibility_threshold: 0.001,
         });
+        // Reconciliation does not render. Leave room for the entire previous
+        // audible cohort to retire while the virtual replay advances.
+        world
+            .resource_mut::<AudioMixer>()
+            .set_voice_limits(nara_audio::VoiceAdmissionLimits {
+                retiring: 128,
+                ..Default::default()
+            })
+            .unwrap();
         let clip = add_tone(world, 173);
         let listener = world.spawn((AudioListener3d, Transform::IDENTITY)).id();
         let emitters: Vec<_> = (0..500)
@@ -160,8 +169,12 @@ fn threshold_priority_and_path_gain_control_residency() {
         .with_virtualization(VoiceVirtualization::Virtualize)
         .with_looping(true);
     let first = world.spawn(player.clone().with_bus(child)).id();
+    world
+        .resource_mut::<AudioMixer>()
+        .add_bus(AudioBusId::new("other"))
+        .unwrap();
     let second = world
-        .spawn(player.with_volume(0.8).with_bus(AudioBusId::VOICE))
+        .spawn(player.with_volume(0.8).with_bus(AudioBusId::new("other")))
         .id();
     let check = |app: &mut App, expected: Option<Entity>| {
         app.step_fixed(STEP).unwrap();
@@ -838,5 +851,83 @@ fn full_bus_with_spare_global_budget_preserves_exact_elected_voices() {
             assert_eq!(diag.virtual_voices, entities.len() - budgets[0]);
             assert_eq!((diag.promotions, diag.demotions), (0, 0));
         }
+    }
+}
+
+#[test]
+fn ecs_budget_respects_protected_dialogue() {
+    let mut app = App::new();
+    app.add_plugin(AudioPlugin::mock()).unwrap();
+    let w = app.world_mut().unwrap();
+    w.resource_mut::<AudioVoiceBudget>().max_physical_voices = 1;
+    let player = loop_player(w);
+    let voice = w.spawn(player.clone().with_bus(AudioBusId::VOICE)).id();
+    app.step_fixed(STEP).unwrap();
+    let sfx = app
+        .world_mut()
+        .unwrap()
+        .spawn(player.with_priority(255))
+        .id();
+    app.step_fixed(STEP).unwrap();
+    assert!(
+        !app.world()
+            .get::<AudioPlayback>(voice)
+            .unwrap()
+            .is_virtual()
+    );
+    assert!(app.world().get::<AudioPlayback>(sfx).unwrap().is_virtual());
+    assert_eq!(
+        app.world()
+            .resource::<AudioMixer>()
+            .voice_totals()
+            .protected_dialogue,
+        1
+    );
+}
+
+#[test]
+fn failed_ecs_admission_keeps_the_incumbent_and_success_reserves_the_release() {
+    let mut app = App::new();
+    app.add_plugin(AudioPlugin::mock()).unwrap();
+    let world = app.world_mut().unwrap();
+    world.resource_mut::<AudioVoiceBudget>().max_physical_voices = 1;
+    let player = loop_player(world);
+    let first = world.spawn(player.clone()).id();
+    app.step_fixed(STEP).unwrap();
+    let w = app.world_mut().unwrap();
+    let next = w.spawn(player.with_priority(255)).id();
+    for retiring in [0, 1] {
+        let world = app.world_mut().unwrap();
+        world
+            .resource_mut::<AudioMixer>()
+            .set_voice_limits(nara_audio::VoiceAdmissionLimits {
+                retiring,
+                ..Default::default()
+            })
+            .unwrap();
+        if retiring == 0 {
+            app.step_fixed(STEP).unwrap();
+        } else {
+            world
+                .run_system_once(nara_audio::reconcile_audio_voices)
+                .unwrap();
+        }
+        let world = app.world();
+        assert_eq!(
+            world.get::<AudioPlayback>(first).unwrap().is_virtual(),
+            retiring == 1
+        );
+        assert_eq!(
+            world.get::<AudioPlayback>(next).unwrap().is_virtual(),
+            retiring == 0
+        );
+        assert_eq!(
+            world
+                .resource::<AudioMixer>()
+                .voice_totals()
+                .voices
+                .retiring,
+            retiring as u32
+        );
     }
 }

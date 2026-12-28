@@ -55,18 +55,40 @@ impl nara_app::PresentationCue for AudioCueIntent {
 pub struct AudioRollbackReconciler {
     pub(super) core: PresentationCueReconciler<AudioCueIntent, OneShot>,
     pub(super) stats: AudioRollbackSnapshot,
+    pub(super) receipts: std::collections::BTreeMap<AudioCueKey, StartReceipt>,
+    pub(super) duplicates: std::sync::Arc<std::sync::atomic::AtomicU64>,
 }
 impl AudioRollbackReconciler {
     pub fn physical_starts(&self, key: AudioCueKey) -> u32 {
-        self.core.physical_starts(key.into())
+        self.core
+            .physical_starts(key.into())
+            .saturating_sub(u32::from(self.voice(key).is_some_and(OneShot::unstarted)))
     }
     pub fn voice(&self, key: AudioCueKey) -> Option<&OneShot> {
         self.core.binding(key.into())
     }
     pub fn snapshot(&self) -> AudioRollbackSnapshot {
-        self.stats
+        AudioRollbackSnapshot {
+            duplicate_starts: self.duplicates.load(std::sync::atomic::Ordering::Acquire),
+            ..self.stats
+        }
     }
     pub fn discard_replay_batch(&mut self) {
         self.core.discard_replay_batch();
+    }
+}
+
+/// Shared by all physical voices admitted for one unchanged cue payload.
+#[derive(Clone, Default)]
+pub(crate) struct StartReceipt {
+    pub(super) started: std::sync::Arc<std::sync::atomic::AtomicBool>,
+    pub(super) duplicates: std::sync::Arc<std::sync::atomic::AtomicU64>,
+}
+impl StartReceipt {
+    pub(crate) fn record(&self) {
+        use std::sync::atomic::Ordering;
+        if self.started.swap(true, Ordering::AcqRel) {
+            self.duplicates.fetch_add(1, Ordering::Release);
+        }
     }
 }

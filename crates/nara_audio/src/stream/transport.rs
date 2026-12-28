@@ -33,6 +33,7 @@ kira::command_writers_and_readers! {
 }
 
 pub(super) struct StreamSoundHandle {
+    pub(super) lease: std::sync::Weak<()>,
     commands: CommandWriters,
     shared: Arc<Shared>,
     errors: std::sync::Mutex<rtrb::Consumer<AudioStreamError>>,
@@ -194,6 +195,9 @@ pub(super) trait SampleWindow: Send + 'static {
     /// Returns `None` while waiting for samples from the native decoder.
     fn sample(&mut self, offset: u64, fraction: f32) -> Result<Option<Frame>, DecodeFailure>;
 
+    fn decoder_lease(&self) -> std::sync::Weak<()> {
+        Default::default()
+    }
     fn stop(&self) {}
 }
 
@@ -260,6 +264,7 @@ impl<W: SampleWindow> StreamSoundData<W> {
                 },
             );
         }
+        let lease = window.decoder_lease();
         let sound = StreamSound {
             window,
             range,
@@ -277,6 +282,7 @@ impl<W: SampleWindow> StreamSoundData<W> {
         Ok((
             sound,
             StreamSoundHandle {
+                lease,
                 commands,
                 shared,
                 errors: std::sync::Mutex::new(errors),

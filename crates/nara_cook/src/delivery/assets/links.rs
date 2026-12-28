@@ -176,12 +176,47 @@ impl ProductLinks {
         Ok(())
     }
 
+    pub(super) fn check_mix_audio(
+        &self,
+        cooker: &Cooker,
+        stop: &mut dyn FnMut() -> bool,
+        mut report: impl FnMut(DeliveryError, AssetProductRef),
+    ) -> Result<(), DeliveryError> {
+        for &(owner, dependency, mode) in &self.mix_audio {
+            check_stop(stop)?;
+            let Some(&(codec, fits)) = self.audio_products.get(&dependency) else {
+                continue;
+            };
+            let message = match mode {
+                MusicSourceMode::Streaming
+                    if !matches!(codec, AudioCodec::OggVorbis | AudioCodec::Opus) =>
+                {
+                    format!(
+                        "music stream {dependency} in {owner} requires Ogg Vorbis or Opus audio, got {codec:?}"
+                    )
+                }
+                MusicSourceMode::Resident if !fits => format!(
+                    "product {owner} requires audio {dependency} as an immediate static clip, exceeding the static PCM limit"
+                ),
+                _ => continue,
+            };
+            report(cooker.asset(owner.source_id())?.error(message), dependency);
+        }
+        Ok(())
+    }
     pub(super) fn finish(
         mut self,
         cooker: &Cooker,
         mut pack: BTreeMap<AssetProductRef, Payload>,
         stop: &mut impl FnMut() -> bool,
     ) -> Result<Pack, DeliveryError> {
+        let mut first = None;
+        self.check_mix_audio(cooker, stop, |error, _| {
+            first.get_or_insert(error);
+        })?;
+        if let Some(error) = first {
+            return Err(error);
+        }
         // Every derived hull belongs to the same source bundle as its model node's linked mesh.
         // Traversal has imported those bundles. Attach the hulls to the scene or prefab that
         // requests collision so its segment closure includes them.
@@ -545,23 +580,6 @@ impl ProductLinks {
                     "AudioStreamPlayer on {} field '{}' in product {} requires Ogg Vorbis or Opus audio, got {codec:?} from '{}'",
                     stream.entity, stream.field, stream.owner, stream.clip
                 )));
-            }
-        }
-        // Streaming-only links are deferred. Mixed-use products must satisfy
-        // both the streaming codec check here and static eligibility below.
-        for (owner, dependency, mode) in self.mix_audio {
-            check_stop(stop)?;
-            if mode != MusicSourceMode::Streaming {
-                continue;
-            }
-            let (codec, _) = self
-                .audio_products
-                .get(&dependency)
-                .ok_or_else(|| cooker.missing_product(dependency, Some(owner)))?;
-            if !matches!(codec, AudioCodec::OggVorbis | AudioCodec::Opus) {
-                return Err(cooker.asset(owner.source_id())?.error(format!(
-                "music stream {dependency} in {owner} requires Ogg Vorbis or Opus audio, got {codec:?}"
-            )));
             }
         }
         for (&owner, payload) in &pack {

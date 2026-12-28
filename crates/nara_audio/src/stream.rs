@@ -806,6 +806,7 @@ fn start_stream(
             PlaySoundError::SoundLimitReached => AudioError::SoundCapacity(id.clone()),
             PlaySoundError::IntoSoundError(error) => error.into(),
         })?;
+    voice.track_decoder(voice.handle.lease.clone());
     Ok(StreamPlayback {
         voice,
         sample_rate: info.sample_rate,

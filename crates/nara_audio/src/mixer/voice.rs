@@ -103,7 +103,10 @@ const CANCELLED: u8 = 3;
 pub(super) struct VoiceStatus {
     generation: std::sync::atomic::AtomicU32,
     pub(super) started: AtomicBool,
+    receipt: std::sync::OnceLock<crate::rollback::StartReceipt>,
+    reported: AtomicBool,
     pub(super) retired: AtomicBool,
+    decoder: std::sync::OnceLock<Weak<()>>,
     state: AtomicU8,
     priority: AtomicU8,
     realtime: AtomicBool,
@@ -111,6 +114,17 @@ pub(super) struct VoiceStatus {
 }
 
 impl VoiceStatus {
+    fn report_start(&self) {
+        if let Some(r) = self.receipt.get()
+            && !self.reported.swap(true, Ordering::AcqRel)
+        {
+            r.record();
+        }
+    }
+    pub(super) fn decoder_resident(&self) -> bool {
+        !self.retired.load(Ordering::Acquire)
+            || self.decoder.get().is_some_and(|d| d.strong_count() != 0)
+    }
     pub(super) fn active(&self) -> bool {
         self.state.load(Ordering::Relaxed) == ACTIVE
     }
@@ -161,6 +175,15 @@ pub(crate) struct RoutedVoice<H> {
 }
 
 impl<H> RoutedVoice<H> {
+    pub(crate) fn on_start(&self, receipt: crate::rollback::StartReceipt) {
+        let _ = self.status.receipt.set(receipt);
+        if self.status.started.load(Ordering::Acquire) {
+            self.status.report_start();
+        }
+    }
+    pub(crate) fn track_decoder(&self, lease: Weak<()>) {
+        let _ = self.status.decoder.set(lease);
+    }
     pub(crate) fn activity(&self) -> VoiceActivity {
         VoiceActivity(Arc::downgrade(&self.status))
     }
@@ -265,10 +288,6 @@ impl VoiceSlots {
         }
     }
 
-    pub(super) fn capacity(&self, priority: u8) -> (usize, usize) {
-        self.pool.lock().unwrap().capacity(self.bus, priority)
-    }
-
     pub(super) fn play<D: SoundData>(
         &mut self,
         data: D,
@@ -303,7 +322,10 @@ impl VoiceSlots {
         let status = Arc::new(VoiceStatus {
             generation: Default::default(),
             started: Default::default(),
+            receipt: Default::default(),
+            reported: Default::default(),
             retired: Default::default(),
+            decoder: Default::default(),
             state: AtomicU8::new(ACTIVE),
             priority: AtomicU8::new(config.priority.unwrap_or(u8::MAX)),
             realtime: AtomicBool::new(config.clock_mode == Some(AudioClockMode::Realtime)),
@@ -420,12 +442,15 @@ impl Sound for RoutedSound {
             out.fill(Frame::ZERO);
             return;
         }
-        self.status.started.store(true, Ordering::Release);
+
         if self.paused {
             // Apply immediate transport commands at the render boundary without advancing.
             self.sound.process(&mut [], dt, info);
             out.fill(Frame::ZERO);
         } else {
+            if !out.is_empty() && !self.status.started.swap(true, Ordering::AcqRel) {
+                self.status.report_start();
+            }
             self.sound.process(out, dt, info);
             if self.correction.apply(out) {
                 self.status.end(FINISHED);
@@ -433,22 +458,21 @@ impl Sound for RoutedSound {
             if let Some(effect) = &mut self.effect {
                 effect.process(out, dt, info);
             }
-            if self.audible.load(Ordering::Relaxed) {
-                if let Some(tap) = &mut self.send_tap {
-                    // Tap each voice before bus inserts so voices on one bus can feed different
-                    // zones. The return applies the bus and ancestor gains for the current block.
-                    tap.process(out, dt);
-                }
-            } else {
-                out.fill(Frame::ZERO);
-            }
         }
-        if self.status.state.load(Ordering::Relaxed) == STOLEN {
-            for frame in out {
-                self.release = (self.release - (dt * 200.) as f32).max(0.);
-                *frame *= self.release;
-            }
+        let release =
+            (self.status.state.load(Ordering::Relaxed) == STOLEN).then_some(&mut self.release);
+        let audible = self.audible.load(Ordering::Relaxed);
+        if !audible {
+            out.fill(Frame::ZERO);
         }
+        release_and_send(
+            out,
+            dt,
+            release,
+            self.send_tap
+                .as_deref_mut()
+                .filter(|_| audible && !self.paused),
+        );
         if self.sound.finished() {
             self.status.end(FINISHED);
         }
@@ -459,5 +483,23 @@ impl Drop for RoutedSound {
     fn drop(&mut self) {
         self.status.retired.store(true, Ordering::Release);
         self.status.end(FINISHED);
+    }
+}
+
+// Feed the spatial tap after all voice envelopes and before any bus inserts.
+pub(super) fn release_and_send(
+    out: &mut [Frame],
+    dt: f64,
+    release: Option<&mut f32>,
+    tap: Option<&mut VoiceSendTap>,
+) {
+    if let Some(gain) = release {
+        for frame in &mut *out {
+            *gain = (*gain - (dt * 200.) as f32).max(0.);
+            *frame *= *gain;
+        }
+    }
+    if let Some(tap) = tap {
+        tap.process(out, dt);
     }
 }

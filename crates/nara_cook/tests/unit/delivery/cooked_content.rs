@@ -770,6 +770,11 @@ fn namx_streaming_links_are_codec_checked_and_only_stream_exclusive_links_bypass
     let assets = root.join("assets");
     fs::create_dir(&assets).unwrap();
     fs::write(
+        root.join("Cargo.toml"),
+        "[package]\nname='music-fixture'\nversion='0.1.0'\n",
+    )
+    .unwrap();
+    fs::write(
         root.join("nara.toml"),
         format!(
             "[project]\nname='Music'\nversion='0.1.0'\n[delivery]\nscenes=[]\nassets=['{ENTRY}']\n"
@@ -798,6 +803,11 @@ fn namx_streaming_links_are_codec_checked_and_only_stream_exclusive_links_bypass
     )
     .unwrap();
     let source = |id: &str, mode: &str| {
+        if mode == "Stem" {
+            return format!(
+                r#"(version:1,music:Some((stems:[(name:"bed",clip:"{id}",mode:Streaming)])))"#
+            );
+        }
         format!(
             r#"(version:1,music:Some((stems:[(name:"bed",clip:"{id}",mode:Streaming)],stingers:[(name:"cue",clip:"{id}",mode:{mode})])))"#
         )
@@ -806,23 +816,89 @@ fn namx_streaming_links_are_codec_checked_and_only_stream_exclusive_links_bypass
         fs::write(assets.join("mix.audiomix.ron"), source(id, mode)).unwrap();
         cook_project(root, ProjectTrust::Untrusted, || false, |_| {})
     };
+    assert!(
+        cook(PNG, "Streaming")
+            .unwrap_err()
+            .to_string()
+            .contains("stingers require resident")
+    );
     for hits in [0, 2] {
-        let report = cook(PNG, "Streaming").unwrap();
+        let report = cook(PNG, "Stem").unwrap();
         assert_eq!(report.cache_hits, hits);
         assert_eq!(report.assets, 2);
     }
     for (id, mode, message) in [
         (PNG, "Resident", "static PCM"),
-        (MATERIAL, "Streaming", "Ogg Vorbis"),
-        (UNUSED, "Streaming", UNUSED),
+        (MATERIAL, "Stem", "Ogg Vorbis"),
+        (UNUSED, "Stem", UNUSED),
     ] {
         let err = cook(id, mode).err().unwrap().to_string();
         assert!(err.contains(message), "{err}");
+        if id != UNUSED {
+            let diagnostics = crate::check::check_project(root).unwrap();
+            assert!(
+                format!("{diagnostics:?}").contains(message),
+                "{diagnostics:?}"
+            );
+        }
     }
-    assert!(cook(ENTRY, "Streaming").is_err());
+    assert!(cook(ENTRY, "Stem").is_err());
+    // Start the resident cue from the shipped archive with the runtime director.
+    {
+        use nara_asset::{AssetAppExt, AssetPlugin, Assets, RuntimeAssetSource, load_asset_sync};
+        use nara_audio::{
+            AudioClip, AudioMixer, AudioPlugin, MusicClock, MusicDeck, MusicDirector,
+            MusicQuantization, MusicScore, MusicStateMix, MusicStemSpec, MusicStinger,
+        };
+        let score = format!(
+            r#"(version:1,music:Some((initial_state:"a",stems:[(name:"bed",clip:"{MATERIAL}")],segments:[(name:"loop",start_frame:0,end_frame:128)],states:[(name:"a",segment:"loop",weights:{{"bed":0.0}})],transitions:[(from:"a",to:"a")],stingers:[(name:"cue",clip:"{MATERIAL}")])))"#
+        );
+        fs::write(assets.join("mix.audiomix.ron"), score).unwrap();
+        let report = cook_project(root, ProjectTrust::Untrusted, || false, |_| {}).unwrap();
+        let archive = NpakArchive::open(&report.archive).unwrap();
+        let mut app = nara_app::App::new();
+        app.add_plugins((AssetPlugin, AudioPlugin::mock())).unwrap();
+        app.set_asset_source(RuntimeAssetSource::from_npak_archive(archive.into()))
+            .unwrap();
+        let w = app.world_mut().unwrap();
+        let mix = load_asset_sync::<AudioMixAsset>(w, ENTRY.parse().unwrap()).unwrap();
+        let mix = w
+            .resource::<Assets<AudioMixAsset>>()
+            .get(mix)
+            .unwrap()
+            .clone();
+        let def = mix.source().music.as_ref().unwrap();
+        let clip = load_asset_sync::<AudioClip>(w, def.stingers[0].clip).unwrap();
+        let mut score =
+            MusicScore::from_definition(def, 48000, 48000, vec![MusicStinger { clip, gain: 1. }])
+                .unwrap();
+        score.transitions[0].quantize = MusicQuantization::Immediate;
+        score.transitions[0].stinger = Some(0);
+        let deck = MusicDeck::new(
+            MusicClock::new(120., 4).unwrap(),
+            vec![MusicStemSpec {
+                name: "bed".into(),
+                clip,
+                initial_weight: 0.,
+            }],
+            vec![MusicStateMix::new("a", [0.])],
+        )
+        .unwrap();
+        let mut director = MusicDirector::new(deck, score, 48000).unwrap();
+        let mut mixer = AudioMixer::mock().unwrap();
+        mixer.apply_mix(&mix).unwrap();
+        director
+            .start(&mut mixer, w.resource::<Assets<AudioClip>>())
+            .unwrap();
+        director.request(0).unwrap();
+        let mut pcm = [0.; 2048];
+        mixer.render_mock_pcm(&mut pcm);
+        assert_eq!(director.stinger_starts(), 1);
+        assert!(pcm.iter().any(|v| v.abs() > 1e-6));
+    }
     let owner = AssetProductRef::primary(ENTRY.parse().unwrap());
     for id in [PNG, ENTRY] {
-        let mix = AudioMixAsset::from_ron(&source(id, "Streaming")).unwrap();
+        let mix = AudioMixAsset::from_ron(&source(id, "Stem")).unwrap();
         let bytes = mix.encode_cooked().unwrap();
         let deps = mix.audio_dependencies();
         assert_eq!(deps.len(), 1);

@@ -33,11 +33,8 @@ pub enum RenderCommand {
     Invalidate(u64),
     Stop(VoiceId),
     Cancel(VoiceId),
-    GraphCommit(u64),
     Seek(VoiceId, usize),
     Start(VoiceId, Box<[Frame]>),
-    Transition(VoiceId, Box<[Frame]>),
-    Stinger(VoiceId, Box<[Frame]>),
     Param(VoiceId, f32),
 }
 
@@ -49,7 +46,6 @@ pub struct RenderEvent {
 pub(super) enum Op {
     Invalidate(u64),
     Stop(VoiceId),
-    GraphCommit(u64),
     Seek(VoiceId, usize),
     Start(Resource),
     Param(VoiceId, f32),
@@ -60,10 +56,9 @@ impl Op {
         match self {
             Self::Invalidate(_) => 0,
             Self::Stop(_) => 1,
-            Self::GraphCommit(_) => 2,
-            Self::Seek(..) => 3,
-            Self::Start(_) => 4,
-            Self::Param(..) => 5,
+            Self::Seek(..) => 2,
+            Self::Start(_) => 3,
+            Self::Param(..) => 4,
         }
     }
 
@@ -81,11 +76,8 @@ impl From<RenderCommand> for Op {
         match command {
             RenderCommand::Invalidate(epoch) => Self::Invalidate(epoch),
             RenderCommand::Stop(id) | RenderCommand::Cancel(id) => Self::Stop(id),
-            RenderCommand::GraphCommit(revision) => Self::GraphCommit(revision),
             RenderCommand::Seek(id, cursor) => Self::Seek(id, cursor),
-            RenderCommand::Start(id, pcm)
-            | RenderCommand::Transition(id, pcm)
-            | RenderCommand::Stinger(id, pcm) => Self::Start(Resource::pcm(id, pcm)),
+            RenderCommand::Start(id, pcm) => Self::Start(Resource::pcm(id, pcm)),
             RenderCommand::Param(id, gain) => Self::Param(id, gain),
         }
     }

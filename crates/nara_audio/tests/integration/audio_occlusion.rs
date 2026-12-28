@@ -247,6 +247,22 @@ fn a_realtime_voice_starts_occluded_while_virtual_time_is_paused() {
         assert_eq!(status.virtual_delta, Duration::ZERO);
         assert_blocked_response(&app, emitter, 0.0, STEP * frames);
     }
+    let factor = |app: &App| {
+        app.world()
+            .get::<AudioOcclusion3d>(emitter)
+            .unwrap()
+            .occlusion_factor
+    };
+    let blocked = factor(&app);
+    assert!(blocked > 0.);
+    for (tier, expected) in [
+        (nara_audio::AudioAcousticQuality::Cached, blocked),
+        (nara_audio::AudioAcousticQuality::Disabled, 0.),
+    ] {
+        app.world_mut().unwrap().insert_resource(tier);
+        app.update_with_delta(STEP).unwrap();
+        assert_eq!(factor(&app), expected);
+    }
 }
 
 #[test]

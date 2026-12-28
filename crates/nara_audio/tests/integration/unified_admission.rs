@@ -171,6 +171,13 @@ fn stream_stop_and_drop_cannot_control_recycled_slots() {
         VoiceDecisionReason::DecoderLimit
     );
     old.stop(Duration::ZERO);
+    for _ in 0..32 {
+        assert_eq!(m.voice_totals().streaming, 1);
+        assert!(
+            m.play_stream(&s, &AudioBusId::BGM, Default::default())
+                .is_err()
+        );
+    }
     m.advance_mock(Duration::from_millis(2));
     let new = m
         .play_stream(&s, &AudioBusId::SFX, Default::default())
@@ -180,6 +187,8 @@ fn stream_stop_and_drop_cannot_control_recycled_slots() {
     m.advance_mock(Duration::from_millis(4));
     assert!(new.position() > Duration::ZERO);
     drop(new);
+    assert_eq!(m.voice_totals().streaming, 1);
+    m.advance_mock(Duration::from_millis(2));
     assert_eq!(m.voice_totals().streaming, 0);
 }
 

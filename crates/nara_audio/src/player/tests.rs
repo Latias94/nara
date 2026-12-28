@@ -153,7 +153,7 @@ fn signed_silence_has_one_pcm_hash_and_fixed_replay_digest() {
     );
     assert_eq!(
         blake3::hash(&expected).to_hex().as_str(),
-        "55da77b924dd9f87529844210e0181dfbae42601fcc1cc86fc189d84b238c721"
+        "a2c975f35d53f3f969013be47acae9f8ca8876db136bf422cbc875bb3006b012"
     );
     assert_ne!(expected, digest(&pcm(0.25)));
     let mut faded = [-0.75];

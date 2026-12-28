@@ -252,6 +252,13 @@ impl MusicDirectorDef {
         }
         let stems = named!(self.stems, 32, "stem");
         named!(self.stingers, 64, "stinger");
+        if self
+            .stingers
+            .iter()
+            .any(|s| s.mode != MusicSourceMode::Resident)
+        {
+            return Err(bad("stingers require resident clips"));
+        }
         for s in &mut self.segments {
             let valid = match (s.loop_start, s.loop_end) {
                 (Some(a), Some(b)) => s.start_frame <= a && a < b && b <= s.end_frame,
@@ -310,6 +317,21 @@ impl AudioMixAsset {
             .iter()
             .flat_map(|m| m.stems.iter().chain(&m.stingers))
             .map(|s| (AssetProductRef::primary(s.clip), s.mode))
+            .collect()
+    }
+    pub fn audio_edges(&self) -> Vec<nara_asset::AssetDependencyEdge> {
+        use nara_asset::{AssetDependencyEdge, AssetDependencyKind, NpakEntryKind};
+        let refs = self.audio_references();
+        self.audio_dependencies()
+            .into_iter()
+            .map(|target| {
+                let kind = if refs.contains(&(target, MusicSourceMode::Resident)) {
+                    AssetDependencyKind::Hard
+                } else {
+                    AssetDependencyKind::Weak
+                };
+                AssetDependencyEdge::new(target, Some(NpakEntryKind::Audio), kind)
+            })
             .collect()
     }
     pub fn audio_dependencies(&self) -> Vec<AssetProductRef> {

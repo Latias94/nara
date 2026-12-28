@@ -110,7 +110,6 @@ impl Transport {
 pub(super) struct Candidate {
     entity: Entity,
     score: (u8, u32, Reverse<EntityOrderKey>),
-    bus: usize,
     eligible: bool,
     admitted: bool,
     attempted: bool,
@@ -125,7 +124,7 @@ impl Candidate {
         budget: &AudioVoiceBudget,
     ) -> Result<Self, AudioError> {
         let track = playback.transport.as_ref().unwrap();
-        let (bus, path_gain) = mixer.voice_route(&track.bus)?;
+        let (_, path_gain) = mixer.voice_route(&track.bus)?;
         let gain = (track.settings.gain * path_gain).max(0.0);
         // Favor incumbents only within a priority tier. A virtual clip must also
         // clear a small margin when crossing the audibility floor again.
@@ -142,7 +141,6 @@ impl Candidate {
             };
         Ok(Self {
             entity,
-            bus,
             score: (track.settings.priority, rank.to_bits(), Reverse(order)),
             eligible: !track.virtualizes
                 || (gain >= floor && !mixer.bus_paused(&track.bus).unwrap_or(false)),
@@ -177,7 +175,6 @@ impl AudioPlayback {
                 }
                 Err(_) if track.virtualizes => candidates.push(Candidate {
                     entity,
-                    bus: 0,
                     score: (0, 0, Reverse(EntityOrderKey::new(entity, identity))),
                     eligible: false,
                     admitted: false,
@@ -284,7 +281,6 @@ impl AudioPlayerUpdate<'_, '_> {
                 && voice.routed.handle.state() != KiraPlaybackState::Stopped
                 && !(voice.stopping && p.resync)
         });
-        self.mixer.begin_admissions();
         let virtual_limit = self.mixer.voice_limits().virtual_voices;
         let diagnostics = &mut *self.diagnostics;
         diagnostics.virtual_voices = 0;
@@ -297,13 +293,10 @@ impl AudioPlayerUpdate<'_, '_> {
                 self.live.0.remove(&candidate.entity);
             }
         }
-        // Prefer releasing the worst remaining ECS competitor on this bus to
-        // stealing an arbitrary incumbent. A failed play consumes no global slot.
-        // Only the current candidate `i` can acquire a voice during this loop, so in
-        // the unvisited suffix any absent voice stays absent until we pass its index.
-        // Monotonic reverse cursors cap the eviction scans at O(B * N).
-        let mut bus_tails = [self.candidates.len(); crate::mixer::MAX_AUDIO_BUSES];
-        let mut global_tail = self.candidates.len();
+        self.mixer.begin_admissions(
+            remaining,
+            self.candidates.iter().map(|c| c.entity.to_bits()),
+        );
         let mut virtual_free = virtual_limit;
         for i in 0..self.candidates.len() {
             let c = &self.candidates[i];
@@ -325,41 +318,13 @@ impl AudioPlayerUpdate<'_, '_> {
             if !c.eligible || remaining == 0 {
                 continue;
             }
-            if !self.live.0.contains_key(&c.entity) {
-                let (free, stealable) = self
-                    .mixer
-                    .voice_capacity(&track.bus, track.settings.priority);
-                if free == 0 {
-                    let evicted = if let Some(end) = bus_tails.get_mut(c.bus) {
-                        while *end > i + 1 {
-                            let other = &self.candidates[*end - 1];
-                            if other.bus == c.bus && self.live.0.contains_key(&other.entity) {
-                                break;
-                            }
-                            *end -= 1;
-                        }
-                        if *end > i + 1 {
-                            *end -= 1;
-                            self.live.0.remove(&self.candidates[*end].entity).is_some()
-                        } else {
-                            false
-                        }
-                    } else {
-                        false
-                    };
-                    if !evicted && stealable == 0 {
-                        continue;
-                    }
-                }
-                if self.live.0.len() >= self.budget.max_physical_voices {
-                    while global_tail > i + 1 {
-                        global_tail -= 1;
-                        let other = &self.candidates[global_tail];
-                        if self.live.0.remove(&other.entity).is_some() {
-                            break;
-                        }
-                    }
-                }
+            if self.live.0.get(&c.entity).is_some_and(|v| {
+                v.lock()
+                    .unwrap_or_else(PoisonError::into_inner)
+                    .routed
+                    .was_stolen()
+            }) {
+                continue;
             }
             let entity = c.entity;
             self.candidates[i].attempted = !self.live.0.contains_key(&entity);

@@ -73,6 +73,9 @@ impl AudioRenderControl {
     pub(crate) fn epoch_counter(&self) -> std::sync::Arc<std::sync::atomic::AtomicU64> {
         self.shared.epoch.clone()
     }
+    pub(crate) fn publish_plan(&self) {
+        self.shared.plan.fetch_add(1, Ordering::Release);
+    }
     pub fn stamp(&self, target_frame: u64) -> RenderStamp {
         RenderStamp {
             target_frame,
@@ -314,7 +317,13 @@ impl AudioRenderControl {
         for command in &commands {
             if let Op::Stop(id) = command.op {
                 for (ticket, pending) in self.pending.iter().enumerate() {
-                    if pending.is_some_and(|p| p.start == Some(id) && p.stamp == command.stamp) {
+                    if pending.is_some_and(|p| {
+                        p.start == Some(id)
+                            && p.stamp.target_frame >= command.stamp.target_frame
+                            && p.stamp.epoch == command.stamp.epoch
+                            && p.stamp.format_revision == command.stamp.format_revision
+                            && p.stamp.plan_revision == command.stamp.plan_revision
+                    }) {
                         self.shared.cancelled[ticket].store(true, Ordering::Release);
                     }
                 }

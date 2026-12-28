@@ -526,6 +526,22 @@ mod tests {
     }
 
     #[test]
+    fn retiring_voice_feeds_the_same_release_to_the_wet_bus() {
+        let routing = Arc::new(SendRouting::new(vec![Arc::default()].into()));
+        let (send, _) = routing.routes(0, None);
+        let (_, mut tap) = send
+            .voice_bus(&DspBudget::new(0))
+            .voice(send_levels([1., 0., 0.]))
+            .unwrap();
+        let mut dry = [Frame::from_mono(1.); 5];
+        crate::mixer::voice::release_and_send(&mut dry, 0.001, Some(&mut 1.), Some(&mut tap));
+        for (i, frame) in dry.iter().enumerate() {
+            let wet = read_frame(&routing.buses[0].spatial[0].frames[i]);
+            assert!((wet.left - (4 - i) as f32 * 0.2).abs() < 1e-5);
+            assert_eq!(wet.left, frame.left);
+        }
+    }
+    #[test]
     fn rapid_zone_switches_keep_the_wet_sum_capped_on_every_sample() {
         let routing = Arc::new(SendRouting::new((0..3).map(|_| Arc::default()).collect()));
         let (bus_tap, _) = routing.routes(0, None);

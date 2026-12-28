@@ -15,6 +15,7 @@ pub(crate) struct Node {
 
 #[derive(Default)]
 pub(crate) struct Routing {
+    pub budget: Option<crate::dsp::DspBudget>,
     pub graph: crate::mixer::routing::GraphRenderer,
     pub buses: Vec<Node>,
     pub active: Arc<AtomicUsize>,
@@ -42,8 +43,20 @@ impl Routing {
     }
 
     pub fn process(&mut self, output: &mut [Frame], dt: f64, info: &Info) {
-        let managed = self.graph.count();
-        for index in (managed..self.active.load(Ordering::Acquire)).rev() {
+        if self.graph.dry_retired() {
+            if self.graph.ready() {
+                self.graph
+                    .process(&mut self.buses, &mut self.sends, output, dt, info);
+            } else {
+                // A stale or released plan must never expose unprocessed audio.
+                output.fill(Frame::ZERO);
+                for bus in &mut self.buses {
+                    bus.samples[..output.len()].fill(Frame::ZERO);
+                }
+            }
+            return;
+        }
+        for index in (0..self.active.load(Ordering::Acquire)).rev() {
             let (previous, rest) = self.buses.split_at_mut(index);
             let node = &mut rest[0];
             let samples = &mut node.samples[..output.len()];
@@ -59,11 +72,6 @@ impl Routing {
             }
             samples.fill(Frame::ZERO);
         }
-        if managed > 0 {
-            self.graph
-                .process(&mut self.buses, &mut self.sends, output, dt, info);
-            return;
-        }
         for send in &mut self.sends {
             let mut scratch = [Frame::ZERO; BLOCK_FRAMES];
             send.process(&mut scratch[..output.len()], dt, info);
@@ -74,6 +82,5 @@ impl Routing {
         for effect in &mut self.master {
             effect.process(output, dt, info);
         }
-        self.graph.mute_swap(output);
     }
 }

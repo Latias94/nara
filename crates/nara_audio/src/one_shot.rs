@@ -94,6 +94,7 @@ pub struct AudioClipBank {
     pub max_polyphony: Option<u32>,
     last_start: Option<Duration>,
     voices: Vec<VoiceActivity>,
+    reservations: Vec<(DeferredShot, Selection)>,
     cursor: usize,
     missing_probe: Option<usize>,
     previous: Option<Handle<AudioClip>>,
@@ -106,6 +107,7 @@ impl Default for AudioClipBank {
     }
 }
 
+#[derive(Clone, Debug)]
 struct Selection {
     next: usize,
     clip: Handle<AudioClip>,
@@ -124,6 +126,7 @@ impl AudioClipBank {
             max_polyphony: None,
             last_start: None,
             voices: Vec::new(),
+            reservations: Vec::new(),
             cursor: 0,
             missing_probe: None,
             previous: None,
@@ -170,7 +173,12 @@ impl AudioClipBank {
         mixer: &mut AudioMixer,
         clips: &Assets<AudioClip>,
     ) -> Result<Option<OneShot>, AudioError> {
+        self.settle_reservations();
         if self.cooldown_secs != 0.0 {
+            if !self.reservations.is_empty() {
+                mixer.rejected(&self.bus, crate::VoiceDecisionReason::Cooldown);
+                return Ok(None);
+            }
             if !self.cooldown_secs.is_finite() || self.cooldown_secs < 0.0 {
                 return Err(AudioError::InvalidVariation);
             }
@@ -184,7 +192,7 @@ impl AudioClipBank {
         }
         if let Some(limit) = self.max_polyphony {
             self.voices.retain(VoiceActivity::active);
-            if self.voices.len() >= limit as usize {
+            if self.voices.len() + self.reservations.len() >= limit as usize {
                 mixer.rejected(&self.bus, crate::VoiceDecisionReason::EmitterLimit);
                 return Ok(None);
             }
@@ -201,6 +209,10 @@ impl AudioClipBank {
             return Ok(None);
         };
         let shot = mixer.play_one_shot_with(clip, choice.options.clone())?;
+        if let Shot::Pending(pending) = &shot.0 {
+            self.reservations.push((pending.clone(), choice));
+            return Ok(Some(shot));
+        }
         self.commit(&choice);
         if self.cooldown_secs > 0.0 {
             self.last_start = Some(mixer.cue_time);
@@ -217,11 +229,30 @@ impl AudioClipBank {
     /// handle if another clip is available. The returned options contain the sampled settings.
     /// Selection alone does not start playback or apply bank playback limits.
     pub fn select(&mut self) -> Result<Option<(Handle<AudioClip>, OneShotOptions)>, AudioError> {
+        self.settle_reservations();
         let Some(choice) = self.prepare(self.cursor)? else {
             return Ok(None);
         };
         self.commit(&choice);
         Ok(Some((choice.clip, choice.options)))
+    }
+    fn settle_reservations(&mut self) {
+        // A later shot may be cancelled before the first one is realized.
+        self.reservations
+            .retain(|(p, _)| p.0.admitted_at.get().is_some() || p.waiting());
+        while self.reservations.first().is_some_and(|(p, _)| !p.waiting()) {
+            let (pending, choice) = self.reservations.remove(0);
+            if let Some(at) = pending.0.admitted_at.get() {
+                self.commit(&choice);
+                self.last_start = Some(*at);
+                if self.max_polyphony.is_some()
+                    && let DeferredState::Playing(shot) = &*pending.0.state.lock().unwrap()
+                    && let Some(activity) = shot.activity()
+                {
+                    self.voices.push(activity);
+                }
+            }
+        }
     }
     fn commit(&mut self, choice: &Selection) {
         self.previous = Some(choice.clip);
@@ -243,13 +274,16 @@ impl AudioClipBank {
         if min_pitch > max_pitch || min_volume > max_volume {
             return Err(AudioError::InvalidVariation);
         }
-        let start = cursor % len;
+        // Provisional choices preserve round robin without consuming the bank on failure.
+        let pending = self.reservations.last().map(|(_, choice)| choice);
+        let start = pending.map_or(cursor, |p| p.next) % len;
+        let previous = pending.map(|p| p.clip).or(self.previous);
         let index = (start..len)
             .chain(0..start)
-            .find(|&index| Some(self.clips[index]) != self.previous)
+            .find(|&index| Some(self.clips[index]) != previous)
             .unwrap_or(start);
         let clip = self.clips[index];
-        let mut random = self.random.clone();
+        let mut random = pending.map_or(&self.random, |p| &p.random).clone();
         let options = OneShotOptions {
             pitch: random.between(min_pitch, max_pitch),
             volume: random.between(min_volume, max_volume),
@@ -272,7 +306,20 @@ enum Shot {
     Pending(DeferredShot),
 }
 #[derive(Clone, Default)]
-pub(crate) struct DeferredShot(std::sync::Arc<std::sync::Mutex<DeferredState>>);
+pub(crate) struct DeferredShot(std::sync::Arc<DeferredAdmission>);
+#[derive(Default)]
+struct DeferredAdmission {
+    state: std::sync::Mutex<DeferredState>,
+    admitted_at: std::sync::OnceLock<Duration>,
+    receipt: std::sync::OnceLock<crate::rollback::StartReceipt>,
+}
+impl fmt::Debug for DeferredShot {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("DeferredShot")
+            .field("waiting", &self.waiting())
+            .finish()
+    }
+}
 #[derive(Default)]
 enum DeferredState {
     #[default]
@@ -282,18 +329,22 @@ enum DeferredState {
 }
 impl DeferredShot {
     pub(crate) fn waiting(&self) -> bool {
-        matches!(*self.0.lock().unwrap(), DeferredState::Waiting)
+        matches!(*self.0.state.lock().unwrap(), DeferredState::Waiting)
     }
-    pub(crate) fn realize(&self, shot: OneShot) {
-        let mut state = self.0.lock().unwrap();
+    pub(crate) fn realize(&self, shot: OneShot, at: Duration) {
+        let mut state = self.0.state.lock().unwrap();
         if matches!(*state, DeferredState::Waiting) {
+            let _ = self.0.admitted_at.set(at);
+            if let Some(receipt) = self.0.receipt.get() {
+                shot.on_start(receipt.clone());
+            }
             *state = DeferredState::Playing(shot);
         } else {
             shot.stop();
         }
     }
     pub(crate) fn cancel(&self) {
-        let mut state = self.0.lock().unwrap();
+        let mut state = self.0.state.lock().unwrap();
         if let DeferredState::Playing(shot) = &*state {
             shot.stop();
         }
@@ -311,6 +362,17 @@ impl fmt::Debug for OneShot {
 }
 
 impl OneShot {
+    pub(crate) fn unstarted(&self) -> bool {
+        matches!(&self.0, Shot::Pending(p) if p.0.admitted_at.get().is_none())
+    }
+    pub(crate) fn on_start(&self, receipt: crate::rollback::StartReceipt) {
+        match &self.0 {
+            Shot::Active(v) => v.on_start(receipt),
+            Shot::Pending(p) => {
+                let _ = p.0.receipt.set(receipt);
+            }
+        }
+    }
     fn activity(&self) -> Option<VoiceActivity> {
         match &self.0 {
             Shot::Active(v) => Some(v.activity()),
@@ -321,7 +383,7 @@ impl OneShot {
         match &mut self.0 {
             Shot::Active(v) => v.reconcile.write(envelope),
             Shot::Pending(p) => {
-                let mut s = p.0.lock().unwrap();
+                let mut s = p.0.state.lock().unwrap();
                 if let DeferredState::Playing(shot) = &mut *s {
                     shot.reconcile(envelope);
                 } else if envelope.is_some() {
@@ -352,7 +414,7 @@ impl OneShot {
         let voice = match &self.0 {
             Shot::Active(v) => v,
             Shot::Pending(p) => {
-                return match &*p.0.lock().unwrap() {
+                return match &*p.0.state.lock().unwrap() {
                     DeferredState::Waiting => PlaybackState::WaitingForClip,
                     DeferredState::Stopped => PlaybackState::Stopped,
                     DeferredState::Playing(s) => s.state(),
@@ -390,7 +452,7 @@ impl OneShot {
     pub fn position(&self) -> Duration {
         match &self.0 {
             Shot::Active(v) => Duration::from_secs_f64(v.handle.position()),
-            Shot::Pending(p) => match &*p.0.lock().unwrap() {
+            Shot::Pending(p) => match &*p.0.state.lock().unwrap() {
                 DeferredState::Playing(s) => s.position(),
                 _ => Duration::ZERO,
             },

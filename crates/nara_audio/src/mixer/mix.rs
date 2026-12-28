@@ -147,18 +147,23 @@ impl AudioMixer {
         }
         let mut muted = false;
         if let Err(error) = budget.check(requested) {
-            let Some(old) = &self.graph else {
-                return Err(error);
+            let (ack, bytes) = if let Some(old) = &self.graph {
+                if same || old.format != format {
+                    return Err(error);
+                }
+                (old.exchange.clone(), old.bytes)
+            } else {
+                let cost = |mix: &BusMix| {
+                    chain_memory_bytes(mix.effects.controls.iter().map(|c| c.config()), format)
+                };
+                (
+                    self.dry.exchange.clone(),
+                    cost(&self.master) + self.buses.values().map(|b| cost(&b.mix)).sum::<usize>(),
+                )
             };
-            // The replacement must fit by itself before asking for the active
-            // storage back. Never allocate the second set of delay lines first.
-            if same
-                || old.format != format
-                || budget.check(requested.saturating_sub(old.bytes)).is_err()
-            {
+            if budget.check(requested.saturating_sub(bytes)).is_err() {
                 return Err(error);
             }
-            let ack = old.exchange.clone();
             ack.store(RELEASE, Ordering::Release);
             self.backend.graph_boundary(format.sample_rate());
             #[cfg(not(target_family = "wasm"))]
@@ -177,7 +182,8 @@ impl AudioMixer {
             while ack.load(Ordering::Acquire) == RELEASING {
                 std::hint::spin_loop();
             }
-            self.graph_sender.reap();
+            self.reap_dsp();
+            budget.check(requested)?;
             muted = true;
         }
         let exchange = Arc::new(AtomicU32::new(RUNNING));
@@ -218,14 +224,21 @@ impl AudioMixer {
                     mix.meter = self.master.meter.clone();
                 }
                 let slot = slots.get(name).copied();
-                if let Some(bus) = self.buses.get(name.as_str()) {
-                    mix.settings = bus.settings();
+                if let Some(settings) = self.bus_settings(&AudioBusId::new(name.clone())) {
+                    mix.settings = settings;
                 }
                 mix.effects.configure(graph.effects(name), format, || None);
                 let reduction = Arc::new(AtomicU32::new(1f32.to_bits()));
                 reductions.insert(name.clone(), reduction.clone());
                 nodes.push(PlanNode {
                     slot,
+                    // Only surviving buses share a binding. Once removed, an old
+                    // node can drain its DSP tail but cannot read a reused slot.
+                    binding: self
+                        .buses
+                        .get(name.as_str())
+                        .map(|bus| bus.binding.clone())
+                        .unwrap_or_else(|| Arc::new(AtomicBool::new(true))),
                     inserts,
                     fader,
                     meter: (name != "master").then(|| mix.meter.clone()),
@@ -249,7 +262,6 @@ impl AudioMixer {
                 budget: budget.clone(),
                 nodes,
                 order: graph.order.clone(),
-                count,
                 updates,
                 targets: None,
                 ramp: 0,
@@ -265,7 +277,13 @@ impl AudioMixer {
         }
         // All fallible resource checks are complete. Slot indices remain stable for live voices.
         if let Some((_, active)) = &mut prepared {
-            self.buses.retain(|id, _| slots.contains_key(id.as_str()));
+            self.buses.retain(|id, bus| {
+                let keep = slots.contains_key(id.as_str());
+                if !keep {
+                    bus.binding.store(false, Ordering::Release);
+                }
+                keep
+            });
             for (name, node) in graph.names.iter().zip(&mut active.nodes) {
                 let Some(index) = node.slot else { continue };
                 let def = source.buses.iter().find(|b| &b.name == name).unwrap();
@@ -290,6 +308,7 @@ impl AudioMixer {
                     self.buses.insert(
                         AudioBusId::new(name.clone()),
                         AudioBus {
+                            binding: node.binding.clone(),
                             authored: true,
                             mix,
                             parent,
@@ -349,11 +368,7 @@ impl AudioMixer {
                 Duration::ZERO
             }));
         }
-        if let Some(profile) = source.master.profile {
-            self.set_mastering_profile(profile)?;
-        } else if matches!(self.profile, MasteringProfile::Custom(_)) {
-            self.set_mastering_profile(MasteringProfile::Measurement)?;
-        }
+        self.apply_profile(source.master.profile.unwrap_or(self.base_profile))?;
         self.configure_admission(source);
         if let Some((updates, active)) = prepared {
             let generation = self.graph.as_ref().map_or(1, |g| g.generation + 1);
@@ -370,6 +385,13 @@ impl AudioMixer {
                 generation,
             });
             self.graph_sender.publish(active);
+            let _ = self.dry.exchange.compare_exchange(
+                RUNNING,
+                RELEASE,
+                Ordering::AcqRel,
+                Ordering::Acquire,
+            );
+            self.render_control().publish_plan();
         } else {
             let g = self.graph.as_mut().unwrap();
             g.graph = graph;

@@ -258,7 +258,12 @@ impl AudioMixer {
             master,
             realtime,
             voices: self.voice_totals().voices,
-            rollback: self.rollback,
+            rollback: AudioRollbackSnapshot {
+                duplicate_starts: self
+                    .rollback_duplicates
+                    .load(std::sync::atomic::Ordering::Acquire),
+                ..self.rollback
+            },
             acoustics: self.acoustics,
             music: self
                 .music

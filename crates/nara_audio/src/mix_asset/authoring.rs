@@ -28,22 +28,47 @@ pub(super) fn from_source_bytes(bytes: &[u8]) -> Result<AudioMixAsset, AudioMixE
 
 /// Registers the built-in path-independent `.audiomix.ron` importer for NAMX v1 products.
 pub fn register_audio_mix_importer(importers: &mut ImporterRegistry) -> Result<(), ImportError> {
-    importers.register_limited_path_independent_adapter_with_extensions(
-        AUDIO_MIX_IMPORTER,
-        "nara.audio-mix.graph.namx.v1",
-        MAX_AUDIO_MIX_SOURCE_BYTES,
-        AUDIO_MIX_EXTENSIONS,
-        |bytes, context| {
-            let mix = from_source_bytes(bytes).map_err(ImportError::adapter)?;
-            let cooked = mix.encode_cooked().map_err(ImportError::adapter)?;
-            Ok(ImportedBundle::primary_only(
-                context.source_id(),
-                NpakEntryKind::AudioMix,
-                cooked,
-                mix.audio_dependencies(),
-            ))
-        },
-    )
+    importers.register(MixImporter)
+}
+struct MixImporter;
+impl nara_asset::AssetImporter for MixImporter {
+    fn id(&self) -> &str {
+        AUDIO_MIX_IMPORTER
+    }
+    fn version(&self) -> &str {
+        "nara.audio-mix.graph.namx.v1"
+    }
+    fn source_limit(&self) -> usize {
+        MAX_AUDIO_MIX_SOURCE_BYTES
+    }
+    fn extensions(&self) -> &[&str] {
+        AUDIO_MIX_EXTENSIONS
+    }
+    fn uses_source_path(&self) -> bool {
+        false
+    }
+    fn import(
+        &self,
+        bytes: &[u8],
+        context: &nara_asset::ImportContext<'_>,
+    ) -> Result<ImportedBundle, ImportError> {
+        let mix = from_source_bytes(bytes).map_err(ImportError::adapter)?;
+        let cooked = mix.encode_cooked().map_err(ImportError::adapter)?;
+        Ok(ImportedBundle::primary_only(
+            context.source_id(),
+            NpakEntryKind::AudioMix,
+            cooked,
+            mix.audio_dependencies(),
+        ))
+    }
+    fn product_dependency_edges(
+        &self,
+        product: &nara_asset::ImportedProduct,
+    ) -> Result<Vec<nara_asset::AssetDependencyEdge>, ImportError> {
+        Ok(AudioMixAsset::from_cooked(&product.bytes)
+            .map_err(ImportError::adapter)?
+            .audio_edges())
+    }
 }
 
 pub(super) fn unique_map<'de, D, K, V>(deserializer: D) -> Result<BTreeMap<K, V>, D::Error>
