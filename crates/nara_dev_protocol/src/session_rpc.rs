@@ -81,6 +81,10 @@ impl SessionFence {
 
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 #[serde(tag = "method", rename_all = "snake_case", deny_unknown_fields)]
+#[allow(
+    clippy::large_enum_variant,
+    reason = "Keep the existing public Observe request constructor and wire shape"
+)]
 pub enum SessionRpcRequest {
     Observe(ObserveRequest),
     Run(RunRequest),
@@ -198,6 +202,8 @@ pub struct ObserveFilter {
     pub ai: Option<AiObserveQuery>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub causal: Option<CausalObserveQuery>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub perf: Option<Box<PerfQuery>>,
     pub limit: Option<usize>,
 }
 
@@ -1615,4 +1621,80 @@ pub mod wire {
         serde_json::from_slice(&frame.payload)
             .map_err(|error| io::Error::new(io::ErrorKind::InvalidData, error))
     }
+}
+
+#[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize)]
+#[serde(default, deny_unknown_fields)]
+pub struct PerfQuery {
+    pub frame_sequence: Option<u64>,
+    pub limit: Option<usize>,
+    pub budget: Option<nara_telemetry::PerfBudgetSpec>,
+    pub mode: Option<PerfMode>,
+}
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum PerfMode {
+    Summary,
+    Hitch,
+    Frame,
+    Cpu,
+    Gpu,
+    Budget,
+}
+#[derive(Clone, Debug, Serialize, Deserialize)]
+pub struct PerfObservation {
+    pub sample: nara_telemetry::FrameSample,
+    pub report: nara_telemetry::PerfBudgetReport,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub spans: Vec<nara_telemetry::SpanRecord>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub gpu_scopes: Vec<[u64; 4]>,
+}
+impl PerfObservation {
+    pub fn from_capture(c: &nara_telemetry::PerfCapture, q: &PerfQuery) -> Option<Self> {
+        let sample = *c
+            .frames
+            .iter()
+            .rev()
+            .find(|f| q.frame_sequence.is_none_or(|n| n == f.key.sequence))?;
+        let report = nara_telemetry::evaluate_budget(
+            c,
+            &q.budget
+                .clone()
+                .unwrap_or_else(nara_telemetry::PerfBudgetSpec::realtime),
+        );
+        Some(Self {
+            sample,
+            report,
+            spans: vec![],
+            gpu_scopes: vec![],
+        })
+    }
+}
+/// Preserve only typed, label-free profiler evidence through both trust boundaries.
+pub fn project_perf(value: &mut Value) {
+    let perf = value
+        .as_object_mut()
+        .and_then(|o| o.remove("profiler"))
+        .and_then(|v| serde_json::from_value::<PerfObservation>(v).ok());
+    project_causal(value);
+    if let Some(p) = perf {
+        value["profiler"] = serde_json::json!(p);
+    }
+}
+pub fn shrink_perf(data: &mut Value) -> bool {
+    for path in [
+        "/profiler/spans",
+        "/profiler/gpu_scopes",
+        "/profiler/report/hitches",
+        "/profiler/report/checks",
+    ] {
+        if let Some(v) = data.pointer_mut(path).and_then(Value::as_array_mut)
+            && !v.is_empty()
+        {
+            v.truncate(v.len() / 2);
+            return true;
+        }
+    }
+    false
 }

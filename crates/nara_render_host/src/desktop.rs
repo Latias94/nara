@@ -1032,6 +1032,8 @@ impl DesktopPresentationDriver {
                 }
             }
         }
+        #[cfg(feature = "gpu-resource-stats")]
+        let mut present_wait_ns = 0u64;
         let mut acquire_called = false;
         let mut acquire_errors = Vec::new();
         let mut image_retry_kind = RetryKind::Surface;
@@ -1061,7 +1063,13 @@ impl DesktopPresentationDriver {
                         let Some(surface) = &mut slot.surface else {
                             continue;
                         };
-                        match surface.acquire_owned(&context, owner, stamp) {
+                        match surface.acquire_owned(
+                            &context,
+                            owner,
+                            stamp,
+                            #[cfg(feature = "gpu-resource-stats")]
+                            &mut present_wait_ns,
+                        ) {
                             Ok(SurfaceAcquisition::Ready(frame)) if frame.extent() == extent => {
                                 acquired.push((id, extent, frame));
                             }
@@ -1131,7 +1139,12 @@ impl DesktopPresentationDriver {
                     };
                     let mode = acquired.present_mode();
                     let permit = acquired.permit();
-                    match acquired.present(&context, index) {
+                    match acquired.present_timed(
+                        &context,
+                        index,
+                        #[cfg(feature = "gpu-resource-stats")]
+                        &mut present_wait_ns,
+                    ) {
                         Ok(Some(stamp)) => {
                             #[cfg(all(feature = "timestamp-support", not(target_family = "wasm")))]
                             if let Some(stats) = &mut self.stats {
@@ -1164,6 +1177,27 @@ impl DesktopPresentationDriver {
                 #[cfg(all(feature = "timestamp-support", not(target_family = "wasm")))]
                 if let Some(stats) = &mut self.stats {
                     stats.record(renderer, presented.len());
+                }
+                #[cfg(feature = "gpu-resource-stats")]
+                {
+                    renderer.publish_submission(world, &output.report, false);
+                    nara_app::with_telemetry!(
+                        {
+                            if let Some(key) = output.report.frame_key
+                                && let Some(mut t) =
+                                    world.get_resource_mut::<nara_app::RuntimeTelemetry>()
+                            {
+                                t.presented(
+                                    key,
+                                    present_wait_ns,
+                                    (!presented.is_empty()).then(Instant::now),
+                                );
+                            }
+                        },
+                        {
+                            let _ = present_wait_ns;
+                        }
+                    );
                 }
                 let mut successes = Vec::new();
                 let mut published = false;

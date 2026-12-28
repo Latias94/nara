@@ -1,10 +1,11 @@
 use std::{
     collections::VecDeque,
-    fmt::Write,
     sync::{Arc, Mutex, MutexGuard},
 };
 
 use bevy_platform::time::Instant;
+#[cfg(not(feature = "telemetry"))]
+use std::fmt::Write;
 
 use super::GpuTraceSpan;
 
@@ -37,7 +38,10 @@ struct Recorder {
 
 #[derive(Default)]
 struct EventRing {
+    #[cfg(not(feature = "telemetry"))]
     events: VecDeque<String>,
+    #[cfg(feature = "telemetry")]
+    events: VecDeque<nara_telemetry::TraceEvent>,
     dropped: u64,
 }
 
@@ -139,26 +143,41 @@ impl ChromeTraceRecorder {
     }
 
     pub fn to_chrome_trace_json(&self) -> String {
-        let ring = lock(&self.0.events);
-        let mut output = String::from(r#"{"traceEvents":["#);
-        for (index, event) in ring.events.iter().enumerate() {
-            if index != 0 {
-                output.push(',');
-            }
-            output.push_str(event);
-        }
-        output.push_str(r#"],"displayTimeUnit":"ms"}"#);
-        output
+        let mut output = Vec::new();
+        self.export(&mut output).expect("writing to a vector");
+        String::from_utf8(output).expect("trace is UTF-8")
     }
-
+    fn export(&self, mut out: impl std::io::Write) -> std::io::Result<()> {
+        let ring = lock(&self.0.events);
+        #[cfg(feature = "telemetry")]
+        {
+            use nara_telemetry::TelemetrySink;
+            let mut sink = nara_telemetry::ChromeTrace::new(&mut out)?;
+            for event in &ring.events {
+                sink.consume(event)?;
+            }
+            sink.finish()
+        }
+        #[cfg(not(feature = "telemetry"))]
+        {
+            out.write_all(br#"{"traceEvents":["#)?;
+            for (i, event) in ring.events.iter().enumerate() {
+                if i != 0 {
+                    out.write_all(b",")?;
+                }
+                out.write_all(event.as_bytes())?;
+            }
+            out.write_all(br#"],"displayTimeUnit":"ms"}"#)?;
+            out.flush()
+        }
+    }
     #[cfg(not(target_family = "wasm"))]
     pub fn write_chrome_trace_json(
         &self,
         path: impl AsRef<std::path::Path>,
     ) -> std::io::Result<()> {
-        std::fs::write(path, self.to_chrome_trace_json())
+        self.export(std::io::BufWriter::new(std::fs::File::create(path)?))
     }
-
     fn record(&self, event: TraceEvent<'_>) {
         let mut ring = lock(&self.0.events);
         let cap = self.0.max_events;
@@ -168,7 +187,42 @@ impl ChromeTraceRecorder {
         }
         if cap > 0 {
             let tid = if event.gpu { 0 } else { cpu_tid() };
+            #[cfg(not(feature = "telemetry"))]
             ring.events.push_back(event.to_json(tid));
+            #[cfg(feature = "telemetry")]
+            {
+                use nara_telemetry::Argument as A;
+                ring.events.push_back(nara_telemetry::TraceEvent {
+                    name: event.name.to_owned(),
+                    cat: event.category.to_owned(),
+                    ph: if event.duration_us.is_some() {
+                        'X'
+                    } else {
+                        'C'
+                    },
+                    pid: 1,
+                    tid,
+                    ts: event.start_us,
+                    dur: event.duration_us,
+                    args: event
+                        .args
+                        .iter()
+                        .map(|&(name, v)| {
+                            (
+                                name.to_owned(),
+                                match v {
+                                    TraceValue::Null => A::Null,
+                                    TraceValue::Bool(x) => A::Bool(x),
+                                    TraceValue::Text(x) => A::Text(x.into()),
+                                    TraceValue::Number(x) => A::Number(x),
+                                    TraceValue::Unsigned(x) => A::Unsigned(x),
+                                    TraceValue::Signed(x) => A::Signed(x),
+                                },
+                            )
+                        })
+                        .collect(),
+                });
+            }
         }
     }
 }
@@ -182,6 +236,7 @@ struct TraceEvent<'a> {
     args: &'a [(&'a str, TraceValue<'a>)],
 }
 
+#[cfg(not(feature = "telemetry"))]
 impl TraceEvent<'_> {
     fn to_json(&self, tid: u32) -> String {
         let mut output = String::from(r#"{"name":"#);
@@ -227,6 +282,7 @@ impl TraceEvent<'_> {
     }
 }
 
+#[cfg(not(feature = "telemetry"))]
 fn write_string(output: &mut String, value: &str) {
     output.push('"');
     for character in value.chars() {

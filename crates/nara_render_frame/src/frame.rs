@@ -70,6 +70,12 @@ impl RenderPresentationStamp {
 }
 
 impl RenderFrameSourceGeneration {
+    pub const fn independent_generation(self) -> Option<u64> {
+        match self.0 {
+            RenderFrameSourceKind::Independent(n) => Some(n),
+            _ => None,
+        }
+    }
     /// Allocates one non-reused process-local stream without constructing a gameplay Runtime.
     pub fn try_acquire() -> Option<Self> {
         NEXT_RENDER_SOURCE

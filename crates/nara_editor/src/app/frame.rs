@@ -44,25 +44,27 @@ impl EditorApp {
             return;
         };
         let stats = self.viewport.stats();
-        let (used, reserved) = stats.residency.map_or((0.0, 0.0), |snapshot| {
-            const MB: f32 = 1024.0 * 1024.0;
-            (
-                snapshot.active_bytes as f32 / MB,
-                snapshot.reserved_bytes as f32 / MB,
-            )
-        });
         let mut sample = ProfilerFrameSample {
             cpu_work_ms: started.elapsed().as_secs_f32() * 1000.0,
             source: nara_editor_core::ProfilerSource::EditorViewport,
             entities: ws.session().preview_scene().entities.len(),
             draw_calls: stats.draw_calls,
             uploaded_bytes: stats.last_work.total_uploaded_bytes,
-            vram_used_mb: used,
-            vram_budget_mb: reserved,
+            evidence: nara_telemetry::FrameSample {
+                entity_count: nara_telemetry::Measurement::Measured(
+                    ws.session().preview_scene().entities.len() as u64,
+                ),
+                draw_calls: nara_telemetry::Measurement::Measured(stats.draw_calls as u64),
+                uploaded_bytes: nara_telemetry::Measurement::Measured(
+                    stats.last_work.total_uploaded_bytes,
+                ),
+                ..Default::default()
+            },
             gpu_recoveries: stats.gpu_recoveries,
             ..Default::default()
         };
-        self.viewport.sample_gpu(&mut sample);
+        self.viewport
+            .sample_gpu(&mut sample, &mut self.console_panel.profiler);
         self.console_panel.pending = Some(sample);
     }
     pub(super) fn presented_viewport(&mut self) {
@@ -78,7 +80,15 @@ impl EditorApp {
                 sample.present_interval_ms =
                     Some(now.duration_since(previous).as_secs_f32() * 1000.);
             }
+            let source = panel.profiler.source();
             panel.profiler.push(sample);
+            if self
+                .workspace
+                .as_ref()
+                .is_some_and(|ws| ws.status.is_playing())
+            {
+                panel.profiler.select(source);
+            }
         }
     }
 
@@ -761,6 +771,23 @@ impl EditorApp {
                         }
                     }
                     CONSOLE => {
+                        if let Some(p) = ws.take_play_perf() {
+                            self.console_panel.profiler.push(ProfilerFrameSample {
+                                source: nara_editor_core::ProfilerSource::PlayProcess,
+                                simulation_paused: p.paused,
+                                evidence: p.frame(),
+                                cpu_work_ms: p.cpu.value().map_or(f32::NAN, |x| *x as f32 / 1e6),
+                                gpu_ms: p.gpu.value().map(|x| *x as f32 / 1e6),
+                                gpu_timestamps_supported: !matches!(
+                                    p.gpu,
+                                    nara_telemetry::Measurement::Unavailable(_)
+                                        | nara_telemetry::Measurement::Disabled
+                                ),
+                                present_interval_ms: p.interval.value().map(|x| *x as f32 / 1e6),
+                                ..Default::default()
+                            });
+                        }
+
                         self.console_panel
                             .sync(&mut ui.store, ws, self.console_floating, force)
                     }

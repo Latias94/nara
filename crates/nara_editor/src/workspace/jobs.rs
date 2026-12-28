@@ -145,8 +145,21 @@ impl Logs {
         }
     }
 }
+impl super::Workspace {
+    pub(crate) fn take_play_perf(&self) -> Option<nara_editor_core::play::PerfSummaryV2> {
+        self.job
+            .as_ref()?
+            .worker
+            .output
+            .perf
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .take()
+    }
+}
 #[derive(Default)]
 struct Output {
+    perf: Mutex<Option<nara_editor_core::play::PerfSummaryV2>>,
     logs: Mutex<Logs>,
     wake_pending: AtomicBool,
 }
@@ -246,7 +259,22 @@ impl Job {
             }
 
             let delivered = deliver_controls(&controls, messages, |control| play.control(control));
-            let state = match play.poll(|line| process_line(messages, line)) {
+            let session = play.local_session_id();
+            let state = match play.poll_with_channel_frames(
+                |line| process_line(messages, line),
+                |frame| {
+                    if let Some(mut sample) = nara_editor_core::play::PerfSummaryV2::decode(&frame)
+                    {
+                        sample.key.session_epoch = session;
+                        *messages
+                            .output
+                            .perf
+                            .lock()
+                            .unwrap_or_else(PoisonError::into_inner) = Some(sample);
+                        messages.notify();
+                    }
+                },
+            ) {
                 Ok(state) => state,
                 Err(error) => break Err(error.into()),
             };

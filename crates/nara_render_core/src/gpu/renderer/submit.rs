@@ -347,7 +347,15 @@ impl Renderer {
         let profiling = world.get_resource::<crate::gpu::GpuProfilerConfig>();
         #[cfg(feature = "timestamp-support")]
         let mut timing = active_jobs.first().and_then(|(frame, _)| {
-            let pass_profiling = profiling.is_some_and(|config| config.pass_profiling);
+            let pass_profiling = profiling.is_some_and(|config| config.pass_profiling)
+                || nara_app::with_telemetry!(
+                    {
+                        world
+                            .get_resource::<nara_app::RuntimeTelemetry>()
+                            .is_some_and(|t| t.frame.is_some())
+                    },
+                    false
+                );
             #[cfg(feature = "render-diagnostics")]
             let pass_profiling = pass_profiling
                 || world
@@ -590,6 +598,8 @@ impl Renderer {
                 }
                 self.resources.stage_target(frame.packet.temporal_target());
                 targets.push(TargetReport {
+                    #[cfg(feature = "gpu-resource-stats")]
+                    frame_key: frame.frame_key,
                     views: frame.packet.views().len(),
                     packet: frame.packet,
                     image_output: target.is_none().then(|| images.len() - 1),
@@ -721,6 +731,11 @@ impl Renderer {
                     .saturating_add(context.take_compute_buffer_creations());
             }
             Ok(RenderReport {
+                #[cfg(feature = "gpu-resource-stats")]
+                frame_key: targets
+                    .first()
+                    .and_then(|t| t.frame_key)
+                    .filter(|k| targets.iter().all(|t| t.frame_key == Some(*k))),
                 ticket,
                 submission,
                 work,

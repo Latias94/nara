@@ -1,0 +1,161 @@
+use crate::*;
+use std::collections::{HashMap, VecDeque};
+#[cfg_attr(
+    feature = "serde",
+    derive(serde::Serialize, serde::Deserialize),
+    serde(rename_all = "snake_case")
+)]
+#[derive(Debug, Clone, PartialEq, Eq, Copy)]
+pub enum ClockAlignment {
+    RelativeOnly,
+    EstimatedSubmission,
+    Calibrated,
+}
+#[cfg_attr(
+    feature = "serde",
+    derive(serde::Serialize, serde::Deserialize),
+    serde(rename_all = "snake_case")
+)]
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct GpuScope {
+    pub index: u16,
+    pub parent: Option<u16>,
+    pub name: String,
+    pub start_ns: u64,
+    pub duration_ns: u64,
+}
+#[cfg_attr(
+    feature = "serde",
+    derive(serde::Serialize, serde::Deserialize),
+    serde(rename_all = "snake_case")
+)]
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct GpuPassTree {
+    pub ticket: SubmissionTicket,
+    pub frame_key: FrameKey,
+    pub gpu_duration_ns: Measurement<u64>,
+    pub scopes: Vec<GpuScope>,
+    pub dropped_scopes: u32,
+    pub alignment: ClockAlignment,
+}
+impl GpuPassTree {
+    pub fn exclusive_ns(&self, index: u16) -> Option<u64> {
+        let parent = self.scopes.iter().find(|s| s.index == index)?;
+        let end = parent.start_ns.checked_add(parent.duration_ns)?;
+        let mut spans = Vec::new();
+        for child in self.scopes.iter().filter(|s| s.parent == Some(index)) {
+            spans.push((
+                child.start_ns.max(parent.start_ns),
+                child.start_ns.checked_add(child.duration_ns)?.min(end),
+            ));
+        }
+        spans.sort_unstable();
+        let mut next = parent.start_ns;
+        let mut exclusive = parent.duration_ns;
+        for (start, stop) in spans {
+            exclusive -= stop.saturating_sub(start.max(next));
+            next = next.max(stop);
+        }
+        Some(exclusive)
+    }
+}
+#[derive(Debug, Clone)]
+pub struct Completion {
+    pub frame: FrameKey,
+    pub ticket: SubmissionTicket,
+    pub targets: Vec<u64>,
+    pub duration: Measurement<u64>,
+}
+type Key = (u64, SubmissionTicket);
+#[derive(Debug)]
+pub struct SubmissionCorrelator {
+    capacity: usize,
+    pending: HashMap<Key, (FrameKey, Vec<u64>)>,
+    recent: HashMap<Key, Completion>,
+    order: VecDeque<Key>,
+    stream: VecDeque<Completion>,
+    pub rejected: u64,
+    pub dropped: u64,
+}
+impl SubmissionCorrelator {
+    pub fn new(capacity: usize) -> Self {
+        Self {
+            capacity,
+            pending: HashMap::new(),
+            recent: HashMap::new(),
+            order: VecDeque::new(),
+            stream: VecDeque::new(),
+            rejected: 0,
+            dropped: 0,
+        }
+    }
+    pub fn register(
+        &mut self,
+        frame: FrameKey,
+        ticket: SubmissionTicket,
+        targets: &[u64],
+    ) -> Measurement<u64> {
+        let key = (frame.session_epoch, ticket);
+        if self.pending.contains_key(&key) || self.recent.contains_key(&key) {
+            self.rejected += 1;
+            return Measurement::Unavailable(ReasonCode::InvalidSample);
+        }
+        if self.pending.len() >= self.capacity || targets.len() > 256 {
+            self.dropped += 1;
+            return Measurement::Overflowed(ReasonCode::SlotExhausted);
+        }
+        self.pending.insert(key, (frame, targets.to_vec()));
+        Measurement::Pending
+    }
+    pub fn complete(
+        &mut self,
+        session: u64,
+        ticket: SubmissionTicket,
+        duration: Measurement<u64>,
+    ) -> Option<FrameKey> {
+        let key = (session, ticket);
+        if duration == Measurement::Pending {
+            return None;
+        }
+        let Some((frame, targets)) = self.pending.remove(&key) else {
+            self.rejected += 1;
+            return None;
+        };
+        let record = Completion {
+            frame,
+            ticket,
+            targets,
+            duration,
+        };
+        if self.stream.len() == self.capacity {
+            self.stream.pop_front();
+            self.dropped += 1;
+        }
+        if self.order.len() == self.capacity
+            && let Some(old) = self.order.pop_front()
+        {
+            self.recent.remove(&old);
+        }
+        self.order.push_back(key);
+        self.stream.push_back(record.clone());
+        self.recent.insert(key, record);
+        Some(frame)
+    }
+    pub fn expire_epoch(&mut self, session: u64, epoch: u64) {
+        let keys: Vec<_> = self
+            .pending
+            .keys()
+            .filter(|(s, t)| *s == session && t.epoch == epoch)
+            .copied()
+            .collect();
+        for (s, t) in keys {
+            self.complete(s, t, Measurement::Expired(ReasonCode::EpochReplaced));
+        }
+    }
+    pub fn lookup(&self, session: u64, ticket: SubmissionTicket) -> Option<&Completion> {
+        self.recent.get(&(session, ticket))
+    }
+    pub fn drain_completed(&mut self) -> impl Iterator<Item = Completion> + '_ {
+        self.stream.drain(..)
+    }
+}

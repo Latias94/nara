@@ -1,4 +1,5 @@
 //! Rolling viewport telemetry. Statistics are computed only when requested.
+use nara_telemetry::*;
 use std::collections::VecDeque;
 
 const CAPACITY: usize = 240;
@@ -24,6 +25,9 @@ impl ProfilerSource {
 }
 #[derive(Clone, Debug, Default, PartialEq)]
 pub struct ProfilerFrameSample {
+    pub evidence: FrameSample,
+    pub ticket: Option<SubmissionTicket>,
+    pub simulation_paused: bool,
     pub source: ProfilerSource,
     pub cpu_work_ms: f32,
     pub present_interval_ms: Option<f32>,
@@ -81,14 +85,23 @@ pub struct ProfilerBar {
 }
 
 #[derive(Debug)]
-pub struct ProfilerHistory {
+pub struct ProfilerState {
+    other: VecDeque<ProfilerFrameSample>,
+    source: ProfilerSource,
+    revision: u64,
+    sequence: u64,
     frames: VecDeque<ProfilerFrameSample>,
     paused: bool,
 }
 
-impl Default for ProfilerHistory {
+pub type ProfilerHistory = ProfilerState;
+impl Default for ProfilerState {
     fn default() -> Self {
         Self {
+            other: VecDeque::with_capacity(CAPACITY),
+            source: ProfilerSource::default(),
+            revision: 0,
+            sequence: 0,
             frames: VecDeque::with_capacity(CAPACITY),
             paused: false,
         }
@@ -115,24 +128,95 @@ fn mean(samples: &[f32]) -> f32 {
     (samples.iter().copied().map(f64::from).sum::<f64>() / samples.len() as f64) as f32
 }
 
-// Nearest rank always selects an observed frame.
-fn percentile(sorted: &[f32], percent: usize) -> f32 {
-    sorted[(percent * sorted.len()).div_ceil(100) - 1]
-}
-
-impl ProfilerHistory {
+impl ProfilerState {
+    pub fn select(&mut self, source: ProfilerSource) {
+        if !self.paused && source != self.source {
+            std::mem::swap(&mut self.frames, &mut self.other);
+            self.source = source;
+        }
+    }
+    pub fn source(&self) -> ProfilerSource {
+        self.source
+    }
+    pub fn revision(&self) -> u64 {
+        self.revision
+    }
+    pub fn latest(&self) -> Option<&ProfilerFrameSample> {
+        self.frames.back()
+    }
+    pub fn capture(&self) -> PerfCapture {
+        PerfCapture {
+            capture_id: self
+                .frames
+                .back()
+                .map_or(0, |s| s.evidence.key.session_epoch),
+            revision: self.revision,
+            frames: self.frames.iter().map(|s| s.evidence).collect(),
+        }
+    }
+    pub fn budget(&self, spec: &PerfBudgetSpec) -> PerfBudgetReport {
+        evaluate_budget(&self.capture(), spec)
+    }
+    pub fn patch_gpu(
+        &mut self,
+        session: u64,
+        ticket: SubmissionTicket,
+        duration: Measurement<u64>,
+        passes: Vec<GpuPassTimingSample>,
+    ) -> bool {
+        if self.paused || duration.is_pending() {
+            return false;
+        }
+        let Some(sample) = self.frames.iter_mut().chain(&mut self.other).find(|s| {
+            s.source == ProfilerSource::EditorViewport
+                && s.evidence.key.session_epoch == session
+                && s.ticket == Some(ticket)
+                && s.evidence.gpu_ns == Measurement::Pending
+        }) else {
+            return false;
+        };
+        sample.evidence.gpu_ns = duration;
+        sample.gpu_ms = duration.value().map(|v| *v as f32 / 1e6);
+        sample.gpu_passes = passes;
+        self.revision += 1;
+        true
+    }
     pub fn push(&mut self, mut sample: ProfilerFrameSample) {
         if self.paused {
             return;
         }
-        sample.cpu_work_ms = nonnegative(sample.cpu_work_ms);
+        self.select(sample.source);
+        self.sequence += 1;
+        self.revision += 1;
+        let f = &mut sample.evidence;
+        let synthesize = f.key.sequence == 0;
+        if synthesize {
+            f.key.sequence = self.sequence;
+            f.key.source = match sample.source {
+                ProfilerSource::EditorViewport => {
+                    FrameSource::EditorViewport(sample.gpu_recoveries)
+                }
+                ProfilerSource::PlayProcess => FrameSource::Runtime(0),
+            };
+        }
         if self
             .frames
             .back()
-            .is_some_and(|last| last.source != sample.source)
+            .is_some_and(|s| s.evidence.key.session_epoch != f.key.session_epoch)
         {
-            self.clear();
+            self.frames.clear();
         }
+        if let Some(i) = self.frames.iter().position(|s| s.evidence.key == f.key) {
+            self.frames.remove(i);
+        }
+        if synthesize
+            && f.cpu_work_ns == Measurement::default()
+            && sample.cpu_work_ms.is_finite()
+            && sample.cpu_work_ms >= 0.
+        {
+            f.cpu_work_ns = Measurement::Measured((sample.cpu_work_ms as f64 * 1e6).round() as u64);
+        }
+        sample.cpu_work_ms = nonnegative(sample.cpu_work_ms);
         sample.present_interval_ms = sample
             .present_interval_ms
             .filter(|ms| *ms > 0.0 && *ms <= 500.0);
@@ -144,6 +228,17 @@ impl ProfilerHistory {
         sample
             .gpu_passes
             .retain(|pass| pass.gpu_ms.is_finite() && pass.gpu_ms >= 0.0);
+        if let Some(ms) = sample.present_interval_ms
+            && f.present_interval_ns.value().is_none()
+        {
+            f.present_interval_ns = Measurement::Measured((ms as f64 * 1e6).round() as u64);
+        }
+        if let Some(ms) = sample.gpu_ms
+            && synthesize
+            && f.gpu_ns == Measurement::default()
+        {
+            f.gpu_ns = Measurement::Measured((ms as f64 * 1e6).round() as u64);
+        }
         sample.vram_used_mb = nonnegative(sample.vram_used_mb);
         sample.vram_budget_mb = nonnegative(sample.vram_budget_mb);
         if self.len() == CAPACITY {
@@ -165,12 +260,12 @@ impl ProfilerHistory {
             .collect();
         present.sort_unstable_by(f32::total_cmp);
         let avg_present_ms = (!present.is_empty()).then(|| mean(&present));
-        let mut timed = self
+        let timed = self
             .frames
             .iter()
             .rev()
             .take_while(|s| s.gpu_timestamps_supported);
-        let mut gpu: Vec<_> = timed.clone().filter_map(|s| s.gpu_ms).collect();
+        let mut gpu: Vec<_> = timed.filter_map(|s| s.gpu_ms).collect();
         cpu.sort_unstable_by(f32::total_cmp);
         gpu.sort_unstable_by(f32::total_cmp);
         let avg_cpu_ms = mean(&cpu);
@@ -178,21 +273,18 @@ impl ProfilerHistory {
             sample_count: cpu.len(),
             source: last.source,
             avg_present_ms,
-            p95_present_ms: (!present.is_empty()).then(|| percentile(&present, 95)),
+            p95_present_ms: (!present.is_empty()).then(|| percentile(&present, 95).unwrap()),
             measured_fps: avg_present_ms.map(|ms| ratio(1000.0, ms)),
             gpu_timestamps_supported: last.gpu_timestamps_supported,
-            gpu_passes: timed
-                .find(|s| !s.gpu_passes.is_empty())
-                .map(|s| s.gpu_passes.clone())
-                .unwrap_or_default(),
+            gpu_passes: last.gpu_passes.clone(),
             avg_cpu_ms,
-            p50_cpu_ms: percentile(&cpu, 50),
-            p95_cpu_ms: percentile(&cpu, 95),
-            p99_cpu_ms: percentile(&cpu, 99),
+            p50_cpu_ms: percentile(&cpu, 50).unwrap(),
+            p95_cpu_ms: percentile(&cpu, 95).unwrap(),
+            p99_cpu_ms: percentile(&cpu, 99).unwrap(),
             max_cpu_ms: cpu[cpu.len() - 1],
             cpu_headroom_fps: ratio(1000.0, avg_cpu_ms),
             avg_gpu_ms: (!gpu.is_empty()).then(|| mean(&gpu)),
-            p95_gpu_ms: (!gpu.is_empty()).then(|| percentile(&gpu, 95)),
+            p95_gpu_ms: (!gpu.is_empty()).then(|| percentile(&gpu, 95).unwrap()),
             latest_entities: last.entities,
             latest_draw_calls: last.draw_calls,
             latest_uploaded_bytes: last.uploaded_bytes,
@@ -245,6 +337,8 @@ impl ProfilerHistory {
 
     pub fn clear(&mut self) {
         self.frames.clear();
+        self.other.clear();
+        self.revision += 1;
     }
 
     #[must_use]
@@ -393,4 +487,85 @@ mod tests {
         assert_eq!(s.p95_gpu_ms, None);
         assert!(s.gpu_passes.is_empty());
     }
+}
+
+#[cfg(test)]
+#[test]
+fn keyed_evidence_preserves_disabled_and_failed_readbacks() {
+    let mut history = ProfilerState::default();
+    let ticket = SubmissionTicket {
+        epoch: 4,
+        serial: 20,
+    };
+    history.push(ProfilerFrameSample {
+        ticket: Some(ticket),
+        evidence: FrameSample {
+            key: FrameKey {
+                session_epoch: 7,
+                sequence: 1,
+                source: FrameSource::EditorViewport(1),
+            },
+            cpu_work_ns: Measurement::Disabled,
+            gpu_ns: Measurement::Pending,
+            ..Default::default()
+        },
+        ..Default::default()
+    });
+    assert_eq!(
+        history.budget(&PerfBudgetSpec::realtime()).verdict,
+        BudgetVerdict::InsufficientEvidence
+    );
+    assert!(!history.patch_gpu(7, ticket, Measurement::Pending, vec![]));
+    let failed = Measurement::Unavailable(ReasonCode::MapFailed);
+    assert!(history.patch_gpu(7, ticket, failed, vec![]));
+    assert_eq!(history.latest().unwrap().evidence.gpu_ns, failed);
+    assert!(!history.patch_gpu(7, ticket, Measurement::Measured(0), vec![]));
+}
+
+#[cfg(test)]
+#[test]
+fn editor_delayed_gpu_patch_and_canonical_perf_parity() {
+    use nara_dev_protocol::session_rpc::{PerfObservation, PerfQuery};
+    let mut h = ProfilerState::default();
+    let ticket = SubmissionTicket {
+        epoch: 5,
+        serial: 7,
+    };
+    let key = FrameKey {
+        session_epoch: 8,
+        source: FrameSource::EditorViewport(2),
+        sequence: 81,
+    };
+    h.push(ProfilerFrameSample {
+        cpu_work_ms: 3.,
+        gpu_timestamps_supported: true,
+        evidence: FrameSample {
+            key,
+            gpu_ns: Measurement::Pending,
+            ..Default::default()
+        },
+        ticket: Some(ticket),
+        ..Default::default()
+    });
+    h.push(ProfilerFrameSample {
+        source: ProfilerSource::PlayProcess,
+        ..Default::default()
+    });
+    assert!(!h.patch_gpu(9, ticket, Measurement::Measured(42), vec![]));
+    assert!(h.patch_gpu(8, ticket, Measurement::Measured(42), vec![]));
+    assert_eq!(h.len(), 1);
+    h.select(ProfilerSource::EditorViewport);
+    assert_eq!(
+        h.latest().unwrap().evidence.gpu_ns,
+        Measurement::Measured(42)
+    );
+    let spec = PerfBudgetSpec::realtime();
+    let c = h.capture();
+    let mcp = PerfObservation::from_capture(&c, &PerfQuery::default()).unwrap();
+    assert_eq!(mcp.report, h.budget(&spec));
+    assert_eq!(mcp.report, evaluate_budget(&c, &spec));
+    let rev = h.revision();
+    h.clear();
+    assert!(h.revision() > rev);
+    assert!(!h.patch_gpu(8, ticket, Measurement::Measured(5), vec![]));
 }

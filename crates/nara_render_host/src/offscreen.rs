@@ -901,6 +901,9 @@ impl OffscreenRunner {
         let observation = self.runtime.with_driver_scope(|scope| {
             scope.with_world_mut(|world| {
                 frame.finish(world, validated.is_ok());
+                #[cfg(feature = "gpu-resource-stats")]
+                self.renderer
+                    .publish_submission(world, &output.report, true);
                 self.renderer.publish_telemetry(world)
             })
         })?;
@@ -938,6 +941,9 @@ impl OffscreenRunner {
             self.publish_diagnostics(&output, primary)?;
         }
         if cfg!(feature = "gpu-resource-stats") && steady && self.config.collect_timings {
+            if self.samples.cpu.len() >= 100_000 {
+                self.clear_timings();
+            }
             self.samples.cpu.push(elapsed);
             #[cfg(feature = "timestamp-support")]
             self.samples

@@ -25,7 +25,6 @@ mod bridge;
 use bridge::BridgeDispatch;
 pub use bridge::{LiveBoundary, LiveBridgePlugin, LiveSamplePhase};
 
-const TELEMETRY_INTERVAL: Duration = Duration::from_millis(250);
 const FINAL_REPLY_TIMEOUT: Duration = Duration::from_secs(1);
 
 #[derive(Debug, thiserror::Error)]
@@ -107,7 +106,7 @@ struct PlayProtocol<'channel> {
     bridge_opened: bool,
     pending: Option<PendingControl>,
     reply: Option<(u64, DevControlEvent)>,
-    next_telemetry: Instant,
+    perf: nara_dev_protocol::dev_channel::PerfPublisher,
     bridge: BridgeDispatch,
 }
 
@@ -119,7 +118,7 @@ impl<'channel> PlayProtocol<'channel> {
             bridge_opened: false,
             pending: None,
             reply: None,
-            next_telemetry: Instant::now(),
+            perf: Default::default(),
             bridge: BridgeDispatch::default(),
         }
     }
@@ -187,10 +186,12 @@ impl<'channel> PlayProtocol<'channel> {
         let Some(channel) = self.channel else {
             return Ok(());
         };
-        let now = Instant::now();
-        if self.ready && (stepped || now >= self.next_telemetry) {
-            report_telemetry(session.runtime(), channel.sender()).map_err(ChannelError::from)?;
-            self.next_telemetry = now + TELEMETRY_INTERVAL;
+        if self.ready {
+            self.perf
+                .flush(channel.sender())
+                .map_err(ChannelError::from)?;
+            report_telemetry(session.runtime(), channel.sender(), &mut self.perf, stepped)
+                .map_err(ChannelError::from)?;
         }
         for _ in 0..8 {
             let (_, control_pending) = session.bridge_control();
@@ -210,7 +211,15 @@ impl<'channel> PlayProtocol<'channel> {
                     break;
                 }
             } else if self.ready {
-                if self.bridge.handles(&frame) {
+                if frame.topic == nara_dev_protocol::dev_channel::DETAIL_TOPIC {
+                    self.perf.request(&frame, || {
+                        session
+                            .runtime()
+                            .world()
+                            .get_resource::<nara_app::RuntimeTelemetry>()
+                            .map(|t| t.capture())
+                    });
+                } else if self.bridge.handles(&frame) {
                     self.bridge.dispatch(session, frame, channel.sender())?;
                 } else if frame.topic == TOPIC_BRIDGE && frame.kind == DevFrameKind::Request {
                     let unavailable = bridge::BridgeReplyError::Unavailable.ack(&frame);
@@ -275,7 +284,16 @@ impl<'channel> PlayProtocol<'channel> {
                     if progress == WinitRunProgress::Running {
                         session.set_control_flow(WinitControlFlow::Poll)?;
                     }
-                    DevControlEvent::Running
+                    if session
+                        .runtime()
+                        .world()
+                        .get_resource::<nara_app::RuntimeTimeSettings>()
+                        .is_some_and(|s| s.paused())
+                    {
+                        DevControlEvent::ResumedPolicyPaused
+                    } else {
+                        DevControlEvent::Running
+                    }
                 }
                 DevControlCommand::StepFixed { ticks: 1 } => DevControlEvent::Stepped,
                 DevControlCommand::Stop => DevControlEvent::Stopped,
@@ -341,7 +359,12 @@ fn runtime_control(command: &DevControlCommand) -> Option<RuntimeControl> {
     })
 }
 
-fn report_telemetry(runtime: &RuntimeInstance, sender: &DevChannelSender) -> io::Result<()> {
+fn report_telemetry(
+    runtime: &RuntimeInstance,
+    sender: &DevChannelSender,
+    perf: &mut nara_dev_protocol::dev_channel::PerfPublisher,
+    step: bool,
+) -> io::Result<()> {
     let world = runtime.world();
     let real = world
         .get_resource::<RealTime>()
@@ -353,11 +376,11 @@ fn report_telemetry(runtime: &RuntimeInstance, sender: &DevChannelSender) -> io:
         paused: runtime.state() == RuntimeState::Paused,
         frame_dt_ms: real.delta.as_secs_f32() * 1_000.0,
     };
-    match sender.send_frame(sample.into_frame()) {
-        Ok(_) => Ok(()),
-        Err(error) if error.kind() == io::ErrorKind::WouldBlock => Ok(()),
-        Err(error) => Err(error),
-    }
+    perf.publish(sender, sample, step, || {
+        world
+            .get_resource::<nara_app::RuntimeTelemetry>()
+            .map(|t| t.capture())
+    })
 }
 
 fn disconnected(error: &io::Error) -> bool {

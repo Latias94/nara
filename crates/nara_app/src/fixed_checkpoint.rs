@@ -521,6 +521,10 @@ impl App {
         let frame = time::get::<RealTime>(&self.world)?.frame;
         let mut fixed = *time::get::<FixedTime>(&self.world)?;
         fixed.begin_simulation(delta, steps)?;
+        #[cfg(feature = "telemetry")]
+        let started_at = bevy_platform::time::Instant::now();
+        #[cfg(feature = "telemetry")]
+        crate::RuntimeTelemetry::open(&mut self.world);
         let host_exit = std::mem::take(&mut *time::get_mut::<AppExitRequests>(&mut self.world)?);
         let result = (|| {
             for _ in 0..steps.get() {
@@ -543,6 +547,8 @@ impl App {
             .get_resource_mut::<AppExitRequests>()
             .and_then(|mut resource| std::mem::replace(&mut *resource, host_exit).requested());
         let status = fixed.finish_simulation(frame);
+        #[cfg(feature = "telemetry")]
+        crate::RuntimeTelemetry::finish(&mut self.world, started_at);
         *time::get_mut::<FixedTime>(&mut self.world)? = fixed;
         self.world.clear_trackers();
         result?;

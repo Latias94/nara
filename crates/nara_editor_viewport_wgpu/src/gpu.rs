@@ -10,8 +10,8 @@ use nara_editor_gizmo::{
 use nara_render_2d::gpu::SpriteTilePass;
 use nara_render_core::gpu::{
     DEFAULT_GPU_TIMEOUT, FrameReadback, GpuContext, GpuResidencySnapshot, GpuTimingState,
-    PlatformTier, RenderInput, RenderReport, Renderer, TextureCacheStats, WgpuImageOutput,
-    WgpuRenderError, default_memory_hints_for_tier, request_native_device_raw,
+    PlatformTier, RenderInput, RenderReport, Renderer, SubmissionTicket, TextureCacheStats,
+    WgpuImageOutput, WgpuRenderError, default_memory_hints_for_tier, request_native_device_raw,
     resolve_device_limits,
 };
 use nara_render_host::encode_rgba8_png;
@@ -72,9 +72,14 @@ pub struct RenderedFrame {
     pub report: RenderReport,
     pub texture_cache: TextureCacheStats,
     pub residency: Option<GpuResidencySnapshot>,
+    pub sample_age_frames: u32,
 }
 
 pub struct ViewportGpuTiming {
+    pub session_epoch: u64,
+    pub epoch: u64,
+    pub serial: u64,
+    pub duration_ns: u64,
     pub frame_ms: Option<f32>,
     pub passes: Vec<nara_app::profiling::GpuTraceSpan>,
 }
@@ -96,8 +101,11 @@ pub struct ViewportGpu {
     renderer: Renderer,
     timestamps: bool,
     trace: nara_app::profiling::ChromeTraceRecorder,
-    // Match delayed timestamp readbacks to their original submission tickets.
-    reports: std::collections::VecDeque<(u64, RenderReport)>,
+    residency: Option<GpuResidencySnapshot>,
+    age: u32,
+    session_epoch: u64,
+    // Retain only the submission identity, never the frame packet or its resources.
+    reports: std::collections::VecDeque<(u64, SubmissionTicket)>,
     #[cfg(feature = "scene-preview")]
     overlay: OverlayState,
     #[cfg(feature = "scene-preview")]
@@ -131,10 +139,13 @@ impl ViewportGpu {
             #[cfg(feature = "scene-preview")]
             spatial_overlay_active: false,
             gpu,
-            renderer,
             timestamps: false,
             trace: nara_app::profiling::ChromeTraceRecorder::new(0),
+            residency: None,
+            age: 0,
+            session_epoch: renderer.context().epoch().get(),
             reports: Default::default(),
+            renderer,
             #[cfg(feature = "scene-preview")]
             overlay,
         })
@@ -144,39 +155,50 @@ impl ViewportGpu {
         self.timestamps
     }
 
-    pub fn retain_report(&mut self, frame_index: u64, report: RenderReport) {
+    pub fn retain_report(&mut self, _frame_index: u64, report: RenderReport) {
         if self.timestamps {
-            // Limit retention even if a driver stops delivering readbacks.
-            if self.reports.len() >= 8 {
+            // Match the editor history capacity even if readbacks stall.
+            if self.reports.len() >= 240 {
                 self.reports.pop_front();
             }
-            self.reports.push_back((frame_index, report));
+            self.reports
+                .push_back((self.session_epoch, report.ticket.ticket()));
         }
     }
 
+    /// Retire a failed readback without consuming any pending or successful tickets.
+    pub fn take_failed_timing(&mut self) -> Option<(u64, SubmissionTicket)> {
+        let index = self.reports.iter().position(|&(session, id)| {
+            let state = self.renderer.timing_status(id);
+            session == self.session_epoch && !state.is_pending() && state.value().is_none()
+        })?;
+        self.reports.remove(index)
+    }
+
     pub fn sample_gpu(&mut self) -> Option<ViewportGpuTiming> {
-        if !self.timestamps {
-            return None;
-        }
-        let passes = self.renderer.latest_gpu_trace_spans(&self.trace);
-        let frame = passes.first()?.frame_index;
-        let index = self.reports.iter().position(|(id, _)| *id == frame)?;
-        let mut budget = nara_app::profiling::RuntimeBudgetSnapshot {
-            frame_index: frame,
-            ..Default::default()
-        };
-        if !matches!(
-            self.renderer
-                .populate_gpu_budget(&mut budget, &self.reports[index].1),
-            GpuTimingState::Collected
-        ) {
-            return None;
-        }
-        self.reports.drain(..=index);
-        Some(ViewportGpuTiming {
-            frame_ms: budget.gpu_frame_ms.map(|ms| ms as f32),
-            passes,
-        })
+        let (index, timing) =
+            self.reports
+                .iter()
+                .enumerate()
+                .find_map(|(index, &(session_epoch, id))| {
+                    if session_epoch != self.session_epoch {
+                        return None;
+                    }
+                    let (frame, passes) = self.renderer.gpu_timings_for_submission(id)?;
+                    Some((
+                        index,
+                        ViewportGpuTiming {
+                            session_epoch,
+                            epoch: id.epoch.get(),
+                            serial: id.serial,
+                            duration_ns: frame.duration.as_nanos() as u64,
+                            frame_ms: Some(frame.duration.as_secs_f32() * 1000.),
+                            passes: passes.map_or_else(Vec::new, |p| p.to_trace_spans(&self.trace)),
+                        },
+                    ))
+                })?;
+        self.reports.remove(index);
+        Some(timing)
     }
 
     #[cfg(feature = "scene-preview")]
@@ -219,11 +241,17 @@ impl ViewportGpu {
             return Err(ViewportError::InvalidOutput);
         }
 
+        if self.age == 0 {
+            self.residency = self.renderer.residency_snapshot();
+        }
+        let sample_age_frames = self.age;
+        self.age = (self.age + 1) % 30;
         Ok(RenderedFrame {
             output: Arc::new(output),
             report,
             texture_cache: self.renderer.texture_cache_stats(),
-            residency: self.renderer.residency_snapshot(),
+            residency: self.residency,
+            sample_age_frames,
         })
     }
 
