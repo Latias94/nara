@@ -15,7 +15,6 @@ use crate::{
 use super::{
     DeviceData, DrawPass, FeatureSlice, FeatureViewBase, MsaaPipelines, ShadowFallback, ViewRecord,
     batch::DrawBatch,
-    color_load,
     custom_bindings::SceneColorViews,
     frame::{PbrLightingBindings, PbrViewGroups},
     ibl::IblBindings,
@@ -51,16 +50,7 @@ impl DeviceData {
     ) -> Result<(), WgpuRenderError> {
         let has_mtoon_outline = record.plan.steps.has_mtoon_outline;
         let post_snapshot = record.plan.steps.scene_color_opaque;
-        let load = match record.view.load {
-            ViewLoadOp::ClearViewport(_) | ViewLoadOp::Load => {
-                if record.plan.color.seed_prior {
-                    wgpu::LoadOp::Load
-                } else {
-                    wgpu::LoadOp::Clear(wgpu::Color::TRANSPARENT)
-                }
-            }
-            other => color_load(other),
-        };
+        let load = record.plan.color.opaque_load(record.view.load);
         let mut attachments = ColorAttachments::new(
             graph,
             graph.has_write(texture::RESOLVE_COLOR),
@@ -68,8 +58,7 @@ impl DeviceData {
             record.plan.steps.after_opaque,
             record.plan.mrt,
         )?;
-        attachments.preserve_color =
-            record.plan.color.preserve_decal_color || record.plan.steps.needs_decals;
+        attachments.resolve_store = record.plan.opaque_resolve_store();
         let viewport_clear = match record.view.load {
             ViewLoadOp::ClearViewport(color) if record.plan.mrt.count() > 1 => {
                 Some(self.pipelines.mrt_clear(
@@ -257,7 +246,7 @@ impl DeviceData {
         let resolves = graph.has_write(texture::RESOLVE_COLOR);
         let mut attachments =
             ColorAttachments::new(graph, resolves, wgpu::LoadOp::Load, true, OpaqueMrt::COLOR)?;
-        attachments.preserve_color = later_color;
+        attachments.resolve_store = resolve_store(later_color);
         self.record_color(
             context,
             record,
@@ -285,7 +274,8 @@ impl DeviceData {
         let resolves = graph.has_write(texture::RESOLVE_COLOR);
         let mut attachments =
             ColorAttachments::new(graph, resolves, wgpu::LoadOp::Load, true, OpaqueMrt::COLOR)?;
-        attachments.preserve_color = later_transparent || record.plan.steps.after_transparent;
+        attachments.resolve_store =
+            resolve_store(later_transparent || record.plan.steps.after_transparent);
         self.record_color(
             context,
             record,
@@ -310,7 +300,7 @@ impl DeviceData {
         let mut bindings = Self::transparent_bindings(record, graph)?;
         let mut attachments =
             ColorAttachments::new(graph, false, wgpu::LoadOp::Load, false, OpaqueMrt::COLOR)?;
-        attachments.preserve_color = true;
+        attachments.resolve_store = wgpu::StoreOp::Store;
         let snapshot = opaque_scene_color(graph, record.batches.uses_scene_color)?;
         self.record_color(
             context,
@@ -404,7 +394,7 @@ impl DeviceData {
         let resolves = graph.has_write(texture::RESOLVE_COLOR);
         let mut attachments =
             ColorAttachments::new(graph, resolves, wgpu::LoadOp::Load, true, record.plan.mrt)?;
-        attachments.preserve_color = later_after_scene_color_opaque;
+        attachments.resolve_store = resolve_store(later_after_scene_color_opaque);
         let scene_color = (Some(graph.read(texture::OPAQUE_COLOR)?), None);
         self.record_color(
             context,
@@ -453,7 +443,7 @@ impl DeviceData {
             resolve: None,
             depth: graph.read(texture::DEPTH)?.target.view,
             depth_write: false,
-            preserve_color: true,
+            resolve_store: wgpu::StoreOp::Store,
             load: wgpu::LoadOp::Clear(wgpu::Color::TRANSPARENT),
         };
         self.record_color(
@@ -558,7 +548,7 @@ impl DeviceData {
             };
             let before_glass = ColorAttachments {
                 resolve: multisampled.then_some(source.target.view),
-                preserve_color: true,
+                resolve_store: wgpu::StoreOp::Store,
                 ..intermediate
             };
             let clip = context.view_frame_context_3d(record.view.id).map_or_else(
@@ -1163,6 +1153,14 @@ impl ColorBindings {
     }
 }
 
+pub(super) fn resolve_store(preserve: bool) -> wgpu::StoreOp {
+    if preserve {
+        wgpu::StoreOp::Store
+    } else {
+        wgpu::StoreOp::Discard
+    }
+}
+
 #[derive(Clone, Copy)]
 struct ColorAttachments<'a> {
     surfaces: SurfaceAttachments<'a>,
@@ -1170,7 +1168,7 @@ struct ColorAttachments<'a> {
     resolve: Option<&'a wgpu::TextureView>,
     depth: &'a wgpu::TextureView,
     depth_write: bool,
-    preserve_color: bool,
+    resolve_store: wgpu::StoreOp,
     load: wgpu::LoadOp<wgpu::Color>,
 }
 
@@ -1212,7 +1210,7 @@ impl<'a> ColorAttachments<'a> {
             .target
             .view,
             depth_write,
-            preserve_color: false,
+            resolve_store: wgpu::StoreOp::Discard,
             load,
         })
     }
@@ -1227,15 +1225,10 @@ impl<'a> ColorAttachments<'a> {
         encoder: &'encoder mut wgpu::CommandEncoder,
         label: &str,
     ) -> wgpu::RenderPass<'encoder> {
-        let store = if self.preserve_color {
-            wgpu::StoreOp::Store
-        } else {
-            wgpu::StoreOp::Discard
-        };
         let color = color_attachment(
             self.color.view,
             self.load,
-            self.resolve.map(|view| (view, store)),
+            self.resolve.map(|view| (view, self.resolve_store)),
         );
         let mut targets = [color, None, None];
         let surfaces = self.surfaces;

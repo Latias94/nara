@@ -6,6 +6,7 @@ fn inputs() -> ChainInputs {
         extent: Extent2d::new(160, 90).unwrap(),
         format: TextureFormat::Rgba16Float,
         samples: MsaaSamples::Off,
+        transient_saves_memory: false,
         seed_prior: false,
         steps: RasterSteps::default(),
         wants_scene_color: false,
@@ -55,6 +56,7 @@ fn repeated_plan_keeps_attachment_topology_across_view_variants() {
         let ViewPlan3d { color, depth, .. } = first;
         let later = transparent || z_write;
         assert_eq!(color.raster.format, format);
+        assert!(!color.raster.usage.contains(Usage::TRANSIENT_ATTACHMENT));
         assert_eq!(color.raster.sample_count, if msaa { 4 } else { 1 });
         assert_eq!(depth.raster.sample_count, color.raster.sample_count);
         assert_eq!(
@@ -171,6 +173,175 @@ impl ColorGraph for CpuGraph {
     }
     fn seed(&mut self, id: PassId, step: ViewStepId, source: ResourceId, dest: ResourceId) {
         self.add_pass(id, step, &[source], &[dest], &[]);
+    }
+}
+
+fn inspect_resolve(
+    desc: PooledTextureDescriptor,
+    intent: AttachmentIntent,
+) -> nara_render_core::gpu::AttachmentWriteInfo {
+    let mut graph = CpuGraph::new();
+    let samples = graph.transient("samples", desc);
+    let resolved = graph.import("resolved");
+    graph.add_pass(PassId("resolve"), OPAQUE, &[], &[samples, resolved], &[]);
+    let compiled = graph.compile().unwrap();
+    nara_render_core::gpu::AttachmentWriteInfo::new(
+        Some(texture::COLOR),
+        intent,
+        compiled.write_is_discardable(samples),
+        Some(&compiled.slot_descriptors()[compiled.slot(samples).unwrap()]),
+    )
+}
+
+#[test]
+fn memoryless_opaque_requires_a_single_clear_and_final_resolve() {
+    use nara_render_core::Color;
+    for saves in [false, true] {
+        for (load, index, full, seed) in [
+            (ViewLoadOp::Clear(Color::BLACK), 1, false, false),
+            (ViewLoadOp::ClearViewport(Color::BLACK), 0, false, false),
+            (ViewLoadOp::ClearViewport(Color::BLACK), 1, true, false),
+            (ViewLoadOp::ClearViewport(Color::BLACK), 1, false, true),
+            (ViewLoadOp::Load, 0, true, false),
+            (ViewLoadOp::Load, 1, true, true),
+        ] {
+            let plan = ChainInputs {
+                transient_saves_memory: saves,
+                samples: MsaaSamples::X4,
+                seed_prior: needs_prior_color(load, index, false, full),
+                steps: RasterSteps {
+                    motion: true,
+                    shading_normals: true,
+                    ..Default::default()
+                },
+                ..inputs()
+            }
+            .plan();
+            let color = plan.color;
+            assert_eq!(color.seed_prior, seed);
+            assert_eq!(matches!(color.opaque_load(load), wgpu::LoadOp::Load), seed);
+            assert!(color.opaque_resolves_final);
+            assert_eq!(plan.opaque_resolve_store(), wgpu::StoreOp::Discard);
+            let memoryless = saves && !seed;
+            let usage = if memoryless {
+                Usage::TRANSIENT_ATTACHMENT
+            } else {
+                Usage::TEXTURE_BINDING
+            };
+            assert_eq!(color.raster.usage, Usage::RENDER_ATTACHMENT | usage);
+            let info = inspect_resolve(color.raster, color.opaque_intent());
+            assert_eq!(info.write_is_discardable, memoryless);
+            assert_eq!(info.attachment_eligible_for_memoryless, memoryless);
+            assert!(
+                !plan
+                    .depth
+                    .raster
+                    .usage
+                    .contains(Usage::TRANSIENT_ATTACHMENT)
+            );
+        }
+    }
+}
+
+#[test]
+fn memoryless_excludes_continuations_and_feature_passes() {
+    let base = RasterSteps::default();
+    for steps in [
+        RasterSteps {
+            needs_decals: true,
+            ..base
+        },
+        RasterSteps {
+            has_mtoon_outline: true,
+            ..base
+        },
+        RasterSteps {
+            scene_color_opaque: true,
+            ..base
+        },
+        RasterSteps {
+            after_opaque: true,
+            ..base
+        },
+        RasterSteps {
+            before_transparent: true,
+            ..base
+        },
+        RasterSteps {
+            has_transparent_z_write: true,
+            ..base
+        },
+        RasterSteps {
+            has_pre_oit_transparent: true,
+            ..base
+        },
+        RasterSteps {
+            weighted: true,
+            ..base
+        },
+        RasterSteps {
+            sorted: true,
+            ..base
+        },
+        RasterSteps {
+            reflectance: true,
+            ..base
+        },
+        RasterSteps {
+            after_transparent: true,
+            ..base
+        },
+        RasterSteps {
+            empty_step: Some(CLEAR),
+            ..base
+        },
+    ] {
+        let plan = ChainInputs {
+            transient_saves_memory: true,
+            samples: MsaaSamples::X4,
+            steps,
+            ..inputs()
+        }
+        .plan();
+        let color = plan.color;
+        assert!(
+            !color.raster.usage.contains(Usage::TRANSIENT_ATTACHMENT),
+            "{steps:?}"
+        );
+        assert!(!color.opaque_intent().discard, "{steps:?}");
+        if steps.after_opaque {
+            assert!(color.opaque_resolves_final);
+        }
+    }
+    let single = ChainInputs {
+        transient_saves_memory: true,
+        ..inputs()
+    }
+    .plan();
+    assert!(
+        !single
+            .color
+            .raster
+            .usage
+            .contains(Usage::TRANSIENT_ATTACHMENT)
+    );
+}
+
+#[test]
+fn only_first_outline_scratch_can_be_memoryless() {
+    for first in [false, true] {
+        for saves in [false, true] {
+            let (desc, intent) = attachments::outline_scratch(inputs().extent, first, saves);
+            assert_eq!(desc.sample_count, 4);
+            assert_eq!(intent.role, AttachmentRole::Mask);
+            assert_eq!(intent.initial == AttachmentInitial::Load, !first);
+            let eligible = first && saves;
+            assert_eq!(desc.usage.contains(Usage::TRANSIENT_ATTACHMENT), eligible);
+            assert!(!desc.usage.contains(Usage::TEXTURE_BINDING));
+            let info = inspect_resolve(desc, intent);
+            assert_eq!(info.write_is_discardable, eligible);
+            assert_eq!(info.attachment_eligible_for_memoryless, eligible);
+        }
     }
 }
 

@@ -527,9 +527,13 @@ impl DeviceData {
         let layers = (cameras.len() * if split_csm { 2 } else { 1 }).max(1) as u64;
         let bytes = limits.map_or(0, |l| l.max_storage_bytes);
         let capacity = |stride: u64, cap: u32| (bytes / stride).min(u64::from(cap)) as u32;
-        let args = size_of::<wgpu::util::DrawIndexedIndirectArgs>() as u64;
+        // The shader indexes the flattened argument buffer in u32 words.
+        let command_bytes = driven.shadow_command_bytes() * layers;
         let mut remaining_slots = capacity(INDIRECT_INSTANCE_STRIDE * layers, u32::MAX / 2);
-        let mut remaining_templates = capacity(2 * args * layers, u32::MAX / 4);
+        let mut remaining_templates = capacity(
+            command_bytes,
+            (u64::from(u32::MAX) * 4 / command_bytes) as u32,
+        );
         let mut remaining_bounds = capacity(size_of::<ShadowInstanceBounds>() as u64, u32::MAX / 2);
         let mut remaining_groups = capacity(size_of::<ShadowHostGroup>() as u64, u32::MAX / 2);
         let mut host = HostCommands::default();

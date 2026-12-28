@@ -12,7 +12,13 @@ fn cull_limits_require_reflected_compaction_storage() {
             max_compute_workgroup_storage_size: bytes,
             ..Default::default()
         };
-        CullLimits::new(&limits, wgpu::DownlevelFlags::all(), DepthPyramid::USAGE).is_some()
+        CullLimits::new(
+            &limits,
+            wgpu::DownlevelFlags::all(),
+            DepthPyramid::USAGE,
+            false,
+        )
+        .is_some()
     };
     assert!(!supported(CULL_WORKGROUP_BYTES - 1));
     assert!(supported(CULL_WORKGROUP_BYTES));
@@ -22,7 +28,7 @@ fn cull_limits_require_reflected_compaction_storage() {
 fn mode_resolves_against_device_limits_and_downlevel_capabilities() {
     let mut limits = wgpu::Limits::default();
     let flags = wgpu::DownlevelFlags::all();
-    let supported = CullLimits::new(&limits, flags, DepthPyramid::USAGE);
+    let supported = CullLimits::new(&limits, flags, DepthPyramid::USAGE, false);
     assert_eq!(
         active_mode(GpuDrivenConfig::default().mode, supported),
         GpuDrivenMode::Indirect
@@ -39,17 +45,18 @@ fn mode_resolves_against_device_limits_and_downlevel_capabilities() {
         &limits,
         flags - wgpu::DownlevelFlags::COMPUTE_SHADERS,
         DepthPyramid::USAGE,
+        false,
     );
     assert_eq!(
         active_mode(GpuDrivenMode::Indirect, no_compute),
         GpuDrivenMode::CpuDirect
     );
-    assert!(CullLimits::new(&limits, flags, wgpu::TextureUsages::TEXTURE_BINDING).is_none());
+    assert!(CullLimits::new(&limits, flags, wgpu::TextureUsages::TEXTURE_BINDING, false).is_none());
     limits.max_bind_groups_plus_vertex_buffers = 4;
     assert_eq!(
         active_mode(
             GpuDrivenMode::Indirect,
-            CullLimits::new(&limits, flags, DepthPyramid::USAGE)
+            CullLimits::new(&limits, flags, DepthPyramid::USAGE, false)
         ),
         GpuDrivenMode::CpuDirect
     );
@@ -57,7 +64,7 @@ fn mode_resolves_against_device_limits_and_downlevel_capabilities() {
     assert_eq!(
         active_mode(
             GpuDrivenMode::Indirect,
-            CullLimits::new(&limits, flags, DepthPyramid::USAGE)
+            CullLimits::new(&limits, flags, DepthPyramid::USAGE, false)
         ),
         GpuDrivenMode::Indirect
     );
@@ -65,7 +72,7 @@ fn mode_resolves_against_device_limits_and_downlevel_capabilities() {
     assert_eq!(
         active_mode(
             GpuDrivenMode::Auto,
-            CullLimits::new(&limits, flags, DepthPyramid::USAGE)
+            CullLimits::new(&limits, flags, DepthPyramid::USAGE, false)
         ),
         GpuDrivenMode::CpuDirect
     );
@@ -73,7 +80,7 @@ fn mode_resolves_against_device_limits_and_downlevel_capabilities() {
     assert_eq!(
         active_mode(
             GpuDrivenMode::Auto,
-            CullLimits::new(&limits, flags, DepthPyramid::USAGE)
+            CullLimits::new(&limits, flags, DepthPyramid::USAGE, false)
         ),
         GpuDrivenMode::Indirect
     );
@@ -81,7 +88,7 @@ fn mode_resolves_against_device_limits_and_downlevel_capabilities() {
     assert_eq!(
         active_mode(
             GpuDrivenMode::Indirect,
-            CullLimits::new(&limits, flags, DepthPyramid::USAGE)
+            CullLimits::new(&limits, flags, DepthPyramid::USAGE, false)
         ),
         GpuDrivenMode::CpuDirect
     );
@@ -89,7 +96,7 @@ fn mode_resolves_against_device_limits_and_downlevel_capabilities() {
     assert_eq!(
         active_mode(
             GpuDrivenMode::Indirect,
-            CullLimits::new(&limits, flags, DepthPyramid::USAGE)
+            CullLimits::new(&limits, flags, DepthPyramid::USAGE, false)
         ),
         GpuDrivenMode::Indirect
     );

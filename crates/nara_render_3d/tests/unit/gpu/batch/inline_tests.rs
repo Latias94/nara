@@ -145,6 +145,7 @@ fn frozen_resource_plan_survives_material_rebatch() {
             extent: view.viewport.extent(),
             format: wgpu::TextureFormat::Rgba16Float,
             samples: crate::MsaaSamples::Off,
+            transient_saves_memory: false,
             seed_prior: false,
             steps: RasterSteps {
                 sorted: batches.has_sorted(),
@@ -748,6 +749,7 @@ fn indirect_limits() -> CullLimits {
         &wgpu::Limits::default(),
         wgpu::DownlevelFlags::all(),
         wgpu::TextureUsages::all(),
+        false,
     )
     .unwrap()
 }
@@ -1767,6 +1769,7 @@ fn mtoon_outlines_skip_ambient_occlusion_and_preserve_indirect_batches() {
             | wgpu::DownlevelFlags::BASE_VERTEX
             | wgpu::DownlevelFlags::VERTEX_STORAGE,
         nara_render_core::gpu::DepthPyramid::USAGE,
+        false,
     )
     .expect("default limits support indirect culling");
 

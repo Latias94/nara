@@ -13,6 +13,8 @@ struct Params {
 @group(0) @binding(2) var hdr: texture_2d<f32>;
 @group(0) @binding(3) var previous: texture_2d<f32>;
 @group(0) @binding(4) var current: texture_storage_2d<rgba32float, write>;
+// Same buffer as histogram, bound only by the adaptation dispatch.
+@group(0) @binding(5) var<storage, read> bins: array<u32, 64>;
 
 const LOG_MIN = -20.0;
 const BIN_WIDTH = 40.0 / 64.0;
@@ -58,7 +60,7 @@ fn build_histogram(
 fn adapt_exposure() {
     var total = 0u;
     for (var i = 0u; i < 64u; i++) {
-        total += atomicLoad(&histogram[i]);
+        total += bins[i];
     }
     let low = f32(total) * params.ev.w;
     let high = f32(total) * params.high_percentile;
@@ -66,7 +68,7 @@ fn adapt_exposure() {
     var weighted = 0.0;
     var kept = 0.0;
     for (var i = 0u; i < 64u; i++) {
-        let end = cumulative + f32(atomicLoad(&histogram[i]));
+        let end = cumulative + f32(bins[i]);
         let count = max(0.0, min(end, high) - max(cumulative, low));
         weighted += count * (LOG_MIN + (f32(i) + 0.5) * BIN_WIDTH);
         kept += count;

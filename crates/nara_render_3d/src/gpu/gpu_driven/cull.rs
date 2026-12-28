@@ -31,7 +31,7 @@ pub(super) struct Params {
     camera_origin: [f32; 3],
     min_screen_pixels: f32,
     viewport_size: [f32; 2],
-    previous_valid: u32,
+    flags: u32,
     slot_stride: u32,
 }
 
@@ -39,8 +39,8 @@ impl Params {
     pub(super) fn new(
         viewport: ViewportRect,
         clip: Mat4,
-        previous_clip: Option<Mat4>,
-        lod_history_valid: bool,
+        (previous_clip, lod_history_valid): (Option<Mat4>, bool),
+        multi_draw: bool,
         camera_origin: Vec3,
         min_screen_pixels: f32,
         (instance_count, argument_count, slot_stride): (u32, u32, u32),
@@ -57,8 +57,9 @@ impl Params {
                 viewport.physical_width as f32,
                 viewport.physical_height as f32,
             ],
-            previous_valid: u32::from(previous_clip.is_some())
-                | (u32::from(lod_history_valid) << 1),
+            flags: u32::from(previous_clip.is_some())
+                | (u32::from(lod_history_valid) << 1)
+                | (u32::from(multi_draw) << 2),
             slot_stride,
         }
     }
@@ -206,7 +207,18 @@ impl CullScratch {
 
 pub(super) const INSTANCE_STRIDE: u64 = size_of::<InstanceBounds>() as u64;
 // Two indirect command regions followed by the optional native draw count regions.
-pub(super) const COMMAND_BYTES: u64 = 4 * ARG_STRIDE;
+pub(super) const fn command_bytes(multi_draw: bool) -> u64 {
+    if multi_draw {
+        4 * ARG_STRIDE
+    } else {
+        2 * ARG_STRIDE
+    }
+}
+
+// Both buffers share a capacity. Without native counts the template is larger.
+pub(super) fn argument_stride(multi_draw: bool) -> u64 {
+    command_bytes(multi_draw).max(size_of::<DrawTemplate>() as u64)
+}
 
 #[derive(Clone, Copy, Default, PartialEq, Eq, Debug)]
 struct Capacities {
@@ -222,6 +234,7 @@ impl Capacities {
         instances: u32,
         slots: u32,
         arguments: u32,
+        multi_draw: bool,
     ) -> Result<Self, WgpuRenderError> {
         let capacity = |required: u32, stride, current| {
             let required = u64::from(required);
@@ -237,7 +250,7 @@ impl Capacities {
         Ok(Self {
             instances: capacity(instances, INSTANCE_STRIDE, self.instances)?,
             slots: capacity(slots, 2 * super::INDIRECT_INSTANCE_STRIDE, self.slots)?,
-            arguments: capacity(arguments, COMMAND_BYTES, self.arguments)?,
+            arguments: capacity(arguments, argument_stride(multi_draw), self.arguments)?,
         })
     }
 }
@@ -296,6 +309,7 @@ impl CullBuffers {
         instances: u32,
         slots: u32,
         arguments: u32,
+        multi_draw: bool,
     ) -> Result<(&'a mut Self, bool), WgpuRenderError> {
         let old = slot
             .as_ref()
@@ -314,6 +328,7 @@ impl CullBuffers {
             instances,
             slots,
             arguments,
+            multi_draw,
         )?;
         let mut make = |label, size, usage| {
             context.create_buffer(&wgpu::BufferDescriptor {
@@ -355,7 +370,7 @@ impl CullBuffers {
                     ),
                     make(
                         "nara_3d_cull_arguments",
-                        capacity.arguments * COMMAND_BYTES,
+                        capacity.arguments * command_bytes(multi_draw),
                         output | wgpu::BufferUsages::INDIRECT,
                     ),
                 )

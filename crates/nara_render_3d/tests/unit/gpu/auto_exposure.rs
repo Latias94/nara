@@ -231,6 +231,7 @@ fn histogram_adapts_and_snaps_in_hdr_composite_without_steady_state_allocations(
         let (pixel, work) = render(&world, 0.02);
         assert_eq!(work.created_buffer_calls, 0);
         assert_eq!(work.created_texture_calls, 0);
+        assert_eq!(work.created_other_bind_group_calls, 0);
         dark_end = pixel;
     }
     assert!(dark_end > dark_start + 10, "{dark_start} -> {dark_end}");

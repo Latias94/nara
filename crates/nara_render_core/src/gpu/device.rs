@@ -662,7 +662,8 @@ impl GpuContext {
         Ok(context)
     }
 
-    pub(super) fn transient_saves_memory(&self) -> bool {
+    /// True only when the adapter explicitly reports memory savings for transient attachments.
+    pub fn transient_saves_memory(&self) -> bool {
         self.binding.transient_saves_memory
     }
 

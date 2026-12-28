@@ -45,6 +45,7 @@ pub(in crate::gpu) struct DepthChain {
 pub(in crate::gpu) struct ChainInputs {
     pub extent: Extent2d,
     pub format: wgpu::TextureFormat,
+    pub transient_saves_memory: bool,
     pub samples: MsaaSamples,
     pub seed_prior: bool,
     pub steps: RasterSteps,
@@ -83,6 +84,10 @@ pub(in crate::gpu) struct RasterSteps {
 }
 
 impl ViewPlan3d {
+    pub(in crate::gpu) fn opaque_resolve_store(&self) -> wgpu::StoreOp {
+        raster::resolve_store(self.color.preserve_decal_color || self.steps.needs_decals)
+    }
+
     // An AfterTransparent feature owns the resolve when present. Glass can still
     // finish the sorted pass then, leaving its multisample attachment stored.
     pub fn glass_finishes_sorted(&self, last: bool, vfx: bool) -> bool {
@@ -220,6 +225,30 @@ pub(super) struct OpaqueColor<H> {
 }
 
 impl ColorChain {
+    pub(super) fn opaque_intent(&self) -> AttachmentIntent {
+        if self
+            .raster
+            .usage
+            .contains(wgpu::TextureUsages::TRANSIENT_ATTACHMENT)
+        {
+            AttachmentIntent::single_clear_discard(AttachmentRole::Color)
+        } else {
+            attachment_intent(AttachmentRole::Color, self.seed_prior)
+        }
+    }
+
+    pub(in crate::gpu) fn opaque_load(&self, load: ViewLoadOp) -> wgpu::LoadOp<wgpu::Color> {
+        match load {
+            ViewLoadOp::ClearViewport(_) | ViewLoadOp::Load if self.seed_prior => {
+                wgpu::LoadOp::Load
+            }
+            ViewLoadOp::ClearViewport(_) | ViewLoadOp::Load => {
+                wgpu::LoadOp::Clear(wgpu::Color::TRANSPARENT)
+            }
+            other => crate::gpu::color_load(other),
+        }
+    }
+
     pub(super) fn apply_delta<G: ColorGraph>(
         &self,
         graph: &mut G,
@@ -268,22 +297,31 @@ impl ColorChain {
         let steps = i.steps;
         let msaa = i.samples == MsaaSamples::X4;
         let single = PooledTextureDescriptor::target(i.extent, i.format);
+        // SSR reads a resolved snapshot. Only subsequent raster layers require the
+        // multisample color to survive the decal pass.
+        let after_ssr = steps.before_transparent || transparent || steps.after_transparent;
+        let preserve_decal_color = steps.has_mtoon_outline || steps.scene_color_opaque || after_ssr;
+        let continues = preserve_decal_color || steps.reflectance;
+        let opaque_resolves_final = msaa && !continues && !steps.needs_decals;
+        // A seed requires Load. AfterOpaque can reopen the pass for feature draws.
+        let memoryless = i.transient_saves_memory
+            && opaque_resolves_final
+            && !i.seed_prior
+            && !steps.after_opaque;
         let raster = if msaa {
             let mut desc = multisampled_color_descriptor(i.extent, i.format, 4);
-            if (steps.reflectance || steps.shading_normals || steps.motion)
+            if memoryless {
+                desc.usage |= wgpu::TextureUsages::TRANSIENT_ATTACHMENT;
+            } else if (steps.reflectance || steps.shading_normals || steps.motion)
                 && i.format == reflectance::FORMAT
             {
+                // Match the later sampled surface descriptors for desktop slot reuse.
                 desc.usage |= wgpu::TextureUsages::TEXTURE_BINDING;
             }
             desc
         } else {
             single
         };
-        // SSR reads a resolved snapshot. Only subsequent raster layers require the
-        // multisample color to survive the decal pass.
-        let after_ssr = steps.before_transparent || transparent || steps.after_transparent;
-        let preserve_decal_color = steps.has_mtoon_outline || steps.scene_color_opaque || after_ssr;
-        let continues = preserve_decal_color || steps.reflectance;
         let snapshot = (i.wants_scene_color && continues
             || steps.reflectance && msaa && !steps.scene_color_opaque)
             .then_some(single);
@@ -292,7 +330,7 @@ impl ColorChain {
             samples: i.samples,
             seed_prior: i.seed_prior,
             snapshot,
-            opaque_resolves_final: msaa && !continues && !steps.needs_decals,
+            opaque_resolves_final,
             decal_resolves_final: msaa && !continues && steps.needs_decals,
             preserve_decal_color,
             after_ssr,

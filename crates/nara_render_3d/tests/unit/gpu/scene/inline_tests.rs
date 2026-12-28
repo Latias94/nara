@@ -168,6 +168,7 @@ fn view_fallbacks_only_require_active_attachments() {
         msaa_scene: true,
         msaa_velocity: true,
         msaa_outline: true,
+        transient_saves_memory: false,
         storage_compute: true,
     };
     for (support, motion, outline, expected) in [

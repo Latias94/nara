@@ -16,6 +16,26 @@ fn webgpu_core_shadow_cull_shader_validates() {
         assert!(entry.workgroup_size.into_iter().product::<u32>() <= 256);
     }
 
+    // The per-submesh instance count broadcast must remain outside the optional
+    // multi-draw branch. The branch itself writes only the native count slot.
+    use naga::Statement;
+    let finalize = module
+        .entry_points
+        .iter()
+        .find(|ep| ep.name == "finalize_shadow_args")
+        .unwrap();
+    let mut statements = finalize.function.body.iter();
+    fn stores(block: &naga::Block) -> bool {
+        // WGSL for-loops introduce a lexical block. Never descend into a branch.
+        block.iter().any(|s| match s {
+            Statement::Store { .. } => true,
+            Statement::Block(inner) => stores(inner),
+            _ => false,
+        })
+    }
+    assert!(statements.any(|s| matches!(s, Statement::Loop { body, .. } if stores(body))));
+    assert!(statements.any(|s| matches!(s, Statement::If { accept, .. } if stores(accept))));
+
     // The three kernels share one fixed layout. Check the entire layout even
     // when individual kernels use a subset of the buffers.
     let mut counts = [0; 5];
@@ -98,4 +118,29 @@ fn sparse_shadow_uploads_match_full_replacement_through_resize_and_reset() {
     assert_eq!(upload(&mut cache, &mut gpu, &rows), [(0, 64000)]);
     assert!(upload(&mut cache, &mut gpu, &[]).is_empty());
     assert_eq!(upload(&mut cache, &mut gpu, &rows), [(0, 64000)]);
+}
+
+#[test]
+fn shadow_counts_only_consume_storage_for_native_multi_draw() {
+    for (multi_draw, regions, max) in [(false, 1, 128), (true, 2, 64)] {
+        let stride = shadow_command_bytes(multi_draw);
+        assert_eq!(stride, regions * ARG_STRIDE);
+        let grow =
+            |count| ShadowCapacities::default().grow(2560, multi_draw, (1, 1, 1, count, count, 1));
+        assert_eq!(
+            grow(64).unwrap().flat_commands * stride,
+            if multi_draw { 2560 } else { 1280 }
+        );
+        assert_eq!(grow(max).unwrap().flat_commands, u64::from(max));
+        assert!(grow(max + 1).is_err());
+    }
+    assert_eq!(std::mem::offset_of!(ShadowCullParams, multi_draw), 32);
+    for stage in ShadowCullStage::ALL {
+        assert_eq!(
+            stage.reflection().bindings[0].kind,
+            nara_render_core::ComputeBindingKind::UniformBuffer {
+                min_size: size_of::<ShadowCullParams>() as u32
+            }
+        );
+    }
 }

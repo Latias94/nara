@@ -37,8 +37,8 @@ mod cull;
 mod shadow_cull;
 
 use cull::{
-    ARG_STRIDE, COMMAND_BYTES, CullBuffers, CullPipeline, INSTANCE_STRIDE, LodTemplateConfig,
-    Params, UploadCache, WORKGROUP_SIZE,
+    ARG_STRIDE, CullBuffers, CullPipeline, INSTANCE_STRIDE, LodTemplateConfig, Params, UploadCache,
+    WORKGROUP_SIZE,
 };
 pub(super) use cull::{CullScratch, InstanceBounds};
 use shadow_cull::{ShadowCullBuffers, ShadowCullPipeline};
@@ -115,6 +115,7 @@ impl CullLimits {
         limits: &wgpu::Limits,
         flags: wgpu::DownlevelFlags,
         format: wgpu::TextureUsages,
+        multi_draw: bool,
     ) -> Option<Self> {
         let required = wgpu::DownlevelFlags::COMPUTE_SHADERS
             | wgpu::DownlevelFlags::INDIRECT_EXECUTION
@@ -124,7 +125,7 @@ impl CullLimits {
             .max_storage_buffer_binding_size
             .min(limits.max_buffer_size);
         let workgroups = u64::from(limits.max_compute_workgroups_per_dimension).pow(2);
-        let arguments = (storage / COMMAND_BYTES)
+        let arguments = (storage / cull::argument_stride(multi_draw))
             .min(workgroups)
             .min(u64::from(u32::MAX / 4)) as usize;
         let instances = (storage / INSTANCE_STRIDE)
@@ -302,6 +303,13 @@ impl GpuDriven {
     pub(super) fn prepare_device(&mut self, gpu: &GpuContext) {
         if self.epoch != Some(gpu.epoch()) {
             let config = self.config;
+            let multi_draw = gpu
+                .device()
+                .features()
+                .contains(wgpu::Features::MULTI_DRAW_INDIRECT_COUNT)
+                && nara_render_core::gpu::supports_safe_multi_draw_indirect_count(
+                    &gpu.adapter().get_info(),
+                );
             *self = Self {
                 epoch: Some(gpu.epoch()),
                 limits: if gpu.capabilities().supports_compute_storage_textures() {
@@ -311,17 +319,12 @@ impl GpuDriven {
                         gpu.adapter()
                             .get_texture_format_features(wgpu::TextureFormat::R32Float)
                             .allowed_usages,
+                        multi_draw,
                     )
                 } else {
                     None
                 },
-                multi_draw: gpu
-                    .device()
-                    .features()
-                    .contains(wgpu::Features::MULTI_DRAW_INDIRECT_COUNT)
-                    && nara_render_core::gpu::supports_safe_multi_draw_indirect_count(
-                        &gpu.adapter().get_info(),
-                    ),
+                multi_draw,
                 config,
                 ..Self::default()
             };
@@ -396,6 +399,10 @@ impl GpuDriven {
     pub(super) fn cull_limits(&self) -> Option<CullLimits> {
         self.limits
             .filter(|_| self.config.mode != GpuDrivenMode::CpuDirect)
+    }
+
+    pub(super) fn shadow_command_bytes(&self) -> u64 {
+        shadow_cull::shadow_command_bytes(self.multi_draw)
     }
 
     pub(super) fn shadow_limits(&self) -> Option<CullLimits> {
@@ -659,6 +666,7 @@ impl GpuDriven {
             instance_count,
             slot_stride,
             argument_count,
+            self.multi_draw,
         )?;
         let buffer_generation = buffers.lod_history_generation;
         if history_reset {
@@ -678,8 +686,8 @@ impl GpuDriven {
             Params::new(
                 key.viewport,
                 clip,
-                previous_clip,
-                lod_history_valid,
+                (previous_clip, lod_history_valid),
+                self.multi_draw,
                 camera_origin,
                 self.config.resolved_min_screen_pixels(),
                 (instance_count, argument_count, slot_stride),
@@ -790,7 +798,7 @@ impl GpuDriven {
             ShadowTarget::Csm => &mut entry.csm_shadow,
             ShadowTarget::Atlas => &mut entry.atlas_shadow,
         };
-        let buffers = ShadowCullBuffers::fit(slot, context, &self.shadow_scratch)?;
+        let buffers = ShadowCullBuffers::fit(slot, context, &self.shadow_scratch, self.multi_draw)?;
         let command_count = self.shadow_scratch.templates.len() as u32;
         let layer_count = self.shadow_scratch.layers.len() as u32;
         let slots_per_layer = self.shadow_scratch.slots_per_layer;
@@ -801,6 +809,8 @@ impl GpuDriven {
             slots_per_layer,
             camera_origin: camera_origin.to_array(),
             lod_distance_scale,
+            multi_draw: self.multi_draw.into(),
+            padding: [0; 3],
         };
         buffers.upload(context, &self.shadow_scratch, params);
         buffers.bind(device, pipeline);
@@ -810,7 +820,6 @@ impl GpuDriven {
             params,
             &self.shadow_scratch.layers,
             context.device.limits().max_bind_groups > 3,
-            self.multi_draw,
         ))
     }
 

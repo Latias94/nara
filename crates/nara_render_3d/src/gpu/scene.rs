@@ -179,6 +179,7 @@ pub(super) struct ViewSupport {
     msaa_scene: bool,
     msaa_velocity: bool,
     msaa_outline: bool,
+    pub(super) transient_saves_memory: bool,
     pub(super) storage_compute: bool,
 }
 
@@ -192,6 +193,7 @@ impl ViewSupport {
                 }),
             msaa_velocity: gpu.supports_msaa_4x(&[super::motion::MSAA_FORMAT]),
             msaa_outline: gpu.supports_msaa_4x(&[super::pipeline::OUTLINE_FORMAT]),
+            transient_saves_memory: gpu.transient_saves_memory(),
             storage_compute: caps.supports_compute_storage_textures(),
         }
     }

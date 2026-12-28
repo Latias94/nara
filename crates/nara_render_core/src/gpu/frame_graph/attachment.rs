@@ -84,7 +84,8 @@ pub struct AttachmentWriteInfo {
 }
 
 impl AttachmentWriteInfo {
-    pub(super) fn new(
+    /// Evaluate a planned write using its compiled version's liveness and physical descriptor.
+    pub fn new(
         key: Option<GraphResourceKey>,
         intent: AttachmentIntent,
         dead: bool,

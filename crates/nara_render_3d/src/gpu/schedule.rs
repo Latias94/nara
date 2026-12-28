@@ -204,6 +204,7 @@ pub(super) fn plan(
         extent,
         format: graph.format(),
         samples,
+        transient_saves_memory: renderer.view_support.transient_saves_memory,
         seed_prior,
         wants_scene_color,
         needs_screen_depth,
@@ -557,13 +558,7 @@ pub(super) fn plan(
         &opaque_reads,
         &opaque_writes,
     );
-    graph.set_attachment_intent(
-        opaque_color,
-        chains::attachment_intent(
-            nara_render_core::gpu::AttachmentRole::Color,
-            color_input.is_some(),
-        ),
-    )?;
+    graph.set_attachment_intent(opaque_color, color_chain.opaque_intent())?;
     if opaque_history {
         graph.history_textures(gtao::history_descriptors(extent), true);
         let history_color = opaque_resolve

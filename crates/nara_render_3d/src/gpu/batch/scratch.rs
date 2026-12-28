@@ -734,6 +734,7 @@ mod parity_tests {
             &wgpu::Limits::default(),
             wgpu::DownlevelFlags::all(),
             wgpu::TextureUsages::all(),
+            false,
         )
         .unwrap();
         limits.instances = instances;

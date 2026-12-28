@@ -33,8 +33,14 @@ impl ShadowCullStage {
     }
 }
 
-// Indirect args region + native multi-draw count region (each 5 u32 words = ARG_STRIDE bytes).
-const SHADOW_COMMAND_BYTES: u64 = 2 * ARG_STRIDE;
+// Each flattened layer command has a count slot only for native multi-draw.
+pub(super) const fn shadow_command_bytes(multi_draw: bool) -> u64 {
+    if multi_draw {
+        2 * ARG_STRIDE
+    } else {
+        ARG_STRIDE
+    }
+}
 
 #[derive(Clone, Copy, PartialEq, Eq)]
 pub(in crate::gpu) enum ShadowTarget {
@@ -51,6 +57,8 @@ pub(in crate::gpu) struct ShadowCullParams {
     pub(in crate::gpu) slots_per_layer: u32,
     pub(in crate::gpu) camera_origin: [f32; 3],
     pub(in crate::gpu) lod_distance_scale: f32,
+    pub(super) multi_draw: u32,
+    pub(super) padding: [u32; 3],
 }
 
 #[repr(C)]
@@ -152,6 +160,7 @@ impl ShadowCapacities {
     fn grow(
         self,
         storage: u64,
+        multi_draw: bool,
         (layers, instances, groups, templates, flat_commands, total_slots): (
             u32,
             u32,
@@ -192,7 +201,12 @@ impl ShadowCapacities {
                 self.templates,
                 32,
             )?,
-            flat_commands: cap(flat_commands, SHADOW_COMMAND_BYTES, self.flat_commands, 64)?,
+            flat_commands: cap(
+                flat_commands,
+                shadow_command_bytes(multi_draw),
+                self.flat_commands,
+                64,
+            )?,
             total_slots: cap(total_slots, INDIRECT_INSTANCE_STRIDE, self.total_slots, 64)?,
         })
     }
@@ -275,6 +289,7 @@ impl ShadowCullBuffers {
         slot: &'a mut Option<Self>,
         context: &mut RenderPassContext<'_>,
         scratch: &ShadowCullScratch,
+        multi_draw: bool,
     ) -> Result<&'a mut Self, WgpuRenderError> {
         let layers = u32::try_from(scratch.layers.len())
             .map_err(|_| WgpuRenderError::Capacity("3D shadow cull layers"))?;
@@ -310,6 +325,7 @@ impl ShadowCullBuffers {
             .min(limits.max_storage_buffer_binding_size);
         let cap = old.grow(
             storage,
+            multi_draw,
             (
                 layers,
                 instances,
@@ -367,7 +383,7 @@ impl ShadowCullBuffers {
             if cap.flat_commands != old.flat_commands {
                 buffers.arguments = make(
                     "nara_3d_shadow_cull_arguments",
-                    cap.flat_commands * SHADOW_COMMAND_BYTES,
+                    cap.flat_commands * shadow_command_bytes(multi_draw),
                     output | wgpu::BufferUsages::INDIRECT,
                 );
             }
@@ -410,7 +426,7 @@ impl ShadowCullBuffers {
                 ),
                 arguments: make(
                     "nara_3d_shadow_cull_arguments",
-                    cap.flat_commands * SHADOW_COMMAND_BYTES,
+                    cap.flat_commands * shadow_command_bytes(multi_draw),
                     output | wgpu::BufferUsages::INDIRECT,
                 ),
                 slots: make(
@@ -578,7 +594,6 @@ impl<'a> ShadowIndirectView<'a> {
         params: ShadowCullParams,
         layers: &[ShadowLayerCamera],
         clear_custom_group: bool,
-        multi_draw: bool,
     ) -> Self {
         let ShadowCullParams {
             command_count,
@@ -603,7 +618,7 @@ impl<'a> ShadowIndirectView<'a> {
             layer_count,
             slots_per_layer,
             clear_custom_group,
-            multi_draw,
+            multi_draw: params.multi_draw != 0,
         }
     }
 
