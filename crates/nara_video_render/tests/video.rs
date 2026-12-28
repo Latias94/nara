@@ -1,0 +1,456 @@
+#![cfg(all(feature = "reference-codec", not(target_family = "wasm")))]
+use nara_render_core::{
+    Extent2d, RenderImagePacket, RenderImageTargets, RenderPlugin, RenderTarget, gpu::*,
+};
+use nara_render_frame::graph::PassId;
+use nara_render_host::OffscreenRunner;
+use nara_video::*;
+use nara_video_render::*;
+use std::{sync::Arc, time::Duration};
+fn gpu() -> GpuContext {
+    let instance =
+        wgpu::Instance::new(wgpu::InstanceDescriptor::new_without_display_handle_from_env());
+    let gpu = GpuContext::request(instance, None).unwrap();
+    let info = gpu.adapter().get_info();
+    eprintln!("{} {:?}", info.name, info.backend);
+    if let Ok(b) = std::env::var("WGPU_BACKEND") {
+        assert_eq!(format!("{:?}", info.backend).to_lowercase(), b)
+    }
+    gpu
+}
+fn config(format: PixelFormat, size: [u32; 2]) -> VideoStreamConfig {
+    VideoStreamConfig {
+        codec: VideoCodec::Intra,
+        coded_size: size,
+        format,
+        color: ColorInfo::default(),
+        profile: 0,
+        bit_depth: 8,
+        codec_private: vec![],
+    }
+}
+fn setup(
+    gpu: GpuContext,
+    c: &VideoStreamConfig,
+    size: [u32; 2],
+    ui: bool,
+) -> (OffscreenRunner, VideoTexture) {
+    let texture = VideoTexture::new(c.clone(), size, StreamGeneration(1), 3, false).unwrap();
+    let extent = Extent2d::new(size[0], size[1]).unwrap();
+    let packet = RenderImagePacket::new(texture.image(), extent).unwrap();
+    let mut builder =
+        OffscreenRunner::builder(gpu, Default::default(), extent, Default::default()).unwrap();
+    let primary = builder.primary_image().image();
+    builder
+        .app_mut()
+        .add_plugins(RenderPlugin::default())
+        .unwrap();
+    let world = builder.app_mut().world_mut().unwrap();
+    world.resource_mut::<RenderImageTargets>().insert(packet);
+    let mut passes = RenderPassRegistry::default();
+    passes
+        .register_image_producer(texture.image(), texture.clone())
+        .unwrap();
+    passes
+        .register_overlay(
+            PassId("cutscene"),
+            VideoCutscenePass::new(
+                texture.image(),
+                RenderTarget::Image(primary),
+                VideoFit::Letterbox,
+            ),
+        )
+        .unwrap();
+    if ui {
+        let mut doc = nara_ui::UiDocument::from_fretb(
+            include_bytes!("../../nara_ui/tests/fixtures/warm_sprite.fretb"),
+            "Hud",
+        )
+        .unwrap();
+        doc.set_frame_image("color.png", texture.image());
+        let mut ui = nara_ui::Ui::default();
+        ui.mount(doc, nara_ui::UiSurfaceMode::Offscreen(primary));
+        passes
+            .register_overlay(PassId("video-ui"), ui.screen_overlay_pass())
+            .unwrap();
+        world.insert_non_send(ui);
+    }
+    world.insert_non_send(passes);
+    (builder.start().unwrap(), texture)
+}
+fn save(name: &str, [w, h]: [u32; 2], rgba: &[u8]) {
+    if let Some(dir) = std::env::var_os("NARA_VIDEO_CAPTURE") {
+        std::fs::create_dir_all(&dir).unwrap();
+        let path = std::path::PathBuf::from(dir).join(format!("w114-video-{name}.png"));
+        let mut png = png::Encoder::new(std::fs::File::create(path).unwrap(), w, h);
+        png.set_color(png::ColorType::Rgba);
+        png.set_depth(png::BitDepth::Eight);
+        png.write_header().unwrap().write_image_data(rgba).unwrap();
+    }
+}
+fn compare(f: &DecodedVideoFrame, actual: &[u8]) {
+    let FrameStorage::Cpu(p) = &f.storage else {
+        unreachable!()
+    };
+    let v = f.visible_rect;
+    let [width, height] = v.size(f.rotation);
+    assert_eq!(actual.len(), (width * height * 4) as usize);
+    let mut sum = 0u64;
+    let mut max = 0;
+    for (i, pixel) in actual.as_chunks::<4>().0.iter().enumerate() {
+        let (a, b) = (i as u32 % width, i as u32 / width);
+        let (x, y) = match f.rotation {
+            Rotation::R0 => (a, b),
+            Rotation::R90 => (b, v.height - 1 - a),
+            Rotation::R180 => (v.width - 1 - a, v.height - 1 - b),
+            Rotation::R270 => (v.width - 1 - b, a),
+        };
+        let (x, y) = ((x + v.x) as usize, (y + v.y) as usize);
+        let luma = p.0[0].row(y).unwrap();
+        let want = if f.pixel_format == PixelFormat::Rgba8 {
+            [luma[4 * x], luma[4 * x + 1], luma[4 * x + 2]]
+        } else {
+            let uv = p.0[1].row(y / 2).unwrap();
+            let (cb, cr) = if f.pixel_format == PixelFormat::I420 {
+                (uv[x / 2], p.0[2].row(y / 2).unwrap()[x / 2])
+            } else {
+                (uv[x / 2 * 2], uv[x / 2 * 2 + 1])
+            };
+            let (offset, scale, chroma) = match f.color.range {
+                ColorRange::Full => (0., 255., 255.),
+                ColorRange::Limited => (16., 219., 224.),
+            };
+            let (kr, kb) = match f.color.matrix {
+                MatrixCoefficients::Bt601 => (0.299, 0.114),
+                MatrixCoefficients::Bt709 => (0.2126, 0.0722),
+            };
+            let l = (f64::from(luma[x]) - offset) / scale;
+            let r = l + 2. * (1. - kr) * (f64::from(cr) - 128.) / chroma;
+            let b = l + 2. * (1. - kb) * (f64::from(cb) - 128.) / chroma;
+            let g = (l - kr * r - kb * b) / (1. - kr - kb);
+            [r, g, b].map(|c| {
+                let c = c.clamp(0., 1.);
+                let linear = if c < 0.081 {
+                    c / 4.5
+                } else {
+                    ((c + 0.099) / 1.099).powf(1. / 0.45)
+                };
+                let srgb = if linear <= 0.0031308 {
+                    linear * 12.92
+                } else {
+                    1.055 * linear.powf(1. / 2.4) - 0.055
+                };
+                (srgb * 255.).round() as u8
+            })
+        };
+        assert_eq!(pixel[3], 255);
+        for j in 0..3 {
+            let err = want[j].abs_diff(pixel[j]);
+            max = max.max(err);
+            sum += u64::from(err);
+        }
+    }
+    assert!(
+        max <= 2 && sum * 2 <= u64::from(width * height) * 3,
+        "max {max}, sum {sum}"
+    );
+}
+fn decoded(c: &VideoStreamConfig, i: u32) -> DecodedVideoFrame {
+    let f = test_pattern(c, i).unwrap();
+    let data = IntraVideoDecoder::encode(&f).unwrap();
+    IntraVideoDecoder::decode(c, StreamGeneration(1), &data).unwrap()
+}
+#[test]
+#[ignore = "native GPU"]
+fn pixel_matrix() {
+    let gpu = gpu();
+    for format in [PixelFormat::I420, PixelFormat::Nv12, PixelFormat::Rgba8] {
+        let mut c = config(format, [641, 359]);
+        if format == PixelFormat::Rgba8 {
+            c.color.transfer = TransferFunction::Srgb
+        }
+        for (j, r) in [Rotation::R0, Rotation::R90, Rotation::R180, Rotation::R270]
+            .into_iter()
+            .enumerate()
+        {
+            for crop in [false, true] {
+                let v = if crop {
+                    VisibleRect {
+                        x: 13,
+                        y: 7,
+                        width: 615,
+                        height: 343,
+                    }
+                } else {
+                    VisibleRect::full(c.coded_size)
+                };
+                let size = v.size(r);
+                let (mut runner, tex) = setup(gpu.clone(), &c, size, false);
+                for matrix in [MatrixCoefficients::Bt601, MatrixCoefficients::Bt709] {
+                    for range in [ColorRange::Limited, ColorRange::Full] {
+                        c.color.matrix = matrix;
+                        c.color.range = range;
+                        let mut f = decoded(&c, 13);
+                        f.visible_rect = v;
+                        f.rotation = r;
+                        f.display_size = size;
+                        let mut input = decoded(&c, 13);
+                        input.visible_rect = v;
+                        input.rotation = r;
+                        input.display_size = size;
+                        tex.submit(input).unwrap();
+                        let out = runner.step(Duration::ZERO).unwrap();
+                        let actual = runner.readback_target(&out, tex.image()).unwrap();
+                        compare(&f, &actual);
+                        let name = match (format, j, crop, matrix, range) {
+                            (
+                                PixelFormat::I420,
+                                0,
+                                false,
+                                MatrixCoefficients::Bt601,
+                                ColorRange::Limited,
+                            ) => "bt601-limited",
+                            (
+                                PixelFormat::I420,
+                                0,
+                                false,
+                                MatrixCoefficients::Bt709,
+                                ColorRange::Full,
+                            ) => "bt709-full",
+                            (
+                                PixelFormat::Nv12,
+                                1,
+                                false,
+                                MatrixCoefficients::Bt709,
+                                ColorRange::Full,
+                            ) => "nv12-rot90",
+                            (
+                                PixelFormat::Nv12,
+                                0,
+                                true,
+                                MatrixCoefficients::Bt709,
+                                ColorRange::Limited,
+                            ) => "odd-crop",
+                            _ => continue,
+                        };
+                        save(name, size, &actual)
+                    }
+                }
+            }
+        }
+    }
+}
+#[test]
+#[ignore = "native GPU"]
+fn steady() {
+    let c = config(PixelFormat::Nv12, [1920, 1080]);
+    let (mut runner, t) = setup(gpu(), &c, c.coded_size, false);
+    let mut prev = vec![];
+    for i in 0..22 {
+        let before = t.stats();
+        t.submit(decoded(&c, i)).unwrap();
+        let out = runner.step(Duration::ZERO).unwrap();
+        let data = runner.readback_target(&out, t.image()).unwrap();
+        assert!(data != prev);
+        prev = data;
+        let after = t.stats();
+        assert_eq!(after.commits, before.commits + 1);
+        if i >= 6 {
+            assert_eq!(out.report.work.created_buffer_calls, 0);
+            assert_eq!(out.report.work.created_texture_calls, 0);
+            assert_eq!(out.report.work.total_bind_group_calls(), 0);
+            assert_eq!(out.report.work.created_pipeline_calls, 0);
+            assert_eq!(
+                after,
+                VideoStats {
+                    commits: before.commits + 1,
+                    ..before
+                }
+            );
+        }
+    }
+}
+#[test]
+#[ignore = "native GPU"]
+fn ui_composite() {
+    let c = config(PixelFormat::I420, [320, 180]);
+    let (mut runner, t) = setup(gpu(), &c, c.coded_size, true);
+    let mut prev = vec![];
+    for i in 0..9 {
+        t.submit(decoded(&c, i * 3)).unwrap();
+        let out = runner.step(Duration::ZERO).unwrap();
+        let composite = runner.readback_primary(&out).unwrap();
+        let original = runner.readback_target(&out, t.image()).unwrap();
+        let sprite = |bytes: &[u8]| {
+            bytes
+                .as_chunks::<1280>()
+                .0
+                .iter()
+                .take(48)
+                .flat_map(|row| &row[..192])
+                .copied()
+                .collect::<Vec<_>>()
+        };
+        let part = sprite(&composite);
+        assert!(part != sprite(&original) && part != prev);
+        prev = part;
+        let registrations = runner
+            .runtime_mut()
+            .with_driver_scope(|scope| {
+                scope.with_world_mut(|world| {
+                    let ui = world.non_send::<nara_ui::Ui>();
+                    ui.document(ui.surface_ids()[0])
+                        .unwrap()
+                        .frame_image_registrations()
+                })
+            })
+            .unwrap();
+        assert!(registrations.post_operation_fault.is_none());
+        assert_eq!(registrations.output, (i as usize + 1).min(3));
+        if i == 8 {
+            save("ui-composite", c.coded_size, &composite)
+        }
+    }
+}
+#[test]
+#[ignore = "native GPU"]
+fn reset_cancels_unsubmitted_input_and_clears_old_output() {
+    let c = config(PixelFormat::Nv12, [32, 32]);
+    let (mut runner, texture) = setup(gpu(), &c, c.coded_size, false);
+    let image = texture.image();
+    texture.submit(decoded(&c, 0)).unwrap();
+    let first = runner.step(Duration::ZERO).unwrap();
+    assert!(
+        runner
+            .readback_target(&first, image)
+            .unwrap()
+            .iter()
+            .any(|&v| v != 0)
+    );
+    drop(first);
+    texture.submit(decoded(&c, 1)).unwrap();
+    texture.reset(StreamGeneration(2)).unwrap();
+    assert_eq!(
+        texture.reset(StreamGeneration(2)),
+        Err(VideoError::StaleGeneration)
+    );
+    for _ in 0..2 {
+        let out = runner.step(Duration::ZERO).unwrap();
+        assert!(
+            runner
+                .readback_target(&out, image)
+                .unwrap()
+                .iter()
+                .all(|&v| v == 0)
+        );
+    }
+    let mut next = decoded(&c, 2);
+    next.stream_generation = StreamGeneration(2);
+    texture.submit(next).unwrap();
+    let out = runner.step(Duration::ZERO).unwrap();
+    assert!(
+        runner
+            .readback_target(&out, image)
+            .unwrap()
+            .iter()
+            .any(|&v| v != 0)
+    );
+    assert_eq!(texture.stats().commits, 2);
+}
+#[test]
+#[ignore = "native GPU"]
+fn lifecycle() {
+    let recovery = gpu();
+    let gpu = gpu();
+    assert_ne!(gpu.epoch(), recovery.epoch());
+    let c = config(PixelFormat::I420, [32, 32]);
+    let mock = MockVideoDecoder::default();
+    let live = mock.live.clone();
+    let mut player = VideoPlayer::new(mock, Default::default());
+    for _ in 0..100 {
+        let (mut runner, t) = setup(gpu.clone(), &c, c.coded_size, false);
+        let g = player.open(c.clone()).unwrap();
+        let packet = |generation| EncodedVideoPacket {
+            generation,
+            track: 1,
+            pts: MediaTime(0),
+            dts: None,
+            duration: Duration::from_millis(33),
+            keyframe: true,
+            data: Arc::from([1]),
+        };
+        player.play().unwrap();
+        for _ in 0..2 {
+            player.enqueue(packet(g)).unwrap();
+        }
+        player.pump().unwrap();
+        assert_eq!(player.state(), VideoState::Playing);
+        player.pause().unwrap();
+        player.play().unwrap();
+        player.seek(MediaTime(123)).unwrap();
+        player.seek(MediaTime(0)).unwrap();
+        assert!(player.enqueue(packet(g)).is_err());
+        t.submit(decoded(&c, 1)).unwrap();
+        let out = runner.step(Duration::ZERO).unwrap();
+        let first = out
+            .images
+            .iter()
+            .find(|(p, _)| p.image() == t.image())
+            .unwrap()
+            .1
+            .allocation_id();
+        runner.readback_target(&out, t.image()).unwrap();
+        drop(out);
+        let new = player.device_lost().unwrap();
+        let mut passes = runner.into_renderer().unwrap().retire_lost();
+        passes.remove_overlay(PassId("cutscene"));
+        let extent = Extent2d::new(32, 32).unwrap();
+        let mut builder = OffscreenRunner::builder(
+            recovery.clone(),
+            Default::default(),
+            extent,
+            Default::default(),
+        )
+        .unwrap();
+        let dst = builder.primary_image().image();
+        passes
+            .register_overlay(
+                PassId("cutscene"),
+                VideoCutscenePass::new(t.image(), RenderTarget::Image(dst), VideoFit::Fit),
+            )
+            .unwrap();
+        let app = builder.app_mut();
+        app.add_plugins(RenderPlugin::default()).unwrap();
+        let world = app.world_mut().unwrap();
+        world
+            .resource_mut::<RenderImageTargets>()
+            .insert(RenderImagePacket::new(t.image(), extent).unwrap());
+        world.insert_non_send(passes);
+        let mut runner = builder.start().unwrap();
+        t.reset(new).unwrap();
+        assert!(t.submit(decoded(&c, 1)).is_err());
+        let mut f = decoded(&c, 2);
+        f.stream_generation = new;
+        t.submit(f).unwrap();
+        let out = runner.step(Duration::ZERO).unwrap();
+        assert_ne!(
+            out.images
+                .iter()
+                .find(|(p, _)| p.image() == t.image())
+                .unwrap()
+                .1
+                .allocation_id(),
+            first
+        );
+        runner.readback_target(&out, t.image()).unwrap();
+        drop(out);
+        player.close().unwrap();
+        assert_eq!(live.get(), 0);
+        let slots = t.output_leases();
+        assert_eq!(slots.len(), 3);
+        drop(runner.into_renderer().unwrap().retire_lost());
+        drop(t);
+        recovery.poll().unwrap();
+        assert!(slots.iter().all(|s| s.upgrade().is_none()));
+    }
+}

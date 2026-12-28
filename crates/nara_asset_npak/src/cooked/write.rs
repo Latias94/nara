@@ -97,7 +97,9 @@ pub fn write_npak_with_paths(
     let mut sorted = Vec::new();
     sorted.try_reserve_exact(count)?;
     for entry in entries {
-        if entry.kind.checked_to_wire().is_none() {
+        if entry.kind.checked_to_wire().is_none()
+            || (entry.kind == NpakEntryKind::Video && entry.compression != NpakCompression::None)
+        {
             return Err(NpakError::InvalidKind {
                 reference: entry.reference,
                 kind: entry.kind,

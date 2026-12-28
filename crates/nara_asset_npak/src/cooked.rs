@@ -839,6 +839,9 @@ fn read_toc(
         }
         let compression = NpakCompression::from_wire(row.u32().map_err(truncated)?)
             .ok_or_else(|| invalid("unknown compression"))?;
+        if kind == NpakEntryKind::Video && compression != NpakCompression::None {
+            return Err(invalid("compressed video"));
+        }
         if !compression.valid_lengths(stored_len, uncompressed_len) {
             return Err(invalid("incorrect entry lengths for compression"));
         }

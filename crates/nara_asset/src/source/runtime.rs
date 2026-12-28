@@ -184,6 +184,7 @@ pub struct ProductSnapshot {
     kind: Option<NpakEntryKind>,
     byte_len: u64,
     source_revision: u64,
+    pub(crate) import_edges: Vec<AssetDependencyEdge>,
     backing: ProductSnapshotBacking,
 }
 
@@ -197,6 +198,11 @@ enum ProductSnapshotBacking {
 }
 
 impl ProductSnapshot {
+    /// Carries import metadata from the same source generation without opening the payload.
+    pub fn with_import_edges(mut self, edges: Vec<AssetDependencyEdge>) -> Self {
+        self.import_edges = edges;
+        self
+    }
     #[must_use]
     pub fn from_positional_and_reopenable(
         reference: AssetProductRef,
@@ -213,6 +219,7 @@ impl ProductSnapshot {
             kind,
             byte_len,
             source_revision,
+            import_edges: Vec::new(),
             backing: ProductSnapshotBacking::Pinned {
                 positional,
                 reopenable,
@@ -236,6 +243,7 @@ impl ProductSnapshot {
             kind,
             byte_len,
             source_revision,
+            import_edges: Vec::new(),
             backing: ProductSnapshotBacking::Pinned {
                 positional: shared.clone(),
                 reopenable: shared,
@@ -726,6 +734,7 @@ impl RuntimeAssetSource {
                     kind: expected,
                     byte_len,
                     source_revision: self.source_revision,
+                    import_edges: Vec::new(),
                     backing: ProductSnapshotBacking::Backend(Arc::clone(&self.backend)),
                 }))
             }
