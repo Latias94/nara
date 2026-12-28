@@ -273,16 +273,13 @@ struct BakeState {
 }
 
 #[cfg(feature = "rollback")]
-pub(super) fn bakes_are_checkpointable(world: &nara_ecs::World) -> bool {
-    world.get_resource::<BakeState>().is_none_or(|state| {
-        state.in_flight.is_empty()
-            && world
-                .get_resource::<TiledNavMesh3d>()
-                .is_none_or(|grid| grid.completed.is_empty())
-            && world
-                .get_resource::<TiledNavMeshBakeSettings>()
-                .is_some_and(|settings| settings.deterministic)
-    })
+pub(super) fn executor_idle(world: &nara_ecs::World) -> bool {
+    match world.get_resource::<BakeState>() {
+        None => true,
+        Some(state) => {
+            state.in_flight.is_empty() && world.contains_resource::<TiledNavMeshBakeSettings>()
+        }
+    }
 }
 
 type BakeResult = Result<Option<NavMeshTile3d>, NavTileBakeError>;
@@ -575,6 +572,7 @@ fn publish_bake<const FIXED: bool>(
             DVec3::ZERO,
             generation,
             stamp.obstacle_revision,
+            grid.slots[&coord].owner,
         )
         .map_err(Into::into)
     }) {
@@ -605,14 +603,7 @@ impl TiledNavMesh3d {
             if let Some(tile) = &mut tile {
                 Arc::make_mut(tile).set_source_to_local(self.source_to_local);
             }
-            let owner = self
-                .view()
-                .tile_owner(coord.into())
-                .unwrap_or(hodox::TileOwner {
-                    region: 0,
-                    instance: 0,
-                    generation: entry.generation,
-                });
+            let owner = self.slots[&coord].owner;
             let published = match self.publish_product(coord, tile.as_deref(), owner) {
                 Ok(()) => {
                     self.install(coord, tile);

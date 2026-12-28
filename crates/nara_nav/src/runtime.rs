@@ -22,8 +22,17 @@ thread_local! {
 /// its world on rollback. If the next sequence predates the retained entries,
 /// rebuild from the committed view before consuming further changes.
 pub type NavPublication = (u64, u64, NavChangeSet, PortalDelta);
+#[cfg(any(feature = "3d", feature = "scene-runtime"))]
+#[derive(Debug, PartialEq, Eq)]
+pub(crate) enum Retirement {
+    Retired,
+    StaleOwner,
+    Failed,
+}
 #[derive(Debug, Default, Clone)]
 pub(crate) struct History<V> {
+    #[cfg(feature = "rollback")]
+    pub window_digest: [u8; 32],
     #[cfg(feature = "rollback")]
     pub roots: Arc<VecDeque<Option<RootPair<V>>>>,
     pub dimension: std::marker::PhantomData<V>,
@@ -48,11 +57,19 @@ impl<V: SurfacePoint> History<V> {
             }
             roots.push_back((!delta.1.is_empty()).then(|| (_before, _after.capture())));
         }
+        self.append((self.tick, self.seq, changes, delta));
+    }
+    pub(crate) fn append(&mut self, entry: NavPublication) {
         let log = Arc::make_mut(&mut self.log);
-        if log.len() == 1024 {
-            log.pop_front();
+        if log.len() == 1024
+            && let Some(_old) = log.pop_front()
+        {
+            #[cfg(feature = "rollback")]
+            crate::rollback::toggle_publication(&mut self.window_digest, &_old);
         }
-        log.push_back((self.tick, self.seq, changes, delta));
+        #[cfg(feature = "rollback")]
+        crate::rollback::toggle_publication(&mut self.window_digest, &entry);
+        log.push_back(entry);
         self.seq += 1;
     }
 }
@@ -64,11 +81,60 @@ pub(crate) struct PolicyEdit<V> {
     pub(crate) key: LinkId,
     pub(crate) previous: hodox::filter::OffMeshLinkPolicy,
 }
+/// Derive both indices in registration order. Mutations invalidate the entire index.
+#[derive(Debug, Default, Clone)]
+pub(crate) struct LinkRegistry {
+    forward: Arc<BTreeMap<OffMeshLinkId, LinkId>>,
+    index: std::sync::OnceLock<Arc<LinkIndex>>,
+}
+#[derive(Debug, Default, Clone)]
+struct LinkIndex {
+    reverse: BTreeMap<LinkId, OffMeshLinkId>,
+    #[cfg(feature = "rollback")]
+    ordinals: BTreeMap<OffMeshLinkId, usize>,
+}
+impl std::ops::Deref for LinkRegistry {
+    type Target = BTreeMap<OffMeshLinkId, LinkId>;
+    fn deref(&self) -> &Self::Target {
+        &self.forward
+    }
+}
+impl std::ops::DerefMut for LinkRegistry {
+    fn deref_mut(&mut self) -> &mut Self::Target {
+        self.index.take();
+        Arc::make_mut(&mut self.forward)
+    }
+}
+impl FromIterator<(OffMeshLinkId, LinkId)> for LinkRegistry {
+    fn from_iter<I: IntoIterator<Item = (OffMeshLinkId, LinkId)>>(iter: I) -> Self {
+        Self {
+            forward: Arc::new(iter.into_iter().collect()),
+            index: Default::default(),
+        }
+    }
+}
+impl LinkRegistry {
+    fn lookup(&self) -> &LinkIndex {
+        self.index.get_or_init(|| {
+            let mut index = LinkIndex::default();
+            for (&id, &key) in self.forward.iter() {
+                #[cfg(feature = "rollback")]
+                index.ordinals.insert(id, index.reverse.len());
+                index.reverse.insert(key, id);
+            }
+            Arc::new(index)
+        })
+    }
+    #[cfg(feature = "rollback")]
+    pub fn ordinal(&self, id: OffMeshLinkId) -> Option<usize> {
+        self.lookup().ordinals.get(&id).copied()
+    }
+}
 #[derive(Debug)]
 pub(crate) struct Runtime<V: SurfacePoint> {
     pub world: NavWorld<V>,
     pub history: History<V>,
-    pub ids: BTreeMap<OffMeshLinkId, LinkId>,
+    pub ids: LinkRegistry,
     pub profile: AgentProfile,
     pub(crate) obstacles: Vec<hodox::DynamicObstacle<V>>,
     pub(crate) policy_edit: Option<PolicyEdit<V>>,
@@ -78,7 +144,7 @@ impl<V: SurfacePoint> Default for Runtime<V> {
         Self {
             world: NavWorld::new(),
             history: History::default(),
-            ids: BTreeMap::new(),
+            ids: LinkRegistry::default(),
             profile: AgentProfile::humanoid_default(),
             obstacles: Vec::new(),
             policy_edit: None,
@@ -136,9 +202,15 @@ impl<V: PartialEq> PartialEq for Recipe<V> {
             && self.filter == other.filter
             && self.partial == other.partial
             && self.profile == other.profile
+            && self.root == other.root
     }
 }
 impl<V: SurfacePoint> Runtime<V> {
+    #[cfg(feature = "rollback")]
+    pub fn restore(&mut self, checkpoint: &Self) {
+        // Clone also forks the world's transaction and provisional authority.
+        *self = checkpoint.clone();
+    }
     pub fn mounted(
         world: NavWorld<V>,
         profile: AgentProfile,
@@ -236,6 +308,23 @@ impl<V: SurfacePoint> Runtime<V> {
         let publication = self.world.commit(tx)?;
         self.history.record(publication, before, &self.world);
         Ok(())
+    }
+    #[cfg(any(feature = "3d", feature = "scene-runtime"))]
+    pub fn retire(
+        &mut self,
+        coord: hodox::identity::TileCoord,
+        owner: hodox::TileOwner,
+    ) -> Retirement {
+        if self.world.view().tile_owner(coord) != Some(owner) {
+            return Retirement::StaleOwner;
+        }
+        let mut tx = self.tx();
+        tx.retire_tile(coord, owner);
+        if self.commit(tx).is_ok() {
+            Retirement::Retired
+        } else {
+            Retirement::Failed
+        }
     }
     #[cfg(any(feature = "3d", feature = "scene-runtime"))]
     pub fn stage(
@@ -337,7 +426,11 @@ impl<V: SurfacePoint> Runtime<V> {
             let publication = Arc::make_mut(&mut self.history.log)
                 .back_mut()
                 .expect("just published");
+            #[cfg(feature = "rollback")]
+            crate::rollback::toggle_publication(&mut self.history.window_digest, publication);
             publication.2.admission = self.world.view().admission_revision();
+            #[cfg(feature = "rollback")]
+            crate::rollback::toggle_publication(&mut self.history.window_digest, publication);
         } else {
             self.policy_edit = Some(PolicyEdit {
                 tick,
@@ -563,10 +656,7 @@ impl<V: SurfacePoint> Runtime<V> {
         })
     }
     pub fn marker(&self, key: LinkId, start: V) -> Option<(OffMeshLinkId, bool, crate::NavAreaId)> {
-        let id = self
-            .ids
-            .iter()
-            .find_map(|(&id, &k)| (k == key).then_some(id))?;
+        let id = *self.ids.lookup().reverse.get(&key)?;
         let link = *self.world.view().link(key)?;
         Some((
             id,

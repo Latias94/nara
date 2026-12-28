@@ -555,6 +555,9 @@ fn checkpoints_preserve_policy_and_crossing_but_ignore_metrics() {
         run.policy(id, if policy == Closed { DrainOnly } else { Closed });
         assert_ne!(digest(&run), saved);
         run.policy(id, policy);
+        // Both publications remain observable even when the policy is undone.
+        let after_undo = digest(&run);
+        assert_ne!(after_undo, saved);
         let replay = |run: &mut Crossing| {
             (0..50)
                 .map(|_| {
@@ -574,6 +577,9 @@ fn checkpoints_preserve_policy_and_crossing_but_ignore_metrics() {
         world.resource_mut::<NavStepMetrics2d>().avoidance_us = u64::MAX;
         world.resource_mut::<NavStepMetrics3d>().searches_performed = usize::MAX;
         assert_eq!(digest(&run), saved);
+        run.policy(id, if policy == Closed { DrainOnly } else { Closed });
+        run.policy(id, policy);
+        assert_eq!(digest(&run), after_undo);
         assert_eq!(replay(&mut run), expected);
         let mut other = Crossing::new(MotionMode::Transform);
         let other_id = other.direct_2d();

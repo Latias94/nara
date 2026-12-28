@@ -266,3 +266,57 @@ fn carve(input: &impl Source, rings: &[Vec<DVec2>]) -> Result<Cut, hodox::CarveE
         blockers: polygons,
     })
 }
+
+#[cfg(feature = "rollback")]
+#[test]
+fn equal_geometry_rewinds_corridor_and_history_window() {
+    use crate::{NavAgent2d, rollback::NavCheckpoint2d};
+    use nara_input::replay::CanonicalDigest;
+    let mesh = NavMesh2dAsset::new(vec![Vec2::ZERO, Vec2::X, Vec2::Y], vec![[0, 1, 2]]).unwrap();
+    let nav = NavMesh2dQuery::new(Arc::new(mesh)).unwrap();
+    let plan = |q: &NavMesh2dQuery| {
+        q.find_path(Vec2::splat(0.1), Vec2::splat(0.3), &Default::default())
+            .unwrap()
+    };
+    let saved = plan(&nav);
+    let mut world = nara_ecs::World::new();
+    world.insert_resource(nav);
+    let cp = NavCheckpoint2d::capture(&world, |_| true);
+    let digest = |w: &nara_ecs::World| {
+        let mut d = CanonicalDigest::new("history");
+        NavCheckpoint2d::write_digest(w, |_| None, &mut d).unwrap();
+        d.finish()
+    };
+    let initial = digest(&world);
+    let future = {
+        let mut q = world.resource_mut::<NavMesh2dQuery>();
+        let mut filter = NavQueryFilter::default();
+        filter.set_area_cost(crate::NavAreaId(0), 2.).unwrap();
+        for _ in 0..512 {
+            q.set_filter(filter.clone());
+            q.set_filter(Default::default());
+        }
+        assert!(q.pull_funnel(&saved).is_some());
+        q.set_filter(filter);
+        q.set_filter(Default::default());
+        assert!(q.pull_funnel(&saved).is_none());
+        plan(&q)
+    };
+    assert_ne!(digest(&world), initial);
+    assert_eq!(future, saved);
+    let agent = |path| {
+        let mut a = NavAgent2d::default();
+        a.follow_path(path);
+        a
+    };
+    assert!(!agent(saved.clone()).checkpoint_eq(&agent(future.clone())));
+    let bytes = crate::portable::export_2d(&world, &[]).unwrap();
+    let rolled = digest(&world);
+    crate::portable::import_2d(&mut world, &[], &bytes, Default::default()).unwrap();
+    assert_eq!(digest(&world), rolled);
+    cp.restore(&mut world);
+    let q = world.resource::<NavMesh2dQuery>();
+    assert_eq!(digest(&world), initial);
+    assert!(q.pull_funnel(&saved).is_some());
+    assert!(q.pull_funnel(&future).is_none());
+}

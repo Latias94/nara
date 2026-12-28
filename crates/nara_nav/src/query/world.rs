@@ -344,6 +344,11 @@ impl NavMesh3dQuery {
         tx.set_connectivity_complete(complete);
         self.runtime.world.publish_provisional(tx)
     }
+    /// Reacquire decision authority for this query's active connectivity stage.
+    /// Restores fork the branch, invalidating every previously issued token.
+    pub fn connectivity_token(&self) -> Option<hodox::ProvisionalToken> {
+        self.runtime.world.provisional_token()
+    }
     /// Resolve a staged change on the current branch, recording its publication.
     pub fn finalize_connectivity(
         &mut self,

@@ -115,6 +115,10 @@ impl Default for NavTileConfig {
 #[derive(Debug, thiserror::Error)]
 #[non_exhaustive]
 pub enum NavTileError {
+    #[error("duplicate tile coordinate {0:?} in publication batch")]
+    DuplicateCoord(NavTileCoord),
+    #[error("tile radius or height differs from the mounted agent envelope")]
+    IncompatibleEnvelope,
     #[error("tile transaction rejected: {0:?}")]
     Publication(hodox::TransactionError),
     #[error("invalid navigation tile size, origin, border, or seam tolerance")]

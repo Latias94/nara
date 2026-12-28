@@ -182,6 +182,9 @@ impl NavMeshTile3d {
         if id.0 == 0 || self.variants.contains_key(&id) {
             return Err(NavTileError::InvalidConfig);
         }
+        if !same_envelope(self.mesh.agent_profile(), mesh.agent_profile()) {
+            return Err(NavTileError::IncompatibleEnvelope);
+        }
         self.variants.insert(id, Arc::new(Self::new(mesh)));
         Ok(self)
     }
@@ -535,6 +538,9 @@ impl NavMeshTile3d {
         })
     }
 }
+fn same_envelope(a: AgentProfile, b: AgentProfile) -> bool {
+    a.radius() == b.radius() && a.height() == b.height()
+}
 fn locate_edge(triangles: &[[u32; 3]], a: u32, b: u32) -> Option<(usize, usize)> {
     triangles.iter().enumerate().find_map(|(i, t)| {
         (0..3)
@@ -574,8 +580,8 @@ impl TiledNavMesh3d {
     pub fn publications(&self) -> &std::collections::VecDeque<crate::NavPublication> {
         &self.runtime.history.log
     }
-    pub(super) fn product_profile(&self) -> AgentProfile {
-        let p = self.runtime.profile;
+    // The first mounted product supplies clearance. Only seam elevation uses grid policy.
+    pub(super) fn product_profile(&self, p: AgentProfile) -> AgentProfile {
         AgentProfile::new(
             p.radius(),
             p.height(),
@@ -591,9 +597,9 @@ impl TiledNavMesh3d {
         owner: TileOwner,
     ) -> Result<(), NavTileError> {
         let pending = BTreeMap::from([(coord, tile.map(|t| Arc::new(t.clone())))]);
-        let (tx, next) = self.products(&pending, owner)?;
+        let (tx, next, profile) = self.products(&pending, owner)?;
         self.runtime.commit(tx).map_err(NavTileError::Publication)?;
-        self.runtime.profile = self.product_profile();
+        self.runtime.profile = profile;
         self.next_border = next;
         Ok(())
     }
@@ -601,10 +607,27 @@ impl TiledNavMesh3d {
         &self,
         pending: &BTreeMap<NavTileCoord, Option<Arc<NavMeshTile3d>>>,
         owner: TileOwner,
-    ) -> Result<(hodox::NavTransaction<hodox::verim::DVec3>, u64), NavTileError> {
+    ) -> Result<
+        (
+            hodox::NavTransaction<hodox::verim::DVec3>,
+            u64,
+            AgentProfile,
+        ),
+        NavTileError,
+    > {
         let mut tx = self.runtime.tx();
         let mut next = self.next_border;
-        let profile = self.product_profile();
+        let mut profile = self.profile_bound.then_some(self.runtime.profile);
+        for tile in pending.values().flatten() {
+            let baked = tile.mesh.agent_profile();
+            if !same_envelope(
+                *profile.get_or_insert_with(|| self.product_profile(baked)),
+                baked,
+            ) {
+                return Err(NavTileError::IncompatibleEnvelope);
+            }
+        }
+        let profile = profile.unwrap_or(self.runtime.profile);
         let view = self.view();
         let lookup = |c| {
             pending
@@ -741,7 +764,7 @@ impl TiledNavMesh3d {
                 }
             }
         }
-        Ok((tx, next))
+        Ok((tx, next, profile))
     }
 }
 #[cfg(feature = "rollback")]

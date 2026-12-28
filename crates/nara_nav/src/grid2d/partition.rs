@@ -150,6 +150,7 @@ impl PartitionedGridNav2d {
     }
 
     #[must_use]
+    /// Includes prepared chunks during PrePublish. Iteration and lookup stay committed.
     pub fn is_chunk_resident(&self, coord: NavChunkCoord2d) -> bool {
         self.chunks.contains_key(&coord) || self.staged.as_ref().is_some_and(|(c, _)| *c == coord)
     }

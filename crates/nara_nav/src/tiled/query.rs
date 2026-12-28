@@ -293,15 +293,6 @@ impl TiledNavMesh3d {
         path.set_tiles(revisions, TiledCorridor { faces, landings });
         Some(path)
     }
-    pub fn minimum_cost(&self, filter: &NavQueryFilter) -> f64 {
-        let costs = std::array::from_fn(|area| {
-            self.minimum_area_costs[area]
-                .first_key_value()
-                .map_or(f32::INFINITY, |(&bits, _)| f32::from_bits(bits))
-        });
-        filter.minimum_present_cost(&costs)
-    }
-
     #[must_use]
     pub fn reachability(
         &self,
@@ -588,7 +579,7 @@ impl TiledNavMesh3d {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::{NavAreaId, NavMesh3dAsset, NavMeshTile3d};
+    use crate::{NavMesh3dAsset, NavMeshTile3d};
 
     #[cfg(feature = "rollback")]
     #[test]
@@ -665,36 +656,6 @@ mod tests {
             )
             .is_none()
         );
-    }
-
-    #[test]
-    fn minimum_cost_uses_only_resident_area_ids_including_filter_overrides() {
-        let mut grid = TiledNavMesh3d::default();
-        let first = NavTileCoord::new(0, 0);
-        let second = NavTileCoord::new(1, 0);
-        let inexpensive = NavAreaId(63);
-        let tile = |x, area| {
-            let origin = Vec3::X * x;
-            let mut costs = [4.0; 64];
-            costs[63] = 0.125;
-            NavMeshTile3d::new(
-                NavMesh3dAsset::new(
-                    vec![origin, origin + Vec3::X, origin + Vec3::Z],
-                    vec![[0, 1, 2]],
-                )
-                .unwrap()
-                .with_areas(vec![area], costs)
-                .unwrap(),
-            )
-        };
-        let mut filter = NavQueryFilter::default();
-        filter.set_area_cost(inexpensive, 0.25).unwrap();
-        grid.insert_tile(first, tile(0.0, NavAreaId(0))).unwrap();
-        assert_eq!(grid.minimum_cost(&filter), 4.0);
-        grid.insert_tile(second, tile(16.0, inexpensive)).unwrap();
-        assert_eq!(grid.minimum_cost(&filter), 0.25);
-        grid.remove_tile(second).unwrap();
-        assert_eq!(grid.minimum_cost(&filter), 4.0);
     }
 }
 #[cfg(feature = "rollback")]

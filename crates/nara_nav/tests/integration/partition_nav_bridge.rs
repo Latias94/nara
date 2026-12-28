@@ -631,3 +631,190 @@ fn nav3d_bridge_batch_rollback_restores_previous_tiles_and_superseded_pre_publis
         );
     }
 }
+
+#[test]
+fn terminal_activations_never_displace_an_occupant_and_failed_retirement_retries() {
+    use SceneChunkLifecyclePhase::*;
+    let mut app = App::new();
+    app.add_plugins((
+        ComponentRegistryPlugin,
+        AssetPlugin,
+        ScenePlugin,
+        SpatialPlugin,
+        PartitionNav2dBridgePlugin,
+        PartitionNav3dBridgePlugin,
+    ))
+    .unwrap();
+    let first = SceneActivationKey::new(
+        RegionId::new(asset_id(11), [0, 0, 0]),
+        SceneInstanceId::from_raw(700),
+        1,
+    );
+    let second = SceneActivationKey::new(
+        RegionId::new(asset_id(12), [0, 0, 0]),
+        SceneInstanceId::from_raw(701),
+        1,
+    );
+    let coord = NavTileCoord::new(0, 0);
+    let chunk = NavChunkCoord2d::new(0, 0);
+    let config = NavTileConfig::default();
+    let write = |app: &mut App, k: SceneActivationKey, phase| {
+        app.world_mut()
+            .unwrap()
+            .resource_mut::<Messages<SceneChunkLifecycleEvent>>()
+            .write(SceneChunkLifecycleEvent {
+                region: k.region,
+                instance: k.instance,
+                generation: k.generation,
+                phase,
+            });
+    };
+    let provide = |app: &mut App, k: SceneActivationKey| {
+        app.world_mut()
+            .unwrap()
+            .resource_mut::<PartitionNav3dProvider>()
+            .register_tiles(k.region, vec![(coord, flat_nav_tile(config, coord))])
+    };
+    let check = |app: &App, k: SceneActivationKey| {
+        let owner = Some((k.region, k.instance, k.generation));
+        assert_eq!(
+            app.world()
+                .resource::<PartitionNav2dBridgeState>()
+                .owner_of_coord(chunk),
+            owner
+        );
+        assert_eq!(
+            app.world()
+                .resource::<PartitionNav3dBridgeState>()
+                .owner_of_tile(coord),
+            owner
+        );
+    };
+    app.insert_resource(PartitionedGridNav2d::new(2, 2, 1., Vec2::ZERO).unwrap())
+        .unwrap();
+    app.insert_resource(TiledNavMesh3d::default()).unwrap();
+    provide(&mut app, first);
+    write(&mut app, first, PrePublish);
+    app.step_fixed(FixedTime::DEFAULT_TIMESTEP).unwrap();
+    check(&app, first);
+    for (i, terminal) in [None, Some(Failed), Some(Cancelled)]
+        .into_iter()
+        .enumerate()
+    {
+        let replacement =
+            SceneActivationKey::new(second.region, SceneInstanceId::from_raw(710 + i as u64), 1);
+        provide(&mut app, replacement);
+        let mut gate = app
+            .world_mut()
+            .unwrap()
+            .resource_mut::<SceneActivationGate>();
+        assert!(gate.prepare_publish(replacement));
+        gate.abort(replacement);
+        if terminal.is_some() {
+            gate.cancel_publish(replacement);
+        }
+        write(&mut app, replacement, PrePublish);
+        if let Some(phase) = terminal {
+            write(&mut app, replacement, phase);
+        }
+        app.step_fixed(FixedTime::DEFAULT_TIMESTEP).unwrap();
+        check(&app, first);
+    }
+    // A queued activation loses its barrier while another stage owns the writer.
+    // Neither gate will have an abort flag or a terminal message on the next pass.
+    let staged = SceneActivationKey::new(first.region, SceneInstanceId::from_raw(730), 2);
+    let queued = SceneActivationKey::new(second.region, SceneInstanceId::from_raw(731), 1);
+    for k in [staged, queued] {
+        provide(&mut app, k);
+        assert!(
+            app.world_mut()
+                .unwrap()
+                .resource_mut::<SceneActivationGate>()
+                .prepare_publish(k)
+        );
+        write(&mut app, k, PrePublish);
+    }
+    app.step_fixed(FixedTime::DEFAULT_TIMESTEP).unwrap();
+    check(&app, first);
+    for k in [staged, queued] {
+        app.world_mut()
+            .unwrap()
+            .resource_mut::<SceneActivationGate>()
+            .cancel_publish(k);
+    }
+    app.step_fixed(FixedTime::DEFAULT_TIMESTEP).unwrap();
+    check(&app, first);
+    assert!(
+        app.world()
+            .resource::<TiledNavMesh3d>()
+            .provisional_view()
+            .is_none()
+    );
+    provide(&mut app, second);
+    write(&mut app, second, PrePublish);
+    app.step_fixed(FixedTime::DEFAULT_TIMESTEP).unwrap();
+    check(&app, second);
+    assert_eq!(
+        app.world()
+            .resource::<PartitionNav3dBridgeState>()
+            .owner_of_region(first.region),
+        None
+    );
+    assert_eq!(
+        app.world()
+            .resource::<PartitionNav2dBridgeState>()
+            .owner_of_region(first.region),
+        None
+    );
+    let world = app.world_mut().unwrap();
+    assert!(
+        world
+            .resource_mut::<SceneActivationGate>()
+            .prepare_retire(second)
+    );
+    let owner = world
+        .resource::<TiledNavMesh3d>()
+        .view()
+        .tile_owner(coord.into())
+        .unwrap();
+    world
+        .resource_mut::<TiledNavMesh3d>()
+        .prepare_batch([(coord, flat_nav_tile(config, coord))], owner)
+        .unwrap();
+    write(&mut app, second, Retiring);
+    app.step_fixed(FixedTime::DEFAULT_TIMESTEP).unwrap();
+    assert!(
+        !app.world()
+            .resource::<SceneActivationGate>()
+            .is_retire_acked(second)
+    );
+    assert!(
+        app.world()
+            .resource::<PartitionNav3dBridgeState>()
+            .owner_of_tile(coord)
+            .is_some()
+    );
+    app.world_mut()
+        .unwrap()
+        .resource_mut::<TiledNavMesh3d>()
+        .decide_batch(false)
+        .unwrap();
+    app.step_fixed(FixedTime::DEFAULT_TIMESTEP).unwrap();
+    assert!(
+        app.world()
+            .resource::<SceneActivationGate>()
+            .is_retire_acked(second)
+    );
+    assert!(
+        app.world()
+            .resource::<PartitionNav3dBridgeState>()
+            .owner_of_tile(coord)
+            .is_none()
+    );
+    assert!(
+        app.world()
+            .resource::<TiledNavMesh3d>()
+            .tile(coord)
+            .is_none()
+    );
+}
