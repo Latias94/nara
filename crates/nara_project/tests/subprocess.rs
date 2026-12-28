@@ -281,3 +281,15 @@ fn output_modes_are_not_interchangeable() {
         ));
     }
 }
+
+#[test]
+fn cancellation_interrupts_startup_and_reaps_the_pending_process() {
+    let pending = DevSession::spawn_process(spec("game")).unwrap();
+    let mut checks = 0;
+    let result = pending.wait_ready_cancellable(Duration::from_secs(30), || {
+        checks += 1;
+        true
+    });
+    assert!(matches!(result, Err(DevSessionError::Cancelled)));
+    assert_eq!(checks, 1);
+}

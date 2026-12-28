@@ -210,15 +210,14 @@ fn apply_command(
                         })?,
                     );
                 }
-                prefabs::set_field(
+                prefabs::Destination::resolve(
                     scene,
                     registry,
                     inherited.as_deref(),
                     entity,
                     schema,
-                    &path,
-                    &value,
-                )?;
+                )?
+                .set_field(&path, &value)?;
             }
         }
         EditorCommand::SetComponent {
@@ -251,29 +250,14 @@ fn apply_command(
             for entity in BTreeSet::from_iter(entities) {
                 let view = projection.before_edit(entity);
                 let inherited = prefabs::projection(scene, prefabs, registry, view, entity)?;
-                let row = if let Some(expanded) = &inherited {
-                    if scene.variant.is_some() {
-                        prefabs::row(&expanded.document, entity)
-                            .ok_or(EditorError::MissingEntity(entity))?
-                    } else {
-                        let origin = expanded
-                            .provenance
-                            .get(&entity)
-                            .ok_or(EditorError::MissingEntity(entity))?;
-                        expanded
-                            .resolve_target(origin.instance, &origin.child_path)
-                            .ok_or(EditorError::MissingEntity(entity))?
-                    }
-                } else {
-                    row_mut(scene, entity)?
-                };
-                let record = row.components.get(&component).ok_or_else(|| {
-                    EditorError::MissingComponent {
-                        entity,
-                        component: component.clone(),
-                    }
-                })?;
-                let current = prefabs::known(&component, record, schema)?;
+                let mut destination = prefabs::Destination::resolve(
+                    scene,
+                    registry,
+                    inherited.as_deref(),
+                    entity,
+                    schema,
+                )?;
+                let current = destination.current()?;
                 let current = match current.get_path(&path) {
                     Ok(value) => value,
                     Err(ComponentFieldPathError::MissingField { .. }) => field
@@ -287,29 +271,10 @@ fn apply_command(
                     _ => next != *current,
                 };
                 if changed {
-                    if let (Some(expanded), crate::InspectorPatch::KeyedList(keyed_patch)) =
-                        (inherited.as_deref(), &patch)
-                    {
-                        prefabs::store_keyed_list_patch(
-                            scene,
-                            registry,
-                            expanded,
-                            entity,
-                            schema,
-                            &path,
-                            keyed_patch,
-                            &next,
-                        )?;
+                    if let crate::InspectorPatch::KeyedList(delta) = &patch {
+                        destination.patch_list(&path, delta, &next)?;
                     } else {
-                        prefabs::set_field(
-                            scene,
-                            registry,
-                            inherited.as_deref(),
-                            entity,
-                            schema,
-                            &path,
-                            &next,
-                        )?;
+                        destination.set_field(&path, &next)?;
                     }
                 }
             }
@@ -434,13 +399,20 @@ pub(super) fn row_index(scene: &SceneDocument, entity: EntityUuid) -> Option<usi
         .then_some(index)
 }
 
+pub(super) fn authored_index(
+    scene: &SceneDocument,
+    entity: EntityUuid,
+) -> Result<usize, EditorError> {
+    row_index(scene, entity)
+        .or_else(|| scene.entities.iter().position(|row| row.id == entity))
+        .ok_or(EditorError::MissingEntity(entity))
+}
+
 pub(super) fn row_mut(
     scene: &mut SceneDocument,
     entity: EntityUuid,
 ) -> Result<&mut SceneEntity, EditorError> {
-    let index = row_index(scene, entity)
-        .or_else(|| scene.entities.iter().position(|row| row.id == entity))
-        .ok_or(EditorError::MissingEntity(entity))?;
+    let index = authored_index(scene, entity)?;
     Ok(&mut scene.entities[index])
 }
 

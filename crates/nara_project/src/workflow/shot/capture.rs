@@ -103,16 +103,12 @@ impl ShotReport {
 pub fn capture_project(
     project: &Path,
     options: &ShotOptions,
-    mut stop_requested: impl FnMut() -> bool,
+    stop_requested: impl FnMut() -> bool,
     mut build_output: impl FnMut(BuildEvent),
     mut helper_stderr: impl FnMut(OutputLine),
 ) -> ShotReport {
     let mut diagnostics = Vec::new();
-    let mut interrupted = false;
-    let mut stop = || {
-        interrupted = interrupted || stop_requested();
-        interrupted
-    };
+    let mut stop = crate::workflow::sticky_cancellation(stop_requested);
     let result = (|| {
         options
             .settings

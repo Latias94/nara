@@ -1,10 +1,7 @@
 use std::borrow::Cow;
 
 use super::*;
-use crate::{
-    EditorRegistry,
-    document::{prefabs, row_index},
-};
+use crate::{EditorRegistry, document::prefabs};
 
 struct Replay<'a> {
     sessions: &'a BTreeMap<DocumentId, &'a EditorSession>,
@@ -99,50 +96,26 @@ impl PairedTransaction {
             let expanded = projection
                 .expanded()
                 .ok_or(EditorError::PrefabApplyTargetChanged)?;
-            if let Some(variant) = &scene.variant {
-                if variant.base_prefab != self.consumer_asset {
-                    return Err(EditorError::PrefabApplyTargetChanged);
-                }
-                if prefabs::override_source_path(
-                    scene,
-                    expanded,
-                    library,
-                    self.instance,
-                    self.consumer_asset,
-                    &self.path,
-                )? != self.target_source
-                {
-                    return Err(EditorError::PrefabApplyTargetChanged);
-                }
-                if variant.overrides.keys().any(|key| {
-                    PrefabOverridePath::parse(key, registry.catalog())
-                        .is_ok_and(|path| path == self.path)
-                }) {
-                    return Err(EditorError::StalePrefabOverride);
-                }
-            } else {
-                let mount = row_index(scene, self.instance)
-                    .and_then(|index| scene.entities[index].prefab.as_ref())
-                    .filter(|mount| mount.asset == self.consumer_asset)
-                    .ok_or(EditorError::PrefabApplyTargetChanged)?;
-                if prefabs::override_source_path(
-                    scene,
-                    expanded,
-                    library,
-                    self.instance,
-                    self.consumer_asset,
-                    &self.path,
-                )? != self.target_source
-                {
-                    return Err(EditorError::PrefabApplyTargetChanged);
-                }
-                if mount.overrides.keys().any(|key| {
-                    expanded
-                        .parse_override(self.instance, key, registry.catalog())
-                        .is_ok_and(|path| path == self.path)
-                }) {
-                    return Err(EditorError::StalePrefabOverride);
-                }
+            let mut overrides = prefabs::redo_overrides(
+                scene,
+                expanded,
+                self.instance,
+                self.consumer_asset,
+                registry.catalog(),
+            )?;
+            if prefabs::override_source_path(
+                scene,
+                expanded,
+                library,
+                self.instance,
+                self.consumer_asset,
+                &self.path,
+            )? != self.target_source
+            {
+                return Err(EditorError::PrefabApplyTargetChanged);
+            }
+            if overrides.any(|path| path == self.path) {
+                return Err(EditorError::StalePrefabOverride);
             }
             if prefabs::applied_value_with_catalog(
                 scene,
@@ -244,13 +217,8 @@ impl Replay<'_> {
                     let partner_index = self
                         .index(partner_doc, forward)
                         .ok_or_else(|| blocked(PairedHistoryBlockReason::CursorNotAtBoundary))?;
-                    let matches = partner.history.entries[partner_index]
-                        .pair
-                        .as_ref()
-                        .is_some_and(|entry| {
-                            entry.transaction == link.transaction
-                                && entry.participants == link.participants
-                        });
+                    let matches =
+                        link.matches_boundary(partner.history.entries[partner_index].pair.as_ref());
                     if !matches {
                         if pending.contains(&partner_doc) {
                             return Err(blocked(PairedHistoryBlockReason::CursorNotAtBoundary));

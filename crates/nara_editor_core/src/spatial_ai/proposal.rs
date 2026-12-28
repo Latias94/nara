@@ -104,9 +104,15 @@ pub struct ProposalStore {
     active_bytes: usize,
     recent: VecDeque<Arc<SceneCut>>,
     recent_bytes: usize,
-    query: Box<dyn SpatialQueryProvider>,
+    query: ProposalQueries,
     source_preview_active: bool,
     promotion: Option<PromotionReservation>,
+}
+
+// Select the local fast path once without changing the host provider contract.
+enum ProposalQueries {
+    Local(LocalSceneSpatialQuery),
+    Host(Box<dyn SpatialQueryProvider>),
 }
 
 struct PromotionReservation {
@@ -223,6 +229,8 @@ impl Receipt {
 
 pub(crate) struct PreparedReview {
     pub(crate) command: EditorCommand,
+    // A three-way merge can prove every proposed write already landed.
+    pub(crate) converged: bool,
 }
 
 impl ProposalStore {
@@ -241,7 +249,10 @@ impl ProposalStore {
             active_bytes: 0,
             recent: VecDeque::new(),
             recent_bytes: 0,
-            query: Box::new(query),
+            query: match (&query as &dyn std::any::Any).downcast_ref::<LocalSceneSpatialQuery>() {
+                Some(local) => ProposalQueries::Local(*local),
+                None => ProposalQueries::Host(Box::new(query)),
+            },
             source_preview_active: false,
             promotion: None,
         }
@@ -346,7 +357,7 @@ impl ProposalStore {
             reserved_bytes,
         };
         let key = Assessment::new(session, self.source_preview_active);
-        let _ = entry.assess(&*self.query, session, &live, key, None);
+        let _ = entry.assess(&self.query, session, &live, key, None);
         let id = entry.proposal.proposal_id.clone();
         self.active_bytes += reserved_bytes;
         self.active.insert(id.clone(), entry);
@@ -367,7 +378,7 @@ impl ProposalStore {
         {
             let key = Assessment::new(session, self.source_preview_active);
             if entry.assessed != Some(key) {
-                let _ = entry.assess(&*self.query, session, &SceneView::new(session), key, None);
+                let _ = entry.assess(&self.query, session, &SceneView::new(session), key, None);
             }
         } else {
             entry.status.block(Block::new(
@@ -396,7 +407,7 @@ impl ProposalStore {
             entry.proposal.document_id == document && entry.assessed != Some(key)
         }) {
             let live = live.get_or_insert_with(|| SceneView::new(session));
-            let _ = entry.assess(&*self.query, session, live, key, None);
+            let _ = entry.assess(&self.query, session, live, key, None);
             if entry.status.state == State::Stale {
                 stale.push(id.clone());
             }
@@ -478,13 +489,21 @@ impl ProposalStore {
             return Err(EditorError::StaleGesture);
         }
         self.validate_promotion(id, document, lease.entities())?;
+        let dangling =
+            operations::check_references(baseline.preview_scene(), candidate.preview_scene());
+        if !dangling.is_empty() {
+            return Err(EditorError::DanglingConsumerReferences {
+                document,
+                entities: dangling.into_iter().collect(),
+            });
+        }
         let entry = self.active.get_mut(id).ok_or(EditorError::StaleGesture)?;
         let before = baseline.authoring_snapshot();
         let live = SceneView::new(candidate);
         let mut status = ProposalStatus::new(id, entry.proposal.document_id);
         status.assessed_scene_rev = Some(live.revision);
         if let Err(block) = status.review_spatial(
-            &*self.query,
+            &self.query,
             &before,
             &live.snapshot,
             baseline.preview_scene(),
@@ -546,7 +565,7 @@ impl ProposalStore {
         }
         let key = Assessment::new(session, self.source_preview_active);
         let result = entry.assess(
-            &*self.query,
+            &self.query,
             session,
             &SceneView::new(session),
             key,
@@ -667,7 +686,7 @@ fn already_decided() -> ProposalError {
 impl QueuedProposal {
     fn assess(
         &mut self,
-        query: &dyn SpatialQueryProvider,
+        query: &ProposalQueries,
         session: &EditorSession,
         live: &SceneView,
         key: Assessment,
@@ -691,32 +710,32 @@ impl QueuedProposal {
                 .verify_badges
                 .clone_from(&self.proposal.verify_badges);
         }
-        let result = self
-            .prepare(session, live, selected)
-            .and_then(|(command, auto_merge)| {
-                status.state = if auto_merge {
-                    State::AutoMergeable
-                } else {
-                    State::Pending
-                };
-                session
-                    .preview_edit(command.clone(), |proposed, next| {
-                        let before = session.preview_scene();
-                        let dangling = operations::check_references(before, proposed);
-                        if !dangling.is_empty() {
-                            return Err(Block::new(
-                                State::Conflict,
-                                dangling,
-                                "this selection leaves dangling entity references",
-                            ));
-                        }
-                        status.review_spatial(query, snapshot, &next, before, proposed, None)
-                    })
-                    .map_err(Block::invalid)??;
-                Ok(command)
-            });
+        let result =
+            self.prepare(session, live, selected)
+                .and_then(|(command, auto_merge, converged)| {
+                    status.state = if auto_merge {
+                        State::AutoMergeable
+                    } else {
+                        State::Pending
+                    };
+                    session
+                        .preview_edit(command.clone(), |proposed, next| {
+                            let before = session.preview_scene();
+                            let dangling = operations::check_references(before, proposed);
+                            if !dangling.is_empty() {
+                                return Err(Block::new(
+                                    State::Conflict,
+                                    dangling,
+                                    "this selection leaves dangling entity references",
+                                ));
+                            }
+                            status.review_spatial(query, snapshot, &next, before, proposed, None)
+                        })
+                        .map_err(Block::invalid)??;
+                    Ok(PreparedReview { command, converged })
+                });
         let result = match result {
-            Ok(command) => Ok(PreparedReview { command }),
+            Ok(review) => Ok(review),
             Err(mut block) => {
                 if block.state == State::Stale && key.is_tentative() {
                     block.state = State::DeferredByLease;
@@ -743,7 +762,7 @@ impl QueuedProposal {
         session: &EditorSession,
         live: &SceneView,
         selected: Option<&BTreeSet<EntityUuid>>,
-    ) -> Result<(EditorCommand, bool), Block> {
+    ) -> Result<(EditorCommand, bool, bool), Block> {
         let snapshot = &live.snapshot;
         let proposal = &self.proposal;
         let targets: BTreeSet<_> = proposal.ops.iter().map(operations::target).collect();
@@ -926,7 +945,12 @@ impl QueuedProposal {
         if !deletions.is_empty() {
             commands.push(EditorCommand::Delete(deletions.into_iter().collect()));
         }
-        Ok((EditorCommand::Batch(commands), !drifted.is_empty()))
+        let fully_converged = commands.is_empty() && !converged.is_empty();
+        Ok((
+            EditorCommand::Batch(commands),
+            !drifted.is_empty(),
+            fully_converged,
+        ))
     }
 }
 
@@ -1106,7 +1130,7 @@ impl ProposalStatus {
 
     fn review_spatial(
         &mut self,
-        query: &dyn SpatialQueryProvider,
+        query: &ProposalQueries,
         before: &AuthoringSpatialSnapshot,
         proposed: &AuthoringSpatialSnapshot,
         before_scene: &SceneDocument,
@@ -1115,6 +1139,7 @@ impl ProposalStatus {
     ) -> Result<(), Block> {
         let mut conflicts = Vec::new();
         let mut unknown = false;
+        let mut geometry = None;
         let ids: BTreeSet<_> = before
             .entities
             .iter()
@@ -1167,11 +1192,16 @@ impl ProposalStatus {
                     reachability: unknown,
                 }
             } else {
+                let provider: &dyn SpatialQueryProvider = match query {
+                    ProposalQueries::Local(local) => geometry
+                        .get_or_insert_with(|| super::query::SceneGeometry::new(*local, placement)),
+                    ProposalQueries::Host(host) => host.as_ref(),
+                };
                 PlacementChecks {
                     entity,
-                    support: query.support(placement),
-                    overlap: query.overlap(placement),
-                    reachability: query.reachability(placement),
+                    support: provider.support(placement),
+                    overlap: provider.overlap(placement),
+                    reachability: provider.reachability(placement),
                 }
             };
             for result in checks.results() {

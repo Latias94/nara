@@ -156,6 +156,20 @@ fn game_child() {
         .set_output(|w: &World| Some(w.resource::<nara_app::RuntimeFrameStatus>().frame));
     let host = nara_dev_runtime::DevRuntimeHost::connect_from_env(launch.mode).unwrap();
     SimulationRunner::start(app, host).unwrap().run().unwrap();
+    if Path::new("hold_retirement").exists()
+        && env::current_exe()
+            .unwrap()
+            .parent()
+            .unwrap()
+            .ends_with("gen-1")
+    {
+        std::fs::write("retiring", []).unwrap();
+        let deadline = std::time::Instant::now() + Duration::from_secs(5);
+        while Path::new("hold_retirement").exists() {
+            assert!(std::time::Instant::now() < deadline);
+            std::thread::yield_now();
+        }
+    }
 }
 pub(super) fn spec(root: &Path) -> DevSessionSpec {
     let mut launch = DevLaunchConfig::new(DevLaunchMode::Headless);

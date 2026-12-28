@@ -49,3 +49,22 @@ pub use nara_cook::{
 };
 #[cfg(feature = "delivery")]
 pub use nara_manifest::ResolvedExportProfile;
+
+#[cfg(feature = "replay")]
+fn sticky_cancellation(mut requested: impl FnMut() -> bool) -> impl FnMut() -> bool {
+    let mut interrupted = false;
+    move || {
+        interrupted = interrupted || requested();
+        interrupted
+    }
+}
+
+#[cfg(all(test, feature = "replay"))]
+#[test]
+fn cancellation_latches_without_polling_the_source_again() {
+    let mut polls = [false, true].into_iter();
+    let mut stop = sticky_cancellation(|| polls.next().unwrap());
+    assert!(!stop());
+    assert!(stop());
+    assert!(stop());
+}

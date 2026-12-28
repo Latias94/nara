@@ -19,6 +19,25 @@ pub(crate) struct AssetBaseline {
 }
 
 impl AssetBaseline {
+    pub(crate) fn publish_edit<E: From<io::Error>>(
+        baseline: &mut Option<Self>,
+        path: &Path,
+        bytes: &[u8],
+        missing_filename: E,
+        external_modification: impl FnOnce(std::path::PathBuf) -> E,
+    ) -> Result<(), E> {
+        let name = path
+            .file_name()
+            .and_then(|name| name.to_str())
+            .ok_or(missing_filename)?;
+        Self::publish(baseline, path, name, bytes).map_err(|error| match error.kind() {
+            io::ErrorKind::AlreadyExists | io::ErrorKind::NotFound => {
+                external_modification(path.to_owned())
+            }
+            _ => error.into(),
+        })
+    }
+
     pub(crate) fn read(path: &Path, limit: usize) -> io::Result<(Self, Vec<u8>)> {
         let mut file = vfs::open_regular(path)?;
         let identity = FileIdentity::of(&file)?;

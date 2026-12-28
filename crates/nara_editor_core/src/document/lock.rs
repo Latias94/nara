@@ -83,7 +83,9 @@ fn lock_identity(path: &Path) -> Result<(LockKey, PathBuf), DocumentLockError> {
         content_digest(target.as_os_str().as_encoded_bytes())
     };
     let key = u128::from_le_bytes(*hash.first_chunk().expect("document digest is 32 bytes"));
-    let lock_root = resolve_lock_root(&parent)?.to_path_buf();
+    let lock_root = project_root(parent.as_path())?
+        .unwrap_or(parent.as_path())
+        .to_path_buf();
     let lock_key = LockKey {
         lock_root,
         file_name: ProjectWorkspaceLayout::document_lock_file(key),
@@ -91,20 +93,16 @@ fn lock_identity(path: &Path) -> Result<(LockKey, PathBuf), DocumentLockError> {
     Ok((lock_key, target))
 }
 
-fn resolve_lock_root(parent: &CanonicalPath) -> io::Result<&Path> {
-    for ancestor in parent.as_path().ancestors() {
+pub(super) fn project_root(parent: &Path) -> io::Result<Option<&Path>> {
+    for ancestor in parent.ancestors() {
         match std::fs::symlink_metadata(ancestor.join("nara.toml")) {
-            Ok(metadata) if metadata.is_file() && !is_link(&metadata) => return Ok(ancestor),
+            Ok(metadata) if metadata.is_file() && !is_link(&metadata) => return Ok(Some(ancestor)),
             Ok(_) => {}
-            Err(error)
-                if matches!(
-                    error.kind(),
-                    io::ErrorKind::NotFound | io::ErrorKind::PermissionDenied
-                ) => {}
+            Err(error) if error.kind() == io::ErrorKind::NotFound => {}
             Err(error) => return Err(error),
         }
     }
-    Ok(parent.as_path())
+    Ok(None)
 }
 
 fn map_safe_dir_error(error: io::Error) -> DocumentLockError {

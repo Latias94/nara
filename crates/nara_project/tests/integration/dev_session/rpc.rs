@@ -43,6 +43,7 @@ fn rpc_guest() {
             let result = match request.command {
                 Cmd::AcquireLease { .. } => Event::LeaseGranted { lease_id: 42 },
                 Cmd::QueryReadiness => Event::Readiness(ready),
+                Cmd::StepHostFrame => continue,
                 Cmd::Stop => Event::Stopped,
                 _ => panic!("unexpected control"),
             };
@@ -102,6 +103,14 @@ fn rpc_guest() {
                     replay_records: vec![],
                 })
             }
+            SessionRpcRequest::Patch(PatchRequest {
+                op: PatchOp::FieldRevert { .. },
+                ..
+            })
+            | SessionRpcRequest::Checkpoint(CheckpointRequest {
+                op: CheckpointOp::Rollback { .. },
+                ..
+            }) => continue,
             SessionRpcRequest::Patch(q) => {
                 assert_eq!(q.lease_id, 42);
                 assert!(matches!(q.op, PatchOp::LookupOp { .. }));
@@ -395,4 +404,40 @@ fn failed_actions_and_unmet_conditions_retain_the_receipt() {
         assert_eq!(outcome.error_code, Some(code));
         assert_eq!(outcome.value, expected);
     }
+}
+
+#[test]
+fn host_frame_timeout_retires_before_the_next_mutation() {
+    uncertain_timeout("host_frame");
+}
+#[test]
+fn patch_timeout_retires_before_the_next_mutation() {
+    uncertain_timeout("patch");
+}
+#[test]
+fn checkpoint_timeout_retires_before_the_next_mutation() {
+    uncertain_timeout("checkpoint");
+}
+
+fn uncertain_timeout(method: &str) {
+    let tmp = tempfile::tempdir().unwrap();
+    let mut session = spawn_guest(&tmp);
+    session.acquire_mutation_lease("timeout").unwrap();
+    let result = match method {
+        "patch" => session.command("patch", json!({"op":"field_revert", "key":{"session_epoch":1,"caller_id":1,"op_id":2}, "target_operation":{"session_epoch":1,"caller_id":1,"op_id":1}})).map(drop),
+        "checkpoint" => session.checkpoint(CheckpointOp::Rollback { checkpoint_id: 1 }).map(drop),
+        _ => session.step_host_frame(),
+    };
+    assert!(
+        matches!(result, Err(DevSessionError::ControlTimedOut)),
+        "{result:?}"
+    );
+    assert!(matches!(
+        session.acquire_mutation_lease("retry"),
+        Err(DevSessionError::Closed)
+    ));
+    assert_eq!(
+        session.stop().unwrap(),
+        nara_project::dev_session::DevSessionStop::AlreadyStopped
+    );
 }

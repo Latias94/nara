@@ -2308,3 +2308,92 @@ fn query_prefab_provenance_ipc_supports_compact_detailed_filter_pagination_and_s
         "expected PayloadTooLarge or truncated reply for tight max_bytes, got {tight:?}"
     );
 }
+
+#[test]
+fn only_converged_proposals_can_be_accepted_without_an_undo_step() {
+    let (mut workspace, document) = workspace();
+    let snapshot = workspace.authoring_snapshot(document).unwrap();
+    let target = entity(1);
+    for (id, value) in [("ineffective", "1"), ("converged", "7")] {
+        workspace
+            .submit_proposal(wire(
+                &snapshot,
+                id,
+                &[target],
+                vec![field_op(target, "gain", value)],
+            ))
+            .unwrap();
+    }
+    assert_eq!(
+        workspace
+            .decide_proposal(accept("ineffective"))
+            .unwrap_err()
+            .code,
+        Code::Conflict
+    );
+    assert_eq!(
+        workspace.proposal_status("ineffective").unwrap().state,
+        State::Pending
+    );
+    assert!(!workspace.session(document).unwrap().can_undo());
+    workspace
+        .apply(document, edit(target, "gain", ComponentValue::U64(7)))
+        .unwrap();
+    assert_eq!(
+        workspace
+            .decide_proposal(accept("converged"))
+            .unwrap()
+            .status
+            .state,
+        State::Accepted
+    );
+    assert!(workspace.undo(document).unwrap());
+    assert!(!workspace.undo(document).unwrap());
+    assert_eq!(
+        workspace.session(document).unwrap().document().scene(),
+        &source()
+    );
+}
+
+#[test]
+fn promoted_gesture_revalidates_references_after_the_initial_preview() {
+    let (mut workspace, document) = workspace();
+    let snapshot = workspace.authoring_snapshot(document).unwrap();
+    let target = entity(1);
+    workspace
+        .submit_proposal(wire(
+            &snapshot,
+            "drag",
+            &[target],
+            vec![transform(target, Vec3::X)],
+        ))
+        .unwrap();
+    let lease = workspace
+        .decide_proposal(Decision::PromoteToGizmo {
+            proposal_id: "drag".into(),
+            entity: target,
+        })
+        .unwrap()
+        .gizmo_lease
+        .unwrap();
+    workspace
+        .apply_gesture(
+            document,
+            lease.gesture(),
+            edit(target, "link", ComponentValue::EntityReference(entity(99))),
+        )
+        .unwrap();
+    assert!(
+        matches!(workspace.end_gesture(document, lease.gesture()), Err(EditorError::DanglingConsumerReferences { entities, .. }) if entities.contains(&entity(99)))
+    );
+    assert!(workspace.cancel_gesture(document, lease.gesture()).unwrap());
+    assert_eq!(
+        workspace.proposal_status("drag").unwrap().state,
+        State::Pending
+    );
+    assert_eq!(
+        workspace.session(document).unwrap().document().scene(),
+        &source()
+    );
+    assert!(!workspace.undo(document).unwrap());
+}

@@ -297,9 +297,9 @@ pub const LIVE_SAMPLE_CACHE_MAX_BYTES: usize = 32 * 1024 * 1024;
 
 #[derive(Debug, Default)]
 pub(super) struct LiveSampleCache {
-    samples: VecDeque<(LiveFieldSample, usize)>,
+    samples: VecDeque<(LiveFieldSample, usize, writes::CausalOrder)>,
     total_bytes: usize,
-    invalidations: VecDeque<(writes::WriteScope, LiveSampleStamp)>,
+    invalidations: VecDeque<(writes::WriteScope, writes::CausalOrder)>,
 }
 
 /// Retains the launch baseline and last observed runtime values after Snapshot Play ends.

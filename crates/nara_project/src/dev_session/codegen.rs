@@ -291,7 +291,10 @@ impl CodegenWatcherCoalescer {
                 for file in files.iter_mut().filter(|file| file.status == WouldWrite) {
                     file.status = Written;
                 }
-                drop(lease);
+                if let Some(lease) = lease {
+                    // Publication has already committed. A lost release reply cannot undo it.
+                    let _ = lease.release(std::time::Duration::from_secs(2));
+                }
                 coalesced_rebuild_triggers = self.record_window(&files, started, Instant::now());
             } else {
                 drop(lease);

@@ -7,6 +7,49 @@ use nara_core::{
     ProjectWorkspaceLayout,
     fs::{CanonicalPath, SafeDir, is_link_at},
 };
+
+/// Cross-process exclusion for rebuild generations and MCP play directories.
+/// Cleaners must hold this guard from before enumeration through deletion (including
+/// closing Windows handles), and skip slots whose .active lease cannot be acquired.
+/// The lock lives outside both disposable trees and must never be unlinked.
+#[must_use]
+pub struct CleanupGuard {
+    _file: fs::File,
+}
+
+impl CleanupGuard {
+    pub fn acquire(project: &Path) -> io::Result<Self> {
+        let state =
+            SafeDir::open_canonical_root(project)?.ensure_dir(ProjectWorkspaceLayout::STATE_DIR)?;
+        Self::in_state(&state)
+    }
+
+    pub(crate) fn for_state_child(child: &Path) -> io::Result<Self> {
+        Self::in_state(&SafeDir::open_canonical_root(
+            child
+                .parent()
+                .ok_or_else(|| io::Error::other("missing state directory"))?,
+        )?)
+    }
+
+    fn in_state(state: &SafeDir) -> io::Result<Self> {
+        let file = state.lock_file("session-cleanup.lock")?;
+        nara_core::vfs::lock_file_exclusive_with_timeout(
+            &file,
+            std::time::Duration::from_secs(2),
+            || false,
+        )?;
+        Ok(Self { _file: file })
+    }
+
+    fn for_rebuild(dir: &Path) -> io::Result<Self> {
+        Self::for_state_child(
+            dir.parent()
+                .ok_or_else(|| io::Error::other("missing derived directory"))?,
+        )
+    }
+}
+
 fn plain_dir(path: &Path) -> io::Result<()> {
     if is_link_at(path)? || CanonicalPath::resolve_existing(path)?.as_path() != path {
         return Err(io::Error::other("unsafe rebuild directory"));
@@ -14,6 +57,7 @@ fn plain_dir(path: &Path) -> io::Result<()> {
     SafeDir::open_root(path).map(drop)
 }
 pub(super) fn root(project: &Path) -> io::Result<PathBuf> {
+    let _guard = CleanupGuard::acquire(project)?;
     let mut path = CanonicalPath::resolve_existing(project)?.into_path_buf();
     for component in ProjectWorkspaceLayout::REBUILD_COMPONENTS {
         path.push(component);
@@ -58,7 +102,7 @@ fn hash(path: &Path) -> io::Result<String> {
     digest.update_reader(fs::File::open(path)?)?;
     Ok(digest.finalize().to_hex().to_string())
 }
-pub(super) struct Generation {
+pub(in crate::dev_session) struct Generation {
     pub path: PathBuf,
     pub digest: String,
     _lease: fs::File,
@@ -77,13 +121,22 @@ pub(super) fn stage(dir: &Path, n: u64, source: &Path) -> io::Result<Generation>
     let name = source
         .file_name()
         .ok_or_else(|| io::Error::other("missing executable name"))?;
+    let guard = CleanupGuard::for_rebuild(dir)?;
     plain_dir(dir)?;
     let slot = dir.join(format!("gen-{n}"));
     fs::create_dir(&slot)?;
-    let result = (|| {
+    let lease = (|| -> io::Result<_> {
         plain_dir(&slot)?;
         let lease = fs::File::create_new(slot.join(".active"))?;
         lease.try_lock()?;
+        Ok(lease)
+    })();
+    if lease.is_err() {
+        let _ = fs::remove_dir_all(&slot);
+    }
+    let lease = lease?;
+    drop(guard);
+    let result = (|| {
         let path = slot.join(name);
         let temp = slot.join(".binary.partial");
         let digest = verified_copy(source, &temp)?;
@@ -109,6 +162,13 @@ pub(super) fn stage(dir: &Path, n: u64, source: &Path) -> io::Result<Generation>
     result
 }
 pub(super) fn remove(dir: &Path, n: u64) {
+    let Ok(guard) = CleanupGuard::for_rebuild(dir) else {
+        return;
+    };
+    remove_locked(dir, n, &guard);
+}
+
+fn remove_locked(dir: &Path, n: u64, _guard: &CleanupGuard) {
     let path = dir.join(format!("gen-{n}"));
     if plain_dir(dir).is_err() || plain_dir(&path).is_err() {
         return;
@@ -128,9 +188,12 @@ pub(super) fn remove(dir: &Path, n: u64) {
     let _ = fs::remove_dir_all(path);
 }
 pub(super) fn prune(dir: &Path, previous: u64) {
+    let Ok(guard) = CleanupGuard::for_rebuild(dir) else {
+        return;
+    };
     if let Ok(entries) = generations(dir) {
         for (n, _) in entries.filter(|(n, _)| *n < previous).take(32) {
-            remove(dir, n);
+            remove_locked(dir, n, &guard);
         }
     }
 }
