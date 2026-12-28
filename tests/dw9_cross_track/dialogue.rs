@@ -188,11 +188,24 @@ fn reveal_and_choice_compose_with_localization_and_command_restore() {
         .find(|c| c.enabled && c.choice_id == 43)
         .unwrap();
     assert_eq!(selected.label.accessible_text(), "出发");
-    let intent = DialogueIntent::SelectChoice {
-        choice_id: selected.choice_id,
-    };
-    assert_eq!(intent, DialogueIntent::SelectChoice { choice_id: 43 });
-    if let DialogueIntent::SelectChoice { choice_id } = intent {
+    assert_eq!(binding.select_choice(&menu, 42), None);
+    assert_eq!(binding.select_choice(&view, 43), None);
+    assert_eq!(
+        binding.request_skip(&menu),
+        Some(DialogueCommand::RequestSkip {
+            presentation: menu.identity,
+        })
+    );
+    assert_eq!(binding.request_skip(&view), None);
+    let command = binding.select_choice(&menu, selected.choice_id).unwrap();
+    assert_eq!(
+        command,
+        DialogueCommand::SelectChoice {
+            presentation: menu.identity,
+            choice_id: 43,
+        }
+    );
+    if let DialogueCommand::SelectChoice { choice_id, .. } = command {
         let (_, key) = ROUTES.iter().find(|(id, _)| *id == choice_id).unwrap();
         state.select_dialogue_choice(&graph, key).unwrap();
     }

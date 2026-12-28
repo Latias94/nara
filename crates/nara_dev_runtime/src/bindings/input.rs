@@ -829,6 +829,13 @@ fn device(d: input::InputDeviceKind) -> Value {
         input::InputDeviceKind::Gamepad(id) => json!({"kind":1,"gamepad":id}),
     }
 }
+fn event_device(d: input::InputEventDevice) -> Value {
+    match d {
+        input::InputEventDevice::KeyboardMouse => json!({"kind":0}),
+        input::InputEventDevice::Gamepad(id) => json!({"kind":1,"gamepad":id}),
+        input::InputEventDevice::Touch => json!({"kind":2}),
+    }
+}
 pub(super) fn observe(
     w: &World,
     q: &ObserveRequest,
@@ -882,7 +889,7 @@ pub(super) fn observe(
     });
     if query.target_id.is_some() {
         data["why"]=decision.map(|d|json!({
-            "event_id":d.event_id,"device":device(d.device),"control":d.control,
+            "event_id":d.event_id,"device":event_device(d.source_device),"control":d.control,
             "raw_value":d.raw_value,"calibrated_value":d.calibrated_value,
             "binding_id":d.binding_id,"winning_context_id":d.winning_context_id,
             "consumed_by":d.consumed_by as u8,"trigger_phase":d.trigger_phase.map(|p|p as u8),

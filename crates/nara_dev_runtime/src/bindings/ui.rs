@@ -104,10 +104,19 @@ fn causal(w: &World, q: &ObserveRequest, s: SessionSampleStamp) -> Result<Observ
         .get_resource::<crate::providers::ObservedCausality>()
         .and_then(|p| p.ui.as_ref());
     let ui = w.get_non_send::<Ui>().filter(|_| published.is_none());
-    let Some(v) = published
-        .map(|(v, _)| v.clone())
-        .or_else(|| ui.map(Ui::causal_snapshot))
-    else {
+    let Some(v) = published.map(|(v, _)| v.clone()).or_else(|| {
+        ui.map(|ui| {
+            if c.window.is_some() || c.seat.is_some() {
+                let base = ui.causal_snapshot();
+                ui.causal_snapshot_for(
+                    nara_window::WindowId::new(c.window.unwrap_or(base.window)),
+                    nara_input::InputSeatId::new(c.seat.unwrap_or(base.seat)),
+                )
+            } else {
+                ui.causal_snapshot()
+            }
+        })
+    }) else {
         return Ok(unavailable(q, s));
     };
     if !v.available

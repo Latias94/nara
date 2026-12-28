@@ -84,13 +84,16 @@ fn key(tick: u64) -> AudioCueKey {
 struct Presentation {
     mixer: AudioMixer,
     ledger: AudioRollbackReconciler,
-    haptics: HapticsMixer,
     handles: [Handle<AudioClip>; 5],
 }
 impl Presentation {
-    fn new(clips: &mut Assets<AudioClip>) -> Self {
-        let mut haptics = HapticsMixer::default();
-        haptics.route_device(4, 1, InputSeatId::PRIMARY, HapticCapability::Available);
+    fn new(sim: &mut Simulation, clips: &mut Assets<AudioClip>) -> Self {
+        sim.runner_mut()
+            .app_mut()
+            .world_mut()
+            .unwrap()
+            .resource_mut::<HapticsMixer>()
+            .route_device(4, 1, InputSeatId::PRIMARY, HapticCapability::Available);
         // C and E are isolated on the right channel. A/B/D are phase-sensitive on the left.
         let handles = std::array::from_fn(|i| {
             let handle = allocate_anonymous_handle().unwrap();
@@ -106,7 +109,6 @@ impl Presentation {
         Self {
             mixer: AudioMixer::mock().unwrap(),
             ledger: Default::default(),
-            haptics,
             handles,
         }
     }
@@ -168,11 +170,20 @@ impl Presentation {
         self.ledger
             .finish_replay_batch(&mut self.mixer, clips)
             .unwrap();
-        assert!(self.haptics.finish_frame().is_empty());
+        assert!(
+            sim.runner_mut()
+                .app_mut()
+                .world_mut()
+                .unwrap()
+                .resource_mut::<HapticsMixer>()
+                .finish_frame()
+                .is_empty()
+        );
     }
 
     fn settle(
         &mut self,
+        sim: &mut Simulation,
         session: &mut Session,
         clips: &Assets<AudioClip>,
     ) -> Result<(), AudioRollbackError> {
@@ -180,6 +191,13 @@ impl Presentation {
         // Preserve the journal on an audio failure so the same watermark can be retried.
         self.ledger
             .settle_confirmed(committed.get() + 1, &mut self.mixer, clips)?;
+        let mut haptics = sim
+            .runner_mut()
+            .app_mut()
+            .world_mut()
+            .unwrap()
+            .resource_mut::<HapticsMixer>();
+        haptics.end_replay_fence();
         for (_, effect) in session.effects_mut().drain_confirmed(committed) {
             assert_eq!(effect.source, "rumble");
             assert_eq!(effect.settled_nara_tick, 105);
@@ -190,7 +208,7 @@ impl Presentation {
                 ordinal: effect.ordinal,
                 seat: InputSeatId::PRIMARY,
             };
-            assert!(self.haptics.submit_confirmed_haptic(
+            assert!(haptics.submit_confirmed_haptic(
                 id,
                 HapticRequest {
                     target: HapticTarget::Seat(id.seat),
@@ -215,7 +233,7 @@ fn render(mixer: &mut AudioMixer) -> Vec<f32> {
 fn run(fail: bool) {
     let (mut sim, mut session) = session();
     let mut clips = Assets::default();
-    let mut host = Presentation::new(&mut clips);
+    let mut host = Presentation::new(&mut sim, &mut clips);
     let mut control = AudioMixer::mock().unwrap();
     for tick in 1..=105 {
         let (frame, _) = session.submit_local_input(Frame::default()).unwrap();
@@ -303,7 +321,15 @@ fn run(fail: bool) {
         assert_eq!(partial[2], (103, None));
     }
     host.publish(&mut sim, replay, &clips);
-    assert!(host.haptics.finish_frame().is_empty());
+    assert!(
+        sim.runner_mut()
+            .app_mut()
+            .world_mut()
+            .unwrap()
+            .resource_mut::<HapticsMixer>()
+            .finish_frame()
+            .is_empty()
+    );
     if fail {
         assert!(result.is_err());
         assert_eq!(host.ledger.snapshot(), before);
@@ -337,14 +363,27 @@ fn run(fail: bool) {
     assert!(right[0] > right[80] && right[80] > 0.);
     assert!(right[120..].iter().all(|s| s.abs() < 1e-6));
     assert!(matches!(
-        host.settle(&mut session, &Assets::default()),
+        host.settle(&mut sim, &mut session, &Assets::default()),
         Err(AudioRollbackError::NotResident)
     ));
     assert_eq!(host.ledger.physical_starts(key(105)), 0);
-    assert!(host.haptics.finish_frame().is_empty());
-    host.settle(&mut session, &clips).unwrap();
+    assert!(
+        sim.runner_mut()
+            .app_mut()
+            .world_mut()
+            .unwrap()
+            .resource_mut::<HapticsMixer>()
+            .finish_frame()
+            .is_empty()
+    );
+    host.settle(&mut sim, &mut session, &clips).unwrap();
     assert!(matches!(
-        host.haptics.finish_frame(),
+        sim.runner_mut()
+            .app_mut()
+            .world_mut()
+            .unwrap()
+            .resource_mut::<HapticsMixer>()
+            .finish_frame(),
         [GamepadRumble::Pulse {
             gamepad: Some(4),
             ..
@@ -357,8 +396,16 @@ fn run(fail: bool) {
             .step_by(2)
             .any(|&s| s > 0.)
     );
-    host.settle(&mut session, &clips).unwrap();
-    assert!(host.haptics.finish_frame().is_empty());
+    host.settle(&mut sim, &mut session, &clips).unwrap();
+    assert!(
+        sim.runner_mut()
+            .app_mut()
+            .world_mut()
+            .unwrap()
+            .resource_mut::<HapticsMixer>()
+            .finish_frame()
+            .is_empty()
+    );
     assert_eq!(host.ledger.physical_starts(key(105)), 1);
     assert_eq!(host.ledger.snapshot().confirmed_tick, Some(105));
     session.close(&mut sim);
