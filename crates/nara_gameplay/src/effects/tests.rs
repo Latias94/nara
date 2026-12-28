@@ -74,7 +74,7 @@ fn local_periods_pause_and_expiry_wins_over_same_tick_refresh() {
 }
 
 #[test]
-fn refresh_stacks_before_global_period_and_does_not_reset_period_cursor() {
+fn global_period_precedes_refresh_and_keeps_its_period_cursor() {
     let (mut catalog, mut state, a, b) = setup();
     catalog.spec.effects[0].stacking = Some(StackingPolicy::Stack {
         max: NonZeroU32::new(2).unwrap(),
@@ -85,7 +85,7 @@ fn refresh_stacks_before_global_period_and_does_not_reset_period_cursor() {
         target: b,
         effect_id: "heal".into(),
     };
-    for tick in 0..3 {
+    for (tick, health) in [(0, 100), (1, 99), (2, 97)] {
         step_tick(
             &catalog,
             &mut state,
@@ -102,17 +102,50 @@ fn refresh_stacks_before_global_period_and_does_not_reset_period_cursor() {
             },
         )
         .unwrap();
+        assert_eq!(
+            state.actors[&b].attributes.base[&"health".into()],
+            GameplayValue::from_int_checked(health).unwrap()
+        );
     }
     let actor = &state.actors[&b];
     assert_eq!(actor.clock.tick, ActorTick(1));
     assert_eq!(
         actor.attributes.base[&"health".into()],
-        GameplayValue::from_int_checked(96).unwrap()
+        GameplayValue::from_int_checked(97).unwrap()
     );
     let effect = &actor.effects[&EffectInstanceId(1)];
     assert_eq!(effect.stacks.get(), 2);
     assert_eq!(effect.expires_at, Some(5));
     assert_eq!(effect.next_period_tick, Some(3));
+}
+
+#[test]
+fn remove_then_reapply_creates_a_new_instance_in_command_order() {
+    let (catalog, mut state, source, target) = setup();
+    let effect_id = "heal".into();
+    let instance = apply_effect(&catalog, &mut state, source, target, &effect_id)
+        .unwrap()
+        .unwrap();
+    let input = GameplayTickInput {
+        commands: vec![
+            GameplayCommand::RemoveEffect { target, instance },
+            GameplayCommand::ApplyEffect {
+                source,
+                target,
+                effect_id,
+            },
+        ],
+        ..Default::default()
+    };
+    step_tick(&catalog, &mut state, &input).unwrap();
+    assert_eq!(
+        state.actors[&target]
+            .effects
+            .keys()
+            .copied()
+            .collect::<Vec<_>>(),
+        [EffectInstanceId(2)]
+    );
 }
 
 #[test]

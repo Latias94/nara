@@ -31,7 +31,6 @@ pub fn ingest(
 ) -> Result<(), GameplayError> {
     let mut next = state.clone();
     ingest_into(&mut next, frame, ttl)?;
-    expire(&mut next);
     sim::bump(&mut next.revision)?;
     *state = next;
     Ok(())
@@ -64,6 +63,8 @@ pub(crate) fn ingest_into(
         }
     }
     reset(state, frame.reset_all, &reset_seats);
+    // Expired intents no longer count against capacity on this clock edge.
+    expire(state);
     let buffer = &mut state.input;
     // Held values describe the final sample. A start without a sample is also
     // usable on its own tick. An explicit release always breaks a prior hold.

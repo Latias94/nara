@@ -148,6 +148,15 @@ impl From<SavedInteractionKey> for InteractionKey {
 }
 #[derive(Clone, Debug, PartialEq, Eq, SchemaValue)]
 #[schema(crate = "nara_reflect")]
+pub struct SavedInside {
+    pub actor: SavedActorKey,
+    pub target: SavedEntity,
+    pub template: String,
+    pub entered: u64,
+    pub next_trigger: Option<u64>,
+}
+#[derive(Clone, Debug, PartialEq, Eq, SchemaValue)]
+#[schema(crate = "nara_reflect")]
 pub struct SavedHold {
     pub seat: u32,
     pub actor: SavedActorKey,

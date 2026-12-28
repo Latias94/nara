@@ -87,27 +87,58 @@ fn defenses(
     Ok((invuln, armor))
 }
 
+/// Retire completed external sweeps in serial order. The persisted activation
+/// watermark prevents a late contact from recreating a retired hit.
+pub fn retire_sweeps_through(
+    state: &mut GameplayState,
+    through: AttackId,
+) -> Result<(), GameplayError> {
+    let actor = state
+        .actors
+        .get_mut(&through.actor)
+        .ok_or(GameplayError::UnknownActor(through.actor))?;
+    if actor.combat.active_attack.is_some()
+        || through.activation_serial <= actor.combat.activation_serial
+    {
+        return Err(GameplayError::StaleRevision);
+    }
+    let revision = actor
+        .revision
+        .checked_add(1)
+        .ok_or(GameplayError::Overflow)?;
+    sim::bump(&mut state.revision)?;
+    actor.revision = revision;
+    actor.combat.activation_serial = through.activation_serial;
+    actor
+        .combat
+        .consumed_hits
+        .retain(|h| h.attack.activation_serial > through.activation_serial);
+    Ok(())
+}
+
+/// Sample a standalone snapshot. For an advanced clock use the ActorStep
+/// returned by advance_clock to identify even the last frozen tick.
 pub fn sample_hits(
     catalog: &GameplayCatalogAsset,
     state: &GameplayState,
     frame: &CombatFrame,
 ) -> Result<HitBatch, GameplayError> {
-    sim::validate_binding(catalog, state)?;
     let frozen = state
         .actors
         .values()
         .filter(|a| a.clock.remaining.0 > 0)
         .map(|a| a.key)
         .collect();
-    sample(catalog, state, frame, &frozen)
+    sample_with_frozen(catalog, state, frame, &frozen)
 }
 
-fn sample(
+pub fn sample_with_frozen(
     catalog: &GameplayCatalogAsset,
     state: &GameplayState,
     frame: &CombatFrame,
     frozen: &BTreeSet<ActorKey>,
 ) -> Result<HitBatch, GameplayError> {
+    sim::validate_binding(catalog, state)?;
     let mut hits = BTreeMap::new();
     let mut contact = |key: HitKey, damage: &DamageSpec| -> Result<(), GameplayError> {
         let source = actor(state, key.attack.actor)?;
@@ -293,7 +324,7 @@ pub fn resolve_hits(
 
 impl sim::Draft<'_> {
     pub(crate) fn sample_combat(&self, frame: &CombatFrame) -> Result<HitBatch, GameplayError> {
-        sample(self.catalog, &self.state, frame, &self.frozen)
+        sample_with_frozen(self.catalog, &self.state, frame, &self.frozen)
     }
     pub(crate) fn resolve_combat(&mut self, batch: &HitBatch) -> Result<(), GameplayError> {
         self.charge(batch.hits.len())?;

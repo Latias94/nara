@@ -1,4 +1,4 @@
-//! The only publication point is commit_tick. Earlier stages own a private branch.
+//! Simulate on a private branch and publish only a complete successful tick.
 use crate::*;
 use std::collections::BTreeSet;
 
@@ -141,7 +141,6 @@ impl Draft<'_> {
     }
 
     fn expire(&mut self) -> Result<(), GameplayError> {
-        input_buffer::expire(&mut self.state);
         self.state
             .interactions
             .cooldowns
@@ -185,14 +184,10 @@ impl Draft<'_> {
     fn commands<'a>(
         &mut self,
         commands: &'a [GameplayCommand],
-        handled: &BTreeSet<usize>,
     ) -> Result<Vec<&'a TransitionRequest>, GameplayError> {
         let mut requests = Vec::new();
         let catalog = self.catalog;
-        for (i, cmd) in commands.iter().enumerate() {
-            if handled.contains(&i) {
-                continue;
-            }
+        for cmd in commands {
             match cmd {
                 GameplayCommand::Spawn(key) => {
                     if self.state.actors.contains_key(key) {
@@ -318,11 +313,11 @@ impl Draft<'_> {
     }
 }
 
-pub fn plan_tick(
+fn simulate_tick(
     catalog: &GameplayCatalogAsset,
     state: &GameplayState,
     input: &GameplayTickInput,
-) -> Result<TickPlan, GameplayError> {
+) -> Result<(GameplayState, GameplayTickOutput), GameplayError> {
     if state.sim_tick != input.sim_tick {
         return Err(GameplayError::TickMismatch {
             expected: state.sim_tick,
@@ -363,9 +358,8 @@ pub fn plan_tick(
     draft.clock()?;
     input_buffer::ingest_into(&mut draft.state, &input.input, DEFAULT_INPUT_TTL)?;
     draft.expire()?;
-    let handled = draft.refresh_existing(&input.commands)?;
     draft.periodic_effects()?;
-    let requests = draft.commands(&input.commands, &handled)?;
+    let requests = draft.commands(&input.commands)?;
     draft.transitions(requests)?;
     let mut frame = input.combat.clone();
     draft.timeline(&mut frame)?;
@@ -388,12 +382,19 @@ pub fn plan_tick(
         .extend_from_slice(&draft.output.settled);
     bump(&mut draft.state.sim_tick.0)?;
 
+    Ok((draft.state, draft.output))
+}
+
+pub fn plan_tick(
+    catalog: &GameplayCatalogAsset,
+    state: &GameplayState,
+    input: &GameplayTickInput,
+) -> Result<TickPlan, GameplayError> {
+    let (next, output) = simulate_tick(catalog, state, input)?;
     Ok(TickPlan {
-        sim_tick: state.sim_tick,
-        revision: state.revision,
-        catalog_digest: catalog.digest(),
-        next: draft.state,
-        output: draft.output,
+        origin: state.clone(),
+        next,
+        output,
     })
 }
 
@@ -401,15 +402,10 @@ pub fn commit_tick(
     state: &mut GameplayState,
     plan: TickPlan,
 ) -> Result<GameplayTickOutput, GameplayError> {
-    if state.sim_tick != plan.sim_tick
-        || state.revision != plan.revision
-        || state.binding.catalog_digest != plan.catalog_digest
-        || state.binding != plan.next.binding
-    {
+    if *state != plan.origin {
         return Err(GameplayError::StaleRevision);
     }
     *state = plan.next;
-    // Only committed outputs are delivered to host observation and presentation.
     Ok(plan.output)
 }
 
@@ -418,8 +414,10 @@ pub fn step_tick(
     state: &mut GameplayState,
     input: &GameplayTickInput,
 ) -> Result<GameplayTickOutput, GameplayError> {
-    let plan = plan_tick(catalog, state, input)?;
-    commit_tick(state, plan)
+    // Exclusive access spans the whole operation, so no origin copy is needed.
+    let (next, output) = simulate_tick(catalog, state, input)?;
+    *state = next;
+    Ok(output)
 }
 
 #[cfg(feature = "runtime")]

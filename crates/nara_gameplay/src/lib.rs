@@ -4,9 +4,6 @@
 //! A host projects fixed input, contacts and nearby targets into [GameplayTickInput].
 //! Catalog and state identities are portable across worlds. Only the host dispatches
 //! presentation intents and confirms irreversible effects.
-//!
-//! Stage 0 exposes the shared types and checked math. Simulation, content codecs and
-//! host installation reject use until their implementations land.
 
 pub mod actor_clock;
 pub mod attributes;

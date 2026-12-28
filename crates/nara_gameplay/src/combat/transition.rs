@@ -138,14 +138,16 @@ fn eligible(
     }
     attributes::recompute(catalog, &mut next)?;
     let combat = &mut next.combat;
+    // A local activation supersedes all previously projected sweeps.
+    if let Some(last) = combat.consumed_hits.last() {
+        combat.activation_serial = combat.activation_serial.max(last.attack.activation_serial);
+    }
+    combat.consumed_hits.clear();
     sim::bump(&mut combat.activation_serial)?;
     let id = AttackId {
         actor: actor.key,
         activation_serial: combat.activation_serial,
     };
-    if let Some(old) = &combat.active_attack {
-        combat.consumed_hits.retain(|h| h.attack != old.id);
-    }
     combat.active_attack = Some(ActiveAttack {
         id,
         ability_id: spec.id.clone(),

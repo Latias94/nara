@@ -116,13 +116,14 @@ pub(crate) fn check_budget(c: &GameplayCatalogSpec) -> Result<()> {
         )
         .chain(c.interactables.iter().filter_map(|i| i.requires.as_ref()));
     for root in queries {
-        let mut pending = vec![root];
+        let mut pending = vec![(root, 1)];
         let mut count = 1usize;
-        while let Some(node) = pending.pop() {
+        while let Some((node, depth)) = pending.pop() {
+            limit("query depth", depth, MAX.max_tag_depth)?;
             if let TagQuery::Any(v) | TagQuery::All(v) | TagQuery::None(v) = node {
                 count = count.saturating_add(v.len());
                 limit("query nodes", count, MAX.max_query_nodes)?;
-                pending.extend(v);
+                pending.extend(v.iter().map(|child| (child, depth + 1)));
             }
         }
         add(count)?;
@@ -263,12 +264,13 @@ pub(crate) fn validate(c: &GameplayCatalogSpec) -> Result<()> {
         if e.duration == EffectDuration::Instant
             && (e.period.is_some()
                 || e.stacking.is_some()
+                || !e.grants.is_empty()
                 || !e.modifiers.is_empty()
                 || !e.periodic.is_empty())
         {
             return Err(invalid(
                 e.id.as_str(),
-                "instant effects cannot stack, modify or tick",
+                "instant effects cannot stack, grant tags, modify or tick",
             ));
         }
         if !e.periodic.is_empty() && e.period.is_none() {
@@ -319,6 +321,9 @@ fn validate_ability(c: &GameplayCatalogSpec, a: &AbilitySpec) -> Result<()> {
     }
     query(c, &a.requires)?;
     for d in &a.costs {
+        if d.amount < GameplayValue::ZERO {
+            return Err(GameplayError::InvalidRange);
+        }
         attribute(c, &d.attribute_id)?;
     }
     let mut windows = BTreeSet::new();
@@ -339,6 +344,9 @@ fn validate_ability(c: &GameplayCatalogSpec, a: &AbilitySpec) -> Result<()> {
         }
         match &w.kind {
             WindowKind::Hitbox(h) => {
+                if h.damage.amount < GameplayValue::ZERO {
+                    return Err(GameplayError::InvalidRange);
+                }
                 shape(h.shape)?;
                 attribute(c, &h.damage.attribute_id)?;
                 effects(c, &h.damage.effects)?;

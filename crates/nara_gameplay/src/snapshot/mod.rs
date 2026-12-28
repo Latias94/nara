@@ -21,6 +21,7 @@ pub struct GameplaySnapshot {
     pub sim_tick: u64,
     pub next_effect_instance: u64,
     pub records: Vec<SavedActor>,
+    pub previous_inside: Vec<SavedInside>,
     pub holds: Vec<SavedHold>,
     pub cooldowns: Vec<SavedCooldown>,
     pub consumed_one_shots: Vec<SavedInteractionKey>,
@@ -111,6 +112,17 @@ pub fn capture_snapshot(state: &GameplayState) -> Result<GameplaySnapshot, Gamep
             .values()
             .map(|actor| save_actor(actor, state.sim_tick.0))
             .collect::<Result<_, _>>()?,
+        previous_inside: interactions
+            .previous_inside
+            .iter()
+            .map(|(&(actor, target), inside)| SavedInside {
+                actor: actor.into(),
+                target: target.into(),
+                template: inside.template.0.clone(),
+                entered: inside.entered.0,
+                next_trigger: inside.next_trigger.map(|t| t.0),
+            })
+            .collect(),
         holds: interactions
             .holds
             .values()
@@ -171,6 +183,14 @@ impl GameplaySnapshot {
         id(&self.binding.catalog_id)?;
         let mut budget = GameplayLimits::MAX.max_records;
         sorted(&self.records, |a| ActorKey::from(a.key), &mut budget)?;
+        sorted(
+            &self.previous_inside,
+            |i| (ActorKey::from(i.actor), GameplayEntityKey::from(i.target)),
+            &mut budget,
+        )?;
+        for inside in &self.previous_inside {
+            id(&inside.template)?;
+        }
         sorted(&self.holds, |h| h.seat, &mut budget)?;
         sorted(
             &self.cooldowns,
@@ -276,6 +296,16 @@ pub fn restore_snapshot(
     for record in &snapshot.records {
         let actor = load_actor(record, snapshot.sim_tick)?;
         actors.insert(actor.key, actor);
+    }
+    for inside in &snapshot.previous_inside {
+        interactions.previous_inside.insert(
+            (inside.actor.into(), inside.target.into()),
+            InsideInteraction {
+                template: InteractableTemplateId(inside.template.clone()),
+                entered: SimTick(inside.entered),
+                next_trigger: inside.next_trigger.map(SimTick),
+            },
+        );
     }
     for hold in &snapshot.holds {
         let seat = InputSeatId::new(hold.seat);

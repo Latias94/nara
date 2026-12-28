@@ -369,3 +369,45 @@ fn reaction_budget_rejects_after_sampling_without_committing_damage_or_freeze() 
     );
     assert_eq!(state.actors[&a].clock.pending_freeze, TickSpan(1));
 }
+
+#[test]
+fn projected_sweeps_retire_without_reusing_a_local_activation() {
+    let catalog = sample_catalog_asset();
+    let mut state = sample_gameplay_state();
+    let (a, b) = fighters(&state);
+    let frame = CombatFrame {
+        contacts: vec![contact(a, b)],
+        ..Default::default()
+    };
+    let clock = &mut state.actors.get_mut(&a).unwrap().clock;
+    clock.pending_freeze = TickSpan(1);
+    assert_eq!(
+        actor_clock::advance_clock(clock).unwrap(),
+        ActorStep::Frozen
+    );
+    assert!(
+        combat::sample_with_frozen(&catalog, &state, &frame, &[a].into())
+            .unwrap()
+            .hits
+            .is_empty()
+    );
+    assert_eq!(
+        actor_clock::advance_clock(&mut state.actors.get_mut(&a).unwrap().clock).unwrap(),
+        ActorStep::Advance
+    );
+    let batch = combat::sample_hits(&catalog, &state, &frame).unwrap();
+    combat::resolve_hits(&mut state, &batch, &mut GameplayTickOutput::default()).unwrap();
+    let mut retired = state.clone();
+    combat::retire_sweeps_through(&mut retired, attack(a)).unwrap();
+    assert!(retired.actors[&a].combat.consumed_hits.is_empty());
+    assert_eq!(
+        combat::sample_hits(&catalog, &retired, &frame),
+        Err(GameplayError::StaleRevision)
+    );
+    for mut branch in [state, retired] {
+        let plan = combat::plan_transition(&catalog, &branch, &request(a)).unwrap();
+        combat::commit_transition(&catalog, &mut branch, plan).unwrap();
+        assert_eq!(branch.actors[&a].combat.activation_serial, 2);
+        assert!(branch.actors[&a].combat.consumed_hits.is_empty());
+    }
+}

@@ -336,46 +336,5 @@ impl<'a> Draft<'a> {
         Ok(())
     }
 }
-// Only the refresh of an existing, surviving group precedes periodic
-// execution. New applications stay in the ordered command stream.
-impl Draft<'_> {
-    pub(crate) fn refresh_existing(
-        &mut self,
-        commands: &[GameplayCommand],
-    ) -> Result<std::collections::BTreeSet<usize>, GameplayError> {
-        let mut handled = std::collections::BTreeSet::new();
-        for (index, command) in commands.iter().enumerate() {
-            let GameplayCommand::ApplyEffect {
-                source,
-                target,
-                effect_id,
-            } = command
-            else {
-                continue;
-            };
-            let Some(actor) = self.state.actors.get(target) else {
-                continue;
-            };
-            let spec = self.effect_spec(effect_id)?;
-            if matches!(
-                spec.stacking,
-                Some(
-                    StackingPolicy::RefreshDuration
-                        | StackingPolicy::Stack {
-                            refresh_duration: true,
-                            ..
-                        }
-                )
-            ) && matching(actor, spec, *source).is_some()
-                && self.state.actors.contains_key(source)
-                && tags::satisfies(&actor.tags, &spec.requires)?
-            {
-                self.apply(*source, *target, effect_id, 0)?;
-                handled.insert(index);
-            }
-        }
-        Ok(handled)
-    }
-}
 #[cfg(test)]
 mod tests;

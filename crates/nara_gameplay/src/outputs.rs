@@ -1,7 +1,7 @@
 use crate::{
-    ActionId, ActorKey, AttackId, AttributeId, CatalogDigest, CueId, EffectInstanceId,
-    GameplayEntityKey, GameplayState, GameplayValue, HitKey, InteractionState, PromptKey,
-    SettledEffectId, SimTick, TickSpan, TransitionOutcome, WindowId,
+    ActionId, ActorKey, AttackId, AttributeId, CueId, EffectInstanceId, GameplayEntityKey,
+    GameplayState, GameplayValue, HitKey, InteractionState, PromptKey, SettledEffectId, SimTick,
+    TickSpan, TransitionOutcome, WindowId,
 };
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -92,12 +92,11 @@ pub struct GameplayTickOutput {
     pub hits: HitBatch,
 }
 
-/// Opaque outside simulation. Commit verifies the originating tick, revision and content.
+/// Opaque outside simulation. Commit verifies the complete originating branch.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct TickPlan {
-    pub(crate) sim_tick: SimTick,
-    pub(crate) revision: u64,
-    pub(crate) catalog_digest: CatalogDigest,
+    // A correction can revisit the same tick and revision with different inputs.
+    pub(crate) origin: GameplayState,
     pub(crate) next: GameplayState,
     pub(crate) output: GameplayTickOutput,
 }

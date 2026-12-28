@@ -108,6 +108,32 @@ fn authored_order_is_normalized_but_wire_tables_must_be_strictly_ordered() {
 }
 
 #[test]
+fn cooked_rules_reject_unexecutable_commands_and_queries() {
+    let mut c = sample_catalog_spec();
+    c.effects[0].grants.push(TagId(1));
+    reject(&c);
+    let mut c = sample_catalog_spec();
+    c.abilities[0].costs.push(AttributeDelta {
+        attribute_id: "health".into(),
+        amount: GameplayValue::from_raw(-1),
+    });
+    reject(&c);
+    let mut c = sample_catalog_spec();
+    let WindowKind::Hitbox(h) = &mut c.abilities[0].windows[0].kind else {
+        unreachable!()
+    };
+    h.damage.amount = GameplayValue::from_raw(-1);
+    reject(&c);
+    let mut c = sample_catalog_spec();
+    let mut q = TagQuery::Has(TagId(1));
+    for _ in 0..GameplayLimits::MAX.max_tag_depth {
+        q = TagQuery::All(vec![q]);
+    }
+    c.abilities[0].requires = Some(q);
+    reject(&c);
+}
+
+#[test]
 fn tag_ancestors_are_materialized_and_all_references_follow_authored_ids() {
     let mut c = sample_catalog_spec();
     c.tags = ["a0", "a_", "a.b.c"]
@@ -120,6 +146,7 @@ fn tag_ancestors_are_materialized_and_all_references_follow_authored_ids() {
             subtree_end_exclusive: 0,
         })
         .collect();
+    c.effects[0].duration = EffectDuration::Infinite;
     c.effects[0].grants = vec![TagId(3)];
     c.abilities[0].requires = Some(TagQuery::All(vec![
         TagQuery::Exact(TagId(1)),

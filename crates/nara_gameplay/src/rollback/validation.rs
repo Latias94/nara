@@ -47,7 +47,7 @@ pub(crate) fn validate_structure(state: &GameplayState) -> Result<(), GameplayEr
     bound(
         "inside",
         state.interactions.previous_inside.len(),
-        limits.max_interaction_candidates,
+        limits.max_records,
     )?;
     validate_identities(
         &state.actors,
@@ -219,8 +219,11 @@ fn validate_records(
             return Err(GameplayError::InvalidState);
         }
     }
-    for inside in interactions.previous_inside.values() {
-        if catalog.interactable(&inside.template).is_none() {
+    for ((actor, _), inside) in &interactions.previous_inside {
+        if !actors.contains_key(actor)
+            || inside.entered > tick
+            || catalog.interactable(&inside.template).is_none()
+        {
             return Err(GameplayError::InvalidState);
         }
     }

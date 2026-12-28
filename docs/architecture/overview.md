@@ -172,6 +172,11 @@ and update the previous ADR's status to point to it.
   default single-player gameplay APIs stay zero-tax, and rollback/multiplayer games opt into
   `FixedCheckpoint`, `RollbackCoverage`, and deterministic replay checks. See
   [ADR-015](adr/ADR-015-deterministic-ai-integration.md).
+- Opt into `nara_gameplay` for fixed-tick combat, effects and interactions. Cook loads
+  `.gameplay.ron` with `nara_cook/gameplay`. Strict rollback worlds inject the validated
+  catalog and register a portable participant for `nara.gameplay.state.v1`. The host owns
+  presentation and confirmed delivery, and starts fresh ledgers on save reload. See
+  [ADR-019](adr/ADR-019-deterministic-gameplay-middleware.md).
 - `App::step_fixed` polls scene switches, partition streaming, and saves before simulation. A
   rollback snapshot can preserve the prefab ID generator through `SceneManager::prefab_instance_rng`.
   Resolve `SceneEntityRef::Local` within its scene instance and use `SceneEntityRef::Runtime` for
