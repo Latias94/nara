@@ -476,3 +476,30 @@ fn the_world_bound_baker_replays_a_carved_tile_in_the_source_basis() {
     verify_carve(&app);
     assert_eq!(navigation_digest(app.world(), ordinal), after);
 }
+
+#[test]
+fn initial_grid_mounts_the_baked_agent_envelope_with_grid_seam_policy() {
+    let settings = NavBake3dSettings {
+        agent_radius: 0.375,
+        agent_height: 2.25,
+        ..Default::default()
+    };
+    let config = NavTileConfig {
+        tile_size: 8.,
+        tile_border: 1.,
+        portal_height_tolerance: 0.125,
+        ..Default::default()
+    };
+    let grid = RerecastTileBaker::new(floor(-1., 9.), settings)
+        .unwrap()
+        .bake_initial(config)
+        .unwrap();
+    let view = grid.view();
+    let profile = view.tile(CENTER.into()).unwrap().profile();
+    assert_eq!(profile.radius(), f64::from(settings.agent_radius));
+    assert_eq!(profile.height(), f64::from(settings.agent_height));
+    assert_eq!(
+        profile.max_climb(),
+        f64::from(config.portal_height_tolerance)
+    );
+}

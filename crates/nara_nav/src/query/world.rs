@@ -112,25 +112,19 @@ impl NavMesh3dQuery {
         let origin = to_h(center.as_dvec3() - self.source_to_local);
         let start = self.runtime.endpoint(origin, radius, filter)?;
         let view = self.view();
-        let mut scratch = hodox::QueryScratch::with_capacity(
-            view.tiles()
-                .iter()
-                .map(|(_, t)| t.triangles().len())
-                .sum::<usize>()
-                .max(1),
-            1,
-        );
         let mut sample = start.point;
         for i in 0..16 {
-            let hit = view
-                .query()
-                .sample_reachable(
-                    start.point,
-                    self.runtime.filter(filter),
-                    seed.wrapping_add(i),
-                    hodox::QueryBudget(u32::MAX),
-                    &mut scratch,
-                )
+            let hit = self
+                .runtime
+                .sample(|scratch| {
+                    view.query().sample_reachable(
+                        start.point,
+                        self.runtime.filter(filter),
+                        seed.wrapping_add(i),
+                        hodox::QueryBudget(u32::MAX),
+                        scratch,
+                    )
+                })
                 .ok()??;
             if from_h(hit.point).distance(from_h(origin)) <= f64::from(radius) {
                 sample = hit.point;
@@ -343,6 +337,11 @@ impl NavMesh3dQuery {
         let mut tx = self.runtime.tx();
         tx.set_connectivity_complete(complete);
         self.runtime.world.publish_provisional(tx)
+    }
+    /// Reacquire decision authority for this query's active connectivity stage.
+    /// Restores fork the branch, invalidating every previously issued token.
+    pub fn connectivity_token(&self) -> Option<hodox::ProvisionalToken> {
+        self.runtime.world.provisional_token()
     }
     /// Resolve a staged change on the current branch, recording its publication.
     pub fn finalize_connectivity(

@@ -2,6 +2,51 @@ use super::*;
 use nara_core::Vec2;
 
 #[test]
+fn authored_jumps_are_rekeyed_and_sampled_in_one_publication() {
+    use crate::NavLinkAnchor::World;
+    let declarations = [1, 2].map(|tag| OffMeshLink2d {
+        start: Vec2::splat(0.1),
+        end: Vec2::splat(0.4),
+        bidirectional: false,
+        cost_multiplier: 1.,
+        max_snap_distance: 0.,
+        area: crate::NavAreaId(0),
+        tag,
+    });
+    let mesh = NavMesh2dAsset::new(vec![Vec2::ZERO, Vec2::X, Vec2::Y], vec![[0, 1, 2]])
+        .unwrap()
+        .with_navigation(vec![crate::NavAreaId(0)], [1.; 64], declarations.to_vec())
+        .unwrap();
+    let mut bundle = mesh.bundle().clone();
+    for link in bundle.links.values_mut() {
+        link.traversal = hodox::filter::NavTraversalKind::OffMesh(1);
+    }
+    let asset = Arc::new(NavMesh2dAsset::from_bundle(bundle).unwrap());
+    let old = NavMesh2dQuery::new(asset.clone()).unwrap();
+    let mut nav = NavMesh2dQuery::new(asset).unwrap();
+    nav.restore_links(&old);
+    assert!(nav.motions.keys().eq(old.runtime.ids.keys()));
+    for id in old.off_mesh_link_ids() {
+        assert_eq!(
+            nav.off_mesh_link_kind(id),
+            Some(crate::NavTraversalKind::Jump)
+        );
+        assert!(nav.set_off_mesh_link_anchors(
+            id,
+            World(Vec2::splat(0.2)),
+            World(Vec2::splat(0.3))
+        ));
+    }
+    let before = (nav.runtime.history.seq, nav.topology_version());
+    assert!(nav.update_link_anchors(|_, _| None));
+    assert_eq!(
+        (nav.runtime.history.seq, nav.topology_version()),
+        (before.0 + 1, before.1 + 1)
+    );
+    assert!(nav.motions.values().all(|m| m.ready));
+}
+
+#[test]
 fn retained_location_stops_at_a_zero_gap_wall_even_on_the_next_tick() {
     let vertices = [Vec2::ZERO, Vec2::X, Vec2::Y, Vec2::Y, Vec2::X, Vec2::ONE];
     let mesh = NavMesh2dAsset::new(vertices.to_vec(), vec![[0, 1, 2], [3, 4, 5]]).unwrap();
@@ -265,4 +310,58 @@ fn carve(input: &impl Source, rings: &[Vec<DVec2>]) -> Result<Cut, hodox::CarveE
         base,
         blockers: polygons,
     })
+}
+
+#[cfg(feature = "rollback")]
+#[test]
+fn equal_geometry_rewinds_corridor_and_history_window() {
+    use crate::{NavAgent2d, rollback::NavCheckpoint2d};
+    use nara_input::replay::CanonicalDigest;
+    let mesh = NavMesh2dAsset::new(vec![Vec2::ZERO, Vec2::X, Vec2::Y], vec![[0, 1, 2]]).unwrap();
+    let nav = NavMesh2dQuery::new(Arc::new(mesh)).unwrap();
+    let plan = |q: &NavMesh2dQuery| {
+        q.find_path(Vec2::splat(0.1), Vec2::splat(0.3), &Default::default())
+            .unwrap()
+    };
+    let saved = plan(&nav);
+    let mut world = nara_ecs::World::new();
+    world.insert_resource(nav);
+    let cp = NavCheckpoint2d::capture(&world, |_| true);
+    let digest = |w: &nara_ecs::World| {
+        let mut d = CanonicalDigest::new("history");
+        NavCheckpoint2d::write_digest(w, |_| None, &mut d).unwrap();
+        d.finish()
+    };
+    let initial = digest(&world);
+    let future = {
+        let mut q = world.resource_mut::<NavMesh2dQuery>();
+        let mut filter = NavQueryFilter::default();
+        filter.set_area_cost(crate::NavAreaId(0), 2.).unwrap();
+        for _ in 0..512 {
+            q.set_filter(filter.clone());
+            q.set_filter(Default::default());
+        }
+        assert!(q.pull_funnel(&saved).is_some());
+        q.set_filter(filter);
+        q.set_filter(Default::default());
+        assert!(q.pull_funnel(&saved).is_none());
+        plan(&q)
+    };
+    assert_ne!(digest(&world), initial);
+    assert_eq!(future, saved);
+    let agent = |path| {
+        let mut a = NavAgent2d::default();
+        a.follow_path(path);
+        a
+    };
+    assert!(!agent(saved.clone()).checkpoint_eq(&agent(future.clone())));
+    let bytes = crate::portable::export_2d(&world, &[]).unwrap();
+    let rolled = digest(&world);
+    crate::portable::import_2d(&mut world, &[], &bytes, Default::default()).unwrap();
+    assert_eq!(digest(&world), rolled);
+    cp.restore(&mut world);
+    let q = world.resource::<NavMesh2dQuery>();
+    assert_eq!(digest(&world), initial);
+    assert!(q.pull_funnel(&saved).is_some());
+    assert!(q.pull_funnel(&future).is_none());
 }

@@ -272,7 +272,7 @@ impl TilePatch {
                 *cell.blocked.get_mut() = blocked;
             }
         }
-        grid.revision = grid.revision.wrapping_add(scanned as u64);
+        grid.advance_revision(scanned as u64);
         state.commit(TilemapConsumer::Nav, scanned);
         Some(scanned)
     }

@@ -5,6 +5,7 @@ use hodox_cook::{CookedBundle, CookedTile, ProfileProduct, TileGridSpec, TileKey
 
 #[derive(Default)]
 pub(super) struct Catalog<V, const D: usize> {
+    indices: HashMap<*const NavSnapshot<V>, usize>,
     roots: Vec<Arc<NavSnapshot<V>>>,
     digests: Vec<Option<[u8; 32]>>,
     bundles: BTreeMap<[u8; 32], Arc<CookedBundle<D>>>,
@@ -66,6 +67,19 @@ fn assemble<V: SurfacePoint, const D: usize>(
             links: Default::default(),
             debug_symbols: None,
         });
+    let profile_key = |p: &ProfileProduct| {
+        let a = p.profile;
+        (
+            [a.radius(), a.height(), a.max_climb(), a.max_slope_rad()].map(f64::to_bits),
+            p.wall_clearance == id::WallClearanceConvention::ErodedAgentCenter,
+        )
+    };
+    let mut indices = bundle
+        .profiles
+        .iter()
+        .enumerate()
+        .map(|(i, p)| (profile_key(p), i))
+        .collect::<BTreeMap<_, _>>();
     let state = world.logical_state();
     for root in std::iter::once(&state).chain(state.provisional.as_deref()) {
         for (&(island, coord), tile) in &root.tiles {
@@ -84,14 +98,10 @@ fn assemble<V: SurfacePoint, const D: usize>(
                     profile: t.profile(),
                     wall_clearance: t.wall_convention(),
                 };
-                let index = bundle
-                    .profiles
-                    .iter()
-                    .position(|p| *p == product)
-                    .unwrap_or_else(|| {
-                        bundle.profiles.push(product);
-                        bundle.profiles.len() - 1
-                    });
+                let index = *indices.entry(profile_key(&product)).or_insert_with(|| {
+                    bundle.profiles.push(product);
+                    bundle.profiles.len() - 1
+                });
                 let vertices = t
                     .vertices()
                     .iter()
@@ -124,20 +134,14 @@ fn assemble<V: SurfacePoint, const D: usize>(
             }
         }
     }
-    let old = bundle.profiles.clone();
-    bundle.profiles.sort_by_key(|p| {
-        let a = p.profile;
-        (
-            [a.radius(), a.height(), a.max_climb(), a.max_slope_rad()].map(f64::to_bits),
-            p.wall_clearance == id::WallClearanceConvention::ErodedAgentCenter,
-        )
-    });
+    // Product order is canonical even when tiles arrived in a different order.
+    let mut remap = vec![0; bundle.profiles.len()];
+    for (canonical, &original) in indices.values().enumerate() {
+        remap[original] = canonical as u32;
+    }
+    bundle.profiles.sort_by_key(profile_key);
     for tile in bundle.tiles.values_mut() {
-        tile.profile_index = bundle
-            .profiles
-            .iter()
-            .position(|p| *p == old[tile.profile_index as usize])
-            .ok_or(Invalid)? as u32;
+        tile.profile_index = remap[tile.profile_index as usize];
     }
     bundle.debug_symbols = None;
     Ok(bundle)
@@ -235,10 +239,11 @@ macro_rules! dimension {
         impl Wire for Arc<NavSnapshot<$v>> {
             fn write(&self, w: &mut Writer) -> Result<()> {
                 let c = &mut w.tables.$field;
-                if let Some(i) = c.roots.iter().position(|a| Arc::ptr_eq(a, self)) {
+                if let Some(&i) = c.indices.get(&Arc::as_ptr(self)) {
                     return w.put(&i);
                 }
                 let i = c.roots.len();
+                c.indices.insert(Arc::as_ptr(self), i);
                 c.roots.push(self.clone());
                 w.put(&i)?;
                 let mut world = fork(self);
@@ -273,6 +278,7 @@ macro_rules! dimension {
                     world = NavWorld::from_logical_state(state).map_err(|_| Invalid)?;
                 }
                 let root = world.capture();
+                r.tables.$field.indices.insert(Arc::as_ptr(&root), i);
                 r.tables.$field.roots.push(root.clone());
                 r.tables.$field.digests.push(digest);
                 Ok(root)
@@ -316,7 +322,7 @@ macro_rules! dimension {
                 c.grid = grid;
                 w.put(&self.world.capture())?;
                 w.put(&self.profile)?;
-                w.put(&self.ids)?;
+                w.put(&*self.ids)?;
                 w.put(&self.obstacles)?;
                 w.put(&self.policy_edit)?;
                 let h = &self.history;
@@ -348,11 +354,7 @@ macro_rules! dimension {
             ) -> Result<()> {
                 let root = self.world.capture();
                 let catalog = &r.tables.$field;
-                let i = catalog
-                    .roots
-                    .iter()
-                    .position(|other| Arc::ptr_eq(other, &root))
-                    .ok_or(Invalid)?;
+                let i = *catalog.indices.get(&Arc::as_ptr(&root)).ok_or(Invalid)?;
                 if catalog.digests[i] != expected {
                     return Err(Bundle);
                 }
@@ -428,19 +430,13 @@ macro_rules! dimension {
                             });
                         }
                     }
-                    Arc::make_mut(&mut history.log).push_back((
-                        tick,
-                        history.seq,
-                        changes,
-                        PortalDelta(policies, portals),
-                    ));
+                    history.append((tick, history.seq, changes, PortalDelta(policies, portals)));
                     Arc::make_mut(&mut history.roots).push_back(roots);
-                    history.seq += 1;
                 }
                 Ok(Self {
                     world,
                     profile,
-                    ids,
+                    ids: ids.into_iter().collect(),
                     obstacles,
                     policy_edit,
                     history,
@@ -456,7 +452,7 @@ macro_rules! dimension {
                 };
                 let (planned, _) = runtime
                     .plan(self.start, self.goal, self.end, &self.filter, self.partial)
-                    .ok_or(Invalid)?;
+                    .map_err(|_| Invalid)?;
                 let mut corridor = planned.path.corridor;
                 let skip = corridor.len().checked_sub(keys.len()).ok_or(Invalid)?;
                 check(

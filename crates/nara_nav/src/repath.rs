@@ -162,6 +162,20 @@ impl RepathBudget {
         }
     }
 
+    pub(crate) fn queue<K: Ord>(
+        &self,
+        queue: &mut Vec<(Priority, K)>,
+        agents: impl Iterator<Item = (Entity, K)>,
+    ) {
+        queue.clear();
+        queue.extend(agents.map(|(entity, key)| (self.priority(entity), key)));
+        queue.sort_unstable();
+    }
+
+    pub(crate) fn retain(&mut self, mut active: impl FnMut(Entity) -> bool) {
+        self.history.retain(|&entity, _| active(entity));
+    }
+
     pub(crate) fn priority(&self, entity: Entity) -> Priority {
         self.history
             .get(&entity)
@@ -229,6 +243,109 @@ pub(crate) struct Invalidation {
     pub waiting: bool,
 }
 
+pub(crate) struct RouteState<P> {
+    pub position: P,
+    pub crossing: Option<P>,
+    pub invalid: bool,
+    pub can_keep: bool,
+    pub outcome: PathOutcome,
+}
+
+pub(crate) enum Transition<T> {
+    PreserveCrossing,
+    Deferred,
+    Keep,
+    Clear(PathOutcome),
+    Replace(T, PathOutcome),
+    Wait(PathOutcome),
+    Retry,
+}
+
+impl<T> Transition<T> {
+    // Standalone plans keep their old stamp while a crossing or deferred
+    // request is pending. Tiled plans also record an explicit search watch.
+    pub(crate) fn standalone(
+        self,
+        invalid: bool,
+        has_path: bool,
+        replace: impl FnOnce(Option<T>, PathOutcome),
+    ) -> Option<bool> {
+        match self {
+            Self::PreserveCrossing => return None,
+            Self::Retry if !invalid && has_path => return Some(true),
+            Self::Deferred | Self::Retry => {
+                if invalid || matches!(self, Self::Retry) {
+                    replace(None, PathOutcome::Complete);
+                }
+                return None;
+            }
+            Self::Keep => (),
+            Self::Wait(outcome) => {
+                replace(None, outcome);
+                return Some(true);
+            }
+            Self::Clear(outcome) => replace(None, outcome),
+            Self::Replace(path, outcome) => replace(Some(path), outcome),
+        }
+        Some(false)
+    }
+}
+
+impl<P: Copy + PartialEq> RouteState<P> {
+    pub(crate) fn transition<T>(
+        self,
+        request: &mut RepathRequest<'_>,
+        replan: bool,
+        retreat: &mut Option<Retreat<P>>,
+        project: impl Fn(P) -> bool,
+        search: impl FnOnce(P) -> crate::runtime::Search<(T, bool)>,
+    ) -> Transition<T> {
+        use Transition::*;
+        if let Some(anchor) = self.crossing {
+            if self.invalid {
+                // Keep the near bank even when this tick cannot admit the search.
+                *retreat = Some(Retreat {
+                    anchor,
+                    last_position: self.position,
+                });
+            } else if replan {
+                return PreserveCrossing;
+            }
+        }
+        if !replan {
+            return if self.invalid {
+                Clear(self.outcome.invalidate())
+            } else {
+                Keep
+            };
+        }
+        if !request.take() {
+            return Deferred;
+        }
+        let start = Retreat::search_start(retreat, self.position, &project);
+        let keep = !self.invalid && self.can_keep;
+        match search(start) {
+            Ok((_, true)) if keep && !self.outcome.is_partial() => Keep,
+            Ok((path, partial)) => Replace(
+                path,
+                if partial {
+                    PathOutcome::Partial
+                } else {
+                    PathOutcome::Complete
+                },
+            ),
+            Err(e) if !project(start) => Wait(if e == hodox::SearchOutcome::Unreachable {
+                PathOutcome::Unreachable
+            } else {
+                PathOutcome::Complete
+            }),
+            Err(hodox::SearchOutcome::Unreachable) if keep => Keep,
+            Err(hodox::SearchOutcome::Unreachable) => Clear(PathOutcome::Unreachable),
+            Err(_) => Retry,
+        }
+    }
+}
+
 impl RepathRequest<'_> {
     pub(crate) fn reason(
         &self,
@@ -286,7 +403,48 @@ impl RepathRequest<'_> {
 
 #[cfg(test)]
 mod outcome_tests {
-    use super::PathOutcome;
+    use super::*;
+
+    #[test]
+    fn incomplete_search_evidence_defers_instead_of_clearing_as_unreachable() {
+        use hodox::SearchOutcome::*;
+        for evidence in [
+            Unknown,
+            BudgetExhausted,
+            ScratchTooSmall,
+            Invalidated,
+            Unreachable,
+        ] {
+            let mut budget = RepathBudget::default();
+            budget.begin_tick(1, Default::default());
+            let state = RouteState {
+                position: (),
+                crossing: None,
+                invalid: false,
+                can_keep: false,
+                outcome: PathOutcome::Complete,
+            };
+            let search: crate::runtime::Search<((), bool)> = Err(evidence);
+            let action = state.transition(
+                &mut budget.request(Entity::PLACEHOLDER),
+                true,
+                &mut None,
+                |_| true,
+                |_| search,
+            );
+            let public = crate::NavReachability::from_search(search);
+            if evidence == Unreachable {
+                assert!(matches!(
+                    action,
+                    Transition::Clear(PathOutcome::Unreachable)
+                ));
+                assert_eq!(public, crate::NavReachability::Unreachable);
+            } else {
+                assert!(matches!(action, Transition::Retry));
+                assert_eq!(public, crate::NavReachability::Unknown);
+            }
+        }
+    }
 
     #[test]
     fn partial_survives_temporary_invalidation_and_restores_cleanly() {

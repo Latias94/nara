@@ -22,7 +22,7 @@ impl NavAgent2d {
                 .path
                 .as_ref()
                 .zip(other.path.as_ref())
-                .is_none_or(|(a, b)| a.same_generation(b))
+                .is_none_or(|(a, b)| a.checkpoint_eq(b))
     }
 
     /// Writes the agent's fixed-step state with plan validity relative to the installed query.

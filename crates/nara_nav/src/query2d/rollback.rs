@@ -7,7 +7,7 @@ use super::*;
 
 impl NavMesh2dQuery {
     pub(crate) fn link_ordinal(&self, id: OffMeshLinkId) -> Option<usize> {
-        self.declarations.keys().position(|&key| key == id)
+        self.runtime.ids.ordinal(id)
     }
     pub(crate) fn resolve_binding(world: &mut World) {
         if world.contains_resource::<Self>() {
@@ -40,11 +40,10 @@ impl NavMesh2dQuery {
         digest: &mut CanonicalDigest,
         ordinal: &impl Fn(nara_ecs::Entity) -> Option<u64>,
     ) -> DigestResult {
-        digest.push_bytes(&self.runtime.world.digest());
+        self.runtime.write_digest(digest, |w| w.digest())?;
         self.filter.write_digest(digest)?;
         crate::rollback::dvec2(digest, self.origin_translation)?;
         digest.push_bool(self.ecs_carves);
-        // The publication counter is history. Only plan validity affects replay.
         digest.push_u64(self.footprints.len() as u64);
         for bounds in &self.footprints {
             for &point in bounds {
@@ -79,8 +78,13 @@ impl NavMesh2dQuery {
 }
 
 impl NavPath2d {
-    pub(crate) fn same_generation(&self, other: &Self) -> bool {
-        Arc::ptr_eq(&self.generation, &other.generation)
+    pub(crate) fn checkpoint_eq(&self, other: &Self) -> bool {
+        self == other
+            && self.corridor == other.corridor
+            && self.sequence == other.sequence
+            && self.recipe == other.recipe
+            && Arc::ptr_eq(&self.carve_revision, &other.carve_revision)
+            && Arc::ptr_eq(&self.generation, &other.generation)
     }
 
     pub(crate) fn write_digest(
@@ -90,6 +94,8 @@ impl NavPath2d {
     ) -> DigestResult {
         digest.push_bool(query.is_some_and(|q| self.belongs_to(q)));
         digest.push_bool(query.is_some_and(|q| q.is_path_current(self)));
+        digest.push_bool(query.is_some_and(|q| self.carve_changed(q)));
+        digest.push_u64(self.sequence);
         digest.push_u64(self.corridor.len() as u64);
         for key in self.corridor.surfaces() {
             crate::rollback::surface_key(digest, key)?;

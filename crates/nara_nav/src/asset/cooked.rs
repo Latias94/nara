@@ -218,11 +218,7 @@ macro_rules! cooked_asset {
             }
             /// Use the same radius convention when building avoidance walls.
             pub fn avoidance_clearance(&self) -> hodox_avoid::WallClearanceConvention {
-                use hodox_avoid::WallClearanceConvention as Avoid;
-                match self.wall_clearance() {
-                    WallClearanceConvention::SolidBoundary => Avoid::SolidBoundary,
-                    WallClearanceConvention::ErodedAgentCenter => Avoid::ErodedAgentCenter,
-                }
+                crate::orca::avoidance_clearance(self.wall_clearance())
             }
             pub(crate) fn traversal_kinds(&self) -> impl Iterator<Item = NavTraversalKind> + '_ {
                 self.bundle().links.values().map(traversal)

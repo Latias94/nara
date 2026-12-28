@@ -117,23 +117,6 @@ impl NavQueryFilter {
         }
         filter
     }
-    #[cfg(feature = "3d")]
-    pub(crate) fn cost(&self, area: NavAreaId, cooked: &[f32; AREA_COUNT]) -> f64 {
-        let index = usize::from(area.0);
-        f64::from(self.overrides[index].unwrap_or(cooked[index]))
-    }
-
-    #[cfg(feature = "3d")]
-    pub(crate) fn minimum_present_cost(&self, cooked: &[f32; AREA_COUNT]) -> f64 {
-        cooked
-            .iter()
-            .enumerate()
-            .filter(|&(index, cost)| {
-                cost.is_finite() && self.area_mask.contains(NavAreaId(index as u8))
-            })
-            .map(|(index, _)| self.cost(NavAreaId(index as u8), cooked))
-            .fold(f64::INFINITY, f64::min)
-    }
 }
 
 #[cfg(feature = "3d")]
@@ -236,6 +219,17 @@ pub enum NavReachability<P> {
     Partial(P),
     /// A mesh is installed, but no walkable start or route is available for the input.
     Unreachable,
-    /// No navigation mesh is installed.
+    /// No mesh is installed or the search lacks conclusive evidence.
     Unknown,
+}
+
+impl<P> NavReachability<P> {
+    pub(crate) fn from_search(search: crate::runtime::Search<(P, bool)>) -> Self {
+        match search {
+            Ok((path, false)) => Self::Reachable(path),
+            Ok((path, true)) => Self::Partial(path),
+            Err(hodox::SearchOutcome::Unreachable) => Self::Unreachable,
+            Err(_) => Self::Unknown,
+        }
+    }
 }

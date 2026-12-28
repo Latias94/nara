@@ -58,7 +58,16 @@ impl NavMesh3dQuery {
     }
     pub(super) fn refresh_decks(&mut self) {
         let view = self.view();
-        for id in self.gangplanks.keys() {
+        self.gangplanks.retain(|id, _| {
+            // A suspended crossing still has a policy even without resolved endpoints.
+            if view.policy(self.runtime.ids[id]).is_none() {
+                self.runtime.ids.remove(id);
+                self.motions.remove(id);
+                if let Some(surface) = &mut self.surface {
+                    surface.links.policies.remove(id);
+                }
+                return false;
+            }
             let motion = self
                 .motions
                 .get_mut(id)
@@ -68,7 +77,8 @@ impl NavMesh3dQuery {
             if let Some(link) = resolved {
                 motion.last = Some(link.points.map(from_h));
             }
-        }
+            true
+        });
         self.revision = Arc::new(());
     }
     /// Evaluate once before admitting new departures, using only committed passengers.
@@ -253,6 +263,30 @@ mod tests {
             Some(&(end + Vec3::X))
         );
         nav.unmount_island(SHIP).unwrap();
+        assert_eq!(nav.off_mesh_link_policy(id), None);
+        assert!(!nav.motions.contains_key(&id));
+        assert!(!nav.gangplanks.contains_key(&id));
+        assert!(
+            !nav.surface
+                .as_ref()
+                .unwrap()
+                .links
+                .policies
+                .contains_key(&id)
+        );
+        #[cfg(feature = "rollback")]
+        {
+            let mut world = nara_ecs::World::new();
+            world.insert_resource(nav);
+            let bytes = crate::portable::export_3d(&world, &[]).unwrap();
+            crate::portable::import_3d(&mut world, &[], &bytes, Default::default()).unwrap();
+            assert!(
+                world
+                    .resource::<NavMesh3dQuery>()
+                    .off_mesh_link_ids()
+                    .is_empty()
+            );
+        }
     }
     #[test]
     fn idle_passenger_follows_the_deck_once_per_tick() {
@@ -322,5 +356,133 @@ mod tests {
                 .is_err()
         );
         assert_eq!(first, replay(&mut world));
+    }
+
+    #[cfg(feature = "rollback")]
+    #[test]
+    fn restored_stage_has_exactly_one_fresh_decision() {
+        let mut world = nara_ecs::World::new();
+        let mut nav = query();
+        let old = nav.stage_connectivity(false).unwrap();
+        world.insert_resource(nav);
+        let cp = crate::rollback::NavCheckpoint3d::capture(&world, |_| true);
+        for accept in [true, false] {
+            cp.restore(&mut world);
+            let mut q = world.resource_mut::<NavMesh3dQuery>();
+            assert!(q.finalize_connectivity(&old).is_err());
+            let token = q.connectivity_token().unwrap();
+            if accept {
+                q.finalize_connectivity(&token).unwrap();
+            } else {
+                q.cancel_connectivity(&token).unwrap();
+            }
+            assert!(q.connectivity_token().is_none());
+            let next = q.stage_connectivity(true).unwrap();
+            assert!(q.cancel_connectivity(&token).is_err());
+            q.cancel_connectivity(&next).unwrap();
+        }
+    }
+    #[cfg(feature = "rollback")]
+    #[test]
+    fn same_tick_policy_undo_and_gangplank_ordinals_survive_rewind() {
+        use crate::rollback::NavCheckpoint3d;
+        use nara_input::replay::CanonicalDigest;
+        let mut nav = query();
+        let mut add = |z| {
+            nav.add_gangplank(
+                OffMeshLinkDesc::new(
+                    LinkAnchor3d::World(Point::new(3.5, 0., z)),
+                    LinkAnchor3d::IslandLocal {
+                        island: SHIP,
+                        point: Point::new(0.5, 0., z),
+                    },
+                ),
+                GangplankSettings {
+                    engage: 2.,
+                    release: 3.,
+                    min_dwell_ticks: 1,
+                },
+            )
+            .unwrap()
+        };
+        let first = add(1.);
+        let second = add(3.);
+        nav.update_gangplanks(1, []);
+        let mut path = nav
+            .find_path(Vec3::new(3.5, 0., 1.), Vec3::new(5.5, 0., 1.), 0.)
+            .unwrap();
+        let path_digest = |path: &NavPath3d| {
+            let mut d = CanonicalDigest::new("gangplank");
+            path.write_digest(Some(&nav), None, &mut d).unwrap();
+            d.finish()
+        };
+        let original = path_digest(&path);
+        assert_eq!(path.links[0].id, first);
+        path.links[0].id = second;
+        assert_ne!(original, path_digest(&path));
+        nav.begin_tick(2);
+        let admission = nav.view().admission_revision();
+        assert!(nav.set_off_mesh_link_policy(first, Closed));
+        let mut world = nara_ecs::World::new();
+        world.insert_resource(nav);
+        let cp = NavCheckpoint3d::capture(&world, |_| true);
+        let effective_digest = |q: &NavMesh3dQuery| {
+            let mut digest = CanonicalDigest::new("undo");
+            q.write_digest(&mut digest, &|_| None).unwrap();
+            digest.finish()
+        };
+        let live = world.resource::<NavMesh3dQuery>();
+        let mut without_undo = live.clone();
+        without_undo.runtime.policy_edit = None;
+        assert_ne!(effective_digest(live), effective_digest(&without_undo));
+        let reopen = |world: &mut nara_ecs::World| {
+            assert!(
+                world
+                    .resource_mut::<NavMesh3dQuery>()
+                    .set_off_mesh_link_policy(first, Open)
+            );
+            assert_eq!(
+                world
+                    .resource::<NavMesh3dQuery>()
+                    .view()
+                    .admission_revision(),
+                admission
+            );
+            let mut d = CanonicalDigest::new("policy");
+            NavCheckpoint3d::write_digest(world, |_| None, &mut d).unwrap();
+            d.finish()
+        };
+        {
+            let mut q = world.resource_mut::<NavMesh3dQuery>();
+            let before = q.clone();
+            q.set_off_mesh_link_policy(first, DrainOnly);
+            q.set_off_mesh_link_policy(first, Closed);
+            assert!(q.checkpoint_eq(&before));
+            assert!(q.runtime.policy_edit.is_none());
+        }
+        cp.restore(&mut world);
+        let expected = reopen(&mut world);
+        cp.restore(&mut world);
+        assert_eq!(reopen(&mut world), expected);
+    }
+
+    #[cfg(feature = "rollback")]
+    #[test]
+    fn recipe_equality_compares_logical_retained_roots() {
+        let mut q = query();
+        let plan = |q: &NavMesh3dQuery| {
+            q.find_path(Vec3::X, Vec3::X * 2., 0.)
+                .unwrap()
+                .recipe
+                .unwrap()
+        };
+        let saved = plan(&q);
+        let independent = plan(&query());
+        assert!(!Arc::ptr_eq(&saved.root, &independent.root));
+        assert_eq!(saved, independent);
+        q.set_island_pose(SHIP, berth(9., 0.)).unwrap();
+        let mut changed = saved.clone();
+        changed.root = q.runtime.world.capture();
+        assert_ne!(saved, changed);
     }
 }

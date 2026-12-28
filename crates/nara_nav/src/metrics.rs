@@ -18,6 +18,35 @@ pub struct NavStepMetrics<const D: usize> {
     pub avoidance_neighbors_tested: usize,
     /// Solves that required a least-violating fallback this tick.
     pub avoidance_infeasible: usize,
+    /// Owners submitted to ORCA, counted once even on retry.
+    pub submitted_agents: usize,
+    /// All active inputs passed to Hodox across calls, including retries.
+    pub hodox_batch_members: usize,
+    /// Computed peer outputs discarded because only the owner's frame is authoritative.
+    pub discarded_outputs: usize,
+    /// Repeated solves after lifting a waypoint speed cap.
+    pub retries: usize,
+    /// Wall fragments submitted across calls, including retries.
+    pub submitted_walls: usize,
+}
+
+#[derive(Default)]
+pub(crate) struct OrcaWork {
+    pub submitted_agents: usize,
+    pub hodox_batch_members: usize,
+    pub discarded_outputs: usize,
+    pub retries: usize,
+    pub submitted_walls: usize,
+}
+
+impl<const D: usize> NavStepMetrics<D> {
+    pub(crate) fn add_work(&mut self, work: &OrcaWork) {
+        self.submitted_agents += work.submitted_agents;
+        self.hodox_batch_members += work.hodox_batch_members;
+        self.discarded_outputs += work.discarded_outputs;
+        self.retries += work.retries;
+        self.submitted_walls += work.submitted_walls;
+    }
 }
 
 pub(crate) struct PhaseClock(TraceInstant);

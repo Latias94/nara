@@ -17,10 +17,28 @@ impl NavMesh3dQuery {
             return;
         };
         let mut moving = Vec::new();
-        for (&id, &spec) in &previous.authored {
-            let Some((&new, _)) = surface.authored.iter().find(|(_, v)| **v == spec) else {
-                continue;
-            };
+        let matches = crate::traversal::remap_authored(
+            &previous.authored,
+            &surface.authored,
+            &mut self.motions,
+            |d: &LinkDeclaration| {
+                let spec = d.link;
+                let [a, b] = [spec.start, spec.end].map(|v| v.as_dvec3().to_array());
+                let snap = d.max_snap_distance;
+                (
+                    crate::asset::LinkKey::new(
+                        [(0, a), (1, b)],
+                        spec.bidirectional,
+                        spec.cost_multiplier,
+                        spec.area,
+                        spec.tag,
+                    ),
+                    if snap == 0. { 0 } else { snap.to_bits() },
+                )
+            },
+        );
+        for (id, new) in matches {
+            let spec = previous.authored[&id];
             let resolved = surface.links.unindex(new, &surface.asset).unwrap();
             let key = self.runtime.ids.remove(&new).unwrap();
             self.runtime.ids.insert(id, key);
@@ -32,12 +50,13 @@ impl NavMesh3dQuery {
                 .expect("same baked indices");
             if let Some(&motion) = old.motions.get(&id)
                 && motion.anchors.is_some()
+                && motion.ready
             {
                 moving.push((id, Some(previous.links.entries[&id].endpoints)));
             }
         }
         // A runtime link may occupy the original dock of a moving baked link.
-        let moved = self.move_links(&moving);
+        let moved = self.move_links(&moving).unwrap_or_default();
         let surface = self.surface.as_mut().unwrap();
         for id in old.off_mesh_link_ids() {
             if old.gangplanks.contains_key(&id) {
@@ -75,9 +94,14 @@ impl NavMesh3dQuery {
                 surface.links.remove_link(id, &surface.asset);
                 continue;
             }
-            if let Some(&policy) = previous.links.policies.get(&id) {
-                self.runtime.set_policy(id, policy);
-                surface.links.policies.insert(id, policy);
+            let requested = previous
+                .links
+                .policies
+                .get(&id)
+                .copied()
+                .unwrap_or_default();
+            if requested != OffMeshLinkPolicy::Open {
+                surface.links.policies.insert(id, requested);
             }
             if let Some(mut motion) = old.motions.get(&id).copied() {
                 if authored && motion.anchors.is_some() && !moved.contains(&id) {
@@ -85,17 +109,23 @@ impl NavMesh3dQuery {
                 }
                 if !motion.ready {
                     surface.links.unavailable.insert(id);
-                    self.runtime.set_policy(id, OffMeshLinkPolicy::Closed);
                 }
                 self.motions.insert(id, motion);
             }
+            self.runtime.set_policy(
+                id,
+                crate::traversal::effective_policy(
+                    requested,
+                    !surface.links.unavailable.contains(&id),
+                ),
+            );
         }
     }
 
     fn move_links(
         &mut self,
         changes: &crate::traversal::MotionChanges<DVec3>,
-    ) -> BTreeSet<OffMeshLinkId> {
+    ) -> Option<BTreeSet<OffMeshLinkId>> {
         let surface = self.surface.as_mut().unwrap();
         let links = &mut surface.links;
         let asset = &surface.asset;
@@ -108,12 +138,11 @@ impl NavMesh3dQuery {
                 .resolve_endpoints(asset.surface_index(), endpoints)
                 && next.start.position != next.end.position
             {
-                links.unindex(id, asset);
                 batch.push((id, old, next));
             }
         }
         // Commit valid moves (including swaps) while isolating conflicting links.
-        let (moved, _rejected) = crate::traversal::commit_link_batch(
+        let (moved, _rejected) = crate::traversal::plan_link_batch(
             links,
             &batch,
             crate::asset::MAX_LINKS_PER_FACE,
@@ -131,24 +160,36 @@ impl NavMesh3dQuery {
                     NavQueryError::LinkDegree(face)
                 }
             },
-            |links, id, next| links.insert(id, next, asset),
         );
-        if !moved.is_empty() {
-            let mut tx = self.runtime.tx();
-            for &id in &moved {
-                tx.upsert_link(
-                    self.runtime.ids[&id],
-                    links.entries[&id].desc(),
-                    links.policies.get(&id).copied().unwrap_or_default().into(),
-                );
-            }
-            if self.runtime.commit(tx).is_err() {
-                return BTreeSet::new();
+        self.runtime
+            .publish_placements(
+                changes,
+                batch.iter().map(|&(id, _, next)| {
+                    (
+                        id,
+                        next.desc(),
+                        links.policies.get(&id).copied().unwrap_or_default(),
+                    )
+                }),
+                &moved,
+            )
+            .ok()?;
+        for &id in &moved {
+            links.unindex(id, asset);
+        }
+        for (id, _, next) in batch {
+            if moved.contains(&id) {
+                links.insert(id, next, asset).expect("verified placement");
             }
         }
-        moved
+        Some(moved)
     }
 
+    fn motions_published(&mut self, changes: &crate::traversal::MotionChanges<DVec3>) {
+        for &(id, _) in changes {
+            self.motion_changed(id);
+        }
+    }
     fn motion_changed(&mut self, id: OffMeshLinkId) {
         let links = &mut self.surface.as_mut().unwrap().links;
         if self.motions[&id].ready {
@@ -156,14 +197,6 @@ impl NavMesh3dQuery {
         } else {
             links.unavailable.insert(id);
         }
-        self.runtime.set_policy(
-            id,
-            if self.motions[&id].ready {
-                links.policies.get(&id).copied().unwrap_or_default()
-            } else {
-                OffMeshLinkPolicy::Closed
-            },
-        );
         self.removal_ancestors.clear();
         self.removal_revision = RemovalRevision::default();
     }
@@ -208,6 +241,78 @@ mod tests {
     }
 
     #[test]
+    fn rejected_placement_preserves_host_indices_and_sample() {
+        let mut nav = NavMesh3dQuery::new(Arc::new(strip_mesh(1))).unwrap();
+        let id = nav.add_off_mesh_link(dock(1.), 0.).unwrap();
+        let target = dock(2.);
+        assert!(nav.set_off_mesh_link_anchors(id, World(target.start), World(target.end)));
+        let old = nav.surface.as_ref().unwrap().links.entries[&id];
+        let motion = nav.motions[&id];
+        let token = nav.stage_connectivity(false).unwrap();
+        assert!(!nav.update_link_anchors(|_, _| None));
+        let links = &nav.surface.as_ref().unwrap().links;
+        assert_eq!(links.entries[&id].endpoints, old.endpoints);
+        assert!(links.contains_key(&old.key()));
+        assert_eq!(nav.motions[&id], motion);
+        nav.cancel_connectivity(&token).unwrap();
+        assert!(nav.update_link_anchors(|_, _| None));
+        assert_eq!(
+            nav.surface.unwrap().links.entries[&id].endpoints[0],
+            target.start.as_dvec3()
+        );
+    }
+
+    #[test]
+    fn reload_keeps_one_jump_registration_and_tiled_kind() {
+        let mesh = strip_mesh(1)
+            .with_navigation(
+                vec![NavAreaId(0); 4],
+                crate::filter::DEFAULT_AREA_COSTS,
+                vec![LinkDeclaration {
+                    link: dock(1.),
+                    max_snap_distance: 0.,
+                }],
+            )
+            .unwrap();
+        let mut bundle = mesh.bundle().clone();
+        bundle.links.values_mut().next().unwrap().traversal =
+            hodox::filter::NavTraversalKind::OffMesh(1);
+        let mesh = Arc::new(NavMesh3dAsset::from_bundle(bundle).unwrap());
+        let old = NavMesh3dQuery::new(mesh.clone()).unwrap();
+        let id = old.off_mesh_link_ids()[0];
+        let mut fresh = NavMesh3dQuery::new(mesh.clone()).unwrap();
+        fresh.restore_links(&old);
+        assert_eq!(fresh.motions.keys().copied().collect::<Vec<_>>(), [id]);
+        assert_eq!(
+            fresh.off_mesh_link_kind(id),
+            Some(crate::NavTraversalKind::Jump)
+        );
+        let grid = crate::TiledNavMesh3d::from_mesh(Default::default(), &mesh).unwrap();
+        assert_eq!(
+            grid.off_mesh_link_kind(grid.off_mesh_link_ids()[0]),
+            Some(crate::NavTraversalKind::Jump)
+        );
+    }
+
+    #[test]
+    fn incomplete_connectivity_is_not_disconnection() {
+        let mut nav = NavMesh3dQuery::new(Arc::new(strip_mesh(1))).unwrap();
+        let link = dock(1.);
+        nav.publish_connectivity(nav.prepare_connectivity(false))
+            .unwrap();
+        assert!(matches!(
+            nav.reachability(link.start, link.end, 0.),
+            crate::NavReachability::Unknown
+        ));
+        nav.publish_connectivity(nav.prepare_connectivity(true))
+            .unwrap();
+        assert!(matches!(
+            nav.reachability(link.start, link.end, 0.),
+            crate::NavReachability::Partial(_)
+        ));
+    }
+
+    #[test]
     fn move_links_long_conflict_chain_commits_with_linear_inserts() {
         const CHAIN_LEN: usize = 256;
         let mesh = Arc::new(strip_mesh(32));
@@ -221,7 +326,7 @@ mod tests {
         let stationary = nav.add_off_mesh_link(dock(stationary_z), 0.0).unwrap();
         nav.set_off_mesh_link_policy(stationary, OffMeshLinkPolicy::Closed);
 
-        // Verify linear O(N) insert count directly against real `OffMeshLinks`.
+        // Verify the planner leaves the original entries in `OffMeshLinks`.
         let surface = nav.surface.as_mut().unwrap();
         let links = &mut surface.links;
         let asset = &surface.asset;
@@ -236,11 +341,9 @@ mod tests {
                     [target.start.as_dvec3(), target.end.as_dvec3()],
                 )
                 .unwrap();
-            links.unindex(id, asset);
             batch.push((id, old, next));
         }
-        let mut insert_calls = 0usize;
-        let (moved, rejected) = crate::traversal::commit_link_batch(
+        let (moved, rejected) = crate::traversal::plan_link_batch(
             links,
             &batch,
             crate::asset::MAX_LINKS_PER_FACE,
@@ -258,14 +361,10 @@ mod tests {
                     NavQueryError::LinkDegree(face)
                 }
             },
-            |links, id, next| {
-                insert_calls += 1;
-                links.insert(id, next, asset)
-            },
         );
         assert!(moved.is_empty());
         assert_eq!(rejected.len(), CHAIN_LEN);
-        assert_eq!(insert_calls, CHAIN_LEN);
+        assert_eq!(links.entries.len(), CHAIN_LEN + 1);
 
         // Also exercise public `update_link_anchors` end-to-end on the 256-link chain.
         for (i, &id) in ids.iter().enumerate() {

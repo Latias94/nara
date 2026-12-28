@@ -14,8 +14,13 @@ use std::{
 mod roots;
 mod state;
 
+const SECTION_HEADER: &[u8; 8] = b"NARNAV\x01\x00";
+
 #[derive(Debug, thiserror::Error)]
 pub enum PortableNavError {
+    #[cfg(feature = "3d")]
+    #[error(transparent)]
+    Bake(#[from] crate::rollback::BakeCheckpointError),
     #[error("invalid navigation host checkpoint")]
     Invalid,
     #[error("navigation checkpoint capacity exceeded")]
@@ -43,7 +48,15 @@ struct Tables {
     #[cfg(feature = "3d")]
     spatial: roots::Catalog<hodox::verim::DVec3, 3>,
 }
+#[derive(Default)]
+struct Indices {
+    links: HashMap<OffMeshLinkId, usize>,
+    tokens: HashMap<*const (), usize>,
+    #[cfg(feature = "3d")]
+    publications: HashMap<u64, usize>,
+}
 pub(crate) struct Writer {
+    indices: Indices,
     out: Vec<u8>,
     tables: Tables,
     ordinals: HashMap<Entity, usize>,
@@ -278,13 +291,15 @@ impl Wire for Entity {
 // Tokens are equality classes, numbered by first occurrence. Restores allocate fresh classes.
 impl Wire for Arc<()> {
     fn write(&self, w: &mut Writer) -> Result<()> {
-        let t = &mut w.tables.tokens;
-        let i = t
-            .iter()
-            .position(|a| Arc::ptr_eq(a, self))
-            .unwrap_or_else(|| {
-                t.push(self.clone());
-                t.len() - 1
+        let next = w.indices.tokens.len();
+        let i = *w
+            .indices
+            .tokens
+            .entry(Arc::as_ptr(self))
+            .or_insert_with(|| {
+                // Hold the allocation for the entire pass, including temporary values.
+                w.tables.tokens.push(self.clone());
+                next
             });
         w.put(&i)
     }
@@ -299,11 +314,8 @@ impl Wire for Arc<()> {
 }
 impl Wire for OffMeshLinkId {
     fn write(&self, w: &mut Writer) -> Result<()> {
-        let t = &mut w.tables.links;
-        let i = t.iter().position(|id| id == self).unwrap_or_else(|| {
-            t.push(*self);
-            t.len() - 1
-        });
+        let next = w.indices.links.len();
+        let i = *w.indices.links.entry(*self).or_insert(next);
         w.put(&i)
     }
     fn read(r: &mut Reader<'_>) -> Result<Self> {
@@ -330,8 +342,9 @@ impl Writer {
             .collect::<HashMap<_, _>>();
         check(ordinals.len() == entities.len())?;
         let mut w = Self {
-            out: b"NARNAV\x01\x00".to_vec(),
+            out: SECTION_HEADER.to_vec(),
             tables: Tables::default(),
+            indices: Default::default(),
             ordinals,
         };
         w.put(&dimension)?;
@@ -400,7 +413,7 @@ impl<'a> Reader<'a> {
             },
         };
         check(
-            r.take(8)? == b"NARNAV\x01\x00"
+            r.take(8)? == SECTION_HEADER
                 && r.get::<u8>()? == dimension
                 && r.get::<usize>()? == entities.len(),
         )?;
@@ -441,6 +454,8 @@ macro_rules! section {
     ($export:ident, $import:ident, $d:literal, $query:ty, $steering:ty, $agent:ty, $obstacle:ty, $($extra:ty),*) => {
         /// Encode resources and component rows in the caller's stable entity order.
         pub fn $export(world: &World, entities: &[Entity]) -> Result<Vec<u8>> {
+            #[cfg(feature="3d")]
+            if $d == 3 { crate::tiled::rollback::admit_world(world,true)?; }
             let mut w = Writer::new(entities, $d)?;
             w.resource::<NavRepathConfig>(world)?;
             let query = world.get_resource::<$query>();
@@ -458,6 +473,8 @@ macro_rules! section {
         /// Validate the entire section against resident products and existing entity
         /// bindings. Publication begins only after the last component has passed.
         pub fn $import(world: &mut World, entities: &[Entity], bytes: &[u8], limits: BinaryLimits) -> Result<()> {
+            #[cfg(feature="3d")]
+            if $d == 3 { crate::tiled::rollback::admit_world(world,true)?; }
             let mut r = Reader::new(bytes, entities, $d, limits)?;
             let config = r.get::<Option<NavRepathConfig>>()?;
             let query = if r.get::<bool>()? {
@@ -564,13 +581,7 @@ impl Prepare for TiledNavMeshBakeSettings {
     fn prepare(r: &mut Reader<'_>, world: &World) -> Result<Option<Self>> {
         let v = r.get::<Option<Self>>()?;
         check(v.is_some() == world.contains_resource::<Self>())?;
-        check(v.is_none_or(|s| {
-            s.obstacle_change_epsilon >= 0.
-                && (s.deterministic
-                    || world
-                        .get_resource::<Self>()
-                        .is_none_or(|old| !old.deterministic))
-        }))?;
+        crate::tiled::rollback::admit(None, v.as_ref(), true)?;
         Ok(v)
     }
 }
@@ -599,11 +610,8 @@ impl Extra
 #[cfg(feature = "3d")]
 impl Writer {
     pub(crate) fn publication(&mut self, p: u64) -> Result<()> {
-        let v = &mut self.tables.publications;
-        let i = v.iter().position(|&n| n == p).unwrap_or_else(|| {
-            v.push(p);
-            v.len() - 1
-        });
+        let next = self.indices.publications.len();
+        let i = *self.indices.publications.entry(p).or_insert(next);
         self.put(&i)
     }
 }
@@ -624,7 +632,11 @@ impl Prepare for TiledNavMesh3d {
         let mut grid = r.get::<Option<Self>>()?;
         match (&mut grid, world.get_resource::<Self>()) {
             (Some(g), Some(old)) => {
-                if r.get::<Option<(Option<[u8; 32]>, f32)>>()? != old.baker_signature() {
+                let signature = r.get::<Option<(Option<[u8; 32]>, f32)>>()?;
+                if matches!(signature, Some((None, _))) {
+                    return Err(crate::rollback::BakeCheckpointError::MissingFingerprint.into());
+                }
+                if signature != old.baker_signature() {
                     return Err(Bundle);
                 }
                 g.bind_installed(old, r)?;
@@ -640,6 +652,94 @@ impl Prepare for TiledNavMesh3d {
 mod tests {
     use super::*;
     use glam::Vec3;
+    #[test]
+    fn interning_uses_first_encounter_and_preserves_aliases() {
+        let encode = |reverse: bool| {
+            let mut writer = Writer::new(&[], 3).unwrap();
+            let mut tokens = (0..128).map(|_| Arc::new(())).collect::<Vec<_>>();
+            let mut handles = (0..128)
+                .map(|_| OffMeshLinkId::allocate().unwrap())
+                .collect::<Vec<_>>();
+            if reverse {
+                tokens.reverse();
+                handles.reverse();
+            }
+            for i in (0..128).chain((0..128).rev()) {
+                writer.put(&tokens[i]).unwrap();
+                writer.put(&handles[i]).unwrap();
+                writer
+                    .publication(if reverse { 127 - i as u64 } else { i as u64 })
+                    .unwrap();
+            }
+            assert_eq!(writer.indices.tokens.len(), 128);
+            assert_eq!(writer.indices.links.len(), 128);
+            assert_eq!(writer.indices.publications.len(), 128);
+            writer.finish().unwrap()
+        };
+        assert_eq!(encode(false), encode(true));
+    }
+    #[test]
+    fn import_rejects_nonportable_work_before_publication() {
+        use crate::rollback::BakeCheckpointError;
+        let mut w = Writer::new(&[], 3).unwrap();
+        w.put(&crate::tiled::DirtyNavTiles::default()).unwrap();
+        let n = w.out.len();
+        w.out[n - 4..].copy_from_slice(&1u32.to_le_bytes());
+        let bytes = w.finish().unwrap();
+        let mut reader = Reader::new(&bytes, &[], 3, Default::default()).unwrap();
+        assert!(matches!(
+            reader.get::<crate::tiled::DirtyNavTiles>(),
+            Err(Bake(BakeCheckpointError::Unsettled))
+        ));
+
+        let mut target = world();
+        target.insert_resource(TiledNavMeshBakeSettings {
+            deterministic: true,
+            ..Default::default()
+        });
+        let mut w = Writer::new(&[], 3).unwrap();
+        w.put(&Some(TiledNavMeshBakeSettings::default())).unwrap();
+        let bytes = w.finish().unwrap();
+        let mut reader = Reader::new(&bytes, &[], 3, Default::default()).unwrap();
+        assert!(matches!(
+            TiledNavMeshBakeSettings::prepare(&mut reader, &target),
+            Err(Bake(BakeCheckpointError::Settings))
+        ));
+        assert!(target.resource::<TiledNavMeshBakeSettings>().deterministic);
+    }
+
+    #[test]
+    fn imported_connectivity_uses_the_new_decision_authority() {
+        let mut world = World::new();
+        let mesh = tiles(0.).next().unwrap().1.mesh().clone();
+        let mut query = NavMesh3dQuery::new(Arc::new(mesh)).unwrap();
+        let old = query.stage_connectivity(false).unwrap();
+        world.insert_resource(query);
+        let bytes = export_3d(&world, &[]).unwrap();
+        import_3d(&mut world, &[], &bytes, Default::default()).unwrap();
+        let mut query = world.resource_mut::<NavMesh3dQuery>();
+        assert!(query.cancel_connectivity(&old).is_err());
+        let active = query.connectivity_token().unwrap();
+        query.finalize_connectivity(&active).unwrap();
+        assert!(query.stage_connectivity(true).is_ok());
+    }
+    #[test]
+    fn portable_binding_checks_the_envelope_before_a_first_mount() {
+        let mut target = World::new();
+        let grid = |radius| {
+            TiledNavMesh3d::new_with_profile(
+                Default::default(),
+                id::AgentProfile::new(radius, 2., 0.5, 1.).unwrap(),
+            )
+            .unwrap()
+        };
+        target.insert_resource(grid(0.4));
+        let bytes = export_3d(&target, &[]).unwrap();
+        target.insert_resource(grid(0.5));
+        let previous = export_3d(&target, &[]).unwrap();
+        assert!(import_3d(&mut target, &[], &bytes, Default::default()).is_err());
+        assert_eq!(export_3d(&target, &[]).unwrap(), previous);
+    }
     fn tiles(y: f32) -> impl Iterator<Item = (NavTileCoord, NavMeshTile3d)> {
         (0..2).map(move |x| {
             let p = Vec3::new(x as f32 * 8., y, 0.);
@@ -683,6 +783,7 @@ mod tests {
             .prepare_batch(tiles(2.), owner(2))
             .unwrap();
         let bytes = export_3d(&source, &[]).unwrap();
+        assert_eq!(&bytes[..9], b"NARNAV\x01\x00\x03");
         for accept in [false, true] {
             let mut target = world();
             import_3d(&mut target, &[], &bytes, Default::default()).unwrap();

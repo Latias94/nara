@@ -92,6 +92,15 @@ pub struct PartitionedGridNav2d {
     revision: u64,
 }
 
+type QueueEntry = Reverse<(u64, u64, i32, i32, u64)>;
+#[derive(Default)]
+struct SearchBuffers {
+    costs: HashMap<GlobalGridCell, u64>,
+    parents: HashMap<GlobalGridCell, GlobalGridCell>,
+    queue: BinaryHeap<QueueEntry>,
+}
+thread_local! { static SEARCH: std::cell::RefCell<SearchBuffers> = Default::default(); }
+
 impl PartitionedGridNav2d {
     pub fn new(
         chunk_width: u32,
@@ -150,6 +159,7 @@ impl PartitionedGridNav2d {
     }
 
     #[must_use]
+    /// Includes prepared chunks during PrePublish. Iteration and lookup stay committed.
     pub fn is_chunk_resident(&self, coord: NavChunkCoord2d) -> bool {
         self.chunks.contains_key(&coord) || self.staged.as_ref().is_some_and(|(c, _)| *c == coord)
     }
@@ -373,54 +383,63 @@ impl PartitionedGridNav2d {
         let minimum = self.min_passable_cost(mask);
         let heuristic =
             |cell: GlobalGridCell| distance_global(cell, goal, minimum, options.diagonal);
-        let mut costs = HashMap::<GlobalGridCell, u64>::new();
-        let mut parents = HashMap::<GlobalGridCell, GlobalGridCell>::new();
-        costs.insert(start, 0);
-        parents.insert(start, start);
+        SEARCH.with_borrow_mut(
+            |SearchBuffers {
+                 costs,
+                 parents,
+                 queue,
+             }| {
+                costs.clear();
+                parents.clear();
+                queue.clear();
+                costs.insert(start, 0);
+                parents.insert(start, start);
 
-        let start_h = heuristic(start);
-        let mut queue = BinaryHeap::from([Reverse((start_h, start_h, start.y, start.x, 0_u64))]);
-        let mut expansions = 0_usize;
+                let start_h = heuristic(start);
+                queue.push(Reverse((start_h, start_h, start.y, start.x, 0)));
+                let mut expansions = 0_usize;
 
-        while let Some(Reverse((_, _, y, x, cost))) = queue.pop() {
-            let cell = GlobalGridCell::new(x, y);
-            if costs.get(&cell).copied() != Some(cost) {
-                continue;
-            }
-            if cell == goal {
-                return Some(PartitionedGridPath2d {
-                    cells: trace_global(&parents, start, goal, options.smooth),
-                    total_cost: cost,
-                    expansions,
-                });
-            }
-            if expansions == options.max_expansions {
-                return None;
-            }
-            expansions += 1;
-            for dir in DIRECTIONS {
-                if !options.diagonal && diagonal(dir) {
-                    continue;
+                while let Some(Reverse((_, _, y, x, cost))) = queue.pop() {
+                    let cell = GlobalGridCell::new(x, y);
+                    if costs.get(&cell).copied() != Some(cost) {
+                        continue;
+                    }
+                    if cell == goal {
+                        return Some(PartitionedGridPath2d {
+                            cells: trace_global(parents, start, goal, options.smooth),
+                            total_cost: cost,
+                            expansions,
+                        });
+                    }
+                    if expansions == options.max_expansions {
+                        return None;
+                    }
+                    expansions += 1;
+                    for dir in DIRECTIONS {
+                        if !options.diagonal && diagonal(dir) {
+                            continue;
+                        }
+                        let Some((next, entered_cost)) = self.step(cell, dir, mask) else {
+                            continue;
+                        };
+                        let candidate = cost.saturating_add(step_cost(entered_cost, diagonal(dir)));
+                        if candidate < costs.get(&next).copied().unwrap_or(u64::MAX) {
+                            costs.insert(next, candidate);
+                            parents.insert(next, cell);
+                            let h = heuristic(next);
+                            queue.push(Reverse((
+                                candidate.saturating_add(h),
+                                h,
+                                next.y,
+                                next.x,
+                                candidate,
+                            )));
+                        }
+                    }
                 }
-                let Some((next, entered_cost)) = self.step(cell, dir, mask) else {
-                    continue;
-                };
-                let candidate = cost.saturating_add(step_cost(entered_cost, diagonal(dir)));
-                if candidate < costs.get(&next).copied().unwrap_or(u64::MAX) {
-                    costs.insert(next, candidate);
-                    parents.insert(next, cell);
-                    let h = heuristic(next);
-                    queue.push(Reverse((
-                        candidate.saturating_add(h),
-                        h,
-                        next.y,
-                        next.x,
-                        candidate,
-                    )));
-                }
-            }
-        }
-        None
+                None
+            },
+        )
     }
 
     /// World-space convenience wrapper around [`Self::find_path_astar`].
@@ -463,20 +482,11 @@ impl PartitionedGridNav2d {
         if self.chunks.values().all(|chunk| chunk.custom_costs == 0) {
             return DEFAULT_COST;
         }
-        let mut minimum = u16::MAX;
-        for chunk in self.chunks.values() {
-            chunk.apply_blocks();
-            for cell in &chunk.cells {
-                if cell.passable(mask) {
-                    minimum = minimum.min(cell.cost);
-                }
-            }
-        }
-        if minimum == u16::MAX {
-            DEFAULT_COST
-        } else {
-            minimum.max(1)
-        }
+        self.chunks
+            .values()
+            .filter_map(|chunk| chunk.cost_range(mask).map(|(min, _)| min))
+            .min()
+            .unwrap_or(DEFAULT_COST)
     }
 }
 

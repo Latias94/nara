@@ -7,7 +7,7 @@ use nara_core::Vec3;
 
 use crate::{
     MotionMode, NavMesh3dQuery, NavQueryFilter, TiledNavMesh3d,
-    repath::{Invalidation, PathOutcome, RepathPolicy, RepathRequest, Retreat},
+    repath::{Invalidation, RepathPolicy, RepathRequest, Retreat},
 };
 
 use crate::tiled::query::{CorridorCursor, SearchWatch};
@@ -59,7 +59,7 @@ impl NavAgent3d {
             && self
                 .path
                 .as_ref()
-                .is_some_and(|path| !nav.is_path_current(path))
+                .is_some_and(|path| !nav.crossing_bindings_current(path))
             && let Some(target) = self.target
             && let Some(active) = self.active_off_mesh_link()
             && nav.off_mesh_link_policy(active.id).is_some()
@@ -371,54 +371,37 @@ impl NavAgent3d {
                 },
             )
             .is_some();
-        if invalid {
-            // A gap can be wider than the snap radius. Retreat to the entry, never project
-            // forward across a missing link. Keep the anchor through budget deferrals.
-            if let Some(anchor) = crossing {
-                self.retreat = Some(Retreat {
-                    anchor,
-                    last_position: position,
-                });
+        use crate::repath::RouteState;
+        let state = RouteState {
+            position,
+            crossing,
+            invalid,
+            can_keep: self.has_path() && !check_snap,
+            outcome: self.outcome,
+        };
+        let action = state.transition(
+            budget,
+            replan,
+            &mut self.retreat,
+            |point| nav.can_project_start(point, policy.max_snap_distance, filter),
+            |start| {
+                nav.find_path_precise(start, goal, policy.max_snap_distance, filter, true)
+                    .map(|r| (r.path, r.is_partial))
+            },
+        );
+        let Some(waiting_for_surface) =
+            action.standalone(invalid, self.has_path(), |path, outcome| {
+                self.reset_route();
+                self.current_face = path.as_ref().and_then(|p| p.first_face());
+                self.path = path;
+                self.outcome = outcome;
+            })
+        else {
+            if self.path.is_none() {
+                self.plan = None;
             }
-            self.reset_route();
-            if !replan {
-                self.outcome = self.outcome.invalidate();
-            }
-        }
-        let mut waiting_for_surface = false;
-        if replan {
-            // A valid crossing has no guaranteed start projection until landing.
-            if !invalid && crossing.is_some() {
-                return;
-            }
-            if !budget.take() {
-                if self.path.is_none() {
-                    self.plan = None;
-                }
-                return;
-            }
-            let start = Retreat::search_start(&mut self.retreat, position, |point| {
-                nav.can_project_start(point, policy.max_snap_distance, filter)
-            });
-            let can_keep = self.has_path() && !check_snap;
-            if let Some(result) =
-                nav.find_path_precise(start, goal, self.max_snap_distance, filter, true)
-            {
-                if !result.is_partial || self.outcome.is_partial() || !can_keep {
-                    self.reset_route();
-                    self.current_face = result.path.first_face();
-                    self.path = Some(result.path);
-                    if result.is_partial {
-                        self.outcome = PathOutcome::Partial;
-                    }
-                }
-            } else {
-                waiting_for_surface = !nav.can_project_start(start, self.max_snap_distance, filter);
-                if waiting_for_surface || !can_keep {
-                    self.reset_route();
-                }
-            }
-        }
+            return;
+        };
         if replan || changed || removed {
             self.plan = Some(PlanStamp::Standalone(StandalonePlan {
                 revision: Arc::clone(nav.revision()),
@@ -487,18 +470,9 @@ impl NavAgent3d {
             self.plan = Some(PlanStamp::Tiled(plan));
             return;
         }
-        if invalid {
-            if let Some(anchor) = self.committed_progress.and_then(|_| self.link_entry()) {
-                self.retreat = Some(Retreat {
-                    anchor,
-                    last_position: position,
-                });
-            }
-            self.reset_route();
-            self.outcome = self.outcome.invalidate();
-        }
+        let crossing = self.committed_progress.and_then(|_| self.link_entry());
         let watched_change = self.auto_repath
-            && self.path.is_none()
+            && (invalid || self.path.is_none())
             && (publication_changed && !revision_changed
                 || nav.changed_since(plan.surface_revision, |coord| plan.watch.observes(coord)));
         plan.needs_search = budget
@@ -512,31 +486,49 @@ impl NavAgent3d {
                 },
             )
             .is_some();
-        if plan.needs_search {
-            plan.waiting_for_surface = false;
-        }
-        if plan.needs_search && budget.take() {
-            plan.needs_search = false;
-            plan.watch = SearchWatch::default();
-            let start = Retreat::search_start(&mut self.retreat, position, |point| {
-                nav.can_project_start(point, policy.max_snap_distance, filter)
-            });
-            let path = nav.find_path_observed(
-                start,
-                goal,
-                self.max_snap_distance,
-                filter,
-                Some(&mut plan.watch),
-            );
-            plan.waiting_for_surface =
-                path.is_none() && !nav.can_project_start(start, self.max_snap_distance, filter);
-            if path.is_some() || !self.has_path() || plan.waiting_for_surface || check_snap {
+        use crate::repath::{RouteState, Transition};
+        let state = RouteState {
+            position,
+            crossing,
+            invalid,
+            can_keep: self.has_path() && !check_snap,
+            outcome: self.outcome,
+        };
+        let action = state.transition(
+            budget,
+            plan.needs_search,
+            &mut self.retreat,
+            |point| nav.can_project_start(point, policy.max_snap_distance, filter),
+            |start| {
+                plan.watch = SearchWatch::default();
+                nav.find_path_observed(
+                    start,
+                    goal,
+                    policy.max_snap_distance,
+                    filter,
+                    Some(&mut plan.watch),
+                )
+                .map(|path| (path, false))
+            },
+        );
+        plan.waiting_for_surface = matches!(action, Transition::Wait(_));
+        plan.needs_search = matches!(action, Transition::Deferred | Transition::Retry);
+        match action {
+            Transition::Deferred | Transition::Retry if invalid => {
                 self.reset_route();
-                self.path = path;
-                if self.path.is_none() {
-                    self.outcome = PathOutcome::Unreachable;
-                }
+                self.outcome = self.outcome.invalidate();
             }
+
+            Transition::Wait(outcome) | Transition::Clear(outcome) => {
+                self.reset_route();
+                self.outcome = outcome;
+            }
+            Transition::Replace(path, outcome) => {
+                self.reset_route();
+                self.path = Some(path);
+                self.outcome = outcome;
+            }
+            _ => (),
         }
         plan.identity = Arc::clone(nav.identity());
         plan.filter_revision = Arc::clone(nav.filter_revision());

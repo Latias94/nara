@@ -82,7 +82,8 @@ impl RerecastTileBaker {
     /// Bakes the initial sparse grid and binds this source to it. The tiled plugin reuses its
     /// voxel alignment, authored regions, and area costs for subsequent bakes.
     pub fn bake_initial(&self, config: NavTileConfig) -> Result<TiledNavMesh3d, NavTileBakeError> {
-        let mut grid = TiledNavMesh3d::new(config)?.with_baker(self.clone());
+        let mut grid = TiledNavMesh3d::new_with_profile(config, self.settings.profile()?)?
+            .with_baker(self.clone());
         self.check_border(config.tile_border)?;
         let mut coords = BTreeSet::new();
         for face in &self.geometry.indices {
