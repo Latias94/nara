@@ -15,7 +15,7 @@ impl NavPolygon2d {
         if !(3..=16).contains(&vertices.len()) || !vertices.iter().all(|v| v.is_finite()) {
             return None;
         }
-        use crate::query2d::surface::orient;
+        use crate::orient_2d as orient;
         let count = vertices.len();
         let point = |i: usize| vertices[i % count].as_dvec2();
         for i in 0..count {
@@ -70,7 +70,7 @@ pub struct NavObstacle2d {
     pub avoid: bool,
     pub carve: bool,
     pub enabled: bool,
-    /// Extra world-space clearance. Polygon padding uses square-ended edge strips.
+    /// Extra world-space clearance applied before rounding the carve bounds outward.
     pub padding: f32,
 }
 
@@ -135,13 +135,14 @@ impl NavObstacle2d {
     pub(crate) fn world_shape(
         &self,
         pose: Affine2,
-        rings: &mut Vec<Vec<glam::DVec2>>,
+        footprints: &mut Vec<[glam::DVec2; 2]>,
     ) -> Option<f32> {
         if !self.enabled || !self.padding.is_finite() || self.padding < 0. || !pose.is_finite() {
             return None;
         }
         let padding = self.padding;
-        let mut corners = Vec::new();
+        let mut min = Vec2::INFINITY;
+        let mut max = Vec2::NEG_INFINITY;
         let radius = match &self.shape {
             NavObstacleShape2d::Circle => {
                 if !self.radius.is_finite() || self.radius <= 0. {
@@ -151,14 +152,8 @@ impl NavObstacle2d {
                 let [x, y] = [pose.matrix2.x_axis, pose.matrix2.y_axis];
                 let scale = ((x + y.perp()).length() + (x - y.perp()).length()) * 0.5;
                 let r = self.radius * scale + padding;
-                if self.carve {
-                    let step = std::f32::consts::TAU / 16.;
-                    let extent = r / (step * 0.5).cos();
-                    corners.extend((0..16).map(|i| {
-                        pose.translation.as_dvec2()
-                            + (Vec2::from_angle((i as f32 + 0.5) * step) * extent).as_dvec2()
-                    }));
-                }
+                min = Vec2::splat(-r);
+                max = Vec2::splat(r);
                 r
             }
             shape => {
@@ -177,43 +172,11 @@ impl NavObstacle2d {
                 for &v in vertices {
                     let offset = pose.transform_vector2(v);
                     radius = radius.max(offset.length());
-                    if self.carve {
-                        corners.push(pose.translation.as_dvec2() + offset.as_dvec2());
-                    }
+                    min = min.min(offset);
+                    max = max.max(offset);
                 }
-                if !radius.is_finite() || corners.iter().any(|p| !p.is_finite()) {
-                    return None;
-                }
-                if self.carve {
-                    // Canonical winding and first vertex also stabilize the order of padding cuts.
-                    let first = (0..corners.len()).min_by(|&a, &b| {
-                        corners[a]
-                            .x
-                            .total_cmp(&corners[b].x)
-                            .then_with(|| corners[a].y.total_cmp(&corners[b].y))
-                    })?;
-                    corners.rotate_left(first);
-                    if crate::query2d::surface::orient(
-                        corners[corners.len() - 1],
-                        corners[0],
-                        corners[1],
-                    ) < 0.
-                    {
-                        corners[1..].reverse();
-                    }
-                }
-                if self.carve && padding > 0. {
-                    for (&a, &b) in corners.iter().zip(corners.iter().cycle().skip(1)) {
-                        let along = (b - a).normalize_or_zero() * f64::from(padding);
-                        let side = along.perp();
-                        rings.push(vec![
-                            a - along - side,
-                            b + along - side,
-                            b + along + side,
-                            a - along + side,
-                        ]);
-                    }
-                }
+                min -= Vec2::splat(padding);
+                max += Vec2::splat(padding);
                 radius + padding
             }
         };
@@ -221,7 +184,7 @@ impl NavObstacle2d {
             return None;
         }
         if self.carve {
-            rings.push(corners);
+            footprints.push([min, max].map(|v| pose.translation.as_dvec2() + v.as_dvec2()));
         }
         Some(radius)
     }

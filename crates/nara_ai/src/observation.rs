@@ -32,6 +32,7 @@ pub struct AiDecisionEntry {
 pub struct AiSpatialEntry {
     pub field_revision: u64,
     pub influence: f32,
+    /// Local step or unit portal direction. Vertical portals use signed Y.
     pub flow: [f32; 2],
     pub eqs_candidates: u32,
 }

@@ -21,11 +21,14 @@ use crate::{
 };
 
 mod cooked;
+pub use cooked::SURFACE_GRID;
+#[cfg(feature = "2d")]
+mod anchors2d;
 #[cfg(feature = "2d")]
 mod two_d;
 
 #[cfg(feature = "2d")]
-pub(crate) use two_d::{LinkAnchor2d, ResolvedLink2d};
+pub(crate) use two_d::ResolvedLink2d;
 #[cfg(feature = "2d")]
 pub use two_d::{NavMesh2dAsset, OffMeshLink2d};
 
@@ -41,6 +44,7 @@ pub(crate) const MAX_LINKS_PER_FACE: usize = 64;
 /// floors separate. Triangles sharing an indexed edge share a navigation portal.
 #[derive(Clone, Debug)]
 pub struct NavMesh3dAsset {
+    product: cooked::Product<3>,
     source_vertices: Arc<[DVec3]>,
     source_to_local: DVec3,
     local_vertices: OnceLock<Arc<[Vec3]>>,
@@ -50,14 +54,13 @@ pub struct NavMesh3dAsset {
     triangle_areas: Arc<[NavAreaId]>,
     area_costs: [f32; AREA_COUNT],
     links: Arc<[ResolvedLink]>,
-    #[cfg(feature = "rollback")]
-    rollback_digest: OnceLock<[u8; 32]>,
 }
 
 #[cfg(feature = "3d")]
 impl PartialEq for NavMesh3dAsset {
     fn eq(&self, other: &Self) -> bool {
-        self.source_vertices == other.source_vertices
+        self.digest() == other.digest()
+            && self.source_vertices == other.source_vertices
             && self.source_to_local == other.source_to_local
             && self.triangles == other.triangles
             && self.triangle_areas == other.triangle_areas
@@ -76,11 +79,13 @@ struct Topology {
 #[derive(Debug, Clone, PartialEq, Eq, thiserror::Error)]
 #[non_exhaustive]
 pub enum NavMeshError {
-    #[error("invalid NNAV header or payload length")]
+    #[error("invalid HODXBN header or payload length")]
     InvalidCooked,
-    #[error("unsupported NNAV version {0}")]
+    #[error("invalid HODXBN navigation product: {0:?}")]
+    Cook(hodox_cook::CookError),
+    #[error("unsupported HODXBN version {0}")]
     UnsupportedVersion(u32),
-    #[error("NNAV dimension {actual} does not match expected dimension {expected}")]
+    #[error("HODXBN dimension {actual} does not match expected dimension {expected}")]
     DimensionMismatch { expected: u32, actual: u32 },
     #[error("navigation needs 3..={MAX_ROWS} vertices and 1..={MAX_ROWS} triangles")]
     InvalidCount,
@@ -118,33 +123,43 @@ pub enum NavMeshError {
 
 #[cfg(feature = "3d")]
 impl NavMesh3dAsset {
-    #[cfg(feature = "rollback")]
-    pub(crate) fn rollback_digest(&self) -> &[u8; 32] {
-        self.rollback_digest.get_or_init(|| {
-            let mut digest = nara_input::replay::CanonicalDigest::new("nara.nav.mesh3d.v1");
-            digest.push_bytes(&self.encode_cooked());
-            // Clipped tile vertices retain source precision beyond the cooked f32 payload.
-            for vertex in self.source_vertices.iter() {
-                for coordinate in vertex.to_array() {
-                    digest.push_u64(coordinate.to_bits());
-                }
-            }
-            digest.finish()
-        })
-    }
-
     /// Validates a walkable triangle mesh. Winding is normalized to counterclockwise in XZ.
     /// Use the same vertex indices on both sides of a traversable edge.
     pub fn new(vertices: Vec<Vec3>, triangles: Vec<[u32; 3]>) -> Result<Self, NavMeshError> {
+        Self::new_with_profile(vertices, triangles, cooked::default_profile())
+    }
+
+    /// Compile a procedural surface with an explicit profile and wall convention.
+    pub fn new_with_profile(
+        vertices: Vec<Vec3>,
+        triangles: Vec<[u32; 3]>,
+        profile: hodox_cook::ProfileProduct,
+    ) -> Result<Self, NavMeshError> {
         Self::from_source_vertices(
             vertices.into_iter().map(Vec3::as_dvec3).collect(),
             triangles,
+            profile,
         )
     }
 
     pub(crate) fn from_source_vertices(
+        vertices: Vec<DVec3>,
+        triangles: Vec<[u32; 3]>,
+        profile: hodox_cook::ProfileProduct,
+    ) -> Result<Self, NavMeshError> {
+        Self::from_points(vertices, triangles, |vertices, triangles| {
+            cooked::Product::compile(
+                vertices.iter().map(|v| v.to_array()).collect(),
+                triangles,
+                profile,
+            )
+        })
+    }
+
+    fn from_points(
         mut vertices: Vec<DVec3>,
         mut triangles: Vec<[u32; 3]>,
+        product: impl FnOnce(&[DVec3], &[[u32; 3]]) -> Result<cooked::Product<3>, NavMeshError>,
     ) -> Result<Self, NavMeshError> {
         validate_counts(vertices.len(), triangles.len())?;
         for (index, vertex) in vertices.iter_mut().enumerate() {
@@ -167,7 +182,9 @@ impl NavMesh3dAsset {
         }
         let topology = Arc::new(Topology::new(&triangles)?);
         let triangle_areas = vec![NavAreaId::default(); triangles.len()].into();
+        let product = product(&vertices, &triangles)?;
         Ok(Self {
+            product,
             source_vertices: vertices.into(),
             source_to_local: DVec3::ZERO,
             local_vertices: OnceLock::new(),
@@ -177,13 +194,26 @@ impl NavMesh3dAsset {
             triangle_areas,
             area_costs: DEFAULT_AREA_COSTS,
             links: Arc::default(),
-            #[cfg(feature = "rollback")]
-            rollback_digest: OnceLock::new(),
         })
     }
 
     /// Assigns cooked areas, traversal costs, and off-mesh links to this surface.
     pub fn with_navigation(
+        self,
+        triangle_areas: Vec<NavAreaId>,
+        area_costs: [f32; AREA_COUNT],
+        links: Vec<LinkDeclaration>,
+    ) -> Result<Self, NavMeshError> {
+        let mut mesh = self.resolve_navigation(triangle_areas, area_costs, links)?;
+        mesh.product.annotate(
+            &mesh.triangle_areas,
+            area_costs,
+            mesh.links.iter().map(|l| cooked::link3d(l.declaration)),
+        )?;
+        Ok(mesh)
+    }
+
+    fn resolve_navigation(
         mut self,
         triangle_areas: Vec<NavAreaId>,
         area_costs: [f32; AREA_COUNT],
@@ -214,8 +244,6 @@ impl NavMesh3dAsset {
         self.triangle_areas = triangle_areas.into();
         self.area_costs = area_costs;
         self.links = links;
-        #[cfg(feature = "rollback")]
-        self.rollback_digest.take();
         Ok(self)
     }
 
@@ -312,10 +340,6 @@ impl NavMesh3dAsset {
 
     pub(crate) fn component(&self, triangle: u32) -> usize {
         self.topology.components[triangle as usize]
-    }
-
-    pub(crate) fn same_component(&self, first: u32, second: u32) -> bool {
-        self.component(first) == self.component(second)
     }
 
     pub(crate) fn edge(&self, id: usize) -> [u32; 2] {

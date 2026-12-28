@@ -88,6 +88,7 @@ pub struct PartitionedGridNav2d {
     cell_size: f32,
     world_origin: Vec2,
     chunks: BTreeMap<NavChunkCoord2d, GridNav2d>,
+    pub(crate) staged: Option<(NavChunkCoord2d, GridNav2d)>,
     revision: u64,
 }
 
@@ -113,6 +114,7 @@ impl PartitionedGridNav2d {
             cell_size,
             world_origin,
             chunks: BTreeMap::new(),
+            staged: None,
             revision: 0,
         })
     }
@@ -149,7 +151,7 @@ impl PartitionedGridNav2d {
 
     #[must_use]
     pub fn is_chunk_resident(&self, coord: NavChunkCoord2d) -> bool {
-        self.chunks.contains_key(&coord)
+        self.chunks.contains_key(&coord) || self.staged.as_ref().is_some_and(|(c, _)| *c == coord)
     }
 
     pub fn resident_chunks(&self) -> impl Iterator<Item = NavChunkCoord2d> + '_ {

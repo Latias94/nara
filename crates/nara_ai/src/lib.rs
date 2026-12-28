@@ -39,10 +39,14 @@ pub use checkpoint::*;
 mod plugin;
 #[cfg(feature = "runtime")]
 pub use plugin::*;
+#[cfg(any(feature = "nav-2d", feature = "nav-3d"))]
+mod nav_bridge;
 #[cfg(feature = "htn")]
 mod planning;
 #[cfg(feature = "spatial")]
 mod spatial;
+#[cfg(any(feature = "nav-2d", feature = "nav-3d"))]
+pub use nav_bridge::*;
 #[cfg(feature = "spatial")]
 pub use spatial::*;
 #[cfg(feature = "crowd")]

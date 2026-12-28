@@ -33,6 +33,58 @@ use crate::{GridNav2d, NavChunkCoord2d, PartitionedGridNav2d};
 #[cfg(feature = "3d")]
 use crate::{NavMeshTile3d, NavTileCoord, TiledNavMesh3d};
 
+#[derive(Default)]
+struct Activations {
+    regions: BTreeMap<RegionId, u64>,
+    waiting: Vec<SceneChunkLifecycleEvent>,
+}
+impl Activations {
+    fn owner(&mut self, key: SceneActivationKey) -> hodox::TileOwner {
+        let id = self.regions.len() as u64 + 1;
+        hodox::TileOwner {
+            region: *self.regions.entry(key.region).or_insert(id),
+            instance: key.instance.raw(),
+            generation: key.generation,
+        }
+    }
+}
+
+#[cfg(feature = "2d")]
+fn chunk_product(grid: &GridNav2d, origin: glam::Vec2) -> Result<hodox::NavTile2d, String> {
+    use hodox::{
+        identity::{AgentProfile, WallClearanceConvention},
+        verim::DVec2,
+    };
+    let width = grid.width();
+    let height = grid.height();
+    let mut vertices = Vec::new();
+    let mut triangles = Vec::new();
+    let mut areas = Vec::new();
+    for y in 0..=height {
+        for x in 0..=width {
+            vertices.push(
+                DVec2::new(origin.x.into(), origin.y.into())
+                    + DVec2::new(x.into(), y.into()) * f64::from(grid.cell_size()),
+            );
+            if x < width && y < height {
+                let a = y * (width + 1) + x;
+                let b = a + width + 1;
+                triangles.extend([[a, a + 1, b + 1], [a, b + 1, b]]);
+                let blocked = !grid.is_walkable(crate::GridCell::new(x, y), u32::MAX);
+                areas.extend([hodox::filter::NavAreaId::new(u8::from(blocked)).unwrap(); 2]);
+            }
+        }
+    }
+    hodox::NavTile2d::new(
+        vertices,
+        triangles,
+        areas,
+        AgentProfile::humanoid_default(),
+        WallClearanceConvention::ErodedAgentCenter,
+    )
+    .map_err(|e| format!("{e:?}"))
+}
+
 // ---------------------------------------------------------------------------
 // 2D Partition Navigation Bridge
 // ---------------------------------------------------------------------------
@@ -102,6 +154,9 @@ impl PartitionNav2dProvider {
 #[cfg(feature = "2d")]
 #[derive(Default, Resource)]
 pub struct PartitionNav2dBridgeState {
+    activations: Activations,
+    pending: Option<(SceneActivationKey, Option<NavChunkCoord2d>)>,
+    runtime: crate::runtime::Runtime<hodox::verim::DVec2>,
     cursor: MessageCursor<SceneChunkLifecycleEvent>,
     active_owners: BTreeMap<RegionId, (SceneInstanceId, u64, NavChunkCoord2d)>,
     coord_owners: BTreeMap<NavChunkCoord2d, (RegionId, SceneInstanceId, u64)>,
@@ -113,6 +168,14 @@ pub struct PartitionNav2dBridgeState {
 
 #[cfg(feature = "2d")]
 impl PartitionNav2dBridgeState {
+    pub fn publications(&self) -> &std::collections::VecDeque<crate::NavPublication> {
+        &self.runtime.history.log
+    }
+    /// The committed grid products. Area zero denotes an open cell.
+    pub fn view(&self) -> hodox::NavView2d {
+        self.runtime.world.view()
+    }
+
     #[must_use]
     pub fn owner_of_region(&self, region: RegionId) -> Option<(SceneInstanceId, u64)> {
         self.active_owners
@@ -195,16 +258,46 @@ fn drive_partition_nav_2d_bridge(world: &mut World) {
     let events: Vec<SceneChunkLifecycleEvent> =
         world.resource_scope(|world, mut state: Mut<PartitionNav2dBridgeState>| {
             let messages = world.resource::<Messages<SceneChunkLifecycleEvent>>();
-            state.cursor.read(messages).copied().collect()
+            let mut events = std::mem::take(&mut state.activations.waiting);
+            events.extend(state.cursor.read(messages).copied());
+            events
         });
     if events.is_empty() {
         return;
     }
 
+    let _fp = hodox::verim::fp_guard::DeterministicFpGuard::enter();
+    if let Some(tick) = world
+        .get_resource::<nara_app::FixedTime>()
+        .map(|time| time.tick())
+        && let Some(mut target) = world.get_resource_mut::<PartitionNav2dBridgeState>()
+    {
+        target.runtime.history.tick = target.runtime.history.tick.max(tick);
+    }
     for event in events {
         let key = SceneActivationKey::new(event.region, event.instance, event.generation);
+        let mut state = world.resource_mut::<PartitionNav2dBridgeState>();
+        if state.pending.is_some()
+            && matches!(
+                event.phase,
+                SceneChunkLifecyclePhase::PrePublish | SceneChunkLifecyclePhase::Retiring
+            )
+        {
+            state.activations.waiting.push(event);
+            continue;
+        }
+        if matches!(
+            event.phase,
+            SceneChunkLifecyclePhase::Cancelled | SceneChunkLifecyclePhase::Failed
+        ) {
+            state
+                .activations
+                .waiting
+                .retain(|e| SceneActivationKey::new(e.region, e.instance, e.generation) != key);
+        }
         match event.phase {
             SceneChunkLifecyclePhase::PrePublish => {
+                let owner = state.activations.owner(key);
                 let mount_result: Result<Option<NavChunkCoord2d>, String> =
                     world.resource_scope(|world, mut provider: Mut<PartitionNav2dProvider>| {
                         if !world.contains_resource::<PartitionedGridNav2d>() {
@@ -218,55 +311,48 @@ fn drive_partition_nav_2d_bridge(world: &mut World) {
                         } else {
                             None
                         };
-                        let mut nav = world.resource_mut::<PartitionedGridNav2d>();
-                        if let Some(grid) = grid {
-                            nav.mount_chunk(coord, grid)
-                                .map_err(|error| error.to_string())?;
+                        world.resource_scope(|world, mut state: Mut<PartitionNav2dBridgeState>| {
+                            let mut nav = world.resource_mut::<PartitionedGridNav2d>();
+                            let origin = nav.chunk_origin_world(coord);
+                            let grid = match grid {
+                                Some(grid) => grid,
+                                None if provider.auto_mount_open_chunks => GridNav2d::new(
+                                    nav.chunk_width(),
+                                    nav.chunk_height(),
+                                    nav.cell_size(),
+                                    origin,
+                                )
+                                .map_err(|e| e.to_string())?,
+                                None => return Ok(None),
+                            };
+                            if grid.width() != nav.chunk_width()
+                                || grid.height() != nav.chunk_height()
+                                || (grid.cell_size() - nav.cell_size()).abs()
+                                    > f32::EPSILON * nav.cell_size().max(1.)
+                            {
+                                return Err("incompatible chunk layout".into());
+                            }
+                            let tile = chunk_product(&grid, origin)?;
+                            let id = hodox::identity::TileCoord(coord.x, coord.y);
+                            let mut tx = state.runtime.tx();
+                            tx.mount_tile_owned(id, std::sync::Arc::new(tile), owner);
+                            state
+                                .runtime
+                                .stage(tx, std::iter::once(id), owner)
+                                .map_err(|e| format!("{e:?}"))?;
+                            nav.staged = Some((coord, grid));
                             Ok(Some(coord))
-                        } else if provider.auto_mount_open_chunks {
-                            nav.mount_open_chunk(coord)
-                                .map_err(|error| error.to_string())?;
-                            Ok(Some(coord))
-                        } else {
-                            Ok(None)
-                        }
+                        })
                     });
                 match mount_result {
                     Ok(mounted_coord) => {
-                        let stale_coord = {
-                            let mut state = world.resource_mut::<PartitionNav2dBridgeState>();
-                            let previous = state.active_owners.remove(&event.region);
-                            let stale = previous.and_then(|(old_inst, old_gen, old_coord)| {
-                                if mounted_coord == Some(old_coord) {
-                                    return None;
-                                }
-                                let still_owner = state.coord_owners.get(&old_coord)
-                                    == Some(&(event.region, old_inst, old_gen));
-                                if still_owner {
-                                    state.coord_owners.remove(&old_coord);
-                                    state.unmounted_count = state.unmounted_count.saturating_add(1);
-                                    Some(old_coord)
-                                } else {
-                                    None
-                                }
-                            });
-                            if let Some(coord) = mounted_coord {
-                                state.active_owners.insert(
-                                    event.region,
-                                    (event.instance, event.generation, coord),
-                                );
-                                state.coord_owners.insert(
-                                    coord,
-                                    (event.region, event.instance, event.generation),
-                                );
-                                state.mounted_count = state.mounted_count.saturating_add(1);
-                            }
-                            stale
-                        };
-                        if let Some(old_coord) = stale_coord
-                            && let Some(mut nav) = world.get_resource_mut::<PartitionedGridNav2d>()
+                        world.resource_mut::<PartitionNav2dBridgeState>().pending =
+                            Some((key, mounted_coord));
+                        if !world
+                            .resource::<SceneActivationGate>()
+                            .is_publish_pending(key)
                         {
-                            nav.unmount_chunk(old_coord);
+                            finish_2d(world, key, true);
                         }
                         if let Some(mut gate) = world.get_resource_mut::<SceneActivationGate>() {
                             gate.ack_publish(key, PARTICIPANT_2D);
@@ -280,7 +366,9 @@ fn drive_partition_nav_2d_bridge(world: &mut World) {
                 }
             }
             SceneChunkLifecyclePhase::Cancelled | SceneChunkLifecyclePhase::Failed => {
-                unmount_2d_if_owner(world, event, true);
+                if !finish_2d(world, key, false) {
+                    unmount_2d_if_owner(world, event, true);
+                }
             }
             SceneChunkLifecyclePhase::Retiring => {
                 unmount_2d_if_owner(world, event, false);
@@ -288,13 +376,89 @@ fn drive_partition_nav_2d_bridge(world: &mut World) {
                     gate.ack_retire(key, PARTICIPANT_2D);
                 }
             }
-            SceneChunkLifecyclePhase::Ready | SceneChunkLifecyclePhase::Unloaded => {}
+            SceneChunkLifecyclePhase::Ready => {
+                finish_2d(world, key, true);
+            }
+            SceneChunkLifecyclePhase::Unloaded => {}
         }
     }
 }
 
 #[cfg(feature = "2d")]
+fn finish_2d(world: &mut World, event: SceneActivationKey, accept: bool) -> bool {
+    let mut state = world.resource_mut::<PartitionNav2dBridgeState>();
+    if state.pending.as_ref().is_none_or(|(key, _)| *key != event) {
+        return false;
+    }
+    let (_, mounted_coord) = state.pending.take().unwrap();
+    if mounted_coord.is_some() {
+        if state.runtime.decide(accept).is_err() {
+            return false;
+        }
+        if !accept {
+            state.released_on_abort += 1;
+        }
+        let mut nav = world.resource_mut::<PartitionedGridNav2d>();
+        if let Some((coord, grid)) = nav.staged.take()
+            && accept
+        {
+            nav.mount_chunk(coord, grid)
+                .expect("validated chunk layout");
+        }
+    }
+    if !accept {
+        return true;
+    }
+    let stale_coord = {
+        let mut state = world.resource_mut::<PartitionNav2dBridgeState>();
+        let previous = state.active_owners.remove(&event.region);
+        let stale = previous.and_then(|(old_inst, old_gen, old_coord)| {
+            if mounted_coord == Some(old_coord) {
+                return None;
+            }
+            let still_owner =
+                state.coord_owners.get(&old_coord) == Some(&(event.region, old_inst, old_gen));
+            if still_owner {
+                state.coord_owners.remove(&old_coord);
+                state.unmounted_count = state.unmounted_count.saturating_add(1);
+                Some((
+                    old_coord,
+                    state.activations.owner(SceneActivationKey::new(
+                        event.region,
+                        old_inst,
+                        old_gen,
+                    )),
+                ))
+            } else {
+                None
+            }
+        });
+        if let Some(coord) = mounted_coord {
+            state
+                .active_owners
+                .insert(event.region, (event.instance, event.generation, coord));
+            state
+                .coord_owners
+                .insert(coord, (event.region, event.instance, event.generation));
+            state.mounted_count = state.mounted_count.saturating_add(1);
+        }
+        stale
+    };
+    if let Some((coord, owner)) = stale_coord {
+        retire_chunk(world, coord, owner);
+    }
+    true
+}
+#[cfg(feature = "2d")]
 fn unmount_2d_if_owner(world: &mut World, event: SceneChunkLifecycleEvent, is_abort: bool) {
+    let owner = world
+        .resource_mut::<PartitionNav2dBridgeState>()
+        .activations
+        .owner(SceneActivationKey::new(
+            event.region,
+            event.instance,
+            event.generation,
+        ));
     let unmount_coord = {
         let mut state = world.resource_mut::<PartitionNav2dBridgeState>();
         match state.active_owners.get(&event.region).copied() {
@@ -322,7 +486,19 @@ fn unmount_2d_if_owner(world: &mut World, event: SceneChunkLifecycleEvent, is_ab
             }
         }
     };
-    if let Some(coord) = unmount_coord
+    if let Some(coord) = unmount_coord {
+        retire_chunk(world, coord, owner);
+    }
+}
+#[cfg(feature = "2d")]
+fn retire_chunk(world: &mut World, coord: NavChunkCoord2d, owner: hodox::TileOwner) {
+    let mut state = world.resource_mut::<PartitionNav2dBridgeState>();
+    let id = hodox::identity::TileCoord(coord.x, coord.y);
+    let matched = state.runtime.world.view().tile_owner(id) == Some(owner);
+    let mut tx = state.runtime.tx();
+    tx.retire_tile(id, owner);
+    if state.runtime.commit(tx).is_ok()
+        && matched
         && let Some(mut nav) = world.get_resource_mut::<PartitionedGridNav2d>()
     {
         nav.unmount_chunk(coord);
@@ -372,6 +548,8 @@ impl PartitionNav3dProvider {
 #[cfg(feature = "3d")]
 #[derive(Default, Resource)]
 pub struct PartitionNav3dBridgeState {
+    activations: Activations,
+    pending: Option<(SceneActivationKey, Vec<NavTileCoord>)>,
     cursor: MessageCursor<SceneChunkLifecycleEvent>,
     active_owners: BTreeMap<RegionId, (SceneInstanceId, u64, Vec<NavTileCoord>)>,
     tile_owners: BTreeMap<NavTileCoord, (RegionId, SceneInstanceId, u64)>,
@@ -462,16 +640,46 @@ fn drive_partition_nav_3d_bridge(world: &mut World) {
     let events: Vec<SceneChunkLifecycleEvent> =
         world.resource_scope(|world, mut state: Mut<PartitionNav3dBridgeState>| {
             let messages = world.resource::<Messages<SceneChunkLifecycleEvent>>();
-            state.cursor.read(messages).copied().collect()
+            let mut events = std::mem::take(&mut state.activations.waiting);
+            events.extend(state.cursor.read(messages).copied());
+            events
         });
     if events.is_empty() {
         return;
     }
 
+    let _fp = hodox::verim::fp_guard::DeterministicFpGuard::enter();
+    if let Some(tick) = world
+        .get_resource::<nara_app::FixedTime>()
+        .map(|time| time.tick())
+        && let Some(mut target) = world.get_resource_mut::<TiledNavMesh3d>()
+    {
+        target.runtime.history.tick = target.runtime.history.tick.max(tick);
+    }
     for event in events {
         let key = SceneActivationKey::new(event.region, event.instance, event.generation);
+        let mut state = world.resource_mut::<PartitionNav3dBridgeState>();
+        if state.pending.is_some()
+            && matches!(
+                event.phase,
+                SceneChunkLifecyclePhase::PrePublish | SceneChunkLifecyclePhase::Retiring
+            )
+        {
+            state.activations.waiting.push(event);
+            continue;
+        }
+        if matches!(
+            event.phase,
+            SceneChunkLifecyclePhase::Cancelled | SceneChunkLifecyclePhase::Failed
+        ) {
+            state
+                .activations
+                .waiting
+                .retain(|e| SceneActivationKey::new(e.region, e.instance, e.generation) != key);
+        }
         match event.phase {
             SceneChunkLifecyclePhase::PrePublish => {
+                let owner = state.activations.owner(key);
                 let mount_result: Result<Vec<NavTileCoord>, String> =
                     world.resource_scope(|world, mut provider: Mut<PartitionNav3dProvider>| {
                         if !world.contains_resource::<TiledNavMesh3d>() {
@@ -485,73 +693,24 @@ fn drive_partition_nav_3d_bridge(world: &mut World) {
                         } else {
                             Vec::new()
                         };
-                        let mut mounted = Vec::with_capacity(tiles.len());
-                        let mut nav = world.resource_mut::<TiledNavMesh3d>();
-                        for (coord, tile) in tiles {
-                            match nav.insert_tile(coord, tile) {
-                                Ok(previous) => mounted.push((coord, previous)),
-                                Err(error) => {
-                                    // Roll back tiles inserted in this failed batch in reverse
-                                    // order, restoring any previously resident tile.
-                                    for (rollback_coord, previous) in mounted.into_iter().rev() {
-                                        if let Some(prev_tile) = previous {
-                                            let _ = nav.insert_tile(rollback_coord, prev_tile);
-                                        } else {
-                                            nav.remove_tile(rollback_coord);
-                                        }
-                                    }
-                                    return Err(error.to_string());
-                                }
-                            }
+                        let coords = tiles.iter().map(|(c, _)| *c).collect::<Vec<_>>();
+                        if !tiles.is_empty() {
+                            world
+                                .resource_mut::<TiledNavMesh3d>()
+                                .prepare_batch(tiles, owner)
+                                .map_err(|e| e.to_string())?;
                         }
-                        Ok(mounted.into_iter().map(|(coord, _)| coord).collect())
+                        Ok(coords)
                     });
                 match mount_result {
                     Ok(coords) => {
-                        let stale_coords = {
-                            let mut state = world.resource_mut::<PartitionNav3dBridgeState>();
-                            let new_coord_set: BTreeSet<NavTileCoord> =
-                                coords.iter().copied().collect();
-                            let mut stale = Vec::new();
-                            if let Some((old_inst, old_gen, old_coords)) =
-                                state.active_owners.remove(&event.region)
-                            {
-                                for old_coord in old_coords {
-                                    if !new_coord_set.contains(&old_coord)
-                                        && state.tile_owners.get(&old_coord)
-                                            == Some(&(event.region, old_inst, old_gen))
-                                    {
-                                        state.tile_owners.remove(&old_coord);
-                                        stale.push(old_coord);
-                                    }
-                                }
-                                if !stale.is_empty() {
-                                    state.unmounted_tiles =
-                                        state.unmounted_tiles.saturating_add(stale.len() as u64);
-                                }
-                            }
-                            if !coords.is_empty() {
-                                for &coord in &coords {
-                                    state.tile_owners.insert(
-                                        coord,
-                                        (event.region, event.instance, event.generation),
-                                    );
-                                }
-                                state.mounted_tiles =
-                                    state.mounted_tiles.saturating_add(coords.len() as u64);
-                                state.active_owners.insert(
-                                    event.region,
-                                    (event.instance, event.generation, coords),
-                                );
-                            }
-                            stale
-                        };
-                        if !stale_coords.is_empty()
-                            && let Some(mut nav) = world.get_resource_mut::<TiledNavMesh3d>()
+                        world.resource_mut::<PartitionNav3dBridgeState>().pending =
+                            Some((key, coords));
+                        if !world
+                            .resource::<SceneActivationGate>()
+                            .is_publish_pending(key)
                         {
-                            for coord in stale_coords {
-                                nav.remove_tile(coord);
-                            }
+                            finish_3d(world, key, true);
                         }
                         if let Some(mut gate) = world.get_resource_mut::<SceneActivationGate>() {
                             gate.ack_publish(key, PARTICIPANT_3D);
@@ -565,7 +724,9 @@ fn drive_partition_nav_3d_bridge(world: &mut World) {
                 }
             }
             SceneChunkLifecyclePhase::Cancelled | SceneChunkLifecyclePhase::Failed => {
-                unmount_3d_if_owner(world, event, true);
+                if !finish_3d(world, key, false) {
+                    unmount_3d_if_owner(world, event, true);
+                }
             }
             SceneChunkLifecyclePhase::Retiring => {
                 unmount_3d_if_owner(world, event, false);
@@ -573,13 +734,92 @@ fn drive_partition_nav_3d_bridge(world: &mut World) {
                     gate.ack_retire(key, PARTICIPANT_3D);
                 }
             }
-            SceneChunkLifecyclePhase::Ready | SceneChunkLifecyclePhase::Unloaded => {}
+            SceneChunkLifecyclePhase::Ready => {
+                finish_3d(world, key, true);
+            }
+            SceneChunkLifecyclePhase::Unloaded => {}
         }
     }
 }
 
 #[cfg(feature = "3d")]
+fn finish_3d(world: &mut World, event: SceneActivationKey, accept: bool) -> bool {
+    let mut state = world.resource_mut::<PartitionNav3dBridgeState>();
+    if state.pending.as_ref().is_none_or(|(key, _)| *key != event) {
+        return false;
+    }
+    let (_, coords) = state.pending.take().unwrap();
+    if !coords.is_empty() {
+        if !accept {
+            state.released_on_abort += coords.len() as u64;
+        }
+        if world
+            .resource_mut::<TiledNavMesh3d>()
+            .decide_batch(accept)
+            .is_err()
+        {
+            return false;
+        }
+    }
+    if !accept {
+        return true;
+    }
+    let stale_coords = {
+        let mut state = world.resource_mut::<PartitionNav3dBridgeState>();
+        let new_coord_set: BTreeSet<NavTileCoord> = coords.iter().copied().collect();
+        let mut stale = Vec::new();
+        if let Some((old_inst, old_gen, old_coords)) = state.active_owners.remove(&event.region) {
+            for old_coord in old_coords {
+                if !new_coord_set.contains(&old_coord)
+                    && state.tile_owners.get(&old_coord) == Some(&(event.region, old_inst, old_gen))
+                {
+                    state.tile_owners.remove(&old_coord);
+                    stale.push((
+                        old_coord,
+                        state.activations.owner(SceneActivationKey::new(
+                            event.region,
+                            old_inst,
+                            old_gen,
+                        )),
+                    ));
+                }
+            }
+            if !stale.is_empty() {
+                state.unmounted_tiles = state.unmounted_tiles.saturating_add(stale.len() as u64);
+            }
+        }
+        if !coords.is_empty() {
+            for &coord in &coords {
+                state
+                    .tile_owners
+                    .insert(coord, (event.region, event.instance, event.generation));
+            }
+            state.mounted_tiles = state.mounted_tiles.saturating_add(coords.len() as u64);
+            state
+                .active_owners
+                .insert(event.region, (event.instance, event.generation, coords));
+        }
+        stale
+    };
+    if !stale_coords.is_empty()
+        && let Some(mut nav) = world.get_resource_mut::<TiledNavMesh3d>()
+    {
+        for (coord, owner) in stale_coords {
+            nav.retire_owned(coord, owner);
+        }
+    }
+    true
+}
+#[cfg(feature = "3d")]
 fn unmount_3d_if_owner(world: &mut World, event: SceneChunkLifecycleEvent, is_abort: bool) {
+    let owner = world
+        .resource_mut::<PartitionNav3dBridgeState>()
+        .activations
+        .owner(SceneActivationKey::new(
+            event.region,
+            event.instance,
+            event.generation,
+        ));
     let coords_to_remove = {
         let mut state = world.resource_mut::<PartitionNav3dBridgeState>();
         let is_owner = state
@@ -620,7 +860,7 @@ fn unmount_3d_if_owner(world: &mut World, event: SceneChunkLifecycleEvent, is_ab
         && let Some(mut nav) = world.get_resource_mut::<TiledNavMesh3d>()
     {
         for coord in coords_to_remove {
-            nav.remove_tile(coord);
+            nav.retire_owned(coord, owner);
         }
     }
 }

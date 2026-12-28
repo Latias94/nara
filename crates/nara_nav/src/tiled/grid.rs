@@ -6,9 +6,9 @@ use std::{
 use glam::{DVec2, DVec3, Vec3Swizzles};
 use nara_core::{Vec2, Vec3};
 
-use crate::{NavAreaId, NavMesh3dAsset, NavMeshError, asset::MAX_ROWS, filter::AREA_COUNT};
+use crate::{NavAreaId, NavMesh3dAsset, NavMeshError, asset::MAX_ROWS};
 
-use super::{NavMeshTile3d, seam::SeamSource};
+use super::{NavMeshTile3d, product::SeamSource};
 
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq, PartialOrd, Ord, Hash)]
 pub struct NavTileCoord {
@@ -115,6 +115,8 @@ impl Default for NavTileConfig {
 #[derive(Debug, thiserror::Error)]
 #[non_exhaustive]
 pub enum NavTileError {
+    #[error("tile transaction rejected: {0:?}")]
+    Publication(hodox::TransactionError),
     #[error("invalid navigation tile size, origin, border, or seam tolerance")]
     InvalidConfig,
     #[error("navigation tile {0:?} has unrepresentable world bounds")]
@@ -306,17 +308,6 @@ impl TileRange {
         rstar::AABB::from_corners(self.min.index_point(), self.max.index_point())
     }
 
-    pub(crate) fn iter(self) -> impl Iterator<Item = NavTileCoord> {
-        (self.min.x..=self.max.x)
-            .flat_map(move |x| (self.min.z..=self.max.z).map(move |z| NavTileCoord::new(x, z)))
-    }
-
-    pub(crate) fn len(self) -> u64 {
-        let width = self.min.x.abs_diff(self.max.x);
-        let depth = self.min.z.abs_diff(self.max.z);
-        (u64::from(width) + 1).saturating_mul(u64::from(depth) + 1)
-    }
-
     pub(super) fn contains(self, coord: NavTileCoord) -> bool {
         (self.min.x..=self.max.x).contains(&coord.x) && (self.min.z..=self.max.z).contains(&coord.z)
     }
@@ -349,7 +340,7 @@ pub(super) fn split_mesh(
     let identity = Arc::new(());
     let mut output = Vec::new();
     for (coord, builder) in tiles {
-        if let Some((mesh, seams)) = builder.finish(*mesh.area_costs())? {
+        if let Some((mesh, seams)) = builder.finish(mesh)? {
             output.push((
                 coord,
                 NavMeshTile3d::from_source(mesh, Arc::clone(&identity), seams),
@@ -369,7 +360,7 @@ pub(super) fn clip_mesh(
         builder.push_polygon(&clip(source.points, bounds), source, area)?;
     }
     Ok(builder
-        .finish(*mesh.area_costs())?
+        .finish(mesh)?
         .map(|(mesh, _)| NavMeshTile3d::clipped(mesh)))
 }
 
@@ -575,12 +566,29 @@ impl MeshBuilder {
 
     fn finish(
         self,
-        costs: [f32; AREA_COUNT],
+        source: &NavMesh3dAsset,
     ) -> Result<Option<(NavMesh3dAsset, SourceSeams)>, NavTileError> {
         if self.faces.is_empty() {
             return Ok(None);
         }
-        let mesh = NavMesh3dAsset::new(self.vertices, self.faces)?.with_areas(self.areas, costs)?;
+        let mesh =
+            NavMesh3dAsset::new_with_profile(self.vertices, self.faces, source.profile_product())?
+                .with_areas(self.areas, *source.area_costs())?;
         Ok(Some((mesh, self.seams)))
     }
 }
+
+impl From<NavTileCoord> for hodox::identity::TileCoord {
+    fn from(c: NavTileCoord) -> Self {
+        Self(c.x, c.z)
+    }
+}
+impl From<hodox::identity::TileCoord> for NavTileCoord {
+    fn from(c: hodox::identity::TileCoord) -> Self {
+        Self::new(c.0, c.1)
+    }
+}
+#[cfg(feature = "rollback")]
+crate::portable::record!(TileRange, min, max);
+#[cfg(feature = "rollback")]
+crate::portable::record!(SourceBounds, min, max);

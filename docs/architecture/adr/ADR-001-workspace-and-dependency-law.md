@@ -114,7 +114,7 @@ Maintain one active roadmap. Target cold CI under 15 minutes and warm CI under 3
   and its presence in this ADR, and aligned package versions. `nara_ui` with only `fret-authoring` stays free of `wgpu` and
   `winit` across all targets. `nara_animation`, `nara_render_data`, `nara_render_data_3d`, `nara_project`, and
   `nara_import_baozi` stay GPU- and window-free. `nara_animation/runtime` excludes Spade and RON,
-  and all features of `nara_scene` exclude Spade. Rapier 2D uses Spade through Parry in 2D profiles.
+  and all features of `nara_scene` exclude Spade. Rapier 2D uses `alloc` to keep Spade out of shipping profiles.
   Across all targets, `nara_reflect` excludes all asset crates, `nara_scene` excludes `nara_save` and
   `nara_content`, and all five shipping profiles exclude `tempfile` and `nara_dev_protocol`.
   `headless,physics-2d` excludes cooked archives, Zstd, `nara_input`, `nara_window`, `nara_render_2d`, `wgpu`, and `winit`.

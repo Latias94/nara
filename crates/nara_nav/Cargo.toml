@@ -8,7 +8,11 @@ description = "Cooked 2D and 3D navigation meshes and steering for Nara."
 repository.workspace = true
 
 [dependencies]
+blake3 = { workspace = true, optional = true }
 glam.workspace = true
+hodox.workspace = true
+hodox-cook.workspace = true
+hodox-avoid = { workspace = true, optional = true }
 nara_app.workspace = true
 nara_asset = { workspace = true, features = ["runtime"] }
 nara_core.workspace = true
@@ -25,8 +29,8 @@ nara_scene = { workspace = true, features = ["runtime"] }
 
 [features]
 default = ["2d", "3d"]
-2d = []
-3d = ["nara_app/tasks"]
-rollback = ["dep:nara_input"]
+2d = ["hodox/2d", "hodox-cook/2d", "dep:hodox-avoid"]
+3d = ["hodox/3d", "hodox-cook/3d", "dep:hodox-avoid", "nara_app/tasks"]
+rollback = ["dep:nara_input", "dep:blake3"]
 debug-draw = ["dep:nara_render_frame"]
 scene-runtime = []

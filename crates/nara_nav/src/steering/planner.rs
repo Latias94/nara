@@ -274,6 +274,14 @@ impl NavAgent3d {
             if let Some(cursor) = self.landing_cursor() {
                 self.corridor = cursor;
             }
+            if let Some(path) = &mut self.path
+                && path.tiled_corridor().is_none()
+                && path.active_link(self.next).is_some()
+                && let Some((key, _)) = path.corridor.next_link()
+                && path.corridor.complete_next_link(key)
+            {
+                self.current_face = path.corridor.current_surface();
+            }
             self.committed_progress = None;
             self.next += 1;
         }

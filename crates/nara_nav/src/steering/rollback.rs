@@ -60,9 +60,16 @@ impl NavAgent3d {
         }
         digest.push_u8(self.outcome.digest_tag());
         digest.push_u64(self.next as u64);
-        optional(digest, self.current_face, |digest, id| {
-            digest.push_u32(id);
-            Ok(())
+        optional(digest, self.current_face, crate::rollback::surface_key)?;
+        optional(digest, self.passenger, |d, p| {
+            crate::rollback::surface_key(d, p.key)?;
+            dvec3(d, crate::query::from_h(p.pose.translation))?;
+            d.push_f64(p.pose.yaw_rad)?;
+            d.push_vec3(Vec3::new(
+                p.local_velocity.x,
+                p.local_velocity.y,
+                p.local_velocity.z,
+            ))
         })?;
         optional(digest, self.committed_progress, CanonicalDigest::push_f32)?;
         optional(digest, self.resumed.as_deref(), |digest, resume| {
@@ -163,5 +170,159 @@ impl NavObstacle3d {
         digest.push_bool(self.carve);
         digest.push_f32(self.padding)?;
         self.shape.write_digest(digest)
+    }
+}
+use crate::portable::{
+    PortableNavError::Invalid, Reader, Result as WireResult, Wire, Writer, check, record,
+};
+record!(platform::Passenger, key, pose, local_velocity);
+
+record!(
+    StandalonePlan,
+    revision,
+    removal_revision,
+    surface_revision,
+    policy,
+    waiting_for_surface
+);
+record!(
+    TiledPlan,
+    identity,
+    filter_revision,
+    surface_revision,
+    surface_publication,
+    policy,
+    watch,
+    needs_search,
+    waiting_for_surface
+);
+impl Wire for PlanStamp {
+    fn write(&self, w: &mut Writer) -> WireResult<()> {
+        match self {
+            Self::Standalone(p) => {
+                w.put(&false)?;
+                w.put(p)
+            }
+            Self::Tiled(p) => {
+                w.put(&true)?;
+                w.put(p)
+            }
+        }
+    }
+    fn read(r: &mut Reader<'_>) -> WireResult<Self> {
+        Ok(if r.get()? {
+            Self::Tiled(r.get()?)
+        } else {
+            Self::Standalone(r.get()?)
+        })
+    }
+}
+record!(
+    NavAgent3d,
+    speed,
+    acceleration,
+    turn_speed,
+    stopping_distance,
+    radius,
+    height,
+    auto_repath,
+    area_mask,
+    enabled,
+    motion_mode,
+    avoidance_priority,
+    neighbor_distance,
+    time_horizon,
+    max_snap_distance,
+    path,
+    current_face,
+    passenger,
+    committed_progress,
+    resumed,
+    next,
+    target,
+    plan,
+    corridor,
+    external_step,
+    outcome,
+    retreat,
+    velocity,
+    desired_velocity,
+    motion_remainder
+);
+impl NavAgent3d {
+    pub(crate) fn validate_portable(&self) -> WireResult<()> {
+        check(
+            [
+                self.speed,
+                self.acceleration,
+                self.stopping_distance,
+                self.turn_speed,
+                self.height,
+                self.radius,
+                self.max_snap_distance,
+                self.neighbor_distance,
+                self.time_horizon,
+            ]
+            .iter()
+            .all(|v| *v >= 0.)
+                && self
+                    .committed_progress
+                    .is_none_or(|p| (0. ..=1.).contains(&p))
+                && self
+                    .resumed
+                    .as_ref()
+                    .is_none_or(|s| (0. ..=1.).contains(&s.link.progress))
+                && self.next <= self.path.as_ref().map_or(0, |p| p.points().len()),
+        )
+    }
+}
+record!(NavObstacle3d, carve, enabled, shape, padding);
+impl NavObstacle3d {
+    pub(crate) fn validate_portable(&self) -> WireResult<()> {
+        check(
+            self.padding >= 0.
+                && match self.shape {
+                    NavObstacleShape3d::Box { half_extents } => half_extents.min_element() > 0.,
+                    NavObstacleShape3d::Sphere { radius } => radius > 0.,
+                    NavObstacleShape3d::Cylinder {
+                        radius,
+                        half_height,
+                    } => radius > 0. && half_height > 0.,
+                },
+        )
+    }
+}
+impl Wire for NavObstacleShape3d {
+    fn write(&self, w: &mut Writer) -> WireResult<()> {
+        match self {
+            Self::Sphere { radius } => {
+                w.put(&0u8)?;
+                w.put(radius)
+            }
+            Self::Box { half_extents } => {
+                w.put(&1u8)?;
+                w.put(half_extents)
+            }
+            Self::Cylinder {
+                radius,
+                half_height,
+            } => {
+                w.put(&2u8)?;
+                w.put(&(*radius, *half_height))
+            }
+        }
+    }
+    fn read(r: &mut Reader<'_>) -> WireResult<Self> {
+        match r.get::<u8>()? {
+            0 => Ok(Self::Sphere { radius: r.get()? }),
+            1 => Ok(Self::Box {
+                half_extents: r.get()?,
+            }),
+            2 => Ok(Self::Cylinder {
+                radius: r.get()?,
+                half_height: r.get()?,
+            }),
+            _ => Err(Invalid),
+        }
     }
 }

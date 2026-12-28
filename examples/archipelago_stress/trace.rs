@@ -4,7 +4,6 @@ use std::{fs, path::Path, time::Duration};
 
 use nara::{
     app::profiling::{ChromeTraceRecorder, RuntimeBudgetLimits, RuntimeBudgetSnapshot, TraceValue},
-    asset::import_settings_serde as serde,
     prelude::WorldOriginOffset3d,
     reflect::runtime_wire::decode_json,
     render_wgpu::{OffscreenDurationSummary, OffscreenRunner, RenderReport, wgpu::DeviceType},
@@ -152,14 +151,13 @@ impl PerfettoProbe {
 }
 
 #[derive(serde::Deserialize)]
-#[serde(crate = "serde", rename_all = "camelCase")]
+#[serde(rename_all = "camelCase")]
 struct Trace {
     trace_events: Vec<Event>,
     display_time_unit: String,
 }
 
 #[derive(serde::Deserialize)]
-#[serde(crate = "serde")]
 struct Event {
     name: String,
     cat: String,
@@ -172,7 +170,7 @@ struct Event {
 }
 
 #[derive(serde::Deserialize)]
-#[serde(crate = "serde", untagged)]
+#[serde(untagged)]
 enum EventArgs {
     Budget(BudgetArgs),
     Gpu {
@@ -186,7 +184,7 @@ enum EventArgs {
 }
 
 #[derive(serde::Deserialize)]
-#[serde(crate = "serde", deny_unknown_fields)]
+#[serde(deny_unknown_fields)]
 struct BudgetArgs {
     frame_index: u64,
     cpu_frame_ms: f64,

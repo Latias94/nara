@@ -2,12 +2,11 @@ use std::collections::{BTreeMap, BTreeSet};
 
 use glam::DVec3;
 
-use super::{NavTileCoord, TiledNavMesh3d, query::Projection, seam::FaceId};
+use super::{NavTileCoord, TiledNavMesh3d, product::FaceId, query::Projection};
 use crate::{
     ActiveOffMeshLink3d, NavQueryError, NavQueryFilter, OffMeshLink3d, OffMeshLinkId,
     OffMeshLinkPolicy,
     asset::{MAX_LINKS_PER_FACE, MAX_ROWS},
-    search::DirectedLink,
     traversal::Binding,
 };
 
@@ -80,7 +79,7 @@ impl Links {
         self.incident.get(&face).map_or(0, Vec::len)
     }
 
-    fn insert(&mut self, id: OffMeshLinkId, link: Link) -> Result<(), NavQueryError> {
+    pub(super) fn insert(&mut self, id: OffMeshLinkId, link: Link) -> Result<(), NavQueryError> {
         for face in Self::faces(link.anchors) {
             if let Some(ids) = self.incident.get(&face) {
                 for id in ids {
@@ -121,35 +120,13 @@ impl Links {
         }
         Some(link)
     }
-
-    pub(super) fn outgoing(&self, face: FaceId) -> impl Iterator<Item = DirectedLink> + '_ {
-        self.incident
-            .get(&face)
-            .into_iter()
-            .flatten()
-            .flat_map(move |&id| {
-                let link = self.entries[&id];
-                [false, true].into_iter().filter_map(move |reverse| {
-                    (link.ready
-                        && link.policy == OffMeshLinkPolicy::Open
-                        && (!reverse || link.spec.bidirectional)
-                        && link.anchors[usize::from(reverse)].face == face)
-                        .then_some(DirectedLink { id, reverse })
-                })
-            })
-    }
-
-    pub(super) fn traverse(&self, key: DirectedLink) -> (OffMeshLink3d, Projection, Projection) {
-        let link = self.entries[&key.id];
-        let [a, b] = link.anchors;
-        if key.reverse {
-            (link.spec, b, a)
-        } else {
-            (link.spec, a, b)
-        }
+}
+impl Link {
+    fn desc(self) -> hodox::OffMeshLinkDesc3d {
+        let [a, b] = self.anchors;
+        crate::query::desc(self.spec, a.position, b.position, self.snap)
     }
 }
-
 crate::traversal::motion_api!(
     TiledNavMesh3d,
     nara_core::Vec3,
@@ -193,8 +170,7 @@ impl TiledNavMesh3d {
                 key: TiledLinkKey::from_link(link),
                 faces: crate::traversal::PlacementFaces::from_iter(Links::faces(link.anchors)),
             },
-            Links::contains_key,
-            Links::face_degree,
+            (Links::contains_key, Links::face_degree),
             |conflict| match conflict {
                 crate::traversal::BatchConflict::Duplicate => NavQueryError::DuplicateLink,
                 crate::traversal::BatchConflict::FaceDegree(face) => {
@@ -215,7 +191,20 @@ impl TiledNavMesh3d {
         let link = self.links.entries.get_mut(&id).unwrap();
         link.ready = self.motions[&id].ready;
         let anchors = link.anchors;
-        self.link_changed(anchors);
+        let mut tx = self.runtime.tx();
+        tx.upsert_link(
+            self.runtime.ids[&id],
+            link.desc(),
+            if link.ready {
+                link.policy
+            } else {
+                OffMeshLinkPolicy::Closed
+            }
+            .into(),
+        );
+        if self.runtime.commit(tx).is_ok() {
+            self.link_changed(anchors);
+        }
     }
 
     /// Endpoints use the current local basis. Unloading either endpoint retires the handle.
@@ -255,6 +244,13 @@ impl TiledNavMesh3d {
                 policy: OffMeshLinkPolicy::Open,
             },
         )?;
+        let desc = self.links.entries[&id].desc();
+        if let Err(error) = self.runtime.insert(id, |tx, key| {
+            tx.upsert_link(key, desc, hodox::filter::OffMeshLinkPolicy::Open)
+        }) {
+            self.links.remove(id);
+            return Err(error);
+        }
         self.link_changed(anchors);
         Ok(id)
     }
@@ -279,6 +275,9 @@ impl TiledNavMesh3d {
             return false;
         };
         if link.policy != policy {
+            if !self.runtime.set_policy(id, policy) {
+                return false;
+            }
             link.policy = policy;
             let anchors = link.anchors;
             self.link_changed(anchors);
@@ -287,9 +286,10 @@ impl TiledNavMesh3d {
     }
 
     pub fn remove_off_mesh_link(&mut self, id: OffMeshLinkId) -> bool {
-        let Some(link) = self.links.remove(id) else {
+        if !self.links.entries.contains_key(&id) || !self.runtime.remove(id) {
             return false;
-        };
+        }
+        let link = self.links.remove(id).expect("registered link");
         self.motions.remove(&id);
         self.link_changed(link.anchors);
         true
@@ -336,6 +336,7 @@ impl TiledNavMesh3d {
                     true
                 });
             if !valid || self.links.insert(id, link).is_err() {
+                self.runtime.remove(id);
                 self.motions.remove(&id);
                 self.link_changed(link.anchors);
             }
@@ -490,8 +491,7 @@ mod tests {
                 key: TiledLinkKey::from_link(link),
                 faces: crate::traversal::PlacementFaces::from_iter(Links::faces(link.anchors)),
             },
-            Links::contains_key,
-            Links::face_degree,
+            (Links::contains_key, Links::face_degree),
             |conflict| match conflict {
                 crate::traversal::BatchConflict::Duplicate => NavQueryError::DuplicateLink,
                 crate::traversal::BatchConflict::FaceDegree(face) => {

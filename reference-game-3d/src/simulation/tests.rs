@@ -310,7 +310,7 @@ fn survey_camera_clears_the_gate_at_golden_checkpoints() -> GameResult<()> {
 }
 
 fn install_test_patrol(app: &mut App) -> GameResult<Entity> {
-    // The three stops bound a flat patrol deck. Load it through the normal cooked NNAV path.
+    // The three stops bound a flat patrol deck. Load it through the normal cooked HODXBN v1 path.
     let mesh = NavMesh3dAsset::new(
         drone::STOPS.map(|point| point.with_y(0.06)).to_vec(),
         vec![[0, 1, 2]],

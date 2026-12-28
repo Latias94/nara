@@ -1,6 +1,6 @@
 use std::sync::Arc;
 
-use glam::{DVec2, DVec3, Vec3Swizzles};
+use glam::{DVec2, DVec3};
 use nara_core::Vec3;
 use nara_ecs::Resource;
 use nara_scene::WorldOriginOffset3d;
@@ -11,22 +11,31 @@ use crate::{
     NavAreaId, NavAreaMask, NavBinding, NavMesh3dAsset, NavMeshError, NavReachability,
     asset::LinkKey,
     filter::{NavQueryError, NavQueryFilter, OffMeshLink3d, OffMeshLinkId},
-    search::ArrivalId,
     tiled::{NavTileRevision, query::TiledCorridor},
 };
 
 mod binding;
-mod corridor;
-pub(crate) mod funnel;
+mod island;
+mod links;
+pub use island::GangplankSettings;
+
 mod motion;
 #[cfg(feature = "rollback")]
 mod rollback;
-mod surface;
+mod world;
+pub(crate) fn desc(spec: OffMeshLink3d, a: DVec3, b: DVec3, snap: f32) -> hodox::OffMeshLinkDesc3d {
+    hodox::OffMeshLinkDesc3d::new(to_h(a), to_h(b))
+        .max_snap_distance(snap.into())
+        .area(hodox::filter::NavAreaId::new(spec.area.0).unwrap())
+        .tag(spec.tag)
+        .cost_multiplier(spec.cost_multiplier.into())
+        .bidirectional(spec.bidirectional)
+}
 
 pub(crate) use binding::refresh_bound_mesh;
-use corridor::{Corridor, OffMeshLinks};
-pub(crate) use surface::{Carve, horizontal_rounding, signed_distance};
-pub use surface::{NavRaycastHit3d, NavRaycastOutcome3d};
+use links::OffMeshLinks;
+pub(crate) use world::{Carve, from_h, to_h};
+pub use world::{ConnectivityEdit3d, NavRaycastHit3d, NavRaycastOutcome3d};
 
 /// Terrain-height waypoints and any off-mesh crossings between them.
 #[derive(Clone, Debug, PartialEq)]
@@ -36,7 +45,10 @@ pub struct NavPath3d {
     suffix_lengths: Arc<[f64]>,
     source_to_local: DVec3,
     links: Vec<NavPathLink3d>,
-    triangles: Vec<u32>,
+    #[cfg(feature = "rollback")]
+    recipe: Option<crate::runtime::Recipe<hodox::verim::DVec3>>,
+    pub(crate) corridor: hodox::PathCorridor,
+    pub(crate) sequence: u64,
     surface_generation: Arc<()>,
     tile_corridor: Vec<NavTileRevision>,
     tiled: Option<TiledCorridor>,
@@ -56,8 +68,8 @@ impl NavPath3d {
         &self.points
     }
 
-    pub(crate) fn first_face(&self) -> Option<u32> {
-        self.triangles.first().copied()
+    pub(crate) fn first_face(&self) -> Option<hodox::identity::SurfaceKey> {
+        self.corridor.current_surface()
     }
 
     pub(crate) fn waypoint(&self, index: usize) -> Option<DVec3> {
@@ -93,6 +105,7 @@ impl NavPath3d {
         &self.tile_corridor
     }
 
+    #[cfg(all(test, feature = "rollback"))]
     pub(crate) fn tiled(
         source_points: Vec<DVec3>,
         source_to_local: DVec3,
@@ -107,7 +120,10 @@ impl NavPath3d {
             source_points: source_points.into(),
             source_to_local,
             links,
-            triangles: Vec::new(),
+            #[cfg(feature = "rollback")]
+            recipe: None,
+            corridor: Default::default(),
+            sequence: 0,
             surface_generation: identity,
             tile_corridor: corridor,
             tiled: Some(tiled),
@@ -149,7 +165,9 @@ pub struct NavPath3dResult {
 #[cfg_attr(feature = "rollback", derive(Clone))]
 #[component(on_insert = crate::origin::sync_inserted_query)]
 pub struct NavMesh3dQuery {
+    pub(crate) runtime: crate::runtime::Runtime<hodox::verim::DVec3>,
     surface: Option<SurfaceQuery>,
+    gangplanks: std::collections::BTreeMap<OffMeshLinkId, island::Gangplank>,
     motions: crate::traversal::Motions<DVec3>,
     binding: Option<NavBinding<NavMesh3dAsset>>,
     source_to_local: DVec3,
@@ -192,6 +210,8 @@ impl NavMesh3dQuery {
             return false;
         }
         self.source_to_local = translation;
+        self.runtime.world.shift_origin(to_h(-translation));
+        self.runtime.record_projection_change();
         if let Some(surface) = &mut self.surface {
             Arc::make_mut(&mut surface.asset).set_source_to_local(translation);
             surface.links.set_presentation_basis(translation);
@@ -210,6 +230,9 @@ impl NavMesh3dQuery {
         filter: &NavQueryFilter,
     ) -> Option<crate::traversal::Binding<DVec3>> {
         let surface = self.surface.as_ref()?;
+        if self.gangplanks.contains_key(&saved.id) {
+            return self.deck_crossing(saved, bound, filter);
+        }
         let entry = |id: &OffMeshLinkId| surface.links.entries.get(id);
         let ids = surface.links.entries.keys();
         let matches = |id: &OffMeshLinkId| {
@@ -260,21 +283,15 @@ impl NavMesh3dQuery {
     /// declarations with fresh handles before restoring policy and agent records.
     #[must_use]
     pub fn off_mesh_link_ids(&self) -> Vec<OffMeshLinkId> {
-        let mut ids: Vec<_> = self
-            .surface
-            .iter()
-            .flat_map(|s| s.links.entries.keys().copied())
-            .collect();
-        ids.sort_unstable();
-        ids
+        self.runtime.ids.keys().copied().collect()
     }
 
     /// Current policy for this query's handle, including links unavailable to planning.
     #[must_use]
     pub fn off_mesh_link_policy(&self, id: OffMeshLinkId) -> Option<OffMeshLinkPolicy> {
         let links = &self.surface.as_ref()?.links;
-        links
-            .entries
+        self.runtime
+            .ids
             .contains_key(&id)
             .then(|| links.policies.get(&id).copied().unwrap_or_default())
     }
@@ -292,6 +309,20 @@ impl NavMesh3dQuery {
             let Some(surface) = self.surface.as_mut() else {
                 return false;
             };
+            if !self.runtime.set_policy(
+                id,
+                if self.motions.get(&id).is_some_and(|m| !m.ready) {
+                    OffMeshLinkPolicy::Closed
+                } else {
+                    policy
+                },
+            ) {
+                return false;
+            }
+            if let Some(plank) = self.gangplanks.get_mut(&id) {
+                plank.since = self.runtime.history.tick;
+                plank.gate.set_deck_policy(policy);
+            }
             let policies = &mut surface.links.policies;
             if policy == OffMeshLinkPolicy::Open {
                 policies.remove(&id);
@@ -309,8 +340,41 @@ impl NavMesh3dQuery {
             return Err(NavMeshError::InvalidAreaCount);
         }
         let source_to_local = asset.source_to_local();
+        let surface = SurfaceQuery::new(asset)?;
+        let motions = surface
+            .authored
+            .keys()
+            .copied()
+            .zip(surface.asset.traversal_kinds())
+            .filter(|(_, kind)| *kind != crate::NavTraversalKind::Linear)
+            .map(|(id, kind)| {
+                (
+                    id,
+                    crate::traversal::LinkMotion {
+                        kind,
+                        ..Default::default()
+                    },
+                )
+            })
+            .collect();
+        let mut runtime = crate::runtime::Runtime::mounted(
+            hodox_cook::mount_bundle_3d(surface.asset.bundle())?,
+            surface.asset.agent_profile(),
+            surface
+                .authored
+                .keys()
+                .copied()
+                .zip(surface.asset.bundle().links.keys().copied()),
+        );
+        runtime.record_mount(&Default::default());
+        if source_to_local != DVec3::ZERO {
+            runtime.world.shift_origin(to_h(-source_to_local));
+            runtime.record_projection_change();
+        }
         Ok(Self {
-            surface: Some(SurfaceQuery::new(asset)?),
+            runtime,
+            motions,
+            surface: Some(surface),
             source_to_local,
             ..Self::default()
         })
@@ -329,6 +393,7 @@ impl NavMesh3dQuery {
     /// Sets the default for queries and autonomous steering. Explicit filters can override it.
     pub fn set_filter(&mut self, filter: NavQueryFilter) {
         if self.filter != filter {
+            self.runtime.record_projection_change();
             self.filter = filter;
             self.revision = Arc::new(());
         }
@@ -349,6 +414,56 @@ impl NavMesh3dQuery {
             .get_mut(triangle as usize)
             .ok_or(NavQueryError::InvalidTriangle(triangle))?;
         if *current != area {
+            let mut index = triangle as usize;
+            let mut tx = self.runtime.tx();
+            let state = self.runtime.world.logical_state();
+            for (&(island, coord), logical) in &state.tiles {
+                let tile = &logical.package.base;
+                if index >= tile.triangles().len() {
+                    index -= tile.triangles().len();
+                    continue;
+                }
+                let mut areas = tile.areas().to_vec();
+                areas[index] = hodox::filter::NavAreaId::new(area.0).unwrap();
+                let mut product = hodox::NavTile3d::new_with_costs(
+                    tile.vertices().to_vec(),
+                    tile.triangles().to_vec(),
+                    areas,
+                    *tile.cooked_costs(),
+                    tile.profile(),
+                    tile.wall_convention(),
+                )
+                .map_err(|_| NavQueryError::InvalidTriangle(triangle))?;
+                product = product
+                    .with_surface_ids(
+                        Some(tile.sheets().to_vec()),
+                        Some(tile.logical_faces().to_vec()),
+                    )
+                    .map_err(|_| NavQueryError::InvalidTriangle(triangle))?;
+                for (face, sides) in tile.opposite().iter().enumerate() {
+                    for (side, neighbor) in sides.iter().enumerate() {
+                        let convention = tile.edge_clearance(face as u32, side as u8);
+                        if neighbor.is_none() && convention != tile.wall_convention() {
+                            product = product
+                                .with_edge_clearance(face as u32, side as u8, convention)
+                                .map_err(|_| NavQueryError::InvalidTriangle(triangle))?;
+                        }
+                    }
+                }
+                let mut package = (*logical.package).clone();
+                package.base = Arc::new(product);
+                tx.mount_tile_on_island(island, coord, package);
+                tx.set_tile_variant_on_island(island, coord, logical.variant);
+                for (&(owner, _), seam) in &state.seams {
+                    if owner == island && [seam.tile_a, seam.tile_b].contains(&coord) {
+                        tx.register_seam_on_island(owner, seam.clone());
+                    }
+                }
+                break;
+            }
+            self.runtime
+                .commit(tx)
+                .map_err(|_| NavQueryError::InvalidTriangle(triangle))?;
             *current = area;
             self.revision = Arc::new(());
         }
@@ -373,6 +488,12 @@ impl NavMesh3dQuery {
         }
         .resolve(surface.asset.surface_index(), self.source_to_local)?;
         let id = surface.links.add_link(link, &surface.asset)?;
+        if let Err(error) = self.runtime.insert(id, |tx, key| {
+            tx.upsert_link(key, link.desc(), hodox::filter::OffMeshLinkPolicy::Open)
+        }) {
+            surface.links.remove_link(id, &surface.asset);
+            return Err(error);
+        }
         // Start a new deletion lineage. Filter and area revisions stay independent
         // so steering can distinguish unreachable links from global changes.
         self.removal_ancestors.clear();
@@ -382,9 +503,12 @@ impl NavMesh3dQuery {
 
     /// Removes both directions of a registered link and reports whether it existed.
     pub fn remove_off_mesh_link(&mut self, id: OffMeshLinkId) -> bool {
+        if !self.runtime.remove(id) {
+            return false;
+        }
         let removed = self.surface.as_mut().is_some_and(|surface| {
             surface.authored.remove(&id);
-            surface.links.remove_link(id, &surface.asset)
+            surface.links.remove_link(id, &surface.asset) || self.gangplanks.remove(&id).is_some()
         });
         if removed {
             self.motions.remove(&id);
@@ -409,16 +533,16 @@ impl NavMesh3dQuery {
         max_distance: f32,
         filter: &NavQueryFilter,
     ) -> Option<Vec3> {
-        let surface = self.surface.as_ref()?;
-        surface
-            .asset
-            .surface_index()
-            .project(
-                point.as_dvec3() - self.source_to_local,
+        if !max_distance.is_finite() {
+            return None;
+        }
+        self.runtime
+            .nearest(
+                to_h(point.as_dvec3() - self.source_to_local),
                 max_distance,
-                |id| surface.walkable(id, filter).then_some(true),
+                filter,
             )
-            .map(|projection| surface.asset.local_point(projection.position))
+            .map(|p| (from_h(p.point) + self.source_to_local).as_vec3())
     }
 
     /// Finds a complete path under the default filter. Its last point is the projected goal.
@@ -465,7 +589,33 @@ impl NavMesh3dQuery {
         if start as usize >= surface.areas.len() {
             return Err(NavQueryError::InvalidTriangle(start));
         }
-        Ok(surface.first_unreachable_triangle(start, &self.filter))
+        let ids = surface.asset.triangles()[start as usize];
+        let center = ids
+            .map(|id| surface.asset.source_vertices()[id as usize])
+            .into_iter()
+            .sum::<DVec3>()
+            / 3.;
+        if !surface.walkable(start, &self.filter) {
+            return Ok((0..surface.areas.len() as u32).find(|&i| surface.walkable(i, &self.filter)));
+        }
+        let view = self.view();
+        let mut scratch = hodox::QueryScratch::with_capacity(
+            view.tiles()
+                .iter()
+                .map(|(_, t)| t.triangles().len())
+                .sum::<usize>()
+                + 1,
+            1,
+        );
+        let key = view
+            .query()
+            .find_first_unreachable_face(
+                to_h(center),
+                self.runtime.filter(&self.filter),
+                &mut scratch,
+            )
+            .map_err(|_| NavQueryError::InvalidTriangle(start))?;
+        Ok(key.and_then(|k| self.runtime.face_index(k)))
     }
 
     /// Searches portal midpoints and link anchors by weighted 3D distance, then pulls a
@@ -505,17 +655,24 @@ impl NavMesh3dQuery {
         let surface = self.surface.as_ref()?;
         let start = start - self.source_to_local;
         let goal = goal - self.source_to_local;
-        if !goal.is_finite() {
+        if !max_snap_distance.is_finite() {
             return None;
         }
-        let preference = |id| Some(surface.walkable(id, filter));
-        let index = surface.asset.surface_index();
-        let start = surface.path_start(start, max_snap_distance, filter)?;
-        let snapped_goal = index
-            .project(goal, max_snap_distance, preference)
-            .filter(|goal| surface.walkable(goal.triangle, filter));
-        let corridor = surface.corridor(start, snapped_goal, goal, filter, allow_partial)?;
-        Some(surface.make_path(start, corridor, &self.motions))
+        let start = self
+            .runtime
+            .endpoint(to_h(start), max_snap_distance, filter)?;
+        let end = self.runtime.endpoint(to_h(goal), max_snap_distance, filter);
+        let (output, is_partial) =
+            self.runtime
+                .plan(start, to_h(goal), end, filter, allow_partial)?;
+        let path = NavPath3d::from_output(
+            &self.runtime,
+            output,
+            self.source_to_local,
+            surface.generation.clone(),
+            |id| self.off_mesh_link_revision(id),
+        )?;
+        Some(NavPath3dResult { path, is_partial })
     }
 
     pub(crate) fn revision(&self) -> &Arc<()> {
@@ -533,10 +690,15 @@ impl NavMesh3dQuery {
     pub(crate) fn isolated_route(&self, path: &NavPath3d) -> bool {
         self.surface.as_ref().is_some_and(|surface| {
             surface.owns_path(path)
+                && self.runtime.valid_since(&path.corridor, path.sequence)
                 && path.links.is_empty()
                 && path
                     .first_face()
-                    .is_some_and(|face| !surface.links.touches(surface.asset.component(face)))
+                    .and_then(|k| self.view().tile(k.tile)?.resolve_face(k))
+                    .is_some_and(|face| {
+                        (face as usize) < surface.areas.len()
+                            && !surface.links.touches(surface.asset.component(face))
+                    })
         })
     }
 
@@ -552,15 +714,13 @@ impl NavMesh3dQuery {
         snap: f32,
         filter: &NavQueryFilter,
     ) -> bool {
-        self.surface.as_ref().is_some_and(|surface| {
-            surface
-                .path_start(point - self.source_to_local, snap, filter)
-                .is_some()
-        })
+        self.runtime
+            .endpoint(to_h(point - self.source_to_local), snap, filter)
+            .is_some()
     }
 
-    /// Checks whether a path belongs to this mesh generation and all its link handles still
-    /// exist. Area filters and carves can change walkability within a mesh generation.
+    /// Checks mesh generation, remaining corridor dependencies and registered links.
+    /// Custom area masks must still be applied when tracing the next displacement.
     #[must_use]
     pub fn is_path_current(&self, path: &NavPath3d) -> bool {
         self.surface.as_ref().is_some_and(|surface| {
@@ -602,8 +762,11 @@ impl NavMesh3dQuery {
                                     .get(&marker.id)
                                     .is_none_or(|policy| policy.permits(active))
                         })
-                        .and_then(|surface| surface.links.link(marker.id))
-                        .is_some_and(|link| filter.area_mask.contains(link.area))
+                        .is_some_and(|surface| {
+                            (surface.links.link(marker.id).is_some()
+                                || self.gangplanks.contains_key(&marker.id))
+                                && filter.area_mask.contains(marker.area)
+                        })
             })
     }
 
@@ -622,33 +785,40 @@ impl NavMesh3dQuery {
         else {
             return false;
         };
-        // A vertical ray from a crossing can land on an unrelated floor. The directed
-        // takeoff and landing faces are consecutive entries in the original corridor.
-        let first = if let Some(marker) = path.active_link(next) {
-            let Some(link) = surface.links.entries.get(&marker.id) else {
-                return false;
-            };
-            let mut faces = [link.start.triangle, link.end.triangle];
-            if path.source_points[marker.start_index] == link.end.position {
-                faces.reverse();
+        if !self.remaining_links_open(path, active, next, filter) {
+            return false;
+        }
+        if active && let Some(marker) = path.active_link(next) {
+            return self
+                .runtime
+                .ids
+                .get(&marker.id)
+                .and_then(|key| self.view().link(*key).copied())
+                .is_some_and(|l| {
+                    l.points
+                        .into_iter()
+                        .all(|p| self.runtime.nearest(p, 0.001, filter).is_some())
+                });
+        }
+        let _ = surface;
+        let mut from = position - self.source_to_local;
+        for i in next..path.source_points.len() {
+            let end = path.source_points[i];
+            if path.active_link(i).is_none() && from != end {
+                let ray = self.view().query().nav_raycast(
+                    to_h(from),
+                    to_h(end),
+                    self.runtime.filter(filter),
+                );
+                if ray.outcome != hodox::NavRaycastOutcome::Clear
+                    || from_h(ray.position).distance(end) > 1e-4
+                {
+                    return false;
+                }
             }
-            path.triangles
-                .windows(2)
-                .position(|pair| pair == faces)
-                .unwrap_or(0)
-        } else {
-            let current = surface.vertical_projection(position, filter);
-            if current.is_some_and(|point| !surface.walkable(point.triangle, filter)) {
-                return false;
-            }
-            current
-                .and_then(|point| path.triangles.iter().position(|&id| id == point.triangle))
-                .unwrap_or(0)
-        };
-        path.triangles[first..]
-            .iter()
-            .all(|&id| surface.walkable(id, filter))
-            && self.remaining_links_open(path, active, next, filter)
+            from = end;
+        }
+        true
     }
 }
 
@@ -659,13 +829,6 @@ pub(crate) struct Projection {
 }
 
 impl SurfaceQuery {
-    fn path_start(&self, point: DVec3, snap: f32, filter: &NavQueryFilter) -> Option<Projection> {
-        self.asset
-            .surface_index()
-            .project(point, snap, |id| Some(self.walkable(id, filter)))
-            .filter(|hit| self.walkable(hit.triangle, filter))
-    }
-
     fn new(asset: Arc<NavMesh3dAsset>) -> Result<Self, NavQueryError> {
         let mut links = OffMeshLinks::default();
         let mut authored = std::collections::BTreeMap::new();
@@ -691,74 +854,70 @@ impl SurfaceQuery {
     fn walkable(&self, index: u32, filter: &NavQueryFilter) -> bool {
         !self.carved[index as usize] && filter.area_mask.contains(self.areas[index as usize])
     }
-
-    fn triangle(&self, index: u32) -> SurfaceTriangle {
-        SurfaceTriangle::new(&self.asset, index)
-    }
-
-    fn make_path(
-        &self,
-        start: Projection,
-        corridor: Corridor,
-        motions: &crate::traversal::Motions<DVec3>,
-    ) -> NavPath3dResult {
-        let mut points = vec![start.position];
-        let mut triangles = vec![start.triangle];
+}
+impl NavPath3d {
+    pub(crate) fn from_output(
+        runtime: &crate::runtime::Runtime<hodox::verim::DVec3>,
+        output: crate::runtime::Planned<hodox::verim::DVec3>,
+        source_to_local: DVec3,
+        surface_generation: Arc<()>,
+        revision: impl Fn(OffMeshLinkId) -> Option<u64>,
+    ) -> Option<Self> {
+        let mut points = Vec::new();
         let mut links = Vec::new();
-        let mut portals = Vec::new();
-        let mut section_start = start.position;
-        for arrival in corridor.arrivals {
-            match arrival {
-                ArrivalId::Portal(edge) => {
-                    let points = self
-                        .asset
-                        .edge(edge)
-                        .map(|id| self.asset.source_vertices()[id as usize]);
-                    portals.push(funnel::PortalEdge::shared(points));
-                    triangles.push((edge / 3) as u32);
+        for step in output.path.steps {
+            match step {
+                hodox::NavPathStep::Surface(p) => {
+                    let p = from_h(p);
+                    if points
+                        .last()
+                        .is_none_or(|q: &DVec3| q.as_vec3() != p.as_vec3())
+                    {
+                        points.push(p)
+                    }
                 }
-                ArrivalId::Link(key) => {
-                    let (link, from, to) = self.links.traverse(key);
-                    points.extend(
-                        funnel::pull(&portals, section_start, from.position)
-                            .into_iter()
-                            .skip(1),
-                    );
+                hodox::NavPathStep::OffMeshLink {
+                    id: key,
+                    start,
+                    end,
+                    tag,
+                    ..
+                } => {
+                    let (id, reverse, area) = runtime.marker(key, start)?;
+                    let p = from_h(start);
+                    if points.last() != Some(&p) {
+                        points.push(p);
+                    }
                     links.push(NavPathLink3d {
-                        id: key.id,
-                        reverse: key.reverse,
-                        revision: motions.get(&key.id).map_or(0, |m| m.revision),
-                        tag: link.tag,
-                        area: link.area,
+                        id,
+                        tag,
+                        area,
+                        reverse,
+                        revision: revision(id)?,
                         start_index: points.len() - 1,
                     });
-                    points.push(to.position);
-                    triangles.push(to.triangle);
-                    section_start = to.position;
-                    portals.clear();
+                    points.push(from_h(end));
                 }
-                ArrivalId::Start | ArrivalId::Goal => {}
             }
         }
-        points.extend(
-            funnel::pull(&portals, section_start, corridor.end)
-                .into_iter()
-                .skip(1),
-        );
-        NavPath3dResult {
-            path: NavPath3d {
-                points: local_waypoints(&points, self.asset.source_to_local()),
-                suffix_lengths: suffix_lengths(&points),
-                source_points: points.into(),
-                source_to_local: self.asset.source_to_local(),
-                links,
-                triangles,
-                surface_generation: Arc::clone(&self.generation),
-                tile_corridor: Vec::new(),
-                tiled: None,
-            },
-            is_partial: corridor.is_partial,
-        }
+        Some(Self {
+            points: local_waypoints(&points, source_to_local),
+            suffix_lengths: suffix_lengths(&points),
+            source_points: points.into(),
+            source_to_local,
+            links,
+            #[cfg(feature = "rollback")]
+            recipe: Some(output.recipe),
+            corridor: output.path.corridor,
+            sequence: runtime.history.seq,
+            surface_generation,
+            tile_corridor: Vec::new(),
+            tiled: None,
+        })
+    }
+    pub(crate) fn set_tiles(&mut self, revisions: Vec<NavTileRevision>, corridor: TiledCorridor) {
+        self.tile_corridor = revisions;
+        self.tiled = Some(corridor);
     }
 }
 
@@ -824,6 +983,16 @@ pub(crate) struct ResolvedLink {
 }
 
 impl ResolvedLink {
+    fn desc(self) -> hodox::OffMeshLinkDesc3d {
+        let [a, b] = self.endpoints;
+        desc(
+            self.declaration.link,
+            a,
+            b,
+            self.declaration.max_snap_distance,
+        )
+    }
+
     pub(crate) fn local_declaration(self, source_to_local: DVec3) -> OffMeshLink3d {
         let [start, end] = self
             .endpoints
@@ -854,20 +1023,15 @@ impl ResolvedLink {
 }
 
 #[derive(Debug)]
-pub(crate) struct SurfaceIndex(RTree<SurfaceTriangle>, Box<[std::sync::OnceLock<bool>]>);
+pub(crate) struct SurfaceIndex(RTree<SurfaceTriangle>);
 
 impl SurfaceIndex {
     pub(crate) fn new(asset: &NavMesh3dAsset) -> Self {
-        Self(
-            RTree::bulk_load(
-                (0..asset.triangles().len() as u32)
-                    .map(|index| SurfaceTriangle::new(asset, index))
-                    .collect(),
-            ),
-            (0..asset.triangles().len())
-                .map(|_| Default::default())
+        Self(RTree::bulk_load(
+            (0..asset.triangles().len() as u32)
+                .map(|index| SurfaceTriangle::new(asset, index))
                 .collect(),
-        )
+        ))
     }
 
     // A preference returns None to skip a face, or a rank for equal-distance projections.
@@ -901,35 +1065,6 @@ impl SurfaceIndex {
             position: surface.closest(point),
             triangle: surface.index,
         })
-    }
-
-    pub(crate) fn nearest_projections(
-        &self,
-        point: DVec3,
-        distance: f64,
-    ) -> impl Iterator<Item = (f64, Projection)> + '_ {
-        self.0
-            .nearest_neighbor_iter_with_distance_2(point.to_array())
-            .take_while(move |(_, squared)| *squared <= distance * distance)
-            .map(move |(face, squared)| {
-                (
-                    squared,
-                    Projection {
-                        position: face.closest(point),
-                        triangle: face.index,
-                    },
-                )
-            })
-    }
-
-    pub(crate) fn overlapping_faces(
-        &self,
-        min: DVec3,
-        max: DVec3,
-    ) -> impl Iterator<Item = (u32, [DVec3; 3])> + '_ {
-        self.0
-            .locate_in_envelope_intersecting(AABB::from_corners(min.to_array(), max.to_array()))
-            .map(|face| (face.index, face.points))
     }
 }
 
@@ -975,10 +1110,6 @@ impl SurfaceTriangle {
             }
         };
         closest(closest(ab, bc), ca)
-    }
-
-    fn xz(&self) -> [DVec2; 3] {
-        self.points.map(|point| point.xz())
     }
 }
 

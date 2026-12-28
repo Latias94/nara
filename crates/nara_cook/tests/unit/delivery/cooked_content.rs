@@ -456,7 +456,7 @@ fn wave7_tileset_rules_mesh2d_nav2d_and_timeline_cook_and_pack_end_to_end() {
     let nav_bytes = archive
         .read_kind(NAV2D_ID.parse().unwrap(), NpakEntryKind::NavMesh2d)
         .unwrap();
-    assert_eq!(&nav_bytes[..12], b"NNAV\x01\0\0\0\x02\0\0\0");
+    assert_eq!(&nav_bytes[..8], b"HODXBN\x01\x00");
 
     let timeline_bytes = archive
         .read_kind(TIMELINE_ID.parse().unwrap(), NpakEntryKind::Timeline)

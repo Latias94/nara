@@ -15,8 +15,11 @@ spatial = ["runtime", "dep:krisix-spatial"]
 htn = ["runtime", "dep:krisix-htn"]
 crowd = ["runtime", "dep:krisix-crowd"]
 debug-draw = ["runtime", "dep:nara_render_frame"]
+nav-2d = ["spatial", "dep:nara_nav", "nara_nav/2d"]
+nav-3d = ["spatial", "dep:nara_nav", "nara_nav/3d"]
 
 [dependencies]
+nara_nav = { workspace = true, optional = true }
 krisix = { workspace = true, optional = true, features = ["alloc"] }
 krisix-spatial = { workspace = true, optional = true, features = ["alloc"] }
 krisix-htn = { workspace = true, optional = true, features = ["alloc"] }

@@ -124,14 +124,15 @@ pub(crate) enum BatchConflict<F> {
 /// Phase 3 applies the verified final placements to `state` in exactly `batch.len()` inserts
 /// with zero speculative rollbacks.
 #[cfg(feature = "3d")]
-#[allow(clippy::too_many_arguments)]
 pub(crate) fn commit_link_batch<S, L, K, F, E>(
     state: &mut S,
     batch: &[(OffMeshLinkId, L, L)],
     face_cap: usize,
     mut describe: impl FnMut(&L) -> PlacementSpec<K, F>,
-    mut stationary_has_key: impl FnMut(&S, &K) -> bool,
-    mut stationary_face_degree: impl FnMut(&S, F) -> usize,
+    (mut stationary_has_key, mut stationary_face_degree): (
+        impl FnMut(&S, &K) -> bool,
+        impl FnMut(&S, F) -> usize,
+    ),
     mut map_error: impl FnMut(BatchConflict<F>) -> E,
     mut insert: impl FnMut(&mut S, OffMeshLinkId, L) -> Result<(), E>,
 ) -> (
@@ -485,7 +486,7 @@ where
 }
 
 macro_rules! motion_api {
-    ($query:ty,$vec:ty,$source:ty,$precise:ident,$publish:ident,$basis:expr) => {
+    ($query:ty,$vec:ty,$source:ty,$precise:ident,$publish:ident,$basis:expr $(,$accept:expr)?) => {
         impl $query {
             pub(crate) fn link_motion(
                 &self,
@@ -513,6 +514,7 @@ macro_rules! motion_api {
                 if self.off_mesh_link_policy(id).is_none() {
                     return false;
                 }
+                $(if !($accept)(self,id) {return false;})?
                 if [start, end].iter().any(|anchor| match anchor {
                     $crate::NavLinkAnchor::World(p) => !p.is_finite(),
                     $crate::NavLinkAnchor::EntityLocal { offset, .. } => !offset.is_finite(),
@@ -832,7 +834,10 @@ macro_rules! traversal {
                 let Some(motion) = query.link_motion(marker.id) else {
                     return false;
                 };
-                if motion.kind == $crate::NavTraversalKind::Linear && motion.anchors.is_none() {
+                if motion.kind == $crate::NavTraversalKind::Linear
+                    && motion.anchors.is_none()
+                    && motion.last.is_none()
+                {
                     return false;
                 }
                 if !motion.ready || marker.revision != motion.revision {
@@ -1312,8 +1317,7 @@ mod tests {
                 key: slot.dock,
                 faces: PlacementFaces::from_iter(std::iter::once(slot.face)),
             },
-            MockTable::has_dock,
-            MockTable::face_degree,
+            (MockTable::has_dock, MockTable::face_degree),
             |conflict| match conflict {
                 BatchConflict::Duplicate => NavQueryError::DuplicateLink,
                 BatchConflict::FaceDegree(face) => NavQueryError::LinkDegree(face),

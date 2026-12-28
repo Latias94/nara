@@ -1,25 +1,14 @@
-use std::{
-    collections::{HashMap, HashSet, VecDeque},
-    sync::Arc,
-};
-
 use glam::{DVec2, DVec3, Vec3Swizzles};
 use nara_core::Vec3;
-
-use crate::{
-    NavPath3d, NavPathLink3d, NavQueryFilter, NavReachability,
-    query::{
-        SurfaceTriangle,
-        funnel::{self, PortalEdge},
-        horizontal_rounding, signed_distance,
-    },
-    search::{DirectedLink, SearchQueue},
-};
+#[cfg(test)]
+use std::sync::Arc;
 
 use super::{
-    NavMeshTile3d, NavTileCoord, NavTileRevision, TiledNavMesh3d,
-    grid::TileRange,
-    seam::{FaceId, Portal, PortalId},
+    NavMeshTile3d, NavTileCoord, NavTileRevision, TiledNavMesh3d, grid::TileRange, product::FaceId,
+};
+use crate::{
+    NavPath3d, NavQueryFilter, NavReachability,
+    query::{from_h, to_h},
 };
 
 #[derive(Clone, Copy, Debug, PartialEq)]
@@ -44,45 +33,18 @@ pub(super) struct Projection {
     pub(super) face: FaceId,
 }
 
-#[derive(Clone, Copy, Hash, PartialEq, Eq, PartialOrd, Ord)]
-enum Arrival {
-    Start,
-    Goal,
-    Portal(PortalId),
-    Link(DirectedLink),
-}
-
-#[derive(Clone, Copy)]
-struct Entry {
-    fraction: f64,
-    via: Option<PortalId>,
-}
-
-struct Trace {
-    fraction: f64,
-    hit: Projection,
-    corridor: Option<Vec<PortalId>>,
-}
-
 #[derive(Clone, Debug)]
 pub(crate) struct TiledCorridor {
     faces: Vec<(FaceId, u64)>,
-    portals: Vec<Crossing>,
+    landings: Vec<(usize, usize)>,
 }
-
-#[derive(Clone, Copy, Debug, PartialEq)]
-enum Crossing {
-    Portal(PortalEdge),
-    Link { exit_waypoint: usize },
-}
-
 impl PartialEq for TiledCorridor {
     fn eq(&self, other: &Self) -> bool {
         self.faces
             .iter()
             .map(|(face, _)| face)
             .eq(other.faces.iter().map(|(face, _)| face))
-            && self.portals == other.portals
+            && self.landings == other.landings
     }
 }
 
@@ -90,9 +52,11 @@ impl PartialEq for TiledCorridor {
 pub(crate) struct CorridorCursor {
     face: usize,
     crossing: Option<DVec2>,
+    last: Option<hodox::identity::SurfaceKey>,
 }
 
 pub(crate) struct SurfaceStep {
+    pub(crate) filter: hodox::filter::NavQueryFilter,
     pub(crate) end: DVec2,
     pub(crate) target: DVec3,
     pub(crate) distance: f64,
@@ -101,15 +65,11 @@ pub(crate) struct SurfaceStep {
 
 impl TiledCorridor {
     pub(crate) fn landing(&self, waypoint: usize) -> Option<CorridorCursor> {
-        let index = self.portals.iter().position(|edge| {
-            *edge
-                == Crossing::Link {
-                    exit_waypoint: waypoint,
-                }
-        })?;
+        let &(_, index) = self.landings.iter().find(|(exit, _)| *exit == waypoint)?;
         Some(CorridorCursor {
-            face: index + 1,
+            face: index,
             crossing: None,
+            last: None,
         })
     }
 
@@ -146,7 +106,7 @@ impl SearchWatch {
 mod rollback {
     use nara_input::replay::CanonicalDigest;
 
-    use crate::rollback::{DigestResult, dvec2, dvec3, optional};
+    use crate::rollback::{DigestResult, dvec2, optional};
 
     use super::*;
 
@@ -168,20 +128,9 @@ mod rollback {
                     grid.is_some_and(|grid| grid.published_face(face, publication).is_some()),
                 );
             }
-            digest.push_u64(self.portals.len() as u64);
-            for edge in &self.portals {
-                match edge {
-                    Crossing::Link { exit_waypoint } => {
-                        digest.push_bool(true);
-                        digest.push_u64(*exit_waypoint as u64);
-                    }
-                    Crossing::Portal(edge) => {
-                        digest.push_bool(false);
-                        for point in edge.outgoing.into_iter().chain(edge.incoming) {
-                            dvec3(digest, point)?;
-                        }
-                    }
-                }
+            for &(exit, index) in &self.landings {
+                digest.push_u64(exit as u64);
+                digest.push_u64(index as u64);
             }
             Ok(())
         }
@@ -190,6 +139,7 @@ mod rollback {
     impl CorridorCursor {
         pub(crate) fn write_digest(self, digest: &mut CanonicalDigest) -> DigestResult {
             digest.push_u64(self.face as u64);
+            optional(digest, self.last, crate::rollback::surface_key)?;
             optional(digest, self.crossing, dvec2)
         }
     }
@@ -266,125 +216,84 @@ impl TiledNavMesh3d {
             watch.endpoints =
                 [start, goal].map(|point| self.projection_range(point, max_snap_distance));
         }
-        let start = self.path_start(start, max_snap_distance, filter)?;
-        let goals = self.goal_faces(goal, max_snap_distance, filter)?;
-        let position = goals.first()?.position;
-        let end_face = |face| goals.binary_search_by_key(&face, |goal| goal.face).ok();
-        // A discounted jump can beat even a straight, unobstructed surface route.
-        let minimum = self
-            .links
-            .entries
-            .values()
-            .filter(|link| {
-                link.policy == crate::OffMeshLinkPolicy::Open
-                    && filter.area_mask.contains(link.spec.area)
-            })
-            .fold(self.minimum_cost(filter), |cost, link| {
-                let directional = |p: Projection| {
-                    filter.cost(link.spec.area, self.tiles[&p.face.tile].mesh.area_costs())
-                        * f64::from(link.spec.cost_multiplier)
-                };
-                let [a, b] = link.anchors;
-                let cost = cost.min(directional(a));
-                if link.spec.bidirectional {
-                    cost.min(directional(b))
-                } else {
-                    cost
+        let a = self
+            .runtime
+            .endpoint(to_h(start), max_snap_distance, filter)?;
+        let b = self
+            .runtime
+            .endpoint(to_h(goal), max_snap_distance, filter)?;
+        let view = self.runtime.world.view();
+        let plan = |target| {
+            self.runtime
+                .plan(a, to_h(goal), Some(target), filter, false)
+        };
+        let output = plan(b).or_else(|| {
+            let tile = view.tile(b.key.tile)?;
+            for (&sheet, &face) in tile.sheets().iter().zip(tile.logical_faces()) {
+                let mut other = b;
+                other.key.sheet = sheet;
+                other.key.face = face;
+                if other.key != b.key
+                    && view
+                        .query()
+                        .validate_location(other, self.runtime.filter(filter))
+                        .is_some()
+                    && let Some(result) = plan(other)
+                {
+                    return Some(result);
                 }
-            });
-        let estimate = |point: DVec3| minimum * point.distance(position);
-
-        if self.cost(start.face, filter) == minimum
-            && goals
-                .iter()
-                .any(|goal| self.cost(goal.face, filter) == minimum)
-        {
-            let trace = self.trace(start, position.xz(), filter, Some(&goals));
-            if let Some(corridor) = trace.corridor
-                && corridor
-                    .iter()
-                    .all(|&id| self.cost(self.portal(id).to, filter) == minimum)
-                && let Some(goal) = end_face(trace.hit.face).map(|index| goals[index])
+            }
+            None
+        });
+        let Some((output, _)) = output else {
+            if let Some(watch) = watch {
+                for &coord in self.tiles.keys() {
+                    watch.visit(coord);
+                }
+            }
+            return None;
+        };
+        let mut path = NavPath3d::from_output(
+            &self.runtime,
+            output,
+            self.source_to_local,
+            self.identity.clone(),
+            |id| self.off_mesh_link_revision(id),
+        )?;
+        let mut revisions = Vec::new();
+        let mut faces = Vec::new();
+        let mut landings = Vec::new();
+        let mut seen = std::collections::BTreeSet::new();
+        for key in path.corridor.surfaces() {
+            let coord = NavTileCoord::from(key.tile);
+            let tile = self.tile(coord)?;
+            if let Some(w) = &mut watch {
+                w.visit(coord);
+            }
+            if seen.insert(coord) {
+                revisions.push(NavTileRevision {
+                    coord,
+                    generation: tile.generation,
+                });
+            }
+            if let Some(marker) = path.links().get(landings.len())
+                && let Some(link) = view.link(self.runtime.ids[&marker.id])
+                && key == link.faces[usize::from(!marker.reverse)]
             {
-                let path = self.make_path(start, goal, corridor.into_iter().map(Arrival::Portal));
-                if path.points().len() <= 2 {
-                    return Some(path);
-                }
+                landings.push((marker.start_index + 1, faces.len()));
             }
+            faces.push((
+                FaceId {
+                    tile: coord,
+                    triangle: view.tile(key.tile)?.resolve_face(key)?,
+                },
+                tile.publication,
+            ));
         }
-
-        let mut queue = SearchQueue::default();
-        queue.offer(
-            Arrival::Start,
-            0.0,
-            estimate(start.position),
-            Arrival::Start,
-        );
-        while let Some((arrival, cost)) = queue.pop() {
-            let Projection { position, face } = match arrival {
-                Arrival::Start => start,
-                Arrival::Goal => {
-                    let corridor = queue.trace_between(arrival, Arrival::Start, Arrival::Goal);
-                    let face = match corridor.last() {
-                        Some(Arrival::Portal(id)) => self.portal(*id).to,
-                        Some(Arrival::Link(key)) => self.links.traverse(*key).2.face,
-                        _ => start.face,
-                    };
-                    return Some(self.make_path(start, goals[end_face(face)?], corridor));
-                }
-                Arrival::Link(key) => self.links.traverse(key).2,
-                Arrival::Portal(id) => {
-                    let portal = self.portal(id);
-                    Projection {
-                        position: midpoint(portal.incoming),
-                        face: portal.to,
-                    }
-                }
-            };
-            if let Some(watch) = &mut watch {
-                watch.visit(face.tile);
-            }
-            let area_cost = self.cost(face, filter);
-            if let Some(goal) = end_face(face).map(|index| goals[index]) {
-                queue.offer(
-                    Arrival::Goal,
-                    cost + position.distance(goal.position) * area_cost,
-                    0.0,
-                    arrival,
-                );
-            }
-            for key in self.links.outgoing(face) {
-                let (link, from, to) = self.links.traverse(key);
-                if filter.area_mask.contains(link.area) && self.walkable(to.face, filter) {
-                    let crossing = from.position.distance(to.position)
-                        * f64::from(link.cost_multiplier)
-                        * filter.cost(link.area, self.tiles[&face.tile].mesh.area_costs());
-                    queue.offer(
-                        Arrival::Link(key),
-                        cost + position.distance(from.position) * area_cost + crossing,
-                        estimate(to.position),
-                        arrival,
-                    );
-                }
-            }
-            for (id, portal) in self.tiles[&face.tile].neighbors(face) {
-                if self.walkable(portal.to, filter) {
-                    let from = midpoint(portal.outgoing);
-                    let to = midpoint(portal.incoming);
-                    let distance = position.distance(from) + from.distance(to);
-                    queue.offer(
-                        Arrival::Portal(id),
-                        cost + distance * area_cost,
-                        estimate(to),
-                        arrival,
-                    );
-                }
-            }
-        }
-        None
+        path.set_tiles(revisions, TiledCorridor { faces, landings });
+        Some(path)
     }
-
-    fn minimum_cost(&self, filter: &NavQueryFilter) -> f64 {
+    pub fn minimum_cost(&self, filter: &NavQueryFilter) -> f64 {
         let costs = std::array::from_fn(|area| {
             self.minimum_area_costs[area]
                 .first_key_value()
@@ -422,30 +331,26 @@ impl TiledNavMesh3d {
         end: Vec3,
         filter: &NavQueryFilter,
     ) -> TiledNavRaycastOutcome {
-        if !end.is_finite() {
-            return TiledNavRaycastOutcome::NoSurface;
-        }
-        let Some(origin) = self.vertical_projection(start.as_dvec3(), filter) else {
-            return TiledNavRaycastOutcome::NoSurface;
-        };
-        let result = self.trace(
-            origin,
-            (end.as_dvec3() - self.source_to_local).xz(),
-            filter,
-            None,
+        let view = self.runtime.world.view();
+        let ray = view.query().nav_raycast(
+            to_h(start.as_dvec3() - self.source_to_local),
+            to_h(end.as_dvec3() - self.source_to_local),
+            self.runtime.filter(filter),
         );
-        if result.fraction == 1.0 {
-            TiledNavRaycastOutcome::Clear
-        } else {
-            TiledNavRaycastOutcome::Hit(TiledNavRaycastHit {
-                point: self.local_point(result.hit.position),
-                t: result.fraction as f32,
-                tile: result.hit.face.tile,
-                triangle: result.hit.face.triangle,
-            })
+        match ray.outcome {
+            hodox::NavRaycastOutcome::NoSurface => TiledNavRaycastOutcome::NoSurface,
+            hodox::NavRaycastOutcome::Clear => TiledNavRaycastOutcome::Clear,
+            hodox::NavRaycastOutcome::Hit => {
+                let k = ray.last.unwrap();
+                TiledNavRaycastOutcome::Hit(TiledNavRaycastHit {
+                    point: self.local_point(from_h(ray.position)),
+                    t: ray.t as f32,
+                    tile: k.tile.into(),
+                    triangle: view.tile(k.tile).unwrap().resolve_face(k).unwrap(),
+                })
+            }
         }
     }
-
     pub(crate) fn remaining_is_open(
         &self,
         path: &NavPath3d,
@@ -469,16 +374,28 @@ impl TiledNavMesh3d {
                         .all(|anchor| self.walkable(anchor.face, filter))
             });
         }
-        path.links()
-            .iter()
-            .filter(|link| link.start_index + 1 >= next)
-            .all(|link| {
-                self.off_mesh_link_revision(link.id) == Some(link.revision)
-                    && filter.area_mask.contains(link.area)
-                    && self
-                        .off_mesh_link_policy(link.id)
-                        .is_some_and(|policy| policy.permits(false))
-            })
+        let mut suffix;
+        let corridor = if cursor.face == 0 {
+            &path.corridor
+        } else {
+            suffix = path.corridor.clone();
+            if !suffix.advance_to_visit(cursor.face) {
+                return false;
+            }
+            &suffix
+        };
+        self.runtime.valid_since(corridor, path.sequence)
+            && path
+                .links()
+                .iter()
+                .filter(|link| link.start_index + 1 >= next)
+                .all(|link| {
+                    self.off_mesh_link_revision(link.id) == Some(link.revision)
+                        && filter.area_mask.contains(link.area)
+                        && self
+                            .off_mesh_link_policy(link.id)
+                            .is_some_and(|policy| policy.permits(false))
+                })
             && path
                 .tiled_corridor()
                 .and_then(|corridor| corridor.faces.get(cursor.face..))
@@ -502,130 +419,95 @@ impl TiledNavMesh3d {
             return None;
         }
         let corridor = path.tiled_corridor()?;
-        let triangle_at = |index| {
-            let &(face, publication) = corridor.faces.get(index)?;
-            let tile = self.published_face(face, publication)?;
-            Some(SurfaceTriangle::new(&tile.mesh, face.triangle))
-        };
-        let mut position = start - self.source_to_local;
-        let mut budget = step.distance;
-        let maximum_snap = f64::from(step.max_snap_distance);
-        let snap = |position: DVec3, anchor: DVec3| {
-            maximum_snap.is_finite()
-                && maximum_snap >= 0.0
-                && (position.distance(anchor) <= maximum_snap
-                    || (position - anchor)
-                        .abs()
-                        .cmple(rounding_3d(position + self.source_to_local))
-                        .all())
-        };
+        let &(face, pub_id) = corridor.faces.get(cursor.face)?;
+        self.published_face(face, pub_id)?;
+        let source = start - self.source_to_local;
+        let view = self.runtime.world.view();
+        let f = step.filter;
+        let mut key = cursor
+            .last
+            .or_else(|| path.corridor.surfaces().nth(cursor.face))?;
+        let mut point = to_h(source);
         if let Some(crossing) = cursor.crossing {
-            triangle_at(cursor.face)?;
-            triangle_at(cursor.face + 1)?;
-            let Crossing::Portal(portal) = *corridor.portals.get(cursor.face)? else {
-                return None;
-            };
-            let [outgoing, incoming] = portal_at(portal, crossing)?;
-            let anchor = outgoing.with_y(
-                position
-                    .y
-                    .clamp(outgoing.y.min(incoming.y), outgoing.y.max(incoming.y)),
-            );
-            if !snap(position, anchor) {
-                return None;
-            }
-            if !advance(&mut position, anchor, &mut budget)
-                || !advance(&mut position, incoming, &mut budget)
-            {
-                return Some((position + self.source_to_local, cursor, false));
-            }
-            cursor.face += 1;
-            cursor.crossing = None;
-            return Some((position + self.source_to_local, cursor, false));
+            point.x = crossing.x;
+            point.z = crossing.y;
         }
-
-        let triangle = triangle_at(cursor.face)?;
-        let rounding = rounding_3d(position + self.source_to_local);
-        let anchor = triangle
-            .vertical_point(position.xz(), rounding.xz())
-            .unwrap_or_else(|| triangle.closest(position));
-        let rounded = (position - anchor)
-            .abs()
-            .cmple(rounding.with_y(triangle.height_rounding(rounding)))
-            .all();
-        if !rounded && !snap(position, anchor) {
+        let location = hodox::SurfaceLocation3d { key, point };
+        let start_hit = view.query().validate_location(location, f).or_else(|| {
+            let tile = view.tile(key.tile)?;
+            let i = tile.resolve_face(key)?;
+            let y = tile.height_at(i, point.x, point.z)?;
+            view.query().validate_location(
+                hodox::SurfaceLocation3d {
+                    key,
+                    point: hodox::verim::DVec3::new(point.x, y, point.z),
+                },
+                f,
+            )
+        })?;
+        if (from_h(start_hit.point) - source).length() > f64::from(step.max_snap_distance).max(1e-5)
+        {
             return None;
         }
-        if !rounded {
-            advance(&mut position, anchor, &mut budget);
-            return Some((position + self.source_to_local, cursor, false));
+        let offset = from_h(start_hit.point) - source;
+        if offset.length() > 1e-5 {
+            let p = source + offset.clamp_length_max(step.distance);
+            cursor.crossing = Some(p.xz());
+            return Some((p + self.source_to_local, cursor, false));
         }
-        if !advance(&mut position, anchor, &mut budget) {
-            return Some((position + self.source_to_local, cursor, false));
+        let end = to_h(DVec3::new(step.end.x, start.y, step.end.y) - self.source_to_local);
+        let ray = view.query().nav_raycast_from(start_hit, end, f);
+        let mut position = from_h(ray.position);
+        key = ray.last?;
+        if let Some(next) = path.corridor.surfaces().nth(cursor.face + 1)
+            && next.tile != key.tile
+            && position
+                .xz()
+                .distance((step.target - self.source_to_local).xz())
+                < 1e-6
+            && (position.y - (step.target - self.source_to_local).y).abs() > 1e-6
+            && let Some(hit) = view.query().validate_location(
+                hodox::SurfaceLocation3d {
+                    key: next,
+                    point: to_h(step.target - self.source_to_local),
+                },
+                f,
+            )
+        {
+            key = next;
+            position = from_h(hit.point);
         }
-
-        let origin = position.xz();
-        let end = step.end - self.source_to_local.xz();
-        let direction = end - origin;
-        let tolerance = trace_tolerance(origin, end);
-        let fraction_tolerance = tolerance / direction.length().max(tolerance);
-        let mut entry = 0.0;
-        let clamped = loop {
-            let triangle = triangle_at(cursor.face)?;
-            let exit = segment_exit(&triangle, origin, end, entry, tolerance);
-            let crossing = corridor.portals.get(cursor.face).and_then(|&edge| {
-                let Crossing::Portal(portal) = edge else {
-                    return None;
-                };
-                let [left, right] = portal.outgoing.map(|point| point.xz());
-                let (fraction, along) = funnel::crossing(origin, direction, left, right, entry)?;
-                (direction.length_squared() <= tolerance * tolerance
-                    || (fraction - exit).abs() <= fraction_tolerance)
-                    .then(|| {
-                        (
-                            fraction,
-                            portal.outgoing[0].lerp(portal.outgoing[1], along),
-                            portal.incoming[0].lerp(portal.incoming[1], along),
-                        )
-                    })
-            });
-            let Some((fraction, outgoing, incoming)) = crossing else {
-                let reached_edge = advance(
-                    &mut position,
-                    triangle.surface_point(origin.lerp(end, exit)),
-                    &mut budget,
-                );
-                break reached_edge && exit < 1.0;
-            };
-            triangle_at(cursor.face + 1)?;
-            if !advance(&mut position, outgoing, &mut budget) {
-                break false;
+        cursor.face += path
+            .corridor
+            .surfaces()
+            .skip(cursor.face)
+            .position(|k| k == key)
+            .unwrap_or_default();
+        // The visit itself already retains the full key on the planned route.
+        cursor.last = (path.corridor.surfaces().nth(cursor.face) != Some(key)).then_some(key);
+        cursor.crossing = None;
+        let delta = position - source;
+        if delta.length() > step.distance + 1e-8 {
+            if key.tile != face.tile.into() && delta.y.abs() > 1e-6 {
+                position.y = source.y
+                    + delta.y.signum()
+                        * (step.distance.powi(2) - delta.xz().length_squared())
+                            .max(0.)
+                            .sqrt();
+                cursor.crossing = Some(position.xz());
+            } else {
+                position = source + delta.clamp_length_max(step.distance);
             }
-            if outgoing != incoming {
-                if (step.target - (outgoing + self.source_to_local))
-                    .abs()
-                    .cmple(rounding_3d(outgoing + self.source_to_local))
-                    .all()
-                {
-                    break false;
-                }
-                if !advance(&mut position, incoming, &mut budget) {
-                    cursor.crossing = Some(outgoing.xz());
-                    break false;
-                }
-            }
-            cursor.face += 1;
-            entry = fraction;
-        };
-        Some((position + self.source_to_local, cursor, clamped))
+        }
+        Some((
+            position + self.source_to_local,
+            cursor,
+            ray.outcome == hodox::NavRaycastOutcome::Hit,
+        ))
     }
 
     fn local_point(&self, point: DVec3) -> Vec3 {
         (point + self.source_to_local).as_vec3()
-    }
-
-    fn triangle(&self, face: FaceId) -> SurfaceTriangle {
-        SurfaceTriangle::new(&self.tiles[&face.tile].mesh, face.triangle)
     }
 
     pub(crate) fn can_project_start(
@@ -650,19 +532,23 @@ impl TiledNavMesh3d {
         filter: &NavQueryFilter,
         allowed_only: bool,
     ) -> Option<Projection> {
-        let range = self.projection_range(point, distance)?;
-        self.best_projection(point, range, filter, |coord| {
-            let tile = self.tile(coord)?;
-            tile.mesh.surface_index().project(point, distance, |id| {
-                let allowed = self.walkable(
-                    FaceId {
-                        tile: coord,
-                        triangle: id,
-                    },
-                    filter,
-                );
-                (!allowed_only || allowed).then_some(allowed)
-            })
+        let hit = if allowed_only {
+            self.runtime.nearest(to_h(point), distance, filter)
+        } else {
+            self.runtime.endpoint(to_h(point), distance, filter)
+        }?;
+        let face = FaceId {
+            tile: hit.key.tile.into(),
+            triangle: self
+                .runtime
+                .world
+                .view()
+                .tile(hit.key.tile)?
+                .resolve_face(hit.key)?,
+        };
+        self.walkable(face, filter).then_some(Projection {
+            position: from_h(hit.point),
+            face,
         })
     }
 
@@ -675,363 +561,28 @@ impl TiledNavMesh3d {
         self.source_config.overlapping(xz - radius, xz + radius)
     }
 
-    fn goal_faces(
-        &self,
-        point: DVec3,
-        distance: f32,
-        filter: &NavQueryFilter,
-    ) -> Option<Vec<Projection>> {
-        let range = self.projection_range(point, distance)?;
-        let primary = self.project(point, distance, filter, false)?;
-        if !self.walkable(primary.face, filter) {
-            return None;
-        }
-        let rounding = 64.0 * f64::EPSILON * primary.position.abs().max_element().max(1.0);
-        let limit = f64::from(distance).min(primary.position.distance(point) + rounding);
-        let mut goals = Vec::new();
-        self.visit_tiles(range, |tile| {
-            for (_, projected) in self.tiles[&tile]
-                .mesh
-                .surface_index()
-                .nearest_projections(point, limit)
-            {
-                let face = FaceId {
-                    tile,
-                    triangle: projected.triangle,
-                };
-                if projected.position.distance(primary.position) <= rounding
-                    && self.walkable(face, filter)
-                {
-                    goals.push(Projection {
-                        face,
-                        position: primary.position,
-                    });
-                }
-            }
-        });
-        goals.sort_unstable_by_key(|goal| goal.face);
-        Some(goals)
-    }
-
-    fn vertical_projection(
-        &self,
-        local_point: DVec3,
-        filter: &NavQueryFilter,
-    ) -> Option<Projection> {
-        let tolerance = horizontal_rounding(local_point.xz());
-        let point = local_point - self.source_to_local;
-        let range = self
-            .source_config
-            .overlapping(point.xz() - tolerance, point.xz() + tolerance)?;
-        self.best_projection(point, range, filter, |coord| {
-            self.tile(coord)?
-                .mesh
-                .surface_index()
-                .vertical_projection(point, tolerance, |id| {
-                    self.walkable(
-                        FaceId {
-                            tile: coord,
-                            triangle: id,
-                        },
-                        filter,
-                    )
-                })
-        })
-        .filter(|candidate| self.walkable(candidate.face, filter))
-    }
-
-    fn best_projection(
-        &self,
-        point: DVec3,
-        range: TileRange,
-        filter: &NavQueryFilter,
-        mut project: impl FnMut(NavTileCoord) -> Option<crate::query::Projection>,
-    ) -> Option<Projection> {
-        let mut best = None;
-        self.visit_tiles(range, |tile| {
-            if let Some(projected) = project(tile) {
-                let face = FaceId {
-                    tile,
-                    triangle: projected.triangle,
-                };
-                let rank = (
-                    projected.position.distance_squared(point),
-                    !self.walkable(face, filter),
-                    face,
-                );
-                if best.as_ref().is_none_or(|(previous, _)| rank < *previous) {
-                    best = Some((
-                        rank,
-                        Projection {
-                            position: projected.position,
-                            face,
-                        },
-                    ));
-                }
-            }
-        });
-        best.map(|(_, point)| point)
-    }
-
-    fn visit_tiles(&self, range: TileRange, mut visit: impl FnMut(NavTileCoord)) {
-        if range.len() <= self.tiles.len() as u64 {
-            range
-                .iter()
-                .filter(|coord| self.tiles.contains_key(coord))
-                .for_each(visit);
-        } else {
-            for &[x, z] in self.coverage.locate_in_envelope(range.envelope()) {
-                let coord = NavTileCoord::new(x as i32, z as i32);
-                if self.tiles.contains_key(&coord) {
-                    visit(coord);
-                }
-            }
-        }
-    }
-
     pub(super) fn walkable(&self, face: FaceId, filter: &NavQueryFilter) -> bool {
-        self.tile(face.tile).is_some_and(|tile| {
-            tile.mesh
-                .triangle_areas()
-                .get(face.triangle as usize)
-                .is_some_and(|&area| {
-                    filter.area_mask.contains(area) && !tile.blocked.contains(&face.triangle)
-                })
-        })
+        let view = self.view();
+        let coord = face.tile.into();
+        view.tile(coord)
+            .and_then(|t| t.areas().get(face.triangle as usize))
+            .is_some_and(|area| {
+                filter
+                    .area_mask
+                    .contains(crate::NavAreaId(area.index() as u8))
+            })
+            && !view.masked_faces(coord).contains(&face.triangle)
     }
 
     fn published_face(&self, face: FaceId, publication: u64) -> Option<&NavMeshTile3d> {
         self.tile(face.tile).filter(|tile| {
             tile.publication == publication
-                && (face.triangle as usize) < tile.mesh.triangles().len()
+                && self
+                    .view()
+                    .tile(face.tile.into())
+                    .is_some_and(|t| (face.triangle as usize) < t.triangles().len())
         })
     }
-
-    fn cost(&self, face: FaceId, filter: &NavQueryFilter) -> f64 {
-        self.tile(face.tile)
-            .and_then(|tile| {
-                let &area = tile.mesh.triangle_areas().get(face.triangle as usize)?;
-                Some(filter.cost(area, tile.mesh.area_costs()))
-            })
-            .unwrap_or(f64::INFINITY)
-    }
-
-    fn portal(&self, id: PortalId) -> Portal {
-        self.tiles[&id.tile].portal(id)
-    }
-
-    fn make_path(
-        &self,
-        start: Projection,
-        goal: Projection,
-        ids: impl IntoIterator<Item = Arrival>,
-    ) -> NavPath3d {
-        let mut seen = HashSet::new();
-        let mut stamps = Vec::new();
-        let mut stamp = |coord| {
-            if seen.insert(coord) {
-                stamps.push(NavTileRevision {
-                    coord,
-                    generation: self.tiles[&coord].generation,
-                });
-            }
-        };
-        stamp(start.face.tile);
-        let mut faces = vec![(start.face, self.tiles[&start.face.tile].publication)];
-        let mut portals = Vec::new();
-        let mut section = Vec::new();
-        let mut origin = start.position;
-        let mut points = vec![origin];
-        let mut links = Vec::new();
-        for arrival in ids {
-            let face = match arrival {
-                Arrival::Portal(id) => {
-                    let Portal {
-                        to,
-                        outgoing,
-                        incoming,
-                    } = self.portal(id);
-                    let edge = PortalEdge { outgoing, incoming };
-                    section.push(edge);
-                    portals.push(Crossing::Portal(edge));
-                    to
-                }
-                Arrival::Link(key) => {
-                    let (spec, from, to) = self.links.traverse(key);
-                    points.extend(
-                        funnel::pull(&section, origin, from.position)
-                            .into_iter()
-                            .skip(1),
-                    );
-                    section.clear();
-                    links.push(NavPathLink3d {
-                        id: key.id,
-                        reverse: key.reverse,
-                        revision: self.off_mesh_link_revision(key.id).unwrap(),
-                        tag: spec.tag,
-                        area: spec.area,
-                        start_index: points.len() - 1,
-                    });
-                    portals.push(Crossing::Link {
-                        exit_waypoint: points.len(),
-                    });
-                    points.push(to.position);
-                    origin = to.position;
-                    to.face
-                }
-                Arrival::Start | Arrival::Goal => continue,
-            };
-            stamp(face.tile);
-            faces.push((face, self.tiles[&face.tile].publication));
-        }
-        points.extend(
-            funnel::pull(&section, origin, goal.position)
-                .into_iter()
-                .skip(1),
-        );
-        NavPath3d::tiled(
-            points,
-            self.source_to_local,
-            Arc::clone(&self.identity),
-            stamps,
-            TiledCorridor { faces, portals },
-            links,
-        )
-    }
-
-    fn trace(
-        &self,
-        start: Projection,
-        end: DVec2,
-        filter: &NavQueryFilter,
-        goals: Option<&[Projection]>,
-    ) -> Trace {
-        let origin = start.position.xz();
-        let direction = end - origin;
-        let tolerance = trace_tolerance(origin, end);
-        let fraction_tolerance = tolerance / direction.length().max(tolerance);
-        let mut result = Trace {
-            fraction: 0.0,
-            hit: start,
-            corridor: None,
-        };
-        let mut entries = HashMap::from([(
-            start.face,
-            Entry {
-                fraction: 0.0,
-                via: None,
-            },
-        )]);
-        let mut pending = VecDeque::from([start.face]);
-        while let Some(face) = pending.pop_front() {
-            let entry = entries[&face].fraction;
-            let triangle = self.triangle(face);
-            let exit = segment_exit(&triangle, origin, end, entry, tolerance);
-            if exit > result.fraction {
-                result.fraction = exit;
-                result.hit = Projection {
-                    position: triangle.surface_point(origin.lerp(end, exit)),
-                    face,
-                };
-            }
-            if exit == 1.0
-                && goals
-                    .is_none_or(|goals| goals.binary_search_by_key(&face, |goal| goal.face).is_ok())
-            {
-                if goals.is_some() {
-                    result.hit = Projection {
-                        position: triangle.surface_point(end),
-                        face,
-                    };
-                    let mut corridor = Vec::new();
-                    let mut current = face;
-                    while let Some(id) = entries[&current].via {
-                        corridor.push(id);
-                        current = id.source();
-                    }
-                    corridor.reverse();
-                    result.corridor = Some(corridor);
-                }
-                break;
-            }
-            for (id, portal) in self.tiles[&face.tile].neighbors(face) {
-                let [left, right] = portal.outgoing.map(|point| point.xz());
-                if self.walkable(portal.to, filter)
-                    && let Some((fraction, _)) =
-                        funnel::crossing(origin, direction, left, right, entry)
-                    && fraction <= exit + fraction_tolerance
-                    && entries
-                        .get(&portal.to)
-                        .is_none_or(|other| fraction < other.fraction)
-                {
-                    entries.insert(
-                        portal.to,
-                        Entry {
-                            fraction,
-                            via: Some(id),
-                        },
-                    );
-                    pending.push_back(portal.to);
-                }
-            }
-        }
-        result
-    }
-}
-
-fn trace_tolerance(start: DVec2, end: DVec2) -> f64 {
-    64.0 * f64::EPSILON * start.abs().max(end.abs()).max_element().max(1.0)
-}
-
-fn rounding_3d(point: DVec3) -> DVec3 {
-    let horizontal = horizontal_rounding(point.xz());
-    DVec3::new(
-        horizontal.x,
-        point.y.abs().max(1.0) * f64::from(f32::EPSILON),
-        horizontal.y,
-    )
-}
-
-fn segment_exit(
-    triangle: &SurfaceTriangle,
-    origin: DVec2,
-    end: DVec2,
-    entry: f64,
-    tolerance: f64,
-) -> f64 {
-    let entry_point = origin.lerp(end, entry);
-    let mut exit = 1.0_f64;
-    for (corner, edge) in triangle.sides() {
-        let beyond = signed_distance(corner, edge, end);
-        if beyond < -tolerance {
-            let inside = signed_distance(corner, edge, entry_point).max(0.0);
-            exit = exit.min(entry + (1.0 - entry) * inside / (inside - beyond));
-        }
-    }
-    exit
-}
-
-fn portal_at(portal: PortalEdge, point: DVec2) -> Option<[DVec3; 2]> {
-    let [left, right] = portal.outgoing.map(|point| point.xz());
-    let (_, along) = funnel::crossing(point, DVec2::ZERO, left, right, 0.0)?;
-    Some([portal.outgoing, portal.incoming].map(|[left, right]| left.lerp(right, along)))
-}
-
-fn advance(position: &mut DVec3, to: DVec3, budget: &mut f64) -> bool {
-    let distance = position.distance(to);
-    if distance <= *budget {
-        *position = to;
-        *budget -= distance;
-        true
-    } else {
-        *position = position.lerp(to, *budget / distance);
-        *budget = 0.0;
-        false
-    }
-}
-
-fn midpoint([first, second]: [DVec3; 2]) -> DVec3 {
-    first.lerp(second, 0.5)
 }
 
 #[cfg(test)]
@@ -1076,6 +627,7 @@ mod tests {
         let mut independent = TiledNavMesh3d::default();
         independent.insert_tile(coord, replacement).unwrap();
         let step = || SurfaceStep {
+            filter: grid.runtime.filter(grid.filter()),
             end: goal.as_dvec3().xz(),
             target: goal.as_dvec3(),
             distance: 1.0,
@@ -1143,5 +695,31 @@ mod tests {
         assert_eq!(grid.minimum_cost(&filter), 0.25);
         grid.remove_tile(second).unwrap();
         assert_eq!(grid.minimum_cost(&filter), 4.0);
+    }
+}
+#[cfg(feature = "rollback")]
+mod portable {
+    use super::*;
+    use crate::portable::{Reader, Result, Wire, Writer, check, record};
+    record!(CorridorCursor, face, crossing, last);
+    record!(SearchWatch, endpoints, reached);
+    record!(Projection, position, face);
+    impl Wire for TiledCorridor {
+        fn write(&self, w: &mut Writer) -> Result<()> {
+            w.put(&self.faces.len())?;
+            for (f, p) in &self.faces {
+                w.put(f)?;
+                w.publication(*p)?;
+            }
+            w.put(&self.landings)
+        }
+        fn read(r: &mut Reader<'_>) -> Result<Self> {
+            let faces = (0..r.count::<(FaceId, u64)>()?)
+                .map(|_| Ok((r.get()?, r.publication()?)))
+                .collect::<Result<Vec<_>>>()?;
+            let landings = r.get::<Vec<(usize, usize)>>()?;
+            check(landings.iter().all(|&(_, i)| i < faces.len()))?;
+            Ok(Self { faces, landings })
+        }
     }
 }

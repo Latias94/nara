@@ -40,13 +40,13 @@ fn query(mesh: NavMesh2dAsset) -> NavMesh2dQuery {
 }
 
 #[test]
-fn nnav_v1_uses_xy_vertices_and_rejects_the_wrong_dimension() {
+fn hodxbn_v1_uses_xy_vertices_and_rejects_the_wrong_dimension() {
     let vertices = vec![Vec2::ZERO, Vec2::X, Vec2::Y];
     let mesh = NavMesh2dAsset::new(vertices.clone(), vec![[0, 2, 1]]).unwrap();
     assert_eq!(mesh.triangles(), &[[0, 1, 2]]);
     let bytes = mesh.encode_cooked();
-    assert_eq!(&bytes[..12], b"NNAV\x01\0\0\0\x02\0\0\0");
-    assert_eq!(bytes.len(), 24 + 3 * 8 + 12 + 1 + 64 * 4);
+    assert_eq!(&bytes[..8], b"HODXBN\x01\x00");
+    assert_eq!(mesh.bundle().encode().unwrap(), bytes);
     assert_eq!(NavMesh2dAsset::from_cooked(&bytes).unwrap(), mesh);
     assert!(matches!(
         NavMesh2dAsset::new(vertices, vec![[0, 1, 2], [0, 2, 1]]),
@@ -58,7 +58,9 @@ fn nnav_v1_uses_xy_vertices_and_rejects_the_wrong_dimension() {
         NavMesh2dAsset::from_cooked(&trailing),
         Err(NavMeshError::InvalidCooked)
     ));
-    trailing[8..12].copy_from_slice(&3_u32.to_le_bytes());
+    trailing.pop();
+    let dimension = 17 + 9 * usize::from(trailing[16]);
+    trailing[dimension] = 3;
     assert!(matches!(
         NavMesh2dAsset::from_cooked(&trailing),
         Err(NavMeshError::DimensionMismatch {
@@ -136,7 +138,9 @@ fn off_mesh_links_keep_direction_and_area_after_roundtrip() {
         .with_navigation(vec![NavAreaId(0); 4], costs, vec![link])
         .unwrap();
     let bytes = mesh.encode_cooked();
-    assert_eq!(bytes.len(), 24 + 8 * 8 + 13 * 4 + 64 * 4 + 36);
+    let authored = mesh.bundle().links.values().next().unwrap();
+    assert_eq!(authored.start, [0.5, 0., 0.5]);
+    assert_eq!(authored.end, [2.5, 0., 0.5]);
     let decoded = NavMesh2dAsset::from_cooked(&bytes).unwrap();
     assert_eq!(decoded.off_mesh_links().collect::<Vec<_>>(), vec![link]);
     assert_eq!(decoded.area_cost(NavAreaId(4)), Some(2.5));

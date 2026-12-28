@@ -83,7 +83,10 @@ use std::{env, fs, path::Path};
 fn main() {
     let args: Vec<_> = env::args_os().skip(1).collect();
     assert_eq!(args.len(), 15);
-    assert_eq!(Path::new(&args[0]), Path::new(&env::current_dir().unwrap()).join("game_bg.wasm"));
+    assert_eq!(
+        fs::canonicalize(&args[0]).unwrap(),
+        fs::canonicalize(env::current_dir().unwrap().join("game_bg.wasm")).unwrap()
+    );
     assert_eq!(args[1], "-o");
     assert_ne!(args[0], args[2]);
     assert_eq!(Path::new(&args[2]).file_name().unwrap(), "game_bg.wasm");

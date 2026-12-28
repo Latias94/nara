@@ -82,7 +82,7 @@ store the codec actually used.
 | `NIMG`, `NTLS` | Image (`Rgba8`/BC/ETC2/ASTC + linear `Rgba16Float` tag 15) and tileset (optional companion normal/specular/mask maps via header byte 11 bit 7). Preserves mip counts and `1×..=16×` anisotropy. |
 | `NDLG`, `NQST` | Pure-data dialogue graphs (`Dialogue`, tag 33) and quest catalogs (`Quest`, tag 34) with deterministic bounded stepping, `NSAV`-compatible snapshots, and rollback-safe runtime state. |
 | `NPAN`, `NSAN`, `NAUD` | Property animation, sprite animation, and cooked audio. |
-| `NNAV` | Bakes `.nav2d.ron` to XY vertices and `.nav3d.ron` to XYZ vertices with indexed triangles and shared-edge walkable portals. NPAK v1 uses `NavMesh2d` (tag 29) and `NavMesh3d` (tag 19). |
+| `HODXBN` | NPAK v1 stores one bare HODXBN v1 bundle per `.nav2d.ron` (`NavMesh2d`, tag 29) or `.nav3d.ron` (`NavMesh3d`, tag 19). Recook both dimensions after migration. |
 | `NUID`, `NUIA` | The cooked UI document (`NUID`) and cooked UI atlas (`NUIA`) carry typed resource links. |
 
 - NSCN loads typed components directly into ECS. Derived Schema declares the native Postcard

@@ -1287,6 +1287,11 @@ class CoreDependencyTests(unittest.TestCase):
         },
     }
 
+    nav_profiles = {
+        key: graph | {name: graph["nara_nav"] for name in ("hodox", "hodox-cook")}
+        for key, graph in nav_profiles.items()
+    }
+
     def test_asset_authoring_is_native_and_optional(self):
         cases = [
             ("nara_asset", ("--all-features", "--target", "wasm32-unknown-unknown"), "nara_asset_authoring"),
@@ -1581,6 +1586,9 @@ class CoreDependencyTests(unittest.TestCase):
         standalone = "runtime,cooked,spatial,htn,crowd"
         flat = "full-2d,ai-spatial,ai-htn,ai-crowd"
         spatial = "full-3d,ai-spatial,ai-htn,ai-crowd"
+        flat_nav = "full-2d,ai-nav-2d"
+        spatial_nav = "full-3d,ai-nav-3d"
+        nav_required = {"nara_ai", "nara_nav", "hodox", "krisix-spatial"}
         seen = set()
 
         def graph(*args, edges):
@@ -1590,7 +1598,12 @@ class CoreDependencyTests(unittest.TestCase):
             self.assertEqual(args[1], "nara_ai" if profile == standalone else "nara")
             self.assertEqual("--no-default-features" in args, profile != "default")
             seen.add((wasm, profile))
-            result = set() if profile in profiles else runtime | {"nara_ai"}
+            if profile in profiles:
+                result = set()
+            elif profile in (flat_nav, spatial_nav):
+                result = set(nav_required)
+            else:
+                result = runtime | {"nara_ai"}
             if (wasm, profile) == inject:
                 result = (result | extra) - missing
             return result
@@ -1599,27 +1612,28 @@ class CoreDependencyTests(unittest.TestCase):
         with patch.object(check_boundaries, "packages", side_effect=graph):
             check_boundaries.check_ai_boundaries()
             self.assertEqual(seen, {(w, p) for w in (True, False)
-                                    for p in profiles | {standalone, flat, spatial}})
+                                    for p in profiles | {standalone, flat, spatial, flat_nav, spatial_nav}})
             for inject in sorted(seen):
                 _, profile = inject
                 banned = {"krisix-cook"}
                 if profile in profiles:
                     banned |= {"nara_ai", "krisix", "krisix-future"}
                 elif profile == standalone:
-                    banned |= {"wgpu", "winit", "nara_editor_core", "nara_asset_authoring", "nara_cook"}
-                elif profile == flat:
+                    banned |= {"wgpu", "winit", "nara_editor_core", "nara_asset_authoring", "nara_cook", "nara_nav"}
+                elif profile in (flat, flat_nav):
                     banned |= {"nara_render_3d", "nara_physics3d", "nara_sprite_3d", "nara_gridmap_3d",
                                "nara_pbr_shader", "rerecast", "afterpose-baryx"}
-                elif profile == spatial:
+                elif profile in (spatial, spatial_nav):
                     banned |= {"baryx-2d", "spade"}
-                if profile in (flat, spatial):
+                if profile in (flat, spatial, flat_nav, spatial_nav):
                     banned |= {"nara_asset_authoring", "zstd-sys" if inject[0] else "web-sys"}
                 for name in banned:
                     extra, missing = {name}, set()
                     with self.subTest(case=inject, forbidden=name), self.assertRaisesRegex(SystemExit, name):
                         check_boundaries.check_ai_boundaries()
                 if profile not in profiles:
-                    for name in runtime:
+                    req = nav_required if profile in (flat_nav, spatial_nav) else runtime
+                    for name in req:
                         extra, missing = set(), {name}
                         with self.subTest(case=inject, required=name), self.assertRaisesRegex(SystemExit, name):
                             check_boundaries.check_ai_boundaries()
@@ -1627,11 +1641,13 @@ class CoreDependencyTests(unittest.TestCase):
             self.assertRegex("krisix-cook", pattern)
 
     def test_navigation_graphs_reject_unselected_dimension_and_baking_dependencies(self):
+        for name in ("hodox-bake", "hodox-oracle", "rerecast", "spade"):
+            self.assertRegex(name, check_boundaries.SHIPPING_BANS)
         three_d = ("nara_physics3d", "rapier3d", "parry3d", "rerecast")
         other_2d = ("nara_physics2d", "rapier2d", "parry2d", "spade")
         cases = (
-            ("nara_nav", "2d", (*three_d, "nara_nav_bake", "spade", "ron")),
-            ("nara_nav", "3d", (*other_2d, "nara_nav_bake", "rerecast", "ron")),
+            ("nara_nav", "2d", (*three_d, "nara_nav_bake", "hodox-bake", "hodox-oracle", "spade", "ron")),
+            ("nara_nav", "3d", (*other_2d, "nara_nav_bake", "hodox-bake", "hodox-oracle", "rerecast", "ron")),
             ("nara_nav_bake", "2d", three_d),
             ("nara_nav_bake", "3d", (*other_2d, "nara_physics3d")),
             ("nara_nav_bake", "physics-3d", other_2d),
@@ -1651,19 +1667,20 @@ class CoreDependencyTests(unittest.TestCase):
                             check_boundaries.check_navigation_boundaries()
 
     def test_navigation_does_not_activate_the_opposite_runtime_feature(self):
-        for package, feature in self.nav_profiles:
-            with self.subTest(package=package, feature=feature):
-                def graph(*args):
-                    selected = (args[1], args[4])
-                    packages = self.nav_profiles[selected]
-                    if selected == (package, feature):
-                        return packages | {"nara_nav": {"2d", "3d"}}
-                    return packages
+        for dependency in ("nara_nav", "hodox", "hodox-cook"):
+            for package, feature in self.nav_profiles:
+                with self.subTest(package=package, feature=feature, dependency=dependency):
+                    def graph(*args):
+                        selected = (args[1], args[4])
+                        packages = self.nav_profiles[selected]
+                        if selected == (package, feature):
+                            return packages | {dependency: {"2d", "3d"}}
+                        return packages
 
-                with patch.object(check_boundaries, "packages", return_value={"nara_nav"}), \
-                        patch.object(check_boundaries, "resolved_features", side_effect=graph):
-                    with self.assertRaisesRegex(SystemExit, rf"{package} {feature} resolves nara_nav features"):
-                        check_boundaries.check_navigation_boundaries()
+                    with patch.object(check_boundaries, "packages", return_value={"nara_nav"}), \
+                            patch.object(check_boundaries, "resolved_features", side_effect=graph):
+                        with self.assertRaisesRegex(SystemExit, rf"{package} {feature} resolves {dependency} features"):
+                            check_boundaries.check_navigation_boundaries()
 
     def test_play_requires_the_protocol_package_and_the_window_feature(self):
         with patch.object(check_boundaries, "resolved_features") as graph:

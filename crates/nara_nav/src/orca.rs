@@ -143,15 +143,116 @@ impl RTreeObject for ShapeBody {
 #[derive(Default)]
 pub(crate) struct OrcaScratch {
     pub tested: usize,
+    pub frame_velocity: DVec2,
     neighbors: Vec<usize>,
     #[cfg(feature = "3d")]
     nearby: Vec<ShapeBody>,
-    lines: Vec<Line>,
-    projected: Vec<Line>,
+    agents: Vec<AvoidAgentInput>,
+    passive: Vec<PassiveObstacle>,
+    walls: Vec<WallSegment>,
+    #[cfg(feature = "2d")]
+    raw2: Vec<hodox::NavWallSegment2d>,
+    #[cfg(feature = "3d")]
+    raw3: Vec<hodox::NavWallSegment3d>,
+    outputs: Vec<AvoidOutcome>,
+    scratch: AvoidScratch,
+    capacity: [usize; 3],
+    pub infeasible: usize,
 }
-
+use hodox::{SurfacePoint, verim::DVec3};
+use hodox_avoid::{
+    AvoidAgentId, AvoidAgentInput, AvoidOptions, AvoidOutcome, AvoidParams, AvoidScratch,
+    PassiveObstacle, WallClearanceConvention, WallSegment, verim::Vec2,
+};
+fn narrow(p: DVec2) -> Vec2 {
+    Vec2::new(p.x as f32, p.y as f32)
+}
+fn collect<V: SurfacePoint>(
+    view: &hodox::NavView<V>,
+    filter: hodox::filter::NavQueryFilter,
+    body: Body,
+    reach: f64,
+    raw: &mut Vec<hodox::NavWallSegment<V>>,
+    walls: &mut Vec<WallSegment>,
+) -> bool {
+    let [bottom, top] = body.height_span.unwrap_or_default();
+    let origin =
+        V::from_xyz(DVec3::new(body.position.x, bottom, body.position.y) + view.origin().xyz());
+    let lo = V::from_xyz(origin.xyz() - DVec3::new(reach, 0., reach));
+    let hi = V::from_xyz(origin.xyz() + DVec3::new(reach, top - bottom, reach));
+    let count = loop {
+        match view.query().collect_wall_segments(lo, hi, filter, raw) {
+            Ok(n) => break n,
+            Err(hodox::QueryCapacityError) => {
+                raw.resize((raw.len() * 2).max(16), Default::default())
+            }
+        }
+    };
+    walls.clear();
+    for wall in &raw[..count] {
+        let Some(w) = wall.try_rebase_f32(origin) else {
+            walls.clear();
+            return false;
+        };
+        let clearance = match w.clearance {
+            hodox::identity::WallClearanceConvention::SolidBoundary => {
+                WallClearanceConvention::SolidBoundary
+            }
+            hodox::identity::WallClearanceConvention::ErodedAgentCenter => {
+                WallClearanceConvention::ErodedAgentCenter
+            }
+        };
+        walls.push(WallSegment {
+            ends: w.ends,
+            height_span: w.height_span,
+            clearance,
+        });
+    }
+    true
+}
 impl OrcaScratch {
-    /// Builds and solves the permitted velocity half-planes using reusable buffers.
+    #[cfg(feature = "3d")]
+    pub fn clear_walls(&mut self) {
+        self.walls.clear();
+    }
+    #[cfg(feature = "2d")]
+    pub fn walls2(
+        &mut self,
+        view: &hodox::NavView2d,
+        filter: hodox::filter::NavQueryFilter,
+        body: Body,
+        speed: f64,
+        dt: f64,
+    ) -> bool {
+        collect(
+            view,
+            filter,
+            body,
+            body.radius + speed * body.intent.map_or(dt, |i| i.time_horizon.max(dt)),
+            &mut self.raw2,
+            &mut self.walls,
+        )
+    }
+    #[cfg(feature = "3d")]
+    pub fn walls3(
+        &mut self,
+        view: &hodox::NavView3d,
+        filter: hodox::filter::NavQueryFilter,
+        body: Body,
+        speed: f64,
+        dt: f64,
+    ) -> bool {
+        collect(
+            view,
+            filter,
+            body,
+            body.radius + speed * body.intent.map_or(dt, |i| i.time_horizon.max(dt)),
+            &mut self.raw3,
+            &mut self.walls,
+        )
+    }
+    // Each local batch has one output owner. Other peers are read from the
+    // same immutable snapshot, even when their own solve runs on another worker.
     pub(crate) fn solve(
         &mut self,
         body: Body,
@@ -190,306 +291,233 @@ impl OrcaScratch {
             },
         );
         neighbors.sort_unstable();
-        let lines = &mut self.lines;
-        lines.clear();
-        let mut passing_bias = 0.0_f64;
-        let forward = intent.desired.normalize_or_zero();
+
+        self.agents.clear();
+        self.passive.clear();
+        let base = body.height_span.unwrap_or_default()[0];
+        let span = |h: Option<[f64; 2]>| h.unwrap_or_default().map(|y| (y - base) as f32);
+        let forward = (intent.desired - self.frame_velocity).normalize_or_zero();
+        let mut bias = 0_f64;
+        let horizon = intent.time_horizon.max(dt);
+        let own_id = crowd.ordered.partition_point(|&i| {
+            let o = crowd.bodies[i];
+            (o.order, o.entity) < (body.order, body.entity)
+        });
+        self.agents.push(AvoidAgentInput {
+            id: AvoidAgentId(own_id as u64),
+            position: Vec2::ZERO,
+            velocity: narrow(body.velocity - self.frame_velocity),
+            preferred_velocity: narrow(preferred),
+            radius: body.radius as f32,
+            max_speed: speed.min(waypoint_speed) as f32,
+            height_span: span(body.height_span),
+        });
         for &rank in neighbors.iter() {
-            let other = &crowd.bodies[crowd.ordered[rank]];
-            let separation = other.position - body.position;
-            let distance = separation.length();
-            let radius = body.radius + other.radius;
-            let reciprocal = other
+            let other = crowd.bodies[crowd.ordered[rank]];
+            let offset = other.position - body.position;
+            let towards = offset.normalize_or_zero();
+            let closing =
+                (intent.desired - other.intent.map_or(other.velocity, |i| i.desired)).dot(towards);
+            if closing > 0. && offset.length() < body.radius + other.radius + horizon * closing {
+                bias = bias.max(((forward.dot(towards) - 0.8) * 5.).clamp(0., 1.));
+            }
+            if let Some(i) = other
                 .intent
-                .filter(|other| distance <= other.neighbor_distance.max(radius));
-            let mut horizon = intent.time_horizon.max(dt);
-            let mut share = 1.0;
-            if let Some(other) = reciprocal {
-                horizon = horizon.min(other.time_horizon.max(dt));
-                let rank = f64::from(other.priority) + 1.0;
-                share = rank / (f64::from(intent.priority) + 1.0 + rank);
-            }
-            // Prefer passing on the right in a nearly head-on encounter. The objective changes
-            // within the same ORCA constraints, including when the other body waits in place.
-            if distance > 0.0 {
-                let toward = separation / distance;
-                let other_preferred = reciprocal.map_or(other.velocity, |other| other.desired);
-                let closing_speed = (intent.desired - other_preferred).dot(toward);
-                if distance < radius + horizon * closing_speed {
-                    let facing = forward.dot(toward);
-                    let alignment = reciprocal.map_or(facing, |other| {
-                        facing.min(-other.desired.normalize_or_zero().dot(toward))
-                    });
-                    passing_bias = passing_bias.max(((alignment - 0.8) / 0.2).clamp(0.0, 1.0));
-                }
-            }
-            let tie = if (body.order, body.entity) < (other.order, other.entity) {
-                DVec2::X
+                .filter(|i| offset.length() <= i.neighbor_distance.max(body.radius + other.radius))
+            {
+                self.agents.push(AvoidAgentInput {
+                    id: AvoidAgentId(rank as u64),
+                    position: narrow(offset),
+                    velocity: narrow(other.velocity - self.frame_velocity),
+                    preferred_velocity: narrow(i.desired - self.frame_velocity),
+                    radius: other.radius as f32,
+                    max_speed: (i.desired - self.frame_velocity)
+                        .length()
+                        .max((other.velocity - self.frame_velocity).length())
+                        as f32,
+                    height_span: span(other.height_span),
+                });
             } else {
-                DVec2::NEG_X
-            };
-            let line = velocity_obstacle(
-                separation,
-                body.velocity - other.velocity,
-                radius,
-                horizon,
-                dt,
-                tie,
-            );
-            lines.push(Line {
-                point: body.velocity + line.point * share,
-                direction: line.direction,
-            });
+                self.passive.push(PassiveObstacle {
+                    position: narrow(offset),
+                    velocity: narrow(other.velocity - self.frame_velocity),
+                    radius: other.radius as f32,
+                    height_span: span(other.height_span),
+                });
+            }
         }
-        #[cfg(feature = "3d")]
-        let mut slide = DVec2::ZERO;
-        #[cfg(not(feature = "3d"))]
-        let slide = DVec2::ZERO;
         #[cfg(feature = "3d")]
         if let Some(shapes) = shapes {
-            // A pulled route can turn at the next corner. Predicting straight beyond that
-            // waypoint can hold the agent back from an otherwise clear approach to it.
-            let horizon = intent.time_horizon.max(dt);
-            let preferred_speed = preferred.length();
-            let horizon = if preferred_speed > 0.0 {
-                (waypoint_speed * dt / preferred_speed).clamp(dt, horizon)
-            } else {
-                horizon
-            };
-            let nearby = &mut self.nearby;
-            nearby.clear();
-            let _: ControlFlow<()> =
-                shapes.locate_in_envelope_intersecting_int(envelope, |other| {
-                    if other.entity != body.entity
-                        && body.height_span.is_none_or(|[base, top]| {
-                            base < other.height[1] && other.height[0] < top
-                        })
-                    {
-                        nearby.push(*other);
-                    }
-                    ControlFlow::Continue(())
-                });
-            nearby.sort_unstable_by_key(|other| (other.order, other.entity));
-            for other in nearby {
-                let (outward, clearance) = other.shape.horizontal_clearance(body.position);
-                if clearance > intent.neighbor_distance.max(body.radius) {
-                    continue;
+            self.nearby.clear();
+            let _: ControlFlow<()> = shapes.locate_in_envelope_intersecting_int(envelope, |s| {
+                if s.entity != body.entity {
+                    self.nearby.push(*s);
                 }
-                let gap = clearance - body.radius;
-                let horizon = if gap < 0.0 { dt } else { horizon };
-                let line = Line {
-                    point: other.velocity - outward * (gap / horizon),
-                    direction: -counterclockwise(outward),
-                };
-                lines.push(line);
-                let blocked_speed = line.violation(preferred).min(speed);
-                if gap >= 0.0 && blocked_speed > slide.length() {
-                    let relative = preferred - other.velocity;
-                    let center = other.shape.horizontal_center() - body.position;
-                    let side = if relative.perp_dot(center) > 0.0 {
-                        -1.0
-                    } else {
-                        1.0
-                    };
-                    slide = line.direction * (side * blocked_speed);
-                }
-            }
-        }
-        let right = counterclockwise(forward);
-        let objective = preferred + right * (speed * 0.2 * passing_bias) + slide;
-        if waypoint_speed < speed {
-            // Limit ordinary steps at a waypoint. If the smaller speed disc conflicts with an
-            // avoidance constraint, solve at full speed so the agent can still move out of danger.
-            let (velocity, failed) = linear_program(lines, waypoint_speed, objective, false);
-            if failed.is_none() {
-                return velocity;
-            }
-        }
-        let (velocity, failed) = linear_program(lines, speed, objective, false);
-        failed.map_or(velocity, |index| {
-            minimize_violation(lines, speed, velocity, index, &mut self.projected)
-        })
-    }
-}
-
-#[derive(Clone, Copy)]
-struct Line {
-    point: DVec2,
-    direction: DVec2,
-}
-
-impl Line {
-    fn violation(self, velocity: DVec2) -> f64 {
-        self.direction.perp_dot(self.point - velocity)
-    }
-}
-
-/// Returns the displacement to the nearest boundary of the velocity obstacle and its tangent.
-fn velocity_obstacle(
-    separation: DVec2,
-    relative_velocity: DVec2,
-    radius: f64,
-    horizon: f64,
-    dt: f64,
-    tie: DVec2,
-) -> Line {
-    let distance_squared = separation.length_squared();
-    let radius_squared = radius * radius;
-    if distance_squared <= radius_squared {
-        let w = relative_velocity - separation / dt;
-        let outward = w
-            .try_normalize()
-            .unwrap_or_else(|| (-separation).normalize_or(tie));
-        return Line {
-            point: outward * (radius / dt - w.length()),
-            direction: -counterclockwise(outward),
-        };
-    }
-    let w = relative_velocity - separation / horizon;
-    let dot = w.dot(separation);
-    if dot < 0.0 && dot * dot > radius_squared * w.length_squared() {
-        let outward = w.normalize();
-        return Line {
-            point: outward * (radius / horizon - w.length()),
-            direction: -counterclockwise(outward),
-        };
-    }
-    let leg = (distance_squared - radius_squared).sqrt();
-    let side = if separation.perp_dot(w) > 0.0 {
-        1.0
-    } else {
-        -1.0
-    };
-    let direction =
-        (separation * (side * leg) + counterclockwise(separation) * radius) / distance_squared;
-    Line {
-        point: direction * relative_velocity.dot(direction) - relative_velocity,
-        direction,
-    }
-}
-
-fn counterclockwise(vector: DVec2) -> DVec2 {
-    DVec2::new(-vector.y, vector.x)
-}
-
-const EPSILON: f64 = 1.0e-12;
-
-fn linear_program(
-    lines: &[Line],
-    speed: f64,
-    objective: DVec2,
-    maximize: bool,
-) -> (DVec2, Option<usize>) {
-    let mut velocity = if maximize {
-        objective * speed
-    } else {
-        objective.clamp_length_max(speed)
-    };
-    for (index, &line) in lines.iter().enumerate() {
-        if line.violation(velocity) > EPSILON {
-            let Some(result) = project_to_line(line, &lines[..index], speed, objective, maximize)
-            else {
-                return (velocity, Some(index));
-            };
-            velocity = result;
-        }
-    }
-    (velocity, None)
-}
-
-fn project_to_line(
-    line: Line,
-    previous: &[Line],
-    speed: f64,
-    objective: DVec2,
-    maximize: bool,
-) -> Option<DVec2> {
-    let along = line.point.dot(line.direction);
-    let discriminant = along * along + speed * speed - line.point.length_squared();
-    if discriminant < 0.0 {
-        return None;
-    }
-    let extent = discriminant.sqrt();
-    let (mut left, mut right) = (-along - extent, -along + extent);
-    for &other in previous {
-        let denominator = line.direction.perp_dot(other.direction);
-        let numerator = other.direction.perp_dot(line.point - other.point);
-        if denominator.abs() <= EPSILON {
-            if numerator < -EPSILON {
-                return None;
-            }
-            continue;
-        }
-        let intersection = numerator / denominator;
-        if denominator > 0.0 {
-            right = right.min(intersection);
-        } else {
-            left = left.max(intersection);
-        }
-        if left > right {
-            return None;
-        }
-    }
-    let projection = if maximize {
-        if objective.dot(line.direction) < 0.0 {
-            left
-        } else {
-            right
-        }
-    } else {
-        line.direction
-            .dot(objective - line.point)
-            .clamp(left, right)
-    };
-    Some(line.point + line.direction * projection)
-}
-
-/// When constraints conflict, minimize their violations successively within the speed disc.
-fn minimize_violation(
-    lines: &[Line],
-    speed: f64,
-    mut velocity: DVec2,
-    first: usize,
-    projected: &mut Vec<Line>,
-) -> DVec2 {
-    let mut violation = 0.0;
-    for index in first..lines.len() {
-        let line = lines[index];
-        if line.violation(velocity) <= violation + EPSILON {
-            continue;
-        }
-        projected.clear();
-        for other in &lines[..index] {
-            let determinant = line.direction.perp_dot(other.direction);
-            let point = if determinant.abs() <= EPSILON {
-                if line.direction.dot(other.direction) > 0.0 {
-                    continue;
-                }
-                (line.point + other.point) * 0.5
-            } else {
-                line.point
-                    + line.direction
-                        * (other.direction.perp_dot(line.point - other.point) / determinant)
-            };
-            projected.push(Line {
-                point,
-                direction: (other.direction - line.direction).normalize(),
+                ControlFlow::Continue(())
             });
+            self.nearby.sort_unstable_by_key(|s| (s.order, s.entity));
+            for s in &self.nearby {
+                let (normal, clearance) = s.shape.horizontal_clearance(body.position);
+                let radius = s.shape.cylinder_bounds().0;
+                let offset = -normal * (radius + clearance);
+                let toward = (s.shape.horizontal_center() - body.position).normalize_or_zero();
+                if clearance < body.radius + horizon * (preferred - s.velocity).dot(toward) {
+                    bias = bias.max(((forward.dot(toward) - 0.8) * 5.).clamp(0., 1.));
+                }
+                self.passive.push(PassiveObstacle {
+                    position: narrow(offset),
+                    radius: radius as f32,
+                    velocity: narrow(s.velocity - self.frame_velocity),
+                    height_span: span(Some(s.height)),
+                });
+            }
         }
-        let (candidate, failed) =
-            linear_program(projected, speed, counterclockwise(line.direction), true);
-        if failed.is_none() {
-            velocity = candidate;
+        // At a shared endpoint the radial wall constraint can oppose a
+        // tangential departure. Bias into the walkable half-plane, then solve
+        // with the complete wall set and trace the resulting displacement.
+        let mut desired = preferred + forward.perp() * (speed * 0.2 * bias);
+        for wall in &self.walls {
+            if wall.clearance != WallClearanceConvention::ErodedAgentCenter {
+                continue;
+            }
+            let [a, b] = wall.ends;
+            let edge = b - a;
+            if a.length_squared().min(b.length_squared()) < 1e-10 && edge.length_squared() > 0. {
+                let inward = DVec2::new(-f64::from(edge.y), f64::from(edge.x)).normalize_or_zero();
+                if inward.dot(forward) < 1e-4 {
+                    desired += inward * (speed * 0.02 - inward.dot(desired)).max(0.);
+                }
+            }
         }
-        violation = line.violation(velocity);
-    }
-    velocity
-}
+        self.agents[0].preferred_velocity = narrow(desired);
+        let needed = [self.agents.len(), self.passive.len(), self.walls.len()];
+        if (0..3).any(|i| self.capacity[i] < needed[i]) {
+            self.capacity =
+                std::array::from_fn(|i| self.capacity[i].max(needed[i].next_power_of_two()));
+            let [agents, obstacles, walls] = self.capacity;
+            self.scratch = AvoidScratch::with_batch_capacities(agents, obstacles, walls);
+        }
+        self.outputs
+            .resize(self.agents.len(), AvoidOutcome::Feasible(Vec2::ZERO));
+        let responsibility = if neighbors.len() == 1
+            && let Some(other) = crowd.bodies[crowd.ordered[neighbors[0]]].intent
+        {
+            let share = (f32::from(other.priority) + 1.)
+                / (f32::from(other.priority) + f32::from(intent.priority) + 2.);
+            if own_id <= neighbors[0] {
+                share
+            } else {
+                1. - share
+            }
+        } else {
+            0.5
+        };
+        let options = AvoidOptions {
+            time_step: dt as f32,
+            responsibility,
+            waypoint_horizon: if preferred.length() > 0. {
+                (waypoint_speed * dt / preferred.length()).clamp(dt, horizon) as f32
+            } else {
+                0.
+            },
+        };
+        loop {
+            if hodox_avoid::solve_orca_batch_with_options(
+                &self.agents,
+                &self.passive,
+                &self.walls,
+                AvoidParams::new(horizon as f32),
+                options,
+                &mut self.scratch,
+                &mut self.outputs,
+            )
+            .is_err()
+            {
+                return DVec2::ZERO;
+            }
+            let v = match self.outputs[0] {
+                AvoidOutcome::Feasible(v) => v,
+                AvoidOutcome::Infeasible {
+                    fallback,
+                    violation,
+                } => {
+                    if self.agents[0].max_speed < speed as f32 {
+                        self.agents[0].max_speed = speed as f32;
+                        continue;
+                    }
+                    self.infeasible += usize::from(violation > 0.);
 
+                    fallback
+                }
+            };
+            if v == narrow(preferred) {
+                return preferred;
+            }
+            return DVec2::new(v.x.into(), v.y.into());
+        }
+    }
+}
 #[cfg(test)]
 mod tests {
     use super::*;
     use nara_ecs::World;
+
+    #[cfg(feature = "2d")]
+    #[test]
+    fn wall_collection_grows_and_keeps_each_fragments_clearance() {
+        use hodox::{
+            identity::{AgentProfile, TileCoord, WallClearanceConvention as Clearance},
+            verim::DVec2 as Point,
+        };
+        let profile = AgentProfile::humanoid_default();
+        let mut nav = hodox::NavWorld2d::new();
+        let mut tx = nav.begin_transaction();
+        let origin = Point::X * 16_777_216.;
+        for i in 0..6 {
+            let tile = hodox::NavTile2d::from_triangles(
+                [Point::ZERO, Point::X, Point::Y]
+                    .map(|v| origin + v + Point::X * (2. * f64::from(i))),
+                [[0, 1, 2]],
+                profile,
+                Clearance::SolidBoundary,
+            )
+            .unwrap()
+            .with_edge_clearance(0, 0, Clearance::ErodedAgentCenter)
+            .unwrap();
+            tx.mount_tile(TileCoord(i, 0), tile.into());
+        }
+        nav.commit(tx).unwrap();
+        let entity = World::new().spawn_empty().id();
+        let body = Body {
+            entity,
+            order: EntityOrderKey::Runtime(entity),
+            position: DVec2::new(origin.x, 0.),
+            velocity: DVec2::ZERO,
+            radius: 0.25,
+            height_span: None,
+            intent: None,
+        };
+        let mut scratch = OrcaScratch::default();
+        for _ in 0..2 {
+            assert!(scratch.walls2(
+                &nav.view(),
+                hodox::filter::NavQueryFilter::all(profile),
+                body,
+                16.,
+                1.
+            ));
+            assert_eq!(scratch.walls.len(), 18);
+            assert_eq!(
+                scratch
+                    .walls
+                    .iter()
+                    .filter(|w| w.clearance == WallClearanceConvention::ErodedAgentCenter)
+                    .count(),
+                6
+            );
+            assert!(scratch.walls.iter().all(|w| w.ends[0] != w.ends[1]));
+        }
+    }
 
     #[test]
     fn grid_matches_full_scan_across_cell_edges_and_reuses_storage() {

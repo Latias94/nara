@@ -104,18 +104,6 @@ impl WorldShape {
         }) == DVec3::ZERO
     }
 
-    pub(super) fn intersects_clearance(self, surface: [DVec3; 3], height: f64) -> bool {
-        let corners = surface.map(|point| self.center - point);
-        closest_support(corners[0], true, |direction| {
-            let corner = corners
-                .into_iter()
-                .max_by(|a, b| a.dot(direction).total_cmp(&b.dot(direction)))
-                .unwrap_or_default();
-            let upper = if direction.y < 0.0 { height } else { 0.0 };
-            corner + self.support(direction) - DVec3::Y * upper
-        }) == DVec3::ZERO
-    }
-
     pub(crate) fn horizontal_clearance(self, point: DVec2) -> (DVec2, f64) {
         let offset = self.center.xz() - point;
         let closest = closest_support(DVec3::new(offset.x, 0.0, offset.y), false, |direction| {

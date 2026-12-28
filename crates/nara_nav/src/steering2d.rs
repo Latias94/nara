@@ -46,6 +46,7 @@ pub struct NavAgent2d {
     pub neighbor_distance: f32,
     pub time_horizon: f32,
     pub avoidance_priority: u8,
+    current_face: Option<hodox::identity::SurfaceKey>,
     path: Option<NavPath2d>,
     // Set only by a committed step, a confirmed external pose or a saved crossing.
     committed_progress: Option<f32>,
@@ -108,6 +109,7 @@ impl Default for NavAgent2d {
             neighbor_distance: 96.0,
             time_horizon: 2.0,
             avoidance_priority: 50,
+            current_face: None,
             path: None,
             committed_progress: None,
             resumed: None,
@@ -201,6 +203,7 @@ impl NavAgent2d {
     /// Installs a path and clears the destination. Fixed steering uses the active mesh.
     pub fn follow_path(&mut self, path: NavPath2d) {
         self.stop();
+        self.current_face = path.corridor.current_surface();
         self.path = Some(path);
     }
 
@@ -345,9 +348,34 @@ impl NavAgent2d {
             };
             let offset = waypoint - position;
             let distance = offset.length();
+            let mut proposed = position + offset.clamp_length_max(budget);
+            if self.next > 0
+                && self.link_entry().is_none()
+                && distance > 0.
+                && let Some(nav) = query
+            {
+                let mut filter = nav.filter().clone();
+                filter.area_mask.0 &= self.area_mask.0;
+                let Some((point, blocked)) =
+                    nav.constrain_step(position, proposed, &filter, &mut self.current_face)
+                else {
+                    break;
+                };
+                if let Some(key) = self.current_face
+                    && let Some(path) = &mut self.path
+                    && path.corridor.current_surface() != Some(key)
+                {
+                    path.corridor.advance(key);
+                }
+                if blocked && point.as_vec2() != proposed.as_vec2() {
+                    position = point;
+                    break;
+                }
+                proposed = point;
+            }
             if distance > budget {
                 if budget > 0. {
-                    position += offset * (budget / distance);
+                    position = proposed;
                     self.commit_link_motion(position, false);
                 }
                 break;
@@ -362,6 +390,13 @@ impl NavAgent2d {
                 && !self.finish_crossing(span.end)
             {
                 break;
+            }
+            if let Some(path) = &mut self.path
+                && path.active_link(self.next).is_some()
+                && let Some((key, _)) = path.corridor.next_link()
+                && path.corridor.complete_next_link(key)
+            {
+                self.current_face = path.corridor.current_surface();
             }
             self.committed_progress = None;
             self.next += 1;
@@ -416,6 +451,7 @@ impl NavAgent2d {
     }
 
     fn reset_route(&mut self) {
+        self.current_face = None;
         self.path = None;
         self.committed_progress = None;
         self.resumed = None;
@@ -479,6 +515,13 @@ impl NavAgent2d {
                 && !self.finish_crossing(span.end)
             {
                 break;
+            }
+            if let Some(path) = &mut self.path
+                && path.active_link(self.next).is_some()
+                && let Some((key, _)) = path.corridor.next_link()
+                && path.corridor.complete_next_link(key)
+            {
+                self.current_face = path.corridor.current_surface();
             }
             self.committed_progress = None;
             self.next += 1;
@@ -600,6 +643,7 @@ impl NavAgent2d {
                 {
                     if !result.is_partial || self.outcome.is_partial() || !can_keep {
                         self.reset_route();
+                        self.current_face = result.path.corridor.current_surface();
                         self.path = Some(result.path);
                         if result.is_partial {
                             self.outcome = crate::repath::PathOutcome::Partial;

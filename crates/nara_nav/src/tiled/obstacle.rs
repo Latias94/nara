@@ -1,4 +1,4 @@
-use std::collections::{BTreeMap, HashSet};
+use std::collections::BTreeMap;
 
 use glam::{DVec2, DVec3, Vec3Swizzles};
 use nara_core::{Affine3A, Vec3};
@@ -10,7 +10,7 @@ use rstar::{
 
 use crate::NavObstacle3d;
 
-use super::{NavMeshTile3d, NavTileConfig, TiledNavMesh3d, grid::SourceBounds, shape::WorldShape};
+use super::{NavTileConfig, TiledNavMesh3d, grid::SourceBounds, shape::WorldShape};
 
 /// A centered local-space shape transformed by the entity's full world affine.
 #[derive(Clone, Copy, Debug, PartialEq)]
@@ -278,24 +278,29 @@ impl ObstacleTracking {
         &self,
         bounds: SourceBounds,
     ) -> impl Iterator<Item = SourceObstacle> + '_ {
-        self.intersecting_since(bounds, 0)
-    }
-
-    fn intersecting_since(
-        &self,
-        bounds: SourceBounds,
-        revision: u64,
-    ) -> impl Iterator<Item = SourceObstacle> + '_ {
         self.index
             .locate_in_envelope_intersecting(rectangle(bounds).envelope())
-            .filter_map(move |entry| {
-                let (obstacle, updated, _) = self.active[&entry.data];
-                (updated > revision).then_some(obstacle)
-            })
+            .map(|entry| self.active[&entry.data].0)
     }
 }
 
 impl TiledNavMesh3d {
+    pub(crate) fn obstacle_is_baked(&self, entity: Entity) -> bool {
+        let Some((obstacle, revision, _)) = self.obstacles.active.get(&entity) else {
+            return false;
+        };
+        let Some(range) = overlap(self.source_config, obstacle.bounds()) else {
+            return false;
+        };
+        self.baker.is_some()
+            && self
+                .coverage
+                .locate_in_envelope(range.envelope())
+                .all(|&[x, z]| {
+                    self.tile(super::NavTileCoord::new(x as i32, z as i32))
+                        .is_none_or(|t| t.obstacle_revision >= *revision)
+                })
+    }
     pub(super) fn track_obstacles(
         &mut self,
         epsilon: f32,
@@ -319,51 +324,39 @@ impl TiledNavMesh3d {
         }
         for (coord, rect) in touched {
             let _ = self.queue_tile(coord, Some(rect));
-            if let Some((bounds, tile)) = self
-                .source_config
-                .tile_bounds(coord)
-                .zip(self.tiles.get(&coord))
-            {
-                let covered = self.obstacle_cover(bounds.into(), tile);
-                if covered != tile.blocked {
-                    self.tiles.get_mut(&coord).unwrap().blocked = covered;
-                    self.record_surface_change(coord);
-                }
-            }
+            self.record_surface_change(coord);
         }
     }
-
-    /// Mask faces touched by newer obstacle poses until a bake of those poses publishes.
-    pub(super) fn obstacle_cover(
-        &self,
-        bounds: SourceBounds,
-        tile: &NavMeshTile3d,
-    ) -> HashSet<u32> {
-        let height = self
-            .baker
-            .as_ref()
-            .map_or(0.0, |source| source.0.obstacle_clearance_height());
-        let height = f64::from(height.max(0.0));
-        let mut blocked = HashSet::new();
-        for obstacle in self
-            .obstacles
-            .intersecting_since(bounds, tile.obstacle_revision)
+    // Until every affected baker has published, both ordinary and provisional
+    // readers must see the independent safety mask. Without a baker, construct
+    // a Tier 1 overlay directly from the selected immutable product.
+    pub(super) fn step_obstacles(&mut self, order: impl Fn(Entity) -> nara_scene::EntityOrderKey) {
+        let mut active: Vec<_> = self.obstacles.active.values().map(|(o, _, _)| *o).collect();
+        active.sort_unstable_by_key(|o| order(o.entity));
+        active.retain(|o| !self.obstacle_is_baked(o.entity));
+        let inputs = active.iter().map(|o| {
+            (
+                crate::query::to_h(o.center - o.extent),
+                crate::query::to_h(o.center + o.extent),
+            )
+        });
+        if self.runtime.replace_obstacles(inputs).is_err()
+            || self.runtime.world.provisional_token().is_some()
         {
-            let shape = WorldShape::from_pose(
-                obstacle.affine,
-                obstacle.center,
-                obstacle.obstacle.shape,
-                obstacle.obstacle.padding,
-            );
-            let min = obstacle.center - obstacle.extent - DVec3::Y * height;
-            let max = obstacle.center + obstacle.extent;
-            for (face, points) in tile.mesh.surface_index().overlapping_faces(min, max) {
-                if !blocked.contains(&face) && shape.intersects_clearance(points, height) {
-                    blocked.insert(face);
+            return;
+        }
+        if self.runtime.world.next_dirty_tile().is_some()
+            && self.carve_budget.0 > 0
+            && let Ok(report) = self
+                .runtime
+                .carve_with_limits(self.carve_budget.0, self.carve_budget.1)
+        {
+            for publication in report.publications {
+                for coord in publication.changes.tiles {
+                    self.record_surface_change(coord.into());
                 }
             }
         }
-        blocked
     }
 }
 
@@ -378,4 +371,48 @@ fn indexed(obstacle: SourceObstacle) -> GeomWithData<Rectangle<[f64; 2]>, Entity
 fn overlap(config: NavTileConfig, bounds: SourceBounds) -> Option<super::grid::TileRange> {
     let border = DVec2::splat(f64::from(config.tile_border));
     config.overlapping(bounds.min - border, bounds.max + border)
+}
+#[cfg(feature = "rollback")]
+mod portable {
+    use super::*;
+    use crate::portable::{PortableNavError::Invalid, Reader, Result, Wire, Writer, check};
+    impl Wire for ObstacleTracking {
+        fn write(&self, w: &mut Writer) -> Result<()> {
+            w.put(&self.revision)?;
+            w.put(&self.seen_generation)?;
+            w.rows(
+                &self
+                    .active
+                    .iter()
+                    .map(|(&e, &(s, rev, seen))| {
+                        (
+                            e,
+                            (
+                                (s.obstacle, s.affine.to_cols_array()),
+                                (s.center, (rev, seen)),
+                            ),
+                        )
+                    })
+                    .collect(),
+            )
+        }
+        fn read(r: &mut Reader<'_>) -> Result<Self> {
+            let mut state = Self {
+                revision: r.get()?,
+                seen_generation: r.get()?,
+                ..Default::default()
+            };
+            check(state.revision < u64::MAX)?;
+            for (e, ((obstacle, a), (center, (rev, seen)))) in r.rows()? {
+                let source =
+                    SourceObstacle::new(e, obstacle, Affine3A::from_cols_array(&a), center)
+                        .ok_or(Invalid)?;
+                check(rev <= state.revision && seen == state.seen_generation && obstacle.carve)?;
+                obstacle.validate_portable()?;
+                state.index.insert(indexed(source));
+                state.active.insert(e, (source, rev, seen));
+            }
+            Ok(state)
+        }
+    }
 }

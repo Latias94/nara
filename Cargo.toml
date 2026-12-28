@@ -102,6 +102,10 @@ krisix-spatial = { version = "0.1.0", default-features = false }
 krisix-htn = { version = "0.1.0", default-features = false }
 krisix-crowd = { version = "0.1.0", default-features = false }
 krisix-cook = { version = "0.1.0", default-features = false }
+hodox = { version = "=0.1.0", default-features = false }
+hodox-avoid = { version = "=0.1.0", default-features = false }
+hodox-cook = { version = "=0.1.0", default-features = false }
+hodox-bake = { version = "=0.1.0", default-features = false }
 verim = { version = "0.4.1", default-features = false }
 nara_sprite_anim = { version = "0.1.0", path = "crates/nara_sprite_anim", default-features = false }
 nara_animation = { version = "0.1.0", path = "crates/nara_animation" }
@@ -244,7 +248,7 @@ web-sys = "0.3.107"
 wesl = "=0.6.0"
 winit = { version = "=0.30.13", path = "vendor/winit" }
 pollster = "1.0"
-rapier2d = { version = "=0.36.1", default-features = false, features = ["dim2", "f32", "std", "enhanced-determinism"] }
+rapier2d = { version = "=0.36.1", default-features = false, features = ["dim2", "f32", "alloc", "enhanced-determinism"] }
 rapier3d = { version = "=0.36.1", default-features = false, features = ["dim3", "f32", "std", "enhanced-determinism"] }
 proc-macro-crate = "3.5"
 proc-macro2 = "1"
@@ -358,6 +362,8 @@ scene-hot-reload = ["scene-cook", "asset-watch", "nara_scene/hot-reload"]
 scene-cook = ["nara_test_support/scene-cook", "scene-authoring", "scene-cooked", "nara_scene/cook", "nara_animation/cook", "nara_sprite_anim?/authoring", "nara_render_2d?/animation-authoring", "nara_content?/cook", "asset-authoring"]
 content = ["runtime-core", "dep:nara_content", "nara_content/runtime", "nara_narrative?/localization"]
 ai = ["dep:nara_ai", "nara_ai/runtime", "nara_ai/cooked", "nara_dev_runtime?/ai"]
+ai-nav-2d = ["ai-spatial", "nav-2d", "nara_ai/nav-2d"]
+ai-nav-3d = ["ai-spatial", "nav-3d", "nara_ai/nav-3d"]
 ai-spatial = ["ai", "nara_ai/spatial"]
 ai-htn = ["ai", "nara_ai/htn"]
 ai-crowd = ["ai", "nara_ai/crowd"]
@@ -448,6 +454,10 @@ serde = [
     "nara_sprite_anim?/serde",
     "nara_window?/serde",
 ]
+
+[[test]]
+name = "hodox_gate_b"
+required-features = ["nav-bake-2d", "nav-bake-3d", "ai-nav-2d", "ai-nav-3d", "net-baryx-3d", "scene-cooked"]
 
 [[test]]
 name = "ai_net_pressure"

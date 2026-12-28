@@ -1690,3 +1690,116 @@ fn undersized_flow_after_grid_retain_preserves_ledger_and_publication() {
     step(&mut r, 2);
     assert_eq!(r.effects().len(), 1);
 }
+
+#[cfg(feature = "spatial")]
+#[test]
+fn portal_edits_preflight_the_whole_table_and_restore_both_fronts() {
+    use std::num::NonZeroU16;
+    let mut rt = simple();
+    let field = spatial(1);
+    let [a, b, c] = [0, 4, 8].map(|x| field.flow.local_to_cell(0, 0, x).unwrap());
+    rt.attach_spatial(field).unwrap();
+    let cost = NonZeroU16::MIN;
+    {
+        let mut edit = rt.edit_spatial(Tick(0)).unwrap();
+        edit.upsert_portal(a, c, NonZeroU16::new(4).unwrap())
+            .unwrap();
+        edit.upsert_portal(a, c, cost).unwrap();
+        edit.upsert_portal(c, b, cost).unwrap();
+        let revision = edit.flow.topology_revision();
+        assert!(edit.upsert_portal(b, c, cost).is_err());
+        assert!(edit.replace_portals([((a, a), cost)].into()).is_err());
+        assert_eq!(edit.flow.topology_revision(), revision);
+        assert_eq!(edit.flow.portals().len(), 2);
+        assert_eq!(edit.portals()[&(a, c)], cost);
+    }
+    step(&mut rt, 0);
+    step(&mut rt, 1);
+    let mut view = AiReadView::default();
+    view.cells.insert(AgentId(1), a);
+    let snapshot = AiSnapshot::capture(&rt).unwrap();
+    let lease = rt.checkpoint().unwrap();
+    for portable in [false, true] {
+        rt.edit_spatial(Tick(2))
+            .unwrap()
+            .remove_portal(a, c)
+            .unwrap();
+        assert_eq!(rt.spatial().unwrap().flow.portals().len(), 1);
+        if portable {
+            snapshot.restore(&mut rt).unwrap();
+        } else {
+            rt.restore(&lease).unwrap();
+        }
+        let field = rt.spatial().unwrap();
+        assert_eq!(field.portals().len(), 2);
+        assert_eq!(field.flow.portals().len(), 2);
+        assert_eq!(field.observe(AgentId(1), &view).unwrap().flow, [1., 0.]);
+        assert_eq!(
+            rt.checkpoint().unwrap().simulation_digest(),
+            lease.simulation_digest()
+        );
+    }
+}
+
+#[cfg(feature = "nav-2d")]
+#[test]
+fn planar_bridge_recovers_an_evicted_cursor_and_revokes_admission() {
+    use nara_app::{App, FixedTime};
+    use nara_nav::{
+        Nav2dPlugin, NavAreaId, NavMesh2dAsset, NavMesh2dQuery, OffMeshLink2d, OffMeshLinkPolicy::*,
+    };
+    let mut app = App::new();
+    app.add_plugins((Nav2dPlugin, AiPlugin, NavSpatialBridge2dPlugin))
+        .unwrap();
+    let mut rt = simple();
+    rt.attach_spatial(spatial(1)).unwrap();
+    rt.capture().unwrap();
+    let a = [1.5, 0.5].into();
+    let b = [8.5, 0.5].into();
+    let asset = NavMesh2dAsset::new(
+        vec![[0., 0.].into(), [16., 0.].into(), [0., 16.].into()],
+        vec![[0, 1, 2]],
+    )
+    .unwrap();
+    let mut query = NavMesh2dQuery::new(Arc::new(asset)).unwrap();
+    let id = query
+        .add_off_mesh_link(OffMeshLink2d {
+            start: a,
+            end: b,
+            max_snap_distance: 0.,
+            cost_multiplier: 1.,
+            bidirectional: true,
+            area: NavAreaId(0),
+            tag: 7,
+        })
+        .unwrap();
+    app.insert_resource(query)
+        .unwrap()
+        .insert_resource(rt)
+        .unwrap();
+    for (policy, count) in [(Open, 2), (DrainOnly, 0), (Open, 2), (Closed, 0)] {
+        let mut query = app.world_mut().unwrap().resource_mut::<NavMesh2dQuery>();
+        if policy == Closed {
+            for _ in 0..513 {
+                assert!(query.set_off_mesh_link_policy(id, DrainOnly));
+                assert!(query.set_off_mesh_link_policy(id, Open));
+            }
+        }
+        assert!(query.set_off_mesh_link_policy(id, policy));
+        let next = query.publications().back().unwrap().1 + 1;
+        app.step_fixed(FixedTime::DEFAULT_TIMESTEP).unwrap();
+        let s = app.world().resource::<AiRuntime>().spatial().unwrap();
+        assert_eq!(s.nav_pub_next_seq(), next);
+        assert_eq!(s.portals().len(), count);
+        assert_eq!(
+            s.flow
+                .traversal_cost(s.flow.local_to_cell(0, 15, 15).unwrap()),
+            Some(0)
+        );
+        assert_eq!(
+            s.flow
+                .traversal_cost(s.flow.local_to_cell(0, 0, 1).unwrap()),
+            Some(1)
+        );
+    }
+}

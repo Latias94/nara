@@ -16,6 +16,8 @@ pub struct NavStepMetrics<const D: usize> {
     pub searches_performed: usize,
     /// Other bodies tested against the exact avoidance range and height filters.
     pub avoidance_neighbors_tested: usize,
+    /// Solves that required a least-violating fallback this tick.
+    pub avoidance_infeasible: usize,
 }
 
 pub(crate) struct PhaseClock(TraceInstant);

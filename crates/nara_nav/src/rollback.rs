@@ -74,7 +74,7 @@ pub fn pin_asset_bindings(world: &mut World) {
 #[cfg(feature = "2d")]
 pub struct NavCheckpoint2d {
     config: Option<NavRepathConfig>,
-    query: Option<NavMesh2dQuery>,
+    query: Option<(NavMesh2dQuery, std::sync::Arc<hodox::NavSnapshot2d>)>,
     steering: Option<NavSteeringState2d>,
 }
 
@@ -106,14 +106,26 @@ impl NavCheckpoint2d {
         }
         Self {
             config: world.get_resource::<NavRepathConfig>().copied(),
-            query: world.get_resource::<NavMesh2dQuery>().cloned(),
+            query: world
+                .get_resource::<NavMesh2dQuery>()
+                .map(|q| (q.clone(), q.runtime.world.capture())),
             steering,
         }
     }
 
     pub fn restore(&self, world: &mut World) {
         restore_repath(world, self.config.as_ref());
-        restore(world, self.query.as_ref(), NavMesh2dQuery::checkpoint_eq);
+        restore(
+            world,
+            self.query.as_ref().map(|(q, _)| q),
+            NavMesh2dQuery::checkpoint_eq,
+        );
+        if let Some((host, snapshot)) = &self.query {
+            let mut q = world.resource_mut::<NavMesh2dQuery>();
+            let runtime = &mut nara_ecs::DetectChangesMut::bypass_change_detection(&mut q).runtime;
+            runtime.world.restore(snapshot);
+            runtime.history = host.runtime.history.clone();
+        }
         restore(world, self.steering.as_ref(), PartialEq::eq);
     }
 
@@ -153,10 +165,10 @@ impl NavCheckpoint2d {
 #[cfg(feature = "3d")]
 pub struct NavCheckpoint3d {
     config: Option<NavRepathConfig>,
-    query: Option<NavMesh3dQuery>,
+    query: Option<(NavMesh3dQuery, std::sync::Arc<hodox::NavSnapshot3d>)>,
     steering: Option<NavSteeringState3d>,
     origins: Option<ObstacleOrigins>,
-    tiled: Option<TiledNavMesh3d>,
+    tiled: Option<(TiledNavMesh3d, std::sync::Arc<hodox::NavSnapshot3d>)>,
     focus: Option<NavTileBakeFocus>,
     settings: Option<TiledNavMeshBakeSettings>,
 }
@@ -199,12 +211,14 @@ impl NavCheckpoint3d {
         }
         Self {
             config: world.get_resource::<NavRepathConfig>().copied(),
-            query: world.get_resource::<NavMesh3dQuery>().cloned(),
+            query: world
+                .get_resource::<NavMesh3dQuery>()
+                .map(|q| (q.clone(), q.runtime.world.capture())),
             steering,
             origins,
             tiled: world
                 .get_resource::<TiledNavMesh3d>()
-                .map(TiledNavMesh3d::checkpoint_clone),
+                .map(|grid| (grid.checkpoint_clone(), grid.runtime.world.capture())),
             focus: world.get_resource::<NavTileBakeFocus>().copied(),
             settings: world.get_resource::<TiledNavMeshBakeSettings>().copied(),
         }
@@ -212,11 +226,21 @@ impl NavCheckpoint3d {
 
     pub fn restore(&self, world: &mut World) {
         restore_repath(world, self.config.as_ref());
-        restore(world, self.query.as_ref(), NavMesh3dQuery::checkpoint_eq);
+        restore(
+            world,
+            self.query.as_ref().map(|(q, _)| q),
+            NavMesh3dQuery::checkpoint_eq,
+        );
+        if let Some((host, snapshot)) = &self.query {
+            let mut q = world.resource_mut::<NavMesh3dQuery>();
+            let runtime = &mut nara_ecs::DetectChangesMut::bypass_change_detection(&mut q).runtime;
+            runtime.world.restore(snapshot);
+            runtime.history = host.runtime.history.clone();
+        }
         restore(world, self.steering.as_ref(), PartialEq::eq);
         restore(world, self.origins.as_ref(), PartialEq::eq);
-        if let Some(tiled) = &self.tiled {
-            tiled.restore_checkpoint(world);
+        if let Some((tiled, snapshot)) = &self.tiled {
+            tiled.restore_checkpoint(world, snapshot);
         } else {
             world.remove_resource::<TiledNavMesh3d>();
         }
@@ -393,5 +417,18 @@ pub(crate) fn dvec3(digest: &mut CanonicalDigest, value: glam::DVec3) -> DigestR
     for value in value.to_array() {
         digest.push_f64(value)?;
     }
+    Ok(())
+}
+
+pub(crate) fn surface_key(
+    digest: &mut CanonicalDigest,
+    key: hodox::identity::SurfaceKey,
+) -> DigestResult {
+    digest.push_u64(key.island.0);
+    digest.push_u64(key.incarnation.0);
+    digest.push_u32(key.tile.0 as u32);
+    digest.push_u32(key.tile.1 as u32);
+    digest.push_u32(key.sheet.0);
+    digest.push_u64(key.face.0);
     Ok(())
 }

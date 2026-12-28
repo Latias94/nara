@@ -1,0 +1,268 @@
+use super::*;
+use nara_core::Vec2;
+
+#[test]
+fn retained_location_stops_at_a_zero_gap_wall_even_on_the_next_tick() {
+    let vertices = [Vec2::ZERO, Vec2::X, Vec2::Y, Vec2::Y, Vec2::X, Vec2::ONE];
+    let mesh = NavMesh2dAsset::new(vertices.to_vec(), vec![[0, 1, 2], [3, 4, 5]]).unwrap();
+    let nav = NavMesh2dQuery::new(Arc::new(mesh)).unwrap();
+    let filter = NavQueryFilter::default();
+    let start = DVec2::splat(0.75);
+    let goal = DVec2::splat(0.25);
+    let mut key = Some(nav.location(start, &filter).unwrap().key);
+    let departure = key;
+    let (wall, blocked) = nav.constrain_step(start, goal, &filter, &mut key).unwrap();
+    assert!(blocked);
+    assert_eq!(wall, DVec2::splat(0.5));
+    assert_eq!(key, departure);
+    assert_eq!(
+        nav.constrain_step(wall, goal, &filter, &mut key),
+        Some((wall, true))
+    );
+    assert_eq!(key, departure);
+}
+
+#[test]
+fn distant_shared_cuts_have_positive_area_and_reciprocal_portals() {
+    let origin = Vec2::new(16_777_216., 0.);
+    let floor = Arc::new(
+        NavMesh2dAsset::new(
+            vec![
+                origin,
+                origin + Vec2::X * 16.,
+                origin + Vec2::new(16., 8.),
+                origin + Vec2::Y * 8.,
+            ],
+            vec![[0, 1, 2], [0, 2, 3]],
+        )
+        .unwrap(),
+    );
+    // A width smaller than one published X step must survive clipping.
+    let center = origin.as_dvec2() + DVec2::new(8., 4.);
+    let ring = [(-0.25, -1.), (0.25, -1.), (0.25, 1.), (-0.25, 1.)]
+        .map(|(x, y)| center + DVec2::new(x, y));
+    let mesh = carve(&floor, &[ring.to_vec()]).unwrap();
+    let mut area = 0.;
+    for (face, triangle) in mesh.triangles().iter().enumerate() {
+        let [a, b, c] = triangle.map(|i| mesh.vertex(i));
+        let twice_area = orient(a, b, c);
+        assert!(twice_area > 0.);
+        area += twice_area * 0.5;
+        for (side, other) in mesh.portals(face as u32).iter().enumerate() {
+            let edge = 3 * face + side;
+            let [from, to] = mesh.edge(edge);
+            if let Some(other) = *other {
+                assert_eq!(mesh.portals((other / 3) as u32)[other % 3], Some(edge));
+                assert_eq!(mesh.edge(other), [to, from]);
+            } else {
+                let mid = ((from + to) * 0.5 - center).abs();
+                assert!(mid.x == 8. || mid.y == 4. || mid.x == 0.25 || mid.y == 1.);
+            }
+        }
+    }
+    assert!((area - 127.).abs() < 1e-8);
+}
+
+#[test]
+fn rebased_precise_mesh_preserves_double_precision_vertices_during_carve() {
+    for (shift, base_quad, obstacle_half) in [
+        // At 16_777_216.0, f32 ULP is 2.0 so [0.25..1.75] collapses in f32 while
+        // `NavMesh2dAsset::precise` retains exact DVec2 geometry.
+        (
+            DVec2::new(16_777_216., 16_777_216.),
+            [
+                Vec2::new(0.25, 0.25),
+                Vec2::new(1.75, 0.25),
+                Vec2::new(1.75, 1.75),
+                Vec2::new(0.25, 1.75),
+            ],
+            DVec2::splat(0.25),
+        ),
+        // At 1.5e6+, sub-ULP fractional vertices diverge between f32 and precise DVec2.
+        (
+            DVec2::new(1_500_000., -2_000_000.),
+            [
+                Vec2::new(0.01, 0.02),
+                Vec2::new(4.01, 0.02),
+                Vec2::new(4.01, 2.02),
+                Vec2::new(0.01, 2.02),
+            ],
+            DVec2::new(0.5, 0.25),
+        ),
+    ] {
+        let mut floor =
+            NavMesh2dAsset::new(base_quad.to_vec(), vec![[0, 1, 2], [0, 2, 3]]).unwrap();
+        floor.translate_origin(shift);
+        // Confirm f32 vertices actually lost precision compared to `vertex(i)`.
+        assert_ne!(floor.vertices()[0].as_dvec2(), floor.vertex(0));
+        let floor = Arc::new(floor);
+
+        let min = floor.vertex(0);
+        let max = floor.vertex(2);
+        let center = (min + max) * 0.5;
+        let ring = [
+            DVec2::new(-obstacle_half.x, -obstacle_half.y),
+            DVec2::new(obstacle_half.x, -obstacle_half.y),
+            DVec2::new(obstacle_half.x, obstacle_half.y),
+            DVec2::new(-obstacle_half.x, obstacle_half.y),
+        ]
+        .map(|offset| center + offset);
+
+        let carved = carve(&floor, &[ring.to_vec()]).expect("precise carve must succeed");
+        for i in 0..4u32 {
+            assert_eq!(carved.vertex(i), floor.vertex(i));
+        }
+        let mut area = 0.;
+        for (face, triangle) in carved.triangles().iter().enumerate() {
+            let [a, b, c] = triangle.map(|i| carved.vertex(i));
+            let twice_area = orient(a, b, c);
+            assert!(twice_area > 0., "degenerate or inverted face {face}");
+            area += twice_area * 0.5;
+            for (side, other) in carved.portals(face as u32).iter().enumerate() {
+                let edge = 3 * face + side;
+                let [from, to] = carved.edge(edge);
+                if let Some(other) = *other {
+                    assert_eq!(carved.portals((other / 3) as u32)[other % 3], Some(edge));
+                    assert_eq!(carved.edge(other), [to, from]);
+                }
+            }
+        }
+        let floor_area = (max.x - min.x) * (max.y - min.y);
+        let hole_area = (2. * obstacle_half.x) * (2. * obstacle_half.y);
+        assert!(
+            (area - (floor_area - hole_area)).abs() < 1e-8,
+            "area={area}, expected={}",
+            floor_area - hole_area
+        );
+
+        // Chaining a second carve onto an already-precise carved mesh preserves precision too.
+        let corner_center = min + DVec2::splat(0.125);
+        let corner_ring = [(-0.05, -0.05), (0.05, -0.05), (0.05, 0.05), (-0.05, 0.05)]
+            .map(|(x, y)| corner_center + DVec2::new(x, y));
+        let carved_twice = carve(&carved, &[corner_ring.to_vec()]).expect("chained precise carve");
+        let second_area: f64 = carved_twice
+            .triangles()
+            .iter()
+            .map(|tri| {
+                let [a, b, c] = tri.map(|i| carved_twice.vertex(i));
+                orient(a, b, c) * 0.5
+            })
+            .sum();
+        assert!((second_area - (floor_area - hole_area - 0.01)).abs() < 1e-8);
+    }
+}
+use crate::orient_2d as orient;
+
+// Inspect the actual replacement's reciprocal edges and preserve the producer's
+// original vertex numbering for the chained precision checks.
+struct Cut {
+    tile: Arc<hodox::NavTile2d>,
+    base: Arc<hodox::NavTile2d>,
+    blockers: Vec<hodox::CarvePolygon2d>,
+    vertices: Vec<DVec2>,
+    triangles: Vec<[u32; 3]>,
+}
+impl Cut {
+    fn triangles(&self) -> &[[u32; 3]] {
+        &self.triangles
+    }
+    fn vertex(&self, i: u32) -> DVec2 {
+        self.vertices[i as usize]
+    }
+    fn edge(&self, e: usize) -> [DVec2; 2] {
+        [e % 3, (e + 1) % 3].map(|i| self.vertex(self.triangles[e / 3][i]))
+    }
+    fn portals(&self, face: u32) -> [Option<usize>; 3] {
+        self.tile.opposite()[face as usize].map(|p| p.map(|x| x as usize))
+    }
+}
+trait Source {
+    fn base(&self) -> Arc<hodox::NavTile2d>;
+    fn blockers(&self) -> Vec<hodox::CarvePolygon2d> {
+        Vec::new()
+    }
+}
+impl Source for Arc<NavMesh2dAsset> {
+    fn base(&self) -> Arc<hodox::NavTile2d> {
+        let vertices = (0..self.vertices().len() as u32)
+            .map(|i| to_h(self.vertex(i)))
+            .collect::<Vec<_>>();
+        let areas = vec![hodox::filter::NavAreaId::new(0).unwrap(); self.triangles().len()];
+        Arc::new(
+            hodox::NavTile2d::new(
+                vertices,
+                self.triangles().to_vec(),
+                areas,
+                self.agent_profile(),
+                self.wall_clearance(),
+            )
+            .unwrap(),
+        )
+    }
+}
+impl Source for Cut {
+    fn base(&self) -> Arc<hodox::NavTile2d> {
+        self.base.clone()
+    }
+    fn blockers(&self) -> Vec<hodox::CarvePolygon2d> {
+        self.blockers.clone()
+    }
+}
+fn carve(input: &impl Source, rings: &[Vec<DVec2>]) -> Result<Cut, hodox::CarveError> {
+    let base = input.base();
+    let mut vertices = base
+        .vertices()
+        .iter()
+        .copied()
+        .map(from_h)
+        .collect::<Vec<_>>();
+    // Normalize the fixture's rectangular source frame so the common diagonal
+    // has exactly representable intersections even for sub-ULP translated inputs.
+    let origin = vertices[0];
+    let size = vertices[2] - origin;
+    let normalized = |p: DVec2| to_h((p - origin) / size);
+    let local = Arc::new(
+        hodox::NavTile2d::new(
+            vertices.iter().copied().map(normalized).collect::<Vec<_>>(),
+            base.triangles(),
+            base.areas(),
+            base.profile(),
+            base.wall_convention(),
+        )
+        .unwrap(),
+    );
+    let mut polygons = input.blockers();
+    for ring in rings {
+        polygons.push(hodox::CarvePolygon2d::new(
+            ring.iter().copied().map(normalized).collect::<Vec<_>>(),
+        )?);
+    }
+    let hodox::TileReplacement::Surface { tile, .. } =
+        hodox::carve_tile_with_polygons(&local, [], &polygons, Default::default())?
+    else {
+        panic!("expected cut surface")
+    };
+    let indices: Vec<_> = tile
+        .vertices()
+        .iter()
+        .map(|&p| {
+            let p = origin + from_h(p) * size;
+            vertices.iter().position(|v| *v == p).unwrap_or_else(|| {
+                vertices.push(p);
+                vertices.len() - 1
+            }) as u32
+        })
+        .collect();
+    let triangles = tile
+        .triangles()
+        .iter()
+        .map(|tri| tri.map(|v| indices[v as usize]))
+        .collect();
+    Ok(Cut {
+        tile,
+        vertices,
+        triangles,
+        base,
+        blockers: polygons,
+    })
+}

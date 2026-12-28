@@ -1,3 +1,5 @@
+#![forbid(unsafe_code)]
+
 //! Navigation mesh construction for Cook, authoring tools, and applications that bake at runtime.
 //!
 //! Enable `2d` for contour and tilemap baking, `3d` for standalone and tiled Recast, or

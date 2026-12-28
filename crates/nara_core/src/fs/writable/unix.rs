@@ -36,7 +36,17 @@ pub(in crate::fs) fn cache_file(parent: &File, name: &str, access: FileAccess) -
     } else {
         Mode::RUSR | Mode::WUSR
     };
-    let file = File::from(openat(parent, name, READ_FLAGS | flags, mode).map_err(open_error)?);
+    let opened = openat(parent, name, READ_FLAGS | flags, mode);
+    // On macOS two writers racing to create the same lock can see ENOENT
+    // on the losing openat. Only accept an existing file on the second open.
+    #[cfg(target_os = "macos")]
+    let opened = match opened {
+        Err(rustix::io::Errno::NOENT) if access == FileAccess::Lock => {
+            openat(parent, name, READ_FLAGS | OFlags::RDWR, Mode::empty())
+        }
+        result => result,
+    };
+    let file = File::from(opened.map_err(open_error)?);
     if !file.metadata()?.is_file() {
         return Err(link_error());
     }

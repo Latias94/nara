@@ -1,0 +1,256 @@
+use super::*;
+use crate::{repath::*, traversal::*};
+macro_rules! newtypes {
+    ($($t:ty),+) => {$(
+        impl Wire for $t {
+            fn write(&self,w:&mut Writer)->Result<()> { w.put(&self.0) }
+            fn read(r:&mut Reader<'_>)->Result<Self> { Ok(Self(r.get()?)) }
+        }
+    )+};
+}
+newtypes!(
+    NavAreaMask,
+    id::IslandId,
+    id::ObstacleId,
+    id::IslandIncarnation,
+    id::SurfaceSheetId,
+    id::LogicalFaceId,
+    id::OffMeshLinkId,
+    id::TopologyRevision,
+    id::AdmissionRevision,
+    id::PoseRevision
+);
+impl Wire for NavAreaId {
+    fn write(&self, w: &mut Writer) -> Result<()> {
+        w.put(&self.0)
+    }
+    fn read(r: &mut Reader<'_>) -> Result<Self> {
+        let a = r.get::<u8>()?;
+        check(a < 64)?;
+        Ok(Self(a))
+    }
+}
+impl Wire for id::TileCoord {
+    fn write(&self, w: &mut Writer) -> Result<()> {
+        w.put(&(self.0, self.1))
+    }
+    fn read(r: &mut Reader<'_>) -> Result<Self> {
+        Ok(Self(r.get()?, r.get()?))
+    }
+}
+record!(id::SurfaceKey, island, incarnation, tile, sheet, face);
+record!(
+    hodox::NavChangeSet,
+    admission,
+    topology,
+    pose,
+    moved,
+    tile_keys,
+    tiles,
+    links
+);
+record!(NavRepathConfig, searches_per_tick);
+record!(RepathPolicy, area_mask, max_snap_distance, auto_repath);
+impl Wire for NavQueryFilter {
+    fn write(&self, w: &mut Writer) -> Result<()> {
+        w.put(&self.area_mask)?;
+        w.put(&self.overrides)
+    }
+    fn read(r: &mut Reader<'_>) -> Result<Self> {
+        let mut f = Self {
+            area_mask: r.get()?,
+            ..Default::default()
+        };
+        for i in 0..64 {
+            if let Some(cost) = r.get()? {
+                f.set_area_cost(NavAreaId(i), cost).map_err(|_| Invalid)?
+            }
+        }
+        Ok(f)
+    }
+}
+impl Wire for id::AgentProfile {
+    fn write(&self, w: &mut Writer) -> Result<()> {
+        w.put(&[
+            self.radius(),
+            self.height(),
+            self.max_climb(),
+            self.max_slope_rad(),
+        ])
+    }
+    fn read(r: &mut Reader<'_>) -> Result<Self> {
+        Self::new(r.get()?, r.get()?, r.get()?, r.get()?).ok_or(Invalid)
+    }
+}
+macro_rules! vector {
+    ($($t:ty),+) => {$(
+        impl Wire for $t {
+            fn write(&self,w:&mut Writer)->Result<()> { w.put(&self.to_array()) }
+            fn read(r:&mut Reader<'_>)->Result<Self> { Ok(Self::from_array(r.get()?)) }
+        }
+    )+};
+}
+vector!(
+    glam::Vec2,
+    glam::DVec2,
+    glam::Vec3,
+    glam::DVec3,
+    hodox::verim::DVec2,
+    hodox::verim::DVec3
+);
+record!(hodox::verim::Vec3, x, y, z);
+// Wire order is independent of Rust discriminants.
+macro_rules! tags {
+    ($t:ty, $($v:ident),+) => {
+        impl Wire for $t {
+            fn write(&self, w:&mut Writer)->Result<()> {
+                let values = [$(Self::$v),+];
+                w.put(&(values.iter().position(|v|v==self).ok_or(Invalid)? as u8))
+            }
+            fn read(r:&mut Reader<'_>)->Result<Self> {
+                [$(Self::$v),+].get(r.get::<u8>()? as usize).copied().ok_or(Invalid)
+            }
+        }
+    };
+}
+tags!(
+    NavTraversalKind,
+    Linear,
+    Jump,
+    Ladder,
+    MovingPlatform,
+    External
+);
+tags!(MotionMode, Manual, Velocity, Transform);
+tags!(OffMeshLinkPolicy, Open, DrainOnly, Closed);
+tags!(hodox::filter::OffMeshLinkPolicy, Open, DrainOnly, Closed);
+impl Wire for PathOutcome {
+    fn write(&self, w: &mut Writer) -> Result<()> {
+        w.put(&self.digest_tag())
+    }
+    fn read(r: &mut Reader<'_>) -> Result<Self> {
+        [
+            Self::Complete,
+            Self::Partial,
+            Self::Invalidated { was_partial: false },
+            Self::Invalidated { was_partial: true },
+            Self::Unreachable,
+        ]
+        .get(r.get::<u8>()? as usize)
+        .copied()
+        .ok_or(Invalid)
+    }
+}
+impl Wire for Priority {
+    fn write(&self, w: &mut Writer) -> Result<()> {
+        match self {
+            Self::Initial => w.put(&0u8),
+            Self::Serviced(t, i) | Self::Deferred(t, i) => {
+                w.put(&(1 + u8::from(matches!(self, Self::Deferred(..)))))?;
+                w.put(&(*t, *i))
+            }
+        }
+    }
+    fn read(r: &mut Reader<'_>) -> Result<Self> {
+        match r.get::<u8>()? {
+            0 => Ok(Self::Initial),
+            1 => Ok(Self::Serviced(r.get()?, r.get()?)),
+            2 => Ok(Self::Deferred(r.get()?, r.get()?)),
+            _ => Err(Invalid),
+        }
+    }
+}
+impl Wire for RepathBudget {
+    fn write(&self, w: &mut Writer) -> Result<()> {
+        w.put(&self.tick)?;
+        w.put(&self.config)?;
+        w.put(&self.attempts)?;
+        w.rows(&self.history)
+    }
+    fn read(r: &mut Reader<'_>) -> Result<Self> {
+        Ok(Self {
+            tick: r.get()?,
+            config: r.get()?,
+            attempts: r.get()?,
+            history: r.rows()?,
+        })
+    }
+}
+impl<V: Wire> Wire for NavLinkAnchor<V> {
+    fn write(&self, w: &mut Writer) -> Result<()> {
+        match self {
+            Self::World(p) => {
+                w.put(&false)?;
+                w.put(p)
+            }
+            Self::EntityLocal { entity, offset } => {
+                w.put(&true)?;
+                w.put(entity)?;
+                w.put(offset)
+            }
+        }
+    }
+    fn read(r: &mut Reader<'_>) -> Result<Self> {
+        Ok(if r.get()? {
+            Self::EntityLocal {
+                entity: r.get()?,
+                offset: r.get()?,
+            }
+        } else {
+            Self::World(r.get()?)
+        })
+    }
+}
+macro_rules! dimension {
+    ($state:ty, $v:ty, $p:ty, $retreat:ty) => {
+        impl Wire for $state {
+            fn write(&self, w: &mut Writer) -> Result<()> {
+                w.put(&self.budget)?;
+                w.rows(&self.previous)
+            }
+            fn read(r: &mut Reader<'_>) -> Result<Self> {
+                Ok(Self { budget: r.get()?, previous: r.rows()? })
+            }
+        }
+        record!(Retreat<$retreat>, anchor, last_position);
+        record!(LinkMotion<$p>, anchors, last, kind, revision, ready);
+        record!(ActiveOffMeshLink<$v>, id, start, end, progress, tag, area);
+        record!(Resumed<$v, $p>, link, reverse, kind, ready, external_pose, bound,
+            pending_pose, launch, start, end, after_exit);
+    };
+}
+#[cfg(feature = "2d")]
+dimension!(NavSteeringState2d, glam::Vec2, glam::DVec2, glam::Vec2);
+#[cfg(feature = "3d")]
+dimension!(NavSteeringState3d, glam::Vec3, glam::DVec3, glam::DVec3);
+#[cfg(feature = "3d")]
+newtypes!(NavTileBakeFocus);
+#[cfg(feature = "3d")]
+record!(
+    TiledNavMeshBakeSettings,
+    max_concurrent_bakes,
+    max_dispatches_per_frame,
+    deterministic,
+    obstacle_change_epsilon
+);
+#[cfg(feature = "3d")]
+record!(
+    OffMeshLink3d,
+    start,
+    end,
+    bidirectional,
+    cost_multiplier,
+    area,
+    tag
+);
+#[cfg(feature = "2d")]
+record!(
+    OffMeshLink2d,
+    start,
+    end,
+    bidirectional,
+    cost_multiplier,
+    max_snap_distance,
+    area,
+    tag
+);

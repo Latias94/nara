@@ -177,6 +177,37 @@ mod two_d {
     }
 
     #[test]
+    fn digest_distinguishes_obstacle_flags_padding_and_geometry_before_a_tick() {
+        let mut app = app_with_nav(Nav2dPlugin);
+        let base = NavObstacle2d::rectangle(Vec2::ONE);
+        let entity = app.world_mut().unwrap().spawn(base).id();
+        let mut runner = RollbackWorldRunner::new(app).unwrap();
+        let mut digests = Vec::new();
+        for obstacle in [
+            base,
+            base.with_avoid(false),
+            base.with_carve(true),
+            base.with_padding(0.25),
+            NavObstacle2d::rectangle(Vec2::new(1., 2.)),
+            NavObstacle2d::polygon(&[Vec2::ZERO, Vec2::X, Vec2::Y]).unwrap(),
+            NavObstacle2d::polygon(&[Vec2::ZERO, Vec2::X, Vec2::Y * 2.]).unwrap(),
+        ] {
+            runner
+                .app_mut()
+                .world_mut()
+                .unwrap()
+                .entity_mut(entity)
+                .insert(obstacle);
+            let digest = runner.canonical_digest().unwrap();
+            assert!(
+                !digests.contains(&digest),
+                "indistinguishable obstacle {obstacle:?}"
+            );
+            digests.push(digest);
+        }
+    }
+
+    #[test]
     fn digest_distinguishes_parents_with_identical_spatial_state() {
         let mut app = app_with_nav(Nav2dPlugin);
         let world = app.world_mut().unwrap();

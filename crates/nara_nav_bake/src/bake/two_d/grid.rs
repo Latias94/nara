@@ -33,15 +33,10 @@ pub(super) fn check_size(width: usize, height: usize) -> Result<(), NavBake2dErr
 pub(super) fn extract(
     columns: &[f32],
     rows: &[f32],
-    is_filled: impl Fn(usize, usize) -> bool,
+    at: impl Fn(usize, usize) -> bool,
 ) -> Result<Rings, NavBake2dError> {
     let width = columns.len() - 1;
     let height = rows.len() - 1;
-    let filled: Vec<_> = (0..height)
-        .flat_map(|row| (0..width).map(move |column| (column, row)))
-        .map(|(column, row)| is_filled(column, row))
-        .collect();
-    let at = |column, row| filled[row * width + column];
     let mut boundary = BTreeSet::<Segment>::new();
     for row in 0..height {
         for column in 0..width {
