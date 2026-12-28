@@ -47,6 +47,7 @@ fn seat_reset_precedes_edges_and_does_not_restore_coyote_time() {
     state.interactions.holds.insert(
         SEAT,
         InteractionHold {
+            template_id: "station".into(),
             seat: SEAT,
             actor: a,
             target: b.entity,
@@ -133,7 +134,7 @@ fn overflow_is_atomic_and_actor_ttl_cannot_cross_respawn() {
 }
 
 #[test]
-fn exact_facing_beats_distance_and_ties_use_stable_identity_after_filtering() {
+fn distance_beats_exact_facing_and_ties_use_stable_identity_after_filtering() {
     let catalog = sample_catalog_asset();
     let mut state = sample_gameplay_state();
     let keys: Vec<_> = state.actors.keys().copied().collect();
@@ -149,6 +150,8 @@ fn exact_facing_beats_distance_and_ties_use_stable_identity_after_filtering() {
             .prompts[0]
             .target
     };
+    assert_eq!(focus(&state, &frame), a);
+    frame.candidates[1] = station(a, 0, 4);
     assert_eq!(focus(&state, &frame), b);
     frame.candidates[1] = station(a, 4, 0);
     assert_eq!(focus(&state, &frame), a);

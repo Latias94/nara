@@ -1,8 +1,7 @@
 use crate::{
-    AbilityId, ActionId, ActionTick, ActorKey, AttackId, AttributeDelta, CatalogDigest,
-    CollisionMask, DamageSpec, EffectId, EffectInstanceId, FacingQ15, GameplayEntityKey,
-    GameplayValue, HitKey, HitShape, InputSeatId, InputToken, InteractableTemplateId, Position3,
-    SimTick, TagId, TagSource, TickSpan,
+    AbilityId, ActionId, ActorKey, AttackId, AttributeDelta, CollisionMask, DamageSpec, EffectId,
+    EffectInstanceId, FacingQ15, GameplayEntityKey, GameplayValue, HitKey, HitShape, InputSeatId,
+    InputToken, InteractableTemplateId, Position3, SimTick, TagId, TagSource, TickSpan,
 };
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -80,19 +79,6 @@ pub struct TransitionRequest {
     pub actor: ActorKey,
     pub ability_id: AbilityId,
     pub input_token: Option<InputToken>,
-}
-
-#[derive(Debug, Clone, PartialEq, Eq)]
-pub struct TransitionPlan {
-    /// Commit must recheck every identity and clock captured during planning.
-    pub sim_tick: SimTick,
-    pub actor: ActorKey,
-    pub actor_revision: u64,
-    pub active_attack: Option<AttackId>,
-    pub cursor: ActionTick,
-    pub input_token: Option<InputToken>,
-    pub catalog_digest: CatalogDigest,
-    pub ability_id: AbilityId,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]

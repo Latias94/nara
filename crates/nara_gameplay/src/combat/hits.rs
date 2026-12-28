@@ -54,14 +54,15 @@ fn actor(state: &GameplayState, key: ActorKey) -> Result<&GameplayActor, Gamepla
         .get(&key)
         .ok_or(GameplayError::UnknownActor(key))
 }
-// Sweeps may originate outside the ability timeline. A completed local
-// activation must never regain its hit keys through a late projection.
-fn stale(combat: &CombatState, attack: AttackId) -> bool {
-    match &combat.active_attack {
-        Some(a) => a.id != attack,
-        None => {
-            combat.activation_serial != 0 && attack.activation_serial <= combat.activation_serial
-        }
+pub(crate) fn owns_attack(combat: &CombatState, attack: AttackId) -> bool {
+    match attack.source {
+        AttackSource::Local => combat
+            .active_attack
+            .as_ref()
+            .is_some_and(|a| a.id == attack),
+        AttackSource::External => combat
+            .retired_external_through
+            .is_none_or(|n| attack.activation_serial > n),
     }
 }
 
@@ -97,9 +98,7 @@ pub fn retire_sweeps_through(
         .actors
         .get_mut(&through.actor)
         .ok_or(GameplayError::UnknownActor(through.actor))?;
-    if actor.combat.active_attack.is_some()
-        || through.activation_serial <= actor.combat.activation_serial
-    {
+    if through.source != AttackSource::External || !owns_attack(&actor.combat, through) {
         return Err(GameplayError::StaleRevision);
     }
     let revision = actor
@@ -108,11 +107,11 @@ pub fn retire_sweeps_through(
         .ok_or(GameplayError::Overflow)?;
     sim::bump(&mut state.revision)?;
     actor.revision = revision;
-    actor.combat.activation_serial = through.activation_serial;
-    actor
-        .combat
-        .consumed_hits
-        .retain(|h| h.attack.activation_serial > through.activation_serial);
+    actor.combat.retired_external_through = Some(through.activation_serial);
+    actor.combat.consumed_hits.retain(|h| {
+        h.attack.source == AttackSource::Local
+            || h.attack.activation_serial > through.activation_serial
+    });
     Ok(())
 }
 
@@ -138,68 +137,112 @@ pub fn sample_with_frozen(
     frame: &CombatFrame,
     frozen: &BTreeSet<ActorKey>,
 ) -> Result<HitBatch, GameplayError> {
-    sim::validate_binding(catalog, state)?;
-    let mut hits = BTreeMap::new();
-    let mut contact = |key: HitKey, damage: &DamageSpec| -> Result<(), GameplayError> {
-        let source = actor(state, key.attack.actor)?;
-        let target = actor(state, key.target)?;
-        if frozen.contains(&source.key)
-            || source.key == target.key
-            || source.combat.consumed_hits.contains(&key)
-        {
-            return Ok(());
-        }
-        if stale(&source.combat, key.attack) {
-            return Err(GameplayError::StaleRevision);
-        }
-        let (invuln, armor) = defenses(catalog, &target.combat)?;
-        if invuln {
-            return Ok(());
-        }
-        if damage.amount < GameplayValue::ZERO {
-            return Err(GameplayError::InvalidRange);
-        }
-        if catalog.attribute(&damage.attribute_id).is_none()
-            || damage.effects.iter().any(|e| catalog.effect(e).is_none())
-        {
-            return Err(GameplayError::InvalidState);
-        }
-        let hit = ResolvedHit {
-            key,
-            attribute_id: damage.attribute_id.clone(),
-            damage: damage.amount,
-            stagger: if armor { TickSpan(0) } else { damage.stagger },
-            attacker_hitstop: damage.attacker_hitstop,
-            target_hitstop: damage.target_hitstop,
-            effects: damage.effects.clone(),
-        };
-        // One pulse has one payload, even if multiple shapes or sweeps confirm it.
-        match hits.entry(key) {
-            std::collections::btree_map::Entry::Vacant(slot) => {
-                slot.insert(hit);
-            }
-            std::collections::btree_map::Entry::Occupied(slot) if slot.get() != &hit => {
-                return Err(GameplayError::InvalidState);
-            }
-            _ => (),
-        }
-        sim::limit(
-            "hits",
-            GameplayLimits::MAX.max_mutations_per_tick,
-            hits.len(),
-        )
-    };
-    for hurt in &frame.hurtboxes {
-        actor(state, hurt.actor)?;
-        hurt.shape.validate()?;
+    for count in [
+        frame.hitboxes.len(),
+        frame.hurtboxes.len(),
+        frame.contacts.len(),
+    ] {
+        sim::limit("frame records", GameplayLimits::MAX.max_records, count)?;
     }
-    for hit in &frame.hitboxes {
-        actor(state, hit.attack.actor)?;
-        hit.shape.validate()?;
-        if frozen.contains(&hit.attack.actor) {
+    sample(
+        catalog,
+        state,
+        &Projections::new(frame),
+        frozen,
+        GameplayLimits::MAX.max_mutations_per_tick,
+    )
+}
+
+pub(super) struct Strike<'a> {
+    pub attack: AttackId,
+    pub group: HitGroupId,
+    pub pulse: u32,
+    pub shape: HitShape,
+    pub mask: CollisionMask,
+    pub damage: &'a DamageSpec,
+}
+pub(crate) struct Projections<'a> {
+    pub(super) origins: &'a [(ActorKey, Position3)],
+    pub(super) hitboxes: Vec<Strike<'a>>,
+    pub(super) hurtboxes: Vec<HurtboxProjection>,
+    contacts: &'a [HitContactProjection],
+}
+impl<'a> Projections<'a> {
+    pub(crate) fn new(frame: &'a CombatFrame) -> Self {
+        Self {
+            origins: &frame.origins,
+            contacts: &frame.contacts,
+            hurtboxes: frame.hurtboxes.clone(),
+            hitboxes: frame
+                .hitboxes
+                .iter()
+                .map(|h| Strike {
+                    attack: h.attack,
+                    group: h.group,
+                    pulse: h.pulse,
+                    shape: h.shape,
+                    mask: h.mask,
+                    damage: &h.damage,
+                })
+                .collect(),
+        }
+    }
+}
+
+fn x_interval(shape: HitShape) -> Result<(i64, i64), GameplayError> {
+    shape.validate()?;
+    let round = |x: SpatialUnits, r: SpatialUnits| {
+        let x = i64::from(x.raw());
+        let r = i64::from(r.raw());
+        (x - r, x + r)
+    };
+    let bounds = |lo: SpatialUnits, hi: SpatialUnits| (i64::from(lo.raw()), i64::from(hi.raw()));
+    Ok(match shape {
+        HitShape::TwoD(HitShape2d::Circle { center, radius }) => round(center.x, radius),
+        HitShape::ThreeD(HitShape3d::Sphere { center, radius }) => round(center.x, radius),
+        HitShape::TwoD(HitShape2d::Aabb { min, max }) => bounds(min.x, max.x),
+        HitShape::ThreeD(HitShape3d::Aabb { min, max }) => bounds(min.x, max.x),
+    })
+}
+
+fn sweep<'a>(
+    state: &GameplayState,
+    frame: &Projections<'a>,
+    frozen: &BTreeSet<ActorKey>,
+    mut contact: impl FnMut(HitKey, &'a DamageSpec) -> Result<(), GameplayError>,
+) -> Result<(), GameplayError> {
+    let mut endpoints = Vec::new();
+    for (i, h) in frame.hurtboxes.iter().enumerate() {
+        actor(state, h.actor)?;
+        let (lo, hi) = x_interval(h.shape)?;
+        endpoints.extend([(lo, false, 0, i), (hi, true, 0, i)]);
+    }
+    for (i, h) in frame.hitboxes.iter().enumerate() {
+        actor(state, h.attack.actor)?;
+        let (lo, hi) = x_interval(h.shape)?;
+        if !frozen.contains(&h.attack.actor) {
+            endpoints.extend([(lo, false, 1, i), (hi, true, 1, i)]);
+        }
+    }
+    // Starts precede ends at the same coordinate, so touching counts exactly once.
+    endpoints.sort_unstable();
+    let mut open = [BTreeSet::new(), BTreeSet::new()];
+    let mut pairs = 0;
+    for (_, end, side, i) in endpoints {
+        if end {
+            open[side].remove(&i);
             continue;
         }
-        for hurt in &frame.hurtboxes {
+        pairs += open[1 - side].len();
+        sim::limit(
+            "collision pairs",
+            GameplayLimits::MAX.max_collision_pairs,
+            pairs,
+        )?;
+        for &j in &open[1 - side] {
+            let (hit, hurt) = if side == 1 { (i, j) } else { (j, i) };
+            let hit = &frame.hitboxes[hit];
+            let hurt = &frame.hurtboxes[hurt];
             if hit.mask.overlaps(hurt.mask) && hit.shape.intersects(hurt.shape)? {
                 contact(
                     HitKey {
@@ -208,126 +251,160 @@ pub fn sample_with_frozen(
                         pulse: hit.pulse,
                         target: hurt.actor,
                     },
-                    &hit.damage,
+                    hit.damage,
                 )?;
             }
         }
+        open[side].insert(i);
     }
-    for c in &frame.contacts {
-        contact(c.key, &c.damage)?;
-    }
-    Ok(HitBatch {
-        hits: hits.into_values().collect(),
-    })
+    Ok(())
 }
 
-fn resolve(
-    catalog: Option<&GameplayCatalogAsset>,
-    state: &mut GameplayState,
-    batch: &HitBatch,
-    output: &mut GameplayTickOutput,
-) -> Result<(), GameplayError> {
-    sim::limit(
-        "hits",
-        GameplayLimits::MAX.max_mutations_per_tick,
-        batch.hits.len(),
-    )?;
-    let mut ordered: Vec<_> = batch.hits.iter().collect();
-    ordered.sort_unstable_by_key(|h| h.key);
-    if ordered
-        .windows(2)
-        .any(|pair| pair[0].key == pair[1].key && pair[0] != pair[1])
-    {
-        return Err(GameplayError::InvalidState);
-    }
-    let mut ledger_size: usize = state
-        .actors
-        .values()
-        .map(|a| a.combat.consumed_hits.len())
-        .sum();
-    for hit in ordered {
-        let key = hit.key;
+fn sample<'a>(
+    catalog: &GameplayCatalogAsset,
+    state: &GameplayState,
+    frame: &Projections<'a>,
+    frozen: &BTreeSet<ActorKey>,
+    remaining: usize,
+) -> Result<HitBatch, GameplayError> {
+    use std::sync::Arc;
+    sim::validate_binding(catalog, state)?;
+    let mut hits = BTreeMap::new();
+    let mut work = 0usize;
+    let mut contact = |key: HitKey, damage: &'a DamageSpec| -> Result<(), GameplayError> {
+        let source = actor(state, key.attack.actor)?;
         let target = actor(state, key.target)?;
-        if target.combat.invuln || key.attack.actor == key.target {
-            continue;
+        if frozen.contains(&source.key)
+            || source.key == target.key
+            || source.combat.consumed_hits.contains(&key)
+        {
+            return Ok(());
         }
-        if hit.damage < GameplayValue::ZERO {
-            return Err(GameplayError::InvalidRange);
-        }
-        let mut hit = hit.clone();
-        if target.combat.super_armor {
-            hit.stagger = TickSpan(0);
-        }
-        let source = state
-            .actors
-            .get_mut(&key.attack.actor)
-            .ok_or(GameplayError::UnknownActor(key.attack.actor))?;
-        if stale(&source.combat, key.attack) {
+        if !owns_attack(&source.combat, key.attack) {
             return Err(GameplayError::StaleRevision);
         }
-        if !source.combat.consumed_hits.insert(key) {
-            continue;
+        let (invuln, armor) = defenses(catalog, &target.combat)?;
+        if invuln {
+            return Ok(());
         }
-        ledger_size += 1;
-        sim::limit("hit ledger", GameplayLimits::MAX.max_records, ledger_size)?;
-        source.clock.pending_freeze = source.clock.pending_freeze.max(hit.attacker_hitstop);
-        sim::bump(&mut source.revision)?;
-        let target = state
-            .actors
-            .get_mut(&key.target)
-            .ok_or(GameplayError::UnknownActor(key.target))?;
-        if let Some(catalog) = catalog {
-            attributes::adjust_base(
-                catalog,
-                target,
-                &hit.attribute_id,
-                GameplayValue::ZERO.checked_sub(hit.damage)?,
-            )?;
-            attributes::recompute(catalog, target)?;
-        } else {
-            // The standalone projection API has no catalog or modifier table.
-            for values in [&mut target.attributes.base, &mut target.attributes.current] {
-                let value = values
-                    .get_mut(&hit.attribute_id)
-                    .ok_or(GameplayError::InvalidState)?;
-                *value = value.checked_sub(hit.damage)?;
+        if let Some((prior, _)) = hits.insert(key, (damage, armor)) {
+            if !std::ptr::eq(prior, damage) && prior != damage {
+                return Err(GameplayError::InvalidState);
             }
+            return Ok(());
         }
-        target.combat.stagger_remaining = target.combat.stagger_remaining.max(hit.stagger);
-        target.clock.pending_freeze = target.clock.pending_freeze.max(hit.target_hitstop);
-        sim::bump(&mut target.revision)?;
-        output.events.push(GameplayEvent::Hit(hit.clone()));
-        output.hits.hits.push(hit);
+        // Each accepted hit spends at least one resolution, one write and one apply per reaction.
+        work = work.saturating_add(2).saturating_add(damage.effects.len());
+        sim::limit("mutations per tick", remaining, work)?;
+        if damage.amount < GameplayValue::ZERO {
+            return Err(GameplayError::InvalidRange);
+        }
+        if catalog.attribute(&damage.attribute_id).is_none()
+            || damage.effects.iter().any(|e| catalog.effect(e).is_none())
+        {
+            return Err(GameplayError::InvalidState);
+        }
+        Ok(())
+    };
+    sweep(state, frame, frozen, &mut contact)?;
+    for c in frame.contacts {
+        contact(c.key, &c.damage)?;
     }
-    Ok(())
+    let mut shared = BTreeMap::new();
+    let hits = hits
+        .into_iter()
+        .map(|(key, (damage, armor))| {
+            let effects = shared
+                .entry(damage.effects.as_slice())
+                .or_insert_with(|| Arc::from(damage.effects.as_slice()));
+            ResolvedHit {
+                key,
+                attribute_id: damage.attribute_id.clone(),
+                damage: damage.amount,
+                stagger: if armor { TickSpan(0) } else { damage.stagger },
+                attacker_hitstop: damage.attacker_hitstop,
+                target_hitstop: damage.target_hitstop,
+                effects: Arc::clone(effects),
+            }
+        })
+        .collect();
+    Ok(HitBatch { hits })
 }
 
-/// Apply an already sampled batch without catalog rules. This entry point
-/// subtracts raw damage from both projections. Use step_tick for clamping,
-/// active modifiers, and follow-up effects.
+/// Apply sampled damage and modifiers atomically. Full ticks also execute reactions.
 pub fn resolve_hits(
+    catalog: &GameplayCatalogAsset,
     state: &mut GameplayState,
     batch: &HitBatch,
     output: &mut GameplayTickOutput,
 ) -> Result<(), GameplayError> {
-    let mut next = state.clone();
-    let mut staged = GameplayTickOutput::default();
-    resolve(None, &mut next, batch, &mut staged)?;
-    if !staged.hits.hits.is_empty() {
-        sim::bump(&mut next.revision)?;
+    let mut draft = sim::Draft::new(catalog, state)?;
+    draft.resolve_combat(batch)?;
+    if !draft.output.hits.hits.is_empty() {
+        sim::bump(&mut draft.state.revision)?;
     }
-    *state = next;
-    output.hits.hits.extend(staged.hits.hits);
-    output.events.extend(staged.events);
+    check_state_budgets(&draft.state, catalog, GameplayLimits::MAX)?;
+    *state = draft.state;
+    output.hits.hits.extend(draft.output.hits.hits);
+    output.events.extend(draft.output.events);
     Ok(())
 }
-
 impl sim::Draft<'_> {
-    pub(crate) fn sample_combat(&self, frame: &CombatFrame) -> Result<HitBatch, GameplayError> {
-        sample_with_frozen(self.catalog, &self.state, frame, &self.frozen)
+    pub(crate) fn sample_combat(&self, frame: &Projections<'_>) -> Result<HitBatch, GameplayError> {
+        sample(
+            self.catalog,
+            &self.state,
+            frame,
+            &self.frozen,
+            self.remaining_mutations(),
+        )
     }
     pub(crate) fn resolve_combat(&mut self, batch: &HitBatch) -> Result<(), GameplayError> {
         self.charge(batch.hits.len())?;
-        resolve(Some(self.catalog), &mut self.state, batch, &mut self.output)
+        let mut ordered: Vec<_> = batch.hits.iter().collect();
+        ordered.sort_unstable_by_key(|h| h.key);
+        if ordered
+            .windows(2)
+            .any(|p| p[0].key == p[1].key && p[0] != p[1])
+        {
+            return Err(GameplayError::InvalidState);
+        }
+        for hit in ordered {
+            let key = hit.key;
+            let target = actor(&self.state, key.target)?;
+            let (invuln, armor) = defenses(self.catalog, &target.combat)?;
+            if invuln || key.attack.actor == key.target {
+                continue;
+            }
+            if hit.damage < GameplayValue::ZERO {
+                return Err(GameplayError::InvalidRange);
+            }
+            let mut hit = hit.clone();
+            if armor {
+                hit.stagger = TickSpan(0);
+            }
+            let source = self.actor_mut(key.attack.actor)?;
+            if !owns_attack(&source.combat, key.attack) {
+                return Err(GameplayError::StaleRevision);
+            }
+            if !source.combat.consumed_hits.insert(key) {
+                continue;
+            }
+            source.clock.pending_freeze = source.clock.pending_freeze.max(hit.attacker_hitstop);
+            sim::bump(&mut source.revision)?;
+            self.modify(
+                key.target,
+                &AttributeDelta {
+                    attribute_id: hit.attribute_id.clone(),
+                    amount: GameplayValue::ZERO.checked_sub(hit.damage)?,
+                },
+            )?;
+            let target = self.actor_mut(key.target)?;
+            target.combat.stagger_remaining = target.combat.stagger_remaining.max(hit.stagger);
+            target.clock.pending_freeze = target.clock.pending_freeze.max(hit.target_hitstop);
+            self.output.events.push(GameplayEvent::Hit(hit.clone()));
+            self.output.hits.hits.push(hit);
+        }
+        Ok(())
     }
 }

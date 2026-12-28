@@ -15,8 +15,8 @@ impl Focus<'_> {
         self.spec
             .priority
             .cmp(&other.spec.priority)
-            .then_with(|| self.facing.compare(other.facing))
             .then_with(|| other.distance.cmp(&self.distance))
+            .then_with(|| self.facing.compare(other.facing))
             .then_with(|| other.target.cmp(&self.target))
     }
 }
@@ -99,11 +99,12 @@ fn manual(state: &GameplayState, plan: &mut InteractionPlan, actor: ActorKey, fo
             && state.input.held.contains_key(&k)
             && !plan.next.release_latches.contains(&k)
     }) {
-        let old = state
-            .interactions
-            .holds
-            .get(&seat)
-            .filter(|h| h.actor == actor && h.target == target && h.action_id == *action);
+        let old = state.interactions.holds.get(&seat).filter(|h| {
+            h.actor == actor
+                && h.target == target
+                && h.template_id == spec.id
+                && h.action_id == *action
+        });
         held_ticks = TickSpan(old.map_or(1, |h| h.held_ticks.0.saturating_add(1)));
         if held_ticks >= required_ticks {
             trigger = true;
@@ -112,6 +113,7 @@ fn manual(state: &GameplayState, plan: &mut InteractionPlan, actor: ActorKey, fo
             plan.next.holds.insert(
                 seat,
                 InteractionHold {
+                    template_id: spec.id.clone(),
                     seat,
                     actor,
                     target,
@@ -141,6 +143,7 @@ pub fn plan_interactions(
     state: &GameplayState,
     frame: &InteractionFrame,
 ) -> Result<InteractionPlan, GameplayError> {
+    sim::validate_binding(catalog, state)?;
     sim::limit(
         "interaction candidates",
         GameplayLimits::MAX.max_interaction_candidates,
@@ -302,6 +305,22 @@ pub fn plan_interactions(
         }
         plan.triggered.push((actor, target, id));
     }
+    // Project availability from the arbitration result, including non-triggering bystanders.
+    let consumed = |actor, target| {
+        let spec = candidates[&target].1;
+        plan.next
+            .consumed_one_shots
+            .contains(&key(actor, target, spec))
+    };
+    plan.next.holds.retain(|_, h| !consumed(h.actor, h.target));
+    for prompt in &mut plan.prompts {
+        if consumed(prompt.actor, prompt.target) {
+            prompt.enabled = false;
+            if prompt.held_ticks < prompt.required_ticks {
+                prompt.held_ticks = TickSpan(0);
+            }
+        }
+    }
     Ok(plan)
 }
 #[cfg(test)]
@@ -397,5 +416,78 @@ mod tests {
         assert_eq!(out.prompts.len(), 2);
         assert!(state.input.seats.values().all(|q| q.is_empty()));
         assert_eq!(state.interactions.consumed_one_shots.len(), 2);
+    }
+
+    #[test]
+    fn hold_is_template_bound_and_shared_consumption_clears_bystanders() {
+        let mut catalog = sample_catalog_asset();
+        let mut alt = catalog.spec.interactables[0].clone();
+        alt.id = "station_alt".into();
+        alt.required_ticks = std::num::NonZeroU32::new(2).unwrap();
+        catalog.spec.interactables.push(alt);
+        let mut state = sample_gameplay_state();
+        let mut frame = InteractionFrame::default();
+        let target = state.actors.keys().next().unwrap().entity;
+        for (i, &actor) in state.actors.keys().enumerate() {
+            let seat = InputSeatId::new(i as u32);
+            state.input.seat_bindings.insert(seat, actor);
+            state
+                .input
+                .held
+                .insert((seat, "use".into()), GameplayValue::ONE);
+            frame.actors.push(InteractionActor {
+                actor,
+                position: Position3::default(),
+                facing: FacingQ15::new(1, 0, 0).unwrap(),
+            });
+        }
+        frame.candidates.push(InteractionCandidate {
+            target,
+            template: "station".into(),
+            volume: catalog.interactables[0].volume,
+            enabled: true,
+        });
+        let plan = plan_interactions(&catalog, &state, &frame).unwrap();
+        state.interactions = plan.next;
+        frame.candidates[0].template = "station_alt".into();
+        let plan = plan_interactions(&catalog, &state, &frame).unwrap();
+        assert!(plan.triggered.is_empty());
+        assert!(
+            plan.next
+                .holds
+                .values()
+                .all(|h| h.held_ticks == TickSpan(1) && h.template_id.as_str() == "station_alt")
+        );
+        state.interactions = plan.next;
+        #[cfg(feature = "rollback")]
+        {
+            let mut saved = capture_snapshot(&state, &catalog).unwrap();
+            saved.holds[0].held_ticks = 2;
+            assert_eq!(
+                restore_snapshot(&saved, &catalog),
+                Err(GameplayError::InvalidState)
+            );
+            saved.holds[0].template_id = "station".into();
+            assert_eq!(
+                restore_snapshot(&saved, &catalog),
+                Err(GameplayError::InvalidState)
+            );
+            saved.holds[0].template_id = "missing".into();
+            assert_eq!(
+                restore_snapshot(&saved, &catalog),
+                Err(GameplayError::InvalidState)
+            );
+        }
+        state.interactions.holds.remove(&InputSeatId::new(1));
+        let plan = plan_interactions(&catalog, &state, &frame).unwrap();
+        assert_eq!(plan.triggered.len(), 1);
+        assert!(plan.next.holds.is_empty());
+        assert!(!plan.prompts[1].enabled);
+        assert_eq!(plan.prompts[1].held_ticks, TickSpan(0));
+        state.binding.catalog_digest.0[0] ^= 1;
+        assert!(matches!(
+            plan_interactions(&catalog, &state, &frame),
+            Err(GameplayError::CatalogMismatch { .. })
+        ));
     }
 }

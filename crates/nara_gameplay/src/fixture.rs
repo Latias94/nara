@@ -136,6 +136,7 @@ mod tests {
         let mut state = sample_gameplay_state();
         let actor = *state.actors.keys().next().unwrap();
         let attack = AttackId {
+            source: AttackSource::Local,
             actor,
             activation_serial: 7,
         };

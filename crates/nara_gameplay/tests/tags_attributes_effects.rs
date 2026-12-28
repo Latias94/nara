@@ -52,10 +52,10 @@ fn grants_keep_source_multiplicity_and_validate_even_unreachable_queries() {
     let mut state = sample_gameplay_state();
     let tags = &mut state.actors.values_mut().next().unwrap().tags;
     let source = TagSource::External(7);
-    for s in [source, source, TagSource::Effect(EffectInstanceId(1))] {
+    for s in [source, source, TagSource::External(8)] {
         tags::grant(&catalog, tags, TagId(2), s).unwrap();
     }
-    assert_eq!(tags.inherited_counts, [0, 3, 3]);
+    assert_eq!(tags.inherited_counts, [(TagId(1), 3), (TagId(2), 3)].into());
     for _ in 0..2 {
         tags::revoke(&catalog, tags, TagId(2), source).unwrap();
     }
@@ -84,7 +84,7 @@ fn grants_keep_source_multiplicity_and_validate_even_unreachable_queries() {
             Err(GameplayError::LimitExceeded { .. })
         ));
     }
-    tags.inherited_counts[1] = u32::MAX;
+    tags.inherited_counts.insert(TagId(1), u32::MAX);
     let before = tags.clone();
     assert_eq!(
         tags::grant(&catalog, tags, TagId(2), source),

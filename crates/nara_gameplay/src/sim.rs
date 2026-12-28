@@ -39,12 +39,24 @@ pub(crate) fn validate_binding(
     Ok(())
 }
 
+#[derive(Default)]
+struct MutationBudget(usize);
+impl MutationBudget {
+    fn check(&self, n: usize) -> Result<(), GameplayError> {
+        limit(
+            "mutations per tick",
+            GameplayLimits::MAX.max_mutations_per_tick,
+            self.0.saturating_add(n),
+        )
+    }
+}
+
 pub(crate) struct Draft<'a> {
     pub catalog: &'a GameplayCatalogAsset,
     pub state: GameplayState,
     pub output: GameplayTickOutput,
     pub frozen: BTreeSet<ActorKey>,
-    mutations: usize,
+    mutations: MutationBudget,
 }
 
 impl<'a> Draft<'a> {
@@ -61,19 +73,19 @@ impl<'a> Draft<'a> {
                 ..Default::default()
             },
             frozen: BTreeSet::new(),
-            mutations: 0,
+            mutations: MutationBudget::default(),
         })
     }
 
     // Charge commands, transitions, events, hits, triggers, effect operations,
     // grants and attribute writes against one shared limit across all stages.
     pub fn charge(&mut self, n: usize) -> Result<(), GameplayError> {
-        self.mutations = self.mutations.saturating_add(n);
-        limit(
-            "mutations per tick",
-            GameplayLimits::MAX.max_mutations_per_tick,
-            self.mutations,
-        )
+        self.mutations.check(n)?;
+        self.mutations.0 += n;
+        Ok(())
+    }
+    pub(crate) fn remaining_mutations(&self) -> usize {
+        GameplayLimits::MAX.max_mutations_per_tick - self.mutations.0
     }
 
     pub fn actor_mut(&mut self, actor: ActorKey) -> Result<&mut GameplayActor, GameplayError> {
@@ -81,39 +93,6 @@ impl<'a> Draft<'a> {
             .actors
             .get_mut(&actor)
             .ok_or(GameplayError::UnknownActor(actor))
-    }
-
-    pub fn modify(
-        &mut self,
-        target: ActorKey,
-        delta: &AttributeDelta,
-    ) -> Result<(), GameplayError> {
-        self.charge(1)?;
-        let catalog = self.catalog;
-        let actor = self.actor_mut(target)?;
-        attributes::adjust_base(catalog, actor, &delta.attribute_id, delta.amount)?;
-        self.recompute(target)
-    }
-
-    pub fn recompute(&mut self, target: ActorKey) -> Result<(), GameplayError> {
-        let actor = self
-            .state
-            .actors
-            .get_mut(&target)
-            .ok_or(GameplayError::UnknownActor(target))?;
-        let before = actor.attributes.current.clone();
-        attributes::recompute(self.catalog, actor)?;
-        bump(&mut actor.revision)?;
-        for (attribute, &value) in &actor.attributes.current {
-            if before.get(attribute) != Some(&value) {
-                self.output.events.push(GameplayEvent::AttributeChanged {
-                    actor: target,
-                    attribute: attribute.clone(),
-                    value,
-                });
-            }
-        }
-        Ok(())
     }
 }
 // One actor-local buffer horizon for the default tick entry point. Explicit
@@ -193,6 +172,7 @@ impl Draft<'_> {
                     if self.state.actors.contains_key(key) {
                         return Err(GameplayError::InvalidState);
                     }
+                    check_roster(self.state.actors.len() + 1, catalog, GameplayLimits::MAX)?;
                     self.state
                         .actors
                         .insert(*key, GameplayActor::new(*key, catalog));
@@ -233,36 +213,6 @@ impl Draft<'_> {
         Ok(requests)
     }
 
-    fn transitions(&mut self, requests: Vec<&TransitionRequest>) -> Result<(), GameplayError> {
-        let mut started = BTreeSet::new();
-        for request in requests {
-            let actor = request.actor;
-            let outcome = if started.contains(&actor) || self.frozen.contains(&actor) {
-                TransitionOutcome::Rejected
-            } else {
-                combat::try_transition(self.catalog, &mut self.state, request)?
-            };
-            if outcome != TransitionOutcome::Rejected {
-                started.insert(actor);
-                let spec = self
-                    .catalog
-                    .ability(&request.ability_id)
-                    .ok_or(GameplayError::InvalidState)?;
-                self.charge(1 + spec.costs.len())?;
-            }
-            self.output
-                .events
-                .push(GameplayEvent::Transition { actor, outcome });
-        }
-        for actor in self.state.actors.values_mut() {
-            if !self.frozen.contains(&actor.key) {
-                actor.combat.stagger_remaining.0 =
-                    actor.combat.stagger_remaining.0.saturating_sub(1);
-            }
-        }
-        Ok(())
-    }
-
     fn resolve_interactions(
         &mut self,
         plan: InteractionPlan,
@@ -296,8 +246,8 @@ impl Draft<'_> {
         for index in 0..self.output.hits.hits.len() {
             let hit = &self.output.hits.hits[index];
             let key = hit.key;
-            for id in hit.effects.clone() {
-                self.apply(key.attack.actor, key.target, &id, 1)?;
+            for id in hit.effects.clone().iter() {
+                self.apply(key.attack.actor, key.target, id, 1)?;
             }
         }
         for (actor, id) in interactions {
@@ -361,7 +311,7 @@ fn simulate_tick(
     draft.periodic_effects()?;
     let requests = draft.commands(&input.commands)?;
     draft.transitions(requests)?;
-    let mut frame = input.combat.clone();
+    let mut frame = combat::hits::Projections::new(&input.combat);
     draft.timeline(&mut frame)?;
     let hits = draft.sample_combat(&frame)?;
     let interactions = interaction::plan_interactions(catalog, &draft.state, &input.interaction)?;
@@ -382,6 +332,7 @@ fn simulate_tick(
         .extend_from_slice(&draft.output.settled);
     bump(&mut draft.state.sim_tick.0)?;
 
+    check_state_budgets(&draft.state, catalog, limits)?;
     Ok((draft.state, draft.output))
 }
 

@@ -379,7 +379,7 @@ variants!(ModifierOp { 0 => Add, 1 => Multiply, 2 => Override, 3 => Min, 4 => Ma
 variants!(EffectDuration { 0 => Instant, 1 => Finite(ticks), 2 => Infinite });
 variants!(EffectClock { 0 => GlobalSim, 1 => TargetActorLocal });
 variants!(StackScope { 0 => ByTarget, 1 => BySource });
-variants!(StackingPolicy { 0 => Independent, 1 => RefreshDuration, 2 => Stack { max, refresh_duration }, 3 => ReplaceStrongest { strength }, 4 => RejectDuplicate });
+variants!(StackingPolicy { 0 => Independent, 1 => RefreshDuration, 2 => Stack { max, refresh_duration }, 3 => ReplaceStrongest { group, strength }, 4 => RejectDuplicate });
 variants!(HitShape { 0 => TwoD(shape), 1 => ThreeD(shape) });
 variants!(HitShape2d { 0 => Circle { center, radius }, 1 => Aabb { min, max } });
 variants!(HitShape3d { 0 => Sphere { center, radius }, 1 => Aabb { min, max } });

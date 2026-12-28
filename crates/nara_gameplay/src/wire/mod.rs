@@ -65,3 +65,97 @@ mod tests {
         assert!(decode_cooked(&header).is_err());
     }
 }
+
+#[cfg(test)]
+mod admission_tests {
+    use super::*;
+    use crate::fixture::*;
+    use std::num::NonZeroU32;
+
+    #[test]
+    fn deferred_expiration_starts_a_new_depth_one_chain() {
+        let mut spec = sample_catalog_spec();
+        let prototype = spec.effects[0].clone();
+        spec.effects[0].duration = EffectDuration::Finite(NonZeroU32::MIN);
+        for i in 1..=9 {
+            let id = EffectId(format!("instant{i}"));
+            spec.effects.last_mut().unwrap().on_expire.push(id.clone());
+            spec.effects.push(GameplayEffectSpec {
+                id,
+                ..prototype.clone()
+            });
+            if i == 8 {
+                let catalog = decode_cooked(&encode_cooked(&spec).unwrap()).unwrap();
+                let mut state = GameplayState::new(catalog.binding());
+                let actor = *sample_gameplay_state().actors.keys().next().unwrap();
+                state
+                    .actors
+                    .insert(actor, GameplayActor::new(actor, &catalog));
+                effects::apply_effect(&catalog, &mut state, actor, actor, &"heal".into()).unwrap();
+                state.sim_tick = SimTick(1);
+                effects::expire(&catalog, &mut state, &mut GameplayTickOutput::default()).unwrap();
+                assert!(state.actors[&actor].effects.is_empty());
+            }
+        }
+        assert!(matches!(
+            encode_cooked(&spec),
+            Err(GameplayError::LimitExceeded {
+                budget: "reaction depth",
+                actual: 9,
+                ..
+            })
+        ));
+        assert!(decode_cooked(&encode_validated(&spec).unwrap()).is_err());
+        // Nine instant nodes fit at command depth zero, but not when a point starts at one.
+        let mut direct = spec.clone();
+        direct.effects[0].on_expire.clear();
+        encode_cooked(&direct).unwrap();
+        direct.abilities[0].events[0].kind = PointEventKind::ApplyEffect("instant1".into());
+        assert!(matches!(
+            encode_cooked(&direct),
+            Err(GameplayError::LimitExceeded {
+                budget: "reaction depth",
+                actual: 9,
+                ..
+            })
+        ));
+        spec.effects[5].duration = EffectDuration::Finite(NonZeroU32::MIN);
+        encode_cooked(&spec).unwrap();
+    }
+
+    #[test]
+    fn groups_round_trip_and_shared_pulses_require_identical_damage() {
+        let mut spec = sample_catalog_spec();
+        spec.effects[0].duration = EffectDuration::Infinite;
+        let policy = |n| {
+            Some(StackingPolicy::ReplaceStrongest {
+                group: "x".repeat(n),
+                strength: i32::MIN,
+            })
+        };
+        for n in [0, 129] {
+            spec.effects[0].stacking = policy(n);
+            assert!(encode_cooked(&spec).is_err());
+        }
+        spec.effects[0].stacking = policy(128);
+        assert_eq!(
+            decode_cooked(&encode_cooked(&spec).unwrap())
+                .unwrap()
+                .spec(),
+            &spec
+        );
+        let mut second = spec.abilities[0].windows[0].clone();
+        second.ordinal = 2;
+        second.id = "tip".into();
+        second.start = ActionTick(3);
+        let WindowKind::Hitbox(h) = &mut second.kind else {
+            unreachable!()
+        };
+        h.damage.amount = GameplayValue::ONE;
+        spec.abilities[0].windows.push(second);
+        encode_cooked(&spec).unwrap();
+        spec.abilities[0].windows[1].start = ActionTick(2);
+        assert!(encode_cooked(&spec).is_err());
+        assert!(decode_cooked(&encode_validated(&spec).unwrap()).is_err());
+    }
+}

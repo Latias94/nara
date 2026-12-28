@@ -3,6 +3,7 @@ use nara_gameplay::{fixture::*, *};
 
 fn attack(actor: ActorKey) -> AttackId {
     AttackId {
+        source: AttackSource::External,
         actor,
         activation_serial: 1,
     }
@@ -133,7 +134,13 @@ fn sampled_trades_are_permutation_invariant_and_defenses_do_not_spend_rejected_k
     );
     assert_eq!(trades.hits.len(), 2);
     let mut branch = state.clone();
-    combat::resolve_hits(&mut branch, &trades, &mut GameplayTickOutput::default()).unwrap();
+    combat::resolve_hits(
+        &catalog,
+        &mut branch,
+        &trades,
+        &mut GameplayTickOutput::default(),
+    )
+    .unwrap();
     for actor in branch.actors.values() {
         assert_eq!(
             actor.attributes.current[&"health".into()],
@@ -144,14 +151,14 @@ fn sampled_trades_are_permutation_invariant_and_defenses_do_not_spend_rejected_k
     let one = combat::sample_hits(&catalog, &state, &frame).unwrap();
     assert_eq!(one.hits.len(), 1);
     let mut output = GameplayTickOutput::default();
-    combat::resolve_hits(&mut state, &one, &mut output).unwrap();
+    combat::resolve_hits(&catalog, &mut state, &one, &mut output).unwrap();
     let defense = &mut state.actors.get_mut(&b).unwrap().combat;
     defense.invuln = false;
     defense.super_armor = true;
     let remaining = combat::sample_hits(&catalog, &state, &frame).unwrap();
     assert_eq!(remaining.hits.len(), 1);
     assert_eq!(remaining.hits[0].stagger, TickSpan(0));
-    combat::resolve_hits(&mut state, &remaining, &mut output).unwrap();
+    combat::resolve_hits(&catalog, &mut state, &remaining, &mut output).unwrap();
     assert!(
         combat::sample_hits(&catalog, &state, &frame)
             .unwrap()
@@ -192,6 +199,7 @@ fn timeline_hitboxes_dedup_sweeps_pause_then_pulse_and_retire() {
         frame.combat.contacts.clear();
         if tick == 1 || tick == 2 {
             let mut c = contact(a, b);
+            c.key.attack = state.actors[&a].combat.active_attack.as_ref().unwrap().id;
             c.key.pulse = (tick - 1) as u32;
             frame.combat.contacts.push(c);
         }
@@ -287,7 +295,13 @@ fn touching_3d_boxes_and_spheres_respect_masks_and_incarnations() {
     frame.hurtboxes[0].mask = CollisionMask(1);
     let batch = combat::sample_hits(&catalog, &state, &frame).unwrap();
     assert_eq!(batch.hits.len(), 1);
-    combat::resolve_hits(&mut state, &batch, &mut GameplayTickOutput::default()).unwrap();
+    combat::resolve_hits(
+        &catalog,
+        &mut state,
+        &batch,
+        &mut GameplayTickOutput::default(),
+    )
+    .unwrap();
     let respawn = ActorKey {
         incarnation: 2,
         ..b
@@ -396,7 +410,13 @@ fn projected_sweeps_retire_without_reusing_a_local_activation() {
         ActorStep::Advance
     );
     let batch = combat::sample_hits(&catalog, &state, &frame).unwrap();
-    combat::resolve_hits(&mut state, &batch, &mut GameplayTickOutput::default()).unwrap();
+    combat::resolve_hits(
+        &catalog,
+        &mut state,
+        &batch,
+        &mut GameplayTickOutput::default(),
+    )
+    .unwrap();
     let mut retired = state.clone();
     combat::retire_sweeps_through(&mut retired, attack(a)).unwrap();
     assert!(retired.actors[&a].combat.consumed_hits.is_empty());
@@ -407,7 +427,123 @@ fn projected_sweeps_retire_without_reusing_a_local_activation() {
     for mut branch in [state, retired] {
         let plan = combat::plan_transition(&catalog, &branch, &request(a)).unwrap();
         combat::commit_transition(&catalog, &mut branch, plan).unwrap();
-        assert_eq!(branch.actors[&a].combat.activation_serial, 2);
-        assert!(branch.actors[&a].combat.consumed_hits.is_empty());
+        assert_eq!(branch.actors[&a].combat.activation_serial, 1);
+        assert_eq!(
+            branch.actors[&a].combat.consumed_hits.is_empty(),
+            branch.actors[&a].combat.retired_external_through.is_some()
+        );
     }
+}
+
+#[test]
+fn sweep_limits_overlap_work_and_shares_reaction_payloads() {
+    let catalog = sample_catalog_asset();
+    let mut state = sample_gameplay_state();
+    let (a, b) = fighters(&state);
+    let shape = catalog.interactables[0].volume;
+    let mut damage = contact(a, b).damage;
+    damage.effects.push("heal".into());
+    let hit = HitboxProjection {
+        attack: attack(a),
+        group: HitGroupId(1),
+        pulse: 0,
+        shape,
+        mask: CollisionMask::ALL,
+        damage,
+    };
+    let hurt = HurtboxProjection {
+        actor: b,
+        shape,
+        mask: CollisionMask::ALL,
+    };
+    let mut frame = CombatFrame {
+        hitboxes: vec![hit; 513],
+        hurtboxes: vec![hurt; 513],
+        ..Default::default()
+    };
+    assert!(matches!(
+        combat::sample_hits(&catalog, &state, &frame),
+        Err(GameplayError::LimitExceeded {
+            budget: "collision pairs",
+            ..
+        })
+    ));
+    for h in &mut frame.hurtboxes {
+        h.shape = h
+            .shape
+            .translated(Position3::new(4096, 0, 0).unwrap())
+            .unwrap();
+    }
+    assert!(
+        combat::sample_hits(&catalog, &state, &frame)
+            .unwrap()
+            .hits
+            .is_empty()
+    );
+    frame.hurtboxes = vec![hurt];
+    frame.hitboxes.truncate(2);
+    frame.hitboxes[1].pulse = 1;
+    let batch = combat::sample_hits(&catalog, &state, &frame).unwrap();
+    assert!(std::sync::Arc::ptr_eq(
+        &batch.hits[0].effects,
+        &batch.hits[1].effects
+    ));
+    let mut out = GameplayTickOutput::default();
+    combat::resolve_hits(&catalog, &mut state, &batch, &mut out).unwrap();
+    let GameplayEvent::Hit(hit) = &out.events[1] else {
+        panic!()
+    };
+    assert!(std::sync::Arc::ptr_eq(
+        &hit.effects,
+        &out.hits.hits[0].effects
+    ));
+}
+
+#[test]
+fn invulnerable_external_sweep_cannot_claim_local_activation() {
+    let catalog = sample_catalog_asset();
+    let mut state = sample_gameplay_state();
+    let (a, b) = fighters(&state);
+    state.actors.get_mut(&b).unwrap().combat.invuln = true;
+    let frame = CombatFrame {
+        contacts: vec![contact(a, b)],
+        ..Default::default()
+    };
+    assert!(
+        combat::sample_hits(&catalog, &state, &frame)
+            .unwrap()
+            .hits
+            .is_empty()
+    );
+    state.actors.get_mut(&b).unwrap().combat.invuln = false;
+    let plan = combat::plan_transition(&catalog, &state, &request(a)).unwrap();
+    let TransitionOutcome::Started(local) =
+        combat::commit_transition(&catalog, &mut state, plan).unwrap()
+    else {
+        panic!()
+    };
+    assert_eq!(local.activation_serial, attack(a).activation_serial);
+    assert_ne!(local, attack(a));
+    let mut both = frame.clone();
+    both.contacts.push(frame.contacts[0].clone());
+    both.contacts[1].key.attack = local;
+    let hits = combat::sample_hits(&catalog, &state, &both).unwrap();
+    assert_eq!(hits.hits.len(), 2);
+    combat::resolve_hits(
+        &catalog,
+        &mut state,
+        &hits,
+        &mut GameplayTickOutput::default(),
+    )
+    .unwrap();
+    combat::retire_sweeps_through(&mut state, attack(a)).unwrap();
+    assert_eq!(
+        state.actors[&a]
+            .combat
+            .consumed_hits
+            .first()
+            .unwrap()
+            .attack,
+        local
+    );
 }

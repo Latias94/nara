@@ -12,6 +12,6 @@ pub enum TagSource {
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
 pub struct GameplayTagContainer {
     pub grants: BTreeMap<(TagId, TagSource), u32>,
-    /// Indexed by TagId. Slot zero is reserved.
-    pub inherited_counts: Vec<u32>,
+    /// Only nonzero aggregate counts, including implicit ancestors.
+    pub inherited_counts: BTreeMap<TagId, u32>,
 }

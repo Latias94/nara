@@ -25,8 +25,11 @@ impl PortableParticipant for GameplaySection {
         PORTABLE_SECTION_ID
     }
     fn export(&self, w: &World) -> Result<Vec<u8>, NetError> {
-        export_portable(w.resource::<GameplayState>())
-            .map_err(|e| NetError::PortableCheckpoint(e.to_string()))
+        export_portable(
+            w.resource::<GameplayState>(),
+            w.resource::<GameplayRuntime>().catalog().unwrap(),
+        )
+        .map_err(|e| NetError::PortableCheckpoint(e.to_string()))
     }
     fn import(&self, w: &mut World, bytes: &[u8]) -> Result<(), NetError> {
         let catalog = w.resource::<GameplayRuntime>().catalog().unwrap();
@@ -64,7 +67,7 @@ fn state(sim: &Sim) -> &GameplayState {
 
 // Host scratch is discarded on errors, never part of the checkpoint.
 #[derive(Resource, Default)]
-struct Interval(Vec<GameplayTickOutput>);
+struct Interval(Vec<GameplayTickOutput>, Option<GameplayState>);
 const REMOTE: InputSeatId = InputSeatId::new(1);
 fn fight(
     runtime: Res<GameplayRuntime>,
@@ -151,6 +154,7 @@ fn fight(
     }
     interval.0.push(out);
     if remote.pressed("fail") {
+        interval.1 = Some(state.clone());
         assert!(
             journal
                 .emit(EntityKey::try_from_raw(1, 1).unwrap(), "", vec![])
@@ -370,9 +374,51 @@ fn correction(fail: bool) {
                 .iter()
                 .any(|r| r.presentation.iter().any(|i| i.cue.as_str() == "dash"))
         );
+        // The session rescues automatically before returning the error. Observe the
+        // failed tick from host scratch and verify rescue before any manual restore.
+        let failed_branch = sim
+            .runner_mut()
+            .app_mut()
+            .world_mut()
+            .unwrap()
+            .resource_mut::<Interval>()
+            .1
+            .take()
+            .unwrap();
+        assert_eq!(state(&sim), &before);
+        assert_ne!(failed_branch, before);
+        assert_eq!(
+            failed_branch.actors[&actor(1)].attributes.current[&"health".into()],
+            value(90)
+        );
+        let pending = host.cues.pending();
+        let starts_before = host.presenter.0.clone();
+        let generation = sim.restore_generation();
+        host.cues.begin_replay_batch(1, 5, generation).unwrap();
+        let mut staged = Vec::new();
+        for row in partial {
+            let cues: Vec<_> = row.presentation.into_iter().map(Cue).collect();
+            staged.extend(cues.iter().map(|cue| cue.key()));
+            host.cues.record_tick_cues(row.sim_tick.0, &cues).unwrap();
+        }
+        let dash = *staged.iter().find(|k| !keys.contains(k)).unwrap();
         host.cues.discard_replay_batch();
+        assert_eq!(host.cues.pending(), pending);
+        assert_eq!(host.presenter.0, starts_before);
+        assert_eq!(host.cues.physical_starts(dash), 0);
+        assert!(host.cues.binding(dash).is_none());
+        for &key in &keys {
+            assert_eq!(host.cues.physical_starts(key), 1);
+        }
         sim.restore(saved.as_ref().unwrap()).unwrap();
         assert_eq!(state(&sim), &before);
+        host.cues
+            .begin_replay_batch(6, 6, sim.restore_generation())
+            .unwrap();
+        host.cues.record_tick_cues(6, &[]).unwrap();
+        host.cues.finish_replay_batch(&mut host.presenter).unwrap();
+        assert_eq!(host.cues.pending(), pending);
+        assert_eq!(host.presenter.0, starts_before);
         host.replace_branch(state(&sim), 1);
         assert!(host.settle(horizon).is_empty());
         assert_eq!(host.effects.delivery_sequence(), 2);
@@ -405,6 +451,15 @@ fn correction(fail: bool) {
                 .any(|h| h.target == actor(2) && h.pulse == 1)
         );
         assert_eq!((s.sim_tick, s.revision), (before.sim_tick, before.revision));
+        let mut expected = starts;
+        expected.push(PendingSettledEffect {
+            sim_tick: SimTick(4),
+            actor: actor(1),
+            ordinal: 6,
+            effect_id: "reward".into(),
+            payload: Vec::new(),
+        });
+        assert_eq!(s.pending_settled_effects, expected);
         let mut corrected = s.clone();
         assert_eq!(
             commit_tick(&mut corrected, obsolete),

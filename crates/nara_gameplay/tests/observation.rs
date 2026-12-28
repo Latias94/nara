@@ -12,18 +12,20 @@ use std::time::Duration;
 fn projection_is_bounded_and_observational() {
     let mut state = sample_gameplay_state();
     let actor = state.actors.values_mut().next().unwrap();
+    actor.combat.activation_serial = 1;
     actor.combat.active_attack = Some(ActiveAttack {
         id: AttackId {
+            source: AttackSource::Local,
             actor: actor.key,
             activation_serial: 1,
         },
         ability_id: "strike".into(),
         cursor: ActionTick(2),
-        active_windows: Default::default(),
+        active_windows: ["swing".into()].into(),
     });
     let before = state.clone();
     #[cfg(feature = "rollback")]
-    let digest = simulation_digest(&state).unwrap();
+    let digest = simulation_digest(&state, &sample_catalog_asset()).unwrap();
     let status = project_status(&state);
     assert_eq!(status.actor_count, 2);
     assert_eq!(status.active_ability_count, 1);
@@ -32,7 +34,10 @@ fn projection_is_bounded_and_observational() {
     assert_eq!(status, project_status(&state));
     assert_eq!(before, state);
     #[cfg(feature = "rollback")]
-    assert_eq!(simulation_digest(&state).unwrap(), digest);
+    assert_eq!(
+        simulation_digest(&state, &sample_catalog_asset()).unwrap(),
+        digest
+    );
     state.binding.catalog_id = CatalogId("界".repeat(100));
     assert_eq!(project_status(&state).catalog_id.len(), 126);
 }

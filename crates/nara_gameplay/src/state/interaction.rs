@@ -5,6 +5,7 @@ use std::collections::{BTreeMap, BTreeSet};
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct InteractionHold {
+    pub template_id: InteractableTemplateId,
     pub seat: InputSeatId,
     pub actor: ActorKey,
     pub target: GameplayEntityKey,

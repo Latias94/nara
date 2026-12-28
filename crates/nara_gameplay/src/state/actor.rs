@@ -36,10 +36,7 @@ impl GameplayActor {
             key,
             revision: 0,
             clock: ActorClock::default(),
-            tags: GameplayTagContainer {
-                inherited_counts: vec![0; catalog.tags.len() + 1],
-                ..Default::default()
-            },
+            tags: GameplayTagContainer::default(),
             attributes: AttributeSet::from_catalog(catalog),
             effects: BTreeMap::new(),
             combat: CombatState::default(),

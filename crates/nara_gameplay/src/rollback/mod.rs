@@ -1,6 +1,7 @@
 //! Resource-owned checkpoints and portable simulation state.
 mod portable;
 pub(crate) mod validation;
+pub(crate) use portable::check_limits;
 pub use portable::{export_portable, import_portable, simulation_digest};
 
 use crate::{GameplayRuntime, GameplayState, GameplayStatus, project_status};
@@ -17,6 +18,17 @@ pub const PORTABLE_SECTION_ID: &str = "nara.gameplay.state.v1";
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct GameplayCheckpoint {
     pub state: GameplayState,
+}
+
+/// Reject inconsistent live projections before cloning the branch.
+pub fn capture_checkpoint(
+    state: &GameplayState,
+    catalog: &crate::GameplayCatalogAsset,
+) -> Result<GameplayCheckpoint, crate::GameplayError> {
+    validation::validate(state, catalog)?;
+    Ok(GameplayCheckpoint {
+        state: state.clone(),
+    })
 }
 
 /// This is a registration marker only. All mutable state lives in the shared resource,
@@ -38,7 +50,13 @@ impl FixedCheckpoint for GameplayCheckpointHook {
             world
                 .get_resource::<GameplayState>()
                 .ok_or(crate::GameplayError::InvalidState)
-                .and_then(export_portable),
+                .and_then(|state| {
+                    let catalog = world
+                        .get_resource::<GameplayRuntime>()
+                        .and_then(GameplayRuntime::catalog)
+                        .ok_or(crate::GameplayError::InvalidState)?;
+                    export_portable(state, catalog)
+                }),
         );
     }
     fn try_capture_components(
@@ -56,14 +74,9 @@ impl FixedCheckpoint for GameplayCheckpointHook {
         let state = world
             .get_resource::<GameplayState>()
             .ok_or_else(|| fail("missing gameplay state"))?;
-        portable::check_limits(state)
-            .map_err(|_| fail("gameplay checkpoint exceeds wire limits"))?;
-        let mut saved = GameplayCheckpoint {
-            state: state.clone(),
-        };
-        validation::rebuild(&mut saved.state, catalog)
-            .map_err(|_| fail("invalid gameplay checkpoint"))?;
-        let saved = Arc::new(saved);
+        let saved = Arc::new(
+            capture_checkpoint(state, catalog).map_err(|_| fail("invalid gameplay checkpoint"))?,
+        );
         let check = Arc::clone(&saved);
         let mismatch = FixedCheckpointError::ComponentRestoreMismatch {
             entity: Entity::PLACEHOLDER,
@@ -82,7 +95,7 @@ impl FixedCheckpoint for GameplayCheckpointHook {
                 if live.actors.iter().any(|(key, actor)| key != &actor.key) {
                     return Err(mismatch);
                 }
-                portable::check_limits(&check.state).map_err(|_| mismatch)?;
+
                 validation::validate(&check.state, catalog).map_err(|_| mismatch)
             })),
             restore: capture_fixed_components_with_related::<Self>(

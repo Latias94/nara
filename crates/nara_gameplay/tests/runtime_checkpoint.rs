@@ -96,8 +96,9 @@ mod rollback_tests {
             .tags
             .grants
             .insert((TagId(2), TagSource::External(3)), 1);
-        actor.tags.inherited_counts = vec![0, 1, 1];
+        actor.tags.inherited_counts = [(TagId(1), 1), (TagId(2), 1)].into();
         let attack = AttackId {
+            source: AttackSource::Local,
             actor: key,
             activation_serial: 15,
         };
@@ -147,6 +148,7 @@ mod rollback_tests {
         state.interactions.holds.insert(
             seat,
             InteractionHold {
+                template_id: "station".into(),
                 seat,
                 actor: key,
                 target,
@@ -257,33 +259,47 @@ mod rollback_tests {
         assert!(app.capture_fixed_timeline().is_err());
     }
     #[test]
-    fn canonical_roundtrip_ignores_caches_and_entity_allocation() {
+    fn canonical_roundtrip_checks_caches_and_entity_allocation() {
         let state = branch();
-        let digest = simulation_digest(&state).unwrap();
-        let bytes = export_portable(&state).unwrap();
+        let digest = simulation_digest(&state, &sample_catalog_asset()).unwrap();
+        let bytes = export_portable(&state, &sample_catalog_asset()).unwrap();
         let loaded = import_portable(&bytes, &sample_catalog_asset()).unwrap();
         assert_eq!(state, loaded);
-        assert_eq!(simulation_digest(&loaded).unwrap(), digest);
-        assert_eq!(export_portable(&loaded).unwrap(), bytes);
+        assert_eq!(
+            simulation_digest(&loaded, &sample_catalog_asset()).unwrap(),
+            digest
+        );
+        assert_eq!(
+            export_portable(&loaded, &sample_catalog_asset()).unwrap(),
+            bytes
+        );
         let mut other = installed(loaded);
         for _ in 0..5 {
             other.world_mut().unwrap().spawn_empty();
         }
         assert_eq!(fixed(&installed(state.clone())), fixed(&other));
-        let mut changed = state;
+        let mut changed = state.clone();
         changed.actors = changed.actors.into_iter().rev().collect();
         let actor = changed.actors.values_mut().next().unwrap();
         actor.tags.inherited_counts.clear();
         actor.attributes.current.clear();
-        assert_eq!(digest, simulation_digest(&changed).unwrap());
+        assert_eq!(
+            simulation_digest(&changed, &sample_catalog_asset()),
+            Err(GameplayError::InvalidState)
+        );
+        assert!(installed(changed).capture_fixed_timeline().is_err());
+        let mut changed = state;
         changed.actors.values_mut().next().unwrap().coyote.consumed = false;
-        assert_ne!(digest, simulation_digest(&changed).unwrap());
+        assert_ne!(
+            digest,
+            simulation_digest(&changed, &sample_catalog_asset()).unwrap()
+        );
     }
     #[test]
     fn malformed_header_count_actor_order_and_payload_are_rejected() {
         let state = sample_gameplay_state();
         let cat = sample_catalog_asset();
-        let bytes = export_portable(&state).unwrap();
+        let bytes = export_portable(&state, &sample_catalog_asset()).unwrap();
         assert_eq!(&bytes[..12], b"NGPS\x01\0\0\0\0\0\0\0");
         for end in 0..bytes.len() {
             assert!(import_portable(&bytes[..end], &cat).is_err());
@@ -328,7 +344,7 @@ mod rollback_tests {
             queue[0].clone(),
         );
         assert!(matches!(
-            export_portable(&state),
+            export_portable(&state, &sample_catalog_asset()),
             Err(GameplayError::LimitExceeded { .. })
         ));
         assert!(installed(state).capture_fixed_timeline().is_err());
@@ -336,9 +352,119 @@ mod rollback_tests {
         state.pending_settled_effects[0].effect_id =
             SettledEffectId("x".repeat(GameplayLimits::MAX.max_id_bytes + 1));
         assert!(matches!(
-            export_portable(&state),
+            export_portable(&state, &sample_catalog_asset()),
             Err(GameplayError::LimitExceeded { .. })
         ));
         assert!(installed(state).capture_fixed_timeline().is_err());
+    }
+}
+
+#[cfg(all(feature = "rollback", feature = "cook"))]
+#[test]
+fn standalone_damage_and_ability_costs_follow_modifiers_across_restore() {
+    let mut spec = sample_catalog_spec();
+    let effect = &mut spec.effects[0];
+    effect.on_apply.clear();
+    effect.duration = EffectDuration::Infinite;
+    effect.modifiers.push(AttributeModifier {
+        attribute_id: "health".into(),
+        op: ModifierOp::Multiply,
+        value: GameplayValue::from_raw(GameplayValue::ONE.raw() / 2),
+        priority: 0,
+    });
+    effect.grants.push(TagId(2));
+    let value = |n| GameplayValue::from_int_checked(n).unwrap();
+    spec.abilities[0].costs = vec![
+        AttributeDelta {
+            attribute_id: "health".into(),
+            amount: value(21)
+        };
+        2
+    ];
+    let catalog = compile_catalog(&spec).unwrap();
+    let mut state = GameplayState::new(catalog.binding());
+    for &key in sample_gameplay_state().actors.keys() {
+        state.actors.insert(key, GameplayActor::new(key, &catalog));
+    }
+    let actor = *state.actors.keys().next().unwrap();
+    let source = *state.actors.keys().next_back().unwrap();
+    effects::apply_effect(&catalog, &mut state, source, actor, &"heal".into()).unwrap();
+    let WindowKind::Hitbox(h) = &catalog.abilities[0].windows[0].kind else {
+        panic!()
+    };
+    let frame = CombatFrame {
+        contacts: vec![HitContactProjection {
+            key: HitKey {
+                attack: AttackId {
+                    source: AttackSource::External,
+                    actor: source,
+                    activation_serial: 1,
+                },
+                target: actor,
+                group: h.group,
+                pulse: 0,
+            },
+            damage: DamageSpec {
+                stagger: TickSpan(0),
+                target_hitstop: TickSpan(0),
+                ..h.damage.clone()
+            },
+        }],
+        ..Default::default()
+    };
+    let hits = combat::sample_hits(&catalog, &state, &frame).unwrap();
+    let mut out = GameplayTickOutput::default();
+    combat::resolve_hits(&catalog, &mut state, &hits, &mut out).unwrap();
+    let changed = |n| GameplayEvent::AttributeChanged {
+        actor,
+        attribute: "health".into(),
+        value: value(n),
+    };
+    assert_eq!(out.events[0], changed(45));
+    let mut app = App::new();
+    app.insert_resource(GameplayRuntime::new(catalog.clone()))
+        .unwrap()
+        .insert_resource(state.clone())
+        .unwrap()
+        .add_plugin(GameplayPlugin)
+        .unwrap();
+    let saved = app.capture_fixed_timeline().unwrap();
+    for case in 0..3 {
+        let mut bad = state.clone();
+        let a = bad.actors.get_mut(&actor).unwrap();
+        match case {
+            0 => {
+                a.attributes.current.insert("health".into(), value(40));
+            }
+            1 => a.tags.inherited_counts.clear(),
+            _ => {
+                a.tags.grants.clear();
+                a.tags.inherited_counts.clear();
+            }
+        }
+        assert_eq!(
+            export_portable(&bad, &catalog),
+            Err(GameplayError::InvalidState)
+        );
+        app.insert_resource(bad).unwrap();
+        assert!(app.capture_fixed_timeline().is_err());
+    }
+    app.restore_fixed_timeline(&saved).unwrap();
+    let mut restored = app.world().resource::<GameplayState>().clone();
+    let mut portable =
+        import_portable(&export_portable(&state, &catalog).unwrap(), &catalog).unwrap();
+    let frame = GameplayTickInput {
+        commands: vec![GameplayCommand::Transition(TransitionRequest {
+            actor,
+            ability_id: "strike".into(),
+            input_token: None,
+        })],
+        ..Default::default()
+    };
+    let expected = step_tick(&catalog, &mut state, &frame).unwrap();
+    assert_eq!(expected.events[0], changed(24));
+    for branch in [&mut restored, &mut portable] {
+        assert_eq!(step_tick(&catalog, branch, &frame).unwrap(), expected);
+        assert_eq!(*branch, state);
     }
 }

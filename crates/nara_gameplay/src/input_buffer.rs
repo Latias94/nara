@@ -31,6 +31,7 @@ pub fn ingest(
 ) -> Result<(), GameplayError> {
     let mut next = state.clone();
     ingest_into(&mut next, frame, ttl)?;
+    check_record_budget(&next, GameplayLimits::MAX)?;
     sim::bump(&mut next.revision)?;
     *state = next;
     Ok(())

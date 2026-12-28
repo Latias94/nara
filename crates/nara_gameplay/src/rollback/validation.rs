@@ -60,20 +60,28 @@ pub(crate) fn validate_structure(state: &GameplayState) -> Result<(), GameplayEr
         }
     }
     let mut tokens = BTreeSet::new();
-    for queue in state.input.seats.values() {
+    for (seat, queue) in &state.input.seats {
+        let mut previous = None;
         bound("buffer per seat", queue.len(), limits.max_buffer_per_seat)?;
         for intent in queue {
             if !state.actors.contains_key(&intent.actor) {
                 return Err(GameplayError::UnknownActor(intent.actor));
             }
-            if !tokens.insert(intent.token) {
+            if state.input.seat_bindings.get(seat) != Some(&intent.actor)
+                || intent.token >= state.input.next_token
+                || previous
+                    .replace(intent.token)
+                    .is_some_and(|p| p >= intent.token)
+                || !tokens.insert(intent.token)
+            {
                 return Err(GameplayError::InvalidState);
             }
         }
     }
-    let mut pending = BTreeSet::new();
+    let mut pending = None;
     for effect in &state.pending_settled_effects {
-        if !pending.insert((effect.sim_tick, effect.actor, effect.ordinal)) {
+        let key = (effect.sim_tick, effect.actor, effect.ordinal);
+        if effect.sim_tick >= state.sim_tick || pending.replace(key).is_some_and(|p| p >= key) {
             return Err(GameplayError::InvalidState);
         }
     }
@@ -119,25 +127,30 @@ fn validate_identities(
     Ok(())
 }
 
-fn check_dense_budget(actors: usize, catalog: &GameplayCatalogAsset) -> Result<(), GameplayError> {
-    // Tiny records must not amplify into unbounded dense per-actor tables.
-    let slots = actors
-        .checked_mul(catalog.tags.len() + 1)
-        .ok_or(GameplayError::Overflow)?;
-    bound(
-        "inherited tag slots",
-        slots,
-        GameplayLimits::MAX.max_cooked_bytes / size_of::<u32>(),
-    )
+fn validate_primary(
+    state: &GameplayState,
+    catalog: &GameplayCatalogAsset,
+) -> Result<(), GameplayError> {
+    check_binding(&state.binding, catalog)?;
+    check_state_budgets(state, catalog, GameplayLimits::MAX)?;
+    validate_structure(state)?;
+    validate_records(&state.actors, state.sim_tick, &state.interactions, catalog)
 }
 
 pub(crate) fn validate(
     state: &GameplayState,
     catalog: &GameplayCatalogAsset,
 ) -> Result<(), GameplayError> {
-    check_binding(&state.binding, catalog)?;
-    validate_structure(state)?;
-    validate_records(&state.actors, state.sim_tick, &state.interactions, catalog)
+    validate_primary(state, catalog)?;
+    for actor in state.actors.values() {
+        if inherited(actor, catalog)? != actor.tags.inherited_counts
+            || attributes::derive(catalog, actor, &actor.attributes.base)?
+                != actor.attributes.current
+        {
+            return Err(GameplayError::InvalidState);
+        }
+    }
+    Ok(())
 }
 
 fn validate_records(
@@ -146,7 +159,6 @@ fn validate_records(
     interactions: &InteractionState,
     catalog: &GameplayCatalogAsset,
 ) -> Result<(), GameplayError> {
-    check_dense_budget(actors.len(), catalog)?;
     for actor in actors.values() {
         if actor.attributes.base.len() != catalog.attributes.len() {
             return Err(GameplayError::InvalidState);
@@ -157,17 +169,25 @@ fn validate_records(
                 return Err(GameplayError::InvalidRange);
             }
         }
-        for &(tag, source) in actor.tags.grants.keys() {
-            if catalog.tag(tag).is_none()
-                || matches!(source, TagSource::Effect(id) if !actor.effects.contains_key(&id))
-            {
-                return Err(GameplayError::InvalidState);
-            }
-        }
+        let mut expected = BTreeMap::new();
+        let mut exclusive = BTreeSet::new();
         for effect in actor.effects.values() {
             let spec = catalog
                 .effect(&effect.effect_id)
                 .ok_or(GameplayError::InvalidState)?;
+            if let Some(StackingPolicy::ReplaceStrongest { group, .. }) = &spec.stacking
+                && !exclusive.insert(group)
+            {
+                return Err(GameplayError::InvalidState);
+            }
+            for &tag in &spec.grants {
+                let key = (tag, TagSource::Effect(effect.instance_id));
+                let count = expected.entry(key).or_insert(0u32);
+                *count += 1;
+                if *count > actor.tags.grants.get(&key).copied().unwrap_or_default() {
+                    return Err(GameplayError::InvalidState);
+                }
+            }
             let now = match effect.clock {
                 EffectClock::GlobalSim => tick.0,
                 EffectClock::TargetActorLocal => actor.clock.tick.0,
@@ -180,11 +200,17 @@ fn validate_records(
                 _ => false,
             };
             let period_ok = match (spec.period, effect.next_period_tick) {
-                (Some(period), Some(next)) => next >= now && next - now <= u64::from(period.get()),
+                (Some(period), Some(next)) => {
+                    let span = u64::from(period.get());
+                    next >= now
+                        && next - now <= span
+                        && next > effect.start_tick
+                        && (next - effect.start_tick).is_multiple_of(span)
+                }
                 (None, None) => true,
                 _ => false,
             };
-            let max = match spec.stacking {
+            let max = match &spec.stacking {
                 Some(StackingPolicy::Stack { max, .. }) => max.get(),
                 _ => 1,
             };
@@ -197,18 +223,45 @@ fn validate_records(
                 return Err(GameplayError::InvalidState);
             }
         }
-        if let Some(active) = &actor.combat.active_attack {
-            let spec = catalog
-                .ability(&active.ability_id)
-                .ok_or(GameplayError::InvalidState)?;
-            if active.cursor > spec.duration
-                || active
-                    .active_windows
-                    .iter()
-                    .any(|id| !spec.windows.iter().any(|w| w.id == *id))
+        for (&key, &count) in &actor.tags.grants {
+            if catalog.tag(key.0).is_none()
+                || matches!(key.1, TagSource::Effect(_)) && expected.remove(&key) != Some(count)
             {
                 return Err(GameplayError::InvalidState);
             }
+        }
+        if !expected.is_empty() {
+            return Err(GameplayError::InvalidState);
+        }
+        let combat = &actor.combat;
+        if let Some(active) = &combat.active_attack {
+            let spec = catalog
+                .ability(&active.ability_id)
+                .ok_or(GameplayError::InvalidState)?;
+            // Cursor points at the next unprocessed tick. Exits there have not run yet.
+            if active.id.source != AttackSource::Local
+                || active.id.activation_serial == 0
+                || active.id.activation_serial != combat.activation_serial
+                || active.cursor >= spec.duration
+            {
+                return Err(GameplayError::InvalidState);
+            }
+            let expected: BTreeSet<_> = spec
+                .windows
+                .iter()
+                .filter(|w| w.start < active.cursor && active.cursor <= w.end)
+                .map(|w| w.id.clone())
+                .collect();
+            if active.active_windows != expected {
+                return Err(GameplayError::InvalidState);
+            }
+        }
+        if combat
+            .consumed_hits
+            .iter()
+            .any(|h| h.attack.actor != actor.key || !combat::hits::owns_attack(combat, h.attack))
+        {
+            return Err(GameplayError::InvalidState);
         }
         if actor
             .combat
@@ -228,63 +281,49 @@ fn validate_records(
         }
     }
     for hold in interactions.holds.values() {
-        if !catalog.interactables.iter().any(|spec| {
-            spec.mode == InteractionMode::Hold
-                && spec.action_id == hold.action_id
-                && hold.held_ticks.0 <= spec.required_ticks.get()
-        }) {
+        let spec = catalog
+            .interactable(&hold.template_id)
+            .ok_or(GameplayError::InvalidState)?;
+        if interactions
+            .previous_inside
+            .get(&(hold.actor, hold.target))
+            .is_some_and(|inside| inside.template != hold.template_id)
+            || spec.mode != InteractionMode::Hold
+            || spec.action_id != hold.action_id
+            || hold.held_ticks.0 == 0
+            || hold.held_ticks.0 >= spec.required_ticks.get()
+        {
             return Err(GameplayError::InvalidState);
         }
     }
     Ok(())
 }
 
-/// Rebuild only derived values, after bounding the full allocation and validating references.
+fn inherited(
+    actor: &GameplayActor,
+    catalog: &GameplayCatalogAsset,
+) -> Result<BTreeMap<TagId, u32>, GameplayError> {
+    let mut counts = BTreeMap::new();
+    for (&(tag, _), &count) in &actor.tags.grants {
+        let mut next = Some(tag);
+        while let Some(id) = next {
+            let slot = counts.entry(id).or_insert(0u32);
+            *slot = slot.checked_add(count).ok_or(GameplayError::Overflow)?;
+            next = catalog.tag(id).ok_or(GameplayError::InvalidState)?.parent;
+        }
+    }
+    Ok(counts)
+}
+
+/// Only decoded projections omit caches. Live branches must already agree with their inputs.
 pub(crate) fn rebuild(
     state: &mut GameplayState,
     catalog: &GameplayCatalogAsset,
 ) -> Result<(), GameplayError> {
-    validate(state, catalog)?;
-    rebuild_caches(&mut state.actors, catalog)
-}
-
-pub(crate) fn prepare_snapshot(
-    actors: &mut Actors,
-    tick: SimTick,
-    next: EffectInstanceId,
-    interactions: &InteractionState,
-    catalog: &GameplayCatalogAsset,
-) -> Result<(), GameplayError> {
-    validate_identities(actors, next, interactions)?;
-    validate_records(actors, tick, interactions, catalog)?;
-    rebuild_caches(actors, catalog)
-}
-
-fn rebuild_caches(
-    actors: &mut Actors,
-    catalog: &GameplayCatalogAsset,
-) -> Result<(), GameplayError> {
-    for actor in actors.values_mut() {
-        let counts = &mut actor.tags.inherited_counts;
-        counts.clear();
-        counts.resize(catalog.tags.len() + 1, 0);
-        for (&(tag, _), &count) in &actor.tags.grants {
-            let mut next = Some(tag);
-            while let Some(id) = next {
-                let spec = catalog.tag(id).ok_or(GameplayError::InvalidState)?;
-                let slot = &mut counts[usize::from(id.0)];
-                *slot = slot.checked_add(count).ok_or(GameplayError::Overflow)?;
-                next = spec.parent;
-            }
-        }
-        actor.attributes.current.clone_from(&actor.attributes.base);
-        if actor.effects.values().any(|e| {
-            catalog
-                .effect(&e.effect_id)
-                .is_some_and(|s| !s.modifiers.is_empty())
-        }) {
-            crate::attributes::recompute(catalog, actor)?;
-        }
+    validate_primary(state, catalog)?;
+    for actor in state.actors.values_mut() {
+        actor.tags.inherited_counts = inherited(actor, catalog)?;
+        attributes::recompute(catalog, actor)?;
     }
     Ok(())
 }

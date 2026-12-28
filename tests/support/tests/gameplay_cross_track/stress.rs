@@ -44,6 +44,9 @@ fn rules() -> GameplayCatalogAsset {
         effect.duration = EffectDuration::Infinite;
         effect.stacking = Some(StackingPolicy::Independent);
         effect.scope = StackScope::BySource;
+        if id == "high" {
+            effect.grants.push(TagId(2));
+        }
         if poison {
             if id == "local" {
                 effect.clock = EffectClock::TargetActorLocal;
@@ -122,6 +125,18 @@ fn simulate(
         }
         3 => frame.combat.hurtboxes.push(hurt(respawn())),
         _ => {}
+    }
+    if t >= 5 && t.is_multiple_of(37) {
+        let player = &state.actors[&actor(3)];
+        let ready = tags::matches_query(&player.tags, &TagQuery::Has(TagId(1))).unwrap()
+            && player.attributes.current[&"rank".into()] == value(81);
+        assert!(ready);
+        if ready {
+            frame.commands.push(GameplayCommand::Grounded {
+                actor: actor(3),
+                grounded: true,
+            });
+        }
     }
     if fixed.for_seat(REMOTE).pressed("advance") {
         frame.commands.push(GameplayCommand::Freeze {
@@ -261,11 +276,10 @@ fn sourced_effects_respawn_and_reordered_late_join_stay_exact_for_600_ticks() {
     let origin = live.encode_checkpoint(&mut bytes).unwrap();
     assert_eq!(origin, BeforeFrame(5));
     let envelope = PortableEnvelope::decode(&bytes, Default::default()).unwrap();
-    assert!(
-        envelope
-            .sections
-            .contains(&(PORTABLE_SECTION_ID.into(), export_portable(s).unwrap()))
-    );
+    assert!(envelope.sections.contains(&(
+        PORTABLE_SECTION_ID.into(),
+        export_portable(s, &rules()).unwrap()
+    )));
     let mut joined = simulation();
     assert_eq!(joined.decode_checkpoint(&bytes).unwrap(), origin);
     assert_ne!(first_entity(&mut live), first_entity(&mut joined));
@@ -292,7 +306,9 @@ fn sourced_effects_respawn_and_reordered_late_join_stay_exact_for_600_ticks() {
     };
     for row in &inputs {
         let f = joined.tick().unwrap();
+        live.step(f, row).unwrap();
         joined.step(f, row).unwrap();
+        assert_eq!(state(&live), state(&joined), "late join diverged at {f:?}");
         log.samples
             .push((f.after_step(), joined.state_digest().unwrap()));
     }

@@ -1,4 +1,4 @@
-//! One-based tag preorder with source counts and a dense ancestor index.
+//! One-based tag preorder with source counts and a sparse ancestor index.
 use crate::*;
 use std::collections::BTreeSet;
 
@@ -75,13 +75,11 @@ pub fn matches_query(tags: &GameplayTagContainer, query: &TagQuery) -> Result<bo
         sim::limit("query depth", GameplayLimits::MAX.max_tag_depth, depth)?;
         match query {
             TagQuery::Has(id) | TagQuery::Exact(id) => {
-                let count = tags
-                    .inherited_counts
-                    .get(usize::from(id.0))
-                    .filter(|_| id.0 != 0)
-                    .ok_or_else(|| unknown(*id))?;
+                if id.0 == 0 {
+                    return Err(unknown(*id));
+                }
                 Ok(if matches!(query, TagQuery::Has(_)) {
-                    *count > 0
+                    tags.inherited_counts.contains_key(id)
                 } else {
                     // External is the final TagSource variant in the frozen order.
                     tags.grants
@@ -123,6 +121,7 @@ pub fn grant(
     tag: TagId,
     source: TagSource,
 ) -> Result<(), GameplayError> {
+    check_public_source(source)?;
     change(catalog, tags, tag, source, true)
 }
 
@@ -132,10 +131,20 @@ pub fn revoke(
     tag: TagId,
     source: TagSource,
 ) -> Result<(), GameplayError> {
+    check_public_source(source)?;
     change(catalog, tags, tag, source, false)
 }
 
-fn change(
+fn check_public_source(source: TagSource) -> Result<(), GameplayError> {
+    match source {
+        TagSource::Actor(_) | TagSource::External(_) => Ok(()),
+        TagSource::Effect(_) | TagSource::Ability(_) => {
+            Err(GameplayError::ReservedTagSource(source))
+        }
+    }
+}
+
+pub(crate) fn change(
     catalog: &GameplayCatalogAsset,
     tags: &mut GameplayTagContainer,
     tag: TagId,
@@ -154,12 +163,8 @@ fn change(
     let mut changes = Vec::new();
     while let Some(id) = cursor {
         let record = catalog.tag(id).ok_or_else(|| unknown(id))?;
-        let i = usize::from(id.0);
-        let count = tags
-            .inherited_counts
-            .get(i)
-            .ok_or(GameplayError::InvalidState)?;
-        changes.push((i, adjust(*count)?));
+        let count = tags.inherited_counts.get(&id).copied().unwrap_or_default();
+        changes.push((id, adjust(count)?));
         cursor = record.parent;
     }
     let count = adjust(tags.grants.get(&key).copied().unwrap_or_default())?;
@@ -169,7 +174,11 @@ fn change(
         tags.grants.insert(key, count);
     }
     for (i, n) in changes {
-        tags.inherited_counts[i] = n;
+        if n == 0 {
+            tags.inherited_counts.remove(&i);
+        } else {
+            tags.inherited_counts.insert(i, n);
+        }
     }
     Ok(())
 }
