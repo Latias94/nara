@@ -575,6 +575,10 @@ fn checkpoints_preserve_policy_and_crossing_but_ignore_metrics() {
         world.entity_mut(run.agents.0).insert((row.0, row.2));
         world.entity_mut(run.agents.1).insert((row.1, row.3));
         world.resource_mut::<NavStepMetrics2d>().avoidance_us = u64::MAX;
+        world.resource_mut::<NavStepMetrics2d>().submitted_agents = usize::MAX;
+        world.resource_mut::<NavStepMetrics2d>().hodox_batch_members = usize::MAX;
+        world.resource_mut::<NavStepMetrics3d>().discarded_outputs = usize::MAX;
+        world.resource_mut::<NavStepMetrics3d>().retries = usize::MAX;
         world.resource_mut::<NavStepMetrics3d>().searches_performed = usize::MAX;
         assert_eq!(digest(&run), saved);
         run.policy(id, if policy == Closed { DrainOnly } else { Closed });

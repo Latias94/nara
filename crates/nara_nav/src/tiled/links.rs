@@ -140,7 +140,7 @@ impl TiledNavMesh3d {
     fn move_links(
         &mut self,
         changes: &crate::traversal::MotionChanges<DVec3>,
-    ) -> BTreeSet<OffMeshLinkId> {
+    ) -> Option<BTreeSet<OffMeshLinkId>> {
         let mut batch = Vec::new();
         for &(id, points) in changes {
             let Some(points) = points else { continue };
@@ -151,7 +151,6 @@ impl TiledNavMesh3d {
                 continue;
             };
             if a.position != b.position {
-                self.links.remove(id);
                 batch.push((
                     id,
                     old,
@@ -162,8 +161,8 @@ impl TiledNavMesh3d {
                 ));
             }
         }
-        let (moved, _rejected) = crate::traversal::commit_link_batch(
-            &mut self.links,
+        let (moved, _rejected) = crate::traversal::plan_link_batch(
+            &self.links,
             &batch,
             MAX_LINKS_PER_FACE,
             |link| crate::traversal::PlacementSpec {
@@ -177,34 +176,37 @@ impl TiledNavMesh3d {
                     NavQueryError::LinkDegree(face.triangle)
                 }
             },
-            Links::insert,
         );
-        for &(id, old, _) in &batch {
+        self.runtime
+            .publish_placements(
+                changes,
+                batch
+                    .iter()
+                    .map(|&(id, _, next)| (id, next.desc(), next.policy)),
+                &moved,
+            )
+            .ok()?;
+        for &id in &moved {
+            self.links.remove(id);
+        }
+        for (id, old, next) in batch {
             if moved.contains(&id) {
+                self.links.insert(id, next).expect("verified placement");
                 self.link_changed(old.anchors);
             }
         }
-        moved
+        Some(moved)
     }
-
+    fn motions_published(&mut self, changes: &crate::traversal::MotionChanges<DVec3>) {
+        for &(id, _) in changes {
+            self.motion_changed(id);
+        }
+    }
     fn motion_changed(&mut self, id: OffMeshLinkId) {
         let link = self.links.entries.get_mut(&id).unwrap();
         link.ready = self.motions[&id].ready;
         let anchors = link.anchors;
-        let mut tx = self.runtime.tx();
-        tx.upsert_link(
-            self.runtime.ids[&id],
-            link.desc(),
-            if link.ready {
-                link.policy
-            } else {
-                OffMeshLinkPolicy::Closed
-            }
-            .into(),
-        );
-        if self.runtime.commit(tx).is_ok() {
-            self.link_changed(anchors);
-        }
+        self.link_changed(anchors);
     }
 
     /// Endpoints use the current local basis. Unloading either endpoint retires the handle.
@@ -275,7 +277,10 @@ impl TiledNavMesh3d {
             return false;
         };
         if link.policy != policy {
-            if !self.runtime.set_policy(id, policy) {
+            if !self
+                .runtime
+                .set_policy(id, crate::traversal::effective_policy(policy, link.ready))
+            {
                 return false;
             }
             link.policy = policy;
@@ -429,6 +434,25 @@ mod tests {
     }
 
     #[test]
+    fn requested_policy_cannot_bypass_unsampled_anchors() {
+        let mut grid = TiledNavMesh3d::from_mesh(Default::default(), &strip_mesh(1)).unwrap();
+        let link = dock(1.);
+        let id = grid.add_off_mesh_link(link, 0.).unwrap();
+        assert!(grid.set_off_mesh_link_anchors(id, World(link.start), World(link.end)));
+        assert!(grid.set_off_mesh_link_policy(id, OffMeshLinkPolicy::Closed));
+        assert!(grid.set_off_mesh_link_policy(id, OffMeshLinkPolicy::Open));
+        assert!(matches!(
+            grid.reachability(link.start, link.end, 0.),
+            crate::NavReachability::Unreachable
+        ));
+        assert!(grid.update_link_anchors(|_, _| None));
+        assert!(matches!(
+            grid.reachability(link.start, link.end, 0.),
+            crate::NavReachability::Reachable(_)
+        ));
+    }
+
+    #[test]
     fn tiled_move_links_long_conflict_chain_commits_with_linear_inserts() {
         const CHAIN_LEN: usize = 256;
         let mesh = strip_mesh(32);
@@ -451,7 +475,7 @@ mod tests {
         let stationary = grid.add_off_mesh_link(dock(stationary_z), 0.0).unwrap();
         grid.set_off_mesh_link_policy(stationary, OffMeshLinkPolicy::Closed);
 
-        // Verify linear O(N) insert count directly against real tiled `Links`.
+        // Verify the planner leaves the original entries in tiled `Links`.
         let mut batch = Vec::with_capacity(CHAIN_LEN);
         for (i, &id) in ids.iter().enumerate() {
             let old = grid.links.entries[&id];
@@ -472,7 +496,6 @@ mod tests {
                     false,
                 )
                 .unwrap();
-            grid.links.remove(id);
             batch.push((
                 id,
                 old,
@@ -482,9 +505,8 @@ mod tests {
                 },
             ));
         }
-        let mut insert_calls = 0usize;
-        let (moved, rejected) = crate::traversal::commit_link_batch(
-            &mut grid.links,
+        let (moved, rejected) = crate::traversal::plan_link_batch(
+            &grid.links,
             &batch,
             MAX_LINKS_PER_FACE,
             |link| crate::traversal::PlacementSpec {
@@ -498,14 +520,10 @@ mod tests {
                     NavQueryError::LinkDegree(face.triangle)
                 }
             },
-            |links, id, next| {
-                insert_calls += 1;
-                links.insert(id, next)
-            },
         );
         assert!(moved.is_empty());
         assert_eq!(rejected.len(), CHAIN_LEN);
-        assert_eq!(insert_calls, CHAIN_LEN);
+        assert_eq!(grid.links.entries.len(), CHAIN_LEN + 1);
 
         // Also exercise public `update_link_anchors` end-to-end on the 256-link chain.
         for (i, &id) in ids.iter().enumerate() {

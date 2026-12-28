@@ -131,6 +131,8 @@ pub struct GridNav2d {
     cells: Vec<Terrain>,
     revision: u64,
     custom_costs: usize,
+    // One lazy summary per terrain revision, shared across all query masks.
+    costs: std::sync::OnceLock<[(u16, u16); 32]>,
     block_edits: Vec<BlockEdit>,
     applied: Once,
 }
@@ -181,6 +183,7 @@ impl GridNav2d {
             cells,
             revision: 0,
             custom_costs: 0,
+            costs: Default::default(),
             block_edits: Vec::new(),
             applied: Once::new(),
         })
@@ -222,7 +225,7 @@ impl GridNav2d {
             return self.set_rect_blocked(cell, cell, blocked);
         }
         *self.cells[index].blocked.get_mut() = blocked;
-        self.revision = self.revision.wrapping_add(1);
+        self.advance_revision(1);
         true
     }
 
@@ -235,7 +238,7 @@ impl GridNav2d {
         let old = std::mem::replace(&mut self.cells[index].cost, cost);
         self.custom_costs -= usize::from(old != DEFAULT_COST && old != 0);
         self.custom_costs += usize::from(cost != DEFAULT_COST && cost != 0);
-        self.revision = self.revision.wrapping_add(1);
+        self.advance_revision(1);
         true
     }
 
@@ -244,7 +247,7 @@ impl GridNav2d {
             return false;
         };
         self.cells[index].area_mask = area_mask;
-        self.revision = self.revision.wrapping_add(1);
+        self.advance_revision(1);
         true
     }
 
@@ -259,8 +262,38 @@ impl GridNav2d {
             self.applied = Once::new();
         }
         self.block_edits.push(BlockEdit { min, max, blocked });
-        self.revision = self.revision.wrapping_add(1);
+        self.advance_revision(1);
         true
+    }
+
+    fn advance_revision(&mut self, count: u64) {
+        self.revision = self.revision.wrapping_add(count);
+        self.costs.take();
+    }
+
+    fn cost_range(&self, mask: u32) -> Option<(u16, u16)> {
+        let ranges = self.costs.get_or_init(|| {
+            self.apply_blocks();
+            let mut ranges = [(u16::MAX, 0u16); 32];
+            for cell in &self.cells {
+                if !cell.passable(u32::MAX) {
+                    continue;
+                }
+                let mut bits = cell.area_mask;
+                while bits != 0 {
+                    let (min, max) = &mut ranges[bits.trailing_zeros() as usize];
+                    *min = (*min).min(cell.cost);
+                    *max = (*max).max(cell.cost);
+                    bits &= bits - 1;
+                }
+            }
+            ranges
+        });
+        ranges
+            .iter()
+            .enumerate()
+            .filter_map(|(i, &range)| (mask & (1 << i) != 0 && range.1 != 0).then_some(range))
+            .reduce(|(a, b), (c, d)| (a.min(c), b.max(d)))
     }
 
     fn apply_blocks(&self) {
@@ -379,4 +412,22 @@ impl FlowField2d {
         let cost = self.integration[self.layout.index(cell)?];
         (cost != u64::MAX).then_some(cost.min(u64::from(u32::MAX)) as u32)
     }
+}
+
+#[test]
+fn weighted_summaries_follow_masks_block_batches_and_edits() {
+    let mut grid = GridNav2d::new(3, 1, 1., Vec2::ZERO).unwrap();
+    let center = GridCell::new(1, 0);
+    grid.set_cost(center, 3);
+    grid.set_area_mask(center, 6);
+    assert_eq!(grid.cost_range(1), Some((10, 10)));
+    assert_eq!(grid.cost_range(2), Some((3, 3)));
+    assert_eq!(grid.cost_range(5), Some((3, 10)));
+    grid.set_rect_blocked(center, center, true);
+    assert_eq!(grid.cost_range(6), None);
+    grid.set_blocked(center, false);
+    grid.set_cost(center, 30);
+    assert_eq!(grid.cost_range(7), Some((10, 30)));
+    grid.set_cost(center, 0);
+    assert_eq!(grid.cost_range(7), Some((10, 10)));
 }

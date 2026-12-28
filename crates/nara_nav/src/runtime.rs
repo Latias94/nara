@@ -11,9 +11,46 @@ use std::{
     sync::Arc,
 };
 
+// Scratch belongs to a worker and dimension. A returned path owns its output,
+// so its initial capacity must never reflect a previous query's frontier.
+#[derive(Default)]
+struct Workspace {
+    capacity: usize,
+    scratch: QueryScratch,
+}
 thread_local! {
-    static SEARCH: std::cell::RefCell<(usize, QueryScratch)> =
-        std::cell::RefCell::new((32, QueryScratch::with_capacity(128, 32)));
+    static WORKSPACES: std::cell::RefCell<[Workspace; 2]> = Default::default();
+}
+
+pub(crate) type Search<T> = Result<T, SearchOutcome>;
+
+impl Workspace {
+    fn run<T>(
+        elevated: bool,
+        mut attempt: impl FnMut(&mut QueryScratch, usize) -> Search<T>,
+    ) -> Search<T> {
+        const RETAIN: usize = 2048;
+        const LIMIT: usize = 1 << 20;
+        WORKSPACES.with_borrow_mut(|slots| {
+            let slot = &mut slots[usize::from(elevated)];
+            let mut output = 32;
+            loop {
+                let result = if output > RETAIN {
+                    attempt(&mut QueryScratch::with_capacity(output * 4, output), output)
+                } else {
+                    if slot.capacity < output {
+                        slot.scratch = QueryScratch::with_capacity(output * 4, output);
+                        slot.capacity = output;
+                    }
+                    attempt(&mut slot.scratch, output)
+                };
+                match result {
+                    Err(SearchOutcome::ScratchTooSmall) if output < LIMIT => output *= 2,
+                    other => return other,
+                }
+            }
+        })
+    }
 }
 
 /// Fixed tick, stream sequence, affected identities and directed portal edits.
@@ -397,6 +434,35 @@ impl<V: SurfacePoint> Runtime<V> {
     pub fn filter(&self, f: &NavQueryFilter) -> hodox::filter::NavQueryFilter {
         f.hodox(self.profile)
     }
+    #[cfg(feature = "3d")]
+    pub fn publish_placements(
+        &mut self,
+        changes: &crate::traversal::MotionChanges<glam::DVec3>,
+        placements: impl Iterator<Item = (OffMeshLinkId, hodox::OffMeshLinkDesc<V>, OffMeshLinkPolicy)>,
+        moved: &std::collections::BTreeSet<OffMeshLinkId>,
+    ) -> Result<(), TransactionError> {
+        let mut tx = self.tx();
+        let mut dirty = false;
+        for (id, desc, policy) in placements {
+            if moved.contains(&id) {
+                tx.upsert_link(self.ids[&id], desc, policy.into());
+                dirty = true;
+            }
+        }
+        for &(id, _) in changes {
+            let key = self.ids[&id];
+            if !moved.contains(&id)
+                && self.world.view().policy(key) != Some(OffMeshLinkPolicy::Closed.into())
+            {
+                tx.set_link_policy(key, OffMeshLinkPolicy::Closed.into());
+                dirty = true;
+            }
+        }
+        if dirty {
+            self.commit(tx)?;
+        }
+        Ok(())
+    }
     pub fn set_policy(&mut self, id: OffMeshLinkId, policy: OffMeshLinkPolicy) -> bool {
         let Some(&key) = self.ids.get(&id) else {
             return false;
@@ -567,6 +633,9 @@ impl<V: SurfacePoint> Runtime<V> {
         }
         Some(hit)
     }
+    pub fn sample<T>(&self, mut visit: impl FnMut(&mut QueryScratch) -> Search<T>) -> Search<T> {
+        Workspace::run(V::HAS_ELEVATION, |scratch, _| visit(scratch))
+    }
     pub fn plan(
         &self,
         start: SurfaceLocation<V>,
@@ -574,11 +643,13 @@ impl<V: SurfacePoint> Runtime<V> {
         end: Option<SurfaceLocation<V>>,
         filter: &NavQueryFilter,
         partial: bool,
-    ) -> Option<(Planned<V>, bool)> {
+    ) -> Search<(Planned<V>, bool)> {
         if !goal.xyz().is_finite() || (!partial && end.is_none()) {
-            return None;
+            return Err(SearchOutcome::Unreachable);
         }
-        let target = end.or_else(|| self.nearest(goal, f32::INFINITY, filter))?;
+        let target = end
+            .or_else(|| self.nearest(goal, f32::INFINITY, filter))
+            .ok_or(SearchOutcome::Unknown)?;
         let view = self.world.view();
         let query = view.query();
         let f = self.filter(filter);
@@ -586,40 +657,32 @@ impl<V: SurfacePoint> Runtime<V> {
             budget: QueryBudget(u32::MAX),
             partial,
         };
-        SEARCH.with_borrow_mut(|(n, scratch)| {
-            loop {
-                let mut path = PathOutput::with_capacity(*n);
-                let outcome = if end.is_none() && !V::HAS_ELEVATION {
-                    // The convenience partial fallback has no retained goal location.
-                    query.find_path(start.point, target.point, f, request, scratch, &mut path)
-                } else {
-                    query.find_path_from(start, target, f, request, scratch, &mut path)
-                };
-                match outcome {
-                    SearchOutcome::ScratchTooSmall if *n < 1 << 20 => {
-                        *n *= 2;
-                        *scratch = QueryScratch::with_capacity(*n * 4, *n);
-                    }
-                    SearchOutcome::Complete | SearchOutcome::Partial => {
-                        return Some((
-                            Planned {
-                                path,
-                                #[cfg(feature = "rollback")]
-                                recipe: Recipe {
-                                    root: self.world.capture(),
-                                    profile: self.profile,
-                                    start,
-                                    goal,
-                                    end,
-                                    filter: filter.clone(),
-                                    partial,
-                                },
-                            },
-                            end.is_none() || outcome == SearchOutcome::Partial,
-                        ));
-                    }
-                    _ => return None,
-                }
+        Workspace::run(V::HAS_ELEVATION, |scratch, n| {
+            let mut path = PathOutput::with_capacity(n);
+            let outcome = if end.is_none() && !V::HAS_ELEVATION {
+                // The convenience partial fallback has no retained goal location.
+                query.find_path(start.point, target.point, f, request, scratch, &mut path)
+            } else {
+                query.find_path_from(start, target, f, request, scratch, &mut path)
+            };
+            match outcome {
+                SearchOutcome::Complete | SearchOutcome::Partial => Ok((
+                    Planned {
+                        path,
+                        #[cfg(feature = "rollback")]
+                        recipe: Recipe {
+                            root: self.world.capture(),
+                            profile: self.profile,
+                            start,
+                            goal,
+                            end,
+                            filter: filter.clone(),
+                            partial,
+                        },
+                    },
+                    end.is_none() || outcome == SearchOutcome::Partial,
+                )),
+                evidence => Err(evidence),
             }
         })
     }
@@ -629,31 +692,26 @@ impl<V: SurfacePoint> Runtime<V> {
         #[cfg(feature = "rollback")] recipe: &Option<Recipe<V>>,
     ) -> Option<Planned<V>> {
         let view = self.world.view();
-        SEARCH.with_borrow_mut(|(n, scratch)| {
-            loop {
-                let mut path = PathOutput::with_capacity(*n);
-                match view.query().pull_funnel(
-                    corridor,
-                    QueryBudget(u32::MAX),
-                    scratch,
-                    &mut path.steps,
-                ) {
-                    SearchOutcome::Complete => {
-                        path.corridor = corridor.clone();
-                        return Some(Planned {
-                            path,
-                            #[cfg(feature = "rollback")]
-                            recipe: recipe.clone()?,
-                        });
-                    }
-                    SearchOutcome::ScratchTooSmall if *n < 1 << 20 => {
-                        *n *= 2;
-                        *scratch = QueryScratch::with_capacity(*n * 4, *n);
-                    }
-                    _ => return None,
+        Workspace::run(V::HAS_ELEVATION, |scratch, n| {
+            let mut path = PathOutput::with_capacity(n);
+            match view.query().pull_funnel(
+                corridor,
+                QueryBudget(u32::MAX),
+                scratch,
+                &mut path.steps,
+            ) {
+                SearchOutcome::Complete => {
+                    path.corridor = corridor.clone();
+                    Ok(Planned {
+                        path,
+                        #[cfg(feature = "rollback")]
+                        recipe: recipe.clone().ok_or(SearchOutcome::Invalidated)?,
+                    })
                 }
+                evidence => Err(evidence),
             }
         })
+        .ok()
     }
     pub fn marker(&self, key: LinkId, start: V) -> Option<(OffMeshLinkId, bool, crate::NavAreaId)> {
         let id = *self.ids.lookup().reverse.get(&key)?;
@@ -667,4 +725,18 @@ impl<V: SurfacePoint> Runtime<V> {
 }
 fn snap(v: DVec3, round: fn(f64) -> f64) -> DVec3 {
     DVec3::new(round(v.x * 256.), round(v.y * 256.), round(v.z * 256.)) / 256.
+}
+
+#[test]
+fn output_starts_small_after_an_oversize_query() {
+    Workspace::run(true, |_, n| {
+        if n < 4096 {
+            Err(SearchOutcome::ScratchTooSmall)
+        } else {
+            Ok(())
+        }
+    })
+    .unwrap();
+    assert_eq!(Workspace::run(true, |_, n| Ok(n)), Ok(32));
+    WORKSPACES.with_borrow(|slots| assert!(slots[1].capacity < 4096));
 }

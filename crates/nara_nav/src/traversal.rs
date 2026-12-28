@@ -109,7 +109,8 @@ pub(crate) enum BatchConflict<F> {
     FaceDegree(F),
 }
 
-/// Commits a batch of already-unindexed link moves while isolating conflicts in linear time.
+/// Plan moves against the committed indices. Discount moving keys and face counts
+/// without removing them until the graph transaction succeeds.
 ///
 /// Phase 1 models exact key-occupancy dependencies as a functional graph (each mover depends on
 /// at most one other mover whose `old` key equals its `next` key), so:
@@ -121,20 +122,14 @@ pub(crate) enum BatchConflict<F> {
 /// overflowing net-entrants (preferring clean reverts that do not trigger secondary overflows
 /// or key cascades) together with their active key dependents.
 ///
-/// Phase 3 applies the verified final placements to `state` in exactly `batch.len()` inserts
-/// with zero speculative rollbacks.
 #[cfg(feature = "3d")]
-pub(crate) fn commit_link_batch<S, L, K, F, E>(
-    state: &mut S,
+pub(crate) fn plan_link_batch<S, L, K, F, E>(
+    state: &S,
     batch: &[(OffMeshLinkId, L, L)],
     face_cap: usize,
     mut describe: impl FnMut(&L) -> PlacementSpec<K, F>,
-    (mut stationary_has_key, mut stationary_face_degree): (
-        impl FnMut(&S, &K) -> bool,
-        impl FnMut(&S, F) -> usize,
-    ),
+    (mut has_key, mut face_degree): (impl FnMut(&S, &K) -> bool, impl FnMut(&S, F) -> usize),
     mut map_error: impl FnMut(BatchConflict<F>) -> E,
-    mut insert: impl FnMut(&mut S, OffMeshLinkId, L) -> Result<(), E>,
 ) -> (
     std::collections::BTreeSet<OffMeshLinkId>,
     Vec<(OffMeshLinkId, E)>,
@@ -143,7 +138,6 @@ where
     L: Copy,
     K: Copy + Eq + std::hash::Hash,
     F: Copy + Eq + std::hash::Hash,
-    E: std::fmt::Debug,
 {
     use std::collections::{BTreeSet, HashMap, HashSet, VecDeque};
 
@@ -161,11 +155,20 @@ where
         let prior = old_owner.insert(old_spec.key, index);
         debug_assert!(
             prior.is_none(),
-            "unindexed batch links must have distinct original keys"
+            "batch links must have distinct original keys"
         );
         old_specs.push(old_spec);
         next_specs.push(next_spec);
     }
+
+    let mut departing = HashMap::<F, usize>::new();
+    for spec in &old_specs {
+        for face in spec.faces.iter() {
+            *departing.entry(face).or_default() += 1;
+        }
+    }
+    let mut stationary_face_degree =
+        |face| face_degree(state, face) - departing.get(&face).copied().unwrap_or(0);
 
     // Phase 1a: direct stationary collisions and functional-graph dependency edges.
     let mut rejected_reason: Vec<Option<BatchConflict<F>>> = vec![None; n];
@@ -174,7 +177,7 @@ where
 
     for i in 0..n {
         let next_key = next_specs[i].key;
-        if stationary_has_key(state, &next_key) {
+        if !old_owner.contains_key(&next_key) && has_key(state, &next_key) {
             rejected_reason[i] = Some(BatchConflict::Duplicate);
             rejected.push((batch[i].0, map_error(BatchConflict::Duplicate)));
         } else if let Some(&owner) = old_owner.get(&next_key) {
@@ -244,7 +247,7 @@ where
         let hits_stationary_full = next_specs[i]
             .faces
             .entered_from(old_specs[i].faces)
-            .any(|face| stationary_face_degree(state, face) >= face_cap);
+            .any(|face| stationary_face_degree(face) >= face_cap);
         let entered = next_specs[i].faces.entered_count(old_specs[i].faces);
         let rank = (hits_stationary_full, entered, i);
         winner_by_next_key
@@ -307,12 +310,12 @@ where
         for face in old_specs[i].faces.iter() {
             face_deg
                 .entry(face)
-                .or_insert_with(|| stationary_face_degree(state, face));
+                .or_insert_with(|| stationary_face_degree(face));
         }
         for face in next_specs[i].faces.iter() {
             face_deg
                 .entry(face)
-                .or_insert_with(|| stationary_face_degree(state, face));
+                .or_insert_with(|| stationary_face_degree(face));
         }
         let active_faces = if in_m[i] {
             let prev = next_claimant.insert(next_specs[i].key, i);
@@ -470,19 +473,48 @@ where
         debug_assert!(face_deg[&face] <= face_cap);
     }
 
-    // Phase 3: apply final verified placements in exactly `batch.len()` inserts.
-    let mut moved = BTreeSet::new();
-    for (i, &(id, old, next)) in batch.iter().enumerate() {
-        if in_m[i] {
-            insert(state, id, next)
-                .expect("planned moving off-mesh link must insert without conflict");
-            moved.insert(id);
-        } else {
-            insert(state, id, old)
-                .expect("original placement for rejected off-mesh link must re-insert");
+    let moved = batch
+        .iter()
+        .zip(in_m)
+        .filter_map(|(&(id, _, _), accept)| accept.then_some(id))
+        .collect();
+    (moved, rejected)
+}
+
+// Direction is part of an authored declaration, even for a bidirectional link.
+// Consume matching IDs in registration order and rekey each fresh motion once.
+pub(crate) fn remap_authored<T, V, K: Eq + std::hash::Hash>(
+    old: &std::collections::BTreeMap<OffMeshLinkId, T>,
+    fresh: &std::collections::BTreeMap<OffMeshLinkId, T>,
+    motions: &mut Motions<V>,
+    key: impl Fn(&T) -> K,
+) -> std::collections::BTreeMap<OffMeshLinkId, OffMeshLinkId> {
+    use std::collections::{HashMap, VecDeque};
+    let mut index = HashMap::<K, VecDeque<_>>::new();
+    for (&id, spec) in fresh {
+        index.entry(key(spec)).or_default().push_back(id);
+    }
+    let matches = old
+        .iter()
+        .filter_map(|(&id, spec)| Some((id, index.get_mut(&key(spec))?.pop_front()?)))
+        .collect::<std::collections::BTreeMap<_, _>>();
+    for (&id, other) in &matches {
+        if let Some(motion) = motions.remove(other) {
+            motions.insert(id, motion);
         }
     }
-    (moved, rejected)
+    matches
+}
+
+pub(crate) fn effective_policy(
+    requested: crate::OffMeshLinkPolicy,
+    ready: bool,
+) -> crate::OffMeshLinkPolicy {
+    if ready {
+        requested
+    } else {
+        crate::OffMeshLinkPolicy::Closed
+    }
 }
 
 macro_rules! motion_api {
@@ -530,8 +562,9 @@ macro_rules! motion_api {
                         offset: offset.$precise(),
                     },
                 });
-                let motion = self.motions.entry(id).or_default();
-                if motion.anchors != Some(anchors) {
+                if self.motions.get(&id).is_none_or(|motion| motion.anchors != Some(anchors)) {
+                    if !self.runtime.set_policy(id, $crate::OffMeshLinkPolicy::Closed) { return false; }
+                    let motion = self.motions.entry(id).or_default();
                     motion.anchors = Some(anchors);
                     motion.ready = false;
                     motion.last = None;
@@ -600,20 +633,19 @@ macro_rules! motion_api {
                 if changes.is_empty() {
                     return false;
                 }
-                let moved = self.move_links(&changes);
-                let mut changed = false;
-                for (id, points) in changes {
+                let Some(moved) = self.move_links(&changes) else { return false; };
+                changes.retain(|&(id,points)| {
                     let ready = moved.contains(&id);
                     let motion = self.motions.get_mut(&id).unwrap();
-                    if motion.ready != ready || motion.last != points {
-                        motion.last = points;
-                        motion.ready = ready;
-                        motion.revision += 1;
-                        self.motion_changed(id);
-                        changed = true;
-                    }
-                }
-                changed
+                    if motion.ready == ready && motion.last == points {return false;}
+                    motion.last = points;
+                    motion.ready = ready;
+                    motion.revision += 1;
+                    true
+                });
+                if changes.is_empty() {return false;}
+                self.motions_published(&changes);
+                true
             }
         }
     };
@@ -1309,7 +1341,10 @@ mod tests {
         table: &mut MockTable,
         batch: &[(OffMeshLinkId, Slot, Slot)],
     ) -> (BTreeSet<OffMeshLinkId>, Vec<(OffMeshLinkId, NavQueryError)>) {
-        commit_link_batch(
+        for &(id, old, _) in batch {
+            table.entries.insert(id, old);
+        }
+        let result = plan_link_batch(
             table,
             batch,
             table.max_per_face,
@@ -1322,8 +1357,16 @@ mod tests {
                 BatchConflict::Duplicate => NavQueryError::DuplicateLink,
                 BatchConflict::FaceDegree(face) => NavQueryError::LinkDegree(face),
             },
-            MockTable::insert,
-        )
+        );
+        for &(id, _, _) in batch {
+            table.entries.remove(&id);
+        }
+        for &(id, old, next) in batch {
+            table
+                .insert(id, if result.0.contains(&id) { next } else { old })
+                .unwrap();
+        }
+        result
     }
 
     #[test]

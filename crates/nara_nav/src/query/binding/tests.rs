@@ -203,6 +203,8 @@ fn reinserted_slot_reapplies_carves_and_preserves_filter_overrides() {
         radius: 0.2,
         height: 1.0
     }]));
+    assert!(!query.is_path_current(&old_path));
+    assert!(query.pull_funnel(&old_path).is_none());
     let removed = world
         .resource_mut::<Assets<NavMesh3dAsset>>()
         .remove(handle)

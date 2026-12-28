@@ -452,7 +452,7 @@ macro_rules! dimension {
                 };
                 let (planned, _) = runtime
                     .plan(self.start, self.goal, self.end, &self.filter, self.partial)
-                    .ok_or(Invalid)?;
+                    .map_err(|_| Invalid)?;
                 let mut corridor = planned.path.corridor;
                 let skip = corridor.len().checked_sub(keys.len()).ok_or(Invalid)?;
                 check(

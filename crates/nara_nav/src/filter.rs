@@ -219,6 +219,17 @@ pub enum NavReachability<P> {
     Partial(P),
     /// A mesh is installed, but no walkable start or route is available for the input.
     Unreachable,
-    /// No navigation mesh is installed.
+    /// No mesh is installed or the search lacks conclusive evidence.
     Unknown,
+}
+
+impl<P> NavReachability<P> {
+    pub(crate) fn from_search(search: crate::runtime::Search<(P, bool)>) -> Self {
+        match search {
+            Ok((path, false)) => Self::Reachable(path),
+            Ok((path, true)) => Self::Partial(path),
+            Err(hodox::SearchOutcome::Unreachable) => Self::Unreachable,
+            Err(_) => Self::Unknown,
+        }
+    }
 }

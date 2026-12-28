@@ -421,7 +421,78 @@ use hodox::{
 struct Product {
     tile: Arc<NavTile3d>,
     edges: Vec<(BoundaryEdge, Option<SeamSource>, usize)>,
+    layers: BTreeMap<Span, Vec<usize>>,
 }
+// Projection compares finite XZ positions exactly, including signed-zero equality.
+type Span = [[u64; 2]; 2];
+fn bits(x: f64) -> u64 {
+    if x == 0. { 0 } else { x.to_bits() }
+}
+fn span([a, b]: [DVec3; 2]) -> Span {
+    [a, b].map(|p| p.xz().to_array().map(bits))
+}
+
+impl Product {
+    // Select the peer's slot in height order before applying provenance filters.
+    // A slot is local to its original edge, so coincident layers can differ.
+    fn candidates(&self, peer: BoundaryEdge, climb: f64, matches: &mut Vec<usize>) {
+        matches.clear();
+        let [a, b] = peer.endpoints;
+        let Some(layers) = self.layers.get(&span([b, a])) else {
+            return;
+        };
+        let delta = |&i: &usize| self.edges[i].0.endpoints[0].y - b.y;
+        let lo = layers.partition_point(|i| delta(i) < -climb);
+        let hi = layers.partition_point(|i| delta(i) <= climb);
+        matches.extend(
+            layers[lo..hi]
+                .iter()
+                .copied()
+                .filter(|&i| (self.edges[i].0.endpoints[1].y - a.y).abs() <= climb),
+        );
+        let n = matches.len();
+        if n > 1 {
+            let mut rank = 0;
+            matches.retain(|&i| {
+                let keep = self.edges[i].2 % n == rank;
+                rank += 1;
+                keep
+            });
+            // Preserve the original border publication order.
+            matches.sort_unstable();
+        }
+    }
+}
+
+#[derive(Default)]
+struct BorderCuts {
+    positions: Vec<f64>,
+    counts: BTreeMap<[u64; 2], usize>,
+}
+impl BorderCuts {
+    fn new(tile: &NavMeshTile3d, side: Side, axis: usize) -> Self {
+        let mut index = Self::default();
+        for item in &tile.borders[side as usize] {
+            let [a, b] = tile.edges[item.data].endpoints.map(|p| p[axis]);
+            index.positions.extend([a, b]);
+            *index
+                .counts
+                .entry([bits(a.min(b)), bits(a.max(b))])
+                .or_default() += 1;
+        }
+        index.positions.sort_by(f64::total_cmp);
+        index.positions.dedup();
+        index
+    }
+}
+
+type DirectedEdges = BTreeMap<(u32, u32), (usize, usize)>;
+fn index_face(edges: &mut DirectedEdges, i: usize, t: [u32; 3]) {
+    for j in 0..3 {
+        edges.insert((t[j], t[(j + 1) % 3]), (i, j));
+    }
+}
+
 impl NavMeshTile3d {
     fn product(
         &self,
@@ -433,41 +504,39 @@ impl NavMeshTile3d {
         let mut triangles = self.mesh.triangles().to_vec();
         let mut parents: Vec<_> = (0..triangles.len() as u32).collect();
         let mut fragments = Vec::new();
+        let mut directed = DirectedEdges::new();
+        for (i, &face) in triangles.iter().enumerate() {
+            index_face(&mut directed, i, face);
+        }
+        let mut cuts = Vec::new();
         for side in Side::ALL {
             let other = side.neighbor(coord).and_then(lookup);
             let axis = match side {
                 Side::West | Side::East => 2,
                 _ => 0,
             };
+            let borders = other.as_ref().map(|peer| {
+                (
+                    BorderCuts::new(self, side, axis),
+                    BorderCuts::new(peer, side.opposite(), axis),
+                )
+            });
             for e in &self.borders[side as usize] {
                 let edge = self.edges[e.data];
                 let [a, b] = edge.endpoints;
-                let mut cuts = Vec::new();
-                if let Some(other) = &other {
-                    for o in &other.borders[side.opposite() as usize] {
-                        for p in other.edges[o.data].endpoints {
-                            let t = (p[axis] - a[axis]) / (b[axis] - a[axis]);
-                            if t > 0. && t < 1. {
-                                cuts.push((t, p[axis]));
-                            }
+                cuts.clear();
+                if let Some((local, peer)) = &borders {
+                    let (lo, hi) = (a[axis].min(b[axis]), a[axis].max(b[axis]));
+                    let begin = peer.positions.partition_point(|&x| x <= lo);
+                    let end = peer.positions.partition_point(|&x| x < hi);
+                    for &x in &peer.positions[begin..end] {
+                        let t = (x - a[axis]) / (b[axis] - a[axis]);
+                        if t > 0. && t < 1. {
+                            cuts.push((t, x));
                         }
                     }
-                }
-                // An edge can service several floors, but a seam fragment must
-                // have exactly one peer. Partition coincident contracts by height.
-                if let Some(other) = &other {
-                    let span = |edge: BoundaryEdge| {
-                        let [p, q] = edge.endpoints;
-                        [p[axis].min(q[axis]), p[axis].max(q[axis])]
-                    };
-                    let layers = |tile: &Self, side: Side| {
-                        tile.borders[side as usize]
-                            .iter()
-                            .filter(|item| span(tile.edges[item.data]) == span(edge))
-                            .count()
-                    };
-                    let n = layers(self, side).max(layers(other, side.opposite()));
-                    let [lo, hi] = span(edge);
+                    let key = [bits(lo), bits(hi)];
+                    let n = local.counts[&key].max(peer.counts.get(&key).copied().unwrap_or(0));
                     for i in 1..n {
                         let x = lo + (hi - lo) * i as f64 / n as f64;
                         cuts.push(((x - a[axis]) / (b[axis] - a[axis]), x));
@@ -484,16 +553,23 @@ impl NavMeshTile3d {
                 // of winding, world coordinates and absolute origin.
                 let last = cuts.len();
                 let ordinal = |i| if a[axis] < b[axis] { i } else { last - i };
-                for (index, (t, x)) in cuts.into_iter().enumerate() {
+                for (index, (t, x)) in cuts.iter().copied().enumerate() {
                     let mut p = a.lerp(b, t);
                     p[axis] = x;
                     let id = points.len() as u32;
                     points.push(p);
-                    let (i, j) = locate_edge(&triangles, start, end)
+                    let (i, j) = directed
+                        .remove(&(start, end))
                         .ok_or(NavTileError::OutsideTile(coord))?;
                     let third = triangles[i][(j + 2) % 3];
                     triangles[i] = [start, id, third];
                     triangles.push([id, end, third]);
+                    index_face(&mut directed, i, triangles[i]);
+                    index_face(
+                        &mut directed,
+                        triangles.len() - 1,
+                        *triangles.last().unwrap(),
+                    );
                     parents.push(parents[i]);
                     fragments.push((start, id, source, ordinal(index)));
                     start = id;
@@ -501,11 +577,13 @@ impl NavMeshTile3d {
                 fragments.push((start, end, source, ordinal(last)));
             }
         }
-        let edges = fragments
+        let edges: Vec<_> = fragments
             .into_iter()
             .map(|(a, b, source, ordinal)| {
-                let (face, side) =
-                    locate_edge(&triangles, a, b).expect("boundary fragment retained");
+                let (face, side) = directed
+                    .get(&(a, b))
+                    .copied()
+                    .expect("boundary fragment retained");
                 (
                     BoundaryEdge {
                         endpoints: [points[a as usize], points[b as usize]],
@@ -532,7 +610,21 @@ impl NavMeshTile3d {
         )
         .and_then(|tile| tile.with_surface_ids(Some(vec![SurfaceSheetId(0); parents.len()]), None))
         .map_err(|e| NavTileError::Publication(hodox::TransactionError::Surface(e)))?;
+        let mut layers = BTreeMap::<Span, Vec<usize>>::new();
+        for (i, (edge, _, _)) in edges.iter().enumerate() {
+            layers.entry(span(edge.endpoints)).or_default().push(i);
+        }
+        for ids in layers.values_mut() {
+            ids.sort_by(|&i, &j| {
+                let (a, b) = (edges[i].0, edges[j].0);
+                a.endpoints[0]
+                    .y
+                    .total_cmp(&b.endpoints[0].y)
+                    .then(a.edge.cmp(&b.edge))
+            });
+        }
         Ok(Product {
+            layers,
             tile: Arc::new(tile),
             edges,
         })
@@ -540,13 +632,6 @@ impl NavMeshTile3d {
 }
 fn same_envelope(a: AgentProfile, b: AgentProfile) -> bool {
     a.radius() == b.radius() && a.height() == b.height()
-}
-fn locate_edge(triangles: &[[u32; 3]], a: u32, b: u32) -> Option<(usize, usize)> {
-    triangles.iter().enumerate().find_map(|(i, t)| {
-        (0..3)
-            .find(|&j| t[j] == a && t[(j + 1) % 3] == b)
-            .map(|j| (i, j))
-    })
 }
 fn edge_index(edge: BoundaryEdge) -> (u32, u8) {
     ((edge.edge / 3) as u32, (edge.edge % 3) as u8)
@@ -682,6 +767,8 @@ impl TiledNavMesh3d {
             }
             products.insert(c, product);
         }
+        let mut matches = Vec::new();
+        let mut reciprocal = Vec::new();
         for &c in &changed {
             for peer in adjacent(c) {
                 if changed.contains(&peer) && peer < c {
@@ -692,12 +779,21 @@ impl TiledNavMesh3d {
                     entry.insert(other.product(peer, &lookup, profile)?);
                 }
                 let input = lookup(c).unwrap();
-                for &(a, src, slot_a) in &products[&c].edges {
-                    for &(b, dst, slot_b) in &products[&peer].edges {
-                        let [p, q] = b.endpoints;
-                        if a.endpoints.map(|v| v.xz()) != [q.xz(), p.xz()] {
+                let (local, remote) = (&products[&c], &products[&peer]);
+                reciprocal.clear();
+                for (j, &(b, _, _)) in remote.edges.iter().enumerate() {
+                    local.candidates(b, profile.max_climb(), &mut matches);
+                    // Both indices are visited in ascending order.
+                    reciprocal.extend(matches.iter().map(|&i| (j, i)));
+                }
+                for (i, &(a, src, _)) in local.edges.iter().enumerate() {
+                    remote.candidates(a, profile.max_climb(), &mut matches);
+                    for &j in &matches {
+                        if reciprocal.binary_search(&(j, i)).is_err() {
                             continue;
                         }
+                        let (b, dst, _) = remote.edges[j];
+                        let [p, q] = b.endpoints;
                         if let (Some(x), Some(y)) = (&input.source, &other.source)
                             && (!Arc::ptr_eq(&x.identity, &y.identity)
                                 || src != dst
@@ -717,38 +813,7 @@ impl TiledNavMesh3d {
                             outgoing: heights(a.endpoints),
                             incoming: heights([q, p]),
                         };
-                        let assigns = |product: &Product,
-                                       edge: BoundaryEdge,
-                                       peer: BoundaryEdge,
-                                       slot: usize| {
-                            let [end, start] = peer.endpoints;
-                            let mut matching = product
-                                .edges
-                                .iter()
-                                .map(|x| x.0)
-                                .filter(|e| {
-                                    e.endpoints.map(|v| v.xz()) == edge.endpoints.map(|v| v.xz())
-                                        && e.endpoints
-                                            .into_iter()
-                                            .zip([start, end])
-                                            .all(|(a, b)| (a.y - b.y).abs() <= profile.max_climb())
-                                })
-                                .collect::<Vec<_>>();
-                            if matching.len() < 2 {
-                                return true;
-                            }
-                            matching.sort_by(|a, b| {
-                                a.endpoints[0]
-                                    .y
-                                    .total_cmp(&b.endpoints[0].y)
-                                    .then(a.edge.cmp(&b.edge))
-                            });
-                            matching[slot % matching.len()].edge == edge.edge
-                        };
-                        if seam.admits(profile)
-                            && assigns(&products[&c], a, b, slot_a)
-                            && assigns(&products[&peer], b, a, slot_b)
-                        {
+                        if seam.admits(profile) {
                             tx.register_seam(SeamBinding {
                                 tile_a: c.into(),
                                 tile_b: peer.into(),

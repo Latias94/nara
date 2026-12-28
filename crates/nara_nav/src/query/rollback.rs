@@ -249,7 +249,7 @@ impl NavMesh3dQuery {
                     .collect::<BTreeMap<_, _>>(),
             )?;
             let mut unavailable = s.links.unavailable.iter().copied().collect::<Vec<_>>();
-            unavailable.sort();
+            unavailable.sort_unstable();
             w.put(&unavailable)?;
         }
         Ok(())

@@ -201,6 +201,7 @@ pub(crate) fn update(
     budget.begin_tick(time.tick(), latch.at(time.tick(), repath.as_deref()));
     orca.tested = 0;
     orca.infeasible = 0;
+    orca.work = Default::default();
     let initial = budget.attempts.min(budget.config.searches_per_tick);
     current.clear();
     cache.entries.clear();
@@ -268,7 +269,7 @@ pub(crate) fn update(
         if carved || moved {
             nav.set_changed();
         }
-        budget.history.retain(|&entity, _| {
+        budget.retain(|entity| {
             agents
                 .get(entity)
                 .is_ok_and(|(_, agent)| agent.enabled && agent.destination().is_some())
@@ -291,20 +292,15 @@ pub(crate) fn update(
                 }
                 stop_steering(&mut agent);
             }
-            budget
-                .history
-                .retain(|entity, _| current.contains_key(entity));
+            budget.retain(|entity| current.contains_key(&entity));
             std::mem::swap(previous, current);
             metrics.repath_queue_us = clock.lap();
             return;
         }
-        entities.clear();
-        entities.extend(
-            agents
-                .iter()
-                .map(|(entity, _)| (budget.priority(entity), order(entity))),
+        budget.queue(
+            entities,
+            agents.iter().map(|(entity, _)| (entity, order(entity))),
         );
-        entities.sort_unstable();
         metrics.repath_queue_us = clock.lap();
         let mut ordered = agents.iter_many_mut(entities.iter().map(|&(_, (_, entity))| entity));
         while let Some(Ok((entity, mut agent))) = ordered.fetch_next() {
@@ -403,9 +399,7 @@ pub(crate) fn update(
             }
         }
     }
-    budget
-        .history
-        .retain(|entity, _| current.contains_key(entity));
+    budget.retain(|entity| current.contains_key(&entity));
     std::mem::swap(previous, current);
     metrics.path_planning_us = clock.lap();
     metrics.active_agents = moving.len();
@@ -443,6 +437,7 @@ pub(crate) fn update(
     metrics.avoidance_us = clock.lap();
     metrics.avoidance_neighbors_tested = orca.tested;
     metrics.avoidance_infeasible = orca.infeasible;
+    metrics.add_work(&orca.work);
     for MovingAgent {
         entity,
         from,

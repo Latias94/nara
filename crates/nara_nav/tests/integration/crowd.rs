@@ -127,7 +127,9 @@ fn tideport() {
     nara_app::tasks::ComputeTaskPool::get_or_init(|| {
         nara_app::tasks::TaskPoolBuilder::new().build()
     });
-    println!("n,tick,wall_us,queue,plan,index,avoid,commit,active,searches,tested,fingerprint");
+    println!(
+        "n,tick,wall_us,queue,plan,index,avoid,commit,active,searches,tested,submitted_agents,hodox_batch_members,discarded_outputs,retries,submitted_walls,fingerprint"
+    );
     for n in [128, 512, 1024, 2048, 4096] {
         let runs: Vec<_> = (0..5).map(|_| run(n)).collect();
         let hash = runs[0].1;
@@ -137,7 +139,7 @@ fn tideport() {
             samples.sort_unstable_by_key(|r| r.0);
             let (us, m) = samples[2];
             println!(
-                "{n},{},{us},{},{},{},{},{},{},{},{},{hash:x}",
+                "{n},{},{us},{},{},{},{},{},{},{},{},{},{},{},{},{},{hash:x}",
                 i + 1,
                 m.repath_queue_us,
                 m.path_planning_us,
@@ -146,7 +148,12 @@ fn tideport() {
                 m.motion_commit_us,
                 m.active_agents,
                 m.searches_performed,
-                m.avoidance_neighbors_tested
+                m.avoidance_neighbors_tested,
+                m.submitted_agents,
+                m.hodox_batch_members,
+                m.discarded_outputs,
+                m.retries,
+                m.submitted_walls
             );
         }
     }
@@ -196,6 +203,12 @@ fn serial_and_parallel_motion_match_bit_for_bit() {
                 let m = w.resource::<NavStepMetrics3d>();
                 assert_eq!(m.active_agents, ids.len());
                 assert!(m.avoidance_neighbors_tested > ids.len());
+                assert_eq!(m.submitted_agents, ids.len());
+                assert_eq!(
+                    m.hodox_batch_members,
+                    m.submitted_agents + m.retries + m.discarded_outputs
+                );
+                assert!(m.discarded_outputs > 0);
                 ids.iter()
                     .map(|&id| {
                         let p = w.get::<Transform>(id).unwrap().translation;

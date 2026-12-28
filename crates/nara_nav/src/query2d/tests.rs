@@ -2,6 +2,51 @@ use super::*;
 use nara_core::Vec2;
 
 #[test]
+fn authored_jumps_are_rekeyed_and_sampled_in_one_publication() {
+    use crate::NavLinkAnchor::World;
+    let declarations = [1, 2].map(|tag| OffMeshLink2d {
+        start: Vec2::splat(0.1),
+        end: Vec2::splat(0.4),
+        bidirectional: false,
+        cost_multiplier: 1.,
+        max_snap_distance: 0.,
+        area: crate::NavAreaId(0),
+        tag,
+    });
+    let mesh = NavMesh2dAsset::new(vec![Vec2::ZERO, Vec2::X, Vec2::Y], vec![[0, 1, 2]])
+        .unwrap()
+        .with_navigation(vec![crate::NavAreaId(0)], [1.; 64], declarations.to_vec())
+        .unwrap();
+    let mut bundle = mesh.bundle().clone();
+    for link in bundle.links.values_mut() {
+        link.traversal = hodox::filter::NavTraversalKind::OffMesh(1);
+    }
+    let asset = Arc::new(NavMesh2dAsset::from_bundle(bundle).unwrap());
+    let old = NavMesh2dQuery::new(asset.clone()).unwrap();
+    let mut nav = NavMesh2dQuery::new(asset).unwrap();
+    nav.restore_links(&old);
+    assert!(nav.motions.keys().eq(old.runtime.ids.keys()));
+    for id in old.off_mesh_link_ids() {
+        assert_eq!(
+            nav.off_mesh_link_kind(id),
+            Some(crate::NavTraversalKind::Jump)
+        );
+        assert!(nav.set_off_mesh_link_anchors(
+            id,
+            World(Vec2::splat(0.2)),
+            World(Vec2::splat(0.3))
+        ));
+    }
+    let before = (nav.runtime.history.seq, nav.topology_version());
+    assert!(nav.update_link_anchors(|_, _| None));
+    assert_eq!(
+        (nav.runtime.history.seq, nav.topology_version()),
+        (before.0 + 1, before.1 + 1)
+    );
+    assert!(nav.motions.values().all(|m| m.ready));
+}
+
+#[test]
 fn retained_location_stops_at_a_zero_gap_wall_even_on_the_next_tick() {
     let vertices = [Vec2::ZERO, Vec2::X, Vec2::Y, Vec2::Y, Vec2::X, Vec2::ONE];
     let mesh = NavMesh2dAsset::new(vertices.to_vec(), vec![[0, 1, 2], [3, 4, 5]]).unwrap();

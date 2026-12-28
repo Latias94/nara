@@ -612,53 +612,37 @@ impl NavAgent2d {
             )
             .is_some();
         if replan || revised || edited || invalid {
-            if invalid {
-                if let Some(anchor) = crossing {
-                    self.retreat = Some(Retreat {
-                        anchor,
-                        last_position: position,
-                    });
+            use crate::repath::RouteState;
+            let state = RouteState {
+                position,
+                crossing,
+                invalid,
+                can_keep: self.has_path() && !check_snap,
+                outcome: self.outcome,
+            };
+            let action = state.transition(
+                budget,
+                replan,
+                &mut self.retreat,
+                |point| nav.can_project_start(point, snap, filter),
+                |start| {
+                    nav.search(start, target, snap, filter, true)
+                        .map(|r| (r.path, r.is_partial))
+                },
+            );
+            let Some(waiting_for_surface) =
+                action.standalone(invalid, self.has_path(), |path, outcome| {
+                    self.reset_route();
+                    self.current_face = path.as_ref().and_then(|p| p.corridor.current_surface());
+                    self.path = path;
+                    self.outcome = outcome;
+                })
+            else {
+                if self.path.is_none() {
+                    self.plan = None;
                 }
-                self.reset_route();
-                if !replan {
-                    self.outcome = self.outcome.invalidate();
-                }
-            }
-            let mut waiting_for_surface = false;
-            if replan {
-                if !invalid && crossing.is_some() {
-                    return;
-                }
-                if !budget.take() {
-                    if self.path.is_none() {
-                        self.plan = None;
-                    }
-                    return;
-                }
-                let start = Retreat::search_start(&mut self.retreat, position, |point| {
-                    nav.can_project_start(point, snap, filter)
-                });
-                let can_keep = self.has_path() && !check_snap;
-                if let Some(result) = nav.find_path_with_options(start, target, snap, filter, true)
-                {
-                    if !result.is_partial || self.outcome.is_partial() || !can_keep {
-                        self.reset_route();
-                        self.current_face = result.path.corridor.current_surface();
-                        self.path = Some(result.path);
-                        if result.is_partial {
-                            self.outcome = crate::repath::PathOutcome::Partial;
-                        }
-                    }
-                } else {
-                    waiting_for_surface = !nav.can_project_start(start, snap, filter);
-                    if waiting_for_surface || !can_keep {
-                        self.reset_route();
-                        if !waiting_for_surface {
-                            self.outcome = crate::repath::PathOutcome::Unreachable;
-                        }
-                    }
-                }
-            }
+                return;
+            };
             self.plan = Some(Plan {
                 generation: Arc::clone(nav.generation()),
                 publication: nav.publication().clone(),

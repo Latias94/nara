@@ -61,6 +61,9 @@ pub struct TiledNavMesh3d {
     links: links::Links,
     motions: crate::traversal::Motions<DVec3>,
     tiles: HashMap<NavTileCoord, Arc<NavMeshTile3d>>,
+    // Hodox exposes no visited set on failure. Cache the conservative watch
+    // over resident products until membership changes.
+    failure_watch: std::sync::OnceLock<Option<grid::TileRange>>,
     slots: HashMap<NavTileCoord, TileSlot>,
     coverage: RTree<[f64; 2]>,
     dirty: DirtyNavTiles,
@@ -162,6 +165,7 @@ impl TiledNavMesh3d {
             motions: Default::default(),
             tiles: HashMap::new(),
             slots: HashMap::new(),
+            failure_watch: Default::default(),
             coverage: RTree::new(),
             dirty: DirtyNavTiles::default(),
             obstacles: obstacle::ObstacleTracking::default(),
@@ -191,8 +195,18 @@ impl TiledNavMesh3d {
             },
         )?;
         grid.decide_batch(true).map_err(NavTileError::Publication)?;
-        for link in mesh.resolved_links() {
-            grid.add_off_mesh_link(link.declaration.link, link.declaration.max_snap_distance)?;
+        for (link, kind) in mesh.resolved_links().iter().zip(mesh.traversal_kinds()) {
+            let id =
+                grid.add_off_mesh_link(link.declaration.link, link.declaration.max_snap_distance)?;
+            if kind != crate::NavTraversalKind::Linear {
+                grid.motions.insert(
+                    id,
+                    crate::traversal::LinkMotion {
+                        kind,
+                        ..Default::default()
+                    },
+                );
+            }
         }
         Ok(grid)
     }
@@ -532,6 +546,9 @@ impl TiledNavMesh3d {
             }
             None => self.tiles.remove(&coord),
         };
+        if previous.is_some() != self.tiles.contains_key(&coord) {
+            self.failure_watch.take();
+        }
         if previous.is_some() {
             self.refresh_link_endpoints(coord);
         }

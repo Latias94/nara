@@ -66,6 +66,7 @@ impl TiledNavMesh3d {
             source_config: self.source_config,
             source_to_local: self.source_to_local,
             tiles: self.tiles.clone(),
+            failure_watch: Default::default(),
             links: self.links.clone(),
             motions: self.motions.clone(),
             slots: self.slots.clone(),

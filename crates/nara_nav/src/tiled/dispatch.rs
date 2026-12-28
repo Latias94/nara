@@ -268,6 +268,7 @@ impl fmt::Debug for BakeSource {
 
 #[derive(Default, Resource)]
 struct BakeState {
+    active_obstacles: Vec<SourceObstacle>,
     poses: PoseCache,
     in_flight: Vec<(BakeStamp, BakeTask)>,
 }
@@ -390,7 +391,9 @@ fn dispatch_bakes<const FIXED: bool>(
         if grid.runtime.world.provisional_token().is_none() {
             grid.publish_completed(&mut stats);
         }
-        grid.step_obstacles(|entity| EntityOrderKey::new(entity, identities.get(entity).ok()));
+        grid.step_obstacles(&mut state.active_obstacles, |entity| {
+            EntityOrderKey::new(entity, identities.get(entity).ok())
+        });
         stats.active_tiles = grid.tile_count();
         return;
     }
@@ -435,7 +438,7 @@ impl BakeState {
     ) {
         if grid.runtime.world.provisional_token().is_some() {
             if FIXED {
-                grid.step_obstacles(order);
+                grid.step_obstacles(&mut self.active_obstacles, order);
             }
             return;
         }
@@ -503,7 +506,7 @@ impl BakeState {
             }
         }
         if FIXED {
-            grid.step_obstacles(order);
+            grid.step_obstacles(&mut self.active_obstacles, order);
         }
         stats.active_tiles = grid.tile_count();
         stats.dirty_queue_len = grid.dirty.queued();

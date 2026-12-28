@@ -262,7 +262,13 @@ impl NavMesh2dQuery {
             return false;
         };
         if old != policy {
-            if !self.runtime.set_policy(id, policy) {
+            if !self.runtime.set_policy(
+                id,
+                crate::traversal::effective_policy(
+                    policy,
+                    self.links.contains_key(&id) && self.motions.get(&id).is_none_or(|m| m.ready),
+                ),
+            ) {
                 return false;
             }
             self.bump();
@@ -430,14 +436,10 @@ impl NavMesh2dQuery {
         goal: Vec2,
         filter: &NavQueryFilter,
     ) -> NavReachability<NavPath2d> {
-        if self.mesh.is_none() {
-            return NavReachability::Unknown;
-        }
-        match self.find_path_with_options(start, goal, f32::INFINITY, filter, true) {
-            Some(result) if result.is_partial => NavReachability::Partial(result.path),
-            Some(result) => NavReachability::Reachable(result.path),
-            None => NavReachability::Unreachable,
-        }
+        NavReachability::from_search(
+            self.search(start, goal, f32::INFINITY, filter, true)
+                .map(|r| (r.path, r.is_partial)),
+        )
     }
 
     /// Searches arrivals at indexed portal midpoints and link exits using area-weighted distance.
@@ -453,9 +455,23 @@ impl NavMesh2dQuery {
         filter: &NavQueryFilter,
         allow_partial: bool,
     ) -> Option<NavPath2dResult> {
-        let start = self.project_endpoint(start, max_snap_distance, filter)?;
+        self.search(start, goal, max_snap_distance, filter, allow_partial)
+            .ok()
+    }
+    pub(crate) fn search(
+        &self,
+        start: Vec2,
+        goal: Vec2,
+        max_snap_distance: f32,
+        filter: &NavQueryFilter,
+        allow_partial: bool,
+    ) -> crate::runtime::Search<NavPath2dResult> {
+        self.mesh.as_ref().ok_or(hodox::SearchOutcome::Unknown)?;
+        let start = self
+            .project_endpoint(start, max_snap_distance, filter)
+            .ok_or(hodox::SearchOutcome::Unreachable)?;
         let end = self.project_endpoint(goal, max_snap_distance, filter);
-        let fork = self.incident_links(filter);
+        let fork = self.incident_links(filter)?;
         let runtime = fork.as_ref().unwrap_or(&self.runtime);
         let (output, is_partial) = runtime.plan(
             start,
@@ -465,6 +481,7 @@ impl NavMesh2dQuery {
             allow_partial,
         )?;
         self.build_path(runtime, output, is_partial, fork.is_some())
+            .ok_or(hodox::SearchOutcome::Invalidated)
     }
     /// Refresh retained corners from the current published geometry.
     pub fn pull_funnel(&self, path: &NavPath2d) -> Option<NavPath2d> {
@@ -676,23 +693,17 @@ impl NavMesh2dQuery {
         let origin = to_h(center.as_dvec2() - self.origin_translation);
         let start = self.runtime.endpoint(origin, radius, &self.filter)?;
         let view = self.view();
-        let mut scratch = hodox::QueryScratch::with_capacity(
-            view.tiles()
-                .iter()
-                .map(|(_, t)| t.triangles().len())
-                .sum::<usize>()
-                .max(1),
-            1,
-        );
-        let hit = view
-            .query()
-            .sample_reachable(
-                start.point,
-                self.runtime.filter(&self.filter),
-                seed,
-                hodox::QueryBudget(u32::MAX),
-                &mut scratch,
-            )
+        let hit = self
+            .runtime
+            .sample(|scratch| {
+                view.query().sample_reachable(
+                    start.point,
+                    self.runtime.filter(&self.filter),
+                    seed,
+                    hodox::QueryBudget(u32::MAX),
+                    scratch,
+                )
+            })
             .ok()??;
         let candidate = from_h(hit.point);
         let point = if candidate.distance(from_h(origin)) <= f64::from(radius) {
@@ -722,17 +733,15 @@ impl NavMesh2dQuery {
             .sum::<DVec2>()
             / 3.;
         let view = self.view();
-        let mut scratch = hodox::QueryScratch::with_capacity(
-            view.tiles()
-                .iter()
-                .map(|(_, t)| t.triangles().len())
-                .sum::<usize>()
-                .max(1),
-            1,
-        );
-        let key = view
-            .query()
-            .find_first_unreachable_face(to_h(p), self.runtime.filter(&self.filter), &mut scratch)
+        let key = self
+            .runtime
+            .sample(|scratch| {
+                view.query().find_first_unreachable_face(
+                    to_h(p),
+                    self.runtime.filter(&self.filter),
+                    scratch,
+                )
+            })
             .map_err(|_| NavQueryError::InvalidTriangle(start))?;
         Ok(key.and_then(|k| self.runtime.face_index(k)))
     }

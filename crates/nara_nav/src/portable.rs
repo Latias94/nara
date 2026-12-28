@@ -14,14 +14,7 @@ use std::{
 mod roots;
 mod state;
 
-// The 3D section carries slot owners and the staged batch profile from v2 onward.
-fn section_header(dimension: u8) -> &'static [u8; 8] {
-    if dimension == 3 {
-        b"NARNAV\x02\x00"
-    } else {
-        b"NARNAV\x01\x00"
-    }
-}
+const SECTION_HEADER: &[u8; 8] = b"NARNAV\x01\x00";
 
 #[derive(Debug, thiserror::Error)]
 pub enum PortableNavError {
@@ -349,7 +342,7 @@ impl Writer {
             .collect::<HashMap<_, _>>();
         check(ordinals.len() == entities.len())?;
         let mut w = Self {
-            out: section_header(dimension).to_vec(),
+            out: SECTION_HEADER.to_vec(),
             tables: Tables::default(),
             indices: Default::default(),
             ordinals,
@@ -420,7 +413,7 @@ impl<'a> Reader<'a> {
             },
         };
         check(
-            r.take(8)? == section_header(dimension)
+            r.take(8)? == SECTION_HEADER
                 && r.get::<u8>()? == dimension
                 && r.get::<usize>()? == entities.len(),
         )?;
@@ -790,6 +783,7 @@ mod tests {
             .prepare_batch(tiles(2.), owner(2))
             .unwrap();
         let bytes = export_3d(&source, &[]).unwrap();
+        assert_eq!(&bytes[..9], b"NARNAV\x01\x00\x03");
         for accept in [false, true] {
             let mut target = world();
             import_3d(&mut target, &[], &bytes, Default::default()).unwrap();
