@@ -230,16 +230,26 @@ impl WindowInputLifecycle {
         true
     }
     pub fn revoke(&mut self, plan: InputRevocation) -> Option<PointerCaptureToken> {
+        let token = self.revoke_tokens(plan);
+        self.finish_revocation(plan);
+        token
+    }
+
+    pub(crate) fn finish_revocation(&mut self, plan: InputRevocation) {
         if plan.invalidate_candidate {
             self.candidate_rect = None;
         }
+    }
+
+    /// Fence focus and remove tokens before the host drains contact snapshots.
+    pub(crate) fn revoke_tokens(&mut self, plan: InputRevocation) -> Option<PointerCaptureToken> {
         if matches!(
             plan.reason,
             InputRevocationReason::WindowBlur
                 | InputRevocationReason::WindowClosing
                 | InputRevocationReason::ApplicationSuspend
         ) {
-            return self.set_focused(false);
+            self.focus = None;
         }
         if plan.cancel_composition {
             self.invalidate_composition()

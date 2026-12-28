@@ -555,6 +555,9 @@ impl App {
         world.init_resource::<FixedTime>();
         world.init_resource::<RenderTime>();
         world.init_resource::<RuntimeTimeSettings>();
+        world.init_resource::<ResumeSimulationSettings>();
+        world.init_resource::<ResumeSimulationReport>();
+        world.insert_resource(SimulationAvailability::Active);
         world.init_resource::<RuntimeFrameStatus>();
         world.init_resource::<AppExitRequests>();
         let reporter = RuntimeFaultReporter::new();

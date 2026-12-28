@@ -71,7 +71,7 @@ mod delivery {
     use crate::{WindowDriverEventError, WindowSet, runtime::MAX_PENDING_WINDOW_EVENTS};
     use nara_app::{
         App, CoreStage, PlatformLifecycleBridge, PlatformLifecycleKind as Kind, PluginError,
-        RealTime, RuntimeWorldAccessError,
+        RuntimeWorldAccessError,
     };
     use nara_ecs::{IntoScheduleConfigs, Message, Messages, ResMut, Resource, World};
 
@@ -121,12 +121,9 @@ mod delivery {
         if let Some(kind) = fact
             && world.contains_resource::<PlatformLifecycleBridge>()
         {
-            let observed_ms = world.get_resource::<RealTime>().map_or(0, |clock| {
-                u64::try_from(clock.elapsed.as_millis()).unwrap_or(u64::MAX)
-            });
             world
                 .resource_mut::<PlatformLifecycleBridge>()
-                .push_platform(observed_ms, kind)
+                .push_platform_now(kind)
                 .map_err(|_| WindowDriverEventError::CapacityExceeded)?;
         }
         queue(&mut world.resource_mut::<Pending>()).push(event);

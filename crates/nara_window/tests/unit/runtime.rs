@@ -185,7 +185,7 @@ impl raw_window_handle::HasDisplayHandle for TestProvider {
         Err(raw_window_handle::HandleError::NotSupported)
     }
 }
-fn provider() -> backend::WindowHandleProvider {
+pub(crate) fn provider() -> backend::WindowHandleProvider {
     backend::WindowHandleProvider::new(std::sync::Arc::new(TestProvider))
 }
 

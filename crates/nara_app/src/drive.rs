@@ -275,6 +275,17 @@ impl App {
         self.check_health()
     }
 
+    /// A suspended or first resumed interval never contributes to RealTime.
+    /// Bounded resume carries the admitted virtual sample separately in the drive.
+    pub(super) fn run_elapsed_frame(
+        &mut self,
+        delta: Duration,
+        drive: FrameDrive,
+        rebase: bool,
+    ) -> Result<AppFrameOutcome, AppRunError> {
+        self.run_frame(if rebase { Duration::ZERO } else { delta }, drive, true)
+    }
+
     pub(super) fn run_frame(
         &mut self,
         delta: Duration,

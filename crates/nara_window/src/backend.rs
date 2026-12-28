@@ -262,6 +262,11 @@ pub struct WindowTargetSnapshot {
 
 #[derive(Debug, Error, Clone, Copy, PartialEq, Eq)]
 pub enum WindowTargetError {
+    #[error("invalid viewport for {window_id:?}: {error}")]
+    InvalidViewport {
+        window_id: WindowId,
+        error: crate::ViewportMetricsError,
+    },
     #[error("window target {window_id:?} has invalid keyboard occlusion")]
     InvalidKeyboardInset { window_id: WindowId },
     #[error("window target {window_id:?} keyboard inset event queue is full")]
@@ -330,6 +335,7 @@ struct BackendWindowEntry {
     resume_floor: Option<WindowPresentationStamp>,
     occluded: bool,
     geometry: WindowGeometryGen,
+    viewport: Option<crate::WindowViewportMetrics>,
     resolution: WindowResolution,
     presented: Option<PresentedGeometry>,
 }
@@ -350,6 +356,7 @@ impl BackendWindowEntry {
             resume_floor: None,
             occluded: false,
             geometry: WindowGeometryGen::default(),
+            viewport: crate::WindowViewportMetrics::from_resolution(resolution, 0).ok(),
             resolution,
             presented: None,
         }
@@ -549,10 +556,35 @@ impl BackendWindowHandles {
         })
     }
 
+    pub fn viewport_metrics(&self, id: WindowId) -> Option<crate::WindowViewportMetrics> {
+        let registry = self.lock();
+        let entry = registry.entries.get(&id)?;
+        Some(crate::WindowViewportMetrics {
+            geometry_revision: entry.geometry.get(),
+            ..entry.viewport?
+        })
+    }
+
+    /// A change of interaction geometry never reserves another surface binding.
+    pub fn update_viewport(
+        &self,
+        window_id: WindowId,
+        metrics: crate::WindowViewportMetrics,
+    ) -> Result<bool, WindowTargetError> {
+        self.update_metrics(window_id, metrics.resolution, Some(metrics))
+    }
     pub fn update_geometry(
         &self,
         window_id: WindowId,
         resolution: WindowResolution,
+    ) -> Result<bool, WindowTargetError> {
+        self.update_metrics(window_id, resolution, None)
+    }
+    fn update_metrics(
+        &self,
+        window_id: WindowId,
+        resolution: WindowResolution,
+        viewport: Option<crate::WindowViewportMetrics>,
     ) -> Result<bool, WindowTargetError> {
         if !resolution.safe_area_insets.is_valid() {
             return Err(WindowTargetError::InvalidSafeAreaInsets { window_id });
@@ -566,7 +598,17 @@ impl BackendWindowHandles {
             .entries
             .get_mut(&window_id)
             .ok_or(WindowTargetError::UnknownWindow { window_id })?;
-        if entry.resolution == resolution {
+        let mut metrics =
+            match viewport.or_else(|| entry.viewport.map(|m| m.with_resolution(resolution))) {
+                Some(m) => m,
+                None => crate::WindowViewportMetrics::from_resolution(resolution, 0)
+                    .map_err(|error| WindowTargetError::InvalidViewport { window_id, error })?,
+            };
+        metrics.geometry_revision = 0;
+        metrics
+            .validate()
+            .map_err(|error| WindowTargetError::InvalidViewport { window_id, error })?;
+        if entry.viewport == Some(metrics) {
             return Ok(false);
         }
         entry.geometry.0 = entry
@@ -575,6 +617,7 @@ impl BackendWindowHandles {
             .checked_add(1)
             .ok_or(WindowTargetError::GeometryGenerationExhausted { window_id })?;
         entry.resolution = resolution;
+        entry.viewport = Some(metrics);
         entry.presented = None;
         Ok(true)
     }
@@ -670,6 +713,7 @@ impl BackendWindowHandles {
         entry.binding_reserved = true;
         entry.provider = Some(provider);
         entry.resolution = resolution;
+        entry.viewport = crate::WindowViewportMetrics::from_resolution(resolution, 0).ok();
         entry.occluded = false;
         entry.native_available = true;
         events.push(WindowEvent::Resized {

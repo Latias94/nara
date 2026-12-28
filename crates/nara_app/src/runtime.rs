@@ -17,6 +17,10 @@ use crate::{
     RuntimeTimeContinuationError, RuntimeTimeContinuationRejection, RuntimeTimeSettings, time,
 };
 
+use crate::{
+    ResumeSimulationError, ResumeSimulationPolicy, ResumeSimulationReport,
+    ResumeSimulationSettings, SimulationAvailability,
+};
 mod close;
 mod fault;
 
@@ -241,6 +245,9 @@ impl RuntimeScopeError {
 
 /// Drives a started App and its close participants on the thread that owns the World.
 pub struct RuntimeInstance {
+    suspended: bool,
+    resume: ResumeSimulationReport,
+    pending_resume: Option<ResumeSimulationSettings>,
     app: App,
     generation: RuntimeGeneration,
     state: RuntimeState,
@@ -321,7 +328,14 @@ impl RuntimeInstance {
         } else {
             RuntimeState::Running
         };
+        if paused {
+            app.world
+                .insert_resource(SimulationAvailability::UserPaused);
+        }
         Ok(Self {
+            suspended: false,
+            resume: ResumeSimulationReport::default(),
+            pending_resume: None,
             app,
             generation,
             state,
@@ -548,6 +562,9 @@ impl RuntimeInstance {
         self.pending = Some((ticket, control));
         if control == RuntimeControl::Stop {
             self.stop = Some((ticket, RuntimeControlStatus::Pending));
+            self.pending_resume = None;
+            self.resume.awaiting_authority = false;
+            self.publish_simulation();
         } else {
             const RETAINED_CONTROLS: usize = 32;
             if self.recent.len() == RETAINED_CONTROLS {
@@ -697,13 +714,7 @@ impl RuntimeInstance {
 
         match self.state {
             RuntimeState::Running | RuntimeState::Paused => {
-                let result = self.app.run_frame(
-                    delta,
-                    time::FrameDrive::Elapsed {
-                        paused: paused_interval,
-                    },
-                    true,
-                );
+                let result = self.drive_simulation(delta, paused_interval);
                 let frame = result.map_err(|error| self.drive_error(error))?;
                 let state = if frame.status.simulation_paused {
                     RuntimeState::Paused
@@ -721,6 +732,7 @@ impl RuntimeInstance {
                 } else {
                     state
                 };
+                self.publish_simulation();
                 return Ok(RuntimeDriveOutcome {
                     state,
                     frame: Some((RuntimeFrameKind::FullFrame, frame)),
@@ -927,3 +939,121 @@ impl Display for RuntimeRetirement {
 }
 
 impl std::error::Error for RuntimeRetirement {}
+
+impl RuntimeInstance {
+    pub fn resume_simulation_report(&self) -> ResumeSimulationReport {
+        self.resume
+    }
+
+    pub fn simulation_availability(&self) -> SimulationAvailability {
+        use SimulationAvailability::*;
+        if !self.state().is_live() || self.stop.is_some() {
+            Closing
+        } else if self.suspended {
+            Suspended
+        } else if self.resume.awaiting_authority {
+            AwaitingAuthority
+        } else if self
+            .world()
+            .get_resource::<RuntimeTimeSettings>()
+            .is_some_and(RuntimeTimeSettings::paused)
+        {
+            UserPaused
+        } else if self.pending_resume.is_some() {
+            ResumePending
+        } else {
+            Active
+        }
+    }
+
+    fn publish_simulation(&mut self) {
+        let availability = self.simulation_availability();
+        if self.world().get_resource::<SimulationAvailability>() != Some(&availability) {
+            self.app.world.insert_resource(availability);
+        }
+        if self.world().get_resource::<ResumeSimulationReport>() != Some(&self.resume) {
+            self.app.world.insert_resource(self.resume);
+        }
+    }
+
+    fn require_live_simulation(&self) -> Result<(), ResumeSimulationError> {
+        if self.simulation_availability() == SimulationAvailability::Closing {
+            Err(ResumeSimulationError::Closing)
+        } else {
+            Ok(())
+        }
+    }
+
+    pub fn suspend_simulation(&mut self) -> Result<(), ResumeSimulationError> {
+        self.require_live_simulation()?;
+        self.suspended = true;
+        self.pending_resume = None;
+        self.resume.awaiting_authority = false;
+        self.publish_simulation();
+        Ok(())
+    }
+
+    pub fn resume_simulation(
+        &mut self,
+        suspended_duration: Duration,
+    ) -> Result<(), ResumeSimulationError> {
+        self.require_live_simulation()?;
+        if !self.suspended {
+            return Ok(());
+        }
+        let settings = self
+            .world()
+            .get_resource::<ResumeSimulationSettings>()
+            .copied()
+            .unwrap_or_default();
+        self.resume = ResumeSimulationReport {
+            resume_serial: self
+                .resume
+                .resume_serial
+                .checked_add(1)
+                .ok_or(ResumeSimulationError::SerialExhausted)?,
+            policy: settings.policy,
+            suspended_duration,
+            discarded_duration: suspended_duration,
+            awaiting_authority: settings.policy
+                == ResumeSimulationPolicy::ExternalAuthoritativeTime,
+            ..Default::default()
+        };
+        self.suspended = false;
+        self.pending_resume = Some(settings);
+        self.publish_simulation();
+        Ok(())
+    }
+
+    pub fn acknowledge_authoritative_resume(
+        &mut self,
+        serial: u64,
+    ) -> Result<(), ResumeSimulationError> {
+        self.require_live_simulation()?;
+        if !self.resume.awaiting_authority || self.resume.resume_serial != serial {
+            return Err(ResumeSimulationError::StaleSerial);
+        }
+        self.resume.awaiting_authority = false;
+        self.publish_simulation();
+        Ok(())
+    }
+
+    fn drive_simulation(
+        &mut self,
+        delta: Duration,
+        paused_interval: bool,
+    ) -> Result<AppFrameOutcome, AppRunError> {
+        let paused = paused_interval || time::get::<RuntimeTimeSettings>(self.world())?.paused();
+        let pending = self.pending_resume.take();
+        let rebase = self.suspended || pending.is_some();
+        let drive = if self.suspended || self.resume.awaiting_authority {
+            time::FrameDrive::DisplayBoundary { paused: true }
+        } else if let Some(resume) = pending {
+            self.resume.admit(resume, &self.app.world, paused)?
+        } else {
+            time::FrameDrive::Elapsed { paused }
+        };
+        self.publish_simulation();
+        self.app.run_elapsed_frame(delta, drive, rebase)
+    }
+}

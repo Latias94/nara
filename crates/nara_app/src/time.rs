@@ -590,6 +590,15 @@ impl FixedTime {
     }
 
     fn start_frame(&mut self, delta: Duration, enabled: bool) -> Result<u32, FixedTimeError> {
+        self.start_limited_frame(delta, enabled, self.max_steps_per_frame())
+    }
+
+    fn start_limited_frame(
+        &mut self,
+        delta: Duration,
+        enabled: bool,
+        limit: u32,
+    ) -> Result<u32, FixedTimeError> {
         self.reset_frame(FixedFrame::Elapsed);
         if !enabled {
             return Ok(0);
@@ -613,7 +622,7 @@ impl FixedTime {
                 max_debt_steps,
             });
         }
-        let steps = pending_steps.min(u128::from(max_steps_per_frame)) as u32;
+        let steps = pending_steps.min(u128::from(limit)) as u32;
         self.check_advance(self.timestep, steps)?;
         Ok(steps)
     }

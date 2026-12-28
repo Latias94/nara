@@ -150,6 +150,19 @@ pub struct WinitPresentationProgress {
     pub next_wake: Option<Instant>,
 }
 
+impl WinitPresentationProgress {
+    /// Merge the reducer's absolute deadline with callback-driven presenter work.
+    /// The host supplies the same origin it uses for LifecycleEnvelope::observed_ms.
+    pub fn include_recovery(&mut self, lifecycle: &crate::LifecycleStateMachine, origin: Instant) {
+        if let Some(wake) = lifecycle
+            .next_wake()
+            .and_then(|ms| origin.checked_add(Duration::from_millis(ms)))
+        {
+            self.next_wake = Some(self.next_wake.map_or(wake, |prior| prior.min(wake)));
+        }
+    }
+}
+
 const DEFAULT_NATIVE_RETIREMENT_BUDGET: Duration = Duration::from_secs(5);
 const RUNTIME_CLOSE_POLL_INTERVAL: Duration = Duration::from_millis(10);
 
@@ -262,6 +275,7 @@ struct WinitApp {
     nara_windows_by_winit: HashMap<WinitWindowId, WindowId>,
     platform_windows: HashMap<WindowId, Arc<WinitWindow>>,
     owned_window_ids: BTreeSet<WindowId>,
+    suspended_at: Option<Instant>,
     last_frame: Instant,
     frame_requested: bool,
     paused_frame_complete: bool,
@@ -325,6 +339,7 @@ impl WinitApp {
             nara_windows_by_winit: HashMap::new(),
             platform_windows: HashMap::new(),
             owned_window_ids: BTreeSet::new(),
+            suspended_at: None,
             last_frame: Instant::now(),
             frame_requested: true,
             paused_frame_complete: false,
@@ -429,6 +444,10 @@ impl WinitApp {
         self.paused_frame_complete = false;
         #[cfg(all(feature = "supervised-play", any(unix, windows)))]
         let before_tick = self.bridge_fixed_tick();
+        if let Err(error) = self.sync_surface_input() {
+            self.record_primary_failure(error);
+            return self.begin_shutdown_transition(Instant::now());
+        }
         let outcome = self.runtime.drive_elapsed(delta);
         #[cfg(all(feature = "supervised-play", any(unix, windows)))]
         {
@@ -564,6 +583,11 @@ impl WinitApp {
                 return false;
             }
         }
+        self.maintain_targets(now)
+    }
+
+    // Suspension fences acquisition first, then gives owners one retirement pass.
+    fn maintain_targets(&mut self, now: Instant) -> bool {
         #[cfg(all(feature = "supervised-play", any(unix, windows)))]
         let before = self
             .owned_window_ids

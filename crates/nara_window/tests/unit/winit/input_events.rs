@@ -878,3 +878,144 @@ fn releasing_capture_after_cursor_left_emits_pointer_left_before_release() {
             .any(|edge| matches!(edge.kind, InputEdgeKind::PointerLeft { .. }))
     );
 }
+
+#[test]
+fn suspend_fences_samples_and_delivers_cancellation_in_order_once() {
+    use nara_app::{PlatformLifecycleBridge, PlatformLifecycleKind};
+    use nara_input::InputWindowEvent;
+    let mut config = App::new();
+    config
+        .add_plugins((WindowPlugin::default(), InputPlugin))
+        .unwrap();
+    config.init_resource::<PlatformLifecycleBridge>().unwrap();
+    let mut app = WinitApp::new(
+        RuntimeInstance::start(config).unwrap(),
+        Box::new(NoPresentationDriver),
+        WinitControlFlow::Wait,
+        DEFAULT_NATIVE_RETIREMENT_BUDGET,
+    );
+    app.set_native_resumed(true);
+    let id = WindowId::PRIMARY;
+    let device = DeviceId::dummy();
+    app.apply_mouse_button(id, device, MouseButton::Left, ElementState::Pressed)
+        .unwrap();
+    let contact = Touch {
+        device_id: device,
+        id: 0,
+        phase: WinitTouchPhase::Started,
+        location: PhysicalPosition::new(10., 20.),
+        force: None,
+    };
+    app.apply_touch(id, contact).unwrap();
+    let token = app.window_input_state(id).touches[&(device, 0)].token;
+    app.apply_winit_ime(id, Ime::Enabled).unwrap();
+    app.apply_winit_ime(id, Ime::Preedit("文".into(), None))
+        .unwrap();
+    let start = messages::<InputEdge>(&app).len();
+    app.update_suspended_input().unwrap();
+    app.update_suspended_input().unwrap();
+    app.apply_touch(id, contact).unwrap();
+    app.apply_winit_ime(id, Ime::Commit("late".into())).unwrap();
+    let edges = messages::<InputEdge>(&app);
+    let kinds = edges[start..].iter().map(|e| &e.kind).collect::<Vec<_>>();
+    assert!(matches!(
+        kinds.as_slice(),
+        [
+            InputEdgeKind::PointerCaptureLost { .. },
+            InputEdgeKind::Touch {
+                phase: TouchPhase::Cancelled,
+                ..
+            },
+            InputEdgeKind::Ime(ImeEventKind::Disabled),
+            InputEdgeKind::Window(InputWindowEvent::ApplicationSuspended)
+        ]
+    ));
+    app.set_native_resumed(true);
+    app.apply_focus_driver_event(id, true).unwrap();
+    app.apply_touch(id, contact).unwrap();
+    let current = app.window_input_state(id).touches[&(device, 0)].token;
+    assert_ne!(current.generation, token.generation);
+    app.apply_touch_sample(
+        id,
+        Some(token),
+        Touch {
+            phase: WinitTouchPhase::Ended,
+            ..contact
+        },
+    )
+    .unwrap();
+    assert_eq!(
+        app.window_input_state(id).touches[&(device, 0)].token,
+        current
+    );
+    app.with_driver_scope(|s| {
+        s.with_world_mut(|world| {
+            let mut b = world.resource_mut::<PlatformLifecycleBridge>();
+            for (i, kind) in [
+                PlatformLifecycleKind::ApplicationResumed,
+                PlatformLifecycleKind::ApplicationSuspended,
+                PlatformLifecycleKind::ApplicationResumed,
+            ]
+            .into_iter()
+            .enumerate()
+            {
+                let fact = b.pop_platform().unwrap();
+                assert_eq!((fact.sequence, fact.kind), (i as u64 + 1, kind));
+            }
+            assert_eq!(b.pop_platform(), None);
+            Ok::<_, std::convert::Infallible>(())
+        })
+    })
+    .unwrap();
+}
+
+#[test]
+fn viewport_edge_preserves_composition_until_blur() {
+    let mut config = App::new();
+    config
+        .add_plugins((WindowPlugin::default(), InputPlugin))
+        .unwrap();
+    let mut app = WinitApp::new(
+        RuntimeInstance::start(config).unwrap(),
+        Box::new(NoPresentationDriver),
+        WinitControlFlow::Wait,
+        DEFAULT_NATIVE_RETIREMENT_BUDGET,
+    );
+    app.set_native_resumed(true);
+    let id = WindowId::PRIMARY;
+    app.backend_windows
+        .insert(id, crate::runtime::tests::provider())
+        .unwrap();
+    let client = WindowImeClient::allocate();
+    app.sync_ime_client(id, client).unwrap();
+    app.apply_winit_ime(id, Ime::Enabled).unwrap();
+    app.apply_winit_ime(id, Ime::Preedit("文".into(), None))
+        .unwrap();
+    let input = &mut app.window_input_state(id).lifecycle;
+    let token = input.composition().unwrap();
+    assert!(input.set_candidate_rect(client, Some(Default::default())));
+    let mut sample = app.backend_windows.viewport_metrics(id).unwrap();
+    sample.visible_rect.max[1] = 350.;
+    app.backend_windows.update_viewport(id, sample).unwrap();
+    app.sync_surface_input().unwrap();
+    app.sync_surface_input().unwrap();
+    assert_eq!(
+        messages::<InputEdge>(&app)
+            .iter()
+            .filter(|e| matches!(
+                e.kind,
+                InputEdgeKind::Window(nara_input::InputWindowEvent::ViewportMetricsChanged { .. })
+            ))
+            .count(),
+        1
+    );
+    app.backend_windows
+        .update_geometry(id, sample.resolution.with_scale_factor(2.))
+        .unwrap();
+    app.sync_surface_input().unwrap();
+    let input = &app.window_input_state(id).lifecycle;
+    assert!(input.accepts_preedit(token));
+    assert!(input.candidate_rect().is_none());
+    app.apply_focus_driver_event(id, false).unwrap();
+    assert!(!app.window_input_state(id).lifecycle.accepts_preedit(token));
+}

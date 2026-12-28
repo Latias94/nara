@@ -1,4 +1,6 @@
 //! Portable lifecycle identities and bounded recovery history. Backend resources stay with owners.
+mod recovery;
+mod reducer;
 use crate::{InputRevocation, MemoryPressureLevel, WindowId, WindowViewportMetrics};
 use std::{collections::BTreeMap, num::NonZeroU64};
 
@@ -123,6 +125,8 @@ pub struct RecoveryTicket {
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct RecoveryState {
+    /// A timer or retirement token. Only Requesting owns an in-flight request.
+    pub scheduled: Option<RecoveryTicket>,
     pub phase: RecoveryPhase,
     pub attempts: u8,
     pub next_retry_ms: Option<u64>,
@@ -131,6 +135,7 @@ pub struct RecoveryState {
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct WindowLifecycleState {
+    pub zero_extent: bool,
     pub generation: WindowGeneration,
     pub surface: WindowSurfaceState,
     pub geometry_revision: u64,
@@ -159,6 +164,11 @@ pub enum LifecycleEffect {
     RequestSurfaceRetirement(WindowId),
     RequestSurfaceBinding(RecoveryTicket),
     RequestDeviceRetirement,
+    RequestAudioRetirement,
+    RetireResult(RecoveryTicket, NonZeroU64),
+    InstallRecovery(RecoveryTicket, NonZeroU64),
+    AudioFocus(bool),
+    RequestLayout(WindowId),
     RequestDevice(RecoveryTicket),
     RequestAudioRecovery(RecoveryTicket),
     ScheduleWake(u64),
@@ -238,6 +248,24 @@ pub enum LifecycleEvent {
         occluded: bool,
     },
 
+    SurfaceBound {
+        stamp: WindowSurfaceStamp,
+    },
+    DeviceAvailable {
+        epoch: NonZeroU64,
+    },
+    AudioAvailable {
+        epoch: NonZeroU64,
+    },
+    AudioClosed {
+        epoch: NonZeroU64,
+    },
+    AudioHealthy {
+        epoch: NonZeroU64,
+    },
+    PresentationConfirmed {
+        stamp: WindowPresentationStamp,
+    },
     SurfaceLost {
         stamp: WindowSurfaceStamp,
     },
@@ -302,6 +330,8 @@ impl std::fmt::Display for LifecycleError {
 }
 
 impl std::error::Error for LifecycleError {}
+pub type TransitionOutcome = LifecycleTransitionOutcome;
+
 pub trait LifecycleEffectSink {
     fn emit(&mut self, effect: LifecycleEffect) -> Result<(), LifecycleError>;
 }
@@ -422,12 +452,19 @@ pub struct LifecycleStateMachine {
     gpu_epoch: Option<NonZeroU64>,
     audio_epoch: Option<NonZeroU64>,
 
+    metrics: BTreeMap<WindowId, WindowViewportMetrics>,
+    next_serial: u64,
+    frame_index: u64,
+    fixed_tick: u64,
+    last_sequence: Option<u64>,
+    now: u64,
     transitions: LifecycleTransitionRing,
 }
 
 impl Default for LifecycleStateMachine {
     fn default() -> Self {
         let idle = RecoveryState {
+            scheduled: None,
             phase: RecoveryPhase::Invalidated,
             attempts: 0,
             next_retry_ms: None,
@@ -440,6 +477,12 @@ impl Default for LifecycleStateMachine {
             audio: idle,
             gpu_epoch: None,
             audio_epoch: None,
+            metrics: BTreeMap::new(),
+            next_serial: 0,
+            frame_index: 0,
+            fixed_tick: 0,
+            last_sequence: None,
+            now: 0,
             transitions: LifecycleTransitionRing::default(),
         }
     }
