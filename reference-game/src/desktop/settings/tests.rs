@@ -249,7 +249,11 @@ fn rebind_uses_primary_slot_swap_and_rebuilds_fallbacks() {
     settings.rebind(up, arrow_down).unwrap();
     let map = settings.action_map().unwrap();
     let binding_for = |input| {
-        let indices = map.binding_indices_for_input(input).collect::<Vec<_>>();
+        // Navigation deliberately shares the arrows, Enter and left stick.
+        let indices = map
+            .binding_indices_for_input(input)
+            .filter(|&i| map.bindings()[i].context == ActionContext::gameplay())
+            .collect::<Vec<_>>();
         assert_eq!(indices.len(), 1);
         map.binding_at(indices[0]).unwrap()
     };
@@ -490,4 +494,147 @@ fn desktop_settings_reapplies_pending_edits_to_a_concurrent_save() {
         slot.last_receipt().unwrap().revision,
         loaded.revision.unwrap()
     );
+}
+
+#[test]
+fn migrates_original_nsav_with_south_and_swapped_movement() {
+    use nara::save::{MemorySaveBackend, SaveOperationId};
+    // Frozen from the unmodified v1 SettingsSnapshot with SaveStore::encode_snapshot.
+    const V1: &[u8] = &[
+        78, 83, 65, 86, 1, 0, 1, 0, 0, 0, 0, 0, 65, 0, 0, 0, 231, 219, 128, 95, 251, 57, 229, 150,
+        242, 80, 238, 115, 30, 218, 12, 173, 20, 136, 204, 59, 253, 70, 200, 251, 48, 163, 151,
+        233, 118, 163, 183, 215, 54, 83, 238, 78, 129, 228, 245, 240, 2, 227, 160, 25, 225, 219,
+        133, 175, 0, 0, 32, 63, 0, 0, 128, 63, 0, 0, 1, 1, 0, 6, 78, 79, 86, 65, 45, 55, 31, 75,
+        101, 121, 83, 32, 75, 101, 121, 87, 32, 75, 101, 121, 65, 32, 75, 101, 121, 68, 32, 75,
+        101, 121, 82, 32, 69, 115, 99, 97, 112, 101, 12, 13, 0, 14, 0, 15, 0, 16, 0, 0, 0, 9, 0,
+    ];
+    let backend = MemorySaveBackend::default();
+    let store = SaveStore::with_backend(backend.clone());
+    let key = SaveSlotKey::new(SAVE_SLOT).unwrap();
+    block_on(store.import_typed_async::<snapshot::SettingsSnapshotV1>(
+        &key,
+        None,
+        SaveOperationId(113),
+        V1.to_vec(),
+    ))
+    .unwrap();
+    let slot = ManagedSaveSlot::with_store_blocking(save_config().unwrap(), store);
+    assert!(matches!(slot.status(), SaveSlotStatus::Ready));
+    let loaded = slot.snapshot().unwrap().clone().into_settings();
+    assert_eq!(loaded.callsign, "NOVA-7");
+    assert_eq!(loaded.master, 0.625);
+    assert!(!loaded.rumble && !loaded.reduce_motion);
+    assert_eq!(loaded.rumble_intensity, 1.);
+    assert_eq!(loaded.confirm_convention, ConfirmConvention::SouthConfirm);
+    assert_eq!(
+        loaded.binding(key_slot(ControlAction::Up)),
+        InputBinding::Key(KeyCode::KeyS)
+    );
+    assert_eq!(
+        loaded.binding(key_slot(ControlAction::Down)),
+        InputBinding::Key(KeyCode::KeyW)
+    );
+    assert_eq!(
+        loaded.binding(pad_slot(ControlAction::Restart)),
+        InputBinding::GamepadButton(GamepadButton::South.code())
+    );
+    let saved = SaveStore::with_backend(backend)
+        .load::<SettingsSnapshot>(SAVE_SLOT)
+        .unwrap();
+    assert_eq!(saved.into_settings(), loaded);
+}
+
+#[test]
+fn damaged_entry_keeps_sparse_swap_and_accessibility_settings() {
+    let mut edited = Settings {
+        reduce_motion: true,
+        rumble_intensity: 0.35,
+        confirm_convention: ConfirmConvention::EastConfirm,
+        ..Default::default()
+    };
+    edited
+        .rebind(
+            key_slot(ControlAction::Left),
+            InputBinding::Key(KeyCode::KeyD),
+        )
+        .unwrap();
+    edited
+        .rebind(
+            pad_slot(ControlAction::Restart),
+            InputBinding::GamepadButton(GamepadButton::North.code()),
+        )
+        .unwrap();
+    let corrupt = SettingsSnapshot::from(&edited).with_invalid_override();
+    let recovered = round_trip_typed_snapshot(&corrupt).unwrap().into_settings();
+    assert_eq!(recovered, edited);
+    let mut remote = Settings::default();
+    remote
+        .rebind(
+            key_slot(ControlAction::Right),
+            InputBinding::Key(KeyCode::KeyF),
+        )
+        .unwrap();
+    let checkpoint = SettingsSnapshot::checkpoint(&edited, &Settings::default(), None);
+    assert_eq!(
+        SettingsSnapshot::merge(&checkpoint, &SettingsSnapshot::from(&remote)).into_settings(),
+        edited
+    );
+}
+
+#[test]
+fn applying_in_frame_intent_retires_old_restart_before_gameplay_reads_it() {
+    use nara::{
+        app::{FrameIntent, FrameIntentSet},
+        ecs::schedule::IntoScheduleConfigs,
+        input::{ButtonTransitionPhase, InputEdge, InputEdgeKind, InputPlugin, InputWindowId},
+        prelude::App,
+    };
+    let mut app = App::new();
+    app.add_plugin(InputPlugin).unwrap();
+    let world = app.world_mut().unwrap();
+    install(world, None).unwrap();
+    world.write_message(InputEdge::new(
+        InputWindowId::PRIMARY,
+        InputSeatId::PRIMARY,
+        InputEdgeKind::Key {
+            key: KeyCode::KeyR,
+            phase: ButtonTransitionPhase::Pressed,
+        },
+    ));
+    app.add_systems(
+        FrameIntent,
+        (|world: &mut World| {
+            assert!(world.resource::<ActionState>().just_pressed("restart"));
+            let revision = world
+                .resource::<ActionMaps>()
+                .evaluator()
+                .revision(InputSeatId::PRIMARY);
+            world
+                .resource_mut::<Settings>()
+                .rebind(
+                    key_slot(ControlAction::Restart),
+                    InputBinding::Key(KeyCode::KeyJ),
+                )
+                .unwrap();
+            apply(world).unwrap();
+            let actions = world.resource::<ActionState>();
+            assert!(!actions.just_pressed("restart") && !actions.pressed("restart"));
+            assert!(
+                world
+                    .resource::<ActionMaps>()
+                    .evaluator()
+                    .revision(InputSeatId::PRIMARY)
+                    > revision
+            );
+            assert_eq!(
+                Prompts::from_world(world)
+                    .unwrap()
+                    .binding_label(key_slot(ControlAction::Restart)),
+                "J"
+            );
+        })
+        .in_set(FrameIntentSet::Collect),
+    )
+    .unwrap();
+    app.update_with_delta(Duration::ZERO).unwrap();
 }

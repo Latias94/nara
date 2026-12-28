@@ -2,9 +2,9 @@
 use std::error::Error;
 
 #[cfg(all(not(target_arch = "wasm32"), feature = "editor-play"))]
-const USAGE: &str = "game [--verify-gallery <DIR> | --verify-first-present | --verify-gameplay | --verify-r1 <save-dir> | --verify-r2 <save-dir> | --verify-r3 <save-dir> | --verify-replay | --record-replay <log.json> | --editor-play <scene-path>]";
+const USAGE: &str = "game [--verify-gallery <DIR> | --verify-first-present | --verify-gameplay | --verify-r1 <save-dir> | --verify-r2 <save-dir> | --verify-r3 <save-dir> | --verify-dw9-input <save-dir> | --verify-replay | --record-replay <log.json> | --editor-play <scene-path>]";
 #[cfg(all(not(target_arch = "wasm32"), not(feature = "editor-play")))]
-const USAGE: &str = "game [--verify-gallery <DIR> | --verify-first-present | --verify-gameplay | --verify-r1 <save-dir> | --verify-r2 <save-dir> | --verify-r3 <save-dir> | --verify-replay | --record-replay <log.json>]";
+const USAGE: &str = "game [--verify-gallery <DIR> | --verify-first-present | --verify-gameplay | --verify-r1 <save-dir> | --verify-r2 <save-dir> | --verify-r3 <save-dir> | --verify-dw9-input <save-dir> | --verify-replay | --record-replay <log.json>]";
 
 #[cfg(target_arch = "wasm32")]
 fn main() {
@@ -41,6 +41,9 @@ fn main() -> Result<(), Box<dyn Error>> {
         }
         (Some("--verify-r2"), Some(directory)) if arguments.next().is_none() => {
             nara_reference_game::desktop::verify_r2(std::path::Path::new(&directory))
+        }
+        (Some("--verify-dw9-input"), Some(directory)) if arguments.next().is_none() => {
+            nara_reference_game::desktop::verify_dw9_input(std::path::Path::new(&directory))
         }
         (Some("--verify-r3"), Some(directory)) if arguments.next().is_none() => {
             nara_reference_game::desktop::verify_r3(std::path::Path::new(&directory))

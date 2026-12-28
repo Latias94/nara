@@ -122,7 +122,7 @@ struct Verification {
     ui_actions: MessageCursor<UiActionEvent>,
     callsign_commits: usize,
     caret_x: f32,
-    rumble: MessageCursor<GamepadRumble>,
+
     rumble_pulses: u32,
     flight_origin: Vec2,
     paused: Option<(SceneInstanceId, Round)>,
@@ -146,7 +146,7 @@ pub(in crate::desktop) fn verify_r3(app: &mut App, save_dir: &Path) -> Result<()
         ui_actions: MessageCursor::default(),
         callsign_commits: 0,
         caret_x: 0.0,
-        rumble: MessageCursor::default(),
+
         rumble_pulses: 0,
         flight_origin: Vec2::ZERO,
         paused: None,
@@ -163,6 +163,15 @@ pub(in crate::desktop) fn verify_r3(app: &mut App, save_dir: &Path) -> Result<()
     .add_systems(First, project_probe_input.before(InputSet::ProjectInput))?
     .add_systems(Last, tick)?;
     install_route(app, false, CampaignRun::BothSectors)?;
+    // Give the mixer a routed virtual motor even on a machine without a physical pad.
+    app.world_mut()?
+        .resource_mut::<nara::input::HapticsMixer>()
+        .route_device(
+            GAMEPAD,
+            1,
+            InputSeatId::PRIMARY,
+            nara::input::HapticCapability::Available,
+        );
     let exit = app.run()?;
     let receipt = result
         .get()
@@ -265,9 +274,10 @@ impl Verification {
                     } if value.as_ref() == CALLSIGN)
             })
             .count();
-        self.rumble_pulses += self
-            .rumble
-            .read(world.resource::<Messages<GamepadRumble>>())
+        self.rumble_pulses += world
+            .resource::<nara::input::HapticsMixer>()
+            .submissions()
+            .iter()
             .filter(|request| matches!(request, GamepadRumble::Pulse { .. }))
             .count() as u32;
         let Some((presented, ui, screen)) = accepted(world, self.epoch.max(self.input_after))

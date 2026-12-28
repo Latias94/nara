@@ -2,6 +2,7 @@
 use nara::ui::UiId;
 use nara::{
     audio::{AudioBusId, reconcile_audio_voices},
+    ecs::bevy_ecs::system::SystemState,
     ecs::{
         Local, Mut,
         bevy_ecs::{
@@ -10,12 +11,17 @@ use nara::{
             system::RunSystemOnce,
         },
     },
-    input::{InputSeatId, InputWindowId},
+    input::{
+        ActionContext, BindingRevision, CaptureDevices, CapturePolicy, InputContextLayer,
+        InputContextToken, InputSeatId, InputWindowId, ModalPolicy, PromptFamily,
+    },
     prelude::*,
+    ui::{FocusKey, MenuFocusCoordinator, MenuFocusScope, MenuScopeId},
     ui::{
         FretAction, UiActionEvent, UiValue,
         core::{EditMode, EditPhase, TransactionId},
     },
+    window::WindowId,
 };
 
 use crate::{
@@ -74,6 +80,28 @@ pub(super) struct MenuFlow {
     settings_save_note: Option<String>,
     sync_view: bool,
     clock: FlightClock,
+    resume_layer: Option<InputContextToken>,
+    prompt_source: Option<(PromptFamily, BindingRevision)>,
+}
+
+const PAGE_SCOPE: MenuScopeId = MenuScopeId(1);
+const CAPTURE_SCOPE: MenuScopeId = MenuScopeId(2);
+
+fn focus_scope(view: &View, id: MenuScopeId, key: &str) -> MenuFocusScope {
+    MenuFocusScope {
+        id,
+        window: WindowId::PRIMARY,
+        seat: InputSeatId::PRIMARY,
+        surface: view.id(),
+        context: ActionContext::navigation(),
+        priority: if id == CAPTURE_SCOPE { 300 } else { 100 },
+        modal: true,
+        initial_focus: FocusKey {
+            scope: format!("{:?}", view.id()),
+            item: key.into(),
+        },
+        return_focus: None,
+    }
 }
 
 impl MenuFlow {
@@ -89,6 +117,8 @@ impl MenuFlow {
             settings_save_note: None,
             sync_view: false,
             clock: FlightClock::default(),
+            resume_layer: None,
+            prompt_source: None,
         }
     }
 
@@ -105,6 +135,51 @@ impl MenuFlow {
             if self.volume_previews[volume as usize].take().is_some() {
                 set_mixer_gain(world, volume, volume.committed_gain(&settings))?;
             }
+        }
+        if let Some(token) = self.resume_layer.take() {
+            world.resource_mut::<ActionMaps>().pop_context(token);
+        }
+        {
+            let mut state = SystemState::<MenuFocusCoordinator>::new(world);
+            let mut coordinator = state.get_mut(world)?;
+            // Page documents are remounted. Return by authored key across document generations.
+            coordinator.close(CAPTURE_SCOPE);
+            coordinator.close(PAGE_SCOPE);
+            if let Some(view) = &next {
+                let key = match screen {
+                    Screen::Paused | Screen::Title
+                        if matches!(self.screen, Screen::Settings(_)) =>
+                    {
+                        "settings"
+                    }
+                    Screen::Title if unlocked => "continue",
+                    Screen::Title => "new-run",
+                    Screen::Paused => "resume",
+                    Screen::Settings(_) => "back",
+                    Screen::Result { cleared: true } => "title",
+                    Screen::Result { cleared: false } => "retry",
+                    Screen::Playing => unreachable!(),
+                };
+                coordinator.open(focus_scope(view, PAGE_SCOPE, key))?;
+            }
+        }
+        // Navigation is consumed by Fret. Resume is an independent menu action above its barrier.
+        if screen == Screen::Paused
+            && world
+                .resource::<ActionMaps>()
+                .primary()
+                .is_some_and(|map| map.pause_policy(&settings::menu_context()).is_some())
+        {
+            self.resume_layer = Some(
+                world.resource_mut::<ActionMaps>().push_context(
+                    InputContextLayer::new(
+                        settings::menu_context(),
+                        200,
+                        ModalPolicy::ConsumeMatched,
+                    )
+                    .for_seat(InputSeatId::PRIMARY),
+                )?,
+            );
         }
         if let Some(previous) = self.view.take() {
             previous.unmount(world);
@@ -146,7 +221,7 @@ impl MenuFlow {
         self.screen = screen;
         self.view = next;
         self.note = note;
-        self.sync_view = false;
+        self.sync_view = matches!(screen, Screen::Settings(_));
         self.clock.set_playing(world, screen == Screen::Playing)?;
         Ok(())
     }
@@ -218,11 +293,16 @@ impl MenuFlow {
         self.show(world, Screen::Result { cleared }, note)
     }
 
-    fn read_capture(&mut self, world: &mut World) {
-        let Some(slot) = self.capture else { return };
-        let Some(result) = world.resource_mut::<InputCapture>().take_result() else {
-            return;
+    fn read_capture(&mut self, world: &mut World) -> SystemResult {
+        let Some(slot) = self.capture else {
+            return Ok(());
         };
+        let Some(result) = world.resource_mut::<InputCapture>().take_result() else {
+            return Ok(());
+        };
+        SystemState::<MenuFocusCoordinator>::new(world)
+            .get_mut(world)?
+            .close(CAPTURE_SCOPE);
         self.capture = None;
         match result {
             InputCaptureResult::Captured(input) => {
@@ -234,6 +314,7 @@ impl MenuFlow {
             }
             InputCaptureResult::Cancelled => self.set_note("Rebinding cancelled."),
         }
+        Ok(())
     }
 
     fn action(&mut self, world: &mut World, event: UiActionEvent) -> SystemResult {
@@ -352,11 +433,25 @@ impl MenuFlow {
             }
             (Screen::Settings(_), binding) if self.capture.is_none() => {
                 if let Some(slot) = view.binding(binding) {
-                    world
-                        .resource_mut::<InputCapture>()
-                        .begin_button_capture(InputWindowId::PRIMARY, InputSeatId::PRIMARY);
+                    let mut policy = CapturePolicy::for_seat(
+                        world.resource::<ActionMaps>(),
+                        InputSeatId::PRIMARY,
+                    );
+                    policy.allowed_devices = match slot.device {
+                        settings::BindDevice::Keyboard => CaptureDevices::KeyboardMouse,
+                        settings::BindDevice::Gamepad => CaptureDevices::Gamepad,
+                    };
+                    SystemState::<MenuFocusCoordinator>::new(world)
+                        .get_mut(world)?
+                        .open(focus_scope(view, CAPTURE_SCOPE, binding))?;
+                    world.resource_mut::<InputCapture>().begin_with_policy(
+                        InputWindowId::PRIMARY,
+                        InputSeatId::PRIMARY,
+                        true,
+                        policy,
+                    );
                     self.capture = Some(slot);
-                    self.set_note("Press a new control. Escape or B cancels.");
+                    self.set_note("Press a new control.");
                 }
             }
             _ => {}
@@ -373,6 +468,27 @@ impl MenuFlow {
                 self.sync_view = true;
             }
         }
+        if matches!(self.screen, Screen::Settings(_))
+            && let Some(prompts) = settings::Prompts::from_world(world)
+        {
+            let source = (
+                prompts.family,
+                world
+                    .resource::<ActionMaps>()
+                    .evaluator()
+                    .revision(InputSeatId::PRIMARY),
+            );
+            if self.prompt_source != Some(source) {
+                self.sync_view = true;
+                self.prompt_source = Some(source);
+            }
+            if self.capture.is_some() {
+                self.note = format!(
+                    "Press a new control. {} cancels.",
+                    prompts.navigation("ui.cancel")
+                );
+            }
+        }
         if std::mem::take(&mut self.sync_view)
             && let Some(view) = &self.view
         {
@@ -387,7 +503,6 @@ impl MenuFlow {
 
     fn refresh_volume_previews(&self, world: &mut World) -> SystemResult {
         if self.volume_previews.iter().any(Option::is_some) {
-            settings::apply(world)?;
             for (volume, preview) in VolumeSetting::ALL.into_iter().zip(self.volume_previews) {
                 if let Some((_, gain)) = preview {
                     set_mixer_gain(world, volume, gain)?;
@@ -427,7 +542,7 @@ pub(super) struct MenuReaders {
 
 pub(super) fn route(world: &mut World, mut readers: Local<MenuReaders>) -> SystemResult {
     if !world.contains_resource::<MenuFlow>() {
-        return Ok(());
+        return settings::apply(world);
     }
     let actions = readers
         .actions
@@ -435,18 +550,27 @@ pub(super) fn route(world: &mut World, mut readers: Local<MenuReaders>) -> Syste
         .cloned()
         .collect::<Vec<_>>();
     world.resource_scope(|world, mut flow: Mut<MenuFlow>| {
-        flow.read_capture(world);
+        let capturing = flow.capture.is_some();
+        flow.read_capture(world)?;
         let initial = flow.screen;
         for event in actions {
-            flow.action(world, event)?;
+            if !capturing && flow.capture.is_none() {
+                flow.action(world, event)?;
+            }
         }
-        if initial == flow.screen
-            && world.resource::<Campaign>().pending.is_none()
-            && world.resource::<ActionState>().just_pressed("pause")
-        {
+        settings::apply(world)?;
+        if initial == flow.screen && world.resource::<Campaign>().pending.is_none() {
             match flow.screen {
-                Screen::Playing => flow.show(world, Screen::Paused, String::new())?,
-                Screen::Paused => flow.show(world, Screen::Playing, String::new())?,
+                Screen::Playing if world.resource::<ActionState>().just_pressed("pause") => {
+                    flow.show(world, Screen::Paused, String::new())?
+                }
+                Screen::Paused
+                    if world
+                        .resource::<ActionState>()
+                        .just_pressed_in(&settings::menu_context(), "ui.pause_toggle") =>
+                {
+                    flow.show(world, Screen::Playing, String::new())?
+                }
                 _ => {}
             }
         }

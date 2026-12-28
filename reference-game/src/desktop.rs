@@ -41,6 +41,8 @@ mod hud;
 mod menu;
 #[cfg(not(target_arch = "wasm32"))]
 mod probe;
+#[cfg(not(target_arch = "wasm32"))]
+pub use probe::verify_dw9_input;
 #[cfg(all(feature = "hot-reload", not(target_arch = "wasm32")))]
 mod reload;
 #[cfg(any(test, target_arch = "wasm32"))]
@@ -100,6 +102,13 @@ pub fn verify_r2(save_dir: &Path) -> Result<(), Box<dyn Error>> {
 
 #[cfg(not(target_arch = "wasm32"))]
 pub fn verify_r3(save_dir: &Path) -> Result<(), Box<dyn Error>> {
+    fresh_save_directory(save_dir)?;
+    let campaign = Campaign::load(SaveStore::in_dir(save_dir), crate::campaign::PROGRESS_SLOT)?;
+    let mut app = title_app(campaign, Some(SaveStore::in_dir(save_dir)))?;
+    probe::verify_r3(&mut app, save_dir)
+}
+#[cfg(not(target_arch = "wasm32"))]
+fn fresh_save_directory(save_dir: &Path) -> Result<(), Box<dyn Error>> {
     match std::fs::read_dir(save_dir) {
         Ok(mut entries) => {
             if entries.next().transpose()?.is_some() {
@@ -109,9 +118,7 @@ pub fn verify_r3(save_dir: &Path) -> Result<(), Box<dyn Error>> {
         Err(error) if error.kind() == io::ErrorKind::NotFound => {}
         Err(error) => return Err(error.into()),
     }
-    let campaign = Campaign::load(SaveStore::in_dir(save_dir), crate::campaign::PROGRESS_SLOT)?;
-    let mut app = title_app(campaign, Some(SaveStore::in_dir(save_dir)))?;
-    probe::verify_r3(&mut app, save_dir)
+    Ok(())
 }
 
 #[cfg(not(target_arch = "wasm32"))]
@@ -367,7 +374,8 @@ fn configure_presentation(
 }
 
 fn install_presentation_systems(app: &mut App, target: RenderTarget) -> Result<(), Box<dyn Error>> {
-    let controls = (menu::route, settings::apply, read_controls)
+    // route applies committed settings before projecting prompts or reading actions.
+    let controls = (menu::route, read_controls)
         .chain()
         .in_set(FrameIntentSet::Collect);
     #[cfg(target_arch = "wasm32")]

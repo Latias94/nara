@@ -10,7 +10,10 @@ round. The HUD shows the bindings for the most recently used device.
 
 The title screen offers a new run, sector selection, and settings. Continue launches Sector 2
 after its unlock. Settings are also available from Pause and include volume, display mode, visual
-effects, rumble, keyboard and controller bindings, and the pilot's callsign. The desktop game
+effects, vibration intensity, reduced camera motion, keyboard and controller bindings, and the
+pilot's callsign. Use the shoulders to move between controls and the D-pad to navigate. South
+confirms and East cancels by default. Switch **Use east button to confirm** to exchange them.
+The preview and capture instructions follow the active controller layout. The desktop game
 stores its settings and progress save slots as `{hash}.slot.nsav` containers under the platform's
 `night-relay/saves/` user data directory.
 
@@ -68,6 +71,12 @@ menu, Bloom toggle, scrolling, rebinding, callsign composition and cancellation,
 retry, and the two-sector campaign through presented frames. It checks settings and progress on
 disk and reports rumble requests, consecutive steady presentations with zero texture and buffer
 creations, and buffer uploads in the `NIGHT_RELAY_R3` line.
+
+Run `game --verify-dw9-input <save-dir>` with a fresh directory to drive 24 steps through
+physical gamepad input events on a GPU-backed offscreen window. Set `NARA_DW9_SCREENSHOT`
+to a PNG path to save the Settings frame after rebinding Restart and exchanging Confirm and
+Cancel. The `NIGHT_RELAY_DW9_INPUT` receipt includes input counts, modal isolation, focus
+restoration, layout changes, and save recovery.
 
 ### Callsign font provenance
 

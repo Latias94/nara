@@ -26,6 +26,11 @@ extern shake: Bool = "settings.shake"
 
 extern rumble: Bool = "settings.rumble"
 
+extern intensity: Number = "settings.intensity"
+extern reduce_motion: Bool = "settings.reduce_motion"
+extern east_confirm: Bool = "settings.east_confirm"
+extern readonly preview: String = "settings.preview"
+
 extern callsign: String = "settings.callsign"
 
 extern readonly up_keyboard: String = "bindings.up_keyboard"
@@ -221,7 +226,6 @@ skin ControlSkin {
 
 skin ActionSkin {
     h: 42px
-    pad_top: 9px
     text_align: .center
 }
 
@@ -270,7 +274,7 @@ skin UnlockNoteSkin {
 }
 
 skin FixedNoteSkin {
-    h: 38px
+    h: 22px
     overflow: .clip
 }
 
@@ -281,7 +285,6 @@ skin SettingsHeaderSkin {
 skin BackSkin {
     w: 88px
     h: 40px
-    pad_top: 8px
 }
 
 skin SettingsScrollSkin {
@@ -375,14 +378,13 @@ skin VolumeThumbSkin {
 
 skin ToggleSkin {
     w: 100%
-    pad_top: 6px
-    pad_start: 30px
+    pad_start: 10px
+    align: .center
+    gap: 10px
     text_align: .start
 }
 
 skin ToggleMarkSkin {
-    inset_top: 10px
-    inset_start: 6px
     w: 16px
     h: 16px
     border_width: 1px
@@ -390,12 +392,10 @@ skin ToggleMarkSkin {
     bg: $Palette.control
     radius: 2px
     hit: .none
-    when .checked { bg: $Palette.accent }
 }
 
 skin BindingSkin {
     h: 34px
-    pad_top: 6px
     font_size: 14px
     wrap: false
     overflow: .clip
@@ -436,15 +436,15 @@ export component Volume(inout! gain: Number, preview: Number?, label: String, tr
 
 export component SettingSwitch(inout! checked: Bool, caption: String, control_key: String) {
     switch(w: 100%, enter_activates: true, value <=> checked) {
-        stack(
+        row(
             skin: [ControlSkin, ToggleSkin],
             key: control_key,
             cursor: .pointer,
             aria_label: caption,
         ) as part trigger {
             on click => emit menu_confirm()
+            frame(skin: ToggleMarkSkin, bg: checked == true ? $Palette.accent : $Palette.control) as part track
             text(caption, skin: TextSkin)
-            frame(skin: ToggleMarkSkin) as part track
         }
     }
 }
@@ -474,6 +474,7 @@ export component Title() {
                         border_color: menu_unlocked == true ? $Palette.accent : $Palette.edge,
                     ) {
                         on click => emit continue()
+                        text("Continue", anchor: .center, skin: TextSkin)
                     }
                     button(
                         skin: [ControlSkin, ActionSkin, SharedActionSkin],
@@ -483,6 +484,7 @@ export component Title() {
                         border_color: menu_unlocked == true ? $Palette.edge : $Palette.accent,
                     ) {
                         on click => emit new_run()
+                        text("New run", anchor: .center, skin: TextSkin)
                     }
                 }
                 col(skin: StackSkin) {
@@ -526,6 +528,7 @@ export component Title() {
                         label: "Launch sector",
                     ) {
                         on click => emit launch_sector()
+                        text("Launch sector", anchor: .center, skin: TextSkin)
                     }
                     if (menu_unlocked != true) {
                         text(
@@ -541,6 +544,7 @@ export component Title() {
                         label: "Settings",
                     ) {
                         on click => emit settings()
+                        text("Settings", anchor: .center, skin: TextSkin)
                     }
                     button(
                         skin: [ControlSkin, ActionSkin, SharedActionSkin],
@@ -548,6 +552,7 @@ export component Title() {
                         label: "Quit",
                     ) {
                         on click => emit quit()
+                        text("Quit", anchor: .center, skin: TextSkin)
                     }
                 }
                 text(menu_note, skin: [TextSkin, WarningSkin], key: "menu-note")
@@ -563,12 +568,15 @@ export component Paused() {
                 text("Flight paused", skin: [TextSkin, HeadingSkin], key: "menu-heading")
                 button(skin: [ControlSkin, ActionSkin, PrimarySkin], key: "resume", label: "Resume") {
                     on click => emit resume()
+                    text("Resume", anchor: .center, skin: TextSkin)
                 }
                 button(skin: [ControlSkin, ActionSkin], key: "retry", label: "Restart sector") {
                     on click => emit retry()
+                    text("Restart sector", anchor: .center, skin: TextSkin)
                 }
                 button(skin: [ControlSkin, ActionSkin], key: "settings", label: "Settings") {
                     on click => emit settings()
+                    text("Settings", anchor: .center, skin: TextSkin)
                 }
                 row(skin: RowSkin) {
                     button(
@@ -577,6 +585,7 @@ export component Paused() {
                         label: "Return to title",
                     ) {
                         on click => emit title()
+                        text("Return to title", anchor: .center, skin: TextSkin)
                     }
                     button(
                         skin: [ControlSkin, ActionSkin, SharedActionSkin],
@@ -584,6 +593,7 @@ export component Paused() {
                         label: "Quit",
                     ) {
                         on click => emit quit()
+                        text("Quit", anchor: .center, skin: TextSkin)
                     }
                 }
                 text(menu_note, skin: [TextSkin, WarningSkin], key: "menu-note")
@@ -610,6 +620,7 @@ export component Result() {
                         label: "Retry sector",
                     ) {
                         on click => emit retry()
+                        text("Retry sector", anchor: .center, skin: TextSkin)
                     }
                 }
                 button(
@@ -620,6 +631,7 @@ export component Result() {
                     border_color: menu_cleared == true ? $Palette.accent : $Palette.edge,
                 ) {
                     on click => emit title()
+                    text("Return to title", anchor: .center, skin: TextSkin)
                 }
             }
         }
@@ -646,6 +658,7 @@ export component Settings() {
                     )
                     button(skin: [ControlSkin, ActionSkin, BackSkin], key: "back", label: "Back") {
                         on click => emit back()
+                        text("Back", anchor: .center, skin: TextSkin)
                     }
                 }
                 scroll_view(skin: SettingsScrollSkin, key: "settings-scroll", axis: .y) {
@@ -708,6 +721,15 @@ export component Settings() {
                             SettingSwitch(
                                 checked <=> rumble, caption: "Controller vibration", control_key: "rumble",
                             )
+                            Volume(
+                                gain <=> intensity, preview: intensity, label: "Intensity", track_key: "intensity", thumb_key: "intensity-thumb",
+                            )
+                            SettingSwitch(
+                                checked <=> reduce_motion, caption: "Reduce motion", control_key: "reduce-motion",
+                            )
+                            SettingSwitch(
+                                checked <=> east_confirm, caption: "Use east button to confirm", control_key: "east-confirm",
+                            )
                             row(skin: [RowSkin, BindingRowSkin]) {
                                 frame(skin: SettingLabelSkin)
                                 text(
@@ -726,6 +748,7 @@ export component Settings() {
                                     label: up_keyboard,
                                 ) {
                                     on click => emit rebind_up_keyboard()
+                                    text(up_keyboard, anchor: .center, skin: TextSkin)
                                 }
                                 button(
                                     skin: [ControlSkin, StretchControlSkin, BindingSkin],
@@ -733,6 +756,7 @@ export component Settings() {
                                     label: up_gamepad,
                                 ) {
                                     on click => emit rebind_up_gamepad()
+                                    text(up_gamepad, anchor: .center, skin: TextSkin)
                                 }
                             }
                             BindingRow(name: "Down") {
@@ -742,6 +766,7 @@ export component Settings() {
                                     label: down_keyboard,
                                 ) {
                                     on click => emit rebind_down_keyboard()
+                                    text(down_keyboard, anchor: .center, skin: TextSkin)
                                 }
                                 button(
                                     skin: [ControlSkin, StretchControlSkin, BindingSkin],
@@ -749,6 +774,7 @@ export component Settings() {
                                     label: down_gamepad,
                                 ) {
                                     on click => emit rebind_down_gamepad()
+                                    text(down_gamepad, anchor: .center, skin: TextSkin)
                                 }
                             }
                             BindingRow(name: "Left") {
@@ -758,6 +784,7 @@ export component Settings() {
                                     label: left_keyboard,
                                 ) {
                                     on click => emit rebind_left_keyboard()
+                                    text(left_keyboard, anchor: .center, skin: TextSkin)
                                 }
                                 button(
                                     skin: [ControlSkin, StretchControlSkin, BindingSkin],
@@ -765,6 +792,7 @@ export component Settings() {
                                     label: left_gamepad,
                                 ) {
                                     on click => emit rebind_left_gamepad()
+                                    text(left_gamepad, anchor: .center, skin: TextSkin)
                                 }
                             }
                             BindingRow(name: "Right") {
@@ -774,6 +802,7 @@ export component Settings() {
                                     label: right_keyboard,
                                 ) {
                                     on click => emit rebind_right_keyboard()
+                                    text(right_keyboard, anchor: .center, skin: TextSkin)
                                 }
                                 button(
                                     skin: [ControlSkin, StretchControlSkin, BindingSkin],
@@ -781,6 +810,7 @@ export component Settings() {
                                     label: right_gamepad,
                                 ) {
                                     on click => emit rebind_right_gamepad()
+                                    text(right_gamepad, anchor: .center, skin: TextSkin)
                                 }
                             }
                             BindingRow(name: "Restart") {
@@ -790,6 +820,7 @@ export component Settings() {
                                     label: restart_keyboard,
                                 ) {
                                     on click => emit rebind_restart_keyboard()
+                                    text(restart_keyboard, anchor: .center, skin: TextSkin)
                                 }
                                 button(
                                     skin: [ControlSkin, StretchControlSkin, BindingSkin],
@@ -797,6 +828,7 @@ export component Settings() {
                                     label: restart_gamepad,
                                 ) {
                                     on click => emit rebind_restart_gamepad()
+                                    text(restart_gamepad, anchor: .center, skin: TextSkin, key: "restart-gamepad-label")
                                 }
                             }
                             BindingRow(name: "Pause") {
@@ -806,6 +838,7 @@ export component Settings() {
                                     label: pause_keyboard,
                                 ) {
                                     on click => emit rebind_pause_keyboard()
+                                    text(pause_keyboard, anchor: .center, skin: TextSkin)
                                 }
                                 button(
                                     skin: [ControlSkin, StretchControlSkin, BindingSkin],
@@ -813,6 +846,7 @@ export component Settings() {
                                     label: pause_gamepad,
                                 ) {
                                     on click => emit rebind_pause_gamepad()
+                                    text(pause_gamepad, anchor: .center, skin: TextSkin)
                                 }
                             }
                             button(
@@ -821,6 +855,7 @@ export component Settings() {
                                 label: "Restore default bindings",
                             ) {
                                 on click => emit reset_defaults()
+                                text("Restore default bindings", anchor: .center, skin: TextSkin)
                             }
                         }
                         col(skin: StackSkin) {
@@ -839,6 +874,7 @@ export component Settings() {
                         }
                     }
                 }
+                text(preview, skin: [TextSkin, DescriptionSkin], key: "prompt-preview")
                 text(menu_note, skin: [TextSkin, WarningSkin, FixedNoteSkin], key: "menu-note")
             }
         }

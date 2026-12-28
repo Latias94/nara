@@ -22,6 +22,23 @@ pub(super) fn dispatch(
     root: NodeId,
     mut event: InputEvent,
 ) -> InputResponse {
+    // Navigation arrives as semantic events. The pause page has no text input, so let
+    // ui.pause_toggle see raw keys (including rebinds) and the default Escape cancel.
+    if matches!(
+        event,
+        InputEvent::KeyDown { .. }
+            | InputEvent::KeyUp { .. }
+            | InputEvent::Cancel {
+                device: ActiveInputDevice::Keyboard,
+                ..
+            }
+    ) && tree
+        .children(root)
+        .first()
+        .is_some_and(|&page| tree.key(page) == Some("menu-paused"))
+    {
+        return InputResponse::default();
+    }
     let action_start = tree.pending_actions().len();
     let seat = tree.seat_for_input(&event, InputDeviceId::DEFAULT);
     let before = tree.focused_for_seat(seat);
@@ -39,7 +56,7 @@ pub(super) fn dispatch(
         Some((
             node,
             match tree.key(node)? {
-                "master-thumb" | "sfx-thumb" => {
+                "master-thumb" | "sfx-thumb" | "intensity-thumb" => {
                     Adjustment::Volume(controls.part_owner(node)?.control)
                 }
                 "sector-picker" | "window-mode" => Adjustment::Picker,
@@ -180,7 +197,9 @@ fn settle_immediate_writes(
                     .collect::<String>();
                 (None, UiValue::Str(text.into()))
             } else {
-                control.volume()?;
+                if control != SettingControl::Intensity {
+                    control.volume()?;
+                }
                 (
                     Some(controls.edit_key_for_action(action)?),
                     UiValue::F64(super::settings::volume_gain(value)?.into()),

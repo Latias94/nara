@@ -25,6 +25,8 @@ use crate::{
 
 use super::{hud::HudState, presented_game, presented_hud_glyphs};
 
+mod dw9_input;
+pub use dw9_input::verify_dw9_input;
 mod game_flow;
 mod visuals;
 
