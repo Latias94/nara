@@ -73,7 +73,8 @@ impl Renderer {
         self.refresh_memory_budget(world.get_resource());
         self.prune_image_presentations(world);
         #[cfg(feature = "timestamp-support")]
-        if self.counters.is_none()
+        if super::super::device::timestamp_policy_enabled()
+            && self.counters.is_none()
             && world
                 .get_resource::<crate::gpu::GpuProfilerConfig>()
                 .is_some_and(crate::gpu::GpuProfilerConfig::uses_counters)
@@ -95,6 +96,7 @@ impl Renderer {
         if let Err(error) = context.collect(&owner) {
             return Ok((Some(Err(error)), A::default()));
         }
+        #[cfg(feature = "gpu-resource-stats")]
         let native_work = crate::gpu::work::FrameWorkScope::begin(context.device());
         let frames: Vec<_> = frame.map_or_else(
             || jobs.iter().map(|(input, _)| input.packet()).collect(),
@@ -128,7 +130,7 @@ impl Renderer {
         let Some(result) = result else {
             return Ok((None, acquired));
         };
-        let mut output = match result {
+        let output = match result {
             Ok(output) => output,
             Err(error) => return Ok((Some(Err(error)), acquired)),
         };
@@ -137,8 +139,13 @@ impl Renderer {
             self.passes.on_submitted(world, &target.packet, image);
         }
         self.prune_image_presentations(world);
-        native_work.collect(&mut output.report.work);
-        self.native_work = Some((output.report.ticket.ticket(), output.report.work));
+        #[cfg(feature = "gpu-resource-stats")]
+        let mut output = output;
+        #[cfg(feature = "gpu-resource-stats")]
+        {
+            native_work.collect(&mut output.report.work);
+            self.native_work = Some((output.report.ticket.ticket(), output.report.work));
+        }
         Ok((Some(Ok(output)), acquired))
     }
 
@@ -218,7 +225,7 @@ impl Renderer {
         self.passes.begin_view_frame(world, &frames);
         let mut leases = SubmissionLeases {
             reusable: Vec::new(),
-            count: outputs,
+            count: 0,
         };
         // Validate every graph, submission field update, and the combined lease budget before
         // acquiring any swapchain surface texture, preparing overlays, or recording commands.
@@ -247,7 +254,19 @@ impl Renderer {
                         .remove(&frame.packet().target().logical_id())
                         .ok_or(WgpuRenderError::InvalidTarget("missing frame requirements"))?,
                 )?;
-                leases.include_target(plan.frame.graph.slot_descriptors());
+                match &plan {
+                    TargetPlan::Graph(graph) => {
+                        leases.count += usize::from(target.is_none());
+                        leases.include_target(graph.graph.slot_descriptors());
+                    }
+                    TargetPlan::Producer(plan) => {
+                        leases.count = leases
+                            .count
+                            .checked_add(plan.new_leases)
+                            .ok_or(WgpuRenderError::Capacity("image producer leases"))?;
+                        self.resources.textures.check_available(leases.count)?;
+                    }
+                }
                 plans.push(plan);
             }
             self.resources.textures.check_available(leases.count)?;
@@ -256,7 +275,8 @@ impl Renderer {
                 world.id(),
                 plans
                     .iter()
-                    .flat_map(|plan| &plan.frame.declaration.history),
+                    .filter_map(TargetPlan::graph)
+                    .flat_map(|plan| &plan.declaration.history),
             )?;
             Ok((submission, plans))
         })();
@@ -355,6 +375,8 @@ impl Renderer {
             self.resources.images.set_memory_pressure(pressure.0);
         }
         self.resources.scope_history(world.id());
+        // Retention may resume a pending upload before mip migration starts.
+        self.resources.images.has_pending_queue_writes = false;
         self.resources.begin_frame(context.epoch());
         let mut extracted_demands = Vec::new();
         self.passes.collect_mip_demands(&mut extracted_demands);
@@ -373,12 +395,15 @@ impl Renderer {
         // target commits or `commit_empty` is set) do we commit the pending migrations; any
         // `TargetsBusy`, abort, or device error rolls them back leaving prior textures intact.
         let mut mip_upload_encoder = self.context.create_command_encoder("nara_mip_migrations");
+        // Queue writes bypass encoders. Conservatively retire a failed upload or
+        // recording phase even when a third-party pass wrote directly to the queue.
         let staged_migrations = self.resources.images.stage_pending_migrations(
             context,
             &mut mip_upload_encoder,
             &mut work,
             self.resources.frame,
         );
+        let mut has_pending_queue_writes: bool = self.resources.images.has_pending_queue_writes;
         let mip_upload_cmd = match staged_migrations {
             Ok(0) => None,
             Ok(_) => Some(mip_upload_encoder.finish()),
@@ -387,9 +412,7 @@ impl Renderer {
                 self.resources.images.rollback_pending_migrations();
                 // Retire any queued staging texture/buffer writes so they never leak into the
                 // next frame after an aborted migration pass.
-                let retired_submission = if work.issued_buffer_write_calls != 0
-                    || work.issued_texture_write_calls != 0
-                {
+                let retired_submission = if has_pending_queue_writes {
                     context
                         .submit_owned(owner, [], Vec::new())
                         .ok()
@@ -397,6 +420,7 @@ impl Renderer {
                 } else {
                     None
                 };
+                #[cfg(feature = "gpu-resource-stats")]
                 let _ = context.take_compute_buffer_creations();
                 self.resources
                     .end_frame(context, owner, None, retired_submission.as_ref());
@@ -436,6 +460,8 @@ impl Renderer {
                 .is_some_and(|layers| layers.shadow_frustums),
         };
         let encoded = recording.record_frame(!isolate_targets, |recording| {
+            has_pending_queue_writes |=
+                !active_jobs.is_empty() || !submission_plan.graph.passes().is_empty();
             submission_plan.prepare(&mut self.resources, context, recording.work)?;
             for pass in submission_plan.graph.passes() {
                 recording.record_pass(pass.id, |recording| {
@@ -456,6 +482,7 @@ impl Renderer {
                 let next = context.create_command_encoder("nara_frame");
                 commands.push(std::mem::replace(recording.encoder, next).finish());
             }
+            let mut producer_busy = false;
             for ((frame, target), plan) in active_jobs.iter().zip(&active_plans) {
                 let target = *target;
                 if isolate_targets
@@ -479,10 +506,12 @@ impl Renderer {
                 if let Some(registration) = frame.packet.image_registration_mut() {
                     registration.bind_presentation_to_epoch(context.unavailable_signal());
                 }
-                if prepare_overlays {
-                    self.passes.prepare(world, frame.packet());
+                if plan.graph().is_some() {
+                    if prepare_overlays {
+                        self.passes.prepare(world, frame.packet());
+                    }
+                    self.passes.begin_view_target(world, frame.packet());
                 }
-                self.passes.begin_view_target(world, frame.packet());
                 // A target can discover an image dependency in a pass. Keep its commands
                 // private until the whole target is ready, so siblings can still present.
                 let mut target_encoder =
@@ -521,6 +550,12 @@ impl Renderer {
                 let (world_instances, draw_calls, ui_draws) = match result {
                     Ok(recorded) => recorded,
                     Err(WgpuRenderError::TargetsBusy) if isolate_targets => {
+                        if let RenderFrameTarget::Image(image) = frame.packet.target()
+                            && let Some(entry) = self.passes.producers.get_mut(&image.image())
+                        {
+                            producer_busy = true;
+                            entry.abort();
+                        }
                         drop(target_encoder.take());
                         self.resources.retained.truncate(retained_checkpoint);
                         self.resources.discard_target_history(frame.packet());
@@ -544,6 +579,15 @@ impl Renderer {
                     nara_app::profile_scope!("nara.render.finish_target");
                     commands.push(encoder.finish());
                 }
+                // Reuse reports the actual production packet. The enclosing report still
+                // carries the new submission ticket for this frame's consumers.
+                if let RenderFrameTarget::Image(image) = frame.packet.target()
+                    && let Some(entry) = self.passes.producers.get(&image.image())
+                    && let Some((_, packet)) = &entry.state.committed
+                    && !entry.state.pending
+                {
+                    frame.packet = packet.clone();
+                }
                 self.resources.stage_target(frame.packet.temporal_target());
                 targets.push(TargetReport {
                     views: frame.packet.views().len(),
@@ -552,10 +596,19 @@ impl Renderer {
                     world_instances,
                     ui_draws,
                     draw_calls,
-                    passes: Arc::clone(&plan.frame.pass_ids),
-                    inspection: Arc::clone(&plan.frame.inspection),
-                    shared_outputs: Arc::clone(&plan.frame.shared_outputs),
+                    passes: plan.graph().map(|g| g.pass_ids.clone()).unwrap_or_default(),
+                    inspection: plan
+                        .graph()
+                        .map(|g| g.inspection.clone())
+                        .unwrap_or_default(),
+                    shared_outputs: plan
+                        .graph()
+                        .map(|g| g.shared_outputs.clone())
+                        .unwrap_or_default(),
                 });
+            }
+            if producer_busy && targets.is_empty() {
+                return Err(WgpuRenderError::TargetsBusy);
             }
             Ok(())
         });
@@ -586,7 +639,7 @@ impl Renderer {
                 drop(commands);
                 self.resources.images.rollback_pending_migrations();
                 // Retire queued staging writes after dropping the failed commands.
-                if work.issued_buffer_write_calls != 0 || work.issued_texture_write_calls != 0 {
+                if has_pending_queue_writes {
                     retired_submission = context
                         .submit_owned(owner, [], Vec::new())
                         .ok()
@@ -635,9 +688,13 @@ impl Renderer {
             }
             for target in &targets {
                 if let Some(index) = target.image_output {
-                    images[index]
-                        .1
-                        .mark_produced(&ticket, target.packet.presentation_stamp());
+                    let (image, output) = &images[index];
+                    if output.producer().is_none() {
+                        output.mark_produced(&ticket, target.packet.presentation_stamp());
+                        if let Some(entry) = self.passes.producers.get_mut(&image.image()) {
+                            entry.submitted(output, &target.packet, &ticket);
+                        }
+                    }
                 }
             }
             #[cfg(feature = "timestamp-support")]
@@ -657,9 +714,12 @@ impl Renderer {
                 pool.submit(recording, context, owner, &ticket);
             }
             self.context.check_signal(&mut self.error_cursor)?;
-            work.created_buffer_calls = work
-                .created_buffer_calls
-                .saturating_add(context.take_compute_buffer_creations());
+            #[cfg(feature = "gpu-resource-stats")]
+            {
+                work.created_buffer_calls = work
+                    .created_buffer_calls
+                    .saturating_add(context.take_compute_buffer_creations());
+            }
             Ok(RenderReport {
                 ticket,
                 submission,
@@ -695,8 +755,12 @@ impl Renderer {
         );
         if rendered.is_err() {
             self.passes.abort_frame();
-            for (_, output) in &images {
-                output.0.discard();
+            for (image, output) in &images {
+                if !self.passes.producers.contains_key(&image.image())
+                    && output.producer().is_none()
+                {
+                    output.0.discard();
+                }
             }
         }
         if rendered.as_ref().is_err_and(invalidates_gpu_caches) {

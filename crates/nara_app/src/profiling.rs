@@ -6,6 +6,13 @@
 
 use nara_ecs::World;
 
+/// Shared frame identity for runtime instrumentation and supervised hosts.
+#[cfg(feature = "telemetry")]
+#[derive(Debug, Default, nara_ecs::Resource)]
+pub struct RuntimeTelemetry {
+    pub frame: Option<nara_telemetry::FrameKey>,
+}
+
 #[cfg(feature = "profiling")]
 use crate::{FixedTime, FrameExecutionStart};
 #[cfg(feature = "profiling")]

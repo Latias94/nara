@@ -16,6 +16,16 @@ use super::RenderPassContext;
 
 /// Records GPU commands into the renderer's current frame encoder.
 pub trait RenderPass {
+    /// Declare image dependencies before graph planning, including during redraw.
+    fn frame_image_reads(
+        &self,
+        _world: &World,
+        _frame: &RenderFramePacket,
+        _read: &mut dyn FnMut(Handle<RenderImage2d>),
+    ) -> Result<(), WgpuRenderError> {
+        Ok(())
+    }
+
     /// Starts recording a new submission.
     fn begin_frame(&mut self) {}
 

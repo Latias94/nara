@@ -1277,3 +1277,6 @@ fn vulkan_runner_flushes_and_reuses_persistent_pipeline_cache() {
     warm_runner.step(Duration::from_millis(16)).unwrap();
     warm_runner.finish().unwrap();
 }
+
+#[path = "persistent_producer.rs"]
+mod persistent_producer;

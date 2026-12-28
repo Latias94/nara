@@ -224,8 +224,17 @@ impl RenderInput {
     }
 }
 
-struct TargetPlan {
-    frame: Arc<FramePlan>,
+enum TargetPlan {
+    Graph(Arc<FramePlan>),
+    Producer(super::ImageProducerPlan),
+}
+impl TargetPlan {
+    fn graph(&self) -> Option<&FramePlan> {
+        match self {
+            Self::Graph(graph) => Some(graph),
+            Self::Producer(_) => None,
+        }
+    }
 }
 
 struct SubmissionRecording<'a> {

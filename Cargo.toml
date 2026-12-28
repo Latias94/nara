@@ -19,6 +19,11 @@ exclude = [
     "vendor/winit",
 ]
 members = [
+    "crates/nara_platform",
+    "crates/nara_telemetry",
+    "crates/nara_video",
+    "crates/nara_video_render",
+    "crates/nara_video_web",
     "crates/nara_animation",
     "crates/nara_sprite_anim",
     "crates/nara_ai",
@@ -97,6 +102,11 @@ license = "MIT OR Apache-2.0"
 repository = "https://github.com/Latias94/nara"
 
 [workspace.dependencies]
+nara_platform = { version = "0.1.0", path = "crates/nara_platform" }
+nara_telemetry = { version = "0.1.0", path = "crates/nara_telemetry" }
+nara_video = { version = "0.1.0", path = "crates/nara_video" }
+nara_video_render = { version = "0.1.0", path = "crates/nara_video_render" }
+nara_video_web = { version = "0.1.0", path = "crates/nara_video_web" }
 krisix = { version = "0.1.0", default-features = false }
 krisix-spatial = { version = "0.1.0", default-features = false }
 krisix-htn = { version = "0.1.0", default-features = false }
@@ -261,7 +271,14 @@ windows-sys = "0.101.0"
 [patch.crates-io]
 winit = { path = "vendor/winit" }
 
+[target.'cfg(all(target_arch = "wasm32", target_os = "unknown"))'.dependencies]
+nara_video_web = { workspace = true, optional = true }
+
 [dependencies]
+nara_platform = { workspace = true, optional = true }
+nara_telemetry = { workspace = true, optional = true }
+nara_video = { workspace = true, optional = true }
+nara_video_render = { workspace = true, optional = true }
 nara_sprite_anim = { workspace = true, optional = true }
 nara_animation = { workspace = true, optional = true }
 nara_ai = { workspace = true, optional = true }
@@ -303,12 +320,15 @@ nara_window = { workspace = true, optional = true, features = ["runtime"] }
 nara_world_3d = { workspace = true, optional = true }
 
 [dev-dependencies]
+nara_render_host = { workspace = true, features = ["gpu-resource-stats"] }
 blake3.workspace = true
 bytemuck.workspace = true
 raw-window-handle.workspace = true
 serde.workspace = true
 
 [target.'cfg(any(target_os = "linux", target_os = "macos", windows))'.dev-dependencies]
+# The stress example decodes trace events through runtime_wire.
+nara_reflect = { workspace = true, features = ["serde"] }
 nara_test_support = { path = "tests/support", default-features = false }
 nara_render_3d = { workspace = true, features = ["shader-reflect"] }
 tempfile.workspace = true
@@ -348,8 +368,16 @@ runtime-core = [
     "dep:nara_scene",
 ]
 parallel-executor = ["runtime-core", "nara_app/parallel-executor"]
-profiling = ["runtime-core", "nara_app/profiling"]
-gpu-timestamps = ["render-wgpu", "nara_render_core/gpu-timestamps", "nara_render_host/gpu-timestamps"]
+telemetry = ["runtime-core", "dep:nara_telemetry", "nara_app/telemetry"]
+profiling = ["telemetry", "nara_app/profiling"]
+dev-profiler = ["profiling", "gpu-timestamps", "nara_window/telemetry", "nara_telemetry/chrome"]
+video = ["dep:nara_video"]
+video-render = ["video", "render-wgpu", "dep:nara_video_render"]
+video-web = ["video-render", "dep:nara_video_web"]
+platform = ["dep:nara_platform"]
+platform-mock = ["platform", "nara_platform/mock"]
+gpu-resource-stats = ["render-wgpu", "nara_render_host/gpu-resource-stats"]
+gpu-timestamps = ["gpu-resource-stats", "nara_render_core/gpu-timestamps", "nara_render_host/gpu-timestamps"]
 debug-draw = ["render-wgpu", "nara_render_core/debug-draw", "nara_render_2d?/debug-draw", "nara_render_3d?/debug-draw", "nara_physics2d?/debug-draw", "nara_physics3d?/debug-draw"]
 debug-hud = ["presentation-ui", "debug-draw", "gpu-timestamps", "nara_render_host/render-diagnostics", "nara_ui/debug-hud", "nara_nav?/debug-draw", "nara_ai?/debug-draw"]
 replay = ["runtime-input", "nara_input/replay"]
@@ -438,7 +466,7 @@ nav-3d = ["scene-3d", "nara_nav/3d", "nara_net?/nav-3d"]
 nav-bake-2d = ["nav-2d", "nara_nav_bake/2d"]
 nav-bake-3d = ["nav-3d", "nara_nav_bake/3d", "nara_nav_bake/physics-3d"]
 gamepad = ["runtime-input", "nara_input/gamepad"]
-render-wgpu = ["runtime-window", "dep:nara_post_process", "dep:nara_render_core", "dep:nara_render_data", "dep:nara_render_host", "nara_render_core/wgpu", "nara_render_host/offscreen", "nara_render_2d?/wgpu"]
+render-wgpu = ["runtime-window", "dep:nara_post_process", "dep:nara_render_core", "dep:nara_render_data", "dep:nara_render_host", "nara_render_core/wgpu", "nara_render_host/offscreen-runtime", "nara_render_2d?/wgpu"]
 serde = [
     "nara_asset?/serde",
     "nara_core?/serde",

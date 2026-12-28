@@ -234,7 +234,7 @@ impl Default for OffscreenRunnerConfig {
             steady_state_budget: SteadyStateBudget::default(),
             gpu_timeout: DEFAULT_GPU_TIMEOUT,
             readback_timeout: DEFAULT_GPU_TIMEOUT,
-            collect_timings: true,
+            collect_timings: cfg!(feature = "gpu-resource-stats"),
             #[cfg(feature = "render-diagnostics")]
             diagnostics: false,
         }
@@ -273,6 +273,23 @@ impl Default for SteadyStateBudget {
     }
 }
 
+#[cfg(all(test, not(feature = "gpu-resource-stats")))]
+#[test]
+fn disabled_stats_cannot_certify_a_finite_budget() {
+    let budget = SteadyStateBudget {
+        max_texture_creations: 0,
+        ..Default::default()
+    };
+    assert!(matches!(
+        budget.check(1, Default::default()),
+        Err(OffscreenRunnerError::StatsUnavailable)
+    ));
+    SteadyStateBudget::default()
+        .check(1, Default::default())
+        .unwrap();
+    assert!(!OffscreenRunnerConfig::default().collect_timings);
+}
+
 impl SteadyStateBudget {
     /// Checks a submission report at the given frame index.
     pub fn check(
@@ -280,6 +297,9 @@ impl SteadyStateBudget {
         frame_index: u64,
         work: WgpuNativeWorkStats,
     ) -> Result<(), OffscreenRunnerError> {
+        if !cfg!(feature = "gpu-resource-stats") && *self != Self::default() {
+            return Err(OffscreenRunnerError::StatsUnavailable);
+        }
         for (metric, actual, max) in [
             (
                 "buffer creations",
@@ -362,6 +382,8 @@ pub enum OffscreenRunnerError {
     MissingPrimaryWindow,
     #[error("offscreen frame did not produce image {0:?}")]
     MissingImage(Handle<RenderImage2d>),
+    #[error("steady allocation budgets require gpu-resource-stats")]
+    StatsUnavailable,
     #[error("steady frame {frame_index} allocated GPU resources: {work:?}")]
     SteadyAllocations {
         frame_index: u64,
@@ -688,12 +710,12 @@ impl OffscreenRunner {
 
     /// Renders the latest extraction without advancing the runtime.
     pub fn render_current(&mut self) -> Result<RenderFrameOutput, OffscreenRunnerError> {
-        self.render(Instant::now())
+        self.render(self.start_timing())
     }
 
     /// Advances the runtime, renders, and waits for the submission to complete.
     pub fn step(&mut self, delta: Duration) -> Result<RenderFrameOutput, OffscreenRunnerError> {
-        let start = Instant::now();
+        let start = self.start_timing();
         self.refresh_window()?;
         let frame = self.runtime.drive(delta)?.frame();
         let exit = frame.and_then(|frame| frame.exit);
@@ -717,9 +739,15 @@ impl OffscreenRunner {
         self.step(delta)
     }
 
-    fn render(&mut self, start: Instant) -> Result<RenderFrameOutput, OffscreenRunnerError> {
+    fn start_timing(&self) -> Option<Instant> {
+        (cfg!(feature = "gpu-resource-stats") && self.config.collect_timings).then(Instant::now)
+    }
+    fn render(
+        &mut self,
+        start: Option<Instant>,
+    ) -> Result<RenderFrameOutput, OffscreenRunnerError> {
         let (frame, output) = self.submit()?;
-        let elapsed = start.elapsed();
+        let elapsed = start.map_or(Duration::ZERO, |t| t.elapsed());
         let completion = poll_gpu(
             self.renderer.context(),
             Some(output.report.submission.clone()),
@@ -881,6 +909,12 @@ impl OffscreenRunner {
         }
         let _primary = validated?;
         let steady = index > self.config.warmup_frames;
+        if !cfg!(feature = "gpu-resource-stats")
+            && steady
+            && self.config.assert_zero_steady_allocations
+        {
+            return Err(OffscreenRunnerError::StatsUnavailable);
+        }
         let work = output.report.work;
         if steady
             && self.config.assert_zero_steady_allocations
@@ -903,7 +937,7 @@ impl OffscreenRunner {
             });
             self.publish_diagnostics(&output, primary)?;
         }
-        if steady && self.config.collect_timings {
+        if cfg!(feature = "gpu-resource-stats") && steady && self.config.collect_timings {
             self.samples.cpu.push(elapsed);
             #[cfg(feature = "timestamp-support")]
             self.samples

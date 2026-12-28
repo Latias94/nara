@@ -302,6 +302,7 @@ impl Cooker {
                 );
             }
             NpakEntryKind::Raw => {}
+            NpakEntryKind::Video => return Err(asset.error("unsupported video product")),
             NpakEntryKind::Custom(_) => {
                 if kind == convex_collision_kind() {
                     ConvexHullSetAsset::from_cooked(&bytes).map_err(|error| {

@@ -26,9 +26,25 @@ pub struct GpuTelemetry {
     pub pass_timings: Option<GpuPassTimings>,
     #[cfg(feature = "timestamp-support")]
     pub counters: Option<GpuCounterSample>,
+    #[cfg(not(feature = "gpu-resource-stats"))]
+    pub gpu_driven_stats: DisabledGpuDrivenStats,
+    #[cfg(feature = "gpu-resource-stats")]
     pub gpu_driven_stats: HashMap<(RenderTarget, RenderViewId), GpuDrivenStats>,
 }
 
+/// Keeps shader diagnostics live without materializing the optional stats iterator.
+#[cfg(not(feature = "gpu-resource-stats"))]
+#[derive(Debug, Default)]
+pub struct DisabledGpuDrivenStats;
+#[cfg(not(feature = "gpu-resource-stats"))]
+impl DisabledGpuDrivenStats {
+    pub fn clear(&mut self) {}
+    pub fn extend(
+        &mut self,
+        _: impl IntoIterator<Item = ((RenderTarget, RenderViewId), GpuDrivenStats)>,
+    ) {
+    }
+}
 impl GpuTelemetry {
     #[cfg(feature = "timestamp-support")]
     pub fn scope_timings(&self) -> Option<&GpuScopeTimings> {

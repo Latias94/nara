@@ -368,6 +368,10 @@ impl GpuTimestampProfiler {
     }
 
     pub fn new(context: &GpuContext) -> Option<Self> {
+        // A shared device may advertise timestamps even when this host opted out.
+        if !super::device::timestamp_policy_enabled() {
+            return None;
+        }
         let device = context.device();
         let features = device.features();
         let sample_period_ns = f64::from(context.queue().get_timestamp_period());

@@ -127,6 +127,7 @@ suffix_table! {
         LOCALIZATION_IMPORTER = "nara.localization", LOCALIZATION_EXTENSIONS = &["loc.ron"], Imported(LocalizationCatalog), RequireCooked;
         DATA_TABLE_IMPORTER = "nara.data-table", DATA_TABLE_EXTENSIONS = &["table.ron"], Imported(DataTable), RequireCooked;
         DIALOGUE_IMPORTER = "nara.dialogue", DIALOGUE_EXTENSIONS = &["dialogue.ron"], Imported(Dialogue), RequireCooked;
+        VIDEO_IMPORTER = "nara.video", VIDEO_EXTENSIONS = &["webm"], Imported(Video), RequireCooked;
         AI_IMPORTER = "nara.ai", AI_EXTENSIONS = &["ai.ron"], Imported(AiBundle), RequireCooked;
         QUEST_IMPORTER = "nara.quest", QUEST_EXTENSIONS = &["quest.ron"], Imported(Quest), RequireCooked;
         NAV_MESH_2D_IMPORTER = "nara.nav-mesh-2d", NAV_MESH_2D_EXTENSIONS = &["nav2d.ron"], Imported(NavMesh2d), RequireCooked;

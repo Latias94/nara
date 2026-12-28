@@ -8,6 +8,7 @@ repository.workspace = true
 description = "Application lifecycle, plugin host, schedules, and fixed-step hooks for Nara."
 
 [dependencies]
+nara_telemetry = { workspace = true, optional = true }
 bevy_platform.workspace = true
 bevy_tasks = { workspace = true, optional = true }
 nara_core = { workspace = true, optional = true }
@@ -26,7 +27,8 @@ bevy_platform = { workspace = true, features = ["web"] }
 default = []
 diagnostics = ["dep:nara_core", "dep:tracing"]
 parallel-executor = ["dep:bevy_tasks", "nara_ecs/parallel-executor"]
-profiling = ["dep:tracing", "nara_ecs/profiling"]
+telemetry = ["dep:nara_telemetry"]
+profiling = ["telemetry", "dep:tracing", "nara_ecs/profiling"]
 serde = ["dep:serde"]
 # The single-threaded fallback executor panics above 64 tasks in one scope.
 tasks = ["dep:bevy_tasks", "bevy_tasks/async_executor"]

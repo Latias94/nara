@@ -1173,6 +1173,7 @@ pub(crate) fn validate_product_payload(
     let mut embedded = Vec::new();
     match kind {
         NpakEntryKind::Raw => {}
+        NpakEntryKind::Video => return Err(invalid(&"unsupported video product")),
         NpakEntryKind::Scene => {
             let scene = CookedScene::parse(bytes).map_err(|e| invalid(&e))?;
             embedded.extend_from_slice(scene.asset_dependencies());

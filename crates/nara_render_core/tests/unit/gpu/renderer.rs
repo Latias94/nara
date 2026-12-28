@@ -411,7 +411,14 @@ fn busy_two_image_batch_preserves_idle_textures_and_skips_uploads() {
     let retry = renderer.render_frame(&world, &batch, &[]).unwrap();
     assert_eq!(retry.images.len(), 2);
     assert_eq!(prepares.get(), 2);
-    assert_eq!(retry.report.work.issued_buffer_write_calls, 2);
+    assert_eq!(
+        retry.report.work.issued_buffer_write_calls,
+        if cfg!(feature = "gpu-resource-stats") {
+            2
+        } else {
+            0
+        }
+    );
     assert_eq!(retry.report.work.created_texture_calls, 2);
     wait(device, Some(retry.report.submission));
     renderer.check_errors().unwrap();
@@ -459,15 +466,20 @@ fn offscreen_bloom_pool_reuses_separate_4k_and_5k_working_sets() {
                     let plan = renderer
                         .compile_frame_plan(&world, &input, WgpuImageOutput::FORMAT)
                         .unwrap();
-                    intermediate_leases.extend(plan.frame.graph.slot_descriptors().iter().map(
-                        |&descriptor| {
-                            renderer
-                                .resources
-                                .textures
-                                .acquire(&context, descriptor, &mut work)
-                                .unwrap()
-                        },
-                    ));
+                    intermediate_leases.extend(
+                        plan.graph()
+                            .unwrap()
+                            .graph
+                            .slot_descriptors()
+                            .iter()
+                            .map(|&descriptor| {
+                                renderer
+                                    .resources
+                                    .textures
+                                    .acquire(&context, descriptor, &mut work)
+                                    .unwrap()
+                            }),
+                    );
                     assert_eq!(work.created_texture_calls, 0);
                 }
                 outputs.push(output);
@@ -815,4 +827,50 @@ fn pre_record_error_aborts_frame_and_discards_caches_when_invalidated() {
     assert_eq!(aborts.get(), 3);
     assert_eq!(harness.discard_calls, 2);
     assert_eq!(clears.get(), 2);
+}
+
+#[cfg(not(feature = "gpu-timestamps"))]
+#[test]
+#[ignore = "requires a native Vulkan adapter with timestamps"]
+fn disabled_profiler_shared_device_has_zero_queries() {
+    use crate::prepare_tests::gpu::{instance_descriptor, request_shared_gpu};
+    let requested = if cfg!(feature = "timestamp-support") {
+        "0"
+    } else {
+        "1"
+    };
+    if std::env::var_os("NARA_RENDER_STATS").as_deref() != Some(std::ffi::OsStr::new(requested)) {
+        let status = std::process::Command::new(std::env::current_exe().unwrap())
+            .args([
+                "--ignored",
+                "disabled_profiler_shared_device_has_zero_queries",
+            ])
+            .env("NARA_RENDER_STATS", requested)
+            .status()
+            .unwrap();
+        assert!(status.success());
+        return;
+    }
+    let external = request_shared_gpu(
+        instance_descriptor(Some(wgpu::Backends::VULKAN)),
+        Some(wgpu::Features::TIMESTAMP_QUERY),
+    )
+    .unwrap();
+    let gpu = external.context();
+    assert!(
+        gpu.device()
+            .features()
+            .contains(wgpu::Features::TIMESTAMP_QUERY)
+    );
+    let renderer = Renderer::new(gpu);
+    let device = renderer.context().device();
+    assert_eq!(device.get_internal_counters().hal.query_sets.read(), 0);
+    // Positive control ensures the test is actually observing the HAL counter.
+    let probe = device.create_query_set(&wgpu::QuerySetDescriptor {
+        label: None,
+        ty: wgpu::QueryType::Timestamp,
+        count: 2,
+    });
+    assert_eq!(device.get_internal_counters().hal.query_sets.read(), 1);
+    drop(probe);
 }

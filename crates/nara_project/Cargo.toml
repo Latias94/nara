@@ -8,6 +8,7 @@ repository.workspace = true
 description = "Project workspace management, workflows, and authoring services for Nara."
 
 [dependencies]
+nara_telemetry = { workspace = true, features = ["serde", "chrome"] }
 nara_core.workspace = true
 nara_dev_protocol = { workspace = true, optional = true }
 nara_manifest.workspace = true

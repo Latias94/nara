@@ -9,6 +9,10 @@ mod view_resources;
 pub use view_resources::{ViewResourceMap, ViewTarget};
 
 pub use super::device::{GpuCapabilitiesSummary, GpuFeatureTier};
+pub use super::producer::{
+    ImagePlanContext, ImageProducerContext, ImageProducerPlan, ImageProduction,
+    PersistentImageProducer,
+};
 pub use context::{RenderPassContext, begin_color_pass};
 pub(in crate::gpu) use fields::FieldTextureBinding;
 pub use fields::SubmissionFieldTexture;

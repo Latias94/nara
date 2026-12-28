@@ -157,6 +157,7 @@ mod native {
     };
 
     use super::*;
+    use crate::gpu::cache::image_tests::tracked;
 
     #[test]
     #[ignore = "requires a native non-OpenGL WGPU compute adapter"]
@@ -180,7 +181,7 @@ mod native {
         );
         assert_eq!(work, previous_work);
         assert_eq!(work.created_texture_calls, 1);
-        assert_eq!(work.issued_texture_write_calls, 3);
+        assert_eq!(work.issued_texture_write_calls, tracked(3));
         assert_eq!(sample(&gpu, &view), levels);
 
         let second = Arc::from([rgba(EXTENT, ImageColorSpace::Linear, &[60, 90, 150])]);
@@ -301,11 +302,11 @@ mod native {
             request(&mut cache, &mut work, 2),
             Err(WgpuRenderError::TargetsBusy)
         ));
-        assert_eq!(work.total_uploaded_bytes, (9 * row) as u64);
+        assert_eq!(work.total_uploaded_bytes, tracked((9 * row) as u64));
         drop(occupied);
         cache.advance_previous_frame(&mut work);
         let view = request(&mut cache, &mut work, 3).unwrap();
-        assert_eq!(work.total_uploaded_bytes, (14 * row) as u64);
+        assert_eq!(work.total_uploaded_bytes, tracked((14 * row) as u64));
         assert_eq!(work.created_texture_calls, 1);
         assert_eq!(sample(&gpu, &view), values.concat());
     }

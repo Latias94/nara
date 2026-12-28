@@ -151,6 +151,7 @@ struct DeviceBinding {
     instance: wgpu::Instance,
     hub: Arc<GpuCallbackHub>,
     shared: Option<SharedSignals>,
+    #[cfg(feature = "gpu-resource-stats")]
     compute_buffer_creations: AtomicU64,
     pipeline_cache: OnceLock<ManagedPipelineCache>,
 }
@@ -437,6 +438,7 @@ impl GpuContext {
                 device,
                 queue,
                 hub,
+                #[cfg(feature = "gpu-resource-stats")]
                 compute_buffer_creations: AtomicU64::new(0),
                 pipeline_cache: OnceLock::new(),
                 shared: Some(SharedSignals {
@@ -560,7 +562,7 @@ impl GpuContext {
             | wgpu::Features::TEXTURE_COMPRESSION_ETC2
             | wgpu::Features::TEXTURE_COMPRESSION_ASTC;
         #[cfg(feature = "timestamp-support")]
-        let optional_features = if cfg!(feature = "gpu-timestamps") || render_stats_enabled() {
+        let optional_features = if timestamp_policy_enabled() {
             optional_features
                 | wgpu::Features::TIMESTAMP_QUERY
                 | wgpu::Features::TIMESTAMP_QUERY_INSIDE_ENCODERS
@@ -633,6 +635,7 @@ impl GpuContext {
             queue,
             hub: Arc::new(GpuCallbackHub::new(epoch)),
             shared: None,
+            #[cfg(feature = "gpu-resource-stats")]
             compute_buffer_creations: AtomicU64::new(0),
             pipeline_cache: OnceLock::new(),
         });
@@ -785,11 +788,13 @@ impl GpuContext {
     }
 
     pub(super) fn record_compute_buffer_creation(&self) {
+        #[cfg(feature = "gpu-resource-stats")]
         self.binding
             .compute_buffer_creations
             .fetch_add(1, Ordering::Relaxed);
     }
 
+    #[cfg(feature = "gpu-resource-stats")]
     pub(super) fn take_compute_buffer_creations(&self) -> u64 {
         self.binding
             .compute_buffer_creations
@@ -1195,6 +1200,11 @@ pub fn validate_custom_pipeline<T>(
 #[cfg(all(test, not(target_arch = "wasm32")))]
 #[path = "../../tests/unit/gpu/device.rs"]
 mod tests;
+
+#[cfg(feature = "timestamp-support")]
+pub(super) fn timestamp_policy_enabled() -> bool {
+    cfg!(feature = "gpu-timestamps") || render_stats_enabled()
+}
 
 /// Returns whether periodic native render stats logging is requested via `NARA_RENDER_STATS=1`.
 #[cfg(feature = "timestamp-support")]

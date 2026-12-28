@@ -253,6 +253,7 @@ pub enum TimeFrameError {
 #[derive(Clone, Copy, Debug, PartialEq, Resource)]
 pub struct RuntimeTimeSettings {
     paused: bool,
+    pub(crate) policy_paused: bool,
     time_scale: f32,
     max_delta: Duration,
 }
@@ -261,6 +262,7 @@ impl Default for RuntimeTimeSettings {
     fn default() -> Self {
         Self {
             paused: false,
+            policy_paused: false,
             time_scale: 1.0,
             max_delta: Duration::from_millis(250),
         }
@@ -280,6 +282,14 @@ impl RuntimeTimeSettings {
     }
 
     pub const fn paused(&self) -> bool {
+        self.paused || self.policy_paused
+    }
+
+    pub const fn policy_paused(&self) -> bool {
+        self.policy_paused
+    }
+
+    pub const fn explicit_paused(&self) -> bool {
         self.paused
     }
 
@@ -327,7 +337,7 @@ impl RuntimeTimeSettings {
     /// Toggles simulation stages. A toggle in `Update` can pause the game but
     /// cannot resume it. Handle both key presses in `First` after input projection.
     pub const fn toggle_pause(&mut self) {
-        self.set_paused(!self.paused());
+        self.set_paused(!self.paused);
     }
 
     /// Scales the clamped real delta by a finite, nonnegative factor.

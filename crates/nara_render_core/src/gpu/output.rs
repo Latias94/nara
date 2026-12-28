@@ -14,10 +14,10 @@ use super::{
 /// [`super::GpuContext::submit`] or bind it via [`super::ComputeBinding::ImageOutput`]
 /// when submitting a consumer on the same device.
 #[derive(Clone, Debug)]
-pub struct WgpuImageOutput(pub(super) Arc<TextureLease>, Arc<OnceLock<ImageProduction>>);
+pub struct WgpuImageOutput(pub(super) Arc<TextureLease>, Arc<OnceLock<ProductionStamp>>);
 
 #[derive(Debug)]
-struct ImageProduction {
+struct ProductionStamp {
     ticket: GpuSubmission,
     stamp: RenderPresentationStamp,
 }
@@ -29,7 +29,7 @@ impl PartialEq for WgpuImageOutput {
 }
 
 impl WgpuImageOutput {
-    pub(crate) const fn format_for(packet: crate::RenderImagePacket) -> wgpu::TextureFormat {
+    pub const fn format_for(packet: crate::RenderImagePacket) -> wgpu::TextureFormat {
         if packet.is_hdr() {
             Self::HDR_FORMAT
         } else {
@@ -61,6 +61,16 @@ impl WgpuImageOutput {
         Ok(Self(lease, Arc::default()))
     }
 
+    pub(super) fn matches_target(
+        &self,
+        gpu: &GpuContext,
+        packet: crate::RenderImagePacket,
+    ) -> bool {
+        self.0.is_live_on(gpu)
+            && self.extent() == packet.extent()
+            && self.0.descriptor().format == Self::format_for(packet)
+    }
+
     pub fn producer(&self) -> Option<&GpuSubmission> {
         Some(&self.1.get()?.ticket)
     }
@@ -90,7 +100,7 @@ impl WgpuImageOutput {
 
     pub(super) fn mark_produced(&self, ticket: &GpuSubmission, stamp: RenderPresentationStamp) {
         self.1
-            .set(ImageProduction {
+            .set(ProductionStamp {
                 ticket: ticket.clone(),
                 stamp,
             })

@@ -8,6 +8,7 @@ repository.workspace = true
 description = "Shared wgpu device, render graph, and texture cache for Nara."
 
 [dependencies]
+nara_telemetry = { workspace = true, optional = true }
 bcdec_rs = { version = "=0.2.1", optional = true }
 blake3.workspace = true
 bytemuck = { workspace = true, optional = true }
@@ -29,6 +30,7 @@ pollster = { workspace = true, optional = true }
 
 [target.'cfg(not(target_family = "wasm"))'.dev-dependencies]
 image.workspace = true
+wgpu = { workspace = true, features = ["counters"] }
 
 [target.'cfg(all(target_arch = "wasm32", target_os = "unknown"))'.dependencies]
 wasm-bindgen-futures = { workspace = true, optional = true }
@@ -57,7 +59,8 @@ shader-wesl = ["shader-reflect", "nara_render_frame/shader-wesl", "nara_shader_b
 authoring = ["nara_render_frame/authoring", "nara_asset/authoring"]
 render-prepare = ["image", "nara_render_frame/render-prepare"]
 wgpu = ["runtime", "nara_app/diagnostics", "material", "dep:nara_render_settings", "dep:bcdec_rs", "dep:pollster", "dep:wgpu"]
-gpu-timestamps = ["timestamp-support"]
+gpu-resource-stats = ["wgpu", "dep:nara_telemetry"]
+gpu-timestamps = ["timestamp-support", "gpu-resource-stats"]
 timestamp-support = ["wgpu"]
 render-diagnostics = ["gpu-timestamps"]
 wasm-retire = ["wgpu", "dep:wasm-bindgen-futures"]

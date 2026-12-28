@@ -527,6 +527,7 @@ fn retirement_worker_reuses_its_thread_after_a_panicking_drop() {
 
 #[test]
 #[ignore = "requires a native WGPU adapter"]
+#[cfg(feature = "gpu-resource-stats")]
 fn native_work_stats_charge_intentional_descriptor_creation() {
     let gpu = crate::prepare_tests::gpu::shared_gpu(None);
     let device = gpu.device();

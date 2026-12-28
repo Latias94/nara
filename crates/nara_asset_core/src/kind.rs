@@ -71,6 +71,8 @@ pub enum NpakEntryKind {
     VfxEffect3d,
     /// A cooked KRISIXBN decision bundle.
     AiBundle,
+    /// A cooked video manifest with streaming payloads.
+    Video,
     /// An extension-defined wire tag with [`CUSTOM_TAG_BIT`] set.
     Custom(u64),
 }
@@ -146,6 +148,7 @@ impl NpakEntryKind {
             Self::Quest => 34,
             Self::VfxEffect3d => 35,
             Self::AiBundle => 36,
+            Self::Video => 37,
             Self::Custom(tag) => tag | CUSTOM_TAG_BIT,
         }
     }
@@ -199,6 +202,7 @@ impl NpakEntryKind {
             34 => Some(Self::Quest),
             35 => Some(Self::VfxEffect3d),
             36 => Some(Self::AiBundle),
+            37 => Some(Self::Video),
             _ => Self::custom_raw(tag),
         }
     }
@@ -241,6 +245,7 @@ impl NpakEntryKind {
             Self::Quest => "quest",
             Self::VfxEffect3d => "vfx_effect3d",
             Self::AiBundle => "ai_bundle",
+            Self::Video => "video",
             Self::Custom(_) => return None,
         })
     }
@@ -285,6 +290,7 @@ impl NpakEntryKind {
             "quest" => Self::Quest,
             "vfx_effect3d" => Self::VfxEffect3d,
             "ai_bundle" => Self::AiBundle,
+            "video" => Self::Video,
             _ => return None,
         })
     }

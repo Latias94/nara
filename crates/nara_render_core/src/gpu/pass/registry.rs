@@ -82,6 +82,8 @@ struct WindowPresentation {
 /// renderer directly. Each overlay loads and updates the final color attachment.
 #[derive(Default)]
 pub struct RenderPassRegistry {
+    pub(in crate::gpu) producers:
+        HashMap<Handle<RenderImage2d>, crate::gpu::producer::ProducerEntry>,
     overlays: Vec<(PassId, Box<dyn RenderPass>)>,
     views: Vec<(ViewPipelineId, Box<dyn RenderViewPass>)>,
     view_overlays: Vec<(ViewDimension, PassId, Box<dyn RenderPass>)>,
@@ -91,6 +93,33 @@ pub struct RenderPassRegistry {
 }
 
 impl RenderPassRegistry {
+    /// A source image must also be registered with RenderImageTargets. Its producer
+    /// replaces the normal scene graph and overlays for that target only.
+    pub fn register_image_producer(
+        &mut self,
+        handle: Handle<RenderImage2d>,
+        producer: impl crate::gpu::PersistentImageProducer + 'static,
+    ) -> Result<(), WgpuRenderError> {
+        let std::collections::hash_map::Entry::Vacant(entry) = self.producers.entry(handle) else {
+            return Err(WgpuRenderError::InvalidTarget("duplicate image producer"));
+        };
+        entry.insert(crate::gpu::producer::ProducerEntry {
+            producer: Box::new(producer),
+            state: Default::default(),
+        });
+        Ok(())
+    }
+
+    /// Releases the committed image and detaches the producer from this device.
+    pub fn remove_image_producer(
+        &mut self,
+        handle: Handle<RenderImage2d>,
+    ) -> Option<Box<dyn crate::gpu::PersistentImageProducer>> {
+        let mut entry = self.producers.remove(&handle)?;
+        entry.clear();
+        Some(entry.producer)
+    }
+
     pub fn pipeline_cache_fingerprints(&self) -> impl Iterator<Item = [u8; 32]> + '_ {
         self.views
             .iter()
@@ -433,6 +462,19 @@ impl RenderPassRegistry {
         shared_consumers: &[Vec<&'static str>],
         mut read: impl FnMut(Handle<RenderImage2d>),
     ) -> Result<(), WgpuRenderError> {
+        if let RenderFrameTarget::Image(image) = frame.target()
+            && self.producers.contains_key(&image.image())
+        {
+            return Ok(());
+        }
+        for (_, pass) in &self.overlays {
+            pass.frame_image_reads(world, frame, &mut read)?;
+        }
+        for (dimension, _, pass) in &self.view_overlays {
+            if frame.views().iter().any(|v| v.dimension() == *dimension) {
+                pass.frame_image_reads(world, frame, &mut read)?;
+            }
+        }
         let has_consumer = consumer_query(frame, shared_consumers);
         for (pipeline, pass) in &mut self.views {
             let scoped = frame.for_pipeline(world, *pipeline);
@@ -580,6 +622,9 @@ impl RenderPassRegistry {
     }
 
     pub(crate) fn abort_frame(&mut self) {
+        for entry in self.producers.values_mut() {
+            entry.abort();
+        }
         frame_hook!(self, abort_frame);
     }
 
@@ -614,6 +659,14 @@ impl RenderPassRegistry {
         }) {
             return Err(GraphError::DuplicatePass(entry.id).into());
         }
+        if pending
+            .producers
+            .keys()
+            .any(|key| self.producers.contains_key(key))
+        {
+            return Err(WgpuRenderError::InvalidTarget("duplicate image producer"));
+        }
+        self.producers.extend(pending.producers.drain());
         self.views.append(&mut pending.views);
         self.overlays.append(&mut pending.overlays);
         self.view_overlays.append(&mut pending.view_overlays);
@@ -641,6 +694,9 @@ impl RenderPassRegistry {
     pub fn clear_caches(&mut self) {
         self.windows.clear();
         // Published images remain tracked until the owner can withdraw their snapshots from World.
+        for entry in self.producers.values_mut() {
+            entry.clear();
+        }
         frame_hook!(self, clear_caches);
     }
 

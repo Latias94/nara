@@ -12,6 +12,7 @@ default = []
 editor-ipc-transport = ["dep:thiserror", "dep:windows-sys"]
 
 [dependencies]
+nara_telemetry = { workspace = true, features = ["serde"] }
 blake3.workspace = true
 nara_core = { workspace = true, features = ["serde", "native-fs"] }
 serde.workspace = true

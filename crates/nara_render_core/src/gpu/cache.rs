@@ -141,6 +141,7 @@ pub struct GpuImageCache {
     asset_source: Option<RuntimeAssetSource>,
     staging_bytes_per_frame: usize,
     staging_frame: Option<u64>,
+    pub(super) has_pending_queue_writes: bool,
     remaining: usize,
     streaming: MipStreamingState,
 }
@@ -198,6 +199,7 @@ impl GpuImageCache {
             asset_source: None,
             staging_bytes_per_frame: DEFAULT_STAGING_BYTES_PER_FRAME,
             staging_frame: None,
+            has_pending_queue_writes: false,
             remaining: 0,
             streaming: MipStreamingState::default(),
         }
@@ -678,6 +680,7 @@ impl GpuImageCache {
                             Err(WgpuRenderError::TargetsBusy) => return Ok(false),
                             result => result?,
                         };
+                    self.has_pending_queue_writes = true;
                     self.queue.write_texture(
                         wgpu::TexelCopyTextureInfo {
                             mip_level: progress.level,
@@ -699,8 +702,10 @@ impl GpuImageCache {
                             ..size
                         },
                     );
-                    work.issued_texture_write_calls += 1;
-                    work.record_upload(strip.bytes.len());
+                    if cfg!(feature = "gpu-resource-stats") {
+                        work.issued_texture_write_calls += 1;
+                        work.record_upload(strip.bytes.len());
+                    }
                     self.remaining = self.remaining.saturating_sub(strip.bytes.len());
                     progress.row += strip.rows * bh;
                 }
@@ -820,6 +825,7 @@ impl GpuImageCache {
         )?;
         let pixel = [255u8; 4];
         let _staging = reserve_upload(self.asset_source.as_ref(), pixel.len())?;
+        self.has_pending_queue_writes = true;
         self.queue.write_texture(
             texture.as_image_copy(),
             &pixel,
@@ -834,8 +840,10 @@ impl GpuImageCache {
                 depth_or_array_layers: 1,
             },
         );
-        work.issued_texture_write_calls += 1;
-        work.record_upload(pixel.len());
+        if cfg!(feature = "gpu-resource-stats") {
+            work.issued_texture_write_calls += 1;
+            work.record_upload(pixel.len());
+        }
         let white = texture.create_view(&Default::default());
         self.white = Some(white.clone());
         Ok(white)

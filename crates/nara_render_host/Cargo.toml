@@ -43,7 +43,7 @@ nara_core.workspace = true
 nara_ecs.workspace = true
 nara_render_core = { workspace = true, features = ["wgpu"] }
 nara_window = { workspace = true, features = ["runtime"] }
-wgpu.workspace = true
+wgpu = { workspace = true, features = ["counters"] }
 
 [target.'cfg(not(target_family = "wasm"))'.dev-dependencies]
 image.workspace = true
@@ -61,14 +61,15 @@ wgpu = [
     "dep:nara_window",
     "dep:wgpu",
 ]
-offscreen = ["wgpu", "png"]
-dev-runtime = ["offscreen", "dep:nara_dev_runtime"]
+offscreen-runtime = ["wgpu", "png"]
+offscreen = ["offscreen-runtime", "gpu-resource-stats"]
+gpu-resource-stats = ["wgpu", "nara_render_core/gpu-resource-stats"]
+dev-runtime = ["offscreen", "nara_window/telemetry", "dep:nara_dev_runtime"]
 timestamp-support = ["wgpu", "nara_render_core/timestamp-support"]
-gpu-timestamps = ["timestamp-support", "nara_render_core/gpu-timestamps"]
+gpu-timestamps = ["timestamp-support", "gpu-resource-stats", "nara_render_core/gpu-timestamps"]
 render-diagnostics = ["gpu-timestamps", "nara_render_core/render-diagnostics"]
 winit = [
     "wgpu",
-    "timestamp-support",
     "nara_render_core/wasm-retire",
     "nara_window/winit",
     "dep:bevy_platform",

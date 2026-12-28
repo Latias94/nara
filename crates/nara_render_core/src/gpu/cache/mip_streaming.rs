@@ -1817,6 +1817,7 @@ impl GpuImageCache {
                 }
                 result => result?,
             };
+            self.has_pending_queue_writes = true;
             self.queue.write_texture(
                 wgpu::TexelCopyTextureInfo {
                     mip_level: local_mip,
@@ -1838,8 +1839,10 @@ impl GpuImageCache {
                     ..size
                 },
             );
-            work.issued_texture_write_calls += 1;
-            work.record_upload(strip.bytes.len());
+            if cfg!(feature = "gpu-resource-stats") {
+                work.issued_texture_write_calls += 1;
+                work.record_upload(strip.bytes.len());
+            }
             self.remaining = self.remaining.saturating_sub(strip.bytes.len());
             row += strip.rows * bh;
         }

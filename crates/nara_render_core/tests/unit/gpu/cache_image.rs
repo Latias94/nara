@@ -15,6 +15,14 @@ use crate::prepare_tests::{
     gpu_fixtures::{lock_error_scopes, no_bc_gpu},
 };
 
+pub(super) fn tracked(value: u64) -> u64 {
+    if cfg!(feature = "gpu-resource-stats") {
+        value
+    } else {
+        0
+    }
+}
+
 const LEVELS: [[u8; 4]; 4] = [
     [64, 128, 192, 255],
     [128, 192, 64, 255],
@@ -25,6 +33,7 @@ const ROW_BYTES: u64 = 4 * 16;
 
 #[test]
 #[ignore = "requires a native WGPU adapter without BC enabled"]
+#[cfg(feature = "gpu-resource-stats")]
 fn retain_charges_bc_strips_even_when_the_submission_never_requests_an_image() {
     use crate::gpu::work::FrameWorkScope;
 
@@ -146,10 +155,10 @@ fn rgba8_images_and_arrays_fit_a_segmented_staging_budget_in_row_stripes() {
     }));
 
     cache.view(&gpu, &mut work, &layers[0], 1).unwrap();
-    assert_eq!(work.issued_texture_write_calls, 2);
+    assert_eq!(work.issued_texture_write_calls, tracked(2));
     let array = cache.array_view(&gpu, &mut work, &layers, 1).unwrap();
     assert_eq!(array.texture().depth_or_array_layers(), 4);
-    assert_eq!(work.issued_texture_write_calls, 10);
+    assert_eq!(work.issued_texture_write_calls, tracked(10));
     assert_eq!(backend.budget_used(SegmentMemory::GpuStaging), 0);
 
     gpu.queue().submit([]);
@@ -208,7 +217,7 @@ fn image_uploads_charge_exact_staging_bytes_and_release_the_lease() {
         drop(occupied);
 
         let view = cache.view(&gpu, &mut work, &image, 3).unwrap();
-        assert_eq!(work.issued_texture_write_calls, 1);
+        assert_eq!(work.issued_texture_write_calls, tracked(1));
         assert_eq!(cache.resident_view(Some(image.content_hash())), Some(&view));
         assert_eq!(exact.budget_used(SegmentMemory::GpuStaging), 0);
     }
@@ -343,7 +352,7 @@ fn sample_levels(gpu: &GpuContext, bc: bool) -> Vec<f32> {
             stats.created_texture_calls,
             stats.issued_texture_write_calls
         ),
-        (3, 12)
+        (3, tracked(12))
     );
 
     let submission = gpu.queue().submit([encoder.finish()]);
@@ -443,7 +452,7 @@ fn fallback_stages_all_mips_before_publication_and_retires_on_epoch_change() {
     assert_eq!(cache.resident_view(hash), Some(&view));
     assert_eq!(view.texture().mip_level_count(), 4);
     assert_eq!(work.created_texture_calls, 1);
-    assert_eq!(work.issued_texture_write_calls, 5);
+    assert_eq!(work.issued_texture_write_calls, tracked(5));
     verify_strip_pixels(&gpu, &view);
 
     assert!(matches!(
@@ -1041,12 +1050,12 @@ fn image_uploads_rgba16f_directly_and_preserves_linear_hdr_values_above_one() {
     let view = cache.view(&gpu, &mut stats, &image, 1).unwrap();
     assert_eq!(view.texture().format(), wgpu::TextureFormat::Rgba16Float);
     assert_eq!(stats.created_texture_calls, 1);
-    assert_eq!(stats.issued_texture_write_calls, 1);
+    assert_eq!(stats.issued_texture_write_calls, tracked(1));
     // Steady-state cache hit causes zero texture creations or writes.
     let cached = cache.view(&gpu, &mut stats, &image, 2).unwrap();
     assert_eq!(cached, view);
     assert_eq!(stats.created_texture_calls, 1);
-    assert_eq!(stats.issued_texture_write_calls, 1);
+    assert_eq!(stats.issued_texture_write_calls, tracked(1));
 
     let shader = device.create_shader_module(wgpu::ShaderModuleDescriptor {
         label: None,

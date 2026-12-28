@@ -118,6 +118,21 @@ impl Renderer {
         submission: Option<&SubmissionPlan>,
         requirements: FrameRequirements,
     ) -> Result<TargetPlan, WgpuRenderError> {
+        if let RenderFrameTarget::Image(image) = frame.packet.target()
+            && let Some(entry) = self.passes.producers.get(&image.image())
+        {
+            let mut plan = entry.producer.plan(&super::super::ImagePlanContext {
+                world,
+                frame: frame.packet(),
+                image,
+                epoch: self.context.epoch(),
+                committed: entry.state.committed.as_ref().map(|(output, _)| output),
+            })?;
+            if entry.state.committed.is_none() {
+                plan.new_leases = plan.new_leases.max(1);
+            }
+            return Ok(TargetPlan::Producer(plan));
+        }
         let declaration = FrameDeclaration::new(
             world,
             frame,
@@ -128,7 +143,7 @@ impl Renderer {
             requirements,
         )?;
         if let Some(plan) = self.plans.get(|plan| plan.declaration == declaration) {
-            return Ok(TargetPlan { frame: plan });
+            return Ok(TargetPlan::Graph(plan));
         }
         let plan = declaration.compile()?;
         for slot in plan.graph.slot_descriptors() {
@@ -136,7 +151,7 @@ impl Renderer {
         }
         let plan = Arc::new(plan);
         self.plans.insert(Arc::clone(&plan));
-        Ok(TargetPlan { frame: plan })
+        Ok(TargetPlan::Graph(plan))
     }
 
     pub(super) fn inspect_requirements<'a>(
@@ -162,6 +177,26 @@ impl Renderer {
     ) -> Result<Option<FrameImageOrder>, WgpuRenderError> {
         let mut reads = Vec::new();
         for frame in packets.clone() {
+            if let RenderFrameTarget::Image(image) = frame.target()
+                && let Some(entry) = self.passes.producers.get_mut(&image.image())
+            {
+                if !frame.views().is_empty() || !frame.image_inputs().is_empty() {
+                    return Err(WgpuRenderError::InvalidTarget(
+                        "persistent image must be a source without scene views",
+                    ));
+                }
+                if entry
+                    .state
+                    .committed
+                    .as_ref()
+                    .is_some_and(|(output, packet)| {
+                        !output.matches_target(&self.context, image)
+                            || packet.image_registration().is_some_and(|r| !r.is_live())
+                    })
+                {
+                    entry.clear();
+                }
+            }
             let consumer = frame.target().logical_id();
             self.passes.frame_image_reads(
                 world,

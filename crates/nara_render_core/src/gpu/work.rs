@@ -1,3 +1,4 @@
+#[cfg(feature = "gpu-resource-stats")]
 use std::cell::RefCell;
 
 pub use nara_render_settings::WgpuNativeWorkStats;
@@ -13,18 +14,22 @@ pub enum BindGroupKind {
 
 // Shared descriptor helpers take a device and are used by passes in several crates. Attribute
 // their calls to the active render submission on its recording thread, including cache misses.
+#[cfg(feature = "gpu-resource-stats")]
 thread_local! {
     static FRAME_WORK: RefCell<Option<ObservedWork>> = const { RefCell::new(None) };
 }
 
+#[cfg(feature = "gpu-resource-stats")]
 struct ObservedWork {
     device: wgpu::Device,
     stats: WgpuNativeWorkStats,
     next_kind: BindGroupKind,
 }
 
+#[cfg(feature = "gpu-resource-stats")]
 pub(super) struct FrameWorkScope(Option<ObservedWork>);
 
+#[cfg(feature = "gpu-resource-stats")]
 impl FrameWorkScope {
     pub(super) fn begin(device: &wgpu::Device) -> Self {
         Self(FRAME_WORK.replace(Some(ObservedWork {
@@ -48,6 +53,7 @@ impl FrameWorkScope {
     }
 }
 
+#[cfg(feature = "gpu-resource-stats")]
 pub(super) fn classify_next_bind_group(device: &wgpu::Device, kind: BindGroupKind) {
     FRAME_WORK.with_borrow_mut(|active| {
         if let Some(active) = active.as_mut().filter(|active| &active.device == device) {
@@ -56,6 +62,7 @@ pub(super) fn classify_next_bind_group(device: &wgpu::Device, kind: BindGroupKin
     });
 }
 
+#[cfg(feature = "gpu-resource-stats")]
 pub(super) fn next_bind_group(device: &wgpu::Device) -> BindGroupKind {
     FRAME_WORK.with_borrow_mut(|active| {
         active
@@ -67,6 +74,7 @@ pub(super) fn next_bind_group(device: &wgpu::Device) -> BindGroupKind {
     })
 }
 
+#[cfg(feature = "gpu-resource-stats")]
 pub(super) fn observe_bind_group(device: &wgpu::Device, kind: BindGroupKind) {
     observe_work(device, |work| match kind {
         BindGroupKind::Geometry => work.created_geometry_bind_group_calls += 1,
@@ -75,12 +83,14 @@ pub(super) fn observe_bind_group(device: &wgpu::Device, kind: BindGroupKind) {
     });
 }
 
+#[cfg(feature = "gpu-resource-stats")]
 impl Drop for FrameWorkScope {
     fn drop(&mut self) {
         FRAME_WORK.replace(self.0.take());
     }
 }
 
+#[cfg(feature = "gpu-resource-stats")]
 pub(super) fn observe_work(device: &wgpu::Device, record: impl FnOnce(&mut WgpuNativeWorkStats)) {
     FRAME_WORK.with_borrow_mut(|active| {
         if let Some(active) = active.as_mut().filter(|active| &active.device == device) {
@@ -88,6 +98,21 @@ pub(super) fn observe_work(device: &wgpu::Device, record: impl FnOnce(&mut WgpuN
         }
     });
 }
+
+#[cfg(not(feature = "gpu-resource-stats"))]
+#[inline(always)]
+pub(super) fn classify_next_bind_group(_: &wgpu::Device, _: BindGroupKind) {}
+#[cfg(not(feature = "gpu-resource-stats"))]
+#[inline(always)]
+pub(super) fn next_bind_group(_: &wgpu::Device) -> BindGroupKind {
+    BindGroupKind::Other
+}
+#[cfg(not(feature = "gpu-resource-stats"))]
+#[inline(always)]
+pub(super) fn observe_bind_group(_: &wgpu::Device, _: BindGroupKind) {}
+#[cfg(not(feature = "gpu-resource-stats"))]
+#[inline(always)]
+pub(super) fn observe_work(_: &wgpu::Device, _: impl FnOnce(&mut WgpuNativeWorkStats)) {}
 
 /// Creates a compute pipeline and records the call during a Nara render submission.
 pub fn create_compute_pipeline(

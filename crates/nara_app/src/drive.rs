@@ -197,6 +197,7 @@ impl App {
                 .map_err(|fault| AppRunError::managed_runtime_fault(&fault))?;
         }
         self.enter_initial_states()?;
+        crate::pause::project(&mut self.world);
         time::FrameTime::plan(
             &self.world,
             Duration::ZERO,
@@ -295,6 +296,7 @@ impl App {
         self.check_health()
             .map_err(|fault| AppRunError::managed_runtime_fault(&fault))?;
         let started_at = Instant::now();
+        crate::pause::project(&mut self.world);
         let time = time::FrameTime::plan(&self.world, delta, drive)?;
         self.run_planned_frame(time, started_at, poll_services)
     }

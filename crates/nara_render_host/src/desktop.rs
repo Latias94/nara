@@ -27,12 +27,14 @@ use nara_window::{
     },
 };
 
+#[cfg(not(target_family = "wasm"))]
+use nara_render_core::gpu::PipelineCacheConfig;
 #[cfg(feature = "render-diagnostics")]
 use nara_render_core::gpu::RenderDiagnostics;
 #[cfg(any(target_os = "windows", target_os = "linux"))]
 use nara_render_core::gpu::retire_on_worker_with;
-#[cfg(not(target_family = "wasm"))]
-use nara_render_core::gpu::{GpuProfilerConfig, PipelineCacheConfig, render_stats_enabled};
+#[cfg(all(feature = "timestamp-support", not(target_family = "wasm")))]
+use nara_render_core::gpu::{GpuProfilerConfig, render_stats_enabled};
 use nara_render_core::{
     Extent2d, ExtractedViews, RENDER_PLUGIN_ID, RenderFrame, RenderFrameBuilder, RenderFramePacket,
     RenderFramePacketError, RenderFrameTarget, RenderImage2d, RenderImagePacket, RenderTarget,
@@ -45,7 +47,7 @@ use nara_render_core::{
     runtime_integration::{clear_presented_window_frame, clear_presented_world_frame},
     world_pointer::publish_managed_world_frame,
 };
-#[cfg(not(target_family = "wasm"))]
+#[cfg(all(feature = "timestamp-support", not(target_family = "wasm")))]
 use nara_render_settings::OffscreenDurationSummary;
 
 use crate::surface::{DesktopSurface, SurfaceAcquisition, SurfaceError};
@@ -374,7 +376,7 @@ pub struct DesktopPresentationDriver {
     surfaces: BTreeMap<WindowId, SurfaceSlot>,
     image_retries: HashMap<Handle<RenderImage2d>, ImageRetry>,
     renderer: Option<Renderer>,
-    #[cfg(not(target_family = "wasm"))]
+    #[cfg(all(feature = "timestamp-support", not(target_family = "wasm")))]
     stats: Option<PresentationStats>,
     device: DeviceLifecycle,
     recovery_passes: Option<RenderPassRegistry>,
@@ -1131,7 +1133,7 @@ impl DesktopPresentationDriver {
                     let permit = acquired.permit();
                     match acquired.present(&context, index) {
                         Ok(Some(stamp)) => {
-                            #[cfg(not(target_family = "wasm"))]
+                            #[cfg(all(feature = "timestamp-support", not(target_family = "wasm")))]
                             if let Some(stats) = &mut self.stats {
                                 stats.pacing.present(
                                     world,
@@ -1159,7 +1161,7 @@ impl DesktopPresentationDriver {
                     }
                 }
                 renderer.check_errors().map_err(desktop_error)?;
-                #[cfg(not(target_family = "wasm"))]
+                #[cfg(all(feature = "timestamp-support", not(target_family = "wasm")))]
                 if let Some(stats) = &mut self.stats {
                     stats.record(renderer, presented.len());
                 }
@@ -1486,7 +1488,7 @@ impl DesktopPresentationDriver {
         }
         #[cfg(not(target_family = "wasm"))]
         self.cache_flush.track(context.clone());
-        #[cfg(not(target_family = "wasm"))]
+        #[cfg(all(feature = "timestamp-support", not(target_family = "wasm")))]
         if render_stats_enabled() {
             let info = context.adapter().get_info();
             eprintln!(
@@ -1534,7 +1536,7 @@ impl DesktopPresentationDriver {
         self.publication
             .submitted
             .remove(&RenderTarget::Window(window));
-        #[cfg(not(target_family = "wasm"))]
+        #[cfg(all(feature = "timestamp-support", not(target_family = "wasm")))]
         if let Some(stats) = &mut self.stats
             && stats
                 .pacing
@@ -1568,7 +1570,7 @@ impl DesktopPresentationDriver {
 
     fn detach_display(&mut self, world: &mut World, handles: &BackendWindowHandles) {
         self.publication.revoke();
-        #[cfg(not(target_family = "wasm"))]
+        #[cfg(all(feature = "timestamp-support", not(target_family = "wasm")))]
         if let Some(stats) = &mut self.stats {
             stats.pacing = PresentPacing::default();
         }
@@ -2074,14 +2076,14 @@ fn publish_ime(world: &mut World, handles: &BackendWindowHandles, stamp: WindowP
 #[path = "../tests/unit/desktop.rs"]
 mod tests;
 
-#[cfg(not(target_family = "wasm"))]
+#[cfg(all(feature = "timestamp-support", not(target_family = "wasm")))]
 struct PresentationStats {
     start: Instant,
     presents: usize,
     pacing: PresentPacing,
 }
 
-#[cfg(not(target_family = "wasm"))]
+#[cfg(all(feature = "timestamp-support", not(target_family = "wasm")))]
 #[derive(Clone, Copy, PartialEq, Eq)]
 struct PacingKey {
     window: WindowId,
@@ -2091,14 +2093,14 @@ struct PacingKey {
 
 // Wall time between successful primary-window Present calls. This includes
 // swapchain backpressure and CPU work, without claiming display scanout times.
-#[cfg(not(target_family = "wasm"))]
+#[cfg(all(feature = "timestamp-support", not(target_family = "wasm")))]
 #[derive(Default)]
 struct PresentPacing {
     last: Option<(PacingKey, Instant)>,
     intervals: Vec<Duration>,
 }
 
-#[cfg(not(target_family = "wasm"))]
+#[cfg(all(feature = "timestamp-support", not(target_family = "wasm")))]
 impl PresentPacing {
     fn present(
         &mut self,
@@ -2143,7 +2145,7 @@ impl PresentPacing {
     }
 }
 
-#[cfg(not(target_family = "wasm"))]
+#[cfg(all(feature = "timestamp-support", not(target_family = "wasm")))]
 impl PresentationStats {
     fn record(&mut self, renderer: &Renderer, presents: usize) {
         self.presents += presents;

@@ -44,9 +44,9 @@ pub mod desktop;
     any(target_os = "linux", target_os = "macos", windows)
 ))]
 pub mod dev_launch;
-#[cfg(all(feature = "offscreen", not(target_family = "wasm")))]
+#[cfg(all(feature = "offscreen-runtime", not(target_family = "wasm")))]
 pub mod offscreen;
-#[cfg(all(feature = "offscreen", not(target_family = "wasm")))]
+#[cfg(all(feature = "offscreen-runtime", not(target_family = "wasm")))]
 pub use offscreen::*;
 
 #[cfg(feature = "png")]
