@@ -400,6 +400,8 @@ impl Cooker {
                                 product_ref,
                             ));
                         }
+                        // Gameplay must reach pack_product even in MetadataOnly. A warm
+                        // bundle still needs both NGLY and dependency validation.
                         if metadata_only
                             && matches!(
                                 product.kind,
@@ -876,6 +878,73 @@ mod tests {
     use crate::process::ProjectTrust;
     use crate::project::AuthoringSession;
     use nara_reflect::ComponentSchemaCatalog;
+
+    #[cfg(feature = "gameplay")]
+    #[test]
+    fn metadata_inspection_validates_gameplay_payloads_and_dependencies() {
+        use nara_asset::{GAMEPLAY_IMPORTER, ImportedBundle, ImporterRegistry};
+
+        let root = tempfile::tempdir().unwrap();
+        let assets = root.path().join("assets");
+        fs::create_dir(&assets).unwrap();
+        let id: AssetId = "0193a100-1111-7000-8000-000000000001".parse().unwrap();
+        fs::write(
+            root.path().join("nara.toml"),
+            "[project]\nname='Game'\nversion='1.0.0'\n",
+        )
+        .unwrap();
+        fs::write(assets.join("relay.gameplay.ron"), "()").unwrap();
+        fs::write(
+            assets.join("relay.gameplay.ron.meta"),
+            format!(r#"AssetMeta(id:"{id}",importer:"{GAMEPLAY_IMPORTER}",settings:())"#),
+        )
+        .unwrap();
+        let session = AuthoringSession::open(root.path()).unwrap();
+        let bytes =
+            nara_gameplay::encode_cooked(&nara_gameplay::fixture::sample_catalog_spec()).unwrap();
+        for (bytes, dependencies, expected) in [
+            (b"bad!".to_vec(), vec![], "magic"),
+            (
+                bytes,
+                vec![AssetProductRef::named(id, "other").unwrap()],
+                "forbids product dependencies",
+            ),
+        ] {
+            let mut cooker = Cooker::open(
+                &session,
+                None,
+                ProjectTrust::Untrusted.into(),
+                ComponentSchemaCatalog::default(),
+            )
+            .unwrap();
+            let mut registry = ImporterRegistry::new();
+            registry
+                .register_path_independent_adapter(GAMEPLAY_IMPORTER, expected, move |_, ctx| {
+                    Ok(ImportedBundle::primary_only(
+                        ctx.source_id(),
+                        NpakEntryKind::Gameplay,
+                        bytes.clone(),
+                        dependencies.clone(),
+                    ))
+                })
+                .unwrap();
+            cooker.importers = std::sync::Arc::new(registry);
+            let mut diagnostics = Vec::new();
+            cooker
+                .inspect_products(
+                    &[],
+                    &[id],
+                    &mut diagnostics,
+                    InspectionMode::MetadataOnly,
+                    &mut || false,
+                )
+                .unwrap();
+            assert!(
+                diagnostics.iter().any(|d| d.message.contains(expected)),
+                "{diagnostics:?}"
+            );
+        }
+    }
 
     #[cfg(feature = "ai")]
     #[test]

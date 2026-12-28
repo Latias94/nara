@@ -264,6 +264,14 @@ impl CookInputs {
                 .record_for_stable_id(id)
                 .and_then(nara_asset::AssetRecord::meta)
             {
+                if meta.importer() == nara_asset::RAW_IMPORTER
+                    && nara_asset::requires_cooked_importer(&observed.entry)
+                {
+                    return Err(invalid(format!(
+                        "'{}' requires a cooked importer",
+                        observed.entry
+                    )));
+                }
                 if let Some(adapter) = builtin.get(meta.importer()) {
                     if observed.version != adapter.version() {
                         return Err(invalid(format!(
@@ -272,8 +280,14 @@ impl CookInputs {
                             observed.entry
                         )));
                     }
-                } else if meta.importer() == nara_asset::AI_IMPORTER {
-                    return Err(invalid("built-in importer 'nara.ai' is unavailable"));
+                } else if matches!(
+                    meta.importer(),
+                    nara_asset::AI_IMPORTER | nara_asset::GAMEPLAY_IMPORTER
+                ) {
+                    return Err(invalid(format!(
+                        "built-in importer '{}' is unavailable",
+                        meta.importer()
+                    )));
                 } else if let Some(expected_tool) = external_importers.get(meta.importer())
                     && observed.version != expected_tool.cache_fingerprint
                 {

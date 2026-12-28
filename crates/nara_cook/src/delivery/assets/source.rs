@@ -116,6 +116,12 @@ impl Cooker {
         ) {
             return Err(asset.error("graph importers require the 3d Cook feature"));
         }
+        #[cfg(not(feature = "gameplay"))]
+        if importer == nara_asset::GAMEPLAY_IMPORTER {
+            return Err(asset.import_error(ImportError::UnknownImporter(
+                "nara.gameplay requires the gameplay Cook feature".into(),
+            )));
+        }
         #[cfg(not(feature = "ai"))]
         if importer == nara_asset::AI_IMPORTER {
             return Err(asset.import_error(ImportError::UnknownImporter(
@@ -210,6 +216,14 @@ impl Cooker {
         } else {
             import(options)?
         };
+        if importer == nara_asset::GAMEPLAY_IMPORTER
+            && bundle.primary().kind != NpakEntryKind::Gameplay
+        {
+            return Err(asset.error(format!(
+                "built-in nara.gameplay importer must emit Gameplay, found {:?}",
+                bundle.primary().kind
+            )));
+        }
         if importer == nara_asset::AI_IMPORTER && bundle.primary().kind != NpakEntryKind::AiBundle {
             return Err(asset.error(format!(
                 "built-in nara.ai importer must emit AiBundle, found {:?}",
@@ -414,6 +428,7 @@ impl Source<'_> {
                 | nara_asset::SHADER_GRAPH_IMPORTER
                 | nara_asset::VFX_GRAPH_IMPORTER
                 | nara_asset::AI_IMPORTER
+                | nara_asset::GAMEPLAY_IMPORTER
         ) || crate::diagnostics::import_tool_error(&source)
         {
             DeliveryError::AssetImport {

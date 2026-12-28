@@ -1,7 +1,16 @@
 use crate::*;
+use std::collections::BTreeMap;
+
+#[cfg(feature = "cooked")]
+use crate::wire::validation;
+#[cfg(not(feature = "cooked"))]
+#[path = "../wire/validation.rs"]
+mod validation;
+
+pub const MAX_GAMEPLAY_SOURCE_BYTES: usize = GameplayLimits::MAX.max_source_bytes;
 
 pub fn parse_ron(source: &str) -> Result<GameplayCatalogSpec, GameplayError> {
-    let limit = GameplayLimits::MAX.max_source_bytes;
+    let limit = MAX_GAMEPLAY_SOURCE_BYTES;
     if source.len() > limit {
         return Err(GameplayError::LimitExceeded {
             budget: "source bytes",
@@ -9,10 +18,87 @@ pub fn parse_ron(source: &str) -> Result<GameplayCatalogSpec, GameplayError> {
             actual: source.len(),
         });
     }
-    // Initialize the desktop RON reader without admitting an unvalidated catalog.
-    ron::de::Deserializer::from_str(source)
-        .map_err(|error| GameplayError::Codec(error.to_string()))?;
-    Err(GameplayError::InvalidState)
+    normalize(ron::from_str(source).map_err(|error| GameplayError::Codec(error.to_string()))?)
+}
+
+pub(crate) fn normalize(
+    mut spec: GameplayCatalogSpec,
+) -> Result<GameplayCatalogSpec, GameplayError> {
+    validation::check_budget(&spec)?;
+    let authored = std::mem::take(&mut spec.tags);
+    spec.tags = validation::materialize(&authored)?;
+    // Authored IDs are local symbols. Parent and subtree ranges are derived from paths.
+    let mut ids = BTreeMap::new();
+    for tag in &authored {
+        if tag.id.0 == 0 {
+            return Err(GameplayError::InvalidId {
+                domain: "tag",
+                id: "0".into(),
+            });
+        }
+        let dense = spec.tag_id(&tag.path).ok_or(GameplayError::InvalidState)?;
+        if ids.insert(tag.id, dense).is_some() {
+            return Err(GameplayError::DuplicateId {
+                domain: "tag",
+                id: tag.id.0.to_string(),
+            });
+        }
+    }
+    let remap = |tag: &mut TagId| -> Result<(), GameplayError> {
+        *tag = *ids
+            .get(tag)
+            .ok_or_else(|| GameplayError::UnknownReference {
+                domain: "tag",
+                id: tag.0.to_string(),
+            })?;
+        Ok(())
+    };
+    // A supplied parent is an assertion about the tree, never an alternate edge.
+    for tag in &authored {
+        if let Some(mut parent) = tag.parent {
+            remap(&mut parent)?;
+            if spec.tag(ids[&tag.id]).and_then(|dense| dense.parent) != Some(parent) {
+                return Err(GameplayError::InvalidCatalog {
+                    path: tag.path.clone(),
+                    reason: "parent does not match tag path".into(),
+                });
+            }
+        }
+    }
+    for effect in &mut spec.effects {
+        for tag in &mut effect.grants {
+            remap(tag)?;
+        }
+    }
+    let queries = spec
+        .effects
+        .iter_mut()
+        .filter_map(|e| e.requires.as_mut())
+        .chain(spec.abilities.iter_mut().flat_map(|a| {
+            a.requires
+                .iter_mut()
+                .chain(a.combos.iter_mut().filter_map(|t| t.requires.as_mut()))
+        }))
+        .chain(
+            spec.interactables
+                .iter_mut()
+                .filter_map(|i| i.requires.as_mut()),
+        );
+    for root in queries {
+        let mut pending = vec![root];
+        while let Some(node) = pending.pop() {
+            match node {
+                TagQuery::Has(t) | TagQuery::Exact(t) => remap(t)?,
+                TagQuery::All(v) | TagQuery::Any(v) | TagQuery::None(v) => pending.extend(v),
+            }
+        }
+    }
+    spec.attributes.sort_unstable_by(|a, b| a.id.cmp(&b.id));
+    spec.effects.sort_unstable_by(|a, b| a.id.cmp(&b.id));
+    spec.abilities.sort_unstable_by(|a, b| a.id.cmp(&b.id));
+    spec.interactables.sort_unstable_by(|a, b| a.id.cmp(&b.id));
+    validation::validate(&spec)?;
+    Ok(spec)
 }
 
 #[cfg(test)]
