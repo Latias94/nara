@@ -94,8 +94,11 @@ fn save_actor(actor: &GameplayActor, global: u64) -> Result<SavedActor, Gameplay
     })
 }
 
-pub fn capture_snapshot(state: &GameplayState) -> Result<GameplaySnapshot, GameplayError> {
-    validation::validate_structure(state)?;
+pub fn capture_snapshot(
+    state: &GameplayState,
+    catalog: &GameplayCatalogAsset,
+) -> Result<GameplaySnapshot, GameplayError> {
+    validation::validate(state, catalog)?;
     let binding = &state.binding;
     let interactions = &state.interactions;
     let snapshot = GameplaySnapshot {
@@ -127,6 +130,7 @@ pub fn capture_snapshot(state: &GameplayState) -> Result<GameplaySnapshot, Gamep
             .holds
             .values()
             .map(|hold| SavedHold {
+                template_id: hold.template_id.0.clone(),
                 seat: hold.seat.get(),
                 actor: hold.actor.into(),
                 target: hold.target.into(),
@@ -203,6 +207,7 @@ impl GameplaySnapshot {
             &mut budget,
         )?;
         for hold in &self.holds {
+            id(&hold.template_id)?;
             id(&hold.action_id)?;
         }
         for actor in &self.records {
@@ -312,6 +317,7 @@ pub fn restore_snapshot(
         interactions.holds.insert(
             seat,
             InteractionHold {
+                template_id: InteractableTemplateId(hold.template_id.clone()),
                 seat,
                 actor: hold.actor.into(),
                 target: hold.target.into(),
@@ -332,14 +338,15 @@ pub fn restore_snapshot(
             .copied()
             .map(InteractionKey::from),
     );
-    validation::prepare_snapshot(&mut actors, tick, next, &interactions, catalog)?;
-    Ok(GameplayState {
+    let mut state = GameplayState {
         actors,
         interactions,
         sim_tick: tick,
         next_effect_instance: next,
         ..GameplayState::new(binding)
-    })
+    };
+    validation::rebuild(&mut state, catalog)?;
+    Ok(state)
 }
 
 #[cfg(test)]
@@ -402,14 +409,14 @@ mod tests {
                 .tags
                 .grants
                 .insert((TagId(2), TagSource::Effect(instance_id)), 1);
-            actor.tags.inherited_counts = vec![0, 1, 1];
+            actor.tags.inherited_counts = [(TagId(1), 1), (TagId(2), 1)].into();
             assert_eq!(project_status(&state).active_effect_count, 1);
-            let mut saved = capture_snapshot(&state).unwrap();
+            let mut saved = capture_snapshot(&state, &catalog).unwrap();
             let effect = &saved.records[0].effects[0];
             assert_eq!((effect.remaining, effect.until_period), (Some(6), Some(2)));
             assert_eq!(restore_snapshot(&saved, &catalog).unwrap(), state);
             assert_eq!(
-                import_portable(&export_portable(&state).unwrap(), &catalog).unwrap(),
+                import_portable(&export_portable(&state, &catalog).unwrap(), &catalog).unwrap(),
                 state
             );
             saved.records[0].effects[0].until_period = Some(4);

@@ -158,6 +158,7 @@ pub struct SavedInside {
 #[derive(Clone, Debug, PartialEq, Eq, SchemaValue)]
 #[schema(crate = "nara_reflect")]
 pub struct SavedHold {
+    pub template_id: String,
     pub seat: u32,
     pub actor: SavedActorKey,
     pub target: SavedEntity,

@@ -27,6 +27,7 @@ fn nsav_round_trip_preserves_durable_progress_on_a_fresh_branch() {
         .grants
         .insert((TagId(2), TagSource::Actor(actor.key)), 2);
     let attack = AttackId {
+        source: AttackSource::Local,
         actor: actor.key,
         activation_serial: 8,
     };
@@ -34,6 +35,15 @@ fn nsav_round_trip_preserves_durable_progress_on_a_fresh_branch() {
         .tags
         .grants
         .insert((TagId(1), TagSource::Ability(attack)), 1);
+    actor.tags.inherited_counts = [(TagId(1), 3), (TagId(2), 2)].into();
+    actor.attributes.current.clone_from(&actor.attributes.base);
+    actor.combat.activation_serial = 8;
+    actor.combat.active_attack = Some(ActiveAttack {
+        id: attack,
+        ability_id: "strike".into(),
+        cursor: ActionTick(2),
+        active_windows: ["swing".into()].into(),
+    });
     actor.combat.consumed_hits.insert(HitKey {
         attack,
         group: HitGroupId(2),
@@ -63,6 +73,7 @@ fn nsav_round_trip_preserves_durable_progress_on_a_fresh_branch() {
     state.interactions.holds.insert(
         InputSeatId::PRIMARY,
         InteractionHold {
+            template_id: "station".into(),
             seat: InputSeatId::PRIMARY,
             actor: actor.key,
             target,
@@ -79,7 +90,7 @@ fn nsav_round_trip_preserves_durable_progress_on_a_fresh_branch() {
     );
     state.interactions.consumed_one_shots.insert(key);
     let save = RelaySave {
-        gameplay: capture_snapshot(&state).unwrap(),
+        gameplay: capture_snapshot(&state, &sample_catalog_asset()).unwrap(),
     };
     let store = SaveStore::with_backend(MemorySaveBackend::default());
     store.save("relay", &save).unwrap();
@@ -96,12 +107,18 @@ fn nsav_round_trip_preserves_durable_progress_on_a_fresh_branch() {
     assert!(actor.coyote.consumed);
     assert_eq!(actor.coyote.last_grounded, Some(ActorTick(40)));
     assert_eq!(actor.combat, CombatState::default());
-    assert_eq!(actor.tags.inherited_counts, [0, 2, 2]);
+    assert_eq!(
+        actor.tags.inherited_counts,
+        [(TagId(1), 2), (TagId(2), 2)].into()
+    );
     assert_eq!(
         actor.attributes.current[&"health".into()],
         GameplayValue::ONE
     );
-    assert_eq!(capture_snapshot(&restored).unwrap(), save.gameplay);
+    assert_eq!(
+        capture_snapshot(&restored, &sample_catalog_asset()).unwrap(),
+        save.gameplay
+    );
     let mut bytes = SaveStore::<MemorySaveBackend>::encode_snapshot(&save).unwrap();
     assert_eq!(&bytes[..4], b"NSAV");
     *bytes.last_mut().unwrap() ^= 0x80;
@@ -111,7 +128,7 @@ fn nsav_round_trip_preserves_durable_progress_on_a_fresh_branch() {
 #[test]
 fn rejects_duplicate_unsorted_and_corrupt_persistent_records() {
     let cat = sample_catalog_asset();
-    let good = capture_snapshot(&sample_gameplay_state()).unwrap();
+    let good = capture_snapshot(&sample_gameplay_state(), &sample_catalog_asset()).unwrap();
     let mut bad = good.clone();
     bad.binding.catalog_digest.0[0] ^= 1;
     assert!(matches!(

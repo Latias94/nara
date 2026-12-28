@@ -48,6 +48,7 @@ pub mod wire;
     any(target_os = "linux", target_os = "macos", windows)
 ))]
 pub use authoring::*;
+pub use combat::TransitionPlan;
 pub use commands::*;
 pub use contracts::*;
 #[cfg(all(

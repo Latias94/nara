@@ -14,6 +14,7 @@ pub struct ActiveAttack {
 pub struct CombatState {
     pub active_attack: Option<ActiveAttack>,
     pub activation_serial: u64,
+    pub retired_external_through: Option<u64>,
     pub consumed_hits: BTreeSet<HitKey>,
     pub cooldowns: BTreeMap<AbilityId, ActorTick>,
     pub stagger_remaining: TickSpan,

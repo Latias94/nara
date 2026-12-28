@@ -115,8 +115,11 @@ pub fn advance(
     Ok(events)
 }
 
-impl sim::Draft<'_> {
-    pub(crate) fn timeline(&mut self, frame: &mut CombatFrame) -> Result<(), GameplayError> {
+impl<'a> sim::Draft<'a> {
+    pub(crate) fn timeline(
+        &mut self,
+        frame: &mut super::hits::Projections<'a>,
+    ) -> Result<(), GameplayError> {
         let origins: BTreeMap<_, _> = frame.origins.iter().copied().collect();
         if origins.len() != frame.origins.len() {
             return Err(GameplayError::InvalidState);
@@ -161,7 +164,7 @@ impl sim::Draft<'_> {
                     continue;
                 }
                 match &w.kind {
-                    WindowKind::Hitbox(h) if !frozen => frame.hitboxes.push(HitboxProjection {
+                    WindowKind::Hitbox(h) if !frozen => frame.hitboxes.push(super::hits::Strike {
                         attack: id,
                         group: h.group,
                         pulse: h
@@ -169,7 +172,7 @@ impl sim::Draft<'_> {
                             .map_or(0, |n| (tick.0 - w.start.0) / n.get()),
                         shape: h.shape.translated(origin)?,
                         mask: h.mask,
-                        damage: h.damage.clone(),
+                        damage: &h.damage,
                     }),
                     WindowKind::Hurtbox(h) => frame.hurtboxes.push(HurtboxProjection {
                         actor: key,
@@ -221,10 +224,40 @@ impl sim::Draft<'_> {
         Ok(())
     }
 
+    pub(super) fn end_attack(
+        &mut self,
+        actor: ActorKey,
+    ) -> Result<Option<AttackId>, GameplayError> {
+        let Some(attack) = self.actor_mut(actor)?.combat.active_attack.take() else {
+            return Ok(None);
+        };
+        let spec = self
+            .catalog
+            .ability(&attack.ability_id)
+            .ok_or(GameplayError::InvalidState)?;
+        let mut exits: Vec<_> = spec
+            .windows
+            .iter()
+            .filter(|w| attack.active_windows.contains(&w.id))
+            .collect();
+        exits.sort_unstable_by_key(|w| (w.ordinal, &w.id));
+        self.charge(exits.len())?;
+        self.output.events.extend(
+            exits
+                .into_iter()
+                .map(|w| GameplayEvent::WindowExited(attack.id, w.id.clone())),
+        );
+        self.actor_mut(actor)?
+            .combat
+            .consumed_hits
+            .retain(|h| h.attack != attack.id);
+        Ok(Some(attack.id))
+    }
+
     pub(crate) fn finish_attacks(&mut self) -> Result<(), GameplayError> {
-        for actor in self.state.actors.values_mut() {
-            let combat = &mut actor.combat;
-            if let Some(a) = &combat.active_attack
+        let mut ended = Vec::new();
+        for actor in self.state.actors.values() {
+            if let Some(a) = &actor.combat.active_attack
                 && a.cursor
                     == self
                         .catalog
@@ -232,9 +265,11 @@ impl sim::Draft<'_> {
                         .ok_or(GameplayError::InvalidState)?
                         .duration
             {
-                combat.consumed_hits.retain(|h| h.attack != a.id);
-                combat.active_attack = None;
+                ended.push(actor.key);
             }
+        }
+        for key in ended {
+            self.end_attack(key)?;
         }
         Ok(())
     }
@@ -251,6 +286,7 @@ mod tests {
         let actor = *sample_gameplay_state().actors.keys().next().unwrap();
         let mut attack = ActiveAttack {
             id: AttackId {
+                source: AttackSource::Local,
                 actor,
                 activation_serial: 1,
             },

@@ -25,7 +25,9 @@ RON input produces canonical cooked data. The runtime uses the portable asset re
 ### Shared contracts
 
 - Use authored UUIDs or spawner UUID, serial and generation. Add actor incarnation to distinguish
-  respawns. Deduplicate hits by attack activation, group, pulse and target incarnation.
+  respawns. Deduplicate hits by attack source, activation, group, pulse and target incarnation.
+  Local activations and external sweeps use independent serials and retirement watermarks.
+  A sweep that confirms a timeline hit carries that timeline's local attack ID.
 - Store values as signed i64 with 16 fractional bits. Widen before arithmetic and truncate
   products toward zero. Spatial units are 1/1024 with magnitude at most 2^30. Circle, sphere
   and axis-aligned box contact includes touching. Games can project swept contacts directly.
@@ -40,6 +42,14 @@ RON input produces canonical cooked data. The runtime uses the portable asset re
 - Plan validation, clocks, input, expiry, periodic effects, commands, transitions, timeline,
   sampling, resolution and bounded reactions before commit and observation. Sample both sides
   of a trade before applying damage. Reject stale plans and invalid ranges atomically.
+- Choose eligible combo routes per actor and token by descending priority, ascending target ID
+  and authored edge order. Exit open windows in ordinal order on cancellation.
+- Only actors and external sources can grant or revoke tags by command. Derive sparse ancestor
+  counts from explicit grants. Detach the entire expiry set before recomputing or reacting.
+  A stronger member of a target-wide exclusive group displaces the incumbent without running
+  its expiry chain. Equal strength keeps the incumbent.
+- Charge each attribute touched by a transaction once. Publish observable value changes in
+  attribute ID order after admission. Bind hold progress to the interaction template and target.
 
 ### Content and host ownership
 
@@ -49,7 +59,12 @@ RON input produces canonical cooked data. The runtime uses the portable asset re
   Reject trailing bytes and external product dependencies. Hash canonical bytes with BLAKE3.
 - Limit source and cooked sizes to 4 and 16 MiB. Bound cumulative records to 65,536, IDs to
   128 bytes, tags to 65,535 with depth 16 and queries to 256 nodes. Allow 8,192 mutations per
-  tick, reaction depth 8, 32 inputs per seat and 4,096 interaction candidates.
+  tick, reaction depth 8, 32 inputs per seat and 4,096 interaction candidates. Limit X-axis
+  overlap candidates to 262,144 per sample. Reserve at most half the mutation budget for
+  coincident periodic cursor updates and stacked deltas.
+- Apply the cumulative state record limit at commit and at every persistence boundary.
+  Verify live attribute and tag projections against the catalog before capture. Reconstruct
+  omitted projections only while decoding. Reject inconsistent effect grants and clock phases.
 - Replace the entire speculative branch on checkpoint restore, including pending settled
   effects. Bind portable state (`nara.gameplay.state.v1`) and saves to catalog content.
   Save reload starts a new presentation timeline. Publish bounded read-only status.

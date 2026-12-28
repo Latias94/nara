@@ -1,4 +1,4 @@
-use crate::{AttributeDelta, AttributeModifier, EffectId, GameplayValue, TagId, TagQuery};
+use crate::{AttributeDelta, AttributeModifier, EffectId, TagId, TagQuery};
 use std::num::NonZeroU32;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash)]
@@ -16,7 +16,7 @@ pub enum StackScope {
     BySource,
 }
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash)]
+#[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord, Hash)]
 #[cfg_attr(feature = "serde", derive(serde::Serialize, serde::Deserialize))]
 pub enum StackingPolicy {
     Independent,
@@ -26,7 +26,8 @@ pub enum StackingPolicy {
         refresh_duration: bool,
     },
     ReplaceStrongest {
-        strength: GameplayValue,
+        group: String,
+        strength: i32,
     },
     RejectDuplicate,
 }

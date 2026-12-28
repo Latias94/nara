@@ -1,7 +1,7 @@
 //! NGPS v1. Struct field order below is wire order. Maps and sets are strictly ascending,
 //! queues and the pending branch preserve order. Only explicit grants and base attributes
 //! travel on the wire. Derived tables are rebuilt against the bound immutable catalog.
-use super::validation::{check_binding, rebuild, validate_structure};
+use super::validation::{check_binding, rebuild, validate};
 use crate::*;
 use nara_core::wire::{BoundedByteWriter, ByteReader, WireError};
 use std::{
@@ -84,11 +84,17 @@ fn wire_error(error: WireError) -> GameplayError {
     }
 }
 
-pub fn simulation_digest(state: &GameplayState) -> Result<[u8; 32], GameplayError> {
-    Ok(*blake3::hash(&export_portable(state)?).as_bytes())
+pub fn simulation_digest(
+    state: &GameplayState,
+    catalog: &GameplayCatalogAsset,
+) -> Result<[u8; 32], GameplayError> {
+    Ok(*blake3::hash(&export_portable(state, catalog)?).as_bytes())
 }
-pub fn export_portable(state: &GameplayState) -> Result<Vec<u8>, GameplayError> {
-    validate_structure(state)?;
+pub fn export_portable(
+    state: &GameplayState,
+    catalog: &GameplayCatalogAsset,
+) -> Result<Vec<u8>, GameplayError> {
+    validate(state, catalog)?;
     let mut bytes = BoundedByteWriter::new(LIMIT.max_cooked_bytes);
     let mut out = Encoder::new(Some(&mut bytes));
     out.encode(state)?;
@@ -110,7 +116,7 @@ impl<'a> Encoder<'a> {
         state.write(self)
     }
 }
-pub(super) fn check_limits(state: &GameplayState) -> ResultWire<()> {
+pub(crate) fn check_limits(state: &GameplayState) -> ResultWire<()> {
     Encoder::new(None).encode(state)
 }
 
@@ -457,7 +463,8 @@ macro_rules! record {
 }
 record!(ContentBinding, catalog_id, rules_version, catalog_digest);
 record!(ActorKey, entity, incarnation);
-record!(AttackId, actor, activation_serial);
+variants!(AttackSource, 0 => Local, 1 => External);
+record!(AttackId, source, actor, activation_serial);
 record!(HitKey, attack, group, pulse, target);
 record!(ActorClock, tick, remaining, pending_freeze);
 record!(GameplayTagContainer, grants; cache inherited_counts);
@@ -479,6 +486,7 @@ record!(
     CombatState,
     active_attack,
     activation_serial,
+    retired_external_through,
     consumed_hits,
     cooldowns,
     stagger_remaining,
@@ -509,7 +517,15 @@ record!(
 record!(GameplayInputBuffer, next_token, seats, seat_bindings, held);
 record!(InteractionKey, target, actor);
 record!(InsideInteraction, template, entered, next_trigger);
-record!(InteractionHold, seat, actor, target, action_id, held_ticks);
+record!(
+    InteractionHold,
+    seat,
+    actor,
+    target,
+    template_id,
+    action_id,
+    held_ticks
+);
 record!(
     InteractionState,
     previous_inside,
@@ -549,5 +565,275 @@ impl GameplayState {
             interactions: Wire::read(input)?,
             pending_settled_effects: Wire::read(input)?,
         })
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use fixture::*;
+
+    fn reject(state: &GameplayState, catalog: &GameplayCatalogAsset) {
+        assert_eq!(
+            capture_checkpoint(state, catalog),
+            Err(GameplayError::InvalidState)
+        );
+        // Exercise the reader independently of export's admission gate.
+        let mut bytes = BoundedByteWriter::new(LIMIT.max_cooked_bytes);
+        Encoder::new(Some(&mut bytes)).encode(state).unwrap();
+        assert_eq!(
+            import_portable(&bytes.into_bytes(), catalog),
+            Err(GameplayError::InvalidState)
+        );
+        assert_eq!(
+            export_portable(state, catalog),
+            Err(GameplayError::InvalidState)
+        );
+    }
+
+    #[test]
+    fn grants_are_an_exact_multiset_and_periods_preserve_phase() {
+        let mut catalog = sample_catalog_asset();
+        let spec = &mut catalog.spec.effects[0];
+        spec.duration = EffectDuration::Finite(NonZeroU32::new(5).unwrap());
+        spec.grants = vec![TagId(2), TagId(2)];
+        spec.period = NonZeroU32::new(3);
+        let mut state = sample_gameplay_state();
+        let actor = *state.actors.keys().next().unwrap();
+        let id = effects::apply_effect(&catalog, &mut state, actor, actor, &"heal".into())
+            .unwrap()
+            .unwrap();
+        let saved = capture_snapshot(&state, &catalog).unwrap();
+        for mode in 0..4 {
+            let mut bad = state.clone();
+            let mut nsav = saved.clone();
+            let record = &mut nsav.records[0];
+            let a = bad.actors.get_mut(&actor).unwrap();
+            match mode {
+                0 => {
+                    a.tags.grants.clear();
+                    record.grants.clear();
+                }
+                1 => {
+                    a.tags.grants.insert((TagId(1), TagSource::Effect(id)), 1);
+                    record.grants.insert(
+                        0,
+                        SavedGrant {
+                            tag: 1,
+                            source: SavedSource::Effect(id.0),
+                            count: 1,
+                        },
+                    );
+                }
+                2 => {
+                    *a.tags.grants.values_mut().next().unwrap() = 1;
+                    record.grants[0].count = 1;
+                }
+                _ => {
+                    a.effects.get_mut(&id).unwrap().next_period_tick = Some(2);
+                    record.effects[0].until_period = Some(2);
+                }
+            }
+            reject(&bad, &catalog);
+            assert_eq!(
+                restore_snapshot(&nsav, &catalog),
+                Err(GameplayError::InvalidState)
+            );
+        }
+        let portable =
+            import_portable(&export_portable(&state, &catalog).unwrap(), &catalog).unwrap();
+        assert_eq!(portable, state);
+        let fresh = restore_snapshot(&saved, &catalog).unwrap();
+        assert_eq!(fresh.revision, 0);
+        assert_eq!(fresh.actors[&actor].revision, 0);
+        assert_eq!(capture_snapshot(&fresh, &catalog).unwrap(), saved);
+        for mut restored in [fresh, portable] {
+            assert_eq!(restored.actors[&actor].tags, state.actors[&actor].tags);
+            for t in 0..=5 {
+                step_tick(
+                    &catalog,
+                    &mut restored,
+                    &GameplayTickInput {
+                        sim_tick: SimTick(t),
+                        ..Default::default()
+                    },
+                )
+                .unwrap();
+            }
+            assert_eq!(
+                restored.actors[&actor].tags,
+                GameplayTagContainer::default()
+            );
+        }
+    }
+
+    #[test]
+    fn malformed_intent_order_pending_branch_windows_and_ownership_fail_closed() {
+        let catalog = sample_catalog_asset();
+        let mut state = sample_gameplay_state();
+        let actor = *state.actors.keys().next().unwrap();
+        let target = *state.actors.keys().next_back().unwrap();
+        let seat = InputSeatId::PRIMARY;
+        step_tick(
+            &catalog,
+            &mut state,
+            &GameplayTickInput {
+                input: GameplayInputFrame {
+                    seat_bindings: vec![(seat, actor)],
+                    edges: vec![
+                        GameplayInputEdge {
+                            seat,
+                            action_id: "attack".into(),
+                            phase: GameplayInputPhase::Started,
+                            value: GameplayValue::ONE
+                        };
+                        2
+                    ],
+                    ..Default::default()
+                },
+                commands: vec![GameplayCommand::Transition(TransitionRequest {
+                    actor,
+                    ability_id: "strike".into(),
+                    input_token: None,
+                })],
+                ..Default::default()
+            },
+        )
+        .unwrap();
+        let active = state.actors[&actor]
+            .combat
+            .active_attack
+            .as_ref()
+            .unwrap()
+            .id;
+        for ordinal in 0..2 {
+            state.pending_settled_effects.push(PendingSettledEffect {
+                sim_tick: SimTick(0),
+                actor,
+                ordinal,
+                effect_id: "x".into(),
+                payload: vec![],
+            });
+        }
+        export_portable(&state, &catalog).unwrap();
+        for case in 0..9 {
+            let mut bad = state.clone();
+            let combat = &mut bad.actors.get_mut(&actor).unwrap().combat;
+            match case {
+                0 => bad.input.next_token = InputToken(1),
+                1 => bad.input.seats.get_mut(&seat).unwrap().swap(0, 1),
+                2 => {
+                    bad.input.seat_bindings.insert(seat, target);
+                }
+                3 => {
+                    let other = InputSeatId::new(2);
+                    bad.input.seat_bindings.insert(other, actor);
+                    bad.input
+                        .seats
+                        .insert(other, bad.input.seats[&seat].clone());
+                }
+                4 => bad.pending_settled_effects[1].sim_tick = bad.sim_tick,
+                5 => bad.pending_settled_effects.swap(0, 1),
+                6 => combat.activation_serial += 1,
+                7 => {
+                    combat
+                        .active_attack
+                        .as_mut()
+                        .unwrap()
+                        .active_windows
+                        .insert("swing".into());
+                }
+                _ => {
+                    combat.consumed_hits.insert(HitKey {
+                        attack: AttackId {
+                            actor: target,
+                            ..active
+                        },
+                        group: HitGroupId(1),
+                        pulse: 0,
+                        target: actor,
+                    });
+                }
+            }
+            reject(&bad, &catalog);
+        }
+    }
+
+    #[test]
+    fn maximum_tag_catalog_is_sparse_and_state_record_limit_is_symmetric() {
+        let mut catalog = sample_catalog_asset();
+        catalog.spec.tags =
+            tags::materialize_tags(&(0..65535).map(|n| format!("t{n}")).collect::<Vec<_>>())
+                .unwrap();
+        catalog.spec.abilities.clear();
+        catalog.spec.effects.clear();
+        catalog.spec.interactables.clear();
+        let catalog = decode_cooked(&encode_cooked(catalog.spec()).unwrap()).unwrap();
+        let mut state = GameplayState::new(catalog.binding());
+        let seed = *sample_gameplay_state().actors.keys().next().unwrap();
+        for n in [64, 65, 8192] {
+            let commands = (state.actors.len()..n)
+                .map(|i| {
+                    GameplayCommand::Spawn(ActorKey {
+                        incarnation: i as u32,
+                        ..seed
+                    })
+                })
+                .collect();
+            let input = GameplayTickInput {
+                sim_tick: state.sim_tick,
+                commands,
+                ..Default::default()
+            };
+            step_tick(&catalog, &mut state, &input).unwrap();
+            assert!(
+                state
+                    .actors
+                    .values()
+                    .all(|a| a.tags.inherited_counts.is_empty())
+            );
+            assert_eq!(
+                import_portable(&export_portable(&state, &catalog).unwrap(), &catalog).unwrap(),
+                state
+            );
+            assert_eq!(
+                restore_snapshot(&capture_snapshot(&state, &catalog).unwrap(), &catalog)
+                    .unwrap()
+                    .actors
+                    .len(),
+                n
+            );
+        }
+        let fill = LIMIT.max_records - state.actors.len() * 2;
+        let grant = |i| GameplayCommand::Grant {
+            actor: seed,
+            tag: TagId(1),
+            source: TagSource::External(i as u64),
+        };
+        for i in (0..fill).step_by(8192) {
+            let input = GameplayTickInput {
+                sim_tick: state.sim_tick,
+                commands: (i..(i + 8192).min(fill)).map(grant).collect(),
+                ..Default::default()
+            };
+            step_tick(&catalog, &mut state, &input).unwrap();
+        }
+        let bytes = export_portable(&state, &catalog).unwrap();
+        assert_eq!(import_portable(&bytes, &catalog).unwrap(), state);
+        let snapshot = capture_snapshot(&state, &catalog).unwrap();
+        assert_eq!(
+            restore_snapshot(&snapshot, &catalog).unwrap().actors[&seed].tags,
+            state.actors[&seed].tags
+        );
+        let input = GameplayTickInput {
+            sim_tick: state.sim_tick,
+            commands: vec![grant(fill)],
+            ..Default::default()
+        };
+        assert!(matches!(
+            step_tick(&catalog, &mut state, &input),
+            Err(GameplayError::LimitExceeded { actual: 65537, .. })
+        ));
+        assert_eq!(bytes, export_portable(&state, &catalog).unwrap());
     }
 }

@@ -146,7 +146,14 @@ fn resume(early: bool, fault: bool) -> GameplayInputFrame {
         app = playback();
         app.insert_resource(replay).unwrap();
     }
+    let fresh = RecordedActions::from_parts([], [dash(A, ActionPhase::Started)], []).unwrap();
+    let tick = app.world().resource::<FixedTime>().tick() + 1;
+    app.insert_resource(nara_input::FixedInputOverride::new(tick, fresh).unwrap())
+        .unwrap();
     app.step_fixed(dt).unwrap();
+    app.world_mut()
+        .unwrap()
+        .remove_resource::<nara_input::FixedInputOverride>();
     let frame = project(app.world().resource());
     assert!(frame.reset_all);
     app.step_fixed(dt).unwrap();
@@ -178,9 +185,20 @@ fn replay_resets_clear_both_seats_even_after_failure_and_never_restore_jump() {
     for (early, fault) in [(false, false), (true, false), (true, true)] {
         let mut s = buffered();
         let mut frame = tick(&s);
+        let stale = [A, B].map(|seat| s.input.seats[&seat][0].token);
+        let fresh = s.input.next_token;
         frame.input = resume(early, fault);
+        assert_eq!(frame.input.edges.len(), 1);
         step_tick(&sample_catalog_asset(), &mut s, &frame).unwrap();
-        assert!(s.input.seats.is_empty());
+        assert_eq!(s.input.seats.len(), 1);
+        let queue = &s.input.seats[&A];
+        assert_eq!(queue.len(), 1);
+        assert_eq!(
+            (queue[0].token, queue[0].phase),
+            (fresh, GameplayInputPhase::Started)
+        );
+        assert!(!stale.contains(&queue[0].token));
+        assert!(!s.input.seats.contains_key(&B));
         let player = s.actors.get_mut(&actor(1)).unwrap();
         assert!(player.coyote.consumed);
         assert!(!player.coyote.try_consume(player.clock.tick, TickSpan(6)));
@@ -284,7 +302,7 @@ fn equidistant_station_survives_nsav_on_a_fresh_timeline() {
         );
     }
     let root = StationSave {
-        gameplay: capture_snapshot(&state).unwrap(),
+        gameplay: capture_snapshot(&state, &catalog).unwrap(),
     };
     let store = SaveStore::with_backend(MemorySaveBackend::default());
     store.save("station", &root).unwrap();
@@ -383,10 +401,10 @@ fn inside_pairs_survive_save_and_portable_without_reentering() {
     let events = step_tick(&catalog, &mut state, &frame).unwrap().events;
     assert_eq!(events.len(), 64 * 65);
     assert_eq!(
-        import_portable(&export_portable(&state).unwrap(), &catalog).unwrap(),
+        import_portable(&export_portable(&state, &catalog).unwrap(), &catalog).unwrap(),
         state
     );
-    let snapshot = capture_snapshot(&state).unwrap();
+    let snapshot = capture_snapshot(&state, &catalog).unwrap();
     let mut restored = restore_snapshot(&snapshot, &catalog).unwrap();
     assert_eq!(restored.interactions, state.interactions);
     frame.sim_tick = restored.sim_tick;
@@ -396,4 +414,37 @@ fn inside_pairs_survive_save_and_portable_without_reentering() {
             .events
             .is_empty()
     );
+}
+
+#[test]
+fn nearer_station_beats_better_facing_in_both_orders() {
+    let catalog = sample_catalog_asset();
+    let state = sample_gameplay_state();
+    let mut frame = InteractionFrame::default();
+    frame.actors.push(InteractionActor {
+        actor: actor(1),
+        position: Position3::default(),
+        facing: FacingQ15::new(32767, 0, 0).unwrap(),
+    });
+    for (id, x, y) in [(3, 4, 0), (4, 1, 1)] {
+        frame.candidates.push(InteractionCandidate {
+            target: actor(id).entity,
+            template: "station".into(),
+            enabled: true,
+            volume: HitShape::TwoD(HitShape2d::Circle {
+                center: Position2::new(x, y).unwrap(),
+                radius: SpatialUnits::new(10).unwrap(),
+            }),
+        });
+    }
+    for _ in 0..2 {
+        assert_eq!(
+            interaction::plan_interactions(&catalog, &state, &frame)
+                .unwrap()
+                .prompts[0]
+                .target,
+            actor(4).entity
+        );
+        frame.candidates.reverse();
+    }
 }

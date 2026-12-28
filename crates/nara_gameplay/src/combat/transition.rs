@@ -1,34 +1,70 @@
 use crate::*;
-use std::collections::BTreeMap;
+use std::{
+    cmp::Reverse,
+    collections::{BTreeMap, BTreeSet},
+};
 
-fn identity(
-    state: &GameplayState,
-    request: &TransitionRequest,
-) -> Result<TransitionPlan, GameplayError> {
-    let actor = state
-        .actors
-        .get(&request.actor)
-        .ok_or(GameplayError::UnknownActor(request.actor))?;
-    let active = actor.combat.active_attack.as_ref();
-    Ok(TransitionPlan {
-        sim_tick: state.sim_tick,
-        actor: request.actor,
-        actor_revision: actor.revision,
-        active_attack: active.map(|a| a.id),
-        cursor: active.map_or(ActionTick(0), |a| a.cursor),
-        input_token: request.input_token,
-        catalog_digest: state.binding.catalog_digest,
-        ability_id: request.ability_id.clone(),
-    })
+/// A plan belongs to exactly one branch, even after rollback to the same revision.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct TransitionPlan {
+    request: TransitionRequest,
+    origin: GameplayState,
+}
+impl TransitionPlan {
+    pub fn request(&self) -> &TransitionRequest {
+        &self.request
+    }
+    pub fn actor(&self) -> ActorKey {
+        self.request.actor
+    }
+    pub fn actor_revision(&self) -> u64 {
+        self.source_actor().revision
+    }
+    pub fn ability_id(&self) -> &AbilityId {
+        &self.request.ability_id
+    }
+    pub fn input_token(&self) -> Option<InputToken> {
+        self.request.input_token
+    }
+    pub fn catalog_digest(&self) -> CatalogDigest {
+        self.origin.binding.catalog_digest
+    }
+    pub fn active_attack(&self) -> Option<AttackId> {
+        self.source_actor()
+            .combat
+            .active_attack
+            .as_ref()
+            .map(|attack| attack.id)
+    }
+    pub fn cursor(&self) -> ActionTick {
+        self.source_actor()
+            .combat
+            .active_attack
+            .as_ref()
+            .map_or(ActionTick(0), |attack| attack.cursor)
+    }
+    pub fn source_actor(&self) -> &GameplayActor {
+        &self.origin.actors[&self.request.actor]
+    }
+    pub fn sim_tick(&self) -> SimTick {
+        self.origin.sim_tick
+    }
+    pub fn input(&self) -> &GameplayInputBuffer {
+        &self.origin.input
+    }
 }
 
+struct Candidate {
+    rank: Option<(Reverse<i32>, usize)>,
+    writes: BTreeMap<AttributeId, GameplayValue>,
+}
 /// Cancel windows permit a whiff. A combo route requires a confirmed hit from
 /// exactly the activation being chained. A token must match the route's action.
 fn eligible(
     catalog: &GameplayCatalogAsset,
     state: &GameplayState,
     request: &TransitionRequest,
-) -> Result<Option<GameplayActor>, GameplayError> {
+) -> Result<Option<Candidate>, GameplayError> {
     let actor = state
         .actors
         .get(&request.actor)
@@ -74,6 +110,7 @@ fn eligible(
         }
     };
     let matches = |id: &ActionId| action.is_none_or(|a| a == id);
+    let mut rank = None;
     if let Some(active) = &combat.active_attack {
         if active.cursor.0 == 0 {
             return Ok(None);
@@ -86,85 +123,51 @@ fn eligible(
                 && active.cursor < w.end
                 && matches!(&w.kind,WindowKind::Cancel {abilities} if abilities.contains(&spec.id))
         });
-        let mut combo = false;
+
         if combat.consumed_hits.iter().any(|h| h.attack == active.id) {
-            for route in &previous.combos {
+            for (ordinal, route) in previous.combos.iter().enumerate() {
                 if route.target == spec.id
                     && route.start <= active.cursor
                     && active.cursor < route.end
                     && matches(&route.action_id)
                     && tags::satisfies(&actor.tags, &route.requires)?
                 {
-                    combo = true;
+                    let edge = (Reverse(route.priority), ordinal);
+                    rank = Some(rank.map_or(edge, |best| edge.min(best)));
                 }
             }
         }
-        if !cancel && !combo {
+        if !cancel && rank.is_none() {
             return Ok(None);
         }
     } else if !matches(&spec.action_id) {
         return Ok(None);
     }
+
     let mut costs = BTreeMap::new();
     for cost in &spec.costs {
         if cost.amount < GameplayValue::ZERO {
             return Err(GameplayError::InvalidRange);
         }
-        let total = costs
-            .entry(&cost.attribute_id)
-            .or_insert(GameplayValue::ZERO);
-        *total = total.checked_add(cost.amount)?;
+        *costs.entry(&cost.attribute_id).or_insert(0i128) += i128::from(cost.amount.raw());
     }
-    let mut next = actor.clone();
+    let mut writes = BTreeMap::new();
     for (id, cost) in costs {
-        let min = catalog
-            .attribute(id)
-            .ok_or(GameplayError::InvalidState)?
-            .min;
-        let current = actor
-            .attributes
-            .current
-            .get(id)
-            .ok_or(GameplayError::InvalidState)?;
-        let base = next
-            .attributes
-            .base
-            .get_mut(id)
-            .ok_or(GameplayError::InvalidState)?;
-        if current.checked_sub(cost)? < min || base.checked_sub(cost)? < min {
+        let attr = catalog.attribute(id).ok_or(GameplayError::InvalidState)?;
+        let bounds = i128::from(attr.min.raw())..=i128::from(attr.max.raw());
+        let after = |table: &BTreeMap<AttributeId, GameplayValue>| {
+            table
+                .get(id)
+                .map(|v| i128::from(v.raw()) - cost)
+                .ok_or(GameplayError::InvalidState)
+        };
+        let base = after(&actor.attributes.base)?;
+        if !bounds.contains(&base) || !bounds.contains(&after(&actor.attributes.current)?) {
             return Ok(None);
         }
-        *base = base.checked_sub(cost)?;
+        writes.insert(id.clone(), GameplayValue::from_raw(base as i64));
     }
-    attributes::recompute(catalog, &mut next)?;
-    let combat = &mut next.combat;
-    // A local activation supersedes all previously projected sweeps.
-    if let Some(last) = combat.consumed_hits.last() {
-        combat.activation_serial = combat.activation_serial.max(last.attack.activation_serial);
-    }
-    combat.consumed_hits.clear();
-    sim::bump(&mut combat.activation_serial)?;
-    let id = AttackId {
-        actor: actor.key,
-        activation_serial: combat.activation_serial,
-    };
-    combat.active_attack = Some(ActiveAttack {
-        id,
-        ability_id: spec.id.clone(),
-        cursor: ActionTick(0),
-        active_windows: Default::default(),
-    });
-    if spec.cooldown.0 > 0 {
-        let until = actor
-            .clock
-            .tick
-            .0
-            .checked_add(u64::from(spec.cooldown.0))
-            .ok_or(GameplayError::Overflow)?;
-        combat.cooldowns.insert(spec.id.clone(), ActorTick(until));
-    }
-    sim::bump(&mut next.revision)?;
-    Ok(Some(next))
+    Ok(Some(Candidate { rank, writes }))
 }
 
 pub fn plan_transition(
@@ -174,7 +177,10 @@ pub fn plan_transition(
 ) -> Result<TransitionPlan, GameplayError> {
     sim::validate_binding(catalog, state)?;
     eligible(catalog, state, request)?.ok_or(GameplayError::InvalidState)?;
-    identity(state, request)
+    Ok(TransitionPlan {
+        request: request.clone(),
+        origin: state.clone(),
+    })
 }
 
 pub fn commit_transition(
@@ -182,54 +188,113 @@ pub fn commit_transition(
     state: &mut GameplayState,
     plan: TransitionPlan,
 ) -> Result<TransitionOutcome, GameplayError> {
-    let request = TransitionRequest {
-        actor: plan.actor,
-        ability_id: plan.ability_id.clone(),
-        input_token: plan.input_token,
-    };
-    if catalog.binding() != state.binding || identity(state, &request).as_ref() != Ok(&plan) {
+    if *state != plan.origin || catalog.binding() != state.binding {
         return Err(GameplayError::StaleRevision);
     }
-    let revision = state
-        .revision
-        .checked_add(1)
-        .ok_or(GameplayError::Overflow)?;
-    match try_transition(catalog, state, &request)? {
-        TransitionOutcome::Rejected => Err(GameplayError::StaleRevision),
-        accepted => {
-            state.revision = revision;
-            Ok(accepted)
-        }
-    }
+    let mut draft = sim::Draft::new(catalog, state)?;
+    let candidate = eligible(catalog, state, &plan.request)?.ok_or(GameplayError::StaleRevision)?;
+    let outcome = draft.start_attack(&plan.request, candidate)?;
+    sim::bump(&mut draft.state.revision)?;
+    check_state_budgets(&draft.state, catalog, GameplayLimits::MAX)?;
+    *state = draft.state;
+    Ok(outcome)
 }
 
-pub(crate) fn try_transition(
-    catalog: &GameplayCatalogAsset,
-    state: &mut GameplayState,
-    request: &TransitionRequest,
-) -> Result<TransitionOutcome, GameplayError> {
-    let Some(next) = eligible(catalog, state, request)? else {
-        return Ok(TransitionOutcome::Rejected);
-    };
-    let id = next
-        .combat
-        .active_attack
-        .as_ref()
-        .ok_or(GameplayError::InvalidState)?
-        .id;
-    let old = state.actors[&request.actor]
-        .combat
-        .active_attack
-        .as_ref()
-        .map(|a| a.id);
-    if let Some(token) = request.input_token {
-        input_buffer::consume(&mut state.input, request.actor, token)?;
+impl sim::Draft<'_> {
+    fn start_attack(
+        &mut self,
+        request: &TransitionRequest,
+        candidate: Candidate,
+    ) -> Result<TransitionOutcome, GameplayError> {
+        self.charge(1)?;
+        let actor = request.actor;
+        let spec = self
+            .catalog
+            .ability(&request.ability_id)
+            .ok_or(GameplayError::InvalidState)?;
+        let old = self.end_attack(actor)?;
+        if let Some(token) = request.input_token {
+            input_buffer::consume(&mut self.state.input, actor, token)?;
+        }
+        if !candidate.writes.is_empty() {
+            self.write_attributes(actor, candidate.writes)?;
+        }
+        let next = self.actor_mut(actor)?;
+        let combat = &mut next.combat;
+        sim::bump(&mut combat.activation_serial)?;
+        let id = AttackId {
+            source: AttackSource::Local,
+            actor,
+            activation_serial: combat.activation_serial,
+        };
+        combat.active_attack = Some(ActiveAttack {
+            id,
+            ability_id: spec.id.clone(),
+            cursor: ActionTick(0),
+            active_windows: Default::default(),
+        });
+        if spec.cooldown.0 > 0 {
+            let until = next
+                .clock
+                .tick
+                .0
+                .checked_add(u64::from(spec.cooldown.0))
+                .ok_or(GameplayError::Overflow)?;
+            combat.cooldowns.insert(spec.id.clone(), ActorTick(until));
+        }
+        sim::bump(&mut next.revision)?;
+        Ok(match old {
+            Some(previous) => TransitionOutcome::Cancelled { previous, next: id },
+            None => TransitionOutcome::Started(id),
+        })
     }
-    state.actors.insert(request.actor, next);
-    Ok(match old {
-        Some(previous) => TransitionOutcome::Cancelled { previous, next: id },
-        None => TransitionOutcome::Started(id),
-    })
+
+    pub(crate) fn transitions(
+        &mut self,
+        requests: Vec<&TransitionRequest>,
+    ) -> Result<(), GameplayError> {
+        // Keep the host's order between independent inputs. Choose one route per token
+        // against the common pre-transition state, without spending any losing costs.
+        let mut winners = BTreeMap::new();
+        for request in &requests {
+            if self.frozen.contains(&request.actor) {
+                continue;
+            }
+            if let Some(candidate) = eligible(self.catalog, &self.state, request)? {
+                let rank = candidate.rank.map(|(p, i)| (p, &request.ability_id, i));
+                let winner = winners
+                    .entry((request.actor, request.input_token))
+                    .or_insert((rank, *request));
+                if rank.is_some() && (winner.0.is_none() || rank < winner.0) {
+                    *winner = (rank, *request);
+                }
+            }
+        }
+        let mut started = BTreeSet::new();
+        for request in requests {
+            let actor = request.actor;
+            let outcome = if !started.contains(&actor)
+                && let Some((_, winner)) = winners.remove(&(actor, request.input_token))
+            {
+                let candidate = eligible(self.catalog, &self.state, winner)?
+                    .ok_or(GameplayError::InvalidState)?;
+                started.insert(actor);
+                self.start_attack(winner, candidate)?
+            } else {
+                TransitionOutcome::Rejected
+            };
+            self.output
+                .events
+                .push(GameplayEvent::Transition { actor, outcome });
+        }
+        for actor in self.state.actors.values_mut() {
+            if !self.frozen.contains(&actor.key) {
+                actor.combat.stagger_remaining.0 =
+                    actor.combat.stagger_remaining.0.saturating_sub(1);
+            }
+        }
+        Ok(())
+    }
 }
 #[cfg(test)]
 mod tests {
@@ -300,7 +365,8 @@ mod tests {
             priority: 1,
             requires: None,
         });
-        try_transition(&catalog, &mut state, &request).unwrap();
+        let plan = plan_transition(&catalog, &state, &request).unwrap();
+        commit_transition(&catalog, &mut state, plan).unwrap();
         let a = state.actors.get_mut(&actor).unwrap();
         a.clock.tick = ActorTick(2);
         let active = a.combat.active_attack.as_mut().unwrap();
@@ -313,6 +379,7 @@ mod tests {
         };
         a.combat.consumed_hits.insert(HitKey {
             attack: AttackId {
+                source: AttackSource::Local,
                 actor,
                 activation_serial: 0,
             },
@@ -346,5 +413,172 @@ mod tests {
             Ok(TransitionOutcome::Cancelled { .. })
         ));
         assert!(!state.actors[&actor].combat.consumed_hits.contains(&hit));
+    }
+}
+
+#[cfg(test)]
+mod arbitration {
+    use super::*;
+    use fixture::*;
+    #[test]
+    fn priority_beats_submission_order_and_cancellation_exits_open_windows() {
+        let mut catalog = sample_catalog_asset();
+        let mut state = sample_gameplay_state();
+        let actor = *state.actors.keys().next().unwrap();
+        let target = *state.actors.keys().next_back().unwrap();
+        let request = |name: &str| TransitionRequest {
+            actor,
+            ability_id: name.into(),
+            input_token: None,
+        };
+        let strike = &mut catalog.spec.abilities[0];
+        strike.windows[0].start = ActionTick(0);
+        strike.windows.push(ActionWindow {
+            id: "guard".into(),
+            start: ActionTick(0),
+            end: ActionTick(3),
+            ordinal: 2,
+            kind: WindowKind::SuperArmor,
+        });
+        let mut next = strike.clone();
+        next.windows.clear();
+        for (name, priority) in [("weak", 10), ("winner", 20), ("z", 20)] {
+            catalog.spec.abilities[0].combos.push(ComboTransition {
+                action_id: "chain".into(),
+                target: name.into(),
+                start: ActionTick(1),
+                end: ActionTick(3),
+                priority,
+                requires: None,
+            });
+            catalog.spec.abilities.push(AbilitySpec {
+                id: name.into(),
+                ..next.clone()
+            });
+        }
+        let seat = InputSeatId::PRIMARY;
+        let mut input = GameplayTickInput {
+            commands: vec![GameplayCommand::Transition(request("strike"))],
+            ..Default::default()
+        };
+        input.input.seat_bindings.push((seat, actor));
+        input.input.edges.push(GameplayInputEdge {
+            seat,
+            action_id: "chain".into(),
+            phase: GameplayInputPhase::Started,
+            value: GameplayValue::ONE,
+        });
+        step_tick(&catalog, &mut state, &input).unwrap();
+        let old = state.actors[&actor]
+            .combat
+            .active_attack
+            .as_ref()
+            .unwrap()
+            .id;
+        state
+            .actors
+            .get_mut(&actor)
+            .unwrap()
+            .combat
+            .consumed_hits
+            .insert(HitKey {
+                attack: old,
+                group: HitGroupId(1),
+                pulse: 0,
+                target,
+            });
+        let route = |name: &str| TransitionRequest {
+            input_token: Some(InputToken(0)),
+            ..request(name)
+        };
+        let plan = plan_transition(&catalog, &state, &route("winner")).unwrap();
+        for change_input in [true, false] {
+            let mut branch = state.clone();
+            if change_input {
+                branch.input.seats.get_mut(&seat).unwrap()[0].value = GameplayValue::ZERO;
+            } else {
+                branch.actors.get_mut(&actor).unwrap().coyote.consumed = true;
+            }
+            assert_eq!(
+                commit_transition(&catalog, &mut branch, plan.clone()),
+                Err(GameplayError::StaleRevision)
+            );
+        }
+        let mut previous = None;
+        for names in [["weak", "winner", "z"], ["z", "winner", "weak"]] {
+            let mut branch = state.clone();
+            let out = step_tick(
+                &catalog,
+                &mut branch,
+                &GameplayTickInput {
+                    sim_tick: state.sim_tick,
+                    commands: names
+                        .map(|name| GameplayCommand::Transition(route(name)))
+                        .into(),
+                    ..Default::default()
+                },
+            )
+            .unwrap();
+            assert_eq!(
+                branch.actors[&actor]
+                    .combat
+                    .active_attack
+                    .as_ref()
+                    .unwrap()
+                    .ability_id
+                    .as_str(),
+                "winner"
+            );
+            assert_eq!(
+                &out.events[..2],
+                &[
+                    GameplayEvent::WindowExited(old, "swing".into()),
+                    GameplayEvent::WindowExited(old, "guard".into())
+                ]
+            );
+            assert!(branch.actors[&actor].combat.consumed_hits.is_empty());
+            if let Some(expected) = previous.replace(out.clone()) {
+                assert_eq!(out, expected);
+            }
+        }
+    }
+    #[test]
+    fn aggregate_cost_at_signed_minimum_rejects_without_overflow() {
+        let mut catalog = sample_catalog_asset();
+        let mut state = sample_gameplay_state();
+        let min = GameplayValue::from_raw(i64::MIN);
+        catalog.spec.attributes[0].min = min;
+        catalog.spec.abilities[0].costs = vec![
+            AttributeDelta {
+                attribute_id: "health".into(),
+                amount: GameplayValue::from_raw(i64::MAX)
+            };
+            2
+        ];
+        let a = state.actors.values_mut().next().unwrap();
+        a.attributes.base.insert("health".into(), min);
+        a.attributes.current.clone_from(&a.attributes.base);
+        let actor = a.key;
+        let out = step_tick(
+            &catalog,
+            &mut state,
+            &GameplayTickInput {
+                commands: vec![GameplayCommand::Transition(TransitionRequest {
+                    actor,
+                    ability_id: "strike".into(),
+                    input_token: None,
+                })],
+                ..Default::default()
+            },
+        )
+        .unwrap();
+        assert_eq!(
+            out.events,
+            [GameplayEvent::Transition {
+                actor,
+                outcome: TransitionOutcome::Rejected
+            }]
+        );
+        assert_eq!(state.actors[&actor].attributes.base[&"health".into()], min);
     }
 }

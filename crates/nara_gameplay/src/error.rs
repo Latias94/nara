@@ -4,6 +4,8 @@ use crate::{ActorKey, CatalogDigest, SimTick};
 pub enum GameplayError {
     #[error("invalid gameplay state")]
     InvalidState,
+    #[error("tag source {0:?} is managed by gameplay")]
+    ReservedTagSource(crate::TagSource),
     #[error("gameplay arithmetic overflow")]
     Overflow,
     #[error("non-finite value")]

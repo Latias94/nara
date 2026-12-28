@@ -67,7 +67,7 @@ pub struct ResolvedHit {
     pub stagger: TickSpan,
     pub attacker_hitstop: TickSpan,
     pub target_hitstop: TickSpan,
-    pub effects: Vec<crate::EffectId>,
+    pub effects: std::sync::Arc<[crate::EffectId]>,
 }
 
 #[derive(Debug, Clone, Default, PartialEq, Eq)]

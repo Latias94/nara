@@ -9,6 +9,7 @@ fn publish(
     state: &mut GameplayState,
     output: Option<&mut GameplayTickOutput>,
 ) -> Result<(), GameplayError> {
+    check_state_budgets(&draft.state, draft.catalog, GameplayLimits::MAX)?;
     if draft.state != *state {
         sim::bump(&mut draft.state.revision)?;
     }
@@ -154,8 +155,28 @@ impl<'a> Draft<'a> {
             return Ok(None);
         }
         let start = now(self.state.sim_tick, actor, spec.clock);
-        let policy = spec.stacking.unwrap_or(StackingPolicy::Independent);
-        if policy != StackingPolicy::Independent
+        let policy = spec
+            .stacking
+            .as_ref()
+            .unwrap_or(&StackingPolicy::Independent);
+        if let StackingPolicy::ReplaceStrongest { group, strength } = policy {
+            // Exclusive groups are target-wide, independent of the applying actor or effect ID.
+            for incumbent in actor.effects.values() {
+                let old = self.effect_spec(&incumbent.effect_id)?;
+                if let Some(StackingPolicy::ReplaceStrongest {
+                    group: other,
+                    strength: prior,
+                }) = &old.stacking
+                    && other == group
+                {
+                    if prior >= strength {
+                        return Ok(Some(incumbent.instance_id));
+                    }
+                    self.detach(target, incumbent.instance_id)?;
+                    break;
+                }
+            }
+        } else if *policy != StackingPolicy::Independent
             && let Some(existing) = matching(actor, spec, source)
         {
             let active = self
@@ -169,19 +190,19 @@ impl<'a> Draft<'a> {
                     max,
                     refresh_duration,
                 } => {
-                    let added = active.stacks < max;
+                    let added = active.stacks < *max;
                     if added {
                         active.stacks = active
                             .stacks
                             .checked_add(1)
                             .ok_or(GameplayError::Overflow)?;
                     }
-                    (refresh_duration, added)
+                    (*refresh_duration, added)
                 }
                 StackingPolicy::RejectDuplicate => return Ok(None),
-                // Strength is immutable per EffectId in v1. Ties keep the incumbent.
-                StackingPolicy::ReplaceStrongest { .. } => return Ok(Some(existing)),
-                StackingPolicy::Independent => unreachable!(),
+                StackingPolicy::ReplaceStrongest { .. } | StackingPolicy::Independent => {
+                    unreachable!()
+                }
             };
             if refresh {
                 active.expires_at = expiry(start, spec.duration)?;
@@ -217,11 +238,12 @@ impl<'a> Draft<'a> {
             return Err(GameplayError::InvalidState);
         }
         for &tag in &spec.grants {
-            tags::grant(
+            tags::change(
                 catalog,
                 &mut actor.tags,
                 tag,
                 TagSource::Effect(instance_id),
+                true,
             )?;
         }
         self.output
@@ -250,12 +272,11 @@ impl<'a> Draft<'a> {
         let catalog = self.catalog;
         let actor = self.actor_mut(target)?;
         for &tag in &spec.grants {
-            tags::revoke(catalog, &mut actor.tags, tag, TagSource::Effect(id))?;
+            tags::change(catalog, &mut actor.tags, tag, TagSource::Effect(id), false)?;
         }
         self.output
             .events
             .push(GameplayEvent::EffectExpired(target, id));
-        self.recompute(target)?;
         Ok(effect)
     }
     fn follow_expiry(&mut self, effect: ActiveGameplayEffect) -> Result<(), GameplayError> {
@@ -270,6 +291,7 @@ impl<'a> Draft<'a> {
         id: EffectInstanceId,
     ) -> Result<(), GameplayError> {
         let old = self.detach(target, id)?;
+        self.recompute(target)?;
         self.follow_expiry(old)
     }
     pub(crate) fn expire_effects(&mut self) -> Result<(), GameplayError> {
@@ -288,6 +310,10 @@ impl<'a> Draft<'a> {
         let mut expired = Vec::new();
         for (actor, id) in due {
             expired.push(self.detach(actor, id)?);
+        }
+        let affected: std::collections::BTreeSet<_> = expired.iter().map(|e| e.target).collect();
+        for key in affected {
+            self.recompute(key)?;
         }
         for effect in expired {
             self.follow_expiry(effect)?;

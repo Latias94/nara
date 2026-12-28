@@ -66,7 +66,7 @@ fn query(rt: &mut RuntimeInstance, entity: EntityUuid) -> ObserveResponse {
 fn scene_provider_exposes_exact_status_and_bridge_rejects_mutation() {
     let mut app = App::new();
     let cat = catalog(&sword());
-    app.insert_resource(GameplayRuntime::new(cat))
+    app.insert_resource(GameplayRuntime::new(cat.clone()))
         .unwrap()
         .add_plugins((
             ComponentRegistryPlugin,
@@ -118,7 +118,7 @@ fn scene_provider_exposes_exact_status_and_bridge_rejects_mutation() {
     let mut rt = RuntimeInstance::start(app).unwrap();
     rt.drive(FixedTime::DEFAULT_TIMESTEP).unwrap();
     let before = rt.world().resource::<GameplayState>().clone();
-    let digest = simulation_digest(&before).unwrap();
+    let digest = simulation_digest(&before, &cat).unwrap();
     let observation = query(&mut rt, view);
     let items = observation.data["items"].as_array().unwrap();
     assert_eq!(items.len(), 1);
@@ -203,7 +203,7 @@ fn scene_provider_exposes_exact_status_and_bridge_rejects_mutation() {
                     Some(&project_status(&before))
                 );
                 assert_eq!(world.resource::<GameplayState>(), &before);
-                assert_eq!(simulation_digest(world.resource()).unwrap(), digest);
+                assert_eq!(simulation_digest(world.resource(), &cat).unwrap(), digest);
             }
         })
     })

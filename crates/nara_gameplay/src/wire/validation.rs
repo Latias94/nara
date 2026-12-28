@@ -211,7 +211,7 @@ fn effects(c: &GameplayCatalogSpec, keys: &[EffectId]) -> Result<()> {
 }
 
 // Kahn's algorithm avoids recursion even for a chain spanning the entire catalog.
-fn acyclic<T: Ord>(domain: &str, edges: BTreeMap<&T, Vec<&T>>) -> Result<()> {
+fn topological<'a, T: Ord>(domain: &str, edges: BTreeMap<&'a T, Vec<&'a T>>) -> Result<Vec<&'a T>> {
     let mut incoming: BTreeMap<_, usize> = edges.keys().map(|&k| (k, 0)).collect();
     for target in edges.values().flatten() {
         *incoming
@@ -222,9 +222,9 @@ fn acyclic<T: Ord>(domain: &str, edges: BTreeMap<&T, Vec<&T>>) -> Result<()> {
         .iter()
         .filter_map(|(&k, &n)| (n == 0).then_some(k))
         .collect();
-    let mut visited = 0;
+    let mut visited = Vec::new();
     while let Some(k) = ready.pop() {
-        visited += 1;
+        visited.push(k);
         for &next in &edges[k] {
             let n = incoming
                 .get_mut(next)
@@ -235,8 +235,48 @@ fn acyclic<T: Ord>(domain: &str, edges: BTreeMap<&T, Vec<&T>>) -> Result<()> {
             }
         }
     }
-    if visited != edges.len() {
+    if visited.len() != edges.len() {
         return Err(invalid(domain, "cyclic dependency"));
+    }
+    Ok(visited)
+}
+
+// Direct commands enter at zero. Points, hit reactions, interactions and deferred
+// expirations enter at one. Only instant expiration continues the current chain.
+fn reaction_depth(c: &GameplayCatalogSpec, order: Vec<&EffectId>) -> Result<()> {
+    let mut depths = BTreeMap::new();
+    for ability in &c.abilities {
+        for point in &ability.events {
+            if let PointEventKind::ApplyEffect(key) = &point.kind {
+                depths.insert(key, 1usize);
+            }
+        }
+        for window in &ability.windows {
+            if let WindowKind::Hitbox(h) = &window.kind {
+                for key in &h.damage.effects {
+                    depths.insert(key, 1);
+                }
+            }
+        }
+    }
+    for spec in &c.interactables {
+        for key in &spec.effects {
+            depths.insert(key, 1);
+        }
+    }
+    for key in order {
+        let depth = depths.get(key).copied().unwrap_or_default();
+        limit("reaction depth", depth, MAX.max_reaction_depth)?;
+        let spec = c.effect(key).ok_or(GameplayError::InvalidState)?;
+        let child = if spec.duration == EffectDuration::Instant {
+            depth + 1
+        } else {
+            1
+        };
+        for next in &spec.on_expire {
+            let slot = depths.entry(next).or_default();
+            *slot = (*slot).max(child);
+        }
     }
     Ok(())
 }
@@ -276,6 +316,9 @@ pub(crate) fn validate(c: &GameplayCatalogSpec) -> Result<()> {
         if !e.periodic.is_empty() && e.period.is_none() {
             return Err(invalid(e.id.as_str(), "missing period"));
         }
+        if let Some(StackingPolicy::ReplaceStrongest { group, .. }) = &e.stacking {
+            id("stacking group", group)?;
+        }
         query(c, &e.requires)?;
         for &t in &e.grants {
             reference("tag", &t.0.to_string(), c.tag(t))?;
@@ -289,7 +332,7 @@ pub(crate) fn validate(c: &GameplayCatalogSpec) -> Result<()> {
         effects(c, &e.on_expire)?;
         expiry.insert(&e.id, e.on_expire.iter().collect());
     }
-    acyclic("effect expiration", expiry)?;
+    reaction_depth(c, topological("effect expiration", expiry)?)?;
     let mut immediate = BTreeMap::new();
     for a in &c.abilities {
         validate_ability(c, a)?;
@@ -303,7 +346,7 @@ pub(crate) fn validate(c: &GameplayCatalogSpec) -> Result<()> {
                 .collect(),
         );
     }
-    acyclic("zero-tick combo", immediate)?;
+    topological("zero-tick combo", immediate)?;
     for i in &c.interactables {
         shape(i.volume)?;
         id("action", i.action_id.as_str())?;
@@ -360,6 +403,7 @@ fn validate_ability(c: &GameplayCatalogSpec, a: &AbilitySpec) -> Result<()> {
             WindowKind::Invuln | WindowKind::SuperArmor => {}
         }
     }
+    validate_pulses(a)?;
     for event in &a.events {
         if event.tick >= a.duration || !ordinals.insert(event.ordinal) {
             return Err(invalid(
@@ -382,6 +426,56 @@ fn validate_ability(c: &GameplayCatalogSpec, a: &AbilitySpec) -> Result<()> {
         id("action", t.action_id.as_str())?;
         reference("ability", t.target.as_str(), c.ability(&t.target))?;
         query(c, &t.requires)?;
+    }
+    Ok(())
+}
+
+// Pulse k occupies [start + k*p, min(end, start + (k+1)*p)). Solve the two
+// overlap inequalities for integer k without iterating an authored duration.
+fn common_pulse(a: &ActionWindow, p: u32, b: &ActionWindow, q: u32) -> bool {
+    let (a0, b0, p, q) = (
+        i64::from(a.start.0),
+        i64::from(b.start.0),
+        i64::from(p),
+        i64::from(q),
+    );
+    let last = i64::from(a.end.0.min(b.end.0)) - 1;
+    if last < a0.max(b0) {
+        return false;
+    }
+    let k_max = ((last - a0) / p).min((last - b0) / q);
+    // -p < (a0-b0) + k*(p-q) < q. Each step is smaller than this open interval.
+    let first = a0 - b0;
+    let final_gap = first + k_max * (p - q);
+    first.min(final_gap) < q && first.max(final_gap) > -p
+}
+fn validate_pulses(ability: &AbilitySpec) -> Result<()> {
+    let mut boxes: Vec<_> = ability
+        .windows
+        .iter()
+        .filter_map(|w| match &w.kind {
+            WindowKind::Hitbox(h) => Some((
+                h.group,
+                w,
+                h.pulse_interval.map_or(u32::MAX, NonZeroTickSpan::get),
+                &h.damage,
+            )),
+            _ => None,
+        })
+        .collect();
+    boxes.sort_unstable_by_key(|(g, w, _, _)| (*g, w.start, w.ordinal));
+    for (i, &(group, w, p, damage)) in boxes.iter().enumerate() {
+        for &(other, v, q, payload) in &boxes[i + 1..] {
+            if other != group || v.start >= w.end {
+                break;
+            }
+            if payload != damage && common_pulse(w, p, v, q) {
+                return Err(invalid(
+                    ability.id.as_str(),
+                    "conflicting damage for a shared hit pulse",
+                ));
+            }
+        }
     }
     Ok(())
 }
