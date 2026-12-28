@@ -41,6 +41,27 @@ pub(super) struct Call {
 }
 
 impl Call {
+    // Charge allocation capacity, including the backing array and a conservative
+    // per-entry tree node allowance for sparsely populated JSON objects.
+    pub(super) fn retained_bytes(&self) -> usize {
+        fn heap(value: &Value) -> usize {
+            match value {
+                Value::String(s) => s.capacity(),
+                Value::Array(a) => {
+                    a.capacity() * size_of::<Value>() + a.iter().map(heap).sum::<usize>()
+                }
+                Value::Object(o) => o
+                    .iter()
+                    .map(|(key, value)| 1024 + key.capacity() + heap(value))
+                    .sum(),
+                _ => 0,
+            }
+        }
+        size_of::<Self>()
+            + self.method.capacity()
+            + self.id.iter().chain(&self.params).map(heap).sum::<usize>()
+    }
+
     pub(super) fn parse(message: Value) -> Result<Self, RpcError> {
         let invalid = || RpcError::new(-32600, "Invalid request");
         let Value::Object(mut message) = message else {

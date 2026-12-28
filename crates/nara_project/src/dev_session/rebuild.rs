@@ -11,6 +11,8 @@ use nara_dev_protocol::rebuild::{
     ReplayExecutionMode, StageLatencyTracker, StageTimingMs,
 };
 use serde_json::json;
+pub use staging::CleanupGuard;
+pub(super) use staging::Generation;
 use std::{
     path::{Path, PathBuf},
     time::Instant,
@@ -34,7 +36,6 @@ pub struct HandoverOutcome {
 
 pub struct CandidateRebuildCoordinator {
     active: DevSession,
-    slot: staging::Generation,
     spec: DevSessionSpec,
     generation: u64,
     tracker: StageLatencyTracker,
@@ -51,21 +52,21 @@ impl CandidateRebuildCoordinator {
         let active = (|| -> Result<_, DevSessionError> {
             #[cfg(windows)]
             staging::check_image(&spec.executable)?;
-            let mut active = DevSession::spawn(spec.clone())?;
+            let mut pending = DevSession::spawn_process(spec.clone())?;
+            pending.0.generation = Some(slot);
+            let mut active = pending.wait_ready(spec.startup_timeout)?;
             active.acquire_mutation_lease("nara-cli")?;
             Ok(active)
         })();
         let active = match active {
             Ok(a) => a,
             Err(e) => {
-                drop(slot);
                 staging::remove(&root, generation);
                 return Err(e);
             }
         };
         Ok(Self {
             active,
-            slot,
             spec,
             generation,
             tracker: Default::default(),
@@ -85,14 +86,12 @@ impl CandidateRebuildCoordinator {
     pub fn stop_and_cleanup(self) -> Result<(), DevSessionError> {
         let Self {
             mut active,
-            slot,
             generation,
             spec,
             ..
         } = self;
         let result = active.stop();
         drop(active);
-        drop(slot);
         staging::remove(&staging::root(&spec.working_dir)?, generation);
         result.map(drop)
     }
@@ -169,12 +168,14 @@ impl CandidateRebuildCoordinator {
             let pending = attempt.run(Stage::LaunchCandidate, || {
                 #[cfg(windows)]
                 staging::check_image(&spec.executable)?;
-                DevSession::spawn_process(spec)
+                let mut pending = DevSession::spawn_process(spec)?;
+                pending.0.generation = Some(slot);
+                Ok::<_, DevSessionError>(pending)
             })?;
             check(&mut stop)?;
             let (mut candidate, epoch) =
                 attempt.run(Stage::HandshakeReady, || -> Result<_, DevSessionError> {
-                    let mut candidate = pending.wait_ready(timeout)?;
+                    let mut candidate = pending.wait_ready_cancellable(timeout, &mut stop)?;
                     candidate.acquire_mutation_lease("nara-cli")?;
                     let ready = candidate.readiness()?;
                     let start = candidate.observe_state()?.stamp;
@@ -210,7 +211,6 @@ impl CandidateRebuildCoordinator {
                     }
                     check(&mut stop)?;
                     let previous = std::mem::replace(&mut self.active, candidate);
-                    self.slot = slot;
                     self.spec.executable = path;
                     self.generation = n;
                     active_epoch = Some(epoch.to_string());

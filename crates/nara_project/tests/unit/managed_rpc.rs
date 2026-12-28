@@ -122,6 +122,14 @@ fn managed_peer() {
                 .send_frame(event.into_frame(frame.sequence))
                 .unwrap();
             if stop {
+                if Path::new("hold-stop").exists() {
+                    fs::write("retiring", "").unwrap();
+                    let deadline = Instant::now() + Duration::from_secs(5);
+                    while !Path::new("exit").exists() {
+                        assert!(Instant::now() < deadline);
+                        thread::yield_now();
+                    }
+                }
                 fs::write("stopped", "").unwrap();
                 peer.flush(Duration::from_secs(1)).unwrap();
                 return;
@@ -150,6 +158,10 @@ fn managed_peer() {
                     data,
                 })
             }
+            SessionRpcRequest::Observe(q) if q.view == ObserveView::Status => {
+                fs::write("observing", "").unwrap();
+                continue;
+            }
             SessionRpcRequest::Observe(q) if q.view == ObserveView::Ai => {
                 SessionRpcResponse::Observe(ObserveResponse {
                     stamp,
@@ -171,6 +183,13 @@ fn managed_peer() {
                     data: json!({"hero":1}),
                 })
             }
+            SessionRpcRequest::Run(RunRequest {
+                op: RunOp::Action { action_id, .. },
+                ..
+            }) if action_id == "reject" => SessionRpcResponse::Error {
+                code: "invalid_run:spoof".into(),
+                message: "fence_mismatch: private runtime details".into(),
+            },
             SessionRpcRequest::Run(q) => {
                 assert_eq!(q.lease_id, 8);
                 if matches!(q.op, RunOp::StepFixed { .. }) {
@@ -207,6 +226,19 @@ fn managed_peer() {
                     renderer_generation: Some(9),
                     output_frame_index: Some(10),
                 })
+            }
+            SessionRpcRequest::Checkpoint(CheckpointRequest {
+                op:
+                    CheckpointOp::Rollback { checkpoint_id: 99 }
+                    | CheckpointOp::Drop { checkpoint_id: 99 },
+                ..
+            })
+            | SessionRpcRequest::Patch(PatchRequest {
+                op: PatchOp::FieldRevert { .. },
+                ..
+            }) => {
+                fs::write("waiting", "").unwrap();
+                continue;
             }
             SessionRpcRequest::Checkpoint(q) => {
                 SessionRpcResponse::Checkpoint(CheckpointResponse {
@@ -486,6 +518,24 @@ fn pending_run_and_sync_serve_fast_controls_and_never_restore_stopped_games() {
         editor_ipc: false,
     };
     for (name, args, op, race) in [
+        (
+            "nara_patch",
+            json!({"op":"field_revert","key":{"session_epoch":1,"caller_id":2,"op_id":5},"target_operation":{"session_epoch":1,"caller_id":2,"op_id":4}}),
+            "cancel",
+            false,
+        ),
+        (
+            "nara_checkpoint",
+            json!({"op":"rollback","checkpoint_id":99}),
+            "stop",
+            false,
+        ),
+        (
+            "nara_checkpoint",
+            json!({"op":"drop","checkpoint_id":99}),
+            "cancel",
+            false,
+        ),
         (
             "nara_run",
             json!({"op":"step_fixed","ticks":500}),
@@ -785,4 +835,122 @@ fn perf_wire_preserves_compact_network_with_max_escaped_id() {
     assert_eq!(network["local_tick"], 360);
     assert!(network.get("peers").is_none());
     assert!(network.get("components").is_none());
+}
+
+#[test]
+fn repeated_stop_tracks_the_process_even_after_public_cancellation() {
+    let root = tempfile::tempdir().unwrap();
+    let options = McpOptions {
+        trusted: true,
+        editor_ipc: false,
+    };
+    let mut session = managed(root.path(), &options);
+    fs::write(root.path().join("hold-stop"), "").unwrap();
+    let output = session.session_action(json!({"op":"stop"}));
+    let id = output.value["op_id"].as_str().unwrap();
+    let deadline = Instant::now() + Duration::from_secs(2);
+    while !root.path().join("retiring").exists() {
+        assert!(Instant::now() < deadline);
+        thread::yield_now();
+    }
+    let again = session.session_action(json!({"op":"stop"}));
+    assert_eq!(again.value["state"], "stopping");
+    let status = session.session_action(json!({"op":"status", "op_id":id}));
+    assert_eq!(status.value["ops"][0]["state"], "cancelled");
+    assert_eq!(status.value["state"], "stopping");
+    fs::write(root.path().join("exit"), "").unwrap();
+    assert!(session.ops.wait_all(Duration::from_secs(4)));
+    assert!(root.path().join("stopped").exists());
+    assert_eq!(
+        session.session_action(json!({"op":"status"})).value["state"],
+        "inactive"
+    );
+}
+
+#[test]
+fn status_does_not_wait_for_writer_or_runtime_and_shutdown_tracks_editor_poll() {
+    let root = tempfile::tempdir().unwrap();
+    let options = McpOptions {
+        trusted: true,
+        editor_ipc: false,
+    };
+    let mut session = managed(root.path(), &options);
+    let path = session.spool.file_path().unwrap();
+    let lock = fs::File::open(path.with_file_name(format!(
+        "{}.lock",
+        path.file_name().unwrap().to_str().unwrap()
+    )))
+    .unwrap();
+    lock.try_lock().unwrap();
+    let start = Instant::now();
+    assert_eq!(
+        session.session_action(json!({"op":"status"})).value["state"],
+        "running"
+    );
+    assert!(start.elapsed() < Duration::from_secs(1));
+    drop(lock);
+    let (release, held) = mpsc::channel();
+    session.managed.editor_poll = Some(thread::spawn(move || {
+        let _ = held.recv();
+        Value::Null
+    }));
+    let result = session.shutdown_until(None, Instant::now() + Duration::from_millis(250));
+    release.send(()).unwrap();
+    assert_eq!(result.unwrap_err().kind(), io::ErrorKind::TimedOut);
+    assert!(session.shutdown.load(Ordering::Acquire));
+    assert!(session.ops.wait_all(Duration::from_secs(4)));
+}
+
+#[test]
+fn async_checkpoint_cancellation_cannot_restore_the_dead_generation() {
+    let root = tempfile::tempdir().unwrap();
+    let options = McpOptions {
+        trusted: true,
+        editor_ipc: false,
+    };
+    let mut session = managed(root.path(), &options);
+    let cancelled = AtomicBool::default();
+    let request = session.call_tool(
+        Tool::Checkpoint,
+        json!({"async":true,"op":"drop","checkpoint_id":99}),
+        &ToolControl::new(&cancelled, TOOL_TIMEOUT),
+    );
+    let id = request.value["op_id"].as_str().unwrap();
+    let deadline = Instant::now() + Duration::from_secs(4);
+    while !root.path().join("waiting").exists() {
+        assert!(Instant::now() < deadline);
+        thread::yield_now();
+    }
+    let result = session.session_action(json!({"op":"cancel","op_id":id}));
+    assert_eq!(result.value["state"], "stopping");
+    assert!(session.ops.wait_all(Duration::from_secs(4)));
+    assert!(root.path().join("stopped").exists());
+    assert_eq!(
+        session.session_action(json!({"op":"status"})).value["state"],
+        "inactive"
+    );
+}
+
+#[test]
+fn protected_rejections_match_the_whole_code_and_keep_the_session_live() {
+    let root = tempfile::tempdir().unwrap();
+    let options = McpOptions {
+        trusted: true,
+        editor_ipc: false,
+    };
+    let mut session = managed(root.path(), &options);
+    let cancelled = AtomicBool::default();
+    let control = ToolControl::new(&cancelled, TOOL_TIMEOUT);
+    let result = session.call_tool(
+        Tool::Run,
+        json!({"op":"action","action_id":"reject"}),
+        &control,
+    );
+    assert_eq!(result.value["diagnostics"][0]["code"], "request_rejected");
+    assert!(!result.value.to_string().contains("private runtime details"));
+    assert!(
+        session
+            .call_tool(Tool::Run, json!({"op":"input","inputs":[]}), &control)
+            .ok
+    );
 }

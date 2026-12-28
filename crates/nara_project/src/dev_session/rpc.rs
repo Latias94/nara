@@ -1,17 +1,13 @@
 use super::{
-    CONTROL_TIMEOUT, DevSession, DevSessionError,
-    events::{EventSpool, EventStamp},
+    CONTROL_TIMEOUT, DevSession, DevSessionError, RequestPolicy,
+    events::{EventRecord, EventSpool, now_epoch_ms},
 };
 use nara_dev_protocol::{
     dev_channel::{DevChannelFrame, DevFrameKind, TOPIC_EVENTS, TOPIC_SESSION_RPC},
     session_rpc::*,
 };
 use serde_json::{Value, json};
-use std::{
-    collections::VecDeque,
-    io,
-    time::{Duration, Instant},
-};
+use std::{collections::VecDeque, io, time::Duration};
 
 const EVENT_CAPACITY: usize = 256;
 const RUN_TIMEOUT: Duration = Duration::from_secs(60);
@@ -77,17 +73,45 @@ impl Inbox {
 }
 
 impl DevSession {
-    pub fn observe_state(&mut self) -> Result<ObserveResponse, DevSessionError> {
-        self.observe(ObserveRequest {
+    #[cfg(feature = "replay")]
+    pub(crate) fn poll_status(&mut self) -> Result<ObserveResponse, DevSessionError> {
+        let request = ObserveRequest {
             view: ObserveView::Status,
             filter: ObserveFilter::default(),
             fence: None,
             max_bytes: None,
-        })
+        };
+        match self.rpc(
+            SessionRpcRequest::Observe(request),
+            Duration::from_millis(150),
+            || false,
+        )? {
+            SessionRpcResponse::Observe(response) => Ok(response),
+            _ => Err(wrong_reply()),
+        }
     }
 
-    fn lease(&mut self) -> Result<u64, DevSessionError> {
-        self.reconcile_lease(CONTROL_TIMEOUT)?;
+    pub fn observe_state(&mut self) -> Result<ObserveResponse, DevSessionError> {
+        self.observe_state_cancellable(|| false)
+    }
+
+    pub(crate) fn observe_state_cancellable(
+        &mut self,
+        cancel: impl Fn() -> bool,
+    ) -> Result<ObserveResponse, DevSessionError> {
+        self.observe_cancellable(
+            ObserveRequest {
+                view: ObserveView::Status,
+                filter: ObserveFilter::default(),
+                fence: None,
+                max_bytes: None,
+            },
+            cancel,
+        )
+    }
+
+    fn lease(&mut self, cancel: &impl Fn() -> bool) -> Result<u64, DevSessionError> {
+        self.reconcile_cancellable(CONTROL_TIMEOUT, cancel)?;
         self.lease_id.ok_or(DevSessionError::LeaseRequired)
     }
 
@@ -97,36 +121,46 @@ impl DevSession {
         timeout: Duration,
         cancel: impl Fn() -> bool,
     ) -> Result<SessionRpcResponse, DevSessionError> {
-        if self.process.is_none() {
-            return Err(DevSessionError::Closed);
-        }
-        let start = Instant::now();
+        use SessionRpcRequest as Q;
+        use SessionRpcResponse as R;
+        let policy = match &request {
+            Q::Observe(_)
+            | Q::Checkpoint(CheckpointRequest {
+                op: CheckpointOp::Capabilities,
+                ..
+            })
+            | Q::Patch(PatchRequest {
+                op: PatchOp::LookupOp { .. },
+                ..
+            }) => RequestPolicy::Observation,
+            Q::Sync(_) => RequestPolicy::Replayable,
+            // Even keyed writes require a receipt. Retire rather than assume replay succeeded.
+            Q::Run(_) | Q::Patch(_) | Q::Checkpoint(_) => RequestPolicy::UncertainMutation,
+        };
         let frame = wire::encode_request(&request)
             .map_err(|e| DevSessionError::InvalidSpec(e.to_string()))?;
-        let mut seq = None;
-        loop {
-            if cancel() {
-                let _ = self.stop();
-                return Err(DevSessionError::Cancelled);
+        self.exchange(frame, policy, timeout, cancel, |session, seq| {
+            session.receive(None, Some(seq))?;
+            let Some(reply) = session.inbox.reply.take() else {
+                return Ok(None);
+            };
+            let response = reply?;
+            if let R::Error { code, message } = response {
+                return Err(DevSessionError::RuntimeRejected { code, message });
             }
-            if seq.is_none() {
-                match self.channel.send_frame(frame.clone()) {
-                    Ok(id) => seq = Some(id),
-                    Err(e) if e.kind() == io::ErrorKind::WouldBlock => (),
-                    Err(e) => return Err(e.into()),
-                }
+            if matches!(
+                (&request, &response),
+                (Q::Run(_), R::Run(_))
+                    | (Q::Patch(_), R::Patch(_))
+                    | (Q::Observe(_), R::Observe(_))
+                    | (Q::Checkpoint(_), R::Checkpoint(_))
+                    | (Q::Sync(_), R::Sync(_))
+            ) {
+                Ok(Some(response))
+            } else {
+                Err(wrong_reply())
             }
-            self.receive(None, seq)?;
-            if let Some(reply) = self.inbox.reply.take() {
-                return match reply? {
-                    SessionRpcResponse::Error { code, message } => {
-                        Err(DevSessionError::Rejected(format!("{code}: {message}")))
-                    }
-                    response => Ok(response),
-                };
-            }
-            self.wait_control(start, timeout)?;
-        }
+        })
     }
 
     pub fn observe(&mut self, request: ObserveRequest) -> Result<ObserveResponse, DevSessionError> {
@@ -187,29 +221,31 @@ impl DevSession {
         timeout: Duration,
         cancel: impl Fn() -> bool,
     ) -> Result<RunResponse, DevSessionError> {
-        let lease_id = self.lease()?;
+        let lease_id = self.lease(&cancel)?;
         match self.rpc(
             SessionRpcRequest::Run(RunRequest { lease_id, op }),
             timeout,
             cancel,
-        ) {
-            Ok(SessionRpcResponse::Run(response)) => Ok(response),
-            Ok(_) => Err(wrong_reply()),
-            Err(error @ DevSessionError::ControlTimedOut) => {
-                // A batch may still be advancing ticks, even if its receipt never arrived.
-                let _ = self.stop();
-                Err(error)
-            }
-            Err(error) => Err(error),
+        )? {
+            SessionRpcResponse::Run(response) => Ok(response),
+            _ => Err(wrong_reply()),
         }
     }
 
     pub fn patch(&mut self, op: PatchOp) -> Result<PatchResponse, DevSessionError> {
-        let lease_id = self.lease()?;
+        self.patch_cancellable(op, || false)
+    }
+
+    pub fn patch_cancellable(
+        &mut self,
+        op: PatchOp,
+        cancel: impl Fn() -> bool,
+    ) -> Result<PatchResponse, DevSessionError> {
+        let lease_id = self.lease(&cancel)?;
         match self.rpc(
             SessionRpcRequest::Patch(PatchRequest { lease_id, op }),
             CONTROL_TIMEOUT,
-            || false,
+            cancel,
         )? {
             SessionRpcResponse::Patch(response) => Ok(response),
             _ => Err(wrong_reply()),
@@ -232,7 +268,7 @@ impl DevSession {
         timeout: Duration,
         cancel: impl Fn() -> bool,
     ) -> Result<ReloadSyncReceipt, DevSessionError> {
-        let lease_id = self.lease()?;
+        let lease_id = self.lease(&cancel)?;
         let timeout_ms = Some(timeout.as_millis().try_into().map_err(|_| {
             DevSessionError::InvalidSpec("timeout exceeds u64 milliseconds".into())
         })?);
@@ -254,15 +290,23 @@ impl DevSession {
     }
 
     pub fn checkpoint(&mut self, op: CheckpointOp) -> Result<CheckpointResponse, DevSessionError> {
+        self.checkpoint_cancellable(op, || false)
+    }
+
+    pub fn checkpoint_cancellable(
+        &mut self,
+        op: CheckpointOp,
+        cancel: impl Fn() -> bool,
+    ) -> Result<CheckpointResponse, DevSessionError> {
         let lease_id = if op == CheckpointOp::Capabilities {
             None
         } else {
-            Some(self.lease()?)
+            Some(self.lease(&cancel)?)
         };
         match self.rpc(
             SessionRpcRequest::Checkpoint(CheckpointRequest { lease_id, op }),
             CONTROL_TIMEOUT,
-            || false,
+            cancel,
         )? {
             SessionRpcResponse::Checkpoint(response) => Ok(response),
             _ => Err(wrong_reply()),
@@ -271,40 +315,36 @@ impl DevSession {
 
     /// Flush queued and immediately available events, including those preceding EOF.
     pub fn drain_events(&mut self, spool: &EventSpool) -> Result<usize, DevSessionError> {
-        let mut count = 0;
+        let mut records = Vec::new();
+        let mut result = Ok(None);
         for _ in 0..=EVENT_CAPACITY / 16 {
-            let result = self.receive(None, None);
-            let dropped = self.channel.dropped_non_control_frames();
-            spool.record_external_drops(
-                dropped
-                    .saturating_sub(self.inbox.channel_drops)
-                    .saturating_add(std::mem::take(&mut self.inbox.local_drops)),
-            );
-            self.inbox.channel_drops = dropped;
+            result = self.receive(None, None);
             let n = self.inbox.events.len();
-            for event in self.inbox.events.drain(..) {
-                let stamp = EventStamp {
-                    session_epoch: event.session_epoch,
-                    fixed_tick: event.fixed_tick,
-                    frame_index: event.frame_index,
-                    scene_revision: event.scene_revision,
-                };
-                spool.push(
-                    event.channel,
-                    event.level,
-                    &stamp,
-                    event.code,
-                    event.message,
-                    event.data_json,
-                );
-            }
-            count += n;
-            result?;
-            if n < 16 {
+            records.extend(self.inbox.events.drain(..).map(|event| EventRecord {
+                seq: 0,
+                timestamp_ms: now_epoch_ms(),
+                truncated: false,
+                session_epoch: event.session_epoch,
+                fixed_tick: event.fixed_tick,
+                frame_index: event.frame_index,
+                scene_revision: event.scene_revision,
+                channel: event.channel,
+                level: event.level,
+                code: event.code,
+                message: event.message,
+                data_json: event.data_json,
+            }));
+            if result.is_err() || n < 16 {
                 break;
             }
         }
-        Ok(count)
+        let dropped = self.channel.dropped_non_control_frames();
+        let losses = dropped
+            .saturating_sub(self.inbox.channel_drops)
+            .saturating_add(std::mem::take(&mut self.inbox.local_drops));
+        self.inbox.channel_drops = dropped;
+        spool.append_batch(&mut records, losses);
+        result.map(|_| records.len())
     }
 }
 fn wrong_reply() -> DevSessionError {
@@ -497,14 +537,16 @@ impl DevSession {
                 SessionRpcResponse::Observe(self.observe_cancellable(*req, cancel)?)
             }
             Command::Run(op) => SessionRpcResponse::Run(self.run_op_cancellable(op, cancel)?),
-            Command::Patch(op) => SessionRpcResponse::Patch(self.patch(op)?),
+            Command::Patch(op) => SessionRpcResponse::Patch(self.patch_cancellable(op, cancel)?),
             Command::Sync(req) => SessionRpcResponse::Sync(self.sync_cancellable(
                 req.stage,
                 req.paths,
                 Duration::from_millis(req.timeout_ms.unwrap_or(5000)),
                 cancel,
             )?),
-            Command::Checkpoint(op) => SessionRpcResponse::Checkpoint(self.checkpoint(op)?),
+            Command::Checkpoint(op) => {
+                SessionRpcResponse::Checkpoint(self.checkpoint_cancellable(op, cancel)?)
+            }
         };
         Ok(classify_response(&response))
     }

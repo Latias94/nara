@@ -36,6 +36,7 @@ pub struct BackgroundOpStatus {
     pub kind: String,
     pub state: BackgroundOpState,
     pub started_ms: u64,
+    /// Cancellation is visible immediately. Only worker completion sets this timestamp.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub finished_ms: Option<u64>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -51,13 +52,27 @@ pub struct BackgroundOpStatus {
 struct OpEntry {
     status: BackgroundOpStatus,
     cancel: Arc<AtomicBool>,
-    result: Option<Value>,
+}
+
+impl OpEntry {
+    fn request_cancel(&mut self) -> bool {
+        if self.status.state != BackgroundOpState::Running {
+            return false;
+        }
+        self.cancel.store(true, Ordering::Release);
+        self.status.state = BackgroundOpState::Cancelled;
+        true
+    }
+
+    fn worker_completed(&self) -> bool {
+        self.status.finished_ms.is_some()
+    }
 }
 
 struct StoredReport {
     revision: String,
     total_bytes: usize,
-    payload: Vec<u8>,
+    payload: Arc<[u8]>,
     from_op: bool,
 }
 
@@ -80,6 +95,14 @@ struct ManagerState {
     active_workers: usize,
     pending_spawns: usize,
     handles: Vec<thread::JoinHandle<()>>,
+}
+
+impl ManagerState {
+    fn insert_report(&mut self, id: String, report: StoredReport) -> String {
+        self.reports.insert(id.clone(), report);
+        self.report_order.push_back(id.clone());
+        id
+    }
 }
 
 /// Coordinates non-blocking slow operations (`build`, `sync`, `capture`, `verify`) and
@@ -175,7 +198,6 @@ impl BackgroundOpManager {
                 OpEntry {
                     status: status.clone(),
                     cancel: Arc::clone(&cancel),
-                    result: None,
                 },
             );
             state.op_order.push_back(op_id.clone());
@@ -208,10 +230,7 @@ impl BackgroundOpManager {
                     Err(val) => (false, val),
                 };
                 let revision = manager.next_revision();
-                let report_id = manager.store_report_with_origin(&payload, &revision, true);
-                let report_unavailable_reason = report_id
-                    .is_none()
-                    .then(|| "report exceeded 8 MiB storage limit".to_owned());
+                let report = manager.prepare_report(&payload, revision.clone(), true);
                 let summary = payload
                     .get("summary")
                     .and_then(Value::as_str)
@@ -220,6 +239,7 @@ impl BackgroundOpManager {
                 // Perform terminal state check and transition atomically under one lock so
                 // a late worker completion can never overwrite a Cancelled terminal state.
                 let mut state = manager.state.lock().unwrap_or_else(|e| e.into_inner());
+                let report_id = report.map(|(id, report)| state.insert_report(id, report));
                 if let Some(entry) = state.ops.get_mut(&worker_op_id) {
                     let already_cancelled = entry.status.state == BackgroundOpState::Cancelled
                         || entry.cancel.load(Ordering::Acquire);
@@ -231,19 +251,19 @@ impl BackgroundOpManager {
                         } else {
                             BackgroundOpState::Failed
                         };
-                        entry.status.finished_ms = Some(now_epoch_ms());
                     }
+                    entry.status.finished_ms = Some(now_epoch_ms());
                     entry.status.report_id = report_id.clone();
                     entry.status.report_revision = report_id.as_ref().map(|_| revision);
-                    entry.status.report_unavailable_reason = report_unavailable_reason;
+                    entry.status.report_unavailable_reason = report_id
+                        .is_none()
+                        .then(|| "report exceeded 8 MiB storage limit".to_owned());
                     if entry.status.summary.is_none() {
                         entry.status.summary = summary;
                     }
-                    if report_id.is_none() {
-                        entry.result = None;
-                    }
-                    evict_old_ops(&mut state);
                 }
+                evict_old_ops(&mut state);
+                evict_old_reports(&mut state);
             });
 
         match spawn_result {
@@ -302,20 +322,28 @@ impl BackgroundOpManager {
                 (false, take_finished_handles(&mut state.handles))
             }
         };
-        for handle in handles {
-            let _ = handle.join();
+        let mut clean = all_exited;
+        let mut remaining_handles = handles.into_iter();
+        while let Some(handle) = remaining_handles.next() {
+            while !handle.is_finished() {
+                let remaining = deadline.saturating_duration_since(Instant::now());
+                if remaining.is_zero() {
+                    let mut state = self.state.lock().unwrap_or_else(|e| e.into_inner());
+                    state.handles.push(handle);
+                    state.handles.extend(remaining_handles);
+                    return false;
+                }
+                thread::sleep(remaining.min(Duration::from_millis(1)));
+            }
+            clean &= handle.join().is_ok();
         }
-        all_exited
+        clean
     }
 
     pub fn cancel(&self, op_id: &str) -> Option<BackgroundOpStatus> {
         let mut state = self.state.lock().unwrap_or_else(|e| e.into_inner());
         let entry = state.ops.get_mut(op_id)?;
-        entry.cancel.store(true, Ordering::Release);
-        if entry.status.state == BackgroundOpState::Running {
-            entry.status.state = BackgroundOpState::Cancelled;
-            entry.status.finished_ms = Some(now_epoch_ms());
-        }
+        entry.request_cancel();
         Some(entry.status.clone())
     }
 
@@ -323,10 +351,7 @@ impl BackgroundOpManager {
         let mut state = self.state.lock().unwrap_or_else(|e| e.into_inner());
         let mut cancelled = Vec::new();
         for entry in state.ops.values_mut() {
-            if entry.status.state == BackgroundOpState::Running {
-                entry.cancel.store(true, Ordering::Release);
-                entry.status.state = BackgroundOpState::Cancelled;
-                entry.status.finished_ms = Some(now_epoch_ms());
+            if entry.request_cancel() {
                 cancelled.push(entry.status.clone());
             }
         }
@@ -341,12 +366,10 @@ impl BackgroundOpManager {
     pub fn result(&self, op_id: &str) -> Option<Value> {
         let state = self.state.lock().unwrap_or_else(|e| e.into_inner());
         let entry = state.ops.get(op_id)?;
-        if let Some(result) = &entry.result {
-            return Some(result.clone());
-        }
         let report_id = entry.status.report_id.as_deref()?;
-        let stored = state.reports.get(report_id)?;
-        serde_json::from_slice(&stored.payload).ok()
+        let payload = state.reports.get(report_id)?.payload.clone();
+        drop(state);
+        serde_json::from_slice(&payload).ok()
     }
 
     pub fn list_ops(&self) -> Vec<BackgroundOpStatus> {
@@ -356,34 +379,34 @@ impl BackgroundOpManager {
 
     /// Persists an immutable JSON report snapshot for revision-pinned paginated reads.
     pub fn store_report(&self, value: &Value, revision: impl Into<String>) -> Option<String> {
-        self.store_report_with_origin(value, revision, false)
+        let (id, report) = self.prepare_report(value, revision.into(), false)?;
+        let mut state = self.state.lock().unwrap_or_else(|e| e.into_inner());
+        let id = state.insert_report(id, report);
+        evict_old_reports(&mut state);
+        Some(id)
     }
 
-    fn store_report_with_origin(
+    fn prepare_report(
         &self,
         value: &Value,
-        revision: impl Into<String>,
+        revision: String,
         from_op: bool,
-    ) -> Option<String> {
+    ) -> Option<(String, StoredReport)> {
         let encoded = serde_json::to_vec(value).ok()?;
         if encoded.len() > MAX_SINGLE_REPORT_BYTES {
             return None;
         }
         let id_num = self.seq.fetch_add(1, Ordering::Relaxed);
         let report_id = format!("rpt-{}-{id_num:06}", self.session_tag);
-        let mut state = self.state.lock().unwrap_or_else(|e| e.into_inner());
-        state.reports.insert(
-            report_id.clone(),
+        Some((
+            report_id,
             StoredReport {
-                revision: revision.into(),
+                revision,
                 total_bytes: encoded.len(),
-                payload: encoded,
+                payload: encoded.into(),
                 from_op,
             },
-        );
-        state.report_order.push_back(report_id.clone());
-        evict_old_reports(&mut state);
-        Some(report_id)
+        ))
     }
 
     /// Reads a UTF-8 safe byte slice of a stored immutable report pinned to `expected_revision`.
@@ -452,12 +475,11 @@ fn clamp_char_boundary(text: &str, mut index: usize) -> usize {
 
 fn evict_old_ops(state: &mut ManagerState) {
     while state.op_order.len() > MAX_RETAINED_OPS {
-        let Some(pos) = state.op_order.iter().position(|id| {
-            state
-                .ops
-                .get(id)
-                .is_none_or(|entry| entry.status.state != BackgroundOpState::Running)
-        }) else {
+        let Some(pos) = state
+            .op_order
+            .iter()
+            .position(|id| state.ops.get(id).is_none_or(OpEntry::worker_completed))
+        else {
             break;
         };
         if let Some(oldest) = state.op_order.remove(pos) {
@@ -514,4 +536,50 @@ fn now_epoch_ms() -> u64 {
     SystemTime::now()
         .duration_since(UNIX_EPOCH)
         .map_or(0, |duration| duration.as_millis() as u64)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn cancelled_worker_survives_history_pressure_and_publishes_a_consistent_report() {
+        let ops = BackgroundOpManager::new();
+        let (release, held) = std::sync::mpsc::channel();
+        let id = ops
+            .spawn("hold", move |_| {
+                held.recv_timeout(Duration::from_secs(10)).unwrap();
+                Ok(json!({"done":true}))
+            })
+            .op_id;
+        let status = ops.cancel(&id).unwrap();
+        assert_eq!(status.state, BackgroundOpState::Cancelled);
+        assert!(status.finished_ms.is_none());
+        for _ in 0..MAX_RETAINED_OPS {
+            ops.spawn("short", |_| Ok(Value::Null));
+        }
+        let deadline = Instant::now() + Duration::from_secs(8);
+        while ops
+            .list_ops()
+            .iter()
+            .any(|op| op.state == BackgroundOpState::Running)
+        {
+            assert!(Instant::now() < deadline);
+            thread::yield_now();
+        }
+        assert!(ops.status(&id).is_some());
+        release.send(()).unwrap();
+        for _ in 0..=MAX_RETAINED_REPORTS {
+            ops.store_report(&Value::Null, ops.next_revision()).unwrap();
+        }
+        assert!(ops.wait_all(Duration::from_secs(5)));
+        let status = ops.status(&id).unwrap();
+        assert!(status.finished_ms.is_some());
+        assert_eq!(status.state, BackgroundOpState::Cancelled);
+        assert!(status.report_id.is_some());
+        assert_eq!(
+            ops.result(&id).is_none(),
+            status.report_unavailable_reason.is_some()
+        );
+    }
 }

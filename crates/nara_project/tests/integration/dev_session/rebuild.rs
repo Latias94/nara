@@ -187,3 +187,37 @@ fn advanced_session_requires_coverage_before_compile_and_explicit_reset() {
     owner.stop_and_cleanup().unwrap();
     assert!(!path.parent().unwrap().exists());
 }
+
+#[test]
+fn cutover_protects_the_previous_generation_until_process_exit() {
+    use nara_project::dev_session::rebuild::CleanupGuard;
+    let dir = tempfile::tempdir().unwrap();
+    let root = dir.path();
+    let mut owner =
+        CandidateRebuildCoordinator::start(spec(root), EventSpool::in_memory(16)).unwrap();
+    let lease = owner.executable().with_file_name(".active");
+    fs::write(root.join("hold_retirement"), []).unwrap();
+    std::thread::scope(|scope| {
+        let cleanup = scope.spawn(|| {
+            let deadline = std::time::Instant::now() + std::time::Duration::from_secs(20);
+            while !root.join("retiring").exists() {
+                assert!(std::time::Instant::now() < deadline);
+                std::thread::park_timeout(std::time::Duration::from_millis(5));
+            }
+            let _guard = CleanupGuard::acquire(root).unwrap();
+            let probe = fs::File::open(&lease).unwrap();
+            let blocked = matches!(probe.try_lock(), Err(fs::TryLockError::WouldBlock));
+            fs::remove_file(root.join("hold_retirement")).unwrap();
+            assert!(blocked);
+        });
+        let outcome = owner.rebuild(
+            request(),
+            &mut || false,
+            |_| Ok(env::current_exe().unwrap()),
+        );
+        assert_eq!(outcome.report.status, Status::Switched);
+        cleanup.join().unwrap();
+    });
+    fs::File::open(lease).unwrap().try_lock().unwrap();
+    owner.stop_and_cleanup().unwrap();
+}
