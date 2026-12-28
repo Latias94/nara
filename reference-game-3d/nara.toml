@@ -12,6 +12,7 @@ play = "snapshot"
 scenes = ["vault-lighting.scene.ron"]
 boot_assets = [
     "relay-robot.glb",
+    "relay-vault.audiomix.ron",
     "music-idle.ogg",
     "music-charged.opus",
     "relay-cue.wav",

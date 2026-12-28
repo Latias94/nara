@@ -1,3 +1,4 @@
+use crate::test_support::copy_project;
 use std::{fs, io, path::Path};
 
 use nara::{
@@ -107,6 +108,8 @@ fn relay_vault_mounts_cooked_ui_and_both_music_streams_from_boot() -> GameResult
     let room = AssetProductRef::primary(VAULT_SCENE.parse()?);
     assert_eq!(manifest.index()[&hud].segment, SegmentId::BOOT);
     assert_eq!(manifest.index()[&room].segment, SegmentId::BOOT);
+    let mix = AssetProductRef::primary(crate::presentation::MIX.parse()?);
+    assert_eq!(manifest.index()[&mix].segment, SegmentId::BOOT);
     let tracks = [
         (
             "0193f300-657f-7000-8000-000000000002",
@@ -1124,29 +1127,6 @@ fn authored_row(document: &mut SceneDocument, entity: EntityUuid) -> &mut SceneE
         .iter_mut()
         .find(|row| row.id == entity)
         .unwrap()
-}
-
-fn copy_project() -> GameResult<tempfile::TempDir> {
-    let temporary = tempfile::tempdir()?;
-    let source = Path::new(env!("CARGO_MANIFEST_DIR"));
-    fs::copy(source.join("nara.toml"), temporary.path().join("nara.toml"))?;
-    copy_assets(&source.join("assets"), &temporary.path().join("assets"))?;
-    Ok(temporary)
-}
-
-fn copy_assets(source: &Path, destination: &Path) -> io::Result<()> {
-    fs::create_dir(destination)?;
-    for entry in fs::read_dir(source)? {
-        let entry = entry?;
-        let target = destination.join(entry.file_name());
-        let kind = entry.file_type()?;
-        if kind.is_dir() {
-            copy_assets(&entry.path(), &target)?;
-        } else if kind.is_file() {
-            fs::copy(entry.path(), target)?;
-        }
-    }
-    Ok(())
 }
 
 fn cook_archive(root: &Path) -> GameResult<RuntimeAssetSource> {

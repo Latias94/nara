@@ -8,12 +8,12 @@ use nara::{
     input::{
         ButtonTransitionPhase,
         ButtonTransitionPhase::{Pressed, Released},
-        InputEdge, InputEdgeKind, InputFrame, InputPointerId, InputSeatId, InputWindowEvent,
-        InputWindowId,
+        FixedActionState, GamepadButton, GamepadInputKind, InputEdge, InputEdgeKind, InputFrame,
+        InputPointerId, InputSeatId, InputWindowEvent, InputWindowId, TouchPhase,
     },
     picking::PickPointer,
     prelude::*,
-    render_core::ExtractedViews,
+    render_core::{ExtractedViews, RenderPresentationStamp},
     render_wgpu::desktop::DesktopPresentation,
     ui::{FretAction, UiActionEvent, core::PseudoState},
     window::{Window, WindowId},
@@ -57,6 +57,15 @@ enum Stage {
         previous: RayPick3d,
     },
     WaitForRemoval(Entity),
+    Retiring(Click, RenderPresentationStamp, nara::audio::AudioEpoch),
+    Recovering(RenderPresentationStamp, nara::audio::AudioEpoch),
+    PadPause,
+    PadResume,
+    Restored,
+    PadConfirm,
+    WaitForPadEscape(u64),
+    ResetAfterPad,
+    FinalClick,
     TerminalClick(Click),
     WaitForEscape(u64),
     Passed,
@@ -176,9 +185,40 @@ struct Input<'w, 's> {
     actions: MessageReader<'w, 's, UiActionEvent>,
     picks: MessageReader<'w, 's, PointerPickEvent3d>,
     fixed: Res<'w, FixedTime>,
+    gameplay: Res<'w, FixedActionState>,
+    mixer: Res<'w, AudioMixer>,
 }
 
 impl Input<'_, '_> {
+    fn edge(&mut self, window: WindowId, kind: InputEdgeKind) {
+        self.send.write(InputEdge::new(
+            InputWindowId::new(window.get()),
+            InputSeatId::PRIMARY,
+            kind,
+        ));
+    }
+    fn pad(&mut self, window: WindowId, button: GamepadButton) {
+        for phase in [Pressed, Released] {
+            self.edge(
+                window,
+                InputEdgeKind::Gamepad {
+                    gamepad: 1,
+                    kind: GamepadInputKind::Button { button, phase },
+                },
+            );
+        }
+    }
+    fn touch(&mut self, click: Click, id: u64, phase: TouchPhase) {
+        self.edge(
+            click.window,
+            InputEdgeKind::Touch {
+                id,
+                phase,
+                position: click.logical,
+                force: None,
+            },
+        );
+    }
     fn click(&mut self, click: Click) {
         self.focus(click.window);
         for phase in [Pressed, Released] {
@@ -212,6 +252,21 @@ impl Input<'_, '_> {
             InputSeatId::PRIMARY,
             InputEdgeKind::Window(InputWindowEvent::Focused(true)),
         ));
+    }
+
+    fn touch_owner(&self, id: u64) -> Option<nara::input::TouchOwner> {
+        self.frame
+            .edges()
+            .iter()
+            .enumerate()
+            .find_map(|(index, edge)| match edge.kind {
+                InputEdgeKind::Touch {
+                    id: contact,
+                    phase: TouchPhase::Started,
+                    ..
+                } if contact == id => self.frame.touch_owner(index),
+                _ => None,
+            })
     }
 
     fn receipt(&mut self, click: Click, terminal: UiId) -> Receipt {
@@ -312,7 +367,13 @@ fn advance(
         probe.step(&mut run, &presented, &physics, &mut input, &mut commands)
     };
     if let Err(error) = result {
-        eprintln!("Relay Vault terminal probe at {:?}: {error}", probe.stage);
+        eprintln!(
+            "Relay Vault terminal probe at {:?} (phase={:?}, paused={}, focus={:?}): {error}",
+            probe.stage,
+            run.phase,
+            run.paused,
+            presented.ui.causal_snapshot().focus
+        );
         if let Some(blocker) = probe.blocker.take() {
             commands.entity(blocker).despawn();
         }
@@ -334,6 +395,14 @@ impl TerminalProbe {
         self.stage = match self.stage {
             Stage::ScreenClick(click) => {
                 input.receipt(click, terminal).verify(true, &[], 0)?;
+                let overlay = presented.surfaces.hud.ok_or("missing pause overlay")?;
+                let owned = input.touch_owner(104)
+                    == Some(nara::input::TouchOwner::ScreenUi(
+                        nara::input::UiRouteToken(overlay.raw()),
+                    ));
+                if !owned || leaked(&input.gameplay) {
+                    return Err("pause overlay did not own the touch".into());
+                }
                 if !run.paused || run.phase != Phase::ChargeGate {
                     return Err("the pause scrim did not preserve the charged, paused run".into());
                 }
@@ -396,6 +465,76 @@ impl TerminalProbe {
                 self.blocker = None;
                 Stage::WaitForRemoval(blocker)
             }
+            Stage::Retiring(click, old, epoch) => {
+                let world =
+                    nara::input::TouchOwner::WorldUi(nara::input::UiRouteToken(terminal.raw()));
+                if input.touch_owner(103) != Some(world)
+                    || input.touch_owner(105) == Some(world)
+                    || leaked(&input.gameplay)
+                {
+                    return Err(format!(
+                        "unexpected terminal ownership before/after retirement: {:?} {:?}",
+                        input.touch_owner(103),
+                        input.touch_owner(105)
+                    ));
+                }
+                let receipt = input.receipt(click, terminal);
+                if receipt.triggers != 0
+                    || !receipt.picks.is_empty()
+                    || run.phase != Phase::ChargeGate
+                    || input.mixer.causal_snapshot().audio_epoch != Some(epoch)
+                {
+                    return Err(format!(
+                        "stale terminal input survived retirement: {receipt:?}"
+                    ));
+                }
+                input.touch(click, 103, TouchPhase::Ended);
+                Stage::Recovering(old, epoch)
+            }
+            Stage::PadResume => {
+                let resumes = input
+                    .actions
+                    .read()
+                    .filter(|a| {
+                        Some(a.ui) == presented.surfaces.hud
+                            && a.name.as_deref() == Some("vault.resume")
+                    })
+                    .count();
+                if resumes != 1 || !run.paused || leaked(&input.gameplay) {
+                    return Err(format!(
+                        "pause Confirm emitted {resumes} resume actions or leaked gameplay"
+                    ));
+                }
+                Stage::Restored
+            }
+            Stage::PadConfirm => {
+                if input
+                    .actions
+                    .read()
+                    .filter(|a| a.ui == terminal && a.name.as_deref() == Some(TERMINAL_ACTION))
+                    .count()
+                    != 1
+                    || run.phase != Phase::ChargeGate
+                    || run.running
+                    || !run.grounded
+                    || leaked(&input.gameplay)
+                {
+                    return Err(
+                        "gamepad Confirm did not exclusively activate the world terminal".into(),
+                    );
+                }
+                Stage::WaitForPadEscape(input.fixed.tick())
+            }
+            Stage::WaitForPadEscape(tick) => {
+                if input.fixed.tick() <= tick {
+                    return Ok(());
+                }
+                if run.phase != Phase::Escape || leaked(&input.gameplay) {
+                    return Err("gamepad terminal action leaked into gameplay".into());
+                }
+                input.pad(WindowId::PRIMARY, GamepadButton::North);
+                Stage::ResetAfterPad
+            }
             Stage::TerminalClick(click) => {
                 input.receipt(click, terminal).verify(true, &[], 1)?;
                 if run.phase != Phase::ChargeGate || run.paused {
@@ -419,11 +558,16 @@ impl TerminalProbe {
                     return Err("terminal input did not unlock the gate in the fixed step".into());
                 }
                 println!(
-                    "RELAY_VAULT_TERMINAL screen_intercepted=true collider_occluded=true terminal_triggers=1 phase=Escape"
+                    "RELAY_VAULT_TERMINAL screen_intercepted=true collider_occluded=true terminal_triggers=1 phase=Escape gamepad_confirm=true resume_triggers=1 stale_rejected=true audio_epoch_preserved=true"
                 );
                 Stage::Passed
             }
             stage => {
+                if matches!(stage, Stage::Recovering(..))
+                    && input.actions.read().any(|a| a.ui == terminal)
+                {
+                    return Err("retired touch reactivated on recovery".into());
+                }
                 input.actions.clear();
                 input.picks.clear();
                 let Some(target) = presented.target() else {
@@ -464,6 +608,12 @@ impl TerminalProbe {
                         };
                         input.pause_key(click.window, Released);
                         input.click(click);
+                        let scrim = Click {
+                            logical: Vec2::splat(12.0),
+                            ..click
+                        };
+                        input.touch(scrim, 104, TouchPhase::Started);
+                        input.touch(scrim, 104, TouchPhase::Ended);
                         Stage::ScreenClick(click)
                     }
                     Stage::WaitForResume if !run.paused && target.enabled => {
@@ -474,6 +624,66 @@ impl TerminalProbe {
                     Stage::WaitForRemoval(blocker)
                         if target.enabled && physics.body_pose(blocker).is_none() =>
                     {
+                        let click = target.click;
+                        let stamp = presented
+                            .pointer
+                            .presentation_stamp(click.window)
+                            .ok_or("missing presentation stamp")?;
+                        let epoch = input
+                            .mixer
+                            .causal_snapshot()
+                            .audio_epoch
+                            .ok_or("missing audio epoch")?;
+                        input.touch(click, 103, TouchPhase::Started);
+                        input.edge(
+                            click.window,
+                            InputEdgeKind::Window(InputWindowEvent::SurfaceRetired),
+                        );
+                        input.click(click);
+                        input.touch(click, 105, TouchPhase::Started);
+                        input.touch(click, 105, TouchPhase::Ended);
+                        Stage::Retiring(click, stamp, epoch)
+                    }
+                    Stage::Recovering(old, epoch)
+                        if target.enabled
+                            && presented
+                                .pointer
+                                .presentation_stamp(target.click.window)
+                                .is_some_and(|s| s != old) =>
+                    {
+                        if run.phase != Phase::ChargeGate
+                            || input.mixer.causal_snapshot().audio_epoch != Some(epoch)
+                        {
+                            return Err("recovery disturbed audio or terminal".into());
+                        }
+                        input.focus(target.click.window);
+                        input.pad(target.click.window, GamepadButton::Start);
+                        Stage::PadPause
+                    }
+                    Stage::PadPause
+                        if run.paused
+                            && target.menu_visible
+                            && presented.ui.causal_snapshot().focus.trapped =>
+                    {
+                        input.pad(target.click.window, GamepadButton::South);
+                        Stage::PadResume
+                    }
+                    Stage::Restored if !run.paused && target.enabled && !target.menu_visible => {
+                        let ui = presented.ui.causal_snapshot();
+                        if ui.surface_id != Some(terminal.raw()) || ui.focus.node_id.is_none() {
+                            return Ok(());
+                        }
+                        if run.phase != Phase::ChargeGate || leaked(&input.gameplay) {
+                            return Err("resume changed gameplay".into());
+                        }
+                        input.pad(target.click.window, GamepadButton::South);
+                        Stage::PadConfirm
+                    }
+                    Stage::ResetAfterPad if run.phase == Phase::FindCell => {
+                        run.phase = Phase::ChargeGate;
+                        Stage::FinalClick
+                    }
+                    Stage::FinalClick if target.enabled => {
                         input.click(target.click);
                         Stage::TerminalClick(target.click)
                     }
@@ -484,3 +694,26 @@ impl TerminalProbe {
         Ok(())
     }
 }
+
+fn leaked(fixed: &FixedActionState) -> bool {
+    [
+        "jump",
+        "fire",
+        "restart",
+        "move-forward",
+        "move-back",
+        "move-left",
+        "move-right",
+    ]
+    .into_iter()
+    .any(|a| fixed.button(a) || fixed.just_pressed(a))
+        || fixed.axis_2d(crate::simulation::MOVE) != Vec2::ZERO
+        || fixed.axis_2d(crate::simulation::SCREEN_MOVE) != Vec2::ZERO
+        || fixed.just_pressed_in(
+            &crate::simulation::command_context(),
+            crate::simulation::RESTART,
+        )
+}
+
+#[cfg(test)]
+mod tests;

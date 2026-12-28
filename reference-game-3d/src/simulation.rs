@@ -14,7 +14,8 @@ use nara::{
         schedule::IntoScheduleConfigs,
     },
     input::{
-        ActionBinding, ActionId, ActionMap, ActionMaps, FixedActionState, KeyCode,
+        ActionContext, ActionMapBuilder, ActionMaps, Axis2dBinding, FixedActionState,
+        GamepadButton, InputBinding, InputContextLayer, KeyCode, ModalPolicy, PausePolicy,
         replay::ReplayCausalEvent,
     },
     physics3d::{
@@ -77,10 +78,16 @@ const BACK: &str = "move-back";
 const LEFT: &str = "move-left";
 const RIGHT: &str = "move-right";
 const JUMP: &str = "jump";
-const FIRE: &str = "fire";
+pub(crate) const MOVE: &str = "move";
+pub(crate) const SCREEN_MOVE: &str = "screen-move";
+pub(crate) const FIRE: &str = "fire";
 pub(crate) const TERMINAL: &str = "terminal";
 pub(crate) const PAUSE: &str = "pause";
+pub(crate) const RESUME: &str = "resume";
 pub(crate) const RESTART: &str = "restart";
+pub(crate) fn command_context() -> ActionContext {
+    ActionContext::new("vault.ui").expect("static input context")
+}
 const PRESS_ACTIONS: [&str; 5] = [JUMP, FIRE, TERMINAL, PAUSE, RESTART];
 
 const SOLID: u32 = 1 << 0;
@@ -188,27 +195,63 @@ struct CellRestState {
     visibility: Visibility,
 }
 
+pub(crate) fn vault_maps() -> GameResult<ActionMaps> {
+    let mut bindings = ActionMapBuilder::gameplay();
+    bindings.default_navigation()?.declare_context_with_pause(
+        command_context(),
+        true,
+        PausePolicy::Continue,
+    )?;
+    bindings
+        .gamepad_left_stick(MOVE)?
+        .gamepad_dpad(MOVE)?
+        .bind_gamepad_button(JUMP, GamepadButton::South)?
+        .bind_gamepad_button(FIRE, GamepadButton::RightTrigger)?
+        .bind_gamepad_button(FIRE, GamepadButton::RightShoulder)?;
+    // Touch positions use screen coordinates (+Y down). Keep this vector
+    // independent from the gamepad's +Y up through fixed capture and replay.
+    bindings.bind_axis_2d(
+        SCREEN_MOVE,
+        Axis2dBinding::Digital {
+            left: InputBinding::Key(KeyCode::ArrowLeft),
+            right: InputBinding::Key(KeyCode::ArrowRight),
+            down: InputBinding::Key(KeyCode::ArrowUp),
+            up: InputBinding::Key(KeyCode::ArrowDown),
+        },
+    )?;
+    for (action, key) in [
+        (FORWARD, KeyCode::KeyW),
+        (BACK, KeyCode::KeyS),
+        (LEFT, KeyCode::KeyA),
+        (RIGHT, KeyCode::KeyD),
+        (JUMP, KeyCode::Space),
+        (FIRE, KeyCode::KeyE),
+    ] {
+        bindings.bind_key(action, key)?;
+    }
+    for (action, key, button) in [
+        (TERMINAL, KeyCode::KeyF, GamepadButton::West),
+        (PAUSE, KeyCode::Escape, GamepadButton::Start),
+        (RESTART, KeyCode::KeyR, GamepadButton::North),
+    ] {
+        bindings
+            .bind_key_in(command_context(), action, key)?
+            .bind_gamepad_button_in(command_context(), action, button)?;
+    }
+    let mut maps = ActionMaps::new(bindings.build()?);
+    // Navigation owns Fret traversal. Vault commands remain available above
+    // the pause modal, including during exact steps without an Update stage.
+    maps.push_context(InputContextLayer::new(
+        command_context(),
+        400,
+        ModalPolicy::ConsumeMatched,
+    ))?;
+    Ok(maps)
+}
+
 pub(crate) fn install(app: &mut App) -> GameResult<()> {
     app.register_scene_component::<crate::VaultTriggerZone>()?;
-    let mut bindings = Vec::new();
-    for (action, keys) in [
-        (FORWARD, &[KeyCode::KeyW, KeyCode::ArrowUp][..]),
-        (BACK, &[KeyCode::KeyS, KeyCode::ArrowDown]),
-        (LEFT, &[KeyCode::KeyA, KeyCode::ArrowLeft]),
-        (RIGHT, &[KeyCode::KeyD, KeyCode::ArrowRight]),
-        (JUMP, &[KeyCode::Space]),
-        (FIRE, &[KeyCode::KeyE]),
-        (TERMINAL, &[KeyCode::KeyF]),
-        (PAUSE, &[KeyCode::Escape]),
-        (RESTART, &[KeyCode::KeyR]),
-    ] {
-        let action = ActionId::new(action)?;
-        bindings.extend(
-            keys.iter()
-                .map(|&key| ActionBinding::key(action.clone(), key)),
-        );
-    }
-    app.insert_resource(ActionMaps::new(ActionMap::from_bindings(bindings)?))?;
+    app.insert_resource(vault_maps()?)?;
 
     let capsule = Collider3d::CapsuleY {
         half_height: PLAYER_HALF_HEIGHT,
@@ -433,11 +476,12 @@ fn advance_run(
         trace.velocity = Vec3::ZERO;
     }
     // Retain sampled button state across fixed steps and scripted input changes.
+    let ui = command_context();
     let [jump, fire, terminal, pause, restart] = std::array::from_fn(|index| {
         let action = PRESS_ACTIONS[index];
-        let held = input.button(action);
+        let held = input.button(action) || input.pressed_in(&ui, action);
         let was_held = std::mem::replace(&mut run.held_buttons[index], held);
-        input.just_pressed(action) || (held && !was_held)
+        input.just_pressed(action) || input.just_pressed_in(&ui, action) || (held && !was_held)
     });
     if restart {
         retire_pulse(&mut commands, &mut run);
@@ -464,6 +508,7 @@ fn advance_run(
         restarted.write(RunRestarted);
         return Ok(());
     }
+    let pause = pause || (run.paused && input.just_pressed_in(&ui, RESUME));
     if pause && run.phase != Phase::Won {
         run.paused = !run.paused;
         let event = if run.paused { "paused" } else { "resumed" };
@@ -473,7 +518,8 @@ fn advance_run(
         run.running = false;
         return Ok(());
     }
-    run.pending_jump |= jump;
+    let interacting = terminal && run.phase == Phase::ChargeGate;
+    run.pending_jump |= jump && !interacting && !pause;
     if physics.body_pose(player).is_none() {
         run.running = false;
         return Ok(());
@@ -490,7 +536,18 @@ fn advance_run(
     let axis = |positive, negative| {
         (i8::from(input.button(positive)) - i8::from(input.button(negative))) as f32
     };
-    let direction = Vec3::new(axis(RIGHT, LEFT), 0.0, axis(BACK, FORWARD)).normalize_or_zero();
+    let pad = input.axis_2d(MOVE);
+    let screen = input.axis_2d(SCREEN_MOVE);
+    let direction = if interacting || pause {
+        Vec3::ZERO
+    } else {
+        Vec3::new(
+            axis(RIGHT, LEFT) + pad.x + screen.x,
+            0.0,
+            axis(BACK, FORWARD) - pad.y + screen.y,
+        )
+        .clamp_length_max(1.0)
+    };
     let dt = time.delta().as_secs_f32();
     if run.grounded && jump {
         run.vertical_speed = JUMP_SPEED;
@@ -540,7 +597,7 @@ fn advance_run(
             PILOT,
             Some(GATE),
         );
-    } else if run.phase == Phase::ChargeGate && fire && run.pulse.is_none() {
+    } else if run.phase == Phase::ChargeGate && fire && !pause && run.pulse.is_none() {
         let muzzle = transform.translation + Vec3::Y * 0.20;
         let aim = RELAY_CENTER - muzzle;
         let direction = aim.try_normalize().unwrap_or(Vec3::NEG_Z);

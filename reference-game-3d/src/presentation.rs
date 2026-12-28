@@ -16,6 +16,8 @@ use crate::{
 mod audio;
 pub(crate) mod hud;
 mod music;
+#[cfg(test)]
+pub(crate) use music::MIX;
 mod outline;
 mod vault;
 
