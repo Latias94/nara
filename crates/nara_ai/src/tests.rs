@@ -112,6 +112,13 @@ fn workers_trace_and_archetype_order_are_observational() {
         let a = run(&mut one);
         let b = run(&mut many);
         assert_eq!(a, b);
+        assert!(one.trace.stage_digests().is_empty());
+        let stages = many.trace.stage_digests();
+        assert_eq!(stages.len(), StageDigestBuffer::STAGES_PER_TICK);
+        assert!(stages.iter().all(|s| s.step_index == t));
+        assert_eq!(stages[5].stage_id, StageId::AtomicCommit);
+        assert_eq!(stages[5].digest, one.kernel().canonical_digest());
+        assert_eq!(stages[6].stage_id, StageId::IntentPublication);
         assert_eq!(a.entries[0].1.decisions[0].target_entity, Some(1));
         assert_eq!(
             one.kernel().committed_slots(),
@@ -120,6 +127,8 @@ fn workers_trace_and_archetype_order_are_observational() {
     }
     assert_eq!(one.trace.events().len(), 0);
     assert_eq!(many.trace.events().len(), 9);
+    many.trace.set_capacity(0);
+    assert!(many.trace.stage_digests().is_empty());
 }
 #[test]
 fn leases_survive_both_branch_histories_and_recycle_only_on_last_drop() {
@@ -990,31 +999,101 @@ fn replay_retains_all_4097_live_enter_edges() {
     r.restore(&before).unwrap();
     assert_eq!(step(&mut r, 5), digest);
     assert!(r.effects().is_empty());
+    assert_eq!(r.ledger_pressure_events(), 0);
 }
 
 #[test]
-fn full_ledger_rejects_new_edges_before_commit_until_settled() {
+fn local_ledger_pressure_never_changes_peer_simulation() {
+    let peer = || {
+        let mut r = runtime(1, 4, ActionDeliveryPolicy::DeduplicatedEdge);
+        r.delivery.ledger_limit = 1;
+        r
+    };
+    let (mut fast, mut slow) = (peer(), peer());
+    for t in 1..=50 {
+        for r in [&mut fast, &mut slow] {
+            r.sync_agents([agent(t)]).unwrap();
+            step(r, t);
+            assert!(r.fault().is_none());
+        }
+        fast.settle_and_publish(Tick(t)).unwrap();
+        assert_eq!(fast.effects().len(), 1);
+        assert_eq!(slow.effects().len(), usize::from(t == 1));
+        assert_eq!(fast.ledger_pressure_events(), 0);
+        assert_eq!(slow.ledger_pressure_events(), t - 1);
+        assert!(
+            slow.callback(slow.kernel().committed_slots()[0].key)
+                .is_some()
+        );
+        assert_eq!(
+            fast.kernel().canonical_digest(),
+            slow.kernel().canonical_digest(),
+            "core at tick {t}"
+        );
+        assert_eq!(
+            fast.checkpoint().unwrap().simulation_digest(),
+            slow.checkpoint().unwrap().simulation_digest(),
+            "simulation at tick {t}"
+        );
+    }
+}
+
+#[test]
+fn partial_edge_batch_publishes_pressure_only_after_capture_and_deduplicates_replay() {
+    let mut r = runtime(1, 4, ActionDeliveryPolicy::DeduplicatedEdge);
+    r.delivery.ledger_limit = 1;
+    r.sync_agents([agent(3), agent(2), agent(1)]).unwrap();
+    let anchor = r.capture().unwrap();
+    r.pool.fail_capture = true;
+    assert_eq!(
+        r.step(Tick(1), &AiReadView::default(), &mut AiInputs::default())
+            .unwrap_err(),
+        AiError::SnapshotPoolExhausted
+    );
+    assert_eq!(r.ledger_pressure_events(), 0);
+    assert!(r.effects().is_empty());
+
+    r.restore(&anchor).unwrap();
+    let digest = step(&mut r, 1);
+    assert_eq!(r.effects().len(), 1);
+    assert_eq!(r.effects()[0].slot.key.agent, AgentId(1));
+    assert_eq!(r.ledger_pressure_events(), 2);
+
+    r.restore(&anchor).unwrap();
+    assert_eq!(step(&mut r, 1), digest);
+    assert!(r.effects().is_empty());
+    assert_eq!(r.ledger_pressure_events(), 4);
+}
+
+#[test]
+fn full_ledger_skips_only_new_edges_until_settlement_frees_space() {
     let mut r = runtime(1, 5, ActionDeliveryPolicy::DeduplicatedEdge);
     r.delivery.ledger_limit = 1;
     r.sync_agents([agent(1)]).unwrap();
     step(&mut r, 5);
     r.sync_agents([agent(1), agent(2)]).unwrap();
     let anchor = r.capture().unwrap();
+    let observed = r
+        .step(Tick(6), &AiReadView::default(), &mut AiInputs::default())
+        .unwrap();
+    assert_eq!(observed.status(), AiObserveStatus::Live);
     assert_eq!(
-        r.step(Tick(6), &AiReadView::default(), &mut AiInputs::default())
-            .unwrap_err(),
-        AiError::EffectLedgerFull
+        observed.summary(None, None).summary.ledger_pressure_events,
+        1
     );
+    assert!(r.effects().is_empty());
     assert!(
         r.kernel()
             .active_execution(AgentId(2), ChannelId(0))
-            .is_none()
+            .is_some()
     );
     r.restore(&anchor).unwrap();
+    assert_eq!(r.ledger_pressure_events(), 1);
     assert!(r.settle(Tick(5)).is_empty());
     step(&mut r, 6);
     assert_eq!(r.effects().len(), 1);
     assert_eq!(r.effects()[0].slot.key.agent, AgentId(2));
+    assert_eq!(r.ledger_pressure_events(), 1);
 }
 
 #[test]
@@ -1602,11 +1681,9 @@ fn undersized_flow_after_grid_retain_preserves_ledger_and_publication() {
     lease.slot.as_mut().unwrap().fields.as_mut().unwrap().flow = good;
     drop(lease);
     r.sync_agents([agent(1), agent(2)]).unwrap();
-    assert_eq!(
-        r.step(Tick(2), &AiReadView::default(), &mut AiInputs::default())
-            .unwrap_err(),
-        AiError::EffectLedgerFull
-    );
+    step(&mut r, 2);
+    assert!(r.effects().is_empty());
+    assert_eq!(r.ledger_pressure_events(), 1);
     r.restore(&old).unwrap();
     assert!(r.settle_and_publish(Tick(1)).unwrap().is_empty());
     r.sync_agents([agent(1), agent(2)]).unwrap();

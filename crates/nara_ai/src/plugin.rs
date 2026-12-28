@@ -123,7 +123,8 @@ fn fixed(
         Ok(snapshot) => *source = snapshot,
         Err(e) => {
             rt.clear_ready_effects();
-            *source = AiObserveSnapshotSource::faulted(time.tick(), digest);
+            *source = AiObserveSnapshotSource::faulted(time.tick(), digest)
+                .with_ledger_pressure(rt.ledger_pressure_events());
             #[cfg(feature = "debug-draw")]
             {
                 rt.overlay = Default::default();

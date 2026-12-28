@@ -26,7 +26,6 @@ pub enum AiError {
     DebugSymbols,
     InvalidConfiguration,
     SnapshotPoolExhausted,
-    EffectLedgerFull,
     FutureSettlement(Tick),
     InvalidSnapshot,
     Unpublished,
@@ -147,17 +146,25 @@ pub struct DecisionTrace {
     pub brain_hash: [u8; 32],
     limit: usize,
     events: VecDeque<TraceEvent>,
+    stages: Vec<StageDigestEntry>,
 }
 impl DecisionTrace {
+    /// Native stage digests for the most recent traced kernel commit.
+    pub fn stage_digests(&self) -> &[StageDigestEntry] {
+        &self.stages
+    }
     pub fn events(&self) -> impl ExactSizeIterator<Item = &TraceEvent> {
         self.events.iter()
     }
+    /// A nonzero event capacity also enables per-stage digest collection.
     pub fn set_capacity(&mut self, n: usize) {
         self.limit = n;
         self.events = VecDeque::with_capacity(n);
+        self.stages.clear();
     }
     pub(crate) fn clear(&mut self) {
-        self.events.clear()
+        self.events.clear();
+        self.stages.clear();
     }
 }
 impl TraceSink for DecisionTrace {
@@ -192,6 +199,7 @@ pub(crate) struct Delivery {
     pub deferred: VecDeque<AiEffect>,
     ledger: BTreeSet<(EffectId, Tick)>,
     pub(crate) ledger_limit: usize,
+    ledger_pressure_events: u64,
     ready: Vec<AiEffect>,
     pub settled_watermark: Option<Tick>,
 }
@@ -203,55 +211,18 @@ struct PendingDelivery {
     ready: Vec<AiEffect>,
     deferred: Vec<AiEffect>,
     edges: BTreeSet<(EffectId, Tick)>,
+    pressure_events: u64,
 }
 impl Delivery {
-    fn preflight_edges(
-        &self,
-        tick: Tick,
-        k: &Kernel<'_, '_>,
-        prepared: &PreparedCommit,
-    ) -> Result<(), AiError> {
-        if self.settled_watermark.is_some_and(|w| tick <= w) {
-            return Ok(());
+    // Prune on every watermark advance, so routing never scans the ledger or
+    // evicts an unsettled edge that may still be replayed on another branch.
+    fn settle_through(&mut self, tick: Tick) {
+        if self.settled_watermark.is_none_or(|old| tick > old) {
+            self.ledger.retain(|&(_, t)| t > tick);
+            self.settled_watermark = Some(tick);
         }
-        let available = self.ledger_limit - self.ledger.len();
-        let verdicts = k.prepared_verdicts(prepared)?;
-        if verdicts.len() <= available {
-            return Ok(());
-        }
-        let mut needed = 0;
-        for v in verdicts {
-            if !v.accepted
-                || v.is_same_pair_renewal
-                || !k
-                    .brain()
-                    .action(v.action)
-                    .is_some_and(|a| a.delivery == ActionDeliveryPolicy::DeduplicatedEdge)
-            {
-                continue;
-            }
-            // One action belongs to one channel, so its Enter ordinal is zero.
-            // Scope transitions are unpublished. Reserve a full entry for those.
-            let (scope, activation) = k
-                .agent_scope(v.agent)
-                .ok_or(AiError::InvalidConfiguration)?;
-            if v.feedback_key
-                .is_some_and(|key| key.activation == activation)
-                && self.ledger.contains(&(
-                    EffectId::from_edge(tick, v.agent, scope, v.action, v.target, 0),
-                    tick,
-                ))
-            {
-                continue;
-            }
-            needed += 1;
-            if needed > available {
-                return Err(AiError::EffectLedgerFull);
-            }
-        }
-        Ok(())
     }
-    fn prepare_route(&self, tick: Tick, k: &Kernel<'_, '_>) -> Result<PendingDelivery, AiError> {
+    fn prepare_route(&self, tick: Tick, k: &Kernel<'_, '_>) -> PendingDelivery {
         let mut next = PendingDelivery::default();
         for &slot in k.committed_slots() {
             next.registered.insert(slot.key);
@@ -266,43 +237,47 @@ impl Delivery {
                 });
             }
         }
+        if self.settled_watermark.is_some_and(|w| tick <= w) {
+            return next;
+        }
+        let available = self.ledger_limit.saturating_sub(self.ledger.len());
         for &event in k.committed_events() {
-            if let IntentEvent::Enter(slot, delivery) = event {
-                let effect = AiEffect {
-                    tick,
-                    slot,
-                    delivery,
-                };
-                match delivery {
-                    EffectDelivery::Continuous => {}
-                    EffectDelivery::DeferredUntilSettlement => {
-                        if self.settled_watermark.is_none_or(|w| tick > w) {
-                            next.deferred.push(effect);
-                        }
+            let IntentEvent::Enter(slot, delivery) = event else {
+                continue;
+            };
+            let effect = AiEffect {
+                tick,
+                slot,
+                delivery,
+            };
+            match delivery {
+                EffectDelivery::Continuous => {}
+                EffectDelivery::DeferredUntilSettlement => next.deferred.push(effect),
+                EffectDelivery::DeduplicatedEdge { effect_id } => {
+                    let key = (effect_id, tick);
+                    if self.ledger.contains(&key) || next.edges.contains(&key) {
+                        continue;
                     }
-                    EffectDelivery::DeduplicatedEdge { effect_id } => {
-                        let key = (effect_id, tick);
-                        if self.settled_watermark.is_none_or(|w| tick > w)
-                            && !self.ledger.contains(&key)
-                            && next.edges.insert(key)
-                        {
-                            if self.ledger.len() + next.edges.len() > self.ledger_limit {
-                                return Err(AiError::EffectLedgerFull);
-                            }
-
-                            next.ready.push(effect);
-                        }
+                    // Admit in commit order. Never present an edge we cannot deduplicate.
+                    if next.edges.len() == available {
+                        next.pressure_events = next.pressure_events.saturating_add(1);
+                        continue;
                     }
+                    next.edges.insert(key);
+                    next.ready.push(effect);
                 }
             }
         }
-        Ok(next)
+        next
     }
     fn commit_route(&mut self, next: PendingDelivery) {
         self.ready = next.ready;
         self.registered = next.registered;
         self.deferred.extend(next.deferred);
         self.ledger.extend(next.edges);
+        self.ledger_pressure_events = self
+            .ledger_pressure_events
+            .saturating_add(next.pressure_events);
     }
     pub(crate) fn retire(&mut self, epoch: u64) {
         self.epoch = epoch;
@@ -384,6 +359,7 @@ impl AiRuntime {
             brain_hash: brain.hash(),
             limit: 0,
             events: VecDeque::new(),
+            stages: Vec::new(),
         };
         let mut rt = Self {
             instance_id: NEXT_RUNTIME_INSTANCE_ID
@@ -469,9 +445,15 @@ impl AiRuntime {
     }
     /// Host delivery only. Replayable gameplay reads the kernel's committed slots
     /// and events before deduplication. Budget the ledger for the entire unsettled
-    /// window including discarded branches. Restore and retry after settlement on overflow.
+    /// window including discarded branches. When full, new deduplicated edges
+    /// are skipped locally until settlement frees space.
     pub fn effects(&self) -> &[AiEffect] {
         &self.delivery.ready
+    }
+    /// Local edge delivery attempts suppressed by capacity, including retries.
+    /// This saturating counter survives rollback and is excluded from both digests.
+    pub fn ledger_pressure_events(&self) -> u64 {
+        self.delivery.ledger_pressure_events
     }
     pub(crate) fn clear_ready_effects(&mut self) {
         self.delivery.ready.clear();
@@ -506,17 +488,9 @@ impl AiRuntime {
             .drain(..count)
             .filter(|e| previous.is_none_or(|w| e.tick > w))
             .collect();
-        let ledger = self
-            .delivery
-            .ledger
-            .iter()
-            .copied()
-            .filter(|&(_, t)| t > horizon)
-            .collect();
         let remaining = host.deferred.clone();
         let lease = self.build_lease(host)?;
-        self.delivery.settled_watermark = Some(horizon);
-        self.delivery.ledger = ledger;
+        self.delivery.settle_through(horizon);
         self.delivery.deferred = remaining;
         self.publish_lease(lease);
         Ok(effects)
@@ -525,12 +499,7 @@ impl AiRuntime {
     /// irreversible settlement boundary and recapture after draining.
     pub fn settle(&mut self, settled_tick: Tick) -> Vec<AiEffect> {
         let previous = self.delivery.settled_watermark;
-        if previous.is_none_or(|old| old < settled_tick) {
-            self.delivery.settled_watermark = Some(settled_tick);
-        }
-        self.delivery
-            .ledger
-            .retain(|&(_, tick)| tick > settled_tick);
+        self.delivery.settle_through(settled_tick);
         // Restored anchors retain their exact branch bytes and digest. Only drain
         // the prefix once, suppressing effects already settled on another branch.
         let n = self
@@ -690,8 +659,25 @@ impl AiRuntime {
         #[cfg(feature = "htn")]
         let submitted = self.planners.submit(tick, &mut self.kernel)?;
         let k = &mut self.kernel;
-        let plan = k.plan_tick(view, tick, self.optional_budget, &mut self.trace, None)?;
         let trace = self.trace.is_enabled();
+        let mut stages;
+        let mut digests = if trace {
+            stages = [StageDigestEntry {
+                step_index: 0,
+                stage_id: StageId::FreezeValidate,
+                digest: [0; 32],
+            }; StageDigestBuffer::STAGES_PER_TICK];
+            Some(StageDigestBuffer::new(&mut stages))
+        } else {
+            None
+        };
+        let plan = k.plan_tick(
+            view,
+            tick,
+            self.optional_budget,
+            &mut self.trace,
+            digests.as_mut(),
+        )?;
         let count = self.batches.len();
         let shared = &*k;
         let results = nara_app::tasks::compute_pool().scope(|scope| {
@@ -715,7 +701,6 @@ impl AiRuntime {
             r?;
         }
         let prepared = k.prepare_commit(&plan, &self.batches)?;
-        self.delivery.preflight_edges(tick, k, &prepared)?;
         #[cfg(feature = "crowd")]
         let orders = self
             .crowd
@@ -728,14 +713,18 @@ impl AiRuntime {
         if let Some(c) = &mut self.crowd {
             c.run(tick, view)?;
         }
-        k.publish_commit(prepared, &self.batches, &mut self.trace, None);
+        k.publish_commit(prepared, &self.batches, &mut self.trace, digests.as_mut());
+        if let Some(digests) = digests {
+            self.trace.stages.clear();
+            self.trace.stages.extend_from_slice(digests.as_slice());
+        }
         #[cfg(feature = "htn")]
         self.planners.publish(joint);
         #[cfg(feature = "crowd")]
         if let (Some(c), Some(orders)) = (&mut self.crowd, orders) {
             c.publish_orders(orders)?;
         }
-        let routed = self.delivery.prepare_route(tick, k)?;
+        let routed = self.delivery.prepare_route(tick, k);
         #[cfg(feature = "spatial")]
         if let Some(s) = &mut self.spatial {
             s.stage(tick)?;
@@ -814,11 +803,9 @@ impl AiRuntime {
         {
             self.overlay = overlay::project(self, view, tick.0, digest);
         }
-        Ok(AiObserveSnapshotSource::new(
-            tick.0,
-            digest,
-            rows,
-            crowd_units,
-        ))
+        Ok(
+            AiObserveSnapshotSource::new(tick.0, digest, rows, crowd_units)
+                .with_ledger_pressure(self.ledger_pressure_events()),
+        )
     }
 }
