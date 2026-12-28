@@ -267,11 +267,21 @@ impl<'a> Session<'a> {
                     .filter(|op| args.op_id.as_ref().is_none_or(|id| op.op_id == *id))
                     .map(operation_status)
                     .collect::<Vec<_>>();
-                let (state, readiness) = match &self.managed.active {
-                    Some(game) => (
-                        if game.paused { "paused" } else { "running" },
-                        game.host.try_lock().ok().map(|host| host.last_readiness()),
-                    ),
+                let (state, readiness) = match &mut self.managed.active {
+                    Some(game) => match game.host.try_lock() {
+                        Ok(mut host) => {
+                            // Policy owners can acquire or release pause without a control command.
+                            match host.observe_state() {
+                                Ok(status) => game.paused = status.stamp.paused,
+                                Err(error) => return session_error(error),
+                            }
+                            (
+                                if game.paused { "paused" } else { "running" },
+                                Some(host.last_readiness()),
+                            )
+                        }
+                        Err(_) => ("busy", None),
+                    },
                     None if stopping
                         || self.managed.in_flight.is_some()
                             && self.managed.stop_requested.load(Ordering::Acquire) =>
@@ -340,19 +350,21 @@ impl<'a> Session<'a> {
                 };
                 let pause = matches!(args.op, SessionOp::Pause);
                 let result = if pause {
-                    game.host().pause()
+                    game.host().pause().map(|()| true)
                 } else {
-                    game.host().resume()
+                    game.host().resume_effectively_paused()
                 };
-                if let Err(error) = result {
-                    if is_terminal_session_error(&error) {
-                        self.managed.active = None;
+                game.paused = match result {
+                    Ok(paused) => paused,
+                    Err(error) => {
+                        if is_terminal_session_error(&error) {
+                            self.managed.active = None;
+                        }
+                        return session_error(error);
                     }
-                    return session_error(error);
-                }
-                game.paused = pause;
+                };
                 ToolOutput::report(
-                    &json!({ "state": if pause { "paused" } else { "running" } }),
+                    &json!({ "state": if game.paused { "paused" } else { "running" } }),
                     &[],
                 )
             }
@@ -660,6 +672,10 @@ fn launch(
     if let Err(error) = host.acquire_mutation_lease("nara-mcp") {
         return session_error(error);
     }
+    let paused = match host.observe_state() {
+        Ok(status) => status.stamp.paused,
+        Err(error) => return session_error(error),
+    };
     let readiness = host.last_readiness();
     if let Some(result) = control.stop_before_tool(Tool::Session) {
         return result;
@@ -675,14 +691,17 @@ fn launch(
             mode,
             executable,
             artifacts,
-            paused: false,
+            paused,
         })
         .is_err()
     {
         return inactive();
     }
     spool.bind_session(&host);
-    ToolOutput::report(&json!({"state": "running", "readiness": readiness}), &[])
+    ToolOutput::report(
+        &json!({"state": if paused { "paused" } else { "running" }, "readiness": readiness}),
+        &[],
+    )
 }
 
 fn session_error(error: impl std::fmt::Display) -> ToolOutput {

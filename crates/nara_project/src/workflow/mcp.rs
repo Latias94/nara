@@ -267,6 +267,7 @@ enum Reply {
 
 struct InFlightMeta {
     causal: bool,
+    perf: bool,
     id: Value,
     tool: Tool,
     cap: usize,
@@ -564,6 +565,7 @@ impl Session<'_> {
                 let (tx, rx) = mpsc::sync_channel(1);
                 let mut meta = InFlightMeta {
                     causal,
+                    perf: parsed.tool == Tool::Observe && parsed.arguments["view"] == "perf",
                     id,
                     tool,
                     cap,
@@ -646,7 +648,9 @@ impl Session<'_> {
                 result
             }
         };
-        if meta.causal {
+        if meta.perf && !meta.causal {
+            rpc::fit_perf(&meta.id, &mut result, meta.cap);
+        } else if meta.causal {
             rpc::fit_causal(&meta.id, &mut result, &self.ops, meta.cap);
         }
         self.finish_call(meta.tool, meta.channel, meta.fingerprint, &result);
@@ -693,6 +697,7 @@ impl Session<'_> {
                     let mut control = ToolControl::new(cancelled, TOOL_TIMEOUT);
                     control.shutdown = Some(shutdown);
                     let detail = tools::take(&mut call.arguments, "detail");
+                    let perf = call.arguments["view"] == "perf";
                     let causal = rpc::causal_call(call.tool, &call.arguments);
                     let cap = rpc::call_cap(detail == "focused", causal);
                     let mut result =
@@ -705,6 +710,7 @@ impl Session<'_> {
                         Tool::Observe if causal => {
                             rpc::fit_causal(&id, &mut result, &self.ops, cap)
                         }
+                        Tool::Observe if perf => rpc::fit_perf(&id, &mut result, cap),
                         Tool::Events => control::fit_events(&id, &mut result, cap),
                         Tool::Read => rpc::fit_report_page(&id, &mut result, cap),
                         _ => {}

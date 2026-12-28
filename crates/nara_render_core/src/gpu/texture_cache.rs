@@ -281,6 +281,8 @@ struct TexturePool<H = GpuTextureHandle> {
     idle_budget_bytes: u64,
     max_active: usize,
     active: usize,
+    #[cfg(feature = "gpu-resource-stats")]
+    active_bytes: u64,
     frame: u64,
     created: u64,
     reused: u64,
@@ -294,6 +296,8 @@ impl<H> Default for TexturePool<H> {
             idle_budget_bytes: 0,
             max_active: 0,
             active: 0,
+            #[cfg(feature = "gpu-resource-stats")]
+            active_bytes: 0,
             frame: 0,
             created: 0,
             reused: 0,
@@ -437,6 +441,11 @@ impl TextureCache {
     }
 
     /// Estimated backing memory available for reuse in this texture pool.
+    #[cfg(feature = "gpu-resource-stats")]
+    pub(super) fn tracked_bytes(&self) -> (u64, u64) {
+        let pool = lock_pool(&self.0);
+        (pool.active_bytes, pool.estimated_idle_bytes())
+    }
     pub fn estimated_idle_bytes(&self) -> u64 {
         self.residency().0
     }
@@ -469,7 +478,7 @@ impl TextureCache {
         &self,
         context: &GpuContext,
         descriptor: PooledTextureDescriptor,
-        work: &mut WgpuNativeWorkStats,
+        _work: &mut WgpuNativeWorkStats,
     ) -> Result<Arc<TextureLease>, WgpuRenderError> {
         context.callbacks().check_live()?;
         let device = context.device();
@@ -511,7 +520,10 @@ impl TextureCache {
                 view_formats: &[],
             };
             let texture = device.create_texture(&allocation);
-            work.created_texture_calls += 1;
+            #[cfg(feature = "gpu-resource-stats")]
+            {
+                _work.created_texture_calls += 1;
+            }
             let view = texture.create_view(&wgpu::TextureViewDescriptor {
                 dimension: descriptor.view_dimension,
                 aspect: descriptor.view_aspect,
@@ -526,6 +538,11 @@ impl TextureCache {
             };
             (cached, reservation)
         };
+        #[cfg(feature = "gpu-resource-stats")]
+        {
+            let mut pool = lock_pool(&self.0);
+            pool.active_bytes = pool.active_bytes.saturating_add(cached.estimated_bytes);
+        }
         let lease = Arc::new(TextureLease {
             cache: Arc::downgrade(&self.0),
             unavailable: Arc::clone(context.unavailable_signal()),
@@ -654,6 +671,12 @@ impl Drop for TextureLease {
         if let Some(cache) = self.cache.upgrade() {
             let mut idle = lock_pool(&cache);
             idle.active = idle.active.saturating_sub(1);
+            #[cfg(feature = "gpu-resource-stats")]
+            {
+                idle.active_bytes = idle
+                    .active_bytes
+                    .saturating_sub(texture.as_ref().unwrap().estimated_bytes);
+            }
             if self.is_live()
                 && idle.max_active > 0
                 && let Some(remaining) = idle

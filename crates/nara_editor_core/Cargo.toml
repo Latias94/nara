@@ -7,6 +7,7 @@ license.workspace = true
 publish = false
 
 [dependencies]
+nara_telemetry = { workspace = true, features = ["serde", "chrome"] }
 dopesheet.workspace = true
 nara_animation = { workspace = true, features = ["authoring", "runtime"] }
 nara_asset.workspace = true

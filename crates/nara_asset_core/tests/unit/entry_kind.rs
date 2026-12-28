@@ -40,8 +40,9 @@ fn built_in_wire_tags_remain_stable() {
         Quest,
         VfxEffect3d,
         AiBundle,
+        Video,
     ];
-    for (tag, kind) in (1..=36).zip(builtin) {
+    for (tag, kind) in (1..=37).zip(builtin) {
         assert_eq!(kind.to_wire(), tag);
         assert_eq!(kind.checked_to_wire(), Some(tag));
         assert_eq!(NpakEntryKind::from_wire(tag), Some(kind));
@@ -59,7 +60,7 @@ fn built_in_wire_tags_remain_stable() {
     ] {
         assert_eq!(NpakEntryKind::from_builtin_name(invalid), None);
     }
-    for tag in [0, 37, 100, CUSTOM_TAG_BIT - 1] {
+    for tag in [0, 38, 100, CUSTOM_TAG_BIT - 1] {
         assert_eq!(NpakEntryKind::from_wire(tag), None);
         assert_eq!(NpakEntryKind::custom_raw(tag), None);
     }
@@ -82,6 +83,7 @@ fn built_in_wire_tags_remain_stable() {
         (Quest, "quest"),
         (VfxEffect3d, "vfx_effect3d"),
         (AiBundle, "ai_bundle"),
+        (Video, "video"),
     ] {
         assert_eq!(kind.builtin_name(), Some(name));
         assert_eq!(kind.to_string(), name);
@@ -148,10 +150,11 @@ fn product_compression_has_feature_independent_cache_tags() {
 }
 
 #[test]
-fn graphs_and_ai_require_import_before_delivery() {
+fn graphs_ai_and_video_require_import_before_delivery() {
     use crate::classification::*;
     for (suffix, importer, kind) in [
         ("ai.ron", AI_IMPORTER, NpakEntryKind::AiBundle),
+        ("webm", VIDEO_IMPORTER, NpakEntryKind::Video),
         (
             "shadergraph.ron",
             SHADER_GRAPH_IMPORTER,

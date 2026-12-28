@@ -1,5 +1,5 @@
 use super::*;
-use crate::gpu::RenderGraphPassKind;
+use crate::gpu::{ImageProducerContext, ImageProduction, RenderGraphPassKind, begin_color_pass};
 
 impl Renderer {
     pub(super) fn record_target(
@@ -12,7 +12,91 @@ impl Renderer {
         recording: &mut SubmissionRecording<'_>,
     ) -> Result<(usize, usize, usize), WgpuRenderError> {
         nara_app::profile_scope!("nara.render.record");
-        let graph = &plan.frame.graph;
+        let plan = match plan {
+            TargetPlan::Graph(graph) => graph,
+            TargetPlan::Producer(plan) => {
+                let RenderFrameTarget::Image(image) = frame.packet.target() else {
+                    return Err(WgpuRenderError::InvalidTarget("producer needs an image"));
+                };
+
+                let entry = self
+                    .passes
+                    .producers
+                    .get_mut(&image.image())
+                    .expect("planned producer");
+                if entry.state.verifying() {
+                    let (output, _) = entry
+                        .state
+                        .committed
+                        .as_ref()
+                        .ok_or(WgpuRenderError::TargetsBusy)?;
+                    output.texture_for_submission(&self.context)?;
+                    images.push((image, output.clone()));
+                    return Ok((0, 0, 0));
+                }
+                entry.state.registration = frame.packet.image_registration().cloned();
+                entry.state.pending = true;
+                let mut context = ImageProducerContext {
+                    world,
+                    frame: frame.packet(),
+                    image,
+                    gpu: &self.context,
+                    encoder: recording.encoder,
+                    work: recording.work,
+                    resources: &mut self.resources,
+                    remaining: plan.new_leases,
+                    committed: entry.state.committed.as_ref().map(|(output, _)| output),
+                };
+                let output = match entry.producer.record(&mut context)? {
+                    ImageProduction::Updated(output) => {
+                        if output.producer().is_some()
+                            || !output.matches_target(&self.context, image)
+                            || context
+                                .committed
+                                .is_some_and(|old| Arc::ptr_eq(&old.0, &output.0))
+                            || images
+                                .iter()
+                                .any(|(_, other)| Arc::ptr_eq(&other.0, &output.0))
+                        {
+                            return Err(WgpuRenderError::InvalidTarget(
+                                "producer returned an invalid fresh output",
+                            ));
+                        }
+                        output
+                    }
+                    ImageProduction::ReuseCommitted(output) => {
+                        if context.committed != Some(&output) {
+                            return Err(WgpuRenderError::InvalidTarget(
+                                "image was not committed by this producer",
+                            ));
+                        }
+                        output.texture_for_submission(&self.context)?;
+                        entry.abort();
+                        output
+                    }
+                    ImageProduction::NotReady => {
+                        let output = if let Some(output) = context.committed {
+                            output.texture_for_submission(&self.context)?;
+                            output.clone()
+                        } else {
+                            let output = WgpuImageOutput::new(context.acquire_output(false)?)?;
+                            drop(begin_color_pass(
+                                context.encoder,
+                                output.native_view().ok_or(WgpuRenderError::DeviceLost)?,
+                                "nara_pending_image",
+                                wgpu::LoadOp::Clear(wgpu::Color::TRANSPARENT),
+                            ));
+                            output
+                        };
+                        entry.abort();
+                        output
+                    }
+                };
+                images.push((image, output));
+                return Ok((0, 0, 0));
+            }
+        };
+        let graph = &plan.graph;
         let slots = self.resources.graph_textures(
             &self.context,
             graph.slot_descriptors(),
@@ -39,7 +123,7 @@ impl Renderer {
         let target = target
             .or_else(|| output.as_ref().and_then(|(_, output)| output.target()))
             .ok_or(WgpuRenderError::DeviceLost)?;
-        let bindings = GraphBindings::new(&plan.frame, &slots, target, submission);
+        let bindings = GraphBindings::new(plan, &slots, target, submission);
         let scene_target = bindings.scene_target()?;
         let mut packet = frame.packet.clone();
         if !packet.image_inputs().is_empty() {
@@ -241,4 +325,39 @@ fn scope_view(node: FrameNode) -> Option<usize> {
         FrameNode::PostProcess { view, .. } => view,
         FrameNode::ClearTransparent | FrameNode::BlitScene | FrameNode::Overlay(_) => None,
     }
+}
+
+/// Capture identity before reordering, deferred acquisition or producer reuse.
+/// A submission spanning different frame keys has no single owner.
+#[cfg(feature = "gpu-resource-stats")]
+pub(super) fn capture_key(
+    _world: &World,
+    packet: &RenderFramePacket,
+) -> Option<nara_telemetry::FrameKey> {
+    use nara_telemetry::{FrameKey, FrameSource};
+    let source = packet.source_generation();
+    if let Some((_generation, _index)) = packet.runtime_frame_identity() {
+        return nara_app::with_telemetry!(
+            {
+                _world
+                    .get_resource::<nara_app::RuntimeTelemetry>()?
+                    .display_key(_generation.get(), _index)
+            },
+            None
+        );
+    }
+    let current: Option<FrameKey> = nara_app::with_telemetry!(
+        {
+            _world
+                .get_resource::<nara_app::RuntimeTelemetry>()
+                .and_then(|t| t.frame)
+        },
+        None
+    );
+    let generation = source.independent_generation()?;
+    Some(FrameKey {
+        session_epoch: current.map_or(generation, |k| k.session_epoch),
+        source: FrameSource::Independent(generation),
+        sequence: packet.frame_index(),
+    })
 }

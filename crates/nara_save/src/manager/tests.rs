@@ -549,6 +549,15 @@ mod native {
         ));
         let slot = manager.get_mut(key.as_str()).unwrap();
         assert!(matches!(
+            slot.try_import_verified(ManagedImportRequest {
+                expected_revision: slot.observed_revision(),
+                operation_id: SaveOperationId(99),
+                bytes: Vec::new(),
+                policy: ManagedImportPolicy::RequireUnchanged,
+            }),
+            Err(SaveError::Quarantined { .. })
+        ));
+        assert!(matches!(
             slot.checkpoint_blocking(Progress::new(0, 0)),
             Err(SaveError::Quarantined { .. })
         ));

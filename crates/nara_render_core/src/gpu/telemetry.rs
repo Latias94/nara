@@ -21,15 +21,44 @@ pub struct GpuTelemetry {
     /// CPU-side work and its submission identity, available before GPU timings settle.
     pub native_work: Option<(SubmissionTicket, WgpuNativeWorkStats)>,
     #[cfg(feature = "timestamp-support")]
+    pub timing_ticket: Option<SubmissionTicket>,
+    #[cfg(feature = "timestamp-support")]
     pub frame_timing: Option<GpuFrameTiming>,
     #[cfg(feature = "timestamp-support")]
     pub pass_timings: Option<GpuPassTimings>,
     #[cfg(feature = "timestamp-support")]
     pub counters: Option<GpuCounterSample>,
+    #[cfg(not(feature = "gpu-resource-stats"))]
+    pub gpu_driven_stats: DisabledGpuDrivenStats,
+    #[cfg(feature = "gpu-resource-stats")]
     pub gpu_driven_stats: HashMap<(RenderTarget, RenderViewId), GpuDrivenStats>,
 }
 
+/// Keeps shader diagnostics live without materializing the optional stats iterator.
+#[cfg(not(feature = "gpu-resource-stats"))]
+#[derive(Debug, Default)]
+pub struct DisabledGpuDrivenStats;
+#[cfg(not(feature = "gpu-resource-stats"))]
+impl DisabledGpuDrivenStats {
+    pub fn clear(&mut self) {}
+    pub fn extend(
+        &mut self,
+        _: impl IntoIterator<Item = ((RenderTarget, RenderViewId), GpuDrivenStats)>,
+    ) {
+    }
+}
 impl GpuTelemetry {
+    #[cfg(feature = "timestamp-support")]
+    pub(super) fn publish_completed(
+        &mut self,
+        timing: Option<(SubmissionTicket, GpuFrameTiming, Option<&GpuPassTimings>)>,
+        counters: Option<GpuCounterSample>,
+    ) {
+        self.timing_ticket = timing.map(|t| t.0);
+        self.frame_timing = timing.map(|t| t.1);
+        self.pass_timings = timing.and_then(|t| t.2.cloned());
+        self.counters = counters;
+    }
     #[cfg(feature = "timestamp-support")]
     pub fn scope_timings(&self) -> Option<&GpuScopeTimings> {
         Some(self.pass_timings.as_ref()?.scopes())

@@ -78,6 +78,7 @@ pub(super) struct ProductLinks {
     pub(super) tilesets: BTreeMap<AssetProductRef, TileSetAsset>,
     pub(super) sprite_animations: BTreeMap<AssetId, Vec<SpriteAnimationReference>>,
     pub(super) audio_streams: Vec<AudioStreamReference>,
+    pub(super) video_audio: Vec<(AssetProductRef, AssetProductRef)>,
     pub(super) mix_audio: BTreeSet<(AssetProductRef, AssetProductRef, MusicSourceMode)>,
     pub(super) audio_products: BTreeMap<AssetProductRef, (AudioCodec, bool)>,
     pub(super) product_kinds: Vec<(AssetProductRef, AssetProductRef, NpakEntryKind, bool)>,
@@ -182,6 +183,19 @@ impl ProductLinks {
         stop: &mut dyn FnMut() -> bool,
         mut report: impl FnMut(DeliveryError, AssetProductRef),
     ) -> Result<(), DeliveryError> {
+        for &(owner, dependency) in &self.video_audio {
+            check_stop(stop)?;
+            if let Some((codec, _)) = self.audio_products.get(&dependency)
+                && *codec != AudioCodec::Opus
+            {
+                report(
+                    cooker.asset(owner.source_id())?.error(format!(
+                        "video {owner} requires an Ogg Opus companion, got {codec:?}"
+                    )),
+                    dependency,
+                );
+            }
+        }
         for &(owner, dependency, mode) in &self.mix_audio {
             check_stop(stop)?;
             let Some(&(codec, fits)) = self.audio_products.get(&dependency) else {

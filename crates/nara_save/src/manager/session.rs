@@ -3,8 +3,8 @@ use std::sync::Arc;
 use nara_reflect::Schema;
 
 use super::{
-    PrepareMigration, SaveLifecycleEvent, SaveManagerConfig, SaveMerge, SaveRequestState,
-    SaveSlotStatus,
+    ManagedImportRequest, ManagedImportStatus, PrepareMigration, SaveLifecycleEvent,
+    SaveManagerConfig, SaveMerge, SaveRequestState, SaveSlotStatus,
 };
 use crate::{
     SaveBackend, SaveCommitReceipt, SaveCommitRequest, SaveError, SaveMutation, SaveOperationId,
@@ -17,6 +17,8 @@ pub(super) struct SaveView<T> {
     pub(super) status: SaveSlotStatus,
     pub(super) request_state: SaveRequestState,
     pub(super) snapshot: Option<Arc<T>>,
+    pub(super) revision: Option<SaveRevision>,
+    pub(super) import: Option<(SaveOperationId, ManagedImportStatus)>,
     pub(super) receipt: Option<SaveCommitReceipt>,
     // A reload can publish external changes while a newer Web checkpoint waits for the worker.
     pub(super) reload_generation: u64,
@@ -30,6 +32,8 @@ impl<T> Default for SaveView<T> {
             capabilities: None,
             request_state: SaveRequestState::Opening,
             snapshot: None,
+            revision: None,
+            import: None,
             receipt: None,
             reload_generation: 0,
         }
@@ -84,6 +88,11 @@ struct Attempt<T> {
     fingerprint: Option<blake3::Hash>,
 }
 
+enum Import<T> {
+    Validate(ManagedImportRequest),
+    Observe(SaveCommitRequest, Arc<T>, blake3::Hash),
+}
+
 pub(super) struct Session<T, B> {
     pub(super) store: SaveStore<B>,
     pub(super) view: SaveView<T>,
@@ -96,6 +105,8 @@ pub(super) struct Session<T, B> {
     verified_primary: bool,
     queued: Option<Pending<T>>,
     unresolved: Option<Attempt<T>>,
+    import: Option<Import<T>>,
+    pub(super) refresh_import: bool,
     pending_remote_merge: bool,
     read_only_reason: Option<String>,
     #[cfg(any(unix, windows))]
@@ -116,6 +127,8 @@ impl<T: Schema, B: SaveBackend> Session<T, B> {
             verified_primary: false,
             queued: None,
             unresolved: None,
+            import: None,
+            refresh_import: false,
             pending_remote_merge: false,
             read_only_reason: None,
             #[cfg(any(unix, windows))]
@@ -168,13 +181,100 @@ impl<T: Schema, B: SaveBackend> Session<T, B> {
     }
 
     pub(super) fn needs_retry(&self) -> bool {
-        !matches!(self.baseline, Baseline::Observed(_))
+        self.import.is_some()
+            || !matches!(self.baseline, Baseline::Observed(_))
             || self.unresolved.is_some()
             || (self.store.backend().capabilities().writable && self.queued.is_some())
     }
 
     pub(super) fn has_pending_write(&self) -> bool {
-        self.queued.is_some() || self.unresolved.is_some()
+        self.import.is_some() || self.queued.is_some() || self.unresolved.is_some()
+    }
+
+    pub(super) fn begin_import(&mut self, request: ManagedImportRequest) -> Result<(), SaveError> {
+        let super::ManagedImportPolicy::RequireUnchanged = request.policy;
+        if !self.store.backend().capabilities().writable {
+            return Err(SaveError::PermissionDenied);
+        }
+        let current_revision = match self.baseline {
+            Baseline::Observed(revision) => revision,
+            Baseline::Quarantined { revision, .. } => {
+                return Err(SaveError::Quarantined { revision });
+            }
+            Baseline::Reload => return Err(SaveError::SlotBusy),
+        };
+        if request.expected_revision != current_revision {
+            return Err(SaveError::Conflict { current_revision });
+        }
+        self.view.import = Some((request.operation_id, ManagedImportStatus::Import));
+        self.import = Some(Import::Validate(request));
+        Ok(())
+    }
+
+    // Never enter the checkpoint retry/merge loop. Once publication is uncertain,
+    // only inspect the original ID and baseline, even after a transient read error.
+    async fn advance_import(&mut self, import: Import<T>) -> Result<(), SaveError> {
+        let observing = matches!(import, Import::Observe(..));
+        let (request, value, digest) = match import {
+            Import::Validate(input) => {
+                let digest = blake3::hash(&input.bytes);
+                let (request, value) = SaveCommitRequest::verified_import::<T>(
+                    self.key.clone(),
+                    input.expected_revision,
+                    input.operation_id,
+                    input.bytes,
+                    self.store.limits(),
+                )?;
+                (request, Arc::new(value), digest)
+            }
+            Import::Observe(request, value, digest) => (request, value, digest),
+        };
+        let id = request.operation_id;
+        let expected = request.expected_revision;
+        let result = {
+            let asynchronous = async {
+                if observing {
+                    self.store
+                        .recover_commit_async(&self.key, expected, id)
+                        .await
+                } else {
+                    self.store.backend().commit(request.clone()).await
+                }
+            };
+            #[cfg(any(unix, windows))]
+            let result = if self.direct_blocking {
+                if observing {
+                    self.store.recover_commit_blocking(&self.key, expected, id)
+                } else {
+                    self.store.backend().commit_blocking(request.clone())
+                }
+            } else {
+                asynchronous.await
+            };
+            #[cfg(not(any(unix, windows)))]
+            let result = asynchronous.await;
+            result
+        };
+        match result {
+            Ok(receipt) => {
+                self.confirm(receipt, Some(value), Some(digest), None);
+                // A recovered receipt may predate another writer's current revision.
+                self.refresh_import = true;
+                self.view.import = Some((id, ManagedImportStatus::Committed(receipt)));
+                Ok(())
+            }
+            Err(error) => {
+                if matches!(
+                    error,
+                    SaveError::Indeterminate { .. }
+                        | SaveError::ReceiptPresentButUnconfirmed { .. }
+                ) || (observing && !matches!(error, SaveError::Conflict { .. }))
+                {
+                    self.import = Some(Import::Observe(request, value, digest));
+                }
+                Err(error)
+            }
+        }
     }
 
     fn schema(&mut self) -> Result<SaveSchema, SaveError> {
@@ -191,9 +291,32 @@ impl<T: Schema, B: SaveBackend> Session<T, B> {
         operation_id: impl FnMut(&B) -> Result<SaveOperationId, SaveError>,
         refresh: bool,
     ) -> Result<(), SaveError> {
-        let had_write = self.queued.is_some() || self.unresolved.is_some();
+        let had_write = self.has_pending_write();
         let previous_receipt = self.view.receipt;
-        let result = self.write_checkpoints(operation_id, refresh).await;
+        let result = if let Some(import) = self.import.take() {
+            let id = self.view.import.as_ref().expect("admitted import").0;
+            let result = self.advance_import(import).await;
+            if let Err(error) = &result {
+                let status = match error {
+                    SaveError::Conflict { current_revision } => {
+                        self.refresh_import = true;
+                        ManagedImportStatus::Conflict(*current_revision)
+                    }
+                    _ if self.import.is_some() => ManagedImportStatus::Indeterminate,
+                    _ => ManagedImportStatus::Rejected(error.to_string()),
+                };
+                self.view.import = Some((id, status));
+            }
+            result
+        } else {
+            let refresh = refresh || self.refresh_import;
+            let result = self.write_checkpoints(operation_id, refresh).await;
+            self.refresh_import = false;
+            result
+        };
+        if let Baseline::Observed(revision) = self.baseline {
+            self.view.revision = revision;
+        }
         self.view.capabilities = Some(self.store.backend().capabilities());
         // Keep the original decode error visible while the quarantined revision is unchanged.
         self.view.status = match (&result, &self.baseline) {
@@ -240,7 +363,7 @@ impl<T: Schema, B: SaveBackend> Session<T, B> {
                     }
                 }
                 if had_write {
-                    if terminal || (self.queued.is_none() && self.unresolved.is_none()) {
+                    if !self.has_pending_write() || (terminal && self.import.is_none()) {
                         self.view.request_state = SaveRequestState::Rejected(error.to_string());
                     } else {
                         self.view.request_state = SaveRequestState::Retrying {
@@ -568,6 +691,7 @@ impl<T: Schema, B: SaveBackend> Session<T, B> {
                         _ => false,
                     };
                     if !deleting
+                        && !self.refresh_import
                         && historical
                         && let Some(migration) = &self.migration
                         && let Some(schema) = self.schema

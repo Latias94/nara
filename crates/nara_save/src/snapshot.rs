@@ -102,7 +102,15 @@ impl<T: SnapshotRecord + PostcardField> PostcardField for SnapshotRecords<T> {
 
 /// Verifies an exported NSAV checkpoint against the requested schema and default limits.
 pub fn decode_typed_snapshot<T: Schema>(bytes: &[u8]) -> Result<T, SaveError> {
-    let limits = SaveLimits::default();
+    decode_typed_snapshot_with_limits(bytes, SaveLimits::default())
+}
+
+/// Validates both envelope and typed payload under bounded budgets.
+pub fn decode_typed_snapshot_with_limits<T: Schema>(
+    bytes: &[u8],
+    limits: SaveLimits,
+) -> Result<T, SaveError> {
+    let limits = limits.bounded();
     let location = || SaveLocation::Slot("snapshot".into());
     SaveFile::parse_with_limits(bytes, limits, location)?.decode_with_limits(
         SaveSchema::of::<T>()?,

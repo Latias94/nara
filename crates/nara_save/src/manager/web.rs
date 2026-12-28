@@ -87,7 +87,7 @@ pub struct WebSaveSlot<T, B = super::PlatformBackend> {
     startup: Option<StartupDeadline>,
     pub(super) view: SaveView<T>,
     task: Option<Work<T, B>>,
-    idle: Option<Session<T, B>>,
+    pub(super) idle: Option<Session<T, B>>,
     queued: Option<(Option<T>, u64)>,
     retry_in: Duration,
     retry_open: bool,
@@ -352,7 +352,20 @@ impl<T: Schema, B: ManagedBackend> WebSaveSlot<T, B> {
         self.enqueue(None)
     }
 
+    pub(super) fn start_import(&mut self) {
+        self.retry_in = Duration::ZERO;
+        self.start_write();
+    }
+
     fn enqueue(&mut self, value: Option<T>) -> Result<(), SaveError> {
+        if self
+            .view
+            .import
+            .as_ref()
+            .is_some_and(|(_, status)| status.active())
+        {
+            return Err(SaveError::SlotBusy);
+        }
         if self
             .idle
             .as_ref()
@@ -383,7 +396,7 @@ impl<T: Schema, B: ManagedBackend> WebSaveSlot<T, B> {
 
     fn start_write(&mut self) {
         let Some(session) = &self.idle else { return };
-        let refresh = session.store.backend().changed();
+        let refresh = session.store.backend().changed() || session.refresh_import;
         let has_write = self.queued.is_some() || session.needs_retry();
         if !refresh && self.queued.is_none() && (!has_write || !self.retry_in.is_zero()) {
             return;
@@ -406,7 +419,8 @@ impl<T: Schema, B: ManagedBackend> WebSaveSlot<T, B> {
             }
             self.view.request_state = SaveRequestState::Writing;
         }
-        let may_write = session.has_pending_write() || self.config.migration.is_some();
+        let may_write = session.has_pending_write()
+            || (self.config.migration.is_some() && !session.refresh_import);
         let task = io_pool().spawn_local(async move {
             let _ = session.advance(ManagedBackend::operation_id, refresh).await;
             Ok(session)

@@ -28,7 +28,7 @@ kira::command_writers_and_readers! {
     pitch: ValueChangeCommand<PlaybackRate>,
     pause: bool,
     stop: Tween,
-    seek: usize,
+    seek: (usize, u64),
     looping: bool,
 }
 
@@ -37,6 +37,7 @@ pub(super) struct StreamSoundHandle {
     commands: CommandWriters,
     shared: Arc<Shared>,
     errors: std::sync::Mutex<rtrb::Consumer<AudioStreamError>>,
+    requested: u64,
     last_error: Option<AudioStreamError>,
 }
 
@@ -84,7 +85,14 @@ impl StreamSoundHandle {
 
     pub(super) fn seek_to(&mut self, frame: usize) {
         self.collect_errors();
-        self.commands.seek.write(frame);
+        self.requested = self
+            .requested
+            .checked_add(1)
+            .expect("seek sequence exhausted");
+        self.commands.seek.write((frame, self.requested));
+    }
+    pub(super) fn applied(&self) -> bool {
+        self.shared.applied.load(Ordering::Acquire) == self.requested
     }
 
     // Preserve the newest error across a seek racing a terminal failure. Only a
@@ -107,6 +115,7 @@ impl StreamSoundHandle {
 }
 
 pub(super) struct Shared {
+    applied: AtomicU64,
     position: AtomicU64,
     state: AtomicU8,
 }
@@ -241,6 +250,7 @@ impl<W: SampleWindow> StreamSoundData<W> {
             Phase::Playing
         };
         let shared = Arc::new(Shared {
+            applied: AtomicU64::new(0),
             position: AtomicU64::new((range.start as f64 / rate).to_bits()),
             state: AtomicU8::new(phase.state() as u8),
         });
@@ -286,6 +296,7 @@ impl<W: SampleWindow> StreamSoundData<W> {
                 commands,
                 shared,
                 errors: std::sync::Mutex::new(errors),
+                requested: 0,
                 last_error: None,
             },
         ))
@@ -393,13 +404,16 @@ impl<W: SampleWindow> StreamSound<W> {
             self.range.end = self.frames;
             self.range.loop_start = looping.then_some(0);
         }
-        if let Some(start) = seek {
+        if let Some((start, _)) = seek {
             self.range.start = start;
             self.fraction = 0.0;
         }
         self.offset = 0;
         self.window.reset(self.range);
         self.publish_position();
+        if let Some((_, generation)) = seek {
+            self.shared.applied.store(generation, Ordering::Release);
+        }
     }
 }
 

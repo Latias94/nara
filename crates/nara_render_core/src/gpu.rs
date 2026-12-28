@@ -28,6 +28,7 @@ mod output;
 pub mod pass;
 mod pipeline_cache;
 mod prewarm;
+mod producer;
 pub use prewarm::{PsoPrewarmOutcome, PsoPrewarmQueue, PsoPrewarmReport};
 pub mod post_process;
 mod ray_tracing;
@@ -123,6 +124,10 @@ pub use post_process::{
     FxaaSettings, HdrSettings, LutDomain, PostProcessInvocation, PostProcessPass,
     PostProcessShaderDiagnostic, PostProcessStage, PostProcessViewScope, ScreenFadeSettings,
     SharpenSettings, ToneMapping, VignetteSettings,
+};
+pub use producer::{
+    ImagePlanContext, ImageProducerContext, ImageProducerPlan, ImageProduction,
+    PersistentImageProducer,
 };
 #[cfg(not(target_family = "wasm"))]
 pub use readback::{FrameReadback, TextureReadback, poll_gpu, readback_rgba8};

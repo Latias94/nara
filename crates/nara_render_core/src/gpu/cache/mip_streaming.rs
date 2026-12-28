@@ -1564,7 +1564,10 @@ impl GpuImageCache {
                 | wgpu::TextureUsages::COPY_SRC,
             view_formats: &[],
         });
-        work.created_texture_calls += 1;
+        #[cfg(feature = "gpu-resource-stats")]
+        {
+            work.created_texture_calls += 1;
+        }
 
         for (level, bytes) in &decoded_mips {
             let ext = old
@@ -1697,7 +1700,10 @@ impl GpuImageCache {
                 | wgpu::TextureUsages::COPY_SRC,
             view_formats: &[],
         });
-        work.created_texture_calls += 1;
+        #[cfg(feature = "gpu-resource-stats")]
+        {
+            work.created_texture_calls += 1;
+        }
 
         for (layer_idx, level, bytes) in &decoded_layers {
             let ext = first
@@ -1817,6 +1823,7 @@ impl GpuImageCache {
                 }
                 result => result?,
             };
+            self.has_pending_queue_writes = true;
             self.queue.write_texture(
                 wgpu::TexelCopyTextureInfo {
                     mip_level: local_mip,
@@ -1838,8 +1845,10 @@ impl GpuImageCache {
                     ..size
                 },
             );
-            work.issued_texture_write_calls += 1;
-            work.record_upload(strip.bytes.len());
+            if cfg!(feature = "gpu-resource-stats") {
+                work.issued_texture_write_calls += 1;
+                work.record_upload(strip.bytes.len());
+            }
             self.remaining = self.remaining.saturating_sub(strip.bytes.len());
             row += strip.rows * bh;
         }

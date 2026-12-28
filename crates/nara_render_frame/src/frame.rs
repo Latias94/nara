@@ -70,6 +70,12 @@ impl RenderPresentationStamp {
 }
 
 impl RenderFrameSourceGeneration {
+    pub const fn independent_generation(self) -> Option<u64> {
+        match self.0 {
+            RenderFrameSourceKind::Independent(n) => Some(n),
+            _ => None,
+        }
+    }
     /// Allocates one non-reused process-local stream without constructing a gameplay Runtime.
     pub fn try_acquire() -> Option<Self> {
         NEXT_RENDER_SOURCE
@@ -457,6 +463,20 @@ impl RenderFramePacket {
     #[must_use]
     pub const fn world_canvas(&self) -> Option<WorldCanvasFrame> {
         self.world_canvas
+    }
+
+    /// Identity frozen by Extract, or the explicit runtime index of a manual packet.
+    #[must_use]
+    pub const fn runtime_frame_identity(&self) -> Option<(RuntimeGeneration, u64)> {
+        let Some(generation) = self.source_generation.runtime_generation() else {
+            return None;
+        };
+        // The host may number redraws independently of the extracted real clock.
+        let index = match self.captured_time {
+            Some(time) => time.real().frame,
+            None => self.frame_index,
+        };
+        Some((generation, index))
     }
 
     /// The frozen original Extract sample, unavailable for manually supplied views.

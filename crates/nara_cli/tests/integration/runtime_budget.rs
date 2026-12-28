@@ -107,6 +107,7 @@ fn cli_checks_inclusive_project_limits_and_exports_replayable_trace() {
         report["budget"],
         json!({
             "ok": true,
+            "verdict": "passed", "gpu_coverage_bps": 10000, "hitches": [],
             "snapshot_count": 1,
             "frame_sample_count": 1,
             "checks": [
@@ -332,6 +333,9 @@ fn cli_rejects_malformed_config_snapshot_and_trace_with_typed_diagnostics() {
         ("invalid.ron", "(max_resident_assets: )"),
         ("invalid.ron", "(max_frame_p95_ms: NaN)"),
         ("invalid.json", r#"{"max_resident_asset": 6}"#),
+        ("invalid.json", r#"{"max_vram_mb": 1e300}"#),
+        ("invalid.json", r#"{"max_frame_p95_ms": 1e20}"#),
+        ("invalid.json", r#"{"min_gpu_coverage_bps": 10001}"#),
     ] {
         fs::write(root.join(file), source).unwrap();
         let report = verify(
@@ -1378,4 +1382,99 @@ fn cli_perf_suite_merges_budget_file_and_skips_capture_without_capture_budgets()
             .iter()
             .all(|diag| diag["severity"] != "error")
     );
+}
+
+#[test]
+fn cli_hitch_and_coverage_gates_use_full_frame_evidence() {
+    let root = fixture("");
+    let run = |sample: Value, exit| {
+        fs::write(root.path().join("snapshot.json"), sample.to_string()).unwrap();
+        verify(
+            root.path(),
+            &[
+                "budget",
+                "--budget-report",
+                "snapshot.json",
+                "--budget-file",
+                "limits.json",
+            ],
+            exit,
+        )["budget"]
+            .clone()
+    };
+    let limits = root.path().join("limits.json");
+    let spec = json!({
+        "max_hitches": 0,
+        "hitch_limits_ns": [5_000_000, 5_000_000, 5_000_000, 5_000_000],
+        "min_gpu_coverage_bps": 10_000,
+    });
+    fs::write(&limits, spec.to_string()).unwrap();
+    let budget = run(
+        json!({"cpu_frame_ms":9,"fixed_sim_ms":1,"gpu_frame_ms":1,"present_wait_ms":0}),
+        1,
+    );
+    assert_eq!(budget["verdict"], "exceeded");
+    assert_eq!(budget["gpu_coverage_bps"], 10000);
+    assert_eq!(budget["hitches"][0]["primary"], "cpu_work");
+    assert_eq!(budget["ok"], false);
+    fs::write(limits, r#"{"min_gpu_coverage_bps":1}"#).unwrap();
+    let missing = run(json!({"cpu_frame_ms":9}), 3);
+    assert_eq!(missing["gpu_coverage_bps"], 0);
+    assert_eq!(missing["verdict"], "insufficient_evidence");
+}
+
+#[test]
+fn cli_never_rounds_up_fractional_upper_limits() {
+    let root = fixture("");
+    fs::write(
+        root.path().join("snapshot.json"),
+        r#"{"vram_bytes":1048577,"cpu_frame_ms":1.000001}"#,
+    )
+    .unwrap();
+    let report = verify(
+        root.path(),
+        &[
+            "budget",
+            "--budget-report",
+            "snapshot.json",
+            "--max-vram-mb",
+            "1.0000007",
+            "--max-frame-p95-ms",
+            "1.0000007",
+        ],
+        1,
+    );
+    let checks = report["budget"]["checks"].as_array().unwrap();
+    assert_eq!(checks.len(), 2);
+    for check in checks {
+        assert_eq!(check["ok"], false);
+        assert!(check["observed"].as_f64().unwrap() > check["limit"].as_f64().unwrap());
+    }
+}
+
+#[test]
+fn cli_trace_cpu_spans_are_independent_of_counter_count() {
+    let root = fixture("");
+    let span = |dur| json!({"ph":"X","name":"frame","cat":"nara_app::profiling","ts":dur,"dur":dur,"pid":1,"tid":1,"args":{}});
+    let counter = json!({"ph":"C","name":"nara.runtime_budget","cat":"budget","ts":0,"pid":1,"tid":1,"args":{"entity_count":7}});
+    fs::write(
+        root.path().join("snapshot.json"),
+        json!({"traceEvents":[counter,span(1000),span(9000)]}).to_string(),
+    )
+    .unwrap();
+    let report = verify(
+        root.path(),
+        &[
+            "budget",
+            "--budget-report",
+            "snapshot.json",
+            "--max-frame-p95-ms",
+            "9",
+            "--max-entities",
+            "7",
+        ],
+        0,
+    );
+    assert_eq!(report["budget"]["frame_sample_count"], 2);
+    assert_eq!(report["budget"]["checks"][0]["observed"], 9.0);
 }

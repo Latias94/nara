@@ -35,8 +35,14 @@ pub use ambiguity::{
 };
 mod clocks;
 mod configuration;
+mod pause;
+pub use pause::*;
+
+#[cfg(feature = "telemetry")]
+pub use profiling::RuntimeTelemetry;
+
 mod confirmed_effects;
-pub use confirmed_effects::{ConfirmedEffectQueue, ConfirmedEffectRecord};
+pub use confirmed_effects::*;
 #[cfg(feature = "diagnostics")]
 pub mod diagnostics;
 #[cfg(feature = "diagnostics")]
@@ -557,6 +563,11 @@ impl App {
         world.init_resource::<FixedTime>();
         world.init_resource::<RenderTime>();
         world.init_resource::<RuntimeTimeSettings>();
+        world.init_resource::<PauseReasonSet>();
+        world.init_resource::<PausePolicy>();
+        world.init_resource::<EffectivePauseState>();
+        #[cfg(feature = "telemetry")]
+        world.init_resource::<RuntimeTelemetry>();
         world.init_resource::<ResumeSimulationSettings>();
         world.init_resource::<ResumeSimulationReport>();
         world.insert_resource(SimulationAvailability::Active);

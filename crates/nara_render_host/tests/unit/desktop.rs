@@ -10,6 +10,7 @@ use nara_render_core::{
 
 use super::*;
 
+#[cfg(feature = "timestamp-support")]
 #[test]
 fn present_pacing_reports_successive_primary_intervals_across_reporting_windows() {
     let mut world = World::new();
@@ -42,6 +43,7 @@ fn present_pacing_reports_successive_primary_intervals_across_reporting_windows(
     assert!(pacing.intervals.is_empty());
 }
 
+#[cfg(feature = "timestamp-support")]
 #[test]
 fn present_pacing_excludes_primary_downtime_while_secondary_keeps_presenting() {
     let mut world = World::new();
@@ -706,6 +708,7 @@ fn wait_redraw_propagates_from_an_image_through_consumers_only() {
 
 #[test]
 #[ignore = "requires a native WGPU adapter"]
+#[cfg(feature = "timestamp-support")]
 fn render_stats_enables_desktop_pass_timing() {
     use nara_render_core::{
         RenderFrameSourceGeneration, build_image_render_frame_packet,
@@ -1497,4 +1500,31 @@ fn startup_and_repeated_acquisition_failures_have_a_terminal_boundary() {
             "primary window surface recovery exhausted"
         }));
     }
+}
+
+#[cfg(not(feature = "timestamp-support"))]
+#[test]
+#[ignore = "requires a native Vulkan adapter with timestamps"]
+fn disabled_profiler_ignores_render_stats_environment() {
+    if std::env::var_os("NARA_RENDER_STATS").as_deref() != Some(std::ffi::OsStr::new("1")) {
+        let status = std::process::Command::new(std::env::current_exe().unwrap())
+            .args([
+                "--ignored",
+                "disabled_profiler_ignores_render_stats_environment",
+            ])
+            .env("NARA_RENDER_STATS", "1")
+            .status()
+            .unwrap();
+        assert!(status.success());
+        return;
+    }
+    let mut driver = DesktopPresentationDriver::default();
+    let mut world = World::new();
+    world.init_resource::<Lifecycle>();
+    let instance =
+        wgpu::Instance::new(wgpu::InstanceDescriptor::new_without_display_handle_from_env());
+    assert!(driver.ensure_renderer(&mut world, instance, None).unwrap());
+    let device = driver.renderer.as_ref().unwrap().context().device();
+    assert!(!device.features().contains(wgpu::Features::TIMESTAMP_QUERY));
+    assert_eq!(device.get_internal_counters().hal.query_sets.read(), 0);
 }

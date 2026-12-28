@@ -36,7 +36,16 @@ wildcards = "deny"
 # Allow unversioned local paths for private packages and dev-dependencies.
 allow-wildcard-paths = true
 # Runtime-profile-only dependency bans (including dockspace and fret-host) are enforced by ci/check_boundaries.py.
-deny = []
+deny = [
+    { name = "ffmpeg" },
+    { name = "ffmpeg-next" },
+    { name = "ffmpeg-sys" },
+    { name = "ffmpeg-sys-next" },
+    { name = "steamworks" },
+    { name = "steamworks-sys" },
+    { name = "eos-sdk" },
+    { name = "eos-sdk-sys" },
+]
 
 [sources]
 unknown-registry = "deny"

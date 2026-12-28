@@ -1,0 +1,296 @@
+//! Persist prepared snapshots with progress before releasing SDK commands.
+use crate::{CapabilityStatus, PlatformCommand, StorageDurability};
+use std::{collections::BTreeSet, sync::Arc};
+#[derive(Clone, Debug, PartialEq, Eq, PartialOrd, Ord, nara_reflect::SchemaValue)]
+#[schema(crate = "nara_reflect")]
+pub struct AchievementKey {
+    pub profile_id: String,
+    pub achievement_id: String,
+    pub authoritative_event_id: String,
+}
+#[derive(Clone, Copy, Debug, PartialEq, Eq, nara_reflect::SchemaValue)]
+#[schema(crate = "nara_reflect")]
+pub enum AchievementDelivery {
+    #[schema(discriminant = 0)]
+    IdempotencyKey,
+    #[schema(discriminant = 1)]
+    QueryableUnlock,
+    #[schema(discriminant = 2)]
+    NaturallyIdempotent,
+    #[schema(discriminant = 3)]
+    Unverifiable,
+}
+#[derive(Clone, Copy, Debug, PartialEq, Eq, nara_reflect::SchemaValue)]
+#[schema(crate = "nara_reflect")]
+pub enum AchievementState {
+    #[schema(discriminant = 0)]
+    Speculative,
+    #[schema(discriminant = 1)]
+    Discarded,
+    #[schema(discriminant = 2)]
+    Staged,
+    #[schema(discriminant = 3)]
+    Pending,
+    #[schema(discriminant = 4)]
+    InFlight,
+    #[schema(discriminant = 5)]
+    VerifyRemote,
+    #[schema(discriminant = 6)]
+    AckPendingSave,
+    #[schema(discriminant = 7)]
+    Acknowledged,
+    #[schema(discriminant = 8)]
+    UnknownOutcome,
+}
+use AchievementState::*;
+#[derive(Clone, Debug, PartialEq, Eq, nara_reflect::SchemaValue)]
+#[schema(crate = "nara_reflect")]
+pub struct AchievementOutboxEntry {
+    pub key: AchievementKey,
+    pub confirmed_tick: u64,
+    pub delivery: AchievementDelivery,
+    pub state: AchievementState,
+    pub physical_attempts: u64,
+    pub logical_unlocks: u64,
+    pub duplicate_callbacks: u64,
+    pub unknown_outcomes: u64,
+}
+#[derive(Clone, Debug, Default, PartialEq, Eq, nara_reflect::Schema)]
+#[schema(
+    crate = "nara_reflect",
+    id = "nara.platform.AchievementOutbox",
+    version = 1
+)]
+pub struct AchievementOutboxSnapshot {
+    pub provider_id: String,
+    pub entries: Vec<AchievementOutboxEntry>,
+}
+#[derive(Debug, thiserror::Error, PartialEq, Eq)]
+pub enum OutboxError {
+    #[error("invalid outbox or account")]
+    InvalidSnapshot,
+    #[error("stale persistence receipt")]
+    StaleReceipt,
+    #[error("persistent storage required")]
+    NotDurable,
+    #[error("invalid achievement transition")]
+    InvalidTransition,
+}
+/// One provider and player. Keep authoritative events replayable until the staged save commits.
+pub struct AchievementOutbox {
+    snapshot: AchievementOutboxSnapshot,
+    profile: String,
+    version: Arc<()>,
+}
+pub struct OutboxCommit {
+    version: Arc<()>,
+    operation_id: u128,
+    snapshot: AchievementOutboxSnapshot,
+    dispatch: Option<AchievementKey>,
+}
+impl OutboxCommit {
+    pub fn snapshot(&self) -> &AchievementOutboxSnapshot {
+        &self.snapshot
+    }
+}
+fn valid(id: &str) -> bool {
+    !id.is_empty() && id.len() <= 512
+}
+impl AchievementOutboxEntry {
+    fn uncertain(&mut self) {
+        self.unknown_outcomes = self.unknown_outcomes.saturating_add(1);
+        self.state = match self.delivery {
+            AchievementDelivery::QueryableUnlock => VerifyRemote,
+            AchievementDelivery::Unverifiable => UnknownOutcome,
+            _ => Pending,
+        };
+    }
+}
+impl AchievementOutbox {
+    pub fn new(provider: &str, profile: &str) -> Result<Self, OutboxError> {
+        Self::restore(
+            provider,
+            profile,
+            AchievementOutboxSnapshot {
+                provider_id: provider.into(),
+                entries: vec![],
+            },
+        )
+    }
+    pub fn restore(
+        provider: &str,
+        profile: &str,
+        mut snapshot: AchievementOutboxSnapshot,
+    ) -> Result<Self, OutboxError> {
+        if !valid(provider)
+            || !valid(profile)
+            || snapshot.provider_id != provider
+            || snapshot.entries.len() > 65536
+            || !snapshot
+                .entries
+                .windows(2)
+                .all(|pair| pair[0].key < pair[1].key)
+        {
+            return Err(OutboxError::InvalidSnapshot);
+        }
+        let mut ids = BTreeSet::new();
+        for entry in &mut snapshot.entries {
+            let key = &entry.key;
+            if key.profile_id != profile
+                || !valid(&key.achievement_id)
+                || !valid(&key.authoritative_event_id)
+                || !ids.insert(key.achievement_id.clone())
+                || entry.logical_unlocks != u64::from(entry.state == Acknowledged)
+                || !matches!(
+                    entry.state,
+                    Pending | InFlight | VerifyRemote | Acknowledged | UnknownOutcome
+                )
+            {
+                return Err(OutboxError::InvalidSnapshot);
+            }
+            if entry.state == InFlight {
+                entry.uncertain()
+            }
+        }
+        Ok(Self {
+            snapshot,
+            profile: profile.into(),
+            version: Arc::new(()),
+        })
+    }
+    pub fn entries(&self) -> &[AchievementOutboxEntry] {
+        &self.snapshot.entries
+    }
+    pub fn speculate(
+        &mut self,
+        key: AchievementKey,
+        tick: u64,
+        delivery: AchievementDelivery,
+    ) -> Result<bool, OutboxError> {
+        if key.profile_id != self.profile
+            || !valid(&key.achievement_id)
+            || !valid(&key.authoritative_event_id)
+        {
+            return Err(OutboxError::InvalidSnapshot);
+        }
+        let entries = &mut self.snapshot.entries;
+        if entries
+            .iter()
+            .any(|e| e.key.achievement_id == key.achievement_id && e.state != Discarded)
+        {
+            return Ok(false);
+        }
+        entries.retain(|e| e.state != Discarded);
+        if entries.len() >= 65536 {
+            return Err(OutboxError::InvalidSnapshot);
+        }
+        let index = entries.partition_point(|e| e.key < key);
+        entries.insert(
+            index,
+            AchievementOutboxEntry {
+                key,
+                confirmed_tick: tick,
+                delivery,
+                state: Speculative,
+                physical_attempts: 0,
+                logical_unlocks: 0,
+                unknown_outcomes: 0,
+                duplicate_callbacks: 0,
+            },
+        );
+        self.version = Arc::new(());
+        Ok(true)
+    }
+    pub fn rollback_from(&mut self, tick: u64) {
+        for e in &mut self.snapshot.entries {
+            if e.state == Speculative && e.confirmed_tick >= tick {
+                e.state = Discarded;
+                self.version = Arc::new(())
+            }
+        }
+    }
+    pub fn confirm_through(&mut self, tick: u64) {
+        for e in &mut self.snapshot.entries {
+            if e.state == Speculative && e.confirmed_tick <= tick {
+                e.state = Staged;
+                self.version = Arc::new(())
+            }
+        }
+    }
+    /// Write ahead even for the first attempt. A crash between dispatch and ACK
+    /// must never cause blind resubmission to an unverifiable provider.
+    pub fn prepare(&self, operation_id: u128, capability: CapabilityStatus) -> OutboxCommit {
+        let mut snapshot = self.snapshot.clone();
+        snapshot
+            .entries
+            .retain(|e| !matches!(e.state, Speculative | Discarded));
+        let mut dispatch = None;
+        for e in &mut snapshot.entries {
+            match e.state {
+                Staged => e.state = Pending,
+                AckPendingSave => e.state = Acknowledged,
+                Pending if dispatch.is_none() && capability == CapabilityStatus::Available => {
+                    e.state = InFlight;
+                    e.physical_attempts = e.physical_attempts.saturating_add(1);
+                    dispatch = Some(e.key.clone());
+                }
+                _ => {}
+            }
+        }
+        OutboxCommit {
+            version: self.version.clone(),
+            operation_id,
+            snapshot,
+            dispatch,
+        }
+    }
+    pub fn committed(
+        &mut self,
+        commit: OutboxCommit,
+        receipt_id: u128,
+        durability: StorageDurability,
+    ) -> Result<Option<PlatformCommand>, OutboxError> {
+        if !durability.persistent() {
+            return Err(OutboxError::NotDurable);
+        }
+        if !Arc::ptr_eq(&self.version, &commit.version) || commit.operation_id != receipt_id {
+            return Err(OutboxError::StaleReceipt);
+        }
+        let mut entries = commit.snapshot.entries.into_iter();
+        for e in &mut self.snapshot.entries {
+            if !matches!(e.state, Speculative | Discarded) {
+                *e = entries.next().ok_or(OutboxError::StaleReceipt)?
+            }
+        }
+        self.version = Arc::new(());
+        Ok(commit.dispatch.map(PlatformCommand::Unlock))
+    }
+    /// A negative query or synchronous rejection proves it is safe to retry.
+    pub fn complete(
+        &mut self,
+        key: &AchievementKey,
+        outcome: Option<bool>,
+    ) -> Result<(), OutboxError> {
+        let e = self
+            .snapshot
+            .entries
+            .iter_mut()
+            .find(|e| &e.key == key)
+            .ok_or(OutboxError::InvalidTransition)?;
+        match (e.state, outcome) {
+            (Acknowledged | AckPendingSave, _) => {
+                e.duplicate_callbacks = e.duplicate_callbacks.saturating_add(1)
+            }
+            (InFlight | VerifyRemote | UnknownOutcome, Some(true)) => {
+                e.state = AckPendingSave;
+                e.logical_unlocks = 1;
+            }
+            (InFlight | VerifyRemote, Some(false)) => e.state = Pending,
+            (InFlight, None) => e.uncertain(),
+            (VerifyRemote | UnknownOutcome, None) => {}
+            _ => return Err(OutboxError::InvalidTransition),
+        }
+        self.version = Arc::new(());
+        Ok(())
+    }
+}

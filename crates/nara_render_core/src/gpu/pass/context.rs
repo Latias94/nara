@@ -674,34 +674,48 @@ impl<'a> RenderPassContext<'a> {
     }
 
     pub fn create_buffer(&mut self, desc: &wgpu::BufferDescriptor<'_>) -> wgpu::Buffer {
-        self.work.created_buffer_calls += 1;
+        #[cfg(feature = "gpu-resource-stats")]
+        {
+            self.work.created_buffer_calls += 1;
+        }
         self.device.create_buffer(desc)
     }
 
     /// Creates a persistent texture owned by the pass and records it in the frame statistics.
     pub fn create_texture(&mut self, desc: &wgpu::TextureDescriptor<'_>) -> wgpu::Texture {
-        self.work.created_texture_calls += 1;
+        #[cfg(feature = "gpu-resource-stats")]
+        {
+            self.work.created_texture_calls += 1;
+        }
         self.device.create_texture(desc)
     }
 
     pub fn write_buffer(&mut self, buffer: &wgpu::Buffer, offset: u64, bytes: &[u8]) {
         self.queue.write_buffer(buffer, offset, bytes);
-        self.work.issued_buffer_write_calls += 1;
-        self.work.record_upload(bytes.len());
+        if cfg!(feature = "gpu-resource-stats") {
+            self.work.issued_buffer_write_calls += 1;
+            self.work.record_upload(bytes.len());
+        }
     }
 
     pub fn record_static_morph_upload(&mut self, bytes: usize) {
-        self.work.static_morph_uploaded_bytes += bytes as u64;
+        if cfg!(feature = "gpu-resource-stats") {
+            self.work.static_morph_uploaded_bytes += bytes as u64;
+        }
     }
 
     /// Records persistent 3D instance uploads in the submission's work report.
     pub fn record_draw_data_upload(&mut self, bytes: usize, dirty_slots: usize) {
-        self.work.draw_data_uploaded_bytes += bytes as u64;
-        self.work.dirty_draw_slots += dirty_slots;
+        if cfg!(feature = "gpu-resource-stats") {
+            self.work.draw_data_uploaded_bytes += bytes as u64;
+            self.work.dirty_draw_slots += dirty_slots;
+        }
     }
 
     pub fn record_geometry_bind_group_creation(&mut self) {
-        self.work.created_geometry_bind_group_calls += 1;
+        if cfg!(feature = "gpu-resource-stats") {
+            self.work.created_geometry_bind_group_calls += 1;
+        }
     }
 
     /// Classifies the next [`crate::gpu::bind_group`] allocation as post-process work.
@@ -718,7 +732,10 @@ impl<'a> RenderPassContext<'a> {
         size: wgpu::Extent3d,
         format: wgpu::TextureFormat,
     ) -> wgpu::Texture {
-        self.work.created_texture_calls += 1;
+        #[cfg(feature = "gpu-resource-stats")]
+        {
+            self.work.created_texture_calls += 1;
+        }
         create_sampled_texture(self.device, label, size, format)
     }
 
@@ -732,8 +749,10 @@ impl<'a> RenderPassContext<'a> {
         extent: wgpu::Extent3d,
     ) {
         self.queue.write_texture(target, pixels, layout, extent);
-        self.work.issued_texture_write_calls += 1;
-        self.work.record_upload(pixels.len());
+        if cfg!(feature = "gpu-resource-stats") {
+            self.work.issued_texture_write_calls += 1;
+            self.work.record_upload(pixels.len());
+        }
     }
 }
 

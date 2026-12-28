@@ -161,9 +161,20 @@ impl SaveCommitRequest {
         bytes: Vec<u8>,
         limits: SaveLimits,
     ) -> Result<Self, SaveError> {
+        Self::verified_import::<T>(key, expected_revision, operation_id, bytes, limits)
+            .map(|(request, _)| request)
+    }
+
+    pub(crate) fn verified_import<T: Schema>(
+        key: SaveSlotKey,
+        expected_revision: Option<SaveRevision>,
+        operation_id: SaveOperationId,
+        bytes: Vec<u8>,
+        limits: SaveLimits,
+    ) -> Result<(Self, T), SaveError> {
         let file = SaveFile::parse_with_limits(&bytes, limits, || key.location())?;
         let schema = SaveSchema::of::<T>()?;
-        file.decode_with_limits::<T>(schema, limits, || key.location())?;
+        let value = file.decode_with_limits::<T>(schema, limits, || key.location())?;
         let typed = TypedPayload::of::<T>(schema, &bytes, limits);
         let mut request = Self::new(
             key,
@@ -173,7 +184,7 @@ impl SaveCommitRequest {
         )
         .with_limits(limits);
         request.typed = Some(typed);
-        Ok(request)
+        Ok((request, value))
     }
 
     pub(super) fn from_migration<T: Schema>(

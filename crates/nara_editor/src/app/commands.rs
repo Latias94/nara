@@ -393,6 +393,9 @@ impl EditorApp {
             }
             Command::ProfilerClear => {
                 self.console_panel.pending = None;
+                if let Some(ws) = &self.workspace {
+                    ws.play_perf.clear();
+                }
                 self.console_panel.profiler.clear();
                 changed = true;
             }

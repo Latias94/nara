@@ -74,6 +74,64 @@ pub use web::WebSaveSlot as ManagedSaveSlot;
 #[cfg(all(feature = "web-save", target_arch = "wasm32", target_os = "unknown"))]
 pub use web::{WebSaveSlot, notify_web_save_status};
 
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum ManagedImportPolicy {
+    RequireUnchanged,
+}
+
+#[derive(Debug)]
+pub struct ManagedImportRequest {
+    pub expected_revision: Option<crate::SaveRevision>,
+    pub operation_id: SaveOperationId,
+    pub bytes: Vec<u8>,
+    pub policy: ManagedImportPolicy,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum ManagedImportStatus {
+    Import,
+    Indeterminate,
+    Committed(crate::SaveCommitReceipt),
+    Conflict(Option<crate::SaveRevision>),
+    Rejected(String),
+}
+impl ManagedImportStatus {
+    fn active(&self) -> bool {
+        matches!(self, Self::Import | Self::Indeterminate)
+    }
+}
+
+impl<T: Schema, B: ManagedBackend> ManagedSaveSlot<T, B> {
+    /// The last verified observation, including an empty storage incarnation if known.
+    pub fn observed_revision(&self) -> Option<crate::SaveRevision> {
+        self.view.revision
+    }
+
+    /// Status is retained until the next import is admitted.
+    pub fn import_status(&self, id: SaveOperationId) -> Option<&ManagedImportStatus> {
+        self.view
+            .import
+            .as_ref()
+            .filter(|(key, _)| *key == id)
+            .map(|(_, status)| status)
+    }
+
+    /// Admit one exclusive operation. Typed validation and strict CAS run on the worker.
+    pub fn try_import_verified(&mut self, request: ManagedImportRequest) -> Result<(), SaveError> {
+        if self.has_active_task() || self.has_pending_write() {
+            return Err(SaveError::SlotBusy);
+        }
+        let id = request.operation_id;
+        self.idle
+            .as_mut()
+            .ok_or(SaveError::SlotBusy)?
+            .begin_import(request)?;
+        self.view.import = Some((id, ManagedImportStatus::Import));
+        self.start_import();
+        Ok(())
+    }
+}
+
 /// Reconciles a queued local checkpoint with the latest verified remote snapshot.
 /// The remote snapshot may already include the local checkpoint when a receipt was evicted.
 pub trait SaveMerge<T>: Send + Sync + 'static {

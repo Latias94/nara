@@ -485,3 +485,93 @@ mod host;
 mod network_observe;
 
 mod wave113;
+
+#[test]
+fn perf_detail_reports_rotation_truncation_and_incomplete_gpu_trees() {
+    use nara_telemetry::*;
+    let mut s = Session::start(App::new());
+    s.rt.drive(Duration::ZERO).unwrap();
+    let old =
+        s.rt.world()
+            .resource::<nara_app::RuntimeTelemetry>()
+            .frame
+            .unwrap();
+    s.rt.drive(Duration::ZERO).unwrap();
+    s.mutate(|w| {
+        let mut t = w.resource_mut::<nara_app::RuntimeTelemetry>();
+        let key = t.frame.unwrap();
+        assert_ne!(old, key);
+        t.spans = vec![
+            SpanRecord {
+                frame_sequence: key.sequence,
+                ..Default::default()
+            };
+            2
+        ];
+        for serial in 1..=2 {
+            t.gpu_details.push_back(GpuPassTree {
+                frame_key: key,
+                ticket: SubmissionTicket { epoch: 7, serial },
+                gpu_duration_ns: Measurement::Measured(99),
+                complete: serial == 2,
+                dropped_scopes: u32::from(serial == 1),
+                alignment: ClockAlignment::RelativeOnly,
+                scopes: vec![GpuScope {
+                    index: 1,
+                    parent: Some(0),
+                    name: "private".into(),
+                    start_ns: 1,
+                    duration_ns: if serial == 2 { 0 } else { 20 },
+                    has_missing_children: serial == 1,
+                }],
+            });
+        }
+    });
+    let mut query = |mode, frame_sequence, limit| {
+        s.rpc(Request::Observe(ObserveRequest {
+            view: ObserveView::Perf,
+            fence: None,
+            max_bytes: Some(16384),
+            filter: ObserveFilter {
+                perf: Some(Box::new(PerfQuery {
+                    mode: Some(mode),
+                    frame_sequence,
+                    limit: Some(limit),
+                    ..Default::default()
+                })),
+                ..Default::default()
+            },
+        }))
+    };
+    assert!(
+        matches!(query(PerfMode::Cpu,Some(old.sequence),1), Response::Error {code,..} if code=="history_unavailable")
+    );
+    for (mode, field) in [(PerfMode::Cpu, "spans"), (PerfMode::Gpu, "gpu_scopes")] {
+        for limit in 1..=2 {
+            let Response::Observe(mut r) = query(mode.clone(), None, limit) else {
+                panic!()
+            };
+            assert_eq!(r.truncated, limit == 1);
+            project_perf(&mut r.data);
+            let p = &r.data["profiler"];
+            assert_eq!(p[field].as_array().unwrap().len(), limit);
+            if mode == PerfMode::Gpu {
+                for (i, row) in p[field].as_array().unwrap().iter().enumerate() {
+                    assert_eq!(row["ticket"]["serial"], i + 1);
+                    assert_eq!(row["parent"], 0);
+                    let exclusive = if i == 0 {
+                        serde_json::Value::Null
+                    } else {
+                        serde_json::json!(0)
+                    };
+                    assert_eq!(row.get("exclusive_ns"), Some(&exclusive));
+                    assert!(row.get("name").is_none());
+                    let tree = &p["gpu_trees"][i];
+                    assert_eq!(tree["ticket"], row["ticket"]);
+                    assert_eq!(tree["complete"], i == 1);
+                    assert_eq!(tree["dropped_scopes"], usize::from(i == 0));
+                }
+            }
+        }
+    }
+}

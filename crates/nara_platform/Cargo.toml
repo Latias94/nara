@@ -1,0 +1,18 @@
+[package]
+name = "nara_platform"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+repository.workspace = true
+description = "Platform service capabilities and mock adapters for Nara."
+
+[features]
+default = []
+mock = []
+
+[dependencies]
+nara_ecs.workspace = true
+nara_reflect = { workspace = true, default-features = false, features = ["postcard"] }
+thiserror.workspace = true
+blake3.workspace = true

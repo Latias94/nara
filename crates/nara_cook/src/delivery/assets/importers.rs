@@ -26,6 +26,7 @@ use nara_sprite_anim::SpriteAnimationSet;
 #[cfg(feature = "3d")]
 mod material3d;
 mod tabular;
+mod video;
 
 pub(in crate::delivery) fn registry() -> Result<ImporterRegistry, ImportError> {
     let mut importers = ImporterRegistry::new();
@@ -75,6 +76,7 @@ pub(in crate::delivery) fn registry() -> Result<ImporterRegistry, ImportError> {
     #[cfg(feature = "3d")]
     nara_nav_bake::register_nav_3d_importer(&mut importers)?;
     register_audio_importer(&mut importers)?;
+    video::register(&mut importers)?;
     register_audio_mix_importer(&mut importers)?;
     nara_content::loc::register_localization_importer(&mut importers)?;
     nara_content::table::register_data_table_importer(&mut importers)?;

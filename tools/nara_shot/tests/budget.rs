@@ -32,6 +32,8 @@ fn output_matches_the_verifier_snapshot_schema() {
             schema_version: Some(1),
             frame_index: Some(9),
             cpu_frame_ms: Some(4.25),
+            fixed_sim_ms: None,
+            present_wait_ms: None,
             gpu_frame_ms: Some(1.5),
             entity_count: Some(12),
             archetype_count: Some(5),

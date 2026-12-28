@@ -56,6 +56,12 @@ impl FrameTime {
         let mut fixed = *get::<FixedTime>(world)?;
         let clamped = real_delta.min(settings.max_delta);
         let (virtual_delta, steps, paused, exact_step) = match drive {
+            // Exact steps and display boundaries have explicit host semantics. Never
+            // spend a resume allowance while a newly acquired policy pause is active.
+            FrameDrive::BoundedResume { .. } if settings.paused() => {
+                fixed.reset_frame(FixedFrame::Elapsed);
+                (Duration::ZERO, 0, true, None)
+            }
             FrameDrive::BoundedResume {
                 delta,
                 remainder,
@@ -79,7 +85,7 @@ impl FrameTime {
                 fixed.reset_frame(FixedFrame::Elapsed);
                 (Duration::ZERO, 0, paused, None)
             }
-            FrameDrive::Elapsed { paused } if paused || settings.paused => {
+            FrameDrive::Elapsed { paused } if paused || settings.paused() => {
                 fixed.reset_frame(FixedFrame::Elapsed);
                 (Duration::ZERO, 0, true, None)
             }

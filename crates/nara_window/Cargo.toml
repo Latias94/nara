@@ -64,7 +64,8 @@ runtime = [
     "dep:thiserror",
 ]
 serde = ["dep:serde", "nara_core/serde"]
-supervised-play = ["winit", "dep:nara_dev_protocol"]
+telemetry = ["nara_app/telemetry"]
+supervised-play = ["telemetry", "winit", "dep:nara_dev_protocol"]
 winit = [
     "runtime",
     "dep:bevy_platform",

@@ -306,6 +306,7 @@ impl RuntimeInstance {
     ) -> Result<Self, RuntimeStartError> {
         app.close.policy = policy;
         let initial = app.start().and_then(|generation| {
+            crate::pause::project(&mut app.world);
             Ok((
                 generation,
                 time::get::<RuntimeTimeSettings>(&app.world)?.paused(),
@@ -528,20 +529,28 @@ impl RuntimeInstance {
         if self.pending.is_some() && control != RuntimeControl::Stop {
             return Rejected(Rejection::Busy);
         }
-        if !matches!(
-            (state, control),
-            (
-                RuntimeState::Running,
-                RuntimeControl::Pause | RuntimeControl::Stop
-            ) | (
-                RuntimeState::Paused,
-                RuntimeControl::Resume
-                    | RuntimeControl::StepFixedTick
-                    | RuntimeControl::StepHostFrame
-                    | RuntimeControl::Stop
-            ) | (RuntimeState::Faulted, RuntimeControl::Stop)
-                | (RuntimeState::CloseIncomplete, RuntimeControl::RetryClose)
-        ) {
+        let adding_explicit_pause = state == RuntimeState::Paused
+            && control == RuntimeControl::Pause
+            && self
+                .world()
+                .get_resource::<RuntimeTimeSettings>()
+                .is_some_and(|settings| settings.policy_paused() && !settings.explicit_paused());
+        if !adding_explicit_pause
+            && !matches!(
+                (state, control),
+                (
+                    RuntimeState::Running,
+                    RuntimeControl::Pause | RuntimeControl::Stop
+                ) | (
+                    RuntimeState::Paused,
+                    RuntimeControl::Resume
+                        | RuntimeControl::StepFixedTick
+                        | RuntimeControl::StepHostFrame
+                        | RuntimeControl::Stop
+                ) | (RuntimeState::Faulted, RuntimeControl::Stop)
+                    | (RuntimeState::CloseIncomplete, RuntimeControl::RetryClose)
+            )
+        {
             return Rejected(Rejection::InvalidState { state, control });
         }
 
@@ -1043,6 +1052,7 @@ impl RuntimeInstance {
         delta: Duration,
         paused_interval: bool,
     ) -> Result<AppFrameOutcome, AppRunError> {
+        crate::pause::project(&mut self.app.world);
         let paused = paused_interval || time::get::<RuntimeTimeSettings>(self.world())?.paused();
         let pending = self.pending_resume.take();
         let rebase = self.suspended || pending.is_some();

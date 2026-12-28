@@ -69,6 +69,10 @@ impl ConsolePanel {
         set_str(store, "nara.profiler.cpu_p95", "—");
         set_str(store, "nara.profiler.cpu_p99", "—");
         set_str(store, "nara.profiler.vram_label", "");
+        set_str(store, "nara.profiler.verdict", "");
+        set_str(store, "nara.profiler.hitch", "");
+        set_bool(store, "nara.profiler.failed", false);
+        set_bool(store, "nara.profiler.gpu_error", false);
         set_str(store, "nara.profiler.counts_label", "");
         set_value(store, "nara.profiler.bars", list([]));
         set_str(store, "nara.console.count", "0 entries");
@@ -114,17 +118,96 @@ impl ConsolePanel {
                     |(avg, p95)| format!("{avg:.2} ms · p95 {p95:.2} ms"),
                 ),
         );
+        use nara_telemetry::{BudgetVerdict, Measurement, PerfBudgetSpec};
+        let last = self.profiler.latest();
+        let frame = last.map(|s| s.evidence).unwrap_or_default();
+        let runtime = last.and_then(|s| s.runtime_window);
+        let (verdict, coverage, hitch, detail) = if let Some(w) = runtime {
+            (w.verdict, w.coverage, w.hitch, None)
+        } else {
+            let report = self.profiler.budget(&PerfBudgetSpec::realtime());
+            let detail = report.hitches.last().copied();
+            (
+                report.verdict,
+                report.gpu_coverage_bps,
+                detail.map(|h| h.primary),
+                detail,
+            )
+        };
+        let failed = verdict == BudgetVerdict::Exceeded;
+        set_bool(store, "nara.profiler.failed", failed);
         set_str(
             store,
-            "nara.profiler.gpu",
-            if !summary.gpu_timestamps_supported {
-                "GPU: N/A (unsupported)".to_owned()
-            } else if let Some(avg) = summary.avg_gpu_ms {
-                format!("GPU · Average {:.2} ms · Last completed passes", avg)
-            } else {
-                "GPU: awaiting timestamps".to_owned()
+            "nara.profiler.verdict",
+            match verdict {
+                BudgetVerdict::Passed => "P95 within 16.67 ms",
+                BudgetVerdict::Exceeded => "P95 over 16.67 ms",
+                _ => "Insufficient evidence",
             },
         );
+        let paused = last.is_some_and(|s| s.simulation_paused);
+        let hitch = if let Some(class) = hitch {
+            let label = match class {
+                nara_telemetry::HitchClass::FixedSimulation => "Fixed simulation",
+                nara_telemetry::HitchClass::CpuWork => "CPU work",
+                nara_telemetry::HitchClass::GpuBound => "GPU",
+                nara_telemetry::HitchClass::PresentWait => "Present wait",
+                nara_telemetry::HitchClass::Mixed => "Mixed",
+                nara_telemetry::HitchClass::Unknown => "Unknown",
+            };
+            if let Some(h) = detail {
+                format!(
+                    "Hitch #{}  ·  {label}  +{:.2} ms",
+                    h.frame_key.sequence,
+                    h.excess_ns as f64 / 1e6
+                )
+            } else if paused {
+                format!("Paused · Hitch · {label}")
+            } else {
+                format!("Hitch · {label}")
+            }
+        } else if paused {
+            "Simulation paused".into()
+        } else {
+            format!("Frame #{}", frame.key.sequence)
+        };
+        set_str(store, "nara.profiler.hitch", hitch);
+        set_bool(
+            store,
+            "nara.profiler.gpu_error",
+            matches!(
+                frame.gpu_ns,
+                Measurement::Expired(_) | Measurement::Overflowed(_)
+            ),
+        );
+        let mut gpu = match frame.gpu_ns {
+            Measurement::Measured(ns) => format!("GPU  {:.2} ms", ns as f64 / 1e6),
+            Measurement::Pending => "GPU pending".into(),
+            Measurement::Overflowed(_) => "GPU overflowed".into(),
+            Measurement::Expired(_) => "GPU expired".into(),
+            Measurement::Disabled => "GPU disabled".into(),
+            Measurement::Unavailable(nara_telemetry::ReasonCode::UnsupportedAdapter) => {
+                "GPU: N/A (unsupported)".into()
+            }
+            Measurement::Unavailable(nara_telemetry::ReasonCode::MissingProvider)
+                if !summary.gpu_timestamps_supported =>
+            {
+                "GPU: N/A (unsupported)".into()
+            }
+            Measurement::Unavailable(nara_telemetry::ReasonCode::MapFailed) => {
+                "GPU unavailable (readback failed)".into()
+            }
+            _ => "GPU unavailable".into(),
+        };
+        if let Some((key, ns)) = summary.completed_gpu
+            && key != frame.key
+        {
+            gpu.push_str(&format!(" · #{}  {:.2} ms", key.sequence, ns as f64 / 1e6));
+        }
+        if runtime.is_some() || summary.gpu_timestamps_supported {
+            gpu.push_str(&format!(" · Coverage  {:.1}%", coverage as f64 / 100.));
+        }
+        set_str(store, "nara.profiler.gpu", gpu);
         super::sync_indexed_rows(
             store,
             "nara.profiler.passes",
@@ -132,38 +215,75 @@ impl ConsolePanel {
             |index| {
                 let pass = &summary.gpu_passes[index];
                 [
-                    ("label", pass.label.as_str().into()),
+                    (
+                        "label",
+                        summary
+                            .completed_gpu
+                            .map_or_else(
+                                || pass.label.clone(),
+                                |(key, _)| format!("#{}  {}", key.sequence, pass.label),
+                            )
+                            .into(),
+                    ),
                     ("time", ms(pass.gpu_ms).into()),
                 ]
             },
         );
-        set_str(store, "nara.profiler.cpu_p50", ms(summary.p50_cpu_ms));
-        set_str(store, "nara.profiler.cpu_p95", ms(summary.p95_cpu_ms));
-        set_str(store, "nara.profiler.cpu_p99", ms(summary.p99_cpu_ms));
+        if let Some(w) = runtime {
+            set_str(store, "nara.profiler.cpu_p50", "—");
+            set_str(
+                store,
+                "nara.profiler.cpu_p95",
+                w.p95.map_or_else(|| "—".to_owned(), |n| ms(n as f32 / 1e6)),
+            );
+            set_str(store, "nara.profiler.cpu_p99", "—");
+        } else {
+            set_str(store, "nara.profiler.cpu_p50", ms(summary.p50_cpu_ms));
+            set_str(store, "nara.profiler.cpu_p95", ms(summary.p95_cpu_ms));
+            set_str(store, "nara.profiler.cpu_p99", ms(summary.p99_cpu_ms));
+        }
+        let mb = |v: Measurement<u64>| {
+            v.value()
+                .map_or_else(|| "—".into(), |x| format!("{:.0}", *x as f64 / 1048576.))
+        };
+        let v = frame.vram;
+        let source = match v.budget_source {
+            nara_telemetry::BudgetSource::DeviceReported => "Device budget",
+            nara_telemetry::BudgetSource::EngineConfigured => "Engine budget",
+            _ => "Budget",
+        };
+        let wait = frame
+            .present_wait_ns
+            .value()
+            .map_or_else(|| "—".into(), |n| format!("{:.2} ms", *n as f64 / 1e6));
         set_str(
             store,
             "nara.profiler.vram_label",
-            if summary.vram_budget_mb > 0.0 {
-                format!(
-                    "GPU {:.0} / {:.0} MB (resv)",
-                    summary.vram_used_mb, summary.vram_budget_mb
-                )
-            } else {
-                "GPU memory unavailable".to_owned()
-            },
+            format!(
+                "VRAM (MiB)   Active {}    Reserved {}    Tracked {} ({:?})    {source} {}    ·    Present wait {wait}",
+                mb(v.allocator_active),
+                mb(v.allocator_reserved),
+                mb(v.nara_tracked_bytes),
+                v.coverage,
+                mb(v.budget_bytes)
+            ),
         );
-        set_str(
-            store,
-            "nara.profiler.counts_label",
+        let counts = if let Some(w) = runtime {
+            format!(
+                "{} samples · — entities · — draws · — KiB uploaded · {} dropped",
+                summary.sample_count, w.dropped
+            )
+        } else {
             format!(
                 "{} frames · {} entities · {} draws · {} KiB uploaded · {} GPU recoveries",
                 summary.sample_count,
                 summary.latest_entities,
                 summary.latest_draw_calls,
                 summary.latest_uploaded_bytes / 1024,
-                summary.gpu_recoveries,
-            ),
-        );
+                summary.gpu_recoveries
+            )
+        };
+        set_str(store, "nara.profiler.counts_label", counts);
         let bars = self.profiler.bars(120, 1000.0 / 60.0);
         super::sync_indexed_rows(store, "nara.profiler.bars", bars.len(), |index| {
             let bar = &bars[index];

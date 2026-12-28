@@ -123,7 +123,10 @@ impl RuntimeTimeContinuation {
             });
         }
         Ok(Self {
-            settings: settings.with_paused(true),
+            settings: RuntimeTimeSettings {
+                policy_paused: false,
+                ..settings.with_paused(true)
+            },
             timestep: fixed.timestep,
             max_steps_per_frame: fixed.max_steps_per_frame.get(),
             max_debt_steps: fixed.max_debt_steps.get(),
@@ -241,6 +244,7 @@ impl RuntimeTimeContinuation {
         render.update_from_fixed(&updated);
         *world.resource_mut::<FixedTime>() = updated;
         *world.resource_mut::<RenderTime>() = render;
+        crate::pause::project(world);
         Ok(())
     }
 }

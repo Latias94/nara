@@ -1173,6 +1173,13 @@ pub(crate) fn validate_product_payload(
     let mut embedded = Vec::new();
     match kind {
         NpakEntryKind::Raw => {}
+        NpakEntryKind::Video => {
+            let v = nara_asset::video::CookedVideoLayout::inspect_prefix(bytes, bytes.len() as u64)
+                .map_err(|e| invalid(&e))?;
+            embedded.extend(v.poster);
+            embedded.extend(v.audio);
+            embedded.extend(v.segments.iter().map(|s| s.reference));
+        }
         NpakEntryKind::Scene => {
             let scene = CookedScene::parse(bytes).map_err(|e| invalid(&e))?;
             embedded.extend_from_slice(scene.asset_dependencies());

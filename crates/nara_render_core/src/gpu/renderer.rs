@@ -141,6 +141,8 @@ pub struct DesktopSubmission<F> {
 /// Immutable view packet and captured stock camera settings for one destination.
 #[derive(Clone)]
 pub struct RenderInput {
+    #[cfg(feature = "gpu-resource-stats")]
+    frame_key: Option<nara_telemetry::FrameKey>,
     packet: RenderFramePacket,
     clear: Color,
     cameras: Vec<CameraPostProcess>,
@@ -201,6 +203,8 @@ impl RenderInput {
             Vec::new()
         };
         Self {
+            #[cfg(feature = "gpu-resource-stats")]
+            frame_key: record::capture_key(world, &packet),
             packet,
             clear,
             cameras,
@@ -224,8 +228,17 @@ impl RenderInput {
     }
 }
 
-struct TargetPlan {
-    frame: Arc<FramePlan>,
+enum TargetPlan {
+    Graph(Arc<FramePlan>),
+    Producer(super::ImageProducerPlan),
+}
+impl TargetPlan {
+    fn graph(&self) -> Option<&FramePlan> {
+        match self {
+            Self::Graph(graph) => Some(graph),
+            Self::Producer(_) => None,
+        }
+    }
 }
 
 struct SubmissionRecording<'a> {
@@ -267,6 +280,8 @@ impl ScopeContext for SubmissionRecording<'_> {
 }
 
 struct TargetReport {
+    #[cfg(feature = "gpu-resource-stats")]
+    frame_key: Option<nara_telemetry::FrameKey>,
     packet: RenderFramePacket,
     image_output: Option<usize>,
     views: usize,
@@ -280,6 +295,10 @@ struct TargetReport {
 
 /// Facts returned after successfully submitting the frame.
 pub struct RenderReport {
+    #[cfg(feature = "gpu-resource-stats")]
+    telemetry_owner: u64,
+    #[cfg(feature = "gpu-resource-stats")]
+    pub frame_key: Option<nara_telemetry::FrameKey>,
     pub ticket: GpuSubmission,
     /// Raw index for callers performing explicit native diagnostics. The engine tracks `ticket`.
     pub submission: wgpu::SubmissionIndex,
@@ -291,6 +310,17 @@ pub struct RenderReport {
 }
 
 impl RenderReport {
+    /// Renderer owner identity that produced this submission report.
+    #[cfg(feature = "gpu-resource-stats")]
+    pub fn telemetry_owner(&self) -> u64 {
+        self.telemetry_owner
+    }
+
+    /// Complete allocation and upload evidence, when instrumentation was compiled in.
+    pub fn resource_work(&self) -> Option<&WgpuNativeWorkStats> {
+        cfg!(feature = "gpu-resource-stats").then_some(&self.work)
+    }
+
     /// Passes recorded once, in encoder order, before all destination passes.
     pub fn submission_passes(&self) -> &[crate::graph::PassId] {
         &self.submission_passes
@@ -384,10 +414,16 @@ pub struct RenderMemoryPressure(pub nara_core::MemoryPressureLevel);
 pub use nara_render_settings::RenderMemoryBudget;
 /// Executes ordered scene views, compositing, and overlays into window or image targets.
 pub struct Renderer {
+    #[cfg(feature = "gpu-resource-stats")]
+    telemetry_owner: u64,
+    #[cfg(feature = "timestamp-support")]
+    timestamp_policy: bool,
     context: GpuContext,
     native_work: Option<(super::SubmissionTicket, WgpuNativeWorkStats)>,
     #[cfg(feature = "timestamp-support")]
     timing: Option<super::GpuTimestampProfiler>,
+    #[cfg(all(feature = "timestamp-support", feature = "gpu-resource-stats"))]
+    timing_error: Option<timing::TimestampError>,
     #[cfg(feature = "timestamp-support")]
     counters: Option<GpuCounterPool>,
     error_cursor: u64,
@@ -407,9 +443,21 @@ impl Renderer {
 
     pub fn new(context: GpuContext) -> Self {
         let resources = GpuFrameResources::new(&context);
+        #[cfg(feature = "timestamp-support")]
+        let timestamp_policy = super::device::timestamp_policy_enabled();
+        #[cfg(feature = "timestamp-support")]
+        let timing = super::GpuTimestampProfiler::try_new(&context, timestamp_policy);
+        #[cfg(feature = "gpu-resource-stats")]
+        static NEXT_OWNER: AtomicU64 = AtomicU64::new(1);
         Self {
+            #[cfg(all(feature = "timestamp-support", feature = "gpu-resource-stats"))]
+            timing_error: timing.as_ref().err().copied(),
             #[cfg(feature = "timestamp-support")]
-            timing: super::GpuTimestampProfiler::new(&context),
+            timestamp_policy,
+            #[cfg(feature = "gpu-resource-stats")]
+            telemetry_owner: NEXT_OWNER.fetch_add(1, Ordering::Relaxed),
+            #[cfg(feature = "timestamp-support")]
+            timing: timing.ok(),
             #[cfg(feature = "timestamp-support")]
             counters: None,
             context,
@@ -571,6 +619,9 @@ impl Renderer {
         let result = (|| {
             let owner = self.context.owner()?;
             let status = self.context.poll_owned(&owner)?;
+            for entry in self.passes.producers.values_mut() {
+                entry.settle();
+            }
             self.resources.submission_fields.settle();
             self.resources.images.settle_retired(&self.context);
             if self.resources.settle_in_flight_history() {
@@ -612,17 +663,189 @@ impl Renderer {
         Some(self.latest_gpu_pass_timings()?.scopes())
     }
 
+    #[cfg(feature = "gpu-resource-stats")]
+    pub fn vram_ledger(&self) -> nara_telemetry::VramLedgerSnapshot {
+        self.vram_ledger_with_residency(self.residency_snapshot(), 0)
+    }
+
+    /// Reuse a throttled allocator report while updating the pool totals every frame.
+    #[cfg(feature = "gpu-resource-stats")]
+    pub fn vram_ledger_with_residency(
+        &self,
+        residency: Option<super::GpuResidencySnapshot>,
+        sample_age_frames: u32,
+    ) -> nara_telemetry::VramLedgerSnapshot {
+        use nara_telemetry::{Measurement::Measured, VramLedgerSnapshot};
+        let (active, idle) = self.resources.textures.tracked_bytes();
+        let mut v = VramLedgerSnapshot {
+            transient_targets: Measured(active),
+            idle_pool: Measured(idle),
+            nara_tracked_bytes: Measured(active.saturating_add(idle)),
+            sample_age_frames,
+            ..Default::default()
+        };
+        if let Some(r) = residency {
+            v.allocator_active = Measured(r.active_bytes);
+            v.allocator_reserved = Measured(r.reserved_bytes);
+        }
+        v
+    }
+    #[cfg(feature = "gpu-resource-stats")]
+    pub fn timing_status(
+        &self,
+        ticket: super::SubmissionTicket,
+    ) -> nara_telemetry::Measurement<u64> {
+        #[cfg(feature = "timestamp-support")]
+        {
+            use nara_telemetry::{Measurement, ReasonCode};
+            if let Some(error) = self.timing_error {
+                error.measurement()
+            } else if ticket.epoch != self.context.epoch() {
+                Measurement::Expired(ReasonCode::EpochReplaced)
+            } else if self.context.is_lost() {
+                Measurement::Expired(ReasonCode::DeviceLost)
+            } else {
+                self.timing
+                    .as_ref()
+                    .map_or(Measurement::Expired(ReasonCode::DeviceLost), |p| {
+                        p.status(ticket)
+                    })
+            }
+        }
+        #[cfg(not(feature = "timestamp-support"))]
+        {
+            let _ = ticket;
+            nara_telemetry::Measurement::Disabled
+        }
+    }
+    #[cfg(feature = "gpu-resource-stats")]
+    pub fn publish_submission(&self, _world: &mut World, _report: &RenderReport, _capture: bool) {
+        nara_app::with_telemetry!({
+            use nara_telemetry::{Measurement::Measured, SubmissionTicket};
+            if _report.telemetry_owner != self.telemetry_owner {
+                return;
+            }
+            let Some(key) = _report.frame_key else { return };
+            let Some(mut t) = _world.get_resource_mut::<nara_app::RuntimeTelemetry>() else {
+                return;
+            };
+            let id = _report.ticket.ticket();
+            let ticket = SubmissionTicket {
+                epoch: id.epoch.get(),
+                serial: id.serial,
+            };
+            if !t.register_gpu(self.telemetry_owner, key, ticket) {
+                return;
+            }
+            let (residency, age) = if !_capture
+                && !t.capture_mode
+                && let Some(sample) = t.allocator
+                && let Some(age) = sample.age(ticket.epoch, key.sequence)
+            {
+                (
+                    sample.bytes.map(|(active_bytes, reserved_bytes)| {
+                        super::GpuResidencySnapshot {
+                            active_bytes,
+                            reserved_bytes,
+                        }
+                    }),
+                    age,
+                )
+            } else {
+                let residency = self.residency_snapshot();
+                t.allocator = Some(nara_telemetry::AllocatorSample {
+                    epoch: ticket.epoch,
+                    sequence: key.sequence,
+                    bytes: residency.map(|r| (r.active_bytes, r.reserved_bytes)),
+                });
+                (residency, 0)
+            };
+            let v = self.vram_ledger_with_residency(residency, age);
+            let Some(f) = t.history.iter_mut().find(|f| f.key == key) else {
+                return;
+            };
+            f.vram = v;
+            let work = _report.work;
+            let add = |m: &mut nara_telemetry::Measurement<u64>, n: u64| {
+                *m = Measured(m.value().copied().unwrap_or_default().saturating_add(n))
+            };
+            add(
+                &mut f.allocations,
+                work.created_texture_calls
+                    .saturating_add(work.created_buffer_calls),
+            );
+            add(&mut f.uploaded_bytes, work.total_uploaded_bytes);
+            add(
+                &mut f.draw_calls,
+                _report
+                    .targets
+                    .iter()
+                    .map(|r| _report.draw_calls(r.packet.target()) as u64)
+                    .sum(),
+            );
+        });
+    }
+    /// Unique query pool owner even when multiple renderers share a device.
+    #[cfg(feature = "gpu-resource-stats")]
+    pub fn telemetry_owner(&self) -> u64 {
+        self.telemetry_owner
+    }
+
+    /// Call on explicit device replacement, before dropping this renderer.
+    #[cfg(feature = "gpu-resource-stats")]
+    pub fn retire_telemetry(&self, _world: &mut World) {
+        nara_app::with_telemetry!({
+            if let Some(mut t) = _world.get_resource_mut::<nara_app::RuntimeTelemetry>() {
+                t.resolve_gpu(self.telemetry_owner, self.context.epoch().get(), |_, _| {
+                    nara_telemetry::Measurement::Expired(nara_telemetry::ReasonCode::EpochReplaced)
+                });
+            }
+        });
+    }
+    #[cfg(feature = "gpu-resource-stats")]
+    fn publish_completions(&self, _world: &mut World) {
+        nara_app::with_telemetry!({
+            let Some(mut t) = _world.get_resource_mut::<nara_app::RuntimeTelemetry>() else {
+                return;
+            };
+            let epoch = self.context.epoch();
+            #[cfg(feature = "timestamp-support")]
+            let mut details = std::mem::take(&mut t.gpu_details);
+            t.resolve_gpu(self.telemetry_owner, epoch.get(), |_key, ticket| {
+                let raw = super::SubmissionTicket {
+                    epoch,
+                    serial: ticket.serial,
+                };
+                let state = self.timing_status(raw);
+                #[cfg(feature = "timestamp-support")]
+                if let Some((_, Some(passes))) = self.gpu_timings_for_submission(raw) {
+                    if details.len() >= 32 {
+                        details.pop_front();
+                    }
+                    details.push_back(passes.scopes().pass_tree(_key, ticket, state));
+                }
+                state
+            });
+            #[cfg(feature = "timestamp-support")]
+            {
+                t.gpu_details = details;
+            }
+        });
+    }
     /// Publishes the same ECS snapshot for window and offscreen hosts. A manual host can
     /// call this after a submission attempt and after servicing GPU completion callbacks.
     pub fn publish_telemetry(&self, world: &mut World) {
+        #[cfg(feature = "gpu-resource-stats")]
+        self.publish_completions(world);
         world.init_resource::<GpuTelemetry>();
         world.resource_scope(|world, mut telemetry: nara_ecs::Mut<GpuTelemetry>| {
             telemetry.native_work = self.native_work;
             #[cfg(feature = "timestamp-support")]
             {
-                telemetry.frame_timing = self.latest_gpu_timing();
-                telemetry.pass_timings = self.latest_gpu_pass_timings().cloned();
-                telemetry.counters = self.counters.as_ref().and_then(GpuCounterPool::latest);
+                telemetry.publish_completed(
+                    self.timing.as_ref().and_then(|p| p.latest_submission()),
+                    self.counters.as_ref().and_then(GpuCounterPool::latest),
+                );
             }
             let mut errors = world.get_resource_or_init::<RenderShaderErrors>();
             self.passes.collect_telemetry(&mut telemetry, &mut errors);
@@ -674,17 +897,23 @@ impl Renderer {
 
     /// Adds this report's allocations and the current transient and history pool residency.
     /// Includes GPU time when the retained timing matches the report and snapshot.
+    /// Without resource statistics, returns NotCompiled. Pool residency is still live,
+    /// and independent timestamp samples remain accessible through GpuTelemetry.
     pub fn populate_gpu_budget(
         &self,
         snapshot: &mut nara_app::profiling::RuntimeBudgetSnapshot,
         report: &RenderReport,
     ) -> GpuTimingState {
-        snapshot.gpu_created_buffers = report.work.created_buffer_calls;
-        snapshot.gpu_created_textures = report.work.created_texture_calls;
+        let work = report.resource_work();
+        snapshot.gpu_created_buffers = work.map_or(0, |w| w.created_buffer_calls);
+        snapshot.gpu_created_textures = work.map_or(0, |w| w.created_texture_calls);
         let (idle_bytes, active) = self.resources.texture_residency();
         snapshot.gpu_idle_texture_bytes = idle_bytes;
         snapshot.gpu_active_textures = active as u64;
         snapshot.gpu_frame_ms = None;
+        if work.is_none() {
+            return GpuTimingState::NotCompiled;
+        }
         #[cfg(feature = "timestamp-support")]
         {
             let Some(profiler) = &self.timing else {

@@ -130,6 +130,16 @@ impl AssetLoadContext<'_> {
     }
 
     #[must_use]
+    pub(crate) fn streaming_source(&self) -> RuntimeAssetSource {
+        self.source.clone()
+    }
+    pub(crate) fn record_snapshot(
+        &mut self,
+        snapshot: &crate::ProductSnapshot,
+    ) -> Result<(), AssetLoadError> {
+        self.mode = snapshot.mode();
+        self.record_import_dependencies(snapshot.kind(), [], snapshot.import_edges.clone())
+    }
     pub const fn reference(&self) -> AssetProductRef {
         self.reference
     }
@@ -340,6 +350,19 @@ impl AssetLoadContext<'_> {
             });
         }
         let kind = loader.cooked_kind();
+        if loader.streaming_required() {
+            let checkpoint = self.dependencies.len();
+            self.record_dependency(AssetDependencyEdge::embedded(reference, kind));
+            let result = self.decode_link(reference, self.mode, |context| {
+                loader
+                    .try_load_streaming(context)?
+                    .ok_or(AssetLoadError::StreamingRequired { reference })
+            });
+            if result.is_err() {
+                self.dependencies.truncate(checkpoint)
+            }
+            return result;
+        }
         let payload = self.read_payload(reference, kind)?;
         let checkpoint = self.dependencies.len();
         self.record_dependency(AssetDependencyEdge::embedded(reference, kind));
@@ -641,6 +664,9 @@ fn prepare_asset_product_inner<L: AssetLoader>(
         if allow_streaming && let Some(value) = loader.try_load_streaming(&mut context)? {
             normalize_edges(&mut context.dependencies);
             return Ok(value);
+        }
+        if loader.streaming_required() {
+            return Err(AssetLoadError::StreamingRequired { reference });
         }
         let payload = context.read_payload(reference, kind)?;
         #[cfg(all(feature = "authoring", feature = "hot-reload", any(unix, windows)))]

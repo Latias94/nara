@@ -38,6 +38,7 @@ delivery = [
 ]
 
 [target.'cfg(any(target_os = "linux", target_os = "macos", windows))'.dependencies]
+nara_video.workspace = true
 blake3.workspace = true
 nara_asset_authoring.workspace = true
 brotli = { version = "9", optional = true }

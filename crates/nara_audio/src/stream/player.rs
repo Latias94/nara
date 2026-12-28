@@ -195,6 +195,7 @@ fn clear_playback(mut world: DeferredWorld<'_>, context: HookContext) {
 /// Change the player's `paused` field to hold or resume its current voice.
 #[derive(Component, Default)]
 pub struct AudioStreamPlayback {
+    generation: u64,
     asset: Option<StreamAsset>,
     source: Option<Arc<StreamSource>>,
     terminal_source: Option<Weak<StreamSource>>,
@@ -231,6 +232,42 @@ impl AudioStreamPlayback {
         self.voice.as_ref().map(|voice| voice.playback.position())
     }
 
+    /// Requests a seek. The returned epoch becomes observable at the mixer boundary.
+    pub fn seek(&mut self, position: Duration) -> Result<u64, super::AudioStreamError> {
+        let next = self
+            .generation
+            .checked_add(1)
+            .ok_or(super::AudioStreamError::InvalidSeek)?;
+        let voice = self
+            .voice
+            .as_mut()
+            .filter(|_| self.request.is_none())
+            .ok_or(super::AudioStreamError::InvalidSeek)?;
+        if voice.playback.stopping
+            || !voice.playback.voice.current()
+            || !matches!(
+                voice.playback.state(),
+                PlaybackState::Playing | PlaybackState::Paused
+            )
+        {
+            return Err(super::AudioStreamError::InvalidSeek);
+        }
+        voice.playback.seek(position)?;
+        self.generation = next;
+        Ok(next)
+    }
+    /// Applied source clock (generation, position). Pending seeks have no sample.
+    pub fn clock_sample(&self) -> Option<(u64, Duration)> {
+        let playback = &self.voice.as_ref()?.playback;
+        (self.request.is_none()
+            && playback.voice.current()
+            && playback.voice.handle.applied()
+            && matches!(
+                playback.state(),
+                PlaybackState::Playing | PlaybackState::Paused
+            ))
+        .then(|| (self.generation, playback.position()))
+    }
     /// Returns the most recent start, transport, or decode failure.
     #[must_use]
     pub fn error(&self) -> Option<&AudioError> {
@@ -406,7 +443,13 @@ impl AudioStreamPlayback {
             .inspect_err(|_| mixer.rejected(&player.bus, crate::VoiceDecisionReason::DecoderLimit))
             .and_then(|decoder| PlayerVoice::start(player, decoder, mixer))
         {
-            Ok(voice) => self.voice = Some(voice),
+            Ok(voice) => {
+                let Some(epoch) = self.generation.checked_add(1) else {
+                    return self.fail(AudioError::EpochExhausted);
+                };
+                self.generation = epoch;
+                self.voice = Some(voice);
+            }
             Err(error) => self.fail(error),
         }
     }

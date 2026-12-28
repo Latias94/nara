@@ -41,7 +41,7 @@ pub struct DesktopSaveSlot<T, B = FileSaveBackend> {
     writable: bool,
     pub(super) view: SaveView<T>,
     task: Option<DesktopWork<T, B>>,
-    idle: Option<Session<T, B>>,
+    pub(super) idle: Option<Session<T, B>>,
     queued: Option<(Option<T>, u64)>,
     retry_in: Duration,
 }
@@ -237,7 +237,19 @@ impl<T: Schema, B: SaveBackend + Send + Sync + 'static> DesktopSaveSlot<T, B> {
         self.flush_blocking()
     }
 
+    pub(super) fn start_import(&mut self) {
+        self.start_work(true);
+    }
+
     fn enqueue(&mut self, value: Option<T>) -> Result<(), SaveError> {
+        if self
+            .view
+            .import
+            .as_ref()
+            .is_some_and(|(_, status)| status.active())
+        {
+            return Err(SaveError::SlotBusy);
+        }
         if !self.writable {
             self.view.request_state =
                 SaveRequestState::Rejected(SaveError::PermissionDenied.to_string());
@@ -310,7 +322,10 @@ impl<T: Schema, B: SaveBackend + Send + Sync + 'static> DesktopSaveSlot<T, B> {
         let session = self.idle.as_ref()?;
         let has_queued = self.queued.is_some();
         let needs_retry = session.needs_retry();
-        if !has_queued && (!needs_retry || (!force_retry && !self.retry_in.is_zero())) {
+        if !session.refresh_import
+            && !has_queued
+            && (!needs_retry || (!force_retry && !self.retry_in.is_zero()))
+        {
             return None;
         }
         let mut session = self.idle.take()?;
@@ -323,7 +338,8 @@ impl<T: Schema, B: SaveBackend + Send + Sync + 'static> DesktopSaveSlot<T, B> {
             }
             None => {}
         }
-        let may_write = session.has_pending_write() || self.has_migration;
+        let may_write =
+            session.has_pending_write() || (self.has_migration && !session.refresh_import);
         if may_write && self.view.status != SaveSlotStatus::Loading {
             if self.view.status == SaveSlotStatus::Ready {
                 self.view.status = SaveSlotStatus::Saving;
@@ -334,7 +350,8 @@ impl<T: Schema, B: SaveBackend + Send + Sync + 'static> DesktopSaveSlot<T, B> {
     }
 
     fn dispatch(&mut self, session: Session<T, B>) {
-        let may_write = session.has_pending_write() || self.has_migration;
+        let may_write =
+            session.has_pending_write() || (self.has_migration && !session.refresh_import);
         let pending = Arc::new(Mutex::new(Some(session)));
         let worker = Arc::clone(&pending);
         let task = io_pool().spawn(async move {

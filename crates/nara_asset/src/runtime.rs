@@ -76,6 +76,8 @@ pub enum AssetLoadError {
     NotFound { reference: AssetProductRef },
     #[error("asset product '{reference}' is not resident; request it before loading")]
     NotResident { reference: AssetProductRef },
+    #[error("product {reference} requires a positional streaming source")]
+    StreamingRequired { reference: AssetProductRef },
     #[error("the runtime source cannot probe residency of '{reference}'")]
     ResidencyUnknown { reference: AssetProductRef },
     #[error(transparent)]
@@ -155,6 +157,9 @@ pub trait AssetLoader: Send + Sync + 'static {
     type Error: Error + Send + Sync + 'static;
 
     fn cooked_kind(&self) -> Option<NpakEntryKind>;
+    fn streaming_required(&self) -> bool {
+        false
+    }
 
     fn load(
         &self,

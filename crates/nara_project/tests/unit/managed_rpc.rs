@@ -11,14 +11,20 @@ use nara_dev_protocol::{
 #[test]
 fn managed_peer() {
     match std::env::var("NARA_MANAGED_PEER").as_deref() {
-        Ok(mode @ ("network" | "empty")) => {
+        Ok(mode @ ("network" | "empty" | "peers")) => {
             use nara_dev_runtime::{
                 DevRuntimeBindingsPlugin, ObservedNetworkTelemetry, SimulationRunner,
             };
             let mut app = nara_app::App::new();
             app.add_plugin(DevRuntimeBindingsPlugin).unwrap();
-            if mode == "network" {
+            if mode != "empty" {
                 let mut sample = ObservedNetworkTelemetry::default();
+                if mode == "peers" {
+                    sample.0.peers.resize_with(6, Default::default);
+                    for (i, peer) in sample.0.peers.iter_mut().enumerate() {
+                        peer.peer_id = i as _;
+                    }
+                }
                 sample.0.local_tick = 360;
                 sample.0.settled_tick = Some(355);
                 sample.0.physics_wakes = Some(0);
@@ -27,6 +33,47 @@ fn managed_peer() {
             }
             SimulationRunner::run_app(app).unwrap();
             return;
+        }
+        Ok("overlay") => {
+            use nara_app::{
+                App, PauseOwnerId, PauseReason, PauseReasonSet, RuntimeInstance, RuntimeState,
+            };
+            let mut app = App::new();
+            app.add_plugin(nara_dev_runtime::DevRuntimeBindingsPlugin)
+                .unwrap();
+            let reason = PauseReason::PlatformOverlay;
+            let owner = PauseOwnerId(7);
+            app.world_mut()
+                .unwrap()
+                .resource_mut::<PauseReasonSet>()
+                .acquire(reason, owner);
+            let mut rt = RuntimeInstance::start(app).unwrap();
+            let mut host =
+                nara_dev_runtime::DevRuntimeHost::connect_from_env(DevLaunchMode::Headless)
+                    .unwrap();
+            let mut released = false;
+            loop {
+                host.poll_commands(&mut rt).unwrap();
+                if matches!(
+                    rt.state(),
+                    RuntimeState::Stopped | RuntimeState::CloseIncomplete
+                ) {
+                    host.flush(Duration::from_secs(1)).unwrap();
+                    rt.finish().unwrap();
+                    return;
+                }
+                if !released && Path::new("release").exists() {
+                    rt.with_driver_scope(|scope| {
+                        scope.with_world_mut(|w| {
+                            assert!(w.resource_mut::<PauseReasonSet>().release(reason, owner));
+                        })
+                    })
+                    .unwrap();
+                    released = true;
+                }
+                rt.drive(Duration::ZERO).unwrap();
+                thread::yield_now();
+            }
         }
         Ok("1") => {}
         _ => return,
@@ -659,4 +706,83 @@ fn wave113_causal_wire_and_pre_store_privacy() {
             }
         }
     }
+}
+
+#[test]
+fn mcp_resume_refreshes_policy_pause_after_overlay_release() {
+    let root = tempfile::tempdir().unwrap();
+    let options = McpOptions {
+        trusted: true,
+        editor_ipc: false,
+    };
+    let mut session = managed_with_peer(root.path(), &options, "overlay");
+    let mut action = |op: &str| {
+        let call = Call::parse(json!({
+            "jsonrpc":"2.0", "id":op, "method":"tools/call",
+            "params":{"name":"nara_session", "arguments":{"op":op}}
+        }))
+        .ok()
+        .unwrap();
+        let mut bytes = Vec::new();
+        session
+            .handle(
+                call,
+                &AtomicBool::new(false),
+                &AtomicBool::new(false),
+                &mut bytes,
+            )
+            .unwrap();
+        let reply: Value = serde_json::from_slice(&bytes).unwrap();
+        assert_eq!(reply["result"]["isError"], false, "{reply}");
+        let result: Value =
+            serde_json::from_str(reply["result"]["content"][0]["text"].as_str().unwrap()).unwrap();
+        assert_eq!(
+            result["state"] == "paused",
+            session.managed.active.as_ref().unwrap().paused
+        );
+        result["state"].clone()
+    };
+    assert_eq!(action("pause"), "paused");
+    assert_eq!(action("resume"), "paused");
+    assert_eq!(action("status"), "paused");
+    fs::write(root.path().join("release"), "").unwrap();
+    let deadline = Instant::now() + Duration::from_secs(5);
+    while action("status") != "running" {
+        assert!(Instant::now() < deadline);
+    }
+}
+
+#[test]
+fn perf_wire_preserves_compact_network_with_max_escaped_id() {
+    let root = tempfile::tempdir().unwrap();
+    let options = McpOptions {
+        trusted: true,
+        editor_ipc: false,
+    };
+    let mut session = managed_with_peer(root.path(), &options, "peers");
+    let id = "\u{1}".repeat(256);
+    let call = Call::parse(json!({"jsonrpc":"2.0","id":id,"method":"tools/call",
+        "params":{"name":"nara_observe","arguments":{"view":"perf","filter":{"limit":6},"max_bytes":4096}}})).ok().unwrap();
+    let mut bytes = Vec::new();
+    session
+        .handle(
+            call,
+            &AtomicBool::new(false),
+            &AtomicBool::new(false),
+            &mut bytes,
+        )
+        .unwrap();
+    assert_eq!(bytes.last(), Some(&10));
+    assert!(bytes.len() <= 4096);
+    let reply: Value = serde_json::from_slice(&bytes).unwrap();
+    assert_eq!(reply["id"], id);
+    assert_eq!(reply["result"]["isError"], false, "{reply}");
+    let result: Value =
+        serde_json::from_str(reply["result"]["content"][0]["text"].as_str().unwrap()).unwrap();
+    assert_eq!(result["truncated"], true, "{result}");
+    let network = &result["data"]["network"];
+    assert_eq!(network["peer_count"], 6, "{result}");
+    assert_eq!(network["local_tick"], 360);
+    assert!(network.get("peers").is_none());
+    assert!(network.get("components").is_none());
 }

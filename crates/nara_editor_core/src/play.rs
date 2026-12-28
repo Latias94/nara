@@ -15,9 +15,7 @@ use std::{
 
 use nara_cook::project::{CargoPackage, ProjectCheckError, read_project_manifest};
 use nara_core::AssetId;
-use nara_dev_protocol::dev_channel::{
-    DevChannelFrame, DevControlCommand, DevControlEvent, TOPIC_CONTROL,
-};
+use nara_dev_protocol::dev_channel::{DevControlCommand, DevControlEvent, TOPIC_CONTROL};
 use nara_manifest::EditorPlayMode;
 use nara_reflect::{ComponentSchema, ComponentSchemaCatalog};
 use nara_scene::authoring::{
@@ -27,6 +25,8 @@ use nara_scene::authoring::{
 use tempfile::TempDir;
 use thiserror::Error;
 
+pub use nara_dev_protocol::dev_channel::{DevChannelFrame, PerfSummaryV2};
+pub use nara_dev_protocol::session_rpc::{PerfObservation, PerfQuery};
 pub mod process;
 pub use process::{
     BuildDiagnostic, BuildError, BuildEvent, BuildRequest, DiagnosticSpan, OutputLine,
@@ -146,6 +146,7 @@ pub struct PlayModeSession {
     snapshot: Option<Snapshot>,
     state: PlayState,
     completed_steps: u64,
+    policy_paused: bool,
     live_reply: Option<live::PendingLiveReply>,
     play_sample: Option<PendingPlaySample>,
     post_play_review: Option<PostPlayReview>,
@@ -356,6 +357,7 @@ impl PlayModeSession {
             snapshot,
             state,
             completed_steps: 0,
+            policy_paused: false,
             live_reply: None,
             play_sample: None,
             post_play_review: None,
@@ -402,11 +404,12 @@ impl PlayModeSession {
             });
         };
         if !matches!(snapshot.reply, SnapshotReply::Idle)
-            || !matches!(
-                (self.state, control),
-                (PlayState::Running, PlayControl::Pause)
-                    | (PlayState::Paused, PlayControl::Resume | PlayControl::Step)
-            )
+            || !(self.policy_paused && control == PlayControl::Pause
+                || matches!(
+                    (self.state, control),
+                    (PlayState::Running, PlayControl::Pause)
+                        | (PlayState::Paused, PlayControl::Resume | PlayControl::Step)
+                ))
         {
             return Err(PlayError::ControlUnavailable(control, self.state));
         }
@@ -487,9 +490,28 @@ impl PlayModeSession {
             if let Some(sample) = &mut self.play_sample {
                 sample.reply.receive(&frame, None);
             }
+            if self.policy_paused && PerfSummaryV2::decode(&frame).is_some_and(|s| !s.paused) {
+                self.state = PlayState::Running;
+                self.policy_paused = false;
+            }
             if frame.topic == TOPIC_CONTROL
                 && let Some(snapshot) = &mut self.snapshot
             {
+                if let SnapshotReply::Control {
+                    sequence,
+                    control: DevControlCommand::Resume | DevControlCommand::Pause,
+                    ..
+                } = &snapshot.reply
+                    && *sequence == frame.sequence
+                {
+                    match DevControlEvent::from_frame(&frame) {
+                        Ok(DevControlEvent::ResumedPolicyPaused) => self.policy_paused = true,
+                        Ok(DevControlEvent::Paused | DevControlEvent::Running) => {
+                            self.policy_paused = false
+                        }
+                        _ => {}
+                    }
+                }
                 let control =
                     snapshot.receive_control(&frame, &mut self.state, &mut self.completed_steps);
                 if result.is_ok() {
@@ -550,7 +572,16 @@ impl PlayModeSession {
     }
 
     /// Terminates and reaps the complete game process tree, retaining any final replies.
-    pub fn stop(&mut self, mut emit: impl FnMut(OutputLine)) -> Result<ExitStatus, PlayError> {
+    pub fn stop(&mut self, emit: impl FnMut(OutputLine)) -> Result<ExitStatus, PlayError> {
+        self.stop_with_channel_frames(emit, |_| {})
+    }
+
+    /// Delivers queued telemetry alongside control replies during graceful shutdown.
+    pub fn stop_with_channel_frames(
+        &mut self,
+        mut emit: impl FnMut(OutputLine),
+        mut emit_frame: impl FnMut(DevChannelFrame),
+    ) -> Result<ExitStatus, PlayError> {
         if let Some(snapshot) = &mut self.snapshot {
             let running = !self.process.leader_exited()?;
             if running && self.process.channel_state() == Some(PlayChannelState::Disconnected) {
@@ -561,7 +592,9 @@ impl PlayModeSession {
             let started = Instant::now();
             loop {
                 // Use the same receiver as poll, including its final-frame drain on exit.
-                if let Ok(PlayState::Exited(status)) = self.poll(&mut emit) {
+                if let Ok(PlayState::Exited(status)) =
+                    self.poll_with_channel_frames(&mut emit, &mut emit_frame)
+                {
                     return Ok(status);
                 }
                 if !self.awaiting_final_reply(started) {
@@ -687,6 +720,9 @@ impl Snapshot {
                 event,
             ) if frame.sequence == *sequence => match (control, event) {
                 (DevControlCommand::Pause, DevControlEvent::Paused) => *state = PlayState::Paused,
+                (DevControlCommand::Resume, DevControlEvent::ResumedPolicyPaused) => {
+                    *state = PlayState::Paused
+                }
                 (DevControlCommand::Resume, DevControlEvent::Running) => {
                     *state = PlayState::Running
                 }

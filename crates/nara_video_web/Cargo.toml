@@ -1,0 +1,19 @@
+[package]
+name = "nara_video_web"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+repository.workspace = true
+description = "Browser video playback adapters for Nara."
+
+[dependencies]
+nara_video.workspace = true
+nara_video_render.workspace = true
+
+[target.'cfg(all(target_arch = "wasm32", target_os = "unknown"))'.dependencies]
+wasm-bindgen.workspace = true
+wasm-bindgen-futures.workspace = true
+js-sys.workspace = true
+web-sys = { workspace = true, features = ["VideoFrame"] }
+wgpu.workspace = true

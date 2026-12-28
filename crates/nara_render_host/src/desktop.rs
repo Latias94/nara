@@ -27,12 +27,14 @@ use nara_window::{
     },
 };
 
+#[cfg(not(target_family = "wasm"))]
+use nara_render_core::gpu::PipelineCacheConfig;
 #[cfg(feature = "render-diagnostics")]
 use nara_render_core::gpu::RenderDiagnostics;
 #[cfg(any(target_os = "windows", target_os = "linux"))]
 use nara_render_core::gpu::retire_on_worker_with;
-#[cfg(not(target_family = "wasm"))]
-use nara_render_core::gpu::{GpuProfilerConfig, PipelineCacheConfig, render_stats_enabled};
+#[cfg(all(feature = "timestamp-support", not(target_family = "wasm")))]
+use nara_render_core::gpu::{GpuProfilerConfig, render_stats_enabled};
 use nara_render_core::{
     Extent2d, ExtractedViews, RENDER_PLUGIN_ID, RenderFrame, RenderFrameBuilder, RenderFramePacket,
     RenderFramePacketError, RenderFrameTarget, RenderImage2d, RenderImagePacket, RenderTarget,
@@ -45,7 +47,7 @@ use nara_render_core::{
     runtime_integration::{clear_presented_window_frame, clear_presented_world_frame},
     world_pointer::publish_managed_world_frame,
 };
-#[cfg(not(target_family = "wasm"))]
+#[cfg(all(feature = "timestamp-support", not(target_family = "wasm")))]
 use nara_render_settings::OffscreenDurationSummary;
 
 use crate::surface::{DesktopSurface, SurfaceAcquisition, SurfaceError};
@@ -374,7 +376,7 @@ pub struct DesktopPresentationDriver {
     surfaces: BTreeMap<WindowId, SurfaceSlot>,
     image_retries: HashMap<Handle<RenderImage2d>, ImageRetry>,
     renderer: Option<Renderer>,
-    #[cfg(not(target_family = "wasm"))]
+    #[cfg(all(feature = "timestamp-support", not(target_family = "wasm")))]
     stats: Option<PresentationStats>,
     device: DeviceLifecycle,
     recovery_passes: Option<RenderPassRegistry>,
@@ -1030,6 +1032,8 @@ impl DesktopPresentationDriver {
                 }
             }
         }
+        #[cfg(feature = "gpu-resource-stats")]
+        let mut present_wait_ns = 0u64;
         let mut acquire_called = false;
         let mut acquire_errors = Vec::new();
         let mut image_retry_kind = RetryKind::Surface;
@@ -1059,7 +1063,13 @@ impl DesktopPresentationDriver {
                         let Some(surface) = &mut slot.surface else {
                             continue;
                         };
-                        match surface.acquire_owned(&context, owner, stamp) {
+                        match surface.acquire_owned(
+                            &context,
+                            owner,
+                            stamp,
+                            #[cfg(feature = "gpu-resource-stats")]
+                            &mut present_wait_ns,
+                        ) {
                             Ok(SurfaceAcquisition::Ready(frame)) if frame.extent() == extent => {
                                 acquired.push((id, extent, frame));
                             }
@@ -1129,9 +1139,14 @@ impl DesktopPresentationDriver {
                     };
                     let mode = acquired.present_mode();
                     let permit = acquired.permit();
-                    match acquired.present(&context, index) {
+                    match acquired.present_timed(
+                        &context,
+                        index,
+                        #[cfg(feature = "gpu-resource-stats")]
+                        &mut present_wait_ns,
+                    ) {
                         Ok(Some(stamp)) => {
-                            #[cfg(not(target_family = "wasm"))]
+                            #[cfg(all(feature = "timestamp-support", not(target_family = "wasm")))]
                             if let Some(stats) = &mut self.stats {
                                 stats.pacing.present(
                                     world,
@@ -1159,9 +1174,30 @@ impl DesktopPresentationDriver {
                     }
                 }
                 renderer.check_errors().map_err(desktop_error)?;
-                #[cfg(not(target_family = "wasm"))]
+                #[cfg(all(feature = "timestamp-support", not(target_family = "wasm")))]
                 if let Some(stats) = &mut self.stats {
                     stats.record(renderer, presented.len());
+                }
+                #[cfg(feature = "gpu-resource-stats")]
+                {
+                    renderer.publish_submission(world, &output.report, false);
+                    nara_app::with_telemetry!(
+                        {
+                            if let Some(key) = output.report.frame_key
+                                && let Some(mut t) =
+                                    world.get_resource_mut::<nara_app::RuntimeTelemetry>()
+                            {
+                                t.presented(
+                                    key,
+                                    present_wait_ns,
+                                    (!presented.is_empty()).then(Instant::now),
+                                );
+                            }
+                        },
+                        {
+                            let _ = present_wait_ns;
+                        }
+                    );
                 }
                 let mut successes = Vec::new();
                 let mut published = false;
@@ -1486,7 +1522,7 @@ impl DesktopPresentationDriver {
         }
         #[cfg(not(target_family = "wasm"))]
         self.cache_flush.track(context.clone());
-        #[cfg(not(target_family = "wasm"))]
+        #[cfg(all(feature = "timestamp-support", not(target_family = "wasm")))]
         if render_stats_enabled() {
             let info = context.adapter().get_info();
             eprintln!(
@@ -1534,7 +1570,7 @@ impl DesktopPresentationDriver {
         self.publication
             .submitted
             .remove(&RenderTarget::Window(window));
-        #[cfg(not(target_family = "wasm"))]
+        #[cfg(all(feature = "timestamp-support", not(target_family = "wasm")))]
         if let Some(stats) = &mut self.stats
             && stats
                 .pacing
@@ -1568,7 +1604,7 @@ impl DesktopPresentationDriver {
 
     fn detach_display(&mut self, world: &mut World, handles: &BackendWindowHandles) {
         self.publication.revoke();
-        #[cfg(not(target_family = "wasm"))]
+        #[cfg(all(feature = "timestamp-support", not(target_family = "wasm")))]
         if let Some(stats) = &mut self.stats {
             stats.pacing = PresentPacing::default();
         }
@@ -1712,6 +1748,8 @@ impl DesktopPresentationDriver {
         }
         self.image_retries.clear();
         self.recovery_passes = self.renderer.take().map(|mut renderer| {
+            #[cfg(feature = "gpu-resource-stats")]
+            renderer.retire_telemetry(world);
             renderer.passes_mut().revoke_image_presentations(world);
             renderer.retire_lost()
         });
@@ -2074,14 +2112,14 @@ fn publish_ime(world: &mut World, handles: &BackendWindowHandles, stamp: WindowP
 #[path = "../tests/unit/desktop.rs"]
 mod tests;
 
-#[cfg(not(target_family = "wasm"))]
+#[cfg(all(feature = "timestamp-support", not(target_family = "wasm")))]
 struct PresentationStats {
     start: Instant,
     presents: usize,
     pacing: PresentPacing,
 }
 
-#[cfg(not(target_family = "wasm"))]
+#[cfg(all(feature = "timestamp-support", not(target_family = "wasm")))]
 #[derive(Clone, Copy, PartialEq, Eq)]
 struct PacingKey {
     window: WindowId,
@@ -2091,14 +2129,14 @@ struct PacingKey {
 
 // Wall time between successful primary-window Present calls. This includes
 // swapchain backpressure and CPU work, without claiming display scanout times.
-#[cfg(not(target_family = "wasm"))]
+#[cfg(all(feature = "timestamp-support", not(target_family = "wasm")))]
 #[derive(Default)]
 struct PresentPacing {
     last: Option<(PacingKey, Instant)>,
     intervals: Vec<Duration>,
 }
 
-#[cfg(not(target_family = "wasm"))]
+#[cfg(all(feature = "timestamp-support", not(target_family = "wasm")))]
 impl PresentPacing {
     fn present(
         &mut self,
@@ -2143,7 +2181,7 @@ impl PresentPacing {
     }
 }
 
-#[cfg(not(target_family = "wasm"))]
+#[cfg(all(feature = "timestamp-support", not(target_family = "wasm")))]
 impl PresentationStats {
     fn record(&mut self, renderer: &Renderer, presents: usize) {
         self.presents += presents;

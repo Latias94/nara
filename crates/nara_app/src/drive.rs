@@ -197,6 +197,7 @@ impl App {
                 .map_err(|fault| AppRunError::managed_runtime_fault(&fault))?;
         }
         self.enter_initial_states()?;
+        crate::pause::project(&mut self.world);
         time::FrameTime::plan(
             &self.world,
             Duration::ZERO,
@@ -295,6 +296,7 @@ impl App {
         self.check_health()
             .map_err(|fault| AppRunError::managed_runtime_fault(&fault))?;
         let started_at = Instant::now();
+        crate::pause::project(&mut self.world);
         let time = time::FrameTime::plan(&self.world, delta, drive)?;
         self.run_planned_frame(time, started_at, poll_services)
     }
@@ -306,6 +308,8 @@ impl App {
         poll_services: bool,
     ) -> Result<AppFrameOutcome, AppRunError> {
         time.start(&mut self.world, started_at, !poll_services);
+        #[cfg(feature = "telemetry")]
+        crate::RuntimeTelemetry::open(&mut self.world);
         #[cfg(feature = "profiling")]
         let _profile = profiling::frame_span(&self.world).entered();
         let status = if time.resuming {
@@ -349,6 +353,8 @@ impl App {
         };
         *time::get_mut::<RuntimeFrameStatus>(&mut self.world)? = status;
         self.frame_schedule(FrameCleanup)?;
+        #[cfg(feature = "telemetry")]
+        crate::RuntimeTelemetry::finish(&mut self.world, started_at);
         let exit = time::get_mut::<AppExitRequests>(&mut self.world)?.0.take();
         let _scope = self.reporter.scope();
         self.world.clear_trackers();
@@ -387,10 +393,14 @@ impl App {
         &mut self,
         advance: impl FnOnce(&mut World) -> Result<(), TimeFrameError>,
     ) -> Result<(), AppRunError> {
+        #[cfg(feature = "telemetry")]
+        let fixed_start = Instant::now();
         // Hold the validated schedule before publishing the clock and across tick hooks.
         self.with_runtime_schedule(CoreStage::FixedUpdate, |app, fixed_update| {
             app.with_runtime_schedule(FixedPreStep, |app, schedule| {
                 advance(&mut app.world).map_err(|error| RuntimeFault::app(error.into()))?;
+                #[cfg(feature = "telemetry")]
+                crate::RuntimeTelemetry::step(&mut app.world);
                 execute_runtime_schedule(&mut app.world, schedule)
             })?;
             app.transition_states(StateCadence::Fixed)
@@ -405,6 +415,8 @@ impl App {
         for commit in &self.fixed_commits {
             commit(&mut self.world);
         }
+        #[cfg(feature = "telemetry")]
+        crate::RuntimeTelemetry::end_step(&mut self.world, fixed_start);
         Ok(())
     }
 

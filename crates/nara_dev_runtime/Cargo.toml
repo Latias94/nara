@@ -25,12 +25,13 @@ picking-2d = ["dep:nara_picking", "nara_picking/2d"]
 picking-3d = ["render-data-3d", "dep:nara_picking", "nara_picking/3d"]
 
 [target.'cfg(any(target_os = "linux", target_os = "macos", windows))'.dependencies]
+nara_telemetry = { workspace = true, features = ["serde", "chrome"] }
 nara_app.workspace = true
 nara_core.workspace = true
 nara_input.workspace = true
 nara_dev_protocol.workspace = true
 nara_ecs.workspace = true
-nara_window = { workspace = true, features = ["runtime"] }
+nara_window = { workspace = true, features = ["runtime", "telemetry"] }
 serde.workspace = true
 serde_json.workspace = true
 thiserror.workspace = true

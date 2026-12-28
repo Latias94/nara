@@ -3664,6 +3664,7 @@ dependencies = [
  "nara_physics2d",
  "nara_physics3d",
  "nara_picking",
+ "nara_platform",
  "nara_post_process",
  "nara_post_process_3d",
  "nara_reflect",
@@ -3677,10 +3678,14 @@ dependencies = [
  "nara_scene",
  "nara_sprite_3d",
  "nara_sprite_anim",
+ "nara_telemetry",
  "nara_test_support",
  "nara_texture_gen",
  "nara_ui",
  "nara_vfx_3d",
+ "nara_video",
+ "nara_video_render",
+ "nara_video_web",
  "nara_window",
  "nara_world_3d",
  "raw-window-handle",
@@ -3738,6 +3743,7 @@ dependencies = [
  "bevy_tasks",
  "nara_core",
  "nara_ecs",
+ "nara_telemetry",
  "serde",
  "thiserror 2.0.24",
  "tracing",
@@ -3984,6 +3990,7 @@ dependencies = [
  "nara_scene",
  "nara_sprite_anim",
  "nara_ui",
+ "nara_video",
  "serde",
  "serde_json",
  "tempfile",
@@ -4059,6 +4066,7 @@ dependencies = [
  "getrandom",
  "libc",
  "nara_core",
+ "nara_telemetry",
  "serde",
  "serde_json",
  "tempfile",
@@ -4089,6 +4097,7 @@ dependencies = [
  "nara_render_data_3d",
  "nara_scene",
  "nara_sprite_anim",
+ "nara_telemetry",
  "nara_ui",
  "nara_window",
  "serde",
@@ -4149,6 +4158,7 @@ dependencies = [
  "nara_render_host",
  "nara_scene",
  "nara_sprite_anim",
+ "nara_telemetry",
  "serde",
  "tempfile",
  "uuid",
@@ -4173,6 +4183,7 @@ dependencies = [
  "nara_render_data_3d",
  "nara_scene",
  "nara_sprite_anim",
+ "nara_telemetry",
  "ron",
  "serde",
  "tempfile",
@@ -4528,6 +4539,16 @@ dependencies = [
 ]
 
 [[package]]
+name = "nara_platform"
+version = "0.1.0"
+dependencies = [
+ "blake3",
+ "nara_ecs",
+ "nara_reflect",
+ "thiserror 2.0.24",
+]
+
+[[package]]
 name = "nara_post_process"
 version = "0.1.0"
 dependencies = [
@@ -4600,6 +4621,7 @@ dependencies = [
  "nara_render_data",
  "nara_render_data_3d",
  "nara_scene",
+ "nara_telemetry",
  "serde",
  "serde_json",
  "syn 2.0.119",
@@ -4728,6 +4750,7 @@ dependencies = [
  "nara_render_settings",
  "nara_render_shaders",
  "nara_shader_build",
+ "nara_telemetry",
  "nara_window",
  "pollster",
  "thiserror 2.0.24",
@@ -4963,13 +4986,35 @@ dependencies = [
 ]
 
 [[package]]
+name = "nara_telemetry"
+version = "0.1.0"
+dependencies = [
+ "serde",
+ "serde_json",
+]
+
+[[package]]
 name = "nara_test_support"
 version = "0.1.0"
 dependencies = [
+ "nara_app",
  "nara_cook",
+ "nara_dev_runtime",
  "nara_editor_core",
+ "nara_input",
  "nara_manifest",
+ "nara_net",
+ "nara_platform",
+ "nara_project",
+ "nara_render_core",
+ "nara_render_host",
+ "nara_save",
+ "nara_telemetry",
  "nara_ui",
+ "nara_video",
+ "nara_video_render",
+ "serde_json",
+ "wgpu",
 ]
 
 [[package]]
@@ -5053,6 +5098,40 @@ dependencies = [
  "nara_scene",
  "nara_shader_build",
  "thiserror 2.0.24",
+ "wgpu",
+]
+
+[[package]]
+name = "nara_video"
+version = "0.1.0"
+
+[[package]]
+name = "nara_video_render"
+version = "0.1.0"
+dependencies = [
+ "bytemuck",
+ "nara_asset",
+ "nara_core",
+ "nara_render_core",
+ "nara_render_frame",
+ "nara_render_host",
+ "nara_shader_build",
+ "nara_ui",
+ "nara_video",
+ "png",
+ "wgpu",
+]
+
+[[package]]
+name = "nara_video_web"
+version = "0.1.0"
+dependencies = [
+ "js-sys",
+ "nara_video",
+ "nara_video_render",
+ "wasm-bindgen",
+ "wasm-bindgen-futures",
+ "web-sys",
  "wgpu",
 ]
 

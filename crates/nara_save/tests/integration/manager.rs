@@ -1,3 +1,4 @@
+mod cloud;
 use nara_app::{App, tasks::block_on};
 use nara_ecs::World;
 use nara_reflect::Schema;

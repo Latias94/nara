@@ -18,8 +18,26 @@ use crate::{
     load_fret_bundle,
 };
 
+#[derive(Debug, Clone)]
+pub enum UiTextureSource {
+    Image(Arc<ImageAsset>),
+    FrameImage(Handle<nara_asset::RenderImage2d>),
+}
+impl From<Arc<ImageAsset>> for UiTextureSource {
+    fn from(value: Arc<ImageAsset>) -> Self {
+        Self::Image(value)
+    }
+}
+impl From<Handle<nara_asset::RenderImage2d>> for UiTextureSource {
+    fn from(value: Handle<nara_asset::RenderImage2d>) -> Self {
+        Self::FrameImage(value)
+    }
+}
 #[derive(Debug, Default, Clone)]
 pub(crate) struct UiResources {
+    #[cfg(feature = "wgpu")]
+    pub(crate) frame_registrations: Arc<std::sync::atomic::AtomicUsize>,
+    pub(crate) frames: BTreeMap<String, Handle<nara_asset::RenderImage2d>>,
     pub(crate) images: BTreeMap<String, Arc<ImageAsset>>,
     pub(crate) atlases: BTreeMap<String, FretAtlasAsset>,
     pub(crate) pages: BTreeMap<AssetProductRef, Arc<ImageAsset>>,
@@ -33,7 +51,10 @@ pub(crate) struct UiResources {
 #[cfg(feature = "wgpu")]
 impl UiResources {
     fn has_gpu_resources(&self) -> bool {
-        !self.images.is_empty() || !self.atlases.is_empty() || !self.shaders.is_empty()
+        !self.frames.is_empty()
+            || !self.images.is_empty()
+            || !self.atlases.is_empty()
+            || !self.shaders.is_empty()
     }
 }
 

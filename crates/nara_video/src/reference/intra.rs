@@ -1,0 +1,250 @@
+use super::*;
+const MAX: usize = 96 << 20;
+#[derive(Default)]
+pub struct IntraVideoDecoder {
+    config: Option<VideoStreamConfig>,
+    credit: usize,
+    frames: VecDeque<DecodedVideoFrame>,
+}
+impl IntraVideoDecoder {
+    pub fn encode(f: &DecodedVideoFrame) -> Result<Vec<u8>, VideoError> {
+        if f.validate()? > MAX || f.pixel_format == PixelFormat::P010 {
+            return Err(VideoError::Budget);
+        }
+        let FrameStorage::Cpu(p) = &f.storage else {
+            return Err(VideoError::InvalidFrame);
+        };
+        let mut out = b"NVI0\x01\x00".to_vec();
+        out.extend([f.pixel_format as u8, p.0.len() as u8]);
+        for d in f.coded_size {
+            out.extend(d.to_le_bytes())
+        }
+        out.extend(f.pts.0.to_le_bytes());
+        out.extend(
+            u32::try_from(f.duration.as_micros())
+                .map_err(|_| VideoError::InvalidFrame)?
+                .to_le_bytes(),
+        );
+        for plane in &p.0 {
+            for y in 0..plane.rows {
+                let original = plane.row(y).unwrap();
+                let start = out.len();
+                let mut row = original;
+                while let Some(&v) = row.first() {
+                    let n = row.iter().take(65535).take_while(|&&x| x == v).count();
+                    out.extend((n as u16).to_le_bytes());
+                    out.push(v);
+                    row = &row[n..];
+                    // Zero at the start of a row escapes to a verbatim row.
+                    if out.len() - start > original.len() + 2 {
+                        out.truncate(start);
+                        out.extend([0, 0]);
+                        out.extend(original);
+                        break;
+                    }
+                }
+                if out.len() > 8 << 20 {
+                    return Err(VideoError::Budget);
+                }
+            }
+        }
+        Ok(out)
+    }
+    pub fn decode(
+        c: &VideoStreamConfig,
+        g: StreamGeneration,
+        mut b: &[u8],
+    ) -> Result<DecodedVideoFrame, VideoError> {
+        let err = || VideoError::InvalidPacket;
+        let layout = c.format.layout(c.coded_size)?;
+        if c.codec != VideoCodec::Intra
+            || c.format == PixelFormat::P010
+            || b.len() > 8 << 20
+            || b.len() < 28
+            || &b[..6] != b"NVI0\x01\x00"
+            || b[6] != c.format as u8
+            || b[7] as usize != layout.len()
+            || b[8..12] != c.coded_size[0].to_le_bytes()
+            || b[12..16] != c.coded_size[1].to_le_bytes()
+            || layout.iter().map(|(w, h)| w * h).sum::<usize>() > MAX
+        {
+            return Err(err());
+        }
+        let pts = MediaTime(i64::from_le_bytes(b[16..24].try_into().unwrap()));
+        let duration =
+            Duration::from_micros(u32::from_le_bytes(b[24..28].try_into().unwrap()).into());
+        b = &b[28..];
+        let mut planes = vec![];
+        for (w, h) in layout {
+            let mut data = Vec::new();
+            for _ in 0..h {
+                if let Some(tail) = b.strip_prefix(&[0, 0]) {
+                    let (row, rest) = tail.split_at_checked(w).ok_or_else(err)?;
+                    data.extend(row);
+                    b = rest;
+                    continue;
+                }
+                let mut left = w;
+                while left > 0 {
+                    let [lo, hi, v] = *b.first_chunk::<3>().ok_or_else(err)?;
+                    b = &b[3..];
+                    let n = u16::from_le_bytes([lo, hi]) as usize;
+                    if n == 0 || n > left {
+                        return Err(err());
+                    }
+                    data.resize(data.len() + n, v);
+                    left -= n;
+                }
+            }
+            planes.push(Plane {
+                bytes: data.into(),
+                offset: 0,
+                stride: w,
+                row_bytes: w,
+                rows: h,
+            })
+        }
+        if !b.is_empty() {
+            return Err(err());
+        }
+        Ok(DecodedVideoFrame {
+            stream_generation: g,
+            pts,
+            duration,
+            coded_size: c.coded_size,
+            display_size: c.coded_size,
+            visible_rect: VisibleRect::full(c.coded_size),
+            rotation: Rotation::R0,
+            pixel_format: c.format,
+            color: c.color,
+            storage: FrameStorage::Cpu(CpuPlanes(planes)),
+        })
+    }
+}
+impl VideoDecoder for IntraVideoDecoder {
+    type Lease = ();
+    fn capabilities(&self) -> DecoderCapabilities {
+        DecoderCapabilities {
+            codecs: &[VideoCodec::Intra],
+            formats: &[PixelFormat::I420, PixelFormat::Nv12, PixelFormat::Rgba8],
+            external: false,
+            max_size: 16384,
+            max_frames: 3,
+        }
+    }
+    fn configure(&mut self, c: &VideoStreamConfig) -> Result<(), VideoError> {
+        if c.codec != VideoCodec::Intra || c.format == PixelFormat::P010 {
+            return Err(VideoError::UnsupportedCodec);
+        }
+        self.config = Some(c.clone());
+        self.credit = 3;
+        Ok(())
+    }
+    fn set_output_credit(&mut self, n: usize) {
+        self.credit = n.min(3)
+    }
+    fn enqueue(&mut self, p: EncodedVideoPacket) -> Result<EnqueueResult, VideoError> {
+        if self.frames.len() >= self.credit {
+            return Ok(EnqueueResult::Backpressure(p));
+        }
+        self.frames.push_back(Self::decode(
+            self.config.as_ref().ok_or(VideoError::InvalidState)?,
+            p.generation,
+            &p.data,
+        )?);
+        Ok(EnqueueResult::Accepted)
+    }
+    fn poll_frame(&mut self) -> Result<Option<DecodedVideoFrame>, VideoError> {
+        Ok(self.frames.pop_front())
+    }
+    fn drain_eos(&mut self) -> Result<bool, VideoError> {
+        Ok(self.frames.is_empty())
+    }
+    fn reset(&mut self, _: StreamGeneration) -> Result<(), VideoError> {
+        self.frames.clear();
+        self.config = None;
+        Ok(())
+    }
+}
+/// Color bars, stepped gray, continuous ramp, moving marker and asymmetric corners.
+pub fn test_pattern(c: &VideoStreamConfig, index: u32) -> Result<DecodedVideoFrame, VideoError> {
+    let layout = c.format.layout(c.coded_size)?;
+    if c.format == PixelFormat::P010 || layout.iter().map(|(w, h)| w * h).sum::<usize>() > MAX {
+        return Err(VideoError::Budget);
+    }
+    let [width, height] = c.coded_size.map(|x| x as usize);
+    let mut planes = vec![];
+    for (i, (w, h)) in layout.into_iter().enumerate() {
+        let mut data = Vec::with_capacity(w * h);
+        let components = match (c.format, i) {
+            (PixelFormat::Rgba8, _) => 4,
+            (PixelFormat::Nv12, 1) => 2,
+            _ => 1,
+        };
+        for y in 0..h {
+            for x in 0..w / components {
+                let (x, y) = if i == 0 { (x, y) } else { (2 * x, 2 * y) };
+                let ramp = (255 * x / width) as u8;
+                let rgb = if (x < 12 || x + 12 >= width) && (y < 12 || y + 12 >= height) {
+                    [
+                        if x < 12 { 255 } else { 0 },
+                        if y < 12 { 255 } else { 0 },
+                        80,
+                    ]
+                } else if x.abs_diff((index as usize % width) * 7 % width) < 4 {
+                    [255, 70, 30]
+                } else if y * 4 >= height * 3 {
+                    [ramp; 3]
+                } else if y * 2 >= height {
+                    [ramp / 32 * 32; 3]
+                } else {
+                    let k = 7 - 7 * x / width;
+                    [
+                        if k & 2 > 0 { 191 } else { 0 },
+                        if k & 4 > 0 { 191 } else { 0 },
+                        if k & 1 > 0 { 191 } else { 0 },
+                    ]
+                };
+                if components == 4 {
+                    data.extend(rgb);
+                    data.push(255);
+                    continue;
+                }
+                let [r, g, b] = rgb.map(f64::from);
+                let (kr, kb) = if c.color.matrix == MatrixCoefficients::Bt709 {
+                    (0.2126, 0.0722)
+                } else {
+                    (0.299, 0.114)
+                };
+                let l = kr * r + (1. - kr - kb) * g + kb * b;
+                let limited = c.color.range == ColorRange::Limited;
+                let s = if limited { 112. / 255. } else { 0.5 };
+                let yuv = [
+                    if limited { 16. + l * 219. / 255. } else { l },
+                    128. + (b - l) * s / (1. - kb),
+                    128. + (r - l) * s / (1. - kr),
+                ];
+                data.extend(yuv[i..i + components].iter().map(|x| x.round() as u8));
+            }
+        }
+        planes.push(Plane {
+            bytes: data.into(),
+            offset: 0,
+            stride: w,
+            row_bytes: w,
+            rows: h,
+        })
+    }
+    Ok(DecodedVideoFrame {
+        stream_generation: StreamGeneration(1),
+        pts: MediaTime(i64::from(index) * 33333),
+        duration: Duration::from_micros(33333),
+        coded_size: c.coded_size,
+        display_size: c.coded_size,
+        visible_rect: VisibleRect::full(c.coded_size),
+        rotation: Rotation::R0,
+        pixel_format: c.format,
+        color: c.color,
+        storage: FrameStorage::Cpu(CpuPlanes(planes)),
+    })
+}

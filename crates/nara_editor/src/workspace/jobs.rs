@@ -145,6 +145,85 @@ impl Logs {
         }
     }
 }
+const PERF_CAPACITY: usize = 240;
+
+#[derive(Default)]
+struct PlayQueue {
+    samples: std::collections::VecDeque<nara_editor_core::play::PerfSummaryV2>,
+    latest: Option<nara_telemetry::FrameKey>,
+    cleared: Option<nara_telemetry::FrameKey>,
+    dropped: u64,
+}
+
+impl PlayQueue {
+    fn push(&mut self, sample: nara_editor_core::play::PerfSummaryV2) {
+        let key = sample.key;
+        let same_source = |k: nara_telemetry::FrameKey| {
+            k.session_epoch == key.session_epoch && k.source == key.source
+        };
+        if self
+            .cleared
+            .is_some_and(|k| same_source(k) && key.sequence <= k.sequence)
+        {
+            return;
+        }
+        if self
+            .latest
+            .is_none_or(|k| !same_source(k) || key.sequence > k.sequence)
+        {
+            self.latest = Some(key);
+        }
+        if self.samples.len() == PERF_CAPACITY {
+            self.samples.pop_front();
+            self.dropped += 1;
+        }
+        self.samples.push_back(sample);
+    }
+}
+
+#[derive(Clone, Default)]
+pub(crate) struct PlayFeed(Arc<Mutex<PlayQueue>>);
+
+impl PlayFeed {
+    pub(crate) fn receive(
+        &self,
+        session: u64,
+        frame: &nara_editor_core::play::DevChannelFrame,
+    ) -> bool {
+        let Some(mut sample) = nara_editor_core::play::PerfSummaryV2::decode(frame) else {
+            return false;
+        };
+        sample.key.session_epoch = session;
+        self.0
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .push(sample);
+        true
+    }
+
+    pub(crate) fn clear(&self) {
+        let mut feed = self.0.lock().unwrap_or_else(PoisonError::into_inner);
+        feed.cleared = feed.latest;
+        feed.samples.clear();
+        feed.dropped = 0;
+    }
+
+    pub(crate) fn drain(&self, history: &mut nara_editor_core::ProfilerHistory) -> bool {
+        let (samples, dropped) = {
+            let mut feed = self.0.lock().unwrap_or_else(PoisonError::into_inner);
+            if feed.samples.is_empty() {
+                return false;
+            }
+            (std::mem::take(&mut feed.samples), feed.dropped)
+        };
+        for mut sample in samples {
+            sample.dropped = sample.dropped.saturating_add(dropped);
+            history.push(sample.into());
+        }
+        true
+    }
+}
+
 #[derive(Default)]
 struct Output {
     logs: Mutex<Logs>,
@@ -181,7 +260,7 @@ impl Job {
         prefabs: BTreeMap<AssetId, SceneDocument>,
         mut schemas: ComponentSchemaCatalog,
         trust: ProjectTrust,
-        wake: Option<WakeCallback>,
+        (wake, perf): (Option<WakeCallback>, PlayFeed),
     ) -> io::Result<Self> {
         Self::spawn(
             scheduler,
@@ -224,7 +303,7 @@ impl Job {
                     Err(PlayError::Cancelled) => return Ok(()),
                     result => result?,
                 };
-                Self::supervise(play, cancel, controls, messages)
+                Self::supervise(play, cancel, controls, messages, &perf)
             },
         )
     }
@@ -234,11 +313,18 @@ impl Job {
         cancel: &AtomicBool,
         controls: Receiver<PlayControl>,
         messages: &MessageSink,
+        perf: &PlayFeed,
     ) -> anyhow::Result<()> {
         let mode = play.mode();
         let (tx, rx) = mpsc::channel();
         let mut requests = Requests::default();
         messages.send(Message::Started(tx));
+        let session = play.local_session_id();
+        let receive = |frame| {
+            if perf.receive(session, &frame) {
+                messages.notify();
+            }
+        };
         let mut previous = None;
         let result = loop {
             if cancel.load(Ordering::Relaxed) {
@@ -246,10 +332,11 @@ impl Job {
             }
 
             let delivered = deliver_controls(&controls, messages, |control| play.control(control));
-            let state = match play.poll(|line| process_line(messages, line)) {
-                Ok(state) => state,
-                Err(error) => break Err(error.into()),
-            };
+            let state =
+                match play.poll_with_channel_frames(|line| process_line(messages, line), receive) {
+                    Ok(state) => state,
+                    Err(error) => break Err(error.into()),
+                };
             requests.poll(&mut play, &rx, messages);
             let now = (state, play.pending_control(), play.completed_steps());
             if delivered || previous != Some(now) {
@@ -279,7 +366,7 @@ impl Job {
         }
         drop(rx);
         if !matches!(play.state(), PlayState::Exited(_)) {
-            play.stop(|line| process_line(messages, line))?;
+            play.stop_with_channel_frames(|line| process_line(messages, line), receive)?;
         }
         if let Some(review) = play.take_post_play_review() {
             messages.send(Message::Review(Box::new(review)));
@@ -590,6 +677,92 @@ fn exit_waits_for_previous_and_current_workspace_retirements() {
 mod tests {
     use super::*;
 
+    fn step_sample(session_epoch: u64, sequence: u64) -> nara_editor_core::play::PerfSummaryV2 {
+        use nara_telemetry::*;
+        let capture = PerfCapture {
+            frames: vec![FrameSample {
+                key: FrameKey {
+                    session_epoch,
+                    sequence,
+                    source: FrameSource::Runtime(1),
+                },
+                ..Default::default()
+            }],
+            ..Default::default()
+        };
+        nara_editor_core::play::PerfSummaryV2::sample(&capture, true, 0).unwrap()
+    }
+
+    #[test]
+    fn rapid_play_steps_survive_finished_before_console_sync() {
+        use crate::workspace::{JobKind, JobOrigin, ProjectJob, fixture};
+        let (root, mut ws) = fixture();
+        let perf = ws.play_perf.clone();
+        let worker = Job::spawn(
+            &ws.scheduler.submitter(),
+            "Play",
+            None,
+            move |_, _, sink| {
+                for n in 1..=3 {
+                    perf.0.lock().unwrap().push(step_sample(4, n));
+                    sink.notify();
+                }
+                Ok(())
+            },
+        )
+        .unwrap();
+        ws.job = Some(ProjectJob {
+            origin: std::rc::Rc::new(JobOrigin {
+                kind: JobKind::Play,
+                directory: root.path().to_owned(),
+            }),
+            worker,
+        });
+        ws.scheduler
+            .wait_for_lane(nara_editor_core::JobLane::ExclusiveProcess);
+        ws.poll_background(false);
+        assert!(ws.job.is_none());
+        let mut history = Default::default();
+        assert!(ws.play_perf.drain(&mut history));
+        assert_eq!(
+            history
+                .capture()
+                .frames
+                .iter()
+                .map(|f| f.key.sequence)
+                .collect::<Vec<_>>(),
+            [1, 2, 3]
+        );
+        assert!(!ws.play_perf.drain(&mut history));
+    }
+
+    #[test]
+    fn clear_watermark_rejects_queued_and_late_steps_but_accepts_new_sessions() {
+        let (_root, ws) = crate::workspace::fixture();
+        let push = |epoch, n| ws.play_perf.0.lock().unwrap().push(step_sample(epoch, n));
+        for n in 1..=242 {
+            push(1, n);
+        }
+        let mut history = Default::default();
+        assert!(ws.play_perf.drain(&mut history));
+        assert_eq!(history.len(), PERF_CAPACITY);
+        assert_eq!(history.latest().unwrap().runtime_window.unwrap().dropped, 2);
+        push(1, 243);
+        ws.play_perf.clear();
+        history.clear();
+        push(1, 242);
+        push(1, 243);
+        assert!(!ws.play_perf.drain(&mut history));
+        assert!(history.is_empty());
+        push(1, 244);
+        assert!(ws.play_perf.drain(&mut history));
+        assert_eq!(history.latest().unwrap().evidence.key.sequence, 244);
+        push(2, 1);
+        assert!(ws.play_perf.drain(&mut history));
+        assert_eq!(history.latest().unwrap().evidence.key.session_epoch, 2);
+        assert_eq!(history.len(), 1);
+    }
+
     #[test]
     fn control_delivery_reports_rejections_even_without_play_progress() {
         let (input, controls) = mpsc::channel();
@@ -738,7 +911,7 @@ mod tests {
                     ],
                     ProjectTrust::Trusted,
                 )?;
-                    let result = Job::supervise(play, cancel, controls, sink);
+                    let result = Job::supervise(play, cancel, controls, sink, &Default::default());
                     tx.send(result.is_ok()).unwrap();
                     result
                 },

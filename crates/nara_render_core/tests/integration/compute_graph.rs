@@ -386,6 +386,7 @@ fn vulkan_compute_retains_an_image_until_verified_consumer_completion() {
 
 #[test]
 #[ignore = "requires a native Vulkan adapter"]
+#[cfg(feature = "gpu-resource-stats")]
 fn recreated_compute_particle_buffers_are_reported_once_on_the_owning_device() {
     use nara_app::profiling::RuntimeBudgetSnapshot;
     use nara_render_core::RenderFrameBuilder;

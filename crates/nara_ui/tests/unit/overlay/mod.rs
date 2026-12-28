@@ -1473,3 +1473,68 @@ fn screen_confirmation_uses_the_recorded_layout_even_after_mutation() {
     assert_eq!(snapshot.presentation.layout_revision, recorded);
     assert!(!snapshot.presentation.geometry_valid);
 }
+
+#[test]
+fn frame_reads_exclude_hidden_and_layer_filtered_world_panels() {
+    let mut ui = Ui::default();
+    let image = RenderImage2d::allocate_handle().unwrap();
+    let mut doc = document();
+    doc.set_frame_image("color.png", image);
+    let id = ui.mount(doc, panel(Mat4::IDENTITY));
+    let pass = FretOverlay::new(&ui, OverlayKind::World);
+    let window = Window {
+        resolution: WindowResolution::new(100, 100),
+        ..Default::default()
+    };
+    let mut views = ExtractedViews::default();
+    views.push(view(Mat4::IDENTITY));
+    let packet = build_render_frame_packet_for_source(
+        RenderFrameSourceGeneration::try_acquire().unwrap(),
+        0,
+        Some(window.id),
+        [&window],
+        &views,
+        None,
+        None,
+    )
+    .unwrap()
+    .unwrap();
+    for (visible, layers, expected) in [
+        (false, RenderLayers::ALL, 0),
+        (true, RenderLayers::layer(4), 0),
+        (true, RenderLayers::DEFAULT, 1),
+    ] {
+        {
+            let mut surfaces = ui.surfaces.borrow_mut();
+            let surface = surfaces.get_mut(&id).unwrap();
+            surface.world.visible = visible;
+            surface.world.layers = Some(layers);
+        }
+        let mut reads = vec![];
+        pass.frame_image_reads(&World::new(), &packet, &mut |h| reads.push(h))
+            .unwrap();
+        assert_eq!(reads, vec![image; expected]);
+    }
+    let mut flat = view(Mat4::IDENTITY);
+    flat.mapping =
+        nara_render_core::ViewMapping2d::orthographic(Mat3::IDENTITY, 100.0, flat.viewport)
+            .unwrap()
+            .into();
+    let mut views = ExtractedViews::default();
+    views.push(flat);
+    let packet = build_render_frame_packet_for_source(
+        RenderFrameSourceGeneration::try_acquire().unwrap(),
+        1,
+        Some(window.id),
+        [&window],
+        &views,
+        None,
+        None,
+    )
+    .unwrap()
+    .unwrap();
+    pass.frame_image_reads(&World::new(), &packet, &mut |_| {
+        panic!("2D camera read a world panel")
+    })
+    .unwrap();
+}

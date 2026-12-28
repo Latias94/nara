@@ -44,25 +44,27 @@ impl EditorApp {
             return;
         };
         let stats = self.viewport.stats();
-        let (used, reserved) = stats.residency.map_or((0.0, 0.0), |snapshot| {
-            const MB: f32 = 1024.0 * 1024.0;
-            (
-                snapshot.active_bytes as f32 / MB,
-                snapshot.reserved_bytes as f32 / MB,
-            )
-        });
         let mut sample = ProfilerFrameSample {
             cpu_work_ms: started.elapsed().as_secs_f32() * 1000.0,
             source: nara_editor_core::ProfilerSource::EditorViewport,
             entities: ws.session().preview_scene().entities.len(),
             draw_calls: stats.draw_calls,
             uploaded_bytes: stats.last_work.total_uploaded_bytes,
-            vram_used_mb: used,
-            vram_budget_mb: reserved,
+            evidence: nara_telemetry::FrameSample {
+                entity_count: nara_telemetry::Measurement::Measured(
+                    ws.session().preview_scene().entities.len() as u64,
+                ),
+                draw_calls: nara_telemetry::Measurement::Measured(stats.draw_calls as u64),
+                uploaded_bytes: nara_telemetry::Measurement::Measured(
+                    stats.last_work.total_uploaded_bytes,
+                ),
+                ..Default::default()
+            },
             gpu_recoveries: stats.gpu_recoveries,
             ..Default::default()
         };
-        self.viewport.sample_gpu(&mut sample);
+        self.viewport
+            .sample_gpu(&mut sample, &mut self.console_panel.profiler);
         self.console_panel.pending = Some(sample);
     }
     pub(super) fn presented_viewport(&mut self) {
@@ -78,7 +80,15 @@ impl EditorApp {
                 sample.present_interval_ms =
                     Some(now.duration_since(previous).as_secs_f32() * 1000.);
             }
+            let source = panel.profiler.source();
             panel.profiler.push(sample);
+            if self
+                .workspace
+                .as_ref()
+                .is_some_and(|ws| ws.status.is_playing())
+            {
+                panel.profiler.select(source);
+            }
         }
     }
 
@@ -552,15 +562,21 @@ impl EditorApp {
 
     /// Service the native workspace with drafts from every mounted or pinned Inspector.
     pub fn poll_background(&mut self) -> bool {
+        let panel = &mut self.console_panel;
+        let revision = panel.profiler.revision();
+        self.viewport
+            .drain_gpu(panel.pending.as_mut(), &mut panel.profiler);
+        let gpu_changed = panel.profiler.revision() != revision;
         let drafts = self.draft_count() != 0;
         let panels = std::iter::once(&self.inspector_panel).chain(
             self.panels
                 .instances()
                 .filter_map(|p| p.inspector.as_deref()),
         );
-        self.workspace
-            .as_mut()
-            .is_some_and(|ws| ws.poll_background_with_inspectors(drafts, panels))
+        self.workspace.as_mut().is_some_and(|ws| {
+            let changed = ws.poll_background_with_inspectors(drafts, panels);
+            ws.play_perf.drain(&mut self.console_panel.profiler) || changed
+        }) || gpu_changed
     }
 
     pub(super) fn prepare_frame(
@@ -761,6 +777,7 @@ impl EditorApp {
                         }
                     }
                     CONSOLE => {
+                        ws.play_perf.drain(&mut self.console_panel.profiler);
                         self.console_panel
                             .sync(&mut ui.store, ws, self.console_floating, force)
                     }
@@ -788,6 +805,8 @@ impl EditorApp {
             || (id == ANIMATION && self.inspector_panel.timeline_playing())
             || id == SCENE
                 && (self.viewport.has_requested_frames()
+                    || (!self.console_panel.profiler.is_paused()
+                        && self.viewport.has_pending_timings())
                     || self.viewport.has_active_3d_flipbooks()
                     || self.viewport.flying()
                     || self.pending_dialog.is_some()

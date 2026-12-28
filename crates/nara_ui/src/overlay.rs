@@ -183,7 +183,51 @@ impl FretOverlay {
     }
 }
 
+impl Ui {
+    /// A standalone screen pass for hosts that manage their own render registry.
+    pub fn screen_overlay_pass(&self) -> impl RenderPass + use<> {
+        FretOverlay::new(self, OverlayKind::Screen)
+    }
+}
 impl RenderPass for FretOverlay {
+    fn frame_image_reads(
+        &self,
+        _: &World,
+        frame: &RenderFramePacket,
+        read: &mut dyn FnMut(nara_asset::Handle<nara_asset::RenderImage2d>),
+    ) -> Result<(), WgpuRenderError> {
+        let normalize = |target| {
+            if target == RenderTarget::PrimaryWindow {
+                RenderTarget::Window(WindowId::PRIMARY)
+            } else {
+                target
+            }
+        };
+        for surface in self.surfaces.borrow().values().filter(|s| match self.kind {
+            OverlayKind::World => frame
+                .composited_views()
+                .iter()
+                .any(|view| self.kind.visible_in(s, Some(view))),
+            OverlayKind::Screen => self.kind.visible_in(s, None),
+        }) {
+            let target = match surface.mode {
+                UiSurfaceMode::Offscreen(h) => RenderTarget::Image(h),
+                UiSurfaceMode::ScreenOverlay { target } => target,
+                UiSurfaceMode::WorldSpace3d { .. } => frame.logical_target(),
+            };
+            if normalize(target) != normalize(frame.logical_target()) {
+                continue;
+            }
+            for resources in std::iter::once(surface.document.resources())
+                .chain(surface.pending_patch.iter().map(|p| &p.resources))
+            {
+                for &h in resources.frames.values() {
+                    read(h)
+                }
+            }
+        }
+        Ok(())
+    }
     fn begin_frame(&mut self) {
         self.recorded.clear();
         self.touched.clear();
@@ -195,11 +239,16 @@ impl RenderPass for FretOverlay {
                 .is_some_and(|surface| self.kind.owns(surface.mode))
         });
         for gpu in self.gpu.values_mut() {
+            // Submissions retain their own leases. Hidden surfaces may never bind again.
+            gpu.resources.release_frame_owners();
             gpu.prepared_targets = 0;
         }
     }
 
     fn abort_frame(&mut self) {
+        for gpu in self.gpu.values() {
+            gpu.resources.release_frame_owners();
+        }
         self.recorded.clear();
         self.retire_unused_pass_states(None);
         let mut surfaces = self.surfaces.borrow_mut();
@@ -317,6 +366,7 @@ impl RenderPass for FretOverlay {
                 elapsed,
             };
             gpu.update_resources(context, admission, surface, prepare_layout)?;
+            gpu.bind_frames(context, &mut surface.document)?;
             if prepare_layout {
                 surface
                     .document
@@ -509,6 +559,19 @@ struct DrawSurface {
 }
 
 impl OverlayKind {
+    fn visible_in(self, surface: &Surface, view: Option<&ExtractedView>) -> bool {
+        self.owns(surface.mode)
+            && surface.world.visible
+            && match self {
+                Self::Screen => true,
+                Self::World => view.is_some_and(|v| {
+                    v.mapping_3d().is_some()
+                        && surface.world.layers.is_none_or(|layers| {
+                            layers.intersects(RenderLayers::from(v.view_layers))
+                        })
+                }),
+            }
+    }
     fn draw_order(
         self,
         surfaces: &BTreeMap<UiId, Surface>,
@@ -516,7 +579,6 @@ impl OverlayKind {
         order: &mut Vec<PanelOrder>,
     ) {
         order.clear();
-        let view_layers = view.map_or(RenderLayers::DEFAULT, |view| view.view_layers.into());
         let near_plane = view.and_then(ExtractedView::mapping_3d).map(|camera| {
             let clip = camera.world_to_clip_matrix();
             // In reverse Z, W - Z measures signed depth from the near plane for both lens types.
@@ -524,7 +586,7 @@ impl OverlayKind {
         });
         for (&ui, surface) in surfaces
             .iter()
-            .filter(|(_, surface)| self.owns(surface.mode) && surface.world.visible)
+            .filter(|(_, surface)| self.visible_in(surface, view))
         {
             let (depth_test, distance) = match surface.mode {
                 UiSurfaceMode::WorldSpace3d {
@@ -532,13 +594,6 @@ impl OverlayKind {
                     depth_test,
                     ..
                 } => {
-                    if surface
-                        .world
-                        .layers
-                        .is_some_and(|layers| !layers.intersects(view_layers))
-                    {
-                        continue;
-                    }
                     let Some(plane) = near_plane else { continue };
                     (depth_test, plane.dot(transform.w_axis.as_dvec4()))
                 }

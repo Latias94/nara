@@ -138,6 +138,14 @@ impl DevRuntimeHost {
                 let Some(frame) = self.channel.as_ref().unwrap().try_recv_rpc()? else {
                     break;
                 };
+                if frame.topic == nara_dev_protocol::dev_channel::DETAIL_TOPIC {
+                    self.perf.request(&frame, || {
+                        rt.world()
+                            .get_resource::<nara_app::RuntimeTelemetry>()
+                            .map(|t| t.capture())
+                    });
+                    continue;
+                }
                 let seq = frame.sequence;
                 let reply = match wire::decode_request(&frame) {
                     Ok(req) => self.dispatch(rt, seq, req),
@@ -519,10 +527,75 @@ impl DevRuntimeHost {
                 }
             }
         }
-        if matches!(
-            q.view,
-            ObserveView::Ui | ObserveView::Audio | ObserveView::Perf
-        ) {
+        if q.view == ObserveView::Perf {
+            project_causal(&mut r.data);
+            if let Some(t) = rt.world().get_resource::<nara_app::RuntimeTelemetry>() {
+                let query = q.filter.perf.clone().unwrap_or_default();
+                if query.budget.as_ref().is_some_and(|s| s.limits.len() > 64) {
+                    return error("invalid_request", "too many budget limits");
+                }
+                let capture = t.capture();
+                if query
+                    .frame_sequence
+                    .is_some_and(|n| !capture.frames.iter().any(|f| f.key.sequence == n))
+                {
+                    return error("history_unavailable", "Profiler frame expired");
+                }
+                if let Some(mut p) = PerfObservation::from_capture(&capture, &query) {
+                    let limit = query.limit.unwrap_or(8).min(64);
+                    match query.mode {
+                        Some(PerfMode::Cpu) => {
+                            if t.frame != Some(p.sample.key) {
+                                return error("history_unavailable", "CPU spans rotated");
+                            }
+                            let mut spans = t
+                                .spans
+                                .iter()
+                                .filter(|s| s.frame_sequence == p.sample.key.sequence);
+                            p.spans.extend(spans.by_ref().take(limit).copied());
+                            r.truncated |= spans.next().is_some();
+                        }
+                        Some(PerfMode::Gpu) => {
+                            'trees: for tree in
+                                t.gpu_details.iter().filter(|g| g.frame_key == p.sample.key)
+                            {
+                                // Even an empty tree may report lost timestamps.
+                                p.gpu_trees.push(PerfGpuTree {
+                                    ticket: tree.ticket,
+                                    complete: tree.complete,
+                                    dropped_scopes: tree.dropped_scopes,
+                                });
+                                for s in &tree.scopes {
+                                    if p.gpu_scopes.len() == limit {
+                                        r.truncated = true;
+                                        break 'trees;
+                                    }
+                                    p.gpu_scopes.push(PerfGpuScope {
+                                        ticket: tree.ticket,
+                                        index: s.index,
+                                        parent: s.parent,
+                                        start_ns: s.start_ns,
+                                        duration_ns: s.duration_ns,
+                                        exclusive_ns: tree.exclusive_ns(s.index),
+                                        has_missing_children: s.has_missing_children,
+                                    });
+                                }
+                            }
+                        }
+                        _ => {}
+                    }
+                    if p.report.hitches.len() > limit {
+                        p.report.hitches.drain(..p.report.hitches.len() - limit);
+                        r.truncated = true;
+                    }
+                    if !r.data.is_object() {
+                        r.data = json!({});
+                    }
+                    r.data["profiler"] = json!(p);
+                    project_perf(&mut r.data);
+                }
+            }
+        } else if matches!(q.view, ObserveView::Ui | ObserveView::Audio) {
             project_causal(&mut r.data);
         }
         bounded(
@@ -628,6 +701,9 @@ fn bounded(r: ObserveResponse, limit: usize, #[cfg(feature = "net")] world: &Wor
         r.truncated = true;
         if r.data.is_null() {
             return error("budget_too_small", "observe envelope exceeds max_bytes");
+        }
+        if r.view == ObserveView::Perf && shrink_perf(&mut r.data) {
+            continue;
         }
         if !shrink(&mut r.data) {
             #[cfg(feature = "net")]

@@ -18,6 +18,7 @@ const RUN_TIMEOUT: Duration = Duration::from_secs(60);
 
 #[derive(Default)]
 pub(super) struct Inbox {
+    perf: Option<nara_dev_protocol::dev_channel::PerfSummaryV2>,
     events: VecDeque<DevEventEnvelope>,
     local_drops: u64,
     channel_drops: u64,
@@ -54,6 +55,9 @@ impl Inbox {
                     self.reply = Some(reply);
                     return true;
                 }
+            }
+            nara_dev_protocol::dev_channel::TOPIC_TELEMETRY => {
+                self.perf = nara_dev_protocol::dev_channel::PerfSummaryV2::decode(&frame)
             }
             TOPIC_EVENTS => match wire::decode_event(&frame) {
                 Ok(mut event) => {
@@ -146,7 +150,9 @@ impl DevSession {
             );
         match self.rpc(SessionRpcRequest::Observe(request), CONTROL_TIMEOUT, cancel)? {
             SessionRpcResponse::Observe(mut response) => {
-                if protected {
+                if response.view == ObserveView::Perf {
+                    project_perf(&mut response.data);
+                } else if protected {
                     project_causal(&mut response.data);
                 }
                 Ok(response)

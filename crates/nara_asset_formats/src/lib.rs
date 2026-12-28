@@ -18,6 +18,7 @@ pub mod model;
 mod texture_ref;
 pub mod tilemap;
 pub mod vfx;
+pub mod video;
 #[cfg(feature = "runtime")]
 pub use asset_slot::resolve_slot;
 pub use asset_slot::{AssetResolution, AssetResolutionState, AssetSlot};

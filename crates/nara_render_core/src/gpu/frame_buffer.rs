@@ -280,7 +280,10 @@ impl FrameRingBuffer {
                 usage: wgpu::BufferUsages::MAP_WRITE | wgpu::BufferUsages::COPY_SRC,
                 mapped_at_creation: true,
             });
-            work.created_buffer_calls += 2;
+            #[cfg(feature = "gpu-resource-stats")]
+            {
+                work.created_buffer_calls += 2;
+            }
             (
                 Upload {
                     staging,
@@ -303,8 +306,10 @@ impl FrameRingBuffer {
         }
         slot.staging.buffer().unmap();
         encoder.copy_buffer_to_buffer(slot.staging.buffer(), 0, &slot.destination, 0, length);
-        work.issued_buffer_write_calls += 1;
-        work.record_upload(bytes.len());
+        if cfg!(feature = "gpu-resource-stats") {
+            work.issued_buffer_write_calls += 1;
+            work.record_upload(bytes.len());
+        }
         let destination = slot.destination.clone();
         let allocation = slot.allocation.id();
         if cache {

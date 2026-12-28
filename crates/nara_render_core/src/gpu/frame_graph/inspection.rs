@@ -41,7 +41,7 @@ pub struct RenderGraphEdgeInfo {
 }
 
 /// Immutable snapshot of one compiled destination. Only referenced resources are included.
-#[derive(Debug, PartialEq, Eq)]
+#[derive(Debug, Default, PartialEq, Eq)]
 pub struct RenderGraphInspection {
     pub passes: Vec<RenderGraphPassInfo>,
     pub resources: Vec<RenderGraphResourceInfo>,

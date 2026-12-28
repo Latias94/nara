@@ -8,6 +8,7 @@ repository.workspace = true
 publish = false
 
 [dependencies]
+nara_telemetry = { workspace = true, features = ["serde", "chrome"] }
 anyhow.workspace = true
 blake3.workspace = true
 dockspace.workspace = true

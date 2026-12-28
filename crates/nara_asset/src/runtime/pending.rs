@@ -245,8 +245,10 @@ impl AssetServer {
             .loaders
             .get(&asset_type)
             .ok_or(AssetError::MissingLoader(name))?;
-        if (check_kind || source.backend().has_verified_product_kinds())
-            && let Some(expected) = loader.0.cooked_kind()
+        if let Some(expected) = loader.0.cooked_kind()
+            && (expected == NpakEntryKind::Video
+                || check_kind
+                || source.backend().has_verified_product_kinds())
         {
             source
                 .backend()
