@@ -153,3 +153,83 @@ fn confirmed_retry_and_retirement_preserve_the_complete_journal_identity() {
     assert!(mixer.submit_confirmed_haptic(later, request()));
     assert!(!mixer.submit_confirmed_haptic(other_session, request()));
 }
+
+#[test]
+fn live_backend_stops_after_replay_and_host_settles_before_cleanup() {
+    let mut app = fixture();
+    let world = app.world_mut().unwrap();
+    let mut hardware = Vec::new();
+    let id = ConfirmedHapticId {
+        session: 3,
+        tick: 1,
+        source: request().source,
+        ordinal: 0,
+        seat: InputSeatId::PRIMARY,
+    };
+    {
+        let mut m = world.resource_mut::<HapticsMixer>();
+        assert!(m.submit(HapticCommand::Play(request())));
+        hardware.extend_from_slice(m.finish_frame());
+    }
+    world.insert_resource(FixedInputOverride::new(1, RecordedActions::default()).unwrap());
+    app.step_fixed(FixedTime::DEFAULT_TIMESTEP).unwrap();
+    let world = app.world_mut().unwrap();
+    hardware.extend_from_slice(world.resource::<HapticsMixer>().submissions());
+    world.remove_resource::<FixedInputOverride>();
+    let mut m = world.resource_mut::<HapticsMixer>();
+    hardware.extend_from_slice(m.finish_frame());
+    assert!(matches!(
+        hardware.as_slice(),
+        [
+            GamepadRumble::Pulse { .. },
+            GamepadRumble::Stop { gamepad: Some(4) }
+        ]
+    ));
+    m.set_speculative(true);
+    assert!(!m.submit_confirmed_haptic(id, request()));
+    m.set_speculative(false);
+    m.end_replay_fence();
+    assert!(m.submit_confirmed_haptic(id, request()));
+    assert!(!m.submit_confirmed_haptic(id, request()));
+    assert_eq!(m.finish_frame().len(), 1);
+}
+
+#[test]
+fn ecs_host_can_settle_in_the_same_fixed_step_before_cleanup() {
+    let mut app = App::new();
+    app.add_plugin(InputPlugin).unwrap();
+    app.world_mut()
+        .unwrap()
+        .resource_mut::<HapticsMixer>()
+        .route_device(4, 1, InputSeatId::PRIMARY, HapticCapability::Available);
+    app.insert_resource(FixedInputOverride::new(1, RecordedActions::default()).unwrap())
+        .unwrap();
+    app.add_systems(CoreStage::FixedUpdate, |world: &mut nara_ecs::World| {
+        let id = ConfirmedHapticId {
+            session: 7,
+            tick: 1,
+            source: request().source,
+            ordinal: 0,
+            seat: InputSeatId::PRIMARY,
+        };
+        assert!(
+            !world
+                .resource_mut::<HapticsMixer>()
+                .submit_confirmed_haptic(id, request())
+        );
+        world.remove_resource::<FixedInputOverride>().unwrap();
+        let mut mixer = world.resource_mut::<HapticsMixer>();
+        mixer.end_replay_fence();
+        assert!(mixer.submit_confirmed_haptic(id, request()));
+        assert!(!mixer.submit_confirmed_haptic(id, request()));
+    })
+    .unwrap();
+    app.step_fixed(FixedTime::DEFAULT_TIMESTEP).unwrap();
+    assert!(matches!(
+        app.world().resource::<HapticsMixer>().submissions(),
+        [GamepadRumble::Pulse {
+            gamepad: Some(4),
+            ..
+        }]
+    ));
+}

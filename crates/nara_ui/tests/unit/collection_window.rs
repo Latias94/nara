@@ -135,3 +135,51 @@ fn empty_ui_keeps_the_stage_zero_unavailable_contract() {
     assert_eq!(ui.causal_snapshot(), crate::UiCausalSnapshot::unavailable());
     assert!(ui.causal_why(1).is_none());
 }
+
+#[test]
+fn queued_activation_cannot_follow_the_recycled_node() {
+    let (mut doc, mut list, source) = fixture(400, 1);
+    list.project(&mut doc, &source, 0., label).unwrap();
+    let root = doc.root();
+    let row = list.node(&0).unwrap();
+    assert!(doc.focus_tree().activate_semantic(root, row));
+    doc.drain_actions();
+    list.project(&mut doc, &source, 5000., label).unwrap();
+    assert!(list.pool.nodes().any(|node| node == row));
+    let activation = doc.drain_collection_activations().next().unwrap();
+    assert!(matches!(
+        list.resolve_activation(&doc, &source, activation),
+        Err(UiCollectionError::StaleLease)
+    ));
+    assert!(doc.drain_collection_activations().next().is_none());
+    let replacement = list.node(&125).unwrap();
+    assert!(doc.focus_tree().activate_semantic(root, replacement));
+    let activation = doc.drain_collection_activations().next().unwrap();
+    let lease = list.resolve_activation(&doc, &source, activation).unwrap();
+    assert_eq!(lease.key, 125);
+}
+#[test]
+fn directional_and_tab_reveal_beyond_mounted_rows() {
+    use nara_input::NavigationAction::*;
+    for action in [Down, TabNext, Up, TabPrevious] {
+        let (mut doc, mut list, source) = fixture(500, 1);
+        list.project(&mut doc, &source, 400., label).unwrap();
+        let (from, to) = if matches!(action, Down | TabNext) {
+            (16, 17)
+        } else {
+            (7, 6)
+        };
+        let root = doc.root();
+        assert!(
+            doc.focus_tree()
+                .set_focus_in(root, list.node(&from).unwrap())
+        );
+        assert!(list.node(&to).is_none());
+        assert_eq!(
+            list.navigate_boundary(&mut doc, &source, action, label)
+                .unwrap(),
+            Some(RevealStatus::Completed)
+        );
+        assert_eq!(doc.tree().focused(), list.node(&to));
+    }
+}

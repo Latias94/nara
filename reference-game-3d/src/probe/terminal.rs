@@ -13,10 +13,10 @@ use nara::{
     },
     picking::PickPointer,
     prelude::*,
-    render_core::{ExtractedViews, RenderPresentationStamp},
+    render_core::ExtractedViews,
     render_wgpu::desktop::DesktopPresentation,
     ui::{FretAction, UiActionEvent, core::PseudoState},
-    window::{Window, WindowId},
+    window::{Window, WindowId, backend::BackendWindowHandles},
 };
 
 use crate::{
@@ -31,6 +31,7 @@ use crate::{
 pub(super) struct TerminalProbe {
     stage: Stage,
     blocker: Option<Entity>,
+    simultaneous: [Option<nara::input::TouchOwner>; 4],
     deadline: Instant,
 }
 
@@ -57,8 +58,10 @@ enum Stage {
         previous: RayPick3d,
     },
     WaitForRemoval(Entity),
-    Retiring(Click, RenderPresentationStamp, nara::audio::AudioEpoch),
-    Recovering(RenderPresentationStamp, nara::audio::AudioEpoch),
+    FourTouches(Click, u64, nara::audio::AudioEpoch),
+    Retiring(Click, u64, nara::audio::AudioEpoch),
+    Recovering(u64, nara::audio::AudioEpoch),
+    FreshTouch(Click, nara::audio::AudioEpoch),
     PadPause,
     PadResume,
     Restored,
@@ -82,12 +85,49 @@ pub(super) fn install(app: &mut App) -> GameResult<()> {
     app.insert_resource(TerminalProbe {
         stage: Stage::Setup,
         blocker: None,
+        simultaneous: [None; 4],
         deadline: Instant::now() + Duration::from_secs(35),
     })?;
+    use nara::ecs::schedule::IntoScheduleConfigs;
+    app.add_systems(
+        First,
+        retire_after_routing.after(nara::input::InputSet::RouteWorldUi),
+    )?;
     app.add_systems(Last, advance)?;
     Ok(())
 }
 
+// Retire only after all four contacts have passed through the native routers.
+// Cancel pending gameplay samples before calibration, just like a seat loss.
+fn retire_after_routing(
+    mut probe: ResMut<TerminalProbe>,
+    handles: Res<BackendWindowHandles>,
+    lifecycle: Res<nara::window::LifecycleStateMachine>,
+    mut controls: ResMut<nara::input::VirtualControls>,
+    mut actions: ResMut<nara::input::ActionState>,
+) {
+    if let Stage::FourTouches(click, old, _) = probe.stage
+        && let Some(stamp) = handles
+            .current_presentation(click.window)
+            .map(|p| p.surface)
+        && stamp.binding.get() == old
+    {
+        probe.simultaneous = [101, 102, 103, 104].map(|id| {
+            controls.owner(nara::input::TouchKey {
+                window: InputWindowId::new(click.window.get()),
+                seat: InputSeatId::PRIMARY,
+                id,
+            })
+        });
+        if lifecycle.record(nara::window::LifecycleEvent::SurfaceLost { stamp })
+            != Ok(nara::window::TransitionOutcome::Applied)
+        {
+            return;
+        }
+        handles.set_surface_available(click.window, false);
+        controls.cancel_seat(InputSeatId::PRIMARY, &mut actions);
+    }
+}
 #[derive(Clone, Copy, Debug)]
 struct Click {
     window: WindowId,
@@ -105,6 +145,8 @@ struct Target {
 #[derive(SystemParam)]
 struct Presented<'w, 's> {
     desktop: Res<'w, DesktopPresentation>,
+    handles: Res<'w, BackendWindowHandles>,
+    controls: Res<'w, nara::input::VirtualControls>,
     surfaces: Res<'w, VaultUi>,
     ui: NonSend<'w, Ui>,
     views: Res<'w, ExtractedViews>,
@@ -465,13 +507,44 @@ impl TerminalProbe {
                 self.blocker = None;
                 Stage::WaitForRemoval(blocker)
             }
+            Stage::FourTouches(click, old, epoch) => {
+                use nara::input::{TouchOwner, UiRouteToken, VirtualControlId};
+                let hud = presented.surfaces.hud.ok_or("missing HUD")?;
+                let owners = [101, 102, 103, 104].map(|id| input.touch_owner(id));
+                if owners != self.simultaneous
+                    || owners
+                        != [
+                            Some(TouchOwner::VirtualControl(VirtualControlId(1))),
+                            Some(TouchOwner::VirtualControl(VirtualControlId(2))),
+                            Some(TouchOwner::WorldUi(UiRouteToken(terminal.raw()))),
+                            Some(TouchOwner::ScreenUi(UiRouteToken(hud.raw()))),
+                        ]
+                {
+                    return Err(format!(
+                        "incorrect contact owners {owners:?}, live {:?}",
+                        self.simultaneous
+                    ));
+                }
+                if presented
+                    .handles
+                    .current_presentation(click.window)
+                    .is_some()
+                    || presented.handles.is_surface_target_active(click.window)
+                {
+                    return Err("retired surface still admits its presentation".into());
+                }
+                // Exercise the retired backend directly, without a synthetic loss notification.
+                input.touch(click, 104, TouchPhase::Cancelled);
+                input.click(click);
+                input.touch(click, 105, TouchPhase::Started);
+                input.touch(click, 105, TouchPhase::Ended);
+                Stage::Retiring(click, old, epoch)
+            }
             Stage::Retiring(click, old, epoch) => {
+                presented.handles.set_surface_available(click.window, true);
                 let world =
                     nara::input::TouchOwner::WorldUi(nara::input::UiRouteToken(terminal.raw()));
-                if input.touch_owner(103) != Some(world)
-                    || input.touch_owner(105) == Some(world)
-                    || leaked(&input.gameplay)
-                {
+                if input.touch_owner(105) == Some(world) || leaked(&input.gameplay) {
                     return Err(format!(
                         "unexpected terminal ownership before/after retirement: {:?} {:?}",
                         input.touch_owner(103),
@@ -488,8 +561,22 @@ impl TerminalProbe {
                         "stale terminal input survived retirement: {receipt:?}"
                     ));
                 }
-                input.touch(click, 103, TouchPhase::Ended);
                 Stage::Recovering(old, epoch)
+            }
+            Stage::FreshTouch(click, epoch) => {
+                if input.actions.read().any(|a| a.ui == terminal)
+                    || run.phase != Phase::ChargeGate
+                    || input.touch_owner(106)
+                        != Some(nara::input::TouchOwner::WorldUi(nara::input::UiRouteToken(
+                            terminal.raw(),
+                        )))
+                    || input.mixer.causal_snapshot().audio_epoch != Some(epoch)
+                {
+                    return Err("replacement surface failed fresh touch or audio continuity".into());
+                }
+                input.touch(click, 106, TouchPhase::Cancelled);
+                input.pad(click.window, GamepadButton::Start);
+                Stage::PadPause
             }
             Stage::PadResume => {
                 let resumes = input
@@ -558,7 +645,7 @@ impl TerminalProbe {
                     return Err("terminal input did not unlock the gate in the fixed step".into());
                 }
                 println!(
-                    "RELAY_VAULT_TERMINAL screen_intercepted=true collider_occluded=true terminal_triggers=1 phase=Escape gamepad_confirm=true resume_triggers=1 stale_rejected=true audio_epoch_preserved=true"
+                    "RELAY_VAULT_TERMINAL screen_intercepted=true collider_occluded=true terminal_triggers=1 phase=Escape gamepad_confirm=true resume_triggers=1 stale_rejected=true audio_epoch_preserved=true four_contacts=true surface_generation_advanced=true fresh_touch=true"
                 );
                 Stage::Passed
             }
@@ -625,31 +712,65 @@ impl TerminalProbe {
                         if target.enabled && physics.body_pose(blocker).is_none() =>
                     {
                         let click = target.click;
-                        let stamp = presented
-                            .pointer
-                            .presentation_stamp(click.window)
-                            .ok_or("missing presentation stamp")?;
+                        let generation = presented
+                            .desktop
+                            .latest()
+                            .ok_or("missing presented surface")?
+                            .surface_generation;
                         let epoch = input
                             .mixer
                             .causal_snapshot()
                             .audio_epoch
                             .ok_or("missing audio epoch")?;
+                        let metrics = presented
+                            .handles
+                            .viewport_metrics(click.window)
+                            .ok_or("missing viewport")?;
+                        let layout = presented
+                            .controls
+                            .layout(InputWindowId::new(click.window.get()), InputSeatId::PRIMARY)
+                            .filter(|layout| layout.geometry_revision == metrics.geometry_revision)
+                            .ok_or("missing current HUD touch layout")?;
+                        let hud = presented
+                            .ui
+                            .document(presented.surfaces.hud.ok_or("missing HUD")?)
+                            .ok_or("missing HUD document")?;
+                        let title = authored_node(hud.tree(), hud.root(), "hud")
+                            .and_then(|id| hud.tree().children(id).first().copied())
+                            .and_then(|id| hud.tree().children(id).first().copied())
+                            .and_then(|id| hud.tree().visual_bounds(id))
+                            .ok_or("missing mission title")?;
+                        for (id, control) in (101..).zip(&layout.controls) {
+                            input.touch(
+                                Click {
+                                    logical: (control.region.min + control.region.max) * 0.5,
+                                    ..click
+                                },
+                                id,
+                                TouchPhase::Started,
+                            );
+                        }
                         input.touch(click, 103, TouchPhase::Started);
-                        input.edge(
-                            click.window,
-                            InputEdgeKind::Window(InputWindowEvent::SurfaceRetired),
+                        input.touch(
+                            Click {
+                                logical: Vec2::new(
+                                    title.x + title.width * 0.5,
+                                    title.y + title.height * 0.5,
+                                ),
+                                ..click
+                            },
+                            104,
+                            TouchPhase::Started,
                         );
-                        input.click(click);
-                        input.touch(click, 105, TouchPhase::Started);
-                        input.touch(click, 105, TouchPhase::Ended);
-                        Stage::Retiring(click, stamp, epoch)
+                        Stage::FourTouches(click, generation, epoch)
                     }
                     Stage::Recovering(old, epoch)
                         if target.enabled
-                            && presented
-                                .pointer
-                                .presentation_stamp(target.click.window)
-                                .is_some_and(|s| s != old) =>
+                            && presented.desktop.latest().is_some_and(|frame| {
+                                frame.surface_generation > old
+                                    && presented.handles.current_presentation(frame.window)
+                                        == Some(frame.presentation)
+                            }) =>
                     {
                         if run.phase != Phase::ChargeGate
                             || input.mixer.causal_snapshot().audio_epoch != Some(epoch)
@@ -657,8 +778,9 @@ impl TerminalProbe {
                             return Err("recovery disturbed audio or terminal".into());
                         }
                         input.focus(target.click.window);
-                        input.pad(target.click.window, GamepadButton::Start);
-                        Stage::PadPause
+                        input.touch(target.click, 103, TouchPhase::Ended);
+                        input.touch(target.click, 106, TouchPhase::Started);
+                        Stage::FreshTouch(target.click, epoch)
                     }
                     Stage::PadPause
                         if run.paused

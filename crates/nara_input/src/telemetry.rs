@@ -140,9 +140,19 @@ pub struct InputCaptureSummary {
     pub remapping: bool,
 }
 
+/// Physical event origin, independent of the seat's keyboard/gamepad prompt preference.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum InputEventDevice {
+    KeyboardMouse,
+    Gamepad(u64),
+    Touch,
+}
+
 #[derive(Debug, Clone, Copy, PartialEq)]
 pub struct InputWhyDecision {
+    pub source_device: InputEventDevice,
     pub event_id: u64,
+    /// Keyboard/gamepad prompt device. Use source_device for physical attribution.
     pub device: InputDeviceKind,
     pub control: u32,
     pub raw_value: Option<f32>,

@@ -2000,3 +2000,80 @@ fn remapped_confirm_and_tab_use_screen_owner_without_a_gameplay_map() {
         InputConsumptionOwner::Ui
     );
 }
+
+#[test]
+fn modal_revokes_lower_capture_and_blocks_screen_and_world_clicks() {
+    use crate::{FocusKey, MenuFocusCoordinator, MenuFocusScope, MenuScopeId};
+    use nara_ecs::bevy_ecs::system::SystemState;
+    for world in [false, true] {
+        for exact in [false, true] {
+            let mut fixture = Fixture::new();
+            let screen = UiSurfaceMode::ScreenOverlay {
+                target: RenderTarget::PrimaryWindow,
+            };
+            let lower = fixture.mount(
+                "lower",
+                if world { panel(0.5, false) } else { screen },
+                fixture.view,
+            );
+            fixture.send([button(MouseButton::Left, Pressed, CENTER)], exact);
+            assert!(fixture.capture(lower).is_some());
+            let modal = fixture.mount_source(
+                r#"@fret(1)
+export component Hud() {
+    button(key: "ok", w: 10px, h: 10px, label: "Ok")
+}"#,
+                screen,
+                fixture.view,
+            );
+            let ecs = fixture.app.world_mut().unwrap();
+            let mut state = SystemState::<MenuFocusCoordinator>::new(ecs);
+            state
+                .get_mut(ecs)
+                .unwrap()
+                .open(MenuFocusScope {
+                    id: MenuScopeId(11),
+                    window: fixture.window.id,
+                    seat: InputSeatId::PRIMARY,
+                    surface: modal,
+                    priority: 300,
+                    context: nara_input::ActionContext::navigation(),
+                    modal: true,
+                    initial_focus: FocusKey {
+                        scope: "menu".into(),
+                        item: "ok".into(),
+                    },
+                    return_focus: None,
+                })
+                .unwrap();
+            assert!(fixture.capture(lower).is_none());
+            assert!(
+                fixture
+                    .send([button(MouseButton::Left, Released, CENTER)], exact)
+                    .is_empty()
+            );
+            assert!(fixture.click(exact).is_empty());
+            let touch = |phase| InputEdgeKind::Touch {
+                id: 19,
+                phase,
+                position: CENTER,
+                force: None,
+            };
+            assert!(
+                fixture
+                    .send(
+                        [touch(TouchPhase::Started), touch(TouchPhase::Ended)],
+                        exact
+                    )
+                    .is_empty()
+            );
+            assert!(
+                state
+                    .get_mut(fixture.app.world_mut().unwrap())
+                    .unwrap()
+                    .close(MenuScopeId(11))
+            );
+            assert_eq!(fixture.click(exact), ["lower"]);
+        }
+    }
+}

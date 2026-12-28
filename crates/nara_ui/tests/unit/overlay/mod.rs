@@ -798,7 +798,6 @@ fn presented_hooks_preserve_world_cursor_and_publish_only_current_depth_views() 
         (always_id, always, overlay_view),
     ] {
         world_overlay.recorded.push(RecordedSurface {
-            #[cfg(feature = "ui-inspect")]
             layout_revision: ui.document(id).unwrap().layout_revision(),
             id,
             target: RenderTarget::Window(window.id),
@@ -892,7 +891,6 @@ fn adapted_image_publication_uses_the_physical_target_and_exact_source_generatio
     let mut overlay = FretOverlay::new(&ui, OverlayKind::World);
     for view in [first_view, last_view] {
         overlay.recorded.push(RecordedSurface {
-            #[cfg(feature = "ui-inspect")]
             layout_revision: ui.document(id).unwrap().layout_revision(),
             id,
             target,
@@ -1246,7 +1244,6 @@ fn world_ime_resize_preserves_only_the_live_client_and_refreshes_candidate() {
                     painter_depth: 1.,
                 }),
                 world_input_revision: s.world_input_revision,
-                #[cfg(feature = "ui-inspect")]
                 layout_revision,
             }],
         );
@@ -1416,4 +1413,63 @@ fn windowed_collection_readback() {
     for band in pixels.as_chunks::<{ 320 * 40 * 4 }>().0 {
         assert!(band.as_chunks::<4>().0.iter().any(|px| px[0] > 100));
     }
+}
+
+#[test]
+fn screen_confirmation_uses_the_recorded_layout_even_after_mutation() {
+    let window = Window {
+        focused: true,
+        resolution: WindowResolution::new(100, 100),
+        ..Default::default()
+    };
+    let mut ui = Ui::default();
+    let mut doc = document();
+    doc.prepare(
+        fret_core::layout::ViewportMetrics::new([100., 100.]),
+        1.,
+        0.,
+    )
+    .unwrap();
+    let recorded = doc.settled_layout_revision();
+    let id = ui.mount_overlay(doc);
+    let mut overlay = FretOverlay::new(&ui, OverlayKind::Screen);
+    let mut views = ExtractedViews::default();
+    views.push(view(Mat4::IDENTITY));
+    let packet = build_render_frame_packet_for_source(
+        RenderFrameSourceGeneration::try_acquire().unwrap(),
+        4,
+        Some(window.id),
+        [&window],
+        &views,
+        None,
+        None,
+    )
+    .unwrap()
+    .unwrap();
+    let stamp = packet.presentation_stamp();
+    overlay.pending.insert(
+        (window.id, stamp),
+        vec![RecordedSurface {
+            layout_revision: recorded,
+            id,
+            target: RenderTarget::Window(window.id),
+            stamp,
+            work: Default::default(),
+            world: None,
+            world_input_revision: ui.surfaces.borrow()[&id].world_input_revision,
+        }],
+    );
+    ui.document_mut(id)
+        .unwrap()
+        .prepare(
+            fret_core::layout::ViewportMetrics::new([220., 120.]),
+            1.,
+            0.,
+        )
+        .unwrap();
+    assert_ne!(ui.document(id).unwrap().layout_revision(), recorded);
+    overlay.on_presented(&mut World::new(), &packet).unwrap();
+    let snapshot = ui.causal_snapshot();
+    assert_eq!(snapshot.presentation.layout_revision, recorded);
+    assert!(!snapshot.presentation.geometry_valid);
 }

@@ -138,8 +138,11 @@ fn validate(
         entries.sort_unstable();
         let doc = &mut surface.document;
         let node_id = doc.tree().semantics_id(doc.root());
+        doc.inner.observation.diagnostic_revision = crate::collection::identity();
+        doc.inner.observation.diagnostic_total = entries.len();
         doc.inner.observation.diagnostics = entries
             .iter()
+            .take(crate::causality::CAPTURE_LIMIT)
             .map(|e| crate::UiBindingDiagnosticSummary {
                 node_id,
                 code: match e.issue {

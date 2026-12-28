@@ -50,6 +50,35 @@ impl WorldUiRoutes {
     ) -> &mut BTreeMap<(WindowId, InputSeatId), NavigationRoute> {
         &mut self.navigation
     }
+    pub(crate) fn revoke_occluded(
+        &mut self,
+        ui: &crate::Ui,
+        menus: &crate::navigation::MenuScopes,
+        window: WindowId,
+        seat: InputSeatId,
+    ) {
+        let mut surfaces = ui.surfaces.borrow_mut();
+        for (&id, surface) in surfaces.iter_mut() {
+            if surface.route_owner == Some((window, seat)) && !menus.admits(window, seat, id, false)
+            {
+                surface.routing.invalidate_geometry(window, |event| {
+                    surface.document.dispatch(event);
+                });
+            }
+        }
+        self.active.retain(|&(w, s, pointer), route| {
+            if (w, s) != (window, seat) || menus.admits(window, seat, route.ui, false) {
+                return true;
+            }
+            if let Some(surface) = surfaces.get_mut(&route.ui) {
+                surface
+                    .document
+                    .dispatch(InputEvent::PointerCancel { id: pointer.id() });
+            }
+            self.dirty_cursors.insert(window);
+            false
+        });
+    }
     pub(crate) fn reset_navigation(&mut self, window: WindowId, seat: InputSeatId) {
         self.navigation.remove(&(window, seat));
     }
@@ -422,8 +451,8 @@ pub(super) fn route_world_ui(
                     keyboard_targets.clear();
                     keyboard_targets.push(id);
                 }
-                if let Some(target) = settings.menus.as_ref().and_then(|m| m.target(window, seat)) {
-                    keyboard_targets.retain(|id| *id == target);
+                if let Some(menus) = &settings.menus {
+                    keyboard_targets.retain(|id| menus.admits(window, seat, *id, true));
                 }
                 let editing = !gamepad
                     && matches!(edge.kind, InputEdgeKind::Key { .. })
@@ -434,12 +463,14 @@ pub(super) fn route_world_ui(
                     });
                 let mut world_owner = false;
                 if route.route_edge(
-                    edge,
-                    claimed,
-                    input.navigation_sample(index),
-                    editing,
-                    settings.time.elapsed,
-                    *settings.repeat,
+                    crate::input_route::NavigationInput {
+                        edge,
+                        consumed: claimed,
+                        sample: input.navigation_sample(index),
+                        editing,
+                        now: settings.time.elapsed,
+                        settings: *settings.repeat,
+                    },
                     |event, gamepad| {
                         let result = keyboard.dispatch(
                             &mut surfaces,
@@ -473,7 +504,12 @@ pub(super) fn route_world_ui(
             continue;
         };
         let key = (window, seat, pointer);
-        let old = active.remove(&key);
+        let old = active.remove(&key).filter(|route| {
+            settings
+                .menus
+                .as_ref()
+                .is_none_or(|m| m.admits(window, seat, route.ui, false))
+        });
         let available = focused && world_stamp.is_some() && !matches!(intent, Intent::Cancel);
         let captured = old.filter(|route| {
             route.captured
@@ -518,6 +554,10 @@ pub(super) fn route_world_ui(
             intent: &intent,
             accepts: &|ui| {
                 seats.pointer_seat(ui) == Some(seat)
+                    && settings
+                        .menus
+                        .as_ref()
+                        .is_none_or(|m| m.admits(window, seat, ui, false))
                     && !matches!(owner,Some(TouchOwner::WorldUi(token)) if token.0!=ui.raw())
             },
         };
@@ -609,10 +649,8 @@ pub(super) fn route_world_ui(
                 let slot = usize::from(is_gamepad);
                 let target = *target_for_polarity[slot].get_or_insert_with(|| {
                     keyboard.find_targets(&surfaces, is_gamepad, keyboard_targets);
-                    if let Some(target) =
-                        settings.menus.as_ref().and_then(|m| m.target(window, seat))
-                    {
-                        keyboard_targets.retain(|id| *id == target);
+                    if let Some(menus) = &settings.menus {
+                        keyboard_targets.retain(|id| menus.admits(window, seat, *id, true));
                     }
                     keyboard_targets.first().copied()
                 });

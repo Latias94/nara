@@ -7,7 +7,6 @@ use nara::{
 
 #[derive(Resource, Default)]
 pub(super) struct Layout {
-    installed: bool,
     revision: u64,
     retired: bool,
 }
@@ -15,6 +14,9 @@ pub(super) struct Layout {
 pub(super) fn layout(
     mut state: ResMut<Layout>,
     frame: Res<InputFrame>,
+    #[cfg(not(target_arch = "wasm32"))] handles: Option<
+        Res<nara::window::backend::BackendWindowHandles>,
+    >,
     maps: Res<ActionMaps>,
     mut controls: ResMut<VirtualControls>,
     mut actions: ResMut<ActionState>,
@@ -22,8 +24,10 @@ pub(super) fn layout(
     if frame.is_resolved() {
         return Ok(());
     }
-    let mut rect =
-        (!state.installed && !state.retired).then_some((Vec2::ZERO, Vec2::new(1120., 720.)));
+    let installed = controls
+        .layout(InputWindowId::PRIMARY, InputSeatId::PRIMARY)
+        .is_some();
+    let mut rect = (!installed && !state.retired).then_some((Vec2::ZERO, Vec2::new(1120., 720.)));
     for edge in frame
         .edges()
         .iter()
@@ -33,7 +37,6 @@ pub(super) fn layout(
             match event {
                 InputWindowEvent::SurfaceRetired => {
                     state.retired = true;
-                    state.installed = false;
                     rect = None;
                 }
                 InputWindowEvent::Resized { logical_size } => {
@@ -52,11 +55,29 @@ pub(super) fn layout(
             }
         }
     }
+    // Native hosts may already have a viewport when the HUD is mounted. Use the
+    // same logical interaction region as the window input projection.
+    #[cfg(not(target_arch = "wasm32"))]
+    if let Some(handles) = handles
+        && handles.is_surface_target_active(nara::window::WindowId::PRIMARY)
+        && let Some(metrics) = handles.viewport_metrics(nara::window::WindowId::PRIMARY)
+        && (!installed || state.revision != metrics.geometry_revision || rect.is_some())
+    {
+        state.revision = metrics.geometry_revision;
+        rect = metrics
+            .usable_region(Default::default())
+            .largest_rect()
+            .map(|r| {
+                (
+                    Vec2::from_array(r.min.map(|v| v as f32)),
+                    Vec2::from_array(r.max.map(|v| v as f32)),
+                )
+            });
+    }
     if let Some((min, max)) = rect
         && min.cmplt(max).all()
     {
         controls.install(vault_layout(min, max, state.revision), &maps, &mut actions)?;
-        state.installed = true;
         state.retired = false;
     }
     Ok(())

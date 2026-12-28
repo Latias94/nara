@@ -608,3 +608,121 @@ fn buffered_gameplay_is_discarded_when_no_new_edges_follow_a_zero_tick_modal() {
         0
     );
 }
+
+#[test]
+fn replacement_rederives_convention_and_keeps_capture_and_prompts_in_sync() {
+    let mut maps = ActionMaps::default();
+    maps.set_confirm_convention(A, ConfirmConvention::EastConfirm)
+        .unwrap();
+    let mut builder = ActionMapBuilder::gameplay();
+    builder.default_navigation().unwrap();
+    maps.set_primary(builder.build().unwrap()).unwrap();
+    assert_eq!(maps.confirm_convention(A), ConfirmConvention::SouthConfirm);
+    maps.set_confirm_convention(A, ConfirmConvention::EastConfirm)
+        .unwrap();
+    for _ in 0..2 {
+        let cancel = InputBinding::GamepadButton(GamepadButton::South.code());
+        assert_eq!(maps.confirm_convention(A), ConfirmConvention::EastConfirm);
+        assert_eq!(
+            maps.evaluator().navigation_button(A, cancel),
+            Some(NavigationAction::Cancel)
+        );
+        assert!(
+            CapturePolicy::for_seat(&maps, A)
+                .cancel_controls
+                .contains(&cancel)
+        );
+        let p = PromptResolver::new(&maps, &ActiveInputDevice::default()).resolve(
+            BindingQuery::new(A, &ActionContext::navigation(), "ui.cancel"),
+            Some(PromptFamily::Xbox),
+        );
+        assert!(matches!(
+            p.parts.as_slice(),
+            [PromptPart::GamepadButton {
+                button: GamepadButton::South,
+                ..
+            }]
+        ));
+        maps.remove(A);
+    }
+}
+#[test]
+fn timed_navigation_cannot_be_the_only_remaining_exit() {
+    let mut builder = ActionMapBuilder::default();
+    builder.default_navigation().unwrap();
+    let timed = ActionBinding::key(ActionId::new("ui.cancel").unwrap(), KeyCode::KeyH)
+        .with_hold(STEP)
+        .with_context(ActionContext::navigation());
+    builder.bind(timed).unwrap();
+    builder
+        .bind(
+            ActionBinding::key(ActionId::new("ui.cancel").unwrap(), KeyCode::KeyT)
+                .with_tap(STEP)
+                .with_context(ActionContext::navigation()),
+        )
+        .unwrap();
+    let d = builder.clone().compile().unwrap();
+    let mut saved = InputSettingsModel::new(A, builder.compile().unwrap())
+        .overrides()
+        .unwrap();
+    for slot in ["keyboard", "gamepad"] {
+        saved
+            .bindings
+            .insert(
+                BindingId::new(format!("ui.cancel.{slot}.primary")).unwrap(),
+                BindingOverride::Unbound,
+            )
+            .unwrap();
+    }
+    assert!(InputSettingsModel::from_overrides(&d, saved.clone()).is_err());
+    let recovered = InputSettingsModel::recover_overrides(&d, saved).unwrap();
+    assert!(
+        recovered
+            .rejected
+            .iter()
+            .any(|r| r.reason == OverrideRejection::RequiredActionUnbound)
+    );
+}
+#[test]
+fn two_motion_axes_have_one_disposition_and_two_contributions() {
+    let mut app = app();
+    let bindings = [("look_x", MouseAxis::X), ("look_y", MouseAxis::Y)]
+        .map(|(name, axis)| ActionBinding::mouse_motion_axis(ActionId::new(name).unwrap(), axis));
+    maps(&mut app)
+        .set_primary(ActionMap::from_bindings(bindings).unwrap())
+        .unwrap();
+    let world = app.world_mut().unwrap();
+    let id = world
+        .resource_mut::<InputCorrelationLedger>()
+        .allocate()
+        .unwrap();
+    world.write_message(
+        InputEdge::primary(InputEdgeKind::MouseMotion {
+            pointer: InputPointerId::PRIMARY,
+            delta: nara_core::Vec2::splat(0.5),
+        })
+        .with_correlation(id),
+    );
+    app.step_fixed(STEP).unwrap();
+    let records: Vec<_> = app
+        .world()
+        .resource::<InputCorrelationLedger>()
+        .records(id)
+        .collect();
+    assert_eq!(records.len(), 3);
+    assert_eq!(
+        records
+            .iter()
+            .filter(|r| r.contribution_id.is_none())
+            .count(),
+        1
+    );
+    assert_ne!(records[1].contribution_id, records[2].contribution_id);
+    assert!(
+        app.world()
+            .resource::<InputCausalState>()
+            .why(records[0].edge_id)
+            .unwrap()
+            .fixed_action_emitted
+    );
+}

@@ -85,8 +85,6 @@ impl CalibratedSample {
 pub enum BindingPurpose {
     Gameplay,
     Navigation,
-    Capture,
-    Prompt,
 }
 #[derive(Clone, Copy, Debug)]
 pub struct BindingCandidate<'a> {
@@ -145,6 +143,9 @@ impl<'a> BindingEvaluator<'a> {
         if (binding.context.as_str() == crate::NAVIGATION_CONTEXT) != navigation {
             return None;
         }
+        if navigation && !crate::navigation::is_executable_navigation_binding(binding) {
+            return None;
+        }
         let token = if inactive {
             &map.revision
         } else if navigation {
@@ -171,10 +172,7 @@ impl<'a> BindingEvaluator<'a> {
         input: InputBinding,
         purpose: BindingPurpose,
     ) -> impl Iterator<Item = BindingCandidate<'a>> {
-        let navigation = matches!(
-            purpose,
-            BindingPurpose::Navigation | BindingPurpose::Capture
-        );
+        let navigation = matches!(purpose, BindingPurpose::Navigation);
         let map = if navigation {
             Some(self.maps.navigation_map(seat))
         } else {

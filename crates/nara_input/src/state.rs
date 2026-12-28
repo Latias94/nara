@@ -600,14 +600,12 @@ impl ActionMaps {
             let layer = &e.layer;
             layer.policy == ModalPolicy::BlockLower
                 && layer.seat.is_none_or(|s| s == seat)
-                && self
-                    .entry(seat, &layer.context)
-                    .is_some_and(|active| active.token == e.token)
+                && layer.context != *context
                 && (layer.context.as_str() == crate::NAVIGATION_CONTEXT
                     || self.get(seat).is_some_and(|map| {
                         map.definition().context_index(&layer.context).is_some()
                     }))
-                && self.order(seat, &layer.context) < self.order(seat, context)
+                && (std::cmp::Reverse(layer.priority), &layer.context) < self.order(seat, context)
         })
     }
 
@@ -644,5 +642,8 @@ pub struct InputCancellationBarrier {
 pub(crate) fn next_revision() -> crate::BindingRevision {
     use std::sync::atomic::{AtomicU64, Ordering};
     static NEXT: AtomicU64 = AtomicU64::new(1);
-    crate::BindingRevision(NEXT.fetch_add(1, Ordering::Relaxed))
+    crate::BindingRevision(
+        NEXT.try_update(Ordering::Relaxed, Ordering::Relaxed, |v| v.checked_add(1))
+            .expect("input revision exhausted"),
+    )
 }

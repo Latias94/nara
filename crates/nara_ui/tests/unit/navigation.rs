@@ -40,63 +40,69 @@ fn repeat_threads_source_polarity_and_cancels_each_control_independently() {
     };
 
     assert!(route.route_edge(
-        &InputEdge::new(
-            input_window,
-            seat,
-            InputEdgeKind::Key {
-                key: KeyCode::ArrowDown,
-                phase: Pressed,
-            },
-        ),
-        false,
-        Some(NavigationSample::Button(nara_input::NavigationAction::Down)),
-        false,
-        Duration::ZERO,
-        settings,
+        crate::input_route::NavigationInput {
+            edge: &InputEdge::new(
+                input_window,
+                seat,
+                InputEdgeKind::Key {
+                    key: KeyCode::ArrowDown,
+                    phase: Pressed,
+                },
+            ),
+            consumed: false,
+            sample: Some(NavigationSample::Button(nara_input::NavigationAction::Down)),
+            editing: false,
+            now: Duration::ZERO,
+            settings
+        },
         |_, gamepad| {
             assert_eq!(gamepad, None);
             (consume(), Some(kb_owner))
         },
     ));
     assert!(route.route_edge(
-        &InputEdge::new(
-            input_window,
-            seat,
-            InputEdgeKind::Gamepad {
-                gamepad: 7,
-                kind: GamepadInputKind::Button {
-                    button: GamepadButton::DPadDown,
-                    phase: Pressed,
+        crate::input_route::NavigationInput {
+            edge: &InputEdge::new(
+                input_window,
+                seat,
+                InputEdgeKind::Gamepad {
+                    gamepad: 7,
+                    kind: GamepadInputKind::Button {
+                        button: GamepadButton::DPadDown,
+                        phase: Pressed,
+                    },
                 },
-            },
-        ),
-        false,
-        Some(NavigationSample::Button(nara_input::NavigationAction::Down)),
-        false,
-        Duration::ZERO,
-        settings,
+            ),
+            consumed: false,
+            sample: Some(NavigationSample::Button(nara_input::NavigationAction::Down)),
+            editing: false,
+            now: Duration::ZERO,
+            settings
+        },
         |_, gamepad| {
             assert_eq!(gamepad, Some(7));
             (consume(), Some(pad_owner))
         },
     ));
     assert!(route.route_edge(
-        &InputEdge::new(
-            input_window,
-            seat,
-            InputEdgeKind::Gamepad {
-                gamepad: 9,
-                kind: GamepadInputKind::Axis {
-                    axis: LeftStickY,
-                    value: AxisValue::new(-0.9).unwrap(),
+        crate::input_route::NavigationInput {
+            edge: &InputEdge::new(
+                input_window,
+                seat,
+                InputEdgeKind::Gamepad {
+                    gamepad: 9,
+                    kind: GamepadInputKind::Axis {
+                        axis: LeftStickY,
+                        value: AxisValue::new(-0.9).unwrap(),
+                    },
                 },
-            },
-        ),
-        false,
-        Some(NavigationSample::Vector(Vec2::new(0., -0.9))),
-        false,
-        Duration::ZERO,
-        settings,
+            ),
+            consumed: false,
+            sample: Some(NavigationSample::Vector(Vec2::new(0., -0.9))),
+            editing: false,
+            now: Duration::ZERO,
+            settings
+        },
         |_, gamepad| {
             assert_eq!(gamepad, Some(9));
             (consume(), Some(stick_owner))
@@ -169,12 +175,14 @@ fn exact_stick_enter_release_and_long_frame_repeat() {
         },
     );
     assert!(route.route_edge(
-        &edge,
-        false,
-        Some(NavigationSample::Button(nara_input::NavigationAction::Down)),
-        false,
-        Duration::ZERO,
-        settings,
+        crate::input_route::NavigationInput {
+            edge: &edge,
+            consumed: false,
+            sample: Some(NavigationSample::Button(nara_input::NavigationAction::Down)),
+            editing: false,
+            now: Duration::ZERO,
+            settings
+        },
         |event, _| {
             assert!(matches!(
                 event,

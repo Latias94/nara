@@ -75,6 +75,34 @@ pub(crate) fn install(app: &mut App, target: RenderTarget) -> Result<(), Box<dyn
         .map(|_| mount_hud(world, target))
         .transpose()?;
     let terminal = mount_ui_asset(world, reference, "GateTerminal", terminal_surface())?;
+    if let Some(id) = hud
+        && let Some(mut doc) = world.non_send_mut::<Ui>().document_mut(id)
+    {
+        // Keep touches on the mission title out of the world, leaving the rest of the HUD transparent.
+        doc.set_control_input_handler(|tree, data, controls, root, event| {
+            use nara::ui::core::{InputEvent, PointerId};
+            if let InputEvent::PointerDown {
+                id: PointerId::Touch(_),
+                point,
+                ..
+            } = event
+                && tree.find_by_key(root, "run-menu").is_none()
+                && let Some(plate) = tree
+                    .find_by_key(root, "hud")
+                    .and_then(|hud| tree.children(hud).first().copied())
+                    .and_then(|panel| tree.children(panel).first().copied())
+                && tree
+                    .visual_bounds(plate)
+                    .is_some_and(|bounds| bounds.contains(point[0], point[1]))
+            {
+                return nara::ui::core::InputResponse::default().with(|r| {
+                    r.consumed = true;
+                    r.target = Some(plate);
+                });
+            }
+            controls.dispatch(tree, data, root, event, Default::default())
+        });
+    }
     world.insert_resource(VaultUi { hud, terminal });
     install_systems(app)
 }

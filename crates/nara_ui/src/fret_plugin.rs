@@ -137,6 +137,10 @@ pub(crate) fn publish_actions(
             }
         );
         let name = action_name(document, &action);
+        // The node alone is ambiguous after pool reconciliation. Only the lease queue owns rows.
+        if name.as_deref() == Some("collection.activate") {
+            continue;
+        }
         let message = actions.write(UiActionEvent {
             ui: id,
             action,

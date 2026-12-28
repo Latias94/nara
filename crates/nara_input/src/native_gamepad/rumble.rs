@@ -54,22 +54,12 @@ pub(super) fn dispatch(
     devices: Res<GamepadDevices>,
     mixer: Res<crate::HapticsMixer>,
 ) {
-    if mixer.frame_suppressed() {
-        return;
-    }
     let mut native = native.0.borrow_mut();
     let Some(backend) = native.backend.as_mut() else {
         return;
     };
     for d in devices.connected() {
-        let id = d.id();
-        let submission = mixer.submissions().iter().find(|s| match s {
-            GamepadRumble::Pulse { gamepad, .. } | GamepadRumble::Stop { gamepad } => {
-                *gamepad == Some(id)
-            }
-            GamepadRumble::PulseForSeat { .. } => false,
-        });
-        match submission.copied() {
+        dispatch_device(&mixer, d.id(), |submission| match submission {
             Some(GamepadRumble::Pulse {
                 strong,
                 weak,
@@ -85,8 +75,24 @@ pub(super) fn dispatch(
             ),
             Some(_) => backend.stop_rumble(d),
             None => backend.update_rumble(d, None),
-        }
+        });
     }
+}
+fn dispatch_device(
+    mixer: &crate::HapticsMixer,
+    id: u64,
+    mut dispatch: impl FnMut(Option<GamepadRumble>),
+) {
+    if mixer.frame_suppressed() {
+        return;
+    }
+    let submission = mixer.submissions().iter().find(|s| match s {
+        GamepadRumble::Pulse { gamepad, .. } | GamepadRumble::Stop { gamepad } => {
+            *gamepad == Some(id)
+        }
+        GamepadRumble::PulseForSeat { .. } => false,
+    });
+    dispatch(submission.copied());
 }
 
 #[derive(Debug, Clone, Copy, PartialEq)]
@@ -217,6 +223,44 @@ mod tests {
     use super::*;
     use crate::MAX_GAMEPAD_RUMBLE_DURATION;
 
+    #[test]
+    fn replay_defers_hardware_stop_until_the_first_live_dispatch() {
+        use crate::{
+            HapticCapability, HapticCommand, HapticRequest, HapticSourceId, HapticTarget,
+            HapticsMixer,
+        };
+        let mut mixer = HapticsMixer::default();
+        mixer.route_device(1, 1, InputSeatId::PRIMARY, HapticCapability::Available);
+        let mut recorded = Vec::new();
+        let mut tick = |m: &mut HapticsMixer| {
+            m.finish_frame();
+            dispatch_device(m, 1, |command| recorded.push(command));
+        };
+        assert!(mixer.submit(HapticCommand::Play(HapticRequest {
+            target: HapticTarget::Device(1),
+            source: HapticSourceId(2),
+            priority: 1,
+            strong: 1.,
+            weak: 0.,
+            duration: Duration::from_secs(1)
+        })));
+        tick(&mut mixer);
+        mixer.set_speculative(true);
+        tick(&mut mixer);
+        tick(&mut mixer);
+        mixer.set_speculative(false);
+        mixer.end_replay_fence();
+        tick(&mut mixer);
+        tick(&mut mixer);
+        assert!(matches!(
+            recorded.as_slice(),
+            [
+                Some(GamepadRumble::Pulse { .. }),
+                Some(GamepadRumble::Stop { gamepad: Some(1) }),
+                None
+            ]
+        ));
+    }
     #[test]
     fn rumble_uses_the_latest_command_for_each_connected_target() {
         let pulse = |gamepad, duration| GamepadRumble::Pulse {

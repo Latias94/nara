@@ -532,17 +532,30 @@ impl ActionState {
     }
 }
 
-#[allow(clippy::too_many_arguments)]
-pub(crate) fn publish_fixed_actions(
-    time: Res<FixedTime>,
-    maps: Res<ActionMaps>,
-    mut live: ResMut<ActionState>,
-    mut fixed: ResMut<FixedActionState>,
-    mut buffer: ResMut<ActionBuffer>,
-    mut diagnostics: crate::trace::Diagnostics,
-    source: Option<Res<FixedInputOverride>>,
-    #[cfg(feature = "replay")] mut replay: Option<ResMut<FixedInputReplay>>,
-) -> Result<(), BevyError> {
+#[derive(nara_ecs::SystemParam)]
+pub(crate) struct FixedPublication<'w> {
+    time: Res<'w, FixedTime>,
+    maps: Res<'w, ActionMaps>,
+    live: ResMut<'w, ActionState>,
+    fixed: ResMut<'w, FixedActionState>,
+    buffer: ResMut<'w, ActionBuffer>,
+    diagnostics: crate::trace::Diagnostics<'w>,
+    source: Option<Res<'w, FixedInputOverride>>,
+    #[cfg(feature = "replay")]
+    replay: Option<ResMut<'w, FixedInputReplay>>,
+}
+pub(crate) fn publish_fixed_actions(params: FixedPublication<'_>) -> Result<(), BevyError> {
+    let FixedPublication {
+        time,
+        maps,
+        mut live,
+        mut fixed,
+        mut buffer,
+        mut diagnostics,
+        source,
+        #[cfg(feature = "replay")]
+        mut replay,
+    } = params;
     let source = source.filter(|source| source.tick == time.tick());
     #[cfg(feature = "replay")]
     let clear = source

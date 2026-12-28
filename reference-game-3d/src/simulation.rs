@@ -229,8 +229,10 @@ pub(crate) fn vault_maps() -> GameResult<ActionMaps> {
     ] {
         bindings.bind_key(action, key)?;
     }
+    bindings
+        .bind_key(TERMINAL, KeyCode::KeyF)?
+        .bind_gamepad_button(TERMINAL, GamepadButton::West)?;
     for (action, key, button) in [
-        (TERMINAL, KeyCode::KeyF, GamepadButton::West),
         (PAUSE, KeyCode::Escape, GamepadButton::Start),
         (RESTART, KeyCode::KeyR, GamepadButton::North),
     ] {
@@ -483,6 +485,8 @@ fn advance_run(
         let was_held = std::mem::replace(&mut run.held_buttons[index], held);
         input.just_pressed(action) || input.just_pressed_in(&ui, action) || (held && !was_held)
     });
+    // A resume changes the next tick's admission, never this tick's world interaction.
+    let terminal = terminal && !run.paused;
     if restart {
         retire_pulse(&mut commands, &mut run);
         for (entity, translation) in [(player, START), (gate, GATE_CENTER)] {

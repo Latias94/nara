@@ -420,12 +420,14 @@ fn gamepad_press_carries_its_device_for_targeted_haptics() {
         (GamepadButton::East, InputEvent::Cancel { device, seat }),
     ] {
         assert!(route.route_edge(
-            &button_edge(button, Pressed),
-            false,
-            sample(button),
-            false,
-            Duration::ZERO,
-            Default::default(),
+            crate::input_route::NavigationInput {
+                edge: &button_edge(button, Pressed),
+                consumed: false,
+                sample: sample(button),
+                editing: false,
+                now: Duration::ZERO,
+                settings: Default::default()
+            },
             |event, source| {
                 assert_eq!(event, expected);
                 assert_eq!(
@@ -446,22 +448,26 @@ fn gamepad_press_carries_its_device_for_targeted_haptics() {
             }
         ));
         assert!(!route.route_edge(
-            &button_edge(button, Released),
-            false,
-            None,
-            false,
-            Duration::ZERO,
-            Default::default(),
+            crate::input_route::NavigationInput {
+                edge: &button_edge(button, Released),
+                consumed: false,
+                sample: None,
+                editing: false,
+                now: Duration::ZERO,
+                settings: Default::default()
+            },
             |_, _| panic!()
         ));
     }
     assert!(!route.route_edge(
-        &button_edge(GamepadButton::West, Pressed),
-        false,
-        sample(GamepadButton::West),
-        false,
-        Duration::ZERO,
-        Default::default(),
+        crate::input_route::NavigationInput {
+            edge: &button_edge(GamepadButton::West, Pressed),
+            consumed: false,
+            sample: sample(GamepadButton::West),
+            editing: false,
+            now: Duration::ZERO,
+            settings: Default::default()
+        },
         |_, _| panic!()
     ));
     assert_eq!(haptic_pulse(gamepad, HapticKind::None), None);

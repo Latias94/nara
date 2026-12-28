@@ -105,12 +105,14 @@ fn thousand_zero_tick_cycles_with_held_controls() {
                 },
             );
             route.route_edge(
-                &edge,
-                false,
-                Some(NavigationSample::Button(NavigationAction::Down)),
-                false,
-                Duration::ZERO,
-                settings,
+                crate::input_route::NavigationInput {
+                    edge: &edge,
+                    consumed: false,
+                    sample: Some(NavigationSample::Button(NavigationAction::Down)),
+                    editing: false,
+                    now: Duration::ZERO,
+                    settings,
+                },
                 |_, _| (Default::default(), Some(ids[2])),
             );
             let mut pending = false;
@@ -424,4 +426,206 @@ fn a_new_modal_invalidates_a_staged_activation_and_its_edit_lease() {
         RevealStatus::Stale
     );
     assert!(doc.drain_actions().is_empty());
+}
+
+#[test]
+fn modal_parent_blocks_gameplay_through_non_modal_children_and_other_windows() {
+    let (mut app, ids) = fixture();
+    app.insert_resource(ActionMaps::new(gameplay())).unwrap();
+    let mut param = SystemState::<MenuFocusCoordinator>::new(app.world_mut().unwrap());
+    let mut child = menu(62, ids[1], A);
+    child.modal = false;
+    let mut other = menu(63, ids[2], A);
+    other.window = WindowId::new(3);
+    other.modal = false;
+    for scope in [menu(61, ids[0], A), child, other] {
+        param
+            .get_mut(app.world_mut().unwrap())
+            .unwrap()
+            .open(scope)
+            .unwrap();
+    }
+    keys(&mut app, ButtonTransitionPhase::Pressed);
+    app.step_fixed(FixedTime::DEFAULT_TIMESTEP).unwrap();
+    assert!(
+        !app.world()
+            .resource::<FixedActionState>()
+            .pressed("restart")
+    );
+    #[cfg(feature = "wgpu")]
+    {
+        let m = app.world().resource::<MenuScopes>();
+        assert!(!m.admits(W, A, ids[0], false) && m.admits(W, A, ids[1], false));
+        assert!(m.admits(W, B, ids[0], false) && m.admits(WindowId::new(3), A, ids[0], false));
+    }
+    assert!(
+        param
+            .get_mut(app.world_mut().unwrap())
+            .unwrap()
+            .close(MenuScopeId(61))
+    );
+    keys(&mut app, ButtonTransitionPhase::Released);
+    app.step_fixed(FixedTime::DEFAULT_TIMESTEP).unwrap();
+    keys(&mut app, ButtonTransitionPhase::Pressed);
+    app.step_fixed(FixedTime::DEFAULT_TIMESTEP).unwrap();
+    assert!(
+        app.world()
+            .resource::<FixedActionState>()
+            .pressed("restart")
+    );
+}
+#[test]
+fn empty_stack_never_resurrects_a_lease_and_seats_keep_independent_focus() {
+    let (mut app, ids) = fixture();
+    let mut param = SystemState::<MenuFocusCoordinator>::new(app.world_mut().unwrap());
+    let source = crate::IndexedCollectionSource::new([(1, 1)]).unwrap();
+    let (list, lease) = {
+        let mut ui = app.world_mut().unwrap().non_send_mut::<Ui>();
+        let mut doc = ui.document_mut(ids[0]).unwrap();
+        doc.prepare(
+            fret_core::layout::ViewportMetrics::new([400., 320.]),
+            1.,
+            0.,
+        )
+        .unwrap();
+        let root = doc.root();
+        let mut list = doc.attach_collection(root, Default::default()).unwrap();
+        list.project(&mut doc, &source, 0., |_, _| String::new())
+            .unwrap();
+        let lease = list.lease(&doc, &1).unwrap();
+        (list, lease)
+    };
+    for scope in [menu(71, ids[1], A), menu(72, ids[2], B)] {
+        param
+            .get_mut(app.world_mut().unwrap())
+            .unwrap()
+            .open(scope)
+            .unwrap();
+    }
+    let ui = app.world().non_send::<Ui>();
+    assert_eq!(ui.causal_snapshot_for(W, A).focus.scope_id, Some(71));
+    assert_eq!(ui.causal_snapshot_for(W, B).focus.scope_id, Some(72));
+    assert!(
+        param
+            .get_mut(app.world_mut().unwrap())
+            .unwrap()
+            .close(MenuScopeId(72))
+    );
+    assert_eq!(
+        app.world()
+            .non_send::<Ui>()
+            .causal_snapshot_for(W, A)
+            .focus
+            .scope_id,
+        Some(71)
+    );
+    assert!(
+        param
+            .get_mut(app.world_mut().unwrap())
+            .unwrap()
+            .close(MenuScopeId(71))
+    );
+    let doc = app.world().non_send::<Ui>().document(ids[0]).unwrap();
+    assert_eq!(
+        list.resolve_lease(&doc, &source, &lease),
+        Err(crate::UiCollectionError::StaleLease)
+    );
+    assert!(list.lease(&doc, &1).is_some());
+}
+
+#[test]
+fn causal_capture_prioritizes_modal_and_limits_diagnostics() {
+    let (mut app, ids) = fixture();
+    let mut state = SystemState::<MenuFocusCoordinator>::new(app.world_mut().unwrap());
+    let mut selected = ids[0];
+    {
+        let mut ui = app.world_mut().unwrap().non_send_mut::<Ui>();
+        for _ in 0..20 {
+            selected = ui.mount_overlay(
+                UiDocument::from_fretb(include_bytes!("../fixtures/control_reload.fretb"), "Hud")
+                    .unwrap(),
+            );
+            let mut doc = ui.document_mut(selected).unwrap();
+            doc.inner.observation.diagnostic_total = 1;
+            doc.inner
+                .observation
+                .diagnostics
+                .push(crate::UiBindingDiagnosticSummary {
+                    code: crate::UiBindingDiagnosticCode::MissingTarget,
+                    node_id: selected.raw(),
+                });
+        }
+    }
+    state
+        .get_mut(app.world_mut().unwrap())
+        .unwrap()
+        .open(menu(89, selected, A))
+        .unwrap();
+    let s = app.world().non_send::<Ui>().causal_snapshot();
+    assert_eq!(
+        (s.surfaces.len(), s.surfaces_total, s.surfaces_truncated),
+        (16, 23, 7)
+    );
+    assert_eq!(
+        (
+            s.binding_diagnostics.len(),
+            s.diagnostics_total,
+            s.diagnostics_truncated
+        ),
+        (16, 20, 4)
+    );
+    assert_eq!(s.surfaces[0].surface_id, selected.raw());
+    assert_eq!(s.binding_diagnostics[0].node_id, selected.raw());
+    app.update_with_delta(Duration::ZERO).unwrap();
+    use nara_ecs::DetectChanges;
+    let before = app
+        .world()
+        .resource_ref::<crate::UiCausalState>()
+        .last_changed();
+    app.update_with_delta(Duration::ZERO).unwrap();
+    assert_eq!(
+        before,
+        app.world()
+            .resource_ref::<crate::UiCausalState>()
+            .last_changed()
+    );
+}
+
+#[test]
+fn focus_explanation_survives_stale_pointer_hits_and_menu_round_trip() {
+    let (mut app, ids) = fixture();
+    let mut param = SystemState::<MenuFocusCoordinator>::new(app.world_mut().unwrap());
+    let id = {
+        let mut ui = app.world_mut().unwrap().non_send_mut::<Ui>();
+        let mut doc = ui.document_mut(ids[0]).unwrap();
+        doc.prepare(
+            fret_core::layout::ViewportMetrics::new([400., 320.]),
+            1.,
+            0.,
+        )
+        .unwrap();
+        let node = doc.tree().find_by_key(doc.root(), "previous").unwrap();
+        doc.set_focus(Some(node));
+        doc.hit_decision(Some(node), true, SeatId::PRIMARY);
+        doc.tree().semantics_id(node)
+    };
+    assert_eq!(
+        app.world()
+            .non_send::<Ui>()
+            .causal_why(id)
+            .unwrap()
+            .decision,
+        crate::UiWhyDecisionKind::FocusGranted
+    );
+    let mut menu_state = param.get_mut(app.world_mut().unwrap()).unwrap();
+    menu_state.open(menu(77, ids[1], A)).unwrap();
+    assert!(menu_state.close(MenuScopeId(77)));
+    assert_eq!(
+        app.world()
+            .non_send::<Ui>()
+            .causal_why(id)
+            .unwrap()
+            .decision,
+        crate::UiWhyDecisionKind::FocusGranted
+    );
 }

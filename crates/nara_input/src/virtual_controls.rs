@@ -139,6 +139,7 @@ impl VirtualControl {
 }
 #[derive(Debug, Clone)]
 pub(crate) struct VirtualSample {
+    generation: u64,
     pub control: VirtualControlId,
     pub touch: TouchKey,
     pub action: ActionId,
@@ -156,11 +157,20 @@ struct Contact {
 }
 #[derive(Default, Resource, Debug)]
 pub struct VirtualControls {
+    generations: BTreeMap<(InputWindowId, InputSeatId), u64>,
     layouts: BTreeMap<(InputWindowId, InputSeatId), VirtualControlLayout>,
     contacts: BTreeMap<TouchKey, Contact>,
     revisions: BTreeMap<InputWindowId, u64>,
 }
 impl VirtualControls {
+    /// The layout installed for a particular window and seat, if still live.
+    pub fn layout(
+        &self,
+        window: InputWindowId,
+        seat: InputSeatId,
+    ) -> Option<&VirtualControlLayout> {
+        self.layouts.get(&(window, seat))
+    }
     pub fn install(
         &mut self,
         layout: VirtualControlLayout,
@@ -200,8 +210,18 @@ impl VirtualControls {
         }
         let key = (layout.window, layout.seat);
         self.cancel(actions, |touch, _| (touch.window, touch.seat) == key);
+        self.generations
+            .insert(key, crate::state::next_revision().0);
         self.layouts.insert(key, layout);
         Ok(())
+    }
+    pub(crate) fn current(&self, sample: &VirtualSample) -> bool {
+        let key = (sample.touch.window, sample.touch.seat);
+        self.generations.get(&key) == Some(&sample.generation)
+            && self
+                .layouts
+                .get(&key)
+                .is_some_and(|l| l.controls.iter().any(|c| c.id == sample.control))
     }
     pub fn remove(
         &mut self,
@@ -227,7 +247,27 @@ impl VirtualControls {
         actions.cancel_virtual(matches);
     }
     pub fn cancel_seat(&mut self, seat: InputSeatId, actions: &mut ActionState) {
+        for ((_, owner), generation) in &mut self.generations {
+            if *owner == seat {
+                *generation = crate::state::next_revision().0;
+            }
+        }
         self.cancel(actions, |key, _| key.seat == seat);
+    }
+    /// Drop contacts whose UI capture was revoked. A continuation cannot acquire a new owner.
+    pub fn retain_ui_contacts(
+        &mut self,
+        window: InputWindowId,
+        seat: InputSeatId,
+        mut admitted: impl FnMut(UiRouteToken) -> bool,
+    ) {
+        self.contacts.retain(|key, contact| {
+            (key.window, key.seat) != (window, seat)
+                || match contact.owner {
+                    TouchOwner::ScreenUi(token) | TouchOwner::WorldUi(token) => admitted(token),
+                    _ => true,
+                }
+        });
     }
     pub(crate) fn contact_count(&self, window: InputWindowId, seat: InputSeatId) -> u32 {
         self.contacts
@@ -261,9 +301,10 @@ impl VirtualControls {
                     geometry_revision,
                     ..
                 }) => {
+                    // A host can install the final layout before we process a batch of resizes.
                     self.revisions.insert(edge.window, geometry_revision);
                     self.layouts.retain(|(w, _), l| {
-                        *w != edge.window || l.geometry_revision == geometry_revision
+                        *w != edge.window || l.geometry_revision >= geometry_revision
                     });
                 }
                 InputEdgeKind::Window(crate::InputWindowEvent::SurfaceRetired) => {
@@ -272,6 +313,7 @@ impl VirtualControls {
                 }
                 _ => {}
             }
+            self.generations.retain(|k, _| self.layouts.contains_key(k));
             return true;
         }
         let Some(key) = TouchKey::from_edge(edge) else {
@@ -286,7 +328,11 @@ impl VirtualControls {
         let start = phase == TouchPhase::Started;
         let end = matches!(phase, TouchPhase::Ended | TouchPhase::Cancelled);
         let sequence = frame.event_id(index).unwrap_or_default();
-        let layout = self.layouts.get(&(key.window, key.seat));
+        let layout = self.layouts.get(&(key.window, key.seat)).filter(|layout| {
+            self.revisions
+                .get(&key.window)
+                .is_none_or(|r| *r == layout.geometry_revision)
+        });
         if start {
             if self.contacts.contains_key(&key) || !position.is_finite() {
                 frame.consume(index);
@@ -375,6 +421,7 @@ impl VirtualControls {
                 frame.virtual_samples.insert(
                     index,
                     VirtualSample {
+                        generation: self.generations[&(key.window, key.seat)],
                         touch: key,
                         control: id,
                         action: c.action.clone(),

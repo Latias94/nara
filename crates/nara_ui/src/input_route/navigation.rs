@@ -103,6 +103,14 @@ impl Stick {
     }
 }
 
+pub(crate) struct NavigationInput<'a> {
+    pub edge: &'a InputEdge,
+    pub consumed: bool,
+    pub sample: Option<NavigationSample>,
+    pub editing: bool,
+    pub now: Duration,
+    pub settings: UiNavigationRepeatSettings,
+}
 impl NavigationRoute {
     pub(crate) fn new(window: WindowId, seat: InputSeatId) -> Self {
         let mut route = Self::default();
@@ -127,17 +135,19 @@ impl NavigationRoute {
         self.translation.modifiers.current()
     }
 
-    #[allow(clippy::too_many_arguments)]
     pub(crate) fn route_edge(
         &mut self,
-        edge: &InputEdge,
-        consumed: bool,
-        sample: Option<NavigationSample>,
-        editing: bool,
-        now: Duration,
-        settings: UiNavigationRepeatSettings,
+        input: NavigationInput<'_>,
         mut dispatch: impl FnMut(InputEvent, Option<u64>) -> (InputResponse, Option<UiId>),
     ) -> bool {
+        let NavigationInput {
+            edge,
+            consumed,
+            sample,
+            editing,
+            now,
+            settings,
+        } = input;
         let mut pad = None;
         let mut transition = None;
         match edge.kind {
