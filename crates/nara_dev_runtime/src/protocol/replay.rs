@@ -103,7 +103,10 @@ impl StepInput {
     pub(super) fn decode(call: TickActionCall, tick: u64) -> Result<Self, String> {
         let step: Step =
             serde_json::from_value(Value::Object(call.args)).map_err(|e| e.to_string())?;
-        if call.action_id != ACTION
+        // Only the transport action is reserved. InputAction identifiers in held,
+        // continuous, progress and edges deliberately do not use this namespace.
+        if classify_dev_action(&call.action_id) == DevelopmentActionClass::LifecycleFault
+            || call.action_id != ACTION
             || step.tick != tick
             || step.delta.is_none() != step.continuation
             || step.clear_buffer && !step.continuation

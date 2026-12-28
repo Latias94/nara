@@ -5,7 +5,19 @@ use super::{
 use SessionRpcResponse as Response;
 use nara_dev_protocol::dev_channel::MAX_STEP_FIXED_TICKS;
 
+use crate::bindings::{
+    faults::Fault,
+    input::{Prepared, State},
+};
+use nara_input::{
+    InputConsumptionOwner, InputCorrelationId, InputCorrelationLedger, InputDispositionReason,
+};
+
 pub(super) struct ActiveRun {
+    prepared: BTreeMap<usize, Prepared>,
+    faults: BTreeMap<usize, Fault>,
+    states: BTreeMap<u32, State>,
+    correlations: Vec<(usize, InputCorrelationId)>,
     sequence: u64,
     control: Option<RuntimeControl>,
     ticket: Option<RuntimeControlTicket>,
@@ -108,6 +120,10 @@ impl ActiveRun {
             return Err("mixed replay cadence");
         }
         Ok(Self {
+            prepared: Default::default(),
+            faults: Default::default(),
+            states: Default::default(),
+            correlations: vec![],
             receipt_bytes: 0,
             paused_boundary,
             host_frame,
@@ -128,6 +144,91 @@ impl ActiveRun {
                 replay_records: vec![],
             },
         })
+    }
+    // Plan in execution order. Only commit the prefix actually executed by StepUntil.
+    pub(super) fn preflight(
+        &mut self,
+        rt: &mut impl DevRuntimeDriver,
+        start: &State,
+    ) -> Result<(), &'static str> {
+        let simulation = rt.test_simulation().is_some();
+        let w = rt.world();
+        let custom = w
+            .get_resource::<DevRuntimeProviders>()
+            .is_some_and(|p| p.input_handler.is_some());
+        let mut state = start.clone();
+        let mut suspended = w
+            .get_resource::<crate::LifecycleTestHost>()
+            .is_some_and(|h| {
+                h.lifecycle().application() == nara_window::ApplicationPhase::Suspended
+            });
+        for (i, a) in self.actions.iter().enumerate() {
+            if let Some(fault) = Fault::parse(w, a)? {
+                if w.get_resource::<nara_app::SimulationAvailability>()
+                    == Some(&nara_app::SimulationAvailability::Closing)
+                    || (fault.simulation().is_some() && !simulation)
+                {
+                    return Err("fault_injection_unavailable");
+                }
+                if self.control.is_some()
+                    && matches!(fault.simulation(), Some(Some(_)))
+                    && w.get_resource::<nara_app::ResumeSimulationSettings>()
+                        .is_some_and(|s| {
+                            s.policy == nara_app::ResumeSimulationPolicy::ExternalAuthoritativeTime
+                        })
+                {
+                    return Err("resume_requires_authority");
+                }
+                self.faults.insert(i, fault);
+            }
+        }
+        let mut offsets = std::collections::BTreeSet::from([0]);
+        offsets.extend(self.inputs.iter().map(|e| e.tick_offset));
+        offsets.extend(self.actions.iter().map(|a| a.tick_offset));
+        for offset in offsets {
+            for (i, e) in self
+                .inputs
+                .iter()
+                .enumerate()
+                .filter(|(_, e)| e.tick_offset == offset)
+            {
+                if suspended {
+                    return Err("application_suspended");
+                }
+                self.prepared.insert(i, state.prepare(w, e, custom)?);
+            }
+            for (i, _) in self
+                .actions
+                .iter()
+                .enumerate()
+                .filter(|(_, a)| a.tick_offset == offset)
+            {
+                if let Some(f) = self.faults.get(&i) {
+                    f.preview(&mut suspended, &mut state)?;
+                } else if suspended {
+                    return Err("application_suspended");
+                }
+            }
+            if suspended && self.control.is_some() {
+                return Err("application_suspended");
+            }
+            self.states.insert(offset, state.clone());
+        }
+        Ok(())
+    }
+    fn finalize(&mut self, w: &World) {
+        for (index, id) in self.correlations.drain(..) {
+            if let Some(d) = w
+                .get_resource::<InputCorrelationLedger>()
+                .and_then(|l| l.disposition(id))
+            {
+                self.result.input_receipts[index].consumed_by_ui = matches!(
+                    d.owner,
+                    InputConsumptionOwner::Ui | InputConsumptionOwner::WorldUi
+                ) && d.reason
+                    == InputDispositionReason::Consumed;
+            }
+        }
     }
     fn condition_met(
         &self,
@@ -158,7 +259,7 @@ impl ActiveRun {
                 .ok_or("missing condition handler")?(w, c),
         }
     }
-    fn inject(&mut self, w: &mut World, tick: u64, order: &mut (u64, u32)) {
+    fn inject(&mut self, w: &mut World, tick: u64, order: &mut (u64, u32), state: &mut State) {
         let p = w.get_resource::<DevRuntimeProviders>();
         let input = p.and_then(|p| p.input_handler.clone());
         let action = p.and_then(|p| p.action_handler.clone());
@@ -169,12 +270,51 @@ impl ActiveRun {
             .enumerate()
             .filter(|(_, e)| e.tick_offset == offset)
         {
-            let receipt = if let Some(f) = &input {
-                f(w, i, tick, e)
-            } else {
-                crate::bindings::input::inject(w, i, tick, e)
+            let plan = self
+                .prepared
+                .remove(&i)
+                .expect("preflight prepared each input");
+            let Some(id) = w
+                .get_resource_or_init::<InputCorrelationLedger>()
+                .allocate()
+            else {
+                self.result.input_receipts.push(InputReceipt {
+                    index: i,
+                    tick,
+                    accepted: false,
+                    consumed_by_ui: false,
+                    detail: Some("correlation_exhausted".into()),
+                });
+                continue;
             };
+            let receipt = if let Some(f) = &input {
+                use crate::providers::SyntheticInputCorrelations;
+                w.get_resource_or_init::<SyntheticInputCorrelations>()
+                    .injecting = Some(id);
+                let mut receipt = f(w, i, tick, e);
+                w.get_resource_or_init::<SyntheticInputCorrelations>()
+                    .injecting = None;
+                receipt.index = i;
+                receipt.tick = tick;
+                receipt.detail = None;
+                receipt.consumed_by_ui = false;
+                receipt
+            } else {
+                let result = plan.send(w, e, id);
+                InputReceipt {
+                    index: i,
+                    tick,
+                    accepted: result.is_ok(),
+                    consumed_by_ui: matches!(result, Ok(true)),
+                    detail: result.err().map(str::to_owned),
+                }
+            };
+            self.correlations
+                .push((self.result.input_receipts.len(), id));
             self.result.input_receipts.push(receipt);
+        }
+        if let Some(next) = self.states.remove(&offset) {
+            *state = next;
         }
         for (index, a) in self
             .actions
@@ -182,7 +322,9 @@ impl ActiveRun {
             .enumerate()
             .filter(|(_, a)| a.tick_offset == offset)
         {
-            let receipt = if let Some(f) = &action {
+            let mut receipt = if let Some(f) = self.faults.get(&index) {
+                f.apply(w, index, tick, a)
+            } else if let Some(f) = &action {
                 f(w, index, tick, &a.action_id, &a.args)
             } else {
                 ActionReceipt {
@@ -194,7 +336,18 @@ impl ActiveRun {
                     error: Some("action provider unavailable".into()),
                 }
             };
-            if receipt.ok {
+            receipt.action_id = a.action_id.clone();
+            if !self.faults.contains_key(&index) {
+                receipt.error = (!receipt.ok).then(|| "action_failed".into());
+            }
+            if let Some(value) = &mut receipt.value {
+                if value.is_object() {
+                    project_causal(value);
+                } else if !value.is_number() && !value.is_boolean() {
+                    receipt.value = None;
+                }
+            }
+            if receipt.ok && classify_dev_action(&a.action_id) == DevelopmentActionClass::Gameplay {
                 if order.0 != tick {
                     *order = (tick, 0)
                 }
@@ -293,6 +446,7 @@ impl DevRuntimeHost {
                     return;
                 }
                 Some(RuntimeControlStatus::Applied) => {
+                    run.finalize(rt.world());
                     let index = run.result.ticks_executed as usize;
                     run.result.ticks_executed += 1;
                     if let Some(step) = run.replay.get(index) {
@@ -327,7 +481,9 @@ impl DevRuntimeHost {
         if let Some(c) = &run.condition {
             match run.condition_met(rt.world(), stamp, c) {
                 Ok(met) => run.result.condition_met = Some(met),
-                Err(e) => return self.respond(seq, error("condition_failed", e)),
+                Err(_) => {
+                    return self.respond(seq, error("condition_failed", "condition unavailable"));
+                }
             }
         }
         if run.result.ticks_executed == run.limit || run.result.condition_met == Some(true) {
@@ -359,10 +515,40 @@ impl DevRuntimeHost {
                 }
             }
         }
+        for (index, fault) in &run.faults {
+            if run.actions[*index].tick_offset == run.result.ticks_executed
+                && let Some(resume) = fault.simulation()
+            {
+                let Some(sim) = rt.test_simulation() else {
+                    return self.respond(
+                        seq,
+                        error("fault_injection_unavailable", "missing test simulation"),
+                    );
+                };
+                let transition = match resume {
+                    None => sim.suspend_simulation(),
+                    Some(elapsed) => sim.resume_simulation(elapsed),
+                };
+                if transition.is_err() {
+                    return self.respond(
+                        seq,
+                        error(
+                            "fault_injection_unavailable",
+                            "simulation transition rejected",
+                        ),
+                    );
+                }
+            }
+        }
         self.control_gen += 1;
         if replay.is_none()
             && let Err(e) = scoped(rt, |w| {
-                run.inject(w, stamp.fixed_tick, &mut self.replay_order)
+                run.inject(
+                    w,
+                    stamp.fixed_tick,
+                    &mut self.replay_order,
+                    &mut self.synthetic,
+                )
             })
         {
             return self.respond(seq, *e);

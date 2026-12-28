@@ -102,6 +102,11 @@ jobs:
           sudo apt-get -o Acquire::Retries=3 -o Acquire::http::Timeout=30 update &&
           sudo apt-get -o Acquire::Retries=3 -o Acquire::http::Timeout=30 install --yes --no-install-recommends
           libasound2-dev libclang-dev libfontconfig1-dev libpipewire-0.3-dev libudev-dev libxkbcommon-dev pkg-config
+      - name: Check Wave 113 facade and MCP schema against Stage 0
+        if: contains(github.head_ref || github.ref_name, 'w113') || contains(github.head_ref || github.ref_name, 'wave113')
+        run: |
+          test "$(git rev-parse HEAD:src)" = 3f90cb09e5c573eadb242fc55db14471bcfc0ec2
+          test "$(git rev-parse HEAD:crates/nara_project/src/workflow/mcp/tools/schema.rs)" = ceaa364d85325a70a2a3aefaeaa6cf4598331131
       - name: Check dependency and source boundaries
         run: python ci/check_boundaries.py
       - name: Test dependency boundary checks
@@ -368,6 +373,16 @@ jobs:
           --features nara_asset/hot-reload,nara_audio/scene-runtime,nara_audio/occlusion-3d,nara_input/serde,nara_nav_bake/2d,nara_nav_bake/physics-3d,nara_physics2d/debug-draw,nara_physics3d/debug-draw,nara_project/baozi-importer
           --features nara_texture_gen/render-data,nara/runtime-2d,nara/save,nara_render_2d/sprite-render,nara_scene/postcard,nara_scene/serde,nara_ui/fret-authoring
           -E 'not (binary_id(=nara::integration) & test(/^ordered_hierarchy::/))' --no-tests fail --no-fail-fast
+      - name: Test Wave 113 lifecycle models, input admission and causal MCP wire contracts
+        if: matrix.suite == 'core' && runner.os == 'Linux'
+        run: |
+          cargo nextest run --locked -p nara_window --lib lifecycle viewport --no-tests fail
+          cargo nextest run --locked -p nara_render_host --features winit --lib recovery_model --no-tests fail
+          cargo nextest run --locked -p nara_app --test resume_simulation --no-tests fail
+          cargo nextest run --locked -p nara_dev_protocol --no-tests fail
+          cargo nextest run --locked -p nara_dev_runtime --no-default-features --no-tests fail
+          cargo nextest run --locked -p nara_dev_runtime --all-features --no-tests fail
+          cargo nextest run --locked -p nara_project --lib mcp managed_rpc --no-tests fail
       - name: Test deterministic networking and physics rollback
         if: matrix.suite == 'core'
         run: cargo nextest run --locked -p nara_net --all-features --no-tests fail

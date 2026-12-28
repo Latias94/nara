@@ -28,6 +28,8 @@ use crate::{ImeCompositionToken, ImeFocusToken, PointerCaptureToken, winit::conv
 
 #[derive(Debug)]
 pub(in crate::winit) enum WebInput {
+    Activity(bool),
+    Viewport,
     Focus(bool),
     PointerLockChanged(Option<PointerCaptureToken>),
     Key {
@@ -52,6 +54,7 @@ impl WinitApp {
         input: WebInput,
     ) -> Result<(), AppRunError> {
         match input {
+            WebInput::Viewport => self.refresh_web_viewport(id)?,
             WebInput::Focus(focused) if self.is_window_focused(id) != focused => {
                 self.apply_focus_driver_event(id, focused)?;
             }
@@ -329,6 +332,7 @@ impl WebInputBridge {
             pointer_lock: pointer_lock.clone(),
             listeners: Vec::new(),
         };
+        bridge.listen_for_lifecycle(window, &sender)?;
         bridge.listen_for_focus(window, &sender)?;
         bridge.listen_for_text(&sender)?;
         let (state, canvas_for_scroll, editor) = (
@@ -400,6 +404,44 @@ impl WebInputBridge {
         self.document.has_focus().unwrap_or(false)
             && (is_active_element(&self.document, &self.canvas)
                 || is_active_element(&self.document, &self.editor))
+    }
+
+    fn listen_for_lifecycle(
+        &mut self,
+        window: &web_sys::Window,
+        sender: &InputSender,
+    ) -> Result<(), AppRunError> {
+        let hidden = Rc::new(Cell::new(false));
+        for (target, name) in [
+            (self.document.as_ref(), "visibilitychange"),
+            (window.as_ref(), "pagehide"),
+            (window.as_ref(), "pageshow"),
+        ] {
+            let document = self.document.clone();
+            let sender = sender.clone();
+            let hidden = hidden.clone();
+            self.listeners
+                .push(Listener::new(target, name, move |_: Event| {
+                    if name != "visibilitychange" {
+                        hidden.set(name == "pagehide");
+                    }
+                    sender.send(WebInput::Activity(
+                        !hidden.get()
+                            && document.visibility_state() != web_sys::VisibilityState::Hidden,
+                    ));
+                })?);
+        }
+        let visual = window.visual_viewport();
+        for target in std::iter::once(window.as_ref()).chain(visual.as_ref().map(AsRef::as_ref)) {
+            for name in ["resize", "scroll"] {
+                let sender = sender.clone();
+                self.listeners
+                    .push(Listener::register(target, name, true, move |_: Event| {
+                        sender.send(WebInput::Viewport)
+                    })?);
+            }
+        }
+        Ok(())
     }
 
     fn listen_for_focus(

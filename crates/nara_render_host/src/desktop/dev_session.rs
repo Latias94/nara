@@ -74,28 +74,23 @@ impl WinitPresentationDriver for SupervisedPresentation {
             self.output
                 .lost
                 .store(lost || renderer.context().is_lost(), Ordering::Release);
-            let surface = runtime
-                .world()
+            let world = runtime.world();
+            let confirmed = world
                 .get_resource::<nara_window::PrimaryWindowId>()
                 .and_then(|primary| {
-                    let surface = self.driver.surfaces.get(&primary.0)?.surface.as_ref()?;
-                    Some((primary.0, surface.generation()))
+                    let frame = world
+                        .get_resource::<DesktopPresentation>()?
+                        .presented_in(primary.0)?;
+                    (handles.current_presentation(primary.0) == Some(frame.presentation))
+                        .then_some(frame)
                 });
-            // A busy surface can retry the same extraction after a live apply.
-            // Fence the extracted frame even before target publication succeeds.
-            let world = runtime.world();
-            let extracted = world
-                .get_resource::<ExtractedViews>()
-                .filter(|views| !views.as_slice().is_empty())
-                .and_then(|_| world.get_resource::<FrameExecutionStart>())
-                .map(|start| start.frame());
-            let submitted = self
-                .driver
-                .publication
-                .generation
-                .map(|(_, index, _)| index)
-                .max(extracted);
-            self.observe_renderer(renderer.context().epoch().get(), surface, submitted);
+            if let Some(frame) = confirmed {
+                self.observe_renderer(
+                    renderer.context().epoch().get(),
+                    Some((frame.window, frame.surface_generation)),
+                    Some(frame.frame_index),
+                );
+            }
         } else if lost || result.is_err() {
             self.output.lost.store(true, Ordering::Release);
         }
@@ -129,10 +124,14 @@ impl nara_dev_runtime::DevRuntimeOutputDriver for DesktopOutput {
     }
     fn presented_frame(&self, world: &World) -> Option<u64> {
         let primary = world.get_resource::<nara_window::PrimaryWindowId>()?.0;
-        world
+        let frame = world
             .get_resource::<DesktopPresentation>()?
-            .presented_in(primary)
-            .map(|f| f.frame_index)
+            .presented_in(primary)?;
+        (world
+            .get_resource::<BackendWindowHandles>()?
+            .current_presentation(primary)
+            == Some(frame.presentation))
+        .then_some(frame.frame_index)
     }
     fn output_status(&self, world: &World) -> nara_dev_runtime::DevOutputStatus {
         let frame = self.presented_frame(world);

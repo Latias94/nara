@@ -33,13 +33,17 @@ pub struct ResumeSimulationReport {
     pub policy: ResumeSimulationPolicy,
     pub suspended_duration: Duration,
     pub admitted_virtual_delta: Duration,
+    /// Wall time excluded before scaling.
     pub discarded_duration: Duration,
+    /// Whole scaled time rejected by the local fixed-step budget.
+    pub discarded_virtual_delta: Duration,
     pub awaiting_authority: bool,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Resource)]
 pub enum SimulationAvailability {
     Active,
+    UserPaused,
     Suspended,
     ResumePending,
     AwaitingAuthority,
@@ -56,4 +60,57 @@ pub enum ResumeSimulationError {
     StaleSerial,
     #[error("resume serial exhausted")]
     SerialExhausted,
+}
+
+impl ResumeSimulationReport {
+    pub(crate) fn admit(
+        &mut self,
+        resume: ResumeSimulationSettings,
+        world: &nara_ecs::World,
+        paused: bool,
+    ) -> Result<super::FrameDrive, super::TimeFrameError> {
+        use super::*;
+        let settings = get::<RuntimeTimeSettings>(world)?;
+        if self.policy != ResumeSimulationPolicy::BoundedCatchUp
+            || paused
+            || settings.time_scale == 0.0
+        {
+            return Ok(FrameDrive::DisplayBoundary { paused });
+        }
+        let fixed = get::<FixedTime>(world)?;
+        let sample = self
+            .suspended_duration
+            .min(resume.max_catch_up)
+            .min(settings.max_delta);
+        let limit = resume.max_steps.get().min(fixed.max_steps_per_frame());
+        let budget = fixed
+            .timestep
+            .checked_mul(limit)
+            .unwrap_or(Duration::MAX)
+            .saturating_sub(fixed.pending);
+        let (candidate, fraction) = fixed
+            .scaled_remainder
+            .advance(sample, settings.time_scale)
+            .ok_or(TimeFrameError::VirtualDeltaOverflow {
+                clamped_real_delta: sample,
+                time_scale: settings.time_scale,
+            })?;
+        let delta = candidate.min(budget);
+        // Clipping at an integral boundary rejects the fractional tail as well.
+        let remainder = if budget.is_zero() {
+            fixed.scaled_remainder
+        } else if candidate >= budget {
+            ScaledTimeRemainder::ZERO
+        } else {
+            fraction
+        };
+        self.discarded_duration = self.suspended_duration - sample;
+        self.discarded_virtual_delta = candidate - delta;
+        self.admitted_virtual_delta = delta;
+        Ok(FrameDrive::BoundedResume {
+            delta,
+            remainder,
+            limit,
+        })
+    }
 }

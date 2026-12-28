@@ -159,12 +159,25 @@ impl DeviceLifecycle {
     }
 
     pub fn begin_request(&mut self) -> Result<GpuEpoch, WgpuRenderError> {
-        if self.state != DeviceLifecycleState::Starting {
+        if self.state != DeviceLifecycleState::Starting || self.request.is_some() {
             return Err(WgpuRenderError::DeviceUnavailable);
         }
         let epoch = GpuEpoch::next()?;
         self.request = Some(epoch);
         Ok(epoch)
+    }
+
+    pub fn pending_request(&self) -> Option<GpuEpoch> {
+        self.request
+    }
+
+    /// Release only this request. Late callbacks cannot cancel its successor.
+    pub fn cancel_request(&mut self, epoch: GpuEpoch) -> bool {
+        if self.request != Some(epoch) {
+            return false;
+        }
+        self.request = None;
+        true
     }
 
     pub fn install(&mut self, epoch: GpuEpoch) -> bool {

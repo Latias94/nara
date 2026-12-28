@@ -8,7 +8,7 @@ use wasm_bindgen_futures::spawn_local;
 
 use nara_render_core::gpu::{GpuContext, GpuDeviceRequirements, GpuEpoch, WgpuRenderError};
 
-type DeviceReply = Rc<RefCell<Option<Result<GpuContext, WgpuRenderError>>>>;
+type DeviceReply = Rc<RefCell<Option<(GpuEpoch, Result<GpuContext, WgpuRenderError>)>>>;
 
 #[derive(Default)]
 pub(super) struct WebPresentation {
@@ -46,7 +46,7 @@ impl WebPresentation {
             )
             .await;
             if let Some(reply) = reply.upgrade() {
-                *reply.borrow_mut() = Some(result);
+                *reply.borrow_mut() = Some((epoch, result));
                 if let Some(wake) = wake {
                     let _ = wake.notify();
                 }
@@ -64,7 +64,9 @@ impl WebPresentation {
         self.pending_instance.as_ref()
     }
 
-    pub(super) fn take_device(&mut self) -> Option<Result<GpuContext, WgpuRenderError>> {
+    pub(super) fn take_device(
+        &mut self,
+    ) -> Option<(GpuEpoch, Result<GpuContext, WgpuRenderError>)> {
         let result = self.device_reply.as_ref()?.borrow_mut().take()?;
         self.cancel_device_request();
         Some(result)

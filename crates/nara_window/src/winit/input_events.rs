@@ -2,8 +2,8 @@ use nara_core::Vec2;
 use std::collections::{BTreeMap, BTreeSet, btree_map::Entry};
 
 use crate::{
-    ImeCompositionToken, ImeFocusToken, PointerCaptureToken, TouchCaptureToken, WindowImeClient,
-    WindowInputLifecycle,
+    ImeCompositionToken, ImeFocusToken, InputRevocation, InputRevocationReason as Reason,
+    PointerCaptureToken, TouchCaptureToken, WindowImeClient, WindowInputLifecycle,
     backend::{WindowSurfaceStamp, WindowSurfaceState},
 };
 use nara_input::{
@@ -24,6 +24,7 @@ pub(super) struct WindowInput {
     touches: BTreeMap<(DeviceId, u64), CapturedTouch>,
     native_ime: Option<ImeFocusToken>,
     direct_commit_armed: bool,
+    viewport: Option<crate::WindowViewportMetrics>,
     surface: Option<(WindowSurfaceStamp, WindowSurfaceState)>,
     #[cfg(target_arch = "wasm32")]
     pub(super) browser_capture: std::rc::Rc<std::cell::Cell<Option<PointerCaptureToken>>>,
@@ -98,6 +99,7 @@ impl WinitApp {
                 touches: BTreeMap::new(),
                 native_ime: None,
                 direct_commit_armed: false,
+                viewport: self.backend_windows.viewport_metrics(id),
                 surface,
                 #[cfg(target_arch = "wasm32")]
                 browser_capture: Default::default(),
@@ -112,7 +114,8 @@ impl WinitApp {
                 .backend_windows
                 .surface_lifecycle(id)
                 .map(|state| (state.stamp, state.state));
-            if current != input.surface {
+            let viewport = self.backend_windows.viewport_metrics(id);
+            if current != input.surface || viewport != input.viewport {
                 let binding = |surface: Option<(WindowSurfaceStamp, WindowSurfaceState)>| {
                     surface.map(|(stamp, _)| stamp.binding)
                 };
@@ -123,14 +126,65 @@ impl WinitApp {
                             WindowSurfaceState::SurfaceDetached | WindowSurfaceState::Closing
                         )
                     });
+                let reason = match current {
+                    Some((_, WindowSurfaceState::Closing)) => Reason::WindowClosing,
+                    _ if detached => Reason::SurfaceDetached,
+                    Some((_, WindowSurfaceState::ZeroExtent)) => Reason::ZeroExtent,
+                    _ => Reason::GeometryChanged,
+                };
+                let changed = viewport.filter(|m| {
+                    input.viewport.is_some_and(|old| {
+                        old.visible_rect != m.visible_rect
+                            || old.keyboard_mode != m.keyboard_mode
+                            || old.ime_occlusion != m.ime_occlusion
+                            || old.resolution.safe_area_insets != m.resolution.safe_area_insets
+                    })
+                });
                 input.surface = current;
-                invalidated.push((id, detached));
+                input.viewport = viewport;
+                invalidated.push((id, reason, changed));
             }
         }
-        for (id, detached) in invalidated {
-            self.cancel_pointer_capture(id)?;
-            if detached && !self.backend_windows.is_surface_target_active(id) {
-                self.invalidate_ime_composition(id)?;
+        for (id, reason, changed) in invalidated {
+            self.revoke_input(
+                id,
+                InputRevocation::new(reason, self.backend_windows.is_surface_target_active(id)),
+            )?;
+            if let Some(m) = changed {
+                let usable = m
+                    .usable_region(Default::default())
+                    .largest_rect()
+                    .unwrap_or_default();
+                let [logical_width, logical_height] = m.screen_rect().max.map(|v| v as f32);
+                self.submit_input(
+                    id,
+                    InputEdgeKind::Window(nara_input::InputWindowEvent::ViewportMetricsChanged {
+                        geometry_revision: m.geometry_revision,
+                        logical_width,
+                        logical_height,
+                        usable_min: usable.min.map(|v| v as f32),
+                        usable_max: usable.max.map(|v| v as f32),
+                    }),
+                )?;
+            }
+        }
+        Ok(())
+    }
+
+    pub(super) fn disconnect_device(&mut self, device: DeviceId) -> Result<(), AppRunError> {
+        for id in self.input_windows.keys().copied().collect::<Vec<_>>() {
+            let input = self.window_input_state(id);
+            let mouse = input.mouse.as_ref().is_some_and(|m| m.device == device);
+            let contacts = input
+                .touches
+                .extract_if(.., |(owner, _), _| *owner == device)
+                .map(|(_, c)| c)
+                .collect::<Vec<_>>();
+            if mouse {
+                self.revoke_input(id, InputRevocation::new(Reason::CaptureLost, true))?;
+            }
+            for touch in contacts {
+                self.submit_input(id, touch.edge(TouchPhase::Cancelled))?;
             }
         }
         Ok(())
@@ -238,19 +292,54 @@ impl WinitApp {
     }
 
     pub(super) fn cancel_pointer_capture(&mut self, id: WindowId) -> Result<bool, AppRunError> {
-        self.release_cursor_grab(id)?;
+        self.revoke_input(id, InputRevocation::new(Reason::GeometryChanged, true))
+    }
+
+    /// The event-loop borrow fences callbacks. Detach every token before sending
+    /// the first edge, including the DOM capture shared with deferred listeners.
+    pub(super) fn revoke_input(
+        &mut self,
+        id: WindowId,
+        plan: InputRevocation,
+    ) -> Result<bool, AppRunError> {
         let input = self.window_input_state(id);
-        let mouse_cancelled = input
-            .lifecycle
-            .capture()
-            .is_some_and(|token| input.release_mouse(token));
-        let touches = std::mem::take(&mut input.touches);
-        if mouse_cancelled {
+        let ime = plan.cancel_composition
+            && (input.native_ime.is_some() || input.lifecycle.composition().is_some());
+        if plan.cancel_composition {
+            input.native_ime = None;
+            input.direct_commit_armed = false;
+        }
+        let mouse = input.lifecycle.revoke_tokens(plan).is_some();
+        if plan.release_pointer {
+            input.mouse = None;
+            #[cfg(target_arch = "wasm32")]
+            input.browser_capture.set(None);
+        }
+        let touches = if plan.release_touches {
+            std::mem::take(&mut input.touches)
+        } else {
+            BTreeMap::new()
+        };
+        let cancelled = mouse || !touches.is_empty();
+        if mouse {
             self.submit_mouse_capture_lost(id)?;
         }
-        let cancelled = mouse_cancelled || !touches.is_empty();
         for touch in touches.into_values() {
             self.submit_input(id, touch.edge(TouchPhase::Cancelled))?;
+        }
+        if ime {
+            self.submit_input(id, InputEdgeKind::Ime(ImeEventKind::Disabled))?;
+        }
+        self.window_input_state(id)
+            .lifecycle
+            .finish_revocation(plan);
+        if plan.release_pointer {
+            self.release_cursor_grab(id)?;
+        }
+        if plan.invalidate_candidate
+            && let Some(controls) = self.window_controls.as_mut().filter(|c| c.id == id)
+        {
+            controls.invalidate_ime_area();
         }
         Ok(cancelled)
     }
@@ -261,15 +350,15 @@ impl WinitApp {
         id: WindowId,
         token: PointerCaptureToken,
     ) -> Result<bool, AppRunError> {
-        if !self
+        if self
             .input_windows
-            .get_mut(&id)
-            .is_some_and(|input| input.release_mouse(token))
+            .get(&id)
+            .and_then(|input| input.lifecycle.capture())
+            != Some(token)
         {
             return Ok(false);
         }
-        self.submit_mouse_capture_lost(id)?;
-        Ok(true)
+        self.revoke_input(id, InputRevocation::new(Reason::CaptureLost, true))
     }
 
     fn submit_mouse_capture_lost(&mut self, id: WindowId) -> Result<(), AppRunError> {
@@ -296,13 +385,7 @@ impl WinitApp {
     }
 
     pub(super) fn invalidate_ime_composition(&mut self, id: WindowId) -> Result<(), AppRunError> {
-        let input = self.window_input_state(id);
-        let enabled = input.native_ime.take().is_some() || input.lifecycle.composition().is_some();
-        input.direct_commit_armed = false;
-        input.lifecycle.invalidate_composition();
-        if enabled {
-            self.submit_input(id, InputEdgeKind::Ime(ImeEventKind::Disabled))?;
-        }
+        self.revoke_input(id, InputRevocation::new(Reason::ImeClientChanged, false))?;
         Ok(())
     }
 
@@ -333,7 +416,7 @@ impl WinitApp {
         if event == Ime::Disabled {
             return self.invalidate_ime_composition(id);
         }
-        if !self.accepts_native_ime(id) {
+        if !self.accepts_device_input(id) || !self.accepts_native_ime(id) {
             return Ok(());
         }
         let input = self.window_input_state(id);

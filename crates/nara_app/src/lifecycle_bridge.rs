@@ -86,6 +86,8 @@ pub enum LifecycleBridgeError {
 /// Closing seals admission but still permits draining and reporting audio retirement.
 #[derive(Resource, Default)]
 pub struct PlatformLifecycleBridge {
+    origin: Option<bevy_platform::time::Instant>,
+    last_observed_ms: u64,
     sequence: u64,
     closing: bool,
     platform: VecDeque<PlatformLifecycleFact>,
@@ -104,6 +106,18 @@ impl PlatformLifecycleBridge {
         Ok(())
     }
 
+    /// Host ingress uses monotonic time independent of the rebased simulation clocks.
+    pub fn push_platform_now(
+        &mut self,
+        kind: PlatformLifecycleKind,
+    ) -> Result<u64, LifecycleBridgeError> {
+        let elapsed = self
+            .origin
+            .get_or_insert_with(bevy_platform::time::Instant::now)
+            .elapsed();
+        self.push_platform(u64::try_from(elapsed.as_millis()).unwrap_or(u64::MAX), kind)
+    }
+
     pub fn push_platform(
         &mut self,
         observed_ms: u64,
@@ -112,6 +126,7 @@ impl PlatformLifecycleBridge {
         if self.closing {
             return Err(LifecycleBridgeError::Closing);
         }
+        let observed_ms = observed_ms.max(self.last_observed_ms);
         let sequence = self
             .sequence
             .checked_add(1)
@@ -124,6 +139,7 @@ impl PlatformLifecycleBridge {
                 kind,
             },
         )?;
+        self.last_observed_ms = observed_ms;
         self.sequence = sequence;
         self.closing = kind == PlatformLifecycleKind::Closing;
         Ok(sequence)

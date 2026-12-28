@@ -51,7 +51,7 @@ mod supervised;
 pub use supervised::SupervisedOffscreenRunner;
 
 /// An image-only frame built from one extraction snapshot, including its target dependencies.
-pub struct OffscreenFrame(RenderFrame);
+pub struct OffscreenFrame(RenderFrame, Option<nara_window::PresentationPermit>);
 
 impl OffscreenFrame {
     /// Resolves targets in dependency order, breaking ties by registration order.
@@ -63,7 +63,7 @@ impl OffscreenFrame {
     ) -> Result<Self, RenderFramePacketError> {
         let mut builder = RenderFrameBuilder::new(generation, frame_index, views);
         builder.add_image_targets(views.image_targets());
-        builder.build().map(Self)
+        builder.build().map(|frame| Self(frame, None))
     }
 
     fn capture_window(
@@ -80,7 +80,7 @@ impl OffscreenFrame {
         builder
             .build()?
             .with_window_backing(window.id, image)
-            .map(Self)
+            .map(|frame| Self(frame, None))
     }
 
     /// Submits the frame and returns its image leases. The caller owns GPU completion waits.
@@ -173,7 +173,7 @@ fn failed_offscreen_submission_keeps_committed_overrides_and_canvas() {
                     .unwrap(),
             );
         }
-        let frame = OffscreenFrame(builder.build().unwrap());
+        let frame = OffscreenFrame(builder.build().unwrap(), None);
         frame.finish(world, success);
         assert!(!frame.0.packets()[1].finish_submission(world, !success));
         frame.finish(world, !success);
@@ -759,7 +759,7 @@ impl OffscreenRunner {
                     OffscreenFrame::capture(views, index, generation).map_err(Into::into)
                 }
             });
-        let frame = match captured {
+        let mut frame = match captured {
             Ok(frame) => frame,
             Err(error) => {
                 self.runtime.with_driver_scope(|scope| {
@@ -776,6 +776,17 @@ impl OffscreenRunner {
                 return Err(error.into());
             }
         };
+        if let Some(backing) = &mut self.window {
+            match backing.acquire(&self.runtime, self.renderer.context().epoch().nonzero()) {
+                Ok(permit) => frame.1 = Some(permit),
+                Err(error) => {
+                    self.runtime.with_driver_scope(|scope| {
+                        scope.with_world_mut(|world| frame.finish(world, false))
+                    })?;
+                    return Err(error);
+                }
+            }
+        }
         match self
             .renderer
             .render_frame(self.runtime.world(), &frame.0, &[])
@@ -785,6 +796,9 @@ impl OffscreenRunner {
                 Ok((frame, output))
             }
             Err(error) => {
+                if let (Some(backing), Some(permit)) = (&mut self.window, frame.1) {
+                    backing.discard(permit);
+                }
                 self.runtime.with_driver_scope(|scope| {
                     scope.with_world_mut(|world| frame.finish(world, false))
                 })?;
@@ -821,12 +835,21 @@ impl OffscreenRunner {
             let current = backing.commit(
                 &mut self.runtime,
                 &mut self.renderer,
-                &frame.0,
+                &frame,
                 &output,
                 validated.is_ok(),
-            )?;
-            if !current && validated.is_ok() {
-                validated = Err(OffscreenRunnerError::WindowSuspended);
+            );
+            match current {
+                Err(error) => {
+                    if let Some(p) = frame.1 {
+                        backing.discard(p);
+                    }
+                    validated = Err(error);
+                }
+                Ok(false) if validated.is_ok() => {
+                    validated = Err(OffscreenRunnerError::WindowSuspended)
+                }
+                _ => {}
             }
         }
         let observation = self.runtime.with_driver_scope(|scope| {

@@ -1,0 +1,474 @@
+use super::*;
+use nara_dev_runtime::LifecycleTestHost;
+use nara_ecs::Messages;
+use nara_input::{
+    InputConsumptionOwner, InputCorrelationLedger, InputDisposition, InputDispositionReason,
+    InputEdge,
+};
+use serde_json::{Value, from_value, json};
+use std::sync::Arc;
+
+fn host() -> Session {
+    let mut app = App::new();
+    app.add_message::<InputEdge>().unwrap();
+    app.insert_resource(LifecycleTestHost::default()).unwrap();
+    Session::start(app)
+}
+fn input(kind: Value) -> TickInputEvent {
+    from_value(json!({"kind":kind})).unwrap()
+}
+fn call(id: &str, args: Value) -> RunOp {
+    RunOp::Action {
+        action_id: id.into(),
+        args: from_value(args).unwrap(),
+    }
+}
+fn rejected(s: &mut Session, op: RunOp) -> String {
+    let response = s.rpc(Request::Run(RunRequest {
+        lease_id: s.lease,
+        op,
+    }));
+    let Response::Error { code, .. } = response else {
+        panic!("{response:?}")
+    };
+    code
+}
+fn immediate(s: &mut Session, events: Vec<Value>) -> RunResponse {
+    let run = s.run(RunOp::Input {
+        inputs: events.into_iter().map(input).collect(),
+    });
+    assert!(
+        run.input_receipts
+            .iter()
+            .all(|r| r.accepted && !r.consumed_by_ui)
+    );
+    run
+}
+fn touch(kind: &str, incarnation: u64) -> Value {
+    let mut v = json!({"kind":kind,"window":1,"device":22,"contact":0,"incarnation":incarnation});
+    if kind != "touch_cancel" {
+        v["x"] = json!(1);
+        v["y"] = json!(2);
+    }
+    v
+}
+#[test]
+fn synthetic_lifecycle_incarnations_and_logical_geometry() {
+    let mut s = host();
+    immediate(
+        &mut s,
+        vec![touch("touch_start", 1), touch("touch_move", 1)],
+    );
+    for (id, args) in [
+        ("test.application_suspend", json!({})),
+        ("test.application_resume", json!({"elapsed_ms":604800000})),
+    ] {
+        let r = s.run(call(id, args));
+        assert!(r.action_receipts[0].ok);
+        assert!(r.replay_records.is_empty());
+    }
+    assert_eq!(
+        s.rt.resume_simulation_report().suspended_duration,
+        Duration::from_millis(604_800_000)
+    );
+    immediate(&mut s, vec![touch("touch_start", 2)]);
+    for kind in ["touch_end", "touch_cancel", "touch_move"] {
+        assert_eq!(
+            rejected(
+                &mut s,
+                RunOp::Input {
+                    inputs: vec![input(touch(kind, 1))]
+                }
+            ),
+            "invalid_synthetic_input"
+        );
+    }
+    immediate(
+        &mut s,
+        vec![
+            touch("touch_end", 2),
+            touch("touch_start", 3),
+            touch("touch_cancel", 3),
+        ],
+    );
+    let metrics = json!({"kind":"viewport_metrics_changed","window":1,"metrics":{"physical_width":800,"physical_height":600,"scale_factor":2.0,"safe_area_px":[1,2,3,4],"visible_rect":[0,0,400,300],"keyboard_mode":"hidden"}});
+    immediate(
+        &mut s,
+        vec![
+            json!({"kind":"window_blur","window":1}),
+            json!({"kind":"window_focus","window":1}),
+            json!({"kind":"ime_begin","window":1,"composition":1}),
+            metrics.clone(),
+            metrics.clone(),
+            json!({"kind":"ime_preedit","window":1,"composition":1,"text":"界","cursor":[0,3]}),
+            json!({"kind":"ime_commit","window":1,"composition":1,"text":"界"}),
+            json!({"kind":"ime_begin","window":1,"composition":2}),
+            json!({"kind":"ime_cancel","window":1,"composition":2}),
+            json!({"kind":"gamepad_connect","gamepad":12}),
+            json!({"kind":"gamepad_button","gamepad":12,"button":"South","pressed":true}),
+            json!({"kind":"gamepad_axis","gamepad":12,"axis":"LeftStickX","value":0.75}),
+            json!({"kind":"gamepad_disconnect","gamepad":12}),
+        ],
+    );
+    let v =
+        s.rt.world()
+            .resource::<nara_window::WindowViewportRegistry>()
+            .get(nara_window::WindowId::PRIMARY)
+            .unwrap();
+    assert_eq!(v.geometry_revision, 1);
+    assert_eq!(v.screen_rect().width(), 400.);
+    let mut invalid = metrics;
+    invalid["metrics"]["scale_factor"] = json!(0);
+    rejected(
+        &mut s,
+        RunOp::Input {
+            inputs: vec![input(invalid)],
+        },
+    );
+    let hist = s.observe(
+        ObserveView::Status,
+        from_value(json!({"causal":{"domain":"lifecycle","mode":"history","since":1},"limit":3}))
+            .unwrap(),
+    );
+    assert_eq!(
+        hist.data["lifecycle"]["history"].as_array().unwrap().len(),
+        3
+    );
+    assert!(hist.truncated);
+}
+#[test]
+fn batch_preflight_and_fault_dispatch_are_not_shadowable() {
+    let mut s = host();
+    s.mutate(|w| {
+        w.resource_mut::<DevRuntimeProviders>()
+            .set_action_handler(Arc::new(|_, index, tick, id, _| {
+                assert_eq!(id, "test.jump");
+                ActionReceipt {
+                    index,
+                    tick,
+                    action_id: id.into(),
+                    ok: true,
+                    error: None,
+                    value: None,
+                }
+            }))
+    });
+    for (name, args) in [
+        ("test.application_suspend", json!({})),
+        ("test.device_lost", json!({"unexpected":0})),
+        ("test.memory_pressure", json!({"level":"bogus"})),
+        ("test.surface_lost", json!({"window":22})),
+        ("test.application_resume", json!({"elapsed_ms":604800001})),
+    ] {
+        let op = RunOp::StepFixed {
+            ticks: 2,
+            inputs: vec![input(touch("touch_start", 1))],
+            actions: vec![
+                TickActionCall {
+                    tick_offset: 0,
+                    action_id: name.into(),
+                    args: from_value(args).unwrap(),
+                },
+                TickActionCall {
+                    tick_offset: 1,
+                    action_id: "test.jump".into(),
+                    args: Default::default(),
+                },
+            ],
+        };
+        rejected(&mut s, op);
+        assert!(s.rt.pending_control().is_none());
+        assert_eq!(s.rt.world().resource::<FixedTime>().tick(), 0);
+        assert!(s.rt.world().resource::<Messages<InputEdge>>().is_empty());
+    }
+    immediate(&mut s, vec![touch("touch_start", 1)]);
+    for (id, args) in [
+        ("test.surface_lost", json!({"window":1})),
+        ("test.device_lost", json!({})),
+        ("test.audio_interrupted", json!({})),
+        ("test.audio_resume", json!({})),
+        ("test.memory_pressure", json!({"level":"critical"})),
+    ] {
+        let run = s.run(call(id, args));
+        assert!(run.action_receipts[0].ok, "{run:?}");
+        assert!(run.replay_records.is_empty());
+        assert!(
+            from_value::<ReplayActionRecord>(json!({"tick":1,"order":0,"action_id":id,"args":{}}))
+                .is_err()
+        );
+    }
+    let r = s.run(call("test.jump", json!({})));
+    assert_eq!(r.replay_records[0].order, 0);
+    assert_eq!(r.replay_records[0].action_id, "test.jump");
+}
+#[test]
+fn bounded_synthetic_state_and_utf8_preflight() {
+    let mut s = host();
+    let mut h = LifecycleTestHost::default();
+    for id in 2..=16 {
+        assert!(h.add_window(id))
+    }
+    assert!(!h.add_window(17));
+    let inputs = (0..17)
+        .map(|id| input(json!({"kind":"gamepad_connect","gamepad":id})))
+        .collect();
+    rejected(&mut s, RunOp::Input { inputs });
+    let inputs = (0..17)
+        .map(|i| {
+            let mut v = touch("touch_start", i);
+            v["contact"] = json!(i);
+            input(v)
+        })
+        .collect();
+    rejected(&mut s, RunOp::Input { inputs });
+    for text in ["x".repeat(4097), "界".to_owned()] {
+        let inputs = vec![
+            input(json!({"kind":"ime_begin","window":1,"composition":1})),
+            input(
+                json!({"kind":"ime_preedit","window":1,"composition":1,"text":text,"cursor":[0,1]}),
+            ),
+        ];
+        rejected(&mut s, RunOp::Input { inputs });
+    }
+    assert!(s.rt.world().resource::<Messages<InputEdge>>().is_empty());
+}
+#[test]
+fn applied_receipt_resolves_all_correlated_edges() {
+    let mut app = App::new();
+    app.add_plugin(nara_input::InputPlugin).unwrap();
+    app.add_systems(
+        nara_app::FrameIntent,
+        |mut ledger: nara_ecs::ResMut<InputCorrelationLedger>,
+         links: nara_ecs::Res<nara_dev_runtime::providers::SyntheticInputCorrelations>| {
+            let id = links.for_message(0).unwrap();
+            assert_eq!(links.for_message(1), Some(id));
+            assert_eq!(ledger.records(id).count(), 2);
+            assert!(ledger.finalize(
+                id,
+                InputDisposition {
+                    owner: InputConsumptionOwner::Ui,
+                    reason: InputDispositionReason::Consumed
+                }
+            ));
+        },
+    )
+    .unwrap();
+    let mut s = Session::start(app);
+    let event = input(json!({"kind":"key_down","code":"KeyA","text":"a"}));
+    let r = s.run(RunOp::StepFixed {
+        ticks: 1,
+        inputs: vec![event],
+        actions: vec![],
+    });
+    assert!(r.input_receipts[0].consumed_by_ui);
+}
+
+const SECRETS: [&str; 8] = [
+    "password_113",
+    "preedit_113",
+    "commit_113",
+    "clipboard_113",
+    "key_113",
+    "debug_113",
+    "device_113",
+    "path_113",
+];
+fn assert_private(v: &impl serde::Serialize) {
+    let text = serde_json::to_string(v).unwrap();
+    for secret in SECRETS {
+        assert!(!text.contains(secret), "leaked {secret}");
+    }
+}
+#[test]
+fn causal_projection_precedes_event_receipt_and_response_storage() {
+    use nara_dev_protocol::events::{EventChannel, EventLevel};
+    let mut s = host();
+    s.mutate(|w|{
+        let mut p=w.resource_mut::<DevRuntimeProviders>();
+        for domain in [CausalDomain::Audio,CausalDomain::Ui,CausalDomain::Input,CausalDomain::Lifecycle]{
+            p.register_causal_view(domain,Arc::new(move |_,q,stamp|{
+                if q.filter.causal.as_ref().unwrap().target_id==Some(8){return Err(SECRETS.join(" "))}
+                let section=json!({"available":true,"password":SECRETS[0],"ime":{"preedit":SECRETS[1],"commit":SECRETS[2]},"clipboard":SECRETS[3],"key":SECRETS[4],"preview":SECRETS[5],"device":SECRETS[6],"path":SECRETS[7],"why":{"rect":[1,2,3,4],"generations":[4,5,6],"reason":12,"candidates":vec![json!({"rank":1,"node_id":200});80]},"history":vec![json!({"sequence":3});16]});
+                let data=match domain{CausalDomain::Input=>json!({"input":section}),CausalDomain::Lifecycle=>json!({"lifecycle":section}),_=>section};
+                Ok(ObserveResponse{stamp,view:q.view,total_items:80,truncated:false,data})
+            }));
+        }
+        for view in [ObserveView::Ui,ObserveView::Audio,ObserveView::Perf]{
+            p.register_observe_view(view,Arc::new(move |_,_,stamp|Ok(ObserveResponse{stamp,view,total_items:1,truncated:false,data:json!({"nodes":[{"key":SECRETS.join(" ")}],"players":[{"entity":SECRETS.join(" ")}],"debug":SECRETS})})));
+        }
+        p.add_event_drain(Arc::new(|_|vec![DevEventEnvelope{channel:EventChannel::Fret,level:EventLevel::Info,session_epoch:None,fixed_tick:None,frame_index:None,scene_revision:Some(SECRETS[7].into()),message:SECRETS.join(" "),code:Some(SECRETS[5].into()),data_json:Some(json!({"key":SECRETS,"count":3}).to_string())}]));
+        p.set_action_handler(Arc::new(|_,index,tick,_,_|ActionReceipt{index,tick,action_id:SECRETS[4].into(),ok:false,value:Some(json!({"debug":SECRETS})),error:Some(SECRETS.join(" "))}));
+    });
+    for (view, domain) in [
+        (ObserveView::Ui, "ui"),
+        (ObserveView::Audio, "audio"),
+        (ObserveView::Status, "input"),
+        (ObserveView::Status, "lifecycle"),
+        (ObserveView::Perf, "lifecycle"),
+        (ObserveView::Perf, "input"),
+    ] {
+        assert_private(&s.observe(view, Default::default()));
+        for (target_id, max_bytes) in [(7, 640), (7, 128), (8, 640)] {
+            let filter =
+                from_value(json!({"causal":{"domain":domain,"mode":"why","target_id":target_id}}))
+                    .unwrap();
+            let reply = s.rpc(Request::Observe(ObserveRequest {
+                view,
+                filter,
+                max_bytes: Some(max_bytes),
+                fence: None,
+            }));
+            assert_private(&reply);
+            if target_id == 8 {
+                assert!(matches!(reply,Response::Error{code,..} if code=="observe_failed"));
+                continue;
+            }
+            if max_bytes == 128 {
+                assert!(matches!(reply,Response::Error{code,..} if code=="budget_too_small"));
+                continue;
+            }
+            let Response::Observe(r) = reply else {
+                panic!("{reply:?}")
+            };
+            assert!(r.truncated);
+            assert_eq!(r.total_items, 80);
+            let section = r.data.get(domain).unwrap_or(&r.data);
+            assert_eq!(section["why"]["reason"], 12);
+            assert_eq!(section["why"]["rect"], json!([1, 2, 3, 4]));
+            assert_eq!(section["why"]["generations"], json!([4, 5, 6]));
+        }
+    }
+    assert_private(&s.observe(ObserveView::Snapshot, Default::default()));
+    assert_private(&immediate(
+        &mut s,
+        vec![
+            json!({"kind":"text","text":SECRETS.join(" ")}),
+            json!({"kind":"ime_begin","composition":1,"window":1}),
+            json!({"kind":"ime_preedit","composition":1,"window":1,"text":SECRETS[1]}),
+            json!({"kind":"ime_commit","composition":1,"window":1,"text":SECRETS[2]}),
+        ],
+    ));
+    assert_private(&s.run(call("game.error", json!({}))));
+    assert!(!s.events.is_empty());
+    assert_private(&s.events);
+}
+
+#[test]
+fn tagged_and_untagged_touches_cannot_alias_after_resume() {
+    let mut s = host();
+    let untagged = |kind| {
+        let mut v = touch(kind, 0);
+        v.as_object_mut().unwrap().remove("incarnation");
+        v
+    };
+    immediate(&mut s, vec![untagged("touch_start")]);
+    s.run(call("test.application_suspend", json!({})));
+    s.run(call("test.application_resume", json!({"elapsed_ms":1})));
+    rejected(
+        &mut s,
+        RunOp::Input {
+            inputs: vec![input(untagged("touch_start"))],
+        },
+    );
+    immediate(&mut s, vec![touch("touch_start", 1)]);
+    rejected(
+        &mut s,
+        RunOp::Input {
+            inputs: vec![input(untagged("touch_cancel"))],
+        },
+    );
+    immediate(&mut s, vec![touch("touch_cancel", 1)]);
+}
+
+#[test]
+fn scheduled_faults_do_not_consume_gameplay_order() {
+    let mut s = host();
+    s.mutate(|w| {
+        w.resource_mut::<DevRuntimeProviders>()
+            .set_action_handler(Arc::new(|_, index, tick, id, _| {
+                assert_eq!(id, "test.jump");
+                ActionReceipt {
+                    index,
+                    tick,
+                    action_id: id.into(),
+                    ok: true,
+                    error: None,
+                    value: None,
+                }
+            }))
+    });
+    let actions = [
+        "test.jump",
+        "test.audio_interrupted",
+        "test.audio_resume",
+        "test.jump",
+    ]
+    .map(|id| TickActionCall {
+        action_id: id.into(),
+        tick_offset: 0,
+        args: Default::default(),
+    });
+    let r = s.run(RunOp::StepUntil {
+        max_ticks: 2,
+        condition: StepUntilCondition::FixedTick { target: 1 },
+        inputs: vec![],
+        actions: actions.to_vec(),
+    });
+    assert_eq!(r.action_receipts.len(), 4);
+    assert_eq!(
+        r.replay_records
+            .iter()
+            .map(|a| (a.action_id.as_str(), a.order))
+            .collect::<Vec<_>>(),
+        [("test.jump", 0), ("test.jump", 1)]
+    );
+}
+
+#[test]
+fn typed_outer_world_snapshots_use_the_live_projection() {
+    let mut app = App::new();
+    app.insert_resource(nara_dev_runtime::providers::ObservedCausality {
+        input: Some((
+            nara_input::InputCausalSnapshot {
+                available: true,
+                binding_revision: nara_input::BindingRevision(17),
+                ..Default::default()
+            },
+            None,
+        )),
+        #[cfg(feature = "audio")]
+        audio: Some((
+            nara_audio::AudioCausalSnapshot {
+                available: true,
+                ..Default::default()
+            },
+            None,
+        )),
+        #[cfg(feature = "ui-inspect")]
+        ui: Some((
+            nara_ui::UiCausalSnapshot {
+                available: true,
+                ..Default::default()
+            },
+            None,
+        )),
+    })
+    .unwrap();
+    let mut s = Session::start(app);
+    let summary =
+        |domain| from_value(json!({"causal":{"domain":domain,"mode":"summary"}})).unwrap();
+    assert_eq!(
+        s.observe(ObserveView::Perf, summary("input")).data["input"]["binding_revision"],
+        17
+    );
+    #[cfg(feature = "audio")]
+    assert_eq!(
+        s.observe(ObserveView::Audio, summary("audio")).data["realtime"]["command_capacity"],
+        512
+    );
+    #[cfg(feature = "ui-inspect")]
+    assert_eq!(
+        s.observe(ObserveView::Ui, summary("ui")).data["ime"]["enabled"],
+        false
+    );
+}

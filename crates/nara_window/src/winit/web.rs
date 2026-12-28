@@ -72,6 +72,7 @@ pub(super) struct WebCanvas {
     window: web_sys::Window,
     document: Document,
     element: HtmlCanvasElement,
+    safe_area_probe: Option<Element>,
     created: bool,
     previous_tab_index: Option<String>,
     previous_touch_action: String,
@@ -117,7 +118,11 @@ impl WebCanvas {
         let previous_touch_action = style.get_property_value("touch-action").unwrap_or_default();
         let previous_visibility =
             (!visible).then(|| style.get_property_value("visibility").unwrap_or_default());
+        let safe_area_probe=document.create_element("div").ok().filter(|probe| {
+            probe.set_attribute("style","position:fixed;visibility:hidden;pointer-events:none;inset:0;padding:env(safe-area-inset-top,0px) env(safe-area-inset-right,0px) env(safe-area-inset-bottom,0px) env(safe-area-inset-left,0px)").is_ok() && body.append_child(probe).is_ok()
+        });
         let canvas = Self {
+            safe_area_probe,
             window,
             document,
             element,
@@ -211,6 +216,9 @@ impl WebCanvas {
 impl Drop for WebCanvas {
     fn drop(&mut self) {
         drop(self.input.take());
+        if let Some(probe) = self.safe_area_probe.take() {
+            probe.remove();
+        }
         if self.created {
             self.element.remove();
             return;
@@ -260,7 +268,8 @@ impl WinitApp {
         self.apply_focus_driver_event(id, focused)?;
         // Before the first ResizeObserver callback Winit reports a zero-sized canvas. Keep the
         // game's configured desktop dimensions from configuring WebGPU during that interval.
-        self.handle_mapped_window_event(id, WinitWindowEvent::Resized(native.inner_size()))
+        self.handle_mapped_window_event(id, WinitWindowEvent::Resized(native.inner_size()))?;
+        self.refresh_web_viewport(id)
     }
 
     pub(super) fn retire_web_window(&mut self, id: WindowId) {
@@ -324,7 +333,118 @@ impl WinitApp {
             canvas.redraw_pending = false;
             canvas.redraw_due = true;
         }
-        self.handle_mapped_window_event(id, event)
+        let geometry = matches!(
+            event,
+            WinitWindowEvent::Resized(_) | WinitWindowEvent::ScaleFactorChanged { .. }
+        );
+        self.handle_mapped_window_event(id, event)?;
+        if geometry {
+            self.refresh_web_viewport(id)?;
+        }
+        Ok(())
+    }
+
+    fn web_suspend(&mut self) -> Result<(), AppRunError> {
+        if !self.native_resumed {
+            return Ok(());
+        }
+        self.update_suspended_input()?;
+        if self.is_healthy_live() {
+            self.maintain_transition(Instant::now());
+        }
+        if let Some(canvas) = self.web_canvas.as_mut() {
+            canvas.redraw_pending = false;
+            canvas.redraw_due = false;
+        }
+        Ok(())
+    }
+
+    fn refresh_web_viewport(&mut self, id: WindowId) -> Result<(), AppRunError> {
+        use crate::{KeyboardOcclusionMode, WindowLogicalRect, WindowSafeAreaInsets};
+        let Some(canvas) = &self.web_canvas else {
+            return Ok(());
+        };
+        let Some(mut metrics) = self.backend_windows.viewport_metrics(id) else {
+            return Ok(());
+        };
+        let previous_insets = metrics.resolution.safe_area_insets;
+        let rect = canvas.element.get_bounding_client_rect();
+        let screen = metrics.screen_rect();
+        let visual = canvas.window.visual_viewport();
+        let [x, y, width, height] = if let Some(v) = &visual {
+            [v.offset_left(), v.offset_top(), v.width(), v.height()]
+        } else {
+            let Some(root) = canvas.document.document_element() else {
+                return Ok(());
+            };
+            [
+                0.,
+                0.,
+                f64::from(root.client_width()),
+                f64::from(root.client_height()),
+            ]
+        };
+        let sx = screen.width() / rect.width();
+        let sy = screen.height() / rect.height();
+        metrics.visible_rect = if rect.width() > 0. && rect.height() > 0. {
+            WindowLogicalRect::new(
+                [(x - rect.left()) * sx, (y - rect.top()) * sy],
+                [
+                    (x + width - rect.left()) * sx,
+                    (y + height - rect.top()) * sy,
+                ],
+            )
+            .map_err(|e| AppRunError::runner(e.to_string()))?
+            .intersect(screen)
+        } else {
+            WindowLogicalRect::default()
+        };
+        if let Some(probe) = &canvas.safe_area_probe
+            && let Ok(Some(style)) = canvas.window.get_computed_style(probe)
+            && sx.is_finite()
+            && sy.is_finite()
+        {
+            let padding = |name: &str| {
+                style
+                    .get_property_value(name)
+                    .ok()
+                    .and_then(|s| s.strip_suffix("px")?.parse::<f64>().ok())
+                    .unwrap_or_default()
+            };
+            let bounds = probe.get_bounding_client_rect();
+            let scale = metrics.resolution.scale_factor;
+            let px = |n: f64, factor: f64| (n.max(0.) * factor * scale) as f32;
+            if let Some(insets) = WindowSafeAreaInsets::new(
+                px(bounds.left() + padding("padding-left") - rect.left(), sx),
+                px(bounds.top() + padding("padding-top") - rect.top(), sy),
+                px(rect.right() - bounds.right() + padding("padding-right"), sx),
+                px(
+                    rect.bottom() - bounds.bottom() + padding("padding-bottom"),
+                    sy,
+                ),
+            ) {
+                metrics.resolution.safe_area_insets = insets;
+            }
+        }
+        metrics.keyboard_mode = if metrics.visible_rect != screen {
+            KeyboardOcclusionMode::Resized
+        } else {
+            KeyboardOcclusionMode::Unknown
+        };
+        metrics.ime_occlusion = None;
+        if self
+            .backend_windows
+            .update_viewport(id, metrics)
+            .map_err(|e| AppRunError::runner(e.to_string()))?
+        {
+            if metrics.resolution.safe_area_insets != previous_insets {
+                self.publish_window_resize(id, metrics.resolution)?;
+            }
+            self.sync_surface_input()?;
+            self.sync_window_ime()?;
+            self.request_frame();
+        }
+        Ok(())
     }
 
     fn service_web_boundary(&mut self, now: Instant) {
@@ -353,14 +473,20 @@ impl ApplicationHandler<WinitUserEvent> for WinitApp {
         if self.shutdown.is_started() {
             return;
         }
-        self.native_resumed = true;
-        for &id in &self.owned_window_ids {
-            self.backend_windows.set_surface_available(id, true);
-        }
-        self.last_frame = Instant::now();
+        self.set_native_resumed(true);
         self.request_frame();
         if let Err(error) = self.create_primary_window(event_loop) {
             self.record_primary_failure(error);
+            return;
+        }
+        if self
+            .web_canvas
+            .as_ref()
+            .is_some_and(|c| c.document.visibility_state() == web_sys::VisibilityState::Hidden)
+        {
+            if let Err(error) = self.web_suspend() {
+                self.record_primary_failure(error);
+            }
             return;
         }
         if let Some(id) = self.platform_windows.keys().next().copied()
@@ -373,25 +499,7 @@ impl ApplicationHandler<WinitUserEvent> for WinitApp {
     }
 
     fn suspended(&mut self, _event_loop: &ActiveEventLoop) {
-        for &id in &self.owned_window_ids {
-            self.backend_windows.set_surface_available(id, false);
-        }
-        if self.is_healthy_live() {
-            self.maintain_transition(Instant::now());
-        }
-        self.native_resumed = false;
-        if let Err(error) = self.cancel_owned_window_captures() {
-            self.record_primary_failure(error);
-        }
-        if let Some(canvas) = self.web_canvas.as_mut() {
-            canvas.redraw_pending = false;
-            canvas.redraw_due = false;
-        }
-        if self.is_healthy_live()
-            && let Some(id) = self.platform_windows.keys().next().copied()
-            && self.is_window_focused(id)
-            && let Err(error) = self.apply_focus_driver_event(id, false)
-        {
+        if let Err(error) = self.web_suspend() {
             self.record_primary_failure(error);
         }
     }
@@ -424,9 +532,15 @@ impl ApplicationHandler<WinitUserEvent> for WinitApp {
     fn device_event(
         &mut self,
         _event_loop: &ActiveEventLoop,
-        _device_id: WinitDeviceId,
+        device_id: WinitDeviceId,
         event: WinitDeviceEvent,
     ) {
+        if matches!(event, WinitDeviceEvent::Removed)
+            && let Err(error) = self.disconnect_device(device_id)
+        {
+            self.record_primary_failure(error);
+            return;
+        }
         if let WinitDeviceEvent::MouseMotion { delta: (dx, dy) } = event
             && let Err(error) = self.handle_device_mouse_motion(dx, dy)
         {
@@ -438,6 +552,21 @@ impl ApplicationHandler<WinitUserEvent> for WinitApp {
         match event {
             WinitUserEvent::MaintenanceWake(id) => {
                 self.handle_maintenance_wake(id);
+            }
+            WinitUserEvent::WebInput(id, WebInput::Activity(active))
+                if self.is_healthy_live() && self.platform_windows.contains_key(&id) =>
+            {
+                let result = if active {
+                    self.set_activity(true)
+                        .and_then(|()| self.sync_web_focus(id))
+                        .and_then(|()| self.refresh_web_viewport(id))
+                        .and_then(|()| self.sync_window_ime())
+                } else {
+                    self.web_suspend()
+                };
+                if let Err(error) = result {
+                    self.record_primary_failure(error);
+                }
             }
             WinitUserEvent::WebInput(id, input)
                 if self.native_resumed

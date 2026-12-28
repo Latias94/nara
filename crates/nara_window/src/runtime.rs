@@ -116,6 +116,54 @@ pub enum WindowDriverEventError {
     Target(#[from] backend::WindowTargetError),
 }
 
+/// Publish a complete host sample, including safe insets, visual viewport and
+/// keyboard frame. Native stamps are allocated under the backend operation lock.
+/// Logical windows use the registry's checked local revision instead.
+pub fn set_window_viewport(
+    world: &mut World,
+    id: WindowId,
+    metrics: crate::WindowViewportMetrics,
+) -> Result<bool, backend::WindowTargetError> {
+    use backend::WindowTargetError as Error;
+    let error = |error| Error::InvalidViewport {
+        window_id: id,
+        error,
+    };
+    metrics.validate().map_err(error)?;
+    let entity = world
+        .iter_entities()
+        .find(|e| e.get::<Window>().is_some_and(|w| w.id == id))
+        .map(|e| e.id())
+        .ok_or(Error::UnknownWindow { window_id: id })?;
+    let changed = if let Some(handles) = world
+        .get_resource::<backend::BackendWindowHandles>()
+        .filter(|h| h.is_registered(id))
+    {
+        let changed = handles.update_viewport(id, metrics)?;
+        let sample = handles
+            .viewport_metrics(id)
+            .ok_or(Error::UnknownWindow { window_id: id })?;
+        world
+            .get_resource_or_init::<crate::WindowViewportRegistry>()
+            .install_native(id, sample);
+        changed
+    } else {
+        let mut registry = world.get_resource_or_init::<crate::WindowViewportRegistry>();
+        let old = registry.get(id).map(|m| m.geometry_revision);
+        Some(registry.publish(id, metrics).map_err(error)?) != old
+    };
+    if changed {
+        let mut window = world.get_mut::<Window>(entity).unwrap();
+        if window.resolution != metrics.resolution {
+            window.resolution = metrics.resolution;
+        }
+        world
+            .entity_mut(entity)
+            .remove::<backend::PresentedWindowIme>();
+    }
+    Ok(changed)
+}
+
 /// Updates the component immediately and publishes changes at the next `First`.
 /// A full queue leaves the component unchanged. Hidden keyboards use the default
 /// inset, independently of the window's persistent safe area.
@@ -131,7 +179,7 @@ pub fn set_soft_keyboard_inset(
         .get_resource::<PendingSoftKeyboardInsetEvents>()
         .is_some_and(|pending| pending.0.len() >= MAX_PENDING_WINDOW_EVENTS);
     let mut query = world.query::<(&Window, &mut SoftKeyboardInset)>();
-    let (_, mut current) = query
+    let (window, current) = query
         .iter_mut(world)
         .find(|(window, _)| window.id == window_id)
         .ok_or(backend::WindowTargetError::UnknownWindow { window_id })?;
@@ -141,7 +189,45 @@ pub fn set_soft_keyboard_inset(
     if full {
         return Err(backend::WindowTargetError::KeyboardInsetQueueFull { window_id });
     }
-    *current = inset;
+    let resolution = window.resolution;
+    let mut metrics = world
+        .get_resource::<backend::BackendWindowHandles>()
+        .and_then(|h| h.viewport_metrics(window_id))
+        .or_else(|| {
+            world
+                .get_resource::<crate::WindowViewportRegistry>()?
+                .get(window_id)
+                .copied()
+        })
+        .unwrap_or(
+            crate::WindowViewportMetrics::from_resolution(resolution, 0).map_err(|error| {
+                backend::WindowTargetError::InvalidViewport { window_id, error }
+            })?,
+        );
+    let max = metrics.screen_rect().max;
+    let frame = inset.visible.then(|| {
+        inset.occluded_rect_logical.map_or_else(
+            || crate::WindowLogicalRect {
+                min: [0., max[1] - f64::from(inset.occluded_bottom_logical)],
+                max,
+            },
+            crate::WindowLogicalRect::from,
+        )
+    });
+    metrics = metrics.with_keyboard(
+        if inset.visible {
+            crate::KeyboardOcclusionMode::Overlay
+        } else {
+            crate::KeyboardOcclusionMode::Hidden
+        },
+        frame,
+    );
+    set_window_viewport(world, window_id, metrics)?;
+    *query
+        .iter_mut(world)
+        .find(|(window, _)| window.id == window_id)
+        .unwrap()
+        .1 = inset;
     world
         .get_resource_or_init::<PendingSoftKeyboardInsetEvents>()
         .0
@@ -165,10 +251,30 @@ pub fn apply_window_event(world: &mut World, event: &WindowEvent) {
     }
 
     let mut query = world.query::<&mut Window>();
-
+    let mut geometry = None;
     for mut window in query.iter_mut(world) {
         if window_event_changes_window(&window, event) {
+            let before = window.resolution;
             apply_window_event_to_window(&mut window, event);
+            if before != window.resolution {
+                geometry = Some(window.resolution);
+            }
+        }
+    }
+    // Logical windows may receive A -> B -> A between two extraction passes.
+    // Preserve each edge just as the native surface authority does.
+    if let Some(resolution) = geometry
+        && !world
+            .get_resource::<backend::BackendWindowHandles>()
+            .is_some_and(|h| h.is_registered(window_id))
+    {
+        let metrics = world
+            .get_resource::<crate::WindowViewportRegistry>()
+            .and_then(|r| r.get(window_id))
+            .map(|m| m.with_resolution(resolution))
+            .or_else(|| crate::WindowViewportMetrics::from_resolution(resolution, 0).ok());
+        if let Some(metrics) = metrics {
+            let _ = set_window_viewport(world, window_id, metrics);
         }
     }
 }
@@ -511,8 +617,12 @@ fn apply_pending_window_events(
     }
 }
 
-fn sync_viewports(windows: Query<&Window>, mut viewports: ResMut<crate::WindowViewportRegistry>) {
-    viewports.sync(&windows);
+fn sync_viewports(
+    handles: nara_ecs::Res<backend::BackendWindowHandles>,
+    windows: Query<&Window>,
+    mut viewports: ResMut<crate::WindowViewportRegistry>,
+) {
+    viewports.sync(&windows, &handles);
 }
 
 fn request_exit_for_uncancelled_close(
@@ -534,4 +644,4 @@ fn clear_window_frame_events(
 
 #[cfg(test)]
 #[path = "../tests/unit/runtime.rs"]
-mod tests;
+pub(crate) mod tests;

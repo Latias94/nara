@@ -394,6 +394,9 @@ impl WinitApp {
                 .is_some_and(|capture| capture.blocks_ime(InputWindowId::new(id.get())))
             && self.backend_windows.is_surface_target_active(id);
         let client_changed = self.sync_ime_client(id, client)?;
+        self.window_input_state(id)
+            .lifecycle
+            .set_candidate_rect(client, area.filter(|_| allowed).map(Into::into));
         let controls = self
             .window_controls
             .as_mut()
@@ -531,7 +534,7 @@ impl WinitApp {
     }
 
     pub(super) fn accepts_focused_input(&self, id: WindowId) -> bool {
-        self.is_window_focused(id) && !self.window_close_pending(id)
+        self.suspended_at.is_none() && self.is_window_focused(id) && !self.window_close_pending(id)
     }
 
     pub(super) fn window_close_pending(&self, id: WindowId) -> bool {

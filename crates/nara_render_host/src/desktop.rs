@@ -27,10 +27,10 @@ use nara_window::{
 
 #[cfg(feature = "render-diagnostics")]
 use nara_render_core::gpu::RenderDiagnostics;
+#[cfg(any(target_os = "windows", target_os = "linux"))]
+use nara_render_core::gpu::retire_on_worker_with;
 #[cfg(not(target_family = "wasm"))]
 use nara_render_core::gpu::{GpuProfilerConfig, PipelineCacheConfig, render_stats_enabled};
-#[cfg(any(target_os = "windows", target_os = "linux"))]
-use nara_render_core::gpu::{retire_on_worker, retire_on_worker_with};
 use nara_render_core::{
     Extent2d, ExtractedViews, RENDER_PLUGIN_ID, RenderFrame, RenderFrameBuilder, RenderFramePacket,
     RenderFramePacketError, RenderFrameTarget, RenderImage2d, RenderImagePacket, RenderTarget,
@@ -375,6 +375,7 @@ pub struct DesktopPresentationDriver {
     #[cfg(not(target_family = "wasm"))]
     stats: Option<PresentationStats>,
     device: DeviceLifecycle,
+    device_retry: RecoveryBudget,
     recovery_passes: Option<RenderPassRegistry>,
     #[cfg(any(target_os = "windows", target_os = "linux"))]
     surface_retirement: Option<std::sync::mpsc::Receiver<bool>>,
@@ -438,8 +439,41 @@ impl Drop for SurfaceRetirement {
     }
 }
 
+/// Tracks reconstruction only. Busy and timeout polls do not consume attempts.
+#[derive(Default)]
+struct RecoveryBudget {
+    attempts: usize,
+    deadline: Option<Instant>,
+    exhausted: bool,
+}
+impl RecoveryBudget {
+    fn fail(&mut self, domain: nara_window::RecoveryDomain, now: Instant) {
+        if self.deadline.is_some() || self.exhausted {
+            return;
+        }
+        self.deadline = domain
+            .delays_ms()
+            .get(self.attempts)
+            .and_then(|&ms| now.checked_add(Duration::from_millis(ms)));
+        self.exhausted = self.deadline.is_none();
+    }
+    fn ready(&self, now: Instant) -> bool {
+        !self.exhausted && self.deadline.is_none_or(|at| now >= at)
+    }
+    fn dispatch(&mut self) {
+        if self.deadline.take().is_some() {
+            self.attempts += 1;
+        }
+    }
+    fn confirmed(&mut self) {
+        *self = Self::default();
+    }
+}
+
 #[derive(Default)]
 struct SurfaceSlot {
+    recovery: RecoveryBudget,
+    blocked: bool,
     surface: Option<DesktopSurface>,
     resumed: Option<WindowSurfaceStamp>,
     retry: Option<SurfaceRetry>,
@@ -530,6 +564,20 @@ impl DesktopPresentationDriver {
             });
         }
         let mut redraw_targets = self.sync_surfaces(world, handles)?;
+        if self.device_retry.exhausted {
+            return Ok(WinitPresentationProgress::default());
+        }
+        if self.renderer.is_none() && self.device_retry.deadline.is_some() {
+            if !self.device_target_available() {
+                return Ok(WinitPresentationProgress::default());
+            }
+            if !self.device_retry.ready(now) {
+                return Ok(WinitPresentationProgress {
+                    next_wake: self.device_retry.deadline,
+                    ..Default::default()
+                });
+            }
+        }
         let mut gpu_freed = false;
         if let Some(renderer) = &mut self.renderer {
             let (redraw_all, targets) = renderer.context().callbacks().take_redraws();
@@ -578,7 +626,8 @@ impl DesktopPresentationDriver {
         } else if let Some(renderer) = &self.renderer {
             renderer.publish_telemetry(world);
         }
-        let next_wake = self.next_retry();
+        // An overdue but temporarily ineligible target must not hide a sibling timer.
+        let next_wake = self.retry_deadlines().filter(|at| *at > now).min();
         #[cfg(not(target_arch = "wasm32"))]
         let next_wake = if self
             .renderer
@@ -620,12 +669,25 @@ impl DesktopPresentationDriver {
         }
     }
 
+    fn device_target_available(&self) -> bool {
+        self.surfaces.is_empty() || self.surfaces.values().any(|slot| !slot.blocked)
+    }
+
     fn next_retry(&self) -> Option<Instant> {
+        self.retry_deadlines().min()
+    }
+
+    fn retry_deadlines(&self) -> impl Iterator<Item = Instant> + '_ {
         self.surfaces
             .values()
-            .filter_map(|slot| slot.retry.map(|retry| retry.at))
+            .filter(|slot| !slot.blocked && !slot.recovery.exhausted)
+            .filter_map(|slot| {
+                slot.recovery
+                    .deadline
+                    .or_else(|| slot.retry.map(|retry| retry.at))
+            })
+            .chain(self.device_retry.deadline)
             .chain(self.image_retries.values().map(|retry| retry.at))
-            .min()
     }
 
     fn defer_frame(
@@ -700,7 +762,8 @@ impl DesktopPresentationDriver {
                 slot.retry = None;
             }
         }
-        let new_frame = self.last_frame != Some(index);
+        let new_frame = self.last_frame != Some(index)
+            || self.device_retry.deadline.is_some_and(|at| now >= at);
         let image_packets: HashMap<_, _> = frame
             .packets()
             .iter()
@@ -771,6 +834,11 @@ impl DesktopPresentationDriver {
                 slot.retry = None;
                 continue;
             };
+            slot.blocked =
+                current.state != WindowSurfaceState::Ready && !handles.can_attach_surface(id);
+            if slot.blocked {
+                continue;
+            }
             let fresh = new_frame || changed.contains(&RenderTarget::Window(id));
             if !slot.take_attempt(
                 current.stamp,
@@ -785,11 +853,8 @@ impl DesktopPresentationDriver {
                     Ok(surface) => slot.surface = Some(surface),
                     Err(error) => {
                         record_surface_error(world, &error);
-                        slot.retry = handles.surface_lifecycle(id).and_then(|current| {
-                            (current.resolution == target.resolution)
-                                .then(|| SurfaceRetry::after_attempt(current.stamp, now))
-                                .flatten()
-                        });
+                        slot.recovery
+                            .fail(nara_window::RecoveryDomain::Surface, now);
                     }
                 }
             }
@@ -807,7 +872,7 @@ impl DesktopPresentationDriver {
         }
         #[cfg(target_arch = "wasm32")]
         let had_renderer = self.renderer.is_some();
-        if !self.ensure_renderer(world, instance, eligible.keys().next().copied())? {
+        if !self.ensure_renderer(world, instance, eligible.keys().next().copied(), now)? {
             return Ok(false);
         }
         #[cfg(target_arch = "wasm32")]
@@ -847,7 +912,7 @@ impl DesktopPresentationDriver {
         let mut reconfigure = Vec::new();
         let mut busy = Vec::new();
         let mut configured = Vec::new();
-        for (&id, &stamp) in &eligible {
+        for &id in eligible.keys() {
             let (target, packet) = packets[&id];
             let Some(slot) = self.surfaces.get_mut(&id) else {
                 continue;
@@ -869,15 +934,16 @@ impl DesktopPresentationDriver {
                 Err(error) => {
                     record_surface_error(world, &error);
                     detached.push(id);
-                    slot.retry = SurfaceRetry::after_attempt(stamp, now);
+                    slot.recovery
+                        .fail(nara_window::RecoveryDomain::Surface, now);
                 }
             }
         }
         let mut acquire_called = false;
         let mut acquire_errors = Vec::new();
         let mut image_retry_kind = RetryKind::Surface;
-        let submission = if configured.is_empty() && images.is_empty() {
-            None
+        let (rendered, acquired, prewarm) = if configured.is_empty() && images.is_empty() {
+            (None, Vec::new(), None)
         } else {
             let surfaces = &mut self.surfaces;
             let submission = renderer.render_desktop_frame(
@@ -902,16 +968,22 @@ impl DesktopPresentationDriver {
                         let Some(surface) = &mut slot.surface else {
                             continue;
                         };
-                        match surface.acquire_owned(&context, owner) {
+                        match surface.acquire_owned(&context, owner, stamp) {
                             Ok(SurfaceAcquisition::Ready(frame)) if frame.extent() == extent => {
                                 acquired.push((id, extent, frame));
                             }
                             Ok(SurfaceAcquisition::Ready(_)) => {
-                                slot.retry = SurfaceRetry::after_attempt(stamp, now);
+                                slot.recovery
+                                    .fail(nara_window::RecoveryDomain::Surface, now);
                                 invalidated.push(id);
                                 reconfigure.push(id);
                             }
-                            Ok(SurfaceAcquisition::Occluded | SurfaceAcquisition::Reconfigure) => {
+                            Ok(SurfaceAcquisition::Reconfigure) => {
+                                slot.recovery
+                                    .fail(nara_window::RecoveryDomain::Surface, now);
+                                invalidated.push(id);
+                            }
+                            Ok(SurfaceAcquisition::Occluded) => {
                                 slot.retry = SurfaceRetry::after_attempt(stamp, now);
                                 invalidated.push(id);
                             }
@@ -921,14 +993,16 @@ impl DesktopPresentationDriver {
                             }
                             Ok(SurfaceAcquisition::Skipped) => invalidated.push(id),
                             Ok(SurfaceAcquisition::Lost) => {
-                                slot.retry = SurfaceRetry::after_attempt(stamp, now);
+                                slot.recovery
+                                    .fail(nara_window::RecoveryDomain::Surface, now);
                                 detached.push(id);
                             }
                             Err(SurfaceError::Gpu(error)) => return Err(desktop_error(error)),
                             Err(error) => {
                                 acquire_errors
                                     .push((error.to_string(), classify_surface_error(&error)));
-                                slot.retry = SurfaceRetry::after_attempt(stamp, now);
+                                slot.recovery
+                                    .fail(nara_window::RecoveryDomain::Surface, now);
                                 detached.push(id);
                             }
                         }
@@ -936,15 +1010,11 @@ impl DesktopPresentationDriver {
                     Ok(acquired)
                 },
             )?;
-            Some(submission)
+            (submission.output, submission.acquired, submission.prewarm)
         };
         for (error, kind) in acquire_errors {
             record_error(world, error, kind);
         }
-        let (rendered, acquired, prewarm) = match submission {
-            Some(submission) => (submission.output, submission.acquired, submission.prewarm),
-            None => (None, Vec::new(), None),
-        };
         if let Some(report) = prewarm {
             debug_assert!(acquired.is_empty());
             drop((rendered, acquired));
@@ -953,6 +1023,7 @@ impl DesktopPresentationDriver {
             return Ok(false);
         }
         let mut retry_first_frame = false;
+        let mut confirmed = Vec::new();
         let mut presented = Vec::new();
         match (rendered, acquired) {
             (Some(Ok(output)), acquired) => {
@@ -992,7 +1063,11 @@ impl DesktopPresentationDriver {
                         }
                         outcome => {
                             renderer.passes_mut().discard_window_submission(id, stamp);
-                            reconfigure.push(id);
+                            // Only Vulkan needs the discard workaround for an
+                            // acquired texture rejected by the presentation fence.
+                            if context.adapter().get_info().backend == wgpu::Backend::Vulkan {
+                                reconfigure.push(id);
+                            }
                             match outcome {
                                 Ok(_) => invalidated.push(id),
                                 Err(WgpuRenderError::GpuBoundaryBusy) => busy.push(id),
@@ -1014,6 +1089,9 @@ impl DesktopPresentationDriver {
                         continue;
                     };
                     if handles.current_presentation(id) != Some(stamp) {
+                        renderer
+                            .passes_mut()
+                            .discard_window_submission(id, packet.presentation_stamp());
                         invalidated.push(id);
                         continue;
                     }
@@ -1048,6 +1126,8 @@ impl DesktopPresentationDriver {
                     observation.set_error(self.pending_registration_error.take());
                     observation.latest = Some(frame);
                     observation.windows.insert(id, frame);
+                    confirmed.push(id);
+                    self.device_retry.confirmed();
                     successes.push(RenderTarget::Window(id));
                     published = true;
                 }
@@ -1107,6 +1187,11 @@ impl DesktopPresentationDriver {
         };
         #[cfg(target_arch = "wasm32")]
         let image_retry_interval = SURFACE_RETRY_INTERVAL;
+        for id in confirmed {
+            if let Some(slot) = self.surfaces.get_mut(&id) {
+                slot.recovery.confirmed();
+            }
+        }
         if let Some(at) = now.checked_add(image_retry_interval) {
             for id in images {
                 let (packet, registration) = image_packets[&id];
@@ -1192,13 +1277,17 @@ impl DesktopPresentationDriver {
         world: &mut World,
         instance: wgpu::Instance,
         compatible_window: Option<WindowId>,
+        now: Instant,
     ) -> Result<bool, AppRunError> {
         if self.renderer.is_some() {
             return Ok(true);
         }
         #[cfg(target_arch = "wasm32")]
-        if let Some(result) = self.web.take_device() {
-            return self.install_renderer(world, result.map_err(desktop_error)?);
+        if let Some((epoch, result)) = self.web.take_device() {
+            if self.device.pending_request() != Some(epoch) {
+                return Ok(false);
+            }
+            return self.finish_device_request(world, result, now);
         }
         #[cfg(not(target_family = "wasm"))]
         let requirements = self.resolve_device_requirements(world);
@@ -1211,6 +1300,7 @@ impl DesktopPresentationDriver {
             self.startup = startup.clone();
         }
         self.startup.enter(StartupPhase::AdapterRequest);
+        self.device_retry.dispatch();
         let epoch = self.device.begin_request().map_err(desktop_error)?;
         let wake = self
             .wake
@@ -1253,10 +1343,36 @@ impl DesktopPresentationDriver {
                 requirements,
                 wake,
                 Some(&|| self.startup.enter(StartupPhase::DeviceRequest)),
-            ))
-            .map_err(desktop_error)?;
-            self.install_renderer(world, context)
+            ));
+            self.finish_device_request(world, context, now)
         }
+    }
+
+    fn finish_device_request(
+        &mut self,
+        world: &mut World,
+        result: Result<GpuContext, WgpuRenderError>,
+        now: Instant,
+    ) -> Result<bool, AppRunError> {
+        let error = match result {
+            Ok(context) if !context.is_lost() => return self.install_renderer(world, context),
+            Ok(_) => WgpuRenderError::DeviceLost,
+            Err(error) => error,
+        };
+        record_wgpu_error(world, &error);
+        if let Some(epoch) = self.device.pending_request() {
+            self.device.cancel_request(epoch);
+        }
+        // A subsequent adapter request creates a fresh instance. Never carry its
+        // predecessor's native surfaces into that request.
+        for slot in self.surfaces.values_mut() {
+            if let Some(surface) = slot.surface.take() {
+                surface.release().map_err(desktop_error)?;
+            }
+        }
+        self.device_retry
+            .fail(nara_window::RecoveryDomain::Gpu, now);
+        Ok(false)
     }
 
     fn install_renderer(
@@ -1392,9 +1508,24 @@ impl DesktopPresentationDriver {
             .collect();
         for id in stale {
             self.clear_display(world, handles, id);
+            // Viewport-only invalidation needs a fresh presentation even when
+            // the host is paused on the same extraction.
+            if handles
+                .surface_lifecycle(id)
+                .is_some_and(|c| c.state == WindowSurfaceState::Ready)
+            {
+                redraw.insert(RenderTarget::Window(id));
+            }
         }
         for (&id, slot) in &mut self.surfaces {
             let current = handles.surface_lifecycle(id);
+            let blocked = current.is_none_or(|c| {
+                c.state != WindowSurfaceState::Ready && !handles.can_attach_surface(id)
+            });
+            if slot.blocked && !blocked {
+                redraw.insert(RenderTarget::Window(id));
+            }
+            slot.blocked = blocked;
             if let Some(current) = current {
                 slot.expire_retry(current.stamp);
                 // Suspend and resume can both occur between two maintenance calls.
@@ -1459,35 +1590,42 @@ impl DesktopPresentationDriver {
         for window in windows {
             self.clear_display(world, handles, window);
         }
-        #[cfg(any(target_os = "windows", target_os = "linux"))]
-        {
-            let surfaces = std::mem::take(&mut self.surfaces);
-            if surfaces.values().any(|slot| slot.surface.is_some()) {
-                let (finished, receiver) = std::sync::mpsc::channel();
-                self.surface_retirement = Some(receiver);
-                let completion = SurfaceRetirement {
-                    finished,
-                    wake: self.wake.clone(),
-                };
-                retire_on_worker_with(move || {
-                    drop(surfaces);
-                    drop(completion);
-                    drop(context);
-                });
-            } else {
-                retire_on_worker(context);
-            }
-        }
-        #[cfg(not(any(target_os = "windows", target_os = "linux")))]
-        {
-            self.surfaces.clear();
-            drop(context);
-        }
         self.image_retries.clear();
         self.recovery_passes = self.renderer.take().map(|mut renderer| {
             renderer.passes_mut().revoke_image_presentations(world);
             renderer.retire_lost()
         });
+        #[cfg(any(target_os = "windows", target_os = "linux"))]
+        {
+            let surfaces: Vec<_> = self
+                .surfaces
+                .values_mut()
+                .filter_map(|slot| {
+                    slot.retry = None;
+                    slot.surface.take()
+                })
+                .collect();
+            // Device-only loss needs the same barrier as a surface cohort.
+            let (finished, receiver) = std::sync::mpsc::channel();
+            self.surface_retirement = Some(receiver);
+            let completion = SurfaceRetirement {
+                finished,
+                wake: self.wake.clone(),
+            };
+            retire_on_worker_with(move || {
+                drop(surfaces);
+                drop(context);
+                drop(completion);
+            });
+        }
+        #[cfg(not(any(target_os = "windows", target_os = "linux")))]
+        {
+            for slot in self.surfaces.values_mut() {
+                slot.surface = None;
+                slot.retry = None;
+            }
+            drop(context);
+        }
         world.insert_resource(GpuTelemetry::default());
         world.insert_resource(RenderShaderErrors::default());
         self.device.restart(epoch);
@@ -1515,8 +1653,13 @@ impl SurfaceSlot {
             self.retry = None;
             return false;
         }
-        let due = self.retry.map_or(fresh, |retry| now >= retry.at);
+        if !self.recovery.ready(now) {
+            return false;
+        }
+        let due =
+            self.recovery.deadline.is_some() || self.retry.map_or(fresh, |retry| now >= retry.at);
         if due {
+            self.recovery.dispatch();
             self.retry = None;
         }
         due
@@ -1542,14 +1685,19 @@ impl WinitPresentationDriver for DesktopPresentationDriver {
             return Ok(WinitPresentationProgress::default());
         }
         let generation = runtime.generation();
+        let active = !matches!(
+            runtime.simulation_availability(),
+            nara_app::SimulationAvailability::Closing | nara_app::SimulationAvailability::Suspended
+        );
         let outcome = runtime
             .with_driver_scope(|scope| {
                 let live = matches!(scope.state(), RuntimeState::Running | RuntimeState::Paused);
                 scope.with_world_mut(|world| {
-                    let mut progress = if live {
+                    let mut progress = if live && active {
                         self.maintain_frame(world, handles, generation, now)
                     } else {
-                        Ok(WinitPresentationProgress::default())
+                        self.sync_surfaces(world, handles)
+                            .map(|_| WinitPresentationProgress::default())
                     };
                     if live
                         && self
@@ -1558,13 +1706,18 @@ impl WinitPresentationDriver for DesktopPresentationDriver {
                             .is_some_and(|renderer| renderer.context().is_lost())
                     {
                         progress = self.recover_device(world, handles).map(|()| {
+                            self.device_retry
+                                .fail(nara_window::RecoveryDomain::Gpu, now);
                             WinitPresentationProgress {
-                                next_wake: Some(now),
+                                next_wake: self
+                                    .device_retry
+                                    .deadline
+                                    .filter(|_| live && active && self.device_target_available()),
                                 ..Default::default()
                             }
                         });
                     }
-                    if !live || progress.is_err() {
+                    if !live || !active || progress.is_err() {
                         self.detach_display(world, handles);
                     } else if let Some(renderer) = &mut self.renderer {
                         renderer.passes_mut().sync_window_input(world);

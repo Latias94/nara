@@ -4,17 +4,6 @@ use SessionRpcResponse as Response;
 use nara_app::{FixedTime, RuntimeTimeSettings};
 use serde_json::{Value, json};
 
-#[derive(serde::Serialize)]
-#[serde(rename_all = "snake_case")]
-enum CausalUnavailableReason {
-    ProviderUnavailable,
-}
-#[derive(serde::Serialize)]
-struct CausalUnavailable {
-    available: bool,
-    domain: CausalDomain,
-    reason: CausalUnavailableReason,
-}
 fn valid_causal(q: &ObserveRequest, c: &CausalObserveQuery) -> bool {
     let f = &q.filter;
     let compatible = matches!(
@@ -65,8 +54,8 @@ pub(super) fn scoped<R>(
     let outcome = runtime
         .with_driver_scope(|s| s.with_world_mut(f))
         .map_err(|e| error("runtime_scope", e))?;
-    if let Some(fault) = outcome.post_operation_fault {
-        return Err(Box::new(error("runtime_fault", format!("{fault:?}"))));
+    if outcome.post_operation_fault.is_some() {
+        return Err(Box::new(error("runtime_fault", "runtime operation failed")));
     }
     Ok(outcome.output)
 }
@@ -152,7 +141,7 @@ impl DevRuntimeHost {
                 let seq = frame.sequence;
                 let reply = match wire::decode_request(&frame) {
                     Ok(req) => self.dispatch(rt, seq, req),
-                    Err(e) => Some(error("invalid_request", e)),
+                    Err(_) => Some(error("invalid_request", "invalid session request")),
                 };
                 if let Some(reply) = reply {
                     self.respond(seq, reply)
@@ -201,6 +190,12 @@ impl DevRuntimeHost {
                         self.runtime_dropped_events = self.runtime_dropped_events.saturating_add(1);
                         continue;
                     }
+                    if event.message.len() >= nara_dev_protocol::dev_channel::MAX_DEV_PAYLOAD_BYTES
+                    {
+                        self.runtime_dropped_events = self.runtime_dropped_events.saturating_add(1);
+                        continue;
+                    }
+                    event.project_diagnostic();
                     event.session_epoch = Some(self.session_epoch);
                     event.fixed_tick.get_or_insert(stamp.fixed_tick);
                     event.frame_index.get_or_insert(stamp.frame_index);
@@ -280,11 +275,11 @@ impl DevRuntimeHost {
         Some(match req {
             R::Observe(_) => unreachable!(),
             R::Checkpoint(q) => self.checkpoint(rt, &q.op),
-            R::Run(q) if let Err(code) = crate::bindings::preflight_run(&q.op) => {
-                error(code, "development operation unavailable")
-            }
             R::Run(q) => match super::run::ActiveRun::new(seq, q.op, stamp) {
-                Ok(r) => {
+                Ok(mut r) => {
+                    if let Err(code) = r.preflight(rt, &self.synthetic) {
+                        return Some(error(code, "run preflight failed"));
+                    }
                     self.run = Some(r);
                     return None;
                 }
@@ -370,42 +365,63 @@ impl DevRuntimeHost {
         }
         let p = w.get_resource::<DevRuntimeProviders>();
         if let Some(query) = &q.filter.causal {
-            let response = if let Some(handler) = p.and_then(|p| p.causal_views.get(&query.domain))
-            {
-                let mut request = q.clone();
-                if query.mode == CausalMode::History {
-                    request.filter.limit.get_or_insert(8);
-                }
-                match handler(w, &request, stamp) {
-                    Ok(r) => r,
-                    Err(_) => return error("observe_failed", "causal provider failed"),
-                }
-            } else {
-                let absence = CausalUnavailable {
-                    available: false,
-                    domain: query.domain,
-                    reason: CausalUnavailableReason::ProviderUnavailable,
+            let mut response =
+                if let Some(handler) = p.and_then(|p| p.causal_views.get(&query.domain)) {
+                    let mut request = q.clone();
+                    if query.mode == CausalMode::History {
+                        request.filter.limit.get_or_insert(8);
+                    }
+                    match handler(w, &request, stamp) {
+                        Ok(r) => r,
+                        Err(_) => return error("observe_failed", "causal provider failed"),
+                    }
+                } else {
+                    crate::bindings::view::unavailable(q, stamp)
                 };
-                let data = match query.domain {
-                    CausalDomain::Input => json!({"input":absence}),
-                    CausalDomain::Lifecycle => json!({"lifecycle":absence}),
-                    CausalDomain::Audio | CausalDomain::Ui => json!(absence),
-                };
-                ObserveResponse {
-                    stamp,
-                    view: q.view,
-                    truncated: false,
-                    total_items: 0,
-                    data,
-                }
+            response.view = q.view;
+            response.stamp = stamp;
+            project_causal(&mut response.data);
+            let section = match query.domain {
+                CausalDomain::Input => response.data.get_mut("input"),
+                CausalDomain::Lifecycle => response.data.get_mut("lifecycle"),
+                _ => Some(&mut response.data),
             };
+            if let Some(section) = section.filter(|v| v.is_object()) {
+                if query.mode == CausalMode::History
+                    && let Some(history) = section.get_mut("history").and_then(Value::as_array_mut)
+                {
+                    if let Some(since) = query.since {
+                        history
+                            .retain(|row| row["sequence"].as_u64().is_none_or(|seq| seq > since));
+                    }
+                    let limit = q.filter.limit.unwrap_or(8);
+                    response.truncated |= history.len() > limit;
+                    history.truncate(limit);
+                }
+                if query.mode == CausalMode::Why && !section["why"].is_object() {
+                    section["why"] = crate::bindings::view::missing_target();
+                }
+                if query.mode == CausalMode::History
+                    && !section["history"].is_array()
+                    && section["available"] == true
+                {
+                    section["history"] = json!([]);
+                    section["reason"] = json!("history_unavailable");
+                }
+            }
             let limit = q
                 .max_bytes
                 .unwrap_or(DEFAULT_OBSERVE_SUMMARY_BYTES)
                 .min(MAX_OBSERVE_FOCUSED_BYTES) as usize;
-            let reply = Response::Observe(response);
-            if serde_json::to_vec(&reply).map_or(usize::MAX, |v| v.len()) > limit {
-                return error("budget_too_small", "causal envelope exceeds max_bytes");
+            let mut reply = Response::Observe(response);
+            while serde_json::to_vec(&reply).map_or(usize::MAX, |v| v.len()) > limit {
+                let Response::Observe(r) = &mut reply else {
+                    unreachable!()
+                };
+                r.truncated = true;
+                if !shrink_causal(&mut r.data) {
+                    return error("budget_too_small", "causal envelope exceeds max_bytes");
+                }
             }
             return reply;
         }
@@ -438,7 +454,7 @@ impl DevRuntimeHost {
                 if let Some(observer) = p.and_then(|p| p.replay_observer) {
                     match observer(w) {
                         Ok((digest, _)) => r.data["state_digest"] = json!(digest),
-                        Err(e) => return error("observe_failed", e),
+                        Err(_) => return error("observe_failed", "observation failed"),
                     }
                 }
                 for (view, key) in [
@@ -454,8 +470,14 @@ impl DevRuntimeHost {
                         request.filter.limit = (view != ObserveView::Perf).then_some(3);
                         if let Ok(sample) = f(w, &request, stamp) {
                             r.data[key] = match view {
-                                ObserveView::Perf => sample.data,
-                                ObserveView::Animation => sample.data["warnings"].clone(),
+                                ObserveView::Perf => {
+                                    let mut data = sample.data;
+                                    project_causal(&mut data);
+                                    data
+                                }
+                                ObserveView::Animation => {
+                                    json!(sample.data["warnings"].as_array().map_or(0, Vec::len))
+                                }
                                 _ => json!(sample.total_items),
                             }
                         }
@@ -475,6 +497,14 @@ impl DevRuntimeHost {
                 };
                 r = match sample {
                     Ok(r) => r,
+                    Err(_)
+                        if matches!(
+                            q.view,
+                            ObserveView::Ui | ObserveView::Perf | ObserveView::Audio
+                        ) =>
+                    {
+                        return error("observe_failed", "observation failed");
+                    }
                     Err(e) => return error("observe_failed", e),
                 };
                 // Descriptors stay discoverable even when this session cannot invoke them.
@@ -488,6 +518,12 @@ impl DevRuntimeHost {
                     ids.clear();
                 }
             }
+        }
+        if matches!(
+            q.view,
+            ObserveView::Ui | ObserveView::Audio | ObserveView::Perf
+        ) {
+            project_causal(&mut r.data);
         }
         bounded(
             r,
@@ -549,6 +585,9 @@ impl DevRuntimeHost {
         if matches!(result, Ok(S::Captured | S::Restored | S::Dropped)) {
             self.control_gen += 1;
         }
+        if matches!(result, Ok(S::Restored)) {
+            self.synthetic.revoke();
+        }
         let admission = admission(rt.rollback_admission());
         Response::Checkpoint(CheckpointResponse {
             stamp: self.stamp(rt.world()),
@@ -563,7 +602,7 @@ impl DevRuntimeHost {
 // Reduce the largest lists first, keeping the summary and original item count intact.
 fn shrink(v: &mut Value) -> bool {
     match v {
-        Value::Array(a) if !a.is_empty() => {
+        Value::Array(a) if !a.is_empty() && !a.iter().all(|v| v.is_number() || v.is_null()) => {
             a.truncate(a.len() / 2);
             true
         }

@@ -18,9 +18,21 @@ pub struct RuntimeFrameStatus {
 
 #[derive(Clone, Copy)]
 pub(crate) enum FrameDrive {
-    Elapsed { paused: bool },
-    Exact { step: Duration, count: NonZeroU32 },
-    DisplayBoundary { paused: bool },
+    Elapsed {
+        paused: bool,
+    },
+    BoundedResume {
+        delta: Duration,
+        remainder: ScaledTimeRemainder,
+        limit: u32,
+    },
+    Exact {
+        step: Duration,
+        count: NonZeroU32,
+    },
+    DisplayBoundary {
+        paused: bool,
+    },
 }
 
 pub(crate) struct FrameTime {
@@ -44,6 +56,17 @@ impl FrameTime {
         let mut fixed = *get::<FixedTime>(world)?;
         let clamped = real_delta.min(settings.max_delta);
         let (virtual_delta, steps, paused, exact_step) = match drive {
+            FrameDrive::BoundedResume {
+                delta,
+                remainder,
+                limit,
+            } => {
+                fixed.scaled_remainder = remainder;
+                let steps = fixed.start_limited_frame(delta, true, limit)?;
+                fixed.capped_this_frame =
+                    fixed.pending.as_nanos() / fixed.timestep.as_nanos() > u128::from(limit);
+                (delta, steps, false, None)
+            }
             FrameDrive::Exact { step, count } => {
                 if step.is_zero() {
                     return Err(FixedTimeError::ZeroStep.into());

@@ -1,6 +1,5 @@
 use std::sync::Arc;
 
-#[cfg(not(target_arch = "wasm32"))]
 use bevy_platform::time::Instant;
 use nara_app::{
     AppRunError, RuntimeDriverScope, RuntimeInstance, RuntimeState, RuntimeWorldAccessError,
@@ -55,11 +54,50 @@ impl WinitApp {
         self.with_driver_scope(|scope| Ok::<_, std::convert::Infallible>(write_input(scope, edge)))
     }
 
-    #[cfg(not(target_arch = "wasm32"))]
     pub(super) fn set_native_resumed(&mut self, resumed: bool) {
+        if let Err(error) = self.set_activity(resumed) {
+            self.record_primary_failure(error);
+        }
+    }
+
+    pub(super) fn set_activity(&mut self, resumed: bool) -> Result<(), AppRunError> {
+        use crate::PlatformLifecycleEvent as Activity;
+        if self.shutdown.is_started() || self.native_resumed == resumed {
+            return Ok(());
+        }
         self.native_resumed = resumed;
+        let now = Instant::now();
+        if resumed {
+            self.last_frame = now;
+            if let Some(at) = self.suspended_at.take() {
+                self.runtime
+                    .resume_simulation(now.saturating_duration_since(at))
+                    .map_err(|e| AppRunError::runner(e.to_string()))?;
+            }
+        } else {
+            self.suspended_at = Some(now);
+            self.runtime
+                .suspend_simulation()
+                .map_err(|e| AppRunError::runner(e.to_string()))?;
+            let mut ids = self.owned_window_ids.clone();
+            ids.extend(self.input_windows.keys().copied());
+            for id in &ids {
+                self.revoke_input(
+                    *id,
+                    crate::InputRevocation::new(
+                        crate::InputRevocationReason::ApplicationSuspend,
+                        false,
+                    ),
+                )?;
+            }
+            self.submit_input(
+                ids.first().copied().unwrap_or(WindowId::PRIMARY),
+                InputEdgeKind::Window(InputWindowEvent::ApplicationSuspended),
+            )?;
+        }
         for &id in &self.owned_window_ids {
             self.backend_windows.set_surface_available(id, resumed);
+            #[cfg(not(target_arch = "wasm32"))]
             if let Some(host) = self
                 .runtime
                 .world()
@@ -68,21 +106,38 @@ impl WinitApp {
                 host.0.resumed(id, resumed);
             }
         }
-        self.paused_frame_complete = false;
-        self.frame_requested = resumed && !self.shutdown.is_started();
-    }
-
-    pub(super) fn cancel_owned_window_captures(&mut self) -> Result<(), AppRunError> {
-        for id in self.owned_window_ids.iter().copied().collect::<Vec<_>>() {
-            self.cancel_pointer_capture(id)?;
+        if resumed {
+            for (&id, window) in &self.platform_windows {
+                if let Some(input) = self.input_windows.get_mut(&id) {
+                    input.lifecycle.set_focused(window.has_focus());
+                }
+            }
         }
+        if self
+            .runtime
+            .world()
+            .contains_resource::<crate::PlatformServiceState>()
+        {
+            self.with_driver_scope(|scope| {
+                scope.with_world_mut(|world| {
+                    crate::push_platform_lifecycle_event(
+                        world,
+                        if resumed {
+                            Activity::Resumed
+                        } else {
+                            Activity::Suspended
+                        },
+                    )
+                })
+            })?;
+        }
+        self.paused_frame_complete = false;
+        self.frame_requested = resumed;
         Ok(())
     }
 
-    #[cfg(not(target_arch = "wasm32"))]
     pub(super) fn update_suspended_input(&mut self) -> Result<(), AppRunError> {
-        self.set_native_resumed(false);
-        self.cancel_owned_window_captures()?;
+        self.set_activity(false)?;
         self.sync_surface_input()?;
         self.sync_window_ime()
     }
@@ -551,8 +606,10 @@ impl WinitApp {
         focused: bool,
     ) -> Result<(), AppRunError> {
         if !focused {
-            self.cancel_pointer_capture(window_id)?;
-            self.invalidate_ime_composition(window_id)?;
+            self.revoke_input(
+                window_id,
+                crate::InputRevocation::new(crate::InputRevocationReason::WindowBlur, false),
+            )?;
         }
         self.window_input_state(window_id)
             .lifecycle
@@ -631,7 +688,13 @@ impl ApplicationHandler<WinitUserEvent> for WinitApp {
     }
 
     fn resumed(&mut self, event_loop: &ActiveEventLoop) {
-        self.set_native_resumed(true);
+        if self.shutdown.is_started() {
+            return;
+        }
+        if let Err(error) = self.set_activity(true) {
+            self.fail(event_loop, error);
+            return;
+        }
         let result = if let Some(window_id) = self.platform_windows.keys().next().copied() {
             self.refresh_monitors(window_id)
         } else {
@@ -643,11 +706,11 @@ impl ApplicationHandler<WinitUserEvent> for WinitApp {
     }
 
     fn suspended(&mut self, event_loop: &ActiveEventLoop) {
-        for &id in &self.owned_window_ids {
-            self.backend_windows.set_surface_available(id, false);
+        if !self.native_resumed {
+            return;
         }
-        let presentation_failed = self.maintain_presentation(Instant::now());
         let input_result = self.update_suspended_input();
+        let presentation_failed = self.maintain_targets(Instant::now());
         if let Err(error) = input_result {
             self.fail(event_loop, error);
             return;
@@ -671,9 +734,15 @@ impl ApplicationHandler<WinitUserEvent> for WinitApp {
     fn device_event(
         &mut self,
         event_loop: &ActiveEventLoop,
-        _device_id: WinitDeviceId,
+        device_id: WinitDeviceId,
         event: WinitDeviceEvent,
     ) {
+        if matches!(event, WinitDeviceEvent::Removed)
+            && let Err(error) = self.disconnect_device(device_id)
+        {
+            self.fail(event_loop, error);
+            return;
+        }
         if let WinitDeviceEvent::MouseMotion { delta: (dx, dy) } = event
             && let Err(error) = self.handle_device_mouse_motion(dx, dy)
         {

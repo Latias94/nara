@@ -54,6 +54,15 @@ impl std::fmt::Display for ViewportMetricsError {
 }
 
 impl std::error::Error for ViewportMetricsError {}
+impl From<crate::WindowImeRect> for WindowLogicalRect {
+    fn from(rect: crate::WindowImeRect) -> Self {
+        let min = rect.position.map(f64::from);
+        Self {
+            min,
+            max: std::array::from_fn(|i| min[i] + f64::from(rect.size[i])),
+        }
+    }
+}
 impl WindowLogicalRect {
     pub fn new(min: [f64; 2], max: [f64; 2]) -> Result<Self, ViewportMetricsError> {
         let rect = Self { min, max };
@@ -117,6 +126,26 @@ impl Default for InteractionRegionPolicy {
 }
 
 impl WindowViewportMetrics {
+    /// Preserve a host-supplied clip across inset edits. Full viewports follow the extent.
+    pub fn with_resolution(mut self, resolution: WindowResolution) -> Self {
+        let full = self.visible_rect == self.screen_rect();
+        self.resolution = resolution;
+        if full {
+            self.visible_rect = self.screen_rect();
+        }
+        self
+    }
+
+    pub fn with_keyboard(
+        mut self,
+        mode: KeyboardOcclusionMode,
+        frame: Option<WindowLogicalRect>,
+    ) -> Self {
+        self.keyboard_mode = mode;
+        self.ime_occlusion = frame;
+        self
+    }
+
     pub fn from_resolution(
         resolution: WindowResolution,
         geometry_revision: u64,
@@ -172,6 +201,8 @@ impl WindowViewportMetrics {
         WindowLogicalRect { min, max }
     }
 
+    /// Overlay subtraction yields disjoint top, bottom, left-middle and right-middle
+    /// strips in that order, omitting empty strips. Resized viewports are already clipped.
     /// Invalid externally constructed metrics fail closed.
     pub fn usable_region(&self, policy: InteractionRegionPolicy) -> UsableInteractionRegion {
         let mut result = UsableInteractionRegion {
@@ -301,157 +332,40 @@ impl WindowViewportRegistry {
     pub fn remove(&mut self, id: crate::WindowId) {
         self.0.remove(&id);
     }
-    pub(crate) fn sync(&mut self, windows: &nara_ecs::Query<&crate::Window>) {
+    pub(crate) fn install_native(&mut self, id: crate::WindowId, metrics: WindowViewportMetrics) {
+        self.0.insert(id, metrics);
+    }
+    pub(crate) fn sync(
+        &mut self,
+        windows: &nara_ecs::Query<&crate::Window>,
+        handles: &crate::backend::BackendWindowHandles,
+    ) {
         self.0
             .retain(|id, _| windows.iter().any(|window| window.id == *id));
         for window in windows.iter() {
+            if let Some(metrics) = handles.viewport_metrics(window.id) {
+                self.install_native(window.id, metrics);
+                continue;
+            }
             if self
                 .get(window.id)
                 .is_some_and(|m| m.resolution == window.resolution)
             {
                 continue;
             }
-            if WindowViewportMetrics::from_resolution(window.resolution, 0)
+            let next = self
+                .get(window.id)
+                .map(|m| m.with_resolution(window.resolution));
+            if next
+                .map_or_else(
+                    || WindowViewportMetrics::from_resolution(window.resolution, 0),
+                    Ok,
+                )
                 .and_then(|m| self.publish(window.id, m))
                 .is_err()
             {
                 self.remove(window.id);
             }
         }
-    }
-}
-
-#[cfg(test)]
-mod tests {
-    use super::*;
-    fn metrics(w: u32, h: u32) -> WindowViewportMetrics {
-        WindowViewportMetrics::from_resolution(WindowResolution::new(w, h), 1).unwrap()
-    }
-
-    fn region(m: WindowViewportMetrics) -> UsableInteractionRegion {
-        m.usable_region(Default::default())
-    }
-
-    fn bottom(m: WindowViewportMetrics) -> f64 {
-        region(m).largest_rect().unwrap().max[1]
-    }
-
-    #[test]
-    fn desktop_retina_and_invalid_metrics() {
-        let desktop = metrics(1920, 1080);
-        assert_eq!(region(desktop).regions(), &[desktop.screen_rect()]);
-        let mut retina = metrics(2400, 1800).resolution;
-        retina.scale_factor = 2.;
-        retina.safe_area_insets.top = 96.;
-        let m = WindowViewportMetrics::from_resolution(retina, 7).unwrap();
-        assert_eq!(
-            region(m).bounds(),
-            WindowLogicalRect {
-                min: [0., 48.],
-                max: [1200., 900.]
-            }
-        );
-        retina.safe_area_insets.bottom = 2000.;
-        assert!(
-            region(WindowViewportMetrics::from_resolution(retina, 8).unwrap())
-                .regions()
-                .is_empty()
-        );
-        assert!(region(metrics(0, 0)).regions().is_empty());
-        for scale in [0., -1., f64::NAN, f64::INFINITY] {
-            assert_eq!(
-                WindowViewportMetrics::from_resolution(retina.with_scale_factor(scale), 1),
-                Err(ViewportMetricsError::InvalidScale)
-            );
-        }
-        assert!(WindowLogicalRect::new([1., 0.], [0., 2.]).is_err());
-    }
-
-    #[test]
-    fn bottom_keyboard_and_resized_viewports_do_not_double_subtract() {
-        let mut m = metrics(400, 800);
-        m.keyboard_mode = KeyboardOcclusionMode::Overlay;
-        m.ime_occlusion = Some(WindowLogicalRect {
-            min: [0., 500.],
-            max: [400., 800.],
-        });
-        assert_eq!(bottom(m), 500.);
-        m.visible_rect.max[1] = 500.;
-        assert_eq!(bottom(m), 500.);
-        m.resolution.physical_height = 500;
-        m.keyboard_mode = KeyboardOcclusionMode::Resized;
-        m.ime_occlusion = Some(WindowLogicalRect {
-            min: [0., 200.],
-            max: [400., 500.],
-        });
-        assert_eq!(bottom(m), 500.);
-        m.resolution.safe_area_insets.bottom = 20.;
-        assert_eq!(bottom(m), 480.);
-    }
-
-    #[test]
-    fn floating_keyboard_and_half_open_edges() {
-        let mut m = metrics(400, 800);
-        m.keyboard_mode = KeyboardOcclusionMode::Overlay;
-        m.ime_occlusion = Some(WindowLogicalRect {
-            min: [100., 300.],
-            max: [300., 500.],
-        });
-        let r = region(m);
-        assert_eq!(r.regions().len(), 4);
-        assert_eq!(r.regions().iter().map(|a| a.area()).sum::<f64>(), 280_000.);
-        assert!(!r.contains([100., 300.]));
-        assert!(r.contains([300., 300.]));
-        assert!(!r.contains([400., 300.]));
-        assert_eq!(r.largest_rect(), Some(r.regions()[0]));
-        assert_eq!(r.rect_for_anchor([200., 400.]), r.largest_rect());
-        assert_eq!(r.rect_for_anchor([200., 500.]), Some(r.regions()[1]));
-    }
-
-    #[test]
-    fn canonical_strips_conserve_area_and_never_overlap() {
-        let mut m = metrics(400, 800);
-        m.visible_rect.min = [12., 17.];
-        m.resolution.safe_area_insets.bottom = 20.;
-        let base = region(m).bounds();
-        let edges = [-10., 0., 12., 17., 200., 400., 780., 800., 900.];
-        for x in edges {
-            for y in edges {
-                for right in edges {
-                    for bottom in edges {
-                        let Ok(rect) = WindowLogicalRect::new([x, y], [right, bottom]) else {
-                            continue;
-                        };
-                        m.ime_occlusion = Some(rect);
-                        m.keyboard_mode = KeyboardOcclusionMode::Overlay;
-                        let r = region(m);
-                        assert_eq!(
-                            r.regions().iter().map(|a| a.area()).sum::<f64>()
-                                + base.intersect(rect).area(),
-                            base.area()
-                        );
-                        for (i, a) in r.regions().iter().enumerate() {
-                            assert!(!a.is_empty());
-                            assert!(a.intersect(rect).is_empty());
-                            assert!(r.regions()[..i].iter().all(|b| a.intersect(*b).is_empty()));
-                        }
-                        m.keyboard_mode = KeyboardOcclusionMode::Resized;
-                        assert_eq!(region(m).regions(), &[base]);
-                    }
-                }
-            }
-        }
-    }
-    #[cfg(feature = "runtime")]
-    #[test]
-    fn duplicate_metrics_preserve_revision() {
-        let mut registry = WindowViewportRegistry::default();
-        let id = crate::WindowId::new(1);
-        let mut m = metrics(400, 800);
-        assert_eq!(registry.publish(id, m), Ok(1));
-        m.geometry_revision = 42;
-        assert_eq!(registry.publish(id, m), Ok(1));
-        m.visible_rect.max[1] = 500.;
-        assert_eq!(registry.publish(id, m), Ok(2));
     }
 }

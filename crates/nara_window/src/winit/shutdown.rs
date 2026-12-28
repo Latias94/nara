@@ -127,6 +127,34 @@ impl WinitApp {
             WinitShutdownState::Complete => return EventLoopDirective::Exit,
             WinitShutdownState::Retiring => return self.poll_native_shutdown_transition(now),
             WinitShutdownState::Running => {
+                if self.is_healthy_live() {
+                    for id in self.input_windows.keys().copied().collect::<Vec<_>>() {
+                        if let Err(error) = self.revoke_input(
+                            id,
+                            crate::InputRevocation::new(
+                                crate::InputRevocationReason::WindowClosing,
+                                false,
+                            ),
+                        ) {
+                            self.record_primary_failure(error);
+                        }
+                    }
+                }
+                if self.is_healthy_live()
+                    && self
+                        .runtime
+                        .world()
+                        .contains_resource::<nara_app::PlatformLifecycleBridge>()
+                    && let Err(error) = self.with_driver_scope(|scope| {
+                        scope.with_world_mut(|world| {
+                            world
+                                .resource_mut::<nara_app::PlatformLifecycleBridge>()
+                                .push_platform_now(nara_app::PlatformLifecycleKind::Closing)
+                        })
+                    })
+                {
+                    self.record_primary_failure(error);
+                }
                 self.shutdown = WinitShutdownState::Retiring;
                 if let Err(error) = self.retire_window_controls() {
                     self.record_primary_failure(error);

@@ -1128,10 +1128,8 @@ fn paused_maintenance_coalesces_one_frame_without_gameplay() {
     runner.poll().unwrap();
     let inflight = status(&runner);
     assert_eq!(inflight.presented_frame, first.presented_frame);
-    assert_eq!(
-        inflight.submitted_frame,
-        first.presented_frame.map(|f| f + 1)
-    );
+    // Only confirmed submissions cross the supervised presentation boundary.
+    assert_eq!(inflight.submitted_frame, first.presented_frame);
     assert_eq!(inflight.renderer_generation, first.renderer_generation);
     while status(&runner).presented_frame == first.presented_frame {
         runner.poll().unwrap();
