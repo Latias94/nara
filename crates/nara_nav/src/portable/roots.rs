@@ -1,5 +1,5 @@
 use super::*;
-use crate::runtime::{History, PolicyEdit, Recipe, Runtime};
+use crate::runtime::{History, PolicyEdit, ProductSource, Recipe, RetainedRoot, Runtime};
 use hodox::{NavSnapshot, NavWorld, PortalChange, PortalDelta, PortalId, SurfacePoint};
 use hodox_cook::{CookedBundle, CookedTile, ProfileProduct, TileGridSpec, TileKey};
 
@@ -11,6 +11,26 @@ pub(super) struct Catalog<V, const D: usize> {
     bundles: BTreeMap<[u8; 32], Arc<CookedBundle<D>>>,
     installed: Option<Arc<CookedBundle<D>>>,
     grid: Option<TileGridSpec>,
+}
+impl<V, const D: usize> Catalog<V, D> {
+    fn register(&mut self, root: Arc<NavSnapshot<V>>, digest: Option<[u8; 32]>) {
+        self.indices.insert(Arc::as_ptr(&root), self.roots.len());
+        self.roots.push(root);
+        self.digests.push(digest);
+    }
+}
+// Extract the real decision roots without disturbing the caller's authority.
+// In v1 a staged entry reserves the next two catalog IDs for cancel and accept.
+// Policy edits and recipes reference those IDs just like ordinary roots.
+fn branches<V: SurfacePoint>(world: &mut NavWorld<V>) -> Result<Option<NavWorld<V>>> {
+    let Some(token) = world.provisional_token() else {
+        return Ok(None);
+    };
+    let mut next = fork(&world.capture());
+    let accept = next.provisional_token().ok_or(Invalid)?;
+    next.finalize_provisional(&accept).map_err(|_| Invalid)?;
+    world.cancel_provisional(&token).map_err(|_| Invalid)?;
+    Ok(Some(next))
 }
 impl Wire for PortalId {
     fn write(&self, w: &mut Writer) -> Result<()> {
@@ -55,18 +75,20 @@ fn assemble<V: SurfacePoint, const D: usize>(
     world: &NavWorld<V>,
     catalog: &Catalog<V, D>,
 ) -> Result<CookedBundle<D>> {
-    let mut bundle = catalog
-        .installed
-        .as_deref()
-        .cloned()
-        .unwrap_or_else(|| CookedBundle {
-            grid: catalog.grid.unwrap_or(crate::asset::SURFACE_GRID),
-            profiles: vec![],
-            tiles: Default::default(),
-            seams: Default::default(),
-            links: Default::default(),
-            debug_symbols: None,
-        });
+    // A template contributes authoring metadata only. Every product, including
+    // inactive variants, comes from the particular root being serialized.
+    let template = catalog.installed.as_deref();
+    let mut bundle = CookedBundle {
+        grid: template
+            .map(|b| b.grid)
+            .or(catalog.grid)
+            .unwrap_or(crate::asset::SURFACE_GRID),
+        profiles: template.map(|b| b.profiles.clone()).unwrap_or_default(),
+        tiles: Default::default(),
+        seams: template.map(|b| b.seams.clone()).unwrap_or_default(),
+        links: template.map(|b| b.links.clone()).unwrap_or_default(),
+        debug_symbols: None,
+    };
     let profile_key = |p: &ProfileProduct| {
         let a = p.profile;
         (
@@ -81,57 +103,59 @@ fn assemble<V: SurfacePoint, const D: usize>(
         .map(|(i, p)| (profile_key(p), i))
         .collect::<BTreeMap<_, _>>();
     let state = world.logical_state();
-    for root in std::iter::once(&state).chain(state.provisional.as_deref()) {
-        for (&(island, coord), tile) in &root.tiles {
-            for (variant, t) in std::iter::once((id::TileVariantId(0), &tile.package.base))
-                .chain(tile.package.variants.iter().map(|(&v, t)| (v, t)))
-            {
-                let key = TileKey {
-                    island,
-                    coord,
-                    variant,
-                };
-                if bundle.tiles.contains_key(&key) {
-                    continue;
-                }
-                let product = ProfileProduct {
-                    profile: t.profile(),
-                    wall_clearance: t.wall_convention(),
-                };
-                let index = *indices.entry(profile_key(&product)).or_insert_with(|| {
-                    bundle.profiles.push(product);
-                    bundle.profiles.len() - 1
-                });
-                let vertices = t
-                    .vertices()
-                    .iter()
-                    .map(|v| {
-                        let p = v.xyz();
-                        std::array::from_fn(|i| {
-                            if i == 0 {
-                                p.x
-                            } else if i == D - 1 {
-                                p.z
-                            } else {
-                                p.y
-                            }
-                        })
+    check(state.provisional.is_none())?;
+    for (&(island, coord), tile) in &state.tiles {
+        for (variant, t) in std::iter::once((id::TileVariantId(0), &tile.package.base))
+            .chain(tile.package.variants.iter().map(|(&v, t)| (v, t)))
+        {
+            let key = TileKey {
+                island,
+                coord,
+                variant,
+            };
+
+            let product = ProfileProduct {
+                profile: t.profile(),
+                wall_clearance: t.wall_convention(),
+            };
+            let index = *indices.entry(profile_key(&product)).or_insert_with(|| {
+                bundle.profiles.push(product);
+                bundle.profiles.len() - 1
+            });
+            let vertices = t
+                .vertices()
+                .iter()
+                .map(|v| {
+                    let p = v.xyz();
+                    std::array::from_fn(|i| {
+                        if i == 0 {
+                            p.x
+                        } else if i == D - 1 {
+                            p.z
+                        } else {
+                            p.y
+                        }
                     })
-                    .collect::<Vec<_>>();
-                bundle.tiles.insert(
-                    key,
-                    CookedTile {
-                        profile_index: index as u32,
-                        vertex_sources: (0..vertices.len() as u64).map(|i| i << 32 | i).collect(),
-                        vertices,
-                        triangles: t.triangles().to_vec(),
-                        areas: t.areas().to_vec(),
-                        area_costs: *t.cooked_costs(),
-                        logical_faces: t.logical_faces().to_vec(),
-                        sheets: t.sheets().to_vec(),
-                    },
-                );
-            }
+                })
+                .collect::<Vec<_>>();
+            let vertex_sources = template
+                .and_then(|b| b.tiles.get(&key))
+                .filter(|base| base.vertices == vertices && base.triangles == t.triangles())
+                .map(|base| base.vertex_sources.clone())
+                .unwrap_or_else(|| (0..vertices.len() as u64).map(|i| i << 32 | i).collect());
+            bundle.tiles.insert(
+                key,
+                CookedTile {
+                    profile_index: index as u32,
+                    vertex_sources,
+                    vertices,
+                    triangles: t.triangles().to_vec(),
+                    areas: t.areas().to_vec(),
+                    area_costs: *t.cooked_costs(),
+                    logical_faces: t.logical_faces().to_vec(),
+                    sheets: t.sheets().to_vec(),
+                },
+            );
         }
     }
     // Product order is canonical even when tiles arrived in a different order.
@@ -143,11 +167,22 @@ fn assemble<V: SurfacePoint, const D: usize>(
     for tile in bundle.tiles.values_mut() {
         tile.profile_index = remap[tile.profile_index as usize];
     }
-    bundle.debug_symbols = None;
     Ok(bundle)
 }
+fn charge_rebuild<const D: usize>(
+    budget: &mut BinaryBudget,
+    bundle: &CookedBundle<D>,
+) -> Result<()> {
+    // Product bytes are interned. Runtime geometry is rebuilt once per frame.
+    for tile in bundle.tiles.values() {
+        budget
+            .charge(tile.vertices.len() as u64 * 64 + tile.triangles.len() as u64 * 256)
+            .map_err(|_| Limit)?;
+    }
+    Ok(())
+}
 macro_rules! dimension {
-    ($v:ty,$d:literal,$field:ident,$export:ident,$restore:ident) => {
+    ($v:ty,$d:literal,$field:ident,$kind:ident,$export:ident,$restore:ident) => {
         impl Catalog<$v, $d> {
             fn checkpoint(
                 &self,
@@ -181,13 +216,16 @@ macro_rules! dimension {
                     return w.put(&state.obstacles);
                 }
                 let (bundle, cp) = w.tables.$field.checkpoint(world)?;
-                w.blob(&cp.encode()?)?;
+                let bytes = cp.encode()?;
+                PortableCheckpoint::decode_with_budget(&bytes, &mut w.budget)?;
+                w.blob(&bytes)?;
+                charge_rebuild(&mut w.budget, &bundle)?;
                 if let std::collections::btree_map::Entry::Vacant(entry) =
                     w.tables.$field.bundles.entry(cp.meta.bundle_digest)
                 {
                     let bytes = bundle.encode()?;
                     entry.insert(Arc::new(bundle));
-                    w.blob(&bytes)?;
+                    w.bundle::<$d>(&bytes)?;
                 }
                 Ok(())
             }
@@ -222,16 +260,7 @@ macro_rules! dimension {
                     r.tables.$field.bundles.insert(hash, Arc::new(bundle));
                 }
                 let bundle = &r.tables.$field.bundles[&hash];
-                // A reference still incurs reconstruction costs even when the product was interned.
-                r.budget
-                    .charge(
-                        bundle
-                            .tiles
-                            .values()
-                            .map(|t| t.vertices.len() as u64 * 64 + t.triangles.len() as u64 * 256)
-                            .sum(),
-                    )
-                    .map_err(|_| Limit)?;
+                charge_rebuild(&mut r.budget, bundle)?;
                 let world = hodox_cook::$restore(&cp, bundle)?;
                 Ok((world, Some(hash)))
             }
@@ -243,23 +272,18 @@ macro_rules! dimension {
                     return w.put(&i);
                 }
                 let i = c.roots.len();
-                c.indices.insert(Arc::as_ptr(self), i);
-                c.roots.push(self.clone());
+                c.register(self.clone(), None);
                 w.put(&i)?;
                 let mut world = fork(self);
                 // A replacement can reuse a tile address with different geometry. HODXCP
                 // indexes one bundle per frame, so encode each side against its own product.
-                let successor = if let Some(token) = world.provisional_token() {
-                    let state = world.logical_state().provisional.ok_or(Invalid)?;
-                    world.cancel_provisional(&token).map_err(|_| Invalid)?;
-                    Some(NavWorld::from_logical_state(*state).map_err(|_| Invalid)?)
-                } else {
-                    None
-                };
+                let successor = branches(&mut world)?;
                 Catalog::<$v, $d>::write_frame(w, &world)?;
                 w.put(&successor.is_some())?;
                 if let Some(next) = successor {
                     Catalog::<$v, $d>::write_frame(w, &next)?;
+                    w.tables.$field.register(world.capture(), None);
+                    w.tables.$field.register(next.capture(), None);
                 }
                 Ok(())
             }
@@ -272,22 +296,76 @@ macro_rules! dimension {
                 check(i == c.roots.len())?;
                 let (mut world, digest) = Catalog::<$v, $d>::read_frame(r)?;
                 if r.get()? {
-                    let (after, _) = Catalog::<$v, $d>::read_frame(r)?;
+                    let (after, after_digest) = Catalog::<$v, $d>::read_frame(r)?;
                     let mut state = world.logical_state();
                     state.provisional = Some(Box::new(after.logical_state()));
                     world = NavWorld::from_logical_state(state).map_err(|_| Invalid)?;
+                    let root = world.capture();
+                    let next = branches(&mut world)?.ok_or(Invalid)?;
+                    let c = &mut r.tables.$field;
+                    c.register(root.clone(), digest);
+                    c.register(world.capture(), digest);
+                    c.register(next.capture(), after_digest);
+                    return Ok(root);
                 }
                 let root = world.capture();
-                r.tables.$field.indices.insert(Arc::as_ptr(&root), i);
-                r.tables.$field.roots.push(root.clone());
-                r.tables.$field.digests.push(digest);
+                r.tables.$field.register(root.clone(), digest);
                 Ok(root)
             }
         }
         record!(hodox::IslandPose<$v>, translation, yaw_rad);
         record!(hodox::IslandRecord<$v>, incarnation, pose, pose_revision);
         record!(hodox::SurfaceLocation<$v>, key, point);
-        record!(Recipe<$v>, root, profile, start, goal, end, filter, partial);
+        impl Wire for RetainedRoot<$v> {
+            fn write(&self, w: &mut Writer) -> Result<()> {
+                let template = match &self.source {
+                    ProductSource::$kind(bundle) => Some(bundle.clone()),
+                    ProductSource::Dynamic => None,
+                    #[cfg(all(feature = "2d", feature = "3d"))]
+                    _ => return Err(Invalid),
+                };
+                let old = std::mem::replace(&mut w.tables.$field.installed, template);
+                let result = w.put(&self.root);
+                w.tables.$field.installed = old;
+                result
+            }
+            fn read(r: &mut Reader<'_>) -> Result<Self> {
+                let root = r.get::<Arc<NavSnapshot<$v>>>()?;
+                let c = &r.tables.$field;
+                let i = c.indices[&Arc::as_ptr(&root)];
+                let source = c.digests[i].map_or(ProductSource::Dynamic, |hash| {
+                    ProductSource::$kind(c.bundles[&hash].clone())
+                });
+                Ok(Self { root, source })
+            }
+        }
+        impl Wire for Recipe<$v> {
+            fn write(&self, w: &mut Writer) -> Result<()> {
+                w.put(&RetainedRoot {
+                    root: self.root.clone(),
+                    source: self.source.clone(),
+                })?;
+                w.put(&self.profile)?;
+                w.put(&self.start)?;
+                w.put(&self.goal)?;
+                w.put(&self.end)?;
+                w.put(&self.filter)?;
+                w.put(&self.partial)
+            }
+            fn read(r: &mut Reader<'_>) -> Result<Self> {
+                let RetainedRoot { root, source } = r.get()?;
+                Ok(Self {
+                    root,
+                    source,
+                    profile: r.get()?,
+                    start: r.get()?,
+                    goal: r.get()?,
+                    end: r.get()?,
+                    filter: r.get()?,
+                    partial: r.get()?,
+                })
+            }
+        }
         record!(PolicyEdit<$v>, tick, before, after, key, previous);
         record!(hodox::DynamicObstacle<$v>, min, max, padding, active);
         impl Runtime<$v> {
@@ -347,15 +425,21 @@ macro_rules! dimension {
                 }
                 Ok(())
             }
+            pub(crate) fn bound_product<'a>(
+                &self,
+                r: &'a Reader<'_>,
+            ) -> Result<Option<&'a CookedBundle<$d>>> {
+                let root = self.world.capture();
+                let c = &r.tables.$field;
+                let i = *c.indices.get(&Arc::as_ptr(&root)).ok_or(Invalid)?;
+                Ok(c.digests[i].map(|hash| c.bundles[&hash].as_ref()))
+            }
             pub(crate) fn verify_binding(
                 &self,
                 r: &Reader<'_>,
                 expected: Option<[u8; 32]>,
             ) -> Result<()> {
-                let root = self.world.capture();
-                let catalog = &r.tables.$field;
-                let i = *catalog.indices.get(&Arc::as_ptr(&root)).ok_or(Invalid)?;
-                if catalog.digests[i] != expected {
+                if self.bound_product(r)?.map(|b| b.digest()).transpose()? != expected {
                     return Err(Bundle);
                 }
                 Ok(())
@@ -398,13 +482,13 @@ macro_rules! dimension {
                     last = tick;
                     let changes = r.get()?;
                     let policies = r.get()?;
-                    let roots: Option<(Arc<NavSnapshot<$v>>, Arc<NavSnapshot<$v>>)> = r.get()?;
+                    let roots: Option<(RetainedRoot<$v>, RetainedRoot<$v>)> = r.get()?;
                     let edits = r.get::<Vec<(u8, PortalId)>>()?;
                     check(roots.is_some() != edits.is_empty())?;
                     let mut portals = Vec::new();
                     if let Some((a, b)) = &roots {
-                        let before = fork(a).view();
-                        let after = fork(b).view();
+                        let before = fork(&a.root).view();
+                        let after = fork(&b.root).view();
                         for (kind, key) in edits {
                             let old = || {
                                 before
@@ -468,6 +552,7 @@ dimension!(
     hodox::verim::DVec2,
     2,
     planar,
+    Planar,
     export_checkpoint_2d,
     restore_checkpoint_2d
 );
@@ -476,6 +561,7 @@ dimension!(
     hodox::verim::DVec3,
     3,
     spatial,
+    Spatial,
     export_checkpoint_3d,
     restore_checkpoint_3d
 );

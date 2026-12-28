@@ -698,7 +698,7 @@ mod portable {
     record!(Projection, position, face);
     impl Wire for TiledCorridor {
         fn write(&self, w: &mut Writer) -> Result<()> {
-            w.put(&self.faces.len())?;
+            w.count::<(FaceId, u64)>(self.faces.len())?;
             for (f, p) in &self.faces {
                 w.put(f)?;
                 w.publication(*p)?;

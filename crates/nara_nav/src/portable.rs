@@ -55,7 +55,20 @@ struct Indices {
     #[cfg(feature = "3d")]
     publications: HashMap<u64, usize>,
 }
+const MAX_ROWS: usize = 1 << 20;
+fn charge_rows(budget: &mut BinaryBudget, n: usize, bytes: usize) -> Result<()> {
+    if n > MAX_ROWS {
+        return Err(Limit);
+    }
+    budget
+        .charge((n as u64).checked_mul(bytes as u64).ok_or(Limit)?)
+        .map_err(|_| Limit)
+}
+fn charge_collection<T>(budget: &mut BinaryBudget, n: usize) -> Result<()> {
+    charge_rows(budget, n, size_of::<T>() + 32)
+}
 pub(crate) struct Writer {
+    pub(crate) budget: BinaryBudget,
     indices: Indices,
     out: Vec<u8>,
     tables: Tables,
@@ -67,6 +80,16 @@ pub(crate) struct Reader<'a> {
     pub(crate) budget: BinaryBudget,
 }
 impl Writer {
+    pub(crate) fn count<T>(&mut self, n: usize) -> Result<()> {
+        charge_collection::<T>(&mut self.budget, n)?;
+        self.put(&n)
+    }
+    // The embedded codec also charges internal allocations and validation work.
+    // Run its budgeted decoder on exactly the frames the reader will encounter.
+    pub(crate) fn bundle<const D: usize>(&mut self, bytes: &[u8]) -> Result<()> {
+        hodox_cook::CookedBundle::<D>::decode_with_budget(bytes, &mut self.budget)?;
+        self.blob(bytes)
+    }
     pub(crate) fn put(&mut self, v: &impl Wire) -> Result<()> {
         v.write(self)
     }
@@ -88,7 +111,7 @@ impl Writer {
             .iter()
             .filter_map(|(e, v)| Some((*self.ordinals.get(e)?, v)))
             .collect::<BTreeMap<_, _>>();
-        self.put(&rows.len())?;
+        self.count::<(usize, T)>(rows.len())?;
         for (i, v) in rows {
             self.put(&i)?;
             self.put(v)?;
@@ -109,16 +132,10 @@ impl<'a> Reader<'a> {
     }
     pub(crate) fn count<T>(&mut self) -> Result<usize> {
         let n = self.get::<usize>()?;
-        if n > 1 << 20 || n > self.input.len() {
+        if n > self.input.len() {
             return Err(Limit);
         }
-        self.budget
-            .charge(
-                (n as u64)
-                    .checked_mul((size_of::<T>() + 32) as u64)
-                    .ok_or(Limit)?,
-            )
-            .map_err(|_| Limit)?;
+        charge_collection::<T>(&mut self.budget, n)?;
         Ok(n)
     }
     pub(crate) fn rows<T: Wire>(&mut self) -> Result<HashMap<Entity, T>> {
@@ -245,7 +262,7 @@ macro_rules! sequence {
     ($t:ident) => {
         impl<T: Wire> Wire for $t<T> {
             fn write(&self, w: &mut Writer) -> Result<()> {
-                w.put(&self.len())?;
+                w.count::<T>(self.len())?;
                 for v in self {
                     w.put(v)?
                 }
@@ -261,7 +278,7 @@ sequence!(Vec);
 sequence!(VecDeque);
 impl<K: Wire + Ord, V: Wire> Wire for BTreeMap<K, V> {
     fn write(&self, w: &mut Writer) -> Result<()> {
-        w.put(&self.len())?;
+        w.count::<(K, V)>(self.len())?;
         for (k, v) in self {
             w.put(k)?;
             w.put(v)?
@@ -329,11 +346,19 @@ impl Wire for OffMeshLinkId {
 }
 impl From<hodox_cook::CookError> for PortableNavError {
     fn from(e: hodox_cook::CookError) -> Self {
-        Self::Cook(e)
+        use hodox::wire::WireError;
+        match e {
+            hodox_cook::CookError::Wire(
+                WireError::BudgetExhausted | WireError::PayloadTooLarge | WireError::Overflow,
+            ) => Limit,
+            _ => Self::Cook(e),
+        }
     }
 }
 impl Writer {
     fn new(entities: &[Entity], dimension: u8) -> Result<Self> {
+        let mut budget = BinaryBudget::default();
+        charge_rows(&mut budget, entities.len(), 64)?;
         let ordinals = entities
             .iter()
             .copied()
@@ -342,6 +367,7 @@ impl Writer {
             .collect::<HashMap<_, _>>();
         check(ordinals.len() == entities.len())?;
         let mut w = Self {
+            budget,
             out: SECTION_HEADER.to_vec(),
             tables: Tables::default(),
             indices: Default::default(),
@@ -353,6 +379,9 @@ impl Writer {
     }
     fn finish(mut self) -> Result<Vec<u8>> {
         self.bytes(blake3::hash(&self.out).as_bytes())?;
+        self.budget
+            .charge(self.out.len() as u64)
+            .map_err(|_| Limit)?;
         Ok(self.out)
     }
     fn resource<T: nara_ecs::Resource + Wire>(&mut self, world: &World) -> Result<()> {
@@ -373,7 +402,7 @@ impl Writer {
             .enumerate()
             .filter_map(|(i, &e)| Some((i, world.get::<T>(e)?)))
             .collect::<Vec<_>>();
-        self.put(&rows.len())?;
+        self.count::<(Entity, T)>(rows.len())?;
         for (i, v) in rows {
             self.put(&i)?;
             self.put(v)?
@@ -397,9 +426,7 @@ impl<'a> Reader<'a> {
             max_payload_bytes: limits.max_payload_bytes.min(safe.max_payload_bytes),
         });
         budget.charge(data.len() as u64).map_err(|_| Limit)?;
-        budget
-            .charge((entities.len() as u64).checked_mul(64).ok_or(Limit)?)
-            .map_err(|_| Limit)?;
+        charge_rows(&mut budget, entities.len(), 64)?;
         let (input, hash) = data
             .split_at_checked(data.len().checked_sub(32).ok_or(Invalid)?)
             .ok_or(Invalid)?;
@@ -429,7 +456,7 @@ impl<'a> Reader<'a> {
             .filter(|&e| w.get::<T>(e).is_some())
             .collect::<Vec<_>>()
             .into_iter();
-        for _ in 0..self.count::<T>()? {
+        for _ in 0..self.count::<(Entity, T)>()? {
             let e = self.get::<Entity>()?;
             check(actual.next() == Some(e))?;
             rows.push((e, self.get()?));
@@ -677,6 +704,95 @@ mod tests {
             writer.finish().unwrap()
         };
         assert_eq!(encode(false), encode(true));
+    }
+    #[test]
+    fn writer_and_reader_share_row_entity_and_cumulative_limits() {
+        let mut w = Writer::new(&[], 3).unwrap();
+        assert!(matches!(w.put(&vec![0u8; MAX_ROWS + 1]), Err(Limit)));
+        assert!(matches!(w.count::<(usize, u8)>(MAX_ROWS + 1), Err(Limit)));
+        let mut budget = BinaryBudget::default();
+        charge_rows(&mut budget, MAX_ROWS, 64).unwrap();
+        assert!(matches!(
+            charge_rows(&mut budget, MAX_ROWS + 1, 64),
+            Err(Limit)
+        ));
+        let values = vec![3u8; MAX_ROWS];
+        w.put(&values).unwrap();
+        let bytes = w.finish().unwrap();
+        let mut r = Reader::new(&bytes, &[], 3, Default::default()).unwrap();
+        assert_eq!(r.get::<Vec<u8>>().unwrap(), values);
+        let mut w = Writer::new(&[], 3).unwrap();
+        w.budget
+            .charge(BinaryLimits::default().max_total_bytes - 64)
+            .unwrap();
+        assert!(matches!(w.put(&vec![1u64; 2]), Err(Limit)));
+        #[cfg(feature = "2d")]
+        {
+            let entities = vec![Entity::PLACEHOLDER; MAX_ROWS + 1];
+            assert!(matches!(export_2d(&World::new(), &entities), Err(Limit)));
+            assert!(matches!(
+                Reader::new(&bytes, &entities, 3, Default::default()),
+                Err(Limit)
+            ));
+        }
+    }
+    #[test]
+    fn shared_product_charges_every_reconstruction_on_both_sides() {
+        let mesh = Arc::new(tiles(0.).next().unwrap().1.mesh().clone());
+        let a = NavMesh3dQuery::new(mesh.clone()).unwrap();
+        let b = NavMesh3dQuery::new(mesh).unwrap();
+        let mut w = Writer::new(&[], 3).unwrap();
+        a.write_host(&mut w).unwrap();
+        let first = w.budget.used();
+        b.write_host(&mut w).unwrap();
+        let work = w.budget.used();
+        assert!(work > first);
+        let data = w.finish().unwrap();
+        let total = work + data.len() as u64;
+        for limit in [total - 1, total] {
+            let limits = BinaryLimits {
+                max_total_bytes: limit,
+                ..Default::default()
+            };
+            let mut r = Reader::new(&data, &[], 3, limits).unwrap();
+            NavMesh3dQuery::read_host(&mut r, &a).unwrap();
+            let read = NavMesh3dQuery::read_host(&mut r, &b);
+            assert_eq!(read.is_ok(), limit == total);
+            let mut w = Writer::new(&[], 3).unwrap();
+            w.budget = BinaryBudget::new(limits);
+            a.write_host(&mut w).unwrap();
+            b.write_host(&mut w).unwrap();
+            assert_eq!(matches!(w.finish(), Err(Limit)), limit < total);
+        }
+    }
+    #[test]
+    fn dynamic_area_and_old_recipe_use_their_own_products() {
+        let make =
+            |y| NavMesh3dQuery::new(Arc::new(tiles(y).next().unwrap().1.mesh().clone())).unwrap();
+        let old = make(2.);
+        let path = old
+            .find_path(Vec3::new(1., 2., 1.), Vec3::new(6., 2., 6.), 0.)
+            .unwrap();
+        let mut q = make(0.);
+        q.set_triangle_area(0, NavAreaId(1)).unwrap();
+        let digest = q.world_digest();
+        let mut source = World::new();
+        source.insert_resource(q);
+        let mut agent = NavAgent3d::default();
+        agent.follow_path(path);
+        let e = source.spawn(agent).id();
+        let bytes = export_3d(&source, &[e]).unwrap();
+        let mut target = World::new();
+        target.insert_resource(make(0.));
+        let t = target.spawn(NavAgent3d::default()).id();
+        import_3d(&mut target, &[t], &bytes, Default::default()).unwrap();
+        assert_eq!(target.resource::<NavMesh3dQuery>().world_digest(), digest);
+        assert_eq!(bytes, export_3d(&target, &[t]).unwrap());
+        target.insert_resource(make(1.));
+        assert!(matches!(
+            import_3d(&mut target, &[t], &bytes, Default::default()),
+            Err(Bundle)
+        ));
     }
     #[test]
     fn import_rejects_nonportable_work_before_publication() {

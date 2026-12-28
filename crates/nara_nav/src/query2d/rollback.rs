@@ -29,6 +29,7 @@ impl NavMesh2dQuery {
         ) && self.origin_translation == other.origin_translation
             && self.ecs_carves == other.ecs_carves
             && Arc::ptr_eq(&self.publication, &other.publication)
+            && self.motions == other.motions
             && self.policies == other.policies
             && Arc::ptr_eq(&self.generation, &other.generation)
             && Arc::ptr_eq(&self.filter_revision, &other.filter_revision)
@@ -226,9 +227,15 @@ impl NavMesh2dQuery {
         check(q.declarations.values().all(|d| {
             crate::filter::valid_cost(d.spec.cost_multiplier) && d.spec.max_snap_distance >= 0.
         }))?;
-        q.runtime = runtime.clone();
-        q.reindex();
         q.runtime = runtime;
+        // Rebuild the host index through the live placement rules. A valid
+        // portable root already has those placements and effective policies.
+        let root = q.runtime.world.capture();
+        q.reindex_batch(&[]).ok_or(Invalid)?;
+        check(Arc::ptr_eq(&root, &q.runtime.world.capture()))?;
+        if let Some(asset) = q.mesh() {
+            q.runtime.history.source = crate::runtime::ProductSource::Planar(asset.shared_bundle());
+        }
         if let Some(asset) = q.mesh() {
             hodox_cook::export_checkpoint_2d(&q.runtime.world, asset.bundle())?;
             check(q.runtime.profile == asset.agent_profile())?;

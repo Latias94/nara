@@ -435,21 +435,22 @@ fn span([a, b]: [DVec3; 2]) -> Span {
 impl Product {
     // Select the peer's slot in height order before applying provenance filters.
     // A slot is local to its original edge, so coincident layers can differ.
-    fn candidates(&self, peer: BoundaryEdge, climb: f64, matches: &mut Vec<usize>) {
+    fn candidates(&self, peer: BoundaryEdge, profile: AgentProfile, matches: &mut Vec<usize>) {
         matches.clear();
         let [a, b] = peer.endpoints;
         let Some(layers) = self.layers.get(&span([b, a])) else {
             return;
         };
-        let delta = |&i: &usize| self.edges[i].0.endpoints[0].y - b.y;
-        let lo = layers.partition_point(|i| delta(i) < -climb);
-        let hi = layers.partition_point(|i| delta(i) <= climb);
-        matches.extend(
-            layers[lo..hi]
-                .iter()
-                .copied()
-                .filter(|&i| (self.edges[i].0.endpoints[1].y - a.y).abs() <= climb),
-        );
+        let climb = profile.max_climb();
+        // The linear difference can cross the admissible band even if both ends miss.
+        matches.extend(layers.iter().copied().filter(|&i| {
+            let edge = self.edges[i].0;
+            let [p, q] = edge.endpoints;
+            let (d0, d1) = (p.y - b.y, q.y - a.y);
+            d0.min(d1) <= climb
+                && d0.max(d1) >= -climb
+                && canonical_seam(peer, edge, 0).admits(profile)
+        }));
         let n = matches.len();
         if n > 1 {
             let mut rank = 0;
@@ -636,6 +637,18 @@ fn same_envelope(a: AgentProfile, b: AgentProfile) -> bool {
 fn edge_index(edge: BoundaryEdge) -> (u32, u8) {
     ((edge.edge / 3) as u32, (edge.edge % 3) as u8)
 }
+fn canonical_seam(a: BoundaryEdge, b: BoundaryEdge, border: u64) -> CanonicalSeam {
+    let [p, q] = b.endpoints;
+    let provenance = SeamProvenance::ExplicitBorderContract(border);
+    CanonicalSeam {
+        border,
+        interval: [0., 1.],
+        sheet: SurfaceSheetId(0),
+        provenance,
+        outgoing: heights(a.endpoints),
+        incoming: heights([q, p]),
+    }
+}
 fn heights([a, b]: [DVec3; 2]) -> SeamHeightProfile {
     SeamHeightProfile::new(vec![(0., a.y), (1., b.y)]).unwrap()
 }
@@ -782,18 +795,18 @@ impl TiledNavMesh3d {
                 let (local, remote) = (&products[&c], &products[&peer]);
                 reciprocal.clear();
                 for (j, &(b, _, _)) in remote.edges.iter().enumerate() {
-                    local.candidates(b, profile.max_climb(), &mut matches);
+                    local.candidates(b, profile, &mut matches);
                     // Both indices are visited in ascending order.
                     reciprocal.extend(matches.iter().map(|&i| (j, i)));
                 }
                 for (i, &(a, src, _)) in local.edges.iter().enumerate() {
-                    remote.candidates(a, profile.max_climb(), &mut matches);
+                    remote.candidates(a, profile, &mut matches);
                     for &j in &matches {
                         if reciprocal.binary_search(&(j, i)).is_err() {
                             continue;
                         }
                         let (b, dst, _) = remote.edges[j];
-                        let [p, q] = b.endpoints;
+
                         if let (Some(x), Some(y)) = (&input.source, &other.source)
                             && (!Arc::ptr_eq(&x.identity, &y.identity)
                                 || src != dst
@@ -804,27 +817,17 @@ impl TiledNavMesh3d {
                         // Matching above establishes source provenance. Fragment splitting
                         // assigns new local faces, so the resulting products share an explicit
                         // border contract, independent of the original mesh's parent IDs.
-                        let provenance = SeamProvenance::ExplicitBorderContract(next);
-                        let seam = CanonicalSeam {
-                            border: next,
-                            interval: [0., 1.],
-                            sheet: SurfaceSheetId(0),
-                            provenance,
-                            outgoing: heights(a.endpoints),
-                            incoming: heights([q, p]),
-                        };
-                        if seam.admits(profile) {
-                            tx.register_seam(SeamBinding {
-                                tile_a: c.into(),
-                                tile_b: peer.into(),
-                                edge_a: edge_index(a),
-                                edge_b: edge_index(b),
-                                seam,
-                            });
-                            next = next
-                                .checked_add(1)
-                                .ok_or(NavTileError::GenerationExhausted(c))?;
-                        }
+                        let seam = canonical_seam(a, b, next);
+                        tx.register_seam(SeamBinding {
+                            tile_a: c.into(),
+                            tile_b: peer.into(),
+                            edge_a: edge_index(a),
+                            edge_b: edge_index(b),
+                            seam,
+                        });
+                        next = next
+                            .checked_add(1)
+                            .ok_or(NavTileError::GenerationExhausted(c))?;
                     }
                 }
             }
@@ -864,16 +867,16 @@ mod portable {
     }
     impl Wire for Arc<NavMeshTile3d> {
         fn write(&self, w: &mut Writer) -> Result<()> {
-            w.blob(&self.mesh.encode_cooked())?;
+            w.bundle::<3>(&self.mesh.encode_cooked())?;
             w.put(&self.generation)?;
             w.publication(self.publication)?;
             w.put(&self.obstacle_revision)?;
             w.put(&self.clipped)?;
             w.put(&self.source)?;
-            w.put(&self.variants.len())?;
+            w.count::<NavMeshTile3d>(self.variants.len())?;
             for (k, v) in &self.variants {
                 w.put(&k.0)?;
-                w.blob(&v.mesh.encode_cooked())?;
+                w.bundle::<3>(&v.mesh.encode_cooked())?;
             }
             Ok(())
         }

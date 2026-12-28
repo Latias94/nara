@@ -258,7 +258,7 @@ impl NavMesh2dQuery {
         self.reindex_batch(&[]);
     }
 
-    fn reindex_batch(
+    pub(super) fn reindex_batch(
         &mut self,
         changes: &crate::traversal::MotionChanges<DVec2>,
     ) -> Option<std::collections::BTreeSet<OffMeshLinkId>> {
@@ -283,10 +283,9 @@ impl NavMesh2dQuery {
                 let ready = sample.map_or_else(|| motion.is_none_or(|m| m.ready), Option::is_some);
                 let last = sample
                     .copied()
-                    .unwrap_or_else(|| motion.and_then(|m| m.last));
-                let source = last
-                    .filter(|_| ready)
-                    .unwrap_or(declaration.source_endpoints);
+                    .flatten()
+                    .or_else(|| motion.and_then(|m| m.published));
+                let source = last.unwrap_or(declaration.source_endpoints);
                 let endpoints = source.map(|point| point + self.origin_translation);
                 let Some(&key) = self.runtime.ids.get(&id) else {
                     continue;
@@ -306,7 +305,7 @@ impl NavMesh2dQuery {
                 let policy =
                     crate::traversal::effective_policy(self.off_mesh_link_policy(id)?, admitted);
                 let view = self.view();
-                if admitted && last.is_some() {
+                if last.is_some() && (admitted || (!ready && sample.is_none())) {
                     let d = desc(spec, source);
                     if view.link(key).is_none_or(|l| l.desc != d) {
                         let anchor = |point| hodox::LinkAnchor2d::IslandLocal {
@@ -321,7 +320,9 @@ impl NavMesh2dQuery {
                             .max_snap_distance(d.max_snap_distance);
                         tx.upsert_anchored_link(key, anchored, policy.into());
                         dirty = true;
-                        links.insert(id, resolved?);
+                        if let Some(link) = resolved {
+                            links.insert(id, link);
+                        }
                         continue;
                     }
                 }
@@ -333,12 +334,15 @@ impl NavMesh2dQuery {
                 links.insert(id, link);
             }
             // Riders can still resolve a platform between docks. Keep a closed
-            // declaration for its incident faces without displacing a live dock.
+            // registration at the last published dock, independently of readiness.
             unavailable.sort_unstable();
             for id in unavailable {
                 let declaration = self.declarations[&id];
-                let endpoints = declaration
-                    .source_endpoints
+                let endpoints = self
+                    .motions
+                    .get(&id)
+                    .and_then(|m| m.published)
+                    .unwrap_or(declaration.source_endpoints)
                     .map(|p| p + self.origin_translation);
                 if let Ok(link) = self.resolve_live(mesh, declaration.spec, endpoints)
                     && budget.insert(link.key(), link.incident_faces()).is_ok()
@@ -421,7 +425,14 @@ impl NavMesh2dQuery {
             }
             self.declarations.insert(id, declaration);
             if let Some(&motion) = old.motions.get(&id) {
+                let motion = if matches.contains_key(&id) {
+                    motion.reloaded(self.motions.get(&id))
+                } else {
+                    motion
+                };
                 self.motions.insert(id, motion);
+            } else if let Some(motion) = self.motions.get_mut(&id) {
+                motion.revision += 1;
             }
             if let Some(&policy) = old.policies.get(&id) {
                 self.policies.insert(id, policy);

@@ -203,6 +203,10 @@ macro_rules! cooked_asset {
             pub fn bundle(&self) -> &CookedBundle<$d> {
                 &self.product.bundle
             }
+            #[cfg(feature = "rollback")]
+            pub(crate) fn shared_bundle(&self) -> Arc<CookedBundle<$d>> {
+                self.product.bundle.clone()
+            }
             /// BLAKE3 of the canonical frame without debug symbols.
             pub fn digest(&self) -> [u8; 32] {
                 self.product.digest

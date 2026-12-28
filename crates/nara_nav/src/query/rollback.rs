@@ -221,7 +221,7 @@ impl NavMesh3dQuery {
         w.put(&self.removal_ancestors)?;
         w.put(&self.carve_revision)?;
         w.put(&self.motions)?;
-        w.put(&self.gangplanks.len())?;
+        w.count::<island::Gangplank>(self.gangplanks.len())?;
         for (id, p) in &self.gangplanks {
             w.put(id)?;
             w.put(&p.settings)?;
@@ -260,18 +260,13 @@ impl NavMesh3dQuery {
         }
         let mut q = candidate.clone();
         let runtime = crate::runtime::Runtime::<hodox::verim::DVec3>::read_root(r)?;
-        let expected = candidate
-            .mesh()
-            .map(|_| {
-                candidate
-                    .portable_checkpoint()
-                    .map(|c| c.meta.bundle_digest)
-            })
-            .transpose()?;
-        runtime.verify_binding(r, expected)?;
         q.set_source_to_local(r.get()?);
         check(*runtime.world.view().origin() == to_h(-q.source_to_local))?;
         q.runtime = runtime;
+        if let Some(asset) = q.mesh() {
+            q.runtime.history.source =
+                crate::runtime::ProductSource::Spatial(asset.shared_bundle());
+        }
         q.filter = r.get()?;
         q.revision = r.get()?;
         q.removal_revision = r.get()?;
@@ -292,10 +287,14 @@ impl NavMesh3dQuery {
                     && settings.min_dwell_ticks > 0
                     && since <= q.runtime.history.tick
                     && q.motions.contains_key(&id)
-                    && q.runtime
-                        .ids
-                        .get(&id)
-                        .is_some_and(|&k| q.view().policy(k) == Some(gate.policy().into())),
+                    && q.runtime.ids.get(&id).is_some_and(|&k| {
+                        let ready = q.view().link(k).is_some();
+                        q.motions[&id].ready == ready
+                            && q.view().policy(k)
+                                == Some(
+                                    crate::traversal::effective_policy(gate.policy(), ready).into(),
+                                )
+                    }),
             )?;
             check(
                 q.gangplanks
@@ -333,13 +332,45 @@ impl NavMesh3dQuery {
             s.links.unavailable = r.get::<Vec<_>>()?.into_iter().collect();
             check(
                 s.links.entries.len() + q.gangplanks.len() == q.runtime.ids.len()
+                    && q.gangplanks.iter().all(|(id, p)| {
+                        !s.links.entries.contains_key(id)
+                            && s.links.policies.get(id).copied().unwrap_or_default()
+                                == p.gate.policy()
+                            && s.links.unavailable.contains(id) != q.motions[id].ready
+                    })
                     && s.links
                         .policies
                         .keys()
+                        .chain(s.links.unavailable.iter())
                         .chain(q.motions.keys())
                         .all(|k| q.runtime.ids.contains_key(k)),
             )?;
-            q.portable_checkpoint()?;
+            // The header binds the installed source. Verify its immutable geometry
+            // separately from the per-root product and its runtime area overrides.
+            let product = q.runtime.bound_product(r)?.ok_or(Bundle)?;
+            let installed = s.asset.bundle();
+            let mut areas = s.areas.iter();
+            for (key, source) in &installed.tiles {
+                let actual = product.tiles.get(key).ok_or(Bundle)?;
+                let mut expected = source.clone();
+                if key.variant.0 == 0 {
+                    for area in &mut expected.areas {
+                        *area = hodox::filter::NavAreaId::new(areas.next().ok_or(Invalid)?.0)
+                            .ok_or(Invalid)?;
+                    }
+                }
+                // Extra islands may have contributed profiles to the sorted table.
+                expected.profile_index = actual.profile_index;
+                if actual != &expected
+                    || product.profiles[actual.profile_index as usize]
+                        != installed.profiles[source.profile_index as usize]
+                {
+                    return Err(Bundle);
+                }
+            }
+            check(areas.next().is_none())?;
+        } else {
+            q.runtime.verify_binding(r, None)?;
         }
         Ok(q)
     }

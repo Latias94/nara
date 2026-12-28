@@ -49,21 +49,24 @@ impl NavMesh3dQuery {
         server: &AssetServer,
         assets: &Assets<NavMesh3dAsset>,
     ) -> bool {
-        let Some(binding) = &mut self.binding else {
+        let Some(mut binding) = self.binding.take() else {
             return false;
         };
-        let (changed, candidate) = binding.poll(server, assets, Self::new);
-        if let Some(mut candidate) = candidate {
+        let (changed, candidate) = binding.poll(server, assets, |asset| {
+            let mut candidate = Self::new(asset)?;
             candidate.runtime.record_mount(&self.runtime);
             candidate.filter = self.filter.clone();
             candidate.set_source_to_local(self.source_to_local);
             if let Some(surface) = &self.surface {
-                candidate.restore_links(self);
+                candidate.restore_links(self)?;
                 candidate.set_carves(surface.carves.clone());
             }
-            candidate.binding = self.binding.take();
+            Ok(candidate)
+        });
+        if let Some(candidate) = candidate {
             *self = candidate;
         }
+        self.binding = Some(binding);
         changed
     }
 }

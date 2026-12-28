@@ -808,3 +808,32 @@ fn profile_is_transactional_and_prepared_edges_rebase_before_acceptance() {
         tile(EAST, 0.).mesh().agent_profile().radius()
     );
 }
+
+#[test]
+fn empty_rebake_keeps_region_zero_until_explicit_retirement() {
+    let owner = hodox::TileOwner {
+        region: 0,
+        instance: 42,
+        generation: 7,
+    };
+    let mut grid = TiledNavMesh3d::default();
+    grid.prepare_batch([(WEST, tile(WEST, 0.))], owner).unwrap();
+    grid.decide_batch(true).unwrap();
+    let ticket = grid.mark_dirty(WEST).unwrap();
+    assert!(grid.publish_dirty_tile(WEST, &ticket, None).unwrap());
+    #[cfg(feature = "rollback")]
+    let mut grid = {
+        let mut world = nara_ecs::World::new();
+        world.insert_resource(grid);
+        let data = crate::portable::export_3d(&world, &[]).unwrap();
+        crate::portable::import_3d(&mut world, &[], &data, Default::default()).unwrap();
+        world.remove_resource::<TiledNavMesh3d>().unwrap()
+    };
+    let ticket = grid.mark_dirty(WEST).unwrap();
+    assert!(
+        grid.publish_dirty_tile(WEST, &ticket, Some(tile(WEST, 1.)))
+            .unwrap()
+    );
+    assert_eq!(grid.view().tile_owner(WEST.into()), Some(owner));
+    assert!(grid.retire_owned(WEST, owner));
+}

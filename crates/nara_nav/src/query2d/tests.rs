@@ -365,3 +365,70 @@ fn equal_geometry_rewinds_corridor_and_history_window() {
     assert!(q.pull_funnel(&saved).is_some());
     assert!(q.pull_funnel(&future).is_none());
 }
+
+fn crossing(y: f32) -> OffMeshLink2d {
+    OffMeshLink2d {
+        start: Vec2::new(0.1, y),
+        end: Vec2::new(0.4, y),
+        bidirectional: false,
+        cost_multiplier: 1.,
+        max_snap_distance: 0.,
+        area: crate::NavAreaId(0),
+        tag: 77,
+    }
+}
+fn floor() -> NavMesh2dAsset {
+    NavMesh2dAsset::new(vec![Vec2::ZERO, Vec2::X, Vec2::Y], vec![[0, 1, 2]]).unwrap()
+}
+#[cfg(feature = "rollback")]
+#[test]
+fn unsampled_rebind_retains_last_published_dock_after_restore() {
+    use crate::NavLinkAnchor::World;
+    let mut nav = NavMesh2dQuery::new(Arc::new(floor())).unwrap();
+    let id = nav.add_off_mesh_link(crossing(0.1)).unwrap();
+    let b = crossing(0.2);
+    let c = crossing(0.3);
+    assert!(nav.set_off_mesh_link_anchors(id, World(b.start), World(b.end)));
+    assert!(nav.update_link_anchors(|_, _| None));
+    assert!(nav.set_off_mesh_link_anchors(id, World(c.start), World(c.end)));
+    let mut world = nara_ecs::World::new();
+    world.insert_resource(nav.clone());
+    let data = crate::portable::export_2d(&world, &[]).unwrap();
+    crate::portable::import_2d(&mut world, &[], &data, Default::default()).unwrap();
+    for mut q in [nav, world.remove_resource::<NavMesh2dQuery>().unwrap()] {
+        let id = q.off_mesh_link_ids()[0];
+        assert_eq!(
+            q.view().policy(q.runtime.ids[&id]),
+            Some(OffMeshLinkPolicy::Closed.into())
+        );
+        assert_eq!(q.add_off_mesh_link(b), Err(NavQueryError::DuplicateLink));
+        q.add_off_mesh_link(crossing(0.1)).unwrap();
+        assert!(q.update_link_anchors(|_, _| None));
+        q.add_off_mesh_link(b).unwrap();
+    }
+}
+#[test]
+fn planar_reload_preserves_only_explicit_kind_overrides() {
+    use crate::NavTraversalKind::*;
+    let mesh = floor()
+        .with_navigation(vec![crate::NavAreaId(0)], [1.; 64], vec![crossing(0.1)])
+        .unwrap();
+    let mut bundle = mesh.bundle().clone();
+    bundle.links.values_mut().next().unwrap().traversal =
+        hodox::filter::NavTraversalKind::OffMesh(1);
+    let mut old =
+        NavMesh2dQuery::new(Arc::new(NavMesh2dAsset::from_bundle(bundle).unwrap())).unwrap();
+    let id = old.off_mesh_link_ids()[0];
+    for explicit in [false, true] {
+        if explicit {
+            assert!(old.set_off_mesh_link_kind(id, Jump));
+        }
+        let mut fresh = NavMesh2dQuery::new(Arc::new(mesh.clone())).unwrap();
+        fresh.restore_links(&old);
+        assert_eq!(
+            fresh.off_mesh_link_kind(id),
+            Some(if explicit { Jump } else { Linear })
+        );
+        assert_eq!(fresh.off_mesh_link_revision(id), Some(u64::from(!explicit)));
+    }
+}

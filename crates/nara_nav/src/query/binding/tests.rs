@@ -622,3 +622,46 @@ fn standalone_manual_linear_refreshes_exit_before_spending_distance() {
     assert_eq!(agent.advance_with_query(&nav, step, 10.), live);
     assert_eq!(agent.path_status(), crate::NavPathStatus::Invalidated);
 }
+
+#[test]
+fn suspended_baked_dock_keeps_its_occupancy_and_reload_conflicts_reject_atomically() {
+    use crate::NavLinkAnchor::World;
+    let mesh = islands(13);
+    let original = mesh.off_mesh_links().next().unwrap();
+    let moved = shifted_bridge(original);
+    let product = product();
+    let (mut app, _) = bound_app(product, &mesh);
+    let (baked, runtime) = {
+        let mut nav = app.world_mut().unwrap().resource_mut::<NavMesh3dQuery>();
+        let baked = nav.off_mesh_link_ids()[0];
+        nav.set_off_mesh_link_anchors(baked, World(moved.start), World(moved.end));
+        assert!(nav.update_link_anchors(|_, _| None));
+        let runtime = nav.add_off_mesh_link(original, 0.).unwrap();
+        nav.set_off_mesh_link_anchors(baked, World(Vec3::splat(50.)), World(Vec3::splat(51.)));
+        nav.update_link_anchors(|_, _| None);
+        (baked, runtime)
+    };
+    reload_asset_product_sync::<NavMesh3dAsset>(app.world_mut().unwrap(), product).unwrap();
+    app.step_fixed(Duration::from_millis(16)).unwrap();
+    let nav = app.world().resource::<NavMesh3dQuery>();
+    assert!(nav.last_reload_error().is_none());
+    assert_eq!(nav.off_mesh_link_ids(), [baked, runtime]);
+    assert_eq!(
+        nav.find_path(TAKEOFF, LANDING, 0.).unwrap().links()[0].id,
+        runtime
+    );
+    let revision = nav.asset_binding().unwrap().last_accepted_revision;
+    let replacement =
+        NavMesh3dAsset::new(vec![Vec3::ZERO, Vec3::X, Vec3::Z], vec![[0, 1, 2]]).unwrap();
+    app.set_asset_source(source(product, &replacement.encode_cooked()))
+        .unwrap();
+    reload_asset_product_sync::<NavMesh3dAsset>(app.world_mut().unwrap(), product).unwrap();
+    app.step_fixed(Duration::from_millis(16)).unwrap();
+    let nav = app.world().resource::<NavMesh3dQuery>();
+    assert!(nav.last_reload_error().is_some());
+    assert_eq!(
+        nav.asset_binding().unwrap().last_accepted_revision,
+        revision
+    );
+    assert_eq!(nav.off_mesh_link_ids(), [baked, runtime]);
+}

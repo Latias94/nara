@@ -1479,3 +1479,50 @@ fn multi_rebase_keeps_resident_corridors_obstacles_and_arrival() {
     assert_eq!(stats.failed_bakes, 0);
     assert_eq!(calls.load(Ordering::Relaxed), 1);
 }
+
+#[test]
+fn sloped_seams_admit_partial_and_crossing_intervals_on_independent_layers() {
+    for (low, high, layers) in [(0., 0.4, 1), (-0.4, 0.4, 1), (-0.4, 0.4, 2)] {
+        let mut grid = TiledNavMesh3d::new(NavTileConfig {
+            origin: Vec2::ZERO,
+            portal_height_tolerance: 0.2,
+            ..config()
+        })
+        .unwrap();
+        for x in 0..2 {
+            let mut vertices = Vec::new();
+            let mut triangles = Vec::new();
+            for layer in 0..layers {
+                let y = layer as f32 * 4.;
+                let i = layer * 4;
+                for (dx, z) in [(0., 0.), (4., 0.), (4., 4.), (0., 4.)] {
+                    let dy = if x == 0 {
+                        0.
+                    } else if z == 0. {
+                        low
+                    } else {
+                        high
+                    };
+                    vertices.push(Vec3::new(x as f32 * 4. + dx, y + dy, z));
+                }
+                triangles.extend([[i, i + 1, i + 2], [i, i + 2, i + 3]]);
+            }
+            grid.insert_tile(
+                NavTileCoord::new(x, 0),
+                NavMeshTile3d::new(NavMesh3dAsset::new(vertices, triangles).unwrap()),
+            )
+            .unwrap();
+        }
+        for layer in 0..layers {
+            let y = layer as f32 * 4.;
+            let z = if low == 0. { 1. } else { 2. };
+            let a = Vec3::new(2., y, z);
+            let b = Vec3::new(6., y + low + (high - low) * z / 4., z);
+            assert!(grid.find_path(a, b, 0.02).is_some());
+            assert!(grid.find_path(b, a, 0.02).is_some());
+            if layer == 0 && layers > 1 {
+                assert!(grid.find_path(a, b + Vec3::Y * 4., 0.02).is_none());
+            }
+        }
+    }
+}

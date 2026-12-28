@@ -40,6 +40,10 @@ pub struct NavTraversalRequest<V> {
 pub(crate) struct LinkMotion<V> {
     pub anchors: Option<[NavLinkAnchor<V>; 2]>,
     pub last: Option<[V; 2]>,
+    // Occupancy survives failed samples and anchor rebinding. Only a published
+    // placement can release a previously reserved dock.
+    pub published: Option<[V; 2]>,
+    pub kind_overridden: bool,
     pub kind: NavTraversalKind,
     pub revision: u64,
     pub ready: bool,
@@ -50,6 +54,8 @@ impl<V> Default for LinkMotion<V> {
         Self {
             anchors: None,
             last: None,
+            published: None,
+            kind_overridden: false,
             kind: NavTraversalKind::Linear,
             revision: 0,
             ready: true,
@@ -506,6 +512,17 @@ pub(crate) fn remap_authored<T, V, K: Eq + std::hash::Hash>(
     matches
 }
 
+impl<V> LinkMotion<V> {
+    pub(crate) fn reloaded(mut self, fresh: Option<&Self>) -> Self {
+        let declared = fresh.map(|m| m.kind).unwrap_or_default();
+        if !self.kind_overridden && self.kind != declared {
+            self.kind = declared;
+            self.revision += 1;
+        }
+        self
+    }
+}
+
 pub(crate) fn effective_policy(
     requested: crate::OffMeshLinkPolicy,
     ready: bool,
@@ -582,6 +599,7 @@ macro_rules! motion_api {
                     return false;
                 }
                 let motion = self.motions.entry(id).or_default();
+                motion.kind_overridden = true;
                 if motion.kind != kind {
                     motion.kind = kind;
                     motion.revision += 1;
@@ -638,6 +656,7 @@ macro_rules! motion_api {
                     let ready = moved.contains(&id);
                     let motion = self.motions.get_mut(&id).unwrap();
                     if motion.ready == ready && motion.last == points {return false;}
+                    if ready { motion.published=points; }
                     motion.last = points;
                     motion.ready = ready;
                     motion.revision += 1;

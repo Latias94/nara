@@ -162,9 +162,24 @@ impl NavMesh3dQuery {
     ) -> Result<(), TransactionError> {
         let mut tx = self.runtime.tx();
         edit(&mut tx);
-        self.runtime.commit(tx)?;
-        self.refresh_decks();
+        self.publish_surface(|runtime| runtime.commit(tx))?;
+        self.revision = Arc::new(());
         Ok(())
+    }
+    pub(super) fn publish_surface<T>(
+        &mut self,
+        publish: impl FnOnce(&mut crate::runtime::Runtime<H>) -> Result<T, TransactionError>,
+    ) -> Result<T, TransactionError> {
+        if self.gangplanks.is_empty() {
+            return publish(&mut self.runtime);
+        }
+        let previous = self.runtime.clone();
+        let result = publish(&mut self.runtime)?;
+        if let Err(error) = self.refresh_decks() {
+            self.runtime = previous;
+            return Err(error);
+        }
+        Ok(result)
     }
     pub fn mount_island(
         &mut self,
@@ -211,10 +226,7 @@ impl NavMesh3dQuery {
         {
             return Ok(false);
         }
-        let mut tx = self.runtime.tx();
-        tx.set_island_pose(id, pose);
-        self.runtime.commit(tx)?;
-        self.refresh_decks();
+        self.edit(|tx| tx.set_island_pose(id, pose))?;
         Ok(true)
     }
     pub(crate) fn constrain_step(
@@ -269,39 +281,44 @@ impl NavMesh3dQuery {
         carves: impl Iterator<Item = Carve> + Clone,
         masked: &mut Vec<bool>,
     ) -> bool {
-        let Some(surface) = &mut self.surface else {
+        let Some(surface) = &self.surface else {
             return false;
         };
-        if carves.clone().eq(surface.carves.iter().copied()) {
-            if self.runtime.world.next_dirty_tile().is_some()
-                && self
-                    .runtime
-                    .carve(32)
+        let unchanged = carves.clone().eq(surface.carves.iter().copied());
+        if unchanged {
+            if self.runtime.world.next_dirty_tile().is_none()
+                || !self
+                    .publish_surface(|runtime| runtime.carve(32))
                     .is_ok_and(|r| !r.publications.is_empty())
             {
-                surface.update_mask(&self.runtime.world.view(), masked);
-                self.carve_revision = Arc::new(());
-                return true;
+                return false;
             }
-            return false;
-        }
-        if self
-            .runtime
-            .replace_obstacles(carves.clone().map(|c| {
-                let r = DVec3::new(c.radius, 0., c.radius);
-                (to_h(c.base - r), to_h(c.base + r + DVec3::Y * c.height))
-            }))
-            .is_err()
-        {
-            return false;
-        }
-        let previous_count = surface.carves.len();
-        surface.carves = carves.collect();
-        if surface.carves.len() < previous_count {
-            let _ = self.runtime.carve(32);
+        } else {
+            let previous_count = surface.carves.len();
+            let next = carves.collect::<Vec<_>>();
+            if self
+                .publish_surface(|runtime| {
+                    runtime.replace_obstacles(next.iter().map(|c| {
+                        let r = DVec3::new(c.radius, 0., c.radius);
+                        (to_h(c.base - r), to_h(c.base + r + DVec3::Y * c.height))
+                    }))?;
+                    if next.len() < previous_count {
+                        let _ = runtime.carve(32);
+                    }
+                    Ok(())
+                })
+                .is_err()
+            {
+                return false;
+            }
+            self.surface.as_mut().unwrap().carves = next;
         }
         self.carve_revision = Arc::new(());
-        surface.update_mask(&self.runtime.world.view(), masked)
+        self.surface
+            .as_mut()
+            .unwrap()
+            .update_mask(&self.runtime.world.view(), masked)
+            || unchanged
     }
 }
 impl SurfaceQuery {

@@ -53,33 +53,50 @@ impl NavMesh3dQuery {
             },
         );
         self.motions.insert(id, Default::default());
-        self.refresh_decks();
+        self.sync_deck(id);
+        self.revision = Arc::new(());
         Ok(id)
     }
-    pub(super) fn refresh_decks(&mut self) {
+    fn sync_deck(&mut self, id: OffMeshLinkId) {
+        let key = self.runtime.ids[&id];
         let view = self.view();
-        self.gangplanks.retain(|id, _| {
-            // A suspended crossing still has a policy even without resolved endpoints.
-            if view.policy(self.runtime.ids[id]).is_none() {
-                self.runtime.ids.remove(id);
-                self.motions.remove(id);
-                if let Some(surface) = &mut self.surface {
-                    surface.links.policies.remove(id);
-                }
-                return false;
+        if view.policy(key).is_none() {
+            self.retire_link_indices(id);
+            return;
+        }
+        let motion = self.motions.get_mut(&id).expect("registered crossing");
+        let resolved = view.link(key);
+        motion.ready = resolved.is_some();
+        if let Some(link) = resolved {
+            motion.last = Some(link.points.map(from_h));
+        }
+        self.motion_changed(id);
+    }
+    // Apply all admission corrections before publishing any host-side index.
+    // The caller holds the preceding runtime until both commits succeed.
+    pub(super) fn refresh_decks(&mut self) -> Result<(), hodox::TransactionError> {
+        let view = self.view();
+        let mut tx = self.runtime.tx();
+        let mut dirty = false;
+        for (&id, plank) in &self.gangplanks {
+            let key = self.runtime.ids[&id];
+            let Some(policy) = view.policy(key) else {
+                continue;
+            };
+            let effective =
+                crate::traversal::effective_policy(plank.gate.policy(), view.link(key).is_some());
+            if policy != effective.into() {
+                tx.set_link_policy(key, effective.into());
+                dirty = true;
             }
-            let motion = self
-                .motions
-                .get_mut(id)
-                .expect("registered moving crossing");
-            let resolved = view.link(self.runtime.ids[id]);
-            motion.ready = resolved.is_some();
-            if let Some(link) = resolved {
-                motion.last = Some(link.points.map(from_h));
-            }
-            true
-        });
-        self.revision = Arc::new(());
+        }
+        if dirty {
+            self.runtime.commit(tx)?;
+        }
+        for id in self.gangplanks.keys().copied().collect::<Vec<_>>() {
+            self.sync_deck(id);
+        }
+        Ok(())
     }
     /// Evaluate once before admitting new departures, using only committed passengers.
     pub fn update_gangplanks(
@@ -289,6 +306,56 @@ mod tests {
         }
     }
     #[test]
+    fn suspended_gangplank_recovers_requested_policy_and_retires_all_indices() {
+        let mut nav = query();
+        let id = nav
+            .add_gangplank(
+                OffMeshLinkDesc::new(
+                    LinkAnchor3d::IslandLocal {
+                        island: SHIP,
+                        point: Point::new(3.5, 0., 1.),
+                    },
+                    LinkAnchor3d::World(Point::new(10., 0., 1.)),
+                )
+                .max_snap_distance(0.1),
+                GangplankSettings {
+                    engage: 2.,
+                    release: 3.,
+                    min_dwell_ticks: 1,
+                },
+            )
+            .unwrap();
+        assert!(nav.set_off_mesh_link_policy(id, Open));
+        assert!(nav.set_off_mesh_link_kind(id, crate::NavTraversalKind::Jump));
+        assert_eq!(nav.view().policy(nav.runtime.ids[&id]), Some(Closed.into()));
+        #[cfg(feature = "rollback")]
+        let (mut nav, id) = {
+            let mut world = nara_ecs::World::new();
+            world.insert_resource(nav);
+            let bytes = crate::portable::export_3d(&world, &[]).unwrap();
+            crate::portable::import_3d(&mut world, &[], &bytes, Default::default()).unwrap();
+            let nav = world.remove_resource::<NavMesh3dQuery>().unwrap();
+            let id = nav.off_mesh_link_ids()[0];
+            let mut retired = nav.clone();
+            retired.unmount_island(SHIP).unwrap();
+            assert!(retired.surface.unwrap().links.unavailable.is_empty());
+            (nav, id)
+        };
+        assert_eq!(nav.off_mesh_link_policy(id), Some(Open));
+        let landing = IslandId(2);
+        nav.mount_island(landing, berth(9.5, 0.)).unwrap();
+        let tile = nav.view().tile(TileCoord(0, 0)).unwrap().clone();
+        nav.mount_tile_on_island(landing, TileCoord(0, 0), tile)
+            .unwrap();
+        assert_eq!(nav.view().policy(nav.runtime.ids[&id]), Some(Open.into()));
+        assert!(
+            nav.find_path(Vec3::new(8.5, 0., 1.), Vec3::new(10., 0., 1.), 0.01)
+                .is_some()
+        );
+        nav.unmount_island(SHIP).unwrap();
+        assert!(nav.surface.unwrap().links.unavailable.is_empty());
+    }
+    #[test]
     fn idle_passenger_follows_the_deck_once_per_tick() {
         use nara_scene::spatial::Transform;
         let mut app = nara_app::App::new();
@@ -466,6 +533,69 @@ mod tests {
         assert_eq!(reopen(&mut world), expected);
     }
 
+    #[cfg(feature = "rollback")]
+    #[test]
+    fn portable_rejects_retired_unavailable_handles() {
+        let mut q = query();
+        let stale = OffMeshLinkId::allocate().unwrap();
+        q.surface.as_mut().unwrap().links.unavailable.insert(stale);
+        let mut w = nara_ecs::World::new();
+        w.insert_resource(q);
+        let bytes = crate::portable::export_3d(&w, &[]).unwrap();
+        w.insert_resource(query());
+        assert!(matches!(
+            crate::portable::import_3d(&mut w, &[], &bytes, Default::default()),
+            Err(crate::portable::PortableNavError::Invalid)
+        ));
+    }
+    #[cfg(feature = "rollback")]
+    #[test]
+    fn staged_cancel_restores_same_tick_undo_identity_and_digest() {
+        let mut q = query();
+        let id = q
+            .add_gangplank(
+                OffMeshLinkDesc::new(
+                    LinkAnchor3d::World(Point::new(3.5, 0., 1.)),
+                    LinkAnchor3d::IslandLocal {
+                        island: SHIP,
+                        point: Point::new(0.5, 0., 1.),
+                    },
+                ),
+                GangplankSettings {
+                    engage: 2.,
+                    release: 3.,
+                    min_dwell_ticks: 1,
+                },
+            )
+            .unwrap();
+        q.update_gangplanks(1, []);
+        q.begin_tick(2);
+        let admission = q.view().admission_revision();
+        assert!(q.set_off_mesh_link_policy(id, Closed));
+        q.stage_connectivity(false).unwrap();
+        let digest = |q: &NavMesh3dQuery| {
+            let mut d = nara_input::replay::CanonicalDigest::new("staged");
+            q.write_digest(&mut d, &|_| None).unwrap();
+            d.finish()
+        };
+        let mut without = q.clone();
+        without.runtime.policy_edit = None;
+        assert_ne!(digest(&q), digest(&without));
+        let mut w = nara_ecs::World::new();
+        w.insert_resource(q.clone());
+        let bytes = crate::portable::export_3d(&w, &[]).unwrap();
+        crate::portable::import_3d(&mut w, &[], &bytes, Default::default()).unwrap();
+        let restored = w.remove_resource::<NavMesh3dQuery>().unwrap();
+        assert_eq!(digest(&q), digest(&restored));
+        let reopen = |mut q: NavMesh3dQuery| {
+            q.cancel_connectivity(&q.connectivity_token().unwrap())
+                .unwrap();
+            assert!(q.set_off_mesh_link_policy(q.off_mesh_link_ids()[0], Open));
+            assert_eq!(q.view().admission_revision(), admission);
+            digest(&q)
+        };
+        assert_eq!(reopen(q), reopen(restored));
+    }
     #[cfg(feature = "rollback")]
     #[test]
     fn recipe_equality_compares_logical_retained_roots() {

@@ -213,7 +213,7 @@ macro_rules! dimension {
             }
         }
         record!(Retreat<$retreat>, anchor, last_position);
-        record!(LinkMotion<$p>, anchors, last, kind, revision, ready);
+        record!(LinkMotion<$p>, anchors, last, published, kind, kind_overridden, revision, ready);
         record!(ActiveOffMeshLink<$v>, id, start, end, progress, tag, area);
         record!(Resumed<$v, $p>, link, reverse, kind, ready, external_pose, bound,
             pending_pose, launch, start, end, after_exit);
