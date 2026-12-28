@@ -6,7 +6,7 @@ use nara::{
     physics3d::ragdoll::Ragdoll3dSet,
     prelude::*,
     render_core::RenderFrameTarget,
-    render_wgpu::{OffscreenRunnerConfig, RenderFrameOutput, wgpu, write_rgba8_png},
+    render_wgpu::{OffscreenRunnerConfig, RenderFrameOutput, write_rgba8_png},
 };
 
 use crate::{
@@ -38,7 +38,7 @@ const SHOTS: [(u64, View, &str); 5] = [
 ];
 
 pub(crate) fn run(output_dir: Option<&Path>) -> DemoResult {
-    let gpu = OffscreenRunner::request_gpu(Some(wgpu::Backends::VULKAN), None)?;
+    let gpu = OffscreenRunner::request_gpu(None, None)?;
     let adapter = gpu.adapter().get_info();
     println!(
         "GPU {} ({:?}) | {}×{} | fixed step {} ns",

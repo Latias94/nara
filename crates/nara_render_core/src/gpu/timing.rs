@@ -196,9 +196,113 @@ impl GpuScopeTimings {
 pub struct GpuTimestampProfiler {
     epoch: GpuEpoch,
     slots: [Slot; SLOT_COUNT],
-    encoder_timestamps: bool,
+    write_mode: TimestampWriteMode,
     sample_period_ns: f64,
     completed: CompletedTimings,
+}
+
+#[derive(Clone)]
+struct TimestampMarker {
+    pipeline: wgpu::ComputePipeline,
+    bind_group: Option<wgpu::BindGroup>,
+}
+
+#[derive(Clone)]
+enum TimestampWriteMode {
+    Encoder,
+    ComputePass(TimestampMarker),
+}
+
+impl TimestampMarker {
+    fn new(context: &GpuContext) -> Self {
+        let device = context.device();
+        let has_storage = device.limits().max_storage_buffers_per_shader_stage > 0;
+        if has_storage {
+            let shader = device.create_shader_module(wgpu::ShaderModuleDescriptor {
+                label: Some("nara_gpu_timestamp_marker"),
+                source: wgpu::ShaderSource::Wgsl(
+                    "@group(0) @binding(0) var<storage, read_write> marker: u32;\n\
+                     @compute @workgroup_size(1) fn mark() { marker = marker + 1u; }\n"
+                        .into(),
+                ),
+            });
+            let bind_group_layout =
+                device.create_bind_group_layout(&wgpu::BindGroupLayoutDescriptor {
+                    label: Some("nara_gpu_timestamp_marker"),
+                    entries: &[wgpu::BindGroupLayoutEntry {
+                        binding: 0,
+                        visibility: wgpu::ShaderStages::COMPUTE,
+                        ty: wgpu::BindingType::Buffer {
+                            ty: wgpu::BufferBindingType::Storage { read_only: false },
+                            has_dynamic_offset: false,
+                            min_binding_size: std::num::NonZeroU64::new(4),
+                        },
+                        count: None,
+                    }],
+                });
+            let pipeline_layout = device.create_pipeline_layout(&wgpu::PipelineLayoutDescriptor {
+                label: Some("nara_gpu_timestamp_marker"),
+                bind_group_layouts: &[Some(&bind_group_layout)],
+                immediate_size: 0,
+            });
+            let pipeline = super::work::create_compute_pipeline(
+                device,
+                &wgpu::ComputePipelineDescriptor {
+                    label: Some("nara_gpu_timestamp_marker"),
+                    layout: Some(&pipeline_layout),
+                    module: &shader,
+                    entry_point: Some("mark"),
+                    compilation_options: Default::default(),
+                    cache: context.pipeline_cache(),
+                },
+            );
+            let buffer = device.create_buffer(&wgpu::BufferDescriptor {
+                label: Some("nara_gpu_timestamp_marker"),
+                size: 4,
+                usage: wgpu::BufferUsages::STORAGE,
+                mapped_at_creation: false,
+            });
+            let bind_group = device.create_bind_group(&wgpu::BindGroupDescriptor {
+                label: Some("nara_gpu_timestamp_marker"),
+                layout: &bind_group_layout,
+                entries: &[wgpu::BindGroupEntry {
+                    binding: 0,
+                    resource: buffer.as_entire_binding(),
+                }],
+            });
+            Self {
+                pipeline,
+                bind_group: Some(bind_group),
+            }
+        } else {
+            let shader = device.create_shader_module(wgpu::ShaderModuleDescriptor {
+                label: Some("nara_gpu_timestamp_marker"),
+                source: wgpu::ShaderSource::Wgsl(
+                    "@compute @workgroup_size(1) fn mark() {}\n".into(),
+                ),
+            });
+            let pipeline_layout = device.create_pipeline_layout(&wgpu::PipelineLayoutDescriptor {
+                label: Some("nara_gpu_timestamp_marker"),
+                bind_group_layouts: &[],
+                immediate_size: 0,
+            });
+            let pipeline = super::work::create_compute_pipeline(
+                device,
+                &wgpu::ComputePipelineDescriptor {
+                    label: Some("nara_gpu_timestamp_marker"),
+                    layout: Some(&pipeline_layout),
+                    module: &shader,
+                    entry_point: Some("mark"),
+                    compilation_options: Default::default(),
+                    cache: context.pipeline_cache(),
+                },
+            );
+            Self {
+                pipeline,
+                bind_group: None,
+            }
+        }
+    }
 }
 
 #[derive(Clone)]
@@ -238,21 +342,32 @@ fn write_timestamp(
     encoder: &mut wgpu::CommandEncoder,
     query_set: &wgpu::QuerySet,
     index: u32,
-    encoder_timestamps: bool,
+    write_mode: &TimestampWriteMode,
 ) {
-    if encoder_timestamps {
-        encoder.write_timestamp(query_set, index);
-    } else {
-        // Empty passes mark the bounds of nodes that can encode several passes and copies.
-        let starts_interval = index.is_multiple_of(2);
-        drop(encoder.begin_compute_pass(&wgpu::ComputePassDescriptor {
-            label: Some("nara_gpu_timestamp"),
-            timestamp_writes: Some(wgpu::ComputePassTimestampWrites {
-                query_set,
-                beginning_of_pass_write_index: starts_interval.then_some(index),
-                end_of_pass_write_index: (!starts_interval).then_some(index),
-            }),
-        }));
+    match write_mode {
+        TimestampWriteMode::Encoder => {
+            encoder.write_timestamp(query_set, index);
+        }
+        TimestampWriteMode::ComputePass(marker) => {
+            // A 1x1x1 compute marker marks the bounds of nodes that can encode several passes
+            // and copies. Empty compute encoders with zero dispatches are elided by Apple
+            // Silicon Metal drivers, leaving counter sample slots at zero. Sampling at
+            // beginning_of_pass ensures the counter sample is committed before the marker
+            // shader writes the dependency buffer.
+            let mut pass = encoder.begin_compute_pass(&wgpu::ComputePassDescriptor {
+                label: Some("nara_gpu_timestamp"),
+                timestamp_writes: Some(wgpu::ComputePassTimestampWrites {
+                    query_set,
+                    beginning_of_pass_write_index: Some(index),
+                    end_of_pass_write_index: None,
+                }),
+            });
+            pass.set_pipeline(&marker.pipeline);
+            if let Some(bind_group) = &marker.bind_group {
+                pass.set_bind_group(0, bind_group, &[]);
+            }
+            pass.dispatch_workgroups(1, 1, 1);
+        }
     }
 }
 
@@ -260,10 +375,23 @@ struct Slot {
     queries: wgpu::QuerySet,
     resolved: wgpu::Buffer,
     readback: GpuMapBuffer,
-    pending: Option<PendingTiming>,
+    pending: Option<PendingSlot>,
+}
+
+enum PendingSlot {
+    AwaitingFrame {
+        submission: GpuSubmission,
+        count: u32,
+        source: RenderFrameSourceGeneration,
+        frame_index: u64,
+        submitted_at: TraceInstant,
+        scopes: Vec<GpuTimingScope>,
+    },
+    AwaitingReadback(PendingTiming),
 }
 
 struct PendingTiming {
+    ticket: SubmissionTicket,
     source: RenderFrameSourceGeneration,
     frame_index: u64,
     submitted_at: TraceInstant,
@@ -273,7 +401,7 @@ struct PendingTiming {
 
 pub(super) struct TimestampRecording {
     index: usize,
-    encoder_timestamps: bool,
+    write_mode: TimestampWriteMode,
     queries: wgpu::QuerySet,
     scopes: Vec<GpuTimingScope>,
     active: Option<u16>,
@@ -335,7 +463,7 @@ impl TimestampRecording {
     }
 
     fn write_timestamp(&self, encoder: &mut wgpu::CommandEncoder, index: u32) {
-        write_timestamp(encoder, &self.queries, index, self.encoder_timestamps);
+        write_timestamp(encoder, &self.queries, index, &self.write_mode);
     }
 
     pub(super) fn end_frame(&mut self, encoder: &mut wgpu::CommandEncoder) {
@@ -377,6 +505,11 @@ impl GpuTimestampProfiler {
         {
             return None;
         }
+        let write_mode = if features.contains(wgpu::Features::TIMESTAMP_QUERY_INSIDE_ENCODERS) {
+            TimestampWriteMode::Encoder
+        } else {
+            TimestampWriteMode::ComputePass(TimestampMarker::new(context))
+        };
         let size = QUERY_SIZE * u64::from(QUERY_COUNT);
         let slots = std::array::from_fn(|_| Slot {
             queries: device.create_query_set(&wgpu::QuerySetDescriptor {
@@ -401,7 +534,7 @@ impl GpuTimestampProfiler {
         Some(Self {
             epoch: context.epoch(),
             slots,
-            encoder_timestamps: features.contains(wgpu::Features::TIMESTAMP_QUERY_INSIDE_ENCODERS),
+            write_mode,
             sample_period_ns,
             completed: CompletedTimings::default(),
         })
@@ -416,7 +549,7 @@ impl GpuTimestampProfiler {
         let index = self.slots.iter().position(|slot| slot.pending.is_none())?;
         let mut recording = TimestampRecording {
             index,
-            encoder_timestamps: self.encoder_timestamps,
+            write_mode: self.write_mode.clone(),
             queries: self.slots[index].queries.clone(),
             scopes: Vec::new(),
             active: None,
@@ -430,6 +563,14 @@ impl GpuTimestampProfiler {
         Some(recording)
     }
 
+    /// Adapters without `TIMESTAMP_QUERY_INSIDE_ENCODERS` (notably Apple Silicon Metal)
+    /// drain hardware counter samples asynchronously relative to blit `resolveCounters`
+    /// within the same submission. Deferring resolve until the sampling submission's
+    /// completion callback has fired guarantees all counter samples are flushed.
+    pub(super) fn defers_resolve(&self) -> bool {
+        matches!(self.write_mode, TimestampWriteMode::ComputePass(_))
+    }
+
     pub(super) fn resolve_recording(
         &self,
         recording: &TimestampRecording,
@@ -437,6 +578,10 @@ impl GpuTimestampProfiler {
     ) {
         let slot = &self.slots[recording.index];
         let count = 2 * recording.scopes.len().max(1) as u32;
+        Self::encode_resolve(slot, count, encoder);
+    }
+
+    fn encode_resolve(slot: &Slot, count: u32, encoder: &mut wgpu::CommandEncoder) {
         encoder.resolve_query_set(&slot.queries, 0..count, &slot.resolved, 0);
         encoder.copy_buffer_to_buffer(
             &slot.resolved,
@@ -456,18 +601,111 @@ impl GpuTimestampProfiler {
         ticket: &GpuSubmission,
     ) {
         let (packet, submitted_at) = frame;
+        let defers_resolve = self.defers_resolve();
         let slot = &mut self.slots[recording.index];
+        if defers_resolve {
+            let count = 2 * recording.scopes.len().max(1) as u32;
+            slot.pending = Some(PendingSlot::AwaitingFrame {
+                submission: ticket.clone(),
+                count,
+                source: packet.source_generation(),
+                frame_index: packet.frame_index(),
+                submitted_at,
+                scopes: recording.scopes,
+            });
+            return;
+        }
         if let Ok(map) =
             context.map_buffer_owned(owner, ticket, &slot.readback, wgpu::MapMode::Read)
         {
-            slot.pending = Some(PendingTiming {
+            slot.pending = Some(PendingSlot::AwaitingReadback(PendingTiming {
+                ticket: ticket.ticket(),
                 source: packet.source_generation(),
                 frame_index: packet.frame_index(),
                 submitted_at,
                 map,
                 scopes: recording.scopes,
-            });
+            }));
         }
+    }
+
+    pub(super) fn collect_with_context(
+        &mut self,
+        context: &GpuContext,
+        owner: &GpuBoundary<'_>,
+        queue_idle: bool,
+    ) {
+        let epoch = context.epoch();
+        if self.epoch != epoch {
+            return;
+        }
+        #[cfg(not(target_family = "wasm"))]
+        let mut last_resolve_index = None;
+        for slot in &mut self.slots {
+            let status = match &slot.pending {
+                Some(PendingSlot::AwaitingFrame { submission, .. }) => submission.status(),
+                _ => continue,
+            };
+            if status == GpuWorkStatus::Pending {
+                continue;
+            }
+            let Some(PendingSlot::AwaitingFrame {
+                submission,
+                count,
+                source,
+                frame_index,
+                submitted_at,
+                scopes,
+            }) = slot.pending.take()
+            else {
+                continue;
+            };
+            if status != GpuWorkStatus::Complete {
+                continue;
+            }
+            let mut encoder = context.create_command_encoder("nara_gpu_timestamp_resolve");
+            Self::encode_resolve(slot, count, &mut encoder);
+            let Ok((resolve_submission, raw_index)) =
+                context.submit_owned(owner, [encoder.finish()], Vec::new())
+            else {
+                continue;
+            };
+            if let Ok(map) = context.map_buffer_owned(
+                owner,
+                &resolve_submission,
+                &slot.readback,
+                wgpu::MapMode::Read,
+            ) {
+                #[cfg(not(target_family = "wasm"))]
+                {
+                    last_resolve_index = Some(raw_index);
+                }
+                #[cfg(target_family = "wasm")]
+                let _ = raw_index;
+                slot.pending = Some(PendingSlot::AwaitingReadback(PendingTiming {
+                    ticket: submission.ticket(),
+                    source,
+                    frame_index,
+                    submitted_at,
+                    map,
+                    scopes,
+                }));
+            }
+        }
+        // When the caller already drained the queue (e.g. offscreen step or test wait),
+        // finish the tiny 2 KB resolve blit immediately so timings are visible right away
+        // without blocking async streaming frames when the queue is busy.
+        #[cfg(not(target_family = "wasm"))]
+        if queue_idle && let Some(index) = last_resolve_index {
+            let _ = context.device().poll(wgpu::PollType::Wait {
+                submission_index: Some(index),
+                timeout: Some(Duration::from_millis(50)),
+            });
+            let _ = context.poll_owned(owner);
+        }
+        #[cfg(target_family = "wasm")]
+        let _ = queue_idle;
+        self.collect(epoch);
     }
 
     pub fn collect(&mut self, epoch: GpuEpoch) {
@@ -475,10 +713,15 @@ impl GpuTimestampProfiler {
             return;
         }
         for slot in &mut self.slots {
-            let Some(mut pending) = slot
-                .pending
-                .take_if(|pending| pending.map.status(epoch) != GpuWorkStatus::Pending)
-            else {
+            let ready = matches!(
+                &slot.pending,
+                Some(PendingSlot::AwaitingReadback(pending))
+                    if pending.map.status(epoch) != GpuWorkStatus::Pending
+            );
+            if !ready {
+                continue;
+            }
+            let Some(PendingSlot::AwaitingReadback(mut pending)) = slot.pending.take() else {
                 continue;
             };
             let period = self.sample_period_ns;
@@ -529,7 +772,7 @@ impl GpuTimestampProfiler {
                 Some(CompletedTiming { frame, passes })
             });
             if let Some(sample) = sample {
-                self.completed.publish(pending.map.ticket(), sample);
+                self.completed.publish(pending.ticket, sample);
             }
         }
     }
@@ -567,6 +810,8 @@ fn timestamp(bytes: &[u8], index: usize) -> Option<u64> {
         .get(index)
         .copied()
         .map(u64::from_ne_bytes)
+        // Metal resolves unwritten or failed counter samples to MTLCounterErrorValue (u64::MAX).
+        .filter(|&value| value != u64::MAX)
 }
 
 fn elapsed(start: u64, end: u64, period_ns: f64) -> Option<Duration> {

@@ -565,7 +565,9 @@ impl Renderer {
         }
         let encoded = encoded.map(|()| {
             #[cfg(feature = "timestamp-support")]
-            if let (Some((recording, _)), Some(profiler)) = (timing.as_ref(), &self.timing) {
+            if let (Some((recording, _)), Some(profiler)) = (timing.as_ref(), &self.timing)
+                && !profiler.defers_resolve()
+            {
                 profiler.resolve_recording(recording, &mut encoder);
             }
             #[cfg(feature = "timestamp-support")]

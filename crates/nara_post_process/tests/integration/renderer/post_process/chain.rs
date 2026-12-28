@@ -1645,7 +1645,8 @@ fn cas_sharpens_midtones_only_when_requested() {
             TestPattern::new(
                 r"
             @fragment fn fs(@builtin(position) pixel: vec4f) -> @location(0) vec4f {
-                return vec4f(vec3f(select(0.3, 0.5, pixel.x >= 8.0)), 1.0);
+                // Keep both plateaus exactly representable in binary16 and off UNORM8 half steps.
+                return vec4f(vec3f(select(0.3125, 0.5625, pixel.x >= 8.0)), 1.0);
             }
         ",
             ),
@@ -1678,7 +1679,8 @@ fn cas_sharpens_midtones_only_when_requested() {
 #[test]
 #[ignore = "requires a native Vulkan adapter"]
 fn srgb_output_dithers_sub_code_dark_values_and_preserves_endpoints() {
-    let extent = Extent2d::new(64, 8).unwrap();
+    // Sample enough of the dither distribution to measure its tails across sRGB encoders.
+    let extent = Extent2d::new(64, 64).unwrap();
     let mut renderer = vulkan_renderer();
     let target = ReadbackTarget::new(&renderer, extent, wgpu::TextureFormat::Rgba8UnormSrgb);
     let mut world = World::new();
@@ -1710,7 +1712,10 @@ fn srgb_output_dithers_sub_code_dark_values_and_preserves_endpoints() {
         "{green_codes:?}"
     );
     // Allow the half-float raster and hardware sRGB rounding to shift the extreme tails.
-    assert!(green_codes[0] + green_codes[3] <= pixels.len() / 20);
+    assert!(
+        green_codes[0] + green_codes[3] <= pixels.len() / 20,
+        "{green_codes:?}"
+    );
     let (steady, report) = target.draw_with_world(&mut renderer, &world, &input);
     assert_eq!(steady, pixels);
     assert_no_native_creates(report.work);

@@ -244,9 +244,24 @@ impl Fixture {
     }
 
     fn with_probe(config: OffscreenRunnerConfig, stage: PostProcessStage) -> Self {
-        let gpu = OffscreenRunner::request_gpu(Some(wgpu::Backends::VULKAN), None).unwrap();
+        let gpu = OffscreenRunner::request_gpu(
+            Some(if cfg!(target_os = "macos") {
+                wgpu::Backends::METAL
+            } else {
+                wgpu::Backends::VULKAN
+            }),
+            None,
+        )
+        .unwrap();
         let adapter = gpu.adapter().get_info();
-        assert_eq!(adapter.backend, wgpu::Backend::Vulkan);
+        assert_eq!(
+            adapter.backend,
+            if cfg!(target_os = "macos") {
+                wgpu::Backend::Metal
+            } else {
+                wgpu::Backend::Vulkan
+            }
+        );
         eprintln!(
             "Motion vector tests on {} ({:?})",
             adapter.name, adapter.backend

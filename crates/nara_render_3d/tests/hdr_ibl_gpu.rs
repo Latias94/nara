@@ -353,22 +353,34 @@ fn hdr_nimg_ibl_skybox_and_reflection_probe_preserve_linear_radiance_and_zero_st
     let generation = RenderFrameSourceGeneration::try_acquire().unwrap();
 
     // Warmup frames 1..=2 to complete initial IBL baking and settle frame-graph pools.
+    let settle_submission = |renderer: &mut Renderer, submission: wgpu::SubmissionIndex| {
+        gpu.device()
+            .poll(wgpu::PollType::Wait {
+                submission_index: Some(submission),
+                timeout: Some(Duration::from_secs(10)),
+            })
+            .unwrap();
+        renderer.poll_gpu().unwrap();
+    };
     let mut last_output = None;
     for frame in 1..=2 {
         let packet = build_image_render_frame_packet(generation, frame, &views, image_packet)
             .unwrap()
             .unwrap();
         let input = RenderInput::capture(&world, packet);
-        let (output, _report) = renderer.render_to_image(&world, &input).unwrap();
+        let (output, report) = renderer.render_to_image(&world, &input).unwrap();
         last_output = Some(output);
+        settle_submission(&mut renderer, report.submission);
     }
 
-    // 8 consecutive steady-state frames: verify ZERO GPU texture & buffer reallocations!
+    // 8 consecutive settled steady-state frames: verify ZERO GPU texture & buffer reallocations!
     for frame in 3..=10 {
         let packet = build_image_render_frame_packet(generation, frame, &views, image_packet)
             .unwrap()
             .unwrap();
         let input = RenderInput::capture(&world, packet);
+        // Drop the prior output before leasing the next steady-state target so pooled leases recycle.
+        drop(last_output.take());
         let (output, report) = renderer.render_to_image(&world, &input).unwrap();
         assert_eq!(
             report.work.created_texture_calls, 0,
@@ -381,6 +393,23 @@ fn hdr_nimg_ibl_skybox_and_reflection_probe_preserve_linear_radiance_and_zero_st
             report.work.created_buffer_calls
         );
         last_output = Some(output);
+        settle_submission(&mut renderer, report.submission);
+    }
+
+    // Bounded asynchronous burst: back-to-back submissions without waiting must remain healthy
+    // and recycle cleanly once the final submission settles.
+    let mut last_async_submission = None;
+    for frame in 11..=14 {
+        let packet = build_image_render_frame_packet(generation, frame, &views, image_packet)
+            .unwrap()
+            .unwrap();
+        let input = RenderInput::capture(&world, packet);
+        let (output, report) = renderer.render_to_image(&world, &input).unwrap();
+        last_output = Some(output);
+        last_async_submission = Some(report.submission);
+    }
+    if let Some(submission) = last_async_submission {
+        settle_submission(&mut renderer, submission);
     }
 
     let output = last_output.expect("rendered output");

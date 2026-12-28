@@ -105,7 +105,11 @@ struct Fixture {
 impl Fixture {
     fn new() -> Self {
         let gpu = OffscreenRunner::request_gpu(
-            Some(wgpu::Backends::VULKAN),
+            Some(if cfg!(target_os = "macos") {
+                wgpu::Backends::METAL
+            } else {
+                wgpu::Backends::VULKAN
+            }),
             Some(GpuDeviceRequirements {
                 required_limits: wgpu::Limits {
                     max_sampled_textures_per_shader_stage: 14,
@@ -116,7 +120,14 @@ impl Fixture {
             }),
         )
         .unwrap();
-        assert_eq!(gpu.adapter().get_info().backend, wgpu::Backend::Vulkan);
+        assert_eq!(
+            gpu.adapter().get_info().backend,
+            if cfg!(target_os = "macos") {
+                wgpu::Backend::Metal
+            } else {
+                wgpu::Backend::Vulkan
+            }
+        );
         let limits = gpu.device().limits();
         assert_eq!(limits.max_sampled_textures_per_shader_stage, 14);
         assert_eq!(limits.max_samplers_per_shader_stage, 9);

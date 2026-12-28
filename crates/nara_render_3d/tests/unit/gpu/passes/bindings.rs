@@ -12,7 +12,15 @@ fn capture_cache_restarts_both_modes_on_a_domain_change_and_retries() {
 #[test]
 #[ignore = "requires a native Vulkan adapter"]
 fn changing_the_seventh_binding_creates_a_distinct_cached_group() {
-    let gpu = OffscreenRunner::request_gpu(Some(wgpu::Backends::VULKAN), None).unwrap();
+    let gpu = OffscreenRunner::request_gpu(
+        Some(if cfg!(target_os = "macos") {
+            wgpu::Backends::METAL
+        } else {
+            wgpu::Backends::VULKAN
+        }),
+        None,
+    )
+    .unwrap();
     let device = gpu.device();
     let layout_entries: [_; 7] = std::array::from_fn(|index| {
         buffer_entry::<[f32; 4]>(

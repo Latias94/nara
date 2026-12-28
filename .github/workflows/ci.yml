@@ -236,6 +236,10 @@ jobs:
           for profile in full-2d full-3d; do
             cargo test --locked -p nara --test runtime_profiles --no-default-features --features "$profile"
           done
+      # Linux already runs these CPU tests in the render suite.
+      - name: Validate 3D shader IR and lower to Metal without an adapter
+        if: runner.os != 'Linux'
+        run: cargo test --locked -p nara_render_3d --features wgpu --lib lower_to_msl
       - name: Resolve a single WGPU package
         run: cargo tree --locked --workspace --all-features --invert wgpu --depth 1
       - name: Check the standalone platformer example

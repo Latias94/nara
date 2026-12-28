@@ -1,4 +1,4 @@
-use std::{path::Path, time::Duration};
+use std::{path::PathBuf, time::Duration};
 
 use naga::valid::{Capabilities, ValidationFlags, Validator};
 use nara_render_core::gpu::{
@@ -9,7 +9,10 @@ use nara_render_host::OffscreenRunner;
 use nara_shader_build::{build::MultiRootResolver, lowering};
 
 fn compiled_math() -> String {
-    let root = Path::new(env!("CARGO_MANIFEST_DIR"));
+    // Nextest remaps the crate directory when replaying a prebuilt suite.
+    let root = std::env::var_os("CARGO_MANIFEST_DIR")
+        .map(PathBuf::from)
+        .unwrap_or_else(|| PathBuf::from(env!("CARGO_MANIFEST_DIR")));
     let resolver = MultiRootResolver::new([
         root.join("tests/integration/shaders"),
         root.join("../nara_render_shaders/shaders"),
@@ -47,12 +50,20 @@ fn shared_shader_math_declares_no_resource_bindings() {
 }
 
 #[test]
-#[ignore = "requires a native Vulkan adapter"]
+#[ignore = "requires a native WGPU adapter"]
 fn shared_shader_math_matches_scalar_references() {
     const LANES: usize = 64;
     const COSINES: [f64; 8] = [-1.01, -1.0, -0.75, -0.25, 0.25, 0.75, 1.0, 1.01];
     const ANISOTROPIES: [f64; 8] = [-1.1, -0.85, -0.45, 0.0, 0.45, 0.85, 0.98, 1.1];
-    let gpu = OffscreenRunner::request_gpu(Some(wgpu::Backends::VULKAN), None).unwrap();
+    let gpu = OffscreenRunner::request_gpu(
+        Some(if cfg!(target_os = "macos") {
+            wgpu::Backends::METAL
+        } else {
+            wgpu::Backends::VULKAN
+        }),
+        None,
+    )
+    .unwrap();
     let source = compiled_math();
     let pipeline = ComputePipelineSpec {
         label: "shared shader math",
@@ -64,7 +75,7 @@ fn shared_shader_math_matches_scalar_references() {
     let buffer = ComputeBuffer::new(
         &gpu,
         "shared shader math results",
-        ((2 * LANES + 1) * size_of::<[u32; 4]>()) as u64,
+        ((2 * LANES + 5) * size_of::<[u32; 4]>()) as u64,
         wgpu::BufferUsages::STORAGE | wgpu::BufferUsages::COPY_SRC,
     )
     .unwrap();
@@ -129,6 +140,23 @@ fn shared_shader_math_matches_scalar_references() {
     let [x, y, z, _] = rows[2 * LANES].map(f32::from_bits);
     let expected = nara_core::Vec3::new(1.75, 0.5, -0.125).normalize();
     assert!(nara_core::Vec3::new(x, y, z).abs_diff_eq(expected, 1e-6));
+
+    // Disabled and near-clipped samples skip the LUT, while mid and far use it.
+    assert_eq!(rows[2 * LANES + 4], [1, 1, 0, 0]);
+
+    // One froxel covers the whole range. Slice zero starts with no accumulated fog.
+    let [near, mid, far] = [1.0_f32, 3.0, 5.0];
+    for (row, depth) in rows[2 * LANES + 1..2 * LANES + 4]
+        .iter()
+        .zip([near, mid, far])
+    {
+        let [indices, distance, scatter, transmission] = row.map(f32::from_bits);
+        assert_eq!(indices, 0.0);
+        assert_eq!(distance, depth);
+        let fraction = (depth - near) / (far - near);
+        assert!((scatter - fraction).abs() < 1e-6);
+        assert!((transmission - (-fraction * 0.0005).exp()).abs() < 1e-6);
+    }
 }
 
 fn particle_random(seed: &mut u32) -> f32 {

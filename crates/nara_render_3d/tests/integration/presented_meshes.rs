@@ -82,7 +82,15 @@ fn dual_pipelines_publish_one_snapshot_in_view_order_and_discard_only_pending_dr
     use nara_scene::spatial::{GlobalTransform, InheritedVisibility, Transform};
     use nara_window::{Window, WindowResolution};
 
-    let gpu = OffscreenRunner::request_gpu(Some(wgpu::Backends::VULKAN), None).unwrap();
+    let gpu = OffscreenRunner::request_gpu(
+        Some(if cfg!(target_os = "macos") {
+            wgpu::Backends::METAL
+        } else {
+            wgpu::Backends::VULKAN
+        }),
+        None,
+    )
+    .unwrap();
     let extent = Extent2d::new(48, 24).unwrap();
     let window = Window::new(
         "Dual pipeline picking",

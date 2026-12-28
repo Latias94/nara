@@ -461,7 +461,14 @@ fn gpu_particles_share_bounce_state_in_both_camera_orders() {
     )
     .unwrap();
     let adapter = gpu.adapter().get_info();
-    assert_eq!(adapter.backend, wgpu::Backend::Vulkan);
+    assert_eq!(
+        adapter.backend,
+        if cfg!(target_os = "macos") {
+            wgpu::Backend::Metal
+        } else {
+            wgpu::Backend::Vulkan
+        }
+    );
     println!(
         "GPU particle readback on {} ({:?})",
         adapter.name, adapter.backend
@@ -603,7 +610,14 @@ fn exempt_gpu_births_survive_paused_rebases_and_aborted_multiview_submission() {
         None,
     )
     .unwrap();
-    assert_eq!(gpu.adapter().get_info().backend, wgpu::Backend::Vulkan);
+    assert_eq!(
+        gpu.adapter().get_info().backend,
+        if cfg!(target_os = "macos") {
+            wgpu::Backend::Metal
+        } else {
+            wgpu::Backend::Vulkan
+        }
+    );
     let mut scene = BounceScene::new(MsaaSamples::Off, Vec3::ZERO);
     let anchor = scene.rebase_anchor();
     let [primary, observer] = scene.images;
@@ -742,7 +756,14 @@ fn gpu_particles_use_the_submitted_depth_camera_domain_across_rebase() {
         None,
     )
     .unwrap();
-    assert_eq!(gpu.adapter().get_info().backend, wgpu::Backend::Vulkan);
+    assert_eq!(
+        gpu.adapter().get_info().backend,
+        if cfg!(target_os = "macos") {
+            wgpu::Backend::Metal
+        } else {
+            wgpu::Backend::Vulkan
+        }
+    );
     for exempt_emitter in [false, true] {
         let mut scene = BounceScene::new(MsaaSamples::Off, Vec3::ZERO);
         let anchor = scene.rebase_anchor();
@@ -929,7 +950,11 @@ fn vulkan_without_bc() -> GpuContext {
     }
 
     let mut descriptor = wgpu::InstanceDescriptor::new_without_display_handle_from_env();
-    descriptor.backends = wgpu::Backends::VULKAN;
+    descriptor.backends = if cfg!(target_os = "macos") {
+        wgpu::Backends::METAL
+    } else {
+        wgpu::Backends::VULKAN
+    };
     let instance = wgpu::Instance::new(descriptor);
     let adapter = ready(instance.request_adapter(&Default::default())).unwrap();
     let (device, queue) = ready(adapter.request_device(&Default::default())).unwrap();
@@ -1023,7 +1048,14 @@ fn small_cpu_and_gpu_particles_move_and_fade_against_opaque_depth_across_rebases
         None,
     )
     .unwrap();
-    assert_eq!(gpu.adapter().get_info().backend, wgpu::Backend::Vulkan);
+    assert_eq!(
+        gpu.adapter().get_info().backend,
+        if cfg!(target_os = "macos") {
+            wgpu::Backend::Metal
+        } else {
+            wgpu::Backend::Vulkan
+        }
+    );
     let mut app = App::new();
     app.add_plugin(SpatialPlugin).unwrap();
     vfx::install(&mut app).unwrap();

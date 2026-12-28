@@ -147,7 +147,11 @@ impl Harness {
         }
 
         let instance = wgpu::Instance::new(wgpu::InstanceDescriptor {
-            backends: wgpu::Backends::VULKAN,
+            backends: if cfg!(target_os = "macos") {
+                wgpu::Backends::METAL
+            } else {
+                wgpu::Backends::VULKAN
+            },
             ..wgpu::InstanceDescriptor::new_without_display_handle_from_env()
         });
         let adapter = pollster::block_on(instance.request_adapter(&Default::default())).unwrap();
@@ -155,7 +159,14 @@ impl Harness {
         let (device, queue) =
             pollster::block_on(adapter.request_device(&Default::default())).unwrap();
         let gpu = GpuContext::from_shared(instance, adapter, device, queue, Arc::new(DeviceErrors));
-        assert_eq!(gpu.adapter().get_info().backend, wgpu::Backend::Vulkan);
+        assert_eq!(
+            gpu.adapter().get_info().backend,
+            if cfg!(target_os = "macos") {
+                wgpu::Backend::Metal
+            } else {
+                wgpu::Backend::Vulkan
+            }
+        );
         assert!(
             !gpu.device()
                 .features()

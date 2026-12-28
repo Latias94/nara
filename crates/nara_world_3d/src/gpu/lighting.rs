@@ -65,12 +65,16 @@ impl From<RenderFeature3dCascades<'_>> for CascadeUniform {
 // RenderFeature3dCascades borrows a live depth array even though packing only reads scalars.
 #[cfg(not(target_family = "wasm"))]
 #[test]
-#[ignore = "requires a native Vulkan adapter"]
+#[ignore = "requires a native WGPU adapter"]
 fn cascade_uniform_preserves_pcss() {
     use nara_core::{LinearRgb, Mat4, Vec4};
     let gpu = nara_render_core::gpu::GpuContext::request(
         wgpu::Instance::new(wgpu::InstanceDescriptor {
-            backends: wgpu::Backends::VULKAN,
+            backends: if cfg!(target_os = "macos") {
+                wgpu::Backends::METAL
+            } else {
+                wgpu::Backends::VULKAN
+            },
             ..wgpu::InstanceDescriptor::new_without_display_handle_from_env()
         }),
         None,

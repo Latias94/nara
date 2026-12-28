@@ -32,7 +32,14 @@ fn camera_relative_sub_ulp_triangle_preserves_coverage_depth_and_lighting() {
         None,
     )
     .unwrap();
-    assert_eq!(gpu.adapter().get_info().backend, wgpu::Backend::Vulkan);
+    assert_eq!(
+        gpu.adapter().get_info().backend,
+        if cfg!(target_os = "macos") {
+            wgpu::Backend::Metal
+        } else {
+            wgpu::Backend::Vulkan
+        }
+    );
     let mut renderer = Renderer::new(gpu);
     renderer
         .passes_mut()

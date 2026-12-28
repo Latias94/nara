@@ -2316,6 +2316,38 @@ def check_linux_audio():
         raise SystemExit("Linux audio-pipewire must include PipeWire and its ALSA fallback")
 
 
+def check_wgsl_storage_texture_params(root=Path(".")):
+    """Reject `texture_storage_*` in WGSL/WESL function parameter lists.
+
+    naga 30.0.2's MSL writer passes `StorageAccess::empty()` for function
+    parameter types and hits `unreachable!()` on Apple Silicon Metal.
+    """
+    root = root.resolve()
+    block_comment = re.compile(r"/\*.*?\*/", re.S)
+    line_comment = re.compile(r"//[^\n]*")
+    fn_sig = re.compile(r"\bfn\s+([A-Za-z_]\w*)\s*\(([^)]*)\)", re.S)
+    offenders = []
+    for base in ("crates", "examples"):
+        base_dir = root / base
+        if not base_dir.is_dir():
+            continue
+        for ext in ("*.wesl", "*.wgsl"):
+            for path in sorted(base_dir.rglob(ext)):
+                if "target" in path.parts:
+                    continue
+                cleaned = line_comment.sub("", block_comment.sub("", path.read_text(encoding="utf-8")))
+                for match in fn_sig.finditer(cleaned):
+                    if "texture_storage_" in match.group(2):
+                        offenders.append(
+                            f"{path.relative_to(root)}: fn {match.group(1)}(...) passes texture_storage_* parameter"
+                        )
+    if offenders:
+        raise SystemExit(
+            "WGSL/WESL storage-texture function parameters crash naga 30.0.2 MSL writer:\n"
+            + "\n".join(offenders)
+        )
+
+
 def main(argv=None):
     parser = ArgumentParser(description=__doc__)
     parser.add_argument("--skip-webgpu-tests", action="store_true",
@@ -2345,6 +2377,7 @@ def main(argv=None):
     check_sprite_3d_boundaries()
     check_gridmap_3d_boundaries()
     check_pbr_ownership()
+    check_wgsl_storage_texture_params()
     check_graph_authoring_boundaries()
     if not args.skip_webgpu_tests:
         check_webgpu_binding_budgets()

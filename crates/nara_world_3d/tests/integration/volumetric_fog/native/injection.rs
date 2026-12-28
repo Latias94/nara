@@ -18,8 +18,15 @@ const GRID: [u32; 3] = [32, 19, 23];
 #[test]
 #[ignore = "requires a native Vulkan adapter"]
 fn tiled_and_full_scan_injection_are_bit_identical() {
-    let gpu =
-        nara_render_host::OffscreenRunner::request_gpu(Some(wgpu::Backends::VULKAN), None).unwrap();
+    let gpu = nara_render_host::OffscreenRunner::request_gpu(
+        Some(if cfg!(target_os = "macos") {
+            wgpu::Backends::METAL
+        } else {
+            wgpu::Backends::VULKAN
+        }),
+        None,
+    )
+    .unwrap();
     let tiled = builtin::FROXEL_INJECT();
     // Keep all coordinate, blending and packing code identical to production.
     let mut reference = tiled.to_owned();

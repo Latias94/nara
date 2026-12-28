@@ -176,13 +176,24 @@ impl RenderViewPass for FieldPass {
 fn persistent_field_vulkan_validates_publication_order_and_rolls_back_a_resize() {
     // A device without BC uses separate target encoders so uploads can defer one destination.
     let gpu = request_shared_gpu(
-        instance_descriptor(Some(wgpu::Backends::VULKAN)),
+        instance_descriptor(Some(if cfg!(target_os = "macos") {
+            wgpu::Backends::METAL
+        } else {
+            wgpu::Backends::VULKAN
+        })),
         Some(wgpu::Features::empty()),
     )
     .unwrap()
     .context();
     let info = gpu.adapter().get_info();
-    assert_eq!(info.backend, wgpu::Backend::Vulkan);
+    assert_eq!(
+        info.backend,
+        if cfg!(target_os = "macos") {
+            wgpu::Backend::Metal
+        } else {
+            wgpu::Backend::Vulkan
+        }
+    );
     println!("Persistent field Vulkan adapter: {}", info.name);
 
     let mut renderer = Renderer::new(gpu.clone());

@@ -56,7 +56,7 @@ shader-reflect = ["nara_pbr_shader?/shader-reflect", "nara_render_core?/shader-r
 shader-wesl = ["shader-reflect", "nara_pbr_shader?/shader-wesl", "nara_render_core?/shader-wesl"]
 
 [dev-dependencies]
-naga.workspace = true
+naga = { workspace = true, features = ["msl-out"] }
 nara_camera_rig = { workspace = true, features = ["physics-3d"] }
 nara_pbr_shader = { workspace = true, features = ["shader-reflect"] }
 nara_picking = { workspace = true, features = ["physics-3d"] }

@@ -227,7 +227,14 @@ impl Probe {
         )
         .unwrap();
         let adapter = gpu.adapter().get_info();
-        assert_eq!(adapter.backend, wgpu::Backend::Vulkan);
+        assert_eq!(
+            adapter.backend,
+            if cfg!(target_os = "macos") {
+                wgpu::Backend::Metal
+            } else {
+                wgpu::Backend::Vulkan
+            }
+        );
         println!(
             "Mesh particle readback on {} ({:?}), {samples:?}",
             adapter.name, adapter.backend

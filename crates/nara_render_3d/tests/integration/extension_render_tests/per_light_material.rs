@@ -16,7 +16,11 @@ use super::*;
 #[ignore = "requires native Vulkan"]
 fn custom_per_light_material_tints_csm_shadows_and_preserves_local_light() {
     let gpu = OffscreenRunner::request_gpu(
-        Some(wgpu::Backends::VULKAN),
+        Some(if cfg!(target_os = "macos") {
+            wgpu::Backends::METAL
+        } else {
+            wgpu::Backends::VULKAN
+        }),
         Some(GpuDeviceRequirements {
             required_limits: wgpu::Limits {
                 max_sampled_textures_per_shader_stage: 14,
@@ -28,7 +32,14 @@ fn custom_per_light_material_tints_csm_shadows_and_preserves_local_light() {
     )
     .unwrap();
     let adapter = gpu.adapter().get_info();
-    assert_eq!(adapter.backend, wgpu::Backend::Vulkan);
+    assert_eq!(
+        adapter.backend,
+        if cfg!(target_os = "macos") {
+            wgpu::Backend::Metal
+        } else {
+            wgpu::Backend::Vulkan
+        }
+    );
     eprintln!(
         "Per-light material readback on {} ({:?})",
         adapter.name, adapter.backend

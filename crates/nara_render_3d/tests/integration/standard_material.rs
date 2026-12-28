@@ -432,7 +432,15 @@ fn pbr_sharp_bilinear_preserves_texel_interiors_and_antialiases_boundaries() {
     use nara_render_core::{Extent2d, RenderPlugin, RenderTarget};
     use nara_render_host::{OffscreenRunner, OffscreenRunnerConfig, write_rgba8_png};
     use nara_scene::spatial::{SpatialPlugin, Transform};
-    let gpu = OffscreenRunner::request_gpu(Some(wgpu::Backends::VULKAN), None).unwrap();
+    let gpu = OffscreenRunner::request_gpu(
+        Some(if cfg!(target_os = "macos") {
+            wgpu::Backends::METAL
+        } else {
+            wgpu::Backends::VULKAN
+        }),
+        None,
+    )
+    .unwrap();
     let mut app = App::new();
     app.add_plugins((
         AssetPlugin,

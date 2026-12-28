@@ -30,8 +30,19 @@ fn post_process_presets_select_tone_mapping_and_default_effects() {
 }
 
 fn vulkan_renderer() -> Renderer {
-    let context = crate::gpu::shared_gpu(Some(wgpu::Backends::VULKAN));
-    assert_eq!(context.adapter().get_info().backend, wgpu::Backend::Vulkan);
+    let context = crate::gpu::shared_gpu(Some(if cfg!(target_os = "macos") {
+        wgpu::Backends::METAL
+    } else {
+        wgpu::Backends::VULKAN
+    }));
+    assert_eq!(
+        context.adapter().get_info().backend,
+        if cfg!(target_os = "macos") {
+            wgpu::Backend::Metal
+        } else {
+            wgpu::Backend::Vulkan
+        }
+    );
     let mut renderer = Renderer::new(context);
     register_stock_post_process(renderer.passes_mut());
     renderer

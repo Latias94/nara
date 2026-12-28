@@ -72,7 +72,11 @@ fn failed_plans_age_without_recording_and_have_a_hard_capacity() {
         RenderTarget, ViewMapping3d, ViewportRect, build_image_render_frame_packet,
     };
 
-    let gpu = crate::test_support::gpu::shared_gpu(Some(wgpu::Backends::VULKAN));
+    let gpu = crate::test_support::gpu::shared_gpu(Some(if cfg!(target_os = "macos") {
+        wgpu::Backends::METAL
+    } else {
+        wgpu::Backends::VULKAN
+    }));
     let mut pass = MaterialPass::custom(PostProcessStage::AfterView);
     let mut world = World::new();
     let shader = nara_asset::allocate_anonymous_handle().unwrap();

@@ -433,10 +433,21 @@ struct Fixture {
 impl Fixture {
     fn new() -> Self {
         let mut instance = wgpu::InstanceDescriptor::new_without_display_handle_from_env();
-        instance.backends = wgpu::Backends::VULKAN;
+        instance.backends = if cfg!(target_os = "macos") {
+            wgpu::Backends::METAL
+        } else {
+            wgpu::Backends::VULKAN
+        };
         let gpu = GpuContext::request(wgpu::Instance::new(instance), None).unwrap();
         let info = gpu.adapter().get_info();
-        assert_eq!(info.backend, wgpu::Backend::Vulkan);
+        assert_eq!(
+            info.backend,
+            if cfg!(target_os = "macos") {
+                wgpu::Backend::Metal
+            } else {
+                wgpu::Backend::Vulkan
+            }
+        );
         println!("PreVisibility Vulkan adapter: {}", info.name);
         let device = gpu.device();
         let shader = device.create_shader_module(wgpu::ShaderModuleDescriptor {

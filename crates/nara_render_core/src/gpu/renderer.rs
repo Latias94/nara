@@ -581,7 +581,11 @@ impl Renderer {
             {
                 let epoch = self.context.epoch();
                 if let Some(timing) = &mut self.timing {
-                    timing.collect(epoch);
+                    timing.collect_with_context(
+                        &self.context,
+                        &owner,
+                        matches!(status, wgpu::PollStatus::QueueEmpty),
+                    );
                 }
                 if let Some(counters) = &mut self.counters {
                     counters.collect(epoch);

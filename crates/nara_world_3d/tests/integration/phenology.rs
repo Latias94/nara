@@ -343,6 +343,16 @@ fn same_tree_entities_render_four_seasons_without_mesh_uploads() {
             }
             frame += 1;
             if season == 0 && frame != 8 || season > 0 && frame % 2 != 0 {
+                // Settle offscreen completion so Metal's async command buffer callbacks return
+                // transient pool leases before the next steady-state frame.
+                drop(output);
+                gpu.device()
+                    .poll(wgpu::PollType::Wait {
+                        submission_index: Some(report.submission),
+                        timeout: Some(std::time::Duration::from_secs(10)),
+                    })
+                    .unwrap();
+                renderer.poll_gpu().unwrap();
                 continue;
             }
             let pixels = readback_rgba8(&gpu, output.native_texture().unwrap()).unwrap();

@@ -147,6 +147,9 @@ fn texel(bounds: WorldFieldBounds3d, width: u32, height: u32, point: Vec2) -> ([
     )
 }
 
+// Keep adjacent single-texel blits in distinct aligned rows on Metal.
+const TEXEL_STRIDE: usize = wgpu::COPY_BYTES_PER_ROW_ALIGNMENT as usize;
+
 fn copy_texel(
     gpu: &mut RenderFeature3dPrepare<'_, '_>,
     buffer: &wgpu::Buffer,
@@ -164,7 +167,8 @@ fn copy_texel(
         wgpu::TexelCopyBufferInfo {
             buffer,
             layout: wgpu::TexelCopyBufferLayout {
-                offset: index as u64 * 8,
+                offset: (index * TEXEL_STRIDE) as u64,
+                bytes_per_row: Some(wgpu::COPY_BYTES_PER_ROW_ALIGNMENT),
                 ..Default::default()
             },
         },
@@ -181,7 +185,7 @@ impl Capture {
         Self {
             staging: gpu.device().create_buffer(&wgpu::BufferDescriptor {
                 label: Some("surface coverage and terrain height readback"),
-                size: ((COVERAGE_POINTS.len() + HEIGHT_POINTS.len()) * 8) as u64,
+                size: ((COVERAGE_POINTS.len() + HEIGHT_POINTS.len()) * TEXEL_STRIDE) as u64,
                 usage: wgpu::BufferUsages::COPY_DST | wgpu::BufferUsages::MAP_READ,
                 mapped_at_creation: false,
             }),
@@ -199,7 +203,7 @@ impl Capture {
         receive.recv_timeout(TIMEOUT).unwrap().unwrap();
         let mapped = slice.get_mapped_range().unwrap();
         let values = mapped
-            .as_chunks::<8>()
+            .as_chunks::<TEXEL_STRIDE>()
             .0
             .iter()
             .map(|texel| {
@@ -241,14 +245,25 @@ fn vulkan() -> GpuContext {
     GPU.get_or_init(|| {
         let gpu = GpuContext::request(
             wgpu::Instance::new(wgpu::InstanceDescriptor {
-                backends: wgpu::Backends::VULKAN,
+                backends: if cfg!(target_os = "macos") {
+                    wgpu::Backends::METAL
+                } else {
+                    wgpu::Backends::VULKAN
+                },
                 ..wgpu::InstanceDescriptor::new_without_display_handle_from_env()
             }),
             None,
         )
         .expect("native Vulkan adapter");
         let info = gpu.adapter().get_info();
-        assert_eq!(info.backend, wgpu::Backend::Vulkan);
+        assert_eq!(
+            info.backend,
+            if cfg!(target_os = "macos") {
+                wgpu::Backend::Metal
+            } else {
+                wgpu::Backend::Vulkan
+            }
+        );
         eprintln!("World fields adapter: {} ({:?})", info.name, info.backend);
         gpu
     })

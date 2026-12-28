@@ -522,7 +522,11 @@ fn world_features_preserve_surface_and_volume_history_at_fifty_kilometres() {
     let mut render = Offscreen::new(cameras, poses);
     assert_eq!(
         render.gpu.adapter().get_info().backend,
-        wgpu::Backend::Vulkan
+        if cfg!(target_os = "macos") {
+            wgpu::Backend::Metal
+        } else {
+            wgpu::Backend::Vulkan
+        }
     );
     let clear = render.draw(world);
 

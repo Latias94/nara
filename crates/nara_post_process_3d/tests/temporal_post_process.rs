@@ -47,6 +47,11 @@ const PERSPECTIVE: CameraProjection = CameraProjection::Perspective {
 fn fixture() -> OffscreenRunnerBuilder {
     let (backends, expected) = match std::env::var("WGPU_BACKEND").as_deref() {
         Ok("dx12") => (wgpu::Backends::DX12, wgpu::Backend::Dx12),
+        Ok("metal") => (wgpu::Backends::METAL, wgpu::Backend::Metal),
+        Ok("vulkan") => (wgpu::Backends::VULKAN, wgpu::Backend::Vulkan),
+        #[cfg(target_os = "macos")]
+        _ => (wgpu::Backends::METAL, wgpu::Backend::Metal),
+        #[cfg(not(target_os = "macos"))]
         _ => (wgpu::Backends::VULKAN, wgpu::Backend::Vulkan),
     };
     let gpu = OffscreenRunner::request_gpu(Some(backends), None).unwrap();

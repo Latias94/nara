@@ -189,7 +189,7 @@ fn read_hdr(gpu: &GpuContext, copies: &Copies) -> Vec<Vec<u8>> {
 type Pixels = Vec<[u8; 4]>;
 
 // Population moments, per RGB channel, 8x8 non-overlapping windows.
-fn compare(name: &str, a: &Pixels, b: &Pixels, coverage: bool) {
+fn compare(name: &str, a: &Pixels, b: &Pixels, coverage: bool, metal_fast_math: bool) {
     assert_eq!(a.len(), 64 * 64);
     assert_eq!(b.len(), a.len());
     let max = a
@@ -227,9 +227,79 @@ fn compare(name: &str, a: &Pixels, b: &Pixels, coverage: bool) {
     assert!(max <= 1 && ssim >= 0.9999, "{name} SSIM={ssim} max={max}");
     if coverage {
         // Exact equality at every threshold includes any shadow, cutout or occlusion edge.
-        assert!(a == b, "{name} coverage mismatch");
+        // On Metal, `wgpu-hal` leaves `MTLCompileOptions::fastMathEnabled = YES`, so constant
+        // folding vs runtime branches can shift continuous shaded RGB by 1 LSB at quantization
+        // boundaries while discrete alpha and lit/unlit coverage masks stay bit-exact.
+        if metal_fast_math {
+            let mut lsb_diffs = 0usize;
+            for (px_a, px_b) in a.iter().zip(b.iter()) {
+                assert_eq!(px_a[3], px_b[3], "{name} alpha coverage mismatch");
+                let lit_a = px_a[0] != 0 || px_a[1] != 0 || px_a[2] != 0;
+                let lit_b = px_b[0] != 0 || px_b[1] != 0 || px_b[2] != 0;
+                assert_eq!(lit_a, lit_b, "{name} binary coverage mismatch");
+                if px_a != px_b {
+                    lsb_diffs += 1;
+                }
+            }
+            assert!(
+                lsb_diffs * 100 <= a.len(),
+                "{name} too many 1-LSB color diffs under Metal fastMath: {lsb_diffs}/{}",
+                a.len()
+            );
+        } else {
+            assert!(a == b, "{name} coverage mismatch");
+        }
     }
     common::capture_pixels(name, MsaaSamples::Off, Extent2d::new(64, 64).unwrap(), a);
+}
+
+fn f16_within_one_ulp(a: u16, b: u16) -> bool {
+    if a == b {
+        return true;
+    }
+    // Treat +0.0 and -0.0 as equal.
+    if (a & 0x7fff) == 0 && (b & 0x7fff) == 0 {
+        return true;
+    }
+    // Reject NaN/Inf differences and opposite signs.
+    if (a & 0x7c00) == 0x7c00 || (b & 0x7c00) == 0x7c00 || (a & 0x8000) != (b & 0x8000) {
+        return false;
+    }
+    a.abs_diff(b) <= 1
+}
+
+fn assert_hdr_attachment_parity(
+    name: &str,
+    a: &[u8],
+    b: &[u8],
+    exact_alpha: bool,
+    metal_fast_math: bool,
+) {
+    if !metal_fast_math {
+        assert!(a == b, "{name}");
+        return;
+    }
+    assert_eq!(a.len(), b.len(), "{name} byte length");
+    for (pixel_idx, (pa, pb)) in a
+        .as_chunks::<8>()
+        .0
+        .iter()
+        .zip(b.as_chunks::<8>().0.iter())
+        .enumerate()
+    {
+        for lane in 0..4 {
+            let va = u16::from_le_bytes([pa[lane * 2], pa[lane * 2 + 1]]);
+            let vb = u16::from_le_bytes([pb[lane * 2], pb[lane * 2 + 1]]);
+            if exact_alpha && lane == 3 {
+                assert_eq!(va, vb, "{name} pixel {pixel_idx} alpha coverage mismatch");
+            } else {
+                assert!(
+                    f16_within_one_ulp(va, vb),
+                    "{name} pixel {pixel_idx} lane {lane} exceeded 1-ULP f16 diff: {va:#06x} vs {vb:#06x}"
+                );
+            }
+        }
+    }
 }
 
 struct Parity {
@@ -341,9 +411,16 @@ impl Parity {
             }
             (pixels, hdr)
         });
+        let metal_fast_math = self.gpu.adapter().get_info().backend == wgpu::Backend::Metal;
         for (policy, other) in [("coarse", coarse), ("selective", selective)] {
             for (i, (a, b)) in fine.0.iter().zip(&other.0).enumerate() {
-                compare(&format!("{name}-{policy}-{i}"), a, b, coverage);
+                compare(
+                    &format!("{name}-{policy}-{i}"),
+                    a,
+                    b,
+                    coverage,
+                    metal_fast_math,
+                );
             }
             for (i, attachment) in
                 fine.1
@@ -351,7 +428,13 @@ impl Parity {
                     .enumerate()
                     .skip(if self.replay { 1 } else { targets.len() })
             {
-                assert!(*attachment == other.1[i], "{name} {policy} attachment {i}");
+                assert_hdr_attachment_parity(
+                    &format!("{name} {policy} attachment {i}"),
+                    attachment,
+                    &other.1[i],
+                    self.replay && (i % 5 == 1 || i % 5 == 3),
+                    metal_fast_math,
+                );
                 if !self.replay {
                     assert!(
                         attachment
@@ -1001,5 +1084,11 @@ fn parity_six_face_capture_with_cookie_and_lightmap_without_recursion() {
     let refreshed = parity.draw("probe-refresh-complete", &world, &views, false);
     // Across capture schedules the light atlas packs different subsets of
     // pages. Check temporal stability separately from exact per-face parity.
-    compare("probe-no-feedback", &next[0], &refreshed[0], false);
+    compare(
+        "probe-no-feedback",
+        &next[0],
+        &refreshed[0],
+        false,
+        gpu.adapter().get_info().backend == wgpu::Backend::Metal,
+    );
 }

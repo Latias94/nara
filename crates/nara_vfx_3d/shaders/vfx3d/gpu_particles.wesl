@@ -1,7 +1,12 @@
 import package::vfx3d::lighting::lit_vfx;
 import package::core::particle_math::{PARTICLE_GROUP_SIZE, particle_prefix_sum, particle_random};
 import package::core::global_shader_params::GlobalShaderParams;
-import package::pbr::froxel_lut::nara_surface_sample_fog;
+import package::pbr::froxel_lut::{
+    nara_surface_froxel_bilerp,
+    nara_surface_froxel_combine,
+    nara_surface_froxel_coords,
+    nara_surface_skip_froxel,
+};
 
 struct Params {
     view_proj: mat4x4f,
@@ -270,9 +275,16 @@ fn spawn(index: u32) -> Particle {
     return particle;
 }
 
+fn birth_relative_to(particle: Particle, high: vec3f, low: vec3f) -> vec3f {
+    // Finish the large subtraction before adding sub-texel motion. Metal fast math
+    // can otherwise reassociate the offset with the absolute birth position.
+    let delta = particle.birth_high.xyz - high;
+    let coarse = select(delta, vec3f(0.0), particle.birth_high.xyz == high);
+    return coarse + (particle.birth_low.xyz - low);
+}
+
 fn center_relative_to(particle: Particle, high: vec3f, low: vec3f) -> vec3f {
-    let birth = (particle.birth_high.xyz - high) + (particle.birth_low.xyz - low);
-    return birth + particle.offset_age.xyz;
+    return birth_relative_to(particle, high, low) + particle.offset_age.xyz;
 }
 
 fn relative_center(particle: Particle) -> vec3f {
@@ -816,10 +828,36 @@ fn soft_fade(input: Vertex, opaque: f32) -> f32 {
     return 1.0;
 }
 
+fn particle_froxel_boundary(low: vec2i, high: vec2i, f: vec2f, slice: i32) -> vec4f {
+    return nara_surface_froxel_bilerp(
+        textureLoad(froxel_lut, vec3i(low, slice)),
+        textureLoad(froxel_lut, vec3i(high.x, low.y, slice)),
+        textureLoad(froxel_lut, vec3i(low.x, high.y, slice)),
+        textureLoad(froxel_lut, vec3i(high, slice)),
+        f,
+    );
+}
+
+fn particle_sample_froxel_fog(uv: vec2f, depth: f32, range: vec4f) -> vec4f {
+    if nara_surface_skip_froxel(range, depth) {
+        return vec4f(0.0, 0.0, 0.0, 1.0);
+    }
+    let coords = nara_surface_froxel_coords(textureDimensions(froxel_lut), uv, depth, range);
+    let back = particle_froxel_boundary(coords.low, coords.high, coords.frac, coords.slice);
+    if coords.distance >= range.y {
+        return vec4f(back.rgb, exp(-back.a));
+    }
+    var front = vec4f(0.0);
+    if coords.slice > 0 {
+        front = particle_froxel_boundary(coords.low, coords.high, coords.frac, coords.slice - 1);
+    }
+    return nara_surface_froxel_combine(front, back, coords, range);
+}
+
 fn shade_particle(input: Vertex, rgb: vec3f, alpha: f32) -> vec4f {
     let uv = (input.position.xy - raster.viewport.xy) / raster.viewport.zw;
     let distance = dot(input.relative, raster.depth_axis.xyz);
-    let fog = nara_surface_sample_fog(froxel_lut, uv, distance, raster.froxel_range);
+    let fog = particle_sample_froxel_fog(uv, distance, raster.froxel_range);
     // Additive particles contribute only light attenuated along their own path.
     let scatter = select(fog.rgb, vec3f(0.0), raster.control.w != 0u);
     return vec4f((rgb * fog.a + scatter) * (alpha * raster.time_wind.w), alpha);
@@ -840,7 +878,7 @@ fn shade_particle(input: Vertex, rgb: vec3f, alpha: f32) -> vec4f {
     let sample = mix(a,b,along);
     let age = clamp((trail_age(particle) - sample.w) / max(1e-6,raster.trail.x),0.,1.);
     let offset = sample.xyz + axis * (0.5 * sign * raster.trail.y * (1.0-age));
-    let center = (particle.birth_high.xyz-raster.camera_high.xyz)+(particle.birth_low.xyz-raster.camera_low.xyz)+offset;
+    let center = birth_relative_to(particle, raster.camera_high.xyz, raster.camera_low.xyz) + offset;
     var tint = particle_tint(particle,life_fraction(particle));
     tint.a *= 1.0 - age;
     return Vertex((raster.view_proj * vec4f(center,1.)),vec2f(sign,age),tint,center,cross(raster.right.xyz,raster.up.xyz),0u);

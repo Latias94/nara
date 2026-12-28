@@ -366,7 +366,11 @@ mod native {
         world.spawn(nara_world_3d::River3d::default());
         let instance = || {
             wgpu::Instance::new(wgpu::InstanceDescriptor {
-                backends: wgpu::Backends::VULKAN,
+                backends: if cfg!(target_os = "macos") {
+                    wgpu::Backends::METAL
+                } else {
+                    wgpu::Backends::VULKAN
+                },
                 ..wgpu::InstanceDescriptor::new_without_display_handle_from_env()
             })
         };
@@ -559,14 +563,25 @@ mod native {
         fn new(width: u32, height: u32) -> Self {
             let gpu = GpuContext::request(
                 wgpu::Instance::new(wgpu::InstanceDescriptor {
-                    backends: wgpu::Backends::VULKAN,
+                    backends: if cfg!(target_os = "macos") {
+                        wgpu::Backends::METAL
+                    } else {
+                        wgpu::Backends::VULKAN
+                    },
                     ..wgpu::InstanceDescriptor::new_without_display_handle_from_env()
                 }),
                 None,
             )
             .expect("native Vulkan adapter");
             let info = gpu.adapter().get_info();
-            assert_eq!(info.backend, wgpu::Backend::Vulkan);
+            assert_eq!(
+                info.backend,
+                if cfg!(target_os = "macos") {
+                    wgpu::Backend::Metal
+                } else {
+                    wgpu::Backend::Vulkan
+                }
+            );
             eprintln!("Froxel fog adapter: {} ({:?})", info.name, info.backend);
             let mut renderer = Renderer::new(gpu.clone());
             let mut pass = Gpu3dPass::default();

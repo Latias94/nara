@@ -4,7 +4,11 @@ use crate::Extent2d;
 #[test]
 #[ignore = "requires a native Vulkan adapter"]
 fn frame_texture_pool_scales_across_pipelined_frames_and_evicts_stale_idle_textures() {
-    let gpu = crate::prepare_tests::gpu::shared_gpu(Some(wgpu::Backends::VULKAN));
+    let gpu = crate::prepare_tests::gpu::shared_gpu(Some(if cfg!(target_os = "macos") {
+        wgpu::Backends::METAL
+    } else {
+        wgpu::Backends::VULKAN
+    }));
     let descriptor = PooledTextureDescriptor::target(
         Extent2d::new(4, 4).unwrap(),
         wgpu::TextureFormat::Rgba8Unorm,
