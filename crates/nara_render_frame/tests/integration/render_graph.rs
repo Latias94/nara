@@ -213,3 +213,76 @@ fn reports_the_dependency_cycle_without_downstream_passes() {
         }
     );
 }
+
+#[test]
+fn live_diamond_retains_transitive_producers_but_not_order_only_branches() {
+    let mut graph = RenderGraph::<()>::new();
+    let [root, left, right, dead, leaf, merged] =
+        ["root", "left", "right", "dead", "leaf", "merged"].map(|label| graph.transient(label, ()));
+    let order_only = graph.add_pure_pass(PassId("leaf"), (), &[dead], &[leaf], &[]);
+    graph.add_pass(PassId("anchor"), (), &[merged], &[], &[order_only]);
+    graph.add_pure_pass(PassId("merge"), (), &[left, right], &[merged], &[]);
+    graph.add_pure_pass(PassId("left"), (), &[root], &[left], &[]);
+    graph.add_pure_pass(PassId("right"), (), &[root], &[right], &[]);
+    graph.add_pure_pass(PassId("dead"), (), &[root], &[dead], &[]);
+    graph.add_pure_pass(PassId("root"), (), &[], &[root], &[]);
+    let plan = graph.compile().unwrap();
+    assert_eq!(
+        pass_order(&plan),
+        ["root", "left", "right", "merge", "anchor"].map(PassId)
+    );
+    assert_eq!(plan.culled_passes(), [PassId("dead"), PassId("leaf")]);
+    assert_eq!((plan.slot(dead), plan.slot(leaf)), (None, None));
+}
+
+#[test]
+fn outputs_pin_slots_and_imported_writes_escape() {
+    let mut graph = RenderGraph::<()>::new();
+    let old = graph.transient("export", ());
+    let output = graph.next_version(old);
+    let scratch = graph.transient("scratch", ());
+    let imported = graph.import("target");
+    graph.mark_output(output).unwrap();
+    graph.add_pure_pass(PassId("overwritten"), (), &[], &[old], &[]);
+    graph.add_pure_pass(PassId("export"), (), &[], &[output], &[]);
+    graph.add_pass(PassId("side effect"), (), &[], &[scratch], &[]);
+    graph.add_pure_pass(PassId("present"), (), &[], &[imported], &[]);
+    let plan = graph.compile().unwrap();
+    assert_eq!(
+        pass_order(&plan),
+        ["export", "side effect", "present"].map(PassId)
+    );
+    assert_eq!(plan.culled_passes(), [PassId("overwritten")]);
+    assert_ne!(plan.slot(output), plan.slot(scratch));
+}
+
+#[test]
+fn unused_passes_run_by_default_and_pure_graph_can_be_empty() {
+    for pure in [false, true] {
+        let mut graph = RenderGraph::<()>::new();
+        let resource = graph.transient("unused", ());
+        let add = if pure {
+            RenderGraph::add_pure_pass
+        } else {
+            RenderGraph::add_pass
+        };
+        add(&mut graph, PassId("a"), (), &[], &[resource], &[]);
+        add(&mut graph, PassId("b"), (), &[resource], &[], &[]);
+        let plan = graph.compile().unwrap();
+        assert_eq!(plan.culled_passes().len(), if pure { 2 } else { 0 });
+        assert_eq!(plan.passes().is_empty(), pure);
+        assert_eq!(plan.slot(resource).is_none(), pure);
+    }
+}
+
+#[test]
+fn culled_readers_do_not_extend_liveness() {
+    let mut graph = RenderGraph::<()>::new();
+    let written = graph.transient("written", ());
+    let dead = graph.transient("dead", ());
+    graph.add_pass(PassId("anchor"), (), &[], &[written], &[]);
+    graph.add_pure_pass(PassId("dead"), (), &[written], &[dead], &[]);
+    let plan = graph.compile().unwrap();
+    assert!(plan.write_is_discardable(written));
+    assert!(!plan.write_is_discardable(dead));
+}

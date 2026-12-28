@@ -10,6 +10,7 @@ pub struct GpuResidencySnapshot {
 }
 
 mod allocation;
+mod bind_group;
 mod cache;
 mod canvas;
 mod compute;
@@ -47,6 +48,7 @@ pub(crate) mod telemetry;
 mod texture_cache;
 #[cfg(feature = "timestamp-support")]
 mod timing;
+mod upload;
 mod work;
 
 pub use crate::{
@@ -58,6 +60,7 @@ pub use allocation::{
     GpuAllocation, GpuAllocationId, GpuByteBudget, GpuByteReservation, ResidencyBindGroupCache,
     SubmissionSequence,
 };
+pub use bind_group::{BindGroupKey, BindGroupResource, LayoutEntries};
 pub use cache::{
     BindingCache, GpuImageCache, GpuMesh, GpuMeshCache, GpuMeshIndexBuffer, GpuMeshUpload,
     RenderPipelineCache, SamplerCache, gl_safe_d2_array_layers, is_gl_cube_ambiguous_d2_array,
@@ -94,10 +97,12 @@ pub use diagnostics::{RenderDiagnostics, RenderFrameDiagnostics};
 pub use error::WgpuRenderError;
 pub use frame_buffer::FrameRingBuffer;
 pub use frame_graph::{
+    AttachmentEscape, AttachmentInitial, AttachmentIntent, AttachmentRole, AttachmentWriteInfo,
     ComputeFeatureSpec, DepthUsage, FEATURE_DEPTH, FeaturePipeline, FullscreenEffectSpec,
     GeometryFeatureSpec, GraphPass, GraphResourceKey, GraphTexture, GraphTextureHandle,
-    RenderGraphEdgeInfo, RenderGraphInspection, RenderGraphPassInfo, RenderGraphPassKind,
-    RenderGraphResourceInfo, RenderPhase, ViewGraph, ViewPassResources, ViewStepId,
+    PhysicalPassCount, RenderGraphEdgeInfo, RenderGraphInspection, RenderGraphPassInfo,
+    RenderGraphPassKind, RenderGraphResourceInfo, RenderPhase, ViewGraph, ViewPassResources,
+    ViewStepId,
 };
 pub use hiz::{DepthPyramid, HizPipelines};
 pub use msaa::{MsaaPipelines, multisampled_color_descriptor};
@@ -109,9 +114,9 @@ pub use output::WgpuImageOutput;
 pub use pass::{
     GpuFrameResources, PersistentTextureKey, PersistentTexturePair, RenderPass, RenderPassContext,
     RenderPassRegistry, RenderPresentationHook, RenderViewPass, SubmissionFieldTexture,
-    TargetPresentation, TargetPresentations, ViewFrameContext3d, ViewHistory, ViewResourceMap,
-    ViewTarget, ViewTemporalCamera, ViewTemporalContext, ViewTemporalCuts, begin_color_pass,
-    sampler_layout_entry, texture_layout_entry,
+    TargetPresentation, TargetPresentations, ViewFrameContext3d, ViewFrameInputs3d, ViewHistory,
+    ViewResourceMap, ViewTarget, ViewTemporalCamera, ViewTemporalContext, ViewTemporalCuts,
+    begin_color_pass, sampler_layout_entry, texture_layout_entry,
 };
 pub use pipeline_cache::{
     PersistentPipelineCache, PipelineCacheConfig, PipelineCacheStats,
@@ -143,6 +148,7 @@ pub use timing::{
     GpuFrameTiming, GpuPassTiming, GpuPassTimings, GpuProfilerConfig, GpuScopeTimings,
     GpuTimestampProfiler, GpuTimingScope, MAX_PROFILED_SCOPES,
 };
+pub use upload::{DirtyRangePolicy, FrameUploadBuilder, FrameUploadSlice, ResidentBuffer};
 pub use work::BindGroupKind;
 #[cfg(target_family = "wasm")]
 pub use work::ValidationRedraw;

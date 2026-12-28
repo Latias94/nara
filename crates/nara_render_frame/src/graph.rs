@@ -32,10 +32,12 @@ struct Resource<D> {
     root: Option<usize>,
     descriptor: Option<D>,
     read_only: bool,
+    output: bool,
 }
 
 #[derive(Debug, PartialEq, Eq)]
 struct Pass<N> {
+    side_effect: bool,
     record: CompiledPass<N>,
     after: Vec<PassIndex>,
 }
@@ -106,8 +108,36 @@ impl<D, N> RenderGraph<D, N> {
             root,
             descriptor,
             read_only: false,
+            output: false,
         });
         id
+    }
+
+    /// Retains this version's producer and pins the slot through graph completion.
+    /// Caller-owned imports already escape without an explicit declaration.
+    pub fn mark_output(&mut self, resource: ResourceId) -> Result<(), GraphError> {
+        let entry = self
+            .resources
+            .get_mut(resource.0)
+            .filter(|entry| entry.label == resource.1)
+            .ok_or(GraphError::UndeclaredOutput(resource))?;
+        entry.output = true;
+        Ok(())
+    }
+
+    /// Declares a producer whose only observable effects are its declared writes.
+    /// Ordering constraints alone do not retain it. Declare loads as explicit reads.
+    pub fn add_pure_pass(
+        &mut self,
+        id: PassId,
+        node: N,
+        reads: &[ResourceId],
+        writes: &[ResourceId],
+        after: &[PassIndex],
+    ) -> PassIndex {
+        let index = self.add_pass(id, node, reads, writes, after);
+        self.passes[index.0].side_effect = false;
+        index
     }
 
     /// Declares a pass and its dependencies. References may point to later declarations.
@@ -121,6 +151,7 @@ impl<D, N> RenderGraph<D, N> {
     ) -> PassIndex {
         let index = PassIndex(self.passes.len());
         self.passes.push(Pass {
+            side_effect: true,
             record: CompiledPass {
                 id,
                 node,
@@ -154,8 +185,8 @@ impl<D: Clone + Eq, N: Clone> RenderGraph<D, N> {
         can_reuse: impl Fn(&D) -> bool,
     ) -> Result<CompiledRenderGraph<D, N>, GraphError> {
         let roots = self.attachment_roots()?;
-        let order = self.schedule(&roots)?;
-        Ok(self.allocate_slots(&order, &roots, can_reuse))
+        let (order, culled) = self.schedule(&roots)?;
+        Ok(self.allocate_slots(&order, &roots, culled, can_reuse))
     }
 
     fn attachment_roots(&self) -> Result<Vec<usize>, GraphError> {
@@ -184,7 +215,7 @@ impl<D: Clone + Eq, N: Clone> RenderGraph<D, N> {
             .is_some_and(|resource| resource.label == id.1)
     }
 
-    fn schedule(&self, roots: &[usize]) -> Result<Vec<usize>, GraphError> {
+    fn schedule(&self, roots: &[usize]) -> Result<(Vec<usize>, Vec<PassId>), GraphError> {
         let resource_index = |pass, resource: ResourceId| {
             if self.contains(resource) {
                 Ok(resource.0)
@@ -273,28 +304,71 @@ impl<D: Clone + Eq, N: Clone> RenderGraph<D, N> {
             }
         }
 
-        topological_order(&successors, indegrees).map_err(|cycle| GraphError::Cycle {
-            passes: cycle
-                .into_iter()
-                .map(|index| self.passes[index].record.id)
-                .collect(),
-        })
+        let mut order =
+            topological_order(&successors, indegrees).map_err(|cycle| GraphError::Cycle {
+                passes: cycle
+                    .into_iter()
+                    .map(|index| self.passes[index].record.id)
+                    .collect(),
+            })?;
+
+        // Validate even dead declarations. Only data dependencies require a producer to run.
+        let mut culled = Vec::new();
+        if self.passes.iter().any(|pass| !pass.side_effect) {
+            let mut live = vec![false; self.passes.len()];
+            for &index in order.iter().rev() {
+                let pass = &self.passes[index];
+                live[index] |= pass.side_effect
+                    || pass.record.writes.iter().any(|id| {
+                        self.resources[id.0].output
+                            || self.resources[roots[id.0]].descriptor.is_none()
+                    });
+                if live[index] {
+                    for id in &pass.record.reads {
+                        if let Some(producer) = producers[id.0] {
+                            live[producer] = true;
+                        }
+                    }
+                }
+            }
+            order.retain(|&index| {
+                if !live[index] {
+                    culled.push(self.passes[index].record.id);
+                }
+                live[index]
+            });
+        }
+        Ok((order, culled))
     }
 
     fn allocate_slots(
         &self,
         order: &[usize],
         roots: &[usize],
+        culled: Vec<PassId>,
         can_reuse: impl Fn(&D) -> bool,
     ) -> CompiledRenderGraph<D, N> {
+        let mut discardable = vec![false; self.resources.len()];
         let mut last_uses = vec![0; self.resources.len()];
         for (step, &pass_index) in order.iter().enumerate() {
             let pass = &self.passes[pass_index].record;
-            for resource in pass.reads.iter().chain(&pass.writes) {
+            for resource in &pass.writes {
+                let root = roots[resource.0];
+                last_uses[root] = step;
+                discardable[resource.0] =
+                    self.resources[root].descriptor.is_some() && !self.resources[resource.0].output;
+            }
+            for resource in &pass.reads {
                 last_uses[roots[resource.0]] = step;
+                discardable[resource.0] = false;
             }
         }
 
+        for (index, resource) in self.resources.iter().enumerate() {
+            if resource.output {
+                last_uses[roots[index]] = order.len();
+            }
+        }
         let mut slots = vec![None; self.resources.len()];
         let mut slot_descriptors = Vec::new();
         let mut slot_last_uses = Vec::new();
@@ -329,6 +403,8 @@ impl<D: Clone + Eq, N: Clone> RenderGraph<D, N> {
         }
 
         CompiledRenderGraph {
+            culled,
+            discardable,
             passes: order
                 .iter()
                 .map(|&index| self.passes[index].record.clone())
@@ -405,12 +481,25 @@ pub struct CompiledPass<N> {
 /// The command order and transient bindings used to execute a graph.
 #[derive(Debug)]
 pub struct CompiledRenderGraph<D, N = ()> {
+    culled: Vec<PassId>,
+    discardable: Vec<bool>,
     passes: Vec<CompiledPass<N>>,
     slots: Vec<Option<usize>>,
     slot_descriptors: Vec<D>,
 }
 
 impl<D, N> CompiledRenderGraph<D, N> {
+    /// Pure passes omitted from execution, in their original scheduled order.
+    pub fn culled_passes(&self) -> &[PassId] {
+        &self.culled
+    }
+
+    /// True only for a live write to a transient version with no live reader or export.
+    /// This describes the end of the logical step, independent of physical render passes.
+    pub fn write_is_discardable(&self, version: ResourceId) -> bool {
+        self.discardable.get(version.0).copied().unwrap_or(false)
+    }
+
     /// Returns the pass instances in command recording order.
     pub fn passes(&self) -> &[CompiledPass<N>] {
         &self.passes
@@ -432,6 +521,8 @@ impl<D, N> CompiledRenderGraph<D, N> {
 pub enum GraphError {
     #[error("duplicate render pass {:?}", .0.0)]
     DuplicatePass(PassId),
+    #[error("undeclared graph output {0:?}")]
+    UndeclaredOutput(ResourceId),
     #[error("undeclared previous render resource version {0:?}")]
     InvalidPreviousVersion(ResourceId),
     #[error("render resource version {0:?} has multiple successors")]

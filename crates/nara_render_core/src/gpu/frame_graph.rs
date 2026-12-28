@@ -20,6 +20,11 @@ use super::{
     submission::{SubmissionBindings, SubmissionPlan},
 };
 
+mod attachment;
+pub use attachment::{
+    AttachmentEscape, AttachmentInitial, AttachmentIntent, AttachmentRole, AttachmentWriteInfo,
+    PhysicalPassCount,
+};
 mod bindings;
 mod features;
 pub use features::{
@@ -270,7 +275,7 @@ impl FrameDeclaration {
             .graph
             .compile_with_reuse(PooledTextureDescriptor::can_alias)?;
         Ok(FramePlan {
-            inspection: Arc::new(self.graph.inspect(&graph)),
+            inspection: Arc::new(self.graph.inspect(&graph, &self.view_keys)),
             shared_outputs: self
                 .shared_transients
                 .iter()

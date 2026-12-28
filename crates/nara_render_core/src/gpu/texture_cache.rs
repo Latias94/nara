@@ -251,7 +251,17 @@ impl PooledTextureDescriptor {
     }
 }
 
-fn estimated_allocation_bytes(descriptor: &wgpu::TextureDescriptor<'_>) -> u64 {
+fn estimated_allocation_bytes(
+    descriptor: &wgpu::TextureDescriptor<'_>,
+    transient_saves_memory: bool,
+) -> u64 {
+    if transient_saves_memory
+        && descriptor
+            .usage
+            .contains(wgpu::TextureUsages::TRANSIENT_ATTACHMENT)
+    {
+        return 0;
+    }
     (0..descriptor.mip_level_count)
         .filter_map(|mip| descriptor.mip_level_size(mip))
         .map(|size| descriptor.format.theoretical_memory_footprint(size))
@@ -521,7 +531,10 @@ impl TextureCache {
                 handle: GpuTextureHandle { texture, view },
                 allocation: OnceLock::new(),
                 descriptor,
-                estimated_bytes: estimated_allocation_bytes(&allocation),
+                estimated_bytes: estimated_allocation_bytes(
+                    &allocation,
+                    context.transient_saves_memory(),
+                ),
                 last_used_frame: frame,
             };
             (cached, reservation)
