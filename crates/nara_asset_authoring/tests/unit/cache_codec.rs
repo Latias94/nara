@@ -434,6 +434,49 @@ fn filesystem_errors_do_not_masquerade_as_cancellation_or_admission_failure() {
 }
 
 #[test]
+fn explicit_keys_reuse_the_uncontended_tier_without_retrying_the_busy_one() {
+    for busy_local in [false, true] {
+        let project = tempfile::tempdir().unwrap();
+        let shared = tempfile::tempdir().unwrap();
+        let cache = ImportCache::new(project.path())
+            .unwrap()
+            .best_effort()
+            .with_shared_ddc(SharedDdcConfig::read_write(shared.path().to_owned()));
+        let directory = if busy_local {
+            cache.directory(true).unwrap()
+        } else {
+            SourceDirectory::open_root(shared.path()).unwrap()
+        };
+        let lock = coordination_file(&directory).unwrap();
+        lock.try_lock().unwrap();
+        let mut stop = || false;
+        let mut options = ImportCacheOptions::new(&mut stop);
+        options.lock_timeout = Some(Duration::ZERO);
+        let mut calls = 0;
+        for _ in 0..2 {
+            let result = cache
+                .get_or_insert_bundle_bounded(
+                    key(),
+                    || {
+                        calls += 1;
+                        Ok::<_, io::Error>(bundle(b"data"))
+                    },
+                    &mut options,
+                )
+                .unwrap();
+            assert_eq!(result.primary().bytes, b"data");
+        }
+        let stats = cache.stats();
+        assert_eq!(calls, 1);
+        assert_eq!(stats.l1_hits, usize::from(!busy_local));
+        assert_eq!(stats.l2_hits, usize::from(busy_local));
+        assert_eq!(stats.l2_writes, usize::from(busy_local));
+        assert_eq!(stats.l2_promotions, 0);
+        assert_eq!(cache.publish_failures(), 0);
+    }
+}
+
+#[test]
 fn cancellation_during_l2_publication_is_not_a_best_effort_failure() {
     let project = tempfile::tempdir().unwrap();
     let shared = tempfile::tempdir().unwrap();

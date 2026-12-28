@@ -167,6 +167,54 @@ fn reserved_suffix_accepts_a_typed_project_importer() {
     assert_eq!(archive.entry(ID.parse().unwrap()).unwrap().kind, kind);
 }
 
+#[cfg(not(feature = "ai"))]
+#[test]
+fn host_ai_primary_and_named_products_fail_before_receipt_origin_dispatch() {
+    use nara_asset::cooked::{NpakCompression, NpakInput, encode_npak};
+    for named in [false, true] {
+        let dir = project("relay.bin", "studio.rules");
+        let root = dir.path();
+        let report = custom_cook(root, NpakEntryKind::Raw).unwrap();
+        let id = ID.parse().unwrap();
+        let mut rows = vec![NpakInput::new(
+            id,
+            if named {
+                NpakEntryKind::Raw
+            } else {
+                NpakEntryKind::AiBundle
+            },
+            b"fixture",
+            NpakCompression::None,
+        )];
+        if named {
+            rows.push(NpakInput::for_product(
+                AssetProductRef::named(id, "brain").unwrap(),
+                NpakEntryKind::AiBundle,
+                b"fixture",
+                NpakCompression::None,
+            ));
+        }
+        let bytes = encode_npak(&rows).unwrap();
+        fs::write(&report.archive, &bytes).unwrap();
+        let path = report.archive.with_file_name("game.npak.receipt.json");
+        let mut receipt: serde_json::Value =
+            serde_json::from_slice(&fs::read(&path).unwrap()).unwrap();
+        assert_eq!(receipt["cook"]["inputs"]["imports"][ID]["origin"], "Host");
+        receipt["archive"]["len"] = bytes.len().into();
+        receipt["archive"]["hash"] = hash::hash_bytes(&bytes).to_hex().to_string().into();
+        fs::write(path, serde_json::to_vec(&receipt).unwrap()).unwrap();
+        assert!(recook_reason(root).contains("ai Cook feature"));
+        assert!(matches!(
+            open_bake_archive(root, &root.join("assets"), || false),
+            Err(DeliveryError::RecookRequired(_))
+        ));
+        assert!(matches!(
+            verify_delivery_archive_interruptible(root, &root.join("assets"), || false),
+            Err(DeliveryError::RecookRequired(_))
+        ));
+    }
+}
+
 #[cfg(not(feature = "gameplay"))]
 mod disabled {
     use super::*;

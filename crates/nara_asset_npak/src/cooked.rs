@@ -63,6 +63,12 @@ pub const MAX_NPAK_ENTRY_BYTES: usize = 256 * 1024 * 1024;
 /// Bounds block length accumulation and output offsets on 32-bit readers as well.
 pub const MAX_NPAK_LZ4_BYTES: usize = 15 * 1024 * 1024;
 
+fn product_limit(kind: NpakEntryKind) -> usize {
+    kind.default_max_product_bytes()
+        .unwrap_or(MAX_NPAK_ENTRY_BYTES)
+        .min(MAX_NPAK_ENTRY_BYTES)
+}
+
 const MAGIC: &[u8; 4] = b"NPAK";
 const HEADER_BYTES: usize = 26;
 const TOC_ROW_BYTES: usize = 68;
@@ -154,7 +160,7 @@ pub enum NpakError {
     DuplicatePath(AssetSourcePath),
     #[error("NPAK source path '{path}' refers to missing primary product '{id}'")]
     MissingPathTarget { path: AssetSourcePath, id: AssetId },
-    #[error("NPAK product '{reference}' exceeds the {MAX_NPAK_ENTRY_BYTES}-byte limit")]
+    #[error("NPAK product '{reference}' exceeds its size limit")]
     EntryTooLarge { reference: AssetProductRef },
     #[error("NPAK does not contain product '{0}'")]
     NotFound(AssetProductRef),
@@ -832,8 +838,7 @@ fn read_toc(
         let offset = row.u64().map_err(truncated)?;
         let stored_len = row.u64().map_err(truncated)?;
         let uncompressed_len = row.u64().map_err(truncated)?;
-        if stored_len > MAX_NPAK_ENTRY_BYTES as u64
-            || uncompressed_len > MAX_NPAK_ENTRY_BYTES as u64
+        if stored_len > MAX_NPAK_ENTRY_BYTES as u64 || uncompressed_len > product_limit(kind) as u64
         {
             return Err(NpakError::EntryTooLarge { reference });
         }

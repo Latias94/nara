@@ -69,12 +69,63 @@ pub(crate) enum Decoded<'a> {
     PoseDatabase(nara_animation::PoseDatabaseAsset),
 }
 
+/// These reserved importers require their feature even for a same-ID host
+/// adapter. Check the declared role before running it or accepting its receipt.
+pub(super) fn ensure_importer_available(id: &str) -> Result<(), &'static str> {
+    if matches!(
+        id,
+        nara_asset::GAMEPLAY_IMPORTER
+            | nara_asset::AI_IMPORTER
+            | nara_asset::SHADER_GRAPH_IMPORTER
+            | nara_asset::VFX_GRAPH_IMPORTER
+    ) && let Some(kind) = nara_asset::authoring_importer_primary_kind(id)
+    {
+        ensure_available(kind)?;
+    }
+    Ok(())
+}
+
+/// Shared by direct imports, external responses and receipt verification.
+pub(crate) fn ensure_available(kind: NpakEntryKind) -> Result<(), &'static str> {
+    match kind {
+        NpakEntryKind::Shader2d if !cfg!(feature = "2d") => {
+            Err("sprite shader products require the 2d Cook feature")
+        }
+        NpakEntryKind::NavMesh2d if !cfg!(feature = "2d") => {
+            Err("2D navigation requires the `2d` Cook feature")
+        }
+        NpakEntryKind::NavMesh3d if !cfg!(feature = "3d") => {
+            Err("3D navigation requires the `3d` Cook feature")
+        }
+        NpakEntryKind::VfxEffect3d if !cfg!(feature = "3d") => {
+            Err("VFX products require the 3d Cook feature")
+        }
+        NpakEntryKind::Shader3d if !cfg!(feature = "3d") => {
+            Err("3D shader products require the 3d Cook feature")
+        }
+        NpakEntryKind::SkeletalClip if !cfg!(feature = "3d") => {
+            Err("skeletal clip products require the 3d Cook feature")
+        }
+        NpakEntryKind::PoseDatabase if !cfg!(feature = "3d") => {
+            Err("pose database products require the 3d Cook feature")
+        }
+        NpakEntryKind::Gameplay if !cfg!(feature = "gameplay") => {
+            Err("Gameplay catalogs require the gameplay Cook feature")
+        }
+        NpakEntryKind::AiBundle if !cfg!(feature = "ai") => {
+            Err("AI bundles require the ai Cook feature")
+        }
+        _ => Ok(()),
+    }
+}
+
 pub(crate) fn decode<'a>(
     reference: AssetProductRef,
     kind: NpakEntryKind,
     bytes: &'a [u8],
     dependencies: &[AssetProductRef],
 ) -> Result<(Decoded<'a>, References), String> {
+    ensure_available(kind)?;
     let mut refs = References::default();
     let mut decoded = Decoded::Complete;
     match kind {
@@ -96,18 +147,18 @@ pub(crate) fn decode<'a>(
             let image = ImageAsset::from_cooked(bytes).map_err(|error| error.to_string())?;
             decoded = Decoded::Image(image);
         }
-        #[cfg(feature = "2d")]
         NpakEntryKind::Shader2d => {
-            let hook = Shader2dAsset::from_cooked(bytes).map_err(|error| error.to_string())?;
-            nara_render_frame::shader::wgsl::validate_hook_syntax(hook.wgsl(), "material_fragment")
+            #[cfg(feature = "2d")]
+            {
+                let hook = Shader2dAsset::from_cooked(bytes).map_err(|error| error.to_string())?;
+                nara_render_frame::shader::wgsl::validate_hook_syntax(
+                    hook.wgsl(),
+                    "material_fragment",
+                )
                 .map_err(|error| error.to_string())?;
+            }
         }
-        #[cfg(not(feature = "2d"))]
-        NpakEntryKind::Shader2d => {
-            return Err(String::from(
-                "sprite shader products require the 2d Cook feature",
-            ));
-        }
+
         NpakEntryKind::PostProcessShader => {
             let cooked = PostProcessShaderAsset::cook_wgsl(
                 std::str::from_utf8(bytes).map_err(|error| error.to_string())?,
@@ -216,14 +267,10 @@ pub(crate) fn decode<'a>(
         NpakEntryKind::NavMesh2d => {
             #[cfg(feature = "2d")]
             nara_nav::NavMesh2dAsset::from_cooked(bytes).map_err(|error| error.to_string())?;
-            #[cfg(not(feature = "2d"))]
-            return Err(String::from("2D navigation requires the `2d` Cook feature"));
         }
         NpakEntryKind::NavMesh3d => {
             #[cfg(feature = "3d")]
             nara_nav::NavMesh3dAsset::from_cooked(bytes).map_err(|error| error.to_string())?;
-            #[cfg(not(feature = "3d"))]
-            return Err(String::from("3D navigation requires the `3d` Cook feature"));
         }
         NpakEntryKind::Heightfield => {
             nara_asset::Heightfield3dAsset::from_cooked(bytes)
@@ -252,34 +299,31 @@ pub(crate) fn decode<'a>(
             refs.required_typed.extend(model.dependencies());
             decoded = Decoded::Model(model);
         }
-        #[cfg(feature = "3d")]
         NpakEntryKind::VfxEffect3d => {
-            let effect = nara_asset::VfxEffect3dAsset::from_cooked(bytes)
-                .map_err(|error| error.to_string())?;
-            crate::graphs::validate_effect(&effect).map_err(|e| e.to_string())?;
-            refs.required_typed.extend(effect.dependencies());
+            #[cfg(feature = "3d")]
+            {
+                let effect = nara_asset::VfxEffect3dAsset::from_cooked(bytes)
+                    .map_err(|error| error.to_string())?;
+                crate::graphs::validate_effect(&effect).map_err(|e| e.to_string())?;
+                refs.required_typed.extend(effect.dependencies());
+            }
         }
-        #[cfg(not(feature = "3d"))]
-        NpakEntryKind::VfxEffect3d => {
-            return Err(String::from("VFX products require the 3d Cook feature"));
-        }
+
         NpakEntryKind::Material3d => {
             let material =
                 Material3dAsset::from_cooked(bytes).map_err(|error| error.to_string())?;
             refs.required_typed.extend(material.dependencies());
             decoded = Decoded::Material(Box::new(material));
         }
-        #[cfg(feature = "3d")]
         NpakEntryKind::Shader3d => {
-            let shader = Shader3dAsset::from_cooked(bytes).map_err(|error| error.to_string())?;
-            decoded = Decoded::Shader3d(shader);
+            #[cfg(feature = "3d")]
+            {
+                let shader =
+                    Shader3dAsset::from_cooked(bytes).map_err(|error| error.to_string())?;
+                decoded = Decoded::Shader3d(shader);
+            }
         }
-        #[cfg(not(feature = "3d"))]
-        NpakEntryKind::Shader3d => {
-            return Err(String::from(
-                "3D shader products require the 3d Cook feature",
-            ));
-        }
+
         NpakEntryKind::LocalizationCatalog => {
             nara_content::loc::LocalizationCatalog::from_cooked(bytes)
                 .map_err(|error| error.to_string())?;
@@ -329,66 +373,60 @@ pub(crate) fn decode<'a>(
             nara_render_data::mesh2d::Mesh2dAsset::from_cooked(bytes)
                 .map_err(|error| error.to_string())?;
         }
-        #[cfg(feature = "3d")]
         NpakEntryKind::SkeletalClip => {
-            nara_animation::SkeletalClipAsset::validate_bytes(bytes)
-                .map_err(|error| error.to_string())?;
-        }
-        #[cfg(not(feature = "3d"))]
-        NpakEntryKind::SkeletalClip => {
-            return Err(String::from(
-                "skeletal clip products require the 3d Cook feature",
-            ));
-        }
-        #[cfg(feature = "3d")]
-        NpakEntryKind::PoseDatabase => {
-            let parsed = if bytes.starts_with(b"NPDB") {
-                nara_animation::PoseDatabaseAsset::from_cooked(bytes)
-            } else {
-                nara_animation::PoseDatabaseAsset::from_bytes(bytes.to_vec())
+            #[cfg(feature = "3d")]
+            {
+                nara_animation::SkeletalClipAsset::validate_bytes(bytes)
+                    .map_err(|error| error.to_string())?;
             }
-            .map_err(|error| error.to_string())?;
-            let expected_clips = parsed.clip_count() as usize;
-            let hot_clips: Vec<AssetProductRef> = if !parsed.hot_clips().is_empty() {
-                if !dependencies.is_empty() && dependencies != parsed.hot_clips() {
+        }
+
+        NpakEntryKind::PoseDatabase => {
+            #[cfg(feature = "3d")]
+            {
+                let parsed = if bytes.starts_with(b"NPDB") {
+                    nara_animation::PoseDatabaseAsset::from_cooked(bytes)
+                } else {
+                    nara_animation::PoseDatabaseAsset::from_bytes(bytes.to_vec())
+                }
+                .map_err(|error| error.to_string())?;
+                let expected_clips = parsed.clip_count() as usize;
+                let hot_clips: Vec<AssetProductRef> = if !parsed.hot_clips().is_empty() {
+                    if !dependencies.is_empty() && dependencies != parsed.hot_clips() {
+                        return Err(format!(
+                            "pose database {reference} product dependencies do not match embedded NPDB hot clip table"
+                        ));
+                    }
+                    parsed.hot_clips().to_vec()
+                } else {
+                    if dependencies.len() != expected_clips {
+                        return Err(format!(
+                            "pose database {reference} declares {expected_clips} clips but lists {} hot clip dependencies",
+                            dependencies.len()
+                        ));
+                    }
+                    dependencies.to_vec()
+                };
+                if hot_clips.len() != expected_clips {
                     return Err(format!(
-                        "pose database {reference} product dependencies do not match embedded NPDB hot clip table"
+                        "pose database {reference} declares {expected_clips} clips but binds {} hot clips",
+                        hot_clips.len()
                     ));
                 }
-                parsed.hot_clips().to_vec()
-            } else {
-                if dependencies.len() != expected_clips {
-                    return Err(format!(
-                        "pose database {reference} declares {expected_clips} clips but lists {} hot clip dependencies",
-                        dependencies.len()
-                    ));
-                }
-                dependencies.to_vec()
-            };
-            if hot_clips.len() != expected_clips {
-                return Err(format!(
-                    "pose database {reference} declares {expected_clips} clips but binds {} hot clips",
-                    hot_clips.len()
-                ));
+                let cooked_db = parsed
+                    .with_hot_clips(hot_clips)
+                    .map_err(|error| error.to_string())?;
+                refs.required_typed.extend(
+                    cooked_db
+                        .hot_clips()
+                        .iter()
+                        .copied()
+                        .map(|target| (target, NpakEntryKind::SkeletalClip)),
+                );
+                decoded = Decoded::PoseDatabase(cooked_db);
             }
-            let cooked_db = parsed
-                .with_hot_clips(hot_clips)
-                .map_err(|error| error.to_string())?;
-            refs.required_typed.extend(
-                cooked_db
-                    .hot_clips()
-                    .iter()
-                    .copied()
-                    .map(|target| (target, NpakEntryKind::SkeletalClip)),
-            );
-            decoded = Decoded::PoseDatabase(cooked_db);
         }
-        #[cfg(not(feature = "3d"))]
-        NpakEntryKind::PoseDatabase => {
-            return Err(String::from(
-                "pose database products require the 3d Cook feature",
-            ));
-        }
+
         NpakEntryKind::CharacterRig => {
             CharacterRigAsset::from_cooked(bytes).map_err(|error| error.to_string())?;
         }
@@ -403,16 +441,10 @@ pub(crate) fn decode<'a>(
                 }
                 nara_gameplay::wire::validate_cooked(bytes).map_err(|error| error.to_string())?;
             }
-            #[cfg(not(feature = "gameplay"))]
-            return Err(String::from(
-                "Gameplay catalogs require the gameplay Cook feature",
-            ));
         }
         NpakEntryKind::AiBundle => {
             #[cfg(feature = "ai")]
             crate::ai::validate_shipping(bytes).map_err(|error| error.to_string())?;
-            #[cfg(not(feature = "ai"))]
-            return Err(String::from("AI bundles require the ai Cook feature"));
         }
         NpakEntryKind::Quest => {
             nara_narrative::validate_cooked_quest(bytes).map_err(|error| error.to_string())?;

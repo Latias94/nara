@@ -177,43 +177,12 @@ pub(super) fn resolve_product_kind(raw: &str) -> Result<NpakEntryKind, ExternalT
 }
 
 fn ensure_builtin_kind_supported(kind: NpakEntryKind) -> Result<(), ExternalToolError> {
-    #[cfg(not(feature = "gameplay"))]
-    if kind == NpakEntryKind::Gameplay {
-        return Err(ExternalToolError::InvalidProductKind {
+    crate::delivery::product_validation::ensure_available(kind).map_err(|reason| {
+        ExternalToolError::InvalidProductKind {
             kind: kind.to_string(),
-            reason: "Gameplay catalogs require the gameplay Cook feature",
-        });
-    }
-    #[cfg(not(feature = "ai"))]
-    if kind == NpakEntryKind::AiBundle {
-        return Err(ExternalToolError::InvalidProductKind {
-            kind: kind.to_string(),
-            reason: "built-in AI product kind requires the `ai` Cook feature",
-        });
-    }
-    #[cfg(not(feature = "2d"))]
-    if matches!(kind, NpakEntryKind::Shader2d | NpakEntryKind::NavMesh2d) {
-        return Err(ExternalToolError::InvalidProductKind {
-            kind: kind.to_string(),
-            reason: "built-in 2D product kind requires the `2d` Cook feature",
-        });
-    }
-    #[cfg(not(feature = "3d"))]
-    if matches!(
-        kind,
-        NpakEntryKind::Shader3d
-            | NpakEntryKind::VfxEffect3d
-            | NpakEntryKind::NavMesh3d
-            | NpakEntryKind::SkeletalClip
-            | NpakEntryKind::PoseDatabase
-    ) {
-        return Err(ExternalToolError::InvalidProductKind {
-            kind: kind.to_string(),
-            reason: "built-in 3D product kind requires the `3d` Cook feature",
-        });
-    }
-    let _ = kind;
-    Ok(())
+            reason,
+        }
+    })
 }
 
 #[derive(Debug)]

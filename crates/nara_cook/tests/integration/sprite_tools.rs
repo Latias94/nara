@@ -283,6 +283,57 @@ fn same_directory_skips_only_manifest_pages_and_reports_orphan_maps() {
 }
 
 #[test]
+fn atlas_shrink_and_channel_removal_are_stable_across_repeated_overwrites() {
+    for same_dir in [true, false] {
+        let tmp = tempfile::tempdir().unwrap();
+        let mut req = atlas_request(tmp.path());
+        if same_dir {
+            req.output_dir = req.source_dir.clone();
+        }
+        req.max_page_size = 8;
+        req.padding = 0;
+        req.extrude = 0;
+        req.dry_run = false;
+        req.overwrite = true;
+        for (i, name) in ["a.png", "b.png", "a_normal.png", "b_normal.png"]
+            .iter()
+            .enumerate()
+        {
+            png(&req.source_dir.join(name), 8, 8, &[i as u8 + 1; 256]);
+        }
+        let first = sprite_atlas(&req).unwrap();
+        assert_eq!(first.pages.len(), 2);
+        assert_eq!(sprite_atlas(&req).unwrap(), first);
+        for name in ["b.png", "b_normal.png"] {
+            fs::remove_file(req.source_dir.join(name)).unwrap();
+        }
+        req.dry_run = true;
+        let preview = sprite_atlas(&req).unwrap();
+        assert!(req.output_dir.join("hero_page1.png").exists());
+        req.dry_run = false;
+        let shrunk = sprite_atlas(&req).unwrap();
+        assert_eq!(shrunk, preview);
+        assert_eq!(shrunk.pages.len(), 1);
+        assert_eq!(shrunk.frames.len(), 1);
+        assert!(!req.output_dir.join("hero_page1.png").exists());
+        assert!(!req.output_dir.join("hero_page1_normal.png").exists());
+        assert_eq!(sprite_atlas(&req).unwrap(), shrunk);
+        assert!(req.output_dir.join("hero_page0_normal.png").exists());
+        fs::remove_file(req.source_dir.join("a_normal.png")).unwrap();
+        let bare = sprite_atlas(&req).unwrap();
+        assert!(!req.output_dir.join("hero_page0_normal.png").exists());
+        assert_eq!(sprite_atlas(&req).unwrap(), bare);
+        assert!(fs::read_dir(&req.output_dir).unwrap().all(|entry| {
+            !entry
+                .unwrap()
+                .file_name()
+                .to_string_lossy()
+                .starts_with(".nara-sprite-")
+        }));
+    }
+}
+
+#[test]
 fn atlas_never_overwrites_source_pages_or_companions() {
     for filename in ["atlas_page0.png", "atlas_page0_normal.png"] {
         let tmp = tempfile::tempdir().unwrap();

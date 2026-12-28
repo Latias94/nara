@@ -110,6 +110,9 @@ mod tests {
             .import_cache_dir()
             .join(format!("bundle-{}.bin", "0".repeat(64)));
         fs::write(&artifact, b"evict").unwrap();
+        for index in 0..256 {
+            fs::write(artifact.with_file_name(format!("ignored-{index}")), []).unwrap();
+        }
         let (sender, receiver) = mpsc::sync_channel(1);
         let (entered, started) = mpsc::channel();
         let cancel = Arc::new(AtomicBool::new(false));
@@ -119,7 +122,7 @@ mod tests {
             let mut polls = 0;
             sweep_when_idle(&active, receiver, Duration::ZERO, || {
                 polls += 1;
-                if polls == 2 {
+                if polls == 32 {
                     // The worker owns the coordination lock and has started enumeration.
                     entered.send(()).unwrap();
                     let start = Instant::now();
@@ -139,7 +142,9 @@ mod tests {
         })));
         started.recv_timeout(Duration::from_secs(5)).unwrap();
         assert!(cache.try_prune(cache.gc_policy()).unwrap().is_none());
+        let dropping = Instant::now();
         drop(gc);
+        assert!(dropping.elapsed() < Duration::from_secs(1));
         assert!(artifact.exists());
         assert_eq!(cache.prune_configured().unwrap().removed_entries, 1);
     }

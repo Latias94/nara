@@ -4,9 +4,8 @@ use std::io::{BufWriter, Cursor, Seek, SeekFrom, Write};
 use zstd::zstd_safe;
 
 use super::{
-    AssetId, AssetProductRef, AssetSourcePath, HEADER_BYTES, MAGIC, MAX_NPAK_ENTRIES,
-    MAX_NPAK_ENTRY_BYTES, NPAK_VERSION, NpakCompression, NpakEntry, NpakEntryKind, NpakError,
-    TOC_ROW_BYTES,
+    AssetId, AssetProductRef, AssetSourcePath, HEADER_BYTES, MAGIC, MAX_NPAK_ENTRIES, NPAK_VERSION,
+    NpakCompression, NpakEntry, NpakEntryKind, NpakError, TOC_ROW_BYTES,
     paths::{COUNT_BYTES, MAX_INDEX_BYTES, MAX_PATH_BYTES, ROW_HEADER_BYTES},
     resize_bytes,
 };
@@ -105,7 +104,7 @@ pub fn write_npak_with_paths(
                 kind: entry.kind,
             });
         }
-        if entry.bytes.len() > MAX_NPAK_ENTRY_BYTES {
+        if entry.bytes.len() > super::product_limit(entry.kind) {
             return Err(NpakError::EntryTooLarge {
                 reference: entry.reference,
             });

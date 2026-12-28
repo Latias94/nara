@@ -526,11 +526,40 @@ fn retry_publish(error: &io::Error) -> bool {
         )
 }
 
-/// A contended lookup permits one fully checked import without another lock wait.
 enum Lookup<T> {
-    Hit(T, CacheHitTier),
-    Miss,
-    Contended,
+    Hit(T, bool), // Promote an L2 hit only if L1 was available.
+    Miss(PublishPlan),
+}
+
+#[derive(Clone, Copy)]
+struct PublishPlan {
+    local: bool,
+    shared: bool,
+}
+
+impl PublishPlan {
+    fn local_write<T>(
+        self,
+        cache: &ImportCache,
+        options: &mut ImportCacheOptions<'_>,
+        write: impl FnMut(&mut ImportCacheOptions<'_>) -> io::Result<T>,
+    ) -> io::Result<Option<T>> {
+        if !self.local {
+            return Ok(None);
+        }
+        if self.shared {
+            return cache.publish_with_recovery(options, write);
+        }
+        // The shared lookup already spent the lock budget. Try L1 once, even
+        // when an explicit-key winner needs a lock upgrade.
+        let timeout = options.lock_timeout.replace(Duration::ZERO);
+        let result = cache.publish_with_recovery(options, write);
+        options.lock_timeout = timeout;
+        match result {
+            Err(error) if error.kind() == io::ErrorKind::TimedOut => Ok(None),
+            result => result,
+        }
+    }
 }
 
 /// An import cache rooted at a trusted project directory handle. Cache directories and entries
@@ -696,25 +725,21 @@ impl ImportCache {
             shared_ddc.as_ref(),
             |directory, touch, options| self.read_explicit(directory, key, touch, options),
         )? {
-            Lookup::Hit(bundle, tier) => {
-                if tier == CacheHitTier::L2 {
+            Lookup::Hit(bundle, promote) => {
+                if promote {
                     self.promote_to_l1(key, &DependencyManifest::default(), &bundle, options)?;
                 }
                 return Ok(bundle);
             }
-            Lookup::Miss => true,
-            Lookup::Contended => false,
+            Lookup::Miss(plan) => plan,
         };
         options.check_stop()?;
         let bundle = produce().map_err(ImportCacheError::Produce)?;
         options.check_bundle(&bundle)?;
         self.counters.misses.fetch_add(1, Ordering::Relaxed);
         options.last_hit_tier = Some(CacheHitTier::Miss);
-        if !publish {
-            return Ok(bundle);
-        }
         let bypass = options.bypass_cache;
-        let winner = self.publish_with_recovery(options, |options| {
+        let winner = publish.local_write(self, options, |options| {
             if bypass {
                 let directory = self.directory(true)?;
                 let _lock = shared_lock(&directory, options)?;
@@ -726,7 +751,8 @@ impl ImportCache {
             }
         })?;
         let final_bundle = winner.flatten().unwrap_or(bundle);
-        if let Some(config) = &shared_ddc
+        if publish.shared
+            && let Some(config) = &shared_ddc
             && config.mode.allows_write()
         {
             self.publish_to_l2(
@@ -827,16 +853,13 @@ impl ImportCache {
                 )
             },
         )? {
-            Lookup::Hit((bundle, dependencies), tier) => {
-                if tier == CacheHitTier::L2
-                    && self.promote_to_l1(key, &dependencies, &bundle, options)?
-                {
+            Lookup::Hit((bundle, dependencies), promote) => {
+                if promote && self.promote_to_l1(key, &dependencies, &bundle, options)? {
                     after_publish();
                 }
                 return Ok((bundle, Some(dependencies), true));
             }
-            Lookup::Miss => true,
-            Lookup::Contended => false,
+            Lookup::Miss(plan) => plan,
         };
         options.check_stop()?;
         let (bundle, dependencies) = registry
@@ -845,8 +868,8 @@ impl ImportCache {
         options.check_bundle(&bundle)?;
         self.counters.misses.fetch_add(1, Ordering::Relaxed);
         options.last_hit_tier = Some(CacheHitTier::Miss);
-        if publish && let Some(dependencies) = &dependencies {
-            let published = self.publish_with_recovery(options, |options| {
+        if let Some(dependencies) = &dependencies {
+            let published = publish.local_write(self, options, |options| {
                 let directory = self.directory(true)?;
                 let _lock = shared_lock(&directory, options)?;
                 Staging::write(&directory, key, dependencies, &bundle)?
@@ -855,7 +878,8 @@ impl ImportCache {
             if published.is_some() {
                 after_publish();
             }
-            if let Some(config) = &shared_ddc
+            if publish.shared
+                && let Some(config) = &shared_ddc
                 && config.mode.allows_write()
             {
                 self.publish_to_l2(config, key, dependencies, &bundle, options)?;
@@ -903,8 +927,12 @@ impl ImportCache {
         shared_ddc: Option<&SharedDdcConfig>,
         read: impl Fn(&SourceDirectory, Duration, &mut ImportCacheOptions<'_>) -> io::Result<Option<T>>,
     ) -> io::Result<Lookup<T>> {
+        let mut plan = PublishPlan {
+            local: true,
+            shared: true,
+        };
         if options.bypass_cache {
-            return Ok(Lookup::Miss);
+            return Ok(Lookup::Miss(plan));
         }
         match self.lookup(options, |directory, options| {
             read(directory, self.gc_policy.min_touch_interval, options)
@@ -912,27 +940,30 @@ impl ImportCache {
             Ok(Some(value)) => {
                 self.counters.l1_hits.fetch_add(1, Ordering::Relaxed);
                 options.last_hit_tier = Some(CacheHitTier::L1);
-                return Ok(Lookup::Hit(value, CacheHitTier::L1));
+                return Ok(Lookup::Hit(value, false));
             }
             Ok(None) => {}
             Err(error) if self.best_effort && error.kind() == io::ErrorKind::TimedOut => {
-                return Ok(Lookup::Contended);
+                plan.local = false;
             }
             Err(error) if self.can_reimport(&error) => {}
             Err(error) => return Err(error),
         }
         let Some(config) = shared_ddc.filter(|config| config.mode.allows_read()) else {
-            return Ok(Lookup::Miss);
+            return Ok(Lookup::Miss(plan));
         };
         match self.lookup_l2(config, options, read) {
             Ok(Some(value)) => {
                 self.counters.l2_hits.fetch_add(1, Ordering::Relaxed);
                 options.last_hit_tier = Some(CacheHitTier::L2);
-                Ok(Lookup::Hit(value, CacheHitTier::L2))
+                Ok(Lookup::Hit(value, plan.local))
             }
             Err(error) if is_terminal(&error) => Err(error),
-            Err(error) if error.kind() == io::ErrorKind::TimedOut => Ok(Lookup::Contended),
-            Ok(None) | Err(_) => Ok(Lookup::Miss),
+            Err(error) if error.kind() == io::ErrorKind::TimedOut => {
+                plan.shared = false;
+                Ok(Lookup::Miss(plan))
+            }
+            Ok(None) | Err(_) => Ok(Lookup::Miss(plan)),
         }
     }
 
@@ -1216,9 +1247,16 @@ fn shared_lock(
 }
 
 fn lock_with_stop(
-    try_lock: impl FnMut() -> Result<(), TryLockError>,
+    mut try_lock: impl FnMut() -> Result<(), TryLockError>,
     options: &mut ImportCacheOptions<'_>,
 ) -> io::Result<()> {
+    if options.lock_timeout == Some(Duration::ZERO) {
+        options.check_stop()?;
+        return try_lock().map_err(|error| match error {
+            TryLockError::WouldBlock => io::ErrorKind::TimedOut.into(),
+            TryLockError::Error(error) => error,
+        });
+    }
     let deadline = options
         .lock_timeout
         .and_then(|timeout| std::time::Instant::now().checked_add(timeout));
@@ -1226,7 +1264,7 @@ fn lock_with_stop(
     let mut cancelled = None;
     let acquired = nara_core::vfs::wait_for_lock(try_lock, || {
         cancelled = options.check_stop().err();
-        // Always allow the initial non-blocking attempt, even for a zero budget.
+        // Always allow the initial non-blocking attempt, before checking elapsed time.
         let expired = !first && deadline.is_some_and(|end| std::time::Instant::now() >= end);
         first = false;
         cancelled.is_some() || expired

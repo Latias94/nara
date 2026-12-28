@@ -189,17 +189,9 @@ fn open_receipted_archive(
             .map_err(DeliveryError::RecookRequired)?;
     check_stop(stop)?;
     let archive = NpakArchive::from_file(file)?;
-    #[cfg(not(feature = "gameplay"))]
-    if archive
-        .entries()
-        .iter()
-        .any(|entry| entry.kind == nara_asset::NpakEntryKind::Gameplay)
-    {
-        return Err(DeliveryError::RecookRequired(io::Error::new(
-            io::ErrorKind::InvalidData,
-            "Gameplay catalogs require the gameplay Cook feature",
-        )));
-    }
+    // All Bake and delivery readers share this entry point, including readers
+    // that only record dependencies for a subset of the sources.
+    freshness::check_archive_kinds(&archive).map_err(DeliveryError::RecookRequired)?;
     Ok(Some(BakeArchive {
         archive,
         receipt,
@@ -733,10 +725,7 @@ pub(crate) fn portable_bake_importer(importer: &dyn nara_asset::AssetImporter) -
             | nara_asset::MATERIAL_3D_IMPORTER
             | nara_asset::IMAGE_IMPORTER
             | nara_asset::HDR_IMAGE_IMPORTER
-    ) && stock_importers()
-        .ok()
-        .and_then(|registry| registry.get(importer.id()))
-        .is_some_and(|stock| std::ptr::addr_eq(stock, importer))
+    ) && assets::importers::is_stock(importer).unwrap_or(false)
 }
 
 impl DeliveryError {
