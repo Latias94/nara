@@ -10,7 +10,8 @@ use crate::bindings::{
     input::{Prepared, State},
 };
 use nara_input::{
-    InputConsumptionOwner, InputCorrelationId, InputCorrelationLedger, InputDispositionReason,
+    InputConsumptionOwner, InputCorrelationId, InputCorrelationLedger, InputDisposition,
+    InputDispositionReason,
 };
 
 pub(super) struct ActiveRun {
@@ -216,17 +217,34 @@ impl ActiveRun {
         }
         Ok(())
     }
-    fn finalize(&mut self, w: &World) {
+    fn finalize(&mut self, w: &mut World) {
+        let Some(mut ledger) = w.get_resource_mut::<InputCorrelationLedger>() else {
+            return;
+        };
         for (index, id) in self.correlations.drain(..) {
-            if let Some(d) = w
-                .get_resource::<InputCorrelationLedger>()
-                .and_then(|l| l.disposition(id))
-            {
-                self.result.input_receipts[index].consumed_by_ui = matches!(
+            let ui_consumed = |d: InputDisposition| {
+                matches!(
                     d.owner,
                     InputConsumptionOwner::Ui | InputConsumptionOwner::WorldUi
-                ) && d.reason
-                    == InputDispositionReason::Consumed;
+                ) && d.reason == InputDispositionReason::Consumed
+            };
+            // A key and its text share one receipt. A later unbound text edge must
+            // not hide a consumed key. Respect an explicit host decision first.
+            if ledger.disposition(id).is_none() {
+                let routed = ledger
+                    .records(id)
+                    .filter(|r| r.reason != InputDispositionReason::Pending)
+                    .map(|r| InputDisposition {
+                        owner: r.owner,
+                        reason: r.reason,
+                    })
+                    .max_by_key(|d| ui_consumed(*d));
+                if let Some(d) = routed {
+                    ledger.finalize(id, d);
+                }
+            }
+            if let Some(d) = ledger.disposition(id) {
+                self.result.input_receipts[index].consumed_by_ui = ui_consumed(d);
             }
         }
     }
@@ -446,7 +464,11 @@ impl DevRuntimeHost {
                     return;
                 }
                 Some(RuntimeControlStatus::Applied) => {
-                    run.finalize(rt.world());
+                    if !run.correlations.is_empty()
+                        && let Err(e) = scoped(rt, |w| run.finalize(w))
+                    {
+                        return self.respond(seq, *e);
+                    }
                     let index = run.result.ticks_executed as usize;
                     run.result.ticks_executed += 1;
                     if let Some(step) = run.replay.get(index) {

@@ -269,7 +269,15 @@ fn downstream_snapshots_are_available_without_gpu_bindings() {
         assert!(!snapshot.available);
         assert_eq!(snapshot.realtime.command_capacity, 512);
         let mixer = nara_audio::AudioMixer::mock().unwrap();
-        assert_eq!(mixer.causal_snapshot(), snapshot);
+        let live = mixer.causal_snapshot();
+        assert!(live.available);
+        assert_eq!(live.audio_epoch, Some(mixer.audio_epoch()));
+        assert!(live.transport.sample_rate > 0);
+        assert_eq!(
+            live.realtime.command_capacity,
+            snapshot.realtime.command_capacity
+        );
+        assert_eq!(live.voices.physical, 0);
         assert!(mixer.causal_why(1).is_none());
     }
 }

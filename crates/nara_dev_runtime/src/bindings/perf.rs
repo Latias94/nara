@@ -11,8 +11,7 @@ fn perf(w: &World, q: &ObserveRequest, s: SessionSampleStamp) -> Result<ObserveR
     #[cfg(feature = "render-data")]
     let data = render_metrics(w, s);
     let mut data = data;
-    if let Some(host) = w.get_resource::<crate::LifecycleTestHost>() {
-        let machine = host.lifecycle();
+    if let Some(machine) = super::lifecycle::machine(w) {
         data["lifecycle_metrics"] = json!({"attempts":machine.gpu().attempts,"overwritten":machine.history().overwritten()});
     }
     if let Some(ledger) = w.get_resource::<nara_input::InputCorrelationLedger>() {

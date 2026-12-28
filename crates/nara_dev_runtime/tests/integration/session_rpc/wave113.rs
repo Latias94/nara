@@ -234,15 +234,30 @@ fn bounded_synthetic_state_and_utf8_preflight() {
 }
 #[test]
 fn applied_receipt_resolves_all_correlated_edges() {
+    use nara_ecs::IntoScheduleConfigs;
     let mut app = App::new();
     app.add_plugin(nara_input::InputPlugin).unwrap();
     app.add_systems(
         nara_app::FrameIntent,
-        |mut ledger: nara_ecs::ResMut<InputCorrelationLedger>,
-         links: nara_ecs::Res<nara_dev_runtime::providers::SyntheticInputCorrelations>| {
+        (|mut ledger: nara_ecs::ResMut<InputCorrelationLedger>,
+          links: nara_ecs::Res<nara_dev_runtime::providers::SyntheticInputCorrelations>| {
             let id = links.for_message(0).unwrap();
             assert_eq!(links.for_message(1), Some(id));
-            assert_eq!(ledger.records(id).count(), 2);
+            assert_eq!(
+                ledger
+                    .records(id)
+                    .filter(|r| r.reason == InputDispositionReason::Pending)
+                    .count(),
+                2
+            );
+            assert_eq!(
+                ledger
+                    .records(id)
+                    .filter(|r| r.reason != InputDispositionReason::Pending
+                        && r.contribution_id.is_none())
+                    .count(),
+                2
+            );
             assert!(ledger.finalize(
                 id,
                 InputDisposition {
@@ -250,7 +265,8 @@ fn applied_receipt_resolves_all_correlated_edges() {
                     reason: InputDispositionReason::Consumed
                 }
             ));
-        },
+        })
+        .after(nara_input::InputSet::ResolveActions),
     )
     .unwrap();
     let mut s = Session::start(app);
@@ -471,4 +487,86 @@ fn typed_outer_world_snapshots_use_the_live_projection() {
         s.observe(ObserveView::Ui, summary("ui")).data["ime"]["enabled"],
         false
     );
+}
+
+#[test]
+fn lifecycle_provider_tracks_live_resources_until_a_test_host_takes_precedence() {
+    use nara_window::*;
+    let mut s = Session::start(App::new());
+    let read = |s: &mut Session| {
+        s.observe(
+            ObserveView::Status,
+            from_value(json!({"causal":{"domain":"lifecycle","mode":"summary"}})).unwrap(),
+        )
+        .data["lifecycle"]
+            .clone()
+    };
+    assert_eq!(read(&mut s)["available"], false);
+    s.mutate(|w| {
+        let id = WindowId::new(7);
+        w.insert_resource(PrimaryWindowId(id));
+        w.init_resource::<LifecycleStateMachine>();
+
+        w.get_resource_or_init::<WindowViewportRegistry>()
+            .publish(
+                id,
+                WindowViewportMetrics::from_resolution(WindowResolution::new(800, 600), 0).unwrap(),
+            )
+            .unwrap();
+    });
+    s.rt.suspend_simulation().unwrap();
+    s.rt.resume_simulation(Duration::from_millis(321)).unwrap();
+    let live = read(&mut s);
+    assert_eq!(live["available"], true);
+    assert_eq!(live["application"], ApplicationPhase::Starting as u8);
+    assert_eq!(live["window"], 7);
+    assert!(live["surface"].is_null());
+    assert_eq!(live["elapsed_ms"], 321);
+    assert_eq!(live["geometry_revision"], 1);
+    assert_eq!(live["visible_rect"], json!([0., 0., 800., 600.]));
+    struct Headless;
+    impl LifecycleEffectSink for Headless {
+        fn emit(&mut self, _: LifecycleEffect) -> Result<(), LifecycleError> {
+            Ok(())
+        }
+    }
+    s.mutate(|w| {
+        let mut machine = w.resource_mut::<LifecycleStateMachine>();
+        let generation = WindowGeneration::new(std::num::NonZeroU64::MIN);
+        for (sequence, event) in [
+            (
+                1,
+                LifecycleEvent::WindowCreated {
+                    window: WindowId::new(7),
+                    generation,
+                },
+            ),
+            (2, LifecycleEvent::ApplicationSuspended),
+        ] {
+            machine
+                .apply(
+                    LifecycleEnvelope {
+                        sequence,
+                        observed_ms: 0,
+                        window_generation: Some(generation),
+                        event,
+                    },
+                    &mut Headless,
+                )
+                .unwrap();
+        }
+    });
+    let live = read(&mut s);
+    assert_eq!(live["application"], ApplicationPhase::Suspended as u8);
+    assert_eq!(live["generations"][0], 1);
+    let history = s.observe(
+        ObserveView::Status,
+        from_value(json!({"causal":{"domain":"lifecycle","mode":"history","window":7}})).unwrap(),
+    );
+    assert_eq!(history.data["lifecycle"]["history"][1]["sequence"], 2);
+    s.mutate(|w| w.insert_resource(LifecycleTestHost::default()));
+    let logical = read(&mut s);
+    assert_eq!(logical["application"], ApplicationPhase::Active as u8);
+    assert_eq!(logical["window"], 1);
+    assert_eq!(logical["elapsed_ms"], 0);
 }
