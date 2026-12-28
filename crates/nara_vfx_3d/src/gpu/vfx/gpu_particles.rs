@@ -137,67 +137,6 @@ fn eligible_pose(
     pose.is_finite().then(|| GlobalTransform::from_affine(pose))
 }
 
-// Feature flags are static, while activity is per view. Only this feature
-// requests the shared stage's lighting bindings before shadow image ordering.
-#[derive(Default)]
-pub(crate) struct LightingDemand {
-    inspecting: Arc<std::sync::atomic::AtomicBool>,
-    query: CachedQuery<EmitterQuery>,
-    cpu: crate::vfx::VfxScene,
-    queries: crate::vfx::VfxQueries,
-    views: std::collections::HashSet<RenderViewId>,
-}
-impl LightingDemand {
-    pub(crate) fn new(inspecting: Arc<std::sync::atomic::AtomicBool>) -> Self {
-        Self {
-            inspecting,
-            ..Default::default()
-        }
-    }
-}
-impl RenderFeature3d for LightingDemand {
-    fn begin_frame_extraction(&mut self, _: &World, _: &[&RenderFramePacket], _: bool) {
-        self.inspecting
-            .store(true, std::sync::atomic::Ordering::Relaxed);
-    }
-    fn descriptor(&self) -> nara_render_3d::FeatureDescriptor {
-        nara_render_3d::FeatureDescriptor {
-            flags: nara_render_3d::FeatureFlags::SCENE_LIGHTING,
-            ..nara_render_3d::FeatureDescriptor::new(
-                nara_render_3d::RenderFeature3dStage::AfterTransparent,
-            )
-        }
-    }
-    fn is_active_for_view(&self, view: &ExtractedView) -> bool {
-        self.views.contains(&view.id)
-    }
-    fn extract(&mut self, world: &World, frames: &[&RenderFramePacket]) {
-        self.views.clear();
-        let cpu_lit = crate::gpu::has_lit_cpu_sources(world);
-        for view in frames.iter().flat_map(|f| f.views()) {
-            if view.dimension() != ViewDimension::ThreeD {
-                continue;
-            }
-            let visibility = nara_render_3d::ViewVisibility::capture(world, view);
-            let gpu_lit = self
-                .query
-                .iter(world)
-                .any(|(e, s, _, playback, transform)| {
-                    e.get::<crate::VfxLighting3d>().is_some_and(|v| v.lit)
-                        && visibility
-                            .sees(e.id(), e.get::<RenderLayers>().copied().unwrap_or_default())
-                        && eligible_pose(world, e, s, playback, transform).is_some()
-                });
-            if gpu_lit
-                || cpu_lit
-                    && crate::gpu::inspect_cpu_view(world, view, &mut self.cpu, &mut self.queries)
-            {
-                self.views.insert(view.id);
-            }
-        }
-    }
-}
-
 type EmitterQuery = (
     EntityRef<'static>,
     &'static GpuParticleEmitter3d,
@@ -212,7 +151,7 @@ pub(crate) struct GpuParticles {
     interactions: interactions::Snapshot,
     query: CachedQuery<EmitterQuery>,
     emitters: Vec<Emitter>,
-    demand: Vec<(Entity, RenderLayers)>,
+    demand: Vec<(Entity, RenderLayers, bool)>,
     live_streams: std::collections::HashSet<Entity>,
     layers: HashMap<RenderViewId, nara_render_3d::ViewVisibility>,
     collision: CollisionCameras,
@@ -245,6 +184,22 @@ enum ParticleGeometry {
 }
 
 impl GpuParticles {
+    fn capture_layers(&mut self, world: &World, frames: &[&RenderFramePacket]) {
+        self.layers.clear();
+        self.layers.extend(
+            frames
+                .iter()
+                .flat_map(|frame| frame.views())
+                .filter(|view| view.dimension() == ViewDimension::ThreeD)
+                .map(|view| {
+                    (
+                        view.id,
+                        nara_render_3d::ViewVisibility::capture(world, view),
+                    )
+                }),
+        );
+    }
+
     fn finish_recording(&mut self, target: Option<RenderTarget>, submitted: bool) {
         let matches = |candidate| target.is_none_or(|target| candidate == target);
         if let Some(gpu) = &mut self.gpu {
@@ -454,19 +409,15 @@ impl RenderFeature3d for GpuParticles {
 
     fn inspect_demand(&mut self, world: &World, frames: &[&RenderFramePacket]) {
         // Only capture visibility here. Inspection must never claim the simulation clock.
-        self.layers.clear();
-        self.layers.extend(
-            frames
-                .iter()
-                .flat_map(|f| f.views())
-                .filter(|v| v.dimension() == ViewDimension::ThreeD)
-                .map(|v| (v.id, nara_render_3d::ViewVisibility::capture(world, v))),
-        );
+        self.capture_layers(world, frames);
         self.demand.clear();
         for (e, s, _, playback, transform) in self.query.iter(world) {
             if eligible_pose(world, e, s, playback, transform).is_some() {
-                self.demand
-                    .push((e.id(), e.get::<RenderLayers>().copied().unwrap_or_default()));
+                self.demand.push((
+                    e.id(),
+                    e.get::<RenderLayers>().copied().unwrap_or_default(),
+                    e.get::<crate::VfxLighting3d>().is_some_and(|v| v.lit),
+                ));
             }
         }
     }
@@ -485,25 +436,22 @@ impl RenderFeature3d for GpuParticles {
             .map(|time| time.virtual_time())
             .or_else(|| world.get_resource::<VirtualTime>().copied())
             .unwrap_or_default();
-        self.layers.clear();
-        self.layers.extend(
-            frames
-                .iter()
-                .flat_map(|frame| frame.views())
-                .filter(|view| view.dimension() == ViewDimension::ThreeD)
-                .map(|view| {
-                    (
-                        view.id,
-                        nara_render_3d::ViewVisibility::capture(world, view),
-                    )
-                }),
-        );
+        self.capture_layers(world, frames);
         self.draws.clear();
         self.draw_view = None;
         self.interactions.capture(world);
         self.emitters.clear();
+        self.live_streams.clear();
         self.emitters.extend(self.query.iter(world).filter_map(
             |(entity, settings, clock, playback, transform)| {
+                // Keep hidden streams alive, but only eligible emitters request lighting.
+                if self.gpu.is_some() && playback.mode() != GpuParticlePlaybackMode::Stopped {
+                    self.live_streams.insert(
+                        entity
+                            .get::<crate::effect::Family>()
+                            .map_or(entity.id(), |f| f.stream),
+                    );
+                }
                 let transform = eligible_pose(world, entity, settings, playback, transform)?;
                 let layers = entity.get::<RenderLayers>();
                 let geometry = match settings.renderer {
@@ -546,25 +494,15 @@ impl RenderFeature3d for GpuParticles {
             },
         ));
         self.demand.clear();
-        self.demand
-            .extend(self.emitters.iter().map(|e| (e.entity, e.layers)));
+        self.demand.extend(
+            self.emitters
+                .iter()
+                .map(|e| (e.entity, e.layers, e.options.lit)),
+        );
         self.collision.extract(world, frames, &self.emitters);
         self.meshes.prune();
         self.images.prune();
         if let Some(gpu) = &mut self.gpu {
-            self.live_streams.clear();
-            self.live_streams.extend(
-                self.query
-                    .iter(world)
-                    .filter(|(_, _, _, playback, _)| {
-                        playback.mode() != GpuParticlePlaybackMode::Stopped
-                    })
-                    .map(|(entity, ..)| {
-                        entity
-                            .get::<crate::effect::Family>()
-                            .map_or(entity.id(), |f| f.stream)
-                    }),
-            );
             gpu.events
                 .retain(|stream, _| self.live_streams.contains(stream));
             gpu.collision.prune(&self.collision);
@@ -583,10 +521,20 @@ impl RenderFeature3d for GpuParticles {
         }
     }
 
+    fn needs_scene_lighting_for_view(&self, view: &ExtractedView) -> bool {
+        self.layers.get(&view.id).is_some_and(|layers| {
+            self.demand
+                .iter()
+                .any(|&(id, mask, lit)| lit && layers.sees(id, mask))
+        })
+    }
+
     fn is_active_for_view(&self, view: &ExtractedView) -> bool {
-        self.layers
-            .get(&view.id)
-            .is_some_and(|layers| self.demand.iter().any(|&(id, mask)| layers.sees(id, mask)))
+        self.layers.get(&view.id).is_some_and(|layers| {
+            self.demand
+                .iter()
+                .any(|&(id, mask, _)| layers.sees(id, mask))
+        })
     }
 
     fn prepare(

@@ -1697,10 +1697,87 @@ fn collision_edge_queues_one_birth_in_a_different_emitter_on_the_next_step() {
 }
 
 #[test]
+fn cpu_and_gpu_lighting_are_isolated_between_views_of_one_target() {
+    use nara_render_3d::RenderEffects3d;
+    let mut scene = BounceScene::new(MsaaSamples::Off, Vec3::ZERO);
+    let mut views = ExtractedViews::default();
+    let lit = scene.views.as_slice()[0];
+    let unlit = ExtractedView {
+        target: lit.target,
+        ..scene.views.as_slice()[1]
+    };
+    views.push(lit);
+    views.push(unlit);
+    scene.views = views;
+    let w = scene.app.world_mut().unwrap();
+    let lighting = crate::VfxLighting3d {
+        lit: true,
+        reactive: false,
+    };
+    w.entity_mut(scene.bounce)
+        .insert((RenderLayers::layer(1), lighting));
+    w.spawn((
+        crate::Billboard3d::default(),
+        Transform::from_translation(-Vec3::Z),
+        RenderLayers::layer(1),
+        lighting,
+    ));
+    w.spawn((
+        crate::Billboard3d::default(),
+        Transform::from_translation(-Vec3::Z),
+    ));
+    let batch = scene.frame(1, false);
+    let frames: Vec<_> = batch.packets().iter().collect();
+    let w = scene.app.world();
+    let mut cpu = crate::gpu::Effects::default();
+    let mut gpu = GpuParticles::default();
+    gpu.inspect_demand(w, &frames);
+    for view in [unlit, lit] {
+        assert!(gpu.is_active_for_view(&view));
+        assert_eq!(gpu.needs_scene_lighting_for_view(&view), view.id == lit.id);
+        assert_eq!(
+            cpu.inspect_lighting_demand_for_view(w, &view),
+            view.id == lit.id
+        );
+    }
+    gpu.extract_inspected(w, &frames);
+    cpu.begin_frame(1, &frames);
+    cpu.extract(
+        w,
+        lit.target,
+        RenderLayers::DEFAULT.with(1),
+        &|_, _, _| true,
+        &mut std::iter::empty(),
+    );
+    assert!(cpu.needs_scene_lighting());
+    assert!(cpu.needs_scene_lighting_for_target(lit.target));
+    for view in [lit, unlit] {
+        assert!(cpu.has_transparency(&nara_render_3d::ViewVisibility::capture(w, &view)));
+        assert_eq!(gpu.needs_scene_lighting_for_view(&view), view.id == lit.id);
+        assert_eq!(cpu.needs_scene_lighting_for_view(&view), view.id == lit.id);
+    }
+    // A camera sharing the lit layer can still miss its captured billboard.
+    let away = ExtractedView {
+        mapping: CameraProjection::Orthographic {
+            zoom: 1.,
+            height: 2.,
+            near: 0.1,
+            far: 10.,
+        }
+        .view_mapping(Mat4::from_translation(Vec3::X * 20.), lit.viewport)
+        .unwrap()
+        .into(),
+        ..lit
+    };
+    assert!(!cpu.inspect_lighting_demand_for_view(w, &away));
+    assert!(!cpu.needs_scene_lighting_for_view(&away));
+}
+
+#[test]
 fn activity_and_lighting_share_finite_view_eligibility() {
     let mut scene = BounceScene::new(MsaaSamples::Off, Vec3::ZERO);
     let mut gpu = GpuParticles::default();
-    let mut lighting = LightingDemand::default();
+
     assert!(
         !gpu.descriptor()
             .flags
@@ -1750,15 +1827,18 @@ fn activity_and_lighting_share_finite_view_eligibility() {
                 ));
         }
         let w = scene.app.world();
-        lighting.inspect_demand(w, &frames);
+
         gpu.inspect_demand(w, &frames);
+        for (i, view) in scene.views.as_slice().iter().enumerate() {
+            assert_eq!(gpu.needs_scene_lighting_for_view(view), step == 1 && i == 0);
+        }
         let inspected = gpu.demand.clone();
         gpu.extract_inspected(w, &frames);
         assert_eq!(gpu.demand, inspected);
-        assert_eq!(inspected.iter().any(|(e, _)| *e == scene.bounce), step < 2);
+        assert_eq!(inspected.iter().any(|(e, ..)| *e == scene.bounce), step < 2);
         for (i, view) in scene.views.as_slice().iter().enumerate() {
             assert!(gpu.is_active_for_view(view)); // The unlit sibling remains visible.
-            assert_eq!(lighting.is_active_for_view(view), step == 1 && i == 0);
+            assert_eq!(gpu.needs_scene_lighting_for_view(view), step == 1 && i == 0);
         }
     }
 }

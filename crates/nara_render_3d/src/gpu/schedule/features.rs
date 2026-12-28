@@ -505,18 +505,20 @@ impl StageNeeds {
         has_csm: bool,
     ) -> Self {
         let mut active = false;
+        let mut scene_lighting = false;
         let flags = features
             .iter()
             .filter(|feature| raster_feature_active(feature.as_ref(), view, has_csm))
             .fold(FeatureFlags::empty(), |flags, feature| {
                 active = true;
+                scene_lighting |= feature.needs_scene_lighting_for_view(view);
                 flags | feature.descriptor().flags
             });
         Self {
             active,
             scene_color: flags.contains(FeatureFlags::SCENE_COLOR),
             opaque_depth: flags.contains(FeatureFlags::OPAQUE_DEPTH),
-            scene_lighting: flags.contains(FeatureFlags::SCENE_LIGHTING),
+            scene_lighting,
             cascades: has_csm
                 && flags.intersects(
                     FeatureFlags::SHADOW_CASCADES | FeatureFlags::REQUIRE_SHADOW_CASCADES,

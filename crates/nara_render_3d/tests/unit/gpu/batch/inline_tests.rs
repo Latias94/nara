@@ -2275,3 +2275,68 @@ fn decal_atlas_admission_uses_only_the_sorted_lit_receiver_prefix() {
         assert_eq!(count, expected);
     }
 }
+
+#[test]
+fn dynamic_lighting_drives_stage_and_shadow_planning_per_view() {
+    struct Receiver;
+    impl RenderFeature3d for Receiver {
+        fn descriptor(&self) -> crate::FeatureDescriptor {
+            crate::FeatureDescriptor::new(crate::RenderFeature3dStage::AfterTransparent)
+        }
+        fn needs_scene_lighting_for_view(&self, view: &ExtractedView) -> bool {
+            view.order == 1
+        }
+    }
+    let mut world = World::new();
+    let image = RenderImagePacket::new(
+        RenderImage2d::allocate_handle().unwrap(),
+        Extent2d::new(16, 16).unwrap(),
+    )
+    .unwrap();
+    let packet = shadow_packet(&mut world, image, &[0., 0.]);
+    // A caster outside the view can only schedule a local atlas through a receiver.
+    let transform = |p| GlobalTransform::from_transform(Transform::from_translation(p));
+    world.spawn((
+        crate::SpotLight {
+            shadows_enabled: true,
+            range: 12.,
+            ..Default::default()
+        },
+        transform(Vec3::X * 5.),
+    ));
+    world.spawn((
+        Mesh3d::from_mesh(geometry::quad(Vec2::ONE).unwrap()),
+        transform(Vec3::new(5., 0., -4.)),
+        crate::StandardMaterial::default(),
+    ));
+    let mut fixture = BatchFixture::default();
+    let scene = fixture.capture(&world, &packet, false);
+    let features: Vec<Box<dyn RenderFeature3d>> = vec![Box::new(Receiver)];
+    let mut draws = ViewDraws::default();
+    draws.prepare(&scene, &packet, None, 0.0);
+    draws.plan_shadows(
+        &scene,
+        packet.views(),
+        [&features, &[], &[], &[]],
+        4096,
+        |_| false,
+    );
+    for view in packet.views() {
+        let stage = crate::gpu::schedule::StageNeeds::new(&features, view, false);
+        assert!(stage.active);
+        assert_eq!(stage.scene_lighting, view.order == 1);
+        let batch = draws.view(view.id).unwrap();
+        assert_eq!(batch.needs_lighting(), view.order == 1);
+        assert_eq!(batch.shadows.local.is_some(), view.order == 1);
+    }
+    // The aggregate stays lit as the two views exchange demand in either direction.
+    for order in [0, 1, 0] {
+        assert!(draws.update_effect_lighting(&packet, |view| view.order == order));
+        draws.plan_shadows(&scene, packet.views(), [&[]; 4], 4096, |_| false);
+        for view in packet.views() {
+            let batch = draws.view(view.id).unwrap();
+            assert_eq!(batch.needs_lighting(), view.order == order);
+            assert_eq!(batch.shadows.local.is_some(), view.order == order);
+        }
+    }
+}

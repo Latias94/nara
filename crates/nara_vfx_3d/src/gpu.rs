@@ -6,7 +6,7 @@ use nara_render_3d::{
     DecalTargets3d, EffectView3d, Gpu3dPass, RenderEffects3d, SortedTransparency3d,
 };
 use nara_render_core::{
-    RenderFramePacket, RenderTarget, ViewPipelineId,
+    ExtractedView, RenderFramePacket, RenderTarget, RenderViewId, ViewPipelineId,
     gpu::{
         GpuAllocationId, RenderPassContext, RenderPassRegistry, RenderTargetView, WgpuRenderError,
     },
@@ -89,23 +89,21 @@ impl Plugin for Vfx3dRenderPlugin {
 pub fn install_vfx_3d(pass: &mut Gpu3dPass) {
     let effects = Effects::default();
     pass.register_feature(effects.transparency.reactive.clone());
-    let demand = vfx::gpu_particles::LightingDemand::new(effects.inspecting.clone());
     pass.set_effects(effects);
-    pass.register_feature(demand);
     pass.register_feature(vfx::gpu_particles::GpuParticles::default());
 }
 
 #[derive(Default)]
 struct CapturedEffects {
     transparency: VfxScene,
+    visibility: HashMap<RenderViewId, nara_render_3d::ViewVisibility>,
     decals: decals::DecalScene,
 }
 
 #[derive(Default)]
 struct Effects {
     queries: VfxQueries,
-    pending_targets: std::collections::HashSet<RenderTarget>,
-    inspecting: std::sync::Arc<std::sync::atomic::AtomicBool>,
+    pending_targets: HashMap<RenderTarget, std::sync::Arc<[ExtractedView]>>,
     captures: HashMap<RenderTarget, CapturedEffects>,
     active: Option<RenderTarget>,
     transparency: vfx::GpuVfx,
@@ -174,20 +172,21 @@ impl RenderEffects3d for Effects {
 
     fn begin_frame(&mut self, frame: u64, targets: &[&RenderFramePacket]) {
         self.active = None;
-        self.inspecting
-            .store(false, std::sync::atomic::Ordering::Relaxed);
         let active = &mut self.pending_targets;
         active.clear();
         active.extend(
             targets
                 .iter()
                 .filter(|packet| !packet.views().is_empty())
-                .map(|packet| packet.target().logical_id()),
+                .map(|packet| (packet.target().logical_id(), packet.shared_views())),
         );
-        self.captures.retain(|target, _| active.contains(target));
+        self.captures
+            .retain(|target, _| active.contains_key(target));
         if let Some(diagnostics) = &self.transparency.diagnostics {
             let mut records = diagnostics.records();
-            records.targets.retain(|target, _| active.contains(target));
+            records
+                .targets
+                .retain(|target, _| active.contains_key(target));
             records.views.clear();
         }
         self.transparency.begin_frame(frame);
@@ -217,7 +216,7 @@ impl RenderEffects3d for Effects {
         ) -> bool,
         receivers: &mut dyn Iterator<Item = (RenderLayers, Frustum)>,
     ) {
-        self.pending_targets.remove(&target);
+        let views = self.pending_targets.remove(&target);
         let capture = self.captures.entry(target).or_default();
         capture.transparency.capture_eligible(
             world,
@@ -226,6 +225,15 @@ impl RenderEffects3d for Effects {
             crate::MAX_VFX_INSTANCES_PER_FRAME,
             eligible,
         );
+        capture.visibility.clear();
+        if capture.transparency.styles.iter().any(|s| s.lit) {
+            for view in views.as_deref().unwrap_or_default() {
+                capture.visibility.insert(
+                    view.id,
+                    nara_render_3d::ViewVisibility::capture(world, view),
+                );
+            }
+        }
         self.transparency.diagnostics = world.get_resource::<VfxBudgetDiagnostics>().cloned();
         if let Some(diagnostics) = &self.transparency.diagnostics {
             diagnostics
@@ -254,21 +262,56 @@ impl RenderEffects3d for Effects {
             .map_or(&[], |c| c.decals.lit.items.as_slice())
     }
     fn needs_scene_lighting(&self) -> bool {
-        // The unscoped hook also runs before the renderer selects a target. During
-        // planning only the view feature may declare demand, never a prior selection.
-        !self.inspecting.load(std::sync::atomic::Ordering::Relaxed)
-            && self.pending_targets.is_empty()
-            && self
-                .active
-                .is_some_and(|target| self.needs_scene_lighting_for_target(target))
+        self.active
+            .is_some_and(|target| self.needs_scene_lighting_for_target(target))
     }
     fn needs_scene_lighting_for_target(&self, target: RenderTarget) -> bool {
-        !self.pending_targets.contains(&target)
+        !self.pending_targets.contains_key(&target)
             && self
                 .captures
                 .get(&target)
                 .is_some_and(|c| c.transparency.styles.iter().any(|s| s.lit))
     }
+    fn inspect_lighting_demand_for_view(&self, world: &World, view: &ExtractedView) -> bool {
+        has_lit_cpu_sources(world)
+            && inspect_cpu_view(
+                world,
+                view,
+                &mut VfxScene::default(),
+                &mut VfxQueries::default(),
+            )
+    }
+
+    fn needs_scene_lighting_for_view(&self, view: &ExtractedView) -> bool {
+        let Some(mapping) = view.mapping_3d() else {
+            return false;
+        };
+        let Some(capture) = self
+            .captures
+            .get(&view.target)
+            .filter(|_| !self.pending_targets.contains_key(&view.target))
+        else {
+            return false;
+        };
+        let scene = &capture.transparency;
+        if !scene.styles.iter().any(|style| style.lit) {
+            return false;
+        }
+        let fallback =
+            nara_render_3d::ViewVisibility::from(RenderLayers::from_mask(view.view_layers));
+        let visibility = capture.visibility.get(&view.id).unwrap_or(&fallback);
+        let frustum = Frustum::from_clip_matrix(mapping.world_to_clip_matrix());
+        scene.items.iter().any(|item| {
+            let style = &scene.styles[item.style];
+            style.lit
+                && visibility.sees_sphere(
+                    style.entity,
+                    style.layers,
+                    frustum.as_ref().zip(item.bounds),
+                )
+        })
+    }
+
     fn inspect_lighting_demand(&self, world: &World, target: RenderTarget) -> bool {
         if !has_lit_cpu_sources(world) {
             return false;

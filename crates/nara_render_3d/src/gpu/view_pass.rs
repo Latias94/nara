@@ -260,7 +260,6 @@ impl Gpu3dPass {
 
     fn capture_draws(
         &mut self,
-        effect_lighting: bool,
         world: &World,
         frame: &RenderFramePacket,
         has_consumer: &dyn Fn(RenderViewId, &'static str) -> bool,
@@ -324,18 +323,25 @@ impl Gpu3dPass {
             );
             capture.draws.inspected_image_reads = inspected;
         }
-        self.refresh_shadows(effect_lighting, world, frame, has_consumer);
+        self.target_captures
+            .active_mut()
+            .draws
+            .update_effect_lighting(frame, |view| {
+                self.effects
+                    .as_ref()
+                    .is_some_and(|e| e.inspect_lighting_demand_for_view(world, view))
+            });
+        self.refresh_shadows(world, frame, has_consumer);
     }
 
     fn refresh_shadows(
         &mut self,
-        effect_lighting: bool,
         world: &World,
         frame: &RenderFramePacket,
         has_consumer: &dyn Fn(RenderViewId, &'static str) -> bool,
     ) {
         let capture = self.target_captures.active_mut();
-        capture.draws.effect_lighting = effect_lighting;
+
         let changed = capture.draws.plan_shadows_with_static_cache(
             &self.scene.view(&capture.scene),
             frame.views(),
@@ -387,11 +393,7 @@ impl Gpu3dPass {
         has_consumer: &dyn Fn(RenderViewId, &'static str) -> bool,
         read: &mut dyn FnMut(Handle<RenderImage2d>),
     ) -> Result<(), WgpuRenderError> {
-        let demand = self
-            .effects
-            .as_ref()
-            .is_some_and(|e| e.inspect_lighting_demand(world, frame.target().logical_id()));
-        self.capture_draws(demand, world, frame, has_consumer);
+        self.capture_draws(world, frame, has_consumer);
         let mut reads = HashSet::new();
         let capture = self.target_captures.active_mut();
         frame_images::declare(
@@ -415,14 +417,10 @@ impl Gpu3dPass {
         has_consumer: &dyn Fn(RenderViewId, &'static str) -> bool,
     ) {
         // 1. Establish visibility and receiver batches, reusing any RTT inspection.
-        let provisional_demand = self
-            .effects
-            .as_ref()
-            .is_some_and(|e| e.inspect_lighting_demand(world, frame.target().logical_id()));
-        self.capture_draws(provisional_demand, world, frame, has_consumer);
+        self.capture_draws(world, frame, has_consumer);
 
         let capture = self.target_captures.active();
-        // 2. Extract effects once against those batches and freeze their target demand.
+        // 2. Extract effects once against those batches and freeze demand for every view.
         if let Some(effects) = &mut self.effects {
             let layers = capture
                 .scene
@@ -454,9 +452,13 @@ impl Gpu3dPass {
             };
             effects.extract(world, target, layers, &eligible, &mut receivers);
             effects.select_target(target);
-            let frozen = effects.needs_scene_lighting_for_target(target);
-            if frozen != provisional_demand {
-                self.refresh_shadows(frozen, world, frame, has_consumer);
+            if self
+                .target_captures
+                .active_mut()
+                .draws
+                .update_effect_lighting(frame, |view| effects.needs_scene_lighting_for_view(view))
+            {
+                self.refresh_shadows(world, frame, has_consumer);
             }
         }
 

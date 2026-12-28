@@ -809,7 +809,15 @@ fn check_effect_lighting(flip: bool, with_caster: bool) {
             if !with_caster {
                 assert!(pass.scene.instances.draws.is_empty());
             }
-            assert_eq!(pass.target_captures.active().draws.effect_lighting, lit);
+            assert_eq!(
+                pass.target_captures
+                    .active()
+                    .draws
+                    .view(id)
+                    .unwrap()
+                    .effect_lighting,
+                lit
+            );
             assert_eq!(
                 pass.target_captures
                     .active()

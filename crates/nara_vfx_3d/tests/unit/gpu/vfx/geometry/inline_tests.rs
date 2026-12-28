@@ -45,6 +45,7 @@ fn rolled_camera_keeps_screen_axes_and_world_up_for_cylindrical_quads() {
 #[test]
 fn perspective_view_culls_by_layer_and_frustum_then_sorts_visible_instances() {
     let quad = |z, style| VfxItem {
+        bounds: None,
         geometry: VfxGeometry::Quad {
             center: [0.0, 0.0, z],
             size: Vec2::ONE,

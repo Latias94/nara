@@ -128,7 +128,15 @@ fn coarse_keeps_structural_pipeline_dimensions() {
     let mut variants = vec![
         mesh(),
         mesh().with_cloud(true),
-        mesh().indirect_variant().unwrap(),
+        PassPipeline::new(
+            DrawPass::Scene(COLOR, MsaaSamples::Off, OpaqueMrt::COLOR),
+            MeshPipeline {
+                indirect: true,
+                ..MESH
+            },
+            false,
+            DrawLayer::Opaque,
+        ),
         PassPipeline::new(DrawPass::Oit, MESH, false, DrawLayer::Oit),
     ];
     for (format, samples, mrt) in [

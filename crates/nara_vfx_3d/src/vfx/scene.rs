@@ -48,6 +48,7 @@ pub(crate) struct VfxStyle {
 
 #[cfg_attr(not(feature = "wgpu"), allow(dead_code))]
 pub(crate) struct VfxItem {
+    pub(crate) bounds: Option<BoundingSphere>,
     pub(crate) geometry: VfxGeometry,
     pub(crate) soft_depth: f32,
     pub(crate) style: usize,
@@ -217,6 +218,7 @@ impl VfxScene {
                 );
                 if admission.accept(self, id, mask, bounds) {
                     self.items.push(VfxItem {
+                        bounds,
                         geometry: VfxGeometry::Ribbon {
                             start: convert(a),
                             end: convert(b),
@@ -282,12 +284,8 @@ impl VfxScene {
             {
                 continue;
             }
-            if !admission.accept(
-                self,
-                entity.id(),
-                entity_layers,
-                BoundingSphere::new(center, 0.5 * size.length()),
-            ) {
+            let bounds = BoundingSphere::new(center, 0.5 * size.length());
+            if !admission.accept(self, entity.id(), entity_layers, bounds) {
                 continue;
             }
             let facing = match billboard.alignment {
@@ -296,6 +294,7 @@ impl VfxScene {
             };
             let capture_index = u32::try_from(self.items.len()).unwrap_or(u32::MAX);
             self.items.push(VfxItem {
+                bounds,
                 geometry: VfxGeometry::Quad {
                     center: center.as_dvec3().to_array(),
                     size,
@@ -426,6 +425,7 @@ impl VfxScene {
                 };
                 let capture_index = u32::try_from(self.items.len()).unwrap_or(u32::MAX);
                 self.items.push(VfxItem {
+                    bounds,
                     geometry,
                     soft_depth,
                     style: self.styles.len(),
@@ -483,6 +483,7 @@ impl VfxScene {
                 }
                 let capture_index = u32::try_from(self.items.len()).unwrap_or(u32::MAX);
                 self.items.push(VfxItem {
+                    bounds,
                     geometry: VfxGeometry::Ribbon { start, end },
                     soft_depth,
                     style: self.styles.len(),

@@ -4,10 +4,10 @@ use crate::gpu::instances::MaterialId;
 
 use crate::{
     CameraShading3d, ShaderMaterial3d,
-    gpu::{batch::ViewBatches, scene::Scene, shadows},
+    gpu::{batch::ViewBatches, scene::Scene},
 };
 
-use super::{DrawLayer, DrawPass, MeshPipeline, PassPipeline};
+use super::{DrawLayer, DrawPass, MeshPsoDemand, PassPipeline};
 
 #[derive(Clone, Copy, PartialEq)]
 struct RequestInput {
@@ -24,16 +24,8 @@ struct RequestInput {
 #[derive(Clone, Copy, PartialEq)]
 struct RequestShape {
     uses_tier2: bool,
-    transmission: bool,
-    transparent_with_z_write: bool,
-    mesh: MeshPipeline,
-    pass: DrawPass,
-    wireframe: bool,
-    cloud: bool,
-    indirect: bool,
-    indirect_lod_dither: bool,
+    demand: MeshPsoDemand,
     spec: super::ResolvedLighting,
-    occluded: bool,
 }
 
 #[derive(Default)]
@@ -287,22 +279,16 @@ impl MaterialRequests {
         } else {
             self.specialization
         };
-        let mesh = MeshPipeline::for_draw(draw, material.alpha).for_view(view_reflected);
-        let occluded = matches!(pass, DrawPass::Outline(_)) && scene.outline(index) == Some(true);
-        let indirect_lod_dither =
-            crate::gpu::draw::uses_indirect_lod_dither(scene, draw, pass, indirect);
         let shape = RequestShape {
-            mesh,
-            pass,
-            wireframe,
-            cloud,
-            indirect,
-            indirect_lod_dither,
+            demand: MeshPsoDemand::for_draw(
+                scene,
+                index,
+                pass,
+                (wireframe, cloud, view_reflected),
+                indirect,
+            ),
             spec,
-            occluded,
             uses_tier2: material.uses_tier2,
-            transmission: draw.route.stock_transmission,
-            transparent_with_z_write: material.transparent_with_z_write(),
         };
         if matches!(pass, DrawPass::Probe) {
             // Capture provenance without splitting a physical pipeline shared with a camera.
@@ -331,7 +317,7 @@ impl MaterialRequests {
                     kind,
                     self.lit
                         && material.custom.is_none()
-                        && shape.transmission
+                        && shape.demand.transmission
                         && matches!(pass, DrawPass::Scene(..)),
                 );
             });
@@ -417,53 +403,9 @@ impl MaterialRequests {
 }
 
 impl RequestShape {
-    fn visit(self, scene_color: bool, mut emit: impl FnMut(PassPipeline)) {
-        let Self {
-            mesh,
-            pass,
-            wireframe,
-            cloud,
-            indirect,
-            indirect_lod_dither,
-            spec,
-            occluded,
-            transparent_with_z_write,
-            ..
-        } = self;
-        let layer =
-            DrawLayer::for_material(mesh.alpha, scene_color, transparent_with_z_write, wireframe);
-        let mut mesh = mesh;
-        if matches!(pass, DrawPass::Shadow) {
-            mesh.alpha = shadows::coverage_alpha(mesh.alpha, self.transmission);
-        }
-        if !matches!(pass, DrawPass::Depth(..)) || layer == DrawLayer::Opaque {
-            let pipeline = PassPipeline::new(pass, mesh, occluded, layer)
-                .with_cloud(cloud)
-                .specialized(spec.for_mesh(self.uses_tier2));
-            if indirect && let Some(variant) = pipeline.indirect_variant() {
-                let variant = if indirect_lod_dither {
-                    PassPipeline::new(
-                        pass,
-                        MeshPipeline {
-                            dithered: true,
-                            ..mesh
-                        },
-                        occluded,
-                        layer,
-                    )
-                    .with_cloud(cloud)
-                    .specialized(spec.for_mesh(self.uses_tier2))
-                    .indirect_variant()
-                    .unwrap_or(variant)
-                } else {
-                    variant
-                };
-                emit(variant);
-                if !matches!(pass, DrawPass::Shadow) {
-                    return;
-                }
-            }
-            emit(pipeline);
-        }
+    fn visit(self, scene_color: bool, emit: impl FnMut(PassPipeline)) {
+        self.demand
+            .resolve(scene_color)
+            .visit(self.spec.for_mesh(self.uses_tier2), None, emit);
     }
 }

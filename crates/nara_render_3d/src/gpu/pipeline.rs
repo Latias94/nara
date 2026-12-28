@@ -416,67 +416,6 @@ impl PassPipeline {
         self
     }
 
-    fn indirect_variant(self) -> Option<Self> {
-        match self {
-            Self::Mesh(key, format, samples, DrawLayer::Opaque, spec, mrt, cloud) => {
-                Some(Self::Mesh(
-                    MeshPipeline {
-                        indirect: true,
-                        ..key
-                    },
-                    format,
-                    samples,
-                    DrawLayer::Opaque,
-                    spec,
-                    mrt,
-                    cloud,
-                ))
-            }
-            Self::Depth(key, samples, false) => Some(Self::Depth(
-                MeshPipeline {
-                    indirect: true,
-                    ..key
-                },
-                samples,
-                false,
-            )),
-            Self::Motion(key, samples, false) => Some(Self::Motion(
-                MeshPipeline {
-                    indirect: true,
-                    ..key
-                },
-                samples,
-                false,
-            )),
-            Self::SurfaceReplay(key, samples, output, cloud) => Some(Self::SurfaceReplay(
-                MeshPipeline {
-                    indirect: true,
-                    ..key
-                },
-                samples,
-                output,
-                cloud,
-            )),
-            Self::MToonOutline(key, format, samples, DrawLayer::Opaque, cloud) => {
-                Some(Self::MToonOutline(
-                    MeshPipeline {
-                        indirect: true,
-                        ..key
-                    },
-                    format,
-                    samples,
-                    DrawLayer::Opaque,
-                    cloud,
-                ))
-            }
-            Self::Shadow(key) => Some(Self::Shadow(MeshPipeline {
-                indirect: true,
-                ..key
-            })),
-            _ => None,
-        }
-    }
-
     // Promote all single-sample output combinations together so a demand change can
     // keep using the last validated material while its replacement compiles.
     fn mrt_variants(self) -> impl Iterator<Item = Self> {
@@ -567,6 +506,8 @@ type PreparedPipeline = (wgpu::RenderPipeline, Option<wgpu::BindGroupLayout>);
 type PipelineCache = RenderPipelineCache<PipelineKey, Option<wgpu::BindGroupLayout>>;
 
 mod compiler;
+mod demand;
+pub(super) use demand::MeshPsoDemand;
 mod groups;
 mod prewarm;
 mod promotion;

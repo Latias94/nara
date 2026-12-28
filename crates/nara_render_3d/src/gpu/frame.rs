@@ -85,8 +85,14 @@ impl<'a> ViewEntries<'a> {
     }
 }
 
-#[derive(Default)]
-pub(super) struct PbrViewGroups(HashMap<PbrViewLayoutKey, wgpu::BindGroup>);
+// Use the same dense key space as the pipeline layouts. Per-pass scratch stays on the stack.
+pub(super) struct PbrViewGroups([Option<wgpu::BindGroup>; PbrViewLayoutKey::COUNT]);
+
+impl Default for PbrViewGroups {
+    fn default() -> Self {
+        Self([const { None }; PbrViewLayoutKey::COUNT])
+    }
+}
 
 impl PbrViewGroups {
     pub(super) fn prepare(
@@ -95,16 +101,17 @@ impl PbrViewGroups {
         mut create: impl FnMut(PbrViewLayoutKey) -> Result<wgpu::BindGroup, WgpuRenderError>,
     ) -> Result<(), WgpuRenderError> {
         for key in keys {
-            if let std::collections::hash_map::Entry::Vacant(entry) = self.0.entry(key) {
-                entry.insert(create(key)?);
+            let slot = &mut self.0[key.index()];
+            if slot.is_none() {
+                *slot = Some(create(key)?);
             }
         }
         Ok(())
     }
 
     pub(super) fn get(&self, key: PbrViewLayoutKey) -> Result<&wgpu::BindGroup, WgpuRenderError> {
-        self.0
-            .get(&key)
+        self.0[key.index()]
+            .as_ref()
             .ok_or(WgpuRenderError::InvalidTarget("missing 3D view bind group"))
     }
 }

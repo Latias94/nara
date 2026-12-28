@@ -257,21 +257,15 @@ impl DeviceData {
                 wgpu::StoreOp::Store,
             )),
         );
-        set_viewport(&mut raster, record.view.viewport);
-        raster.set_bind_group(1, &record.data.geometry, &[]);
-        let mut draws = 0;
-        let mut state = crate::gpu::draw::DrawState::default();
-        let mut bound_view = None;
-        for (command, batch) in self.commands.iter().zip(batches) {
-            if bound_view != Some(command.view) {
-                raster.set_bind_group(0, bindings.groups.get(command.view)?, &[]);
-                bound_view = Some(command.view);
-            }
-            draws += command.draw_batch(&mut state, &mut raster, record, batch, false);
-        }
+        let draws = super::mesh_replay::MeshReplayExecutor::begin(
+            &mut raster,
+            record,
+            &self.commands,
+            &bindings.groups,
+        )
+        .draw_batches(&mut raster, batches)?;
         drop(raster);
-        self.commands.clear();
-        context.record_draw_calls(draws);
+        self.finish_replay(context, draws);
         Ok(())
     }
 

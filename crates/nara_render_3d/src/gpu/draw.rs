@@ -11,8 +11,7 @@ use super::{
     batch::{DrawBatch, DrawLayer},
     custom_bindings::SceneColorViews,
     gpu_driven::standalone_indirect,
-    pipeline::{MeshPipeline, PassPipeline, PbrViewLayoutKey},
-    shadows,
+    pipeline::{MeshPsoDemand, PbrViewLayoutKey},
 };
 
 #[derive(Clone, Copy)]
@@ -38,25 +37,6 @@ impl<'a> MeshDrawContext<'a> {
     }
 }
 
-pub(super) fn uses_indirect_lod_dither(
-    scene: &Scene,
-    draw: &super::instances::Draw,
-    pass: DrawPass,
-    indirect: bool,
-) -> bool {
-    indirect
-        && draw.multi.is_some_and(|multi| multi.lod_count > 0)
-        && !matches!(
-            pass,
-            DrawPass::Shadow
-                | DrawPass::Probe
-                | DrawPass::Wireframe(..)
-                | DrawPass::Outline(..)
-                | DrawPass::Oit
-        )
-        && scene.instances.multi_lod_params(draw.entity).1 > 0.0
-}
-
 impl DeviceData {
     pub(super) fn command(
         &mut self,
@@ -76,26 +56,16 @@ impl DeviceData {
     ) -> Result<DrawCommand, WgpuRenderError> {
         let draw = &scene.instances.draws[index];
         let material = scene.instances.materials.get(draw.material);
-        let alpha = if matches!(pass, DrawPass::Shadow) {
-            shadows::coverage_alpha(material.alpha, draw.route.stock_transmission)
-        } else {
-            material.alpha
-        };
-        let mut key = MeshPipeline {
+        let variants = MeshPsoDemand::for_draw(
+            scene,
+            index,
+            pass,
+            (wireframe, cloud, view_reflected),
             indirect,
-            ..MeshPipeline::for_draw(draw, alpha).for_view(view_reflected)
-        };
-        if uses_indirect_lod_dither(scene, draw, pass, indirect) {
-            key.dithered = true;
-        }
-        let occluded = matches!(pass, DrawPass::Outline(_)) && scene.outline(index) == Some(true);
-        let layer = DrawLayer::for_material(
-            key.alpha,
-            draw.route.scene_color,
-            material.transparent_with_z_write(),
-            wireframe,
-        );
-        let kind = PassPipeline::new(pass, key, occluded, layer).with_cloud(cloud);
+        )
+        .resolve(draw.route.scene_color);
+        let key = variants.key;
+        let kind = variants.primary;
         let (prepared, custom_group) =
             self.material_pipeline(context, kind, draw, material, scene_color, frame)?;
         let tier = prepared.tier;

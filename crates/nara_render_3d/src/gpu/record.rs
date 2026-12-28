@@ -979,7 +979,7 @@ impl Gpu3dPass {
                     let depth = pass.read(texture::DEPTH)?;
                     let key = super::pipeline::PbrViewLayoutKey::LIT;
                     let mut color = record.recording.color.borrow_mut();
-                    let group = if capture.draws.effect_lighting {
+                    let group = if batches.effect_lighting {
                         let bindings = color.as_mut().ok_or(WgpuRenderError::InvalidTarget(
                             "missing transparent lighting",
                         ))?;

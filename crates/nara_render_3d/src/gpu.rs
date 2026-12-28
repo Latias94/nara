@@ -56,6 +56,7 @@ mod lightmap;
 mod local_shadows;
 mod lod;
 mod material;
+mod mesh_replay;
 mod morph;
 mod motion;
 mod oit;

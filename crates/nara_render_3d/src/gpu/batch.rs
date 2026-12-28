@@ -161,7 +161,6 @@ pub(super) struct ViewDraws {
     shared_atlas: OnceCell<Option<RenderViewId>>,
     pub(super) inspected_image_reads: Option<HashSet<Handle<RenderImage2d>>>,
     pub(super) shadow_image_reads_changed: bool,
-    pub(super) effect_lighting: bool,
     pub(super) stock_shadows: bool,
     pub(super) mip_demands: HashMap<ImageContentHash, ImageMipDemand>,
 }
@@ -216,6 +215,7 @@ impl ViewDraws {
                     .try_reserve(1)
                     .map_err(|_| "3D view draw lists")?;
                 self.batches.push(ViewBatches {
+                    effect_lighting: false,
                     camera,
                     view_reflected: super::pipeline::view_reflected(camera.mapping),
                     frustum,
@@ -259,6 +259,7 @@ impl ViewDraws {
             batches.visibility = settings
                 .map(|view| view.visibility.clone())
                 .unwrap_or_default();
+            batches.effect_lighting = false;
             batches.shadows = ShadowPlan::default();
             let lighting = scene.lighting(batches.visibility.layers);
             batches.projection = lighting
@@ -438,6 +439,30 @@ impl ViewDraws {
         self.plan_shadows_with_static_cache(scene, views, stages, limit, publish, |_| (None, None))
     }
 
+    pub(super) fn update_effect_lighting(
+        &mut self,
+        frame: &RenderFramePacket,
+        needs_lighting: impl Fn(&ExtractedView) -> bool,
+    ) -> bool {
+        let mut changed = false;
+        for view in frame.views() {
+            if let Some(&slot) = self.views.get(&view.id) {
+                // Extraction uses the resolved destination even for primary-window aliases
+                // and window packets adapted to an offscreen image.
+                let target = frame.target().logical_id();
+                let demand = if view.target == target {
+                    needs_lighting(view)
+                } else {
+                    needs_lighting(&ExtractedView { target, ..*view })
+                };
+                let batch = &mut self.batches[slot];
+                changed |= batch.effect_lighting != demand;
+                batch.effect_lighting = demand;
+            }
+        }
+        changed
+    }
+
     pub(super) fn plan_shadows_with_static_cache(
         &mut self,
         scene: &Scene,
@@ -464,11 +489,15 @@ impl ViewDraws {
                 publish: publish(view),
                 ..Default::default()
             };
-            if self.effect_lighting {
+            if b.effect_lighting {
                 demand.flags |= F::SCENE_LIGHTING;
             }
             for feature in stages.into_iter().flatten() {
-                let f = feature.descriptor().flags;
+                let mut f = feature.descriptor().flags;
+                f.set(
+                    F::SCENE_LIGHTING,
+                    feature.needs_scene_lighting_for_view(view),
+                );
                 if !f.affects_shadow_plan() || !feature.is_active_for_view(view) {
                     continue;
                 }
@@ -727,6 +756,7 @@ pub(super) struct MaterialSample {
 }
 
 pub(super) struct ViewBatches {
+    pub(super) effect_lighting: bool,
     pub(super) view_reflected: bool,
     pub(super) materials: Vec<MaterialSample>,
     pub(super) shadow_materials: Vec<usize>,

@@ -1073,15 +1073,14 @@ impl DeviceData {
             let view = record.data.view_uniform_entry(record.view.id)?;
             let wind = &record.data.wind;
             views.prepare(self.commands.iter().map(|command| command.view), |key| {
-                let mut entries = vec![view.clone()];
-                entries.extend(geometry.entries());
-                if key.wind_field {
-                    entries.extend(wind.entries());
-                }
+                let [motion, pose, joints] = geometry.entries();
+                let [noise, sampler] = wind.entries();
+                let entries = [view.clone(), motion, pose, joints, noise, sampler];
+                let entries = &entries[..if key.wind_field { 6 } else { 4 }];
                 Ok(self.motion.groups.group(
                     context.device,
                     self.pipelines.view_layout(key),
-                    (BindGroupKind::Geometry, "nara_3d_motion_geometry", &entries),
+                    (BindGroupKind::Geometry, "nara_3d_motion_geometry", entries),
                     [
                         Some(upload.residency),
                         key.wind_field.then_some(wind.residency),
@@ -1109,24 +1108,19 @@ impl DeviceData {
             Some(depth.target.view),
             graph.has_read(texture::VELOCITY),
         );
-        set_viewport(&mut pass, record.view.viewport);
+        let executor = super::mesh_replay::MeshReplayExecutor::begin(
+            &mut pass,
+            record,
+            &self.commands,
+            &views,
+        );
         draw_fullscreen(&mut pass, &pipeline, &group);
         let mut draws = 1;
         if replay {
-            pass.set_bind_group(1, &record.data.geometry, &[]);
-            let mut state = crate::gpu::draw::DrawState::default();
-            let mut bound_view = None;
-            for (command, batch) in self.commands.iter().zip(batches) {
-                if bound_view != Some(command.view) {
-                    pass.set_bind_group(0, views.get(command.view)?, &[]);
-                    bound_view = Some(command.view);
-                }
-                draws += command.draw_batch(&mut state, &mut pass, record, batch, false);
-            }
+            draws += executor.draw_batches(&mut pass, batches)?;
         }
         drop(pass);
-        self.commands.clear();
-        context.record_draw_calls(draws);
+        self.finish_replay(context, draws);
         if seed_mrt {
             *record.recording.motion.borrow_mut() = Some(geometry);
         }

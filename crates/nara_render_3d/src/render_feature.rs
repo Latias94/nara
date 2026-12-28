@@ -887,6 +887,16 @@ pub trait RenderFeature3d: Send + Sync + 'static {
         true
     }
 
+    /// Whether this feature requires stock scene lighting (and shadows) for `view`.
+    /// Dynamic receivers without `SCENE_LIGHTING` must make demand available at
+    /// [`Self::inspect_demand`] and preserve it through [`Self::extract_inspected`].
+    fn needs_scene_lighting_for_view(&self, view: &ExtractedView) -> bool {
+        self.descriptor()
+            .flags
+            .contains(FeatureFlags::SCENE_LIGHTING)
+            && self.is_active_for_view(view)
+    }
+
     /// Discrete revision of a lighting effect after per-view raster admission.
     /// Continuous parameters such as intensities and blending weights must be excluded.
     fn lighting_history_key(&self, _view: &ExtractedView) -> Option<u64> {

@@ -715,11 +715,12 @@ impl WaterGpu {
             return Ok(fallback());
         }
         let pending = &mut pending[..layers as usize];
+        let backend = gpu.gpu_context().adapter().get_info().backend;
         let [pair] = match gpu.prepare_history_group(
             view,
             [(
                 FOAM_LABEL,
-                foam_descriptor(layers, Some(gpu.gpu_context().adapter().get_info().backend)),
+                foam_descriptor(layers, Some(backend)),
                 reset_geometry,
             )],
         ) {

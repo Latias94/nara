@@ -676,3 +676,225 @@ fn mtoon_blend_manifest_entry_expands_transparent_and_z_write_layers() {
         ) if !key.indirect
     )));
 }
+
+fn mesh_row(
+    alpha: PsoAlphaMode,
+    tier: MaterialLayoutTier,
+    passes: PsoPassMask,
+) -> PsoManifestEntry {
+    PsoManifestEntry {
+        alpha,
+        tier,
+        passes,
+        topology: MeshTopology::TriangleList,
+        double_sided: true,
+        uses_scene_color: false,
+        custom_shader: None,
+        shader_digest: None,
+    }
+}
+
+#[test]
+fn exact_prewarm_covers_recording_and_material_requests() {
+    use super::super::{MeshPsoDemand, OpaqueMrt, PbrSpecializationPolicy};
+    use MaterialLayoutTier::{FullPbr, LeanPbr, MToon};
+    use PsoAlphaMode::{Blend, Mask, Opaque};
+    use PsoPassMask as Pass;
+    let format = wgpu::TextureFormat::Rgba16Float;
+    let off = MsaaSamples::Off;
+    let target = PsoPrewarmTarget {
+        color_formats: vec![format],
+        sample_counts: vec![off],
+    };
+    let blend = Blend(nara_asset::BlendMode::Straight);
+    let policy = PbrSpecializationPolicy::FineGrained;
+    for (alpha, tier, transmission) in [
+        (Opaque, LeanPbr, false),
+        (Mask, FullPbr, false),
+        (blend, LeanPbr, false),
+        (Opaque, FullPbr, true),
+        (Opaque, MToon, false),
+        (blend, MToon, false),
+    ] {
+        for bits in 0..64 {
+            let indirect = bits & 1 != 0 && alpha != blend && !transmission;
+            let reflected = bits & 2 != 0;
+            let view_reflected = bits & 4 != 0;
+            let occluded = bits & 8 != 0;
+            let mrt = OpaqueMrt {
+                normal: bits & 16 != 0,
+                velocity: bits & 32 != 0,
+            };
+            let view = PsoPrewarmDemand {
+                reflected,
+                view_reflected,
+                indirect,
+                mrt,
+                dithered: indirect || occluded,
+                has_aux: true,
+                cloud_shadow: true,
+                outline: if occluded {
+                    OutlineDemand::Occluded
+                } else {
+                    OutlineDemand::Visible
+                },
+                shadows: if indirect {
+                    ShadowDemand::Both
+                } else {
+                    ShadowDemand::Direct
+                },
+                ..target.view().gi(true).tier2(tier == FullPbr)
+            };
+            let check = |mask, pass, wireframe, z_write| {
+                let mut row = mesh_row(alpha, tier, mask);
+                row.uses_scene_color = transmission;
+                let input = MeshPsoDemand {
+                    pass,
+                    wireframe,
+                    occluded,
+                    transmission,
+                    view_reflected,
+                    transparent_with_z_write: z_write,
+                    cloud: true,
+                    indirect_lod_dither: indirect,
+                    mesh: MeshPipeline {
+                        topology: wgpu::PrimitiveTopology::TriangleList,
+                        alpha,
+                        reflected,
+                        indirect,
+                        double_sided: true,
+                        has_aux: true,
+                        dithered: occluded,
+                    },
+                };
+                let live = input.resolve(transmission);
+                let shadow = matches!(pass, DrawPass::Shadow);
+                assert_eq!(live.key.reflected, reflected ^ (view_reflected && !shadow));
+                assert_eq!(
+                    live.key.alpha,
+                    if shadow && transmission { Mask } else { alpha }
+                );
+                assert_eq!(
+                    live.key.dithered,
+                    occluded || (live.key.indirect && !shadow)
+                );
+                let demand = PsoPrewarmDemand {
+                    wireframe,
+                    dithered: if wireframe || matches!(pass, DrawPass::Outline(_)) {
+                        occluded
+                    } else {
+                        view.dithered
+                    },
+                    ..view
+                };
+                let warm = expand(&row, &target, true, transmission, Some(demand), policy);
+                let recorded = live.primary.specialized(view.specialization).for_tier(tier);
+                assert!(
+                    warm.contains(&recorded),
+                    "draw missing for {row:?}, {demand:?}"
+                );
+                let mut requests = HashSet::new();
+                live.visit(view.specialization, None, |pass| {
+                    requests.insert(pass.for_tier(tier));
+                });
+                assert!(
+                    requests.contains(&recorded) && requests.is_subset(&warm),
+                    "request missing for {row:?}, {demand:?}"
+                );
+            };
+            check(Pass::OUTLINE, DrawPass::Outline(off), false, false);
+            check(
+                Pass::WIREFRAME,
+                DrawPass::Wireframe(format, off),
+                true,
+                false,
+            );
+            if alpha != blend {
+                check(Pass::SHADOW, DrawPass::Shadow, false, false);
+                check(Pass::WIREFRAME, DrawPass::Depth(off, true), true, false);
+                if !transmission {
+                    check(Pass::DEPTH, DrawPass::Depth(off, false), false, false);
+                }
+            }
+            let scene = DrawPass::Scene(
+                format,
+                off,
+                if alpha == blend {
+                    OpaqueMrt::COLOR
+                } else {
+                    mrt
+                },
+            );
+            check(Pass::MESH, scene, false, false);
+            if alpha == blend {
+                check(Pass::MESH, DrawPass::Oit, false, false);
+            }
+            if tier == MToon {
+                if alpha == blend {
+                    check(Pass::MESH, scene, false, true);
+                    for layer in [
+                        DrawLayer::Transparent,
+                        DrawLayer::TransparentWithZWrite,
+                        DrawLayer::Oit,
+                    ] {
+                        let color = if layer == DrawLayer::Oit {
+                            crate::gpu::oit::ACCUM_FORMAT
+                        } else {
+                            format
+                        };
+                        check(
+                            Pass::MTOON_OUTLINE,
+                            DrawPass::MToonOutline(color, off, layer),
+                            false,
+                            layer == DrawLayer::TransparentWithZWrite,
+                        );
+                    }
+                } else {
+                    check(
+                        Pass::MTOON_OUTLINE,
+                        DrawPass::MToonOutline(format, off, DrawLayer::Opaque),
+                        false,
+                        false,
+                    );
+                }
+            }
+        }
+    }
+}
+
+#[test]
+fn exact_prewarm_only_adds_documented_fallbacks() {
+    use MaterialLayoutTier::{LeanPbr, MToon};
+    use PsoAlphaMode::{Blend, Mask, Opaque};
+    use PsoPassMask as Pass;
+    let target = PsoPrewarmTarget {
+        color_formats: vec![wgpu::TextureFormat::Rgba16Float],
+        sample_counts: vec![MsaaSamples::Off],
+    };
+    let blend = Blend(nara_asset::BlendMode::Premultiplied);
+    let view = PsoPrewarmDemand {
+        indirect: true,
+        cloud_shadow: true,
+        has_aux: true,
+        view_reflected: true,
+        dithered: true,
+        outline: OutlineDemand::Visible,
+        ..target.view()
+    };
+    for (row, expected) in [
+        (mesh_row(Opaque, LeanPbr, Pass::MESH), 1),
+        (
+            mesh_row(Mask, LeanPbr, Pass::MESH | Pass::OUTLINE | Pass::DEPTH),
+            3,
+        ),
+        (mesh_row(Opaque, MToon, Pass::MESH | Pass::MTOON_OUTLINE), 2),
+        // Sorted and OIT, plus the distinct sorted Z-write mode for MToon.
+        (mesh_row(blend, LeanPbr, Pass::MESH), 2),
+        (mesh_row(blend, MToon, Pass::MESH | Pass::MTOON_OUTLINE), 6),
+        // A dithered view admits solid and dithered casters, each direct or indirect.
+        (mesh_row(Mask, LeanPbr, Pass::SHADOW), 4),
+    ] {
+        let warm = expand(&row, &target, true, false, Some(view), Default::default());
+        assert_eq!(warm.len(), expected, "{row:?}");
+    }
+}
