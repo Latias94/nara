@@ -1159,3 +1159,36 @@ impl Display for ComponentValueError {
 }
 
 impl Error for ComponentValueError {}
+
+impl ComponentValue {
+    /// Logical retained storage including the inline value, spare vector capacity and
+    /// nested allocations. Map entries include their inline keys and values.
+    #[must_use]
+    pub fn retained_bytes(&self) -> usize {
+        let heap = match self {
+            Self::String(text) => text.capacity(),
+            Self::Bytes(v) => v.capacity(),
+            Self::PackedU16(v) => v.capacity().saturating_mul(size_of::<u16>()),
+            Self::PackedU32(v) => v.capacity().saturating_mul(size_of::<u32>()),
+            Self::PackedI32(v) => v.capacity().saturating_mul(size_of::<i32>()),
+            Self::PackedF32(v) => v.capacity().saturating_mul(size_of::<f32>()),
+            Self::List(v) => v.iter().fold(
+                (v.capacity() - v.len()).saturating_mul(size_of::<Self>()),
+                |n, item| n.saturating_add(item.retained_bytes()),
+            ),
+            Self::Map(map) => map.iter().fold(0usize, |n, (key, item)| {
+                n.saturating_add(size_of::<String>())
+                    .saturating_add(key.capacity())
+                    .saturating_add(item.retained_bytes())
+            }),
+            Self::Null
+            | Self::Bool(_)
+            | Self::I64(_)
+            | Self::U64(_)
+            | Self::F64(_)
+            | Self::AssetReference(_)
+            | Self::EntityReference(_) => 0,
+        };
+        size_of::<Self>().saturating_add(heap)
+    }
+}

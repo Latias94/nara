@@ -197,6 +197,8 @@ pub enum RuntimeAccessError {
         component: ComponentTypeId,
         message: String,
     },
+    #[error("undo is unavailable for this transaction")]
+    UndoUnavailable,
 }
 
 #[derive(Debug, Error)]

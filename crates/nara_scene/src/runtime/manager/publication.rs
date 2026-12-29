@@ -252,7 +252,8 @@ pub(super) fn commit_instance(
         || !parents.into_iter().all(|(entity, expected_parent)| {
             let live = entry.entities[&entity];
             let expected_parent = expected_parent.map(|uuid| entry.entities[&uuid]).or(parent);
-            has_live_identity(world, LiveEntityAddress { instance, entity }, live)
+            world.get::<crate::EntityIdentity>(live) == Some(&crate::EntityIdentity(entity))
+                && has_live_identity(world, LiveEntityAddress { instance, entity }, live)
                 && world.get::<ChildOf>(live).map(ChildOf::parent) == expected_parent
         })
         || !required_components

@@ -28,7 +28,8 @@ impl PlacementRestore {
         region: Option<RegionId>,
         instance: SceneInstanceId,
     ) -> Result<usize, String> {
-        let mut restored = 0;
+        // Bind the complete graph before any state applier can traverse a relationship.
+        let mut callbacks = Vec::new();
         for &(placement, entity) in &self.rows {
             let region = region.unwrap_or(placement.home_region);
             let persisted = world
@@ -44,19 +45,22 @@ impl PlacementRestore {
                     revision: persisted.revision,
                     state: persisted.state.clone(),
                 });
-                PartitionEntityStateAppliers::apply_for_entity(
-                    world,
-                    entity,
-                    &PartitionApplyContext {
-                        region,
-                        placement,
-                        instance,
-                        revision: persisted.revision,
-                        state: &persisted.state,
-                    },
-                )?;
-                restored += 1;
+                callbacks.push((entity, region, placement, persisted));
             }
+        }
+        let restored = callbacks.len();
+        for (entity, region, placement, persisted) in callbacks {
+            PartitionEntityStateAppliers::apply_for_entity(
+                world,
+                entity,
+                &PartitionApplyContext {
+                    region,
+                    placement,
+                    instance,
+                    revision: persisted.revision,
+                    state: &persisted.state,
+                },
+            )?;
         }
         Ok(restored)
     }

@@ -803,13 +803,15 @@ fn namx_streaming_links_are_codec_checked_and_only_stream_exclusive_links_bypass
     )
     .unwrap();
     let source = |id: &str, mode: &str| {
-        if mode == "Stem" {
-            return format!(
-                r#"(version:1,music:Some((stems:[(name:"bed",clip:"{id}",mode:Streaming)])))"#
-            );
-        }
+        let stingers = if mode == "Stem" {
+            String::new()
+        } else {
+            format!(r#",stingers:[(name:"cue",clip:"{id}",mode:{mode})]"#)
+        };
         format!(
-            r#"(version:1,music:Some((stems:[(name:"bed",clip:"{id}",mode:Streaming)],stingers:[(name:"cue",clip:"{id}",mode:{mode})])))"#
+            r#"(version:1,music:Some((initial_state:"a",stems:[(name:"bed",clip:"{id}",mode:Streaming)],
+                segments:[(name:"loop",start_frame:0,end_frame:128)],
+                states:[(name:"a",segment:"loop",weights:{{"bed":1.0}})]{stingers})))"#
         )
     };
     let cook = |id: &str, mode: &str| {

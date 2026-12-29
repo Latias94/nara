@@ -2297,6 +2297,120 @@ mod tests {
         );
     }
     #[test]
+    fn detach_observer_replans_ledger_usage_and_rolls_back_failed_admission() {
+        use crate::{MigrationTarget, SceneError, ScenePlugin, spatial::RenderOrder2d};
+        use nara_ecs::{ChildOf, On, ResMut, bevy_ecs::lifecycle::Remove};
+        let region = RegionId::new(asset_id(8), [0; 3]);
+        let p = PersistentPlacementId::new(region, entity_id(1));
+        for full in [false, true] {
+            let mut app = nara_app::App::new();
+            app.add_plugins((
+                nara_reflect::ComponentRegistryPlugin,
+                nara_asset::AssetPlugin,
+                ScenePlugin,
+            ))
+            .unwrap();
+            let world = app.world_mut().unwrap();
+            world.init_resource::<PartitionChunkLedger>();
+            let parent = world
+                .spawn((
+                    Transform::from_xy(3., 4.),
+                    RenderOrder2d {
+                        sub_order: 2.,
+                        ..Default::default()
+                    },
+                ))
+                .id();
+            let local = Transform::from_xy(1., 2.);
+            let child = world
+                .spawn((
+                    ChildOf(parent),
+                    local,
+                    PersistentPlacement(p),
+                    crate::EntityIdentity(p.entity),
+                ))
+                .id();
+            let sibling = world.spawn(ChildOf(parent)).id();
+            world.add_observer(
+                move |event: On<Remove<ChildOf>>, mut ledger: ResMut<PartitionChunkLedger>| {
+                    if event.entity == child {
+                        ledger
+                            .try_record_placement_mutated(p, "observer", "kept")
+                            .unwrap();
+                        ledger
+                            .try_record_region_mutated(region, entity_id(2), "another", "row")
+                            .unwrap();
+                        if full {
+                            // Exercise the exact admission boundary without allocating a 64 MiB save.
+                            ledger.usage.bytes = MAX_LEDGER_PAYLOAD_BYTES;
+                        }
+                    }
+                },
+            );
+            let result = SceneManager::migrate_entity_ownership(
+                world,
+                child,
+                MigrationTarget::PersistentWorld,
+            );
+            let ledger = world.resource::<PartitionChunkLedger>();
+            assert_eq!(
+                ledger.placement_persisted_state(p).unwrap().state["observer"],
+                "kept"
+            );
+            assert!(ledger.entity_state(region, entity_id(2)).is_some());
+            if full {
+                assert!(matches!(
+                    result,
+                    Err(SceneError::PartitionLedger(
+                        PartitionLedgerError::LimitExceeded(_)
+                    ))
+                ));
+                assert_eq!(ledger.usage.bytes, MAX_LEDGER_PAYLOAD_BYTES);
+                assert_eq!(world.get::<ChildOf>(child).unwrap().parent(), parent);
+                assert_eq!(world.get::<Transform>(child), Some(&local));
+                assert!(world.get::<RenderOrder2d>(child).is_none());
+                assert!(
+                    world
+                        .get::<crate::spatial::GlobalRenderOrder2d>(child)
+                        .is_none()
+                );
+                assert_eq!(
+                    &world.get::<Children>(parent).unwrap()[..],
+                    &[child, sibling]
+                );
+                assert!(ledger.persistent_world_record(p).is_none());
+                assert!(
+                    !world
+                        .resource::<SceneManager>()
+                        .is_persistent_world_entity(child)
+                );
+            } else {
+                result.unwrap();
+                assert!(world.get::<ChildOf>(child).is_none());
+                assert_eq!(
+                    ledger
+                        .persistent_world_record(p)
+                        .unwrap()
+                        .persisted_state
+                        .as_ref()
+                        .unwrap()
+                        .state["observer"],
+                    "kept"
+                );
+                let snapshot = ledger.snapshot();
+                assert_eq!(ledger.usage.bytes, snapshot.encode_bytes().unwrap().len());
+                assert_eq!(
+                    ledger.usage.entities,
+                    PartitionChunkLedger::try_from_snapshot(snapshot)
+                        .unwrap()
+                        .usage
+                        .entities
+                );
+            }
+        }
+    }
+
+    #[test]
     fn admission_matches_npl1_and_rejects_unencodable_deltas() {
         let a = RegionId::new(asset_id(8), [0; 3]);
         let b = RegionId::new(asset_id(9), [1, 0, 0]);

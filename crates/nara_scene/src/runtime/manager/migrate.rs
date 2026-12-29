@@ -204,6 +204,14 @@ impl SceneManager {
                 || migrated_entities.iter().any(|&entity| {
                     manager.retiring.entities.contains(&entity)
                         || world
+                            .get::<PersistentWorldOwned>(entity)
+                            .is_some_and(|owned| {
+                                manager
+                                    .persistent_world
+                                    .get(&owned.0)
+                                    .is_none_or(|entry| !entry.entities.contains(&entity))
+                            })
+                        || world
                             .get::<SceneMember>(entity)
                             .is_some_and(|&SceneMember(inst)| source_invalid(inst))
                 })
@@ -459,10 +467,28 @@ impl SceneManager {
         } else {
             None
         };
-        if needs_detach {
+        let detached = if needs_detach {
+            let snapshot = crate::reparent::DetachSnapshot::capture(world, root);
             crate::detach_parent_in_place(world, root)?;
-        }
+            Some(snapshot)
+        } else {
+            None
+        };
         if let Some((plan, dest_inst)) = transfer {
+            // Relationship observers can synchronously edit or replace the ledger.
+            let admission = world
+                .get_resource::<PartitionChunkLedger>()
+                .ok_or(SceneError::MigrationSourceMissing { entity: root })
+                .and_then(|ledger| ledger.revalidate_migration(plan).map_err(SceneError::from));
+            let plan = match admission {
+                Ok(plan) => plan,
+                Err(error) => {
+                    if let Some(snapshot) = detached {
+                        snapshot.restore(world, root);
+                    }
+                    return Err(error);
+                }
+            };
             world
                 .resource_mut::<PartitionChunkLedger>()
                 .record_migration(plan, root, dest_inst, &descendant_placements);
@@ -727,6 +753,7 @@ impl SceneManager {
                 parents.extend(hierarchy.into_iter().map(|(uuid, parent)| {
                     (
                         spawned_map[&uuid],
+                        uuid,
                         parent.map(|p| spawned_map[&p]),
                         lease_key,
                     )
@@ -758,8 +785,9 @@ impl SceneManager {
                 || world
                     .get_resource::<PartitionChunkLedger>()
                     .is_none_or(|l| l.stamp() != revision)
-                || !parents.iter().all(|&(e, parent, key)| {
-                    world.get::<ChildOf>(e).map(ChildOf::parent) == parent
+                || !parents.iter().all(|&(e, uuid, parent, key)| {
+                    world.get::<EntityIdentity>(e) == Some(&EntityIdentity(uuid))
+                        && world.get::<ChildOf>(e).map(ChildOf::parent) == parent
                         && world.get::<PersistentWorldOwned>(e) == Some(&PersistentWorldOwned(key))
                         && world.get::<PersistentWorldMember>(e).is_some()
                 })

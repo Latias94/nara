@@ -347,3 +347,53 @@ fn transaction_checks_declared_and_read_only_paths_on_each_write() {
         assert_eq!(world.get::<Tuning>(entity).unwrap().speed, 1);
     }
 }
+
+#[test]
+fn undo_budget_discards_the_entire_prefix_during_staging() {
+    #[derive(Component, Schema)]
+    #[schema(id = "game.Text", version = 1)]
+    struct Text {
+        text: String,
+    }
+    let mut world = World::new();
+    let entity = world
+        .spawn(Text {
+            text: "a".repeat(4096),
+        })
+        .id();
+    let mut caps = RuntimeCapabilities::default();
+    caps.register::<Text>(RuntimeComponentPermissions::write_fields(["text"
+        .parse()
+        .unwrap()]))
+        .unwrap();
+    let mut tx = caps.begin_transaction(&mut world).with_undo_budget(6144);
+    let empty = tx.undo_retained_bytes();
+    for i in 0..32 {
+        tx.write_field(
+            entity,
+            &ComponentTypeId::new(Text::COMPONENT_ID),
+            &"text".parse().unwrap(),
+            ComponentValue::String(format!("{i:04096}")),
+        )
+        .unwrap();
+        assert_eq!(tx.undo_available(), i == 0);
+        if i > 0 {
+            assert_eq!(tx.undo_retained_bytes(), empty);
+        }
+    }
+    let undo = tx.commit().unwrap();
+    assert!(!undo.is_available());
+    assert!(undo.replay(&caps, &mut world).is_err());
+    assert!(world.get::<Text>(entity).unwrap().text.ends_with("31"));
+    let nested = ComponentValue::Map(
+        [(
+            "key".into(),
+            ComponentValue::List(vec![
+                ComponentValue::Bytes(Vec::with_capacity(5000)),
+                ComponentValue::String("b".repeat(1024)),
+            ]),
+        )]
+        .into(),
+    );
+    assert!(nested.retained_bytes() >= 6027);
+}

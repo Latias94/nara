@@ -232,6 +232,12 @@ pub(super) fn retire_with_budget(
         let finished_notify = {
             let mut manager = world.resource_mut::<SceneManager>();
             manager.remove_uuid_candidates(instance, retired_candidates);
+            if complete
+                && let Some(region) = job.entry.region
+                && manager.retiring_regions.get(&region) == Some(&instance)
+            {
+                manager.retiring_regions.remove(&region);
+            }
             if !complete {
                 manager.unfinished_retirements.insert(instance, job);
                 None

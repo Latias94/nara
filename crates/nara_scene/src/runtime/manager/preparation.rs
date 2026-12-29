@@ -228,6 +228,39 @@ fn begin_offworld_prepare(
     })
 }
 
+fn decode_step(
+    decoder: &mut IncrementalScenePrepare,
+    budget: &mut StepBudgetTracker,
+) -> Result<IncrementalPrepareStep, SceneError> {
+    let (columns, _, rows, _) = decoder.progress();
+    let result = decoder.step(
+        budget.columns_remaining(),
+        budget.rows_remaining(),
+        &mut || budget.wall_time_exceeded(),
+    );
+    let (columns_done, rows_done) = match &result {
+        Ok(
+            IncrementalPrepareStep::Complete {
+                columns_done,
+                rows_done,
+                ..
+            }
+            | IncrementalPrepareStep::InProgress {
+                columns_done,
+                rows_done,
+                ..
+            },
+        ) => (*columns_done, *rows_done),
+        Err(_) => {
+            let (end, total, decoded, _) = decoder.progress();
+            // A failed column was attempted but never advanced the completion cursor.
+            (end - columns + usize::from(end < total), decoded - rows)
+        }
+    };
+    budget.consume_decode(columns_done, rows_done);
+    Ok(result?)
+}
+
 fn advance_offworld_prepare(
     world: &mut World,
     instance: SceneInstanceId,
@@ -269,19 +302,15 @@ fn advance_offworld_prepare(
                 total_rows,
             }));
         }
-        let max_cols = budget.columns_remaining();
-        let max_rows = budget.rows_remaining();
-        let step_result = decoder.step(max_cols, max_rows, &mut || budget.wall_time_exceeded())?;
+        let step_result = decode_step(decoder, budget)?;
         match step_result {
             IncrementalPrepareStep::InProgress {
                 decoded_columns,
                 total_columns,
                 decoded_rows,
                 total_rows,
-                columns_done,
-                rows_done,
+                ..
             } => {
-                budget.consume_decode(columns_done, rows_done);
                 return Ok(PrepareAdvance::KeepPending(SceneLoadState::Preparing {
                     decoded_columns,
                     total_columns,
@@ -289,12 +318,7 @@ fn advance_offworld_prepare(
                     total_rows,
                 }));
             }
-            IncrementalPrepareStep::Complete {
-                mut prepared,
-                columns_done,
-                rows_done,
-            } => {
-                budget.consume_decode(columns_done, rows_done);
+            IncrementalPrepareStep::Complete { mut prepared, .. } => {
                 let suppressed_despawned = *suppressed_despawned;
                 let suppressed_migrated = *suppressed_migrated;
                 spawn::offset_roots(&mut prepared, request.options.transform)?;
@@ -400,6 +424,13 @@ fn advance_offworld_prepare(
     if matches!(request.prepare, Some(PendingPrepare::ReadyToPublish { .. })) {
         if let Some(region) = request.region {
             let key = SceneActivationKey::new(region, instance, request.generation);
+            if world
+                .resource::<SceneManager>()
+                .retiring_regions
+                .contains_key(&region)
+            {
+                return Ok(PrepareAdvance::KeepPending(SceneLoadState::PendingPublish));
+            }
             if !request.pre_publish_emitted {
                 request.pre_publish_emitted = true;
                 emit_lifecycle(
@@ -643,25 +674,11 @@ fn advance_inbound_templates(
             )?));
         }
         let decoder = cursor.as_mut().expect("inbound cursor");
-        let prepared_subtree = match decoder.step(
-            budget.columns_remaining(),
-            budget.rows_remaining(),
-            &mut || budget.wall_time_exceeded(),
-        )? {
-            IncrementalPrepareStep::InProgress {
-                columns_done,
-                rows_done,
-                ..
-            } => {
-                budget.consume_decode(columns_done, rows_done);
+        let prepared_subtree = match decode_step(decoder, budget)? {
+            IncrementalPrepareStep::InProgress { .. } => {
                 return Ok(false);
             }
-            IncrementalPrepareStep::Complete {
-                prepared,
-                columns_done,
-                rows_done,
-            } => {
-                budget.consume_decode(columns_done, rows_done);
+            IncrementalPrepareStep::Complete { prepared, .. } => {
                 *cursor = None;
                 prepared
             }

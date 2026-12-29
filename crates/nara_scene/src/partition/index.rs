@@ -16,6 +16,7 @@ pub(super) struct PartitionIndex {
     regular: RegularCells,
     explicit: Vec<BoundedCell>,
     explicit_root: Option<BoundsNode>,
+    owners: BTreeMap<AssetId, [i32; 3]>,
     scene_coords: BTreeMap<AssetId, [i32; 3]>,
 }
 
@@ -38,7 +39,14 @@ impl PartitionIndex {
         {
             return false;
         }
-        *self = Self::new(grid);
+        let mut next = Self::new(grid);
+        // The first deterministic coordinate is the persistent scene owner for this world.
+        // Geometry edits, including temporarily removing every cell, only change demand.
+        next.owners = std::mem::take(&mut self.owners);
+        for (&scene, coord) in &mut next.scene_coords {
+            *coord = *next.owners.entry(scene).or_insert(*coord);
+        }
+        *self = next;
         true
     }
 
@@ -82,7 +90,7 @@ impl PartitionIndex {
     // Multiple spatial cells can point at the same scene. Use a stable owner even if
     // the grid is reordered or the camera moves between those cells.
     pub(super) fn owner(&self, scene: AssetId) -> RegionId {
-        RegionId::new(scene, self.coord_of(scene).unwrap_or_default())
+        RegionId::new(scene, self.owners.get(&scene).copied().unwrap_or_default())
     }
 
     pub(super) fn region_at(&self, pos: [f64; 3]) -> Option<RegionId> {

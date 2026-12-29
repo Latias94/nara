@@ -83,7 +83,7 @@ struct Activations<C> {
     waiting: Vec<(Event, bool)>,
     cursor: MessageCursor<Event>,
     ledger: Ledger<C>,
-    pending: Option<(Key, BTreeSet<C>)>,
+    pending: Option<(Key, Option<u64>, BTreeSet<C>)>,
     mounted: u64,
     unmounted: u64,
     stale_retire_ignored: u64,
@@ -142,14 +142,14 @@ trait Bridge: Resource<Mutability = nara_ecs::bevy_ecs::component::Mutable> + Si
     fn retire(&mut self, world: &mut World, c: Self::Coord, owner: hodox::TileOwner) -> Retirement;
 
     fn finish(&mut self, world: &mut World, k: Key, accept: bool) -> bool {
-        if self.flow().pending.as_ref().is_none_or(|(p, _)| *p != k) {
+        if self.flow().pending.as_ref().is_none_or(|(p, _, _)| *p != k) {
             return true;
         }
         if !self.decide(world, accept) {
             return false;
         }
         let flow = self.flow();
-        let (_, coords) = flow.pending.take().expect("resolved activation");
+        let (_, _, coords) = flow.pending.take().expect("resolved activation");
         if accept {
             flow.latest.insert(k.region, k.generation);
             flow.cancelled
@@ -194,11 +194,36 @@ trait Bridge: Resource<Mutability = nara_ecs::bevy_ecs::component::Mutable> + Si
         let flow = self.flow();
         let mut events = std::mem::take(&mut flow.waiting);
         events.extend(flow.cursor.read(messages).map(|&e| (e, false)));
-        for k in world
+        let cancellations = world
             .resource_mut::<SceneActivationGate>()
-            .take_cancelled_publishes(Self::PARTICIPANT)
-        {
-            flow.cancel(k);
+            .take_cancelled_publish_attempts(Self::PARTICIPANT);
+        let gate = world.resource::<SceneActivationGate>();
+        let mut retries = BTreeSet::new();
+        for (k, attempt) in cancellations {
+            if gate
+                .publish_attempt(k)
+                .is_some_and(|current| current > attempt)
+            {
+                retries.insert(k);
+            } else {
+                flow.cancel(k);
+            }
+        }
+        for &k in &retries {
+            // Replace stale queued work and ensure a new ACK even without another event.
+            events.retain(|(event, _)| {
+                key(event) != k || matches!(event.phase, Phase::Retiring | Phase::Unloaded)
+            });
+            events.push((
+                Event {
+                    region: k.region,
+                    instance: k.instance,
+                    generation: k.generation,
+                    phase: Phase::PrePublish,
+                },
+                true,
+            ));
+            flow.cancelled.remove(&k);
         }
         if events.is_empty() && flow.pending.is_none() {
             return;
@@ -227,24 +252,39 @@ trait Bridge: Resource<Mutability = nara_ecs::bevy_ecs::component::Mutable> + Si
         {
             self.begin_tick(world, tick);
         }
-        if let Some(&(k, _)) = self.flow().pending.as_ref() {
+        if let Some(&(k, attempt, _)) = self.flow().pending.as_ref() {
             let gate = world.resource::<SceneActivationGate>();
             let ready = events
                 .iter()
                 .any(|(e, _)| key(e) == k && e.phase == Phase::Ready);
-            if terminal.contains(&k)
+            // Keep recognizing the old stage if releasing it had to be retried on another tick.
+            let superseded = gate
+                .publish_attempt(k)
+                .is_some_and(|active| Some(active) != attempt);
+            if superseded
+                || terminal.contains(&k)
                 || gate.is_aborted(k)
                 || (!gate.is_publish_pending(k) && !ready)
             {
-                self.flow().cancel(k);
-                self.finish(world, k, false);
+                if !superseded {
+                    self.flow().cancel(k);
+                }
+                if !self.finish(world, k, false) {
+                    self.flow().waiting = events;
+                    return;
+                }
             }
         }
         for (event, gated) in events {
             let k = key(&event);
             match event.phase {
                 Phase::PrePublish => {
-                    if self.flow().pending.as_ref().is_some_and(|(p, _)| *p == k) {
+                    if self
+                        .flow()
+                        .pending
+                        .as_ref()
+                        .is_some_and(|(p, _, _)| *p == k)
+                    {
                         continue;
                     }
                     let mode = decision(world, k, gated);
@@ -253,6 +293,12 @@ trait Bridge: Resource<Mutability = nara_ecs::bevy_ecs::component::Mutable> + Si
                         continue;
                     }
                     let flow = self.flow();
+                    // A cancellation drained on an earlier tick only rules out late,
+                    // ungated events. A new live barrier owns its own acknowledgement.
+                    let attempt = world.resource::<SceneActivationGate>().publish_attempt(k);
+                    if attempt.is_some() {
+                        flow.cancelled.remove(&k);
+                    }
                     if flow.cancelled.contains(&k)
                         || flow
                             .latest
@@ -277,7 +323,7 @@ trait Bridge: Resource<Mutability = nara_ecs::bevy_ecs::component::Mutable> + Si
                     }
                     match self.prepare(world, k, owner, old) {
                         Ok(coords) => {
-                            self.flow().pending = Some((k, coords));
+                            self.flow().pending = Some((k, attempt, coords));
                             if matches!(mode, Decision::Prepare) {
                                 world
                                     .resource_mut::<SceneActivationGate>()
@@ -609,7 +655,7 @@ impl Bridge for PartitionNav2dBridgeState {
         let Some(mut nav) = world.get_resource_mut::<PartitionedGridNav2d>() else {
             return false;
         };
-        let (k, coords) = self.activations.pending.as_ref().unwrap();
+        let (k, _, coords) = self.activations.pending.as_ref().unwrap();
         if accept
             && !coords.is_empty()
             && nav.staged.as_ref().is_none_or(|(c, _)| !coords.contains(c))

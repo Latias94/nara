@@ -123,6 +123,76 @@ fn validate_subtree(
     Ok(())
 }
 
+/// Exact local representation changed by detach, including absent optional components.
+#[cfg(feature = "runtime")]
+pub(crate) struct DetachSnapshot {
+    parent: Entity,
+    sibling_index: usize,
+    had_global: bool,
+    had_visibility: bool,
+    had_global_order: bool,
+    local: Option<Transform>,
+    affine: Option<SpatialAffineOverride>,
+    order: Option<RenderOrder2d>,
+}
+#[cfg(feature = "runtime")]
+impl DetachSnapshot {
+    pub(crate) fn capture(world: &World, child: Entity) -> Self {
+        let parent = world
+            .get::<ChildOf>(child)
+            .expect("attached child")
+            .parent();
+        Self {
+            parent,
+            sibling_index: world
+                .get::<Children>(parent)
+                .and_then(|children| children.iter().position(|&e| e == child))
+                .unwrap_or_default(),
+            had_global: world
+                .get::<crate::spatial::GlobalTransform>(child)
+                .is_some(),
+            had_visibility: world
+                .get::<crate::spatial::InheritedVisibility>(child)
+                .is_some(),
+            had_global_order: world
+                .get::<crate::spatial::GlobalRenderOrder2d>(child)
+                .is_some(),
+            local: world.get::<Transform>(child).copied(),
+            affine: world.get::<SpatialAffineOverride>(child).copied(),
+            order: world.get::<RenderOrder2d>(child).copied(),
+        }
+    }
+    pub(crate) fn restore(self, world: &mut World, child: Entity) {
+        let mut entity = world.entity_mut(child);
+        if let Some(local) = self.local {
+            entity.insert(local);
+        } else {
+            entity.remove::<Transform>();
+        }
+        if let Some(affine) = self.affine {
+            entity.insert(affine);
+        }
+        if let Some(order) = self.order {
+            entity.insert(order);
+        } else {
+            entity.remove::<RenderOrder2d>();
+        }
+        // Removing a component does not remove components automatically required by it.
+        if !self.had_global {
+            entity.remove::<crate::spatial::GlobalTransform>();
+        }
+        if !self.had_visibility {
+            entity.remove::<crate::spatial::InheritedVisibility>();
+        }
+        if !self.had_global_order {
+            entity.remove::<crate::spatial::GlobalRenderOrder2d>();
+        }
+        world
+            .entity_mut(self.parent)
+            .insert_children(self.sibling_index, &[child]);
+    }
+}
+
 fn reparent(world: &mut World, child: Entity, parent: Option<Entity>) -> Result<(), ReparentError> {
     use ReparentError::*;
     let mut old = Vec::new();

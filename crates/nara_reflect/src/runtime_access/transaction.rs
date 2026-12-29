@@ -86,6 +86,7 @@ struct UndoWrite {
     native: TypeId,
     path: ComponentFieldPath,
     previous: ComponentValue,
+    post: Option<ComponentValue>,
 }
 
 /// Same-world inverse writes. Values are private even for write-only grants.
@@ -93,6 +94,8 @@ struct UndoWrite {
 pub struct RuntimeUndo {
     world: WorldId,
     writes: Vec<UndoWrite>,
+    payload: usize,
+    available: bool,
 }
 
 impl std::fmt::Debug for RuntimeUndo {
@@ -104,6 +107,124 @@ impl std::fmt::Debug for RuntimeUndo {
 }
 
 impl RuntimeUndo {
+    /// Includes vector capacity, path storage, previous values and normalized guards.
+    pub fn retained_bytes(&self) -> usize {
+        size_of::<Self>()
+            .saturating_add(
+                self.writes
+                    .capacity()
+                    .saturating_mul(size_of::<UndoWrite>()),
+            )
+            .saturating_add(self.payload)
+    }
+
+    pub fn is_available(&self) -> bool {
+        self.available
+    }
+
+    fn discard(&mut self) {
+        self.available = false;
+        self.writes = Vec::new();
+        self.payload = 0;
+    }
+
+    fn capture(&mut self, caps: &RuntimeCapabilities, world: &World, limit: usize) {
+        for i in 0..self.writes.len() {
+            let write = &mut self.writes[i];
+            if write.post.is_some() {
+                continue;
+            }
+            // Only native values after the last setter reflect narrowing and overlapping writes.
+            let Some(value) = caps
+                .components
+                .get(&write.component)
+                .and_then(|entry| entry.native(world, write.entity).ok())
+                .and_then(|native| native.read_field(&write.path).ok())
+            else {
+                self.discard();
+                return;
+            };
+            self.payload = self
+                .payload
+                .saturating_add(value.retained_bytes() - size_of::<ComponentValue>());
+            write.post = Some(value);
+            if self.retained_bytes() > limit {
+                self.discard();
+                return;
+            }
+        }
+    }
+
+    /// Combine consecutive commits into one atomic inverse. Refresh only guards affected
+    /// by the later writes, leaving unrelated drift detectable.
+    pub fn append(
+        &mut self,
+        mut later: Self,
+        caps: &RuntimeCapabilities,
+        world: &World,
+        limit: usize,
+    ) {
+        if !self.available
+            || !later.available
+            || self.world != later.world
+            || self.world != world.id()
+        {
+            self.discard();
+            return;
+        }
+        for old in &mut self.writes {
+            if later.writes.iter().any(|new| {
+                old.entity == new.entity
+                    && old.component == new.component
+                    && (old.path.segments().starts_with(new.path.segments())
+                        || new.path.segments().starts_with(old.path.segments()))
+            }) && let Some(value) = old.post.take()
+            {
+                self.payload -= value.retained_bytes() - size_of::<ComponentValue>();
+            }
+        }
+        self.payload = self.payload.saturating_add(later.payload);
+        self.writes.reserve_exact(later.writes.len());
+        self.writes.append(&mut later.writes);
+        if self.retained_bytes() > limit {
+            self.discard();
+            return;
+        }
+        self.capture(caps, world, limit);
+    }
+
+    /// Check post-commit drift under the current write grants without exposing either value.
+    pub fn matches_current(
+        &self,
+        caps: &RuntimeCapabilities,
+        world: &World,
+    ) -> Result<bool, RuntimeAccessError> {
+        if !self.available {
+            return Err(RuntimeAccessError::UndoUnavailable);
+        }
+        for write in &self.writes {
+            let entry = caps.authorized(
+                world,
+                &write.component,
+                RuntimeAccessOperation::Write,
+                Some(&write.path),
+            )?;
+            if world.id() != self.world || entry.type_id != write.native {
+                return Ok(false);
+            }
+            let native = entry.native(world, write.entity)?;
+            if !native.read_field(&write.path).is_ok_and(|value| {
+                write
+                    .post
+                    .as_ref()
+                    .is_some_and(|post| same_representation(post, &value))
+            }) {
+                return Ok(false);
+            }
+        }
+        Ok(true)
+    }
+
     pub fn is_empty(&self) -> bool {
         self.writes.is_empty()
     }
@@ -114,7 +235,23 @@ impl RuntimeUndo {
         caps: &RuntimeCapabilities,
         world: &mut World,
     ) -> Result<Self, RuntimeTransactionError> {
-        let mut transaction = caps.begin_transaction(world);
+        self.replay_with_budget(caps, world, usize::MAX)
+    }
+
+    /// Replay atomically with an independent budget for the redo token.
+    pub fn replay_with_budget(
+        &self,
+        caps: &RuntimeCapabilities,
+        world: &mut World,
+        limit: usize,
+    ) -> Result<Self, RuntimeTransactionError> {
+        if !self.available {
+            return Err(RuntimeTransactionError {
+                index: 0,
+                error: RuntimeAccessError::UndoUnavailable,
+            });
+        }
+        let mut transaction = caps.begin_transaction(world).with_undo_budget(limit);
         for (index, write) in self.writes.iter().rev().enumerate() {
             if transaction.world.id() != self.world
                 || caps
@@ -148,6 +285,7 @@ pub struct RuntimeTransaction<'a> {
     candidates: BTreeMap<(Entity, ComponentTypeId), Candidate<'a>>,
     setters: Vec<Option<Setter>>,
     undo: RuntimeUndo,
+    undo_budget: usize,
     failure: Option<RuntimeTransactionError>,
 }
 
@@ -158,7 +296,10 @@ impl RuntimeCapabilities {
             undo: RuntimeUndo {
                 world: world.id(),
                 writes: Vec::new(),
+                payload: 0,
+                available: true,
             },
+            undo_budget: usize::MAX,
             world,
             candidates: BTreeMap::new(),
             setters: Vec::new(),
@@ -168,6 +309,24 @@ impl RuntimeCapabilities {
 }
 
 impl RuntimeTransaction<'_> {
+    /// Stop retaining inverses as soon as their combined storage exceeds this limit.
+    /// Forward validation and commit are unaffected.
+    #[must_use]
+    pub fn with_undo_budget(mut self, limit: usize) -> Self {
+        self.undo_budget = limit;
+        if self.undo.retained_bytes() > limit {
+            self.undo.discard();
+        }
+        self
+    }
+
+    pub fn undo_retained_bytes(&self) -> usize {
+        self.undo.retained_bytes()
+    }
+    pub fn undo_available(&self) -> bool {
+        self.undo.available
+    }
+
     /// Returns whether this request changes the staged representation. An identical write
     /// still occupies its request index but creates no setter or undo record.
     pub fn write_field(
@@ -225,10 +384,36 @@ impl RuntimeTransaction<'_> {
         candidate.last = index;
         let encoded = candidate.staged.as_mut().expect("complete candidate");
         let invalid = |e| entry.transaction_error(write_error(schema, path, e));
-        let previous = encoded.read_path(path).map_err(|e| invalid(e.into()))?;
+        let previous = encoded.path_value(path).map_err(|e| invalid(e.into()))?;
         if same_representation(&previous, &value) {
             self.setters.push(None);
             return Ok(false);
+        }
+        if self.undo.available {
+            let payload = previous
+                .retained_bytes()
+                .saturating_sub(size_of::<ComponentValue>())
+                .saturating_add(component.as_str().len())
+                .saturating_add(path.retained_bytes() - size_of::<ComponentFieldPath>());
+            self.undo.payload = self.undo.payload.saturating_add(payload);
+            if self
+                .undo
+                .retained_bytes()
+                .saturating_add(size_of::<UndoWrite>())
+                > self.undo_budget
+            {
+                self.undo.discard();
+            } else {
+                self.undo.writes.reserve_exact(1);
+                self.undo.writes.push(UndoWrite {
+                    entity,
+                    component: component.clone(),
+                    native: entry.type_id,
+                    path: path.clone(),
+                    previous: previous.into_owned(),
+                    post: None,
+                });
+            }
         }
         let setter = match entry.transaction {
             Codec::Native(prepare) => prepare(
@@ -254,13 +439,7 @@ impl RuntimeTransaction<'_> {
         };
         self.setters.push(setter);
         candidate.changed = true;
-        self.undo.writes.push(UndoWrite {
-            entity,
-            component: component.clone(),
-            native: entry.type_id,
-            path: path.clone(),
-            previous,
-        });
+
         Ok(true)
     }
 
@@ -289,6 +468,7 @@ impl RuntimeTransaction<'_> {
         for setter in self.setters.into_iter().flatten() {
             setter(self.world);
         }
+        self.undo.capture(self.caps, self.world, self.undo_budget);
         Ok(self.undo)
     }
 }

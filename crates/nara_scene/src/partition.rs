@@ -195,6 +195,7 @@ impl WorldPartitionState {
         // Keep the tracked products until their leases are released by SceneManager.
         *self = Self {
             accounting: self.accounting.reset_residency(),
+            index: std::mem::take(&mut self.index),
             cache: std::mem::take(&mut self.cache),
             frame: self.frame,
             ..Default::default()
@@ -254,7 +255,7 @@ impl WorldPartitionState {
         })
     }
 
-    /// Returns the grid coordinate indexed for `scene`, if present in the active partition index.
+    /// Returns the persistent owner coordinate while the scene has cells in the current grid.
     #[must_use]
     pub fn chunk_coord(&self, scene: AssetId) -> Option<[i32; 3]> {
         self.index.coord_of(scene)
@@ -415,6 +416,7 @@ fn stream_chunks(
             state.accounting = accounting::Accounting::default();
         }
         if state.cache.owner != Some(world_id) {
+            state.index = PartitionIndex::default();
             state.cache = PartitionCache {
                 owner: Some(world_id),
                 ..Default::default()
@@ -424,7 +426,6 @@ fn stream_chunks(
         state.world_id = Some(world_id);
         state.last_grid_tick = None;
         state.last_authored = None;
-        state.index = PartitionIndex::default();
         state.demand = CachedDemand::default();
     }
     let state = &mut *state;

@@ -623,6 +623,8 @@ pub struct SceneManager {
     retiring: Retirement,
     unfinished_retirements: BTreeMap<SceneInstanceId, RetirementJob>,
     region_instances: BTreeMap<RegionId, SceneInstanceId>,
+    // A replacement may prepare while the previous generation still owns physical members.
+    retiring_regions: BTreeMap<RegionId, SceneInstanceId>,
     region_generations: BTreeMap<RegionId, u64>,
     persistent_world: BTreeMap<MigratedLeaseKey, migrate::PersistentWorldEntry>,
     main: Option<SceneInstanceId>,
@@ -897,6 +899,9 @@ impl SceneManager {
         if let Some(region) = self.instances.get(&instance).and_then(|e| e.region)
             && self.region_instances.get(&region) == Some(&instance)
         {
+            if self.instances[&instance].state.is_ready() {
+                self.retiring_regions.insert(region, instance);
+            }
             self.region_instances.remove(&region);
         }
     }

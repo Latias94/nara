@@ -66,11 +66,21 @@ fn preview_mix_uses_one_typed_edge_per_clip_on_cold_and_cached_imports() {
             .map(|(i, mode)| format!(r#"(name:"stem{i}",clip:"{}",mode:{mode})"#, asset_id(LEAF)))
             .collect::<Vec<_>>()
             .join(",");
+        let weights = modes
+            .split_whitespace()
+            .enumerate()
+            .map(|(i, _)| format!(r#""stem{i}":1.0"#))
+            .collect::<Vec<_>>()
+            .join(",");
         project.put(
             "mix.audiomix.ron",
             ENTRY,
             nara_asset::AUDIO_MIX_IMPORTER,
-            format!("(version:1,music:Some((stems:[{stems}])))"),
+            format!(
+                r#"(version:1,music:Some((initial_state:"a",stems:[{stems}],
+                segments:[(name:"loop",start_frame:0,end_frame:128)],
+                states:[(name:"a",segment:"loop",weights:{{{weights}}})])))"#
+            ),
         );
         for _ in 0..2 {
             let prepared = prepare_asset(
