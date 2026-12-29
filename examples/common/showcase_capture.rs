@@ -46,7 +46,7 @@ pub fn capture_shot(
     let rgba = runner.readback_primary(&frame)?;
     validate_rgba(&rgba, extent, filename)?;
     if let Some(dir) = output_dir {
-        write_rgba8_png(&dir.join(filename), extent.width, extent.height, &rgba)?;
+        write_rgba8_png(dir.join(filename), extent.width, extent.height, &rgba)?;
     }
     Ok(rgba)
 }
@@ -74,14 +74,12 @@ fn ensure_non_blank(rgba: &[u8], label: &str) -> CaptureResult<()> {
     if pixels == 0 {
         return Err(format!("{label}: empty frame").into());
     }
+    let pixels_rgba = rgba.as_chunks::<4>().0;
     for channel in 0..3 {
-        let sum: u64 = rgba
-            .chunks_exact(4)
-            .map(|px| u64::from(px[channel]))
-            .sum();
+        let sum: u64 = pixels_rgba.iter().map(|px| u64::from(px[channel])).sum();
         let mean = (sum / pixels as u64) as i16;
-        let varied = rgba
-            .chunks_exact(4)
+        let varied = pixels_rgba
+            .iter()
             .filter(|px| (i16::from(px[channel]) - mean).abs() > 4)
             .count();
         if varied >= (pixels / 100).max(1) {

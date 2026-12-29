@@ -327,23 +327,22 @@ impl<T: FixedInput> Section<T> {
         Self {
             key,
             include: |world, e, _| {
+                let mut networked = false;
                 #[cfg(feature = "baryx-2d")]
-                if world
-                    .get_resource::<nara_physics2d::PhysicsWorld2d>()
-                    .and_then(|p| p.networked_entity_key(e))
-                    .is_some()
                 {
-                    return true;
+                    networked |= world
+                        .get_resource::<nara_physics2d::PhysicsWorld2d>()
+                        .and_then(|p| p.networked_entity_key(e))
+                        .is_some();
                 }
                 #[cfg(feature = "baryx-3d")]
-                if world
-                    .get_resource::<nara_physics3d::PhysicsWorld3d>()
-                    .and_then(|p| p.networked_entity_key(e))
-                    .is_some()
                 {
-                    return true;
+                    networked |= world
+                        .get_resource::<nara_physics3d::PhysicsWorld3d>()
+                        .and_then(|p| p.networked_entity_key(e))
+                        .is_some();
                 }
-                false
+                networked
             },
         }
     }

@@ -17,12 +17,6 @@ mod web_entry;
 #[cfg(target_arch = "wasm32")]
 web_entry::web_entry!(interactive());
 #[cfg(not(target_arch = "wasm32"))]
-#[expect(
-    clippy::needless_borrows_for_generic_args,
-    clippy::chunks_exact_to_as_chunks,
-    reason = "Shared capture helper uses borrowed PNG paths and chunks_exact on Rust 1.100"
-)]
-#[rustfmt::skip]
 #[path = "../common/showcase_capture.rs"]
 mod showcase_capture;
 #[cfg(not(target_arch = "wasm32"))]

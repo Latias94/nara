@@ -4,8 +4,6 @@ mod combat;
 mod link;
 mod scene;
 #[cfg(not(target_arch = "wasm32"))]
-// Shared helper maintained outside this example. Keep rustfmt scoped to our sources.
-#[rustfmt::skip]
 #[path = "../common/showcase_capture.rs"]
 mod showcase_capture;
 #[cfg(not(target_arch = "wasm32"))]
