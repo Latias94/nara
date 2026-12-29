@@ -526,7 +526,7 @@ fn unknown_outcome(proposal_id: &str) -> Failure {
 struct Failure {
     code: Code,
     message: String,
-    context: Option<Value>,
+    context: Option<Box<Value>>,
     identity: Option<(u64, String)>,
     timed_out: bool,
 }
@@ -555,10 +555,10 @@ impl Failure {
     }
 
     fn with_receipt(mut self, proposal_id: &str) -> Self {
-        self.context = Some(json!({
+        self.context = Some(Box::new(json!({
             "proposal_id": proposal_id,
             "hint": "Look up this proposal_id using nara_read and the returned Editor fence before resubmitting.",
-        }));
+        })));
         self
     }
 
@@ -567,7 +567,7 @@ impl Failure {
             Code::FenceMismatch,
             "The editor Play sample differs from the requested fence",
         );
-        failure.context = Some(json!({ "fence": observed }));
+        failure.context = Some(Box::new(json!({ "fence": observed })));
         failure
     }
 
@@ -585,7 +585,7 @@ impl Failure {
         ));
         output.value["ipc_code"] = code;
         if let Some(context) = self.context {
-            output.value["receipt"] = context;
+            output.value["receipt"] = *context;
         }
         if let Some((epoch, nonce)) = self.identity {
             output.value["editor_boot_epoch"] = json!(epoch);
