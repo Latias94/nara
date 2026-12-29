@@ -11,8 +11,8 @@ use nara_render_core::gpu::{
     GpuContext, GpuEpoch,
     mesh_asset::{MeshKey, MeshPool},
     ray_tracing::{
-        ActiveRtScene, BlasGeometryDesc, BlasMeshKey, BlasPool, RtGeometryMeta, RtSceneError,
-        RtSceneInstance, TlasBuilder,
+        ActiveRtScene, BlasGeometryDesc, BlasMeshKey, BlasPool, PooledMeshRtGeometry,
+        RtGeometryMeta, RtSceneError, RtSceneInstance, TlasBuilder,
     },
 };
 use nara_scene::spatial::{GlobalTransform, InheritedVisibility, MorphWeights3d, Visibility};
@@ -99,6 +99,39 @@ fn extract(world: &mut World, meshes: &mut AssetSnapshots<MeshAsset>) -> Vec<Ite
         .collect()
 }
 
+type Lookup<'a> = dyn Fn(&MeshKey) -> Option<(usize, PooledMeshRtGeometry<'a>)> + 'a;
+
+// The core pool module is private. Erase the concrete guard type while keeping
+// its borrow scoped to the entire lookup/build/submit transaction.
+#[cfg(not(target_family = "wasm"))]
+type ReadPool = dyn Fn(&mut dyn FnMut(u64, &Lookup<'_>)) -> bool + Send + Sync;
+#[cfg(not(target_family = "wasm"))]
+#[derive(Clone)]
+pub(crate) struct RtMeshPoolHandle(std::sync::Arc<ReadPool>);
+#[cfg(not(target_family = "wasm"))]
+impl RtMeshPoolHandle {
+    pub(crate) fn new(pool: &MeshPool) -> Self {
+        let handle = pool.rt_handle();
+        Self(std::sync::Arc::new(move |visit| {
+            let index = handle.read();
+            if !index.is_alive() {
+                return false;
+            }
+            visit(index.revision(), &|key| index.lookup(key));
+            true
+        }))
+    }
+    fn is_alive(&self) -> bool {
+        (self.0)(&mut |_, _| {})
+    }
+}
+
+#[cfg(not(target_family = "wasm"))]
+const _: fn() = || {
+    fn assert_shared<T: Send + Sync>() {}
+    assert_shared::<RtMeshPoolHandle>();
+};
+
 /// Retains immutable mesh identities and their BLAS across submissions.
 #[derive(Default)]
 pub struct RtSceneCollector {
@@ -108,9 +141,17 @@ pub struct RtSceneCollector {
     tlas: TlasBuilder,
     standalone: HashMap<MeshKey, (BlasMeshKey, u32)>,
     next_id: u64,
+    first_geometry: [u32; 4],
 }
 
 impl RtSceneCollector {
+    pub fn pooled_blas_count(&self) -> usize {
+        self.blas.resident_blas_count() - self.standalone.len()
+    }
+    pub fn standalone_blas_count(&self) -> usize {
+        self.standalone.len()
+    }
+
     /// Publish before extracting DDGI, SSCS and SSR. Record consumers on the same
     /// encoder or submit the build first. Discard this collector and the published
     /// resource if the build encoder is abandoned.
@@ -128,7 +169,13 @@ impl RtSceneCollector {
         }
         let items = self.prepare(gpu, world);
         if !items.is_empty() {
-            match self.build(gpu, pool, encoder, &items) {
+            let lookup = |key: &MeshKey| {
+                Some((
+                    pool?.resident_page_id(key)?,
+                    pool?.pooled_mesh_rt_geometry(key)?,
+                ))
+            };
+            match self.build(gpu, &lookup, encoder, &items) {
                 Ok(scene) => world.insert_resource(scene),
                 Err(error) => {
                     // Never retain pending spans from a failed submission.
@@ -157,7 +204,7 @@ impl RtSceneCollector {
     fn build(
         &mut self,
         gpu: &GpuContext,
-        pool: Option<&MeshPool>,
+        lookup: &Lookup<'_>,
         encoder: &mut wgpu::CommandEncoder,
         items: &[Item],
     ) -> Result<ActiveRtScene, RtSceneError> {
@@ -172,9 +219,7 @@ impl RtSceneCollector {
                 .draw_index_ranges()
                 .try_fold(0, |end, range| (range.start == end).then_some(range.end))
                 == Some(key.0.indices().len());
-            let pooled = pool
-                .filter(|_| whole)
-                .and_then(|p| Some((p.resident_page_id(key)?, p.pooled_mesh_rt_geometry(key)?)));
+            let pooled = if whole { lookup(key) } else { None };
             let blas_id = if let Some((page, geometry)) = pooled {
                 meta.geometry_refs = [
                     page as u32,
@@ -200,6 +245,7 @@ impl RtSceneCollector {
         self.standalone.retain(|_, (id, _)| active.contains(id));
         self.blas.retain(|id| active.contains(id));
         self.meshes.prune();
+        self.first_geometry = instances[0].meta.geometry_refs;
         let snapshot = self.tlas.build(gpu, encoder, &mut self.blas, &instances)?;
         Ok(ActiveRtScene(snapshot))
     }
@@ -265,7 +311,7 @@ mod automatic {
     use std::sync::{Arc, Mutex, Weak};
 
     #[derive(Default, Clone, Resource)]
-    struct Device(Arc<Mutex<Option<GpuContext>>>);
+    struct Device(Arc<Mutex<Option<(GpuContext, RtMeshPoolHandle)>>>);
 
     fn requested(world: &World, view: &ExtractedView) -> bool {
         let camera = view.camera_entity;
@@ -284,6 +330,7 @@ mod automatic {
     struct DiscoverDevice {
         device: Device,
         inspected: bool,
+        pool: Option<RtMeshPoolHandle>,
         request: Option<RenderViewId>,
     }
 
@@ -297,15 +344,16 @@ mod automatic {
             frames: &[&RenderFramePacket],
             _: bool,
         ) {
-            self.request = if self.inspected {
-                None
-            } else {
-                frames
-                    .iter()
-                    .flat_map(|f| f.views())
-                    .find(|v| requested(world, v))
-                    .map(|v| v.id)
-            };
+            self.request =
+                if self.inspected && self.pool.as_ref().is_none_or(RtMeshPoolHandle::is_alive) {
+                    None
+                } else {
+                    frames
+                        .iter()
+                        .flat_map(|f| f.views())
+                        .find(|v| requested(world, v))
+                        .map(|v| v.id)
+                };
         }
 
         fn is_active_for_view(&self, view: &ExtractedView) -> bool {
@@ -314,20 +362,32 @@ mod automatic {
 
         fn prepare(
             &mut self,
-            gpu: &mut RenderFeature3dPrepare<'_, '_>,
+            prepare: &mut RenderFeature3dPrepare<'_, '_>,
             _: &mut ViewBlackboard<'_, '_>,
         ) -> Result<(), WgpuRenderError> {
-            let gpu = gpu.gpu_context();
+            let gpu = prepare.gpu_context();
             if gpu.supports_inline_ray_query() {
-                *self.device.0.lock().unwrap_or_else(|e| e.into_inner()) = Some(gpu.clone());
+                let pool = prepare.rt_mesh_pool();
+                self.pool = Some(pool.clone());
+                *self.device.0.lock().unwrap_or_else(|e| e.into_inner()) =
+                    Some((gpu.clone(), pool));
             }
             self.inspected = true;
             Ok(())
         }
         fn clear_caches(&mut self) {
             self.inspected = false;
+            self.pool = None;
             *self.device.0.lock().unwrap_or_else(|e| e.into_inner()) = None;
         }
+    }
+
+    #[derive(Resource)]
+    pub struct AutomaticRtStats {
+        scene: Weak<RtSceneResources>,
+        pub pooled_blas_count: usize,
+        pub standalone_blas_count: usize,
+        pub first_geometry: [u32; 4],
     }
 
     #[derive(Default)]
@@ -335,6 +395,8 @@ mod automatic {
         collector: RtSceneCollector,
         published: Weak<RtSceneResources>,
         previous: Vec<Item>,
+        previous_pool_revision: u64,
+        previous_pool: Option<RtMeshPoolHandle>,
     }
 
     fn publish(world: &mut World, mut state: Local<State>) {
@@ -352,8 +414,9 @@ mod automatic {
             }
             return;
         }
-        let Some(gpu) = gpu.filter(|gpu| {
-            !gpu.is_lost()
+        let Some((gpu, pool)) = gpu.filter(|(gpu, pool)| {
+            pool.is_alive()
+                && !gpu.is_lost()
                 && world
                     .get_resource::<ExtractedViews>()
                     .is_some_and(|views| views.as_slice().iter().any(|v| requested(world, v)))
@@ -366,33 +429,63 @@ mod automatic {
             }
             return;
         };
-        let reusable = current.is_some_and(|s| s.0.epoch == gpu.epoch());
+        let reusable = current.is_some_and(|s| s.0.epoch == gpu.epoch())
+            && state
+                .previous_pool
+                .as_ref()
+                .is_some_and(|old| Arc::ptr_eq(&old.0, &pool.0));
         let items = state.collector.prepare(&gpu, world);
-        if reusable && state.previous == items {
-            return;
-        }
-        world.remove_resource::<ActiveRtScene>();
         if items.is_empty() {
-            state.previous.clear();
+            world.remove_resource::<ActiveRtScene>();
+            *state = State::default();
             return;
         }
-        let mut encoder = gpu
-            .device()
-            .create_command_encoder(&wgpu::CommandEncoderDescriptor {
-                label: Some("nara_rt_scene_build"),
-            });
-        let result = state
-            .collector
-            .build(&gpu, None, &mut encoder, &items)
-            .map_err(|e| WgpuRenderError::Validation(e.to_string()))
-            .and_then(|scene| gpu.submit([encoder.finish()], &[]).map(|_| scene));
+        let mut built = None;
+        let alive = (pool.0)(&mut |revision, lookup| {
+            if reusable && state.previous_pool_revision == revision && state.previous == items {
+                return;
+            }
+            let mut encoder =
+                gpu.device()
+                    .create_command_encoder(&wgpu::CommandEncoderDescriptor {
+                        label: Some("nara_rt_scene_build"),
+                    });
+            let result = state
+                .collector
+                .build(&gpu, lookup, &mut encoder, &items)
+                .map_err(|e| WgpuRenderError::Validation(e.to_string()))
+                .and_then(|scene| gpu.submit([encoder.finish()], &[]).map(|_| scene));
+            built = Some((revision, result));
+        });
+        if !alive {
+            world.remove_resource::<ActiveRtScene>();
+            *state = State::default();
+            return;
+        }
+        let Some((revision, result)) = built else {
+            return;
+        };
         match result {
             Ok(scene) => {
+                state.previous_pool_revision = revision;
+                state.previous_pool = Some(pool);
                 state.published = Arc::downgrade(&scene.0);
                 state.previous = items;
+                world.insert_resource(AutomaticRtStats {
+                    scene: state.published.clone(),
+                    pooled_blas_count: state.collector.pooled_blas_count(),
+                    standalone_blas_count: state.collector.standalone_blas_count(),
+                    first_geometry: state.collector.first_geometry,
+                });
                 world.insert_resource(scene);
             }
+            Err(WgpuRenderError::GpuBoundaryBusy) if reusable => {
+                // The render thread owns submission. Retry from fresh build inputs.
+                state.collector = RtSceneCollector::default();
+                state.previous.clear();
+            }
             Err(error) => {
+                world.remove_resource::<ActiveRtScene>();
                 *state = State::default();
                 nara_app::diagnostics::emit_diagnostic_to_tracing(&nara_core::Diagnostic {
                     code: Some("render3d.rt_scene".into()),
@@ -405,6 +498,14 @@ mod automatic {
     }
 
     impl Gpu3dPass {
+        /// Residency of the currently published automatic snapshot, if any.
+        pub fn automatic_rt_scene_stats(world: &World) -> Option<&AutomaticRtStats> {
+            let active = world.get_resource::<ActiveRtScene>()?;
+            world
+                .get_resource::<AutomaticRtStats>()
+                .filter(|stats| std::ptr::eq(stats.scene.as_ptr(), Arc::as_ptr(&active.0)))
+        }
+
         /// Share one automatic collector between GI and post processing plugins.
         /// Custom hosts may publish their own scene before the first extraction.
         pub fn install_rt_scene(app: &mut App) -> Result<(), PluginError> {

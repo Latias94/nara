@@ -2038,3 +2038,6 @@ fn occlusion_dither_intersects_lod_per_view_without_changing_velocity() {
         "coverage {counts:?}"
     );
 }
+
+#[path = "gpu_consumers.rs"]
+mod gpu_consumers;

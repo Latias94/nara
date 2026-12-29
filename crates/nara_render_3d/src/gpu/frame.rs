@@ -34,7 +34,107 @@ pub(super) mod decals;
 mod geometry;
 mod instance_buffer;
 pub(super) use geometry::GeometryBindings;
-pub(super) use instance_buffer::{InstanceBuffer, InstanceStreams};
+pub(super) use instance_buffer::InstanceStreams;
+
+/// Keep CPU pose data intact for bounds and motion snapshots. Only the GPU
+/// mirror skips deformation, including uploads initiated by reflection probes.
+#[derive(Default)]
+pub(super) struct InstanceBuffer {
+    inner: instance_buffer::InstanceBuffer,
+    baked: std::collections::BTreeSet<usize>,
+    saved: Vec<super::instances::DrawData>,
+    probe_rest: std::collections::HashSet<usize>,
+}
+
+impl InstanceBuffer {
+    pub(super) fn set_baked(
+        &mut self,
+        table: &mut super::instances::InstanceTable,
+        slots: std::collections::BTreeSet<usize>,
+    ) {
+        table.dirty.extend(
+            self.baked
+                .symmetric_difference(&slots)
+                .copied()
+                .filter(|&i| i < table.data.len()),
+        );
+        self.baked = slots;
+    }
+
+    pub(super) fn probe_uses_rest(&self, slot: usize) -> bool {
+        self.probe_rest.contains(&slot)
+    }
+
+    // Probe faces have private instance remaps. A face can batch morph-only hosts
+    // with different weights. Keep those hosts on vertex replay in the probe only.
+    pub(super) fn upload(
+        &mut self,
+        context: &mut RenderPassContext<'_>,
+        table: &mut super::instances::InstanceTable,
+    ) -> Result<InstanceStreams, WgpuRenderError> {
+        let mut streams = self.upload_camera(context, table)?.clone();
+        self.probe_rest.clear();
+        if self.baked.is_empty() {
+            return Ok(streams);
+        }
+        let mut seen = std::collections::HashSet::new();
+        let mut shared = std::collections::HashSet::new();
+        for draw in &table.draws {
+            if draw.mesh.0.attributes().skin.is_none()
+                && !draw.mesh.0.morph_targets().is_empty()
+                && !seen.insert(&draw.mesh)
+            {
+                shared.insert(&draw.mesh);
+            }
+        }
+        self.probe_rest.extend(
+            self.baked
+                .iter()
+                .copied()
+                .filter(|&slot| shared.contains(&table.draws[slot].mesh)),
+        );
+        if !self.probe_rest.is_empty() {
+            let mut probe = table.data.clone();
+            for &slot in &self.baked {
+                if !self.probe_uses_rest(slot) {
+                    probe[slot].bake_deformation();
+                }
+            }
+            streams.draws = context.upload_buffer(
+                "nara_probe_draws",
+                wgpu::BufferUsages::STORAGE,
+                bytemuck::cast_slice(&probe),
+            )?;
+        }
+        Ok(streams)
+    }
+
+    pub(super) fn upload_camera(
+        &mut self,
+        context: &mut RenderPassContext<'_>,
+        table: &mut super::instances::InstanceTable,
+    ) -> Result<&InstanceStreams, WgpuRenderError> {
+        for &slot in &self.baked {
+            self.saved.push(table.data[slot]);
+            table.data[slot].bake_deformation();
+        }
+        let result = self.inner.upload(context, table);
+        for (&slot, data) in self.baked.iter().zip(self.saved.drain(..)) {
+            table.data[slot] = data;
+        }
+        result
+    }
+    pub(super) fn appearances(&self) -> Option<&wgpu::Buffer> {
+        self.inner.appearances()
+    }
+    pub(super) fn release_resident(&mut self) -> bool {
+        self.inner.release_resident()
+    }
+    #[cfg(all(test, not(target_family = "wasm")))]
+    pub(super) fn resident_size(&self) -> u64 {
+        self.inner.resident_size()
+    }
+}
 
 #[path = "probe_capture.rs"]
 pub(super) mod probe_capture;

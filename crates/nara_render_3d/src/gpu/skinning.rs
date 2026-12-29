@@ -17,9 +17,9 @@ use nara_render_data_3d::{
 };
 use std::collections::HashMap;
 
-struct Source {
-    rest: ComputeBuffer,
-    morph: ComputeBuffer,
+struct Source<B = ComputeBuffer> {
+    rest: B,
+    morph: B,
 }
 
 async fn upload<T: bytemuck::Pod>(
@@ -39,7 +39,7 @@ async fn upload<T: bytemuck::Pod>(
 }
 
 impl Source {
-    async fn new(gpu: &GpuContext, mesh: &MeshKey) -> Result<Self, WgpuRenderError> {
+    fn pack(mesh: &MeshKey) -> Result<(Vec<u32>, Vec<u32>), WgpuRenderError> {
         let streams = mesh.0.attributes();
         let mut words = Vec::with_capacity(mesh.0.positions().len() * 16);
         for (i, p) in mesh.0.positions().iter().enumerate() {
@@ -61,6 +61,10 @@ impl Source {
         if morph.is_empty() {
             morph.push(0);
         }
+        Ok((words, morph))
+    }
+    async fn new(gpu: &GpuContext, mesh: &MeshKey) -> Result<Self, WgpuRenderError> {
+        let (words, morph) = Self::pack(mesh)?;
         Ok(Self {
             rest: upload(gpu, "nara_skin_rest", &words).await?,
             morph: upload(gpu, "nara_skin_morph", &morph).await?,
@@ -70,9 +74,9 @@ impl Source {
 
 /// Owns immutable source data and a ticket-retired output arena. Record once per
 /// distinct host/slot into a fresh graph, submit it and commit the resulting ticket.
-pub struct PreSkinPass {
-    shader: ComputeShader,
-    sources: HashMap<MeshKey, Source>,
+pub struct PreSkinPass<P = ComputeShader, B = ComputeBuffer> {
+    shader: P,
+    sources: HashMap<MeshKey, Source<B>>,
     pool: DeformedVertexPool,
 }
 impl PreSkinPass {
@@ -210,3 +214,346 @@ impl PreSkinPass {
         Ok(allocation)
     }
 }
+
+use super::{Gpu3dPass, instances::InstanceTable, pipeline::VertexStream};
+use nara_render_core::gpu::{RenderPassContext, buffer_binding};
+use std::{
+    collections::HashSet,
+    ops::Range,
+    sync::{
+        Arc,
+        atomic::{AtomicU64, Ordering},
+    },
+};
+
+type RasterPass = PreSkinPass<wgpu::ComputePipeline, wgpu::Buffer>;
+
+impl RasterPass {
+    fn in_frame(context: &mut RenderPassContext<'_>) -> Result<Self, WgpuRenderError> {
+        let limits = context.device.limits();
+        let reflection = &DEFORM_PRE_SKIN_PRE_SKIN_REFLECTION;
+        let spec = ComputePipelineSpec {
+            label: "nara_deform_pre_skin",
+            source: DEFORM_PRE_SKIN(),
+            entry_point: reflection.entry_point,
+        };
+        spec.validate_prereflected(&limits, reflection)?;
+        let mut pool =
+            DeformedVertexPool::new(context.epoch, limits.max_buffer_size.min(32 << 20), &limits)?;
+        pool.prepare_in_frame(context)?;
+        let module = context
+            .device
+            .create_shader_module(wgpu::ShaderModuleDescriptor {
+                label: Some(spec.label),
+                source: wgpu::ShaderSource::Wgsl(spec.source.into()),
+            });
+        let shader = nara_render_core::gpu::create_compute_pipeline(
+            context.device,
+            &wgpu::ComputePipelineDescriptor {
+                label: Some(spec.label),
+                layout: None,
+                module: &module,
+                entry_point: Some(spec.entry_point),
+                compilation_options: Default::default(),
+                cache: context.pipeline_cache(),
+            },
+        );
+        Ok(Self {
+            shader,
+            pool,
+            sources: HashMap::new(),
+        })
+    }
+
+    fn dispatch(
+        &mut self,
+        context: &mut RenderPassContext<'_>,
+        key: &DeformationKey,
+        table: &InstanceTable,
+        slot: usize,
+    ) -> Result<DeformedAllocation, WgpuRenderError> {
+        let draw = table.data[slot];
+        let count = key.mesh.0.positions().len() as u32;
+        let limits = context.device.limits();
+        let groups = count.div_ceil(DEFORM_PRE_SKIN_PRE_SKIN_REFLECTION.workgroup_size[0]);
+        let max = limits
+            .max_storage_buffer_binding_size
+            .min(limits.max_buffer_size);
+        if groups > limits.max_compute_workgroups_per_dimension
+            || u64::from(count) * 64 > max
+            || u64::from(draw.skin_count.max(1)) * 64 > max
+            || (3 + u64::from(draw.morph[2])) * 4 > max
+        {
+            return Err(WgpuRenderError::Capacity("pre-skin inputs"));
+        }
+        let allocation = self.pool.allocate(key.clone(), count)?;
+        let source = match self.sources.entry(key.mesh.clone()) {
+            std::collections::hash_map::Entry::Occupied(e) => e.into_mut(),
+            std::collections::hash_map::Entry::Vacant(e) => {
+                let (rest, morph) = Source::pack(&key.mesh)?;
+                if morph.len() as u64 * 4 > max {
+                    return Err(WgpuRenderError::Capacity("pre-skin morph"));
+                }
+                let mut upload = |label, words: &[u32]| {
+                    let bytes = bytemuck::cast_slice(words);
+                    let buffer = context.create_buffer(&wgpu::BufferDescriptor {
+                        label: Some(label),
+                        size: bytes.len() as u64,
+                        mapped_at_creation: false,
+                        usage: wgpu::BufferUsages::STORAGE | wgpu::BufferUsages::COPY_DST,
+                    });
+                    context.write_buffer(&buffer, 0, bytes);
+                    buffer
+                };
+                e.insert(Source {
+                    rest: upload("nara_skin_rest", &rest),
+                    morph: upload("nara_skin_morph", &morph),
+                })
+            }
+        };
+        // Extraction has already reduced uniform reflections to the referenced joint.
+        let mut params = vec![0, draw.skin_count, draw.skin_flags()];
+        if draw.morph[2] != 0 {
+            let first = table.morph.weight_index(draw.morph[1]);
+            params.extend_from_slice(&table.morph.words[first..first + draw.morph[2] as usize]);
+        }
+        let first = draw.skin_offset as usize;
+        let palette = &table.joints[first..first + draw.skin_count as usize];
+        let identity = [Mat4::IDENTITY.to_cols_array_2d()];
+        let joints = if palette.is_empty() {
+            &identity[..]
+        } else {
+            palette
+        };
+        let storage = wgpu::BufferUsages::STORAGE;
+        let pose =
+            context.upload_buffer("nara_skin_pose", storage, bytemuck::cast_slice(&params))?;
+        let matrices =
+            context.upload_buffer("nara_skin_joints", storage, bytemuck::cast_slice(joints))?;
+        let range = &allocation.current;
+        let output = self.pool.buffer().expect("prepared arena").buffer();
+        let group = |index, entries: &[wgpu::BindGroupEntry<'_>]| {
+            nara_render_core::gpu::bind_group(
+                context.device,
+                "nara_skin_bindings",
+                &self.shader.get_bind_group_layout(index),
+                entries,
+            )
+        };
+        let data = group(
+            0,
+            &[
+                buffer_binding(0, &source.rest, 0, None),
+                buffer_binding(1, &pose, 0, wgpu::BufferSize::new(params.len() as u64 * 4)),
+                buffer_binding(
+                    2,
+                    output,
+                    range.start,
+                    wgpu::BufferSize::new(range.end - range.start),
+                ),
+            ],
+        );
+        let inputs = group(
+            1,
+            &[
+                buffer_binding(
+                    1,
+                    &matrices,
+                    0,
+                    wgpu::BufferSize::new(size_of_val(joints) as u64),
+                ),
+                buffer_binding(4, &source.morph, 0, None),
+            ],
+        );
+        let mut pass = context
+            .encoder
+            .begin_compute_pass(&wgpu::ComputePassDescriptor {
+                label: Some("nara_deform_pre_skin"),
+                timestamp_writes: None,
+            });
+        pass.set_pipeline(&self.shader);
+        pass.set_bind_group(0, &data, &[]);
+        pass.set_bind_group(1, &inputs, &[]);
+        pass.dispatch_workgroups(groups, 1, 1);
+        Ok(allocation)
+    }
+}
+
+#[derive(Default)]
+pub(super) struct PreSkinRuntime {
+    pass: Option<RasterPass>,
+    recorded: Option<u64>,
+    completed: Arc<AtomicU64>,
+    allocations: HashMap<usize, DeformedAllocation>,
+    dispatches: usize,
+    pub(super) history_matches: bool,
+    history_draws: usize,
+}
+
+pub(super) struct Streams {
+    buffer: wgpu::Buffer,
+    current: Range<u64>,
+    previous: Option<Range<u64>>,
+}
+impl Streams {
+    pub(super) fn layout(&self) -> VertexStream {
+        if self.previous.is_some() {
+            VertexStream::History
+        } else {
+            VertexStream::Deformed
+        }
+    }
+    pub(super) fn bind(&self, pass: &mut wgpu::RenderPass<'_>) {
+        pass.set_vertex_buffer(1, self.buffer.slice(self.current.clone()));
+        if let Some(previous) = &self.previous {
+            pass.set_vertex_buffer(3, self.buffer.slice(previous.clone()));
+        }
+    }
+}
+impl PreSkinRuntime {
+    pub(super) fn has_streams(&self, slots: &[u32]) -> bool {
+        !self.allocations.is_empty()
+            && slots
+                .iter()
+                .any(|s| self.allocations.contains_key(&(*s as usize)))
+    }
+    pub(super) fn streams(&mut self, slot: usize, motion: bool) -> Option<Streams> {
+        let allocation = self.allocations.get(&slot)?;
+        let previous = allocation
+            .previous
+            .clone()
+            .filter(|_| motion && self.history_matches);
+        self.history_draws += usize::from(previous.is_some());
+        Some(Streams {
+            buffer: self.pass.as_ref()?.pool.buffer()?.buffer().clone(),
+            current: allocation.current.clone(),
+            previous,
+        })
+    }
+}
+
+impl Gpu3dPass {
+    pub fn set_pre_skin_enabled(&mut self, enabled: bool) {
+        self.disable_pre_skin = !enabled;
+    }
+    fn last_pre_skin(&self) -> Option<&PreSkinRuntime> {
+        self.gpu
+            .as_ref()
+            .map(|gpu| &gpu.pre_skin)
+            .filter(|runtime| runtime.recorded == Some(self.frame))
+    }
+    pub fn pre_skin_dispatches_last_frame(&self) -> usize {
+        self.last_pre_skin().map_or(0, |r| r.dispatches)
+    }
+    pub fn pre_skinned_draw_count(&self) -> usize {
+        self.last_pre_skin().map_or(0, |r| r.allocations.len())
+    }
+    pub fn pre_skin_history_draw_count(&self) -> usize {
+        self.last_pre_skin().map_or(0, |r| r.history_draws)
+    }
+
+    pub(super) fn prepare_skinning(
+        &mut self,
+        context: &mut RenderPassContext<'_>,
+    ) -> Result<(), WgpuRenderError> {
+        let gpu = self.gpu.as_mut().expect("3D device prepared");
+        let runtime = &mut gpu.pre_skin;
+        let frame = self.frame;
+        if runtime.recorded == Some(frame) {
+            return Ok(());
+        }
+        let table = &mut self.scene.instances;
+        // Frame numbers form an arena-local ticket sequence. A failed recording can
+        // still flush queue writes, so only the frame settlement hook promotes it.
+        if let Some(last) = runtime.recorded
+            && let Some(pass) = &mut runtime.pass
+        {
+            if self.motion.history.submitted_frame == Some(last) {
+                pass.pool.commit_frame(SubmissionTicket {
+                    epoch: context.epoch,
+                    serial: last,
+                })?;
+            } else {
+                pass.pool.discard();
+            }
+            pass.pool
+                .retire_completed(runtime.completed.load(Ordering::Acquire));
+        }
+        runtime.recorded = Some(frame);
+        self.motion.history.recording = Some(frame);
+        runtime.allocations.clear();
+        runtime.history_draws = 0;
+        runtime.dispatches = 0;
+        let limits = context.device.limits();
+        let enabled = !self.disable_pre_skin
+            && table.has_deformed_meshes()
+            && context.gpu_context().capabilities().supports_compute()
+            && limits.max_vertex_attributes >= 15
+            && limits.max_vertex_buffers >= 4;
+        let mut distinct = HashMap::new();
+        let mut active = HashSet::new();
+        if enabled {
+            for (slot, draw) in table.draws.iter().enumerate() {
+                let data = table.data[slot];
+                if draw.multi.is_some() || (data.skin_count == 0 && data.morph[2] == 0) {
+                    continue;
+                }
+                let key = DeformationKey {
+                    mesh: draw.mesh.clone(),
+                    lod: 0,
+                    palette_owner: draw.entity.to_bits(),
+                    palette_generation: draw.teleport_generation,
+                    palette_slot: 0,
+                    morph_signature: 0,
+                    output_layout: 0,
+                    winding: 0,
+                };
+                if let Some(&other) = distinct.get(&key) {
+                    runtime
+                        .allocations
+                        .insert(slot, runtime.allocations[&other].clone());
+                    continue;
+                }
+                if runtime.pass.is_none() {
+                    let Ok(pass) = RasterPass::in_frame(context) else {
+                        break;
+                    };
+                    runtime.pass = Some(pass);
+                }
+                let pass = runtime.pass.as_mut().unwrap();
+                match pass.dispatch(context, &key, table, slot) {
+                    Ok(allocation) => {
+                        runtime.allocations.insert(slot, allocation);
+                        active.insert(draw.mesh.clone());
+                        distinct.insert(key, slot);
+                    }
+                    Err(WgpuRenderError::Capacity(_)) => pass.pool.cancel(&key),
+                    Err(error) => return Err(error),
+                }
+            }
+        }
+        gpu.instances
+            .set_baked(table, runtime.allocations.keys().copied().collect());
+        runtime.dispatches = distinct.len();
+        if let Some(pass) = &mut runtime.pass {
+            pass.sources.retain(|mesh, _| active.contains(mesh));
+            let completed = runtime.completed.clone();
+            context.encoder.on_submitted_work_done(move || {
+                completed.fetch_max(frame, Ordering::Release);
+            });
+        }
+        Ok(())
+    }
+}
+
+#[cfg(not(target_family = "wasm"))]
+const _: fn() = || {
+    fn assert_send<T: Send>() {}
+    assert_send::<PreSkinRuntime>();
+    assert_send::<PreSkinPass>();
+    assert_send::<super::frame::InstanceBuffer>();
+    assert_send::<super::motion::MotionHistory>();
+    assert_send::<Streams>();
+    assert_send::<super::draw::DrawCommand>();
+    assert_send::<super::pipeline::MeshPipeline>();
+};

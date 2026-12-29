@@ -130,6 +130,16 @@ pub struct MultiMesh3dUpdateMetrics {
 }
 
 impl DrawData {
+    pub(super) fn skin_flags(self) -> u32 {
+        self.flags & REFLECTED_SKIN
+    }
+
+    pub(super) fn bake_deformation(&mut self) {
+        self.skin_count = 0;
+        self.morph[2] = 0;
+        self.flags &= !REFLECTED_SKIN;
+    }
+
     #[cfg(test)]
     pub(super) fn occlusion_loss(self) -> u16 {
         (self.flags >> 16) as u16
@@ -581,6 +591,10 @@ impl InstanceTable {
 
     pub(super) fn begin_extraction(&mut self) {
         self.synced = false;
+    }
+
+    pub(super) fn has_deformed_meshes(&self) -> bool {
+        !self.deformed_meshes.is_empty()
     }
 
     pub(super) fn world(&self) -> Option<WorldId> {

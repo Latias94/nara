@@ -48,6 +48,7 @@ fn mesh_variant(format: wgpu::TextureFormat, reflected: bool) -> PassPipeline {
             double_sided: false,
             reflected,
             indirect: false,
+            stream: crate::gpu::pipeline::VertexStream::Rest,
             has_aux: false,
         },
         format,
