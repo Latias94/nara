@@ -36,6 +36,13 @@ impl JournalSpec<'_> {
     }
 }
 
+/// Both outcomes are durable. A later recovery pass can retry leftover backup removal.
+#[derive(Debug)]
+pub enum JournalOutcome<E = io::Error> {
+    Complete,
+    CleanupPending(E),
+}
+
 /// Phase of a journal operation reported to custom error mappers.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum JournalOp {
@@ -112,7 +119,7 @@ impl<'dir, 'spec> JournaledDirCommit<'dir, 'spec> {
                 rollback_reverse(self.directory, &self.spec, &previous, &mut map_io)?;
             }
         }
-        finish_commit_with(self.directory, &self.spec, journal, &mut map_io)
+        finish_commit_with(self.directory, &self.spec, journal, &mut map_io).map(|_| ())
     }
 
     /// Backs up existing target files and publishes the durable pending journal record.
@@ -205,11 +212,21 @@ impl<'dir, 'spec> JournaledDirCommit<'dir, 'spec> {
 
     /// Commits a full set of staged files (with optional precomputed digests) atomically,
     /// rolling back to verified backups on any publication or digest-verification error.
+    /// Use [Self::commit_staged_outcome] for post-commit cleanup diagnostics.
     pub fn commit_staged(
+        &self,
+        staged: Vec<Option<StagedFile<'_>>>,
+        precomputed: &[Option<blake3::Hash>],
+    ) -> io::Result<()> {
+        self.commit_staged_outcome(staged, precomputed).map(|_| ())
+    }
+
+    /// Like [Self::commit_staged], retaining any post-commit cleanup error.
+    pub fn commit_staged_outcome(
         &self,
         mut staged: Vec<Option<StagedFile<'_>>>,
         precomputed: &[Option<blake3::Hash>],
-    ) -> io::Result<()> {
+    ) -> io::Result<JournalOutcome> {
         if staged.len() != self.spec.entries.len() || precomputed.len() != self.spec.entries.len() {
             return Err(io::Error::new(
                 io::ErrorKind::InvalidInput,
@@ -256,7 +273,7 @@ impl<'dir, 'spec> JournaledDirCommit<'dir, 'spec> {
                 })?;
             return Err(error);
         }
-        pending.finish()
+        pending.finish_outcome_with(|_, _, error| error)
     }
 
     fn publication_matches(&self, next: &[Option<blake3::Hash>]) -> io::Result<bool> {
@@ -313,6 +330,7 @@ impl PendingJournal<'_, '_> {
     }
 
     /// Syncs directory entries, removes the durable journal marker, and cleans up backup copies.
+    /// Cleanup alone never fails a durable finish. See [Self::finish_outcome_with].
     pub fn finish(self) -> io::Result<()> {
         self.finish_with(|_, _, error| error)
     }
@@ -320,8 +338,16 @@ impl PendingJournal<'_, '_> {
     /// Like [`Self::finish`], mapping I/O failures through `map_io`.
     pub fn finish_with<E>(
         self,
-        mut map_io: impl FnMut(JournalOp, Option<usize>, io::Error) -> E,
+        map_io: impl FnMut(JournalOp, Option<usize>, io::Error) -> E,
     ) -> Result<(), E> {
+        self.finish_outcome_with(map_io).map(|_| ())
+    }
+
+    /// Reports leftover backups separately once marker removal is durable.
+    pub fn finish_outcome_with<E>(
+        self,
+        mut map_io: impl FnMut(JournalOp, Option<usize>, io::Error) -> E,
+    ) -> Result<JournalOutcome<E>, E> {
         finish_commit_with(self.directory, &self.spec, self.journal, &mut map_io)
     }
 }
@@ -648,7 +674,7 @@ fn finish_commit_with<E>(
     spec: &JournalSpec<'_>,
     journal: StagedFile<'_>,
     map_io: &mut impl FnMut(JournalOp, Option<usize>, io::Error) -> E,
-) -> Result<(), E> {
+) -> Result<JournalOutcome<E>, E> {
     // Keep the recovery record until all published names are durable.
     directory
         .sync_entries()
@@ -659,7 +685,10 @@ fn finish_commit_with<E>(
     directory
         .sync_entries()
         .map_err(|error| map_io(JournalOp::SyncDirectory, None, error))?;
-    remove_backups_with(directory, spec, map_io)
+    Ok(match remove_backups_with(directory, spec, map_io) {
+        Ok(()) => JournalOutcome::Complete,
+        Err(error) => JournalOutcome::CleanupPending(error),
+    })
 }
 
 fn remove_backups_with<E>(
@@ -700,6 +729,28 @@ mod tests {
         staged.file().write_all(data).unwrap();
         staged.file().sync_all().unwrap();
         staged
+    }
+
+    #[test]
+    fn cleanup_failure_after_durable_finish_is_not_a_failed_publication() {
+        let tmp = tempfile::tempdir().unwrap();
+        let dir = SafeDir::open_root(tmp.path()).unwrap();
+        let journal = JournaledDirCommit::new(&dir, SPEC);
+        let pending = journal
+            .begin(Some(&[Some(blake3::hash(b"new")), None]))
+            .unwrap();
+        stage_bytes(&dir, b"new").publish("a.bin", true).unwrap();
+        fs::create_dir(tmp.path().join(".a.bak")).unwrap();
+        let outcome = pending
+            .finish_outcome_with(|op, index, _| (op, index))
+            .unwrap();
+        assert!(matches!(
+            outcome,
+            JournalOutcome::CleanupPending((JournalOp::RemoveBackup, Some(0)))
+        ));
+        assert!(!journal.has_pending().unwrap());
+        assert_eq!(fs::read(tmp.path().join("a.bin")).unwrap(), b"new");
+        assert!(journal.recover().is_err());
     }
 
     #[test]

@@ -13,6 +13,60 @@ pub use rolling::RollingFileLogSink;
 const MESSAGE_BYTES: usize = 256;
 const MAX_ENTRIES: usize = 4096;
 
+/// FIFO history with fixed retention and a lifetime count of discarded items.
+#[derive(Debug, Clone)]
+pub struct BoundedHistory<T> {
+    capacity: usize,
+    items: VecDeque<T>,
+    dropped: u64,
+}
+
+impl<T> BoundedHistory<T> {
+    pub fn new(capacity: usize) -> Self {
+        Self {
+            capacity,
+            items: VecDeque::new(),
+            dropped: 0,
+        }
+    }
+
+    /// Returns the oldest eviction, or the incoming item when retention is disabled.
+    pub fn push(&mut self, item: T) -> Option<T> {
+        let evicted = if self.items.len() == self.capacity {
+            self.dropped = self.dropped.saturating_add(1);
+            if self.capacity == 0 {
+                return Some(item);
+            }
+            self.items.pop_front()
+        } else {
+            None
+        };
+        self.items.push_back(item);
+        evicted
+    }
+
+    pub fn dropped(&self) -> u64 {
+        self.dropped
+    }
+    /// Includes losses while retention is disabled.
+    pub fn overwritten(&self) -> u64 {
+        self.dropped
+    }
+    pub fn len(&self) -> usize {
+        self.items.len()
+    }
+    pub fn is_empty(&self) -> bool {
+        self.items.is_empty()
+    }
+    pub fn iter(&self) -> impl DoubleEndedIterator<Item = &T> + ExactSizeIterator {
+        self.items.iter()
+    }
+    /// Discards retained items without changing the loss count.
+    pub fn clear(&mut self) {
+        self.items.clear();
+    }
+}
+
 fn prefix(text: &str, limit: usize) -> &str {
     &text[..text.floor_char_boundary(limit.min(text.len()))]
 }
@@ -168,39 +222,42 @@ pub struct PanicHookOptions {
     pub directory: Option<std::path::PathBuf>,
 }
 
-/// Install once at startup. The previous hook always runs after best-effort reporting.
+/// Only the first installation takes effect. The previous hook runs after best-effort reporting.
 /// Native callbacks run on a worker so an unwinding callback cannot double-panic the
 /// reporting thread. Busy workers skip reports. Wasm callbacks and prior hooks run
 /// inline and must never panic. Do not call this function from a panicking thread.
 pub fn install_panic_hook(ring: Arc<BreadcrumbRing>, options: PanicHookOptions) {
-    #[cfg(not(target_family = "wasm"))]
-    let worker = options.callback.and_then(callback_worker);
-    let previous = panic::take_hook();
-    panic::set_hook(Box::new(move |info| {
+    static INSTALL: std::sync::Once = std::sync::Once::new();
+    INSTALL.call_once(move || {
         #[cfg(not(target_family = "wasm"))]
-        if worker
-            .as_ref()
-            .is_some_and(|w| w.id == std::thread::current().id())
-        {
+        let worker = options.callback.and_then(callback_worker);
+        let previous = panic::take_hook();
+        panic::set_hook(Box::new(move |info| {
+            #[cfg(not(target_family = "wasm"))]
+            if worker
+                .as_ref()
+                .is_some_and(|w| w.id == std::thread::current().id())
+            {
+                previous(info);
+                return;
+            }
+            let report = PanicReport::capture(info, &ring);
+            #[cfg(not(target_family = "wasm"))]
+            {
+                if let Some(dir) = &options.directory {
+                    let _ = rolling::write_crash(dir, &report);
+                }
+                if let Some(worker) = &worker {
+                    worker.notify(report);
+                }
+            }
+            #[cfg(target_family = "wasm")]
+            if let Some(callback) = &options.callback {
+                callback(&report);
+            }
             previous(info);
-            return;
-        }
-        let report = PanicReport::capture(info, &ring);
-        #[cfg(not(target_family = "wasm"))]
-        {
-            if let Some(dir) = &options.directory {
-                let _ = rolling::write_crash(dir, &report);
-            }
-            if let Some(worker) = &worker {
-                worker.notify(report);
-            }
-        }
-        #[cfg(target_family = "wasm")]
-        if let Some(callback) = &options.callback {
-            callback(&report);
-        }
-        previous(info);
-    }));
+        }));
+    });
 }
 
 #[cfg(not(target_family = "wasm"))]

@@ -44,6 +44,18 @@ fn chains_prior_hook_and_publishes_bounded_report_despite_callback_failure() {
             })),
         },
     );
+    let duplicate = Arc::new(AtomicUsize::new(0));
+    let counter = duplicate.clone();
+    install_panic_hook(
+        ring.clone(),
+        PanicHookOptions {
+            callback: Some(Arc::new(move |_| {
+                counter.fetch_add(1, Ordering::Relaxed);
+            })),
+            directory: None,
+        },
+    );
+    assert_eq!(Arc::strong_count(&duplicate), 1);
     let first = panic::catch_unwind(|| panic!("first"));
     let bytes = std::fs::read_to_string(dir.path().join("crash.log"));
     ring.clear();

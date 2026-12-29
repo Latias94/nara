@@ -101,3 +101,249 @@ fn a_read_only_field_protects_its_nested_paths() {
     );
     assert_eq!(world.get::<Tuning>(entity).unwrap().offset, Vec2::ZERO);
 }
+
+#[derive(Schema)]
+#[schema(id = "game.Interval", version = 1)]
+struct Bounds {
+    min: u64,
+    max: u64,
+}
+
+#[derive(Component)]
+struct Interval(Bounds, std::sync::atomic::AtomicUsize);
+
+impl Schema for Interval {
+    const COMPONENT_ID: &'static str = Bounds::COMPONENT_ID;
+    fn type_schema() -> Result<nara_reflect::TypeSchema, nara_reflect::ComponentCodecError> {
+        Ok(Bounds::type_schema()?.with_value_validator(|_, value| {
+            if value.field("min")?.as_u64() > value.field("max")?.as_u64() {
+                return Err(nara_reflect::ComponentCodecError::Message(format!(
+                    "reversed interval, max was {:?}",
+                    value.field("max")?
+                )));
+            }
+            Ok(())
+        }))
+    }
+    fn encode_component(&self) -> Result<ComponentValue, nara_reflect::ComponentCodecError> {
+        self.1.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+        self.0.encode_component()
+    }
+    fn decode_component(
+        value: nara_reflect::ComponentValueRef<'_>,
+    ) -> Result<Self, nara_reflect::ComponentCodecError> {
+        nara_reflect::validate_component_value(&Self::type_schema()?, value)?;
+        Ok(Self(Bounds::decode_component(value)?, Default::default()))
+    }
+}
+
+#[derive(Component, Schema)]
+#[schema(id = "game.Local", version = 1)]
+struct Local {
+    amount: u32,
+    #[schema(skip)]
+    native: u32,
+}
+
+#[test]
+fn transaction_validates_final_handwritten_candidate_and_preserves_native_fields() {
+    let mut world = World::new();
+    let entity = world
+        .spawn((
+            Interval(Bounds { min: 1, max: 5 }, Default::default()),
+            Local {
+                amount: 2,
+                native: 42,
+            },
+        ))
+        .id();
+    let mut caps = RuntimeCapabilities::default();
+    caps.register::<Interval>(RuntimeComponentPermissions::read_write())
+        .unwrap();
+    caps.register::<Local>(RuntimeComponentPermissions::read_write())
+        .unwrap();
+    let id = ComponentTypeId::new(Interval::COMPONENT_ID);
+    let local = ComponentTypeId::new(Local::COMPONENT_ID);
+    let min = "min".parse().unwrap();
+    let max = "max".parse().unwrap();
+    let amount = "amount".parse().unwrap();
+    let mut tx = caps.begin_transaction(&mut world);
+    tx.write_field(entity, &local, &amount, ComponentValue::U64(4))
+        .unwrap();
+    tx.write_field(entity, &id, &min, ComponentValue::U64(8))
+        .unwrap();
+    tx.write_field(entity, &id, &max, ComponentValue::U64(7))
+        .unwrap();
+    assert_eq!(tx.commit().unwrap_err().index, 2);
+    assert_eq!(world.get::<Local>(entity).unwrap().amount, 2);
+    assert_eq!(
+        world
+            .get::<Interval>(entity)
+            .unwrap()
+            .1
+            .load(std::sync::atomic::Ordering::Relaxed),
+        1
+    );
+    let mut tx = caps.begin_transaction(&mut world);
+    tx.write_field(entity, &id, &min, ComponentValue::U64(8))
+        .unwrap();
+    tx.write_field(entity, &local, &amount, ComponentValue::U64(4))
+        .unwrap();
+    tx.write_field(entity, &id, &max, ComponentValue::U64(10))
+        .unwrap();
+    let undo = tx.commit().unwrap();
+    let bounds = &world.get::<Interval>(entity).unwrap().0;
+    assert_eq!((bounds.min, bounds.max), (8, 10));
+    let current = world.get::<Local>(entity).unwrap();
+    assert_eq!((current.amount, current.native), (4, 42));
+    undo.replay(&caps, &mut world).unwrap();
+    let bounds = &world.get::<Interval>(entity).unwrap().0;
+    assert_eq!((bounds.min, bounds.max), (1, 5));
+    assert_eq!(world.get::<Local>(entity).unwrap().native, 42);
+}
+
+#[test]
+fn write_only_transaction_is_atomic_and_undo_rechecks_current_permissions() {
+    let mut world = World::new();
+    let entity = world
+        .spawn(Tuning {
+            speed: 1,
+            speed_max: 10,
+            offset: Vec2::ZERO,
+        })
+        .id();
+    let id = ComponentTypeId::new(Tuning::COMPONENT_ID);
+    let path: ComponentFieldPath = "speed".parse().unwrap();
+    let mut caps = RuntimeCapabilities::default();
+    caps.register::<Tuning>(RuntimeComponentPermissions::write_fields([path.clone()]))
+        .unwrap();
+    for (field, value) in [
+        ("speed_max", ComponentValue::U64(4)),
+        ("speed", ComponentValue::Bool(true)),
+    ] {
+        let mut tx = caps.begin_transaction(&mut world);
+        tx.write_field(entity, &id, &path, ComponentValue::U64(2))
+            .unwrap();
+        let error = tx
+            .write_field(entity, &id, &field.parse().unwrap(), value)
+            .unwrap_err();
+        assert_eq!(error.index, 1);
+        assert_eq!(tx.commit().unwrap_err(), error);
+        assert_eq!(world.get::<Tuning>(entity).unwrap().speed, 1);
+    }
+    world.clear_trackers();
+    let mut tx = caps.begin_transaction(&mut world);
+    assert!(
+        !tx.write_field(entity, &id, &path, ComponentValue::U64(1))
+            .unwrap()
+    );
+    assert!(tx.commit().unwrap().is_empty());
+    use nara_ecs::DetectChanges;
+    assert!(
+        !world
+            .entity(entity)
+            .get_ref::<Tuning>()
+            .unwrap()
+            .is_changed()
+    );
+    let mut tx = caps.begin_transaction(&mut world);
+    for value in [2, 3] {
+        assert!(
+            tx.write_field(entity, &id, &path, ComponentValue::U64(value))
+                .unwrap()
+        );
+    }
+    let undo = tx.commit().unwrap();
+    assert!(matches!(
+        caps.read_field(&world, entity, &id, &path),
+        Err(RuntimeAccessError::Unauthorized { .. })
+    ));
+    let mut denied = RuntimeCapabilities::default();
+    denied
+        .register::<Tuning>(RuntimeComponentPermissions::read_only())
+        .unwrap();
+    assert!(matches!(
+        undo.replay(&denied, &mut world).unwrap_err().error,
+        RuntimeAccessError::Unauthorized {
+            operation: RuntimeAccessOperation::Write,
+            ..
+        }
+    ));
+    assert_eq!(world.get::<Tuning>(entity).unwrap().speed, 3);
+    undo.replay(&caps, &mut world).unwrap();
+    assert_eq!(world.get::<Tuning>(entity).unwrap().speed, 1);
+}
+
+#[test]
+fn scoped_transaction_errors_do_not_disclose_other_fields() {
+    let mut world = World::new();
+    let entity = world
+        .spawn(Interval(Bounds { min: 1, max: 12345 }, Default::default()))
+        .id();
+    let id = ComponentTypeId::new(Interval::COMPONENT_ID);
+    let mut caps = RuntimeCapabilities::default();
+    caps.register::<Interval>(RuntimeComponentPermissions::write_fields(["min"
+        .parse()
+        .unwrap()]))
+        .unwrap();
+    let mut tx = caps.begin_transaction(&mut world);
+    tx.write_field(
+        entity,
+        &id,
+        &"min".parse().unwrap(),
+        ComponentValue::U64(20000),
+    )
+    .unwrap();
+    let failure = tx.commit().unwrap_err();
+    assert!(matches!(
+        failure.error,
+        RuntimeAccessError::Validation { .. }
+    ));
+    assert!(!format!("{failure:?}").contains("12345"));
+}
+
+#[test]
+fn transaction_checks_declared_and_read_only_paths_on_each_write() {
+    let mut world = World::new();
+    let entity = world
+        .spawn(Tuning {
+            speed: 1,
+            speed_max: 10,
+            offset: Vec2::ZERO,
+        })
+        .id();
+    let id = ComponentTypeId::new(Tuning::COMPONENT_ID);
+    let mut caps = RuntimeCapabilities::default();
+    caps.register::<Tuning>(RuntimeComponentPermissions::full())
+        .unwrap();
+    for field in ["offset.x", "typo"] {
+        let mut tx = caps.begin_transaction(&mut world);
+        tx.write_field(
+            entity,
+            &id,
+            &"speed".parse().unwrap(),
+            ComponentValue::U64(2),
+        )
+        .unwrap();
+        let path = field.parse().unwrap();
+        let error = tx
+            .write_field(entity, &id, &path, ComponentValue::U64(0))
+            .unwrap_err();
+        assert_eq!(error.index, 1);
+        assert_eq!(
+            error.error,
+            if field == "typo" {
+                RuntimeAccessError::UnknownField {
+                    component: id.clone(),
+                    path,
+                }
+            } else {
+                RuntimeAccessError::ReadOnlyField {
+                    component: id.clone(),
+                    path,
+                }
+            }
+        );
+        assert_eq!(world.get::<Tuning>(entity).unwrap().speed, 1);
+    }
+}

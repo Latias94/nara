@@ -1,6 +1,23 @@
 use super::*;
 
 #[test]
+fn bounded_history_returns_discarded_values_and_preserves_loss_count() {
+    let mut disabled = BoundedHistory::new(0);
+    assert_eq!(disabled.push(1), Some(1));
+    assert!(disabled.is_empty());
+    assert_eq!(disabled.dropped(), 1);
+    let mut history = BoundedHistory::new(2);
+    assert_eq!(history.push(1), None);
+    assert_eq!(history.push(2), None);
+    assert_eq!(history.push(3), Some(1));
+    assert_eq!(history.len(), 2);
+    assert!(history.iter().copied().eq([2, 3]));
+    history.clear();
+    assert!(history.is_empty());
+    assert_eq!(history.overwritten(), 1);
+}
+
+#[test]
 fn ring_keeps_latest_complete_utf8_and_never_reuses_cleared_numbers() {
     let ring = BreadcrumbRing::default();
     for i in 0..65 {

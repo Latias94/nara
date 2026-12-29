@@ -58,7 +58,8 @@ mod fixed_checkpoint;
 mod fixed_hooks;
 pub use fixed_hooks::{
     AssetDigestKey, CheckpointRegistrationError, FixedBytes, FixedCapturedComponents,
-    FixedCheckpoint, FixedComponentRestore, FixedDigestError, FixedRestore, FixedRestorePhase,
+    FixedCapturedResource, FixedCheckpoint, FixedComponentRestore, FixedDigestError,
+    FixedResourceCheckpoint, FixedResourceRestore, FixedRestore, FixedRestorePhase,
     FixedRestorePreflight, capture_fixed_components_with_related,
 };
 mod plugin;

@@ -12,7 +12,7 @@ use thiserror::Error;
 use crate::{
     App, AppExitRequests, AppFrameOutcome, AppRunError, FixedClockSnapshot, FixedMessageCleanup,
     FixedMessageCommit, FixedRestore, FixedRestorePhase, FixedTime, FixedTimeError, NextState,
-    PluginError, PluginId, RealTime, RuntimeFault, State, States,
+    PluginError, PluginId, RealTime, RuntimeFault, RuntimeTimeSettings, State, States,
     fixed_hooks::FixedComponentSnapshot, time,
 };
 use nara_ecs::IntoScheduleConfigs;
@@ -30,6 +30,16 @@ pub enum FixedCheckpointError {
     #[error("fixed checkpoint could not capture component {component}: {reason}")]
     CaptureFailed {
         component: &'static str,
+        reason: &'static str,
+    },
+    #[error("fixed checkpoint could not capture resource {resource}: {reason}")]
+    ResourceCaptureFailed {
+        resource: &'static str,
+        reason: &'static str,
+    },
+    #[error("fixed checkpoint could not restore resource {resource}: {reason}")]
+    ResourceRestoreMismatch {
+        resource: &'static str,
         reason: &'static str,
     },
     #[error("fixed checkpoint could not restore component {component} on entity {entity:?}")]
@@ -184,12 +194,20 @@ fn capture_rollback_messages<M: Message + Clone>(world: &World) -> FixedRestore 
     })
 }
 
-/// Same-world checkpoint of the fixed clock, installed fixed states, registered components,
-/// tick-keyed event logs and pending messages. Capture it at a completed fixed boundary.
+// Local playback controls never participate in descriptor coverage or peer digests.
+struct LocalTimeSnapshot {
+    explicit_paused: bool,
+    time_scale: f32,
+}
+
+/// Same-world checkpoint of local playback controls, the fixed clock, installed fixed states,
+/// registered component and resource groups, tick-keyed event logs and pending messages.
+/// Capture it at a completed fixed boundary.
 /// The driver must preserve entity lifetimes and checkpoint any other gameplay state.
 pub struct FixedTimelineSnapshot {
     world: WorldId,
     clock: FixedClockSnapshot,
+    local_time: LocalTimeSnapshot,
     resources: Vec<FixedRestore>,
     components: Vec<FixedComponentSnapshot>,
 }
@@ -356,7 +374,8 @@ impl App {
     /// Evaluates whether the app's plugin contracts and checkpoint registrations admit
     /// honest same-world simulation rollback via bare [`FixedTimelineSnapshot`].
     /// Checkpointable plugins need an explicit binding via
-    /// [Self::register_fixed_checkpoint_for_plugin] for bare timeline restore.
+    /// [Self::register_fixed_checkpoint_for_plugin] or [Self::register_plugin_resource_checkpoint]
+    /// for bare timeline restore.
     pub fn rollback_admission(&self) -> RollbackAdmission {
         let report = self.rollback_compatibility_report();
         let incompatible_plugins: Vec<_> = report.incompatible_plugins().collect();
@@ -392,7 +411,17 @@ impl App {
             .values()
             .map(|descriptor| (descriptor.capture)(&self.world))
             .collect::<Result<Vec<_>, _>>()?;
+        let settings = self.world.get_resource::<RuntimeTimeSettings>().ok_or(
+            FixedCheckpointError::ResourceCaptureFailed {
+                resource: type_name::<RuntimeTimeSettings>(),
+                reason: "missing resource",
+            },
+        )?;
         Ok(FixedTimelineSnapshot {
+            local_time: LocalTimeSnapshot {
+                explicit_paused: settings.explicit_paused(),
+                time_scale: settings.time_scale(),
+            },
             world: self.world.id(),
             clock: self.capture_fixed_clock()?,
             resources: self
@@ -427,6 +456,13 @@ impl App {
         }
         self.check_rollback_message_buffers()?;
         self.capture_fixed_clock()?;
+        let missing_settings = FixedCheckpointError::ResourceRestoreMismatch {
+            resource: type_name::<RuntimeTimeSettings>(),
+            reason: "missing resource",
+        };
+        if !self.world.contains_resource::<RuntimeTimeSettings>() {
+            return Err(missing_settings);
+        }
         for part in &snapshot.components {
             if let Some(entity) = part.first_despawned_owner(&self.world) {
                 return Err(FixedCheckpointError::DespawnedEntity {
@@ -473,6 +509,16 @@ impl App {
                 });
             }
         }
+        // Apply after plugin finalizers so a plugin cannot turn policy pause into user intent.
+        let Some(mut settings) = self.world.get_resource_mut::<RuntimeTimeSettings>() else {
+            self.checkpoint_tainted = true;
+            return Err(missing_settings);
+        };
+        let restored = settings.with_local_controls(
+            snapshot.local_time.explicit_paused,
+            snapshot.local_time.time_scale,
+        );
+        settings.set_if_neq(restored);
         self.world
             .get_resource_or_insert_with(FixedRestoreGeneration::default)
             .bump();

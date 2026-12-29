@@ -289,6 +289,15 @@ impl RuntimeTimeSettings {
         self.policy_paused
     }
 
+    /// Restore previously validated local controls while retaining the live host policy.
+    pub(super) fn with_local_controls(self, paused: bool, time_scale: f32) -> Self {
+        Self {
+            paused,
+            time_scale,
+            ..self
+        }
+    }
+
     pub const fn explicit_paused(&self) -> bool {
         self.paused
     }

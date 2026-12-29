@@ -589,6 +589,8 @@ fn field_accessors(
         }
     };
     quote! {
+        const NATIVE_TRANSACTION_FIELDS: bool = true;
+
         fn get_field(&self, path: &#support::ComponentFieldPath)
             -> ::core::result::Result<#support::ComponentValue, #support::ComponentCodecError>
         {
