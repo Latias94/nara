@@ -22,7 +22,12 @@ use crate::{
     sprite::PainterHierarchyIndex,
 };
 
-type Auxiliary = Or<(With<Mesh2d>, With<MultiMesh2d>, With<GpuParticleEmitter2d>)>;
+type Auxiliary = Or<(
+    With<nara_render_data::DynamicMesh2d>,
+    With<Mesh2d>,
+    With<MultiMesh2d>,
+    With<GpuParticleEmitter2d>,
+)>;
 pub(super) type CanvasEffects = Or<(With<CanvasGroup2d>, With<ClipMask2d>, With<SpriteMask2d>)>;
 type Effects = Or<(CanvasEffects, With<BackBufferCopy2d>)>;
 type Draws = Or<(super::extract::SpriteFilter, Auxiliary)>;

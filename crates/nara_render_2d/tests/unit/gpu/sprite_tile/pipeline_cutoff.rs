@@ -225,3 +225,21 @@ fn normal_coverage_replay_uses_the_flat_cutoff_without_lighting() {
     let pixels = nara_render_core::gpu::readback_rgba8(&gpu, &target).unwrap();
     assert_eq!(pixels, [0, 0, 0, 255, 0, 0, 0, 0]);
 }
+
+#[test]
+fn webgpu_core_dynamic_mesh2d_vertex_budget() {
+    let layouts = super::super::meshes::dynamic::LAYOUTS;
+    assert_eq!(layouts[0].as_ref().unwrap().array_stride, 48);
+    let attributes = layouts
+        .iter()
+        .flatten()
+        .flat_map(|l| l.attributes)
+        .map(|a| a.shader_location)
+        .collect::<Vec<_>>();
+    assert_eq!(attributes, (0..10).collect::<Vec<_>>());
+    for mut limits in [wgpu::Limits::default(), wgpu::Limits::downlevel_defaults()] {
+        validation::validate_dynamic(&limits).unwrap();
+        limits.max_vertex_attributes = 9;
+        assert!(validation::validate_dynamic(&limits).is_err());
+    }
+}

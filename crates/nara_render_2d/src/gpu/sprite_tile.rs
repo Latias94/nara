@@ -128,7 +128,7 @@ struct CapturedTarget2d {
     auxiliary: GeometryQueue,
     particle_time: VirtualTime,
     globals: nara_render_data::GlobalShaderParams,
-    particle_error: Option<WgpuRenderError>,
+    geometry_error: Option<WgpuRenderError>,
     canvas: CanvasViews,
     custom_batches: Vec<Vec<usize>>,
     draw_owners: DrawOwners,
@@ -148,7 +148,7 @@ impl CapturedTarget2d {
         self.auxiliary.clear();
         self.particle_time = Default::default();
         self.globals = Default::default();
-        self.particle_error = None;
+        self.geometry_error = None;
         self.canvas.clear();
         for batches in &mut self.custom_batches {
             batches.clear();
@@ -219,6 +219,7 @@ struct ViewLighting {
     has_lit: bool,
     has_unlit: bool,
     has_additive: bool,
+    destination_dependent: bool,
     has_normal_maps: bool,
     has_receiver_surfaces: bool,
     has_advanced_lighting: bool,
@@ -251,7 +252,8 @@ impl ViewLighting {
 
     fn forward(&self) -> bool {
         self.snapshot.is_some()
-            && (self.canvas
+            && (self.destination_dependent
+                || self.canvas
                 || self.has_normal_maps
                 || self.needs_neutral_snapshot()
                 || self.has_advanced_lighting

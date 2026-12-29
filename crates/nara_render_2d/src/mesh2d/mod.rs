@@ -15,7 +15,10 @@ pub use nara_render_data::mesh2d::{
 use nara_render_data::{AlphaMode, TextureRef};
 pub use nara_render_data::{Bone2d, MeshSkin2d, Skeleton2d, SkeletonEntity2d, SkinWeight2d};
 
+pub use nara_render_data::dynamic_mesh2d::*;
 mod cached;
+#[cfg(all(feature = "sprite-render", feature = "wgpu"))]
+pub(crate) mod dynamic;
 pub use cached::{
     CacheStats, CachedPolygon2d, CachedPolyline2d, CachedShape2d, PolylineJoin2d, PolylineStyle2d,
 };

@@ -16,7 +16,7 @@ use nara_scene::{
 };
 
 use nara_render_core::image::{ImageAsset, PreparedImageResource, PreparedImageSnapshot};
-use nara_render_data::TextureRef;
+use nara_render_data::{DynamicMesh2d, TextureRef};
 
 use crate::material::ShaderMaterial2d;
 use crate::mesh2d::{Mesh2d, Mesh2dSourceHydrationSet};
@@ -25,6 +25,7 @@ use crate::sprite::{PainterOrder, projected_sort_offset};
 use super::{NormalMapState, PreparedTexture2d};
 
 pub(super) fn install(app: &mut nara_app::App) -> Result<(), nara_app::PluginError> {
+    crate::mesh2d::extract::install_dynamic(app)?;
     app.init_resource::<ExtractedSubtrees>()?.add_systems(
         nara_app::CoreStage::TaskUpdate,
         request_draw_images
@@ -36,11 +37,12 @@ pub(super) fn install(app: &mut nara_app::App) -> Result<(), nara_app::PluginErr
     Ok(())
 }
 
-type MeshDrawFilter = Or<(With<Mesh2d>, With<MultiMesh2d>)>;
+type MeshDrawFilter = Or<(With<DynamicMesh2d>, With<Mesh2d>, With<MultiMesh2d>)>;
 
 #[derive(SystemParam)]
 struct DrawImageSources<'w, 's> {
     surfaces: Query<'w, 's, &'static LightSurface2d, MeshDrawFilter>,
+    dynamic: Query<'w, 's, &'static DynamicMesh2d>,
     meshes: Query<'w, 's, &'static Mesh2d>,
     materials: Query<'w, 's, &'static ShaderMaterial2d, With<Mesh2d>>,
     multi_meshes: Query<'w, 's, &'static MultiMesh2d>,
@@ -88,7 +90,17 @@ fn request_draw_images(
         .surfaces
         .iter()
         .flat_map(super::surface::image_slots);
+    let dynamic_textures = sources
+        .dynamic
+        .iter()
+        .flat_map(|mesh| &mesh.draws)
+        .flat_map(|draw| {
+            [image_slot(&draw.texture), draw.normal_texture.as_ref()]
+                .into_iter()
+                .flatten()
+        });
     for slot in mesh_textures
+        .chain(dynamic_textures)
         .chain(material_textures)
         .chain(multi_mesh_textures)
         .chain(skin_normals)

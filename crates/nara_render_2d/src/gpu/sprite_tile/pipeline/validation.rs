@@ -36,6 +36,21 @@ pub(in super::super) fn validate_capture(
     }
 }
 
+// The dynamic vertex entry consumes two streams, ten attributes and at
+// most eight varyings. Its maps use the stock forward lighting group.
+pub(super) fn validate_dynamic(limits: &wgpu::Limits) -> Result<(), WgpuRenderError> {
+    if limits.max_vertex_attributes < 10
+        || limits.max_vertex_buffers < 2
+        || limits.max_inter_stage_shader_variables < 8
+        || limits.max_bind_groups_plus_vertex_buffers < 6
+    {
+        return Err(WgpuRenderError::Capacity(
+            "dynamic 2D vertex interface exceeds device limits",
+        ));
+    }
+    Ok(())
+}
+
 pub(super) fn validate_device(
     declaration: &Material2dDeclaration,
     limits: &wgpu::Limits,

@@ -55,6 +55,20 @@ impl ExtractedMesh2d {
     }
 }
 
+// Dynamic geometry needs no asset loader. SpriteRenderPlugin installs it even
+// when an application has no static mesh assets or Mesh2dPlugin.
+pub(crate) fn install_dynamic(app: &mut App) -> Result<(), PluginError> {
+    app.init_resource::<super::dynamic::DynamicScene>()?
+        .add_systems(
+            CoreStage::Extract,
+            super::dynamic::extract
+                .after(RenderExtractSet::Views)
+                .after(crate::sprite_render::request_textures)
+                .before(nara_scene::spatial::SpatialExtractSet::PublishViews),
+        )?;
+    Ok(())
+}
+
 pub(super) fn install(app: &mut App) -> Result<(), PluginError> {
     app.init_resource::<ExtractedMeshes2d>()?.add_systems(
         CoreStage::Extract,

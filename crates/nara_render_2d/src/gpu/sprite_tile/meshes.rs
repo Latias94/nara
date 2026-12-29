@@ -34,10 +34,17 @@ use super::{
 };
 
 mod buffers;
+pub(super) mod dynamic;
+use crate::mesh2d::dynamic::DynamicScene;
 pub(super) use buffers::{Indices, MeshBuffers2d, VERTEX_BUFFERS, Vertex};
+use nara_render_data::DynamicBlend2d;
 
 #[derive(Clone, Copy)]
 enum Geometry {
+    Dynamic {
+        source: usize,
+        blend: DynamicBlend2d,
+    },
     Mesh {
         source: usize,
         transform: MeshInstance,
@@ -80,8 +87,24 @@ pub(super) struct GeometryQueue {
     multi_mesh_sources: Vec<ExtractedMultiMesh2d>,
     pub(super) particles: Vec<ExtractedEmitter>,
     transforms: Vec<MeshInstance>,
+    dynamic: dynamic::DynamicBatch,
 }
 
+impl QueuedGeometry {
+    pub(super) fn destination_dependent(&self) -> bool {
+        matches!(
+            self.geometry,
+            Geometry::Dynamic {
+                blend: DynamicBlend2d::Multiply | DynamicBlend2d::Screen,
+                ..
+            }
+        )
+    }
+}
+pub(super) struct GeometryBuffers {
+    transforms: Option<wgpu::Buffer>,
+    dynamic: Option<dynamic::DynamicBuffers>,
+}
 impl GeometryQueue {
     fn extracted(world: &World) -> (&[ExtractedMesh2d], &[ExtractedMultiMesh2d]) {
         let meshes = world
@@ -98,6 +121,12 @@ impl GeometryQueue {
         meshes
             .iter()
             .flat_map(ExtractedMesh2d::textures)
+            .chain(
+                world
+                    .get_resource::<DynamicScene>()
+                    .into_iter()
+                    .flat_map(|scene| scene.draws.iter().map(|draw| &draw.texture)),
+            )
             .chain(multi_meshes.iter().filter_map(|mesh| mesh.texture.as_ref()))
             .any(|texture| texture.target().is_some())
     }
@@ -121,6 +150,11 @@ impl GeometryQueue {
                 }
             }
         }
+        self.dynamic
+            .sources
+            .iter()
+            .filter_map(|source| source.resources.texture.target())
+            .for_each(&mut *read);
         self.multi_mesh_sources
             .iter()
             .filter_map(|mesh| mesh.texture.as_ref()?.target())
@@ -136,6 +170,7 @@ impl GeometryQueue {
         self.multi_mesh_sources.clear();
         self.particles.clear();
         self.transforms.clear();
+        self.dynamic.clear();
     }
 
     pub(super) fn is_empty(&self) -> bool {
@@ -163,6 +198,24 @@ impl GeometryQueue {
             let viewport_px = (vp_w * 2.0).max(vp_h * 2.0).max(1.0);
             for draw in &view_draws.draws {
                 match draw.geometry {
+                    Geometry::Dynamic { source, .. } => {
+                        let draw = &self.dynamic.sources[source].resources;
+                        let sampler = SamplerDescriptor::LINEAR_CLAMP;
+                        if let Some(image) = draw.texture.resource() {
+                            visit(image, sampler, viewport_px);
+                        }
+                        if let NormalMapState::Ready(image) = &draw.normal {
+                            visit(image, sampler, viewport_px);
+                        }
+                        for image in draw
+                            .surface
+                            .specular_map
+                            .iter()
+                            .chain(draw.surface.mask_map.iter())
+                        {
+                            visit(image, sampler, viewport_px);
+                        }
+                    }
                     Geometry::Mesh { source, transform } => {
                         let mesh = &self.mesh_sources[source];
                         let size = mesh.geometry.bounds_max() - mesh.geometry.bounds_min();
@@ -266,13 +319,22 @@ impl GeometryQueue {
         sprites: &SpriteBatches,
         canvas: &mut CanvasViews,
         particles: &[ExtractedEmitter],
-    ) {
+    ) -> Result<(), WgpuRenderError> {
         self.clear();
         self.particles.extend_from_slice(particles);
         let (meshes, multi_meshes) = Self::extracted(world);
-        if meshes.is_empty() && multi_meshes.is_empty() && particles.is_empty() {
-            return;
+        let dynamic = world.get_resource::<DynamicScene>();
+        if dynamic.is_none_or(|s| s.meshes.is_empty())
+            && meshes.is_empty()
+            && multi_meshes.is_empty()
+            && particles.is_empty()
+        {
+            return Ok(());
         }
+        let budget = world
+            .get_resource::<nara_render_core::gpu::RenderMemoryBudget>()
+            .copied()
+            .unwrap_or_else(nara_render_core::gpu::RenderMemoryBudget::for_target);
         let source_order = |entity| source_order(scene.source_orders.as_deref(), entity);
         if self.views.len() < frame.views().len() {
             self.views
@@ -331,6 +393,78 @@ impl GeometryQueue {
                     uniform_offset: None,
                     lighting_offset: None,
                 });
+            }
+            if let Some(scene_draws) = dynamic {
+                for (id, mesh) in scene_draws
+                    .meshes
+                    .iter()
+                    .enumerate()
+                    .filter(|(_, m)| layers.intersects(m.layers))
+                {
+                    let mut affine = mesh.affine;
+                    let origin = parallax
+                        .then(|| scene.placement(mesh.entity, mapping))
+                        .flatten();
+                    if let Some(pose) = origin {
+                        affine.translation = pose.presented;
+                    }
+                    let Some(order) = mesh
+                        .order
+                        .for_view(mesh.sort_offset, origin.map(|p| p.presented))
+                    else {
+                        continue;
+                    };
+                    if canvas
+                        .as_mut()
+                        .is_some_and(|c| !c.candidate(mesh.entity, order))
+                    {
+                        continue;
+                    }
+                    let Some(bounds) = mesh.geometry.bounds else {
+                        continue;
+                    };
+                    if !visible(
+                        mapping.world_vector_to_clip(affine.matrix2.x_axis),
+                        mapping.world_vector_to_clip(affine.matrix2.y_axis),
+                        mapping.world_to_clip(affine.translation),
+                        bounds.min.as_dvec2().to_array(),
+                        bounds.max.as_dvec2().to_array(),
+                    ) {
+                        continue;
+                    }
+                    let base = self
+                        .dynamic
+                        .stage(id, &mesh.geometry, mesh.draws.len(), &budget)?;
+                    queued
+                        .draws
+                        .try_reserve(mesh.draws.len())
+                        .map_err(|_| WgpuRenderError::Capacity("dynamic 2D draw queue"))?;
+                    if let Some(canvas) = &mut canvas {
+                        canvas.draw(mesh.entity);
+                    }
+                    // Append in ordinal order. The final tie-breaker is the capture index,
+                    // including when two draws use different textures or blend operations.
+                    for resources in &scene_draws.draws[mesh.draws.clone()] {
+                        let source =
+                            self.dynamic
+                                .push(base, &mesh.geometry, resources, mapping, affine);
+                        let blend = mesh.geometry.draws[resources.ordinal].blend;
+                        queued.draws.push(QueuedGeometry {
+                            geometry: Geometry::Dynamic { source, blend },
+                            entity: mesh.entity,
+                            order,
+                            capture_index: queued.draws.len() as u32,
+                            unlit: resources.unlit,
+                            alpha_mode: dynamic::alpha(blend),
+                            normal_candidate: !resources.unlit
+                                && !matches!(resources.normal, NormalMapState::Absent),
+                            surface_candidate: resources.surface.authored,
+                            before: DrawPosition(usize::MAX, 0),
+                            uniform_offset: None,
+                            lighting_offset: None,
+                        });
+                    }
+                }
             }
             for mesh in multi_meshes
                 .iter()
@@ -433,7 +567,7 @@ impl GeometryQueue {
             });
         }
         if self.is_empty() {
-            return;
+            return Ok(());
         }
         let owners = sprites.owners.as_deref();
         let mut start = 0;
@@ -477,6 +611,7 @@ impl GeometryQueue {
                 }
             }
         }
+        Ok(())
     }
 
     pub(super) fn pack_uniforms(
@@ -486,6 +621,7 @@ impl GeometryQueue {
     ) -> Result<(), WgpuRenderError> {
         for draw in self.views.iter_mut().flat_map(|view| &mut view.draws) {
             let uniform = match &draw.geometry {
+                Geometry::Dynamic { .. } => continue,
                 Geometry::Mesh { source, .. } => {
                     let mesh = &self.mesh_sources[*source];
                     let Some(material) = mesh.material.as_ref() else {
@@ -507,7 +643,7 @@ impl GeometryQueue {
     pub(super) fn prepare_transforms(
         &mut self,
         ctx: &mut RenderPassContext<'_>,
-    ) -> Result<Option<wgpu::Buffer>, WgpuRenderError> {
+    ) -> Result<GeometryBuffers, WgpuRenderError> {
         self.transforms.clear();
         self.transforms.extend(
             self.views
@@ -515,10 +651,12 @@ impl GeometryQueue {
                 .flat_map(|view| &view.draws)
                 .filter_map(|draw| match draw.geometry {
                     Geometry::Mesh { transform, .. } => Some(transform),
-                    Geometry::MultiMesh { .. } | Geometry::Particles { .. } => None,
+                    Geometry::Dynamic { .. }
+                    | Geometry::MultiMesh { .. }
+                    | Geometry::Particles { .. } => None,
                 }),
         );
-        (!self.transforms.is_empty())
+        let transforms = (!self.transforms.is_empty())
             .then(|| {
                 ctx.upload_buffer(
                     "nara_mesh2d_instances",
@@ -526,7 +664,11 @@ impl GeometryQueue {
                     bytemuck::cast_slice(&self.transforms),
                 )
             })
-            .transpose()
+            .transpose()?;
+        Ok(GeometryBuffers {
+            transforms,
+            dynamic: self.dynamic.upload(ctx)?,
+        })
     }
 
     pub(super) fn pack_lighting(
@@ -544,6 +686,7 @@ impl GeometryQueue {
                 continue;
             }
             let surface = match draw.geometry {
+                Geometry::Dynamic { source, .. } => &self.dynamic.sources[source].resources.surface,
                 Geometry::Mesh { source, .. } => &self.mesh_sources[source].surface,
                 Geometry::MultiMesh { source, .. } => &self.multi_mesh_sources[source].surface,
                 Geometry::Particles { .. } => continue,
@@ -559,8 +702,8 @@ impl GeometryQueue {
         native: &mut NativeScene,
         ctx: &mut RenderPassContext<'_>,
         (index, draw): (usize, &QueuedGeometry),
-        (transforms, uniforms, view_offset): (
-            Option<&wgpu::Buffer>,
+        (buffers, uniforms, view_offset): (
+            &GeometryBuffers,
             Option<&super::pipeline::UniformBuffer>,
             Option<u64>,
         ),
@@ -568,9 +711,19 @@ impl GeometryQueue {
         lighting: &ViewLighting,
     ) -> Result<Draw, WgpuRenderError> {
         match draw.geometry {
+            Geometry::Dynamic { source, blend } => self.dynamic.prepare(
+                native,
+                ctx,
+                buffers.dynamic.as_ref(),
+                (source, blend),
+                (index, draw),
+                lighting,
+            ),
             Geometry::Mesh { source, .. } => {
-                let transforms =
-                    transforms.ok_or(WgpuRenderError::Capacity("missing mesh transforms"))?;
+                let transforms = buffers
+                    .transforms
+                    .as_ref()
+                    .ok_or(WgpuRenderError::Capacity("missing mesh transforms"))?;
                 let draw = native.prepare_mesh(
                     ctx,
                     &self.mesh_sources[source],
@@ -669,27 +822,13 @@ impl MeshInstance {
             min -= max_offset.as_dvec2();
             max += max_offset.as_dvec2();
         }
-        let x = x.as_dvec2();
-        let y = y.as_dvec2();
-        let origin = origin.as_dvec2();
-        let x0 = x * min.x;
-        let x1 = x * max.x;
-        let y0 = y * min.y;
-        let y1 = y * max.y;
-        let low = origin + x0.min(x1) + y0.min(y1);
-        let high = origin + x0.max(x1) + y0.max(y1);
-        let margin =
-            (origin.abs() + x0.abs().max(x1.abs()) + y0.abs().max(y1.abs()) + Vec2::ONE.as_dvec2())
-                * (8.0 * f64::from(f32::EPSILON));
-        if !(low.cmple(Vec2::ONE.as_dvec2() + margin) & high.cmpge(-Vec2::ONE.as_dvec2() - margin))
-            .all()
-        {
+        if !visible(x, y, origin, min.to_array(), max.to_array()) {
             return None;
         }
         Some(Self {
-            x: x.as_vec2().to_array(),
-            y: y.as_vec2().to_array(),
-            origin: origin.as_vec2().to_array(),
+            x: x.to_array(),
+            y: y.to_array(),
+            origin: origin.to_array(),
             tint: mesh.instance.tint_channels(),
             world_axes: affine.matrix2.to_cols_array(),
             normal_scale: sanitize_normal_scale(mesh.normal_scale),
@@ -698,6 +837,21 @@ impl MeshInstance {
     }
 }
 
+fn visible(x: Vec2, y: Vec2, origin: Vec2, min: [f64; 2], max: [f64; 2]) -> bool {
+    let x = x.as_dvec2();
+    let y = y.as_dvec2();
+    let origin = origin.as_dvec2();
+    let x0 = x * min[0];
+    let x1 = x * max[0];
+    let y0 = y * min[1];
+    let y1 = y * max[1];
+    let low = origin + x0.min(x1) + y0.min(y1);
+    let high = origin + x0.max(x1) + y0.max(y1);
+    let margin =
+        (origin.abs() + x0.abs().max(x1.abs()) + y0.abs().max(y1.abs()) + Vec2::ONE.as_dvec2())
+            * (8.0 * f64::from(f32::EPSILON));
+    (low.cmple(Vec2::ONE.as_dvec2() + margin) & high.cmpge(-Vec2::ONE.as_dvec2() - margin)).all()
+}
 #[cfg(test)]
 #[path = "../../../tests/unit/gpu/sprite_tile/mesh_bounds.rs"]
 mod bounds_tests;
