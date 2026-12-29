@@ -131,8 +131,13 @@ fn hydrated_terrain_resolves_runtime_neighbors_with_the_persisted_seed() {
         {
             let mut map = world.get_mut::<Tilemap>(entity).unwrap();
             assert_eq!(map.terrain_at(first), Some(terrain));
-            assert_eq!(map.terrain_seed, layer_seed);
-            assert!(map.set_terrain(second, Some(terrain), &tileset).unwrap());
+            assert_eq!(map.terrain_seed(), layer_seed);
+            if layer_seed == seed {
+                assert!(map.set_terrain(second, Some(terrain), &tileset).unwrap());
+            } else {
+                assert_eq!(map.terrain_at(second), Some(terrain));
+                assert!(!map.set_terrain(second, Some(terrain), &tileset).unwrap());
+            }
             assert_eq!(
                 map.get_cell(first).unwrap().tile,
                 TileIndex(u32::from(expected - 1))
@@ -942,4 +947,87 @@ fn terrain_refresh_rejection_does_not_requeue_hydration_until_revision_or_grid_c
         map.get_cell(painted).map(|cell| cell.tile),
         Some(TileIndex(1))
     );
+}
+
+#[test]
+fn dual_grid_hydration_covers_empty_edges_without_adopting_cached_atlas_collision() {
+    use crate::tilemap::{TileAutoLayerDef, TileGridTopology, TileTransform};
+    let id = TileTerrainId(0);
+    let terrain = TileTerrain {
+        name: "stone".into(),
+        default_tile: TileIndex(0),
+        group_mask: Default::default(),
+        collision: TileDefinition {
+            solid: true,
+            ..Default::default()
+        },
+    };
+    let tileset = TileSetAsset {
+        image: "0193f100-2222-7000-8000-000000000033".parse().unwrap(),
+        maps: Default::default(),
+        layout: TileAtlasLayout::grid(Vec2::ONE, 2, 1),
+        sampler: SamplerDescriptor::NEAREST_CLAMP,
+        animations: Vec::new(),
+        tiles: vec![
+            TileDefinition::default(),
+            TileDefinition {
+                solid: true,
+                ..Default::default()
+            },
+        ],
+        terrains: vec![terrain],
+        auto_layers: vec![TileAutoLayerDef {
+            id: 4,
+            name: "dual".into(),
+            topology: TileGridTopology::DualGrid,
+            z_order_offset: 0,
+        }],
+        rules: vec![TileAutotileRule {
+            layer: 4,
+            terrain: id,
+            chance: 10_000,
+            symmetry: Default::default(),
+            priority: 0,
+            extra_neighbors: vec![],
+            dual_corners: None,
+            neighbors: Default::default(),
+            candidates: vec![TileRuleCandidate {
+                tile: TileIndex(1),
+                weight: 1,
+                transform: TileTransform::from_turns(false, true, 1),
+            }],
+        }],
+    };
+    let source = TilemapSource {
+        tileset: AssetProductRef::primary("0193f100-2222-7000-8000-000000000032".parse().unwrap()),
+        tile_size: Vec2::ONE,
+        width: 3,
+        height: 1,
+        origin_x: -1,
+        origin_y: 0,
+        layer: 0,
+        cells: vec![1, 0, 2].into(),
+    };
+    let (mut app, _) = two_tile_app(source.tileset.source_id(), &tileset);
+    let intent = TilemapTerrainIntent::from_terrains(17, &[Some(id), None, None]);
+    let expected = tileset
+        .rule_lookup()
+        .unwrap()
+        .resolve_auto_layers_grid(&intent.to_terrain_vec(), 3, 1, (-1, 0), 17)
+        .unwrap();
+    let entity = app.world_mut().unwrap().spawn((source, intent)).id();
+    app.update_with_delta(Duration::ZERO).unwrap();
+    let map = app.world().get::<Tilemap>(entity).unwrap();
+    assert_eq!(map.cell_count(), 9);
+    for (i, tile) in expected[0].cells.iter().enumerate() {
+        let p = TileCoord::new(-2 + (i % 4) as i32, -1 + (i / 4) as i32);
+        let cell = map.auto_cell(4, p).unwrap();
+        assert_eq!(cell.tile, tile.unwrap().tile);
+        assert!(cell.flip_y);
+        assert_eq!(cell.rotation, tile.unwrap().transform.rotation);
+    }
+    let state = map.checkpoint();
+    assert_eq!(state.solid_count(), 2);
+    assert!(state.solid((-1, 0)) && state.solid((1, 0)));
+    assert!(!state.solid((0, 0)) && !state.solid((-2, -1)));
 }
