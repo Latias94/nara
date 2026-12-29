@@ -3,11 +3,11 @@ use std::collections::{BTreeMap, BTreeSet};
 use nara_ecs::{Disabled as DisabledEntity, Entity, World, query_including_disabled};
 use nara_scene::spatial::{GlobalTransform, Transform};
 
-use super::afterpose_bridge::{fabrik, motion_warp, node_constraint, two_bone};
 use super::{
     BoneSocket, FabrikIk3d, IkPole3d, LookAtIk3d, MotionWarp3d, NodeConstraint3d,
     PoseConstraintStatus, TwoBoneIk3d, hierarchy_path, joint, socket,
 };
+use super::{fabrik, motion_warp, node_constraint, two_bone};
 
 pub(super) enum Operation {
     LookAt(LookAtIk3d),
@@ -102,7 +102,7 @@ pub(super) fn prepare(world: &mut World) -> (Vec<PreparedOperation>, Statuses) {
         statuses.insert(entity, Disabled);
     }
     let mut candidates = Vec::new();
-    let mut socket_entities = BTreeSet::new();
+    let mut socket_entities = nara_ecs::bevy_ecs::entity::EntityHashSet::default();
     for (entity, socket) in world
         .query_filtered::<(Entity, &BoneSocket), nara_ecs::Without<DisabledEntity>>()
         .iter(world)
@@ -154,7 +154,7 @@ pub(super) fn prepare(world: &mut World) -> (Vec<PreparedOperation>, Statuses) {
             let depth = inputs.len();
             if let Some(target) = solver.target_entity {
                 let target = target.resolve(world, entity).ok_or(UnresolvedTarget)?;
-                add_input(world, &mut inputs, Some(target));
+                add_input(world, &mut inputs, Some(target))?;
             }
             Ok(Candidate {
                 entity,
@@ -174,20 +174,11 @@ pub(super) fn prepare(world: &mut World) -> (Vec<PreparedOperation>, Statuses) {
                 return Err(InvalidChain);
             }
             let solver = two_bone::ResolvedTwoBone::resolve(world, entity, solver)?;
-            if [solver.root, solver.mid, solver.tip]
-                .into_iter()
-                .any(|joint| {
-                    world.get::<Transform>(joint).is_none()
-                        || world.get::<GlobalTransform>(joint).is_none()
-                })
-            {
-                return Err(MissingJoint);
-            }
-            let (depth, mut inputs) =
-                two_bone::validate_chain(world, &solver).ok_or(InvalidChain)?;
-            add_input(world, &mut inputs, solver.target_entity);
+            let depth = solver.chain.depth();
+            let mut inputs = solver.chain.path.clone();
+            add_input(world, &mut inputs, solver.target_entity)?;
             if let Some(IkPole3d::Entity(pole)) = solver.pole {
-                add_input(world, &mut inputs, pole.resolve(world, entity));
+                add_input(world, &mut inputs, pole.resolve(world, entity))?;
             }
             Ok(Candidate {
                 entity,
@@ -202,8 +193,8 @@ pub(super) fn prepare(world: &mut World) -> (Vec<PreparedOperation>, Statuses) {
         let assemble = || {
             let (solver, depth, mut inputs) =
                 fabrik::ResolvedFabrik::prepare(world, entity, settings)?;
-            add_input(world, &mut inputs, solver.target_entity);
-            add_input(world, &mut inputs, solver.pole_entity);
+            add_input(world, &mut inputs, solver.target_entity)?;
+            add_input(world, &mut inputs, solver.pole_entity)?;
             Ok(Candidate {
                 entity,
                 depth,
@@ -249,7 +240,7 @@ pub(super) fn prepare(world: &mut World) -> (Vec<PreparedOperation>, Statuses) {
             candidate.operation.kind_rank(),
         )
     });
-    let mut producers = BTreeMap::new();
+    let mut producers = nara_ecs::bevy_ecs::entity::EntityHashMap::default();
     let mut accepted = Vec::with_capacity(candidates.len());
     for candidate in candidates {
         let writes = candidate.operation.writes(candidate.entity);
@@ -336,10 +327,13 @@ fn admit(
     }
 }
 
-fn add_input(world: &World, inputs: &mut Vec<Entity>, entity: Option<Entity>) {
-    if let Some(entity) = entity
-        && let Some(path) = hierarchy_path(world, entity)
-    {
-        inputs.extend(path);
+fn add_input(
+    world: &World,
+    inputs: &mut Vec<Entity>,
+    entity: Option<Entity>,
+) -> Result<(), PoseConstraintStatus> {
+    if let Some(entity) = entity {
+        super::chain::append_path(world, entity, inputs)?;
     }
+    Ok(())
 }
