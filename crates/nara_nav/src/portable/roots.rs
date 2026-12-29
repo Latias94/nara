@@ -1,7 +1,9 @@
 use super::*;
 use crate::runtime::{History, PolicyEdit, ProductSource, Recipe, RetainedRoot, Runtime};
 use hodox::{NavSnapshot, NavWorld, PortalChange, PortalDelta, PortalId, SurfacePoint};
-use hodox_cook::{CookedBundle, CookedTile, ProfileProduct, TileGridSpec, TileKey};
+use hodox_cook::{
+    CaptureScope, CookedBundle, PortableCapture, ProductBinding, RootProductSource, TileGridSpec,
+};
 
 #[derive(Default)]
 pub(super) struct Catalog<V, const D: usize> {
@@ -19,18 +21,27 @@ impl<V, const D: usize> Catalog<V, D> {
         self.digests.push(digest);
     }
 }
-// Extract the real decision roots without disturbing the caller's authority.
-// In v1 a staged entry reserves the next two catalog IDs for cancel and accept.
-// Policy edits and recipes reference those IDs just like ordinary roots.
-fn branches<V: SurfacePoint>(world: &mut NavWorld<V>) -> Result<Option<NavWorld<V>>> {
-    let Some(token) = world.provisional_token() else {
-        return Ok(None);
-    };
-    let mut next = fork(&world.capture());
-    let accept = next.provisional_token().ok_or(Invalid)?;
-    next.finalize_provisional(&accept).map_err(|_| Invalid)?;
-    world.cancel_provisional(&token).map_err(|_| Invalid)?;
-    Ok(Some(next))
+// Intern the actual decision snapshots so a policy undo can recognize the
+// cancellation root by identity after restore. The wire carries only one v2 frame.
+impl<V: SurfacePoint, const D: usize> Catalog<V, D> {
+    fn register_branches(
+        &mut self,
+        root: &Arc<NavSnapshot<V>>,
+        cp: &PortableCheckpoint,
+    ) -> Result<()> {
+        if let Some(after) = &cp.provisional {
+            let mut prior = fork(root);
+            let mut next = fork(root);
+            prior
+                .cancel_provisional(&prior.provisional_token().ok_or(Invalid)?)
+                .map_err(|_| Invalid)?;
+            next.finalize_provisional(&next.provisional_token().ok_or(Invalid)?)
+                .map_err(|_| Invalid)?;
+            self.register(prior.capture(), binding_digest(cp.meta.binding));
+            self.register(next.capture(), binding_digest(after.meta.binding));
+        }
+        Ok(())
+    }
 }
 impl Wire for PortalId {
     fn write(&self, w: &mut Writer) -> Result<()> {
@@ -49,9 +60,9 @@ impl Wire for PortalId {
                 w.put(k)?;
                 w.put(&(*n, *d))
             }
-            Self::Link(k, d) => {
+            Self::Link(k) => {
                 w.put(&3u8)?;
-                w.put(&(*k, *d))
+                w.put(k)
             }
         }
     }
@@ -60,7 +71,7 @@ impl Wire for PortalId {
             0 => Ok(Self::Seam(r.get()?, r.get()?)),
             1 => Ok(Self::IslandSeam(r.get()?, r.get()?, r.get()?)),
             2 => Ok(Self::Segment(r.get()?, r.get()?, r.get()?)),
-            3 => Ok(Self::Link(r.get()?, r.get()?)),
+            3 => Ok(Self::Link(r.get()?)),
             _ => Err(Invalid),
         }
     }
@@ -70,199 +81,67 @@ fn fork<V: SurfacePoint>(root: &Arc<NavSnapshot<V>>) -> NavWorld<V> {
     world.restore(root);
     world
 }
-// Package bases (including inactive variants), never the currently carved overlay.
-fn assemble<V: SurfacePoint, const D: usize>(
-    world: &NavWorld<V>,
-    catalog: &Catalog<V, D>,
-) -> Result<CookedBundle<D>> {
-    // A template contributes authoring metadata only. Every product, including
-    // inactive variants, comes from the particular root being serialized.
-    let template = catalog.installed.as_deref();
-    let mut bundle = CookedBundle {
-        grid: template
-            .map(|b| b.grid)
-            .or(catalog.grid)
-            .unwrap_or(crate::asset::SURFACE_GRID),
-        profiles: template.map(|b| b.profiles.clone()).unwrap_or_default(),
-        tiles: Default::default(),
-        seams: template.map(|b| b.seams.clone()).unwrap_or_default(),
-        links: template.map(|b| b.links.clone()).unwrap_or_default(),
-        debug_symbols: None,
-    };
-    let profile_key = |p: &ProfileProduct| {
-        let a = p.profile;
-        (
-            [a.radius(), a.height(), a.max_climb(), a.max_slope_rad()].map(f64::to_bits),
-            p.wall_clearance == id::WallClearanceConvention::ErodedAgentCenter,
-        )
-    };
-    let mut indices = bundle
-        .profiles
-        .iter()
-        .enumerate()
-        .map(|(i, p)| (profile_key(p), i))
-        .collect::<BTreeMap<_, _>>();
-    let state = world.logical_state();
-    check(state.provisional.is_none())?;
-    for (&(island, coord), tile) in &state.tiles {
-        for (variant, t) in std::iter::once((id::TileVariantId(0), &tile.package.base))
-            .chain(tile.package.variants.iter().map(|(&v, t)| (v, t)))
-        {
-            let key = TileKey {
-                island,
-                coord,
-                variant,
-            };
-
-            let product = ProfileProduct {
-                profile: t.profile(),
-                wall_clearance: t.wall_convention(),
-            };
-            let index = *indices.entry(profile_key(&product)).or_insert_with(|| {
-                bundle.profiles.push(product);
-                bundle.profiles.len() - 1
-            });
-            let vertices = t
-                .vertices()
-                .iter()
-                .map(|v| {
-                    let p = v.xyz();
-                    std::array::from_fn(|i| {
-                        if i == 0 {
-                            p.x
-                        } else if i == D - 1 {
-                            p.z
-                        } else {
-                            p.y
-                        }
-                    })
-                })
-                .collect::<Vec<_>>();
-            let vertex_sources = template
-                .and_then(|b| b.tiles.get(&key))
-                .filter(|base| base.vertices == vertices && base.triangles == t.triangles())
-                .map(|base| base.vertex_sources.clone())
-                .unwrap_or_else(|| (0..vertices.len() as u64).map(|i| i << 32 | i).collect());
-            bundle.tiles.insert(
-                key,
-                CookedTile {
-                    profile_index: index as u32,
-                    vertex_sources,
-                    vertices,
-                    triangles: t.triangles().to_vec(),
-                    areas: t.areas().to_vec(),
-                    area_costs: *t.cooked_costs(),
-                    logical_faces: t.logical_faces().to_vec(),
-                    sheets: t.sheets().to_vec(),
-                },
-            );
-        }
+fn binding_digest(binding: ProductBinding) -> Option<[u8; 32]> {
+    match binding {
+        ProductBinding::Bundle { digest } => Some(digest),
+        ProductBinding::Empty { .. } => None,
     }
-    // Product order is canonical even when tiles arrived in a different order.
-    let mut remap = vec![0; bundle.profiles.len()];
-    for (canonical, &original) in indices.values().enumerate() {
-        remap[original] = canonical as u32;
-    }
-    bundle.profiles.sort_by_key(profile_key);
-    for tile in bundle.tiles.values_mut() {
-        tile.profile_index = remap[tile.profile_index as usize];
-    }
-    Ok(bundle)
 }
-fn charge_rebuild<const D: usize>(
-    budget: &mut BinaryBudget,
-    bundle: &CookedBundle<D>,
-) -> Result<()> {
-    // Product bytes are interned. Runtime geometry is rebuilt once per frame.
-    for tile in bundle.tiles.values() {
-        budget
-            .charge(tile.vertices.len() as u64 * 64 + tile.triangles.len() as u64 * 256)
-            .map_err(|_| Limit)?;
-    }
-    Ok(())
+
+// A staged replacement may reference an entirely different product at the same address.
+fn digests(cp: &PortableCheckpoint) -> impl Iterator<Item = [u8; 32]> + '_ {
+    std::iter::once(cp)
+        .chain(cp.provisional.as_deref())
+        .filter_map(|root| binding_digest(root.meta.binding))
 }
 macro_rules! dimension {
     ($v:ty,$d:literal,$field:ident,$kind:ident,$export:ident,$restore:ident) => {
         impl Catalog<$v, $d> {
-            fn checkpoint(
+            fn capture(
                 &self,
                 world: &NavWorld<$v>,
-            ) -> Result<(CookedBundle<$d>, PortableCheckpoint)> {
-                let bundle = assemble(world, self)?;
-                let cp = hodox_cook::$export(world, &bundle)?;
-                Ok((bundle, cp))
-            }
-            fn write_frame(w: &mut Writer, world: &NavWorld<$v>) -> Result<()> {
-                // HODXBN requires a product. An unloaded grid can still retain
-                // revisions, obstacle inputs and an origin between streaming batches.
-                let empty = world.view().tiles().is_empty();
-                w.put(&empty)?;
-                if empty {
-                    let state = world.logical_state();
-                    check(
-                        state.links.is_empty()
-                            && state.seams.is_empty()
-                            && state.dirty_queue.is_empty(),
-                    )?;
-                    w.put(&state.origin)?;
-                    w.put(&state.topology)?;
-                    w.put(&state.pose)?;
-                    w.put(&state.admission)?;
-                    w.put(&state.next_link_id)?;
-                    w.put(&state.next_group)?;
-                    w.put(&state.connectivity_complete)?;
-                    w.put(&state.islands)?;
-                    w.put(&state.retired_islands)?;
-                    return w.put(&state.obstacles);
-                }
-                let (bundle, cp) = w.tables.$field.checkpoint(world)?;
-                let bytes = cp.encode()?;
-                PortableCheckpoint::decode_with_budget(&bytes, &mut w.budget)?;
-                w.blob(&bytes)?;
-                charge_rebuild(&mut w.budget, &bundle)?;
-                if let std::collections::btree_map::Entry::Vacant(entry) =
-                    w.tables.$field.bundles.entry(cp.meta.bundle_digest)
-                {
-                    let bytes = bundle.encode()?;
-                    entry.insert(Arc::new(bundle));
-                    w.bundle::<$d>(&bytes)?;
-                }
-                Ok(())
-            }
-            fn read_frame(r: &mut Reader<'_>) -> Result<(NavWorld<$v>, Option<[u8; 32]>)> {
-                if r.get()? {
-                    let mut state = NavWorld::<$v>::new().logical_state();
-                    state.origin = r.get()?;
-                    state.topology = r.get()?;
-                    state.pose = r.get()?;
-                    state.admission = r.get()?;
-                    state.next_link_id = r.get()?;
-                    state.next_group = r.get()?;
-                    state.connectivity_complete = r.get()?;
-                    state.islands = r.get()?;
-                    state.retired_islands = r.get()?;
-                    state.obstacles = r.get()?;
-                    let world = NavWorld::from_logical_state(state).map_err(|_| Invalid)?;
-                    return Ok((world, None));
-                }
-                let bytes = r.blob()?;
-                let cp = PortableCheckpoint::decode_with_budget(bytes, &mut r.budget)?;
-                check(cp.provisional.is_none() && cp.encode()? == bytes)?;
-                let hash = cp.meta.bundle_digest;
-                if !r.tables.$field.bundles.contains_key(&hash) {
-                    let bytes = r.blob()?;
-                    let bundle = CookedBundle::<$d>::decode_with_budget(bytes, &mut r.budget)?;
-                    check(
-                        bundle.debug_symbols.is_none()
-                            && bundle.digest()? == hash
-                            && bundle.encode()? == bytes,
-                    )?;
-                    r.tables.$field.bundles.insert(hash, Arc::new(bundle));
-                }
-                let bundle = &r.tables.$field.bundles[&hash];
-                charge_rebuild(&mut r.budget, bundle)?;
-                let world = hodox_cook::$restore(&cp, bundle)?;
-                Ok((world, Some(hash)))
+                scope: CaptureScope,
+            ) -> Result<PortableCapture<$d>> {
+                let installed = self.installed.as_deref();
+                let grid = installed
+                    .map(|b| b.grid)
+                    .or(self.grid)
+                    .unwrap_or(crate::asset::SURFACE_GRID);
+                let source = |view: &hodox::NavView<$v>| {
+                    if view.tiles().is_empty() {
+                        return RootProductSource::Empty { grid };
+                    }
+                    if let Some(bundle) = installed
+                        && view.tiles().keys().all(|&(island, coord)| {
+                            bundle.tiles.contains_key(&id::TileProductKey {
+                                island,
+                                coord,
+                                variant: Default::default(),
+                            })
+                        })
+                    {
+                        return RootProductSource::Installed(bundle);
+                    }
+                    RootProductSource::Runtime { grid }
+                };
+                let committed = world.view();
+                let candidate = world.provisional_view().map(|view| {
+                    if view
+                        .tiles()
+                        .keys()
+                        .any(|&key| view.tile_package(key) != committed.tile_package(key))
+                    {
+                        RootProductSource::Runtime { grid }
+                    } else {
+                        source(&view)
+                    }
+                });
+                Ok(hodox_cook::$export(
+                    world,
+                    source(&committed),
+                    candidate,
+                    scope,
+                )?)
             }
         }
         impl Wire for Arc<NavSnapshot<$v>> {
@@ -274,17 +153,27 @@ macro_rules! dimension {
                 let i = c.roots.len();
                 c.register(self.clone(), None);
                 w.put(&i)?;
-                let mut world = fork(self);
-                // A replacement can reuse a tile address with different geometry. HODXCP
-                // indexes one bundle per frame, so encode each side against its own product.
-                let successor = branches(&mut world)?;
-                Catalog::<$v, $d>::write_frame(w, &world)?;
-                w.put(&successor.is_some())?;
-                if let Some(next) = successor {
-                    Catalog::<$v, $d>::write_frame(w, &next)?;
-                    w.tables.$field.register(world.capture(), None);
-                    w.tables.$field.register(next.capture(), None);
+                let PortableCapture {
+                    checkpoint,
+                    bundles,
+                } = w.tables.$field.capture(&fork(self), CaptureScope::Full)?;
+                w.tables.$field.register_branches(self, &checkpoint)?;
+                let bytes = checkpoint.encode()?;
+                PortableCheckpoint::decode_with_budget(&bytes, &mut w.budget)?;
+                w.blob(&bytes)?;
+                for hash in digests(&checkpoint) {
+                    if let std::collections::btree_map::Entry::Vacant(entry) =
+                        w.tables.$field.bundles.entry(hash)
+                    {
+                        let mut bundle = bundles[&hash].clone();
+                        Arc::make_mut(&mut bundle).debug_symbols = None;
+                        let bytes = bundle.encode()?;
+                        entry.insert(bundle);
+                        w.bundle::<$d>(&bytes)?;
+                    }
                 }
+                // Preflight reconstruction with the reader's exact cumulative budget.
+                hodox_cook::$restore(&checkpoint, &w.tables.$field.bundles, &mut w.budget)?;
                 Ok(())
             }
             fn read(r: &mut Reader<'_>) -> Result<Self> {
@@ -294,22 +183,27 @@ macro_rules! dimension {
                     return Ok(c.roots[i].clone());
                 }
                 check(i == c.roots.len())?;
-                let (mut world, digest) = Catalog::<$v, $d>::read_frame(r)?;
-                if r.get()? {
-                    let (after, after_digest) = Catalog::<$v, $d>::read_frame(r)?;
-                    let mut state = world.logical_state();
-                    state.provisional = Some(Box::new(after.logical_state()));
-                    world = NavWorld::from_logical_state(state).map_err(|_| Invalid)?;
-                    let root = world.capture();
-                    let next = branches(&mut world)?.ok_or(Invalid)?;
-                    let c = &mut r.tables.$field;
-                    c.register(root.clone(), digest);
-                    c.register(world.capture(), digest);
-                    c.register(next.capture(), after_digest);
-                    return Ok(root);
+                let bytes = r.blob()?;
+                let cp = PortableCheckpoint::decode_with_budget(bytes, &mut r.budget)?;
+                check(cp.encode()? == bytes)?;
+                for hash in digests(&cp) {
+                    if !r.tables.$field.bundles.contains_key(&hash) {
+                        let bytes = r.blob()?;
+                        let bundle = CookedBundle::<$d>::decode_with_budget(bytes, &mut r.budget)?;
+                        check(
+                            bundle.debug_symbols.is_none()
+                                && bundle.digest()? == hash
+                                && bundle.encode()? == bytes,
+                        )?;
+                        r.tables.$field.bundles.insert(hash, Arc::new(bundle));
+                    }
                 }
-                let root = world.capture();
-                r.tables.$field.register(root.clone(), digest);
+                let root =
+                    hodox_cook::$restore(&cp, &r.tables.$field.bundles, &mut r.budget)?.capture();
+                r.tables
+                    .$field
+                    .register(root.clone(), binding_digest(cp.meta.binding));
+                r.tables.$field.register_branches(&root, &cp)?;
                 Ok(root)
             }
         }
@@ -367,7 +261,6 @@ macro_rules! dimension {
             }
         }
         record!(PolicyEdit<$v>, tick, before, after, key, previous);
-        record!(hodox::DynamicObstacle<$v>, min, max, padding, active);
         impl Runtime<$v> {
             pub(crate) fn portable_root(
                 &self,
@@ -379,15 +272,7 @@ macro_rules! dimension {
                     grid,
                     ..Default::default()
                 };
-                // Public deltas track the committed view. Private successors are
-                // independently carried by the owning host checkpoint.
-                if self.world.provisional_token().is_some() {
-                    let mut committed = fork(&self.world.capture());
-                    let token = committed.provisional_token().ok_or(Invalid)?;
-                    committed.cancel_provisional(&token).map_err(|_| Invalid)?;
-                    return Ok(c.checkpoint(&committed)?.1);
-                }
-                Ok(c.checkpoint(&self.world)?.1)
+                Ok(c.capture(&self.world, CaptureScope::Committed)?.checkpoint)
             }
             pub(crate) fn write_root(
                 &self,
@@ -401,7 +286,6 @@ macro_rules! dimension {
                 w.put(&self.world.capture())?;
                 w.put(&self.profile)?;
                 w.put(&*self.ids)?;
-                w.put(&self.obstacles)?;
                 w.put(&self.policy_edit)?;
                 let h = &self.history;
                 w.put(&h.tick)?;
@@ -410,10 +294,10 @@ macro_rules! dimension {
                 for ((tick, _, changes, delta), roots) in h.log.iter().zip(h.roots.iter()) {
                     w.put(tick)?;
                     w.put(changes)?;
-                    w.put(&delta.0)?;
+                    w.put(&delta.link_policies)?;
                     w.put(roots)?;
                     let edits = delta
-                        .1
+                        .portals
                         .iter()
                         .map(|p| match p {
                             PortalChange::Added(a) => (0u8, a.id),
@@ -457,14 +341,17 @@ macro_rules! dimension {
                             .len()
                             == ids.len(),
                 )?;
-                let obstacles = r.get::<Vec<hodox::DynamicObstacle<$v>>>()?;
-                let logical = world.logical_state();
-                check(
-                    logical.obstacles.len() == obstacles.len()
-                        && obstacles.iter().enumerate().all(|(i, o)| {
-                            logical.obstacles.get(&id::ObstacleId(i as u64)) == Some(o)
-                        }),
-                )?;
+                // The checkpoint already contains all shape data. Only the stable host order is implicit.
+                let obstacles = world
+                    .logical_state()
+                    .obstacles
+                    .into_iter()
+                    .enumerate()
+                    .map(|(i, (key, shape))| {
+                        check(key == id::ObstacleId(i as u64))?;
+                        Ok(shape)
+                    })
+                    .collect::<Result<Vec<_>>>()?;
                 let policy_edit = r.get()?;
                 let mut history = History {
                     tick: r.get()?,
@@ -509,12 +396,20 @@ macro_rules! dimension {
                             portals.push(match kind {
                                 0 => PortalChange::Added(new()?),
                                 1 => PortalChange::Removed(old()?),
-                                2 => PortalChange::Updated(old()?, new()?),
+                                2 => PortalChange::Updated(Box::new(old()?), new()?),
                                 _ => return Err(Invalid),
                             });
                         }
                     }
-                    history.append((tick, history.seq, changes, PortalDelta(policies, portals)));
+                    history.append((
+                        tick,
+                        history.seq,
+                        changes,
+                        PortalDelta {
+                            link_policies: policies,
+                            portals,
+                        },
+                    ));
                     Arc::make_mut(&mut history.roots).push_back(roots);
                 }
                 Ok(Self {
@@ -553,8 +448,8 @@ dimension!(
     2,
     planar,
     Planar,
-    export_checkpoint_2d,
-    restore_checkpoint_2d
+    capture_portable_2d,
+    restore_portable_2d
 );
 #[cfg(feature = "3d")]
 dimension!(
@@ -562,6 +457,6 @@ dimension!(
     3,
     spatial,
     Spatial,
-    export_checkpoint_3d,
-    restore_checkpoint_3d
+    capture_portable_3d,
+    restore_portable_3d
 );

@@ -522,26 +522,21 @@ pub(crate) fn toggle_publication(
         d.push_i32(c.0);
         d.push_i32(c.1);
     }
-    d.push_u64(changes.tiles.len() as u64);
-    for c in &changes.tiles {
-        d.push_i32(c.0);
-        d.push_i32(c.1);
-    }
     d.push_u64(changes.links.len() as u64);
     for key in &changes.links {
         d.push_u64(key.0);
     }
-    d.push_u64(delta.0.len() as u64);
-    for (key, policy) in &delta.0 {
+    d.push_u64(delta.link_policies.len() as u64);
+    for (key, policy) in &delta.link_policies {
         d.push_u64(key.0);
         d.push_u8(*policy as u8);
     }
-    d.push_u64(delta.1.len() as u64);
-    for change in &delta.1 {
+    d.push_u64(delta.portals.len() as u64);
+    for change in &delta.portals {
         let (kind, portal, next) = match change {
             PortalChange::Added(a) => (0, a, None),
             PortalChange::Removed(a) => (1, a, None),
-            PortalChange::Updated(a, b) => (2, a, Some(b)),
+            PortalChange::Updated(a, b) => (2, a.as_ref(), Some(b)),
         };
         d.push_u8(kind);
         for p in std::iter::once(portal).chain(next) {
@@ -549,7 +544,7 @@ pub(crate) fn toggle_publication(
                 PortalId::Seam(b, r) => (0, 0, b, 0, r),
                 PortalId::IslandSeam(i, b, r) => (1, i.0, b, 0, r),
                 PortalId::Segment((i, b), n, r) => (2, i.0, b, n, r),
-                PortalId::Link(k, r) => (3, 0, k.0, 0, r),
+                PortalId::Link(k) => (3, 0, k.link.0, 0, k.reverse),
             };
             d.push_u8(tag);
             d.push_u64(island);

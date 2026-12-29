@@ -14,12 +14,9 @@ pub use source::{
 pub use tiled::RerecastTileBaker;
 
 use glam::Vec3A;
-use hodox_bake::rerecast::{
-    self, Aabb3d, AreaType, Config, ConfigBuilder, ConvexVolume, HeightfieldBuilder,
-    PolygonNavmesh, TriMesh,
-};
 use hodox_bake::{
-    AgentProfile, Bake3dSettings, RawSurface3d, WallClearanceConvention, bake_trimesh_3d_to_bundle,
+    AgentProfile, AreaModifier3d, AreaVolume3d, Bake3dSettings, FaceSidedness, RawSurface3d,
+    WallClearanceConvention, bake_trimesh_3d_to_bundle,
 };
 #[cfg(feature = "physics-3d")]
 use nara_asset::AssetProductRef;
@@ -89,7 +86,7 @@ pub struct NavBakeRegion {
 }
 
 impl NavBakeRegion {
-    fn volume(&self, index: usize) -> Result<ConvexVolume, NavBakeError> {
+    fn volume(&self, index: usize) -> Result<AreaVolume3d, NavBakeError> {
         let min = Vec3::from_array(self.min);
         let max = Vec3::from_array(self.max);
         if !min.is_finite() || !max.is_finite() || !min.cmplt(max).all() {
@@ -101,21 +98,13 @@ impl NavBakeRegion {
                 area: self.area,
             });
         }
-        let area = if self.area == 0 {
-            AreaType::DEFAULT_WALKABLE
-        } else {
-            AreaType(self.area)
-        };
-        Ok(ConvexVolume {
-            vertices: vec![
-                [min.x, min.z].into(),
-                [max.x, min.z].into(),
-                [max.x, max.z].into(),
-                [min.x, max.z].into(),
-            ],
-            min_y: min.y,
-            max_y: max.y,
-            area,
+        let [x, y, z] = self.min.map(f64::from);
+        let [right, top, back] = self.max.map(f64::from);
+        Ok(AreaVolume3d {
+            vertices: vec![[x, z], [right, z], [right, back], [x, back]],
+            min_y: y,
+            max_y: top,
+            modifier: AreaModifier3d::Area(hodox_bake::NavAreaId::new(self.area).unwrap()),
         })
     }
 }
@@ -428,31 +417,8 @@ impl NavBake3dGeometry {
                 (Vec3A::splat(f32::INFINITY), Vec3A::splat(f32::NEG_INFINITY)),
                 |(lower, upper), vertex| (lower.min(vertex), upper.max(vertex)),
             );
-        let bounds = Aabb3d {
-            min: lower.to_array().into(),
-            max: upper.to_array().into(),
-        };
-        // Keep Nara's allocation and compact-span limits ahead of voxelization.
-        let mut builder = settings.builder(bounds)?;
-        settings.validate_config(builder.clone().build(), false)?;
-        builder.area_volumes = self
-            .areas
-            .regions
-            .iter()
-            .enumerate()
-            .map(|(index, region)| {
-                let mut volume = region.volume(index)?;
-                // Hodox reserves zero for blocked spans and maps 1..=64 to 0..=63.
-                volume.area = AreaType(region.area + 1);
-                Ok::<_, NavBakeError>(volume)
-            })
-            .collect::<Result<_, _>>()?;
-        let bake = Bake3dSettings {
-            builder,
-            profile: settings.profile()?,
-            wall_clearance: settings.clearance(),
-            area_costs: self.areas.costs.map(f64::from),
-        };
+        let bake = settings.bake_settings(&self.areas)?;
+        settings.check_extent(upper - lower, &bake)?;
         let surface = RawSurface3d {
             triangles: self
                 .indices
@@ -462,12 +428,7 @@ impl NavBake3dGeometry {
             areas: None,
         };
         let bundle = bake_trimesh_3d_to_bundle(&surface, &bake, nara_nav::NAV_SURFACE_GRID)
-            .map_err(|error| match error {
-                hodox_bake::BakeError::EmptySurface => NavBakeError::Empty,
-                hodox_bake::BakeError::InvalidSettings => NavBakeError::InvalidSettings,
-                hodox_bake::BakeError::Cook(error) => NavBakeError::Asset(error.into()),
-                error => recast("surface baking")(error),
-            })?;
+            .map_err(bake_error)?;
         let mesh = NavMesh3dAsset::from_bundle(bundle)?;
         if links.is_empty() {
             return Ok(mesh);
@@ -477,65 +438,6 @@ impl NavBake3dGeometry {
     }
 }
 
-fn polygon_asset(
-    polygons: PolygonNavmesh,
-    area_costs: [f32; AREA_COUNT],
-    settings: NavBake3dSettings,
-) -> Result<NavMesh3dAsset, NavBakeError> {
-    let scale = Vec3::new(polygons.cell_size, polygons.cell_height, polygons.cell_size);
-    let origin = Vec3::from_array(polygons.aabb.min.to_array());
-    let vertices = polygons
-        .vertices
-        .iter()
-        .map(|vertex| origin + Vec3::from_array(vertex.as_vec3().to_array()) * scale)
-        .collect();
-    // Recast triangulates the contours with three vertices per polygon. Shared indices
-    // already describe both sides of every portal, including edges between regions.
-    let (faces, _) = polygons.polygons.as_chunks::<3>();
-    bake_faces(vertices, faces, &polygons.areas, area_costs, settings)
-}
-
-fn build_polygons(
-    mesh: TriMesh,
-    config: Config,
-    regions: &[ConvexVolume],
-    carve: impl FnOnce(&mut rerecast::CompactHeightfield),
-) -> Result<PolygonNavmesh, NavBakeError> {
-    let mut heightfield = HeightfieldBuilder {
-        aabb: config.aabb,
-        cell_size: config.cell_size,
-        cell_height: config.cell_height,
-    }
-    .build()
-    .map_err(recast("heightfield"))?;
-    heightfield
-        .populate_from_trimesh(mesh, config.walkable_height, config.walkable_climb)
-        .map_err(recast("rasterization"))?;
-    let mut compact = heightfield
-        .into_compact(config.walkable_height, config.walkable_climb)
-        .map_err(recast("heightfield compaction"))?;
-    carve(&mut compact);
-    if config.walkable_radius > 0 {
-        compact.erode_walkable_area(config.walkable_radius);
-    }
-    for region in regions {
-        compact.mark_convex_poly_area(region);
-    }
-    compact.build_distance_field();
-    compact
-        .build_regions(0, config.min_region_area, config.merge_region_area)
-        .map_err(recast("regions"))?;
-    compact
-        .build_contours(
-            config.max_simplification_error,
-            config.max_edge_len,
-            config.contour_flags,
-        )
-        .into_polygon_mesh(config.max_vertices_per_polygon)
-        .map_err(recast("polygons"))
-}
-
-/// Bakes a standalone heightfield into a HODXBN-ready walkable surface.
 pub fn bake_nav_mesh_from_heightfield(
     field: &Heightfield3dAsset,
     transform: Transform,
@@ -546,54 +448,22 @@ pub fn bake_nav_mesh_from_heightfield(
     geometry.bake(settings)
 }
 
-fn bake_faces(
-    vertices: Vec<Vec3>,
-    faces: &[[u16; 3]],
-    areas: &[AreaType],
-    area_costs: [f32; AREA_COUNT],
-    settings: NavBake3dSettings,
-) -> Result<NavMesh3dAsset, NavBakeError> {
-    if faces.len() != areas.len() {
-        return Err(NavMeshError::InvalidAreaCount.into());
+fn bake_error(error: hodox_bake::BakeError) -> NavBakeError {
+    use hodox_bake::BakeError;
+    match error {
+        BakeError::EmptySurface => NavBakeError::Empty,
+        BakeError::BudgetExceeded => NavBakeError::TooLarge,
+        BakeError::InvalidSettings => NavBakeError::InvalidSettings,
+        BakeError::InvalidSurface => NavBakeError::InvalidGeometry,
+        BakeError::Cook(error) => NavBakeError::Asset(error.into()),
+        error => NavBakeError::Recast {
+            step: "surface baking",
+            source: Box::new(error),
+        },
     }
-    let mut triangles = Vec::with_capacity(faces.len());
-    let mut triangle_areas = Vec::with_capacity(faces.len());
-    for (index, (face, &area)) in faces.iter().zip(areas).enumerate() {
-        let [Some(a), Some(b), Some(c)] = face.map(|i| vertices.get(usize::from(i))) else {
-            return Err(NavMeshError::InvalidTriangle(index).into());
-        };
-        // Recast's loose contour triangulation can leave a repeated or collinear corner.
-        let cross_y = (b.as_dvec3() - a.as_dvec3())
-            .cross(c.as_dvec3() - a.as_dvec3())
-            .y;
-        if cross_y.abs() <= f64::from(f32::MIN_POSITIVE) {
-            continue;
-        }
-        triangles.push(face.map(u32::from));
-        triangle_areas.push(if area == AreaType::DEFAULT_WALKABLE {
-            NavAreaId::default()
-        } else {
-            NavAreaId(area.0)
-        });
-    }
-    if triangles.is_empty() {
-        return Err(NavBakeError::Empty);
-    }
-    let profile = hodox_cook::ProfileProduct {
-        profile: settings.profile()?,
-        wall_clearance: settings.clearance(),
-    };
-    Ok(
-        NavMesh3dAsset::new_with_profile(vertices, triangles, profile)?
-            .with_areas(triangle_areas, area_costs)?,
-    )
 }
 
 impl NavBake3dSettings {
-    fn config(self, bounds: Aabb3d, tiled: bool) -> Result<Config, NavBakeError> {
-        self.validate_config(self.builder(bounds)?.build(), tiled)
-    }
-
     fn sampling_radius(self) -> f32 {
         if self.agent_radius == 0. {
             Self::default().agent_radius
@@ -621,88 +491,51 @@ impl NavBake3dSettings {
         .ok_or(NavBakeError::InvalidSettings)
     }
 
-    fn builder(self, bounds: Aabb3d) -> Result<ConfigBuilder, NavBakeError> {
-        let Self {
-            agent_height,
-            max_slope_degrees,
-            max_step_height,
-            ..
-        } = self;
-        let agent_radius = self.sampling_radius();
-        let defaults = ConfigBuilder::default();
-        let valid_agent = agent_radius.is_finite()
-            && agent_radius > 0.0
-            && agent_height.is_finite()
-            && (0.0..agent_height).contains(&max_step_height);
-        let valid_slope = 0.0 < max_slope_degrees && max_slope_degrees < 90.0;
-        let inverse_cell_size = (agent_radius / defaults.cell_size_fraction).recip();
-        if !valid_agent || !valid_slope || !inverse_cell_size.is_finite() {
-            return Err(NavBakeError::InvalidSettings);
-        }
-        // The overlap of two u8 compact spans must still fit the agent after a step up.
-        // Reserve one voxel for rounding in ConfigBuilder's world-to-voxel conversion.
-        let usable_span = f32::from(u8::MAX - 1);
-        let min_cell_height = agent_height / usable_span + max_step_height / usable_span;
-        Ok(ConfigBuilder {
-            aabb: bounds,
-            agent_height,
-            agent_radius,
-            cell_height_fraction: defaults
-                .cell_height_fraction
-                .min(agent_radius / min_cell_height),
-            walkable_climb: max_step_height,
-            walkable_slope_angle: max_slope_degrees.to_radians(),
-            min_region_size: 4,
-            merge_region_size: 16,
-            max_vertices_per_polygon: 3,
-            ..defaults
-        })
-    }
-
-    fn validate_config(self, mut config: Config, tiled: bool) -> Result<Config, NavBakeError> {
-        let agent_height = self.agent_height;
-        if self.agent_radius == 0. {
-            config.walkable_radius = 0;
-        }
-        if !(3..=u16::from(u8::MAX)).contains(&config.walkable_height)
-            || config.walkable_height.saturating_add(config.walkable_climb) > u16::from(u8::MAX)
-            || !config.cell_height.recip().is_finite()
+    fn bake_settings(self, areas: &BakeAreas) -> Result<Bake3dSettings, NavBakeError> {
+        let radius = self.sampling_radius();
+        let cell_size = radius / 3.;
+        // Reserve one compact voxel for rounding when a tall agent steps up.
+        let cell_height = (radius / 4.).max((self.agent_height + self.max_step_height) / 254.);
+        if !cell_size.is_normal()
+            || cell_size <= 0.
+            || !cell_height.is_normal()
+            || !(0. ..self.agent_height).contains(&self.max_step_height)
+            || !(self.max_slope_degrees > 0. && self.max_slope_degrees < 90.)
+            || (self.agent_height / cell_height).ceil() < 3.
         {
             return Err(NavBakeError::InvalidSettings);
         }
-        let [width, depth] = [config.width, config.height].map(u32::from);
+        Ok(Bake3dSettings {
+            profile: self.profile()?,
+            wall_clearance: self.clearance(),
+            face_sidedness: FaceSidedness::UpwardOnly,
+            cell_size,
+            cell_height,
+            min_region_area: 16,
+            merge_region_area: 256,
+            area_volumes: areas
+                .regions
+                .iter()
+                .enumerate()
+                .map(|(i, r)| r.volume(i))
+                .collect::<Result<_, _>>()?,
+            area_costs: areas.costs.map(f64::from),
+            ..Default::default()
+        })
+    }
+    fn check_extent(self, extent: Vec3A, settings: &Bake3dSettings) -> Result<(), NavBakeError> {
+        let [width, depth] = [extent.x, extent.z].map(|v| (v / settings.cell_size).round() as u32);
         if width < 2 || depth < 2 {
             return Err(NavBakeError::Empty);
         }
-        if tiled {
-            let cell = f64::from(config.cell_height);
-            config.aabb.min.y = ((f64::from(config.aabb.min.y) / cell).floor() * cell) as f32;
-            // The bake context can contain only a few columns of a continuous region.
-            // Erosion still enforces agent clearance before the tiles are stitched.
-            config.min_region_area = 0;
-        }
-        config.aabb.max.y += agent_height + config.cell_height;
-        let height = (config.aabb.max.y - config.aabb.min.y) / config.cell_height;
-        // Recast squares contour diagonals in i32 and stores span elevations in u16.
-        let diagonal_squared = u64::from(width).pow(2) + u64::from(depth).pow(2);
-        if width
-            .checked_mul(depth)
-            .is_none_or(|columns| columns > MAX_COLUMNS)
-            || diagonal_squared > i32::MAX as u64
-            || !(0.0..=65_000.0).contains(&height)
+        let height = (extent.y + self.agent_height + settings.cell_height) / settings.cell_height;
+        if width.saturating_mul(depth) > MAX_COLUMNS
+            || u64::from(width).pow(2) + u64::from(depth).pow(2) > i32::MAX as u64
+            || !(0. ..=65_000.).contains(&height)
         {
             return Err(NavBakeError::TooLarge);
         }
-        Ok(config)
-    }
-}
-
-fn recast<E: std::error::Error + Send + Sync + 'static>(
-    step: &'static str,
-) -> impl FnOnce(E) -> NavBakeError {
-    move |source| NavBakeError::Recast {
-        step,
-        source: Box::new(source),
+        Ok(())
     }
 }
 

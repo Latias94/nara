@@ -247,9 +247,10 @@ impl TiledNavMesh3d {
             },
         )?;
         let desc = self.links.entries[&id].desc();
-        if let Err(error) = self.runtime.insert(id, |tx, key| {
-            tx.upsert_link(key, desc, hodox::filter::OffMeshLinkPolicy::Open)
-        }) {
+        if let Err(error) = self
+            .runtime
+            .insert(id, desc, hodox::filter::OffMeshLinkPolicy::Open)
+        {
             self.links.remove(id);
             return Err(error);
         }

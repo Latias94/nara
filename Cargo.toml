@@ -113,10 +113,10 @@ krisix-spatial = { version = "0.1.0", default-features = false }
 krisix-htn = { version = "0.1.0", default-features = false }
 krisix-crowd = { version = "0.1.0", default-features = false }
 krisix-cook = { version = "0.1.0", default-features = false }
-hodox = { version = "=0.1.0", default-features = false }
-hodox-avoid = { version = "=0.1.0", default-features = false }
-hodox-cook = { version = "=0.1.0", default-features = false }
-hodox-bake = { version = "=0.1.0", default-features = false }
+hodox = { version = "=0.2.0", default-features = false }
+hodox-avoid = { version = "=0.2.0", default-features = false }
+hodox-cook = { version = "=0.2.0", default-features = false }
+hodox-bake = { version = "=0.2.0", default-features = false }
 verim = { version = "0.4.1", default-features = false }
 nara_sprite_anim = { version = "0.1.0", path = "crates/nara_sprite_anim", default-features = false }
 nara_animation = { version = "0.1.0", path = "crates/nara_animation" }

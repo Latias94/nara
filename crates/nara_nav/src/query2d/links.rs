@@ -49,13 +49,11 @@ impl NavMesh2dQuery {
         }
         budget.insert(link.key(), link.incident_faces())?;
         let id = OffMeshLinkId::allocate()?;
-        self.runtime.insert(id, |tx, key| {
-            tx.upsert_link(
-                key,
-                desc(spec, endpoints.map(|p| p - self.origin_translation)),
-                hodox::filter::OffMeshLinkPolicy::Open,
-            )
-        })?;
+        self.runtime.insert(
+            id,
+            desc(spec, endpoints.map(|p| p - self.origin_translation)),
+            hodox::filter::OffMeshLinkPolicy::Open,
+        )?;
         self.declarations.insert(
             id,
             LinkDeclaration::new(spec, endpoints.map(|point| point - self.origin_translation)),
@@ -147,24 +145,27 @@ impl NavMesh2dQuery {
         if self.runtime.replace_obstacles(bounds).is_err() {
             return;
         }
-        let _ = self.runtime.carve(32);
-        // Some diagonal intersections have no binary64 representation on the
-        // source edge. Try a bounded outward grid adjustment before deferring.
-        if footprints.len() == 1
+        // An edge crossing can be unrepresentable in binary64. Retry only a
+        // precision failure, conservatively expanding a single box by one grid unit.
+        if let Ok(report) = self.runtime.carve(32)
+            && report.deferred.iter().any(|d| {
+                d.reason == hodox::CarveFailure::Construction(hodox::CarveError::PrecisionLoss)
+            })
+            && let [obstacle] = self.runtime.obstacles.as_slice()
+            && let hodox::ObstacleShape::Aabb { min, max } = obstacle.shape
             && let Some(work) = self.runtime.world.next_dirty_tile()
-            && work.obstacles.len() == 1
         {
-            let obstacle = *work.obstacles.values().next().unwrap();
-            let mut adjusted = None;
-            for delta in [DVec2::X, DVec2::Y, DVec2::ONE] {
-                let mut trial = obstacle;
-                trial.min -= to_h(delta / 256.);
-                trial.max += to_h(delta / 256.);
-                if hodox::carve_tile(work.base, [trial], Default::default()).is_ok() {
-                    adjusted = Some((trial.min, trial.max));
-                    break;
-                }
-            }
+            let adjusted = [DVec2::X, DVec2::Y, DVec2::ONE]
+                .into_iter()
+                .find_map(|step| {
+                    let delta = to_h(step / 256.);
+                    let (lo, hi) = (min - delta, max + delta);
+                    let mut trial = hodox::DynamicObstacle::aabb(lo, hi).on_island(obstacle.island);
+                    trial.padding = obstacle.padding;
+                    hodox::carve_tile(work.base, [trial], Default::default())
+                        .ok()
+                        .map(|_| (lo, hi))
+                });
             if let Some(bounds) = adjusted
                 && self
                     .runtime
@@ -198,62 +199,6 @@ impl NavMesh2dQuery {
         Ok(link)
     }
 
-    // Hodox binds one incident face per endpoint. In a filtered query an
-    // exact edge/vertex may instead belong to another admissible incident face.
-    // Resolve that tie on a private root, keeping public waypoints exact.
-    pub(super) fn incident_links(
-        &self,
-        filter: &NavQueryFilter,
-    ) -> crate::runtime::Search<Option<crate::runtime::Runtime<hodox::verim::DVec2>>> {
-        if filter.area_mask == crate::NavAreaMask::ALL {
-            return Ok(None);
-        }
-        let mesh = self.mesh().ok_or(hodox::SearchOutcome::Unknown)?;
-        let mut fork = None;
-        for (&id, link) in self.links.iter() {
-            let mut changed = false;
-            let points = [&link.start, &link.end].map(|a| {
-                let p = a.position - self.origin_translation;
-                if a.faces.len() > 1
-                    && a.faces.iter().any(|&i| !walkable(mesh, i, filter))
-                    && let Some(&face) = a.faces.iter().find(|&&i| walkable(mesh, i, filter))
-                {
-                    let centroid = mesh.triangles()[face as usize]
-                        .map(|i| mesh.vertex(i) - self.origin_translation)
-                        .into_iter()
-                        .sum::<DVec2>()
-                        / 3.;
-                    changed = true;
-                    return p.lerp(centroid, 1e-12);
-                }
-                p
-            });
-            if changed {
-                let (runtime, tx) = fork.get_or_insert_with(|| {
-                    let r = self.runtime.clone();
-                    let tx = r.tx();
-                    (r, tx)
-                });
-                tx.upsert_link(
-                    runtime.ids[&id],
-                    desc(link.declaration, points),
-                    crate::traversal::effective_policy(
-                        self.off_mesh_link_policy(id)
-                            .ok_or(hodox::SearchOutcome::Invalidated)?,
-                        self.motions.get(&id).is_none_or(|m| m.ready),
-                    )
-                    .into(),
-                );
-            }
-        }
-        let Some((mut fork, tx)) = fork else {
-            return Ok(None);
-        };
-        fork.world
-            .commit(tx)
-            .map_err(|_| hodox::SearchOutcome::Invalidated)?;
-        Ok(Some(fork))
-    }
     pub(super) fn reindex(&mut self) {
         self.reindex_batch(&[]);
     }
@@ -308,17 +253,7 @@ impl NavMesh2dQuery {
                 if last.is_some() && (admitted || (!ready && sample.is_none())) {
                     let d = desc(spec, source);
                     if view.link(key).is_none_or(|l| l.desc != d) {
-                        let anchor = |point| hodox::LinkAnchor2d::IslandLocal {
-                            island: hodox::identity::IslandId(0),
-                            point,
-                        };
-                        let anchored = hodox::OffMeshLinkDesc::new(anchor(d.start), anchor(d.end))
-                            .area(d.area)
-                            .tag(d.tag)
-                            .cost_multiplier(d.cost_multiplier)
-                            .bidirectional(d.bidirectional)
-                            .max_snap_distance(d.max_snap_distance);
-                        tx.upsert_anchored_link(key, anchored, policy.into());
+                        tx.upsert_link(key, d, policy.into());
                         dirty = true;
                         if let Some(link) = resolved {
                             links.insert(id, link);
@@ -412,13 +347,11 @@ impl NavMesh2dQuery {
             if !self.runtime.ids.contains_key(&id)
                 && self
                     .runtime
-                    .insert(id, |tx, key| {
-                        tx.upsert_link(
-                            key,
-                            desc(declaration.spec, declaration.source_endpoints),
-                            hodox::filter::OffMeshLinkPolicy::Open,
-                        )
-                    })
+                    .insert(
+                        id,
+                        desc(declaration.spec, declaration.source_endpoints),
+                        hodox::filter::OffMeshLinkPolicy::Open,
+                    )
                     .is_err()
             {
                 continue;

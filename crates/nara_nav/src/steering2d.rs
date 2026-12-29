@@ -46,6 +46,10 @@ pub struct NavAgent2d {
     pub neighbor_distance: f32,
     pub time_horizon: f32,
     pub avoidance_priority: u8,
+    /// Group bits visible to other steering agents.
+    pub avoidance_layers: u32,
+    /// Groups this agent avoids. Passive obstacles always apply.
+    pub avoidance_mask: u32,
     current_face: Option<hodox::identity::SurfaceKey>,
     path: Option<NavPath2d>,
     // Set only by a committed step, a confirmed external pose or a saved crossing.
@@ -109,6 +113,8 @@ impl Default for NavAgent2d {
             neighbor_distance: 96.0,
             time_horizon: 2.0,
             avoidance_priority: 50,
+            avoidance_layers: 1,
+            avoidance_mask: u32::MAX,
             current_face: None,
             path: None,
             committed_progress: None,

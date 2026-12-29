@@ -19,7 +19,7 @@ fn authored_jumps_are_rekeyed_and_sampled_in_one_publication() {
         .unwrap();
     let mut bundle = mesh.bundle().clone();
     for link in bundle.links.values_mut() {
-        link.traversal = hodox::filter::NavTraversalKind::OffMesh(1);
+        link.traversal = hodox::filter::OffMeshKind(1);
     }
     let asset = Arc::new(NavMesh2dAsset::from_bundle(bundle).unwrap());
     let old = NavMesh2dQuery::new(asset.clone()).unwrap();
@@ -414,8 +414,7 @@ fn planar_reload_preserves_only_explicit_kind_overrides() {
         .with_navigation(vec![crate::NavAreaId(0)], [1.; 64], vec![crossing(0.1)])
         .unwrap();
     let mut bundle = mesh.bundle().clone();
-    bundle.links.values_mut().next().unwrap().traversal =
-        hodox::filter::NavTraversalKind::OffMesh(1);
+    bundle.links.values_mut().next().unwrap().traversal = hodox::filter::OffMeshKind(1);
     let mut old =
         NavMesh2dQuery::new(Arc::new(NavMesh2dAsset::from_bundle(bundle).unwrap())).unwrap();
     let id = old.off_mesh_link_ids()[0];

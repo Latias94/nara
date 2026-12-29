@@ -128,7 +128,7 @@ fn tideport() {
         nara_app::tasks::TaskPoolBuilder::new().build()
     });
     println!(
-        "n,tick,wall_us,queue,plan,index,avoid,commit,active,searches,tested,submitted_agents,hodox_batch_members,discarded_outputs,retries,submitted_walls,fingerprint"
+        "n,tick,wall_us,queue,plan,index,avoid,commit,active,searches,tested,submitted_agents,owner_solves,submitted_neighbors,retries,submitted_walls,fingerprint"
     );
     for n in [128, 512, 1024, 2048, 4096] {
         let runs: Vec<_> = (0..5).map(|_| run(n)).collect();
@@ -150,8 +150,8 @@ fn tideport() {
                 m.searches_performed,
                 m.avoidance_neighbors_tested,
                 m.submitted_agents,
-                m.hodox_batch_members,
-                m.discarded_outputs,
+                m.owner_solves,
+                m.submitted_neighbors,
                 m.retries,
                 m.submitted_walls
             );
@@ -204,11 +204,8 @@ fn serial_and_parallel_motion_match_bit_for_bit() {
                 assert_eq!(m.active_agents, ids.len());
                 assert!(m.avoidance_neighbors_tested > ids.len());
                 assert_eq!(m.submitted_agents, ids.len());
-                assert_eq!(
-                    m.hodox_batch_members,
-                    m.submitted_agents + m.retries + m.discarded_outputs
-                );
-                assert!(m.discarded_outputs > 0);
+                assert_eq!(m.owner_solves, m.submitted_agents + m.retries);
+                assert!(m.submitted_neighbors > 0);
                 ids.iter()
                     .map(|&id| {
                         let p = w.get::<Transform>(id).unwrap().translation;

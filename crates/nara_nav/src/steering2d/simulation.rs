@@ -374,6 +374,9 @@ pub(crate) fn update(
                     .map(|travel| Intent {
                         desired: travel.desired,
                         priority: agent.avoidance_priority,
+                        max_speed: nonnegative(agent.speed),
+                        layers: agent.avoidance_layers,
+                        mask: agent.avoidance_mask,
                         neighbor_distance: nonnegative(agent.neighbor_distance),
                         time_horizon: nonnegative(agent.time_horizon),
                     }),

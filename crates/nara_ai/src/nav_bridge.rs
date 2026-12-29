@@ -91,17 +91,9 @@ impl NavFlowGridMapping {
         for (_, _, changes, delta) in log.iter().filter(|p| p.1 >= cursor) {
             // Retired products, origin shifts and moved islands need their old coverage cleared too.
             full |= !changes.moved.is_empty()
-                || (changes.tile_keys.is_empty()
-                    && changes.tiles.is_empty()
-                    && changes.links.is_empty());
+                || (changes.tile_keys.is_empty() && changes.links.is_empty());
             tiles.extend(changes.tile_keys.iter().copied());
-            tiles.extend(
-                changes
-                    .tiles
-                    .iter()
-                    .map(|&t| (hodox::identity::IslandId(0), t)),
-            );
-            links |= !delta.0.is_empty() || !delta.1.is_empty() || !changes.links.is_empty();
+            links |= !delta.is_empty() || !changes.links.is_empty();
         }
         let mut s = rt.edit_spatial(tick)?;
         let [ox, oy, oz] = self.origin;
@@ -142,28 +134,33 @@ impl NavFlowGridMapping {
         if full || links || !cells.is_empty() {
             let mut portals = std::collections::BTreeMap::new();
             for id in view.regional_graph().portals().keys() {
-                let hodox::PortalId::Link(key, reverse) = *id else {
+                let hodox::PortalId::Link(crossing) = *id else {
                     continue;
                 };
+                let key = crossing.link;
                 if view.policy(key) != Some(hodox::filter::OffMeshLinkPolicy::Open) {
                     continue;
                 }
                 let Some(link) = view.link(key) else { continue };
+                let mut points = link.points;
+                if crossing.reverse {
+                    points.reverse();
+                }
                 if !filter.areas.contains(link.desc.area)
-                    || !link.faces.into_iter().zip(link.points).all(|(key, point)| {
-                        view.query()
-                            .validate_location(hodox::SurfaceLocation { key, point }, filter)
-                            .is_some()
-                    })
+                    || ![crossing.from, crossing.to]
+                        .into_iter()
+                        .zip(points)
+                        .all(|(key, point)| {
+                            view.query()
+                                .validate_location(hodox::SurfaceLocation { key, point }, filter)
+                                .is_some()
+                        })
                 {
                     continue;
                 }
-                let [Some(mut a), Some(mut b)] = link.points.map(|v| self.cell(&s, v.xyz())) else {
+                let [Some(a), Some(b)] = points.map(|v| self.cell(&s, v.xyz())) else {
                     continue;
                 };
-                if reverse {
-                    std::mem::swap(&mut a, &mut b)
-                }
                 if a != b {
                     portals.insert((a, b), self.portal_cost);
                 }

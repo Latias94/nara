@@ -194,15 +194,7 @@ impl NavMesh2dQuery {
         }
         let mut q = candidate.clone();
         let runtime = crate::runtime::Runtime::<hodox::verim::DVec2>::read_root(r)?;
-        let expected = candidate
-            .mesh()
-            .map(|_| {
-                candidate
-                    .portable_checkpoint()
-                    .map(|c| c.meta.bundle_digest)
-            })
-            .transpose()?;
-        runtime.verify_binding(r, expected)?;
+        runtime.verify_binding(r, candidate.mesh().map(|a| a.digest()))?;
         q.sync_origin(r.get()?, None);
         q.filter = r.get()?;
         check(*runtime.world.view().origin() == to_h(-q.origin_translation))?;

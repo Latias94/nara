@@ -3,7 +3,7 @@ use std::collections::BTreeMap;
 use std::sync::Arc;
 
 use hodox::{
-    filter::{NavAreaId as Area, NavTraversalKind as Traversal},
+    filter::{NavAreaId as Area, OffMeshKind},
     identity::{AgentProfile, OffMeshLinkId, WallClearanceConvention},
     wire::WireError,
 };
@@ -66,21 +66,14 @@ impl<const D: usize> Product<D> {
         triangles: &[[u32; 3]],
         profile: ProfileProduct,
     ) -> Result<Self, NavMeshError> {
-        let mut bundle = RawMesh::new(vertices.clone(), triangles.to_vec(), profile.profile)
+        let bundle = RawMesh::new(vertices, triangles.to_vec(), profile.profile)
             .with_wall_clearance(profile.wall_clearance)
-            .compile(SURFACE_GRID)?;
-        // Slicing rotates fans and omits unused points. Retain source indices and
-        // half-edge numbering for queries, including unreferenced grid corners.
-        let tile = bundle
-            .tiles
-            .get_mut(&Default::default())
-            .ok_or(NavMeshError::InvalidCooked)?;
-        tile.vertex_sources = (0..vertices.len() as u64).map(|i| (i << 32) | i).collect();
-        tile.vertices = vertices;
-        if tile.triangles.len() != triangles.len() {
-            return Err(NavMeshError::InvalidCooked);
-        }
-        tile.triangles.copy_from_slice(triangles);
+            .compile_single_tile(
+                Default::default(),
+                SURFACE_GRID,
+                Default::default(),
+                Default::default(),
+            )?;
         Self::checked(bundle)
     }
 
@@ -144,10 +137,10 @@ fn decode<const D: usize>(bytes: &[u8]) -> Result<CookedBundle<D>, NavMeshError>
 
 fn traversal(link: &AuthoredLink) -> NavTraversalKind {
     match link.traversal {
-        Traversal::OffMesh(0) => NavTraversalKind::Linear,
-        Traversal::OffMesh(1) => NavTraversalKind::Jump,
-        Traversal::OffMesh(2) => NavTraversalKind::Ladder,
-        Traversal::OffMesh(3) => NavTraversalKind::MovingPlatform,
+        OffMeshKind(0) => NavTraversalKind::Linear,
+        OffMeshKind(1) => NavTraversalKind::Jump,
+        OffMeshKind(2) => NavTraversalKind::Ladder,
+        OffMeshKind(3) => NavTraversalKind::MovingPlatform,
         _ => NavTraversalKind::External,
     }
 }
@@ -329,7 +322,7 @@ pub(super) fn link2d(link: OffMeshLink2d) -> AuthoredLink {
         cost_multiplier: link.cost_multiplier.into(),
         area: area(link.area),
         tag: link.tag,
-        traversal: Traversal::OffMesh(0),
+        traversal: OffMeshKind(0),
         max_snap_distance: coordinate(link.max_snap_distance),
     }
 }
@@ -348,7 +341,7 @@ pub(super) fn link3d(
         cost_multiplier: link.cost_multiplier.into(),
         area: area(link.area),
         tag: link.tag,
-        traversal: Traversal::OffMesh(0),
+        traversal: OffMeshKind(0),
         max_snap_distance: coordinate(max_snap_distance),
     }
 }
@@ -431,7 +424,7 @@ mod tests {
                         max_snap_distance: 0.,
                         tag: tag(i),
                         area: Area::DEFAULT,
-                        traversal: Traversal::OffMesh(0),
+                        traversal: OffMeshKind(0),
                     },
                 );
             }
@@ -509,7 +502,7 @@ mod tests {
         ));
 
         let mut jump = mesh.bundle().clone();
-        jump.links.get_mut(&OffMeshLinkId(0)).unwrap().traversal = Traversal::OffMesh(1);
+        jump.links.get_mut(&OffMeshLinkId(0)).unwrap().traversal = OffMeshKind(1);
         let jump = jump.encode().unwrap();
         let decoded = NavMesh3dAsset::from_cooked(&jump).unwrap();
         assert_eq!(decoded.to_cooked(), jump);

@@ -98,6 +98,10 @@ pub struct NavAgent3d {
     pub motion_mode: MotionMode,
     /// Higher values take a smaller share of the correction when both agents can steer.
     pub avoidance_priority: u8,
+    /// Group bits visible to other steering agents.
+    pub avoidance_layers: u32,
+    /// Groups this agent avoids. Passive obstacles always apply.
+    pub avoidance_mask: u32,
     /// XZ neighbor range. Overlapping cylinders also qualify.
     pub neighbor_distance: f32,
     /// Forward prediction time in seconds. A nonpositive or nonfinite value uses one fixed step.
@@ -355,6 +359,8 @@ impl Default for NavAgent3d {
             enabled: true,
             motion_mode: MotionMode::default(),
             avoidance_priority: 50,
+            avoidance_layers: 1,
+            avoidance_mask: u32::MAX,
             neighbor_distance: 5.0,
             time_horizon: 2.0,
             max_snap_distance: 0.5,

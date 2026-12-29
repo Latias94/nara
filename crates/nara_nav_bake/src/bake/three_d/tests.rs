@@ -76,44 +76,41 @@ fn obstacle() -> NavBake3dGeometry {
 
 #[test]
 fn loose_contour_faces_are_filtered_without_losing_shared_portals() {
-    let vertices = vec![
+    let mut geometry = NavBake3dGeometry::default();
+    let vertices = [
         Vec3::ZERO,
-        Vec3::X,
-        Vec3::Z,
-        Vec3::X + Vec3::Z,
-        Vec3::new(0.5, 1.0, 0.0),
-        Vec3::X * f32::MIN_POSITIVE,
+        Vec3::X * 8.,
+        Vec3::Z * 8.,
+        Vec3::new(8., 0., 8.),
     ];
-    let degenerate = [[0, 1, 1], [0, 4, 1], [0, 5, 2]];
-    let bake = |faces: &[[u16; 3]], areas: &[AreaType]| {
-        bake_faces(
-            vertices.clone(),
-            faces,
-            areas,
-            DEFAULT_AREA_COSTS,
-            NavBake3dSettings::default(),
+    geometry
+        .extend_triangles(
+            &vertices,
+            &[[0, 1, 1], [0, 2, 1], [2, 3, 1]],
+            Affine3A::IDENTITY,
         )
-    };
-    assert!(matches!(
-        bake(&degenerate, &[AreaType(5); 3]),
-        Err(NavBakeError::Empty)
-    ));
-    let mut faces = degenerate.to_vec();
-    faces.extend([[0, 1, 2], [2, 1, 3]]);
-    let mesh = bake(
-        &faces,
-        &[
-            AreaType(5),
-            AreaType(5),
-            AreaType(5),
-            AreaType::DEFAULT_WALKABLE,
-            AreaType(7),
-        ],
-    )
-    .unwrap();
-    assert_eq!(mesh.triangles(), &[[0, 1, 2], [2, 1, 3]]);
-    assert_eq!(mesh.triangle_areas(), &[NavAreaId(0), NavAreaId(7)]);
-    assert_eq!(mesh.edges().filter(|(_, portal)| *portal).count(), 1);
+        .unwrap();
+    assert_eq!(geometry.indices.len(), 2);
+    let mesh = geometry
+        .with_areas(
+            vec![NavBakeRegion {
+                min: [4., -1., 0.],
+                max: [8., 1., 8.],
+                area: 7,
+            }],
+            DEFAULT_AREA_COSTS,
+        )
+        .unwrap()
+        .bake(Default::default())
+        .unwrap();
+    assert!(mesh.triangle_areas().contains(&NavAreaId(0)));
+    assert!(mesh.triangle_areas().contains(&NavAreaId(7)));
+    let query = NavMesh3dQuery::new(Arc::new(mesh)).unwrap();
+    assert!(
+        query
+            .find_path(Vec3::new(1., 0., 4.), Vec3::new(7., 0., 4.), 1.)
+            .is_some()
+    );
 }
 
 #[cfg(feature = "physics-3d")]
@@ -215,42 +212,50 @@ fn voxel_bounds_distinguish_empty_grids_from_elevation_overflow() {
     };
     for extent in [Vec3::new(0.01, 1.0, 1.0), Vec3::new(1.0, 1.0, 0.01)] {
         assert!(matches!(
-            settings.config(Aabb3d::new([0.0; 3], extent.to_array()), false),
+            settings.check_extent(
+                extent.into(),
+                &settings.bake_settings(&Default::default()).unwrap()
+            ),
             Err(NavBakeError::Empty)
         ));
     }
     // With 1/16-unit voxels the padded height is exact at the supported ceiling.
     let cell_height = 0.0625;
     let top = 65_000.0 * cell_height - settings.agent_height - cell_height;
-    let bounds = |y| Aabb3d {
-        min: [0.0; 3].into(),
-        max: [1.0, y, 1.0].into(),
-    };
-    assert!(settings.config(bounds(top), false).is_ok());
+    let bounds = |y| Vec3A::new(1., y, 1.);
+    let bake = settings.bake_settings(&Default::default()).unwrap();
+    assert!(settings.check_extent(bounds(top), &bake).is_ok());
     assert!(matches!(
-        settings.config(bounds(top + cell_height), false),
+        settings.check_extent(bounds(top + cell_height), &bake),
         Err(NavBakeError::TooLarge)
     ));
 }
 
 #[test]
 fn clearance_requires_three_voxels_and_a_step_below_agent_height() {
-    let bounds = Aabb3d::new([0.0; 3], [1.0; 3]);
+    let areas = BakeAreas::default();
     let settings = NavBake3dSettings {
         agent_radius: 0.25,
         agent_height: 3.0 / 16.0,
         max_step_height: 0.0,
         ..Default::default()
     };
-    assert_eq!(settings.config(bounds, false).unwrap().walkable_height, 3);
+    assert_eq!(
+        settings.agent_height / settings.bake_settings(&areas).unwrap().cell_height,
+        3.
+    );
     let thin_agent = NavBake3dSettings {
         agent_radius: 0.02,
         agent_height: 1.75,
         max_step_height: 1.7,
         ..settings
     };
-    let config = thin_agent.config(bounds, false).unwrap();
-    assert!(u32::from(config.walkable_height) + u32::from(config.walkable_climb) <= 255);
+    let config = thin_agent.bake_settings(&areas).unwrap();
+    assert!(
+        (thin_agent.agent_height / config.cell_height).ceil()
+            + (thin_agent.max_step_height / config.cell_height).floor()
+            <= 255.
+    );
     for invalid in [
         NavBake3dSettings {
             agent_height: 2.0 / 16.0,
@@ -262,7 +267,7 @@ fn clearance_requires_three_voxels_and_a_step_below_agent_height() {
         },
     ] {
         assert!(matches!(
-            invalid.config(bounds, false),
+            invalid.bake_settings(&areas),
             Err(NavBakeError::InvalidSettings)
         ));
     }

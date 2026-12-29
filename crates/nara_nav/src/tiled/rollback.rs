@@ -327,9 +327,15 @@ impl TiledNavMesh3d {
         if self.tiles.is_empty() {
             self.runtime.verify_binding(r, None)?;
         } else {
-            let bundle = installed.portable_checkpoint()?.meta.bundle_digest;
+            let hodox_cook::ProductBinding::Bundle { digest: bundle } =
+                installed.portable_checkpoint()?.meta.binding
+            else {
+                return Err(Bundle);
+            };
             self.runtime.verify_binding(r, Some(bundle))?;
-            if self.portable_checkpoint()?.meta.bundle_digest != bundle {
+            if self.portable_checkpoint()?.meta.binding
+                != (hodox_cook::ProductBinding::Bundle { digest: bundle })
+            {
                 return Err(Bundle);
             }
         }

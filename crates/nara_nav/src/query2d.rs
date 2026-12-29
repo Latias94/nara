@@ -476,16 +476,14 @@ impl NavMesh2dQuery {
             .project_endpoint(start, max_snap_distance, filter)
             .ok_or(hodox::SearchOutcome::Unreachable)?;
         let end = self.project_endpoint(goal, max_snap_distance, filter);
-        let fork = self.incident_links(filter)?;
-        let runtime = fork.as_ref().unwrap_or(&self.runtime);
-        let (output, is_partial) = runtime.plan(
+        let (output, is_partial) = self.runtime.plan(
             start,
             to_h(goal.as_dvec2() - self.origin_translation),
             end,
             filter,
             allow_partial,
         )?;
-        self.build_path(runtime, output, is_partial, fork.is_some())
+        self.build_path(output, is_partial)
             .ok_or(hodox::SearchOutcome::Invalidated)
     }
     /// Refresh retained corners from the current published geometry.
@@ -494,23 +492,19 @@ impl NavMesh2dQuery {
             return None;
         }
         self.build_path(
-            &self.runtime,
             self.runtime.pull(
                 &path.corridor,
                 #[cfg(feature = "rollback")]
                 &path.recipe,
             )?,
             false,
-            false,
         )
         .map(|r| r.path)
     }
     fn build_path(
         &self,
-        runtime: &crate::runtime::Runtime<hodox::verim::DVec2>,
         output: crate::runtime::Planned<hodox::verim::DVec2>,
         is_partial: bool,
-        incident: bool,
     ) -> Option<NavPath2dResult> {
         let mut precise = Vec::new();
         let mut links = Vec::new();
@@ -529,17 +523,8 @@ impl NavMesh2dQuery {
                     tag,
                     ..
                 } => {
-                    let (id, reverse, area) = runtime.marker(key, start)?;
-                    let [p, exit] = if incident {
-                        let link = self.links.get(&id)?;
-                        let mut pair = [link.start.position, link.end.position];
-                        if reverse {
-                            pair.reverse();
-                        }
-                        pair
-                    } else {
-                        [start, end].map(|v| from_h(v) + self.origin_translation)
-                    };
+                    let (id, reverse, area) = self.runtime.marker(key, start)?;
+                    let [p, exit] = [start, end].map(|v| from_h(v) + self.origin_translation);
                     if precise.last() != Some(&p) {
                         precise.push(p);
                     }

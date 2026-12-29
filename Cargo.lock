@@ -2696,9 +2696,9 @@ checksum = "7f24254aa9a54b5c858eaee2f5bccdb46aaf0e486a595ed5fd8f86ba55232a70"
 
 [[package]]
 name = "hodox"
-version = "0.1.0"
+version = "0.2.0"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "46a671503c58af1b47a0a91f4d042044ab0659301da8d0017b5b66b5eec946e8"
+checksum = "5bc9f043d8a2bcdada41958dfddd6a98b68edb389e764f1b1e31a3f0918a4374"
 dependencies = [
  "blake3",
  "verim",
@@ -2706,19 +2706,20 @@ dependencies = [
 
 [[package]]
 name = "hodox-avoid"
-version = "0.1.0"
+version = "0.2.0"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "3ab03c02ec80aefc7f9627ab8c6e13ead854664432b2d8f628f38f2211405e1c"
+checksum = "8547f724619d843130c6d91803d9885a20e984238a4ae7fb57f5b25ce461a060"
 dependencies = [
  "verim",
 ]
 
 [[package]]
 name = "hodox-bake"
-version = "0.1.0"
+version = "0.2.0"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "0410a9e726052b5bdc677d3d5aec20292a73df83c12c180c558a38cd27709b2f"
+checksum = "51b6dfe369724eda25e580a349d1d358763b4843bd7e7c510a4203dc58a981d9"
 dependencies = [
+ "blake3",
  "hodox-cook",
  "rerecast",
  "spade",
@@ -2726,9 +2727,9 @@ dependencies = [
 
 [[package]]
 name = "hodox-cook"
-version = "0.1.0"
+version = "0.2.0"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "86e65c45b91d7ea6541aa2f8e8649395661a8a3bf556170d6e78c0f6242e8a85"
+checksum = "e4d97168cc0fdfcb2669e9e533e2bd212e9088522246e0f8cbdb2e0021225584"
 dependencies = [
  "blake3",
  "hodox",
@@ -4437,7 +4438,6 @@ dependencies = [
  "ron",
  "rstar 0.14.0",
  "serde",
- "spade",
  "thiserror 2.0.24",
 ]
 

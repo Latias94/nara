@@ -392,6 +392,9 @@ pub(crate) fn update(
                                     deck.world(hodox::verim::Vec3::ZERO).xz()
                                 }),
                             priority: agent.avoidance_priority,
+                            max_speed: nonnegative(agent.speed),
+                            layers: agent.avoidance_layers,
+                            mask: agent.avoidance_mask,
                             neighbor_distance: nonnegative(agent.neighbor_distance),
                             time_horizon: nonnegative(agent.time_horizon),
                         }),

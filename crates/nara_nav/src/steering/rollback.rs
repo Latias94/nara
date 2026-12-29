@@ -54,6 +54,8 @@ impl NavAgent3d {
         }
         digest.push_u64(self.area_mask.0);
         digest.push_u8(self.avoidance_priority);
+        digest.push_u32(self.avoidance_layers);
+        digest.push_u32(self.avoidance_mask);
         write_mode(digest, self.motion_mode);
         for value in [self.enabled, self.auto_repath] {
             digest.push_bool(value);
@@ -230,6 +232,8 @@ record!(
     enabled,
     motion_mode,
     avoidance_priority,
+    avoidance_layers,
+    avoidance_mask,
     neighbor_distance,
     time_horizon,
     max_snap_distance,

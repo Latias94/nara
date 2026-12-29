@@ -2515,9 +2515,9 @@ GAMEPLAY_BANS = re.compile(
 )
 # SHA-256 of sorted unique JSON tuples at 47b872210, independent of local path packages.
 GAMEPLAY_LOCKS = {
-    "Cargo.lock": (740, "e47e138d01afb6960d83e278070cc5f0e7be7ce968e7ec3bccf0b5d819bd817b"),
-    "reference-game/Cargo.lock": (527, "4a02a4fa6a35b85301c51587970c38cd4d0c239a82e209b1653a2d78fbbfcad4"),
-    "reference-game-3d/Cargo.lock": (549, "756f8d3978de7e0edc9fdffd89bca5108994fb5c99c671540798f45887c075f4"),
+    "Cargo.lock": (740, "3b5bd89ec5ce7a23e88ac5cfd346f1c0032c7ace7e88106be067bb1c28c509fe"),
+    "reference-game/Cargo.lock": (527, "f74768b30a70f8a8d36a865415fb9da833af9c5ce93ef5942cdd6b4deddd88a7"),
+    "reference-game-3d/Cargo.lock": (549, "094917b3d7b3c6fa16cf8fc92c1cc6d59d598f2192562e5ab4f02797bd7b0779"),
 }
 
 

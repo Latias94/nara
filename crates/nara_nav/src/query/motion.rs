@@ -76,9 +76,8 @@ impl NavMesh3dQuery {
                     .declaration
                     .resolve_endpoints(surface.asset.surface_index(), prior.endpoints)?;
                 surface.links.insert(id, link, &surface.asset)?;
-                self.runtime.insert(id, |tx, key| {
-                    tx.upsert_link(key, link.desc(), hodox::filter::OffMeshLinkPolicy::Open)
-                })?;
+                self.runtime
+                    .insert(id, link.desc(), hodox::filter::OffMeshLinkPolicy::Open)?;
             }
             let requested = previous
                 .links
@@ -266,8 +265,7 @@ mod tests {
             )
             .unwrap();
         let mut bundle = mesh.bundle().clone();
-        bundle.links.values_mut().next().unwrap().traversal =
-            hodox::filter::NavTraversalKind::OffMesh(1);
+        bundle.links.values_mut().next().unwrap().traversal = hodox::filter::OffMeshKind(1);
         let mesh = Arc::new(NavMesh3dAsset::from_bundle(bundle).unwrap());
         let old = NavMesh3dQuery::new(mesh.clone()).unwrap();
         let id = old.off_mesh_link_ids()[0];
@@ -299,8 +297,7 @@ mod tests {
             )
             .unwrap();
         let mut bundle = mesh.bundle().clone();
-        bundle.links.values_mut().next().unwrap().traversal =
-            hodox::filter::NavTraversalKind::OffMesh(1);
+        bundle.links.values_mut().next().unwrap().traversal = hodox::filter::OffMeshKind(1);
         let mut old =
             NavMesh3dQuery::new(Arc::new(NavMesh3dAsset::from_bundle(bundle).unwrap())).unwrap();
         let id = old.off_mesh_link_ids()[0];

@@ -1,6 +1,14 @@
 use super::*;
 
 impl Contour {
+    pub(super) fn area_size(&self) -> f64 {
+        let origin = self.vertices[0];
+        self.sides()
+            .map(|[a, b]| orient(origin, a, b))
+            .sum::<f64>()
+            .abs()
+    }
+
     fn sides(&self) -> impl Iterator<Item = [DVec2; 2]> + '_ {
         self.vertices
             .iter()
@@ -88,9 +96,7 @@ pub(super) fn input_contours(input: &NavBake2dInput) -> Result<Vec<Contour>, Nav
 }
 
 pub(super) fn valid_coordinate(point: DVec2) -> bool {
-    point.is_finite()
-        && point.abs().max_element() <= f64::from(MAX_COORDINATE)
-        && spade::validate_vertex(&Point2::new(point.x, point.y)).is_ok()
+    point.is_finite() && point.abs().max_element() <= f64::from(MAX_COORDINATE)
 }
 
 impl Edge {
@@ -115,16 +121,6 @@ impl Edge {
 
         opposite(self.side_of(other.start), self.side_of(other.end))
             && opposite(other.side_of(self.start), other.side_of(self.end))
-    }
-
-    fn crossing_point(self, other: Self) -> DVec2 {
-        let other_direction = other.direction();
-        let fraction = (other.start - self.start).perp_dot(other_direction)
-            / self.direction().perp_dot(other_direction);
-        let lower = self.start.min(self.end).max(other.start.min(other.end));
-        let upper = self.start.max(self.end).min(other.start.max(other.end));
-        // A fixed axis coordinate comes directly from the intersecting bounds.
-        (self.start + fraction * self.direction()).clamp(lower, upper)
     }
 
     fn intersects(self, other: Self) -> bool {
@@ -350,14 +346,9 @@ pub(super) fn prepare_contours(
             }
         }
     }
-    let mut edges = index_edges(&contours);
+    let edges = index_edges(&contours);
     if radius > 0.0 {
         validate_contours(&contours, &edges).map_err(|_| NavBake2dError::Clearance)?;
-    }
-    if contours.iter().any(|contour| !contour.id.is_boundary()) {
-        split_constraints(&mut contours, &edges)?;
-        edges = index_edges(&contours);
-        validate_contours(&contours, &edges).map_err(|_| NavBake2dError::ConstraintPrecision)?;
     }
     if radius > 0.0 {
         verify_clearance(source, source_edges, &contours, &edges, radius)?;
@@ -451,76 +442,6 @@ fn verify_clearance(
         if crossings.is_multiple_of(2) {
             return Err(NavBake2dError::Clearance);
         }
-    }
-    Ok(())
-}
-
-fn split_constraints(contours: &mut [Contour], edges: &RTree<Edge>) -> Result<(), NavBake2dError> {
-    let mut splits = contours
-        .iter()
-        .map(|contour| vec![BTreeSet::new(); contour.vertices.len()])
-        .collect::<Vec<_>>();
-    let mut rows = edges.size();
-    let mut add_split = |edge: Edge, point: DVec2| {
-        if point != edge.start && point != edge.end {
-            let direction = edge.direction();
-            let distance = (point - edge.start).dot(direction);
-            if !(0.0 < distance && distance < direction.length_squared()) {
-                return Err(NavBake2dError::ConstraintPrecision);
-            }
-            rows += usize::from(splits[edge.contour][edge.side].insert(vertex_key(point)));
-            if rows > MAX_ROWS {
-                return Err(NavBake2dError::TooLarge);
-            }
-        }
-        Ok(())
-    };
-
-    for &edge in edges.iter() {
-        for &other in edges.locate_in_envelope_intersecting(edge.envelope()) {
-            if edge.contour >= other.contour
-                || (contours[edge.contour].id.is_boundary()
-                    && contours[other.contour].id.is_boundary())
-            {
-                continue;
-            }
-            if edge.crosses(other) {
-                let intersection = edge.crossing_point(other);
-                let point = intersection.as_vec2().as_dvec2();
-                if !valid_coordinate(point) {
-                    return Err(NavBake2dError::ConstraintPrecision);
-                }
-                add_split(edge, point)?;
-                add_split(other, point)?;
-            } else {
-                // Endpoints split T-junctions and collinear shared segments into identical edges.
-                for (segment, adjacent) in [(edge, other), (other, edge)] {
-                    for point in [adjacent.start, adjacent.end] {
-                        if segment.contains(point) {
-                            add_split(segment, point)?;
-                        }
-                    }
-                }
-            }
-        }
-    }
-
-    for (contour, splits) in contours.iter_mut().zip(splits) {
-        let mut vertices = Vec::new();
-        for ([start, end], splits) in contour.sides().zip(splits) {
-            vertices.push(start);
-            let first_split = vertices.len();
-            vertices.extend(
-                splits
-                    .into_iter()
-                    .map(|key| vertex_from_key(key).as_dvec2()),
-            );
-            vertices[first_split..].sort_by(|a, b| {
-                let along = |point: DVec2| (point - start).dot(end - start);
-                along(*a).total_cmp(&along(*b))
-            });
-        }
-        contour.vertices = vertices;
     }
     Ok(())
 }

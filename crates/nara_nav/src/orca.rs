@@ -14,6 +14,9 @@ use crate::tiled::shape::WorldShape;
 pub(crate) struct Intent {
     pub(crate) desired: DVec2,
     pub(crate) priority: u8,
+    pub(crate) max_speed: f64,
+    pub(crate) layers: u32,
+    pub(crate) mask: u32,
     pub(crate) neighbor_distance: f64,
     pub(crate) time_horizon: f64,
 }
@@ -148,22 +151,23 @@ pub(crate) struct OrcaScratch {
     neighbors: Vec<usize>,
     #[cfg(feature = "3d")]
     nearby: Vec<ShapeBody>,
-    agents: Vec<AvoidAgentInput>,
+    peers: Vec<AvoidNeighbor>,
     passive: Vec<PassiveObstacle>,
     walls: Vec<WallSegment>,
     #[cfg(feature = "2d")]
     raw2: Vec<hodox::NavWallSegment2d>,
     #[cfg(feature = "3d")]
     raw3: Vec<hodox::NavWallSegment3d>,
-    outputs: Vec<AvoidOutcome>,
+    #[cfg(test)]
+    input: Option<AvoidAgentInput>,
     scratch: AvoidScratch,
     capacity: [usize; 3],
     pub infeasible: usize,
 }
 use hodox::{SurfacePoint, verim::DVec3};
 use hodox_avoid::{
-    AvoidAgentId, AvoidAgentInput, AvoidOptions, AvoidOutcome, AvoidParams, AvoidScratch,
-    PassiveObstacle, WallClearanceConvention, WallSegment, verim::Vec2,
+    AvoidAgentId, AvoidAgentInput, AvoidNeighbor, AvoidOutcome, AvoidScratch, PassiveObstacle,
+    WallClearanceConvention, WallSegment, verim::Vec2,
 };
 fn narrow(p: DVec2) -> Vec2 {
     Vec2::new(p.x as f32, p.y as f32)
@@ -204,13 +208,6 @@ fn collect<V: SurfacePoint>(
     }
     true
 }
-// Keep f32 complement rounding in the owner's frame. Even two reciprocal
-// neighbors can disagree by one ULP on a shared batch responsibility.
-fn responsibility(owner: u8, peer: u8, lower_id: bool) -> f32 {
-    let share = (f32::from(peer) + 1.) / (f32::from(peer) + f32::from(owner) + 2.);
-    if lower_id { share } else { 1. - share }
-}
-
 pub(crate) fn avoidance_clearance(
     clearance: hodox::identity::WallClearanceConvention,
 ) -> WallClearanceConvention {
@@ -261,8 +258,6 @@ impl OrcaScratch {
             &mut self.walls,
         )
     }
-    // Each local batch has one output owner. Other peers are read from the
-    // same immutable snapshot, even when their own solve runs on another worker.
     pub(crate) fn solve(
         &mut self,
         body: Body,
@@ -285,6 +280,9 @@ impl OrcaScratch {
             |rank, other| {
                 self.tested += usize::from(other.entity != body.entity);
                 if other.entity != body.entity
+                    && other
+                        .intent
+                        .is_none_or(|peer| peer.layers & intent.mask != 0)
                     && body.height_span.zip(other.height_span).is_none_or(
                         |([base, top], [other_base, other_top])| {
                             base < other_top && other_base < top
@@ -302,26 +300,13 @@ impl OrcaScratch {
         );
         neighbors.sort_unstable();
 
-        self.agents.clear();
+        self.peers.clear();
         self.passive.clear();
         let base = body.height_span.unwrap_or_default()[0];
         let span = |h: Option<[f64; 2]>| h.unwrap_or_default().map(|y| (y - base) as f32);
         let forward = (intent.desired - self.frame_velocity).normalize_or_zero();
         let mut bias = 0_f64;
         let horizon = intent.time_horizon.max(dt);
-        let own_id = crowd.ordered.partition_point(|&i| {
-            let o = crowd.bodies[i];
-            (o.order, o.entity) < (body.order, body.entity)
-        });
-        self.agents.push(AvoidAgentInput {
-            id: AvoidAgentId(own_id as u64),
-            position: Vec2::ZERO,
-            velocity: narrow(body.velocity - self.frame_velocity),
-            preferred_velocity: narrow(preferred),
-            radius: body.radius as f32,
-            max_speed: speed.min(waypoint_speed) as f32,
-            height_span: span(body.height_span),
-        });
         for &rank in neighbors.iter() {
             let other = crowd.bodies[crowd.ordered[rank]];
             let offset = other.position - body.position;
@@ -331,22 +316,27 @@ impl OrcaScratch {
             if closing > 0. && offset.length() < body.radius + other.radius + horizon * closing {
                 bias = bias.max(((forward.dot(towards) - 0.8) * 5.).clamp(0., 1.));
             }
-            if let Some(i) = other
-                .intent
-                .filter(|i| offset.length() <= i.neighbor_distance.max(body.radius + other.radius))
-            {
-                self.agents.push(AvoidAgentInput {
-                    id: AvoidAgentId(rank as u64),
-                    position: narrow(offset),
-                    velocity: narrow(other.velocity - self.frame_velocity),
-                    preferred_velocity: narrow(i.desired - self.frame_velocity),
-                    radius: other.radius as f32,
-                    max_speed: (i.desired - self.frame_velocity)
-                        .length()
-                        .max((other.velocity - self.frame_velocity).length())
-                        as f32,
-                    height_span: span(other.height_span),
-                });
+            if let Some(i) = other.intent {
+                // A peer outside its own search radius cannot reciprocate.
+                let mask = if offset.length() <= i.neighbor_distance.max(body.radius + other.radius)
+                {
+                    i.mask
+                } else {
+                    0
+                };
+                self.peers.push(
+                    AvoidNeighbor::new(
+                        AvoidAgentId(2 * rank as u64 + 2),
+                        narrow(offset),
+                        other.radius as f32,
+                        i.max_speed as f32,
+                        i.time_horizon.max(dt) as f32,
+                    )
+                    .velocity(narrow(other.velocity - self.frame_velocity))
+                    .height_span(span(other.height_span))
+                    .priority(i.priority)
+                    .avoidance_layers(i.layers, mask),
+                );
             } else {
                 self.passive.push(PassiveObstacle {
                     position: narrow(offset),
@@ -399,62 +389,67 @@ impl OrcaScratch {
                 }
             }
         }
-        self.agents[0].preferred_velocity = narrow(desired);
-        let needed = [self.agents.len(), self.passive.len(), self.walls.len()];
+        // Even IDs identify snapshot peers. The odd owner ID also works for
+        // external solves whose owner is absent from the snapshot.
+        let rank = crowd.ordered.partition_point(|&i| {
+            let o = crowd.bodies[i];
+            (o.order, o.entity) < (body.order, body.entity)
+        });
+        let wall_horizon = if preferred.length() > 0. {
+            (waypoint_speed * dt / preferred.length()).clamp(dt, horizon)
+        } else {
+            horizon
+        };
+        let mut owner = AvoidAgentInput::new(
+            AvoidAgentId(2 * rank as u64 + 1),
+            Vec2::ZERO,
+            body.radius as f32,
+            speed as f32,
+            horizon as f32,
+        )
+        .velocity(narrow(body.velocity - self.frame_velocity))
+        .height_span(span(body.height_span))
+        .priority(intent.priority)
+        .avoidance_group(intent.layers)
+        .avoidance_mask(intent.mask)
+        .preferred_velocity(narrow(desired))
+        .speed_limit(speed.min(waypoint_speed) as f32)
+        .wall_horizon(wall_horizon as f32);
+        #[cfg(test)]
+        {
+            self.input = Some(owner);
+        }
+        let needed = [self.peers.len(), self.passive.len(), self.walls.len()];
         if (0..3).any(|i| self.capacity[i] < needed[i]) {
             self.capacity =
                 std::array::from_fn(|i| self.capacity[i].max(needed[i].next_power_of_two()));
             let [agents, obstacles, walls] = self.capacity;
-            self.scratch = AvoidScratch::with_batch_capacities(agents, obstacles, walls);
+            self.scratch = AvoidScratch::with_capacity(agents, obstacles, walls);
         }
-        self.outputs
-            .resize(self.agents.len(), AvoidOutcome::Feasible(Vec2::ZERO));
-        let responsibility = if neighbors.len() == 1
-            && let Some(other) = crowd.bodies[crowd.ordered[neighbors[0]]].intent
-        {
-            responsibility(intent.priority, other.priority, own_id <= neighbors[0])
-        } else {
-            0.5
-        };
-        let options = AvoidOptions {
-            time_step: dt as f32,
-            responsibility,
-            waypoint_horizon: if preferred.length() > 0. {
-                (waypoint_speed * dt / preferred.length()).clamp(dt, horizon) as f32
-            } else {
-                0.
-            },
-        };
-        // N mutually visible owners submit N² members and discard N(N-1)
-        // peer outputs before retries. Wall bias order, relative coordinates and
-        // the owner speed cap also belong to this exact solve context.
         self.work.submitted_agents += 1;
         loop {
-            self.work.hodox_batch_members += self.agents.len();
+            self.work.owner_solves += 1;
+            self.work.submitted_neighbors += self.peers.len();
             self.work.submitted_walls += self.walls.len();
-            if hodox_avoid::solve_orca_batch_with_options(
-                &self.agents,
+            let Ok(outcome) = hodox_avoid::solve_orca_agent(
+                &owner,
+                &self.peers,
                 &self.passive,
                 &self.walls,
-                AvoidParams::new(horizon as f32),
-                options,
+                dt as f32,
                 &mut self.scratch,
-                &mut self.outputs,
-            )
-            .is_err()
-            {
+            ) else {
                 return DVec2::ZERO;
-            }
-            self.work.discarded_outputs += self.agents.len() - 1;
-            let v = match self.outputs[0] {
+            };
+            let v = match outcome {
                 AvoidOutcome::Feasible(v) => v,
                 AvoidOutcome::Infeasible {
                     fallback,
                     violation,
                 } => {
-                    if self.agents[0].max_speed < speed as f32 {
+                    if owner.speed_limit < speed as f32 {
                         self.work.retries += 1;
-                        self.agents[0].max_speed = speed as f32;
+                        owner.speed_limit = speed as f32;
                         continue;
                     }
                     self.infeasible += usize::from(violation > 0.);
@@ -483,6 +478,9 @@ mod tests {
             radius: 0.25,
             height_span: Some([12., 14.]),
             intent: Some(Intent {
+                max_speed: 1.,
+                layers: 1,
+                mask: u32::MAX,
                 desired: DVec2::Y,
                 priority,
                 neighbor_distance: 2.,
@@ -537,8 +535,8 @@ mod tests {
                 .map(|&b| run(&mut solver, b, &crowd, 1.))
                 .collect();
             assert_eq!(solver.work.submitted_agents, n);
-            assert_eq!(solver.work.hodox_batch_members, n + 2 * (n / 2));
-            assert_eq!(solver.work.discarded_outputs, 2 * (n / 2));
+            assert_eq!(solver.work.owner_solves, n);
+            assert_eq!(solver.work.submitted_neighbors, 2 * (n / 2));
             assert_eq!(solver.work.retries, 0);
             // Force the independent full-snapshot candidate path for every owner.
             crowd.width = 0.;
@@ -548,17 +546,17 @@ mod tests {
                     ..Default::default()
                 };
                 assert_eq!(actual[i], run(&mut solo, b, &crowd, 1.), "n={n}, owner={i}");
-                assert_eq!(solo.agents[0].velocity, narrow(-frame));
-                if solo.agents.len() > 1 {
-                    assert_eq!(solo.agents[0].max_speed, 1.);
-                    assert_eq!(solo.agents[1].max_speed, (DVec2::Y - frame).length() as f32);
+                assert_eq!(solo.input.unwrap().agent.velocity, narrow(-frame));
+                if !solo.peers.is_empty() {
+                    assert_eq!(solo.input.unwrap().agent.max_speed, 1.);
+                    assert_eq!(solo.peers[0].max_speed, 1.);
                 }
             }
         }
     }
 
     #[test]
-    fn dense_group_counts_every_peer_output() {
+    fn dense_group_solves_only_owners_and_submits_all_neighbors() {
         let mut world = World::new();
         let mut crowd = Crowd::default();
         for i in 0..32 {
@@ -572,15 +570,27 @@ mod tests {
             run(&mut solver, b, &crowd, 1.);
         }
         assert_eq!(solver.work.submitted_agents, 32);
-        assert_eq!(solver.work.hodox_batch_members, 1024);
-        assert_eq!(solver.work.discarded_outputs, 992);
+        assert_eq!(solver.work.owner_solves, 32);
+        assert_eq!(solver.work.submitted_neighbors, 992);
         assert_eq!(solver.work.retries, 0);
     }
 
     #[test]
-    fn asymmetric_responsibility_is_not_a_shared_batch_option() {
-        assert_eq!(responsibility(1, 0, true).to_bits(), 0x3eaaaaab);
-        assert_eq!(responsibility(0, 1, false).to_bits(), 0x3eaaaaaa);
+    fn asymmetric_layers_and_priorities_reach_the_owner_solve() {
+        let mut world = World::new();
+        let mut crowd = Crowd::default();
+        let owner = participant(world.spawn_empty().id(), 0., 255);
+        let mut peer = participant(world.spawn_empty().id(), 0.25, 7);
+        peer.intent.as_mut().unwrap().mask = 0;
+        crowd.bodies.extend([owner, peer]);
+        crowd.rebuild();
+        let mut solver = OrcaScratch::default();
+        run(&mut solver, owner, &crowd, 1.);
+        assert_eq!(solver.input.unwrap().agent.priority, 255);
+        assert_eq!(solver.peers[0].priority, 7);
+        assert_eq!(solver.peers[0].avoidance_mask, 0);
+        run(&mut solver, peer, &crowd, 1.);
+        assert!(solver.peers.is_empty());
     }
 
     #[test]
@@ -607,7 +617,7 @@ mod tests {
                 run(&mut solver, body, &crowd, 1.),
                 run(&mut fresh, body, &crowd, 1.)
             );
-            let v = solver.agents[0].preferred_velocity;
+            let v = solver.input.unwrap().preferred_velocity;
             inputs.push([v.x, v.y].map(f32::to_bits));
             solver.walls.reverse();
         }
@@ -623,7 +633,7 @@ mod tests {
         assert_eq!(
             (
                 solver.work.submitted_agents,
-                solver.work.hodox_batch_members,
+                solver.work.owner_solves,
                 solver.work.retries,
                 solver.work.submitted_walls
             ),
@@ -653,7 +663,7 @@ mod tests {
             .unwrap()
             .with_edge_clearance(0, 0, Clearance::ErodedAgentCenter)
             .unwrap();
-            tx.mount_tile(TileCoord(i, 0), tile.into());
+            tx.mount_tile(TileCoord(i, 0), tile);
         }
         nav.commit(tx).unwrap();
         let entity = World::new().spawn_empty().id();
@@ -709,6 +719,9 @@ mod tests {
                 radius: if i % 8 == 0 { 2. } else { 0.25 },
                 height_span: Some([f64::from(i % 3), f64::from(i % 3) + 1.5]),
                 intent: Some(Intent {
+                    max_speed: 1.,
+                    layers: 1,
+                    mask: u32::MAX,
                     desired: DVec2::X,
                     priority: 1,
                     neighbor_distance: f64::from(i % 5),
@@ -778,6 +791,9 @@ mod tests {
                 radius: 0.25,
                 height_span: None,
                 intent: Some(Intent {
+                    max_speed: 1.,
+                    layers: 1,
+                    mask: u32::MAX,
                     desired: DVec2::X,
                     priority: 0,
                     neighbor_distance: 1.,
@@ -826,6 +842,9 @@ mod tests {
             radius: 0.25,
             height_span: None,
             intent: Some(Intent {
+                max_speed: 1.,
+                layers: 1,
+                mask: u32::MAX,
                 desired: DVec2::X,
                 priority: 0,
                 neighbor_distance: 32.0,

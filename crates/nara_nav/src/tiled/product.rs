@@ -760,7 +760,10 @@ impl TiledNavMesh3d {
                     view.tile_owner(c.into()).unwrap_or(owner)
                 };
                 if input.variants.is_empty() {
-                    tx.mount_tile_owned(c.into(), product.tile.clone(), id);
+                    tx.mount_tile(
+                        c.into(),
+                        hodox::TilePackage3d::new(product.tile.clone()).with_owner(id),
+                    );
                 } else {
                     let mut package = hodox::TilePackage3d::new(product.tile.clone());
                     package.owner = Some(id);
@@ -769,7 +772,7 @@ impl TiledNavMesh3d {
                             .variants
                             .insert(key, alternative.product(c, &lookup, profile)?.tile);
                     }
-                    tx.mount_tile_package(c.into(), package);
+                    tx.mount_tile(c.into(), package);
                     if !pending.contains_key(&c)
                         && let Some(selected) = view.tile_variant(c.into())
                     {

@@ -357,7 +357,7 @@ impl TiledNavMesh3d {
                 .carve_with_limits(self.carve_budget.0, self.carve_budget.1)
         {
             for publication in report.publications {
-                for coord in publication.changes.tiles {
+                for coord in publication.changes.static_tiles() {
                     self.record_surface_change(coord.into());
                 }
             }

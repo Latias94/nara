@@ -287,35 +287,35 @@ impl TiledNavMesh3d {
         let mut revisions = Vec::new();
         let mut faces = Vec::new();
         let mut landings = Vec::new();
-        let mut seen = std::collections::BTreeSet::new();
-        for key in path.corridor.surfaces() {
-            let coord = NavTileCoord::from(key.tile);
+        for ((_, coord), _) in path.corridor.tile_keys() {
+            let coord = NavTileCoord::from(coord);
             let tile = self.tile(coord).ok_or(Invalidated)?;
             if let Some(w) = &mut watch {
                 w.visit(coord);
             }
-            if seen.insert(coord) {
-                revisions.push(NavTileRevision {
-                    coord,
-                    generation: tile.generation,
-                });
+            revisions.push(NavTileRevision {
+                coord,
+                generation: tile.generation,
+            });
+        }
+        {
+            let mut crossings = path.corridor.link_crossings().peekable();
+            for key in path.corridor.surfaces() {
+                let coord = NavTileCoord::from(key.tile);
+                let tile = self.tile(coord).ok_or(Invalidated)?;
+                if let Some(marker) = path.links().get(landings.len())
+                    && crossings.next_if(|crossing| crossing.to == key).is_some()
+                {
+                    landings.push((marker.start_index + 1, faces.len()));
+                }
+                faces.push((
+                    FaceId {
+                        tile: coord,
+                        triangle: view.resolve_surface(key).ok_or(Invalidated)?.face,
+                    },
+                    tile.publication,
+                ));
             }
-            if let Some(marker) = path.links().get(landings.len())
-                && let Some(link) = view.link(self.runtime.ids[&marker.id])
-                && key == link.faces[usize::from(!marker.reverse)]
-            {
-                landings.push((marker.start_index + 1, faces.len()));
-            }
-            faces.push((
-                FaceId {
-                    tile: coord,
-                    triangle: view
-                        .tile(key.tile)
-                        .and_then(|t| t.resolve_face(key))
-                        .ok_or(Invalidated)?,
-                },
-                tile.publication,
-            ));
         }
         path.set_tiles(revisions, TiledCorridor { faces, landings });
         Ok(path)
@@ -368,7 +368,7 @@ impl TiledNavMesh3d {
                     point: self.local_point(from_h(ray.position)),
                     t: ray.t as f32,
                     tile: k.tile.into(),
-                    triangle: view.tile(k.tile).unwrap().resolve_face(k).unwrap(),
+                    triangle: view.resolve_surface(k).unwrap().face,
                 })
             }
         }
@@ -456,9 +456,8 @@ impl TiledNavMesh3d {
         }
         let location = hodox::SurfaceLocation3d { key, point };
         let start_hit = view.query().validate_location(location, f).or_else(|| {
-            let tile = view.tile(key.tile)?;
-            let i = tile.resolve_face(key)?;
-            let y = tile.height_at(i, point.x, point.z)?;
+            let surface = view.resolve_surface(key)?;
+            let y = surface.tile.height_at(surface.face, point.x, point.z)?;
             view.query().validate_location(
                 hodox::SurfaceLocation3d {
                     key,
@@ -561,12 +560,7 @@ impl TiledNavMesh3d {
         }?;
         let face = FaceId {
             tile: hit.key.tile.into(),
-            triangle: self
-                .runtime
-                .world
-                .view()
-                .tile(hit.key.tile)?
-                .resolve_face(hit.key)?,
+            triangle: self.runtime.world.view().resolve_surface(hit.key)?.face,
         };
         self.walkable(face, filter).then_some(Projection {
             position: from_h(hit.point),
