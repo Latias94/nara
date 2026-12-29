@@ -1,6 +1,11 @@
 import package::pbr::cluster_grid::{ClusterView,cluster_cell};
 import package::core::math::unit;
-import package::pbr::froxel_lut::nara_surface_sample_fog;
+import package::pbr::froxel_lut::{
+    nara_surface_froxel_bilerp,
+    nara_surface_froxel_combine,
+    nara_surface_froxel_coords,
+    nara_surface_skip_froxel,
+};
 
 // Read-only projections of stock ViewData and LightData. Keep the stock
 // buffer strides without importing material-only WESL feature switches.
@@ -49,6 +54,32 @@ fn vfx_fog_depth(clip: mat4x4f, relative: vec3f) -> f32 {
     return dot(relative,axis);
 }
 
+fn vfx_froxel_boundary(low: vec2i, high: vec2i, f: vec2f, slice: i32) -> vec4f {
+    return nara_surface_froxel_bilerp(
+        textureLoad(scene_froxels, vec3i(low, slice)),
+        textureLoad(scene_froxels, vec3i(high.x, low.y, slice)),
+        textureLoad(scene_froxels, vec3i(low.x, high.y, slice)),
+        textureLoad(scene_froxels, vec3i(high, slice)),
+        f,
+    );
+}
+
+fn vfx_sample_froxel_fog(uv: vec2f, depth: f32, range: vec4f) -> vec4f {
+    if nara_surface_skip_froxel(range, depth) {
+        return vec4f(0.0, 0.0, 0.0, 1.0);
+    }
+    let coords = nara_surface_froxel_coords(textureDimensions(scene_froxels), uv, depth, range);
+    let back = vfx_froxel_boundary(coords.low, coords.high, coords.frac, coords.slice);
+    if coords.distance >= range.y {
+        return vec4f(back.rgb, exp(-back.a));
+    }
+    var front = vec4f(0.0);
+    if coords.slice > 0 {
+        front = vfx_froxel_boundary(coords.low, coords.high, coords.frac, coords.slice - 1);
+    }
+    return nara_surface_froxel_combine(front, back, coords, range);
+}
+
 fn lit_vfx(pixel: vec2f, relative: vec3f, normal: vec3f, rgb: vec3f, additive: bool) -> vec3f {
     let n = normal * inverseSqrt(max(dot(normal,normal),1e-16));
     var irradiance = scene.ambient.rgb;
@@ -67,6 +98,6 @@ fn lit_vfx(pixel: vec2f, relative: vec3f, normal: vec3f, rgb: vec3f, additive: b
         }
     }
     let uv = (pixel-surface.viewport.xy)/surface.viewport.zw;
-    let fog = nara_surface_sample_fog(scene_froxels,uv,vfx_fog_depth(scene.transforms[0],relative),surface.fog_range);
+    let fog = vfx_sample_froxel_fog(uv,vfx_fog_depth(scene.transforms[0],relative),surface.fog_range);
     return rgb * irradiance * fog.a + select(fog.rgb,vec3f(0.),additive);
 }

@@ -6,6 +6,8 @@ mod asset;
 pub mod combat_fx;
 #[cfg(feature = "material")]
 mod declaration;
+#[cfg(feature = "wgpu")]
+pub(crate) use declaration::MAX_MATERIAL_TEXTURES;
 #[cfg(feature = "material")]
 mod library;
 #[cfg(feature = "runtime")]

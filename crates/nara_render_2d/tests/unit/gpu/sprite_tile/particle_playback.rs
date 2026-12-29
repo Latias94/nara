@@ -275,3 +275,80 @@ fn discarded_target_releases_a_paused_reset_for_the_next_target() {
     assert!(params.bursts());
     assert_eq!(params.immediate_burst(), 0);
 }
+
+#[test]
+fn evicted_manual_burst_waits_for_an_eligible_pose() {
+    for resume in [3, 66] {
+        let mut playback = Playback::default();
+        let settings = GpuParticleEmitter2d {
+            initial_burst: 0,
+            ..Default::default()
+        };
+        for frame in 1..=resume.max(65) {
+            let valid = frame == 1 || frame >= resume;
+            playback.enqueue(
+                (time(frame), 0),
+                &settings,
+                valid.then_some(Affine2::IDENTITY),
+                if frame == 1 { 7 } else { 0 },
+            );
+        }
+        let mut uniforms = Vec::new();
+        playback.plan(Some(66), 0, &mut uniforms).unwrap();
+        assert_eq!(uniforms[0].immediate_burst(), 7);
+        assert_eq!(
+            uniforms
+                .iter()
+                .map(SimulationParams::immediate_burst)
+                .sum::<u32>(),
+            7
+        );
+    }
+}
+
+#[test]
+fn rebases_retain_only_pending_origin_boundaries() {
+    let mut playback = Playback::default();
+    for origin in 0..4096 {
+        if origin % 512 == 0 {
+            playback.enqueue(
+                (time(origin + 1), origin),
+                &Default::default(),
+                Some(Affine2::IDENTITY),
+                0,
+            );
+        }
+        playback.rebase(origin + 1, [1.0, -1.0]);
+        assert!(playback.shifts.len() <= playback.pending.len() + 1);
+    }
+    for run in &playback.pending {
+        let distance = (4096 - run.origin) as f64;
+        assert_eq!(
+            shift_between(&playback.shifts, run.origin, 4096),
+            [distance, -distance]
+        );
+    }
+}
+
+#[test]
+fn particle_limits_reject_missing_capabilities_before_gpu_creation() {
+    use super::super::ParticleLimits;
+    use wgpu::DownlevelFlags as F;
+    let flags = F::VERTEX_STORAGE | F::INDIRECT_EXECUTION;
+    let mut limits = wgpu::Limits::default();
+    let check =
+        |compute, flags, limits: &wgpu::Limits| ParticleLimits::admit(compute, flags, limits, 512);
+    assert!(check(true, flags, &limits).is_ok());
+    assert!(check(false, flags, &limits).is_err());
+    for partial in [F::VERTEX_STORAGE, F::INDIRECT_EXECUTION] {
+        assert!(check(true, partial, &limits).is_err());
+    }
+    limits.max_storage_buffers_per_shader_stage = 3;
+    assert!(check(true, flags, &limits).is_err());
+    limits.max_storage_buffers_per_shader_stage = 4;
+    limits.max_storage_buffer_binding_size = 512 * 32 - 1;
+    assert!(check(true, flags, &limits).is_err());
+    limits.max_storage_buffer_binding_size += 1;
+    limits.max_compute_workgroups_per_dimension = 1;
+    assert!(check(true, flags, &limits).is_err());
+}

@@ -47,6 +47,11 @@ const PERSPECTIVE: CameraProjection = CameraProjection::Perspective {
 fn fixture() -> OffscreenRunnerBuilder {
     let (backends, expected) = match std::env::var("WGPU_BACKEND").as_deref() {
         Ok("dx12") => (wgpu::Backends::DX12, wgpu::Backend::Dx12),
+        Ok("metal") => (wgpu::Backends::METAL, wgpu::Backend::Metal),
+        Ok("vulkan") => (wgpu::Backends::VULKAN, wgpu::Backend::Vulkan),
+        #[cfg(target_os = "macos")]
+        _ => (wgpu::Backends::METAL, wgpu::Backend::Metal),
+        #[cfg(not(target_os = "macos"))]
         _ => (wgpu::Backends::VULKAN, wgpu::Backend::Vulkan),
     };
     let gpu = OffscreenRunner::request_gpu(Some(backends), None).unwrap();
@@ -2150,4 +2155,119 @@ fn depth_of_field_tilt_shift_band_and_cutout_are_sharp() {
         frame(&mut runner);
     }
     assert_steady(&frame(&mut runner));
+}
+
+#[test]
+#[ignore = "requires a native WGPU adapter"]
+fn ssr_reflects_dark_hits_and_preserves_msaa_samples() {
+    use nara_render_3d::{ProceduralSky, Skybox};
+    let mut builder = fixture();
+    let primary = builder.primary_image();
+    let world = builder.app_mut().world_mut().unwrap();
+    let reference = image(world, EXTENT);
+    let pose = ssr_camera_pose();
+    for target in [primary, reference] {
+        let mut camera = camera(target, PERSPECTIVE);
+        camera.pbr_mut().unwrap().msaa = MsaaSamples::X4;
+        let mut entity = world.spawn((
+            camera,
+            pose,
+            HdrSettings::linear(),
+            Skybox {
+                procedural: Some(ProceduralSky {
+                    zenith: Color::WHITE,
+                    horizon: Color::WHITE,
+                    ground: Color::WHITE,
+                }),
+                ..Default::default()
+            },
+        ));
+        if target == primary {
+            entity.insert(ssr_settings());
+        }
+    }
+    let unlit = |base_color, alpha_mode| {
+        StandardMaterial::from_asset(std::sync::Arc::new(
+            Material3dAsset::new(Material3dDescriptor {
+                shading_model: ShadingModel3d::Unlit,
+                base_color,
+                alpha_mode,
+                ..Default::default()
+            })
+            .unwrap(),
+        ))
+    };
+    world.spawn((
+        floor_mesh(),
+        Transform::from_translation(Vec3::new(0., 0., -5.)),
+        glossy(),
+    ));
+    world.spawn(cuboid(
+        Vec3::new(1.25, 1.45, 0.65),
+        Vec3::new(0., 0.99, -4.7),
+        unlit(Color::BLACK, AlphaMode::Opaque),
+    ));
+    // An opaque red diagonal occludes a blue blend draw against white sky.
+    // Broadcasting the average makes the surviving red samples leak white.
+    for (z, size, color, alpha, angle) in [
+        (1., 0.16, Color::rgb(1., 0., 0.), AlphaMode::Opaque, 0.47),
+        (
+            1.3,
+            0.34,
+            Color::rgb(0., 0., 1.),
+            AlphaMode::Blend(BlendMode::Premultiplied),
+            0.,
+        ),
+    ] {
+        let position = pose.translation + pose.rotation * (Vec3::new(-0.43, 0.28, -1.) * z);
+        let (mesh, mut transform, material) = cuboid(
+            Vec3::new(size * z, size * z, 0.002),
+            position,
+            unlit(color, alpha),
+        );
+        transform.rotation = pose.rotation * Quat::from_rotation_z(angle);
+        world.spawn((mesh, transform, material));
+    }
+    let mut runner = builder.start().unwrap();
+    for index in 0..8 {
+        let result = frame(&mut runner);
+        let passes = result.report.pass_ids(RenderFrameTarget::Image(primary));
+        assert!(passes.contains(&PassId("3d.ssr_msaa_delta")), "{passes:?}");
+        assert!(!passes.contains(&PassId("3d.ssr_msaa_seed")));
+        let on = Pixels::read(&runner, &result, primary);
+        let off = Pixels::read(&runner, &result, reference);
+        if index < 4 {
+            continue;
+        }
+        assert_no_allocations(&result);
+        let mut edges = 0;
+        for y in 8..55 {
+            for x in 8..65 {
+                let expected = off.at(x, y);
+                if expected[0] > 50 && expected[2] > 50 && expected[1] < 4 {
+                    edges += 1;
+                    let actual = on.at(x, y);
+                    assert!(
+                        actual
+                            .into_iter()
+                            .zip(expected)
+                            .all(|(a, b)| a.abs_diff(b) <= 3),
+                        "edge ({x},{y}) {actual:?} vs {expected:?}"
+                    );
+                }
+            }
+        }
+        assert!(edges > 16, "missing partially covered diagonal ({edges})");
+        let dark_hits = (80..137)
+            .flat_map(|y| (60..132).map(move |x| (x, y)))
+            .filter(|&(x, y)| {
+                let before = off.at(x, y)[0];
+                before > 110 && on.at(x, y)[0].saturating_add(35) < before
+            })
+            .count();
+        assert!(
+            dark_hits > 40,
+            "dark reflected object must replace sky IBL ({dark_hits})"
+        );
+    }
 }

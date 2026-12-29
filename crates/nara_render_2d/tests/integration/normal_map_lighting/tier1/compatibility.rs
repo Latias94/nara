@@ -15,7 +15,7 @@ use super::{
 };
 
 #[test]
-#[ignore = "requires a native Vulkan adapter"]
+#[ignore = "requires a native WGPU adapter"]
 fn stock_light_and_shadow_literals_keep_their_pixels_with_default_companions() {
     let (mut app, image, camera) = scene(Color::rgb(0.06, 0.06, 0.06));
     let world = app.world_mut().unwrap();
@@ -97,7 +97,7 @@ fn stock_light_and_shadow_literals_keep_their_pixels_with_default_companions() {
 }
 
 #[test]
-#[ignore = "requires a native Vulkan adapter"]
+#[ignore = "requires a native WGPU adapter"]
 fn forced_no_compute_shares_32_local_slots_and_keeps_four_directionals() {
     let (mut app, image, camera) = scene(Color::BLACK);
     let world = app.world_mut().unwrap();

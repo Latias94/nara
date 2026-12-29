@@ -364,9 +364,38 @@ mod native {
             InheritedVisibility::VISIBLE,
         ));
         world.spawn(nara_world_3d::River3d::default());
+        let camera = TestView::orthographic(world.spawn_empty().id(), 32.0);
+        let image = FogRenderTest::image(RenderImage2d::allocate_handle().unwrap(), 32, 32);
+        let viewport = ViewportRect::from_extent(image.extent()).unwrap();
+        let mut views = ExtractedViews::default();
+        views.push(ExtractedView::from_camera(
+            camera.id,
+            camera.camera,
+            RenderLayers::DEFAULT.mask(),
+            RenderTarget::Image(image.image()),
+            viewport,
+            camera
+                .projection
+                .view_mapping(nara_core::Mat4::from_translation(Vec3::Z * 8.0), viewport)
+                .unwrap(),
+            0,
+            Some(Color::BLACK),
+        ));
+        let frame = nara_render_core::build_image_render_frame_packet(
+            RenderFrameSourceGeneration::try_acquire().unwrap(),
+            0,
+            &views,
+            image,
+        )
+        .unwrap()
+        .unwrap();
         let instance = || {
             wgpu::Instance::new(wgpu::InstanceDescriptor {
-                backends: wgpu::Backends::VULKAN,
+                backends: if cfg!(target_os = "macos") {
+                    wgpu::Backends::METAL
+                } else {
+                    wgpu::Backends::VULKAN
+                },
                 ..wgpu::InstanceDescriptor::new_without_display_handle_from_env()
             })
         };
@@ -396,10 +425,10 @@ mod native {
                 (&mut clouds, 7),
                 (&mut water, 10),
             ] {
+                feature.extract(&world, &[&frame]);
                 let mut recipes = Vec::new();
                 for sample_count in [1, 4] {
-                    feature.collect_pso_recipes_for_world(
-                        &world,
+                    feature.collect_pso_recipes(
                         &EffectPsoView3d {
                             color_format: wgpu::TextureFormat::Rgba16Float,
                             depth_format: Some(wgpu::TextureFormat::Depth32Float),
@@ -559,14 +588,25 @@ mod native {
         fn new(width: u32, height: u32) -> Self {
             let gpu = GpuContext::request(
                 wgpu::Instance::new(wgpu::InstanceDescriptor {
-                    backends: wgpu::Backends::VULKAN,
+                    backends: if cfg!(target_os = "macos") {
+                        wgpu::Backends::METAL
+                    } else {
+                        wgpu::Backends::VULKAN
+                    },
                     ..wgpu::InstanceDescriptor::new_without_display_handle_from_env()
                 }),
                 None,
             )
             .expect("native Vulkan adapter");
             let info = gpu.adapter().get_info();
-            assert_eq!(info.backend, wgpu::Backend::Vulkan);
+            assert_eq!(
+                info.backend,
+                if cfg!(target_os = "macos") {
+                    wgpu::Backend::Metal
+                } else {
+                    wgpu::Backend::Vulkan
+                }
+            );
             eprintln!("Froxel fog adapter: {} ({:?})", info.name, info.backend);
             let mut renderer = Renderer::new(gpu.clone());
             let mut pass = Gpu3dPass::default();

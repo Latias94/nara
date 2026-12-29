@@ -19,6 +19,25 @@ use crate::{
 use super::scratch::{BatchKey, append_batches};
 use super::*;
 
+#[derive(Default)]
+struct BatchFixture {
+    state: crate::gpu::scene::SceneWorld,
+    target: crate::gpu::scene::CapturedScene,
+}
+
+impl BatchFixture {
+    fn capture(&mut self, world: &World, frame: &RenderFramePacket, outlines: bool) -> Scene<'_> {
+        self.state.capture(
+            &mut self.target,
+            world,
+            frame,
+            outlines,
+            &crate::gpu::LodViews::default(),
+        );
+        self.state.view(&self.target)
+    }
+}
+
 #[test]
 fn static_groups_batch_across_gaps_and_other_draws_keep_their_order() {
     let mut indices = vec![42];
@@ -81,8 +100,8 @@ fn steady_state_does_not_rebatch_for_a_frustum_culled_custom_material() {
         GlobalTransform::from_transform(Transform::from_translation(Vec3::X * 50.0)),
     ));
     let frame = batch_frame(&mut world);
-    let mut scene = Scene::default();
-    scene.capture(&world, &frame, false, &crate::gpu::LodViews::default());
+    let mut fixture = BatchFixture::default();
+    let scene = fixture.capture(&world, &frame, false);
     assert_eq!(scene.instances.draws.len(), 2);
     let mut draws = ViewDraws::default();
     for _ in 0..2 {
@@ -99,6 +118,58 @@ fn steady_state_does_not_rebatch_for_a_frustum_culled_custom_material() {
         });
         assert_eq!(selections.get(), 1, "only the visible material is checked");
     }
+}
+
+#[test]
+#[cfg(feature = "shader-reflect")]
+fn frozen_resource_plan_survives_material_rebatch() {
+    use crate::gpu::schedule::{RasterSteps, chains::ChainInputs};
+    let mut world = World::new();
+    let mesh = geometry::quad(Vec2::ONE).unwrap();
+    let custom = ShaderMaterial3d::from_wgsl(
+        "fn lighting_custom(input: LightingCustomInput) -> vec3f {return input.shaded_color;}",
+    )
+    .unwrap();
+    for _ in 0..3 {
+        world.spawn((Mesh3d::from_mesh(mesh.clone()), custom.clone()));
+    }
+    let frame = batch_frame(&mut world);
+    let mut fixture = BatchFixture::default();
+    let scene = fixture.capture(&world, &frame, false);
+    let mut draws = ViewDraws::default();
+    draws.prepare(&scene, &frame, None, 0.0);
+    let view = &frame.views()[0];
+    let plan = |draws: &ViewDraws| {
+        let batches = draws.view(view.id).unwrap();
+        ChainInputs {
+            extent: view.viewport.extent(),
+            format: wgpu::TextureFormat::Rgba16Float,
+            samples: crate::MsaaSamples::Off,
+            transient_saves_memory: false,
+            seed_prior: false,
+            steps: RasterSteps {
+                sorted: batches.has_sorted(),
+                shading_normals: !batches.all_opaque().is_empty(),
+                ..Default::default()
+            },
+            wants_scene_color: batches.uses_scene_color,
+            needs_screen_depth: false,
+            needs_final_depth: true,
+            prior_depth: false,
+            surface_depth: true,
+            opaque_history: false,
+            feature_needs_opaque_depth: false,
+            fuse_surfaces: true,
+        }
+        .plan()
+    };
+    let frozen = plan(&draws);
+    draws.select_materials(&scene, |_, m| FrameMaterial::Fallback(m.options().tier));
+    draws.select_materials(&scene, |_, m| FrameMaterial::Custom(m.material_gen()));
+    assert!(draws.rebatch_views > 0);
+    assert_eq!(draws.instances.len(), 3);
+    assert_eq!(plan(&draws), frozen);
+    assert!(frozen.mrt.normal);
 }
 
 #[test]
@@ -173,8 +244,8 @@ fn camera_visibility_filters_draws_and_shadow_casters_before_batching() {
     )
     .unwrap()
     .unwrap();
-    let mut scene = Scene::default();
-    scene.capture(&world, &frame, false, &crate::gpu::LodViews::default());
+    let mut fixture = BatchFixture::default();
+    let scene = fixture.capture(&world, &frame, false);
     let mut draws = ViewDraws::default();
     draws.prepare(&scene, &frame, None, 0.0);
     draws.plan_shadows(&scene, frame.views(), [&[]; 4], 128, |_| false);
@@ -280,8 +351,8 @@ fn local_atlas_sharing_compares_effective_caster_lods() {
             lod_distance_scale: scale,
             ..Default::default()
         });
-        let mut scene = Scene::default();
-        scene.capture(&world, &packet, false, &crate::gpu::LodViews::default());
+        let mut fixture = BatchFixture::default();
+        let scene = fixture.capture(&world, &packet, false);
         let mut draws = ViewDraws::default();
         draws.prepare(&scene, &packet, None, 0.0);
         draws.plan_shadows(&scene, packet.views(), [&[]; 4], 4096, |_| false);
@@ -332,8 +403,8 @@ fn feature_only_lighting_updates_transmission_rtt_when_demand_changes() {
             .transmission(0.7)
             .base_color_texture(nara_asset::TextureRef::render_target(image.image())),
     ));
-    let mut scene = Scene::default();
-    scene.capture(&world, &packet, false, &crate::gpu::LodViews::default());
+    let mut fixture = BatchFixture::default();
+    let scene = fixture.capture(&world, &packet, false);
     let features: Vec<Box<dyn RenderFeature3d>> = vec![Box::new(Receiver)];
     let mut draws = ViewDraws::default();
     draws.prepare(&scene, &packet, None, 0.0);
@@ -591,8 +662,8 @@ fn parameterized_batch_admission_and_requests_scale_with_hosts() {
             shadows_enabled: true,
             ..Default::default()
         });
-        let mut scene = Scene::default();
-        scene.capture(&world, &frame, false, &crate::gpu::LodViews::default());
+        let mut fixture = BatchFixture::default();
+        let scene = fixture.capture(&world, &frame, false);
         let mut draws = ViewDraws::default();
         let mut pool = MeshPool::default();
         let mut limits = indirect_limits();
@@ -678,6 +749,7 @@ fn indirect_limits() -> CullLimits {
         &wgpu::Limits::default(),
         wgpu::DownlevelFlags::all(),
         wgpu::TextureUsages::all(),
+        false,
     )
     .unwrap()
 }
@@ -707,8 +779,8 @@ fn indirect_presentation_excludes_subpixel_instances_only_when_enabled() {
     let multi = multi_quads(&[Affine3A::from_scale(Vec3::splat(0.01)), Affine3A::IDENTITY]);
     let revision = multi.instances.revision();
     let host = world.spawn(multi).id();
-    let mut scene = Scene::default();
-    scene.capture(&world, &frame, false, &crate::gpu::LodViews::default());
+    let mut fixture = BatchFixture::default();
+    let scene = fixture.capture(&world, &frame, false);
     let mut draws = ViewDraws::default();
     // Mutating the world after capture must not relabel the old draws.
     world
@@ -748,7 +820,7 @@ fn indirect_presentation_excludes_subpixel_instances_only_when_enabled() {
         presentation.record(
             &frame,
             id,
-            &scene.instances,
+            scene.instances,
             Some((batches, &draws.instances)),
         );
         let mut snapshots = TargetPresentations::default();
@@ -785,8 +857,8 @@ fn subpixel_draws_do_not_reserve_pool_or_lightmap_capacity() {
             ..Default::default()
         },
     ));
-    let mut scene = Scene::default();
-    scene.capture(&world, &frame, false, &crate::gpu::LodViews::default());
+    let mut fixture = BatchFixture::default();
+    let scene = fixture.capture(&world, &frame, false);
     assert!(
         scene
             .instances
@@ -837,8 +909,8 @@ fn indirect_outline_requests_only_sample_visible_host_variants() {
         ))
         .id();
     world.spawn((multi_quads(&[offscreen]), shader, crate::Outline3d::VISIBLE));
-    let mut scene = Scene::default();
-    scene.capture(&world, &frame, true, &crate::gpu::LodViews::default());
+    let mut fixture = BatchFixture::default();
+    let scene = fixture.capture(&world, &frame, true);
     let mut draws = ViewDraws::default();
     draws.prepare(
         &scene,
@@ -884,11 +956,11 @@ fn multi_mesh_dense_runs_obey_layers_winding_and_indirect_budget() {
             layer,
         ))
         .id();
-    let mut scene = Scene::default();
+    let mut fixture = BatchFixture::default();
     let mut draws = ViewDraws::default();
     let mut pool = MeshPool::default();
     let mut prepare = |world: &World, frame: &RenderFramePacket, budget| {
-        scene.capture(world, frame, true, &crate::gpu::LodViews::default());
+        let scene = fixture.capture(world, frame, true);
         let mut limits = indirect_limits();
         limits.instances = budget;
         draws.prepare(
@@ -958,9 +1030,9 @@ fn multi_mesh_dense_bounds_track_sparse_edits_and_swap_removal() {
             crate::StandardMaterial::unlit(Color::WHITE),
         ))
         .id();
-    let mut scene = Scene::default();
+    let mut fixture = BatchFixture::default();
     let mut capture = |world: &World| {
-        scene.capture(world, &frame, true, &crate::gpu::LodViews::default());
+        let scene = fixture.capture(world, &frame, true);
         let (draw, slots) = scene
             .instances
             .host_spans()
@@ -1015,7 +1087,7 @@ fn dense_multi_lod_bounds_are_view_local_after_sparse_transform_updates() {
     let owner = world
         .spawn((multi, crate::StandardMaterial::default()))
         .id();
-    let mut scene = Scene::default();
+    let mut fixture = BatchFixture::default();
     let mut packed = Vec::new();
     for offset in [0., 3., -2.] {
         world
@@ -1030,8 +1102,8 @@ fn dense_multi_lod_bounds_are_view_local_after_sparse_transform_updates() {
                 }],
             )
             .unwrap();
-        scene.instances.begin_extraction();
-        scene.capture(&world, &frame, false, &crate::gpu::LodViews::default());
+        fixture.state.instances.begin_extraction();
+        let scene = fixture.capture(&world, &frame, false);
         let (draw, slots) = scene.instances.host_spans().next().unwrap();
         assert_eq!(draw.multi.unwrap().lod_count, 2);
         assert_eq!(
@@ -1120,8 +1192,8 @@ fn oblique_view_rejects_cascades_before_caster_collection() {
         )
         .unwrap()
         .unwrap();
-        let mut scene = Scene::default();
-        scene.capture(&world, &frame, false, &crate::gpu::LodViews::default());
+        let mut fixture = BatchFixture::default();
+        let scene = fixture.capture(&world, &frame, false);
         let mut draws = ViewDraws::default();
         draws.prepare(&scene, &frame, None, 0.);
         draws.plan_shadows(
@@ -1173,12 +1245,12 @@ fn material_requests_reuse_sets_until_view_or_live_material_changes() {
             crate::Outline3d::VISIBLE,
         ))
         .id();
-    let mut scene = Scene::default();
+    let mut fixture = BatchFixture::default();
     let mut draws = ViewDraws::default();
     let mut requests = MaterialRequests::default();
     let mut update = |world: &World, outlines, cloud| {
-        scene.instances.begin_extraction();
-        scene.capture(world, &frame, outlines, &crate::gpu::LodViews::default());
+        fixture.state.instances.begin_extraction();
+        let scene = fixture.capture(world, &frame, outlines);
         draws.prepare(&scene, &frame, None, 0.);
         let view = draws.view(frame.views()[0].id).unwrap();
         requests.begin();
@@ -1259,11 +1331,16 @@ fn material_request_cache_survives_frame_extraction_and_target_reordering() {
         pass.begin_frame_extraction(&world, &packets, true);
         for packet in packets {
             pass.extract(&world, packet, &|_, _| false);
-            let view = pass.draws.view(packet.views()[0].id).unwrap();
-            let mut cache = pass.target_captures.requests().borrow_mut();
+            let view = pass
+                .target_captures
+                .active()
+                .draws
+                .view(packet.views()[0].id)
+                .unwrap();
+            let mut cache = pass.target_captures.active().material_requests.borrow_mut();
             let main = packet.target() == primary.target();
             cache.capture(
-                &pass.scene,
+                &pass.scene.view(&pass.target_captures.active().scene),
                 view,
                 (
                     wgpu::TextureFormat::Rgba16Float,
@@ -1273,7 +1350,7 @@ fn material_request_cache_survives_frame_extraction_and_target_reordering() {
                 (false, main),
             );
             assert_eq!(
-                cache.finish(&pass.scene),
+                cache.finish(&pass.scene.view(&pass.target_captures.active().scene)),
                 frame == 0 || (frame == 2 && main)
             );
             assert!(cache.capacities(host).1.is_some());
@@ -1305,8 +1382,8 @@ fn indirect_presentation_selects_each_instances_silhouette_by_distance_and_cover
         });
     }
     world.spawn(multi);
-    let mut scene = Scene::default();
-    scene.capture(&world, &frame, false, &crate::gpu::LodViews::default());
+    let mut fixture = BatchFixture::default();
+    let scene = fixture.capture(&world, &frame, false);
     let mut draws = ViewDraws::default();
     let mut presentation = MeshPresentation::default();
     presentation.set_enabled(&world);
@@ -1327,7 +1404,7 @@ fn indirect_presentation_selects_each_instances_silhouette_by_distance_and_cover
         presentation.record(
             &frame,
             view,
-            &scene.instances,
+            scene.instances,
             Some((batches, &draws.instances)),
         );
         let mut snapshots = TargetPresentations::default();
@@ -1354,9 +1431,9 @@ fn prewarm_concrete_replays_motion_probe_oit_and_direct_exclusion_keys() {
     let mut world = World::new();
     let frame = batch_frame(&mut world);
     world.spawn(multi_quads(&[nara_core::Affine3A::IDENTITY; 2]));
-    let mut scene = Scene::default();
-    scene.instances.begin_extraction();
-    scene.capture(&world, &frame, false, &crate::gpu::LodViews::default());
+    let mut fixture = BatchFixture::default();
+    fixture.state.instances.begin_extraction();
+    let scene = fixture.capture(&world, &frame, false);
     let mut draws = ViewDraws::default();
     draws.prepare(&scene, &frame, None, 0.);
     let view = draws.view(frame.views()[0].id).unwrap();
@@ -1568,8 +1645,8 @@ fn mtoon_layers_outlines_z_write_and_render_queue_offset_sort_deterministically(
         ))
         .id();
 
-    let mut scene = Scene::default();
-    scene.capture(&world, &frame, false, &crate::gpu::LodViews::default());
+    let mut fixture = BatchFixture::default();
+    let scene = fixture.capture(&world, &frame, false);
     let mut draws = ViewDraws::default();
     draws.prepare(&scene, &frame, None, 0.0);
     let view = draws.view(id).unwrap();
@@ -1682,7 +1759,7 @@ fn mtoon_outlines_skip_ambient_occlusion_and_preserve_indirect_batches() {
         ))
         .id();
 
-    let mut scene = Scene::default();
+    let mut fixture = BatchFixture::default();
     let mut draws = ViewDraws::default();
     let mut pool = MeshPool::default();
     let limits = CullLimits::new(
@@ -1692,11 +1769,12 @@ fn mtoon_outlines_skip_ambient_occlusion_and_preserve_indirect_batches() {
             | wgpu::DownlevelFlags::BASE_VERTEX
             | wgpu::DownlevelFlags::VERTEX_STORAGE,
         nara_render_core::gpu::DepthPyramid::USAGE,
+        false,
     )
     .expect("default limits support indirect culling");
 
     // Lit mode with indirect culling: MToonOutline preserves the body's indirect batch metadata.
-    scene.capture(&world, &frame, false, &crate::gpu::LodViews::default());
+    let scene = fixture.capture(&world, &frame, false);
     draws.prepare(
         &scene,
         &frame,
@@ -1731,7 +1809,7 @@ fn mtoon_outlines_skip_ambient_occlusion_and_preserve_indirect_batches() {
         .pbr_mut()
         .unwrap()
         .shading = CameraShading3d::AmbientOcclusion;
-    scene.capture(&world, &frame, false, &crate::gpu::LodViews::default());
+    let scene = fixture.capture(&world, &frame, false);
     draws.prepare(&scene, &frame, None, 0.0);
     assert!(draws.view(id).unwrap().mtoon_outlines.is_empty());
 }
@@ -1765,8 +1843,8 @@ fn mtoon_screen_coordinates_bounds_expand_conservatively_and_vfx_respects_queue_
             .unwrap(),
         )),
     ));
-    let mut scene = Scene::default();
-    scene.capture(&world, &frame, false, &crate::gpu::LodViews::default());
+    let mut fixture = BatchFixture::default();
+    let scene = fixture.capture(&world, &frame, false);
     let draw = &scene.instances.draws[0];
     assert_eq!(draw.route.screen_outline_width, 0.05);
     let raw = draw.bounds.unwrap();
@@ -1872,8 +1950,8 @@ fn mtoon_uv_animated_mask_flags_dynamic_shadow_and_slot_seven_invalidation() {
         ))
         .id();
 
-    let mut scene = Scene::default();
-    scene.capture(&world, &frame, false, &crate::gpu::LodViews::default());
+    let mut fixture = BatchFixture::default();
+    let scene = fixture.capture(&world, &frame, false);
     let draw = scene
         .instances
         .draws
@@ -1900,7 +1978,7 @@ fn mtoon_uv_animated_mask_flags_dynamic_shadow_and_slot_seven_invalidation() {
         )
         .unwrap(),
     );
-    scene.capture(&world, &frame, false, &crate::gpu::LodViews::default());
+    let scene = fixture.capture(&world, &frame, false);
     assert!(scene.instances.caster_revision > rev_before);
 }
 
@@ -2043,8 +2121,8 @@ fn multimesh_mip_demand_uses_max_visible_instance_screen_extent() {
         )),
     ));
 
-    let mut scene = Scene::default();
-    scene.capture(&world, &frame, false, &crate::gpu::LodViews::default());
+    let mut fixture = BatchFixture::default();
+    let scene = fixture.capture(&world, &frame, false);
     let mut draws = ViewDraws::default();
     draws.prepare(&scene, &frame, None, 0.0);
 
@@ -2123,8 +2201,8 @@ fn custom_material_emits_mip_demands_for_textures_and_image_arrays() {
         custom,
     ));
     let frame = batch_frame(&mut world);
-    let mut scene = Scene::default();
-    scene.capture(&world, &frame, false, &crate::gpu::LodViews::default());
+    let mut fixture = BatchFixture::default();
+    let scene = fixture.capture(&world, &frame, false);
     let mut draws = ViewDraws::default();
     draws.prepare(&scene, &frame, None, 0.0);
 
@@ -2149,8 +2227,8 @@ fn decal_atlas_admission_uses_only_the_sorted_lit_receiver_prefix() {
     ));
     let frame = batch_frame(&mut world);
     let view = &frame.views()[0];
-    let mut scene = Scene::default();
-    scene.capture(&world, &frame, false, &crate::gpu::LodViews::default());
+    let mut fixture = BatchFixture::default();
+    let scene = fixture.capture(&world, &frame, false);
     let mut draws = ViewDraws::default();
     draws.prepare(&scene, &frame, None, 0.);
     let batches = &mut draws.batches[0];
@@ -2198,5 +2276,70 @@ fn decal_atlas_admission_uses_only_the_sorted_lit_receiver_prefix() {
             count += 1;
         });
         assert_eq!(count, expected);
+    }
+}
+
+#[test]
+fn dynamic_lighting_drives_stage_and_shadow_planning_per_view() {
+    struct Receiver;
+    impl RenderFeature3d for Receiver {
+        fn descriptor(&self) -> crate::FeatureDescriptor {
+            crate::FeatureDescriptor::new(crate::RenderFeature3dStage::AfterTransparent)
+        }
+        fn needs_scene_lighting_for_view(&self, view: &ExtractedView) -> bool {
+            view.order == 1
+        }
+    }
+    let mut world = World::new();
+    let image = RenderImagePacket::new(
+        RenderImage2d::allocate_handle().unwrap(),
+        Extent2d::new(16, 16).unwrap(),
+    )
+    .unwrap();
+    let packet = shadow_packet(&mut world, image, &[0., 0.]);
+    // A caster outside the view can only schedule a local atlas through a receiver.
+    let transform = |p| GlobalTransform::from_transform(Transform::from_translation(p));
+    world.spawn((
+        crate::SpotLight {
+            shadows_enabled: true,
+            range: 12.,
+            ..Default::default()
+        },
+        transform(Vec3::X * 5.),
+    ));
+    world.spawn((
+        Mesh3d::from_mesh(geometry::quad(Vec2::ONE).unwrap()),
+        transform(Vec3::new(5., 0., -4.)),
+        crate::StandardMaterial::default(),
+    ));
+    let mut fixture = BatchFixture::default();
+    let scene = fixture.capture(&world, &packet, false);
+    let features: Vec<Box<dyn RenderFeature3d>> = vec![Box::new(Receiver)];
+    let mut draws = ViewDraws::default();
+    draws.prepare(&scene, &packet, None, 0.0);
+    draws.plan_shadows(
+        &scene,
+        packet.views(),
+        [&features, &[], &[], &[]],
+        4096,
+        |_| false,
+    );
+    for view in packet.views() {
+        let stage = crate::gpu::schedule::StageNeeds::new(&features, view, false);
+        assert!(stage.active);
+        assert_eq!(stage.scene_lighting, view.order == 1);
+        let batch = draws.view(view.id).unwrap();
+        assert_eq!(batch.needs_lighting(), view.order == 1);
+        assert_eq!(batch.shadows.local.is_some(), view.order == 1);
+    }
+    // The aggregate stays lit as the two views exchange demand in either direction.
+    for order in [0, 1, 0] {
+        assert!(draws.update_effect_lighting(&packet, |view| view.order == order));
+        draws.plan_shadows(&scene, packet.views(), [&[]; 4], 4096, |_| false);
+        for view in packet.views() {
+            let batch = draws.view(view.id).unwrap();
+            assert_eq!(batch.needs_lighting(), view.order == order);
+            assert_eq!(batch.shadows.local.is_some(), view.order == order);
+        }
     }
 }

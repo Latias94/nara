@@ -1,11 +1,32 @@
 use nara_render_core::gpu::{
-    GpuContext, GpuEpoch, MsaaPipelines, RenderPassContext, RenderTargetView, WgpuRenderError,
+    GpuContext, GpuEpoch, MsaaPipelines, RenderPassContext, RenderTargetView,
 };
 use nara_render_data::Msaa2d;
 
 use super::{LightingTier, SOURCE_FORMAT, canvas::CanvasView};
 
-pub(super) const MSAA_SAMPLES: u32 = 4;
+use crate::msaa_plan::{ColorPlan2d, MSAA_SAMPLES};
+
+impl super::ViewLighting {
+    pub(super) fn plan_color(
+        &self,
+        format: wgpu::TextureFormat,
+        load: nara_render_core::ViewLoadOp,
+        isolated: bool,
+        native: &super::NativeScene,
+    ) -> ColorPlan2d {
+        let plan = ColorPlan2d::select(
+            self.sample_count(format),
+            load,
+            isolated,
+            self.canvas,
+            self.projections.splits_passes(native.backend),
+            native.gpu.transient_saves_memory(),
+        );
+        self.color_plan.set(Some(plan));
+        plan
+    }
+}
 
 /// Reason a view requested four samples and rendered at one sample.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -109,13 +130,13 @@ pub(super) fn hdr_support(gpu: &GpuContext) -> (bool, bool) {
 pub(super) struct ViewMsaaPipelines(Option<(GpuEpoch, MsaaPipelines)>);
 
 impl ViewMsaaPipelines {
-    pub(super) fn prefill(
-        &mut self,
-        ctx: &mut RenderPassContext<'_>,
-        source: RenderTargetView<'_>,
-        destination: RenderTargetView<'_>,
-        frame: u64,
-    ) -> Result<(), WgpuRenderError> {
+    pub(super) fn begin_frame(&mut self) {
+        if let Some((_, pipelines)) = &mut self.0 {
+            pipelines.begin_frame();
+        }
+    }
+
+    pub(super) fn get(&mut self, ctx: &RenderPassContext<'_>) -> &mut MsaaPipelines {
         if self
             .0
             .as_ref()
@@ -123,15 +144,14 @@ impl ViewMsaaPipelines {
         {
             self.0 = None;
         }
-        self.0
+        &mut self
+            .0
             .get_or_insert_with(|| {
-                (
-                    ctx.epoch,
-                    MsaaPipelines::new(ctx.device, ctx.pipeline_cache()),
-                )
+                let mut pipelines = MsaaPipelines::new(ctx.device, ctx.pipeline_cache());
+                pipelines.begin_frame();
+                (ctx.epoch, pipelines)
             })
             .1
-            .copy_color(ctx, source, destination, MSAA_SAMPLES, frame)
     }
 }
 

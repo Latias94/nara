@@ -411,7 +411,7 @@ impl Renderer {
             &mut work,
             self.resources.frame,
         );
-        let mut has_pending_queue_writes: bool = self.resources.images.has_pending_queue_writes;
+        let has_pending_queue_writes: bool = self.resources.images.has_pending_queue_writes;
         let mip_upload_cmd = match staged_migrations {
             Ok(0) => None,
             Ok(_) => Some(mip_upload_encoder.finish()),
@@ -468,8 +468,6 @@ impl Renderer {
                 .is_some_and(|layers| layers.shadow_frustums),
         };
         let encoded = recording.record_frame(!isolate_targets, |recording| {
-            has_pending_queue_writes |=
-                !active_jobs.is_empty() || !submission_plan.graph.passes().is_empty();
             submission_plan.prepare(&mut self.resources, context, recording.work)?;
             for pass in submission_plan.graph.passes() {
                 recording.record_pass(pass.id, |recording| {
@@ -628,7 +626,9 @@ impl Renderer {
         }
         let encoded = encoded.map(|()| {
             #[cfg(feature = "timestamp-support")]
-            if let (Some((recording, _)), Some(profiler)) = (timing.as_ref(), &self.timing) {
+            if let (Some((recording, _)), Some(profiler)) = (timing.as_ref(), &self.timing)
+                && !profiler.defers_resolve()
+            {
                 profiler.resolve_recording(recording, &mut encoder);
             }
             #[cfg(feature = "timestamp-support")]
@@ -649,7 +649,9 @@ impl Renderer {
                 drop(commands);
                 self.resources.images.rollback_pending_migrations();
                 // Retire queued staging writes after dropping the failed commands.
-                if has_pending_queue_writes {
+                if self.resources.images.has_pending_queue_writes
+                    || self.resources.uploads.recording_staging().next().is_some()
+                {
                     retired_submission = context
                         .submit_owned(owner, [], Vec::new())
                         .ok()

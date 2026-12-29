@@ -22,18 +22,10 @@ pub(super) struct PreviousLighting {
     pub(super) valid: bool,
 }
 
-#[derive(Clone, Hash, PartialEq, Eq)]
-struct CaptureGroupKey {
-    depth: wgpu::TextureView,
-    indirect: wgpu::TextureView,
-    opaque_color: wgpu::TextureView,
-    normalization: wgpu::Buffer,
-}
-
 pub(super) struct OpaqueHistory {
     capture: wgpu::RenderPipeline,
     capture_layout: wgpu::BindGroupLayout,
-    groups: ResidencyBindGroupCache<CaptureGroupKey>,
+    groups: PassBindings,
 }
 
 impl OpaqueHistory {
@@ -58,7 +50,7 @@ impl OpaqueHistory {
         Self {
             capture,
             capture_layout,
-            groups: ResidencyBindGroupCache::default(),
+            groups: PassBindings::default(),
         }
     }
 
@@ -120,33 +112,25 @@ impl OpaqueHistory {
         } else {
             (neutral, None)
         };
-        let key = CaptureGroupKey {
-            depth: depth_res.target.view.clone(),
-            indirect: indirect.clone(),
-            opaque_color: opaque_res.target.view.clone(),
-            normalization: normalization.clone(),
-        };
-        let group = self.groups.optional(
-            key,
+        let group = self.groups.group(
+            context.device,
+            &self.capture_layout,
+            (
+                BindGroupKind::Other,
+                LABEL,
+                &[
+                    texture_binding(1, depth_res.target.view),
+                    texture_binding(2, indirect),
+                    texture_binding(6, opaque_res.target.view),
+                    buffer_binding(7, &normalization, 0, wgpu::BufferSize::new(16)),
+                ],
+            ),
             [
                 Some(norm_alloc),
                 depth_res.allocation_id,
                 indirect_alloc,
                 opaque_res.allocation_id,
             ],
-            || {
-                bind_group(
-                    context.device,
-                    LABEL,
-                    &self.capture_layout,
-                    &[
-                        texture_binding(1, depth_res.target.view),
-                        texture_binding(2, indirect),
-                        texture_binding(6, opaque_res.target.view),
-                        buffer_binding(7, &normalization, 0, wgpu::BufferSize::new(16)),
-                    ],
-                )
-            },
         );
         let targets = [
             wgpu::Color::BLACK,

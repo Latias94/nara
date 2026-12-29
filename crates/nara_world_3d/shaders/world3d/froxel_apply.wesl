@@ -1,4 +1,9 @@
-import package::pbr::froxel_lut::nara_surface_sample_fog;
+import package::pbr::froxel_lut::{
+    nara_surface_froxel_bilerp,
+    nara_surface_froxel_combine,
+    nara_surface_froxel_coords,
+    nara_surface_skip_froxel,
+};
 import package::post::fullscreen::fullscreen_position;
 import package::world3d::froxel_grid::{FogParameters, HALF_FLOAT_MAX, ndc_from_uv};
 
@@ -11,6 +16,32 @@ import package::world3d::froxel_grid::{FogParameters, HALF_FLOAT_MAX, ndc_from_u
     return vec4f(fullscreen_position(index), 0.0, 1.0);
 }
 
+fn froxel_apply_boundary(low: vec2i, high: vec2i, f: vec2f, slice: i32) -> vec4f {
+    return nara_surface_froxel_bilerp(
+        textureLoad(integrated, vec3i(low, slice)),
+        textureLoad(integrated, vec3i(high.x, low.y, slice)),
+        textureLoad(integrated, vec3i(low.x, high.y, slice)),
+        textureLoad(integrated, vec3i(high, slice)),
+        f,
+    );
+}
+
+fn froxel_apply_sample_fog(uv: vec2f, depth: f32, range: vec4f) -> vec4f {
+    if nara_surface_skip_froxel(range, depth) {
+        return vec4f(0.0, 0.0, 0.0, 1.0);
+    }
+    let coords = nara_surface_froxel_coords(textureDimensions(integrated), uv, depth, range);
+    let back = froxel_apply_boundary(coords.low, coords.high, coords.frac, coords.slice);
+    if coords.distance >= range.y {
+        return vec4f(back.rgb, exp(-back.a));
+    }
+    var front = vec4f(0.0);
+    if coords.slice > 0 {
+        front = froxel_apply_boundary(coords.low, coords.high, coords.frac, coords.slice - 1);
+    }
+    return nara_surface_froxel_combine(front, back, coords, range);
+}
+
 fn composite(position: vec4f, depth: f32) -> vec4f {
     let uv = clamp((position.xy - fog.viewport.xy) / fog.viewport.zw, vec2f(0.0), vec2f(1.0));
     // Cleared depth represents sky. It receives the full finite fog path.
@@ -21,7 +52,7 @@ fn composite(position: vec4f, depth: f32) -> vec4f {
             distance = min(dot(relative.xyz, fog.view_depth_axis.xyz) / relative.w, distance);
         }
     }
-    let result = nara_surface_sample_fog(integrated, uv, distance, fog.distance);
+    let result = froxel_apply_sample_fog(uv, distance, fog.distance);
     return vec4f(min(result.rgb * fog.origin_exposure.w, vec3f(HALF_FLOAT_MAX)), 1.0 - result.a);
 }
 

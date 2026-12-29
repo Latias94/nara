@@ -55,8 +55,12 @@ impl FrameMaterial {
         }
     }
 }
+/// The same material can require different pipelines for different targets.
+#[derive(Clone, Default)]
+pub(in crate::gpu) struct MaterialSelection(HashMap<MaterialId, ValidatedMaterial>);
+
 #[derive(Clone)]
-pub(super) struct ValidatedMaterial {
+struct ValidatedMaterial {
     material: ShaderMaterial3d,
     resources: Arc<PreparedResources>,
     pipelines: Arc<PipelineGroup>,
@@ -314,7 +318,7 @@ impl Pipelines {
 
     pub(in crate::gpu) fn clear_material_groups(&mut self) {
         self.promotions.clear();
-        self.material_selection.clear();
+        self.material_selection = None;
         self.groups.retain(|_, group| {
             group.draw_requested = false;
             group.prewarm
@@ -350,15 +354,18 @@ impl Pipelines {
     pub(in crate::gpu) fn select_groups(
         &mut self,
         requests: &MaterialRequests,
+        selection: &mut Arc<MaterialSelection>,
         scene: &crate::gpu::scene::Scene,
         context: &mut RenderPassContext<'_>,
         images: &mut ImageBindings,
         frame: u64,
     ) -> HashSet<PipelineKey> {
+        self.material_selection = None;
+        let selected_materials = &mut Arc::make_mut(selection).0;
+        selected_materials.clear();
         let mut fallback = HashSet::new();
         let mut resources = ResourceResults::new();
         for (&entity, request) in &requests.by_material {
-            self.material_selection.remove(&entity);
             let mut state = self.promotions.remove(&entity).unwrap_or_default();
             state.uses_tier2 = request.uses_tier2;
             let mut prepared = |material: &ShaderMaterial3d| {
@@ -421,7 +428,7 @@ impl Pipelines {
                         selected
                             .resources
                             .keep_alive(context, images, &selected.material, frame);
-                        self.material_selection.insert(entity, selected);
+                        selected_materials.insert(entity, selected);
                     }
                     Poll::Ready(Err(error)) => {
                         state.promotion.rejection.get_or_insert(error);
@@ -429,7 +436,7 @@ impl Pipelines {
                     Poll::Pending => {}
                 }
             }
-            if !self.material_selection.contains_key(&entity) {
+            if !selected_materials.contains_key(&entity) {
                 if let Some(active) = &state.promotion.active {
                     active
                         .resources
@@ -449,7 +456,12 @@ impl Pipelines {
             }
             self.promotions.insert(entity, state);
         }
+        self.material_selection = Some(Arc::clone(selection));
         fallback
+    }
+
+    fn selected_material(&self, entity: MaterialId) -> Option<&ValidatedMaterial> {
+        self.material_selection.as_ref()?.0.get(&entity)
     }
 
     fn candidate(
@@ -564,18 +576,15 @@ impl Pipelines {
         &self,
         entity: MaterialId,
     ) -> Option<&PreparedResources> {
-        Some(&self.material_selection.get(&entity)?.resources)
+        Some(&self.selected_material(entity)?.resources)
     }
 
     pub(in crate::gpu) fn selected_parameters(&self, entity: MaterialId) -> Option<&Arc<[u8]>> {
-        self.material_selection
-            .get(&entity)?
-            .material
-            .uniform_data()
+        self.selected_material(entity)?.material.uniform_data()
     }
 
     pub(in crate::gpu) fn motion_material(&self, entity: MaterialId) -> Option<MotionMaterial> {
-        let selected = self.material_selection.get(&entity)?;
+        let selected = self.selected_material(entity)?;
         selected
             .material
             .shader()
@@ -597,7 +606,7 @@ impl Pipelines {
         entity: MaterialId,
         requested: &ShaderMaterial3d,
     ) -> FrameMaterial {
-        self.material_selection.get(&entity).map_or(
+        self.selected_material(entity).map_or(
             FrameMaterial::Fallback(self.fallback_tier(entity, requested.options().tier)),
             |active| FrameMaterial::requested(entity, &active.material),
         )
@@ -632,7 +641,7 @@ impl Pipelines {
             tier == MaterialLayoutTier::FullPbr
         };
         let kind = kind.specialized(self.view_specialization.for_mesh(uses_tier2));
-        if custom && let Some(active) = self.material_selection.get(&entity) {
+        if custom && let Some(active) = self.selected_material(entity) {
             tier = active.material.options().tier;
             if kind.uses_hooks(active.material.shader()) {
                 let (pipeline, layout) = active.pipelines.passes.get(&kind.for_tier(tier)).ok_or(
@@ -650,7 +659,7 @@ impl Pipelines {
             }
         }
         if custom
-            && !self.material_selection.contains_key(&entity)
+            && self.selected_material(entity).is_none()
             && self
                 .promotions
                 .get(&entity)

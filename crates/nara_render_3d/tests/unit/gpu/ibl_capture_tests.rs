@@ -102,7 +102,7 @@ fn completed_capture_releases_faces_and_offscreen_lru_captures_again() {
             .contains(&PassId("3d.probe_capture"))
     };
     fn cache(renderer: &mut Renderer) -> &mut IblCache {
-        &mut renderer
+        renderer
             .passes_mut()
             .view_pass_mut::<Gpu3dPass>(nara_render_core::ViewPipelineId::RENDER_3D)
             .unwrap()
@@ -110,6 +110,7 @@ fn completed_capture_releases_faces_and_offscreen_lru_captures_again() {
             .as_mut()
             .unwrap()
             .ibl
+            .cache_mut()
     }
 
     assert!(render(&mut renderer, &world, 1, -20.0));

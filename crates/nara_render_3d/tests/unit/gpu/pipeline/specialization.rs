@@ -112,7 +112,7 @@ fn unlit_and_non_mesh_have_no_mesh_overrides() {
         PassPipeline::MToonOutline(MESH, COLOR, off, DrawLayer::TransparentWithZWrite, true),
         PassPipeline::MToonOutline(MESH, COLOR, off, DrawLayer::Transparent, true),
         PassPipeline::MToonOutline(MESH, COLOR, off, DrawLayer::Oit, true),
-        PassPipeline::Sky(COLOR, off, false),
+        PassPipeline::Sky(COLOR, off, false, OpaqueMrt::COLOR),
         PassPipeline::Wireframe(MESH, COLOR, off),
         PassPipeline::Shadow(MESH),
     ] {
@@ -128,7 +128,15 @@ fn coarse_keeps_structural_pipeline_dimensions() {
     let mut variants = vec![
         mesh(),
         mesh().with_cloud(true),
-        mesh().indirect_variant().unwrap(),
+        PassPipeline::new(
+            DrawPass::Scene(COLOR, MsaaSamples::Off, OpaqueMrt::COLOR),
+            MeshPipeline {
+                indirect: true,
+                ..MESH
+            },
+            false,
+            DrawLayer::Opaque,
+        ),
         PassPipeline::new(DrawPass::Oit, MESH, false, DrawLayer::Oit),
     ];
     for (format, samples, mrt) in [
@@ -233,4 +241,32 @@ fn web_default_policy_unifies_fog_without_forcing_heavy_lighting_or_tier2() {
             .resolve(rtt_view.with(PbrSpecialization::TIER2, true))
             .contains(PbrSpecialization::TIER2)
     );
+}
+
+#[test]
+fn background_psos_match_mesh_formats_and_preserve_surface_seeds() {
+    for (normal, velocity) in [(true, false), (false, true), (true, true)] {
+        let mrt = OpaqueMrt { normal, velocity };
+        let targets = mrt.background_targets(COLOR);
+        let active = targets.iter().flatten().collect::<Vec<_>>();
+        assert_eq!(active.len(), mrt.count());
+        assert_eq!(active[0].format, COLOR);
+        assert_eq!(active[0].write_mask, wgpu::ColorWrites::ALL);
+        assert!(
+            active[1..]
+                .iter()
+                .all(|target| target.write_mask.is_empty())
+        );
+        if normal {
+            assert_eq!(active[1].format, crate::gpu::gtao::NORMAL_FORMAT);
+        }
+        if velocity {
+            assert_eq!(active.last().unwrap().format, crate::gpu::motion::FORMAT);
+        }
+        for atmosphere in [false, true] {
+            let pass = PassPipeline::Sky(COLOR, MsaaSamples::Off, atmosphere, mrt);
+            assert_eq!(pass.mrt(), mrt);
+            assert!(!pass.uses_motion());
+        }
+    }
 }

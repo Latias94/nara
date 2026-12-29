@@ -7,7 +7,7 @@ struct CullParams {
     camera_origin: vec3f,
     min_screen_pixels: f32,
     viewport_size: vec2f,
-    previous_valid: u32,
+    flags: u32,
     slot_stride: u32,
 }
 
@@ -49,6 +49,7 @@ const RECOVERED: u32 = 4u;
 const IN_TRANSITION: u32 = 1u << 12u;
 const PREV_HIZ_VALID: u32 = 1u;
 const PREV_LOD_HISTORY_VALID: u32 = 2u;
+const MULTI_DRAW: u32 = 4u;
 const LOD_HISTORY_NONE: u32 = 0xffffffffu;
 const UNBOUNDED_CUTOFF: f32 = 1.0e30;
 
@@ -235,7 +236,7 @@ fn cull_main(@builtin(global_invocation_id) id: vec3u, @builtin(num_workgroups) 
         lod_history[slot] = LOD_HISTORY_NONE;
         return;
     }
-    let history_valid = (params.previous_valid & PREV_LOD_HISTORY_VALID) != 0u;
+    let history_valid = (params.flags & PREV_LOD_HISTORY_VALID) != 0u;
     var lod_bits = 0u;
     if aabb.lod_group_plus_one == 0u {
         lod_history[slot] = LOD_HISTORY_NONE;
@@ -331,7 +332,7 @@ fn cull_main(@builtin(global_invocation_id) id: vec3u, @builtin(num_workgroups) 
             lod_bits = selected_lod << 8u;
         }
     }
-    let occluded = (params.previous_valid & PREV_HIZ_VALID) != 0u && hidden(aabb, params.previous_clip);
+    let occluded = (params.flags & PREV_HIZ_VALID) != 0u && hidden(aabb, params.previous_clip);
     flags[slot] = select(MAIN, OCCLUDED, occluded) | lod_bits;
 }
 
@@ -411,7 +412,7 @@ fn compact(argument: u32, lane: u32, recover: bool) {
             indirect[params.argument_count + command] = DrawIndexedIndirectArgs(input.index_count, 0u, input.first_index, input.base_vertex, 0u);
         }
     }
-    if lane == 0u {
+    if lane == 0u && (params.flags & MULTI_DRAW) != 0u {
         // A batch's submeshes share visibility, so its native count is all or zero.
         indirect[2u * params.argument_count + argument].index_count = select(0u, batch.z, counts.x != 0u);
         indirect[3u * params.argument_count + argument].index_count = select(0u, batch.z, counts.y != 0u);

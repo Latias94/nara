@@ -127,6 +127,16 @@ pub trait RenderEffects3d: Send + Sync + 'static {
         self.needs_scene_lighting()
     }
 
+    /// Reports per-view lighting demand before extraction.
+    fn inspect_lighting_demand_for_view(&self, world: &World, view: &ExtractedView) -> bool {
+        self.inspect_lighting_demand(world, view.target)
+    }
+
+    /// Reports per-view lighting demand after extraction for this view.
+    fn needs_scene_lighting_for_view(&self, view: &ExtractedView) -> bool {
+        self.needs_scene_lighting_for_target(view.target)
+    }
+
     fn collect_pso_recipes(
         &self,
         _view: &crate::EffectPsoView3d,

@@ -95,7 +95,11 @@ fn multi_mesh_50000_color_updates_skip_geometry_and_motion() {
     let mut probe = Probe::new();
     assert_eq!(
         probe.gpu.adapter().get_info().backend,
-        wgpu::Backend::Vulkan
+        if cfg!(target_os = "macos") {
+            wgpu::Backend::Metal
+        } else {
+            wgpu::Backend::Vulkan
+        }
     );
     let image = image_target(750, 600);
     let readback = ImageReadback::new(&probe.gpu, image.extent());

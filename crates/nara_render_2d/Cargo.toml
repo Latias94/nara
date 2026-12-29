@@ -31,7 +31,7 @@ nara_camera_rig = { workspace = true, features = ["2d"] }
 nara_picking = { workspace = true, features = ["2d"] }
 nara_animation = { workspace = true, features = ["runtime"] }
 nara_shader_build.workspace = true
-naga.workspace = true
+naga = { workspace = true, features = ["msl-out"] }
 encase.workspace = true
 glam.workspace = true
 nara_asset = { workspace = true, features = ["cooked"] }

@@ -21,7 +21,15 @@ fn taa_resolve_saturates_half_float_after_karis_clipping() {
     const MAGENTA: [u16; 4] = [MAX, 0, MAX, ONE];
     const RED: [u16; 4] = [MAX, 0, 0, ONE];
 
-    let gpu = OffscreenRunner::request_gpu(Some(wgpu::Backends::VULKAN), None).unwrap();
+    let gpu = OffscreenRunner::request_gpu(
+        Some(if cfg!(target_os = "macos") {
+            wgpu::Backends::METAL
+        } else {
+            wgpu::Backends::VULKAN
+        }),
+        None,
+    )
+    .unwrap();
     let device = gpu.device();
     let extent = wgpu::Extent3d {
         width: 3,

@@ -54,7 +54,11 @@ fn multi_mesh_compacts_frustum_and_hiz_per_instance_and_uploads_only_dirty_recor
     let mut probe = Probe::new();
     assert_eq!(
         probe.gpu.adapter().get_info().backend,
-        wgpu::Backend::Vulkan
+        if cfg!(target_os = "macos") {
+            wgpu::Backend::Metal
+        } else {
+            wgpu::Backend::Vulkan
+        }
     );
     let image = image_target(161, 129);
     let readback = ImageReadback::new(&probe.gpu, image.extent());

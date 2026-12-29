@@ -297,3 +297,46 @@ fn mesh_pool_grows_past_96_mib_and_reclaims_only_idle_pages() {
         assert!(!pool.admit(live, capacity, 70).unwrap());
     });
 }
+
+#[test]
+#[ignore = "requires a native WGPU adapter"]
+fn resident_buffer_partial_writes_preserve_neighbors_and_growth_retires_identity() {
+    use crate::gpu::{DirtyRangePolicy, ResidentBuffer};
+    use wgpu::BufferUsages as Usage;
+    with_cache_context(|ctx| {
+        let mut buffer =
+            ResidentBuffer::new("nara_test_resident", Usage::INDEX | Usage::COPY_SRC).unwrap();
+        let mut dirty = DirtyRangePolicy::default();
+        let mut indices = [1u16, 2, 3, 4, 5];
+        buffer.upload(ctx, &indices, &mut dirty).unwrap();
+        let first = buffer.allocation_id().unwrap();
+        let writes = ctx.work.issued_buffer_write_calls;
+        buffer.upload(ctx, &indices, &mut dirty).unwrap();
+        assert_eq!(ctx.work.issued_buffer_write_calls, writes);
+        indices[1] = 8;
+        dirty.mark_elements::<u16>(1..2);
+        buffer.upload(ctx, &indices, &mut dirty).unwrap();
+        assert_eq!(ctx.work.issued_buffer_write_calls, writes + 1);
+        assert_eq!(buffer.allocation_id(), Some(first));
+        assert!(dirty.ranges().is_empty());
+        let (send, receive) = std::sync::mpsc::channel();
+        wgpu::util::DownloadBuffer::read_buffer(
+            ctx.device,
+            ctx.queue,
+            &buffer.buffer().unwrap().slice(..12),
+            move |result| {
+                let _ = send.send(result.map(|data| data.to_vec()));
+            },
+        );
+        ctx.device
+            .poll(wgpu::PollType::wait_indefinitely())
+            .unwrap();
+        let bytes = receive.try_recv().unwrap().unwrap();
+        assert_eq!(&bytes[..10], bytemuck::cast_slice::<_, u8>(&indices));
+        assert_eq!(&bytes[10..], &[0, 0]);
+        buffer.upload(ctx, &[9u16; 10], &mut dirty).unwrap();
+        assert!(!first.is_live());
+        assert!(buffer.allocation_id().unwrap().is_live());
+        assert_eq!(ctx.work.created_buffer_calls, 2);
+    });
+}

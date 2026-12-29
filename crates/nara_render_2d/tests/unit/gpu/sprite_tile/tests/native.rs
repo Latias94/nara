@@ -125,7 +125,6 @@ fn native_sprite_tile_bindings_expire_on_empty_frames() {
             .view_pass_mut::<SpriteTilePass>(nara_render_core::ViewPipelineId::RENDER_2D)
             .unwrap()
             .native
-            .get_mut()
             .as_ref()
             .unwrap();
         (native.textures.len(), native.uniforms.len())
@@ -591,10 +590,17 @@ impl NativeSceneTest {
 }
 
 #[test]
-#[ignore = "requires a native Vulkan adapter"]
+#[ignore = "requires a native WGPU adapter"]
 fn uniform_cache_reuses_a_working_set_above_512_and_trims_idle_groups() {
-    let gpu =
-        nara_render_host::OffscreenRunner::request_gpu(Some(wgpu::Backends::VULKAN), None).unwrap();
+    let gpu = nara_render_host::OffscreenRunner::request_gpu(
+        Some(if cfg!(target_os = "macos") {
+            wgpu::Backends::METAL
+        } else {
+            wgpu::Backends::VULKAN
+        }),
+        None,
+    )
+    .unwrap();
     let device = gpu.device();
     let stride = u64::from(device.limits().min_uniform_buffer_offset_alignment).max(16);
     let buffer = device.create_buffer(&wgpu::BufferDescriptor {
@@ -616,17 +622,15 @@ fn uniform_cache_reuses_a_working_set_above_512_and_trims_idle_groups() {
             count: None,
         }],
     });
+    let allocation = nara_render_core::gpu::GpuAllocation::default();
+    let buffer = pipeline::UniformBuffer(buffer, allocation.id());
     let mut cache = pipeline::UniformBindings::default();
     let bind = |cache: &mut pipeline::UniformBindings, index: u64, frame| {
         cache.bind(
             device,
             &layout,
-            wgpu::BufferBinding {
-                buffer: &buffer,
-                offset: index * stride,
-                size: wgpu::BufferSize::new(16),
-            },
-            Vec::new(),
+            buffer.binding(index * stride, 16),
+            &[],
             frame,
         )
     };
@@ -642,4 +646,61 @@ fn uniform_cache_reuses_a_working_set_above_512_and_trims_idle_groups() {
     assert_eq!(groups[599], bind(&mut cache, 599, 3));
     cache.prune(6);
     assert_eq!(cache.len(), 0);
+}
+
+#[test]
+#[ignore = "requires a native WGPU adapter"]
+fn native_palettes_separate_world_generations_and_retire_growth() {
+    use nara_core::Affine2;
+    use nara_render_core::gpu::{GpuFrameResources, RenderPassContext};
+    let harness = NativeSceneTest::new();
+    let gpu = harness.renderer.context();
+    let mut encoder = gpu.create_command_encoder("nara_2d_test_palettes");
+    let mut work = WgpuNativeWorkStats::default();
+    let mut resources = GpuFrameResources::new(gpu);
+    let mut palettes = skin::PaletteBuffers::default();
+    let layout = skin::layout(gpu.device(), false);
+    let mut views = ExtractedViews::default();
+    views.push(view(
+        harness.logical_target(),
+        0,
+        0,
+        ViewLoadOp::Clear(Color::BLACK),
+    ));
+    let first = harness.source;
+    let second = RenderFrameSourceGeneration::try_acquire().unwrap();
+    let mut bind = |generation, size| {
+        let packet = build_image_render_frame_packet(generation, 1, &views, harness.packet_target)
+            .unwrap()
+            .unwrap();
+        let mut ctx = RenderPassContext::new(
+            gpu,
+            &mut encoder,
+            RenderTargetView {
+                view: &harness.view,
+                format: NativeSceneTest::FORMAT,
+                extent: harness.packet_target.extent(),
+            },
+            &packet,
+            &mut work,
+            &mut resources,
+        );
+        palettes
+            .bind(
+                &mut ctx,
+                &layout,
+                nara_ecs::Entity::PLACEHOLDER,
+                &[Affine2::IDENTITY; 4][..size],
+                None,
+                1,
+            )
+            .unwrap()
+    };
+    let a = bind(first, 1);
+    let b = bind(second, 1);
+    assert_ne!(a, b);
+    assert_eq!(a, bind(first, 1));
+    assert_ne!(a, bind(first, 4));
+    assert_eq!(b, bind(second, 1));
+    assert_eq!(palettes.binding_count(), 2);
 }

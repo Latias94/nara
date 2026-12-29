@@ -298,7 +298,7 @@ fn inspection_follows_compilation_versions_aliases_and_quoted_labels() {
     );
     graph.add_pass(PassId("update"), FrameNode::Overlay(0), &[a], &[next], &[]);
     graph.add_pass(PassId("seed \"A\""), FrameNode::Clear(None), &[], &[a], &[]);
-    let info = graph.inspect(&graph.compile().unwrap());
+    let info = graph.inspect(&graph.compile().unwrap(), &[]);
     assert_eq!(
         info.passes.iter().map(|p| p.name).collect::<Vec<_>>(),
         ["seed \"A\"", "update", "consume", "reuse"]
@@ -350,4 +350,195 @@ fn inspection_follows_compilation_versions_aliases_and_quoted_labels() {
             .contains("2 transients, 1 physical slots")
     );
     assert!(info.to_summary_text().contains("second [3..=3] slot 0"));
+}
+
+const MASK: GraphResourceKey = GraphResourceKey::new("test", "mask");
+
+fn mask_step(scene: ResourceId, keys_start: usize) -> FrameNode {
+    FrameNode::View {
+        view: 0,
+        pipeline: ViewPipelineId::RENDER_3D,
+        step: ViewStepId::new("mask"),
+        kind: RenderGraphPassKind::View,
+        keys_start,
+        scene,
+    }
+}
+
+fn mask_descriptor() -> PooledTextureDescriptor {
+    PooledTextureDescriptor {
+        usage: wgpu::TextureUsages::RENDER_ATTACHMENT,
+        ..PooledTextureDescriptor::target(
+            Extent2d::new(8, 8).unwrap(),
+            wgpu::TextureFormat::R8Unorm,
+        )
+    }
+}
+
+#[test]
+fn attachment_liveness_follows_exact_versions_and_multiple_readers() {
+    let mut graph = FrameGraph::default();
+    let first = graph.transient("mask", mask_descriptor());
+    let last = graph.next_version(first);
+    let opt_in = AttachmentIntent::single_clear_discard(AttachmentRole::Mask);
+    graph.set_intent(first, opt_in).unwrap();
+    graph.set_intent(last, opt_in).unwrap();
+    graph.add_pass(PassId("first"), mask_step(first, 0), &[], &[first], &[]);
+    graph.add_pass(PassId("overwrite"), mask_step(first, 1), &[], &[last], &[]);
+    for id in ["consumer.a", "consumer.b"] {
+        graph.add_pass(PassId(id), FrameNode::BlitScene, &[first], &[], &[]);
+    }
+    let plan = graph.compile().unwrap();
+    let info = graph.inspect(&plan, &[MASK, MASK]);
+    assert_eq!(info.edges.len(), 2);
+    assert!(!info.passes[0].write_is_discardable(MASK));
+    assert!(!info.passes[0].attachment_eligible_for_memoryless(MASK));
+    assert_eq!(info.passes[3].name, "overwrite");
+    assert!(info.passes[3].write_is_discardable(MASK));
+    assert!(info.passes[3].attachment_eligible_for_memoryless(MASK));
+    assert!(!info.passes[3].write_is_discardable(GraphResourceKey::SCENE_COLOR));
+    assert_eq!(plan.slot_descriptors(), &[mask_descriptor()]);
+}
+
+fn inspect_mask(
+    intent: Option<AttachmentIntent>,
+    extra: wgpu::TextureUsages,
+    imported: bool,
+) -> RenderGraphPassInfo {
+    let mut graph = FrameGraph::default();
+    let mut desc = mask_descriptor();
+    desc.usage |= extra;
+    let id = if imported {
+        graph.import("target.color")
+    } else {
+        graph.transient("mask", desc)
+    };
+    if let Some(intent) = intent {
+        graph.set_intent(id, intent).unwrap();
+    }
+    graph.add_pass(PassId("mask"), mask_step(id, 0), &[], &[id], &[]);
+    graph
+        .inspect(&graph.compile().unwrap(), &[MASK])
+        .passes
+        .remove(0)
+}
+
+#[test]
+fn escaping_target_history_and_continuation_never_discard() {
+    let intent = AttachmentIntent::single_clear_discard(AttachmentRole::Mask);
+    for step in [
+        inspect_mask(Some(intent), wgpu::TextureUsages::empty(), true),
+        inspect_mask(
+            Some(AttachmentIntent {
+                escape: AttachmentEscape::External,
+                ..intent
+            }),
+            wgpu::TextureUsages::empty(),
+            false,
+        ),
+        inspect_mask(
+            Some(AttachmentIntent {
+                escape: AttachmentEscape::History,
+                ..intent
+            }),
+            wgpu::TextureUsages::empty(),
+            false,
+        ),
+        inspect_mask(
+            Some(AttachmentIntent {
+                continuation: true,
+                ..intent
+            }),
+            wgpu::TextureUsages::empty(),
+            false,
+        ),
+    ] {
+        assert!(!step.write_is_discardable(MASK));
+        assert!(!step.attachment_eligible_for_memoryless(MASK));
+    }
+}
+
+#[test]
+fn memoryless_requires_complete_single_pass_opt_in_and_attachment_only_usage() {
+    use wgpu::TextureUsages as Usage;
+    let intent = AttachmentIntent::single_clear_discard(AttachmentRole::Mask);
+    let eligible = inspect_mask(Some(intent), Usage::empty(), false);
+    assert!(eligible.write_is_discardable(MASK));
+    assert!(eligible.attachment_eligible_for_memoryless(MASK));
+    for step in [
+        inspect_mask(None, Usage::empty(), false),
+        inspect_mask(
+            Some(AttachmentIntent {
+                physical_passes: PhysicalPassCount::MultiPhysicalPass,
+                ..intent
+            }),
+            Usage::empty(),
+            false,
+        ),
+        inspect_mask(
+            Some(AttachmentIntent {
+                initial: AttachmentInitial::Load,
+                ..intent
+            }),
+            Usage::empty(),
+            false,
+        ),
+        inspect_mask(
+            Some(AttachmentIntent {
+                initial: AttachmentInitial::Undefined,
+                ..intent
+            }),
+            Usage::empty(),
+            false,
+        ),
+        inspect_mask(
+            Some(AttachmentIntent {
+                full_coverage: false,
+                ..intent
+            }),
+            Usage::empty(),
+            false,
+        ),
+        inspect_mask(
+            Some(AttachmentIntent {
+                discard: false,
+                ..intent
+            }),
+            Usage::empty(),
+            false,
+        ),
+        inspect_mask(Some(intent), Usage::TEXTURE_BINDING, false),
+        inspect_mask(Some(intent), Usage::COPY_SRC, false),
+        inspect_mask(Some(intent), Usage::STORAGE_BINDING, false),
+    ] {
+        assert!(step.write_is_discardable(MASK));
+        assert!(!step.attachment_eligible_for_memoryless(MASK));
+    }
+}
+
+#[test]
+fn isolated_camera_seed_survives_only_a_declared_load() {
+    for load in [false, true] {
+        let mut graph = FrameGraph::default();
+        let layer = graph.transient("post.camera", mask_descriptor());
+        let seed = graph.seed_camera_layer(layer, &[]);
+        let next = graph.next_version(layer);
+        graph.add_pass(
+            PassId("view"),
+            FrameNode::Clear(None),
+            load.then_some(layer).as_slice(),
+            &[next],
+            &[seed],
+        );
+        let compiled = graph.compile().unwrap();
+        assert_eq!(compiled.passes().len(), 1 + usize::from(load));
+        assert_eq!(
+            compiled
+                .culled_passes()
+                .contains(&PassId("nara.view.layer_clear")),
+            !load
+        );
+        assert!(compiled.slot(layer).is_some());
+        assert_eq!(compiled.slot(layer), compiled.slot(next));
+    }
 }

@@ -169,7 +169,7 @@ fn tilt_shift_sanitizes_parameters_and_respects_authored_band() {
 }
 
 #[test]
-fn temporal_passes_require_hdr_and_only_ssr_requires_two_storage_textures() {
+fn temporal_passes_require_hdr_and_only_ssr_requires_a_storage_texture() {
     use nara_render_core::gpu::{GpuCapabilitiesSummary, GpuFeatureTier};
 
     use super::{HDR_SCENE_FORMAT, Kernel, supports_effect};
@@ -197,7 +197,7 @@ fn temporal_passes_require_hdr_and_only_ssr_requires_two_storage_textures() {
                 ));
                 assert_eq!(
                     supports_effect(kernel, HDR_SCENE_FORMAT, capabilities),
-                    !matches!(kernel, Kernel::Ssr) || (compute && storage_textures >= 2)
+                    !matches!(kernel, Kernel::Ssr) || (compute && storage_textures >= 1)
                 );
             }
         }

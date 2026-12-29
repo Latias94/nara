@@ -93,27 +93,21 @@ impl GeometryQueue {
         (meshes, multi_meshes)
     }
 
-    pub(super) fn read_frame_images(
-        world: &World,
-        scene: &ExtractedScene2d,
-        frame: &RenderFramePacket,
-        sprites: &SpriteBatches,
-        canvas: &mut CanvasViews,
-        produced: impl Fn(Handle<RenderImage2d>) -> bool,
-        read: &mut dyn FnMut(Handle<RenderImage2d>),
-    ) {
+    pub(super) fn has_frame_images(world: &World) -> bool {
         let (meshes, multi_meshes) = Self::extracted(world);
-        if !meshes
+        meshes
             .iter()
             .flat_map(ExtractedMesh2d::textures)
             .chain(multi_meshes.iter().filter_map(|mesh| mesh.texture.as_ref()))
             .any(|texture| texture.target().is_some())
-        {
-            return;
-        }
-        let mut draws = Self::default();
-        draws.capture(world, scene, frame, sprites, canvas, &[]);
-        for mesh in &draws.mesh_sources {
+    }
+
+    pub(super) fn read_frame_images(
+        &self,
+        produced: impl Fn(Handle<RenderImage2d>) -> bool,
+        read: &mut dyn FnMut(Handle<RenderImage2d>),
+    ) {
+        for mesh in &self.mesh_sources {
             if let Some(image) = mesh.image.as_ref().and_then(PreparedTexture2d::target) {
                 read(image);
             }
@@ -127,8 +121,7 @@ impl GeometryQueue {
                 }
             }
         }
-        draws
-            .multi_mesh_sources
+        self.multi_mesh_sources
             .iter()
             .filter_map(|mesh| mesh.texture.as_ref()?.target())
             .for_each(read);
@@ -164,23 +157,9 @@ impl GeometryQueue {
     ) {
         use crate::material::SamplerDescriptor;
 
-        fn resolve_prepared(
-            tex: &PreparedTexture2d,
-        ) -> Option<&nara_render_core::image::PreparedImageResource> {
-            match tex {
-                PreparedTexture2d::Image(snap) | PreparedTexture2d::Product(_, snap) => {
-                    Some(snap.resource())
-                }
-                PreparedTexture2d::Inline(res) => Some(res),
-                PreparedTexture2d::RenderTarget(_) => None,
-            }
-        }
-
-        let views = frame.views();
-        for (view_index, view_draws) in self.views.iter().enumerate() {
-            let view = views.get(view_index);
-            let vp_w = view.map_or(512.0, |v| v.viewport.physical_width as f32 * 0.5);
-            let vp_h = view.map_or(512.0, |v| v.viewport.physical_height as f32 * 0.5);
+        for (view, view_draws) in frame.views().iter().zip(&self.views) {
+            let vp_w = view.viewport.physical_width as f32 * 0.5;
+            let vp_h = view.viewport.physical_height as f32 * 0.5;
             let viewport_px = (vp_w * 2.0).max(vp_h * 2.0).max(1.0);
             for draw in &view_draws.draws {
                 match draw.geometry {
@@ -198,7 +177,9 @@ impl GeometryQueue {
                             viewport_px
                         };
                         let sampler = SamplerDescriptor::LINEAR_CLAMP;
-                        if let Some(image) = mesh.image.as_ref().and_then(resolve_prepared) {
+                        if let Some(image) =
+                            mesh.image.as_ref().and_then(PreparedTexture2d::resource)
+                        {
                             visit(image, sampler, screen_px);
                         }
                         if let NormalMapState::Ready(normal) = &mesh.normal {
@@ -206,7 +187,7 @@ impl GeometryQueue {
                         }
                         if let Some(capture) = &mesh.capture {
                             for (_, tex) in &capture.textures {
-                                if let Some(image) = resolve_prepared(tex) {
+                                if let Some(image) = tex.resource() {
                                     visit(image, sampler, screen_px);
                                 }
                             }
@@ -224,7 +205,9 @@ impl GeometryQueue {
                     Geometry::MultiMesh { source, .. } => {
                         let multi = &self.multi_mesh_sources[source];
                         let sampler = SamplerDescriptor::LINEAR_CLAMP;
-                        if let Some(image) = multi.texture.as_ref().and_then(resolve_prepared) {
+                        if let Some(image) =
+                            multi.texture.as_ref().and_then(PreparedTexture2d::resource)
+                        {
                             visit(image, sampler, viewport_px);
                         }
                         if let NormalMapState::Ready(normal) = &multi.normal {
@@ -578,7 +561,7 @@ impl GeometryQueue {
         (index, draw): (usize, &QueuedGeometry),
         (transforms, uniforms, view_offset): (
             Option<&wgpu::Buffer>,
-            Option<&wgpu::Buffer>,
+            Option<&super::pipeline::UniformBuffer>,
             Option<u64>,
         ),
         mesh_instance: &mut u32,

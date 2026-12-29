@@ -263,14 +263,18 @@ impl RenderFeature3d for ContactShadows {
 
 #[cfg(all(test, not(target_family = "wasm")))]
 #[test]
-#[ignore = "requires a Vulkan WGPU adapter"]
+#[ignore = "requires a native WGPU adapter"]
 fn retained_contact_shadows_survive_only_until_release() {
     use nara_render_core::{
         Extent2d, RenderFrameSourceGeneration, RenderImage2d, RenderImagePacket, RenderImageTargets,
     };
     let gpu = nara_render_core::gpu::GpuContext::request(
         wgpu::Instance::new(wgpu::InstanceDescriptor {
-            backends: wgpu::Backends::VULKAN,
+            backends: if cfg!(target_os = "macos") {
+                wgpu::Backends::METAL
+            } else {
+                wgpu::Backends::VULKAN
+            },
             ..wgpu::InstanceDescriptor::new_without_display_handle_from_env()
         }),
         None,

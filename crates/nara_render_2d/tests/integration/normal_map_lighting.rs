@@ -32,8 +32,8 @@ use nara_render_core::{
     Extent2d, ExtractedViews, PostProcessMode, RenderImage2d, RenderImagePacket,
     RenderImageTargets, RenderPlugin, RenderTarget, build_image_render_frame_packet,
     gpu::{
-        GpuContext, GpuDeviceRequirements, GpuFeatureTier, RenderInput, Renderer, WgpuImageOutput,
-        WgpuNativeWorkStats, readback_rgba8,
+        GpuContext, GpuDeviceRequirements, GpuFeatureTier, RenderInput, RenderReport, Renderer,
+        WgpuImageOutput, WgpuNativeWorkStats, readback_rgba8,
     },
     image::{ImageAsset, ImageColorSpace, ImageExtent, ImageFormat, ImagePreparePlugin},
 };
@@ -49,7 +49,7 @@ const PIXELS_PER_UNIT: f32 = HEIGHT as f32 / VIEW_HEIGHT;
 const FLAT_NORMAL: [u8; 4] = [128, 128, 255, 255];
 
 #[test]
-#[ignore = "requires a native Vulkan adapter"]
+#[ignore = "requires a native WGPU adapter"]
 fn srgb_normal_interpolates_in_tangent_space() {
     let (mut app, image) = fixture();
     let world = app.world_mut().unwrap();
@@ -90,7 +90,7 @@ fn srgb_normal_interpolates_in_tangent_space() {
 }
 
 #[test]
-#[ignore = "requires a native Vulkan adapter"]
+#[ignore = "requires a native WGPU adapter"]
 fn adjacent_normal_atlas_frames_do_not_bleed_under_flips() {
     let (mut app, image) = fixture();
     let world = app.world_mut().unwrap();
@@ -138,7 +138,7 @@ fn adjacent_normal_atlas_frames_do_not_bleed_under_flips() {
 }
 
 #[test]
-#[ignore = "requires a native Vulkan adapter"]
+#[ignore = "requires a native WGPU adapter"]
 fn pending_normal_image_matches_the_first_resident_flat_frame() {
     let (mut app, image) = fixture();
     let map = allocate_anonymous_handle().unwrap();
@@ -187,7 +187,7 @@ fn pending_normal_image_matches_the_first_resident_flat_frame() {
 }
 
 #[test]
-#[ignore = "requires a native Vulkan adapter"]
+#[ignore = "requires a native WGPU adapter"]
 fn optional_normal_map_survives_oversized_and_busy_staging() {
     const BUDGET: usize = 128 * 1024;
     let (mut app, image) = fixture();
@@ -280,7 +280,7 @@ fn staging_backend(gpu_staging_bytes: usize) -> SegmentedAssetBackend {
 }
 
 #[test]
-#[ignore = "requires a native Vulkan adapter"]
+#[ignore = "requires a native WGPU adapter"]
 fn point_light_reverses_relief_and_respects_sprite_orientation() {
     let (mut app, image) = fixture();
     let world = app.world_mut().unwrap();
@@ -403,7 +403,7 @@ fn point_light_reverses_relief_and_respects_sprite_orientation() {
 }
 
 #[test]
-#[ignore = "requires a native Vulkan adapter"]
+#[ignore = "requires a native WGPU adapter"]
 fn spotlight_penumbra_and_flat_sprites_survive_normal_lighting() {
     let (mut app, image) = fixture();
     let world = app.world_mut().unwrap();
@@ -516,7 +516,7 @@ fn spotlight_penumbra_and_flat_sprites_survive_normal_lighting() {
 }
 
 #[test]
-#[ignore = "requires a native Vulkan adapter"]
+#[ignore = "requires a native WGPU adapter"]
 fn subtexel_motion_reuses_shadow_seeds_and_a_long_pan_refreshes_them() {
     let (mut app, image) = fixture();
     let world = app.world_mut().unwrap();
@@ -555,7 +555,7 @@ fn subtexel_motion_reuses_shadow_seeds_and_a_long_pan_refreshes_them() {
 }
 
 #[test]
-#[ignore = "requires a native Vulkan adapter"]
+#[ignore = "requires a native WGPU adapter"]
 fn soft_shadow_checks_the_tail_past_a_long_parallel_wall() {
     let (mut app, image) = fixture();
     let world = app.world_mut().unwrap();
@@ -611,7 +611,7 @@ struct OverlayParameters {
 
 #[cfg(feature = "shader-reflect")]
 #[test]
-#[ignore = "requires a native Vulkan adapter"]
+#[ignore = "requires a native WGPU adapter"]
 fn normal_lighting_keeps_custom_texture_slots_discard_and_blending() {
     let (mut app, image) = fixture();
     let world = app.world_mut().unwrap();
@@ -828,22 +828,46 @@ impl Probe {
     }
 
     fn with_tier(app: App, image: RenderImagePacket, tier: Option<GpuFeatureTier>) -> Self {
-        let mut descriptor = wgpu::InstanceDescriptor::new_without_display_handle_from_env();
-        descriptor.backends = wgpu::Backends::VULKAN;
-        let gpu = GpuContext::request_with_requirements(
-            wgpu::Instance::new(descriptor),
-            None,
+        Self::with_device(
+            app,
+            image,
             GpuDeviceRequirements {
                 max_feature_tier: tier,
                 ..Default::default()
             },
+        )
+    }
+
+    fn with_device(
+        app: App,
+        image: RenderImagePacket,
+        requirements: GpuDeviceRequirements,
+    ) -> Self {
+        let tier = requirements.max_feature_tier;
+        let mut descriptor = wgpu::InstanceDescriptor::new_without_display_handle_from_env();
+        descriptor.backends = if cfg!(target_os = "macos") {
+            wgpu::Backends::METAL
+        } else {
+            wgpu::Backends::VULKAN
+        };
+        let gpu = GpuContext::request_with_requirements(
+            wgpu::Instance::new(descriptor),
+            None,
+            requirements,
         )
         .unwrap();
         if let Some(tier) = tier {
             assert_eq!(gpu.feature_tier(), tier);
         }
         let adapter = gpu.adapter().get_info();
-        assert_eq!(adapter.backend, wgpu::Backend::Vulkan);
+        assert_eq!(
+            adapter.backend,
+            if cfg!(target_os = "macos") {
+                wgpu::Backend::Metal
+            } else {
+                wgpu::Backend::Vulkan
+            }
+        );
         let limits = gpu.device().limits();
         eprintln!(
             "2D normal lighting adapter: {adapter:?}; stage limits textures/samplers/storage buffers: {}/{}/{}",
@@ -877,6 +901,11 @@ impl Probe {
     }
 
     fn render(&mut self) -> (WgpuImageOutput, WgpuNativeWorkStats) {
+        let (output, report) = self.render_report();
+        (output, report.work)
+    }
+
+    fn render_report(&mut self) -> (WgpuImageOutput, RenderReport) {
         self.frame += 1;
         self.runtime.drive(Duration::from_millis(17)).unwrap();
         let world = self.runtime.world();
@@ -888,16 +917,14 @@ impl Probe {
         )
         .unwrap()
         .unwrap();
-        let (output, report) = self
-            .renderer
+        self.renderer
             .render_to_image(world, &RenderInput::capture(world, packet))
-            .unwrap();
-        (output, report.work)
+            .unwrap()
     }
 }
 
 #[test]
-#[ignore = "requires a native Vulkan adapter"]
+#[ignore = "requires a native WGPU adapter"]
 fn directional_normal_basis_and_jfa_distance_penumbra() {
     use nara_render_2d::DirectionalLight2d;
     let (mut app, image) = fixture();
@@ -959,7 +986,7 @@ fn directional_normal_basis_and_jfa_distance_penumbra() {
 }
 
 #[test]
-#[ignore = "requires a native Vulkan adapter"]
+#[ignore = "requires a native WGPU adapter"]
 fn directional_shadow_tail_accumulates_penumbra_along_a_parallel_wall() {
     use nara_render_2d::DirectionalLight2d;
     let (mut app, image) = fixture();
@@ -1004,7 +1031,7 @@ fn directional_shadow_tail_accumulates_penumbra_along_a_parallel_wall() {
 }
 
 #[test]
-#[ignore = "requires a native Vulkan adapter"]
+#[ignore = "requires a native WGPU adapter"]
 fn nine_slice_surface_matches_sprite_normal_map() {
     use nara_render_2d::sprite::{NineSlice, SpriteScaleMode};
     use nara_render_data::LightSurface2d;

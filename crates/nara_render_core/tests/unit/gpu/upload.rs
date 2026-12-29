@@ -1,0 +1,109 @@
+use super::*;
+
+#[test]
+fn dirty_intervals_bridge_clip_and_reuse_storage() {
+    let mut dirty = DirtyRangePolicy::new(0.75);
+    for r in [12..16, 2..4, 9..13, 4..9, 19..19, 24..28] {
+        dirty.mark(r);
+    }
+    assert_eq!(dirty.ranges(), [2..16, 24..28]);
+    let capacity = dirty.ranges.capacity();
+    dirty.prepare(20, 20);
+    assert_eq!(dirty.ranges(), std::slice::from_ref(&(0..16)));
+    for _ in 0..64 {
+        dirty.clear();
+        dirty.mark_elements::<u16>(1..3);
+        dirty.mark(7..8);
+        dirty.prepare(20, 20);
+        assert_eq!(dirty.ranges(), std::slice::from_ref(&(0..8)));
+        assert_eq!(dirty.ranges.capacity(), capacity);
+    }
+}
+
+#[test]
+fn dirty_threshold_recreation_and_new_tails_initialize_exact_bytes() {
+    let mut dirty = DirtyRangePolicy::new(0.5);
+    dirty.mark(0..4);
+    dirty.mark(12..16);
+    dirty.prepare(16, 16);
+    assert_eq!(dirty.ranges(), std::slice::from_ref(&(0..16)));
+    dirty.clear();
+    dirty.prepare(0, 10);
+    assert_eq!(dirty.ranges(), std::slice::from_ref(&(0..12)));
+    dirty.clear();
+    dirty.prepare(8, 10);
+    let mut actual = [0xff; 12];
+    for r in dirty.ranges() {
+        write_range(&[1; 10], r.clone(), |offset, data| {
+            assert_eq!(offset, 8);
+            actual[8..].copy_from_slice(data);
+        });
+    }
+    assert_eq!(&actual[8..], &[1, 1, 0, 0]);
+    dirty.clear();
+    dirty.prepare(10, 10);
+    assert!(dirty.ranges().is_empty());
+}
+
+#[test]
+fn growth_is_bounded_and_steady_state_needs_no_recreation() {
+    assert_eq!(growth(0, 0, 100).unwrap(), None);
+    assert_eq!(growth(0, 1, 100).unwrap(), Some(4));
+    assert_eq!(growth(4, 33, 100).unwrap(), Some(64));
+    for len in 0..=64 {
+        assert_eq!(growth(64, len, 100).unwrap(), None);
+    }
+    assert_eq!(growth(64, 65, 101).unwrap(), Some(100));
+    assert!(growth(64, 101, 101).is_err());
+    assert!(ResidentBuffer::new("test", Usage::MAP_READ).is_err());
+    for usage in [Usage::STORAGE, Usage::UNIFORM, Usage::INDEX, Usage::VERTEX] {
+        let empty = ResidentBuffer::new("test", usage).unwrap();
+        assert_eq!(empty.capacity_bytes(), 0);
+        assert!(empty.allocation_id().is_none());
+    }
+}
+
+#[test]
+fn frame_payload_obeys_each_alignment_zeroes_padding_and_reuses_capacity() {
+    let mut builder = FrameUploadBuilder::new(&wgpu::Limits {
+        min_uniform_buffer_offset_alignment: 256,
+        min_storage_buffer_offset_alignment: 64,
+        max_buffer_size: 272,
+        ..Default::default()
+    });
+    let mut capacity = None;
+    for _ in 0..32 {
+        builder.clear();
+        let a = builder.push_uniform(&[1u32; 4]).unwrap();
+        let b = builder.push_storage(&[2u32, 3]).unwrap();
+        let c = builder.push_uniform(&[4u32; 4]).unwrap();
+        assert_eq!((a.offset, b.offset, c.offset), (0, 64, 256));
+        assert_eq!((a.size.get(), b.size.get()), (16, 8));
+        assert_eq!(
+            &builder.bytes()[64..72],
+            bytemuck::cast_slice::<_, u8>(&[2u32, 3])
+        );
+        assert!(builder.bytes()[72..256].iter().all(|&v| v == 0));
+        assert!(builder.push_storage::<u32>(&[]).is_err());
+        assert!(builder.push_uniform(&0u32).is_err());
+        assert_eq!(builder.bytes().len(), 272);
+        assert_eq!(
+            *capacity.get_or_insert(builder.bytes.capacity()),
+            builder.bytes.capacity()
+        );
+    }
+}
+
+#[test]
+fn invalid_binding_sizes_leave_pending_payload_intact() {
+    let mut builder = FrameUploadBuilder::new(&wgpu::Limits {
+        max_uniform_buffer_binding_size: 16,
+        max_storage_buffer_binding_size: 16,
+        ..Default::default()
+    });
+    builder.push_uniform(&42u32).unwrap();
+    assert!(builder.push_storage(&[1u16; 3]).is_err());
+    assert!(builder.push_storage(&[0u32; 5]).is_err());
+    assert!(builder.push_uniform(&[0u32; 5]).is_err());
+    assert_eq!(builder.bytes(), &42u32.to_ne_bytes());
+}

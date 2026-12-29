@@ -5,26 +5,24 @@ use nara_core::Color;
 use nara_render_core::{
     ExtractedView, ViewLoadOp,
     gpu::{
-        RenderPassContext, RenderPipelineCache, RenderTargetView, ViewPassResources,
+        LayoutEntries, RenderPassContext, RenderPipelineCache, RenderTargetView, ViewPassResources,
         WgpuRenderError, begin_color_pass, premultiplied_clear_color,
     },
 };
 use nara_render_data::CanvasBlendMode2d;
 
 use crate::{
+    msaa_plan::STENCIL_FORMAT,
     shader::builtin::{CANVAS_COMPOSITE_2D, CLIP_MASK_2D},
     sprite_render::clip::Mask,
 };
 
 use super::super::{
     PreparedView,
-    draw::{RasterClip, draw_list},
-    pipeline::UniformBindings,
+    draw::{RasterClip, RasterTarget, draw_list},
+    pipeline::{TextureBinding, UniformBindings, UniformSlice},
 };
-use super::{
-    CanvasCommands, CanvasView, Command, CompositeUniform, MAX_CANVAS_GROUP_DEPTH, STENCIL_FORMAT,
-    Scope,
-};
+use super::{CanvasCommands, CanvasView, Command, CompositeUniform, MAX_CANVAS_GROUP_DEPTH, Scope};
 
 #[derive(Clone, Copy, PartialEq, Eq, Hash)]
 enum CompositeBlend {
@@ -35,6 +33,7 @@ enum CompositeBlend {
 }
 
 pub(in super::super) struct CanvasComposite {
+    backend: wgpu::Backend,
     textures: wgpu::BindGroupLayout,
     shader: wgpu::ShaderModule,
     layout: wgpu::BindGroupLayout,
@@ -49,6 +48,7 @@ impl CanvasComposite {
         device: &wgpu::Device,
         frame: u64,
         textures: &wgpu::BindGroupLayout,
+        backend: wgpu::Backend,
     ) -> Self {
         let shader = device.create_shader_module(wgpu::ShaderModuleDescriptor {
             label: Some("nara.2d.canvas"),
@@ -59,6 +59,7 @@ impl CanvasComposite {
             entries: &composite_entries(),
         });
         Self {
+            backend,
             textures: textures.clone(),
             shader,
             layout,
@@ -72,6 +73,12 @@ impl CanvasComposite {
     pub(in super::super) fn prune(&mut self, frame: u64) {
         self.frame = frame;
         self.bindings.prune(frame);
+        if let Some(stencil) = &mut self.stencil {
+            stencil.groups.clear();
+            if let Some(sprites) = &mut stencil.sprites {
+                sprites.clear();
+            }
+        }
     }
 
     pub(in super::super) fn record(
@@ -82,14 +89,14 @@ impl CanvasComposite {
         canvas: &CanvasView,
         prepared: &PreparedView,
     ) -> Result<(), WgpuRenderError> {
-        let mut targets = [pass.write(texture::SCENE)?.target; MAX_CANVAS_GROUP_DEPTH + 1];
+        let mut targets = [pass.write(texture::SCENE)?; MAX_CANVAS_GROUP_DEPTH + 1];
         for (index, target) in targets
             .iter_mut()
             .enumerate()
             .take(canvas.depth + 1)
             .skip(1)
         {
-            *target = pass.write(texture::CANVAS_GROUP.indexed(index - 1))?.target;
+            *target = pass.write(texture::CANVAS_GROUP.indexed(index - 1))?;
         }
         let stencil = canvas
             .stencil
@@ -122,8 +129,15 @@ impl CanvasComposite {
         depth: usize,
         load: ViewLoadOp,
     ) -> Result<(), WgpuRenderError> {
-        let target = recorder.targets[depth];
-        if let ViewLoadOp::Clear(color) = load {
+        let target = recorder.targets[depth].target;
+        let commands = &recorder.commands.scopes[scope];
+        let mut view = ExtractedView {
+            load: ViewLoadOp::Load,
+            ..recorder.view
+        };
+        if matches!(commands.commands.first(), Some(Command::Draws(..))) {
+            view.load = load;
+        } else if let ViewLoadOp::Clear(color) = load {
             drop(begin_color_pass(
                 recorder.ctx.encoder,
                 target.view,
@@ -131,11 +145,6 @@ impl CanvasComposite {
                 wgpu::LoadOp::Clear(premultiplied_clear_color(color)),
             ));
         }
-        let view = ExtractedView {
-            load: ViewLoadOp::Load,
-            ..recorder.view
-        };
-        let commands = &recorder.commands.scopes[scope];
         for command in &commands.commands {
             match command {
                 Command::Copy => {
@@ -182,13 +191,18 @@ impl CanvasComposite {
                     };
                     draw_list(
                         recorder.ctx.encoder,
-                        target,
+                        RasterTarget {
+                            color: target.view,
+                            resolve: None,
+                            backend: self.backend,
+                        },
                         &view,
                         recorder.prepared,
                         draws,
                         None,
                         clip,
                     )?;
+                    view.load = ViewLoadOp::Load;
                     recorder.ctx.record_draw_calls(draws.len());
                     recorder.ctx.record_world_instances(
                         draws.iter().map(|draw| draw.instances.len()).sum(),
@@ -218,7 +232,7 @@ impl CanvasComposite {
         &mut self,
         recorder: &mut CanvasRecorder<'_, '_>,
         target: RenderTargetView<'_>,
-        source: RenderTargetView<'_>,
+        source: nara_render_core::gpu::GraphTexture<'_>,
         scope: &Scope,
     ) -> Result<(), WgpuRenderError> {
         let uniform = recorder.uniform::<CompositeUniform>(scope.offset)?;
@@ -228,7 +242,12 @@ impl CanvasComposite {
             ctx.device,
             &self.layout,
             uniform,
-            vec![(1, source.view.clone())],
+            &[Some(TextureBinding {
+                binding: 1,
+                view: source.target.view.clone(),
+                allocation: source.allocation_id,
+                revision: nara_render_core::gpu::PhysicalImageRevision::ZERO,
+            })],
             self.frame,
         );
         let modes: &[CompositeBlend] = match scope.blend {
@@ -240,6 +259,25 @@ impl CanvasComposite {
             ],
         };
         let pipeline_cache = ctx.pipeline_cache();
+        let mut pipelines = [None, None];
+        for (slot, &mode) in pipelines.iter_mut().zip(modes) {
+            let (pipeline, ()) =
+                self.pipelines
+                    .get_or_try_create((target.format, mode), self.frame, |device| {
+                        Ok((
+                            create_pipeline(
+                                device,
+                                pipeline_cache,
+                                &self.shader,
+                                &self.layout,
+                                target.format,
+                                mode,
+                            ),
+                            (),
+                        ))
+                    })?;
+            *slot = Some(pipeline);
+        }
         let mut pass = begin_color_pass(
             ctx.encoder,
             target.view,
@@ -256,23 +294,8 @@ impl CanvasComposite {
         );
         scope.parent.clip.scissor.apply(&mut pass);
         pass.set_bind_group(0, &binding, &[]);
-        for &mode in modes {
-            let (pipeline, ()) =
-                self.pipelines
-                    .get_or_try_create((target.format, mode), self.frame, |device| {
-                        Ok((
-                            create_pipeline(
-                                device,
-                                pipeline_cache,
-                                &self.shader,
-                                &self.layout,
-                                target.format,
-                                mode,
-                            ),
-                            (),
-                        ))
-                    })?;
-            pass.set_pipeline(&pipeline);
+        for pipeline in pipelines.iter().flatten() {
+            pass.set_pipeline(pipeline);
             pass.draw(0..3, 0..1);
         }
         drop(pass);
@@ -284,7 +307,7 @@ impl CanvasComposite {
 struct CanvasRecorder<'a, 'gpu> {
     ctx: &'a mut RenderPassContext<'gpu>,
     view: ExtractedView,
-    targets: &'a [RenderTargetView<'a>],
+    targets: &'a [nara_render_core::gpu::GraphTexture<'a>],
     stencil: Option<&'a wgpu::TextureView>,
     snapshot: Option<&'a wgpu::Texture>,
     mask: Option<(
@@ -297,17 +320,13 @@ struct CanvasRecorder<'a, 'gpu> {
 }
 
 impl<'a> CanvasRecorder<'a, '_> {
-    fn uniform<T>(&self, offset: u64) -> Result<wgpu::BufferBinding<'a>, WgpuRenderError> {
+    fn uniform<T>(&self, offset: u64) -> Result<UniformSlice<'a>, WgpuRenderError> {
         let buffer = self
             .prepared
             .canvas_uniforms
             .as_ref()
             .ok_or(WgpuRenderError::Capacity("missing canvas uniforms"))?;
-        Ok(wgpu::BufferBinding {
-            buffer,
-            offset,
-            size: wgpu::BufferSize::new(size_of::<T>() as u64),
-        })
+        Ok(buffer.binding(offset, size_of::<T>() as u64))
     }
 }
 
@@ -324,11 +343,20 @@ impl StencilWriter {
             label: Some("nara.2d.clip_mask"),
             source: wgpu::ShaderSource::Wgsl(CLIP_MASK_2D().into()),
         });
+        let layout = device.create_bind_group_layout(&wgpu::BindGroupLayoutDescriptor {
+            label: Some("nara.2d.clip_mask"),
+            entries: &stencil_entries(),
+        });
+        let pipeline_layout = device.create_pipeline_layout(&wgpu::PipelineLayoutDescriptor {
+            label: Some("nara.2d.clip_mask"),
+            bind_group_layouts: &[Some(&layout)],
+            immediate_size: 0,
+        });
         let pipeline = nara_render_core::gpu::GpuContext::create_render_pipeline(
             device,
             &wgpu::RenderPipelineDescriptor {
                 label: Some("nara.2d.clip_mask"),
-                layout: None,
+                layout: Some(&pipeline_layout),
                 vertex: wgpu::VertexState {
                     module: &shader,
                     entry_point: Some("vs_main"),
@@ -348,7 +376,6 @@ impl StencilWriter {
                 cache,
             },
         );
-        let layout = pipeline.get_bind_group_layout(0);
         Self {
             sprites: None,
             pipeline,
@@ -390,13 +417,8 @@ impl StencilWriter {
         while let Some(index) = mask {
             let entry = &recorder.canvas.masks[index];
             let uniform = recorder.uniform::<Mask>(entry.offset)?;
-            self.groups.push(bindings.bind(
-                recorder.ctx.device,
-                &self.layout,
-                uniform,
-                Vec::new(),
-                frame,
-            ));
+            self.groups
+                .push(bindings.bind(recorder.ctx.device, &self.layout, uniform, &[], frame));
             mask = entry.parent;
         }
         // Build the channel union (or its complement), then intersect it with
@@ -439,7 +461,7 @@ impl StencilWriter {
                     .ok_or(WgpuRenderError::Capacity(
                         "missing sprite mask cutoff stream",
                     ))?,
-            );
+            )?;
         }
         pass.set_pipeline(&self.pipeline);
         for group in &self.groups {
@@ -553,26 +575,16 @@ fn create_pipeline(
 }
 
 pub(super) fn composite_entries() -> [wgpu::BindGroupLayoutEntry; 2] {
-    [
-        wgpu::BindGroupLayoutEntry {
-            binding: 0,
-            visibility: wgpu::ShaderStages::FRAGMENT,
-            ty: wgpu::BindingType::Buffer {
-                ty: wgpu::BufferBindingType::Uniform,
-                has_dynamic_offset: false,
-                min_binding_size: wgpu::BufferSize::new(size_of::<CompositeUniform>() as u64),
-            },
-            count: None,
-        },
-        wgpu::BindGroupLayoutEntry {
-            binding: 1,
-            visibility: wgpu::ShaderStages::FRAGMENT,
-            ty: wgpu::BindingType::Texture {
-                sample_type: wgpu::TextureSampleType::Float { filterable: false },
-                view_dimension: wgpu::TextureViewDimension::D2,
-                multisampled: false,
-            },
-            count: None,
-        },
-    ]
+    LayoutEntries(wgpu::ShaderStages::FRAGMENT).sequential([
+        LayoutEntries::uniform::<CompositeUniform>(false),
+        LayoutEntries::sampled(
+            wgpu::TextureSampleType::Float { filterable: false },
+            wgpu::TextureViewDimension::D2,
+            false,
+        ),
+    ])
+}
+
+pub(super) fn stencil_entries() -> [wgpu::BindGroupLayoutEntry; 1] {
+    LayoutEntries(wgpu::ShaderStages::FRAGMENT).sequential([LayoutEntries::uniform::<Mask>(false)])
 }

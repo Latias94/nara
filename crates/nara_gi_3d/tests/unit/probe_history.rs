@@ -10,7 +10,11 @@ use super::*;
 fn gpu_ddgi_seeds_every_entered_slot_across_signed_scroll_and_full_wrap() {
     let gpu = GpuContext::request(
         wgpu::Instance::new(wgpu::InstanceDescriptor {
-            backends: wgpu::Backends::VULKAN,
+            backends: if cfg!(target_os = "macos") {
+                wgpu::Backends::METAL
+            } else {
+                wgpu::Backends::VULKAN
+            },
             ..wgpu::InstanceDescriptor::new_without_display_handle_from_env()
         }),
         None,

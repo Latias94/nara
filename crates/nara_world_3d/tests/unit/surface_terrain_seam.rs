@@ -11,7 +11,15 @@ use super::*;
 #[test]
 #[ignore = "requires a native Vulkan adapter"]
 fn zero_skirt_clipmaps_share_the_displaced_snow_edge() {
-    let gpu = OffscreenRunner::request_gpu(Some(wgpu::Backends::VULKAN), None).unwrap();
+    let gpu = OffscreenRunner::request_gpu(
+        Some(if cfg!(target_os = "macos") {
+            wgpu::Backends::METAL
+        } else {
+            wgpu::Backends::VULKAN
+        }),
+        None,
+    )
+    .unwrap();
     let source = format!(
         "{}\n{}",
         TERRAIN_3D(),

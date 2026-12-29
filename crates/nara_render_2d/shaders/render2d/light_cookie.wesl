@@ -35,5 +35,6 @@ fn fs_straight(input: Vertex) -> @location(0) vec4f {
 @fragment
 fn fs_premultiplied(input: Vertex) -> @location(0) vec4f {
     let color = copy_padded(input);
-    return vec4f(color.rgb / max(color.a, 1e-10), color.a);
+    let rgb = select(vec3f(0.0), color.rgb / max(color.a, 1e-10), color.a > 0.0);
+    return vec4f(rgb, color.a);
 }

@@ -1,10 +1,7 @@
 use nara_core::Vec2;
 use nara_render_core::{
     CapturedRenderTime, ExtractedView,
-    gpu::{
-        GpuContext, RenderPassContext, RenderPipelineCache, ResidencyBindGroupCache, ViewGraph,
-        WgpuRenderError,
-    },
+    gpu::{GpuContext, RenderPassContext, WgpuRenderError},
 };
 
 use crate::sprite_render::batching::{SpriteBatch, SpriteBatchKind};
@@ -19,7 +16,7 @@ use super::{
     geometry::{BatchGeometry, FrameGeometry, TileBuffers, normal_encoding},
     meshes::MeshBuffers2d,
     multi_mesh::MultiMeshBuffers,
-    pipeline::{CutoffMode, Pipelines, UniformBindings},
+    pipeline::{CutoffMode, Pipelines, UniformBindings, UniformBuffer},
     promotion::{BoundMaterial, LastGoodMaterials},
     skin,
     textures::SpriteTextureCache,
@@ -34,13 +31,14 @@ pub(super) struct PreparedView {
     pub(super) view_binding: Option<wgpu::BindGroup>,
     pub(super) cutoffs: Option<wgpu::Buffer>,
     pub(super) cutoff_mode: CutoffMode,
-    pub(super) canvas_uniforms: Option<wgpu::Buffer>,
-    pub(super) lighting_uniforms: Option<wgpu::Buffer>,
+    pub(super) canvas_uniforms: Option<UniformBuffer>,
+    pub(super) lighting_uniforms: Option<UniformBuffer>,
     pub(super) immediates: Option<WgpuTileView>,
 }
 
 pub(super) struct NativeScene {
     pub(super) gpu: GpuContext,
+    pub(super) backend: wgpu::Backend,
     pub(super) frame: u64,
     pub(super) textures: SpriteTextureCache,
     pub(super) pipelines: Pipelines,
@@ -56,42 +54,30 @@ pub(super) struct NativeScene {
     pub(super) palettes: skin::PaletteBuffers,
     pub(super) skinning: skin::SkinningLimits,
     pub(super) multi_meshes: MultiMeshBuffers,
-    pub(super) multi_mesh_uniforms: UniformBindings,
     pub(super) tile_projection: Projection,
     pub(super) uniforms: UniformBindings,
     pub(super) canvas: Option<CanvasComposite>,
-    pub(super) clear_shader: Option<wgpu::ShaderModule>,
-    pub(super) clear_pipelines: RenderPipelineCache<wgpu::TextureFormat, wgpu::BindGroupLayout>,
-    pub(super) clear_groups: ResidencyBindGroupCache<(wgpu::BindGroupLayout, wgpu::Buffer)>,
 }
 
-impl SpriteTilePass {
+impl super::CapturedTarget2d {
     pub(super) fn stage_custom_pipelines(
         &self,
-        graph: &ViewGraph<'_>,
+        native: &mut NativeScene,
+        index: usize,
         view: &ExtractedView,
-        lighting: &ViewLighting,
+        format: wgpu::TextureFormat,
     ) -> Result<(), WgpuRenderError> {
-        let candidates = &self.custom_batches[graph.pipeline_view_index()];
-        let mut meshes = self
-            .auxiliary
-            .custom_meshes(graph.pipeline_view_index())
-            .peekable();
-        if candidates.is_empty() && meshes.peek().is_none() {
-            return Ok(());
-        }
-        let mut scene = self.native.borrow_mut();
-        let submission = self.frame;
-        let Some(native) = scene.as_mut() else {
-            return Ok(());
-        };
-        let target = lighting.draw_target(graph.format());
+        let lighting = &self.view_lighting[index];
+        let candidates = &self.custom_batches[index];
+        let meshes = self.auxiliary.custom_meshes(index);
+        let submission = native.frame;
+        let target = lighting.draw_target(format);
         for mesh in meshes {
             if let Some(material) = &mesh.material {
                 native.pipelines.stage_custom(
                     &native.gpu,
                     &native.textures.layout,
-                    mesh.pipeline_key(graph.format(), lighting, native.skinning)?,
+                    mesh.pipeline_key(format, lighting, native.skinning)?,
                     material.generation(),
                     submission,
                     || false,
@@ -123,51 +109,59 @@ impl SpriteTilePass {
         }
         Ok(())
     }
+}
 
+impl SpriteTilePass {
     pub(super) fn prepare_draws(
         &mut self,
         ctx: &mut RenderPassContext<'_>,
     ) -> Result<(), WgpuRenderError> {
+        let native = NativeScene::get(&mut self.native, ctx.gpu_context(), self.frame);
+        let diagnostics = native.diagnostics.clone();
+        let mut geometry = std::mem::take(&mut native.staging);
+        let result = self.prepare_with_staging(ctx, &mut geometry);
+        geometry.finish_target();
+        let native = self.native.as_mut().expect("prepared 2D device");
+        native.diagnostics = diagnostics;
+        native.staging = geometry;
+        result
+    }
+
+    fn prepare_with_staging(
+        &mut self,
+        ctx: &mut RenderPassContext<'_>,
+        geometry: &mut FrameGeometry,
+    ) -> Result<(), WgpuRenderError> {
         let packet = ctx.frame;
+        let capture = self
+            .captures
+            .get_mut(&packet.target().logical_id())
+            .ok_or(WgpuRenderError::InvalidTarget("missing 2D capture"))?;
         let views = packet.views();
-        self.particle_simulation
-            .record(ctx, &self.auxiliary.particles, self.particle_time)?;
+        self.particle_simulation.record(
+            ctx,
+            &capture.auxiliary.particles,
+            capture.particle_time,
+        )?;
         if self.prepared.len() < views.len() {
             self.prepared
                 .resize_with(views.len(), PreparedView::default);
         }
-        if self.auxiliary.is_empty()
-            && self
-                .sprites
-                .as_slice()
-                .iter()
-                .enumerate()
-                .all(|(index, batch)| {
-                    packet
-                        .local_view_index(batch.view_index)
-                        .is_none_or(|view| {
-                            self.canvas
-                                .sprite_runs(
-                                    view,
-                                    &self.sprites,
-                                    DrawPosition(index, 0),
-                                    batch.instances.len(),
-                                )
-                                .next()
-                                .is_none()
-                        })
-                })
+        if capture.auxiliary.is_empty()
+            && (0..capture.sprites.len()).all(|i| capture.canvas.runs(i).is_empty())
         {
             return Ok(());
         }
         let submission = self.frame;
-        let native = NativeScene::get(self.native.get_mut(), ctx.gpu_context(), submission);
-        native.diagnostics = self.diagnostics.clone();
-        let staging = std::mem::take(&mut native.staging);
+        let native = NativeScene::get(&mut self.native, ctx.gpu_context(), submission);
+        if let Some(diagnostics) = &capture.diagnostics {
+            native.diagnostics = diagnostics.clone();
+        }
         let mut selected = Vec::new();
-        let mut geometry = if self.custom_batches.iter().all(Vec::is_empty) {
+        if capture.custom_batches.iter().all(Vec::is_empty) {
             let batches =
-                self.sprites
+                capture
+                    .sprites
                     .as_slice()
                     .iter()
                     .enumerate()
@@ -178,39 +172,39 @@ impl SpriteTilePass {
                             batch,
                         ))
                     });
-            FrameGeometry::collect(
-                staging,
+            FrameGeometry::collect_into(
+                geometry,
                 views,
                 batches,
-                &self.view_lighting,
-                (&self.canvas, &self.sprites),
-            )?
+                &capture.view_lighting,
+                (&capture.canvas, &capture.sprites),
+            )?;
         } else {
             selected = native.select_batches(
                 ctx,
-                &self.sprites,
-                &self.view_lighting,
-                &self.draw_owners,
-                &self.canvas,
+                &capture.sprites,
+                &capture.view_lighting,
+                &capture.draw_owners,
+                &capture.canvas,
             )?;
             let batches = selected.iter().map(|selected| {
                 let batch = selected.batch.as_ref();
                 (selected.view_index, selected.position, batch)
             });
-            FrameGeometry::collect(
-                staging,
+            FrameGeometry::collect_into(
+                geometry,
                 views,
                 batches,
-                &self.view_lighting,
-                (&self.canvas, &self.sprites),
-            )?
-        };
+                &capture.view_lighting,
+                (&capture.canvas, &capture.sprites),
+            )?;
+        }
 
         // Stock batches retain their packet index even when a target filters views.
         // Custom material selection can split one packet batch into multiple runs.
         let batch_for = |draw: &BatchGeometry| match selected.get(draw.source_index) {
             Some(source) => source.batch.as_ref(),
-            None => &self.sprites.as_slice()[draw.position.0],
+            None => &capture.sprites.as_slice()[draw.position.0],
         };
         let alignment = ctx
             .device
@@ -220,27 +214,28 @@ impl SpriteTilePass {
         let uniform_bytes = &mut self.uniform_bytes;
         pack_uniforms(
             uniform_bytes,
-            &mut geometry,
+            geometry,
             batch_for,
             views,
-            (packet.captured_time(), self.globals),
+            (packet.captured_time(), capture.globals),
             native.tile_projection,
             alignment,
         )?;
         for (index, (geometry, view)) in geometry.views.iter_mut().zip(views).enumerate() {
             if geometry.uniform_offset.is_none()
-                && self.auxiliary.custom_meshes(index).next().is_some()
+                && capture.auxiliary.custom_meshes(index).next().is_some()
             {
                 geometry.uniform_offset = Some(append_view_uniform(
                     uniform_bytes,
                     alignment as usize,
                     view,
-                    (packet.captured_time(), self.globals),
+                    (packet.captured_time(), capture.globals),
                     Vec2::ZERO,
                 )?);
             }
         }
-        self.auxiliary
+        capture
+            .auxiliary
             .pack_uniforms(uniform_bytes, alignment as usize)?;
         let lighting_offsets = &mut geometry.lighting_offsets;
         lighting_offsets.clear();
@@ -265,14 +260,14 @@ impl SpriteTilePass {
         for (index, (view, lighting)) in geometry
             .views
             .iter_mut()
-            .zip(&self.view_lighting)
+            .zip(&capture.view_lighting)
             .enumerate()
         {
             for draw in &mut view.batches {
                 let batch = batch_for(draw);
-                if lighting.forward() || lighting.normal_mapped(batch) {
+                if lighting.forward() {
                     let (record, _) = view.receiver_query.sprite_record(
-                        &self.sprites,
+                        &capture.sprites,
                         draw.position,
                         &default_surface,
                         batch.unlit,
@@ -280,23 +275,25 @@ impl SpriteTilePass {
                     draw.lighting_offset = Some(pack_lighting(record)?);
                 }
             }
-            self.auxiliary.pack_lighting(
+            capture.auxiliary.pack_lighting(
                 index,
                 lighting,
                 &view.receiver_query,
                 &mut pack_lighting,
             )?;
         }
-        self.canvas
+        capture
+            .canvas
             .pack_uniforms(uniform_bytes, alignment as usize)?;
         self.uniform_usage.observe(uniform_bytes.len());
         let uniforms = (!uniform_bytes.is_empty())
             .then(|| {
-                ctx.upload_buffer(
+                ctx.upload_buffer_with_allocation(
                     "nara_scene_uniforms",
                     wgpu::BufferUsages::UNIFORM,
                     uniform_bytes,
                 )
+                .map(|(buffer, id)| UniformBuffer(buffer, id))
             })
             .transpose()?;
         let dynamic = (!geometry.dynamic.is_empty())
@@ -326,15 +323,15 @@ impl SpriteTilePass {
                 )
             })
             .transpose()?;
-        let staging = &mut geometry;
+        let staging = geometry;
 
-        let mesh_transforms = self.auxiliary.prepare_transforms(ctx)?;
+        let mesh_transforms = capture.auxiliary.prepare_transforms(ctx)?;
         native.reset_cutoffs();
         let mut mesh_instance = 0u32;
         for (index, ((view, geometry), lighting)) in views
             .iter()
             .zip(&staging.views)
-            .zip(&self.view_lighting)
+            .zip(&capture.view_lighting)
             .enumerate()
         {
             let Some(mapping) = view.mapping_2d() else {
@@ -342,7 +339,12 @@ impl SpriteTilePass {
             };
             let target = lighting.draw_target(ctx.target.format);
             let prepared = &mut self.prepared[index];
-            let mut meshes = self.auxiliary.for_view(index).iter().enumerate().peekable();
+            let mut meshes = capture
+                .auxiliary
+                .for_view(index)
+                .iter()
+                .enumerate()
+                .peekable();
             // Write directly into the retained draw vector. A sprite-only view has no
             // intermediate draw or merge allocation, even in a frame with meshes elsewhere.
             for draw in &geometry.batches {
@@ -380,14 +382,16 @@ impl SpriteTilePass {
                         "scene instance buffer is missing",
                     ))?
                 };
-                let key = native.pipeline_key(batch, target, lighting);
+                let run = capture.canvas.run(draw.position);
+                let mut key = native.pipeline_key(batch, target, lighting);
+                key.premultiplied_texture |= run.samples_snapshot();
                 let surface = draw
                     .lighting_offset
                     .and_then(|_| {
-                        let (owner, _) = self
+                        let (owner, _) = capture
                             .sprites
                             .lighting_identity(draw.position.0, draw.position.1);
-                        owner.and_then(|owner| self.sprites.surface_for(owner, batch.kind))
+                        owner.and_then(|owner| capture.sprites.surface_for(owner, batch.kind))
                     })
                     .unwrap_or(&default_surface);
                 let mut sprite = native.prepare_draw(
@@ -402,6 +406,7 @@ impl SpriteTilePass {
                             .get(draw.source_index)
                             .and_then(|source| source.material.as_deref()),
                         surface,
+                        run.needs_original(),
                     ),
                 )?;
                 sprite.view_binding = uniforms
@@ -431,7 +436,7 @@ impl SpriteTilePass {
                         start = mesh.before;
                         sprite.source = DrawSource::Sprite(start);
                     }
-                    prepared.draws.push(self.auxiliary.prepare_draw(
+                    prepared.draws.push(capture.auxiliary.prepare_draw(
                         native,
                         ctx,
                         (mesh_index, mesh),
@@ -447,7 +452,7 @@ impl SpriteTilePass {
                 prepared.draws.push(sprite);
             }
             for (mesh_index, mesh) in meshes {
-                prepared.draws.push(self.auxiliary.prepare_draw(
+                prepared.draws.push(capture.auxiliary.prepare_draw(
                     native,
                     ctx,
                     (mesh_index, mesh),
@@ -481,6 +486,15 @@ impl SpriteTilePass {
             prepared.draw_usage.observe(prepared.draws.len());
             prepared.immediates = immediates;
         }
+        #[cfg(all(test, not(target_family = "wasm")))]
+        if let Some(inspect) = self.inspect_draws {
+            inspect(
+                &capture.sprites,
+                &self.prepared[..views.len()],
+                packet,
+                native.tile_projection,
+            );
+        }
         native.cutoff_usage.observe(native.cutoff_values.len());
         let cutoffs = if native.cutoff_values.len() > native.cutoff_mode.span(Projection::Clip) {
             ctx.upload_buffer(
@@ -495,8 +509,6 @@ impl SpriteTilePass {
             prepared.cutoffs = Some(cutoffs.clone());
             prepared.cutoff_mode = native.cutoff_mode;
         }
-        staging.finish_target();
-        native.staging = geometry;
         Ok(())
     }
 
@@ -512,7 +524,6 @@ impl SpriteTilePass {
         };
         let layout = self
             .native
-            .get_mut()
             .as_mut()
             .and_then(|native| native.pipelines.surface_layout(ctx.device, prepared.tier()))
             .ok_or(WgpuRenderError::InvalidTarget(
@@ -525,7 +536,7 @@ impl SpriteTilePass {
                     prepared,
                     &layout,
                     wgpu::BufferBinding {
-                        buffer,
+                        buffer: &buffer.0,
                         offset: 0,
                         size: wgpu::BufferSize::new(64),
                     },
@@ -551,10 +562,12 @@ impl NativeScene {
             *scene = None;
         }
         scene.get_or_insert_with(|| {
-            let cutoff_mode = CutoffMode::for_backend(device.adapter_info().backend);
+            let backend = device.adapter_info().backend;
+            let cutoff_mode = CutoffMode::for_backend(backend);
             let default_span = cutoff_mode.span(Projection::Clip);
             Self {
                 gpu: gpu.clone(),
+                backend,
                 frame,
                 textures: SpriteTextureCache::new(device, gpu.queue()),
                 pipelines: Pipelines::default(),
@@ -579,13 +592,9 @@ impl NativeScene {
                     &device.limits(),
                 ),
                 multi_meshes: MultiMeshBuffers::default(),
-                multi_mesh_uniforms: UniformBindings::default(),
                 tile_projection: Projection::for_tiles(device),
                 uniforms: UniformBindings::default(),
                 canvas: None,
-                clear_shader: None,
-                clear_pipelines: RenderPipelineCache::new(device, 8),
-                clear_groups: ResidencyBindGroupCache::default(),
             }
         })
     }
@@ -593,7 +602,7 @@ impl NativeScene {
     fn bind_view(
         &mut self,
         ctx: &RenderPassContext<'_>,
-        buffer: &wgpu::Buffer,
+        buffer: &UniformBuffer,
         offset: u64,
     ) -> Result<wgpu::BindGroup, WgpuRenderError> {
         let layout =
@@ -603,12 +612,8 @@ impl NativeScene {
         Ok(self.uniforms.bind(
             ctx.device,
             layout,
-            wgpu::BufferBinding {
-                buffer,
-                offset,
-                size: wgpu::BufferSize::new(VIEW_UNIFORM_BYTES),
-            },
-            Vec::new(),
+            buffer.binding(offset, VIEW_UNIFORM_BYTES),
+            &[],
             self.frame,
         ))
     }
@@ -650,8 +655,13 @@ impl NativeScene {
         geometry: &BatchGeometry,
         batch: &SpriteBatch,
         buffer: &wgpu::Buffer,
-        uniform: Option<(&wgpu::Buffer, u64)>,
-        (key, active, surface): (DrawPipelineKey, Option<&BoundMaterial>, &CapturedSurface2d),
+        uniform: Option<(&UniformBuffer, u64)>,
+        (key, active, surface, original): (
+            DrawPipelineKey,
+            Option<&BoundMaterial>,
+            &CapturedSurface2d,
+            bool,
+        ),
     ) -> Result<Draw, WgpuRenderError> {
         let (pipelines, texture, material) = if let Some(active) = active {
             let (buffer, offset) = uniform.ok_or_else(|| {
@@ -663,12 +673,8 @@ impl NativeScene {
             let material = self.uniforms.bind(
                 ctx.device,
                 &active.pipelines.layout,
-                wgpu::BufferBinding {
-                    buffer,
-                    offset,
-                    size: wgpu::BufferSize::new(size),
-                },
-                active.views.clone(),
+                buffer.binding(offset, size),
+                active.views.as_slice(),
                 self.frame,
             );
             (
@@ -684,12 +690,16 @@ impl NativeScene {
                 key,
                 self.frame,
             )?;
-            let texture = self.textures.bind_texture(
-                ctx,
-                batch.image.as_ref(),
-                batch.material.sampler,
-                self.frame,
-            )?;
+            let texture = original
+                .then(|| {
+                    self.textures.bind_texture(
+                        ctx,
+                        batch.image.as_ref(),
+                        batch.material.sampler,
+                        self.frame,
+                    )
+                })
+                .transpose()?;
             (pipelines, texture, None)
         };
         let DrawPipelines { color, coverage } = pipelines;

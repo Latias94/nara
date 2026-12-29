@@ -498,9 +498,14 @@ impl PreparedTexture2d {
 
     #[cfg(feature = "wgpu")]
     pub(crate) fn extent(&self) -> Option<ImageExtent> {
+        self.resource().map(PreparedImageResource::extent)
+    }
+
+    #[cfg(feature = "wgpu")]
+    pub(crate) fn resource(&self) -> Option<&PreparedImageResource> {
         match self {
-            Self::Image(image) | Self::Product(_, image) => Some(image.resource().extent()),
-            Self::Inline(image) => Some(image.extent()),
+            Self::Image(image) | Self::Product(_, image) => Some(image.resource()),
+            Self::Inline(image) => Some(image),
             Self::RenderTarget(_) => None,
         }
     }
@@ -723,9 +728,13 @@ impl SpriteBatch {
         }
     }
 
-    pub(crate) fn frame_images(&self) -> impl Iterator<Item = Handle<RenderImage2d>> + '_ {
+    pub(crate) fn frame_images(
+        &self,
+        original: bool,
+    ) -> impl Iterator<Item = Handle<RenderImage2d>> + '_ {
         self.image
             .iter()
+            .filter(move |_| original)
             .filter_map(PreparedTexture2d::target)
             .chain(
                 self.material_extension

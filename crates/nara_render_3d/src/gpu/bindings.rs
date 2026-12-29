@@ -1,32 +1,23 @@
 use nara_render_core::gpu::{
-    BindGroupKind, GpuAllocationId, ResidencyBindGroupCache, bind_group_with_kind,
+    BindGroupKey, BindGroupKind, BindGroupResource, GpuAllocationId, LayoutEntries,
+    PhysicalImageRevision, ResidencyBindGroupCache, bind_group_with_kind,
 };
-
-#[derive(Clone, PartialEq, Eq, Hash)]
-pub(super) enum CachedBindingKey {
-    Buffer(wgpu::Buffer, u64, Option<wgpu::BufferSize>),
-    TextureView(wgpu::TextureView),
-    Sampler(wgpu::Sampler),
-}
-
-pub(super) fn binding_key(entry: &wgpu::BindGroupEntry<'_>) -> (u32, CachedBindingKey) {
-    use wgpu::BindingResource::*;
-    let resource = match entry.resource {
-        Buffer(ref b) => CachedBindingKey::Buffer(b.buffer.clone(), b.offset, b.size),
-        TextureView(v) => CachedBindingKey::TextureView(v.clone()),
-        Sampler(s) => CachedBindingKey::Sampler(s.clone()),
-        _ => unreachable!("unexpected view binding resource"),
-    };
-    (entry.binding, resource)
-}
-
-type GroupKey = (wgpu::BindGroupLayout, Box<[(u32, CachedBindingKey)]>);
 
 #[derive(Default)]
 pub(super) struct PassBindings {
-    entries: ResidencyBindGroupCache<GroupKey>,
+    entries: ResidencyBindGroupCache<BindGroupKey>,
+    // Reuse the variable-length key across hits. Clear the handles after lookup so
+    // retired frame allocations are never pinned by the scratch space.
+    scratch: Vec<(u32, BindGroupResource)>,
 }
 impl PassBindings {
+    pub(super) fn new(capacity: usize, ttl: u64) -> Self {
+        Self {
+            entries: ResidencyBindGroupCache::new(capacity, ttl),
+            scratch: Vec::new(),
+        }
+    }
+
     pub(super) fn group<const N: usize>(
         &mut self,
         device: &wgpu::Device,
@@ -34,29 +25,31 @@ impl PassBindings {
         (kind, label, entries): (BindGroupKind, &str, &[wgpu::BindGroupEntry<'_>]),
         residency: [Option<GpuAllocationId>; N],
     ) -> wgpu::BindGroup {
-        let key = (layout.clone(), entries.iter().map(binding_key).collect());
-        self.entries.optional(key, residency, || {
-            bind_group_with_kind(device, kind, label, layout, entries)
-        })
+        let create = || bind_group_with_kind(device, kind, label, layout, entries);
+        for entry in entries {
+            let Some(resource) = BindGroupResource::from_entry(entry, PhysicalImageRevision::ZERO)
+            else {
+                self.scratch.clear();
+                return create();
+            };
+            self.scratch.push(resource);
+        }
+        let group = self
+            .entries
+            .get_or_create_borrowed(layout, &self.scratch, residency, create);
+        self.scratch.clear();
+        group
     }
     pub(super) fn begin_frame(&mut self) {
         self.entries.begin_frame();
     }
 }
+
 pub(super) fn depth_texture_entry(
     binding: u32,
-    view_dimension: wgpu::TextureViewDimension,
+    dimension: wgpu::TextureViewDimension,
 ) -> wgpu::BindGroupLayoutEntry {
-    wgpu::BindGroupLayoutEntry {
-        binding,
-        visibility: wgpu::ShaderStages::FRAGMENT,
-        ty: wgpu::BindingType::Texture {
-            sample_type: wgpu::TextureSampleType::Depth,
-            view_dimension,
-            multisampled: false,
-        },
-        count: None,
-    }
+    LayoutEntries(wgpu::ShaderStages::FRAGMENT).at(binding, LayoutEntries::depth(dimension, false))
 }
 
 pub(super) fn buffer_entry<T>(
@@ -64,16 +57,15 @@ pub(super) fn buffer_entry<T>(
     visibility: wgpu::ShaderStages,
     ty: wgpu::BufferBindingType,
 ) -> wgpu::BindGroupLayoutEntry {
-    wgpu::BindGroupLayoutEntry {
+    LayoutEntries(visibility).at(
         binding,
-        visibility,
-        ty: wgpu::BindingType::Buffer {
-            ty,
-            has_dynamic_offset: false,
-            min_binding_size: wgpu::BufferSize::new(size_of::<T>() as u64),
+        match ty {
+            wgpu::BufferBindingType::Uniform => LayoutEntries::uniform::<T>(false),
+            wgpu::BufferBindingType::Storage { read_only } => {
+                LayoutEntries::storage::<T>(read_only, false)
+            }
         },
-        count: None,
-    }
+    )
 }
 
 #[cfg(all(test, not(target_family = "wasm")))]

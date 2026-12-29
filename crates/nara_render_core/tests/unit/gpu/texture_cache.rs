@@ -257,7 +257,7 @@ fn byte_estimate_counts_whole_blocks_across_mips_layers_and_samples() {
         view_formats: &[],
     };
     assert_eq!(
-        estimated_allocation_bytes(&compressed),
+        estimated_allocation_bytes(&compressed, false),
         (9 + 4 + 1 + 1) * 2 * 8
     );
 
@@ -269,7 +269,7 @@ fn byte_estimate_counts_whole_blocks_across_mips_layers_and_samples() {
         usage: TextureUsages::RENDER_ATTACHMENT,
         ..compressed
     };
-    assert_eq!(estimated_allocation_bytes(&msaa), 8 * 8 * 8 * 4);
+    assert_eq!(estimated_allocation_bytes(&msaa, true), 8 * 8 * 8 * 4);
 }
 
 #[cfg(not(target_family = "wasm"))]
@@ -516,4 +516,25 @@ fn budget_and_reset_retire_evicted_textures_and_update_residency() {
         "evicted textures from reset must drop on the retirement worker"
     );
     assert_eq!(id, 2);
+}
+
+#[test]
+fn transient_allocation_is_free_only_on_memory_saving_adapters() {
+    let mut descriptor = wgpu::TextureDescriptor {
+        label: None,
+        size: target().size,
+        mip_level_count: 1,
+        sample_count: 4,
+        dimension: TextureDimension::D2,
+        format: TextureFormat::Rgba16Float,
+        usage: TextureUsages::RENDER_ATTACHMENT | TextureUsages::TRANSIENT_ATTACHMENT,
+        view_formats: &[],
+    };
+    assert_eq!(estimated_allocation_bytes(&descriptor, true), 0);
+    assert_eq!(
+        estimated_allocation_bytes(&descriptor, false),
+        8 * 8 * 8 * 4
+    );
+    descriptor.usage = TextureUsages::RENDER_ATTACHMENT;
+    assert_eq!(estimated_allocation_bytes(&descriptor, true), 8 * 8 * 8 * 4);
 }

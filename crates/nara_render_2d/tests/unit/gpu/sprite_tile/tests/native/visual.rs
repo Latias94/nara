@@ -12,6 +12,86 @@ use super::*;
 
 #[test]
 #[ignore = "requires a native WGPU adapter"]
+fn native_multimesh_surface_atlas_isolates_linear_samples_with_signed_uvs() {
+    use crate::{MultiMesh2d, MultiMesh2dInstance, MultiMesh2dInstances, sprite::TextureRegion};
+    use nara_render_data::{Emissive2d, LightMaskChannel2d, LightSurface2d};
+
+    let mut harness = NativeSceneTest::new();
+    let mut app = sprite_scene(&harness, Color::BLUE);
+    app.add_plugin(nara_asset::AssetPlugin).unwrap();
+    let world = app.world_mut().unwrap();
+    let mut image = |pixels: [[u8; 4]; 2]| {
+        let asset = ImageAsset::new(
+            ImageExtent::new(2, 1),
+            ImageFormat::Rgba8,
+            ImageColorSpace::Linear,
+            pixels.as_flattened().to_vec(),
+        )
+        .unwrap();
+        nara_asset::add_asset(world, asset).unwrap()
+    };
+    let mask = image([BLACK, [255; 4]]);
+    let normal = image([[128, 128, 255, 255]; 2]);
+    let instances =
+        MultiMesh2dInstances::new([(-2.0, 0.0), (2.0, 0.5)].map(|(x, u)| MultiMesh2dInstance {
+            translation: Vec2::new(x, 0.0),
+            color: Color::BLACK,
+            uv_rect: TextureRegion::new(Vec2::new(u, 0.0), Vec2::new(0.5, 1.0)),
+            ..Default::default()
+        }))
+        .unwrap();
+    // Both vertex variants share a single instance buffer. Only the mask's red
+    // channel drives emission, so either edge leaking is visible in the readback.
+    for (y, normal_map) in [(1.0, None), (-1.0, Some(normal.into()))] {
+        world.spawn((
+            MultiMesh2d {
+                instances: instances.clone(),
+                size: Vec2::new(4.0, 2.0),
+                normal_map,
+                alpha_mode: AlphaMode::Opaque,
+                ..Default::default()
+            },
+            LightSurface2d {
+                mask_map: Some(mask.into()),
+                ..Default::default()
+            },
+            Emissive2d {
+                color: Color::RED,
+                intensity: 1.0,
+                mask_channel: LightMaskChannel2d::R,
+                ..Default::default()
+            },
+            Transform::from_xy(0.0, y),
+        ));
+    }
+    let mut runtime = RuntimeInstance::start(app).unwrap();
+    runtime.drive(Duration::ZERO).unwrap();
+    let world = runtime.world();
+    for mirrored in [false, true] {
+        if mirrored {
+            let queue = harness.renderer.context().queue().clone();
+            promotion::scene(&mut harness)
+                .multi_meshes
+                .mirror_atlas_uvs(&queue, instances.revision());
+        }
+        let frame = harness.capture(world, world.resource::<ExtractedViews>());
+        let (output, _) = harness
+            .renderer
+            .render_to_image(world, &frame.input)
+            .unwrap();
+        let pixels = harness.read_pixels(output.native_texture().unwrap());
+        for row in pixels {
+            for (x, pixel) in row.into_iter().enumerate() {
+                assert_pixel(pixel, if (x >= 4) ^ mirrored { RED } else { BLACK });
+            }
+        }
+    }
+    harness.renderer.check_errors().unwrap();
+    runtime.finish().unwrap();
+}
+
+#[test]
+#[ignore = "requires a native WGPU adapter"]
 fn native_sliced_sprites_mirror_borders_and_add_alpha_weighted_color() {
     let mut harness = NativeSceneTest::new();
     let clear = Color::rgba(0.25, 0.5, 0.75, 0.5);
@@ -149,9 +229,12 @@ fn native_moving_camera_reuses_resident_tile_buffers_through_culling() {
     assert_eq!(enabled, supported);
     if matches!(
         adapter.get_info().backend,
-        wgpu::Backend::Dx12 | wgpu::Backend::Vulkan
+        wgpu::Backend::Dx12 | wgpu::Backend::Metal | wgpu::Backend::Vulkan
     ) {
-        assert!(enabled, "DX12 and Vulkan must exercise the immediate path");
+        assert!(
+            enabled,
+            "DX12, Metal, and Vulkan must exercise the immediate path"
+        );
     }
     camera_pan_probe(harness, u64::from(!enabled));
 }

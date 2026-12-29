@@ -67,10 +67,12 @@ impl<'a> GraphBindings<'a> {
         self,
         node: &'a CompiledPass<FrameNode>,
         keys_start: usize,
+        pass_index: usize,
     ) -> ViewPassResources<'a> {
         let split = keys_start + node.reads.len();
         ViewPassResources {
             pass: self.pass(node),
+            info: &self.plan.inspection.passes[pass_index],
             buffers: &[],
             reads: &self.plan.declaration.view_keys[keys_start..split],
             writes: &self.plan.declaration.view_keys[split..split + node.writes.len()],
@@ -82,12 +84,23 @@ impl<'a> GraphBindings<'a> {
 #[derive(Clone, Copy)]
 pub struct ViewPassResources<'a> {
     pass: GraphPass<'a>,
+    info: &'a RenderGraphPassInfo,
     pub(super) buffers: &'a [(GraphResourceKey, crate::gpu::ComputeBuffer)],
     reads: &'a [GraphResourceKey],
     writes: &'a [GraphResourceKey],
 }
 
 impl<'a> ViewPassResources<'a> {
+    /// Liveness after this logical step. Intermediate physical passes may still need stores.
+    pub fn write_is_discardable(self, key: GraphResourceKey) -> bool {
+        self.info.write_is_discardable(key)
+    }
+
+    /// Reports explicit single-pass candidates without changing allocation or store operations.
+    pub fn attachment_eligible_for_memoryless(self, key: GraphResourceKey) -> bool {
+        self.info.attachment_eligible_for_memoryless(key)
+    }
+
     pub fn read(self, key: GraphResourceKey) -> Result<GraphTexture<'a>, WgpuRenderError> {
         let index = self
             .reads

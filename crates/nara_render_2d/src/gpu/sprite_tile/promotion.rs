@@ -28,8 +28,8 @@ pub(super) struct BoundMaterial {
     raster: DrawPipelineKey,
     pub(super) pipelines: CustomPipelines,
     pub(super) capture: Arc<PreparedMaterial2d>,
-    pub(super) texture: wgpu::BindGroup,
-    pub(super) views: Vec<(u32, wgpu::TextureView)>,
+    pub(super) texture: Option<wgpu::BindGroup>,
+    pub(super) views: super::pipeline::MaterialViews,
     image_extent: Option<nara_render_core::image::ImageExtent>,
 }
 
@@ -231,40 +231,45 @@ impl LastGoodMaterials {
 #[derive(Default)]
 pub(super) struct DrawOwners {
     frame: Option<(RenderFrameSourceGeneration, RenderTarget)>,
-    entities: HashMap<usize, Vec<Entity>>,
-    explicit: bool,
+    entities: Option<Arc<[Entity]>>,
+    offsets: HashMap<usize, usize>,
 }
 
 impl DrawOwners {
-    pub(super) fn capture(batches: &SpriteBatches, packet: &RenderFramePacket) -> Self {
-        let mut owners = Self {
-            frame: Some((packet.source_generation(), packet.target().logical_id())),
-            ..Self::default()
-        };
-        let Some(mut remaining) = batches.owners.as_deref() else {
-            owners.explicit = true;
-            return owners;
-        };
+    pub(super) fn clear(&mut self) {
+        self.frame = None;
+        self.entities = None;
+        self.offsets.clear();
+    }
+
+    pub(super) fn capture(&mut self, batches: &SpriteBatches, packet: &RenderFramePacket) {
+        self.clear();
+        self.frame = Some((packet.source_generation(), packet.target().logical_id()));
+        self.entities = batches.owners.clone();
+        if self.entities.is_none() {
+            return;
+        }
+        let mut offset = 0;
         for (index, batch) in batches.as_slice().iter().enumerate() {
-            let (entities, tail) = remaining.split_at(batch.instances.len());
-            remaining = tail;
             if batch.material_extension.is_some()
                 && batch.tile_chunk.is_none()
                 && packet.local_view_index(batch.view_index).is_some()
             {
-                owners.entities.insert(index, entities.to_vec());
+                self.offsets.insert(index, offset);
             }
+            offset += batch.instances.len();
         }
-        owners
     }
 
     fn owner(&self, batch: &SpriteBatch, index: usize, instance: usize) -> Option<Owner> {
         if let Some(chunk) = &batch.tile_chunk {
             Some(Owner::Entity(chunk.entity))
-        } else if let Some(entities) = self.entities.get(&index) {
-            Some(Owner::Entity(entities[instance]))
+        } else if let Some(entities) = &self.entities {
+            Some(Owner::Entity(
+                *entities.get(self.offsets.get(&index)? + instance)?,
+            ))
         } else {
-            self.explicit.then_some(Owner::ExplicitBatch {
+            Some(Owner::ExplicitBatch {
                 index,
                 layer: batch.layer,
                 sort_key: batch.sort_key,
@@ -298,7 +303,11 @@ impl DrawOwners {
         raster: DrawPipelineKey,
         binding: &ShaderMaterial2d,
     ) -> bool {
-        let count = self.entities.get(&index).map_or(1, Vec::len);
+        let count = if self.offsets.contains_key(&index) {
+            batch.instances.len()
+        } else {
+            1
+        };
         (0..count).any(|instance| {
             self.slot(batch, index, instance, view)
                 .and_then(|slot| materials.0.get(&slot))
@@ -325,16 +334,8 @@ impl NativeScene {
             let Some(view_index) = packet.local_view_index(batch.view_index) else {
                 continue;
             };
-            if canvas
-                .sprite_runs(
-                    view_index,
-                    sprites,
-                    DrawPosition(index, 0),
-                    batch.instances.len(),
-                )
-                .next()
-                .is_none()
-            {
+            let runs = canvas.runs(index);
+            if runs.is_empty() {
                 continue;
             }
             let Some(capture) = &batch.material_extension else {
@@ -355,12 +356,20 @@ impl NativeScene {
             let waker = redraw_waker
                 .get_or_insert_with(|| ctx.gpu_context().callbacks().redraw_waker())
                 .as_ref();
-            let (ready, skip_stock) = self.prepare_candidate(ctx, batch, capture, raster, waker)?;
+            let (ready, skip_stock) = self.prepare_candidate(
+                ctx,
+                batch,
+                capture,
+                raster,
+                waker,
+                runs.iter().any(|run| run.needs_original()),
+            )?;
             let view = &packet.views()[view_index];
             let slot = |instance| owners.slot(batch, index, instance, view);
-            let frame_local = batch.frame_images().next().is_some();
+            let frame_local = batch.frame_images(true).next().is_some()
+                || runs.iter().any(|run| run.samples_snapshot());
             if let Some(ready) = ready {
-                if !frame_local && owners.entities.contains_key(&index) {
+                if !frame_local && owners.offsets.contains_key(&index) {
                     for instance in 0..batch.instances.len() {
                         if let Some(slot) = slot(instance) {
                             self.materials
@@ -395,7 +404,7 @@ impl NativeScene {
             };
             let mut start = 0;
             let mut active = previous(0);
-            if owners.entities.contains_key(&index) {
+            if owners.offsets.contains_key(&index) {
                 for instance in 1..batch.instances.len() {
                     let next = previous(instance);
                     if !same_material(&active, &next) {
@@ -433,6 +442,7 @@ impl NativeScene {
         capture: &Arc<PreparedMaterial2d>,
         raster: DrawPipelineKey,
         waker: Option<&Waker>,
+        original: bool,
     ) -> Result<(Option<Rc<BoundMaterial>>, bool), WgpuRenderError> {
         let generation = capture.binding.generation();
         let epoch = ctx.epoch;
@@ -466,12 +476,17 @@ impl NativeScene {
                 None
             }
         };
-        let texture = match self.textures.bind_texture(
-            ctx,
-            batch.image.as_ref(),
-            batch.material.sampler,
-            self.frame,
-        ) {
+        let texture = match original
+            .then(|| {
+                self.textures.bind_texture(
+                    ctx,
+                    batch.image.as_ref(),
+                    batch.material.sampler,
+                    self.frame,
+                )
+            })
+            .transpose()
+        {
             Ok(texture) => {
                 self.diagnostics
                     .admitted((epoch, key, MaterialDrawStage2d::BaseTexture));
@@ -502,13 +517,10 @@ impl NativeScene {
         };
         let resources = (|| {
             validate_capture(capture)?;
-            let views = capture
-                .textures
-                .iter()
-                .map(|(binding, image)| {
-                    SpriteTextureCache::texture_view(ctx, image).map(|view| (*binding, view))
-                })
-                .collect::<Result<_, _>>()?;
+            let mut views = super::pipeline::MaterialViews::default();
+            for (binding, image) in &capture.textures {
+                views.set(SpriteTextureCache::texture_view(ctx, *binding, image)?)?;
+            }
             Ok(BoundMaterial {
                 raster,
                 pipelines,

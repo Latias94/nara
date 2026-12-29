@@ -244,8 +244,13 @@ fn recording_reuses_each_targets_planned_lighting() {
     let update_ambient = |world: &mut World, ambient| {
         world.insert_resource(LightingDefaults2d(Lighting2d { ambient }));
     };
-    let capture =
-        |pass: &SpriteTilePass| pass.view_lighting[0].snapshot.as_ref().unwrap().ambient();
+    let capture = |pass: &SpriteTilePass| {
+        pass.active().view_lighting[0]
+            .snapshot
+            .as_ref()
+            .unwrap()
+            .ambient()
+    };
     let mut pass = SpriteTilePass::default();
     use nara_scene::{EnvironmentFrame3d, EnvironmentHistory3d, WindPhase3d, WorldWind3d};
     let wind = WorldWind3d {
@@ -281,7 +286,7 @@ fn recording_reuses_each_targets_planned_lighting() {
         pass.extract(&world, packet, &|_, _| false);
         assert_eq!(capture(&pass).x, channel);
         assert_eq!(
-            pass.globals,
+            pass.active().globals,
             nara_render_data::GlobalShaderParams::from_environment(&environment, [0.0; 3])
         );
     }
@@ -442,6 +447,7 @@ fn batch(
     }
 }
 
+mod capture;
 mod promotion;
 
 #[cfg(not(target_family = "wasm"))]

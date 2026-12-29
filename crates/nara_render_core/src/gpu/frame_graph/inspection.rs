@@ -20,6 +20,8 @@ pub struct RenderGraphPassInfo {
     pub kind: RenderGraphPassKind,
     pub reads: Vec<&'static str>,
     pub writes: Vec<&'static str>,
+    /// Version-specific decisions in the same order as writes.
+    pub attachments: Vec<AttachmentWriteInfo>,
 }
 
 /// One logical attachment across all its versions. Pass indices are zero-based and inclusive.
@@ -44,6 +46,7 @@ pub struct RenderGraphEdgeInfo {
 #[derive(Debug, Default, PartialEq, Eq)]
 pub struct RenderGraphInspection {
     pub passes: Vec<RenderGraphPassInfo>,
+    pub culled_passes: Vec<PassId>,
     pub resources: Vec<RenderGraphResourceInfo>,
     pub edges: Vec<RenderGraphEdgeInfo>,
     pub physical_slot_count: usize,
@@ -115,6 +118,7 @@ impl RenderGraphInspection {
 #[derive(Default, Debug, PartialEq, Eq)]
 pub(in crate::gpu) struct FrameGraph {
     graph: RenderGraph<PooledTextureDescriptor, FrameNode>,
+    intents: HashMap<ResourceId, AttachmentIntent>,
     names: HashMap<ResourceId, (ResourceId, &'static str)>,
 }
 
@@ -167,9 +171,42 @@ impl FrameGraph {
         self.graph.add_pass(id, node, reads, writes, after)
     }
 
+    // A fresh camera layer needs transparent pixels only if a pass loads them.
+    pub(super) fn seed_camera_layer(
+        &mut self,
+        raster: ResourceId,
+        after: &[PassIndex],
+    ) -> PassIndex {
+        self.graph.add_pure_pass(
+            PassId("nara.view.layer_clear"),
+            FrameNode::ClearTransparent,
+            &[],
+            &[raster],
+            after,
+        )
+    }
+
+    pub(super) fn set_intent(
+        &mut self,
+        id: ResourceId,
+        intent: AttachmentIntent,
+    ) -> Result<(), WgpuRenderError> {
+        if self.intents.contains_key(&id) {
+            return Err(WgpuRenderError::InvalidTarget(
+                "duplicate attachment intent",
+            ));
+        }
+        if intent.escape != AttachmentEscape::Local {
+            self.graph.mark_output(id)?;
+        }
+        self.intents.insert(id, intent);
+        Ok(())
+    }
+
     pub(super) fn inspect(
         &self,
         compiled: &CompiledRenderGraph<PooledTextureDescriptor, FrameNode>,
+        keys: &[GraphResourceKey],
     ) -> RenderGraphInspection {
         use RenderGraphPassKind as Kind;
         let mut indices = HashMap::new();
@@ -213,7 +250,48 @@ impl FrameGraph {
                     })
                     .collect()
             };
+            let attachments = pass
+                .writes
+                .iter()
+                .enumerate()
+                .map(|(write, &id)| {
+                    let key = match pass.node {
+                        FrameNode::View { keys_start, .. } => {
+                            keys.get(keys_start + pass.reads.len() + write).copied()
+                        }
+                        _ => None,
+                    };
+                    let descriptor = compiled
+                        .slot(id)
+                        .map(|slot| &compiled.slot_descriptors()[slot]);
+                    let mut intent = self.intents.get(&id).copied().unwrap_or_else(|| {
+                        let role = if descriptor.is_some_and(|d| d.format.is_depth_stencil_format())
+                        {
+                            AttachmentRole::Depth
+                        } else if key == Some(GraphResourceKey::SCENE_COLOR) || kind == Kind::Clear
+                        {
+                            AttachmentRole::Color
+                        } else {
+                            AttachmentRole::Aux
+                        };
+                        AttachmentIntent {
+                            role,
+                            ..Default::default()
+                        }
+                    });
+                    if descriptor.is_none() {
+                        intent.escape = AttachmentEscape::External;
+                    }
+                    AttachmentWriteInfo::new(
+                        key,
+                        intent,
+                        compiled.write_is_discardable(id),
+                        descriptor,
+                    )
+                })
+                .collect();
             passes.push(RenderGraphPassInfo {
+                attachments,
                 name: pass.id.0,
                 kind,
                 reads: bindings(&pass.reads, false),
@@ -221,6 +299,7 @@ impl FrameGraph {
             });
         }
         RenderGraphInspection {
+            culled_passes: compiled.culled_passes().to_vec(),
             passes,
             resources,
             edges,

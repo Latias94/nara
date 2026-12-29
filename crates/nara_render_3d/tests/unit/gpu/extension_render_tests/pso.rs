@@ -678,7 +678,12 @@ fn shared_rejected_unlit_candidate_keeps_the_pbr_members_shadow_inputs() {
             Some(WgpuRenderError::Validation(message)) if message == "candidate failure"
         ));
     }
-    let view = pass.draws.view(packet.views()[0].id).unwrap();
+    let view = pass
+        .target_captures
+        .active()
+        .draws
+        .view(packet.views()[0].id)
+        .unwrap();
     assert_eq!(view.opaque().len(), 2);
     assert!(view.shadows.cascades.as_ref().is_some());
     renderer.publish_telemetry(&mut world);
@@ -1122,7 +1127,9 @@ fn pso_shares_one_validation_and_custom_bind_group_for_instanced_materials() {
             .view_pass_mut::<Gpu3dPass>(nara_render_core::ViewPipelineId::RENDER_3D)
             .unwrap();
         assert_eq!(
-            pass.draws
+            pass.target_captures
+                .active()
+                .draws
                 .view(packet.views()[0].id)
                 .unwrap()
                 .opaque()

@@ -3,7 +3,7 @@ use std::{collections::HashSet, mem::size_of};
 use bytemuck::{Pod, Zeroable};
 use nara_asset::image::ImageAsset;
 use nara_core::{BoundingSphere, Mat3, Mat4, Vec3};
-use nara_ecs::{EntityRef, World};
+use nara_ecs::{CachedQuery, EntityRef, World};
 use nara_render_core::{
     MAX_VIEWS_PER_TARGET, RenderFramePacket, RenderViewId,
     gpu::{RenderPassContext, WgpuRenderError},
@@ -15,8 +15,10 @@ use nara_scene::{
     spatial::{Frustum, GlobalTransform},
 };
 
-use crate::gpu::ibl::{CacheKey, IblCache, IblSource, RadianceMap, max_slots};
-use nara_ecs::CachedQuery;
+use super::{
+    CaptureRequest, IblRenderer, IblSource, RadianceMap,
+    cache::{CacheKey, IblCache, max_slots},
+};
 use nara_render_data_3d::{
     clusters::{CELLS, ClusterGrid},
     light_extraction::visible,
@@ -30,22 +32,22 @@ mod capture;
 mod irradiance;
 
 use ambient::CUBES_PER_VIEW;
-pub(super) use ambient::{AmbientCube, AmbientExtractor, AmbientGridIssues};
+pub(in crate::gpu) use ambient::{AmbientCube, AmbientExtractor, AmbientGridIssues};
 use capture::CaptureDomains;
 pub(super) use capture::ProbeCapture;
-pub(super) use irradiance::{IrradianceExtractor, IrradianceProbe};
+pub(in crate::gpu) use irradiance::{IrradianceExtractor, IrradianceProbe};
 
 const DIFFUSE_CANDIDATES: usize = 8;
 const DIFFUSE_OVERFLOW: u32 = 1 << 31;
 const MAX_PROBE_BYTES: usize = 16 * 1024 * 1024;
 
 /// Admitted environment sources and reflection probes for a captured scene.
-pub(super) struct Environments {
+pub(in crate::gpu) struct Environments {
     keys: HashSet<CacheKey>,
     sources: Vec<EnvironmentOwner>,
     probes: Vec<Probe>,
-    pub(super) bake_view: Option<RenderViewId>,
-    pub(super) capacity_exceeded: bool,
+    pub(in crate::gpu) bake_view: Option<RenderViewId>,
+    capacity_exceeded: bool,
 }
 
 enum EnvironmentOwner {
@@ -54,19 +56,19 @@ enum EnvironmentOwner {
 }
 
 impl Environments {
-    pub(super) fn new<'a>(
+    pub(in crate::gpu) fn new<'a>(
         view_order: &[RenderViewId],
         reflection_probes: &[Probe],
         camera_environment: impl Fn(RenderViewId) -> Option<IblSource<'a>>,
         device: &wgpu::Device,
-        ibl: Option<&IblCache>,
+        ibl: Option<&IblRenderer>,
     ) -> Self {
         Self::admit(
             view_order,
             reflection_probes,
             camera_environment,
             max_slots(device),
-            ibl,
+            ibl.map(|renderer| &renderer.cache),
         )
     }
 
@@ -119,6 +121,23 @@ impl Environments {
         }
     }
 
+    pub(in crate::gpu) fn needs_bake<'a>(
+        &'a self,
+        view: RenderViewId,
+        renderer: Option<&IblRenderer>,
+        camera: impl Fn(RenderViewId) -> Option<IblSource<'a>>,
+    ) -> Result<bool, WgpuRenderError> {
+        if self.capacity_exceeded {
+            return Err(WgpuRenderError::Capacity(
+                "3D camera environment cube array",
+            ));
+        }
+        Ok(self.bake_view == Some(view)
+            && self
+                .sources(camera)
+                .any(|source| renderer.is_none_or(|ibl| ibl.cache.needs_bake(source))))
+    }
+
     pub(super) fn sources<'a>(
         &'a self,
         camera_environment: impl Fn(RenderViewId) -> Option<IblSource<'a>>,
@@ -133,7 +152,7 @@ impl Environments {
         &self.keys
     }
 
-    pub(super) fn probes(&self) -> impl ExactSizeIterator<Item = &Probe> + Clone {
+    pub(in crate::gpu) fn probes(&self) -> impl ExactSizeIterator<Item = &Probe> + Clone {
         self.probes.iter()
     }
 
@@ -178,19 +197,19 @@ struct ProbeHeader {
 
 #[repr(C)]
 #[derive(Clone, Copy, Pod, Zeroable)]
-pub(super) struct ProbeBufferLayout {
+pub(in crate::gpu) struct ProbeBufferLayout {
     header: ProbeHeader,
     first_word: [u32; 4],
 }
 
 #[derive(Clone)]
-pub(super) struct ProbeBinding {
+pub(in crate::gpu) struct ProbeBinding {
     buffer: wgpu::Buffer,
     size: u64,
 }
 
 impl ProbeBinding {
-    pub(super) fn resource(&self) -> wgpu::BindingResource<'_> {
+    pub(in crate::gpu) fn resource(&self) -> wgpu::BindingResource<'_> {
         wgpu::BindingResource::Buffer(wgpu::BufferBinding {
             buffer: &self.buffer,
             offset: 0,
@@ -199,12 +218,12 @@ impl ProbeBinding {
     }
 }
 
-pub(super) struct ProbeInputs<'a> {
-    pub(super) environments: &'a Environments,
-    pub(super) view_order: &'a [RenderViewId],
-    pub(super) irradiance_probes: &'a [IrradianceProbe],
-    pub(super) ambient_cubes: &'a [AmbientCube],
-    pub(super) grids: &'a [(usize, ClusterGrid)],
+pub(in crate::gpu) struct ProbeInputs<'a> {
+    pub(in crate::gpu) environments: &'a Environments,
+    pub(in crate::gpu) view_order: &'a [RenderViewId],
+    pub(in crate::gpu) irradiance_probes: &'a [IrradianceProbe],
+    pub(in crate::gpu) ambient_cubes: &'a [AmbientCube],
+    pub(in crate::gpu) grids: &'a [(usize, ClusterGrid)],
 }
 
 #[derive(Default)]
@@ -471,14 +490,14 @@ fn baked_slot(
 }
 
 #[derive(Clone)]
-pub(super) struct Probe {
+pub(in crate::gpu) struct Probe {
     data: ReflectionProbeData,
     bounds: BoundingSphere,
     image: ProbeImage,
 }
 
 #[cfg(test)]
-#[path = "../../tests/unit/gpu/passes/reflections.rs"]
+#[path = "../../../tests/unit/gpu/passes/reflections.rs"]
 mod tests;
 
 #[cfg(all(test, not(target_family = "wasm")))]
@@ -490,8 +509,6 @@ enum ProbeImage {
     Ldr(ImageAsset),
     Capture(ProbeCapture),
 }
-
-pub(super) use crate::gpu::ibl::CaptureRequest;
 
 type RuntimeProbeQuery = (
     EntityRef<'static>,
@@ -505,21 +522,47 @@ type CookedProbeQuery = (
 );
 
 #[derive(Default)]
-pub(super) struct ReflectionExtractor {
+pub(in crate::gpu) struct ReflectionExtractor {
     runtime: CachedQuery<RuntimeProbeQuery>,
     cooked: CachedQuery<CookedProbeQuery>,
     capture_domains: CaptureDomains,
 }
 
 impl ReflectionExtractor {
-    /// Synchronizes capture domains before planning any targets for a submission.
-    /// Changes discard both pending and completed cubes, including on-demand captures. Keep this
-    /// extractor alive while retaining its IBL cache and call this even when no probe is visible.
-    pub(super) fn sync_capture_domains(&mut self, world: &World, cache: Option<&mut IblCache>) {
-        self.capture_domains.sync(world, cache);
+    /// Select probe LOD origins across all targets before planning any individual view.
+    pub(in crate::gpu) fn capture_lods(
+        &mut self,
+        world: &World,
+        frames: &[&RenderFramePacket],
+        mut ibl: Option<&mut IblRenderer>,
+        lods: &mut Vec<(CaptureRequest, Vec3)>,
+    ) {
+        // Even invisible probes must lose pending and completed cubes on a domain change.
+        self.capture_domains.sync(
+            world,
+            ibl.as_deref_mut().map(|renderer| &mut renderer.cache),
+        );
+        if world.component_id::<ReflectionCapture3d>().is_none() {
+            return;
+        }
+        let views = frames
+            .iter()
+            .flat_map(|frame| frame.views())
+            .filter_map(|view| {
+                let frustum = Frustum::from_clip_matrix(view.mapping_3d()?.world_to_clip_matrix())?;
+                let layers = RenderLayers::from_mask(view.view_layers);
+                // This pass plans captures across all targets and only needs their combined admission.
+                Some((1, layers, frustum))
+            });
+        let mut probes = Vec::new();
+        self.capture(world, views, &mut probes);
+        lods.extend(
+            IblRenderer::planned_captures(ibl.as_deref(), probes.iter())
+                .map(|(request, origin, _)| (request, origin)),
+        );
     }
 
-    pub(super) fn capture(
+    pub(in crate::gpu) fn capture(
         &mut self,
         world: &World,
         views: impl Iterator<Item = (u32, RenderLayers, Frustum)> + Clone,
@@ -642,7 +685,7 @@ impl Probe {
         }
     }
 
-    pub(super) fn capture_request(&self) -> Option<CaptureRequest> {
+    pub(in crate::gpu) fn capture_request(&self) -> Option<CaptureRequest> {
         self.dynamic_capture().map(ProbeCapture::request)
     }
 
@@ -653,11 +696,11 @@ impl Probe {
         }
     }
 
-    pub(super) const fn bounds(&self) -> (Vec3, f32) {
+    pub(in crate::gpu) const fn bounds(&self) -> (Vec3, f32) {
         (self.bounds.center(), self.bounds.radius())
     }
 
-    pub(super) const fn views(&self) -> u32 {
+    pub(in crate::gpu) const fn views(&self) -> u32 {
         self.data.array_layer[1]
     }
 

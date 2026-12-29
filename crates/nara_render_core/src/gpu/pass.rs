@@ -25,7 +25,7 @@ pub use resources::{
 pub use traits::{
     RenderPass, RenderPresentationHook, RenderViewPass, TargetPresentation, TargetPresentations,
 };
-pub use view_frame_context_3d::ViewFrameContext3d;
+pub use view_frame_context_3d::{ViewFrameContext3d, ViewFrameInputs3d};
 pub use view_history::ViewHistory;
 
 pub(super) use resources::HistoryGroup;

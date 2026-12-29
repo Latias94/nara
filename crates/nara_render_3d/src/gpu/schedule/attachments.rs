@@ -4,6 +4,7 @@ use crate::gpu::{
     pipeline::{DEPTH_FORMAT, OUTLINE_FORMAT},
     scene::ViewSettings,
 };
+use nara_render_core::gpu::{AttachmentIntent, AttachmentRole};
 
 pub(super) fn plan_gtao(
     graph: &mut ViewGraph<'_>,
@@ -120,15 +121,10 @@ pub(super) fn plan_motion(
     reads.push(depth);
     reads.extend(scene_color);
     if samples == MsaaSamples::X4 {
-        let multisampled = graph.transient(
-            texture::VELOCITY_SAMPLES,
-            PooledTextureDescriptor {
-                sample_count: samples.count(),
-                usage: wgpu::TextureUsages::RENDER_ATTACHMENT
-                    | wgpu::TextureUsages::TEXTURE_BINDING,
-                ..descriptor
-            },
-        );
+        let mut msaa_descriptor =
+            multisampled_color_descriptor(graph.extent(), motion::MSAA_FORMAT, samples.count());
+        msaa_descriptor.usage |= wgpu::TextureUsages::TEXTURE_BINDING;
+        let multisampled = graph.transient(texture::VELOCITY_SAMPLES, msaa_descriptor);
         graph.add_pass(
             PassId("3d.velocity_samples"),
             MOTION,
@@ -161,8 +157,7 @@ pub(super) fn plan_motion(
 pub(super) fn plan_depth(
     renderer: &Gpu3dPass,
     graph: &mut ViewGraph<'_>,
-    samples: MsaaSamples,
-    sampled: bool,
+    descriptor: PooledTextureDescriptor,
     shared: bool,
     load: bool,
     (mut reads, mut writes): (Vec<GraphTextureHandle>, Vec<GraphTextureHandle>),
@@ -171,7 +166,7 @@ pub(super) fn plan_depth(
         graph,
         Render3dShared::DEPTH_LABEL,
         texture::DEPTH,
-        depth_descriptor(graph.extent(), samples, sampled),
+        descriptor,
         shared,
         load,
     )?;
@@ -186,6 +181,10 @@ pub(super) fn plan_depth(
         &reads,
         &writes,
     );
+    graph.set_attachment_intent(
+        depth,
+        chains::attachment_intent(AttachmentRole::Depth, prior.is_some()),
+    )?;
     Ok(depth)
 }
 
@@ -287,6 +286,7 @@ pub(super) fn plan_reflectance(
     graph: &mut ViewGraph<'_>,
     depth: GraphTextureHandle,
     samples: MsaaSamples,
+    center_depth: Option<GraphTextureHandle>,
     reads: impl Iterator<Item = GraphTextureHandle>,
 ) -> Result<(), WgpuRenderError> {
     let labels = [
@@ -301,7 +301,7 @@ pub(super) fn plan_reflectance(
     ];
     let reads: Vec<_> = reads.collect();
     let extent = graph.extent();
-    let targets = labels
+    let mut targets = labels
         .into_iter()
         .zip(keys)
         .map(|(label, key)| {
@@ -316,7 +316,10 @@ pub(super) fn plan_reflectance(
             .map(|(target, _)| target)
         })
         .collect::<Result<Vec<_>, _>>()?;
-    if samples == MsaaSamples::X4 {
+    if let Some(center) = center_depth {
+        targets.push(center);
+        graph.add_pass(PassId("3d.reflectance"), REFLECTANCE, &reads, &targets);
+    } else if samples == MsaaSamples::X4 {
         let mut descriptor = multisampled_color_descriptor(extent, reflectance::FORMAT, 4);
         descriptor.usage |= wgpu::TextureUsages::TEXTURE_BINDING;
         let multisampled = keys.map(|key| graph.transient(key, descriptor));
@@ -353,6 +356,22 @@ pub(super) fn plan_attachment(
     }
 }
 
+// Subsequent views seed a fresh 4x scratch from the shared 1x mask, then load it.
+pub(super) fn outline_scratch(
+    extent: Extent2d,
+    first: bool,
+    transient_saves_memory: bool,
+) -> (PooledTextureDescriptor, AttachmentIntent) {
+    let mut desc = multisampled_color_descriptor(extent, OUTLINE_FORMAT, 4);
+    let intent = if first && transient_saves_memory {
+        desc.usage |= wgpu::TextureUsages::TRANSIENT_ATTACHMENT;
+        AttachmentIntent::single_clear_discard(AttachmentRole::Mask)
+    } else {
+        chains::attachment_intent(AttachmentRole::Mask, !first)
+    };
+    (desc, intent)
+}
+
 pub(super) fn plan_outline(
     renderer: &Gpu3dPass,
     graph: &mut ViewGraph<'_>,
@@ -386,13 +405,12 @@ pub(super) fn plan_outline(
     } else {
         graph.next_version(prior)
     };
-    let (color, loaded) = if multisampled {
-        let scratch = graph.transient(
-            texture::OUTLINE,
-            multisampled_color_descriptor(extent, OUTLINE_FORMAT, 4),
-        );
+    let (color, loaded, intent) = if multisampled {
+        let (descriptor, intent) =
+            outline_scratch(extent, first, renderer.view_support.transient_saves_memory);
+        let scratch = graph.transient(texture::OUTLINE, descriptor);
         if first {
-            (scratch, scratch)
+            (scratch, scratch, Some(intent))
         } else {
             renderer.plan_step(Auxiliary::Color(OUTLINE_FORMAT, 4, None));
             // Hardware resolve covers the attachment. Seed from the preceding mask so a
@@ -403,10 +421,10 @@ pub(super) fn plan_outline(
                 &[prior.with_key(texture::COPY_SOURCE)],
                 &[scratch.with_key(texture::COPY_DESTINATION)],
             );
-            (graph.next_version(scratch), scratch)
+            (graph.next_version(scratch), scratch, Some(intent))
         }
     } else {
-        (mask, prior)
+        (mask, prior, None)
     };
     let mut reads = [depth, loaded, loaded];
     let mut read_count = 1 + usize::from(!first);
@@ -423,6 +441,9 @@ pub(super) fn plan_outline(
             mask.with_key(texture::RESOLVE_COLOR),
         ][..1 + usize::from(multisampled)],
     );
+    if let Some(intent) = intent {
+        graph.set_attachment_intent(color, intent)?;
+    }
     Ok(())
 }
 

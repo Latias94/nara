@@ -364,6 +364,11 @@ fn shadow_grid_includes_world_margin_and_halves_to_one() {
 
 #[test]
 fn lighting_pipeline_preflight_checks_workgroup_axes_and_dynamic_uniforms() {
+    assert_eq!(resources::TILE_WORDS, 32);
+    assert_eq!(
+        crate::shader::builtin::TILED_LIGHTS_2D_BIN_LIGHTS_WORKGROUP_SIZE,
+        [1, 1, resources::TILE_WORDS]
+    );
     let supported = wgpu::Limits::default();
     assert!(LightingTier::supports_forward(&supported));
     assert!(resources::supports_workgroups(&supported));
@@ -385,7 +390,7 @@ fn lighting_pipeline_preflight_checks_workgroup_axes_and_dynamic_uniforms() {
             ..supported.clone()
         },
         wgpu::Limits {
-            max_compute_workgroup_size_z: 15,
+            max_compute_workgroup_size_z: resources::TILE_WORDS - 1,
             ..supported.clone()
         },
         wgpu::Limits {
@@ -464,7 +469,7 @@ fn standalone_lighting_slots_preserve_distinct_captures_in_one_submission() {
 
 #[cfg(not(target_family = "wasm"))]
 #[test]
-#[ignore = "requires a native Vulkan adapter"]
+#[ignore = "requires a native WGPU adapter"]
 fn downlevel_standalone_lighting_is_analytical_without_storage() {
     check_standalone_lighting(true);
 }
@@ -481,7 +486,11 @@ fn check_standalone_lighting(downlevel: bool) {
     let mut descriptor = wgpu::InstanceDescriptor::new_without_display_handle_from_env();
     let mut requirements = nara_render_core::gpu::GpuDeviceRequirements::default();
     if downlevel {
-        descriptor.backends = wgpu::Backends::VULKAN;
+        descriptor.backends = if cfg!(target_os = "macos") {
+            wgpu::Backends::METAL
+        } else {
+            wgpu::Backends::VULKAN
+        };
         requirements.required_limits = wgpu::Limits::downlevel_webgl2_defaults();
     }
     let gpu =
@@ -807,4 +816,50 @@ fn standalone_lighting_1080p_jfa_shadow_renders_cleanly() {
         lit[0] > shadowed[0].saturating_add(80),
         "1080p JFA shadow must clearly darken occluded side: lit={lit:?} shadowed={shadowed:?}"
     );
+}
+
+#[cfg(not(target_family = "wasm"))]
+#[test]
+#[ignore = "requires a native WGPU adapter"]
+fn standalone_lighting_retires_cookie_only_state_across_epochs() {
+    use nara_render_core::gpu::GpuContext;
+    let request = || {
+        GpuContext::request(
+            wgpu::Instance::new(wgpu::InstanceDescriptor::new_without_display_handle_from_env()),
+            None,
+        )
+        .unwrap()
+    };
+    let first = request();
+    let second = request();
+    assert_ne!(first.epoch(), second.epoch());
+    let mut pass = LightPass2d::default();
+    pass.ensure_epoch(first.epoch());
+    pass.cookies = Some(cookies::CookiePipelines::new(
+        first.device(),
+        first.pipeline_cache(),
+    ));
+    pass.unlit = Some(pipelines::UnlitComposite::new(first.device()));
+    pass.views.insert(
+        (
+            RenderTarget::PrimaryWindow,
+            RenderViewId::try_acquire().unwrap(),
+        ),
+        vec![GpuView::default()],
+    );
+    assert!(pass.pipelines.is_empty());
+    pass.ensure_epoch(first.epoch());
+    assert!(pass.cookies.is_some());
+    pass.ensure_epoch(second.epoch());
+    assert!(pass.cookies.is_none() && pass.unlit.is_none() && pass.views.is_empty());
+    pass.pipelines.insert(
+        LightingTier::Raster,
+        Pipelines::new(
+            second.device(),
+            second.pipeline_cache(),
+            LightingTier::Raster,
+        ),
+    );
+    pass.ensure_epoch(first.epoch());
+    assert!(pass.pipelines.is_empty());
 }

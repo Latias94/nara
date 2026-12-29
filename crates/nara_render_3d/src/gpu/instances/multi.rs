@@ -355,10 +355,17 @@ impl MultiExtractor {
             };
             let start = table.live;
             let previous = self.hosts.remove(&entity.id());
-            let content_unchanged = previous.as_ref().is_some_and(|cached| {
+            // An explicitly static host must invalidate cached depth when its palette
+            // changes, even when the new pose has identical conservative bounds.
+            table.static_caster_changed |= fingerprint.host.shadow_mobility
+                == Some(crate::ShadowMobility3d::Static)
+                && !fingerprint.host.no_shadow_caster
+                && previous
+                    .as_ref()
+                    .is_some_and(|cached| cached.palette_revision != palette_revision);
+            let shadow_content_unchanged = previous.as_ref().is_some_and(|cached| {
                 cached.count == records.len()
                     && cached.fingerprint == fingerprint
-                    && cached.revision == multi.instances.revision()
                     && cached.geometry_revision == multi.instances.geometry_revision()
                     && cached.palette_revision == palette_revision
             });
@@ -381,6 +388,12 @@ impl MultiExtractor {
                     && (multi.instances.revision() == cached.revision
                         || dirty_stats.sparse_commits > cached.sparse_commits)
             });
+            // A shifted prefix forces repacking. Compare coverage by stable instance key
+            // in that case, since the old order slice may already have been overwritten.
+            let repack_coverage = shadow_content_unchanged
+                && previous.as_ref().is_some_and(|cached| {
+                    cached.start != Some(start) && cached.revision != multi.instances.revision()
+                });
             let (mut compatible, recycled_dense) = match previous {
                 Some(cached)
                     if cached.start == Some(start)
@@ -450,7 +463,7 @@ impl MultiExtractor {
             let coverage = compatible
                 .as_ref()
                 .filter(|_| !dirty_spans.is_empty())
-                .map(|_| Coverage::for_host(table, start))
+                .map(|_| Coverage::for_slot(table, table.order[start]))
                 .unwrap_or(Coverage::None);
             let mut dirty_chunks = Vec::new();
             let host = Mat4::from(world_from_host).as_dmat4();
@@ -469,18 +482,25 @@ impl MultiExtractor {
                         break;
                     }
                     let record = &records[ordinal];
+                    if repack_coverage
+                        && is_static_host
+                        && !table.static_caster_changed
+                        && let Some(&slot) = table.slots.get(&super::InstanceKey(
+                            entity.id(),
+                            super::Variant::Authored,
+                            Some(ordinal),
+                        ))
+                    {
+                        table.static_caster_changed |= Coverage::for_slot(table, slot)
+                            .changed(table.appearances[slot], record);
+                    }
                     if compatible.is_some() {
                         while geometry.first().is_some_and(|span| span.end <= ordinal) {
                             geometry = &geometry[1..];
                         }
                         let slot = table.order[table.live];
                         let appearance = super::DrawAppearance::new(record.custom, record.color);
-                        let old = table.appearances[slot];
-                        let coverage_changed = match coverage {
-                            Coverage::None => false,
-                            Coverage::Mask => old.instance_color[3] != record.color.w,
-                            Coverage::Custom => old != appearance,
-                        };
+                        let coverage_changed = coverage.changed(table.appearances[slot], record);
                         table.caster_changed |= coverage_changed;
                         table.static_caster_changed |= coverage_changed && is_static_host;
                         if geometry.first().is_none_or(|span| ordinal < span.start) {
@@ -527,7 +547,7 @@ impl MultiExtractor {
                     } else {
                         record.bounds
                     };
-                    table.extract_draw(
+                    table.commit_draw(
                         world,
                         DrawSource {
                             entity,
@@ -555,6 +575,7 @@ impl MultiExtractor {
                                 translation_low,
                             }),
                         },
+                        None,
                     )?;
                     if table.live != order + 1 {
                         // A rejected transform shifts the whole suffix, even across clean spans.
@@ -618,10 +639,10 @@ impl MultiExtractor {
             let cached = compatible.filter(|_| stable);
             // Material and per-instance coverage changes are handled separately.
             // An incompatible fingerprint may also have replaced a proxy or LOD.
-            // A pure `table.live` prefix shift (when an unrelated dynamic entity spawns earlier)
-            // keeps `content_unchanged == true` and must NOT invalidate static shadow pages.
+            // Appearance revisions include opaque RGB edits. Only coverage changes above
+            // contribute to shadow content, independently of the extraction-order prefix.
             let changed = cached.is_none() || !dirty_chunks.is_empty();
-            let content_changed = !content_unchanged || !dirty_chunks.is_empty();
+            let content_changed = !shadow_content_unchanged || !dirty_chunks.is_empty();
             table.caster_changed |=
                 (changed || palette_changed) && !fingerprint.host.no_shadow_caster;
             table.static_caster_changed |= content_changed && is_static_host;
@@ -694,8 +715,16 @@ enum Coverage {
 }
 
 impl Coverage {
-    fn for_host(table: &InstanceTable, start: usize) -> Self {
-        let draw = &table.draws[table.order[start]];
+    fn changed(&self, old: super::DrawAppearance, record: &MultiMesh3dInstance) -> bool {
+        match self {
+            Self::None => false,
+            Self::Mask => old.instance_color[3] != record.color.w,
+            Self::Custom => old != super::DrawAppearance::new(record.custom, record.color),
+        }
+    }
+
+    fn for_slot(table: &InstanceTable, slot: usize) -> Self {
+        let draw = &table.draws[slot];
         let material = table.materials.get(draw.material);
         if !is_caster_geometry(draw) || material.alpha.blend().is_some() {
             Self::None
@@ -992,6 +1021,35 @@ mod tests {
         let mut schedule = Schedule::default();
         schedule.add_systems(propagate_spatial);
         schedule.run(world);
+    }
+
+    #[test]
+    fn static_multimesh_palette_edits_invalidate_cascades() {
+        let mut world = World::new();
+        let instances = MultiMesh3dInstances::new(vec![MultiMesh3dInstance::default()]).unwrap();
+        let mut skin = SkinnedMultiMesh3d::new(1).unwrap();
+        skin.palettes
+            .set_unique_palettes(1, vec![Mat4::IDENTITY], Vec::new())
+            .unwrap();
+        let host = world
+            .spawn((
+                MultiMesh3d::from_mesh(skinned_unit_mesh(), instances),
+                skin,
+                crate::ShadowMobility3d::Static,
+            ))
+            .id();
+        let mut table = InstanceTable::default();
+        assert!(table.sync(&world, &LodViews::default()));
+        let before = table.static_caster_revision;
+        world
+            .get_mut::<SkinnedMultiMesh3d>(host)
+            .unwrap()
+            .palettes
+            .set_unique_palettes(1, vec![Mat4::from_translation(Vec3::X)], Vec::new())
+            .unwrap();
+        table.begin_extraction();
+        assert!(table.sync(&world, &LodViews::default()));
+        assert_ne!(table.static_caster_revision, before);
     }
 
     #[test]

@@ -144,6 +144,7 @@ fn try_store_managed_pipeline_cache(
 }
 
 struct DeviceBinding {
+    transient_saves_memory: bool,
     capabilities: GpuCapabilitiesSummary,
     queue: wgpu::Queue,
     device: wgpu::Device,
@@ -432,6 +433,7 @@ impl GpuContext {
         let cap = None;
         Self {
             binding: Arc::new(DeviceBinding {
+                transient_saves_memory: adapter.get_info().transient_saves_memory == Some(true),
                 capabilities: GpuCapabilitiesSummary::capture(&adapter, &device, cap),
                 instance,
                 adapter,
@@ -624,6 +626,7 @@ impl GpuContext {
             .map_err(|error| WgpuRenderError::Device(error.to_string()))?;
 
         let binding = Arc::new(DeviceBinding {
+            transient_saves_memory: info.transient_saves_memory == Some(true),
             capabilities: GpuCapabilitiesSummary::capture(
                 &adapter,
                 &device,
@@ -660,6 +663,11 @@ impl GpuContext {
             context.install_pipeline_cache(config);
         }
         Ok(context)
+    }
+
+    /// True only when the adapter explicitly reports memory savings for transient attachments.
+    pub fn transient_saves_memory(&self) -> bool {
+        self.binding.transient_saves_memory
     }
 
     pub fn capabilities(&self) -> GpuCapabilitiesSummary {

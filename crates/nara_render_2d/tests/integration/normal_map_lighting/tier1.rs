@@ -17,6 +17,7 @@ use nara_scene::spatial::Transform;
 use super::{HEIGHT, PIXELS_PER_UNIT, Probe, VIEW_HEIGHT, WIDTH, fixture_for};
 
 mod compatibility;
+mod fusion;
 mod influence;
 mod materials;
 mod raster;
@@ -55,7 +56,11 @@ struct HdrFrame(Vec<u8>);
 
 impl HdrFrame {
     fn read(probe: &mut Probe) -> Self {
-        let (output, _) = probe.render();
+        Self::read_report(probe).0
+    }
+
+    fn read_report(probe: &mut Probe) -> (Self, nara_render_core::gpu::RenderReport) {
+        let (output, report) = probe.render_report();
         assert_eq!(
             output.target().unwrap().format,
             WgpuImageOutput::HDR_FORMAT,
@@ -64,7 +69,7 @@ impl HdrFrame {
         let bytes = FrameReadback::default()
             .read_image(probe.renderer.context(), &output, DEFAULT_GPU_TIMEOUT)
             .unwrap();
-        Self(bytes)
+        (Self(bytes), report)
     }
 
     fn at(&self, position: Vec2) -> [f32; 4] {

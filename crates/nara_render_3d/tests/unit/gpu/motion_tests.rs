@@ -201,7 +201,13 @@ fn motion_gpu_replay_matches_submitted_slots_after_removal_and_camera_cut() {
                 mapped_at_creation: false,
             });
             let mut encoder = gpu.device().create_command_encoder(&Default::default());
-            encoder.copy_buffer_to_buffer(buffer.buffer.as_ref().unwrap(), 0, &staging, 0, size);
+            encoder.copy_buffer_to_buffer(
+                buffer.buffer.as_ref().unwrap().buffer().unwrap(),
+                0,
+                &staging,
+                0,
+                size,
+            );
             let submission = gpu.queue().submit([encoder.finish()]);
             staging
                 .slice(..)

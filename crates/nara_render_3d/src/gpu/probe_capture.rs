@@ -3,16 +3,14 @@ use std::{collections::HashMap, f32::consts::FRAC_PI_2};
 
 use bytemuck::Zeroable;
 use nara_core::{Affine3A, BoundingSphere, Mat4, Vec3, camera::rh::view::look_to_mat4};
-use nara_ecs::World;
 use nara_render_core::{
-    Extent2d, RenderFramePacket, RenderViewId, ViewportRect,
+    Extent2d, RenderViewId, ViewportRect,
     gpu::{
         RenderPassContext, ViewGraph, ViewPassResources, WgpuRenderError, begin_raster_pass,
         color_attachment, depth_attachment,
     },
     graph::PassId,
 };
-use nara_render_data::RenderLayers;
 use nara_scene::spatial::Frustum;
 
 use crate::{CameraProjection, WindField3d, wind::WindNoise};
@@ -21,11 +19,10 @@ use super::super::{
     DeviceData, DrawPass, Gpu3dPass, MeshDrawContext, MeshPool, Scene, ShadowFallback,
     batch::{BatchScratch, ViewBatches},
     clusters::{ClusterGrid, ClusterLists},
-    ibl::{self, CaptureWork, IblCache},
+    ibl::{self, CaptureRequest, CaptureWork},
     lighting::{LightData, ViewLights},
     local_shadows::TileData,
     material::SurfaceData,
-    reflections::{CaptureRequest, Probe},
     scene::{ViewData, ViewGeometry},
 };
 use super::{
@@ -44,44 +41,6 @@ const FACE_AXES: [(Vec3, Vec3); 6] = [
 ];
 
 impl Gpu3dPass {
-    pub(in crate::gpu) fn extract_probe_lods(
-        &mut self,
-        world: &World,
-        frames: &[&RenderFramePacket],
-    ) {
-        self.scene
-            .reflection_extractor
-            .sync_capture_domains(world, self.gpu.as_mut().map(|gpu| &mut gpu.ibl));
-        if world.component_id::<crate::ReflectionCapture3d>().is_none() {
-            return;
-        }
-        let views = frames
-            .iter()
-            .flat_map(|frame| frame.views())
-            .filter_map(|view| {
-                let frustum = Frustum::from_clip_matrix(view.mapping_3d()?.world_to_clip_matrix())?;
-                let layers = RenderLayers::from_mask(view.view_layers);
-                // This pass plans captures across all targets and only needs their combined admission.
-                Some((1, layers, frustum))
-            });
-        let mut probes = Vec::new();
-        self.scene
-            .reflection_extractor
-            .capture(world, views, &mut probes);
-        let ibl = self.gpu.as_ref().map(|gpu| &gpu.ibl);
-        self.lod_views
-            .probes
-            .extend(
-                probes
-                    .iter()
-                    .filter_map(Probe::dynamic_capture)
-                    .filter_map(|capture| {
-                        let (request, _) = IblCache::plan_capture(ibl, capture.request())?;
-                        Some((request, capture.local_origin(request.absolute_origin())))
-                    }),
-            );
-    }
-
     pub(in crate::gpu) fn plan_lightmaps(
         &self,
         batches: &ViewBatches,
@@ -107,7 +66,9 @@ impl Gpu3dPass {
         }
         let mut lightmaps = self.lightmap_views.borrow_mut();
         lightmaps.add_cookies(
-            self.scene
+            self.target_captures
+                .active()
+                .scene
                 .lighting(batches.visibility.layers)
                 .visible_cookies(|center, radius| {
                     lit && BoundingSphere::new(center, radius)
@@ -118,7 +79,7 @@ impl Gpu3dPass {
         if !lit {
             return;
         }
-        for (index, _) in batches.mesh_slots(&self.draws.instances) {
+        for (index, _) in batches.mesh_slots(&self.target_captures.active().draws.instances) {
             let draw = &self.scene.instances.draws[index];
             if draw.has_lightmap_request()
                 && draw
@@ -133,69 +94,52 @@ impl Gpu3dPass {
     pub(in crate::gpu) fn plan_probe_capture(
         &self,
         graph: &mut ViewGraph<'_>,
-        view: RenderViewId,
         step: ViewStepId,
+        first_declaration: bool,
+        captures: impl Iterator<Item = (CaptureRequest, Vec3, std::ops::Range<u32>)>,
     ) -> Result<(), WgpuRenderError> {
-        let ibl = self
-            .gpu
-            .as_ref()
-            .filter(|gpu| gpu.device == *graph.device())
-            .map(|gpu| &gpu.ibl);
-        let environments = self.scene.environments(graph.device(), ibl);
-        if environments.bake_view != Some(view) {
-            return Ok(());
-        }
-        let mut materials = self.target_captures.requests().borrow_mut();
+        let capture = self.target_captures.active();
+        let scene = self.scene.view(&capture.scene);
+        let mut materials = capture.material_requests.borrow_mut();
         let mut lightmaps = self.lightmap_views.borrow_mut();
         let mut scheduled = false;
-        for capture in environments.probes().filter_map(Probe::dynamic_capture) {
-            let Some((request, faces)) = IblCache::plan_capture(ibl, capture.request()) else {
-                continue;
-            };
+        for (request, origin, faces) in captures {
             scheduled = true;
-            let origin = capture.local_origin(request.absolute_origin());
             let faces = faces
                 .map(|index| face_camera(request, origin, index))
                 .collect::<Result<Vec<_>, _>>()?;
-            let lights = self
-                .scene
-                .capture_lighting(request.settings().capture_layers);
-            lightmaps.add_cookies(
-                lights.visible_cookies(|center, radius| {
-                    let relative = center - origin;
-                    BoundingSphere::new(relative, radius).is_none_or(|sphere| {
-                        faces
-                            .iter()
-                            .any(|(_, frustum)| frustum.intersects_sphere(sphere))
-                    })
-                }),
-                false,
-            );
-            let visible = self
-                .scene
+            if first_declaration {
+                let lights = scene.capture_lighting(request.settings().capture_layers);
+                lightmaps.add_cookies(
+                    lights.visible_cookies(|center, radius| {
+                        let relative = center - origin;
+                        BoundingSphere::new(relative, radius).is_none_or(|sphere| {
+                            faces
+                                .iter()
+                                .any(|(_, frustum)| frustum.intersects_sphere(sphere))
+                        })
+                    }),
+                    false,
+                );
+            }
+            let visible = scene
                 .instances
                 .order
                 .iter()
                 .copied()
                 .filter(|&index| {
-                    captures_draw(&self.scene, index, request)
+                    captures_draw(&scene, index, request)
                         && faces.iter().any(|(camera, frustum)| {
-                            face_sees(&self.scene, index, origin, *camera, frustum)
+                            face_sees(&scene, index, origin, *camera, frustum)
                         })
                 })
                 .inspect(|&index| {
-                    if self.scene.instances.draws[index].has_lightmap_request() {
+                    if first_declaration && scene.instances.draws[index].has_lightmap_request() {
                         lightmaps.add_draw(index, false);
                     }
                 });
-            for index in self.scene.instances.host_variants(visible) {
-                materials.add(
-                    &self.scene,
-                    index,
-                    DrawPass::Probe,
-                    (false, false, false),
-                    false,
-                );
+            for index in scene.instances.host_variants(visible) {
+                materials.add(&scene, index, DrawPass::Probe, (false, false, false), false);
             }
         }
         if scheduled {
@@ -215,17 +159,12 @@ impl Gpu3dPass {
         time_seconds: f64,
     ) -> Result<(), WgpuRenderError> {
         let gpu = self.gpu.as_mut().expect("3D device data initialized");
-        let environments = self.scene.environments(context.device, Some(&gpu.ibl));
+        let capture = self.target_captures.active();
+        let environments = capture.scene.environments(context.device, Some(&gpu.ibl));
         let Some(view) = environments.bake_view else {
             return Ok(());
         };
-        let mut captures = Vec::new();
-        for capture in environments.probes().filter_map(Probe::dynamic_capture) {
-            if let Some(work) = gpu.ibl.prepare_capture(context, capture.request()) {
-                let origin = capture.local_origin(work.request.absolute_origin());
-                captures.push((work, origin));
-            }
-        }
+        let captures = gpu.ibl.prepare_captures(context, environments);
         if captures.is_empty() {
             return Ok(());
         }
@@ -244,7 +183,7 @@ impl Gpu3dPass {
             .wind_noise
             .as_ref()
             .expect("3D wind texture initialized")
-            .view(self.wind.at_time(time_seconds));
+            .view(capture.wind.at_time(time_seconds));
         gpu.lightmaps.prepare(
             context,
             &mut self.scene.instances,
@@ -257,7 +196,12 @@ impl Gpu3dPass {
         for (work, origin) in captures {
             gpu.capture_probe(
                 context,
-                (&self.scene, &self.driven.pool, self.frame, view),
+                (
+                    &self.scene.view(&capture.scene),
+                    &self.driven.pool,
+                    self.frame,
+                    view,
+                ),
                 (
                     &draws,
                     &wind,
@@ -267,7 +211,7 @@ impl Gpu3dPass {
                 &work,
                 origin,
             )?;
-            gpu.ibl.finish_capture(context, &work, radiance)?;
+            gpu.ibl.finish_capture(context, work, radiance)?;
         }
         Ok(())
     }
@@ -423,8 +367,7 @@ impl DeviceData {
             wind: WindBindings::new(context, wind),
             irradiance_grids: Vec::new(),
         };
-        let ibl = self.ibl.capture_bindings(context)?;
-        let probes = self.probe_buffer.empty(context);
+        let (ibl, probes) = self.ibl.capture_bindings(context)?;
         let fallback = self.screen_fallbacks.get_or_insert_with(|| {
             crate::ScreenLightingFallbacks::new(context.device, context.queue)
         });

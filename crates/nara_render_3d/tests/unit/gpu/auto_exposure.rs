@@ -32,7 +32,14 @@ fn camera_relative_sub_ulp_triangle_preserves_coverage_depth_and_lighting() {
         None,
     )
     .unwrap();
-    assert_eq!(gpu.adapter().get_info().backend, wgpu::Backend::Vulkan);
+    assert_eq!(
+        gpu.adapter().get_info().backend,
+        if cfg!(target_os = "macos") {
+            wgpu::Backend::Metal
+        } else {
+            wgpu::Backend::Vulkan
+        }
+    );
     let mut renderer = Renderer::new(gpu);
     renderer
         .passes_mut()
@@ -224,6 +231,7 @@ fn histogram_adapts_and_snaps_in_hdr_composite_without_steady_state_allocations(
         let (pixel, work) = render(&world, 0.02);
         assert_eq!(work.created_buffer_calls, 0);
         assert_eq!(work.created_texture_calls, 0);
+        assert_eq!(work.created_other_bind_group_calls, 0);
         dark_end = pixel;
     }
     assert!(dark_end > dark_start + 10, "{dark_start} -> {dark_end}");

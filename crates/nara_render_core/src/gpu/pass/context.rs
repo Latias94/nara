@@ -691,6 +691,7 @@ impl<'a> RenderPassContext<'a> {
     }
 
     pub fn write_buffer(&mut self, buffer: &wgpu::Buffer, offset: u64, bytes: &[u8]) {
+        self.resources.images.has_pending_queue_writes = true;
         self.queue.write_buffer(buffer, offset, bytes);
         if cfg!(feature = "gpu-resource-stats") {
             self.work.issued_buffer_write_calls += 1;
@@ -748,6 +749,7 @@ impl<'a> RenderPassContext<'a> {
         layout: wgpu::TexelCopyBufferLayout,
         extent: wgpu::Extent3d,
     ) {
+        self.resources.images.has_pending_queue_writes = true;
         self.queue.write_texture(target, pixels, layout, extent);
         if cfg!(feature = "gpu-resource-stats") {
             self.work.issued_texture_write_calls += 1;

@@ -160,7 +160,15 @@ impl Scene {
             nara_post_process_3d::PostProcess3dPlugin,
         ))
         .unwrap();
-        let gpu = OffscreenRunner::request_gpu(Some(wgpu::Backends::VULKAN), None).unwrap();
+        let gpu = OffscreenRunner::request_gpu(
+            Some(if cfg!(target_os = "macos") {
+                wgpu::Backends::METAL
+            } else {
+                wgpu::Backends::VULKAN
+            }),
+            None,
+        )
+        .unwrap();
         eprintln!("Vulkan adapter {}", gpu.adapter().get_info().name);
         let probe = probe.then(|| {
             gpu.device().create_buffer(&wgpu::BufferDescriptor {

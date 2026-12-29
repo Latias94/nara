@@ -25,7 +25,7 @@ use nara_render_core::gpu::post_process::{
     PostProcessViewScope, TEMPORAL_AA_DEMAND,
 };
 
-const SSR_STORAGE_TEXTURE_BINDINGS: u32 = 2;
+const SSR_STORAGE_TEXTURE_BINDINGS: u32 = 1;
 
 fn supports_effect(
     kernel: Kernel,
@@ -614,9 +614,7 @@ camera_pass!(
         if !supports_effect(Kernel::Ssr, output.format, gpu.capabilities()) {
             return Ok(None);
         }
-        Ok(invocation
-            .view
-            .map(|view| vec![ssr_storage(view.viewport.extent())]))
+        Ok(invocation.view.map(|_| Vec::new()))
     }
 );
 
@@ -661,7 +659,9 @@ impl SsrPass {
             [intensity, f32::from(valid), 0.0, 0.0],
         );
         let scene = graph.read(0)?.target.view;
-        let composite = graph.write(1)?.target.view;
+        let surface = graph.read(2)?.target.view;
+        let material = graph.read(3)?.target.view;
+        let environment = graph.read(4)?.target.view;
         let depth = graph.read(1)?.target.view;
         let mut kernel = self.0.kernel.upload(context, &uniform)?;
         kernel.dispatch_ssr(
@@ -670,19 +670,18 @@ impl SsrPass {
             [
                 scene,
                 depth,
-                graph.read(2)?.target.view,
-                graph.read(3)?.target.view,
-                graph.read(4)?.target.view,
+                surface,
+                material,
+                environment,
                 previous.as_ref().unwrap_or(scene),
                 &current,
-                composite,
             ],
         );
         kernel.draw(
             context,
             false,
             (graph.write(0)?.target.view, uniform.scissor()),
-            [scene, depth, scene, composite, scene],
+            [scene, depth, surface, material, environment, &current],
         );
         context.mark_history_written(id, SSR_HISTORY);
         Ok(())

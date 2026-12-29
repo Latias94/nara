@@ -37,14 +37,14 @@ mod cull;
 mod shadow_cull;
 
 use cull::{
-    ARG_STRIDE, COMMAND_BYTES, CullBuffers, CullPipeline, INSTANCE_STRIDE, LodTemplateConfig,
-    Params, UploadCache, WORKGROUP_SIZE,
+    ARG_STRIDE, CullBuffers, CullPipeline, INSTANCE_STRIDE, LodTemplateConfig, Params, UploadCache,
+    WORKGROUP_SIZE,
 };
 pub(super) use cull::{CullScratch, InstanceBounds};
 use shadow_cull::{ShadowCullBuffers, ShadowCullPipeline};
 pub(super) use shadow_cull::{
-    ShadowCullParams, ShadowCullScratch, ShadowDrawTemplate, ShadowHostGroup, ShadowIndirectView,
-    ShadowInstanceBounds, ShadowLayerCamera, ShadowTarget,
+    ShadowCullParams, ShadowCullScratch, ShadowCullStage, ShadowDrawTemplate, ShadowHostGroup,
+    ShadowIndirectView, ShadowInstanceBounds, ShadowLayerCamera, ShadowTarget,
 };
 
 #[cfg(test)]
@@ -80,6 +80,14 @@ pub(super) struct IndirectBatch {
 /// Extra indirect batch ranges reserved for MultiMesh3d LOD levels 1 and 2.
 pub(super) type LodCommands = HashMap<usize, [Option<IndirectBatch>; 2]>;
 
+const CULL_WORKGROUP_BYTES: u32 =
+    crate::shader::builtin::culling::PBR_CULL_COMPACT_MAIN_REFLECTION.workgroup_storage_bytes;
+const _: () = assert!(
+    CULL_WORKGROUP_BYTES
+        == crate::shader::builtin::culling::PBR_CULL_COMPACT_RECOVERED_REFLECTION
+            .workgroup_storage_bytes
+);
+
 /// Hardware limits and capacities supporting GPU-driven indirect culling on a device.
 #[derive(Clone, Copy)]
 pub(super) struct CullLimits {
@@ -87,7 +95,6 @@ pub(super) struct CullLimits {
     pub(super) arguments: usize,
     pub(super) instances: usize,
     pub(super) max_storage_bytes: u64,
-    pub(super) shadow_indirect: bool,
     vertex_buffers: u32,
     attributes: u32,
     combined: u32,
@@ -108,6 +115,7 @@ impl CullLimits {
         limits: &wgpu::Limits,
         flags: wgpu::DownlevelFlags,
         format: wgpu::TextureUsages,
+        multi_draw: bool,
     ) -> Option<Self> {
         let required = wgpu::DownlevelFlags::COMPUTE_SHADERS
             | wgpu::DownlevelFlags::INDIRECT_EXECUTION
@@ -117,7 +125,7 @@ impl CullLimits {
             .max_storage_buffer_binding_size
             .min(limits.max_buffer_size);
         let workgroups = u64::from(limits.max_compute_workgroups_per_dimension).pow(2);
-        let arguments = (storage / COMMAND_BYTES)
+        let arguments = (storage / cull::argument_stride(multi_draw))
             .min(workgroups)
             .min(u64::from(u32::MAX / 4)) as usize;
         let instances = (storage / INSTANCE_STRIDE)
@@ -141,7 +149,7 @@ impl CullLimits {
                 >= limits.max_texture_dimension_2d.div_ceil(
                     nara_render_core::shader::builtin::DEPTH_PYRAMID_REDUCE_WORKGROUP_SIZE[0],
                 )
-            && limits.max_compute_workgroup_storage_size >= 528
+            && limits.max_compute_workgroup_storage_size >= CULL_WORKGROUP_BYTES
             && limits.max_compute_invocations_per_workgroup >= WORKGROUP_SIZE
             && limits.max_compute_workgroup_size_x >= WORKGROUP_SIZE
             && limits.max_compute_workgroup_size_y
@@ -151,7 +159,6 @@ impl CullLimits {
                 arguments,
                 instances,
                 max_storage_bytes: storage,
-                shadow_indirect: limits.max_storage_buffers_per_shader_stage >= 6,
                 vertex_buffers: limits.max_vertex_buffers,
                 attributes: limits.max_vertex_attributes,
                 combined: limits.max_bind_groups_plus_vertex_buffers,
@@ -296,6 +303,13 @@ impl GpuDriven {
     pub(super) fn prepare_device(&mut self, gpu: &GpuContext) {
         if self.epoch != Some(gpu.epoch()) {
             let config = self.config;
+            let multi_draw = gpu
+                .device()
+                .features()
+                .contains(wgpu::Features::MULTI_DRAW_INDIRECT_COUNT)
+                && nara_render_core::gpu::supports_safe_multi_draw_indirect_count(
+                    &gpu.adapter().get_info(),
+                );
             *self = Self {
                 epoch: Some(gpu.epoch()),
                 limits: if gpu.capabilities().supports_compute_storage_textures() {
@@ -305,17 +319,12 @@ impl GpuDriven {
                         gpu.adapter()
                             .get_texture_format_features(wgpu::TextureFormat::R32Float)
                             .allowed_usages,
+                        multi_draw,
                     )
                 } else {
                     None
                 },
-                multi_draw: gpu
-                    .device()
-                    .features()
-                    .contains(wgpu::Features::MULTI_DRAW_INDIRECT_COUNT)
-                    && nara_render_core::gpu::supports_safe_multi_draw_indirect_count(
-                        &gpu.adapter().get_info(),
-                    ),
+                multi_draw,
                 config,
                 ..Self::default()
             };
@@ -362,6 +371,21 @@ impl GpuDriven {
         }
     }
 
+    pub(super) fn prewarm_shadow_cull(
+        &mut self,
+        device: &wgpu::Device,
+        cache: Option<&wgpu::PipelineCache>,
+        stage: ShadowCullStage,
+    ) -> bool {
+        if self.shadow_limits().is_none() {
+            return true;
+        }
+        self.shadow_pipeline
+            .get_or_insert_with(|| ShadowCullPipeline::new(device, cache))
+            .pipeline(device, stage)
+            .1
+    }
+
     pub(super) fn supports_indirect(&self) -> bool {
         self.limits.is_some()
     }
@@ -377,9 +401,12 @@ impl GpuDriven {
             .filter(|_| self.config.mode != GpuDrivenMode::CpuDirect)
     }
 
+    pub(super) fn shadow_command_bytes(&self) -> u64 {
+        shadow_cull::shadow_command_bytes(self.multi_draw)
+    }
+
     pub(super) fn shadow_limits(&self) -> Option<CullLimits> {
-        self.cull_limits()
-            .filter(|limits| self.config.shadow_indirect && limits.shadow_indirect)
+        self.cull_limits().filter(|_| self.config.shadow_indirect)
     }
 
     pub(super) fn stage_retirements_retaining(
@@ -639,6 +666,7 @@ impl GpuDriven {
             instance_count,
             slot_stride,
             argument_count,
+            self.multi_draw,
         )?;
         let buffer_generation = buffers.lod_history_generation;
         if history_reset {
@@ -658,8 +686,8 @@ impl GpuDriven {
             Params::new(
                 key.viewport,
                 clip,
-                previous_clip,
-                lod_history_valid,
+                (previous_clip, lod_history_valid),
+                self.multi_draw,
                 camera_origin,
                 self.config.resolved_min_screen_pixels(),
                 (instance_count, argument_count, slot_stride),
@@ -770,7 +798,7 @@ impl GpuDriven {
             ShadowTarget::Csm => &mut entry.csm_shadow,
             ShadowTarget::Atlas => &mut entry.atlas_shadow,
         };
-        let buffers = ShadowCullBuffers::fit(slot, context, &self.shadow_scratch)?;
+        let buffers = ShadowCullBuffers::fit(slot, context, &self.shadow_scratch, self.multi_draw)?;
         let command_count = self.shadow_scratch.templates.len() as u32;
         let layer_count = self.shadow_scratch.layers.len() as u32;
         let slots_per_layer = self.shadow_scratch.slots_per_layer;
@@ -781,6 +809,8 @@ impl GpuDriven {
             slots_per_layer,
             camera_origin: camera_origin.to_array(),
             lod_distance_scale,
+            multi_draw: self.multi_draw.into(),
+            padding: [0; 3],
         };
         buffers.upload(context, &self.shadow_scratch, params);
         buffers.bind(device, pipeline);
@@ -790,7 +820,6 @@ impl GpuDriven {
             params,
             &self.shadow_scratch.layers,
             context.device.limits().max_bind_groups > 3,
-            self.multi_draw,
         ))
     }
 

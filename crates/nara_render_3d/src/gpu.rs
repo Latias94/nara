@@ -1,4 +1,4 @@
-use std::{cell::RefCell, collections::HashMap, task::Waker};
+use std::{cell::RefCell, task::Waker};
 
 use crate::{
     FeatureFlags, MsaaSamples, RenderEffects3d, RenderFeature3d, RenderFeature3dView, ViewJitters3d,
@@ -56,6 +56,7 @@ mod lightmap;
 mod local_shadows;
 mod lod;
 mod material;
+mod mesh_replay;
 mod morph;
 mod motion;
 mod oit;
@@ -73,7 +74,6 @@ mod reflectance;
 #[cfg(all(test, not(target_family = "wasm")))]
 #[path = "../tests/unit/gpu/reflections/tests.rs"]
 mod reflection_tests;
-mod reflections;
 mod scene;
 pub use nara_render_data_3d::ViewVisibility;
 pub use selection::{SelectionMask3dPass, SelectionMesh3d, SelectionSnapshot3d};
@@ -91,7 +91,7 @@ pub use gpu_driven::GpuDrivenConfig;
 use gpu_driven::{GpuDriven, IndirectView};
 use gtao::GtaoPipelines;
 pub(super) mod screen_lighting;
-use ibl::IblCache;
+use ibl::IblRenderer;
 pub use instances::MultiMesh3dUpdateMetrics;
 pub use lightmap::{LightAtlasAdmission, LightAtlasDrop, LightAtlasFallback, LightAtlasSource};
 use lightmap::{LightmapCache, LightmapViews};
@@ -111,13 +111,12 @@ pub use pso_delivery::configure_pso_prewarm;
 #[cfg(any(unix, windows))]
 pub use pso_delivery::read_pso_manifest;
 use raster::ColorBindings;
-use reflections::ProbeBuffer;
 pub use scene::CameraGeometry3d;
 use scene::{Background, Scene};
 use shadow_pass::ShadowCommand;
 use shadows::ShadowFallback;
 pub use shadows::{CascadeRedraw, CascadeStats};
-use view_pass::TargetCaptures;
+use view_pass::FrameTargets;
 
 /// Reports missing inputs for a registered HDR effect which consumes resolved depth.
 /// The predicate is also consulted when the device cannot plan linear effects at all.
@@ -147,7 +146,6 @@ pub struct Gpu3dPass {
     has_hdr_format: bool,
     view_support: scene::ViewSupport,
     frame: u64,
-    wind: crate::wind::ExtractedWind3d,
     wind_noise: Option<crate::wind::WindNoise>,
     extraction_started: bool,
     lod_views: LodViews,
@@ -157,22 +155,16 @@ pub struct Gpu3dPass {
     csm: nara_render_core::gpu::ViewHistory<shadows::Cache>,
 
     mesh_presentation: presentation::MeshPresentation,
-    target_captures: TargetCaptures,
-    scene: Scene,
+    target_captures: FrameTargets,
+    scene: scene::SceneWorld,
     effects: Option<Box<dyn RenderEffects3d>>,
-    draws: ViewDraws,
     light_clusters: ClusterLists,
     upload_bytes: Vec<u8>,
-    uploaded: Option<FrameData>,
     gpu: Option<DeviceData>,
     driven: GpuDriven,
     pipeline_cache: Option<PersistentPipelineCache>,
-    shared_plans: RefCell<HashMap<RenderViewId, schedule::SharedPlan>>,
-    selected_for_target: bool,
 
-    normal_views: Vec<RenderViewId>,
     shadow_texture_limit: Option<u32>,
-    active_features_for_target: bool,
     gi: gi_status::GiDiagnostics,
     startup_prewarm: Option<StartupPrewarm>,
     redraw_waker: Option<Waker>,
@@ -236,8 +228,7 @@ impl Gpu3dPass {
         if let Some(gpu) = &mut self.gpu {
             gpu.pipelines.reset_for_specialization_policy();
         }
-        self.target_captures.invalidate_materials(|_| true);
-        self.shared_plans.get_mut().clear();
+        self.target_captures.invalidate_pipelines();
         self.scene.instances.last_good.clear();
     }
 
@@ -347,7 +338,35 @@ impl Gpu3dPass {
         let gpu = self.gpu.as_mut().expect("3D device data initialized");
         gpu.pipelines.poll_groups(frame);
         let pipeline_cache = gpu.pipeline_cache.as_ref().or(context.pipeline_cache());
+        let view = pipeline::ViewPrewarm::for_manifest(entries, demand);
+        if view.shadow_cull && !target.sample_counts.is_empty() && !target.color_formats.is_empty()
+        {
+            for stage in gpu_driven::ShadowCullStage::ALL {
+                self.driven
+                    .prewarm_shadow_cull(context.device(), pipeline_cache, stage);
+            }
+        }
+        if view.oit {
+            for &format in &target.color_formats {
+                for &samples in &target.sample_counts {
+                    gpu.oit
+                        .prewarm(context.device(), pipeline_cache, format, samples.count());
+                }
+            }
+        }
         if target.sample_counts.contains(&MsaaSamples::X4) && !target.color_formats.is_empty() {
+            if view.surface_resolve {
+                for output in [
+                    reflectance::SurfaceReplay::Reflectance,
+                    reflectance::SurfaceReplay::Normals,
+                ] {
+                    output.resolve_pipeline(
+                        &mut gpu.surface_replay_resolve,
+                        context.device(),
+                        pipeline_cache,
+                    );
+                }
+            }
             gpu.msaa
                 .get_or_insert_with(|| MsaaPipelines::new(context.device(), pipeline_cache))
                 .prewarm_depth(context.device());
@@ -529,11 +548,10 @@ impl Gpu3dPass {
                 warm.invalidate_epoch();
             }
             // Keep graph inputs, but rebuild material groups for the new device.
-            self.target_captures.invalidate_materials(|_| true);
+            self.target_captures.invalidate_pipelines();
             self.gpu = None;
             self.motion = motion::MotionFrame::default();
             self.csm = Default::default();
-            self.uploaded = None;
             self.pipeline_cache = None;
             self.clear_feature_caches();
         }
@@ -595,10 +613,6 @@ impl Gpu3dPass {
                 .is_some_and(|effects| effects.has_decals(&batches.visibility, &batches.frustum))
     }
 
-    fn has_transparency(&self, batches: &ViewBatches) -> bool {
-        !batches.transparent().is_empty() || self.has_transparency_effects(batches)
-    }
-
     fn has_transparency_effects(&self, batches: &ViewBatches) -> bool {
         self.effects
             .as_ref()
@@ -607,10 +621,6 @@ impl Gpu3dPass {
 
     fn feature_stages(&self) -> [&[Box<dyn RenderFeature3d>]; 4] {
         self.features.each_ref().map(Vec::as_slice)
-    }
-
-    fn features_mut(&mut self) -> impl Iterator<Item = &mut Box<dyn RenderFeature3d>> {
-        self.features.iter_mut().flatten()
     }
 
     fn submission_features_mut(&mut self) -> impl Iterator<Item = &mut Box<dyn RenderFeature3d>> {
@@ -646,18 +656,13 @@ struct DeviceData {
     shadow_fallback: Option<ShadowFallback>,
     empty_froxel_lut: wgpu::TextureView,
     screen_fallbacks: Option<screen_lighting::ScreenLightingFallbacks>,
-    color_bindings: Option<ColorBindings>,
     transmission: batch::TransmissionScratch,
-    ibl: IblCache,
+    ibl: IblRenderer,
     lightmaps: LightmapCache,
-    probe_buffer: ProbeBuffer,
     gtao: Option<GtaoPipelines>,
     normal: gtao::NormalPipelines,
-    surface_replay_resolve: [Option<wgpu::RenderPipeline>; 2],
-    surface_resolve_groups: nara_render_core::gpu::post_process::BindingCache<
-        reflectance::SurfaceResolveKey,
-        wgpu::BindGroup,
-    >,
+    surface_replay_resolve: [Option<reflectance::ResolvePipeline>; 2],
+    surface_resolve_groups: bindings::PassBindings,
     sky_groups: bindings::PassBindings,
     msaa: Option<MsaaPipelines>,
     oit: oit::OitComposite,
@@ -694,15 +699,13 @@ impl DeviceData {
             shadow_fallback: None,
             empty_froxel_lut: fog::empty_froxel_lut(device),
             screen_fallbacks: None,
-            color_bindings: None,
             transmission: Default::default(),
-            ibl: IblCache::default(),
+            ibl: IblRenderer::default(),
             lightmaps: LightmapCache::default(),
-            probe_buffer: ProbeBuffer::default(),
             gtao: None,
             normal: gtao::NormalPipelines::default(),
             surface_replay_resolve: [None, None],
-            surface_resolve_groups: Default::default(),
+            surface_resolve_groups: bindings::PassBindings::new(256, 4),
             sky_groups: Default::default(),
             msaa: None,
             oit: oit::OitComposite::default(),
@@ -718,7 +721,6 @@ impl DeviceData {
         self.indirect_shadow_groups = Vec::new();
         self.indirect_shadow_map.clear();
         self.pending_shadow_groups = Vec::new();
-        self.color_bindings = None;
     }
 }
 
@@ -782,9 +784,17 @@ impl<'a> FeatureViewBase<'a> {
     }
 }
 
+/// Bindings produced by one view step and consumed by later steps of that view.
+#[derive(Default)]
+struct ViewRecording {
+    color: RefCell<Option<ColorBindings>>,
+    motion: RefCell<Option<motion::MotionGeometry>>,
+    gtao: Option<gtao::Evaluation>,
+}
+
 #[derive(Clone, Copy)]
 struct ViewRecord<'a> {
-    scene: &'a Scene,
+    scene: &'a Scene<'a>,
     batches: &'a ViewBatches,
     draw_indices: &'a [u32],
     data: &'a FrameData,
@@ -793,17 +803,11 @@ struct ViewRecord<'a> {
     view: &'a ExtractedView,
     background: Option<&'a Background>,
     samples: MsaaSamples,
-    before_transparent: bool,
-    transparent: bool,
-    after_transparent: bool,
+    plan: &'a schedule::chains::ViewPlan3d,
+    recording: &'a ViewRecording,
     csm: Option<&'a shadows::Depth>,
     after_opaque_needs_cascades: bool,
-    after_opaque: bool,
-    has_decals: bool,
     cloud_shadow: bool,
-    mrt: pipeline::OpaqueMrt,
-    surface_replay: bool,
-    seed_prior: bool,
     frame: u64,
 }
 

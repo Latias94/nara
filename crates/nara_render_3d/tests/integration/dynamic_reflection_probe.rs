@@ -98,8 +98,23 @@ fn origin_exempt_dynamic_probe_keeps_six_face_and_on_demand_captures_across_reba
 }
 
 fn check_dynamic_probe_rebases(origin_exempt: bool) {
-    let gpu = OffscreenRunner::request_gpu(Some(wgpu::Backends::VULKAN), None).unwrap();
-    assert_eq!(gpu.adapter().get_info().backend, wgpu::Backend::Vulkan);
+    let gpu = OffscreenRunner::request_gpu(
+        Some(if cfg!(target_os = "macos") {
+            wgpu::Backends::METAL
+        } else {
+            wgpu::Backends::VULKAN
+        }),
+        None,
+    )
+    .unwrap();
+    assert_eq!(
+        gpu.adapter().get_info().backend,
+        if cfg!(target_os = "macos") {
+            wgpu::Backend::Metal
+        } else {
+            wgpu::Backend::Vulkan
+        }
+    );
     let mut app = App::new();
     app.add_plugins((
         AssetPlugin,
@@ -335,7 +350,11 @@ fn moving_capture_publishes_across_eviction_and_retains_the_completed_origin() {
     // Exactly two atlas slots. The middle target occupies both, and the first and last
     // targets share a dynamic probe which must survive that eviction twice per frame.
     let gpu = OffscreenRunner::request_gpu(
-        Some(wgpu::Backends::VULKAN),
+        Some(if cfg!(target_os = "macos") {
+            wgpu::Backends::METAL
+        } else {
+            wgpu::Backends::VULKAN
+        }),
         Some(GpuDeviceRequirements {
             required_limits: wgpu::Limits {
                 max_texture_array_layers: 12,
@@ -461,7 +480,15 @@ fn moving_capture_publishes_across_eviction_and_retains_the_completed_origin() {
 #[test]
 #[ignore = "requires a native Vulkan adapter"]
 fn pso_capture_selects_probe_only_lod_and_batches_visible_multimeshes() {
-    let gpu = OffscreenRunner::request_gpu(Some(wgpu::Backends::VULKAN), None).unwrap();
+    let gpu = OffscreenRunner::request_gpu(
+        Some(if cfg!(target_os = "macos") {
+            wgpu::Backends::METAL
+        } else {
+            wgpu::Backends::VULKAN
+        }),
+        None,
+    )
+    .unwrap();
     let mut app = App::new();
     app.add_plugins((
         AssetPlugin,
@@ -598,7 +625,11 @@ fn vulkan_without_bc() -> GpuContext {
     }
 
     let mut descriptor = wgpu::InstanceDescriptor::new_without_display_handle_from_env();
-    descriptor.backends = wgpu::Backends::VULKAN;
+    descriptor.backends = if cfg!(target_os = "macos") {
+        wgpu::Backends::METAL
+    } else {
+        wgpu::Backends::VULKAN
+    };
     let instance = wgpu::Instance::new(descriptor);
     let adapter = ready(instance.request_adapter(&Default::default())).unwrap();
     let (device, queue) = ready(adapter.request_device(&Default::default())).unwrap();

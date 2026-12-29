@@ -62,43 +62,43 @@ mod view_uniform;
 
 pub(crate) const TILE_VIEW_BYTES: u32 = std::mem::size_of::<WgpuTileView>() as u32;
 
+#[cfg(all(test, not(target_family = "wasm")))]
+type DrawInspection = fn(&SpriteBatches, &[PreparedView], &RenderFramePacket, Projection);
+
 /// Draws the packet's ordered 2D views into a scene attachment.
 #[derive(Default)]
 pub struct SpriteTilePass {
-    native: RefCell<Option<NativeScene>>,
+    native: Option<NativeScene>,
     lighting: LightPass2d,
     msaa_pipelines: ViewMsaaPipelines,
     view_diagnostics: HashMap<(RenderTarget, RenderViewId), ViewRasterDiagnostics2d>,
     frame: u64,
-    capture_target: Option<RenderTarget>,
+    active_target: Option<RenderTarget>,
     image_producers: std::collections::HashSet<RenderTarget>,
-    captures: HashMap<RenderTarget, TargetCapture>,
-    sprites: SpriteBatches,
-    auxiliary: GeometryQueue,
+    captures: HashMap<RenderTarget, CapturedTarget2d>,
+    recycled_captures: Vec<CapturedTarget2d>,
+    planned_pipelines: RefCell<Vec<(RenderTarget, usize, ExtractedView, wgpu::TextureFormat)>>,
+    empty_sprites: SpriteBatches,
+    empty_scene: crate::sprite_render::scene::ExtractedScene2d,
     particle_device: ParticleDevice,
     particle_simulation: SimulationFrame,
-    particle_time: VirtualTime,
-    globals: nara_render_data::GlobalShaderParams,
-    particle_error: Option<WgpuRenderError>,
-    canvas: CanvasViews,
     uniform_bytes: Vec<u8>,
     uniform_usage: crate::sprite_render::capacity::Usage,
-    custom_batches: Vec<Vec<usize>>,
-    draw_owners: DrawOwners,
-    view_lighting: Vec<ViewLighting>,
     prepared: Vec<PreparedView>,
     prepared_ready: bool,
-    capture_picks: bool,
-    shadow_extent: Option<Extent2d>,
-    mip_demands: Vec<nara_render_core::gpu::ImageMipDemand>,
-    diagnostics: MaterialDrawDiagnostics2d,
+    #[cfg(all(test, not(target_family = "wasm")))]
+    inspect_draws: Option<DrawInspection>,
     pick_epoch: Option<(GpuEpoch, Arc<PickLiveness>)>,
     recorded_picks: HashMap<(RenderTarget, RenderPresentationStamp), PresentedTarget2d>,
     pending_picks: HashMap<(RenderTarget, RenderPresentationStamp), PresentedTarget2d>,
 }
 
 #[derive(Default)]
-struct TargetCapture {
+struct CapturedTarget2d {
+    planned: bool,
+    capture_picks: bool,
+    diagnostics: Option<MaterialDrawDiagnostics2d>,
+    raster: Vec<(RenderViewId, ViewRasterDiagnostics2d)>,
     sprites: SpriteBatches,
     auxiliary: GeometryQueue,
     particle_time: VirtualTime,
@@ -109,24 +109,29 @@ struct TargetCapture {
     draw_owners: DrawOwners,
     view_lighting: Vec<ViewLighting>,
     shadow_extent: Option<Extent2d>,
-    mip_demands: Vec<nara_render_core::gpu::ImageMipDemand>,
+    mip_demands:
+        HashMap<nara_asset::image::ImageContentHash, nara_render_core::gpu::ImageMipDemand>,
 }
 
-impl TargetCapture {
-    fn swap(&mut self, pass: &mut SpriteTilePass) {
-        use std::mem::swap;
-
-        swap(&mut self.sprites, &mut pass.sprites);
-        swap(&mut self.auxiliary, &mut pass.auxiliary);
-        swap(&mut self.particle_time, &mut pass.particle_time);
-        swap(&mut self.globals, &mut pass.globals);
-        swap(&mut self.particle_error, &mut pass.particle_error);
-        swap(&mut self.canvas, &mut pass.canvas);
-        swap(&mut self.custom_batches, &mut pass.custom_batches);
-        swap(&mut self.draw_owners, &mut pass.draw_owners);
-        swap(&mut self.view_lighting, &mut pass.view_lighting);
-        swap(&mut self.shadow_extent, &mut pass.shadow_extent);
-        swap(&mut self.mip_demands, &mut pass.mip_demands);
+impl CapturedTarget2d {
+    fn clear(&mut self, empty: &SpriteBatches) {
+        self.planned = false;
+        self.capture_picks = false;
+        self.diagnostics = None;
+        self.raster.clear();
+        self.sprites.clone_from(empty);
+        self.auxiliary.clear();
+        self.particle_time = Default::default();
+        self.globals = Default::default();
+        self.particle_error = None;
+        self.canvas.clear();
+        for batches in &mut self.custom_batches {
+            batches.clear();
+        }
+        self.draw_owners.clear();
+        self.view_lighting.clear();
+        self.shadow_extent = None;
+        self.mip_demands.clear();
     }
 }
 
@@ -147,28 +152,23 @@ impl SpriteTilePass {
 
     fn clear_capture(&mut self) {
         self.clear_prepared();
-        self.capture_target = None;
-        self.captures.clear();
-        self.sprites = SpriteBatches::default();
-        self.auxiliary.clear();
-        self.canvas.clear();
-        self.custom_batches.clear();
-        self.draw_owners = DrawOwners::default();
-        self.view_lighting.clear();
-        self.view_diagnostics.clear();
-        self.recorded_picks.clear();
-        self.mip_demands.clear();
+        self.active_target = None;
+        self.planned_pipelines.get_mut().clear();
+        for (_, mut capture) in self.captures.drain() {
+            capture.clear(&self.empty_sprites);
+            self.recycled_captures.push(capture);
+        }
     }
 
     fn select_capture(&mut self, target: RenderTarget) {
-        if let Some(previous) = self.capture_target.replace(target)
-            && previous != target
-        {
+        if self.active_target.replace(target) != Some(target) {
             self.clear_prepared();
-            let mut capture = self.captures.remove(&target).unwrap_or_default();
-            capture.swap(self);
-            self.captures.insert(previous, capture);
         }
+    }
+
+    #[cfg(test)]
+    fn active(&self) -> &CapturedTarget2d {
+        &self.captures[&self.active_target.expect("selected 2D target")]
     }
 
     fn clear_prepared(&mut self) {
@@ -203,6 +203,8 @@ struct ViewLighting {
     tier: LightingTier,
     hdr: bool,
     msaa: ViewMsaa,
+    projections: crate::msaa_plan::ProjectionKinds,
+    color_plan: std::cell::Cell<Option<crate::msaa_plan::ColorPlan2d>>,
 }
 
 impl ViewLighting {

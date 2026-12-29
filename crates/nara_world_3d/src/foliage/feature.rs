@@ -147,6 +147,7 @@ pub struct FoliageFeature3d {
     elapsed: f64,
     footprints: FootprintTrail,
     trail: Arc<Mutex<FoliageTrailShared>>,
+    trail_producer_registered: bool,
     stamp: Option<RenderPresentationStamp>,
     recording_stamp: Option<RenderPresentationStamp>,
     next_slot: usize,
@@ -159,6 +160,13 @@ pub struct FoliageFeature3d {
 }
 
 impl FoliageFeature3d {
+    // Direct registration owns the trail lifecycle here. Paired registration delegates
+    // it to the submission producer, while the renderer still extracts the visible fields.
+    fn owned_trail(&self) -> Option<std::sync::MutexGuard<'_, FoliageTrailShared>> {
+        (!self.trail_producer_registered)
+            .then(|| self.trail.lock().unwrap_or_else(PoisonError::into_inner))
+    }
+
     /// Submitted vs applied foliage trail interactors across fields extracted in the latest frame.
     #[must_use]
     pub fn trail_interactor_stats(&self) -> nara_render_data_3d::WorldBudgetCount3d {
@@ -176,10 +184,9 @@ impl RenderFeature3d for FoliageFeature3d {
         _backend: wgpu::Backend,
     ) {
         self.compute_unavailable = !capabilities.supports_compute();
-        self.trail
-            .lock()
-            .unwrap_or_else(PoisonError::into_inner)
-            .prepare_device(capabilities);
+        if let Some(mut trail) = self.owned_trail() {
+            trail.prepare_device(capabilities);
+        }
     }
 
     fn begin_frame_extraction(
@@ -188,24 +195,21 @@ impl RenderFeature3d for FoliageFeature3d {
         frames: &[&RenderFramePacket],
         complete: bool,
     ) {
-        self.trail
-            .lock()
-            .unwrap_or_else(PoisonError::into_inner)
-            .begin_frame_extraction(world, frames, complete);
+        if let Some(mut trail) = self.owned_trail() {
+            trail.begin_frame_extraction(world, frames, complete);
+        }
     }
 
     fn finish_target(&mut self, frame: &RenderFramePacket, submitted: bool) {
-        self.trail
-            .lock()
-            .unwrap_or_else(PoisonError::into_inner)
-            .finish_target(frame, submitted);
+        if let Some(mut trail) = self.owned_trail() {
+            trail.finish_target(frame, submitted);
+        }
     }
 
     fn retire_targets(&mut self, retired: &dyn Fn(RenderTarget, RenderPresentationStamp) -> bool) {
-        self.trail
-            .lock()
-            .unwrap_or_else(PoisonError::into_inner)
-            .retire_targets(retired);
+        if let Some(mut trail) = self.owned_trail() {
+            trail.retire_targets(retired);
+        }
     }
 
     fn finish_frame_extraction(&mut self, submitted: bool) {
@@ -213,10 +217,9 @@ impl RenderFeature3d for FoliageFeature3d {
         if let Some(gpu) = &mut self.gpu {
             gpu.lighting.finish_frame();
         }
-        self.trail
-            .lock()
-            .unwrap_or_else(PoisonError::into_inner)
-            .finish_submission(submitted);
+        if let Some(mut trail) = self.owned_trail() {
+            trail.finish_submission(submitted);
+        }
     }
 
     fn descriptor(&self) -> nara_render_3d::FeatureDescriptor {
@@ -536,10 +539,9 @@ impl RenderFeature3d for FoliageFeature3d {
         self.coverage_pipeline = None;
         self.gpu = None;
         self.lighting = None;
-        self.trail
-            .lock()
-            .unwrap_or_else(PoisonError::into_inner)
-            .clear_caches();
+        if let Some(mut trail) = self.owned_trail() {
+            trail.clear_caches();
+        }
     }
 }
 
@@ -554,9 +556,14 @@ impl FoliageFeature3d {
     /// Registers both the private submission-level `PreVisibility` trail producer and this
     /// foliage renderer on `pass`, ensuring CSM Shadow, Depth Prepass, and Color all sample
     /// the exact same trail generation.
-    pub fn register(self, pass: &mut Gpu3dPass) {
-        pass.register_feature(FoliageTrailPreVisibility::new(Arc::clone(&self.trail)));
+    pub fn register(mut self, pass: &mut Gpu3dPass) {
+        pass.register_feature(self.delegate_trail());
         pass.register_feature(self);
+    }
+
+    fn delegate_trail(&mut self) -> FoliageTrailPreVisibility {
+        self.trail_producer_registered = true;
+        FoliageTrailPreVisibility::new(Arc::clone(&self.trail))
     }
 
     // Count each submission once, including when there are no fields or 3D views.
@@ -572,10 +579,6 @@ impl FoliageFeature3d {
             if let Some(state) = &mut self.gpu {
                 state.begin_submission();
             }
-            self.trail
-                .lock()
-                .unwrap_or_else(PoisonError::into_inner)
-                .begin_submission(self.stamp);
         }
     }
 
@@ -603,7 +606,9 @@ impl FoliageFeature3d {
         };
         let field_trails: Vec<(usize, f32, bool, TrailSampleBinding)> = {
             let mut trail = self.trail.lock().unwrap_or_else(PoisonError::into_inner);
-            trail.record_pending(gpu, Some(view.view.id))?;
+            if !self.trail_producer_registered {
+                trail.record_pending(gpu, Some(view.view.id))?;
+            }
             let supports_gpu_trail = trail.supports_gpu_trail()
                 && gpu
                     .gpu_context()
@@ -866,4 +871,27 @@ fn blade_reach(settings: &FoliageSettings3d) -> f32 {
     let bend = (finite(settings.wind_strength, 0.30).clamp(0.0, 1.5) + 0.31 + env.max_clump_lean)
         * env.max_bend_mul;
     height * (1.0 + bend.max(1.5)) + 1.27 * width
+}
+
+#[test]
+fn paired_foliage_delegates_trail_lifecycle_to_pre_visibility() {
+    let mut renderer = FoliageFeature3d::default();
+    assert!(renderer.owned_trail().is_some());
+    let mut producer = renderer.delegate_trail();
+    assert!(renderer.owned_trail().is_none());
+    // Use a capability change as an observable write to the shared trail state.
+    let restricted = nara_render_core::gpu::GpuCapabilitiesSummary {
+        tier: nara_render_core::gpu::GpuFeatureTier::FullCompute,
+        compute_shaders: true,
+        storage_buffers: true,
+        storage_textures: false,
+        max_storage_textures_per_shader_stage: 0,
+        msaa_4x: false,
+        timestamp_queries: false,
+    };
+    assert!(renderer.trail.lock().unwrap().supports_gpu_trail());
+    renderer.prepare_device(restricted, wgpu::Backend::Metal);
+    assert!(renderer.trail.lock().unwrap().supports_gpu_trail());
+    producer.prepare_device(restricted, wgpu::Backend::Metal);
+    assert!(!renderer.trail.lock().unwrap().supports_gpu_trail());
 }

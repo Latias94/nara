@@ -521,14 +521,14 @@ impl NativeScene {
         ctx: &mut RenderPassContext<'_>,
         mesh: &ExtractedMultiMesh2d,
         lighting: &ViewLighting,
-        uniform: (&wgpu::Buffer, u32),
+        uniform: (&super::pipeline::UniformBuffer, u32),
         index: usize,
         lighting_offset: Option<u32>,
     ) -> Result<Draw, WgpuRenderError> {
         let buffer =
             self.multi_meshes
                 .prepare(ctx, mesh.entity, &mesh.mesh.instances, self.frame)?;
-        let normal_mapped = !mesh.unlit && lighting.normal_mapped_multi(mesh);
+        let normal_mapped = lighting.normal_mapped_multi(mesh);
         let mut key = DrawPipelineKey::new(
             lighting.draw_target(ctx.target.format),
             mesh.mesh.alpha_mode,
@@ -558,15 +558,11 @@ impl NativeScene {
         let layout = self.pipelines.multi_mesh_layout.as_ref().ok_or_else(|| {
             WgpuRenderError::Validation("the MultiMesh2d view layout is missing".into())
         })?;
-        let binding = self.multi_mesh_uniforms.bind_with_kind(
+        let binding = self.uniforms.bind_with_kind(
             ctx.device,
             layout,
-            wgpu::BufferBinding {
-                buffer: uniform.0,
-                offset: 0,
-                size: wgpu::BufferSize::new(MULTI_MESH_UNIFORM_BYTES),
-            },
-            Vec::new(),
+            uniform.0.binding(0, MULTI_MESH_UNIFORM_BYTES),
+            &[],
             self.frame,
             nara_render_core::gpu::BindGroupKind::Geometry,
         );
@@ -579,7 +575,7 @@ impl NativeScene {
             projection: Projection::MultiMesh,
             geometry: super::DrawGeometry::MultiMesh(buffer),
             instances: 0..mesh.mesh.visible_instances().len() as u32,
-            texture,
+            texture: Some(texture),
             material: None,
             lighting: draw_lighting,
             view_binding: Some(binding),

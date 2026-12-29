@@ -1,12 +1,13 @@
 use std::collections::HashMap;
 
 use super::super::frame_cache::FrameCache;
+use crate::gpu::lighting::SurfaceMap;
 use crate::material::SamplerDescriptor;
 use crate::sprite_render::batching::{NormalMapState, PreparedTexture2d};
 use crate::sprite_render::surface::CapturedSurface2d;
 use nara_render_core::gpu::{
-    GpuAllocationId, PhysicalImageRevision, RenderPassContext, WgpuRenderError,
-    sampler_layout_entry, texture_layout_entry,
+    GpuAllocationId, LayoutEntries, PhysicalImageRevision, RenderPassContext, WgpuRenderError,
+    texture_layout_entry,
 };
 use nara_render_core::image::{ImageColorSpace, PreparedImageResource};
 
@@ -71,56 +72,62 @@ impl SpriteTextureCache {
         }
     }
 
-    pub(super) fn normal_view(
-        &self,
-        ctx: &mut RenderPassContext<'_>,
-        state: &NormalMapState,
-    ) -> Result<wgpu::TextureView, WgpuRenderError> {
-        let NormalMapState::Ready(snapshot) = state else {
-            return Ok(self.flat_normal_linear.clone());
-        };
-        match ctx.sampled_prepared_image(snapshot) {
-            Err(error @ (WgpuRenderError::TargetsBusy | WgpuRenderError::Capacity(_))) => {
-                if matches!(error, WgpuRenderError::TargetsBusy)
-                    && let Some(waker) = ctx.gpu_context().callbacks().redraw_waker()
-                {
-                    waker.wake_by_ref();
-                }
-                Ok(self.flat_normal(snapshot.color_space()).clone())
-            }
-            result => result,
-        }
-    }
-
     pub(super) fn surface_views(
         &self,
         ctx: &mut RenderPassContext<'_>,
         normal: &NormalMapState,
         surface: &CapturedSurface2d,
-    ) -> Result<[wgpu::TextureView; 3], WgpuRenderError> {
-        let normal = self.normal_view(ctx, normal)?;
+    ) -> Result<[SurfaceMap; 3], WgpuRenderError> {
         let mut map = |image: Option<&PreparedImageResource>,
-                       fallback: Option<&wgpu::TextureView>| {
+                       error_fallback: Option<&wgpu::TextureView>| {
             if let Some(image) = image {
-                match ctx.sampled_prepared_image(image) {
-                    Ok(view) => return Ok(view),
+                match ctx.sampled_prepared_image_with_residency(image) {
+                    Ok((view, id, revision)) => {
+                        return Ok(SurfaceMap {
+                            view,
+                            allocation: Some(id),
+                            revision,
+                        });
+                    }
                     Err(WgpuRenderError::TargetsBusy) => {
                         if let Some(waker) = ctx.gpu_context().callbacks().redraw_waker() {
                             waker.wake_by_ref();
                         }
-                        if let Some(fallback) = fallback {
-                            return Ok(fallback.clone());
+                        if let Some(view) = error_fallback {
+                            return Ok(SurfaceMap {
+                                view: view.clone(),
+                                allocation: None,
+                                revision: PhysicalImageRevision::ZERO,
+                            });
                         }
                     }
                     Err(WgpuRenderError::Capacity(_)) => {
-                        if let Some(fallback) = fallback {
-                            return Ok(fallback.clone());
+                        if let Some(view) = error_fallback {
+                            return Ok(SurfaceMap {
+                                view: view.clone(),
+                                allocation: None,
+                                revision: PhysicalImageRevision::ZERO,
+                            });
                         }
                     }
                     Err(error) => return Err(error),
                 }
             }
-            ctx.white_image()
+            Ok(SurfaceMap {
+                view: ctx.white_image()?,
+                allocation: None,
+                revision: PhysicalImageRevision::ZERO,
+            })
+        };
+        let normal = match normal {
+            NormalMapState::Ready(image) => {
+                map(Some(image), Some(self.flat_normal(image.color_space())))?
+            }
+            _ => SurfaceMap {
+                view: self.flat_normal_linear.clone(),
+                allocation: None,
+                revision: PhysicalImageRevision::ZERO,
+            },
         };
         Ok([
             normal,
@@ -151,9 +158,16 @@ impl SpriteTextureCache {
 
     pub(super) fn texture_view(
         ctx: &mut RenderPassContext<'_>,
+        binding: u32,
         texture: &PreparedTexture2d,
-    ) -> Result<wgpu::TextureView, WgpuRenderError> {
-        Self::texture_view_with_residency(ctx, texture).map(|(view, _, _)| view)
+    ) -> Result<super::pipeline::TextureBinding, WgpuRenderError> {
+        let (view, allocation, revision) = Self::texture_view_with_residency(ctx, texture)?;
+        Ok(super::pipeline::TextureBinding {
+            binding,
+            view,
+            allocation,
+            revision,
+        })
     }
 
     fn texture_view_with_residency(
@@ -215,11 +229,18 @@ impl SpriteTextureCache {
     pub(super) fn bind_view(
         &mut self,
         ctx: &mut RenderPassContext<'_>,
-        view: wgpu::TextureView,
+        view: nara_render_core::gpu::GraphTexture<'_>,
         sampler: SamplerDescriptor,
         frame: u64,
     ) -> wgpu::BindGroup {
-        self.bind_view_with_residency(ctx, view, None, PhysicalImageRevision::ZERO, sampler, frame)
+        self.bind_view_with_residency(
+            ctx,
+            view.target.view.clone(),
+            view.allocation_id,
+            PhysicalImageRevision::ZERO,
+            sampler,
+            frame,
+        )
     }
 
     fn bind_view_with_residency(
@@ -339,8 +360,6 @@ fn create_black_specular(device: &wgpu::Device, queue: &wgpu::Queue) -> wgpu::Te
 }
 
 pub(super) fn sprite_entries() -> [wgpu::BindGroupLayoutEntry; 2] {
-    [texture_layout_entry(0), sampler_layout_entry(1)].map(|mut entry| {
-        entry.visibility = wgpu::ShaderStages::VERTEX_FRAGMENT;
-        entry
-    })
+    LayoutEntries(wgpu::ShaderStages::VERTEX_FRAGMENT)
+        .sequential([texture_layout_entry(0).ty, LayoutEntries::FILTERING])
 }

@@ -2,7 +2,9 @@
 use std::io::{self, Write};
 use std::{collections::HashMap, sync::Arc};
 
-use nara_render_core::gpu::{GpuAllocationId, GraphTexture, premultiplied_clear_color};
+use nara_render_core::gpu::{
+    GpuAllocationId, GpuEpoch, GraphTexture, PhysicalImageRevision, premultiplied_clear_color,
+};
 use nara_render_core::{ExtractedView, RenderTarget, RenderViewId, ViewLoadOp};
 use nara_window::WindowId;
 
@@ -141,6 +143,7 @@ impl LightingTier {
 /// Lights a premultiplied 2D layer in the view before HDR output.
 #[derive(Default)]
 pub struct LightPass2d {
+    epoch: Option<GpuEpoch>,
     pipelines: HashMap<LightingTier, Pipelines>,
     unlit: Option<pipelines::UnlitComposite>,
     cookies: Option<cookies::CookiePipelines>,
@@ -166,6 +169,13 @@ pub(super) struct LightingLayers<'a> {
     pub residency: [Option<GpuAllocationId>; 2],
 }
 
+#[derive(Clone)]
+pub(super) struct SurfaceMap {
+    pub view: wgpu::TextureView,
+    pub allocation: Option<GpuAllocationId>,
+    pub revision: PhysicalImageRevision,
+}
+
 pub(super) struct PreparedLighting {
     key: ViewKey,
     slot: usize,
@@ -184,6 +194,9 @@ impl LightPass2d {
     pub fn begin_frame(&mut self) {
         self.diagnostics_frame = None;
         self.frame = self.frame.saturating_add(1);
+        if let Some(unlit) = &mut self.unlit {
+            unlit.begin_frame();
+        }
         for pipelines in self.pipelines.values_mut() {
             pipelines.begin_frame();
         }
@@ -239,6 +252,15 @@ impl LightPass2d {
         }
     }
 
+    fn ensure_epoch(&mut self, epoch: GpuEpoch) {
+        if self.epoch.replace(epoch) != Some(epoch) {
+            self.pipelines.clear();
+            self.cookies = None;
+            self.views.clear();
+            self.unlit = None;
+        }
+    }
+
     /// Drops device-local pipelines, view buffers and standalone scratch.
     pub fn clear_caches(&mut self) {
         *self = Self::default();
@@ -275,20 +297,14 @@ impl LightPass2d {
         mut layers: LightingLayers<'_>,
         lighting: &LightingSnapshot2d,
     ) -> Result<(), WgpuRenderError> {
+        self.ensure_epoch(context.epoch);
         let tier = LightingTier::for_view(context.gpu_context(), view, lighting);
         validate_layers(context.target, view, &layers, tier)?;
         if tier == LightingTier::Unlit {
-            if self
-                .unlit
-                .as_ref()
-                .is_some_and(|pass| pass.device != *context.device)
-            {
-                self.unlit = None;
-            }
             return self
                 .unlit
                 .get_or_insert_with(|| pipelines::UnlitComposite::new(context.device))
-                .draw(context, view, layers.lit.view);
+                .draw(context, view, &layers, self.frame);
         }
         let prepared = self.prepare_view(context, view, lighting, layers.shadow.take())?;
         self.composite_prepared(context, view, &layers, &prepared)
@@ -303,6 +319,7 @@ impl LightPass2d {
         shadow_views: Option<[GraphTexture<'_>; 2]>,
     ) -> Result<PreparedLighting, WgpuRenderError> {
         let rect = view.viewport;
+        self.ensure_epoch(context.epoch);
         let tier = LightingTier::for_view(context.gpu_context(), view, lighting);
         if tier == LightingTier::Unlit {
             return Err(WgpuRenderError::InvalidTarget(
@@ -320,13 +337,6 @@ impl LightPass2d {
             tier,
             device_limits.max_texture_dimension_2d,
         )?;
-        if self
-            .pipelines
-            .values()
-            .any(|pipelines| &pipelines.device != context.device)
-        {
-            self.clear_caches();
-        }
         let target_id = context.frame.target().logical_id();
         let key = (target_id, view.id);
         let captures = self.views.entry(key).or_default();
@@ -376,7 +386,7 @@ impl LightPass2d {
         prepared: &PreparedLighting,
         layout: &wgpu::BindGroupLayout,
         draw: wgpu::BufferBinding<'_>,
-        maps: [&wgpu::TextureView; 3],
+        maps: [&SurfaceMap; 3],
     ) -> Result<wgpu::BindGroup, WgpuRenderError> {
         let capture = &self.views[&prepared.key][prepared.slot];
         self.pipelines

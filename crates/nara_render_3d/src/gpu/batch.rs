@@ -161,7 +161,6 @@ pub(super) struct ViewDraws {
     shared_atlas: OnceCell<Option<RenderViewId>>,
     pub(super) inspected_image_reads: Option<HashSet<Handle<RenderImage2d>>>,
     pub(super) shadow_image_reads_changed: bool,
-    pub(super) effect_lighting: bool,
     pub(super) stock_shadows: bool,
     pub(super) mip_demands: HashMap<ImageContentHash, ImageMipDemand>,
 }
@@ -216,6 +215,7 @@ impl ViewDraws {
                     .try_reserve(1)
                     .map_err(|_| "3D view draw lists")?;
                 self.batches.push(ViewBatches {
+                    effect_lighting: false,
                     camera,
                     view_reflected: super::pipeline::view_reflected(camera.mapping),
                     frustum,
@@ -259,6 +259,7 @@ impl ViewDraws {
             batches.visibility = settings
                 .map(|view| view.visibility.clone())
                 .unwrap_or_default();
+            batches.effect_lighting = false;
             batches.shadows = ShadowPlan::default();
             let lighting = scene.lighting(batches.visibility.layers);
             batches.projection = lighting
@@ -438,6 +439,30 @@ impl ViewDraws {
         self.plan_shadows_with_static_cache(scene, views, stages, limit, publish, |_| (None, None))
     }
 
+    pub(super) fn update_effect_lighting(
+        &mut self,
+        frame: &RenderFramePacket,
+        needs_lighting: impl Fn(&ExtractedView) -> bool,
+    ) -> bool {
+        let mut changed = false;
+        for view in frame.views() {
+            if let Some(&slot) = self.views.get(&view.id) {
+                // Extraction uses the resolved destination even for primary-window aliases
+                // and window packets adapted to an offscreen image.
+                let target = frame.target().logical_id();
+                let demand = if view.target == target {
+                    needs_lighting(view)
+                } else {
+                    needs_lighting(&ExtractedView { target, ..*view })
+                };
+                let batch = &mut self.batches[slot];
+                changed |= batch.effect_lighting != demand;
+                batch.effect_lighting = demand;
+            }
+        }
+        changed
+    }
+
     pub(super) fn plan_shadows_with_static_cache(
         &mut self,
         scene: &Scene,
@@ -464,11 +489,15 @@ impl ViewDraws {
                 publish: publish(view),
                 ..Default::default()
             };
-            if self.effect_lighting {
+            if b.effect_lighting {
                 demand.flags |= F::SCENE_LIGHTING;
             }
             for feature in stages.into_iter().flatten() {
-                let f = feature.descriptor().flags;
+                let mut f = feature.descriptor().flags;
+                f.set(
+                    F::SCENE_LIGHTING,
+                    feature.needs_scene_lighting_for_view(view),
+                );
                 if !f.affects_shadow_plan() || !feature.is_active_for_view(view) {
                     continue;
                 }
@@ -727,6 +756,7 @@ pub(super) struct MaterialSample {
 }
 
 pub(super) struct ViewBatches {
+    pub(super) effect_lighting: bool,
     pub(super) view_reflected: bool,
     pub(super) materials: Vec<MaterialSample>,
     pub(super) shadow_materials: Vec<usize>,
@@ -960,10 +990,6 @@ impl ViewBatches {
         &self.batches
     }
 
-    pub(super) fn transparent(&self) -> &[DrawBatch] {
-        &self.batches[self.transmission_opaque..]
-    }
-
     pub(super) fn transparent_z_write(&self) -> &[DrawBatch] {
         &self.batches[self.transparent_z_write..self.transparent]
     }
@@ -1091,6 +1117,65 @@ fn outline_batches(
 pub(super) struct TransmissionScratch {
     pub ordered: Vec<DrawBatch>,
     pub footprints: FootprintGrid,
+}
+
+pub(super) fn refraction_footprint<'a>(
+    clip: Mat4,
+    viewport: nara_render_core::ViewportRect,
+    draws: impl Iterator<Item = (Option<Aabb3d>, &'a nara_core::Affine3A)>,
+    level: u32,
+    material: Option<&nara_asset::model::Material3dDescriptor>,
+) -> nara_render_core::ViewportRect {
+    let Some(desc) = material else {
+        return viewport;
+    };
+    let mut unknown = false;
+    let boxes = draws.map_while(|(bounds, transform)| {
+        let bounds = bounds.and_then(|bounds| {
+            if desc.ior == 0.0 || desc.thickness_factor == 0.0 {
+                return Some(bounds);
+            }
+            // Perturbed normals can send a ray along the slab. Use the grazing clamp
+            // from transmit_scene and bound transformed thickness by the Frobenius norm.
+            let m = &transform.matrix3;
+            let scale =
+                (m.x_axis.length_squared() + m.y_axis.length_squared() + m.z_axis.length_squared())
+                    .sqrt();
+            let margin = Vec3::splat(desc.thickness_factor * scale / 0.001);
+            Aabb3d::new(bounds.min() - margin, bounds.max() + margin)
+        });
+        unknown |= bounds.is_none();
+        bounds
+    });
+    let Some(rect) = nara_render_core::gpu::projected_scissor(clip, viewport, boxes) else {
+        return viewport;
+    };
+    if unknown {
+        return viewport;
+    }
+    // Include bilinear taps and downsample support at the coarsest trilinear level.
+    let margin = 2u32.checked_shl(level).unwrap_or(u32::MAX);
+    let axis = |x: u32, width: u32, start: u32, size: u32| {
+        let lo = x.saturating_sub(margin).max(start);
+        let hi = x
+            .saturating_add(width)
+            .saturating_add(margin)
+            .min(start.saturating_add(size));
+        (lo, hi.saturating_sub(lo))
+    };
+    let (x, w) = axis(
+        rect.physical_x,
+        rect.physical_width,
+        viewport.physical_x,
+        viewport.physical_width,
+    );
+    let (y, h) = axis(
+        rect.physical_y,
+        rect.physical_height,
+        viewport.physical_y,
+        viewport.physical_height,
+    );
+    nara_render_core::ViewportRect::new(x, y, w, h).unwrap_or(viewport)
 }
 
 /// Rectangles are half-open in physical pixels. Grid cells only reject distant

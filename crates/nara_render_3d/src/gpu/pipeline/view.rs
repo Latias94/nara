@@ -8,12 +8,11 @@ use super::{
 use crate::gpu::{
     fog::froxel_lut_layout,
     frame::{SHADOW_UNIFORM_SIZE, SURFACE_VIEW_BINDING, SurfaceView},
-    ibl::VIEW_LAYOUT_ENTRIES,
+    ibl::{ProbeBufferLayout, VIEW_LAYOUT_ENTRIES},
     instances::DrawData,
     lighting::LightData,
     local_shadows::TileData,
     motion::{self, MotionUniform},
-    reflections::ProbeBufferLayout,
     scene::ViewData,
 };
 use nara_render_core::gpu::{sampler_layout_entry, texture_layout_entry};
@@ -39,7 +38,7 @@ pub(in crate::gpu) struct PbrViewLayoutKey {
 }
 
 impl PbrViewLayoutKey {
-    pub(super) const COUNT: usize = 4 * (PbrViewPass::Shadow as usize + 1);
+    pub(in crate::gpu) const COUNT: usize = 4 * (PbrViewPass::Shadow as usize + 1);
     pub(in crate::gpu) const LIT: Self = Self::new(PbrViewPass::Lit, false, false);
 
     pub(in crate::gpu) const fn new(
@@ -52,6 +51,10 @@ impl PbrViewLayoutKey {
             cloud_shadow,
             wind_field,
         }
+    }
+
+    pub(in crate::gpu) fn index(self) -> usize {
+        self.pass as usize * 4 + usize::from(self.cloud_shadow) + 2 * usize::from(self.wind_field)
     }
 
     pub(in crate::gpu) fn lit(self) -> bool {
@@ -171,9 +174,7 @@ pub fn scene_lighting_layout_entries() -> Vec<wgpu::BindGroupLayoutEntry> {
 
 impl Pipelines {
     pub(in crate::gpu) fn view_layout(&self, key: PbrViewLayoutKey) -> &wgpu::BindGroupLayout {
-        let index =
-            key.pass as usize * 4 + usize::from(key.cloud_shadow) + 2 * usize::from(key.wind_field);
-        self.view_layouts[index].get_or_init(|| {
+        self.view_layouts[key.index()].get_or_init(|| {
             self.device
                 .create_bind_group_layout(&wgpu::BindGroupLayoutDescriptor {
                     label: Some("nara_3d_pbr_view"),

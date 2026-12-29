@@ -50,7 +50,7 @@ fn delayed_failed_web_proof_preserves_verified_output_and_aborts_once() {
 
 #[cfg(all(test, not(target_family = "wasm")))]
 #[test]
-#[ignore = "requires a native Vulkan adapter"]
+#[ignore = "requires a native WGPU adapter"]
 fn failed_proof_keeps_live_lease_for_reuse_and_not_ready() {
     use crate::{
         Extent2d, ExtractedViews, RenderFrameBuilder, RenderFrameSourceGeneration, RenderImage2d,
@@ -83,7 +83,7 @@ fn failed_proof_keeps_live_lease_for_reuse_and_not_ready() {
             self.1.update(|n| n + 1);
         }
     }
-    let gpu = crate::prepare_tests::gpu::shared_gpu(Some(wgpu::Backends::VULKAN));
+    let gpu = crate::prepare_tests::gpu::shared_gpu(None);
     let mut renderer = crate::gpu::Renderer::new(gpu.clone());
     let world = World::new();
     let image = RenderImagePacket::new(

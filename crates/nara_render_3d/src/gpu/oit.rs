@@ -56,6 +56,33 @@ pub(super) struct OitComposite {
 }
 
 impl OitComposite {
+    fn composite(
+        &mut self,
+        device: &wgpu::Device,
+        cache: Option<&wgpu::PipelineCache>,
+        format: wgpu::TextureFormat,
+        samples: u32,
+    ) -> (&Composite, bool) {
+        use std::collections::hash_map::Entry;
+        match self.pipelines.entry((format, samples)) {
+            Entry::Occupied(entry) => (entry.into_mut(), true),
+            Entry::Vacant(entry) => (
+                entry.insert(Composite::new(device, cache, format, samples)),
+                false,
+            ),
+        }
+    }
+
+    pub(super) fn prewarm(
+        &mut self,
+        device: &wgpu::Device,
+        cache: Option<&wgpu::PipelineCache>,
+        format: wgpu::TextureFormat,
+        samples: u32,
+    ) -> bool {
+        self.composite(device, cache, format, samples).1
+    }
+
     pub(super) fn record(
         &mut self,
         context: &mut RenderPassContext<'_>,
@@ -65,12 +92,8 @@ impl OitComposite {
         samples: u32,
     ) {
         let device = context.device;
-        let composite = self
-            .pipelines
-            .entry((color.format, samples))
-            .or_insert_with(|| {
-                Composite::new(device, context.pipeline_cache(), color.format, samples)
-            });
+        let (composite, _) =
+            self.composite(device, context.pipeline_cache(), color.format, samples);
         let create = || {
             bind_group_with_kind(
                 device,

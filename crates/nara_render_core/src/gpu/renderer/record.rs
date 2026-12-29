@@ -161,7 +161,7 @@ impl Renderer {
         }
 
         self.post_process.begin_target();
-        let recorded = record_graph_nodes(&mut context, graph.passes(), |context, compiled| {
+        let recorded = record_graph_nodes(&mut context, graph.passes(), |context, compiled, i| {
             let pass = bindings.pass(compiled);
             match compiled.node {
                 FrameNode::ClearTransparent => {
@@ -196,7 +196,7 @@ impl Renderer {
                     keys_start,
                     scene,
                 } => {
-                    let resources = bindings.view_pass(compiled, keys_start);
+                    let resources = bindings.view_pass(compiled, keys_start, i);
                     let active = Some(views[view]);
                     match kind {
                         RenderGraphPassKind::Geometry => {
@@ -288,13 +288,17 @@ fn record_graph_nodes<'a>(
     mut record: impl FnMut(
         &mut RenderPassContext<'a>,
         &'a CompiledPass<FrameNode>,
+        usize,
     ) -> Result<(), WgpuRenderError>,
 ) -> Result<(), WgpuRenderError> {
+    let mut pass_index = 0;
     let mut record_nodes = |context: &mut RenderPassContext<'a>,
                             nodes: &'a [CompiledPass<FrameNode>]| {
         for node in nodes {
-            context
-                .record_profiled(GpuScopeKind::Pass(node.id), |context| record(context, node))?;
+            context.record_profiled(GpuScopeKind::Pass(node.id), |context| {
+                record(context, node, pass_index)
+            })?;
+            pass_index += 1;
         }
         Ok::<(), WgpuRenderError>(())
     };

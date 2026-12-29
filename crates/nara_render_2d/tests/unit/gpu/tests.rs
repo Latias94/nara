@@ -664,6 +664,11 @@ fn tiled_lighting_and_jfa_allocate_no_gpu_buffers_or_textures_for_eight_warm_fra
     assert!(changed, "moving a light should change the rendered pixels");
 }
 
+// Count physical passes independently of the graph's logical lighting step.
+thread_local! {
+    pub(super) static LIGHTING_PASSES: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+}
+
 #[test]
 #[ignore = "requires a native WGPU adapter"]
 fn lit_additive_preserves_blue_with_clear_load_and_mixed_layers() {
@@ -705,7 +710,9 @@ fn lit_additive_preserves_blue_with_clear_load_and_mixed_layers() {
                 .with_alpha_mode(AlphaMode::Blend(nara_asset::BlendMode::Additive)),
         );
         let mut runtime = RuntimeInstance::start(app).unwrap();
+        LIGHTING_PASSES.set(0);
         let (pixels, _) = frame_pixels(&mut runtime, &mut renderer, image, 1);
+        assert_eq!(LIGHTING_PASSES.get(), 1, "load={load}, mixed={mixed}");
         for x in [14, 24] {
             let pixel = pixels[16 * 40 + x];
             assert!(

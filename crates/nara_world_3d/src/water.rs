@@ -412,58 +412,6 @@ impl RenderFeature3d for WaterFeature3d {
             );
         }
     }
-    fn collect_pso_recipes_for_world(
-        &self,
-        world: &World,
-        view: &EffectPsoView3d,
-        out: &mut Vec<EffectPsoRecipeKey3d>,
-    ) {
-        use nara_scene::spatial::{GlobalTransform, InheritedVisibility};
-        if self.compute_unavailable {
-            return;
-        }
-        // Optional query data still needs a registered component ID in a read-only
-        // World. Look hooks up separately so stock-only scenes work before registration.
-        if let Some(query) =
-            QueryState::<(Entity, &Water3d, &GlobalTransform, &InheritedVisibility)>::try_new(world)
-        {
-            for (entity, water, transform, visible) in query.iter_manual(world) {
-                if visible.get()
-                    && water.has_surface()
-                    && water.render_layers != nara_render_data::RenderLayers::NONE
-                    && Surface::new(entity, (), transform.affine()).is_some()
-                {
-                    self.recipes(
-                        view,
-                        out,
-                        false,
-                        matches!(water.wave_model, crate::WaterWaveModel::FftSpectrum(_)),
-                        world
-                            .get::<WaterSurfaceHook>(entity)
-                            .and_then(WaterSurfaceHook::shader),
-                    );
-                }
-            }
-        }
-        if let Some(query) = QueryState::<(Entity, &River3d)>::try_new(world) {
-            for (entity, river) in query.iter_manual(world) {
-                if !river.hydrology_only
-                    && river.render_layers != nara_render_data::RenderLayers::NONE
-                    && river.local_stations().is_some()
-                {
-                    self.recipes(
-                        view,
-                        out,
-                        true,
-                        false,
-                        world
-                            .get::<WaterSurfaceHook>(entity)
-                            .and_then(WaterSurfaceHook::shader),
-                    );
-                }
-            }
-        }
-    }
     fn prewarm_pso(
         &mut self,
         ctx: &EffectPsoContext3d<'_>,

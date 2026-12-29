@@ -817,16 +817,6 @@ pub trait RenderFeature3d: Send + Sync + 'static {
         _out: &mut Vec<crate::EffectPsoRecipeKey3d>,
     ) {
     }
-    /// Allows world-aware collection while retaining the view-only path for background requests.
-    fn collect_pso_recipes_for_world(
-        &self,
-        _world: &World,
-        view: &crate::EffectPsoView3d,
-        out: &mut Vec<crate::EffectPsoRecipeKey3d>,
-    ) {
-        self.collect_pso_recipes(view, out);
-    }
-
     fn prewarm_pso(
         &mut self,
         _ctx: &crate::EffectPsoContext3d<'_>,
@@ -895,6 +885,16 @@ pub trait RenderFeature3d: Send + Sync + 'static {
     /// shadows supply their activity during [`Self::inspect_demand`] for image ordering.
     fn is_active_for_view(&self, _view: &ExtractedView) -> bool {
         true
+    }
+
+    /// Whether this feature requires stock scene lighting (and shadows) for `view`.
+    /// Dynamic receivers without `SCENE_LIGHTING` must make demand available at
+    /// [`Self::inspect_demand`] and preserve it through [`Self::extract_inspected`].
+    fn needs_scene_lighting_for_view(&self, view: &ExtractedView) -> bool {
+        self.descriptor()
+            .flags
+            .contains(FeatureFlags::SCENE_LIGHTING)
+            && self.is_active_for_view(view)
     }
 
     /// Discrete revision of a lighting effect after per-view raster admission.

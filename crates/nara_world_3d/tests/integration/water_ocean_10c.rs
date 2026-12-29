@@ -368,7 +368,11 @@ mod native {
         fn new() -> Self {
             let gpu = GpuContext::request(
                 wgpu::Instance::new(wgpu::InstanceDescriptor {
-                    backends: wgpu::Backends::VULKAN,
+                    backends: if cfg!(target_os = "macos") {
+                        wgpu::Backends::METAL
+                    } else {
+                        wgpu::Backends::VULKAN
+                    },
                     ..wgpu::InstanceDescriptor::new_without_display_handle_from_env()
                 }),
                 None,
@@ -379,7 +383,14 @@ mod native {
 
         fn with_gpu(gpu: GpuContext) -> Self {
             let adapter = gpu.adapter().get_info();
-            assert_eq!(adapter.backend, wgpu::Backend::Vulkan);
+            assert_eq!(
+                adapter.backend,
+                if cfg!(target_os = "macos") {
+                    wgpu::Backend::Metal
+                } else {
+                    wgpu::Backend::Vulkan
+                }
+            );
             eprintln!("{} ({:?})", adapter.name, adapter.backend);
             let mut renderer = Renderer::new(gpu.clone());
             let capture = Arc::new(Mutex::new(Capture::default()));
@@ -524,7 +535,11 @@ mod native {
             output
         }
         let instance = wgpu::Instance::new(wgpu::InstanceDescriptor {
-            backends: wgpu::Backends::VULKAN,
+            backends: if cfg!(target_os = "macos") {
+                wgpu::Backends::METAL
+            } else {
+                wgpu::Backends::VULKAN
+            },
             ..wgpu::InstanceDescriptor::new_without_display_handle_from_env()
         });
         let adapter = ready(instance.request_adapter(&Default::default())).unwrap();

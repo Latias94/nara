@@ -687,6 +687,11 @@ impl GpuByteBudget {
         self.limit
     }
 
+    /// Changes future admission without revoking outstanding reservations.
+    pub fn set_limit(&mut self, limit: u64) {
+        self.limit = limit;
+    }
+
     pub fn used(&self) -> u64 {
         self.used.load(Ordering::Relaxed)
     }
@@ -729,6 +734,28 @@ impl Drop for ReservedBytes {
 mod tests {
     use super::*;
     use crate::RenderQualityTier;
+
+    #[test]
+    fn byte_budget_resize_preserves_outstanding_charges() {
+        let mut budget = GpuByteBudget::new(8);
+        let first = budget.reserve(8).unwrap();
+        assert!(budget.reserve(1).is_none());
+        budget.set_limit(12);
+        let second = budget.reserve(4).unwrap();
+        budget.set_limit(5);
+        assert_eq!(budget.limit(), 5);
+        assert_eq!(budget.used(), 12);
+        assert!(budget.reserve(0).is_none());
+        assert!(budget.reserve(u64::MAX).is_none());
+        let submitted = first.clone();
+        drop(first);
+        assert!(budget.reserve(1).is_none());
+        drop(submitted);
+        assert_eq!(budget.used(), 4);
+        assert!(budget.reserve(1).is_some());
+        drop(second);
+        assert_eq!(budget.used(), 0);
+    }
 
     #[test]
     fn render_memory_budget_tiers_and_mip_demand_merge() {

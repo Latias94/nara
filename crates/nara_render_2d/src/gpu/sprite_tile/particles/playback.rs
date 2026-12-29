@@ -14,6 +14,7 @@ pub(super) struct Playback {
     pending: VecDeque<StepRun>,
     simulated: Simulated,
     pending_reset: bool,
+    deferred_burst: u32,
     shifts: VecDeque<OriginShift>,
     applied_origin: u64,
 }
@@ -76,13 +77,41 @@ impl Playback {
     pub(super) fn rebase(&mut self, generation: u64, offset: [f64; 2]) {
         if offset != [0.0; 2] && (self.simulated.started || !self.pending.is_empty()) {
             self.shifts.push_back(OriginShift { generation, offset });
+            self.compact_shifts();
         }
+    }
+
+    // Only pending steps can distinguish two shifts since the last commit.
+    // Fold each interval into its final generation, preserving every referenced boundary.
+    fn compact_shifts(&mut self) {
+        let mut next = self.pending.iter().peekable();
+        let mut kept = 0;
+        for index in 0..self.shifts.len() {
+            let mut shift = self.shifts[index];
+            if kept > 0 {
+                let previous = self.shifts[kept - 1];
+                while next
+                    .next_if(|run| run.origin < previous.generation)
+                    .is_some()
+                {}
+                if next.peek().is_none_or(|run| run.origin >= shift.generation) {
+                    kept -= 1;
+                    for (value, delta) in shift.offset.iter_mut().zip(previous.offset) {
+                        *value += delta;
+                    }
+                }
+            }
+            self.shifts[kept] = shift;
+            kept += 1;
+        }
+        self.shifts.truncate(kept);
     }
 
     pub(super) fn restart(&mut self) {
         self.pending.clear();
         self.simulated = Simulated::default();
         self.pending_reset = true;
+        self.deferred_burst = 0;
         self.shifts.clear();
     }
 
@@ -93,6 +122,12 @@ impl Playback {
         affine: Option<Affine2>,
         burst: u32,
     ) {
+        let burst = if affine.is_some() {
+            std::mem::take(&mut self.deferred_burst).saturating_add(burst)
+        } else {
+            self.deferred_burst = self.deferred_burst.saturating_add(burst);
+            0
+        };
         let mut params = SimulationParams::new(
             settings,
             affine.unwrap_or(Affine2::IDENTITY),
@@ -160,9 +195,18 @@ impl Playback {
                 self.pending.remove(index);
             }
         }
-        if let Some(run) = self.pending.get_mut(usize::from(preserve_burst))
-            && bursts != 0
-        {
+        self.compact_shifts();
+        if bursts != 0 {
+            let Some((index, run)) = self
+                .pending
+                .iter_mut()
+                .enumerate()
+                .skip(usize::from(preserve_burst))
+                .find(|(_, run)| run.params.allows_births())
+            else {
+                self.deferred_burst = self.deferred_burst.saturating_add(bursts);
+                return;
+            };
             let mut first = run.clone();
             first.steps = 1;
             first.params.add_burst(bursts);
@@ -171,7 +215,7 @@ impl Playback {
             } else {
                 run.first_frame += 1;
                 run.steps -= 1;
-                self.pending.insert(usize::from(preserve_burst), first);
+                self.pending.insert(index, first);
             }
         }
     }

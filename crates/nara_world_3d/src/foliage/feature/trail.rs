@@ -486,13 +486,13 @@ impl TrailEncodeTarget for SubmissionPassContext<'_> {
 
 impl TrailEncodeTarget for RenderFeature3dPrepare<'_, '_> {
     fn gpu_context(&self) -> &GpuContext {
-        RenderFeature3dPrepare::gpu_context(self)
+        nara_render_core::gpu::RenderPassContext::gpu_context(self)
     }
     fn device(&self) -> &wgpu::Device {
         RenderFeature3dPrepare::device(self)
     }
     fn pipeline_cache(&self) -> Option<&wgpu::PipelineCache> {
-        RenderFeature3dPrepare::pipeline_cache(self)
+        nara_render_core::gpu::RenderPassContext::pipeline_cache(self)
     }
     fn encoder(&mut self) -> &mut wgpu::CommandEncoder {
         RenderFeature3dPrepare::encoder(self)
@@ -503,7 +503,7 @@ impl TrailEncodeTarget for RenderFeature3dPrepare<'_, '_> {
         usage: wgpu::BufferUsages,
         bytes: &[u8],
     ) -> Result<wgpu::Buffer, WgpuRenderError> {
-        RenderFeature3dPrepare::upload_buffer(self, label, usage, bytes)
+        nara_render_core::gpu::RenderPassContext::upload_buffer(self, label, usage, bytes)
     }
 }
 

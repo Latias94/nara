@@ -549,13 +549,42 @@ pub(super) fn finish_batches(
 
 #[cfg(feature = "wgpu")]
 impl SpriteBatches {
-    pub(crate) fn for_packet(
-        &self,
-        scene: &super::scene::ExtractedScene2d,
-        effects: Option<&super::subtrees::ExtractedSubtrees>,
-        frame: &nara_render_core::RenderFramePacket,
-    ) -> Self {
-        if self.views.as_deref().is_none_or(|queued| {
+    pub(crate) fn has_frame_images(&self, frame: &nara_render_core::RenderFramePacket) -> bool {
+        if self.matches_packet(frame) {
+            return self
+                .as_slice()
+                .iter()
+                .any(|batch| batch.frame_images(true).next().is_some());
+        }
+        // A retained camera can reveal previously culled sprites. Check the frozen
+        // sources before paying to project the packet again.
+        self.snapshot.as_deref().is_some_and(|snapshot| {
+            snapshot
+                .sprites_for_queue(true)
+                .iter()
+                .map(|item| (&item.material, &item.material_extension))
+                .chain(
+                    snapshot
+                        .tilemaps()
+                        .iter()
+                        .map(|map| (&map.material, &map.material_extension)),
+                )
+                .any(|(material, extra)| {
+                    matches!(
+                        material.texture,
+                        Some(nara_asset::TextureRef::RenderTarget(_))
+                    ) || extra.as_ref().is_some_and(|extra| {
+                        extra
+                            .textures
+                            .iter()
+                            .any(|(_, texture)| texture.target().is_some())
+                    })
+                })
+        })
+    }
+
+    fn matches_packet(&self, frame: &nara_render_core::RenderFramePacket) -> bool {
+        self.views.as_deref().is_none_or(|queued| {
             frame.views().iter().enumerate().all(|(local, view)| {
                 view.mapping_2d().is_none()
                     || frame
@@ -569,7 +598,16 @@ impl SpriteBatches {
                                 }
                         })
             })
-        }) {
+        })
+    }
+
+    pub(crate) fn for_packet(
+        &self,
+        scene: &super::scene::ExtractedScene2d,
+        effects: Option<&super::subtrees::ExtractedSubtrees>,
+        frame: &nara_render_core::RenderFramePacket,
+    ) -> Self {
+        if self.matches_packet(frame) {
             return self.clone();
         }
         // Retained packets can outlive the queue's camera projection and visibility decisions.

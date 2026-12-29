@@ -336,6 +336,168 @@ mod native {
         nested_timing(wgpu::Features::TIMESTAMP_QUERY);
     }
 
+    #[test]
+    #[ignore = "requires a native WGPU timestamp-query adapter"]
+    fn compute_pass_timestamps_report_nonzero_gpu_duration_on_hardware() {
+        let gpu = gpu(wgpu::Features::TIMESTAMP_QUERY);
+        let is_cpu = gpu.adapter().get_info().device_type == wgpu::DeviceType::Cpu;
+        let mut renderer = Renderer::new(gpu);
+        let mut world = World::new();
+        let mut config = GpuProfilerConfig::default();
+        config.pass_profiling = true;
+        world.insert_resource(config);
+        let source = RenderFrameSourceGeneration::try_acquire().unwrap();
+        let target_image = RenderImagePacket::new(
+            RenderImage2d::allocate_handle().unwrap(),
+            Extent2d::new(128, 128).unwrap(),
+        )
+        .unwrap();
+        let target = RenderTarget::Image(target_image.image());
+        let view_id = RenderViewId::try_acquire().unwrap();
+        let viewport = ViewportRect::from_extent(target_image.extent()).unwrap();
+        let mut views = ExtractedViews::default();
+        views.push(ExtractedView {
+            view_layers: Default::default(),
+            id: view_id,
+            target,
+            viewport,
+            mapping: ViewMapping2d::orthographic(nara_core::Mat3::IDENTITY, 2.0, viewport)
+                .unwrap()
+                .into(),
+            load: ViewLoadOp::Clear(Color::BLACK),
+            camera_entity: nara_ecs::Entity::PLACEHOLDER,
+            order: 0,
+        });
+        let mut frame = RenderFrameBuilder::new(source, 1, &views);
+        frame.add_image(target_image);
+        let frame = frame.build().unwrap();
+        renderer
+            .passes_mut()
+            .register_view_pass(
+                crate::ViewPipelineId::RENDER_2D,
+                TimedView {
+                    reject: RenderTarget::PrimaryWindow,
+                    executed: Rc::new(Cell::new(0)),
+                },
+            )
+            .unwrap();
+        let output = renderer.render_frame(&world, &frame, &[]).unwrap();
+        wait(&mut renderer, &output.report);
+        let timings = renderer.latest_gpu_pass_timings().unwrap();
+        let pass = timings
+            .passes
+            .iter()
+            .find(|pass| pass.id == PROFILED_PASS)
+            .unwrap();
+        if !is_cpu {
+            assert!(
+                !timings.frame.duration.is_zero(),
+                "expected non-zero hardware GPU frame duration, got {:?}",
+                timings.frame.duration
+            );
+            assert!(
+                pass.duration.is_some_and(|duration| !duration.is_zero()),
+                "expected non-zero hardware GPU pass duration, got {:?}",
+                pass.duration
+            );
+        }
+    }
+
+    #[test]
+    #[ignore = "requires a native WGPU timestamp-query adapter"]
+    fn compute_pass_timestamps_stay_monotonic_across_repeated_frames() {
+        let gpu = gpu(wgpu::Features::TIMESTAMP_QUERY);
+        let is_cpu = gpu.adapter().get_info().device_type == wgpu::DeviceType::Cpu;
+        let mut renderer = Renderer::new(gpu);
+        let mut world = World::new();
+        let mut config = GpuProfilerConfig::default();
+        config.scope_profiling = true;
+        world.insert_resource(config);
+        let source = RenderFrameSourceGeneration::try_acquire().unwrap();
+        let target_image = RenderImagePacket::new(
+            RenderImage2d::allocate_handle().unwrap(),
+            Extent2d::new(128, 128).unwrap(),
+        )
+        .unwrap();
+        let target = RenderTarget::Image(target_image.image());
+        let view_id = RenderViewId::try_acquire().unwrap();
+        let viewport = ViewportRect::from_extent(target_image.extent()).unwrap();
+        let mut views = ExtractedViews::default();
+        views.push(ExtractedView {
+            view_layers: Default::default(),
+            id: view_id,
+            target,
+            viewport,
+            mapping: ViewMapping2d::orthographic(nara_core::Mat3::IDENTITY, 2.0, viewport)
+                .unwrap()
+                .into(),
+            load: ViewLoadOp::Clear(Color::BLACK),
+            camera_entity: nara_ecs::Entity::PLACEHOLDER,
+            order: 0,
+        });
+        struct HeavyScopes;
+        impl RenderViewPass for HeavyScopes {
+            fn plan(
+                &self,
+                graph: &mut ViewGraph<'_>,
+                _view: &ExtractedView,
+            ) -> Result<(), WgpuRenderError> {
+                let current = graph.scene_color();
+                let next = graph.next_version(current);
+                graph.add_pass(
+                    PROFILED_PASS,
+                    crate::gpu::ViewStepId::new("main"),
+                    &[current],
+                    &[next],
+                );
+                graph.set_scene_color(next);
+                Ok(())
+            }
+            fn record(
+                &mut self,
+                context: &mut RenderPassContext<'_>,
+                _view: &ExtractedView,
+                _step: crate::gpu::ViewStepId,
+                _pass: crate::gpu::ViewPassResources<'_>,
+            ) -> Result<(), WgpuRenderError> {
+                for _ in 0..64 {
+                    context.record_scope("subpass", |inner| {
+                        inner.clear(Color::BLACK);
+                    });
+                }
+                Ok(())
+            }
+        }
+        renderer
+            .passes_mut()
+            .register_view_pass(crate::ViewPipelineId::RENDER_2D, HeavyScopes)
+            .unwrap();
+        for frame_index in 1..=32 {
+            let mut frame = RenderFrameBuilder::new(source, frame_index, &views);
+            frame.add_image(target_image);
+            let frame = frame.build().unwrap();
+            let output = renderer.render_frame(&world, &frame, &[]).unwrap();
+            wait(&mut renderer, &output.report);
+            let (frame_timing, passes) = renderer
+                .gpu_timings_for_submission(output.report.ticket.ticket())
+                .unwrap_or_else(|| panic!("frame {frame_index}: missing GPU timing"));
+            let passes = passes.expect("missing pass timings");
+            if !is_cpu {
+                assert!(
+                    !frame_timing.duration.is_zero(),
+                    "frame {frame_index}: zero GPU duration"
+                );
+                assert!(
+                    passes
+                        .passes
+                        .iter()
+                        .any(|p| p.id == PROFILED_PASS && p.duration.is_some_and(|d| !d.is_zero())),
+                    "frame {frame_index}: zero profiled pass duration"
+                );
+            }
+        }
+    }
+
     struct CounterPass {
         pipeline: wgpu::ComputePipeline,
         groups: Vec<(wgpu::Buffer, wgpu::BindGroup)>,

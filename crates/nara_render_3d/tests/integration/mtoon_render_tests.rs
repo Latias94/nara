@@ -71,14 +71,25 @@ impl MToonFixture {
         pass: Gpu3dPass,
     ) -> Self {
         let gpu = OffscreenRunner::request_gpu(
-            Some(wgpu::Backends::VULKAN),
+            Some(if cfg!(target_os = "macos") {
+                wgpu::Backends::METAL
+            } else {
+                wgpu::Backends::VULKAN
+            }),
             Some(GpuDeviceRequirements {
                 required_limits: wgpu::Limits::default(),
                 ..Default::default()
             }),
         )
         .unwrap();
-        assert_eq!(gpu.adapter().get_info().backend, wgpu::Backend::Vulkan);
+        assert_eq!(
+            gpu.adapter().get_info().backend,
+            if cfg!(target_os = "macos") {
+                wgpu::Backend::Metal
+            } else {
+                wgpu::Backend::Vulkan
+            }
+        );
         let mut renderer = Renderer::new(gpu.clone());
         renderer
             .passes_mut()

@@ -17,6 +17,9 @@ use super::*;
 #[path = "caster_summary.rs"]
 mod caster_summary;
 
+#[path = "rigid.rs"]
+mod rigid;
+
 #[path = "presentation.rs"]
 mod presentation;
 

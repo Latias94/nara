@@ -30,7 +30,11 @@ pub(super) fn vulkan() -> GpuContext {
     GPU.get_or_init(|| {
         let gpu = GpuContext::request_with_requirements(
             wgpu::Instance::new(wgpu::InstanceDescriptor {
-                backends: wgpu::Backends::VULKAN,
+                backends: if cfg!(target_os = "macos") {
+                    wgpu::Backends::METAL
+                } else {
+                    wgpu::Backends::VULKAN
+                },
                 ..wgpu::InstanceDescriptor::new_without_display_handle_from_env()
             }),
             None,
@@ -38,7 +42,14 @@ pub(super) fn vulkan() -> GpuContext {
         )
         .expect("Vulkan WebGPU Core device");
         let info = gpu.adapter().get_info();
-        assert_eq!(info.backend, wgpu::Backend::Vulkan);
+        assert_eq!(
+            info.backend,
+            if cfg!(target_os = "macos") {
+                wgpu::Backend::Metal
+            } else {
+                wgpu::Backend::Vulkan
+            }
+        );
         let limits = gpu.device().limits();
         assert_eq!(
             [

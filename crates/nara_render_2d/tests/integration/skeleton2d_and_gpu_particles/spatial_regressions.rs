@@ -24,7 +24,7 @@ fn stationary_particle() -> GpuParticleEmitter2d {
 }
 
 #[test]
-#[ignore = "requires a native Vulkan GPU"]
+#[ignore = "requires a native WGPU adapter"]
 fn paused_single_step_keeps_the_extracted_lights_clips_parallax_order_and_gpu_particles() {
     use nara_render_2d::{MultiMesh2d, MultiMesh2dInstance, MultiMesh2dInstances};
 
@@ -176,7 +176,7 @@ fn paused_single_step_keeps_the_extracted_lights_clips_parallax_order_and_gpu_pa
 }
 
 #[test]
-#[ignore = "requires a native Vulkan GPU"]
+#[ignore = "requires a native WGPU adapter"]
 fn sideways_joint_blends_with_a_full_rank_joint_on_the_gpu() {
     let (mut app, target) = fixture();
     let world = app.world_mut().unwrap();
@@ -233,7 +233,7 @@ fn sideways_joint_blends_with_a_full_rank_joint_on_the_gpu() {
 }
 
 #[test]
-#[ignore = "requires a native Vulkan GPU"]
+#[ignore = "requires a native WGPU adapter"]
 fn collapsed_gpu_emitter_advances_world_particles_and_defers_new_births() {
     let (mut app, target) = fixture();
     let world = app.world_mut().unwrap();
@@ -298,7 +298,7 @@ fn collapsed_gpu_emitter_advances_world_particles_and_defers_new_births() {
 }
 
 #[test]
-#[ignore = "requires a native Vulkan GPU"]
+#[ignore = "requires a native WGPU adapter"]
 fn gpu_origin_shift_rounds_the_combined_birth_origin_once() {
     use nara_core::Vec3;
     use nara_scene::spatial::WorldOriginRebasePoses3d;

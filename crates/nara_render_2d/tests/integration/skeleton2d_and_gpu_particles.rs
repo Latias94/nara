@@ -74,10 +74,28 @@ fn camera(target: RenderImagePacket, clear: Color) -> Camera {
 }
 
 fn runner(app: App, target: RenderImagePacket) -> OffscreenRunner {
-    let gpu = OffscreenRunner::request_gpu(Some(wgpu::Backends::VULKAN), None).unwrap();
+    let gpu = OffscreenRunner::request_gpu(
+        Some(if cfg!(target_os = "macos") {
+            wgpu::Backends::METAL
+        } else {
+            wgpu::Backends::VULKAN
+        }),
+        None,
+    )
+    .unwrap();
     let adapter = gpu.adapter().get_info();
-    assert_eq!(adapter.backend, wgpu::Backend::Vulkan);
-    eprintln!("Vulkan adapter: {} ({})", adapter.name, adapter.driver_info);
+    assert_eq!(
+        adapter.backend,
+        if cfg!(target_os = "macos") {
+            wgpu::Backend::Metal
+        } else {
+            wgpu::Backend::Vulkan
+        }
+    );
+    eprintln!(
+        "{:?} adapter: {} ({})",
+        adapter.backend, adapter.name, adapter.driver_info
+    );
     let mut config = OffscreenRunnerConfig {
         warmup_frames: 3,
         assert_zero_steady_allocations: true,
@@ -258,7 +276,7 @@ fn weighted_triangle(
 }
 
 #[test]
-#[ignore = "requires a native Vulkan GPU"]
+#[ignore = "requires a native WGPU adapter"]
 fn skinned_pick_matches_raster_at_cancelling_bone_translations() {
     let (mut app, target) = fixture();
     let world = app.world_mut().unwrap();
@@ -314,7 +332,7 @@ fn skinned_pick_matches_raster_at_cancelling_bone_translations() {
 struct DisabledRig;
 
 #[test]
-#[ignore = "requires a native Vulkan GPU"]
+#[ignore = "requires a native WGPU adapter"]
 fn weighted_joint_disabling_matches_picking_and_ignores_missing_palette_holes() {
     let (mut app, target) = fixture();
     let world = app.world_mut().unwrap();
@@ -370,7 +388,7 @@ fn weighted_joint_disabling_matches_picking_and_ignores_missing_palette_holes() 
 }
 
 #[test]
-#[ignore = "requires a native Vulkan GPU"]
+#[ignore = "requires a native WGPU adapter"]
 fn translation_shear_rebuilds_normal_basis_with_mirrored_and_degenerate_uvs() {
     let (mut app, target) = fixture();
     let world = app.world_mut().unwrap();
@@ -454,7 +472,7 @@ fn translation_shear_rebuilds_normal_basis_with_mirrored_and_degenerate_uvs() {
 }
 
 #[test]
-#[ignore = "requires a native Vulkan GPU"]
+#[ignore = "requires a native WGPU adapter"]
 fn skinned_strip_bends_picks_and_rotates_normals_within_a_canvas_group() {
     let (mut app, target) = fixture();
     let world = app.world_mut().unwrap();
@@ -639,12 +657,12 @@ fn skinned_strip_bends_picks_and_rotates_normals_within_a_canvas_group() {
     runner.finish().unwrap();
 }
 
-fn particle_allocations(runner: &OffscreenRunner) -> Vec<(String, u64, u64)> {
+fn particle_allocations(runner: &OffscreenRunner) -> Option<Vec<(String, u64, u64)>> {
     particle_allocations_on(runner.renderer().context())
 }
 
-fn particle_allocations_on(gpu: &GpuContext) -> Vec<(String, u64, u64)> {
-    let report = gpu.device().generate_allocator_report().unwrap();
+fn particle_allocations_on(gpu: &GpuContext) -> Option<Vec<(String, u64, u64)>> {
+    let report = gpu.device().generate_allocator_report()?;
     let mut allocations: Vec<_> = report
         .allocations
         .into_iter()
@@ -652,7 +670,7 @@ fn particle_allocations_on(gpu: &GpuContext) -> Vec<(String, u64, u64)> {
         .map(|alloc| (alloc.name, alloc.offset, alloc.size))
         .collect();
     allocations.sort_unstable();
-    allocations
+    Some(allocations)
 }
 
 fn cloud(pixels: &[u8]) -> (usize, f32) {
@@ -667,7 +685,7 @@ fn cloud(pixels: &[u8]) -> (usize, f32) {
 }
 
 #[test]
-#[ignore = "requires a native Vulkan GPU"]
+#[ignore = "requires a native WGPU adapter"]
 fn gpu_particle_burst_advects_over_ten_thousand_particles_without_steady_allocations() {
     let (mut app, target) = fixture();
     let world = app.world_mut().unwrap();
@@ -707,12 +725,14 @@ fn gpu_particle_burst_advects_over_ten_thousand_particles_without_steady_allocat
     assert_eq!(cloud(&empty).0, 0);
     drop(stopped);
     let allocations = particle_allocations(&runner);
-    assert_eq!(allocations.len(), 5);
-    assert!(
-        allocations
-            .iter()
-            .any(|(name, _, size)| name.ends_with("_state") && *size >= 50_003 * 32)
-    );
+    if let Some(allocations) = &allocations {
+        assert_eq!(allocations.len(), 5);
+        assert!(
+            allocations
+                .iter()
+                .any(|(name, _, size)| name.ends_with("_state") && *size >= 50_003 * 32)
+        );
+    }
 
     let birth = runner.step(dt).unwrap();
     assert_no_allocations(&birth);
@@ -820,14 +840,18 @@ fn gpu_particle_burst_advects_over_ten_thousand_particles_without_steady_allocat
     let reattached = runner.step(dt).unwrap();
     assert_eq!(reattached.report.work.created_buffer_calls, 5);
     assert_eq!(runner.readback_primary(&reattached).unwrap(), initial);
-    assert_eq!(particle_allocations(&runner).len(), 5);
+    if let Some(reattached_allocations) = particle_allocations(&runner) {
+        assert_eq!(reattached_allocations.len(), 5);
+    }
     drop(reattached);
     edit(&mut runner, |world| {
         world.despawn(entity);
     });
     runner.runtime_mut().drive(dt).unwrap();
     runner.renderer_mut().poll_gpu().unwrap();
-    assert!(particle_allocations(&runner).is_empty());
+    if let Some(remaining) = particle_allocations(&runner) {
+        assert!(remaining.is_empty());
+    }
     let cleaned = runner.render_current().unwrap();
     assert_eq!(runner.readback_primary(&cleaned).unwrap(), empty);
     drop(cleaned);
@@ -836,7 +860,7 @@ fn gpu_particle_burst_advects_over_ten_thousand_particles_without_steady_allocat
 }
 
 #[test]
-#[ignore = "requires a native Vulkan GPU"]
+#[ignore = "requires a native WGPU adapter"]
 fn gpu_particles_obey_view_layers_canvas_clip_and_painter_order() {
     let (mut app, target) = fixture();
     let world = app.world_mut().unwrap();
@@ -1043,7 +1067,7 @@ fn single_particle() -> GpuParticleEmitter2d {
 }
 
 #[test]
-#[ignore = "requires a native Vulkan GPU"]
+#[ignore = "requires a native WGPU adapter"]
 fn indirect_particles_use_independent_animated_mask_cutoffs() {
     let (mut app, target) = fixture();
     let world = app.world_mut().unwrap();
@@ -1109,7 +1133,7 @@ impl RenderPass for RejectParticleSubmission {
 }
 
 #[test]
-#[ignore = "requires a native Vulkan GPU"]
+#[ignore = "requires a native WGPU adapter"]
 fn gpu_particles_replay_unsubmitted_steps_including_cold_start_and_rejected_encoder() {
     let (mut app, target) = fixture();
     let world = app.world_mut().unwrap();
@@ -1199,7 +1223,7 @@ fn gpu_particles_replay_unsubmitted_steps_including_cold_start_and_rejected_enco
 }
 
 #[test]
-#[ignore = "requires a native Vulkan GPU"]
+#[ignore = "requires a native WGPU adapter"]
 fn gpu_particle_restart_while_paused_survives_a_rejected_sibling() {
     let (mut app, target) = fixture();
     let sibling =
@@ -1276,7 +1300,7 @@ fn gpu_particle_restart_while_paused_survives_a_rejected_sibling() {
 }
 
 #[test]
-#[ignore = "requires a native Vulkan GPU"]
+#[ignore = "requires a native WGPU adapter"]
 fn gpu_particle_sub_ulp_quad_and_motion_survive_a_far_away_camera() {
     let (mut app, target) = fixture();
     let world = app.world_mut().unwrap();
@@ -1308,15 +1332,24 @@ fn gpu_particle_sub_ulp_quad_and_motion_survive_a_far_away_camera() {
 }
 
 #[test]
-#[ignore = "requires a native Vulkan GPU"]
+#[ignore = "requires a native WGPU adapter"]
 fn gpu_particle_devices_share_a_world_without_owning_each_others_residency() {
     let (mut app, target) = fixture();
     let world = app.world_mut().unwrap();
     world.spawn(camera(target, Color::BLACK));
     world.spawn(single_particle());
     let mut primary = runner(app, target);
-    let mut secondary =
-        Renderer::new(OffscreenRunner::request_gpu(Some(wgpu::Backends::VULKAN), None).unwrap());
+    let mut secondary = Renderer::new(
+        OffscreenRunner::request_gpu(
+            Some(if cfg!(target_os = "macos") {
+                wgpu::Backends::METAL
+            } else {
+                wgpu::Backends::VULKAN
+            }),
+            None,
+        )
+        .unwrap(),
+    );
     SpriteTilePass::register(secondary.passes_mut()).unwrap();
     let submit_secondary = |runner: &OffscreenRunner, renderer: &mut Renderer, index| {
         let runtime = runner.runtime();
@@ -1343,14 +1376,20 @@ fn gpu_particle_devices_share_a_world_without_owning_each_others_residency() {
         .unwrap();
         assert_eq!(second_pixels, first_pixels);
     }
-    assert_eq!(particle_allocations(&primary).len(), 5);
-    assert_eq!(particle_allocations_on(secondary.context()).len(), 5);
+    if let Some(primary_allocations) = particle_allocations(&primary) {
+        assert_eq!(primary_allocations.len(), 5);
+    }
+    if let Some(secondary_allocations) = particle_allocations_on(secondary.context()) {
+        assert_eq!(secondary_allocations.len(), 5);
+    }
     let removed = secondary
         .passes_mut()
         .remove_view_pass(nara_render_core::ViewPipelineId::RENDER_2D)
         .unwrap();
     secondary.check_errors().unwrap();
-    assert!(particle_allocations_on(secondary.context()).is_empty());
+    if let Some(remaining) = particle_allocations_on(secondary.context()) {
+        assert!(remaining.is_empty());
+    }
     drop(removed);
     let still_running = primary.step(dt).unwrap();
     assert_eq!(
@@ -1365,7 +1404,7 @@ fn gpu_particle_devices_share_a_world_without_owning_each_others_residency() {
 }
 
 #[test]
-#[ignore = "requires a native Vulkan GPU"]
+#[ignore = "requires a native WGPU adapter"]
 fn gpu_particles_share_fractional_emission_and_time_across_raster_targets() {
     let (mut app, target) = fixture();
     app.insert_resource(
@@ -1442,7 +1481,7 @@ fn gpu_particles_share_fractional_emission_and_time_across_raster_targets() {
 }
 
 #[test]
-#[ignore = "requires a native Vulkan GPU"]
+#[ignore = "requires a native WGPU adapter"]
 fn paused_gpu_particles_rebase_while_disabled_and_preserve_exempt_domains() {
     use nara_scene::spatial::{FloatingOrigin3d, OriginExempt, WorldOriginOffset3d};
 

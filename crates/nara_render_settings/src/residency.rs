@@ -1,7 +1,9 @@
 //! Allocation identities and bounded cache policy shared across renderer submissions.
 
 use std::{
+    borrow::Borrow,
     collections::{HashMap, HashSet},
+    hash::{Hash, Hasher},
     sync::{
         LazyLock, PoisonError, RwLock,
         atomic::{AtomicU64, Ordering},
@@ -136,7 +138,7 @@ impl<K, V> ResidencyCache<K, V> {
         }
     }
 }
-impl<K: Eq + std::hash::Hash + Clone, V: Clone> ResidencyCache<K, V> {
+impl<K: Eq + Hash, V: Clone> ResidencyCache<K, V> {
     /// Exact keys include any varying texture views, binding ranges, samplers and variants.
     /// An empty token list is suitable for resources owned directly by the pass.
     pub fn get(&mut self, key: K, ids: &[GpuAllocationId], create: impl FnOnce() -> V) -> V {
@@ -156,33 +158,65 @@ impl<K: Eq + std::hash::Hash + Clone, V: Clone> ResidencyCache<K, V> {
         ids: impl Iterator<Item = Option<GpuAllocationId>> + Clone,
         create: impl FnOnce() -> V,
     ) -> V {
-        self.prune(false);
-        let now = self.clock.current();
-        if let Some((tokens, value, used)) = self.entries.get_mut(&key)
-            && ids.clone().eq(tokens.iter().copied())
-        {
-            *used = now;
-            return value.clone();
+        if let Some(value) = self.hit(&key, ids.clone()) {
+            return value;
         }
-        let value = create();
+        self.insert(key, ids, create())
+    }
+
+    fn hit<Q: Hash + Eq + ?Sized>(
+        &mut self,
+        key: &Q,
+        ids: impl Iterator<Item = Option<GpuAllocationId>>,
+    ) -> Option<V>
+    where
+        K: Borrow<Q>,
+    {
+        self.prune(false);
+        if let Some((tokens, value, used)) = self.entries.get_mut(key)
+            && ids.eq(tokens.iter().copied())
+        {
+            *used = self.clock.current();
+            return Some(value.clone());
+        }
+        None
+    }
+
+    fn insert(
+        &mut self,
+        key: K,
+        ids: impl Iterator<Item = Option<GpuAllocationId>> + Clone,
+        value: V,
+    ) -> V {
+        let now = self.clock.current();
         if self.capacity > 0 && ids.clone().flatten().all(GpuAllocationId::is_live) {
+            let mut tokens = Vec::new();
+            if tokens.try_reserve_exact(ids.size_hint().0).is_err() {
+                return value;
+            }
+            for id in ids {
+                if tokens.try_reserve(1).is_err() {
+                    return value;
+                }
+                tokens.push(id);
+            }
             if self.entries.len() >= self.capacity
                 && !self.entries.contains_key(&key)
-                && let Some(oldest) = self
-                    .entries
-                    .iter()
-                    .min_by_key(|(_, (_, _, used))| *used)
-                    .map(|(key, _)| key.clone())
+                && let Some(oldest) = self.entries.values().map(|(_, _, used)| *used).min()
             {
-                self.entries.remove(&oldest);
+                self.entries
+                    .extract_if(|_, (_, _, used)| *used == oldest)
+                    .next();
             }
-            self.entries
-                .insert(key, (ids.collect(), value.clone(), now));
+            if self.entries.try_reserve(1).is_err() {
+                return value;
+            }
+            self.entries.insert(key, (tokens, value.clone(), now));
         }
         value
     }
 }
-impl<L: Clone + Eq + std::hash::Hash, V: Clone> ResidencyCache<(L, Vec<GpuAllocationId>), V> {
+impl<L: Clone + Eq + Hash, V: Clone> ResidencyCache<(L, Vec<GpuAllocationId>), V> {
     pub fn get_or_create(
         &mut self,
         layout: &L,
@@ -192,6 +226,66 @@ impl<L: Clone + Eq + std::hash::Hash, V: Clone> ResidencyCache<(L, Vec<GpuAlloca
         if ids.is_empty() {
             return create();
         }
-        self.get((layout.clone(), ids.to_vec()), ids, create)
+        self.get_or_create_borrowed(layout, ids, ids.iter().copied().map(Some), create)
+    }
+}
+
+// A tuple of references cannot be borrowed directly from an owned tuple. Both representations
+// expose the same layout and slice to HashMap, preserving tuple hashing and exact equality.
+trait BindingKey<L, R> {
+    fn parts(&self) -> (&L, &[R]);
+}
+impl<L, R> BindingKey<L, R> for (L, Vec<R>) {
+    fn parts(&self) -> (&L, &[R]) {
+        (&self.0, &self.1)
+    }
+}
+impl<L, R> BindingKey<L, R> for (&L, &[R]) {
+    fn parts(&self) -> (&L, &[R]) {
+        *self
+    }
+}
+impl<'a, L: 'a, R: 'a> Borrow<dyn BindingKey<L, R> + 'a> for (L, Vec<R>) {
+    fn borrow(&self) -> &(dyn BindingKey<L, R> + 'a) {
+        self
+    }
+}
+impl<L: Hash, R: Hash> Hash for dyn BindingKey<L, R> + '_ {
+    fn hash<H: Hasher>(&self, state: &mut H) {
+        self.parts().hash(state);
+    }
+}
+impl<L: Eq, R: Eq> PartialEq for dyn BindingKey<L, R> + '_ {
+    fn eq(&self, other: &Self) -> bool {
+        self.parts() == other.parts()
+    }
+}
+impl<L: Eq, R: Eq> Eq for dyn BindingKey<L, R> + '_ {}
+
+impl<L: Clone + Eq + Hash, R: Clone + Eq + Hash, V: Clone> ResidencyCache<(L, Vec<R>), V> {
+    /// Looks up a stack slice without allocating an owned key or token list on hits.
+    /// Pass an empty iterator for resources wholly owned by the caller.
+    pub fn get_or_create_borrowed(
+        &mut self,
+        layout: &L,
+        resources: &[R],
+        ids: impl IntoIterator<Item = Option<GpuAllocationId>, IntoIter: Clone>,
+        create: impl FnOnce() -> V,
+    ) -> V {
+        let ids = ids.into_iter();
+        let query = (layout, resources);
+        if let Some(value) = self.hit(&query as &dyn BindingKey<L, R>, ids.clone()) {
+            return value;
+        }
+        let value = create();
+        if self.capacity == 0 {
+            return value;
+        }
+        let mut owned = Vec::new();
+        if owned.try_reserve_exact(resources.len()).is_err() {
+            return value;
+        }
+        owned.extend_from_slice(resources);
+        self.insert((layout.clone(), owned), ids, value)
     }
 }

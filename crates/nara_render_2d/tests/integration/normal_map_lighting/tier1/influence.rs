@@ -14,7 +14,7 @@ use super::{HdrFrame, PIXEL_CENTER, Probe, TOLERANCE, assert_pixel, finish, rect
 use crate::normal_map_lighting::image_asset;
 
 #[test]
-#[ignore = "requires a native Vulkan adapter"]
+#[ignore = "requires a native WGPU adapter"]
 fn receiver_masks_and_inclusive_final_mesh_painter_z_filter_lights() {
     let (mut app, image, _) = scene(Color::rgb(0.04, 0.04, 0.04));
     app.add_plugins(Mesh2dPlugin).unwrap();
@@ -125,13 +125,13 @@ fn receiver_masks_and_inclusive_final_mesh_painter_z_filter_lights() {
 }
 
 #[test]
-#[ignore = "requires a native Vulkan adapter"]
+#[ignore = "requires a native WGPU adapter"]
 fn ordered_blends_merge_local_and_directional_lights_with_entity_ties() {
     ordered_blends(None);
 }
 
 #[test]
-#[ignore = "requires a native Vulkan adapter"]
+#[ignore = "requires a native WGPU adapter"]
 fn forced_no_compute_preserves_ordered_analytical_blends() {
     ordered_blends(Some(GpuFeatureTier::DownlevelNoCompute));
 }
@@ -235,13 +235,13 @@ fn ordered_blends(tier: Option<GpuFeatureTier>) {
 }
 
 #[test]
-#[ignore = "requires a native Vulkan adapter"]
+#[ignore = "requires a native WGPU adapter"]
 fn cookie_linear_rgb_alpha_missing_outside_and_custom_falloff() {
     cookies(None);
 }
 
 #[test]
-#[ignore = "requires a native Vulkan adapter"]
+#[ignore = "requires a native WGPU adapter"]
 fn forced_no_compute_preserves_cookie_and_surface_mask_sampling() {
     cookies(Some(GpuFeatureTier::DownlevelNoCompute));
 }

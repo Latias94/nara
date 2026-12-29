@@ -461,7 +461,14 @@ fn gpu_particles_share_bounce_state_in_both_camera_orders() {
     )
     .unwrap();
     let adapter = gpu.adapter().get_info();
-    assert_eq!(adapter.backend, wgpu::Backend::Vulkan);
+    assert_eq!(
+        adapter.backend,
+        if cfg!(target_os = "macos") {
+            wgpu::Backend::Metal
+        } else {
+            wgpu::Backend::Vulkan
+        }
+    );
     println!(
         "GPU particle readback on {} ({:?})",
         adapter.name, adapter.backend
@@ -603,7 +610,14 @@ fn exempt_gpu_births_survive_paused_rebases_and_aborted_multiview_submission() {
         None,
     )
     .unwrap();
-    assert_eq!(gpu.adapter().get_info().backend, wgpu::Backend::Vulkan);
+    assert_eq!(
+        gpu.adapter().get_info().backend,
+        if cfg!(target_os = "macos") {
+            wgpu::Backend::Metal
+        } else {
+            wgpu::Backend::Vulkan
+        }
+    );
     let mut scene = BounceScene::new(MsaaSamples::Off, Vec3::ZERO);
     let anchor = scene.rebase_anchor();
     let [primary, observer] = scene.images;
@@ -742,7 +756,14 @@ fn gpu_particles_use_the_submitted_depth_camera_domain_across_rebase() {
         None,
     )
     .unwrap();
-    assert_eq!(gpu.adapter().get_info().backend, wgpu::Backend::Vulkan);
+    assert_eq!(
+        gpu.adapter().get_info().backend,
+        if cfg!(target_os = "macos") {
+            wgpu::Backend::Metal
+        } else {
+            wgpu::Backend::Vulkan
+        }
+    );
     for exempt_emitter in [false, true] {
         let mut scene = BounceScene::new(MsaaSamples::Off, Vec3::ZERO);
         let anchor = scene.rebase_anchor();
@@ -929,7 +950,11 @@ fn vulkan_without_bc() -> GpuContext {
     }
 
     let mut descriptor = wgpu::InstanceDescriptor::new_without_display_handle_from_env();
-    descriptor.backends = wgpu::Backends::VULKAN;
+    descriptor.backends = if cfg!(target_os = "macos") {
+        wgpu::Backends::METAL
+    } else {
+        wgpu::Backends::VULKAN
+    };
     let instance = wgpu::Instance::new(descriptor);
     let adapter = ready(instance.request_adapter(&Default::default())).unwrap();
     let (device, queue) = ready(adapter.request_device(&Default::default())).unwrap();
@@ -1023,7 +1048,14 @@ fn small_cpu_and_gpu_particles_move_and_fade_against_opaque_depth_across_rebases
         None,
     )
     .unwrap();
-    assert_eq!(gpu.adapter().get_info().backend, wgpu::Backend::Vulkan);
+    assert_eq!(
+        gpu.adapter().get_info().backend,
+        if cfg!(target_os = "macos") {
+            wgpu::Backend::Metal
+        } else {
+            wgpu::Backend::Vulkan
+        }
+    );
     let mut app = App::new();
     app.add_plugin(SpatialPlugin).unwrap();
     vfx::install(&mut app).unwrap();
@@ -1256,7 +1288,7 @@ fn particle_prewarm_uses_one_physical_pipeline_per_cold_dispatch() {
     let mut particles = GpuParticles::default();
     assert_ne!(particles.pso_shader_fingerprint(), [0; 32]);
     for (pass, count) in [
-        (Pass::Compute, 10),
+        (Pass::Compute, COMPUTE.len() as u64),
         (Pass::AfterTransparent, 16),
         (Pass::ReactiveMask, 4),
     ] {
@@ -1665,10 +1697,87 @@ fn collision_edge_queues_one_birth_in_a_different_emitter_on_the_next_step() {
 }
 
 #[test]
+fn cpu_and_gpu_lighting_are_isolated_between_views_of_one_target() {
+    use nara_render_3d::RenderEffects3d;
+    let mut scene = BounceScene::new(MsaaSamples::Off, Vec3::ZERO);
+    let mut views = ExtractedViews::default();
+    let lit = scene.views.as_slice()[0];
+    let unlit = ExtractedView {
+        target: lit.target,
+        ..scene.views.as_slice()[1]
+    };
+    views.push(lit);
+    views.push(unlit);
+    scene.views = views;
+    let w = scene.app.world_mut().unwrap();
+    let lighting = crate::VfxLighting3d {
+        lit: true,
+        reactive: false,
+    };
+    w.entity_mut(scene.bounce)
+        .insert((RenderLayers::layer(1), lighting));
+    w.spawn((
+        crate::Billboard3d::default(),
+        Transform::from_translation(-Vec3::Z),
+        RenderLayers::layer(1),
+        lighting,
+    ));
+    w.spawn((
+        crate::Billboard3d::default(),
+        Transform::from_translation(-Vec3::Z),
+    ));
+    let batch = scene.frame(1, false);
+    let frames: Vec<_> = batch.packets().iter().collect();
+    let w = scene.app.world();
+    let mut cpu = crate::gpu::Effects::default();
+    let mut gpu = GpuParticles::default();
+    gpu.inspect_demand(w, &frames);
+    for view in [unlit, lit] {
+        assert!(gpu.is_active_for_view(&view));
+        assert_eq!(gpu.needs_scene_lighting_for_view(&view), view.id == lit.id);
+        assert_eq!(
+            cpu.inspect_lighting_demand_for_view(w, &view),
+            view.id == lit.id
+        );
+    }
+    gpu.extract_inspected(w, &frames);
+    cpu.begin_frame(1, &frames);
+    cpu.extract(
+        w,
+        lit.target,
+        RenderLayers::DEFAULT.with(1),
+        &|_, _, _| true,
+        &mut std::iter::empty(),
+    );
+    assert!(cpu.needs_scene_lighting());
+    assert!(cpu.needs_scene_lighting_for_target(lit.target));
+    for view in [lit, unlit] {
+        assert!(cpu.has_transparency(&nara_render_3d::ViewVisibility::capture(w, &view)));
+        assert_eq!(gpu.needs_scene_lighting_for_view(&view), view.id == lit.id);
+        assert_eq!(cpu.needs_scene_lighting_for_view(&view), view.id == lit.id);
+    }
+    // A camera sharing the lit layer can still miss its captured billboard.
+    let away = ExtractedView {
+        mapping: CameraProjection::Orthographic {
+            zoom: 1.,
+            height: 2.,
+            near: 0.1,
+            far: 10.,
+        }
+        .view_mapping(Mat4::from_translation(Vec3::X * 20.), lit.viewport)
+        .unwrap()
+        .into(),
+        ..lit
+    };
+    assert!(!cpu.inspect_lighting_demand_for_view(w, &away));
+    assert!(!cpu.needs_scene_lighting_for_view(&away));
+}
+
+#[test]
 fn activity_and_lighting_share_finite_view_eligibility() {
     let mut scene = BounceScene::new(MsaaSamples::Off, Vec3::ZERO);
     let mut gpu = GpuParticles::default();
-    let mut lighting = LightingDemand::default();
+
     assert!(
         !gpu.descriptor()
             .flags
@@ -1718,15 +1827,18 @@ fn activity_and_lighting_share_finite_view_eligibility() {
                 ));
         }
         let w = scene.app.world();
-        lighting.inspect_demand(w, &frames);
+
         gpu.inspect_demand(w, &frames);
+        for (i, view) in scene.views.as_slice().iter().enumerate() {
+            assert_eq!(gpu.needs_scene_lighting_for_view(view), step == 1 && i == 0);
+        }
         let inspected = gpu.demand.clone();
         gpu.extract_inspected(w, &frames);
         assert_eq!(gpu.demand, inspected);
-        assert_eq!(inspected.iter().any(|(e, _)| *e == scene.bounce), step < 2);
+        assert_eq!(inspected.iter().any(|(e, ..)| *e == scene.bounce), step < 2);
         for (i, view) in scene.views.as_slice().iter().enumerate() {
             assert!(gpu.is_active_for_view(view)); // The unlit sibling remains visible.
-            assert_eq!(lighting.is_active_for_view(view), step == 1 && i == 0);
+            assert_eq!(gpu.needs_scene_lighting_for_view(view), step == 1 && i == 0);
         }
     }
 }
@@ -1735,50 +1847,7 @@ fn activity_and_lighting_share_finite_view_eligibility() {
 #[ignore = "requires a native Vulkan adapter"]
 fn gpu_particles_surviving_slot_keeps_history_until_settled_trail_expires() {
     let gpu = vulkan_without_bc();
-    let device = gpu.device();
-    let mut state = DeviceParticles::new(device, None);
-    state.ensure_compute(8);
-    state.ensure_compute(9);
-    let buffer = |size, usage| {
-        device.create_buffer(&wgpu::BufferDescriptor {
-            label: None,
-            size,
-            usage,
-            mapped_at_creation: false,
-        })
-    };
-    use wgpu::BufferUsages as U;
-    let storage = U::STORAGE | U::COPY_DST | U::COPY_SRC;
-    let uniform = buffer(size_of::<Params>() as u64, U::UNIFORM | U::COPY_DST);
-    let particles = buffer(PARTICLE_STRIDE * 2, storage);
-    let headers = buffer(64, storage);
-    let points = buffer(128, storage);
-    let segments = buffer(128, storage);
-    let args = buffer(16, storage);
-    let readback = buffer(16, U::COPY_DST | U::MAP_READ);
-    let group = device.create_bind_group(&wgpu::BindGroupDescriptor {
-        label: None,
-        layout: &state.trail_layout,
-        entries: &[
-            (0, &uniform),
-            (6, &particles),
-            (23, &headers),
-            (24, &points),
-            (25, &segments),
-            (26, &args),
-        ]
-        .map(|(binding, b)| wgpu::BindGroupEntry {
-            binding,
-            resource: b.as_entire_binding(),
-        }),
-    });
-    let mut params = Params::zeroed();
-    params.counts[0] = 2;
-    params.stream[0] = 1;
-    params.trail_counts = [2, 4, 0, 0];
-    params.trail = [0.5, 0.1, 0., 0.];
-    gpu.queue()
-        .write_buffer(&uniform, 0, bytemuck::bytes_of(&params));
+    let step_trails = trail_probe(&gpu, VfxBlendMode::Additive, 2, 2, 8);
     let mut rows = [Particle::zeroed(); 2];
     for (step, expected) in [0, 2, 2, 0, 0].into_iter().enumerate() {
         for (slot, row) in rows.iter_mut().enumerate() {
@@ -1791,25 +1860,146 @@ fn gpu_particles_surviving_slot_keeps_history_until_settled_trail_expires() {
                 row.rest_timer = if step == 3 { 0.6 } else { 0.65 };
             }
         }
+        assert_eq!(step_trails(&rows).len(), expected, "step {step}");
+    }
+}
+
+fn trail_probe(
+    gpu: &GpuContext,
+    blend: VfxBlendMode,
+    capacity: u32,
+    slots: u32,
+    max_segments: u32,
+) -> impl Fn(&[Particle]) -> Vec<[u32; 4]> + '_ {
+    let device = gpu.device();
+    let mut state = DeviceParticles::new(device, None);
+    let size = TrailSize::checked(
+        crate::GpuParticleTrail3d {
+            max_trails: slots,
+            samples_per_trail: 4,
+            ..Default::default()
+        },
+        capacity,
+        &device.limits(),
+    )
+    .unwrap();
+    for &i in trails::stages(blend) {
+        state.ensure_compute(i);
+    }
+    let buffer = |size, usage| {
+        device.create_buffer(&wgpu::BufferDescriptor {
+            label: None,
+            size,
+            usage,
+            mapped_at_creation: false,
+        })
+    };
+    use wgpu::BufferUsages as U;
+    let storage = U::STORAGE | U::COPY_DST | U::COPY_SRC;
+    let uniform = buffer(size_of::<Params>() as u64, U::UNIFORM | U::COPY_DST);
+    let ranks = buffer(u64::from(capacity + size.groups) * 4, storage);
+    let particles = buffer(PARTICLE_STRIDE * u64::from(capacity), storage);
+    let headers = buffer(32 * u64::from(slots), storage);
+    let points = buffer(size.bytes, storage);
+    let segments = buffer(16 * u64::from(max_segments), storage);
+    let args = buffer(16, storage);
+    let readback = buffer(16 + segments.size(), U::COPY_DST | U::MAP_READ);
+    let group = device.create_bind_group(&wgpu::BindGroupDescriptor {
+        label: None,
+        layout: &state.trail_layout,
+        entries: &[
+            (0, &uniform),
+            (4, &ranks),
+            (6, &particles),
+            (23, &headers),
+            (24, &points),
+            (25, &segments),
+            (26, &args),
+        ]
+        .map(|(binding, b)| wgpu::BindGroupEntry {
+            binding,
+            resource: b.as_entire_binding(),
+        }),
+    });
+    let mut params = Params::zeroed();
+    params.counts[0] = capacity;
+    params.stream[0] = 1;
+    params.trail_counts = [slots, 4, size.groups, 0];
+    params.trail = [0.5, 0.1, 0., 0.];
+    gpu.queue()
+        .write_buffer(&uniform, 0, bytemuck::bytes_of(&params));
+    move |rows| {
         gpu.queue()
-            .write_buffer(&particles, 0, bytemuck::cast_slice(&rows));
+            .write_buffer(&particles, 0, bytemuck::cast_slice(rows));
         let mut encoder = device.create_command_encoder(&Default::default());
         {
             let mut pass = encoder.begin_compute_pass(&Default::default());
             pass.set_bind_group(0, &group, &[]);
-            for i in [8, 9] {
+            for (i, groups) in size.dispatches(blend) {
                 pass.set_pipeline(state.compute[i].as_ref().unwrap());
-                pass.dispatch_workgroups(1, 1, 1);
+                pass.dispatch_workgroups(groups, 1, 1);
             }
         }
         encoder.copy_buffer_to_buffer(&args, 0, &readback, 0, Some(16));
+        encoder.copy_buffer_to_buffer(&segments, 0, &readback, 16, segments.size());
         gpu.queue().submit([encoder.finish()]);
         let slice = readback.slice(..);
         slice.map_async(wgpu::MapMode::Read, |result| result.unwrap());
         device.poll(wgpu::PollType::wait_indefinitely()).unwrap();
-        let count = u32::from_le_bytes(slice.get_mapped_range().unwrap()[4..8].try_into().unwrap());
+        gpu.poll().unwrap();
+        let result = {
+            let mapped = slice.get_mapped_range().unwrap();
+            let records: &[[u32; 4]] = bytemuck::cast_slice(&mapped);
+            let [vertices, count, first, base] = records[0];
+            assert_eq!([vertices, first, base], [6, 0, 0]);
+            assert!(count <= max_segments);
+            records[1..1 + count as usize].to_vec()
+        };
         readback.unmap();
-        assert_eq!(count, expected, "step {step}");
+        result
+    }
+}
+
+#[test]
+#[ignore = "requires a native WGPU adapter"]
+fn gpu_particles_ribbon_segments_preserve_slot_order_and_clamp_indirect_count() {
+    let gpu = vulkan_without_bc();
+    // After five writes the four-point rings wrap to head 1. Faster aging slots
+    // lose their second segment exactly at the lifetime boundary. Slot 64 restarts.
+    let mut expected = Vec::new();
+    for slot in 0..129 {
+        if slot % 5 == 0 || slot == 64 {
+            continue;
+        }
+        let offsets: &[u32] = if slot % 2 == 0 { &[0, 3, 2] } else { &[0] };
+        expected.extend(offsets.iter().map(|offset| [1, slot, 1, slot * 4 + offset]));
+    }
+    for blend in [VfxBlendMode::Alpha, VfxBlendMode::Additive] {
+        for limit in [129 * 4, expected.len() as u32 - 1] {
+            let step_trails = trail_probe(&gpu, blend, 256, 129, limit);
+            let mut rows = [Particle::zeroed(); 129];
+            for step in 0..10 {
+                let t = step.min(4) as f32 * 0.125;
+                for (slot, row) in rows.iter_mut().enumerate() {
+                    row.generation = if slot == 64 && step >= 4 { 2 } else { 1 };
+                    row.velocity_life[3] = if slot % 5 == 0 { 0. } else { 2. };
+                    row.offset_age = [t, 0., 0., if slot % 2 == 0 { t } else { t * 2. }];
+                }
+                let actual = step_trails(&rows);
+                if step < 4 {
+                    continue;
+                }
+                let count = expected.len().min(limit as usize);
+                assert_eq!(actual.len(), count);
+                if blend == VfxBlendMode::Alpha {
+                    assert_eq!(actual, &expected[..count]);
+                } else {
+                    let unique: std::collections::HashSet<_> = actual.iter().collect();
+                    assert_eq!(unique.len(), count);
+                    assert!(actual.iter().all(|segment| expected.contains(segment)));
+                }
+            }
+        }
     }
 }
 
@@ -2011,4 +2201,239 @@ fn gpu_particles_lit_fog_uses_projection_depth_and_cooldown_waits_for_deadline()
     device.poll(wgpu::PollType::wait_indefinitely()).unwrap();
     let values: [f32; 4] = bytemuck::pod_read_unaligned(&slice.get_mapped_range().unwrap());
     assert_eq!(values, [5., 0., 1., 0.]);
+}
+
+#[test]
+fn gpu_particle_shader_lowers_to_msl_with_hardware_depth_visibility() {
+    use naga::back::msl;
+
+    let source = GPU_PARTICLES();
+    let compact: String = source.split_whitespace().collect();
+    assert!(!compact.contains("input.position.z<opaque"));
+    assert!(compact.contains("input.position.z>=opaque"));
+    assert!(!compact.contains("@builtin(sample_index)"));
+    let module = naga::front::wgsl::parse_str(source).unwrap();
+    let info = naga::valid::Validator::new(
+        naga::valid::ValidationFlags::all(),
+        naga::valid::Capabilities::default(),
+    )
+    .validate(&module)
+    .unwrap();
+    let mut options = msl::Options {
+        lang_version: (3, 0),
+        fake_missing_bindings: false,
+        ..Default::default()
+    };
+    // Each entry point has its own Metal resource slots, including runtime array lengths.
+    for (index, entry) in module.entry_points.iter().enumerate() {
+        let usage = info.get_entry_point(index);
+        let mut slots = msl::EntryPointResources::default();
+        let (mut buffers, mut textures, mut samplers) = (0.., 0.., 0..);
+        for (handle, global) in module.global_variables.iter() {
+            let Some(binding) = global.binding else {
+                continue;
+            };
+            if usage[handle].is_empty() {
+                continue;
+            }
+            let mut target = msl::BindTarget::default();
+            match module.types[global.ty].inner {
+                naga::TypeInner::Image { .. } => target.texture = textures.next(),
+                naga::TypeInner::Sampler { .. } => {
+                    target.sampler = samplers.next().map(msl::BindSamplerTarget::Resource)
+                }
+                _ => target.buffer = buffers.next(),
+            }
+            target.mutable = usage[handle].contains(naga::valid::GlobalUse::WRITE);
+            assert!(slots.resources.insert(binding, target).is_none());
+        }
+        slots.sizes_buffer = buffers.next();
+        options
+            .per_entry_point_map
+            .insert(entry.name.clone(), slots);
+    }
+    let (_, translated) = msl::write_string(&module, &info, &options, &Default::default()).unwrap();
+    assert_eq!(
+        translated.entry_point_names.len(),
+        module.entry_points.len()
+    );
+    for (entry, result) in module.entry_points.iter().zip(translated.entry_point_names) {
+        result.unwrap_or_else(|error| panic!("{}: {error}", entry.name));
+    }
+}
+
+#[test]
+fn trail_scan_dispatches_cover_partial_groups_and_reuse_emitter_ranks() {
+    use crate::shader::builtin::*;
+    let lanes = GPU_PARTICLES_CS_RANK_DEAD_WORKGROUP_SIZE;
+    assert_eq!(GPU_PARTICLES_CS_TRAIL_RANK_WORKGROUP_SIZE, lanes);
+    assert_eq!(GPU_PARTICLES_CS_TRAIL_SCATTER_WORKGROUP_SIZE, lanes);
+    assert_eq!(GPU_PARTICLES_CS_TRAIL_UPDATE_WORKGROUP_SIZE, lanes);
+    assert_eq!(GPU_PARTICLES_CS_TRAIL_COMPACT_WORKGROUP_SIZE, lanes);
+    assert_eq!(GPU_PARTICLES_CS_TRAIL_PREFIX_WORKGROUP_SIZE, [1; 3]);
+    let max = crate::MAX_GPU_PARTICLES_PER_EMITTER;
+    for (count, capacity) in [(1, 1), (64, 64), (65, 129), (129, max), (max, max)] {
+        let trail = crate::GpuParticleTrail3d {
+            max_trails: count,
+            samples_per_trail: 4,
+            ..Default::default()
+        };
+        let size = TrailSize::checked(trail, capacity, &wgpu::Limits::default()).unwrap();
+        let groups = count.div_ceil(lanes[0]);
+        assert_eq!(size.groups, groups);
+        assert_eq!(size.bytes, u64::from(count) * 4 * 16);
+        assert!(size.groups <= capacity.div_ceil(lanes[0]));
+        let passes = |blend| {
+            size.dispatches(blend)
+                .map(|(i, n)| (COMPUTE[i], n))
+                .collect::<Vec<_>>()
+        };
+        assert_eq!(
+            passes(VfxBlendMode::Alpha),
+            [
+                ("cs_trail_rank", groups),
+                ("cs_trail_prefix", 1),
+                ("cs_trail_scatter", groups)
+            ]
+        );
+        assert_eq!(
+            passes(VfxBlendMode::Additive),
+            [("cs_trail_update", groups), ("cs_trail_compact", groups)]
+        );
+        let limited = wgpu::Limits {
+            max_compute_workgroups_per_dimension: groups - 1,
+            ..Default::default()
+        };
+        assert!(TrailSize::checked(trail, capacity, &limited).is_err());
+    }
+}
+
+fn particle_frame_pixels(
+    gpu: &GpuContext,
+    renderer: &mut Renderer,
+    scene: &mut BounceScene,
+    frame: u64,
+) -> Vec<[u8; 4]> {
+    let batch = scene.frame(frame, false);
+    let output = renderer
+        .render_frame(scene.app.world(), &batch, &[])
+        .unwrap();
+    let (_, main) = output
+        .images
+        .iter()
+        .find(|(image, _)| *image == scene.images[0])
+        .unwrap();
+    let pixels = read_image(gpu, main);
+    gpu.poll().unwrap();
+    renderer.check_errors().unwrap();
+    if frame >= 3 {
+        assert_eq!(output.report.work.created_buffer_calls, 0, "frame {frame}");
+        assert_eq!(output.report.work.created_texture_calls, 0, "frame {frame}");
+    }
+    pixels
+}
+
+#[test]
+#[ignore = "requires a native WGPU adapter"]
+fn gpu_particles_msaa_edge_preserves_unoccluded_samples_with_soft_depth() {
+    let gpu = vulkan_without_bc();
+    let mut renderer = particle_renderer(&gpu);
+    let mut scene = BounceScene::new(MsaaSamples::X4, Vec3::ZERO);
+    let world = scene.app.world_mut().unwrap();
+    world.despawn(scene.through);
+    // The wall ends at x = 16.5 px, 1/32 unit in front of the billboard's solid center.
+    // Its resolved depth would suppress almost all the surviving light if used for fading.
+    world.get_mut::<Transform>(scene.wall).unwrap().translation = Vec3::new(-1.484375, 0., 1.03125);
+    let mut emitter = world.get_mut::<GpuParticleEmitter3d>(scene.bounce).unwrap();
+    emitter.collision_camera = None;
+    emitter.initial_velocity = Vec3::ZERO;
+    emitter.soft_depth = 1.;
+    for frame in 0..6 {
+        let pixels = particle_frame_pixels(&gpu, &mut renderer, &mut scene, frame);
+        for y in 30..34 {
+            let [hidden, edge, visible] = [15, 16, 17].map(|x| pixels[y * 64 + x][0]);
+            assert!(
+                hidden < 5 && visible > 245,
+                "frame {frame}: {hidden}, {visible}"
+            );
+            // Two out of four samples survive, encoded as sRGB after linear resolve.
+            assert!(
+                (170..=205).contains(&edge),
+                "frame {frame}, row {y}: {edge}"
+            );
+        }
+        if frame == 5 {
+            capture_pixels(
+                "gpu-particle-edge",
+                MsaaSamples::X4,
+                scene.images[0].extent(),
+                &pixels,
+            );
+        }
+    }
+}
+
+#[test]
+#[ignore = "requires a native WGPU adapter"]
+fn gpu_particles_overlapping_ribbons_replay_bit_exactly_without_steady_allocations() {
+    let gpu = vulkan_without_bc();
+    for blend in [VfxBlendMode::Alpha, VfxBlendMode::Additive] {
+        let mut renderer = particle_renderer(&gpu);
+        let mut scene = BounceScene::new(MsaaSamples::Off, Vec3::ZERO);
+        let world = scene.app.world_mut().unwrap();
+        world.despawn(scene.through);
+        let mut emitter = world.get_mut::<GpuParticleEmitter3d>(scene.bounce).unwrap();
+        emitter.max_particles = 129;
+        emitter.initial_burst = 64;
+        emitter.initial_velocity = Vec3::X * 2.;
+        emitter.collision_camera = None;
+        emitter.blend = blend;
+        emitter.lifetime_range = Vec2::splat(0.4);
+        emitter.start_size = 0.;
+        emitter.end_size = 0.;
+        emitter.start_color = Color::rgba(1., 0., 0., 0.1);
+        emitter.end_color = Color::rgba(0., 0., 1., 0.1);
+        world
+            .entity_mut(scene.bounce)
+            .insert(crate::GpuParticleTrail3d {
+                max_trails: 129,
+                samples_per_trail: 4,
+                lifetime: 1.,
+                width: 0.2,
+                ..Default::default()
+            });
+        let mut reference = None;
+        for frame in 0..16 {
+            // Repeat the simulation, including compaction. The second burst is younger
+            // and redder, and must blend on top of the first workgroup's bluer trails.
+            let mut playback = scene
+                .app
+                .world_mut()
+                .unwrap()
+                .get_mut::<GpuParticlePlayback>(scene.bounce)
+                .unwrap();
+            match frame % 4 {
+                0 if frame > 0 => playback.restart(),
+                1 => playback.burst(65),
+                _ => {}
+            }
+            let pixels = particle_frame_pixels(&gpu, &mut renderer, &mut scene, frame);
+            if frame % 4 != 3 {
+                continue;
+            }
+            let [red, _, blue, _] = pixels[32 * 64 + 19];
+            assert!(
+                red > 100 && blue > 100,
+                "{blend:?} frame {frame}: {red}, {blue}"
+            );
+            if blend == VfxBlendMode::Alpha {
+                assert!(red > blue, "frame {frame}: {red}, {blue}");
+                if let Some(previous) = &reference {
+                    assert!(&pixels == previous, "alpha replay changed on frame {frame}");
+                } else {
+                    reference = Some(pixels);
+                }
+            }
+        }
+    }
 }

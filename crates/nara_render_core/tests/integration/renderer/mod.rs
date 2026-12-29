@@ -1298,20 +1298,22 @@ fn persistent_pipeline_cache_round_trips_and_hits_on_vulkan() {
     let config = PipelineCacheConfig::in_dir(&dir.0, "nara_test", fp);
     let cache_path = config.cache_path().unwrap();
 
-    let open_vulkan = |cache_cfg: PipelineCacheConfig| {
-        let mut descriptor = wgpu::InstanceDescriptor::new_without_display_handle_from_env();
-        descriptor.backends = wgpu::Backends::VULKAN;
-        let instance = wgpu::Instance::new(descriptor);
-        GpuContext::request_with_requirements(
-            instance,
-            None,
+    let open = |backends, cache_cfg| {
+        crate::gpu::isolated_gpu(
+            Some(backends),
             GpuDeviceRequirements {
                 pipeline_cache: Some(cache_cfg),
                 ..Default::default()
             },
         )
-        .unwrap()
     };
+    if cfg!(target_os = "macos") {
+        // NPLC v1 only persists Vulkan pipeline caches.
+        let metal = open(wgpu::Backends::METAL, config);
+        assert_eq!(metal.adapter().get_info().backend, wgpu::Backend::Metal);
+        assert!(metal.pipeline_cache().is_none());
+        return;
+    }
 
     let build_pipeline = |context: &GpuContext| {
         let shader = context
@@ -1340,7 +1342,7 @@ fn persistent_pipeline_cache_round_trips_and_hits_on_vulkan() {
         .create(context.device())
     };
 
-    let cold = open_vulkan(config.clone());
+    let cold = open(wgpu::Backends::VULKAN, config.clone());
     assert_eq!(cold.adapter().get_info().backend, wgpu::Backend::Vulkan);
     assert!(cold.pipeline_cache().is_some());
     let cold_stats = cold.persistent_pipeline_cache().unwrap().stats();
@@ -1352,7 +1354,7 @@ fn persistent_pipeline_cache_round_trips_and_hits_on_vulkan() {
     assert!(bytes.len() > 80, "expected non-empty NPLC v1 payload");
     drop(cold);
 
-    let warm = open_vulkan(config);
+    let warm = open(wgpu::Backends::VULKAN, config);
     assert!(warm.pipeline_cache().is_some());
     let warm_stats = warm.persistent_pipeline_cache().unwrap().stats();
     assert_eq!(warm_stats.creations, 1);

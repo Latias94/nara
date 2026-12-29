@@ -5,6 +5,7 @@ struct ShadowCullParams {
     slots_per_layer: u32,
     camera_origin: vec3f,
     lod_distance_scale: f32,
+    multi_draw: u32,
 }
 
 struct ShadowLayerCamera {
@@ -46,7 +47,7 @@ struct ShadowDrawTemplate {
 @group(0) @binding(3) var<storage, read> groups: array<ShadowHostGroup>;
 @group(0) @binding(4) var<storage, read> templates: array<ShadowDrawTemplate>;
 // 5 u32 words per DrawIndexedIndirectArgs: [index_count, instance_count, first_index, base_vertex, first_instance].
-// Second region (starting at layer_count * command_count * 5) holds native multi-draw counts at +0.
+// Optional second region (starting at layer_count * command_count * 5) holds native multi-draw counts at +0.
 @group(0) @binding(5) var<storage, read_write> indirect: array<atomic<u32>>;
 @group(0) @binding(6) var<storage, read_write> draw_slots: array<vec4u>;
 
@@ -117,7 +118,9 @@ fn clear_shadow_args(@builtin(global_invocation_id) id: vec3u, @builtin(num_work
     atomicStore(&indirect[base + 2u], tmpl.first_index);
     atomicStore(&indirect[base + 3u], bitcast<u32>(tmpl.base_vertex));
     atomicStore(&indirect[base + 4u], 0u);
-    atomicStore(&indirect[(total_cmds + flat_cmd) * 5u], 0u);
+    if params.multi_draw != 0u {
+        atomicStore(&indirect[(total_cmds + flat_cmd) * 5u], 0u);
+    }
 }
 
 @compute @workgroup_size(64)
@@ -182,5 +185,7 @@ fn finalize_shadow_args(@builtin(global_invocation_id) id: vec3u, @builtin(num_w
     for (var submesh = 1u; submesh < tmpl.submesh_count; submesh++) {
         atomicStore(&indirect[(flat_cmd + submesh) * 5u + 1u], count);
     }
-    atomicStore(&indirect[(total_cmds + flat_cmd) * 5u], select(0u, tmpl.submesh_count, count != 0u));
+    if params.multi_draw != 0u {
+        atomicStore(&indirect[(total_cmds + flat_cmd) * 5u], select(0u, tmpl.submesh_count, count != 0u));
+    }
 }

@@ -164,7 +164,6 @@ fn native_material_reload_keeps_previous_draw_on_primary_explicit_window_and_ima
             .view_pass_mut::<SpriteTilePass>(nara_render_core::ViewPipelineId::RENDER_2D)
             .unwrap()
             .native
-            .get_mut()
             .as_mut()
             .unwrap()
             .pipelines
@@ -221,10 +220,14 @@ fn native_material_reload_keeps_previous_draw_on_primary_explicit_window_and_ima
 
 #[cfg(feature = "shader-reflect")]
 #[test]
-#[ignore = "requires a native Vulkan adapter"]
+#[ignore = "requires a native WGPU adapter"]
 fn native_rejected_material_pipeline_keeps_each_draws_bindings_and_submits_its_sibling() {
     let mut descriptor = wgpu::InstanceDescriptor::new_without_display_handle_from_env();
-    descriptor.backends = wgpu::Backends::VULKAN;
+    descriptor.backends = if cfg!(target_os = "macos") {
+        wgpu::Backends::METAL
+    } else {
+        wgpu::Backends::VULKAN
+    };
     let gpu = GpuContext::request(wgpu::Instance::new(descriptor), None).unwrap();
     gpu.callbacks().set_wake_hook(Some(Arc::new(|| {})));
     let mut harness = NativeSceneTest::with_context(gpu);
@@ -415,7 +418,6 @@ fn native_rejected_material_pipeline_keeps_each_draws_bindings_and_submits_its_s
         .view_pass_mut::<SpriteTilePass>(nara_render_core::ViewPipelineId::RENDER_2D)
         .unwrap()
         .native
-        .get_mut()
         .as_mut()
         .unwrap()
         .pipelines
@@ -563,14 +565,13 @@ pub(super) fn scene(harness: &mut NativeSceneTest) -> &mut NativeScene {
         .view_pass_mut::<SpriteTilePass>(nara_render_core::ViewPipelineId::RENDER_2D)
         .unwrap()
         .native
-        .get_mut()
         .as_mut()
         .unwrap()
 }
 
 #[cfg(feature = "shader-reflect")]
 #[test]
-#[ignore = "requires a native Vulkan adapter"]
+#[ignore = "requires a native WGPU adapter"]
 fn gate_hook_shares_mask_pipeline_across_distinct_declarations() {
     let mut harness = NativeSceneTest::new();
     let view = view(
@@ -639,7 +640,7 @@ fn gate_hook_shares_mask_pipeline_across_distinct_declarations() {
 
 #[cfg(feature = "shader-reflect")]
 #[test]
-#[ignore = "requires a native Vulkan adapter"]
+#[ignore = "requires a native WGPU adapter"]
 fn custom_pipeline_513_renders_across_views_and_recovers_residency() {
     let mut harness = NativeSceneTest::new();
     let views = [
@@ -692,7 +693,7 @@ fn custom_pipeline_513_renders_across_views_and_recovers_residency() {
 }
 
 #[test]
-#[ignore = "requires a native Vulkan adapter"]
+#[ignore = "requires a native WGPU adapter"]
 fn stock_pipeline_513_is_created_once_per_submission() {
     let mut harness = NativeSceneTest::new();
     let first = view(
@@ -767,7 +768,7 @@ fn stock_pipeline_513_is_created_once_per_submission() {
 
 #[cfg(feature = "shader-reflect")]
 #[test]
-#[ignore = "requires a native Vulkan adapter"]
+#[ignore = "requires a native WGPU adapter"]
 fn mask_promotion_replaces_only_the_same_owners_raster_slot() {
     let mut harness = NativeSceneTest::new();
     let first = view(
@@ -793,7 +794,7 @@ fn mask_promotion_replaces_only_the_same_owners_raster_slot() {
 
 #[cfg(feature = "shader-reflect")]
 #[test]
-#[ignore = "requires a native Vulkan adapter"]
+#[ignore = "requires a native WGPU adapter"]
 fn capacity_diagnostics_are_bounded_and_reset_after_admission() {
     let harness = NativeSceneTest::new();
     let epoch = harness.renderer.context().epoch();
@@ -859,7 +860,7 @@ const MISSING_FRAGMENT: &str =
 
 #[cfg(feature = "shader-reflect")]
 #[test]
-#[ignore = "requires a native Vulkan adapter"]
+#[ignore = "requires a native WGPU adapter"]
 fn shared_mask_failure_deduplicates_overflow_per_submission_and_recovers() {
     let mut harness = NativeSceneTest::new();
     let view = view(
@@ -923,7 +924,7 @@ fn shared_mask_failure_deduplicates_overflow_per_submission_and_recovers() {
 
 #[cfg(feature = "shader-reflect")]
 #[test]
-#[ignore = "requires a native Vulkan adapter"]
+#[ignore = "requires a native WGPU adapter"]
 fn shared_mask_failure_keeps_last_good_isolated_by_owner_and_cutoff() {
     let mut harness = NativeSceneTest::new();
     let view = view(

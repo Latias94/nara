@@ -717,23 +717,6 @@ impl RenderFeature3d for VolumetricCloudsFeature3d {
             self.recipes(view, out, !self.shadows.views.is_empty());
         }
     }
-    fn collect_pso_recipes_for_world(
-        &self,
-        world: &World,
-        view: &EffectPsoView3d,
-        out: &mut Vec<EffectPsoRecipeKey3d>,
-    ) {
-        if self.compute_unavailable {
-            return;
-        }
-        let mut authored = AuthoredClouds::default();
-        authored.extract(world);
-        if let Some(config) = Self::config_for(world, &mut ComponentQuery::default(), &authored)
-            && (config.density > 0.0 || authored.has_candidates())
-        {
-            self.recipes(view, out, config.shadow_strength > 0.0);
-        }
-    }
     fn prewarm_pso(
         &mut self,
         ctx: &EffectPsoContext3d<'_>,

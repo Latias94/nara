@@ -1,5 +1,5 @@
 use crate::camera::CameraProjection;
-use crate::gpu::ibl::{EnvironmentMap, IblCache};
+use crate::gpu::ibl::EnvironmentMap;
 use bytemuck::Zeroable;
 use nara_core::{BoundingSphere, Mat4, Vec3};
 use nara_ecs::{Disabled, Entity, Schedule, World};
@@ -15,8 +15,8 @@ use nara_scene::{
 };
 
 use super::{
-    Environments, Probe, ProbeBufferLayout, ProbeCapture, ProbeHeader, ProbeImage,
-    ReflectionExtractor, ReflectionProbe3d, ReflectionProbeData,
+    Environments, IblCache, IblRenderer, Probe, ProbeBufferLayout, ProbeCapture, ProbeHeader,
+    ProbeImage, ReflectionExtractor, ReflectionProbe3d, ReflectionProbeData,
 };
 
 #[test]
@@ -100,6 +100,27 @@ fn probe_capture_orders_by_priority_size_and_entity_and_skips_singular_boxes() {
 }
 
 #[test]
+fn only_the_first_view_schedules_shared_bakes_and_camera_capacity_is_mandatory() {
+    let [first, second] =
+        std::array::from_fn(|_| nara_render_core::RenderViewId::try_acquire().unwrap());
+    let map = EnvironmentMap::try_equirectangular(2, 1, vec![[1.0; 3]; 2]).unwrap();
+    let camera = |_| map.radiance().map(super::IblSource::Hdr);
+    let views = [first, second];
+    let shared = Environments::admit(&views, &[], camera, 1, None);
+    let renderer = IblRenderer::default();
+    for ibl in [None, Some(&renderer)] {
+        assert!(shared.needs_bake(first, ibl, camera).unwrap());
+        assert!(!shared.needs_bake(second, ibl, camera).unwrap());
+    }
+    assert_eq!(shared.sources(camera).count(), 1);
+    let full = Environments::admit(&views, &[], camera, 0, None);
+    assert!(matches!(
+        full.needs_bake(first, None, camera),
+        Err(super::WgpuRenderError::Capacity(_))
+    ));
+}
+
+#[test]
 fn admitted_probes_keep_their_sources_and_captures_after_extraction_changes() {
     let mut world = World::new();
     let entity = world.spawn_empty().id();
@@ -145,6 +166,12 @@ fn admitted_probes_keep_their_sources_and_captures_after_extraction_changes() {
             .eq([expected_source.clone()])
     );
     assert!(environments.captures().eq([capture.request()]));
+    let mut planned = IblRenderer::planned_captures(None, environments.probes());
+    let (request, origin, faces) = planned.next().unwrap();
+    assert!(request == capture.request());
+    assert_eq!(origin, Vec3::X * 2.0);
+    assert_eq!(faces, 0..1);
+    assert!(planned.next().is_none());
     let cache = IblCache::default();
     assert!(
         environments
@@ -354,7 +381,7 @@ pub(crate) fn capture_cache_restarts_both_modes_on_a_domain_change_and_retries()
     };
     let mut extractor = ReflectionExtractor::default();
     let mut cache = IblCache::default();
-    extractor.sync_capture_domains(&world, Some(&mut cache));
+    extractor.capture_domains.sync(&world, Some(&mut cache));
     cache.begin_frame();
     let realtime_key = request(&world, realtime).request().key();
     let pending = cache
@@ -381,7 +408,7 @@ pub(crate) fn capture_cache_restarts_both_modes_on_a_domain_change_and_retries()
         ..Default::default()
     };
     world.insert_resource(basis);
-    extractor.sync_capture_domains(&world, Some(&mut cache));
+    extractor.capture_domains.sync(&world, Some(&mut cache));
     cache.begin_frame();
     let capture = request(&world, realtime);
     let (locked, faces) = IblCache::plan_capture(Some(&cache), capture.request()).unwrap();
@@ -396,7 +423,7 @@ pub(crate) fn capture_cache_restarts_both_modes_on_a_domain_change_and_retries()
         world.entity_mut(entity).insert(Disabled);
     }
     world.entity_mut(relay).remove::<OriginExempt>();
-    extractor.sync_capture_domains(&world, Some(&mut cache));
+    extractor.capture_domains.sync(&world, Some(&mut cache));
     assert!(!cache.has_pending_capture(realtime_key));
     assert!(cache.capture_slot(on_demand_key).is_none());
     assert!(!cache.has_capture(on_demand_key));
@@ -411,7 +438,7 @@ pub(crate) fn capture_cache_restarts_both_modes_on_a_domain_change_and_retries()
         assert_eq!(retry.faces, expected_faces);
     }
     cache.discard(target, None);
-    extractor.sync_capture_domains(&world, Some(&mut cache));
+    extractor.capture_domains.sync(&world, Some(&mut cache));
     cache.begin_frame();
     let retry = cache
         .prepare_capture(&mut context, request(&world, on_demand).request())
@@ -430,7 +457,7 @@ pub(crate) fn capture_cache_restarts_both_modes_on_a_domain_change_and_retries()
         generation: 2,
         ..Default::default()
     });
-    extractor.sync_capture_domains(&world, Some(&mut cache));
+    extractor.capture_domains.sync(&world, Some(&mut cache));
     let shifted_origin = origin - Vec3::new(16.0, -16.0, -8.0);
     let capture = ProbeCapture::new(
         &world,
@@ -447,7 +474,7 @@ pub(crate) fn capture_cache_restarts_both_modes_on_a_domain_change_and_retries()
     assert!(IblCache::plan_capture(Some(&cache), capture.request()).is_none());
 
     world.entity_mut(relay).insert(OriginExempt);
-    extractor.sync_capture_domains(&world, Some(&mut cache));
+    extractor.capture_domains.sync(&world, Some(&mut cache));
     assert!(!cache.has_capture(on_demand_key));
     let capture = request(&world, on_demand);
     let (planned, faces) = IblCache::plan_capture(Some(&cache), capture.request()).unwrap();

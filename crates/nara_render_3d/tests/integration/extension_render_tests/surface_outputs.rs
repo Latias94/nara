@@ -13,9 +13,24 @@ use nara_render_host::{OffscreenRunner, write_rgba8_png};
 use super::*;
 
 fn vulkan() -> GpuContext {
-    let gpu = OffscreenRunner::request_gpu(Some(wgpu::Backends::VULKAN), None).unwrap();
+    let gpu = OffscreenRunner::request_gpu(
+        Some(if cfg!(target_os = "macos") {
+            wgpu::Backends::METAL
+        } else {
+            wgpu::Backends::VULKAN
+        }),
+        None,
+    )
+    .unwrap();
     let adapter = gpu.adapter().get_info();
-    assert_eq!(adapter.backend, wgpu::Backend::Vulkan);
+    assert_eq!(
+        adapter.backend,
+        if cfg!(target_os = "macos") {
+            wgpu::Backend::Metal
+        } else {
+            wgpu::Backend::Vulkan
+        }
+    );
     eprintln!("{} ({:?})", adapter.name, adapter.backend);
     gpu
 }
@@ -128,6 +143,9 @@ impl RenderFeature3d for Feature {
     }
 }
 
+// Give each one-texel Metal blit an independent aligned destination row.
+const PROBE_STRIDE: usize = wgpu::COPY_BYTES_PER_ROW_ALIGNMENT as usize;
+
 struct SurfaceProbe {
     buffer: wgpu::Buffer,
     reactive: Rc<Cell<bool>>,
@@ -170,7 +188,8 @@ impl PostProcessPass for SurfaceProbe {
                     wgpu::TexelCopyBufferInfo {
                         buffer: &self.buffer,
                         layout: wgpu::TexelCopyBufferLayout {
-                            offset: (index * 16 + sample * 8) as u64,
+                            offset: ((index * 2 + sample) * PROBE_STRIDE) as u64,
+                            bytes_per_row: Some(wgpu::COPY_BYTES_PER_ROW_ALIGNMENT),
                             ..Default::default()
                         },
                     },
@@ -222,7 +241,7 @@ fn feature_surface_outputs_are_analytical_and_reactive_mask_is_on_demand() {
         let mut renderer = renderer(&gpu, pass);
         let buffer = gpu.device().create_buffer(&wgpu::BufferDescriptor {
             label: Some("analytical feature output readback"),
-            size: 48,
+            size: (6 * PROBE_STRIDE) as u64,
             usage: wgpu::BufferUsages::COPY_DST | wgpu::BufferUsages::MAP_READ,
             mapped_at_creation: false,
         });
@@ -266,25 +285,23 @@ fn feature_surface_outputs_are_analytical_and_reactive_mask_is_on_demand() {
             .unwrap();
         receiver.recv().unwrap().unwrap();
         let bytes = slice.get_mapped_range().unwrap();
-        let half =
-            |offset: usize, bits: u16| assert_eq!(&bytes[offset..offset + 2], &bits.to_le_bytes());
+        let half = |sample: usize, channel: usize| {
+            let offset = sample * PROBE_STRIDE + channel * 2;
+            u16::from_le_bytes(bytes[offset..offset + 2].try_into().unwrap())
+        };
         // Binary16 for (0, 1, 0, 1) and (0.125, -0.25).
         for (channel, bits) in [0, 0x3c00, 0, 0x3c00].into_iter().enumerate() {
-            half(channel * 2, bits);
+            assert_eq!(half(0, channel), bits);
         }
-        half(16, 0x3000);
-        half(18, 0xb400);
+        assert_eq!(half(2, 0), 0x3000);
+        assert_eq!(half(2, 1), 0xb400);
         for (channel, bits) in [0, 0, 0x3c00, 0x3c00].into_iter().enumerate() {
-            assert_eq!(
-                u16::from_le_bytes(bytes[8 + channel * 2..10 + channel * 2].try_into().unwrap())
-                    & 0x7fff,
-                bits
-            );
+            assert_eq!(half(1, channel) & 0x7fff, bits);
         }
-        for channel in bytes[24..28].as_chunks::<2>().0 {
-            assert_eq!(u16::from_le_bytes(*channel) & 0x7fff, 0);
+        for channel in 0..2 {
+            assert_eq!(half(3, channel) & 0x7fff, 0);
         }
-        assert_eq!((bytes[32], bytes[40]), (191, 0));
+        assert_eq!((bytes[4 * PROBE_STRIDE], bytes[5 * PROBE_STRIDE]), (191, 0));
         eprintln!(
             "{samples:?}: exact normal, motion and mask; zero allocations in 4 steady frames"
         );
@@ -736,7 +753,7 @@ fn mrt_prewarm_avoids_cold_pipelines_on_first_opaque_frame() {
         .id();
     let buffer = gpu.device().create_buffer(&wgpu::BufferDescriptor {
         label: Some("first MRT frame"),
-        size: 48,
+        size: (6 * PROBE_STRIDE) as u64,
         usage: wgpu::BufferUsages::COPY_DST,
         mapped_at_creation: false,
     });

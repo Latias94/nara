@@ -332,6 +332,8 @@ mod build_shaders {
         const HOOK: &str = include_str!("tests/fixtures/sprite_hook.txt");
         println!("cargo:rerun-if-changed=tests/fixtures/sprite_hook.txt");
         let variants = [FLAT_MATERIAL, NORMAL_MATERIAL, FORWARD_MATERIAL];
+        // Cooking needs the exact stripped WGSL for the program digests. The dedup writer
+        // only returns OUT_DIR and removes individual WGSL files, so cook before packing.
         let out = write_builtins(resolver, &variants)?;
         let bases =
             variants.map(|shader| fs::read_to_string(out.join(format!("{}.wgsl", shader.name))));

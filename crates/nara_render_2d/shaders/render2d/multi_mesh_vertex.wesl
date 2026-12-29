@@ -37,13 +37,16 @@ fn vs_multi_mesh(
     output.position = vec4(position, 0.0, 1.0);
     output.color = color;
     output.uv = uv_min + vec2((corner.x + 1.0) * 0.5, (1.0 - corner.y) * 0.5) * uv_size;
+    let bounds = vec4(min(uv_min, uv_min + uv_size), max(uv_min, uv_min + uv_size));
+    // Full textures use ordinary gradient sampling, as in the quad shader.
+    output.surface_atlas_bounds = select(vec4f(0.0), bounds, any(bounds != vec4f(0.0, 0.0, 1.0, 1.0)));
     @if(NORMAL_LIGHTING) {
         let world = mat2x2(mesh_view.world_axes.xy, mesh_view.world_axes.zw);
         let flip = select(vec2f(1.0), vec2f(-1.0), uv_size < vec2f(0.0));
         let basis = tangent_frame((world * x) * flip.x, (world * y) * flip.y, vec3f(1.0, 0.0, 1.0));
         output.normal_basis = vec4(basis, mesh_view.normal_scale);
         output.normal_encoding = mesh_view.normal_encoding;
-        output.normal_uv_bounds = vec4(min(uv_min, uv_min + uv_size), max(uv_min, uv_min + uv_size));
+        output.normal_uv_bounds = bounds;
     }
     return output;
 }

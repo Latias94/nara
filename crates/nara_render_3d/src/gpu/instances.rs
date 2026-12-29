@@ -284,6 +284,29 @@ pub(super) fn pad_vertex_bounds(bounds: Aabb3d, padding: f32) -> Option<Aabb3d> 
     Aabb3d::new(Vec3::from_array(min), Vec3::from_array(max))
 }
 
+#[derive(Default)]
+struct PrecomputedRigid {
+    data: Option<DrawData>,
+    bounds: (Option<Aabb3d>, Vec3),
+}
+
+fn world_bounds(
+    local_bounds: Option<Aabb3d>,
+    transform: Affine3A,
+    translation_low: Vec3,
+) -> (Option<Aabb3d>, Vec3) {
+    let bounds = local_bounds.and_then(|bounds| {
+        let bounds = bounds.transformed(transform)?;
+        if translation_low == Vec3::ZERO {
+            Some(bounds)
+        } else {
+            bounds.transformed(Affine3A::from_translation(translation_low))
+        }
+    });
+    let center = bounds.map_or_else(|| transform.translation.into(), Aabb3d::center);
+    (bounds, center)
+}
+
 struct DrawSource<'a> {
     entity: EntityRef<'a>,
     mesh: &'a Arc<MeshAsset>,
@@ -340,6 +363,8 @@ pub(super) struct InstanceTable {
     #[cfg(test)]
     extracted: usize,
     #[cfg(test)]
+    precomputed: usize,
+    #[cfg(test)]
     pub(super) mesh_calls: usize,
     catalog: [bool; 2],
     multi: MultiExtractor,
@@ -357,7 +382,6 @@ pub(super) struct InstanceTable {
     pub(super) static_caster_revision: u64,
     caster_changed: bool,
     static_caster_changed: bool,
-    mobility_query: Option<nara_ecs::QueryState<(Entity, Ref<'static, ShadowMobility3d>)>>,
     pub(super) pose_revisions: Vec<u64>,
     pub(super) materials: MaterialTable,
     pub(super) live_materials: LiveMaterialSnapshots,
@@ -645,9 +669,7 @@ impl InstanceTable {
         #[cfg(test)]
         {
             self.extracted = 0;
-        }
-        #[cfg(test)]
-        {
+            self.precomputed = 0;
             self.mesh_calls = 0;
         }
         self.material_edits.clear();
@@ -695,7 +717,7 @@ impl InstanceTable {
                 for &request in lods.requests() {
                     let selected = lods.draw(request.variant);
                     if let Some(mesh) = selected.map(|draw| &draw.mesh).or(authored.as_ref()) {
-                        self.extract_draw(
+                        self.commit_draw(
                             world,
                             DrawSource {
                                 entity,
@@ -712,6 +734,7 @@ impl InstanceTable {
                                 override_material: selected.and_then(|draw| draw.material.as_ref()),
                                 multi: None,
                             },
+                            None,
                         )?;
                     }
                 }
@@ -726,33 +749,6 @@ impl InstanceTable {
         let result = multi.extract(world, self);
         self.multi = multi;
         result?;
-
-        // Catch in-place `ShadowMobility3d` edits on cached static-mesh entities without requiring
-        // modifications to `static_meshes.rs`.
-        if let Some(since_tick) = since {
-            let mut mobility_query = self.mobility_query.take();
-            if mobility_query.is_none() {
-                mobility_query = nara_ecs::QueryState::try_new(world);
-            }
-            if let Some(query) = mobility_query.as_mut() {
-                for (entity, mobility) in query.iter(world) {
-                    let tick = nara_ecs::bevy_ecs::change_detection::DetectChanges::last_changed(
-                        &mobility,
-                    );
-                    if (tick == since_tick || tick.is_newer_than(since_tick, now))
-                        && let Some(&slot) =
-                            self.slots
-                                .get(&InstanceKey(entity, Variant::Authored, None))
-                        && self.draws[slot].shadow_mobility != Some(*mobility)
-                    {
-                        self.draws[slot].shadow_mobility = Some(*mobility);
-                        self.caster_changed = true;
-                        self.static_caster_changed = true;
-                    }
-                }
-            }
-            self.mobility_query = mobility_query;
-        }
 
         self.order.truncate(self.live);
         // Every live key occurs once. Only a missing key can require the compaction scan.
@@ -877,7 +873,12 @@ impl InstanceTable {
         self.live += 1;
     }
 
-    fn extract_draw(&mut self, world: &World, source: DrawSource<'_>) -> Result<(), &'static str> {
+    fn commit_draw(
+        &mut self,
+        world: &World,
+        source: DrawSource<'_>,
+        rigid: Option<&PrecomputedRigid>,
+    ) -> Result<(), &'static str> {
         const CAPACITY: &str = "3D draw buffer";
         let DrawSource {
             entity,
@@ -892,6 +893,7 @@ impl InstanceTable {
         #[cfg(test)]
         {
             self.extracted += 1;
+            self.precomputed += usize::from(rigid.is_some());
         }
         let resolved;
         let (host, base) = if let Some(instance) = multi {
@@ -930,8 +932,10 @@ impl InstanceTable {
             |source| DrawAppearance::new(source.record.custom, source.record.color),
         );
         let shared_deformation = multi.and_then(|source| source.deformation);
-        let deformed =
-            multi.map_or_else(|| has_deformation(mesh), |_| shared_deformation.is_some());
+        let deformed = multi.map_or_else(
+            || rigid.is_none() && has_deformation(mesh),
+            |_| shared_deformation.is_some(),
+        );
         let translation_low = multi.map_or(Vec3::ZERO, |source| source.translation_low);
         let multi = multi.map(|source| source.draw);
         let ordinal = multi.map(|instance| instance.ordinal);
@@ -948,7 +952,7 @@ impl InstanceTable {
                 != local_bounds;
         let material_changed =
             previous.is_none_or(|draw| host.material != self.materials.get(draw.material).key);
-        let mobility_changed = previous.is_none_or(|draw| draw.shadow_mobility != shadow_mobility);
+        let mobility_changed = previous.is_some_and(|draw| draw.shadow_mobility != shadow_mobility);
         let was_static = previous.is_some_and(|old| self.is_static_shadow_caster(old));
         let becomes_static = self.is_static_candidate(
             host,
@@ -972,16 +976,21 @@ impl InstanceTable {
         // MultiMesh compares the final world bounds after extraction. A different
         // local bound can round to the same world box.
         self.caster_changed |= draw_caster_edited;
-        self.static_caster_changed |= (was_static != becomes_static)
+        // Explicit mobility edits invalidate even when automatic eligibility agrees.
+        self.static_caster_changed |= mobility_changed
+            || (was_static != becomes_static)
             || ((was_static || becomes_static) && draw_caster_edited);
         if self.live == self.order.len() {
             self.order.try_reserve(1).map_err(|_| CAPACITY)?;
         }
         let previous_data = slot.map(|slot| self.data[slot]);
-        let data = if transform_changed {
-            DrawData::from_transform(transform, translation_low)
-        } else {
+        let data = if !transform_changed {
             previous_data
+        } else if let Some(rigid) = rigid {
+            // A singular precomputed transform must skip the draw, just like the inline path.
+            rigid.data
+        } else {
+            DrawData::from_transform(transform, translation_low)
         };
         let Some(mut data) = data else { return Ok(()) };
         if host.material.detail.is_none()
@@ -990,6 +999,9 @@ impl InstanceTable {
             self.materials.report_detail(layer, host.detail_tier);
         }
         let order = self.live;
+        let fade = request.fade.to_bits();
+        let receiver_flags = (u32::from(no_decal_receiver) * NO_DECAL_RECEIVER)
+            | (u32::from(no_shadow_receiver) * NO_SHADOW_RECEIVER);
         if let Some(slot) = slot
             && self.draws[slot].route == route
             && !geometry_changed
@@ -1009,10 +1021,7 @@ impl InstanceTable {
             draw.unresolved_lightmap = unresolved_lightmap;
             draw.multi = multi;
             let data = &mut self.data[slot];
-            let fade = request.fade.to_bits();
-            let flags = (data.flags & !(NO_SHADOW_RECEIVER | NO_DECAL_RECEIVER))
-                | (u32::from(no_decal_receiver) * NO_DECAL_RECEIVER)
-                | (u32::from(no_shadow_receiver) * NO_SHADOW_RECEIVER);
+            let flags = (data.flags & !(NO_SHADOW_RECEIVER | NO_DECAL_RECEIVER)) | receiver_flags;
             if (data.flags, data.morph[3]) != (flags, fade) {
                 (data.flags, data.morph[3]) = (flags, fade);
                 self.dirty.insert(slot);
@@ -1058,15 +1067,10 @@ impl InstanceTable {
             data.flags &= REFLECTED_TRANSFORM;
             (Some(local_bounds.unwrap_or_else(|| mesh.0.bounds())), false)
         };
-        let bounds = local_bounds.and_then(|bounds| {
-            let bounds = bounds.transformed(transform)?;
-            if translation_low == Vec3::ZERO {
-                Some(bounds)
-            } else {
-                bounds.transformed(Affine3A::from_translation(translation_low))
-            }
-        });
-        let center = bounds.map_or_else(|| transform.translation.into(), Aabb3d::center);
+        let (bounds, center) = rigid.map_or_else(
+            || world_bounds(local_bounds, transform, translation_low),
+            |rigid| rigid.bounds,
+        );
         let bounds = bounds.and_then(|bounds| pad_vertex_bounds(bounds, route.padding));
         let (material, double_sided) = if material_changed {
             if let Some(slot) = slot {
@@ -1079,13 +1083,10 @@ impl InstanceTable {
             let material = self.draws[slot.expect("retained material")].material;
             (material, self.materials.get(material).double_sided)
         };
-        data.morph[3] = request.fade.to_bits();
+        data.morph[3] = fade;
         let reflected =
             (data.flags & REFLECTED_TRANSFORM != 0) ^ (data.flags & REFLECTED_SKIN != 0);
-        data.flags = (data.flags & !(NO_SHADOW_RECEIVER | NO_DECAL_RECEIVER | USES_SCENE_COLOR))
-            | (u32::from(no_decal_receiver) * NO_DECAL_RECEIVER)
-            | (u32::from(no_shadow_receiver) * NO_SHADOW_RECEIVER)
-            | (u32::from(route.scene_color) * USES_SCENE_COLOR);
+        data.flags |= receiver_flags | (u32::from(route.scene_color) * USES_SCENE_COLOR);
         let draw = Draw {
             material_id: host.material_id,
             entity: entity.id(),

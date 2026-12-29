@@ -106,7 +106,11 @@ fn start_tier(
     tier: Option<GpuFeatureTier>,
 ) -> OffscreenRunner {
     let gpu = OffscreenRunner::request_gpu(
-        Some(wgpu::Backends::VULKAN),
+        Some(if cfg!(target_os = "macos") {
+            wgpu::Backends::METAL
+        } else {
+            wgpu::Backends::VULKAN
+        }),
         Some(GpuDeviceRequirements {
             max_feature_tier: tier,
             ..Default::default()
@@ -118,8 +122,15 @@ fn start_tier(
         assert!(!gpu.capabilities().compute_shaders);
     }
     let adapter = gpu.adapter().get_info();
-    assert_eq!(adapter.backend, wgpu::Backend::Vulkan);
-    eprintln!("Vulkan adapter: {}", adapter.name);
+    assert_eq!(
+        adapter.backend,
+        if cfg!(target_os = "macos") {
+            wgpu::Backend::Metal
+        } else {
+            wgpu::Backend::Vulkan
+        }
+    );
+    eprintln!("{:?} adapter: {}", adapter.backend, adapter.name);
     OffscreenRunner::new(
         gpu,
         app,
@@ -221,7 +232,7 @@ fn texture(world: &mut World, pixels: &[[u8; 4]]) -> Handle<ImageAsset> {
 }
 
 #[test]
-#[ignore = "requires a native Vulkan GPU"]
+#[ignore = "requires a native WGPU adapter"]
 fn translucent_render_target_preserves_coverage_for_all_stock_2d_geometry() {
     use nara_render_2d::mesh2d::{Mesh2d, Mesh2dAsset, Mesh2dPlugin};
     use nara_render_core::RenderImageTargets;
@@ -308,7 +319,7 @@ fn translucent_render_target_preserves_coverage_for_all_stock_2d_geometry() {
 }
 
 #[test]
-#[ignore = "requires a native Vulkan GPU"]
+#[ignore = "requires a native WGPU adapter"]
 fn text_and_animated_tiles_reuse_steady_gpu_resources() {
     use nara_render_2d::prelude::{
         Text2d, Text2dAnchor, TileAnimationFrame, TileAtlasLayout, TileCell, TileCoord, TileIndex,
@@ -399,7 +410,7 @@ fn child_sprite(
 }
 
 #[test]
-#[ignore = "requires a native Vulkan GPU"]
+#[ignore = "requires a native WGPU adapter"]
 fn multimesh_50k_instances_reuse_the_upload_and_geometric_capacity() {
     let (mut app, packet) = fixture();
     let world = app.world_mut().unwrap();
@@ -616,7 +627,7 @@ fn multimesh_50k_instances_reuse_the_upload_and_geometric_capacity() {
 }
 
 #[test]
-#[ignore = "requires a native Vulkan GPU"]
+#[ignore = "requires a native WGPU adapter"]
 fn multimesh_disjoint_color_writes_update_both_quads_and_preserve_the_middle() {
     let (mut app, packet) = fixture();
     let world = app.world_mut().unwrap();
@@ -676,7 +687,7 @@ fn multimesh_disjoint_color_writes_update_both_quads_and_preserve_the_middle() {
 }
 
 #[test]
-#[ignore = "requires a native Vulkan GPU"]
+#[ignore = "requires a native WGPU adapter"]
 fn multimesh_grid_preserves_per_instance_transform_color_and_uv() {
     let (mut app, packet) = fixture();
     let world = app.world_mut().unwrap();
@@ -737,7 +748,7 @@ fn multimesh_grid_preserves_per_instance_transform_color_and_uv() {
 }
 
 #[test]
-#[ignore = "requires a native Vulkan GPU"]
+#[ignore = "requires a native WGPU adapter"]
 fn multimesh_and_sprites_share_tangent_normals_tiled_lights_and_jfa() {
     let (mut app, packet) = fixture();
     let world = app.world_mut().unwrap();
@@ -834,7 +845,7 @@ fn multimesh_and_sprites_share_tangent_normals_tiled_lights_and_jfa() {
 }
 
 #[test]
-#[ignore = "requires native Vulkan"]
+#[ignore = "requires a native WGPU adapter"]
 fn multimesh_normals_match_sprites_when_both_f32_orientation_products_overflow() {
     let (mut app, packet) = fixture();
     let world = app.world_mut().unwrap();
@@ -929,7 +940,7 @@ fn multimesh_normals_match_sprites_when_both_f32_orientation_products_overflow()
 }
 
 #[test]
-#[ignore = "requires native Vulkan"]
+#[ignore = "requires a native WGPU adapter"]
 fn static_multimeshes_share_one_dynamic_uniform_binding() {
     let (mut app, packet) = fixture();
     let world = app.world_mut().unwrap();
@@ -973,7 +984,7 @@ fn static_multimeshes_share_one_dynamic_uniform_binding() {
 }
 
 #[test]
-#[ignore = "requires native Vulkan"]
+#[ignore = "requires a native WGPU adapter"]
 fn stale_multimesh_revisions_reload_after_aging_out_with_cpu_undo_history() {
     let (mut app, packet) = fixture();
     let world = app.world_mut().unwrap();
@@ -1025,7 +1036,7 @@ fn stale_multimesh_revisions_reload_after_aging_out_with_cpu_undo_history() {
 }
 
 #[test]
-#[ignore = "requires a native Vulkan GPU"]
+#[ignore = "requires a native WGPU adapter"]
 fn canvas_opacity_applies_once_and_preserves_premultiplied_alpha() {
     let (mut app, packet) = fixture();
     let world = app.world_mut().unwrap();
@@ -1059,7 +1070,7 @@ fn canvas_opacity_applies_once_and_preserves_premultiplied_alpha() {
 }
 
 #[test]
-#[ignore = "requires a native Vulkan GPU"]
+#[ignore = "requires a native WGPU adapter"]
 fn nested_canvas_tint_multiplies_partial_backdrops_and_reuses_pool() {
     let (mut app, packet) = fixture();
     let world = app.world_mut().unwrap();
@@ -1155,7 +1166,7 @@ fn nested_canvas_tint_multiplies_partial_backdrops_and_reuses_pool() {
 }
 
 #[test]
-#[ignore = "requires a native Vulkan GPU"]
+#[ignore = "requires a native WGPU adapter"]
 fn clip_masks_preserve_order_and_intersect_scissor_rounded_and_inverted_masks() {
     let (mut app, packet) = fixture();
     let world = app.world_mut().unwrap();
@@ -1243,7 +1254,7 @@ fn clip_masks_preserve_order_and_intersect_scissor_rounded_and_inverted_masks() 
 }
 
 #[test]
-#[ignore = "requires native Vulkan"]
+#[ignore = "requires a native WGPU adapter"]
 fn canvas_composite_order_remains_stable_through_culling_and_picking() {
     let (mut app, packet) = fixture();
     let world = app.world_mut().unwrap();
@@ -1310,7 +1321,7 @@ fn canvas_composite_order_remains_stable_through_culling_and_picking() {
 }
 
 #[test]
-#[ignore = "requires native Vulkan"]
+#[ignore = "requires a native WGPU adapter"]
 fn a_disabled_only_canvas_effect_keeps_its_subtree_hidden() {
     let (mut app, packet) = fixture();
     let world = app.world_mut().unwrap();
@@ -1351,7 +1362,7 @@ fn a_disabled_only_canvas_effect_keeps_its_subtree_hidden() {
 }
 
 #[test]
-#[ignore = "requires native Vulkan"]
+#[ignore = "requires a native WGPU adapter"]
 fn hidden_multimeshes_upload_only_when_the_group_becomes_visible() {
     let (mut app, packet) = fixture();
     let world = app.world_mut().unwrap();
@@ -1402,7 +1413,7 @@ fn hidden_multimeshes_upload_only_when_the_group_becomes_visible() {
 }
 
 #[test]
-#[ignore = "requires a native Vulkan GPU"]
+#[ignore = "requires a native WGPU adapter"]
 fn split_screen_keeps_canvas_masks_and_parallax_instancing_local_to_each_view() {
     let (mut app, packet) = fixture();
     let world = app.world_mut().unwrap();
@@ -1504,7 +1515,7 @@ fn split_screen_keeps_canvas_masks_and_parallax_instancing_local_to_each_view() 
 }
 
 #[test]
-#[ignore = "requires a native Vulkan GPU"]
+#[ignore = "requires a native WGPU adapter"]
 fn throughput_multi_mesh_50k_tint_and_transform() {
     let (mut app, packet) = fixture();
     let world = app.world_mut().unwrap();
@@ -1564,7 +1575,7 @@ fn throughput_multi_mesh_50k_tint_and_transform() {
 }
 
 #[test]
-#[ignore = "requires a native Vulkan GPU"]
+#[ignore = "requires a native WGPU adapter"]
 fn multi_mesh_sparse_three_plane_edits_share_sixteen_writes() {
     let (mut app, packet) = fixture();
     let world = app.world_mut().unwrap();
@@ -1627,7 +1638,7 @@ fn multi_mesh_sparse_three_plane_edits_share_sixteen_writes() {
 }
 
 #[test]
-#[ignore = "requires a native Vulkan GPU"]
+#[ignore = "requires a native WGPU adapter"]
 fn multi_mesh_shrinks_and_reuploads_only_on_low_frame_64() {
     let (mut app, packet) = fixture();
     let world = app.world_mut().unwrap();
@@ -1682,7 +1693,7 @@ fn multi_mesh_shrinks_and_reuploads_only_on_low_frame_64() {
 }
 
 #[test]
-#[ignore = "requires a native Vulkan GPU"]
+#[ignore = "requires a native WGPU adapter"]
 fn downlevel_keeps_analytical_lights_and_shadows_without_gpu_particles() {
     let (mut app, packet) = fixture();
     let world = app.world_mut().unwrap();
@@ -1726,7 +1737,7 @@ fn downlevel_keeps_analytical_lights_and_shadows_without_gpu_particles() {
 }
 
 #[test]
-#[ignore = "requires a native Vulkan GPU"]
+#[ignore = "requires a native WGPU adapter"]
 fn sprite_mask_alpha_inversion_and_unmasked_runs_on_both_tiers() {
     for tier in [None, Some(GpuFeatureTier::DownlevelNoCompute)] {
         let (mut app, packet) = fixture();
@@ -1800,7 +1811,7 @@ fn sprite_mask_alpha_inversion_and_unmasked_runs_on_both_tiers() {
 }
 
 #[test]
-#[ignore = "requires a native Vulkan GPU"]
+#[ignore = "requires a native WGPU adapter"]
 fn back_buffer_snapshot_freezes_color_and_refreshes_at_next_sort_key() {
     for tier in [None, Some(GpuFeatureTier::DownlevelNoCompute)] {
         let (mut app, packet) = fixture();
@@ -1850,4 +1861,79 @@ fn back_buffer_snapshot_freezes_color_and_refreshes_at_next_sort_key() {
         runner.renderer_mut().check_errors().unwrap();
         runner.finish().unwrap();
     }
+}
+
+#[test]
+#[ignore = "requires a native WGPU adapter"]
+fn back_buffer_replaces_self_and_missing_images_only_after_copy() {
+    use nara_render_core::{RenderFramePacketError, gpu::WgpuRenderError};
+    use nara_render_host::OffscreenRunnerError;
+    let (mut app, packet) = fixture();
+    let world = app.world_mut().unwrap();
+    world.spawn(camera(packet, RED));
+    world.spawn(BackBufferCopy2d::default());
+    world.spawn(Sprite::from_color(Vec2::splat(20.), BLUE).with_sort_key(1));
+    let mut add = |texture, x| {
+        world
+            .spawn((
+                Sprite::from_image(texture, Vec2::splat(4.)).with_sort_key(2),
+                BackBufferSprite2d,
+                Transform::from_xy(x, 0.),
+            ))
+            .id()
+    };
+    let own = add(packet.image(), -3.);
+    add(RenderImage2d::allocate_handle().unwrap(), 3.);
+    let mut runner = start(app, packet);
+    let output = runner.step_frames(6, STEP).unwrap();
+    let pixels = runner.readback_primary(&output).unwrap();
+    for x in [-3., 3.] {
+        rgba_eq(at(&pixels, x, 0.), [255, 0, 0, 255], 1);
+    }
+    rgba_eq(at(&pixels, 0., 0.), [0, 0, 255, 255], 1);
+    drop(output);
+    edit(&mut runner, |world| {
+        world
+            .entity_mut(own)
+            .insert(Sprite::from_image(packet.image(), Vec2::splat(4.)).with_sort_key(-1));
+    });
+    assert!(matches!(
+        runner.step(STEP),
+        Err(OffscreenRunnerError::Gpu(WgpuRenderError::Frame(
+            RenderFramePacketError::TargetCycle { .. }
+        )))
+    ));
+}
+
+#[test]
+#[ignore = "requires a native WGPU adapter"]
+fn sprite_mask_writer_does_not_hide_or_stencil_a_tilemap_on_the_same_entity() {
+    use nara_render_2d::prelude::{
+        TileAtlasLayout, TileCell, TileCoord, TileIndex, TileSet, Tilemap,
+    };
+    let (mut app, packet) = fixture();
+    let world = app.world_mut().unwrap();
+    world.spawn(camera(packet, Color::BLACK));
+    let image = texture(world, &[[0, 255, 0, 255]]);
+    let set = TileSet::from_image(image, TileAtlasLayout::grid(Vec2::ONE, 1, 1));
+    let mut map = Tilemap::new(Vec2::splat(4.)).with_tileset(add_asset(world, set).unwrap());
+    map.set_cell(TileCoord::new(0, 0), TileCell::new(TileIndex(0)));
+    world.spawn((
+        map,
+        Sprite::from_color(Vec2::splat(2.), RED),
+        SpriteMask2d::default(),
+        Transform::from_xy(-2., -2.),
+    ));
+    world.spawn((
+        Sprite::from_color(Vec2::splat(12.), BLUE).with_sort_key(1),
+        SpriteMaskReceiver2d::default(),
+    ));
+    let mut runner = start(app, packet);
+    let frame = runner.step_frames(5, STEP).unwrap();
+    let pixels = runner.readback_primary(&frame).unwrap();
+    rgba_eq(at(&pixels, 0., 0.), [0, 255, 0, 255], 1);
+    rgba_eq(at(&pixels, -2., -2.), [0, 0, 255, 255], 1);
+    rgba_eq(at(&pixels, -4., -4.), [0, 0, 0, 255], 1);
+    runner.renderer_mut().check_errors().unwrap();
+    runner.finish().unwrap();
 }

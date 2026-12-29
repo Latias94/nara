@@ -34,9 +34,9 @@ fn fs_surface(input: MotionFullscreen) -> @location(0) vec2f {
 }
 
 @fragment
-fn fs_surface_msaa(input: MotionFullscreenMsaa, @builtin(sample_index) sample: u32) -> @location(0) vec2f {
+fn fs_surface_msaa(input: MotionFullscreenMsaa, @builtin(sample_index) sample: u32) -> @location(0) vec4f {
     let depth = textureLoad(depth_samples, vec2i(input.position.xy), i32(sample));
-    return background_velocity(input.ndc, depth);
+    return vec4f(background_velocity(input.ndc, depth), 0.0, 0.0);
 }
 
 @fragment

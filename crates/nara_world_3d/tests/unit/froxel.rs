@@ -5,14 +5,33 @@ use super::{
 use nara_core::{Aabb3d, Mat4, Vec3};
 use nara_render_3d::{EffectPsoView3d, RenderFeature3d};
 
+fn recipe_frame(world: &mut nara_ecs::World) -> nara_render_core::RenderFramePacket {
+    let camera = world.spawn_empty().id();
+    let mapping = nara_render_3d::CameraProjection::Orthographic {
+        zoom: 1.0,
+        height: 32.0,
+        near: 0.1,
+        far: 80.0,
+    }
+    .view_mapping(
+        Mat4::from_translation(Vec3::Z * 8.0),
+        nara_render_core::ViewportRect::new(0, 0, 32, 32).unwrap(),
+    )
+    .unwrap();
+    crate::gpu::test_frame(world, [(camera, mapping)])
+}
+
 #[test]
 fn recipes_deduplicate_shared_and_attachment_independent_pipelines() {
     let mut world = nara_ecs::World::new();
     let noise = crate::gpu::volume_noise::WorldVolumeNoise::default();
-    let fog = VolumetricFogFeature3d::with_noise(noise.clone());
-    let clouds = crate::VolumetricCloudsFeature3d::with_noise(noise);
+    let mut fog = VolumetricFogFeature3d::with_noise(noise.clone());
+    let mut clouds = crate::VolumetricCloudsFeature3d::with_noise(noise);
     world.spawn(crate::VolumetricFog3d::default());
     world.spawn(crate::VolumetricClouds3d::default());
+    let frame = recipe_frame(&mut world);
+    fog.extract(&world, &[&frame]);
+    clouds.extract(&world, &[&frame]);
     let mut keys = Vec::new();
     for sample_count in [1, 4, 1] {
         let view = EffectPsoView3d {
@@ -20,13 +39,14 @@ fn recipes_deduplicate_shared_and_attachment_independent_pipelines() {
             depth_format: Some(wgpu::TextureFormat::Depth32Float),
             sample_count,
         };
-        fog.collect_pso_recipes_for_world(&world, &view, &mut keys);
-        clouds.collect_pso_recipes_for_world(&world, &view, &mut keys);
+        fog.collect_pso_recipes(&view, &mut keys);
+        clouds.collect_pso_recipes(&view, &mut keys);
     }
     assert_eq!(keys.len(), 12);
-    let independent = crate::VolumetricCloudsFeature3d::default();
+    let mut independent = crate::VolumetricCloudsFeature3d::default();
     let view = keys.last().unwrap().view;
-    independent.collect_pso_recipes_for_world(&world, &view, &mut keys);
+    independent.extract(&world, &[&frame]);
+    independent.collect_pso_recipes(&view, &mut keys);
     assert_eq!(keys.len(), 14); // both independent compute recipes survive
     assert_eq!(
         clouds.pso_shader_fingerprint(),
@@ -161,19 +181,23 @@ fn world_recipes_require_active_media_and_match_linked_sources() {
     use nara_render_3d::EffectPsoOwnerId;
     use nara_scene::spatial::{GlobalTransform, InheritedVisibility};
     let mut world = nara_ecs::World::new();
-    let fog = VolumetricFogFeature3d::default();
-    let clouds = VolumetricCloudsFeature3d::default();
-    let water = WaterFeature3d::default();
+    let mut fog = VolumetricFogFeature3d::default();
+    let mut clouds = VolumetricCloudsFeature3d::default();
+    let mut water = WaterFeature3d::default();
     let view = EffectPsoView3d {
         color_format: wgpu::TextureFormat::Rgba16Float,
         depth_format: Some(wgpu::TextureFormat::Depth32Float),
         sample_count: 1,
     };
-    let collect = |world: &nara_ecs::World| {
+    let frame = recipe_frame(&mut world);
+    let mut collect = |world: &nara_ecs::World| {
+        fog.extract(world, &[&frame]);
+        clouds.extract(world, &[&frame]);
+        water.extract(world, &[&frame]);
         let mut keys = vec![];
-        fog.collect_pso_recipes_for_world(world, &view, &mut keys);
-        clouds.collect_pso_recipes_for_world(world, &view, &mut keys);
-        water.collect_pso_recipes_for_world(world, &view, &mut keys);
+        fog.collect_pso_recipes(&view, &mut keys);
+        clouds.collect_pso_recipes(&view, &mut keys);
+        water.collect_pso_recipes(&view, &mut keys);
         keys
     };
     assert!(collect(&world).is_empty());

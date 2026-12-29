@@ -110,14 +110,15 @@ impl SharedGpu {
 }
 
 static DEFAULT_GPU: OnceLock<SharedGpu> = OnceLock::new();
+static METAL_GPU: OnceLock<SharedGpu> = OnceLock::new();
 static VULKAN_GPU: OnceLock<SharedGpu> = OnceLock::new();
 
 pub(crate) fn shared_gpu(backends: Option<wgpu::Backends>) -> GpuContext {
     let descriptor = instance_descriptor(backends);
-    let pool = if descriptor.backends == wgpu::Backends::VULKAN {
-        &VULKAN_GPU
-    } else {
-        &DEFAULT_GPU
+    let pool = match descriptor.backends {
+        wgpu::Backends::METAL => &METAL_GPU,
+        wgpu::Backends::VULKAN => &VULKAN_GPU,
+        _ => &DEFAULT_GPU,
     };
     pool.get_or_init(|| request_shared_gpu(descriptor, None).unwrap())
         .context()

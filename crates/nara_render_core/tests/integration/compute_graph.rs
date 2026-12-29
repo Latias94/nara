@@ -343,7 +343,14 @@ fn vulkan_compute_retains_an_image_until_verified_consumer_completion() {
         append(&unproduced),
         Err(WgpuRenderError::StaleSubmission)
     ));
-    let foreign = crate::gpu::isolated_gpu(Some(wgpu::Backends::VULKAN), Default::default());
+    let foreign = crate::gpu::isolated_gpu(
+        Some(if cfg!(target_os = "macos") {
+            wgpu::Backends::METAL
+        } else {
+            wgpu::Backends::VULKAN
+        }),
+        Default::default(),
+    );
     let mut foreign_renderer = Renderer::new(foreign.clone());
     let (foreign_image, _) = render(&mut foreign_renderer, 1, Color::WHITE);
     assert!(matches!(
@@ -392,7 +399,14 @@ fn recreated_compute_particle_buffers_are_reported_once_on_the_owning_device() {
     use nara_render_core::RenderFrameBuilder;
 
     let gpu = vulkan_gpu();
-    let other_gpu = crate::gpu::isolated_gpu(Some(wgpu::Backends::VULKAN), Default::default());
+    let other_gpu = crate::gpu::isolated_gpu(
+        Some(if cfg!(target_os = "macos") {
+            wgpu::Backends::METAL
+        } else {
+            wgpu::Backends::VULKAN
+        }),
+        Default::default(),
+    );
     let world = World::new();
     let mut renderer = Renderer::new(gpu.clone());
     let mut other_renderer = Renderer::new(other_gpu.clone());
@@ -612,7 +626,14 @@ fn vulkan_ping_pong_passes_observe_previous_writes_in_an_existing_encoder() {
 #[ignore = "requires a native Vulkan adapter"]
 fn vulkan_rejects_invalid_bindings_writes_and_stale_epochs() {
     let gpu = vulkan_gpu();
-    let other_gpu = crate::gpu::isolated_gpu(Some(wgpu::Backends::VULKAN), Default::default());
+    let other_gpu = crate::gpu::isolated_gpu(
+        Some(if cfg!(target_os = "macos") {
+            wgpu::Backends::METAL
+        } else {
+            wgpu::Backends::VULKAN
+        }),
+        Default::default(),
+    );
     let data = storage(&gpu, 16);
     for (offset, bytes) in [(2, &[0; 4][..]), (0, &[0; 2][..]), (16, &[0; 4][..])] {
         assert!(matches!(
@@ -716,9 +737,20 @@ fn storage_binding(binding: u32, buffer: &ComputeBuffer, read_only: bool) -> Com
 }
 
 fn vulkan_gpu() -> GpuContext {
-    let gpu = crate::gpu::shared_gpu(Some(wgpu::Backends::VULKAN));
+    let gpu = crate::gpu::shared_gpu(Some(if cfg!(target_os = "macos") {
+        wgpu::Backends::METAL
+    } else {
+        wgpu::Backends::VULKAN
+    }));
     let info = gpu.adapter().get_info();
-    assert_eq!(info.backend, wgpu::Backend::Vulkan);
+    assert_eq!(
+        info.backend,
+        if cfg!(target_os = "macos") {
+            wgpu::Backend::Metal
+        } else {
+            wgpu::Backend::Vulkan
+        }
+    );
     eprintln!("Compute adapter: {} ({:?})", info.name, info.device_type);
     gpu
 }

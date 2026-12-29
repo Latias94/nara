@@ -718,7 +718,15 @@ fn vulkan_renders_all_procedural_meshes() {
     use nara_render_host::{OffscreenRunner, OffscreenRunnerConfig};
     use nara_scene::spatial::{SpatialPlugin, Transform};
 
-    let gpu = OffscreenRunner::request_gpu(Some(wgpu::Backends::VULKAN), None).unwrap();
+    let gpu = OffscreenRunner::request_gpu(
+        Some(if cfg!(target_os = "macos") {
+            wgpu::Backends::METAL
+        } else {
+            wgpu::Backends::VULKAN
+        }),
+        None,
+    )
+    .unwrap();
     let mut app = App::new();
     app.add_plugins((
         AssetPlugin,

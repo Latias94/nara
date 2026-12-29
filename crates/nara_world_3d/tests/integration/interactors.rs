@@ -196,7 +196,14 @@ mod native {
             adapter.name, adapter.backend
         );
         if std::env::var("WGPU_BACKEND").as_deref() == Ok("vulkan") {
-            assert_eq!(adapter.backend, wgpu::Backend::Vulkan);
+            assert_eq!(
+                adapter.backend,
+                if cfg!(target_os = "macos") {
+                    wgpu::Backend::Metal
+                } else {
+                    wgpu::Backend::Vulkan
+                }
+            );
         }
         let mut renderer = Renderer::new(gpu.clone());
         let mut pass = Gpu3dPass::default();

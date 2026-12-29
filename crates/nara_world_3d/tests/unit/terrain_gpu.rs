@@ -108,7 +108,15 @@ fn terrain_top_four_and_height_weights_match_scalar_reference() {
     };
     use nara_render_host::OffscreenRunner;
 
-    let gpu = OffscreenRunner::request_gpu(Some(wgpu::Backends::VULKAN), None).unwrap();
+    let gpu = OffscreenRunner::request_gpu(
+        Some(if cfg!(target_os = "macos") {
+            wgpu::Backends::METAL
+        } else {
+            wgpu::Backends::VULKAN
+        }),
+        None,
+    )
+    .unwrap();
     let source = format!(
         "{}\n{}",
         super::TERRAIN_3D(),
@@ -303,7 +311,11 @@ fn terrain_lighting_releases_bind_groups_when_the_cookie_atlas_is_replaced() {
 
     let gpu = GpuContext::request(
         wgpu::Instance::new(wgpu::InstanceDescriptor {
-            backends: wgpu::Backends::VULKAN,
+            backends: if cfg!(target_os = "macos") {
+                wgpu::Backends::METAL
+            } else {
+                wgpu::Backends::VULKAN
+            },
             ..wgpu::InstanceDescriptor::new_without_display_handle_from_env()
         }),
         None,

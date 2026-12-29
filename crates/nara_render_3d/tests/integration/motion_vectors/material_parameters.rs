@@ -117,6 +117,14 @@ fn dynamic_material_parameters_reuse_gpu_slots_and_replay_submitted_vertex_displ
             ));
             // Aborting a submission retires its transient attachments. Still check that
             // the material buffers and bind groups survive and replay the submitted pose.
+            // The rejected frame bypassed OffscreenRunner's normal submission wait.
+            nara_render_core::gpu::poll_gpu(
+                harness.runner.renderer().context(),
+                None,
+                Duration::from_secs(10),
+            )
+            .unwrap();
+            harness.runner.renderer_mut().poll_gpu().unwrap();
             harness.runner.warm_up_again(1);
         }
         harness.change(|world| {

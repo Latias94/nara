@@ -12,7 +12,7 @@ use nara_scene::spatial::Transform;
 use super::{HdrFrame, PIXEL_CENTER, Probe, TOLERANCE, assert_pixel, finish, rectangle, scene};
 
 #[test]
-#[ignore = "requires a native Vulkan adapter"]
+#[ignore = "requires a native WGPU adapter"]
 fn jfa_captures_a_thin_wall_in_the_texel_snapped_fringe() {
     let (mut app, image, _) = scene(Color::BLACK);
     let world = app.world_mut().unwrap();
@@ -51,7 +51,7 @@ fn jfa_captures_a_thin_wall_in_the_texel_snapped_fringe() {
 }
 
 #[test]
-#[ignore = "requires a native Vulkan adapter"]
+#[ignore = "requires a native WGPU adapter"]
 fn soft_shadow_aperture_overhang_queries_geometry_outside_the_field() {
     let (mut app, image, _) = scene(Color::BLACK);
     let world = app.world_mut().unwrap();
@@ -101,7 +101,7 @@ fn soft_shadow_aperture_overhang_queries_geometry_outside_the_field() {
 }
 
 #[test]
-#[ignore = "requires a native Vulkan adapter"]
+#[ignore = "requires a native WGPU adapter"]
 fn zero_length_snapped_jfa_ray_samples_the_starting_cell() {
     let (mut app, image, camera) = scene(Color::BLACK);
     let world = app.world_mut().unwrap();
@@ -146,7 +146,7 @@ fn zero_length_snapped_jfa_ray_samples_the_starting_cell() {
 }
 
 #[test]
-#[ignore = "requires a native Vulkan adapter"]
+#[ignore = "requires a native WGPU adapter"]
 fn rotated_singular_rect_and_tile_casters_cast_no_shadow() {
     let (mut app, image, _) = scene(Color::BLACK);
     let world = app.world_mut().unwrap();
@@ -185,7 +185,7 @@ fn rotated_singular_rect_and_tile_casters_cast_no_shadow() {
 }
 
 #[test]
-#[ignore = "requires a native Vulkan adapter"]
+#[ignore = "requires a native WGPU adapter"]
 fn extreme_camera_shear_uses_geometric_shadows_instead_of_aliasing_a_receiver() {
     use glam::{DAffine3, DMat3, DVec3};
     use nara_render_2d::lighting::{Lighting2d, LightingDefaults2d};
@@ -244,13 +244,13 @@ fn extreme_camera_shear_uses_geometric_shadows_instead_of_aliasing_a_receiver() 
 }
 
 #[test]
-#[ignore = "requires a native Vulkan adapter"]
+#[ignore = "requires a native WGPU adapter"]
 fn owner_exclusion_continues_through_overlapping_foreign_geometry() {
     selective_shadows(None);
 }
 
 #[test]
-#[ignore = "requires a native Vulkan adapter"]
+#[ignore = "requires a native WGPU adapter"]
 fn forced_no_compute_evaluates_hard_geometry_shadows_and_masks() {
     selective_shadows(Some(GpuFeatureTier::DownlevelNoCompute));
 }
@@ -452,7 +452,7 @@ fn selective_shadows(tier: Option<GpuFeatureTier>) {
 }
 
 #[test]
-#[ignore = "requires a native Vulkan adapter"]
+#[ignore = "requires a native WGPU adapter"]
 fn geometry_shadow_multiplies_rgb_transmittance_over_actual_thickness() {
     let (mut app, image, _) = scene(Color::BLACK);
     let point = Vec2::new(2.525, -0.025);
@@ -559,7 +559,7 @@ fn geometry_shadow_multiplies_rgb_transmittance_over_actual_thickness() {
 }
 
 #[test]
-#[ignore = "requires a native Vulkan adapter"]
+#[ignore = "requires a native WGPU adapter"]
 fn selective_soft_shadow_averages_five_aperture_rays_and_weights_mix() {
     let (mut app, image, _) = scene(Color::rgb(0.2, 0.2, 0.2));
     let world = app.world_mut().unwrap();

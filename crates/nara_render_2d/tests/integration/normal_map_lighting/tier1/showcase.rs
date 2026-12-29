@@ -30,7 +30,7 @@ const HEIGHT: u32 = 504;
 const VIEW_HEIGHT: f32 = 9.0;
 
 #[test]
-#[ignore = "requires a native Vulkan adapter"]
+#[ignore = "requires a native WGPU adapter"]
 fn workshop_showcase_gpu_readback() {
     let image = RenderImagePacket::new(
         RenderImage2d::allocate_handle().unwrap(),

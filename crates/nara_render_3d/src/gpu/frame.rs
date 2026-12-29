@@ -1,7 +1,6 @@
 use nara_render_core::gpu::GpuAllocationId;
 use std::{collections::HashMap, mem::size_of, num::NonZeroU64, ops::Range};
 
-use crate::gpu::bindings::{CachedBindingKey, binding_key};
 use bytemuck::{Pod, Zeroable};
 use nara_asset::image::{AddressMode, SamplerDescriptor};
 use nara_core::{Aabb3d, Affine3A, Mat4, Vec3, Vec4};
@@ -9,8 +8,8 @@ use nara_pbr_shader::{CLOUD_SHADOW_BINDING, WIND_NOISE_BINDING, WIND_SAMPLER_BIN
 use nara_render_core::{
     RenderViewId,
     gpu::{
-        RenderPassContext, WgpuRenderError, bind_group, binding, buffer_binding, sampler_binding,
-        texture_binding,
+        BindGroupKind, RenderPassContext, WgpuRenderError, binding, buffer_binding,
+        sampler_binding, texture_binding,
     },
 };
 use nara_scene::spatial::Frustum;
@@ -21,13 +20,12 @@ use super::{
     batch::ViewDraws,
     clusters::{ClusterGrid, ClusterLists},
     fog::froxel_lut_entry,
-    ibl::{IblBindings, IblCache},
+    ibl::{IblBindings, IblRenderer, ProbeBinding},
     lighting::{LightData, ViewLights},
     lightmap::LightmapCache,
     local_shadows::{AtlasLayout, LocalShadows, MAX_TILES, TileData},
     material::{ImageBindings, SurfaceData},
     pipeline::{PbrViewLayoutKey, PbrViewPass, Pipelines},
-    reflections::ProbeBinding,
     scene::{Background, Scene},
     shadows::CASCADE_COUNT,
 };
@@ -62,14 +60,38 @@ pub(super) struct PbrLightingBindings {
     pub(super) residency: [Option<GpuAllocationId>; 6],
 }
 
-pub(super) type PbrViewGroupKey = (
-    PbrViewLayoutKey,
-    Vec<(u32, CachedBindingKey)>,
-    [Option<GpuAllocationId>; 10],
-);
+// Main, lit, IBL, AO/cloud, motion, shading and wind bindings, respectively.
+struct ViewEntries<'a> {
+    entries: [wgpu::BindGroupEntry<'a>; 1 + 9 + 4 + 2 + 3 + 2 + 2],
+    len: usize,
+}
 
-#[derive(Default)]
-pub(super) struct PbrViewGroups(HashMap<PbrViewLayoutKey, wgpu::BindGroup>);
+impl<'a> ViewEntries<'a> {
+    fn new(main: wgpu::BindGroupEntry<'a>) -> Self {
+        Self {
+            entries: std::array::from_fn(|_| main.clone()),
+            len: 1,
+        }
+    }
+    fn push(&mut self, entry: wgpu::BindGroupEntry<'a>) {
+        self.entries[self.len] = entry;
+        self.len += 1;
+    }
+    fn extend<const N: usize>(&mut self, entries: [wgpu::BindGroupEntry<'a>; N]) {
+        for entry in entries {
+            self.push(entry);
+        }
+    }
+}
+
+// Use the same dense key space as the pipeline layouts. Per-pass scratch stays on the stack.
+pub(super) struct PbrViewGroups([Option<wgpu::BindGroup>; PbrViewLayoutKey::COUNT]);
+
+impl Default for PbrViewGroups {
+    fn default() -> Self {
+        Self([const { None }; PbrViewLayoutKey::COUNT])
+    }
+}
 
 impl PbrViewGroups {
     pub(super) fn prepare(
@@ -78,16 +100,17 @@ impl PbrViewGroups {
         mut create: impl FnMut(PbrViewLayoutKey) -> Result<wgpu::BindGroup, WgpuRenderError>,
     ) -> Result<(), WgpuRenderError> {
         for key in keys {
-            if let std::collections::hash_map::Entry::Vacant(entry) = self.0.entry(key) {
-                entry.insert(create(key)?);
+            let slot = &mut self.0[key.index()];
+            if slot.is_none() {
+                *slot = Some(create(key)?);
             }
         }
         Ok(())
     }
 
     pub(super) fn get(&self, key: PbrViewLayoutKey) -> Result<&wgpu::BindGroup, WgpuRenderError> {
-        self.0
-            .get(&key)
+        self.0[key.index()]
+            .as_ref()
             .ok_or(WgpuRenderError::InvalidTarget("missing 3D view bind group"))
     }
 }
@@ -196,6 +219,14 @@ impl ShadowCamera {
     }
 }
 
+impl decals::DecalScratch {
+    // Upload can trim this list to the remaining frame budget. Planning is
+    // a conservative bound even after packing drains the selected entries.
+    pub(super) fn has_clustered_decals(&self) -> bool {
+        !self.planned.is_empty()
+    }
+}
+
 impl FrameData {
     pub(super) fn upload<'a>(
         context: &mut RenderPassContext<'_>,
@@ -203,7 +234,7 @@ impl FrameData {
         (scene, lightmaps, ibl, decals): (
             &Scene,
             &LightmapCache,
-            &IblCache,
+            &mut IblRenderer,
             &[nara_render_data_3d::LitDecalItem3d],
         ),
         view_draws: &ViewDraws,
@@ -224,6 +255,7 @@ impl FrameData {
         let uniform_alignment = limits.min_uniform_buffer_offset_alignment as usize;
         let storage_alignment = limits.min_storage_buffer_offset_alignment as usize;
         let environments = scene.environments(context.device, Some(ibl));
+        let ready_probes = ibl.resolve_probes(context, environments)?;
         let empty_clusters = append(bytes, bytemuck::bytes_of(&0u32), storage_alignment)?;
         let empty_tiles = append_storage(bytes, bytemuck::bytes_of(&TileData::zeroed()), &limits)?;
 
@@ -328,8 +360,8 @@ impl FrameData {
             data.camera_world_origin = origin.extend(0.0).to_array();
             data.reflection_view[0] = view_index as u32;
             let view_mask = 1 << view_index;
-            let probes = environments
-                .ready_probes(ibl)
+            let probes = ready_probes
+                .clone()
                 .enumerate()
                 .filter(|(_, probe)| probe.views() & view_mask != 0);
             let has_lights = !local_lights.is_empty();
@@ -542,7 +574,7 @@ impl FrameData {
         ),
     ) -> Result<wgpu::BindGroup, WgpuRenderError> {
         let view = self.view_bindings(id)?;
-        let mut entries = vec![view.main.entry(0, &self.buffer)];
+        let mut entries = ViewEntries::new(view.main.entry(0, &self.buffer));
         let mut residency = [None; 10];
         let mut cloud_fallback = None;
         if key.lit() {
@@ -597,7 +629,7 @@ impl FrameData {
         id: RenderViewId,
         key: PbrViewLayoutKey,
     ) -> Result<wgpu::BindGroup, WgpuRenderError> {
-        let mut entries = vec![self.view_uniform_entry(id)?];
+        let mut entries = ViewEntries::new(self.view_uniform_entry(id)?);
         if key.pass == PbrViewPass::Shadow {
             entries.push(buffer_binding(
                 6,
@@ -614,7 +646,7 @@ impl FrameData {
         device: &wgpu::Device,
         pipelines: &Pipelines,
         key: PbrViewLayoutKey,
-        mut entries: Vec<wgpu::BindGroupEntry<'a>>,
+        mut entries: ViewEntries<'a>,
         mut residency: [Option<GpuAllocationId>; 10],
     ) -> wgpu::BindGroup {
         residency[0] = Some(self.buffer_residency);
@@ -622,36 +654,16 @@ impl FrameData {
             entries.extend(self.wind.entries());
             residency[1] = Some(self.wind.residency);
         }
-        let create = || {
-            bind_group(
-                device,
+        pipelines.view_groups.borrow_mut().group(
+            device,
+            pipelines.view_layout(key),
+            (
+                BindGroupKind::Other,
                 "nara_3d_pbr_view",
-                pipelines.view_layout(key),
-                &entries,
-            )
-        };
-        if !residency.iter().flatten().all(|id| id.is_live()) {
-            return create();
-        }
-        let resources = entries.iter().map(binding_key).collect();
-        let key = (key, resources, residency);
-        let frame = pipelines.view_group_frame;
-        let mut groups = pipelines.view_groups.borrow_mut();
-        if let Some((group, used)) = groups.get_mut(&key) {
-            *used = frame;
-            return group.clone();
-        }
-        if groups.len() == 128
-            && let Some(oldest) = groups
-                .iter()
-                .min_by_key(|(_, (_, used))| *used)
-                .map(|(key, _)| key.clone())
-        {
-            groups.remove(&oldest);
-        }
-        let group = create();
-        groups.insert(key, (group.clone(), frame));
-        group
+                &entries.entries[..entries.len],
+            ),
+            residency,
+        )
     }
 
     pub(super) fn sky_view(
@@ -811,6 +823,15 @@ pub(super) fn append_storage(
 pub(super) struct Binding {
     offset: u64,
     size: NonZeroU64,
+}
+
+impl<T> From<nara_render_core::gpu::FrameUploadSlice<T>> for Binding {
+    fn from(slice: nara_render_core::gpu::FrameUploadSlice<T>) -> Self {
+        Self {
+            offset: slice.offset,
+            size: slice.size,
+        }
+    }
 }
 
 impl Binding {

@@ -5,10 +5,30 @@ use nara_scene::spatial::Frustum;
 use super::*;
 
 #[test]
+fn cull_limits_require_reflected_compaction_storage() {
+    assert_eq!(CULL_WORKGROUP_BYTES, 544);
+    let supported = |bytes| {
+        let limits = wgpu::Limits {
+            max_compute_workgroup_storage_size: bytes,
+            ..Default::default()
+        };
+        CullLimits::new(
+            &limits,
+            wgpu::DownlevelFlags::all(),
+            DepthPyramid::USAGE,
+            false,
+        )
+        .is_some()
+    };
+    assert!(!supported(CULL_WORKGROUP_BYTES - 1));
+    assert!(supported(CULL_WORKGROUP_BYTES));
+}
+
+#[test]
 fn mode_resolves_against_device_limits_and_downlevel_capabilities() {
     let mut limits = wgpu::Limits::default();
     let flags = wgpu::DownlevelFlags::all();
-    let supported = CullLimits::new(&limits, flags, DepthPyramid::USAGE);
+    let supported = CullLimits::new(&limits, flags, DepthPyramid::USAGE, false);
     assert_eq!(
         active_mode(GpuDrivenConfig::default().mode, supported),
         GpuDrivenMode::Indirect
@@ -25,17 +45,18 @@ fn mode_resolves_against_device_limits_and_downlevel_capabilities() {
         &limits,
         flags - wgpu::DownlevelFlags::COMPUTE_SHADERS,
         DepthPyramid::USAGE,
+        false,
     );
     assert_eq!(
         active_mode(GpuDrivenMode::Indirect, no_compute),
         GpuDrivenMode::CpuDirect
     );
-    assert!(CullLimits::new(&limits, flags, wgpu::TextureUsages::TEXTURE_BINDING).is_none());
+    assert!(CullLimits::new(&limits, flags, wgpu::TextureUsages::TEXTURE_BINDING, false).is_none());
     limits.max_bind_groups_plus_vertex_buffers = 4;
     assert_eq!(
         active_mode(
             GpuDrivenMode::Indirect,
-            CullLimits::new(&limits, flags, DepthPyramid::USAGE)
+            CullLimits::new(&limits, flags, DepthPyramid::USAGE, false)
         ),
         GpuDrivenMode::CpuDirect
     );
@@ -43,7 +64,7 @@ fn mode_resolves_against_device_limits_and_downlevel_capabilities() {
     assert_eq!(
         active_mode(
             GpuDrivenMode::Indirect,
-            CullLimits::new(&limits, flags, DepthPyramid::USAGE)
+            CullLimits::new(&limits, flags, DepthPyramid::USAGE, false)
         ),
         GpuDrivenMode::Indirect
     );
@@ -51,7 +72,7 @@ fn mode_resolves_against_device_limits_and_downlevel_capabilities() {
     assert_eq!(
         active_mode(
             GpuDrivenMode::Auto,
-            CullLimits::new(&limits, flags, DepthPyramid::USAGE)
+            CullLimits::new(&limits, flags, DepthPyramid::USAGE, false)
         ),
         GpuDrivenMode::CpuDirect
     );
@@ -59,7 +80,7 @@ fn mode_resolves_against_device_limits_and_downlevel_capabilities() {
     assert_eq!(
         active_mode(
             GpuDrivenMode::Auto,
-            CullLimits::new(&limits, flags, DepthPyramid::USAGE)
+            CullLimits::new(&limits, flags, DepthPyramid::USAGE, false)
         ),
         GpuDrivenMode::Indirect
     );
@@ -67,7 +88,7 @@ fn mode_resolves_against_device_limits_and_downlevel_capabilities() {
     assert_eq!(
         active_mode(
             GpuDrivenMode::Indirect,
-            CullLimits::new(&limits, flags, DepthPyramid::USAGE)
+            CullLimits::new(&limits, flags, DepthPyramid::USAGE, false)
         ),
         GpuDrivenMode::CpuDirect
     );
@@ -75,7 +96,7 @@ fn mode_resolves_against_device_limits_and_downlevel_capabilities() {
     assert_eq!(
         active_mode(
             GpuDrivenMode::Indirect,
-            CullLimits::new(&limits, flags, DepthPyramid::USAGE)
+            CullLimits::new(&limits, flags, DepthPyramid::USAGE, false)
         ),
         GpuDrivenMode::Indirect
     );
@@ -590,7 +611,7 @@ fn frustum_and_reverse_z_bounds_are_conservative_at_clip_edges() {
 
 #[test]
 fn webgpu_core_gpu_lod_shader_validates() {
-    let source = crate::shader::builtin::PBR_CULL();
+    let source = crate::shader::builtin::culling::PBR_CULL();
     let module = naga::front::wgsl::parse_str(source)
         .unwrap_or_else(|e| panic!("{}", e.emit_to_string(source)));
     naga::valid::Validator::new(

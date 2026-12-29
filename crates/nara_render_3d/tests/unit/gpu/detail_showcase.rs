@@ -157,9 +157,24 @@ fn layers() -> [DetailLayer3d; 3] {
 #[test]
 #[ignore = "requires a native Vulkan adapter"]
 fn detail_showcase_and_zero_mask_identity() {
-    let gpu = OffscreenRunner::request_gpu(Some(wgpu::Backends::VULKAN), None).unwrap();
+    let gpu = OffscreenRunner::request_gpu(
+        Some(if cfg!(target_os = "macos") {
+            wgpu::Backends::METAL
+        } else {
+            wgpu::Backends::VULKAN
+        }),
+        None,
+    )
+    .unwrap();
     let info = gpu.adapter().get_info();
-    assert_eq!(info.backend, wgpu::Backend::Vulkan);
+    assert_eq!(
+        info.backend,
+        if cfg!(target_os = "macos") {
+            wgpu::Backend::Metal
+        } else {
+            wgpu::Backend::Vulkan
+        }
+    );
     eprintln!("Vulkan adapter {}", info.name);
     let mut renderer = Renderer::new(gpu.clone());
     renderer

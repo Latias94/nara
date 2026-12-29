@@ -489,7 +489,14 @@ fn image_environment_supplies_the_sky_and_ibl_for_every_slot_kind() {
         None,
     )
     .unwrap();
-    assert_eq!(gpu.adapter().get_info().backend, wgpu::Backend::Vulkan);
+    assert_eq!(
+        gpu.adapter().get_info().backend,
+        if cfg!(target_os = "macos") {
+            wgpu::Backend::Metal
+        } else {
+            wgpu::Backend::Vulkan
+        }
+    );
     let mut renderer = Renderer::new(gpu.clone());
     renderer
         .passes_mut()

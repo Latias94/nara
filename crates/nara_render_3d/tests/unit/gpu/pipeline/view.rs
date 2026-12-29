@@ -241,3 +241,31 @@ fn raster_preflight_matches_stock_stage_visibility_without_requiring_compute() {
         ));
     }
 }
+
+#[test]
+fn every_view_layout_has_a_unique_inline_bind_group_slot() {
+    use PbrViewPass::*;
+    let mut slots = [false; PbrViewLayoutKey::COUNT];
+    for pass in [
+        Lit,
+        Unlit,
+        Transmission,
+        Depth,
+        TransmissionMotion,
+        LitMotion,
+        UnlitMotion,
+        Motion,
+        Shadow,
+    ] {
+        for cloud in [false, true] {
+            for wind in [false, true] {
+                let key = PbrViewLayoutKey::new(pass, cloud, wind);
+                assert!(
+                    !std::mem::replace(&mut slots[key.index()], true),
+                    "duplicate slot for {key:?}"
+                );
+            }
+        }
+    }
+    assert!(slots.into_iter().all(|used| used));
+}

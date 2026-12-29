@@ -797,8 +797,10 @@ fn simultaneous_lod_draws_keep_descriptor_shader_and_parameter_identity() {
     }
     assert_eq!(ids.len(), 2);
     assert_eq!(table.draws.iter().filter(|d| d.dithered).count(), 2);
-    let mut scene = crate::gpu::scene::Scene::default();
+    let mut scene = crate::gpu::scene::SceneWorld::default();
     scene.instances = table;
+    let target = Default::default();
+    let scene = scene.view(&target);
     let mut requests = crate::gpu::MaterialRequests::default();
     requests.begin();
     for index in 0..scene.instances.draws.len() {
