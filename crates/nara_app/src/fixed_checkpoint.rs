@@ -551,12 +551,24 @@ impl App {
             return Err(FixedTimeError::ZeroStep.into());
         }
         self.start()?;
+        if !self.fixed_tick_admitted() {
+            return self.blocked_fixed_outcome();
+        }
         self.world.insert_resource(FixedSimulation(()));
         let result = self.drive_simulation_ticks(delta, steps);
         self.world.remove_resource::<FixedSimulation>();
         result.map_err(|error| {
             AppRunError::managed_runtime_fault(&self.reporter.record(RuntimeFault::app(error)))
         })
+    }
+
+    pub(super) fn blocked_fixed_outcome(&mut self) -> Result<AppFrameOutcome, AppRunError> {
+        let mut clock = *time::get::<FixedTime>(&self.world)?;
+        let mut status = clock.finish_simulation(time::get::<RealTime>(&self.world)?.frame);
+        status.fixed_steps = 0;
+        status.simulation_paused = true;
+        *time::get_mut::<crate::RuntimeFrameStatus>(&mut self.world)? = status;
+        Ok(AppFrameOutcome { exit: None, status })
     }
 
     fn drive_simulation_ticks(
@@ -572,8 +584,13 @@ impl App {
         #[cfg(feature = "telemetry")]
         crate::RuntimeTelemetry::open_fixed(&mut self.world);
         let host_exit = std::mem::take(&mut *time::get_mut::<AppExitRequests>(&mut self.world)?);
+        let mut blocked = false;
         let result = (|| {
             for _ in 0..steps.get() {
+                if !self.fixed_tick_admitted() {
+                    blocked = true;
+                    break;
+                }
                 self.run_fixed_tick(|world| {
                     fixed.advance_tick(delta);
                     *time::get_mut::<FixedTime>(world)? = fixed;
@@ -592,7 +609,8 @@ impl App {
             .world
             .get_resource_mut::<AppExitRequests>()
             .and_then(|mut resource| std::mem::replace(&mut *resource, host_exit).requested());
-        let status = fixed.finish_simulation(frame);
+        let mut status = fixed.finish_simulation(frame);
+        status.simulation_paused = blocked;
         #[cfg(feature = "telemetry")]
         crate::RuntimeTelemetry::finish(&mut self.world, started_at);
         *time::get_mut::<FixedTime>(&mut self.world)? = fixed;

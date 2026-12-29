@@ -115,6 +115,8 @@ fn a_redundant_local_checkpoint_still_observes_external_updates() {
 struct InspectFault {
     backend: MemorySaveBackend,
     blocked: Arc<AtomicBool>,
+    inspections: Arc<std::sync::atomic::AtomicUsize>,
+    abort_load: Arc<AtomicBool>,
 }
 
 impl SaveBackend for InspectFault {
@@ -126,6 +128,9 @@ impl SaveBackend for InspectFault {
         &'a self,
         key: &'a SaveSlotKey,
     ) -> SaveFuture<'a, Result<Option<LoadedSaveSlot>, SaveError>> {
+        if self.abort_load.load(Ordering::Relaxed) {
+            return Box::pin(async { Err(SaveError::Aborted) });
+        }
         self.backend.load_slot(key)
     }
 
@@ -141,6 +146,7 @@ impl SaveBackend for InspectFault {
         key: &'a SaveSlotKey,
         id: SaveOperationId,
     ) -> SaveFuture<'a, Result<Option<SaveCommitReceipt>, SaveError>> {
+        self.inspections.fetch_add(1, Ordering::Relaxed);
         if self.blocked.load(Ordering::Relaxed) {
             Box::pin(async { Err(SaveError::Aborted) })
         } else {
@@ -158,6 +164,8 @@ fn flush_reconciles_a_lost_receipt_before_the_waiting_checkpoint() {
         SaveStore::with_backend(InspectFault {
             backend: backend.clone(),
             blocked: blocked.clone(),
+            inspections: Default::default(),
+            abort_load: Default::default(),
         }),
     );
     backend
@@ -185,6 +193,8 @@ fn a_recovered_receipt_does_not_mask_a_newer_snapshot() {
         SaveStore::with_backend(InspectFault {
             backend: backend.clone(),
             blocked: blocked.clone(),
+            inspections: Default::default(),
+            abort_load: Default::default(),
         }),
     );
     backend
@@ -223,6 +233,8 @@ fn desktop_recovers_after_an_indeterminate_receipt_is_evicted() {
         SaveStore::with_backend(InspectFault {
             backend: backend.clone(),
             blocked: blocked.clone(),
+            inspections: Default::default(),
+            abort_load: Default::default(),
         }),
     );
     backend

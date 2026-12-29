@@ -61,6 +61,12 @@ impl Plugin for AiPlugin {
                     .before(FixedSimSet::GameplayIntent),
             )?
             .add_systems(CoreStage::FixedUpdate, fixed.in_set(AiSet))?;
+        // Earlier fixed systems can spawn agents, so reserve for the configured roster.
+        app.add_fixed_tick_gate(|world| {
+            world
+                .get_resource::<AiRuntime>()
+                .is_none_or(|rt| rt.reserve_delivery(rt.kernel.config().max_agents).is_ok())
+        });
         #[cfg(feature = "cooked")]
         if app.world().contains_resource::<nara_asset::AssetServer>() {
             nara_asset::AssetAppExt::register_asset_loader(app, AiBundleLoader::default())?;
@@ -113,7 +119,6 @@ fn fixed(
         if let Some(e) = rt.fault() {
             return Err(e.clone());
         }
-        rt.reserve_delivery(agents.iter().len())?;
         rt.reserve_snapshot()?;
         rt.sync_agents(agents.iter().copied())?;
         // Only the ECS bridge owns the despawn race. Direct admission stays strict.
@@ -135,9 +140,7 @@ fn fixed(
                     *overlay = Default::default();
                 }
             }
-            if e != AiError::DeferredCapacity {
-                rt.fault = Some(e.clone());
-            }
+            rt.fault = Some(e.clone());
             // Bevy defaults From<Error> to Panic. GuardedSystem records Error severity.
             return Err(BevyError::error(e));
         }
@@ -158,6 +161,12 @@ impl FixedCheckpoint for AiAgent {
 }
 impl FixedResourceCheckpoint for AiRuntime {
     const KEY: &'static str = "nara.ai.runtime.v1";
+    fn restored_absence(world: &mut World) {
+        invalidate_projections(world);
+    }
+    fn optional() -> bool {
+        true
+    }
     fn encode(&self, _: &World, out: &mut FixedBytes<'_>) {
         match self.checkpoint() {
             Ok(lease) => out.bytes(&lease.simulation_digest()),

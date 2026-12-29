@@ -1,6 +1,6 @@
 use crate::{
     NetError,
-    participant::{AuthorityDomain, SettledHostEffect, SettlementHook},
+    participant::{AuthorityDomain, SettledHostEffect, SettlementHook, is_reserved_effect_source},
     timeline::settled_to_nara_tick,
 };
 use nara_app::SettlementBoundary;
@@ -24,7 +24,7 @@ pub struct SettlementCoordinator {
     hooks: Vec<Box<dyn SettlementHook>>,
     delivered: u64,
     pending: Option<Batch>,
-    generation: u64,
+    generation: Option<u64>,
 }
 impl SettlementCoordinator {
     pub fn new(domain: AuthorityDomain, delivered: u64) -> Self {
@@ -33,11 +33,13 @@ impl SettlementCoordinator {
             delivered,
             hooks: vec![],
             pending: None,
-            generation: 0,
+            generation: Some(0),
         }
     }
     pub fn register(&mut self, hook: Box<dyn SettlementHook>) -> Result<(), NetError> {
-        if hook.source().is_empty()
+        if hook.id().is_empty()
+            || hook.source().is_empty()
+            || is_reserved_effect_source(hook.source())
             || self.pending.is_some()
             || self
                 .hooks
@@ -73,7 +75,10 @@ impl SettlementCoordinator {
     }
     pub(super) fn install_watermark(&mut self, through: u64) {
         self.delivered = through;
-        self.generation = u64::MAX;
+        self.invalidate_restore_generation();
+    }
+    pub(super) fn invalidate_restore_generation(&mut self) {
+        self.generation = None;
     }
     pub fn delivered_through(&self) -> u64 {
         self.delivered
@@ -86,11 +91,11 @@ impl SettlementCoordinator {
         world: &mut World,
         generation: u64,
     ) -> Result<(), NetError> {
-        if generation != self.generation {
+        if Some(generation) != self.generation {
             for h in &self.hooks {
                 h.reconcile_after_restore(world, generation)?
             }
-            self.generation = generation
+            self.generation = Some(generation);
         }
         Ok(())
     }

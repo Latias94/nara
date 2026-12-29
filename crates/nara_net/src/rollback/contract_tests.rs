@@ -166,6 +166,13 @@ fn failed_capture_returns_every_temporary_slot_and_preflight_precedes_restore() 
     mode.store(3, Ordering::Relaxed);
     assert!(sim.restore(slot.as_ref().unwrap()).is_err());
     assert!(sim.is_tainted());
+    assert!(!sim.runner().coverage_audit().is_same_world_ready());
+    assert!(
+        !sim.runner()
+            .audit_rollback_plan()
+            .to_string()
+            .contains("Runner ready = true")
+    );
     assert!(sim.capture(&mut None).is_err());
     assert!(sim.step(BeforeFrame(0), &[]).is_err());
     assert!(sim.state_digest().is_err());
@@ -372,4 +379,69 @@ fn retiring_preflight_failure_keeps_the_published_world() {
     assert_eq!(sim.state_digest().unwrap(), digest);
     assert_eq!(sim.restore_generation(), 1);
     sim.recycle_slot(&mut slot);
+}
+
+#[test]
+fn framework_exit_source_is_reserved_at_both_settlement_registration_points() {
+    use crate::participant::{SettledHostEffect, SettlementHook};
+    struct Exit;
+    impl SettlementHook for Exit {
+        fn id(&self) -> &'static str {
+            "custom"
+        }
+        fn source(&self) -> &'static str {
+            "nara.exit"
+        }
+        fn settle(
+            &self,
+            _: &mut World,
+            _: u64,
+            _: u64,
+            _: AuthorityDomain,
+        ) -> Result<Vec<SettledHostEffect>, NetError> {
+            unreachable!()
+        }
+    }
+    assert!(runner().unwrap().register_settlement(Exit).is_err());
+    let mut coordinator =
+        crate::rooms::SettlementCoordinator::new(AuthorityDomain::ArenaCommitted, 0);
+    assert!(coordinator.register(Box::new(Exit)).is_err());
+}
+
+#[test]
+fn closed_tick_gate_preserves_messages_and_boundary_for_retry() {
+    #[derive(nara_ecs::Resource)]
+    struct Closed;
+    let mut sim = portable();
+    let app = sim.runner_mut().app_mut();
+    app.add_fixed_tick_gate(|world| !world.contains_resource::<Closed>());
+    app.insert_resource(Closed).unwrap();
+    sim.queue_fixed_message(Command(53)).unwrap();
+    let input = sim.local_frame(Default::default()).unwrap();
+    assert!(matches!(
+        sim.step(BeforeFrame(0), std::slice::from_ref(&input)),
+        Err(NetError::FixedTickBlocked)
+    ));
+    assert_eq!(sim.tick().unwrap(), BeforeFrame(0));
+    assert!(
+        sim.runner()
+            .app()
+            .world()
+            .resource::<Messages<Command>>()
+            .is_empty()
+    );
+    sim.runner_mut()
+        .app_mut()
+        .world_mut()
+        .unwrap()
+        .remove_resource::<Closed>();
+    sim.step(BeforeFrame(0), &[input]).unwrap();
+    let commands = sim
+        .runner()
+        .app()
+        .world()
+        .resource::<FixedEventLog<Command>>()
+        .at(1);
+    assert_eq!(commands.len(), 1);
+    assert_eq!(commands[0].0, 53);
 }

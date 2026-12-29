@@ -12,6 +12,11 @@ fn channel_brain(
     targeted: bool,
     channels: u8,
 ) -> Arc<CompiledBrain<'static>> {
+    policy_brain(&vec![delivery; channels.into()], targeted)
+}
+fn policy_brain(policies: &[ActionDeliveryPolicy], targeted: bool) -> Arc<CompiledBrain<'static>> {
+    let channels = policies.len() as u8;
+    let delivery = policies[0];
     let action = ActionDef {
         id: ActionId(0),
         channel: ChannelId(0),
@@ -50,6 +55,7 @@ fn channel_brain(
                 .map(|i| ActionDef {
                     id: ActionId(i.into()),
                     channel: ChannelId(i),
+                    delivery: policies[i as usize],
                     ..action
                 })
                 .collect(),
@@ -171,6 +177,7 @@ fn abandoned_callback_is_rejected_on_exact_execution_reuse() {
     step(&mut r, 0);
     assert_eq!(r.kernel().committed_slots()[0].key, key);
     assert_ne!(r.callback(key).unwrap(), old);
+    assert!(!r.effects().is_empty());
     let mut inputs = AiInputs::default();
     inputs.feedback.push((old, TaskStatus::Success));
     assert_eq!(
@@ -178,6 +185,8 @@ fn abandoned_callback_is_rejected_on_exact_execution_reuse() {
             .unwrap_err(),
         AiError::StaleCallback
     );
+    assert!(r.effects().is_empty());
+    step(&mut r, 1);
 }
 #[test]
 fn effect_delivery_replay_and_inclusive_settlement() {
@@ -1866,4 +1875,133 @@ fn deferred_anchors_share_history_and_prune_by_tick() {
         }
         assert_eq!(queue.digest(), rebuilt.digest());
     }
+}
+
+#[test]
+fn empty_ai_world_round_trips_and_hashes_resource_presence() {
+    use nara_app::{App, FixedBytes};
+    let digest = |app: &App| {
+        let mut out = FixedBytes::new(&|_| None);
+        app.encode_fixed_checkpoints(&[], &mut out);
+        out.try_finish().unwrap()
+    };
+    let mut app = App::new();
+    app.add_plugin(AiPlugin).unwrap();
+    let empty = app.capture_fixed_timeline().unwrap();
+    let before = digest(&app);
+    app.restore_fixed_timeline(&empty).unwrap();
+    app.insert_resource(simple()).unwrap();
+    let present = app.capture_fixed_timeline().unwrap();
+    assert_ne!(before, digest(&app));
+    app.restore_fixed_timeline(&empty).unwrap();
+    assert!(!app.world().contains_resource::<AiRuntime>());
+    assert_eq!(before, digest(&app));
+    assert!(app.restore_fixed_timeline(&present).is_err());
+    assert!(!app.rollback_admission().world_tainted);
+}
+
+fn limited(policies: &[ActionDeliveryPolicy], limit: usize) -> Result<AiRuntime, AiError> {
+    let brain = policy_brain(policies, false);
+    let cfg = KernelConfig::for_brain(&brain, 1, 8);
+    AiRuntime::with_deferred_limit(brain, cfg, 1, 8, limit)
+}
+#[test]
+fn only_channels_with_deferred_enters_reserve_tail_capacity() {
+    use ActionDeliveryPolicy::{Continuous, DeferredUntilSettlement as Deferred};
+    let mut continuous = limited(&[Continuous, Continuous], 0).unwrap();
+    continuous.sync_agents([agent(1)]).unwrap();
+    step(&mut continuous, 1);
+    assert_eq!(continuous.effects().len(), 2);
+    assert!(matches!(
+        limited(&[Deferred, Deferred], 1),
+        Err(AiError::InvalidConfiguration)
+    ));
+    let mut rt = limited(&[Continuous, Deferred], 1).unwrap();
+    rt.sync_agents([agent(1)]).unwrap();
+    step(&mut rt, 1);
+    assert_eq!(rt.effects().len(), 1);
+    assert_eq!(rt.pending_deferred_effects(), 1);
+    assert_eq!(
+        rt.step(Tick(2), &AiReadView::default(), &mut AiInputs::default())
+            .unwrap_err(),
+        AiError::DeferredCapacity
+    );
+    assert!(rt.effects().is_empty());
+    assert!(rt.fault().is_none());
+    rt.settle_and_publish(Tick(1)).unwrap();
+    step(&mut rt, 2);
+}
+#[test]
+fn pool_preflight_failure_clears_previous_effects_and_is_retryable() {
+    let mut rt = runtime(1, 2, ActionDeliveryPolicy::Continuous);
+    let pin = rt.checkpoint().unwrap();
+    rt.sync_agents([agent(1)]).unwrap();
+    step(&mut rt, 1);
+    let current = rt.checkpoint().unwrap();
+    assert!(!rt.effects().is_empty());
+    assert_eq!(
+        rt.step(Tick(2), &AiReadView::default(), &mut AiInputs::default())
+            .unwrap_err(),
+        AiError::SnapshotPoolExhausted
+    );
+    assert!(rt.effects().is_empty());
+    assert!(rt.fault().is_none());
+    drop((pin, current));
+    step(&mut rt, 2);
+}
+#[test]
+fn app_pauses_before_fixed_systems_and_resumes_at_exact_tick_after_settlement() {
+    use nara_app::App;
+    use std::sync::atomic::{AtomicUsize, Ordering};
+    let calls = Arc::new(AtomicUsize::new(0));
+    let counter = calls.clone();
+    let mut app = App::new();
+    app.add_plugin(AiPlugin).unwrap();
+    app.add_systems(nara_app::FixedPreStep, move || {
+        counter.fetch_add(1, Ordering::Relaxed);
+    })
+    .unwrap();
+    app.insert_resource(limited(&[ActionDeliveryPolicy::DeferredUntilSettlement], 1).unwrap())
+        .unwrap();
+    app.world_mut().unwrap().spawn(agent(1));
+    let dt = std::time::Duration::from_millis(16);
+    let first = app
+        .step_fixed_batch(dt, std::num::NonZeroU32::new(2).unwrap())
+        .unwrap();
+    assert_eq!(first.status.fixed_steps, 1);
+    assert!(first.status.simulation_paused);
+    for _ in 0..2 {
+        let blocked = app.step_fixed(dt).unwrap();
+        assert!(blocked.status.simulation_paused);
+        assert_eq!(blocked.status.fixed_steps, 0);
+        assert_eq!(app.capture_fixed_clock().unwrap().time().tick(), 1);
+        assert_eq!(calls.load(Ordering::Relaxed), 1);
+    }
+    assert_eq!(
+        app.world_mut()
+            .unwrap()
+            .resource_mut::<AiRuntime>()
+            .settle_and_publish(Tick(1))
+            .unwrap()
+            .len(),
+        1
+    );
+    assert_eq!(app.step_fixed(dt).unwrap().status.fixed_steps, 1);
+    assert_eq!(app.capture_fixed_clock().unwrap().time().tick(), 2);
+    assert_eq!(calls.load(Ordering::Relaxed), 2);
+}
+#[test]
+fn portable_restore_rejects_checksummed_deferred_tick_beyond_core() {
+    let mut rt = runtime(1, 8, ActionDeliveryPolicy::DeferredUntilSettlement);
+    rt.sync_agents([agent(1)]).unwrap();
+    step(&mut rt, 1);
+    let mut edge = *rt.delivery.deferred.iter().next().unwrap();
+    edge.tick = Tick(5);
+    rt.delivery.deferred = Default::default();
+    rt.delivery.deferred.append(&[edge]).unwrap();
+    let bad = AiSnapshot::capture(&rt).unwrap();
+    let mut target = runtime(1, 8, ActionDeliveryPolicy::DeferredUntilSettlement);
+    let before = target.checkpoint().unwrap();
+    assert_eq!(bad.restore(&mut target), Err(AiError::InvalidSnapshot));
+    assert!(Arc::ptr_eq(&before, &target.checkpoint().unwrap()));
 }

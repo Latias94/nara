@@ -145,6 +145,7 @@ pub struct RollbackWorldRunner {
     required: HashMap<TypeId, &'static str>,
     restore_incomplete: bool,
     pub(super) portable_keys: HashSet<&'static str>,
+    pub(super) portable_covered_keys: HashSet<&'static str>,
     states: HashSet<TypeId>,
     pub(super) messages: HashSet<TypeId>,
 }
@@ -210,6 +211,7 @@ impl RollbackWorldRunner {
             required: Default::default(),
             restore_incomplete: false,
             portable_keys: Default::default(),
+            portable_covered_keys: Default::default(),
             states: Default::default(),
             messages: Default::default(),
         };
@@ -592,6 +594,9 @@ impl RollbackWorldRunner {
         replay_buffer_clear: Option<bool>,
     ) -> Result<AppFrameOutcome, NetError> {
         self.validate_checkpoint_resources()?;
+        if !self.app.fixed_tick_admitted() {
+            return Err(NetError::FixedTickBlocked);
+        }
         let tick = next_nara_tick(self.tick()?)?;
         let input = FixedInputOverride::new(tick, actions)?;
         let input = if let Some(clear) = replay_buffer_clear {
@@ -611,6 +616,9 @@ impl RollbackWorldRunner {
             world.insert_resource(previous);
         }
         let outcome = result.map_err(Box::new)?;
+        if outcome.status.fixed_steps == 0 {
+            return Err(NetError::FixedTickBlocked);
+        }
         self.validate_checkpoint_resources()?;
         Ok(outcome)
     }
@@ -1018,16 +1026,39 @@ impl RollbackWorldRunner {
         p: impl PortableParticipant,
     ) -> Result<&mut Self, NetError> {
         let id = p.section_id();
-        if id.is_empty() || id.len() > 255 || self.portable.contains_key(id) {
+        let extra = p.covered_checkpoint_keys();
+        let mut declared = HashSet::new();
+        if id.is_empty()
+            || id.len() > 255
+            || self.portable.contains_key(id)
+            || self.portable_covered_keys.contains(id)
+            || extra.iter().any(|key| {
+                key.is_empty()
+                    || *key == id
+                    || !declared.insert(*key)
+                    || self.portable.contains_key(key)
+                    || self.portable_covered_keys.contains(key)
+                    || !self.app.fixed_checkpoint_keys().any(|k| k == *key)
+            })
+        {
             return Err(NetError::InvalidConfig(
                 "duplicate or invalid portable section",
             ));
         }
+        self.portable_covered_keys.extend(extra.iter().copied());
         self.portable.insert(id, Box::new(p));
         Ok(self)
     }
     pub fn register_settlement(&mut self, h: impl SettlementHook) -> Result<&mut Self, NetError> {
-        if h.id().is_empty() || self.hooks.contains_key(h.id()) {
+        if h.id().is_empty()
+            || self.hooks.contains_key(h.id())
+            || h.source().is_empty()
+            || crate::participant::is_reserved_effect_source(h.source())
+            || self
+                .hooks
+                .values()
+                .any(|other| other.source() == h.source())
+        {
             return Err(NetError::InvalidConfig("duplicate settlement hook"));
         }
         self.hooks.insert(h.id(), Box::new(h));
@@ -1058,7 +1089,9 @@ impl RollbackWorldRunner {
                 .iter()
                 .copied()
                 .chain(self.app.fixed_checkpoint_keys())
-                .filter(|id| !self.portable.contains_key(id))
+                .filter(|id| {
+                    !self.portable.contains_key(id) && !self.portable_covered_keys.contains(id)
+                })
                 .collect(),
         };
         for (id, name) in &self.required {

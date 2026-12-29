@@ -23,6 +23,7 @@ struct DesktopWork<T, B> {
     pending: Arc<Mutex<Option<Session<T, B>>>>,
     task: Task<Option<Completed<T, B>>>,
     may_write: bool,
+    write_request: bool,
 }
 
 /// A typed checkpoint slot driven asynchronously on the I/O task pool so desktop gameplay
@@ -44,8 +45,8 @@ pub struct DesktopSaveSlot<T, B = FileSaveBackend> {
     pub(super) view: SaveView<T>,
     task: Option<DesktopWork<T, B>>,
     pub(super) idle: Option<Session<T, B>>,
-    queued: Option<(Option<T>, u64)>,
-    retry_in: Duration,
+    pub(super) queued: Option<(Option<T>, u64)>,
+    pub(super) retry_in: Duration,
 }
 
 impl<T: Schema> DesktopSaveSlot<T> {
@@ -115,11 +116,13 @@ impl<T: Schema, B: SaveBackend + Send + Sync + 'static> DesktopSaveSlot<T, B> {
                 return;
             };
             let (session, result) = completed.expect("worker owns session");
+            let write_request = work.write_request
+                || self.queued.is_some() && !session.store.backend().capabilities().writable;
             if let Err(error) = self.finish_result(session, result)
+                && write_request
                 && matches!(self.request_state(), SaveRequestState::Rejected(_))
-                && self.queued.is_none()
             {
-                self.unreported_rejection = Some(error);
+                self.unreported_rejection.get_or_insert(error);
             }
         }
         self.start_work(false);
@@ -158,10 +161,10 @@ impl<T: Schema, B: SaveBackend + Send + Sync + 'static> DesktopSaveSlot<T, B> {
                 (_, result) => result,
             };
         }
-        last_result?;
         if let Some(error) = self.unreported_rejection.take() {
             return Err(error);
         }
+        last_result?;
         if self.has_pending_write() {
             return Err(SaveError::Aborted);
         }
@@ -251,7 +254,6 @@ impl<T: Schema, B: SaveBackend + Send + Sync + 'static> DesktopSaveSlot<T, B> {
     }
 
     pub(super) fn start_import(&mut self) {
-        self.unreported_rejection = None;
         self.start_work(true);
     }
 
@@ -272,7 +274,6 @@ impl<T: Schema, B: SaveBackend + Send + Sync + 'static> DesktopSaveSlot<T, B> {
                 SaveRequestState::Rejected(SaveError::PermissionDenied.to_string());
             return Err(SaveError::PermissionDenied);
         }
-        self.unreported_rejection = None;
         self.queued = Some((value, self.view.reload_generation));
         self.view.request_state = SaveRequestState::Accepted;
         Ok(())
@@ -344,10 +345,9 @@ impl<T: Schema, B: SaveBackend + Send + Sync + 'static> DesktopSaveSlot<T, B> {
         let session = self.idle.as_ref()?;
         let has_queued = self.queued.is_some();
         let needs_retry = session.needs_retry();
-        if !session.refresh_import
-            && !has_queued
-            && (!needs_retry || (!force_retry && !self.retry_in.is_zero()))
-        {
+        let retry_due = needs_retry && (force_retry || self.retry_in.is_zero());
+        let check_receipt = self.closing && session.needs_receipt_check();
+        if !(has_queued || session.refresh_import || retry_due || check_receipt) {
             return None;
         }
         let mut session = self.idle.take()?;
@@ -374,6 +374,7 @@ impl<T: Schema, B: SaveBackend + Send + Sync + 'static> DesktopSaveSlot<T, B> {
     fn dispatch(&mut self, session: Session<T, B>) {
         let may_write =
             session.has_pending_write() || (self.has_migration && !session.refresh_import);
+        let write_request = session.is_write_request();
         let pending = Arc::new(Mutex::new(Some(session)));
         let worker = Arc::clone(&pending);
         let task = io_pool().spawn(async move {
@@ -388,6 +389,7 @@ impl<T: Schema, B: SaveBackend + Send + Sync + 'static> DesktopSaveSlot<T, B> {
             pending,
             task,
             may_write,
+            write_request,
         });
     }
 }

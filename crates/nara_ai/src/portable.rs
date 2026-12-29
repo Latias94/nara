@@ -254,6 +254,13 @@ impl AiSnapshot {
 
         let simulation_bytes = host.simulation_bytes()?;
         decode_snapshot_payload_into(required(&v, SectionKind::CORE)?, &mut slot.core)?;
+        if host
+            .deferred
+            .last_tick()
+            .is_some_and(|tick| tick >= slot.core.min_next_tick())
+        {
+            return Err(AiError::InvalidSnapshot);
+        }
         let core_token = rt.kernel.prepare_restore(&slot.core)?;
         #[cfg(feature = "htn")]
         let plans = if let Some(p) = v.section(SectionKind::HTN_PLANNER_SET) {

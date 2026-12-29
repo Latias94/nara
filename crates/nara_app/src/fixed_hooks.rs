@@ -100,6 +100,12 @@ pub trait FixedCheckpoint: Component<Mutability = Mutable> + Clone {
 /// projection in sync with restore. All groups share one key namespace and phase order.
 pub trait FixedResourceCheckpoint: Resource {
     const KEY: &'static str;
+    /// Returns true when the resource is a legal optional checkpoint.
+    fn optional() -> bool {
+        false
+    }
+    /// Reset host projections when restoring a snapshot taken without this resource.
+    fn restored_absence(_world: &mut World) {}
     fn capture(&self, world: &World) -> Result<FixedCapturedResource, FixedCheckpointError>;
     fn encode(&self, world: &World, out: &mut FixedBytes<'_>);
     /// Include entity references that need stable simulation ordinals during encoding.
@@ -273,6 +279,12 @@ impl<'a> FixedBytes<'a> {
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, thiserror::Error)]
 pub enum CheckpointRegistrationError {
+    #[error("fixed checkpoint key {key} is registered as {existing:?}, attempted {attempted:?}")]
+    DescriptorKindConflict {
+        key: &'static str,
+        existing: DescriptorKind,
+        attempted: DescriptorKind,
+    },
     #[error("fixed checkpoint key {key} already belongs to {existing:?}, attempted {attempted:?}")]
     KeyConflict {
         key: &'static str,
@@ -296,9 +308,16 @@ pub enum CheckpointRegistrationError {
     },
 }
 
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum DescriptorKind {
+    Component,
+    Resource,
+}
+
 pub(crate) struct FixedCheckpointDescriptor {
     type_id: TypeId,
     key: &'static str,
+    kind: DescriptorKind,
     owner: Option<PluginId>,
     pub(super) capture: fn(&World) -> Result<FixedComponentSnapshot, FixedCheckpointError>,
     entities: fn(&World, &mut Vec<Entity>),
@@ -449,6 +468,7 @@ impl FixedCheckpointDescriptor {
         FixedCheckpointDescriptor {
             type_id: TypeId::of::<T>(),
             key: T::KEY,
+            kind: DescriptorKind::Component,
             owner,
             capture: capture::<T>,
             entities: |world, out| {
@@ -481,12 +501,40 @@ impl FixedCheckpointDescriptor {
         Self {
             type_id: TypeId::of::<R>(),
             key: R::KEY,
+            kind: DescriptorKind::Resource,
             owner,
             capture: |world| {
-                let captured = world
-                    .get_resource::<R>()
-                    .ok_or_else(missing::<R>)?
-                    .capture(world)?;
+                let Some(resource) = world.get_resource::<R>() else {
+                    if !R::optional() {
+                        return Err(missing::<R>());
+                    }
+                    return Ok(FixedComponentSnapshot {
+                        component_name: type_name::<R>(),
+                        owners: Vec::new(),
+                        collect_extra: |_, _| Vec::new(),
+                        preflight: None,
+                        restore: Box::new(|world, phase, _| {
+                            if phase == FixedRestorePhase::Write {
+                                world.remove_resource::<R>();
+                                R::restored_absence(world);
+                            }
+                            Ok(())
+                        }),
+                    });
+                };
+                let mut captured = resource.capture(world)?;
+                if R::optional() {
+                    let validate = captured.preflight.take();
+                    captured.preflight = Some(Box::new(move |world| {
+                        if !world.contains_resource::<R>() {
+                            return Err(FixedCheckpointError::ResourceRestoreMismatch {
+                                resource: R::KEY,
+                                reason: "missing resource captured as present",
+                            });
+                        }
+                        validate.as_ref().map_or(Ok(()), |check| check(world))
+                    }));
+                }
                 Ok(FixedComponentSnapshot {
                     component_name: type_name::<R>(),
                     owners: Vec::new(),
@@ -503,9 +551,13 @@ impl FixedCheckpointDescriptor {
             encode: |world, _, out| {
                 // Preserve the empty owner list framing used by shared component state.
                 out.flag(false);
-                match world.get_resource::<R>() {
-                    Some(resource) => resource.encode(world, out),
-                    None => out.fail(FixedDigestError::Encoding(Box::new(missing::<R>()))),
+                let resource = world.get_resource::<R>();
+                if R::optional() {
+                    out.option(resource, |out, value| value.encode(world, out));
+                } else if let Some(value) = resource {
+                    value.encode(world, out);
+                } else {
+                    out.fail(FixedDigestError::Encoding(Box::new(missing::<R>())));
                 }
             },
         }
@@ -568,6 +620,13 @@ impl App {
         match self.fixed_checkpoints.entry(key) {
             Entry::Occupied(entry) => {
                 let existing = entry.get();
+                if existing.kind != descriptor.kind {
+                    return Err(CheckpointRegistrationError::DescriptorKindConflict {
+                        key,
+                        existing: existing.kind,
+                        attempted: descriptor.kind,
+                    });
+                }
                 if existing.type_id != descriptor.type_id {
                     return Err(CheckpointRegistrationError::KeyConflict {
                         key,

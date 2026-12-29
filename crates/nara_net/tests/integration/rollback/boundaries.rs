@@ -836,6 +836,10 @@ mod admission {
         let audit = RollbackPlan::audit_app(&app);
         assert!(audit.is_ready());
         assert!(!audit.has_app_coverage());
+        let report = audit.to_string();
+        assert!(report.contains("Static plan ready = true"));
+        assert!(report.contains("coverage_audit().is_same_world_ready()"));
+        assert!(!report.contains("Runner ready = true"));
         assert_eq!(audit.checkpointable_plugins, [nara_input::INPUT_PLUGIN_ID]);
         app.add_plugins((Example::<0>, Example::<1>, Example::<2>))
             .unwrap();
@@ -958,10 +962,16 @@ fn player_clear_leaves_another_seats_press_buffered() {
     });
     s.sim.step(BeforeFrame(0), &both).unwrap();
     assert_eq!(buffered(&s).len(), 2);
-    let clear = Frame {
+    let mut clear = Frame {
         replay_buffer_clear: true,
         ..Default::default()
     };
+    assert!(
+        s.sim
+            .step(BeforeFrame(1), &[clear.clone(), Frame::default()])
+            .is_err()
+    );
+    clear.buffer_discards.push(LOCAL.get());
     s.sim
         .step(BeforeFrame(1), &[clear, Frame::default()])
         .unwrap();
@@ -972,5 +982,72 @@ fn player_clear_leaves_another_seats_press_buffered() {
             .map(|(seat, _, _)| seat)
             .collect::<Vec<_>>(),
         [REMOTE]
+    );
+}
+
+#[test]
+fn non_arena_reset_replays_exact_empty_seats_at_delayed_boundary() {
+    use reelback_core::{BeforeFrame, RollbackBackend};
+    for seats in [vec![REMOTE], vec![REMOTE, InputSeatId::new(3)]] {
+        let mut app = app_with_input();
+        app.add_plugins(FixedInputReplayPlugin).unwrap();
+        stop_replay(&mut app);
+        let mut sim = session(app);
+        let frozen = sim.sim.sample_local(2, &seats).unwrap();
+        assert_eq!(
+            frozen.buffer_discards,
+            seats.iter().map(|seat| seat.get()).collect::<Vec<_>>()
+        );
+        sim.sim.step(BeforeFrame(0), &[Default::default()]).unwrap();
+        sim.sim
+            .commit_local_at(&frozen, REMOTE, BeforeFrame(2))
+            .unwrap();
+        sim.sim.step(BeforeFrame(1), &[Default::default()]).unwrap();
+        let mut anchor = None;
+        sim.sim.capture(&mut anchor).unwrap();
+        for _ in 0..2 {
+            sim.sim
+                .step(BeforeFrame(2), std::slice::from_ref(&frozen))
+                .unwrap();
+            let reset = sim
+                .sim
+                .runner()
+                .app()
+                .world()
+                .resource::<FixedActionState>()
+                .buffer_reset();
+            assert!(!reset.all);
+            assert_eq!(reset.seats, seats.as_slice());
+            sim.sim.restore(anchor.as_ref().unwrap()).unwrap();
+        }
+        sim.sim.recycle_slot(&mut anchor);
+    }
+}
+
+#[test]
+fn explicit_frame_shares_reset_with_sample_and_rejects_unfrozen_credentials() {
+    use reelback_core::BeforeFrame;
+    let mut app = app_with_input();
+    app.add_plugins(FixedInputReplayPlugin).unwrap();
+    stop_replay(&mut app);
+    let mut sim = session(app);
+    let delayed = sim.sim.sample_local(2, &[REMOTE]).unwrap();
+    let explicit = sim.sim.local_frame(Default::default()).unwrap();
+    assert!(explicit.replay_buffer_clear);
+    assert_eq!(explicit.buffer_discards, [LOCAL.get()]);
+    let mut forged = explicit.clone();
+    forged.buffer_discards.clear();
+    assert!(sim.sim.commit_local(&forged).is_err());
+    assert_eq!(sim.sim.sample_local(2, &[REMOTE]).unwrap(), delayed);
+    assert_eq!(sim.sim.local_frame(Default::default()).unwrap(), explicit);
+    sim.sim
+        .commit_local_at(&explicit, LOCAL, BeforeFrame(0))
+        .unwrap();
+    assert!(sim.sim.commit_local(&explicit).is_err());
+    assert!(
+        !sim.sim
+            .sample_local(0, &[LOCAL])
+            .unwrap()
+            .replay_buffer_clear
     );
 }
