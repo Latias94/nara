@@ -1,9 +1,15 @@
 use super::*;
-use nara_animation::timeline::{
-    CameraCutMarker, StrictTimelinePlugin, TimelineAsset, TimelineCameraCutEvent, TimelinePlayer,
-    TimelineTarget, TimelineTrack,
-};
-use nara_app::{FixedBytes, FixedMessage, FixedTime, SimClock};
+use nara_animation::timeline::{CameraCutMarker, TimelineCameraCutEvent, TimelineTarget};
+use nara_app::{FixedMessage, FixedTime, SimClock};
+#[cfg(all(feature = "2d", not(feature = "3d")))]
+use nara_scene::spatial::Transform;
+
+const PIPELINES: &[bool] = &[
+    #[cfg(any(feature = "3d", not(feature = "2d")))]
+    false,
+    #[cfg(any(feature = "2d", not(feature = "3d")))]
+    true,
+];
 
 const STEP: Duration = FixedTime::DEFAULT_TIMESTEP;
 
@@ -55,6 +61,7 @@ fn brain(app: &App, eye: Entity) -> &CameraBrain {
     app.world().get::<CameraBrain>(eye).unwrap()
 }
 
+#[cfg(any(feature = "3d", not(feature = "2d")))]
 fn revision(app: &App, eye: Entity) -> Option<u64> {
     app.world()
         .get::<Camera>(eye)
@@ -65,6 +72,7 @@ fn revision(app: &App, eye: Entity) -> Option<u64> {
         .map(|cut| cut.revision())
 }
 
+#[cfg(any(feature = "3d", not(feature = "2d")))]
 #[test]
 fn speculative_cut_can_disappear_or_change_without_duplicate_history() {
     let (mut app, eye, [a, b, c]) = fixture(false);
@@ -96,6 +104,7 @@ fn speculative_cut_can_disappear_or_change_without_duplicate_history() {
     }
 }
 
+#[cfg(any(feature = "3d", not(feature = "2d")))]
 #[test]
 fn rollback_resumes_the_displayed_blend_and_prefab_clone_starts_empty() {
     let (mut app, eye, [_, b, c]) = fixture(false);
@@ -130,6 +139,7 @@ fn rollback_resumes_the_displayed_blend_and_prefab_clone_starts_empty() {
     }
 }
 
+#[cfg(any(feature = "2d", not(feature = "3d")))]
 #[test]
 fn flat_cuts_remain_queued_until_viewport_extraction() {
     let (mut app, eye, [a, b, c]) = fixture(true);
@@ -149,12 +159,13 @@ fn flat_cuts_remain_queued_until_viewport_extraction() {
     assert!(brain(&app, eye).blend_progress() > 0.);
 }
 
+#[cfg(any(feature = "3d", not(feature = "2d")))]
 #[test]
 fn history_tokens_do_not_enter_the_fixed_digest() {
     let (mut app, eye, _) = fixture(false);
     app.update_with_delta(Duration::ZERO).unwrap();
     let digest = |app: &App| {
-        let mut out = FixedBytes::new(&|_| None);
+        let mut out = nara_app::FixedBytes::new(&|_| None);
         app.encode_fixed_checkpoints(&[], &mut out);
         out.try_finish().unwrap()
     };
@@ -169,9 +180,10 @@ fn history_tokens_do_not_enter_the_fixed_digest() {
     assert_eq!(before, (digest(&app), brain(&app, eye).checkpoint()));
 }
 
-#[test]
-fn strict_cut_survives_a_batch_but_not_an_abandoned_branch() {
-    let (mut app, eye, [a, b, _]) = fixture(false);
+fn install_strict_cut(app: &mut App, b: Entity, blend_secs: f32) {
+    use nara_animation::timeline::{
+        StrictTimelinePlugin, TimelineAsset, TimelinePlayer, TimelineTrack,
+    };
     let handle = nara_asset::allocate_anonymous_handle().unwrap();
     let asset = TimelineAsset::new(
         1.,
@@ -179,7 +191,7 @@ fn strict_cut_survives_a_batch_but_not_an_abandoned_branch() {
             markers: vec![CameraCutMarker {
                 time_secs: 0.,
                 camera: TimelineTarget::SelfEntity,
-                blend_secs: 0.,
+                blend_secs,
             }],
         }],
     )
@@ -190,6 +202,37 @@ fn strict_cut_survives_a_batch_but_not_an_abandoned_branch() {
         TimelinePlayer::new_fixed(handle, 1),
         nara_scene::EntityIdentity("87ff874b-ee5c-4757-929b-fd069e1c62bf".parse().unwrap()),
     ));
+}
+
+#[test]
+fn same_transition_from_a_new_strict_occurrence_starts_fresh() {
+    for &flat in PIPELINES {
+        let (mut app, eye, [_, b, _]) = fixture(flat);
+        install_strict_cut(&mut app, b, 1.);
+        app.update_with_delta(Duration::ZERO).unwrap();
+        let before = app.capture_fixed_timeline().unwrap();
+        for incarnation in [1, 2] {
+            app.restore_fixed_timeline(&before).unwrap();
+            app.world_mut()
+                .unwrap()
+                .get_mut::<nara_animation::timeline::TimelinePlayer>(b)
+                .unwrap()
+                .incarnation = incarnation;
+            app.step_fixed_simulation(STEP).unwrap();
+            app.update_display_boundary(true).unwrap();
+            assert_eq!(brain(&app, eye).active(), Some(b));
+            assert_eq!(brain(&app, eye).blend_progress(), 0.);
+            app.update_with_delta(STEP).unwrap();
+            assert!(brain(&app, eye).blend_progress() > 0.);
+        }
+    }
+}
+
+#[cfg(any(feature = "3d", not(feature = "2d")))]
+#[test]
+fn strict_cut_survives_a_batch_but_not_an_abandoned_branch() {
+    let (mut app, eye, [a, b, _]) = fixture(false);
+    install_strict_cut(&mut app, b, 0.);
     app.update_with_delta(Duration::ZERO).unwrap();
     let before = app.capture_fixed_timeline().unwrap();
     let history = revision(&app, eye);
@@ -219,7 +262,7 @@ fn strict_cut_survives_a_batch_but_not_an_abandoned_branch() {
 
 #[test]
 fn replay_across_a_displayed_blend_start_resumes_only_the_same_cut() {
-    for flat in [false, true] {
+    for &flat in PIPELINES {
         let (mut app, eye, [_, b, c]) = fixture(flat);
         app.update_with_delta(Duration::ZERO).unwrap();
         let before = app.capture_fixed_timeline().unwrap();
@@ -238,4 +281,98 @@ fn replay_across_a_displayed_blend_start_resumes_only_the_same_cut() {
             assert_eq!(live.blend_progress(), expected);
         }
     }
+}
+
+#[test]
+fn repeated_replay_across_blend_start_advances_once_per_display_frame() {
+    for &flat in PIPELINES {
+        let (mut app, eye, [_, b, _]) = fixture(flat);
+        app.update_with_delta(Duration::ZERO).unwrap();
+        let before = app.capture_fixed_timeline().unwrap();
+        cut(&mut app, b, 1.);
+        app.update_display_boundary(true).unwrap();
+        for frame in 1..=5 {
+            app.restore_fixed_timeline(&before).unwrap();
+            cut(&mut app, b, 1.);
+            app.update_with_delta(Duration::from_millis(40)).unwrap();
+            let progress = brain(&app, eye).blend_progress();
+            assert!(
+                (progress - frame as f32 * 0.04).abs() < 1e-6,
+                "flat={flat} frame={frame} progress={progress}"
+            );
+            app.update_display_boundary(true).unwrap();
+            assert_eq!(brain(&app, eye).blend_progress(), progress);
+        }
+    }
+}
+
+#[test]
+fn same_tick_same_destination_from_a_different_source_starts_fresh() {
+    for &flat in PIPELINES {
+        let (mut app, eye, [a, b, c]) = fixture(flat);
+        app.update_with_delta(Duration::ZERO).unwrap();
+        let from_a = app.capture_fixed_timeline().unwrap();
+        app.world_mut()
+            .unwrap()
+            .get_mut::<CameraBrain>(eye)
+            .unwrap()
+            .default_blend_duration = 0.;
+        app.world_mut()
+            .unwrap()
+            .get_mut::<VirtualCamera>(c)
+            .unwrap()
+            .priority = 10;
+        app.update_with_delta(Duration::ZERO).unwrap();
+        let from_c = app.capture_fixed_timeline().unwrap();
+        for (source, snapshot) in [(a, from_a), (c, from_c)] {
+            app.restore_fixed_timeline(&snapshot).unwrap();
+            assert_eq!(brain(&app, eye).active(), Some(source));
+            cut(&mut app, b, 1.);
+            app.update_display_boundary(true).unwrap();
+            assert_eq!(brain(&app, eye).blend_progress(), 0.);
+            app.update_with_delta(STEP).unwrap();
+            assert!(brain(&app, eye).blend_progress() > 0.);
+        }
+    }
+}
+
+#[cfg(any(feature = "3d", not(feature = "2d")))]
+#[test]
+fn restore_does_not_publish_a_retired_camera_to_its_replacement() {
+    use nara_scene::spatial::{AudioListener3d, AudioListenerPoses3d};
+    let (mut app, eye, [_, b, _]) = fixture(false);
+    let listener = app
+        .world_mut()
+        .unwrap()
+        .spawn((
+            ChildOf(eye),
+            Transform::from_xyz(1., 0., 0.),
+            AudioListener3d,
+        ))
+        .id();
+    app.update_with_delta(Duration::ZERO).unwrap();
+    cut(&mut app, b, 0.);
+    let position = |app: &App| {
+        let w = app.world();
+        w.resource::<AudioListenerPoses3d>()
+            .resolve(listener, w.get::<GlobalTransform>(listener).unwrap())
+            .translation()
+            .x
+    };
+    assert_eq!(position(&app), 11.);
+    let snapshot = app.capture_fixed_timeline().unwrap();
+    app.world_mut()
+        .unwrap()
+        .entity_mut(eye)
+        .remove::<Camera>()
+        .insert(Camera::pbr_3d());
+    app.restore_fixed_timeline(&snapshot).unwrap();
+    assert_eq!(brain(&app, eye).active(), None);
+    assert_eq!(position(&app), 1.);
+    assert!(
+        app.world()
+            .resource::<CameraPresentationPoses>()
+            .get(listener)
+            .is_none()
+    );
 }

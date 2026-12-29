@@ -160,6 +160,10 @@ pub enum TimelinePlaybackError {
     CollapsedDuration,
     #[error("track {track} has collapsed fixed property keys or activation boundaries")]
     CollapsedTrack { track: usize },
+    #[error("strict timeline playback requires the fixed clock")]
+    NonFixedClock,
+    #[error("strict timeline property track {track} has no rollback coverage")]
+    UncoveredProperty { track: usize },
     #[error("strict timeline playback requires an EntityIdentity")]
     MissingIdentity,
     #[error("timeline is absent from the strict catalog")]
@@ -497,6 +501,12 @@ impl From<&TimelinePlayer> for Controls {
     }
 }
 
+#[derive(Clone, Copy)]
+enum InitialActivation {
+    Fixed(FixedTimelineCursor),
+    Frame(f64),
+}
+
 struct PendingStep {
     source: Option<EntityUuid>,
     entity: Entity,
@@ -504,7 +514,7 @@ struct PendingStep {
     asset: TimelineAsset,
     revision: AssetSlotRevision,
     step: ClockStep,
-    initial_activation: Option<f64>,
+    initial_activation: Option<InitialActivation>,
 }
 
 impl PendingStep {
@@ -572,7 +582,7 @@ impl PendingStep {
                 asset: asset.clone(),
                 revision,
                 step,
-                initial_activation,
+                initial_activation: initial_activation.map(InitialActivation::Fixed),
             }));
         }
         let mut cursor = player.cursor.unwrap_or_else(|| {
@@ -590,7 +600,7 @@ impl PendingStep {
         let mut step = ClockStep::new(cursor);
         let initial_activation = if first && seek.is_none_or(|seek| seek.fire_events) {
             step.initial_markers(&asset.events)?;
-            Some(cursor.time)
+            Some(InitialActivation::Frame(cursor.time))
         } else {
             None
         };
@@ -716,6 +726,10 @@ fn prepare(
             let Some(player) = world.get::<TimelinePlayer>(entity) else {
                 continue;
             };
+            if player.clock != SimClock::Fixed && world.contains_resource::<TimelineOutputs>() {
+                record_error(world, entity, TimelinePlaybackError::NonFixedClock);
+                continue;
+            }
             if !matches!(
                 player.state,
                 TimelinePlaybackState::Playing | TimelinePlaybackState::Paused
@@ -866,6 +880,7 @@ fn clean_up(world: &mut World) {
             });
             if playing.is_some_and(|player| {
                 player.timeline == entry.timeline
+                    && player.clock == entry.clock
                     && assets(world).get(player.timeline).is_some()
                     && !ActivationDisables::suspends(world, entity)
             }) && !discarded.contains(&entity)
@@ -906,7 +921,13 @@ impl PendingStep {
                 && let Some(target) = resolve_target(world, self.entity, target)
             {
                 if let Some(start) = self.initial_activation {
-                    let active = active_at(intervals, start);
+                    let (start, active) = match start {
+                        InitialActivation::Fixed(cursor) => (
+                            Duration::from_nanos(cursor.nanos).as_secs_f64(),
+                            cursor.active(intervals),
+                        ),
+                        InitialActivation::Frame(time) => (time, active_at(intervals, time)),
+                    };
                     if active == world.get::<Disabled>(target).is_some() {
                         self.emit_activation(world, track, u32::MAX, target, start, active);
                     }

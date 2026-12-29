@@ -751,6 +751,27 @@ fn local_time_restore_preserves_live_policy_and_host_clamp() {
 }
 
 #[test]
+fn presentation_resource_restores_without_attesting_simulation_coverage() {
+    let mut app = App::new();
+    let empty = digest(&app);
+    app.init_resource::<Score>()
+        .unwrap()
+        .register_presentation_resource_checkpoint::<Score>()
+        .unwrap();
+    assert_eq!(app.fixed_checkpoint_count(), 0);
+    assert_eq!(app.rollback_admission().registered_checkpoints, 0);
+    assert!(matches!(
+        app.register_resource_checkpoint::<Score>(),
+        Err(CheckpointRegistrationError::DescriptorKindConflict { .. })
+    ));
+    let snapshot = app.capture_fixed_timeline().unwrap();
+    app.world_mut().unwrap().resource_mut::<Score>().value = 99;
+    assert_eq!(digest(&app), empty);
+    app.restore_fixed_timeline(&snapshot).unwrap();
+    assert_eq!(app.world().resource::<Score>().value, 0);
+}
+
+#[test]
 fn peer_digest_excludes_local_time_scale() {
     let peer = |scale| {
         let mut app = App::new();

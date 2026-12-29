@@ -162,15 +162,25 @@ impl ShotOrigins3d<'_, '_> {
 }
 
 impl CameraBrain {
+    pub(crate) fn matches_camera(
+        saved: &super::CameraBrainCheckpoint,
+        camera: &Camera,
+        incarnation: u64,
+    ) -> bool {
+        saved.incarnation == Some(incarnation) && saved.kind == Some(Self::camera_kind(camera))
+    }
+    fn camera_kind(camera: &Camera) -> ShotKind {
+        if camera.flat().is_some() {
+            ShotKind::Flat2d
+        } else {
+            ShotKind::Pbr3d
+        }
+    }
     pub(crate) fn bind_camera(&mut self, camera: &Camera, incarnation: u64) {
         if self.state.incarnation.is_some_and(|old| old != incarnation) {
             self.unbind_camera();
         }
-        self.select_kind(if camera.flat().is_some() {
-            ShotKind::Flat2d
-        } else {
-            ShotKind::Pbr3d
-        });
+        self.select_kind(Self::camera_kind(camera));
         self.state.incarnation = Some(incarnation);
     }
     pub(crate) fn unbind_camera(&mut self) {
@@ -184,7 +194,7 @@ impl CameraBrain {
         self.state.kind = Some(kind);
     }
     pub(crate) fn delta(&mut self, frame: u64, delta: f64) -> f64 {
-        if self.state.prepared.replace(frame) == Some(frame) {
+        if self.presented.prepared.replace(frame) == Some(frame) {
             0.
         } else {
             delta
@@ -193,16 +203,17 @@ impl CameraBrain {
     // Replaying across the start of a fixed blend reconstructs its origin at
     // elapsed zero. Resume the same displayed transition without leaking host
     // time into fixed sampling. A changed tick, destination or curve starts fresh.
-    pub(crate) fn presentation_delta(&mut self, delta: f64) -> f64 {
+    pub(crate) fn presentation_delta(&mut self, delta: f64, starting: bool) -> f64 {
         let Some(id) = self.state.fixed_blend else {
             self.presented.blend = None;
-            return delta;
+            return if starting { 0. } else { delta };
         };
         let Some(blend) = self.transition() else {
             return delta;
         };
         let delta = match self.presented.blend {
-            Some((last, elapsed)) if last == id && blend.elapsed == 0. => delta.max(elapsed),
+            Some((last, elapsed)) if last == id && blend.elapsed == 0. => elapsed + delta,
+            _ if starting => 0.,
             _ => delta,
         };
         self.presented.blend = Some((id, (blend.elapsed + delta).min(blend.duration)));
@@ -231,6 +242,7 @@ impl CameraBrain {
         let default = (self.default_blend_duration, self.default_blend_easing);
         let state = &mut self.state.blend;
         let mut fixed_tick = None;
+        let mut occurrence = None;
         for cut in self.state.pending.drain(..).rev() {
             if let Some(((entity, ..), _)) = index
                 .channel(channel)
@@ -243,6 +255,7 @@ impl CameraBrain {
                 .min_by_key(|(item, _)| item.0.to_bits())
             {
                 fixed_tick = cut.tick;
+                occurrence = cut.occurrence;
                 state.queue_cut(entity, cut.duration());
                 break;
             }
@@ -257,6 +270,7 @@ impl CameraBrain {
                 .transition
                 .resolve((settings.blend_duration, settings.blend_easing), default)
         });
+        let source = state.active();
         let retargeted = state.retarget(
             entity,
             fallback,
@@ -268,6 +282,8 @@ impl CameraBrain {
             state.mark_directed();
             self.state.fixed_blend = match (fixed_tick, entity, cut, state.transition()) {
                 (Some(tick), Some(target), Some(duration), Some(_)) => Some(super::FixedBlend {
+                    source,
+                    occurrence,
                     tick,
                     target,
                     duration,
@@ -347,7 +363,7 @@ fn advance_brain<const DISPLAY: bool>(
     lenses: &LensTracks,
     (camera, fallback): (Entity, CameraShot),
     origins: &mut ShotOrigins3d,
-    (delta, arm_delta): (f64, f32),
+    (delta, arm_delta, just_cut): (f64, f32, bool),
 ) -> bool {
     let origin = origins.fallback(camera);
     let (shot, retargeted, cut) = brain.select_shot(
@@ -363,9 +379,8 @@ fn advance_brain<const DISPLAY: bool>(
             Some(shot)
         },
     );
-    let delta = if retargeted { 0. } else { delta };
     let delta = if DISPLAY {
-        brain.presentation_delta(delta)
+        brain.presentation_delta(delta, retargeted || just_cut)
     } else {
         delta
     };
@@ -446,11 +461,7 @@ fn advance_brains(
             let fallback = lens_shot(entity, global, camera.projection, &lenses);
             let delta = brain.delta(now.frame, delta);
             let arm_delta = delta as f32;
-            let delta = if brain.blend_state_mut().fixed_cut_frame == Some(frame) {
-                0.0
-            } else {
-                delta
-            };
+            let just_cut = brain.blend_state_mut().fixed_cut_frame == Some(frame);
             advance_brain::<true>(
                 &mut brain,
                 &shots,
@@ -458,7 +469,7 @@ fn advance_brains(
                 &lenses,
                 (entity, fallback),
                 &mut origins,
-                (delta, arm_delta),
+                (delta, arm_delta, just_cut),
             );
         }
     }
@@ -473,11 +484,7 @@ fn route_cut(brains: &mut BrainCameras, cut: crate::effects::CameraCut) {
         if !camera.is_active(binding, Some(visibility), false) {
             continue;
         }
-        brain.select_kind(if camera.flat().is_some() {
-            ShotKind::Flat2d
-        } else {
-            ShotKind::Pbr3d
-        });
+        brain.select_kind(CameraBrain::camera_kind(camera));
         let pending = &mut brain.state.pending;
         pending.retain(|previous| !previous.same_target(&cut));
         pending.push(cut.clone());
@@ -495,14 +502,15 @@ pub(crate) fn commit_strict_cuts(world: &mut World) {
         outputs: Res<TimelineOutputs>,
         members: Query<&SceneMember>,
     ) {
-        for (_, event) in outputs.events() {
+        for (occurrence, event) in outputs.events() {
             if let TimelineOutput::CameraCut(event) = event
-                && let Some(cut) = crate::effects::CameraCut::from_event(
+                && let Some(mut cut) = crate::effects::CameraCut::from_event(
                     event,
                     members.get(event.entity).ok().copied(),
                     Some(outputs.tick()),
                 )
             {
+                cut.occurrence = Some(*occurrence);
                 route_cut(&mut brains, cut);
             }
         }
@@ -572,6 +580,7 @@ pub(crate) fn resample_active_brains<const AFTER_COMMIT: bool>(
                     } else {
                         0.
                     },
+                    false,
                 ),
             ) {
                 brain.blend_state_mut().fixed_cut_frame = Some(frame.frame);

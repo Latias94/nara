@@ -109,7 +109,7 @@ impl Plugin for CameraRigPlugin {
         app.init_resource::<CursorGrabLeases>()?;
         app.init_resource::<RigPoseWrites>()?;
         app.init_resource::<PreparedCameraFrame>()?
-            .register_plugin_resource_checkpoint::<PreparedCameraFrame>(CAMERA_RIG_PLUGIN_ID)?;
+            .register_presentation_resource_checkpoint::<PreparedCameraFrame>()?;
         app.init_resource::<CameraPresentationPoses>()?;
         app.init_resource::<nara_scene::spatial::AudioListenerPoses3d>()?;
         shake::install(app)?;
@@ -293,11 +293,22 @@ impl nara_app::FixedResourceCheckpoint for PreparedCameraFrame {
                     world.resource_mut::<PreparedCameraFrame>().0 = frame;
                     // Camera lifetimes belong to the host. Clear newly created directors
                     // without resurrecting any cameras removed since the snapshot.
-                    for (entity, mut brain) in world
-                        .query_filtered::<(Entity, &mut CameraBrain), All>()
+                    for (entity, mut brain, physical, binding, visibility, disabled) in world
+                        .query_filtered::<(
+                            Entity,
+                            &mut CameraBrain,
+                            Option<(&Camera, &nara_render_frame::CameraViewIdentity<Camera>)>,
+                            Option<&CameraBinding>,
+                            Option<&InheritedVisibility>,
+                            Has<nara_ecs::Disabled>,
+                        ), All>()
                         .iter_mut(world)
                     {
-                        if let Some(state) = saved.get(&entity) {
+                        if let Some(state) = saved.get(&entity)
+                            && let Some((camera, identity)) = physical
+                            && CameraBrain::matches_camera(state, camera, identity.incarnation())
+                            && camera.is_active(binding, visibility, disabled)
+                        {
                             brain.restore_checkpoint(state);
                         } else {
                             brain.unbind_camera();
