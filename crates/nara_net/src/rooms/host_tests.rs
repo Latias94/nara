@@ -495,7 +495,14 @@ fn failed_reactivation_requires_resync() {
         .is_err()
     );
     assert!(h.quarantine.is_quarantined(e));
+    assert_eq!(h.prediction_state(), PredictionState::NeedsBaseline);
+    assert!(h.simulation().is_none());
+    assert!(h.settle(0, |_| panic!(), |_| panic!()).is_err());
     assert!(h.advance(1, &RepeatLastInputPredictor).is_err());
+    h.install_baseline(Sim::default()).unwrap();
+    assert!(h.receive_cut(part(100, 1)).is_err());
+    assert_eq!(h.prediction_state(), PredictionState::Normal);
+    h.advance(1, &RepeatLastInputPredictor).unwrap();
 }
 #[test]
 fn invalid_spawn_and_path_budget() {
@@ -632,5 +639,102 @@ fn invalid_prediction_requires_explicit_arena_resync() {
             Err(NetError::Arena(ArenaRoomError::NeedsResync))
         ));
         assert!(host.simulation().is_none());
+    }
+}
+
+#[test]
+fn mode_b_history_loss_and_queue_overflow_require_baselines() {
+    let server = memory();
+    let room = ClientRoom::new(
+        server.connect_local_client(vec![]),
+        wire::SchemaTable::new(),
+        Default::default(),
+    );
+    let mut h = AuthorityClientHost::offline(
+        room,
+        Sim {
+            frame: 17,
+            ..Default::default()
+        },
+        config(),
+        0,
+        &[ScopeId(1)],
+    )
+    .unwrap();
+    assert!(h.receive_cut(part(1, 1)).unwrap());
+    assert!(h.receive_cut(part(0, 1)).is_err());
+    assert_eq!(h.prediction_state(), PredictionState::NeedsBaseline);
+    assert!(h.simulation().is_none());
+    h.install_baseline(Sim::default()).unwrap();
+    for tick in 0..32 {
+        h.receive_cut(part(tick, 1)).unwrap();
+    }
+    assert!(h.receive_cut(part(32, 1)).is_err());
+    assert_eq!(h.prediction_state(), PredictionState::NeedsBaseline);
+    assert!(h.reconcile(&RepeatLastInputPredictor).is_err());
+}
+
+#[test]
+fn live_arena_sends_one_clear_at_the_delayed_target() {
+    use crate::{input::NaraInputPredictor, rollback::contract_tests::portable_for};
+    use nara_input::{
+        FixedActionState, InputSeatId,
+        replay::{FixedInputReplay, ReplayLog, ReplayObservation},
+    };
+    for delay in [0, 1, 3] {
+        let mut manifest = crate::schema::manifest::fixture();
+        manifest.max_seats = 1;
+        let mut sim = portable_for(manifest.clone());
+        let mut replay = FixedInputReplay::default();
+        let mut log = ReplayLog::default();
+        log.push_tick(
+            1,
+            std::time::Duration::from_millis(16),
+            nara_input::RecordedActions::default(),
+            ReplayObservation::digest_only([0; 32]),
+        )
+        .unwrap();
+        replay
+            .start_playback(log, |_| Ok(ReplayObservation::digest_only([0; 32])))
+            .unwrap();
+        replay.stop(&mut FixedActionState::default());
+        sim.runner_mut()
+            .app_mut()
+            .world_mut()
+            .unwrap()
+            .insert_resource(replay);
+        let mut arena = ArenaHost::new(
+            sim,
+            memory(),
+            NaraInputPredictor,
+            Default::default(),
+            RollbackConfig {
+                player_count: 1,
+                initial_input_delay: delay,
+                max_input_delay: 3,
+                ..config()
+            },
+            manifest,
+            1200,
+        )
+        .unwrap();
+        for frame in 0..=u64::from(delay) + 1 {
+            arena
+                .advance_live(&[InputSeatId::PRIMARY], Timestamp(frame))
+                .unwrap();
+            let fixed = arena
+                .simulation()
+                .unwrap()
+                .runner()
+                .app()
+                .world()
+                .resource::<FixedActionState>();
+            let reset = fixed.buffer_reset();
+            assert!(!reset.all);
+            assert_eq!(
+                reset.seats.contains(&InputSeatId::PRIMARY),
+                frame == u64::from(delay)
+            );
+        }
     }
 }

@@ -349,6 +349,9 @@ impl FileSaveBackend {
 }
 
 impl SaveBackend for FileSaveBackend {
+    fn supports_direct_blocking(&self) -> bool {
+        true
+    }
     fn storage_coordinates(&self) -> Option<(&str, &str)> {
         Some((
             self.app_directory.as_ref()?.file_name()?.to_str()?,

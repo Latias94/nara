@@ -26,12 +26,14 @@ static DECODER_THREADS: Mutex<DecoderThreads> = Mutex::new(DecoderThreads {
     workers: Vec::new(),
     reaper: None,
     joining: false,
+    preparing: Vec::new(),
 });
 
 struct DecoderThreads {
     workers: Vec<DecoderThread>,
     reaper: Option<Thread>,
     joining: bool,
+    preparing: Vec<std::sync::Weak<()>>,
 }
 
 struct DecoderThread {
@@ -63,10 +65,14 @@ fn spawn_decoder(
     state: &Arc<DecoderState>,
     run: impl FnOnce(&DecoderState) + Send + 'static,
 ) -> Result<Thread, AudioStreamError> {
+    let reservation = Arc::new(());
     let mut threads = DECODER_THREADS
         .lock()
-        .unwrap_or_else(std::sync::PoisonError::into_inner);
-    if threads.workers.len() + usize::from(threads.joining) >= MAX_DECODER_THREADS {
+        .map_err(|_| AudioStreamError::DecoderPanicked)?;
+    threads.preparing.retain(|p| p.strong_count() != 0);
+    if threads.workers.len() + threads.preparing.len() + usize::from(threads.joining)
+        >= MAX_DECODER_THREADS
+    {
         return Err(AudioStreamError::DecoderCapacity {
             limit: MAX_DECODER_THREADS,
         });
@@ -84,6 +90,11 @@ fn spawn_decoder(
         threads.reaper = Some(reaper.clone());
         reaper
     };
+    threads.preparing.push(Arc::downgrade(&reservation));
+    drop(threads);
+    // Spawn outside the registry. A failed spawn drops the reservation and
+    // decoder here, where a destructor can safely re-enter the scheduler.
+    let notify = reaper.clone();
     let worker_state = Arc::clone(state);
     let handle = thread::Builder::new()
         .name("nara-audio-stream".to_owned())
@@ -96,10 +107,18 @@ fn spawn_decoder(
         })
         .map_err(AudioStreamError::DecoderThread)?;
     let thread = handle.thread().clone();
+    // A worker can exit before registration. Publish its join handle before
+    // notifying the supervisor again, including during teardown after poison.
+    let mut threads = DECODER_THREADS
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner);
+    drop(reservation);
     threads.workers.push(DecoderThread {
         handle,
         state: Arc::clone(state),
     });
+    drop(threads);
+    notify.unpark();
     Ok(thread)
 }
 

@@ -7,7 +7,7 @@ use super::{
     *,
 };
 use crate::{
-    DspParameterError, LookaheadLimiterHandle, MasterMeterSnapshot, MasteringProfile,
+    LookaheadLimiterHandle, MasterMeterSnapshot, MasteringProfile,
     backend::BLOCK_FRAMES,
     dsp::{LookaheadLimiter, LookaheadLimiterBuilder},
 };
@@ -21,6 +21,7 @@ pub struct AudioRenderEffect {
 }
 
 impl AudioRenderEffect {
+    #[cfg(test)]
     pub fn install(main: &mut MainTrackBuilder) -> AudioRenderControl {
         Self::build(
             main,
@@ -31,10 +32,11 @@ impl AudioRenderEffect {
         .0
     }
 
+    #[cfg(test)]
     pub fn install_with_profile(
         main: &mut MainTrackBuilder,
         profile: MasteringProfile,
-    ) -> Result<AudioRenderControl, DspParameterError> {
+    ) -> Result<AudioRenderControl, crate::DspParameterError> {
         if let Some(settings) = profile.settings() {
             settings.validate()?;
         }
@@ -125,12 +127,13 @@ impl Kernel {
 
     fn reject(&mut self, command: Command) {
         self.shared.stale.fetch_add(1, Ordering::Relaxed);
-        if let Op::Start(resource) = command.op {
+        if let Some(resource) = command.op.into_resource() {
             self.retirement.retire(resource);
         }
         self.complete(command.ticket);
     }
 
+    #[cfg(test)]
     pub fn shutdown(&mut self) {
         for i in 0..VOICES {
             self.end(i);
@@ -169,7 +172,7 @@ impl Kernel {
                 command.stamp.target_frame = self.frame;
             } else if command.stamp.target_frame < self.frame {
                 self.shared.late.fetch_add(1, Ordering::Relaxed);
-                if !matches!(command.op, Op::Stop(_)) {
+                if command.op.stop_id().is_none() {
                     self.reject(command);
                     continue;
                 }
@@ -201,10 +204,9 @@ impl Kernel {
             if stamp.epoch != epoch {
                 return false;
             }
-            let Op::Start(resource) = &command.op else {
+            let Some(id) = command.op.start_id() else {
                 return false;
             };
-            let id = resource.id;
             let slot = id.slot as usize;
             id.generation <= generations[slot]
                 || id.generation <= shared.stopped[slot].load(Ordering::Acquire)
@@ -212,7 +214,7 @@ impl Kernel {
         };
         for command in self.scheduled.extract_if(.., obsolete) {
             shared.stale.fetch_add(1, Ordering::Relaxed);
-            if let Op::Start(resource) = command.op {
+            if let Some(resource) = command.op.into_resource() {
                 self.retirement.retire(resource);
             }
             if self.completed.push(command.ticket).is_err() {
@@ -232,6 +234,7 @@ impl Kernel {
         }
         let mut valid = true;
         match command.op {
+            #[cfg(test)]
             Op::Invalidate(epoch) if epoch > self.epoch.get() => {
                 self.epoch = crate::AudioEpoch::new(
                     std::num::NonZeroU64::new(epoch).expect("strictly newer epoch"),
@@ -258,6 +261,7 @@ impl Kernel {
                     self.voices[i] = Some(resource);
                 }
             }
+            #[cfg(test)]
             Op::Stop(id) => {
                 let i = id.slot as usize;
                 if self.generations[i] > id.generation {
@@ -269,6 +273,7 @@ impl Kernel {
                     self.generations[i] = id.generation;
                 }
             }
+            #[cfg(test)]
             Op::Seek(id, frame) => {
                 if let Some(resource) = self.voices[id.slot as usize]
                     .as_mut()
@@ -280,6 +285,7 @@ impl Kernel {
                     valid = false;
                 }
             }
+            #[cfg(test)]
             Op::Param(id, gain) => {
                 if let Some(resource) = self.voices[id.slot as usize]
                     .as_mut()
@@ -290,6 +296,7 @@ impl Kernel {
                     valid = false;
                 }
             }
+            #[cfg(test)]
             _ => valid = false,
         }
         if !valid {
@@ -440,6 +447,7 @@ impl Effect for AudioRenderEffect {
         while let Some(command) = kernel.scheduled.pop() {
             kernel.reject(command);
         }
+        #[cfg(test)]
         for i in 0..VOICES {
             if kernel.voices[i]
                 .as_ref()

@@ -78,7 +78,7 @@ impl AudioMixer {
                 continue;
             }
             if bus.authored {
-                if self.pool.lock().unwrap().has_voice(bus.index) {
+                if self.admission()?.has_voice(bus.index) {
                     return Err(
                         AudioGraphError::InvalidParameter("removed bus has live voices").into(),
                     );
@@ -106,14 +106,25 @@ impl AudioMixer {
         self.install_graph(graph)
     }
     pub(super) fn install_graph(&mut self, graph: AudioMixGraph) -> Result<(), AudioError> {
+        drop(self.render_control()?);
+        drop(self.admission()?);
         self.reap_dsp();
         let budget = self.master.effects.budget().clone();
         let format = budget.format();
         let source = &graph.source;
-        let same = self
+        let release = self
             .graph
             .as_ref()
-            .is_some_and(|g| g.format == format && g.graph.matches_layout(&graph));
+            .map_or(&self.dry.exchange, |g| &g.exchange)
+            .load(Ordering::Acquire);
+        if release == RELEASING {
+            return Err(AudioError::GraphReleaseTimeout);
+        }
+        let same = release != RELEASED
+            && self
+                .graph
+                .as_ref()
+                .is_some_and(|g| g.format == format && g.graph.matches_layout(&graph));
         // Reserve publication before any topology, budget or control changes.
         let space = if same {
             self.graph.as_mut().unwrap().updates.has_space()
@@ -145,7 +156,7 @@ impl AudioMixer {
                 format,
             ));
         }
-        let mut muted = false;
+        let mut muted = release == RELEASED;
         if let Err(error) = budget.check(requested) {
             let (ack, bytes) = if let Some(old) = &self.graph {
                 if same || old.format != format {
@@ -164,23 +175,14 @@ impl AudioMixer {
             if budget.check(requested.saturating_sub(bytes)).is_err() {
                 return Err(error);
             }
-            ack.store(RELEASE, Ordering::Release);
-            self.backend.graph_boundary(format.sample_rate());
-            #[cfg(not(target_family = "wasm"))]
-            if self.output() == AudioOutput::Device {
-                let until = std::time::Instant::now() + Duration::from_millis(20);
-                while ack.load(Ordering::Acquire) == RELEASE && std::time::Instant::now() < until {
-                    std::thread::yield_now();
-                }
-            }
             if ack
-                .compare_exchange(RELEASE, RUNNING, Ordering::AcqRel, Ordering::Acquire)
+                .compare_exchange(RUNNING, RELEASE, Ordering::AcqRel, Ordering::Acquire)
                 .is_ok()
             {
-                return Err(error);
+                self.backend.graph_boundary(format.sample_rate());
             }
-            while ack.load(Ordering::Acquire) == RELEASING {
-                std::hint::spin_loop();
+            if !wait_for_release(&ack)? {
+                return Err(error);
             }
             self.reap_dsp();
             budget.check(requested)?;
@@ -391,7 +393,7 @@ impl AudioMixer {
                 Ordering::AcqRel,
                 Ordering::Acquire,
             );
-            self.render_control().publish_plan();
+            self.render_control()?.publish_plan();
         } else {
             let g = self.graph.as_mut().unwrap();
             g.graph = graph;
@@ -455,7 +457,8 @@ impl AudioMixer {
     }
     pub(super) fn sync_graph(&mut self) -> Result<(), AudioError> {
         if let Some(g) = &self.graph
-            && g.format != self.master.effects.budget().format()
+            && (g.format != self.master.effects.budget().format()
+                || g.exchange.load(Ordering::Acquire) == RELEASED)
         {
             self.install_graph(AudioMixGraph::compile(&self.live_source())?)?;
         }
@@ -550,4 +553,34 @@ impl AudioMixer {
         }
         Ok(())
     }
+}
+
+// A callback which claimed RELEASE owns the old plan until RELEASED. Leave the
+// exchange intact on timeout so a late receipt can still be reaped on retry.
+fn wait_for_release(ack: &AtomicU32) -> Result<bool, AudioError> {
+    #[cfg(not(target_family = "wasm"))]
+    {
+        let until = std::time::Instant::now() + Duration::from_millis(20);
+        while matches!(ack.load(Ordering::Acquire), RELEASE | RELEASING)
+            && std::time::Instant::now() < until
+        {
+            std::thread::yield_now();
+        }
+    }
+    match ack.compare_exchange(RELEASE, RUNNING, Ordering::AcqRel, Ordering::Acquire) {
+        Ok(_) => Ok(false),
+        Err(RELEASED) => Ok(true),
+        Err(_) => Err(AudioError::GraphReleaseTimeout),
+    }
+}
+#[test]
+fn claimed_graph_release_is_bounded_and_accepts_late_receipt() {
+    let ack = AtomicU32::new(RELEASING);
+    assert!(matches!(
+        wait_for_release(&ack),
+        Err(AudioError::GraphReleaseTimeout)
+    ));
+    assert_eq!(ack.load(Ordering::Acquire), RELEASING);
+    ack.store(RELEASED, Ordering::Release);
+    assert!(wait_for_release(&ack).unwrap());
 }

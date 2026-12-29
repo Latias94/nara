@@ -1,0 +1,213 @@
+use super::*;
+use nara_app::{
+    RuntimeCandidateRetirementState, RuntimeCloseCause, RuntimeClosePolicy, RuntimeInstance,
+};
+use std::{
+    sync::{Mutex, mpsc},
+    time::Instant,
+};
+
+#[derive(Schema)]
+#[schema(crate = "nara_reflect", id = "test.OtherSave", version = 1)]
+struct Other {
+    value: u16,
+}
+struct Gate {
+    backend: MemorySaveBackend,
+    first: Mutex<Option<(mpsc::Sender<()>, mpsc::Receiver<()>)>>,
+}
+impl SaveBackend for Gate {
+    fn capabilities(&self) -> SaveCapabilities {
+        self.backend.capabilities()
+    }
+    fn load_slot<'a>(
+        &'a self,
+        key: &'a SaveSlotKey,
+    ) -> SaveFuture<'a, Result<Option<LoadedSaveSlot>, SaveError>> {
+        self.backend.load_slot(key)
+    }
+    fn inspect_operation<'a>(
+        &'a self,
+        key: &'a SaveSlotKey,
+        id: SaveOperationId,
+    ) -> SaveFuture<'a, Result<Option<SaveCommitReceipt>, SaveError>> {
+        self.backend.inspect_operation(key, id)
+    }
+    fn commit(
+        &self,
+        request: SaveCommitRequest,
+    ) -> SaveFuture<'_, Result<SaveCommitReceipt, SaveError>> {
+        Box::pin(async move {
+            if let Some((started, release)) = self.first.lock().unwrap().take() {
+                started.send(()).unwrap();
+                release.recv_timeout(Duration::from_secs(10)).unwrap();
+            }
+            self.backend.commit(request).await
+        })
+    }
+}
+#[test]
+fn aggregate_close_retains_both_schemas_and_drains_the_queued_successor() {
+    for delete in [false, true] {
+        let (started, entered) = mpsc::channel();
+        let (unblock, release) = mpsc::channel();
+        let backend = MemorySaveBackend::default();
+        let gate = Gate {
+            backend: backend.clone(),
+            first: Mutex::new(Some((started, release))),
+        };
+        let mut app = App::new();
+        app.add_plugin(
+            SavePlugin::default()
+                .with_backend_slots::<Progress, Gate>()
+                .with_backend_slots::<Other, MemorySaveBackend>(),
+        )
+        .unwrap();
+        let mut slot =
+            DesktopSaveSlot::with_store_blocking(config(), SaveStore::with_backend(gate));
+        let other = MemorySaveBackend::default();
+        let mut second = DesktopSaveSlot::with_store_blocking(
+            SaveManagerConfig::for_app("test", "other").unwrap(),
+            SaveStore::with_backend(other.clone()),
+        );
+        second.checkpoint(Other { value: 7 }).unwrap();
+        app.world_mut()
+            .unwrap()
+            .resource_mut::<SaveManager<Other, MemorySaveBackend>>()
+            .try_insert(second)
+            .unwrap();
+        slot.checkpoint(Progress::new(1, 0)).unwrap();
+        entered.recv_timeout(Duration::from_secs(5)).unwrap();
+        if delete {
+            slot.delete().unwrap()
+        } else {
+            slot.checkpoint(Progress::new(2, 1)).unwrap()
+        }
+        app.world_mut()
+            .unwrap()
+            .resource_mut::<SaveManager<Progress, Gate>>()
+            .try_insert(slot)
+            .unwrap();
+        let runtime =
+            RuntimeInstance::start_with_close_policy(app, RuntimeClosePolicy::new(Duration::ZERO))
+                .unwrap();
+        let mut closing = runtime.finish().unwrap_err();
+        assert!(
+            closing
+                .close_evidence()
+                .causes()
+                .contains(&RuntimeCloseCause::DeadlineExceeded)
+        );
+        assert_eq!(closing.close_evidence().pending_participants().len(), 1);
+        let outcome = |closing: &nara_app::RuntimeRetirement| {
+            closing
+                .world()
+                .resource::<SaveManager<Progress, Gate>>()
+                .get("progress")
+                .unwrap()
+                .close_outcome(closing.close_evidence())
+        };
+        assert_eq!(outcome(&closing), Some(SaveCloseOutcome::TimedOut));
+        unblock.send(()).unwrap();
+        let deadline = Instant::now() + Duration::from_secs(5);
+        while closing.drive_retirement() != RuntimeCandidateRetirementState::Retired {
+            assert!(Instant::now() < deadline);
+            std::thread::yield_now();
+        }
+        assert!(!closing.close_evidence().has_terminal_failure());
+        assert!(
+            matches!(outcome(&closing),Some(SaveCloseOutcome::Committed(receipt)) if receipt.revision.revision==2)
+        );
+        let reopened =
+            DesktopSaveSlot::with_store_blocking(config(), SaveStore::with_backend(backend));
+        assert_eq!(reopened.observed_revision().unwrap().revision, 2);
+        assert_eq!(
+            reopened.snapshot().cloned(),
+            (!delete).then_some(Progress::new(2, 1))
+        );
+        assert_eq!(
+            SaveStore::with_backend(other)
+                .load::<Other>("other")
+                .unwrap()
+                .value,
+            7
+        );
+    }
+}
+#[test]
+fn polling_does_not_hide_rejection_from_flush_or_close() {
+    let backend = MemorySaveBackend::default();
+    let mut slot =
+        DesktopSaveSlot::with_store_blocking(config(), SaveStore::with_backend(backend.clone()));
+    backend
+        .fail_next_commit(MemorySaveFault::QuotaExceeded)
+        .unwrap();
+    slot.checkpoint(Progress::new(1, 0)).unwrap();
+    let deadline = Instant::now() + Duration::from_secs(5);
+    while slot.has_pending_write() {
+        slot.poll(Duration::ZERO);
+        assert!(Instant::now() < deadline);
+        std::thread::yield_now();
+    }
+    assert!(matches!(
+        slot.flush_blocking(),
+        Err(SaveError::QuotaExceeded)
+    ));
+    let mut app = App::new();
+    app.add_plugin(SavePlugin::default().with_backend_slots::<Progress, MemorySaveBackend>())
+        .unwrap();
+    app.world_mut()
+        .unwrap()
+        .resource_mut::<SaveManager<Progress, MemorySaveBackend>>()
+        .try_insert(slot)
+        .unwrap();
+    let closing = RuntimeInstance::start(app).unwrap().finish().unwrap_err();
+    assert!(closing.close_evidence().causes().iter().any(|c| matches!(
+        c,
+        RuntimeCloseCause::ParticipantError {
+            code: "save-rejected",
+            ..
+        }
+    )));
+}
+
+#[test]
+fn indeterminate_import_is_reported_without_blind_retry() {
+    let backend = MemorySaveBackend::default();
+    let mut slot =
+        DesktopSaveSlot::with_store_blocking(config(), SaveStore::with_backend(backend.clone()));
+    backend
+        .fail_next_commit(MemorySaveFault::Indeterminate)
+        .unwrap();
+    slot.try_import_verified(ManagedImportRequest {
+        expected_revision: slot.observed_revision(),
+        operation_id: SaveOperationId(73),
+        bytes: SaveStore::<MemorySaveBackend>::encode_snapshot(&Progress::new(5, 1)).unwrap(),
+        policy: ManagedImportPolicy::RequireUnchanged,
+    })
+    .unwrap();
+    let mut app = App::new();
+    app.add_plugin(SavePlugin::default().with_backend_slots::<Progress, MemorySaveBackend>())
+        .unwrap();
+    app.world_mut()
+        .unwrap()
+        .resource_mut::<SaveManager<Progress, MemorySaveBackend>>()
+        .try_insert(slot)
+        .unwrap();
+    let closing = RuntimeInstance::start(app).unwrap().finish().unwrap_err();
+    assert!(closing.close_evidence().causes().iter().any(|c| matches!(
+        c,
+        RuntimeCloseCause::ParticipantError {
+            code: "save-indeterminate",
+            ..
+        }
+    )));
+    assert_eq!(
+        block_on(backend.load_slot(&config().slot))
+            .unwrap()
+            .unwrap()
+            .revision
+            .revision,
+        0
+    );
+}

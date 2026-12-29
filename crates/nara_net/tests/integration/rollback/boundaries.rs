@@ -567,22 +567,7 @@ fn fixed_digest_propagates_nonfinite_and_codec_errors() {
 fn rejected_digest_does_not_commit_playback_stop() {
     let mut app = app_with_input();
     app.add_plugins(FixedInputReplayPlugin).unwrap();
-    app.world_mut().unwrap().resource_scope(
-        |world, mut replay: nara_ecs::Mut<FixedInputReplay>| {
-            let mut log = ReplayLog::default();
-            log.push_tick(
-                1,
-                STEP,
-                press("jump"),
-                ReplayObservation::digest_only([0; 32]),
-            )
-            .unwrap();
-            replay
-                .start_playback(log, |_| Ok(ReplayObservation::digest_only([0; 32])))
-                .unwrap();
-            replay.stop(&mut world.resource_mut::<FixedActionState>());
-        },
-    );
+    stop_replay(&mut app);
     let mut runner = RollbackWorldRunner::new(app).unwrap();
     #[derive(Resource)]
     struct Reject;
@@ -850,6 +835,7 @@ mod admission {
         let mut app = app_with_input();
         let audit = RollbackPlan::audit_app(&app);
         assert!(audit.is_ready());
+        assert!(!audit.has_app_coverage());
         assert_eq!(audit.checkpointable_plugins, [nara_input::INPUT_PLUGIN_ID]);
         app.add_plugins((Example::<0>, Example::<1>, Example::<2>))
             .unwrap();
@@ -870,4 +856,121 @@ mod admission {
         assert!(audit.has_incompatible());
         assert!(!audit.is_ready());
     }
+}
+
+fn stop_replay(app: &mut App) {
+    app.world_mut().unwrap().resource_scope(
+        |world, mut replay: nara_ecs::Mut<FixedInputReplay>| {
+            let mut log = ReplayLog::default();
+            log.push_tick(
+                1,
+                STEP,
+                press("jump"),
+                ReplayObservation::digest_only([0; 32]),
+            )
+            .unwrap();
+            replay
+                .start_playback(log, |_| Ok(ReplayObservation::digest_only([0; 32])))
+                .unwrap();
+            replay.stop(&mut world.resource_mut::<FixedActionState>());
+        },
+    );
+}
+
+#[test]
+fn delayed_clear_acknowledges_only_the_frozen_submission() {
+    use reelback_core::{BeforeFrame, RollbackBackend};
+    for delay in [0u8, 1, 3] {
+        let mut app = app_with_input();
+        app.add_plugins(FixedInputReplayPlugin).unwrap();
+        stop_replay(&mut app);
+        let mut session = session(app);
+        let target = BeforeFrame(delay.into());
+        let frozen = session.sim.sample_local(delay, &[LOCAL]).unwrap();
+        assert!(frozen.replay_buffer_clear);
+        assert_eq!(session.sim.sample_local(delay, &[LOCAL]).unwrap(), frozen);
+        let active = if delay == 0 {
+            frozen.clone()
+        } else {
+            Default::default()
+        };
+        session.sim.step(BeforeFrame(0), &[active]).unwrap();
+        assert!(
+            session
+                .sim
+                .commit_local_at(&frozen, REMOTE, target)
+                .is_err()
+        );
+        assert!(
+            session
+                .sim
+                .commit_local_at(&frozen, LOCAL, BeforeFrame(9))
+                .is_err()
+        );
+        session.sim.commit_local_at(&frozen, LOCAL, target).unwrap();
+        assert!(
+            !session
+                .sim
+                .sample_local(delay, &[LOCAL])
+                .unwrap()
+                .replay_buffer_clear
+        );
+        session
+            .sim
+            .step(BeforeFrame(1), &[Default::default()])
+            .unwrap();
+        stop_replay(session.app_mut());
+        let second = session.sim.sample_local(delay, &[LOCAL]).unwrap();
+        stop_replay(session.app_mut());
+        session
+            .sim
+            .step(BeforeFrame(2), &[Default::default()])
+            .unwrap();
+        session
+            .sim
+            .commit_local_at(&second, LOCAL, BeforeFrame(2 + u64::from(delay)))
+            .unwrap();
+        assert!(
+            session
+                .sim
+                .sample_local(delay, &[LOCAL])
+                .unwrap()
+                .replay_buffer_clear
+        );
+    }
+}
+#[test]
+fn player_clear_leaves_another_seats_press_buffered() {
+    use nara_net::input::QuantizedInputFrame as Frame;
+    use reelback_core::{BeforeFrame, RollbackBackend};
+    let mut app = app_with_input();
+    app.insert_resource(ActionBuffer::default().with_window("jump", STEP * 8))
+        .unwrap();
+    let mut s = session(app);
+    let both = [LOCAL, REMOTE].map(|seat| {
+        Frame::from_recorded_actions(
+            &RecordedActions::from_parts([], [edge(seat, "jump", ActionPhase::Started)], [])
+                .unwrap(),
+            false,
+            vec![],
+        )
+        .unwrap()
+    });
+    s.sim.step(BeforeFrame(0), &both).unwrap();
+    assert_eq!(buffered(&s).len(), 2);
+    let clear = Frame {
+        replay_buffer_clear: true,
+        ..Default::default()
+    };
+    s.sim
+        .step(BeforeFrame(1), &[clear, Frame::default()])
+        .unwrap();
+    let snapshot = s.app().world().resource::<ActionBuffer>().snapshot();
+    assert_eq!(
+        snapshot
+            .presses()
+            .map(|(seat, _, _)| seat)
+            .collect::<Vec<_>>(),
+        [REMOTE]
+    );
 }

@@ -1,14 +1,14 @@
-use kira::{
-    AudioManager, AudioManagerSettings, Frame,
-    backend::{Backend, Renderer},
-    track::MainTrackBuilder,
-};
-use nara_audio::{
+use crate::{
     MasteringProfile, VoiceId,
     realtime::{
         AudioRenderControl, AudioRenderEffect, COMMAND_CAPACITY, CRITICAL_RESERVE,
         RETIREMENT_CAPACITY, RenderAdmissionError as Error, RenderCommand as Op, RenderEvent,
     },
+};
+use kira::{
+    AudioManager, AudioManagerSettings, Frame,
+    backend::{Backend, Renderer},
+    track::MainTrackBuilder,
 };
 use std::{convert::Infallible, time::Duration};
 
@@ -275,7 +275,7 @@ fn measurement_counts_kira_clamp_and_custom_profiles_are_validated() {
     assert!(
         AudioRenderEffect::install_with_profile(
             &mut main,
-            MasteringProfile::Custom(nara_audio::LookaheadLimiterSettings {
+            MasteringProfile::Custom(crate::LookaheadLimiterSettings {
                 attack_ms: f32::NAN,
                 ..Default::default()
             })

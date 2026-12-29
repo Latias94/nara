@@ -42,6 +42,7 @@ impl AudioRollbackReconciler {
             mixer,
             clips,
             stats: &mut self.stats,
+            expired: &mut self.expired,
             receipts: &mut self.receipts,
             duplicates: &self.duplicates,
         };
@@ -51,6 +52,8 @@ impl AudioRollbackReconciler {
         };
         self.stats.confirmed_tick = self.core.confirmed_tick();
         self.stats.pending = self.core.pending() as u32;
+        self.expired
+            .retain(|key, _| self.core.state((*key).into()).is_some());
         self.receipts
             .retain(|key, _| self.core.binding((*key).into()).is_some());
         mixer.rollback = self.snapshot();
@@ -62,12 +65,18 @@ struct AudioPresenter<'a> {
     mixer: &'a mut AudioMixer,
     clips: &'a Assets<AudioClip>,
     stats: &'a mut AudioRollbackSnapshot,
+    expired: &'a mut std::collections::BTreeMap<AudioCueKey, AudioCueIntent>,
     receipts: &'a mut std::collections::BTreeMap<AudioCueKey, StartReceipt>,
     duplicates: &'a std::sync::Arc<std::sync::atomic::AtomicU64>,
 }
 impl CuePresenter<AudioCueIntent, OneShot> for AudioPresenter<'_> {
     type Error = Error;
     fn admit(&mut self, _: Action, intent: &AudioCueIntent) -> Result<OneShot, Error> {
+        // A gesture timeout happens after admission. Preserve that terminal
+        // outcome if replay removes and later restores the identical payload.
+        if self.expired.remove(&intent.key).as_ref() == Some(intent) {
+            return Err(Error::Expired);
+        }
         let clip = self.clips.get(intent.clip).ok_or(Error::NotResident)?;
         let shot = self.mixer.play_one_shot_with(
             clip,
@@ -83,11 +92,29 @@ impl CuePresenter<AudioCueIntent, OneShot> for AudioPresenter<'_> {
                 ..Default::default()
             });
         shot.on_start(receipt.clone());
+        self.stats.admissions += 1;
         self.mixer.annotate_cue(intent.key);
         Ok(shot)
     }
-    fn unstarted(&self, shot: &OneShot) -> bool {
-        shot.unstarted()
+    fn expired(&self, _: &AudioCueIntent, error: &Error) -> bool {
+        matches!(error, Error::Expired)
+    }
+    fn start_gate(&self, shot: &OneShot) -> Option<std::sync::Arc<nara_app::CueStartGate>> {
+        Some(shot.gate())
+    }
+    fn cancelled_before_start(&mut self, intent: &AudioCueIntent, shot: &mut OneShot) {
+        if shot.expired() {
+            self.expired.insert(intent.key, intent.clone());
+        }
+        shot.stop();
+        self.receipts.remove(&intent.key);
+        self.stats.cancelled += 1;
+        record(
+            self.mixer,
+            intent,
+            crate::VoiceAdmissionOutcome::Cancelled,
+            crate::VoiceDecisionReason::RollbackInvalidated,
+        );
     }
     fn correct(&mut self, action: Action, intent: &AudioCueIntent, shot: Option<&mut OneShot>) {
         use crate::{VoiceAdmissionOutcome as Outcome, VoiceDecisionReason as Reason};
@@ -100,10 +127,6 @@ impl CuePresenter<AudioCueIntent, OneShot> for AudioPresenter<'_> {
                     Outcome::Cancelled,
                     Reason::RollbackInvalidated,
                 );
-                if shot.as_ref().is_some_and(|s| s.unstarted()) {
-                    shot.unwrap().stop();
-                    return;
-                }
                 if let AudioConfirmationPolicy::Speculative {
                     grace_frames,
                     fade_frames,
@@ -115,6 +138,7 @@ impl CuePresenter<AudioCueIntent, OneShot> for AudioPresenter<'_> {
                 }
             }
             Action::ReplacePayload => {
+                self.expired.remove(&intent.key);
                 self.receipts.remove(&intent.key);
                 if let Some(shot) = shot {
                     shot.stop();
@@ -178,6 +202,7 @@ fn duplicate_receipts_count_only_rendered_starts_for_the_same_payload() {
         mixer: &mut m,
         clips: &clips,
         stats: &mut ledger.stats,
+        expired: &mut ledger.expired,
         receipts: &mut ledger.receipts,
         duplicates: &ledger.duplicates,
     };

@@ -128,6 +128,8 @@ pub struct AudioMusicSnapshot {
 
 #[derive(Debug, Clone, Copy, PartialEq, Default)]
 pub struct AudioRollbackSnapshot {
+    /// Successful bindings, including voices still waiting for a gesture or render block.
+    pub admissions: u64,
     pub confirmed_tick: Option<u64>,
     pub pending: u32,
     pub deduplicated: u64,
@@ -230,7 +232,9 @@ impl AudioMixer {
     /// Output, command and mastering measurements from the main-track renderer.
     pub fn causal_snapshot(&self) -> AudioCausalSnapshot {
         let device = self.backend_diagnostics();
-        let render = self.render_control();
+        let Ok(render) = self.render_control() else {
+            return AudioCausalSnapshot::unavailable();
+        };
         let master = render.meter();
         let mut realtime = render.snapshot();
         if device.context_state.is_some() {

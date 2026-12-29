@@ -130,9 +130,6 @@ impl FixedCheckpoint for AudioPlayer {
     }
 
     fn encode_shared(world: &World, out: &mut FixedBytes<'_>) {
-        let settings = world.resource::<RuntimeTimeSettings>();
-        out.flag(settings.paused());
-        out.f32(settings.time_scale());
         let d = world.resource::<AudioDopplerSettings>();
         out.floats([d.speed_of_sound, d.min_pitch_ratio, d.max_pitch_ratio]);
         let budget = world.resource::<AudioAcousticBudget>();
@@ -209,7 +206,6 @@ impl FixedCheckpoint for AudioPlayer {
         let active_listeners = listeners(world);
         let history = world.resource::<DopplerHistory>().gameplay.clone();
         let doppler = *world.resource::<AudioDopplerSettings>();
-        let time = *world.resource::<RuntimeTimeSettings>();
         Box::new(move |world, phase, extra| {
             if phase == FixedRestorePhase::Finalize {
                 {
@@ -226,16 +222,6 @@ impl FixedCheckpoint for AudioPlayer {
                 }
                 if *world.resource::<AudioDopplerSettings>() != doppler {
                     world.insert_resource(doppler);
-                }
-                // The frame clamp belongs to the host. Only restore clock controls
-                // included in the fixed encoding.
-                let mut current = *world.resource::<RuntimeTimeSettings>();
-                if current.paused() != time.paused() || current.time_scale() != time.time_scale() {
-                    current.set_paused(time.paused());
-                    current
-                        .set_time_scale(time.time_scale())
-                        .expect("captured valid clock scale");
-                    world.insert_resource(current);
                 }
                 return Ok(());
             }

@@ -22,6 +22,7 @@ impl MockOutputTimeline {
         }
     }
 
+    #[cfg(test)]
     pub fn gameplay_elapsed(&self) -> std::time::Duration {
         self.gameplay_elapsed
     }

@@ -1,7 +1,8 @@
 //! Bounded, text-free correlations for projected input and action contributions.
 use crate::{ActionPhase, InputDeviceKind, InputSeatId, InputWindowId, ModalPolicy};
+use nara_core::diagnostics::BoundedHistory;
 use nara_ecs::Resource;
-use std::collections::VecDeque;
+use std::{collections::VecDeque, sync::OnceLock};
 
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Hash, PartialOrd, Ord)]
 pub struct BindingRevision(pub u64);
@@ -220,18 +221,25 @@ impl InputCausalState {
 
 struct LedgerEntry {
     record: InputDispositionRecord,
-    finalized: Option<InputDisposition>,
+    finalized: OnceLock<InputDisposition>,
 }
 
 /// Admission allocates a session-local ID. Routing appends one record per projected
 /// edge/contribution before cleanup. Applied receipts read the final disposition.
-#[derive(Resource, Default)]
+#[derive(Resource)]
 pub struct InputCorrelationLedger {
     next: u64,
-    records: VecDeque<LedgerEntry>,
-    overwritten: u64,
+    records: BoundedHistory<LedgerEntry>,
 }
 
+impl Default for InputCorrelationLedger {
+    fn default() -> Self {
+        Self {
+            next: 0,
+            records: BoundedHistory::new(Self::CAPACITY),
+        }
+    }
+}
 impl InputCorrelationLedger {
     pub const CAPACITY: usize = 2048;
     pub fn allocate(&mut self) -> Option<InputCorrelationId> {
@@ -240,13 +248,9 @@ impl InputCorrelationLedger {
     }
 
     pub fn record(&mut self, record: InputDispositionRecord) {
-        if self.records.len() == Self::CAPACITY {
-            self.records.pop_front();
-            self.overwritten = self.overwritten.saturating_add(1);
-        }
-        self.records.push_back(LedgerEntry {
+        self.records.push(LedgerEntry {
             record,
-            finalized: None,
+            finalized: OnceLock::new(),
         });
     }
 
@@ -263,17 +267,13 @@ impl InputCorrelationLedger {
     pub fn finalize(&mut self, id: InputCorrelationId, disposition: InputDisposition) -> bool {
         let Some(last) = self
             .records
-            .iter_mut()
+            .iter()
             .rev()
             .find(|r| r.record.correlation == id)
         else {
             return false;
         };
-        if let Some(result) = last.finalized {
-            return result == disposition;
-        }
-        last.finalized = Some(disposition);
-        true
+        *last.finalized.get_or_init(|| disposition) == disposition
     }
 
     pub fn disposition(&self, id: InputCorrelationId) -> Option<InputDisposition> {
@@ -282,10 +282,12 @@ impl InputCorrelationLedger {
             .rev()
             .find(|r| r.record.correlation == id)?
             .finalized
+            .get()
+            .copied()
     }
 
     pub fn overwritten(&self) -> u64 {
-        self.overwritten
+        self.records.overwritten()
     }
 }
 

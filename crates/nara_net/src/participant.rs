@@ -85,6 +85,12 @@ pub trait SettlementHook: Send + Sync + 'static {
     /// Unique stable hook identifier used for deterministic merge ordering.
     fn id(&self) -> &'static str;
 
+    /// Exclusive effect source. Qualified hook IDs default to their final segment.
+    /// All returned effects must use this source and unique (tick, ordinal) keys.
+    fn source(&self) -> &'static str {
+        self.id().rsplit('.').next().unwrap_or_default()
+    }
+
     /// Atomically settles effects up to `settled_nara_tick` (mapped from `CompletedTick(T) -> T+1`).
     /// On error, the subsystem MUST retain its previous watermark, publication, and pending queues.
     fn settle(

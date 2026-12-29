@@ -174,6 +174,14 @@ mod prediction {
         fn checkpoint_tainted(&self) -> bool {
             false
         }
+        fn local_committed_at(
+            &mut self,
+            input: &Self::Input,
+            _seat: usize,
+            _target: BeforeFrame,
+        ) -> Result<(), NetError> {
+            self.local_committed(input)
+        }
         fn local_committed(&mut self, _: &Self::Input) -> Result<(), NetError> {
             Ok(())
         }
@@ -398,7 +406,11 @@ mod prediction {
             let result = room.advance_local_frame_effectful(&mut self.sim, input.clone(), now);
             // A send error can follow a committed step. Never consume a wait or retry.
             if room.session().current_frame() > before
-                && let Err(e) = self.sim.local_committed(&input)
+                && let Err(e) = self.sim.local_committed_at(
+                    &input,
+                    room.session().config().local_player,
+                    target,
+                )
             {
                 self.poisoned = true;
                 return Err(e);
@@ -413,7 +425,7 @@ mod prediction {
             &mut self,
             generation: u64,
             world: impl FnOnce(&mut S) -> Result<&mut nara_ecs::World, NetError>,
-            publish: impl FnOnce(&[SettledHostEffect]) -> Result<(), NetError>,
+            publish: impl FnMut(&[SettledHostEffect]) -> Result<(), NetError>,
         ) -> Result<(), NetError> {
             if self.simulation().is_none() {
                 return Err(NetError::InvalidConfig("poisoned arena"));
@@ -425,11 +437,13 @@ mod prediction {
                 self.settlement.drive(
                     world,
                     Some(AuthorityDomain::ArenaCommitted),
-                    t,
-                    generation,
+                    nara_app::SettlementBoundary {
+                        completed_fixed_tick: crate::timeline::settled_to_nara_tick(t)?,
+                        restore_generation: generation,
+                    },
                     || room.drain_confirmed_effects(),
                     publish,
-                )?
+                )?;
             }
             Ok(())
         }

@@ -1,6 +1,6 @@
 use std::{
     fmt,
-    sync::{Arc, Mutex, PoisonError, Weak},
+    sync::{Arc, Mutex, Weak},
     time::Duration,
 };
 
@@ -406,16 +406,24 @@ pub struct AudioPlayerUpdate<'w, 's> {
     players: Query<'w, 's, PlayerQuery>,
 }
 
+fn lock_voice(
+    voice: &Mutex<PlayerVoice>,
+) -> Result<std::sync::MutexGuard<'_, PlayerVoice>, AudioError> {
+    voice.lock().map_err(|poisoned| {
+        // Only touch the immutable shutdown latch. Never reuse poisoned controls.
+        poisoned.get_ref().routed.quarantine();
+        AudioError::OutputQuarantined
+    })
+}
+
 pub(super) fn sync_player_clocks(
     players: Query<(&AudioPlayer, &AudioPlayback), Changed<AudioPlayer>>,
 ) {
     for (player, playback) in &players {
-        if let Some(voice) = playback.live() {
-            voice
-                .lock()
-                .unwrap()
-                .routed
-                .set_clock_mode(player.clock_mode);
+        if let Some(voice) = playback.live()
+            && let Ok(voice) = lock_voice(&voice)
+        {
+            voice.routed.set_clock_mode(player.clock_mode);
         }
     }
 }

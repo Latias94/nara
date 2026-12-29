@@ -88,25 +88,40 @@ struct Direct {
     class: IntentClass,
     at: u64,
 }
+enum Request {
+    Intent(PendingAudioIntent),
+    Direct(Box<Direct>),
+}
+impl Request {
+    fn class(&self) -> IntentClass {
+        match self {
+            Self::Intent(i) => i.class,
+            Self::Direct(d) => d.class,
+        }
+    }
+}
 #[derive(Default)]
 pub struct PendingAudioIntents {
-    direct: VecDeque<Direct>,
-    queue: VecDeque<PendingAudioIntent>,
+    queue: VecDeque<Request>,
     stats: PendingIntentStats,
     voices: BTreeMap<IntentKey, RoutedVoice<StaticSoundHandle>>,
     transition: Option<IntentKey>,
 }
 impl PendingAudioIntents {
     pub fn len(&self) -> usize {
-        self.queue.len() + self.direct.len()
+        self.queue.len()
     }
     fn count(&self, class: IntentClass) -> usize {
-        self.queue.iter().filter(|p| p.class == class).count()
-            + self
-                .direct
-                .iter()
-                .filter(|p| p.class == class && p.pending.waiting())
-                .count()
+        self.queue
+            .iter()
+            .filter(|p| {
+                p.class() == class && !matches!(p, Request::Direct(d) if !d.pending.waiting())
+            })
+            .count()
+    }
+    fn enqueue(&mut self, request: Request) {
+        let i = self.queue.partition_point(|p| p.class() <= request.class());
+        self.queue.insert(i, request);
     }
     pub(crate) fn defer(
         &mut self,
@@ -116,7 +131,8 @@ impl PendingAudioIntents {
         pending: DeferredShot,
         at: u64,
     ) -> bool {
-        self.direct.retain(|d| d.pending.waiting());
+        self.queue
+            .retain(|p| !matches!(p, Request::Direct(d) if !d.pending.waiting()));
         let class = match bus.as_str() {
             "ui" => IntentClass::Ui,
             "voice" => IntentClass::Announcement,
@@ -126,18 +142,14 @@ impl PendingAudioIntents {
             self.stats.rejected += 1;
             return false;
         }
-        let i = self.direct.partition_point(|p| p.class <= class);
-        self.direct.insert(
-            i,
-            Direct {
-                clip: clip.clone(),
-                bus: bus.clone(),
-                settings,
-                pending,
-                class,
-                at,
-            },
-        );
+        self.enqueue(Request::Direct(Box::new(Direct {
+            clip: clip.clone(),
+            bus: bus.clone(),
+            settings,
+            pending,
+            class,
+            at,
+        })));
         true
     }
     pub fn is_empty(&self) -> bool {
@@ -160,6 +172,10 @@ impl PendingAudioIntents {
         if let Some(slot) = self
             .queue
             .iter_mut()
+            .filter_map(|p| match p {
+                Request::Intent(i) => Some(i),
+                _ => None,
+            })
             .find(|p| p.class == class && (class == IntentClass::Music || p.key == intent.key))
         {
             *slot = intent;
@@ -170,12 +186,12 @@ impl PendingAudioIntents {
             self.stats.rejected += 1;
             return false;
         }
-        let i = self.queue.partition_point(|p| p.class <= class);
-        self.queue.insert(i, intent);
+        self.enqueue(Request::Intent(intent));
         true
     }
     pub fn stop(&mut self, key: IntentKey, director: Option<&mut MusicDirector>) {
-        self.queue.retain(|p| p.key != key);
+        self.queue
+            .retain(|p| !matches!(p, Request::Intent(i) if i.key == key));
         if let Some(v) = self.voices.remove(&key) {
             v.stop();
         }
@@ -187,7 +203,8 @@ impl PendingAudioIntents {
         }
     }
     pub fn despawn(&mut self, id: AudioSourceId, director: Option<&mut MusicDirector>) {
-        self.queue.retain(|p| p.key.emitter != id);
+        self.queue
+            .retain(|p| !matches!(p, Request::Intent(i) if i.key.emitter == id));
         self.voices.retain(|k, v| {
             if k.emitter == id {
                 v.stop();
@@ -219,66 +236,79 @@ impl PendingAudioIntents {
             })
             .ceil() as u64;
         self.voices.retain(|_, v| v.current());
-        self.queue.retain(|intent| {
-            if intent.expired(now_ms.saturating_add(delay)) {
-                self.stats.expired += 1;
-                mixer.record_decision(
-                    intent.bus(),
-                    Reason::ExpiredIntent,
-                    Some(AudioSourceKey(intent.key.channel)),
-                    Outcome::Cancelled,
-                    0,
-                    0.,
-                );
-                false
-            } else {
-                true
+        self.queue.retain(|request| match request {
+            Request::Intent(intent) => {
+                if intent.expired(now_ms.saturating_add(delay)) {
+                    self.stats.expired += 1;
+                    mixer.record_decision(
+                        intent.bus(),
+                        Reason::ExpiredIntent,
+                        Some(AudioSourceKey(intent.key.channel)),
+                        Outcome::Cancelled,
+                        0,
+                        0.,
+                    );
+                    false
+                } else {
+                    true
+                }
             }
-        });
-        self.direct.retain(|d| {
-            if !d.pending.waiting() {
-                return false;
-            }
-            if d.class
-                .ttl()
-                .is_some_and(|ttl| now_ms.saturating_add(delay).saturating_sub(d.at) >= ttl)
-            {
-                d.pending.cancel();
-                mixer.record_decision(
-                    &d.bus,
-                    Reason::ExpiredIntent,
-                    d.settings.source,
-                    Outcome::Cancelled,
-                    d.settings.priority,
-                    0.,
-                );
-                self.stats.expired += 1;
-                false
-            } else {
-                true
+            Request::Direct(d) => {
+                if !d.pending.waiting() {
+                    return false;
+                }
+                if d.class
+                    .ttl()
+                    .is_some_and(|ttl| now_ms.saturating_add(delay).saturating_sub(d.at) >= ttl)
+                {
+                    d.pending.expire();
+                    mixer.record_decision(
+                        &d.bus,
+                        Reason::ExpiredIntent,
+                        d.settings.source,
+                        Outcome::Cancelled,
+                        d.settings.priority,
+                        0.,
+                    );
+                    self.stats.expired += 1;
+                    false
+                } else {
+                    true
+                }
             }
         });
         if !ready {
             return;
         }
-        for _ in 0..self.len().min(16) {
-            if let Some(d) = self
-                .direct
-                .pop_front_if(|d| self.queue.front().is_none_or(|q| d.class < q.class))
-            {
-                match mixer.realize_shot(&d.clip, &d.bus, d.settings) {
-                    Ok(s) => {
-                        d.pending.realize(s, mixer.cue_time);
-                        self.stats.realized += 1;
-                    }
-                    Err(_) => {
-                        d.pending.cancel();
-                        self.stats.rejected += 1;
-                    }
-                }
+        // Rotate exactly one bounded snapshot. Requeueing the untouched suffix too
+        // preserves class and insertion order even when the start budget runs out.
+        let mut starts_left = 16;
+        for _ in 0..self.len() {
+            let request = self.queue.pop_front().expect("snapshot length");
+            if starts_left == 0 {
+                self.queue.push_back(request);
                 continue;
             }
-            let intent = self.queue.pop_front().unwrap();
+            let intent = match request {
+                Request::Intent(intent) => intent,
+                Request::Direct(d) => {
+                    match mixer.realize_shot(&d.clip, &d.bus, d.settings, &d.pending) {
+                        Ok(s) => {
+                            d.pending.realize(s, mixer.cue_time);
+                            self.stats.realized += 1;
+                            starts_left -= 1;
+                        }
+                        Err(crate::AudioError::SoundCapacity(_)) => {
+                            self.queue.push_back(Request::Direct(d))
+                        }
+                        Err(_) => {
+                            d.pending.cancel();
+                            self.stats.rejected += 1;
+                        }
+                    }
+                    continue;
+                }
+            };
             let key = intent.key;
             match &intent.target {
                 IntentTarget::Bgm {
@@ -296,7 +326,7 @@ impl PendingAudioIntents {
                 }
                 IntentTarget::State(id) => {
                     let Some(d) = director.as_deref_mut() else {
-                        self.queue.push_back(intent);
+                        self.queue.push_back(Request::Intent(intent));
                         continue;
                     };
                     if d.request(*id).is_err() {
@@ -311,7 +341,7 @@ impl PendingAudioIntents {
                     priority,
                 } => {
                     let Some(clip) = clips.get(*handle) else {
-                        self.queue.push_back(intent);
+                        self.queue.push_back(Request::Intent(intent));
                         continue;
                     };
                     if intent.class == IntentClass::Loop && self.voices.contains_key(&key) {
@@ -341,8 +371,8 @@ impl PendingAudioIntents {
                 }
             }
             self.stats.realized += 1;
+            starts_left -= 1;
         }
-        self.queue.make_contiguous().sort_by_key(|i| i.class);
     }
 }
 impl AudioMixer {

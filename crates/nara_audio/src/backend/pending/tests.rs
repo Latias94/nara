@@ -52,7 +52,13 @@ fn latest_bgm() {
         assert!(q.push(intent(Music, id)));
     }
     assert_eq!(q.len(), 1);
-    assert!(matches!(q.queue[0].target, IntentTarget::State(99)));
+    assert!(matches!(
+        q.queue[0],
+        Request::Intent(PendingAudioIntent {
+            target: IntentTarget::State(99),
+            ..
+        })
+    ));
 }
 #[test]
 fn stable_loop_coalesces() {
@@ -302,4 +308,133 @@ fn speculative_wait_revoke_and_restore_before_unlock_plays_once() {
     assert!((pcm[120] - 0.1).abs() < 1e-5);
     assert_eq!(ledger.physical_starts(key), 1);
     assert_eq!(ledger.snapshot().duplicate_starts, 0);
+}
+
+#[test]
+fn unavailable_loops_do_not_spend_start_credits() {
+    for n in [16, 17, 128] {
+        let (mut m, clips, i) = setup();
+        let IntentTarget::Clip { handle, .. } = i.target else {
+            unreachable!()
+        };
+        let mut q = PendingAudioIntents::default();
+        for k in 0..n {
+            assert!(q.push(intent(Loop, k)));
+        }
+        for (channel, class) in [(202, Combat), (201, Ui), (200, Announcement), (203, Ui)] {
+            let mut ready = i.clone();
+            ready.class = class;
+            ready.key.channel = channel;
+            assert!(q.push(ready));
+        }
+        let direct = DeferredShot::default();
+        let ui = AudioBusId::new("ui");
+        m.add_bus(ui.clone()).unwrap();
+        assert!(q.defer(
+            clips.get(handle).unwrap(),
+            &ui,
+            VoiceSettings::default(),
+            direct.clone(),
+            0
+        ));
+        q.update(50, true, &mut m, &clips, None);
+        assert_eq!(q.len(), n as usize);
+        assert_eq!(q.stats.realized, 5);
+        assert_eq!(q.stats.expired, 0);
+        assert_eq!(
+            m.voice_decisions()
+                .iter()
+                .map(|d| d.source.0)
+                .collect::<Vec<_>>(),
+            [200, 201, 203, 4, 202]
+        );
+        assert!(m.render_mock_pcm(&mut [0.; 128]));
+        assert_eq!(direct.gate().state(), nara_app::CueState::Started);
+    }
+}
+
+#[test]
+fn deferred_rollback_capacity_retries_until_ttl_then_stays_silent() {
+    use crate::{
+        AudioConfirmationPolicy, AudioCueIntent, AudioCueKey, AudioRollbackReconciler, CueId,
+    };
+    for expired in [false, true] {
+        let (mut m, clips, i) = setup();
+        let IntentTarget::Clip { handle, .. } = i.target else {
+            unreachable!()
+        };
+        let key = AudioCueKey {
+            sim_tick: 1,
+            source: AudioSourceId(7),
+            cue: CueId(1),
+        };
+        let cue = AudioCueIntent {
+            key,
+            clip: handle,
+            bus: AudioBusId::SFX,
+            priority: 1,
+            payload_fingerprint: 9,
+            policy: AudioConfirmationPolicy::Speculative {
+                grace_frames: 12,
+                fade_frames: 12,
+            },
+        };
+        let mut ledger = AudioRollbackReconciler::default();
+        gesture(&mut m, true);
+        ledger.begin_replay_batch(1, 1, 0).unwrap();
+        ledger
+            .record_tick_cues(1, std::slice::from_ref(&cue))
+            .unwrap();
+        ledger.finish_replay_batch(&mut m, &clips).unwrap();
+        gesture(&mut m, false);
+        let limits = m.voice_limits();
+        m.set_voice_limits(crate::VoiceAdmissionLimits {
+            physical: 0,
+            ..limits
+        })
+        .unwrap();
+        let mut queue = std::mem::take(&mut m.intents);
+        queue.update(1, true, &mut m, &clips, None);
+        assert_eq!(queue.len(), 1);
+        assert_eq!(ledger.physical_starts(key), 0);
+        m.set_voice_limits(limits).unwrap();
+        queue.update(if expired { 200 } else { 2 }, true, &mut m, &clips, None);
+        assert!(queue.is_empty());
+        assert_eq!(queue.stats.expired, u64::from(expired));
+        if expired {
+            assert_eq!(
+                ledger.state(key),
+                Some(nara_app::CueState::ExpiredTombstone)
+            );
+        }
+        ledger.begin_replay_batch(1, 1, 1).unwrap();
+        ledger
+            .record_tick_cues(1, std::slice::from_ref(&cue))
+            .unwrap();
+        ledger.finish_replay_batch(&mut m, &clips).unwrap();
+        let mut pcm = [0.; 256];
+        m.render_mock_pcm(&mut pcm);
+        assert_eq!(pcm.iter().any(|v| *v != 0.), !expired);
+        assert_eq!(ledger.snapshot().admissions, 1);
+        assert_eq!(ledger.physical_starts(key), u32::from(!expired));
+        if expired {
+            for batch in [&[][..], std::slice::from_ref(&cue)] {
+                ledger.begin_replay_batch(1, 1, 2).unwrap();
+                ledger.record_tick_cues(1, batch).unwrap();
+                ledger.finish_replay_batch(&mut m, &clips).unwrap();
+            }
+            assert_eq!(
+                ledger.state(key),
+                Some(nara_app::CueState::ExpiredTombstone)
+            );
+            assert_eq!(ledger.snapshot().admissions, 1);
+            let mut changed = cue;
+            changed.payload_fingerprint += 1;
+            ledger.begin_replay_batch(1, 1, 3).unwrap();
+            ledger.record_tick_cues(1, &[changed]).unwrap();
+            ledger.finish_replay_batch(&mut m, &clips).unwrap();
+            m.render_mock_pcm(&mut pcm);
+            assert_eq!(ledger.physical_starts(key), 1);
+        }
+    }
 }

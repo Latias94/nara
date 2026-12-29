@@ -4,6 +4,7 @@ use crate::{
     calibration::pipeline::CalibratedSample,
     control::{Control, ControlLoss, Sample},
 };
+use nara_core::diagnostics::BoundedHistory;
 use nara_ecs::{ResMut, Resource, SystemParam};
 use std::collections::VecDeque;
 
@@ -21,18 +22,22 @@ pub struct InputTraceRecord {
     pub binding_id: Option<u64>,
     pub action_id: Option<u64>,
 }
-#[derive(Resource, Default)]
+#[derive(Resource)]
 pub struct InputTrace {
     capacity: usize,
-    records: VecDeque<InputTraceRecord>,
-    dropped: u64,
+    records: BoundedHistory<InputTraceRecord>,
+}
+impl Default for InputTrace {
+    fn default() -> Self {
+        Self::with_capacity(0)
+    }
 }
 impl InputTrace {
     pub const DEFAULT_CAPACITY: usize = 2048;
     pub fn with_capacity(capacity: usize) -> Self {
         Self {
             capacity,
-            ..Default::default()
+            records: BoundedHistory::new(capacity),
         }
     }
     pub fn enable(&mut self, capacity: usize) {
@@ -45,7 +50,7 @@ impl InputTrace {
         self.records.iter()
     }
     pub fn dropped(&self) -> u64 {
-        self.dropped
+        self.records.dropped()
     }
     pub fn is_enabled(&self) -> bool {
         self.capacity != 0
@@ -54,11 +59,7 @@ impl InputTrace {
         if self.capacity == 0 {
             return;
         }
-        if self.records.len() == self.capacity {
-            self.records.pop_front();
-            self.dropped = self.dropped.saturating_add(1);
-        }
-        self.records.push_back(record);
+        self.records.push(record);
     }
 }
 fn identifier(name: &str) -> u64 {

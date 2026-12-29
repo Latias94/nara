@@ -102,7 +102,10 @@ impl AudioPlayback {
         if (!tick.virtualizes || tick.direct)
             && let Some(live) = self.live()
         {
-            let voice = live.lock().unwrap_or_else(PoisonError::into_inner);
+            let Ok(voice) = lock_voice(&live) else {
+                self.fail(AudioError::OutputQuarantined);
+                return None;
+            };
             let stolen = voice.routed.was_stolen();
             if !tick.virtualizes && stolen {
                 self.reset(PlaybackState::Stopped);

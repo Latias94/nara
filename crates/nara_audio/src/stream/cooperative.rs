@@ -117,19 +117,29 @@ const CAPACITY: usize = 4096;
 pub(crate) struct PcmPump(Arc<std::sync::Mutex<Vec<Feeder>>>);
 impl PcmPump {
     pub(crate) fn reap(&self) {
-        self.0
-            .lock()
-            .unwrap()
-            .retain(|feeder| !feeder.pcm.is_abandoned());
+        self.service(false);
     }
     pub(crate) fn fill(&self) {
-        self.0.lock().unwrap().retain_mut(|feeder| {
+        self.service(true);
+    }
+    fn service(&self, fill: bool) {
+        let mut feeders = match self.0.lock() {
+            Ok(mut registry) => std::mem::take(&mut *registry),
+            Err(_) => return,
+        };
+        feeders.retain_mut(|feeder| {
             if feeder.pcm.is_abandoned() {
                 return false;
             }
-            feeder.fill();
+            if fill {
+                feeder.fill();
+            }
             true
         });
+        if let Ok(mut registry) = self.0.lock() {
+            feeders.append(&mut registry);
+            *registry = feeders;
+        }
     }
 }
 struct Feeder {
@@ -221,7 +231,10 @@ impl SampleWindow for CooperativeWindow {
         };
         feeder.fill();
         pump.reap();
-        pump.0.lock().unwrap().push(feeder);
+        pump.0
+            .lock()
+            .map_err(|_| AudioStreamError::DecoderPanicked)?
+            .push(feeder);
         Ok(Self {
             lease: Arc::downgrade(&lease),
             requests,

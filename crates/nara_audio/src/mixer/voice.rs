@@ -4,7 +4,7 @@ use std::sync::{
 };
 
 use kira::{
-    Frame, PlaySoundError, Tween,
+    Frame, Tween,
     effect::Effect,
     info::Info,
     sound::{Sound, SoundData},
@@ -17,7 +17,7 @@ use crate::{
 };
 
 use super::{
-    SpatialSendLevels,
+    SpatialSendLevels, VoiceError,
     sends::{VoiceSendBus, VoiceSendControl, VoiceSendTap},
 };
 
@@ -102,7 +102,8 @@ const CANCELLED: u8 = 3;
 
 pub(super) struct VoiceStatus {
     generation: std::sync::atomic::AtomicU32,
-    pub(super) started: AtomicBool,
+    gate: Arc<nara_app::CueStartGate>,
+    fatal: Arc<AtomicBool>,
     receipt: std::sync::OnceLock<crate::rollback::StartReceipt>,
     reported: AtomicBool,
     pub(super) retired: AtomicBool,
@@ -136,6 +137,7 @@ impl VoiceStatus {
         self.end(STOLEN);
     }
     fn end(&self, state: u8) {
+        let _ = self.gate.try_cancel();
         let _ = self
             .state
             .compare_exchange(ACTIVE, state, Ordering::Relaxed, Ordering::Relaxed);
@@ -163,9 +165,11 @@ struct PendingSend {
     writer: std::sync::Mutex<rtrb::Producer<Box<VoiceSendTap>>>,
 }
 
+type CorrectionWriter = kira::command::CommandWriter<Option<(u32, u32)>>;
+
 pub(crate) struct RoutedVoice<H> {
     pub(crate) handle: H,
-    pub(crate) reconcile: kira::command::CommandWriter<Option<(u32, u32)>>,
+    reconcile: std::sync::Mutex<CorrectionWriter>,
     id: crate::VoiceId,
     pause_gate: PauseGate,
     status: Arc<VoiceStatus>,
@@ -175,9 +179,22 @@ pub(crate) struct RoutedVoice<H> {
 }
 
 impl<H> RoutedVoice<H> {
+    pub(crate) fn quarantine(&self) {
+        self.status.fatal.store(true, Ordering::Release);
+        self.stop();
+    }
+    pub(crate) fn gate(&self) -> Arc<nara_app::CueStartGate> {
+        self.status.gate.clone()
+    }
+    pub(crate) fn reconcile(&self, envelope: Option<(u32, u32)>) {
+        match self.reconcile.lock() {
+            Ok(mut writer) => writer.write(envelope),
+            Err(_) => self.quarantine(),
+        }
+    }
     pub(crate) fn on_start(&self, receipt: crate::rollback::StartReceipt) {
         let _ = self.status.receipt.set(receipt);
-        if self.status.started.load(Ordering::Acquire) {
+        if self.status.gate.state() == nara_app::CueState::Started {
             self.status.report_start();
         }
     }
@@ -292,36 +309,55 @@ impl VoiceSlots {
         &mut self,
         data: D,
         config: VoiceConfig,
-    ) -> Result<RoutedVoice<D::Handle>, PlaySoundError<D::Error>> {
+    ) -> Result<RoutedVoice<D::Handle>, VoiceError<D::Error>> {
         self.play_prepared(|| data, config)
     }
     pub(super) fn play_prepared<D: SoundData>(
         &mut self,
         prepare: impl FnOnce() -> D,
         config: VoiceConfig,
-    ) -> Result<RoutedVoice<D::Handle>, PlaySoundError<D::Error>> {
+    ) -> Result<RoutedVoice<D::Handle>, VoiceError<D::Error>> {
+        self.play_gated(prepare, config, Arc::default())
+    }
+    pub(super) fn play_gated<D: SoundData>(
+        &mut self,
+        prepare: impl FnOnce() -> D,
+        config: VoiceConfig,
+        gate: Arc<nara_app::CueStartGate>,
+    ) -> Result<RoutedVoice<D::Handle>, VoiceError<D::Error>> {
         use crate::VoiceDecisionReason as Reason;
-        let mut control = self.control.lock().unwrap();
-        control.reclaim();
-        let mut pool = self.pool.lock().unwrap();
-        let mut decision = pool.request(self.bus, config, &control);
-        let reservation = pool
-            .prepare(self.bus, config, &mut decision)
-            .map_err(|reason| {
-                pool.reject(decision, reason, config);
-                PlaySoundError::SoundLimitReached
+        self.control.reclaim()?;
+        let (token, stamp, id) = {
+            let mut control = self.control.control()?;
+            let mut pool = self.control.lock(&self.pool)?;
+            let mut decision = pool.request(self.bus, config, &control);
+            pool.prepare(self.bus, config, &mut decision)
+                .map_err(|reason| {
+                    pool.reject(decision, reason, config);
+                    VoiceError::SoundLimitReached
+                })?;
+            let id = control.reserve_slot().map_err(|_| {
+                pool.reject(decision, Reason::CommandRingFull, config);
+                VoiceError::SoundLimitReached
             })?;
-        control.check_preparation().map_err(|_| {
-            pool.reject(decision, Reason::CommandRingFull, config);
-            PlaySoundError::SoundLimitReached
-        })?;
-        let (sound, handle) = prepare().into_sound().map_err(|err| {
-            pool.reject(decision, Reason::DecoderLimit, config);
-            PlaySoundError::IntoSoundError(err)
-        })?;
+            let token = pool.reserve().ok_or(VoiceError::SoundLimitReached)?;
+            (token, control.stamp(0), id)
+        };
+        // Opening, seeking, first-packet decode and worker creation can all block.
+        let (sound, handle) = match prepare().into_sound() {
+            Ok(pair) => pair,
+            Err(error) => {
+                let control = self.control.control()?;
+                let mut pool = self.control.lock(&self.pool)?;
+                let decision = pool.request(self.bus, config, &control);
+                pool.reject(decision, Reason::DecoderLimit, config);
+                return Err(VoiceError::IntoSoundError(error));
+            }
+        };
         let status = Arc::new(VoiceStatus {
             generation: Default::default(),
-            started: Default::default(),
+            gate,
+            fatal: self.control.fatal.clone(),
             receipt: Default::default(),
             reported: Default::default(),
             retired: Default::default(),
@@ -376,16 +412,33 @@ impl VoiceSlots {
             pending_tap,
             send_tap,
         };
-        let id = control
-            .routed(self.bus, None, Box::new(sound))
-            .map_err(|_| {
+        // Declare prepared ownership before the guards. Every failed recheck drops
+        // both guards before releasing the decoder or any DSP resources.
+        let mut sound = crate::realtime::PreparedStart::new(self.bus, id, stamp, Box::new(sound));
+        {
+            let mut control = self.control.control()?;
+            let mut pool = self.control.lock(&self.pool)?;
+            let mut decision = pool.request(self.bus, config, &control);
+            if control.stamp(0) != stamp || !pool.reserved(&token) {
+                pool.reject(decision, Reason::StaleEpoch, config);
+                return Err(super::AudioError::OutputChanged.into());
+            }
+            // Re-evaluate victims as render completion may have freed slots.
+            let reservation = pool
+                .prepare(self.bus, config, &mut decision)
+                .map_err(|reason| {
+                    pool.reject(decision, reason, config);
+                    VoiceError::SoundLimitReached
+                })?;
+            control.routed(id, stamp, &mut sound).map_err(|_| {
                 pool.reject(decision, Reason::CommandRingFull, config);
-                PlaySoundError::SoundLimitReached
+                VoiceError::SoundLimitReached
             })?;
-        status.generation.store(id.generation, Ordering::Release);
-        pool.commit(decision, config, id, status.clone(), reservation);
+            status.generation.store(id.generation, Ordering::Release);
+            pool.commit(decision, config, id, status.clone(), reservation);
+        }
         Ok(RoutedVoice {
-            reconcile,
+            reconcile: std::sync::Mutex::new(reconcile),
             id,
             handle,
             pause_gate: self.pause_gate.clone(),
@@ -415,7 +468,7 @@ impl Sound for RoutedSound {
     fn finished(&self) -> bool {
         !self.status.active()
             && (self.status.state.load(Ordering::Relaxed) != STOLEN
-                || !self.status.started.load(Ordering::Acquire)
+                || self.status.gate.state() != nara_app::CueState::Started
                 || self.release <= 0.)
     }
     fn on_start_processing(&mut self) {
@@ -448,7 +501,12 @@ impl Sound for RoutedSound {
             self.sound.process(&mut [], dt, info);
             out.fill(Frame::ZERO);
         } else {
-            if !out.is_empty() && !self.status.started.swap(true, Ordering::AcqRel) {
+            if !out.is_empty() && self.status.gate.state() != nara_app::CueState::Started {
+                if !self.status.gate.try_start() {
+                    self.status.end(CANCELLED);
+                    out.fill(Frame::ZERO);
+                    return;
+                }
                 self.status.report_start();
             }
             self.sound.process(out, dt, info);
@@ -482,7 +540,10 @@ impl Sound for RoutedSound {
 impl Drop for RoutedSound {
     fn drop(&mut self) {
         self.status.retired.store(true, Ordering::Release);
-        self.status.end(FINISHED);
+        // A rejected preparation never owned the deferred intent's start gate.
+        if self.status.generation.load(Ordering::Acquire) != 0 {
+            self.status.end(FINISHED);
+        }
     }
 }
 

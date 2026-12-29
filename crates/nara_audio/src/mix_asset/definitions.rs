@@ -278,9 +278,7 @@ impl MusicDirectorDef {
         }
         let segments = named!(self.segments, 128, "segment");
         let states = named!(self.states, 64, "state");
-        if !(states.is_empty() && self.initial_state.is_empty()
-            || states.contains(self.initial_state.as_str()))
-        {
+        if !states.contains(self.initial_state.as_str()) {
             return Err(bad("initial state"));
         }
         for state in &self.states {

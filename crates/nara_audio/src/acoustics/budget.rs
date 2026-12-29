@@ -9,14 +9,7 @@ pub struct AudioAcousticBudget {
 }
 impl Default for AudioAcousticBudget {
     fn default() -> Self {
-        let web = cfg!(target_family = "wasm");
-        Self {
-            gameplay_rays_per_tick: 64,
-            realtime_rays_per_frame: if web { 16 } else { 64 },
-            max_active_probes: 512,
-            max_zone_sends_per_voice: if web { 2 } else { 4 },
-            max_stale_ticks: 16,
-        }
+        crate::AudioRuntimeProfile::default().acoustics
     }
 }
 /// Dynamic ceiling for presentation probes only.
