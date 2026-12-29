@@ -1,6 +1,7 @@
 use super::*;
 
 pub(crate) struct OwnershipTransferPlan {
+    stamp: (u64, u64),
     usage: LedgerUsage,
     destination: OwnershipTarget,
     inbound: MigratedInboundRecord,
@@ -82,10 +83,29 @@ impl PartitionChunkLedger {
         }
         usage.add_entity(migration_bytes(destination))?;
         Ok(OwnershipTransferPlan {
+            stamp: self.stamp(),
             usage,
             destination,
             inbound,
         })
+    }
+
+    pub(crate) fn revalidate_migration(
+        &self,
+        plan: OwnershipTransferPlan,
+    ) -> Result<OwnershipTransferPlan, PartitionLedgerError> {
+        if plan.stamp == self.stamp() {
+            return Ok(plan);
+        }
+        let p = plan.inbound.placement;
+        if matches!(
+            self.entity_state(p.home_region, p.entity),
+            Some(ChunkEntityState::Despawned)
+        ) {
+            // A synchronous observer consumed this placement. Do not resurrect it.
+            return Err(PartitionLedgerError::InconsistentMigrationState);
+        }
+        self.plan_migration(plan.destination, plan.inbound)
     }
 
     pub(crate) fn record_migration(
@@ -99,7 +119,9 @@ impl PartitionChunkLedger {
             usage,
             destination,
             inbound,
+            stamp,
         } = plan;
+        debug_assert_eq!(stamp, self.stamp());
         let placement = inbound.placement;
         self.usage = usage;
         // Remove any previous inbound record at prior owner.

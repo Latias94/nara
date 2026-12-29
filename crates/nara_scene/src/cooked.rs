@@ -1348,6 +1348,8 @@ impl IncrementalScenePrepare {
                     if rows_done >= max_rows || (rows_done > 0 && should_stop()) {
                         break;
                     }
+                    // Charge the attempt even when the row header or payload is malformed.
+                    self.decoded_rows += 1;
                     let mut reader = Reader::new(&col_bytes[cursor.byte_offset..]);
                     let entity_slot = reader.read_u32()? as usize;
                     let payload_size = reader.read_u32()? as usize;
@@ -1364,7 +1366,6 @@ impl IncrementalScenePrepare {
                     cursor.byte_offset += wire::COLUMN_ROW_HEADER_LEN + payload_size;
                     cursor.previous_entity = Some(entity_slot);
                     cursor.decoded_rows += 1;
-                    self.decoded_rows += 1;
                     rows_done += 1;
 
                     if let Some(target_slot) = self.selection.remap[entity_slot] {

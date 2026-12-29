@@ -1000,3 +1000,63 @@ fn retiring_or_remapping_a_region_preserves_public_chunk_replacements() {
         );
     }
 }
+
+#[test]
+fn immediate_retry_releases_previous_stage_and_reacks_both_bridges() {
+    use SceneChunkLifecyclePhase::*;
+    for (staged, poll_between) in [(false, false), (true, false), (true, true)] {
+        let mut app = bridge_app();
+        let k = visit(0, 1);
+        let coord = NavTileCoord::new(0, 0);
+        let world = app.world_mut().unwrap();
+        world
+            .resource_mut::<PartitionNav3dProvider>()
+            .set_builder(move |_, _| Ok(vec![(coord, flat_nav_tile(Default::default(), coord))]));
+        assert!(
+            world
+                .resource_mut::<SceneActivationGate>()
+                .prepare_publish(k)
+        );
+        emit(&mut app, k, PrePublish);
+        if staged {
+            app.step_fixed(FixedTime::DEFAULT_TIMESTEP).unwrap();
+        }
+        let mut gate = app
+            .world_mut()
+            .unwrap()
+            .resource_mut::<SceneActivationGate>();
+        gate.abort(k);
+        if poll_between {
+            app.step_fixed(FixedTime::DEFAULT_TIMESTEP).unwrap();
+        }
+        let mut gate = app
+            .world_mut()
+            .unwrap()
+            .resource_mut::<SceneActivationGate>();
+        assert!(gate.prepare_publish(k));
+        assert!(!gate.is_publish_acked(k));
+        emit(&mut app, k, PrePublish);
+        app.step_fixed(FixedTime::DEFAULT_TIMESTEP).unwrap();
+        assert!(
+            app.world_mut()
+                .unwrap()
+                .resource_mut::<SceneActivationGate>()
+                .commit_publish(k)
+        );
+        emit(&mut app, k, Ready);
+        app.step_fixed(FixedTime::DEFAULT_TIMESTEP).unwrap();
+        let world = app.world();
+        let grid = world.resource::<PartitionNav2dBridgeState>();
+        let mesh = world.resource::<PartitionNav3dBridgeState>();
+        assert_eq!(grid.released_on_abort(), u64::from(staged));
+        assert_eq!(mesh.released_on_abort(), u64::from(staged));
+        assert_eq!(
+            grid.owner_of_region(k.region),
+            Some((k.instance, k.generation))
+        );
+        assert_eq!(
+            mesh.owner_of_region(k.region),
+            Some((k.instance, k.generation))
+        );
+    }
+}

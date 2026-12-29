@@ -96,13 +96,24 @@ impl<'dir, 'spec> JournaledDirCommit<'dir, 'spec> {
     /// Like [`Self::recover`], mapping each I/O failure with its phase and optional slot index.
     pub fn recover_with<E>(
         &self,
-        mut map_io: impl FnMut(JournalOp, Option<usize>, io::Error) -> E,
+        map_io: impl FnMut(JournalOp, Option<usize>, io::Error) -> E,
     ) -> Result<(), E> {
+        self.recover_outcome_with(map_io).map(|_| ())
+    }
+
+    /// Preserve post-durability cleanup diagnostics for callers that own dynamic slot names.
+    /// With no pending record, recovery is solely a cleanup retry and propagates its errors.
+    pub fn recover_outcome_with<E>(
+        &self,
+        mut map_io: impl FnMut(JournalOp, Option<usize>, io::Error) -> E,
+    ) -> Result<JournalOutcome<E>, E> {
         let Some(mut journal) =
             optional_not_found(self.directory.open_publish_file(self.spec.pending_name))
                 .map_err(|error| map_io(JournalOp::OpenJournal, None, error))?
         else {
-            return self.remove_backups_with(&mut map_io);
+            return self
+                .remove_backups_with(&mut map_io)
+                .map(|()| JournalOutcome::Complete);
         };
         let (next, previous) = read_journal(journal.file(), &self.spec)
             .map_err(|error| map_io(JournalOp::ReadJournal, None, error))?;
@@ -119,7 +130,7 @@ impl<'dir, 'spec> JournaledDirCommit<'dir, 'spec> {
                 rollback_reverse(self.directory, &self.spec, &previous, &mut map_io)?;
             }
         }
-        finish_commit_with(self.directory, &self.spec, journal, &mut map_io).map(|_| ())
+        finish_commit_with(self.directory, &self.spec, journal, &mut map_io)
     }
 
     /// Backs up existing target files and publishes the durable pending journal record.
@@ -751,6 +762,36 @@ mod tests {
         assert!(!journal.has_pending().unwrap());
         assert_eq!(fs::read(tmp.path().join("a.bin")).unwrap(), b"new");
         assert!(journal.recover().is_err());
+    }
+
+    #[test]
+    fn recovery_reports_cleanup_pending_after_recognizing_a_durable_generation() {
+        let tmp = tempfile::tempdir().unwrap();
+        let dir = SafeDir::open_root(tmp.path()).unwrap();
+        let journal = JournaledDirCommit::new(&dir, SPEC);
+        {
+            let _interrupted = journal
+                .begin(Some(&[Some(blake3::hash(b"published")), None]))
+                .unwrap();
+            stage_bytes(&dir, b"published")
+                .publish("a.bin", true)
+                .unwrap();
+        }
+        let blocker = tmp.path().join(".b.bak");
+        fs::create_dir(&blocker).unwrap();
+        assert!(matches!(
+            journal
+                .recover_outcome_with(|op, index, _| (op, index))
+                .unwrap(),
+            JournalOutcome::CleanupPending((JournalOp::RemoveBackup, Some(1)))
+        ));
+        assert!(!journal.has_pending().unwrap());
+        fs::remove_dir(blocker).unwrap();
+        assert!(matches!(
+            journal.recover_outcome_with(|_, _, error| error).unwrap(),
+            JournalOutcome::Complete
+        ));
+        assert_eq!(fs::read(tmp.path().join("a.bin")).unwrap(), b"published");
     }
 
     #[test]
