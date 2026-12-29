@@ -123,13 +123,7 @@ pub(super) fn declare_views(
         };
         let seed = isolated && !full_clear && !matches!(view.load, ViewLoadOp::Clear(_));
         if seed {
-            last = Some(graph.add_pass(
-                PassId("nara.view.layer_clear"),
-                FrameNode::ClearTransparent,
-                &[],
-                &[raster],
-                last.as_slice(),
-            ));
+            last = Some(graph.seed_camera_layer(raster, last.as_slice()));
         }
         // Views with camera-local processing rejoin the scene as layers. A shared Load
         // view draws against the previous color so its blend modes use that destination.

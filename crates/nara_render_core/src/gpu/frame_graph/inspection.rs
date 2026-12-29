@@ -171,6 +171,21 @@ impl FrameGraph {
         self.graph.add_pass(id, node, reads, writes, after)
     }
 
+    // A fresh camera layer needs transparent pixels only if a pass loads them.
+    pub(super) fn seed_camera_layer(
+        &mut self,
+        raster: ResourceId,
+        after: &[PassIndex],
+    ) -> PassIndex {
+        self.graph.add_pure_pass(
+            PassId("nara.view.layer_clear"),
+            FrameNode::ClearTransparent,
+            &[],
+            &[raster],
+            after,
+        )
+    }
+
     pub(super) fn set_intent(
         &mut self,
         id: ResourceId,

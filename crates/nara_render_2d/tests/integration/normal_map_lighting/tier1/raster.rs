@@ -219,7 +219,20 @@ fn msaa_load_prefill_preserves_background_and_transparent_painter_order() {
         ));
     }
     let mut probe = Probe::new(app, image);
-    let frame = HdrFrame::read(&mut probe);
+    let (frame, report) = HdrFrame::read_report(&mut probe);
+    let graph = report
+        .graph_inspection(nara_render_core::RenderFrameTarget::Image(image))
+        .unwrap();
+    for name in ["nara.2d.msaa_prefill", "nara.2d.msaa_resolve"] {
+        assert!(graph.passes.iter().any(|p| p.name == name));
+    }
+    assert!(
+        graph
+            .passes
+            .iter()
+            .flat_map(|p| &p.attachments)
+            .all(|a| !a.attachment_eligible_for_memoryless)
+    );
     assert_raster_settings(&mut probe, second_camera, 4, false, false);
     assert_pixel(
         frame.at(PIXEL_CENTER),

@@ -29,7 +29,6 @@ pub(super) use composite::{CanvasComposite, stencil_state};
 
 /// Maximum number of nested canvas groups in a single view.
 pub const MAX_CANVAS_GROUP_DEPTH: usize = 4;
-pub(super) const STENCIL_FORMAT: wgpu::TextureFormat = wgpu::TextureFormat::Stencil8;
 
 #[repr(C)]
 #[derive(Clone, Copy, Pod, Zeroable)]
@@ -937,6 +936,7 @@ impl ScopeCommands {
 #[test]
 fn webgpu_core_canvas_and_sprite_mask_layouts() {
     use crate::gpu::binding_budget::check_layout;
+    check_layout("clip mask", &[&composite::stencil_entries()]);
     check_layout("canvas", &[&composite::composite_entries()]);
     check_layout(
         "sprite mask",

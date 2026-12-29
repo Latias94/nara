@@ -515,3 +515,30 @@ fn memoryless_requires_complete_single_pass_opt_in_and_attachment_only_usage() {
         assert!(!step.attachment_eligible_for_memoryless(MASK));
     }
 }
+
+#[test]
+fn isolated_camera_seed_survives_only_a_declared_load() {
+    for load in [false, true] {
+        let mut graph = FrameGraph::default();
+        let layer = graph.transient("post.camera", mask_descriptor());
+        let seed = graph.seed_camera_layer(layer, &[]);
+        let next = graph.next_version(layer);
+        graph.add_pass(
+            PassId("view"),
+            FrameNode::Clear(None),
+            load.then_some(layer).as_slice(),
+            &[next],
+            &[seed],
+        );
+        let compiled = graph.compile().unwrap();
+        assert_eq!(compiled.passes().len(), 1 + usize::from(load));
+        assert_eq!(
+            compiled
+                .culled_passes()
+                .contains(&PassId("nara.view.layer_clear")),
+            !load
+        );
+        assert!(compiled.slot(layer).is_some());
+        assert_eq!(compiled.slot(layer), compiled.slot(next));
+    }
+}

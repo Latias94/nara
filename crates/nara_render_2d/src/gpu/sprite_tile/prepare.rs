@@ -1,10 +1,7 @@
 use nara_core::Vec2;
 use nara_render_core::{
     CapturedRenderTime, ExtractedView,
-    gpu::{
-        GpuContext, RenderPassContext, RenderPipelineCache, ResidencyBindGroupCache,
-        WgpuRenderError,
-    },
+    gpu::{GpuContext, RenderPassContext, WgpuRenderError},
 };
 
 use crate::sprite_render::batching::{SpriteBatch, SpriteBatchKind};
@@ -41,6 +38,7 @@ pub(super) struct PreparedView {
 
 pub(super) struct NativeScene {
     pub(super) gpu: GpuContext,
+    pub(super) backend: wgpu::Backend,
     pub(super) frame: u64,
     pub(super) textures: SpriteTextureCache,
     pub(super) pipelines: Pipelines,
@@ -59,9 +57,6 @@ pub(super) struct NativeScene {
     pub(super) tile_projection: Projection,
     pub(super) uniforms: UniformBindings,
     pub(super) canvas: Option<CanvasComposite>,
-    pub(super) clear_shader: Option<wgpu::ShaderModule>,
-    pub(super) clear_pipelines: RenderPipelineCache<wgpu::TextureFormat, wgpu::BindGroupLayout>,
-    pub(super) clear_groups: ResidencyBindGroupCache<(wgpu::BindGroupLayout, wgpu::Buffer)>,
 }
 
 impl super::CapturedTarget2d {
@@ -567,10 +562,12 @@ impl NativeScene {
             *scene = None;
         }
         scene.get_or_insert_with(|| {
-            let cutoff_mode = CutoffMode::for_backend(device.adapter_info().backend);
+            let backend = device.adapter_info().backend;
+            let cutoff_mode = CutoffMode::for_backend(backend);
             let default_span = cutoff_mode.span(Projection::Clip);
             Self {
                 gpu: gpu.clone(),
+                backend,
                 frame,
                 textures: SpriteTextureCache::new(device, gpu.queue()),
                 pipelines: Pipelines::default(),
@@ -598,9 +595,6 @@ impl NativeScene {
                 tile_projection: Projection::for_tiles(device),
                 uniforms: UniformBindings::default(),
                 canvas: None,
-                clear_shader: None,
-                clear_pipelines: RenderPipelineCache::new(device, 8),
-                clear_groups: ResidencyBindGroupCache::default(),
             }
         })
     }

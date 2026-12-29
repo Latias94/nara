@@ -91,6 +91,11 @@ impl ViewGraph<'_> {
         self.format
     }
 
+    /// An isolated camera draws into its own layer before viewport composition.
+    pub const fn is_isolated(&self) -> bool {
+        self.isolated
+    }
+
     pub const fn view_index(&self) -> usize {
         self.view
     }

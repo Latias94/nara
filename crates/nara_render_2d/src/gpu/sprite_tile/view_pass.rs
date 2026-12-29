@@ -9,7 +9,7 @@ use nara_render_core::{
     gpu::{
         GpuContext, GraphResourceKey, PooledTextureDescriptor, RenderPassContext,
         RenderPresentationHook, RenderViewPass, ViewGraph, ViewPassResources, ViewStepId,
-        WgpuRenderError, multisampled_color_descriptor,
+        WgpuRenderError, validate_viewport,
     },
     graph::PassId,
 };
@@ -17,6 +17,7 @@ use nara_window::WindowId;
 
 use crate::{
     material::AlphaMode,
+    msaa_plan::{MSAA_SAMPLES, MsaaPlan2d},
     sprite_render::{
         batching::SpriteBatches,
         presentation::{PresentedPick2d, PresentedTarget2d},
@@ -28,10 +29,10 @@ use super::super::lighting::{LightingLayers, SOURCE_FORMAT, ShadowGrid};
 use super::{
     CapturedTarget2d, Draw, DrawPosition, DrawSource, GeometryQueue, LightingTier,
     MaterialDrawDiagnostics2d, NativeScene, ParticleDevice, SpriteTilePass, ViewLighting,
-    canvas::{CanvasComposite, MAX_CANVAS_GROUP_DEPTH, STENCIL_FORMAT},
-    draw::{RasterClip, draw_list},
+    canvas::{CanvasComposite, MAX_CANVAS_GROUP_DEPTH},
+    draw::{RasterClip, RasterTarget, draw_list},
     pick_key,
-    view_msaa::{self, MSAA_SAMPLES, ViewMsaa},
+    view_msaa::{self, ViewMsaa},
 };
 
 const SPRITES: ViewStepId = ViewStepId::new("sprites");
@@ -149,6 +150,7 @@ impl RenderViewPass for SpriteTilePass {
     fn begin_frame(&mut self, _: &World, _: &[&RenderFramePacket]) {
         self.frame = self.frame.saturating_add(1);
         self.lighting.begin_frame();
+        self.msaa_pipelines.begin_frame();
         if let Some(native) = &mut self.native {
             native.frame = self.frame;
             native.pipelines.prune(self.frame);
@@ -158,7 +160,6 @@ impl RenderViewPass for SpriteTilePass {
             native.multi_meshes.prune(self.frame);
             native.textures.prune(self.frame);
             native.uniforms.prune(self.frame);
-            native.clear_groups.begin_frame();
             if let Some(canvas) = &mut native.canvas {
                 canvas.prune(self.frame);
             }
@@ -260,6 +261,11 @@ impl RenderViewPass for SpriteTilePass {
                 && !capture.canvas.runs(index).is_empty()
             {
                 let lighting = &mut capture.view_lighting[view];
+                if let Some(native) = &self.native {
+                    lighting.projections.include(
+                        native.tile_projection.for_batch(batch) == super::Projection::TileImmediate,
+                    );
+                }
                 lighting.has_lit |= !batch.unlit;
                 lighting.has_unlit |= batch.unlit;
                 lighting.has_normal_maps |= batch.normal_candidate();
@@ -292,6 +298,7 @@ impl RenderViewPass for SpriteTilePass {
         }
         for (index, lighting) in capture.view_lighting.iter_mut().enumerate() {
             for mesh in capture.auxiliary.for_view(index) {
+                lighting.projections.include(false);
                 lighting.has_lit |= !mesh.unlit;
                 lighting.has_unlit |= mesh.unlit;
                 lighting.has_additive |=
@@ -440,12 +447,20 @@ impl RenderViewPass for SpriteTilePass {
         if let Some(error) = &capture.particle_error {
             return Err(error.clone());
         }
+        let native = self
+            .native
+            .as_ref()
+            .ok_or(WgpuRenderError::InvalidTarget("missing 2D device"))?;
+        let index = graph.pipeline_view_index();
+        let lighting = &capture.view_lighting[index];
+        let plan = lighting.plan_color(graph.format(), view.load, graph.is_isolated(), native);
+        let msaa = plan.msaa;
         let previous = graph.scene_color();
-        let seed_prior = matches!(view.load, ViewLoadOp::Load)
-            || (matches!(view.load, ViewLoadOp::ClearViewport(_)) && graph.view_index() > 0);
         let (load, base_color) = if matches!(view.load, ViewLoadOp::ClearViewport(_)) {
             let cleared = graph.next_version(previous);
-            let reads = seed_prior.then_some(previous);
+            // Isolated cameras rejoin the stack at composition. Their own layer
+            // can clear outside the viewport instead of loading a transparent seed.
+            let reads = (!graph.is_isolated() && graph.view_index() > 0).then_some(previous);
             graph.add_pass(
                 PassId("nara.2d.clear_viewport"),
                 CLEAR_VIEWPORT,
@@ -454,11 +469,9 @@ impl RenderViewPass for SpriteTilePass {
             );
             (true, cleared)
         } else {
-            (matches!(view.load, ViewLoadOp::Load), previous)
+            (matches!(plan.load, ViewLoadOp::Load), previous)
         };
         let color = graph.next_version(base_color);
-        let lighting = &capture.view_lighting[graph.pipeline_view_index()];
-        let index = graph.pipeline_view_index();
         if !capture.custom_batches[index].is_empty()
             || capture.auxiliary.custom_meshes(index).next().is_some()
         {
@@ -466,27 +479,21 @@ impl RenderViewPass for SpriteTilePass {
                 .borrow_mut()
                 .push((target, index, *view, graph.format()));
         }
-        let samples = lighting.sample_count(graph.format());
-        let (draw_color, prior) = if samples == MSAA_SAMPLES {
-            let scratch = graph.transient(
-                texture::MSAA_COLOR,
-                multisampled_color_descriptor(graph.extent(), SOURCE_FORMAT, samples),
-            );
-            let (target, prior) = if load {
-                graph.add_pass(
-                    PassId("nara.2d.msaa_prefill"),
-                    MSAA_PREFILL,
-                    &[base_color],
-                    &[scratch],
-                );
-                (graph.next_version(scratch), Some(scratch))
+        let (draw_color, prior) =
+            if let Some((descriptor, intent)) = msaa.scratch(graph.extent(), SOURCE_FORMAT) {
+                let scratch = graph.transient(texture::MSAA_COLOR, descriptor);
+                if let Some(intent) = intent {
+                    graph.set_attachment_intent(scratch, intent)?;
+                }
+                if let Some(id) = msaa.prefill_pass() {
+                    graph.add_pass(id, MSAA_PREFILL, &[base_color], &[scratch]);
+                    (graph.next_version(scratch), Some(scratch))
+                } else {
+                    (scratch, None)
+                }
             } else {
-                (scratch, None)
+                (color, load.then_some(base_color))
             };
-            (target.with_key(texture::SCENE), prior)
-        } else {
-            (color, load.then_some(base_color))
-        };
         let mut shadows = Vec::new();
         if lighting
             .shadow_grid(view, Some(&graph.device().limits()))
@@ -516,7 +523,7 @@ impl RenderViewPass for SpriteTilePass {
                     | wgpu::TextureUsages::TEXTURE_BINDING,
                 ..PooledTextureDescriptor::target(graph.extent(), graph.format())
             };
-            let mut writes = vec![draw_color];
+            let mut writes = vec![draw_color.with_key(texture::SCENE)];
             writes
                 .extend((0..canvas.depth).map(|layer| {
                     graph.transient(texture::CANVAS_GROUP.indexed(layer), descriptor)
@@ -531,10 +538,7 @@ impl RenderViewPass for SpriteTilePass {
                 ));
             }
             if canvas.stencil {
-                let stencil = PooledTextureDescriptor {
-                    usage: wgpu::TextureUsages::RENDER_ATTACHMENT,
-                    ..PooledTextureDescriptor::target(graph.extent(), STENCIL_FORMAT)
-                };
+                let stencil = crate::msaa_plan::stencil_descriptor(graph.extent());
                 writes.push(graph.transient(texture::STENCIL, stencil));
             }
             writes.extend(shadows);
@@ -559,6 +563,9 @@ impl RenderViewPass for SpriteTilePass {
             graph.add_pass(PassId("nara.2d.lighting"), LIGHTING, &reads, &writes);
         } else {
             let mut writes = vec![draw_color];
+            if matches!(msaa, MsaaPlan2d::InlineResolve { .. }) {
+                writes.push(color);
+            }
             writes.extend(shadows);
             graph.add_pass(
                 PassId("nara.2d.sprites"),
@@ -567,13 +574,8 @@ impl RenderViewPass for SpriteTilePass {
                 &writes,
             );
         }
-        if samples == MSAA_SAMPLES {
-            graph.add_pass(
-                PassId("nara.2d.msaa_resolve"),
-                MSAA_RESOLVE,
-                &[draw_color.with_key(texture::MSAA_COLOR)],
-                &[color],
-            );
+        if let Some(id) = msaa.resolve_pass() {
+            graph.add_pass(id, MSAA_RESOLVE, &[draw_color], &[color]);
         }
         graph.set_scene_color(color);
         Ok(())
@@ -592,10 +594,12 @@ impl RenderViewPass for SpriteTilePass {
             ));
         }
         if step == MSAA_PREFILL {
-            return self.msaa_pipelines.prefill(
+            let scene = pass.read(texture::SCENE)?;
+            return self.msaa_pipelines.get(ctx).copy_color_with_allocation(
                 ctx,
-                pass.read(texture::SCENE)?.target,
+                (scene.target, scene.allocation_id),
                 pass.write(texture::MSAA_COLOR)?.target,
+                MSAA_SAMPLES,
                 self.frame,
             );
         }
@@ -620,6 +624,14 @@ impl RenderViewPass for SpriteTilePass {
             .captures
             .get_mut(&target)
             .ok_or(WgpuRenderError::InvalidTarget("missing 2D capture"))?;
+        let plan = capture.view_lighting[index]
+            .color_plan
+            .get()
+            .ok_or(WgpuRenderError::InvalidTarget("missing 2D color plan"))?;
+        let view = &ExtractedView {
+            load: plan.load,
+            ..*view
+        };
         if matches!(step, SPRITES | CANVAS | LIGHTING) {
             let lighting = &capture.view_lighting[index];
             let diagnostic = lighting
@@ -628,32 +640,22 @@ impl RenderViewPass for SpriteTilePass {
                 .diagnostic(lighting.lighting_tier());
             capture.raster.push((view.id, diagnostic));
         }
+        validate_viewport(view.viewport, ctx.target.extent)?;
         if step == CLEAR_VIEWPORT {
             let ViewLoadOp::ClearViewport(clear_color) = view.load else {
                 return Err(WgpuRenderError::InvalidTarget(
                     "2D viewport clear requires ViewLoadOp::ClearViewport",
                 ));
             };
-            let viewport = view.viewport;
-            if viewport.extent().is_empty()
-                || u64::from(viewport.physical_x) + u64::from(viewport.physical_width)
-                    > u64::from(ctx.target.extent.width)
-                || u64::from(viewport.physical_y) + u64::from(viewport.physical_height)
-                    > u64::from(ctx.target.extent.height)
-            {
-                return Err(WgpuRenderError::InvalidTarget(
-                    "scene viewport is outside its attachment",
-                ));
-            }
             let target = pass.write(texture::SCENE)?.target;
             let preserve_outside = pass.has_read(texture::SCENE);
-            let native = NativeScene::get(&mut self.native, ctx.gpu_context(), self.frame);
-            return native.clear_viewport_color(
+            return self.msaa_pipelines.get(ctx).clear_viewport_color(
                 ctx,
                 target,
-                viewport,
+                view.viewport,
                 clear_color,
                 preserve_outside,
+                self.frame,
             );
         }
         if step == LIGHTING {
@@ -690,17 +692,6 @@ impl RenderViewPass for SpriteTilePass {
                 ));
             }
         };
-        let viewport = view.viewport;
-        if viewport.extent().is_empty()
-            || u64::from(viewport.physical_x) + u64::from(viewport.physical_width)
-                > u64::from(ctx.target.extent.width)
-            || u64::from(viewport.physical_y) + u64::from(viewport.physical_height)
-                > u64::from(ctx.target.extent.height)
-        {
-            return Err(WgpuRenderError::InvalidTarget(
-                "scene viewport is outside its attachment",
-            ));
-        }
         if !self.prepared_ready {
             // Custom pipelines have been staged. Choose completed candidates
             // and assemble each draw's bindings before opening the first sprite render pass.
@@ -767,7 +758,12 @@ impl RenderViewPass for SpriteTilePass {
             native
                 .canvas
                 .get_or_insert_with(|| {
-                    CanvasComposite::new(ctx.device, self.frame, &native.textures.layout)
+                    CanvasComposite::new(
+                        ctx.device,
+                        self.frame,
+                        &native.textures.layout,
+                        native.backend,
+                    )
                 })
                 .record(ctx, pass, &view, canvas, view_draws)?;
         } else {
@@ -775,14 +771,34 @@ impl RenderViewPass for SpriteTilePass {
                 scissor: view.viewport.into(),
                 stencil: None,
             };
+            let native = self
+                .native
+                .as_ref()
+                .ok_or(WgpuRenderError::InvalidTarget("missing 2D device"))?;
+            let msaa = plan.msaa;
+            let key = match unlit_layer {
+                Some(true) => texture::UNLIT,
+                Some(false) => texture::LIT,
+                None if msaa == MsaaPlan2d::Off => texture::SCENE,
+                None => texture::MSAA_COLOR,
+            };
+            let resolve = if let MsaaPlan2d::InlineResolve { memoryless } = msaa {
+                if memoryless != pass.attachment_eligible_for_memoryless(texture::MSAA_COLOR) {
+                    return Err(WgpuRenderError::InvalidTarget(
+                        "invalid 2D transient MSAA attachment",
+                    ));
+                }
+                Some(pass.write(texture::SCENE)?.target.view)
+            } else {
+                None
+            };
             draw_list(
                 ctx.encoder,
-                pass.write(match unlit_layer {
-                    Some(true) => texture::UNLIT,
-                    Some(false) => texture::LIT,
-                    None => texture::SCENE,
-                })?
-                .target,
+                RasterTarget {
+                    color: pass.write(key)?.target.view,
+                    resolve,
+                    backend: native.backend,
+                },
                 &view,
                 view_draws,
                 &view_draws.draws,

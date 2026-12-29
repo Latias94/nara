@@ -203,6 +203,8 @@ struct ViewLighting {
     tier: LightingTier,
     hdr: bool,
     msaa: ViewMsaa,
+    projections: crate::msaa_plan::ProjectionKinds,
+    color_plan: std::cell::Cell<Option<crate::msaa_plan::ColorPlan2d>>,
 }
 
 impl ViewLighting {

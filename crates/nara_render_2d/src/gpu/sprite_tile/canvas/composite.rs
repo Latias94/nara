@@ -5,26 +5,24 @@ use nara_core::Color;
 use nara_render_core::{
     ExtractedView, ViewLoadOp,
     gpu::{
-        RenderPassContext, RenderPipelineCache, RenderTargetView, ViewPassResources,
+        LayoutEntries, RenderPassContext, RenderPipelineCache, RenderTargetView, ViewPassResources,
         WgpuRenderError, begin_color_pass, premultiplied_clear_color,
     },
 };
 use nara_render_data::CanvasBlendMode2d;
 
 use crate::{
+    msaa_plan::STENCIL_FORMAT,
     shader::builtin::{CANVAS_COMPOSITE_2D, CLIP_MASK_2D},
     sprite_render::clip::Mask,
 };
 
 use super::super::{
     PreparedView,
-    draw::{RasterClip, draw_list},
+    draw::{RasterClip, RasterTarget, draw_list},
     pipeline::{TextureBinding, UniformBindings, UniformSlice},
 };
-use super::{
-    CanvasCommands, CanvasView, Command, CompositeUniform, MAX_CANVAS_GROUP_DEPTH, STENCIL_FORMAT,
-    Scope,
-};
+use super::{CanvasCommands, CanvasView, Command, CompositeUniform, MAX_CANVAS_GROUP_DEPTH, Scope};
 
 #[derive(Clone, Copy, PartialEq, Eq, Hash)]
 enum CompositeBlend {
@@ -35,6 +33,7 @@ enum CompositeBlend {
 }
 
 pub(in super::super) struct CanvasComposite {
+    backend: wgpu::Backend,
     textures: wgpu::BindGroupLayout,
     shader: wgpu::ShaderModule,
     layout: wgpu::BindGroupLayout,
@@ -49,6 +48,7 @@ impl CanvasComposite {
         device: &wgpu::Device,
         frame: u64,
         textures: &wgpu::BindGroupLayout,
+        backend: wgpu::Backend,
     ) -> Self {
         let shader = device.create_shader_module(wgpu::ShaderModuleDescriptor {
             label: Some("nara.2d.canvas"),
@@ -59,6 +59,7 @@ impl CanvasComposite {
             entries: &composite_entries(),
         });
         Self {
+            backend,
             textures: textures.clone(),
             shader,
             layout,
@@ -129,7 +130,14 @@ impl CanvasComposite {
         load: ViewLoadOp,
     ) -> Result<(), WgpuRenderError> {
         let target = recorder.targets[depth].target;
-        if let ViewLoadOp::Clear(color) = load {
+        let commands = &recorder.commands.scopes[scope];
+        let mut view = ExtractedView {
+            load: ViewLoadOp::Load,
+            ..recorder.view
+        };
+        if matches!(commands.commands.first(), Some(Command::Draws(..))) {
+            view.load = load;
+        } else if let ViewLoadOp::Clear(color) = load {
             drop(begin_color_pass(
                 recorder.ctx.encoder,
                 target.view,
@@ -137,11 +145,6 @@ impl CanvasComposite {
                 wgpu::LoadOp::Clear(premultiplied_clear_color(color)),
             ));
         }
-        let view = ExtractedView {
-            load: ViewLoadOp::Load,
-            ..recorder.view
-        };
-        let commands = &recorder.commands.scopes[scope];
         for command in &commands.commands {
             match command {
                 Command::Copy => {
@@ -188,13 +191,18 @@ impl CanvasComposite {
                     };
                     draw_list(
                         recorder.ctx.encoder,
-                        target,
+                        RasterTarget {
+                            color: target.view,
+                            resolve: None,
+                            backend: self.backend,
+                        },
                         &view,
                         recorder.prepared,
                         draws,
                         None,
                         clip,
                     )?;
+                    view.load = ViewLoadOp::Load;
                     recorder.ctx.record_draw_calls(draws.len());
                     recorder.ctx.record_world_instances(
                         draws.iter().map(|draw| draw.instances.len()).sum(),
@@ -251,6 +259,25 @@ impl CanvasComposite {
             ],
         };
         let pipeline_cache = ctx.pipeline_cache();
+        let mut pipelines = [None, None];
+        for (slot, &mode) in pipelines.iter_mut().zip(modes) {
+            let (pipeline, ()) =
+                self.pipelines
+                    .get_or_try_create((target.format, mode), self.frame, |device| {
+                        Ok((
+                            create_pipeline(
+                                device,
+                                pipeline_cache,
+                                &self.shader,
+                                &self.layout,
+                                target.format,
+                                mode,
+                            ),
+                            (),
+                        ))
+                    })?;
+            *slot = Some(pipeline);
+        }
         let mut pass = begin_color_pass(
             ctx.encoder,
             target.view,
@@ -267,23 +294,8 @@ impl CanvasComposite {
         );
         scope.parent.clip.scissor.apply(&mut pass);
         pass.set_bind_group(0, &binding, &[]);
-        for &mode in modes {
-            let (pipeline, ()) =
-                self.pipelines
-                    .get_or_try_create((target.format, mode), self.frame, |device| {
-                        Ok((
-                            create_pipeline(
-                                device,
-                                pipeline_cache,
-                                &self.shader,
-                                &self.layout,
-                                target.format,
-                                mode,
-                            ),
-                            (),
-                        ))
-                    })?;
-            pass.set_pipeline(&pipeline);
+        for pipeline in pipelines.iter().flatten() {
+            pass.set_pipeline(pipeline);
             pass.draw(0..3, 0..1);
         }
         drop(pass);
@@ -331,11 +343,20 @@ impl StencilWriter {
             label: Some("nara.2d.clip_mask"),
             source: wgpu::ShaderSource::Wgsl(CLIP_MASK_2D().into()),
         });
+        let layout = device.create_bind_group_layout(&wgpu::BindGroupLayoutDescriptor {
+            label: Some("nara.2d.clip_mask"),
+            entries: &stencil_entries(),
+        });
+        let pipeline_layout = device.create_pipeline_layout(&wgpu::PipelineLayoutDescriptor {
+            label: Some("nara.2d.clip_mask"),
+            bind_group_layouts: &[Some(&layout)],
+            immediate_size: 0,
+        });
         let pipeline = nara_render_core::gpu::GpuContext::create_render_pipeline(
             device,
             &wgpu::RenderPipelineDescriptor {
                 label: Some("nara.2d.clip_mask"),
-                layout: None,
+                layout: Some(&pipeline_layout),
                 vertex: wgpu::VertexState {
                     module: &shader,
                     entry_point: Some("vs_main"),
@@ -355,7 +376,6 @@ impl StencilWriter {
                 cache,
             },
         );
-        let layout = pipeline.get_bind_group_layout(0);
         Self {
             sprites: None,
             pipeline,
@@ -555,7 +575,6 @@ fn create_pipeline(
 }
 
 pub(super) fn composite_entries() -> [wgpu::BindGroupLayoutEntry; 2] {
-    use nara_render_core::gpu::LayoutEntries;
     LayoutEntries(wgpu::ShaderStages::FRAGMENT).sequential([
         LayoutEntries::uniform::<CompositeUniform>(false),
         LayoutEntries::sampled(
@@ -564,4 +583,8 @@ pub(super) fn composite_entries() -> [wgpu::BindGroupLayoutEntry; 2] {
             false,
         ),
     ])
+}
+
+pub(super) fn stencil_entries() -> [wgpu::BindGroupLayoutEntry; 1] {
+    LayoutEntries(wgpu::ShaderStages::FRAGMENT).sequential([LayoutEntries::uniform::<Mask>(false)])
 }

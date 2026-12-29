@@ -28,14 +28,35 @@ const _: () = {
     assert!(SHADOW_FIELD_2D_EVALUATE_WORKGROUP_SIZE[2] == 1);
 };
 
+const COPY: &str = "nara.2d.lighting.unlit";
+
 pub(super) struct UnlitComposite {
-    cache: RenderPipelineCache<wgpu::TextureFormat, wgpu::BindGroupLayout>,
+    shader: wgpu::ShaderModule,
+    layout: wgpu::BindGroupLayout,
+    pipeline_layout: wgpu::PipelineLayout,
+    cache: RenderPipelineCache<wgpu::TextureFormat>,
     groups: BindGroups,
 }
 
 impl UnlitComposite {
     pub(super) fn new(device: &wgpu::Device) -> Self {
+        let layout = device.create_bind_group_layout(&wgpu::BindGroupLayoutDescriptor {
+            label: Some(COPY),
+            entries: &unlit_entries(),
+        });
+        let pipeline_layout = device.create_pipeline_layout(&wgpu::PipelineLayoutDescriptor {
+            label: Some(COPY),
+            bind_group_layouts: &[Some(&layout)],
+            immediate_size: 0,
+        });
         Self {
+            shader: shader(
+                device,
+                COPY,
+                nara_render_core::shader::builtin::POST_PROCESS,
+            ),
+            layout,
+            pipeline_layout,
             cache: RenderPipelineCache::new(device, 8),
             groups: BindGroups::default(),
         }
@@ -55,30 +76,26 @@ impl UnlitComposite {
         use nara_render_core::{
             ViewLoadOp,
             gpu::{RasterPipeline, premultiplied_clear_color},
-            shader::builtin::POST_PROCESS,
         };
-        const COPY: &str = "nara.2d.lighting.unlit";
         let pipeline_cache = ctx.pipeline_cache();
-        let (pipeline, layout) =
-            self.cache
-                .get_or_try_create(ctx.target.format, frame, |device| {
-                    let module = shader(device, COPY, POST_PROCESS);
-                    let colors = [Some(wgpu::ColorTargetState {
-                        format: ctx.target.format,
-                        blend: Some(wgpu::BlendState::PREMULTIPLIED_ALPHA_BLENDING),
-                        write_mask: wgpu::ColorWrites::ALL,
-                    })];
-                    let mut raster =
-                        RasterPipeline::fullscreen(COPY, &module, "fs_passthrough", &colors);
-                    raster.vertex = (&module, "vs_main");
-                    raster.cache = pipeline_cache;
-                    let pipeline = raster.create(device);
-                    let layout = pipeline.get_bind_group_layout(0);
-                    Ok((pipeline, layout))
-                })?;
+        let (pipeline, ()) = self
+            .cache
+            .get_or_try_create(ctx.target.format, frame, |device| {
+                let colors = [Some(wgpu::ColorTargetState {
+                    format: ctx.target.format,
+                    blend: Some(wgpu::BlendState::PREMULTIPLIED_ALPHA_BLENDING),
+                    write_mask: wgpu::ColorWrites::ALL,
+                })];
+                let mut raster =
+                    RasterPipeline::fullscreen(COPY, &self.shader, "fs_passthrough", &colors);
+                raster.vertex = (&self.shader, "vs_main");
+                raster.layout = Some(&self.pipeline_layout);
+                raster.cache = pipeline_cache;
+                Ok((raster.create(device), ()))
+            })?;
         let group = self.groups.get(
             ctx.device,
-            &layout,
+            &self.layout,
             [layers.residency[0], None],
             &[texture(0, layers.lit.view)],
         );
@@ -86,7 +103,7 @@ impl UnlitComposite {
             ViewLoadOp::Clear(color) => wgpu::LoadOp::Clear(premultiplied_clear_color(color)),
             _ => wgpu::LoadOp::Load,
         };
-        composite_pass(ctx, view.viewport, load, &pipeline, &group);
+        composite_pass(ctx, view.viewport, load, (pipeline, group), None);
         Ok(())
     }
 }
@@ -259,8 +276,7 @@ impl Pipelines {
                 &[lit, unlit, params, lights, tiles, field, geometry, cookies],
             )
         };
-        composite_pass(ctx, viewport, load, &pipeline, &group);
-        if layers.separate_alpha {
+        let alpha = if layers.separate_alpha {
             let alpha = layers
                 .unlit
                 .ok_or(WgpuRenderError::InvalidTarget("missing 2D alpha layer"))?;
@@ -273,8 +289,11 @@ impl Pipelines {
                 [layers.residency[1], None],
                 &[texture(6, alpha.view)],
             );
-            composite_pass(ctx, viewport, wgpu::LoadOp::Load, &pipeline, &group);
-        }
+            Some((pipeline, group))
+        } else {
+            None
+        };
+        composite_pass(ctx, viewport, load, (pipeline, group), alpha);
         Ok(())
     }
 
@@ -589,31 +608,21 @@ fn composite_pass(
     ctx: &mut RenderPassContext<'_>,
     viewport: ViewportRect,
     load: wgpu::LoadOp<wgpu::Color>,
-    pipeline: &wgpu::RenderPipeline,
-    group: &wgpu::BindGroup,
+    rgb: (wgpu::RenderPipeline, wgpu::BindGroup),
+    alpha: Option<(wgpu::RenderPipeline, wgpu::BindGroup)>,
 ) {
-    let ViewportRect {
-        physical_x,
-        physical_y,
-        physical_width,
-        physical_height,
-    } = viewport;
     ctx.insert_debug_marker("nara.2d.lighting.draw");
     let mut pass = ctx.begin_color_pass(LABEL, load);
-    pass.set_viewport(
-        physical_x as f32,
-        physical_y as f32,
-        physical_width as f32,
-        physical_height as f32,
-        0.0,
-        1.0,
-    );
-    pass.set_scissor_rect(physical_x, physical_y, physical_width, physical_height);
-    pass.set_pipeline(pipeline);
-    pass.set_bind_group(0, group, &[]);
-    pass.draw(0..3, 0..1);
+    #[cfg(all(test, not(target_family = "wasm")))]
+    crate::gpu::tests::LIGHTING_PASSES.set(crate::gpu::tests::LIGHTING_PASSES.get() + 1);
+    nara_render_core::gpu::set_viewport(&mut pass, viewport);
+    for (pipeline, group) in std::iter::once(&rgb).chain(alpha.as_ref()) {
+        pass.set_pipeline(pipeline);
+        pass.set_bind_group(0, group, &[]);
+        pass.draw(0..3, 0..1);
+    }
     drop(pass);
-    ctx.record_draw_calls(1);
+    ctx.record_draw_calls(1 + usize::from(alpha.is_some()));
 }
 
 fn shader(device: &wgpu::Device, label: &'static str, source: &'static str) -> wgpu::ShaderModule {
@@ -736,6 +745,10 @@ fn composite_entries(tier: LightingTier) -> Vec<wgpu::BindGroupLayoutEntry> {
     entries
 }
 
+fn unlit_entries() -> [wgpu::BindGroupLayoutEntry; 1] {
+    [FRAGMENT.at(0, FLOAT)]
+}
+
 fn composite_alpha_entries() -> [wgpu::BindGroupLayoutEntry; 1] {
     [FRAGMENT.at(6, FLOAT)]
 }
@@ -823,6 +836,7 @@ fn surface_layout_tracks_only_sampled_map_revisions() {
 fn webgpu_core_lighting_and_jfa_layouts() {
     use crate::gpu::binding_budget::{check_layout, check_lighting_layout};
     let (seed, flood, evaluate) = shadow_entries();
+    check_layout("unlit", &[&unlit_entries()]);
     check_layout("light binning", &[&bin_entries()]);
     for tier in [LightingTier::Tiled, LightingTier::Raster] {
         check_lighting_layout(

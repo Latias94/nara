@@ -1,20 +1,13 @@
 use std::ops::Range;
 
 use nara_render_core::{
-    Color, ExtractedView, ViewLoadOp, ViewportRect,
-    gpu::{
-        RenderPassContext, RenderTargetView, WgpuRenderError, begin_color_pass,
-        premultiplied_clear_color,
-    },
-    shader::builtin::MSAA_DEPTH,
+    ExtractedView, ViewLoadOp, ViewportRect,
+    gpu::{WgpuRenderError, begin_raster_pass, color_attachment, premultiplied_clear_color},
 };
 
 use crate::sprite_render::clip::Scissor;
 
-use super::{
-    DrawPosition, NativeScene, PreparedView, Projection, meshes::Indices,
-    view_uniform::WgpuTileView,
-};
+use super::{DrawPosition, PreparedView, Projection, meshes::Indices, view_uniform::WgpuTileView};
 
 #[derive(Clone, Copy)]
 pub(super) enum DrawSource {
@@ -67,9 +60,16 @@ pub(super) struct RasterClip<'a> {
     pub(super) stencil: Option<&'a wgpu::TextureView>,
 }
 
+#[derive(Clone, Copy)]
+pub(super) struct RasterTarget<'a> {
+    pub(super) color: &'a wgpu::TextureView,
+    pub(super) resolve: Option<&'a wgpu::TextureView>,
+    pub(super) backend: wgpu::Backend,
+}
+
 pub(super) fn draw_list(
     encoder: &mut wgpu::CommandEncoder,
-    target: RenderTargetView<'_>,
+    target: RasterTarget<'_>,
     view: &ExtractedView,
     prepared: &PreparedView,
     draws: &[Draw],
@@ -79,39 +79,34 @@ pub(super) fn draw_list(
     if draws.is_empty() && view.load == ViewLoadOp::Load {
         return Ok(());
     }
-    let mut load = view.load;
-    let mut remaining = draws;
-    loop {
-        // The current WGPU DX12 encoder carries dirty immediate values across pipeline
-        // layouts in one pass. Keep immediate and ordinary layouts in separate passes.
-        let count = remaining.first().map_or(0, |first| {
-            let immediate = first.projection == Projection::TileImmediate;
-            remaining
-                .iter()
-                .take_while(|draw| (draw.projection == Projection::TileImmediate) == immediate)
-                .count()
-        });
-        let (run, next) = remaining.split_at(count);
-        draw_run(
-            encoder,
-            target.view,
-            &ExtractedView { load, ..*view },
-            prepared,
-            run,
-            unlit_layer,
-            clip,
-        )?;
-        if next.is_empty() {
-            return Ok(());
+    let mut kinds = crate::msaa_plan::ProjectionKinds::default();
+    if target.backend == wgpu::Backend::Dx12 {
+        for draw in draws {
+            kinds.include(draw.projection == Projection::TileImmediate);
         }
-        load = ViewLoadOp::Load;
-        remaining = next;
     }
+    if !kinds.splits_passes(target.backend) {
+        // Even an empty clear must execute the inline resolve.
+        return draw_run(encoder, target, view, prepared, draws, unlit_layer, clip);
+    }
+    if target.resolve.is_some() {
+        return Err(WgpuRenderError::InvalidTarget(
+            "inline 2D resolve requires a single pass",
+        ));
+    }
+    let mut view = *view;
+    for run in draws.chunk_by(|a, b| {
+        (a.projection == Projection::TileImmediate) == (b.projection == Projection::TileImmediate)
+    }) {
+        draw_run(encoder, target, &view, prepared, run, unlit_layer, clip)?;
+        view.load = ViewLoadOp::Load;
+    }
+    Ok(())
 }
 
 fn draw_run(
     encoder: &mut wgpu::CommandEncoder,
-    target: &wgpu::TextureView,
+    target: RasterTarget<'_>,
     view: &ExtractedView,
     prepared: &PreparedView,
     draws: &[Draw],
@@ -122,28 +117,22 @@ fn draw_run(
         ViewLoadOp::Clear(color) => wgpu::LoadOp::Clear(premultiplied_clear_color(color)),
         ViewLoadOp::Load | ViewLoadOp::ClearViewport(_) => wgpu::LoadOp::Load,
     };
-    let mut pass = if let Some(stencil) = clip.stencil {
-        encoder.begin_render_pass(&wgpu::RenderPassDescriptor {
-            label: Some("nara.2d.masked_sprite_tile"),
-            color_attachments: &[Some(wgpu::RenderPassColorAttachment {
-                view: target,
-                depth_slice: None,
-                resolve_target: None,
-                ops: wgpu::Operations {
-                    load,
-                    store: wgpu::StoreOp::Store,
-                },
-            })],
-            depth_stencil_attachment: Some(wgpu::RenderPassDepthStencilAttachment {
-                view: stencil,
+    let resolve = target.resolve.map(|view| (view, wgpu::StoreOp::Discard));
+    let mut pass = begin_raster_pass(
+        encoder,
+        if clip.stencil.is_some() {
+            "nara.2d.masked_sprite_tile"
+        } else {
+            "nara.2d.sprite_tile"
+        },
+        &[color_attachment(target.color, load, resolve)],
+        clip.stencil
+            .map(|view| wgpu::RenderPassDepthStencilAttachment {
+                view,
                 depth_ops: None,
                 stencil_ops: None,
             }),
-            ..Default::default()
-        })
-    } else {
-        begin_color_pass(encoder, target, "nara.2d.sprite_tile", load)
-    };
+    );
     nara_render_core::gpu::insert_render_pass_marker(&mut pass, "nara.2d.sprite_tile.draw");
     let ViewportRect {
         physical_x,
@@ -261,114 +250,4 @@ fn draw_run(
         }
     }
     Ok(())
-}
-
-impl NativeScene {
-    pub(super) fn clear_viewport_color(
-        &mut self,
-        ctx: &mut RenderPassContext<'_>,
-        target: RenderTargetView<'_>,
-        viewport: ViewportRect,
-        color: Color,
-        preserve_outside: bool,
-    ) -> Result<(), WgpuRenderError> {
-        let shader = self.clear_shader.get_or_insert_with(|| {
-            ctx.device
-                .create_shader_module(wgpu::ShaderModuleDescriptor {
-                    label: Some("nara_2d_viewport_clear"),
-                    source: wgpu::ShaderSource::Wgsl(MSAA_DEPTH.into()),
-                })
-        });
-        let pipeline_cache = ctx.pipeline_cache();
-        let (pipeline, layout) =
-            self.clear_pipelines
-                .get_or_try_create(target.format, self.frame, |device| {
-                    let target_state = Some(wgpu::ColorTargetState {
-                        format: target.format,
-                        blend: None,
-                        write_mask: wgpu::ColorWrites::ALL,
-                    });
-                    let pipeline = nara_render_core::gpu::GpuContext::create_render_pipeline(
-                        device,
-                        &wgpu::RenderPipelineDescriptor {
-                            label: Some("nara_2d_viewport_clear_color"),
-                            layout: None,
-                            vertex: wgpu::VertexState {
-                                module: shader,
-                                entry_point: Some("vs_fullscreen"),
-                                compilation_options: Default::default(),
-                                buffers: &[],
-                            },
-                            fragment: Some(wgpu::FragmentState {
-                                module: shader,
-                                entry_point: Some("fs_clear_color"),
-                                compilation_options: Default::default(),
-                                targets: &[target_state],
-                            }),
-                            primitive: Default::default(),
-                            depth_stencil: None,
-                            multisample: Default::default(),
-                            multiview_mask: None,
-                            cache: pipeline_cache,
-                        },
-                    );
-                    let layout = pipeline.get_bind_group_layout(0);
-                    Ok((pipeline, layout))
-                })?;
-        let linear = premultiplied_clear_color(color);
-        let rgba = [
-            linear.r as f32,
-            linear.g as f32,
-            linear.b as f32,
-            linear.a as f32,
-        ];
-        let (uniform, uniform_alloc) = ctx.upload_buffer_with_allocation(
-            "nara_2d_viewport_clear_color",
-            wgpu::BufferUsages::UNIFORM,
-            bytemuck::bytes_of(&rgba),
-        )?;
-        let binding = self.clear_groups.optional(
-            (layout.clone(), uniform.clone()),
-            [Some(uniform_alloc)],
-            || {
-                nara_render_core::gpu::GpuContext::create_bind_group(
-                    ctx.device,
-                    &wgpu::BindGroupDescriptor {
-                        label: Some("nara_2d_viewport_clear_color"),
-                        layout: &layout,
-                        entries: &[wgpu::BindGroupEntry {
-                            binding: 2,
-                            resource: uniform.as_entire_binding(),
-                        }],
-                    },
-                )
-            },
-        );
-        let load = if preserve_outside {
-            wgpu::LoadOp::Load
-        } else {
-            wgpu::LoadOp::Clear(wgpu::Color::TRANSPARENT)
-        };
-        let mut pass = begin_color_pass(ctx.encoder, target.view, "nara_2d_clear_viewport", load);
-        pass.set_viewport(
-            viewport.physical_x as f32,
-            viewport.physical_y as f32,
-            viewport.physical_width as f32,
-            viewport.physical_height as f32,
-            0.0,
-            1.0,
-        );
-        pass.set_scissor_rect(
-            viewport.physical_x,
-            viewport.physical_y,
-            viewport.physical_width,
-            viewport.physical_height,
-        );
-        pass.set_pipeline(&pipeline);
-        pass.set_bind_group(0, &binding, &[]);
-        pass.draw(0..3, 0..1);
-        drop(pass);
-        ctx.record_draw_calls(1);
-        Ok(())
-    }
 }

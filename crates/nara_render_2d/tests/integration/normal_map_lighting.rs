@@ -32,8 +32,8 @@ use nara_render_core::{
     Extent2d, ExtractedViews, PostProcessMode, RenderImage2d, RenderImagePacket,
     RenderImageTargets, RenderPlugin, RenderTarget, build_image_render_frame_packet,
     gpu::{
-        GpuContext, GpuDeviceRequirements, GpuFeatureTier, RenderInput, Renderer, WgpuImageOutput,
-        WgpuNativeWorkStats, readback_rgba8,
+        GpuContext, GpuDeviceRequirements, GpuFeatureTier, RenderInput, RenderReport, Renderer,
+        WgpuImageOutput, WgpuNativeWorkStats, readback_rgba8,
     },
     image::{ImageAsset, ImageColorSpace, ImageExtent, ImageFormat, ImagePreparePlugin},
 };
@@ -828,6 +828,22 @@ impl Probe {
     }
 
     fn with_tier(app: App, image: RenderImagePacket, tier: Option<GpuFeatureTier>) -> Self {
+        Self::with_device(
+            app,
+            image,
+            GpuDeviceRequirements {
+                max_feature_tier: tier,
+                ..Default::default()
+            },
+        )
+    }
+
+    fn with_device(
+        app: App,
+        image: RenderImagePacket,
+        requirements: GpuDeviceRequirements,
+    ) -> Self {
+        let tier = requirements.max_feature_tier;
         let mut descriptor = wgpu::InstanceDescriptor::new_without_display_handle_from_env();
         descriptor.backends = if cfg!(target_os = "macos") {
             wgpu::Backends::METAL
@@ -837,10 +853,7 @@ impl Probe {
         let gpu = GpuContext::request_with_requirements(
             wgpu::Instance::new(descriptor),
             None,
-            GpuDeviceRequirements {
-                max_feature_tier: tier,
-                ..Default::default()
-            },
+            requirements,
         )
         .unwrap();
         if let Some(tier) = tier {
@@ -888,6 +901,11 @@ impl Probe {
     }
 
     fn render(&mut self) -> (WgpuImageOutput, WgpuNativeWorkStats) {
+        let (output, report) = self.render_report();
+        (output, report.work)
+    }
+
+    fn render_report(&mut self) -> (WgpuImageOutput, RenderReport) {
         self.frame += 1;
         self.runtime.drive(Duration::from_millis(17)).unwrap();
         let world = self.runtime.world();
@@ -899,11 +917,9 @@ impl Probe {
         )
         .unwrap()
         .unwrap();
-        let (output, report) = self
-            .renderer
+        self.renderer
             .render_to_image(world, &RenderInput::capture(world, packet))
-            .unwrap();
-        (output, report.work)
+            .unwrap()
     }
 }
 

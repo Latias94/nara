@@ -19,6 +19,8 @@ pub mod lighting;
 pub mod material;
 #[cfg(feature = "sprites")]
 pub mod mesh2d;
+#[cfg(all(feature = "wgpu", feature = "sprite-render"))]
+mod msaa_plan;
 #[cfg(feature = "sprites")]
 pub mod particles;
 #[cfg(feature = "sprites")]
