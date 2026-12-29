@@ -245,6 +245,9 @@ impl Gpu3dPass {
         let shared_plan = &mut plan.shared;
         let [opaque, before, composite, after] = shared_plan.stages;
 
+        // Only the owner selects specializations. Workers receive resolved pipelines
+        // and bind groups and never consult this cursor or the mutable view plan.
+
         self.gpu
             .as_mut()
             .expect("3D device data initialized")
@@ -851,6 +854,18 @@ impl Gpu3dPass {
             .ok_or(WgpuRenderError::InvalidTarget(
                 "3D view requires uploaded frame data",
             ))?;
+        #[cfg(not(target_family = "wasm"))]
+        let parallel_depth = matches!(step, schedule::DEPTH | schedule::DEPTH_LOAD)
+            && pass.threading_mode()
+                == nara_render_settings::RenderThreadingMode::SameFrameParallel
+            && eligible_depth(batches, &topology)
+            && plans.iter().any(|(&id, other)| {
+                id != view.id
+                    && capture
+                        .draws
+                        .view(id)
+                        .is_ok_and(|other_batches| eligible_depth(other_batches, &other.topology))
+            });
         let plan = plans.get_mut(&view.id).expect("planned view");
         let scene = self.scene.view(&capture.scene);
         let record = ViewRecord {
@@ -903,6 +918,12 @@ impl Gpu3dPass {
             csm: self.csm.staged(view.id).map(|cache| &*cache.depth),
             ..record
         };
+        #[cfg(not(target_family = "wasm"))]
+        if parallel_depth {
+            let stats = std::sync::Arc::new(std::sync::OnceLock::new());
+            capture.depth_stats.insert(view.id, stats.clone());
+            return record_camera_depth(gpu, context, record, pass, depth_clear, stats);
+        }
         match step {
             schedule::REFLECTANCE => gpu.record_surface_replay(
                 context,
@@ -930,13 +951,17 @@ impl Gpu3dPass {
                 })
             }
             schedule::CSM | schedule::ATLAS => unreachable!("shadow steps handled above"),
-            schedule::DEPTH | schedule::DEPTH_LOAD => gpu.record_depth(
-                context,
-                record,
-                pass,
-                DepthPhase::Main(depth_clear.as_ref()),
-                feature_depth.then_some((feature_base, &mut phases[..], extensions)),
-            ),
+            schedule::DEPTH | schedule::DEPTH_LOAD => {
+                context.record_sampled_scope("3d.depth", |context| {
+                    gpu.record_depth(
+                        context,
+                        record,
+                        pass,
+                        DepthPhase::Main(depth_clear.as_ref()),
+                        feature_depth.then_some((feature_base, &mut phases[..], extensions)),
+                    )
+                })
+            }
             schedule::DEPTH_RECOVER => {
                 gpu.record_depth(context, record, pass, DepthPhase::Recovery, None)
             }
@@ -1026,4 +1051,234 @@ pub(super) fn feature_prepare<'a, 'frame>(
         scratch: None,
         scene_lighting_layout: None,
     }
+}
+
+#[cfg(not(target_family = "wasm"))]
+pub(super) fn dispatch_commands(tasks: Vec<Box<dyn FnOnce() + Send + '_>>) {
+    nara_app::tasks::compute_pool().scope(|scope| {
+        for task in tasks {
+            scope.spawn(async move { task() });
+        }
+    });
+}
+
+#[cfg(not(target_family = "wasm"))]
+pub(super) fn add_draw_stats(
+    total: &mut super::MaterialSubmissionStats,
+    delta: super::MaterialSubmissionStats,
+) {
+    total.direct_draw_calls += delta.direct_draw_calls;
+    total.indirect_draw_calls += delta.indirect_draw_calls;
+    total.indirect_slot_binds += delta.indirect_slot_binds;
+    total.native_mdi_calls += delta.native_mdi_calls;
+    total.pipeline_binds += delta.pipeline_binds;
+    total.material_group_binds += delta.material_group_binds;
+    total.custom_group_binds += delta.custom_group_binds;
+    total.mesh_page_binds += delta.mesh_page_binds;
+}
+
+#[cfg(not(target_family = "wasm"))]
+fn eligible_depth(
+    batches: &super::batch::ViewBatches,
+    plan: &schedule::chains::ViewPlan3d,
+) -> bool {
+    !plan.steps.feature_depth
+        && !plan.steps.indirect
+        && plan.steps.empty_step.is_none()
+        && batches.shading != crate::CameraShading3d::Wireframe
+        && batches.opaque().len() >= 16
+}
+
+/// Freeze the direct depth replay after pipeline selection and uploads. Other
+/// camera steps may now reuse the owner's command scratch and change lighting.
+#[cfg(not(target_family = "wasm"))]
+fn record_camera_depth(
+    gpu: &mut super::DeviceData,
+    context: &mut RenderPassContext<'_>,
+    record: ViewRecord<'_>,
+    graph: ViewPassResources<'_>,
+    clear: Option<wgpu::RenderPipeline>,
+    stats: std::sync::Arc<std::sync::OnceLock<super::MaterialSubmissionStats>>,
+) -> Result<(), WgpuRenderError> {
+    let batches = record.batches.opaque();
+    let groups = gpu.prepare_camera_replay(
+        context,
+        record,
+        batches,
+        super::DrawPass::Depth(record.samples, false),
+        (None, None),
+    )?;
+    let depth = graph.write(texture::DEPTH)?.target.view.clone();
+    let viewport = record.view.viewport;
+    let geometry = record.data.geometry.clone();
+    let commands = std::mem::take(&mut gpu.commands);
+    let meshes: Vec<_> = batches
+        .iter()
+        .map(|batch| {
+            (
+                record.scene.instances.draws[batch.draw].mesh.0.clone(),
+                batch.instances.clone(),
+            )
+        })
+        .collect();
+    graph.record_view_commands(
+        context,
+        "3d.depth",
+        2,
+        commands.len(),
+        dispatch_commands,
+        move |encoder| {
+            let load = if clear.is_some() {
+                wgpu::LoadOp::Load
+            } else {
+                wgpu::LoadOp::Clear(0.)
+            };
+            let mut pass =
+                begin_depth_pass_with_load(encoder, "nara_3d_depth_prepass", &depth, load);
+            set_viewport(&mut pass, viewport);
+            let mut draws = 0;
+            if let Some(clear) = clear {
+                pass.set_pipeline(&clear);
+                pass.draw(0..3, 0..1);
+                draws += 1;
+            }
+            pass.set_bind_group(1, &geometry, &[]);
+            let mut state = super::draw::DrawState::default();
+            let mut bound = None;
+            for command in &commands {
+                if bound != Some(command.view) {
+                    pass.set_bind_group(0, groups.get(command.view)?, &[]);
+                    bound = Some(command.view);
+                }
+                if command.bind_mesh_level(&mut state, &mut pass, 0, None) {
+                    let (mesh, instances) = &meshes[command.batch];
+                    for range in nara_render_core::gpu::mesh_asset::index_ranges(mesh) {
+                        pass.draw_indexed(range, 0, instances.clone());
+                        state.stats.direct_draw_calls += 1;
+                        draws += 1;
+                    }
+                }
+            }
+            stats.set(state.stats).expect("single depth replay");
+            Ok(draws)
+        },
+    )
+}
+
+#[cfg(all(test, not(target_family = "wasm")))]
+#[test]
+fn parallel_camera_depth_and_cascades_match_serial_draw_stats() {
+    use crate::{CameraProjection, DirectionalLight, Mesh3d, ShadowConfig3d, geometry};
+    use nara_core::{Color, Mat4, Vec3};
+    use nara_ecs::{Schedule, World};
+    use nara_render_core::{
+        Extent2d, ExtractedViews, RenderFrameSourceGeneration, RenderImage2d, RenderImagePacket,
+        RenderLayerMask, RenderTarget, RenderViewId, ViewPipelineId, ViewportRect,
+        build_image_render_frame_packet,
+        gpu::{GpuContext, RenderInput, Renderer},
+    };
+    use nara_render_settings::{
+        GpuDrivenConfig, GpuDrivenMode, RenderThreadingConfig, RenderThreadingMode,
+    };
+    use nara_scene::spatial::{Transform, propagate_spatial, register_spatial};
+
+    let mut descriptor = wgpu::InstanceDescriptor::new_without_display_handle();
+    descriptor.backends = wgpu::Backends::NOOP;
+    descriptor.backend_options.noop = wgpu::NoopBackendOptions::enabled();
+    descriptor.backend_options.noop.features = Some(wgpu::Features::empty());
+    let gpu = GpuContext::request(wgpu::Instance::new(descriptor), None).unwrap();
+    let mut world = World::new();
+    world.insert_resource(GpuDrivenConfig {
+        mode: GpuDrivenMode::CpuDirect,
+        ..Default::default()
+    });
+    world.insert_resource(ShadowConfig3d {
+        cascade_resolution: 128,
+        ..Default::default()
+    });
+    world.spawn((
+        DirectionalLight {
+            shadows_enabled: true,
+            ..Default::default()
+        },
+        Transform::default(),
+    ));
+    // Distinct meshes keep the commands separate after instance batching.
+    for i in 0..48 {
+        world.spawn((
+            Mesh3d::from_mesh(geometry::cuboid(Vec3::splat(0.1 + i as f32 * 0.001)).unwrap()),
+            Transform::from_translation(Vec3::new(0., 0., -1. - (i % 14) as f32)),
+        ));
+    }
+    let extent = Extent2d::new(32, 32).unwrap();
+    let image = RenderImagePacket::new(RenderImage2d::allocate_handle().unwrap(), extent).unwrap();
+    let image = image.with_post_process_mode(nara_render_core::PostProcessMode::Disabled);
+    let viewport = ViewportRect::from_extent(extent).unwrap();
+    let mut views = ExtractedViews::default();
+    let target = RenderTarget::Image(image.image());
+    for order in 0..2 {
+        let mapping = CameraProjection::Orthographic {
+            zoom: 1.,
+            height: 3.2,
+            near: 0.25,
+            far: 16.,
+        }
+        .view_mapping(Mat4::IDENTITY, viewport)
+        .unwrap();
+        views.push(ExtractedView::from_camera(
+            RenderViewId::try_acquire().unwrap(),
+            world.spawn_empty().id(),
+            RenderLayerMask::DEFAULT,
+            target,
+            viewport,
+            mapping,
+            order,
+            (order == 0).then_some(Color::BLACK),
+        ));
+    }
+    register_spatial(&mut world);
+    let mut spatial = Schedule::default();
+    spatial.add_systems(propagate_spatial);
+    spatial.run(&mut world);
+    let packet = build_image_render_frame_packet(
+        RenderFrameSourceGeneration::try_acquire().unwrap(),
+        1,
+        &views,
+        image,
+    )
+    .unwrap()
+    .unwrap();
+    let pipeline = ViewPipelineId::RENDER_3D;
+    let mut render = |mode| {
+        world.insert_resource(RenderThreadingConfig::new(mode));
+        let mut renderer = Renderer::new(gpu.clone());
+        renderer
+            .passes_mut()
+            .register_view_pass(pipeline, Gpu3dPass::default())
+            .unwrap();
+        let input = RenderInput::capture(&world, packet.clone());
+        let (_, report) = renderer.render_to_image(&world, &input).unwrap();
+        renderer.poll_gpu().unwrap();
+        renderer.check_errors().unwrap();
+        assert_eq!(report.threading_status.effective, mode);
+        if mode == RenderThreadingMode::SameFrameParallel {
+            assert_eq!(
+                report.threading_status.parallel_encoders,
+                2 * (super::shadows::CASCADE_COUNT as u32 + 1)
+            );
+        }
+        let pass = renderer
+            .passes_mut()
+            .view_pass_mut::<Gpu3dPass>(pipeline)
+            .unwrap();
+        let stats: Vec<_> = packet
+            .views()
+            .iter()
+            .map(|view| pass.view_submission_stats(target, view.id).unwrap())
+            .collect();
+        (report.draw_calls(packet.target()), stats, report.work)
+    };
+    let serial = render(RenderThreadingMode::SingleThreaded);
+    let parallel = render(RenderThreadingMode::SameFrameParallel);
+    assert_eq!(parallel, serial);
 }

@@ -10,7 +10,6 @@ use nara_render_core::{
 use std::{
     borrow::Cow,
     collections::{HashMap, VecDeque},
-    rc::Rc,
     sync::{Arc, Mutex},
     task::Waker,
 };
@@ -21,7 +20,100 @@ use super::{
     textures::SpriteTextureCache,
 };
 
+#[cfg(target_family = "wasm")]
 pub(super) use nara_render_core::shader::PipelineValidation as ValidationState;
+
+// Native caches must not retain the browser's thread-local error scope future.
+#[cfg(not(target_family = "wasm"))]
+pub(super) use native_validation::ValidationState;
+
+#[cfg(not(target_family = "wasm"))]
+mod native_validation {
+    use super::{CustomPipelines, Waker, WgpuRenderError};
+    use nara_render_core::shader::{NativePipelineJob, PipelineValidation};
+    use std::task::Poll;
+
+    pub(in crate::gpu::sprite_tile) trait Candidate {
+        type Pending;
+    }
+
+    impl Candidate for CustomPipelines {
+        type Pending = (NativePipelineJob<Self>, u64);
+    }
+
+    pub(in crate::gpu::sprite_tile) enum ValidationState<T: Candidate> {
+        Ready(Result<T, WgpuRenderError>),
+        Pending(T::Pending),
+    }
+
+    impl ValidationState<CustomPipelines> {
+        pub(in crate::gpu::sprite_tile) fn start(
+            device: &wgpu::Device,
+            create: impl FnOnce() -> Result<CustomPipelines, WgpuRenderError>,
+        ) -> Self {
+            Self::Ready(
+                nara_render_core::gpu::validate_custom_pipeline(device, create).and_then(|r| r),
+            )
+        }
+
+        pub(in crate::gpu::sprite_tile) fn queue(
+            frame: u64,
+            waker: Option<&Waker>,
+            compile: impl FnOnce() -> Result<CustomPipelines, WgpuRenderError> + Send + 'static,
+        ) -> Option<Self> {
+            Some(match PipelineValidation::queue(frame, waker, compile)? {
+                PipelineValidation::Ready(value) => Self::Ready(value),
+                PipelineValidation::Compiling { job, last_poll } => Self::Pending((job, last_poll)),
+                PipelineValidation::Pending(..) => {
+                    unreachable!("native compilation cannot queue a browser scope")
+                }
+            })
+        }
+
+        pub(in crate::gpu::sprite_tile) fn poll(
+            &mut self,
+            frame: u64,
+            waker: Option<&Waker>,
+        ) -> Poll<Result<&CustomPipelines, &WgpuRenderError>> {
+            if let Self::Pending((job, queued)) = self {
+                if frame == *queued {
+                    job.set_waker(waker);
+                    return Poll::Pending;
+                }
+                *queued = frame;
+                *self = Self::Ready(std::task::ready!(job.poll(waker)));
+            }
+            match self {
+                Self::Ready(result) => Poll::Ready(result.as_ref()),
+                Self::Pending(_) => Poll::Pending,
+            }
+        }
+    }
+
+    #[cfg(test)]
+    impl Candidate for u32 {
+        type Pending = PipelineValidation<Self>;
+    }
+    #[cfg(test)]
+    impl ValidationState<u32> {
+        pub(in crate::gpu::sprite_tile) fn pending(
+            value: u32,
+            scope: nara_render_core::shader::PipelineScope,
+        ) -> Self {
+            Self::Pending(PipelineValidation::pending(value, scope))
+        }
+        pub(in crate::gpu::sprite_tile) fn poll(
+            &mut self,
+            frame: u64,
+            waker: Option<&Waker>,
+        ) -> Poll<Result<&u32, &WgpuRenderError>> {
+            match self {
+                Self::Ready(result) => Poll::Ready(result.as_ref()),
+                Self::Pending(state) => state.poll(frame, waker),
+            }
+        }
+    }
+}
 /// The PSOs and sampled bindings that were ready together for one draw. Uniform bytes are
 /// uploaded into the current frame ring each time, including when reusing a previous material.
 pub(super) struct BoundMaterial {
@@ -156,7 +248,7 @@ pub(super) struct SelectedBatch<'a> {
     pub(super) view_index: usize,
     pub(super) position: DrawPosition,
     pub(super) batch: Cow<'a, SpriteBatch>,
-    pub(super) material: Option<Rc<BoundMaterial>>,
+    pub(super) material: Option<Arc<BoundMaterial>>,
 }
 
 #[derive(Clone, Copy, PartialEq, Eq, Hash)]
@@ -181,7 +273,7 @@ struct DrawSlot {
 // Raster state belongs to the value. A successful reload replaces the owner's
 // previous raster in O(1), and only compatible state can serve as fallback.
 #[derive(Default)]
-pub(super) struct LastGoodMaterials(HashMap<DrawSlot, (Rc<BoundMaterial>, u64)>);
+pub(super) struct LastGoodMaterials(HashMap<DrawSlot, (Arc<BoundMaterial>, u64)>);
 
 impl LastGoodMaterials {
     #[cfg(all(test, feature = "shader-reflect", not(target_family = "wasm")))]
@@ -374,13 +466,13 @@ impl NativeScene {
                         if let Some(slot) = slot(instance) {
                             self.materials
                                 .0
-                                .insert(slot, (Rc::clone(&ready), self.frame));
+                                .insert(slot, (Arc::clone(&ready), self.frame));
                         }
                     }
                 } else if !frame_local && let Some(slot) = slot(0) {
                     self.materials
                         .0
-                        .insert(slot, (Rc::clone(&ready), self.frame));
+                        .insert(slot, (Arc::clone(&ready), self.frame));
                 }
                 selected.push(SelectedBatch {
                     view_index,
@@ -399,7 +491,7 @@ impl NativeScene {
                     && family(&active.capture.binding) == family(&capture.binding))
                 .then(|| {
                     *used = self.frame;
-                    Rc::clone(active)
+                    Arc::clone(active)
                 })
             };
             let mut start = 0;
@@ -443,7 +535,7 @@ impl NativeScene {
         raster: DrawPipelineKey,
         waker: Option<&Waker>,
         original: bool,
-    ) -> Result<(Option<Rc<BoundMaterial>>, bool), WgpuRenderError> {
+    ) -> Result<(Option<Arc<BoundMaterial>>, bool), WgpuRenderError> {
         let generation = capture.binding.generation();
         let epoch = ctx.epoch;
         let key = CustomPipelineKey::new(raster, generation);
@@ -531,7 +623,7 @@ impl NativeScene {
             })
         })();
         match resources {
-            Ok(ready) => Ok((Some(Rc::new(ready)), false)),
+            Ok(ready) => Ok((Some(Arc::new(ready)), false)),
             Err(WgpuRenderError::TargetsBusy) => {
                 if let Some(waker) = waker {
                     waker.wake_by_ref();
@@ -552,9 +644,9 @@ fn family(binding: &ShaderMaterial2d) -> &str {
     binding.generation().declaration().id()
 }
 
-fn same_material(left: &Option<Rc<BoundMaterial>>, right: &Option<Rc<BoundMaterial>>) -> bool {
+fn same_material(left: &Option<Arc<BoundMaterial>>, right: &Option<Arc<BoundMaterial>>) -> bool {
     match (left, right) {
-        (Some(left), Some(right)) => Rc::ptr_eq(left, right),
+        (Some(left), Some(right)) => Arc::ptr_eq(left, right),
         (None, None) => true,
         _ => false,
     }
@@ -565,7 +657,7 @@ fn fallback_batch(
     batch_index: usize,
     batch: &SpriteBatch,
     range: std::ops::Range<usize>,
-    active: Option<Rc<BoundMaterial>>,
+    active: Option<Arc<BoundMaterial>>,
 ) -> SelectedBatch<'_> {
     let start = range.start;
     let mut batch = SpriteBatch {

@@ -242,6 +242,9 @@ impl TargetPlan {
 }
 
 struct SubmissionRecording<'a> {
+    parallel: bool,
+    extra: Vec<wgpu::CommandBuffer>,
+    parallel_encoders: u32,
     encoder: &'a mut wgpu::CommandEncoder,
     work: &'a mut WgpuNativeWorkStats,
     #[cfg(feature = "timestamp-support")]
@@ -254,7 +257,7 @@ struct SubmissionRecording<'a> {
 
 impl SubmissionRecording<'_> {
     fn record_frame<R>(&mut self, grouped: bool, record: impl FnOnce(&mut Self) -> R) -> R {
-        if grouped {
+        if grouped && !self.parallel {
             return debug::record_scope(self, GpuScopeKind::Frame, record);
         }
         record(self)
@@ -303,6 +306,8 @@ pub struct RenderReport {
     /// Raw index for callers performing explicit native diagnostics. The engine tracks `ticket`.
     pub submission: wgpu::SubmissionIndex,
     pub work: WgpuNativeWorkStats,
+    /// Effective recording mode for this submission, including threshold fallbacks.
+    pub threading_status: RenderThreadingStatus,
     submission_passes: Vec<crate::graph::PassId>,
     targets: Vec<TargetReport>,
     target_indices: HashMap<RenderTarget, usize>,
@@ -413,9 +418,10 @@ pub struct RenderMemoryPressure(pub nara_core::MemoryPressureLevel);
 
 #[cfg(feature = "gpu-resource-stats")]
 use super::telemetry::profile;
-pub use nara_render_settings::RenderMemoryBudget;
 #[cfg(feature = "gpu-resource-stats")]
-use nara_render_settings::{MaterialSubmissionStats, RenderThreadingStatus};
+use nara_render_settings::MaterialSubmissionStats;
+pub use nara_render_settings::RenderMemoryBudget;
+use nara_render_settings::{RenderThreadingFallback, RenderThreadingMode, RenderThreadingStatus};
 #[cfg(feature = "gpu-resource-stats")]
 type MaterialStatsProvider =
     fn(&dyn std::any::Any, RenderTarget, crate::RenderViewId) -> Option<MaterialSubmissionStats>;

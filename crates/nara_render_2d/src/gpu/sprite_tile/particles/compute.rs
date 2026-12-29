@@ -1,4 +1,4 @@
-use std::{cell::OnceCell, rc::Rc};
+use std::sync::{Arc, OnceLock};
 
 use bytemuck::{Pod, Zeroable};
 use nara_core::{Affine2, Vec2};
@@ -28,7 +28,7 @@ const _: () = {
 pub(super) const PARTICLE_BYTES: u64 = 32;
 pub(super) const LABEL: &str = "nara_gpu_particles_2d";
 
-pub(super) async fn compile(gpu: GpuContext) -> Result<Rc<[ComputeShader; 3]>, WgpuRenderError> {
+pub(super) async fn compile(gpu: GpuContext) -> Result<Arc<[ComputeShader; 3]>, WgpuRenderError> {
     let compile = async |reflection: &ComputeEntryReflection| {
         ComputePipelineSpec {
             label: LABEL,
@@ -38,7 +38,7 @@ pub(super) async fn compile(gpu: GpuContext) -> Result<Rc<[ComputeShader; 3]>, W
         .compile_prereflected_async(&gpu, reflection)
         .await
     };
-    Ok(Rc::new([
+    Ok(Arc::new([
         compile(&GPU_PARTICLES_2D_CS_ADVANCE_REFLECTION).await?,
         compile(&GPU_PARTICLES_2D_CS_PLAN_REFLECTION).await?,
         compile(&GPU_PARTICLES_2D_CS_COMPACT_REFLECTION).await?,
@@ -51,15 +51,15 @@ pub(super) struct EmitterGpu {
     pub(super) indirect: ComputeBuffer,
     pub(super) params: ComputeBuffer,
     pub(super) graph: GpuComputeGraph,
-    draw_binding: OnceCell<wgpu::BindGroup>,
+    draw_binding: OnceLock<wgpu::BindGroup>,
 }
 
 impl EmitterGpu {
     pub(super) async fn create(
         gpu: GpuContext,
-        shaders: Rc<[ComputeShader; 3]>,
+        shaders: Arc<[ComputeShader; 3]>,
         capacity: u32,
-    ) -> Result<Rc<Self>, WgpuRenderError> {
+    ) -> Result<Arc<Self>, WgpuRenderError> {
         use wgpu::BufferUsages as U;
         let slots = u64::from(capacity);
         let advance_groups =
@@ -135,13 +135,13 @@ impl EmitterGpu {
                 )
                 .await?;
         }
-        Ok(Rc::new(Self {
+        Ok(Arc::new(Self {
             particles,
             alive,
             indirect,
             params,
             graph,
-            draw_binding: OnceCell::new(),
+            draw_binding: OnceLock::new(),
         }))
     }
 

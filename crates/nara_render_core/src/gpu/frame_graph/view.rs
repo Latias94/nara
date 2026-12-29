@@ -319,3 +319,271 @@ impl ViewGraph<'_> {
         self.color = next;
     }
 }
+
+impl crate::gpu::RenderPassContext<'_> {
+    /// Match a worker interval when using the serial implementation of a step.
+    /// Without subpass profiling this emits no extra commands or debug groups.
+    pub fn record_sampled_scope<R>(
+        &mut self,
+        _label: &'static str,
+        record: impl FnOnce(&mut Self) -> R,
+    ) -> R {
+        #[cfg(feature = "timestamp-support")]
+        if crate::gpu::debug::ScopeContext::scope_parts(self)
+            .timing
+            .is_some_and(|t| t.profiles_subpasses())
+        {
+            return self.record_scope(_label, record);
+        }
+        record(self)
+    }
+}
+
+#[cfg(not(target_family = "wasm"))]
+pub(in crate::gpu) use parallel::ParallelCommandBatch;
+
+#[cfg(not(target_family = "wasm"))]
+mod parallel {
+    use super::*;
+    use crate::gpu::{
+        RenderPassContext, WgpuNativeWorkStats, debug,
+        work::{merge_work_stats, record_with_work_scope},
+    };
+    #[cfg(feature = "timestamp-support")]
+    use crate::gpu::{
+        debug::ScopeContext,
+        timing::{GpuTimingScope, ParallelTimestampRange},
+    };
+
+    // Only renderers with the tasks feature provide a scoped compute pool.
+    type Dispatch = for<'a> fn(Vec<Box<dyn FnOnce() + Send + 'a>>);
+    type Record<'a, T> =
+        Box<dyn FnOnce(&mut wgpu::CommandEncoder) -> Result<T, WgpuRenderError> + Send + 'a>;
+    const MIN_COMMANDS: usize = 32;
+
+    struct Job<'a, T> {
+        label: &'static str,
+        record: Record<'a, T>,
+        #[cfg(feature = "timestamp-support")]
+        range: Option<ParallelTimestampRange>,
+    }
+
+    struct Completed<T> {
+        buffer: wgpu::CommandBuffer,
+        value: T,
+        stats: WgpuNativeWorkStats,
+        #[cfg(feature = "timestamp-support")]
+        timing: Option<GpuTimingScope>,
+    }
+
+    impl<'a, T> Job<'a, T> {
+        fn new(
+            _context: &mut RenderPassContext<'_>,
+            label: &'static str,
+            record: Record<'a, T>,
+        ) -> Self {
+            Self {
+                label,
+                record,
+                #[cfg(feature = "timestamp-support")]
+                range: _context
+                    .scope_parts()
+                    .timing
+                    .and_then(|t| t.reserve_parallel_range(label)),
+            }
+        }
+
+        fn run(self, device: &wgpu::Device) -> Result<Completed<T>, WgpuRenderError> {
+            let (result, stats) = record_with_work_scope(device, || {
+                let mut encoder = debug::create_command_encoder(device, "nara_parallel_pass");
+                #[cfg(feature = "timestamp-support")]
+                let mut range = self.range;
+                #[cfg(feature = "timestamp-support")]
+                if let Some(range) = &mut range {
+                    range.begin(&mut encoder);
+                }
+                let value = debug::encoder_group(&mut encoder, self.label, self.record)?;
+                #[cfg(feature = "timestamp-support")]
+                let timing = range.map(|range| range.finish(&mut encoder));
+                Ok::<_, WgpuRenderError>((
+                    encoder.finish(),
+                    value,
+                    #[cfg(feature = "timestamp-support")]
+                    timing,
+                ))
+            });
+            #[cfg(feature = "timestamp-support")]
+            let (buffer, value, timing) = result?;
+            #[cfg(not(feature = "timestamp-support"))]
+            let (buffer, value) = result?;
+            Ok(Completed {
+                buffer,
+                value,
+                stats,
+                #[cfg(feature = "timestamp-support")]
+                timing,
+            })
+        }
+    }
+
+    // Each task borrows a different result slot. Neither scheduling nor completion
+    // order influences submission, error selection, timing indices or counters.
+    fn run<T: Send>(
+        device: &wgpu::Device,
+        dispatch: Dispatch,
+        jobs: Vec<Job<'_, T>>,
+    ) -> Result<Vec<Completed<T>>, WgpuRenderError> {
+        let mut slots: Vec<_> = (0..jobs.len()).map(|_| None).collect();
+        dispatch(
+            jobs.into_iter()
+                .zip(&mut slots)
+                .map(|(job, slot)| {
+                    Box::new(move || *slot = Some(job.run(device))) as Box<dyn FnOnce() + Send>
+                })
+                .collect(),
+        );
+        slots
+            .into_iter()
+            .map(|slot| {
+                slot.ok_or(WgpuRenderError::InvalidTarget(
+                    "incomplete parallel recording",
+                ))?
+            })
+            .collect()
+    }
+
+    #[derive(Default)]
+    pub(in crate::gpu) struct ParallelCommandBatch {
+        buffers: Vec<wgpu::CommandBuffer>,
+        views: Vec<(usize, Job<'static, usize>)>,
+        dispatch: Option<Dispatch>,
+        stats: WgpuNativeWorkStats,
+        encoders: u32,
+    }
+
+    impl ParallelCommandBatch {
+        fn split(&mut self, context: &mut RenderPassContext<'_>) {
+            let next = debug::create_command_encoder(context.device, "nara_frame_continuation");
+            self.buffers
+                .push(std::mem::replace(context.encoder, next).finish());
+        }
+
+        fn merge<T>(&mut self, _context: &mut RenderPassContext<'_>, job: Completed<T>) -> T {
+            self.buffers.push(job.buffer);
+            merge_work_stats(&mut self.stats, job.stats);
+            #[cfg(feature = "timestamp-support")]
+            if let Some(scope) = job.timing {
+                _context
+                    .scope_parts()
+                    .timing
+                    .expect("reserved timestamp recorder")
+                    .merge_parallel_scope(scope);
+            }
+            job.value
+        }
+
+        pub(in crate::gpu) fn finish(
+            mut self,
+            context: &mut RenderPassContext<'_>,
+        ) -> Result<(Vec<wgpu::CommandBuffer>, u32, WgpuNativeWorkStats), WgpuRenderError> {
+            if let Some(dispatch) = self.dispatch {
+                let (positions, jobs): (Vec<_>, Vec<_>) =
+                    std::mem::take(&mut self.views).into_iter().unzip();
+                let completed = if jobs.len() == 1 {
+                    vec![jobs.into_iter().next().unwrap().run(context.device)?]
+                } else {
+                    self.encoders += jobs.len() as u32;
+                    run(context.device, dispatch, jobs)?
+                };
+                // Interleave deferred views with the serial prefixes and cascade batches.
+                let mut prefixes = std::mem::take(&mut self.buffers).into_iter();
+                let mut previous = 0;
+                for (position, job) in positions.into_iter().zip(completed) {
+                    self.buffers
+                        .extend(prefixes.by_ref().take(position - previous));
+                    previous = position;
+                    let draws = self.merge(context, job);
+                    context.record_draw_calls(draws);
+                }
+                self.buffers.extend(prefixes);
+            }
+            Ok((self.buffers, self.encoders, self.stats))
+        }
+    }
+
+    impl ViewPassResources<'_> {
+        /// Check the threshold before constructing costly worker snapshots.
+        pub fn can_record_parallel(&self, independent: usize, commands: usize) -> bool {
+            self.commands.is_some() && independent >= 2 && commands >= MIN_COMMANDS
+        }
+
+        /// Record disjoint layers now, borrowing prepared state through the pool scope.
+        /// Call at the top level of a view step, outside nested debug groups. None
+        /// leaves the encoder untouched and asks the owner to use its serial path.
+        pub fn record_parallel<T: Send>(
+            &self,
+            context: &mut RenderPassContext<'_>,
+            labels: &[&'static str],
+            commands: usize,
+            dispatch: Dispatch,
+            record: impl Fn(usize, &mut wgpu::CommandEncoder) -> Result<T, WgpuRenderError> + Sync,
+        ) -> Result<Option<Vec<T>>, WgpuRenderError> {
+            let Some(batch) = self
+                .commands
+                .filter(|_| self.can_record_parallel(labels.len(), commands))
+            else {
+                return Ok(None);
+            };
+            let record = &record;
+            let jobs = labels
+                .iter()
+                .enumerate()
+                .map(|(i, &label)| {
+                    Job::new(context, label, Box::new(move |encoder| record(i, encoder)))
+                })
+                .collect();
+            let completed = run(context.device, dispatch, jobs)?;
+            let mut batch = batch.lock().expect("command batch poisoned");
+            batch.split(context);
+            batch.encoders += completed.len() as u32;
+            Ok(Some(
+                completed
+                    .into_iter()
+                    .map(|job| batch.merge(context, job))
+                    .collect(),
+            ))
+        }
+
+        /// Defer an immutable camera draw list to the target's same-frame recording wave.
+        /// The owner must identify at least two eligible views. GPU dependencies and
+        /// aliased attachments remain ordered by the original compiled pass sequence.
+        /// Call outside nested encoder groups. Return the actual number of draws.
+        pub fn record_view_commands(
+            &self,
+            context: &mut RenderPassContext<'_>,
+            label: &'static str,
+            eligible_views: usize,
+            commands: usize,
+            dispatch: Dispatch,
+            record: impl FnOnce(&mut wgpu::CommandEncoder) -> Result<usize, WgpuRenderError>
+            + Send
+            + 'static,
+        ) -> Result<(), WgpuRenderError> {
+            let Some(batch) = self
+                .commands
+                .filter(|_| eligible_views >= 2 && commands >= MIN_COMMANDS / 2)
+            else {
+                let draws = context.record_scope(label, |context| record(context.encoder))?;
+                context.record_draw_calls(draws);
+                return Ok(());
+            };
+            let job = Job::new(context, label, Box::new(record));
+            let mut batch = batch.lock().expect("command batch poisoned");
+            batch.split(context);
+            let position = batch.buffers.len();
+            batch.views.push((position, job));
+            batch.dispatch = Some(dispatch);
+            Ok(())
+        }
+    }
+}

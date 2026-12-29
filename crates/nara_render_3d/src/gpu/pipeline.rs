@@ -1,11 +1,17 @@
 #[cfg(test)]
-use std::cell::Cell;
-use std::{
-    borrow::Cow,
-    cell::{OnceCell, RefCell},
-    collections::HashMap,
-    task::Waker,
-};
+#[derive(Default)]
+pub(super) struct CreationCount(std::sync::atomic::AtomicUsize);
+
+#[cfg(test)]
+impl CreationCount {
+    pub(super) fn get(&self) -> usize {
+        self.0.load(std::sync::atomic::Ordering::Relaxed)
+    }
+    fn set(&self, count: usize) {
+        self.0.store(count, std::sync::atomic::Ordering::Relaxed);
+    }
+}
+use std::{borrow::Cow, collections::HashMap, sync::OnceLock, task::Waker};
 
 use super::instances::MaterialId;
 pub(super) use crate::gpu::bindings::{buffer_entry, depth_texture_entry};
@@ -540,8 +546,8 @@ pub(super) struct Pipelines {
     mrt_clears: RenderPipelineCache<(wgpu::TextureFormat, OpaqueMrt), wgpu::BindGroupLayout>,
     transmission_layout: Option<wgpu::BindGroupLayout>,
     pub(super) scene_color_mips: nara_render_core::gpu::SceneColorMips,
-    view_layouts: [OnceCell<wgpu::BindGroupLayout>; PbrViewLayoutKey::COUNT],
-    pub(super) view_groups: RefCell<PassBindings>,
+    view_layouts: [OnceLock<wgpu::BindGroupLayout>; PbrViewLayoutKey::COUNT],
+    pub(super) view_groups: super::view_pass::PlanState<PassBindings>,
     pub(super) sky_view_layout: wgpu::BindGroupLayout,
     pub(super) atmospheric_sky_layout: wgpu::BindGroupLayout,
     pub(super) geometry_layout: wgpu::BindGroupLayout,
@@ -569,7 +575,7 @@ pub(super) struct Pipelines {
     #[cfg(test)]
     pub(super) test_validation: Option<promotion::Validation>,
     #[cfg(test)]
-    pub(super) creations: Cell<usize>,
+    pub(super) creations: CreationCount,
 }
 
 pub(super) const fn default_pso_cache_capacities(tier: PlatformTier) -> (usize, usize) {
@@ -625,8 +631,8 @@ impl Pipelines {
             view_specialization: Default::default(),
             transmission_layout: None,
             scene_color_mips: Default::default(),
-            view_layouts: std::array::from_fn(|_| OnceCell::new()),
-            view_groups: RefCell::new(PassBindings::new(128, 4)),
+            view_layouts: std::array::from_fn(|_| OnceLock::new()),
+            view_groups: super::view_pass::PlanState::from(PassBindings::new(128, 4)),
             sky_view_layout,
             atmospheric_sky_layout,
             geometry_layout,
@@ -668,7 +674,7 @@ impl Pipelines {
             #[cfg(test)]
             test_stock_validation: None,
             #[cfg(test)]
-            creations: Cell::default(),
+            creations: CreationCount::default(),
         }
     }
 

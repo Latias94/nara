@@ -3,6 +3,84 @@ use std::cell::RefCell;
 
 pub use nara_render_settings::WgpuNativeWorkStats;
 
+/// Combine independent encoder observations, including direct upload accounting.
+#[cfg(any(not(target_family = "wasm"), feature = "gpu-resource-stats"))]
+pub fn merge_work_stats(dst: &mut WgpuNativeWorkStats, src: WgpuNativeWorkStats) {
+    macro_rules! add {
+        ($($field:ident),+ $(,)?) => {
+            $(dst.$field = dst.$field.saturating_add(src.$field);)+
+        };
+    }
+    add!(
+        created_buffer_calls,
+        created_texture_calls,
+        created_geometry_bind_group_calls,
+        created_post_process_bind_group_calls,
+        created_other_bind_group_calls,
+        created_pipeline_calls,
+        issued_buffer_write_calls,
+        issued_texture_write_calls,
+        total_uploaded_bytes,
+        static_morph_uploaded_bytes,
+        draw_data_uploaded_bytes,
+        dirty_draw_slots
+    );
+}
+
+/// Scoped tasks may run on the calling thread. Always restore its previous observer.
+#[cfg(not(target_family = "wasm"))]
+pub fn record_with_work_scope<T>(
+    _device: &wgpu::Device,
+    f: impl FnOnce() -> T,
+) -> (T, WgpuNativeWorkStats) {
+    #[cfg(feature = "gpu-resource-stats")]
+    let scope = FrameWorkScope::begin(_device);
+    let result = f();
+    #[cfg(feature = "gpu-resource-stats")]
+    {
+        let mut stats = WgpuNativeWorkStats::default();
+        scope.collect(&mut stats);
+        (result, stats)
+    }
+    #[cfg(not(feature = "gpu-resource-stats"))]
+    (result, WgpuNativeWorkStats::default())
+}
+
+#[cfg(all(test, feature = "gpu-resource-stats", not(target_family = "wasm")))]
+#[test]
+fn worker_scopes_restore_parent_and_merge_once() {
+    let (device, _) = wgpu::Device::noop(&wgpu::DeviceDescriptor {
+        label: Some("nara_test_work"),
+        ..Default::default()
+    });
+    let ((), stats) = record_with_work_scope(&device, || {
+        observe_bind_group(&device, BindGroupKind::Geometry);
+        let workers = nara_app::tasks::compute_pool().scope(|scope| {
+            for size in [4, 8] {
+                let device = &device;
+                scope.spawn(async move {
+                    record_with_work_scope(device, || {
+                        observe_bind_group(device, BindGroupKind::PostProcess);
+                        observe_work(device, |work| {
+                            work.record_upload(size);
+                            work.dirty_draw_slots += 1;
+                        });
+                    })
+                    .1
+                });
+            }
+        });
+        for worker in workers {
+            observe_work(&device, |parent| merge_work_stats(parent, worker));
+        }
+        observe_bind_group(&device, BindGroupKind::Other);
+    });
+    assert_eq!(stats.total_bind_group_calls(), 4);
+    assert_eq!(stats.created_post_process_bind_group_calls, 2);
+    assert_eq!(stats.total_uploaded_bytes, 12);
+    assert_eq!(stats.dirty_draw_slots, 2);
+}
+
 /// The renderer budget charged for a bind group allocation.
 #[derive(Clone, Copy, Debug, Default)]
 pub enum BindGroupKind {
@@ -41,15 +119,7 @@ impl FrameWorkScope {
 
     pub(super) fn collect(self, work: &mut WgpuNativeWorkStats) {
         let observed = FRAME_WORK.with_borrow(|active| active.as_ref().unwrap().stats);
-        work.created_geometry_bind_group_calls += observed.created_geometry_bind_group_calls;
-        work.created_post_process_bind_group_calls +=
-            observed.created_post_process_bind_group_calls;
-        work.created_other_bind_group_calls += observed.created_other_bind_group_calls;
-        work.created_pipeline_calls += observed.created_pipeline_calls;
-        work.issued_texture_write_calls += observed.issued_texture_write_calls;
-        work.total_uploaded_bytes = work
-            .total_uploaded_bytes
-            .saturating_add(observed.total_uploaded_bytes);
+        merge_work_stats(work, observed);
     }
 }
 
