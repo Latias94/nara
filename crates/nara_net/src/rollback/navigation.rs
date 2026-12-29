@@ -18,19 +18,18 @@ pub(super) fn validate_identities(
     mut without_uuid: impl Iterator<Item = nara_ecs::Entity>,
 ) -> Result<(), NetError> {
     if without_uuid.any(|entity| {
+        let mut matched = false;
         #[cfg(feature = "nav-2d")]
-        if world.get::<nara_nav::NavAgent2d>(entity).is_some()
-            || world.get::<nara_nav::NavObstacle2d>(entity).is_some()
         {
-            return true;
+            matched |= world.get::<nara_nav::NavAgent2d>(entity).is_some()
+                || world.get::<nara_nav::NavObstacle2d>(entity).is_some();
         }
         #[cfg(feature = "nav-3d")]
-        if world.get::<nara_nav::NavAgent3d>(entity).is_some()
-            || world.get::<nara_nav::NavObstacle3d>(entity).is_some()
         {
-            return true;
+            matched |= world.get::<nara_nav::NavAgent3d>(entity).is_some()
+                || world.get::<nara_nav::NavObstacle3d>(entity).is_some();
         }
-        false
+        matched
     }) {
         return Err(NetError::InvalidConfig(
             "networked navigation needs EntityIdentity (use RollbackIdentity::spatial_identity for runtime entities)",

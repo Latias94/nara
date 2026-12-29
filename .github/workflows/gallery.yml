@@ -74,6 +74,9 @@ jobs:
           - bucket: lantern_citadel_3d
             slugs: lantern_citadel_3d
             cache_key: gallery-showcases-3d
+          - bucket: dockyard_nav_3d
+            slugs: dockyard_nav_3d
+            cache_key: gallery-showcases-3d
           - bucket: tideport
             slugs: tideport
             cache_key: gallery-showcases-3d

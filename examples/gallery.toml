@@ -170,6 +170,24 @@ controls = "1–5 Cameras · Arrows Orbit · Q/E Zoom · R Ragdoll · B Barrier 
 source = "examples/character_physics_showcase/main.rs"
 
 [[example]]
+slug = "dockyard_nav_3d"
+title = "Ironquay Dockyard"
+category = "Character & Physics"
+description = "A 60-tick, 0-bit CoW replay combines rotated baryx cargo OBB carving, area_overrides hazard detours synced to the krisix FlowField, ORCA doorway crowds, and gangplank boarding on a moving ferry NavIsland."
+run = "cargo run --release --locked --example dockyard_nav_3d --no-default-features --features desktop-winit,world-3d,physics-3d,nav-3d,ai-nav-3d,net-baryx-3d,camera-rig-3d,debug-hud"
+features = ["desktop-winit", "world-3d", "physics-3d", "nav-3d", "ai-nav-3d", "net-baryx-3d", "camera-rig-3d", "debug-hud"]
+primary_capture = "dockyard_overview.png"
+secondary_captures = ["dockyard_carve_and_hazard.png", "dockyard_boarding_rollback.png"]
+capture_size = [1280, 720]
+automated = true
+web_export = true
+web_kind = "example"
+web_features = ["desktop-winit", "world-3d", "physics-3d", "nav-3d", "ai-nav-3d", "net-baryx-3d", "camera-rig-3d", "debug-hud"]
+web_group = "examples-3d-core"
+controls = "1–4 Cameras · B Drop Crates · H Hazard Zone · G Ferry Cycle · R 60-Tick Rollback · V Overlay · Space Pause · F3 Debug HUD"
+source = "examples/dockyard_nav_3d/main.rs"
+
+[[example]]
 slug = "platformer_demo"
 title = "Platformer Demo"
 category = "2D"
