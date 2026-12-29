@@ -281,6 +281,7 @@ pub(super) struct DrawCommand {
 pub(super) struct DrawState<'a> {
     pub(super) stats: super::MaterialSubmissionStats,
     page: Option<&'a PooledMesh>,
+    indirect_slots: Option<&'a wgpu::Buffer>,
     pipeline: Option<&'a wgpu::RenderPipeline>,
     textures: Option<&'a wgpu::BindGroup>,
     // A cleared slot is distinct from an unknown binding at pass entry.
@@ -303,14 +304,33 @@ impl<'a> DrawState<'a> {
         }
     }
 
-    pub(super) fn reset_bindings(&mut self) {
+    pub(super) fn bind_indirect_slots(
+        &mut self,
+        pass: &mut wgpu::RenderPass<'_>,
+        slots: &'a wgpu::Buffer,
+    ) {
+        if binding_changed(&mut self.indirect_slots, slots) {
+            pass.set_vertex_buffer(1, slots.slice(..));
+            self.stats.indirect_slot_binds += 1;
+        }
+    }
+
+    pub(super) fn clear_indirect_slots(&mut self, pass: &mut wgpu::RenderPass<'_>) {
+        if self.indirect_slots.take().is_some() {
+            pass.set_vertex_buffer(1, None);
+        }
+    }
+
+    pub(super) fn reset_bindings(&mut self, pass: &mut wgpu::RenderPass<'_>) {
+        self.clear_indirect_slots(pass);
         *self = Self {
             stats: self.stats,
             ..Self::default()
         };
     }
 
-    pub(super) fn finish(self, record: ViewRecord<'_>) {
+    pub(super) fn finish(mut self, pass: &mut wgpu::RenderPass<'_>, record: ViewRecord<'_>) {
+        self.clear_indirect_slots(pass);
         record.recording.submission.set(self.stats);
     }
 
@@ -331,6 +351,7 @@ impl DrawCommand {
         scene: &Scene,
         instances: Range<u32>,
     ) -> usize {
+        state.clear_indirect_slots(pass);
         // Direct draws bind allocation slices and use mesh-local vertex indices.
         state.page = None;
         self.bind_pipeline(state, pass, false);
@@ -468,6 +489,7 @@ impl DrawCommand {
         instances: Range<u32>,
         level: usize,
     ) -> usize {
+        state.clear_indirect_slots(pass);
         let key = if level == 0 {
             &scene.instances.draws[self.index].mesh
         } else {
@@ -486,7 +508,7 @@ impl DrawCommand {
         &'a self,
         state: &mut DrawState<'a>,
         pass: &mut wgpu::RenderPass<'_>,
-        record: ViewRecord<'_>,
+        record: ViewRecord<'a>,
         batch: &DrawBatch,
         recovery: bool,
     ) -> usize {
@@ -504,21 +526,14 @@ impl DrawCommand {
         }
         let submeshes =
             index_ranges(&record.scene.instances.draws[self.index].mesh.0).count() as u32;
-        let mut draws = indirect.draw(
-            &mut state.stats,
-            pass,
-            first,
-            submeshes,
-            instances,
-            recovery,
-        );
+        let mut draws = indirect.draw(state, pass, first, submeshes, instances, recovery);
         if let Some(commands) = indirect.lod_commands.get(&batch.draw) {
             for (&command, (mesh, key)) in commands.iter().flatten().zip(self.lods.iter().flatten())
             {
                 state.page = None;
                 bind_indirect_mesh(state, pass, mesh);
                 draws += indirect.draw(
-                    &mut state.stats,
+                    state,
                     pass,
                     command,
                     index_ranges(&key.0).count() as u32,

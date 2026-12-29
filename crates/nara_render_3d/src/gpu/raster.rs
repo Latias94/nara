@@ -881,11 +881,11 @@ impl DeviceData {
                     record.batches.camera.distance(draw.center),
                     &mut vfx_flushed,
                 ) {
+                    state.reset_bindings(&mut pass);
                     draws += vfx.draw_before(&mut pass, cursor);
                     // External encoders may change bindings even when they emit no draws.
                     pass.set_bind_group(1, &record.data.geometry, &[]);
                     bound_view = None;
-                    state.reset_bindings();
                 }
             }
             if bound_view != Some(command.view) {
@@ -894,7 +894,7 @@ impl DeviceData {
             }
             draws += command.draw_batch(&mut state, &mut pass, record, batch, false);
         }
-        state.finish(record);
+        state.finish(&mut pass, record);
         if !vfx_flushed
             && let ColorLayer::Transparent {
                 vfx: Some(vfx),

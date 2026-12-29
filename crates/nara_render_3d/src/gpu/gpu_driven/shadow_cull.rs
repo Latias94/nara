@@ -58,7 +58,8 @@ pub(in crate::gpu) struct ShadowCullParams {
     pub(in crate::gpu) camera_origin: [f32; 3],
     pub(in crate::gpu) lod_distance_scale: f32,
     pub(super) multi_draw: u32,
-    pub(super) padding: [u32; 3],
+    pub(super) shared_first_instance: u32,
+    pub(super) padding: [u32; 2],
 }
 
 #[repr(C)]
@@ -129,10 +130,12 @@ pub(in crate::gpu) struct ShadowDrawTemplate {
     pub(in crate::gpu) first_index: u32,
     pub(in crate::gpu) base_vertex: i32,
     pub(in crate::gpu) submesh_count: u32,
+    pub(in crate::gpu) slot_base: u32,
 }
 
 #[derive(Default)]
 pub(in crate::gpu) struct ShadowCullScratch {
+    pub(in crate::gpu) order: crate::gpu::batch::IndirectOrder,
     pub(in crate::gpu) layers: Vec<ShadowLayerCamera>,
     pub(in crate::gpu) bounds: Vec<ShadowInstanceBounds>,
     pub(in crate::gpu) groups: Vec<ShadowHostGroup>,
@@ -586,6 +589,7 @@ pub(in crate::gpu) struct ShadowIndirectView<'a> {
     slots_per_layer: u32,
     pub(in crate::gpu) clear_custom_group: bool,
     multi_draw: bool,
+    shared_first_instance: bool,
 }
 
 impl<'a> ShadowIndirectView<'a> {
@@ -619,12 +623,13 @@ impl<'a> ShadowIndirectView<'a> {
             slots_per_layer,
             clear_custom_group,
             multi_draw: params.multi_draw != 0,
+            shared_first_instance: params.shared_first_instance != 0,
         }
     }
 
     pub(in crate::gpu) fn draw(
         self,
-        stats: &mut crate::gpu::MaterialSubmissionStats,
+        state: &mut crate::gpu::draw::DrawState<'a>,
         pass: &mut wgpu::RenderPass<'_>,
         layer: u32,
         (command, submeshes): (u32, u32),
@@ -634,10 +639,10 @@ impl<'a> ShadowIndirectView<'a> {
         let slot = layer * self.slots_per_layer + slot_base;
         let base = layer * self.command_count + command;
         super::draw_indirect(
-            stats,
+            state,
             pass,
             self.args,
-            self.slots,
+            (self.slots, self.shared_first_instance),
             slot..slot + instance_capacity,
             base..base + submeshes,
             self.multi_draw

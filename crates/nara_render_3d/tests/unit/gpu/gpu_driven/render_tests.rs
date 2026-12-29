@@ -36,6 +36,8 @@ use super::{GpuDrivenConfig, GpuDrivenMode, GpuDrivenStats};
 mod appearance;
 #[path = "bindless.rs"]
 pub(super) mod bindless;
+#[path = "shared_stream.rs"]
+pub(super) mod shared_stream;
 
 const PROJECTION: CameraProjection = CameraProjection::Orthographic {
     zoom: 1.0,
@@ -1461,13 +1463,21 @@ impl Probe {
         disoccluded: usize,
         occluded_in_pass1: usize,
     ) {
-        let (args, flags, args_per_region, candidates) = self
+        let shared = self.driven().shared_first_instance;
+        let super::CullSlotBuffers {
+            args,
+            flags,
+            args_per_region,
+            slot_stride,
+            instance_count: candidates,
+            ..
+        } = self
             .renderer
             .passes_mut()
             .view_pass_mut::<Gpu3dPass>(nara_render_core::ViewPipelineId::RENDER_3D)
             .unwrap()
             .driven
-            .cull_buffers(view.target, view.id)
+            .cull_slot_buffers(view.target, view.id)
             .expect("view has culling buffers");
         let args_bytes = 2 * args_per_region * size_of::<DrawIndexedIndirectArgs>();
         let flags_bytes = candidates * size_of::<u32>();
@@ -1505,11 +1515,20 @@ impl Probe {
                 .map(|args| args.instance_count as usize)
                 .sum::<usize>()
         };
-        for args in args {
-            assert_eq!(
-                args.first_instance, 0,
-                "{view:?}: WebGPU-core indirect args"
-            );
+        for (main, recover) in final_args.iter().zip(new_args) {
+            if shared {
+                assert!((main.first_instance as usize) < slot_stride);
+                assert_eq!(
+                    recover.first_instance,
+                    main.first_instance + slot_stride as u32
+                );
+            } else {
+                assert_eq!(
+                    (main.first_instance, recover.first_instance),
+                    (0, 0),
+                    "{view:?}"
+                );
+            }
         }
         let flagged = bytemuck::cast_slice::<u8, u32>(flags)
             .iter()

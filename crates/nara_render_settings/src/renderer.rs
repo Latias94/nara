@@ -121,6 +121,8 @@ pub enum GpuDrivenMode {
 pub struct MaterialSubmissionStats {
     pub direct_draw_calls: usize,
     pub indirect_draw_calls: usize,
+    /// Actual vertex buffer slot-1 (draw_slots) binds for indirect draws, excluding clears.
+    pub indirect_slot_binds: usize,
     pub native_mdi_calls: usize,
     pub pipeline_binds: usize,
     pub material_group_binds: usize,

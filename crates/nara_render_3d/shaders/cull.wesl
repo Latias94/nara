@@ -50,6 +50,7 @@ const IN_TRANSITION: u32 = 1u << 12u;
 const PREV_HIZ_VALID: u32 = 1u;
 const PREV_LOD_HISTORY_VALID: u32 = 2u;
 const MULTI_DRAW: u32 = 4u;
+const SHARED_FIRST_INSTANCE: u32 = 8u;
 const LOD_HISTORY_NONE: u32 = 0xffffffffu;
 const UNBOUNDED_CUTOFF: f32 = 1.0e30;
 
@@ -402,15 +403,14 @@ fn compact(argument: u32, lane: u32, recover: bool) {
         counts += scan[63u];
         workgroupBarrier();
     }
+    let shared_stream = (params.flags & SHARED_FIRST_INSTANCE) != 0u;
+    let main_first = select(0u, lod_info.x, shared_stream);
+    let recover_first = select(0u, params.slot_stride + lod_info.x, shared_stream);
     for (var submesh = lane; submesh < batch.z; submesh += 64u) {
         let command = argument + submesh;
         let input = templates[command];
-        indirect[command] = DrawIndexedIndirectArgs(input.index_count, counts.x, input.first_index, input.base_vertex, 0u);
-        if recover {
-            indirect[params.argument_count + command] = DrawIndexedIndirectArgs(input.index_count, counts.y, input.first_index, input.base_vertex, 0u);
-        } else {
-            indirect[params.argument_count + command] = DrawIndexedIndirectArgs(input.index_count, 0u, input.first_index, input.base_vertex, 0u);
-        }
+        indirect[command] = DrawIndexedIndirectArgs(input.index_count, counts.x, input.first_index, input.base_vertex, main_first);
+        indirect[params.argument_count + command] = DrawIndexedIndirectArgs(input.index_count, select(0u, counts.y, recover), input.first_index, input.base_vertex, recover_first);
     }
     if lane == 0u && (params.flags & MULTI_DRAW) != 0u {
         // A batch's submeshes share visibility, so its native count is all or zero.

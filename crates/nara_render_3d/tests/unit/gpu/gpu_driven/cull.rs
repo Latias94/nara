@@ -49,12 +49,12 @@ fn command_capacity_fits_both_templates_and_active_indirect_regions() {
 fn multi_draw_flag_is_independent_of_hiz_and_lod_history() {
     let viewport =
         ViewportRect::from_extent(nara_render_core::Extent2d::new(16, 16).unwrap()).unwrap();
-    for flags in 0..8 {
+    for flags in 0..16 {
         let params = Params::new(
             viewport,
             Mat4::IDENTITY,
             ((flags & 1 != 0).then_some(Mat4::IDENTITY), flags & 2 != 0),
-            flags & 4 != 0,
+            (flags & 4 != 0, flags & 8 != 0),
             Vec3::ZERO,
             0.0,
             (1, 1, 1),

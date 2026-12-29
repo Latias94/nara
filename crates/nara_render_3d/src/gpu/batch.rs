@@ -34,7 +34,7 @@ use super::{
 };
 
 mod scratch;
-pub(super) use scratch::BatchScratch;
+pub(super) use scratch::{BatchScratch, IndirectOrder};
 pub(super) fn draws_mtoon_outlines(shading: CameraShading3d) -> bool {
     !matches!(
         shading,
@@ -598,16 +598,18 @@ impl ViewDraws {
     pub(super) fn select_materials(
         &mut self,
         scene: &Scene,
+        pool: Option<&MeshPool>,
         select: impl Fn(crate::gpu::instances::MaterialId, &ShaderMaterial3d) -> FrameMaterial,
     ) {
         if self.capacity_error.is_none() {
-            self.capacity_error = self.rebatch_materials(scene, select).err();
+            self.capacity_error = self.rebatch_materials(scene, pool, select).err();
         }
     }
 
     fn rebatch_materials(
         &mut self,
         scene: &Scene,
+        pool: Option<&MeshPool>,
         select: impl Fn(crate::gpu::instances::MaterialId, &ShaderMaterial3d) -> FrameMaterial,
     ) -> Result<(), &'static str> {
         for view in &mut self.batches[..self.views.len()] {
@@ -675,6 +677,7 @@ impl ViewDraws {
             }
             self.scratch.append_visible(
                 scene,
+                pool,
                 &select,
                 start,
                 &mut self.instances,

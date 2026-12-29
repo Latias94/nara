@@ -206,9 +206,11 @@ impl Gpu3dPass {
                 self.frame,
             )?;
             let scene = self.scene.view(&capture.scene);
-            capture.draws.select_materials(&scene, |entity, material| {
-                gpu.pipelines.frame_material(entity, material)
-            });
+            capture
+                .draws
+                .select_materials(&scene, Some(&self.driven.pool), |entity, material| {
+                    gpu.pipelines.frame_material(entity, material)
+                });
             super::gpu_driven::record_counts(
                 &mut self.driven,
                 context.frame,

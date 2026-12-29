@@ -30,7 +30,7 @@ fn point(i: u8) -> Vec3 {
     )
 }
 
-fn cube_material(i: u8, filter: u8, mask: bool) -> StandardMaterial {
+pub(super) fn cube_material(i: u8, filter: u8, mask: bool) -> StandardMaterial {
     let [r, g, b] = color(i);
     let texture = |rgba: [u8; 4], space, border| {
         let mut data = Vec::new();

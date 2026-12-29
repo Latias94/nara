@@ -155,7 +155,10 @@ impl CullLimits {
             && limits.max_compute_workgroup_size_y
                 >= nara_render_core::shader::builtin::DEPTH_PYRAMID_REDUCE_WORKGROUP_SIZE[1])
             .then(|| Self {
-                pool: PageCapacity::new(limits),
+                pool: PageCapacity::for_tier(
+                    limits,
+                    nara_render_core::gpu::PlatformTier::for_target(),
+                ),
                 arguments,
                 instances,
                 max_storage_bytes: storage,
@@ -291,6 +294,7 @@ pub(super) struct GpuDriven {
     epoch: Option<GpuEpoch>,
     limits: Option<CullLimits>,
     multi_draw: bool,
+    shared_first_instance: bool,
     pub(super) config: GpuDrivenConfig,
     views: ViewResourceMap<ViewKey, CullView>,
     pipelines: Option<(CullPipeline, HizPipelines)>,
@@ -304,10 +308,8 @@ impl GpuDriven {
     pub(super) fn prepare_device(&mut self, gpu: &GpuContext) {
         if self.epoch != Some(gpu.epoch()) {
             let config = self.config;
-            let multi_draw = gpu
-                .capabilities()
-                .material_submission
-                .supports_native_mdi_count()
+            let caps = gpu.capabilities().material_submission;
+            let multi_draw = caps.supports_native_mdi_count()
                 && nara_render_core::gpu::supports_safe_multi_draw_indirect_count(
                     &gpu.adapter().get_info(),
                 );
@@ -326,6 +328,7 @@ impl GpuDriven {
                     None
                 },
                 multi_draw,
+                shared_first_instance: caps.supports_shared_indirect_stream(),
                 config,
                 ..Self::default()
             };
@@ -703,7 +706,7 @@ impl GpuDriven {
                 key.viewport,
                 clip,
                 (previous_clip, lod_history_valid),
-                self.multi_draw,
+                (self.multi_draw, self.shared_first_instance),
                 camera_origin,
                 self.config.resolved_min_screen_pixels(),
                 (instance_count, argument_count, slot_stride),
@@ -826,7 +829,8 @@ impl GpuDriven {
             camera_origin: camera_origin.to_array(),
             lod_distance_scale,
             multi_draw: self.multi_draw.into(),
-            padding: [0; 3],
+            shared_first_instance: self.shared_first_instance.into(),
+            padding: [0; 2],
         };
         buffers.upload(context, &self.shadow_scratch, params);
         buffers.bind(device, pipeline);
@@ -854,6 +858,7 @@ impl GpuDriven {
             clear_custom_group: context.device.limits().max_bind_groups > 3,
             lod_commands: &entry.lod_commands,
             multi_draw: self.multi_draw,
+            shared_first_instance: self.shared_first_instance,
         })
     }
 }
@@ -961,12 +966,13 @@ pub(super) struct IndirectView<'a> {
     pub(super) clear_custom_group: bool,
     pub(super) lod_commands: &'a LodCommands,
     multi_draw: bool,
+    shared_first_instance: bool,
 }
 
-impl IndirectView<'_> {
+impl<'a> IndirectView<'a> {
     pub(super) fn draw(
         self,
-        stats: &mut super::MaterialSubmissionStats,
+        state: &mut super::draw::DrawState<'a>,
         pass: &mut wgpu::RenderPass<'_>,
         batch: IndirectBatch,
         submeshes: u32,
@@ -977,10 +983,10 @@ impl IndirectView<'_> {
         let slot = region * self.slot_stride + batch.instance_base;
         let base = region * self.arguments + batch.argument;
         draw_indirect(
-            stats,
+            state,
             pass,
             self.args,
-            self.slots,
+            (self.slots, self.shared_first_instance),
             slot..slot + instances,
             base..base + submeshes,
             self.multi_draw.then_some(2 * self.arguments),
@@ -989,20 +995,28 @@ impl IndirectView<'_> {
 }
 
 // Main and shadow passes both place the native count array after all commands.
-fn draw_indirect(
-    stats: &mut super::MaterialSubmissionStats,
+fn draw_indirect<'a>(
+    state: &mut super::draw::DrawState<'a>,
     pass: &mut wgpu::RenderPass<'_>,
     args: &wgpu::Buffer,
-    slots: &wgpu::Buffer,
+    (slots, shared): (&'a wgpu::Buffer, bool),
     instances: std::ops::Range<u32>,
     commands: std::ops::Range<u32>,
     count_base: Option<u32>,
 ) -> usize {
     let offset = |index: u32| u64::from(index) * INDIRECT_INSTANCE_STRIDE;
-    pass.set_vertex_buffer(
-        1,
-        slots.slice(offset(instances.start)..offset(instances.end)),
-    );
+    debug_assert!(!instances.is_empty() && offset(instances.end) <= slots.size());
+    if shared {
+        state.bind_indirect_slots(pass, slots);
+    } else {
+        state.clear_indirect_slots(pass);
+        state.stats.indirect_slot_binds += 1;
+        pass.set_vertex_buffer(
+            1,
+            slots.slice(offset(instances.start)..offset(instances.end)),
+        );
+    }
+    let stats = &mut state.stats;
     let draws = if let Some(base) = count_base
         && commands.len() > 1
     {
@@ -1025,7 +1039,9 @@ fn draw_indirect(
         }
         commands.len()
     };
-    pass.set_vertex_buffer(1, None);
+    if !shared {
+        pass.set_vertex_buffer(1, None);
+    }
     draws
 }
 

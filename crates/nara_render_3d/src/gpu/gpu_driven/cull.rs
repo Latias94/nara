@@ -35,12 +35,14 @@ pub(super) struct Params {
     slot_stride: u32,
 }
 
+const SHARED_FIRST_INSTANCE: u32 = 8;
+
 impl Params {
     pub(super) fn new(
         viewport: ViewportRect,
         clip: Mat4,
         (previous_clip, lod_history_valid): (Option<Mat4>, bool),
-        multi_draw: bool,
+        (multi_draw, shared_first_instance): (bool, bool),
         camera_origin: Vec3,
         min_screen_pixels: f32,
         (instance_count, argument_count, slot_stride): (u32, u32, u32),
@@ -59,7 +61,8 @@ impl Params {
             ],
             flags: u32::from(previous_clip.is_some())
                 | (u32::from(lod_history_valid) << 1)
-                | (u32::from(multi_draw) << 2),
+                | (u32::from(multi_draw) << 2)
+                | (u32::from(shared_first_instance) * SHARED_FIRST_INSTANCE),
             slot_stride,
         }
     }

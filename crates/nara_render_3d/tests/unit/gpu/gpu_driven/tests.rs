@@ -639,7 +639,30 @@ fn webgpu_core_gpu_lod_shader_validates() {
 #[cfg(not(target_family = "wasm"))]
 #[test]
 fn bindless_lean_wgpu_validation_and_steady_state() {
-    use nara_render_core::gpu::GpuContext;
+    let gpu = validation_gpu();
+    let active = gpu
+        .capabilities()
+        .material_submission
+        .supports_bindless_materials();
+    let env = nara_render_core::gpu::GpuEnvConfig::from_env().unwrap();
+    assert_eq!(active, !env.force_tier1 && !env.force_no_compute);
+    super::render_tests::bindless::validate_submission(gpu, active);
+}
+
+#[cfg(not(target_family = "wasm"))]
+#[test]
+fn shared_stream_submission_validation() {
+    super::render_tests::shared_stream::validate(validation_gpu());
+}
+
+#[cfg(not(target_family = "wasm"))]
+#[test]
+fn shared_stream_spans_local_shadow_tiles() {
+    super::render_tests::shared_stream::validate_atlas(validation_gpu());
+}
+
+#[cfg(not(target_family = "wasm"))]
+fn validation_gpu() -> GpuContext {
     use std::sync::Arc;
     let mut descriptor = wgpu::InstanceDescriptor::new_without_display_handle_from_env();
     descriptor.backends = wgpu::Backends::NOOP;
@@ -652,11 +675,5 @@ fn bindless_lean_wgpu_validation_and_steady_state() {
     let gpu = GpuContext::request(wgpu::Instance::new(descriptor), None).unwrap();
     gpu.device()
         .on_uncaptured_error(Arc::new(|e: wgpu::Error| panic!("{e}")));
-    let active = gpu
-        .capabilities()
-        .material_submission
-        .supports_bindless_materials();
-    let env = nara_render_core::gpu::GpuEnvConfig::from_env().unwrap();
-    assert_eq!(active, !env.force_tier1 && !env.force_no_compute);
-    super::render_tests::bindless::validate_submission(gpu, active);
+    gpu
 }

@@ -6,6 +6,7 @@ struct ShadowCullParams {
     camera_origin: vec3f,
     lod_distance_scale: f32,
     multi_draw: u32,
+    shared_first_instance: u32,
 }
 
 struct ShadowLayerCamera {
@@ -39,6 +40,7 @@ struct ShadowDrawTemplate {
     first_index: u32,
     base_vertex: i32,
     submesh_count: u32,
+    slot_base: u32,
 }
 
 @group(0) @binding(0) var<uniform> params: ShadowCullParams;
@@ -117,7 +119,9 @@ fn clear_shadow_args(@builtin(global_invocation_id) id: vec3u, @builtin(num_work
     atomicStore(&indirect[base + 1u], 0u);
     atomicStore(&indirect[base + 2u], tmpl.first_index);
     atomicStore(&indirect[base + 3u], bitcast<u32>(tmpl.base_vertex));
-    atomicStore(&indirect[base + 4u], 0u);
+    let layer_index = flat_cmd / params.command_count;
+    let first = layer_index * params.slots_per_layer + tmpl.slot_base;
+    atomicStore(&indirect[base + 4u], select(0u, first, params.shared_first_instance != 0u));
     if params.multi_draw != 0u {
         atomicStore(&indirect[(total_cmds + flat_cmd) * 5u], 0u);
     }

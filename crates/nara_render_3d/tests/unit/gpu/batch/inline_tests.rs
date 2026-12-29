@@ -72,6 +72,7 @@ fn static_groups_batch_across_gaps_and_other_draws_keep_their_order() {
             &mut batches,
             &mut scratch.groups,
             &mut scratch.members,
+            |_, _| Ok(()),
         )
         .unwrap();
         let pointers = (batches.as_ptr(), scratch.members.as_ptr(), indices.as_ptr());
@@ -111,7 +112,7 @@ fn steady_state_does_not_rebatch_for_a_frustum_culled_custom_material() {
         draws.prepare(&scene, &frame, None, 0.0);
         assert_eq!(draws.instances.len(), 1);
         let selections = Cell::new(0);
-        draws.select_materials(&scene, |entity, material| {
+        draws.select_materials(&scene, None, |entity, material| {
             selections.set(selections.get() + 1);
             if entity.0 == visible {
                 FrameMaterial::Custom(material.material_gen())
@@ -167,8 +168,10 @@ fn frozen_resource_plan_survives_material_rebatch() {
         .plan()
     };
     let frozen = plan(&draws);
-    draws.select_materials(&scene, |_, m| FrameMaterial::Fallback(m.options().tier));
-    draws.select_materials(&scene, |_, m| FrameMaterial::Custom(m.material_gen()));
+    draws.select_materials(&scene, None, |_, m| {
+        FrameMaterial::Fallback(m.options().tier)
+    });
+    draws.select_materials(&scene, None, |_, m| FrameMaterial::Custom(m.material_gen()));
     assert!(draws.rebatch_views > 0);
     assert_eq!(draws.instances.len(), 3);
     assert_eq!(plan(&draws), frozen);
@@ -683,7 +686,7 @@ fn parameterized_batch_admission_and_requests_scale_with_hosts() {
             );
             draws.plan_shadows(&scene, frame.views(), [&[]; 4], 128, |_| false);
             let selections = Cell::new(0);
-            draws.select_materials(&scene, |entity, _| {
+            draws.select_materials(&scene, None, |entity, _| {
                 assert_eq!(host, entity.0);
                 selections.set(selections.get() + 1);
                 FrameMaterial::Parameters(entity)
@@ -724,7 +727,7 @@ fn parameterized_batch_admission_and_requests_scale_with_hosts() {
                 draws.scratch.projected_checks
             );
         }
-        draws.select_materials(&scene, |_, material| {
+        draws.select_materials(&scene, None, |_, material| {
             FrameMaterial::Fallback(material.options().tier)
         });
         assert_eq!(draws.rebatch_views, 1);
@@ -2349,3 +2352,91 @@ fn dynamic_lighting_drives_stage_and_shadow_planning_per_view() {
 
 #[path = "solid.rs"]
 mod solid;
+
+#[test]
+fn indirect_state_and_page_runs_are_contiguous_after_admission_and_rebatch() {
+    use crate::{Material3dAsset, Material3dDescriptor, StandardMaterial};
+    use nara_render_core::gpu::mesh_asset::{PageCapacity, Vertex};
+    let mut world = World::new();
+    for i in 0..64 {
+        let material = Material3dAsset::new(Material3dDescriptor {
+            double_sided: i % 2 == 0,
+            height_scale: if i % 4 < 2 { 0.01 } else { 0.0 },
+            base_color: Color::rgba(i as f32 / 64., 0., 1., 1.),
+            ..Default::default()
+        })
+        .unwrap();
+        world.spawn((
+            Mesh3d::from_mesh(geometry::quad(Vec2::splat(0.2 + i as f32 * 0.001)).unwrap()),
+            StandardMaterial::from_asset(material),
+            GlobalTransform::IDENTITY,
+        ));
+    }
+    let frame = batch_frame(&mut world);
+    let mut fixture = BatchFixture::default();
+    fixture.capture(&world, &frame, false);
+    let mut draws = ViewDraws::default();
+    let mut pool = MeshPool::default();
+    let mut limits = indirect_limits();
+    limits.pool = PageCapacity::new(&wgpu::Limits {
+        max_buffer_size: (32 * size_of::<Vertex>()) as u64,
+        ..Default::default()
+    });
+    let input = &fixture.state.instances.draws;
+    // Each page holds two runs of four interleaved states, separated in draw order.
+    for chunk in input.as_chunks::<16>().0 {
+        for start in [0, 4] {
+            for group in [start, start + 8] {
+                for draw in &chunk[group..group + 4] {
+                    assert!(pool.admit(&draw.mesh, limits.pool, 1).unwrap());
+                }
+            }
+        }
+    }
+    for bindless in [true, false] {
+        fixture.target.bindless.plan(
+            &fixture.state.instances.materials,
+            bindless.then_some((4096, 16)),
+        );
+        fixture.target.bindless.rebatch = !bindless;
+        let scene = fixture.state.view(&fixture.target);
+        if bindless {
+            draws.prepare(
+                &scene,
+                &frame,
+                Some(CullAdmission {
+                    limits,
+                    pool: &mut pool,
+                    frame: 1,
+                }),
+                0.,
+            );
+        } else {
+            draws.select_materials(&scene, Some(&pool), FrameMaterial::requested);
+        }
+        let view = draws.view(frame.views()[0].id).unwrap();
+        assert_eq!(view.indirect_arguments, 64);
+        let mut runs = HashSet::new();
+        let mut last = None;
+        for (i, batch) in view.batches.iter().enumerate() {
+            let id = batch.indirect.unwrap();
+            assert_eq!((id.argument, id.instance_base), (i as u32, i as u32));
+            assert_eq!(draws.instances[i] as usize, batch.draw);
+            let draw = &input[batch.draw];
+            let mat = scene.instances.materials.get(draw.material);
+            let admitted = scene.bindless.contains(draw.material);
+            assert_eq!(admitted, bindless && !mat.uses_tier2);
+            let key = (
+                draw.double_sided,
+                mat.uses_tier2,
+                mat.binding_key(draw.material, admitted),
+                pool.resident_page_id(&draw.mesh).unwrap(),
+            );
+            if last != Some(key) {
+                assert!(runs.insert(key), "split bucket {key:?}");
+                last = Some(key);
+            }
+        }
+        assert_eq!(runs.len(), 32);
+    }
+}

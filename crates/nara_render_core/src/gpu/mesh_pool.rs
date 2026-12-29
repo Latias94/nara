@@ -5,6 +5,7 @@ use wgpu::BufferUsages;
 use crate::gpu::{RenderPassContext, WgpuRenderError};
 use nara_asset::model::{Indices, MeshAsset};
 use nara_core::Aabb3d;
+use nara_render_settings::PlatformTier;
 
 use super::{MeshKey, Vertex, pack_vertices};
 
@@ -12,12 +13,14 @@ const VERTEX_STRIDE: u64 = size_of::<Vertex>() as u64;
 const INDEX_STRIDE: u64 = size_of::<u32>() as u64;
 const PAGE_VERTEX_BYTES: u64 = 4 * 1024 * 1024;
 const PAGE_INDEX_BYTES: u64 = 2 * 1024 * 1024;
+const DESKTOP_PAGE_VERTEX_BYTES: u64 = 32 * 1024 * 1024;
+const DESKTOP_PAGE_INDEX_BYTES: u64 = 16 * 1024 * 1024;
 const EMPTY_PAGE_GRACE: u64 = 64;
 const DEFAULT_MAX_PAGES: usize = 64;
 const DESKTOP_MAX_PAGES: usize = 256;
 const DEFAULT_MAX_BYTES: u64 = 256 * 1024 * 1024;
 
-#[derive(Clone, Copy)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct PageCapacity {
     vertices: u32,
     indices: u32,
@@ -25,10 +28,34 @@ pub struct PageCapacity {
 
 impl PageCapacity {
     pub fn new(limits: &wgpu::Limits) -> Self {
+        Self::for_tier(limits, PlatformTier::WasmStandard)
+    }
+
+    pub fn for_tier(limits: &wgpu::Limits, tier: PlatformTier) -> Self {
+        // Geometry is only bound as VERTEX or INDEX, never as storage.
+        let (vertices, indices) = if tier == PlatformTier::Desktop {
+            (DESKTOP_PAGE_VERTEX_BYTES, DESKTOP_PAGE_INDEX_BYTES)
+        } else {
+            (PAGE_VERTEX_BYTES, PAGE_INDEX_BYTES)
+        };
         let max = limits.max_buffer_size;
         Self {
-            vertices: (max.min(PAGE_VERTEX_BYTES) / VERTEX_STRIDE) as u32,
-            indices: (max.min(PAGE_INDEX_BYTES) / INDEX_STRIDE) as u32,
+            vertices: (max.min(vertices) / VERTEX_STRIDE) as u32,
+            indices: (max.min(indices) / INDEX_STRIDE) as u32,
+        }
+    }
+
+    fn within_budget(self, bytes: u64) -> Self {
+        if self.bytes() <= bytes {
+            return self;
+        }
+        // Keep portable-sized pages for small pools, scaling down further if needed.
+        let index_bytes = PAGE_INDEX_BYTES.min(bytes / 3);
+        Self {
+            vertices: self
+                .vertices
+                .min((PAGE_VERTEX_BYTES.min(bytes - index_bytes) / VERTEX_STRIDE) as u32),
+            indices: self.indices.min((index_bytes / INDEX_STRIDE) as u32),
         }
     }
 
@@ -155,6 +182,11 @@ pub struct PooledMesh {
 }
 
 impl PooledMesh {
+    /// Pool-local page slot, valid while this allocation is resident.
+    pub fn page_id(&self) -> usize {
+        self.allocation.page_id
+    }
+
     /// Full-page indirect draws can keep both buffers bound across allocations.
     pub fn shares_page(&self, other: &Self) -> bool {
         self.buffers.vertices == other.buffers.vertices
@@ -203,6 +235,7 @@ pub struct MeshPool {
     retiring: Arc<AtomicU64>,
     pages: Vec<Option<Page>>,
     page_limit: Option<usize>,
+    capacity: Option<PageCapacity>,
     meshes: HashMap<MeshKey, Resident>,
     indices: Vec<u32>,
 }
@@ -326,7 +359,19 @@ impl MeshPool {
         } else {
             DEFAULT_MAX_PAGES
         };
-        let limit = capacity.page_budget(max_pages, bytes.unwrap_or(DEFAULT_MAX_BYTES));
+        let bytes = bytes.unwrap_or(DEFAULT_MAX_BYTES);
+        let capacity = capacity.within_budget(bytes);
+        if self
+            .capacity
+            .replace(capacity)
+            .is_some_and(|old| old != capacity)
+        {
+            // Existing free spans and GPU buffers belong to the previous page geometry.
+            self.retire(self.stats().1);
+            self.pages.clear();
+            self.meshes.clear();
+        }
+        let limit = capacity.page_budget(max_pages, bytes);
         if self.page_limit.replace(limit) == Some(limit) {
             return;
         }
@@ -398,6 +443,7 @@ impl MeshPool {
             return Ok(true);
         }
         let mesh = &key.0;
+        let capacity = *self.capacity.get_or_insert(capacity);
         if !capacity.fits(mesh) {
             return Ok(false);
         }
@@ -420,6 +466,11 @@ impl MeshPool {
         Ok(true)
     }
 
+    /// Includes reservations made during planning, before GPU upload.
+    pub fn resident_page_id(&self, key: &MeshKey) -> Option<usize> {
+        self.meshes.get(key).map(|mesh| mesh.allocation.page_id)
+    }
+
     pub fn resident(&self, key: &MeshKey) -> Option<PooledMesh> {
         let resident = self.meshes.get(key).filter(|resident| resident.uploaded)?;
         let allocation = resident.allocation;
@@ -436,15 +487,26 @@ impl MeshPool {
         key: &MeshKey,
         vertices: &mut Vec<Vertex>,
     ) -> Result<Option<PooledMesh>, WgpuRenderError> {
+        self.ensure_uploaded(context, key, vertices)?;
+        Ok(self.resident(key))
+    }
+
+    /// Materialize an existing reservation before its first consumer, if any.
+    pub fn ensure_uploaded(
+        &mut self,
+        context: &mut RenderPassContext<'_>,
+        key: &MeshKey,
+        vertices: &mut Vec<Vertex>,
+    ) -> Result<(), WgpuRenderError> {
         let Some(resident) = self.meshes.get_mut(key) else {
-            return Ok(None);
+            return Ok(());
         };
         if !resident.uploaded {
             let allocation = resident.allocation;
             let page = self.pages[allocation.page_id]
                 .as_mut()
                 .expect("reserved page");
-            let capacity = PageCapacity::new(&context.device.limits());
+            let capacity = self.capacity.expect("reserved page capacity");
             let mesh = &key.0;
             let indices = match mesh.indices() {
                 Indices::U16(indices) => {
@@ -486,7 +548,7 @@ impl MeshPool {
                 .on_submitted_work_done(move || drop(pending));
             resident.uploaded = true;
         }
-        Ok(self.resident(key))
+        Ok(())
     }
 }
 

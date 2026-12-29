@@ -84,7 +84,7 @@ impl<'a> MeshReplayExecutor<'a> {
             }
             draws += draw(command, &mut state, pass, batch);
         }
-        state.finish(self.record);
+        state.finish(pass, self.record);
         Ok(draws)
     }
 }

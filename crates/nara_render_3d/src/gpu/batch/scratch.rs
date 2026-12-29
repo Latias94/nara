@@ -1,4 +1,6 @@
-use crate::gpu::{gpu_driven::standalone_indirect, shadows::casts_shadow};
+use crate::gpu::{
+    gpu_driven::standalone_indirect, instances::MaterialBindingKey, shadows::casts_shadow,
+};
 use std::sync::Arc;
 
 use super::*;
@@ -7,7 +9,7 @@ use super::*;
 pub(super) struct BatchKey {
     pub(super) mesh: usize,
     pub(super) host: Option<Entity>,
-    pub(super) binding: crate::gpu::instances::MaterialBindingKey,
+    pub(super) binding: MaterialBindingKey,
     pub(super) alpha: PsoAlphaMode,
     pub(super) uses_tier2: bool,
     pub(super) material: FrameMaterial,
@@ -16,6 +18,134 @@ pub(super) struct BatchKey {
     pub(super) reflected: bool,
     pub(super) dithered: bool,
     pub(super) indirect: bool,
+}
+
+#[derive(PartialEq, Eq, PartialOrd, Ord)]
+struct Bucket {
+    layer: DrawLayer,
+    is_static: bool,
+    masked: bool,
+    double_sided: bool,
+    reflected: bool,
+    dithered: bool,
+    topology: u8,
+    aux: bool,
+    tier2: bool,
+    tier: u8,
+    bindful: bool,
+    binding: (u8, usize),
+    frame_material: usize,
+    page: usize,
+    draw: usize,
+}
+
+/// Reuse sort storage across views. Resource keys can contain Arc addresses, so only
+/// compare them for equality and order their equivalence classes by first occurrence.
+#[derive(Default)]
+pub(in crate::gpu) struct IndirectOrder {
+    bindings: HashMap<MaterialBindingKey, usize>,
+    materials: HashMap<FrameMaterial, usize>,
+    keys: Vec<(Bucket, usize)>,
+    remap: Vec<usize>,
+}
+
+impl IndirectOrder {
+    pub(in crate::gpu) fn sort<T>(
+        &mut self,
+        items: &mut [T],
+        scene: &Scene,
+        pool: Option<&MeshPool>,
+        select: impl Fn(crate::gpu::instances::MaterialId, &ShaderMaterial3d) -> FrameMaterial,
+        sample: impl Fn(&T) -> (usize, DrawLayer, Option<bool>),
+    ) -> Result<&[usize], &'static str> {
+        self.keys.clear();
+        self.remap.clear();
+        self.bindings.clear();
+        self.materials.clear();
+        self.keys
+            .try_reserve(items.len())
+            .map_err(|_| "3D indirect buckets")?;
+        self.remap
+            .try_reserve(items.len())
+            .map_err(|_| "3D indirect remap")?;
+        for (old, item) in items.iter().enumerate() {
+            let (index, layer, shadow_static) = sample(item);
+            let draw = &scene.instances.draws[index];
+            let material = scene.instances.materials.get(draw.material);
+            let shadow = shadow_static.is_some();
+            let alpha = if shadow {
+                crate::gpu::shadows::coverage_alpha(material.alpha, draw.route.stock_transmission)
+            } else {
+                material.alpha
+            };
+            let masked = alpha == PsoAlphaMode::Mask;
+            let bindless = scene.bindless.contains(draw.material);
+            let binding = if shadow && !masked {
+                (0, 0)
+            } else {
+                let key = material.binding_key(draw.material, bindless);
+                let kind = match key {
+                    MaterialBindingKey::BindlessLean => 0,
+                    MaterialBindingKey::StockSolid(_) => 1,
+                    MaterialBindingKey::Textured { .. } => 2,
+                    MaterialBindingKey::MToon(_) => 3,
+                };
+                (kind, *self.bindings.entry(key).or_insert(old))
+            };
+            let frame_material = material.custom.as_ref().map_or(0, |custom| {
+                *self
+                    .materials
+                    .entry(select(draw.material_id, custom))
+                    .or_insert(old + 1)
+            });
+            let page = pool
+                .filter(|_| !standalone_indirect(scene, draw))
+                .and_then(|pool| pool.resident_page_id(&draw.mesh))
+                .unwrap_or(usize::MAX);
+            let dithered = draw.dithered
+                || (!shadow
+                    && draw.multi.is_some_and(|m| m.lod_count > 0)
+                    && scene.instances.multi_lod_params(draw.entity).1 > 0.0);
+            self.keys.push((
+                Bucket {
+                    layer,
+                    is_static: shadow_static.unwrap_or(false),
+                    masked,
+                    double_sided: draw.double_sided,
+                    reflected: draw.reflected,
+                    dithered,
+                    topology: draw.mesh.0.topology() as u8,
+                    aux: draw.mesh.0.aux().is_some(),
+                    tier2: material.uses_tier2,
+                    tier: material.tier() as u8,
+                    bindful: !bindless,
+                    binding,
+                    frame_material,
+                    page,
+                    draw: index,
+                },
+                old,
+            ));
+        }
+        self.keys.sort_unstable();
+        self.remap.resize(items.len(), 0);
+        for (new, &(_, old)) in self.keys.iter().enumerate() {
+            self.remap[old] = new;
+        }
+        // Follow each permutation cycle once, retaining old -> new for instance references.
+        for start in 0..items.len() {
+            let mut current = start;
+            loop {
+                let source = std::mem::replace(&mut self.keys[current].1, current);
+                if source == start {
+                    break;
+                }
+                items.swap(current, source);
+                current = source;
+            }
+        }
+        Ok(&self.remap)
+    }
 }
 
 const CULL_PAR_THRESHOLD: usize = 512;
@@ -120,6 +250,7 @@ pub(in crate::gpu) struct BatchScratch {
     pub(super) visible: Vec<(usize, DrawLayer, f32, bool, bool, usize)>,
     pub(super) groups: HashMap<BatchKey, usize>,
     pub(super) members: Vec<(usize, Range<u32>)>,
+    order: IndirectOrder,
     cull_candidates: Vec<usize>,
     cull_host_offsets: Vec<usize>,
     cull_results: Vec<PrecomputedCull>,
@@ -199,7 +330,7 @@ impl BatchScratch {
             )
         }));
         let start = u32::try_from(draw_indices.len()).map_err(|_| "3D probe draw instances")?;
-        self.append_visible(scene, select, start, draw_indices, batches)
+        self.append_visible(scene, None, select, start, draw_indices, batches)
     }
 
     pub(super) fn append_view(
@@ -515,6 +646,7 @@ impl BatchScratch {
         let start = u32::try_from(draw_indices.len()).map_err(|_| "3D draw instances")?;
         self.append_visible(
             scene,
+            culling.map(|admission| &*admission.pool),
             FrameMaterial::requested,
             start,
             draw_indices,
@@ -526,6 +658,7 @@ impl BatchScratch {
     pub(super) fn append_visible(
         &mut self,
         scene: &Scene,
+        pool: Option<&MeshPool>,
         select: impl Fn(crate::gpu::instances::MaterialId, &ShaderMaterial3d) -> FrameMaterial,
         start: u32,
         draw_indices: &mut Vec<u32>,
@@ -612,6 +745,20 @@ impl BatchScratch {
             batches,
             &mut self.groups,
             &mut self.members,
+            |batches, members| {
+                let count = batches.partition_point(|b| b.indirect.is_some());
+                if count > 1 {
+                    let remap =
+                        self.order
+                            .sort(&mut batches[..count], scene, pool, &select, |b| {
+                                (b.draw, b.layer, None)
+                            })?;
+                    for (index, _) in &mut members[..direct] {
+                        *index = remap[*index];
+                    }
+                }
+                Ok(())
+            },
         )
     }
 }
@@ -623,6 +770,7 @@ pub(super) fn append_batches(
     batches: &mut Vec<DrawBatch>,
     groups: &mut HashMap<BatchKey, usize>,
     members: &mut Vec<(usize, Range<u32>)>,
+    order: impl FnOnce(&mut [DrawBatch], &mut [(usize, Range<u32>)]) -> Result<(), &'static str>,
 ) -> Result<(), &'static str> {
     const CAPACITY: &str = "3D draw instances";
     groups.clear();
@@ -670,6 +818,7 @@ pub(super) fn append_batches(
         draw_indices.resize(end as usize, 0);
     }
 
+    order(batches, members)?;
     let mut cursor = start;
     for batch in batches.iter_mut() {
         let count = batch.instances.end;

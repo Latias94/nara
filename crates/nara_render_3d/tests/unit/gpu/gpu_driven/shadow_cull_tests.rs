@@ -45,6 +45,12 @@ fn webgpu_core_shadow_cull_shader_validates() {
             continue;
         };
         assert_eq!(binding.group, 0);
+        if binding.binding == 4 {
+            let naga::TypeInner::Array { stride, .. } = module.types[var.ty].inner else {
+                panic!("shadow templates must be a storage array");
+            };
+            assert_eq!(stride as usize, size_of::<ShadowDrawTemplate>());
+        }
         assert!(!matches!(
             module.types[var.ty].inner,
             naga::TypeInner::BindingArray { .. }
@@ -135,6 +141,12 @@ fn shadow_counts_only_consume_storage_for_native_multi_draw() {
         assert!(grow(max + 1).is_err());
     }
     assert_eq!(std::mem::offset_of!(ShadowCullParams, multi_draw), 32);
+    assert_eq!(
+        std::mem::offset_of!(ShadowCullParams, shared_first_instance),
+        36
+    );
+    assert_eq!(size_of::<ShadowCullParams>(), 48);
+    assert_eq!(size_of::<ShadowDrawTemplate>(), 20);
     for stage in ShadowCullStage::ALL {
         assert_eq!(
             stage.reflection().bindings[0].kind,
