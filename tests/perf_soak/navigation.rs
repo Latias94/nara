@@ -98,8 +98,20 @@ fn workload(bench: &mut Bench) {
         .unwrap();
     app.insert_resource(NavRepathConfig::new(256)).unwrap();
     step(&mut app);
+    // Saturate the documented 1,024-entry NavPublication history ring before
+    // measuring steady-state retention, mirroring how bench.soak warms queues.
+    let mut empty = Vec::new();
+    while app
+        .world()
+        .resource::<NavMesh3dQuery>()
+        .publications()
+        .len()
+        < 1024
+    {
+        churn(&mut app, &mut empty);
+    }
     let baseline = app.world().entity_count();
-    let mut run = |measure: Option<&mut Bench>| {
+    let run = |app: &mut App, measure: Option<&mut Bench>| {
         let world = app.world_mut().unwrap();
         let mut agents = (0..2048)
             .map(|i| {
@@ -115,23 +127,38 @@ fn workload(bench: &mut Bench) {
             })
             .collect::<Vec<_>>();
         for _ in 0..10 {
-            step(&mut app);
+            step(app);
         }
         for (id, last) in &mut agents {
             *last = app.world().get::<Transform>(*id).unwrap().translation.x;
         }
         for _ in 0..3 {
-            churn(&mut app, &mut agents);
+            churn(app, &mut agents);
         }
         if let Some(bench) = measure {
-            // Link records, revision tokens and obstacle lifecycle only, independent of crowd size.
-            bench.steady("nav", 8, 74, 0, || churn(&mut app, &mut agents));
+            // Pure 2,048-agent crowd stepping must stay strictly zero-allocation.
+            bench.steady("nav_crowd", 8, 0, 0, || {
+                step(app);
+                let world = app.world();
+                assert_eq!(
+                    world.resource::<NavStepMetrics3d>().active_agents,
+                    agents.len()
+                );
+                assert_eq!(world.resource::<NavStepMetrics3d>().searches_performed, 0);
+                for (id, last) in agents.iter_mut() {
+                    let x = world.get::<Transform>(*id).unwrap().translation.x;
+                    assert!(x > *last, "{id:?} stalled at {x}");
+                    *last = x;
+                }
+            });
+            // Hodox transaction / link / carve lifecycle only, independent of 2,048-agent crowd size.
+            bench.steady("nav", 8, 1450, 0, || churn(app, &mut agents));
         }
         let world = app.world_mut().unwrap();
         for (id, _) in agents {
             assert!(world.despawn(id));
         }
-        step(&mut app);
+        step(app);
         let world = app.world();
         assert!(
             world
@@ -142,6 +169,6 @@ fn workload(bench: &mut Bench) {
         assert_eq!(world.entity_count(), baseline);
         assert_eq!(world.resource::<NavStepMetrics3d>().active_agents, 0);
     };
-    run(Some(bench));
-    bench.soak("nav", 3, || run(None));
+    run(&mut app, Some(bench));
+    bench.soak("nav", 3, || run(&mut app, None));
 }

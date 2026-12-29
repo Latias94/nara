@@ -143,7 +143,10 @@ impl RTreeObject for ShapeBody {
     }
 }
 
-#[derive(Default)]
+const INITIAL_ORCA_PEERS: usize = 32;
+const INITIAL_ORCA_PASSIVE: usize = 16;
+const INITIAL_ORCA_WALLS: usize = 16;
+
 pub(crate) struct OrcaScratch {
     pub tested: usize,
     pub work: crate::metrics::OrcaWork,
@@ -163,6 +166,35 @@ pub(crate) struct OrcaScratch {
     scratch: AvoidScratch,
     capacity: [usize; 3],
     pub infeasible: usize,
+}
+
+impl Default for OrcaScratch {
+    fn default() -> Self {
+        Self {
+            tested: 0,
+            work: Default::default(),
+            frame_velocity: DVec2::ZERO,
+            neighbors: Vec::with_capacity(INITIAL_ORCA_PEERS + INITIAL_ORCA_PASSIVE),
+            #[cfg(feature = "3d")]
+            nearby: Vec::with_capacity(INITIAL_ORCA_PASSIVE),
+            peers: Vec::with_capacity(INITIAL_ORCA_PEERS),
+            passive: Vec::with_capacity(INITIAL_ORCA_PASSIVE),
+            walls: Vec::with_capacity(INITIAL_ORCA_WALLS),
+            #[cfg(feature = "2d")]
+            raw2: Vec::with_capacity(INITIAL_ORCA_WALLS),
+            #[cfg(feature = "3d")]
+            raw3: Vec::with_capacity(INITIAL_ORCA_WALLS),
+            #[cfg(test)]
+            input: None,
+            scratch: AvoidScratch::with_capacity(
+                INITIAL_ORCA_PEERS,
+                INITIAL_ORCA_PASSIVE,
+                INITIAL_ORCA_WALLS,
+            ),
+            capacity: [INITIAL_ORCA_PEERS, INITIAL_ORCA_PASSIVE, INITIAL_ORCA_WALLS],
+            infeasible: 0,
+        }
+    }
 }
 use hodox::{SurfacePoint, verim::DVec3};
 use hodox_avoid::{

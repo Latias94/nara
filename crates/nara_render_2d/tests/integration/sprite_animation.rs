@@ -201,7 +201,10 @@ fn source_loading_follows_the_animation_authoring_feature() {
             Ok(prepared) => {
                 let animation = prepared.value();
                 assert!(prepared.dependencies().is_empty());
-                assert_eq!(animation.get("idle").unwrap().mode(), PlaybackMode::PingPong);
+                assert_eq!(
+                    animation.get("idle").unwrap().mode(),
+                    PlaybackMode::PingPong
+                );
             }
             Err(AssetLoadError::Decode { source, .. }) => {
                 assert!(matches!(

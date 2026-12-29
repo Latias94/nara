@@ -67,6 +67,7 @@ impl Workspace {
 /// its world on rollback. If the next sequence predates the retained entries,
 /// rebuild from the committed view before consuming further changes.
 pub type NavPublication = (u64, u64, NavChangeSet, PortalDelta);
+pub(crate) const HISTORY_CAPACITY: usize = 1024;
 #[cfg(any(feature = "3d", feature = "scene-runtime"))]
 #[derive(Debug, PartialEq, Eq)]
 pub(crate) enum Retirement {
@@ -131,7 +132,10 @@ impl<V: SurfacePoint> History<V> {
         #[cfg(feature = "rollback")]
         {
             let roots = Arc::make_mut(&mut self.roots);
-            if roots.len() == 1024 {
+            if roots.capacity() < HISTORY_CAPACITY {
+                roots.reserve_exact(HISTORY_CAPACITY - roots.len());
+            }
+            if roots.len() == HISTORY_CAPACITY {
                 roots.pop_front();
             }
             roots.push_back((!delta.portals.is_empty()).then(|| {
@@ -151,7 +155,10 @@ impl<V: SurfacePoint> History<V> {
     }
     pub(crate) fn append(&mut self, entry: NavPublication) {
         let log = Arc::make_mut(&mut self.log);
-        if log.len() == 1024
+        if log.capacity() < HISTORY_CAPACITY {
+            log.reserve_exact(HISTORY_CAPACITY - log.len());
+        }
+        if log.len() == HISTORY_CAPACITY
             && let Some(_old) = log.pop_front()
         {
             #[cfg(feature = "rollback")]
@@ -615,25 +622,36 @@ impl<V: SurfacePoint> Runtime<V> {
         if first == self.obstacles.len() && inputs.peek().is_none() {
             return Ok(false);
         }
-        let obstacles: Vec<_> = self.obstacles[..first]
-            .iter()
-            .cloned()
-            .chain(inputs)
-            .collect();
+        if inputs.peek().is_none() {
+            let mut tx = self.tx();
+            for i in first..self.obstacles.len() {
+                tx.remove_obstacle(ObstacleId(i as u64));
+            }
+            let before = self.world.capture();
+            let publication = self.world.commit(tx)?;
+            self.history
+                .record_publication(publication, before, &self.world);
+            self.obstacles.truncate(first);
+            return Ok(true);
+        }
+        let tail: Vec<_> = inputs.collect();
+        let new_len = first + tail.len();
         let mut tx = self.tx();
-        for (i, obstacle) in obstacles.iter().enumerate() {
+        for (offset, obstacle) in tail.iter().enumerate() {
+            let i = first + offset;
             if self.obstacles.get(i) != Some(obstacle) {
                 tx.upsert_obstacle(ObstacleId(i as u64), obstacle.clone());
             }
         }
-        for i in obstacles.len()..self.obstacles.len() {
+        for i in new_len..self.obstacles.len() {
             tx.remove_obstacle(ObstacleId(i as u64));
         }
         let before = self.world.capture();
         let publication = self.world.commit(tx)?;
         self.history
             .record_publication(publication, before, &self.world);
-        self.obstacles = obstacles;
+        self.obstacles.truncate(first);
+        self.obstacles.extend(tail);
         Ok(true)
     }
     pub fn carve(&mut self, budget: usize) -> Result<hodox::StepCarveReport, TransactionError> {

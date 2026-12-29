@@ -62,6 +62,11 @@ impl<'a> ViewPassResources<'a> {
         }
     }
 
+    /// Returns a storage buffer imported by the feature pipeline and declared by this step.
+    pub fn storage(self, key: GraphResourceKey) -> Result<&'a wgpu::Buffer, WgpuRenderError> {
+        self.inner.storage(key)
+    }
+
     /// Active recording policy. Serial targets have no worker channel.
     pub fn threading_mode(self) -> nara_render_settings::RenderThreadingMode {
         #[cfg(not(target_family = "wasm"))]

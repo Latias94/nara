@@ -297,8 +297,7 @@ impl RuntimeTelemetry {
             if tick > max_tick {
                 t.attempts_max_tick = Some(tick);
                 if let Some(evict) = tick.checked_sub(TELEMETRY_ATTEMPT_WINDOW as u64) {
-                    t.expired_through =
-                        Some(t.expired_through.map_or(evict, |cur| cur.max(evict)));
+                    t.expired_through = Some(t.expired_through.map_or(evict, |cur| cur.max(evict)));
                 }
             }
         } else {

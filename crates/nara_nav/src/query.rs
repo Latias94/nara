@@ -232,15 +232,24 @@ impl NavMesh3dQuery {
             return self.deck_crossing(saved, bound, filter);
         }
         let entry = |id: &OffMeshLinkId| surface.links.entries.get(id);
+        // Match and resume against the same f64 anchors emitted by the funnel.
+        // The host triangle index is for registration. Its independent projection
+        // can differ by one ULP, which becomes a nonzero velocity near landing.
+        let view = self.view();
+        let anchors = |id| {
+            self.in_transit(id).or_else(|| {
+                let link = view.link(*self.runtime.ids.get(&id)?)?;
+                Some(
+                    link.points
+                        .map(|point| from_h(point) + self.source_to_local),
+                )
+            })
+        };
         let ids = surface.links.entries.keys();
         let matches = |id: &OffMeshLinkId| {
-            entry(id).is_some_and(|link| {
+            entry(id).zip(anchors(*id)).is_some_and(|(link, points)| {
                 let declaration = link.declaration.link;
-                let point = |p: DVec3| (p + self.source_to_local).as_vec3();
-                let [start, end] = self
-                    .in_transit(*id)
-                    .map(|points| points.map(DVec3::as_vec3))
-                    .unwrap_or_else(|| [point(link.start.position), point(link.end.position)]);
+                let [start, end] = points.map(DVec3::as_vec3);
                 saved.matches(
                     start,
                     end,
@@ -257,10 +266,7 @@ impl NavMesh3dQuery {
         if !bound && saved.start == saved.end && link.declaration.link.bidirectional {
             return None;
         }
-        let point = |p: DVec3| p + self.source_to_local;
-        let mut anchors = self
-            .in_transit(id)
-            .unwrap_or_else(|| [point(link.start.position), point(link.end.position)]);
+        let mut anchors = anchors(id)?;
         let reverse = anchors[0].as_vec3() != saved.start;
         if reverse {
             anchors.reverse();
