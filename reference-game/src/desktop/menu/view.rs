@@ -1,4 +1,4 @@
-use std::cell::Ref;
+use std::ops::Deref;
 
 use nara::{
     ecs::{World, bevy_ecs::error::Result as SystemResult},
@@ -200,7 +200,10 @@ impl View {
         drop(world.non_send_mut::<Ui>().unmount(self.id));
     }
 
-    pub(in crate::desktop) fn document<'a>(&self, world: &'a World) -> Option<Ref<'a, UiDocument>> {
+    pub(in crate::desktop) fn document<'a>(
+        &self,
+        world: &'a World,
+    ) -> Option<impl Deref<Target = UiDocument> + 'a> {
         world.get_non_send::<Ui>()?.document(self.id)
     }
 

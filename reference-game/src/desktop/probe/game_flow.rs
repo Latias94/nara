@@ -1,7 +1,7 @@
 use std::{
-    cell::Ref,
     error::Error,
     iter::successors,
+    ops::Deref,
     path::Path,
     sync::{Arc, OnceLock},
     time::{Duration, Instant},
@@ -803,7 +803,7 @@ fn frame_matches(document: &UiDocument, screen: Screen) -> bool {
             .is_none()
 }
 
-fn document(world: &World, id: UiId) -> Option<Ref<'_, UiDocument>> {
+fn document(world: &World, id: UiId) -> Option<impl Deref<Target = UiDocument> + '_> {
     world.non_send::<Ui>().document(id)
 }
 
