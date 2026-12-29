@@ -56,6 +56,14 @@ impl DeviceData {
     ) -> Result<DrawCommand, WgpuRenderError> {
         let draw = &scene.instances.draws[index];
         let material = scene.instances.materials.get(draw.material);
+        let motion = matches!(pass, DrawPass::Motion(..))
+            || matches!(pass, DrawPass::Scene(_, _, mrt) if mrt.velocity);
+        let streams = if pass == DrawPass::Probe && self.instances.probe_uses_rest(index) {
+            None
+        } else {
+            self.pre_skin.streams(index, motion)
+        };
+        debug_assert!(!indirect || streams.is_none());
         let variants = MeshPsoDemand::for_draw(
             scene,
             index,
@@ -63,6 +71,7 @@ impl DeviceData {
             (wireframe, cloud, view_reflected),
             indirect,
         )
+        .with_stream(streams.as_ref().map(|s| s.layout()).unwrap_or_default())
         .resolve(draw.route.scene_color);
         let key = variants.key;
         let kind = variants.primary;
@@ -119,6 +128,8 @@ impl DeviceData {
             batch: 0,
             run: 0,
             mesh,
+            streams,
+            split: None,
             pipeline: prepared.pipeline,
             textures,
             custom_group,
@@ -126,6 +137,44 @@ impl DeviceData {
             wireframe_edges,
             lods,
         })
+    }
+
+    fn batch_command(
+        &mut self,
+        context: &mut RenderPassContext<'_>,
+        record: ViewRecord<'_>,
+        batch: &DrawBatch,
+        pass: DrawPass,
+        scene_color: SceneColorViews<'_>,
+    ) -> Result<DrawCommand, WgpuRenderError> {
+        let indirect = batch.indirect.is_some() && record.indirect.is_some();
+        let draw = record.mesh_draw_context();
+        let mut command = self.command(context, draw, batch.draw, pass, scene_color, indirect)?;
+        // Direct morph-only batches can group independent hosts with different
+        // weights, history availability, or even arena admission. Preserve the
+        // original instance indices for the camera and motion indirection tables.
+        if !indirect
+            && batch.instances.len() > 1
+            && !record.scene.instances.draws[batch.draw]
+                .mesh
+                .0
+                .morph_targets()
+                .is_empty()
+        {
+            let start = batch.instances.start;
+            let slots = &record.draw_indices[start as usize..batch.instances.end as usize];
+            if self.pre_skin.has_streams(slots) {
+                debug_assert_eq!(batch.draw, slots[0] as usize);
+                let tail = slots[1..]
+                    .iter()
+                    .map(|&slot| {
+                        self.command(context, draw, slot as usize, pass, scene_color, false)
+                    })
+                    .collect::<Result<_, _>>()?;
+                command.split = Some(Box::new((start, tail)));
+            }
+        }
+        Ok(command)
     }
 
     pub(super) fn prepare_commands<'a>(
@@ -144,15 +193,7 @@ impl DeviceData {
         let mut batches = batches.enumerate();
         let mut cursor = 0;
         while let Some((batch_index, batch)) = batches.next() {
-            let indirect = batch.indirect.is_some() && record.indirect.is_some();
-            let mut command = self.command(
-                context,
-                record.mesh_draw_context(),
-                batch.draw,
-                pass,
-                scene_color,
-                indirect,
-            )?;
+            let mut command = self.batch_command(context, record, batch, pass, scene_color)?;
             command.batch = batch_index;
             if let Some((view, first)) = record.indirect.zip(batch.indirect) {
                 // A filtered replay (MToon outlines) may omit whole runs.
@@ -214,35 +255,20 @@ impl DeviceData {
         self.commands
             .try_reserve(batches.len())
             .map_err(|_| WgpuRenderError::Capacity("3D draw commands"))?;
-        let draw_ctx = record.mesh_draw_context();
         for (batch_index, batch) in batches.iter().enumerate() {
-            let indirect = batch.indirect.is_some() && record.indirect.is_some();
             let has_outline = has_mtoon_outline_draw(record.scene, record.batches.shading, batch);
             if has_outline && outline_first {
-                let mut outline = self.command(
-                    context,
-                    draw_ctx,
-                    batch.draw,
-                    outline_pass,
-                    scene_color,
-                    indirect,
-                )?;
+                let mut outline =
+                    self.batch_command(context, record, batch, outline_pass, scene_color)?;
                 outline.batch = batch_index;
                 self.commands.push(outline);
             }
-            let mut body =
-                self.command(context, draw_ctx, batch.draw, pass, scene_color, indirect)?;
+            let mut body = self.batch_command(context, record, batch, pass, scene_color)?;
             body.batch = batch_index;
             self.commands.push(body);
             if has_outline && !outline_first {
-                let mut outline = self.command(
-                    context,
-                    draw_ctx,
-                    batch.draw,
-                    outline_pass,
-                    scene_color,
-                    indirect,
-                )?;
+                let mut outline =
+                    self.batch_command(context, record, batch, outline_pass, scene_color)?;
                 outline.batch = batch_index;
                 self.commands.push(outline);
             }
@@ -307,6 +333,8 @@ pub(super) struct DrawCommand {
     pub(super) batch: usize,
     run: usize,
     mesh: CommandMesh,
+    streams: Option<super::skinning::Streams>,
+    split: Option<Box<(u32, Vec<DrawCommand>)>>,
     pipeline: wgpu::RenderPipeline,
     textures: Option<wgpu::BindGroup>,
     custom_group: Option<wgpu::BindGroup>,
@@ -392,7 +420,46 @@ impl DrawCommand {
             && matches!((&self.mesh,&other.mesh), (CommandMesh::Pooled(a),CommandMesh::Pooled(b)) if a.shares_page(b))
     }
 
+    pub(super) fn direct_commands(
+        &self,
+        instances: Range<u32>,
+    ) -> impl Iterator<Item = (&Self, Range<u32>)> {
+        let count = if self.split.is_some() {
+            instances.len()
+        } else {
+            1
+        };
+        (0..count).map(move |offset| {
+            let Some((start, tail)) = self.split.as_deref() else {
+                return (self, instances.clone());
+            };
+            let instance = instances.start + offset as u32;
+            let command = if instance == *start {
+                self
+            } else {
+                &tail[(instance - start - 1) as usize]
+            };
+            (command, instance..instance + 1)
+        })
+    }
+
     pub(super) fn draw<'a>(
+        &'a self,
+        state: &mut DrawState<'a>,
+        pass: &mut wgpu::RenderPass<'_>,
+        scene: &Scene,
+        instances: Range<u32>,
+    ) -> usize {
+        if self.split.is_some() {
+            return self
+                .direct_commands(instances)
+                .map(|(cmd, range)| cmd.draw_direct(state, pass, scene, range))
+                .sum();
+        }
+        self.draw_direct(state, pass, scene, instances)
+    }
+
+    fn draw_direct<'a>(
         &'a self,
         state: &mut DrawState<'a>,
         pass: &mut wgpu::RenderPass<'_>,
@@ -403,6 +470,9 @@ impl DrawCommand {
         // Direct draws bind allocation slices and use mesh-local vertex indices.
         state.page = None;
         self.bind_pipeline(state, pass, false);
+        if let Some(streams) = &self.streams {
+            streams.bind(pass);
+        }
         match &self.mesh {
             CommandMesh::Pooled(mesh) => {
                 state.stats.mesh_page_binds += 1;
@@ -496,6 +566,10 @@ impl DrawCommand {
         indirect: Option<bool>,
     ) -> bool {
         self.bind_pipeline(state, pass, indirect.unwrap_or(false));
+        if let Some(streams) = &self.streams {
+            state.clear_indirect_slots(pass);
+            streams.bind(pass);
+        }
         if level != 0 {
             state.page = None;
             bind_indirect_mesh(state, pass, &self.lods[level - 1].as_ref().unwrap().0);

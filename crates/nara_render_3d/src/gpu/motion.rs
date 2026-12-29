@@ -46,11 +46,41 @@ const CAMERA_ONLY: u32 = u32::MAX;
 const INVALID_POSE: u32 = u32::MAX - 1;
 const HISTORY_CAPACITY: WgpuRenderError = WgpuRenderError::Capacity("3D motion history");
 
+/// The renderer settles this hook once for the complete submission, including
+/// aborted encoders and frames with no motion-vector consumers.
+#[derive(Default)]
+pub(super) struct MotionHistory {
+    views: nara_render_core::gpu::ViewHistory<Snapshot>,
+    pub(super) recording: Option<u64>,
+    pub(super) submitted_frame: Option<u64>,
+}
+impl std::ops::Deref for MotionHistory {
+    type Target = nara_render_core::gpu::ViewHistory<Snapshot>;
+    fn deref(&self) -> &Self::Target {
+        &self.views
+    }
+}
+impl std::ops::DerefMut for MotionHistory {
+    fn deref_mut(&mut self) -> &mut Self::Target {
+        &mut self.views
+    }
+}
+impl MotionHistory {
+    pub(super) fn finish_retirements(&mut self, submitted: bool) {
+        self.views.finish_retirements(submitted);
+        if let Some(frame) = self.recording.take()
+            && submitted
+        {
+            self.submitted_frame = Some(frame);
+        }
+    }
+}
+
 #[derive(Default)]
 pub(super) struct MotionFrame {
     pub(super) pose_upload_bytes: usize,
     pending_morph_bytes: usize,
-    pub(super) history: nara_render_core::gpu::ViewHistory<Snapshot>,
+    pub(super) history: MotionHistory,
     previous_morphs: HashMap<(RenderViewId, u32), [u32; 4]>,
     previous_poses: Vec<DrawData>,
     revisions: Vec<u64>,
@@ -60,6 +90,7 @@ pub(super) struct MotionFrame {
 
 #[derive(Default)]
 pub(super) struct Snapshot {
+    pub(super) frame: Option<u64>,
     poses: Vec<Pose>,
     rigid: Vec<RigidRun>,
     lookup: HashMap<PoseKey, usize>,
@@ -458,6 +489,7 @@ impl MotionFrame {
         pipelines: &Pipelines,
     ) -> Result<MotionUpload, WgpuRenderError> {
         let mut next = self.history.take_recycled(view.id).unwrap_or_default();
+        next.frame = self.history.recording;
         next.meshes.clear();
         next.materials.clear();
         next.skin.clear();

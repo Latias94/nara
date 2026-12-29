@@ -763,6 +763,7 @@ fn exact_prewarm_covers_recording_and_material_requests() {
                         reflected,
                         indirect,
                         double_sided: true,
+                        stream: crate::gpu::pipeline::VertexStream::Rest,
                         has_aux: true,
                         dithered: occluded,
                     },
