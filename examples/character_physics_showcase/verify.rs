@@ -175,7 +175,7 @@ pub(crate) fn run(output_dir: Option<&Path>) -> DemoResult {
             audio.sample(world, arena.audio, frame)?;
         }
         if let Some(&(_, _, name)) = shot {
-            captures.push(Capture::read(&runner, &output, image, name)?);
+            captures.push(Capture::read(&mut runner, &output, image, name)?);
         }
     }
     let world = runner.runtime().world();
@@ -1219,7 +1219,7 @@ struct Capture {
 
 impl Capture {
     fn read(
-        runner: &OffscreenRunner,
+        runner: &mut OffscreenRunner,
         output: &RenderFrameOutput,
         image: RenderImagePacket,
         name: &'static str,
@@ -1228,18 +1228,40 @@ impl Capture {
         let passes = output.report.pass_ids(target);
         let draws = output.report.draw_calls(target);
         let instances = output.report.world_instances(target);
+        let view = output
+            .report
+            .presented_packet(target)
+            .and_then(|packet| packet.views().first())
+            .ok_or("missing showcase camera")?;
+        let submission = runner
+            .renderer_mut()
+            .passes_mut()
+            .view_pass_mut::<nara::render3d::Gpu3dPass>(
+                nara::render_core::ViewPipelineId::RENDER_3D,
+            )
+            .and_then(|pass| pass.view_submission_stats(view.target, view.id))
+            .ok_or("missing showcase mesh submission stats")?;
+        // Native multi-draw submits many mesh batches in one API call.
+        let batches = submission.draw_batches;
+        let mdi = submission.native_mdi_calls;
+        let mesh_calls = submission.direct_draw_calls + submission.indirect_draw_calls + mdi;
         if !["3d.csm", "3d.depth_prepass", "3d.opaque_sky"]
             .iter()
             .all(|name| passes.iter().any(|id| &id.0 == name))
-            || draws < 18
+            || batches < 18
+            || mesh_calls == 0
+            || draws < mesh_calls
+            || (mdi == 0 && draws < 18)
             || instances < 50
         {
             return Err(format!(
-                "{name}: incomplete PBR frame ({draws} draws, {instances} instances, {passes:?})"
+                "{name}: incomplete PBR frame ({draws} draws, {instances} instances, {submission:?}, {passes:?})"
             )
             .into());
         }
-        println!("Capture {name} | {draws} draws | {instances} instances");
+        println!(
+            "Capture {name} | {draws} draws | {mdi} multi-draw calls | {batches} mesh batches | {instances} instances"
+        );
         let pixels = runner.readback_primary(output)?;
         Ok(Self { name, pixels })
     }
