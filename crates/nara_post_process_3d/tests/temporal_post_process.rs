@@ -2414,3 +2414,17 @@ fn ssr_reflects_dark_hits_and_preserves_msaa_samples() {
         );
     }
 }
+
+#[test]
+fn stock_3d_registry_supports_pipelined_execution() {
+    use nara_render_core::gpu::RenderPassRegistry;
+    let mut app = App::new();
+    app.add_plugins(nara_render_3d::Render3dPlugins).unwrap();
+    app.add_plugins((
+        nara_post_process::PostProcessPlugin,
+        nara_post_process_3d::PostProcess3dPlugin,
+    ))
+    .unwrap();
+    let passes = app.world().non_send::<RenderPassRegistry>();
+    assert!(passes.supports_pipelined_execution());
+}

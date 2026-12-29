@@ -669,6 +669,7 @@ fn expand(
         reflected: false,
         double_sided: entry.double_sided,
         indirect: false,
+        stream: crate::gpu::pipeline::VertexStream::Rest,
         has_aux: false,
     };
     let mut variants = HashSet::new();

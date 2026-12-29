@@ -47,8 +47,17 @@ pub(super) const OUTLINE_FORMAT: wgpu::TextureFormat = wgpu::TextureFormat::Rgba
 
 pub(super) use nara_render_core::gpu::{RasterPipeline, depth_state};
 
+#[derive(Clone, Copy, Default, PartialEq, Eq, Hash)]
+pub(super) enum VertexStream {
+    #[default]
+    Rest,
+    Deformed,
+    History,
+}
+
 #[derive(Clone, Copy, PartialEq, Eq, Hash)]
 pub(super) struct MeshPipeline {
+    pub(super) stream: VertexStream,
     pub(super) topology: wgpu::PrimitiveTopology,
     pub(super) alpha: PsoAlphaMode,
     pub(super) dithered: bool,
@@ -62,6 +71,7 @@ impl MeshPipeline {
     pub(super) fn for_draw(draw: &super::instances::Draw, alpha: PsoAlphaMode) -> Self {
         Self {
             alpha,
+            stream: VertexStream::Rest,
             dithered: draw.dithered,
             double_sided: draw.double_sided,
             reflected: draw.reflected,
@@ -452,7 +462,7 @@ impl PassPipeline {
         }
     }
 
-    fn uses_motion(self) -> bool {
+    pub(super) fn uses_motion(self) -> bool {
         matches!(self, Self::Motion(..)) || matches!(self, Self::Mesh(.., mrt, _) if mrt.velocity)
     }
 

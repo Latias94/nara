@@ -786,7 +786,15 @@ impl DeviceData {
                 .scene_lighting_group
                 .is_some()
                 .then(|| self.pipelines.view_layout(PbrViewLayoutKey::LIT));
-            prepare_features(context, view, features, *graph, metadata, layout)?;
+            prepare_features(
+                context,
+                view,
+                features,
+                *graph,
+                metadata,
+                layout,
+                record.pool.expect("color mesh pool"),
+            )?;
         }
         // Only third-party features still require a color-only pass.
         let fused = attachments.surfaces.mrt() != OpaqueMrt::COLOR;
@@ -945,6 +953,7 @@ pub(super) fn opaque_scene_color(
 }
 
 pub(super) struct FeatureStageRecord<'a> {
+    pub(super) pool: &'a super::MeshPool,
     pub(super) csm: Option<&'a super::shadows::Depth>,
     pub(super) label: &'static str,
     pub(super) resolves: bool,
@@ -1009,6 +1018,7 @@ pub(super) fn record_feature_stage(
         graph,
         metadata,
         stage.scene_lighting.map(|(layout, _)| layout),
+        stage.pool,
     )?;
     let mut pass = attachments.begin(context.encoder, stage.label);
     draw_features(&mut pass, &view, features, graph, metadata)
@@ -1021,6 +1031,7 @@ fn prepare_features(
     graph: ViewPassResources<'_>,
     metadata: &mut ViewMetadata,
     scene_lighting_layout: Option<&wgpu::BindGroupLayout>,
+    pool: &super::MeshPool,
 ) -> Result<(), WgpuRenderError> {
     for (index, feature) in features.iter_mut().enumerate() {
         if !schedule::raster_feature_active(
@@ -1045,11 +1056,7 @@ fn prepare_features(
             FeatureHook::Prepare,
         );
         feature.prepare(
-            &mut RenderFeature3dPrepare {
-                context,
-                scratch,
-                scene_lighting_layout,
-            },
+            &mut RenderFeature3dPrepare::color(context, scratch, scene_lighting_layout, pool),
             &mut board,
         )?;
     }

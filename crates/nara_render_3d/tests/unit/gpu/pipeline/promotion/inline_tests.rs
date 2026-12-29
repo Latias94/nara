@@ -1,10 +1,8 @@
 #[cfg(feature = "shader-reflect")]
 use std::{
-    cell::RefCell,
     future::poll_fn,
-    rc::Rc,
     sync::{
-        Arc,
+        Arc, Mutex,
         atomic::{AtomicUsize, Ordering},
     },
     task::{Wake, Waker},
@@ -53,11 +51,11 @@ fn parameter_edits_keep_the_pending_pipeline_and_promote_the_latest_values() {
         active: Some(old.clone()),
         rejection: None,
     };
-    let signal = Rc::new(RefCell::new(Signal::default()));
+    let signal = Arc::new(Mutex::new(Signal::default()));
     let future = {
-        let signal = Rc::clone(&signal);
+        let signal = Arc::clone(&signal);
         poll_fn(move |cx| {
-            let mut signal = signal.borrow_mut();
+            let mut signal = signal.lock().unwrap();
             if signal.ready {
                 Poll::Ready(Ok(()))
             } else {
@@ -80,12 +78,11 @@ fn parameter_edits_keep_the_pending_pipeline_and_promote_the_latest_values() {
             old.material_gen()
         );
     }
-    signal.borrow_mut().ready = true;
-    let registered = signal
-        .borrow_mut()
-        .waker
-        .take()
-        .expect("validation registered a waker");
+    let registered = {
+        let mut signal = signal.lock().unwrap();
+        signal.ready = true;
+        signal.waker.take().expect("validation registered a waker")
+    };
     // The shared validation waker forwards completion to the latest redraw request.
     registered.wake();
     assert_eq!(redraws.0.load(Ordering::Relaxed), 1);

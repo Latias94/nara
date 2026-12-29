@@ -14,6 +14,37 @@ use crate::gpu::{
     reflectance::{self, SurfaceReplay},
 };
 
+fn deformed_layout(history: bool) -> wgpu::VertexBufferLayout<'static> {
+    const fn attributes(first: u32) -> [wgpu::VertexAttribute; 3] {
+        use wgpu::{VertexAttribute, VertexFormat::*};
+        [
+            VertexAttribute {
+                format: Float32x3,
+                offset: 0,
+                shader_location: first,
+            },
+            VertexAttribute {
+                format: Float32x3,
+                offset: 16,
+                shader_location: first + 1,
+            },
+            VertexAttribute {
+                format: Float32x4,
+                offset: 32,
+                shader_location: first + 2,
+            },
+        ]
+    }
+    const CURRENT: [wgpu::VertexAttribute; 3] = attributes(0);
+    const PREVIOUS: [wgpu::VertexAttribute; 3] = attributes(12);
+    wgpu::VertexBufferLayout {
+        array_stride: size_of::<nara_render_core::gpu::compute::deformed_pool::DeformedVertex>()
+            as u64,
+        step_mode: wgpu::VertexStepMode::Vertex,
+        attributes: if history { &PREVIOUS } else { &CURRENT },
+    }
+}
+
 impl Pipelines {
     pub(super) fn pipeline_compiler(
         &self,
@@ -263,7 +294,7 @@ impl PipelineCompiler {
                 | PassPipeline::Shadow(key)
                 if key.indirect
         );
-        let has_aux = match kind {
+        let (has_aux, stream) = match kind {
             PassPipeline::Mesh(key, ..)
             | PassPipeline::Depth(key, ..)
             | PassPipeline::Wireframe(key, ..)
@@ -271,8 +302,8 @@ impl PipelineCompiler {
             | PassPipeline::SurfaceReplay(key, ..)
             | PassPipeline::Outline(key, ..)
             | PassPipeline::MToonOutline(key, ..)
-            | PassPipeline::Shadow(key) => key.has_aux,
-            PassPipeline::Sky(..) => false,
+            | PassPipeline::Shadow(key) => (key.has_aux, key.stream),
+            PassPipeline::Sky(..) => (false, super::VertexStream::Rest),
         };
         let mrt = kind.mrt();
         let vertex = if mrt.velocity && !matches!(kind, PassPipeline::Sky(..)) {
@@ -281,9 +312,21 @@ impl PipelineCompiler {
             vertex
         };
         let vertex = nara_pbr_shader::replay::vertex_entry(vertex, indirect, has_aux);
+        use super::VertexStream;
+        let baked = stream != VertexStream::Rest;
+        let history = kind.uses_motion() && stream == VertexStream::History;
+        let fallback = kind.uses_motion() && stream == VertexStream::Deformed;
+        debug_assert!(!baked || !indirect);
+        let suffix = if history {
+            "_history"
+        } else if fallback {
+            "_deformed"
+        } else {
+            ""
+        };
         let replay_vertex = replay
             .filter(|_| kind.uses_motion())
-            .map(|shader| format!("{}{}", shader.prefix, vertex));
+            .map(|shader| format!("{}{}{suffix}", shader.prefix, vertex));
         let replay_fragment = replay.zip(fragment).map(|(shader, entry)| {
             let suffix = if mrt == OpaqueMrt::COLOR { "" } else { "mrt_" };
             format!("{}{suffix}{entry}", shader.prefix)
@@ -291,19 +334,38 @@ impl PipelineCompiler {
         let shader = replay.map_or(shader, |replay| &replay.module);
         let vertex = replay_vertex.as_deref().unwrap_or(vertex);
         let fragment = replay_fragment.as_deref().or(fragment);
+        // Slot 1 is shared by mutually exclusive indirect and deformed draws.
+        // On a history miss, fetch the prior pose's base from the same rest buffer.
+        let mut rest = Vertex::LAYOUT;
+        let mut attributes = [Vertex::LAYOUT.attributes[0]; 8];
+        if baked {
+            attributes[..5].copy_from_slice(&Vertex::LAYOUT.attributes[3..]);
+            for (i, attr) in attributes[5..].iter_mut().enumerate() {
+                *attr = Vertex::LAYOUT.attributes[i];
+                attr.shader_location = 12 + i as u32;
+            }
+            rest.attributes = &attributes[..if fallback { 8 } else { 5 }];
+        }
         let mesh_buffers = [
-            Some(Vertex::LAYOUT),
-            indirect.then_some(wgpu::VertexBufferLayout {
-                array_stride: crate::gpu::gpu_driven::INDIRECT_INSTANCE_STRIDE,
-                step_mode: wgpu::VertexStepMode::Instance,
-                attributes: &wgpu::vertex_attr_array![8 => Uint32x3],
-            }),
+            Some(rest),
+            if baked {
+                Some(deformed_layout(false))
+            } else {
+                indirect.then_some(wgpu::VertexBufferLayout {
+                    array_stride: crate::gpu::gpu_driven::INDIRECT_INSTANCE_STRIDE,
+                    step_mode: wgpu::VertexStepMode::Instance,
+                    attributes: &wgpu::vertex_attr_array![8 => Uint32x3],
+                })
+            },
             has_aux.then_some(AuxVertex::LAYOUT),
+            history.then(|| deformed_layout(true)),
         ];
-        let vertex_count = if has_aux {
+        let vertex_count = if history {
+            4
+        } else if has_aux {
             AuxVertex::BUFFER_SLOT as usize + 1
         } else {
-            usize::from(!matches!(kind, PassPipeline::Sky(..))) + usize::from(indirect)
+            usize::from(!matches!(kind, PassPipeline::Sky(..))) + usize::from(indirect || baked)
         };
         let has_color = target.is_some();
         let mut targets = [target.clone(), target.clone(), target];

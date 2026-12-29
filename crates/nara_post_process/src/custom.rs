@@ -541,10 +541,7 @@ impl PostProcessPass for MaterialPass {
     fn pipelined_transfer(
         &self,
     ) -> Option<nara_render_core::gpu::post_process::PostProcessPassTransfer> {
-        Some(|pass| {
-            let pass: Box<dyn std::any::Any> = pass;
-            pass.downcast::<Self>().expect("registered pass type")
-        })
+        Some(nara_render_core::gpu::post_process::transfer_post_process::<Self>)
     }
 
     fn view_scope(&self, world: &World, frame: &RenderFramePacket) -> PostProcessViewScope {

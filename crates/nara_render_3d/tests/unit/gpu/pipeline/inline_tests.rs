@@ -48,6 +48,7 @@ fn mesh_passes_combine_model_and_camera_winding() {
                 double_sided: false,
                 reflected,
                 indirect: false,
+                stream: crate::gpu::pipeline::VertexStream::Rest,
                 has_aux: false,
             }
             .for_view(view_reflected(mapping));
@@ -147,6 +148,7 @@ fn shadow_coverage_alone_selects_custom_mask_pipelines() {
             double_sided: true,
             reflected: false,
             indirect: false,
+            stream: crate::gpu::pipeline::VertexStream::Rest,
             has_aux: false,
         };
         for pass in [
