@@ -15,6 +15,9 @@ use nara_render_data_3d::{
 use std::sync::Arc;
 
 /// Tune Auto at the measured crossover for the target adapter and scene distribution.
+/// Measured release crossover on Apple M4 Metal: CPU parallel Z-slice leads through 256 lights
+/// (215-307 us vs 313-358 us), GPU crosses over at 512 lights (345 us vs 369 us) and reaches
+/// 1.91x at 1,024 lights and 2.61x at 2,048 lights (407 us vs 1.06 ms).
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum GpuClusterConfig {
     Auto { min_lights_threshold: usize },
@@ -24,7 +27,7 @@ pub enum GpuClusterConfig {
 impl Default for GpuClusterConfig {
     fn default() -> Self {
         Self::Auto {
-            min_lights_threshold: 128,
+            min_lights_threshold: 512,
         }
     }
 }

@@ -26,8 +26,8 @@ fn pack_view_reports_renderer_capacity_when_only_one_table_fits() {
 fn cluster_backend_threshold_and_downlevel_are_explicit() {
     use GpuClusterBackendStatus::*;
     let auto = GpuClusterConfig::default();
-    assert_eq!(auto.backend(127, true), CpuParallel);
-    assert_eq!(auto.backend(128, true), GpuCompute);
+    assert_eq!(auto.backend(511, true), CpuParallel);
+    assert_eq!(auto.backend(512, true), GpuCompute);
     assert_eq!(auto.backend(2048, false), CpuFallbackDownlevel);
     assert_eq!(GpuClusterConfig::ForceCpu.backend(2048, true), CpuParallel);
     assert_eq!(GpuClusterConfig::ForceGpu.backend(1, true), GpuCompute);
