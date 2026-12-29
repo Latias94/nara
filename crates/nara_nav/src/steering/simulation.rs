@@ -1,3 +1,4 @@
+use crate::runtime::ApplyStep;
 use std::collections::HashMap;
 
 use glam::{DVec3, Vec3Swizzles};
@@ -96,7 +97,7 @@ pub(crate) fn update(
     mut tiled: Option<ResMut<TiledNavMesh3d>>,
     mut transforms: TransformAccess<'_, '_>,
     mut agents: Query<(Entity, &mut NavAgent3d), With<Transform>>,
-    obstacles: Query<(Entity, &NavObstacle3d), With<Transform>>,
+    obstacles: Query<(Entity, &NavObstacle3d, Option<&crate::NavObstacleIsland>), With<Transform>>,
     (mut state, mut scratch, mut metrics): (
         ResMut<NavSteeringState3d>,
         Local<SteeringScratch>,
@@ -180,7 +181,7 @@ pub(crate) fn update(
         cache.clear();
         carves.clear();
         let source_to_local = nav.source_to_local();
-        for (entity, obstacle) in &obstacles {
+        for (entity, obstacle, island) in &obstacles {
             if !obstacle.enabled {
                 continue;
             }
@@ -211,31 +212,27 @@ pub(crate) fn update(
                     height: [f64::from(shape.min.y), f64::from(shape.max.y)],
                 });
             }
-            if tiled.is_none() || obstacle.carve {
+            if active && tiled.is_none() {
                 let (radius, half_height) = world_shape.cylinder_bounds();
-                if active && tiled.is_none() {
-                    let center = position.as_dvec3();
-                    crowd.bodies.push(Body {
-                        entity,
-                        order: order(entity).0,
-                        position: center.xz(),
-                        velocity: velocity.xz(),
-                        radius,
-                        height_span: Some([center.y - half_height, center.y + half_height]),
-                        intent: None,
-                    });
-                }
-                if obstacle.carve {
-                    carves.push((
-                        entity,
-                        Carve {
-                            base: origins.source_position(pose, source_to_local)
-                                - DVec3::Y * half_height,
-                            radius,
-                            height: 2.0 * half_height,
-                        },
-                    ));
-                }
+                let center = position.as_dvec3();
+                crowd.bodies.push(Body {
+                    entity,
+                    order: order(entity).0,
+                    position: center.xz(),
+                    velocity: velocity.xz(),
+                    radius,
+                    height_span: Some([center.y - half_height, center.y + half_height]),
+                    intent: None,
+                });
+            }
+            if obstacle.carve {
+                carves.push((
+                    entity,
+                    world_shape.carve(
+                        origins.source_position(pose, source_to_local),
+                        island.copied().unwrap_or_default().0,
+                    ),
+                ));
             }
         }
         carves.sort_unstable_by_key(|(entity, _)| order(*entity));
@@ -316,18 +313,13 @@ pub(crate) fn update(
                 && let Some(&last) = previous.get(&entity)
                 && position != last
             {
-                let mut reached = agent.current_face;
-                if nav
-                    .constrain_step(
-                        last.as_dvec3(),
-                        position.as_dvec3().xz(),
-                        &filter,
-                        &mut reached,
-                    )
-                    .is_some_and(|(point, _)| point.as_vec3() == position)
-                {
-                    agent.current_face = reached;
-                }
+                agent.surface_step(
+                    &nav,
+                    last.as_dvec3(),
+                    position.as_dvec3(),
+                    &filter,
+                    ApplyStep::Observe,
+                );
             }
             let can_move = agent.motion_mode != MotionMode::Manual
                 && (agent.target.is_some() || agent.has_path())
@@ -497,13 +489,21 @@ pub(crate) fn update(
                 };
                 (position, Some(cursor), clamped)
             } else {
-                let mut reached = agent.current_face;
-                let (position, clamped) = nav
-                    .constrain_step(frame.position, destination.xz(), &filter, &mut reached)
+                let apply = if agent.motion_mode == MotionMode::Transform {
+                    ApplyStep::Commit
+                } else {
+                    ApplyStep::Predict
+                };
+                let heading = (destination - frame.position).normalize_or_zero();
+                let (position, clamped) = agent
+                    .surface_step(
+                        &nav,
+                        frame.position,
+                        frame.position + heading * step,
+                        &filter,
+                        apply,
+                    )
                     .unwrap_or((frame.position, true));
-                if agent.motion_mode == MotionMode::Transform {
-                    agent.current_face = reached;
-                }
                 (position, None, clamped)
             }
         } else {
@@ -527,13 +527,6 @@ pub(crate) fn update(
             && let Some(passenger) = &mut agent.passenger
         {
             passenger.local_velocity = p.local(velocity);
-        }
-        if let Some(key) = agent.current_face
-            && let Some(path) = &mut agent.path
-            && path.tiled_corridor().is_none()
-            && path.corridor.current_surface() != Some(key)
-        {
-            path.corridor.advance(key);
         }
         agent.desired_velocity = (frame.steering.desired + transport).as_vec3();
         agent.velocity = if velocity.is_finite() {

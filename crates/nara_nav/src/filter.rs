@@ -188,6 +188,10 @@ pub enum NavQueryError {
     InvalidTriangle(u32),
     #[error("navigation area {0:?} must be within 0..64")]
     InvalidArea(NavAreaId),
+    #[error("navigation bounds must be finite and ordered")]
+    InvalidBounds,
+    #[error("navigation area transaction failed: {0:?}")]
+    AreaEdit(hodox::TransactionError),
     #[error("navigation cost multipliers must be finite and positive")]
     InvalidCost,
     #[error("both navigation link endpoints must be finite and within snap distance of the mesh")]

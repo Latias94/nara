@@ -50,6 +50,12 @@ impl Default for NavObstacle3d {
 }
 
 impl NavObstacle3d {
+    /// Spawn this obstacle with an island attachment. Supply its world pose as usual.
+    #[must_use]
+    pub fn on_island(self, island: hodox::identity::IslandId) -> (Self, crate::NavObstacleIsland) {
+        (self, crate::NavObstacleIsland(island))
+    }
+
     /// Creates an enabled cylinder centered on the entity with the given full height.
     #[must_use]
     pub fn cylinder(radius: f32, height: f32) -> Self {
@@ -236,14 +242,8 @@ crossing_surface!(
      end: DVec3,
      _,
      filter: &crate::NavQueryFilter| {
-        use glam::Vec3Swizzles;
-        let (point, _) = nav.constrain_step(from, end.xz(), filter, &mut agent.current_face)?;
-        if let Some(key) = agent.current_face
-            && let Some(path) = &mut agent.path
-            && path.corridor.current_surface() != Some(key)
-        {
-            path.corridor.advance(key);
-        }
+        let (point, _) =
+            agent.surface_step(nav, from, end, filter, crate::runtime::ApplyStep::Commit)?;
         Some(point)
     }
 );

@@ -199,9 +199,10 @@ fn reinserted_slot_reapplies_carves_and_preserves_filter_overrides() {
         .last_accepted_revision
         .unwrap();
     assert!(query.set_carves(vec![Carve {
-        base: LANDING.as_dvec3(),
-        radius: 0.2,
-        height: 1.0
+        center: LANDING.as_dvec3() + glam::DVec3::Y * 0.5,
+        half: glam::DVec3::new(0.2, 0.5, 0.2),
+        yaw: None,
+        island: Default::default()
     }]));
     assert!(!query.is_path_current(&old_path));
     assert!(query.pull_funnel(&old_path).is_none());

@@ -56,12 +56,14 @@ fn retained_location_stops_at_a_zero_gap_wall_even_on_the_next_tick() {
     let goal = DVec2::splat(0.25);
     let mut key = Some(nav.location(start, &filter).unwrap().key);
     let departure = key;
-    let (wall, blocked) = nav.constrain_step(start, goal, &filter, &mut key).unwrap();
+    let (wall, blocked) = nav
+        .constrain_step(start, goal, &filter, &mut key, |_, _, _| {})
+        .unwrap();
     assert!(blocked);
     assert_eq!(wall, DVec2::splat(0.5));
     assert_eq!(key, departure);
     assert_eq!(
-        nav.constrain_step(wall, goal, &filter, &mut key),
+        nav.constrain_step(wall, goal, &filter, &mut key, |_, _, _| {}),
         Some((wall, true))
     );
     assert_eq!(key, departure);

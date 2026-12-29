@@ -132,6 +132,7 @@ impl Default for NavAgent2d {
 }
 
 impl NavAgent2d {
+    crate::runtime::agent_motion!(crate::NavMesh2dQuery, DVec2, as_vec2);
     pub(crate) fn translate_origin(&mut self, delta: Vec2) {
         if let Some((applied, remainder)) = &mut self.motion_remainder {
             let precise = applied.as_dvec2() + *remainder + delta.as_dvec2();
@@ -362,17 +363,15 @@ impl NavAgent2d {
             {
                 let mut filter = nav.filter().clone();
                 filter.area_mask.0 &= self.area_mask.0;
-                let Some((point, blocked)) =
-                    nav.constrain_step(position, proposed, &filter, &mut self.current_face)
-                else {
+                let Some((point, blocked)) = self.surface_step(
+                    nav,
+                    position,
+                    proposed,
+                    &filter,
+                    crate::runtime::ApplyStep::Commit,
+                ) else {
                     break;
                 };
-                if let Some(key) = self.current_face
-                    && let Some(path) = &mut self.path
-                    && path.corridor.current_surface() != Some(key)
-                {
-                    path.corridor.advance(key);
-                }
                 if blocked && point.as_vec2() != proposed.as_vec2() {
                     position = point;
                     break;
@@ -589,7 +588,9 @@ impl NavAgent2d {
                         || (self.next == 0
                             && self.retreat.is_none()
                             && path.points()[0].distance(position) > snap)))
-                || ((carved || plan.is_none_or(|p| p.effective_mask.0 & !filter.area_mask.0 != 0))
+                || ((carved
+                    || filter_changed
+                    || plan.is_none_or(|p| p.effective_mask.0 & !filter.area_mask.0 != 0))
                     && !nav.remaining_is_open(
                         path,
                         self.next,

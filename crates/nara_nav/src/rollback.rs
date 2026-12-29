@@ -1,5 +1,6 @@
 //! In-memory navigation checkpoints for fixed-tick drivers. Clone agent and obstacle
-//! components and checkpoint their spatial inputs at the same boundary as these resources.
+//! components, including any [`crate::NavObstacleIsland`] attachment, and checkpoint
+//! their spatial inputs at the same boundary as these resources.
 //! Entity ordinals supplied to the digest must follow the driver's stable entity order.
 
 use std::{any::TypeId, collections::HashMap};
@@ -425,7 +426,6 @@ pub(crate) fn dvec2(digest: &mut CanonicalDigest, value: glam::DVec2) -> DigestR
     digest.push_f64(value.y)
 }
 
-#[cfg(feature = "3d")]
 pub(crate) fn dvec3(digest: &mut CanonicalDigest, value: glam::DVec3) -> DigestResult {
     for value in value.to_array() {
         digest.push_f64(value)?;

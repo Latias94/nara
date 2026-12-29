@@ -67,9 +67,7 @@ impl NavMesh3dQuery {
             }
             digest.push_u64(surface.carves.len() as u64);
             for carve in &surface.carves {
-                dvec3(digest, carve.base)?;
-                digest.push_f64(carve.radius)?;
-                digest.push_f64(carve.height)?;
+                carve.write_digest(digest)?;
             }
             let mut links: Vec<_> = surface.links.entries.iter().collect();
             links.sort_unstable_by_key(|row| *row.0);
@@ -160,12 +158,12 @@ record!(RemovalRevision, token, depth);
 record!(LinkDeclaration, link, max_snap_distance);
 record!(Projection, position, triangle);
 record!(ResolvedLink, declaration, endpoints, start, end);
-record!(Carve, base, radius, height);
+
 record!(GangplankSettings, engage, release, min_dwell_ticks);
 impl Wire for NavPath3d {
     fn write(&self, w: &mut Writer) -> WireResult<()> {
         w.put(self.recipe.as_ref().ok_or(Invalid)?)?;
-        w.put(&self.corridor.surfaces().collect::<Vec<_>>())?;
+        w.put(&self.corridor.export_state())?;
         w.put(&self.sequence)?;
         w.put(&self.source_points.to_vec())?;
         w.put(&self.source_to_local)?;
@@ -176,7 +174,7 @@ impl Wire for NavPath3d {
     }
     fn read(r: &mut Reader<'_>) -> WireResult<Self> {
         let recipe = r.get::<crate::runtime::Recipe<hodox::verim::DVec3>>()?;
-        let corridor = recipe.corridor(&r.get::<Vec<_>>()?)?;
+        let corridor = recipe.corridor(&r.get()?)?;
         let sequence = r.get()?;
         let source_points = r.get::<Vec<DVec3>>()?;
         let source_to_local = r.get()?;

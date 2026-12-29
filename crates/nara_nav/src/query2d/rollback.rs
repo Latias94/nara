@@ -46,10 +46,8 @@ impl NavMesh2dQuery {
         crate::rollback::dvec2(digest, self.origin_translation)?;
         digest.push_bool(self.ecs_carves);
         digest.push_u64(self.footprints.len() as u64);
-        for bounds in &self.footprints {
-            for &point in bounds {
-                crate::rollback::dvec2(digest, point)?;
-            }
+        for carve in &self.footprints {
+            carve.write_digest(digest)?;
         }
         digest.push_bool(self.mesh.is_some());
         if let Some(mesh) = &self.mesh {
@@ -131,7 +129,7 @@ record!(NavPathLink2d, id, tag, area, start_index, reverse, revision);
 impl Wire for NavPath2d {
     fn write(&self, w: &mut Writer) -> WireResult<()> {
         w.put(self.recipe.as_ref().ok_or(Invalid)?)?;
-        w.put(&self.corridor.surfaces().collect::<Vec<_>>())?;
+        w.put(&self.corridor.export_state())?;
         w.put(&self.sequence)?;
         w.put(&self.precise)?;
         w.put(&self.links)?;
@@ -140,7 +138,7 @@ impl Wire for NavPath2d {
     }
     fn read(r: &mut Reader<'_>) -> WireResult<Self> {
         let recipe = r.get::<crate::runtime::Recipe<hodox::verim::DVec2>>()?;
-        let corridor = recipe.corridor(&r.get::<Vec<_>>()?)?;
+        let corridor = recipe.corridor(&r.get()?)?;
         let sequence = r.get()?;
         let precise = r.get::<Vec<DVec2>>()?;
         let links = r.get::<Vec<NavPathLink2d>>()?;

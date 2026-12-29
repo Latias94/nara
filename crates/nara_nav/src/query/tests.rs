@@ -17,9 +17,10 @@ fn rollback_restores_carve_geometry_even_if_the_blocked_triangle_is_unchanged() 
     let mut nav = NavMesh3dQuery::new(Arc::new(asset)).unwrap();
     let carve = |x| {
         vec![Carve {
-            base: DVec3::new(x, -0.5, 1.),
-            radius: 0.25,
-            height: 1.,
+            center: DVec3::new(x, 0., 1.),
+            half: DVec3::new(0.25, 0.5, 0.25),
+            yaw: None,
+            island: Default::default(),
         }]
     };
     assert!(nav.set_carves(carve(1.)));
@@ -401,7 +402,13 @@ fn hinted_face_matches_vertical_projection_in_seam_rounding_band() {
     for offset in [0., f64::EPSILON, 1e-9, 1e-7, -1e-8] {
         let start = DVec3::new(1., 0., 1. + offset);
         let mut reference = None;
-        let expected = nav.constrain_step(start, DVec2::new(1., 2.), nav.filter(), &mut reference);
+        let expected = nav.constrain_step(
+            start,
+            DVec3::new(1., start.y, 2.),
+            nav.filter(),
+            &mut reference,
+            |_, _, _| {},
+        );
         for id in [0, 1] {
             let view = nav.view();
             let tile = view.tile(Default::default()).unwrap();
@@ -411,7 +418,13 @@ fn hinted_face_matches_vertical_projection_in_seam_rounding_band() {
                 ..reference.unwrap()
             });
             assert_eq!(
-                nav.constrain_step(start, DVec2::new(1., 2.), nav.filter(), &mut hint),
+                nav.constrain_step(
+                    start,
+                    DVec3::new(1., start.y, 2.),
+                    nav.filter(),
+                    &mut hint,
+                    |_, _, _| {}
+                ),
                 expected
             );
             assert_eq!(hint, reference);

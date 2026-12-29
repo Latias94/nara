@@ -79,6 +79,31 @@ impl WorldShape {
         (radius + self.padding, self.support(DVec3::Y).y)
     }
 
+    pub(crate) fn carve(
+        self,
+        center: DVec3,
+        island: hodox::identity::IslandId,
+    ) -> crate::runtime::Carve {
+        // The projected X axis determines yaw. Support along the rotated axes
+        // also encloses tilted rigid bodies and sheared parent transforms.
+        let axis = self.basis.x_axis.xz().try_normalize().unwrap_or(DVec2::X);
+        let yaw = matches!(self.shape, NavObstacleShape3d::Box { .. })
+            .then(|| f64::from(hodox::verim::math::atan2(-axis.y as f32, axis.x as f32)));
+        let width = |axis: DVec3| self.support(axis).dot(axis);
+        let x = if yaw.is_some() {
+            DVec3::new(axis.x, 0., axis.y)
+        } else {
+            DVec3::X
+        };
+        let half = DVec3::new(width(x), width(DVec3::Y), width(x.cross(DVec3::Y)));
+        crate::runtime::Carve {
+            center,
+            half,
+            yaw,
+            island,
+        }
+    }
+
     fn support(self, direction: DVec3) -> DVec3 {
         let local = self.basis.transpose() * direction;
         let point = match self.shape {

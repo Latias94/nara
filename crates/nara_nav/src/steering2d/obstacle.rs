@@ -81,6 +81,12 @@ impl Default for NavObstacle2d {
 }
 
 impl NavObstacle2d {
+    /// Spawn this obstacle with an island attachment. Supply its world pose as usual.
+    #[must_use]
+    pub fn on_island(self, island: hodox::identity::IslandId) -> (Self, crate::NavObstacleIsland) {
+        (self, crate::NavObstacleIsland(island))
+    }
+
     #[must_use]
     pub const fn circle(radius: f32) -> Self {
         Self {
@@ -135,7 +141,8 @@ impl NavObstacle2d {
     pub(crate) fn world_shape(
         &self,
         pose: Affine2,
-        footprints: &mut Vec<[glam::DVec2; 2]>,
+        island: hodox::identity::IslandId,
+        footprints: &mut Vec<crate::runtime::Carve>,
     ) -> Option<f32> {
         if !self.enabled || !self.padding.is_finite() || self.padding < 0. || !pose.is_finite() {
             return None;
@@ -184,7 +191,40 @@ impl NavObstacle2d {
             return None;
         }
         if self.carve {
-            footprints.push([min, max].map(|v| pose.translation.as_dvec2() + v.as_dvec2()));
+            let (center, half, yaw) = if let NavObstacleShape2d::Box { half_extents } = self.shape {
+                let [x, y] = [
+                    pose.matrix2.x_axis.as_dvec2(),
+                    pose.matrix2.y_axis.as_dvec2(),
+                ];
+                let axis = x.try_normalize().unwrap_or(glam::DVec2::X);
+                let support = |d: glam::DVec2| {
+                    glam::DVec2::new(x.dot(d), y.dot(d))
+                        .abs()
+                        .dot(half_extents.as_dvec2())
+                        + f64::from(padding)
+                };
+                (
+                    pose.translation.as_dvec2(),
+                    glam::DVec2::new(support(axis), support(axis.perp())),
+                    Some(f64::from(hodox::verim::math::atan2(
+                        axis.y as f32,
+                        axis.x as f32,
+                    ))),
+                )
+            } else {
+                (
+                    pose.translation.as_dvec2() + min.as_dvec2().midpoint(max.as_dvec2()),
+                    (max.as_dvec2() - min.as_dvec2()) * 0.5,
+                    None,
+                )
+            };
+            let plane = |p: glam::DVec2| glam::DVec3::new(p.x, 0., p.y);
+            footprints.push(crate::runtime::Carve {
+                center: plane(center),
+                half: plane(half),
+                yaw,
+                island,
+            });
         }
         Some(radius)
     }

@@ -1,7 +1,5 @@
 use glam::{DVec2, DVec3, Vec3Swizzles};
 use nara_core::Vec3;
-#[cfg(test)]
-use std::sync::Arc;
 
 use super::{
     NavMeshTile3d, NavTileCoord, NavTileRevision, TiledNavMesh3d, grid::TileRange, product::FaceId,
@@ -601,12 +599,12 @@ impl TiledNavMesh3d {
     }
 }
 
-#[cfg(test)]
+#[cfg(all(test, feature = "rollback"))]
 mod tests {
     use super::*;
     use crate::{NavMesh3dAsset, NavMeshTile3d};
+    use std::sync::Arc;
 
-    #[cfg(feature = "rollback")]
     #[test]
     fn discarded_paths_reject_reused_generations_and_out_of_bounds_faces() {
         let coord = NavTileCoord::new(0, 0);

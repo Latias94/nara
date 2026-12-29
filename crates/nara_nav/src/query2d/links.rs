@@ -99,23 +99,33 @@ impl NavMesh2dQuery {
         &mut self,
         obstacles: impl IntoIterator<Item = (&'a crate::NavObstacle2d, nara_core::Affine2)>,
     ) -> bool {
+        self.update_obstacles_on_island(Default::default(), obstacles)
+    }
+    /// Replace the standalone obstacle set, interpreting poses in world coordinates.
+    pub fn update_obstacles_on_island<'a>(
+        &mut self,
+        island: hodox::identity::IslandId,
+        obstacles: impl IntoIterator<Item = (&'a crate::NavObstacle2d, nara_core::Affine2)>,
+    ) -> bool {
         let mut footprints = Vec::new();
         for (obstacle, pose) in obstacles {
-            obstacle.world_shape(pose, &mut footprints);
+            obstacle.world_shape(pose, island, &mut footprints);
         }
         self.ecs_carves = false;
         self.set_carves(footprints)
     }
 
-    pub(crate) fn set_ecs_carves(&mut self, footprints: &mut Vec<[DVec2; 2]>) -> bool {
+    pub(crate) fn set_ecs_carves(&mut self, footprints: &mut Vec<crate::runtime::Carve>) -> bool {
         self.ecs_carves = true;
+        let view = self.view();
+        footprints.retain(|c| c.island.0 == 0 || view.island(c.island).is_some());
         if self.footprints == *footprints {
             return self.continue_carve();
         }
         self.set_carves(std::mem::take(footprints))
     }
 
-    pub(crate) fn set_carves(&mut self, footprints: Vec<[DVec2; 2]>) -> bool {
+    pub(crate) fn set_carves(&mut self, footprints: Vec<crate::runtime::Carve>) -> bool {
         if self.footprints == footprints {
             return self.continue_carve();
         }
@@ -137,12 +147,16 @@ impl NavMesh2dQuery {
         false
     }
 
-    pub(super) fn publish_carves(&mut self, footprints: Vec<[DVec2; 2]>) {
+    pub(super) fn publish_carves(&mut self, mut footprints: Vec<crate::runtime::Carve>) {
         let offset = self.origin_translation;
-        let bounds = footprints
-            .iter()
-            .map(|&[lo, hi]| (to_h(lo - offset), to_h(hi - offset)));
-        if self.runtime.replace_obstacles(bounds).is_err() {
+        let view = self.view();
+        footprints.retain(|c| c.island.0 == 0 || view.island(c.island).is_some());
+        let bounds = self.runtime.resolve_carves(
+            &self.footprints,
+            &footprints,
+            glam::DVec3::new(offset.x, 0., offset.y),
+        );
+        if self.runtime.replace_obstacles(bounds.into_iter()).is_err() {
             return;
         }
         // An edge crossing can be unrepresentable in binary64. Retry only a
@@ -164,7 +178,7 @@ impl NavMesh2dQuery {
                     trial.padding = obstacle.padding;
                     hodox::carve_tile(work.base, [trial], Default::default())
                         .ok()
-                        .map(|_| (lo, hi))
+                        .map(|_| hodox::DynamicObstacle::aabb(lo, hi).on_island(obstacle.island))
                 });
             if let Some(bounds) = adjusted
                 && self
@@ -388,4 +402,60 @@ pub(super) fn desc(spec: OffMeshLink2d, [a, b]: [DVec2; 2]) -> hodox::OffMeshLin
         .tag(spec.tag)
         .area(hodox::filter::NavAreaId::new(spec.area.0).unwrap())
         .max_snap_distance(spec.max_snap_distance.into())
+}
+
+impl NavMesh2dQuery {
+    fn edit_island(
+        &mut self,
+        edit: impl FnOnce(&mut hodox::NavTransaction<hodox::verim::DVec2>),
+    ) -> Result<(), hodox::TransactionError> {
+        let mut tx = self.runtime.tx();
+        edit(&mut tx);
+        self.runtime.commit(tx)?;
+        self.bump();
+        Ok(())
+    }
+    pub fn mount_island(
+        &mut self,
+        id: hodox::identity::IslandId,
+        pose: hodox::IslandPose2d,
+    ) -> Result<(), hodox::TransactionError> {
+        self.edit_island(|tx| tx.mount_island(id, pose))
+    }
+    pub fn mount_tile_on_island(
+        &mut self,
+        id: hodox::identity::IslandId,
+        coord: hodox::identity::TileCoord,
+        tile: impl Into<hodox::TilePackage2d>,
+    ) -> Result<(), hodox::TransactionError> {
+        self.edit_island(|tx| tx.mount_tile_on_island(id, coord, tile))
+    }
+    pub fn unmount_island(
+        &mut self,
+        id: hodox::identity::IslandId,
+    ) -> Result<(), hodox::TransactionError> {
+        self.runtime.unmount_island(id)?;
+        self.footprints.retain(|o| o.island != id);
+        self.bump();
+        Ok(())
+    }
+    pub fn set_island_pose(
+        &mut self,
+        id: hodox::identity::IslandId,
+        pose: hodox::IslandPose2d,
+    ) -> Result<bool, hodox::TransactionError> {
+        let old = self
+            .view()
+            .island(id)
+            .ok_or(hodox::TransactionError::InvalidIsland)?
+            .pose;
+        let yaw = (pose.yaw_rad - old.yaw_rad).rem_euclid(std::f64::consts::TAU);
+        if (pose.translation - old.translation).length_squared() <= 1e-6
+            && yaw.min(std::f64::consts::TAU - yaw) <= 1e-4
+        {
+            return Ok(false);
+        }
+        self.edit_island(|tx| tx.set_island_pose(id, pose))?;
+        Ok(true)
+    }
 }

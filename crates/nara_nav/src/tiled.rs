@@ -773,7 +773,10 @@ fn cancellation_retains_safety_and_retirement_checks_the_owner() {
     grid.prepare_batch([(coord, tile())], new).unwrap();
     assert_eq!(grid.view().tile_owner(coord.into()), Some(old));
     grid.runtime
-        .replace_obstacles(std::iter::once((Point::ZERO, Point::splat(1.))))
+        .replace_obstacles(std::iter::once(hodox::DynamicObstacle::aabb(
+            Point::ZERO,
+            Point::splat(1.),
+        )))
         .unwrap();
     grid.decide_batch(false).unwrap();
     assert!(!grid.view().masked_faces(coord.into()).is_empty());

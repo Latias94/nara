@@ -1,3 +1,4 @@
+use crate::runtime::ApplyStep;
 use std::collections::{HashMap, HashSet};
 
 use glam::DVec2;
@@ -160,7 +161,7 @@ pub(crate) struct Scratch {
     motions: Vec<Motion>,
     staged: Vec<(Entity, Transform)>,
     orca: OrcaScratch,
-    footprints: Vec<[DVec2; 2]>,
+    footprints: Vec<crate::runtime::Carve>,
     obstacle_order: Vec<Entity>,
 }
 
@@ -169,7 +170,7 @@ pub(crate) fn update(
     mut nav: ResMut<NavMesh2dQuery>,
     mut transforms: TransformAccess<'_, '_>,
     mut agents: Query<(Entity, &mut NavAgent2d), With<Transform>>,
-    obstacles: Query<(Entity, &NavObstacle2d), With<Transform>>,
+    obstacles: Query<(Entity, &NavObstacle2d, Option<&crate::NavObstacleIsland>), With<Transform>>,
     mut state: ResMut<NavSteeringState2d>,
     (mut scratch, identities, mut metrics): (
         Local<Scratch>,
@@ -227,14 +228,18 @@ pub(crate) fn update(
         let poses = transforms.p0();
         footprints.clear();
         obstacle_order.clear();
-        obstacle_order.extend(obstacles.iter().map(|(e, _)| e));
+        obstacle_order.extend(obstacles.iter().map(|(e, _, _)| e));
         obstacle_order.sort_unstable_by_key(|&entity| order(entity));
-        for (entity, obstacle) in obstacles
+        for (entity, obstacle, island) in obstacles
             .iter_many(obstacle_order.iter().copied())
             .flatten()
         {
             if let Some(pose) = cache.resolve(entity, &poses)
-                && let Some(radius) = obstacle.world_shape(pose.affine, footprints)
+                && let Some(radius) = obstacle.world_shape(
+                    pose.affine,
+                    island.copied().unwrap_or_default().0,
+                    footprints,
+                )
                 && obstacle.avoid
             {
                 let radius = f64::from(radius);
@@ -320,20 +325,18 @@ pub(crate) fn update(
                 .motion_remainder
                 .or_else(|| previous.get(&entity).map(|&p| (p, DVec2::ZERO)))
                 && applied != position
+                && agent.has_path()
+                && agent.motion_mode != MotionMode::Manual
                 && agent.current_face.is_some()
             {
-                let mut reached = agent.current_face;
-                if nav
-                    .constrain_step(
-                        applied.as_dvec2() + remainder,
-                        position.as_dvec2(),
-                        &Default::default(),
-                        &mut reached,
-                    )
-                    .is_some_and(|(p, _)| p.as_vec2() == position)
-                {
-                    agent.current_face = reached;
-                }
+                filter.area_mask = NavAreaMask(default_mask & agent.area_mask.0);
+                agent.surface_step(
+                    &nav,
+                    applied.as_dvec2() + remainder,
+                    position.as_dvec2(),
+                    &filter,
+                    ApplyStep::Observe,
+                );
             }
             let move_transform = agent.motion_mode == MotionMode::Transform;
             if agent.motion_mode != MotionMode::Manual
@@ -456,25 +459,21 @@ pub(crate) fn update(
 
         let goal = from + velocity * dt;
         filter.area_mask = NavAreaMask(default_mask & agent.area_mask.0);
-        let original_face = agent.current_face;
-        let (to, _) = if travel.approach || travel.crossing {
+        let to = if travel.approach || travel.crossing {
             if travel.crossing {
                 agent.current_face = None;
             }
-            (goal, false)
+            goal
         } else {
-            nav.constrain_step(from, goal, &filter, &mut agent.current_face)
-                .unwrap_or((from, true))
+            let apply = if agent.motion_mode == MotionMode::Transform {
+                ApplyStep::Commit
+            } else {
+                ApplyStep::Predict
+            };
+            agent
+                .surface_step(&nav, from, goal, &filter, apply)
+                .map_or(from, |p| p.0)
         };
-        if agent.motion_mode == MotionMode::Velocity && !travel.crossing {
-            agent.current_face = original_face;
-        }
-        if let Some(key) = agent.current_face
-            && let Some(path) = &mut agent.path
-            && path.corridor.current_surface() != Some(key)
-        {
-            path.corridor.advance(key);
-        }
         agent.desired_velocity = travel.desired.as_vec2();
         if agent.motion_mode == MotionMode::Transform {
             agent.velocity = measured_velocity(from, to, dt);

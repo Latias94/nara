@@ -1,6 +1,6 @@
 use std::sync::Arc;
 
-use glam::{DVec2, DVec3};
+use glam::DVec3;
 use nara_core::Vec3;
 use nara_ecs::Resource;
 use nara_scene::WorldOriginOffset3d;
@@ -46,8 +46,8 @@ pub struct NavPath3d {
     source_to_local: DVec3,
     links: Vec<NavPathLink3d>,
     #[cfg(feature = "rollback")]
-    recipe: Option<crate::runtime::Recipe<hodox::verim::DVec3>>,
-    pub(crate) corridor: hodox::PathCorridor,
+    pub(crate) recipe: Option<crate::runtime::Recipe<hodox::verim::DVec3>>,
+    pub(crate) corridor: crate::runtime::LiveCorridor,
     pub(crate) sequence: u64,
     surface_generation: Arc<()>,
     tile_corridor: Vec<NavTileRevision>,
@@ -898,7 +898,7 @@ impl NavPath3d {
             links,
             #[cfg(feature = "rollback")]
             recipe: Some(output.recipe),
-            corridor: output.path.corridor,
+            corridor: output.path.corridor.into(),
             sequence: runtime.history.seq,
             surface_generation,
             tile_corridor: Vec::new(),

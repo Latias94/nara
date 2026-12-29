@@ -10,6 +10,7 @@ macro_rules! newtypes {
 }
 newtypes!(
     NavAreaMask,
+    NavObstacleIsland,
     id::IslandId,
     id::ObstacleId,
     id::IslandIncarnation,
@@ -254,3 +255,53 @@ record!(
     area,
     tag
 );
+
+impl Wire for hodox::filter::NavAreaId {
+    fn write(&self, w: &mut Writer) -> Result<()> {
+        w.put(&(self.index() as u8))
+    }
+    fn read(r: &mut Reader<'_>) -> Result<Self> {
+        Self::new(r.get()?).ok_or(Invalid)
+    }
+}
+record!(hodox::SurfaceCrossing, edge, seam, interval);
+record!(
+    hodox::CorridorVisitState,
+    surface,
+    area,
+    rate,
+    product,
+    dependency,
+    entry
+);
+record!(hodox::CorridorState, visits, goal);
+impl Wire for hodox::CorridorEntry {
+    fn write(&self, w: &mut Writer) -> Result<()> {
+        match self {
+            Self::Start(p) => w.put(&(0u8, *p)),
+            Self::Portal(c) => w.put(&(1u8, *c)),
+            Self::Link {
+                crossing,
+                rate,
+                world,
+            } => {
+                w.put(&2u8)?;
+                w.put(crossing)?;
+                w.put(rate)?;
+                w.put(world)
+            }
+        }
+    }
+    fn read(r: &mut Reader<'_>) -> Result<Self> {
+        match r.get::<u8>()? {
+            0 => Ok(Self::Start(r.get()?)),
+            1 => Ok(Self::Portal(r.get()?)),
+            2 => Ok(Self::Link {
+                crossing: r.get()?,
+                rate: r.get()?,
+                world: r.get()?,
+            }),
+            _ => Err(Invalid),
+        }
+    }
+}

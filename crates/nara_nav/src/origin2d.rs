@@ -41,8 +41,16 @@ pub(crate) fn rebase_navigation(world: &mut World) {
     let carves =
         (!obstacles.is_empty() || world.resource::<NavMesh2dQuery>().ecs_carves).then(|| {
             let mut footprints = Vec::new();
-            for (_, obstacle, global, _) in obstacles {
-                obstacle.world_shape(planar_affine(global), &mut footprints);
+            for (entity, obstacle, global, _) in obstacles {
+                obstacle.world_shape(
+                    planar_affine(global),
+                    world
+                        .get::<crate::NavObstacleIsland>(entity)
+                        .copied()
+                        .unwrap_or_default()
+                        .0,
+                    &mut footprints,
+                );
             }
             footprints
         });

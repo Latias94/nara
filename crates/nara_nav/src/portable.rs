@@ -14,7 +14,7 @@ use std::{
 mod roots;
 mod state;
 
-const SECTION_HEADER: &[u8; 8] = b"NARNAV\x01\x00";
+const SECTION_HEADER: &[u8; 8] = b"NARNAV\x02\x00";
 
 #[derive(Debug, thiserror::Error)]
 pub enum PortableNavError {
@@ -494,6 +494,7 @@ macro_rules! section {
             $(w.resource::<$extra>(world)?;)*
             w.components::<$agent>(world, entities)?;
             w.components::<$obstacle>(world, entities)?;
+            w.components::<NavObstacleIsland>(world, entities)?;
             w.finish()
         }
 
@@ -515,6 +516,7 @@ macro_rules! section {
             let extra = ($(<$extra>::prepare(&mut r, world)?,)*);
             let agents = r.components::<$agent>(world)?;
             let obstacles = r.components::<$obstacle>(world)?;
+            let islands = r.components::<NavObstacleIsland>(world)?;
             check(r.input.is_empty())?;
             for (_, agent) in &agents {
                 agent.validate_portable()?;
@@ -534,12 +536,14 @@ macro_rules! section {
             extra.write(&mut w)?;
             w.put(&agents)?;
             w.put(&obstacles)?;
+            w.put(&islands)?;
             check(w.finish()? == bytes)?;
             install(world, config);
             install(world, query);
             install(world, steering);
             publish(world, agents);
             publish(world, obstacles);
+            publish(world, islands);
             Extra::publish(extra, world);
             if let Some(mut latch) = world.get_resource_mut::<crate::repath::RepathLatch>() {
                 *latch = Default::default();
@@ -899,7 +903,7 @@ mod tests {
             .prepare_batch(tiles(2.), owner(2))
             .unwrap();
         let bytes = export_3d(&source, &[]).unwrap();
-        assert_eq!(&bytes[..9], b"NARNAV\x01\x00\x03");
+        assert_eq!(&bytes[..9], b"NARNAV\x02\x00\x03");
         for accept in [false, true] {
             let mut target = world();
             import_3d(&mut target, &[], &bytes, Default::default()).unwrap();
