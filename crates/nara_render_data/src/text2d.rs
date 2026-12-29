@@ -17,7 +17,7 @@ pub struct GlyphMetrics2d {
     pub bearing: Vec2,
 }
 
-/// Insert the accompanying image in Assets<ImageAsset> at the supplied image handle.
+/// Insert the accompanying image in `Assets<ImageAsset>` at the supplied image handle.
 #[derive(Debug, Clone, PartialEq)]
 pub struct FontAtlas2d {
     pub image: Handle<ImageAsset>,

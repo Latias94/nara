@@ -278,7 +278,9 @@ impl NavMesh3dQuery {
             }) else {
                 return false;
             };
-            self.surface.as_mut().unwrap().carves = next;
+            let surface = self.surface.as_mut().unwrap();
+            surface.carves.clear();
+            surface.carves.extend(next);
             published
         };
         if unchanged && !published {

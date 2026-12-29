@@ -354,8 +354,16 @@ macro_rules! dimension {
                 history.carve_start = r.get()?;
                 check(history.carve_start <= seq)?;
                 let n = r.get::<usize>()?;
-                check(n <= 1024 && seq != u64::MAX && n as u64 == seq.min(1024))?;
+                check(
+                    n <= crate::runtime::HISTORY_CAPACITY
+                        && seq != u64::MAX
+                        && n as u64 == seq.min(crate::runtime::HISTORY_CAPACITY as u64),
+                )?;
                 history.seq = seq - n as u64;
+                if n > 0 {
+                    Arc::make_mut(&mut history.roots)
+                        .reserve_exact(crate::runtime::HISTORY_CAPACITY);
+                }
                 let latest = history.tick;
                 let mut last = 0;
                 for _ in 0..n {

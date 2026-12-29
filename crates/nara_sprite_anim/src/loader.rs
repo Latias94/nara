@@ -41,7 +41,6 @@ impl AssetLoader for SpriteAnimationLoader {
 #[derive(Debug, Error)]
 #[non_exhaustive]
 pub enum SpriteAnimationLoaderError {
-    #[cfg(not(feature = "authoring"))]
     #[error("loading source sprite animations requires the 'authoring' feature")]
     SourceDisabled,
     #[cfg(feature = "authoring")]

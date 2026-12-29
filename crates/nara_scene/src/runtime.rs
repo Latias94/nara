@@ -320,7 +320,6 @@ impl SceneAssetLoader {
 pub enum SceneAssetError {
     #[error(transparent)]
     Cooked(#[from] CookedSceneError),
-    #[cfg(not(feature = "cook"))]
     #[error("source scene or prefab loading requires the 'cook' feature")]
     SourceDisabled,
     #[error("the scene Schema catalog is unavailable")]

@@ -25,7 +25,7 @@ impl<T> BoundedHistory<T> {
     pub fn new(capacity: usize) -> Self {
         Self {
             capacity,
-            items: VecDeque::new(),
+            items: VecDeque::with_capacity(capacity),
             dropped: 0,
         }
     }
@@ -102,9 +102,13 @@ impl Default for BreadcrumbRing {
 impl BreadcrumbRing {
     /// Zero disables recording. Capacity is capped at 4096 entries.
     pub fn new(capacity: usize) -> Self {
+        let capacity = capacity.min(MAX_ENTRIES);
         Self {
-            capacity: capacity.min(MAX_ENTRIES),
-            history: Mutex::default(),
+            capacity,
+            history: Mutex::new(History {
+                seq: 0,
+                entries: VecDeque::with_capacity(capacity),
+            }),
             #[cfg(not(target_family = "wasm"))]
             start: std::time::Instant::now(),
         }

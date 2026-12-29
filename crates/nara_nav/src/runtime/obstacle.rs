@@ -178,7 +178,12 @@ impl<V: SurfacePoint> Runtime<V> {
         offset: glam::DVec3,
     ) -> Vec<DynamicObstacle<V>> {
         let view = self.world.view();
-        let mut consumed = vec![false; previous.len()];
+        let needs_island_matching = next.iter().any(|input| !input.local && input.island.0 != 0);
+        let mut consumed = if needs_island_matching {
+            vec![false; previous.len()]
+        } else {
+            Vec::new()
+        };
         next.iter()
             .filter_map(|input| {
                 if input.local {

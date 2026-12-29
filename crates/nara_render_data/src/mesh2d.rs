@@ -235,7 +235,7 @@ pub enum Mesh2dError {
     #[cfg(feature = "authoring")]
     #[error("invalid mesh source: {0}")]
     Ron(#[from] ron::error::SpannedError),
-    #[cfg(all(feature = "runtime", not(feature = "authoring")))]
+    #[cfg(feature = "runtime")]
     #[error("loading mesh source requires the 'authoring' feature")]
     SourceDisabled,
 }

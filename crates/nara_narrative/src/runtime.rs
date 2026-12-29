@@ -58,7 +58,6 @@ pub enum NarrativeAssetLoaderError {
     #[cfg(feature = "authoring")]
     #[error(transparent)]
     Source(#[from] crate::authoring::NarrativeSourceError),
-    #[cfg(not(feature = "authoring"))]
     #[error("loading authored narrative source files requires the 'authoring' feature")]
     SourceDisabled,
 }

@@ -3,10 +3,12 @@ use super::*;
 #[test]
 fn bounded_history_returns_discarded_values_and_preserves_loss_count() {
     let mut disabled = BoundedHistory::new(0);
+    assert_eq!(disabled.items.capacity(), 0);
     assert_eq!(disabled.push(1), Some(1));
     assert!(disabled.is_empty());
     assert_eq!(disabled.dropped(), 1);
     let mut history = BoundedHistory::new(2);
+    assert!(history.items.capacity() >= 2);
     assert_eq!(history.push(1), None);
     assert_eq!(history.push(2), None);
     assert_eq!(history.push(3), Some(1));

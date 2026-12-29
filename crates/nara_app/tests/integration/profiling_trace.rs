@@ -156,10 +156,17 @@ fn profiled_system(mut commands: nara_ecs::Commands) {
 #[derive(Component)]
 struct Probe;
 
+#[derive(nara_ecs::Resource)]
+struct InternalBudgetMarker;
+
 #[test]
 fn snapshots_live_entities_registered_archetypes_and_exact_budget_violations() {
     let mut world = World::new();
     let initial = RuntimeBudgetSnapshot::from_world(&world, 0, 0.0);
+    world.insert_resource(InternalBudgetMarker);
+    let after_resource = RuntimeBudgetSnapshot::from_world(&world, 0, 0.0);
+    assert_eq!(after_resource.entity_count, initial.entity_count);
+    assert_eq!(after_resource.archetype_count, initial.archetype_count);
     let empty = world.spawn_empty().id();
     world.spawn(Probe);
     assert!(world.despawn(empty));

@@ -43,7 +43,6 @@ impl AssetLoader for TileSetLoader {
 #[derive(Debug, thiserror::Error)]
 #[non_exhaustive]
 pub enum TileSetLoaderError {
-    #[cfg(not(feature = "authoring"))]
     #[error("loading source tile sets requires the 'authoring' feature")]
     SourceDisabled,
     #[cfg(feature = "authoring")]

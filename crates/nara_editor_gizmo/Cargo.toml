@@ -18,6 +18,7 @@ wgpu.workspace = true
 naga.workspace = true
 nara_app.workspace = true
 nara_ecs.workspace = true
+nara_render_core = { workspace = true, features = ["wgpu", "gpu-resource-stats"] }
 nara_shader_build.workspace = true
 nara_window.workspace = true
 

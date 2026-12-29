@@ -58,7 +58,6 @@ impl AssetLoader for PropertyAnimationLoader {
 #[derive(Debug, Error)]
 #[non_exhaustive]
 pub enum PropertyAnimationLoaderError {
-    #[cfg(not(feature = "authoring"))]
     #[error("loading source property animations requires the 'authoring' feature")]
     SourceDisabled,
     #[cfg(feature = "authoring")]

@@ -24,7 +24,6 @@ pub enum LocalizationCatalogLoaderError {
     #[cfg(feature = "authoring")]
     #[error(transparent)]
     Source(#[from] super::LocalizationSourceError),
-    #[cfg(not(feature = "authoring"))]
     #[error("loading source localization catalogs requires the 'authoring' feature")]
     SourceDisabled,
 }

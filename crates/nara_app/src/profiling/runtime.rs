@@ -8,14 +8,18 @@ use std::sync::{
     Arc, Mutex, OnceLock,
     atomic::{AtomicBool, AtomicU32, AtomicU64, Ordering::*},
 };
-#[derive(Debug, Default, nara_ecs::Resource)]
+const TELEMETRY_HISTORY_CAP: usize = 240;
+const TELEMETRY_ATTEMPT_WINDOW: usize = 4096;
+
+#[derive(Debug, nara_ecs::Resource)]
 pub struct RuntimeTelemetry {
     pub frame: Option<FrameKey>,
     pub history: VecDeque<FrameSample>,
     pub steps: Vec<RollbackStepKey>,
     pub revision: u64,
     current_step: u32,
-    attempts: BTreeMap<u64, u32>,
+    attempts_ring: Box<[Option<(u64, u32)>]>,
+    attempts_max_tick: Option<u64>,
     expired_through: Option<u64>,
     pub expired_steps: u64,
     pub spans: Vec<SpanRecord>,
@@ -23,7 +27,7 @@ pub struct RuntimeTelemetry {
     pub overflow_count: u64,
     #[cfg(feature = "profiling")]
     overflow_start: u64,
-    display_keys: BTreeMap<(u64, u64), FrameKey>,
+    display_ring: VecDeque<((u64, u64), FrameKey)>,
     pub names: BTreeMap<u32, String>,
     pub gpu_details: VecDeque<GpuPassTree>,
     pub submissions: VecDeque<(FrameKey, SubmissionTicket, Measurement<u64>)>,
@@ -37,6 +41,39 @@ pub struct RuntimeTelemetry {
     pub last_gpu_eviction: Option<(FrameKey, SubmissionTicket, Measurement<u64>)>,
     #[cfg(feature = "profiling")]
     pool: Arc<SpanRecorder>,
+}
+
+impl Default for RuntimeTelemetry {
+    fn default() -> Self {
+        Self {
+            frame: None,
+            history: VecDeque::with_capacity(TELEMETRY_HISTORY_CAP),
+            steps: Vec::with_capacity(16),
+            revision: 0,
+            current_step: 0,
+            attempts_ring: vec![None; TELEMETRY_ATTEMPT_WINDOW].into_boxed_slice(),
+            attempts_max_tick: None,
+            expired_through: None,
+            expired_steps: 0,
+            spans: Vec::new(),
+            overflow_count: 0,
+            #[cfg(feature = "profiling")]
+            overflow_start: 0,
+            display_ring: VecDeque::with_capacity(TELEMETRY_HISTORY_CAP),
+            names: BTreeMap::new(),
+            gpu_details: VecDeque::new(),
+            submissions: VecDeque::new(),
+            last_present: None,
+            capture_mode: false,
+            allocator: None,
+            gpu_owners: BTreeMap::new(),
+            gpu_totals: BTreeMap::new(),
+            evicted_through: BTreeMap::new(),
+            last_gpu_eviction: None,
+            #[cfg(feature = "profiling")]
+            pool: Arc::default(),
+        }
+    }
 }
 #[derive(Default, Debug)]
 struct GpuTotal {
@@ -157,7 +194,11 @@ impl RuntimeTelemetry {
     /// Resolve the immutable real-frame index captured during extraction. Fixed-only drives
     /// share that index but never publish a display frame.
     pub fn display_key(&self, generation: u64, index: u64) -> Option<FrameKey> {
-        self.display_keys.get(&(generation, index)).copied()
+        self.display_ring
+            .iter()
+            .rev()
+            .find(|(id, _)| *id == (generation, index))
+            .map(|(_, key)| *key)
     }
     pub(crate) fn open(world: &mut World) {
         Self::open_frame(world, true);
@@ -186,17 +227,23 @@ impl RuntimeTelemetry {
         {
             t.overflow_start = t.pool.overflow_count();
         }
-        if t.history.len() >= 240
+        if t.history.len() >= TELEMETRY_HISTORY_CAP
             && let Some(old) = t.history.pop_front()
         {
             t.gpu_totals.remove(&old.key);
-            let id = (old.key.session_epoch, old.runtime_frame);
-            if t.display_keys.get(&id) == Some(&old.key) {
-                t.display_keys.remove(&id);
+            while t
+                .display_ring
+                .front()
+                .is_some_and(|(_, key)| *key == old.key)
+            {
+                t.display_ring.pop_front();
             }
         }
         if display {
-            t.display_keys.insert((epoch, runtime_frame), key);
+            if t.display_ring.len() >= TELEMETRY_HISTORY_CAP {
+                t.display_ring.pop_front();
+            }
+            t.display_ring.push_back(((epoch, runtime_frame), key));
         }
         t.history.push_back(FrameSample {
             key,
@@ -246,12 +293,27 @@ impl RuntimeTelemetry {
             t.expired_steps += 1;
             return;
         }
-        let n = t.attempts.entry(tick).or_default();
-        let attempt = *n;
-        *n = n.saturating_add(1);
-        if t.attempts.len() > 4096 {
-            t.expired_through = t.attempts.pop_first().map(|(n, _)| n);
+        if let Some(max_tick) = t.attempts_max_tick {
+            if tick > max_tick {
+                t.attempts_max_tick = Some(tick);
+                if let Some(evict) = tick.checked_sub(TELEMETRY_ATTEMPT_WINDOW as u64) {
+                    t.expired_through = Some(t.expired_through.map_or(evict, |cur| cur.max(evict)));
+                }
+            }
+        } else {
+            t.attempts_max_tick = Some(tick);
         }
+        let slot = &mut t.attempts_ring[(tick as usize) & (TELEMETRY_ATTEMPT_WINDOW - 1)];
+        let attempt = match *slot {
+            Some((stored_tick, count)) if stored_tick == tick => {
+                *slot = Some((tick, count.saturating_add(1)));
+                count
+            }
+            _ => {
+                *slot = Some((tick, 1));
+                0
+            }
+        };
         if t.steps.len() < 4096 {
             t.current_step = t.steps.len() as u32 + 1;
             t.steps.push(RollbackStepKey {

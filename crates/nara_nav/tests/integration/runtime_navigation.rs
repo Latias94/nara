@@ -112,6 +112,74 @@ fn link(start: Vec3, end: Vec3, cost_multiplier: f32, area: NavAreaId, tag: u32)
 }
 
 #[test]
+fn drain_only_snapshot_preserves_the_first_surface_step_on_a_projected_landing() {
+    use nara_nav::OffMeshLinkPolicy::DrainOnly;
+    let floor = |x, z| Vec3::new(x, 0.04, z);
+    let mesh = Arc::new(rectangles(&[
+        (floor(-3., -1.8), floor(3., 1.7)),
+        // The plane-foot calculation on this width differs from the exact
+        // constant floor height by one f64 ULP.
+        (floor(-2.6, -6.), floor(2.6, -2.6)),
+    ]));
+    let bridge = link(ground(0., -1.45), ground(0., -2.95), 1., NavAreaId(0), 42);
+    let setup = || {
+        let mut q = NavMesh3dQuery::new(mesh.clone()).unwrap();
+        let id = q.add_off_mesh_link(bridge, 0.5).unwrap();
+        (app(q), id)
+    };
+    let runner = || {
+        NavAgent3d::autonomous(ground(0., -4.35))
+            .with_speed(1.6)
+            .with_radius(0.)
+    };
+    let (mut live, id) = setup();
+    let a = spawn(&mut live, floor(-0.95, -0.85), runner());
+    for _ in 0..80 {
+        tick(&mut live);
+        if agent(&live, a)
+            .active_off_mesh_link()
+            .is_some_and(|s| s.progress > 0.3)
+        {
+            break;
+        }
+    }
+    let (mut loaded, new_id) = setup();
+    assert_ne!(id, new_id);
+    for (world, key) in [(&mut live, id), (&mut loaded, new_id)] {
+        assert!(
+            world
+                .world_mut()
+                .unwrap()
+                .resource_mut::<NavMesh3dQuery>()
+                .set_off_mesh_link_policy(key, DrainOnly)
+        );
+    }
+    let snapshot = agent(&live, a).off_mesh_link_snapshot().unwrap();
+    let mut restored = runner();
+    let position = restored
+        .resume_off_mesh_link_snapshot_on_query(nav(&loaded), snapshot)
+        .unwrap();
+    let b = spawn(&mut loaded, position, restored);
+    loaded
+        .world_mut()
+        .unwrap()
+        .get_mut::<Transform>(b)
+        .unwrap()
+        .rotation = pose(&live, a).rotation;
+    for step in 1..=60 {
+        tick(&mut live);
+        tick(&mut loaded);
+        assert_eq!(pose(&live, a), pose(&loaded, b), "pose at step {step}");
+        assert_eq!(
+            agent(&live, a).velocity(),
+            agent(&loaded, b).velocity(),
+            "velocity at step {step}"
+        );
+    }
+    assert!(agent(&live, a).is_finished());
+}
+
+#[test]
 fn agent_inserts_a_transform_on_spawn() {
     let mut world = nara_ecs::World::new();
     let agent = world.spawn(NavAgent3d::default());

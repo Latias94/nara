@@ -414,7 +414,7 @@ impl TextureCache {
         });
     }
 
-    /// Advances the frame clock and retires idle textures unused for [`IDLE_EVICTION_FRAMES`].
+    /// Advances the frame clock and retires idle textures unused for `IDLE_EVICTION_FRAMES`.
     pub fn advance_frame(&self) {
         let mut retired = Vec::new();
         {

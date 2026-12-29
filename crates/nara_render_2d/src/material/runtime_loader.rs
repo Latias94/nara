@@ -57,7 +57,6 @@ impl AssetLoader for Material2dLoader {
 #[derive(Debug, thiserror::Error)]
 #[non_exhaustive]
 pub enum Material2dLoaderError {
-    #[cfg(not(feature = "material-authoring"))]
     #[error("loading source 2D materials requires the 'material-authoring' feature")]
     SourceDisabled,
     #[cfg(feature = "material-authoring")]
