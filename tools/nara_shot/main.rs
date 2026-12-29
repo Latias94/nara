@@ -19,38 +19,41 @@ fn main() -> std::process::ExitCode {
 
     let arguments: Vec<_> = env::args_os().skip(1).collect();
     let machine = arguments.iter().any(|arg| arg == "--json");
-    let (report, code): (wire::CaptureReport, u8) =
-        match secure_library_search().map(|()| args::parse(arguments)) {
-            Err(error) => (
-                failure("nara.shot.library_search_failed", &error.to_string()),
-                3,
-            ),
-            Ok(Ok(args::Command::Version)) => {
-                println!("nara-shot {}", env!("CARGO_PKG_VERSION"));
-                return ExitCode::SUCCESS;
-            }
-            Ok(Ok(args::Command::Help)) => {
-                print!("{}", args::HELP);
-                return ExitCode::SUCCESS;
-            }
-            Ok(Ok(args::Command::UiPreview(args))) => return ui_preview::run(args, machine),
-            Ok(Ok(args::Command::Diff(options))) => match diff_cli::run(options, machine) {
-                Ok(code) => return code,
-                Err(error) => (failure("nara.shot.diff_failed", &error.to_string()), 1),
-            },
-            Ok(Ok(args::Command::Budget(options))) => match budget::run(&options) {
+    let (report, code): (wire::CaptureReport, u8) = match secure_library_search()
+        .map(|()| args::parse(arguments))
+    {
+        Err(error) => (
+            failure("nara.shot.library_search_failed", &error.to_string()),
+            3,
+        ),
+        Ok(Ok(args::Command::Version)) => {
+            println!("nara-shot {}", env!("CARGO_PKG_VERSION"));
+            return ExitCode::SUCCESS;
+        }
+        Ok(Ok(args::Command::Help)) => {
+            print!("{}", args::HELP);
+            return ExitCode::SUCCESS;
+        }
+        Ok(Ok(args::Command::UiPreview(args))) => return ui_preview::run(args, machine),
+        Ok(Ok(args::Command::Diff(options))) => match diff_cli::run(options, machine) {
+            Ok(code) => return code,
+            Err(error) => (failure("nara.shot.diff_failed", &error.to_string()), 1),
+        },
+        Ok(Ok(args::Command::Budget(options, profile))) => {
+            match budget::run_with_profile(&options, profile.as_deref()) {
                 Ok(result) => return write_json(Ok(budget::report(&result)), u8::from(!result.ok)),
                 Err(error) => (failure(error.code(), &error.to_string()), error.exit_code()),
-            },
-            Ok(Ok(args::Command::Capture(options, out))) => match capture::run(&options, &out) {
-                Ok(report) => {
-                    let code = u8::from(!report.ok);
-                    (report, code)
-                }
-                Err(error) => (failure(error.code(), &error.to_string()), error.exit_code()),
-            },
-            Ok(Err(error)) => (failure("nara.shot.invalid_arguments", &error), 2),
-        };
+            }
+        }
+        Ok(Ok(args::Command::Capture(options, out))) => match capture::run(&options, &out) {
+            Ok(report) => {
+                let code = u8::from(!report.ok);
+                (report, code)
+            }
+            Err(error) => (failure(error.code(), &error.to_string()), error.exit_code()),
+        },
+        Ok(Err(error)) => (failure("nara.shot.invalid_arguments", &error), 2),
+    };
     if machine {
         return write_json(serde_json::to_value(&report), code);
     }

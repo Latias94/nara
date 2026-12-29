@@ -2,10 +2,12 @@
 #![forbid(unsafe_code)]
 mod budget;
 mod gpu;
+mod profile;
 mod span;
 mod trace;
 pub use budget::*;
 pub use gpu::*;
+pub use profile::*;
 pub use span::*;
 pub use trace::*;
 #[cfg_attr(

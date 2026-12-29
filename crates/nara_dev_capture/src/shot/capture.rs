@@ -81,6 +81,8 @@ pub enum CaptureError {
     InvalidRequest(#[from] super::wire::CaptureValidationError),
     #[error("could not read archive: {0}")]
     ArchiveIo(#[from] io::Error),
+    #[error("could not write profile JSON: {0}")]
+    ProfileOutput(io::Error),
     #[error(transparent)]
     Archive(#[from] NpakError),
     #[error("{0}. Available scene IDs: {1}")]
@@ -133,7 +135,7 @@ impl CaptureError {
     pub const fn exit_code(&self) -> u8 {
         match self {
             Self::InvalidRequest(_) => 2,
-            Self::ArchiveIo(_) | Self::Gpu(_) | Self::MissingOutput => 3,
+            Self::ProfileOutput(_) | Self::ArchiveIo(_) | Self::Gpu(_) | Self::MissingOutput => 3,
             _ => 1,
         }
     }
@@ -147,6 +149,7 @@ impl CaptureError {
             Self::Reference(_) => "nara.shot.invalid_reference",
             Self::EmptyView(..) => "nara.shot.empty_view",
             Self::Strict(_) => "nara.shot.strict_png_failed",
+            Self::ProfileOutput(_) => "nara.shot.profile_output_failed",
             Self::Output(_) => "nara.shot.output_failed",
             Self::Archive(_) | Self::ArchiveIo(_) => "nara.shot.invalid_archive",
             Self::SceneBudget(_) => "nara.shot.scene_budget_exceeded",
