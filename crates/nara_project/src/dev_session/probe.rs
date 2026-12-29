@@ -17,17 +17,16 @@ use std::{
 };
 
 use nara_asset_core::{SuffixClassification, classify_authoring_filename};
-use nara_cook::process::{IsolatedBreach, ProcessLimits, exchange_isolated};
+use nara_cook::process::{IsolatedBreach, IsolatedRun, ProcessLimits, exchange_isolated};
 use nara_core::{fs::CanonicalPath, vfs::join_native_path};
 pub use nara_dev_protocol::probe::{
-    PROBE_PROTOCOL_VERSION, ProbeAnimationFacts, ProbeAudioFacts, ProbeDiagnostic, ProbeImageFacts,
-    ProbeJointNode, ProbeLimitBreach, ProbeLimitKind, ProbeLimits, ProbeRequest,
+    PROBE_PROTOCOL_VERSION, ProbeAnimationFacts, ProbeAudioFacts, ProbeClipFacts, ProbeDiagnostic,
+    ProbeImageFacts, ProbeJointNode, ProbeLimitBreach, ProbeLimitKind, ProbeLimits,
+    ProbeModelFacts, ProbePlacementPlan, ProbeReport, ProbeRequest, ProbeSkeletonFacts,
     ProbeSpriteAnimFacts, ProbeStatus,
 };
 use serde_json::{Value, json};
-mod facts;
 mod gltf;
-pub use facts::*;
 
 /// Project a read-only plan from the bounded report without reopening any files.
 pub fn build_asset_plan(probe: &ProbeReport, target_height: Option<f32>) -> Value {
@@ -295,6 +294,10 @@ pub fn run_isolated_probe(
         }
     };
 
+    finish_probe(request, partial, run)
+}
+
+fn finish_probe(request: &ProbeRequest, mut partial: ProbeReport, run: IsolatedRun) -> ProbeReport {
     if let Some(breach) = run.breach {
         return report_parent_breach(
             partial,
@@ -304,19 +307,36 @@ pub fn run_isolated_probe(
             run.cpu_time_ms,
         );
     }
-    if let Ok(report) = serde_json::from_slice::<ProbeReport>(&run.stdout) {
-        return report;
-    }
-    partial.status = ProbeStatus::Error;
-    let stderr_preview = String::from_utf8_lossy(&run.stderr[..run.stderr.len().min(1024)]);
-    partial.diagnostics.push(diag(
-        "nara.probe.worker_failed",
-        "error",
+    let failure = if !run.status.is_some_and(|status| status.success()) {
+        let stderr = String::from_utf8_lossy(&run.stderr[..run.stderr.len().min(1024)]);
         format!(
             "Isolated probe worker exited unexpectedly ({:?}): {}",
             run.status.and_then(|s| s.code()),
-            stderr_preview.trim()
-        ),
+            stderr.trim()
+        )
+    } else {
+        match serde_json::from_slice::<ProbeReport>(&run.stdout) {
+            Err(error) => format!("Invalid probe worker report: {error}"),
+            Ok(report)
+                if report.protocol_version != PROBE_PROTOCOL_VERSION
+                    || report.protocol_version != request.protocol_version =>
+            {
+                format!(
+                    "Unexpected probe protocol version {} for request version {}",
+                    report.protocol_version, request.protocol_version
+                )
+            }
+            Ok(report) if report.path != request.path => {
+                "Probe worker returned a different asset path".into()
+            }
+            Ok(report) => return report,
+        }
+    };
+    partial.status = ProbeStatus::Error;
+    partial.diagnostics.push(diag(
+        "nara.probe.worker_failed",
+        "error",
+        failure,
         Some(&request.path),
     ));
     partial
@@ -409,7 +429,7 @@ pub fn execute_probe_worker_stdio() -> io::Result<()> {
             "Probe request exceeded maximum input bytes",
             None,
         ));
-        return write_report_bounded(&report, ProbeLimits::DEFAULT.max_report_bytes);
+        return write_report_bounded(report, ProbeLimits::DEFAULT.max_report_bytes);
     }
     let request: ProbeRequest = match serde_json::from_slice(&input) {
         Ok(req) => req,
@@ -422,60 +442,74 @@ pub fn execute_probe_worker_stdio() -> io::Result<()> {
                 format!("Invalid probe request JSON: {error}"),
                 None,
             ));
-            return write_report_bounded(&report, ProbeLimits::DEFAULT.max_report_bytes);
+            return write_report_bounded(report, ProbeLimits::DEFAULT.max_report_bytes);
         }
     };
     let report = probe_asset_in_process(&request);
-    write_report_bounded(&report, request.limits.max_report_bytes)
+    write_report_bounded(report, request.limits.max_report_bytes)
 }
 
-fn write_report_bounded(report: &ProbeReport, max_bytes: usize) -> io::Result<()> {
-    let mut bytes = serde_json::to_vec(report).map_err(io::Error::other)?;
-    if bytes.len() + 1 > max_bytes {
-        let mut trimmed = ProbeReport {
-            protocol_version: PROBE_PROTOCOL_VERSION,
-            status: ProbeStatus::ResourceLimit,
-            path: report.path.clone(),
-            detected_kind: report.detected_kind.clone(),
-            file_bytes: report.file_bytes,
-            closure_bytes: report.closure_bytes,
-            closure_files: report.closure_files,
-            limit_breach: Some(ProbeLimitBreach {
-                kind: ProbeLimitKind::ReportBytes,
-                limit: max_bytes as u64,
-                observed: Some(bytes.len() as u64),
-                detail: format!(
-                    "Probe report size ({} bytes) exceeded {} byte cap",
-                    bytes.len(),
-                    max_bytes
-                ),
-            }),
-            model: None,
-            image: report.image.clone(),
-            audio: report.audio.clone(),
-            sprite_animation: None,
-            animation: None,
-            diagnostics: vec![diag(
-                "nara.probe.resource_limit",
-                "error",
-                "Probe report exceeded output size cap; returning partial summary.",
-                Some(&report.path),
-            )],
-        };
-        if let Some(model) = &report.model {
-            let mut summary = model.clone();
-            summary.skeletons.clear();
-            summary.clips.truncate(16);
-            summary.material_names.truncate(32);
-            summary.companion_uris.truncate(16);
-            trimmed.model = Some(summary);
-        }
-        bytes = serde_json::to_vec(&trimmed).map_err(io::Error::other)?;
-    }
-    bytes.push(b'\n');
+fn write_report_bounded(report: ProbeReport, max_bytes: usize) -> io::Result<()> {
+    let bytes = bounded_report_line(report, max_bytes)?;
     let mut stdout = io::stdout().lock();
     stdout.write_all(&bytes)?;
     stdout.flush()
+}
+
+fn bounded_report_line(mut report: ProbeReport, max_bytes: usize) -> io::Result<Vec<u8>> {
+    fn line(report: &ProbeReport) -> io::Result<Vec<u8>> {
+        let mut bytes = serde_json::to_vec(report).map_err(io::Error::other)?;
+        bytes.push(b'\n');
+        Ok(bytes)
+    }
+    let bytes = line(&report)?;
+    if bytes.len() <= max_bytes {
+        return Ok(bytes);
+    }
+    let observed = bytes.len();
+    drop(bytes);
+    report.status = ProbeStatus::ResourceLimit;
+    report.limit_breach = Some(ProbeLimitBreach {
+        kind: ProbeLimitKind::ReportBytes,
+        limit: max_bytes as u64,
+        observed: Some(observed as u64),
+        detail: format!("Probe report size ({observed} bytes) exceeded {max_bytes} byte cap"),
+    });
+    report.diagnostics = vec![diag(
+        "nara.probe.resource_limit",
+        "error",
+        "Probe report exceeded output size cap; returning partial summary.",
+        Some(&report.path),
+    )];
+    report.sprite_animation = None;
+    report.animation = None;
+    if let Some(model) = &mut report.model {
+        model.skeletons.clear();
+        model.clips.truncate(16);
+        model.material_names.truncate(32);
+        model.companion_uris.truncate(16);
+    }
+    let bytes = line(&report)?;
+    if bytes.len() <= max_bytes {
+        return Ok(bytes);
+    }
+    // Keep the exact path for correlation even when no media facts fit.
+    let mut minimal = empty_report(&report.path, "unknown");
+    minimal.status = ProbeStatus::ResourceLimit;
+    minimal.limit_breach = Some(ProbeLimitBreach {
+        kind: ProbeLimitKind::ReportBytes,
+        limit: max_bytes as u64,
+        observed: Some(observed as u64),
+        detail: "Probe report exceeded output cap".into(),
+    });
+    let bytes = line(&minimal)?;
+    if bytes.len() > max_bytes {
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidInput,
+            "Probe byte cap cannot fit a minimal report",
+        ));
+    }
+    Ok(bytes)
 }
 
 fn project_root(request: &ProbeRequest) -> io::Result<Option<CanonicalPath>> {
@@ -1896,7 +1930,6 @@ fn probe_gltf_or_glb(
                 name,
                 channel_count,
                 sampler_count,
-                duration_secs: duration,
                 duration_seconds: duration,
                 has_root_motion,
                 targeted_nodes: targeted.len(),
@@ -2149,6 +2182,90 @@ fn probe_animation_ron(bytes: &[u8], format: &str, mut report: ProbeReport) -> P
 mod tests {
     use super::*;
     use serde_json::json;
+
+    #[test]
+    fn worker_requires_success_and_matching_protocol_and_path() {
+        #[cfg(unix)]
+        use std::os::unix::process::ExitStatusExt;
+        #[cfg(windows)]
+        use std::os::windows::process::ExitStatusExt;
+        use std::process::ExitStatus;
+
+        let request = ProbeRequest {
+            protocol_version: PROBE_PROTOCOL_VERSION,
+            path: "hero.glb".into(),
+            project_root: None,
+            limits: ProbeLimits::DEFAULT,
+        };
+        let finish = |report: &ProbeReport, status| {
+            finish_probe(
+                &request,
+                empty_report(&request.path, "unknown"),
+                IsolatedRun {
+                    status,
+                    stdout: bounded_report_line(report.clone(), request.limits.max_report_bytes)
+                        .unwrap(),
+                    stderr: vec![],
+                    breach: None,
+                    peak_memory_bytes: None,
+                    cpu_time_ms: None,
+                },
+            )
+        };
+        let success = Some(ExitStatus::default());
+        let mut report = empty_report(&request.path, "glb");
+        assert_eq!(finish(&report, success), report);
+        assert_eq!(finish(&report, None).status, ProbeStatus::Error);
+        assert_eq!(
+            finish(&report, Some(ExitStatus::from_raw(256))).status,
+            ProbeStatus::Error
+        );
+        report.protocol_version += 1;
+        assert_eq!(finish(&report, success).status, ProbeStatus::Error);
+        report.protocol_version = PROBE_PROTOCOL_VERSION;
+        report.path = "other.glb".into();
+        let rejected = finish(&report, success);
+        assert_eq!(rejected.status, ProbeStatus::Error);
+        assert_eq!(rejected.path, request.path);
+    }
+
+    #[test]
+    fn report_budget_counts_the_final_newline_at_every_level() {
+        let mut report = empty_report("hero.glb", "glb");
+        report.model = Some(ProbeModelFacts {
+            material_names: vec!["material".repeat(8); 128],
+            ..Default::default()
+        });
+        let full = serde_json::to_vec(&report).unwrap().len() + 1;
+        let check = |cap| {
+            let bytes = bounded_report_line(report.clone(), cap).unwrap();
+            assert!(bytes.len() <= cap);
+            assert_eq!(bytes.last(), Some(&b'\n'));
+            let parsed: ProbeReport = serde_json::from_slice(&bytes).unwrap();
+            assert_eq!(parsed.path, report.path);
+            (parsed, bytes.len())
+        };
+        assert_eq!(check(full), (report.clone(), full));
+        let (reduced, reduced_len) = check(full - 1);
+        assert_eq!(reduced.status, ProbeStatus::ResourceLimit);
+        assert_eq!(reduced.model.unwrap().material_names.len(), 32);
+        assert_eq!(reduced.limit_breach.unwrap().observed, Some(full as u64));
+        assert!(check(reduced_len).0.model.is_some());
+        let (minimal, _) = check(reduced_len - 1);
+        assert!(minimal.model.is_none());
+        assert_eq!(
+            minimal.limit_breach.unwrap().kind,
+            ProbeLimitKind::ReportBytes
+        );
+        let (_, minimum) = check(400);
+        assert_eq!(check(minimum).1, minimum);
+        for cap in [minimum - 1, 1, 0] {
+            assert_eq!(
+                bounded_report_line(report.clone(), cap).unwrap_err().kind(),
+                io::ErrorKind::InvalidInput
+            );
+        }
+    }
 
     #[test]
     fn probe_capabilities_distinguish_shared_importers_and_external_formats() {
@@ -2476,16 +2593,18 @@ mod tests {
         assert_eq!(rig.rig_convention.as_deref(), Some("mixamo"));
         assert_eq!(rig.matched_humanoid_bones, ["Hips", "Spine"]);
         assert!(rig.missing_core_humanoid_bones.iter().any(|b| b == "Head"));
-        assert_eq!(m.clips[0].duration_secs, 1.25);
+        assert_eq!(m.clips[0].duration_seconds, 1.25);
         assert!(m.clips[0].has_root_motion);
         let fit = m.recommended_placement.as_ref().unwrap();
         assert_eq!(fit.uniform_scale, 0.45);
         assert_eq!(fit.fitted_min[1], 0.);
         let plan = build_asset_plan(&report, None);
         assert_eq!(plan["placement"], json!(fit));
-        let wire = serde_json::to_vec(&report).unwrap();
-        let legacy: nara_dev_protocol::probe::ProbeReport = serde_json::from_slice(&wire).unwrap();
-        assert_eq!(legacy.model.unwrap().clips[0].duration_seconds, 1.25);
+        let wire = serde_json::to_value(&report).unwrap();
+        let clip = &wire["model"]["clips"][0];
+        assert_eq!(clip["duration_seconds"], 1.25);
+        assert!(clip.get("duration_secs").is_none());
+        assert_eq!(serde_json::from_value::<ProbeReport>(wire).unwrap(), report);
         let mut limited = request.clone();
         limited.limits.max_decoded_buffer_bytes = 99;
         assert_eq!(
@@ -2767,7 +2886,7 @@ mod tests {
         let model = report.model.expect("model facts");
         assert_eq!(model.vertex_count, 3);
         assert_eq!(model.clips.len(), 1);
-        assert!((model.clips[0].duration_secs - 1.0).abs() < 1e-4);
+        assert!((model.clips[0].duration_seconds - 1.0).abs() < 1e-4);
         assert!(model.clips[0].has_root_motion);
 
         // Relative request.path against a verbatim project_root must also succeed.

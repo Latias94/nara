@@ -14,8 +14,8 @@ use nara_asset::{
 };
 use nara_core::{
     AssetId, DocumentId, ProjectWorkspaceLayout, UuidIdError,
-    fs::SafeDir,
-    vfs::{DirAssetSource, VfsPath, write_atomic},
+    fs::{CanonicalPath, SafeDir},
+    vfs::{DirAssetSource, VfsPath, reject_link_components_under, write_atomic},
 };
 use nara_manifest::{ManifestReadError, ProjectManifest, is_valid_plugin_id};
 use nara_reflect::{ComponentSchema, ComponentSchemaCatalog};
@@ -828,10 +828,17 @@ impl EditorProject {
 
     pub fn relative_document_path(&self, path: &Path) -> io::Result<VfsPath> {
         let root = self.asset_source()?;
-        within(path, root.root())?;
-        let relative = path
-            .strip_prefix(root.root())
-            .map_err(io::Error::other)?
+        // Check the submitted spelling before resolution can hide a link or traversal.
+        if path
+            .components()
+            .any(|part| part == std::path::Component::ParentDir)
+        {
+            return Err(io::ErrorKind::PermissionDenied.into());
+        }
+        reject_link_components_under(root.root(), path)?;
+        let relative = CanonicalPath::resolve_existing(root.root())?
+            .relative_path(&CanonicalPath::resolve(path)?)
+            .ok_or(io::ErrorKind::PermissionDenied)?
             .iter()
             .map(|part| part.to_str().ok_or(io::ErrorKind::InvalidInput))
             .collect::<Result<Vec<_>, _>>()?
