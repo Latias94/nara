@@ -15,6 +15,10 @@ fn main() -> Result<(), Box<dyn Error>> {
             BuiltinShader::stock("DDGI_RESOLVE", "gi::ddgi_resolve"),
             BuiltinShader {
                 capabilities: BuiltinCapabilities::RayQuery,
+                ..BuiltinShader::stock("SSCS_RT", "gi::sscs_rt")
+            },
+            BuiltinShader {
+                capabilities: BuiltinCapabilities::RayQuery,
                 ..BuiltinShader::stock("DDGI_UPDATE_RT", "gi::ddgi_update_rt")
             },
         ],
