@@ -116,3 +116,49 @@ fn rejects_variable_dimensions_storage_immediates_and_binding_arrays() {
         assert!(error.contains(expected), "{error}");
     }
 }
+
+#[test]
+fn reflect_all_sorts_entries_and_each_reachable_binding_set() {
+    let source = r"
+        @group(2) @binding(0) var<uniform> z: u32;
+        @group(0) @binding(3) var<uniform> y: u32;
+        @group(0) @binding(1) var<uniform> x: u32;
+        @compute @workgroup_size(2) fn second() { _ = z + y + x; }
+        @fragment fn other() {}
+        @compute @workgroup_size(1) fn first() { _ = x; }
+    ";
+    let module = parse_wgsl(source).unwrap();
+    let info = validate_wgsl(&module, source).unwrap();
+    let entries = reflect_all(&module, &info).unwrap();
+    assert_eq!(entries.len(), 2);
+    assert_eq!(entries[0].entry_point, "first");
+    assert_eq!(entries[0].bindings.len(), 1);
+    assert_eq!(entries[1].entry_point, "second");
+    assert_eq!(
+        entries[1]
+            .bindings
+            .iter()
+            .map(|b| (b.group, b.binding))
+            .collect::<Vec<_>>(),
+        [(0, 1), (0, 3), (2, 0)]
+    );
+}
+
+#[test]
+fn reflect_all_requires_at_least_one_compute_entry() {
+    for source in [
+        "@fragment fn other() {}",
+        "@compute @workgroup_size(1) fn run() {}",
+    ] {
+        let module = parse_wgsl(source).unwrap();
+        let info = validate_wgsl(&module, source).unwrap();
+        let entries = reflect_all(&module, &info);
+        if source.starts_with("@compute") {
+            let entries = entries.unwrap();
+            assert_eq!(entries.len(), 1);
+            assert_eq!(entries[0].entry_point, "run");
+        } else {
+            assert!(entries.unwrap_err().contains("@compute"));
+        }
+    }
+}

@@ -777,6 +777,7 @@ fn receipts_resolve_current_feature_adapters_and_reject_version_drift() {
         (LDTK_IMPORTER, cfg!(feature = "2d")),
         (SHADER_2D_IMPORTER, cfg!(feature = "2d")),
         (POST_PROCESS_SHADER_IMPORTER, true),
+        (COMPUTE_SHADER_IMPORTER, true),
     ] {
         let adapter = stock.get(name);
         assert_eq!(adapter.is_some(), enabled, "{name}");
