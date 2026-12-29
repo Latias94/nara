@@ -576,3 +576,394 @@ fn removing_an_implicit_after_cursor_requires_order_context() {
     );
     assert!(compose_keyed_list_patches(&inserts, &remove, &list_shape(), None, None).is_err());
 }
+
+fn mod_record() -> ComponentValue {
+    ComponentValue::map([
+        ("sub_id", ComponentValue::String("m".into())),
+        ("target", ComponentValue::Null),
+    ])
+}
+fn mods_write() -> KeyedListPatch {
+    KeyedListPatch {
+        patch: [(
+            key("a"),
+            [
+                (
+                    "mods".parse().unwrap(),
+                    ComponentValue::List(vec![mod_record()]),
+                ),
+                (
+                    "mods[0].target".parse().unwrap(),
+                    ComponentValue::EntityReference(entity(77)),
+                ),
+            ]
+            .into(),
+        )]
+        .into(),
+        ..Default::default()
+    }
+}
+#[test]
+fn ancestor_descendant_replay_in_all_snapshot_modes() {
+    let a = mods_write();
+    let b = KeyedListPatch {
+        patch: [(
+            key("a"),
+            [("mods[0].target".parse().unwrap(), ComponentValue::Null)].into(),
+        )]
+        .into(),
+        ..Default::default()
+    };
+    let base = list(&["a"]);
+    let shape = list_shape();
+    let expected = b
+        .validate_and_apply(&a.validate_and_apply(&base, &shape).unwrap(), &shape)
+        .unwrap();
+    for (before, after) in [
+        (Some(&base), Some(&expected)),
+        (None, Some(&expected)),
+        (None, None),
+    ] {
+        let patch = compose_keyed_list_patches(&a, &b, &shape, before, after).unwrap();
+        assert_eq!(patch.patch[&key("a")].len(), 1);
+        assert_eq!(patch.validate_and_apply(&base, &shape).unwrap(), expected);
+    }
+}
+
+#[test]
+fn forwarded_variant_field_clears_inherited_descendant() {
+    let schemas = audit_catalog();
+    let mut host = mount_host(&[11]);
+    let addr = "game.Loadout.slots";
+    let path = PrefabOverridePath::parse(addr, &schemas).unwrap();
+    host.entities[1]
+        .prefab
+        .as_mut()
+        .unwrap()
+        .keyed_list_patches
+        .insert(
+            addr.into(),
+            encode_keyed_list_patch(&path, addr, &mods_write(), &schemas, &host.assets).unwrap(),
+        );
+    let mut top = layer(100, 99);
+    let field = PrefabOverridePath::new(
+        [entity(11)],
+        loadout_component(),
+        r#"slots[key="a"].mods[0].target"#.parse().unwrap(),
+    )
+    .unwrap();
+    top.variant.as_mut().unwrap().overrides.insert(
+        field.canonical_key(&schemas),
+        encode_override_value(&field, &ComponentValue::Null, &schemas, &host.assets).unwrap(),
+    );
+    let doc =
+        resolve_prefab_variant_chain(asset(100), &top, &schemas, |_| Ok::<_, &str>(host.clone()))
+            .unwrap();
+    let raw = &doc
+        .entities
+        .iter()
+        .find(|e| e.id == entity(11))
+        .unwrap()
+        .prefab
+        .as_ref()
+        .unwrap()
+        .keyed_list_patches[addr];
+    let (_, patch) = decode_keyed_list_patch(&path, addr, raw, &schemas, &doc.assets).unwrap();
+    assert_eq!(patch.patch[&key("a")].len(), 1);
+    assert_eq!(
+        patch.patch[&key("a")][&ComponentFieldPath::from_fields(["mods"])],
+        ComponentValue::List(vec![mod_record()])
+    );
+}
+
+#[test]
+fn standalone_nested_insert_survives_outer_reorder_and_matches_expansion() {
+    let schemas = audit_catalog();
+    let inner = doc_with_slots(1, 1, vec![slot("a", "a", 1), slot("b", "b", 1)]);
+    let mut host = mount_host(&[11]);
+    let addr = r#"game.Loadout.slots[key="a"].mods"#;
+    let path = PrefabOverridePath::parse(addr, &schemas).unwrap();
+    let patch = KeyedListPatch {
+        insert: vec![KeyedListInsert {
+            anchor: InsertAnchor::End,
+            value: mod_record(),
+        }],
+        ..Default::default()
+    };
+    host.entities[1]
+        .prefab
+        .as_mut()
+        .unwrap()
+        .keyed_list_patches
+        .insert(
+            addr.into(),
+            encode_keyed_list_patch(&path, addr, &patch, &schemas, &host.assets).unwrap(),
+        );
+    let mut top = layer(100, 99);
+    let outer = PrefabOverridePath::new(
+        [entity(11)],
+        loadout_component(),
+        ComponentFieldPath::from_fields(["slots"]),
+    )
+    .unwrap();
+    let address = outer.canonical_key(&schemas);
+    let raw = encode_keyed_list_patch(
+        &outer,
+        &address,
+        &movement("b", InsertAnchor::Start),
+        &schemas,
+        &host.assets,
+    )
+    .unwrap();
+    top.variant
+        .as_mut()
+        .unwrap()
+        .keyed_list_patches
+        .insert(address, raw);
+    let load = |id| {
+        if id == asset(99) {
+            Ok(host.clone())
+        } else if id == asset(1) {
+            Ok(inner.clone())
+        } else if id == asset(100) {
+            Ok(top.clone())
+        } else {
+            Err("missing")
+        }
+    };
+    assert!(
+        resolve_prefab_variant_chain(asset(100), &top, &schemas, |id| if id == asset(99) {
+            Ok(host.clone())
+        } else {
+            Err("missing")
+        })
+        .is_err()
+    );
+    let doc = resolve_prefab_variant_chain(asset(100), &top, &schemas, load).unwrap();
+    let standalone = expand_prefabs(&doc, &schemas, load).unwrap();
+    let mut wrapper = mount_host(&[12]);
+    wrapper.entities[1].prefab = Some(PrefabInstance::new(asset(100)));
+    let layered = expand_prefabs(&wrapper, &schemas, load).unwrap();
+    let a = standalone.resolve_target(entity(11), &[]).unwrap();
+    let b = layered.resolve_target(entity(12), &[entity(11)]).unwrap();
+    assert_eq!(a.components, b.components);
+    assert_eq!(
+        a.components[&loadout_component()]
+            .value()
+            .unwrap()
+            .read_path(&"slots[1].mods".parse().unwrap())
+            .unwrap(),
+        ComponentValue::List(vec![mod_record()])
+    );
+}
+
+#[test]
+fn unknown_base_index_and_key_aliases_have_independent_choices() {
+    let schemas = audit_catalog();
+    let mut row = slot("a", "a", 1);
+    row.set_path(
+        &ComponentFieldPath::from_fields(["mods"]),
+        ComponentValue::List(vec![mod_record()]),
+    )
+    .unwrap();
+    let base = doc_with_slots(1, 1, vec![row]);
+    let addr = "game.Loadout.slots";
+    let path = PrefabOverridePath::parse(addr, &schemas).unwrap();
+    let mut patch = mods_write();
+    let fields = patch.patch.get_mut(&key("a")).unwrap();
+    fields.remove(&ComponentFieldPath::from_fields(["mods"]));
+    fields.insert(
+        r#"mods[key="m"].target"#.parse().unwrap(),
+        ComponentValue::Null,
+    );
+    let mut variant = PrefabVariant::new(asset(1));
+    variant.keyed_list_patches.insert(
+        addr.into(),
+        encode_keyed_list_patch(&path, addr, &patch, &schemas, &base.assets).unwrap(),
+    );
+    let report = reconcile_prefab_variant(doc_id(2), &base, &variant, &schemas, &base.assets);
+    let choices: BTreeMap<_, _> = report
+        .conflicts()
+        .map(|c| {
+            assert_eq!(c.reason, PrefabConflictReason::UnknownBase);
+            (
+                c.resolution_key(),
+                if c.override_value == Some(ComponentValue::EntityReference(entity(77))) {
+                    PrefabConflictResolution::KeepLocal
+                } else {
+                    PrefabConflictResolution::TakeIncoming
+                },
+            )
+        })
+        .collect();
+    assert_eq!(choices.len(), 2);
+    let paths: Vec<_> = report.conflicts().map(|c| &c.path).collect();
+    assert_eq!(paths[0], paths[1]);
+    apply_reconcile_to_variant(
+        doc_id(2),
+        &base,
+        &mut variant,
+        &schemas,
+        &base.assets,
+        &choices,
+    )
+    .unwrap();
+    let (_, result) = decode_keyed_list_patch(
+        &path,
+        addr,
+        &variant.keyed_list_patches[addr],
+        &schemas,
+        &base.assets,
+    )
+    .unwrap();
+    assert_eq!(result.op_count(), 1);
+    assert_eq!(
+        result.patch[&key("a")][&"mods[0].target".parse().unwrap()],
+        ComponentValue::EntityReference(entity(77))
+    );
+}
+
+#[test]
+fn same_layer_rename_rejects_final_namespace_overlap() {
+    let schemas = audit_catalog();
+    let inner = doc_with_slots(1, 1, vec![slot("a", "a", 1), slot("b", "b", 1)]);
+    let mut host = mount_host(&[11]);
+    let mount = host.entities[1].prefab.as_mut().unwrap();
+    for (field, value) in [
+        ("[0].slot_id", r#""b""#),
+        ("[1].slot_id", r#""a""#),
+        ("[1].damage", "30"),
+        (r#"[key="a"].damage"#, "40"),
+    ] {
+        mount.overrides.insert(
+            format!("game.Loadout.slots{field}"),
+            RawRon::from_ron(value).unwrap(),
+        );
+    }
+    let err = expand_prefabs(&host, &schemas, |_| Ok::<_, &str>(inner.clone())).unwrap_err();
+    assert!(format!("{err:?}").contains("OverlappingField"), "{err:?}");
+}
+
+#[test]
+fn identical_incoming_insert_keeps_local_start() {
+    let old = list(&["a", "b"]);
+    let shape = list_shape();
+    let new = insertion("x", InsertAnchor::End)
+        .validate_and_apply(&old, &shape)
+        .unwrap();
+    let local = insertion("x", InsertAnchor::Start);
+    let result = reconcile_keyed_list_patch(
+        entity(1),
+        &loadout_component(),
+        &ComponentFieldPath::from_fields(["slots"]),
+        &shape,
+        Some(&old),
+        &new,
+        &local,
+    );
+    assert!(!result.report.has_conflicts());
+    assert_eq!(
+        result
+            .merged_patch
+            .validate_and_apply(&new, &shape)
+            .unwrap(),
+        local.validate_and_apply(&old, &shape).unwrap()
+    );
+}
+
+#[test]
+fn unknown_base_rejects_duplicate_operations_and_bounds_payloads() {
+    let schemas = audit_catalog();
+    let addr = "game.Loadout.slots";
+    let path = PrefabOverridePath::parse(addr, &schemas).unwrap();
+    let assets = BTreeMap::new();
+    let mut raw = encode_keyed_list_patch(
+        &path,
+        addr,
+        &insertion("x", InsertAnchor::Start),
+        &schemas,
+        &assets,
+    )
+    .unwrap();
+    raw.insert
+        .resize(MAX_KEYED_LIST_PATCH_OPS, raw.insert[0].clone());
+    let decode = |r: &RawKeyedListPatch| decode_keyed_list_patch(&path, addr, r, &schemas, &assets);
+    assert!(
+        matches!(decode(&raw),Err(PrefabOverrideError::KeyedListPatch(_,e)) if matches!(*e,KeyedListPatchError::DuplicateInsertKey{..}))
+    );
+    let big = "p".repeat(1024 * 1024);
+    let doc = doc_with_slots(1, 1, vec![slot("x", &big, 1)]);
+    let mut variant = PrefabVariant::new(asset(1));
+    variant.keyed_list_patches.insert(addr.into(), raw.clone());
+    let report = reconcile_prefab_variant(doc_id(3), &doc, &variant, &schemas, &assets);
+    assert_eq!(report.conflicts().count(), 1);
+    assert_eq!(
+        report.conflicts().next().unwrap().reason,
+        PrefabConflictReason::IncompatibleValueShape
+    );
+    raw.insert.clear();
+    raw.reorder = vec![movement("x", InsertAnchor::Start).reorder[0].clone(); 2];
+    assert!(decode(&raw).is_err());
+    raw.reorder.pop();
+    raw.remove.insert(key("x"));
+    assert!(decode(&raw).is_err());
+
+    let base = ComponentValue::List((0..8).map(|i| slot(&i.to_string(), &big, 1)).collect());
+    let patch = KeyedListPatch {
+        remove: (0..8).map(|i| key(&i.to_string())).collect(),
+        ..Default::default()
+    };
+    let result = reconcile_keyed_list_patch(
+        entity(1),
+        &loadout_component(),
+        path.field(),
+        &list_shape(),
+        None,
+        &base,
+        &patch,
+    );
+    assert_eq!(result.report.conflicts().count(), 8);
+    assert!(
+        (1..=4).contains(
+            &result
+                .report
+                .conflicts()
+                .filter(|c| c.new_base.is_some())
+                .count()
+        )
+    );
+}
+
+#[test]
+fn shared_insert_preserves_after_cursor_across_unrelated_conflict() {
+    let shape = list_shape();
+    let old = list(&["a", "b", "c"]);
+    let mut local = insertion("x", InsertAnchor::After(key("a")));
+    local
+        .insert
+        .extend(insertion("y", InsertAnchor::After(key("a"))).insert);
+    local.remove.insert(key("c"));
+    let incoming = ComponentValue::List(vec![
+        slot("a", "a", 1),
+        slot("b", "b", 1),
+        slot("c", "edited", 3),
+        slot("x", "x", 2),
+    ]);
+    let result = reconcile_keyed_list_patch(
+        entity(1),
+        &loadout_component(),
+        &ComponentFieldPath::from_fields(["slots"]),
+        &shape,
+        Some(&old),
+        &incoming,
+        &local,
+    );
+    assert_eq!(result.report.conflicts().count(), 1);
+    assert_eq!(
+        result
+            .merged_patch
+            .validate_and_apply(&incoming, &shape)
+            .unwrap(),
+        local.validate_and_apply(&old, &shape).unwrap()
+    );
+}

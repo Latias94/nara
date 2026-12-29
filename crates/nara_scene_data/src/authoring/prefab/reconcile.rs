@@ -139,6 +139,7 @@ pub struct PrefabConflictKey {
     component: ComponentTypeId,
     field: Option<ComponentFieldPath>,
     kind: EditKind,
+    operation_path: Option<ComponentFieldPath>,
     invalid_address: Option<String>,
 }
 
@@ -155,6 +156,7 @@ impl PrefabThreeWayConflict {
                 component: self.component.clone(),
                 field: self.path.clone(),
                 kind: self.kind,
+                operation_path: None,
                 invalid_address: None,
             })
     }

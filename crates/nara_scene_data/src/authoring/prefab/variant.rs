@@ -503,6 +503,52 @@ fn resolve_with_stack<E: Display>(
                 &mut variant_field_layers,
                 &mut deferred_overrides,
                 materialize_forwarded,
+                &mut |asset, path| {
+                    let mut nested = stack.clone();
+                    if nested
+                        .edges
+                        .iter()
+                        .filter(|e| e.kind == PrefabEdgeKind::Mount)
+                        .count()
+                        >= super::MAX_PREFAB_DEPTH
+                    {
+                        return None;
+                    }
+                    nested
+                        .check_edge(current_asset, asset, PrefabEdgeKind::Mount)
+                        .ok()?;
+                    nested.push_edge(PrefabGraphEdge {
+                        from: current_asset,
+                        to: asset,
+                        kind: PrefabEdgeKind::Mount,
+                    });
+                    let source = resolve_with_stack(
+                        asset,
+                        schemas,
+                        mode,
+                        options,
+                        &nested,
+                        true,
+                        raw_documents,
+                        load,
+                        on_dependency,
+                    )
+                    .ok()?;
+                    let target = match path.child_path() {
+                        [] => source.root,
+                        [id] => *id,
+                        _ => return None,
+                    };
+                    let row = source.document.entities.iter().find(|e| e.id == target)?;
+                    row.components
+                        .get(path.component())?
+                        .value()?
+                        .read_path_with_schema(
+                            path.field(),
+                            find_schema(schemas, path.component())?,
+                        )
+                        .ok()
+                },
             )
             .map_err(|e| PrefabError::Variant(Box::new(e)))?;
     }
@@ -607,6 +653,8 @@ pub fn resolve_prefab_variant_chain<E: Display>(
     Ok(Rc::unwrap_or_clone(resolved.document))
 }
 
+type MountedValue<'a> = dyn FnMut(AssetId, &PrefabOverridePath) -> Option<ComponentValue> + 'a;
+
 enum VariantEditTarget {
     Direct {
         row_index: usize,
@@ -637,6 +685,7 @@ impl PrefabVariant {
         >,
         deferred_overrides: &mut Vec<VariantDeferredOverride>,
         materialize_forwarded_into_doc: bool,
+        mounted_value: &mut MountedValue<'_>,
     ) -> Result<(), PrefabVariantError> {
         let mut children = BTreeMap::<_, Vec<_>>::new();
         let mut inherited = BTreeSet::new();
@@ -689,6 +738,7 @@ impl PrefabVariant {
             variant_field_layers,
             deferred_overrides,
             materialize_forwarded_into_doc,
+            mounted_value,
         )?;
         for child in &self.added_children {
             declaring_assets.insert(child.id, layer_asset);
@@ -797,6 +847,7 @@ impl PrefabVariant {
         >,
         deferred_overrides: &mut Vec<VariantDeferredOverride>,
         materialize_forwarded_into_doc: bool,
+        mounted_value: &mut MountedValue<'_>,
     ) -> Result<(), PrefabVariantError> {
         type ForwardedMountMaps = BTreeMap<
             (usize, EntityUuid),
@@ -908,6 +959,7 @@ impl PrefabVariant {
                         &keyed_list_patches,
                         schemas,
                         &doc.assets,
+                        mounted_value,
                     )?;
                 }
             } else {
@@ -975,6 +1027,7 @@ fn materialize_forwarded_edits(
     keyed_list_patches: &BTreeMap<String, RawKeyedListPatch>,
     schemas: &ComponentSchemaCatalog,
     assets: &BTreeMap<String, SceneAssetRecord>,
+    mounted_value: &mut MountedValue<'_>,
 ) -> Result<(), PrefabVariantError> {
     // 1. Materialize scalar/field overrides cleanly, respecting prefix overlaps, ancestor folding,
     //    and existing keyed_list_patches on the base mount.
@@ -1163,6 +1216,48 @@ fn materialize_forwarded_edits(
                 continue;
             }
 
+            // Replay inherited descendant patches in the mounted namespace. Feed their
+            // results into the same keyed field composer as ordinary child overrides.
+            let overlaps: Vec<_> = mount
+                .keyed_list_patches
+                .keys()
+                .filter_map(|addr| {
+                    let pp = PrefabOverridePath::parse(addr, schemas).ok()?;
+                    (pp != *sp && same_target_and_overlap(sp, &pp)).then(|| (addr.clone(), pp))
+                })
+                .collect();
+            for (addr, pp) in overlaps {
+                let conflict = || {
+                    invalid(PrefabOverrideError::OverlappingKeyedListPatch {
+                        patch: sub_addr.clone(),
+                        override_address: addr.clone(),
+                    })
+                };
+                let Some([ComponentFieldPathSegment::Key(_), ..]) =
+                    pp.field().segments().strip_prefix(sp.field().segments())
+                else {
+                    return Err(conflict());
+                };
+                let base = mounted_value(mount.asset, &pp).ok_or_else(conflict)?;
+                let (shape, patch) = decode_keyed_list_patch(
+                    &pp,
+                    &addr,
+                    &mount.keyed_list_patches[&addr],
+                    schemas,
+                    assets,
+                )
+                .map_err(invalid)?;
+                let result = patch.validate_and_apply(&base, &shape).map_err(|e| {
+                    invalid(PrefabOverrideError::KeyedListPatch(
+                        addr.clone(),
+                        Box::new(e),
+                    ))
+                })?;
+                let raw = encode_override_value(&pp, &result, schemas, assets).map_err(invalid)?;
+                mount.keyed_list_patches.remove(&addr);
+                mount.overrides.insert(addr, raw);
+            }
+
             // Absorb any strict child overrides under `sp` from `mount.overrides` into a seed patch.
             let mut seed_patch = KeyedListPatch::default();
             let child_ovs: Vec<(
@@ -1229,22 +1324,6 @@ fn materialize_forwarded_edits(
             } else {
                 KeyedListPatch::default()
             };
-
-            // Remove any other overlapping patches on different sub/super paths.
-            let rm_patches: Vec<String> = mount
-                .keyed_list_patches
-                .keys()
-                .filter(|addr| {
-                    PrefabOverridePath::parse(addr, schemas)
-                        .ok()
-                        .is_some_and(|pp| same_target_and_overlap(sp, &pp))
-                })
-                .cloned()
-                .collect();
-            for k in rm_patches {
-                mount.keyed_list_patches.remove(&k);
-                mount.override_baselines.remove(&k);
-            }
 
             if !seed_patch.is_empty() {
                 base_patch =

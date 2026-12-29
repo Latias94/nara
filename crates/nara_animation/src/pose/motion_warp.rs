@@ -111,10 +111,23 @@ pub(super) fn solve(
                 authored_ws,
             )
         {
-            let delta = parent
-                .inverse()
-                .transform_vector3(warped_ws.translation.as_dvec3());
-            let warped_local_t = (local.translation.as_dvec3() + delta).as_vec3();
+            // Match the solver's smoothstep, retaining the world correction in f64
+            // through the inverse parent transform and local addition.
+            let config = &warp.root_config;
+            let window = config.window;
+            let t = ((f64::from(warp.current_time) - f64::from(window.start))
+                / (f64::from(window.end) - f64::from(window.start)))
+            .clamp(0.0, 1.0);
+            let phase = t * t * (3.0 - 2.0 * t);
+            let goal = config.target.position_ws.as_dvec3();
+            let end = config.authored_end.translation.as_dvec3();
+            let sample = local.translation.as_dvec3();
+            let warped_local_t = if phase == 1.0 && parent.transform_point3(sample) == end {
+                parent.inverse().transform_point3(goal)
+            } else {
+                sample + parent.inverse().transform_vector3((goal - end) * phase)
+            }
+            .as_vec3();
             let parent_rot =
                 socket::extract_rotation(parent.as_affine3a()).unwrap_or(Quat::IDENTITY);
             let warped_local_r = if warped_ws.rotation == Quat::IDENTITY {

@@ -64,7 +64,26 @@ fn slot_item_shape() -> ComponentValueShape {
         "damage",
         ComponentValueShape::scalar(ComponentValueKind::U64),
     );
-    ComponentValueShape::record_members([id_member, name_member, dmg_member])
+    let mut sub_key = ComponentShapeMember::new(
+        "sub_id",
+        ComponentValueShape::scalar(ComponentValueKind::String),
+    );
+    sub_key.id = Some(ComponentFieldId::new("sub_id"));
+    let mut mods = ComponentShapeMember::new(
+        "mods",
+        ComponentValueShape::keyed_list(
+            ComponentValueShape::record_members([
+                sub_key,
+                ComponentShapeMember::new(
+                    "target",
+                    ComponentValueShape::optional(ComponentValueShape::EntityRef),
+                ),
+            ]),
+            ComponentFieldId::new("sub_id"),
+        ),
+    );
+    mods.default_value = Some(ComponentValue::List(vec![]));
+    ComponentValueShape::record_members([id_member, name_member, dmg_member, mods])
 }
 
 fn slot(id: &str, name: &str, dmg: u64) -> ComponentValue {
@@ -72,6 +91,7 @@ fn slot(id: &str, name: &str, dmg: u64) -> ComponentValue {
         ("slot_id", ComponentValue::String(id.into())),
         ("name", ComponentValue::String(name.into())),
         ("damage", ComponentValue::U64(dmg)),
+        ("mods", ComponentValue::List(vec![])),
     ])
 }
 
@@ -92,6 +112,7 @@ fn audit_registry() -> EditorRegistry {
                 ComponentCapability::Scene,
                 ComponentCapability::Inspect,
                 ComponentCapability::Edit,
+                ComponentCapability::EntityRef,
             ]),
             ComponentFieldSchema::optional(
                 ComponentFieldId::new("opt_slots"),
@@ -106,6 +127,7 @@ fn audit_registry() -> EditorRegistry {
                 ComponentCapability::Scene,
                 ComponentCapability::Inspect,
                 ComponentCapability::Edit,
+                ComponentCapability::EntityRef,
             ]),
             ComponentFieldSchema::required(
                 ComponentFieldId::new("flags"),
@@ -1792,4 +1814,48 @@ fn keyed_list_mount_references_relocate_in_two_instances_after_a_sibling_edit() 
         }
         assert_eq!(targets.len(), 2);
     }
+}
+
+#[test]
+fn inspector_clears_nested_target_after_ancestor_and_descendant_writes() {
+    let mut session = mounted_loadout_session();
+    let key = ComponentPropertyKey::String("a".into());
+    let slots = ComponentFieldPath::from_fields(["slots"]);
+    let mods = ComponentValue::List(vec![ComponentValue::map([
+        ("sub_id", ComponentValue::String("m".into())),
+        ("target", ComponentValue::Null),
+    ])]);
+    let target: ComponentFieldPath = "mods[0].target".parse().unwrap();
+    let patch = KeyedListPatch {
+        patch: [(
+            key.clone(),
+            [
+                (ComponentFieldPath::from_fields(["mods"]), mods.clone()),
+                (target.clone(), ComponentValue::EntityReference(ent(11))),
+            ]
+            .into(),
+        )]
+        .into(),
+        ..Default::default()
+    };
+    session
+        .apply(EditorCommand::PatchField {
+            entities: vec![ent(11)],
+            component: loadout_comp(),
+            path: slots.clone(),
+            patch: InspectorPatch::KeyedList(patch),
+        })
+        .unwrap();
+    let model = InspectorModel::for_session_targets(&session, &[ent(11)]);
+    let command = model
+        .edit_keyed_list_item_field(&loadout_comp(), &slots, key, &target, ComponentValue::Null)
+        .unwrap();
+    session.apply(command).unwrap();
+    let value = session.preview_scene().entities[0].components[&loadout_comp()]
+        .value()
+        .unwrap();
+    assert_eq!(
+        value.read_path(&"slots[0].mods".parse().unwrap()).unwrap(),
+        mods
+    );
 }

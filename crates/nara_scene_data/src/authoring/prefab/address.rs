@@ -292,15 +292,15 @@ pub fn decode_keyed_list_patch(
         }
         patch.insert(target_key.clone(), fields);
     }
-    Ok((
-        list_shape,
-        KeyedListPatch {
-            remove: raw.remove.clone(),
-            insert,
-            reorder: raw.reorder.clone(),
-            patch,
-        },
-    ))
+    let decoded = KeyedListPatch {
+        remove: raw.remove.clone(),
+        insert,
+        reorder: raw.reorder.clone(),
+        patch,
+    };
+    keyed_list::validate_structure(&decoded, &list_shape)
+        .map_err(|err| PrefabOverrideError::KeyedListPatch(address.to_owned(), Box::new(err)))?;
+    Ok((list_shape, decoded))
 }
 
 /// Encode one validated [`KeyedListPatch`] into its compact sparse wire form.

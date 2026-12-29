@@ -66,12 +66,14 @@ fn fixed_events(life: &TweenLife) -> impl Iterator<Item = Cancellation> + '_ {
 macro_rules! run_checkpoint {
     ($($field:ident).+) => {
         fn fixed(&self) -> bool {
-            self.clock == SimClock::Fixed || fixed_events(&self.$($field).+).next().is_some()
+            self.$($field).+.clock(self.clock) == SimClock::Fixed || fixed_events(&self.$($field).+).next().is_some()
         }
 
         fn same_fixed_state(&self, saved: &Self) -> bool {
-            if self.clock != SimClock::Fixed || saved.clock != SimClock::Fixed {
-                return self.clock != SimClock::Fixed && saved.clock != SimClock::Fixed
+            let live_fixed = self.$($field).+.clock(self.clock) == SimClock::Fixed;
+            let saved_fixed = saved.$($field).+.clock(saved.clock) == SimClock::Fixed;
+            if !live_fixed || !saved_fixed {
+                return live_fixed == saved_fixed
                     && fixed_events(&self.$($field).+).eq(fixed_events(&saved.$($field).+));
             }
             if self.$($field).+.cancellations == saved.$($field).+.cancellations {
@@ -88,10 +90,10 @@ macro_rules! run_checkpoint {
             let mut events = std::mem::take(&mut self.$($field).+.cancellations);
             events.retain(|c| c.1 != SimClock::Fixed);
             events.extend(fixed_events(&saved.$($field).+));
-            if saved.clock == SimClock::Fixed {
+            if saved.$($field).+.clock(saved.clock) == SimClock::Fixed {
                 self.clone_from(saved);
-            } else if self.clock == SimClock::Fixed {
-                self.clock = saved.clock;
+            } else if self.$($field).+.clock(self.clock) == SimClock::Fixed {
+                self.clock = saved.$($field).+.clock(saved.clock);
                 self.$($field).+.ended = true;
                 self.$($field).+.id = None;
             }
@@ -101,7 +103,8 @@ macro_rules! run_checkpoint {
         fn restore_missing(&self) -> Option<Self> {
             let mut restored = self.clone();
             restored.$($field).+.cancellations.retain(|c| c.1 == SimClock::Fixed);
-            if self.clock != SimClock::Fixed {
+            if self.$($field).+.clock(self.clock) != SimClock::Fixed {
+                restored.clock = self.$($field).+.clock(self.clock);
                 restored.$($field).+.ended = true;
                 restored.$($field).+.id = None;
             }
@@ -110,7 +113,7 @@ macro_rules! run_checkpoint {
 
         fn prune(&mut self) -> bool {
             self.$($field).+.cancellations.retain(|c| c.1 != SimClock::Fixed);
-            if self.clock != SimClock::Fixed {
+            if self.$($field).+.clock(self.clock) != SimClock::Fixed {
                 return true;
             }
             if self.$($field).+.cancellations.is_empty() {
@@ -125,7 +128,7 @@ macro_rules! run_checkpoint {
 }
 
 fn encode_run(clock: SimClock, life: &TweenLife, out: &mut FixedBytes<'_>) -> bool {
-    let fixed = clock == SimClock::Fixed;
+    let fixed = life.clock(clock) == SimClock::Fixed;
     out.flag(fixed);
     if !fixed {
         for event in fixed_events(life) {
@@ -210,8 +213,8 @@ impl FixedCheckpoint for Tweens {
             .enumerate()
             .filter(|(_, s)| s.core.clock == SimClock::Fixed)
         {
-            if slot.name.is_some() {
-                self.slots.retain(|live| live.name != slot.name);
+            if let Some(name) = &slot.name {
+                self.remove_named(name);
             }
             self.slots.insert(index.min(self.slots.len()), slot.clone());
         }
@@ -257,12 +260,13 @@ impl FixedCheckpoint for Tweens {
                 FixedRestorePhase::Finalize => {
                     // Removing abandoned tweens can enqueue cancellations through ECS hooks.
                     let mut live = world.resource_mut::<DiscardedTweens>();
-                    live.0.retain(|(_, (_, clock))| *clock != SimClock::Fixed);
+                    live.0
+                        .retain(|(_, _, (_, clock))| *clock != SimClock::Fixed);
                     live.0.extend(
                         discarded
                             .0
                             .iter()
-                            .filter(|(_, (_, clock))| *clock == SimClock::Fixed)
+                            .filter(|(_, _, (_, clock))| *clock == SimClock::Fixed)
                             .copied(),
                     );
                 }
@@ -277,10 +281,10 @@ impl FixedCheckpoint for Tweens {
             .0
             .iter()
             .copied()
-            .filter(|(_, c)| c.1 == SimClock::Fixed)
+            .filter(|(_, _, c)| c.1 == SimClock::Fixed)
             .collect();
-        pending.sort_unstable_by_key(|&(e, (id, _))| (out.order(e), id.1));
-        for (e, c) in pending {
+        pending.sort_unstable_by_key(|&(key, _, (id, _))| (key, id.1));
+        for (_, e, c) in pending {
             out.flag(true);
             out.entity(e);
             cancellation(out, c);

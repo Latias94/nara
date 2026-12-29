@@ -53,7 +53,7 @@ impl<'a> Evaluation<'a, '_> {
             let next = match requested.take() {
                 Some(request) => Some(request),
                 None => self
-                    .transition(slot, machine, &state, remaining.len(), allow_immediate)?
+                    .transition(slot, machine, &state, remaining, allow_immediate)?
                     .map(|(delay, rule)| {
                         (
                             delay,
@@ -286,7 +286,7 @@ impl<'a> Evaluation<'a, '_> {
         slot: usize,
         machine: &'a Machine,
         state: &MachineState,
-        step: Duration,
+        span: Span,
         allow_immediate: bool,
     ) -> Result<Option<(Duration, &'a Transition)>, EvalError> {
         let mut earliest = None;
@@ -326,20 +326,14 @@ impl<'a> Evaluation<'a, '_> {
                     let period = match duration {
                         Some(duration) => duration,
                         None => {
-                            // Once elected, the group period drives every follower's exit gate.
-                            let group = self.slot_sync_group(state_node).map(|b| &b.group);
-                            let period = group
-                                .and_then(|name| self.scratch.sync_group_plans.get(name))
-                                .filter(|_| !self.planning)
-                                .map(|p| p.period)
-                                .or_else(|| {
-                                    group
-                                        .and_then(|name| self.scratch.sync_groups.get(name))
-                                        .map(|s| s.leader_period)
-                                })
+                            let prior = self
+                                .slot_sync_group(state_node)
+                                .filter(|b| b.role == crate::graph::SyncGroupRole::Follower)
+                                .and_then(|b| self.scratch.sync_groups.get(&b.group))
+                                .map(|s| s.leader_period)
                                 .filter(|p| !p.is_zero());
-                            let resolved = if period.is_some() {
-                                period
+                            let resolved = if prior.is_some() {
+                                prior
                             } else {
                                 self.cycle_duration(state_node)?
                             };
@@ -349,11 +343,15 @@ impl<'a> Evaluation<'a, '_> {
                     let Some(period) = period else { continue };
                     let time = f64::from(time);
                     if phase_clock {
-                        let Ok(delay) = Duration::try_from_secs_f64(
-                            period.as_secs_f64() * (time - state.cycles),
-                        ) else {
-                            continue;
+                        let left = time - state.cycles;
+                        let delay = match self
+                            .slot_sync_group(state_node)
+                            .and_then(|b| self.scratch.sync_group_plans.get(&b.group))
+                        {
+                            Some(plan) => plan.exit_delay(span, left, period),
+                            None => Duration::try_from_secs_f64(period.as_secs_f64() * left).ok(),
                         };
+                        let Some(delay) = delay else { continue };
                         delay.max(Duration::from_nanos(1))
                     } else {
                         let Ok(exit) = Duration::try_from_secs_f64(period.as_secs_f64() * time)
@@ -366,7 +364,7 @@ impl<'a> Evaluation<'a, '_> {
                 _ if allow_immediate => Duration::ZERO,
                 _ => continue,
             };
-            if delay <= step && earliest.is_none_or(|(previous, _)| delay < previous) {
+            if delay <= span.len() && earliest.is_none_or(|(previous, _)| delay < previous) {
                 earliest = Some((delay, rule));
                 if delay.is_zero() {
                     break;

@@ -72,7 +72,7 @@ pub(super) fn simulate(
     let first_frame = cached.anchor.is_none();
     if teleported {
         cached.state.reset();
-    } else if !first_frame && frame_shift != Vec3::ZERO {
+    } else if !restoring && !first_frame && frame_shift != Vec3::ZERO {
         // Translate particle history into the new anchor-relative origin preserving world inertia.
         cached.state.shift_origin(&cached.config, frame_shift);
     }
@@ -87,10 +87,8 @@ pub(super) fn simulate(
     });
     cached.pose.refresh_all(&cached.skeleton);
     if restoring {
-        // Particle history has already moved into the corrected anchor frame.
-        // Move the predicted input by exactly that amount before measuring the
-        // correction. Full compensation transports both samples without a kick.
-        cached.predicted.shift_origin(frame_shift);
+        // Both poses and both particle samples are anchor-relative. Full compensation
+        // transports between those frames directly, even across very large corrections.
         cached.state.compensate_rollback_shift(
             &cached.skeleton,
             &cached.config,
@@ -108,7 +106,7 @@ pub(super) fn simulate(
         if !frame.colliders.is_empty() {
             let reach = Bounds::chain(position, max_chain_reach * 2.0, spring.radius);
             for &(_, c) in frame.colliders {
-                if reach.intersects(c.bounds) {
+                if !max_chain_reach.is_finite() || reach.intersects(c.bounds) {
                     work.colliders.push(c.to_external(position));
                 }
             }

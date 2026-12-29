@@ -4709,3 +4709,212 @@ fn t09_skeletal_residual_targets_nonzero_dfs_and_selective_sync_keeps_parent() {
         }
     }
 }
+
+#[test]
+fn sync_group_delayed_activation_uses_exact_fractional_anchor_for_root_motion() {
+    let mut app = build_app();
+    let world = app.world_mut().unwrap();
+    let period = Duration::from_nanos(95_703_125);
+    let idle = add_asset(
+        world,
+        linear_vec3_clip(period, PropertyPlaybackMode::Loop, Vec3::ZERO, Vec3::ZERO),
+    )
+    .unwrap();
+    let moving = add_asset(
+        world,
+        linear_vec3_clip(period, PropertyPlaybackMode::Loop, Vec3::ZERO, Vec3::X),
+    )
+    .unwrap();
+    let machine = AnimationNode::StateMachine(StateMachineNode {
+        initial: 0,
+        states: vec![
+            AnimationState::new("idle", ClipNode::new(idle).into()),
+            AnimationState::new("walk", ClipNode::new(moving).into()),
+        ],
+        aliases: vec![],
+        transitions: vec![StateTransition {
+            from: TransitionSource::State(0),
+            to: 1,
+            conditions: vec![],
+            exit_time: Some(1.),
+            crossfade: Duration::ZERO,
+        }],
+    });
+    let graph = AnimationGraph::new(machine, [])
+        .unwrap()
+        .with_state_sync_group(&[], "walk", "motion", SyncGroupRole::Auto)
+        .unwrap();
+    let handle = add_asset(world, graph).unwrap();
+    let e = world
+        .spawn((
+            Transform::IDENTITY,
+            AnimationGraphPlayer::new(handle),
+            RootMotion3d::new(None),
+        ))
+        .id();
+    let tick = Duration::from_millis(100);
+    app.step_fixed_simulation(tick).unwrap();
+    let player = app.world().get::<AnimationGraphPlayer>(e).unwrap();
+    assert_eq!(player.current_state(), Some("walk"), "{:?}", player.error());
+    let expected = (tick - period).as_secs_f64() / period.as_secs_f64();
+    assert!((player.sync_group_cycles("motion").unwrap() - expected).abs() < 1e-12);
+    let delta = app
+        .world()
+        .get::<RootMotion3d>(e)
+        .unwrap()
+        .delta()
+        .translation;
+    assert!(
+        delta.distance(Vec3::X * expected as f32) < 1e-6,
+        "{delta:?}"
+    );
+}
+
+fn interval_leader_run(ticks: &[u64]) -> (String, f64) {
+    let mut app = build_app();
+    let world = app.world_mut().unwrap();
+    let states = [("a", 1), ("b", 4), ("c", 2)]
+        .into_iter()
+        .map(|(name, secs)| {
+            let clip = add_asset(
+                world,
+                linear_vec3_clip(
+                    Duration::from_secs(secs),
+                    PropertyPlaybackMode::Loop,
+                    Vec3::ZERO,
+                    Vec3::X,
+                ),
+            )
+            .unwrap();
+            AnimationState::new(name, ClipNode::new(clip).into())
+        })
+        .collect();
+    let transitions = [0.5, 0.125]
+        .into_iter()
+        .enumerate()
+        .map(|(i, exit)| StateTransition {
+            from: TransitionSource::State(i),
+            to: i + 1,
+            conditions: vec![],
+            exit_time: Some(exit),
+            crossfade: Duration::ZERO,
+        })
+        .collect();
+    let machine = AnimationNode::StateMachine(StateMachineNode {
+        initial: 0,
+        states,
+        aliases: vec![],
+        transitions,
+    });
+    let graph = AnimationGraph::new(machine, [])
+        .unwrap()
+        .with_state_sync_group(&[], "a", "motion", SyncGroupRole::Auto)
+        .unwrap()
+        .with_state_sync_group(&[], "b", "motion", SyncGroupRole::Leader)
+        .unwrap()
+        .with_state_sync_group(&[], "c", "motion", SyncGroupRole::Auto)
+        .unwrap();
+    let handle = add_asset(world, graph).unwrap();
+    let e = world
+        .spawn((Transform::IDENTITY, AnimationGraphPlayer::new(handle)))
+        .id();
+    for &ms in ticks {
+        app.step_fixed_simulation(Duration::from_millis(ms))
+            .unwrap();
+    }
+    let player = app.world().get::<AnimationGraphPlayer>(e).unwrap();
+    assert!(player.error().is_none(), "{:?}", player.error());
+    (
+        player.current_state().unwrap().to_owned(),
+        player.sync_group_cycles("motion").unwrap(),
+    )
+}
+#[test]
+fn sync_group_future_leader_cannot_delay_its_own_activation() {
+    for ticks in [&[600][..], &[400, 200], &[500, 100]] {
+        let (state, cycles) = interval_leader_run(ticks);
+        assert_eq!(state, "b");
+        assert!((cycles - 0.525).abs() < 1e-9, "{cycles}");
+    }
+}
+#[test]
+fn sync_group_multi_transition_integrates_each_active_period() {
+    for ticks in [&[1200][..], &[600, 600], &[500, 500, 200]] {
+        let (state, cycles) = interval_leader_run(ticks);
+        assert_eq!(state, "c");
+        assert!((cycles - 0.725).abs() < 1e-9, "{cycles}");
+    }
+}
+
+#[test]
+fn planar_default_model_host_maps_unique_scene_skeleton_root() {
+    for count in [1, 2] {
+        let mut app = build_app();
+        let world = app.world_mut().unwrap();
+        let skel = Arc::new(
+            SkeletonAsset::new(
+                ["root", "other"]
+                    .into_iter()
+                    .take(count)
+                    .map(|name| joint(name, None, Transform::IDENTITY))
+                    .collect(),
+            )
+            .unwrap(),
+        );
+        let frames = vec![vec![prepose::Transform::IDENTITY; count]; 3];
+        let motion = (0..3)
+            .map(|i| ((Vec3::X + Vec3::Y) * i as f32, Quat::IDENTITY))
+            .collect();
+        let clip = add_asset(
+            world,
+            SkeletalClipAsset::from_bytes(build_pclip_bytes(
+                &frames,
+                10,
+                false,
+                None,
+                Some(((Vec3::ZERO, Quat::IDENTITY), motion)),
+                &[],
+            ))
+            .unwrap(),
+        )
+        .unwrap();
+        let graph = add_asset(
+            world,
+            AnimationGraph::new_skeletal(ClipNode::skeletal(clip).into(), []).unwrap(),
+        )
+        .unwrap();
+        let owner = world.spawn(Transform::IDENTITY).id();
+        let nodes: Vec<_> = (0..count)
+            .map(|_| world.spawn((Transform::IDENTITY, ChildOf(owner))).id())
+            .collect();
+        let node = nodes[0];
+        let skin = MeshSkin3d::new(skel, nodes.clone()).unwrap();
+        let buffer = SkinPoseBuffer3d::from_skin(&skin)
+            .unwrap()
+            .with_scene_entities(&nodes);
+        assert_eq!(buffer.scene_entities().unwrap()[0], Some(node));
+        world.entity_mut(owner).insert((
+            buffer,
+            AnimationGraphPlayer::new(graph),
+            RootMotion3d::new(None).with_mode(RootMotionMode::PlanarXZAndYaw),
+        ));
+        app.step_fixed_simulation(Duration::from_millis(100))
+            .unwrap();
+        let player = app.world().get::<AnimationGraphPlayer>(owner).unwrap();
+        if count > 1 {
+            assert!(
+                matches!(
+                    player.error(),
+                    Some(nara_animation::graph::AnimationGraphError::InvalidRootMotionBasis)
+                ),
+                "{:?}",
+                player.error()
+            );
+            continue;
+        }
+        assert!(player.error().is_none(), "{:?}", player.error());
+        let delta = app.world().get::<RootMotion3d>(owner).unwrap().delta();
+        assert!(delta.translation.distance(Vec3::X) < 1e-3);
+        assert!(app.world().get::<Transform>(node).unwrap().translation.y > 0.9);
+    }
+}

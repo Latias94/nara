@@ -130,7 +130,8 @@ pub(super) fn apply_reconcile_to_sparse_layer(
             if let PrefabOverrideOutcome::Conflict(conflict) = outcome {
                 let key = conflict.resolution_key();
                 let resolution = resolutions.get(&key).expect("verified conflict resolution");
-                let Some(full_path) = conflict.path.as_ref() else {
+                // The display path can be canonicalized. Modify the exact authored operation.
+                let Some(full_path) = key.operation_path.as_ref().or(conflict.path.as_ref()) else {
                     match resolution {
                         PrefabConflictResolution::TakeIncoming => {
                             merged = KeyedListPatch::default();

@@ -503,3 +503,179 @@ fn exact_boundary_finishes_zero_steps_and_restored_names_are_unique() {
     assert_eq!(live.len(), 1);
     assert!(live.same_fixed_state(&fixed));
 }
+
+#[test]
+fn clock_switch_cancel_restore_keeps_single_and_sequence_on_allocated_clock() {
+    let mut app = test_app();
+    let step = Duration::from_millis(100);
+    let tween = Tween2d::new(step * 2, Easing::Linear).with_clock(SimClock::Real);
+    let seq = TweenSequence::new()
+        .with_clock(SimClock::Real)
+        .then_2d(tween.clone());
+    let single = app.world_mut().unwrap().spawn(tween).id();
+    let sequence = app.world_mut().unwrap().spawn(seq).id();
+    app.update_with_delta(step).unwrap();
+    let world = app.world_mut().unwrap();
+    let mut tween = world.get_mut::<Tween2d>(single).unwrap();
+    let a = tween.id().unwrap();
+    tween.clock = SimClock::Fixed;
+    let mut seq = world.get_mut::<TweenSequence>(sequence).unwrap();
+    let b = seq.id().unwrap();
+    seq.clock = SimClock::Fixed;
+    let saved = app.capture_fixed_timeline().unwrap();
+    let world = app.world_mut().unwrap();
+    world.get_mut::<Tween2d>(single).unwrap().cancel();
+    world.get_mut::<TweenSequence>(sequence).unwrap().cancel();
+    app.restore_fixed_timeline(&saved).unwrap();
+    let mut cursor = app
+        .world()
+        .resource::<Messages<TweenEvent>>()
+        .get_cursor_current();
+    app.update_with_delta(step).unwrap();
+    let events = cursor
+        .read(app.world().resource())
+        .cloned()
+        .collect::<Vec<_>>();
+    assert_eq!(events.len(), 2, "{events:?}");
+    for (entity, id) in [(single, a), (sequence, b)] {
+        assert!(events.contains(&TweenEvent::Cancelled {
+            entity,
+            id,
+            clock: SimClock::Real
+        }));
+    }
+    app.update_with_delta(step).unwrap();
+    assert_eq!(cursor.read(app.world().resource()).count(), 0);
+}
+
+#[test]
+fn fixed_slot_restore_cancels_colliding_real_slot_once() {
+    let mut app = test_app();
+    let step = Duration::from_millis(100);
+    let tween = Tween2d::new(step * 10, Easing::Linear);
+    let entity = app
+        .world_mut()
+        .unwrap()
+        .spawn(Tweens::new().with_named_2d("move", tween.clone()))
+        .id();
+    app.step_fixed(step).unwrap();
+    let saved = app.capture_fixed_timeline().unwrap();
+    app.world_mut()
+        .unwrap()
+        .get_mut::<Tweens>(entity)
+        .unwrap()
+        .set_named_2d("move", tween.with_clock(SimClock::Real));
+    app.update_with_delta(step).unwrap();
+    let id = app
+        .world()
+        .get::<Tweens>(entity)
+        .unwrap()
+        .ids()
+        .next()
+        .unwrap();
+    app.restore_fixed_timeline(&saved).unwrap();
+    let mut cursor = app
+        .world()
+        .resource::<Messages<TweenEvent>>()
+        .get_cursor_current();
+    app.update_with_delta(step).unwrap();
+    assert_eq!(
+        cursor
+            .read(app.world().resource())
+            .cloned()
+            .collect::<Vec<_>>(),
+        [TweenEvent::Cancelled {
+            entity,
+            id,
+            clock: SimClock::Real
+        }]
+    );
+    app.update_with_delta(step).unwrap();
+    assert_eq!(cursor.read(app.world().resource()).count(), 0);
+}
+
+#[test]
+fn simultaneous_despawn_preserves_authored_order_in_both_spawn_orders() {
+    use nara_app::{FixedBytes, FixedCheckpoint};
+    use nara_scene_data::EntityIdentity;
+    let mut reference = None;
+    for ids in [[1, 2], [2, 1]] {
+        let mut app = test_app();
+        let step = Duration::from_millis(100);
+        let entities = ids.map(|n| {
+            app.world_mut()
+                .unwrap()
+                .spawn((
+                    EntityIdentity(
+                        nara_core::EntityUuid::try_from_uuid(uuid::Uuid::from_u128(n)).unwrap(),
+                    ),
+                    Tween2d::new(step * 10, Easing::Linear),
+                ))
+                .id()
+        });
+        app.step_fixed(step).unwrap();
+        let mut cursor = app
+            .world()
+            .resource::<Messages<TweenEvent>>()
+            .get_cursor_current();
+        for e in entities {
+            app.world_mut().unwrap().despawn(e);
+        }
+        // Dead entities have no current ordinal. The saved authored order must survive.
+        let mut bytes = FixedBytes::new(&|_| None);
+        Tweens::encode_shared(app.world(), &mut bytes);
+        let bytes = bytes.finish();
+        assert_eq!(reference.get_or_insert_with(|| bytes.clone()), &bytes);
+        app.step_fixed(step).unwrap();
+        let order = cursor
+            .read(app.world().resource())
+            .map(|event| {
+                let TweenEvent::Cancelled { entity, .. } = event else {
+                    panic!("{event:?}")
+                };
+                ids[entities.iter().position(|e| e == entity).unwrap()]
+            })
+            .collect::<Vec<_>>();
+        assert_eq!(order, [1, 2]);
+    }
+}
+
+#[test]
+fn ping_pong_crosses_consecutive_instant_steps_in_both_directions() {
+    let step = Duration::from_millis(100);
+    for split in [false, true] {
+        let mut app = test_app();
+        let mut sequence = TweenSequence::new()
+            .with_clock(SimClock::Real)
+            .with_repeat(TweenRepeat::PingPong(Some(2)));
+        for i in 0..4 {
+            sequence = sequence.then_3d(
+                Tween3d::new(if i == 0 { step } else { Duration::ZERO }, Easing::Linear)
+                    .with_translation(Vec3::X * i as f32, Vec3::X * (i + 1) as f32),
+            );
+        }
+        let e = app
+            .world_mut()
+            .unwrap()
+            .spawn((Transform::IDENTITY, sequence))
+            .id();
+        if split {
+            app.update_with_delta(step).unwrap();
+            assert_eq!(
+                app.world().get::<Transform>(e).unwrap().translation,
+                Vec3::X
+            );
+            assert_eq!(
+                app.world().get::<TweenSequence>(e).unwrap().current_step(),
+                0
+            );
+        }
+        app.update_with_delta(if split { step } else { step * 2 })
+            .unwrap();
+        assert_eq!(
+            app.world().get::<Transform>(e).unwrap().translation,
+            Vec3::ZERO
+        );
+        assert!(app.world().get::<TweenSequence>(e).unwrap().is_finished());
+    }
+}
