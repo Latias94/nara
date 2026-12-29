@@ -207,10 +207,11 @@ macro_rules! dimension {
         impl Wire for $state {
             fn write(&self, w: &mut Writer) -> Result<()> {
                 w.put(&self.budget)?;
+                w.rows(&self.attachments)?;
                 w.rows(&self.previous)
             }
             fn read(r: &mut Reader<'_>) -> Result<Self> {
-                Ok(Self { budget: r.get()?, previous: r.rows()? })
+                Ok(Self { budget: r.get()?, attachments: r.rows()?, previous: r.rows()? })
             }
         }
         record!(Retreat<$retreat>, anchor, last_position);
@@ -304,4 +305,60 @@ impl Wire for hodox::CorridorEntry {
             _ => Err(Invalid),
         }
     }
+}
+
+// Mirror the logical wire record. Crossing IDs here are Hodox world-local keys,
+// independent of the process-global handles used by host path markers.
+pub(crate) fn digest_corridor(
+    d: &mut nara_input::replay::CanonicalDigest,
+    state: &hodox::CorridorState,
+) -> crate::rollback::DigestResult {
+    let point = |d: &mut nara_input::replay::CanonicalDigest, p: hodox::verim::DVec3| {
+        crate::rollback::dvec3(d, glam::DVec3::from_array(p.to_array()))
+    };
+    d.push_u64(state.visits.len() as u64);
+    for visit in &state.visits {
+        crate::rollback::surface_key(d, visit.surface)?;
+        d.push_u8(visit.area.index() as u8);
+        d.push_f64(visit.rate)?;
+        d.push_bytes(&visit.product);
+        d.push_bool(visit.dependency.is_some());
+        if let Some(hash) = visit.dependency {
+            d.push_bytes(&hash);
+        }
+        match visit.entry {
+            hodox::CorridorEntry::Start(p) => {
+                d.push_u8(0);
+                point(d, p)?;
+            }
+            hodox::CorridorEntry::Portal(c) => {
+                d.push_u8(1);
+                d.push_u8(c.edge);
+                d.push_bool(c.seam.is_some());
+                if let Some((id, border)) = c.seam {
+                    d.push_u64(id.0);
+                    d.push_u64(border);
+                }
+                for t in c.interval {
+                    d.push_f64(t)?;
+                }
+            }
+            hodox::CorridorEntry::Link {
+                crossing,
+                rate,
+                world,
+            } => {
+                d.push_u8(2);
+                d.push_u64(crossing.link.0);
+                d.push_bool(crossing.reverse);
+                crate::rollback::surface_key(d, crossing.from)?;
+                crate::rollback::surface_key(d, crossing.to)?;
+                d.push_f64(rate)?;
+                for p in world {
+                    point(d, p)?;
+                }
+            }
+        }
+    }
+    point(d, state.goal)
 }

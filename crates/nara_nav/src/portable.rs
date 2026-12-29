@@ -13,6 +13,7 @@ use std::{
 };
 mod roots;
 mod state;
+pub(crate) use state::digest_corridor;
 
 const SECTION_HEADER: &[u8; 8] = b"NARNAV\x02\x00";
 

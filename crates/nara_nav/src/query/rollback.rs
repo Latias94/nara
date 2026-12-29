@@ -53,7 +53,7 @@ impl NavMesh3dQuery {
             digest.push_f64(plank.settings.engage)?;
             digest.push_f64(plank.settings.release)?;
             digest.push_u64(plank.settings.min_dwell_ticks);
-            digest.push_u64(plank.since);
+            digest.push_u64(plank.eligible_at);
             digest.push_u8(plank.gate.policy() as u8);
             crate::rollback::write_motion(digest, self.motions.get(id), ordinal, dvec3)?;
         }
@@ -123,10 +123,7 @@ impl NavPath3d {
             dvec3(digest, point)?;
         }
         digest.push_u64(self.sequence);
-        digest.push_u64(self.corridor.len() as u64);
-        for key in self.corridor.surfaces() {
-            crate::rollback::surface_key(digest, key)?;
-        }
+        crate::portable::digest_corridor(digest, &self.corridor.export_state())?;
         digest.push_u64(self.links.len() as u64);
         for link in &self.links {
             digest.push_u64(link.start_index as u64);
@@ -224,7 +221,7 @@ impl NavMesh3dQuery {
             w.put(id)?;
             w.put(&p.settings)?;
             w.put(&p.gate.policy())?;
-            w.put(&p.since)?;
+            w.put(&p.eligible_at)?;
         }
         if let Some(s) = &self.surface {
             w.put(&s.generation)?;
@@ -278,12 +275,16 @@ impl NavMesh3dQuery {
             let settings = r.get::<GangplankSettings>()?;
             let mut gate = crate::OffMeshLinkController3d::new(id);
             gate.set_deck_policy(r.get()?);
-            let since = r.get()?;
+            let eligible_at = r.get()?;
             check(
                 settings.engage >= 0.
                     && settings.release > settings.engage
                     && settings.min_dwell_ticks > 0
-                    && since <= q.runtime.history.tick
+                    && eligible_at
+                        <= q.runtime
+                            .history
+                            .tick
+                            .saturating_add(settings.min_dwell_ticks)
                     && q.motions.contains_key(&id)
                     && q.runtime.ids.get(&id).is_some_and(|&k| {
                         let ready = q.view().link(k).is_some();
@@ -301,7 +302,7 @@ impl NavMesh3dQuery {
                         island::Gangplank {
                             settings,
                             gate,
-                            since,
+                            eligible_at,
                         },
                     )
                     .is_none(),

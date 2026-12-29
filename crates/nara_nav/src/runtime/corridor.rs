@@ -47,6 +47,41 @@ impl std::ops::DerefMut for LiveCorridor {
 }
 
 impl<V: SurfacePoint> Runtime<V> {
+    // A cut retires the logical faces even when every remaining segment is clear.
+    // Bind the same destination and directed actions to the new triangulation.
+    pub(crate) fn refresh_cut(
+        &self,
+        corridor: &LiveCorridor,
+        sequence: u64,
+        start: SurfaceLocation<V>,
+        filter: &NavQueryFilter,
+    ) -> Option<Planned<V>> {
+        if !self.history.only_carves_since(sequence) {
+            return None;
+        }
+        let state = corridor.export_state();
+        let layer = |key: hodox::identity::SurfaceKey| (key.island, key.incarnation, key.sheet);
+        if layer(start.key) != layer(state.visits.first()?.surface) {
+            return None;
+        }
+        let last = state.visits.last()?.surface;
+        let pose = self.world.view().island(last.island)?.pose;
+        let goal = pose.local_to_world(V::from_xyz(state.goal));
+        let end = self.nearest(goal, 1e-6, filter)?;
+        if layer(end.key) != layer(last) {
+            return None;
+        }
+        let (output, _) = self.plan(start, goal, Some(end), filter, false).ok()?;
+        let direction = |c: hodox::identity::LinkCrossingKey| (c.link, c.reverse);
+        output
+            .path
+            .corridor
+            .link_crossings()
+            .map(direction)
+            .eq(corridor.link_crossings().map(direction))
+            .then_some(output)
+    }
+
     // Movement is already constrained. Consume the exact crossings, never infer
     // a route from a nearest face at the end of a step.
     pub(crate) fn move_corridor(
@@ -160,11 +195,44 @@ pub(crate) enum ApplyStep {
     Observe,
 }
 
+pub(crate) struct SurfaceStepResult<P> {
+    pub point: P,
+    pub blocked: bool,
+    pub replaced: bool,
+}
+
 macro_rules! agent_motion {
     ($query:ty, $point:ident, $narrow:ident) => {
         /// Remaining logical faces, starting with the live face.
         pub fn corridor_surfaces(&self) -> impl Iterator<Item = hodox::identity::SurfaceKey> + '_ {
-            self.path.iter().flat_map(|path| path.corridor.surfaces())
+            self.path.iter()
+                .filter(|_| !self.outcome.is_invalidated())
+                .flat_map(|path| path.corridor.surfaces())
+        }
+        // Refresh before issuing an ECS steering intent, including stationary agents
+        // that will never reach the displacement callback this tick.
+        fn refresh_retained(&mut self, nav: &$query, position: $point, filter: &crate::NavQueryFilter) {
+            if self.resumed.is_some() || self.committed_progress.is_some() || self.retreat.is_some() {
+                return;
+            }
+            let Some(path) = &self.path else { return };
+            if path.sequence == nav.runtime.history.seq
+                || path.corridor.revalidate(&nav.view(), nav.runtime.filter(filter))
+                    != hodox::CorridorStatus::TopologyChanged
+            {
+                return;
+            }
+            let start = if self.next == 0 {
+                path.waypoint(0).unwrap_or(position)
+            } else {
+                position
+            };
+            let output = nav.runtime.nearest(nav.source_point(start), 1e-6, filter)
+                .and_then(|location| nav.runtime.refresh_cut(&path.corridor, path.sequence, location, filter));
+            self.path = output.and_then(|output| nav.live_path(output));
+            self.current_face = self.path.as_ref().and_then(|path| path.corridor.current_surface());
+            self.next = usize::from(self.next > 0 && self.path.is_some());
+            if self.path.is_none() { self.failed_step(); }
         }
         pub(super) fn surface_step(
             &mut self,
@@ -173,7 +241,8 @@ macro_rules! agent_motion {
             end: $point,
             filter: &crate::NavQueryFilter,
             apply: crate::runtime::ApplyStep,
-        ) -> Option<($point, bool)> {
+        ) -> Option<crate::runtime::SurfaceStepResult<$point>> {
+            let mut replaced = false;
             use crate::runtime::ApplyStep;
             let mut reached = self.current_face;
             let result = nav.constrain_step(
@@ -192,10 +261,19 @@ macro_rules! agent_motion {
                     let Some(path) = self.path.as_mut() else {
                         return;
                     };
-                    // A carve can retessellate a distant part of the same tile.
-                    // The planner has checked the retained segments in that case,
-                    // but their old face IDs cannot describe the new triangles.
-                    if nav.retained_after_carve(path) {
+                    if path.sequence != nav.runtime.history.seq
+                        && path.corridor.revalidate(&nav.view(), nav.runtime.filter(filter))
+                            == hodox::CorridorStatus::TopologyChanged
+                    {
+                        replaced = true;
+                        self.path = nav.runtime
+                            .refresh_cut(&path.corridor, path.sequence, location, filter)
+                            .and_then(|output| nav.live_path(output));
+                        self.next = usize::from(self.path.is_some());
+                        if self.path.is_none() {
+                            self.current_face = None;
+                            self.failed_step();
+                        }
                         return;
                     }
                     thread_local! {
@@ -215,6 +293,7 @@ macro_rules! agent_motion {
                             }
                         }
                         Ok(Some((output, repriced))) => {
+                            replaced = true;
                             self.path = nav.live_path(output);
                             self.next = usize::from(self.path.is_some());
                             if self.path.is_none() || (repriced && self.auto_repath) {
@@ -231,7 +310,7 @@ macro_rules! agent_motion {
             if result.is_none() && apply == ApplyStep::Commit {
                 self.failed_step();
             }
-            result
+            result.map(|(point, blocked)| crate::runtime::SurfaceStepResult { point, blocked, replaced })
         }
         fn failed_step(&mut self) {
             self.outcome = self.outcome.invalidate();

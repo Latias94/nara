@@ -220,6 +220,7 @@ impl NavObstacle2d {
             };
             let plane = |p: glam::DVec2| glam::DVec3::new(p.x, 0., p.y);
             footprints.push(crate::runtime::Carve {
+                local: false,
                 center: plane(center),
                 half: plane(half),
                 yaw,

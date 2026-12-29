@@ -17,6 +17,7 @@ fn rollback_restores_carve_geometry_even_if_the_blocked_triangle_is_unchanged() 
     let mut nav = NavMesh3dQuery::new(Arc::new(asset)).unwrap();
     let carve = |x| {
         vec![Carve {
+            local: false,
             center: DVec3::new(x, 0., 1.),
             half: DVec3::new(0.25, 0.5, 0.25),
             yaw: None,
@@ -430,4 +431,59 @@ fn hinted_face_matches_vertical_projection_in_seam_rounding_band() {
             assert_eq!(hint, reference);
         }
     }
+}
+
+#[test]
+fn rotating_deck_carries_avoidance_history_and_rebinding_uses_the_new_incarnation() {
+    use hodox::{
+        IslandPose3d,
+        identity::{IslandId, TileCoord},
+        verim::DVec3 as H,
+    };
+    use nara_scene::spatial::Transform;
+    let mut app = nara_app::App::new();
+    app.add_plugins((nara_asset::AssetPlugin, crate::Nav3dPlugin))
+        .unwrap();
+    let mesh = NavMesh3dAsset::new(
+        vec![Vec3::ZERO, Vec3::X * 8., Vec3::Z * 8.],
+        vec![[0, 1, 2]],
+    )
+    .unwrap();
+    let mut nav = NavMesh3dQuery::new(Arc::new(mesh)).unwrap();
+    let id = IslandId(5);
+    let coord = TileCoord(0, 0);
+    let tile = nav.view().tile(coord).unwrap().clone();
+    let initial = IslandPose3d::new(H::X * 10., 0.).unwrap();
+    nav.mount_island(id, initial).unwrap();
+    nav.mount_tile_on_island(id, coord, tile.clone()).unwrap();
+    app.insert_resource(nav).unwrap();
+    let obstacle = crate::NavObstacle3d {
+        carve: true,
+        ..crate::NavObstacle3d::cylinder(0.125, 1.)
+    };
+    let entity = app
+        .world_mut()
+        .unwrap()
+        .spawn((Transform::from_xyz(11., 0.5, 2.), obstacle.on_island(id)))
+        .id();
+    let dt = std::time::Duration::from_millis(20);
+    app.step_fixed(dt).unwrap();
+    let pose = IslandPose3d::new(H::X * 20., std::f64::consts::FRAC_PI_2).unwrap();
+    app.world_mut()
+        .unwrap()
+        .resource_mut::<NavMesh3dQuery>()
+        .set_island_pose(id, pose)
+        .unwrap();
+    app.step_fixed(dt).unwrap();
+    let history = app.world().resource::<crate::NavSteeringState3d>();
+    assert_eq!(history.previous[&entity], Vec3::new(22., 0.5, -1.));
+    let mut nav = app.world_mut().unwrap().resource_mut::<NavMesh3dQuery>();
+    assert!(nav.project(Vec3::new(22., 0., -1.), 0.).is_none());
+    nav.unmount_island(id).unwrap();
+    nav.mount_island(id, IslandPose3d::new(H::X * 9., 0.).unwrap())
+        .unwrap();
+    nav.mount_tile_on_island(id, coord, tile).unwrap();
+    app.step_fixed(dt).unwrap();
+    let history = app.world().resource::<crate::NavSteeringState3d>();
+    assert_eq!(history.previous[&entity], Vec3::new(11., 0.5, 2.));
 }

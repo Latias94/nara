@@ -201,12 +201,20 @@ fn scripted_landings_survive_the_surge_at_capture_ticks() -> DemoResult {
         Preset::Tactical,
         true,
     )?;
+    let mut last = None;
     for tick in 1..=180 {
         app.update_with_delta(FixedTime::DEFAULT_TIMESTEP)?;
+        let world = app.world();
+        let log = world.resource::<NavMesh2dQuery>().publications();
+        for entry in log.iter().filter(|e| last.is_some_and(|s| e.1 > s)) {
+            assert_eq!(entry.0, world.resource::<FixedTime>().tick());
+        }
+        last = log.back().map(|p| p.1);
         if ![120, 135, 162, 180].contains(&tick) {
             continue;
         }
         let world = app.world();
+        runner::check_navigation(world)?;
         assert!(world.resource::<Game>().surge);
         let nav = world.resource::<NavMesh2dQuery>();
         let path = nav

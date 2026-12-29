@@ -64,13 +64,13 @@ fn input(
         controls.hide_overlay = !controls.hide_overlay;
     }
     if keys.just_pressed(KeyB) {
-        yard.drop_or_reset().map_err(|e| e.to_string())?;
+        yard.drop_or_reset();
     }
     if keys.just_pressed(KeyH) {
-        yard.hazard().map_err(|e| e.to_string())?;
+        yard.hazard();
     }
     if keys.just_pressed(KeyG) {
-        yard.state.ferry.cycle();
+        yard.cycle_ferry();
     }
     if keys.just_pressed(KeyR) {
         yard.rollback().map_err(|e| e.to_string())?;

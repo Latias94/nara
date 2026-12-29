@@ -60,12 +60,14 @@ struct Motion {
 /// Position history and remaining replans for the fixed-step 3D steering solver.
 #[derive(Clone, Default, PartialEq, Resource)]
 pub struct NavSteeringState3d {
+    pub(crate) attachments: HashMap<Entity, crate::runtime::Attachment>,
     pub(crate) previous: HashMap<Entity, Vec3>,
     pub(crate) budget: RepathBudget,
 }
 
 #[derive(Default)]
 pub(crate) struct SteeringScratch {
+    bound: HashMap<Entity, crate::runtime::Attachment>,
     current: HashMap<Entity, Vec3>,
     carves: Vec<(Entity, Carve)>,
     carved: Vec<bool>,
@@ -117,9 +119,14 @@ pub(crate) fn update(
     if dt <= 0.0 {
         return;
     }
-    let NavSteeringState3d { previous, budget } = &mut *state;
+    let NavSteeringState3d {
+        previous,
+        attachments,
+        budget,
+    } = &mut *state;
     let SteeringScratch {
         current,
+        bound,
         carves,
         carved,
         poses: cache,
@@ -133,6 +140,7 @@ pub(crate) fn update(
     budget.begin_tick(time.tick(), latch.at(time.tick(), repath.as_deref()));
 
     let initial = budget.attempts.min(budget.config.searches_per_tick);
+    bound.clear();
     current.clear();
     // Keep measuring idle poses for next tick's avoidance and rollback history.
     let active = agents.iter().any(|(_, agent)| {
@@ -192,7 +200,24 @@ pub(crate) fn update(
                 continue;
             };
             let world_shape = WorldShape::new(shape);
-            let position = Vec3::from(pose.affine.translation);
+            let island = island.copied().unwrap_or_default().0;
+            let source = origins.source_position(pose, source_to_local);
+            let mut carve = obstacle.carve.then(|| world_shape.carve(source, island));
+            let position = if island.0 != 0 {
+                let Some((binding, live)) = crate::runtime::Attachment::resolve(
+                    &nav.view(),
+                    island,
+                    source,
+                    attachments.get(&entity),
+                    carve.as_mut(),
+                ) else {
+                    continue;
+                };
+                bound.insert(entity, binding);
+                (live + source_to_local).as_vec3()
+            } else {
+                Vec3::from(pose.affine.translation)
+            };
             current.insert(entity, position);
             let velocity = measured_velocity(previous, entity, position, dt);
             if active
@@ -200,10 +225,21 @@ pub(crate) fn update(
                     !obstacle.carve || velocity != DVec3::ZERO || !g.obstacle_is_baked(entity)
                 })
             {
+                let shape = if let Some(binding) = bound.get(&entity) {
+                    let Some(live) = binding
+                        .live_affine(&nav.view(), pose.affine, position)
+                        .and_then(|affine| NavTileObstacle::new(entity, *obstacle, affine))
+                    else {
+                        continue;
+                    };
+                    live
+                } else {
+                    shape
+                };
                 shapes.push(ShapeBody {
                     entity,
                     order: order(entity).0,
-                    shape: world_shape,
+                    shape: WorldShape::new(shape),
                     velocity: velocity.xz(),
                     bounds: AABB::from_corners(
                         shape.min.as_dvec3().xz().to_array(),
@@ -225,16 +261,11 @@ pub(crate) fn update(
                     intent: None,
                 });
             }
-            if obstacle.carve {
-                carves.push((
-                    entity,
-                    world_shape.carve(
-                        origins.source_position(pose, source_to_local),
-                        island.copied().unwrap_or_default().0,
-                    ),
-                ));
+            if let Some(carve) = carve {
+                carves.push((entity, carve));
             }
         }
+        std::mem::swap(attachments, bound);
         carves.sort_unstable_by_key(|(entity, _)| order(*entity));
         if nav
             .bypass_change_detection()
@@ -286,6 +317,15 @@ pub(crate) fn update(
                 zero_velocity(&mut agent);
                 continue;
             };
+            // Exact affine overrides own the pose. Do not consume a restored pose,
+            // transport a passenger or commit route progress without a writable transform.
+            if agent.motion_mode == MotionMode::Transform
+                && !matches!(poses.get(entity), Ok((Some(_), _, None)))
+            {
+                current.insert(entity, Vec3::from(world.affine.translation));
+                zero_velocity(&mut agent);
+                continue;
+            }
             let position = agent.restored_position(
                 Vec3::from(world.affine.translation),
                 super::crossing_surface(&nav, tiled),
@@ -503,7 +543,7 @@ pub(crate) fn update(
                         &filter,
                         apply,
                     )
-                    .unwrap_or((frame.position, true));
+                    .map_or((frame.position, true), |s| (s.point, s.blocked));
                 (position, None, clamped)
             }
         } else {

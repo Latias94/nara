@@ -147,12 +147,14 @@ struct MovingAgent {
 /// Position history and remaining replans for a fixed-step XY navigation snapshot.
 #[derive(Clone, Default, PartialEq, Resource)]
 pub struct NavSteeringState2d {
+    pub(crate) attachments: HashMap<Entity, crate::runtime::Attachment>,
     pub(crate) previous: HashMap<Entity, Vec2>,
     pub(crate) budget: RepathBudget,
 }
 
 #[derive(Default)]
 pub(crate) struct Scratch {
+    bound: HashMap<Entity, crate::runtime::Attachment>,
     current: HashMap<Entity, Vec2>,
     poses: PoseCache,
     entities: Vec<(crate::repath::Priority, (EntityOrderKey, Entity))>,
@@ -186,9 +188,14 @@ pub(crate) fn update(
     if dt == 0.0 {
         return;
     }
-    let NavSteeringState2d { previous, budget } = &mut *state;
+    let NavSteeringState2d {
+        previous,
+        attachments,
+        budget,
+    } = &mut *state;
     let Scratch {
         current,
+        bound,
         poses: cache,
         entities,
         crowd,
@@ -204,6 +211,7 @@ pub(crate) fn update(
     orca.infeasible = 0;
     orca.work = Default::default();
     let initial = budget.attempts.min(budget.config.searches_per_tick);
+    bound.clear();
     current.clear();
     cache.entries.clear();
     // Keep measuring idle poses for next tick's avoidance and rollback history.
@@ -235,15 +243,17 @@ pub(crate) fn update(
             .flatten()
         {
             if let Some(pose) = cache.resolve(entity, &poses)
-                && let Some(radius) = obstacle.world_shape(
+                && let Some((position, radius)) = nav.obstacle_pose(
+                    entity,
+                    obstacle,
                     pose.affine,
                     island.copied().unwrap_or_default().0,
                     footprints,
+                    (attachments, bound),
                 )
                 && obstacle.avoid
             {
                 let radius = f64::from(radius);
-                let position = pose.affine.translation;
                 current.insert(entity, position);
                 if !active {
                     continue;
@@ -259,6 +269,7 @@ pub(crate) fn update(
                 });
             }
         }
+        std::mem::swap(attachments, bound);
         let carved = nav.bypass_change_detection().set_ecs_carves(footprints);
         let moved = nav
             .bypass_change_detection()
@@ -317,6 +328,15 @@ pub(crate) fn update(
                 stop_steering(&mut agent);
                 continue;
             };
+            // Exact affine overrides own the pose. Do not consume a restored pose,
+            // transport a passenger or commit route progress without a writable transform.
+            if agent.motion_mode == MotionMode::Transform
+                && !matches!(poses.get(entity), Ok((Some(_), _, None)))
+            {
+                current.insert(entity, pose.affine.translation);
+                stop_steering(&mut agent);
+                continue;
+            }
             let position = agent.restored_position(pose.affine.translation, &nav);
             current.insert(entity, position);
             // An external edit can cross a portal just before the filter changes.
@@ -472,7 +492,7 @@ pub(crate) fn update(
             };
             agent
                 .surface_step(&nav, from, goal, &filter, apply)
-                .map_or(from, |p| p.0)
+                .map_or(from, |s| s.point)
         };
         agent.desired_velocity = travel.desired.as_vec2();
         if agent.motion_mode == MotionMode::Transform {

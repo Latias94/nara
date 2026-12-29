@@ -18,7 +18,7 @@ pub(crate) fn sync_navigation(world: &mut World) {
         .unwrap_or_default();
     world
         .resource_mut::<NavMesh2dQuery>()
-        .sync_origin(translation(offset.accumulated_offset), None);
+        .sync_origin(translation(offset.accumulated_offset));
 }
 
 pub(crate) fn rebase_navigation(world: &mut World) {
@@ -31,31 +31,48 @@ pub(crate) fn rebase_navigation(world: &mut World) {
     )>();
     let mut obstacles: Vec<_> = obstacles
         .iter(world)
-        .filter(|(entity, obstacle, _, _)| {
-            obstacle.carve && has_valid_spatial_ancestry(world, *entity)
+        .filter(|(entity, _, _, _)| has_valid_spatial_ancestry(world, *entity))
+        .map(|(entity, obstacle, global, identity)| {
+            (
+                entity,
+                *obstacle,
+                planar_affine(global),
+                EntityOrderKey::new(entity, identity),
+            )
         })
         .collect();
-    obstacles.sort_unstable_by_key(|&(entity, _, _, identity)| {
-        (EntityOrderKey::new(entity, identity), entity)
-    });
-    let carves =
-        (!obstacles.is_empty() || world.resource::<NavMesh2dQuery>().ecs_carves).then(|| {
-            let mut footprints = Vec::new();
-            for (entity, obstacle, global, _) in obstacles {
-                obstacle.world_shape(
-                    planar_affine(global),
-                    world
-                        .get::<crate::NavObstacleIsland>(entity)
-                        .copied()
-                        .unwrap_or_default()
-                        .0,
+    obstacles.sort_unstable_by_key(|&(entity, _, _, order)| (order, entity));
+    world.resource_scope(|world, mut query: Mut<NavMesh2dQuery>| {
+        let new = translation(event.accumulated_offset);
+        let old = query.origin_translation();
+        query.sync_origin(new);
+        let update_carves = query.ecs_carves || obstacles.iter().any(|(_, o, _, _)| o.carve);
+        let mut footprints = Vec::new();
+        world.resource_scope(|world, mut state: Mut<NavSteeringState2d>| {
+            let poses = world.resource::<WorldOriginRebasePoses3d>();
+            let mut previous = std::mem::take(&mut state.attachments);
+            for (&entity, binding) in &mut previous {
+                binding.rebase(entity, poses, -event.delta, old, new);
+            }
+            for (entity, obstacle, affine, _) in obstacles {
+                let island = world
+                    .get::<crate::NavObstacleIsland>(entity)
+                    .copied()
+                    .unwrap_or_default()
+                    .0;
+                query.obstacle_pose(
+                    entity,
+                    &obstacle,
+                    affine,
+                    island,
                     &mut footprints,
+                    (&previous, &mut state.attachments),
                 );
             }
-            footprints
         });
-    world.resource_scope(|world, mut query: Mut<NavMesh2dQuery>| {
-        query.sync_origin(translation(event.accumulated_offset), carves);
+        if update_carves {
+            query.set_ecs_carves(&mut footprints);
+        }
         query.update_link_anchors(|entity, offset| {
             has_valid_spatial_ancestry(world, entity).then_some(())?;
             let global = world.get::<GlobalTransform>(entity)?;

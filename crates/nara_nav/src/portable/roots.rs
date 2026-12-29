@@ -282,6 +282,7 @@ macro_rules! dimension {
                 let h = &self.history;
                 w.put(&h.tick)?;
                 w.put(&h.seq)?;
+                w.put(&h.carve_start)?;
                 w.put(&h.log.len())?;
                 for ((tick, _, changes, delta), roots) in h.log.iter().zip(h.roots.iter()) {
                     w.put(tick)?;
@@ -350,6 +351,8 @@ macro_rules! dimension {
                     ..Default::default()
                 };
                 let seq = r.get::<u64>()?;
+                history.carve_start = r.get()?;
+                check(history.carve_start <= seq)?;
                 let n = r.get::<usize>()?;
                 check(n <= 1024 && seq != u64::MAX && n as u64 == seq.min(1024))?;
                 history.seq = seq - n as u64;

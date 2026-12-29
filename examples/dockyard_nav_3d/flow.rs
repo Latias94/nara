@@ -105,7 +105,7 @@ pub fn runtime() -> Result<AiRuntime, AiError> {
     let config = KernelConfig::for_brain(&brain, 16, 8);
     let mut ai = AiRuntime::new(brain, config, 2, 6)?;
     ai.attach_spatial(field())?;
-    ai.capture()?;
+    AiRuntime::capture(&mut ai)?;
     Ok(ai)
 }
 

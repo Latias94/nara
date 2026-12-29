@@ -161,8 +161,7 @@ pub struct NavPath3dResult {
 /// Any-angle navigation over a cooked 3D mesh. Endpoint heights distinguish overlapping floors.
 /// Indexed portals and explicit links connect the surfaces. The query starts with cooked areas
 /// and links. Runtime edits and obstacle carves belong to the query.
-#[derive(Debug, Default, Resource)]
-#[cfg_attr(feature = "rollback", derive(Clone))]
+#[derive(Debug, Default, Resource, Clone)]
 #[component(on_insert = crate::origin::sync_inserted_query)]
 pub struct NavMesh3dQuery {
     pub(crate) runtime: crate::runtime::Runtime<hodox::verim::DVec3>,
@@ -185,8 +184,7 @@ pub(crate) struct RemovalRevision {
     depth: usize,
 }
 
-#[derive(Debug)]
-#[cfg_attr(feature = "rollback", derive(Clone))]
+#[derive(Debug, Clone)]
 struct SurfaceQuery {
     asset: Arc<NavMesh3dAsset>,
     links: OffMeshLinks,
@@ -319,7 +317,11 @@ impl NavMesh3dQuery {
                 return false;
             }
             if let Some(plank) = self.gangplanks.get_mut(&id) {
-                plank.since = self.runtime.history.tick;
+                plank.eligible_at = self
+                    .runtime
+                    .history
+                    .tick
+                    .saturating_add(plank.settings.min_dwell_ticks);
                 plank.gate.set_deck_policy(policy);
             }
             let policies = &mut surface.links.policies;
@@ -859,9 +861,11 @@ impl NavPath3d {
             match step {
                 hodox::NavPathStep::Surface(p) => {
                     let p = from_h(p);
+                    // A live pull can start a fraction of a float ULP before a turn.
+                    // Merge only projection noise, preserving that last precise step.
                     if points
                         .last()
-                        .is_none_or(|q: &DVec3| q.as_vec3() != p.as_vec3())
+                        .is_none_or(|q: &DVec3| q.as_vec3() != p.as_vec3() || q.distance(p) > 1e-9)
                     {
                         points.push(p)
                     }

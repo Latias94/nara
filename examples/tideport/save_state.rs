@@ -68,7 +68,7 @@ impl SnapshotRecord for ResidentRecord {
     }
 }
 
-pub fn load_level<B: SaveBackend>(
+pub fn load_level<B: SaveBackend + Sync>(
     store: &SaveStore<B>,
 ) -> Result<Option<TideportSnapshot>, SaveError> {
     #[cfg(any(unix, windows))]
@@ -128,9 +128,6 @@ pub fn restore_world(world: &mut World, snapshot: TideportSnapshot) -> DemoResul
     {
         return Err("invalid Tideport simulation clock".into());
     }
-    if let Some(saved) = &snapshot.boarding {
-        saved.validate()?;
-    }
     let route = &world
         .resource::<crate::scene_visuals::TransitRoutes>()
         .ferry;
@@ -182,7 +179,9 @@ pub fn restore_world(world: &mut World, snapshot: TideportSnapshot) -> DemoResul
     simulation.promotions = snapshot.promotions;
     simulation.demotions = snapshot.demotions;
     simulation.residents = residents;
+    let commit_boarding = crate::ferry::Boarding::stage(world, &simulation, snapshot.boarding)?;
     *world.resource_mut::<TideportSimulation>() = simulation;
+    commit_boarding(world);
     crate::world::apply_quality(world, snapshot.quality_tier);
     let old = std::mem::take(&mut world.resource_mut::<sim_lod::ResidentEntities>().entities);
     for entity in old.into_iter().flatten() {
@@ -190,7 +189,6 @@ pub fn restore_world(world: &mut World, snapshot: TideportSnapshot) -> DemoResul
     }
     sim_lod::spawn_initial_live_residents(world)?;
     crate::simulation::step_bridge(world, 0.0);
-    crate::ferry::Boarding::restore(world, snapshot.boarding)?;
     crate::scene_visuals::sync(world);
     Ok(())
 }

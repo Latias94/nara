@@ -5,15 +5,15 @@ pub(crate) mod local;
 mod obstacle;
 
 use crate::{NavQueryError, NavQueryFilter, OffMeshLinkId, OffMeshLinkPolicy};
-pub(crate) use corridor::{ApplyStep, LiveCorridor, agent_motion};
+pub(crate) use corridor::{ApplyStep, LiveCorridor, SurfaceStepResult, agent_motion};
 use hodox::{
     NavChangeSet, NavTransaction, NavWorld, PathOutput, PortalDelta, QueryBudget, QueryScratch,
     SearchOutcome, SurfaceLocation, SurfacePoint, TransactionError,
     identity::{AgentProfile, ObstacleId, OffMeshLinkId as LinkId},
     verim::DVec3,
 };
-pub(crate) use obstacle::Carve;
 pub use obstacle::NavObstacleIsland;
+pub(crate) use obstacle::{Attachment, Carve};
 use std::{
     collections::{BTreeMap, VecDeque},
     sync::Arc,
@@ -85,6 +85,8 @@ pub(crate) struct History<V> {
     pub dimension: std::marker::PhantomData<V>,
     pub tick: u64,
     pub seq: u64,
+    // First sequence in the uninterrupted suffix of obstacle edits and Tier 1 cuts.
+    pub carve_start: u64,
     pub log: Arc<VecDeque<NavPublication>>,
 }
 #[cfg(feature = "rollback")]
@@ -109,6 +111,18 @@ pub(crate) struct RetainedRoot<V> {
 }
 impl<V: SurfacePoint> History<V> {
     pub fn record(
+        &mut self,
+        publication: hodox::NavPublication,
+        before: Arc<hodox::NavSnapshot<V>>,
+        after: &NavWorld<V>,
+    ) {
+        self.record_publication(publication, before, after);
+        self.carve_start = self.seq;
+    }
+    pub fn only_carves_since(&self, seq: u64) -> bool {
+        self.carve_start <= seq && seq < self.seq
+    }
+    fn record_publication(
         &mut self,
         hodox::NavPublication { changes, delta }: hodox::NavPublication,
         _before: Arc<hodox::NavSnapshot<V>>,
@@ -615,7 +629,10 @@ impl<V: SurfacePoint> Runtime<V> {
         for i in obstacles.len()..self.obstacles.len() {
             tx.remove_obstacle(ObstacleId(i as u64));
         }
-        self.commit(tx)?;
+        let before = self.world.capture();
+        let publication = self.world.commit(tx)?;
+        self.history
+            .record_publication(publication, before, &self.world);
         self.obstacles = obstacles;
         Ok(true)
     }
@@ -632,7 +649,7 @@ impl<V: SurfacePoint> Runtime<V> {
             .world
             .step_tier1_carving_at(self.history.tick, budget, limits)?;
         for p in &report.publications {
-            self.history.record(
+            self.history.record_publication(
                 hodox::NavPublication {
                     changes: p.changes.clone(),
                     delta: p.delta.clone(),

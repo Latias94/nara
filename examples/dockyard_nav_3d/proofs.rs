@@ -13,7 +13,7 @@ use nara::{
 pub fn cargo() -> DemoResult {
     let mut y = Yard::new()?;
     y.step()?;
-    y.drop_or_reset()?;
+    y.drop_or_reset();
     for _ in 0..10 {
         y.step()?;
     }
@@ -28,7 +28,7 @@ pub fn cargo() -> DemoResult {
         y.step()?;
     }
     carved(&y);
-    y.drop_or_reset()?;
+    y.drop_or_reset();
     y.step()?;
     for c in y.state.cargo {
         assert!(
@@ -91,11 +91,16 @@ pub fn hazard() -> DemoResult {
     assert_eq!(cost(&y), 1);
     assert_eq!(flow::direction(y.world(), NORTH), Some(Vec3::X));
     for (edit, price) in [(1, 12), (2, 1)] {
-        y.hazard()?;
-        assert_eq!(y.nav().view().admission_revision().0, admission.0 + edit);
+        y.hazard();
+        assert_eq!(
+            y.nav().view().admission_revision().0,
+            admission.0 + edit - 1
+        );
         assert_ne!(cost(&y), price);
         let before = y.state.crew[0].pose.translation;
         y.step()?;
+        assert_eq!(y.nav().view().admission_revision().0, admission.0 + edit);
+        assert_eq!(y.nav().publications().back().unwrap().0, y.tick());
         assert_eq!(y.state.crew[0].pose.translation, before);
         assert_eq!(cost(&y), price);
         assert_eq!(flow::direction(y.world(), NORTH), None);
@@ -183,7 +188,7 @@ pub fn ferry() -> DemoResult {
     let mut history = vec![y.state.ferry.policy(y.world())];
     let mut crossing = [false; 4];
     let mut draining = false;
-    y.state.ferry.cycle();
+    y.cycle_ferry();
     for _ in 0..110 {
         y.step()?;
         let w = y.world();
@@ -213,7 +218,7 @@ pub fn ferry() -> DemoResult {
         let p = y.world().get::<Transform>(e).unwrap().translation;
         assert!(p.distance(t.translation + t.rotation * ferry::seat(i)) < 0.01);
     }
-    y.state.ferry.cycle();
+    y.cycle_ferry();
     for _ in 0..60 {
         y.step()?;
     }

@@ -141,6 +141,9 @@ impl NavAgent3d {
         {
             retreat.last_position = position;
         }
+        if tiled.is_none() {
+            self.refresh_retained(nav, position, filter);
+        }
         self.consume_waypoints(position);
         if self.resumed.is_none()
             && self.link_entry().is_some()

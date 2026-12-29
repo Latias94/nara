@@ -239,15 +239,27 @@ The candidate factory must install the same committed products, baker, entity bi
 plugin configuration. Networked Baryx bodies must have their authored topology initialized.
 
 Each [navigation section](../../crates/nara_nav/src/portable.rs) starts with `NARNAV`,
-little-endian u16 version 1, u8 dimension and a u32 entity count. A trailing BLAKE3 digest
-covers the section. Rows use stable entity ordinals and local reference tables. Mounted
-roots carry `HODXCP` v1 frames with stripped `HODXBN` products interned by digest. A private
-replacement can reuse an address with different geometry, so its frame has its own product
-binding. The host retains the search inputs and immutable roots needed to reconstruct
-corridors and the last 1,024 ordered publications. Decode checks the cumulative budget,
-installed products and canonical re-encoding before publishing with fresh authority.
-`portable_checkpoint()` on a mounted query or grid exposes the committed Hodox state for
-`HODXDL` v1 comparisons. A full restore also needs the enclosing host section.
+little-endian u16 version 2, a u8 dimension and a u32 entity count. A trailing BLAKE3 digest
+covers the preceding bytes. Agent, obstacle and `NavObstacleIsland` component rows use stable
+entity ordinals. Each attachment row stores the island ID as a u64. Steering history maps
+obstacle ordinals to the island incarnation, source position and attachment frame used for
+both avoidance and carving. A new occupant of the same island slot gets a fresh binding.
+
+Mounted roots carry `HODXCP` v2 frames with stripped `HODXBN` products interned by digest.
+Each root binds its own products, including runtime island tiles. Decode verifies the installed
+base tiles and their profiles independently of extra island products. The host retains up to
+1,024 ordered publications and the start of the uninterrupted suffix of carve edits.
+
+A path stores the retained root and filter, logical `CorridorState`, publication sequence and
+waypoints. Planar paths also record the pose revisions of the moving islands they visit.
+`CorridorState` contains ordered visits followed by the island-local goal. Each visit stores
+the surface key, effective area and rate, product fingerprint, optional dependency fingerprint
+and a tagged entry. Tag 0 stores the local start. Tag 1 stores the portal edge, optional seam
+and interval. Tag 2 stores the world-local link key, direction, departure and arrival surfaces,
+rate and both original world anchors. Local points use three f64 coordinates with XY embedded
+as XZ for planar routes. Decode checks the cumulative budget, rebinds the logical corridor
+and verifies canonical re-encoding before publishing with fresh authority. `portable_checkpoint()`
+exposes committed Hodox state for `HODXDL` v2 comparisons. A full restore also needs the host section.
 
 Enable `ai-nav-2d` or `ai-nav-3d` and install the matching `NavSpatialBridge2dPlugin` or
 `NavSpatialBridge3dPlugin` after `AiPlugin`. Use one bridge per field. A populated tiled

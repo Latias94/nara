@@ -41,8 +41,8 @@ fn sixty_tick_cow_rollback_replays_bit_identical_world_digest() -> DemoResult {
     let mut y = proofs::rollback()?;
     y.rollback()?;
     let mut mid_drop = Yard::new()?;
-    mid_drop.drop_or_reset()?;
-    mid_drop.state.ferry.cycle();
+    mid_drop.drop_or_reset();
+    mid_drop.cycle_ferry();
     for _ in 0..16 {
         mid_drop.step()?;
     }

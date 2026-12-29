@@ -450,11 +450,13 @@ pub(super) fn set_surge(nav: &mut NavMesh2dQuery, active: bool) -> Result<usize,
 }
 
 pub fn traffic(
+    clock: Res<FixedTime>,
     mut game: ResMut<Game>,
     mut nav: ResMut<NavMesh2dQuery>,
     mut barge: Single<&mut Transform, With<NavObstacle2d>>,
     mut zone: Single<&mut Visibility, With<Surge>>,
 ) -> SystemResult {
+    nav.begin_tick(clock.tick());
     // Subpixel steps at 15 Hz keep carving independent of the flock size.
     let last = HEADINGS.len() - 1;
     let frame = ((game.tick / 4) % (2 * last)).abs_diff(last);

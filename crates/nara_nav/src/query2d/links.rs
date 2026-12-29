@@ -459,3 +459,42 @@ impl NavMesh2dQuery {
         Ok(true)
     }
 }
+
+type Attachments = HashMap<nara_ecs::Entity, crate::runtime::Attachment>;
+impl NavMesh2dQuery {
+    pub(crate) fn obstacle_pose(
+        &self,
+        entity: nara_ecs::Entity,
+        obstacle: &crate::NavObstacle2d,
+        pose: nara_core::Affine2,
+        island: hodox::identity::IslandId,
+        footprints: &mut Vec<crate::runtime::Carve>,
+        (previous, bound): (&Attachments, &mut Attachments),
+    ) -> Option<(Vec2, f32)> {
+        let index = footprints.len();
+        let radius = obstacle.world_shape(pose, island, footprints)?;
+        if island.0 == 0 {
+            return Some((pose.translation, radius));
+        }
+        let plane = |p: DVec2| glam::DVec3::new(p.x, 0., p.y);
+        let offset = plane(self.origin_translation);
+        if let Some(c) = footprints.get_mut(index) {
+            c.center -= offset;
+        }
+        let Some((binding, live)) = crate::runtime::Attachment::resolve(
+            &self.view(),
+            island,
+            plane(pose.translation.as_dvec2()) - offset,
+            previous.get(&entity),
+            footprints.get_mut(index),
+        ) else {
+            footprints.truncate(index);
+            return None;
+        };
+        bound.insert(entity, binding);
+        Some((
+            (DVec2::new(live.x, live.z) + self.origin_translation).as_vec2(),
+            radius,
+        ))
+    }
+}

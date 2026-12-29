@@ -1651,3 +1651,100 @@ fn fixed_linear_lands_and_walks_the_rest_of_an_explicit_path() {
         NavPathStatus::Arrived
     );
 }
+
+#[test]
+fn explicit_reprice_consumes_only_new_planar_corners() {
+    for mesh in [
+        NavMesh2dAsset::new(
+            vec![Vec2::ZERO, Vec2::X * 8., Vec2::Y * 8.],
+            vec![[0, 1, 2]],
+        )
+        .unwrap(),
+        grid(6, 4, |x, y| !(2..4).contains(&x) || y == 3),
+    ] {
+        let mut nav = query(mesh);
+        let start = Vec2::splat(0.5);
+        let end = Vec2::new(5.5, 0.5);
+        let path = nav.find_path(start, end, nav.filter()).unwrap();
+        let first = path.points()[1];
+        let mut agent = NavAgent2d::default();
+        agent.follow_path(path);
+        let mut filter = NavQueryFilter::default();
+        filter.set_area_cost(NavAreaId(0), 3.).unwrap();
+        nav.set_filter(filter);
+        let p = agent.advance_with_query(&nav, start, start.distance(first));
+        assert!(p.distance(first) < 1e-5);
+        if first != end {
+            assert!(agent.remaining().len() >= 2);
+        }
+        assert_eq!(agent.advance_with_query(&nav, p, 20.), end);
+        assert!(agent.remaining().is_empty());
+    }
+}
+
+#[test]
+fn live_area_blocks_explicit_bridge_and_resume_until_reopened() {
+    use nara_nav::OffMeshLinkPolicy;
+    let mut nav = query(grid(5, 1, |x, _| x == 0 || x == 4));
+    let link = bridge_spec();
+    let id = nav.add_off_mesh_link(link).unwrap();
+    let mut filter = NavQueryFilter::default();
+    filter.area_mask = NavAreaMask(!(1 << 2));
+    nav.set_filter(filter);
+    let path = nav.find_path(link.start, link.end, nav.filter()).unwrap();
+    let mut agent = NavAgent2d::default();
+    agent.follow_path(path.clone());
+    let mid = agent.advance_with_query(&nav, link.start, 1.);
+    let saved = agent.active_off_mesh_link().unwrap();
+    let mut waiting = NavAgent2d::default();
+    waiting.follow_path(path.clone());
+    assert_eq!(
+        nav.set_area_in_bounds(
+            link.end - Vec2::splat(0.1),
+            link.end + Vec2::splat(0.1),
+            NavAreaId(2)
+        )
+        .unwrap(),
+        2
+    );
+    assert!(!nav.is_path_current(&path));
+    assert_eq!(
+        waiting.advance_with_query(&nav, link.start, 10.),
+        link.start
+    );
+    assert!(
+        NavAgent2d::default()
+            .resume_off_mesh_link_on_query(&nav, saved)
+            .is_err()
+    );
+    assert_eq!(nav.clear_area_overrides().unwrap(), 2);
+    nav.set_off_mesh_link_policy(id, OffMeshLinkPolicy::DrainOnly);
+    assert_eq!(
+        waiting.advance_with_query(&nav, link.start, 10.),
+        link.start
+    );
+    assert_eq!(
+        agent.resume_off_mesh_link_on_query(&nav, saved).unwrap(),
+        mid
+    );
+    assert_eq!(agent.advance_with_query(&nav, mid, 10.), link.end);
+    nav.set_off_mesh_link_policy(id, OffMeshLinkPolicy::Open);
+    assert_eq!(waiting.advance_with_query(&nav, link.start, 10.), link.end);
+}
+
+#[test]
+fn planar_cut_cannot_hide_an_area_reprice() {
+    let mut nav = query(grid(6, 4, |_, _| true));
+    let mut filter = NavQueryFilter::default();
+    filter.set_area_cost(NavAreaId(2), 10.).unwrap();
+    nav.set_filter(filter);
+    let path = nav
+        .find_path(Vec2::splat(0.5), Vec2::new(5.5, 0.5), nav.filter())
+        .unwrap();
+    let obstacle = NavObstacle2d::rectangle(Vec2::splat(0.25)).with_carve(true);
+    nav.update_obstacles([(&obstacle, Affine2::from_translation(Vec2::new(2.5, 3.5)))]);
+    assert!(nav.is_path_current(&path));
+    nav.set_area_in_bounds(Vec2::new(2.1, 0.1), Vec2::new(2.9, 0.9), NavAreaId(2))
+        .unwrap();
+    assert!(!nav.is_path_current(&path));
+}

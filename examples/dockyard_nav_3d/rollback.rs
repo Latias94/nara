@@ -95,11 +95,40 @@ fn transform(h: &mut CanonicalDigest, t: &Transform) -> DemoResult {
     h.push_vec3(t.scale)?;
     Ok(())
 }
+const WINDOW: usize = 60;
+type ReplayWindow = [[u8; 32]; WINDOW];
+
+fn compare_window(tick: u64, first: &ReplayWindow, replay: &ReplayWindow) -> DemoResult {
+    for (offset, (expected, actual)) in first.iter().zip(replay).enumerate() {
+        if expected != actual {
+            return Err(format!(
+                "rollback divergence at tick {}: {expected:x?} vs {actual:x?}",
+                tick + offset as u64 + 1
+            )
+            .into());
+        }
+    }
+    Ok(())
+}
+
+#[test]
+fn reports_the_first_transient_divergence_even_when_the_final_frame_matches() {
+    let reference = [[0; 32]; WINDOW];
+    let mut replay = reference;
+    replay[14][7] = 1;
+    replay[40][0] = 1;
+    let error = compare_window(100, &reference, &replay).unwrap_err();
+    assert!(error.to_string().contains("divergence at tick 115:"));
+}
+
 impl Yard {
     pub fn digest(&self) -> DemoResult<[u8; 32]> {
         let w = self.world();
         let mut h = CanonicalDigest::new("ironquay.v1");
         h.push_u64(self.tick());
+        h.push_bool(self.state.pending.hazard);
+        h.push_bool(self.state.pending.cargo);
+        h.push_bool(self.state.pending.ferry);
         h.push_bool(self.state.hazard);
         h.push_bool(self.state.released);
         let ferry = self.state.ferry;
@@ -145,23 +174,25 @@ impl Yard {
         }
         Ok(h.finish())
     }
-    fn advance_window(&mut self) -> DemoResult<[u8; 32]> {
-        for offset in 0..60 {
+    fn advance_window(&mut self) -> DemoResult<ReplayWindow> {
+        let mut frames = [[0; 32]; WINDOW];
+        for (offset, digest) in frames.iter_mut().enumerate() {
             // Start the demonstration on an idle quay. Preserve any actions already in flight.
             if offset == 0 {
-                if !self.state.released {
-                    self.drop_or_reset()?;
+                if !self.state.released && !self.state.pending.cargo {
+                    self.drop_or_reset();
                 }
                 if self.state.ferry.distance == 0 {
-                    self.state.ferry.cycle();
+                    self.cycle_ferry();
                 }
             }
             if offset == 6 && !self.state.hazard {
-                self.hazard()?;
+                self.hazard();
             }
             self.step()?;
+            *digest = self.digest()?;
         }
-        self.digest()
+        Ok(frames)
     }
     pub fn rollback(&mut self) -> DemoResult<[u8; 32]> {
         let tick = self.tick();
@@ -169,13 +200,11 @@ impl Yard {
         let first = self.advance_window()?;
         saved.restore(self)?;
         let replay = self.advance_window()?;
-        if first != replay || self.tick() != tick + 60 {
-            return Err(format!(
-                "rollback divergence at {}: {first:x?} vs {replay:x?}",
-                self.tick()
-            )
-            .into());
+        compare_window(tick, &first, &replay)?;
+        if self.tick() != tick + WINDOW as u64 {
+            return Err("rollback clock mismatch".into());
         }
+        let replay = replay[WINDOW - 1];
         println!(
             "Ironquay T{tick} + 60 | CoW replay 0-bit difference | {}",
             blake3::Hash::from(replay)

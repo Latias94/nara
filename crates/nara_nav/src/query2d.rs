@@ -36,6 +36,7 @@ pub struct NavPath2d {
     pub(crate) recipe: Option<crate::runtime::Recipe<hodox::verim::DVec2>>,
     pub(crate) corridor: crate::runtime::LiveCorridor,
     pub(crate) sequence: u64,
+    poses: BTreeMap<hodox::identity::IslandId, hodox::identity::PoseRevision>,
     points: Vec<Vec2>,
     precise: Vec<DVec2>,
     links: Vec<NavPathLink2d>,
@@ -62,6 +63,16 @@ impl NavPath2d {
 
     pub(crate) fn belongs_to(&self, nav: &NavMesh2dQuery) -> bool {
         Arc::ptr_eq(&self.generation, &nav.generation)
+    }
+
+    pub(crate) fn poses_current(&self, nav: &NavMesh2dQuery) -> bool {
+        if self.poses.is_empty() {
+            return true;
+        }
+        let view = nav.view();
+        self.poses
+            .iter()
+            .all(|(&id, &revision)| view.island(id).is_some_and(|i| i.pose_revision == revision))
     }
 
     pub(crate) fn carve_changed(&self, nav: &NavMesh2dQuery) -> bool {
@@ -145,16 +156,12 @@ pub struct NavMesh2dQuery {
 }
 
 impl NavMesh2dQuery {
-    pub(crate) fn sync_origin(
-        &mut self,
-        translation: DVec2,
-        carves: Option<Vec<crate::runtime::Carve>>,
-    ) {
+    pub(crate) fn origin_translation(&self) -> DVec2 {
+        self.origin_translation
+    }
+    pub(crate) fn sync_origin(&mut self, translation: DVec2) {
         let delta = translation - self.origin_translation;
         if delta == DVec2::ZERO {
-            if let Some(mut footprints) = carves {
-                self.set_ecs_carves(&mut footprints);
-            }
             return;
         }
         self.origin_translation = translation;
@@ -164,31 +171,33 @@ impl NavMesh2dQuery {
             Arc::make_mut(mesh).translate_origin(delta);
         }
         let shift = glam::DVec3::new(delta.x, 0., delta.y);
-        if let Some(footprints) = carves {
-            self.ecs_carves = true;
-            let uniformly_shifted = self.footprints.len() == footprints.len()
-                && self
-                    .footprints
-                    .iter()
-                    .zip(&footprints)
-                    .all(|(before, after)| {
-                        crate::runtime::Carve {
-                            center: before.center + shift,
-                            ..*before
-                        } == *after
-                    });
-            if !uniformly_shifted {
-                self.publish_carves(footprints);
-                return;
-            }
-            self.footprints = footprints;
-        } else {
-            for carve in &mut self.footprints {
+        for carve in &mut self.footprints {
+            if !carve.local {
                 carve.center += shift;
             }
         }
-
         self.reindex();
+    }
+    fn link_allowed(&self, id: OffMeshLinkId, filter: &NavQueryFilter) -> bool {
+        let view = self.view();
+        let Some(link) = self.runtime.ids.get(&id).and_then(|&key| view.link(key)) else {
+            return false;
+        };
+        let live = self.runtime.filter(filter);
+        filter
+            .area_mask
+            .contains(crate::NavAreaId(link.desc.area.index() as u8))
+            && link
+                .incident_faces
+                .iter()
+                .zip(link.points)
+                .all(|(keys, point)| {
+                    keys.iter().any(|&key| {
+                        view.query()
+                            .validate_location(hodox::SurfaceLocation2d { key, point }, live)
+                            .is_some()
+                    })
+                })
     }
     pub(crate) fn resolve_crossing(
         &self,
@@ -196,7 +205,6 @@ impl NavMesh2dQuery {
         bound: bool,
         filter: &NavQueryFilter,
     ) -> Option<crate::traversal::Binding<DVec2>> {
-        let mesh = self.mesh()?;
         let entry = |id: &OffMeshLinkId| self.links.get(id);
         let ids = self.links.keys();
         let matches = |id: &OffMeshLinkId| {
@@ -225,13 +233,7 @@ impl NavMesh2dQuery {
         if reverse {
             anchors.reverse();
         }
-        let allowed = filter.area_mask.contains(saved.area)
-            && [&link.start, &link.end].into_iter().all(|anchor| {
-                anchor
-                    .faces
-                    .iter()
-                    .any(|&face| walkable(mesh, face, filter))
-            });
+        let allowed = self.link_allowed(id, filter);
         Some(crate::traversal::Binding {
             id,
             reverse,
@@ -399,7 +401,7 @@ impl NavMesh2dQuery {
         };
         let (changed, candidate) = binding.poll(server, assets, Self::new);
         if let Some(mut candidate) = candidate {
-            candidate.sync_origin(self.origin_translation, None);
+            candidate.sync_origin(self.origin_translation);
             candidate.runtime.record_mount(&self.runtime);
             candidate.restore_links(self);
             candidate.binding = self.binding.take();
@@ -543,7 +545,18 @@ impl NavMesh2dQuery {
                 }
             }
         }
+        let view = self.view();
+        let poses = output
+            .path
+            .corridor
+            .tile_keys()
+            .filter_map(|(key, _)| {
+                let id = key.0;
+                (id.0 != 0).then(|| (id, view.island(id).expect("live corridor").pose_revision))
+            })
+            .collect();
         let path = NavPath2d {
+            poses,
             sequence: self.runtime.history.seq,
             points: precise.iter().map(|p| p.as_vec2()).collect(),
             precise,
@@ -559,19 +572,28 @@ impl NavMesh2dQuery {
     #[must_use]
     pub fn is_path_current(&self, path: &NavPath2d) -> bool {
         Arc::ptr_eq(&self.generation, &path.generation)
+            && path.poses_current(self)
             && path.links.iter().all(|m| self.link_current(m))
             && (self.runtime.valid_since(&path.corridor, path.sequence)
-                || (path.carve_changed(self)
+                || (self.runtime.history.only_carves_since(path.sequence)
+                    && path.carve_changed(self)
                     && self.remaining_is_open(path, 0, DVec2::ZERO, &self.filter)))
     }
 
-    pub(crate) fn remaining_links_open(&self, path: &NavPath2d, next: usize, active: bool) -> bool {
+    pub(crate) fn remaining_links_open(
+        &self,
+        path: &NavPath2d,
+        next: usize,
+        active: bool,
+        filter: &NavQueryFilter,
+    ) -> bool {
         path.links
             .iter()
             // A later restriction can be repaired safely after the current landing.
             .filter(|m| m.start_index + 1 >= next && (!active || m.start_index + 1 == next))
             .all(|m| {
                 self.link_current(m)
+                    && self.link_allowed(m.id, filter)
                     && self
                         .policies
                         .get(&m.id)
@@ -586,14 +608,17 @@ impl NavMesh2dQuery {
         position: DVec2,
         filter: &NavQueryFilter,
     ) -> bool {
-        let Some(mesh) = self
+        let Some(_) = self
             .mesh()
             .filter(|_| Arc::ptr_eq(&self.generation, &path.generation))
         else {
             return false;
         };
 
-        if !path.carve_changed(self)
+        if !path.poses_current(self) {
+            return false;
+        }
+        if !self.runtime.history.only_carves_since(path.sequence)
             && !self.runtime.valid_since(&path.corridor, path.sequence)
             && !matches!(
                 path.corridor
@@ -615,18 +640,7 @@ impl NavMesh2dQuery {
                 .links
                 .binary_search_by_key(&(index - 1), |link| link.start_index)
             {
-                Ok(link) => {
-                    let Some(link) = self.links.get(&path.links[link].id) else {
-                        return false;
-                    };
-                    filter.area_mask.contains(link.declaration.area)
-                        && [&link.start, &link.end].into_iter().all(|anchor| {
-                            anchor
-                                .faces
-                                .iter()
-                                .any(|&face| walkable(mesh, face, filter))
-                        })
-                }
+                Ok(link) => self.link_allowed(path.links[link].id, filter),
                 Err(_) => self
                     .constrain_step(position, waypoint, filter, &mut None, |_, _, _| {})
                     .is_some_and(|(hit, blocked)| !blocked || hit.as_vec2() == waypoint.as_vec2()),
@@ -776,13 +790,6 @@ impl NavMesh2dQuery {
     pub(crate) fn source_point(&self, point: DVec2) -> hodox::verim::DVec2 {
         to_h(point - self.origin_translation)
     }
-    pub(crate) fn retained_after_carve(&self, path: &NavPath2d) -> bool {
-        path.carve_changed(self)
-            && matches!(
-                path.corridor.revalidate(&self.view(), self.view_filter()),
-                hodox::CorridorStatus::TopologyChanged
-            )
-    }
     pub(crate) fn live_path(
         &self,
         output: crate::runtime::Planned<hodox::verim::DVec2>,
@@ -831,9 +838,6 @@ impl NavMesh2dQuery {
             },
         )
     }
-}
-fn walkable(mesh: &NavMesh2dAsset, i: u32, f: &NavQueryFilter) -> bool {
-    f.area_mask.contains(mesh.triangle_areas()[i as usize])
 }
 pub(crate) fn to_h(p: DVec2) -> hodox::verim::DVec2 {
     hodox::verim::DVec2::new(p.x, p.y)

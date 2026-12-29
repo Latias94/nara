@@ -128,8 +128,16 @@ impl Cargo {
     }
 }
 
+#[derive(Default, Clone, Copy)]
+pub struct Commands {
+    pub hazard: bool,
+    pub cargo: bool,
+    pub ferry: bool,
+}
+
 #[derive(Clone, Copy)]
 pub struct State {
+    pub pending: Commands,
     pub ferry: Ferry,
     pub cargo: [Cargo; 2],
     pub released: bool,
@@ -207,6 +215,7 @@ impl Yard {
         Ok(Self {
             app,
             state: State {
+                pending: Commands::default(),
                 ferry,
                 cargo,
                 released: false,
@@ -225,7 +234,16 @@ impl Yard {
     pub fn tick(&self) -> u64 {
         self.world().resource::<FixedTime>().tick()
     }
-    pub fn hazard(&mut self) -> DemoResult {
+    pub fn hazard(&mut self) {
+        self.state.pending.hazard ^= true;
+    }
+    pub fn drop_or_reset(&mut self) {
+        self.state.pending.cargo ^= true;
+    }
+    pub fn cycle_ferry(&mut self) {
+        self.state.pending.ferry = true;
+    }
+    fn apply_hazard(&mut self) -> DemoResult {
         let mut q = self.app.world_mut()?.resource_mut::<NavMesh3dQuery>();
         if self.state.hazard {
             q.clear_area_overrides()?;
@@ -239,7 +257,7 @@ impl Yard {
         self.state.hazard = !self.state.hazard;
         Ok(())
     }
-    pub fn drop_or_reset(&mut self) -> DemoResult {
+    fn apply_cargo(&mut self) -> DemoResult {
         let w = self.app.world_mut()?;
         self.state.released = !self.state.released;
         for c in self.state.cargo {
@@ -257,6 +275,21 @@ impl Yard {
         Ok(())
     }
     pub fn step(&mut self) -> DemoResult {
+        let tick = self.tick() + 1;
+        self.app
+            .world_mut()?
+            .resource_mut::<NavMesh3dQuery>()
+            .begin_tick(tick);
+        let pending = std::mem::take(&mut self.state.pending);
+        if pending.hazard {
+            self.apply_hazard()?;
+        }
+        if pending.cargo {
+            self.apply_cargo()?;
+        }
+        if pending.ferry {
+            self.state.ferry.cycle();
+        }
         let w = self.app.world_mut()?;
         if self.state.released {
             for c in self.state.cargo {

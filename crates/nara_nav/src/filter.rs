@@ -182,6 +182,8 @@ impl OffMeshLinkId {
 #[derive(Clone, Copy, Debug, thiserror::Error, PartialEq, Eq)]
 #[non_exhaustive]
 pub enum NavQueryError {
+    #[error("invalid remaining gangplank dwell interval")]
+    InvalidDwell,
     #[error("no navigation mesh is installed")]
     NoMesh,
     #[error("navigation triangle {0} does not exist")]

@@ -506,3 +506,227 @@ fn repricing_keeps_agents_moving_and_respects_auto_repath() {
         assert!(app.world().get::<NavAgent3d>(b).unwrap().is_finished());
     }
 }
+
+#[test]
+fn full_planar_route_depends_on_deck_translation_and_rotation() {
+    let (mut nav, _) = grid(6, 4);
+    let id = IslandId(2);
+    let coord = TileCoord(0, 0);
+    let tile = nav.view().tile(coord).unwrap().clone();
+    nav.mount_island(id, IslandPose2d::new(DVec2::X * 10., 0.).unwrap())
+        .unwrap();
+    nav.mount_tile_on_island(id, coord, tile).unwrap();
+    let stationary = nav.find_path(xy(1., 1.), xy(4., 1.), nav.filter()).unwrap();
+    let mut route = nav
+        .find_path(xy(11., 1.), xy(14., 1.), nav.filter())
+        .unwrap();
+    for yaw in [0., std::f64::consts::FRAC_PI_2] {
+        let pose = IslandPose2d::new(DVec2::X * 20., yaw).unwrap();
+        nav.set_island_pose(id, pose).unwrap();
+        assert!(nav.is_path_current(&stationary));
+        assert!(!nav.is_path_current(&route));
+        let mut agent = NavAgent2d::default();
+        agent.follow_path(route.clone());
+        let start = route.points()[0];
+        assert_eq!(agent.advance_with_query(&nav, start, 10.), start);
+        assert_eq!(agent.path_status(), NavPathStatus::Invalidated);
+        route = nav.pull_funnel(&route).unwrap();
+        assert!(nav.is_path_current(&route));
+        let expected = pose.local_to_world(DVec2::new(4., 1.));
+        assert_eq!(
+            route.points().last(),
+            Some(&xy(expected.x as f32, expected.y as f32))
+        );
+    }
+}
+
+#[cfg(feature = "rollback")]
+#[test]
+fn planar_deck_checkpoint_remaps_attachments_and_replays_the_next_tick() {
+    use nara_nav::portable::{export_2d, import_2d};
+    let deck = IslandId(3);
+    let pose = |x| IslandPose2d::new(DVec2::X * x, 0.).unwrap();
+    let build = |mount: bool| {
+        let mut app = App::new();
+        app.add_plugins((AssetPlugin, Nav2dPlugin)).unwrap();
+        let vertices = vec![xy(0., 0.), xy(12., 0.), xy(12., 12.), xy(0., 12.)];
+        let mut nav = NavMesh2dQuery::new(Arc::new(
+            NavMesh2dAsset::new(vertices, vec![[0, 1, 2], [0, 2, 3]]).unwrap(),
+        ))
+        .unwrap();
+        if mount {
+            let coord = TileCoord(0, 0);
+            let tile = nav.view().tile(coord).unwrap().clone();
+            nav.mount_island(deck, pose(20.)).unwrap();
+            nav.mount_tile_on_island(deck, coord, tile).unwrap();
+        }
+        app.insert_resource(nav).unwrap();
+        let w = app.world_mut().unwrap();
+        if !mount {
+            w.spawn_empty();
+        }
+        let e = w
+            .spawn((
+                Transform::from_xy(26., 6.)
+                    .with_rotation(Quat::from_rotation_z(-std::f32::consts::FRAC_PI_4)),
+                NavObstacle2d::rectangle(xy(3., 0.25))
+                    .with_carve(true)
+                    .on_island(deck),
+            ))
+            .id();
+        (app, e)
+    };
+    let (mut a, e) = build(true);
+    let (mut b, f) = build(false);
+    let dt = Duration::from_millis(20);
+    for app in [&mut a, &mut b] {
+        app.step_fixed(dt).unwrap();
+    }
+    a.world_mut()
+        .unwrap()
+        .resource_mut::<NavMesh2dQuery>()
+        .set_island_pose(deck, pose(30.))
+        .unwrap();
+    let bytes = export_2d(a.world(), &[e]).unwrap();
+    import_2d(b.world_mut().unwrap(), &[f], &bytes, Default::default()).unwrap();
+    assert_eq!(export_2d(b.world(), &[f]).unwrap(), bytes);
+    for app in [&mut a, &mut b] {
+        app.step_fixed(dt).unwrap();
+        let nav = app.world().resource::<NavMesh2dQuery>();
+        assert!(!nav.contains_point(xy(36., 6.), nav.filter()));
+        assert!(nav.contains_point(xy(37.5, 7.5), nav.filter()));
+    }
+    assert_eq!(
+        export_2d(a.world(), &[e]).unwrap(),
+        export_2d(b.world(), &[f]).unwrap()
+    );
+}
+
+#[test]
+fn exact_affine_rejects_route_commit_before_either_cursor_moves() {
+    use nara_scene::spatial::SpatialAffineOverride;
+    let (planar, spatial) = grid(7, 4);
+    macro_rules! check {
+        ($plugin:ident,$query:ident,$agent:ident,$p:ident,$t:expr) => {{
+            let mut app = App::new();
+            app.add_plugins((AssetPlugin, $plugin)).unwrap();
+            let path = $query
+                .find_path_to_any($p(0.5, 0.5), &[$p(5.5, 0.5)], 0.)
+                .unwrap()
+                .1;
+            let mut agent = $agent::default()
+                .with_motion_mode(MotionMode::Transform)
+                .with_speed(50.)
+                .with_acceleration(0.)
+                .with_radius(0.);
+            agent.follow_path(path);
+            let faces = agent.corridor_surfaces().collect::<Vec<_>>();
+            let points = agent.remaining().to_vec();
+            app.insert_resource($query).unwrap();
+            let t = $t;
+            let e = app
+                .world_mut()
+                .unwrap()
+                .spawn((t, SpatialAffineOverride(t.affine().as_daffine3()), agent))
+                .id();
+            app.step_fixed(Duration::from_millis(100)).unwrap();
+            let agent = app.world().get::<$agent>(e).unwrap();
+            assert_eq!(agent.corridor_surfaces().collect::<Vec<_>>(), faces);
+            assert_eq!(agent.remaining(), points);
+            assert_eq!(app.world().get::<Transform>(e), Some(&t));
+        }};
+    }
+    check!(
+        Nav2dPlugin,
+        planar,
+        NavAgent2d,
+        xy,
+        Transform::from_xy(0.5, 0.5)
+    );
+    check!(
+        Nav3dPlugin,
+        spatial,
+        NavAgent3d,
+        xz,
+        Transform::from_xyz(0.5, 0., 0.5)
+    );
+}
+
+#[test]
+fn retained_stationary_routes_reference_the_new_faces_after_a_distant_cut() {
+    let planar = NavMesh2dQuery::new(Arc::new(
+        NavMesh2dAsset::new(
+            vec![Vec2::ZERO, Vec2::X * 12., Vec2::Y * 12.],
+            vec![[0, 1, 2]],
+        )
+        .unwrap(),
+    ))
+    .unwrap();
+    let spatial = NavMesh3dQuery::new(Arc::new(
+        NavMesh3dAsset::new(
+            vec![Vec3::ZERO, Vec3::X * 12., Vec3::Z * 12.],
+            vec![[0, 1, 2]],
+        )
+        .unwrap(),
+    ))
+    .unwrap();
+    macro_rules! check {
+        ($plugin:ident,$nav:ident,$query:ty,$agent:ident,$goal:expr,$start:expr,$shape:expr,$wall:expr) => {{
+            let mut app = App::new();
+            app.add_plugins((AssetPlugin, $plugin)).unwrap();
+            app.insert_resource($nav).unwrap();
+            let entity = app
+                .world_mut()
+                .unwrap()
+                .spawn(($start, $agent::autonomous($goal).with_speed(0.)))
+                .id();
+            let dt = Duration::from_millis(20);
+            app.step_fixed(dt).unwrap();
+            let old = app
+                .world()
+                .get::<$agent>(entity)
+                .unwrap()
+                .corridor_surfaces()
+                .collect::<Vec<_>>();
+            app.world_mut().unwrap().spawn(($wall, $shape));
+            app.step_fixed(dt).unwrap();
+            let view = app.world().resource::<$query>().view();
+            let agent = app.world().get::<$agent>(entity).unwrap();
+            assert!(agent.has_path());
+            let current = agent.corridor_surfaces().collect::<Vec<_>>();
+            assert!(!current.is_empty());
+            assert!(
+                current
+                    .iter()
+                    .all(|&key| view.resolve_surface(key).is_some_and(|f| !f.masked))
+            );
+            assert_ne!(old, current);
+        }};
+    }
+    check!(
+        Nav2dPlugin,
+        planar,
+        NavMesh2dQuery,
+        NavAgent2d,
+        xy(5.5, 0.5),
+        Transform::from_xy(0.5, 0.5),
+        NavObstacle2d::rectangle(Vec2::splat(0.125)).with_carve(true),
+        Transform::from_xy(2.5, 3.5)
+    );
+    check!(
+        Nav3dPlugin,
+        spatial,
+        NavMesh3dQuery,
+        NavAgent3d,
+        xz(5.5, 0.5),
+        Transform::from_xyz(0.5, 0., 0.5),
+        NavObstacle3d {
+            carve: true,
+            shape: NavObstacleShape3d::Box {
+                half_extents: Vec3::splat(0.125)
+            },
+            ..Default::default()
+        },
+        Transform::from_xyz(2.5, 0., 3.5)
+    );
+}

@@ -97,6 +97,7 @@ impl WorldShape {
         };
         let half = DVec3::new(width(x), width(DVec3::Y), width(x.cross(DVec3::Y)));
         crate::runtime::Carve {
+            local: false,
             center,
             half,
             yaw,

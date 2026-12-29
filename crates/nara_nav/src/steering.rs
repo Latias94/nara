@@ -182,7 +182,7 @@ trait CrossingSurface {
         from: DVec3,
         end: DVec3,
         target: DVec3,
-    ) -> Option<DVec3>;
+    ) -> Option<(DVec3, bool)>;
     fn filter(&self) -> &crate::NavQueryFilter;
     fn link_motion(&self, id: crate::OffMeshLinkId) -> Option<crate::traversal::LinkMotion<DVec3>>;
     fn off_mesh_link_policy(&self, id: crate::OffMeshLinkId) -> Option<crate::OffMeshLinkPolicy>;
@@ -203,7 +203,7 @@ macro_rules! crossing_surface {
                 from: DVec3,
                 end: DVec3,
                 target: DVec3,
-            ) -> Option<DVec3> {
+            ) -> Option<(DVec3, bool)> {
                 let mut filter = self.filter().clone();
                 filter.area_mask.0 &= agent.area_mask.0;
                 ($trace)(self, agent, from, end, target, &filter)
@@ -242,9 +242,8 @@ crossing_surface!(
      end: DVec3,
      _,
      filter: &crate::NavQueryFilter| {
-        let (point, _) =
-            agent.surface_step(nav, from, end, filter, crate::runtime::ApplyStep::Commit)?;
-        Some(point)
+        let step = agent.surface_step(nav, from, end, filter, crate::runtime::ApplyStep::Commit)?;
+        Some((step.point, step.replaced))
     }
 );
 crossing_surface!(
@@ -269,7 +268,7 @@ crossing_surface!(
             },
         )?;
         agent.corridor = cursor;
-        Some(point)
+        Some((point, false))
     }
 );
 
@@ -427,6 +426,32 @@ impl NavAgent3d {
         self.stop();
         self.current_face = path.first_face();
         self.path = Some(path);
+    }
+
+    /// Restore a surface path at its start and bind transport to the current deck pose.
+    /// A zero-length path restores an already arrived passenger.
+    pub fn resume_surface_path(
+        &mut self,
+        nav: &crate::NavMesh3dQuery,
+        path: NavPath3d,
+    ) -> Result<Vec3, crate::NavQueryError> {
+        if !nav.is_path_current(&path) || !path.links().is_empty() {
+            return Err(crate::NavQueryError::InvalidLinkEndpoints);
+        }
+        let start = path.waypoint(0).ok_or(crate::NavQueryError::NoMesh)?;
+        self.follow_path(path);
+        self.motion_remainder = Some((start.as_vec3(), start - start.as_vec3().as_dvec3()));
+        self.next = 1;
+        if let Some(key) = self.current_face.filter(|key| key.island.0 != 0)
+            && let Some(deck) = nav.view().island(key.island)
+        {
+            self.passenger = Some(platform::Passenger {
+                key,
+                pose: deck.pose,
+                local_velocity: hodox::verim::Vec3::ZERO,
+            });
+        }
+        Ok(start.as_vec3())
     }
 
     /// Clears the destination, path, and published velocity.
@@ -697,7 +722,8 @@ impl NavAgent3d {
                 && remaining > 0.
                 && let Some(nav) = query
             {
-                let Some(mut point) = nav.trace(self, position, proposed, target) else {
+                let Some((mut point, replaced)) = nav.trace(self, position, proposed, target)
+                else {
                     break;
                 };
                 if vertical_tolerance.is_some() {
@@ -706,6 +732,14 @@ impl NavAgent3d {
                 if point.distance(proposed) > crate::traversal::WAYPOINT_TOLERANCE {
                     position = point;
                     break;
+                }
+                if replaced {
+                    position = point;
+                    if remaining >= distance {
+                        break;
+                    }
+                    distance -= remaining;
+                    continue;
                 }
                 proposed = point;
             }

@@ -227,13 +227,6 @@ impl NavMesh3dQuery {
     pub(crate) fn source_point(&self, point: DVec3) -> H {
         to_h(point - self.source_to_local)
     }
-    pub(crate) fn retained_after_carve(&self, path: &NavPath3d) -> bool {
-        path.sequence != self.runtime.history.seq
-            && matches!(
-                path.corridor.revalidate(&self.view(), self.view_filter()),
-                hodox::CorridorStatus::TopologyChanged
-            )
-    }
     pub(crate) fn live_path(
         &self,
         output: crate::runtime::Planned<hodox::verim::DVec3>,

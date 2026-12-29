@@ -113,6 +113,10 @@ pub fn install(app: &mut App) -> DemoResult {
 }
 
 pub fn tick(world: &mut World) {
+    if let Some(time) = world.get_resource::<FixedTime>() {
+        let tick = time.tick();
+        world.resource_mut::<NavMesh3dQuery>().begin_tick(tick);
+    }
     let delta = world
         .get_resource::<FixedTime>()
         .map_or(1.0 / 60.0, FixedTime::delta_seconds)

@@ -265,7 +265,9 @@ fn set_capture_state_at(world: &mut World, seconds: f32, raised: bool, preset: u
     }
     simulation::step_bridge(world, 0.0);
     crate::world::update_weather(world, seconds);
-    crate::ferry::Boarding::restore(world, None).expect("capture ferry staging");
+    crate::ferry::Boarding::stage(world, world.resource(), None).expect("capture ferry staging")(
+        world,
+    );
     crate::scene_visuals::sync(world);
     crate::scene_visuals::update_camera(world);
 }

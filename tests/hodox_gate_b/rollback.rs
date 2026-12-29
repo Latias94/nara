@@ -336,6 +336,9 @@ fn runner(candidate: bool, mismatch: bool) -> Result<RollbackWorldRunner, NetErr
     Ok(r)
 }
 fn simulation(mismatch: bool, limits: PortableEnvelopeLimits) -> Sim {
+    simulation_with_island(mismatch, limits, false)
+}
+fn simulation_with_island(mismatch: bool, limits: PortableEnvelopeLimits, attached: bool) -> Sim {
     let mut s = Sim::new(runner(false, false).unwrap()).unwrap();
     s.enable_portable(PortableSetup {
         manifest: HostManifest {
@@ -368,6 +371,15 @@ fn simulation(mismatch: bool, limits: PortableEnvelopeLimits) -> Sim {
         factory: Box::new(move |_| {
             let mut r = runner(true, mismatch)?;
             r.step(DT, Default::default())?;
+            if attached {
+                let world = r.app_mut().world_mut()?;
+                let e = world
+                    .iter_entities()
+                    .find(|e| e.contains::<NavObstacle2d>())
+                    .unwrap()
+                    .id();
+                world.entity_mut(e).insert(NavObstacleIsland::default());
+            }
             Ok(r)
         }),
     })
@@ -733,4 +745,66 @@ fn falling_baryx_box_carves_its_rotated_footprint_after_landing() {
     assert!(nav.project(center, 0.).is_none());
     assert!(nav.project(center + Vec3::new(1.5, 0., -1.5), 0.).is_none());
     assert!(nav.project(center + Vec3::new(1.5, 0., 1.5), 0.).is_some());
+}
+
+#[test]
+fn obstacle_island_is_one_shared_rollback_component() {
+    use nara_nav::{NavObstacleIsland, hodox::identity::IslandId};
+    let mut s = simulation(false, Default::default());
+    step(&mut s, 1);
+    let obstacle = |s: &Sim| {
+        s.runner()
+            .app()
+            .world()
+            .iter_entities()
+            .find(|e| e.contains::<NavObstacle2d>())
+            .unwrap()
+            .id()
+    };
+    let e = obstacle(&s);
+    let mut absent = None;
+    s.capture(&mut absent).unwrap();
+    let initial = s.runner().canonical_digest().unwrap();
+    let mut saved = None;
+    let a = NavObstacleIsland(IslandId(10));
+    let b = NavObstacleIsland(IslandId(11));
+    s.runner_mut()
+        .app_mut()
+        .world_mut()
+        .unwrap()
+        .entity_mut(e)
+        .insert(a);
+    s.capture(&mut saved).unwrap();
+    let attached = s.runner().canonical_digest().unwrap();
+    assert_ne!(attached, initial);
+    for binding in [Some(b), None] {
+        let mut entity = s.runner_mut().app_mut().world_mut().unwrap().entity_mut(e);
+        if let Some(binding) = binding {
+            entity.insert(binding);
+        } else {
+            entity.remove::<NavObstacleIsland>();
+        }
+        assert_ne!(s.runner().canonical_digest().unwrap(), attached);
+        s.restore(saved.as_ref().unwrap()).unwrap();
+        assert_eq!(
+            s.runner().app().world().get::<NavObstacleIsland>(e),
+            Some(&a)
+        );
+        assert_eq!(s.runner().canonical_digest().unwrap(), attached);
+    }
+    let mut bytes = vec![];
+    s.encode_checkpoint(&mut bytes).unwrap();
+    let mut other = simulation_with_island(false, Default::default(), true);
+    other.decode_checkpoint(&bytes).unwrap();
+    assert_eq!(
+        other
+            .runner()
+            .app()
+            .world()
+            .get::<NavObstacleIsland>(obstacle(&other)),
+        Some(&a)
+    );
+    assert_eq!(other.runner().canonical_digest().unwrap(), attached);
+    s.restore(absent.as_ref().unwrap()).unwrap();
+    assert_eq!(s.runner().canonical_digest().unwrap(), initial);
 }

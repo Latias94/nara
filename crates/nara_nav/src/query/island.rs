@@ -15,7 +15,7 @@ pub struct GangplankSettings {
 pub(super) struct Gangplank {
     pub settings: GangplankSettings,
     pub gate: OffMeshLinkController3d,
-    pub since: u64,
+    pub eligible_at: u64,
 }
 impl NavMesh3dQuery {
     /// Pin the endpoints to their respective decks. The static island has ID zero.
@@ -48,7 +48,11 @@ impl NavMesh3dQuery {
             Gangplank {
                 settings,
                 gate,
-                since: self.runtime.history.tick,
+                eligible_at: self
+                    .runtime
+                    .history
+                    .tick
+                    .saturating_add(settings.min_dwell_ticks),
             },
         );
         self.motions.insert(id, Default::default());
@@ -97,6 +101,46 @@ impl NavMesh3dQuery {
         }
         Ok(())
     }
+    /// Number of fixed ticks before the gate may next change policy.
+    #[must_use]
+    pub fn gangplank_dwell_remaining(&self, id: OffMeshLinkId) -> Option<u64> {
+        Some(
+            self.gangplanks
+                .get(&id)?
+                .eligible_at
+                .saturating_sub(self.runtime.history.tick),
+        )
+    }
+
+    /// Restore on the receiving fixed timeline, even if its current policy already matches.
+    /// Invalid handles and dwell intervals leave the query unchanged.
+    pub fn restore_gangplank(
+        &mut self,
+        id: OffMeshLinkId,
+        policy: OffMeshLinkPolicy,
+        remaining: u64,
+    ) -> Result<(), NavQueryError> {
+        let plank = self
+            .gangplanks
+            .get(&id)
+            .ok_or(NavQueryError::UnmatchedLink)?;
+        let deadline = self
+            .runtime
+            .history
+            .tick
+            .checked_add(remaining)
+            .filter(|_| remaining <= plank.settings.min_dwell_ticks)
+            .ok_or(NavQueryError::InvalidDwell)?;
+        if !self.set_off_mesh_link_policy(id, policy) {
+            return Err(NavQueryError::LinkUnavailable);
+        }
+        self.gangplanks
+            .get_mut(&id)
+            .expect("validated gate")
+            .eligible_at = deadline;
+        Ok(())
+    }
+
     /// Evaluate once before admitting new departures, using only committed passengers.
     pub fn update_gangplanks(
         &mut self,
@@ -116,7 +160,7 @@ impl NavMesh3dQuery {
         let ids = self.gangplanks.keys().copied().collect::<Vec<_>>();
         for id in ids {
             let plank = self.gangplanks[&id];
-            if tick.saturating_sub(plank.since) < plank.settings.min_dwell_ticks {
+            if tick < plank.eligible_at {
                 continue;
             }
             let distance = self
@@ -231,6 +275,79 @@ mod tests {
             .unwrap();
         nav
     }
+    #[test]
+    fn first_step_uses_the_live_landing_and_never_chases_a_moved_launch() {
+        let mut nav = query();
+        let start = Vec3::new(3.5, 0., 1.);
+        let end = Vec3::new(5.5, 0., 1.);
+        let id = nav
+            .add_gangplank(
+                OffMeshLinkDesc::new(
+                    LinkAnchor3d::World(to_h(start.as_dvec3())),
+                    LinkAnchor3d::IslandLocal {
+                        island: SHIP,
+                        point: Point::new(0.5, 0., 1.),
+                    },
+                )
+                .bidirectional(true),
+                GangplankSettings {
+                    engage: 2.,
+                    release: 3.,
+                    min_dwell_ticks: 2,
+                },
+            )
+            .unwrap();
+        nav.update_gangplanks(2, []);
+        let mut forward = crate::NavAgent3d::default();
+        let mut reverse = crate::NavAgent3d::default();
+        forward.follow_path(nav.find_path(start, end, 0.).unwrap());
+        reverse.follow_path(nav.find_path(end, start, 0.).unwrap());
+        nav.set_island_pose(SHIP, berth(5.5, 0.)).unwrap();
+        assert_eq!(nav.off_mesh_link_policy(id), Some(Open));
+        assert_eq!(
+            forward.advance_with_query(&nav, start, 10.),
+            end + Vec3::X * 0.5
+        );
+        assert_eq!(reverse.advance_with_query(&nav, end, 10.), end);
+        assert!(reverse.active_off_mesh_link().is_none());
+    }
+
+    #[test]
+    fn dwell_is_relative_to_the_restoring_clock_for_any_prior_policy() {
+        for prior in [Closed, Open] {
+            let mut nav = query();
+            let id = nav
+                .add_gangplank(
+                    OffMeshLinkDesc::new(
+                        LinkAnchor3d::World(Point::new(3.5, 0., 1.)),
+                        LinkAnchor3d::IslandLocal {
+                            island: SHIP,
+                            point: Point::new(0.5, 0., 1.),
+                        },
+                    ),
+                    GangplankSettings {
+                        engage: 2.,
+                        release: 3.,
+                        min_dwell_ticks: 4,
+                    },
+                )
+                .unwrap();
+            nav.set_off_mesh_link_policy(id, prior);
+            assert_eq!(
+                nav.restore_gangplank(id, Closed, 5),
+                Err(NavQueryError::InvalidDwell)
+            );
+            assert_eq!(nav.off_mesh_link_policy(id), Some(prior));
+            nav.restore_gangplank(id, Closed, 2).unwrap();
+            nav.update_gangplanks(1, []);
+            assert_eq!(nav.off_mesh_link_policy(id), Some(Closed));
+            assert_eq!(nav.gangplank_dwell_remaining(id), Some(1));
+            nav.update_gangplanks(2, []);
+            assert_eq!(nav.off_mesh_link_policy(id), Some(Open));
+            assert_eq!(nav.gangplank_dwell_remaining(id), Some(4));
+        }
+    }
+
     #[test]
     fn deck_pose_deadzone_and_dwell_preserve_passengers() {
         let mut nav = query();

@@ -80,6 +80,7 @@ impl NavPath2d {
     pub(crate) fn checkpoint_eq(&self, other: &Self) -> bool {
         self == other
             && self.corridor == other.corridor
+            && self.poses == other.poses
             && self.sequence == other.sequence
             && self.recipe == other.recipe
             && Arc::ptr_eq(&self.carve_revision, &other.carve_revision)
@@ -95,10 +96,12 @@ impl NavPath2d {
         digest.push_bool(query.is_some_and(|q| q.is_path_current(self)));
         digest.push_bool(query.is_some_and(|q| self.carve_changed(q)));
         digest.push_u64(self.sequence);
-        digest.push_u64(self.corridor.len() as u64);
-        for key in self.corridor.surfaces() {
-            crate::rollback::surface_key(digest, key)?;
+        digest.push_u64(self.poses.len() as u64);
+        for (id, revision) in &self.poses {
+            digest.push_u64(id.0);
+            digest.push_u64(revision.0);
         }
+        crate::portable::digest_corridor(digest, &self.corridor.export_state())?;
         digest.push_u64(self.points.len() as u64);
         for &point in &self.precise {
             crate::rollback::dvec2(digest, point)?;
@@ -131,6 +134,7 @@ impl Wire for NavPath2d {
         w.put(self.recipe.as_ref().ok_or(Invalid)?)?;
         w.put(&self.corridor.export_state())?;
         w.put(&self.sequence)?;
+        w.put(&self.poses)?;
         w.put(&self.precise)?;
         w.put(&self.links)?;
         w.put(&self.generation)?;
@@ -140,6 +144,7 @@ impl Wire for NavPath2d {
         let recipe = r.get::<crate::runtime::Recipe<hodox::verim::DVec2>>()?;
         let corridor = recipe.corridor(&r.get()?)?;
         let sequence = r.get()?;
+        let poses = r.get()?;
         let precise = r.get::<Vec<DVec2>>()?;
         let links = r.get::<Vec<NavPathLink2d>>()?;
         check(!precise.is_empty() && links.iter().all(|l| l.start_index < precise.len() - 1))?;
@@ -147,6 +152,7 @@ impl Wire for NavPath2d {
             recipe: Some(recipe),
             corridor,
             sequence,
+            poses,
             points: precise.iter().map(|v| v.as_vec2()).collect(),
             precise,
             links,
@@ -192,8 +198,25 @@ impl NavMesh2dQuery {
         }
         let mut q = candidate.clone();
         let runtime = crate::runtime::Runtime::<hodox::verim::DVec2>::read_root(r)?;
-        runtime.verify_binding(r, candidate.mesh().map(|a| a.digest()))?;
-        q.sync_origin(r.get()?, None);
+        if let Some(asset) = candidate.mesh() {
+            let installed = asset.bundle();
+            let product = runtime.bound_product(r)?.ok_or(Bundle)?;
+            check(runtime.profile == asset.agent_profile())?;
+            for (key, source) in &installed.tiles {
+                let actual = product.tiles.get(key).ok_or(Bundle)?;
+                let mut expected = source.clone();
+                expected.profile_index = actual.profile_index;
+                if *actual != expected
+                    || product.profiles[actual.profile_index as usize]
+                        != installed.profiles[source.profile_index as usize]
+                {
+                    return Err(Bundle);
+                }
+            }
+        } else {
+            runtime.verify_binding(r, None)?;
+        }
+        q.sync_origin(r.get()?);
         q.filter = r.get()?;
         check(*runtime.world.view().origin() == to_h(-q.origin_translation))?;
         q.footprints = r.get()?;
@@ -225,10 +248,6 @@ impl NavMesh2dQuery {
         check(Arc::ptr_eq(&root, &q.runtime.world.capture()))?;
         if let Some(asset) = q.mesh() {
             q.runtime.history.source = crate::runtime::ProductSource::Planar(asset.shared_bundle());
-        }
-        if let Some(asset) = q.mesh() {
-            hodox_cook::export_checkpoint_2d(&q.runtime.world, asset.bundle())?;
-            check(q.runtime.profile == asset.agent_profile())?;
         }
         Ok(q)
     }

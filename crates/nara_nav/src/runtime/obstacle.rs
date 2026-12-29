@@ -12,9 +12,109 @@ impl NavObstacleIsland {
     }
 }
 
+// The map lives in steering history. Entity generations distinguish equal inputs,
+// and portable checkpoints remap every key through the caller's stable ordinals.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub(crate) struct Attachment {
+    island: IslandId,
+    incarnation: hodox::identity::IslandIncarnation,
+    input: glam::DVec3,
+    translation: glam::DVec3,
+    yaw: f64,
+}
+#[cfg(feature = "rollback")]
+crate::portable::record!(Attachment, island, incarnation, input, translation, yaw);
+impl Attachment {
+    #[cfg(feature = "rollback")]
+    pub(crate) fn digest(
+        &self,
+        d: &mut nara_input::replay::CanonicalDigest,
+    ) -> crate::rollback::DigestResult {
+        d.push_u64(self.island.0);
+        d.push_u64(self.incarnation.0);
+        crate::rollback::dvec3(d, self.input)?;
+        crate::rollback::dvec3(d, self.translation)?;
+        d.push_f64(self.yaw)
+    }
+
+    #[cfg(feature = "2d")]
+    pub(crate) fn rebase(
+        &mut self,
+        entity: nara_ecs::Entity,
+        poses: &nara_scene::WorldOriginRebasePoses3d,
+        delta: glam::Vec3,
+        old: glam::DVec2,
+        new: glam::DVec2,
+    ) {
+        let before = glam::DVec2::new(self.input.x, self.input.z) + old;
+        let after = poses
+            .translate_position(entity, before.as_vec2().extend(0.), delta)
+            .truncate();
+        let correction = after.as_dvec2() - new - (before - old);
+        // Shift the reference frame with any rounding in the published ECS pose.
+        // A separate edit in this tick still differs from this predicted input.
+        let shift = glam::DVec3::new(correction.x, 0., correction.y);
+        self.input += shift;
+        self.translation += shift;
+    }
+
+    #[cfg(feature = "3d")]
+    pub(crate) fn live_affine(
+        &self,
+        view: &hodox::NavView3d,
+        mut affine: glam::Affine3A,
+        position: glam::Vec3,
+    ) -> Option<glam::Affine3A> {
+        let yaw = view.island(self.island)?.pose.yaw_rad - self.yaw;
+        affine.matrix3 = glam::Mat3A::from_rotation_y(yaw as f32) * affine.matrix3;
+        affine.translation = position.into();
+        Some(affine)
+    }
+
+    // Input and output are in source space. The cut remains in the original
+    // attachment frame even when the ECS transform is stationary on a moving deck.
+    pub(crate) fn resolve<V: SurfacePoint>(
+        view: &hodox::NavView<V>,
+        island: IslandId,
+        input: glam::DVec3,
+        previous: Option<&Self>,
+        cut: Option<&mut Carve>,
+    ) -> Option<(Self, glam::DVec3)> {
+        let record = view.island(island)?;
+        let binding = previous
+            .copied()
+            .filter(|p| {
+                p.island == island && p.incarnation == record.incarnation && p.input == input
+            })
+            .unwrap_or(Self {
+                island,
+                incarnation: record.incarnation,
+                input,
+                translation: glam::DVec3::from_array(record.pose.translation.xyz().to_array()),
+                yaw: record.pose.yaw_rad,
+            });
+        let point = |p: glam::DVec3| V::from_xyz(DVec3::from_array(p.to_array()));
+        let frame = hodox::IslandPose::new(point(binding.translation), binding.yaw)?;
+        if let Some(cut) = cut {
+            cut.center =
+                glam::DVec3::from_array(frame.world_to_local(point(cut.center)).xyz().to_array());
+            cut.yaw = cut
+                .yaw
+                .map(|yaw| yaw - frame.yaw_rad)
+                .or_else(|| (frame.yaw_rad != 0.).then_some(-frame.yaw_rad));
+            cut.local = true;
+        }
+        let live = record
+            .pose
+            .local_to_world(frame.world_to_local(point(input)));
+        Some((binding, glam::DVec3::from_array(live.xyz().to_array())))
+    }
+}
+
 /// Planar coordinates occupy XZ, as in SurfacePoint::xyz.
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub(crate) struct Carve {
+    pub local: bool,
     pub center: glam::DVec3,
     pub half: glam::DVec3,
     pub yaw: Option<f64>,
@@ -22,7 +122,11 @@ pub(crate) struct Carve {
 }
 impl Carve {
     pub fn obstacle<V: SurfacePoint>(self, view: &hodox::NavView<V>) -> Option<DynamicObstacle<V>> {
-        let pose = view.island(self.island)?.pose;
+        let pose = if self.local {
+            hodox::IslandPose::new(V::from_xyz(DVec3::ZERO), 0.)?
+        } else {
+            view.island(self.island)?.pose
+        };
         let center = pose.world_to_local(V::from_xyz(DVec3::from_array(self.center.to_array())));
         let half = DVec3::from_array(self.half.to_array());
         let obstacle = if self.yaw.unwrap_or_default() != 0.
@@ -52,6 +156,7 @@ impl Carve {
         &self,
         d: &mut nara_input::replay::CanonicalDigest,
     ) -> crate::rollback::DigestResult {
+        d.push_bool(self.local);
         crate::rollback::dvec3(d, self.center)?;
         crate::rollback::dvec3(d, self.half)?;
         d.push_bool(self.yaw.is_some());
@@ -61,7 +166,7 @@ impl Carve {
     }
 }
 #[cfg(feature = "rollback")]
-crate::portable::record!(Carve, center, half, yaw, island);
+crate::portable::record!(Carve, local, center, half, yaw, island);
 
 impl<V: SurfacePoint> Runtime<V> {
     // A new snapshot may change the ordering of the other obstacles. Keep a
@@ -73,18 +178,21 @@ impl<V: SurfacePoint> Runtime<V> {
         offset: glam::DVec3,
     ) -> Vec<DynamicObstacle<V>> {
         let view = self.world.view();
+        let mut consumed = vec![false; previous.len()];
         next.iter()
-            .enumerate()
-            .filter_map(|(index, input)| {
-                if input.island.0 != 0 {
-                    let old = if previous.get(index) == Some(input) {
-                        Some(index)
-                    } else {
-                        previous.iter().position(|p| p == input)
-                    };
-                    if let Some(bound) = old.and_then(|i| self.obstacles.get(i)) {
-                        return Some(bound.clone());
-                    }
+            .filter_map(|input| {
+                if input.local {
+                    return input.obstacle(&view);
+                }
+                if input.island.0 != 0
+                    && let Some((index, _)) = previous
+                        .iter()
+                        .enumerate()
+                        .find(|(i, p)| !consumed[*i] && *p == input)
+                    && let Some(bound) = self.obstacles.get(index)
+                {
+                    consumed[index] = true;
+                    return Some(bound.clone());
                 }
                 Carve {
                     center: input.center - offset,

@@ -294,17 +294,33 @@ mod checkpoint {
         #[schema(discriminant = 2)]
         Crossing { progress: f32 },
         #[schema(discriminant = 3)]
-        Deck { local: Vec3 },
+        Deck { local: Vec3, arrived: bool },
     }
 
     #[derive(Clone, Debug, PartialEq, SchemaValue)]
     pub struct Boarding {
         open: bool,
         draining: bool,
+        remaining_dwell: u64,
         passengers: Vec<Passenger>,
     }
 
     impl Boarding {
+        #[cfg(all(test, not(target_arch = "wasm32")))]
+        pub fn invalid_passenger(&mut self, zero_progress: bool) {
+            self.draining = true;
+            self.open = false;
+            self.passengers[3] = if zero_progress {
+                Passenger::Crossing { progress: 0. }
+            } else {
+                // Inside the coarse record bounds but outside the mounted deck.
+                Passenger::Deck {
+                    local: Vec3::new(-7.129, FLOOR, 0.),
+                    arrived: false,
+                }
+            };
+        }
+
         pub fn capture(world: &World) -> Self {
             let ferry = world.resource::<Ferry>();
             let nav = world.resource::<NavMesh3dQuery>();
@@ -323,6 +339,7 @@ mod checkpoint {
                     } else if aboard(agent) || position.x > world::CHANNEL_LEFT {
                         Passenger::Deck {
                             local: narrow(pose.world_to_local(wide(position))),
+                            arrived: agent.is_finished(),
                         }
                     } else if agent.destination().is_some() {
                         Passenger::Walking { position }
@@ -334,6 +351,9 @@ mod checkpoint {
             Self {
                 open: policy == Some(OffMeshLinkPolicy::Open),
                 draining: policy == Some(OffMeshLinkPolicy::DrainOnly),
+                remaining_dwell: nav
+                    .gangplank_dwell_remaining(ferry.plank)
+                    .expect("mounted ferry"),
                 passengers,
             }
         }
@@ -353,9 +373,10 @@ mod checkpoint {
                             && position.y.abs() < 0.01
                     }
                     Passenger::Crossing { progress } => {
-                        (self.open || self.draining) && (0.0..1.0).contains(&progress)
+                        (self.open || (self.draining && progress > 0.))
+                            && (0.0..1.0).contains(&progress)
                     }
-                    Passenger::Deck { local } => {
+                    Passenger::Deck { local, .. } => {
                         (-7.13..=-5.37).contains(&local.x)
                             && (local.y - FLOOR).abs() < 0.01
                             && local.z.abs() <= 1.63
@@ -368,23 +389,31 @@ mod checkpoint {
             Ok(())
         }
 
-        pub fn restore(world: &mut World, saved: Option<Self>) -> DemoResult {
+        pub fn stage(
+            world: &World,
+            state: &TideportSimulation,
+            saved: Option<Self>,
+        ) -> DemoResult<impl FnOnce(&mut World) + use<>> {
             let ferry = *world.resource::<Ferry>();
-            let state = world.resource::<TideportSimulation>();
             let pose = hull(state, world.resource::<TransitRoutes>());
             let saved = saved.unwrap_or_else(|| Self {
                 open: state.ferry.distance == 0.,
                 draining: false,
+                remaining_dwell: 0,
                 passengers: SEATS
                     .map(|local| {
                         if state.ferry.distance > 0. {
-                            Passenger::Deck { local }
+                            Passenger::Deck {
+                                local,
+                                arrived: true,
+                            }
                         } else {
                             Passenger::Waiting
                         }
                     })
                     .into(),
             });
+            saved.validate()?;
             let policy = if saved.open {
                 OffMeshLinkPolicy::Open
             } else if saved.draining {
@@ -392,14 +421,17 @@ mod checkpoint {
             } else {
                 OffMeshLinkPolicy::Closed
             };
-            {
-                let mut nav = world.resource_mut::<NavMesh3dQuery>();
-                nav.set_island_pose(SHIP, pose)
-                    .map_err(|e| format!("restore ferry {e:?}"))?;
-                nav.set_off_mesh_link_policy(ferry.plank, policy);
+            // Fork the query authority. No publication or passenger escapes a failed load.
+            let mut nav = world.resource::<NavMesh3dQuery>().clone();
+            if let Some(time) = world.get_resource::<FixedTime>() {
+                nav.begin_tick(time.tick());
             }
+            nav.set_island_pose(SHIP, pose)
+                .map_err(|e| format!("restore ferry {e:?}"))?;
+            nav.restore_gangplank(ferry.plank, policy, saved.remaining_dwell)?;
+            let pose = nav.view().island(SHIP).ok_or("missing ferry")?.pose;
+            let mut staged = Vec::with_capacity(SEATS.len());
             for (i, passenger) in saved.passengers.into_iter().enumerate() {
-                let nav = world.resource::<NavMesh3dQuery>();
                 let goal = on_deck(pose, SEATS[i]);
                 let mut agent = walk(goal);
                 let position = match passenger {
@@ -407,9 +439,14 @@ mod checkpoint {
                         agent = NavAgent3d::default();
                         queue(i)
                     }
-                    Passenger::Walking { position } => position,
+                    Passenger::Walking { position } => {
+                        let target = if saved.open { goal } else { QUAY };
+                        nav.find_path(position, target, 0.01)
+                            .ok_or("missing ferry approach")?;
+                        position
+                    }
                     Passenger::Crossing { progress } => agent.resume_off_mesh_link_on_query(
-                        nav,
+                        &nav,
                         ActiveOffMeshLink3d {
                             id: ferry.plank,
                             start: QUAY,
@@ -419,21 +456,32 @@ mod checkpoint {
                             tag: 0,
                         },
                     )?,
-                    Passenger::Deck { local } => {
+                    Passenger::Deck { local, arrived } => {
                         let position = on_deck(pose, local);
-                        agent.follow_path(
-                            nav.find_path(position, goal, 0.35)
-                                .ok_or("missing ferry deck path")?,
-                        );
+                        let target = if arrived { position } else { goal };
+                        let path = nav
+                            .find_path(position, target, 0.001)
+                            .ok_or("missing ferry deck path")?;
+                        let position = agent.resume_surface_path(&nav, path)?;
+                        if !aboard(&agent) || (arrived && !agent.is_finished()) {
+                            return Err("invalid deck binding".into());
+                        }
                         position
                     }
                 };
-                world
-                    .entity_mut(ferry.riders[i])
-                    .insert((agent, Transform::from_translation(position)));
+                staged.push((
+                    ferry.riders[i],
+                    agent,
+                    Transform::from_translation(position),
+                ));
             }
-            finish(world);
-            Ok(())
+            Ok(move |world: &mut World| {
+                *world.resource_mut::<NavMesh3dQuery>() = nav;
+                for (entity, agent, pose) in staged {
+                    world.entity_mut(entity).insert((agent, pose));
+                }
+                finish(world);
+            })
         }
     }
 }

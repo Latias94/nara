@@ -159,6 +159,35 @@ fn build(
     Ok(builder.start()?)
 }
 
+pub(super) fn check_navigation(world: &World) -> DemoResult {
+    let nav = world.resource::<NavMesh2dQuery>();
+    let (obstacle, pose) = world
+        .try_query::<(&NavObstacle2d, &Transform)>()
+        .ok_or("missing barge")?
+        .single(world)?;
+    let axis = (pose.rotation * Vec3::X).truncate();
+    if !obstacle.carve
+        || nav.view().dirty_tile_count() != 0
+        || nav.contains_point(pose.xy() + axis * 40., nav.filter())
+        || !nav.contains_point(pose.xy() + axis.perp() * 16., nav.filter())
+    {
+        return Err("rotated barge failed inside/outside navigation probes".into());
+    }
+    let bridge = |filter: &NavQueryFilter| {
+        nav.find_path(Vec2::new(384., 160.), START, filter)
+            .and_then(|path| path.links().first().map(|link| link.tag))
+    };
+    let mut baseline = nav.filter().clone();
+    baseline.set_area_cost(NavAreaId(1), 1.)?;
+    if !world.resource::<Game>().surge
+        || bridge(&baseline) != Some(1)
+        || bridge(nav.filter()) != Some(0)
+    {
+        return Err("north bridge did not reprice under the active surge".into());
+    }
+    Ok(())
+}
+
 fn check_scene(runner: &OffscreenRunner, preset: Preset) -> DemoResult {
     let world = runner.runtime().world();
     check_spatial_storage(world)?;
@@ -193,9 +222,7 @@ fn check_scene(runner: &OffscreenRunner, preset: Preset) -> DemoResult {
         "instances={instances} particles={particles} trails={trails} landed={landed} bridge={} hits={} lighting={stats:?}",
         game.saw_bridge, game.score
     );
-    if world.resource::<NavMesh2dQuery>().view().dirty_tile_count() != 0 || !game.surge {
-        return Err("missing exact barge carve or north bridge surge".into());
-    }
+    check_navigation(world)?;
     if stats.has_overflow()
         || stats.occluders.applied == 0
         || stats.spot_lights.applied == 0
