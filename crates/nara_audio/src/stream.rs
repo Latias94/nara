@@ -763,7 +763,9 @@ impl StreamSoundData {
     ) -> Self {
         #[cfg(not(target_arch = "wasm32"))]
         if output == AudioOutput::Device {
-            return Self::Native(transport::StreamSoundData::new(decoder, settings));
+            return Self::Native(
+                transport::StreamSoundData::new(decoder, settings).with_pump(pump),
+            );
         }
         #[cfg(target_arch = "wasm32")]
         let _ = output;

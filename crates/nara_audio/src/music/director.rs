@@ -45,6 +45,7 @@ pub struct MusicDirector {
     playing: Option<MusicPrefetch>,
     incoming: Option<(u64, MusicPrefetch)>,
     waiting: Option<(u32, MusicPrefetch)>,
+    output: Option<crate::mixer::OutputIdentity>,
 }
 impl MusicDirector {
     pub fn new(mut deck: MusicDeck, def: MusicScore, sample_rate: u32) -> Result<Self, MusicError> {
@@ -84,6 +85,7 @@ impl MusicDirector {
             playing: None,
             incoming: None,
             waiting: None,
+            output: None,
         })
     }
     pub fn deck(&self) -> &MusicDeck {
@@ -102,6 +104,13 @@ impl MusicDirector {
                 .rate
                 .store(mixer.render_control()?.sample_rate(), Ordering::Release);
             self.deck.start(mixer, clips)?;
+            self.output = Some(mixer.output_identity());
+        } else if self
+            .output
+            .as_ref()
+            .is_none_or(|owner| !owner.same_output(&mixer.output_identity()))
+        {
+            return Err(AudioError::OutputChanged);
         }
         Ok(())
     }
@@ -160,9 +169,22 @@ impl MusicDirector {
         self.arm(r, frame, None);
         Ok(frame)
     }
+    fn stream_ready(&mut self, prefetch: &MusicPrefetch) -> Result<bool, MusicError> {
+        if prefetch.state() != MusicPrefetchState::Ready {
+            return Ok(false);
+        }
+        if self
+            .output
+            .as_ref()
+            .is_none_or(|output| !prefetch.owned_by(output))
+        {
+            return Err(MusicError::StalePrefetch);
+        }
+        Ok(self.sender.has_space())
+    }
     pub fn request_stream(&mut self, to: u32, prefetch: MusicPrefetch) -> Result<u64, MusicError> {
         let (r, frame) = self.boundary(to)?;
-        if prefetch.state() == MusicPrefetchState::Ready && self.sender.has_space() {
+        if self.stream_ready(&prefetch)? {
             self.arm(r, frame, Some(prefetch));
         } else {
             self.cancel();
@@ -242,13 +264,17 @@ impl MusicDirector {
             s.fill()?;
         }
         if let Some((to, s)) = self.waiting.take() {
+            let Ok(ready) = self.stream_ready(&s) else {
+                self.cancel();
+                return Err(AudioError::OutputChanged);
+            };
             let Ok((rule, frame)) = self.boundary(to) else {
                 self.cancel();
                 return Ok(());
             };
             // A new device rate or a missed deadline invalidates the old frame.
             // Always derive the next boundary from the current transport.
-            if s.state() == MusicPrefetchState::Ready && self.sender.has_space() {
+            if ready {
                 self.arm(rule, frame, Some(s));
             } else {
                 self.publish(to, frame);

@@ -5,7 +5,10 @@ use nara_app::{
     RuntimeCloseContext, RuntimeCloseParticipant, RuntimeCloseParticipantError,
     RuntimeCloseProgress,
 };
-use std::sync::{Mutex, TryLockError};
+use std::sync::{
+    Mutex, TryLockError,
+    atomic::{AtomicBool, Ordering},
+};
 #[cfg(not(target_family = "wasm"))]
 use std::time::{Duration, Instant};
 
@@ -27,6 +30,7 @@ fn returned(control: &RenderControl) -> bool {
 }
 impl Drop for ExitGuard {
     fn drop(&mut self) {
+        retry_late_reclaim(true);
         if !self.1 || returned(&self.0) {
             return;
         }
@@ -47,6 +51,7 @@ impl Drop for ExitGuard {
 // The registry remains the owner even if the OS refuses to create a worker.
 // WebAudio normally returns synchronously and can also reap on the next close.
 static LATE: Mutex<Vec<RenderControl>> = Mutex::new(Vec::new());
+static NEEDS_DRAIN: AtomicBool = AtomicBool::new(false);
 fn reap_late() -> bool {
     let mut controls = std::mem::take(
         &mut *LATE
@@ -60,35 +65,74 @@ fn reap_late() -> bool {
     pending.extend(controls);
     pending.is_empty()
 }
+#[cfg(not(target_family = "wasm"))]
+fn start_late_worker() -> bool {
+    static WORKER: Mutex<Option<std::thread::Thread>> = Mutex::new(None);
+    let mut worker = WORKER
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner);
+    if let Some(thread) = worker.as_ref() {
+        thread.unpark();
+        return true;
+    }
+    let Ok(handle) = std::thread::Builder::new()
+        .name("nara-audio-output-reaper".into())
+        .spawn(|| {
+            loop {
+                if reap_late() {
+                    std::thread::park();
+                } else {
+                    std::thread::park_timeout(Duration::from_millis(10));
+                }
+            }
+        })
+    else {
+        return false;
+    };
+    *worker = Some(handle.thread().clone());
+    true
+}
+
+// Control only. Claim one pass before destroying anything, so a destructor
+// can reenter maintenance or enqueue a different output without losing its wake.
+pub(super) fn retry_late_reclaim(force: bool) {
+    if !NEEDS_DRAIN.load(Ordering::Acquire) {
+        return;
+    }
+    #[cfg(not(target_family = "wasm"))]
+    {
+        static LAST_RETRY: Mutex<Option<Instant>> = Mutex::new(None);
+        let mut last = LAST_RETRY
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        if !force && last.is_some_and(|time| time.elapsed() < Duration::from_millis(10)) {
+            return;
+        }
+        *last = Some(Instant::now());
+    }
+    #[cfg(target_family = "wasm")]
+    let _ = force;
+    if NEEDS_DRAIN.swap(false, Ordering::AcqRel) && !reap_late() {
+        #[cfg(not(target_family = "wasm"))]
+        if start_late_worker() {
+            return;
+        }
+        NEEDS_DRAIN.store(true, Ordering::Release);
+    }
+}
 fn sustain(control: RenderControl) {
+    #[cfg(not(target_family = "wasm"))]
+    enqueue_late(control, start_late_worker);
+    #[cfg(target_family = "wasm")]
+    enqueue_late(control, reap_late);
+}
+fn enqueue_late(control: RenderControl, service: impl FnOnce() -> bool) {
     LATE.lock()
         .unwrap_or_else(std::sync::PoisonError::into_inner)
         .push(control);
-    #[cfg(not(target_family = "wasm"))]
-    {
-        static WORKER: std::sync::OnceLock<std::thread::Thread> = std::sync::OnceLock::new();
-        if let Some(worker) = WORKER.get() {
-            worker.unpark();
-            return;
-        }
-        let _ = std::thread::Builder::new()
-            .name("nara-audio-output-reaper".into())
-            .spawn(|| {
-                if WORKER.set(std::thread::current()).is_err() {
-                    WORKER.get().unwrap().unpark();
-                    return;
-                }
-                loop {
-                    if reap_late() {
-                        std::thread::park();
-                    } else {
-                        std::thread::park_timeout(Duration::from_millis(10));
-                    }
-                }
-            });
+    if !service() {
+        NEEDS_DRAIN.store(true, Ordering::Release);
     }
-    #[cfg(target_family = "wasm")]
-    reap_late();
 }
 
 #[derive(Default)]
@@ -99,6 +143,7 @@ pub(crate) struct AudioClose {
 }
 impl Drop for AudioClose {
     fn drop(&mut self) {
+        retry_late_reclaim(true);
         if let Some(control) = self.output.take()
             && !returned(&control)
         {
@@ -111,6 +156,7 @@ impl RuntimeCloseParticipant for AudioClose {
         &mut self,
         ctx: &mut RuntimeCloseContext<'_>,
     ) -> Result<RuntimeCloseProgress, RuntimeCloseParticipantError> {
+        retry_late_reclaim(true);
         if let Some(mut mixer) = ctx.with_world_mut(|world| world.remove_resource::<AudioMixer>()) {
             // The director owns the control-side prefetch decoders. Native
             // stream workers instead retire through their renderer leases.
@@ -128,6 +174,7 @@ impl RuntimeCloseParticipant for AudioClose {
         _: &mut RuntimeCloseContext<'_>,
     ) -> Result<RuntimeCloseProgress, RuntimeCloseParticipantError> {
         use RuntimeCloseProgress::*;
+        retry_late_reclaim(false);
         if self
             .output
             .as_ref()
@@ -138,6 +185,14 @@ impl RuntimeCloseParticipant for AudioClose {
         // Dropping the final control endpoint releases queued and active sounds,
         // signalling native decoder workers before polling their weak leases.
         self.output = None;
+        #[cfg(not(target_arch = "wasm32"))]
+        if self
+            .pump
+            .as_ref()
+            .is_some_and(crate::stream::PcmPump::workers_pending)
+        {
+            return Ok(Pending);
+        }
         self.pump = None;
         if let Some(pool) = &self.pool {
             match pool.try_lock() {
@@ -228,6 +283,33 @@ mod tests {
             close.drive_retirement(),
             RuntimeCandidateRetirementState::Retired
         );
+    }
+    #[test]
+    fn late_reclaim_after_spawn_failure_runs_on_maintenance_and_shutdown() {
+        for shutdown in [false, true] {
+            let mut maintenance = AudioMixer::mock().unwrap();
+            let mut original = AudioMixer::mock().unwrap();
+            let backend = detach(&mut original);
+            let owner = Arc::downgrade(&original.render.0);
+            let control = original.render.0.clone();
+            original.render.1 = false;
+            drop(original);
+            // Retain the control endpoint exactly as a timed-out close would.
+            enqueue_late(control, || false);
+            drop(backend);
+            assert!(owner.upgrade().is_some());
+            if shutdown {
+                drop(maintenance);
+            } else {
+                let deadline = Instant::now() + Duration::from_secs(2);
+                while owner.upgrade().is_some() {
+                    assert!(Instant::now() < deadline);
+                    maintenance.sync_dsp().unwrap();
+                    std::thread::yield_now();
+                }
+            }
+            assert!(owner.upgrade().is_none());
+        }
     }
     #[test]
     fn standalone_timeout_retains_receiver_until_late_exit() {
