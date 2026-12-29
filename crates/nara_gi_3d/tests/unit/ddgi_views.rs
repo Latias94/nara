@@ -111,6 +111,7 @@ fn ddgi_retires_replaced_and_empty_view_sets_on_commit() {
                 stamp,
                 |_| false,
                 || Committed {
+                    hardware: false,
                     mode: GiDebugViewMode::Off,
                     camera,
                     stamp,

@@ -4,6 +4,30 @@ use std::fmt;
 
 use super::{GpuContext, GpuDeviceRequirements, GpuFeatureTier};
 
+mod blas_pool;
+mod meta;
+mod tlas;
+
+pub use blas_pool::{BlasMeshKey, BlasPool, PooledMeshRtGeometry};
+pub use meta::{RtGeometryMeta, RtGeometryMetaTable};
+pub use tlas::{ActiveRtScene, RtSceneInstance, RtSceneResources, RtSceneSnapshot, TlasBuilder};
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, thiserror::Error)]
+pub enum RtSceneError {
+    #[error(transparent)]
+    Descriptor(#[from] RayTracingDescriptorError),
+    #[error("inline ray queries are disabled on this device")]
+    Unsupported,
+    #[error("ray tracing resources belong to another device epoch")]
+    StaleEpoch,
+    #[error("geometry requires BLAS_INPUT buffers covering both indexed triangle spans")]
+    InvalidBuffers,
+    #[error("scene exceeds acceleration structure or metadata capacity")]
+    Capacity,
+    #[error("instance references a missing BLAS")]
+    MissingBlas,
+}
+
 const QUERY: wgpu::Features = wgpu::Features::EXPERIMENTAL_RAY_QUERY;
 
 fn native_backend(backend: wgpu::Backend) -> bool {
@@ -250,11 +274,19 @@ impl BlasGeometryDesc {
         }
         let index_count = u32::try_from(indices.len())
             .map_err(|_| RayTracingDescriptorError::InvalidTriangles)?;
-        if vertex_count < 3
-            || index_count == 0
-            || !index_count.is_multiple_of(3)
-            || indices.iter().any(|&i| i >= vertex_count)
-        {
+        let desc = Self::from_counts(vertex_count, index_count, flags)?;
+        if indices.iter().any(|&i| i >= vertex_count) {
+            return Err(RayTracingDescriptorError::InvalidTriangles);
+        }
+        Ok(desc)
+    }
+
+    fn from_counts(
+        vertex_count: u32,
+        index_count: u32,
+        flags: u8,
+    ) -> Result<Self, RayTracingDescriptorError> {
+        if vertex_count < 3 || index_count == 0 || !index_count.is_multiple_of(3) {
             return Err(RayTracingDescriptorError::InvalidTriangles);
         }
         Ok(Self {

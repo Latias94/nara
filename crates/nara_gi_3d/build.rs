@@ -1,6 +1,8 @@
 use std::{env, error::Error, path::PathBuf};
 
-use nara_shader_build::build::{BuiltinShader, MultiRootResolver, write_builtins_dedup};
+use nara_shader_build::build::{
+    BuiltinCapabilities, BuiltinShader, MultiRootResolver, write_builtins_dedup,
+};
 
 fn main() -> Result<(), Box<dyn Error>> {
     let shaders = PathBuf::from(env::var_os("CARGO_MANIFEST_DIR").ok_or("missing manifest dir")?)
@@ -11,6 +13,10 @@ fn main() -> Result<(), Box<dyn Error>> {
             BuiltinShader::stock("SSCS", "gi::sscs"),
             BuiltinShader::stock("DDGI_UPDATE", "gi::ddgi_update"),
             BuiltinShader::stock("DDGI_RESOLVE", "gi::ddgi_resolve"),
+            BuiltinShader {
+                capabilities: BuiltinCapabilities::RayQuery,
+                ..BuiltinShader::stock("DDGI_UPDATE_RT", "gi::ddgi_update_rt")
+            },
         ],
     )?;
     Ok(())
