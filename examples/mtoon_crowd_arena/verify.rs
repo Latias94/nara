@@ -1,0 +1,210 @@
+use super::*;
+use nara::{render_core::RenderFrameTarget, render_wgpu::write_rgba8_png};
+use std::{path::PathBuf, time::Duration};
+
+fn tap(runner: &mut OffscreenRunner, keys: &'static [KeyCode]) -> DemoResult {
+    use nara::input::{
+        ButtonTransitionPhase::{Pressed, Released},
+        InputEdge, InputEdgeKind, InputWindowId,
+    };
+    runner
+        .runtime_mut()
+        .apply_command(move |world: &mut World| {
+            for &key in keys {
+                for phase in [Pressed, Released] {
+                    world.write_message(InputEdge::new(
+                        InputWindowId::UNSPECIFIED,
+                        InputSeatId::PRIMARY,
+                        InputEdgeKind::Key { key, phase },
+                    ));
+                }
+            }
+        })?;
+    Ok(())
+}
+
+fn inspect(world: &World, count: usize, close: bool) {
+    let hero = world.resource::<motion::Hero>();
+    let player = world.get::<AnimationGraphPlayer>(hero.owner).unwrap();
+    assert!(player.error().is_none(), "{:?}", player.error());
+    let buffer = world.get::<SkinPoseBuffer3d>(hero.owner).unwrap();
+    let delta = |i: usize| {
+        let id = buffer.layout().palette_to_dfs(i).unwrap();
+        let raw = buffer.pose().local(id).rotation;
+        let solved = world.get::<Transform>(hero.joints[i]).unwrap().rotation;
+        raw.angle_between(solved).abs()
+    };
+    let (ik, spring, hit) = (delta(2), delta(12), delta(7));
+    let z = world.get::<Transform>(hero.owner).unwrap().translation.z;
+    let crowd = world.resource::<Crowd>();
+    let skin = world
+        .try_query::<&SkinnedMultiMesh3d>()
+        .unwrap()
+        .iter(world)
+        .next()
+        .unwrap();
+    println!(
+        "agents={count} lod={:?} palettes={} shared={} ik={ik:.5} spring={spring:.5} hit={hit:.5} warp_z={z:.3}",
+        crowd.tiers,
+        skin.palettes.palette_count(),
+        crowd.shared
+    );
+    assert_eq!(crowd.tiers.iter().sum::<usize>(), count);
+    assert_eq!(skin.palettes.instance_palette_slots().len(), count);
+    assert!(crowd.shared > 0 && crowd.shared < crowd.tiers[2]);
+    assert!(crowd.tiers.iter().all(|&n| n > 0));
+    for (joint, height) in [(3, 0.22), (6, 0.08)] {
+        let foot = world
+            .get::<GlobalTransform>(hero.joints[joint])
+            .unwrap()
+            .translation();
+        assert!(
+            (foot.y - height).abs() < 0.015,
+            "foot {joint} missed the step: {foot:?}"
+        );
+    }
+    assert!(ik > 0.001 && spring > 0.001);
+    if close {
+        assert!(hit > 0.001 && (z - 0.59).abs() < 0.001);
+        assert!(
+            world
+                .get::<HitReaction3d>(hero.owner)
+                .unwrap()
+                .pending_impulses
+                .is_empty()
+        );
+    }
+}
+
+pub fn run(dir: Option<PathBuf>) -> DemoResult {
+    if let Some(dir) = &dir {
+        std::fs::create_dir_all(dir)?;
+    }
+    let (gpu, mut config) = showcase_verify::request_offscreen()?;
+    println!("adapter={}", gpu.adapter().get_info().name);
+    config.warmup_frames = 10;
+    config.assert_zero_steady_allocations = true;
+    let mut images: Vec<Vec<u8>> = Vec::new();
+    for (name, shot, night, count) in [
+        ("mtoon_crowd_parade", 0, false, 5000),
+        ("mtoon_hero_kinematics", 1, false, 5000),
+        ("mtoon_twilight_rim", 0, true, 5000),
+        ("mtoon_crowd_dense", 2, false, 10000),
+    ] {
+        let mut app = App::new();
+        app.add_plugins(DefaultPlugins::offscreen())?;
+        let mut builder = OffscreenRunner::builder(gpu.clone(), app, SIZE, config)?;
+        let image = builder.primary_image();
+        let state = Director::new(shot, night, count);
+        configure(builder.app_mut(), RenderTarget::Image(image.image()), state)?;
+        let mut runner = builder.start()?;
+        let dt = Duration::from_millis(80);
+        if shot == 1 {
+            tap(&mut runner, &[KeyCode::KeyM])?;
+        }
+        runner.step_frames(10, dt)?;
+        let palette = |world: &World| {
+            let skin = world
+                .try_query::<&SkinnedMultiMesh3d>()
+                .unwrap()
+                .iter(world)
+                .next()
+                .unwrap();
+            let slot = skin.palettes.instance_palette_slots()[50] as usize;
+            skin.palettes.matrices()[slot * skin.palettes.joints_per_instance() as usize + 1]
+        };
+        let before = palette(runner.runtime().world());
+        if shot == 1 {
+            tap(&mut runner, &[KeyCode::KeyH])?;
+        }
+        let frame = runner.step_frames(3, dt)?;
+        let work = &frame.report.work;
+        let instances = frame
+            .report
+            .world_instances(RenderFrameTarget::Image(image));
+        println!(
+            "{name}.png 1280x720 instances={instances} buffers={} textures={}",
+            work.created_buffer_calls, work.created_texture_calls
+        );
+        assert!(instances >= count);
+        assert_ne!(
+            before,
+            palette(runner.runtime().world()),
+            "frozen front rank"
+        );
+        inspect(runner.runtime().world(), count, shot == 1);
+        let pixels = runner.readback_primary(&frame)?;
+        if let Some(dir) = &dir {
+            write_rgba8_png(
+                dir.join(format!("{name}.png")),
+                SIZE.width,
+                SIZE.height,
+                &pixels,
+            )?;
+        }
+        assert_eq!(pixels.len(), 1280 * 720 * 4);
+        // Measure below the overlay so the HUD alone cannot satisfy either check.
+        let scene = &pixels[180 * 1280 * 4..];
+        let luma = scene
+            .as_chunks::<4>()
+            .0
+            .iter()
+            .map(|p| (p[0] as f64 + p[1] as f64 + p[2] as f64) / 3.);
+        let mean = luma.clone().sum::<f64>() / luma.len() as f64;
+        let variance = luma.clone().map(|l| (l - mean).powi(2)).sum::<f64>() / luma.len() as f64;
+        assert!(variance > 100., "flat image {variance}");
+        for (i, previous) in images.iter().enumerate() {
+            let error: u64 = scene
+                .iter()
+                .zip(previous)
+                .map(|(a, b)| u64::from(a.abs_diff(*b)))
+                .sum();
+            let mae = error as f64 / (scene.len() / 4 * 3) as f64;
+            println!("RGB MAE vs shot {} = {mae:.2}", i + 1);
+            assert!(mae > 4.);
+        }
+        images.push(scene.to_vec());
+        if shot == 2 {
+            use KeyCode::*;
+            // Changing the HUD and batch size can allocate once. Check steady frames again afterwards.
+            runner.warm_up_again(6);
+            tap(&mut runner, &[Digit1, KeyC, KeyO, KeyT, Space, F3])?;
+            runner.step_frames(2, dt)?;
+            let world = runner.runtime().world();
+            let state = world.resource::<Director>();
+            assert_eq!(
+                (state.count, state.shot, state.ink, state.night),
+                (1000, 0, false, true)
+            );
+            assert!(world.resource::<Hud>().metrics);
+            let paused = state.time;
+            runner.step_frames(1, dt)?;
+            assert_eq!(paused, runner.runtime().world().resource::<Director>().time);
+            tap(&mut runner, &[Digit2, KeyC, KeyO, KeyT, Space, F3])?;
+            runner.step_frames(1, dt)?;
+            assert_eq!(
+                runner
+                    .runtime()
+                    .world()
+                    .resource::<Crowd>()
+                    .tiers
+                    .iter()
+                    .sum::<usize>(),
+                5000
+            );
+            tap(&mut runner, &[Digit3, KeyC])?;
+            runner.step_frames(5, dt)?;
+            let world = runner.runtime().world();
+            let state = world.resource::<Director>();
+            assert_eq!(
+                (state.count, state.shot, state.ink, state.night),
+                (10000, 2, true, false)
+            );
+            assert!(state.time > paused && !world.resource::<Hud>().metrics);
+            println!("controls passed: 1 2 3 C T O M H Space F3");
+        }
+        runner.finish()?;
+    }
+    println!("Celestial Parade verification passed");
+    Ok(())
+}

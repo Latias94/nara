@@ -1,0 +1,35 @@
+@fret(1)
+
+extern readonly metrics: Bool = "hud.metrics"
+extern readonly agents: String = "hud.agents"
+extern readonly tiers: String = "hud.tiers"
+extern readonly light: String = "hud.light"
+extern readonly ink: String = "hud.ink"
+extern readonly pose: String = "hud.pose"
+
+skin Caption {
+    font_size: 14px
+    font_weight: 600
+    color: #d2e1f5
+}
+
+export component Parade() {
+    stack(w: 100vw, h: 100vh, hit: .none) {
+        col(margin: 22px, margin_start: metrics == true ? 382px : 22px, pad: 16px, gap: 9px, bg: #10162ffa, radius: 10px, border_width: 1px, border_color: #8988a6) {
+            row(gap: 10px, align: .center) {
+                frame(w: 4px, h: 19px, radius: 2px, bg: #ffb658)
+                text("Celestial Parade · MToon 1.0 & Crowd", font_size: 18px, font_weight: 700, color: #fff3d8)
+            }
+            frame(w: 338px, h: 1px, bg: #444966)
+            row(gap: 14px, align: .center) {
+                text(agents, font_size: 22px, font_weight: 700, color: #6ff5e8)
+                text(tiers, skin: Caption)
+            }
+            row(gap: 19px, align: .center) {
+                text(light, font_size: 15px, font_weight: 700, color: #ffcb77)
+                text(ink, skin: Caption)
+                text(pose, font_size: 15px, font_weight: 700, color: #ff98ae)
+            }
+        }
+    }
+}
