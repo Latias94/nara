@@ -40,6 +40,20 @@ impl PoseDriver {
         step: &super::ClockStep,
         is_current: impl Fn(&World) -> bool,
     ) -> Result<(), TimelinePlaybackError> {
+        // Check the live registry at commit, since systems can replace a writer
+        // between preparation and the exclusive property transaction.
+        if world.contains_resource::<super::TimelineOutputs>() {
+            let appliers = world.get_resource::<crate::PropertyAppliers>();
+            for property in &*asset.properties {
+                if !appliers
+                    .is_some_and(|a| a.rollback_covered(&property.component, &property.path))
+                {
+                    return Err(TimelinePlaybackError::UncoveredProperty {
+                        track: property.track,
+                    });
+                }
+            }
+        }
         let samples = asset
             .properties
             .iter()

@@ -15,9 +15,11 @@ pub enum TimelineSeek {
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct FixedTimelineCursor {
     pub nanos: u64,
-    /// Fraction of one additional nanosecond in units of 1 / denominator.
+    /// Magnitude of the signed sub-nanosecond offset from nanos, in units of 1 / denominator.
     pub remainder: u32,
     pub denominator: u32,
+    /// True when the fractional position is below the last whole nanosecond.
+    pub remainder_negative: bool,
     /// Direction of the next advance at the current playback rate.
     pub forward: bool,
     /// Wraps for Loop, reflections for PingPong.
@@ -90,7 +92,54 @@ fn quantize(seconds: f64, step: u64) -> u64 {
     }
 }
 
+fn gcd(mut a: u64, mut b: u64) -> u64 {
+    while b != 0 {
+        (a, b) = (b, a % b);
+    }
+    a
+}
+
 impl FixedTimelineCursor {
+    // Accumulate in world-time direction, accounting for ping-pong reflections.
+    // The product fits i128 (64 elapsed bits + 31 rate bits + 32 scale bits,
+    // with room for the old sub-nanosecond offset).
+    fn advance_fraction(
+        &mut self,
+        delta: u64,
+        num: i32,
+        den: u32,
+        forward: bool,
+    ) -> Result<u64, Error> {
+        let old = u64::from(self.denominator);
+        let den = u64::from(den);
+        let common = old / gcd(old, den) * den;
+        let carry = i128::from(self.remainder) * i128::from(common / old);
+        let travel = i128::from(delta) * i128::from(num.unsigned_abs()) * i128::from(common / den);
+        let signed = if forward { travel } else { -travel }
+            + if self.remainder_negative {
+                -carry
+            } else {
+                carry
+            };
+        let distance = u64::try_from(signed.unsigned_abs() / u128::from(common))
+            .map_err(|_| Error::FixedClockOverflow)?;
+        let rest = signed % i128::from(common);
+        self.remainder_negative = rest < 0;
+        let magnitude = rest.unsigned_abs() as u64;
+        // Preserve the rate's units where possible. Reject an unrepresentable
+        // fraction atomically instead of dropping it on a denominator change.
+        let divisor = gcd(magnitude, common / den);
+        let divisor = if u32::try_from(common / divisor).is_ok() {
+            divisor
+        } else {
+            gcd(magnitude, common)
+        };
+        self.denominator =
+            u32::try_from(common / divisor).map_err(|_| Error::FixedClockOverflow)?;
+        self.remainder = (magnitude / divisor) as u32;
+        Ok(distance)
+    }
+
     pub(super) fn key(self, seconds: f32) -> u64 {
         quantize(f64::from(seconds), self.step)
     }
@@ -103,6 +152,7 @@ impl FixedTimelineCursor {
         out.u64(self.step);
         out.u64(self.remainder.into());
         out.u64(self.denominator.into());
+        out.flag(self.remainder_negative);
         out.flag(self.forward);
         out.u64(self.repeats);
     }
@@ -142,12 +192,15 @@ pub(super) fn plan(
     delta: Duration,
     seek: Option<Seek>,
     same_asset: bool,
-) -> Result<(ClockStep, Option<f64>), Error> {
-    let step = u64::try_from(delta.as_nanos())
+) -> Result<(ClockStep, Option<FixedTimelineCursor>), Error> {
+    let elapsed = u64::try_from(delta.as_nanos())
         .ok()
         .filter(|&s| s != 0)
         .ok_or(Error::FixedClockOverflow)?;
-    if !same_asset || player.fixed.is_none_or(|c| c.step != step) {
+    // Bind the authored key grid once per playback. Later drives may advance
+    // any number of nanoseconds without moving already-crossed markers.
+    let step = player.fixed.map_or(elapsed, |cursor| cursor.step);
+    if !same_asset || player.fixed.is_none() {
         validate(asset, step)?;
     }
     let q = |s| quantize(s, step);
@@ -168,20 +221,16 @@ pub(super) fn plan(
         step,
         remainder: 0,
         denominator: den,
+        remainder_negative: false,
         forward: num >= 0,
         repeats: 0,
     });
-    fixed.step = step;
     fixed.nanos = fixed.nanos.min(duration);
-    if fixed.denominator != den {
-        fixed.remainder = 0;
-        fixed.denominator = den;
-    }
     let index = &asset.events;
     let mut result = ClockStep::new(cursor);
     let initial = if player.cursor.is_none() && seek.is_none_or(|s| s.fire_events) {
         result.extend(index.at(fixed.nanos, q).iter().copied().filter(is_marker))?;
-        Some(cursor.time)
+        Some(fixed)
     } else {
         None
     };
@@ -192,18 +241,16 @@ pub(super) fn plan(
         }
         fixed.nanos = target;
         fixed.remainder = 0;
+        fixed.remainder_negative = false;
+        fixed.denominator = den;
     } else if player.state == super::TimelinePlaybackState::Paused {
         // Rebind a replaced asset at the committed pose without advancing.
     } else if duration == 0 {
         result.finished = true;
     } else {
-        let scaled =
-            u128::from(step) * u128::from(num.unsigned_abs()) + u128::from(fixed.remainder);
-        let mut distance =
-            u64::try_from(scaled / u128::from(den)).map_err(|_| Error::FixedClockOverflow)?;
-        fixed.remainder = (scaled % u128::from(den)) as u32;
         let mode = player.loop_mode;
         let mut forward = (num >= 0) == (mode != Mode::PingPong || cursor.ping_forward);
+        let mut distance = fixed.advance_fraction(elapsed, num, den, forward)?;
         while distance > 0 {
             let boundary = if forward { duration } else { 0 };
             let remaining = fixed.nanos.abs_diff(boundary);
@@ -241,6 +288,9 @@ pub(super) fn plan(
             } else if skip % 2 == 0 {
                 cursor.ping_forward = !cursor.ping_forward;
                 forward = !forward;
+                if fixed.remainder != 0 {
+                    fixed.remainder_negative = !fixed.remainder_negative;
+                }
             } else {
                 fixed.nanos = duration - boundary;
             }

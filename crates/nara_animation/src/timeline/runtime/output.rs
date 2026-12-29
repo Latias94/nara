@@ -3,7 +3,9 @@ use nara_app::FixedBytes;
 use std::sync::Arc;
 
 /// A fixed-only catalog. Handles are local lookup keys, content and authored
-/// entity identities are the canonical rollback inputs. Attach a unique
+/// entity identities are the canonical rollback inputs. Strict property tracks
+/// require the native Transform writer and the rollback runner's spatial capture.
+/// Schema fallbacks and custom writers do not inherit that coverage. Attach a unique
 /// EntityIdentity to each player, including code-first players.
 pub struct StrictTimelinePlugin(Arc<Assets<TimelineAsset>>);
 
@@ -73,6 +75,20 @@ pub struct TimelineOutputs {
     tick: u64,
     events: Vec<(TimelineOccurrence, TimelineOutput)>,
 }
+fn encode_target(out: &mut FixedBytes<'_>, target: &TimelineTarget) {
+    match target {
+        TimelineTarget::SelfEntity => out.tag(0),
+        TimelineTarget::EntityUuid(id) => {
+            out.tag(1);
+            out.bytes(id.as_uuid().as_bytes());
+        }
+        TimelineTarget::Named(name) => {
+            out.tag(2);
+            out.text(name);
+        }
+    }
+}
+
 impl TimelineOutputs {
     #[must_use]
     pub fn tick(&self) -> u64 {
@@ -108,12 +124,14 @@ impl TimelineOutputs {
                     out.text(&e.marker.bus);
                     out.f32(e.marker.volume);
                     out.f32(e.marker.pitch);
+                    encode_target(out, &e.marker.target);
                     out.option(e.target, |o, t| o.entity(t));
                 }
                 TimelineOutput::CameraCut(e) => {
                     out.tag(2);
                     out.f32(e.marker.time_secs);
                     out.f32(e.marker.blend_secs);
+                    encode_target(out, &e.marker.camera);
                     out.option(e.camera, |o, t| o.entity(t));
                 }
                 TimelineOutput::Activation(e) => {

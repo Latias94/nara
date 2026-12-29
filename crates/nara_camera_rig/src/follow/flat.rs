@@ -293,7 +293,7 @@ pub(crate) fn prepare_flat(
                     Some(frame.shot())
                 },
             );
-            let dt = brain.presentation_delta(if retargeted { 0. } else { dt });
+            let dt = brain.presentation_delta(dt, retargeted);
             brain
                 .blend_state_mut()
                 .sample(dt, selected, CameraShot::mix_in_progress);

@@ -184,10 +184,10 @@ jobs:
             wgpu=$(cargo tree --manifest-path "$starter/Cargo.toml" --locked --target all --features desktop --invert wgpu --depth 0 --color never)
             test "$wgpu" = 'wgpu v30.0.2'
             cargo test --manifest-path "$starter/Cargo.toml" --locked --features desktop --bin game
+            cargo check --manifest-path "$starter/Cargo.toml" --locked --no-default-features --features editor-play --tests
           done
           starter="$RUNNER_TEMP/smoke-game-3d/Cargo.toml"
           python -c 'import sys; from ci.check_boundaries import check_play_features; check_play_features("--manifest-path", sys.argv[1], "--no-default-features", "--features", "desktop")' "$starter"
-          cargo check --manifest-path "$starter" --locked --no-default-features --features editor-play --tests
       - *prune-rust-cache
 
   workspace:

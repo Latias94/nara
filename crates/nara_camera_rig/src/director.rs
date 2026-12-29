@@ -26,7 +26,6 @@ pub struct CameraBrainCheckpoint {
     pending: Vec<crate::effects::CameraCut<'static>>,
     kind: Option<ShotKind>,
     incarnation: Option<u64>,
-    prepared: Option<u64>,
     arm: Option<crate::controls::DirectedArm>,
     endpoint: Option<Affine3A>,
 }
@@ -40,6 +39,8 @@ struct HardCut {
 #[cfg(feature = "runtime")]
 #[derive(Debug, Clone, Copy, PartialEq)]
 struct FixedBlend {
+    source: Option<Entity>,
+    occurrence: Option<nara_animation::timeline::TimelineOccurrence>,
     tick: u64,
     target: Entity,
     duration: f32,
@@ -49,6 +50,7 @@ struct FixedBlend {
 #[cfg(feature = "runtime")]
 #[derive(Debug, Default)]
 struct Presented {
+    prepared: Option<u64>,
     cut: Option<HardCut>,
     blend: Option<(FixedBlend, f64)>,
 }

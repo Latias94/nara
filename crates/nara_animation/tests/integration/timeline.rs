@@ -1448,6 +1448,243 @@ mod playback {
     }
 
     #[test]
+    fn changing_elapsed_step_never_moves_authored_markers() {
+        for (first, second, at_first) in [(100, 60, true), (60, 100, false)] {
+            let mut app = app();
+            let h = add(&mut app, 1., vec![signals(&[(0.1, "hit")])]);
+            let e = app.world_mut().unwrap().spawn(fixed(h)).id();
+            for (ms, hit) in [(first, at_first), (second, !at_first), (first, false)] {
+                app.step_fixed(Duration::from_millis(ms)).unwrap();
+                assert!(read(&app, e).error().is_none());
+                assert_eq!(
+                    signal_names(&mut app),
+                    if hit { vec!["hit"] } else { vec![] }
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn fixed_fraction_cancels_across_rate_changes_and_reflects_with_the_cursor() {
+        let mut app = app();
+        let h = add(&mut app, 1., vec![]);
+        let e = app.world_mut().unwrap().spawn(fixed(h)).id();
+        let advance = |app: &mut App, n, d| {
+            app.world_mut()
+                .unwrap()
+                .get_mut::<TimelinePlayer>(e)
+                .unwrap()
+                .set_fixed_rate(n, NonZeroU32::new(d).unwrap());
+            app.step_fixed_simulation(Duration::from_nanos(1)).unwrap();
+            read(app, e).fixed_cursor().unwrap()
+        };
+        advance(&mut app, 10, 1);
+        for (n, d) in [(1, 2), (-1, 2), (1, 3), (-1, 3)] {
+            advance(&mut app, n, d);
+            let c = advance(&mut app, -n, d);
+            assert_eq!((c.nanos, c.remainder), (10, 0));
+        }
+        advance(&mut app, 1, 2);
+        let c = advance(&mut app, 1, 3);
+        assert_eq!((c.nanos, c.remainder, c.denominator), (10, 5, 6));
+        let c = advance(&mut app, 1, 6);
+        assert_eq!((c.nanos, c.remainder), (11, 0));
+        app.world_mut()
+            .unwrap()
+            .get_mut::<TimelinePlayer>(e)
+            .unwrap()
+            .loop_mode = TimelineLoopMode::PingPong;
+        let c = advance(&mut app, -23, 2);
+        assert_eq!(
+            (c.nanos, c.remainder, c.remainder_negative, c.forward),
+            (0, 1, false, true)
+        );
+        let c = advance(&mut app, -1, 2);
+        assert_eq!((c.nanos, c.remainder), (1, 0));
+    }
+
+    fn strict(tracks: Vec<TimelineTrack>) -> (App, Entity, Entity) {
+        let h = allocate_anonymous_handle().unwrap();
+        let mut app = App::new();
+        app.add_plugin(StrictTimelinePlugin::new([(
+            h,
+            TimelineAsset::new(1., tracks).unwrap(),
+        )]))
+        .unwrap();
+        let w = app.world_mut().unwrap();
+        let actor = w.spawn_empty().id();
+        let owner = w
+            .spawn((
+                TimelinePlayer::new_fixed(h, 1),
+                actor_binding(actor),
+                nara_scene::EntityIdentity("87ff874b-ee5c-4757-929b-fd069e1c62bf".parse().unwrap()),
+            ))
+            .id();
+        (app, owner, actor)
+    }
+
+    #[test]
+    fn strict_rejects_frame_players_and_releases_claims_on_clock_change() {
+        let (mut app, owner, actor) = strict(vec![actor_activation(vec![ActivationInterval {
+            start_secs: 0.5,
+            end_secs: 1.,
+        }])]);
+        let h = read(&app, owner).timeline;
+        let frame = app.world_mut().unwrap().spawn(TimelinePlayer::new(h)).id();
+        app.step_fixed_simulation(FixedTime::DEFAULT_TIMESTEP)
+            .unwrap();
+        assert!(matches!(
+            read(&app, frame).error(),
+            Some(TimelinePlaybackError::NonFixedClock)
+        ));
+        assert_eq!(timeline_activation_owner(app.world(), actor), Some(owner));
+        assert!(app.world().get::<Disabled>(actor).is_some());
+        app.world_mut()
+            .unwrap()
+            .get_mut::<TimelinePlayer>(owner)
+            .unwrap()
+            .clock = SimClock::Real;
+        app.step_fixed_simulation(FixedTime::DEFAULT_TIMESTEP)
+            .unwrap();
+        assert!(matches!(
+            read(&app, owner).error(),
+            Some(TimelinePlaybackError::NonFixedClock)
+        ));
+        assert_eq!(timeline_activation_owner(app.world(), actor), None);
+        assert!(app.world().get::<Disabled>(actor).is_none());
+    }
+
+    #[test]
+    fn strict_rejects_uncovered_writes_before_a_predictive_branch_can_leak() {
+        use nara_scene::spatial::{Transform, Visibility};
+        let actor_target = TimelineTarget::Named("actor".into());
+        let transform = property(
+            actor_target.clone(),
+            "nara.Transform",
+            "translation.x",
+            vec![key(0., 12., TimelineInterpolation::Step)],
+        );
+        let visibility = property(
+            actor_target,
+            Visibility::COMPONENT_ID,
+            "mode",
+            vec![TimelineKeyframe {
+                value: KeyframeValue::String("hidden".into()),
+                ..key(0., 0., TimelineInterpolation::Step)
+            }],
+        );
+        let (mut app, owner, actor) = strict(vec![transform.clone(), visibility]);
+        app.world_mut()
+            .unwrap()
+            .entity_mut(actor)
+            .insert((Visibility::Visible, Transform::IDENTITY));
+        let before = app.capture_fixed_timeline().unwrap();
+        app.step_fixed_simulation(FixedTime::DEFAULT_TIMESTEP)
+            .unwrap();
+        assert!(matches!(
+            read(&app, owner).error(),
+            Some(TimelinePlaybackError::UncoveredProperty { track: 1 })
+        ));
+        assert_eq!(
+            app.world().get::<Transform>(actor),
+            Some(&Transform::IDENTITY)
+        );
+        app.restore_fixed_timeline(&before).unwrap();
+        app.world_mut()
+            .unwrap()
+            .get_mut::<TimelinePlayer>(owner)
+            .unwrap()
+            .pause();
+        app.step_fixed_simulation(FixedTime::DEFAULT_TIMESTEP)
+            .unwrap();
+        assert_eq!(
+            app.world().get::<Visibility>(actor),
+            Some(&Visibility::Visible)
+        );
+
+        let (mut app, owner, actor) = strict(vec![transform]);
+        app.world_mut()
+            .unwrap()
+            .entity_mut(actor)
+            .insert(Transform::IDENTITY);
+        app.world_mut()
+            .unwrap()
+            .resource_mut::<PropertyAppliers>()
+            .register_prepared(
+                "nara.Transform",
+                |_, _, _, _| panic!("uncovered override ran"),
+                |_, _, _| Ok(true),
+            );
+        app.step_fixed_simulation(FixedTime::DEFAULT_TIMESTEP)
+            .unwrap();
+        assert!(matches!(
+            read(&app, owner).error(),
+            Some(TimelinePlaybackError::UncoveredProperty { track: 0 })
+        ));
+    }
+
+    #[test]
+    fn strict_initial_activation_uses_quantized_keys_at_both_ends() {
+        for reverse in [false, true] {
+            let (mut app, owner, actor) =
+                strict(vec![actor_activation(vec![ActivationInterval {
+                    start_secs: 0.0000000004,
+                    end_secs: 1.,
+                }])]);
+            if reverse {
+                app.world_mut()
+                    .unwrap()
+                    .get_mut::<TimelinePlayer>(owner)
+                    .unwrap()
+                    .speed = -1.;
+            } else {
+                app.world_mut().unwrap().entity_mut(actor).insert(Disabled);
+            }
+            app.step_fixed_simulation(FixedTime::DEFAULT_TIMESTEP)
+                .unwrap();
+            let events = app.world().resource::<TimelineOutputs>().events();
+            let (id, TimelineOutput::Activation(event)) = &events[0] else {
+                panic!("expected initial activation")
+            };
+            assert_eq!(id.marker_index, u32::MAX);
+            assert_eq!(event.active, !reverse);
+            assert_eq!(event.time_secs, if reverse { 1.00000002 } else { 0. });
+            assert_eq!(events.len(), if reverse { 2 } else { 1 });
+            assert!(app.world().get::<Disabled>(actor).is_none());
+        }
+    }
+
+    #[test]
+    fn unresolved_cut_name_remains_in_the_digest_after_player_removal() {
+        let digest = |name: &str| {
+            let (mut app, owner, _) = strict(vec![TimelineTrack::CameraCut {
+                markers: vec![CameraCutMarker {
+                    time_secs: 0.,
+                    camera: TimelineTarget::Named(name.into()),
+                    blend_secs: 0.,
+                }],
+            }]);
+            app.step_fixed_simulation(FixedTime::DEFAULT_TIMESTEP)
+                .unwrap();
+            assert!(matches!(
+                app.world().resource::<TimelineOutputs>().events(),
+                [(
+                    _,
+                    TimelineOutput::CameraCut(TimelineCameraCutEvent { camera: None, .. })
+                )]
+            ));
+            app.world_mut()
+                .unwrap()
+                .entity_mut(owner)
+                .remove::<TimelinePlayer>();
+            let mut out = nara_app::FixedBytes::new(&|_| None);
+            app.encode_fixed_checkpoints(&[], &mut out);
+            out.try_finish().unwrap()
+        };
+        assert_ne!(digest("a"), digest("b"));
+    }
+
+    #[test]
     fn fixed_fractional_rate_preserves_remainder() {
         let mut app = app();
         let handle = add(&mut app, 1000., vec![]);

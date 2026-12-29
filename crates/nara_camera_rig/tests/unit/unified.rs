@@ -955,6 +955,5 @@ fn confined_shake(scale: Vec3) -> (Vec3, Vec3) {
     )
 }
 
-#[cfg(any(feature = "3d", not(feature = "2d")))]
 #[path = "rollback.rs"]
 mod rollback;

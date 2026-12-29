@@ -64,6 +64,7 @@ pub struct CameraCut<'a> {
     target: CameraCutTarget<'a>,
     duration: f32,
     pub(crate) tick: Option<u64>,
+    pub(crate) occurrence: Option<nara_animation::timeline::TimelineOccurrence>,
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -93,6 +94,7 @@ impl CameraCut<'_> {
             target,
             duration: event.marker.blend_secs,
             tick,
+            occurrence: None,
         })
     }
 
@@ -106,6 +108,7 @@ impl CameraCut<'_> {
             },
             duration: self.duration,
             tick: self.tick,
+            occurrence: self.occurrence,
         }
     }
 
