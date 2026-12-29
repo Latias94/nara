@@ -728,6 +728,8 @@ impl EditorProject {
         &self,
         destination: &Path,
     ) -> Result<VfsPath, ProjectError> {
+        // Canonicalizing the parent erases in-root symlinks and junctions.
+        self.relative_document_path(destination)?;
         let parent = destination
             .parent()
             .ok_or_else(|| io::Error::from(io::ErrorKind::InvalidInput))?;

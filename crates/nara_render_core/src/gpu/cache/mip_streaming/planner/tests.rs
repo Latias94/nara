@@ -281,3 +281,24 @@ fn warmed_planner_reuses_demand_and_candidate_storage() {
         previous = Some(storage);
     }
 }
+
+#[test]
+fn demand_beyond_tail_crosses_the_last_hysteresis_band() {
+    for target in targets() {
+        let mut history = DemandHistory::default();
+        let mut planner = Planner::default();
+        for count in [0, 1] {
+            planner.begin(4, 128);
+            planner.consider(
+                policy(),
+                resident(target, 2),
+                &mut history,
+                Some(ImageMipDemand::new(hash(1), 5, 1)),
+                |m| Some(cost(m)),
+            );
+            planner.finish(|_, m| Some(cost(m)));
+            assert_eq!(planner.candidates.len(), count);
+        }
+        assert_eq!(planner.candidates[0].target_mip, 3);
+    }
+}

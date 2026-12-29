@@ -569,6 +569,20 @@ struct RetirementHandles {
     joining: usize,
 }
 
+struct JoiningBatch<'a> {
+    handles: &'a Mutex<RetirementHandles>,
+    remaining: std::vec::IntoIter<thread::JoinHandle<()>>,
+    count: usize,
+}
+
+impl Drop for JoiningBatch<'_> {
+    fn drop(&mut self) {
+        let mut handles = self.handles.lock().unwrap_or_else(PoisonError::into_inner);
+        handles.joining -= self.count;
+        handles.pending.extend(self.remaining.by_ref());
+    }
+}
+
 /// Shared by every workspace opened by one editor host.
 #[derive(Clone, Default)]
 pub(crate) struct RetirementTracker {
@@ -657,12 +671,16 @@ impl RetirementTracker {
             finished
         };
         // Joining and dropping a panic payload can run arbitrary, even reentrant, cleanup.
-        let count = finished.len();
-        for handle in finished {
-            drop(handle.join());
+        let mut batch = JoiningBatch {
+            handles: &self.handles,
+            count: finished.len(),
+            remaining: finished.into_iter(),
+        };
+        for handle in batch.remaining.by_ref() {
+            let _ = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| drop(handle.join())));
         }
-        let mut handles = self.handles.lock().unwrap_or_else(PoisonError::into_inner);
-        handles.joining -= count;
+        drop(batch);
+        let handles = self.handles.lock().unwrap_or_else(PoisonError::into_inner);
         handles.pending.is_empty() && handles.joining == 0
     }
 
@@ -701,6 +719,36 @@ mod tests {
         fn drop(&mut self) {
             self.0.take().unwrap()();
         }
+    }
+
+    #[test]
+    fn panicking_payload_drop_does_not_strand_the_retirement_batch() {
+        let tracker = RetirementTracker::default();
+        let (tx, rx) = mpsc::channel();
+        for i in 0..2 {
+            let tx = tx.clone();
+            tracker.reap(move || {
+                std::panic::panic_any(PanicCleanup(Some(Box::new(move || {
+                    tx.send(i).unwrap();
+                    assert_ne!(i, 0, "secondary panic during payload cleanup");
+                }))));
+            });
+        }
+        let deadline = std::time::Instant::now() + Duration::from_secs(5);
+        while !tracker
+            .handles
+            .lock()
+            .unwrap()
+            .pending
+            .iter()
+            .all(thread::JoinHandle::is_finished)
+        {
+            assert!(std::time::Instant::now() < deadline);
+            thread::yield_now();
+        }
+        assert!(tracker.reap_finished());
+        assert_eq!(rx.try_iter().collect::<Vec<_>>(), [0, 1]);
+        assert!(tracker.wait(Duration::ZERO));
     }
 
     #[test]

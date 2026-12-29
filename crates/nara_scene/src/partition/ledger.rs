@@ -297,9 +297,11 @@ pub struct ChunkStateSnapshot {
     pub inbound: Vec<MigratedInboundRecord>,
 }
 
-/// Errors returned while encoding, decoding, or validating a [`PartitionLedgerSnapshot`].
+/// Errors returned during partition ledger persistence and reconciliation.
 #[derive(Clone, Debug, PartialEq, Eq, Error)]
 pub enum PartitionLedgerError {
+    #[error("chunk does not match the current ready region activation")]
+    InvalidActivation,
     #[error("partition ledger payload is missing its header magic")]
     InvalidHeader,
     #[error("unsupported partition ledger snapshot version {0}")]
@@ -1080,6 +1082,28 @@ pub struct ReconcileChunkReport {
     pub duplicates_prevented: usize,
 }
 
+impl ReconcileChunkReport {
+    fn new(activation: SceneActivationKey) -> Self {
+        Self {
+            chunk: ChunkCoord2d::from_grid_coord(activation.region.coord()),
+            activation,
+            refusal: None,
+            already_reconciled: false,
+            spawned_fresh: 0,
+            restored_mutated: 0,
+            suppressed_despawned: 0,
+            duplicates_prevented: 0,
+        }
+    }
+
+    fn invalid_activation(attempt: SceneActivationKey) -> Self {
+        Self {
+            refusal: Some(PartitionLedgerError::InvalidActivation),
+            ..Self::new(attempt)
+        }
+    }
+}
+
 /// Live ECS entity binding for a unique [`PersistentPlacementId`].
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct ActivePlacement {
@@ -1460,7 +1484,8 @@ impl PartitionChunkLedger {
     /// Note: `WorldPartitionPlugin` now performs ledger suppression, inbound restoration, and
     /// typed appliers **pre-`Ready`** during atomic publish so live streaming has zero pop-in.
     /// A matching ready instance supplies its full region and generation. Standalone 2D
-    /// chunks occupy the XY plane and use generation zero.
+    /// chunks occupy the XY plane and use generation zero. Use IDs outside the manager's
+    /// issued range for standalone chunks. Retired IDs remain reserved.
     pub fn reconcile_chunk(
         &mut self,
         world: &mut World,
@@ -1469,14 +1494,25 @@ impl PartitionChunkLedger {
         instance: SceneInstanceId,
         spawned: &[(EntityUuid, Entity)],
     ) -> ReconcileChunkReport {
-        let key = world
-            .get_resource::<SceneManager>()
-            .and_then(|manager| manager.ready_region_activation(instance))
-            .filter(|key| {
+        let region = chunk.to_region_id(scene);
+        let manual = SceneActivationKey::new(region, instance, 0);
+        if let Some(manager) = world.get_resource::<SceneManager>()
+            && manager.issued_instance_id(instance)
+        {
+            let Some(key) = manager.ready_region_activation(instance).filter(|key| {
                 key.region.scene == scene && key.region.x == chunk.x && key.region.y == chunk.y
-            })
-            .unwrap_or_else(|| SceneActivationKey::new(chunk.to_region_id(scene), instance, 0));
-        self.reconcile_activation(world, key, spawned)
+            }) else {
+                return ReconcileChunkReport::invalid_activation(manual);
+            };
+            return self.reconcile_activation(world, key, spawned);
+        }
+        if self
+            .active_generation(region)
+            .is_some_and(|generation| generation != 0)
+        {
+            return ReconcileChunkReport::invalid_activation(manual);
+        }
+        self.reconcile_activation(world, manual, spawned)
     }
 
     fn is_reconciled(&self, key: SceneActivationKey) -> bool {
@@ -1497,17 +1533,9 @@ impl PartitionChunkLedger {
             instance,
             generation,
         } = key;
-        let chunk = ChunkCoord2d::from_grid_coord(region.coord());
-        let mut report = ReconcileChunkReport {
-            activation: key,
-            chunk,
-            refusal: None,
-            already_reconciled: self.is_reconciled(key),
-            spawned_fresh: 0,
-            restored_mutated: 0,
-            suppressed_despawned: 0,
-            duplicates_prevented: 0,
-        };
+        let mut report = ReconcileChunkReport::new(key);
+        let chunk = report.chunk;
+        report.already_reconciled = self.is_reconciled(key);
         if report.already_reconciled {
             return report;
         }
@@ -1524,8 +1552,11 @@ impl PartitionChunkLedger {
         if let Some((old_instance, old_gen)) = record.active_instance.take() {
             if old_instance == instance {
                 // A manual binding may predate the manager's generation. Keep its live rows.
-                stale_entities.clear();
-            } else if let Some(mut manager) = world.get_resource_mut::<SceneManager>() {
+                let retained: BTreeSet<_> = spawned.iter().map(|&(_, entity)| entity).collect();
+                stale_entities.retain(|_, entity| !retained.contains(entity));
+            } else if old_gen != 0
+                && let Some(mut manager) = world.get_resource_mut::<SceneManager>()
+            {
                 manager.despawn_scene(old_instance);
             }
             self.active_placements.retain(|_, active| {
@@ -1631,13 +1662,16 @@ impl PartitionChunkLedger {
                 .ready_region_activations()
                 .filter(|&key| !ledger.is_reconciled(key))
                 .collect();
+            // Leave replacements intact until admission succeeds and the old rows can be retired.
+            let replacements: BTreeSet<_> = ready.iter().map(|key| key.region).collect();
             let stale: Vec<_> = ledger
                 .regions
                 .iter()
                 .filter_map(|(&region, record)| {
                     let (instance, generation) = record.active_instance?;
-                    (manager.state(instance) != Some(&SceneLoadState::Ready))
-                        .then_some(SceneActivationKey::new(region, instance, generation))
+                    (!replacements.contains(&region)
+                        && manager.state(instance) != Some(&SceneLoadState::Ready))
+                    .then_some(SceneActivationKey::new(region, instance, generation))
                 })
                 .collect();
             for key in stale {
@@ -1646,9 +1680,9 @@ impl PartitionChunkLedger {
             for key in ready {
                 let entities: Vec<_> = world
                     .resource::<SceneManager>()
-                    .entities(key.instance)
-                    .map(|map| map.iter().map(|(&uuid, &entity)| (uuid, entity)).collect())
-                    .unwrap_or_default();
+                    .live_entities_after(world, Some(key.instance), None)
+                    .map(|(address, entity)| (address.entity, entity))
+                    .collect();
                 reports.push(ledger.reconcile_activation(world, key, &entities));
             }
         });

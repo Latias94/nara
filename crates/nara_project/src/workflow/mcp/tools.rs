@@ -533,15 +533,32 @@ fn inspect_media(project: &Path, path: &str, control: &ToolControl<'_>, plan: bo
         project_root: Some(root.as_path().to_string_lossy().into_owned()),
         limits: probe::ProbeLimits::DEFAULT,
     };
-    let report = match probe::resolve_probe_worker_executable(None) {
-        Some(executable) => probe::run_isolated_probe(
-            &executable,
-            &[probe::PROBE_WORKER_SUBCOMMAND.into()],
-            &request,
-            || control.stop(),
-        ),
-        None => probe::probe_asset_in_process(&request),
+    inspect_with_worker(
+        probe::resolve_probe_worker_executable(None).as_deref(),
+        &request,
+        control,
+        plan,
+    )
+}
+
+pub(super) fn inspect_with_worker(
+    worker: Option<&Path>,
+    request: &ProbeRequest,
+    control: &ToolControl<'_>,
+    plan: bool,
+) -> ToolOutput {
+    let Some(executable) = worker else {
+        return ToolOutput::error(
+            "nara.probe.worker_unavailable",
+            "Install the nara CLI alongside the host or set NARA_PROBE_BIN to run isolated media inspection.",
+        );
     };
+    let report = probe::run_isolated_probe(
+        executable,
+        &[probe::PROBE_WORKER_SUBCOMMAND.into()],
+        request,
+        || control.stop(),
+    );
     let mut value = json!(report);
     if plan {
         value["plan"] = probe::build_asset_plan(&report, None);

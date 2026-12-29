@@ -75,7 +75,7 @@ fn relative_document_path_rejects_even_an_in_root_directory_link() {
     let real = assets.join("real");
     let link = assets.join("alias");
     fs::create_dir(&real).unwrap();
-    let editor = EditorProject::open(directory.path()).unwrap();
+    let mut editor = EditorProject::open(directory.path()).unwrap();
     #[cfg(unix)]
     std::os::unix::fs::symlink(&real, &link).unwrap();
     #[cfg(windows)]
@@ -98,6 +98,27 @@ fn relative_document_path_rejects_even_an_in_root_directory_link() {
             .relative_document_path(&link.join("New.scene.ron"))
             .is_err()
     );
+    #[cfg(any(target_os = "linux", target_os = "macos", windows))]
+    {
+        let mut session = EditorSession::new(
+            EditorDocument::new(document(1)).unwrap(),
+            EditorRegistry::default(),
+        );
+        assert!(matches!(
+            editor.save_new_scene(&mut session, &link.join("New.scene.ron")),
+            Err(ProjectError::Io(error)) if error.kind() == ErrorKind::InvalidInput
+        ));
+        assert!(session.document().path().is_none());
+        let mut workspace = DocumentWorkspace::new();
+        let tab = workspace.open_scene(session).unwrap();
+        let path = VfsPath::new("alias/New.scene.ron").unwrap();
+        assert!(matches!(
+            workspace.save_new_scene(&mut editor, tab, &path, 0),
+            Err(ProjectError::Io(error)) if error.kind() == ErrorKind::InvalidInput
+        ));
+        assert!(editor.assets().entries().is_empty());
+        assert_eq!(fs::read_dir(&real).unwrap().count(), 0);
+    }
 }
 
 fn document(index: u64) -> SceneDocument {

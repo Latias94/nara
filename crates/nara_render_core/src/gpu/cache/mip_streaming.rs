@@ -29,12 +29,45 @@ pub(super) struct DemandHistory {
     last_demanded_frame: u64,
 }
 
-impl DemandHistory {
+#[derive(Clone, Copy, Default)]
+pub(super) struct ResidencyHistory {
+    committed: DemandHistory,
+    staged: Option<DemandHistory>,
+}
+
+impl ResidencyHistory {
     pub(super) fn new(last_demanded_frame: u64) -> Self {
         Self {
-            last_demanded_frame,
-            ..Self::default()
+            committed: DemandHistory {
+                last_demanded_frame,
+                ..Default::default()
+            },
+            staged: None,
         }
+    }
+
+    fn stage(&mut self) -> &mut DemandHistory {
+        self.staged.insert(self.committed)
+    }
+
+    fn pause(&mut self) {
+        // A committed pause breaks both streaks, preserving eviction recency.
+        self.staged = Some(DemandHistory {
+            last_demanded_frame: self.committed.last_demanded_frame,
+            ..Default::default()
+        });
+    }
+
+    fn finish(&mut self, submitted: bool) {
+        if let Some(next) = self.staged.take()
+            && submitted
+        {
+            self.committed = next;
+        }
+    }
+
+    fn migrated(self) -> Self {
+        Self::new(self.staged.unwrap_or(self.committed).last_demanded_frame)
     }
 }
 
@@ -161,6 +194,7 @@ pub(super) struct MipStreamingState {
     pub(super) demands: HashMap<ImageContentHash, ImageMipDemand>,
     pub(super) array_demands: HashMap<array::ImageArrayKey, ImageMipDemand>,
     planner: Planner,
+    pub(super) blocking_image: Option<ImageContentHash>,
     pub(super) pending_migrations: Vec<PendingMigration>,
     pub(super) pending_migration_bytes: u64,
     pub(super) unretired: Vec<UnretiredTexture>,
@@ -185,6 +219,7 @@ impl Default for MipStreamingState {
             demands: HashMap::new(),
             array_demands: HashMap::new(),
             planner: Planner::default(),
+            blocking_image: None,
             pending_migrations: Vec::new(),
             pending_migration_bytes: 0,
             unretired: Vec::new(),
@@ -583,6 +618,7 @@ impl GpuImageCache {
         }
         let config = self.streaming.config;
         if !config.enabled || config.max_mip_transitions_per_frame == 0 {
+            self.histories().for_each(ResidencyHistory::pause);
             self.streaming.clear_demands();
             return Ok(0);
         }
@@ -591,6 +627,9 @@ impl GpuImageCache {
             features: context.device().features(),
             backend: self.backend,
         };
+        if let Some(hash) = self.streaming.blocking_image {
+            self.submit_mip_demand(ImageMipDemand::pinned(hash));
+        }
         self.plan_migrations(device, frame, active);
         self.streaming.clear_demands();
 
@@ -682,7 +721,7 @@ impl GpuImageCache {
             planner.consider(
                 policy,
                 resident,
-                &mut entry.history,
+                entry.history.stage(),
                 self.streaming.demands.get(&hash).copied(),
                 |mip| source.cost(device, mip),
             );
@@ -710,11 +749,21 @@ impl GpuImageCache {
                 bytes: entry.resident_bytes,
                 tail: source.tail(tail, policy.config),
             };
-            planner.consider(policy, resident, &mut entry.history, demand, |mip| {
+            planner.consider(policy, resident, entry.history.stage(), demand, |mip| {
                 source.cost(device, mip)
             });
         }
         planner.finish(|target, mip| target.source(&self.images, &self.arrays)?.cost(device, mip));
+        // A blocking consumer rolls back every demotion until its mip-0 view exists.
+        // Reserve the first attempt for that pin, still subject to normal admission.
+        if let Some(hash) = self.streaming.blocking_image
+            && let Some(index) = planner
+                .candidates
+                .iter()
+                .position(|c| c.target == MigrationTarget::Image(hash))
+        {
+            planner.candidates[..=index].rotate_right(1);
+        }
     }
 
     fn choose_step(
@@ -916,7 +965,7 @@ impl GpuImageCache {
             resident_base_mip: new_base,
             resident_bytes,
             streamable: plan.streamable,
-            history: DemandHistory::new(old.history.last_demanded_frame),
+            history: old.history.migrated(),
         }))
     }
 
@@ -1048,7 +1097,7 @@ impl GpuImageCache {
             resident_base_mip: new_base,
             resident_bytes,
             streamable: plan.streamable,
-            history: DemandHistory::new(old.history.last_demanded_frame),
+            history: old.history.migrated(),
         }))
     }
 
@@ -1145,6 +1194,8 @@ impl GpuImageCache {
     /// `submission`, while old [`GpuAllocation`] tokens drop immediately so every bind-group cache
     /// observes `is_live() == false` and the bumped [`PhysicalImageRevision`] on the next frame.
     pub fn commit_pending_migrations(&mut self, submission: Option<&GpuSubmission>) -> usize {
+        self.streaming.blocking_image = None;
+        self.histories().for_each(|history| history.finish(true));
         let mut pending = std::mem::take(&mut self.streaming.pending_migrations);
         self.streaming.pending_migration_bytes = 0;
         let mut committed = 0usize;
@@ -1186,6 +1237,19 @@ impl GpuImageCache {
         committed
     }
 
+    fn histories(&mut self) -> impl Iterator<Item = &mut ResidencyHistory> {
+        self.images
+            .iter_mut()
+            .filter(|(_, entry)| entry.streamable)
+            .map(|(_, entry)| &mut entry.history)
+            .chain(
+                self.arrays
+                    .iter_mut()
+                    .filter(|(_, entry)| entry.streamable)
+                    .map(|(_, entry)| &mut entry.history),
+            )
+    }
+
     fn enqueue_retired(
         &mut self,
         texture: wgpu::Texture,
@@ -1210,6 +1274,7 @@ impl GpuImageCache {
     /// Discards all uncommitted staged mip migrations (e.g., on `TargetsBusy`, encoder discard,
     /// `abort_frame`, or device loss), leaving previous live textures and allocation IDs intact.
     pub fn rollback_pending_migrations(&mut self) -> usize {
+        self.histories().for_each(|history| history.finish(false));
         let count = self.streaming.pending_migrations.len();
         self.streaming.pending_migrations.clear();
         self.streaming.pending_migration_bytes = 0;

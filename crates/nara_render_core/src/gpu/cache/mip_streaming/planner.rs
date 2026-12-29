@@ -107,9 +107,9 @@ impl FramePolicy {
                 MemoryPressureLevel::Elevated => demand.desired_quarter_mips().saturating_add(4),
                 MemoryPressureLevel::Critical => u32::MAX,
             }
-            .min(tail.saturating_mul(4))
         };
-        let requested = quarters / 4;
+        // Keep sub-mip evidence beyond the tail when testing the hysteresis band.
+        let requested = (quarters / 4).min(tail);
         let threshold = resident
             .saturating_add(1)
             .saturating_mul(4)
