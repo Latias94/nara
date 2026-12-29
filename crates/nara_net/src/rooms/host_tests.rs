@@ -594,8 +594,24 @@ fn rejected_seats_leave_the_same_arena_frame_open_for_valid_inputs() {
             seat == 1
         );
     }
-    host.advance(Default::default(), now).unwrap();
+    let mut frame = crate::rollback::RollbackFrameBudget {
+        max_work_micros: 5,
+        ..Default::default()
+    }
+    .begin(now);
+    let mut clock = [now, Timestamp(10)].into_iter();
+    host.advance_paced(&mut frame, || clock.next().unwrap(), Default::default)
+        .unwrap()
+        .unwrap();
     assert_eq!(host.session().frontier().committed, Some(CompletedTick(0)));
+    assert_eq!(frame.metrics().live_steps, 1);
+    assert_eq!(frame.metrics().replay_steps, 1);
+    assert_eq!(frame.metrics().replay_overruns, 1);
+    assert!(
+        host.advance_paced(&mut frame, || Timestamp(11), || panic!("budget exhausted"))
+            .unwrap()
+            .is_none()
+    );
 }
 
 #[test]
@@ -850,4 +866,165 @@ fn baseline_reconciles_even_when_both_worlds_start_at_generation_zero() {
         host.settle(0, |s| Ok(&mut s.world), |_| Ok(())).unwrap();
     }
     assert_eq!(count.load(Ordering::Relaxed), before + 1);
+}
+
+#[test]
+fn arena_cached_cut_survives_prediction_and_resumes_with_verified_watermark() {
+    use crate::{
+        drivers::FramedEndpoint,
+        input::NaraInputPredictor,
+        rollback::{RollbackFrameBudget, contract_tests::portable_for},
+    };
+    let server = memory();
+    let client = server.connect_local_client(vec![]);
+    let id = client.session_id();
+    let m = crate::schema::manifest::fixture();
+    let mut host = ArenaHost::new(
+        portable_for(m.clone()),
+        FramedEndpoint::wrap(server, Default::default()),
+        NaraInputPredictor,
+        Default::default(),
+        config(),
+        m.clone(),
+        1200,
+    )
+    .unwrap();
+    let mut peer = ArenaHost::new(
+        portable_for(m.clone()),
+        FramedEndpoint::wrap(client, Default::default()),
+        NaraInputPredictor,
+        Default::default(),
+        RollbackConfig {
+            local_player: 1,
+            ..config()
+        },
+        m.clone(),
+        1200,
+    )
+    .unwrap();
+    let now = Timestamp(0);
+    host.poll(now, Default::default());
+    peer.poll(now, Default::default());
+    host.bind_peer_player(id, 1, &m).unwrap();
+    peer.bind_peer_player(id, 0, &m).unwrap();
+    let (frame, anchor) = host.cache_settled_checkpoint().unwrap();
+    host.advance(Default::default(), now).unwrap();
+    assert!(!host.session().is_live_world_settled());
+    assert!(host.cache_settled_checkpoint().is_err());
+    assert_eq!(
+        host.queue_cached_checkpoint(id, 7).unwrap(),
+        (frame, anchor)
+    );
+    assert!(
+        host.send_control(id, OutboundMessage::reliable_bulk(vec![0]))
+            .is_err()
+    );
+    host.send_control(id, OutboundMessage::reliable_ordered(vec![1]))
+        .unwrap();
+    let budget = RollbackFrameBudget {
+        max_bulk_chunks: 1,
+        ..Default::default()
+    };
+    let mut snapshot = None;
+    for _ in 0..100 {
+        let mut tick = budget.begin(now);
+        assert!(host.send_bulk_paced(&mut tick, || now, id, 7).unwrap());
+        assert!(!host.send_bulk_paced(&mut tick, || now, id, 7).unwrap());
+        assert_eq!(tick.metrics().bulk_chunks, 1);
+        host.flush(now);
+        let poll = peer.poll(now, Default::default());
+        assert_eq!(poll.bulk.len(), 1);
+        assert!(poll.control.iter().all(|m| m.lane == Lane::ReliableOrdered));
+        let mut pending = poll.bulk.into_iter();
+        assert!(
+            peer.receive_bulk_paced(&mut tick, || now, &mut pending)
+                .unwrap()
+                .is_none()
+        );
+        assert_eq!(pending.len(), 1);
+        snapshot = peer
+            .receive_bulk_paced(&mut budget.begin(now), || now, &mut pending)
+            .unwrap();
+        if snapshot.is_some() {
+            break;
+        }
+    }
+    let mut snapshot = snapshot.unwrap();
+    let policy = ArenaRosterPolicy {
+        reserved_players: 2,
+        frame,
+        anchor,
+        bridge: vec![],
+        delivered_through: frame.get(),
+    };
+    snapshot.anchor.frame = BeforeFrame(9);
+    assert!(peer.resume_bulk(&snapshot, &policy).is_err());
+    snapshot.anchor.frame = frame;
+    assert_eq!(peer.resume_bulk(&snapshot, &policy).unwrap(), frame);
+    assert_eq!(host.bulk_reservations(id), (0, 0));
+    host.queue_cached_checkpoint(id, 8).unwrap();
+    host.disconnect(id, DisconnectReason::LocalClose(0));
+    assert_eq!(host.bulk_reservations(id), (0, 0));
+    assert!(host.queue_cached_checkpoint(id, 9).is_err());
+    peer.poll(now, Default::default());
+    assert!(peer.resume_bulk(&snapshot, &policy).is_err());
+}
+#[test]
+fn waiting_frame_keeps_bounded_network_progress_without_retrying_inputs() {
+    use crate::rollback::RollbackFrameBudget;
+    let mut server = memory();
+    let client = server.connect_local_client(vec![]);
+    let id = client.session_id();
+    let m = crate::schema::manifest::fixture();
+    let mut host = ArenaHost::new(
+        Sim::default(),
+        client,
+        RepeatLastInputPredictor,
+        0,
+        config(),
+        m.clone(),
+        1200,
+    )
+    .unwrap();
+    let now = Timestamp(0);
+    let _ = server.poll(now, &mut vec![], Default::default());
+    host.poll(now, Default::default());
+    host.bind_peer_player(id, 1, &m).unwrap();
+    let budget = RollbackFrameBudget {
+        max_live_steps: 10,
+        max_poll_events: 1,
+        max_poll_bytes: 2,
+        ..Default::default()
+    };
+    let mut frame = budget.begin(now);
+    for _ in 0..10 {
+        if host.advance_paced(&mut frame, || now, || 0).unwrap()
+            == Some(AdvanceOutcome::WaitingForInputs)
+        {
+            break;
+        }
+    }
+    assert!(frame.metrics().waiting_for_inputs);
+    assert!(
+        host.advance_paced(&mut frame, || now, || panic!("busy loop"))
+            .unwrap()
+            .is_none()
+    );
+    for i in 0..2 {
+        server
+            .try_send(id, OutboundMessage::reliable_ordered(vec![i; 2]))
+            .unwrap();
+    }
+    server.flush(now);
+    let p = host.poll_paced(&mut frame, || now).unwrap();
+    assert_eq!(p.control.len(), 1);
+    assert_eq!(frame.metrics().poll_bytes, 2);
+    assert!(host.poll_paced(&mut frame, || now).is_none());
+    assert_eq!(
+        host.poll_paced(&mut budget.begin(now), || now)
+            .unwrap()
+            .control
+            .len(),
+        1
+    );
 }

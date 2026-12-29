@@ -5,3 +5,18 @@ pub use chunked_bulk::*;
 pub mod udp;
 #[cfg(all(feature = "udp", not(target_family = "wasm")))]
 pub use udp::*;
+pub mod framed;
+pub use framed::FramedEndpoint;
+#[cfg(all(
+    any(feature = "ws", feature = "webtransport"),
+    not(target_family = "wasm")
+))]
+mod native;
+#[cfg(all(feature = "ws", not(target_family = "wasm")))]
+pub mod ws;
+#[cfg(all(feature = "ws", not(target_family = "wasm")))]
+pub use ws::*;
+#[cfg(all(feature = "webtransport", not(target_family = "wasm")))]
+pub mod webtransport;
+#[cfg(all(feature = "webtransport", not(target_family = "wasm")))]
+pub use webtransport::*;
