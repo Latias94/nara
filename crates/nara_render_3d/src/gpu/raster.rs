@@ -848,7 +848,7 @@ impl DeviceData {
         }
         let mut previous_mask = None;
         pass.set_bind_group(1, &record.data.geometry, &[]);
-        let mut state = crate::gpu::draw::DrawState::default();
+        let mut state = crate::gpu::draw::DrawState::resume(record);
         let mut bound_view = None;
         let mut last_batch = None;
         let mut vfx_flushed = false;
@@ -885,7 +885,7 @@ impl DeviceData {
                     // External encoders may change bindings even when they emit no draws.
                     pass.set_bind_group(1, &record.data.geometry, &[]);
                     bound_view = None;
-                    state = Default::default();
+                    state.reset_bindings();
                 }
             }
             if bound_view != Some(command.view) {
@@ -894,6 +894,7 @@ impl DeviceData {
             }
             draws += command.draw_batch(&mut state, &mut pass, record, batch, false);
         }
+        state.finish(record);
         if !vfx_flushed
             && let ColorLayer::Transparent {
                 vfx: Some(vfx),

@@ -114,6 +114,27 @@ pub enum GpuDrivenMode {
     CpuDirect,
 }
 
+/// Recorded mesh commands for one submitted camera view, including shadow layers,
+/// depth, recovery, color and geometry replays. Excludes probes, selection, fullscreen
+/// passes and feature-owned draws. Indirect calls count even when the GPU culls all instances.
+#[derive(Debug, Default, Clone, Copy, PartialEq, Eq)]
+pub struct MaterialSubmissionStats {
+    pub direct_draw_calls: usize,
+    pub indirect_draw_calls: usize,
+    pub native_mdi_calls: usize,
+    pub pipeline_binds: usize,
+    pub material_group_binds: usize,
+    /// Group 3 changes including explicit clears.
+    pub custom_group_binds: usize,
+    /// One per mesh vertex/index binding operation, including standalone meshes and LODs.
+    pub mesh_page_binds: usize,
+    /// Main view batches counted once, independent of replay or shadow multiplicity.
+    pub draw_batches: usize,
+    /// Shared target frame surface table payload, including the empty-table fallback.
+    /// Each view reports the same upload. Count it once per target.
+    pub surface_upload_bytes: u64,
+}
+
 /// Counters from the most recent submission of one 3D view.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct GpuDrivenStats {

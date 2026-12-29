@@ -47,8 +47,11 @@ fn static_groups_batch_across_gaps_and_other_draws_keep_their_order() {
         Some(BatchKey {
             mesh,
             host: None,
-            surface: None,
-            detail: None,
+            binding: crate::gpu::instances::MaterialBindingKey::StockSolid(
+                crate::material::MaterialLayoutTier::LeanPbr,
+            ),
+            alpha: PsoAlphaMode::Opaque,
+            uses_tier2: false,
             material: FrameMaterial::Stock,
             layer: DrawLayer::Opaque,
             double_sided: false,
@@ -2343,3 +2346,6 @@ fn dynamic_lighting_drives_stage_and_shadow_planning_per_view() {
         }
     }
 }
+
+#[path = "solid.rs"]
+mod solid;

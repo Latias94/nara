@@ -100,10 +100,10 @@ pub use gpu::screen_lighting::{ScreenLightingFallbacks, contact_shadow_layout};
 pub use gpu::{
     CameraGeometry3d, CascadeRedraw, CascadeStats, DepthEffectDiagnostics, Gpu3dPass,
     GpuDrivenConfig, GpuDrivenMode, GpuDrivenStats, LightAtlasAdmission, LightAtlasDrop,
-    LightAtlasFallback, LightAtlasSource, MultiMesh3dUpdateMetrics, PbrSpecialization,
-    PbrSpecializationPolicy, PsoPrewarmDemand, PsoPrewarmOutcome, PsoPrewarmReport,
-    PsoPrewarmTarget, ScalarAtlasStats, SelectionMask3dPass, SelectionMesh3d, SelectionSnapshot3d,
-    ViewVisibility, configure_pso_prewarm,
+    LightAtlasFallback, LightAtlasSource, MaterialSubmissionStats, MultiMesh3dUpdateMetrics,
+    PbrSpecialization, PbrSpecializationPolicy, PsoPrewarmDemand, PsoPrewarmOutcome,
+    PsoPrewarmReport, PsoPrewarmTarget, ScalarAtlasStats, SelectionMask3dPass, SelectionMesh3d,
+    SelectionSnapshot3d, ViewVisibility, configure_pso_prewarm,
 };
 #[cfg(feature = "wgpu")]
 pub use gpu::{clusters, fog as view_fog};
@@ -201,19 +201,20 @@ pub mod prelude {
         GtaoSettings, IrradianceProbe3d, IrradianceSh3d, LightCookie3d, Lightmap3d,
         Lightmap3dSource, LightmapAtlas3d, LightmapPageLayout, LightmapUvRect, LightmapUvSet,
         LodGroup3d, LodLevel3d, LodSettings3d, LodState, Material3dOptions, MaterialInstanceData3d,
-        MaterialLayoutTier, Mesh3d, Mesh3dExt, Mesh3dSpawn, MeshColliderMode, ModelAnimations,
-        ModelNode3d, ModelScene3d, ModelSceneOverrides, MorphTargetNames3d, MotionVectors3d,
-        MultiMesh3d, MultiMesh3dInstance, MultiMesh3dInstances, MultiMeshLod3d, NotShadowCaster,
-        NotShadowReceiver, Outline3d, PointLight, ProceduralSky, ProjectedLightMask,
-        ReflectionCapture3d, ReflectionCaptureMode, ReflectionProbe3d, Render3dCorePlugin,
-        Render3dPlugins, Render3dShared, RenderFeature3d, RenderFeature3dAppExt,
-        RenderFeature3dCascades, RenderFeature3dLighting, RenderFeature3dPrepare,
-        RenderFeature3dStage, RenderFeature3dView, RenderLayers, RenderQualityTier,
-        SELECTION_OUTLINE_3D_PASS_ID, Shader3dAsset, ShaderMaterial3d, ShadowBias3d,
-        ShadowConfig3d, ShadowFilterMode, ShadowLodPolicy, ShadowMobility3d, ShadowStability,
-        SkinnedMesh, SkinnedMultiMesh3d, SkinnedPaletteBuffer3d, Skybox, SpotLight,
-        TemporalJitter3d, TextureRef, TransparencyMode, ViewBlackboard, ViewFrameContext3d,
-        ViewMetadata, ViewTemporalContext, WindField3d, geometry, set_weight_by_name,
+        MaterialLayoutTier, MaterialSubmissionStats, Mesh3d, Mesh3dExt, Mesh3dSpawn,
+        MeshColliderMode, ModelAnimations, ModelNode3d, ModelScene3d, ModelSceneOverrides,
+        MorphTargetNames3d, MotionVectors3d, MultiMesh3d, MultiMesh3dInstance,
+        MultiMesh3dInstances, MultiMeshLod3d, NotShadowCaster, NotShadowReceiver, Outline3d,
+        PointLight, ProceduralSky, ProjectedLightMask, ReflectionCapture3d, ReflectionCaptureMode,
+        ReflectionProbe3d, Render3dCorePlugin, Render3dPlugins, Render3dShared, RenderFeature3d,
+        RenderFeature3dAppExt, RenderFeature3dCascades, RenderFeature3dLighting,
+        RenderFeature3dPrepare, RenderFeature3dStage, RenderFeature3dView, RenderLayers,
+        RenderQualityTier, SELECTION_OUTLINE_3D_PASS_ID, Shader3dAsset, ShaderMaterial3d,
+        ShadowBias3d, ShadowConfig3d, ShadowFilterMode, ShadowLodPolicy, ShadowMobility3d,
+        ShadowStability, SkinnedMesh, SkinnedMultiMesh3d, SkinnedPaletteBuffer3d, Skybox,
+        SpotLight, TemporalJitter3d, TextureRef, TransparencyMode, ViewBlackboard,
+        ViewFrameContext3d, ViewMetadata, ViewTemporalContext, WindField3d, geometry,
+        set_weight_by_name,
     };
     #[cfg(feature = "runtime")]
     pub use crate::{

@@ -193,6 +193,18 @@ fn pack_mtoon(descriptor: &Material3dDescriptor, images: &MaterialImages) -> Opt
     })
 }
 
+/// Resources shared by every instance in a batch's Group 2.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+pub(in crate::gpu) enum MaterialBindingKey {
+    StockSolid(MaterialLayoutTier),
+    Textured {
+        tier: MaterialLayoutTier,
+        base: Option<usize>,
+        detail_slot: Option<usize>,
+    },
+    MToon(usize),
+}
+
 pub(in crate::gpu) struct Material {
     pub(in crate::gpu) uses_tier2: bool,
     pub(in crate::gpu) images: MaterialImages,
@@ -230,8 +242,18 @@ impl Material {
         self.key.shader.as_ref().map(|shader| shader.generation)
     }
 
-    pub(in crate::gpu) fn surface_binding(&self) -> Option<usize> {
-        self.key.base
+    pub(in crate::gpu) fn binding_key(&self, material_slot: usize) -> MaterialBindingKey {
+        if self.mtoon.is_some() {
+            MaterialBindingKey::MToon(material_slot)
+        } else if self.images.is_solid_default_samplers() {
+            MaterialBindingKey::StockSolid(self.tier())
+        } else {
+            MaterialBindingKey::Textured {
+                tier: self.tier(),
+                base: self.key.base,
+                detail_slot: self.images.has_detail().then_some(material_slot),
+            }
+        }
     }
 
     pub(in crate::gpu) fn tier(&self) -> MaterialLayoutTier {

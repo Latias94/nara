@@ -2469,6 +2469,7 @@ mod tests {
             max_storage_textures_per_shader_stage: 0,
             msaa_4x: false,
             timestamp_queries: false,
+            material_submission: Default::default(),
         };
         shared.prepare_device(restricted);
         assert!(!shared.supports_gpu_trail());

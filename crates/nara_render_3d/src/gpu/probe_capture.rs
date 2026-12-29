@@ -359,6 +359,7 @@ impl DeviceData {
             &scene.instances.morph,
         )?;
         let mut data = FrameData {
+            surface_upload_bytes: surfaces.size.get(),
             buffer,
             buffer_residency: residency,
             views: HashMap::new(),

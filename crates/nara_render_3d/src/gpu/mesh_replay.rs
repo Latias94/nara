@@ -74,7 +74,7 @@ impl<'a> MeshReplayExecutor<'a> {
         ) -> usize,
     ) -> Result<usize, WgpuRenderError> {
         pass.set_bind_group(1, &self.record.data.geometry, &[]);
-        let mut state = DrawState::default();
+        let mut state = DrawState::resume(self.record);
         let mut bound_view = None;
         let mut draws = 0;
         for (command, batch) in self.commands.iter().zip(batches) {
@@ -84,6 +84,7 @@ impl<'a> MeshReplayExecutor<'a> {
             }
             draws += draw(command, &mut state, pass, batch);
         }
+        state.finish(self.record);
         Ok(draws)
     }
 }

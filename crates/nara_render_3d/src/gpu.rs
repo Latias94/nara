@@ -102,6 +102,7 @@ use nara_render_core::gpu::MsaaPipelines;
 use nara_render_core::gpu::mesh_asset::{MeshPool, Vertex};
 pub use nara_render_core::gpu::{GpuDrivenMode, GpuDrivenStats};
 pub use nara_render_core::gpu::{PsoPrewarmOutcome, PsoPrewarmReport};
+pub use nara_render_settings::MaterialSubmissionStats;
 use pipeline::{DEPTH_FORMAT, MaterialRequests, Pipelines};
 pub use pipeline::{
     PbrSpecialization, PbrSpecializationPolicy, PsoPrewarmDemand, PsoPrewarmTarget,
@@ -532,6 +533,16 @@ impl Gpu3dPass {
         self.driven.stats(target, view)
     }
 
+    /// Actual mesh calls in the latest submitted frame for this target and view.
+    #[must_use]
+    pub fn view_submission_stats(
+        &self,
+        target: RenderTarget,
+        view: RenderViewId,
+    ) -> Option<MaterialSubmissionStats> {
+        self.driven.submission_stats(target, view)
+    }
+
     /// Discards temporal occlusion history for a camera cut that reuses a view ID.
     pub fn reset_hiz_history(&mut self, target: RenderTarget, view: RenderViewId) {
         self.driven.reset_history(target, view);
@@ -787,6 +798,7 @@ impl<'a> FeatureViewBase<'a> {
 /// Bindings produced by one view step and consumed by later steps of that view.
 #[derive(Default)]
 struct ViewRecording {
+    submission: std::cell::Cell<MaterialSubmissionStats>,
     color: RefCell<Option<ColorBindings>>,
     motion: RefCell<Option<motion::MotionGeometry>>,
     gtao: Option<gtao::Evaluation>,

@@ -87,7 +87,9 @@ pub use descriptor::{
 pub use device::render_stats_enabled;
 pub use device::{
     GpuCapabilitiesSummary, GpuContext, GpuDeviceErrors, GpuDeviceRequirements, GpuFeatureTier,
-    GpuMapBuffer, PlatformLimitProfile, SharedGpuErrorObserver, default_memory_hints_for_tier,
+    GpuMapBuffer, MAX_SAMPLER_BINDING_ARRAY_ELEMENTS, MAX_TEXTURE_BINDING_ARRAY_ELEMENTS,
+    MIN_SAMPLER_BINDING_ARRAY_ELEMENTS, MIN_TEXTURE_BINDING_ARRAY_ELEMENTS, MaterialSubmissionCaps,
+    PlatformLimitProfile, SharedGpuErrorObserver, default_memory_hints_for_tier,
     resolve_device_limits, resolve_device_limits_from_parts,
     supports_safe_multi_draw_indirect_count, validate_custom_pipeline,
 };

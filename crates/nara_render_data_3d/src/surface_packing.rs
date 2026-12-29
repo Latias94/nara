@@ -441,6 +441,16 @@ pub fn mtoon_texture_slots(
 }
 
 impl MaterialImages {
+    /// Unbound slots with default samplers can share the layout tier's solid Group 2.
+    #[must_use]
+    pub fn is_solid_default_samplers(&self) -> bool {
+        self.slots.iter().all(|slot| {
+            slot.image.is_none()
+                && slot.target.is_none()
+                && slot.sampler == SamplerDescriptor::default()
+        })
+    }
+
     pub fn targets(&self) -> impl Iterator<Item = Handle<RenderImage2d>> + Clone + '_ {
         self.slots.iter().filter_map(|slot| slot.target)
     }

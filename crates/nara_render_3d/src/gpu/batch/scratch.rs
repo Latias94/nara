@@ -7,8 +7,9 @@ use super::*;
 pub(super) struct BatchKey {
     pub(super) mesh: usize,
     pub(super) host: Option<Entity>,
-    pub(super) surface: Option<usize>,
-    pub(super) detail: Option<usize>,
+    pub(super) binding: crate::gpu::instances::MaterialBindingKey,
+    pub(super) alpha: PsoAlphaMode,
+    pub(super) uses_tier2: bool,
     pub(super) material: FrameMaterial,
     pub(super) layer: DrawLayer,
     pub(super) double_sided: bool,
@@ -582,11 +583,15 @@ impl BatchScratch {
                             || draw.multi.is_some_and(|m| m.skinned)))
                     .then(|| BatchKey {
                         mesh: Arc::as_ptr(&draw.mesh.0) as usize,
-                        surface: material.surface_binding(),
-                        // One batch binds a single scalar atlas or MToon uniform buffer.
-                        detail: (material.images.has_detail() || material.mtoon.is_some())
-                            .then_some(draw.material),
-                        host: (indirect && standalone_indirect(scene, draw)).then_some(draw.entity),
+                        binding: material.binding_key(draw.material),
+                        // Opaque and masked surfaces share the same draw layer.
+                        alpha: material.alpha,
+                        // Custom FullPbr layouts can select either pipeline specialization.
+                        uses_tier2: material.uses_tier2,
+                        host: (draw.multi.is_some_and(|m| {
+                            m.lod_count > 0 || scene.instances.shadow_proxy(draw.entity).is_some()
+                        }) || indirect && standalone_indirect(scene, draw))
+                        .then_some(draw.entity),
                         material: material
                             .custom
                             .as_ref()

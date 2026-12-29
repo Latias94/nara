@@ -40,6 +40,7 @@ pub(super) use instance_buffer::{InstanceBuffer, InstanceStreams};
 pub(super) mod probe_capture;
 
 pub(super) struct FrameData {
+    pub(super) surface_upload_bytes: u64,
     buffer: wgpu::Buffer,
     buffer_residency: GpuAllocationId,
     views: HashMap<RenderViewId, ViewBindings>,
@@ -538,6 +539,7 @@ impl FrameData {
         Ok(Self {
             buffer,
             irradiance_grids,
+            surface_upload_bytes: surfaces.size.get(),
             buffer_residency: residency,
             views,
             shadow_views,

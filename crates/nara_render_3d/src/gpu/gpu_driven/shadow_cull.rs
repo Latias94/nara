@@ -624,16 +624,17 @@ impl<'a> ShadowIndirectView<'a> {
 
     pub(in crate::gpu) fn draw(
         self,
+        stats: &mut crate::gpu::MaterialSubmissionStats,
         pass: &mut wgpu::RenderPass<'_>,
         layer: u32,
-        command: u32,
-        submeshes: u32,
+        (command, submeshes): (u32, u32),
         slot_base: u32,
         instance_capacity: u32,
     ) -> usize {
         let slot = layer * self.slots_per_layer + slot_base;
         let base = layer * self.command_count + command;
         super::draw_indirect(
+            stats,
             pass,
             self.args,
             self.slots,

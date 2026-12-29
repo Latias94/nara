@@ -306,7 +306,6 @@ impl DeviceData {
         {
             cache.stats.cull_work = args.cascade_work;
         }
-        let scene = record.scene;
         let mut draws = 0;
         let mut draw_layer = |pass: &mut wgpu::RenderPass<'_>,
                               i: usize,
@@ -320,6 +319,7 @@ impl DeviceData {
             if let (Some(args), Some(compact_idx)) = (indirect, compact) {
                 let layer = (compact_idx, lod(i) as usize, layout.is_none() && i == 2);
                 draws += record_indirect_shadow_groups(
+                    record,
                     pass,
                     commands,
                     groups,
@@ -333,7 +333,7 @@ impl DeviceData {
             let spans = &self.shadow_commands;
             draws += record_spans(
                 pass,
-                scene,
+                record,
                 commands,
                 spans,
                 &views,
@@ -1026,6 +1026,7 @@ pub(super) struct ShadowCommand {
 
 #[allow(clippy::too_many_arguments)]
 fn record_indirect_shadow_groups(
+    record: ViewRecord<'_>,
     pass: &mut wgpu::RenderPass<'_>,
     commands: &[DrawCommand],
     groups: &[IndirectShadowGroup],
@@ -1035,7 +1036,7 @@ fn record_indirect_shadow_groups(
     (layer, min_lod_bias, far): (u32, usize, bool),
     pass_static: Option<bool>,
 ) -> Result<usize, WgpuRenderError> {
-    let mut state = crate::gpu::draw::DrawState::default();
+    let mut state = crate::gpu::draw::DrawState::resume(record);
     let mut bound_view = None;
     let mut draws = 0;
     for group in groups {
@@ -1058,16 +1059,17 @@ fn record_indirect_shadow_groups(
                 continue;
             }
             draws += indirect.draw(
+                &mut state.stats,
                 pass,
                 layer,
-                group.lod_commands[level],
-                group.lod_submeshes[level],
+                (group.lod_commands[level], group.lod_submeshes[level]),
                 group.lod_slot_bases[level],
                 group.instance_count,
             );
         }
         draw.unbind_aux(pass);
     }
+    state.finish(record);
     Ok(draws)
 }
 
@@ -1118,14 +1120,14 @@ fn layer_spans_filtered(
 
 fn record_spans(
     pass: &mut wgpu::RenderPass<'_>,
-    scene: &super::Scene,
+    record: ViewRecord<'_>,
     commands: &[DrawCommand],
     spans: &[ShadowCommand],
     views: &PbrViewGroups,
     offset: u32,
     (layer, bias, pass_static): (usize, bool, Option<bool>),
 ) -> Result<usize, WgpuRenderError> {
-    let mut state = crate::gpu::draw::DrawState::default();
+    let mut state = crate::gpu::draw::DrawState::resume(record);
     let mut bound_view = None;
     let mut bound = None;
     let mut draws = 0;
@@ -1144,8 +1146,9 @@ fn record_spans(
             }
             bound = Some((command, lod));
         }
-        draws += draw.draw_bound_lod(pass, scene, slots, lod);
+        draws += draw.draw_bound_lod(&mut state, pass, record.scene, slots, lod);
     }
+    state.finish(record);
     Ok(draws)
 }
 

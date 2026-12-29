@@ -183,21 +183,6 @@ fn adapter_preference_respects_wgpu_power_pref_and_fallback() {
 
 #[test]
 fn multi_draw_indirect_count_guard_disables_mesa_lavapipe_only() {
-    let adapter = |backend, device_type, driver: &str, name: &str| wgpu::AdapterInfo {
-        name: name.into(),
-        vendor: 0,
-        device: 0,
-        device_type,
-        device_pci_bus_id: String::new(),
-        driver: driver.into(),
-        driver_info: String::new(),
-        backend,
-        subgroup_min_size: 0,
-        subgroup_max_size: 0,
-        transient_saves_memory: None,
-        limit_bucket: None,
-    };
-
     assert!(!supports_safe_multi_draw_indirect_count(&adapter(
         wgpu::Backend::Vulkan,
         wgpu::DeviceType::Cpu,
@@ -264,7 +249,14 @@ fn feature_tier_requires_all_compute_prerequisites_and_obeys_ceiling() {
     let flags = wgpu::DownlevelFlags::COMPUTE_SHADERS;
     let limits = wgpu::Limits::default();
     let derive = |flags, limits: &wgpu::Limits, cap| {
-        GpuCapabilitiesSummary::derive(flags, limits, wgpu::Features::TIMESTAMP_QUERY, true, cap)
+        GpuCapabilitiesSummary::derive(
+            flags,
+            limits,
+            wgpu::Features::TIMESTAMP_QUERY,
+            false,
+            true,
+            cap,
+        )
     };
     let full = derive(flags, &limits, None);
     assert_eq!(full.tier, FullCompute);
@@ -311,6 +303,7 @@ fn compute_storage_texture_budget_respects_device_limits_and_tier() {
                     ..Default::default()
                 },
                 wgpu::Features::empty(),
+                false,
                 false,
                 cap,
             );
@@ -418,4 +411,145 @@ fn platform_limit_profile_promotes_desktop_clamps_dx12_and_preserves_wasm_core()
         PlatformTier::Desktop,
     );
     assert_eq!(downlevel.max_compute_invocations_per_workgroup, 0);
+}
+fn adapter(
+    backend: wgpu::Backend,
+    device_type: wgpu::DeviceType,
+    driver: &str,
+    name: &str,
+) -> wgpu::AdapterInfo {
+    wgpu::AdapterInfo {
+        name: name.into(),
+        vendor: 0,
+        device: 0,
+        device_type,
+        device_pci_bus_id: String::new(),
+        driver: driver.into(),
+        driver_info: String::new(),
+        backend,
+        subgroup_min_size: 0,
+        subgroup_max_size: 0,
+        transient_saves_memory: None,
+        limit_bucket: None,
+    }
+}
+
+#[test]
+fn material_submission_is_orthogonal_and_bounded() {
+    use wgpu::{Backend, DeviceType, DownlevelFlags, Features as F, Limits};
+    let arrays = submission::array_features();
+    let all = arrays | F::INDIRECT_FIRST_INSTANCE | F::MULTI_DRAW_INDIRECT_COUNT;
+    let compute = DownlevelFlags::COMPUTE_SHADERS;
+    let negotiate = |info: &wgpu::AdapterInfo, supported, samplers, flags, disabled, custom| {
+        let available = Limits {
+            max_binding_array_elements_per_shader_stage: 8192,
+            max_binding_array_sampler_elements_per_shader_stage: samplers,
+            ..Default::default()
+        };
+        let mut limits = resolve_device_limits_from_parts(
+            &available,
+            flags,
+            info.backend,
+            PlatformTier::Desktop,
+        );
+        limits.max_binding_array_elements_per_shader_stage = custom;
+        let mut features = F::TIMESTAMP_QUERY;
+        submission::negotiate_native_material_submission(
+            info,
+            supported,
+            &available,
+            flags,
+            disabled,
+            &mut features,
+            &mut limits,
+        );
+        assert!(features.contains(F::TIMESTAMP_QUERY));
+        if info.backend == Backend::Dx12 {
+            assert!(limits.max_non_sampler_bindings <= 65536);
+        }
+        limits.check_limits_with_fail_fn(&available, false, |name, req, avail| {
+            panic!("{name} {req} > {avail}")
+        });
+        let caps = MaterialSubmissionCaps::capture(
+            features,
+            &limits,
+            info.transient_saves_memory == Some(true),
+        );
+        assert_eq!(
+            limits.max_binding_array_elements_per_shader_stage,
+            caps.max_texture_binding_array_elements
+        );
+        assert_eq!(
+            limits.max_binding_array_sampler_elements_per_shader_stage,
+            caps.max_sampler_binding_array_elements
+        );
+        assert_eq!(
+            features & arrays,
+            if caps.supports_bindless_materials() {
+                arrays
+            } else {
+                F::empty()
+            }
+        );
+        caps
+    };
+    let mut metal = adapter(Backend::Metal, DeviceType::IntegratedGpu, "", "");
+    metal.transient_saves_memory = Some(true);
+    let caps = negotiate(
+        &metal,
+        all - F::MULTI_DRAW_INDIRECT_COUNT,
+        128,
+        compute,
+        false,
+        0,
+    );
+    assert!(caps.supports_bindless_materials() && caps.supports_shared_indirect_stream());
+    assert!(caps.transient_saves_memory && !caps.supports_native_mdi_count());
+    for backend in [Backend::Vulkan, Backend::Dx12] {
+        let gpu = adapter(backend, DeviceType::DiscreteGpu, "", "");
+        let caps = negotiate(&gpu, all, 2048, compute, false, 0);
+        assert!(
+            caps.supports_bindless_materials()
+                && caps.supports_shared_indirect_stream()
+                && caps.supports_native_mdi_count()
+        );
+        assert_eq!(caps.max_texture_binding_array_elements, 4096);
+        assert_eq!(caps.max_sampler_binding_array_elements, 16);
+        assert_eq!(
+            negotiate(&gpu, all, 16, compute, false, 5000).max_texture_binding_array_elements,
+            5000
+        );
+        for (features, samplers) in [(all - F::PARTIALLY_BOUND_BINDING_ARRAY, 16), (all, 15)] {
+            let caps = negotiate(&gpu, features, samplers, compute, false, 0);
+            assert!(!caps.supports_bindless_materials() && caps.supports_native_mdi_count());
+        }
+        for (flags, disabled) in [(DownlevelFlags::empty(), false), (compute, true)] {
+            assert_eq!(
+                negotiate(&gpu, all, 16, flags, disabled, 32),
+                MaterialSubmissionCaps::default()
+            );
+        }
+    }
+    let cpu = adapter(Backend::Vulkan, DeviceType::Cpu, "lavapipe", "");
+    let caps = negotiate(&cpu, all, 16, compute, false, 0);
+    assert!(!caps.supports_native_mdi_count() && caps.supports_shared_indirect_stream());
+    let mut web = GpuDeviceRequirements::default();
+    assert_eq!(
+        web_device_features(&web, all, &Limits::default(), all).unwrap(),
+        F::empty()
+    );
+    web.required_features = F::INDIRECT_FIRST_INSTANCE;
+    assert!(web_device_features(&web, all, &Limits::default(), all).is_err());
+}
+
+#[test]
+fn force_tier_only_accepts_auto_or_one() {
+    assert!(!parse_force_tier(Err(&std::env::VarError::NotPresent)).unwrap());
+    assert!(!parse_force_tier(Ok("auto")).unwrap());
+    assert!(parse_force_tier(Ok("1")).unwrap());
+    for value in ["2", "0", "", " 1"] {
+        assert!(
+            matches!(parse_force_tier(Ok(value)), Err(WgpuRenderError::Device(message)) if message == "NARA_WGPU_FORCE_TIER must be 1 or unset")
+        );
+    }
 }

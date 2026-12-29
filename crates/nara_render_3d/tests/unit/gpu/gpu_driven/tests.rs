@@ -135,7 +135,9 @@ fn lod_history_tracks_layout_publish_discard_abort_and_target_isolation() {
             .prepare((target, id), stamp1, |_| true, CullView::default);
         entry.lod_history.pending = Some((stamp1, key, sig, 1));
         assert!(!entry.lod_history.is_valid(key, sig, 1));
-        driven.publish(&cull_frame(target, id, stamp1), (0, 0));
+        driven.publish(&cull_frame(target, id, stamp1), (0, 0), |_| {
+            Default::default()
+        });
     }
     assert!(
         driven.views[&(target_a, id)]
@@ -234,7 +236,9 @@ fn lod_history_reallocation_then_abort_frame_invalidates_stale_published_state()
         .views
         .prepare((target, id), stamp1, |_| true, CullView::default);
     entry.lod_history.pending = Some((stamp1, key, 111, 1));
-    driven.publish(&cull_frame(target, id, stamp1), (0, 0));
+    driven.publish(&cull_frame(target, id, stamp1), (0, 0), |_| {
+        Default::default()
+    });
     assert!(
         driven.views[&(target, id)]
             .lod_history
@@ -270,7 +274,9 @@ fn lod_history_reallocation_then_abort_frame_invalidates_stale_published_state()
         .unwrap()
         .lod_history
         .pending = Some((stamp3, key, 111, 2));
-    driven.publish(&cull_frame(target, id, stamp3), (0, 0));
+    driven.publish(&cull_frame(target, id, stamp3), (0, 0), |_| {
+        Default::default()
+    });
     assert!(
         driven.views[&(target, id)]
             .lod_history
@@ -500,7 +506,12 @@ fn retired_image_recording_keeps_the_current_cull_views() {
     targets.remove(image.image());
 
     let mut driven = GpuDriven::default();
-    driven.publish(&cull_frame(target, id, current), (0, 0));
+    let submission = crate::MaterialSubmissionStats {
+        direct_draw_calls: 3,
+        ..Default::default()
+    };
+    assert_eq!(driven.submission_stats(target, id), None);
+    driven.publish(&cull_frame(target, id, current), (0, 0), |_| submission);
     let key = (target, id);
     driven.views.prepare(key, old, |_| false, CullView::default);
     let expired = &expired.packets()[0];
@@ -515,7 +526,9 @@ fn retired_image_recording_keeps_the_current_cull_views() {
         Some(current)
     );
     assert!(!driven.retire_target(target, Some(old)));
+    assert_eq!(driven.submission_stats(target, id), Some(submission));
     assert!(driven.retire_target(target, Some(current)));
+    assert_eq!(driven.submission_stats(target, id), None);
 }
 
 // Each level represents a partition of the base pixels. An odd tail belongs to

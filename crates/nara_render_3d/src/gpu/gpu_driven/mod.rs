@@ -271,6 +271,7 @@ impl LodHistoryState {
 struct CullView {
     published: Option<RenderPresentationStamp>,
     stats: Option<GpuDrivenStats>,
+    submission: super::MaterialSubmissionStats,
     recorded: Option<(RenderPresentationStamp, GpuDrivenStats)>,
     history: TemporalHistory,
     lod_history: LodHistoryState,
@@ -304,9 +305,9 @@ impl GpuDriven {
         if self.epoch != Some(gpu.epoch()) {
             let config = self.config;
             let multi_draw = gpu
-                .device()
-                .features()
-                .contains(wgpu::Features::MULTI_DRAW_INDIRECT_COUNT)
+                .capabilities()
+                .material_submission
+                .supports_native_mdi_count()
                 && nara_render_core::gpu::supports_safe_multi_draw_indirect_count(
                     &gpu.adapter().get_info(),
                 );
@@ -541,7 +542,12 @@ impl GpuDriven {
         }
     }
 
-    pub(super) fn publish(&mut self, frame: &RenderFramePacket, pool: (usize, u64)) {
+    pub(super) fn publish(
+        &mut self,
+        frame: &RenderFramePacket,
+        pool: (usize, u64),
+        submission: impl Fn(RenderViewId) -> super::MaterialSubmissionStats,
+    ) {
         let target = frame.target().logical_id();
         let empty = self.empty_stats();
         let stamp = frame.presentation_stamp();
@@ -562,6 +568,7 @@ impl GpuDriven {
             (stats.pool_pages, stats.pool_bytes) = pool;
             entry.published = Some(stamp);
             entry.stats = Some(stats);
+            entry.submission = submission(view.id);
             entry.history.publish(stamp);
             entry.lod_history.publish(stamp);
         }
@@ -575,6 +582,15 @@ impl GpuDriven {
 
     pub(super) fn stats(&self, target: RenderTarget, view: RenderViewId) -> Option<GpuDrivenStats> {
         self.views.get(&(target, view))?.stats
+    }
+
+    pub(super) fn submission_stats(
+        &self,
+        target: RenderTarget,
+        view: RenderViewId,
+    ) -> Option<super::MaterialSubmissionStats> {
+        let entry = self.views.get(&(target, view))?;
+        entry.published.map(|_| entry.submission)
     }
 
     pub(super) fn published_stats(
@@ -950,6 +966,7 @@ pub(super) struct IndirectView<'a> {
 impl IndirectView<'_> {
     pub(super) fn draw(
         self,
+        stats: &mut super::MaterialSubmissionStats,
         pass: &mut wgpu::RenderPass<'_>,
         batch: IndirectBatch,
         submeshes: u32,
@@ -960,6 +977,7 @@ impl IndirectView<'_> {
         let slot = region * self.slot_stride + batch.instance_base;
         let base = region * self.arguments + batch.argument;
         draw_indirect(
+            stats,
             pass,
             self.args,
             self.slots,
@@ -972,6 +990,7 @@ impl IndirectView<'_> {
 
 // Main and shadow passes both place the native count array after all commands.
 fn draw_indirect(
+    stats: &mut super::MaterialSubmissionStats,
     pass: &mut wgpu::RenderPass<'_>,
     args: &wgpu::Buffer,
     slots: &wgpu::Buffer,
@@ -987,6 +1006,7 @@ fn draw_indirect(
     let draws = if let Some(base) = count_base
         && commands.len() > 1
     {
+        stats.native_mdi_calls += 1;
         pass.multi_draw_indexed_indirect_count(
             args,
             u64::from(commands.start) * ARG_STRIDE,
@@ -996,7 +1016,11 @@ fn draw_indirect(
         );
         1
     } else {
+        // Metal currently takes this fallback loop because `wgpu-hal` Metal leaves
+        // `draw_indexed_indirect_count` unimplemented (`//TODO` through `wgpu` v31.0.1 / trunk);
+        // once upstream exposes `MULTI_DRAW_INDIRECT_COUNT` via Metal ICBs, `count_base` activates automatically.
         for argument in commands.clone() {
+            stats.indirect_draw_calls += 1;
             pass.draw_indexed_indirect(args, u64::from(argument) * ARG_STRIDE);
         }
         commands.len()

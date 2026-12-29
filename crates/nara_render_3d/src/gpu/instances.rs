@@ -48,7 +48,9 @@ pub(super) use lightmap::DrawLightmap;
 use lightmap::draw_lightmap;
 pub(super) use lightmap::has_lightmaps;
 use materials::MaterialInputs;
-pub(super) use materials::{MToonMaterial, Material, MaterialRoute, MaterialTable};
+pub(super) use materials::{
+    MToonMaterial, Material, MaterialBindingKey, MaterialRoute, MaterialTable,
+};
 pub(super) use multi::MultiDraw;
 use multi::{MultiExtractor, MultiSource};
 

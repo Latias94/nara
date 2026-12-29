@@ -291,6 +291,7 @@ fn cloud_and_godray_demand_tracks_compute_and_storage_texture_count() {
             max_storage_textures_per_shader_stage: storage,
             msaa_4x: false,
             timestamp_queries: false,
+            material_submission: Default::default(),
         };
         let view = &frame.views()[0];
         for feature in [&mut clouds as &mut dyn RenderFeature3d, &mut rays] {
