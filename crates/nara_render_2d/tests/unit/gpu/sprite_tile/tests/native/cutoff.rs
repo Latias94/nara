@@ -54,6 +54,21 @@ fn mask_animation_reuses_one_pipeline_and_preserves_exact_coverage() {
         promotion::scene(&mut harness).pipelines.counts(),
         [1, 0, 0, 0]
     );
+    harness
+        .renderer
+        .passes_mut()
+        .view_pass_mut::<SpriteTilePass>(nara_render_core::ViewPipelineId::RENDER_2D)
+        .unwrap()
+        .inspect_draws = Some(|_, prepared, _, _| {
+        for column in [0, DRAWS / 2, DRAWS - 1] {
+            // The initial four bytes are reserved for unmasked draws on native primary backends.
+            assert_eq!(
+                prepared[0].draws[column].cutoff_offset,
+                (column as u64 + 1) * 4,
+                "draw {column}"
+            );
+        }
+    });
     for frame in 0..300 {
         let input = harness.input(&[view], batches(frame));
         let report = harness.render(&input);
@@ -63,19 +78,6 @@ fn mask_animation_reuses_one_pipeline_and_preserves_exact_coverage() {
             "frame {frame}"
         );
         assert_eq!(report.work.created_pipeline_calls, 0, "frame {frame}");
-        let pass = harness
-            .renderer
-            .passes_mut()
-            .view_pass_mut::<SpriteTilePass>(nara_render_core::ViewPipelineId::RENDER_2D)
-            .unwrap();
-        for column in [0, DRAWS / 2, DRAWS - 1] {
-            // The initial four bytes are reserved for unmasked draws on native primary backends.
-            assert_eq!(
-                pass.prepared[0].draws[column].cutoff_offset,
-                (column as u64 + 1) * 4,
-                "frame {frame}, draw {column}"
-            );
-        }
         let pixels =
             nara_render_core::gpu::readback_rgba8(harness.renderer.context(), &harness.target)
                 .unwrap();

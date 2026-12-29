@@ -26,7 +26,7 @@ use crate::{
 
 use super::super::lighting::{LightingLayers, SOURCE_FORMAT, ShadowGrid};
 use super::{
-    Draw, DrawOwners, DrawPosition, DrawSource, GeometryQueue, LightingTier,
+    CapturedTarget2d, Draw, DrawPosition, DrawSource, GeometryQueue, LightingTier,
     MaterialDrawDiagnostics2d, NativeScene, ParticleDevice, SpriteTilePass, ViewLighting,
     canvas::{CanvasComposite, MAX_CANVAS_GROUP_DEPTH, STENCIL_FORMAT},
     draw::{RasterClip, draw_list},
@@ -67,7 +67,7 @@ pub(super) mod texture {
 
 impl RenderViewPass for SpriteTilePass {
     fn prepare_device(&mut self, gpu: &GpuContext) {
-        NativeScene::get(self.native.get_mut(), gpu, self.frame);
+        NativeScene::get(&mut self.native, gpu, self.frame);
     }
 
     fn begin_frame_extraction(
@@ -76,6 +76,8 @@ impl RenderViewPass for SpriteTilePass {
         frames: &[&RenderFramePacket],
         complete: bool,
     ) {
+        self.clear_capture();
+        self.recorded_picks.clear();
         self.image_producers.clear();
         self.image_producers.extend(
             frames
@@ -83,7 +85,7 @@ impl RenderViewPass for SpriteTilePass {
                 .map(|packet| packet.target().logical_id())
                 .filter(|target| matches!(target, RenderTarget::Image(_))),
         );
-        if let Some(native) = self.native.get_mut() {
+        if let Some(native) = &mut self.native {
             native.materials.retain(world, frames, complete, self.frame);
             native.tiles.prune_hidden(world);
             self.particle_device.attach(world, &native.gpu);
@@ -91,7 +93,7 @@ impl RenderViewPass for SpriteTilePass {
     }
 
     fn finish_frame_extraction(&mut self, submitted: bool) {
-        if let Some(native) = self.native.get_mut() {
+        if let Some(native) = &mut self.native {
             native.pipelines.finish_submission();
             native.staging.finish_frame();
             native.reset_cutoffs();
@@ -104,17 +106,37 @@ impl RenderViewPass for SpriteTilePass {
             view.draw_usage.trim_vec(&mut view.draws);
         }
         self.particle_simulation.finish(submitted);
-        self.captures.clear();
-        if !self.auxiliary.particles.is_empty() {
-            self.clear_prepared();
-            self.auxiliary.particles.clear();
+        if submitted {
+            for (&target, capture) in &self.captures {
+                if !capture.raster.is_empty() {
+                    self.view_diagnostics.retain(|(id, _), _| *id != target);
+                    self.view_diagnostics.extend(
+                        capture
+                            .raster
+                            .iter()
+                            .map(|&(id, raster)| ((target, id), raster)),
+                    );
+                }
+            }
+        } else {
+            self.recorded_picks.clear();
         }
+        self.clear_capture();
     }
 
     fn finish_unpresented_target(&mut self, frame: &RenderFramePacket, submitted: bool) {
-        let target = pick_key(frame).0;
-        self.view_diagnostics.retain(|(id, _), _| *id != target);
-        if !submitted {
+        let key = pick_key(frame);
+        let target = key.0;
+        self.recorded_picks.remove(&key);
+        if self.active_target == Some(target) {
+            self.clear_prepared();
+        }
+        if let Some(capture) = self.captures.get_mut(&target) {
+            capture.raster.clear();
+        }
+        if submitted {
+            self.view_diagnostics.retain(|(id, _), _| *id != target);
+        } else {
             self.particle_simulation.discard_target(frame);
             self.lighting.discard_target(target);
         }
@@ -127,15 +149,13 @@ impl RenderViewPass for SpriteTilePass {
     fn begin_frame(&mut self, _: &World, _: &[&RenderFramePacket]) {
         self.frame = self.frame.saturating_add(1);
         self.lighting.begin_frame();
-        self.clear_capture();
-        if let Some(native) = self.native.get_mut() {
+        if let Some(native) = &mut self.native {
             native.frame = self.frame;
             native.pipelines.prune(self.frame);
             native.tiles.prune(self.frame);
             native.meshes.prune(self.frame);
             native.palettes.prune(self.frame);
             native.multi_meshes.prune(self.frame);
-            native.multi_mesh_uniforms.prune(self.frame);
             native.textures.prune(self.frame);
             native.uniforms.prune(self.frame);
             native.clear_groups.begin_frame();
@@ -150,11 +170,12 @@ impl RenderViewPass for SpriteTilePass {
     }
 
     fn abort_frame(&mut self) {
-        if let Some(native) = self.native.get_mut() {
+        if let Some(native) = &mut self.native {
             native.pipelines.finish_submission();
         }
         self.particle_simulation.finish(false);
         self.clear_capture();
+        self.recorded_picks.clear();
         self.lighting.abort_frame();
     }
 
@@ -164,62 +185,61 @@ impl RenderViewPass for SpriteTilePass {
         frame: &RenderFramePacket,
         _: &dyn Fn(nara_render_core::RenderViewId, &'static str) -> bool,
     ) {
-        self.select_capture(frame.target().logical_id());
-        self.diagnostics = world
-            .get_resource::<MaterialDrawDiagnostics2d>()
-            .cloned()
-            .unwrap_or_default();
-        self.capture_picks = world.contains_resource::<PresentedSpritePicks2d>();
-        let fallback = ExtractedScene2d::default();
+        let target = frame.target().logical_id();
+        self.select_capture(target);
+        self.clear_prepared();
         let scene = world
             .get_resource::<ExtractedScene2d>()
-            .unwrap_or(&fallback);
-        let effects = world.get_resource();
-        let batches = world.get_resource::<SpriteBatches>();
-        self.sprites = batches.map_or_else(SpriteBatches::default, |batches| {
-            batches.for_packet(scene, effects, frame)
-        });
-        self.canvas.capture(scene, effects, frame, &self.sprites);
-        self.particle_time = frame
+            .unwrap_or(&self.empty_scene);
+        let capture = self
+            .captures
+            .entry(target)
+            .or_insert_with(|| self.recycled_captures.pop().unwrap_or_default());
+        if !capture.planned {
+            capture.capture_geometry(
+                world,
+                scene,
+                frame,
+                &self.particle_device,
+                &self.empty_sprites,
+            );
+        }
+        capture.planned = false;
+        capture.diagnostics = world.get_resource::<MaterialDrawDiagnostics2d>().cloned();
+        capture.capture_picks = world.contains_resource::<PresentedSpritePicks2d>();
+        capture.particle_time = frame
             .captured_time()
             .map(|captured| captured.virtual_time())
             .or_else(|| world.get_resource::<VirtualTime>().copied())
             .unwrap_or_default();
-        self.globals = nara_render_data::GlobalShaderParams::from_environment(
+        capture.globals = nara_render_data::GlobalShaderParams::from_environment(
             &scene
                 .environment
-                .current(self.particle_time.elapsed_seconds()),
+                .current(capture.particle_time.elapsed_seconds()),
             [0.0; 3],
         );
-        {
-            let particles = self.particle_device.prepared();
-            self.particle_error = particles
-                .as_ref()
-                .and_then(|particles| particles.error.clone());
-            self.auxiliary.capture(
-                world,
-                scene,
-                frame,
-                &self.sprites,
-                &mut self.canvas,
-                particles
-                    .as_ref()
-                    .map_or(&[], |particles| particles.emitters.as_slice()),
-            );
+        if capture.custom_batches.len() < frame.views().len() {
+            capture
+                .custom_batches
+                .resize_with(frame.views().len(), Vec::new);
         }
-        self.custom_batches.clear();
-        self.custom_batches
-            .resize_with(frame.views().len(), Vec::new);
-        self.view_lighting.clear();
-        self.view_lighting
+        for batches in &mut capture.custom_batches {
+            batches.clear();
+        }
+        capture.view_lighting.clear();
+        capture
+            .view_lighting
             .resize_with(frame.views().len(), ViewLighting::default);
-        let gpu = self.native.get_mut().as_ref().map(|native| &native.gpu);
+        let gpu = self.native.as_ref().map(|native| &native.gpu);
         let tier = gpu.map_or(LightingTier::Tiled, LightingTier::for_gpu);
         let (hdr, msaa_supported) = gpu.map_or((true, false), view_msaa::hdr_support);
-        for ((index, lighting), view) in
-            self.view_lighting.iter_mut().enumerate().zip(frame.views())
+        for ((index, lighting), view) in capture
+            .view_lighting
+            .iter_mut()
+            .enumerate()
+            .zip(frame.views())
         {
-            let canvas = self.canvas.get(index);
+            let canvas = capture.canvas.get(index);
             lighting.canvas = canvas.is_some();
             lighting.stencil = canvas.is_some_and(|canvas| canvas.stencil);
             lighting.tier = tier;
@@ -231,50 +251,47 @@ impl RenderViewPass for SpriteTilePass {
                 msaa_supported,
             );
         }
-        let has_surfaces = self.sprites.has_any_surfaces();
+        let has_surfaces = capture.sprites.has_any_surfaces();
         let mut owner_offset = 0;
-        for (index, batch) in self.sprites.as_slice().iter().enumerate() {
+        for (index, batch) in capture.sprites.as_slice().iter().enumerate() {
             let owner_range = owner_offset..owner_offset + batch.instances.len();
             owner_offset = owner_range.end;
             if let Some(view) = frame.local_view_index(batch.view_index)
-                && self
-                    .canvas
-                    .sprite_runs(
-                        view,
-                        &self.sprites,
-                        DrawPosition(index, 0),
-                        batch.instances.len(),
-                    )
-                    .next()
-                    .is_some()
+                && !capture.canvas.runs(index).is_empty()
             {
-                let lighting = &mut self.view_lighting[view];
+                let lighting = &mut capture.view_lighting[view];
                 lighting.has_lit |= !batch.unlit;
                 lighting.has_unlit |= batch.unlit;
                 lighting.has_normal_maps |= batch.normal_candidate();
                 lighting.has_additive |=
                     batch.material.alpha_mode == AlphaMode::Blend(nara_asset::BlendMode::Additive);
                 if has_surfaces && !lighting.has_receiver_surfaces {
-                    lighting.has_receiver_surfaces = self
+                    lighting.has_receiver_surfaces = capture
                         .sprites
                         .owners
                         .as_deref()
                         .and_then(|owners| owners.get(owner_range))
                         .is_some_and(|owners| {
-                            owners.iter().any(|owner| {
-                                self.sprites
-                                    .surface_for(*owner, batch.kind)
-                                    .is_some_and(|surface| surface.authored)
-                            })
+                            capture
+                                .canvas
+                                .runs(index)
+                                .iter()
+                                .flat_map(|run| &owners[run.range.clone()])
+                                .any(|owner| {
+                                    capture
+                                        .sprites
+                                        .surface_for(*owner, batch.kind)
+                                        .is_some_and(|surface| surface.authored)
+                                })
                         });
                 }
                 if batch.material_extension.is_some() {
-                    self.custom_batches[view].push(index);
+                    capture.custom_batches[view].push(index);
                 }
             }
         }
-        for (index, lighting) in self.view_lighting.iter_mut().enumerate() {
-            for mesh in self.auxiliary.for_view(index) {
+        for (index, lighting) in capture.view_lighting.iter_mut().enumerate() {
+            for mesh in capture.auxiliary.for_view(index) {
                 lighting.has_lit |= !mesh.unlit;
                 lighting.has_unlit |= mesh.unlit;
                 lighting.has_additive |=
@@ -283,15 +300,15 @@ impl RenderViewPass for SpriteTilePass {
                 lighting.has_receiver_surfaces |= mesh.surface_candidate;
             }
         }
-        if self
+        if capture
             .custom_batches
             .iter()
             .any(|batches| !batches.is_empty())
         {
-            self.draw_owners = DrawOwners::capture(&self.sprites, frame);
+            capture.draw_owners.capture(&capture.sprites, frame);
         }
         if tier != LightingTier::Unlit
-            && self
+            && capture
                 .view_lighting
                 .iter()
                 .any(|lighting| lighting.has_lit || lighting.needs_neutral_snapshot())
@@ -299,7 +316,7 @@ impl RenderViewPass for SpriteTilePass {
             for (index, (view, lighting)) in frame
                 .views()
                 .iter()
-                .zip(&mut self.view_lighting)
+                .zip(&mut capture.view_lighting)
                 .enumerate()
             {
                 let settings = scene.view(view);
@@ -316,7 +333,7 @@ impl RenderViewPass for SpriteTilePass {
                 if lighting.tier != tier {
                     lighting.msaa = ViewMsaa::select(
                         settings.raster.msaa,
-                        self.canvas.get(index),
+                        capture.canvas.get(index),
                         lighting.tier,
                         msaa_supported,
                     );
@@ -325,10 +342,10 @@ impl RenderViewPass for SpriteTilePass {
             }
         }
         let device_limits = gpu.map(|g| g.device().limits());
-        self.shadow_extent = frame
+        capture.shadow_extent = frame
             .views()
             .iter()
-            .zip(&self.view_lighting)
+            .zip(&capture.view_lighting)
             .filter_map(|(view, lighting)| {
                 lighting
                     .shadow_grid(view, device_limits.as_ref())
@@ -338,25 +355,32 @@ impl RenderViewPass for SpriteTilePass {
                 width: a.width.max(b.width),
                 height: a.height.max(b.height),
             });
-        self.collect_2d_mip_demands(frame);
-        self.clear_prepared();
+        capture.collect_2d_mip_demands(frame);
     }
 
     fn collect_mip_demands(&self, out: &mut Vec<nara_render_core::gpu::ImageMipDemand>) {
-        out.extend(self.mip_demands.iter().copied());
         for capture in self.captures.values() {
-            out.extend(capture.mip_demands.iter().copied());
+            out.extend(capture.mip_demands.values().copied());
         }
     }
 
     fn needs_hdr(&self) -> bool {
-        self.view_lighting
-            .iter()
-            .any(|lighting| lighting.hdr && lighting.snapshot.is_some())
+        self.active_target
+            .and_then(|target| self.captures.get(&target))
+            .is_some_and(|capture| {
+                capture
+                    .view_lighting
+                    .iter()
+                    .any(|lighting| lighting.hdr && lighting.snapshot.is_some())
+            })
     }
 
     fn requires_linear_scene(&self) -> bool {
-        self.needs_hdr() || self.canvas.needs_linear_scene()
+        self.needs_hdr()
+            || self
+                .active_target
+                .and_then(|target| self.captures.get(&target))
+                .is_some_and(|capture| capture.canvas.needs_linear_scene())
     }
 
     fn frame_image_reads(
@@ -367,47 +391,53 @@ impl RenderViewPass for SpriteTilePass {
         _: &dyn Fn(nara_render_core::RenderViewId, &'static str) -> bool,
         read: &mut dyn FnMut(Handle<RenderImage2d>),
     ) -> Result<(), WgpuRenderError> {
-        let fallback = ExtractedScene2d::default();
+        if !world
+            .get_resource::<SpriteBatches>()
+            .is_some_and(|batches| batches.has_frame_images(frame))
+            && !GeometryQueue::has_frame_images(world)
+        {
+            return Ok(());
+        }
         let scene = world
             .get_resource::<ExtractedScene2d>()
-            .unwrap_or(&fallback);
-        let effects = world.get_resource();
-        let batches = world
-            .get_resource::<SpriteBatches>()
-            .map_or_else(SpriteBatches::default, |batches| {
-                batches.for_packet(scene, effects, frame)
-            });
-        let mut canvas = super::CanvasViews::default();
-        canvas.capture(scene, effects, frame, &batches);
-        for (index, batch) in batches.as_slice().iter().enumerate() {
-            if let Some(view) = frame.local_view_index(batch.view_index)
-                && canvas
-                    .sprite_runs(
-                        view,
-                        &batches,
-                        DrawPosition(index, 0),
-                        batch.instances.len(),
-                    )
-                    .next()
-                    .is_some()
-            {
-                batch.frame_images().for_each(&mut *read);
-            }
-        }
-        GeometryQueue::read_frame_images(
+            .unwrap_or(&self.empty_scene);
+        let capture = self
+            .captures
+            .entry(frame.target().logical_id())
+            .or_insert_with(|| self.recycled_captures.pop().unwrap_or_default());
+        capture.capture_geometry(
             world,
             scene,
             frame,
-            &batches,
-            &mut canvas,
+            &self.particle_device,
+            &self.empty_sprites,
+        );
+        capture.planned = true;
+        capture.read_frame_images(read);
+        capture.auxiliary.read_frame_images(
             |image| self.image_producers.contains(&RenderTarget::Image(image)),
             read,
         );
         Ok(())
     }
 
+    fn prepare_draw_pipelines(&mut self, gpu: &GpuContext) -> Result<(), WgpuRenderError> {
+        let native = NativeScene::get(&mut self.native, gpu, self.frame);
+        for (target, index, view, format) in self.planned_pipelines.get_mut().drain(..) {
+            self.captures[&target].stage_custom_pipelines(native, index, &view, format)?;
+        }
+        Ok(())
+    }
+
     fn plan(&self, graph: &mut ViewGraph<'_>, view: &ExtractedView) -> Result<(), WgpuRenderError> {
-        if let Some(error) = &self.particle_error {
+        let target = self
+            .active_target
+            .ok_or(WgpuRenderError::InvalidTarget("missing 2D target"))?;
+        let capture = self
+            .captures
+            .get(&target)
+            .ok_or(WgpuRenderError::InvalidTarget("missing 2D capture"))?;
+        if let Some(error) = &capture.particle_error {
             return Err(error.clone());
         }
         let previous = graph.scene_color();
@@ -427,8 +457,15 @@ impl RenderViewPass for SpriteTilePass {
             (matches!(view.load, ViewLoadOp::Load), previous)
         };
         let color = graph.next_version(base_color);
-        let lighting = &self.view_lighting[graph.pipeline_view_index()];
-        self.stage_custom_pipelines(graph, view, lighting)?;
+        let lighting = &capture.view_lighting[graph.pipeline_view_index()];
+        let index = graph.pipeline_view_index();
+        if !capture.custom_batches[index].is_empty()
+            || capture.auxiliary.custom_meshes(index).next().is_some()
+        {
+            self.planned_pipelines
+                .borrow_mut()
+                .push((target, index, *view, graph.format()));
+        }
         let samples = lighting.sample_count(graph.format());
         let (draw_color, prior) = if samples == MSAA_SAMPLES {
             let scratch = graph.transient(
@@ -451,13 +488,10 @@ impl RenderViewPass for SpriteTilePass {
             (color, load.then_some(base_color))
         };
         let mut shadows = Vec::new();
-        let device_limits = self
-            .native
-            .borrow()
-            .as_ref()
-            .map(|native| native.gpu.device().limits());
-        if lighting.shadow_grid(view, device_limits.as_ref()).is_some()
-            && let Some(extent) = self.shadow_extent
+        if lighting
+            .shadow_grid(view, Some(&graph.device().limits()))
+            .is_some()
+            && let Some(extent) = capture.shadow_extent
         {
             for (key, descriptor) in texture::SHADOWS
                 .into_iter()
@@ -471,7 +505,7 @@ impl RenderViewPass for SpriteTilePass {
                 });
             }
         }
-        if let Some(canvas) = self.canvas.get(graph.pipeline_view_index()) {
+        if let Some(canvas) = capture.canvas.get(graph.pipeline_view_index()) {
             if canvas.depth > MAX_CANVAS_GROUP_DEPTH {
                 return Err(WgpuRenderError::Capacity(
                     "2D canvas subtree exceeds the offscreen depth limit",
@@ -581,14 +615,18 @@ impl RenderViewPass for SpriteTilePass {
             .ok_or(WgpuRenderError::InvalidTarget(
                 "2D view does not belong to this frame",
             ))?;
+        let target = ctx.frame.target().logical_id();
+        let capture = self
+            .captures
+            .get_mut(&target)
+            .ok_or(WgpuRenderError::InvalidTarget("missing 2D capture"))?;
         if matches!(step, SPRITES | CANVAS | LIGHTING) {
-            let lighting = &self.view_lighting[index];
+            let lighting = &capture.view_lighting[index];
             let diagnostic = lighting
                 .msaa
                 .for_format(ctx.target.format)
                 .diagnostic(lighting.lighting_tier());
-            self.view_diagnostics
-                .insert((ctx.frame.target().logical_id(), view.id), diagnostic);
+            capture.raster.push((view.id, diagnostic));
         }
         if step == CLEAR_VIEWPORT {
             let ViewLoadOp::ClearViewport(clear_color) = view.load else {
@@ -609,8 +647,7 @@ impl RenderViewPass for SpriteTilePass {
             }
             let target = pass.write(texture::SCENE)?.target;
             let preserve_outside = pass.has_read(texture::SCENE);
-            let mut scene = self.native.borrow_mut();
-            let native = NativeScene::get(&mut scene, ctx.gpu_context(), self.frame);
+            let native = NativeScene::get(&mut self.native, ctx.gpu_context(), self.frame);
             return native.clear_viewport_color(
                 ctx,
                 target,
@@ -620,7 +657,7 @@ impl RenderViewPass for SpriteTilePass {
             );
         }
         if step == LIGHTING {
-            let lighting = &self.view_lighting[index];
+            let lighting = &capture.view_lighting[index];
             let snapshot = lighting
                 .snapshot
                 .as_ref()
@@ -665,13 +702,14 @@ impl RenderViewPass for SpriteTilePass {
             ));
         }
         if !self.prepared_ready {
-            // Custom pipeline creation already ran during planning. Choose completed candidates
+            // Custom pipelines have been staged. Choose completed candidates
             // and assemble each draw's bindings before opening the first sprite render pass.
             self.prepare_draws(ctx)?;
             self.prepared_ready = true;
         }
-        if matches!(step, SPRITES | CANVAS) && self.view_lighting[index].forward() {
-            let lighting = &self.view_lighting[index];
+        let capture = &self.captures[&target];
+        if matches!(step, SPRITES | CANVAS) && capture.view_lighting[index].forward() {
+            let lighting = &capture.view_lighting[index];
             let snapshot = lighting
                 .snapshot
                 .as_ref()
@@ -687,7 +725,8 @@ impl RenderViewPass for SpriteTilePass {
             )?;
             self.bind_draw_lighting(ctx, index, &prepared)?;
         }
-        let canvas = self.canvas.get(index).filter(|_| step == CANVAS);
+        let capture = &self.captures[&target];
+        let canvas = capture.canvas.get(index).filter(|_| step == CANVAS);
         let view_draws = self
             .prepared
             .get_mut(index)
@@ -701,49 +740,29 @@ impl RenderViewPass for SpriteTilePass {
             *view
         };
         if let Some(canvas) = canvas {
-            self.canvas.build_commands(
+            capture.canvas.build_commands(
                 index,
                 &view,
-                &self.sprites,
-                self.auxiliary.for_view(index),
+                &capture.sprites,
+                capture.auxiliary.for_view(index),
                 view_draws,
             );
-            let native = NativeScene::get(self.native.get_mut(), ctx.gpu_context(), self.frame);
+            let native = NativeScene::get(&mut self.native, ctx.gpu_context(), self.frame);
             if !canvas.copies.is_empty() {
-                let snapshot = pass.write(texture::BACK_BUFFER)?.target.view;
-                view_draws.canvas_commands.bind_snapshots(0, &mut |draw| {
+                let snapshot = pass.write(texture::BACK_BUFFER)?;
+                for draw in view_draws.canvas_commands.color_draws() {
                     if let DrawSource::Sprite(start) = draw.source
-                        && self.canvas.samples_copy(index, &self.sprites, start)
+                        && capture.canvas.run(start).samples_snapshot()
                     {
-                        let batch = &self.sprites.as_slice()[start.0];
-                        draw.texture = native.textures.bind_view(
+                        let batch = &capture.sprites.as_slice()[start.0];
+                        draw.texture = Some(native.textures.bind_view(
                             ctx,
-                            snapshot.clone(),
+                            snapshot,
                             batch.material.sampler,
                             self.frame,
-                        );
-                        if draw.material.is_none() {
-                            let lighting = &self.view_lighting[index];
-                            let mut key = native.pipeline_key(
-                                batch,
-                                lighting.draw_target(ctx.target.format),
-                                lighting,
-                            );
-                            key.premultiplied_texture = true;
-                            draw.pipeline = native
-                                .pipelines
-                                .stock(
-                                    ctx.device,
-                                    ctx.pipeline_cache(),
-                                    &native.textures.layout,
-                                    key,
-                                    self.frame,
-                                )?
-                                .color;
-                        }
+                        ));
                     }
-                    Ok(())
-                })?;
+                }
             }
             native
                 .canvas
@@ -779,7 +798,7 @@ impl RenderViewPass for SpriteTilePass {
                     .sum(),
             );
         }
-        if self.capture_picks && step != UNLIT_LAYER {
+        if capture.capture_picks && step != UNLIT_LAYER {
             if self
                 .pick_epoch
                 .as_ref()
@@ -802,7 +821,7 @@ impl RenderViewPass for SpriteTilePass {
                 });
             if let Some(picks) = target.pick_list(view.id) {
                 let append = |draws: &[Draw], picks: &mut Vec<PresentedPick2d>| {
-                    capture_draw_picks(draws, &self.sprites, &self.auxiliary, index, picks);
+                    capture_draw_picks(draws, &capture.sprites, &capture.auxiliary, index, picks);
                 };
                 if let Some(canvas) = canvas {
                     view_draws
@@ -836,25 +855,68 @@ impl RenderViewPass for SpriteTilePass {
     fn clear_caches(&mut self) {
         self.particle_simulation.finish(false);
         self.particle_device = ParticleDevice::default();
-        self.particle_error = None;
+        self.view_diagnostics.clear();
+        self.recorded_picks.clear();
         self.clear_capture();
         self.pick_epoch = None;
         self.pending_picks.clear();
-        *self.native.get_mut() = None;
+        self.native = None;
         self.msaa_pipelines = Default::default();
         self.lighting.clear_caches();
     }
 }
 
-impl SpriteTilePass {
+impl CapturedTarget2d {
+    fn capture_geometry(
+        &mut self,
+        world: &World,
+        scene: &ExtractedScene2d,
+        frame: &RenderFramePacket,
+        device: &ParticleDevice,
+        empty: &SpriteBatches,
+    ) {
+        let effects = world.get_resource();
+        let batches = world.get_resource::<SpriteBatches>();
+        self.sprites = batches.map_or_else(
+            || empty.clone(),
+            |batches| batches.for_packet(scene, effects, frame),
+        );
+        self.canvas.capture(scene, effects, frame, &self.sprites);
+        {
+            let particles = device.prepared();
+            self.particle_error = particles
+                .as_ref()
+                .and_then(|particles| particles.error.clone());
+            self.auxiliary.capture(
+                world,
+                scene,
+                frame,
+                &self.sprites,
+                &mut self.canvas,
+                particles
+                    .as_ref()
+                    .map_or(&[], |particles| particles.emitters.as_slice()),
+            );
+        }
+        self.canvas.plan(frame, &self.sprites);
+    }
+
+    pub(super) fn read_frame_images(&self, read: &mut dyn FnMut(Handle<RenderImage2d>)) {
+        for (index, batch) in self.sprites.as_slice().iter().enumerate() {
+            let runs = self.canvas.runs(index);
+            if runs.is_empty() {
+                continue;
+            }
+            let original = runs.iter().any(|run| run.needs_original());
+            batch.frame_images(original).for_each(&mut *read);
+        }
+    }
+
     fn collect_2d_mip_demands(&mut self, frame: &RenderFramePacket) {
         use nara_asset::image::{FilterMode, MipmapFilterMode};
         use nara_render_core::gpu::ImageMipDemand;
-        use std::collections::HashMap;
-
         self.mip_demands.clear();
-        let mut merged: HashMap<nara_asset::image::ImageContentHash, ImageMipDemand> =
-            HashMap::new();
+        let merged = &mut self.mip_demands;
         let views = frame.views();
         let mut push_texture = |image: &nara_render_core::image::PreparedImageResource,
                                 sampler: crate::material::SamplerDescriptor,
@@ -882,113 +944,72 @@ impl SpriteTilePass {
                 .and_modify(|existing| *existing = existing.merge(demand))
                 .or_insert(demand);
         };
-        fn resolve_prepared(
-            tex: &crate::sprite_render::batching::PreparedTexture2d,
-        ) -> Option<&nara_render_core::image::PreparedImageResource> {
-            match tex {
-                crate::sprite_render::batching::PreparedTexture2d::Image(snap)
-                | crate::sprite_render::batching::PreparedTexture2d::Product(_, snap) => {
-                    Some(snap.resource())
-                }
-                crate::sprite_render::batching::PreparedTexture2d::Inline(res) => Some(res),
-                crate::sprite_render::batching::PreparedTexture2d::RenderTarget(_) => None,
-            }
-        }
 
         let has_surfaces = self.sprites.has_any_surfaces();
         let owners = self.sprites.owners.as_deref();
         let mut owner_offset = 0usize;
-        for batch in self.sprites.as_slice() {
+        for (index, batch) in self.sprites.as_slice().iter().enumerate() {
             let owner_range = owner_offset..owner_offset + batch.instances.len();
             owner_offset = owner_range.end;
-            let view = frame
+            let Some(v) = frame
                 .local_view_index(batch.view_index)
-                .and_then(|idx| views.get(idx));
-            let viewport_px = view.map_or(1024.0, |v| {
-                v.viewport.physical_width.max(v.viewport.physical_height) as f32
-            });
-            // Estimate largest quad screen footprint across instances (clip space spans [-1, 1]).
-            let mut max_screen_px = 0.0f32;
-            if let Some(v) = view {
-                let vp_w = v.viewport.physical_width as f32 * 0.5;
-                let vp_h = v.viewport.physical_height as f32 * 0.5;
-                for inst in batch.instances.as_slice() {
+                .and_then(|idx| views.get(idx))
+            else {
+                continue;
+            };
+            let viewport_px = v.viewport.physical_width.max(v.viewport.physical_height) as f32;
+            let vp_w = v.viewport.physical_width as f32 * 0.5;
+            let vp_h = v.viewport.physical_height as f32 * 0.5;
+            for run in self.canvas.runs(index) {
+                let mut max_screen_px = 0.0f32;
+                for inst in &batch.instances[run.range.clone()] {
                     let sx = (inst.x_axis.x * vp_w).hypot(inst.x_axis.y * vp_h) * 2.0;
                     let sy = (inst.y_axis.x * vp_w).hypot(inst.y_axis.y * vp_h) * 2.0;
                     max_screen_px = max_screen_px.max(sx.max(sy));
                 }
-            }
-            let screen_px = if max_screen_px > 0.0 {
-                max_screen_px
-            } else {
-                viewport_px
-            };
-            if let Some(image) = batch.image.as_ref().and_then(resolve_prepared) {
-                push_texture(image, batch.material.sampler, screen_px);
-            }
-            if let crate::sprite_render::batching::NormalMapState::Ready(normal) = &batch.normal_map
-            {
-                push_texture(normal, batch.material.sampler, screen_px);
-            }
-            if let Some(ext) = &batch.material_extension {
-                for (_, tex) in &ext.textures {
-                    if let Some(image) = resolve_prepared(tex) {
-                        push_texture(image, batch.material.sampler, screen_px);
-                    }
-                }
-            }
-            if has_surfaces && let Some(batch_owners) = owners.and_then(|all| all.get(owner_range))
-            {
-                for owner in batch_owners {
-                    if let Some(surface) = self.sprites.surface_for(*owner, batch.kind) {
-                        if let Some(crate::sprite_render::batching::NormalMapState::Ready(normal)) =
-                            &surface.normal
-                        {
-                            push_texture(normal, batch.material.sampler, screen_px);
-                        }
-                        if let Some(spec) = &surface.specular_map {
-                            push_texture(spec, batch.material.sampler, screen_px);
-                        }
-                        if let Some(mask) = &surface.mask_map {
-                            push_texture(mask, batch.material.sampler, screen_px);
-                        }
-                    }
-                }
-            }
-        }
-        if has_surfaces && owners.is_none() {
-            let max_viewport_px = views
-                .iter()
-                .map(|v| v.viewport.physical_width.max(v.viewport.physical_height) as f32)
-                .fold(1024.0f32, f32::max);
-            for surface in self
-                .sprites
-                .surfaces
-                .values()
-                .chain(self.sprites.tilemap_surfaces.values())
-            {
-                if let Some(crate::sprite_render::batching::NormalMapState::Ready(normal)) =
-                    &surface.normal
+                let screen_px = if max_screen_px > 0.0 {
+                    max_screen_px
+                } else {
+                    viewport_px
+                };
+                if run.needs_original()
+                    && let Some(image) = batch.image.as_ref().and_then(|texture| texture.resource())
                 {
-                    push_texture(
-                        normal,
-                        crate::material::SamplerDescriptor::LINEAR_CLAMP,
-                        max_viewport_px,
-                    );
+                    push_texture(image, batch.material.sampler, screen_px);
                 }
-                if let Some(spec) = &surface.specular_map {
-                    push_texture(
-                        spec,
-                        crate::material::SamplerDescriptor::LINEAR_CLAMP,
-                        max_viewport_px,
-                    );
+                if let crate::sprite_render::batching::NormalMapState::Ready(normal) =
+                    &batch.normal_map
+                {
+                    push_texture(normal, batch.material.sampler, screen_px);
                 }
-                if let Some(mask) = &surface.mask_map {
-                    push_texture(
-                        mask,
-                        crate::material::SamplerDescriptor::LINEAR_CLAMP,
-                        max_viewport_px,
-                    );
+                if let Some(ext) = &batch.material_extension {
+                    for (_, tex) in &ext.textures {
+                        if let Some(image) = tex.resource() {
+                            push_texture(image, batch.material.sampler, screen_px);
+                        }
+                    }
+                }
+                if has_surfaces
+                    && let Some(batch_owners) = owners
+                        .and_then(|all| all.get(owner_range.clone()))
+                        .and_then(|batch| batch.get(run.range.clone()))
+                {
+                    for owner in batch_owners {
+                        if let Some(surface) = self.sprites.surface_for(*owner, batch.kind) {
+                            if let Some(crate::sprite_render::batching::NormalMapState::Ready(
+                                normal,
+                            )) = &surface.normal
+                            {
+                                push_texture(normal, batch.material.sampler, screen_px);
+                            }
+                            if let Some(spec) = &surface.specular_map {
+                                push_texture(spec, batch.material.sampler, screen_px);
+                            }
+                            if let Some(mask) = &surface.mask_map {
+                                push_texture(mask, batch.material.sampler, screen_px);
+                            }
+                        }
+                    }
                 }
             }
         }
@@ -996,9 +1017,10 @@ impl SpriteTilePass {
             .for_each_view_texture(frame, |image, sampler, screen_px| {
                 push_texture(image, sampler, screen_px);
             });
-        self.mip_demands.extend(merged.into_values());
     }
+}
 
+impl SpriteTilePass {
     fn publish_picks(world: &World, frame: &RenderFramePacket, capture: Option<PresentedTarget2d>) {
         if let Some(presented) = world.get_resource::<PresentedSpritePicks2d>() {
             presented.publish(frame, capture.map(|snapshot| Box::new(snapshot) as _));
@@ -1070,6 +1092,9 @@ impl RenderPresentationHook for SpriteTilePass {
     fn on_surface_detached(&mut self, world: &mut World) {
         self.lighting.retire_windows(None);
         self.clear_capture();
+        self.recorded_picks.clear();
+        self.view_diagnostics
+            .retain(|(id, _), _| matches!(id, RenderTarget::Image(_)));
         self.pending_picks.clear();
         if let Some(presented) = world.get_resource::<PresentedSpritePicks2d>() {
             presented.clear();

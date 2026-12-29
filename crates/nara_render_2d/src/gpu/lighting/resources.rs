@@ -1,3 +1,4 @@
+use nara_render_core::gpu::{GpuAllocation, GpuAllocationId};
 use std::borrow::Cow;
 
 use bytemuck::{Pod, Zeroable};
@@ -442,11 +443,32 @@ pub(super) struct GpuView {
     pub(super) seeds: ViewBuffer,
     scratch: super::seed_raster::SeedRasterScratch,
     standalone_seeds: Option<[wgpu::TextureView; 2]>,
-    distance: Option<(Extent2d, wgpu::TextureView)>,
+    distance: Option<(Extent2d, wgpu::TextureView, GpuAllocation)>,
     pub(super) shadow_valid: bool,
 }
 
 impl GpuView {
+    pub(super) fn texture_residency(&self) -> [Option<GpuAllocationId>; 4] {
+        [
+            self.distance_id(),
+            self.light_records
+                .allocation
+                .as_ref()
+                .map(GpuAllocation::id),
+            self.geometry_records
+                .allocation
+                .as_ref()
+                .map(GpuAllocation::id),
+            self.cookies.allocation_id(),
+        ]
+    }
+
+    pub(super) fn distance_id(&self) -> Option<GpuAllocationId> {
+        self.distance
+            .as_ref()
+            .map(|(_, _, allocation)| allocation.id())
+    }
+
     pub(super) fn light_count(&self) -> usize {
         self.data
             .as_ref()
@@ -584,15 +606,16 @@ impl GpuView {
         if self
             .distance
             .as_ref()
-            .is_none_or(|(extent, _)| *extent != grid.extent)
+            .is_none_or(|(extent, ..)| *extent != grid.extent)
         {
-            self.distance = Some((grid.extent, allocate(distance)));
+            self.distance = Some((grid.extent, allocate(distance), GpuAllocation::default()));
             self.standalone_seeds = None;
             self.shadow_valid = false;
         }
         ShadowViews {
             distance: self.distance.as_ref().unwrap().1.clone(),
-            residency: seeds.map_or([None; 2], |entries| {
+            // Standalone seeds are replaced together with the distance field.
+            residency: seeds.map_or([self.distance_id(); 2], |entries| {
                 entries.map(|entry| entry.allocation_id)
             }),
             seeds: seeds
@@ -611,6 +634,7 @@ pub(super) struct ViewBuffer(Option<wgpu::Buffer>);
 
 #[derive(Default)]
 pub(super) struct RecordTexture {
+    allocation: Option<GpuAllocation>,
     texture: Option<wgpu::Texture>,
     view: Option<wgpu::TextureView>,
 }
@@ -646,6 +670,7 @@ impl RecordTexture {
                 ..Default::default()
             }));
             self.texture = Some(texture);
+            self.allocation = Some(GpuAllocation::default());
         }
         if replaced || previous != Some(bytes) {
             let mut padded = Vec::new();

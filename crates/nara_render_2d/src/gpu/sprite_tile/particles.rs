@@ -292,6 +292,48 @@ fn prepare_emitters(
     }
 }
 
+struct ParticleLimits;
+
+impl ParticleLimits {
+    fn admit(
+        compute_shaders: bool,
+        flags: wgpu::DownlevelFlags,
+        limits: &wgpu::Limits,
+        capacity: u32,
+    ) -> Result<(), WgpuRenderError> {
+        use crate::shader::builtin::GPU_PARTICLES_2D_CS_ADVANCE_WORKGROUP_SIZE;
+        let [width, _, _] = GPU_PARTICLES_2D_CS_ADVANCE_WORKGROUP_SIZE;
+        if !compute_shaders
+            || !flags.contains(
+                wgpu::DownlevelFlags::VERTEX_STORAGE | wgpu::DownlevelFlags::INDIRECT_EXECUTION,
+            )
+        {
+            return Err(WgpuRenderError::Validation(
+                "2D particles require compute shaders, vertex storage and indirect execution"
+                    .into(),
+            ));
+        }
+        // WGPU exposes a common per-stage limit. Compute needs four, vertex needs two.
+        if limits.max_storage_buffers_per_shader_stage < 4
+            || u64::from(capacity) * compute::PARTICLE_BYTES
+                > limits
+                    .max_storage_buffer_binding_size
+                    .min(limits.max_buffer_size)
+        {
+            return Err(WgpuRenderError::Capacity("2D particle storage buffers"));
+        }
+        if width > limits.max_compute_workgroup_size_x
+            || limits.max_compute_workgroup_size_y == 0
+            || limits.max_compute_workgroup_size_z == 0
+            || width > limits.max_compute_invocations_per_workgroup
+            || capacity.div_ceil(width) > limits.max_compute_workgroups_per_dimension
+        {
+            return Err(WgpuRenderError::Capacity("2D particle dispatch"));
+        }
+        Ok(())
+    }
+}
+
 impl DeviceParticles {
     fn prepare(
         &mut self,
@@ -304,8 +346,6 @@ impl DeviceParticles {
     ) {
         self.emitters.clear();
         self.error = None;
-        // Keep a registered owner on downlevel devices so extraction does not
-        // accumulate startup playback while waiting for a compute device.
         if !self.gpu.capabilities().compute_shaders || self.gpu.is_lost() {
             self.residents.clear();
             self.shaders = None;
@@ -322,7 +362,31 @@ impl DeviceParticles {
                 },
             });
         }
-        if emitters.is_empty() {
+        let capacity = emitters
+            .iter()
+            .filter(|(_, _, state, ..)| state.mode() != GpuParticlePlaybackMode::Stopped)
+            .map(|(_, settings, ..)| settings.capacity())
+            .max()
+            .unwrap_or(0);
+        if capacity == 0 {
+            // Remove explicitly stopped or zero-capacity emitters while keeping
+            // disabled emitters resident until they are re-enabled or despawned.
+            for (entity, settings, state, ..) in emitters.iter() {
+                if settings.capacity() == 0 || state.mode() == GpuParticlePlaybackMode::Stopped {
+                    self.residents.remove(&entity);
+                }
+            }
+            return;
+        }
+        if let Err(error) = ParticleLimits::admit(
+            self.gpu.capabilities().compute_shaders,
+            self.gpu.adapter().get_downlevel_capabilities().flags,
+            &self.gpu.device().limits(),
+            capacity,
+        ) {
+            self.residents.clear();
+            self.shaders = None;
+            self.error = Some(error);
             return;
         }
         let gpu = &self.gpu;
@@ -597,16 +661,9 @@ impl ParticleViewUniform {
 }
 
 pub(super) fn draw_entries() -> [wgpu::BindGroupLayoutEntry; 2] {
-    [0, 1].map(|binding| wgpu::BindGroupLayoutEntry {
-        binding,
-        visibility: wgpu::ShaderStages::VERTEX,
-        ty: wgpu::BindingType::Buffer {
-            ty: wgpu::BufferBindingType::Storage { read_only: true },
-            has_dynamic_offset: false,
-            min_binding_size: None,
-        },
-        count: None,
-    })
+    use nara_render_core::gpu::LayoutEntries;
+    LayoutEntries(wgpu::ShaderStages::VERTEX)
+        .sequential([LayoutEntries::storage::<()>(true, false); 2])
 }
 
 pub(super) fn draw_layout(device: &wgpu::Device) -> wgpu::BindGroupLayout {
@@ -623,7 +680,7 @@ impl NativeScene {
         ctx: &mut RenderPassContext<'_>,
         emitter: &ExtractedEmitter,
         lighting: &ViewLighting,
-        (uniform, offset): (&wgpu::Buffer, u32),
+        (uniform, offset): (&super::pipeline::UniformBuffer, u32),
         index: usize,
     ) -> Result<Draw, WgpuRenderError> {
         let mut key = DrawPipelineKey::new(
@@ -651,17 +708,13 @@ impl NativeScene {
             .gpu
             .draw_binding(ctx.device, self.pipelines.particle_draw_layout(ctx.device));
         let view_binding =
-            self.multi_mesh_uniforms.bind_with_kind(
+            self.uniforms.bind_with_kind(
                 ctx.device,
                 self.pipelines.particle_view_layout.as_ref().ok_or(
                     WgpuRenderError::InvalidTarget("missing 2D particle view layout"),
                 )?,
-                wgpu::BufferBinding {
-                    buffer: uniform,
-                    offset: 0,
-                    size: wgpu::BufferSize::new(size_of::<ParticleViewUniform>() as u64),
-                },
-                Vec::new(),
+                uniform.binding(0, size_of::<ParticleViewUniform>() as u64),
+                &[],
                 self.frame,
                 nara_render_core::gpu::BindGroupKind::Geometry,
             );
@@ -678,7 +731,7 @@ impl NativeScene {
             },
             // The indirect instance count is GPU-owned.
             instances: 0..0,
-            texture,
+            texture: Some(texture),
             material: None,
             lighting: None,
             view_binding: Some(view_binding),

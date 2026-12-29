@@ -313,6 +313,7 @@ impl FrameGeometry {
         }
     }
 
+    #[cfg(test)]
     pub(super) fn collect<'a>(
         mut staging: Self,
         views: &[ExtractedView],
@@ -320,6 +321,17 @@ impl FrameGeometry {
         lighting: &[ViewLighting],
         (canvas, sprites): (&CanvasViews, &SpriteBatches),
     ) -> Result<Self, WgpuRenderError> {
+        Self::collect_into(&mut staging, views, batches, lighting, (canvas, sprites))?;
+        Ok(staging)
+    }
+
+    pub(super) fn collect_into<'a>(
+        staging: &mut Self,
+        views: &[ExtractedView],
+        batches: impl IntoIterator<Item = (usize, DrawPosition, &'a SpriteBatch)>,
+        lighting: &[ViewLighting],
+        (canvas, sprites): (&CanvasViews, &SpriteBatches),
+    ) -> Result<(), WgpuRenderError> {
         staging.dynamic.clear();
         staging.normals.clear();
         staging.trails.clear();
@@ -361,7 +373,7 @@ impl FrameGeometry {
             let split = view_lighting.is_some_and(ViewLighting::forward)
                 && query.needs_splits(sprites, batch.unlit);
             let ranges = canvas
-                .sprite_runs(view_index, sprites, position, batch.instances.len())
+                .sprite_runs(position, batch.instances.len())
                 .flat_map(|range| {
                     lighting_runs(
                         range,
@@ -436,7 +448,7 @@ impl FrameGeometry {
                 });
             }
         }
-        Ok(staging)
+        Ok(())
     }
 }
 

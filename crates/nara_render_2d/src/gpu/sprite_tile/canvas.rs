@@ -18,7 +18,10 @@ use crate::{
     },
 };
 
-use super::{Draw, DrawPosition, DrawSource, PreparedView, append_uniform, meshes::QueuedGeometry};
+use super::{
+    Draw, DrawPosition, DrawSource, PreparedView, SpriteBatchKind, append_uniform,
+    meshes::QueuedGeometry,
+};
 
 mod composite;
 mod mask;
@@ -83,10 +86,44 @@ struct Scope {
     offset: u64,
 }
 
+/// The mask pass always reads the sprite alpha, even if its visible color samples a copy.
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum PrimarySource {
+    Original,
+    Snapshot,
+    SnapshotWithMask,
+}
+
+#[derive(Clone, PartialEq, Eq)]
+pub(super) struct PainterRun {
+    pub(super) range: Range<usize>,
+    source: PrimarySource,
+    placement: Placement,
+    receiver: Option<SpriteMaskReceiver2d>,
+    writer: Option<Entity>,
+}
+
+impl PainterRun {
+    #[cfg(test)]
+    pub(super) fn has_mask_effect(&self) -> bool {
+        self.writer.is_some() || self.receiver.is_some()
+    }
+
+    pub(super) fn samples_snapshot(&self) -> bool {
+        self.source != PrimarySource::Original
+    }
+
+    pub(super) fn needs_original(&self) -> bool {
+        self.source != PrimarySource::Snapshot
+    }
+}
+
 #[derive(Default)]
 pub(super) struct CanvasViews {
     views: Vec<CanvasView>,
     owners: Vec<Range<usize>>,
+    batches: Vec<Range<usize>>,
+    runs: Vec<PainterRun>,
     active: bool,
     ancestry: Vec<Entity>,
     source_orders: Option<Arc<EntityHashMap<u64>>>,
@@ -96,6 +133,8 @@ impl CanvasViews {
     pub(super) fn clear(&mut self) {
         self.active = false;
         self.owners.clear();
+        self.batches.clear();
+        self.runs.clear();
         self.source_orders = None;
         for view in &mut self.views {
             view.clear();
@@ -129,6 +168,7 @@ impl CanvasViews {
                         .iter()
                         .filter_map(|&(order, mask)| layers.intersects(mask).then_some(order)),
                 );
+                canvas.copies.sort_unstable_by(PainterOrder::compare);
                 canvas.active |= !canvas.copies.is_empty();
             }
         }
@@ -165,7 +205,7 @@ impl CanvasViews {
             for (instance, &entity) in owners.iter().enumerate() {
                 capture.candidate(entity, orders.map_or(fallback, |orders| orders[instance]));
                 capture.draw(entity);
-                if batch.kind == crate::sprite_render::batching::SpriteBatchKind::Sprite
+                if batch.kind == SpriteBatchKind::Sprite
                     && capture.canvas.visible(entity)
                     && let Some(node) = scene.canvas.get(&entity)
                 {
@@ -213,44 +253,130 @@ impl CanvasViews {
             .any(|v| v.depth != 0 || !v.copies.is_empty())
     }
 
-    pub(super) fn sprite_runs<'a>(
-        &'a self,
-        view: usize,
-        sprites: &'a SpriteBatches,
-        start: DrawPosition,
-        count: usize,
-    ) -> impl Iterator<Item = Range<usize>> + 'a {
-        let captured = self
-            .get(view)
-            .zip(self.sprite_owners(sprites, start, count));
-        let mut cursor = 0;
-        std::iter::from_fn(move || {
-            if let Some((canvas, owners)) = captured {
-                while cursor < count && !canvas.visible(owners[cursor]) {
-                    cursor += 1;
+    /// Freeze ownership only after auxiliary geometry has contributed group anchors.
+    /// Copies are root barriers ordered after equal painter keys. An atomic subtree
+    /// sees exactly the snapshot available at its outermost composite.
+    pub(super) fn plan(&mut self, frame: &RenderFramePacket, sprites: &SpriteBatches) {
+        for (index, batch) in sprites.as_slice().iter().enumerate() {
+            let start = self.runs.len();
+            if let Some(local) = frame.local_view_index(batch.view_index) {
+                let root = Placement::root(&frame.views()[local]);
+                let count = batch.instances.len();
+                let position = DrawPosition(index, 0);
+                if let Some((canvas, owners)) = self
+                    .views
+                    .get(local)
+                    .filter(|v| v.active)
+                    .zip(self.sprite_owners(sprites, position, count))
+                {
+                    let orders = self
+                        .sprite_range(position, count)
+                        .and_then(|range| sprites.painter_orders.get(range));
+                    let sprite = batch.kind == SpriteBatchKind::Sprite;
+                    for (i, &entity) in owners.iter().enumerate() {
+                        let Some(placement) = canvas
+                            .placements
+                            .get(&entity)
+                            .copied()
+                            .unwrap_or(Some(root))
+                        else {
+                            continue;
+                        };
+                        if placement.clip.scissor.is_empty() {
+                            continue;
+                        }
+                        let writer = sprite.then(|| canvas.writers.get(&entity)).flatten();
+                        let writes = writer.is_some() && !canvas.receivers.is_empty();
+                        let color = writer.is_none_or(|w| w.mask.visible);
+                        if !color && !writes {
+                            continue;
+                        }
+                        let source = if sprite
+                            && color
+                            && canvas.samples.contains(&entity)
+                            && canvas.after_copy(
+                                placement.scope,
+                                orders.map_or_else(|| batch.painter_order(), |o| o[i]),
+                            ) {
+                            if writes {
+                                PrimarySource::SnapshotWithMask
+                            } else {
+                                PrimarySource::Snapshot
+                            }
+                        } else {
+                            PrimarySource::Original
+                        };
+                        let receiver = if sprite {
+                            canvas.receivers.get(&entity).copied()
+                        } else {
+                            None
+                        };
+                        let writer = writes.then_some(entity);
+                        if self.runs.len() > start
+                            && let Some(last) = self.runs.last_mut()
+                            && last.range.end == i
+                            && last.source == source
+                            && last.placement == placement
+                            && last.receiver == receiver
+                            && last.writer == writer
+                        {
+                            last.range.end += 1;
+                        } else {
+                            self.runs.push(PainterRun {
+                                range: i..i + 1,
+                                source,
+                                placement,
+                                receiver,
+                                writer,
+                            });
+                        }
+                    }
+                } else if count != 0 {
+                    self.runs.push(PainterRun {
+                        range: 0..count,
+                        source: PrimarySource::Original,
+                        placement: root,
+                        receiver: None,
+                        writer: None,
+                    });
                 }
-                let start = cursor;
-                while cursor < count && canvas.visible(owners[cursor]) {
-                    cursor += 1;
-                }
-                (start < cursor).then_some(start..cursor)
-            } else if cursor < count {
-                cursor = count;
-                Some(0..count)
-            } else {
-                None
             }
-        })
+            self.batches.push(start..self.runs.len());
+        }
     }
 
-    pub(super) fn samples_copy(
+    pub(super) fn runs(&self, batch: usize) -> &[PainterRun] {
+        &self.runs[self.batches[batch].clone()]
+    }
+
+    pub(super) fn run(&self, position: DrawPosition) -> &PainterRun {
+        let runs = self.runs(position.0);
+        &runs[runs.partition_point(|run| run.range.end <= position.1)]
+    }
+
+    pub(super) fn sprite_runs(
         &self,
-        index: usize,
-        sprites: &SpriteBatches,
-        position: DrawPosition,
-    ) -> bool {
-        self.sprite_owners(sprites, position, 1)
-            .is_some_and(|owner| self.views[index].samples.contains(&owner[0]))
+        start: DrawPosition,
+        count: usize,
+    ) -> impl Iterator<Item = Range<usize>> + '_ {
+        let end = start.1 + count;
+        let runs = self
+            .batches
+            .get(start.0)
+            .map(|range| &self.runs[range.clone()]);
+        let unsplit = runs.is_none().then_some(0..count);
+        let runs = runs.unwrap_or_default();
+        let first = runs.partition_point(|run| run.range.end <= start.1);
+        unsplit.into_iter().chain(
+            runs[first..]
+                .iter()
+                .take_while(move |run| run.range.start < end)
+                .map(move |run| {
+                    let lo = start.1.max(run.range.start);
+                    let hi = end.min(run.range.end);
+                    lo - start.1..hi - start.1
+                }),
+        )
     }
 
     fn sprite_range(&self, start: DrawPosition, count: usize) -> Option<Range<usize>> {
@@ -320,6 +446,19 @@ pub(super) struct CanvasView {
 }
 
 impl CanvasView {
+    fn after_copy(&self, mut scope: usize, mut order: PainterOrder) -> bool {
+        while scope != 0 {
+            let group = &self.scopes[scope - 1];
+            if let Some(anchor) = group.order {
+                order = anchor.painter;
+            }
+            scope = group.parent.scope;
+        }
+        self.copies
+            .first()
+            .is_some_and(|copy| copy.compare(&order).is_lt())
+    }
+
     fn capture_sprite(&mut self, node: &CanvasNode, entity: Entity) {
         if let Some(mask) = node.writer.filter(|m| m.channel != 0) {
             self.writers.insert(entity, Writer { mask, offset: 0 });
@@ -610,28 +749,8 @@ impl CanvasCommands {
         }
     }
 
-    // Copies are root commands. Once a copy has been recorded, every later
-    // group samples the same allocation, including all of its descendants.
-    pub(super) fn bind_snapshots(
-        &mut self,
-        scope: usize,
-        bind: &mut impl FnMut(&mut Draw) -> Result<(), WgpuRenderError>,
-    ) -> Result<(), WgpuRenderError> {
-        let mut available = scope != 0;
-        for i in 0..self.scopes[scope].commands.len() {
-            match &self.scopes[scope].commands[i] {
-                Command::Copy => available = true,
-                Command::Draws(_, range) if available => {
-                    let range = range.clone();
-                    for draw in &mut self.scopes[scope].draws[range] {
-                        bind(draw)?;
-                    }
-                }
-                Command::Composite(child) if available => self.bind_snapshots(*child, bind)?,
-                _ => {}
-            }
-        }
-        Ok(())
+    pub(super) fn color_draws(&mut self) -> impl Iterator<Item = &mut Draw> {
+        self.scopes.iter_mut().flat_map(|scope| &mut scope.draws)
     }
 
     pub(super) fn visit_draws(&self, scope: usize, visit: &mut impl FnMut(ViewClip, &[Draw])) {
@@ -715,73 +834,45 @@ impl CanvasViews {
                         entity: owners.map(|owners| owners[index]),
                         barrier: false,
                     };
-                    if let Some(owners) = owners {
-                        let mut offset = 0;
-                        for run in owners.chunk_by(|&left, &right| {
-                            left == right
-                                || (placement(left) == placement(right)
-                                    && !canvas.writers.contains_key(&left)
-                                    && !canvas.writers.contains_key(&right)
-                                    && canvas.receivers.get(&left) == canvas.receivers.get(&right)
-                                    && canvas.samples.contains(&left)
-                                        == canvas.samples.contains(&right))
-                        }) {
-                            let end = offset + run.len();
-                            if let Some(placement) = placement(run[0]) {
-                                let mut cursor = offset;
-                                let scope = &mut scopes[placement.scope];
-                                while cursor < end {
-                                    let next =
-                                        scope.merge_children(order(cursor), group_order, compare);
-                                    let stop = next.map_or(end, |next| {
-                                        (cursor + 1..end)
-                                            .find(|&index| compare(next, order(index)).is_lt())
-                                            .unwrap_or(end)
-                                    });
-                                    let part = Draw {
-                                        instances: draw.instances.start + cursor as u32
-                                            ..draw.instances.start + stop as u32,
-                                        source: DrawSource::Sprite(DrawPosition(
-                                            start.0,
-                                            start.1 + cursor,
-                                        )),
-                                        ..draw.clone()
-                                    };
-                                    let writer = canvas.writers.get(&run[0]);
-                                    if let Some(writer) = writer
-                                        && !canvas.receivers.is_empty()
-                                    {
-                                        commands.writers.push(MaskDraw {
-                                            channel: writer.mask.channel,
-                                            offset: writer.offset,
-                                            normal: part.lighting.is_some()
-                                                && batch.normal_candidate(),
-                                            draw: part.clone(),
-                                        });
-                                    }
-                                    if writer.is_none_or(|writer| writer.mask.visible) {
-                                        scope.push(
-                                            Clip {
-                                                view: placement.clip,
-                                                receiver: canvas.receivers.get(&run[0]).copied(),
-                                            },
-                                            part,
-                                        );
-                                    }
-                                    cursor = stop;
-                                }
-                            }
-                            offset = end;
+                    let run = self.run(start);
+                    let placement = run.placement;
+                    let mut cursor = 0;
+                    let end = draw.instances.len();
+                    let scope = &mut scopes[placement.scope];
+                    while cursor < end {
+                        let next = scope.merge_children(order(cursor), group_order, compare);
+                        let stop = next.map_or(end, |next| {
+                            (cursor + 1..end)
+                                .find(|&index| compare(next, order(index)).is_lt())
+                                .unwrap_or(end)
+                        });
+                        let part = Draw {
+                            instances: draw.instances.start + cursor as u32
+                                ..draw.instances.start + stop as u32,
+                            source: DrawSource::Sprite(DrawPosition(start.0, start.1 + cursor)),
+                            ..draw.clone()
+                        };
+                        let writer = run.writer.and_then(|entity| canvas.writers.get(&entity));
+                        if let Some(writer) = writer
+                            && !canvas.receivers.is_empty()
+                        {
+                            commands.writers.push(MaskDraw {
+                                channel: writer.mask.channel,
+                                offset: writer.offset,
+                                normal: part.lighting.is_some() && batch.normal_candidate(),
+                                draw: part.clone(),
+                            });
                         }
-                    } else {
-                        scopes[0].merge_children(order(0), group_order, compare);
-                        scopes[0].push(
-                            Clip {
-                                view: root.clip,
-                                receiver: None,
-                            },
-                            draw.clone(),
-                        );
+                        if writer.is_none_or(|writer| writer.mask.visible) {
+                            scope.push(
+                                Clip {
+                                    view: placement.clip,
+                                    receiver: run.receiver,
+                                },
+                                part,
+                            );
+                        }
+                        cursor = stop;
                     }
                 }
                 DrawSource::Aux(index) => {

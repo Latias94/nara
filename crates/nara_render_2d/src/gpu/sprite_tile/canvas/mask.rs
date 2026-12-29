@@ -79,6 +79,10 @@ impl SpriteStencil {
         }
     }
 
+    pub(super) fn clear(&mut self) {
+        self.thresholds.clear();
+    }
+
     pub(super) fn prepare(
         &mut self,
         device: &wgpu::Device,
@@ -97,12 +101,8 @@ impl SpriteStencil {
             self.thresholds.push(bindings.bind(
                 device,
                 &self.layout,
-                wgpu::BufferBinding {
-                    buffer,
-                    offset: writer.offset,
-                    size: wgpu::BufferSize::new(4),
-                },
-                Vec::new(),
+                buffer.binding(writer.offset, 4),
+                &[],
                 frame,
             ));
         }
@@ -115,7 +115,7 @@ impl SpriteStencil {
         writers: &[MaskDraw],
         channel: u8,
         cutoffs: &wgpu::Buffer,
-    ) -> usize {
+    ) -> Result<usize, WgpuRenderError> {
         pass.set_vertex_buffer(1, cutoffs.slice(..self.cutoff_bytes));
         nara_render_core::gpu::insert_render_pass_marker(pass, "nara.2d.sprite_mask.write");
         for (writer, threshold) in writers
@@ -127,24 +127,26 @@ impl SpriteStencil {
                 continue;
             };
             pass.set_pipeline(&self.pipelines[usize::from(writer.normal)]);
-            pass.set_bind_group(0, &writer.draw.texture, &[]);
+            pass.set_bind_group(
+                0,
+                writer
+                    .draw
+                    .texture
+                    .as_ref()
+                    .ok_or(WgpuRenderError::InvalidTarget(
+                        "missing sprite mask alpha texture",
+                    ))?,
+                &[],
+            );
             pass.set_bind_group(1, threshold, &[]);
             pass.set_vertex_buffer(0, buffer.slice(..));
             pass.draw(0..6, writer.draw.instances.clone());
         }
-        self.thresholds.len()
+        Ok(self.thresholds.len())
     }
 }
 
 pub(super) fn threshold_entries() -> [wgpu::BindGroupLayoutEntry; 1] {
-    [wgpu::BindGroupLayoutEntry {
-        binding: 0,
-        visibility: wgpu::ShaderStages::FRAGMENT,
-        ty: wgpu::BindingType::Buffer {
-            ty: wgpu::BufferBindingType::Uniform,
-            has_dynamic_offset: false,
-            min_binding_size: wgpu::BufferSize::new(4),
-        },
-        count: None,
-    }]
+    use nara_render_core::gpu::LayoutEntries;
+    LayoutEntries(wgpu::ShaderStages::FRAGMENT).sequential([LayoutEntries::uniform::<f32>(false)])
 }

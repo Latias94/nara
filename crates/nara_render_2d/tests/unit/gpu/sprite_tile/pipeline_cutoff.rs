@@ -161,6 +161,7 @@ fn normal_coverage_replay_uses_the_flat_cutoff_without_lighting() {
             alpha: draw.alpha.into(),
             projection: draw.projection,
             normal_mapped: draw.normal_mapped,
+            flat_lit: draw.flat_lit,
             stencil: false,
             premultiplied_texture: false,
             lighting_tier: LightingTier::Unlit,

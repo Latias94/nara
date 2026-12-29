@@ -3,7 +3,10 @@ use std::collections::HashMap;
 use bytemuck::{Pod, Zeroable};
 use nara_core::Affine2;
 use nara_ecs::Entity;
-use nara_render_core::gpu::{RenderPassContext, WgpuRenderError};
+use nara_render_core::RenderFrameSourceGeneration;
+use nara_render_core::gpu::{
+    GpuAllocation, GpuAllocationId, LayoutEntries, RenderPassContext, WgpuRenderError,
+};
 
 use crate::mesh2d::{Mesh2dAsset, SkinWeight2d};
 
@@ -99,24 +102,32 @@ pub(super) fn layout(device: &wgpu::Device, custom: bool) -> wgpu::BindGroupLayo
 
 #[derive(Default)]
 pub(super) struct PaletteBuffers {
-    palettes: HashMap<Entity, PaletteBuffer>,
-    bindings: FrameCache<(wgpu::Buffer, Option<(wgpu::Buffer, u64)>), wgpu::BindGroup, 128, 4096>,
+    palettes: HashMap<(RenderFrameSourceGeneration, Entity), PaletteBuffer>,
+    bindings:
+        FrameCache<(GpuAllocationId, Option<(wgpu::Buffer, u64)>), wgpu::BindGroup, 128, 4096>,
     rows: Vec<[[f32; 4]; 2]>,
 }
 
 struct PaletteBuffer {
+    allocation: GpuAllocation,
     buffer: wgpu::Buffer,
     uploaded_at: Option<u64>,
 }
 
 impl PaletteBuffers {
+    #[cfg(all(test, not(target_family = "wasm")))]
+    pub(super) fn binding_count(&self) -> usize {
+        self.bindings.len()
+    }
+
     pub(super) fn prune(&mut self, frame: u64) {
-        self.bindings.prune(frame, 2);
         self.palettes.retain(|_, entry| {
             entry
                 .uploaded_at
                 .is_some_and(|used| frame.saturating_sub(used) <= 3)
         });
+        self.bindings.prune(frame, 2);
+        self.bindings.retain(|(id, _), _, _| id.is_live());
     }
 
     pub(super) fn bind(
@@ -129,7 +140,7 @@ impl PaletteBuffers {
         frame: u64,
     ) -> Result<wgpu::BindGroup, WgpuRenderError> {
         let bytes = palette.len() as u64 * JOINT_BYTES;
-        let entry = self.palettes.entry(entity);
+        let entry = self.palettes.entry((ctx.frame.source_generation(), entity));
         let entry = match entry {
             std::collections::hash_map::Entry::Occupied(entry)
                 if entry.get().buffer.size() >= bytes =>
@@ -137,6 +148,10 @@ impl PaletteBuffers {
                 entry.into_mut()
             }
             entry => {
+                if let std::collections::hash_map::Entry::Occupied(old) = &entry {
+                    let retired = old.get().allocation.id();
+                    self.bindings.retain(|(id, _), _, _| *id != retired);
+                }
                 let limits = ctx.device.limits();
                 let limit = limits
                     .max_storage_buffer_binding_size
@@ -153,6 +168,7 @@ impl PaletteBuffers {
                 entry
                     .insert_entry(PaletteBuffer {
                         buffer,
+                        allocation: GpuAllocation::default(),
                         uploaded_at: None,
                     })
                     .into_mut()
@@ -170,7 +186,7 @@ impl PaletteBuffers {
         // Stock palettes are shared across views. A custom draw also binds the
         // view slice, which can vary between cameras and upload ring buffers.
         let key = (
-            entry.buffer.clone(),
+            entry.allocation.id(),
             view.map(|(buffer, offset)| (buffer.clone(), offset)),
         );
         if let Some(group) = self.bindings.get_mut(&key, frame) {
@@ -204,16 +220,10 @@ impl PaletteBuffers {
 }
 
 pub(super) fn skin_entries(custom: bool) -> Vec<wgpu::BindGroupLayoutEntry> {
-    let mut entries = vec![wgpu::BindGroupLayoutEntry {
-        binding: 1,
-        visibility: wgpu::ShaderStages::VERTEX,
-        ty: wgpu::BindingType::Buffer {
-            ty: wgpu::BufferBindingType::Storage { read_only: true },
-            has_dynamic_offset: false,
-            min_binding_size: wgpu::BufferSize::new(JOINT_BYTES),
-        },
-        count: None,
-    }];
+    let mut entries = vec![
+        LayoutEntries(wgpu::ShaderStages::VERTEX)
+            .at(1, LayoutEntries::storage::<[[f32; 4]; 2]>(true, false)),
+    ];
     if custom {
         entries.push(super::pipeline::uniform_layout_entry(
             VIEW_UNIFORM_BYTES,

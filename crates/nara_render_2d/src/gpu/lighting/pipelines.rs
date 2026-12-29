@@ -29,7 +29,6 @@ const _: () = {
 };
 
 pub(super) struct UnlitComposite {
-    pub(super) device: wgpu::Device,
     cache: RenderPipelineCache<wgpu::TextureFormat, wgpu::BindGroupLayout>,
     groups: BindGroups,
 }
@@ -37,7 +36,6 @@ pub(super) struct UnlitComposite {
 impl UnlitComposite {
     pub(super) fn new(device: &wgpu::Device) -> Self {
         Self {
-            device: device.clone(),
             cache: RenderPipelineCache::new(device, 8),
             groups: BindGroups::default(),
         }
@@ -94,7 +92,6 @@ impl UnlitComposite {
 }
 
 pub(super) struct Pipelines {
-    pub(super) device: wgpu::Device,
     binning: Option<ComputeKernel>,
     shadows: Option<ShadowKernels>,
     composite: CompositePipelines,
@@ -109,7 +106,6 @@ impl Pipelines {
         tier: LightingTier,
     ) -> Self {
         Self {
-            device: device.clone(),
             binning: None,
             shadows: None,
             composite: CompositePipelines::new(device, cache, tier),
@@ -210,7 +206,7 @@ impl Pipelines {
         }
         kernels.evaluate.dispatch(
             ctx,
-            field.residency,
+            [field.residency[0], field.residency[1], view.distance_id()],
             dispatch_workgroups_2d(pixels, SHADOW_FIELD_2D_EVALUATE_WORKGROUP_SIZE),
             &[
                 view.uniform.binding(1)?,
@@ -242,13 +238,15 @@ impl Pipelines {
         let lit = texture(0, layers.lit.view);
         let unlit = texture(2, layers.unlit.unwrap_or(layers.lit).view);
         let [params, lights, geometry, cookies] = self.light_entries(view, fallback)?;
+        let [distance_id, light_records, geometry_records, atlas] = view.texture_residency();
+        let [lit_id, unlit_id] = layers.residency;
         let groups = &mut self.composite.rgb_groups;
         let layout = &self.composite.rgb_layout;
         let group = if self.tier == LightingTier::Raster {
             groups.get(
                 ctx.device,
                 layout,
-                layers.residency,
+                [lit_id, unlit_id, light_records, geometry_records, atlas],
                 &[lit, unlit, params, lights, geometry, cookies],
             )
         } else {
@@ -257,7 +255,7 @@ impl Pipelines {
             groups.get(
                 ctx.device,
                 layout,
-                layers.residency,
+                [lit_id, unlit_id, distance_id, atlas],
                 &[lit, unlit, params, lights, tiles, field, geometry, cookies],
             )
         };
@@ -295,7 +293,8 @@ impl Pipelines {
         };
         let [normal, specular, mask] = maps;
         let [params, lights, geometry, cookies] = self.light_entries(view, &mask.view)?;
-        let ids = maps.map(|map| map.allocation);
+        let [normal_id, specular_id, mask_id] = maps.map(|map| map.allocation);
+        let [distance_id, light_records, geometry_records, atlas] = view.texture_residency();
         let revisions = maps.map(|map| map.revision);
         let revision = |binding| surface_revision(binding, revisions);
         let field = texture(5, distance.unwrap_or(&normal.view));
@@ -307,7 +306,14 @@ impl Pipelines {
             groups.get_with_revisions(
                 device,
                 layout,
-                ids,
+                [
+                    normal_id,
+                    specular_id,
+                    mask_id,
+                    light_records,
+                    geometry_records,
+                    atlas,
+                ],
                 &[
                     draw, normal, specular, mask, params, lights, geometry, cookies,
                 ],
@@ -318,7 +324,7 @@ impl Pipelines {
             groups.get_with_revisions(
                 device,
                 layout,
-                ids,
+                [normal_id, specular_id, mask_id, distance_id, atlas],
                 &[
                     draw, normal, specular, mask, params, lights, tiles, field, geometry, cookies,
                 ],
@@ -442,10 +448,10 @@ impl ComputeKernel {
         }
     }
 
-    fn dispatch<const N: usize>(
+    fn dispatch<const N: usize, const M: usize>(
         &mut self,
         ctx: &mut RenderPassContext<'_>,
-        residency: Residency,
+        residency: [Option<super::GpuAllocationId>; M],
         [x, y, z]: [u32; 3],
         entries: &[wgpu::BindGroupEntry<'_>; N],
     ) {
@@ -619,8 +625,6 @@ fn shader(device: &wgpu::Device, label: &'static str, source: &'static str) -> w
 
 const MAX_BIND_GROUPS: usize = 4_096;
 
-type Residency = [Option<super::GpuAllocationId>; 2];
-
 struct BindGroups(ResidencyBindGroupCache<BindGroupKey>);
 
 impl Default for BindGroups {
@@ -634,11 +638,11 @@ impl BindGroups {
         self.0.begin_frame();
     }
 
-    fn get<const N: usize>(
+    fn get<const N: usize, const M: usize>(
         &mut self,
         device: &wgpu::Device,
         layout: &wgpu::BindGroupLayout,
-        residency: Residency,
+        residency: [Option<super::GpuAllocationId>; M],
         entries: &[wgpu::BindGroupEntry<'_>; N],
     ) -> wgpu::BindGroup {
         self.get_with_revisions(device, layout, residency, entries, |_| {

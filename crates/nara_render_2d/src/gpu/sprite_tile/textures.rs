@@ -6,8 +6,8 @@ use crate::material::SamplerDescriptor;
 use crate::sprite_render::batching::{NormalMapState, PreparedTexture2d};
 use crate::sprite_render::surface::CapturedSurface2d;
 use nara_render_core::gpu::{
-    GpuAllocationId, PhysicalImageRevision, RenderPassContext, WgpuRenderError,
-    sampler_layout_entry, texture_layout_entry,
+    GpuAllocationId, LayoutEntries, PhysicalImageRevision, RenderPassContext, WgpuRenderError,
+    texture_layout_entry,
 };
 use nara_render_core::image::{ImageColorSpace, PreparedImageResource};
 
@@ -158,9 +158,16 @@ impl SpriteTextureCache {
 
     pub(super) fn texture_view(
         ctx: &mut RenderPassContext<'_>,
+        binding: u32,
         texture: &PreparedTexture2d,
-    ) -> Result<wgpu::TextureView, WgpuRenderError> {
-        Self::texture_view_with_residency(ctx, texture).map(|(view, _, _)| view)
+    ) -> Result<super::pipeline::TextureBinding, WgpuRenderError> {
+        let (view, allocation, revision) = Self::texture_view_with_residency(ctx, texture)?;
+        Ok(super::pipeline::TextureBinding {
+            binding,
+            view,
+            allocation,
+            revision,
+        })
     }
 
     fn texture_view_with_residency(
@@ -222,11 +229,18 @@ impl SpriteTextureCache {
     pub(super) fn bind_view(
         &mut self,
         ctx: &mut RenderPassContext<'_>,
-        view: wgpu::TextureView,
+        view: nara_render_core::gpu::GraphTexture<'_>,
         sampler: SamplerDescriptor,
         frame: u64,
     ) -> wgpu::BindGroup {
-        self.bind_view_with_residency(ctx, view, None, PhysicalImageRevision::ZERO, sampler, frame)
+        self.bind_view_with_residency(
+            ctx,
+            view.target.view.clone(),
+            view.allocation_id,
+            PhysicalImageRevision::ZERO,
+            sampler,
+            frame,
+        )
     }
 
     fn bind_view_with_residency(
@@ -346,8 +360,6 @@ fn create_black_specular(device: &wgpu::Device, queue: &wgpu::Queue) -> wgpu::Te
 }
 
 pub(super) fn sprite_entries() -> [wgpu::BindGroupLayoutEntry; 2] {
-    [texture_layout_entry(0), sampler_layout_entry(1)].map(|mut entry| {
-        entry.visibility = wgpu::ShaderStages::VERTEX_FRAGMENT;
-        entry
-    })
+    LayoutEntries(wgpu::ShaderStages::VERTEX_FRAGMENT)
+        .sequential([texture_layout_entry(0).ty, LayoutEntries::FILTERING])
 }

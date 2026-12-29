@@ -387,6 +387,12 @@ fn parallax_probe(mut harness: NativeSceneTest, projection: Projection, label: &
         extent: harness.packet_target.extent(),
     };
     let mut rendered_frames = 0;
+    harness
+        .renderer
+        .passes_mut()
+        .view_pass_mut::<SpriteTilePass>(nara_render_core::ViewPipelineId::RENDER_2D)
+        .unwrap()
+        .inspect_draws = Some(assert_resident_parallax_draws);
     let mut previous = None::<RenderFramePacket>;
     for index in 1..=7 {
         app.update_with_delta(Duration::ZERO).unwrap();
@@ -411,7 +417,18 @@ fn parallax_probe(mut harness: NativeSceneTest, projection: Projection, label: &
             .renderer
             .render_frame(world, &frame, &[(window.id, attachment)])
             .unwrap();
-        assert_resident_parallax_draws(&mut harness.renderer, rtt, projection);
+        assert_eq!(
+            harness
+                .renderer
+                .passes_mut()
+                .view_pass_mut::<SpriteTilePass>(nara_render_core::ViewPipelineId::RENDER_2D)
+                .unwrap()
+                .native
+                .as_ref()
+                .unwrap()
+                .tile_projection,
+            projection
+        );
         let report = &output.report;
         assert_eq!(report.view_count(split.target()), 2);
         assert_eq!(report.view_count(rtt.target()), 1);
@@ -534,7 +551,6 @@ fn parallax_probe(mut harness: NativeSceneTest, projection: Projection, label: &
         )
         .unwrap();
     assert_eq!(report.world_instances(split.target()), 4);
-    assert_resident_parallax_draws(&mut harness.renderer, &split, projection);
     assert_parallax_pixels(&harness.read_pixels(&harness.target), &[3, 5]);
     let split = report.presented_packet(split.target()).unwrap().clone();
     harness
@@ -570,20 +586,14 @@ fn parallax_probe(mut harness: NativeSceneTest, projection: Projection, label: &
 }
 
 fn assert_resident_parallax_draws(
-    renderer: &mut Renderer,
+    sprites: &SpriteBatches,
+    prepared: &[PreparedView],
     frame: &RenderFramePacket,
     projection: Projection,
 ) {
-    let pass = renderer
-        .passes_mut()
-        .view_pass_mut::<SpriteTilePass>(nara_render_core::ViewPipelineId::RENDER_2D)
-        .unwrap();
-    assert!(pass.prepared_ready);
-    let prepared = &pass.prepared[..frame.views().len()];
     for (index, view) in prepared.iter().enumerate() {
         let extraction_index = frame.extraction_view_index(index).unwrap();
-        let tile = pass
-            .sprites
+        let tile = sprites
             .for_view(extraction_index)
             .find(|batch| batch.kind == SpriteBatchKind::Tilemap)
             .unwrap();

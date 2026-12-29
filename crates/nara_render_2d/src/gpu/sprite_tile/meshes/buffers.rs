@@ -196,7 +196,7 @@ impl NativeScene {
         ctx: &mut RenderPassContext<'_>,
         mesh: &ExtractedMesh2d,
         key: DrawPipelineKey,
-        uniform: Option<(&wgpu::Buffer, u32)>,
+        uniform: Option<(&super::super::pipeline::UniformBuffer, u32)>,
     ) -> Result<Option<(DrawPipelines, wgpu::BindGroup)>, WgpuRenderError> {
         let Some(material) = &mesh.material else {
             return Ok(None);
@@ -267,16 +267,16 @@ impl NativeScene {
                     );
                 }
             };
-        let mut views = Vec::with_capacity(capture.textures.len());
+        let mut views = super::super::pipeline::MaterialViews::default();
         for (slot, image) in &capture.textures {
-            match SpriteTextureCache::texture_view(ctx, image) {
+            match SpriteTextureCache::texture_view(ctx, *slot, image) {
                 Ok(view) => {
                     diagnostics.admitted((
                         epoch,
                         pipeline,
                         stage(MeshMaterialFailure2d::TextureBinding(*slot)),
                     ));
-                    views.push((*slot, view));
+                    views.set(view)?;
                 }
                 Err(
                     error @ (WgpuRenderError::TargetsBusy
@@ -303,12 +303,8 @@ impl NativeScene {
         let group = self.uniforms.bind(
             ctx.device,
             &pipelines.layout,
-            wgpu::BufferBinding {
-                buffer,
-                offset: u64::from(offset),
-                size: wgpu::BufferSize::new(binding.gpu_uniform().len() as u64),
-            },
-            views,
+            buffer.binding(u64::from(offset), binding.gpu_uniform().len() as u64),
+            views.as_slice(),
             self.frame,
         );
         Ok(Some((pipelines.draw.clone(), group)))
@@ -320,7 +316,7 @@ impl NativeScene {
         mesh: &ExtractedMesh2d,
         (transforms, uniform, view_offset): (
             &wgpu::Buffer,
-            Option<(&wgpu::Buffer, u32)>,
+            Option<(&super::super::pipeline::UniformBuffer, u32)>,
             Option<u64>,
         ),
         instance_index: u32,
@@ -349,28 +345,30 @@ impl NativeScene {
             SamplerDescriptor::LINEAR_CLAMP,
             self.frame,
         )?;
-        let view_binding =
-            mesh.palette
-                .as_deref()
-                .map(|palette| {
-                    let view =
-                        if material.is_some() {
-                            Some(uniform.map(|(buffer, _)| buffer).zip(view_offset).ok_or(
-                                WgpuRenderError::Capacity("missing skinned material view"),
-                            )?)
-                        } else {
-                            None
-                        };
-                    self.palettes.bind(
-                        ctx,
-                        self.pipelines.skin_layout(ctx.device, material.is_some()),
-                        mesh.entity,
-                        palette,
-                        view,
-                        self.frame,
+        let view_binding = mesh
+            .palette
+            .as_deref()
+            .map(|palette| {
+                let view = if material.is_some() {
+                    Some(
+                        uniform
+                            .map(|(buffer, _)| &buffer.0)
+                            .zip(view_offset)
+                            .ok_or(WgpuRenderError::Capacity("missing skinned material view"))?,
                     )
-                })
-                .transpose()?;
+                } else {
+                    None
+                };
+                self.palettes.bind(
+                    ctx,
+                    self.pipelines.skin_layout(ctx.device, material.is_some()),
+                    mesh.entity,
+                    palette,
+                    view,
+                    self.frame,
+                )
+            })
+            .transpose()?;
         let draw_lighting =
             self.prepare_surface(ctx, key, &mesh.normal, &mesh.surface, lighting_offset)?;
         Ok(Draw {
@@ -389,7 +387,7 @@ impl NativeScene {
                     transforms: transforms.clone(),
                 },
             },
-            texture,
+            texture: Some(texture),
             material,
             lighting: draw_lighting,
             view_binding,

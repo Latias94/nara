@@ -450,12 +450,7 @@ fn mesh_pipeline_rejection_reports_stock_and_require_for_the_same_cached_error()
         .passes_mut()
         .view_pass_mut::<SpriteTilePass>(nara_render_core::ViewPipelineId::RENDER_2D)
         .unwrap();
-    pass.native
-        .get_mut()
-        .as_mut()
-        .unwrap()
-        .pipelines
-        .next_custom_shader =
+    pass.native.as_mut().unwrap().pipelines.next_custom_shader =
         Some("@vertex fn vs_main() -> @builtin(position) vec4f { return vec4f(0.0); }");
     let declaration = Material2dDeclaration::from_parameters::<Tint>(
         "test.mesh-rejection",
@@ -565,7 +560,7 @@ fn downlevel_skinning_stops_stock_and_custom_before_pipeline_creation() {
         .view_pass_mut::<SpriteTilePass>(nara_render_core::ViewPipelineId::RENDER_2D)
         .unwrap();
     pass.prepare_device(&gpu);
-    let scene = pass.native.get_mut().as_mut().unwrap();
+    let scene = pass.native.as_mut().unwrap();
     scene.skinning = SkinningLimits::new(wgpu::DownlevelFlags::empty(), &gpu.device().limits());
     for policy in [
         None,

@@ -817,3 +817,49 @@ fn standalone_lighting_1080p_jfa_shadow_renders_cleanly() {
         "1080p JFA shadow must clearly darken occluded side: lit={lit:?} shadowed={shadowed:?}"
     );
 }
+
+#[cfg(not(target_family = "wasm"))]
+#[test]
+#[ignore = "requires a native WGPU adapter"]
+fn standalone_lighting_retires_cookie_only_state_across_epochs() {
+    use nara_render_core::gpu::GpuContext;
+    let request = || {
+        GpuContext::request(
+            wgpu::Instance::new(wgpu::InstanceDescriptor::new_without_display_handle_from_env()),
+            None,
+        )
+        .unwrap()
+    };
+    let first = request();
+    let second = request();
+    assert_ne!(first.epoch(), second.epoch());
+    let mut pass = LightPass2d::default();
+    pass.ensure_epoch(first.epoch());
+    pass.cookies = Some(cookies::CookiePipelines::new(
+        first.device(),
+        first.pipeline_cache(),
+    ));
+    pass.unlit = Some(pipelines::UnlitComposite::new(first.device()));
+    pass.views.insert(
+        (
+            RenderTarget::PrimaryWindow,
+            RenderViewId::try_acquire().unwrap(),
+        ),
+        vec![GpuView::default()],
+    );
+    assert!(pass.pipelines.is_empty());
+    pass.ensure_epoch(first.epoch());
+    assert!(pass.cookies.is_some());
+    pass.ensure_epoch(second.epoch());
+    assert!(pass.cookies.is_none() && pass.unlit.is_none() && pass.views.is_empty());
+    pass.pipelines.insert(
+        LightingTier::Raster,
+        Pipelines::new(
+            second.device(),
+            second.pipeline_cache(),
+            LightingTier::Raster,
+        ),
+    );
+    pass.ensure_epoch(first.epoch());
+    assert!(pass.pipelines.is_empty());
+}

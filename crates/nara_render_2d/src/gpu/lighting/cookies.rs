@@ -4,7 +4,10 @@ use nara_asset::image::{
     ImageAsset, ImageColorSpace, ImageContentHash, ImageExtent, ImageFlags, ImageFormat,
 };
 use nara_core::{Color, Vec2, Vec4};
-use nara_render_core::gpu::{RasterPipeline, RenderPipelineCache, texture_binding};
+use nara_render_core::gpu::{
+    GpuAllocation, GpuAllocationId, LayoutEntries, RasterPipeline, RenderPipelineCache,
+    texture_binding,
+};
 
 use crate::lighting::LightingBudgetCount2d;
 use crate::shader::builtin::LIGHT_COOKIE_2D;
@@ -267,14 +270,20 @@ fn resample_rgba8(image: &ImageAsset, extent: ImageExtent) -> Result<ImageAsset,
 
 #[derive(Default)]
 pub(super) struct CookieAtlas {
-    target: Option<([u32; 2], wgpu::TextureView)>,
+    target: Option<([u32; 2], wgpu::TextureView, GpuAllocation)>,
     ready: HashSet<[u32; 4]>,
     converted: HashMap<[u32; 4], ImageAsset>,
 }
 
 impl CookieAtlas {
+    pub(super) fn allocation_id(&self) -> Option<GpuAllocationId> {
+        self.target
+            .as_ref()
+            .map(|(_, _, allocation)| allocation.id())
+    }
+
     pub(super) fn view(&self) -> Option<&wgpu::TextureView> {
-        self.target.as_ref().map(|(_, view)| view)
+        self.target.as_ref().map(|(_, view, _)| view)
     }
 
     pub(super) fn invalidate(&mut self) {
@@ -317,7 +326,7 @@ impl CookieAtlas {
         if self
             .target
             .as_ref()
-            .is_none_or(|(size, _)| *size != plan.size)
+            .is_none_or(|(size, ..)| *size != plan.size)
         {
             self.invalidate();
             let view = ctx
@@ -340,7 +349,7 @@ impl CookieAtlas {
                     label: Some(LABEL),
                     ..Default::default()
                 });
-            self.target = Some((plan.size, view));
+            self.target = Some((plan.size, view, GpuAllocation::default()));
         }
         let pipelines =
             pipelines.get_or_insert_with(|| CookiePipelines::new(ctx.device, ctx.pipeline_cache()));
@@ -434,7 +443,7 @@ pub(super) struct CookiePipelines {
 }
 
 impl CookiePipelines {
-    fn new(device: &wgpu::Device, pipeline_cache: Option<&wgpu::PipelineCache>) -> Self {
+    pub(super) fn new(device: &wgpu::Device, pipeline_cache: Option<&wgpu::PipelineCache>) -> Self {
         let shader = device.create_shader_module(wgpu::ShaderModuleDescriptor {
             label: Some(LABEL),
             source: wgpu::ShaderSource::Wgsl(LIGHT_COOKIE_2D().into()),
@@ -468,8 +477,24 @@ impl CookiePipelines {
                 let mut raster = RasterPipeline::fullscreen(LABEL, &self.shader, entry, &targets);
                 raster.vertex = (&self.shader, "vs_main");
                 raster.cache = pipeline_cache;
+                let layout = device.create_bind_group_layout(&wgpu::BindGroupLayoutDescriptor {
+                    label: Some(LABEL),
+                    entries: &LayoutEntries(wgpu::ShaderStages::FRAGMENT).sequential([
+                        LayoutEntries::sampled(
+                            wgpu::TextureSampleType::Float { filterable: false },
+                            wgpu::TextureViewDimension::D2,
+                            false,
+                        ),
+                    ]),
+                });
+                let pipeline_layout =
+                    device.create_pipeline_layout(&wgpu::PipelineLayoutDescriptor {
+                        label: Some(LABEL),
+                        bind_group_layouts: &[Some(&layout)],
+                        immediate_size: 0,
+                    });
+                raster.layout = Some(&pipeline_layout);
                 let pipeline = raster.create(device);
-                let layout = pipeline.get_bind_group_layout(0);
                 Ok((pipeline, layout))
             })
             .map(|(pipeline, layout)| (pipeline.clone(), layout.clone()))

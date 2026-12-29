@@ -46,7 +46,7 @@ pub(super) struct Draw {
     pub(super) geometry: DrawGeometry,
     pub(super) cutoff_offset: u64,
     pub(super) instances: Range<u32>,
-    pub(super) texture: wgpu::BindGroup,
+    pub(super) texture: Option<wgpu::BindGroup>,
     pub(super) material: Option<wgpu::BindGroup>,
     pub(super) lighting: Option<DrawLighting>,
     pub(super) view_binding: Option<wgpu::BindGroup>,
@@ -191,7 +191,13 @@ fn draw_run(
                 immediates = Some(tile_view);
             }
         }
-        pass.set_bind_group(0, &draw.texture, &[]);
+        pass.set_bind_group(
+            0,
+            draw.texture
+                .as_ref()
+                .ok_or(WgpuRenderError::InvalidTarget("missing 2D primary texture"))?,
+            &[],
+        );
         if let Some(material) = &draw.material {
             pass.set_bind_group(1, material, &[]);
         }

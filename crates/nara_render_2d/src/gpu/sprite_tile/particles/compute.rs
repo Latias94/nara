@@ -25,6 +25,7 @@ const _: () = {
     assert!(x == 1 && y == 1 && z == 1);
 };
 
+pub(super) const PARTICLE_BYTES: u64 = 32;
 pub(super) const LABEL: &str = "nara_gpu_particles_2d";
 
 pub(super) async fn compile(gpu: GpuContext) -> Result<Rc<[ComputeShader; 3]>, WgpuRenderError> {
@@ -67,7 +68,7 @@ impl EmitterGpu {
             async |label, bytes, usage| ComputeBuffer::new_async(&gpu, label, bytes, usage).await;
         let particles = buffer(
             "nara_gpu_particles_2d_state",
-            slots * 32,
+            slots * PARTICLE_BYTES,
             U::STORAGE | U::COPY_DST,
         )
         .await?;

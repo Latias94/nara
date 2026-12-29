@@ -38,7 +38,10 @@ impl<K: Eq + Hash, V, const SOFT: usize, const HARD: usize> FrameCache<K, V, SOF
         });
     }
 
-    pub(super) fn get_mut(&mut self, key: &K, frame: u64) -> Option<&mut V> {
+    pub(super) fn get_mut<Q: Eq + Hash + ?Sized>(&mut self, key: &Q, frame: u64) -> Option<&mut V>
+    where
+        K: std::borrow::Borrow<Q>,
+    {
         let (value, used) = self.entries.get_mut(key)?;
         *used = frame;
         Some(value)

@@ -1,5 +1,6 @@
 use super::super::frame_cache::FrameCache;
 use super::super::lighting::LightingTier;
+use nara_render_core::gpu::{GpuAllocationId, PhysicalImageRevision};
 use std::{
     collections::{HashMap, VecDeque},
     task::{Poll, Waker},
@@ -16,7 +17,7 @@ use crate::sprite_render::batching::{SpriteBatch, SpriteBatchKind};
 #[cfg(not(target_family = "wasm"))]
 use nara_render_core::gpu::validate_custom_pipeline;
 use nara_render_core::gpu::{
-    BindGroupKind, GpuContext, GpuEpoch, WgpuRenderError, bind_group_with_kind,
+    BindGroupKind, GpuContext, GpuEpoch, LayoutEntries, WgpuRenderError, bind_group_with_kind,
     texture_layout_entry,
 };
 
@@ -224,6 +225,7 @@ struct PipelineKey {
     alpha: PipelineAlpha,
     projection: Projection,
     normal_mapped: bool,
+    flat_lit: bool,
     stencil: bool,
     premultiplied_texture: bool,
     lighting_tier: LightingTier,
@@ -373,7 +375,7 @@ pub(super) struct Pipelines {
     normal_shader: [Option<wgpu::ShaderModule>; 2],
     mesh_normal_shader: [Option<wgpu::ShaderModule>; 2],
     forward_shader: [Option<wgpu::ShaderModule>; 2],
-    stock: PipelineTable<(PipelineKey, bool), wgpu::RenderPipeline>,
+    stock: PipelineTable<PipelineKey, wgpu::RenderPipeline>,
     custom: PipelineTable<CustomPsoKey, CustomPipelineEntry>,
     // Keep a small working set above the residency ceiling for this GPU epoch.
     validated_overflow: FrameCache<CustomPsoKey, CustomPipelineEntry, 0, 16>,
@@ -480,6 +482,7 @@ impl Pipelines {
                             alpha: draw.alpha.into(),
                             projection: draw.projection,
                             normal_mapped: draw.normal_mapped,
+                            flat_lit: draw.flat_lit,
                             stencil: draw.stencil,
                             premultiplied_texture: false,
                             lighting_tier: draw.lighting_tier,
@@ -655,13 +658,13 @@ impl Pipelines {
                 alpha: draw.alpha.into(),
                 projection: draw.projection,
                 normal_mapped: draw.normal_mapped,
+                flat_lit: draw.flat_lit,
                 stencil: draw.stencil,
                 premultiplied_texture: draw.premultiplied_texture,
                 lighting_tier: draw.lighting_tier,
                 sample_count: draw.sample_count,
             };
-            let cache_key = (key, draw.flat_lit);
-            if let Some(pipeline) = entries.get_mut(&cache_key, frame) {
+            if let Some(pipeline) = entries.get_mut(&key, frame) {
                 return pipeline.clone();
             }
             let layout = create_layout(
@@ -673,7 +676,7 @@ impl Pipelines {
                 normal.as_ref(),
             );
             let pipeline = create_pipeline(device, cache, key, &layout, &shader, vertex.as_ref());
-            entries.insert(cache_key, pipeline.clone(), frame);
+            entries.insert(key, pipeline.clone(), frame);
             pipeline
         };
         Ok(DrawPipelines {
@@ -701,46 +704,45 @@ impl Pipelines {
         custom: bool,
     ) -> (Option<&wgpu::BindGroupLayout>, Option<&wgpu::ShaderModule>) {
         let projection = draw.projection;
-        let view_layout = if projection == Projection::SkinnedMesh {
-            Some(
+        let uniform_layout = |label, size, visibility, dynamic| {
+            device.create_bind_group_layout(&wgpu::BindGroupLayoutDescriptor {
+                label: Some(label),
+                entries: &[uniform_layout_entry(size, visibility, dynamic)],
+            })
+        };
+        use wgpu::ShaderStages as Stages;
+        let view_layout = match projection {
+            Projection::SkinnedMesh => Some(
                 &*self.skin_layout[usize::from(custom)]
                     .get_or_insert_with(|| super::skin::layout(device, custom)),
-            )
-        } else if projection == Projection::Particles {
-            Some(&*self.particle_view_layout.get_or_insert_with(|| {
-                device.create_bind_group_layout(&wgpu::BindGroupLayoutDescriptor {
-                    label: Some("nara_gpu_particles_2d_view"),
-                    entries: &[uniform_layout_entry(
-                        size_of::<ParticleViewUniform>() as u64,
-                        wgpu::ShaderStages::VERTEX,
-                        true,
-                    )],
-                })
-            }))
-        } else if projection == Projection::MultiMesh {
-            Some(&*self.multi_mesh_layout.get_or_insert_with(|| {
-                device.create_bind_group_layout(&wgpu::BindGroupLayoutDescriptor {
-                    label: Some("nara_multi_mesh_2d_view"),
-                    entries: &[uniform_layout_entry(
-                        MULTI_MESH_UNIFORM_BYTES,
-                        wgpu::ShaderStages::VERTEX,
-                        true,
-                    )],
-                })
-            }))
-        } else {
-            projection.needs_view_uniform(custom).then(|| {
-                &*self.view_layout.get_or_insert_with(|| {
-                    device.create_bind_group_layout(&wgpu::BindGroupLayoutDescriptor {
-                        label: Some("nara_scene_view"),
-                        entries: &[uniform_layout_entry(
-                            VIEW_UNIFORM_BYTES,
-                            wgpu::ShaderStages::VERTEX_FRAGMENT,
-                            false,
-                        )],
-                    })
-                })
-            })
+            ),
+            Projection::Particles => Some(&*self.particle_view_layout.get_or_insert_with(|| {
+                uniform_layout(
+                    "nara_gpu_particles_2d_view",
+                    size_of::<ParticleViewUniform>() as u64,
+                    Stages::VERTEX,
+                    true,
+                )
+            })),
+            Projection::MultiMesh => Some(&*self.multi_mesh_layout.get_or_insert_with(|| {
+                uniform_layout(
+                    "nara_multi_mesh_2d_view",
+                    MULTI_MESH_UNIFORM_BYTES,
+                    Stages::VERTEX,
+                    true,
+                )
+            })),
+            _ if projection.needs_view_uniform(custom) => {
+                Some(&*self.view_layout.get_or_insert_with(|| {
+                    uniform_layout(
+                        "nara_scene_view",
+                        VIEW_UNIFORM_BYTES,
+                        Stages::VERTEX_FRAGMENT,
+                        false,
+                    )
+                }))
+            }
+            _ => None,
         };
         // Each native scene selects one tile vertex module for its device.
         let vertex = match projection {
@@ -1108,21 +1110,18 @@ fn material_entries(
     declaration: &Material2dDeclaration,
     mesh_displacement: bool,
 ) -> Vec<wgpu::BindGroupLayoutEntry> {
+    let visibility = if mesh_displacement {
+        wgpu::ShaderStages::VERTEX_FRAGMENT
+    } else {
+        wgpu::ShaderStages::FRAGMENT
+    };
     let mut entries = vec![uniform_layout_entry(
         u64::from(declaration.parameters().byte_size().max(4)),
-        if mesh_displacement {
-            wgpu::ShaderStages::VERTEX_FRAGMENT
-        } else {
-            wgpu::ShaderStages::FRAGMENT
-        },
+        visibility,
         false,
     )];
     entries.extend(declaration.textures().iter().map(|texture| {
-        let mut entry = texture_layout_entry(texture.binding());
-        if mesh_displacement {
-            entry.visibility = wgpu::ShaderStages::VERTEX_FRAGMENT;
-        }
-        entry
+        LayoutEntries(visibility).at(texture.binding(), texture_layout_entry(0).ty)
     }));
     entries
 }
@@ -1132,35 +1131,94 @@ pub(super) fn uniform_layout_entry(
     visibility: wgpu::ShaderStages,
     has_dynamic_offset: bool,
 ) -> wgpu::BindGroupLayoutEntry {
-    wgpu::BindGroupLayoutEntry {
-        binding: 0,
-        visibility,
-        ty: wgpu::BindingType::Buffer {
+    LayoutEntries(visibility).at(
+        0,
+        wgpu::BindingType::Buffer {
             ty: wgpu::BufferBindingType::Uniform,
             has_dynamic_offset,
             min_binding_size: wgpu::BufferSize::new(size),
         },
-        count: None,
+    )
+}
+
+#[derive(Clone)]
+pub(super) struct UniformBuffer(pub wgpu::Buffer, pub GpuAllocationId);
+
+impl UniformBuffer {
+    pub(super) fn binding(&self, offset: u64, size: u64) -> UniformSlice<'_> {
+        UniformSlice {
+            buffer: self,
+            offset,
+            size: wgpu::BufferSize::new(size),
+        }
+    }
+}
+
+pub(super) struct UniformSlice<'a> {
+    buffer: &'a UniformBuffer,
+    offset: u64,
+    size: Option<wgpu::BufferSize>,
+}
+
+#[derive(Clone, PartialEq, Eq, Hash)]
+pub(super) struct TextureBinding {
+    pub binding: u32,
+    pub view: wgpu::TextureView,
+    pub allocation: Option<GpuAllocationId>,
+    pub revision: PhysicalImageRevision,
+}
+
+#[derive(Default)]
+pub(super) struct MaterialViews([Option<TextureBinding>; crate::material::MAX_MATERIAL_TEXTURES]);
+
+impl MaterialViews {
+    pub(super) fn set(&mut self, texture: TextureBinding) -> Result<(), WgpuRenderError> {
+        let index = texture.binding.wrapping_sub(1) as usize;
+        let slot = self
+            .0
+            .get_mut(index)
+            .ok_or(WgpuRenderError::Capacity("2D material texture slots"))?;
+        *slot = Some(texture);
+        Ok(())
+    }
+
+    pub(super) fn as_slice(&self) -> &[Option<TextureBinding>] {
+        &self.0
+    }
+}
+
+#[derive(Clone, PartialEq, Eq, Hash)]
+enum UniformResource {
+    Buffer(
+        wgpu::BindGroupLayout,
+        wgpu::Buffer,
+        GpuAllocationId,
+        u64,
+        Option<wgpu::BufferSize>,
+    ),
+    Texture(TextureBinding),
+}
+
+impl UniformResource {
+    fn live(&self) -> bool {
+        match self {
+            Self::Buffer(_, _, id, ..) => id.is_live(),
+            Self::Texture(texture) => texture.allocation.is_none_or(GpuAllocationId::is_live),
+        }
     }
 }
 
 #[derive(Default)]
 pub(super) struct UniformBindings {
-    entries: FrameCache<UniformKey, wgpu::BindGroup, 512, MAX_CACHED_UNIFORM_BINDINGS>,
-}
-
-#[derive(PartialEq, Eq, Hash)]
-struct UniformKey {
-    layout: wgpu::BindGroupLayout,
-    buffer: wgpu::Buffer,
-    offset: u64,
-    size: Option<wgpu::BufferSize>,
-    textures: Vec<(u32, wgpu::TextureView)>,
+    entries: FrameCache<Vec<UniformResource>, wgpu::BindGroup, 512, MAX_CACHED_UNIFORM_BINDINGS>,
+    lookup: Vec<UniformResource>,
 }
 
 impl UniformBindings {
     pub(super) fn prune(&mut self, frame: u64) {
         self.entries.prune(frame, 2);
+        self.entries
+            .retain(|resources, _, _| resources.iter().all(UniformResource::live));
     }
 
     #[cfg(all(test, not(target_family = "wasm")))]
@@ -1172,8 +1230,8 @@ impl UniformBindings {
         &mut self,
         device: &wgpu::Device,
         layout: &wgpu::BindGroupLayout,
-        uniform: wgpu::BufferBinding<'_>,
-        textures: Vec<(u32, wgpu::TextureView)>,
+        uniform: UniformSlice<'_>,
+        textures: &[Option<TextureBinding>],
         frame: u64,
     ) -> wgpu::BindGroup {
         self.bind_with_kind(
@@ -1190,36 +1248,60 @@ impl UniformBindings {
         &mut self,
         device: &wgpu::Device,
         layout: &wgpu::BindGroupLayout,
-        uniform: wgpu::BufferBinding<'_>,
-        textures: Vec<(u32, wgpu::TextureView)>,
+        uniform: UniformSlice<'_>,
+        textures: &[Option<TextureBinding>],
         frame: u64,
         kind: BindGroupKind,
     ) -> wgpu::BindGroup {
-        let key = UniformKey {
-            layout: layout.clone(),
-            buffer: uniform.buffer.clone(),
-            offset: uniform.offset,
-            size: uniform.size,
-            textures,
-        };
-        if let Some(group) = self.entries.get_mut(&key, frame) {
-            return group.clone();
-        }
-        let mut entries = Vec::with_capacity(1 + key.textures.len());
-        entries.push(wgpu::BindGroupEntry {
-            binding: 0,
-            resource: wgpu::BindingResource::Buffer(uniform),
-        });
-        entries.extend(
-            key.textures
+        let UniformSlice {
+            buffer,
+            offset,
+            size,
+        } = uniform;
+        let key = &mut self.lookup;
+        key.push(UniformResource::Buffer(
+            layout.clone(),
+            buffer.0.clone(),
+            buffer.1,
+            offset,
+            size,
+        ));
+        key.extend(
+            textures
                 .iter()
-                .map(|(binding, view)| wgpu::BindGroupEntry {
-                    binding: *binding,
-                    resource: wgpu::BindingResource::TextureView(view),
-                }),
+                .flatten()
+                .cloned()
+                .map(UniformResource::Texture),
         );
-        let group = bind_group_with_kind(device, kind, "nara.2d.scene_uniforms", layout, &entries);
-        self.entries.insert(key, group.clone(), frame);
+        let group = if let Some(group) = self.entries.get_mut(key.as_slice(), frame) {
+            group.clone()
+        } else {
+            let mut entries = Vec::with_capacity(key.len());
+            entries.push(wgpu::BindGroupEntry {
+                binding: 0,
+                resource: wgpu::BindingResource::Buffer(wgpu::BufferBinding {
+                    buffer: &buffer.0,
+                    offset,
+                    size,
+                }),
+            });
+            entries.extend(
+                textures
+                    .iter()
+                    .flatten()
+                    .map(|texture| wgpu::BindGroupEntry {
+                        binding: texture.binding,
+                        resource: wgpu::BindingResource::TextureView(&texture.view),
+                    }),
+            );
+            let group =
+                bind_group_with_kind(device, kind, "nara.2d.scene_uniforms", layout, &entries);
+            if self.entries.has_room(frame) && key.iter().all(UniformResource::live) {
+                self.entries.insert(key.clone(), group.clone(), frame);
+            }
+            group
+        };
+        key.clear();
         group
     }
 }

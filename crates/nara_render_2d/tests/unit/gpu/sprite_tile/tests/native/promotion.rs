@@ -164,7 +164,6 @@ fn native_material_reload_keeps_previous_draw_on_primary_explicit_window_and_ima
             .view_pass_mut::<SpriteTilePass>(nara_render_core::ViewPipelineId::RENDER_2D)
             .unwrap()
             .native
-            .get_mut()
             .as_mut()
             .unwrap()
             .pipelines
@@ -419,7 +418,6 @@ fn native_rejected_material_pipeline_keeps_each_draws_bindings_and_submits_its_s
         .view_pass_mut::<SpriteTilePass>(nara_render_core::ViewPipelineId::RENDER_2D)
         .unwrap()
         .native
-        .get_mut()
         .as_mut()
         .unwrap()
         .pipelines
@@ -567,7 +565,6 @@ pub(super) fn scene(harness: &mut NativeSceneTest) -> &mut NativeScene {
         .view_pass_mut::<SpriteTilePass>(nara_render_core::ViewPipelineId::RENDER_2D)
         .unwrap()
         .native
-        .get_mut()
         .as_mut()
         .unwrap()
 }
