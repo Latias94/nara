@@ -428,6 +428,39 @@ fn bindless_overflow_is_atomic_for_both_budgets() {
     assert!(!scene.bindless.contains(0));
     assert!(scene.bindless.contains(1));
     assert_eq!(batches(&scene, &frame, false).len(), 2);
+    let stats = scene.bindless.stats();
+    assert_eq!(stats.admitted, 1);
+    assert_eq!(stats.fallback_texture_overflow, 1);
+    assert_eq!(stats.fallback_sampler_overflow, 0);
+    assert_eq!(stats.active_textures, 5);
+    assert_eq!(stats.texture_capacity, 5);
+    assert_eq!(stats.active_samplers, 2);
+    assert_eq!(stats.sampler_capacity, 2);
+
+    // Tight sampler cap reports sampler overflow distinctly from texture overflow.
+    let sampler_overflow = fixture.planned((16, 1));
+    assert_eq!(sampler_overflow.bindless.stats().admitted, 0);
+    assert_eq!(
+        sampler_overflow.bindless.stats().fallback_sampler_overflow,
+        2
+    );
+    assert_eq!(
+        sampler_overflow.bindless.stats().fallback_texture_overflow,
+        0
+    );
+
+    // Disabled bindless reports unsupported-device fallback for every live material.
+    let mut disabled = BatchFixture::default();
+    disabled.capture(&world, &frame, false);
+    disabled
+        .target
+        .bindless
+        .plan(&disabled.state.instances.materials, None);
+    let disabled_stats = disabled.target.bindless.stats();
+    assert_eq!(disabled_stats.admitted, 0);
+    assert_eq!(disabled_stats.fallback_unsupported_device, 2);
+    assert_eq!(disabled_stats.texture_capacity, 0);
+    assert_eq!(disabled_stats.sampler_capacity, 0);
 }
 
 #[test]
@@ -475,6 +508,16 @@ fn bindless_excludes_frame_targets_full_mtoon_and_custom() {
         4 + 2 * usize::from(cfg!(feature = "shader-reflect"))
     );
     assert!(result.contains(&(MaterialBindingKey::BindlessLean, 1)));
+    let stats = scene.bindless.stats();
+    assert_eq!(stats.admitted, 1);
+    assert_eq!(stats.fallback_render_target, 1);
+    assert_eq!(
+        stats.fallback_non_lean,
+        2 + 2 * usize::from(cfg!(feature = "shader-reflect"))
+    );
+    assert_eq!(stats.fallback_texture_overflow, 0);
+    assert_eq!(stats.fallback_sampler_overflow, 0);
+    assert_eq!(stats.fallback_unsupported_device, 0);
     for (index, entry) in scene.instances.materials.entries.iter().enumerate() {
         let material = entry.as_ref().unwrap();
         assert_eq!(

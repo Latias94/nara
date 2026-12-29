@@ -275,6 +275,7 @@ impl Gpu3dPass {
                 .uploaded
                 .as_ref()
                 .map_or(0, |data| data.surface_upload_bytes);
+            stats.bindless = capture.scene.bindless.stats();
             stats
         });
     }

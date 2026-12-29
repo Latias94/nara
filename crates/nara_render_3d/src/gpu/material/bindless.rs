@@ -19,6 +19,7 @@ pub(in crate::gpu) fn bindless_limits(gpu: &GpuContext) -> Option<(u32, u32)> {
 pub(in crate::gpu) struct BindlessPlan {
     admitted: Vec<bool>,
     pub(in crate::gpu) rebatch: bool,
+    stats: crate::gpu::BindlessAdmissionStats,
     hashes: HashSet<ImageContentHash>,
     samplers: HashSet<SamplerDescriptor>,
 }
@@ -28,14 +29,23 @@ impl BindlessPlan {
         self.admitted.get(slot).copied().unwrap_or(false)
     }
 
+    pub(in crate::gpu) fn stats(&self) -> crate::gpu::BindlessAdmissionStats {
+        self.stats
+    }
+
     pub(in crate::gpu) fn plan(&mut self, materials: &MaterialTable, limits: Option<(u32, u32)>) {
         self.rebatch = false;
         self.admitted.clear();
         self.hashes.clear();
         self.samplers.clear();
+        self.stats = Default::default();
         let Some((textures, samplers)) = limits else {
+            self.stats.fallback_unsupported_device =
+                materials.entries.iter().filter(|e| e.is_some()).count();
             return;
         };
+        self.stats.texture_capacity = textures;
+        self.stats.sampler_capacity = samplers;
         self.samplers.insert(SamplerDescriptor::default());
         self.admitted.extend(materials.entries.iter().map(|entry| {
             let Some(material) = entry else { return false };
@@ -43,8 +53,12 @@ impl BindlessPlan {
             if material.custom.is_some()
                 || material.mtoon.is_some()
                 || material.tier() != MaterialLayoutTier::LeanPbr
-                || slots.iter().any(|s| s.target.is_some())
             {
+                self.stats.fallback_non_lean += 1;
+                return false;
+            }
+            if slots.iter().any(|s| s.target.is_some()) {
+                self.stats.fallback_render_target += 1;
                 return false;
             }
             // Track only this material's insertions, including repeated maps shared by slots.
@@ -60,10 +74,17 @@ impl BindlessPlan {
                     added_samplers[i] = Some(slot.sampler);
                 }
             }
-            if self.hashes.len() + BINDLESS_RESERVED_TEXTURE_SLOTS as usize <= textures as usize
-                && self.samplers.len() <= samplers as usize
-            {
+            let textures_fit =
+                self.hashes.len() + BINDLESS_RESERVED_TEXTURE_SLOTS as usize <= textures as usize;
+            let samplers_fit = self.samplers.len() <= samplers as usize;
+            if textures_fit && samplers_fit {
+                self.stats.admitted += 1;
                 return true;
+            }
+            if !textures_fit {
+                self.stats.fallback_texture_overflow += 1;
+            } else {
+                self.stats.fallback_sampler_overflow += 1;
             }
             for hash in added_images.into_iter().flatten() {
                 self.hashes.remove(&hash);
@@ -73,6 +94,9 @@ impl BindlessPlan {
             }
             false
         }));
+        self.stats.active_textures =
+            (self.hashes.len() as u32).saturating_add(BINDLESS_RESERVED_TEXTURE_SLOTS);
+        self.stats.active_samplers = self.samplers.len() as u32;
     }
 }
 
@@ -163,6 +187,8 @@ impl BindlessMaterialState {
                     else {
                         plan.admitted[i] = false;
                         plan.rebatch = true;
+                        plan.stats.admitted = plan.stats.admitted.saturating_sub(1);
+                        plan.stats.fallback_texture_overflow += 1;
                         continue 'material;
                     };
                     index
@@ -175,6 +201,8 @@ impl BindlessMaterialState {
                 else {
                     plan.admitted[i] = false;
                     plan.rebatch = true;
+                    plan.stats.admitted = plan.stats.admitted.saturating_sub(1);
+                    plan.stats.fallback_sampler_overflow += 1;
                     continue 'material;
                 };
                 *word = pack_bindless_slot(tex, sampler);

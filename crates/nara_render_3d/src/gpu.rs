@@ -102,7 +102,7 @@ use nara_render_core::gpu::MsaaPipelines;
 use nara_render_core::gpu::mesh_asset::{MeshPool, Vertex};
 pub use nara_render_core::gpu::{GpuDrivenMode, GpuDrivenStats};
 pub use nara_render_core::gpu::{PsoPrewarmOutcome, PsoPrewarmReport};
-pub use nara_render_settings::MaterialSubmissionStats;
+pub use nara_render_settings::{BindlessAdmissionStats, MaterialSubmissionStats};
 use pipeline::{DEPTH_FORMAT, MaterialRequests, Pipelines};
 pub use pipeline::{
     PbrSpecialization, PbrSpecializationPolicy, PsoPrewarmDemand, PsoPrewarmTarget,

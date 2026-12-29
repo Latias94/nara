@@ -114,6 +114,35 @@ pub enum GpuDrivenMode {
     CpuDirect,
 }
 
+/// Per-frame white-box bindless material admission and fallback breakdown.
+///
+/// Counts live materials in the target frame's material table so developers and
+/// profiling tools can diagnose why any material stayed on Tier 1 bindful bindings
+/// instead of joining the shared Bindless `LeanPbr` table (zero silent performance cliffs).
+#[derive(Debug, Default, Clone, Copy, PartialEq, Eq)]
+pub struct BindlessAdmissionStats {
+    /// Stock `LeanPbr` materials admitted to the shared bindless Group 2 table.
+    pub admitted: usize,
+    /// Distinct active texture slots reserved for the admitted set (including fixed fallbacks).
+    pub active_textures: u32,
+    /// Negotiated texture binding-array capacity (`0` when bindless is disabled).
+    pub texture_capacity: u32,
+    /// Distinct active sampler slots reserved for the admitted set.
+    pub active_samplers: u32,
+    /// Negotiated sampler binding-array capacity (`0` when bindless is disabled).
+    pub sampler_capacity: u32,
+    /// Live materials kept bindful because the device/tier does not enable bindless.
+    pub fallback_unsupported_device: usize,
+    /// Live materials kept bindful because they are `FullPbr`, `UnlitCustom`, `MToon`, or custom.
+    pub fallback_non_lean: usize,
+    /// Stock `LeanPbr` materials kept bindful because at least one slot samples a `RenderTarget`.
+    pub fallback_render_target: usize,
+    /// Stock `LeanPbr` materials kept bindful because adding their textures exceeded `texture_capacity`.
+    pub fallback_texture_overflow: usize,
+    /// Stock `LeanPbr` materials kept bindful because adding their samplers exceeded `sampler_capacity`.
+    pub fallback_sampler_overflow: usize,
+}
+
 /// Recorded mesh commands for one submitted camera view, including shadow layers,
 /// depth, recovery, color and geometry replays. Excludes probes, selection, fullscreen
 /// passes and feature-owned draws. Indirect calls count even when the GPU culls all instances.
@@ -135,6 +164,8 @@ pub struct MaterialSubmissionStats {
     /// Shared target frame surface table payload, including the empty-table fallback.
     /// Each view reports the same upload. Count it once per target.
     pub surface_upload_bytes: u64,
+    /// Shared target frame bindless admission and fallback cause breakdown.
+    pub bindless: BindlessAdmissionStats,
 }
 
 /// Counters from the most recent submission of one 3D view.
