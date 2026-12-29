@@ -132,8 +132,10 @@ fn background_op_manager_handles_panics_cancel_races_eviction_and_small_pages() 
         Ok(json!({ "summary": "would have completed" }))
     });
     entered_rx.recv_timeout(Duration::from_secs(3)).unwrap();
-    let cancelled = mgr.cancel(&op.op_id).expect("cancel existing op");
-    assert_eq!(cancelled.state, BackgroundOpState::Cancelled);
+    let (cancelled, changed) = mgr.cancel(&op.op_id).expect("cancel existing op");
+    assert!(changed);
+    assert_eq!(cancelled.state, BackgroundOpState::CancelRequested);
+    assert!(!mgr.cancel(&op.op_id).unwrap().1);
     release_tx.send(()).unwrap();
     // Report publication and the terminal state check share the manager lock.
     let deadline = Instant::now() + Duration::from_secs(3);

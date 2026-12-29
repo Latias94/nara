@@ -61,7 +61,7 @@ pub enum DevSessionError {
     StartupTimedOut(SessionReadiness),
     #[error("development control timed out")]
     ControlTimedOut,
-    #[error("development request cancelled, session retired")]
+    #[error("development request cancelled")]
     Cancelled,
     #[error("development control rejected: {0}")]
     Rejected(String),
@@ -119,6 +119,8 @@ impl ProcessPump {
 /// Owns the child and the authenticated channel throughout its lifecycle.
 pub struct DevSession {
     process: Option<ProcessPump>,
+    exit: Option<ExitStatus>,
+    outcome_unknown: bool,
     // DevSession::drop joins the pump before field destruction releases .active.
     generation: Option<rebuild::Generation>,
     pending_lease: Option<u64>,
@@ -132,6 +134,21 @@ pub struct DevSession {
 
 pub struct PendingSession(DevSession);
 impl PendingSession {
+    fn acquire_until(
+        self,
+        client: &str,
+        deadline: Instant,
+        cancel: impl Fn() -> bool,
+    ) -> Result<DevSession, DevSessionError> {
+        let mut host = self
+            .wait_ready_cancellable(deadline.saturating_duration_since(Instant::now()), &cancel)?;
+        host.acquire_cancellable(client.into(), deadline, &cancel)?;
+        if cancel() {
+            return Err(DevSessionError::Cancelled);
+        }
+        Ok(host)
+    }
+
     pub fn wait_ready(self, timeout: Duration) -> Result<DevSession, DevSessionError> {
         self.wait_ready_cancellable(timeout, || false)
     }
@@ -146,6 +163,18 @@ impl PendingSession {
     }
 }
 impl DevSession {
+    pub fn spawn_supervised(
+        spec: DevSessionSpec,
+        client: &str,
+        cancel: impl Fn() -> bool,
+    ) -> Result<Self, DevSessionError> {
+        let deadline = deadline_after(spec.startup_timeout)?;
+        if cancel() {
+            return Err(DevSessionError::Cancelled);
+        }
+        Self::spawn_process(spec)?.acquire_until(client, deadline, cancel)
+    }
+
     pub fn spawn(spec: DevSessionSpec) -> Result<Self, DevSessionError> {
         let timeout = spec.startup_timeout;
         Self::spawn_process(spec)?.wait_ready(timeout)
@@ -190,6 +219,8 @@ impl DevSession {
         let session = Self {
             process: Some(ProcessPump::start(process)?),
             generation: None,
+            exit: None,
+            outcome_unknown: false,
             pending_lease: None,
             channel,
             readiness: SessionReadiness::starting(spec.launch.mode),
@@ -247,7 +278,14 @@ impl DevSession {
     }
 
     pub fn readiness(&mut self) -> Result<SessionReadiness, DevSessionError> {
-        match self.request(DevControlCommand::QueryReadiness, None, CONTROL_TIMEOUT)? {
+        self.readiness_until(Instant::now() + CONTROL_TIMEOUT, || false)
+    }
+    pub fn readiness_until(
+        &mut self,
+        deadline: Instant,
+        cancel: impl Fn() -> bool,
+    ) -> Result<SessionReadiness, DevSessionError> {
+        match self.request_cancellable(DevControlCommand::QueryReadiness, None, deadline, cancel)? {
             DevControlEvent::Readiness(readiness) => Ok(readiness),
             event => Err(unexpected(event)),
         }
@@ -257,19 +295,20 @@ impl DevSession {
         &mut self,
         client_id: impl Into<String>,
     ) -> Result<u64, DevSessionError> {
-        self.acquire_cancellable(client_id.into(), || false)
+        self.acquire_cancellable(client_id.into(), Instant::now() + CONTROL_TIMEOUT, || false)
     }
 
     pub(crate) fn acquire_cancellable(
         &mut self,
         client_id: String,
+        deadline: Instant,
         cancel: impl Fn() -> bool,
     ) -> Result<u64, DevSessionError> {
-        self.reconcile_cancellable(CONTROL_TIMEOUT, &cancel)?;
+        self.reconcile_cancellable(deadline, &cancel)?;
         match self.request_cancellable(
             DevControlCommand::AcquireLease { client_id },
             None,
-            CONTROL_TIMEOUT,
+            deadline,
             cancel,
         )? {
             DevControlEvent::LeaseGranted { lease_id } => Ok(lease_id),
@@ -307,14 +346,22 @@ impl DevSession {
         paused: bool,
         cancel: impl Fn() -> bool,
     ) -> Result<bool, DevSessionError> {
-        self.reconcile_cancellable(CONTROL_TIMEOUT, &cancel)?;
+        self.set_pause_until(paused, Instant::now() + CONTROL_TIMEOUT, cancel)
+    }
+    pub fn set_pause_until(
+        &mut self,
+        paused: bool,
+        deadline: Instant,
+        cancel: impl Fn() -> bool,
+    ) -> Result<bool, DevSessionError> {
+        self.reconcile_cancellable(deadline, &cancel)?;
         let lease = self.lease_id.ok_or(DevSessionError::LeaseRequired)?;
         let command = if paused {
             DevControlCommand::Pause
         } else {
             DevControlCommand::Resume
         };
-        match self.request_cancellable(command, Some(lease), CONTROL_TIMEOUT, cancel)? {
+        match self.request_cancellable(command, Some(lease), deadline, cancel)? {
             DevControlEvent::Paused => Ok(true),
             DevControlEvent::Running => Ok(false),
             DevControlEvent::ResumedPolicyPaused => Ok(true),
@@ -332,22 +379,31 @@ impl DevSession {
         ticks: u32,
         timeout: Duration,
     ) -> Result<(), DevSessionError> {
-        if !(1..=MAX_STEP_FIXED_TICKS).contains(&ticks) || timeout.is_zero() {
+        if timeout.is_zero() {
+            return Err(DevSessionError::InvalidSpec(
+                "fixed steps require a positive timeout".into(),
+            ));
+        }
+        self.step_fixed_until(ticks, deadline_after(timeout)?, || false)
+    }
+    pub fn step_fixed_until(
+        &mut self,
+        ticks: u32,
+        deadline: Instant,
+        cancel: impl Fn() -> bool,
+    ) -> Result<(), DevSessionError> {
+        if !(1..=MAX_STEP_FIXED_TICKS).contains(&ticks) {
             return Err(DevSessionError::InvalidSpec(format!(
-                "fixed steps require 1..={MAX_STEP_FIXED_TICKS} ticks and a positive timeout"
+                "fixed steps require 1..={MAX_STEP_FIXED_TICKS} ticks"
             )));
         }
-        let started = Instant::now();
-        self.reconcile_lease(timeout)?;
+        self.reconcile_cancellable(deadline, &cancel)?;
         let lease = self.lease_id.ok_or(DevSessionError::LeaseRequired)?;
-        let remaining = timeout.saturating_sub(started.elapsed());
-        if remaining.is_zero() {
-            return Err(DevSessionError::ControlTimedOut);
-        }
-        match self.request(
+        match self.request_cancellable(
             DevControlCommand::StepFixed { ticks },
             Some(lease),
-            remaining,
+            deadline,
+            cancel,
         )? {
             DevControlEvent::Stepped => Ok(()),
             event => Err(unexpected(event)),
@@ -363,6 +419,11 @@ impl DevSession {
             CONTROL_TIMEOUT,
         )
         .map(drop)
+    }
+
+    /// A submitted mutation lost its receipt. This session cannot be reused.
+    pub fn outcome_unknown(&self) -> bool {
+        self.outcome_unknown
     }
 
     /// Requests a runtime close, then tears down the process tree if the game does not exit.
@@ -409,7 +470,7 @@ impl DevSession {
             }
         }
         if let Some(process) = self.process.take() {
-            process.join()?;
+            self.exit = Some(process.join()?);
         }
         self.lease_id = None;
         Ok(DevSessionStop::Forced)
@@ -418,23 +479,21 @@ impl DevSession {
     // Serialize lease transitions even across a timeout. Readiness queries may also consume
     // the late acknowledgement, but must never attribute it to the new request.
     fn reconcile_lease(&mut self, timeout: Duration) -> Result<(), DevSessionError> {
-        self.reconcile_cancellable(timeout, &|| false)
+        self.reconcile_cancellable(Instant::now() + timeout, &|| false)
     }
 
     fn reconcile_cancellable(
         &mut self,
-        timeout: Duration,
+        deadline: Instant,
         cancel: &impl Fn() -> bool,
     ) -> Result<(), DevSessionError> {
-        let started = Instant::now();
         while self.pending_lease.is_some() {
             if cancel() {
-                let _ = self.stop();
                 return Err(DevSessionError::Cancelled);
             }
             self.receive(None, None)?;
             if self.pending_lease.is_some() {
-                self.wait_control(started, timeout)?;
+                self.wait_control(deadline)?;
             }
         }
         Ok(())
@@ -446,14 +505,14 @@ impl DevSession {
         lease_id: Option<u64>,
         timeout: Duration,
     ) -> Result<DevControlEvent, DevSessionError> {
-        self.request_cancellable(command, lease_id, timeout, || false)
+        self.request_cancellable(command, lease_id, deadline_after(timeout)?, || false)
     }
 
     fn request_cancellable(
         &mut self,
         command: DevControlCommand,
         lease_id: Option<u64>,
-        timeout: Duration,
+        deadline: Instant,
         cancel: impl Fn() -> bool,
     ) -> Result<DevControlEvent, DevSessionError> {
         use DevControlCommand as C;
@@ -471,7 +530,7 @@ impl DevSession {
             lease_id,
         }
         .into_frame();
-        self.exchange(frame, policy, timeout, cancel, |session, seq| {
+        self.exchange(frame, policy, deadline, cancel, |session, seq| {
             let Some(event) = session.receive(Some(seq), None)? else {
                 return Ok(None);
             };
@@ -497,21 +556,20 @@ impl DevSession {
         &mut self,
         frame: nara_dev_protocol::dev_channel::DevChannelFrame,
         policy: RequestPolicy,
-        timeout: Duration,
+        deadline: Instant,
         cancel: impl Fn() -> bool,
         mut receive: impl FnMut(&mut Self, u64) -> Result<Option<T>, DevSessionError>,
     ) -> Result<T, DevSessionError> {
         if self.process.is_none() {
             return Err(DevSessionError::Closed);
         }
-        let started = Instant::now();
         let mut submitted = None;
         let result = (|| loop {
             if cancel() {
                 return Err(DevSessionError::Cancelled);
             }
             if submitted.is_none() {
-                if started.elapsed() >= timeout {
+                if Instant::now() >= deadline {
                     return Err(DevSessionError::ControlTimedOut);
                 }
                 match self.channel.send_frame(frame.clone()) {
@@ -526,41 +584,36 @@ impl DevSession {
                 }
             }
             if let Some(seq) = submitted {
-                match receive(self, seq) {
-                    Ok(Some(reply)) => return Ok(reply),
-                    Ok(None) => (),
-                    Err(error) => {
-                        if let Some(status) = self.poll_process()? {
-                            return Err(DevSessionError::ExitedEarly(status));
-                        }
-                        return Err(error);
-                    }
+                // A matching success or rejection is conclusive even if the process just exited.
+                if let Some(reply) = receive(self, seq)? {
+                    return Ok(reply);
                 }
             }
-            self.wait_control(started, timeout)?;
+            self.wait_control(deadline)?;
         })();
         if let Err(error) = &result
-            && (matches!(error, DevSessionError::Cancelled)
-                || (submitted.is_some()
-                    && policy == RequestPolicy::UncertainMutation
-                    && !matches!(
-                        error,
-                        DevSessionError::Rejected(_) | DevSessionError::RuntimeRejected { .. }
-                    )))
+            && submitted.is_some()
+            && policy == RequestPolicy::UncertainMutation
+            && !matches!(
+                error,
+                DevSessionError::Rejected(_) | DevSessionError::RuntimeRejected { .. }
+            )
         {
+            self.outcome_unknown = true;
             let _ = self.stop();
         }
         result
     }
 
-    fn wait_control(&mut self, started: Instant, timeout: Duration) -> Result<(), DevSessionError> {
+    fn wait_control(&mut self, deadline: Instant) -> Result<(), DevSessionError> {
         if let Some(status) = self.poll_process()? {
             return Err(DevSessionError::ExitedEarly(status));
         }
-        if started.elapsed() >= timeout {
+        let remaining = deadline.saturating_duration_since(Instant::now());
+        if remaining.is_zero() {
             return Err(DevSessionError::ControlTimedOut);
         }
-        thread::sleep(POLL_INTERVAL.min(timeout.saturating_sub(started.elapsed())));
+        thread::sleep(POLL_INTERVAL.min(remaining));
         Ok(())
     }
 
@@ -637,9 +690,9 @@ impl DevSession {
         {
             self.lease_id = None;
             self.pending_lease = None;
-            return self.process.take().map(ProcessPump::join).transpose();
+            self.exit = self.process.take().map(ProcessPump::join).transpose()?;
         }
-        Ok(None)
+        Ok(self.exit)
     }
 }
 
@@ -649,6 +702,12 @@ impl Drop for DevSession {
             let _ = process.join();
         }
     }
+}
+
+fn deadline_after(timeout: Duration) -> Result<Instant, DevSessionError> {
+    Instant::now()
+        .checked_add(timeout)
+        .ok_or_else(|| DevSessionError::InvalidSpec("deadline out of range".into()))
 }
 
 fn unsupported(reason: impl Into<String>) -> DevSessionError {

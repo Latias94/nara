@@ -409,6 +409,28 @@ fn starter_3d_uses_the_checkout_winit_patch_and_a_code_first_manifest() {
     );
     assert_eq!(package.required_features(SCHEMA_BINARY), ["schema"]);
     let diagnostics = workflow::check_project(&project).unwrap();
+    // The generated game enables Baozi, but a delivery-only inspector lacks that importer.
+    #[cfg(all(feature = "delivery", not(feature = "baozi-importer")))]
+    let diagnostics = {
+        let (missing, other): (Vec<_>, Vec<_>) = diagnostics.into_iter().partition(|entry| {
+            entry.code == "nara.delivery.cook_asset"
+                && entry
+                    .message
+                    .contains("no asset importer is registered for 'nara.baozi'")
+        });
+        let mut paths: Vec<_> = missing
+            .iter()
+            .map(|entry| entry.path.as_deref().unwrap())
+            .collect();
+        paths.sort_unstable();
+        let registry = nara_cook::delivery::default_importers().unwrap();
+        if registry.get("nara.baozi").is_none() {
+            assert_eq!(paths, ["assets/beacon.gltf", "assets/floor.gltf"]);
+        } else {
+            assert!(paths.is_empty());
+        }
+        other
+    };
     assert!(
         diagnostics
             .iter()

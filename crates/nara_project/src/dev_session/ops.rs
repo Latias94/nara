@@ -25,6 +25,7 @@ static INSTANCE_COUNTER: AtomicU64 = AtomicU64::new(1);
 #[serde(rename_all = "snake_case")]
 pub enum BackgroundOpState {
     Running,
+    CancelRequested,
     Completed,
     Failed,
     Cancelled,
@@ -60,7 +61,7 @@ impl OpEntry {
             return false;
         }
         self.cancel.store(true, Ordering::Release);
-        self.status.state = BackgroundOpState::Cancelled;
+        self.status.state = BackgroundOpState::CancelRequested;
         true
     }
 
@@ -237,13 +238,14 @@ impl BackgroundOpManager {
                     .map(str::to_owned);
 
                 // Perform terminal state check and transition atomically under one lock so
-                // a late worker completion can never overwrite a Cancelled terminal state.
+                // a cancellation request always settles as Cancelled.
                 let mut state = manager.state.lock().unwrap_or_else(|e| e.into_inner());
                 let report_id = report.map(|(id, report)| state.insert_report(id, report));
                 if let Some(entry) = state.ops.get_mut(&worker_op_id) {
-                    let already_cancelled = entry.status.state == BackgroundOpState::Cancelled
+                    let already_cancelled = entry.status.state
+                        == BackgroundOpState::CancelRequested
                         || entry.cancel.load(Ordering::Acquire);
-                    if entry.status.state == BackgroundOpState::Running {
+                    if !entry.worker_completed() {
                         entry.status.state = if already_cancelled {
                             BackgroundOpState::Cancelled
                         } else if succeeded {
@@ -340,11 +342,13 @@ impl BackgroundOpManager {
         clean
     }
 
-    pub fn cancel(&self, op_id: &str) -> Option<BackgroundOpStatus> {
+    /// Returns the status and whether this caller requested the cancellation.
+    /// The flag and status are sampled under the same lock as worker completion.
+    pub fn cancel(&self, op_id: &str) -> Option<(BackgroundOpStatus, bool)> {
         let mut state = self.state.lock().unwrap_or_else(|e| e.into_inner());
         let entry = state.ops.get_mut(op_id)?;
-        entry.request_cancel();
-        Some(entry.status.clone())
+        let changed = entry.request_cancel();
+        Some((entry.status.clone(), changed))
     }
 
     pub fn cancel_all(&self) -> Vec<BackgroundOpStatus> {
@@ -552,8 +556,9 @@ mod tests {
                 Ok(json!({"done":true}))
             })
             .op_id;
-        let status = ops.cancel(&id).unwrap();
-        assert_eq!(status.state, BackgroundOpState::Cancelled);
+        let (status, changed) = ops.cancel(&id).unwrap();
+        assert!(changed);
+        assert_eq!(status.state, BackgroundOpState::CancelRequested);
         assert!(status.finished_ms.is_none());
         for _ in 0..MAX_RETAINED_OPS {
             ops.spawn("short", |_| Ok(Value::Null));

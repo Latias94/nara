@@ -275,25 +275,65 @@ pub(super) fn control(project: &Path, options: args::SessionOptions) -> Outcome 
     if bytes.len() > CONTROL_LIMIT {
         return Err("session request too large".into());
     }
-    nara_core::vfs::write_atomic(&path, &bytes)?;
+    let mut stage = RequestStage::Unpublished;
+    let mutating = is_mutation(action, &options.arguments);
+    let dir = SafeDir::open_canonical_root(&layout.session_dir())?;
+    if let Err(e) = stage.publish(&dir, &bytes, || dir.sync_entries()) {
+        return Ok(stage.failure(action, &nonce, mutating, "nara.session.publish", e));
+    }
+    let limit = if action == "rebuild" {
+        64 * 1024 * 1024
+    } else {
+        REPLY_LIMIT
+    };
     while start.elapsed() < timeout {
-        if let Ok(bytes) = open_and_read_bounded(
-            &response,
-            if action == "rebuild" {
-                64 * 1024 * 1024
-            } else {
-                REPLY_LIMIT
+        if !path.try_exists().unwrap_or(true) {
+            stage = RequestStage::Claimed;
+        }
+        let data = match open_and_read_bounded(&response, limit) {
+            Ok(bytes) => match serde_json::from_slice::<Value>(&bytes) {
+                Ok(data) => Some(data),
+                Err(e) => {
+                    return Ok(stage.failure(
+                        action,
+                        &nonce,
+                        mutating,
+                        "nara.session.reply_decode",
+                        e,
+                    ));
+                }
             },
-        ) && let Ok(data) = serde_json::from_slice::<Value>(&bytes)
+            Err(e) if e.kind() == io::ErrorKind::NotFound => None,
+            Err(e) => {
+                return Ok(stage.failure(action, &nonce, mutating, "nara.session.transport", e));
+            }
+        };
+        if let Some(data) = data
             && data["nonce"] == nonce
             && data["session_epoch"] == epoch
         {
             let mut report =
                 Report::new(data.get("result").cloned().unwrap_or_else(|| data.clone()));
             if action == "rebuild" && data.get("result").is_some() {
-                return Report::from_output(&data["result"]);
+                return Report::from_output(&data["result"]).or_else(|e| {
+                    Ok(stage.failure(action, &nonce, mutating, "nara.session.reply_decode", e))
+                });
+            }
+            if data["outcome_unknown"] != true {
+                stage = RequestStage::Replied;
             }
             if let Some(message) = data["error"].as_str() {
+                if data["tool"] == true && data.get("result").is_none() {
+                    return Ok(stage.failure(
+                        action,
+                        &nonce,
+                        mutating,
+                        data["error_code"]
+                            .as_str()
+                            .unwrap_or("nara.session.transport"),
+                        message,
+                    ));
+                }
                 let code = data["error_code"]
                     .as_str()
                     .unwrap_or("nara.session.rejected");
@@ -310,24 +350,68 @@ pub(super) fn control(project: &Path, options: args::SessionOptions) -> Outcome 
         }
         thread::sleep(Duration::from_millis(25));
     }
-    Ok(timeout_report(&path, action, &nonce))
+    Ok(timeout_report(&path, action, &nonce, mutating))
 }
 
-fn timeout_report(path: &Path, action: &str, nonce: &str) -> Report {
-    // While we still own the client lock this can only withdraw our own request.
-    // Once claimed, an in-flight mutation may already have taken effect.
-    let withdrawn = fs::remove_file(path).is_ok();
-    let mut report = Report::error(
-        FailureKind::Tool,
-        "nara.session.timeout",
-        if withdrawn {
-            "Request timed out before dispatch and was withdrawn"
-        } else {
-            "No supervisor reply. The request outcome is unknown. Check session state before retrying."
-        },
-    );
-    report.data = json!({"action":action, "nonce":nonce, "outcome_unknown":!withdrawn});
-    report
+fn is_mutation(action: &str, args: &Value) -> bool {
+    match action {
+        "observe" | "sync" => false,
+        "patch" => args["op"] != "lookup_op",
+        "checkpoint" => args["op"] != "capabilities",
+        _ => true,
+    }
+}
+
+#[derive(Clone, Copy)]
+enum RequestStage {
+    Unpublished,
+    Published,
+    Claimed,
+    Replied,
+}
+impl RequestStage {
+    fn publish(
+        &mut self,
+        dir: &SafeDir,
+        bytes: &[u8],
+        sync: impl FnOnce() -> io::Result<()>,
+    ) -> io::Result<()> {
+        use std::io::Write;
+        let mut staged = dir.stage_file(false)?;
+        staged.file().write_all(bytes)?;
+        staged.file().sync_all()?;
+        staged.publish(ProjectWorkspaceLayout::SESSION_REQUEST_FILE, true)?;
+        *self = Self::Published;
+        sync()
+    }
+    fn failure(
+        self,
+        action: &str,
+        nonce: &str,
+        mutating: bool,
+        code: &str,
+        error: impl std::fmt::Display,
+    ) -> Report {
+        let mut report = Report::error(FailureKind::Tool, code, error.to_string());
+        let unknown = mutating && matches!(self, Self::Published | Self::Claimed);
+        report.data = json!({"action":action,"nonce":nonce,"outcome_unknown":unknown});
+        report
+    }
+}
+fn timeout_report(path: &Path, action: &str, nonce: &str, mutating: bool) -> Report {
+    // Under the client lock only the supervisor can race this withdrawal.
+    let (stage, message) = if fs::remove_file(path).is_ok() {
+        (
+            RequestStage::Unpublished,
+            "Request timed out before dispatch and was withdrawn",
+        )
+    } else {
+        (
+            RequestStage::Claimed,
+            "No supervisor reply. Check session state before retrying.",
+        )
+    };
+    stage.failure(action, nonce, mutating, "nara.session.timeout", message)
 }
 
 fn client_lock(layout: &ProjectWorkspaceLayout<'_>) -> io::Result<fs::File> {
@@ -343,25 +427,28 @@ fn dispatch_request(
     data: &Value,
     status: &mut &'static str,
     deadline: Instant,
+    shutdown: impl Fn() -> bool,
 ) -> Result<Option<Value>, DevSessionError> {
     let action = data["action"].as_str().unwrap_or_default();
     match action {
         "pause" => {
-            session.pause()?;
+            session.set_pause_until(true, deadline, &shutdown)?;
             *status = "paused";
         }
         "resume" => {
-            session.resume()?;
-            *status = "running";
+            *status = if session.set_pause_until(false, deadline, &shutdown)? {
+                "paused"
+            } else {
+                "running"
+            };
         }
         "step" => {
             let ticks = serde_json::from_value(data["ticks"].clone())
                 .map_err(|e| DevSessionError::InvalidSpec(e.to_string()))?;
-            session.step_fixed_with_timeout(
+            session.step_fixed_until(
                 ticks,
-                deadline
-                    .saturating_duration_since(Instant::now())
-                    .min(Duration::from_secs(5)),
+                deadline.min(Instant::now() + Duration::from_secs(5)),
+                &shutdown,
             )?;
         }
         "stop" => {
@@ -369,9 +456,8 @@ fn dispatch_request(
             *status = "stopped";
         }
         "observe" | "run" | "patch" | "sync" | "checkpoint" => {
-            let outcome = session.command_cancellable(action, data["arguments"].clone(), || {
-                Instant::now() >= deadline
-            })?;
+            let outcome =
+                session.command_until(action, data["arguments"].clone(), deadline, shutdown)?;
             return Ok(Some(
                 json!({"result":outcome.value,"ok":outcome.ok,"error_code":outcome.error_code,"error":outcome.message}),
             ));
@@ -410,6 +496,7 @@ fn handle_request(
     rebuild: impl FnOnce(&mut CandidateRebuildCoordinator, Value, Instant) -> Result<Value, String>,
     status: &mut &'static str,
     publish: impl Fn(&str, &DevSession) -> Value,
+    shutdown: impl Fn() -> bool,
 ) -> io::Result<Option<Value>> {
     // Atomically compete with client withdrawal. Reading then unlinking the shared
     // path could otherwise consume the next client's request after a timeout.
@@ -456,7 +543,7 @@ fn handle_request(
         }
     } else {
         let session = owner.active();
-        match dispatch_request(session, &data, status, deadline) {
+        match dispatch_request(session, &data, status, deadline, shutdown) {
             Ok(Some(payload)) => payload,
             Ok(None) => publish(status, session),
             Err(DevSessionError::RuntimeRejected { code, message }) => {
@@ -465,11 +552,16 @@ fn handle_request(
             Err(DevSessionError::Rejected(reason)) => {
                 json!({"error":reason, "error_code":"nara.session.rejected"})
             }
-            Err(DevSessionError::ControlTimedOut | DevSessionError::Cancelled) => {
-                json!({"error":"Session request timed out. Check runtime state before retrying.",
-                    "error_code":"nara.session.timeout", "tool":true, "outcome_unknown":true})
+            Err(DevSessionError::Cancelled) => {
+                json!({"error":"Session request cancelled.","error_code":"nara.session.cancelled","tool":true,"outcome_unknown":session.outcome_unknown()})
             }
-            Err(e) => json!({"error":e.to_string(),"tool":true}),
+            Err(DevSessionError::ControlTimedOut) => {
+                json!({"error":"Session request timed out. Check runtime state before retrying.",
+                    "error_code":"nara.session.timeout", "tool":true, "outcome_unknown":session.outcome_unknown()})
+            }
+            Err(e) => {
+                json!({"error":e.to_string(),"tool":true, "outcome_unknown":session.outcome_unknown()})
+            }
         }
     };
     reply["nonce"] = nonce.into();
@@ -490,7 +582,7 @@ fn supervise(
     let layout = ProjectWorkspaceLayout::new(project);
     SafeDir::open_root(project)?.ensure_nested_dir(ProjectWorkspaceLayout::SESSION_COMPONENTS)?;
     let guard = client_lock(&layout)?;
-    guard.lock()?;
+    nara_core::vfs::lock_file_exclusive_with_timeout(&guard, spec.startup_timeout, &stop)?;
     let owner = fs::OpenOptions::new()
         .write(true)
         .create(true)
@@ -528,7 +620,8 @@ fn supervise(
         );
         data
     };
-    let mut coordinator = CandidateRebuildCoordinator::start(spec, spool.clone())?;
+    let mut coordinator =
+        CandidateRebuildCoordinator::start_cancellable(spec, spool.clone(), &stop)?;
     let mut status = "running";
     publish(status, coordinator.active());
     let mut last_poll = Instant::now();
@@ -554,6 +647,7 @@ fn supervise(
                 },
                 &mut status,
                 publish,
+                &stop,
             )?;
             let _ = coordinator.active().drain_events(&spool);
             if status == "stopped" {
@@ -562,7 +656,11 @@ fn supervise(
             }
         }
         if last_poll.elapsed() > Duration::from_secs(1) {
-            match coordinator.active().readiness() {
+            match coordinator
+                .active()
+                .readiness_until(Instant::now() + Duration::from_secs(5), &stop)
+            {
+                Err(DevSessionError::Cancelled) => break,
                 Ok(_) => {}
                 Err(DevSessionError::ExitedEarly(exit)) if exit.success() => break,
                 Err(e) => return Err(e.into()),
@@ -727,15 +825,18 @@ pub(super) fn resumable(
     };
     let mut launch = DevLaunchConfig::new(DevLaunchMode::Headless);
     launch.initially_paused = true;
-    let mut session = DevSession::spawn(DevSessionSpec {
-        working_dir: std::path::absolute(project)?,
-        executable,
-        launch,
-        args: options.arguments,
-        extra_env: vec![],
-        startup_timeout: Duration::from_secs(30),
-    })?;
-    session.acquire_mutation_lease("nara-replay")?;
+    let mut session = DevSession::spawn_supervised(
+        DevSessionSpec {
+            working_dir: std::path::absolute(project)?,
+            executable,
+            launch,
+            args: options.arguments,
+            extra_env: vec![],
+            startup_timeout: Duration::from_secs(30),
+        },
+        "nara-replay",
+        || interrupted.load(Ordering::Acquire),
+    )?;
     let count = flags.continue_ticks.unwrap_or(1);
     let target = recording.last_tick();
     let mut stop = || interrupted.load(Ordering::Relaxed);
@@ -766,7 +867,7 @@ pub(super) fn resumable(
         }
     };
     if count > 1 {
-        let epoch = session.observe_state()?.stamp.session_epoch;
+        let epoch = session.observe_state_cancellable(stop)?.stamp.session_epoch;
         for i in 2..=count {
             data["final_state_digest"] = nara_project::dev_session::replay::continue_tick(
                 &mut session,
@@ -944,17 +1045,60 @@ mod tests {
     }
 
     #[test]
+    fn published_but_unsynced_mutation_has_an_unknown_outcome() {
+        let tmp = tempfile::tempdir().unwrap();
+        let dir = SafeDir::open_canonical_root(tmp.path()).unwrap();
+        let mut stage = RequestStage::Unpublished;
+        let err = stage
+            .publish(&dir, b"request", || Err(io::Error::other("sync failed")))
+            .unwrap_err();
+        assert_eq!(
+            fs::read(
+                tmp.path()
+                    .join(ProjectWorkspaceLayout::SESSION_REQUEST_FILE)
+            )
+            .unwrap(),
+            b"request"
+        );
+        let report = stage.failure("step", "test", true, "nara.session.publish", err);
+        assert_eq!(report.data["nonce"], "test");
+        assert_eq!(report.data["outcome_unknown"], true);
+    }
+    #[test]
+    fn malformed_reply_after_publication_returns_the_request_nonce() {
+        let tmp = tempfile::tempdir().unwrap();
+        let layout = ProjectWorkspaceLayout::new(tmp.path());
+        fs::create_dir_all(layout.session_dir()).unwrap();
+        let owner = fs::File::create(layout.session_lock()).unwrap();
+        owner.lock().unwrap();
+        fs::write(layout.session_state(), br#"{"session_epoch":"epoch"}"#).unwrap();
+        fs::write(layout.session_reply(), b"{").unwrap();
+        let report = control(
+            tmp.path(),
+            args::SessionOptions {
+                action: "step".into(),
+                ..Default::default()
+            },
+        )
+        .unwrap();
+        let published: Value =
+            serde_json::from_slice(&fs::read(layout.session_request()).unwrap()).unwrap();
+        assert_eq!(report.data["nonce"], published["nonce"]);
+        assert_eq!(report.data["outcome_unknown"], true);
+        assert_eq!(report.diagnostics[0].code, "nara.session.reply_decode");
+    }
+    #[test]
     fn timeout_withdraws_queued_mutations_but_cannot_confirm_claimed_ones() {
         let tmp = tempfile::tempdir().unwrap();
         let request = tmp
             .path()
             .join(ProjectWorkspaceLayout::SESSION_REQUEST_FILE);
         fs::write(&request, b"queued").unwrap();
-        let queued = timeout_report(&request, "stop", "first");
+        let queued = timeout_report(&request, "stop", "first", true);
         assert_eq!(queued.data["outcome_unknown"], false);
         assert!(!request.exists());
 
-        let claimed = timeout_report(&request, "patch", "second");
+        let claimed = timeout_report(&request, "patch", "second", true);
         assert_eq!(claimed.data["outcome_unknown"], true);
         assert_eq!(claimed.diagnostics[0].code, "nara.session.timeout");
     }

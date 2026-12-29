@@ -7,7 +7,11 @@ use nara_dev_protocol::{
     session_rpc::*,
 };
 use serde_json::{Value, json};
-use std::{collections::VecDeque, io, time::Duration};
+use std::{
+    collections::VecDeque,
+    io,
+    time::{Duration, Instant},
+};
 
 const EVENT_CAPACITY: usize = 256;
 const RUN_TIMEOUT: Duration = Duration::from_secs(60);
@@ -79,7 +83,7 @@ impl DevSession {
         };
         match self.rpc(
             SessionRpcRequest::Observe(request),
-            Duration::from_millis(150),
+            Instant::now() + Duration::from_millis(150),
             || false,
         )? {
             SessionRpcResponse::Observe(response) => Ok(response),
@@ -91,30 +95,42 @@ impl DevSession {
         self.observe_state_cancellable(|| false)
     }
 
-    pub(crate) fn observe_state_cancellable(
+    pub fn observe_state_cancellable(
         &mut self,
         cancel: impl Fn() -> bool,
     ) -> Result<ObserveResponse, DevSessionError> {
-        self.observe_cancellable(
+        self.observe_state_until(Instant::now() + CONTROL_TIMEOUT, cancel)
+    }
+    pub(crate) fn observe_state_until(
+        &mut self,
+        deadline: Instant,
+        cancel: impl Fn() -> bool,
+    ) -> Result<ObserveResponse, DevSessionError> {
+        self.observe_until(
             ObserveRequest {
                 view: ObserveView::Status,
                 filter: ObserveFilter::default(),
                 fence: None,
                 max_bytes: None,
             },
+            deadline,
             cancel,
         )
     }
 
-    fn lease(&mut self, cancel: &impl Fn() -> bool) -> Result<u64, DevSessionError> {
-        self.reconcile_cancellable(CONTROL_TIMEOUT, cancel)?;
+    fn lease(
+        &mut self,
+        deadline: Instant,
+        cancel: &impl Fn() -> bool,
+    ) -> Result<u64, DevSessionError> {
+        self.reconcile_cancellable(deadline, cancel)?;
         self.lease_id.ok_or(DevSessionError::LeaseRequired)
     }
 
     fn rpc(
         &mut self,
         request: SessionRpcRequest,
-        timeout: Duration,
+        deadline: Instant,
         cancel: impl Fn() -> bool,
     ) -> Result<SessionRpcResponse, DevSessionError> {
         use SessionRpcRequest as Q;
@@ -135,7 +151,7 @@ impl DevSession {
         };
         let frame = wire::encode_request(&request)
             .map_err(|e| DevSessionError::InvalidSpec(e.to_string()))?;
-        self.exchange(frame, policy, timeout, cancel, |session, seq| {
+        self.exchange(frame, policy, deadline, cancel, |session, seq| {
             session.receive(None, Some(seq))?;
             let Some(reply) = session.inbox.reply.take() else {
                 return Ok(None);
@@ -163,10 +179,18 @@ impl DevSession {
         self.observe_cancellable(request, || false)
     }
 
-    /// Cancellation retires the session, including any outstanding runtime work.
+    /// Late replies to cancelled observations are ignored by sequence number.
     pub fn observe_cancellable(
         &mut self,
         request: ObserveRequest,
+        cancel: impl Fn() -> bool,
+    ) -> Result<ObserveResponse, DevSessionError> {
+        self.observe_until(request, Instant::now() + CONTROL_TIMEOUT, cancel)
+    }
+    fn observe_until(
+        &mut self,
+        request: ObserveRequest,
+        deadline: Instant,
         cancel: impl Fn() -> bool,
     ) -> Result<ObserveResponse, DevSessionError> {
         let protected = request.filter.causal.is_some()
@@ -178,7 +202,7 @@ impl DevSession {
                     | ObserveView::Status
                     | ObserveView::Snapshot
             );
-        match self.rpc(SessionRpcRequest::Observe(request), CONTROL_TIMEOUT, cancel)? {
+        match self.rpc(SessionRpcRequest::Observe(request), deadline, cancel)? {
             SessionRpcResponse::Observe(mut response) => {
                 if response.view == ObserveView::Perf {
                     project_perf(&mut response.data);
@@ -200,7 +224,7 @@ impl DevSession {
         op: RunOp,
         cancel: impl Fn() -> bool,
     ) -> Result<RunResponse, DevSessionError> {
-        self.run_with_timeout(op, RUN_TIMEOUT, cancel)
+        self.run_until(op, Instant::now() + RUN_TIMEOUT, cancel)
     }
 
     pub fn run_op_with_timeout(
@@ -208,19 +232,19 @@ impl DevSession {
         op: RunOp,
         timeout: Duration,
     ) -> Result<RunResponse, DevSessionError> {
-        self.run_with_timeout(op, timeout, || false)
+        self.run_until(op, super::deadline_after(timeout)?, || false)
     }
 
-    fn run_with_timeout(
+    fn run_until(
         &mut self,
         op: RunOp,
-        timeout: Duration,
+        deadline: Instant,
         cancel: impl Fn() -> bool,
     ) -> Result<RunResponse, DevSessionError> {
-        let lease_id = self.lease(&cancel)?;
+        let lease_id = self.lease(deadline, &cancel)?;
         match self.rpc(
             SessionRpcRequest::Run(RunRequest { lease_id, op }),
-            timeout,
+            deadline,
             cancel,
         )? {
             SessionRpcResponse::Run(response) => Ok(response),
@@ -237,10 +261,18 @@ impl DevSession {
         op: PatchOp,
         cancel: impl Fn() -> bool,
     ) -> Result<PatchResponse, DevSessionError> {
-        let lease_id = self.lease(&cancel)?;
+        self.patch_until(op, Instant::now() + CONTROL_TIMEOUT, cancel)
+    }
+    fn patch_until(
+        &mut self,
+        op: PatchOp,
+        deadline: Instant,
+        cancel: impl Fn() -> bool,
+    ) -> Result<PatchResponse, DevSessionError> {
+        let lease_id = self.lease(deadline, &cancel)?;
         match self.rpc(
             SessionRpcRequest::Patch(PatchRequest { lease_id, op }),
-            CONTROL_TIMEOUT,
+            deadline,
             cancel,
         )? {
             SessionRpcResponse::Patch(response) => Ok(response),
@@ -264,7 +296,23 @@ impl DevSession {
         timeout: Duration,
         cancel: impl Fn() -> bool,
     ) -> Result<ReloadSyncReceipt, DevSessionError> {
-        let lease_id = self.lease(&cancel)?;
+        self.sync_until(
+            target_stage,
+            paths,
+            timeout,
+            super::deadline_after(timeout.saturating_add(CONTROL_TIMEOUT))?,
+            cancel,
+        )
+    }
+    fn sync_until(
+        &mut self,
+        target_stage: ReloadSyncStage,
+        paths: Vec<String>,
+        timeout: Duration,
+        deadline: Instant,
+        cancel: impl Fn() -> bool,
+    ) -> Result<ReloadSyncReceipt, DevSessionError> {
+        let lease_id = self.lease(deadline, &cancel)?;
         let timeout_ms = Some(timeout.as_millis().try_into().map_err(|_| {
             DevSessionError::InvalidSpec("timeout exceeds u64 milliseconds".into())
         })?);
@@ -275,11 +323,7 @@ impl DevSession {
             timeout_ms,
         };
         // Give a runtime timeout receipt time to reach the client.
-        match self.rpc(
-            SessionRpcRequest::Sync(req),
-            timeout.saturating_add(CONTROL_TIMEOUT),
-            cancel,
-        )? {
+        match self.rpc(SessionRpcRequest::Sync(req), deadline, cancel)? {
             SessionRpcResponse::Sync(response) => Ok(response),
             _ => Err(wrong_reply()),
         }
@@ -294,14 +338,22 @@ impl DevSession {
         op: CheckpointOp,
         cancel: impl Fn() -> bool,
     ) -> Result<CheckpointResponse, DevSessionError> {
+        self.checkpoint_until(op, Instant::now() + CONTROL_TIMEOUT, cancel)
+    }
+    fn checkpoint_until(
+        &mut self,
+        op: CheckpointOp,
+        deadline: Instant,
+        cancel: impl Fn() -> bool,
+    ) -> Result<CheckpointResponse, DevSessionError> {
         let lease_id = if op == CheckpointOp::Capabilities {
             None
         } else {
-            Some(self.lease(&cancel)?)
+            Some(self.lease(deadline, &cancel)?)
         };
         match self.rpc(
             SessionRpcRequest::Checkpoint(CheckpointRequest { lease_id, op }),
-            CONTROL_TIMEOUT,
+            deadline,
             cancel,
         )? {
             SessionRpcResponse::Checkpoint(response) => Ok(response),
@@ -528,21 +580,56 @@ impl DevSession {
         args: Value,
         cancel: impl Fn() -> bool,
     ) -> Result<CommandOutcome, DevSessionError> {
+        self.dispatch_command(method, args, None, cancel)
+    }
+    /// Share one absolute cutoff across lease reconciliation, submission and receipt.
+    pub fn command_until(
+        &mut self,
+        method: &str,
+        args: Value,
+        deadline: Instant,
+        cancel: impl Fn() -> bool,
+    ) -> Result<CommandOutcome, DevSessionError> {
+        self.dispatch_command(method, args, Some(deadline), cancel)
+    }
+    fn dispatch_command(
+        &mut self,
+        method: &str,
+        args: Value,
+        end: Option<Instant>,
+        cancel: impl Fn() -> bool,
+    ) -> Result<CommandOutcome, DevSessionError> {
+        let limit = |duration| {
+            super::deadline_after(duration)
+                .map(|local| end.map_or(local, |external| local.min(external)))
+        };
         let response = match parse(method, args)? {
-            Command::Observe(req) => {
-                SessionRpcResponse::Observe(self.observe_cancellable(*req, cancel)?)
-            }
-            Command::Run(op) => SessionRpcResponse::Run(self.run_op_cancellable(op, cancel)?),
-            Command::Patch(op) => SessionRpcResponse::Patch(self.patch_cancellable(op, cancel)?),
-            Command::Sync(req) => SessionRpcResponse::Sync(self.sync_cancellable(
-                req.stage,
-                req.paths,
-                Duration::from_millis(req.timeout_ms.unwrap_or(5000)),
+            Command::Observe(req) => SessionRpcResponse::Observe(self.observe_until(
+                *req,
+                limit(CONTROL_TIMEOUT)?,
                 cancel,
             )?),
-            Command::Checkpoint(op) => {
-                SessionRpcResponse::Checkpoint(self.checkpoint_cancellable(op, cancel)?)
+            Command::Run(op) => {
+                SessionRpcResponse::Run(self.run_until(op, limit(RUN_TIMEOUT)?, cancel)?)
             }
+            Command::Patch(op) => {
+                SessionRpcResponse::Patch(self.patch_until(op, limit(CONTROL_TIMEOUT)?, cancel)?)
+            }
+            Command::Sync(req) => {
+                let timeout = Duration::from_millis(req.timeout_ms.unwrap_or(5000));
+                SessionRpcResponse::Sync(self.sync_until(
+                    req.stage,
+                    req.paths,
+                    timeout,
+                    limit(timeout.saturating_add(CONTROL_TIMEOUT))?,
+                    cancel,
+                )?)
+            }
+            Command::Checkpoint(op) => SessionRpcResponse::Checkpoint(self.checkpoint_until(
+                op,
+                limit(CONTROL_TIMEOUT)?,
+                cancel,
+            )?),
         };
         Ok(classify_response(&response))
     }
