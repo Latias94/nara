@@ -171,3 +171,6 @@ fn test_resolve() {
     assert!((b - 22_653.79).abs() < 2.0, "{b}");
     assert_eq!(a, 1.0);
 }
+
+#[path = "pipelined.rs"]
+mod pipelined;

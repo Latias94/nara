@@ -1,6 +1,10 @@
 use crate::Material3dOptions;
 use std::{
-    sync::mpsc::{Sender, channel},
+    future::poll_fn,
+    sync::{
+        atomic::{AtomicBool, Ordering},
+        mpsc::{Sender, channel},
+    },
     task::{Wake, Waker},
     time::{Duration, Instant},
 };
@@ -478,7 +482,6 @@ fn incremental_stock_prewarm_populates_the_same_frame_draw_cache() {
 #[ignore = "requires a native WGPU adapter"]
 fn prewarm_missing_replay_blocks_custom_promotion_until_validation_and_live_mrt_are_complete() {
     use crate::gpu::reflectance::SurfaceReplay;
-    use std::{cell::Cell, future::poll_fn, rc::Rc};
     let gpu = request_gpu();
     let shader = compiled_shader();
     let mut pipelines = Pipelines::new(&gpu, None);
@@ -497,10 +500,10 @@ fn prewarm_missing_replay_blocks_custom_promotion_until_validation_and_live_mrt_
             .mrt_variants()
             .all(|pass| active.passes.contains_key(&pass))
     );
-    let ready = Rc::new(Cell::new(false));
+    let ready = Arc::new(AtomicBool::new(false));
     let gate = ready.clone();
     pipelines.test_validation = Some(Box::pin(poll_fn(move |_| {
-        if gate.get() {
+        if gate.load(Ordering::Relaxed) {
             Poll::Ready(Ok(()))
         } else {
             Poll::Pending
@@ -521,7 +524,7 @@ fn prewarm_missing_replay_blocks_custom_promotion_until_validation_and_live_mrt_
             .is_pending()
     );
     assert_eq!(pipelines.stats.replay_missing_keys, 2);
-    ready.set(true);
+    ready.store(true, Ordering::Relaxed);
     pipelines.poll_groups(3);
     let Poll::Ready(Ok(next)) =
         pipelines.material_group(GroupShader::Live(&shader), &passes, Some(&active), 3)
@@ -593,20 +596,19 @@ fn stock_row() -> PsoManifestEntry {
 #[test]
 #[ignore = "requires a native WGPU adapter"]
 fn prewarm_resource_fallback_waits_for_stock_validation_and_never_publishes_rejection() {
-    use std::{cell::Cell, future::poll_fn, rc::Rc};
     let gpu = request_gpu();
     let mut pass = crate::Gpu3dPass::default();
     pass.set_pso_manifest_with_shaders(PsoManifest::new([]).unwrap(), []);
     pass.step_startup_prewarm(&gpu, None).unwrap();
     let key = MaterialPipelineKey::stock(MaterialLayoutTier::LeanPbr, true, false)
         .physical(mesh_variant(wgpu::TextureFormat::Rgba16Float, false));
-    let ready = Rc::new(Cell::new(false));
+    let ready = Arc::new(AtomicBool::new(false));
     let release = ready.clone();
     pass.device_data(&gpu)
         .unwrap()
         .pipelines
         .test_stock_validation = Some(Box::pin(poll_fn(move |_| {
-        if release.get() {
+        if release.load(Ordering::Relaxed) {
             Poll::Ready(Err(WgpuRenderError::Validation("rejected fallback".into())))
         } else {
             Poll::Pending
@@ -624,7 +626,7 @@ fn prewarm_resource_fallback_waits_for_stock_validation_and_never_publishes_reje
             .is_resident(&key, 0)
     );
     assert_eq!(pass.startup_prewarm_report().unwrap().validating, 1);
-    ready.set(true);
+    ready.store(true, Ordering::Relaxed);
     pass.frame += 1;
     assert!(matches!(
         pass.prepare_fallbacks(&gpu, HashSet::from([key.clone()])),

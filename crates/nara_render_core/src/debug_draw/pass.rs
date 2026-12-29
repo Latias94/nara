@@ -36,6 +36,8 @@ pub(super) struct ViewDraw {
 #[derive(Default)]
 pub struct DebugDrawPass {
     prepared_for: Option<FrozenDebugDrawFrame>,
+    // A pipelined submission can prepare several targets before the first draw.
+    queued: Vec<FrozenDebugDrawFrame>,
     pub(super) vertices: Vec<Vertex>,
     pub(super) draws: Vec<ViewDraw>,
     device: Option<wgpu::Device>,
@@ -52,12 +54,37 @@ impl DebugDrawPass {
 }
 
 impl RenderPass for DebugDrawPass {
+    #[cfg(not(target_family = "wasm"))]
+    fn pipelined_transfer(&self) -> Option<crate::gpu::post_process::RenderPassTransfer> {
+        Some(|pass| {
+            let pass: Box<dyn std::any::Any> = pass;
+            pass.downcast::<Self>().expect("registered pass type")
+        })
+    }
+
+    fn begin_frame(&mut self) {
+        self.queued.clear();
+    }
+
+    #[cfg(not(target_family = "wasm"))]
+    fn freeze(&mut self, world: &World, frame: &RenderFramePacket) {
+        let epoch = frame.gpu_epoch().map_or(0, |epoch| epoch.get());
+        self.queued
+            .push(DebugDrawSnapshot::extract(world, frame, epoch));
+    }
+
     fn prepare(&mut self, world: &World, frame: &RenderFramePacket) {
         let epoch = frame.gpu_epoch().map_or(0, |epoch| epoch.get());
         self.prepare_frozen(DebugDrawSnapshot::extract(world, frame, epoch));
     }
 
     fn execute(&mut self, context: &mut RenderPassContext<'_>) -> Result<(), WgpuRenderError> {
+        if let Some(index) = self.queued.iter().position(|frozen| {
+            frozen.snapshot().frame.logical_target() == context.frame.logical_target()
+        }) {
+            let frozen = self.queued.swap_remove(index);
+            self.prepare_frozen(frozen);
+        }
         if !self
             .prepared_for
             .take()

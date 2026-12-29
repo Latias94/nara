@@ -642,7 +642,7 @@ fn parallel_threshold_and_mode_are_sampled_per_submission() {
                 status.fallback_reason,
                 match mode {
                     RenderThreadingMode::Pipelined =>
-                        Some(RenderThreadingFallback::RenderThreadUnavailable),
+                        Some(RenderThreadingFallback::MainThreadPassRequired),
                     RenderThreadingMode::SameFrameParallel if draws < 16 =>
                         Some(RenderThreadingFallback::BelowParallelThreshold),
                     _ => None,

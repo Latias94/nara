@@ -8,6 +8,9 @@ use std::{
     task::{Context, Poll, Wake, Waker},
 };
 
+#[cfg(not(target_family = "wasm"))]
+pub type PipelineScope = Pin<Box<dyn Future<Output = Result<(), WgpuRenderError>> + Send>>;
+#[cfg(target_family = "wasm")]
 pub type PipelineScope = Pin<Box<dyn Future<Output = Result<(), WgpuRenderError>>>>;
 /// Future wakeups make a scope pollable even when completion occurs in its first frame.
 #[derive(Default)]

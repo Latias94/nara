@@ -32,7 +32,9 @@ use nara_render_core::{
     gpu::{GpuScopeKind, SubmissionTicket},
     graph::PassId,
 };
-use nara_render_settings::{RenderThreadingConfig, RenderThreadingMode, RenderThreadingStatus};
+pub use nara_render_settings::{
+    RenderThreadingConfig, RenderThreadingFallback, RenderThreadingMode, RenderThreadingStatus,
+};
 use nara_window::Window;
 #[cfg(feature = "timestamp-support")]
 use std::collections::BTreeMap;

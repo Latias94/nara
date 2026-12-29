@@ -143,6 +143,8 @@ impl Renderer {
                 "frame requires main thread",
             )));
         }
+        // View extraction (including begin_frame and extract) ran during planning,
+        // before surface acquisition. Freeze only the admitted recording inputs here.
         self.passes.begin_overlays();
         for ((input, _), plan) in job.jobs.iter().zip(&job.active_plans) {
             if let TargetPlan::Producer(_) = plan {
@@ -153,7 +155,8 @@ impl Renderer {
                 }
                 continue;
             }
-            self.passes.prepare(world, input.packet());
+            self.passes
+                .for_each_overlay(input.packet(), |pass| pass.freeze(world, input.packet()));
             if let Some(graph) = plan.graph() {
                 for pass in graph.graph.passes() {
                     if let FrameNode::Effect {
@@ -1056,8 +1059,7 @@ impl Renderer {
                         pipelined_depth: 1,
                         fallback_reason: None,
                     }
-                } else if prepare_overlays
-                    && requested == RenderThreadingMode::Pipelined
+                } else if requested == RenderThreadingMode::Pipelined
                     && !cfg!(target_family = "wasm")
                     && !self.passes.supports_pipelined_execution()
                 {

@@ -13,7 +13,7 @@ use nara_render_core::{
         BindGroupKind, BindingCache, ColorGradingSettings, FxaaSettings, GpuAllocationId,
         GraphPass, LutDomain, PooledTextureDescriptor, PostProcessInvocation, PostProcessPass,
         PostProcessViewScope, RenderPassContext, WgpuRenderError, bind_group_with_kind, binding,
-        post_process::{FullscreenPipeline, HDR_SCENE_FORMAT, buffer_layout},
+        post_process::{FullscreenPipeline, HDR_SCENE_FORMAT, PreparedViews, buffer_layout},
         sampler_layout_entry, texture_layout_entry,
     },
 };
@@ -52,11 +52,18 @@ fn cameras(
 /// Fast approximate anti-aliasing pass configured by per-camera [`FxaaSettings`].
 #[derive(Default)]
 pub struct Fxaa {
-    settings: FxaaSettings,
+    settings: PreparedViews<FxaaSettings>,
     effect: EffectState,
 }
 
 impl PostProcessPass for Fxaa {
+    #[cfg(not(target_family = "wasm"))]
+    fn pipelined_transfer(
+        &self,
+    ) -> Option<nara_render_core::gpu::post_process::PostProcessPassTransfer> {
+        Some(nara_render_core::gpu::post_process::transfer_post_process::<Self>)
+    }
+
     fn overwrites_viewport(&self) -> bool {
         true
     }
@@ -72,20 +79,22 @@ impl PostProcessPass for Fxaa {
     }
 
     fn begin_frame(&mut self) {
+        self.settings.clear();
         self.effect.begin_frame();
     }
 
     fn prepare_view(
         &mut self,
         world: &World,
-        _: &RenderFramePacket,
+        frame: &RenderFramePacket,
         invocation: PostProcessInvocation<'_>,
     ) {
-        self.settings = invocation
+        let settings = invocation
             .view
             .and_then(|view| world.get::<FxaaSettings>(view.camera_entity))
             .copied()
             .unwrap_or_default();
+        self.settings.push(frame, invocation, settings);
     }
 
     fn record(
@@ -94,13 +103,14 @@ impl PostProcessPass for Fxaa {
         pass: GraphPass<'_>,
     ) -> Result<(), WgpuRenderError> {
         let source = stock_source(context, pass)?;
+        let settings = self.settings.take(context)?;
         self.effect.record(
             context,
             source,
             Effect::Fxaa([
-                unit(self.settings.edge_threshold).max(0.0001),
-                unit(self.settings.edge_threshold_min).max(0.0001),
-                finite_or(self.settings.max_span_px, 8.0).clamp(1.0, 16.0),
+                unit(settings.edge_threshold).max(0.0001),
+                unit(settings.edge_threshold_min).max(0.0001),
+                finite_or(settings.max_span_px, 8.0).clamp(1.0, 16.0),
                 0.0,
                 0.0,
                 0.0,
@@ -118,11 +128,15 @@ impl PostProcessPass for Fxaa {
 /// Color grading and 3D LUT pass configured by per-camera [`ColorGradingSettings`].
 #[derive(Default)]
 pub struct ColorGrading {
-    settings: ColorGradingSettings,
-    images: [Option<ImageAsset>; 2],
+    prepared: PreparedViews<GradingInput>,
     luts: HashMap<LutKey, (GradingLut, (u64, u64))>,
     lut_use: u64,
     effect: EffectState,
+}
+
+struct GradingInput {
+    settings: ColorGradingSettings,
+    images: [Option<ImageAsset>; 2],
 }
 
 #[derive(Clone, Copy, PartialEq, Eq, Hash)]
@@ -223,14 +237,15 @@ impl ColorGrading {
     fn lut_view(
         &mut self,
         context: &mut RenderPassContext<'_>,
+        input: &GradingInput,
         index: usize,
     ) -> (wgpu::TextureView, f32) {
         let configured = if index == 0 {
-            &self.settings.lut
+            &input.settings.lut
         } else {
-            &self.settings.secondary_lut
+            &input.settings.secondary_lut
         };
-        let image = self.images[index].as_ref().filter(|image| {
+        let image = input.images[index].as_ref().filter(|image| {
             image.extent().width <= context.device.limits().max_texture_dimension_3d
         });
         let lut = configured.as_ref().filter(|_| image.is_some());
@@ -239,7 +254,7 @@ impl ColorGrading {
             None => LutKey::Empty,
             // A standalone LUT supports in-place hot editing. Keep blend sources immutable
             // so multiple cameras and pairs can share their uploads within a submission.
-            Some(_) if self.settings.secondary_lut.is_none() => {
+            Some(_) if input.settings.secondary_lut.is_none() => {
                 LutKey::Editable(side, context.active_view_id())
             }
             Some(image) => LutKey::Resident(side, image.content_hash()),
@@ -256,7 +271,7 @@ impl ColorGrading {
             .entry(key)
             .or_insert_with(|| (GradingLut::new(context, side), (0, 0)));
         *used = (frame, self.lut_use);
-        if let Some(image) = self.images[index].as_ref().filter(|_| has_image) {
+        if let Some(image) = input.images[index].as_ref().filter(|_| has_image) {
             resident.upload(context, image);
         }
         (resident.view.clone(), domain)
@@ -284,6 +299,13 @@ fn grading_settings(
 }
 
 impl PostProcessPass for ColorGrading {
+    #[cfg(not(target_family = "wasm"))]
+    fn pipelined_transfer(
+        &self,
+    ) -> Option<nara_render_core::gpu::post_process::PostProcessPassTransfer> {
+        Some(nara_render_core::gpu::post_process::transfer_post_process::<Self>)
+    }
+
     fn overwrites_viewport(&self) -> bool {
         true
     }
@@ -303,6 +325,7 @@ impl PostProcessPass for ColorGrading {
     }
 
     fn begin_frame(&mut self) {
+        self.prepared.clear();
         self.effect.frame = self.effect.frame.saturating_add(1);
         self.trim_luts(Self::MAX_CACHED_LUTS);
         if let Some(native) = &mut self.effect.native {
@@ -318,12 +341,14 @@ impl PostProcessPass for ColorGrading {
         frame: &RenderFramePacket,
         invocation: PostProcessInvocation<'_>,
     ) {
-        self.settings = invocation
+        let settings = invocation
             .view
             .map(|view| grading_settings(world, frame, view))
             .unwrap_or_default();
-        self.images = [&self.settings.lut, &self.settings.secondary_lut]
+        let images = [&settings.lut, &settings.secondary_lut]
             .map(|lut| Self::resolve_lut_image(world, lut.as_ref()));
+        self.prepared
+            .push(frame, invocation, GradingInput { settings, images });
     }
 
     fn record(
@@ -335,13 +360,14 @@ impl PostProcessPass for ColorGrading {
         if self.effect.uses_another_device(context.device) {
             self.clear_caches();
         }
-        let (primary, primary_domain) = self.lut_view(context, 0);
-        let (secondary, secondary_domain) = if self.images[1].is_some() {
-            self.lut_view(context, 1)
+        let input = self.prepared.take(context)?;
+        let (primary, primary_domain) = self.lut_view(context, &input, 0);
+        let (secondary, secondary_domain) = if input.images[1].is_some() {
+            self.lut_view(context, &input, 1)
         } else {
             (primary.clone(), 0.0)
         };
-        let settings = &self.settings;
+        let settings = &input.settings;
         self.effect.record(
             context,
             source,
@@ -373,6 +399,9 @@ impl PostProcessPass for ColorGrading {
     }
 }
 
+#[cfg(not(target_family = "wasm"))]
+type MaskProvider = dyn Fn(&World, &RenderFramePacket) -> Option<wgpu::TextureView> + Send;
+#[cfg(target_family = "wasm")]
 type MaskProvider = dyn Fn(&World, &RenderFramePacket) -> Option<wgpu::TextureView>;
 
 enum MaskSource {
@@ -388,8 +417,7 @@ enum MaskSource {
 pub struct SelectionOutline {
     source: MaskSource,
     color: [f32; 4],
-    width_px: f32,
-    mask: Option<wgpu::TextureView>,
+    prepared: PreparedViews<(Option<wgpu::TextureView>, f32)>,
     scope: PostProcessViewScope,
     viewports: Vec<[u32; 4]>,
     effect: EffectState,
@@ -402,7 +430,9 @@ impl SelectionOutline {
     /// single-sampled, with a floating-point sample type and `TEXTURE_BINDING` usage.
     pub fn new(
         color: Color,
-        mask: impl Fn(&World, &RenderFramePacket) -> Option<wgpu::TextureView> + 'static,
+        mask: impl Fn(&World, &RenderFramePacket) -> Option<wgpu::TextureView>
+        + nara_render_core::gpu::post_process::MaybeSend
+        + 'static,
     ) -> Self {
         Self::with_source(color, MaskSource::External(Box::new(mask)))
     }
@@ -436,8 +466,7 @@ impl SelectionOutline {
         let mut outline = Self {
             source,
             color: [0.0; 4],
-            width_px: 1.0,
-            mask: None,
+            prepared: PreparedViews::new(),
             scope: PostProcessViewScope::Target,
             viewports: Vec::new(),
             effect: EffectState::default(),
@@ -457,6 +486,13 @@ impl SelectionOutline {
 }
 
 impl PostProcessPass for SelectionOutline {
+    #[cfg(not(target_family = "wasm"))]
+    fn pipelined_transfer(
+        &self,
+    ) -> Option<nara_render_core::gpu::post_process::PostProcessPassTransfer> {
+        Some(nara_render_core::gpu::post_process::transfer_post_process::<Self>)
+    }
+
     fn view_scope(&self, world: &World, frame: &RenderFramePacket) -> PostProcessViewScope {
         if let MaskSource::ColoredView(_, width) = self.source {
             return cameras(frame, |view| {
@@ -517,6 +553,7 @@ impl PostProcessPass for SelectionOutline {
     }
 
     fn begin_frame(&mut self) {
+        self.prepared.clear();
         self.effect.begin_frame();
     }
 
@@ -526,14 +563,17 @@ impl PostProcessPass for SelectionOutline {
         frame: &RenderFramePacket,
         invocation: PostProcessInvocation<'_>,
     ) {
-        if let MaskSource::External(mask) = &self.source {
-            self.mask = mask(world, frame);
-        }
-        if let MaskSource::ColoredView(_, width) = self.source
-            && let Some(view) = invocation.view
-        {
-            self.width_px = finite_or(width(world, view), 1.0).clamp(1.0, 8.0);
-        }
+        let mask = match &self.source {
+            MaskSource::External(provider) => provider(world, frame),
+            _ => None,
+        };
+        let width = match (&self.source, invocation.view) {
+            (MaskSource::ColoredView(_, width), Some(view)) => {
+                finite_or(width(world, view), 1.0).clamp(1.0, 8.0)
+            }
+            _ => 1.0,
+        };
+        self.prepared.push(frame, invocation, (mask, width));
     }
 
     fn record(
@@ -542,8 +582,9 @@ impl PostProcessPass for SelectionOutline {
         pass: GraphPass<'_>,
     ) -> Result<(), WgpuRenderError> {
         let source = stock_source(context, pass)?;
+        let (external, width) = self.prepared.take(context)?;
         let mask = match self.source {
-            MaskSource::External(_) => self.mask.take(),
+            MaskSource::External(_) => external,
             MaskSource::FrameImage(image) => context.frame_image(image).cloned(),
             MaskSource::View(_) | MaskSource::ColoredView(..) => {
                 Some(pass.read(1)?.target.view.clone())
@@ -580,7 +621,7 @@ impl PostProcessPass for SelectionOutline {
                     green,
                     blue,
                     alpha,
-                    self.width_px,
+                    width,
                     f32::from(matches!(self.source, MaskSource::ColoredView(..))),
                     0.0,
                     0.0,
@@ -592,7 +633,7 @@ impl PostProcessPass for SelectionOutline {
 
     fn clear_caches(&mut self) {
         self.effect = EffectState::default();
-        self.mask = None;
+        self.prepared.clear();
     }
 }
 

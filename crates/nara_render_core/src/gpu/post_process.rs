@@ -52,6 +52,15 @@ pub type RenderViewPassTransfer =
 #[cfg(not(target_family = "wasm"))]
 pub type PostProcessPassTransfer = fn(Box<dyn PostProcessPass>) -> Box<dyn PostProcessPass + Send>;
 
+/// Construct a transfer only for a concrete, thread-safe post-process pass.
+#[cfg(not(target_family = "wasm"))]
+pub fn transfer_post_process<T: PostProcessPass + Send>(
+    pass: Box<dyn PostProcessPass>,
+) -> Box<dyn PostProcessPass + Send> {
+    let pass: Box<dyn Any> = pass;
+    pass.downcast::<T>().expect("registered pass type")
+}
+
 /// Pass identifier for the stock color grading pass.
 pub const COLOR_GRADING_PASS: PassId = PassId("nara.color_grading");
 /// Pass identifier for the stock FXAA pass.
@@ -140,6 +149,50 @@ pub struct PostProcessInvocation<'a> {
     pub view: Option<&'a ExtractedView>,
     /// Zero-based position within this effect's invocations for the view or target.
     pub index: usize,
+}
+
+/// Per-submission inputs for effects that run once per target or camera. Pipelining
+/// prepares the entire batch before recording. Busy targets can be skipped, so a
+/// recording must select its own snapshot rather than consume the next in order.
+pub struct PreparedViews<T>(Vec<(RenderTarget, Option<RenderViewId>, T)>);
+
+impl<T> Default for PreparedViews<T> {
+    fn default() -> Self {
+        Self::new()
+    }
+}
+
+impl<T> PreparedViews<T> {
+    pub const fn new() -> Self {
+        Self(Vec::new())
+    }
+
+    pub fn clear(&mut self) {
+        self.0.clear();
+    }
+
+    pub fn push(
+        &mut self,
+        frame: &RenderFramePacket,
+        invocation: PostProcessInvocation<'_>,
+        value: T,
+    ) {
+        self.0
+            .push((frame.logical_target(), invocation.view.map(|v| v.id), value));
+    }
+
+    pub fn take(&mut self, context: &RenderPassContext<'_>) -> Result<T, WgpuRenderError> {
+        let index = self
+            .0
+            .iter()
+            .position(|(target, view, _)| {
+                *target == context.frame.logical_target() && *view == context.active_view_id()
+            })
+            .ok_or(WgpuRenderError::InvalidTarget(
+                "missing prepared post-process view",
+            ))?;
+        Ok(self.0.swap_remove(index).2)
+    }
 }
 
 /// Processes a destination's world color in the ordered post-process graph.
@@ -264,10 +317,12 @@ pub trait PostProcessPass: Any {
     /// Advances recording state once per submission, including skipped targets.
     fn begin_frame(&mut self) {}
 
-    /// Captures data for the active target immediately before each effect invocation.
+    /// Captures data for the active target before each effect invocation.
     fn prepare(&mut self, _world: &World, _frame: &RenderFramePacket) {}
 
     /// Captures settings for the selected camera before encoding its invocation.
+    /// Transferable effects must retain all targets, views and invocation indices
+    /// until recording. The host prepares the whole batch before worker dispatch.
     fn prepare_view(
         &mut self,
         world: &World,
