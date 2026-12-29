@@ -563,10 +563,30 @@ fn process_line(messages: &MessageSink, line: OutputLine) {
     });
 }
 
+#[derive(Default)]
+struct RetirementHandles {
+    pending: Vec<thread::JoinHandle<()>>,
+    joining: usize,
+}
+
+struct JoiningBatch<'a> {
+    handles: &'a Mutex<RetirementHandles>,
+    remaining: std::vec::IntoIter<thread::JoinHandle<()>>,
+    count: usize,
+}
+
+impl Drop for JoiningBatch<'_> {
+    fn drop(&mut self) {
+        let mut handles = self.handles.lock().unwrap_or_else(PoisonError::into_inner);
+        handles.joining -= self.count;
+        handles.pending.extend(self.remaining.by_ref());
+    }
+}
+
 /// Shared by every workspace opened by one editor host.
 #[derive(Clone, Default)]
 pub(crate) struct RetirementTracker {
-    handles: Arc<Mutex<Vec<thread::JoinHandle<()>>>>,
+    handles: Arc<Mutex<RetirementHandles>>,
     draining: Arc<Mutex<Vec<(PathBuf, nara_core::fs::PublishGate)>>>,
 }
 
@@ -620,13 +640,15 @@ impl RetirementTracker {
                 }
             }) {
             Ok(handle) => {
-                if let Err(mpsc::SendError(finish)) = tx.send(Box::new(finish)) {
-                    finish();
-                }
+                // Register before the callback can run or poll the exit barrier.
                 self.handles
                     .lock()
                     .unwrap_or_else(PoisonError::into_inner)
+                    .pending
                     .push(handle);
+                if let Err(mpsc::SendError(finish)) = tx.send(Box::new(finish)) {
+                    finish();
+                }
             }
             Err(error) => {
                 eprintln!("Could not start editor retirement thread: {error}");
@@ -636,16 +658,30 @@ impl RetirementTracker {
     }
 
     pub(crate) fn reap_finished(&self) -> bool {
-        let mut handles = self.handles.lock().unwrap_or_else(PoisonError::into_inner);
-        let mut index = 0;
-        while index < handles.len() {
-            if handles[index].is_finished() {
-                let _ = handles.swap_remove(index).join();
-            } else {
-                index += 1;
+        let finished = {
+            let mut handles = self.handles.lock().unwrap_or_else(PoisonError::into_inner);
+            let finished: Vec<_> = handles
+                .pending
+                .extract_if(.., |h| h.is_finished())
+                .collect();
+            if finished.is_empty() {
+                return handles.pending.is_empty() && handles.joining == 0;
             }
+            handles.joining += finished.len();
+            finished
+        };
+        // Joining and dropping a panic payload can run arbitrary, even reentrant, cleanup.
+        let mut batch = JoiningBatch {
+            handles: &self.handles,
+            count: finished.len(),
+            remaining: finished.into_iter(),
+        };
+        for handle in batch.remaining.by_ref() {
+            let _ = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| drop(handle.join())));
         }
-        handles.is_empty()
+        drop(batch);
+        let handles = self.handles.lock().unwrap_or_else(PoisonError::into_inner);
+        handles.pending.is_empty() && handles.joining == 0
     }
 
     pub(crate) fn wait(&self, timeout: Duration) -> bool {
@@ -676,6 +712,97 @@ fn exit_waits_for_previous_and_current_workspace_retirements() {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    struct PanicCleanup(Option<Box<dyn FnOnce() + Send>>);
+
+    impl Drop for PanicCleanup {
+        fn drop(&mut self) {
+            self.0.take().unwrap()();
+        }
+    }
+
+    #[test]
+    fn panicking_payload_drop_does_not_strand_the_retirement_batch() {
+        let tracker = RetirementTracker::default();
+        let (tx, rx) = mpsc::channel();
+        for i in 0..2 {
+            let tx = tx.clone();
+            tracker.reap(move || {
+                std::panic::panic_any(PanicCleanup(Some(Box::new(move || {
+                    tx.send(i).unwrap();
+                    assert_ne!(i, 0, "secondary panic during payload cleanup");
+                }))));
+            });
+        }
+        let deadline = std::time::Instant::now() + Duration::from_secs(5);
+        while !tracker
+            .handles
+            .lock()
+            .unwrap()
+            .pending
+            .iter()
+            .all(thread::JoinHandle::is_finished)
+        {
+            assert!(std::time::Instant::now() < deadline);
+            thread::yield_now();
+        }
+        assert!(tracker.reap_finished());
+        assert_eq!(rx.try_iter().collect::<Vec<_>>(), [0, 1]);
+        assert!(tracker.wait(Duration::ZERO));
+    }
+
+    #[test]
+    fn retirement_panic_cleanup_can_reenter_and_register_another_job() {
+        let tracker = RetirementTracker::default();
+        let nested = tracker.clone();
+        let (release, gate) = mpsc::channel();
+        let (tx, rx) = mpsc::channel();
+        tracker.reap(move || {
+            std::panic::panic_any(PanicCleanup(Some(Box::new(move || {
+                assert!(nested.handles.try_lock().is_ok());
+                assert!(!nested.reap_finished());
+                nested.reap(move || gate.recv().unwrap());
+                tx.send(()).unwrap();
+            }))));
+        });
+        let deadline = std::time::Instant::now() + Duration::from_secs(5);
+        loop {
+            assert!(!tracker.reap_finished());
+            if rx.try_recv().is_ok() {
+                break;
+            }
+            assert!(std::time::Instant::now() < deadline);
+            thread::yield_now();
+        }
+        assert!(!tracker.wait(Duration::ZERO));
+        release.send(()).unwrap();
+        assert!(tracker.wait(Duration::from_secs(5)));
+    }
+
+    #[test]
+    fn concurrent_retirement_registration_during_join_keeps_exit_barrier_closed() {
+        let tracker = RetirementTracker::default();
+        let timeout = Duration::from_secs(5);
+        let (entered, cleanup) = mpsc::channel();
+        let (release, gate) = mpsc::channel();
+        tracker.reap(move || {
+            std::panic::panic_any(PanicCleanup(Some(Box::new(move || {
+                entered.send(()).unwrap();
+                gate.recv_timeout(timeout).unwrap();
+            }))));
+        });
+        let other = tracker.clone();
+        let waiter = thread::spawn(move || other.wait(timeout));
+        cleanup.recv_timeout(timeout).unwrap();
+        assert!(!tracker.reap_finished());
+        let (finish, job) = mpsc::channel();
+        tracker.reap(move || job.recv_timeout(timeout).unwrap());
+        release.send(()).unwrap();
+        assert!(!tracker.reap_finished());
+        finish.send(()).unwrap();
+        assert!(waiter.join().unwrap());
+        assert!(tracker.reap_finished());
+    }
 
     fn step_sample(session_epoch: u64, sequence: u64) -> nara_editor_core::play::PerfSummaryV2 {
         use nara_telemetry::*;

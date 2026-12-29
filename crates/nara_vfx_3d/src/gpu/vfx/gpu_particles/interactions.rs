@@ -5,6 +5,20 @@ use crate::{
 use nara_ecs::Resource;
 
 pub const MAX_PARTICLE_INTERACTORS: usize = 128;
+
+/// Admission of analytical colliders and attractors in one shared GPU particle capture.
+#[derive(Debug, Default, Clone, Copy, PartialEq, Eq)]
+pub struct ParticleInteractionStats {
+    /// All inputs, including invalid entries and entries beyond the cap.
+    pub submitted: usize,
+    /// Valid records retained for the shader.
+    pub applied: usize,
+    /// Valid inputs excluded by the shared capacity limit.
+    pub dropped: usize,
+    /// Inputs containing a non-finite component.
+    pub invalid: usize,
+}
+
 /// Signed distances in unit-volume coordinates, laid out X-major as binary16.
 /// Replace the immutable samples to publish a different field.
 #[derive(Resource, Clone)]
@@ -23,7 +37,17 @@ pub(super) struct Interactor {
 }
 const _: () = assert!(size_of::<Interactor>() == 64);
 impl Interactor {
-    fn collider(item: Collider) -> Self {
+    fn collider(item: Collider) -> Option<Self> {
+        // Check inputs that clamping or normalization could turn into finite values.
+        match item {
+            Collider::Sphere { radius, .. } | Collider::Capsule { radius, .. }
+                if !radius.is_finite() =>
+            {
+                return None;
+            }
+            Collider::Plane { normal, .. } if !normal.is_finite() => return None,
+            _ => {}
+        }
         let (kind, a, b) = match item {
             Collider::Sphere { center, radius } => {
                 (0, center.extend(nonnegative(radius)), Vec3::ZERO)
@@ -37,14 +61,19 @@ impl Interactor {
             } => (2, center.extend(0.), half_extents.abs()),
             Collider::Capsule { start, end, radius } => (3, start.extend(nonnegative(radius)), end),
         };
-        Self {
+        (a.is_finite() && b.is_finite()).then_some(Self {
             a: a.to_array(),
             b: b.extend(0.).to_array(),
             kind: [kind, 0, 0, 0],
             ..Self::zeroed()
-        }
+        })
     }
-    fn attractor(item: Attractor) -> Self {
+    fn attractor(item: Attractor) -> Option<Self> {
+        match item {
+            Attractor::Directional { direction, .. } if !direction.is_finite() => return None,
+            Attractor::Vortex { axis, .. } if !axis.is_finite() => return None,
+            _ => {}
+        }
         let (kind, a, b, strength) = match item {
             Attractor::Point {
                 position,
@@ -72,12 +101,12 @@ impl Interactor {
                 strength,
             ),
         };
-        Self {
+        (a.is_finite() && b.is_finite() && strength.is_finite()).then_some(Self {
             a: a.to_array(),
             b: b.extend(strength).to_array(),
             kind: [kind, 0, 0, 0],
             ..Self::zeroed()
-        }
+        })
     }
 }
 #[derive(Default)]
@@ -88,36 +117,39 @@ pub(super) struct Snapshot {
     pub sdf: Option<StaticSdfVolume3d>,
 }
 impl Snapshot {
-    pub fn capture(&mut self, w: &World) {
+    pub fn capture(&mut self, w: &World) -> ParticleInteractionStats {
         self.sdf = w.get_resource::<StaticSdfVolume3d>().cloned();
         self.owners.clear();
         self.owners.extend(self.query.iter(w).map(|r| r.0));
         self.owners.sort_unstable();
         self.records.clear();
+        let mut stats = ParticleInteractionStats::default();
+        // Shared simulation order is entity, then colliders, then attractors.
+        // Continue validation past the cap so invalid and dropped stay disjoint.
         for e in &self.owners {
             let settings = w.get::<ParticleInteractions3d>(*e).unwrap();
-            self.records.extend(
-                settings
-                    .colliders
-                    .iter()
-                    .copied()
-                    .map(Interactor::collider)
-                    .chain(
-                        settings
-                            .attractors
-                            .iter()
-                            .copied()
-                            .map(Interactor::attractor),
-                    )
-                    .filter(|r| r.a.iter().chain(&r.b).all(|v| v.is_finite()))
-                    .take(MAX_PARTICLE_INTERACTORS - self.records.len()),
-            );
-            if self.records.len() == MAX_PARTICLE_INTERACTORS {
-                break;
+            let colliders = settings.colliders.iter().copied().map(Interactor::collider);
+            let attractors = settings
+                .attractors
+                .iter()
+                .copied()
+                .map(Interactor::attractor);
+            for record in colliders.chain(attractors) {
+                stats.submitted += 1;
+                match record {
+                    None => stats.invalid += 1,
+                    Some(record) if self.records.len() < MAX_PARTICLE_INTERACTORS => {
+                        self.records.push(record)
+                    }
+                    Some(_) => stats.dropped += 1,
+                }
             }
         }
+        stats.applied = self.records.len();
+        stats
     }
 }
+
 pub(super) struct FieldsGpu {
     pub buffer: wgpu::Buffer,
     pub sdf: wgpu::TextureView,
@@ -215,4 +247,178 @@ fn volume(
             view_formats: &[],
         })
         .create_view(&Default::default())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::VfxBudgetDiagnostics;
+
+    fn sphere(x: f32) -> Collider {
+        Collider::Sphere {
+            center: Vec3::X * x,
+            radius: 1.0,
+        }
+    }
+
+    #[test]
+    fn valid_counts_and_retained_records_match_across_the_cap() {
+        let mut world = World::new();
+        let owner = world.spawn(ParticleInteractions3d::default()).id();
+        let mut snapshot = Snapshot::default();
+        for submitted in [127, 128, 129, 512, 0] {
+            world
+                .get_mut::<ParticleInteractions3d>(owner)
+                .unwrap()
+                .colliders = (0..submitted).map(|i| sphere(i as f32)).collect();
+            let stats = snapshot.capture(&world);
+            let applied = submitted.min(128);
+            assert_eq!(
+                stats,
+                ParticleInteractionStats {
+                    submitted,
+                    applied,
+                    dropped: submitted - applied,
+                    invalid: 0
+                }
+            );
+            assert_eq!(snapshot.records.len(), stats.applied);
+            for (i, row) in snapshot.records.iter().enumerate() {
+                assert_eq!(row.a[0], i as f32);
+            }
+        }
+    }
+
+    #[test]
+    fn invalid_inputs_before_and_after_capacity_do_not_count_as_drops() {
+        let mut world = World::new();
+        let mut colliders = vec![
+            Collider::Plane {
+                normal: Vec3::NAN,
+                distance: 0.,
+            },
+            Collider::Sphere {
+                center: Vec3::ZERO,
+                radius: f32::INFINITY,
+            },
+        ];
+        colliders.extend([sphere(2.); 129]);
+        colliders.push(sphere(f32::NAN));
+        world.spawn(ParticleInteractions3d {
+            colliders,
+            attractors: vec![
+                Attractor::Directional {
+                    direction: Vec3::NAN,
+                    strength: 1.,
+                },
+                Attractor::Vortex {
+                    center: Vec3::ZERO,
+                    axis: Vec3::NAN,
+                    radius: 2.,
+                    strength: 1.,
+                },
+                Attractor::Point {
+                    position: Vec3::ZERO,
+                    radius: 1.,
+                    strength: f32::NEG_INFINITY,
+                },
+                Attractor::Directional {
+                    direction: Vec3::X,
+                    strength: 1.,
+                },
+            ],
+            ..Default::default()
+        });
+        let mut snapshot = Snapshot::default();
+        assert_eq!(
+            snapshot.capture(&world),
+            ParticleInteractionStats {
+                submitted: 136,
+                applied: 128,
+                dropped: 2,
+                invalid: 6
+            }
+        );
+        assert!(snapshot.records.iter().all(|row| row.a[0] == 2.));
+    }
+
+    fn frame(camera_entity: Entity, x: f32) -> RenderFramePacket {
+        use nara_render_core::{
+            Extent2d, ExtractedViews, RenderFrameSourceGeneration, RenderImage2d,
+            RenderImagePacket, ViewLoadOp, ViewportRect, build_image_render_frame_packet,
+        };
+        let extent = Extent2d::new(16, 16).unwrap();
+        let image =
+            RenderImagePacket::new(RenderImage2d::allocate_handle().unwrap(), extent).unwrap();
+        let mut views = ExtractedViews::default();
+        views.push(ExtractedView {
+            view_layers: RenderLayers::DEFAULT.mask(),
+            id: RenderViewId::try_acquire().unwrap(),
+            camera_entity,
+            viewport: ViewportRect::from_extent(extent).unwrap(),
+            mapping: nara_core::ViewMapping3d::new(Mat4::from_translation(Vec3::X * x))
+                .unwrap()
+                .into(),
+            target: RenderTarget::Image(image.image()),
+            order: 0,
+            load: ViewLoadOp::Clear(nara_core::Color::BLACK),
+        });
+        build_image_render_frame_packet(
+            RenderFrameSourceGeneration::try_acquire().unwrap(),
+            0,
+            &views,
+            image,
+        )
+        .unwrap()
+        .unwrap()
+    }
+
+    #[test]
+    fn competing_owners_and_capture_diagnostics_are_camera_order_independent() {
+        let mut world = World::new();
+        world.init_resource::<VfxBudgetDiagnostics>();
+        let mut owners = [world.spawn_empty().id(), world.spawn_empty().id()];
+        owners.sort_unstable();
+        world.entity_mut(owners[1]).insert(ParticleInteractions3d {
+            colliders: vec![sphere(50.); 90],
+            ..Default::default()
+        });
+        world.entity_mut(owners[0]).insert(ParticleInteractions3d {
+            colliders: vec![sphere(-50.); 80],
+            attractors: vec![Attractor::Directional {
+                direction: Vec3::Z,
+                strength: 2.,
+            }],
+            ..Default::default()
+        });
+        let left = frame(world.spawn_empty().id(), -50.);
+        let right = frame(world.spawn_empty().id(), 50.);
+        let mut particles = GpuParticles::default();
+        let mut previous = None;
+        for frames in [[&left, &right], [&right, &left]] {
+            particles.extract(&world, &frames);
+            let rows = &particles.interactions.records;
+            let stats = world
+                .resource::<VfxBudgetDiagnostics>()
+                .particle_interactions();
+            assert_eq!(
+                stats,
+                ParticleInteractionStats {
+                    submitted: 171,
+                    applied: 128,
+                    dropped: 43,
+                    invalid: 0
+                }
+            );
+            assert_eq!(rows.len(), stats.applied);
+            assert!(rows[..80].iter().all(|row| row.a[0] == -50.));
+            assert_eq!(rows[80].kind[0], 5);
+            assert!(rows[81..].iter().all(|row| row.a[0] == 50.));
+            let bytes: &[u8] = bytemuck::cast_slice(rows);
+            if let Some(old) = previous {
+                assert_eq!(bytes, old);
+            }
+            previous = Some(bytes.to_vec());
+        }
+    }
 }

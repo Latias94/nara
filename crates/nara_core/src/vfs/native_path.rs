@@ -295,17 +295,7 @@ pub fn canonical_path(path: &Path) -> io::Result<PathBuf> {
 /// macOS volumes may be case sensitive, so retain exact spelling for containment there.
 #[cfg(windows)]
 pub fn same_path(left: &Path, right: &Path) -> bool {
-    if left == right {
-        return true;
-    }
-    let left = strip_verbatim_prefix(left);
-    let right = strip_verbatim_prefix(right);
-    let mut other = right.components();
-    left.components().all(|part| {
-        other
-            .next()
-            .is_some_and(|b| part.as_os_str().eq_ignore_ascii_case(b.as_os_str()))
-    }) && other.next().is_none()
+    left == right || strip_prefix_under(left, right).is_some_and(|tail| tail.as_os_str().is_empty())
 }
 
 /// Compare canonical components, treating ordinary and verbatim drive/UNC prefixes alike.
@@ -425,7 +415,7 @@ fn strip_canonical_base_prefix(
     Ok(None)
 }
 
-fn strip_prefix_under(base: &Path, target: &Path) -> Option<PathBuf> {
+pub(crate) fn strip_prefix_under(base: &Path, target: &Path) -> Option<PathBuf> {
     #[cfg(not(windows))]
     {
         target.strip_prefix(base).ok().map(Path::to_path_buf)

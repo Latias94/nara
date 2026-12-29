@@ -100,9 +100,7 @@ pub(super) struct ResidentImage {
     pub(super) resident_base_mip: u32,
     pub(super) resident_bytes: u64,
     pub(super) streamable: bool,
-    pub(super) coarse_demand_frames: u32,
-    pub(super) unused_frames: u32,
-    pub(super) last_demanded_frame: u64,
+    history: mip_streaming::ResidencyHistory,
 }
 
 #[derive(Clone)]
@@ -115,8 +113,7 @@ pub(super) struct ResidentArray {
     pub(super) resident_base_mip: u32,
     pub(super) resident_bytes: u64,
     pub(super) streamable: bool,
-    pub(super) unused_frames: u32,
-    pub(super) last_demanded_frame: u64,
+    history: mip_streaming::ResidencyHistory,
 }
 
 /// Device-local residency for immutable sampled images and image arrays, with transactional
@@ -127,6 +124,7 @@ pub(super) struct ResidentArray {
 /// read-only and invalidate cached bind groups whenever `(GpuAllocationId, PhysicalImageRevision)`
 /// changes.
 pub struct GpuImageCache {
+    backend: wgpu::Backend,
     instance: wgpu::Instance,
     device: wgpu::Device,
     queue: wgpu::Queue,
@@ -185,6 +183,7 @@ impl GpuImageCache {
     /// The lazily uploaded white fallback has its own slot.
     pub fn new(context: &GpuContext, label: &'static str, capacity: usize) -> Self {
         Self {
+            backend: context.adapter().get_info().backend,
             instance: context.instance().clone(),
             device: context.device().clone(),
             queue: context.queue().clone(),
@@ -246,6 +245,7 @@ impl GpuImageCache {
         self.white = None;
         self.pending.clear();
         self.strip = bc::StripDecoder::default();
+        self.streaming.blocking_image = None;
         self.streaming.pending_migrations.clear();
         self.streaming.pending_migration_bytes = 0;
         self.streaming.demands.clear();
@@ -310,6 +310,7 @@ impl GpuImageCache {
             if let Some(pending_view) = self.pending_full_res_view(hash) {
                 return Ok(pending_view);
             }
+            self.streaming.blocking_image = Some(hash);
             if let Some(waker) = context.callbacks().redraw_waker() {
                 waker.wake_by_ref();
             }
@@ -391,7 +392,7 @@ impl GpuImageCache {
             UploadKey::Array(_) => resolve_array_mip_plan(
                 first,
                 context.device().features(),
-                context.adapter().get_info().backend,
+                self.backend,
                 layers.len() as u32,
                 requested_base,
                 any_streamable,
@@ -551,9 +552,7 @@ impl GpuImageCache {
                         resident_base_mip: base_mip,
                         resident_bytes,
                         streamable,
-                        coarse_demand_frames: 0,
-                        unused_frames: 0,
-                        last_demanded_frame: frame,
+                        history: mip_streaming::ResidencyHistory::new(frame),
                     })
                 })
                 .map(PublishedEntry::Image),
@@ -570,8 +569,7 @@ impl GpuImageCache {
                         resident_base_mip: base_mip,
                         resident_bytes,
                         streamable,
-                        unused_frames: 0,
-                        last_demanded_frame: frame,
+                        history: mip_streaming::ResidencyHistory::new(frame),
                     })
                 })
                 .map(PublishedEntry::Array),
@@ -1212,8 +1210,10 @@ impl<K: Clone + Eq + Hash, V: Clone> CacheEntries<K, V> {
         self.entries.len()
     }
 
-    fn keys(&self) -> impl Iterator<Item = &K> {
-        self.entries.keys()
+    fn iter_mut(&mut self) -> impl Iterator<Item = (&K, &mut V)> {
+        self.entries
+            .iter_mut()
+            .map(|(key, (value, _))| (key, value))
     }
 
     fn values(&self) -> impl Iterator<Item = &V> {
@@ -1234,10 +1234,6 @@ impl<K: Clone + Eq + Hash, V: Clone> CacheEntries<K, V> {
 
     fn get(&self, key: &K) -> Option<&V> {
         self.entries.get(key).map(|(value, _)| value)
-    }
-
-    fn get_mut(&mut self, key: &K) -> Option<&mut V> {
-        self.entries.get_mut(key).map(|(value, _)| value)
     }
 
     fn replace_value(&mut self, key: &K, value: V) -> Option<V> {

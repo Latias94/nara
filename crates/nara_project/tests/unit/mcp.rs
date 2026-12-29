@@ -677,6 +677,32 @@ fn untrusted_calls_are_rejected_before_execution_or_async_dispatch() {
     assert_eq!(error.kind(), io::ErrorKind::PermissionDenied);
 }
 
+fn assert_worker_unavailable(output: &Value) {
+    assert_eq!(output["ok"], false, "{output}");
+    assert_eq!(
+        output["diagnostics"][0]["code"], "nara.probe.worker_unavailable",
+        "{output}"
+    );
+    assert!(output.get("image").is_none() && output.get("plan").is_none());
+}
+
+#[test]
+fn media_inspection_and_planning_require_an_isolated_worker() {
+    use crate::workflow::probe;
+    let cancelled = AtomicBool::new(false);
+    let control = ToolControl::new(&cancelled, TOOL_TIMEOUT);
+    let request = probe::ProbeRequest {
+        protocol_version: probe::PROBE_PROTOCOL_VERSION,
+        path: "missing.png".into(),
+        project_root: None,
+        limits: probe::ProbeLimits::DEFAULT,
+    };
+    for plan in [false, true] {
+        let output = tools::inspect_with_worker(None, &request, &control, plan);
+        assert_worker_unavailable(&output.value);
+    }
+}
+
 #[test]
 fn untrusted_inspection_and_probe_skip_external_importer_registration() {
     let directory = tempfile::tempdir().unwrap();
@@ -707,21 +733,34 @@ fn untrusted_inspection_and_probe_skip_external_importer_registration() {
         "nara_asset",
         json!({"op":"probe","path":"ok.png"}),
     );
-    assert_eq!(output["status"], "ok", "{output}");
-    assert_eq!(output["image"]["width"], 32);
+    let has_worker = crate::workflow::probe::resolve_probe_worker_executable(None).is_some();
+    if has_worker {
+        assert_eq!(output["status"], "ok", "{output}");
+        assert_eq!(output["image"]["width"], 32);
+    } else {
+        assert_worker_unavailable(&output);
+    }
     let (_, output) = call(
         &mut session,
         "nara_asset",
         json!({"op":"probe","path":"bomb.png"}),
     );
-    assert_eq!(output["status"], "resource_limit", "{output}");
+    if has_worker {
+        assert_eq!(output["status"], "resource_limit", "{output}");
+    } else {
+        assert_worker_unavailable(&output);
+    }
     assert_eq!(output["ok"], false);
     let (_, output) = call(
         &mut session,
         "nara_inspect",
         json!({"kind":"asset","target":"bomb.png"}),
     );
-    assert_eq!(output["status"], "resource_limit", "{output}");
+    if has_worker {
+        assert_eq!(output["status"], "resource_limit", "{output}");
+    } else {
+        assert_worker_unavailable(&output);
+    }
     assert!(!root.join(".nara").exists());
 }
 
@@ -1138,9 +1177,13 @@ fn mcp_inspect_asset_probes_hdr_and_exr_assets() {
         "nara_inspect",
         json!({ "kind": "asset", "target": "assets/sky.hdr" }),
     );
-    assert_eq!(value["ok"], true, "{value}");
     assert_eq!(value["asset_id"], HDR_ID, "{value}");
     assert_eq!(value["importer"], "nara.hdr-image", "{value}");
+    if crate::workflow::probe::resolve_probe_worker_executable(None).is_none() {
+        assert_worker_unavailable(&value);
+        return;
+    }
+    assert_eq!(value["ok"], true, "{value}");
     assert_eq!(value["status"], "ok", "{value}");
     assert_eq!(value["image"]["format"], "hdr", "{value}");
     assert_eq!(value["image"]["width"], 4, "{value}");

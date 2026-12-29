@@ -600,9 +600,15 @@ impl AiRuntime {
         Ok(())
     }
     fn admit(&mut self, inputs: &mut AiInputs) -> Result<(), AiError> {
-        inputs.events.sort_by_key(|e| (e.agent, e.event_code));
-        inputs.feedback.sort_by_key(|(c, s)| (c.key, *s as u8));
-        inputs.invalidations.sort_by_key(|i| (i.agent, i.channel));
+        inputs
+            .events
+            .sort_unstable_by_key(|e| (e.agent, e.event_code));
+        inputs
+            .feedback
+            .sort_unstable_by_key(|(c, s)| (c.key, *s as u8));
+        inputs
+            .invalidations
+            .sort_unstable_by_key(|i| (i.agent, i.channel));
         fn push<T: Copy>(
             q: &mut Vec<T>,
             mut f: impl FnMut(T) -> Result<(), KrisixError>,

@@ -468,6 +468,149 @@ fn mounted_loadout_session() -> EditorSession {
     session
 }
 
+fn slot_insertions(count: usize) -> EditorCommand {
+    EditorCommand::PatchField {
+        entities: vec![ent(11)],
+        component: loadout_comp(),
+        path: ComponentFieldPath::from_fields(["slots"]),
+        patch: InspectorPatch::KeyedList(KeyedListPatch {
+            insert: (0..count)
+                .map(|i| KeyedListInsert {
+                    anchor: InsertAnchor::End,
+                    value: slot(&format!("new{i}"), "Bow", 1),
+                })
+                .collect(),
+            ..Default::default()
+        }),
+    }
+}
+
+fn assert_unchanged(session: &EditorSession, before: &EditorSession) {
+    assert_eq!(session.document().scene(), before.document().scene());
+    assert_eq!(session.preview_scene(), before.preview_scene());
+    assert_eq!(session.prefab_sources(), before.prefab_sources());
+    assert_eq!(session.revision(), before.revision());
+    assert_eq!(session.is_dirty(), before.is_dirty());
+    assert_eq!(session.history_window(10), before.history_window(10));
+    assert_eq!(session.can_undo(), before.can_undo());
+    assert_eq!(session.can_redo(), before.can_redo());
+}
+
+// Reopen a persisted override. Inspector edits canonicalize indices to keys on write.
+fn loadout_with_override(address: &str, value: &str) -> EditorSession {
+    let original = mounted_loadout_session();
+    let mut scene = original.document().scene().clone();
+    let mount = scene.entities[0].prefab.as_mut().unwrap();
+    mount
+        .overrides
+        .insert(address.into(), RawRon::from_ron(value).unwrap());
+    mount.override_baselines.insert(
+        address.into(),
+        nara_scene::authoring::OverrideBaseline {
+            value: Some(RawRon::from_ron("5").unwrap()),
+            removed: false,
+            schema_version: ComponentSchemaVersion::ONE,
+        },
+    );
+    open_session(scene, original.registry())
+}
+
+#[test]
+fn keyed_list_reload_rejects_unmappable_index_before_absorption() {
+    let address = "game.Loadout.slots[1].damage";
+    let mut session = loadout_with_override(address, "33");
+    let mut sources = mounted_loadout_session().prefab_sources().clone();
+    session.set_prefabs(sources.clone()).unwrap();
+    let before = session.snapshot_for_background().unwrap();
+    sources.get_mut(&asset(10)).unwrap().entities[0]
+        .components
+        .insert(
+            loadout_comp(),
+            loadout_record(vec![slot("a", "Sword", 10)], 0, &[]),
+        );
+    let error = session.set_prefabs(sources).unwrap_err();
+    assert!(
+        matches!(error, EditorError::Prefab(nara_scene::authoring::prefab::PrefabError::Override { address: ref failed, .. }) if failed == address),
+        "{error}"
+    );
+    assert_unchanged(&session, &before);
+    assert!(session.apply(slot_insertions(1)).unwrap());
+    let value = session.preview_scene().entities[0].components[&loadout_comp()]
+        .value()
+        .unwrap();
+    assert_eq!(
+        value.get("slots").unwrap().as_list().unwrap()[1].get("damage"),
+        Some(&ComponentValue::U64(33))
+    );
+    assert!(session.undo().unwrap());
+    assert_eq!(session.document().scene(), before.document().scene());
+}
+
+#[test]
+fn keyed_list_invalid_child_cannot_be_absorbed_by_an_edit() {
+    use nara_scene::authoring::prefab::{PrefabError, PrefabOverrideError};
+    let address = r#"game.Loadout.slots[key="b"].damage"#;
+    let mut session = loadout_with_override(address, r#""invalid""#);
+    let before = session.snapshot_for_background().unwrap();
+    let error = session
+        .set_prefabs(mounted_loadout_session().prefab_sources().clone())
+        .unwrap_err();
+    assert!(
+        matches!(error, EditorError::Prefab(PrefabError::Override { address: ref failed, source: PrefabOverrideError::Value(_), .. }) if failed == address),
+        "{error}"
+    );
+    assert_unchanged(&session, &before);
+    assert!(session.apply(slot_insertions(1)).is_err());
+    assert_unchanged(&session, &before);
+}
+
+#[test]
+fn keyed_list_failed_composition_preserves_child_baseline_and_both_history_directions() {
+    use nara_reflect::{KeyedListPatchError, MAX_KEYED_LIST_PATCH_OPS};
+    use nara_scene::authoring::prefab::PrefabOverrideError;
+    let mut session = mounted_loadout_session();
+    let original = session.document().scene().clone();
+    let edit = InspectorModel::for_session_targets(&session, &[ent(11)])
+        .edit_keyed_list_item_field(
+            &loadout_comp(),
+            &ComponentFieldPath::from_fields(["slots"]),
+            ComponentPropertyKey::String("b".into()),
+            &ComponentFieldPath::from_fields(["damage"]),
+            ComponentValue::U64(33),
+        )
+        .unwrap();
+    assert!(session.apply(edit).unwrap());
+    let mount = session.document().scene().entities[0]
+        .prefab
+        .as_ref()
+        .unwrap();
+    let address = r#"game.Loadout.slots[key="b"].damage"#;
+    assert!(
+        mount.overrides.contains_key(address) && mount.override_baselines.contains_key(address)
+    );
+    assert!(session.apply(slot_insertions(1)).unwrap());
+    let future = session.document().scene().clone();
+    assert!(session.undo().unwrap());
+    let before = session.snapshot_for_background().unwrap();
+    assert!(before.can_undo() && before.can_redo() && before.is_dirty());
+    // The incoming delta fits. Only composing it with the child exceeds the cap.
+    let error = session
+        .apply(slot_insertions(MAX_KEYED_LIST_PATCH_OPS))
+        .unwrap_err();
+    assert!(
+        matches!(&error, EditorError::PrefabOverride(PrefabOverrideError::KeyedListPatch(_, cause))
+        if matches!(**cause, KeyedListPatchError::OperationLimitExceeded { ops, limit } if ops == limit + 1 && limit == MAX_KEYED_LIST_PATCH_OPS)),
+        "{error}"
+    );
+    assert_unchanged(&session, &before);
+    assert!(session.undo().unwrap());
+    assert_eq!(session.document().scene(), &original);
+    assert!(session.redo().unwrap());
+    assert_eq!(session.document().scene(), before.document().scene());
+    assert!(session.redo().unwrap());
+    assert_eq!(session.document().scene(), &future);
+}
+
 #[test]
 fn keyed_list_move_then_insert_uses_the_result_order_after_parent_reload() {
     use nara_reflect::KeyedListReorder;

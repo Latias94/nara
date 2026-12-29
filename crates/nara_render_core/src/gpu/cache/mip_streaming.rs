@@ -19,36 +19,142 @@ use super::{
     image_format, reserve_upload, upload_format,
 };
 
-#[derive(Clone, Copy, Debug)]
-pub(super) struct AggregatedDemand {
-    pub(super) demand: ImageMipDemand,
-    pub(super) desired_quarter_mips: u32,
+mod planner;
+use planner::{FramePolicy, MigrationCandidate, MigrationTarget, Planner, Residency};
+
+#[derive(Clone, Copy, Default)]
+pub(super) struct DemandHistory {
+    coarse_demand_frames: u32,
+    unused_frames: u32,
+    last_demanded_frame: u64,
 }
 
-impl AggregatedDemand {
-    pub(super) fn from_demand(demand: ImageMipDemand) -> Self {
+#[derive(Clone, Copy, Default)]
+pub(super) struct ResidencyHistory {
+    committed: DemandHistory,
+    staged: Option<DemandHistory>,
+}
+
+impl ResidencyHistory {
+    pub(super) fn new(last_demanded_frame: u64) -> Self {
         Self {
-            demand,
-            desired_quarter_mips: demand.desired_quarter_mips(),
+            committed: DemandHistory {
+                last_demanded_frame,
+                ..Default::default()
+            },
+            staged: None,
         }
     }
 
-    pub(super) fn from_quarter_mips(
-        hash: ImageContentHash,
-        quarter_mips: u32,
-        pinned: bool,
-        priority: u32,
-    ) -> Self {
-        let demand = if pinned {
-            ImageMipDemand::pinned(hash)
-        } else {
-            ImageMipDemand::from_quarter_mips(hash, quarter_mips, priority)
-        };
-        Self::from_demand(demand)
+    fn stage(&mut self) -> &mut DemandHistory {
+        self.staged.insert(self.committed)
     }
 
-    pub(super) fn merge(self, other: Self) -> Self {
-        Self::from_demand(self.demand.merge(other.demand))
+    fn pause(&mut self) {
+        // A committed pause breaks both streaks, preserving eviction recency.
+        self.staged = Some(DemandHistory {
+            last_demanded_frame: self.committed.last_demanded_frame,
+            ..Default::default()
+        });
+    }
+
+    fn finish(&mut self, submitted: bool) {
+        if let Some(next) = self.staged.take()
+            && submitted
+        {
+            self.committed = next;
+        }
+    }
+
+    fn migrated(self) -> Self {
+        Self::new(self.staged.unwrap_or(self.committed).last_demanded_frame)
+    }
+}
+
+#[derive(Clone, Copy)]
+struct MipDevice {
+    features: wgpu::Features,
+    backend: wgpu::Backend,
+}
+
+struct MipSource<'a> {
+    asset: &'a ImageAsset,
+    format: wgpu::TextureFormat,
+    layers: u32,
+    array: bool,
+}
+
+impl MigrationTarget {
+    fn source<'a>(
+        self,
+        images: &'a super::CacheEntries<ImageContentHash, ResidentImage>,
+        arrays: &'a super::CacheEntries<array::ImageArrayKey, ResidentArray>,
+    ) -> Option<MipSource<'a>> {
+        match self {
+            Self::Image(hash) => {
+                let entry = images.get(&hash)?;
+                Some(MipSource::image(&entry.asset, &entry.texture))
+            }
+            Self::Array(key) => {
+                let entry = arrays.get(&key)?;
+                MipSource::array(&entry.layers, &entry.texture)
+            }
+        }
+    }
+}
+
+impl<'a> MipSource<'a> {
+    fn image(asset: &'a ImageAsset, texture: &wgpu::Texture) -> Self {
+        Self {
+            asset,
+            format: texture.format(),
+            layers: 1,
+            array: false,
+        }
+    }
+    fn array(layers: &'a [ImageAsset], texture: &wgpu::Texture) -> Option<Self> {
+        Some(Self {
+            asset: layers.first()?,
+            format: texture.format(),
+            layers: texture.depth_or_array_layers(),
+            array: true,
+        })
+    }
+    fn tail(&self, asset_tail: u32, config: MipStreamingConfig) -> u32 {
+        let count = self.asset.mip_level_count();
+        asset_tail
+            .max(mip_for_max_extent(
+                self.asset.extent(),
+                count,
+                config.tail_max_extent,
+            ))
+            .min(count.saturating_sub(1))
+    }
+    fn resolve(&self, device: MipDevice, mip: u32) -> Option<ResolvedMipPlan> {
+        if self.array {
+            resolve_array_mip_plan(
+                self.asset,
+                device.features,
+                device.backend,
+                self.layers,
+                mip,
+                true,
+            )
+        } else {
+            Some(resolve_mip_plan(self.asset, device.features, mip, true))
+        }
+    }
+    fn bytes(&self, plan: &ResolvedMipPlan) -> u64 {
+        texture_mip_chain_bytes(
+            plan.physical_extent,
+            plan.format,
+            self.asset.mip_level_count().saturating_sub(plan.base_mip),
+            self.layers,
+        )
+    }
+    fn cost(&self, device: MipDevice, mip: u32) -> Option<(u32, u64)> {
+        let plan = self.resolve(device, mip)?;
+        Some((plan.base_mip, self.bytes(&plan)))
     }
 }
 
@@ -85,14 +191,23 @@ pub(super) struct MipStreamingState {
     pub(super) config: MipStreamingConfig,
     pub(super) budget_bytes: u64,
     pub(super) pressure: MemoryPressureLevel,
-    pub(super) demands: HashMap<ImageContentHash, AggregatedDemand>,
-    pub(super) array_demands: HashMap<array::ImageArrayKey, (u32, bool, u32)>,
+    pub(super) demands: HashMap<ImageContentHash, ImageMipDemand>,
+    pub(super) array_demands: HashMap<array::ImageArrayKey, ImageMipDemand>,
+    planner: Planner,
+    pub(super) blocking_image: Option<ImageContentHash>,
     pub(super) pending_migrations: Vec<PendingMigration>,
     pub(super) pending_migration_bytes: u64,
     pub(super) unretired: Vec<UnretiredTexture>,
     pub(super) unretired_bytes: u64,
     pub(super) promotions: u64,
     pub(super) demotions: u64,
+}
+
+impl MipStreamingState {
+    fn clear_demands(&mut self) {
+        self.demands.clear();
+        self.array_demands.clear();
+    }
 }
 
 impl Default for MipStreamingState {
@@ -103,6 +218,8 @@ impl Default for MipStreamingState {
             pressure: MemoryPressureLevel::Nominal,
             demands: HashMap::new(),
             array_demands: HashMap::new(),
+            planner: Planner::default(),
+            blocking_image: None,
             pending_migrations: Vec::new(),
             pending_migration_bytes: 0,
             unretired: Vec::new(),
@@ -327,12 +444,11 @@ impl GpuImageCache {
     /// [`ImageMipDemand::merge`] so pinned uses (`ScalarPacker`, `IBL`, `UI`, `BaseOnly`)
     /// always beat ordinary screen-coverage demands.
     pub fn submit_mip_demand(&mut self, demand: ImageMipDemand) {
-        let aggregated = AggregatedDemand::from_demand(demand);
         self.streaming
             .demands
             .entry(demand.hash)
-            .and_modify(|existing| *existing = existing.merge(aggregated))
-            .or_insert(aggregated);
+            .and_modify(|existing| *existing = existing.merge(demand))
+            .or_insert(demand);
     }
 
     /// Submits a continuous quarter-mip demand (`quarter_mips = floor(lod * 4.0)`) so
@@ -344,12 +460,11 @@ impl GpuImageCache {
         pinned: bool,
         priority: u32,
     ) {
-        let aggregated = AggregatedDemand::from_quarter_mips(hash, quarter_mips, pinned, priority);
-        self.streaming
-            .demands
-            .entry(hash)
-            .and_modify(|existing| *existing = existing.merge(aggregated))
-            .or_insert(aggregated);
+        self.submit_mip_demand(if pinned {
+            ImageMipDemand::pinned(hash)
+        } else {
+            ImageMipDemand::from_quarter_mips(hash, quarter_mips, priority)
+        });
     }
 
     /// Submits a coherent mip demand for a resident 2D texture array identified by `layers`.
@@ -364,21 +479,16 @@ impl GpuImageCache {
             return;
         };
         let key = array::ImageArrayKey::new(first, layers);
-        let desired = if pinned { 0 } else { desired_mip };
-        let prio = if pinned { u32::MAX } else { priority };
+        let demand = if pinned {
+            ImageMipDemand::pinned(key.first_layer)
+        } else {
+            ImageMipDemand::new(key.first_layer, desired_mip, priority)
+        };
         self.streaming
             .array_demands
             .entry(key)
-            .and_modify(|(existing_mip, existing_pin, existing_prio)| {
-                *existing_pin |= pinned;
-                *existing_mip = if *existing_pin {
-                    0
-                } else {
-                    (*existing_mip).min(desired)
-                };
-                *existing_prio = (*existing_prio).max(prio);
-            })
-            .or_insert((desired, pinned, prio));
+            .and_modify(|existing| *existing = existing.merge(demand))
+            .or_insert(demand);
     }
 
     /// Current physical allocation ID for a resident sampled image.
@@ -506,1002 +616,228 @@ impl GpuImageCache {
             self.staging_frame = Some(frame);
             self.remaining = self.staging_bytes_per_frame;
         }
-        let demands = std::mem::take(&mut self.streaming.demands);
-        let array_demands = std::mem::take(&mut self.streaming.array_demands);
         let config = self.streaming.config;
         if !config.enabled || config.max_mip_transitions_per_frame == 0 {
+            self.histories().for_each(ResidencyHistory::pause);
+            self.streaming.clear_demands();
             return Ok(0);
         }
+        let active = self.active_bytes();
+        let device = MipDevice {
+            features: context.device().features(),
+            backend: self.backend,
+        };
+        if let Some(hash) = self.streaming.blocking_image {
+            self.submit_mip_demand(ImageMipDemand::pinned(hash));
+        }
+        self.plan_migrations(device, frame, active);
+        self.streaming.clear_demands();
 
-        let features = context.device().features();
-        let backend = context.adapter().get_info().backend;
         let limits = context.device().limits();
-        let max_transitions = config.max_mip_transitions_per_frame as usize;
-        let pressure = self.streaming.pressure;
-        let budget_bytes = self.streaming.budget_bytes;
-
-        struct TransitionCandidate {
-            hash: ImageContentHash,
-            target_mip: u32,
-            pinned: bool,
-            priority: u32,
-            forced_budget: bool,
-        }
-
-        struct ArrayTransitionCandidate {
-            key: array::ImageArrayKey,
-            target_mip: u32,
-            pinned: bool,
-            priority: u32,
-            forced_budget: bool,
-        }
-
-        let mut demotions: Vec<TransitionCandidate> = Vec::new();
-        let mut promotions: Vec<TransitionCandidate> = Vec::new();
-        let mut demoting_set: HashMap<ImageContentHash, u32> = HashMap::new();
-
-        let mut array_demotions: Vec<ArrayTransitionCandidate> = Vec::new();
-        let mut array_promotions: Vec<ArrayTransitionCandidate> = Vec::new();
-        let mut array_demoting_set: HashMap<array::ImageArrayKey, u32> = HashMap::new();
-        let mut array_demand_meta: HashMap<array::ImageArrayKey, (bool, u32)> = HashMap::new();
-
-        // Collect keys deterministically so hysteresis and eviction decisions are reproducible.
-        let mut image_keys: Vec<ImageContentHash> = self.images.keys().copied().collect();
-        image_keys.sort_unstable_by_key(|hash| hash.as_bytes());
-
-        let mut array_keys: Vec<array::ImageArrayKey> = self.arrays.keys().copied().collect();
-        array_keys.sort_unstable_by_key(|key| key.digest);
-
-        for &hash in &image_keys {
-            let Some(entry) = self.images.get_mut(&hash) else {
+        let mut committed_active = active;
+        // Copy one small CPU descriptor at a time. Scratch never leaves the state,
+        // even when a fatal device error unwinds the staging loop.
+        for index in 0..self.streaming.planner.candidates.len() {
+            if self.streaming.pending_migrations.len()
+                >= config.max_mip_transitions_per_frame as usize
+            {
+                break;
+            }
+            let candidate = self.streaming.planner.candidates[index];
+            let Some((plan, oversized)) = self.choose_step(device, candidate, committed_active)?
+            else {
                 continue;
             };
+            let is_promotion = candidate.promotion();
+            let staged = match candidate.target {
+                MigrationTarget::Image(hash) => {
+                    let Some(old) = self.images.get(&hash).cloned() else {
+                        continue;
+                    };
+                    self.stage_single_image_migration(
+                        context, encoder, work, &old, plan, &limits, oversized,
+                    )
+                    .map(|entry| {
+                        entry.map(|new_entry| PendingMigration::Image {
+                            hash,
+                            new_entry,
+                            is_promotion,
+                        })
+                    })
+                }
+                MigrationTarget::Array(key) => {
+                    let Some(old) = self.arrays.get(&key).cloned() else {
+                        continue;
+                    };
+                    self.stage_array_migration(
+                        context, encoder, work, &old, plan, &limits, oversized,
+                    )
+                    .map(|entry| {
+                        entry.map(|new_entry| PendingMigration::Array {
+                            key,
+                            new_entry,
+                            is_promotion,
+                        })
+                    })
+                }
+            };
+            match staged {
+                Ok(Some(migration)) => {
+                    committed_active = committed_active
+                        .saturating_sub(candidate.resident_bytes)
+                        .saturating_add(migration.bytes());
+                    self.streaming.pending_migration_bytes = self
+                        .streaming
+                        .pending_migration_bytes
+                        .saturating_add(migration.bytes());
+                    self.streaming.pending_migrations.push(migration);
+                }
+                Err(error) if is_fatal_migration_error(&error) => return Err(error),
+                Ok(None) | Err(_) => {}
+            }
+        }
+        Ok(self.streaming.pending_migrations.len())
+    }
+
+    fn plan_migrations(&mut self, device: MipDevice, frame: u64, active: u64) {
+        let policy = FramePolicy {
+            config: self.streaming.config,
+            pressure: self.streaming.pressure,
+            frame,
+        };
+        let planner = &mut self.streaming.planner;
+        planner.begin(active, self.streaming.budget_bytes);
+        for (&hash, entry) in self.images.iter_mut() {
             if !entry.streamable {
                 continue;
             }
-            let max_mip = entry.asset.mip_level_count().saturating_sub(1);
-            let effective_tail_mip = entry
-                .asset
-                .tail_base_mip()
-                .max(mip_for_max_extent(
-                    entry.asset.extent(),
-                    entry.asset.mip_level_count(),
-                    config.tail_max_extent,
-                ))
-                .min(max_mip);
-
-            if let Some(&agg) = demands.get(&hash) {
-                entry.unused_frames = 0;
-                entry.last_demanded_frame = frame;
-                let pinned = agg.demand.pinned;
-                let priority = agg.demand.priority;
-                let (target_mip, target_quarter, bypass_grace) = if pinned {
-                    (0, 0, false)
-                } else {
-                    match pressure {
-                        MemoryPressureLevel::Nominal => (
-                            agg.demand.desired_mip().min(effective_tail_mip),
-                            agg.desired_quarter_mips
-                                .min(effective_tail_mip.saturating_mul(4)),
-                            false,
-                        ),
-                        MemoryPressureLevel::Elevated => (
-                            agg.demand
-                                .desired_mip()
-                                .saturating_add(1)
-                                .min(effective_tail_mip),
-                            agg.desired_quarter_mips
-                                .saturating_add(4)
-                                .min(effective_tail_mip.saturating_mul(4)),
-                            false,
-                        ),
-                        MemoryPressureLevel::Critical => (
-                            effective_tail_mip,
-                            effective_tail_mip.saturating_mul(4),
-                            true,
-                        ),
-                    }
-                };
-
-                if target_mip < entry.resident_base_mip {
-                    entry.coarse_demand_frames = 0;
-                    promotions.push(TransitionCandidate {
-                        hash,
-                        target_mip,
-                        pinned,
-                        priority,
-                        forced_budget: false,
-                    });
-                } else if target_mip > entry.resident_base_mip {
-                    let hysteresis_threshold = entry
-                        .resident_base_mip
-                        .saturating_add(1)
-                        .saturating_mul(4)
-                        .saturating_add(u32::from(config.hysteresis_quarter_mips));
-                    if bypass_grace {
-                        entry.coarse_demand_frames = 0;
-                        demoting_set.insert(hash, target_mip);
-                        demotions.push(TransitionCandidate {
-                            hash,
-                            target_mip,
-                            pinned,
-                            priority,
-                            forced_budget: false,
-                        });
-                    } else if target_quarter >= hysteresis_threshold {
-                        entry.coarse_demand_frames = entry.coarse_demand_frames.saturating_add(1);
-                        if entry.coarse_demand_frames >= config.demote_grace_frames {
-                            demoting_set.insert(hash, target_mip);
-                            demotions.push(TransitionCandidate {
-                                hash,
-                                target_mip,
-                                pinned,
-                                priority,
-                                forced_budget: false,
-                            });
-                        }
-                    } else {
-                        // Inside hysteresis band: hold steady with zero oscillation.
-                        entry.coarse_demand_frames = 0;
-                    }
-                } else {
-                    entry.coarse_demand_frames = 0;
-                }
-            } else {
-                entry.unused_frames = entry.unused_frames.saturating_add(1);
-                if entry.resident_base_mip < effective_tail_mip
-                    && (entry.unused_frames >= config.unused_evict_frames
-                        || pressure == MemoryPressureLevel::Critical)
-                {
-                    demoting_set.insert(hash, effective_tail_mip);
-                    demotions.push(TransitionCandidate {
-                        hash,
-                        target_mip: effective_tail_mip,
-                        pinned: false,
-                        priority: 0,
-                        forced_budget: false,
-                    });
-                }
-            }
-        }
-
-        // Classify D2Array transitions and track per-array unused frame aging.
-        for &key in &array_keys {
-            let Some(entry) = self.arrays.get_mut(&key) else {
-                continue;
+            let source = MipSource::image(&entry.asset, &entry.texture);
+            let resident = Residency {
+                target: MigrationTarget::Image(hash),
+                mip: entry.resident_base_mip,
+                bytes: entry.resident_bytes,
+                tail: source.tail(entry.asset.tail_base_mip(), policy.config),
             };
-            if !entry.streamable || entry.layers.is_empty() {
-                continue;
-            }
-            let first = &entry.layers[0];
-            let max_mip = first.mip_level_count().saturating_sub(1);
-            let effective_tail_mip = entry
-                .layers
-                .iter()
-                .filter(|layer| layer.is_streamable())
-                .map(ImageAsset::tail_base_mip)
-                .max()
-                .unwrap_or(0)
-                .max(mip_for_max_extent(
-                    first.extent(),
-                    first.mip_level_count(),
-                    config.tail_max_extent,
-                ))
-                .min(max_mip);
-
-            let mut combined: Option<(u32, bool, u32)> = array_demands.get(&key).copied();
-            for layer in entry.layers.iter() {
-                if let Some(agg) = demands.get(&layer.content_hash()) {
-                    combined = Some(match combined {
-                        None => (
-                            agg.demand.desired_mip(),
-                            agg.demand.pinned,
-                            agg.demand.priority,
-                        ),
-                        Some((m, p, prio)) => {
-                            let pinned = p || agg.demand.pinned;
-                            (
-                                if pinned {
-                                    0
-                                } else {
-                                    m.min(agg.demand.desired_mip())
-                                },
-                                pinned,
-                                if pinned {
-                                    u32::MAX
-                                } else {
-                                    prio.max(agg.demand.priority)
-                                },
-                            )
-                        }
-                    });
-                }
-            }
-
-            if let Some((desired_mip, pinned, priority)) = combined {
-                entry.unused_frames = 0;
-                entry.last_demanded_frame = frame;
-                array_demand_meta.insert(key, (pinned, priority));
-                let target_mip = if pinned {
-                    0
-                } else {
-                    match pressure {
-                        MemoryPressureLevel::Nominal => desired_mip.min(effective_tail_mip),
-                        MemoryPressureLevel::Elevated => {
-                            desired_mip.saturating_add(1).min(effective_tail_mip)
-                        }
-                        MemoryPressureLevel::Critical => effective_tail_mip,
-                    }
-                };
-                if target_mip < entry.resident_base_mip {
-                    array_promotions.push(ArrayTransitionCandidate {
-                        key,
-                        target_mip,
-                        pinned,
-                        priority,
-                        forced_budget: false,
-                    });
-                } else if target_mip > entry.resident_base_mip {
-                    array_demoting_set.insert(key, target_mip);
-                    array_demotions.push(ArrayTransitionCandidate {
-                        key,
-                        target_mip,
-                        pinned,
-                        priority,
-                        forced_budget: false,
-                    });
-                }
-            } else {
-                entry.unused_frames = entry.unused_frames.saturating_add(1);
-                if entry.resident_base_mip < effective_tail_mip
-                    && (entry.unused_frames >= config.unused_evict_frames
-                        || pressure == MemoryPressureLevel::Critical)
-                {
-                    array_demoting_set.insert(key, effective_tail_mip);
-                    array_demotions.push(ArrayTransitionCandidate {
-                        key,
-                        target_mip: effective_tail_mip,
-                        pinned: false,
-                        priority: 0,
-                        forced_budget: false,
-                    });
-                }
-            }
-        }
-
-        // Compute projected active bytes after natural image + array demotions; if still above
-        // the sampled image budget, forcefully schedule graceful demotions of lowest-priority
-        // unpinned textures and arrays toward their tail without producing blank white fallbacks.
-        let mut projected_active = self.active_bytes();
-        for cand in &demotions {
-            if let Some(entry) = self.images.get(&cand.hash) {
-                let plan = resolve_mip_plan(&entry.asset, features, cand.target_mip, true);
-                let new_mips = entry.asset.mip_level_count().saturating_sub(plan.base_mip);
-                let new_bytes =
-                    texture_mip_chain_bytes(plan.physical_extent, plan.format, new_mips, 1);
-                projected_active = projected_active
-                    .saturating_sub(entry.resident_bytes)
-                    .saturating_add(new_bytes);
-            }
-        }
-        for cand in &array_demotions {
-            if let Some(entry) = self.arrays.get(&cand.key)
-                && let Some(first) = entry.layers.first()
-            {
-                let physical_layers = entry.texture.depth_or_array_layers();
-                if let Some(plan) = resolve_array_mip_plan(
-                    first,
-                    features,
-                    backend,
-                    physical_layers,
-                    cand.target_mip,
-                    true,
-                ) {
-                    let new_mips = first.mip_level_count().saturating_sub(plan.base_mip);
-                    let new_bytes = texture_mip_chain_bytes(
-                        plan.physical_extent,
-                        plan.format,
-                        new_mips,
-                        physical_layers,
-                    );
-                    projected_active = projected_active
-                        .saturating_sub(entry.resident_bytes)
-                        .saturating_add(new_bytes);
-                }
-            }
-        }
-
-        if projected_active > budget_bytes {
-            #[derive(Clone, Copy)]
-            enum VictimTarget {
-                Image(ImageContentHash),
-                Array(array::ImageArrayKey),
-            }
-            impl VictimTarget {
-                fn sort_key(self) -> (bool, [u8; 32]) {
-                    match self {
-                        Self::Image(hash) => (false, hash.as_bytes()),
-                        Self::Array(key) => (true, key.digest),
-                    }
-                }
-            }
-            struct BudgetVictim {
-                pinned: bool,
-                priority: u32,
-                last_demanded_frame: u64,
-                max_savings: u64,
-                target: VictimTarget,
-                already_at: u32,
-                already_at_bytes: u64,
-                tail_mip: u32,
-            }
-            let mut budget_victims: Vec<BudgetVictim> = Vec::new();
-            for &hash in &image_keys {
-                let Some(entry) = self.images.get(&hash) else {
-                    continue;
-                };
-                if !entry.streamable {
-                    continue;
-                }
-                let max_mip = entry.asset.mip_level_count().saturating_sub(1);
-                let effective_tail_mip = entry
-                    .asset
-                    .tail_base_mip()
-                    .max(mip_for_max_extent(
-                        entry.asset.extent(),
-                        entry.asset.mip_level_count(),
-                        config.tail_max_extent,
-                    ))
-                    .min(max_mip);
-                let already_at = demoting_set
-                    .get(&hash)
-                    .copied()
-                    .unwrap_or(entry.resident_base_mip);
-                if already_at >= effective_tail_mip {
-                    continue;
-                }
-                let pinned = demands.get(&hash).is_some_and(|agg| agg.demand.pinned);
-                if pinned {
-                    continue;
-                }
-                let priority = demands.get(&hash).map_or(0, |agg| agg.demand.priority);
-                let already_at_bytes = if already_at == entry.resident_base_mip {
-                    entry.resident_bytes
-                } else {
-                    let cur_plan = resolve_mip_plan(&entry.asset, features, already_at, true);
-                    let cur_mips = entry
-                        .asset
-                        .mip_level_count()
-                        .saturating_sub(cur_plan.base_mip);
-                    texture_mip_chain_bytes(cur_plan.physical_extent, cur_plan.format, cur_mips, 1)
-                };
-                let tail_plan = resolve_mip_plan(&entry.asset, features, effective_tail_mip, true);
-                let tail_mips = entry
-                    .asset
-                    .mip_level_count()
-                    .saturating_sub(tail_plan.base_mip);
-                let tail_bytes = texture_mip_chain_bytes(
-                    tail_plan.physical_extent,
-                    tail_plan.format,
-                    tail_mips,
-                    1,
-                );
-                let savings = already_at_bytes.saturating_sub(tail_bytes);
-                if savings == 0 {
-                    continue;
-                }
-                budget_victims.push(BudgetVictim {
-                    pinned,
-                    priority,
-                    last_demanded_frame: entry.last_demanded_frame,
-                    max_savings: savings,
-                    target: VictimTarget::Image(hash),
-                    already_at,
-                    already_at_bytes,
-                    tail_mip: effective_tail_mip,
-                });
-            }
-            for &key in &array_keys {
-                let Some(entry) = self.arrays.get(&key) else {
-                    continue;
-                };
-                if !entry.streamable || entry.layers.is_empty() {
-                    continue;
-                }
-                let first = &entry.layers[0];
-                let physical_layers = entry.texture.depth_or_array_layers();
-                let max_mip = first.mip_level_count().saturating_sub(1);
-                let effective_tail_mip = entry
-                    .layers
-                    .iter()
-                    .filter(|layer| layer.is_streamable())
-                    .map(ImageAsset::tail_base_mip)
-                    .max()
-                    .unwrap_or(0)
-                    .max(mip_for_max_extent(
-                        first.extent(),
-                        first.mip_level_count(),
-                        config.tail_max_extent,
-                    ))
-                    .min(max_mip);
-                let already_at = array_demoting_set
-                    .get(&key)
-                    .copied()
-                    .unwrap_or(entry.resident_base_mip);
-                if already_at >= effective_tail_mip {
-                    continue;
-                }
-                let (pinned, priority) = array_demand_meta.get(&key).copied().unwrap_or((false, 0));
-                if pinned {
-                    continue;
-                }
-                let already_at_bytes = if already_at == entry.resident_base_mip {
-                    entry.resident_bytes
-                } else if let Some(cur_plan) = resolve_array_mip_plan(
-                    first,
-                    features,
-                    backend,
-                    physical_layers,
-                    already_at,
-                    true,
-                ) {
-                    let cur_mips = first.mip_level_count().saturating_sub(cur_plan.base_mip);
-                    texture_mip_chain_bytes(
-                        cur_plan.physical_extent,
-                        cur_plan.format,
-                        cur_mips,
-                        physical_layers,
-                    )
-                } else {
-                    entry.resident_bytes
-                };
-                let Some(tail_plan) = resolve_array_mip_plan(
-                    first,
-                    features,
-                    backend,
-                    physical_layers,
-                    effective_tail_mip,
-                    true,
-                ) else {
-                    continue;
-                };
-                let tail_mips = first.mip_level_count().saturating_sub(tail_plan.base_mip);
-                let tail_bytes = texture_mip_chain_bytes(
-                    tail_plan.physical_extent,
-                    tail_plan.format,
-                    tail_mips,
-                    physical_layers,
-                );
-                let savings = already_at_bytes.saturating_sub(tail_bytes);
-                if savings == 0 {
-                    continue;
-                }
-                budget_victims.push(BudgetVictim {
-                    pinned,
-                    priority,
-                    last_demanded_frame: entry.last_demanded_frame,
-                    max_savings: savings,
-                    target: VictimTarget::Array(key),
-                    already_at,
-                    already_at_bytes,
-                    tail_mip: tail_plan.base_mip,
-                });
-            }
-            budget_victims.sort_unstable_by_key(|v| {
-                (
-                    v.pinned,
-                    v.priority,
-                    v.last_demanded_frame,
-                    Reverse(v.max_savings),
-                    v.target.sort_key(),
-                )
-            });
-            for victim in budget_victims {
-                let BudgetVictim {
-                    priority,
-                    target,
-                    already_at,
-                    already_at_bytes,
-                    tail_mip,
-                    ..
-                } = victim;
-                if projected_active <= budget_bytes {
-                    break;
-                }
-                let excess = projected_active.saturating_sub(budget_bytes);
-                match target {
-                    VictimTarget::Image(hash) => {
-                        let Some(entry) = self.images.get(&hash) else {
-                            continue;
-                        };
-                        // Choose the finest mip level `> already_at` and `<= tail_mip` whose
-                        // incremental savings relative to `already_at_bytes` clear `excess`.
-                        let mut chosen_mip = tail_mip;
-                        let mut chosen_savings = 0u64;
-                        for cand_mip in (already_at + 1)..=tail_mip {
-                            let cand_plan =
-                                resolve_mip_plan(&entry.asset, features, cand_mip, true);
-                            if cand_plan.base_mip <= already_at {
-                                continue;
-                            }
-                            let cand_mips = entry
-                                .asset
-                                .mip_level_count()
-                                .saturating_sub(cand_plan.base_mip);
-                            let cand_bytes = texture_mip_chain_bytes(
-                                cand_plan.physical_extent,
-                                cand_plan.format,
-                                cand_mips,
-                                1,
-                            );
-                            let cand_savings = already_at_bytes.saturating_sub(cand_bytes);
-                            chosen_mip = cand_plan.base_mip;
-                            chosen_savings = cand_savings;
-                            if cand_savings >= excess {
-                                break;
-                            }
-                        }
-                        if chosen_savings == 0 {
-                            continue;
-                        }
-                        if let Some(existing) = demotions.iter_mut().find(|c| c.hash == hash) {
-                            existing.target_mip = existing.target_mip.max(chosen_mip);
-                            existing.forced_budget = true;
-                        } else {
-                            demotions.push(TransitionCandidate {
-                                hash,
-                                target_mip: chosen_mip,
-                                pinned: false,
-                                priority,
-                                forced_budget: true,
-                            });
-                        }
-                        demoting_set.insert(hash, chosen_mip);
-                        promotions.retain(|p| p.hash != hash);
-                        projected_active = projected_active.saturating_sub(chosen_savings);
-                    }
-                    VictimTarget::Array(key) => {
-                        let Some(entry) = self.arrays.get(&key) else {
-                            continue;
-                        };
-                        let Some(first) = entry.layers.first() else {
-                            continue;
-                        };
-                        let physical_layers = entry.texture.depth_or_array_layers();
-                        let mut chosen_mip = tail_mip;
-                        let mut chosen_savings = 0u64;
-                        for cand_mip in (already_at + 1)..=tail_mip {
-                            let Some(cand_plan) = resolve_array_mip_plan(
-                                first,
-                                features,
-                                backend,
-                                physical_layers,
-                                cand_mip,
-                                true,
-                            ) else {
-                                continue;
-                            };
-                            if cand_plan.base_mip <= already_at {
-                                continue;
-                            }
-                            let cand_mips =
-                                first.mip_level_count().saturating_sub(cand_plan.base_mip);
-                            let cand_bytes = texture_mip_chain_bytes(
-                                cand_plan.physical_extent,
-                                cand_plan.format,
-                                cand_mips,
-                                physical_layers,
-                            );
-                            let cand_savings = already_at_bytes.saturating_sub(cand_bytes);
-                            chosen_mip = cand_plan.base_mip;
-                            chosen_savings = cand_savings;
-                            if cand_savings >= excess {
-                                break;
-                            }
-                        }
-                        if chosen_savings == 0 {
-                            continue;
-                        }
-                        if let Some(existing) = array_demotions.iter_mut().find(|c| c.key == key) {
-                            existing.target_mip = existing.target_mip.max(chosen_mip);
-                            existing.forced_budget = true;
-                        } else {
-                            array_demotions.push(ArrayTransitionCandidate {
-                                key,
-                                target_mip: chosen_mip,
-                                pinned: false,
-                                priority,
-                                forced_budget: true,
-                            });
-                        }
-                        array_demoting_set.insert(key, chosen_mip);
-                        array_promotions.retain(|p| p.key != key);
-                        projected_active = projected_active.saturating_sub(chosen_savings);
-                    }
-                }
-            }
-        }
-
-        // Order demotions (forced-budget first, then largest byte savings) and promotions
-        // (pinned first, then highest priority, then deterministic hash).
-        demotions.sort_unstable_by_key(|cand| {
-            let bytes = self
-                .images
-                .get(&cand.hash)
-                .map_or(0, |entry| entry.resident_bytes);
-            (
-                Reverse(cand.forced_budget),
-                cand.priority,
-                Reverse(bytes),
-                cand.hash.as_bytes(),
-            )
-        });
-        array_demotions.sort_unstable_by_key(|cand| {
-            let bytes = self
-                .arrays
-                .get(&cand.key)
-                .map_or(0, |entry| entry.resident_bytes);
-            (
-                Reverse(cand.forced_budget),
-                cand.priority,
-                Reverse(bytes),
-                cand.key.digest,
-            )
-        });
-        promotions.sort_unstable_by_key(|cand| {
-            (
-                Reverse(cand.pinned),
-                Reverse(cand.priority),
-                cand.hash.as_bytes(),
-            )
-        });
-        array_promotions.sort_unstable_by_key(|cand| {
-            (
-                Reverse(cand.pinned),
-                Reverse(cand.priority),
-                cand.key.digest,
-            )
-        });
-
-        let mut staged_count = 0usize;
-        let mut staged_bytes = 0u64;
-        let mut committed_active_estimate = self.active_bytes();
-
-        // 1a. Stage single-image demotions first so shrinking residency frees budget for promotions.
-        for cand in demotions {
-            if staged_count >= max_transitions {
-                break;
-            }
-            let Some(old_entry) = self.images.get(&cand.hash).cloned() else {
-                continue;
-            };
-            let plan = resolve_mip_plan(&old_entry.asset, features, cand.target_mip, true);
-            if plan.base_mip <= old_entry.resident_base_mip
-                && plan.format == old_entry.texture.format()
-            {
-                continue;
-            }
-            let new_mips = old_entry
-                .asset
-                .mip_level_count()
-                .saturating_sub(plan.base_mip);
-            let new_bytes = texture_mip_chain_bytes(plan.physical_extent, plan.format, new_mips, 1);
-            if staged_count > 0
-                && !cand.forced_budget
-                && staged_bytes.saturating_add(new_bytes) > config.migration_headroom_bytes
-            {
-                continue;
-            }
-            match self.stage_single_image_migration(
-                context, encoder, work, &old_entry, plan, &limits, false,
-            ) {
-                Ok(Some(new_entry)) => {
-                    committed_active_estimate = committed_active_estimate
-                        .saturating_sub(old_entry.resident_bytes)
-                        .saturating_add(new_entry.resident_bytes);
-                    staged_bytes = staged_bytes.saturating_add(new_entry.resident_bytes);
-                    self.streaming
-                        .pending_migrations
-                        .push(PendingMigration::Image {
-                            hash: cand.hash,
-                            new_entry,
-                            is_promotion: false,
-                        });
-                    staged_count += 1;
-                }
-                Ok(None) => {}
-                Err(error) if !is_fatal_migration_error(&error) => {}
-                Err(error) => return Err(error),
-            }
-        }
-
-        // 1b. Stage D2Array demotions before promotions so freed array VRAM is immediately reusable.
-        for cand in array_demotions {
-            if staged_count >= max_transitions {
-                break;
-            }
-            let Some(old_entry) = self.arrays.get(&cand.key).cloned() else {
-                continue;
-            };
-            let Some(first) = old_entry.layers.first() else {
-                continue;
-            };
-            let physical_layers = old_entry.texture.depth_or_array_layers();
-            let Some(plan) = resolve_array_mip_plan(
-                first,
-                features,
-                backend,
-                physical_layers,
-                cand.target_mip,
-                true,
-            ) else {
-                continue;
-            };
-            if plan.base_mip <= old_entry.resident_base_mip
-                && plan.format == old_entry.texture.format()
-            {
-                continue;
-            }
-            let new_mips = first.mip_level_count().saturating_sub(plan.base_mip);
-            let new_bytes = texture_mip_chain_bytes(
-                plan.physical_extent,
-                plan.format,
-                new_mips,
-                physical_layers,
+            planner.consider(
+                policy,
+                resident,
+                entry.history.stage(),
+                self.streaming.demands.get(&hash).copied(),
+                |mip| source.cost(device, mip),
             );
-            if staged_count > 0
-                && !cand.forced_budget
-                && staged_bytes.saturating_add(new_bytes) > config.migration_headroom_bytes
-            {
+        }
+        for (&key, entry) in self.arrays.iter_mut() {
+            if !entry.streamable {
                 continue;
             }
-            match self
-                .stage_array_migration(context, encoder, work, &old_entry, plan, &limits, false)
-            {
-                Ok(Some(new_entry)) => {
-                    committed_active_estimate = committed_active_estimate
-                        .saturating_sub(old_entry.resident_bytes)
-                        .saturating_add(new_entry.resident_bytes);
-                    staged_bytes = staged_bytes.saturating_add(new_entry.resident_bytes);
-                    self.streaming
-                        .pending_migrations
-                        .push(PendingMigration::Array {
-                            key: cand.key,
-                            new_entry,
-                            is_promotion: false,
-                        });
-                    staged_count += 1;
-                }
-                Ok(None) => {}
-                Err(error) if !is_fatal_migration_error(&error) => {}
-                Err(error) => return Err(error),
-            }
-        }
-
-        // 2. Stage single-image promotions (pinned first, progressive multi-frame staging steps,
-        // and one-per-frame oversized single-level promotion when a single mip exceeds the cap).
-        for cand in promotions {
-            if staged_count >= max_transitions {
-                break;
-            }
-            let Some(old_entry) = self.images.get(&cand.hash).cloned() else {
+            let Some(source) = MipSource::array(&entry.layers, &entry.texture) else {
                 continue;
             };
-            let total_mips = old_entry.asset.mip_level_count();
-            let mut chosen_plan = None;
-            let start_mip = cand.target_mip;
-            for try_mip in start_mip..old_entry.resident_base_mip {
-                let plan = resolve_mip_plan(&old_entry.asset, features, try_mip, true);
-                if plan.base_mip >= old_entry.resident_base_mip
-                    && plan.format == old_entry.texture.format()
-                {
-                    break;
+            let mut tail = 0;
+            let mut demand = self.streaming.array_demands.get(&key).copied();
+            for layer in entry.layers.iter() {
+                if layer.is_streamable() {
+                    tail = tail.max(layer.tail_base_mip());
                 }
-                let new_mips = total_mips.saturating_sub(plan.base_mip);
-                let new_bytes =
-                    texture_mip_chain_bytes(plan.physical_extent, plan.format, new_mips, 1);
-                let delta = new_bytes.saturating_sub(old_entry.resident_bytes);
-                if !cand.pinned && committed_active_estimate.saturating_add(delta) > budget_bytes {
+                if let Some(&layer_demand) = self.streaming.demands.get(&layer.content_hash()) {
+                    demand = Some(demand.map_or(layer_demand, |d| d.merge(layer_demand)));
+                }
+            }
+            let resident = Residency {
+                target: MigrationTarget::Array(key),
+                mip: entry.resident_base_mip,
+                bytes: entry.resident_bytes,
+                tail: source.tail(tail, policy.config),
+            };
+            planner.consider(policy, resident, entry.history.stage(), demand, |mip| {
+                source.cost(device, mip)
+            });
+        }
+        planner.finish(|target, mip| target.source(&self.images, &self.arrays)?.cost(device, mip));
+        // A blocking consumer rolls back every demotion until its mip-0 view exists.
+        // Reserve the first attempt for that pin, still subject to normal admission.
+        if let Some(hash) = self.streaming.blocking_image
+            && let Some(index) = planner
+                .candidates
+                .iter()
+                .position(|c| c.target == MigrationTarget::Image(hash))
+        {
+            planner.candidates[..=index].rotate_right(1);
+        }
+    }
+
+    fn choose_step(
+        &self,
+        device: MipDevice,
+        candidate: MigrationCandidate,
+        active: u64,
+    ) -> Result<Option<(ResolvedMipPlan, bool)>, WgpuRenderError> {
+        let Some(source) = candidate.target.source(&self.images, &self.arrays) else {
+            return Ok(None);
+        };
+        let first = self.streaming.pending_migrations.is_empty();
+        let end = if candidate.promotion() {
+            candidate.resident_mip
+        } else {
+            candidate.target_mip + 1
+        };
+        for mip in candidate.target_mip..end {
+            let Some(plan) = source.resolve(device, mip) else {
+                continue;
+            };
+            if plan.format == source.format
+                && (if candidate.promotion() {
+                    plan.base_mip >= candidate.resident_mip
+                } else {
+                    plan.base_mip <= candidate.resident_mip
+                })
+            {
+                break;
+            }
+            let bytes = source.bytes(&plan);
+            let mut oversized = false;
+            if candidate.promotion() {
+                if !candidate.pinned
+                    && active.saturating_add(bytes.saturating_sub(candidate.resident_bytes))
+                        > self.streaming.budget_bytes
+                {
                     continue;
                 }
-                let upload_range = migration_upload_range(
-                    old_entry.resident_base_mip,
-                    old_entry.texture.format(),
+                let range = migration_upload_range(
+                    candidate.resident_mip,
+                    source.format,
                     plan.base_mip,
                     plan.format,
-                    total_mips,
+                    source.asset.mip_level_count(),
                 );
-                let needed_staging = if upload_range.is_empty() {
-                    0
-                } else {
-                    match staging_bytes_for_levels(&old_entry.asset, plan.format, upload_range, 1) {
+                let needed =
+                    match staging_bytes_for_levels(source.asset, plan.format, range, source.layers)
+                    {
                         Ok(bytes) => bytes,
                         Err(error) if !is_fatal_migration_error(&error) => continue,
                         Err(error) => return Err(error),
+                    };
+                if needed > self.remaining {
+                    // A single oversized step or a full-res pin must still make progress.
+                    oversized = self.remaining == self.staging_bytes_per_frame
+                        && ((first && mip + 1 == candidate.resident_mip)
+                            || (candidate.pinned && plan.base_mip == 0));
+                    if !oversized {
+                        continue;
                     }
-                };
-                if needed_staging <= self.remaining {
-                    chosen_plan = Some((plan, new_bytes, false));
-                    break;
-                }
-                let is_single_finest_step = try_mip + 1 == old_entry.resident_base_mip;
-                let allow_oversized_single = is_single_finest_step
-                    && needed_staging > self.staging_bytes_per_frame
-                    && staged_count == 0
-                    && self.remaining == self.staging_bytes_per_frame;
-                let allow_oversized_pinned = cand.pinned
-                    && plan.base_mip == 0
-                    && needed_staging > self.staging_bytes_per_frame
-                    && self.remaining == self.staging_bytes_per_frame;
-                if allow_oversized_single || allow_oversized_pinned {
-                    chosen_plan = Some((plan, new_bytes, true));
-                    break;
                 }
             }
-            let Some((plan, new_bytes, allow_oversized)) = chosen_plan else {
-                continue;
-            };
-            if staged_count > 0
-                && !cand.pinned
-                && staged_bytes.saturating_add(new_bytes) > config.migration_headroom_bytes
+            if !first
+                && !candidate.pinned
+                && !candidate.forced_budget
+                && self.streaming.pending_migration_bytes.saturating_add(bytes)
+                    > self.streaming.config.migration_headroom_bytes
             {
-                continue;
-            }
-            match self.stage_single_image_migration(
-                context,
-                encoder,
-                work,
-                &old_entry,
-                plan,
-                &limits,
-                allow_oversized,
-            ) {
-                Ok(Some(new_entry)) => {
-                    committed_active_estimate = committed_active_estimate
-                        .saturating_sub(old_entry.resident_bytes)
-                        .saturating_add(new_entry.resident_bytes);
-                    staged_bytes = staged_bytes.saturating_add(new_entry.resident_bytes);
-                    self.streaming
-                        .pending_migrations
-                        .push(PendingMigration::Image {
-                            hash: cand.hash,
-                            new_entry,
-                            is_promotion: true,
-                        });
-                    staged_count += 1;
-                }
-                Ok(None) => {}
-                Err(error) if !is_fatal_migration_error(&error) => {}
-                Err(error) => return Err(error),
-            }
-        }
-
-        // 3. Stage coherent D2Array promotions with progressive staging stepping and oversized
-        // single-level fallback so 4-layer 1024^2 arrays never starve under 16/8 MiB staging caps.
-        for cand in array_promotions {
-            if staged_count >= max_transitions {
                 break;
             }
-            let Some(old_entry) = self.arrays.get(&cand.key).cloned() else {
-                continue;
-            };
-            let Some(first) = old_entry.layers.first() else {
-                continue;
-            };
-            let total_mips = first.mip_level_count();
-            let physical_layers = old_entry.texture.depth_or_array_layers();
-            let mut chosen_plan = None;
-            for try_mip in cand.target_mip..old_entry.resident_base_mip {
-                let Some(plan) = resolve_array_mip_plan(
-                    first,
-                    features,
-                    backend,
-                    physical_layers,
-                    try_mip,
-                    true,
-                ) else {
-                    continue;
-                };
-                if plan.base_mip >= old_entry.resident_base_mip
-                    && plan.format == old_entry.texture.format()
-                {
-                    break;
-                }
-                let new_mips = total_mips.saturating_sub(plan.base_mip);
-                let new_bytes = texture_mip_chain_bytes(
-                    plan.physical_extent,
-                    plan.format,
-                    new_mips,
-                    physical_layers,
-                );
-                let delta = new_bytes.saturating_sub(old_entry.resident_bytes);
-                if !cand.pinned && committed_active_estimate.saturating_add(delta) > budget_bytes {
-                    continue;
-                }
-                let upload_range = migration_upload_range(
-                    old_entry.resident_base_mip,
-                    old_entry.texture.format(),
-                    plan.base_mip,
-                    plan.format,
-                    total_mips,
-                );
-                let needed_staging = if upload_range.is_empty() {
-                    0
-                } else {
-                    match staging_bytes_for_levels(
-                        first,
-                        plan.format,
-                        upload_range,
-                        physical_layers,
-                    ) {
-                        Ok(bytes) => bytes,
-                        Err(error) if !is_fatal_migration_error(&error) => continue,
-                        Err(error) => return Err(error),
-                    }
-                };
-                if needed_staging <= self.remaining {
-                    chosen_plan = Some((plan, new_bytes, false));
-                    break;
-                }
-                let is_single_finest_step = try_mip + 1 == old_entry.resident_base_mip;
-                let allow_oversized_single = is_single_finest_step
-                    && needed_staging > self.staging_bytes_per_frame
-                    && staged_count == 0
-                    && self.remaining == self.staging_bytes_per_frame;
-                let allow_oversized_pinned = cand.pinned
-                    && plan.base_mip == 0
-                    && needed_staging > self.staging_bytes_per_frame
-                    && self.remaining == self.staging_bytes_per_frame;
-                if allow_oversized_single || allow_oversized_pinned {
-                    chosen_plan = Some((plan, new_bytes, true));
-                    break;
-                }
-            }
-            let Some((plan, new_bytes, allow_oversized)) = chosen_plan else {
-                continue;
-            };
-            if staged_count > 0
-                && !cand.pinned
-                && staged_bytes.saturating_add(new_bytes) > config.migration_headroom_bytes
-            {
-                continue;
-            }
-            match self.stage_array_migration(
-                context,
-                encoder,
-                work,
-                &old_entry,
-                plan,
-                &limits,
-                allow_oversized,
-            ) {
-                Ok(Some(new_entry)) => {
-                    committed_active_estimate = committed_active_estimate
-                        .saturating_sub(old_entry.resident_bytes)
-                        .saturating_add(new_entry.resident_bytes);
-                    staged_bytes = staged_bytes.saturating_add(new_entry.resident_bytes);
-                    self.streaming
-                        .pending_migrations
-                        .push(PendingMigration::Array {
-                            key: cand.key,
-                            new_entry,
-                            is_promotion: true,
-                        });
-                    staged_count += 1;
-                }
-                Ok(None) => {}
-                Err(error) if !is_fatal_migration_error(&error) => {}
-                Err(error) => return Err(error),
-            }
+            return Ok(Some((plan, oversized)));
         }
-
-        self.streaming.pending_migration_bytes = self
-            .streaming
-            .pending_migrations
-            .iter()
-            .map(PendingMigration::bytes)
-            .sum();
-        Ok(staged_count)
+        Ok(None)
     }
 
     #[allow(clippy::too_many_arguments)]
@@ -1629,9 +965,7 @@ impl GpuImageCache {
             resident_base_mip: new_base,
             resident_bytes,
             streamable: plan.streamable,
-            coarse_demand_frames: 0,
-            unused_frames: 0,
-            last_demanded_frame: old.last_demanded_frame,
+            history: old.history.migrated(),
         }))
     }
 
@@ -1763,8 +1097,7 @@ impl GpuImageCache {
             resident_base_mip: new_base,
             resident_bytes,
             streamable: plan.streamable,
-            unused_frames: 0,
-            last_demanded_frame: old.last_demanded_frame,
+            history: old.history.migrated(),
         }))
     }
 
@@ -1861,10 +1194,12 @@ impl GpuImageCache {
     /// `submission`, while old [`GpuAllocation`] tokens drop immediately so every bind-group cache
     /// observes `is_live() == false` and the bumped [`PhysicalImageRevision`] on the next frame.
     pub fn commit_pending_migrations(&mut self, submission: Option<&GpuSubmission>) -> usize {
-        let pending = std::mem::take(&mut self.streaming.pending_migrations);
+        self.streaming.blocking_image = None;
+        self.histories().for_each(|history| history.finish(true));
+        let mut pending = std::mem::take(&mut self.streaming.pending_migrations);
         self.streaming.pending_migration_bytes = 0;
         let mut committed = 0usize;
-        for migration in pending {
+        for migration in pending.drain(..) {
             match migration {
                 PendingMigration::Image {
                     hash,
@@ -1898,7 +1233,21 @@ impl GpuImageCache {
                 }
             }
         }
+        self.streaming.pending_migrations = pending;
         committed
+    }
+
+    fn histories(&mut self) -> impl Iterator<Item = &mut ResidencyHistory> {
+        self.images
+            .iter_mut()
+            .filter(|(_, entry)| entry.streamable)
+            .map(|(_, entry)| &mut entry.history)
+            .chain(
+                self.arrays
+                    .iter_mut()
+                    .filter(|(_, entry)| entry.streamable)
+                    .map(|(_, entry)| &mut entry.history),
+            )
     }
 
     fn enqueue_retired(
@@ -1925,6 +1274,7 @@ impl GpuImageCache {
     /// Discards all uncommitted staged mip migrations (e.g., on `TargetsBusy`, encoder discard,
     /// `abort_frame`, or device loss), leaving previous live textures and allocation IDs intact.
     pub fn rollback_pending_migrations(&mut self) -> usize {
+        self.histories().for_each(|history| history.finish(false));
         let count = self.streaming.pending_migrations.len();
         self.streaming.pending_migrations.clear();
         self.streaming.pending_migration_bytes = 0;

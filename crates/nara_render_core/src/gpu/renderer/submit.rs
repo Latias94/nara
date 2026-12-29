@@ -977,8 +977,8 @@ impl Renderer {
                 }
                 return Err(error);
             }
-            let should_commit_migrations =
-                mip_upload_cmd.is_some() && (commit_empty || !targets.is_empty());
+            // Demand history advances on committed frames even without a GPU copy.
+            let should_commit_migrations = commit_empty || !targets.is_empty();
             let mut retained = std::mem::take(&mut self.resources.retained);
             if should_commit_migrations {
                 if let Some(cmd) = mip_upload_cmd {
@@ -1095,7 +1095,7 @@ impl Renderer {
                 needs_fresh_extraction,
             })
         })();
-        if !committed_migrations && self.resources.images.has_pending_migrations() {
+        if !committed_migrations {
             self.resources.images.rollback_pending_migrations();
         }
         let report = rendered.as_ref().ok();

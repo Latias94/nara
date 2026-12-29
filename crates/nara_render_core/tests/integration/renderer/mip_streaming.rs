@@ -740,7 +740,10 @@ fn build_streamable_rgba8(
 #[test]
 #[ignore = "requires a native WGPU adapter"]
 fn mip_streaming_full_res_view_on_tail_resident_image_promotes_without_livelock() {
+    let sibling = build_color_coded_10_mip_streamable(b"pressure-victim", &MIP_COLORS).0;
+    let victim = sibling.content_hash();
     struct SwitchableFullResPass {
+        sibling: ImageAsset,
         image: ImageAsset,
         require_full_res: Arc<AtomicBool>,
         pipeline: Option<wgpu::RenderPipeline>,
@@ -748,6 +751,7 @@ fn mip_streaming_full_res_view_on_tail_resident_image_promotes_without_livelock(
 
     impl RenderPass for SwitchableFullResPass {
         fn execute(&mut self, context: &mut RenderPassContext<'_>) -> Result<(), WgpuRenderError> {
+            let _ = context.sampled_image(&self.sibling)?;
             let view = if self.require_full_res.load(Ordering::Acquire) {
                 context.sampled_image_full_res(&self.image)?
             } else {
@@ -810,6 +814,7 @@ fn mip_streaming_full_res_view_on_tail_resident_image_promotes_without_livelock(
         .register_overlay(
             PassId("test.full_res_switch"),
             SwitchableFullResPass {
+                sibling,
                 image,
                 require_full_res: Arc::clone(&require_full_res),
                 pipeline: None,
@@ -818,7 +823,21 @@ fn mip_streaming_full_res_view_on_tail_resident_image_promotes_without_livelock(
         .unwrap();
 
     let extent = Extent2d::new(8, 8).unwrap();
-    let world = World::new();
+    let mut world = World::new();
+    world.insert_resource(RenderMemoryBudget {
+        mip_streaming: MipStreamingConfig {
+            max_mip_transitions_per_frame: 1,
+            ..MipStreamingConfig::minimal_test()
+        },
+        ..RenderMemoryBudget::desktop()
+    });
+    renderer
+        .render_to_image(
+            &world,
+            &RenderInput::capture(&world, offscreen_packet(extent, 0)),
+        )
+        .unwrap();
+    renderer.submit_mip_demand(ImageMipDemand::pinned(victim));
 
     // Frame 1: normal sampled_image mounts tail (mip 3 = Yellow).
     let (out1, _) = renderer
@@ -836,6 +855,8 @@ fn mip_streaming_full_res_view_on_tail_resident_image_promotes_without_livelock(
     assert_eq!(px1, MIP_COLORS[3]);
     assert_eq!(renderer.image_resident_base_mip(hash), Some(3));
 
+    assert_eq!(renderer.image_resident_base_mip(victim), Some(0));
+    renderer.set_memory_pressure(nara_core::MemoryPressureLevel::Critical);
     // Frame 2: consumer switches to full_res_view on the tail-resident image -> returns TargetsBusy
     // and records pinned demand without baking the tail mip.
     require_full_res.store(true, Ordering::Release);
@@ -848,6 +869,7 @@ fn mip_streaming_full_res_view_on_tail_resident_image_promotes_without_livelock(
     ));
     assert_eq!(renderer.image_resident_base_mip(hash), Some(3));
 
+    assert_eq!(renderer.image_resident_base_mip(victim), Some(0));
     // Frame 3: stage_pending_migrations stages mip 0 ahead of consumer passes, full_res_view
     // resolves the pending mip-0 view, and the frame SUCCEEDS sampling Red mip 0 (no livelock!).
     let (out3, _) = renderer
@@ -868,6 +890,14 @@ fn mip_streaming_full_res_view_on_tail_resident_image_promotes_without_livelock(
     );
     assert_eq!(renderer.image_resident_base_mip(hash), Some(0));
     assert_eq!(calls[0].load(Ordering::Relaxed), 1);
+    assert_eq!(renderer.image_resident_base_mip(victim), Some(0));
+    renderer
+        .render_to_image(
+            &world,
+            &RenderInput::capture(&world, offscreen_packet(extent, 4)),
+        )
+        .unwrap();
+    assert_eq!(renderer.image_resident_base_mip(victim), Some(3));
     renderer.check_errors().unwrap();
 }
 
@@ -1407,6 +1437,7 @@ fn mip_streaming_d2_array_unused_eviction_and_budget_victims_demote_to_tail() {
     world.insert_resource(RenderMemoryBudget {
         mip_streaming: MipStreamingConfig {
             unused_evict_frames: 3,
+            max_mip_transitions_per_frame: 1,
             ..MipStreamingConfig::minimal_test()
         },
         ..RenderMemoryBudget::desktop()
@@ -1425,9 +1456,29 @@ fn mip_streaming_d2_array_unused_eviction_and_budget_victims_demote_to_tail() {
     // Cold load + promote array to mip 0 (~2.796 MiB).
     step(&mut renderer, &world);
     assert_eq!(renderer.array_resident_base_mip(&layers), Some(3));
-    renderer.submit_array_mip_demand(&layers, 0, false, 100);
+    renderer.submit_mip_demand(ImageMipDemand::new(pin_hash, 0, 1));
+    renderer.submit_array_mip_demand(&layers, 0, true, u32::MAX);
+    step(&mut renderer, &world);
+    assert_eq!(renderer.image_resident_base_mip(pin_hash), Some(3));
+    assert_eq!(renderer.array_resident_base_mip(&layers), Some(0));
+
+    // A single coarse request must not evict the newly pinned array.
+    renderer.submit_array_mip_demand(&layers, 2, false, 100);
     step(&mut renderer, &world);
     assert_eq!(renderer.array_resident_base_mip(&layers), Some(0));
+
+    // Merge the finer fractional layer request with an integer array demand.
+    // A request in the band resets the streak, then four requests at LOD 1.5 demote.
+    for (quarters, expected) in [(5, 0), (6, 0), (6, 0), (6, 0), (6, 1)] {
+        renderer.submit_array_mip_demand(&layers, 2, false, 100);
+        renderer.submit_mip_demand(ImageMipDemand::from_quarter_mips(
+            layers[1].content_hash(),
+            quarters,
+            1,
+        ));
+        step(&mut renderer, &world);
+        assert_eq!(renderer.array_resident_base_mip(&layers), Some(expected));
+    }
 
     // Stop demanding array for `unused_evict_frames` (3) frames -> demotes to tail mip 3!
     for _ in 0..3 {
@@ -1436,6 +1487,21 @@ fn mip_streaming_d2_array_unused_eviction_and_budget_victims_demote_to_tail() {
     assert_eq!(renderer.array_resident_base_mip(&layers), Some(3));
     assert!(renderer.mip_residency_stats().demotions >= 1);
 
+    // Reverse the competition under the same one-transition budget.
+    renderer.submit_mip_demand(ImageMipDemand::pinned(pin_hash));
+    renderer.submit_array_mip_demand(&layers, 0, false, u32::MAX);
+    step(&mut renderer, &world);
+    assert_eq!(renderer.image_resident_base_mip(pin_hash), Some(0));
+    assert_eq!(renderer.array_resident_base_mip(&layers), Some(3));
+    for _ in 0..3 {
+        step(&mut renderer, &world);
+    }
+    assert_eq!(renderer.image_resident_base_mip(pin_hash), Some(3));
+
+    world
+        .resource_mut::<RenderMemoryBudget>()
+        .mip_streaming
+        .max_mip_transitions_per_frame = 4;
     // Re-promote BOTH array (lower priority = 20) and single image (higher priority = 200) to mip 0,
     // then tighten sampled_image_budget_bytes to 1.6 MiB -> budget_victims must demote the array!
     renderer.submit_array_mip_demand(&layers, 0, false, 20);
@@ -1457,5 +1523,86 @@ fn mip_streaming_d2_array_unused_eviction_and_budget_victims_demote_to_tail() {
     assert_eq!(renderer.image_resident_base_mip(pin_hash), Some(0));
     assert_eq!(renderer.array_resident_base_mip(&layers), Some(3));
     assert!(renderer.mip_residency_stats().active_bytes <= tight_budget);
+    renderer.check_errors().unwrap();
+}
+
+#[test]
+#[ignore = "requires a native WGPU adapter"]
+fn mip_streaming_only_committed_unpaused_streaks_demote_images_and_arrays() {
+    struct Touch {
+        layers: Arc<[ImageAsset]>,
+        busy: Arc<AtomicBool>,
+    }
+    impl RenderPass for Touch {
+        fn execute(&mut self, context: &mut RenderPassContext<'_>) -> Result<(), WgpuRenderError> {
+            let _ = context.sampled_image(&self.layers[0])?;
+            let _ = context.sampled_image_array(&self.layers)?;
+            if self.busy.load(Ordering::Acquire) {
+                return Err(WgpuRenderError::TargetsBusy);
+            }
+            Ok(())
+        }
+    }
+    let mut renderer = Renderer::new(crate::gpu::isolated_gpu(None, Default::default()));
+    let layers: Arc<[ImageAsset]> = Arc::from([
+        build_color_coded_10_mip_streamable(b"history-a", &MIP_COLORS).0,
+        build_color_coded_10_mip_streamable(b"history-b", &MIP_COLORS).0,
+    ]);
+    let hash = layers[0].content_hash();
+    let busy = Arc::new(AtomicBool::new(false));
+    renderer
+        .passes_mut()
+        .register_overlay(
+            PassId("test.history"),
+            Touch {
+                layers: layers.clone(),
+                busy: busy.clone(),
+            },
+        )
+        .unwrap();
+    let mut world = World::new();
+    let mut frame = 0;
+    let mut step = |mip: Option<u32>, fail, slots, expected| {
+        world.insert_resource(RenderMemoryBudget {
+            mip_streaming: MipStreamingConfig {
+                unused_evict_frames: 2,
+                demote_grace_frames: 2,
+                max_mip_transitions_per_frame: slots,
+                ..MipStreamingConfig::minimal_test()
+            },
+            ..RenderMemoryBudget::desktop()
+        });
+        if let Some(mip) = mip {
+            renderer.submit_mip_demand(ImageMipDemand::new(hash, mip, 1));
+        }
+        busy.store(fail, Ordering::Release);
+        frame += 1;
+        let packet = offscreen_packet(Extent2d::new(8, 8).unwrap(), frame);
+        let result = renderer.render_to_image(&world, &RenderInput::capture(&world, packet));
+        if fail {
+            assert!(matches!(result, Err(WgpuRenderError::TargetsBusy)));
+        } else {
+            result.unwrap();
+        }
+        assert_eq!(
+            renderer.image_resident_base_mip(hash),
+            Some(expected),
+            "image frame {frame}"
+        );
+        assert_eq!(
+            renderer.array_resident_base_mip(&layers),
+            Some(expected),
+            "array frame {frame}"
+        );
+    };
+    step(None, false, 2, 3);
+    for demand in [Some(5), None] {
+        step(Some(0), false, 2, 0);
+        step(demand, true, 2, 0);
+        step(demand, false, 2, 0);
+        step(Some(0), false, 0, 0);
+        step(demand, false, 2, 0);
+        step(demand, false, 2, 3);
+    }
     renderer.check_errors().unwrap();
 }

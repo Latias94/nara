@@ -7,7 +7,7 @@ use thiserror::Error;
 use uuid::Uuid;
 
 use crate::{
-    SceneInstanceId, SceneLoadState, SceneManager, WorldOriginOffset3d, WorldPartitionState,
+    SceneActivationKey, SceneInstanceId, SceneLoadState, SceneManager, WorldOriginOffset3d,
     spatial::{GlobalTransform, OriginExempt, SpatialAffineOverride, Transform, hierarchy_into},
 };
 
@@ -297,9 +297,11 @@ pub struct ChunkStateSnapshot {
     pub inbound: Vec<MigratedInboundRecord>,
 }
 
-/// Errors returned while encoding, decoding, or validating a [`PartitionLedgerSnapshot`].
+/// Errors returned during partition ledger persistence and reconciliation.
 #[derive(Clone, Debug, PartialEq, Eq, Error)]
 pub enum PartitionLedgerError {
+    #[error("chunk does not match the current ready region activation")]
+    InvalidActivation,
     #[error("partition ledger payload is missing its header magic")]
     InvalidHeader,
     #[error("unsupported partition ledger snapshot version {0}")]
@@ -1064,14 +1066,42 @@ impl<'a> ByteReader<'a> {
 }
 
 /// Summary produced when reconciling a resident partition chunk against the ledger.
-#[derive(Clone, Debug, Default, PartialEq, Eq)]
+#[must_use = "check refusal before treating the activation as reconciled"]
+#[derive(Clone, Debug, PartialEq, Eq)]
 pub struct ReconcileChunkReport {
+    /// Full identity of the attempted activation, including its Z coordinate and generation.
+    pub activation: SceneActivationKey,
+    /// XY projection for 2D callers.
     pub chunk: ChunkCoord2d,
+    /// Admission failure. A refused activation leaves the ledger and its entities unchanged.
+    pub refusal: Option<PartitionLedgerError>,
     pub already_reconciled: bool,
     pub spawned_fresh: usize,
     pub restored_mutated: usize,
     pub suppressed_despawned: usize,
     pub duplicates_prevented: usize,
+}
+
+impl ReconcileChunkReport {
+    fn new(activation: SceneActivationKey) -> Self {
+        Self {
+            chunk: ChunkCoord2d::from_grid_coord(activation.region.coord()),
+            activation,
+            refusal: None,
+            already_reconciled: false,
+            spawned_fresh: 0,
+            restored_mutated: 0,
+            suppressed_despawned: 0,
+            duplicates_prevented: 0,
+        }
+    }
+
+    fn invalid_activation(attempt: SceneActivationKey) -> Self {
+        Self {
+            refusal: Some(PartitionLedgerError::InvalidActivation),
+            ..Self::new(attempt)
+        }
+    }
 }
 
 /// Live ECS entity binding for a unique [`PersistentPlacementId`].
@@ -1453,7 +1483,9 @@ impl PartitionChunkLedger {
     ///
     /// Note: `WorldPartitionPlugin` now performs ledger suppression, inbound restoration, and
     /// typed appliers **pre-`Ready`** during atomic publish so live streaming has zero pop-in.
-    /// This helper remains available for direct unit tests and manual callers.
+    /// A matching ready instance supplies its full region and generation. Standalone 2D
+    /// chunks occupy the XY plane and use generation zero. Use IDs outside the manager's
+    /// issued range for standalone chunks. Retired IDs remain reserved.
     pub fn reconcile_chunk(
         &mut self,
         world: &mut World,
@@ -1462,51 +1494,78 @@ impl PartitionChunkLedger {
         instance: SceneInstanceId,
         spawned: &[(EntityUuid, Entity)],
     ) -> ReconcileChunkReport {
-        let region = self.resolve_2d_write_region(chunk, scene);
-        if self.active_instance(region) == Some(instance) {
-            return ReconcileChunkReport {
-                chunk,
-                already_reconciled: true,
-                ..Default::default()
+        let region = chunk.to_region_id(scene);
+        let manual = SceneActivationKey::new(region, instance, 0);
+        if let Some(manager) = world.get_resource::<SceneManager>()
+            && manager.issued_instance_id(instance)
+        {
+            let Some(key) = manager.ready_region_activation(instance).filter(|key| {
+                key.region.scene == scene && key.region.x == chunk.x && key.region.y == chunk.y
+            }) else {
+                return ReconcileChunkReport::invalid_activation(manual);
             };
+            return self.reconcile_activation(world, key, spawned);
         }
+        if self
+            .active_generation(region)
+            .is_some_and(|generation| generation != 0)
+        {
+            return ReconcileChunkReport::invalid_activation(manual);
+        }
+        self.reconcile_activation(world, manual, spawned)
+    }
 
-        let mut report = ReconcileChunkReport {
-            chunk,
-            ..Default::default()
-        };
+    fn is_reconciled(&self, key: SceneActivationKey) -> bool {
+        self.regions
+            .get(&key.region)
+            .and_then(|record| record.active_instance)
+            == Some((key.instance, key.generation))
+    }
 
-        let Ok(usage) = self.with_region(region) else {
+    fn reconcile_activation(
+        &mut self,
+        world: &mut World,
+        key: SceneActivationKey,
+        spawned: &[(EntityUuid, Entity)],
+    ) -> ReconcileChunkReport {
+        let SceneActivationKey {
+            region,
+            instance,
+            generation,
+        } = key;
+        let mut report = ReconcileChunkReport::new(key);
+        let chunk = report.chunk;
+        report.already_reconciled = self.is_reconciled(key);
+        if report.already_reconciled {
             return report;
+        }
+        self.usage = match self.with_region(region) {
+            Ok(usage) => usage,
+            Err(error) => {
+                report.refusal = Some(error);
+                return report;
+            }
         };
-        self.usage = usage;
         self.bump_revision();
-        let mut old_active = None;
-        let stale_entities: Vec<Entity> = self
-            .regions
-            .get_mut(&region)
-            .map(|record| {
-                if let Some((old_instance, old_gen)) = record.active_instance.take() {
-                    old_active = Some((old_instance, old_gen));
-                    if old_instance != instance
-                        && let Some(mut manager) = world.get_resource_mut::<SceneManager>()
-                    {
-                        manager.despawn_scene(old_instance);
-                    }
-                }
-                std::mem::take(&mut record.live_entities)
-                    .into_values()
-                    .collect()
-            })
-            .unwrap_or_default();
-        if let Some((old_instance, old_gen)) = old_active {
+        let record = self.regions.entry(region).or_default();
+        let mut stale_entities = std::mem::take(&mut record.live_entities);
+        if let Some((old_instance, old_gen)) = record.active_instance.take() {
+            if old_instance == instance {
+                // A manual binding may predate the manager's generation. Keep its live rows.
+                let retained: BTreeSet<_> = spawned.iter().map(|&(_, entity)| entity).collect();
+                stale_entities.retain(|_, entity| !retained.contains(entity));
+            } else if old_gen != 0
+                && let Some(mut manager) = world.get_resource_mut::<SceneManager>()
+            {
+                manager.despawn_scene(old_instance);
+            }
             self.active_placements.retain(|_, active| {
                 !(active.owner == OwnershipTarget::Region(region)
                     && active.instance == Some(old_instance)
                     && active.generation == old_gen)
             });
         }
-        for stale in stale_entities {
+        for stale in stale_entities.into_values() {
             if world.despawn(stale) {
                 report.duplicates_prevented += 1;
                 self.duplicate_spawns_prevented = self.duplicate_spawns_prevented.saturating_add(1);
@@ -1516,8 +1575,8 @@ impl PartitionChunkLedger {
         let mut actions = Vec::with_capacity(spawned.len());
         let mut seen_in_batch = BTreeSet::new();
         {
-            let record = self.regions.entry(region).or_default();
-            record.active_instance = Some((instance, 0));
+            record.active_instance = Some((instance, generation));
+            record.last_generation = record.last_generation.max(generation);
             record.visit_count = record.visit_count.saturating_add(1);
             for &(entity_uuid, entity) in spawned {
                 if !seen_in_batch.insert(entity_uuid) {
@@ -1527,18 +1586,9 @@ impl PartitionChunkLedger {
                 match record.persisted_entities.get(&entity_uuid) {
                     Some(ChunkEntityState::Despawned | ChunkEntityState::Migrated { .. }) => {
                         actions.push(ReconcileAction::SuppressDespawned(entity));
+                        continue;
                     }
                     Some(ChunkEntityState::Mutated { revision, state }) => {
-                        record.live_entities.insert(entity_uuid, entity);
-                        self.active_placements.insert(
-                            PersistentPlacementId::new(region, entity_uuid),
-                            ActivePlacement {
-                                owner: OwnershipTarget::Region(region),
-                                instance: Some(instance),
-                                generation: 0,
-                                entity,
-                            },
-                        );
                         actions.push(ReconcileAction::RestoreMutated(
                             entity,
                             ChunkEntityPersistedState {
@@ -1550,20 +1600,18 @@ impl PartitionChunkLedger {
                             },
                         ));
                     }
-                    None => {
-                        record.live_entities.insert(entity_uuid, entity);
-                        self.active_placements.insert(
-                            PersistentPlacementId::new(region, entity_uuid),
-                            ActivePlacement {
-                                owner: OwnershipTarget::Region(region),
-                                instance: Some(instance),
-                                generation: 0,
-                                entity,
-                            },
-                        );
-                        report.spawned_fresh += 1;
-                    }
+                    None => report.spawned_fresh += 1,
                 }
+                record.live_entities.insert(entity_uuid, entity);
+                self.active_placements.insert(
+                    PersistentPlacementId::new(region, entity_uuid),
+                    ActivePlacement {
+                        owner: OwnershipTarget::Region(region),
+                        instance: Some(instance),
+                        generation,
+                        entity,
+                    },
+                );
             }
         }
 
@@ -1600,6 +1648,7 @@ impl PartitionChunkLedger {
     /// With pre-`Ready` atomic restoration active on `SceneManager`, chunks loaded through
     /// `WorldPartitionPlugin` are already reconciled before `Ready`, so calling this returns an
     /// empty vector unless chunks were loaded before the ledger resource was inserted.
+    /// Each attempted activation has its own report, including any admission refusal.
     pub fn reconcile_world(world: &mut World) -> Vec<ReconcileChunkReport> {
         if !world.contains_resource::<PartitionChunkLedger>()
             || !world.contains_resource::<SceneManager>()
@@ -1609,52 +1658,32 @@ impl PartitionChunkLedger {
         let mut reports = Vec::new();
         world.resource_scope(|world, mut ledger: Mut<PartitionChunkLedger>| {
             let manager = world.resource::<SceneManager>();
-            let mut ready: BTreeMap<RegionId, SceneInstanceId> = world
-                .get_resource::<WorldPartitionState>()
-                .into_iter()
-                .flat_map(WorldPartitionState::resident_regions)
-                .filter(|&(_, instance)| manager.state(instance) == Some(&SceneLoadState::Ready))
+            let ready: Vec<_> = manager
+                .ready_region_activations()
+                .filter(|&key| !ledger.is_reconciled(key))
                 .collect();
-            for (region, instance) in manager.ready_region_instances() {
-                ready.entry(region).or_insert(instance);
+            // Leave replacements intact until admission succeeds and the old rows can be retired.
+            let replacements: BTreeSet<_> = ready.iter().map(|key| key.region).collect();
+            let stale: Vec<_> = ledger
+                .regions
+                .iter()
+                .filter_map(|(&region, record)| {
+                    let (instance, generation) = record.active_instance?;
+                    (!replacements.contains(&region)
+                        && manager.state(instance) != Some(&SceneLoadState::Ready))
+                    .then_some(SceneActivationKey::new(region, instance, generation))
+                })
+                .collect();
+            for key in stale {
+                ledger.on_region_retiring(world, key.region, key.instance, key.generation);
             }
-            let mut stale_regions = Vec::new();
-            for (&region, record) in &mut ledger.regions {
-                if let Some((active_inst, active_gen)) = record.active_instance
-                    && !ready.contains_key(&region)
-                    && manager.state(active_inst) != Some(&SceneLoadState::Ready)
-                {
-                    record.active_instance = None;
-                    record.live_entities.clear();
-                    stale_regions.push((region, active_inst, active_gen));
-                }
-            }
-            if !stale_regions.is_empty() {
-                ledger.bump_revision();
-            }
-            for (region, active_inst, active_gen) in stale_regions {
-                ledger.active_placements.retain(|_, active| {
-                    !(active.owner == OwnershipTarget::Region(region)
-                        && active.instance == Some(active_inst)
-                        && active.generation == active_gen)
-                });
-            }
-            for (region, instance) in ready {
-                if ledger.active_instance(region) == Some(instance) {
-                    continue;
-                }
+            for key in ready {
                 let entities: Vec<_> = world
                     .resource::<SceneManager>()
-                    .entities(instance)
-                    .map(|map| map.iter().map(|(&uuid, &entity)| (uuid, entity)).collect())
-                    .unwrap_or_default();
-                reports.push(ledger.reconcile_chunk(
-                    world,
-                    ChunkCoord2d::from_grid_coord(region.coord()),
-                    region.scene,
-                    instance,
-                    &entities,
-                ));
+                    .live_entities_after(world, Some(key.instance), None)
+                    .map(|(address, entity)| (address.entity, entity))
+                    .collect();
+                reports.push(ledger.reconcile_activation(world, key, &entities));
             }
         });
         reports
@@ -1693,6 +1722,75 @@ mod tests {
         out.extend_from_slice(&region.y.to_le_bytes());
         out.extend_from_slice(&region.z.to_le_bytes());
         out.extend_from_slice(region.scene.as_uuid().as_bytes());
+    }
+
+    #[test]
+    fn reconciliation_refuses_capacity_before_mutating_either_side() {
+        let mut ledger = PartitionChunkLedger::new();
+        let mut world = World::new();
+        let chunk = ChunkCoord2d::new(3, -1);
+        let instance = SceneInstanceId::from_raw(5);
+        let entities = [world.spawn_empty().id(), world.spawn_empty().id()];
+        let rows = entities.map(|entity| (entity_id(1), entity));
+        ledger.usage.bytes = MAX_LEDGER_PAYLOAD_BYTES;
+        let before = ledger.snapshot();
+        let report = ledger.reconcile_chunk(&mut world, chunk, asset_id(1), instance, &rows);
+        assert_eq!(
+            report.refusal,
+            Some(PartitionLedgerError::LimitExceeded("payload bytes"))
+        );
+        assert_eq!(report.activation.region, chunk.to_region_id(asset_id(1)));
+        assert_eq!(ledger.snapshot(), before);
+        assert_eq!(ledger.revision(), 0);
+        assert_eq!(ledger.usage.bytes, MAX_LEDGER_PAYLOAD_BYTES);
+        assert!(ledger.active_placements.is_empty());
+        assert!(
+            entities
+                .iter()
+                .all(|&entity| world.get_entity(entity).is_ok())
+        );
+    }
+
+    #[test]
+    fn reconciliation_ignores_stale_retirement_and_remembers_the_generation() {
+        let mut ledger = PartitionChunkLedger::new();
+        let mut world = World::new();
+        let region = RegionId::new(asset_id(2), [4, -2, 6]);
+        let placement = PersistentPlacementId::new(region, entity_id(1));
+        ledger
+            .try_record_placement_mutated(placement, "door", "open")
+            .unwrap();
+        let instance = SceneInstanceId::from_raw(7);
+        let key = SceneActivationKey::new(region, instance, 12);
+        let entity = world.spawn_empty().id();
+        let report = ledger.reconcile_activation(&mut world, key, &[(placement.entity, entity)]);
+        assert_eq!(report.restored_mutated, 1);
+        assert_eq!(
+            world
+                .get::<ChunkEntityPersistedState>(entity)
+                .unwrap()
+                .region,
+            region
+        );
+        let revision = ledger.revision();
+        ledger.on_region_retiring(&world, region, instance, key.generation - 1);
+        assert_eq!(ledger.revision(), revision);
+        assert_eq!(ledger.active_instance(region), Some(instance));
+        assert_eq!(ledger.live_entity(region, placement.entity), Some(entity));
+        assert_eq!(
+            ledger.active_placement(placement).unwrap().generation,
+            key.generation
+        );
+        ledger.on_region_retiring(&world, region, instance, key.generation);
+        assert!(ledger.prepare_region_publish(key).is_err());
+        assert!(
+            ledger
+                .prepare_region_publish(SceneActivationKey {
+                    generation: 13,
+                    ..key
+                })
+                .is_ok()
+        );
     }
 
     #[test]

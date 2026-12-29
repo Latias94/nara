@@ -80,6 +80,10 @@ impl CanonicalPath {
     pub fn contains(&self, candidate: &Self) -> bool {
         vfs::contains_path(&self.0, &candidate.0)
     }
+    /// Returns the suffix below this root, or an empty path for the root itself.
+    pub fn relative_path(&self, candidate: &Self) -> Option<PathBuf> {
+        vfs::strip_prefix_under(&self.0, &candidate.0)
+    }
     pub fn for_external_tool(&self) -> Cow<'_, Path> {
         vfs::strip_verbatim_prefix(&self.0)
     }
@@ -285,6 +289,37 @@ mod tests {
             std::os::unix::fs::symlink("missing", foo.as_path()).unwrap();
             assert!(is_link_at(&foo).unwrap());
         }
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn relative_paths_match_drive_and_unc_prefixes_in_either_spelling() {
+        for (ordinary, verbatim) in [
+            (r"z:\Assets", r"\\?\Z:\ASSETS"),
+            (r"\\server\Share\Assets", r"\\?\UNC\SERVER\share\ASSETS"),
+        ] {
+            for (root, target) in [(ordinary, verbatim), (verbatim, ordinary)] {
+                let root = CanonicalPath(root.into());
+                let target = CanonicalPath(target.into());
+                assert_eq!(root.relative_path(&target), Some(PathBuf::new()));
+                let file = CanonicalPath(target.join_portable("Scenes/New.ron"));
+                assert!(root.contains(&file));
+                assert_eq!(
+                    root.relative_path(&file).as_deref(),
+                    Some(Path::new("Scenes/New.ron"))
+                );
+                assert!(file.relative_path(&root).is_none());
+            }
+        }
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn relative_paths_preserve_case_sensitive_roots() {
+        let root = CanonicalPath("/Assets".into());
+        let file = CanonicalPath("/assets/scene.ron".into());
+        assert!(!root.contains(&file));
+        assert!(root.relative_path(&file).is_none());
     }
 
     #[cfg(windows)]

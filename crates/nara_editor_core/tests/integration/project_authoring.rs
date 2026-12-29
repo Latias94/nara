@@ -26,6 +26,101 @@ fn project() -> tempfile::TempDir {
     project
 }
 
+#[test]
+fn relative_document_path_accepts_missing_leaves_and_rejects_escapes() {
+    let directory = project();
+    let assets = directory.path().join("assets");
+    fs::create_dir(assets.join("Scenes")).unwrap();
+    let editor = EditorProject::open(directory.path()).unwrap();
+    let missing = assets.join("Scenes").join("New.scene.ron");
+    assert_eq!(
+        editor.relative_document_path(&missing).unwrap().as_str(),
+        "Scenes/New.scene.ron"
+    );
+    assert!(
+        editor
+            .relative_document_path(&assets.join("..").join("other.scene.ron"))
+            .is_err()
+    );
+    assert!(
+        editor
+            .relative_document_path(&directory.path().join("assets2/other.scene.ron"))
+            .is_err()
+    );
+    #[cfg(windows)]
+    {
+        let ordinary = directory
+            .path()
+            .join("ASSETS")
+            .join("Scenes")
+            .join("New.scene.ron");
+        let verbatim = assets
+            .canonicalize()
+            .unwrap()
+            .join("Scenes")
+            .join("New.scene.ron");
+        for path in [&ordinary, &verbatim] {
+            assert_eq!(
+                editor.relative_document_path(path).unwrap().as_str(),
+                "Scenes/New.scene.ron"
+            );
+        }
+    }
+}
+
+#[test]
+fn relative_document_path_rejects_even_an_in_root_directory_link() {
+    let directory = project();
+    let assets = directory.path().join("assets");
+    let real = assets.join("real");
+    let link = assets.join("alias");
+    fs::create_dir(&real).unwrap();
+    let mut editor = EditorProject::open(directory.path()).unwrap();
+    #[cfg(unix)]
+    std::os::unix::fs::symlink(&real, &link).unwrap();
+    #[cfg(windows)]
+    {
+        let status = std::process::Command::new("cmd")
+            .args(["/c", "mklink", "/J"])
+            .arg(&link)
+            .arg(&real)
+            .output()
+            .unwrap();
+        assert!(status.status.success(), "{status:?}");
+    }
+    assert!(
+        editor
+            .relative_document_path(&real.join("New.scene.ron"))
+            .is_ok()
+    );
+    assert!(
+        editor
+            .relative_document_path(&link.join("New.scene.ron"))
+            .is_err()
+    );
+    #[cfg(any(target_os = "linux", target_os = "macos", windows))]
+    {
+        let mut session = EditorSession::new(
+            EditorDocument::new(document(1)).unwrap(),
+            EditorRegistry::default(),
+        );
+        assert!(matches!(
+            editor.save_new_scene(&mut session, &link.join("New.scene.ron")),
+            Err(ProjectError::Io(error)) if error.kind() == ErrorKind::InvalidInput
+        ));
+        assert!(session.document().path().is_none());
+        let mut workspace = DocumentWorkspace::new();
+        let tab = workspace.open_scene(session).unwrap();
+        let path = VfsPath::new("alias/New.scene.ron").unwrap();
+        assert!(matches!(
+            workspace.save_new_scene(&mut editor, tab, &path, 0),
+            Err(ProjectError::Io(error)) if error.kind() == ErrorKind::InvalidInput
+        ));
+        assert!(editor.assets().entries().is_empty());
+        assert_eq!(fs::read_dir(&real).unwrap().count(), 0);
+    }
+}
+
 fn document(index: u64) -> SceneDocument {
     let mut document = SceneDocument::new(
         format!("ad25c4d9-7626-4a99-adeb-{index:012x}")

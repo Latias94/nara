@@ -84,9 +84,7 @@ impl DocumentWorkspace {
         {
             let document = session.document();
             let path = match document.path() {
-                Some(path) => project
-                    .relative_document_path(path)
-                    .or_else(|_| project.relative_document_path(&path.canonicalize()?))?,
+                Some(path) => project.relative_document_path(path)?,
                 None => VfsPath::new(format!("untitled/{}.scene.ron", document.scene().id))?,
             };
             let mut overlay = record(&graph, path);

@@ -1011,14 +1011,26 @@ impl SceneManager {
         })
     }
 
-    pub(crate) fn ready_region_instances(
+    // IDs are issued monotonically. A retired ID must never become a standalone chunk.
+    pub(crate) fn issued_instance_id(&self, instance: SceneInstanceId) -> bool {
+        (1..=self.next).contains(&instance.raw())
+    }
+
+    pub(crate) fn ready_region_activation(
         &self,
-    ) -> impl Iterator<Item = (RegionId, SceneInstanceId)> + '_ {
-        self.instances.iter().filter_map(|(&instance, entry)| {
-            (entry.state == SceneLoadState::Ready)
-                .then_some(entry.region.map(|region| (region, instance)))
-                .flatten()
-        })
+        instance: SceneInstanceId,
+    ) -> Option<SceneActivationKey> {
+        let entry = self.instances.get(&instance)?;
+        let region = entry.region?;
+        (entry.state.is_ready() && self.region_instances.get(&region) == Some(&instance))
+            .then_some(SceneActivationKey::new(region, instance, entry.generation))
+    }
+
+    /// Both partition preloads and direct region loads register here, in region order.
+    pub(crate) fn ready_region_activations(&self) -> impl Iterator<Item = SceneActivationKey> + '_ {
+        self.region_instances
+            .values()
+            .filter_map(|&instance| self.ready_region_activation(instance))
     }
 
     #[must_use]
@@ -1030,7 +1042,7 @@ impl SceneManager {
         has_live_identity(world, address, entity).then_some(entity)
     }
 
-    pub(super) fn live_entities_after<'a>(
+    pub(crate) fn live_entities_after<'a>(
         &'a self,
         world: &'a World,
         instance: Option<SceneInstanceId>,

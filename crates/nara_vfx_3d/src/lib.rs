@@ -25,8 +25,8 @@ mod vfx;
 
 #[cfg(feature = "wgpu")]
 pub use gpu::{
-    DecalDiagnostics, DecalStats, MAX_PARTICLE_INTERACTORS, StaticSdfVolume3d, Vfx3dRenderPlugin,
-    VfxBudgetDiagnostics, install_vfx_3d,
+    DecalDiagnostics, DecalStats, MAX_PARTICLE_INTERACTORS, ParticleInteractionStats,
+    StaticSdfVolume3d, Vfx3dRenderPlugin, VfxBudgetDiagnostics, install_vfx_3d,
 };
 #[cfg(feature = "runtime")]
 pub use nara_render_data_3d::{
