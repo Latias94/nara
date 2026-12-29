@@ -37,6 +37,13 @@ pub(super) struct PreparedView {
 }
 
 pub(super) struct NativeScene {
+    pub(super) gi_pending: std::collections::HashMap<
+        (
+            nara_render_core::RenderTarget,
+            nara_render_core::RenderViewId,
+        ),
+        crate::Gi2dViewDiagnostics,
+    >,
     pub(super) gpu: GpuContext,
     pub(super) backend: wgpu::Backend,
     pub(super) frame: u64,
@@ -514,10 +521,19 @@ impl SpriteTilePass {
         let Some(buffer) = &view.lighting_uniforms else {
             return Ok(());
         };
-        let layout = self
+        let native = self
             .native
             .as_mut()
-            .and_then(|native| native.pipelines.surface_layout(ctx.device, prepared.tier()))
+            .ok_or(WgpuRenderError::InvalidTarget("missing native 2D scene"))?;
+        self.lighting.gi_fallback(
+            prepared,
+            native
+                .textures
+                .flat_normal(nara_render_core::image::ImageColorSpace::Linear),
+        );
+        let layout = native
+            .pipelines
+            .surface_layout(ctx.device, prepared.tier())
             .ok_or(WgpuRenderError::InvalidTarget(
                 "2D surface layout is missing",
             ))?;
@@ -558,6 +574,7 @@ impl NativeScene {
             let cutoff_mode = CutoffMode::for_backend(backend);
             let default_span = cutoff_mode.span(Projection::Clip);
             Self {
+                gi_pending: Default::default(),
                 gpu: gpu.clone(),
                 backend,
                 frame,

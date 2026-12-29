@@ -28,6 +28,15 @@ const _: () = {
     assert!(SHADOW_FIELD_2D_EVALUATE_WORKGROUP_SIZE[2] == 1);
 };
 
+#[path = "gi.rs"]
+pub(super) mod gi;
+const GI: u32 = 10;
+const GI_ARRAY: wgpu::BindingType = LayoutEntries::sampled(
+    wgpu::TextureSampleType::Float { filterable: false },
+    wgpu::TextureViewDimension::D2Array,
+    false,
+);
+
 const COPY: &str = "nara.2d.lighting.unlit";
 
 pub(super) struct UnlitComposite {
@@ -109,6 +118,8 @@ impl UnlitComposite {
 }
 
 pub(super) struct Pipelines {
+    gi: Option<gi::Kernels>,
+    gi_fallback: Option<wgpu::TextureView>,
     binning: Option<ComputeKernel>,
     shadows: Option<ShadowKernels>,
     composite: CompositePipelines,
@@ -123,6 +134,8 @@ impl Pipelines {
         tier: LightingTier,
     ) -> Self {
         Self {
+            gi: None,
+            gi_fallback: None,
             binning: None,
             shadows: None,
             composite: CompositePipelines::new(device, cache, tier),
@@ -132,6 +145,9 @@ impl Pipelines {
     }
 
     pub(super) fn begin_frame(&mut self) {
+        if let Some(gi) = &mut self.gi {
+            gi.begin_frame();
+        }
         if let Some(kernel) = &mut self.binning {
             kernel.groups.begin_frame();
         }
@@ -340,12 +356,31 @@ impl Pipelines {
             )
         } else {
             let tiles = view.tiles.binding(4)?;
+            let (gi, gi_id) = if let Some(cache) = &view.gi {
+                (&cache.output, Some(cache.allocation.id()))
+            } else {
+                let fallback = self
+                    .gi_fallback
+                    .as_ref()
+                    .ok_or(WgpuRenderError::InvalidTarget("missing GI fallback view"))?;
+                (fallback, None)
+            };
             groups.get_with_revisions(
                 device,
                 layout,
-                [normal_id, specular_id, mask_id, distance_id, atlas],
+                [normal_id, specular_id, mask_id, distance_id, atlas, gi_id],
                 &[
-                    draw, normal, specular, mask, params, lights, tiles, field, geometry, cookies,
+                    draw,
+                    normal,
+                    specular,
+                    mask,
+                    params,
+                    lights,
+                    tiles,
+                    field,
+                    geometry,
+                    cookies,
+                    texture(GI, gi),
                 ],
                 revision,
             )
@@ -730,6 +765,9 @@ const READ_STORAGE: wgpu::BindingType = LayoutEntries::storage::<()>(true, false
 
 pub(in crate::gpu) fn normal_entries(tier: LightingTier) -> Vec<wgpu::BindGroupLayoutEntry> {
     let mut entries = lighting_entries(tier);
+    if tier == LightingTier::Tiled {
+        entries.push(FRAGMENT.at(GI, GI_ARRAY));
+    }
     entries.extend([
         FRAGMENT.at(0, LayoutEntries::uniform::<LightingDraw2d>(true)),
         texture_layout_entry(NORMAL),

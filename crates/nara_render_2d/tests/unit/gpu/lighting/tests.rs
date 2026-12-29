@@ -863,3 +863,8 @@ fn standalone_lighting_retires_cookie_only_state_across_epochs() {
     pass.ensure_epoch(first.epoch());
     assert!(pass.pipelines.is_empty());
 }
+
+// Share the existing native lighting GPU and software-adapter concurrency groups.
+#[cfg(not(target_family = "wasm"))]
+#[path = "../../../integration/gi_2d.rs"]
+mod standalone_lighting_gi_2d;

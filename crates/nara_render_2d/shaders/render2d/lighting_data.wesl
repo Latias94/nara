@@ -29,8 +29,8 @@ struct Lighting {
     light_count: u32,
     field_extent: vec2u,
     directional_count: u32,
-    padding: u32,
-    snap: vec4f, // world-space origin and cell size
+    gi_intensity: f32,
+    snap: vec4f, // world-space origin, cell size, GI directional response
 };
 
 @if(NORMAL_LIGHTING || FORWARD_LIGHTING) @group(3) @binding(1) var<uniform> lighting: Lighting;

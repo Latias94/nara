@@ -38,17 +38,20 @@ pub mod trail;
 pub use camera::{Camera, FLAT_VIEW_PLUGIN_ID, FlatViewPlugin, FlatViewSet, PreparedFlatViews};
 #[cfg(all(feature = "sprite-render", feature = "wgpu"))]
 pub use gpu::GpuParticlePlayback;
+#[cfg(all(feature = "wgpu", feature = "sprite-render"))]
+pub use lighting::{Gi2dBudget, Gi2dDiagnostics, Gi2dViewDiagnostics};
 pub use nara_render_data::{
     Aabb2d, BackBufferCopy2d, BackBufferSprite2d, Bone2d, CanvasBlendMode2d, CanvasGroup2d,
-    ClipMask2d, DirectionalLight2d, Emissive2d, FontAtlas2d, GlyphMetrics2d, GpuParticleEmitter2d,
-    GpuParticleSpawnShape2d, LightBlendMode2d, LightInfluence2d, LightMaskChannel2d,
-    LightOccluderOptions2d, LightReceiver2d, LightSurface2d, LightTransmittance2d, LightZRange2d,
-    LightingRaster2d, LightingSnap2d, LocalLightOptics2d, MAX_GPU_PARTICLES_PER_EMITTER_2D,
-    MeshSkin2d, Msaa2d, MultiMesh2d, MultiMesh2dInstance, MultiMesh2dInstances,
-    MultiMesh2dInstancesError, Pickable2d, PositionedGlyph2d, RenderLayers, SelfShadow2d,
-    Skeleton2d, SkeletonEntity2d, SkinWeight2d, SpriteMask2d, SpriteMaskMode, SpriteMaskReceiver2d,
-    Text2d, Text2dAlign, Text2dAnchor, Text2dDirection, TextLayout2d, TilemapOccluderSource2d,
-    Trail2d, layout_text_2d, layout_text_2d_with_fallbacks,
+    ClipMask2d, DirectionalLight2d, Emissive2d, FontAtlas2d, Gi2dFallbackReason,
+    Gi2dResolutionScale, Gi2dSettings, Gi2dSolver, Gi2dStatus, Gi2dViewStatus, GlyphMetrics2d,
+    GpuParticleEmitter2d, GpuParticleSpawnShape2d, LightBlendMode2d, LightInfluence2d,
+    LightMaskChannel2d, LightOccluderOptions2d, LightReceiver2d, LightSurface2d,
+    LightTransmittance2d, LightZRange2d, LightingRaster2d, LightingSnap2d, LocalLightOptics2d,
+    MAX_GPU_PARTICLES_PER_EMITTER_2D, MeshSkin2d, Msaa2d, MultiMesh2d, MultiMesh2dInstance,
+    MultiMesh2dInstances, MultiMesh2dInstancesError, Pickable2d, PositionedGlyph2d, RenderLayers,
+    SelfShadow2d, Skeleton2d, SkeletonEntity2d, SkinWeight2d, SpriteMask2d, SpriteMaskMode,
+    SpriteMaskReceiver2d, Text2d, Text2dAlign, Text2dAnchor, Text2dDirection, TextLayout2d,
+    TilemapOccluderSource2d, Trail2d, layout_text_2d, layout_text_2d_with_fallbacks,
 };
 #[cfg(feature = "sprite-render")]
 pub use trail::{Trail2dRamps, Trail2dState};
@@ -92,6 +95,12 @@ pub mod prelude {
         MultiMesh2dInstances, Pickable2d, RenderLayers, SelfShadow2d, Skeleton2d, SkeletonEntity2d,
         SkinWeight2d, SpriteMask2d, SpriteMaskMode, SpriteMaskReceiver2d, TilemapOccluderSource2d,
         Trail2d,
+    };
+    #[cfg(all(feature = "wgpu", feature = "sprite-render"))]
+    pub use crate::{Gi2dBudget, Gi2dDiagnostics, Gi2dViewDiagnostics};
+    pub use crate::{
+        Gi2dFallbackReason, Gi2dResolutionScale, Gi2dSettings, Gi2dSolver, Gi2dStatus,
+        Gi2dViewStatus,
     };
     #[cfg(feature = "sprite-render")]
     pub use crate::{
@@ -158,6 +167,13 @@ where
 {
     use std::any::type_name;
 
+    #[cfg(all(feature = "wgpu", feature = "sprite-render"))]
+    if plugin == sprite_render::SPRITE_RENDER_PLUGIN_ID {
+        app.init_resource::<Gi2dStatus>()?
+            .init_resource::<Gi2dDiagnostics>()?
+            .init_resource::<Gi2dBudget>()?
+            .add_systems(nara_app::CoreStage::Extract, lighting::publish_gi)?;
+    }
     app.register_required_components::<T, R>(plugin)?;
     let world = app.world_mut()?;
     let component = world.register_component::<T>();

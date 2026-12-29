@@ -61,6 +61,18 @@ impl LightingSources {
         raster: LightingRaster2d,
         place: impl Fn(Entity, Vec2) -> Vec2,
     ) -> Option<LightingSnapshot2d> {
+        self.select_with_gi(Default::default(), view, layers, ambient, raster, place)
+    }
+
+    pub(super) fn select_with_gi(
+        &self,
+        gi: crate::Gi2dSettings,
+        view: Option<(ViewMapping2d, Extent2d)>,
+        layers: RenderLayers,
+        ambient: Vec3,
+        raster: LightingRaster2d,
+        place: impl Fn(Entity, Vec2) -> Vec2,
+    ) -> Option<LightingSnapshot2d> {
         let mapping = view.map(|(mapping, _)| mapping);
         let mut stats = LightingStats2d::default();
         let snap_radius = match raster.snap {
@@ -100,7 +112,8 @@ impl LightingSources {
             }
         }
         stats.directional_lights.applied = directionals.len();
-        if locals.is_empty()
+        if !gi.enabled
+            && locals.is_empty()
             && directionals.is_empty()
             && ambient == Vec3::ONE
             && raster == LightingRaster2d::default()
@@ -134,7 +147,10 @@ impl LightingSources {
                 )
             });
         let field_bounds = view
-            .and_then(|(mapping, pixels)| ShadowGrid::new(mapping, pixels))
+            .and_then(|(mapping, pixels)| {
+                ShadowGrid::new(mapping, pixels)
+                    .map(|grid| grid.align_gi(mapping, gi, super::default_max_field_axis(None)))
+            })
             .map(ShadowGrid::bounds);
         let shadows = ShadowsInView::new(
             &locals,
@@ -157,7 +173,7 @@ impl LightingSources {
         #[cfg(any(feature = "wgpu", test))]
         let (mut geometry, mut raster_geometry) =
             (CasterBudget::default(), CasterBudget::default());
-        if !shadows.is_empty() {
+        if gi.enabled || !shadows.is_empty() {
             for (index, source) in self.occluders.iter().enumerate() {
                 if !layers.intersects(source.layers)
                     || source.value.metadata.transmission() == Vec3::ONE
@@ -176,12 +192,18 @@ impl LightingSources {
                     blocker.metadata.owner.unwrap_or(source.entity).to_bits(),
                     index,
                 );
-                if let Some(offscreen_light) = shadows.rank(&blocker, outside_field) {
+                let direct = shadows.rank(&blocker, outside_field);
+                if !outside_field
+                    && (gi.enabled || (direct.is_some() && !blocker.metadata.requires_geometry()))
+                {
+                    field.push(
+                        (direct.unwrap_or(false), offscreen, outside_field, order),
+                        blocker.clone(),
+                    );
+                }
+                #[cfg(any(feature = "wgpu", test))]
+                if let Some(offscreen_light) = direct {
                     let rank = (offscreen_light, offscreen, outside_field, order);
-                    if !outside_field && !blocker.metadata.requires_geometry() {
-                        field.push(rank, blocker.clone());
-                    }
-                    #[cfg(any(feature = "wgpu", test))]
                     geometry.push(rank, blocker.clone());
                 }
                 #[cfg(any(feature = "wgpu", test))]
@@ -221,7 +243,8 @@ impl LightingSources {
             raster_stats.directional_lights.applied =
                 directionals.len().min(MAX_RASTER_DIRECTIONAL_LIGHTS_2D);
             raster_stats.occluders = raster_occluders;
-            let requires_forward = raster.msaa == Msaa2d::X4
+            let requires_forward = gi.enabled
+                || raster.msaa == Msaa2d::X4
                 || locals
                     .iter()
                     .any(|(_, _, source)| source.metadata.requires_receiver())
@@ -280,6 +303,8 @@ impl LightingSources {
             }
         };
         Some(LightingSnapshot2d(Arc::new(LightingData {
+            #[cfg(feature = "wgpu")]
+            gi: self.select_gi(gi, layers, field_bounds, place),
             ambient,
             directional_lights,
             point_lights,

@@ -9,6 +9,24 @@ import package::render2d::shadow_geometry::geometry_visibility;
 @if(NORMAL_LIGHTING || FORWARD_LIGHTING) @group(3) @binding(8) var light_cookie_atlas: texture_2d<f32>;
 @else @group(0) @binding(8) var light_cookie_atlas: texture_2d<f32>;
 
+@if(!RASTER_LIGHTING && (NORMAL_LIGHTING || FORWARD_LIGHTING))
+@group(3) @binding(10) var gi_radiance: texture_2d_array<f32>;
+
+// The sprite sampler can use nearest or repeat. Explicit clamped bilinear
+// taps keep indirect light smooth and independent of the material sampler.
+@if(!RASTER_LIGHTING && (NORMAL_LIGHTING || FORWARD_LIGHTING))
+fn gi_layer(uv: vec2f, layer: i32) -> vec3f {
+    let size = textureDimensions(gi_radiance);
+    let p = clamp(uv * vec2f(size) - 0.5, vec2f(0.0), vec2f(size) - 1.0);
+    let lo = vec2i(p);
+    let hi = min(lo + 1, vec2i(size) - 1);
+    let w = fract(p);
+    return mix(mix(textureLoad(gi_radiance, lo, layer, 0).rgb,
+                   textureLoad(gi_radiance, vec2i(hi.x, lo.y), layer, 0).rgb, w.x),
+               mix(textureLoad(gi_radiance, vec2i(lo.x, hi.y), layer, 0).rgb,
+                   textureLoad(gi_radiance, hi, layer, 0).rgb, w.x), w.y);
+}
+
 struct LightingDraw {
     receiver: vec4u, // owner ID low/high, light mask, receives-shadow and unlit flags
     surface: vec4f, // painter Z, height, normal scale and roughness
@@ -182,6 +200,16 @@ fn accumulate_light(total: vec3f, receiver: Receiver, light: DirectLight, direct
 
 fn illuminate(position: vec2f, receiver: Receiver) -> vec3f {
     var result = receiver.base * lighting.ambient;
+    @if(!RASTER_LIGHTING && (NORMAL_LIGHTING || FORWARD_LIGHTING)) {
+        if lighting.gi_intensity > 0.0 {
+            let uv = (receiver.world - lighting.field.xy) / (lighting.field.zw * vec2f(lighting.field_extent));
+            var gi = gi_layer(uv, 0);
+            if receiver.has_normal && lighting.snap.w > 0.0 {
+                gi += receiver.normal.x * gi_layer(uv, 1) + receiver.normal.y * gi_layer(uv, 2);
+            }
+            result += receiver.base * max(gi, vec3f(0.0)) * lighting.gi_intensity;
+        }
+    }
     var sun_index = lighting.light_count;
     let end = sun_index + lighting.directional_count;
     @if(RASTER_LIGHTING) {

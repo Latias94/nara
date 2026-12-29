@@ -26,6 +26,12 @@ use nara_scene::spatial::{GlobalTransform, InheritedVisibility};
 
 use crate::camera::parallax;
 
+#[cfg(feature = "wgpu")]
+mod gi;
+#[cfg(feature = "wgpu")]
+pub use gi::{Gi2dBudget, Gi2dDiagnostics, Gi2dViewDiagnostics};
+#[cfg(feature = "wgpu")]
+pub(crate) use gi::{GiCapture, GiEmitter, publish_gi};
 mod metadata;
 mod selection;
 mod shadow_grid;
@@ -429,6 +435,8 @@ pub struct LightingSnapshot2d(Arc<LightingData>);
 
 #[derive(Debug)]
 struct LightingData {
+    #[cfg(feature = "wgpu")]
+    gi: GiCapture,
     ambient: Vec3,
     directional_lights: Vec<ExtractedDirectionalLight2d>,
     point_lights: Vec<ExtractedPointLight2d>,
@@ -508,6 +516,10 @@ impl LightingSnapshot2d {
 
     #[cfg(any(feature = "wgpu", test))]
     pub(crate) fn uses_shadow_field(&self) -> bool {
+        #[cfg(feature = "wgpu")]
+        if self.gi().requests_field() {
+            return true;
+        }
         self.0.selected.uses_shadow_field
     }
 
@@ -542,6 +554,10 @@ pub fn capture_view_lighting_2d(world: &World, view: &ExtractedView) -> Option<L
 }
 
 pub(crate) struct LightingSources {
+    #[cfg(feature = "wgpu")]
+    emitters: Vec<LightSource<Vec<GiEmitter>>>,
+    #[cfg(feature = "wgpu")]
+    gi_budget: Gi2dBudget,
     ambient: Vec3,
     lights: Vec<LightSource<SelectedLocalLight2d>>,
     directional: Vec<LightSource<SelectedDirectionalLight2d>>,
@@ -555,6 +571,10 @@ impl Default for LightingSources {
     fn default() -> Self {
         Self {
             ambient: Vec3::ONE,
+            #[cfg(feature = "wgpu")]
+            emitters: Vec::new(),
+            #[cfg(feature = "wgpu")]
+            gi_budget: Gi2dBudget::default(),
             lights: Vec::new(),
             directional: Vec::new(),
             occluders: Vec::new(),
@@ -567,6 +587,7 @@ impl Default for LightingSources {
 
 #[derive(Clone, Copy, Default)]
 pub(crate) struct LightingView2d {
+    pub(crate) gi: crate::Gi2dSettings,
     pub(crate) disable_parallax: bool,
     pub(crate) raster: LightingRaster2d,
     ambient: Option<Vec3>,
@@ -575,6 +596,10 @@ pub(crate) struct LightingView2d {
 impl LightingView2d {
     pub(crate) fn capture(world: &World, view: &ExtractedView) -> Self {
         Self {
+            gi: world
+                .get::<crate::Gi2dSettings>(view.camera_entity)
+                .copied()
+                .unwrap_or_default(),
             disable_parallax: !parallax::enabled(world, view),
             ambient: world
                 .get::<Lighting2d>(view.camera_entity)
@@ -664,7 +689,8 @@ impl LightingSources {
         settings: LightingView2d,
     ) -> Option<LightingSnapshot2d> {
         let mapping = view.mapping_2d()?;
-        self.select(
+        self.select_with_gi(
+            settings.gi,
             Some((mapping, view.viewport.extent())),
             view.view_layers.into(),
             settings.ambient.unwrap_or(self.ambient),
@@ -691,6 +717,7 @@ impl LightingSources {
             view.mapping_2d()?;
             Some(LightingSnapshot2d(Arc::new(LightingData {
                 ambient: Vec3::ONE,
+                gi: GiCapture::default(),
                 directional_lights: Vec::new(),
                 point_lights: Vec::new(),
                 spot_lights: Vec::new(),
@@ -712,6 +739,9 @@ type SourceQuery<C> = (
 
 #[derive(Default)]
 struct LightingExtractor2d {
+    cameras: Option<QueryState<&'static crate::Gi2dSettings>>,
+    #[cfg(feature = "wgpu")]
+    emitters: Option<QueryState<SourceQuery<Emissive2d>>>,
     directional: Option<QueryState<SourceQuery<DirectionalLight2d>>>,
     points: Option<QueryState<SourceQuery<PointLight2d>>>,
     spots: Option<QueryState<SourceQuery<SpotLight2d>>>,
@@ -784,9 +814,25 @@ impl LightingExtractor2d {
                 .total_cmp(&a.value.light.radiance.max_element())
                 .then_with(|| a.entity.to_bits().cmp(&b.entity.to_bits()))
         });
-        let occluders = if !directional
-            .iter()
-            .any(|source| source.value.light.casts_shadows)
+        if self.cameras.is_none() {
+            self.cameras = QueryState::try_new(world);
+        }
+        let gi = self.cameras.as_mut().is_some_and(|query| {
+            query.update_archetypes(world);
+            query.iter_manual(world).any(|settings| settings.enabled)
+        });
+        #[cfg(feature = "wgpu")]
+        let emitters = if gi {
+            capture_sources(&mut self.emitters, world, |entity, emission, transform| {
+                crate::sprite_render::surface::gi_emitters(world, entity, emission, transform)
+            })
+        } else {
+            Vec::new()
+        };
+        let occluders = if !gi
+            && !directional
+                .iter()
+                .any(|source| source.value.light.casts_shadows)
             && !lights
                 .iter()
                 .any(|light| light.value.light.influence().shadow.casts_shadows)
@@ -818,8 +864,12 @@ impl LightingExtractor2d {
             blockers
         };
         let mut anchors = nara_ecs::bevy_ecs::entity::EntityHashMap::default();
-        if (!lights.is_empty() || !occluders.is_empty()) && self.has_parallax(world) {
+        if (gi || !lights.is_empty() || !occluders.is_empty()) && self.has_parallax(world) {
             let mut scratch = parallax::ParallaxScratch::default();
+            #[cfg(feature = "wgpu")]
+            anchors.extend(emitters.iter().filter_map(|source| {
+                Some((source.entity, scratch.world_anchor(world, source.entity)?))
+            }));
             anchors.extend(
                 lights
                     .iter()
@@ -829,6 +879,10 @@ impl LightingExtractor2d {
             );
         }
         LightingSources {
+            #[cfg(feature = "wgpu")]
+            emitters,
+            #[cfg(feature = "wgpu")]
+            gi_budget: world.get_resource().copied().unwrap_or_default(),
             ambient,
             anchors,
             directional,

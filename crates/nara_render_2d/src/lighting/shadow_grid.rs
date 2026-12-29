@@ -103,6 +103,44 @@ impl ShadowGrid {
         })
     }
 
+    /// Move the overscan window in whole coarsest-probe steps. A one-pixel
+    /// pan must not shift the phase of every lower resolution cascade. Keep
+    /// the existing texel scale (including subpixel CPU contour precision).
+    pub(crate) fn align_gi(
+        mut self,
+        mapping: ViewMapping2d,
+        gi: crate::Gi2dSettings,
+        max_axis: u32,
+    ) -> Self {
+        if !gi.enabled {
+            return self;
+        }
+        let shift = gi.cascade_count.clamp(4, 6) - 1
+            + u8::from(gi.resolution_scale == crate::Gi2dResolutionScale::Half);
+        let center = mapping.clip_to_world_matrix().z_axis.truncate().as_dvec2();
+        let Some((lo, hi)) = view_world_bounds(mapping, 0.) else {
+            return self;
+        };
+        for (axis, dimension) in [&mut self.extent.width, &mut self.extent.height]
+            .into_iter()
+            .enumerate()
+        {
+            let texel = f64::from(self.coordinates[axis + 2]);
+            // Odd field sizes otherwise change the interpolation phase after
+            // every coarse snap. Pad overscan without stretching world texels.
+            let stride = 1u32 << shift;
+            let extent = dimension.next_multiple_of(stride).min(max_axis);
+            let step = f64::from(stride.min((extent / 8).max(1)));
+            let offset = (center[axis] / texel / step).round() * step - f64::from(extent / 2);
+            let min = (offset * texel) as f32;
+            if min <= lo[axis] && min + extent as f32 * self.coordinates[axis + 2] >= hi[axis] {
+                *dimension = extent;
+                self.coordinates[axis] = min;
+            }
+        }
+        self
+    }
+
     pub(crate) fn bounds(self) -> (Vec2, Vec2) {
         let [x, y, width, height] = self.coordinates;
         let min = Vec2::new(x, y);

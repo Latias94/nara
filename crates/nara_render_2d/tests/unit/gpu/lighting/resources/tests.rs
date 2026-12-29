@@ -18,7 +18,7 @@ fn storage_and_uniform_layouts_match_rust_packing() {
                 offset_of!(LightingUniform, light_count),
                 offset_of!(LightingUniform, field_extent),
                 offset_of!(LightingUniform, directional_count),
-                offset_of!(LightingUniform, padding),
+                offset_of!(LightingUniform, gi_intensity),
                 offset_of!(LightingUniform, snap),
             ][..],
         ),
@@ -70,6 +70,7 @@ fn storage_and_uniform_layouts_match_rust_packing() {
 #[test]
 fn field_identity_ignores_lighting_but_tracks_geometry_bounds_and_resolution() {
     let data = || ViewData {
+        gi: None,
         uniform: LightingUniform::zeroed(),
         lights: vec![],
         contours: vec![vec![Vec2::ZERO, Vec2::X, Vec2::Y]],
