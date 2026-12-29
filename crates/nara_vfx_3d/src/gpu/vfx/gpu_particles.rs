@@ -48,7 +48,7 @@ mod trails;
 use trails::{TrailPool, TrailSize};
 pub(super) use trails::{draw_entries, trail_layout_entries};
 mod interactions;
-pub use interactions::{MAX_PARTICLE_INTERACTORS, StaticSdfVolume3d};
+pub use interactions::{MAX_PARTICLE_INTERACTORS, ParticleInteractionStats, StaticSdfVolume3d};
 #[derive(Default, Clone, Copy)]
 struct Options {
     family: Option<crate::effect::Family>,
@@ -439,7 +439,10 @@ impl RenderFeature3d for GpuParticles {
         self.capture_layers(world, frames);
         self.draws.clear();
         self.draw_view = None;
-        self.interactions.capture(world);
+        let stats = self.interactions.capture(world);
+        if let Some(diagnostics) = world.get_resource::<crate::VfxBudgetDiagnostics>() {
+            diagnostics.records().particle_interactions = stats;
+        }
         self.emitters.clear();
         self.live_streams.clear();
         self.emitters.extend(self.query.iter(world).filter_map(
