@@ -1,0 +1,104 @@
+@fret(1)
+
+extern readonly master: Number
+extern readonly music: Number
+extern readonly sfx: Number
+extern readonly send: Number
+extern readonly peak: String
+extern readonly duck: String
+extern readonly state: String
+extern readonly preset: String
+extern readonly door: String
+extern readonly response: String
+extern readonly cue: String
+extern readonly sealed: Bool
+
+skin Label {
+    color: #a3b8c6
+    font_size: 12px
+    font_weight: 700
+}
+skin Value {
+    color: #f3f5ef
+    font_size: 22px
+    font_weight: 700
+}
+component Meter(label: String, level: Number, warm: Bool) {
+    row(align: .center, gap: 10px) {
+        text(label, w: 60px, skin: Label)
+        row(w: 220px, h: 9px, bg: #293c49, radius: 2px) {
+            frame(w: 100%, h: 9px, radius: 2px, bg: warm ? #ffbf68 : #45ebd9,
+                  transform: { scale_x: level, pivot: (0.0, 0.5) })
+        }
+    }
+}
+component Key(shortcut: String, label: String) {
+    row(gap: 8px, align: .center) {
+        row(pad_x: 8px, pad_y: 3px, bg: #263844, radius: 4px) {
+            text(shortcut, color: #ffe0a5, font_weight: 700, font_size: 13px)
+        }
+        text(label, color: #d3dfe5, font_size: 14px)
+    }
+}
+component Divider() { frame(w: 1px, h: 76px, bg: #344753) }
+
+export component Console() {
+    col(w: 100vw, h: 100vh, pad: 22px, distribute: .space_between, hit: .passthrough) {
+        row(align: .center, gap: 14px, bg: #09121bef, radius: 8px, pad_x: 18px, pad_y: 12px) {
+            row(align: .center, gap: 4px) {
+                frame(w: 4px, h: 13px, bg: #4ce6d0, radius: 2px)
+                frame(w: 4px, h: 26px, bg: #4ce6d0, radius: 2px)
+                frame(w: 4px, h: 19px, bg: #4ce6d0, radius: 2px)
+                frame(w: 4px, h: 9px, bg: #4ce6d0, radius: 2px)
+            }
+            text("Resonance Stage", skin: Value)
+            frame(w: 1px, h: 20px, bg: #43535e)
+            text("AUDIO LAB   /   01", color: #f4c68a, font_weight: 700, font_size: 12px)
+        }
+        col(w: 100%, gap: 12px, pad_x: 24px, pad_y: 14px, bg: #09121bf7,
+            radius: 10px, border_width: 1px, border_color: #405563) {
+            row(w: 100%, align: .center, distribute: .space_between) {
+                col(gap: 5px) {
+                    Meter(label: "MASTER", level: master, warm: false)
+                    Meter(label: "MUSIC", level: music, warm: false)
+                    Meter(label: "SFX", level: sfx, warm: true)
+                    Meter(label: "SEND", level: send, warm: true)
+                }
+                col(gap: 6px, w: 130px) {
+                    text("PEAK   /   dBFS", skin: Label)
+                    text(peak, skin: Value, color: #52f1d8)
+                    text(duck, font_size: 13px, color: #ffcb84)
+                }
+                Divider()
+                col(gap: 6px, w: 150px) {
+                    text("MUSIC STATE", skin: Label)
+                    text(state, skin: Value)
+                    text(cue, font_size: 13px, color: #67ddce)
+                }
+                Divider()
+                col(gap: 6px, w: 178px) {
+                    text("DSP PRESET", skin: Label)
+                    text(preset, skin: Value)
+                    text("Limiter   -1.0 dBFS", font_size: 13px, color: #f2c789)
+                }
+                Divider()
+                col(gap: 6px, w: 212px) {
+                    text("ACOUSTIC DOOR", skin: Label)
+                    text(door, skin: Value, color: sealed ? #ff915e : #52f1d8)
+                    text(response, font_size: 14px, color: #dfeaf1)
+                }
+            }
+            frame(w: 100%, h: 1px, bg: #2b404e)
+            row(w: 100%, distribute: .space_between, align: .center) {
+                Key(shortcut: "1 - 3", label: "DSP preset")
+                Key(shortcut: "M", label: "Music state")
+                Key(shortcut: "S", label: "Stinger")
+                Key(shortcut: "B", label: "Acoustic door")
+                Key(shortcut: "5", label: "Bell")
+                Key(shortcut: "6", label: "Brass")
+                Key(shortcut: "7", label: "Laser")
+                Key(shortcut: "8", label: "Snare")
+            }
+        }
+    }
+}
