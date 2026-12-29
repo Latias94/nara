@@ -38,6 +38,7 @@ impl Wire for id::TileCoord {
         Ok(Self(r.get()?, r.get()?))
     }
 }
+record!(id::LinkCrossingKey, link, reverse, from, to);
 record!(id::SurfaceKey, island, incarnation, tile, sheet, face);
 record!(
     hodox::NavChangeSet,
@@ -46,7 +47,6 @@ record!(
     pose,
     moved,
     tile_keys,
-    tiles,
     links
 );
 record!(NavRepathConfig, searches_per_tick);

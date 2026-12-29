@@ -198,10 +198,19 @@ impl Gpu3dPass {
             }
             let gpu = self.gpu.as_mut().expect("3D device data initialized");
             let capture = self.target_captures.active_mut();
+            gpu.images.prepare_bindless(
+                context,
+                &self.scene.instances.materials,
+                &mut capture.scene.bindless,
+                gpu.pipelines.material_lean_bindless_layout.as_ref(),
+                self.frame,
+            )?;
             let scene = self.scene.view(&capture.scene);
-            capture.draws.select_materials(&scene, |entity, material| {
-                gpu.pipelines.frame_material(entity, material)
-            });
+            capture
+                .draws
+                .select_materials(&scene, Some(&self.driven.pool), |entity, material| {
+                    gpu.pipelines.frame_material(entity, material)
+                });
             super::gpu_driven::record_counts(
                 &mut self.driven,
                 context.frame,

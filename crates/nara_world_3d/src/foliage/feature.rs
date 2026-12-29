@@ -888,6 +888,7 @@ fn paired_foliage_delegates_trail_lifecycle_to_pre_visibility() {
         max_storage_textures_per_shader_stage: 0,
         msaa_4x: false,
         timestamp_queries: false,
+        material_submission: Default::default(),
     };
     assert!(renderer.trail.lock().unwrap().supports_gpu_trail());
     renderer.prepare_device(restricted, wgpu::Backend::Metal);

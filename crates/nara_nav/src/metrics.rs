@@ -21,9 +21,9 @@ pub struct NavStepMetrics<const D: usize> {
     /// Owners submitted to ORCA, counted once even on retry.
     pub submitted_agents: usize,
     /// All active inputs passed to Hodox across calls, including retries.
-    pub hodox_batch_members: usize,
-    /// Computed peer outputs discarded because only the owner's frame is authoritative.
-    pub discarded_outputs: usize,
+    pub owner_solves: usize,
+    /// Agent neighbors submitted across owner solves, including retries.
+    pub submitted_neighbors: usize,
     /// Repeated solves after lifting a waypoint speed cap.
     pub retries: usize,
     /// Wall fragments submitted across calls, including retries.
@@ -33,8 +33,8 @@ pub struct NavStepMetrics<const D: usize> {
 #[derive(Default)]
 pub(crate) struct OrcaWork {
     pub submitted_agents: usize,
-    pub hodox_batch_members: usize,
-    pub discarded_outputs: usize,
+    pub owner_solves: usize,
+    pub submitted_neighbors: usize,
     pub retries: usize,
     pub submitted_walls: usize,
 }
@@ -42,8 +42,8 @@ pub(crate) struct OrcaWork {
 impl<const D: usize> NavStepMetrics<D> {
     pub(crate) fn add_work(&mut self, work: &OrcaWork) {
         self.submitted_agents += work.submitted_agents;
-        self.hodox_batch_members += work.hodox_batch_members;
-        self.discarded_outputs += work.discarded_outputs;
+        self.owner_solves += work.owner_solves;
+        self.submitted_neighbors += work.submitted_neighbors;
         self.retries += work.retries;
         self.submitted_walls += work.submitted_walls;
     }

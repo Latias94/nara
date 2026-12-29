@@ -314,6 +314,7 @@ impl MaterialRequests {
                 warm.capture(
                     draw.material_id,
                     material,
+                    scene.bindless.contains(draw.material),
                     kind,
                     self.lit
                         && material.custom.is_none()

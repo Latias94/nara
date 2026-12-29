@@ -635,7 +635,7 @@ impl Bridge for PartitionNav2dBridgeState {
         let mut staged = None;
         if let Some((coord, grid, id, tile)) = prepared {
             coords.insert(coord);
-            tx.mount_tile_owned(id, std::sync::Arc::new(tile), owner);
+            tx.mount_tile(id, hodox::TilePackage2d::from(tile).with_owner(owner));
             staged = Some((coord, grid));
         }
         self.runtime

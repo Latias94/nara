@@ -33,7 +33,7 @@ impl DeviceData {
         context: &mut RenderPassContext<'_>,
         kind: PassPipeline,
         draw: &Draw,
-        material: &Material,
+        (material, bindless): (&Material, bool),
         (snapshot, mips): SceneColorViews<'_>,
         frame: u64,
     ) -> Result<(DrawPipeline, Option<wgpu::BindGroup>), WgpuRenderError> {
@@ -71,9 +71,9 @@ impl DeviceData {
             });
             return Ok((prepared, group));
         }
-        let prepared = self
-            .pipelines
-            .draw(kind, draw.material_id, (tier, custom), frame)?;
+        let prepared =
+            self.pipelines
+                .draw(kind, draw.material_id, (tier, custom, bindless), frame)?;
         let group = self
             .pipelines
             .selected_resources(draw.material_id)

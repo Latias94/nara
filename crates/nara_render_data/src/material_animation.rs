@@ -18,6 +18,7 @@ pub enum MaterialAnimationTarget {
     Emissive,
     Metallic,
     Roughness,
+    ClearcoatFactor,
     /// Stable semantic ID, independent of the shader's member name and offset.
     ShaderParameter(String),
 }
@@ -31,6 +32,7 @@ impl MaterialAnimationTarget {
                 "emissive" => Some(Self::Emissive),
                 "metallic" => Some(Self::Metallic),
                 "roughness" => Some(Self::Roughness),
+                "clearcoat_factor" => Some(Self::ClearcoatFactor),
                 _ => None,
             },
             [Field(group), Field(id)] if group == "shader" && valid_id(id) => {
@@ -61,6 +63,7 @@ impl MaterialAnimationTarget {
             Self::Emissive => "emissive".into(),
             Self::Metallic => "metallic".into(),
             Self::Roughness => "roughness".into(),
+            Self::ClearcoatFactor => "clearcoat_factor".into(),
             Self::ShaderParameter(id) => format!("shader.{id}").into(),
         }
     }
@@ -82,7 +85,7 @@ impl MaterialAnimationTarget {
             (Self::Emissive, Value::Color(c)) => Some(Value::Vec3(Vec3::new(c.r, c.g, c.b))),
             (Self::Emissive, Value::Vec4(v)) => Some(Value::Vec3(v.truncate())),
             (Self::Emissive, Value::Vec3(_)) => Some(value),
-            (Self::Metallic | Self::Roughness, Value::F32(v)) => {
+            (Self::Metallic | Self::Roughness | Self::ClearcoatFactor, Value::F32(v)) => {
                 Some(Value::F32(v.clamp(0.0, 1.0)))
             }
             (Self::ShaderParameter(id), Value::Color(c)) if valid_id(id) => {
@@ -284,6 +287,7 @@ impl MaterialParameterOverrides {
             },
             metallic: scalar(Target::Metallic),
             roughness: scalar(Target::Roughness),
+            clearcoat_factor: scalar(Target::ClearcoatFactor),
         }
     }
 }
@@ -295,6 +299,7 @@ pub struct SurfaceOverrides {
     emissive: Option<[u32; 3]>,
     metallic: Option<u32>,
     roughness: Option<u32>,
+    clearcoat_factor: Option<u32>,
 }
 
 impl SurfaceOverrides {
@@ -315,6 +320,9 @@ impl SurfaceOverrides {
         }
         if let Some(v) = self.roughness {
             result.roughness = f32::from_bits(v);
+        }
+        if let Some(v) = self.clearcoat_factor {
+            result.clearcoat_factor = f32::from_bits(v);
         }
         std::borrow::Cow::Owned(result)
     }

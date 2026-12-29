@@ -65,7 +65,7 @@ fn native_replacement_prewarm_publishes_and_releases_completed_groups() {
     let format = wgpu::TextureFormat::Rgba16Float;
     let first = mesh_variant(format, false);
     let reflected = mesh_variant(format, true);
-    let mut pipelines = Pipelines::new(gpu.device(), None);
+    let mut pipelines = Pipelines::new(&gpu, None);
     let (finished, completion) = channel();
     pipelines.redraw_waker = Some(Waker::from(Arc::new(CompileFinished(finished))));
     assert!(matches!(
@@ -201,7 +201,7 @@ fn failed_native_prewarm_yields_one_frame_and_expires_after_reporting() {
         passes: PassSet(HashSet::from([pass])),
     };
     let (finished, completion) = channel();
-    let mut pipelines = Pipelines::new(gpu.device(), None);
+    let mut pipelines = Pipelines::new(&gpu, None);
     pipelines.redraw_waker = Some(Waker::from(Arc::new(CompileFinished(finished))));
     assert!(matches!(
         pipelines.ensure_group(
@@ -257,7 +257,7 @@ fn failed_native_prewarm_yields_one_frame_and_expires_after_reporting() {
 #[ignore = "requires a native WGPU adapter"]
 fn mrt_native_replacement_promotes_every_demand_together() {
     let gpu = request_gpu();
-    let mut pipelines = Pipelines::new(gpu.device(), None);
+    let mut pipelines = Pipelines::new(&gpu, None);
     let shader = compiled_shader();
     let color = mesh_variant(wgpu::TextureFormat::Rgba16Float, false);
     let passes = HashSet::from([color]);
@@ -305,7 +305,7 @@ fn startup_with_shader(shader: &CompiledMaterial3d) -> crate::Gpu3dPass {
 fn custom_groups_share_modules_without_expanding_mrt_outputs() {
     let gpu = request_gpu();
     let shader = compiled_shader();
-    let mut pipelines = Pipelines::new(gpu.device(), None);
+    let mut pipelines = Pipelines::new(&gpu, None);
     let startup = startup_with_shader(&shader);
     let mut modules = Vec::new();
     for (frame, reflected) in [(1, false), (80, true)] {
@@ -405,7 +405,7 @@ fn pso_uncommitted_frames_bound_shader_churn_and_keep_startup_and_promoted_modul
 #[ignore = "requires a native WGPU adapter"]
 fn live_mrt_keeps_last_good_while_both_validations_are_pending() {
     let gpu = request_gpu();
-    let mut pipelines = Pipelines::new(gpu.device(), None);
+    let mut pipelines = Pipelines::new(&gpu, None);
     let shader = compiled_shader();
     let candidate = compile_material_3d(
         "fn lighting_custom(input: LightingCustomInput) -> vec3f { return vec3f(1.0); }",
@@ -461,7 +461,7 @@ fn incremental_stock_prewarm_populates_the_same_frame_draw_cache() {
     assert!(!GroupShader::Stock.synchronous_web_stock(true));
     assert!(GroupShader::Stock.synchronous_web_stock(false));
     let gpu = request_gpu();
-    let mut pipelines = Pipelines::new(gpu.device(), None);
+    let mut pipelines = Pipelines::new(&gpu, None);
     let pass = mesh_variant(wgpu::TextureFormat::Rgba16Float, false);
     let key = MaterialPipelineKey::stock(MaterialLayoutTier::LeanPbr, false, false);
     assert_eq!(
@@ -469,9 +469,7 @@ fn incremental_stock_prewarm_populates_the_same_frame_draw_cache() {
         nara_render_core::gpu::PsoPrewarmOutcome::Resident { cache_hit: false }
     );
     assert_eq!(pipelines.creations.get(), 1);
-    pipelines
-        .stock_pipeline(pass, key.tier, key.fallback, key.transmission, 1)
-        .unwrap();
+    pipelines.stock_pipeline(pass, key, 1).unwrap();
     assert_eq!(pipelines.creations.get(), 1);
     assert_eq!(pipelines.stock_draw_misses, 0);
 }
@@ -483,7 +481,7 @@ fn prewarm_missing_replay_blocks_custom_promotion_until_validation_and_live_mrt_
     use std::{cell::Cell, future::poll_fn, rc::Rc};
     let gpu = request_gpu();
     let shader = compiled_shader();
-    let mut pipelines = Pipelines::new(gpu.device(), None);
+    let mut pipelines = Pipelines::new(&gpu, None);
     let color = mesh_variant(wgpu::TextureFormat::Rgba16Float, false);
     let PassPipeline::Mesh(mesh, ..) = color else {
         unreachable!()
@@ -552,7 +550,7 @@ fn prewarm_mixed_format_failure_does_not_reject_valid_stock_or_custom_siblings()
             GroupShader::Custom(&shader),
         ),
     ] {
-        let mut pipelines = Pipelines::new(gpu.device(), None);
+        let mut pipelines = Pipelines::new(&gpu, None);
         assert!(matches!(
             pipelines.ensure_group(
                 material.clone(),
@@ -635,11 +633,7 @@ fn prewarm_resource_fallback_waits_for_stock_validation_and_never_publishes_reje
     let report = pass.startup_prewarm_report().unwrap();
     assert_eq!((report.failed, report.resident, report.pending), (1, 0, 0));
     let pipelines = &mut pass.device_data(&gpu).unwrap().pipelines;
-    assert!(
-        pipelines
-            .stock_pipeline(key.0, key.1.tier, false, false, 1)
-            .is_err()
-    );
+    assert!(pipelines.stock_pipeline(key.0, key.1.clone(), 1).is_err());
     assert!(!pipelines.is_resident(&key, 1));
     let stats = pass.frame_pso_stats();
     let mesh = &stats.epoch["mesh"];
@@ -678,7 +672,7 @@ fn prewarm_critical_background_and_resource_fallback_share_capacity_and_repair_e
         .unwrap();
     let pipelines = &mut pass.device_data(&gpu).unwrap().pipelines;
     pipelines
-        .stock_pipeline(mesh_variant(format, false), row.tier, false, false, 1)
+        .stock_pipeline(mesh_variant(format, false), stock, 1)
         .unwrap();
     assert_eq!(pipelines.stats.stock_draw_misses, 0);
     assert!(pipelines.is_resident(&fallback, 1));

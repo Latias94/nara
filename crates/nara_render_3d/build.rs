@@ -11,7 +11,7 @@ use std::fs;
 use wesl::{Feature, Features, pass::condcomp, syntax::TranslationUnit};
 
 #[cfg(feature = "wgpu")]
-const fn motion_features(per_sample: bool) -> [(&'static str, bool); 10] {
+const fn motion_features(per_sample: bool) -> [(&'static str, bool); 11] {
     [
         ("PBR_FULL", true),
         ("PBR_LIT", true),
@@ -22,6 +22,7 @@ const fn motion_features(per_sample: bool) -> [(&'static str, bool); 10] {
         ("VIEW_CLOUD_SHADOW", false),
         ("VIEW_WIND_FIELD", false),
         ("COOK_MATERIAL_ABI", false),
+        ("BINDLESS_MATERIALS", false),
         ("MOTION_SAMPLE", per_sample),
     ]
 }
@@ -41,6 +42,7 @@ const SHADERS: &[BuiltinShader] = &[
             ("VIEW_CLOUD_SHADOW", false),
             ("VIEW_WIND_FIELD", false),
             ("COOK_MATERIAL_ABI", false),
+            ("BINDLESS_MATERIALS", false),
         ],
         capabilities: BuiltinCapabilities::Default,
     },
@@ -67,6 +69,7 @@ const SHADERS: &[BuiltinShader] = &[
             ("VIEW_CLOUD_SHADOW", false),
             ("VIEW_WIND_FIELD", false),
             ("COOK_MATERIAL_ABI", false),
+            ("BINDLESS_MATERIALS", false),
             ("DIRECT_LIGHT_HOOK", false),
             ("INDIRECT_LIGHT_HOOK", false),
             ("CUSTOM_SHADOW_COVERAGE", false),

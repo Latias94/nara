@@ -463,7 +463,7 @@ fn gate_b_anchor_3_streaming_cancel_and_retire() {
     );
     assert!(
         log.iter()
-            .any(|p| p.2.tiles == [coord, TileCoord(1, 0)] && !p.3.1.is_empty())
+            .any(|p| p.2.static_tiles().eq([coord, TileCoord(1, 0)]) && !p.3.portals.is_empty())
     );
     assert!(
         app.world()

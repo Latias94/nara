@@ -4,7 +4,7 @@ use super::{
 };
 use nara_render_core::gpu::{RenderPassContext, WgpuRenderError};
 
-/// Exactly one command per batch. Interleaved transparency keeps its own cursor and binding resets.
+/// One command per direct batch or indirect run head. Interleaved transparency keeps its own cursor and binding resets.
 pub(super) struct MeshReplayExecutor<'a> {
     record: ViewRecord<'a>,
     commands: &'a [DrawCommand],
@@ -74,16 +74,23 @@ impl<'a> MeshReplayExecutor<'a> {
         ) -> usize,
     ) -> Result<usize, WgpuRenderError> {
         pass.set_bind_group(1, &self.record.data.geometry, &[]);
-        let mut state = DrawState::default();
+        let mut state = DrawState::resume(self.record);
         let mut bound_view = None;
         let mut draws = 0;
-        for (command, batch) in self.commands.iter().zip(batches) {
+        let mut batches = batches.into_iter();
+        let mut next = 0;
+        for command in self.commands {
+            let batch = batches
+                .nth(command.batch - next)
+                .ok_or_else(super::gpu_driven::missing_cull_data)?;
+            next = command.batch + 1;
             if bound_view != Some(command.view) {
                 pass.set_bind_group(0, self.views.get(command.view)?, &[]);
                 bound_view = Some(command.view);
             }
             draws += draw(command, &mut state, pass, batch);
         }
+        state.finish(pass, self.record);
         Ok(draws)
     }
 }

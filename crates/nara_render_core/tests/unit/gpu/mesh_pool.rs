@@ -87,3 +87,68 @@ fn the_geometry_pool_honors_both_page_and_byte_budgets() {
     pool.set_budget(capacity, Some(64 * 1024 * 1024));
     assert_eq!(pool.page_limit, Some((64 * 1024 * 1024 / bytes) as usize));
 }
+
+#[test]
+fn tier_pages_obey_geometry_buffer_limits() {
+    let limits = wgpu::Limits {
+        max_storage_buffer_binding_size: 1024,
+        ..Default::default()
+    };
+    let check = |limits: &wgpu::Limits, tier, vertex_bytes: u64, index_bytes: u64| {
+        let cap = PageCapacity::for_tier(limits, tier);
+        assert_eq!(u64::from(cap.vertices), vertex_bytes / VERTEX_STRIDE);
+        assert_eq!(u64::from(cap.indices), index_bytes / INDEX_STRIDE);
+    };
+    for tier in [
+        PlatformTier::WasmStandard,
+        PlatformTier::WasmConstrained,
+        PlatformTier::MinimalTest,
+    ] {
+        check(&limits, tier, 4 << 20, 2 << 20);
+    }
+    check(&limits, PlatformTier::Desktop, 32 << 20, 16 << 20);
+    check(
+        &wgpu::Limits {
+            max_buffer_size: 8 << 20,
+            ..limits
+        },
+        PlatformTier::Desktop,
+        8 << 20,
+        8 << 20,
+    );
+}
+
+#[test]
+fn reservations_identify_shared_pages_and_honor_small_desktop_budgets() {
+    use nara_core::Vec3;
+    let triangle = || {
+        MeshKey(Arc::new(
+            MeshAsset::new(
+                vec![Vec3::ZERO, Vec3::X, Vec3::Y],
+                vec![0, 1, 2],
+                Default::default(),
+            )
+            .unwrap(),
+        ))
+    };
+    let mut pool = MeshPool::default();
+    let small = PageCapacity {
+        vertices: 6,
+        indices: 6,
+    };
+    let keys = [triangle(), triangle(), triangle()];
+    for (key, page) in keys.iter().zip([0, 0, 1]) {
+        assert!(pool.admit(key, small, 1).unwrap());
+        assert_eq!(pool.resident_page_id(key), Some(page));
+    }
+    let desktop = PageCapacity::for_tier(&wgpu::Limits::default(), PlatformTier::Desktop);
+    for bytes in [12 << 20, 1 << 20, DEFAULT_MAX_BYTES] {
+        pool.set_budget(desktop, Some(bytes));
+        assert_eq!(pool.resident_page_id(&keys[0]), None);
+        assert!(pool.admit(&keys[0], desktop, 2).unwrap());
+        let pages = pool.page_limit.unwrap() as u64;
+        assert!(pages > 0 && pages * pool.capacity.unwrap().bytes() <= bytes);
+    }
+    pool.set_budget(desktop, Some(0));
+    assert!(!pool.admit(&keys[0], desktop, 3).unwrap());
+}

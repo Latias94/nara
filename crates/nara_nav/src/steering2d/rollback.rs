@@ -44,6 +44,8 @@ impl NavAgent2d {
         }
         digest.push_u64(self.area_mask.0);
         digest.push_u8(self.avoidance_priority);
+        digest.push_u32(self.avoidance_layers);
+        digest.push_u32(self.avoidance_mask);
         write_mode(digest, self.motion_mode);
         for value in [self.auto_repath, self.enabled] {
             digest.push_bool(value);
@@ -144,6 +146,8 @@ record!(
     neighbor_distance,
     time_horizon,
     avoidance_priority,
+    avoidance_layers,
+    avoidance_mask,
     current_face,
     path,
     committed_progress,

@@ -420,62 +420,24 @@ impl NavMesh3dQuery {
         if *current != area {
             let mut index = triangle as usize;
             let mut tx = self.runtime.tx();
-            let state = self.runtime.world.logical_state();
-            for key in surface
+            let base = surface
                 .asset
                 .bundle()
                 .tiles
-                .keys()
-                .filter(|k| k.variant.0 == 0)
-            {
-                let (island, coord) = (key.island, key.coord);
-                let logical = state
-                    .tiles
-                    .get(&(island, coord))
-                    .ok_or(NavQueryError::InvalidTriangle(triangle))?;
-                let tile = &logical.package.base;
-                if index >= tile.triangles().len() {
-                    index -= tile.triangles().len();
-                    continue;
-                }
-                let mut areas = tile.areas().to_vec();
-                areas[index] = hodox::filter::NavAreaId::new(area.0).unwrap();
-                let mut product = hodox::NavTile3d::new_with_costs(
-                    tile.vertices().to_vec(),
-                    tile.triangles().to_vec(),
-                    areas,
-                    *tile.cooked_costs(),
-                    tile.profile(),
-                    tile.wall_convention(),
-                )
-                .map_err(|_| NavQueryError::InvalidTriangle(triangle))?;
-                product = product
-                    .with_surface_ids(
-                        Some(tile.sheets().to_vec()),
-                        Some(tile.logical_faces().to_vec()),
-                    )
-                    .map_err(|_| NavQueryError::InvalidTriangle(triangle))?;
-                for (face, sides) in tile.opposite().iter().enumerate() {
-                    for (side, neighbor) in sides.iter().enumerate() {
-                        let convention = tile.edge_clearance(face as u32, side as u8);
-                        if neighbor.is_none() && convention != tile.wall_convention() {
-                            product = product
-                                .with_edge_clearance(face as u32, side as u8, convention)
-                                .map_err(|_| NavQueryError::InvalidTriangle(triangle))?;
-                        }
+                .iter()
+                .filter(|(k, _)| k.variant.0 == 0)
+                .find_map(|(&product, tile)| {
+                    if index < tile.triangles.len() {
+                        return Some(hodox::identity::BaseFaceRef {
+                            product,
+                            face: index as u32,
+                        });
                     }
-                }
-                let mut package = (*logical.package).clone();
-                package.base = Arc::new(product);
-                tx.mount_tile_on_island(island, coord, package);
-                tx.set_tile_variant_on_island(island, coord, logical.variant);
-                for (&(owner, _), seam) in &state.seams {
-                    if owner == island && [seam.tile_a, seam.tile_b].contains(&coord) {
-                        tx.register_seam_on_island(owner, seam.clone());
-                    }
-                }
-                break;
-            }
+                    index -= tile.triangles.len();
+                    None
+                })
+                .ok_or(NavQueryError::InvalidTriangle(triangle))?;
+            tx.set_face_area(base, hodox::filter::NavAreaId::new(area.0).unwrap());
             self.publish_surface(|runtime| runtime.commit(tx))
                 .map_err(|_| NavQueryError::InvalidTriangle(triangle))?;
             self.surface.as_mut().unwrap().areas[triangle as usize] = area;
@@ -502,9 +464,10 @@ impl NavMesh3dQuery {
         }
         .resolve(surface.asset.surface_index(), self.source_to_local)?;
         let id = surface.links.add_link(link, &surface.asset)?;
-        if let Err(error) = self.runtime.insert(id, |tx, key| {
-            tx.upsert_link(key, link.desc(), hodox::filter::OffMeshLinkPolicy::Open)
-        }) {
+        if let Err(error) =
+            self.runtime
+                .insert(id, link.desc(), hodox::filter::OffMeshLinkPolicy::Open)
+        {
             surface.links.remove_link(id, &surface.asset);
             return Err(error);
         }
@@ -715,7 +678,7 @@ impl NavMesh3dQuery {
                 && path.links.is_empty()
                 && path
                     .first_face()
-                    .and_then(|k| self.view().tile(k.tile)?.resolve_face(k))
+                    .and_then(|k| self.runtime.face_index(k))
                     .is_some_and(|face| {
                         (face as usize) < surface.areas.len()
                             && !surface.links.touches(surface.asset.component(face))
@@ -820,9 +783,9 @@ impl NavMesh3dQuery {
                 .runtime
                 .ids
                 .get(&marker.id)
-                .and_then(|key| self.view().link(*key).copied())
-                .is_some_and(|l| {
-                    l.points
+                .and_then(|key| self.view().link(*key).map(|link| link.points))
+                .is_some_and(|points| {
+                    points
                         .into_iter()
                         .all(|p| self.runtime.nearest(p, 0.001, filter).is_some())
                 });

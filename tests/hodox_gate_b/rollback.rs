@@ -499,7 +499,7 @@ pub(super) fn qualify() {
         1
     );
     let bytes = portable::compute_delta(&base, &target).encode().unwrap();
-    assert!(bytes.starts_with(b"HODXDL\x01\0"));
+    assert!(bytes.starts_with(b"HODXDL\x02\0"));
     let delta = portable::SparseDelta::decode_with_budget(&bytes, &mut Default::default()).unwrap();
     let applied = portable::apply_delta(&base, &delta).unwrap();
     assert_eq!(applied.encode().unwrap(), target.encode().unwrap());
@@ -513,7 +513,7 @@ pub(super) fn qualify() {
         s.encode_checkpoint(&mut checkpoint).unwrap(),
         BeforeFrame(42)
     );
-    for magic in [b"HODXCP\x01\0", b"KRISIXCP"] {
+    for magic in [b"HODXCP\x02\0", b"KRISIXCP"] {
         assert!(checkpoint.windows(8).any(|v| v == magic));
     }
     let expected = replay(&mut s);
@@ -539,7 +539,7 @@ pub(super) fn qualify() {
         expected[0]
             .log
             .iter()
-            .any(|p| p.0 == 43 && p.2.tiles == [TileCoord(0, 0), TileCoord(1, 0)])
+            .any(|p| p.0 == 43 && p.2.static_tiles().eq([TileCoord(0, 0), TileCoord(1, 0)]))
     );
     assert!(expected[0].progress > at42.progress && expected[1].progress > expected[0].progress);
     assert_eq!(

@@ -20,7 +20,6 @@ nara_scene = { workspace = true, optional = true }
 ron = { workspace = true, optional = true }
 rstar = { workspace = true, optional = true }
 serde = { workspace = true, optional = true }
-spade = { workspace = true, optional = true }
 thiserror = { workspace = true, optional = true }
 
 [dev-dependencies]
@@ -44,7 +43,6 @@ default = []
     "dep:ron",
     "dep:rstar",
     "dep:serde",
-    "dep:spade",
     "dep:thiserror",
     "nara_asset/authoring",
     "nara_nav/2d",
@@ -58,7 +56,6 @@ default = []
     "dep:nara_scene",
     "hodox-bake/3d-rerecast",
     "hodox-cook/3d",
-    "dep:rstar",
     "dep:serde",
     "dep:thiserror",
     "nara_nav/3d",

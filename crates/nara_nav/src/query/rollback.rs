@@ -354,9 +354,19 @@ impl NavMesh3dQuery {
                 let actual = product.tiles.get(key).ok_or(Bundle)?;
                 let mut expected = source.clone();
                 if key.variant.0 == 0 {
-                    for area in &mut expected.areas {
-                        *area = hodox::filter::NavAreaId::new(areas.next().ok_or(Invalid)?.0)
-                            .ok_or(Invalid)?;
+                    for face in 0..source.areas.len() {
+                        let base = hodox::identity::BaseFaceRef {
+                            product: *key,
+                            face: face as u32,
+                        };
+                        check(
+                            q.runtime
+                                .world
+                                .view()
+                                .base_face_area(base)
+                                .map(|a| a.index() as u8)
+                                == Some(areas.next().ok_or(Invalid)?.0),
+                        )?;
                     }
                 }
                 // Extra islands may have contributed profiles to the sorted table.

@@ -102,7 +102,7 @@ pub(crate) struct RetainedRoot<V> {
 impl<V: SurfacePoint> History<V> {
     pub fn record(
         &mut self,
-        (changes, delta): (NavChangeSet, PortalDelta),
+        hodox::NavPublication { changes, delta }: hodox::NavPublication,
         _before: Arc<hodox::NavSnapshot<V>>,
         _after: &NavWorld<V>,
     ) {
@@ -112,7 +112,7 @@ impl<V: SurfacePoint> History<V> {
             if roots.len() == 1024 {
                 roots.pop_front();
             }
-            roots.push_back((!delta.1.is_empty()).then(|| {
+            roots.push_back((!delta.portals.is_empty()).then(|| {
                 (
                     RetainedRoot {
                         root: _before,
@@ -304,7 +304,9 @@ impl<V: SurfacePoint> Runtime<V> {
         let mut portals = Vec::new();
         for id in before.keys().chain(after.keys()).collect::<BTreeSet<_>>() {
             match (before.get(id), after.get(id)) {
-                (Some(a), Some(b)) if a != b => portals.push(PortalChange::Updated(*a, *b)),
+                (Some(a), Some(b)) if a != b => {
+                    portals.push(PortalChange::Updated(Box::new(*a), *b))
+                }
                 (Some(a), None) => portals.push(PortalChange::Removed(*a)),
                 (None, Some(b)) => portals.push(PortalChange::Added(*b)),
                 _ => {}
@@ -340,18 +342,20 @@ impl<V: SurfacePoint> Runtime<V> {
             self.history.source = source;
         }
         self.history.record(
-            (
-                NavChangeSet {
+            hodox::NavPublication {
+                changes: NavChangeSet {
                     admission: view.admission_revision(),
                     topology: view.topology_revision(),
                     pose: view.pose_revision(),
                     moved: Vec::new(),
-                    tiles: keys.iter().filter(|k| k.0.0 == 0).map(|k| k.1).collect(),
                     tile_keys: keys.into_iter().collect(),
                     links: links.into_iter().collect(),
                 },
-                PortalDelta(policies, portals),
-            ),
+                delta: PortalDelta {
+                    link_policies: policies,
+                    portals,
+                },
+            },
             previous.world.capture(),
             &self.world,
         );
@@ -363,18 +367,17 @@ impl<V: SurfacePoint> Runtime<V> {
     pub fn record_projection_change(&mut self) {
         let view = self.world.view();
         self.history.record(
-            (
-                NavChangeSet {
+            hodox::NavPublication {
+                changes: NavChangeSet {
                     admission: view.admission_revision(),
                     topology: view.topology_revision(),
                     pose: view.pose_revision(),
                     moved: Vec::new(),
                     tile_keys: Vec::new(),
-                    tiles: Vec::new(),
                     links: Vec::new(),
                 },
-                PortalDelta(Vec::new(), Vec::new()),
-            ),
+                delta: PortalDelta::default(),
+            },
             self.world.capture(),
             &self.world,
         );
@@ -449,11 +452,13 @@ impl<V: SurfacePoint> Runtime<V> {
     /// Host triangle numbers follow the bundle's canonical tile order.
     pub fn face_index(&self, key: hodox::identity::SurfaceKey) -> Option<u32> {
         let view = self.world.view();
+        let base = view.base_face(key)?;
         let mut offset = 0u32;
-        for (coord, tile) in view.tiles().iter() {
+        for (coord, _) in view.tiles().iter() {
             if *coord == key.tile_key() {
-                return offset.checked_add(tile.resolve_face(key)?);
+                return offset.checked_add(base.face);
             }
+            let tile = &view.tile_package(*coord)?.base;
             offset = offset.checked_add(u32::try_from(tile.triangles().len()).ok()?)?;
         }
         None
@@ -553,19 +558,15 @@ impl<V: SurfacePoint> Runtime<V> {
     pub fn insert(
         &mut self,
         id: OffMeshLinkId,
-        edit: impl FnOnce(&mut NavTransaction<V>, LinkId),
+        desc: hodox::OffMeshLinkDesc<V>,
+        policy: hodox::filter::OffMeshLinkPolicy,
     ) -> Result<(), NavQueryError> {
-        let before = self.world.capture();
-        let key = self
-            .world
-            .allocate_link_id()
-            .ok_or(NavQueryError::LinkLimit)?;
         let mut tx = self.tx();
-        edit(&mut tx, key);
-        if self.commit(tx).is_err() {
-            self.world.restore(&before);
-            return Err(NavQueryError::InvalidLinkEndpoints);
-        }
+        let key = tx
+            .create_link(desc, policy)
+            .map_err(|_| NavQueryError::LinkLimit)?;
+        self.commit(tx)
+            .map_err(|_| NavQueryError::InvalidLinkEndpoints)?;
         self.ids.insert(id, key);
         Ok(())
     }
@@ -588,7 +589,7 @@ impl<V: SurfacePoint> Runtime<V> {
         let radius = self.profile.radius();
         let mut inputs = bounds
             .map(|(min, max)| {
-                let mut obstacle = hodox::DynamicObstacle::new(
+                let mut obstacle = hodox::DynamicObstacle::aabb(
                     V::from_xyz(snap(min.xyz(), f64::floor)),
                     V::from_xyz(snap(max.xyz(), f64::ceil)),
                 );
@@ -610,13 +611,13 @@ impl<V: SurfacePoint> Runtime<V> {
         }
         let obstacles: Vec<_> = self.obstacles[..first]
             .iter()
-            .copied()
+            .cloned()
             .chain(inputs)
             .collect();
         let mut tx = self.tx();
-        for (i, &obstacle) in obstacles.iter().enumerate() {
-            if self.obstacles.get(i) != Some(&obstacle) {
-                tx.upsert_obstacle(ObstacleId(i as u64), obstacle);
+        for (i, obstacle) in obstacles.iter().enumerate() {
+            if self.obstacles.get(i) != Some(obstacle) {
+                tx.upsert_obstacle(ObstacleId(i as u64), obstacle.clone());
             }
         }
         for i in obstacles.len()..self.obstacles.len() {
@@ -640,7 +641,10 @@ impl<V: SurfacePoint> Runtime<V> {
             .step_tier1_carving_at(self.history.tick, budget, limits)?;
         for p in &report.publications {
             self.history.record(
-                (p.changes.clone(), p.delta.clone()),
+                hodox::NavPublication {
+                    changes: p.changes.clone(),
+                    delta: p.delta.clone(),
+                },
                 before.clone(),
                 &self.world,
             );
@@ -758,7 +762,8 @@ impl<V: SurfacePoint> Runtime<V> {
     }
     pub fn marker(&self, key: LinkId, start: V) -> Option<(OffMeshLinkId, bool, crate::NavAreaId)> {
         let id = *self.ids.lookup().reverse.get(&key)?;
-        let link = *self.world.view().link(key)?;
+        let view = self.world.view();
+        let link = view.link(key)?;
         Some((
             id,
             link.points[1] == start,

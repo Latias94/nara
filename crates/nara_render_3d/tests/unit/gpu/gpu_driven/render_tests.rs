@@ -34,6 +34,12 @@ use super::{GpuDrivenConfig, GpuDrivenMode, GpuDrivenStats};
 
 #[path = "appearance.rs"]
 mod appearance;
+#[path = "bindless.rs"]
+pub(super) mod bindless;
+#[path = "mega_indirect.rs"]
+pub(super) mod mega_indirect;
+#[path = "shared_stream.rs"]
+pub(super) mod shared_stream;
 
 const PROJECTION: CameraProjection = CameraProjection::Orthographic {
     zoom: 1.0,
@@ -703,10 +709,30 @@ fn gpu_driven_compacts_shared_instances_and_preserves_coplanar_batch_order() {
         && nara_render_core::gpu::supports_safe_multi_draw_indirect_count(
             &probe.gpu.adapter().get_info(),
         );
+    let stats = probe
+        .renderer
+        .passes_mut()
+        .view_pass_mut::<Gpu3dPass>(nara_render_core::ViewPipelineId::RENDER_3D)
+        .unwrap()
+        .view_submission_stats(view.target, view.id)
+        .unwrap();
+    // Shared MDI merges the singleton and two-submesh batch in both passes.
+    let merged = native && probe.driven().shared_first_instance;
+    assert_eq!(stats.native_mdi_calls, if native { 2 } else { 0 });
+    assert_eq!(
+        stats.indirect_draw_calls,
+        if merged {
+            0
+        } else if native {
+            2
+        } else {
+            6
+        }
+    );
+    assert_eq!(stats.direct_draw_calls, 0);
     assert_eq!(
         output.report.draw_calls(RenderFrameTarget::Image(image)),
-        // This target disables post-processing. Count the depth and color draws.
-        if native { 4 } else { 6 }
+        stats.indirect_draw_calls + stats.native_mdi_calls
     );
 }
 
@@ -1001,6 +1027,135 @@ fn small_feature_and_shadow_texel_culling_match_between_cpu_direct_and_indirect(
     );
 }
 
+fn shared_gpu(backends: Option<wgpu::Backends>) -> GpuContext {
+    static DEFAULT: std::sync::OnceLock<GpuContext> = std::sync::OnceLock::new();
+    let open = || {
+        let mut descriptor = wgpu::InstanceDescriptor::new_without_display_handle_from_env();
+        if let Some(backends) = backends {
+            descriptor.backends = backends;
+        }
+        GpuContext::request(wgpu::Instance::new(descriptor), None).unwrap()
+    };
+    if backends.is_some() {
+        open()
+    } else {
+        DEFAULT.get_or_init(open).clone()
+    }
+}
+
+#[test]
+#[ignore = "requires a native WGPU adapter"]
+fn solid_cubes_preserve_per_instance_colors_and_submission_counts() {
+    let mut probe = Probe::with_gpu(shared_gpu(None));
+    let caps = probe.gpu.capabilities().material_submission;
+    eprintln!("{caps:?}");
+    if nara_render_core::gpu::GpuEnvConfig::from_env()
+        .unwrap()
+        .force_tier1
+    {
+        assert!(
+            !caps.supports_bindless_materials()
+                && !caps.supports_shared_indirect_stream()
+                && !caps.supports_native_mdi_count()
+        );
+    }
+    let image = image_target(256, 256);
+    let readback = ImageReadback::new(&probe.gpu, image.extent());
+    let mesh = Mesh3d::from_mesh(geometry::cuboid(Vec3::splat(0.56)).unwrap());
+    for mixed in [false, true] {
+        let mut world = World::new();
+        let view = spawn_view(&mut world, image);
+        let mut samples = Vec::new();
+        for i in 0..64u8 {
+            let point = Vec3::new(f32::from(i % 8) - 3.5, f32::from(i / 8) - 3.5, -6.) * 0.75;
+            let color = [24 + 30 * (i % 8), 24 + 30 * (i / 8), 224 - i * 3];
+            let material = StandardMaterial::from_asset(
+                Material3dAsset::new(Material3dDescriptor {
+                    base_color: Color::from_srgb_u8(color[0], color[1], color[2], 255),
+                    // A positive height scale selects FullPbr even for exact unlit color readback.
+                    height_scale: if mixed && i % 2 == 1 { 0.01 } else { 0.0 },
+                    shading_model: ShadingModel3d::Unlit,
+                    ..Default::default()
+                })
+                .unwrap(),
+            );
+            world.spawn((mesh.clone(), Transform::from_translation(point), material));
+            samples.push((point, color));
+        }
+        propagate_scene(&mut world);
+        // The first indirect frame has no Hi-Z history. The next frame also replays depth recovery.
+        for (mode, warm) in [
+            (GpuDrivenMode::CpuDirect, false),
+            (GpuDrivenMode::Indirect, false),
+            (GpuDrivenMode::Indirect, true),
+        ] {
+            world.insert_resource(GpuDrivenConfig::new(mode));
+            let pixels = probe.render_pixels(&world, image, view, &readback);
+            capture_pixels(
+                if mixed { "solid-mixed" } else { "solid-lean" },
+                MsaaSamples::Off,
+                image.extent(),
+                &pixels,
+            );
+            let pass = probe
+                .renderer
+                .passes_mut()
+                .view_pass_mut::<Gpu3dPass>(nara_render_core::ViewPipelineId::RENDER_3D)
+                .unwrap();
+            let stats = pass.view_submission_stats(view.target, view.id).unwrap();
+            let driven = pass.gpu_driven_stats(view.target, view.id).unwrap();
+            let active = driven.active_mode;
+            eprintln!("mixed={mixed} {active:?} {stats:?}");
+            let batches = if mixed { 2 } else { 1 };
+            assert_eq!(stats.draw_batches, batches);
+            assert_eq!(stats.material_group_binds, batches);
+            let mdi = active == GpuDrivenMode::Indirect
+                && pass.driven.multi_draw
+                && pass.driven.shared_first_instance;
+            let passes = 2 + usize::from(driven.hiz_pass2_active);
+            assert_eq!(
+                stats.native_mdi_calls,
+                if mdi { passes * batches } else { 0 }
+            );
+            assert_eq!(
+                stats.mesh_page_binds,
+                if active == GpuDrivenMode::Indirect {
+                    passes
+                } else {
+                    2 * batches
+                }
+            );
+            assert!(stats.pipeline_binds >= passes && stats.pipeline_binds <= passes * batches);
+            assert_eq!(
+                stats.surface_upload_bytes,
+                64 * size_of::<nara_render_data_3d::surface_packing::SurfaceData>() as u64
+            );
+            if active == GpuDrivenMode::Indirect {
+                assert_eq!(driven.hiz_pass2_active, warm);
+                assert_eq!(
+                    stats.indirect_draw_calls,
+                    if mdi { 0 } else { passes * batches }
+                );
+                assert_eq!(stats.direct_draw_calls, 0);
+            } else {
+                assert_eq!(stats.direct_draw_calls, 2 * batches);
+                assert_eq!(stats.indirect_draw_calls, 0);
+            }
+            for &(point, color) in &samples {
+                let p = view.world_to_viewport_3d(point).unwrap();
+                let actual = pixels[p.y as usize * 256 + p.x as usize];
+                assert!(
+                    actual[..3]
+                        .iter()
+                        .zip(color)
+                        .all(|(&a, b)| a.abs_diff(b) <= 1),
+                    "{point:?}: {actual:?} expected {color:?}"
+                );
+            }
+        }
+    }
+}
+
 fn image_target(width: u32, height: u32) -> RenderImagePacket {
     RenderImagePacket::new(
         RenderImage2d::allocate_handle().unwrap(),
@@ -1141,6 +1296,10 @@ impl Probe {
             None,
         )
         .unwrap();
+        Self::with_gpu(gpu)
+    }
+
+    fn with_gpu(gpu: GpuContext) -> Self {
         let adapter = gpu.adapter().get_info();
         println!(
             "GPU-driven 3D readback on {:?} ({})",
@@ -1325,13 +1484,21 @@ impl Probe {
         disoccluded: usize,
         occluded_in_pass1: usize,
     ) {
-        let (args, flags, args_per_region, candidates) = self
+        let shared = self.driven().shared_first_instance;
+        let super::CullSlotBuffers {
+            args,
+            flags,
+            args_per_region,
+            slot_stride,
+            instance_count: candidates,
+            ..
+        } = self
             .renderer
             .passes_mut()
             .view_pass_mut::<Gpu3dPass>(nara_render_core::ViewPipelineId::RENDER_3D)
             .unwrap()
             .driven
-            .cull_buffers(view.target, view.id)
+            .cull_slot_buffers(view.target, view.id)
             .expect("view has culling buffers");
         let args_bytes = 2 * args_per_region * size_of::<DrawIndexedIndirectArgs>();
         let flags_bytes = candidates * size_of::<u32>();
@@ -1369,11 +1536,20 @@ impl Probe {
                 .map(|args| args.instance_count as usize)
                 .sum::<usize>()
         };
-        for args in args {
-            assert_eq!(
-                args.first_instance, 0,
-                "{view:?}: WebGPU-core indirect args"
-            );
+        for (main, recover) in final_args.iter().zip(new_args) {
+            if shared {
+                assert!((main.first_instance as usize) < slot_stride);
+                assert_eq!(
+                    recover.first_instance,
+                    main.first_instance + slot_stride as u32
+                );
+            } else {
+                assert_eq!(
+                    (main.first_instance, recover.first_instance),
+                    (0, 0),
+                    "{view:?}"
+                );
+            }
         }
         let flagged = bytemuck::cast_slice::<u8, u32>(flags)
             .iter()

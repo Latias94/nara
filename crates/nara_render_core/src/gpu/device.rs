@@ -6,8 +6,10 @@ use std::{
     },
 };
 
+mod submission;
 use nara_render_settings::PlatformTier;
 use nara_window::backend::{WindowPresentationStamp, WindowSurfaceLease};
+pub use submission::*;
 
 use super::{
     GpuCallbackHub, GpuEpoch, GpuMap, GpuSubmission, PersistentPipelineCache, PipelineCacheConfig,
@@ -60,6 +62,7 @@ pub struct GpuCapabilitiesSummary {
     /// Four samples on the linear HDR scene format.
     pub msaa_4x: bool,
     pub timestamp_queries: bool,
+    pub material_submission: MaterialSubmissionCaps,
 }
 
 impl GpuCapabilitiesSummary {
@@ -90,6 +93,7 @@ impl GpuCapabilitiesSummary {
             adapter.get_downlevel_capabilities().flags,
             &device.limits(),
             device.features(),
+            adapter.get_info().transient_saves_memory == Some(true),
             adapter
                 .get_texture_format_features(wgpu::TextureFormat::Rgba16Float)
                 .flags
@@ -102,6 +106,7 @@ impl GpuCapabilitiesSummary {
         flags: wgpu::DownlevelFlags,
         limits: &wgpu::Limits,
         features: wgpu::Features,
+        transient_saves_memory: bool,
         msaa_4x: bool,
         cap: Option<GpuFeatureTier>,
     ) -> Self {
@@ -121,6 +126,11 @@ impl GpuCapabilitiesSummary {
             storage_textures: limits.max_storage_textures_per_shader_stage > 0,
             max_storage_textures_per_shader_stage: limits.max_storage_textures_per_shader_stage,
             msaa_4x,
+            material_submission: MaterialSubmissionCaps::capture(
+                features,
+                limits,
+                transient_saves_memory,
+            ),
             timestamp_queries: features.contains(wgpu::Features::TIMESTAMP_QUERY),
         }
     }
@@ -144,7 +154,6 @@ fn try_store_managed_pipeline_cache(
 }
 
 struct DeviceBinding {
-    transient_saves_memory: bool,
     capabilities: GpuCapabilitiesSummary,
     queue: wgpu::Queue,
     device: wgpu::Device,
@@ -252,6 +261,12 @@ pub fn resolve_device_limits(adapter: &wgpu::Adapter, tier: PlatformTier) -> wgp
     )
 }
 
+fn is_downlevel(flags: wgpu::DownlevelFlags, limits: &wgpu::Limits) -> bool {
+    !flags.contains(wgpu::DownlevelFlags::COMPUTE_SHADERS)
+        || limits.max_compute_invocations_per_workgroup == 0
+        || limits.max_storage_buffers_per_shader_stage == 0
+}
+
 /// Pure testable core of [`resolve_device_limits`].
 #[must_use]
 pub fn resolve_device_limits_from_parts(
@@ -260,10 +275,7 @@ pub fn resolve_device_limits_from_parts(
     backend: wgpu::Backend,
     tier: PlatformTier,
 ) -> wgpu::Limits {
-    let is_downlevel = !downlevel_flags.contains(wgpu::DownlevelFlags::COMPUTE_SHADERS)
-        || adapter_limits.max_compute_invocations_per_workgroup == 0
-        || adapter_limits.max_storage_buffers_per_shader_stage == 0;
-    if is_downlevel {
+    if is_downlevel(downlevel_flags, adapter_limits) {
         let mut limits = wgpu::Limits::downlevel_webgl2_defaults()
             .using_resolution(adapter_limits.clone())
             .using_alignment(adapter_limits.clone());
@@ -363,8 +375,10 @@ fn web_device_features(
     adapter_limits: &wgpu::Limits,
     optional: wgpu::Features,
 ) -> Result<wgpu::Features, WgpuRenderError> {
-    let supported =
-        adapter_features & (wgpu::Features::all_webgpu_mask() - wgpu::Features::IMMEDIATES);
+    let supported = adapter_features
+        & (wgpu::Features::all_webgpu_mask()
+            - wgpu::Features::IMMEDIATES
+            - wgpu::Features::INDIRECT_FIRST_INSTANCE);
     let missing = requirements.required_features - supported;
     if !missing.is_empty() {
         return Err(WgpuRenderError::Device(format!(
@@ -433,7 +447,6 @@ impl GpuContext {
         let cap = None;
         Self {
             binding: Arc::new(DeviceBinding {
-                transient_saves_memory: adapter.get_info().transient_saves_memory == Some(true),
                 capabilities: GpuCapabilitiesSummary::capture(&adapter, &device, cap),
                 instance,
                 adapter,
@@ -585,11 +598,18 @@ impl GpuContext {
         }
         #[cfg(not(target_family = "wasm"))]
         {
-            let mut native_optional = optional_features | wgpu::Features::PIPELINE_CACHE;
-            if supports_safe_multi_draw_indirect_count(&info) {
-                native_optional |= wgpu::Features::MULTI_DRAW_INDIRECT_COUNT;
-            }
-            requirements.required_features |= supported_features & native_optional;
+            requirements.required_features |=
+                supported_features & (optional_features | wgpu::Features::PIPELINE_CACHE);
+            submission::negotiate_native_material_submission(
+                &info,
+                supported_features,
+                &supported_limits,
+                adapter.get_downlevel_capabilities().flags,
+                env.force_tier1
+                    || requirements.max_feature_tier == Some(GpuFeatureTier::DownlevelNoCompute),
+                &mut requirements.required_features,
+                &mut requirements.required_limits,
+            );
             let optional_immediate_size = requirements.optional_immediate_size;
             if optional_immediate_size > requirements.required_limits.max_immediate_size
                 && supported_features.contains(wgpu::Features::IMMEDIATES)
@@ -626,7 +646,6 @@ impl GpuContext {
             .map_err(|error| WgpuRenderError::Device(error.to_string()))?;
 
         let binding = Arc::new(DeviceBinding {
-            transient_saves_memory: info.transient_saves_memory == Some(true),
             capabilities: GpuCapabilitiesSummary::capture(
                 &adapter,
                 &device,
@@ -667,7 +686,10 @@ impl GpuContext {
 
     /// True only when the adapter explicitly reports memory savings for transient attachments.
     pub fn transient_saves_memory(&self) -> bool {
-        self.binding.transient_saves_memory
+        self.binding
+            .capabilities
+            .material_submission
+            .transient_saves_memory
     }
 
     pub fn capabilities(&self) -> GpuCapabilitiesSummary {
@@ -1260,6 +1282,8 @@ pub fn supports_safe_multi_draw_indirect_count(info: &wgpu::AdapterInfo) -> bool
 pub struct GpuEnvConfig {
     pub force_fallback_adapter: bool,
     pub force_no_compute: bool,
+    /// Disable native material submission extensions with NARA_WGPU_FORCE_TIER=1.
+    pub force_tier1: bool,
     pub memory_saving: bool,
 }
 
@@ -1269,6 +1293,7 @@ impl GpuEnvConfig {
     pub fn from_env() -> Result<Self, WgpuRenderError> {
         Ok(Self {
             force_no_compute: force_no_compute()?,
+            force_tier1: parse_force_tier(std::env::var("NARA_WGPU_FORCE_TIER").as_deref())?,
             force_fallback_adapter: parse_env_flag(
                 "NARA_WGPU_FORCE_FALLBACK",
                 std::env::var("NARA_WGPU_FORCE_FALLBACK").as_deref(),
@@ -1295,6 +1320,17 @@ impl GpuEnvConfig {
         } else {
             requested
         }
+    }
+}
+
+#[cfg(not(target_family = "wasm"))]
+fn parse_force_tier(value: Result<&str, &std::env::VarError>) -> Result<bool, WgpuRenderError> {
+    match value {
+        Ok("1") => Ok(true),
+        Ok("auto") | Err(std::env::VarError::NotPresent) => Ok(false),
+        _ => Err(WgpuRenderError::Device(
+            "NARA_WGPU_FORCE_TIER must be 1 or unset".into(),
+        )),
     }
 }
 
@@ -1360,7 +1396,16 @@ pub fn request_native_device_raw(
         }
         Err(error) => return Err(WgpuRenderError::Device(error.to_string())),
     };
-    let (required_features, required_limits) = configure(&adapter);
+    let (mut required_features, mut required_limits) = configure(&adapter);
+    submission::negotiate_native_material_submission(
+        &adapter.get_info(),
+        adapter.features(),
+        &adapter.limits(),
+        adapter.get_downlevel_capabilities().flags,
+        env.force_tier1 || env.force_no_compute,
+        &mut required_features,
+        &mut required_limits,
+    );
     let (device, queue) = pollster::block_on(adapter.request_device(&wgpu::DeviceDescriptor {
         label: Some(label),
         required_features,

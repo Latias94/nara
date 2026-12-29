@@ -21,7 +21,7 @@ impl NavMesh3dQuery {
     /// Pin the endpoints to their respective decks. The static island has ID zero.
     pub fn add_gangplank(
         &mut self,
-        link: OffMeshLinkDesc<LinkAnchor3d>,
+        link: OffMeshLinkDesc<hodox::verim::DVec3>,
         settings: GangplankSettings,
     ) -> Result<OffMeshLinkId, NavQueryError> {
         let island = |anchor| match anchor {
@@ -38,9 +38,8 @@ impl NavMesh3dQuery {
         }
         let surface = self.surface.as_mut().ok_or(NavQueryError::NoMesh)?;
         let id = OffMeshLinkId::allocate()?;
-        self.runtime.insert(id, |tx, key| {
-            tx.upsert_anchored_link(key, link, hodox::filter::OffMeshLinkPolicy::Closed)
-        })?;
+        self.runtime
+            .insert(id, link, hodox::filter::OffMeshLinkPolicy::Closed)?;
         let mut gate = OffMeshLinkController3d::new(id);
         gate.set_deck_policy(OffMeshLinkPolicy::Closed);
         surface.links.policies.insert(id, OffMeshLinkPolicy::Closed);
@@ -161,14 +160,20 @@ impl NavMesh3dQuery {
             anchors.reverse();
         }
         let allowed = filter.area_mask.contains(saved.area)
-            && link.faces.into_iter().zip(link.points).all(|(key, point)| {
-                view.query()
-                    .validate_location(
-                        hodox::SurfaceLocation3d { key, point },
-                        self.runtime.filter(filter),
-                    )
-                    .is_some()
-            });
+            && link
+                .incident_faces
+                .iter()
+                .zip(link.points)
+                .all(|(keys, point)| {
+                    keys.iter().any(|&key| {
+                        view.query()
+                            .validate_location(
+                                hodox::SurfaceLocation3d { key, point },
+                                self.runtime.filter(filter),
+                            )
+                            .is_some()
+                    })
+                });
         Some(crate::traversal::Binding {
             id,
             reverse,

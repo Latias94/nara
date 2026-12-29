@@ -10,7 +10,7 @@ fn webgpu_core_shadow_cull_shader_validates() {
     valid::Validator::new(valid::ValidationFlags::all(), valid::Capabilities::empty())
         .validate(&module)
         .unwrap_or_else(|error| panic!("{}", error.emit_to_string(source)));
-    assert_eq!(module.entry_points.len(), 3);
+    assert_eq!(module.entry_points.len(), 4);
     for entry in &module.entry_points {
         assert_eq!(entry.stage, ShaderStage::Compute);
         assert!(entry.workgroup_size.into_iter().product::<u32>() <= 256);
@@ -36,26 +36,31 @@ fn webgpu_core_shadow_cull_shader_validates() {
     assert!(statements.any(|s| matches!(s, Statement::Loop { body, .. } if stores(body))));
     assert!(statements.any(|s| matches!(s, Statement::If { accept, .. } if stores(accept))));
 
-    // The three kernels share one fixed layout. Check the entire layout even
+    // Check both layouts together, including the non-atomic argument view, even
     // when individual kernels use a subset of the buffers.
     let mut counts = [0; 5];
     for (_, var) in module.global_variables.iter() {
-        assert_ne!(var.space, AddressSpace::WorkGroup);
         let Some(binding) = &var.binding else {
             continue;
         };
         assert_eq!(binding.group, 0);
+        if binding.binding == 4 {
+            let naga::TypeInner::Array { stride, .. } = module.types[var.ty].inner else {
+                panic!("shadow templates must be a storage array");
+            };
+            assert_eq!(stride as usize, size_of::<ShadowDrawTemplate>());
+        }
         assert!(!matches!(
             module.types[var.ty].inner,
             naga::TypeInner::BindingArray { .. }
         ));
         match (binding.binding, var.space) {
             (0, AddressSpace::Uniform) => counts[4] += 1,
-            (1..=6, AddressSpace::Storage { .. }) => counts[2] += 1,
+            (1..=8, AddressSpace::Storage { .. }) => counts[2] += 1,
             _ => panic!("unexpected shadow resource {binding:?}"),
         }
     }
-    assert_eq!(counts, [0, 0, 6, 0, 1]);
+    assert_eq!(counts, [0, 0, 8, 0, 1]);
     assert_webgpu_core_counts("PBR shadow cull", counts);
 }
 
@@ -122,19 +127,29 @@ fn sparse_shadow_uploads_match_full_replacement_through_resize_and_reset() {
 
 #[test]
 fn shadow_counts_only_consume_storage_for_native_multi_draw() {
-    for (multi_draw, regions, max) in [(false, 1, 128), (true, 2, 64)] {
-        let stride = shadow_command_bytes(multi_draw);
+    for (layout, regions, max) in [
+        (CommandLayout::Raw, 1, 128),
+        (CommandLayout::BatchCounts, 2, 64),
+        (CommandLayout::RunCounts, 3, 42),
+    ] {
+        let stride = layout.stride();
         assert_eq!(stride, regions * ARG_STRIDE);
         let grow =
-            |count| ShadowCapacities::default().grow(2560, multi_draw, (1, 1, 1, count, count, 1));
+            |count| ShadowCapacities::default().grow(2560, layout, (1, 1, 1, count, count, 1));
         assert_eq!(
-            grow(64).unwrap().flat_commands * stride,
-            if multi_draw { 2560 } else { 1280 }
+            grow(32).unwrap().flat_commands * stride,
+            64.min(u64::from(max)) * regions * ARG_STRIDE
         );
         assert_eq!(grow(max).unwrap().flat_commands, u64::from(max));
         assert!(grow(max + 1).is_err());
     }
     assert_eq!(std::mem::offset_of!(ShadowCullParams, multi_draw), 32);
+    assert_eq!(
+        std::mem::offset_of!(ShadowCullParams, shared_first_instance),
+        36
+    );
+    assert_eq!(size_of::<ShadowCullParams>(), 48);
+    assert_eq!(size_of::<ShadowDrawTemplate>(), 20);
     for stage in ShadowCullStage::ALL {
         assert_eq!(
             stage.reflection().bindings[0].kind,

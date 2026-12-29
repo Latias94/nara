@@ -41,6 +41,7 @@ impl MaterialBinding {
             Target::Emissive => Value::Vec3(descriptor.emissive.to_vec3()),
             Target::Metallic => Value::F32(descriptor.metallic),
             Target::Roughness => Value::F32(descriptor.roughness),
+            Target::ClearcoatFactor => Value::F32(descriptor.clearcoat_factor),
             Target::ShaderParameter(_) => return Self::Unhandled,
         })
     }

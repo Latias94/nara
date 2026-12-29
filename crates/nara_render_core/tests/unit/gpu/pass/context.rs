@@ -266,7 +266,9 @@ fn mesh_pool_grows_past_96_mib_and_reclaims_only_idle_pages() {
         let mut vertices = Vec::new();
         for key in &keys[..17] {
             assert!(pool.admit(key, capacity, 1).unwrap());
-            pool.upload(ctx, key, &mut vertices).unwrap().unwrap();
+            let page = pool.resident_page_id(key).unwrap();
+            let uploaded = pool.upload(ctx, key, &mut vertices).unwrap().unwrap();
+            assert_eq!(uploaded.page_id(), page);
         }
         let (pages, bytes) = pool.stats();
         assert_eq!(pages, 17);

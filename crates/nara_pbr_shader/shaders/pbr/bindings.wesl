@@ -2,6 +2,8 @@ import package::core::global_shader_params::GlobalShaderParams;
 import package::pbr::cluster_grid::ClusterView;
 import package::pbr::fog_profile::ViewFog;
 
+@if(BINDLESS_MATERIALS) enable wgpu_binding_array;
+
 struct ViewData {
     world_to_clip: mat4x4<f32>,
     clip_to_world: mat4x4<f32>,
@@ -186,23 +188,31 @@ struct ShadowView {
 @if(COOK_MATERIAL_ABI) @group(1) @binding(5) var world_wind_noise: texture_2d<f32>;
 @if(COOK_MATERIAL_ABI) @group(1) @binding(6) var world_wind_sampler: sampler;
 
-@group(2) @binding(0) var base_image: texture_2d<f32>;
-@group(2) @binding(1) var base_sampler: sampler;
-@if(PBR_LIT)
+@if(BINDLESS_MATERIALS) struct BindlessLeanSlots {
+    // Base, metal/roughness, normal, occlusion, emissive. Low 16 bits select the texture.
+    slots: array<u32, 5>,
+};
+@if(BINDLESS_MATERIALS) @group(2) @binding(0) var bindless_textures: binding_array<texture_2d<f32>>;
+@if(BINDLESS_MATERIALS) @group(2) @binding(1) var bindless_samplers: binding_array<sampler>;
+@if(BINDLESS_MATERIALS) @group(2) @binding(2) var<storage, read> bindless_material_slots: array<BindlessLeanSlots>;
+
+@if(!BINDLESS_MATERIALS) @group(2) @binding(0) var base_image: texture_2d<f32>;
+@if(!BINDLESS_MATERIALS) @group(2) @binding(1) var base_sampler: sampler;
+@if(PBR_LIT && !BINDLESS_MATERIALS)
 @group(2) @binding(2) var metal_rough_image: texture_2d<f32>;
-@if(PBR_LIT)
+@if(PBR_LIT && !BINDLESS_MATERIALS)
 @group(2) @binding(3) var metal_rough_sampler: sampler;
-@if(PBR_LIT)
+@if(PBR_LIT && !BINDLESS_MATERIALS)
 @group(2) @binding(4) var normal_image: texture_2d<f32>;
-@if(PBR_LIT)
+@if(PBR_LIT && !BINDLESS_MATERIALS)
 @group(2) @binding(5) var normal_sampler: sampler;
-@if(PBR_LIT)
+@if(PBR_LIT && !BINDLESS_MATERIALS)
 @group(2) @binding(6) var occlusion_image: texture_2d<f32>;
-@if(PBR_LIT)
+@if(PBR_LIT && !BINDLESS_MATERIALS)
 @group(2) @binding(7) var occlusion_sampler: sampler;
-@if(PBR_LIT)
+@if(PBR_LIT && !BINDLESS_MATERIALS)
 @group(2) @binding(8) var emissive_image: texture_2d<f32>;
-@if(PBR_LIT)
+@if(PBR_LIT && !BINDLESS_MATERIALS)
 @group(2) @binding(9) var emissive_sampler: sampler;
 @if(PBR_FULL)
 @group(2) @binding(10) var layer_scalars: texture_2d_array<u32>;

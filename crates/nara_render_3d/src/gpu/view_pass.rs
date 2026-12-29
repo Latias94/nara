@@ -255,7 +255,29 @@ impl Gpu3dPass {
             gpu.images.finish_target(frame, true);
         }
         let pool = self.driven.pool.stats();
-        self.driven.publish(frame, pool);
+        let capture = self
+            .target_captures
+            .targets
+            .get(&frame.target().logical_id())
+            .filter(|c| c.matches(frame.target()));
+        self.driven.publish(frame, pool, |id| {
+            let Some(capture) = capture else {
+                return Default::default();
+            };
+            let mut stats = capture
+                .plans
+                .borrow()
+                .get(&id)
+                .map(|plan| plan.recording.submission.get())
+                .unwrap_or_default();
+            stats.draw_batches = capture.draws.view(id).map_or(0, |view| view.all().len());
+            stats.surface_upload_bytes = capture
+                .uploaded
+                .as_ref()
+                .map_or(0, |data| data.surface_upload_bytes);
+            stats.bindless = capture.scene.bindless.stats();
+            stats
+        });
     }
 
     fn capture_draws(
@@ -315,6 +337,10 @@ impl Gpu3dPass {
                 pool: &mut self.driven.pool,
                 frame: self.frame,
             });
+            capture
+                .scene
+                .bindless
+                .plan(&self.scene.instances.materials, self.view_support.bindless);
             capture.draws.prepare(
                 &self.scene.view(&capture.scene),
                 frame,
@@ -569,6 +595,10 @@ impl RenderViewPass for Gpu3dPass {
     fn prepare_device(&mut self, gpu: &GpuContext) {
         self.reset_device_epoch(gpu);
         self.view_support = super::scene::ViewSupport::new(gpu);
+        #[cfg(test)]
+        if self.force_bindful {
+            self.view_support.bindless = None;
+        }
         let backend = gpu.adapter().get_info().backend;
         for feature in self.submission_features_mut() {
             feature.prepare_device(gpu.capabilities(), backend);

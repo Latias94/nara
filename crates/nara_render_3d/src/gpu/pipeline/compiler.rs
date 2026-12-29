@@ -17,15 +17,22 @@ use crate::gpu::{
 impl Pipelines {
     pub(super) fn pipeline_compiler(
         &self,
-        tier: MaterialLayoutTier,
+        key: &super::MaterialPipelineKey,
         batch: &super::telemetry::Batch,
     ) -> PipelineCompiler {
         PipelineCompiler {
             batch: batch.clone(),
-            tier,
+            tier: key.tier,
             device: self.device.clone(),
             pipeline_cache: self.pipeline_cache.clone(),
-            material: self.material_layout(tier).clone(),
+            material: if key.bindless {
+                self.material_lean_bindless_layout
+                    .as_ref()
+                    .expect("admitted bindless material")
+            } else {
+                self.material_layout(key.tier)
+            }
+            .clone(),
             geometry: self.geometry_layout.clone(),
             sky: self.sky_view_layout.clone(),
             atmosphere: self.atmospheric_sky_layout.clone(),

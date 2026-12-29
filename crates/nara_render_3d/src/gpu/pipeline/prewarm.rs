@@ -173,6 +173,7 @@ impl Concrete {
         &mut self,
         entity: crate::gpu::instances::MaterialId,
         material: &crate::gpu::instances::Material,
+        bindless: bool,
         pass: PassPipeline,
         transmission: bool,
     ) {
@@ -181,6 +182,7 @@ impl Concrete {
             material.custom.is_some(),
             material.uses_tier2,
         );
+        stock.bindless = bindless;
         stock.transmission = transmission && matches!(pass, PassPipeline::Mesh(..));
         let stock = stock.physical(pass);
         if let Some(custom) = &material.custom {
