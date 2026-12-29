@@ -113,10 +113,10 @@ krisix-spatial = { version = "0.1.0", default-features = false }
 krisix-htn = { version = "0.1.0", default-features = false }
 krisix-crowd = { version = "0.1.0", default-features = false }
 krisix-cook = { version = "0.1.0", default-features = false }
-hodox = { version = "=0.2.0", default-features = false }
-hodox-avoid = { version = "=0.2.0", default-features = false }
-hodox-cook = { version = "=0.2.0", default-features = false }
-hodox-bake = { version = "=0.2.0", default-features = false }
+hodox = { version = "0.2.0", default-features = false }
+hodox-avoid = { version = "0.2.0", default-features = false }
+hodox-cook = { version = "0.2.0", default-features = false }
+hodox-bake = { version = "0.2.0", default-features = false }
 verim = { version = "0.4.1", default-features = false }
 nara_sprite_anim = { version = "0.1.0", path = "crates/nara_sprite_anim", default-features = false }
 nara_animation = { version = "0.1.0", path = "crates/nara_animation" }
@@ -189,10 +189,10 @@ afterpose-baryx = { version = "0.4.0", default-features = false }
 afterpose-baozi = { version = "0.4.0", default-features = false }
 anyhow = "1"
 baozi = { version = "0.4.0", default-features = false }
-baryx-2d = { version = "=0.5.0", default-features = false }
-baryx-3d = { version = "=0.5.0", default-features = false }
-baryx-character = { version = "=0.5.0", default-features = false }
-baryx-vhacd = { version = "=0.5.0", default-features = false }
+baryx-2d = { version = "0.5.0", default-features = false }
+baryx-3d = { version = "0.5.0", default-features = false }
+baryx-character = { version = "0.5.0", default-features = false }
+baryx-vhacd = { version = "0.5.0", default-features = false }
 bevy_ecs = { version = "=0.20.1", default-features = false, features = ["std"] }
 bevy_platform = { version = "=0.20.1", default-features = false }
 bevy_tasks = { version = "=0.20.1", default-features = false }
@@ -231,12 +231,12 @@ prepose = { version = "0.4.0", default-features = false }
 prepose-baozi = { version = "0.4.0", default-features = false }
 prepose-cook = { version = "0.4.0", default-features = false }
 raw-window-handle = "0.6"
-reelback = { version = "=0.1.0", default-features = false }
-reelback-baryx = { version = "=0.1.0", default-features = false }
-reelback-core = { version = "=0.1.0", default-features = false }
-reelback-relay = { version = "=0.1.0", default-features = false }
-reelback-trace = { version = "=0.1.0", default-features = false }
-reelback-udp = { version = "=0.1.0", default-features = false }
+reelback = { version = "0.1.0", default-features = false }
+reelback-baryx = { version = "0.1.0", default-features = false }
+reelback-core = { version = "0.1.0", default-features = false }
+reelback-relay = { version = "0.1.0", default-features = false }
+reelback-trace = { version = "0.1.0", default-features = false }
+reelback-udp = { version = "0.1.0", default-features = false }
 ron = "0.12.3"
 rstar = "=0.14.0"
 rtrb = "0.4.1"
