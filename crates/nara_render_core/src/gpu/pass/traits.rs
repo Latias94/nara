@@ -54,6 +54,13 @@ pub trait RenderPass: Any {
     /// Captures immutable input for the destination that the host is about to render.
     fn prepare(&mut self, _world: &World, _frame: &RenderFramePacket) {}
 
+    /// Freeze one destination on the host. All destinations are prepared before
+    /// execution. Override this if normal preparation uses a single scratch slot.
+    #[cfg(not(target_family = "wasm"))]
+    fn freeze(&mut self, world: &World, frame: &RenderFramePacket) {
+        self.prepare(world, frame);
+    }
+
     /// Declares scratch textures used only by this overlay's node, in binding order.
     /// During planning, derive the descriptors from the world, target packet, and attachment
     /// geometry without side effects or relying on `begin_frame` or `prepare` for this target.

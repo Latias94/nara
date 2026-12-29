@@ -1,10 +1,11 @@
 use std::{
-    cell::Cell,
     fs,
     future::poll_fn,
     path::{Path, PathBuf},
-    rc::Rc,
-    sync::atomic::{AtomicU64, Ordering},
+    sync::{
+        Mutex,
+        atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering},
+    },
     task::Poll,
 };
 
@@ -232,11 +233,11 @@ fn async_prewarm_failure_is_reported_without_resubmitting_the_group() {
         ..targets()
     };
     let mut pass = Gpu3dPass::default();
-    let ready = Rc::new(Cell::new(false));
-    let completion = Rc::clone(&ready);
+    let ready = Arc::new(AtomicBool::new(false));
+    let completion = Arc::clone(&ready);
     pass.device_data(&gpu).unwrap().pipelines.test_validation =
         Some(Box::pin(poll_fn(move |_| {
-            if completion.get() {
+            if completion.load(Ordering::Relaxed) {
                 Poll::Ready(Err(WgpuRenderError::Validation("prewarm failure".into())))
             } else {
                 Poll::Pending
@@ -252,7 +253,7 @@ fn async_prewarm_failure_is_reported_without_resubmitting_the_group() {
         (first.compiled, first.pending, first.failed),
         (0, per_group, 0)
     );
-    ready.set(true);
+    ready.store(true, Ordering::Relaxed);
     let world = World::new();
     for _ in 0..5 {
         pass.begin_frame(&world, &[]);
@@ -293,16 +294,16 @@ fn expanded_prewarm_submits_msaa_delta_while_the_first_variants_are_pending() {
         ..targets()
     };
     let mut pass = Gpu3dPass::default();
-    let ready = Rc::new(Cell::new(false));
-    let waker: Rc<std::cell::RefCell<Option<std::task::Waker>>> = Rc::default();
-    let completion = Rc::clone(&ready);
-    let completion_waker = Rc::clone(&waker);
+    let ready = Arc::new(AtomicBool::new(false));
+    let waker = Arc::new(Mutex::new(None));
+    let completion = Arc::clone(&ready);
+    let completion_waker = Arc::clone(&waker);
     pass.device_data(&gpu).unwrap().pipelines.test_validation =
         Some(Box::pin(poll_fn(move |cx| {
-            if completion.get() {
+            if completion.load(Ordering::Relaxed) {
                 Poll::Ready(Ok(()))
             } else {
-                *completion_waker.borrow_mut() = Some(cx.waker().clone());
+                *completion_waker.lock().unwrap() = Some(cx.waker().clone());
                 Poll::Pending
             }
         })));
@@ -327,12 +328,13 @@ fn expanded_prewarm_submits_msaa_delta_while_the_first_variants_are_pending() {
         (msaa, 0, single, 0),
         "{expanded:?}"
     );
-    ready.set(true);
-    waker
-        .borrow_mut()
+    ready.store(true, Ordering::Relaxed);
+    let registered = waker
+        .lock()
+        .unwrap()
         .take()
-        .expect("validation registered a waker")
-        .wake();
+        .expect("validation registered a waker");
+    registered.wake();
     let complete = pass
         .prewarm_pso_view(&gpu, &manifest, &target, demand, |_| Some(&shader))
         .unwrap();
@@ -369,19 +371,19 @@ fn startup_prewarm_keeps_polling_an_expanded_target_until_validation_settles() {
     let mut pass = Gpu3dPass::default();
     let planned = manifest.entries()[0].into();
     pass.set_pso_manifest(manifest.clone(), &source);
-    let ready = Rc::new(Cell::new(false));
-    let settled = Rc::new(Cell::new(false));
-    let waker: Rc<std::cell::RefCell<Option<std::task::Waker>>> = Rc::default();
-    let release = Rc::clone(&ready);
-    let observed = Rc::clone(&settled);
-    let release_waker = Rc::clone(&waker);
+    let ready = Arc::new(AtomicBool::new(false));
+    let settled = Arc::new(AtomicBool::new(false));
+    let waker = Arc::new(Mutex::new(None));
+    let release = Arc::clone(&ready);
+    let observed = Arc::clone(&settled);
+    let release_waker = Arc::clone(&waker);
     pass.device_data(&gpu).unwrap().pipelines.test_validation =
         Some(Box::pin(poll_fn(move |cx| {
-            if release.get() {
-                observed.set(true);
+            if release.load(Ordering::Relaxed) {
+                observed.store(true, Ordering::Relaxed);
                 Poll::Ready(Ok(()))
             } else {
-                *release_waker.borrow_mut() = Some(cx.waker().clone());
+                *release_waker.lock().unwrap() = Some(cx.waker().clone());
                 Poll::Pending
             }
         })));
@@ -403,14 +405,15 @@ fn startup_prewarm_keeps_polling_an_expanded_target_until_validation_settles() {
         (polled.resident, polled.planned),
         (pending.resident, pending.planned)
     );
-    ready.set(true);
-    waker
-        .borrow_mut()
+    ready.store(true, Ordering::Relaxed);
+    let registered = waker
+        .lock()
+        .unwrap()
         .take()
-        .expect("validation registered a waker")
-        .wake();
+        .expect("validation registered a waker");
+    registered.wake();
     pass.prewarm_incremental(&gpu).unwrap();
-    assert!(settled.get());
+    assert!(settled.load(Ordering::Relaxed));
     let report = pass.startup_prewarm_report().unwrap();
     assert_eq!(report.planned, pending.planned);
     assert_eq!(
@@ -423,8 +426,6 @@ fn startup_prewarm_keeps_polling_an_expanded_target_until_validation_settles() {
 #[ignore = "requires a native WGPU adapter"]
 #[cfg(feature = "shader-reflect")]
 fn startup_prewarm_reacts_to_late_residency_once() {
-    use std::sync::atomic::AtomicBool;
-
     use nara_asset::{
         AssetLoadError, NpakEntryKind, RuntimeAssetBackend, RuntimeAssetMode, RuntimeAssetPayload,
         RuntimeAssetSource,
@@ -1151,8 +1152,6 @@ fn pso_shares_one_validation_and_custom_bind_group_for_instanced_materials() {
 #[ignore = "requires a native WGPU adapter"]
 #[cfg(feature = "shader-reflect")]
 fn pso_pending_validation_promotes_the_latest_parameters_on_both_entities() {
-    use std::{cell::Cell, future::poll_fn, rc::Rc, task::Poll};
-
     use crate::material::MaterialParameters;
 
     #[derive(MaterialParameters)]
@@ -1229,22 +1228,22 @@ fn pso_pending_validation_promotes_the_latest_parameters_on_both_entities() {
             .get()
     };
     let initial_count = render(&mut renderer, &world, 0, Vec3::X);
-    let ready = Rc::new(Cell::new(false));
-    let completion = Rc::clone(&ready);
+    let ready = Arc::new(AtomicBool::new(false));
+    let completion = Arc::clone(&ready);
     let pass = renderer
         .passes_mut()
         .view_pass_mut::<Gpu3dPass>(nara_render_core::ViewPipelineId::RENDER_3D)
         .unwrap();
     pass.device_data(&gpu).unwrap().pipelines.test_validation =
         Some(Box::pin(poll_fn(move |_| {
-            if completion.get() {
+            if completion.load(Ordering::Relaxed) {
                 Poll::Ready(Ok(()))
             } else {
                 Poll::Pending
             }
         })));
     for (frame, gain, complete) in [(1, 0.25, false), (2, 0.5, false), (3, 0.75, true)] {
-        ready.set(complete);
+        ready.store(complete, Ordering::Relaxed);
         // Switch output demand while validation is pending and again on promotion.
         world.entity_mut(camera).insert(crate::MotionVectors3d {
             enabled: frame == 2,
@@ -2217,12 +2216,11 @@ fn invalid_custom_without_last_good_prepares_fallback_after_async_validation() {
         Default::default(),
         row.into(),
     );
-    let polls = Rc::new(Cell::new(0));
-    let count = Rc::clone(&polls);
+    let polls = Arc::new(AtomicUsize::new(0));
+    let count = Arc::clone(&polls);
     pass.device_data(&gpu).unwrap().pipelines.test_validation =
         Some(Box::pin(poll_fn(move |_| {
-            count.set(count.get() + 1);
-            if count.get() == 1 {
+            if count.fetch_add(1, Ordering::Relaxed) == 0 {
                 Poll::Pending
             } else {
                 Poll::Ready(Err(WgpuRenderError::Validation(
@@ -2234,7 +2232,7 @@ fn invalid_custom_without_last_good_prepares_fallback_after_async_validation() {
         let step = pass.step_startup_prewarm(&gpu, Some(1)).unwrap().unwrap();
         assert_eq!((step.validating, step.resident, step.planned), (1, 0, 1));
     }
-    assert_eq!(polls.get(), 1);
+    assert_eq!(polls.load(Ordering::Relaxed), 1);
     pass.begin_frame(&World::new(), &[]);
     let rejected = pass.step_startup_prewarm(&gpu, Some(1)).unwrap().unwrap();
     assert_eq!(
@@ -2256,7 +2254,7 @@ fn invalid_custom_without_last_good_prepares_fallback_after_async_validation() {
         ),
         (1, 1, 0, 2)
     );
-    assert_eq!(polls.get(), 2);
+    assert_eq!(polls.load(Ordering::Relaxed), 2);
 }
 
 #[test]
@@ -2275,15 +2273,14 @@ fn prewarm_lanes_suppress_duplicate_polls_but_honor_explicit_same_frame_wake() {
         } else {
             pass.queue_startup_pso_material(format, MsaaSamples::Off, Default::default(), row);
         }
-        let polls = Rc::new(Cell::new(0));
+        let polls = Arc::new(AtomicUsize::new(0));
         let count = polls.clone();
-        let waker = Rc::new(std::cell::RefCell::new(None));
+        let waker = Arc::new(Mutex::new(None));
         let signal = waker.clone();
         pass.device_data(&gpu).unwrap().pipelines.test_validation =
             Some(Box::pin(poll_fn(move |cx| {
-                count.set(count.get() + 1);
-                if count.get() == 1 {
-                    *signal.borrow_mut() = Some(cx.waker().clone());
+                if count.fetch_add(1, Ordering::Relaxed) == 0 {
+                    *signal.lock().unwrap() = Some(cx.waker().clone());
                     Poll::Pending
                 } else {
                     Poll::Ready(Ok(()))
@@ -2301,11 +2298,17 @@ fn prewarm_lanes_suppress_duplicate_polls_but_honor_explicit_same_frame_wake() {
         for _ in 0..3 {
             assert_eq!(step().validating, 1);
         }
-        assert_eq!(polls.get(), 1);
-        waker.borrow_mut().take().unwrap().wake();
+        assert_eq!(polls.load(Ordering::Relaxed), 1);
+        let registered = waker.lock().unwrap().take().unwrap();
+        registered.wake();
         let done = step();
         assert_eq!(
-            (done.resident, done.pending, done.compiled, polls.get()),
+            (
+                done.resident,
+                done.pending,
+                done.compiled,
+                polls.load(Ordering::Relaxed)
+            ),
             (1, 0, 1, 2)
         );
         let stats = pass.frame_pso_stats();
@@ -2344,11 +2347,11 @@ fn prewarm_failed_depth_recovers_new_tier_without_warming_an_independent_ready_t
     pass.queue_startup_pso_material(format, MsaaSamples::X4, Default::default(), mesh);
     let ready = pass.step_startup_prewarm(&gpu, None).unwrap().unwrap();
     assert_eq!(ready.compiled, 1);
-    let released = Rc::new(Cell::new(false));
+    let released = Arc::new(AtomicBool::new(false));
     let signal = released.clone();
     pass.device_data(&gpu).unwrap().pipelines.test_validation =
         Some(Box::pin(poll_fn(move |_| {
-            if signal.get() {
+            if signal.load(Ordering::Relaxed) {
                 Poll::Ready(Err(WgpuRenderError::Validation("depth rejected".into())))
             } else {
                 Poll::Pending
@@ -2362,7 +2365,7 @@ fn prewarm_failed_depth_recovers_new_tier_without_warming_an_independent_ready_t
             .validating,
         1
     );
-    released.set(true);
+    released.store(true, Ordering::Relaxed);
     pass.begin_frame(&World::new(), &[]);
     let failed = pass.step_startup_prewarm(&gpu, None).unwrap().unwrap();
     assert_eq!((failed.queued, failed.failed, failed.resident), (1, 1, 1));

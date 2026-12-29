@@ -156,6 +156,10 @@ impl Spec {
     }
 }
 
+#[cfg(not(target_family = "wasm"))]
+type Callback = dyn FnMut(&mut RenderPassContext<'_>, ViewPassResources<'_>) -> Result<(), WgpuRenderError>
+    + Send;
+#[cfg(target_family = "wasm")]
 type Callback =
     dyn FnMut(&mut RenderPassContext<'_>, ViewPassResources<'_>) -> Result<(), WgpuRenderError>;
 
@@ -228,6 +232,7 @@ impl FeaturePipeline {
             &mut RenderPassContext<'_>,
             ViewPassResources<'_>,
         ) -> Result<(), WgpuRenderError>
+        + crate::gpu::post_process::MaybeSend
         + 'static,
     ) -> Result<(), WgpuRenderError> {
         self.register(Spec::Draw(spec), Box::new(draw))
@@ -239,6 +244,7 @@ impl FeaturePipeline {
             &mut RenderPassContext<'_>,
             ViewPassResources<'_>,
         ) -> Result<(), WgpuRenderError>
+        + crate::gpu::post_process::MaybeSend
         + 'static,
     ) -> Result<(), WgpuRenderError> {
         self.register(Spec::Effect(spec), Box::new(draw))
@@ -250,6 +256,7 @@ impl FeaturePipeline {
             &mut RenderPassContext<'_>,
             ViewPassResources<'_>,
         ) -> Result<(), WgpuRenderError>
+        + crate::gpu::post_process::MaybeSend
         + 'static,
     ) -> Result<(), WgpuRenderError> {
         self.register(Spec::Dispatch(spec), Box::new(dispatch))
@@ -257,6 +264,14 @@ impl FeaturePipeline {
 }
 
 impl RenderViewPass for FeaturePipeline {
+    #[cfg(not(target_family = "wasm"))]
+    fn pipelined_transfer(&self) -> Option<crate::gpu::post_process::RenderViewPassTransfer> {
+        Some(|pass| {
+            let pass: Box<dyn std::any::Any> = pass;
+            pass.downcast::<Self>().expect("registered pass type")
+        })
+    }
+
     fn requires_linear_scene(&self) -> bool {
         true
     }

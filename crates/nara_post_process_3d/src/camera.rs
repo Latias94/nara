@@ -22,7 +22,7 @@ use nara_render_core::{
 use kernel::{CameraUniform, Kernel, NativeKernel};
 use nara_render_core::gpu::post_process::{
     HDR_SCENE_FORMAT, MOTION_VECTORS_DEMAND, PostProcessInvocation, PostProcessPass,
-    PostProcessViewScope, TEMPORAL_AA_DEMAND,
+    PostProcessViewScope, PreparedViews, TEMPORAL_AA_DEMAND,
 };
 
 use nara_render_core::gpu::ray_tracing::ActiveRtScene;
@@ -68,7 +68,7 @@ fn supports_effect(
 
 struct ViewEffect<S, const N: usize> {
     labels: [&'static str; N],
-    settings: Vec<(RenderViewId, S)>,
+    settings: PreparedViews<S>,
     kernel: NativeKernel,
 }
 
@@ -104,7 +104,7 @@ impl<S: CameraEffect, const N: usize> ViewEffect<S, N> {
     const fn new(labels: [&'static str; N], kernel: Kernel) -> Self {
         Self {
             labels,
-            settings: Vec::new(),
+            settings: PreparedViews::new(),
             kernel: NativeKernel::new(kernel),
         }
     }
@@ -131,26 +131,6 @@ impl<S: CameraEffect, const N: usize> ViewEffect<S, N> {
                 .collect(),
         )
     }
-
-    fn prepare(&mut self, world: &World, frame: &RenderFramePacket) {
-        self.settings.clear();
-        self.settings.extend(
-            frame
-                .views()
-                .iter()
-                .filter_map(|view| S::resolve(world, frame, view).map(|value| (view.id, *value))),
-        );
-    }
-
-    fn view(
-        &self,
-        context: &RenderPassContext<'_>,
-    ) -> Option<(RenderViewId, S, ViewFrameContext3d)> {
-        let id = context.active_view_id()?;
-        let metadata = *context.view_frame_context_3d(id)?;
-        let (_, settings) = self.settings.iter().find(|entry| entry.0 == id)?;
-        Some((id, *settings, metadata))
-    }
 }
 
 // Each effect follows the same graph lifecycle. Its record method owns the effect-specific work.
@@ -168,6 +148,11 @@ macro_rules! camera_pass {
         }
 
         impl PostProcessPass for $name {
+            #[cfg(not(target_family = "wasm"))]
+            fn pipelined_transfer(&self) -> Option<nara_render_core::gpu::post_process::PostProcessPassTransfer> {
+                Some(nara_render_core::gpu::post_process::transfer_post_process::<Self>)
+            }
+
             fn overwrites_viewport(&self) -> bool { true }
 
             fn view_scope(&self, world: &World, frame: &RenderFramePacket) -> PostProcessViewScope {
@@ -200,11 +185,14 @@ macro_rules! camera_pass {
             $($plan)?
 
             fn begin_frame(&mut self) {
+                self.0.settings.clear();
                 self.0.kernel.begin_frame();
             }
 
-            fn prepare(&mut self, world: &World, frame: &RenderFramePacket) {
-                self.0.prepare(world, frame);
+            fn prepare_view(&mut self, world: &World, frame: &RenderFramePacket, invocation: PostProcessInvocation<'_>) {
+                if let Some(value) = invocation.view.and_then(|view| $settings::resolve(world, frame, view)) {
+                    self.0.settings.push(frame, invocation, *value);
+                }
                 $(self.1 = $state::extract(world);)?
             }
 
@@ -213,7 +201,10 @@ macro_rules! camera_pass {
                 context: &mut RenderPassContext<'_>,
                 graph: GraphPass<'_>,
             ) -> Result<(), WgpuRenderError> {
-                if let Some((id, settings, view)) = self.0.view(context) {
+                if let Some(id) = context.active_view_id()
+                    && let Some(&view) = context.view_frame_context_3d(id)
+                {
+                    let settings = self.0.settings.take(context)?;
                     let label = match Kernel::$kernel {
                         Kernel::Taa => "3d.taa",
                         Kernel::Ssr => "3d.ssr",

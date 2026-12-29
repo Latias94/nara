@@ -505,8 +505,16 @@ impl RenderPassRegistry {
 
     /// Captures overlays for a manually managed destination.
     pub fn prepare(&mut self, world: &World, frame: &RenderFramePacket) {
+        self.for_each_overlay(frame, |pass| pass.prepare(world, frame));
+    }
+
+    pub(in crate::gpu) fn for_each_overlay(
+        &mut self,
+        frame: &RenderFramePacket,
+        mut visit: impl FnMut(&mut dyn RenderPass),
+    ) {
         for (_, pass) in &mut self.overlays {
-            pass.prepare(world, frame);
+            visit(pass.as_mut());
         }
         for (dimension, _, pass) in &mut self.view_overlays {
             if frame
@@ -514,7 +522,7 @@ impl RenderPassRegistry {
                 .iter()
                 .any(|view| view.dimension() == *dimension)
             {
-                pass.prepare(world, frame);
+                visit(pass.as_mut());
             }
         }
     }

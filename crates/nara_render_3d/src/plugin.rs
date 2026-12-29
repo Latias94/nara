@@ -25,6 +25,25 @@ pub struct Render3dCorePlugin;
 
 /// Standalone 3D stack for an app without asset, spatial or shared renderer plugins.
 /// Hosts that already supply these dependencies can install [`Render3dCorePlugin`] directly.
+///
+/// On native platforms the stock renderer, effects and debug overlay can all
+/// move to the render thread. Check the registry before starting a host.
+///
+/// ```
+/// # #[cfg(not(target_family = "wasm"))]
+/// # {
+/// use nara_render_core::gpu::RenderPassRegistry;
+/// let mut app = nara_app::App::new();
+/// app.add_plugins(nara_render_3d::Render3dPlugins).unwrap();
+/// app.add_plugins((
+///     nara_post_process::PostProcessPlugin,
+///     nara_post_process_3d::PostProcess3dPlugin,
+/// )).unwrap();
+/// #[cfg(feature = "debug-draw")]
+/// app.add_plugins(nara_render_core::DebugDrawPlugin).unwrap();
+/// assert!(app.world().non_send::<RenderPassRegistry>().supports_pipelined_execution());
+/// # }
+/// ```
 #[derive(Debug, Default)]
 pub struct Render3dPlugins;
 

@@ -5,7 +5,9 @@ use nara_render_core::{
     RenderFramePacket, ViewDimension,
     gpu::{
         GpuContext, GraphPass, PooledTextureDescriptor, RenderPassContext, WgpuRenderError,
-        post_process::{PostProcessInvocation, PostProcessPass, PostProcessViewScope},
+        post_process::{
+            PostProcessInvocation, PostProcessPass, PostProcessViewScope, PreparedViews,
+        },
     },
 };
 use nara_render_data_3d::{InkCreaseSettings3d, PainterlySettings3d};
@@ -69,7 +71,7 @@ macro_rules! stylized_pass {
         $(#[$doc])*
         pub struct $pass {
             effect: MultiPassEffect,
-            settings: $settings,
+            settings: PreparedViews<$settings>,
         }
 
         impl Default for $pass {
@@ -78,12 +80,17 @@ macro_rules! stylized_pass {
                     effect: MultiPassEffect::new(
                         $name, crate::builtin::STYLIZED(), UNIFORM_SIZE, $scratch, $stages,
                     ).expect("valid stock post-process stages"),
-                    settings: $settings::default(),
+                    settings: PreparedViews::new(),
                 }
             }
         }
 
         impl PostProcessPass for $pass {
+            #[cfg(not(target_family = "wasm"))]
+            fn pipelined_transfer(&self) -> Option<nara_render_core::gpu::post_process::PostProcessPassTransfer> {
+                Some(nara_render_core::gpu::post_process::transfer_post_process::<Self>)
+            }
+
             fn overwrites_viewport(&self) -> bool { true }
 
             fn view_scope(&self, world: &World, frame: &RenderFramePacket) -> PostProcessViewScope {
@@ -110,12 +117,14 @@ macro_rules! stylized_pass {
                 Ok(invocation.view.map(|view| self.effect.plan(view.viewport.extent())))
             }
 
-            fn prepare_view(&mut self, world: &World, _: &RenderFramePacket, invocation: PostProcessInvocation<'_>) {
-                self.settings = invocation.view.and_then(|view| world.get::<$settings>(view.camera_entity))
+            fn prepare_view(&mut self, world: &World, frame: &RenderFramePacket, invocation: PostProcessInvocation<'_>) {
+                let settings = invocation.view.and_then(|view| world.get::<$settings>(view.camera_entity))
                     .copied().unwrap_or_default();
+                self.settings.push(frame, invocation, settings);
             }
 
             fn begin_frame(&mut self) {
+                self.settings.clear();
                 self.effect.begin_frame();
             }
 
@@ -123,14 +132,15 @@ macro_rules! stylized_pass {
                 let Some(view) = context.active_view_id().and_then(|id| context.view_frame_context_3d(id)) else {
                     return Ok(());
                 };
+                let settings = self.settings.take(context)?;
                 let viewport = view.viewport;
                 let [dx, dy] = if context.scene_color_dejittered() { view.jitter_pixels.to_array() } else { [0.0; 2] };
                 let projection = view.projection;
-                let (parameters, extra, ink) = ($parameters)(self.settings);
+                let (parameters, extra, ink) = ($parameters)(settings);
                 let uniform = StylizedUniform {
                     viewport: [viewport.physical_x, viewport.physical_y, viewport.physical_width, viewport.physical_height].map(|pixel| pixel as f32),
                     projection_z: [projection.z_axis.z, projection.z_axis.w, projection.w_axis.z, projection.w_axis.w],
-                    jitter_and_fade: [dx, dy, self.settings.distance_fade_start, self.settings.distance_fade_end],
+                    jitter_and_fade: [dx, dy, settings.distance_fade_start, settings.distance_fade_end],
                     parameters,
                     extra,
                     ink,

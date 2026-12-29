@@ -517,7 +517,7 @@ fn feature_pipeline_records_sorted_callbacks_and_distinct_fullscreen_targets() {
         ComputeFeatureSpec, DepthUsage, FEATURE_DEPTH, FeaturePipeline, FullscreenEffectSpec,
         GeometryFeatureSpec, GraphResourceKey, RenderGraphPassKind, RenderPhase::*,
     };
-    use std::cell::RefCell;
+    use std::sync::Mutex;
     let mut renderer = gpu();
     let extent = Extent2d::new(16, 16).unwrap();
     let mut world = World::new();
@@ -531,7 +531,7 @@ fn feature_pipeline_records_sorted_callbacks_and_distinct_fullscreen_targets() {
         ..packet.views()[0]
     });
     let mut features = FeaturePipeline::default();
-    let events = Rc::new(RefCell::new(Vec::new()));
+    let events = Arc::new(Mutex::new(Vec::new()));
     let aux = GraphResourceKey::new("test", "storage");
     let counter = GraphResourceKey::new("test", "counter");
     let buffer = crate::gpu::ComputeBuffer::new(
@@ -573,7 +573,7 @@ fn feature_pipeline_records_sorted_callbacks_and_distinct_fullscreen_targets() {
                 .depth()
                 .aux(aux),
             move |ctx, r| {
-                log.borrow_mut().push("grade");
+                log.lock().unwrap().push("grade");
                 assert!(r.has_read(FEATURE_DEPTH) && r.has_read(aux));
                 assert_ne!(r.read(color)?.allocation_id, r.write(color)?.allocation_id);
                 assert_eq!(ctx.target.view, r.write(color)?.target.view);
@@ -590,7 +590,7 @@ fn feature_pipeline_records_sorted_callbacks_and_distinct_fullscreen_targets() {
                 .read(counter)
                 .read(aux),
             move |ctx, r| {
-                log.borrow_mut().push("draw");
+                log.lock().unwrap().push("draw");
                 assert_eq!(
                     r.write(FEATURE_DEPTH)?.target.format,
                     wgpu::TextureFormat::Depth32Float
@@ -614,7 +614,7 @@ fn feature_pipeline_records_sorted_callbacks_and_distinct_fullscreen_targets() {
                 .write_buffer(counter)
                 .write(aux, wgpu::TextureFormat::Rgba8Unorm),
             move |ctx, r| {
-                log.borrow_mut().push("seed");
+                log.lock().unwrap().push("seed");
                 let group = ctx.device.create_bind_group(&wgpu::BindGroupDescriptor {
                     label: Some("nara_feature_test"),
                     layout: &dispatch.get_bind_group_layout(0),
@@ -661,7 +661,10 @@ fn feature_pipeline_records_sorted_callbacks_and_distinct_fullscreen_targets() {
         let (_, report) = renderer
             .render_to_image(&world, &RenderInput::capture(&world, packet))
             .unwrap();
-        assert_eq!(events.take(), ["seed", "draw", "grade"]);
+        assert_eq!(
+            std::mem::take(&mut *events.lock().unwrap()),
+            ["seed", "draw", "grade"]
+        );
         let bytes = crate::gpu::readback_compute_buffer(
             renderer.context(),
             &buffer,
