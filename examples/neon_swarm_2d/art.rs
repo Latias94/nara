@@ -76,6 +76,8 @@ pub struct Art {
     pub cargo: Image,
     pub pier: Image,
     pub bridge: Image,
+    pub barge: Image,
+    pub surge: Image,
     pub tower: Image,
     pub colony: Image,
     pub ring: Image,
@@ -168,6 +170,52 @@ impl Art {
                 [34, 47, 64, 255]
             } else {
                 [81, 99, 119, 255]
+            }
+        })?;
+        let barge = image(world, 96, 34, Srgb, |x, y| {
+            let a = x.min(95 - x);
+            let b = y.min(33 - y);
+            if a + b < 4 {
+                CLEAR
+            } else if a.min(b) < 2 {
+                ICE
+            } else if b < 7 {
+                if (x + y) % 12 < 6 { GOLD } else { INK }
+            } else if (8..21).contains(&x) && b > 8 {
+                if x > 16 || b == 10 {
+                    ICE
+                } else {
+                    [39, 95, 128, 255]
+                }
+            } else if (26..83).contains(&x) && b > 8 {
+                match (x - 26) % 19 {
+                    0..=1 => INK,
+                    2 | 17 => [223, 215, 197, 255],
+                    _ if x % 4 == 0 => [73, 57, 83, 255],
+                    _ => [184, 85, 60, 255],
+                }
+            } else if x > 88 && b > 11 {
+                GOLD
+            } else {
+                INK
+            }
+        })?;
+        let surge = image(world, 150, 96, Srgb, |x, y| {
+            let a = x.min(149 - x);
+            let b = y.min(95 - y);
+            let edge = a.min(b).min((a + b - 16) / 2);
+            if edge < 0 {
+                CLEAR
+            } else if edge < 2 || (edge < 7 && (x + y) % 14 < 7) {
+                GOLD
+            } else if ((x - 75).abs() + (y - 48).abs() - 23).abs() < 2
+                || ((x - 75).abs() < 3 && ((35..51).contains(&y) || (55..60).contains(&y)))
+            {
+                WHITE
+            } else if (x + y) % 18 < 3 {
+                [255, 84, 22, 145]
+            } else {
+                [215, 20, 50, 87]
             }
         })?;
         let tower = sprite(world, 64, |x, y| {
@@ -301,6 +349,8 @@ impl Art {
             cargo,
             pier,
             bridge,
+            barge,
+            surge,
             tower,
             colony,
             ring,

@@ -1,5 +1,8 @@
+#![forbid(unsafe_code)]
+
 //! Tideport — The Last Train, a 12-minute typhoon evacuation vertical slice.
 
+mod ferry;
 mod hud;
 mod music;
 #[cfg(any(test, not(target_arch = "wasm32")))]
@@ -28,7 +31,7 @@ use crate::{hud::TideportHud, sim_lod::ResidentEntities};
 pub type DemoResult<T = ()> = Result<T, Box<dyn Error>>;
 
 #[cfg(not(target_arch = "wasm32"))]
-const HELP: &str = "Tideport — The Last Train\n\nUsage:\n  tideport\n  tideport --verify [--out DIR]\n  tideport --bench [--frames N] [--resolution WxH] [--dyn-res] [--target-fps N] (default 60, range 20-240)\n\nControls:\n  Space toggle drawbridge, 1-4 camera presets, +/- time scale, F5/F9 save/load\n  V render quality, H HUD, WASD overview orbit";
+const HELP: &str = "Tideport — The Last Train\n\nUsage:\n  tideport\n  tideport --verify [--out DIR]\n  tideport --bench [--frames N] [--resolution WxH] [--dyn-res] [--target-fps N] (default 60, range 20-240)\n\nControls:\n  Space toggle drawbridge, 1-4 camera presets, 5 ferry camera, +/- time scale, F5/F9 save/load\n  V render quality, H HUD, WASD overview orbit";
 
 #[cfg(not(target_arch = "wasm32"))]
 enum CliMode {

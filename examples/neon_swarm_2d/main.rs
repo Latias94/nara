@@ -1,3 +1,5 @@
+#![forbid(unsafe_code)]
+
 //! Neon Harbor Swarm. Run with --help for native capture and timing modes.
 mod art;
 mod harbor;
@@ -70,6 +72,8 @@ struct Game {
     score: u32,
     shield: f32,
     saw_bridge: bool,
+    surge: bool,
+    toggle_at: usize,
 }
 #[derive(Component)]
 struct Pilot;
@@ -213,6 +217,9 @@ fn configure(app: &mut App, target: RenderTarget, preset: Preset, scripted: bool
         score: 0,
         shield: 100.,
         saw_bridge: false,
+        surge: false,
+        // Let the leading pair land before the next wave diverts.
+        toggle_at: if scripted { 115 } else { 420 },
     })?;
     #[cfg(feature = "debug-hud")]
     app.insert_resource(DebugHudConfig {
@@ -240,6 +247,9 @@ fn controls(
         if keys.just_pressed(key) {
             game.preset = preset;
         }
+    }
+    if keys.just_pressed(KeyZ) {
+        game.toggle_at = game.tick;
     }
     if keys.just_pressed(KeyL) {
         game.lit = !game.lit;
@@ -364,7 +374,7 @@ struct HudValues {
     preset: Preset,
     total: usize,
     telemetry: (usize, usize, usize),
-    status: (&'static str, u32, u32),
+    status: (&'static str, u32, u32, bool),
 }
 
 fn hud(
@@ -399,7 +409,12 @@ fn hud(
         preset: game.preset,
         total,
         telemetry: (lights, occluders, agents),
-        status: (state, game.shield.round_ties_even() as u32, game.score),
+        status: (
+            state,
+            game.shield.round_ties_even() as u32,
+            game.score,
+            game.surge,
+        ),
     };
     if *previous == Some(values) {
         return;
@@ -428,13 +443,19 @@ fn hud(
         model.status.clear();
         let _ = write!(
             model.status,
-            "{state}  {:.0}%     /     {} INTERCEPTS",
-            game.shield, game.score
+            "{state} {:.0}%  /  {} HITS  /  Z  EMP {}",
+            game.shield,
+            game.score,
+            if game.surge { "ON" } else { "OFF" }
         );
     }
 }
 
 fn install_systems(app: &mut App) -> Result<(), PluginError> {
+    app.add_systems(
+        FixedUpdate,
+        harbor::traffic.in_set(FixedSimSet::Input).before(pilot),
+    )?;
     app.add_systems(
         FixedUpdate,
         (pilot, harbor::agents, swarm::combat)

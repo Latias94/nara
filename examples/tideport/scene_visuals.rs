@@ -504,6 +504,19 @@ fn channel_marker_buoy(world: &mut World, body_color: Vec3, name: &str) -> DemoR
     buoy.spawn(world, name)
 }
 
+pub fn ferry_route() -> DemoResult<Spline3d> {
+    Ok(Spline3d::try_catmull_rom(
+        [
+            Vec3::new(-4., 0., -14.),
+            Vec3::new(0., 0., -10.),
+            Vec3::ZERO,
+            Vec3::new(0., 0., 62.),
+        ],
+        CatmullRomKind::Chordal,
+        false,
+    )?)
+}
+
 pub fn install_routes(world: &mut World) -> DemoResult {
     let train = Spline3d::try_catmull_rom(
         [
@@ -513,11 +526,7 @@ pub fn install_routes(world: &mut World) -> DemoResult {
         CatmullRomKind::Chordal,
         false,
     )?;
-    let ferry = Spline3d::try_catmull_rom(
-        [Vec3::new(0.0, 0.0, -62.0), Vec3::new(0.0, 0.0, 62.0)],
-        CatmullRomKind::Chordal,
-        false,
-    )?;
+    let ferry = ferry_route()?;
     world.insert_resource(TransitRoutes { train, ferry });
     // Leave enough approach track for both coaches at time zero.
     world.resource_mut::<TideportSimulation>().train.distance = 2.0 * CAR_SPACING;
@@ -535,6 +544,7 @@ pub fn spawn(world: &mut World, _: &TideportWorld) -> DemoResult {
         train_car(world, false)?,
     ];
     let ferry = passenger_ferry(world)?;
+    crate::ferry::mount(world)?;
     let moored_boats = [
         MooredBoatSpec {
             entity: moored_harbor_boat(world, RED, INK, "West quay fishing boat")?,
@@ -583,7 +593,7 @@ pub fn spawn(world: &mut World, _: &TideportWorld) -> DemoResult {
         },
         ChannelBuoySpec {
             entity: channel_marker_buoy(world, RED, "North port channel buoy")?,
-            anchor_xz: Vec2::new(-8.2, -16.5),
+            anchor_xz: Vec2::new(-8.2, -7.5),
             phase_seed: 3.8,
         },
         ChannelBuoySpec {
@@ -658,7 +668,7 @@ pub fn sync(world: &mut World) {
                 .with_distance(state.train.distance.max(2.0 * CAR_SPACING) - offset)
                 .sample_pose(&routes.train, Vec3::Y)
         });
-        let ferry_pose = state.ferry.sample_pose(&routes.ferry, Vec3::Y);
+
         let angle = state.bridge.progress() * LIFT_ANGLE;
         for (entity, x) in handles
             .bridge
@@ -728,17 +738,7 @@ pub fn sync(world: &mut World) {
             .copied()
             .unwrap_or_else(|| WaterPreset3d::CoastalHarbor.water());
         let sampler = harbor_water_sampler(&harbor_water, state.tide_height);
-        if let Some(mut ferry) = world.get_mut::<Transform>(handles.ferry) {
-            let ferry_fwd = ferry_pose.1 * Vec3::X;
-            let ferry_yaw = (-ferry_fwd.z).atan2(ferry_fwd.x);
-            let ferry_xz = Vec2::new(ferry_pose.0.x, ferry_pose.0.z);
-            let sample = sampler
-                .sample_hull_plane(ferry_xz, state.sim_seconds, 7.2, 2.8, ferry_yaw)
-                .unwrap_or_else(|| sampler.sample_or_flat(ferry_pose.0, state.sim_seconds));
-            let up = Vec3::Y.lerp(sample.normal, 0.65).normalize_or(Vec3::Y);
-            ferry.translation = Vec3::new(ferry_pose.0.x, sample.height, ferry_pose.0.z);
-            ferry.rotation = Quat::from_rotation_arc(Vec3::Y, up) * ferry_pose.1;
-        }
+        crate::ferry::sync_pose(world, &state, handles.ferry);
         for boat in handles.moored_boats {
             let sample = sampler
                 .sample_hull_plane(
@@ -913,6 +913,19 @@ pub fn update_camera(world: &mut World) {
         // 4: Harbor Vessels & Current — buoyant moored boats & channel buoys driven by
         // WaterSurfaceSampler3d bobbing and pitching with tide and harbor current.
         4 => (Vec3::new(-2.8, 6.6, 26.8), Vec3::new(4.2, 1.4, 11.8)),
+        5 => {
+            let ferry = world.resource::<SceneVisuals>().ferry;
+            let hull = world.get::<Transform>(ferry).unwrap();
+            let stern = hull.translation + hull.rotation * Vec3::new(-6., 3., 0.);
+            let distance = world.resource::<TideportSimulation>().ferry.distance;
+            let t = ((distance - 1.) / 7.).clamp(0., 1.);
+            let follow = t * t * (3. - 2. * t);
+            (
+                Vec3::new(-18., 11., -32.)
+                    .lerp(stern + hull.rotation * Vec3::new(-10., 6., -10.), follow),
+                Vec3::new(-11.5, 3.6, -18.).lerp(stern + hull.rotation * Vec3::X * 2., follow),
+            )
+        }
         // 1: Harbor Overview — elevated vista of town quays, canal, drawbridge, lighthouse, and flow.
         _ => {
             let orbit = Quat::from_rotation_y(yaw);

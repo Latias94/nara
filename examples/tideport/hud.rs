@@ -81,6 +81,8 @@ pub fn install(app: &mut App, target: RenderTarget) -> DemoResult {
 fn refresh(
     simulation: Res<TideportSimulation>,
     mut hud: ResMut<TideportHud>,
+    ferry: Res<crate::ferry::Ferry>,
+    nav: Res<NavMesh3dQuery>,
     #[cfg(feature = "audio")] playback: Option<Res<crate::music::Playback>>,
 ) {
     hud.countdown = simulation.countdown_label();
@@ -96,7 +98,16 @@ fn refresh(
         simulation.bridge.progress() * 100.0
     );
     hud.train = format!("Last train {}", train_label(simulation.train_status));
-    hud.ferry = format!("Ferry {}", ferry_label(simulation.ferry_status));
+    let policy = nav.off_mesh_link_policy(ferry.plank);
+    let gate = match policy {
+        Some(OffMeshLinkPolicy::Open) => "OPEN",
+        Some(OffMeshLinkPolicy::DrainOnly) => "DRAIN ONLY",
+        _ => "CLOSED",
+    };
+    hud.ferry = format!(
+        "Ferry {}  /  Gangplank {gate}  /  [5] Follow",
+        ferry_label(simulation.ferry_status)
+    );
     hud.residents = format!(
         "Residents {} remaining / {} evacuated / {} stranded",
         simulation.active_count(),
@@ -114,7 +125,17 @@ fn refresh(
     hud.lod_legend = "Sim-LOD Legend: Orange = Live (ECS+Nav) · Blue = Abstract".into();
     let (title, subtitle) = camera_tour_copy(simulation.camera_preset);
     hud.camera_title = title.into();
-    hud.camera_subtitle = subtitle.into();
+    hud.camera_subtitle = match (simulation.camera_preset, simulation.ferry_status) {
+        (5, simulation::FERRY_ARRIVED) => "All four evacuees have reached the outer harbor",
+        (5, simulation::FERRY_SAILING) => {
+            "Keep the bridge raised until the ferry clears the channel"
+        }
+        (5, _) if policy == Some(OffMeshLinkPolicy::DrainOnly) => {
+            "Last passenger crossing · no new boarders"
+        }
+        _ => subtitle,
+    }
+    .into();
     hud.time_scale = format!("{:.0}x", simulation.time_scale);
     let (phase, _) = crate::music::score_state_for(simulation.sim_seconds).mix();
     #[cfg(feature = "audio")]
@@ -147,9 +168,13 @@ pub fn camera_tour_copy(preset: u8) -> (&'static str, &'static str) {
             "Cam 4 · Harbor Vessels & Current",
             "Buoyant moored boats & buoys driven by WaterSurfaceSampler3d · [+/-] storm swell",
         ),
+        5 => (
+            "Cam 5 · Evacuation Ferry",
+            "Raise the bridge with [Space] at 03:40 remaining for the last passenger",
+        ),
         _ => (
             "Cam 1 · Harbor Overview",
-            "Town quay, canal, drawbridge, lighthouse & evacuation · [Space] bridge · [+/-] speed",
+            "[5] Boarding camera · [Space] raise bridge for ferry · [+/-] speed",
         ),
     }
 }
@@ -214,6 +239,7 @@ fn controls(world: &mut World) {
                 (KeyCode::Digit2, 2_u8),
                 (KeyCode::Digit3, 3_u8),
                 (KeyCode::Digit4, 4_u8),
+                (KeyCode::Digit5, 5_u8),
             ]
             .into_iter()
             .find_map(|(key, value)| keys.just_pressed(key).then_some(value)),

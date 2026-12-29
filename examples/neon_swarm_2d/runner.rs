@@ -193,6 +193,9 @@ fn check_scene(runner: &OffscreenRunner, preset: Preset) -> DemoResult {
         "instances={instances} particles={particles} trails={trails} landed={landed} bridge={} hits={} lighting={stats:?}",
         game.saw_bridge, game.score
     );
+    if world.resource::<NavMesh2dQuery>().view().dirty_tile_count() != 0 || !game.surge {
+        return Err("missing exact barge carve or north bridge surge".into());
+    }
     if stats.has_overflow()
         || stats.occluders.applied == 0
         || stats.spot_lights.applied == 0
