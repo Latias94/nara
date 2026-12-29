@@ -35,24 +35,24 @@ impl Tweens {
     }
 
     pub fn add_2d(&mut self, mut tween: Tween2d) {
-        tween.core.clock = tween.clock;
+        tween.core.clock = tween.core.life.slot_clock(tween.clock);
         self.insert_slot(None, tween.core);
     }
 
     pub fn add_3d(&mut self, mut tween: Tween3d) {
-        tween.core.clock = tween.clock;
+        tween.core.clock = tween.core.life.slot_clock(tween.clock);
         self.insert_slot(None, tween.core);
     }
 
     /// Inserts or replaces only the slot matching `name`, leaving other concurrent tweens intact.
     pub fn set_named_2d(&mut self, name: impl Into<String>, mut tween: Tween2d) {
-        tween.core.clock = tween.clock;
+        tween.core.clock = tween.core.life.slot_clock(tween.clock);
         self.insert_slot(Some(name.into()), tween.core);
     }
 
     /// Inserts or replaces only the slot matching `name`, leaving other concurrent tweens intact.
     pub fn set_named_3d(&mut self, name: impl Into<String>, mut tween: Tween3d) {
-        tween.core.clock = tween.clock;
+        tween.core.clock = tween.core.life.slot_clock(tween.clock);
         self.insert_slot(Some(name.into()), tween.core);
     }
 

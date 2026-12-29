@@ -246,12 +246,20 @@ pub fn compose_keyed_list_patches(
             continue;
         }
         let target_fields = merged.patch.entry(target_key.clone()).or_default();
-        for (rel_path, replacement) in fields {
+        // Rebuild in execution order. Sorting the union would replay stale descendants.
+        let prior = std::mem::take(target_fields);
+        for (later, (rel_path, replacement)) in prior
+            .iter()
+            .map(|op| (false, op))
+            .chain(fields.iter().map(|op| (true, op)))
+        {
             // A sorted field map cannot preserve the order of writes through index/key
             // aliases. Materialize just their common subtree from the sequential result.
-            if let Some(prefix) = target_fields
-                .keys()
-                .find_map(|prior| alias_prefix(prior, rel_path))
+            if later
+                && let Some(prefix) = target_fields
+                    .keys()
+                    .filter(|path| prior.contains_key(*path))
+                    .find_map(|prior| alias_prefix(prior, rel_path))
             {
                 let result = final_items.get(target_key).ok_or_else(need_context)?;
                 let subtree = read_item_field(result, &prefix, item).map_err(|_| need_context())?;
@@ -279,7 +287,11 @@ pub fn compose_keyed_list_patches(
                 (!rest.is_empty()).then(|| (existing.clone(), rest.to_vec()))
             });
             if let Some((parent_path, rest)) = ancestor {
-                if let Some(parent_val) = target_fields.get_mut(&parent_path) {
+                if let Some(result) = final_items.get(target_key) {
+                    let subtree =
+                        read_item_field(result, &parent_path, item).map_err(|_| need_context())?;
+                    target_fields.insert(parent_path, subtree);
+                } else if let Some(parent_val) = target_fields.get_mut(&parent_path) {
                     let rest_path = ComponentFieldPath::new(rest);
                     if let Some(ValueShape::Declared(parent_shape)) =
                         nested_shape(item, parent_path.segments())
@@ -435,21 +447,24 @@ pub fn reconcile_keyed_list_patch(
     let mut outcomes = Vec::new();
     let mut merged = KeyedListPatch::default();
 
-    let incompatible = || KeyedListPatchReconcileItem {
-        report: PrefabReconcileReport {
-            outcomes: vec![PrefabOverrideOutcome::Conflict(PrefabThreeWayConflict {
-                identity: None,
-                kind: EditKind::List,
-                entity,
-                component: component.clone(),
-                path: Some(list_path.clone()),
-                old_base: old_list.cloned(),
-                new_base: Some(new_list.clone()),
-                override_value: None,
-                reason: PrefabConflictReason::IncompatibleValueShape,
-            })],
-        },
-        merged_patch: patch.clone(),
+    let incompatible = || {
+        let mut budget = CONFLICT_PREVIEW_BYTES;
+        KeyedListPatchReconcileItem {
+            report: PrefabReconcileReport {
+                outcomes: vec![PrefabOverrideOutcome::Conflict(PrefabThreeWayConflict {
+                    identity: None,
+                    kind: EditKind::List,
+                    entity,
+                    component: component.clone(),
+                    path: Some(list_path.clone()),
+                    old_base: old_list.and_then(|value| preview(value, &mut budget)),
+                    new_base: preview(new_list, &mut budget),
+                    override_value: None,
+                    reason: PrefabConflictReason::IncompatibleValueShape,
+                })],
+            },
+            merged_patch: patch.clone(),
+        }
     };
     let ComponentValueShape::KeyedList { item, .. } = list_shape else {
         return incompatible();
@@ -458,6 +473,9 @@ pub fn reconcile_keyed_list_patch(
     let Some(key_member) = extract_key_member(list_shape) else {
         return incompatible();
     };
+    if validate_structure(patch, list_shape).is_err() {
+        return incompatible();
+    }
     let Some(new_by_key) = index_keyed_list(new_list, key_member) else {
         return incompatible();
     };
@@ -530,7 +548,22 @@ pub fn reconcile_keyed_list_patch(
         }
     }
 
-    let mut order = WorkingOrder::new(new_order.into_iter().filter(|k| !merged.remove.contains(k)));
+    // Identical incoming inserts still participate in local insertion cursors. Replay
+    // without those rows, then express their final placement as moves of existing keys.
+    let shared: HashSet<_> = patch
+        .insert
+        .iter()
+        .filter_map(|ins| {
+            let key = ComponentPropertyKey::from_value(ins.value.get(key_member)?.into())?;
+            same_representation(new_by_key.get(&key)?, &ins.value).then_some(key)
+        })
+        .collect();
+    let mut order = WorkingOrder::new(
+        new_order
+            .iter()
+            .filter(|k| !merged.remove.contains(*k) && !shared.contains(*k))
+            .cloned(),
+    );
     // 2. Reconcile insertions.
     let mut inserted_keys = HashMap::new();
     for ins in &patch.insert {
@@ -553,34 +586,27 @@ pub fn reconcile_keyed_list_patch(
             continue;
         };
         let key_path = append_key_path(list_path, &ins_key, None);
-        if let Some(&existing) = new_by_key.get(&ins_key) {
-            if same_representation(existing, &ins.value) {
-                outcomes.push(PrefabOverrideOutcome::RedundantWithNewBase {
-                    entity,
-                    component: component.clone(),
-                    path: Some(key_path),
-                });
-            } else {
-                merged.insert.push(ins.clone());
-                outcomes.push(PrefabOverrideOutcome::Conflict(PrefabThreeWayConflict {
-                    identity: None,
-                    kind: EditKind::Insert,
-                    entity,
-                    component: component.clone(),
-                    path: Some(key_path),
-                    old_base: old_by_key.get(&ins_key).copied().cloned(),
-                    new_base: Some(existing.clone()),
-                    override_value: Some(ins.value.clone()),
-                    reason: PrefabConflictReason::BaseAndOverrideBothModified,
-                }));
-            }
+        if let Some(&existing) = new_by_key.get(&ins_key)
+            && !shared.contains(&ins_key)
+        {
+            merged.insert.push(ins.clone());
+            outcomes.push(PrefabOverrideOutcome::Conflict(PrefabThreeWayConflict {
+                identity: None,
+                kind: EditKind::Insert,
+                entity,
+                component: component.clone(),
+                path: Some(key_path),
+                old_base: old_by_key.get(&ins_key).copied().cloned(),
+                new_base: Some(existing.clone()),
+                override_value: Some(ins.value.clone()),
+                reason: PrefabConflictReason::BaseAndOverrideBothModified,
+            }));
             continue;
         }
         let anchor_missing = match &ins.anchor {
             InsertAnchor::Start | InsertAnchor::End => false,
             InsertAnchor::Before(anchor) | InsertAnchor::After(anchor) => {
-                let exists = new_by_key.contains_key(anchor) || inserted_keys.contains_key(anchor);
-                !exists || merged.remove.contains(anchor)
+                !order.slots.contains_key(anchor)
             }
         };
         if anchor_missing {
@@ -598,8 +624,10 @@ pub fn reconcile_keyed_list_patch(
             }));
         } else {
             order.insert(ins_key.clone(), &ins.anchor);
-            inserted_keys.insert(ins_key, &ins.value);
-            merged.insert.push(ins.clone());
+            inserted_keys.insert(ins_key.clone(), &ins.value);
+            if !shared.contains(&ins_key) {
+                merged.insert.push(ins.clone());
+            }
             outcomes.push(PrefabOverrideOutcome::Preserved {
                 entity,
                 component: component.clone(),
@@ -612,14 +640,11 @@ pub fn reconcile_keyed_list_patch(
     // 3. Reconcile reorders.
     for reorder in &patch.reorder {
         let key_path = append_key_path(list_path, &reorder.key, None);
-        let key_present = (new_by_key.contains_key(&reorder.key)
-            && !merged.remove.contains(&reorder.key))
-            || inserted_keys.contains_key(&reorder.key);
+        let key_present = order.slots.contains_key(&reorder.key);
         let anchor_missing = match &reorder.anchor {
             InsertAnchor::Start | InsertAnchor::End => false,
             InsertAnchor::Before(anchor) | InsertAnchor::After(anchor) => {
-                let exists = new_by_key.contains_key(anchor) || inserted_keys.contains_key(anchor);
-                !exists || merged.remove.contains(anchor)
+                !order.slots.contains_key(anchor)
             }
         };
         if !key_present || anchor_missing {
@@ -667,6 +692,63 @@ pub fn reconcile_keyed_list_patch(
         }
     }
 
+    if !shared.is_empty() {
+        // Keep unplaceable operations available for their own decisions. Unrelated
+        // conflicts must not suppress the order correction for a shared insert.
+        let unresolved_moves: Vec<_> = merged.reorder.extract_if(.., |r| {
+            !order.slots.contains_key(&r.key) || matches!(&r.anchor, InsertAnchor::Before(k) | InsertAnchor::After(k) if !order.slots.contains_key(k))
+        }).collect();
+        let mut moved = shared;
+        moved.extend(merged.reorder.iter().map(|r| r.key.clone()));
+        let mut inserts: HashMap<_, _> = merged
+            .insert
+            .extract_if(.., |ins| {
+                ins.value
+                    .get(key_member)
+                    .and_then(|v| ComponentPropertyKey::from_value(v.into()))
+                    .is_some_and(|key| inserted_keys.contains_key(&key))
+            })
+            .map(|ins| {
+                let k = ComponentPropertyKey::from_value(
+                    ins.value.get(key_member).expect("validated key").into(),
+                )
+                .expect("validated key");
+                (k, ins)
+            })
+            .collect();
+        let mut ordered = vec![None; order.links.len()];
+        for (key, slot) in &order.slots {
+            ordered[*slot] = Some(key);
+        }
+        let mut slot = order.links[0].1;
+        let mut stable = InsertAnchor::Start;
+        let mut previous = InsertAnchor::Start;
+        let mut actual =
+            WorkingOrder::new(new_order.into_iter().filter(|k| !merged.remove.contains(k)));
+        merged.reorder.clear();
+        while slot != 0 {
+            let key = ordered[slot].expect("linked slot");
+            if let Some(mut ins) = inserts.remove(key) {
+                ins.anchor = stable;
+                actual.insert(key.clone(), &ins.anchor);
+                merged.insert.push(ins);
+                stable = InsertAnchor::After(key.clone());
+            } else if moved.contains(key) {
+                merged.reorder.push(KeyedListReorder {
+                    key: key.clone(),
+                    anchor: previous,
+                });
+            } else {
+                stable = InsertAnchor::After(key.clone());
+            }
+            previous = InsertAnchor::After(key.clone());
+            slot = order.links[slot].1;
+        }
+        merged
+            .reorder
+            .retain(|r| actual.move_key(&r.key, &r.anchor));
+        merged.reorder.extend(unresolved_moves);
+    }
     // Field edits share a working item too. An ancestor write can change the value that
     // a later descendant restores, even if the descendant equals the incoming base.
     for (key, fields) in &patch.patch {
@@ -784,6 +866,7 @@ pub(in super::super) fn emit_patch_conflicts_with_reason(
     reason: PrefabConflictReason,
     outcomes: &mut Vec<PrefabOverrideOutcome>,
 ) {
+    let mut budget = CONFLICT_PREVIEW_BYTES;
     // Never retain an entire list per operation. Order-only conflicts carry just the key.
     let mut emit = |kind,
                     key: Option<&ComponentPropertyKey>,
@@ -793,8 +876,11 @@ pub(in super::super) fn emit_patch_conflicts_with_reason(
             .and_then(|key| current.get(key))
             .and_then(|item| match (kind, field) {
                 (EditKind::Reorder, _) => None,
-                (_, Some(path)) => read_item_field(item, path, item_shape).ok(),
-                _ => Some((*item).clone()),
+                (_, Some(path)) => {
+                    let resolved = item.resolve_path_with_shape(path, item_shape).ok()?;
+                    preview(item.get_path(&resolved).ok()?, &mut budget)
+                }
+                _ => preview(item, &mut budget),
             });
         let path = key.map_or_else(
             || list_path.clone(),
@@ -808,7 +894,7 @@ pub(in super::super) fn emit_patch_conflicts_with_reason(
             path: Some(path),
             old_base: None,
             new_base,
-            override_value: replacement.cloned(),
+            override_value: replacement.and_then(|v| preview(v, &mut budget)),
             reason,
         }));
     };
@@ -898,4 +984,98 @@ fn append_key_path(
         segments.extend(tail.segments().iter().cloned());
     }
     ComponentFieldPath::new(segments)
+}
+
+// Validate the parts of the patch contract that do not depend on list membership.
+pub(super) fn validate_structure(
+    patch: &KeyedListPatch,
+    shape: &ComponentValueShape,
+) -> Result<(), KeyedListPatchError> {
+    use KeyedListPatchError as Error;
+    let member = extract_key_member(shape).ok_or(Error::NotKeyedList)?;
+    let ops = patch.op_count().max(patch.patch.len());
+    if ops > MAX_KEYED_LIST_PATCH_OPS {
+        return Err(Error::OperationLimitExceeded {
+            ops,
+            limit: MAX_KEYED_LIST_PATCH_OPS,
+        });
+    }
+    let check_key = |key: &ComponentPropertyKey| {
+        if patch.remove.contains(key) {
+            Err(Error::ConflictingKeyOperation { key: key.clone() })
+        } else {
+            Ok(())
+        }
+    };
+    let check_anchor = |key: &ComponentPropertyKey, anchor: &InsertAnchor| {
+        check_key(key)?;
+        if let InsertAnchor::Before(k) | InsertAnchor::After(k) = anchor {
+            if key == k {
+                return Err(Error::SelfReferencingAnchor { key: key.clone() });
+            }
+            if patch.remove.contains(k) {
+                return Err(Error::MissingAnchor { anchor: k.clone() });
+            }
+        }
+        Ok(())
+    };
+    let mut inserted = HashSet::new();
+    for ins in &patch.insert {
+        let key = ins
+            .value
+            .get(member)
+            .and_then(|v| ComponentPropertyKey::from_value(v.into()))
+            .ok_or_else(|| Error::Validation(format!("missing key {member}")))?;
+        check_anchor(&key, &ins.anchor)?;
+        if !inserted.insert(key.clone()) {
+            return Err(Error::DuplicateInsertKey { key });
+        }
+    }
+    let mut moved = HashSet::new();
+    for r in &patch.reorder {
+        check_anchor(&r.key, &r.anchor)?;
+        if !moved.insert(&r.key) {
+            return Err(Error::DuplicateReorderKey { key: r.key.clone() });
+        }
+    }
+    for (key, fields) in &patch.patch {
+        check_key(key)?;
+        for path in fields.keys() {
+            if path.is_empty() {
+                return Err(Error::EmptyPatchFieldPath { key: key.clone() });
+            }
+            if matches!(path.segments().first(),Some(ComponentFieldPathSegment::Field(name)) if name == member)
+            {
+                return Err(Error::CannotMutateKeyMember {
+                    key: key.clone(),
+                    member: member.into(),
+                });
+            }
+        }
+    }
+    Ok(())
+}
+
+const CONFLICT_PREVIEW_BYTES: usize = 4 * 1024 * 1024;
+
+// Conflict previews are optional. Charge nested allocations before cloning any value.
+fn preview(value: &ComponentValue, budget: &mut usize) -> Option<ComponentValue> {
+    fn charge(v: &ComponentValue, left: usize) -> Option<usize> {
+        let left = left.checked_sub(size_of::<ComponentValue>())?;
+        match v {
+            ComponentValue::String(s) => left.checked_sub(s.len()),
+            ComponentValue::Bytes(b) => left.checked_sub(b.len()),
+            ComponentValue::PackedU16(b) => left.checked_sub(size_of_val(b.as_slice())),
+            ComponentValue::PackedU32(b) => left.checked_sub(size_of_val(b.as_slice())),
+            ComponentValue::PackedI32(b) => left.checked_sub(size_of_val(b.as_slice())),
+            ComponentValue::PackedF32(b) => left.checked_sub(size_of_val(b.as_slice())),
+            ComponentValue::List(items) => items.iter().try_fold(left, |n, v| charge(v, n)),
+            ComponentValue::Map(m) => m.iter().try_fold(left, |n, (k, v)| {
+                charge(v, n.checked_sub(k.len() + size_of::<String>())?)
+            }),
+            _ => Some(left),
+        }
+    }
+    *budget = charge(value, *budget)?;
+    Some(value.clone())
 }

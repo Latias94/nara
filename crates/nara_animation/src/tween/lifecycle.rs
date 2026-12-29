@@ -47,8 +47,8 @@ pub(super) type Cancellation = (TweenId, SimClock);
 
 #[derive(Resource, Clone, Default)]
 pub(super) struct DiscardedTweens(
-    pub(super) Vec<(Entity, Cancellation)>,
-    Vec<(Entity, Cancellation)>,
+    pub(super) Vec<(nara_scene_data::EntityOrderKey, Entity, Cancellation)>,
+    Vec<(nara_scene_data::EntityOrderKey, Entity, Cancellation)>,
 );
 
 #[derive(Clone, PartialEq)]
@@ -64,6 +64,20 @@ impl TweenLife {
             id: None,
             ended: false,
             cancellations: Vec::new(),
+        }
+    }
+
+    pub(super) fn clock(&self, configured: SimClock) -> SimClock {
+        self.id.map_or(configured, |id| id.0)
+    }
+
+    // A stopped tween can be inserted as a new slot with a different clock. Its
+    // queued cancellation still belongs to the allocated run.
+    pub(super) fn slot_clock(&self, configured: SimClock) -> SimClock {
+        if self.ended {
+            configured
+        } else {
+            self.clock(configured)
         }
     }
 
@@ -138,12 +152,10 @@ pub(super) fn publish_discarded(world: &mut World, deltas: ClockDeltas) {
     ready.extend(
         queue
             .0
-            .extract_if(.., |&mut (_, (_, clock))| deltas.get(clock).is_some()),
+            .extract_if(.., |&mut (_, _, (_, clock))| deltas.get(clock).is_some()),
     );
-    ready.sort_unstable_by_key(|&(entity, (id, _))| {
-        (crate::animation_order(world, entity), id.0 as u8, id.1)
-    });
-    for (entity, (id, clock)) in ready.drain(..) {
+    ready.sort_unstable_by_key(|&(order, _, (id, _))| (order, id.0 as u8, id.1));
+    for (_, entity, (id, clock)) in ready.drain(..) {
         crate::MaterialAnimationSource::Tween(entity, id).release(world);
         crate::events::emit(world, clock, TweenEvent::Cancelled { id, entity, clock });
     }
@@ -151,10 +163,13 @@ pub(super) fn publish_discarded(world: &mut World, deltas: ClockDeltas) {
 }
 
 fn queue_discarded(world: &mut DeferredWorld, entity: Entity, cancellations: Vec<Cancellation>) {
+    let order = nara_scene_data::EntityOrderKey::new(entity, world.get(entity));
     if let Some(mut queue) = world.get_resource_mut::<DiscardedTweens>() {
-        queue
-            .0
-            .extend(cancellations.into_iter().map(|event| (entity, event)));
+        queue.0.extend(
+            cancellations
+                .into_iter()
+                .map(|event| (order, entity, event)),
+        );
     }
 }
 

@@ -37,12 +37,23 @@ pub(super) fn reconcile_sparse_layer(
                     .canonicalize_path_with_schema(path, schema)
                     .ok()
             });
+        let operation_path = if c.kind == EditKind::Patch {
+            let authored = c.path.clone();
+            if let Some(path) = &canonical {
+                c.path = Some(path.clone());
+            }
+            authored
+        } else {
+            None
+        };
         c.identity = Some(Box::new(PrefabConflictKey {
             layer: Some(view.layer_id()),
             mount_path: ids,
             component: c.component.clone(),
             field: canonical.or_else(|| c.path.clone()),
             kind: c.kind,
+            // Distinct operations can address the same canonical item by index and key.
+            operation_path,
             invalid_address: c.path.is_none().then(|| address.to_owned()),
         }));
     };

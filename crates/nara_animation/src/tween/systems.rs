@@ -311,7 +311,7 @@ pub(super) fn advance_tween_sequences(
         let Some(seq) = world.get::<TweenSequence>(entity) else {
             continue;
         };
-        let clock = seq.clock;
+        let clock = seq.life.clock(seq.clock);
         let Some(delta) = deltas.get(clock).filter(|_| !seq.paused && !seq.life.ended) else {
             continue;
         };
@@ -339,7 +339,7 @@ pub(super) fn advance_tween_sequences(
             seq.life.id = Some(id);
             seq.pending_delta = Duration::ZERO;
         }
-        let mut zero_progress_steps = 0usize;
+        let mut zero_start = None;
         for iteration in 0..=MAX_SEQUENCE_STEPS_PER_UPDATE {
             let (step_index, elapsed, consumed, progress, step_finished, tracks) = {
                 let Some(mut seq) = world.get_mut::<TweenSequence>(entity) else {
@@ -349,7 +349,7 @@ pub(super) fn advance_tween_sequences(
                     seq.pending_delta = remaining;
                     break;
                 }
-                if seq.clock != clock || seq.paused || seq.life.ended {
+                if seq.life.clock(seq.clock) != clock || seq.paused || seq.life.ended {
                     break;
                 }
                 let zero_limit = matches!(
@@ -425,7 +425,7 @@ pub(super) fn advance_tween_sequences(
             let is_current = |world: &mut World| {
                 world.get::<TweenSequence>(entity).is_some_and(|seq| {
                     seq.life.id == Some(id)
-                        && seq.clock == clock
+                        && seq.life.clock(seq.clock) == clock
                         && !seq.life.ended
                         && !seq.paused
                         && seq.current == step_index
@@ -470,9 +470,9 @@ pub(super) fn advance_tween_sequences(
             step.finished = step_finished;
             remaining = remaining.saturating_sub(consumed);
             if consumed.is_zero() {
-                zero_progress_steps += 1;
+                zero_start.get_or_insert((seq.current, seq.reverse));
             } else {
-                zero_progress_steps = 0;
+                zero_start = None;
             }
             if !step_finished {
                 break;
@@ -520,7 +520,9 @@ pub(super) fn advance_tween_sequences(
                 }
             }
             if (remaining.is_zero() && !seq.steps[seq.current].sequence_duration().is_zero())
-                || zero_progress_steps > seq.steps.len()
+                // Only a full traversal returning to the same step and direction
+                // without consuming time can spin indefinitely.
+                || zero_start == Some((seq.current,seq.reverse))
             {
                 break;
             }

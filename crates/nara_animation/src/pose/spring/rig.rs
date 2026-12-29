@@ -176,6 +176,17 @@ pub(super) fn prepare<'a>(
 
     // Validate every link (reject socket-owned tips or relays without allocating in steady state).
     let mut animated_parent = parent_a;
+    // The Frobenius norm bounds parent stretch in every possible solved direction.
+    // Subsequent joint rotations are isometries, so propagate only scale and relays.
+    let stretch = |a: Affine3A| {
+        a.matrix3
+            .to_cols_array()
+            .into_iter()
+            .map(|x| f64::from(x).powi(2))
+            .sum::<f64>()
+            .sqrt()
+    };
+    let mut parent_stretch = stretch(parent_a);
     let mut max_chain_reach = 0.0_f64;
     for idx in 0..link_count {
         let p_ent = work.joints[idx];
@@ -252,8 +263,12 @@ pub(super) fn prepare<'a>(
         if !target_tip.is_finite() {
             return None;
         }
-        let seg_len = f64::from(Vec3::from(model.translation).distance(target_tip));
-        max_chain_reach += seg_len;
+        max_chain_reach +=
+            parent_stretch * (local.scale.as_dvec3() * tip_in_parent.as_dvec3()).length();
+        parent_stretch *= f64::from(local.scale.abs().max_element());
+        if relay_affine != Affine3A::IDENTITY {
+            parent_stretch *= stretch(relay_affine);
+        }
         let bone_id = BoneId(u16::try_from(work.skeleton_bones.len()).ok()?);
         work.joint_bone_ids.push(bone_id);
         work.skeleton_bones.push((p_ent, local));

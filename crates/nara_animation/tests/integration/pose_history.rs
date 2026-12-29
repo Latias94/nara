@@ -27,7 +27,7 @@ fn rotation(app: &App, e: Entity) -> Quat {
 
 #[test]
 fn t11_restore_transports_both_spring_samples_but_reparent_reseeds() {
-    fn run(restore: bool, reparent: bool) -> [Quat; 3] {
+    fn run(restore: bool, reparent: bool, shift: f32) -> [Quat; 3] {
         let mut app = app();
         let world = app.world_mut().unwrap();
         let parent = world.spawn(Transform::IDENTITY).id();
@@ -60,7 +60,7 @@ fn t11_restore_transports_both_spring_samples_but_reparent_reseeds() {
             let world = app.world_mut().unwrap();
             // Same local input under a corrected frame. Yaw preserves gravity.
             let corrected =
-                Transform::from_xyz(12., 0., -5.).with_rotation(Quat::from_rotation_y(1.2));
+                Transform::from_xyz(shift, 0., -5.).with_rotation(Quat::from_rotation_y(1.2));
             *world.get_mut::<Transform>(root).unwrap() = Transform::IDENTITY;
             if reparent {
                 let replacement = world.spawn(corrected).id();
@@ -74,12 +74,14 @@ fn t11_restore_transports_both_spring_samples_but_reparent_reseeds() {
         tick(&mut app);
         [cold, first, rotation(&app, root)]
     }
-    let [cold, a, b] = run(false, false);
-    let [_, corrected, next] = run(true, false);
+    let [cold, a, b] = run(false, false, 0.);
+    let [_, corrected, next] = run(true, false, 12.);
     assert!(corrected.angle_between(cold) > 0.1);
     assert!(corrected.angle_between(a) < 0.002, "{corrected:?} vs {a:?}");
     assert!(next.angle_between(b) < 0.002, "{next:?} vs {b:?}");
-    let [_, fresh, _] = run(true, true);
+    let [_, far, next_far] = run(true, false, 100_000_000.);
+    assert!(far.angle_between(a) < 0.002 && next_far.angle_between(b) < 0.002);
+    let [_, fresh, _] = run(true, true, 12.);
     assert!(fresh.angle_between(cold) < 0.002, "{fresh:?} vs {cold:?}");
 }
 
@@ -266,4 +268,18 @@ fn two_bone_chain_replacement_and_reinsertion_forget_the_old_bend() {
     let reinserted = run(false, true);
     assert!(previous.angle_between(rebound) > 0.3);
     assert!(rebound.angle_between(reinserted) < 0.001);
+}
+
+#[test]
+fn traversal_returns_from_large_world_to_exact_unit_target() {
+    let mut app = app();
+    let start = Transform::from_xyz(100_000_000., 0., 0.);
+    let mut warp = MotionWarp3d::traversal(0., 1., start, Vec3::X, 0.);
+    warp.current_time = 1.;
+    let entity = app.world_mut().unwrap().spawn((start, warp)).id();
+    tick(&mut app);
+    assert_eq!(
+        app.world().get::<Transform>(entity).unwrap().translation,
+        Vec3::X
+    );
 }

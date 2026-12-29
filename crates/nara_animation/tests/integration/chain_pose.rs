@@ -755,3 +755,52 @@ fn initial_penetration_preserves_animated_cones_across_segments() {
         assert!((local * Vec3::X).x >= limit.cos() - 1e-5);
     }
 }
+
+#[test]
+fn scaled_spring_auto_colliders_match_explicit_at_deflected_tip() {
+    fn run(explicit: bool, contact: bool) -> Vec<Vec3> {
+        let mut app = app();
+        let joints = chain(&mut app, Transform::IDENTITY, 2);
+        let world = app.world_mut().unwrap();
+        let parent = world
+            .spawn(Transform::from_scale(Vec3::new(1., 4., 1.)))
+            .id();
+        world.entity_mut(joints[0]).insert(ChildOf(parent));
+        let sphere = world
+            .spawn((
+                SpringCollider3d::Sphere {
+                    offset: Vec3::ZERO,
+                    radius: 0.55,
+                },
+                Transform::from_xyz(0.25, if contact { -3.8 } else { -10. }, 0.),
+            ))
+            .id();
+        let mut spring = SpringBone3d {
+            gravity: Vec3::NEG_Y * 100.,
+            stiffness: 0.,
+            ..SpringBone3d::new(joints.iter().copied())
+        };
+        if explicit {
+            spring.colliders = vec![sphere.into()];
+        }
+        world.spawn(spring);
+        (0..60)
+            .map(|_| {
+                tick(&mut app);
+                position(&app, joints[1])
+            })
+            .collect()
+    }
+    let explicit = run(true, true);
+    assert!(
+        explicit
+            .iter()
+            .zip(run(true, false))
+            .any(|(a, b)| a.distance(b) > 0.01),
+        "no contact: {:?}",
+        explicit.last()
+    );
+    for (auto, manual) in run(false, true).iter().zip(explicit) {
+        assert!(auto.distance(manual) < 1e-5, "{auto:?} vs {manual:?}");
+    }
+}

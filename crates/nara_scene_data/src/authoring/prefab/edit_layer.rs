@@ -257,33 +257,39 @@ impl ComponentEdits<'_> {
         }
 
         // Resolve all paths against the original component, before any key changes.
-        let fields = overrides.iter().map(|e| {
-            (
+        let fields = overrides
+            .iter()
+            .map(|e| {
                 resolve_set_path(value, e.path.field(), schema)
-                    .unwrap_or_else(|_| e.path.field().clone()),
-                e.address,
-                false,
-            )
-        });
-        let lists = patches.iter().map(|e| {
-            (
+                    .map_err(|err| error(e.address, err.into()))
+            })
+            .collect::<Result<Vec<_>, _>>()?;
+        let lists = patches
+            .iter()
+            .map(|e| {
                 value
                     .resolve_path_with_schema(e.path.field(), schema)
-                    .unwrap_or_else(|_| e.path.field().clone()),
-                e.address,
-                true,
-            )
-        });
-        check_overlaps(fields.chain(lists).collect()).map_err(|(a, e)| error(a, e))?;
+                    .map_err(|err| error(e.address, err.into()))
+            })
+            .collect::<Result<Vec<_>, _>>()?;
+        let paths = fields
+            .iter()
+            .zip(&overrides)
+            .map(|(path, e)| (path.clone(), e.address, false))
+            .chain(
+                lists
+                    .iter()
+                    .zip(&patches)
+                    .map(|(path, e)| (path.clone(), e.address, true)),
+            );
+        check_overlaps(paths.collect()).map_err(|(a, e)| error(a, e))?;
 
-        for edit in &mut overrides {
+        for (edit, concrete_path) in overrides.iter_mut().zip(fields) {
             let invalid = |source| error(edit.address, source);
             let mut replacement = edit
                 .path
                 .decode_replacement(edit.raw, schemas, declaring_assets)
                 .map_err(invalid)?;
-            let concrete_path = resolve_set_path(value, edit.path.field(), schema)
-                .map_err(|error| invalid(error.into()))?;
             if let Some(m) = mount.as_mut() {
                 #[cfg(feature = "cook")]
                 let trace = m
@@ -302,12 +308,35 @@ impl ComponentEdits<'_> {
             edit.previous = if context.mount_semantics {
                 value.set_path(&concrete_path, replacement)
             } else {
-                value.set_path_with_schema(edit.path.field(), replacement, schema)
+                value.set_path_with_schema(&concrete_path, replacement, schema)
             }
             .map_err(|error| invalid(error.into()))?;
             context.record(edit.path.field(), edit.address, None);
         }
-        for edit in &patches {
+        // Renames can create a second alias in the final namespace. Check both.
+        let final_paths = overrides
+            .iter()
+            .map(|e| (e.path.field(), e.address, false))
+            .chain(patches.iter().map(|e| (e.path.field(), e.address, true)));
+        if final_paths.clone().any(|(path, _, _)| {
+            path.segments()
+                .iter()
+                .any(|s| matches!(s, ComponentFieldPathSegment::Key(_)))
+        }) {
+            check_overlaps(
+                final_paths
+                    .map(|(path, addr, list)| {
+                        (
+                            resolve_set_path(value, path, schema).unwrap_or_else(|_| path.clone()),
+                            addr,
+                            list,
+                        )
+                    })
+                    .collect(),
+            )
+            .map_err(|(a, e)| error(a, e))?;
+        }
+        for (edit, concrete_list_path) in patches.iter().zip(lists) {
             let invalid = |source| error(edit.address, source);
             let (list_shape, mut decoded) = decode_keyed_list_patch(
                 &edit.path,
@@ -317,10 +346,6 @@ impl ComponentEdits<'_> {
                 declaring_assets,
             )
             .map_err(invalid)?;
-            let concrete_list_path = value
-                .resolve_path_with_schema(edit.path.field(), schema)
-                .map_err(|error| invalid(error.into()))?;
-
             #[cfg(feature = "cook")]
             let mut keyed_bindings: Vec<KeyedInsertBindings> = Vec::new();
             #[cfg(feature = "cook")]

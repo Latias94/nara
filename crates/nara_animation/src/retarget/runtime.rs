@@ -422,8 +422,8 @@ impl<'a> JobInput<'a> {
                 world
                     .get::<AnimationPlayer>(source)
                     .map(|player| player.clock),
-                world.get::<Tween3d>(source).map(|tween| tween.clock),
-                world.get::<Tween3d>(target).map(|tween| tween.clock),
+                world.get::<Tween3d>(source).map(|tween| tween.run_clock()),
+                world.get::<Tween3d>(target).map(|tween| tween.run_clock()),
             ]
             .into_iter()
             .flatten()
