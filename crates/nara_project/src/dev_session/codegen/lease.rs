@@ -156,8 +156,15 @@ impl AuthoringLease {
     }
 }
 
+/// Total shared budget across all lease chunks when releasing inside `Drop`.
+/// Bounded well below the old per-chunk 2s loop while giving 60Hz editor UI
+/// frames and loaded CI hosts ample room to answer the local release RPC.
+const DROP_RELEASE_BUDGET: Duration = Duration::from_millis(500);
+
 impl Drop for AuthoringLease {
     fn drop(&mut self) {
-        let _ = self.release_until(Instant::now() + Duration::from_millis(50));
+        if !self.ids.is_empty() {
+            let _ = self.release_until(Instant::now() + DROP_RELEASE_BUDGET);
+        }
     }
 }
