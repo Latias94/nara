@@ -25,8 +25,9 @@ leakage, `root src/` growth (`1,500 / 1,500`), or MCP `tools/list` regression (`
   `nara_net` and `rooms` remain lightweight. Stock profiles (`default`, `headless`, `2d`, `3d`,
   `full-2d`, `full-3d`) and both reference games exclude `nara_net` and `reelback*`.
 - All three lockfiles preserve unique crates.io `wgpu = "=30.0.2"`, `verim = "0.4.1"`,
-  `wasm-bindgen = "0.2.130"`, and `web-sys = "0.3.107"`, verified by `ci/check_boundaries.py` and
-  `cargo deny --workspace --locked check`.
+  `wasm-bindgen = "0.2.131"`, and `web-sys = "0.3.108"`, verified by `ci/check_boundaries.py` and
+  `cargo deny --workspace --locked check` (with scoped `CDLA-Permissive-2.0` admission for
+  `webpki-roots` used by `reelback-ws`).
 
 ### Single Rollback History, Single-World `BaryxHost2d/3d` & Atomic AI Settlement
 
@@ -75,15 +76,19 @@ leakage, `root src/` growth (`1,500 / 1,500`), or MCP `tools/list` regression (`
   settled effects, real `reelback-udp` loopback, 30/60/144 Hz vs headless parity, and exact 1-tick
   localization at Nara tick 137 (`CompletedTick(136)`).
 
-## Deferred Scope (DW-5 Browser Transport & Scale Exit)
+## Browser Transport & Remaining Deferred Scope (Wave 120 Update)
 
-Wave 112 delivers **DW-5 Native & Portable Core**. The following transports and scale targets remain an
-explicit follow-up sub-milestone:
-- `reelback-ws` (transitive `webpki-roots` uses `CDLA-Permissive-2.0`, rejected by `deny.toml`);
-- `reelback-webtransport-web` (raises `wasm-bindgen >= 0.2.131` / `web-sys >= 0.3.108` above Nara's
-  pinned `wasm-bindgen-cli 0.2.130` toolchain baseline);
-- `reelback-webtransport-native`, `reelback-webrtc`, `reelback-steam`, and live 8–64 player
-  Native-to-Browser interop qualification.
+Wave 120 adds unified `FramedEndpoint<D>` (retiring `UdpEndpoint`), native `reelback-ws` /
+`reelback-webtransport-native` drivers, bounded `ArenaHost` settled checkpoint resync,
+`RollbackFrameBudget`, the standalone `web-sys`-isolated `nara_net_web` adapter (`BrowserVisibility` /
+attempt-scoped `BrowserVisibilityHandle` over `reelback-webtransport-web`), and real Edge WebGPU
+`dw5_wt` + `dw5_ws_fallback` qualification (TLS cert-pin + 401 auth rejection, Dedicated Worker CDP,
+360-tick dual-end canonical digest parity at `CompletedTick(359)`, hidden-tab resync, and exact-once
+WebAudio PCM proof).
+
+The following DW-5 items remain explicitly open for a follow-up wave:
+- `reelback-webrtc` and `reelback-steam` transport integration;
+- live 8–64 player Native-to-Browser scale qualification and multi-peer bandwidth stress testing.
 
 ## Considered Options
 
