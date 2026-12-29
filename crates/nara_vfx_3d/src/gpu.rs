@@ -23,7 +23,9 @@ pub use decals::{DecalDiagnostics, DecalStats};
 #[path = "../tests/common/mod.rs"]
 mod readback;
 mod vfx;
-pub use vfx::gpu_particles::{MAX_PARTICLE_INTERACTORS, StaticSdfVolume3d};
+pub use vfx::gpu_particles::{
+    MAX_PARTICLE_INTERACTORS, ParticleInteractionStats, StaticSdfVolume3d,
+};
 
 const ID: PluginId = PluginId::new("nara.vfx.3d.render");
 
@@ -33,6 +35,7 @@ pub struct VfxBudgetDiagnostics(std::sync::Arc<std::sync::Mutex<BudgetRecords>>)
 
 #[derive(Default)]
 struct BudgetRecords {
+    particle_interactions: ParticleInteractionStats,
     targets: HashMap<RenderTarget, crate::VfxBudgetStats>,
     views: HashMap<(RenderTarget, nara_render_core::RenderViewId), crate::VfxBudgetStats>,
 }
@@ -41,6 +44,11 @@ impl VfxBudgetDiagnostics {
         self.0
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner)
+    }
+    /// Interactors admitted for the most recent shared simulation capture, counted once across views.
+    #[must_use]
+    pub fn particle_interactions(&self) -> ParticleInteractionStats {
+        self.records().particle_interactions
     }
     pub fn target(&self, target: RenderTarget) -> Option<crate::VfxBudgetStats> {
         self.records().targets.get(&target).copied()

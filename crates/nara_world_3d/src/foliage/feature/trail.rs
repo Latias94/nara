@@ -125,7 +125,7 @@ struct TrailSubmissionPlan {
     decay: f32,
     next_pending_decay_dt: f64,
     next_ref_y: f64,
-    interactors: Vec<TrailInteractor>,
+    interactors: std::ops::Range<usize>,
 }
 
 struct TrailRing {
@@ -523,7 +523,14 @@ pub(super) struct FoliageTrailShared {
     plans: HashMap<TrailRingKey, TrailSubmissionPlan>,
     view_sources: HashMap<RenderViewId, TrailViewSource>,
     pending_retirements: HashSet<TrailRingKey>,
+    active_target_views: HashSet<(RenderTarget, RenderViewId)>,
+    active_samples: Vec<(WorldInteractorSample, bool)>,
+    ordered_views: Vec<(RenderViewId, usize, usize)>,
+    trail_fields: Vec<usize>,
     ranked_interactors: Vec<RankedInteractor>,
+    interactors: Vec<TrailInteractor>,
+    ring_keys: Vec<TrailRingKey>,
+    extractions_since_trim: u32,
     interactor_stats: WorldBudgetCount3d,
     fallback: Option<TrailFallbackTexture>,
     gpu: Option<TrailGpuState>,
@@ -551,19 +558,57 @@ impl FoliageTrailShared {
         self.storage_unavailable = !capabilities.supports_compute_storage_textures();
         if self.storage_unavailable {
             self.gpu = None;
-            self.plans.clear();
-            self.view_sources.clear();
+            self.reset_plans();
             self.pending_retirements.clear();
         }
+    }
+
+    fn reset_plans(&mut self) {
+        self.plans.clear();
+        self.view_sources.clear();
+        self.active_samples.clear();
+        self.ordered_views.clear();
+        self.trail_fields.clear();
+        self.ranked_interactors.clear();
+        self.interactors.clear();
+        self.ring_keys.clear();
+    }
+
+    // Keep capacity through ordinary fluctuations. After a spike, inspect the previous
+    // extraction only once per 120 captures and leave room for twice its workload.
+    fn trim_scratch(&mut self) {
+        self.extractions_since_trim += 1;
+        if self.extractions_since_trim < 120 {
+            return;
+        }
+        self.extractions_since_trim = 0;
+        fn trim<T>(used: usize, v: &mut Vec<T>) {
+            let keep = used.saturating_mul(2).max(64);
+            if v.capacity() > keep.saturating_mul(2) {
+                v.shrink_to(keep);
+            }
+        }
+        trim(self.active_samples.len(), &mut self.active_samples);
+        trim(self.active_samples.len(), &mut self.ranked_interactors);
+        trim(self.ordered_views.len(), &mut self.ordered_views);
+        trim(self.trail_fields.len(), &mut self.trail_fields);
+        trim(self.interactors.len(), &mut self.interactors);
+        trim(self.ring_keys.len(), &mut self.ring_keys);
+        self.plans.shrink_to((self.plans.len() * 2).max(64));
+        self.view_sources
+            .shrink_to((self.view_sources.len() * 2).max(64));
+        self.active_target_views
+            .shrink_to((self.active_target_views.len() * 2).max(64));
+        self.pending_retirements
+            .shrink_to((self.pending_retirements.len() * 2).max(64));
     }
 
     pub(super) fn clear_caches(&mut self) {
         self.fallback = None;
         self.gpu = None;
-        self.plans.clear();
-        self.view_sources.clear();
+        self.reset_plans();
+        self.active_target_views.clear();
         self.pending_retirements.clear();
-        self.ranked_interactors.clear();
         self.interactor_stats = WorldBudgetCount3d::default();
         self.last_stamp = None;
         self.finished_submission = None;
@@ -575,13 +620,13 @@ impl FoliageTrailShared {
         frames: &[&RenderFramePacket],
         complete: bool,
     ) {
+        self.active_target_views.clear();
         if self.world != Some(world.id()) {
             self.world = Some(world.id());
             if let Some(gpu) = &mut self.gpu {
                 gpu.rings.clear();
             }
-            self.plans.clear();
-            self.view_sources.clear();
+            self.reset_plans();
             self.pending_retirements.clear();
             return;
         }
@@ -593,7 +638,7 @@ impl FoliageTrailShared {
             return;
         }
         let retained_targets = world.get_resource::<nara_render_core::RenderImageTargets>();
-        let mut active_target_views: HashSet<(RenderTarget, RenderViewId)> = HashSet::new();
+        let active_target_views = &mut self.active_target_views;
         if complete {
             active_target_views.extend(frames.iter().flat_map(|frame| {
                 let target = frame.temporal_target();
@@ -658,65 +703,73 @@ impl FoliageTrailShared {
             if let Some(gpu) = &mut self.gpu {
                 gpu.rings.clear();
             }
-            self.plans.clear();
-            self.view_sources.clear();
             self.pending_retirements.clear();
         }
         self.begin_submission(stamp);
-        self.plans.clear();
-        self.view_sources.clear();
+        self.trim_scratch();
+        self.reset_plans();
         self.interactor_stats = WorldBudgetCount3d::default();
         if self.storage_unavailable {
             return;
         }
-        let has_any_trail_field = fields
-            .iter()
-            .any(|field| field.surface.component.settings.trail_enabled);
-        if !has_any_trail_field {
+        self.trail_fields.extend(
+            fields.iter().enumerate().filter_map(|(i, field)| {
+                field.surface.component.settings.trail_enabled.then_some(i)
+            }),
+        );
+        if self.trail_fields.is_empty() {
             return;
         }
-
+        self.trail_fields
+            .sort_unstable_by_key(|&i| fields[i].surface.entity);
         let world_origin = world
             .get_resource::<WorldOriginOffset3d>()
             .copied()
             .unwrap_or_default();
-        let active_samples: Vec<(WorldInteractorSample, bool)> = world_interactor_samples(world)
-            .filter(|sample| sample.row.velocity_strength[3] > 0.0)
-            .map(|sample| (sample, is_origin_exempt(world, sample.entity)))
-            .collect();
+        self.active_samples.extend(
+            world_interactor_samples(world)
+                .filter(|sample| sample.row.velocity_strength[3] > 0.0)
+                .map(|sample| (sample, is_origin_exempt(world, sample.entity))),
+        );
 
-        // First collect primary (non-reflection) 3D views keyed by RenderViewId + field entity
-        // so sub-views sharing one camera entity and fields with different recovery/extent/layers
-        // each own an isolated trail ring.
-        let mut primary_view_exempt: HashMap<RenderViewId, bool> = HashMap::new();
-        let mut ordered_views: Vec<(&RenderFramePacket, &nara_render_core::ExtractedView)> = frames
-            .iter()
-            .flat_map(|frame| frame.views().iter().map(move |view| (*frame, view)))
-            .filter(|(_, view)| view.dimension() == ViewDimension::ThreeD)
-            .collect();
-        ordered_views.sort_unstable_by_key(|(_, view)| view.id);
-
-        for &(frame, view) in &ordered_views {
-            if reflections.contains(&view.id) {
+        // Only keep indices into this extraction. Primary views own independent field rings.
+        for (frame_index, frame) in frames.iter().enumerate() {
+            self.ordered_views
+                .extend(
+                    frame
+                        .views()
+                        .iter()
+                        .enumerate()
+                        .filter_map(|(index, view)| {
+                            (view.dimension() == ViewDimension::ThreeD).then_some((
+                                view.id,
+                                frame_index,
+                                index,
+                            ))
+                        }),
+                );
+        }
+        self.ordered_views.sort_unstable();
+        for &(id, frame_index, index) in &self.ordered_views {
+            if reflections.contains(&id) {
                 continue;
             }
-            let Some(mask) = views.get(&view.id) else {
+            let Some(mask) = views.get(&id) else {
                 continue;
             };
-            let mut visible_trail_fields: Vec<&ExtractedField> = fields
+            let frame = frames[frame_index];
+            let view = &frame.views()[index];
+            let mut visible_trail_fields = self
+                .trail_fields
                 .iter()
-                .filter(|field| {
-                    field.surface.component.settings.trail_enabled
-                        && mask.sees(field.surface.entity, field.layers)
-                })
-                .collect();
-            if visible_trail_fields.is_empty() {
+                .map(|&i| &fields[i])
+                .filter(|field| mask.sees(field.surface.entity, field.layers))
+                .peekable();
+            if visible_trail_fields.peek().is_none() {
                 continue;
             }
-            visible_trail_fields.sort_unstable_by_key(|field| field.surface.entity);
 
             let origin_exempt = is_origin_exempt(world, view.camera_entity);
-            primary_view_exempt.insert(view.id, origin_exempt);
             self.view_sources.insert(
                 view.id,
                 TrailViewSource {
@@ -781,9 +834,10 @@ impl FoliageTrailShared {
                     world_eye[1],
                 );
 
-                let interactors = if step.stamp_live {
-                    let (interactors, stats) = collect_trail_interactors(
-                        &active_samples,
+                let start = self.interactors.len();
+                if step.stamp_live {
+                    let stats = collect_trail_interactors(
+                        &self.active_samples,
                         field,
                         mask.layers(),
                         world_origin.accumulated_offset,
@@ -792,12 +846,12 @@ impl FoliageTrailShared {
                         world_eye,
                         step.next_ref_y,
                         &mut self.ranked_interactors,
+                        &mut self.interactors,
                     );
                     self.interactor_stats.record(stats.submitted, stats.applied);
-                    interactors
-                } else {
-                    Vec::new()
-                };
+                }
+                let interactors = start..self.interactors.len();
+                self.ring_keys.push(key);
 
                 self.plans.insert(
                     key,
@@ -821,9 +875,13 @@ impl FoliageTrailShared {
             }
         }
 
+        self.ring_keys
+            .sort_unstable_by_key(|key| (key.view, key.field, key.origin_exempt));
+
         // Reflection views MUST look up their exact `PbrViewInheritance.consumer` view's trail rings.
         // If absent or retired, leave unmapped so sampling binds the dummy empty trail texture.
-        for &(_, view) in &ordered_views {
+        for &(_, frame, index) in &self.ordered_views {
+            let view = &frames[frame].views()[index];
             if !reflections.contains(&view.id) {
                 continue;
             }
@@ -833,14 +891,15 @@ impl FoliageTrailShared {
                 continue;
             };
             let consumer_view = inheritance.consumer;
-            let consumer_exempt = primary_view_exempt
+            // Primary sources are inserted only for views with at least one field plan.
+            let primary = self
+                .view_sources
                 .get(&consumer_view)
-                .copied()
+                .filter(|source| source.view == consumer_view);
+            let consumer_exempt = primary
+                .map(|source| source.origin_exempt)
                 .unwrap_or_else(|| is_origin_exempt(world, inheritance.camera));
-            let has_consumer_ring = self
-                .plans
-                .keys()
-                .any(|key| key.view == consumer_view && key.origin_exempt == consumer_exempt)
+            let has_consumer_ring = primary.is_some()
                 || self.gpu.as_ref().is_some_and(|gpu| {
                     gpu.rings.keys().any(|key| {
                         key.view == consumer_view
@@ -882,10 +941,8 @@ impl FoliageTrailShared {
             ));
         }
         let submission = self.submission;
-        let mut ring_keys: Vec<TrailRingKey> = self.plans.keys().copied().collect();
-        ring_keys.sort_unstable_by_key(|key| (key.view, key.field, key.origin_exempt));
-
-        for key in ring_keys {
+        for index in 0..self.ring_keys.len() {
+            let key = self.ring_keys[index];
             let needs_new_ring = !self
                 .gpu
                 .as_ref()
@@ -967,7 +1024,7 @@ impl FoliageTrailShared {
                 size_of::<TrailUniform>() as u64,
             );
             if !plan.interactors.is_empty() {
-                let bytes = bytemuck::cast_slice(&plan.interactors);
+                let bytes = bytemuck::cast_slice(&self.interactors[plan.interactors.clone()]);
                 let interactor_upload = target.upload_buffer(
                     "nara_foliage3d_trail_interactors_upload",
                     wgpu::BufferUsages::COPY_SRC,
@@ -1440,7 +1497,8 @@ fn collect_trail_interactors(
     world_eye: [f64; 3],
     trail_ref_y: f64,
     ranked: &mut Vec<RankedInteractor>,
-) -> (Vec<TrailInteractor>, WorldBudgetCount3d) {
+    output: &mut Vec<TrailInteractor>,
+) -> WorldBudgetCount3d {
     ranked.clear();
     let extent_f64 = f64::from(extent_m);
 
@@ -1539,10 +1597,8 @@ fn collect_trail_interactors(
     }
     ranked.sort_unstable_by(cmp);
     let applied = ranked.len();
-    (
-        ranked.drain(..).map(|entry| entry.row).collect(),
-        WorldBudgetCount3d::new(submitted, applied),
-    )
+    output.extend(ranked.drain(..).map(|entry| entry.row));
+    WorldBudgetCount3d::new(submitted, applied)
 }
 
 fn field_vertical_contact(
@@ -1917,8 +1973,15 @@ mod tests {
         assert_eq!(paused_resize.next_pending_decay_dt, 0.0);
     }
 
-    #[test]
-    fn trail_extraction_accepts_over_64_interactors_rejects_bridges_and_isolates_views() {
+    struct SplitViewFixture {
+        world: World,
+        frame: RenderFramePacket,
+        fields: Vec<ExtractedField>,
+        views: HashMap<RenderViewId, ViewVisibility>,
+        reflections: HashSet<RenderViewId>,
+    }
+
+    fn split_view_fixture() -> SplitViewFixture {
         use nara_core::Mat4;
         use nara_ecs::Mut;
         use nara_render_core::ViewMapping3d;
@@ -2028,6 +2091,74 @@ mod tests {
             terrain: None,
         }];
 
+        SplitViewFixture {
+            world,
+            frame,
+            fields,
+            views,
+            reflections,
+        }
+    }
+
+    #[test]
+    fn steady_extraction_reuses_scratch_and_disjoint_plan_ranges() {
+        let SplitViewFixture {
+            world,
+            frame,
+            fields,
+            views,
+            reflections,
+        } = split_view_fixture();
+        let mut shared = FoliageTrailShared::default();
+        let mut storage = None;
+        for _ in 0..125 {
+            shared.extract_submission(
+                &world,
+                &[&frame],
+                &fields,
+                &views,
+                &reflections,
+                Some(frame.presentation_stamp()),
+            );
+            assert_eq!(shared.ring_keys.len(), 2);
+            assert_eq!(shared.interactors.len(), 256);
+            for (i, key) in shared.ring_keys.iter().enumerate() {
+                assert_eq!(shared.plans[key].interactors, i * 128..(i + 1) * 128);
+            }
+            let current = (
+                shared.active_samples.capacity(),
+                shared.ordered_views.capacity(),
+                shared.trail_fields.capacity(),
+                shared.ranked_interactors.capacity(),
+                shared.interactors.capacity(),
+                shared.interactors.as_ptr(),
+                shared.ring_keys.capacity(),
+                shared.ring_keys.as_ptr(),
+                shared.plans.capacity(),
+                shared.view_sources.capacity(),
+            );
+            if let Some(previous) = storage {
+                assert_eq!(current, previous);
+            }
+            storage = Some(current);
+        }
+        shared.extract_submission(&world, &[&frame], &[], &views, &reflections, None);
+        assert!(
+            shared.ring_keys.is_empty() && shared.interactors.is_empty() && shared.plans.is_empty()
+        );
+    }
+
+    #[test]
+    fn trail_extraction_accepts_over_64_interactors_rejects_bridges_and_isolates_views() {
+        let SplitViewFixture {
+            world,
+            frame,
+            fields,
+            views,
+            reflections,
+        } = split_view_fixture();
+        let views_vec = frame.views();
+        let field_entity = fields[0].surface.entity;
         let mut shared = FoliageTrailShared::default();
         shared.extract_submission(
             &world,
@@ -2566,7 +2697,8 @@ mod tests {
             .collect();
 
         let mut scratch = Vec::new();
-        let (rows, stats) = collect_trail_interactors(
+        let mut rows = Vec::new();
+        let stats = collect_trail_interactors(
             &samples,
             &extracted,
             RenderLayers::DEFAULT,
@@ -2576,6 +2708,7 @@ mod tests {
             [0.0, 0.0, 0.0],
             0.0,
             &mut scratch,
+            &mut rows,
         );
         assert_eq!(rows.len(), MAX_TRAIL_INTERACTORS);
         assert_eq!(stats, WorldBudgetCount3d::new(total, MAX_TRAIL_INTERACTORS));

@@ -78,7 +78,7 @@ impl GpuImageCache {
         }
         let extent = first.extent();
         if is_gl_cube_ambiguous_d2_array(extent.width, extent.height, layer_count)
-            && context.adapter().get_info().backend == wgpu::Backend::Gl
+            && self.backend == wgpu::Backend::Gl
         {
             return Err(WgpuRenderError::InvalidTarget(
                 "wgpu's OpenGL backend cannot sample single-layer or cube-compatible 2D arrays",

@@ -1407,6 +1407,7 @@ fn mip_streaming_d2_array_unused_eviction_and_budget_victims_demote_to_tail() {
     world.insert_resource(RenderMemoryBudget {
         mip_streaming: MipStreamingConfig {
             unused_evict_frames: 3,
+            max_mip_transitions_per_frame: 1,
             ..MipStreamingConfig::minimal_test()
         },
         ..RenderMemoryBudget::desktop()
@@ -1425,9 +1426,29 @@ fn mip_streaming_d2_array_unused_eviction_and_budget_victims_demote_to_tail() {
     // Cold load + promote array to mip 0 (~2.796 MiB).
     step(&mut renderer, &world);
     assert_eq!(renderer.array_resident_base_mip(&layers), Some(3));
-    renderer.submit_array_mip_demand(&layers, 0, false, 100);
+    renderer.submit_mip_demand(ImageMipDemand::new(pin_hash, 0, 1));
+    renderer.submit_array_mip_demand(&layers, 0, true, u32::MAX);
+    step(&mut renderer, &world);
+    assert_eq!(renderer.image_resident_base_mip(pin_hash), Some(3));
+    assert_eq!(renderer.array_resident_base_mip(&layers), Some(0));
+
+    // A single coarse request must not evict the newly pinned array.
+    renderer.submit_array_mip_demand(&layers, 2, false, 100);
     step(&mut renderer, &world);
     assert_eq!(renderer.array_resident_base_mip(&layers), Some(0));
+
+    // Merge the finer fractional layer request with an integer array demand.
+    // A request in the band resets the streak, then four requests at LOD 1.5 demote.
+    for (quarters, expected) in [(5, 0), (6, 0), (6, 0), (6, 0), (6, 1)] {
+        renderer.submit_array_mip_demand(&layers, 2, false, 100);
+        renderer.submit_mip_demand(ImageMipDemand::from_quarter_mips(
+            layers[1].content_hash(),
+            quarters,
+            1,
+        ));
+        step(&mut renderer, &world);
+        assert_eq!(renderer.array_resident_base_mip(&layers), Some(expected));
+    }
 
     // Stop demanding array for `unused_evict_frames` (3) frames -> demotes to tail mip 3!
     for _ in 0..3 {
@@ -1436,6 +1457,21 @@ fn mip_streaming_d2_array_unused_eviction_and_budget_victims_demote_to_tail() {
     assert_eq!(renderer.array_resident_base_mip(&layers), Some(3));
     assert!(renderer.mip_residency_stats().demotions >= 1);
 
+    // Reverse the competition under the same one-transition budget.
+    renderer.submit_mip_demand(ImageMipDemand::pinned(pin_hash));
+    renderer.submit_array_mip_demand(&layers, 0, false, u32::MAX);
+    step(&mut renderer, &world);
+    assert_eq!(renderer.image_resident_base_mip(pin_hash), Some(0));
+    assert_eq!(renderer.array_resident_base_mip(&layers), Some(3));
+    for _ in 0..3 {
+        step(&mut renderer, &world);
+    }
+    assert_eq!(renderer.image_resident_base_mip(pin_hash), Some(3));
+
+    world
+        .resource_mut::<RenderMemoryBudget>()
+        .mip_streaming
+        .max_mip_transitions_per_frame = 4;
     // Re-promote BOTH array (lower priority = 20) and single image (higher priority = 200) to mip 0,
     // then tighten sampled_image_budget_bytes to 1.6 MiB -> budget_victims must demote the array!
     renderer.submit_array_mip_demand(&layers, 0, false, 20);
