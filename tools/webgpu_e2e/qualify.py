@@ -114,7 +114,7 @@ def build_host(workspace, env):
         (project / "Cargo.toml.in").read_text(encoding="utf-8") + live_dependencies(False),
         encoding="utf-8",
     )
-    run([*CARGO, "build"], project, env)
+    run([*CARGO, "build", "--bin", "dw5_host"], project, env)
     return Path(env["CARGO_TARGET_DIR"]) / "debug" / ("dw5_host.exe" if os.name == "nt" else "dw5_host")
 
 
