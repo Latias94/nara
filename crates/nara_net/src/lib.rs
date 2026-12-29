@@ -32,7 +32,7 @@ pub use {reelback, reelback_core};
 pub mod prelude {
     pub use crate::NetError;
     #[cfg(feature = "rooms")]
-    pub use crate::drivers::FramedEndpoint;
+    pub use crate::drivers::{BulkSendStatus, FramedEndpoint};
     #[cfg(all(feature = "udp", not(target_family = "wasm")))]
     pub use crate::drivers::{NaraUdpClient, NaraUdpServer};
     #[cfg(all(feature = "webtransport", not(target_family = "wasm")))]

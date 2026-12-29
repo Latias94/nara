@@ -4,7 +4,7 @@ export function installTelemetry(scenario, baselineFrame) {
   const stats = () => Object.create(null);
   const audio = { gestures: 0, worklets: 0, audibleChunks: 0, peak: 0 };
   const live = scenario === "dw5_wt" || scenario === "dw5_ws_fallback";
-  if (live) Object.assign(audio, { bursts: 0, audibleFrames: 0, quietFrames: 0 });
+  if (live) Object.assign(audio, { bursts: 0, audibleFrames: 0, quietFrames: 0, outputFrames: 0, underrunFrames: 0 });
   const gpu = { adapters: [], submitted: 0, completed: 0, peakInFlight: 0,
     compute: stats(), computeEntries: stats(), indirect: stats() };
   const state = { ready: 0, raf: 0, collisions: 0, audio, gpu, errors: [] };
@@ -727,22 +727,47 @@ export function installTelemetry(scenario, baselineFrame) {
           const pending = new Map();
           ports.set(node.port, pending);
           node.addEventListener("processorerror", () => failure("AudioWorklet", "PCM processor failed"));
-          node.port.addEventListener("message", ({ data }) => {
-            // Count frames in the stereo buffers returned by the worklet after consumption.
-            // Allow brief zero crossings within the fixture's single 120 ms pickup sound.
-            if (live && data?.[1] instanceof Float32Array) {
-              const pcm = data[1];
-              for (let i = 0; i < pcm.length; i += 2) {
+          let underruns = 0, lastAudibleUnderruns = 0;
+          node.port.addEventListener("message", ({ data }) => observe(() => {
+            // NaraPcmSink reports [sequence, partial frame offset OR returned stereo PCM,
+            // cumulative underrun frames]. Credits precede progress for the next sequence.
+            const [sequence, value, silent] = data;
+            const returned = value instanceof Float32Array;
+            const chunk = pending.get(sequence);
+            if (live) {
+              if (!Number.isSafeInteger(silent) || silent < underruns) throw new Error("Invalid PCM underrun counter");
+              audio.rate = node.context.sampleRate;
+              const gap = silent - underruns;
+              underruns = silent;
+              audio.underrunFrames += gap;
+              audio.quietFrames += gap;
+              audio.outputFrames += gap;
+              const end = returned ? value.length / 2 : value;
+              // A drained ring can report the next sequence before it is posted.
+              if (!returned && end === 0) return;
+              const pcm = returned ? value : chunk?.pcm;
+              const start = chunk?.offset ?? 0;
+              if (!pcm || !Number.isSafeInteger(end) || end < start || end > pcm.length / 2) {
+                throw new Error("Invalid PCM progress");
+              }
+              for (let i = 2 * start; i < 2 * end; i += 2) {
                 if (Math.max(Math.abs(pcm[i]), Math.abs(pcm[i + 1])) > 0.0001) {
-                  if (!audio.audibleFrames || audio.quietFrames >= node.context.sampleRate * 0.01) audio.bursts++;
+                  // Allow zero crossings within the cue, never a worklet starvation gap.
+                  if (!audio.audibleFrames || audio.quietFrames >= audio.rate * 0.01 ||
+                      lastAudibleUnderruns !== audio.underrunFrames) audio.bursts++;
+                  lastAudibleUnderruns = audio.underrunFrames;
                   audio.audibleFrames++;
                   audio.quietFrames = 0;
                 } else audio.quietFrames++;
               }
-              audio.rate = node.context.sampleRate;
+              audio.outputFrames += end - start;
+              if (chunk) chunk.offset = end;
             }
-            if (data?.[1] instanceof Float32Array && pending.delete(data[0])) audio.audibleChunks += 1;
-          });
+            if (returned) {
+              if (chunk?.audible) audio.audibleChunks++;
+              pending.delete(sequence);
+            }
+          }));
         });
         return node;
       },
@@ -753,10 +778,11 @@ export function installTelemetry(scenario, baselineFrame) {
     if (pending && message?.[1] instanceof Float32Array) observe(() => {
       let peak = 0;
       for (const sample of message[1]) peak = Math.max(peak, Math.abs(sample));
-      if (peak > 0.0001) {
-        pending.set(message[0], peak);
-        audio.peak = Math.max(audio.peak, peak);
-      }
+      // The post transfers ownership. Keep only in-flight buffers for partial progress.
+      const audible = peak > 0.0001;
+      if (live || audible) pending.set(message[0], { audible, offset: message[2] ?? 0,
+        pcm: live ? message[1].slice() : undefined });
+      if (audible) audio.peak = Math.max(audio.peak, peak);
     });
     return native.call(this, message, ...rest);
   });

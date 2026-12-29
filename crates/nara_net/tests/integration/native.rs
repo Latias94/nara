@@ -111,6 +111,7 @@ async fn exchange(
     let mut authenticated = false;
     let mut inputs = 0;
     let mut sent = 0;
+    let mut bulk_complete = false;
     let mut ordered = false;
     let mut done = false;
     loop {
@@ -130,10 +131,14 @@ async fn exchange(
         }
         if let Some(id) = session {
             for _ in 0..if pressure { 8 } else { 1 } {
+                if bulk_complete {
+                    break;
+                }
                 match client.send_queued_chunk(id, 1) {
-                    Ok(true) => {}
-                    Ok(false) | Err(SendError::WouldBlock) => break,
-                    Err(e) => panic!("{e:?}"),
+                    Ok(BulkSendStatus::Sent) => {}
+                    Ok(BulkSendStatus::Completed) => bulk_complete = true,
+                    Err(SendError::WouldBlock) => break,
+                    other => panic!("{other:?}"),
                 }
             }
             if sent < if pressure { 16 } else { 1 } {
@@ -248,7 +253,10 @@ async fn framed_disconnect_releases_all_reservations() {
                         frame: BeforeFrame(1),
                     };
                     driver.queue_bulk(session, anchor, data.clone()).unwrap();
-                    assert!(driver.send_queued_chunk(session, 1).unwrap());
+                    assert_eq!(
+                        driver.send_queued_chunk(session, 1),
+                        Ok(BulkSendStatus::Sent)
+                    );
                     driver.flush(now);
                 }
                 TransportEvent::Message(m) => assert!(driver.receive_chunk(&m).unwrap().is_none()),

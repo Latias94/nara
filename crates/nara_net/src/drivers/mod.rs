@@ -6,7 +6,7 @@ pub mod udp;
 #[cfg(all(feature = "udp", not(target_family = "wasm")))]
 pub use udp::*;
 pub mod framed;
-pub use framed::FramedEndpoint;
+pub use framed::{BulkSendStatus, FramedEndpoint};
 #[cfg(all(
     any(feature = "ws", feature = "webtransport"),
     not(target_family = "wasm")

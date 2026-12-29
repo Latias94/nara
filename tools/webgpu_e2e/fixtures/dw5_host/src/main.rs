@@ -145,9 +145,9 @@ fn serve<D: TransportDriver>(driver: FramedEndpoint<D>) {
         }
         if sending {
             match host.send_bulk_chunk(id, 1) {
-                Ok(more) => sending = more,
-                Err(SendError::WouldBlock) => {}
-                Err(e) => panic!("bulk {e:?}"),
+                Ok(BulkSendStatus::Completed) => sending = false,
+                Ok(BulkSendStatus::Sent) | Err(SendError::WouldBlock) => {}
+                other => panic!("bulk {other:?}"),
             }
             host.flush(now);
         }

@@ -2,7 +2,7 @@
 //! cannot keep its Worker alive or address a replacement with the same inner ID.
 use nara_net::reelback_core::*;
 use std::{
-    cell::RefCell,
+    cell::{Cell, RefCell},
     rc::{Rc, Weak},
 };
 
@@ -11,20 +11,45 @@ pub(crate) trait Visible: TransportDriver {
     fn resync(&mut self) -> bool;
 }
 #[derive(Clone)]
-pub struct BrowserVisibilityHandle(Weak<RefCell<dyn Visible>>);
+pub struct BrowserVisibilityHandle {
+    driver: Weak<RefCell<dyn Visible>>,
+    cycle: Rc<Cell<Cycle>>,
+}
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum Cycle {
+    Hidden,
+    Visible,
+    Delivered,
+}
 impl BrowserVisibilityHandle {
     pub fn is_active(&self) -> bool {
-        self.0.strong_count() != 0
+        self.driver.strong_count() != 0
     }
     pub fn set_visibility(&self, hidden: bool, now: Timestamp) {
-        if let Some(driver) = self.0.upgrade() {
+        if let Some(driver) = self.driver.upgrade() {
+            if hidden {
+                // A late notice may still be queued if the host stopped polling
+                // after delivery. Do not carry it into the next short cycle.
+                if self.cycle.replace(Cycle::Hidden) == Cycle::Delivered {
+                    driver.borrow_mut().resync();
+                }
+            } else if self.cycle.get() == Cycle::Hidden {
+                self.cycle.set(Cycle::Visible);
+            }
             driver.borrow_mut().visibility(hidden, now);
         }
     }
     pub fn take_foreground_resync_needed(&self) -> bool {
-        self.0
-            .upgrade()
-            .is_some_and(|driver| driver.borrow_mut().resync())
+        // Always drain late Worker signals while visible, even after a threshold receipt.
+        if self.cycle.get() == Cycle::Hidden
+            || !self
+                .driver
+                .upgrade()
+                .is_some_and(|d| d.borrow_mut().resync())
+        {
+            return false;
+        }
+        self.cycle.replace(Cycle::Delivered) != Cycle::Delivered
     }
 }
 #[derive(Default)]
@@ -60,7 +85,10 @@ impl BrowserVisibility {
     }
     pub(crate) fn bind(&self, driver: impl Visible + 'static) -> Box<dyn TransportDriver> {
         let driver: Rc<RefCell<dyn Visible>> = Rc::new(RefCell::new(driver));
-        let handle = BrowserVisibilityHandle(Rc::downgrade(&driver));
+        let handle = BrowserVisibilityHandle {
+            driver: Rc::downgrade(&driver),
+            cycle: Rc::new(Cell::new(Cycle::Visible)),
+        };
         let mut page = self.0.borrow_mut();
         if let Some(since) = page.hidden_since {
             handle.set_visibility(true, since);
@@ -103,7 +131,6 @@ impl TransportDriver for Attempt {
 mod tests {
     use super::*;
     use nara_net::drivers::FramedEndpoint;
-    use std::cell::Cell;
 
     impl Visible for InMemoryClientDriver {
         fn visibility(&mut self, hidden: bool, _: Timestamp) {
@@ -114,7 +141,43 @@ mod tests {
             .unwrap();
         }
         fn resync(&mut self) -> bool {
-            true
+            poll(self, 0)
+                .iter()
+                .any(|event| matches!(event, TransportEvent::Message(_)))
+        }
+    }
+    #[test]
+    fn foreground_receipt_groups_threshold_and_late_worker_ticks() {
+        let mut server =
+            InMemoryServerDriver::new(Default::default(), SequentialAuthHook::default());
+        let page = BrowserVisibility::default();
+        let client = server.connect_local_client(vec![]);
+        let id = client.session_id();
+        let _driver = page.bind(client);
+        poll(&mut server, 0);
+        let mut notify = || {
+            server
+                .try_send(id, OutboundMessage::reliable_ordered(vec![1]))
+                .unwrap();
+            server.flush(Timestamp::ZERO);
+        };
+        let handle = page.active().unwrap();
+        for threshold in [true, false, true] {
+            handle.set_visibility(true, Timestamp(0));
+            page.set_visibility(false, Timestamp(if threshold { 1000 } else { 1 }));
+            if threshold {
+                notify();
+            }
+            assert_eq!(handle.take_foreground_resync_needed(), threshold);
+            assert!(!page.take_foreground_resync_needed());
+            // HiddenCoalesced arrives after the visibility handler returned.
+            notify();
+            assert_eq!(page.take_foreground_resync_needed(), !threshold);
+            handle.set_visibility(false, Timestamp(2000));
+            notify();
+            assert!(!handle.take_foreground_resync_needed());
+            // No intervening take before the next hidden transition.
+            notify();
         }
     }
     fn poll(driver: &mut impl TransportDriver, ms: u64) -> Vec<TransportEvent> {
@@ -198,7 +261,7 @@ mod tests {
         old.set_visibility(false, Timestamp(7000));
         let current = page.active().unwrap();
         page.set_visibility(true, Timestamp(8000));
-        assert!(page.take_foreground_resync_needed());
+        assert!(!page.take_foreground_resync_needed());
         endpoint.flush(Timestamp(8000));
         assert!(
             matches!(poll(&mut ws,8).as_slice(),[TransportEvent::Message(m)] if m.payload==[1])
@@ -260,7 +323,10 @@ mod tests {
         assert_ne!(second, first);
         assert!(endpoint.queue_bulk(first, anchor, bytes.clone()).is_err());
         endpoint.queue_bulk(second, anchor, bytes).unwrap();
-        assert!(endpoint.send_queued_chunk(second, 42).unwrap());
+        assert_eq!(
+            endpoint.send_queued_chunk(second, 42),
+            Ok(nara_net::drivers::BulkSendStatus::Completed)
+        );
         assert!(
             matches!(poll(&mut servers[1],4).as_slice(),[TransportEvent::Message(m)] if m.session==inner && m.lane==Lane::ReliableBulk)
         );

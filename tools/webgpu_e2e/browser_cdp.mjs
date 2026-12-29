@@ -235,7 +235,7 @@ function launch(executable, profile, overrides, stderrFile) {
     return false;
   };
   const exitedWithinGracePeriod = () =>
-    deadline(exited, 1500, "graceful browser exit").then(() => true, windowsPidExited);
+    deadline(exited, 10_000, "graceful browser exit").then(() => true, windowsPidExited);
   const raw = stderrFile && createWriteStream(stderrFile, { flags: "wx" });
   const rawFinished = raw && finished(raw).then(() => null, (error) => error);
   if (raw) child.stderr.pipe(raw);
@@ -264,7 +264,7 @@ function launch(executable, profile, overrides, stderrFile) {
     }).filter((item) => Number.isInteger(item.pid) && item.pid > 0 && item.name);
   };
   const reapWindowsDescendants = async () => {
-    if (!windows || !windowsDescendants.length) return;
+    if (!windows) return;
     const specs = windowsDescendants.map((item) => `${item.pid}:${item.name}`).join(",");
     const reaper = spawn(
       "powershell.exe",
@@ -272,9 +272,9 @@ function launch(executable, profile, overrides, stderrFile) {
         "-NoProfile",
         "-NonInteractive",
         "-Command",
-        "foreach($pair in ($env:NARA_E2E_DESCENDANTS -split ',')){ $parts=$pair -split ':',2; if($parts.Count -eq 2){ $pidNum=[int]$parts[0]; $want=$parts[1]; $p=Get-CimInstance Win32_Process -Filter \"ProcessId=$pidNum\" -ErrorAction SilentlyContinue; if($p -and $p.Name -eq $want){ Stop-Process -Id $pidNum -Force -ErrorAction SilentlyContinue } } }",
+        "$wantDir=$env:NARA_E2E_PROFILE_DIR; $byId=@{}; foreach($pair in ($env:NARA_E2E_DESCENDANTS -split ',')){ $parts=$pair -split ':',2; if($parts.Count -eq 2){ $byId[[int]$parts[0]]=$parts[1] } }; foreach($p in (Get-CimInstance Win32_Process | Select-Object ProcessId,Name,CommandLine)){ $id=[int]$p.ProcessId; $hit=($byId.ContainsKey($id) -and $p.Name -eq $byId[$id]) -or ($wantDir -and $p.CommandLine -and $p.CommandLine.IndexOf($wantDir, [System.StringComparison]::OrdinalIgnoreCase) -ge 0); if($hit){ Stop-Process -Id $id -Force -ErrorAction SilentlyContinue } }",
       ],
-      { windowsHide: true, stdio: "ignore", env: { ...process.env, NARA_E2E_DESCENDANTS: specs } },
+      { windowsHide: true, stdio: "ignore", env: { ...process.env, NARA_E2E_DESCENDANTS: specs, NARA_E2E_PROFILE_DIR: profile } },
     );
     await deadline(once(reaper, "exit"), 4000, "reap browser descendants").catch(() => {});
     if (reaper.pid && reaper.exitCode === null && reaper.signalCode === null) reaper.kill();
@@ -301,11 +301,18 @@ function launch(executable, profile, overrides, stderrFile) {
       const firstLineEnd = stderr.indexOf("\n");
       return firstLineEnd < 0 ? "" : stderr.slice(firstLineEnd + 1);
     },
-    async stop(browser) {
+    async stop(browser, pageTargetId) {
       try {
         await captureWindowsDescendants();
         if (browser) {
-          await deadline(browser.call("Browser.close"), 1500, "Browser.close").catch(() => {});
+          if (pageTargetId) {
+            await deadline(
+              browser.call("Target.closeTarget", { targetId: pageTargetId }),
+              2000,
+              "Target.closeTarget",
+            ).catch(() => {});
+          }
+          await deadline(browser.call("Browser.close"), 5000, "Browser.close").catch(() => {});
           browser.close();
         }
         if (await exitedWithinGracePeriod()) return;
@@ -367,7 +374,6 @@ function handleEvent(report, origin, { method, params, sessionId }, allowed) {
     const url = params.request?.url ?? params.url;
     networkRequestUrls.push(url);
     if (isExternalRequest(url, origin, allowed)) externalRequests.push(url);
-    if (allowed?.has(url)) report.transports.push(new URL(url).protocol === "ws:" ? "WS" : "WT");
   } else if (method === "Network.loadingFailed") {
     errors.push({ source: "network", type: params.type, message: params.errorText });
   } else if (method === "Runtime.consoleAPICalled" && ["error", "assert"].includes(params.type)) {
@@ -612,7 +618,7 @@ async function run(args) {
     errors: [], requests: [], networkRequestUrls: [], externalRequests: [] };
   if (wave11) report.wave11 = { schemaVersion: WAVE11_REPORT_VERSION };
   const reportFile = path.resolve(args.report ?? args.screenshot.replace(/\.png$/i, ".json"));
-  let scratch, profile, server, child, browser, page, failure, host, config, allowed;
+  let scratch, profile, server, child, browser, page, pageTargetId, failure, host, config, allowed;
   const cleanupErrors = [];
   const cleanup = async (step, operation) => {
     try { await operation(); }
@@ -646,12 +652,13 @@ async function run(args) {
       host = startHost(args, report, deadline);
       config = await host.ready;
       allowed = endpoints(args.scenario, config.url);
-      report.workers = { attached: 0, detached: 0, console: 0 };
+      report.workers = { attached: 0, detached: 0, console: 0, sessions: Object.create(null) };
     }
-    const workerSessions = new Set();
-    page = await connect(tabs.find(({ type }) => type === "page").webSocketDebuggerUrl,
+    const pageTarget = tabs.find(({ type }) => type === "page");
+    pageTargetId = pageTarget?.id;
+    page = await connect(pageTarget.webSocketDebuggerUrl,
       (event) => {
-        if (config) workerEvents(page, report, event, workerSessions);
+        if (config) workerEvents(page, report, event, allowed);
         handleEvent(report, origin, event, allowed);
       });
     if (config) {
@@ -677,7 +684,7 @@ async function run(args) {
     try {
       if (host) await cleanup("Stop native host", () => host.stop());
       await cleanup("Close page CDP", () => page?.close());
-      await cleanup("Stop browser", () => child?.stop(browser));
+      await cleanup("Stop browser", () => child?.stop(browser, pageTargetId));
       if (server) {
         server.close();
         server.closeAllConnections();
@@ -685,19 +692,19 @@ async function run(args) {
       if (profile) await cleanup("Remove browser profile", async () => {
         const resolved = await realpath(profile);
         if (path.dirname(resolved) !== scratch) throw new Error("Browser profile escaped scratch directory");
-        const removeEnd = performance.now() + 15_000;
-        let reapedWindowsHelpers = false;
+        const removeEnd = performance.now() + 20_000;
+        let reapAttempts = 0;
         while (true) {
           try {
             await deadline(rm(resolved, { recursive: true, force: true }), 5000, "browser profile removal");
             return;
           } catch (error) {
             if (!isTransientProfileRemovalError(error.code) || performance.now() >= removeEnd) throw error;
-            if (process.platform === "win32" && !reapedWindowsHelpers) {
-              reapedWindowsHelpers = true;
+            if (process.platform === "win32" && reapAttempts < 3) {
+              reapAttempts++;
               await child?.reapWindowsDescendants?.();
             }
-            await sleep(250);
+            await sleep(300);
           }
         }
       });
