@@ -898,8 +898,8 @@ impl QueuedProposal {
             }
         }
         let mut writes = operations::lower(session, &ops).map_err(Block::invalid)?;
-        let converged = if drifted.is_empty() {
-            BTreeSet::new()
+        let skipped = if drifted.is_empty() {
+            BTreeMap::new()
         } else {
             let Some(base) = &self.base else {
                 return Err(Block::new(
@@ -940,12 +940,16 @@ impl QueuedProposal {
         let mut commands: Vec<_> = writes
             .into_iter()
             .enumerate()
-            .filter_map(|(index, (_, command))| (!converged.contains(&index)).then_some(command))
+            .filter_map(|(index, (_, command))| (!skipped.contains_key(&index)).then_some(command))
             .collect();
         if !deletions.is_empty() {
             commands.push(EditorCommand::Delete(deletions.into_iter().collect()));
         }
-        let fully_converged = commands.is_empty() && !converged.is_empty();
+        let fully_converged = commands.is_empty()
+            && !skipped.is_empty()
+            && skipped
+                .values()
+                .all(|reason| *reason == merge::SkippedWrite::AlreadySatisfied);
         Ok((
             EditorCommand::Batch(commands),
             !drifted.is_empty(),

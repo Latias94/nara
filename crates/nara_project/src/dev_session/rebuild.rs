@@ -43,20 +43,30 @@ pub struct CandidateRebuildCoordinator {
 }
 impl CandidateRebuildCoordinator {
     /// Always stage A as well. Running Cargo's original executable locks the next Windows link.
-    pub fn start(mut spec: DevSessionSpec, spool: EventSpool) -> Result<Self, DevSessionError> {
-        let root = staging::root(&spec.working_dir)?;
-        let generation = staging::next(&root)?;
+    pub fn start(spec: DevSessionSpec, spool: EventSpool) -> Result<Self, DevSessionError> {
+        Self::start_cancellable(spec, spool, || false)
+    }
+    pub fn start_cancellable(
+        mut spec: DevSessionSpec,
+        spool: EventSpool,
+        cancel: impl Fn() -> bool,
+    ) -> Result<Self, DevSessionError> {
+        if cancel() {
+            return Err(DevSessionError::Cancelled);
+        }
+        let deadline = super::deadline_after(spec.startup_timeout)?;
+        let (root, generation, slot) = staging::stage(&spec.working_dir, 1, &spec.executable)?;
         staging::prune(&root, generation);
-        let slot = staging::stage(&root, generation, &spec.executable)?;
         spec.executable = slot.path.clone();
         let active = (|| -> Result<_, DevSessionError> {
+            if cancel() {
+                return Err(DevSessionError::Cancelled);
+            }
             #[cfg(windows)]
             staging::check_image(&spec.executable)?;
             let mut pending = DevSession::spawn_process(spec.clone())?;
             pending.0.generation = Some(slot);
-            let mut active = pending.wait_ready(spec.startup_timeout)?;
-            active.acquire_mutation_lease("nara-cli")?;
-            Ok(active)
+            pending.acquire_until("nara-cli", deadline, cancel)
         })();
         let active = match active {
             Ok(a) => a,
@@ -92,7 +102,10 @@ impl CandidateRebuildCoordinator {
         } = self;
         let result = active.stop();
         drop(active);
-        staging::remove(&staging::root(&spec.working_dir)?, generation);
+        // The executable retains the canonical spelling established at reservation.
+        if let Some(root) = spec.executable.parent().and_then(Path::parent) {
+            staging::remove(root, generation);
+        }
         result.map(drop)
     }
     /// The compiler owns no live process handle. Its diagnostics survive every failure path.
@@ -115,43 +128,45 @@ impl CandidateRebuildCoordinator {
         let mut active_epoch = None;
         let mut staged = None;
         let mut target_tick = request.target_tick.unwrap_or_default();
-        let mut cancelled = false;
+        // All launch, replay and cutover stages observe the same latched cancellation.
+        let cancelled = std::cell::Cell::new(false);
+        let cancellation = std::cell::RefCell::new(stop);
         let mut stop = || {
-            cancelled |= stop();
-            cancelled
+            if !cancelled.get() && cancellation.borrow_mut()() {
+                cancelled.set(true);
+            }
+            cancelled.get()
         };
-        let check = |stop: &mut dyn FnMut() -> bool| {
-            if stop() {
+        let check = |cancelled: bool| {
+            if cancelled {
                 Err("rebuild cancelled".to_string())
             } else {
                 Ok(())
             }
         };
         let result = (|| {
-            let (dir, stamp, next) =
-                attempt.run(Stage::Prepare, || -> Result<_, DevSessionError> {
-                    if stop() {
-                        return Err(DevSessionError::Cancelled);
-                    }
-                    let stamp = self.active.observe_state()?.stamp;
-                    target_tick = request.target_tick.unwrap_or(stamp.fixed_tick);
-                    request
-                        .replay
-                        .validate_target(target_tick)
-                        .map_err(|e| DevSessionError::InvalidSpec(e.to_string()))?;
-                    let dir = staging::root(&self.spec.working_dir)?;
-                    let next = staging::next(&dir)?;
-                    Ok((dir, stamp, next))
-                })?;
-            // A scanner can temporarily hold a failed slot open on Windows.
-            attempt.generation = attempt.generation.max(next);
+            let stamp = attempt.run(Stage::Prepare, || -> Result<_, DevSessionError> {
+                if stop() {
+                    return Err(DevSessionError::Cancelled);
+                }
+                let stamp = self.active.observe_state_cancellable(stop)?.stamp;
+                target_tick = request.target_tick.unwrap_or(stamp.fixed_tick);
+                request
+                    .replay
+                    .validate_target(target_tick)
+                    .map_err(|e| DevSessionError::InvalidSpec(e.to_string()))?;
+                Ok(stamp)
+            })?;
             attempt.stamp.session_epoch = Some(stamp.session_epoch);
             attempt.stamp.fixed_tick = Some(stamp.fixed_tick);
-            check(&mut stop)?;
+            check(stop())?;
             let source = attempt.run(Stage::Compile, || compile(&mut diagnostics))?;
-            let n = attempt.generation;
-            check(&mut stop)?;
-            let slot = attempt.run(Stage::StageBinary, || staging::stage(&dir, n, &source))?;
+            check(stop())?;
+            let minimum = attempt.generation;
+            let (dir, n, slot) = attempt.run(Stage::StageBinary, || {
+                staging::stage(&self.spec.working_dir, minimum, &source)
+            })?;
+            attempt.generation = n;
             let path = slot.path.clone();
             staged = Some(dir.clone());
             candidate_binary = Some(format!(
@@ -163,8 +178,9 @@ impl CandidateRebuildCoordinator {
             let mut spec = self.spec.clone();
             spec.executable = path.clone();
             spec.launch.initially_paused = true;
-            check(&mut stop)?;
-            let timeout = spec.startup_timeout;
+            check(stop())?;
+            let deadline =
+                super::deadline_after(spec.startup_timeout).map_err(|e| e.to_string())?;
             let pending = attempt.run(Stage::LaunchCandidate, || {
                 #[cfg(windows)]
                 staging::check_image(&spec.executable)?;
@@ -172,13 +188,12 @@ impl CandidateRebuildCoordinator {
                 pending.0.generation = Some(slot);
                 Ok::<_, DevSessionError>(pending)
             })?;
-            check(&mut stop)?;
+            check(stop())?;
             let (mut candidate, epoch) =
                 attempt.run(Stage::HandshakeReady, || -> Result<_, DevSessionError> {
-                    let mut candidate = pending.wait_ready_cancellable(timeout, &mut stop)?;
-                    candidate.acquire_mutation_lease("nara-cli")?;
-                    let ready = candidate.readiness()?;
-                    let start = candidate.observe_state()?.stamp;
+                    let mut candidate = pending.acquire_until("nara-cli", deadline, stop)?;
+                    let ready = candidate.readiness_until(deadline, stop)?;
+                    let start = candidate.observe_state_until(deadline, stop)?.stamp;
                     if !ready.is_ready()
                         || !start.paused
                         || start.fixed_tick != 0
@@ -190,7 +205,7 @@ impl CandidateRebuildCoordinator {
                     }
                     Ok((candidate, start.session_epoch))
                 })?;
-            check(&mut stop)?;
+            check(stop())?;
             let caught = attempt.run(Stage::ReplayCatchup, || {
                 request.replay.catch_up(
                     &mut candidate,
@@ -200,7 +215,7 @@ impl CandidateRebuildCoordinator {
                     &mut stop,
                 )
             })?;
-            check(&mut stop)?;
+            check(stop())?;
             let (receipt, mut previous) =
                 attempt.run(Stage::Cutover, || -> Result<_, String> {
                     let receipt = caught
@@ -209,7 +224,7 @@ impl CandidateRebuildCoordinator {
                     if let Some(exit) = candidate.poll_exit().map_err(|e| e.to_string())? {
                         return Err(format!("candidate exited {exit}"));
                     }
-                    check(&mut stop)?;
+                    check(stop())?;
                     let previous = std::mem::replace(&mut self.active, candidate);
                     self.spec.executable = path;
                     self.generation = n;
@@ -235,19 +250,30 @@ impl CandidateRebuildCoordinator {
                 if let Some(dir) = staged {
                     staging::remove(&dir, attempt.generation)
                 }
-                let live = match self.active.poll_exit() {
-                    Ok(None) => self.active.observe_state().ok().map(|o| o.stamp),
-                    _ => None,
+                let still_running = matches!(self.active.poll_exit(), Ok(None));
+                let live = if still_running && !stop() {
+                    self.active
+                        .observe_state_cancellable(stop)
+                        .ok()
+                        .map(|o| o.stamp)
+                } else {
+                    None
                 };
-                active_epoch = live.map(|stamp| stamp.session_epoch.to_string());
-                attempt.stamp.fixed_tick = live.map(|stamp| stamp.fixed_tick);
+                active_epoch = live
+                    .map(|stamp| stamp.session_epoch)
+                    .or(attempt.stamp.session_epoch.filter(|_| still_running))
+                    .map(|e| e.to_string());
+                if !still_running {
+                    attempt.stamp.fixed_tick = None;
+                }
                 if let Some(stamp) = live {
+                    attempt.stamp.fixed_tick = Some(stamp.fixed_tick);
                     attempt
                         .stamp
                         .session_epoch
                         .get_or_insert(stamp.session_epoch);
                 }
-                let status = if live.is_none() {
+                let status = if !still_running || (live.is_none() && !stop()) {
                     Status::FailedPreviousExited
                 } else if stop() {
                     Status::Cancelled

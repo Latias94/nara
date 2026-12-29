@@ -1,4 +1,4 @@
-use std::sync::Arc;
+use std::{collections::BTreeSet, sync::Arc};
 
 use nara_reflect::Schema;
 use nara_scene::spatial::Transform;
@@ -16,6 +16,29 @@ pub(super) enum WriteScope {
     Xy(LiveEntityAddress),
 }
 impl WriteScope {
+    pub(super) fn target(&self) -> LiveEntityAddress {
+        match self {
+            Self::Field(field) => field.target,
+            Self::Xy(target) => *target,
+        }
+    }
+
+    // Only aggregates whose complete set of leaves is known may be cleared
+    // by a union of successful writes.
+    fn axes(&self) -> Option<&'static [&'static str]> {
+        use nara_reflect::ComponentFieldPathSegment::Field;
+        match self {
+            Self::Xy(_) => Some(&["x", "y"]),
+            Self::Field(field)
+                if field.component.as_str() == Transform::COMPONENT_ID
+                    && matches!(field.path.segments(), [Field(name)] if name == "translation") =>
+            {
+                Some(&["x", "y", "z"])
+            }
+            _ => None,
+        }
+    }
+
     fn xy_member(target: LiveEntityAddress, field: &LiveFieldAddress) -> bool {
         use nara_reflect::ComponentFieldPathSegment::Field;
         field.target == target
@@ -26,7 +49,8 @@ impl WriteScope {
     fn xy_parent(target: LiveEntityAddress, field: &LiveFieldAddress) -> bool {
         field.target == target
             && field.component.as_str() == Transform::COMPONENT_ID
-            && (field.path.is_empty() || field.path.top_level_field() == Some("translation"))
+            && (field.path.is_empty()
+                || (field.is_translation() && field.path.segments().len() == 1))
     }
 
     fn covers(&self, other: &Self) -> bool {
@@ -78,7 +102,68 @@ struct PendingBatch {
     submission: u64,
 }
 
+// Keep all overlapping scopes together. Dropping a partial bucket could
+// resurrect an older rejection after losing the success that masked it.
+#[derive(Debug)]
+pub(super) struct ScopeHistory<T> {
+    records: BTreeMap<LiveEntityAddress, Vec<T>>,
+    count: usize,
+}
+
+impl<T> Default for ScopeHistory<T> {
+    fn default() -> Self {
+        Self {
+            records: BTreeMap::new(),
+            count: 0,
+        }
+    }
+}
+
+impl<T> ScopeHistory<T> {
+    pub(super) fn for_target(&self, target: LiveEntityAddress) -> &[T] {
+        self.records.get(&target).map_or(&[], Vec::as_slice)
+    }
+
+    pub(super) fn update(&mut self, target: LiveEntityAddress, edit: impl FnOnce(&mut Vec<T>)) {
+        let bucket = self.records.entry(target).or_default();
+        self.count -= bucket.len();
+        edit(bucket);
+        self.count += bucket.len();
+        if bucket.is_empty() {
+            self.records.remove(&target);
+        }
+    }
+
+    fn compact(&mut self, pinned: &BTreeSet<LiveEntityAddress>, age: impl Fn(&T) -> Option<u64>) {
+        if self.count <= MAX_WRITE_RECORDS {
+            return;
+        }
+        // The budget applies to replaceable history. Failures and overlapping
+        // pending writes own their evidence until superseded or reconciled.
+        let mut candidates = Vec::new();
+        for (&target, records) in &self.records {
+            if pinned.contains(&target) {
+                continue;
+            }
+            let newest = records
+                .iter()
+                .try_fold(0, |last: u64, entry| Some(last.max(age(entry)?)));
+            if let Some(newest) = newest {
+                candidates.push((newest, target));
+            }
+        }
+        candidates.sort_unstable();
+        for (_, target) in candidates {
+            if self.count <= MAX_WRITE_RECORDS * 3 / 4 {
+                break;
+            }
+            self.count -= self.records.remove(&target).expect("unique target").len();
+        }
+    }
+}
+
 struct Outcome {
+    tentative: Option<OperationKey>,
     scope: WriteScope,
     order: CausalOrder,
     rejected: bool,
@@ -95,7 +180,7 @@ pub(in crate::play) struct PendingWrites {
     // watermark. Preserve the original order for resubmission of the same key.
     unrecorded: VecDeque<(OperationKey, u64)>,
     // Successes are retained even when there has never been a rejection.
-    outcomes: VecDeque<Outcome>,
+    outcomes: ScopeHistory<Outcome>,
 }
 
 /// Receipt state is independent of the last sampled field value.
@@ -174,10 +259,11 @@ impl PendingWrites {
     }
 
     fn rejected(&self, field: &LiveFieldAddress) -> bool {
+        let outcomes = self.outcomes.for_target(field.target);
         let field = WriteScope::Field(field.clone());
         // For an enclosing Inspector row, any unmasked descendant failure
         // matters. A successful leaf cannot clear its siblings.
-        self.outcomes
+        outcomes
             .iter()
             .filter(|entry| entry.rejected)
             .any(|failure| {
@@ -189,16 +275,16 @@ impl PendingWrites {
                     return false;
                 };
                 let cleared = |scope: &WriteScope| {
-                    self.outcomes.iter().any(|success| {
+                    outcomes.iter().any(|success| {
                         !success.rejected
                             && success.scope.covers(scope)
                             && success.order.newer_than(failure.order)
                     })
                 };
-                match overlap {
-                    WriteScope::Xy(target) => ["x", "y"].iter().any(|axis| {
+                match overlap.axes() {
+                    Some(axes) => axes.iter().any(|axis| {
                         !cleared(&WriteScope::Field(LiveFieldAddress {
-                            target: *target,
+                            target: overlap.target(),
                             component: ComponentTypeId::new(Transform::COMPONENT_ID),
                             path: ComponentFieldPath::from_fields(["translation", axis]),
                         }))
@@ -208,26 +294,36 @@ impl PendingWrites {
             })
     }
 
-    fn record_outcome(&mut self, effect: &WriteEffect, rejected: bool, order: CausalOrder) {
+    fn record_outcome(
+        &mut self,
+        effect: &WriteEffect,
+        rejected: bool,
+        order: CausalOrder,
+        tentative: Option<OperationKey>,
+    ) {
         let mut update = |scope: WriteScope| {
-            // Keep unstamped evidence separate: a transport rejection cannot
-            // replace a runtime watermark. Compare the two only at query time.
-            let same_clock = |prior: &Outcome| prior.order.stamp.is_some() == order.stamp.is_some();
-            if self.outcomes.iter().any(|prior| {
-                same_clock(prior) && prior.scope.covers(&scope) && !order.newer_than(prior.order)
-            }) {
-                return;
-            }
-            self.outcomes.retain(|prior| {
-                !(same_clock(prior) && scope.covers(&prior.scope) && order.newer_than(prior.order))
-            });
-            if self.outcomes.len() == MAX_WRITE_RECORDS {
-                self.outcomes.pop_front();
-            }
-            self.outcomes.push_back(Outcome {
-                scope,
-                order,
-                rejected,
+            self.outcomes.update(scope.target(), |records| {
+                // A revocable bridge failure only replaces its own attempt.
+                // Runtime watermarks compare by stamp, then submission/index.
+                if records.iter().any(|prior| {
+                    prior.tentative.is_none()
+                        && prior.scope.covers(&scope)
+                        && !order.newer_than(prior.order)
+                }) {
+                    return;
+                }
+                records.retain(|prior| {
+                    if let Some(key) = tentative {
+                        return prior.tentative != Some(key) || prior.order.index != order.index;
+                    }
+                    !(scope.covers(&prior.scope) && order.newer_than(prior.order))
+                });
+                records.push(Outcome {
+                    tentative,
+                    scope,
+                    order,
+                    rejected,
+                });
             });
         };
         match effect {
@@ -260,6 +356,7 @@ impl PendingWrites {
                         submission: batch.submission,
                         index: index as u32,
                     },
+                    Some(key),
                 );
             }
         }
@@ -276,8 +373,20 @@ impl PendingWrites {
         let batch = self.batches.remove(&key).expect("validated batch");
         // A recorded retry supersedes the whole provisional batch rejection,
         // even for operations in the unattempted suffix.
-        self.outcomes
-            .retain(|prior| prior.order.submission != batch.submission);
+        for effect in batch.effects.iter() {
+            for &target in effect.targets() {
+                if self
+                    .outcomes
+                    .for_target(target)
+                    .iter()
+                    .any(|prior| prior.tentative == Some(key))
+                {
+                    self.outcomes.update(target, |entries| {
+                        entries.retain(|prior| prior.tentative != Some(key))
+                    });
+                }
+            }
+        }
         let last = self.settled.entry(key.caller_id).or_default();
         *last = (*last).max(key.op_id);
         let order = |index| CausalOrder {
@@ -292,7 +401,7 @@ impl PendingWrites {
             .enumerate()
         {
             let order = order(index as u32);
-            self.record_outcome(effect, false, order);
+            self.record_outcome(effect, false, order, None);
             effect.apply(order, cache);
         }
         // The suffix was never attempted. Only the failing operation was rejected.
@@ -301,7 +410,26 @@ impl PendingWrites {
                 &batch.effects[failed.index as usize],
                 true,
                 order(failed.index),
+                None,
             );
+        }
+        // Pin complete entity histories across every outstanding lookup, even
+        // when a packed write and a leaf write use different scope shapes.
+        if self.outcomes.count > MAX_WRITE_RECORDS || cache.invalidations.count > MAX_WRITE_RECORDS
+        {
+            let pinned = self
+                .batches
+                .values()
+                .flat_map(|batch| batch.effects.iter())
+                .flat_map(WriteEffect::targets)
+                .copied()
+                .collect();
+            self.outcomes.compact(&pinned, |entry| {
+                (!entry.rejected).then_some(entry.order.submission)
+            });
+            cache
+                .invalidations
+                .compact(&pinned, |(_, order)| Some(order.submission));
         }
     }
 }
@@ -379,6 +507,13 @@ fn covers(parent: &LiveFieldAddress, child: &LiveFieldAddress) -> bool {
 }
 
 impl WriteEffect {
+    fn targets(&self) -> &[LiveEntityAddress] {
+        match self {
+            Self::Field { affected, .. } => std::slice::from_ref(&affected.target),
+            Self::Component { targets, .. } | Self::TranslationXy { targets } => targets,
+        }
+    }
+
     fn affects(&self, field: &LiveFieldAddress) -> bool {
         match self {
             Self::Field { affected, .. } => super::review::fields_intersect(affected, field),
@@ -459,6 +594,7 @@ mod tests {
                 submission,
                 index: 0,
             },
+            None,
         );
     }
 
@@ -686,7 +822,14 @@ mod tests {
         assert!(!writes.rejected(&field(c, "scale")));
         assert!(writes.rejected(&field(c, "translation")));
         outcome(&mut writes, &batch(vec![c, a]), false);
-        assert!(writes.outcomes.iter().all(|outcome| !outcome.rejected));
+        assert!(
+            writes
+                .outcomes
+                .records
+                .values()
+                .flatten()
+                .all(|outcome| !outcome.rejected)
+        );
     }
 
     #[test]
@@ -716,7 +859,7 @@ mod tests {
         let mut writes = PendingWrites::default();
         writes.remember(&batch);
         writes.reject_batch(batch.key());
-        assert_eq!(writes.outcomes.len(), 4096);
+        assert_eq!(writes.outcomes.count, 4096);
         assert!(writes.rejected(&field(target(1), "translation.x")));
         assert!(!writes.rejected(&field(target(1), "translation.z")));
         batch.effects[0].apply(
@@ -729,7 +872,7 @@ mod tests {
             ),
             &mut cache,
         );
-        assert_eq!(cache.invalidations.len(), 4096);
+        assert_eq!(cache.invalidations.count, 4096);
         cache.record(sample);
         assert_eq!(cache.samples.len(), 1);
         let z = &cache.samples[0].0;
@@ -927,5 +1070,72 @@ mod tests {
         assert!(writes.rejected(&field(target(1), "translation.x")));
         assert!(!writes.rejected(&field(target(1), "translation.z")));
         assert!(writes.rejected(&field(target(1), "translation")));
+    }
+
+    #[test]
+    fn late_lookup_cannot_resurrect_scale_after_eight_maximum_packed_batches() {
+        let mut writes = PendingWrites::default();
+        let mut cache = LiveSampleCache::default();
+        let old = submit(2, 1, &["scale.x"], 9.);
+        writes.remember(&old);
+        let full = packed(LiveWriteOp::WriteTransforms {
+            targets: vec![target(1)],
+            values: vec![1., 2., 3., 0., 0., 0., 1., 2., 3., 4.],
+        });
+        writes.remember(&full);
+        writes.reconcile(receipt(&full, 2, None), &mut cache);
+        for i in 0..8u16 {
+            let start = i * 4096 + 2;
+            let mut other = packed(LiveWriteOp::WriteTransformsXy {
+                targets: (start..start + 4096).map(target).collect(),
+                values: [1., 2.].repeat(4096),
+            });
+            other.key.op_id = u64::from(i) + 2;
+            writes.remember(&other);
+            writes.reconcile(receipt(&other, 3, None), &mut cache);
+        }
+        let scale = field(target(1), "scale.x");
+        assert!(!writes.outcomes.for_target(scale.target).is_empty());
+        assert!(writes.outcomes.count <= MAX_WRITE_RECORDS);
+        assert!(cache.invalidations.count <= MAX_WRITE_RECORDS);
+        writes.reconcile(receipt(&old, 1, None), &mut cache);
+        assert!(cache.samples.is_empty());
+        assert!(!writes.rejected(&scale));
+    }
+
+    #[test]
+    fn official_retry_preserves_an_earlier_tentative_suffix_failure() {
+        let mut writes = PendingWrites::default();
+        let mut cache = LiveSampleCache::default();
+        let a = submit(1, 1, &["translation.y"], 1.);
+        let b = submit(2, 1, &["translation.x", "translation.y"], 2.);
+        for batch in [&a, &b, &b] {
+            writes.remember(batch);
+            writes.reject_batch(batch.key());
+        }
+        writes.remember(&b);
+        writes.reconcile(receipt(&b, 1, Some(0)), &mut cache);
+        let y = field(target(1), "translation.y");
+        assert!(writes.rejected(&y));
+        writes.remember(&a);
+        writes.reconcile(receipt(&a, 2, None), &mut cache);
+        assert!(!writes.rejected(&y));
+        assert!(writes.rejected(&field(target(1), "translation.x")));
+    }
+
+    #[test]
+    fn packed_xy_and_z_clear_a_parent_translation_rejection_in_either_order() {
+        for paths in [["xy", "translation.z"], ["translation.z", "xy"]] {
+            let mut writes = PendingWrites::default();
+            let mut cache = LiveSampleCache::default();
+            for (i, path) in ["translation", paths[0], paths[1]].into_iter().enumerate() {
+                let batch = submit(1, i as u64 + 1, &[path], 1.);
+                writes.remember(&batch);
+                writes.reconcile(receipt(&batch, 1, (i == 0).then_some(0)), &mut cache);
+                for path in ["translation", ""] {
+                    assert_eq!(writes.rejected(&field(target(1), path)), i != 2);
+                }
+            }
+        }
     }
 }

@@ -160,7 +160,7 @@ fn async_bake_can_be_cancelled_while_the_publication_lock_is_held() {
     let status = session.call_tool(Tool::Session, json!({"op":"status", "op_id":id}), &control);
     assert_eq!(status.value["ops"][0]["state"], "running");
     let cancelled = session.call_tool(Tool::Session, json!({"op":"cancel", "op_id":id}), &control);
-    assert_eq!(cancelled.value["ops"][0]["state"], "cancelled");
+    assert_eq!(cancelled.value["ops"][0]["state"], "cancel_requested");
 
     let mut delay = Duration::from_millis(1);
     let deadline = Instant::now() + Duration::from_secs(3);

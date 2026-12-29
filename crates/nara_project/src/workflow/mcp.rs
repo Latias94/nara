@@ -7,7 +7,7 @@ mod tools;
 
 use std::{
     cell::Cell,
-    collections::{BTreeMap, HashMap},
+    collections::{BTreeMap, HashMap, VecDeque},
     hash::{DefaultHasher, Hash, Hasher},
     io::{self, BufRead, BufReader, Write},
     panic::resume_unwind,
@@ -91,9 +91,8 @@ fn serve_io_with_shutdown(
             "--editor-ipc requires --trusted",
         ));
     }
-    let (ordinary, receive) = mpsc::sync_channel(REQUEST_QUEUE_CAPACITY);
-    let (control, controls) = mpsc::sync_channel(REQUEST_QUEUE_CAPACITY);
-    let send = Ingress { ordinary, control };
+    // One FIFO establishes handshake order. Each lane retains its own budget.
+    let (send, receive) = mpsc::sync_channel(3 * REQUEST_QUEUE_CAPACITY);
     let (reply, replies) = mpsc::sync_channel(REPLY_QUEUE_CAPACITY);
     let reply = Arc::new(reply);
     let _shutdown = ShutdownOnDrop(Arc::clone(&shutdown));
@@ -141,7 +140,7 @@ fn serve_io_with_shutdown(
             );
             let mut active = None;
             let mut deadline = None;
-            let result = session.dispatch(receive, controls, &reply, &mut active, &mut deadline);
+            let result = session.dispatch(receive, &reply, &mut active, &mut deadline);
             let retired = session.shutdown_until(
                 active,
                 deadline.unwrap_or_else(|| Instant::now() + SHUTDOWN_TIMEOUT),
@@ -190,7 +189,7 @@ fn serve_io_with_shutdown(
 }
 
 // Keep ordinary pipelined bursts in executor order even if the reader runs first.
-// Both queues stay bounded, with overload and cancellation handled by the reader.
+// All lanes stay bounded, with overload and cancellation handled by the reader.
 const REQUEST_QUEUE_CAPACITY: usize = 64;
 const REPLY_QUEUE_CAPACITY: usize = 64;
 
@@ -295,6 +294,8 @@ impl Drop for Permit {
 }
 
 struct Admission {
+    sequence: u64,
+    lane: Lane,
     cancelled: Arc<AtomicBool>,
     permit: Arc<Permit>,
 }
@@ -307,29 +308,58 @@ impl std::ops::Deref for Admission {
 }
 
 type IncomingCall = (Result<Call, RpcError>, Admission);
-struct Ingress {
-    ordinary: mpsc::SyncSender<IncomingCall>,
-    control: mpsc::SyncSender<IncomingCall>,
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum Lane {
+    Emergency,
+    Control,
+    Ordinary,
 }
 
-#[cfg(test)]
-impl From<mpsc::SyncSender<IncomingCall>> for Ingress {
-    fn from(ordinary: mpsc::SyncSender<IncomingCall>) -> Self {
-        Self {
-            control: ordinary.clone(),
-            ordinary,
+fn session_op(call: &Result<Call, RpcError>) -> Option<&str> {
+    let call = call.as_ref().ok()?;
+    let params = call.params.as_ref()?;
+    if call.method != "tools/call" || params["name"] != "nara_session" {
+        return None;
+    }
+    params["arguments"]["op"].as_str()
+}
+
+const CONTROL_BURST: usize = 8;
+#[derive(Default)]
+struct Schedule {
+    waiting: VecDeque<IncomingCall>,
+    streak: usize,
+}
+impl Schedule {
+    fn next(&mut self, ready: bool, busy: bool) -> Option<IncomingCall> {
+        if !ready {
+            return self.waiting.pop_front();
         }
+        let first = |lane| self.waiting.iter().position(|(_, a)| a.lane == lane);
+        let ordinary = if busy { None } else { first(Lane::Ordinary) };
+        let index = first(Lane::Emergency)
+            .or_else(|| ordinary.filter(|_| self.streak >= CONTROL_BURST))
+            .or_else(|| first(Lane::Control))
+            .or(ordinary)?;
+        let item = self.waiting.remove(index)?;
+        match item.1.lane {
+            Lane::Control => self.streak = (self.streak + 1).min(CONTROL_BURST),
+            Lane::Ordinary => self.streak = 0,
+            Lane::Emergency => (),
+        }
+        Some(item)
     }
 }
 
 fn read_calls(
     mut input: impl BufRead,
-    send: impl Into<Ingress>,
+    send: mpsc::SyncSender<IncomingCall>,
     shutdown: &AtomicBool,
     eof_observed: &AtomicBool,
     mut reject: impl FnMut(Value, RpcError) -> io::Result<()>,
 ) -> io::Result<()> {
-    let send = send.into();
+    let emergency = Budget::default();
+    let mut sequence = 0;
     let ordinary = Budget::default();
     let control = Budget::default();
     let mut pending = HashMap::<Value, Weak<AtomicBool>>::new();
@@ -370,10 +400,13 @@ fn read_calls(
             .filter(|call| call.method == "tools/call")
             .and_then(|call| call.id.clone());
         let cancelled = Arc::new(AtomicBool::new(false));
-        let (lane, budget) = if is_fast_control_call(&call) {
-            (&send.control, &control)
+        sequence += 1;
+        let (lane, budget) = if matches!(session_op(&call), Some("stop" | "cancel")) {
+            (Lane::Emergency, &emergency)
+        } else if is_fast_control_call(&call) {
+            (Lane::Control, &control)
         } else {
-            (&send.ordinary, &ordinary)
+            (Lane::Ordinary, &ordinary)
         };
         // Dispatch can retain the parsed arguments alongside the original request.
         // Charge both before ingress, including the cancellation registry's ID copy.
@@ -382,9 +415,11 @@ fn read_calls(
             .map_or(0, Call::retained_bytes)
             .saturating_mul(2);
         let rejected = if let Some(permit) = budget.reserve(bytes) {
-            match lane.try_send((
+            match send.try_send((
                 call,
                 Admission {
+                    sequence,
+                    lane,
                     cancelled: cancelled.clone(),
                     permit,
                 },
@@ -525,6 +560,8 @@ struct Session<'a> {
     options: &'a McpOptions,
     editor_ipc_dir: Option<&'a Path>,
     lifecycle: Lifecycle,
+    ingress: u64,
+    stopped_through: u64,
     cooldowns: BTreeMap<&'static str, ToolCooldown>,
     ops: BackgroundOpManager,
     spool: EventSpool,
@@ -570,14 +607,13 @@ impl Session<'_> {
     fn dispatch(
         &mut self,
         receive: mpsc::Receiver<IncomingCall>,
-        controls: mpsc::Receiver<IncomingCall>,
         reply: &mpsc::SyncSender<Reply>,
         active: &mut Option<InFlightCall>,
         drain_deadline: &mut Option<Instant>,
     ) -> io::Result<()> {
         let wait = Duration::from_millis(5);
         let shutdown = self.shutdown.clone();
-        let mut queued = None;
+        let mut queue = Schedule::default();
         while !shutdown.load(Ordering::Acquire) {
             if let Some(job) = active.as_ref()
                 && job.handle.is_finished()
@@ -601,56 +637,57 @@ impl Session<'_> {
                     Err(mpsc::TryRecvError::Empty) => (),
                 }
             }
-            // Ordinary work stays in its bounded lane while a worker is active.
-            // Recheck control after waking on ordinary ingress so initialization wins.
-            let incoming = match controls.try_recv() {
-                Ok(control) => control,
-                Err(_) if active.is_some() => match controls.recv_timeout(wait) {
-                    Ok(control) => control,
-                    Err(mpsc::RecvTimeoutError::Timeout) => continue,
-                    Err(mpsc::RecvTimeoutError::Disconnected) => {
-                        // A finite input may be an editor batch. Finish accepted calls,
-                        // but never wait indefinitely on an unresponsive peer after EOF.
-                        if drain_deadline.is_none() {
-                            self.ops.cancel_all();
-                            self.cancel_managed_work();
-                        }
-                        let deadline = *drain_deadline
-                            .get_or_insert_with(|| Instant::now() + SHUTDOWN_TIMEOUT);
-                        if Instant::now() >= deadline {
-                            let job = active.as_ref().unwrap();
-                            job.cancelled.store(true, Ordering::Release);
-                            let cancelled =
-                                || RpcError::new(-32000, "MCP request cancelled at shutdown");
-                            let _ = reply.send(Reply::Rejected(job.meta.id.clone(), cancelled()));
-                            for (call, _) in queued.into_iter().chain(receive.try_iter()) {
-                                if let Ok(Call { id: Some(id), .. }) = call {
-                                    let _ = reply.send(Reply::Rejected(id, cancelled()));
-                                }
-                            }
-                            return Err(io::Error::new(
-                                io::ErrorKind::TimedOut,
-                                "MCP request did not finish on EOF",
-                            ));
-                        }
-                        thread::sleep(wait);
-                        continue;
+            // Permits remain charged in the scheduler, so draining ingress is bounded.
+            loop {
+                match receive.try_recv() {
+                    Ok(item) => queue.waiting.push_back(item),
+                    Err(mpsc::TryRecvError::Empty) => break,
+                    Err(mpsc::TryRecvError::Disconnected) => {
+                        drain_deadline.get_or_insert_with(|| Instant::now() + SHUTDOWN_TIMEOUT);
+                        break;
                     }
-                },
-                Err(_) if queued.is_some() => queued.take().unwrap(),
-                Err(_) => match receive.recv_timeout(wait) {
-                    Ok(call) => {
-                        queued = Some(call);
-                        continue;
+                }
+            }
+            if drain_deadline.is_some_and(|end| Instant::now() >= end) {
+                let reject = |id| {
+                    let _ = reply.send(Reply::Rejected(
+                        id,
+                        RpcError::new(-32000, "MCP request cancelled at shutdown"),
+                    ));
+                };
+                if let Some(job) = active.as_ref() {
+                    job.cancelled.store(true, Ordering::Release);
+                    reject(job.meta.id.clone());
+                }
+                for (call, _) in queue.waiting {
+                    if let Ok(Call { id: Some(id), .. }) = call {
+                        reject(id);
                     }
-                    Err(mpsc::RecvTimeoutError::Timeout) => continue,
-                    Err(mpsc::RecvTimeoutError::Disconnected) => match controls.try_recv() {
-                        Ok(call) => call,
-                        Err(_) => break,
-                    },
-                },
+                }
+                return Err(io::Error::new(
+                    io::ErrorKind::TimedOut,
+                    "MCP request did not finish on EOF",
+                ));
+            }
+            let Some((call, admission)) =
+                queue.next(self.lifecycle == Lifecycle::Ready, active.is_some())
+            else {
+                if drain_deadline.is_some() {
+                    if active.is_none() {
+                        break;
+                    }
+                    thread::sleep(wait);
+                } else if let Ok(item) = receive.recv_timeout(wait) {
+                    queue.waiting.push_back(item);
+                }
+                continue;
             };
-            let (call, admission) = incoming;
+            self.ingress = admission.sequence;
+            if self.ingress < self.stopped_through
+                && matches!(session_op(&call), Some("start" | "restart" | "rebuild"))
+            {
+                admission.store(true, Ordering::Release);
+            }
             let mut bytes = Vec::new();
             self.permit = Some(admission.permit);
             match call {
@@ -687,11 +724,11 @@ impl Session<'_> {
         {
             let detail = tools::take(&mut parsed.arguments, "detail");
             let valid_detail = detail.is_null() || detail == "summary" || detail == "focused";
-            let is_async = parsed.arguments.get("async") == Some(&json!(true));
+            let async_mode = async_mode(parsed.tool, &parsed.arguments);
             let managed = self.uses_game(parsed.tool, &parsed.arguments);
             let slow_sync = !cancelled.load(Ordering::Acquire)
                 && valid_detail
-                && (!is_async || managed && parsed.tool != Tool::Checkpoint)
+                && matches!(async_mode, Ok(false))
                 && parsed.arguments.is_object()
                 && parsed
                     .tool
@@ -718,7 +755,7 @@ impl Session<'_> {
                 };
                 let handle = if managed {
                     let Some((mut game, generation)) = self.take_active_game(cancelled) else {
-                        let result = control::inactive();
+                        let result = self.unavailable();
                         self.record_outcome(parsed.tool, &parsed.arguments, &result);
                         rpc::send_tool(output, &meta.id, tool, &result, &self.ops, cap)?;
                         return Ok(None);
@@ -968,10 +1005,11 @@ impl Session<'_> {
         if !arguments.is_object() {
             return ToolOutput::invalid("Tool arguments must be a JSON object");
         }
-        let async_flag = tools::take(&mut arguments, "async");
-        if !async_flag.is_null() && !async_flag.is_boolean() {
-            return ToolOutput::invalid("async must be a boolean");
-        }
+        let async_flag = match async_mode(tool, &arguments) {
+            Ok(flag) => flag,
+            Err(error) => return error,
+        };
+        tools::take(&mut arguments, "async");
         if let Some(denial) = tool.access_denial(self.options, &arguments) {
             self.record_outcome(tool, &arguments, &denial);
             return denial;
@@ -991,7 +1029,7 @@ impl Session<'_> {
                         .execute(self.project, self.editor_ipc_dir, arguments.clone()),
                 )
             }
-            Tool::Checkpoint if arguments["op"] != "replay" && async_flag == true => {
+            Tool::Checkpoint if arguments["op"] != "replay" && async_flag => {
                 return self.async_checkpoint(arguments);
             }
             _ if self.uses_game(tool, &arguments)
@@ -1005,13 +1043,7 @@ impl Session<'_> {
             self.record_outcome(tool, &arguments, &result);
             return result;
         }
-        if async_flag == true {
-            if !matches!(
-                tool,
-                Tool::Asset | Tool::Capture | Tool::Verify | Tool::Checkpoint
-            ) {
-                return ToolOutput::invalid("This tool does not accept async");
-            }
+        if async_flag {
             let project = self.project.to_path_buf();
             let options = *self.options;
             let editor_dir = self.editor_ipc_dir.map(Path::to_path_buf);
@@ -1130,6 +1162,22 @@ impl ToolCall {
         Ok(Self { tool, arguments })
     }
 }
+fn async_mode(tool: Tool, args: &Value) -> Result<bool, ToolOutput> {
+    match args.get("async") {
+        None | Some(Value::Bool(false)) => Ok(false),
+        Some(Value::Bool(true))
+            if matches!(
+                tool,
+                Tool::Asset | Tool::Capture | Tool::Verify | Tool::Checkpoint
+            ) =>
+        {
+            Ok(true)
+        }
+        Some(Value::Bool(true)) => Err(ToolOutput::invalid("This tool does not accept async")),
+        _ => Err(ToolOutput::invalid("async must be a boolean")),
+    }
+}
+
 fn should_run_non_blocking(tool: Tool, args: &Value) -> bool {
     match tool {
         Tool::Read => args.get("proposal_id").is_some(),
@@ -1198,8 +1246,7 @@ mod admission_tests {
 
     #[test]
     fn ordinary_permits_follow_active_work_and_control_has_reserved_capacity() {
-        let (ordinary, calls) = mpsc::sync_channel(REQUEST_QUEUE_CAPACITY);
-        let (control, controls) = mpsc::sync_channel(REQUEST_QUEUE_CAPACITY);
+        let (send, calls) = mpsc::sync_channel(3 * REQUEST_QUEUE_CAPACITY);
         let mut input = String::new();
         for id in 0..=REQUEST_QUEUE_CAPACITY {
             input.push_str(&format!("{}\n", json!({"jsonrpc":"2.0","id":id,"method":"tools/call","params":{"name":"nara_verify"}})));
@@ -1214,7 +1261,7 @@ mod admission_tests {
         let mut rejected = vec![];
         read_calls(
             io::Cursor::new(input),
-            Ingress { ordinary, control },
+            send,
             &AtomicBool::default(),
             &AtomicBool::default(),
             |id, _| {
@@ -1228,10 +1275,14 @@ mod admission_tests {
         assert!(active.load(Ordering::Acquire));
         let budget = active.permit.budget.clone();
         assert!(budget.reserve(1).is_none());
-        assert_eq!(controls.into_iter().count(), 3);
+        let (controls, calls): (Vec<_>, Vec<_>) = calls
+            .into_iter()
+            .partition(|(_, a)| a.lane != Lane::Ordinary);
+        assert_eq!(controls.len(), 3);
         drop(active);
         assert!(budget.reserve(1).is_some());
-        assert_eq!(calls.into_iter().count(), REQUEST_QUEUE_CAPACITY - 1);
+        assert_eq!(calls.len(), REQUEST_QUEUE_CAPACITY - 1);
+        drop(calls);
         let call =
             Call::parse(json!({"jsonrpc":"2.0","method":"tools/call","params":[null, null, null]}))
                 .ok()

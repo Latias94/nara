@@ -106,6 +106,7 @@ impl EditorClipboard {
 
 impl EditorSession {
     pub fn copy_selected_entities(&mut self) -> Result<bool, EditorError> {
+        self.require_idle_for_edit()?;
         let Some(snapshot) = EditorClipboard::capture(self)? else {
             return Ok(false);
         };
@@ -115,6 +116,7 @@ impl EditorSession {
 
     /// Selects and returns the pasted roots, in source UUID order.
     pub fn paste_clipboard_entities(&mut self) -> Result<Vec<EntityUuid>, EditorError> {
+        self.poll_gizmo_lease();
         self.clipboard.clone().paste(self)
     }
 }

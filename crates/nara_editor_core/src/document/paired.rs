@@ -225,6 +225,7 @@ impl DocumentWorkspace {
 
     pub fn open_scene(&mut self, mut session: EditorSession) -> Result<DocumentId, EditorError> {
         self.require_idle_for_edit()?;
+        session.poll_gizmo_lease();
         let document = self.check_new(&session)?;
         session.document.workspace_managed = true;
         let projections = self.validate(&self.sources, &[(document, &session)], None, true)?;
@@ -239,6 +240,7 @@ impl DocumentWorkspace {
         mut session: EditorSession,
     ) -> Result<DocumentId, EditorError> {
         self.require_idle_for_edit()?;
+        session.poll_gizmo_lease();
         let document = self.check_new(&session)?;
         if self.sources.contains_key(&asset) {
             return Err(EditorError::PrefabAlreadyOpen(asset));
@@ -392,7 +394,10 @@ impl DocumentWorkspace {
         Ok(true)
     }
 
-    fn session_mut(&mut self, document: DocumentId) -> Result<&mut EditorSession, EditorError> {
+    pub(super) fn session_mut(
+        &mut self,
+        document: DocumentId,
+    ) -> Result<&mut EditorSession, EditorError> {
         self.sessions
             .get_mut(&document)
             .ok_or(EditorError::DocumentNotOpen(document))
@@ -411,6 +416,7 @@ impl DocumentWorkspace {
     }
 
     pub fn copy_selected_entities(&mut self, document: DocumentId) -> Result<bool, EditorError> {
+        self.require_idle_for_edit()?;
         let Some(snapshot) = super::EditorClipboard::capture(self.session(document)?)? else {
             return Ok(false);
         };
@@ -437,6 +443,7 @@ impl DocumentWorkspace {
         document: DocumentId,
         root: &std::path::Path,
     ) -> Result<(), EditorError> {
+        self.poll_gizmo_lease()?;
         self.session_mut(document)?.enable_autosave(root)
     }
 
@@ -453,6 +460,7 @@ impl DocumentWorkspace {
 
     #[cfg(any(unix, windows))]
     pub fn discard_autosave_recovery(&mut self, document: DocumentId) -> Result<(), EditorError> {
+        self.poll_gizmo_lease()?;
         self.session(document)?.discard_autosave_recovery()
     }
 
@@ -509,7 +517,7 @@ impl DocumentWorkspace {
         let (undo, redo) = local.history.entries.split_at(local.history.cursor);
         let steps = if forward { redo } else { undo };
         UndoActionStatus {
-            available: self.require_idle().is_ok()
+            available: !self.sessions.values().any(EditorSession::gesture_active)
                 && entry.pair.as_ref().is_none_or(|link| {
                     self.partner_steps(document, forward, link).is_ok()
                         && !self
@@ -653,6 +661,33 @@ impl DocumentWorkspace {
         edit: &PrefabFieldOverride,
         layer_target: PrefabLayerTarget,
     ) -> Result<PrefabApplyPlan, EditorError> {
+        // Source rollback also rebuilds consumer projections. Stage the same
+        // cancellation without notifying observers or mutating live history.
+        if self
+            .sessions
+            .values()
+            .any(|s| s.abandoned_gesture().is_some())
+        {
+            let mut restored = Self {
+                identity: self.identity,
+                sessions: self
+                    .sessions
+                    .iter()
+                    .map(|(&id, s)| (id, s.stage_edit()))
+                    .collect(),
+                sources: self.sources.clone(),
+                pairs: self.pairs.clone(),
+                #[cfg(any(unix, windows))]
+                obligations: self.obligations.clone(),
+                ..Self::default()
+            };
+            restored.require_idle_for_edit()?;
+            let mut plan = restored.prepare_prefab_apply_to_layer(consumer, edit, layer_target)?;
+            // The live revision will advance on actual rollback. Check this
+            // token before polling, then rederive and compare the entire plan.
+            plan.revisions = self.revisions();
+            return Ok(plan);
+        }
         self.require_idle()?;
         let consumer_session = self.session(consumer)?;
         let prepared = consumer_session.prepare_override_to_layer(edit, layer_target)?;
@@ -726,9 +761,10 @@ impl DocumentWorkspace {
         &mut self,
         plan: PrefabApplyPlan,
     ) -> Result<PairedTransactionId, EditorError> {
+        let current = plan.revisions == self.revisions();
         self.poll_gizmo_lease()?;
         if plan.workspace != self.identity
-            || plan.revisions != self.revisions()
+            || !current
             || self.sources.get(&plan.target.asset) != Some(&plan.target.source)
         {
             return Err(EditorError::StalePrefabApplyPlan);
@@ -800,6 +836,13 @@ impl DocumentWorkspace {
         #[cfg(any(unix, windows))]
         self.reject_save_cycles(&replacements, &plan.target)?;
         Ok((staged, projections))
+    }
+
+    pub(crate) fn review_revisions(
+        &mut self,
+    ) -> Result<BTreeMap<DocumentId, DocumentRevision>, EditorError> {
+        self.require_idle_for_edit()?;
+        Ok(self.revisions())
     }
 
     fn revisions(&self) -> BTreeMap<DocumentId, DocumentRevision> {

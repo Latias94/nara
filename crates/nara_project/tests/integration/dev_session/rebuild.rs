@@ -221,3 +221,34 @@ fn cutover_protects_the_previous_generation_until_process_exit() {
     fs::File::open(lease).unwrap().try_lock().unwrap();
     owner.stop_and_cleanup().unwrap();
 }
+
+#[test]
+fn cancellation_during_candidate_observe_preserves_the_original_and_releases_the_slot() {
+    let dir = tempfile::tempdir().unwrap();
+    let mut owner =
+        CandidateRebuildCoordinator::start(spec(dir.path()), EventSpool::in_memory(16)).unwrap();
+    let epoch = stamp(owner.active()).session_epoch;
+    fs::write(dir.path().join("hold_initial_observe"), []).unwrap();
+    let marker = dir.path().join("observing_candidate");
+    let result = owner.rebuild(request(), &mut || marker.exists(), |_| {
+        Ok(env::current_exe().unwrap())
+    });
+    assert_eq!(
+        result.report.status,
+        Status::Cancelled,
+        "{:?}",
+        result.diagnostics
+    );
+    assert_eq!(
+        result.report.stages.last().unwrap().stage,
+        RebuildStage::HandshakeReady
+    );
+    assert!(marker.exists());
+    assert_eq!(stamp(owner.active()).session_epoch, epoch);
+    assert!(
+        !nara_core::ProjectWorkspaceLayout::new(dir.path())
+            .rebuild_generation_dir(2)
+            .exists()
+    );
+    owner.stop_and_cleanup().unwrap();
+}

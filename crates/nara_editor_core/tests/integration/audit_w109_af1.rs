@@ -1594,3 +1594,132 @@ fn a_p2_9_promoting_child_override_to_parent_restores_true_unoverridden_parent_b
         "variant promoted parent baseline must restore original x=1.0 (not polluted x=10.0), got: {var_parent_baseline}"
     );
 }
+
+#[test]
+fn keyed_list_mount_references_relocate_in_two_instances_after_a_sibling_edit() {
+    let mut key = ComponentShapeMember::new("key", ComponentValueKind::String);
+    key.id = Some(ComponentFieldId::new("key"));
+    let shape = ComponentValueShape::record_members([
+        key,
+        ComponentShapeMember::new("target", ComponentValueShape::EntityRef),
+        ComponentShapeMember::new("weight", ComponentValueKind::U64),
+    ]);
+    let caps = ComponentCapability::SCENE_AUTHORING;
+    let path = ComponentFieldPath::from_fields(["links"]);
+    let schema = ComponentSchema::new(link_comp(), "Link", ComponentSchemaVersion::ONE)
+        .with_capabilities(caps)
+        .with_fields([ComponentFieldSchema::required(
+            ComponentFieldId::new("links"),
+            "Links",
+            path.clone(),
+            ComponentValueShape::keyed_list(shape, ComponentFieldId::new("key")),
+        )
+        .with_capabilities([
+            ComponentCapability::Scene,
+            ComponentCapability::Inspect,
+            ComponentCapability::Edit,
+            ComponentCapability::EntityRef,
+        ])]);
+    let registry = EditorRegistry::new(
+        [],
+        ComponentSchemaCatalog::from_components([schema]).unwrap(),
+    )
+    .unwrap();
+    let mut inner = SceneDocument::new(doc_id(1));
+    let mut child = SceneEntity::new(ent(2), "Child");
+    child.parent = Some(ent(1));
+    inner.entities = vec![SceneEntity::new(ent(1), "Inner"), child];
+    let item = ComponentValue::map([
+        ("key", ComponentValue::String("a".into())),
+        ("target", ComponentValue::EntityReference(ent(2))),
+        ("weight", ComponentValue::U64(1)),
+    ]);
+    let record = SceneComponent::known(
+        ComponentSchemaVersion::ONE,
+        ComponentValue::map([("links", ComponentValue::List(vec![item]))]),
+    );
+    let mut base = SceneDocument::new(doc_id(3));
+    base.entities.push(SceneEntity::new(ent(3), "Base"));
+    for variant in [false, true] {
+        let mut outer = SceneDocument::new(doc_id(4));
+        let mut mount = SceneEntity::new(ent(4), "Mount");
+        let mut instance = PrefabInstance::new(asset(1));
+        instance
+            .added_components
+            .insert(link_comp(), record.clone());
+        mount.prefab = Some(instance);
+        mount.parent = Some(ent(3));
+        if variant {
+            let mut layer = PrefabVariant::new(asset(3));
+            layer.added_children.push(mount);
+            outer.variant = Some(layer);
+        } else {
+            outer.entities = vec![base.entities[0].clone(), mount];
+        }
+        let mut library = BTreeMap::from([(asset(1), inner.clone()), (asset(3), base.clone())]);
+        let mut session = open_session(outer, &registry);
+        session.set_prefabs(library.clone()).unwrap();
+        let mut delta = KeyedListPatch::default();
+        delta.patch.insert(
+            ComponentPropertyKey::String("a".into()),
+            BTreeMap::from([("weight".parse().unwrap(), ComponentValue::U64(2))]),
+        );
+        session
+            .apply(EditorCommand::PatchField {
+                entities: vec![ent(4)],
+                component: link_comp(),
+                path: path.clone(),
+                patch: InspectorPatch::KeyedList(delta),
+            })
+            .unwrap();
+        let saved = session.document().scene();
+        let row = if let Some(layer) = &saved.variant {
+            &layer.added_children[0]
+        } else {
+            &saved.entities[1]
+        };
+        let links = &row.prefab.as_ref().unwrap().added_components[&link_comp()];
+        let link = |record: &SceneComponent| {
+            record
+                .value()
+                .unwrap()
+                .get("links")
+                .unwrap()
+                .as_list()
+                .unwrap()[0]
+                .clone()
+        };
+        assert_eq!(
+            link(links).get("target"),
+            Some(&ComponentValue::EntityReference(ent(2)))
+        );
+        library.insert(asset(4), saved.clone());
+        let mut scene = SceneDocument::new(doc_id(5));
+        for id in [ent(5), ent(6)] {
+            let mut root = SceneEntity::new(id, "Instance");
+            root.prefab = Some(PrefabInstance::new(asset(4)));
+            scene.entities.push(root);
+        }
+        let mut instances = open_session(scene, &registry);
+        instances.set_prefabs(library).unwrap();
+        let rows = &instances.preview_scene().entities;
+        let mut targets = BTreeSet::new();
+        for mount in rows
+            .iter()
+            .filter(|row| row.components.contains_key(&link_comp()))
+        {
+            let expected = rows
+                .iter()
+                .find(|row| row.parent == Some(mount.id))
+                .unwrap();
+            let item = link(&mount.components[&link_comp()]);
+            assert_eq!(item.get("weight"), Some(&ComponentValue::U64(2)));
+            assert_eq!(
+                item.get("target"),
+                Some(&ComponentValue::EntityReference(expected.id))
+            );
+            targets.insert(expected.id);
+        }
+        assert_eq!(targets.len(), 2);
+    }
+}

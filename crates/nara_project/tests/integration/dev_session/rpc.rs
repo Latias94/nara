@@ -61,6 +61,13 @@ fn rpc_guest() {
             ..Default::default()
         };
         let request = wire::decode_request(&frame).unwrap();
+        if std::path::Path::new("hold").exists() {
+            std::fs::write("submitted", b"").unwrap();
+            while std::path::Path::new("hold").exists() {
+                assert!(std::time::Instant::now() < deadline);
+                thread::yield_now();
+            }
+        }
         let flood = matches!(request, SessionRpcRequest::Sync(_));
         let result = match request {
             SessionRpcRequest::Observe(q) => {
@@ -440,4 +447,45 @@ fn uncertain_timeout(method: &str) {
         session.stop().unwrap(),
         nara_project::dev_session::DevSessionStop::AlreadyStopped
     );
+}
+
+#[test]
+fn expired_reads_skip_late_responses_without_retiring_the_game() {
+    use std::{fs, time::Instant};
+    let tmp = tempfile::tempdir().unwrap();
+    let mut host = spawn_guest(&tmp);
+    host.acquire_mutation_lease("read").unwrap();
+    let hold = tmp.path().join("hold");
+    let submitted = tmp.path().join("submitted");
+    for (method, args) in [
+        ("observe", json!({"view":"entities","filter":{"limit":3}})),
+        ("checkpoint", json!({"op":"capabilities"})),
+        (
+            "patch",
+            json!({"op":"lookup_op","key":{"session_epoch":1,"op_id":2,"caller_id":3}}),
+        ),
+    ] {
+        fs::write(&hold, b"").unwrap();
+        let result = host.command_until(
+            method,
+            args,
+            Instant::now() + Duration::from_millis(200),
+            || false,
+        );
+        assert!(
+            matches!(result, Err(DevSessionError::ControlTimedOut)),
+            "{result:?}"
+        );
+        assert!(submitted.exists());
+        assert!(!host.outcome_unknown());
+        fs::remove_file(&submitted).unwrap();
+        fs::remove_file(&hold).unwrap();
+        assert!(host.readiness().unwrap().is_ready());
+    }
+    assert!(matches!(
+        host.command_until("run", json!({"op":"host_frame"}), Instant::now(), || false),
+        Err(DevSessionError::ControlTimedOut)
+    ));
+    assert!(host.readiness().unwrap().is_ready());
+    host.stop().unwrap();
 }

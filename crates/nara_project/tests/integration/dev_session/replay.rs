@@ -91,6 +91,39 @@ fn game_child() {
     if env::var_os("NARA_REPLAY_FIXTURE").is_none() {
         return;
     }
+    if Path::new("hold_initial_observe").exists() {
+        use nara_dev_protocol::dev_channel::{
+            DevChannelClient, DevControlCommand as Cmd, DevControlEvent as Event,
+            DevControlRequest, SessionReadiness, TOPIC_CONTROL,
+        };
+        let peer = DevChannelClient::connect_from_env().unwrap().unwrap();
+        let ready = SessionReadiness {
+            simulation_ready: true,
+            content_ready: true,
+            ..SessionReadiness::starting(nara_project::dev_session::DevLaunchMode::Headless)
+        };
+        peer.sender()
+            .send_frame(Event::Readiness(ready).into_frame(0))
+            .unwrap();
+        loop {
+            let Some(frame) = peer.try_recv().unwrap() else {
+                std::thread::park_timeout(Duration::from_millis(1));
+                continue;
+            };
+            if frame.topic != TOPIC_CONTROL {
+                std::fs::write("observing_candidate", []).unwrap();
+                continue;
+            }
+            let response = match DevControlRequest::from_frame(&frame).unwrap().command {
+                Cmd::AcquireLease { .. } => Event::LeaseGranted { lease_id: 8 },
+                Cmd::QueryReadiness => Event::Readiness(ready),
+                other => panic!("unexpected {other:?}"),
+            };
+            peer.sender()
+                .send_frame(response.into_frame(frame.sequence))
+                .unwrap();
+        }
+    }
     if Path::new("fail_handshake").exists() {
         return;
     }

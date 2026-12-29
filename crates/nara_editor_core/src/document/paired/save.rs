@@ -131,8 +131,17 @@ impl DocumentWorkspace {
                 for (id, disk) in updates {
                     let session = self.sessions.get_mut(&id).expect("open document");
                     if matches!(report, SaveRecoveryReport::Committed(_)) {
+                        session.save_warning = None;
+                        session.durability_pending = false;
                         committed.push(id);
                         session.refresh_asset_hints(|asset| project.asset_hint(asset));
+                        session.saved_revision = (session.document.scene == disk.scene)
+                            .then(|| session.history.revision());
+                    } else if session.document.baseline_hash != disk.baseline_hash {
+                        // A previous directory barrier failed after this tab had
+                        // adopted the new baseline. Recovery restored older bytes.
+                        session.save_warning = None;
+                        session.durability_pending = false;
                         session.saved_revision = (session.document.scene == disk.scene)
                             .then(|| session.history.revision());
                     }
@@ -176,6 +185,19 @@ impl DocumentWorkspace {
             self.require_idle_for_edit()?;
             let mut journal = Journal::for_project(project)?;
             saved = self.recover_project_save(&journal, project, &mut warnings)?;
+            // A clean tab can still owe a directory sync. A retry verifies
+            // its published identity under lock without rewriting the scene.
+            for (&id, session) in &mut self.sessions {
+                if session.durability_pending
+                    && !session.is_dirty()
+                    && active.is_none_or(|tab| tab == id)
+                {
+                    session
+                        .retry_durability(journal.deadline)
+                        .map_err(|error| WorkspaceSaveError::Write(id, Box::new(error)))?;
+                    warnings.extend(session.last_save_warning().map(str::to_owned));
+                }
+            }
             let mut paths = Vec::new();
             let order = if let Some(id) = active {
                 let session = self.session(id)?;
@@ -219,9 +241,10 @@ impl DocumentWorkspace {
                 None
             };
             let mut written = Vec::new();
+            let mut phases = Vec::new();
             for (id, path) in paths {
                 let staged = journal.take_staged(id);
-                if let Err(error) = self.save_staged_with_hints(
+                match self.save_staged_with_hints(
                     id,
                     &path,
                     Some(&|asset| project.asset_hint(asset)),
@@ -229,27 +252,27 @@ impl DocumentWorkspace {
                     journal.deadline,
                     journal.locks.as_ref(),
                 ) {
-                    if let Some((sessions, obligations)) = transaction {
-                        self.sessions = sessions;
-                        self.obligations = obligations;
-                        let recovered =
-                            self.recover_project_save(&journal, project, &mut warnings)?;
-                        if !recovered.is_empty() {
-                            saved.extend(recovered);
-                            return Ok(());
+                    Ok(Some(phase)) => phases.push((id, phase)),
+                    Ok(None) => {}
+                    Err(error) => {
+                        if let Some((sessions, obligations)) = transaction {
+                            self.sessions = sessions;
+                            self.obligations = obligations;
+                            let recovered =
+                                self.recover_project_save(&journal, project, &mut warnings)?;
+                            if !recovered.is_empty() {
+                                saved.extend(recovered);
+                                return Ok(());
+                            }
+                            self.note_history_conflict(&error);
                         }
-                        self.note_history_conflict(&error);
+                        return Err(WorkspaceSaveError::Write(id, Box::new(error)));
                     }
-                    return Err(WorkspaceSaveError::Write(id, Box::new(error)));
                 }
                 written.push(id);
             }
             if transaction.is_some() {
-                warnings.extend(journal.finish(count)?);
-                self.pending_saves.clear();
-                for &id in &written {
-                    self.session_mut(id)?.finish_saved_autosave();
-                }
+                journal.commit(self, phases, count, &mut warnings)?;
             }
             saved.retain(|id| !written.contains(id));
             saved.extend(written);
@@ -440,6 +463,7 @@ impl DocumentWorkspace {
                 .map_or_else(DocumentLock::deadline, |j| j.deadline),
             None,
         )
+        .map(drop)
     }
 
     fn save_staged_with_hints(
@@ -450,7 +474,7 @@ impl DocumentWorkspace {
         staged: Option<StagedDocument>,
         deadline: std::time::Instant,
         transaction_locks: Option<&crate::document::lock::DocumentLockSet>,
-    ) -> Result<(), EditorError> {
+    ) -> Result<Option<crate::document::disk::Renamed>, EditorError> {
         self.require_idle_for_edit()?;
         let mut next = self.session(id)?.stage_edit();
         if let Some(hint) = hint {
@@ -458,7 +482,7 @@ impl DocumentWorkspace {
         }
         let changed = next.revision() != self.session(id)?.revision();
         let mut prepared = self.prepare_publication(id, next, path, deadline, transaction_locks)?;
-        prepared
+        let publication = prepared
             .session
             .save_as_admitted(path, staged, &prepared.destination)
             .inspect_err(|error| self.note_history_conflict(error))?;
@@ -468,7 +492,7 @@ impl DocumentWorkspace {
             self.sessions.insert(id, prepared.session);
         }
         self.prune_obligations();
-        Ok(())
+        Ok(publication)
     }
 
     // Admission and publication use the same effective sessions and the same
@@ -675,11 +699,7 @@ impl DocumentWorkspace {
     /// Prerequisites include ordinary consumers, not only participants in paired Undo.
     pub fn save_prerequisites(&self, document: DocumentId) -> Result<Vec<DocumentId>, EditorError> {
         self.session(document)?;
-        Ok(self
-            .save_state()
-            .prerequisites(document)?
-            .into_iter()
-            .collect())
+        self.with_planning_state(|state| Ok(state.prerequisites(document)?.into_iter().collect()))
     }
 
     fn save_state(&self) -> SaveState<'_> {
@@ -735,6 +755,9 @@ impl DocumentWorkspace {
         pending_drafts: usize,
     ) -> Result<(AssetId, WorkspaceSaveSummary), crate::ProjectError> {
         self.require_idle_for_edit()?;
+        let destination =
+            nara_core::vfs::join_native_path(project.asset_directory(), path.as_str());
+        let admitted = project.admit_scene_destination(&destination)?;
         let journal = Journal::for_project(project)?;
         let mut warnings = Vec::new();
         self.recover_project_save(&journal, project, &mut warnings)?;
@@ -750,11 +773,10 @@ impl DocumentWorkspace {
         }
         let id = staged.document.scene.id;
         staged.refresh_asset_hints(|asset| project.asset_hint(asset));
-        let destination =
-            nara_core::vfs::join_native_path(project.asset_directory(), path.as_str());
         let mut prepared =
             self.prepare_publication(original, staged, &destination, journal.deadline, None)?;
-        let asset = project.publish_new_locked(&mut prepared.session, &prepared.destination)?;
+        let asset =
+            project.publish_new_locked(&mut prepared.session, &prepared.destination, &admitted)?;
         // Diagnostics may load other prefabs. End the ordered write plan first.
         drop(prepared.destination);
         drop(prepared.local_locks);

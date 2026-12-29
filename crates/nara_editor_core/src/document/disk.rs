@@ -19,7 +19,7 @@ use super::*;
 
 // A staged file can still fail to publish. After rename, a failed sync is
 // evidence about durability only, never permission to undo publication.
-enum Publication {
+pub(crate) enum Publication {
     ScenePublished(io::Error),
     DirSynced,
 }
@@ -41,7 +41,7 @@ impl Publication {
         }
     }
 
-    fn warning(self, path: &Path) -> Option<String> {
+    pub(crate) fn warning(self, path: &Path) -> Option<String> {
         match self {
             Self::DirSynced => None,
             Self::ScenePublished(error) => Some(format!(
@@ -162,7 +162,7 @@ pub(crate) trait SceneDocumentLock: Sized {
         baseline: &EditorDocument,
         scene: &SceneDocument,
         schemas: &[ComponentSchema],
-    ) -> Result<(), EditorError>;
+    ) -> Result<Publication, EditorError>;
 }
 
 impl SceneDocumentLock for DocumentLock {
@@ -184,16 +184,13 @@ impl SceneDocumentLock for DocumentLock {
         baseline: &EditorDocument,
         scene: &SceneDocument,
         schemas: &[ComponentSchema],
-    ) -> Result<(), EditorError> {
+    ) -> Result<Publication, EditorError> {
         let digest = baseline.baseline_hash.ok_or(EditorError::NoPath)?;
         let (original, identity) =
             verify_version(path, self.target(), digest, baseline.disk_identity)?;
         let staging = stage_document(scene, self.target(), schemas)?;
-        let published = self.publish_existing(path, staging.file, original, identity, digest)?;
-        if let Some(warning) = published.warning(path) {
-            eprintln!("{warning}");
-        }
-        Ok(())
+        self.publish_existing(path, staging.file, original, identity, digest)?;
+        Ok(Publication::sync(self.target()))
     }
 }
 
@@ -212,6 +209,9 @@ impl ReadLockedDocument for DocumentLock {
     }
 }
 
+/// File contents are published. Only a directory sync can retire this obligation.
+pub(super) struct Renamed(PathBuf);
+
 trait PublishLockedDocument {
     fn check_prepared(&self, disk: &EditorDocument, path: &Path) -> Result<(), EditorError>;
     fn publish_existing(
@@ -221,7 +221,7 @@ trait PublishLockedDocument {
         original: File,
         identity: FileIdentity,
         digest: [u8; 32],
-    ) -> Result<Publication, EditorError>;
+    ) -> Result<Renamed, EditorError>;
 }
 
 impl PublishLockedDocument for DocumentLock {
@@ -245,7 +245,7 @@ impl PublishLockedDocument for DocumentLock {
         original: File,
         identity: FileIdentity,
         digest: [u8; 32],
-    ) -> Result<Publication, EditorError> {
+    ) -> Result<Renamed, EditorError> {
         let verified =
             verify_version(path, self.target(), digest, Some(identity)).map_err(|error| {
                 if missing_file(&error) {
@@ -259,7 +259,7 @@ impl PublishLockedDocument for DocumentLock {
         staging
             .persist(self.target())
             .map_err(|error| disk_io(path, error.error))?;
-        Ok(Publication::sync(self.target()))
+        Ok(Renamed(self.target().to_owned()))
     }
 }
 
@@ -609,6 +609,7 @@ impl EditorSession {
             None,
             locks.get(path.as_ref()).ok_or(EditorError::NoPath)?,
         )
+        .map(drop)
     }
 
     pub(super) fn save_as_admitted(
@@ -616,7 +617,7 @@ impl EditorSession {
         path: &Path,
         staged: Option<StagedDocument>,
         lock: &DocumentLock,
-    ) -> Result<(), EditorError> {
+    ) -> Result<Option<Renamed>, EditorError> {
         self.require_idle_for_edit()?;
         let existing = match self.document.baseline_hash {
             Some(digest) => match verify_version(path, lock.target(), digest, None) {
@@ -659,11 +660,13 @@ impl EditorSession {
                 error => error,
             })?
         };
-        self.record_save(path, staging.digest, staging.identity, published);
-        if !journaled {
-            self.finish_saved_autosave();
+        self.record_save(path, staging.digest, staging.identity);
+        if journaled {
+            return Ok(Some(published));
         }
-        Ok(())
+        self.confirm_publication(published);
+        self.finish_saved_autosave();
+        Ok(None)
     }
 
     /// Saves to a new path, failing when another file already owns that name.
@@ -706,28 +709,53 @@ impl EditorSession {
         lock: &DocumentLock,
     ) -> Result<(), EditorError> {
         let published = persist_new(path, lock.target(), staging.file)?;
-        self.record_save(path, staging.digest, staging.identity, published);
+        self.record_save(path, staging.digest, staging.identity);
+        self.confirm_publication(published);
         self.finish_saved_autosave();
         Ok(())
     }
 
-    fn record_save(
-        &mut self,
-        path: &Path,
-        digest: [u8; 32],
-        identity: FileIdentity,
-        published: Publication,
-    ) {
-        self.save_warning = published.warning(path);
+    fn record_save(&mut self, path: &Path, digest: [u8; 32], identity: FileIdentity) {
+        self.fence_autosave();
         self.document.set_saved(path.to_owned(), digest, identity);
         self.saved_revision = Some(self.history.revision());
     }
 
+    pub(super) fn confirm_publication(&mut self, renamed: Renamed) -> bool {
+        self.save_warning = Publication::sync(&renamed.0).warning(&renamed.0);
+        self.save_warning.is_none()
+    }
+
+    pub(super) fn retry_durability(
+        &mut self,
+        deadline: std::time::Instant,
+    ) -> Result<(), EditorError> {
+        let path = self.document.path().ok_or(EditorError::NoPath)?;
+        let locks = lock_documents([path], deadline)?;
+        let target = locks.get(path).ok_or(EditorError::NoPath)?.target();
+        verify_version(
+            path,
+            target,
+            self.document.baseline_hash.ok_or(EditorError::NoPath)?,
+            self.document.disk_identity,
+        )?;
+        if self.confirm_publication(Renamed(target.to_owned())) {
+            self.finish_saved_autosave();
+        }
+        Ok(())
+    }
+
     // Preserve recovery data until every member of a journaled save has committed.
     pub(super) fn finish_saved_autosave(&mut self) {
+        if self.save_warning.is_some() {
+            self.preserve_saved_autosave();
+            return;
+        }
+        self.durability_pending = false;
         if let Err(error) = self.clear_autosave() {
             eprintln!("Could not remove saved scene recovery: {error}");
         }
+        self.retained_autosaves.clear();
         self.refresh_autosave_path();
     }
 }
@@ -736,11 +764,11 @@ fn persist_new(
     path: &Path,
     target: &Path,
     staging: tempfile::NamedTempFile,
-) -> Result<Publication, EditorError> {
+) -> Result<Renamed, EditorError> {
     staging
         .persist_noclobber(target)
         .map_err(|error| disk_io(path, error.error))?;
-    Ok(Publication::sync(target))
+    Ok(Renamed(target.to_owned()))
 }
 
 fn validate_reload_history(

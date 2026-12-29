@@ -139,7 +139,13 @@ fn clean_default_wipes_derived_preserves_local_and_run_and_dry_run_matches() {
     populate_all_tiers(root);
     let layout = ProjectWorkspaceLayout::new(root);
 
+    for scope in ["--rebuild", "--run", "--all"] {
+        let estimate = clean_json(root, &[scope, "--dry-run"]);
+        assert_eq!(estimate["uncoordinated_estimate"], true);
+        assert!(!layout.state_dir().join("session-cleanup.lock").exists());
+    }
     let dry = clean_json(root, &["--dry-run"]);
+    assert!(!layout.state_dir().join("session-cleanup.lock").exists());
     assert_eq!(dry["dry_run"], true);
     assert_eq!(dry["applied"], false);
     assert_eq!(dry["scopes"], serde_json::json!(["derived"]));

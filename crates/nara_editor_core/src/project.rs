@@ -175,6 +175,7 @@ pub enum ModelRequirement {
 #[derive(Clone)]
 pub struct EditorProject {
     publish_gate: nara_core::fs::PublishGate,
+    prefab_warning: std::sync::Arc<std::sync::Mutex<Option<String>>>,
     pub tx_recovery: nara_asset::transaction::TxRecoveryReport,
     pub save_recovery: crate::SaveRecoveryReport,
     products: Option<std::sync::Arc<dyn ModelProducts>>,
@@ -237,6 +238,7 @@ impl EditorProject {
         )?;
         let mut project = Self {
             publish_gate: Default::default(),
+            prefab_warning: Default::default(),
             tx_recovery,
             save_recovery,
             products: None,
@@ -710,15 +712,36 @@ impl EditorProject {
     ) -> Result<AssetId, ProjectError> {
         session.require_unmanaged()?;
         session.poll_gizmo_lease();
-        within(destination, self.asset_directory())?;
+        let admitted = self.admit_scene_destination(destination)?;
         let journal = crate::document::journal::Journal::for_project(self)?;
         journal.require_clean()?;
         let mut staged = session.snapshot_for_background()?;
         staged.refresh_asset_hints(|id| self.asset_hint(id));
         let lock = DocumentLock::acquire(destination)?;
-        let asset = self.publish_new_locked(&mut staged, &lock)?;
+        let asset = self.publish_new_locked(&mut staged, &lock, &admitted)?;
         *session = staged;
         Ok(asset)
+    }
+
+    #[cfg(any(target_os = "linux", target_os = "macos", windows))]
+    pub(crate) fn admit_scene_destination(
+        &self,
+        destination: &Path,
+    ) -> Result<VfsPath, ProjectError> {
+        let parent = destination
+            .parent()
+            .ok_or_else(|| io::Error::from(io::ErrorKind::InvalidInput))?;
+        let name = destination
+            .file_name()
+            .ok_or_else(|| io::Error::from(io::ErrorKind::InvalidInput))?;
+        let canonical = fs::canonicalize(parent)?.join(name);
+        let path = self.relative_document_path(&canonical)?;
+        if AssetKind::of(&path) != AssetKind::Scene
+            || path.as_str().split('/').any(|part| part.starts_with('.'))
+        {
+            return Err(ProjectError::NotScene(path));
+        }
+        Ok(path)
     }
 
     #[cfg(any(target_os = "linux", target_os = "macos", windows))]
@@ -726,6 +749,7 @@ impl EditorProject {
         &mut self,
         staged_session: &mut EditorSession,
         lock: &DocumentLock,
+        admitted: &VfsPath,
     ) -> Result<AssetId, ProjectError> {
         let destination = lock.target();
         let filename = destination
@@ -737,11 +761,9 @@ impl EditorProject {
         let parent = destination.parent().ok_or_else(|| {
             io::Error::new(io::ErrorKind::InvalidInput, "scene path has no parent")
         })?;
-        let path = self.relative_document_path(destination)?;
-        if AssetKind::of(&path) != AssetKind::Scene
-            || path.as_str().split('/').any(|part| part.starts_with('.'))
-        {
-            return Err(ProjectError::NotScene(path));
+        let path = self.admit_scene_destination(destination)?;
+        if &path != admitted {
+            return Err(io::Error::other("scene destination changed during admission").into());
         }
         let folded_filename = filename.to_lowercase();
         let folded_sidecar = format!("{folded_filename}.meta");
@@ -891,6 +913,27 @@ impl EditorProject {
         expected: &BTreeMap<AssetId, SceneDocument>,
         catalog: &ComponentSchemaCatalog,
     ) -> Result<(), ProjectError> {
+        self.write_prefab_with_warning(id, prefab, expected, catalog)
+            .map(drop)
+    }
+
+    /// Durability diagnostic from the last published prefab, including writes
+    /// through the unit-returning API. Failed admission leaves it unchanged.
+    pub fn last_prefab_save_warning(&self) -> Option<String> {
+        self.prefab_warning
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .clone()
+    }
+
+    /// Returns a warning when the replacement is visible but not yet durable.
+    pub fn write_prefab_with_warning(
+        &self,
+        id: AssetId,
+        prefab: &SceneDocument,
+        expected: &BTreeMap<AssetId, SceneDocument>,
+        catalog: &ComponentSchemaCatalog,
+    ) -> Result<Option<String>, ProjectError> {
         let journal = crate::document::journal::Journal::for_project(self)?;
         journal.require_clean()?;
         let index = self.scan(AssetScanMode::ReadOnly)?;
@@ -966,11 +1009,18 @@ impl EditorProject {
             })?;
             crate::document::validate_domains(&expanded.document, catalog)?;
         }
-        lock.replace_document(&path, &baseline, prefab, schemas)
+        let published = lock
+            .replace_document(&path, &baseline, prefab, schemas)
             .map_err(|error| match error {
                 EditorError::ExternalModification(_) => ProjectError::PrefabChanged(id),
-                error => error.into(),
-            })
+                error => ProjectError::from(error),
+            })?;
+        let warning = published.warning(&path);
+        self.prefab_warning
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .clone_from(&warning);
+        Ok(warning)
     }
 
     fn prefab_path(
