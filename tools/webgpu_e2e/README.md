@@ -10,8 +10,9 @@ an executable.
 python tools/webgpu_e2e/qualify.py --scenarios all --artifacts-dir ../webgpu-artifacts --scratch-dir ../webgpu-scratch
 ```
 
-Select `first_game`, `multi_wasm`, `waves_10b_10e`, or `wave11` individually or as a
-comma-separated list. The CLI build honors `CARGO_TARGET_DIR`. The fixture
+Select `first_game`, `multi_wasm`, `waves_10b_10e`, `wave11`, `dw5_wt` or
+`dw5_ws_fallback` individually or as a comma-separated list. The CLI and native
+fixture builds honor `CARGO_TARGET_DIR`. The web fixture
 exports share a target directory in scratch, overridable with
 `NARA_WEBGPU_E2E_TARGET_DIR`. `--keep-scratch` retains generated projects,
 exported sites, and raw browser stderr logs. The build cache persists across runs.
@@ -29,7 +30,8 @@ comparisons also write `_before.png` images. Wave 11 writes `_before.png`,
 The runner uses `nara build export --target web --trusted`. Node serves each export over
 plain HTTP on an ephemeral IPv4 loopback port. The page runs without cross-origin
 isolation. CDP records request URLs and fails HTTP(S) requests outside the fixture's
-origin, WebSocket connections, and failed page loads. The JSON report includes
+origin, WebSocket connections, and failed page loads. Only DW5 admits the native
+helper's exact loopback endpoint, including its port and transport scheme. The JSON report includes
 `networkRequests` and `externalRequests`.
 
 The browser starts with standard headless flags and its default sandbox and WebGPU
@@ -105,7 +107,38 @@ raw stderr log are created in the scratch directory used by the run.
   4-byte engine submission-proof buffer created on each frame. The harness allocates
   a single particle readback buffer during warmup and reuses it after that.
 
-Re-run a retained export directly with the same checks.
+## Live rollback
+
+Both DW5 cases run a native Rust arena and a Wasm arena. The helper prints a fresh
+ticket, certificate hash and bound URL to its parent. Closing its stdin requests
+shutdown. The ticket stays out of the reports. Chromium must support pinned
+WebTransport and dedicated workers. CDP enables the worker runtime and network
+domains before releasing each worker.
+
+- `dw5_wt` rejects a wrong pin, then rejects an invalid ticket with the correct
+  pin, then connects using the correct pair.
+- `dw5_ws_fallback` rejects an invalid WebSocket ticket. In the next connection
+  Reelback tries WebTransport with a wrong pin and falls back to WebSocket on
+  the same port. Both failed workers must detach and their weak handles must expire.
+- A trusted click unlocks audio. The fixed simulation emits the same pickup on
+  the speculative step and its replay. The report checks physical starts and the
+  duration and count of audible bursts in consumed stereo buffers. A single
+  pre-gesture audio recovery request is reported separately.
+- The client sends six speculative inputs ahead of the host. Switching to another
+  tab releases the host at frame 174. It settles those inputs while hidden. On
+  foreground, the client installs the portable cut at frame 180 and checks its
+  digest before continuing. After resync, one tick of client input delay lets both
+  peers commit tick 359 without an extra simulation step. Final canonical digests
+  and cumulative prefixes must agree.
+
+Each live scenario writes `before-correction.png`, `after-correction.png` and
+`after-resync.png` in its own artifact subdirectory. Compare `native`, `phases`,
+`workers`, `visibility` and `state.audio` in the JSON report.
+
+## Retained exports
+
+Re-run a retained export directly with the same checks. For a live scenario append
+`--host PATH_TO_DW5_HOST` using the executable in the native target's debug directory.
 
 ```text
 node tools/webgpu_e2e/browser_cdp.mjs --dir EXPORT --scenario SCENARIO --screenshot IMAGE.png --report REPORT.json --scratch-dir SCRATCH

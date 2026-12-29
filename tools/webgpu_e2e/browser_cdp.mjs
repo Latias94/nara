@@ -15,6 +15,7 @@ import {
   verifyWave11Pixels, wave11FrameComplete,
   WAVE11_BEFORE_FRAME, WAVE11_REBASE_FRAME, WAVE11_NEUTRAL_FRAME, WAVE11_FINAL_FRAME, WAVE11_REPORT_VERSION,
 } from "./checks.mjs";
+import { liveScenarios, startHost, endpoints, installLive, workerEvents, qualifyLive } from "./dw5.mjs";
 import { installTelemetry } from "./telemetry.mjs";
 import { compare, countPixels, decodePng, firstGamePixels, measureStripeDisplacement, richness } from "./pixels.mjs";
 
@@ -169,7 +170,7 @@ async function connect(url, onEvent = () => {}) {
       disconnected();
       socket.close();
     },
-    call(method, params = {}) {
+    call(method, params = {}, sessionId) {
       return new Promise((resolve, reject) => {
         const request = ++id;
         const timeout = setTimeout(() => pending.get(request)?.({ error: { message: "CDP timed out" } }), 30_000);
@@ -179,7 +180,7 @@ async function connect(url, onEvent = () => {}) {
           if (error) reject(new Error(`${method}: ${error.message}`));
           else resolve(result);
         });
-        try { socket.send(JSON.stringify({ id: request, method, params })); }
+        try { socket.send(JSON.stringify({ id: request, method, params, sessionId })); }
         catch (error) { pending.get(request)({ error }); }
       });
     },
@@ -360,23 +361,37 @@ async function json(url) {
   return response.json();
 }
 
-function handleEvent(report, origin, { method, params }) {
+function handleEvent(report, origin, { method, params, sessionId }, allowed) {
   const { errors, networkRequestUrls, externalRequests } = report;
-  if (method === "Network.requestWillBeSent" || method === "Network.webSocketCreated") {
+  if (method === "Network.requestWillBeSent" || method === "Network.webSocketCreated" || method === "Network.webTransportCreated") {
     const url = params.request?.url ?? params.url;
     networkRequestUrls.push(url);
-    if (isExternalRequest(url, origin)) externalRequests.push(url);
+    if (isExternalRequest(url, origin, allowed)) externalRequests.push(url);
+    if (allowed?.has(url)) report.transports.push(new URL(url).protocol === "ws:" ? "WS" : "WT");
   } else if (method === "Network.loadingFailed") {
     errors.push({ source: "network", type: params.type, message: params.errorText });
   } else if (method === "Runtime.consoleAPICalled" && ["error", "assert"].includes(params.type)) {
-    errors.push({ source: "console", type: params.type,
+    // The platform bridge requests recovery once while the initial sink awaits a gesture.
+    // Keep that request visible in the report. Never excuse worker or post-gesture errors.
+    if (allowed && !sessionId && !report.audioRecoveryRequests && !report.state?.audio.gestures &&
+        params.type === "error" && params.args.length === 1 && params.args[0].value === "WebAudio output recovery requested") {
+      report.audioRecoveryRequests = 1;
+      return;
+    }
+    errors.push({ source: sessionId ? "worker console" : "console", type: params.type,
       message: params.args.map((arg) => arg.description ?? arg.value ?? arg.type).join(" ") });
   } else if (method === "Runtime.exceptionThrown") {
     const { exception, text, url, lineNumber } = params.exceptionDetails;
-    errors.push({ source: "Runtime.exceptionThrown", type: exception?.className ?? "exception",
+    errors.push({ source: sessionId ? "worker exception" : "Runtime.exceptionThrown", type: exception?.className ?? "exception",
       message: exception?.description ?? `${text} at ${url}:${lineNumber}` });
   } else if (method === "Log.entryAdded" && params.entry.level === "error") {
     const { source, text } = params.entry;
+    if (allowed && source === "network" && !report.pinRejection &&
+        [...allowed].some((url) => url.startsWith("https:") && text.startsWith("Failed to establish a connection to " + url + ": ")) &&
+        text.includes("QUIC_TLS_CERTIFICATE_UNKNOWN") && text.includes("CERTIFICATE_VERIFY_FAILED")) {
+      report.pinRejection = "QUIC_TLS_CERTIFICATE_UNKNOWN";
+      return;
+    }
     errors.push({ source: `browser log (${source})`, type: "error", message: text });
   }
 }
@@ -440,7 +455,7 @@ async function qualifyWave11({ evaluate, sample, wait, screenshot }, filename, r
   verifyWave11Pixels(pixelChecks);
 }
 
-async function qualify(page, args, report) {
+async function qualify(page, args, report, browser) {
   const call = page.call;
   const wave = args.scenario === "waves_10b_10e";
   const wave11 = args.scenario === "wave11";
@@ -479,7 +494,9 @@ async function qualify(page, args, report) {
   assert.notEqual(report.adapterExpectation.status, "mismatch",
     `Expected canvas adapter ${report.adapterExpectation.expected}, got ${JSON.stringify(report.canvasAdapter)}`);
 
-  if (args.scenario === "first_game") {
+  if (liveScenarios.includes(args.scenario)) {
+    await qualifyLive({ call, evaluate, sample, wait, screenshot, browser, until }, args, report);
+  } else if (args.scenario === "first_game") {
     const before = await screenshot(beforeFile);
     const initialPixels = firstGamePixels(before);
     assertFirstGame(initialPixels);
@@ -595,7 +612,7 @@ async function run(args) {
     errors: [], requests: [], networkRequestUrls: [], externalRequests: [] };
   if (wave11) report.wave11 = { schemaVersion: WAVE11_REPORT_VERSION };
   const reportFile = path.resolve(args.report ?? args.screenshot.replace(/\.png$/i, ".json"));
-  let scratch, profile, server, child, browser, page, failure;
+  let scratch, profile, server, child, browser, page, failure, host, config, allowed;
   const cleanupErrors = [];
   const cleanup = async (step, operation) => {
     try { await operation(); }
@@ -624,8 +641,26 @@ async function run(args) {
       report.webGpuFeatureStatus = gpu.featureStatus?.webgpu;
     }
     const tabs = await json(`${cdpUrl}/json/list`);
+    if (liveScenarios.includes(args.scenario)) {
+      report.transports = [];
+      host = startHost(args, report, deadline);
+      config = await host.ready;
+      allowed = endpoints(args.scenario, config.url);
+      report.workers = { attached: 0, detached: 0, console: 0 };
+    }
+    const workerSessions = new Set();
     page = await connect(tabs.find(({ type }) => type === "page").webSocketDebuggerUrl,
-      (event) => handleEvent(report, origin, event));
+      (event) => {
+        if (config) workerEvents(page, report, event, workerSessions);
+        handleEvent(report, origin, event, allowed);
+      });
+    if (config) {
+      await page.call("Target.setAutoAttach", { autoAttach: true, waitForDebuggerOnStart: true, flatten: true,
+        filter: [{ type: "worker" }, { type: "worklet" }] });
+      await page.call("Page.addScriptToEvaluateOnNewDocument", {
+        source: "(" + installLive.toString() + ")(" + JSON.stringify(config) + ");",
+      });
+    }
     await Promise.all([page.call("Page.enable"), page.call("Runtime.enable"), page.call("Log.enable"), page.call("Network.enable")]);
     await page.call("Emulation.setDeviceMetricsOverride", {
       width: WIDTH, height: HEIGHT, deviceScaleFactor: 1, mobile: false,
@@ -635,11 +670,12 @@ async function run(args) {
     });
     const navigation = await page.call("Page.navigate", { url: `${origin}/index.html` });
     if (navigation.errorText) throw new Error(navigation.errorText);
-    await qualify(page, args, report);
+    await qualify(page, args, report, browser);
   } catch (error) {
     failure = error;
   } finally {
     try {
+      if (host) await cleanup("Stop native host", () => host.stop());
       await cleanup("Close page CDP", () => page?.close());
       await cleanup("Stop browser", () => child?.stop(browser));
       if (server) {
@@ -692,9 +728,10 @@ async function run(args) {
 
 try {
   const { values } = parseArgs({ options: Object.fromEntries(
-    ["dir", "scenario", "screenshot", "report", "scratch-dir", "browser"].map((name) => [name, { type: "string" }])) });
+    ["dir", "scenario", "screenshot", "report", "scratch-dir", "browser", "host"].map((name) => [name, { type: "string" }])) });
   if (!values.dir || !values.screenshot?.toLowerCase().endsWith(".png") ||
-      !["first_game", "multi_wasm", "waves_10b_10e", "wave11"].includes(values.scenario)) {
+      !["first_game", "multi_wasm", "waves_10b_10e", "wave11", ...liveScenarios].includes(values.scenario) ||
+      (liveScenarios.includes(values.scenario) && !values.host)) {
     throw new Error("Usage: node browser_cdp.mjs --dir EXPORT --scenario SCENARIO --screenshot IMAGE.png [--report REPORT.json] [--browser BROWSER] [--scratch-dir DIR]");
   }
   await run(values);

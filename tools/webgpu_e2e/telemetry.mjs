@@ -3,6 +3,8 @@ export function installTelemetry(scenario, baselineFrame) {
   const waves = scenario === "waves_10b_10e", wave11 = scenario === "wave11";
   const stats = () => Object.create(null);
   const audio = { gestures: 0, worklets: 0, audibleChunks: 0, peak: 0 };
+  const live = scenario === "dw5_wt" || scenario === "dw5_ws_fallback";
+  if (live) Object.assign(audio, { bursts: 0, audibleFrames: 0, quietFrames: 0 });
   const gpu = { adapters: [], submitted: 0, completed: 0, peakInFlight: 0,
     compute: stats(), computeEntries: stats(), indirect: stats() };
   const state = { ready: 0, raf: 0, collisions: 0, audio, gpu, errors: [] };
@@ -726,6 +728,19 @@ export function installTelemetry(scenario, baselineFrame) {
           ports.set(node.port, pending);
           node.addEventListener("processorerror", () => failure("AudioWorklet", "PCM processor failed"));
           node.port.addEventListener("message", ({ data }) => {
+            // Count frames in the stereo buffers returned by the worklet after consumption.
+            // Allow brief zero crossings within the fixture's single 120 ms pickup sound.
+            if (live && data?.[1] instanceof Float32Array) {
+              const pcm = data[1];
+              for (let i = 0; i < pcm.length; i += 2) {
+                if (Math.max(Math.abs(pcm[i]), Math.abs(pcm[i + 1])) > 0.0001) {
+                  if (!audio.audibleFrames || audio.quietFrames >= node.context.sampleRate * 0.01) audio.bursts++;
+                  audio.audibleFrames++;
+                  audio.quietFrames = 0;
+                } else audio.quietFrames++;
+              }
+              audio.rate = node.context.sampleRate;
+            }
             if (data?.[1] instanceof Float32Array && pending.delete(data[0])) audio.audibleChunks += 1;
           });
         });

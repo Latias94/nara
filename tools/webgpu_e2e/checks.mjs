@@ -22,9 +22,9 @@ export function launchOverrides(env) {
   };
 }
 
-export function isExternalRequest(url, origin) {
+export function isExternalRequest(url, origin, allowed) {
   if (!/^(https?|wss?):/i.test(url)) return false;
-  try { return new URL(url).origin !== origin; }
+  try { return new URL(url).origin !== origin && !allowed?.has(url); }
   catch { return true; }
 }
 
