@@ -49,6 +49,8 @@ impl SpineRenderScratch {
             let count =
                 u32::try_from(draw.index_count).map_err(|_| DynamicMesh2dError::Capacity)?;
             let mut batch = DynamicDraw2d::new(page.textures.texture.clone(), first, count);
+            // Keep the full-page normal clamp. Clipped or merged geometry
+            // cannot recover the original atlas region boundaries.
             batch.normal_texture = page.textures.normal.clone();
             batch.lit = batch.normal_texture.is_some();
             batch.alpha_encoding = page.encoding;

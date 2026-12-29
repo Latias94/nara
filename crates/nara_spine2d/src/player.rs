@@ -4,10 +4,11 @@ use nara_app::{
     RealTime, SimClock, VirtualTime,
 };
 use nara_ecs::{
-    Component, Entity, Local, Message, MessageWriter, Query, Res,
+    Component, DetectChangesMut, Entity, Local, Message, MessageWriter, Query, Res,
+    bevy_ecs::{lifecycle::HookContext, world::DeferredWorld},
     schedule::{IntoScheduleConfigs, SystemSet},
 };
-use nara_render_data::DynamicMesh2d;
+use nara_render_data::{DynamicGeometry2d, DynamicMesh2d};
 use spine2d::{
     AnimationEventRecord, AnimationState, AnimationStateData, AnimationStateEvent, Physics,
     Skeleton, TrackEntryHandle,
@@ -46,8 +47,11 @@ pub enum SpineCommand {
     },
 }
 impl SpineCommand {
-    fn apply(self, state: &mut AnimationState) -> Result<(), spine2d::Error> {
+    fn apply(self, state: &mut AnimationState) -> Result<(), SpineError> {
         match self {
+            Self::Add { delay, .. } | Self::AddEmpty { delay, .. } if !delay.is_finite() => {
+                return Err(SpineError::InvalidDelay(delay));
+            }
             Self::Set {
                 track,
                 animation,
@@ -89,10 +93,42 @@ pub struct SpineFailure {
     pub error: SpineError,
 }
 
+// Snapshot identity distinguishes our last successful publication from a host
+// replacement, even when two meshes happen to have the same revision number.
+struct MeshPublication {
+    previous: DynamicMesh2d,
+    published: Arc<DynamicGeometry2d>,
+}
+impl MeshPublication {
+    fn owns(&self, mesh: &DynamicMesh2d) -> bool {
+        std::ptr::eq(self.published.as_ref(), &**mesh)
+    }
+}
+
+fn restore_mesh(mut world: DeferredWorld<'_>, context: HookContext) {
+    if let Some(publication) = world
+        .get_mut::<SpinePlayer>(context.entity)
+        .and_then(|mut player| player.publication.take())
+        && let Some(mut mesh) = world.get_mut::<DynamicMesh2d>(context.entity)
+        && publication.owns(&mesh)
+    {
+        *mesh = publication.previous;
+    }
+}
+
+/// Publishes into the required mesh while attached. Removing or replacing the
+/// player restores the previous snapshot (empty for an auto-added mesh) unless
+/// the host has since written its own geometry. A missing mesh suspends only
+/// publication and reports [`SpineError::MissingMesh`] until reinserted.
 #[derive(Component)]
 #[require(DynamicMesh2d)]
+#[component(on_discard = restore_mesh)]
 pub struct SpinePlayer {
+    /// Requested clock. Changes after the frame-start latch take effect on the
+    /// next host frame, even when this frame has no fixed steps.
     pub clock: SimClock,
+    frame_clock: Option<(u64, SimClock)>,
+    publication: Option<MeshPublication>,
     asset: SpineAsset,
     skeleton: Skeleton,
     state: AnimationState,
@@ -126,6 +162,8 @@ impl SpinePlayer {
         );
         Self {
             clock,
+            frame_clock: None,
+            publication: None,
             asset,
             skeleton,
             state,
@@ -135,6 +173,41 @@ impl SpinePlayer {
     }
     pub fn asset(&self) -> &SpineAsset {
         &self.asset
+    }
+    fn clock_for_frame(&mut self, frame: u64) -> SimClock {
+        if let Some((latched, clock)) = self.frame_clock
+            && latched == frame
+        {
+            return clock;
+        }
+        self.frame_clock = Some((frame, self.clock));
+        self.clock
+    }
+
+    fn publish(
+        &mut self,
+        scratch: &mut SpineRenderScratch,
+        mesh: Option<&mut DynamicMesh2d>,
+    ) -> Result<(), SpineError> {
+        let Some(mesh) = mesh else {
+            self.publication = None;
+            return Err(SpineError::MissingMesh);
+        };
+        if self.publication.as_ref().is_some_and(|p| !p.owns(mesh)) {
+            self.publication = None;
+        }
+        let previous = self.publication.is_none().then(|| mesh.clone());
+        scratch.sync(self, mesh)?;
+        let published = mesh.snapshot();
+        if let Some(previous) = previous {
+            self.publication = Some(MeshPublication {
+                previous,
+                published,
+            });
+        } else if let Some(publication) = &mut self.publication {
+            publication.published = published;
+        }
+        Ok(())
     }
     pub fn skeleton(&self) -> &Skeleton {
         &self.skeleton
@@ -223,6 +296,7 @@ impl Plugin for Spine2dPlugin {
     fn build(&self, app: &mut App) -> Result<(), PluginError> {
         app.add_message::<SpineEvent>()?
             .add_message::<SpineFailure>()?
+            .add_systems(CoreStage::First, latch_clocks)?
             .add_systems(
                 CoreStage::FixedUpdate,
                 advance_players::<true>.in_set(SpineUpdateSet),
@@ -234,20 +308,27 @@ impl Plugin for Spine2dPlugin {
         Ok(())
     }
 }
+fn latch_clocks(real: Res<RealTime>, mut players: Query<&mut SpinePlayer>) {
+    for mut player in &mut players {
+        player.bypass_change_detection().clock_for_frame(real.frame);
+    }
+}
 fn advance_players<const FIXED: bool>(
     fixed: Res<FixedTime>,
     real: Res<RealTime>,
     scaled: Res<VirtualTime>,
-    mut players: Query<(Entity, &mut SpinePlayer, &mut DynamicMesh2d)>,
+    mut players: Query<(Entity, &mut SpinePlayer, Option<&mut DynamicMesh2d>)>,
     mut scratch: Local<SpineRenderScratch>,
     mut events: MessageWriter<SpineEvent>,
     mut failures: MessageWriter<SpineFailure>,
 ) {
     for (entity, mut player, mut mesh) in &mut players {
-        if (player.clock == SimClock::Fixed) != FIXED {
+        // Also latch players spawned after First and exact fixed-only frames.
+        let clock = player.bypass_change_detection().clock_for_frame(real.frame);
+        if (clock == SimClock::Fixed) != FIXED {
             continue;
         }
-        let delta = match player.clock {
+        let delta = match clock {
             SimClock::Fixed => fixed.delta_seconds(),
             SimClock::Real => real.delta_seconds(),
             SimClock::Virtual => scaled.delta_seconds(),
@@ -256,7 +337,7 @@ fn advance_players<const FIXED: bool>(
             .step(delta, |record| {
                 events.write(SpineEvent { entity, record });
             })
-            .and_then(|()| scratch.sync(&player, &mut mesh));
+            .and_then(|()| player.publish(&mut scratch, mesh.as_deref_mut()));
         if let Err(error) = result {
             failures.write(SpineFailure { entity, error });
         }

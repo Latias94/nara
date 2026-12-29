@@ -1,10 +1,17 @@
 use nara_asset::{AssetSlot, TextureRef, image::ImageAsset};
 use nara_render_data::AlphaEncoding2d;
-use spine2d::{Atlas, AtlasId, AtlasPage, SkeletonData};
+use spine2d::{Atlas, AtlasId, AtlasPage, AttachmentData, SkeletonData};
 use std::sync::Arc;
 
-/// Independent file caps plus the parser's decoded memory, bone, slot, page,
-/// sequence, vertex and timeline budgets. The tighter input cap wins.
+/// Each file's byte cap applies before parsing, limited further by
+/// `runtime.max_input_bytes`. spine2d 0.6 builds the JSON `Root` before
+/// enforcing structural limits. These budgets cannot bound peak allocation.
+/// Decoded byte accounting, JSON depth and linked mesh resolution depth
+/// apply only during parsing.
+///
+/// All entry points check decoded bones, slots, skins, attachments, vertices,
+/// sequences, animations, timelines, frames, atlas pages and regions before
+/// resolving textures in [`SpineAsset::bind`].
 #[derive(Clone, Copy, Debug)]
 pub struct LoadLimits {
     pub max_json_bytes: usize,
@@ -26,6 +33,7 @@ impl Default for LoadLimits {
     }
 }
 impl LoadLimits {
+    #[cfg(any(feature = "json", feature = "binary"))]
     fn parser(self, bytes: usize) -> spine2d::LoadLimits {
         spine2d::LoadLimits {
             max_input_bytes: self.runtime.max_input_bytes.min(bytes),
@@ -36,92 +44,9 @@ impl LoadLimits {
             ..self.runtime
         }
     }
-}
 
-#[derive(Debug, thiserror::Error)]
-pub enum SpineError {
-    #[error(transparent)]
-    Runtime(#[from] spine2d::Error),
-    #[error("missing texture for atlas page {index} ({path})")]
-    MissingPage { index: usize, path: String },
-    #[error("unresolved atlas region or page for {0}")]
-    UnresolvedRegion(Arc<str>),
-    #[error(transparent)]
-    Mesh(#[from] nara_render_data::DynamicMesh2dError),
-    #[error("invalid animation delta {0}")]
-    InvalidDelta(f32),
-}
-
-#[derive(Debug, Clone)]
-pub struct SpinePageTextures {
-    pub texture: TextureRef,
-    /// A matching normal atlas enables lighting for this page.
-    pub normal: Option<AssetSlot<ImageAsset>>,
-}
-impl SpinePageTextures {
-    pub fn new(texture: impl Into<TextureRef>) -> Self {
-        Self {
-            texture: texture.into(),
-            normal: None,
-        }
-    }
-}
-#[derive(Debug)]
-pub struct SpinePage {
-    pub textures: SpinePageTextures,
-    pub encoding: AlphaEncoding2d,
-}
-
-#[derive(Debug)]
-struct AssetData {
-    data: Arc<SkeletonData>,
-    atlas: Arc<Atlas>,
-    pages: Vec<SpinePage>,
-}
-
-/// Immutable shared export. Page names are resolved exactly once at admission.
-#[derive(Debug, Clone)]
-pub struct SpineAsset(Arc<AssetData>);
-impl SpineAsset {
-    #[cfg(feature = "json")]
-    pub fn from_json(
-        json: &str,
-        atlas: &str,
-        limits: LoadLimits,
-        resolve: impl FnMut(&AtlasPage) -> Option<SpinePageTextures>,
-    ) -> Result<Self, SpineError> {
-        let atlas = Atlas::parse_with_limits(atlas, &limits.parser(limits.max_atlas_bytes))?;
-        let data = SkeletonData::from_json_str_with_limits(
-            json,
-            1.,
-            limits.parser(limits.max_json_bytes),
-        )?;
-        Self::bind(data, Arc::new(atlas), limits, resolve)
-    }
-    #[cfg(feature = "binary")]
-    pub fn from_binary(
-        bytes: &[u8],
-        atlas: &str,
-        limits: LoadLimits,
-        resolve: impl FnMut(&AtlasPage) -> Option<SpinePageTextures>,
-    ) -> Result<Self, SpineError> {
-        let atlas = Atlas::parse_with_limits(atlas, &limits.parser(limits.max_atlas_bytes))?;
-        let data = SkeletonData::from_skel_bytes_with_limits(
-            bytes,
-            1.,
-            limits.parser(limits.max_binary_bytes),
-        )?;
-        Self::bind(data, Arc::new(atlas), limits, resolve)
-    }
-
-    /// Also available without parsers for hosts supplying already decoded exports.
-    pub fn bind(
-        data: Arc<SkeletonData>,
-        atlas: Arc<Atlas>,
-        limits: LoadLimits,
-        mut resolve: impl FnMut(&AtlasPage) -> Option<SpinePageTextures>,
-    ) -> Result<Self, SpineError> {
-        let budget = limits.parser(limits.max_atlas_bytes);
+    fn admit(self, data: &SkeletonData, atlas: &Atlas) -> Result<(), spine2d::Error> {
+        let budget = self.runtime;
         let check = |limit, actual, max| {
             if actual > max {
                 Err(spine2d::Error::LimitExceeded {
@@ -149,29 +74,236 @@ impl SpineAsset {
         check("max_skins", data.skins().len(), budget.max_skins)?;
         let mut total = 0usize;
         for skin in data.skins() {
-            let count = skin.attachments().count();
-            check(
-                "max_attachments_per_skin",
-                count,
-                budget.max_attachments_per_skin,
-            )?;
-            total = total.saturating_add(count);
-            check("max_attachments", total, limits.max_attachments)?;
+            for (index, entry) in skin.attachments().enumerate() {
+                check(
+                    "max_attachments_per_skin",
+                    index + 1,
+                    budget.max_attachments_per_skin,
+                )?;
+                total = total.saturating_add(1);
+                check("max_attachments", total, self.max_attachments)?;
+                let (vertices, sequence) = match entry.attachment() {
+                    AttachmentData::Region(a) => (None, Some(a.sequence())),
+                    AttachmentData::Mesh(a) => (Some(a.vertices()), Some(a.sequence())),
+                    AttachmentData::Path(a) => (Some(a.vertices()), None),
+                    AttachmentData::Clipping(a) => (Some(a.vertices()), None),
+                    AttachmentData::BoundingBox(a) => (Some(a.vertices()), None),
+                    AttachmentData::Point(_) => continue,
+                };
+                if let Some(vertices) = vertices {
+                    check(
+                        "max_vertices_per_attachment",
+                        vertices.vertex_count(),
+                        budget.max_vertices_per_attachment,
+                    )?;
+                }
+                if let Some(seq) = sequence.filter(|seq| seq.has_path_suffix()) {
+                    check("max_sequence_count", seq.count(), budget.max_sequence_count)?;
+                    check(
+                        "max_sequence_digits",
+                        seq.digits(),
+                        budget.max_sequence_digits,
+                    )?;
+                }
+            }
         }
+        check(
+            "max_animations",
+            data.animations().len(),
+            budget.max_animations,
+        )?;
+        for animation in data.animations() {
+            check(
+                "max_timelines_per_animation",
+                animation.timelines().len(),
+                budget.max_timelines_per_animation,
+            )?;
+            for timeline in animation.timelines() {
+                check(
+                    "max_frames_per_timeline",
+                    frame_count(timeline),
+                    budget.max_frames_per_timeline,
+                )?;
+            }
+        }
+        Ok(())
+    }
+}
+
+// spine2d 0.6 exposes frame storage on each concrete timeline.
+fn frame_count(timeline: &spine2d::Timeline) -> usize {
+    use spine2d::{
+        BoneTimeline as Bone, PathConstraintTimeline as Path, PhysicsConstraintTimeline as Physics,
+        Timeline as T,
+    };
+    match timeline {
+        T::Event(t) => t.frame_count(),
+        T::SlotAttachment(t) => t.frames.len(),
+        T::Deform(t) => t.frames.len(),
+        T::Sequence(t) => t.frames.len(),
+        T::Bone(Bone::Rotate(t)) => t.frames.len(),
+        T::Bone(Bone::Translate(t)) => t.frames.len(),
+        T::Bone(Bone::TranslateX(t)) => t.frames.len(),
+        T::Bone(Bone::TranslateY(t)) => t.frames.len(),
+        T::Bone(Bone::Scale(t)) => t.frames.len(),
+        T::Bone(Bone::ScaleX(t)) => t.frames.len(),
+        T::Bone(Bone::ScaleY(t)) => t.frames.len(),
+        T::Bone(Bone::Shear(t)) => t.frames.len(),
+        T::Bone(Bone::ShearX(t)) => t.frames.len(),
+        T::Bone(Bone::ShearY(t)) => t.frames.len(),
+        T::Bone(Bone::Inherit(t)) => t.frames.len(),
+        T::SlotColor(t) => t.frames.len(),
+        T::SlotRgb(t) => t.frames.len(),
+        T::SlotAlpha(t) => t.frames.len(),
+        T::SlotRgba2(t) => t.frames.len(),
+        T::SlotRgb2(t) => t.frames.len(),
+        T::IkConstraint(t) => t.frames.len(),
+        T::TransformConstraint(t) => t.frames.len(),
+        T::PathConstraint(Path::Position(t)) => t.frames.len(),
+        T::PathConstraint(Path::Spacing(t)) => t.frames.len(),
+        T::PathConstraint(Path::Mix(t)) => t.frames.len(),
+        T::PhysicsConstraint(
+            Physics::Inertia(t)
+            | Physics::Strength(t)
+            | Physics::Damping(t)
+            | Physics::Mass(t)
+            | Physics::Wind(t)
+            | Physics::Gravity(t)
+            | Physics::Mix(t),
+        ) => t.frames.len(),
+        T::PhysicsReset(t) => t.frames.len(),
+        T::SliderTime(t) | T::SliderMix(t) => t.frames.len(),
+        T::DrawOrder(t) => t.frames.len(),
+        T::DrawOrderFolder(t) => t.frames.len(),
+    }
+}
+
+#[derive(Debug, thiserror::Error)]
+pub enum SpineAssetError {
+    #[error(transparent)]
+    Runtime(#[from] spine2d::Error),
+    #[error("missing texture for atlas page {index} ({path})")]
+    MissingPage { index: usize, path: String },
+    #[error("missing nonzero dimensions for atlas page {page}")]
+    MissingPageSize { page: usize },
+}
+
+#[derive(Debug, thiserror::Error)]
+pub enum SpineError {
+    #[error(transparent)]
+    Runtime(#[from] spine2d::Error),
+    #[error("unresolved atlas region or page for {0}")]
+    UnresolvedRegion(Arc<str>),
+    #[error(transparent)]
+    Mesh(#[from] nara_render_data::DynamicMesh2dError),
+    #[error("invalid animation delta {0}")]
+    InvalidDelta(f32),
+    #[error("invalid animation delay {0}")]
+    InvalidDelay(f32),
+    #[error("missing DynamicMesh2d for Spine pose publication")]
+    MissingMesh,
+}
+
+#[derive(Debug, Clone)]
+pub struct SpinePageTextures {
+    pub texture: TextureRef,
+    /// Image dimensions in pixels, used only when the atlas lacks a valid size.
+    pub size: Option<[u32; 2]>,
+    /// A matching normal atlas enables lighting for this page.
+    /// Sampling clamps to the full page `[0, 0, 1, 1]`. spine2d 0.6 merges draws
+    /// without exposing per-region bounds. Use single-region pages or padded
+    /// normal sheets to avoid bleeding across region edges.
+    pub normal: Option<AssetSlot<ImageAsset>>,
+}
+impl SpinePageTextures {
+    pub fn new(texture: impl Into<TextureRef>) -> Self {
+        Self {
+            texture: texture.into(),
+            size: None,
+            normal: None,
+        }
+    }
+    pub fn with_size(mut self, width: u32, height: u32) -> Self {
+        self.size = Some([width, height]);
+        self
+    }
+}
+#[derive(Debug)]
+pub struct SpinePage {
+    pub textures: SpinePageTextures,
+    pub encoding: AlphaEncoding2d,
+}
+
+#[derive(Debug)]
+struct AssetData {
+    data: Arc<SkeletonData>,
+    atlas: Arc<Atlas>,
+    pages: Vec<SpinePage>,
+}
+
+/// Immutable shared export. Page names are resolved exactly once at admission.
+#[derive(Debug, Clone)]
+pub struct SpineAsset(Arc<AssetData>);
+impl SpineAsset {
+    #[cfg(feature = "json")]
+    pub fn from_json(
+        json: &str,
+        atlas: &str,
+        limits: LoadLimits,
+        resolve: impl FnMut(&AtlasPage) -> Option<SpinePageTextures>,
+    ) -> Result<Self, SpineAssetError> {
+        let atlas = Atlas::parse_with_limits(atlas, &limits.parser(limits.max_atlas_bytes))?;
+        let data = SkeletonData::from_json_str_with_limits(
+            json,
+            1.,
+            limits.parser(limits.max_json_bytes),
+        )?;
+        Self::bind(data, Arc::new(atlas), limits, resolve)
+    }
+    #[cfg(feature = "binary")]
+    pub fn from_binary(
+        bytes: &[u8],
+        atlas: &str,
+        limits: LoadLimits,
+        resolve: impl FnMut(&AtlasPage) -> Option<SpinePageTextures>,
+    ) -> Result<Self, SpineAssetError> {
+        let atlas = Atlas::parse_with_limits(atlas, &limits.parser(limits.max_atlas_bytes))?;
+        let data = SkeletonData::from_skel_bytes_with_limits(
+            bytes,
+            1.,
+            limits.parser(limits.max_binary_bytes),
+        )?;
+        Self::bind(data, Arc::new(atlas), limits, resolve)
+    }
+
+    /// Also available without parsers for hosts supplying already decoded exports.
+    pub fn bind(
+        data: Arc<SkeletonData>,
+        mut atlas: Arc<Atlas>,
+        limits: LoadLimits,
+        mut resolve: impl FnMut(&AtlasPage) -> Option<SpinePageTextures>,
+    ) -> Result<Self, SpineAssetError> {
+        limits.admit(&data, &atlas)?;
         let mut pages = Vec::with_capacity(atlas.pages().len());
-        for page in atlas.pages() {
-            let textures = resolve(page).ok_or_else(|| SpineError::MissingPage {
+        for index in 0..atlas.pages().len() {
+            let page = &atlas.pages()[index];
+            let encoding = if page.pma {
+                AlphaEncoding2d::Premultiplied
+            } else {
+                AlphaEncoding2d::Straight
+            };
+            let textures = resolve(page).ok_or_else(|| SpineAssetError::MissingPage {
                 index: page.index,
                 path: page.texture_path.clone(),
             })?;
-            pages.push(SpinePage {
-                textures,
-                encoding: if page.pma {
-                    AlphaEncoding2d::Premultiplied
-                } else {
-                    AlphaEncoding2d::Straight
-                },
-            });
+            if page.width == 0 || page.height == 0 {
+                let [width, height] = textures
+                    .size
+                    .filter(|size| !size.contains(&0))
+                    .ok_or(SpineAssetError::MissingPageSize { page: index })?;
+                Arc::make_mut(&mut atlas).set_page_size(index, width, height)?;
+            }
+            pages.push(SpinePage { textures, encoding });
         }
         Ok(Self(Arc::new(AssetData { data, atlas, pages })))
     }
