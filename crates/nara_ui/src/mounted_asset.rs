@@ -320,7 +320,9 @@ impl ValidatedUiBundlePatch {
 pub(crate) fn install(app: &mut App) -> Result<&mut App, PluginError> {
     app.add_systems(
         CoreStage::Extract,
-        patch_bundles.before(crate::binding::UiBindingSet),
+        patch_bundles
+            .after(nara_render_core::view::RenderExtractSet::PublishSceneResources)
+            .before(crate::binding::UiBindingSet),
     )
 }
 

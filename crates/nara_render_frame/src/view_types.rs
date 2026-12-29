@@ -19,6 +19,8 @@ pub enum RenderExtractSet {
     PbrViews,
     /// The frame host combines contributions for view consumers.
     Views,
+    /// Publish scene-wide resources for the completed views before camera overrides freeze.
+    PublishSceneResources,
 }
 
 /// Independent camera contributions for the shared frame extractor.

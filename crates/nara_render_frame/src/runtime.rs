@@ -71,6 +71,12 @@ impl crate::CanvasCandidate {
         app.init_resource::<RenderImageTargets>()?
             .init_resource::<crate::CanvasCandidate>()?
             .init_resource::<crate::view_values::ResolvedViewExtents>()?
+            .configure_sets(
+                CoreStage::Extract,
+                RenderExtractSet::PublishSceneResources
+                    .after(CameraCanvasSet::Merge)
+                    .before(CameraCanvasSet::Freeze),
+            )?
             .add_systems(
                 CoreStage::Extract,
                 crate::canvas::resolve_canvas
