@@ -281,7 +281,7 @@ pub(crate) struct EyeSolver<'w, 's> {
     collisions: Query<'w, 's, &'static SpringArmCollision3d>,
 }
 /// Separate from the physical arm, which may be pointing in another direction.
-#[derive(Debug, Clone, Copy)]
+#[derive(Debug, Clone, Copy, PartialEq)]
 pub(crate) struct DirectedArm {
     target: Entity,
     distance: f32,

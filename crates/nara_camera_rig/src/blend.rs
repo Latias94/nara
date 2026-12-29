@@ -30,7 +30,7 @@ impl CameraTransition {
 }
 
 /// A transition starts from an owned snapshot, independent of the outgoing entity's lifetime.
-#[derive(Debug)]
+#[derive(Debug, Clone, PartialEq)]
 pub struct CameraBlendState<T> {
     active: Option<Entity>,
     current: Option<T>,
@@ -43,7 +43,7 @@ pub struct CameraBlendState<T> {
 }
 
 /// Snapshot of an in-flight blend. Times are measured in seconds.
-#[derive(Clone, Copy, Debug)]
+#[derive(Clone, Copy, Debug, PartialEq)]
 pub struct CameraBlendTransition<T> {
     pub from: T,
     pub duration: f64,

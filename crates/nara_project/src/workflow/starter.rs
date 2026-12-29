@@ -150,6 +150,10 @@ fn write_2d(destination: &Path, package: &str, cargo: &str) -> Result<(), Starte
         ("assets/white.png", STARTER_IMAGE),
         ("assets/white.png.meta", image_meta.as_bytes()),
         ("src/lib.rs", include_bytes!("template/src/lib.rs")),
+        (
+            "src/gameplay.rs",
+            include_bytes!("template/src/gameplay.rs"),
+        ),
         ("src/main.rs", include_bytes!("template/src/main.rs")),
         (
             "src/editor_play.rs",
@@ -224,6 +228,10 @@ fn write_3d(destination: &Path, package: &str, cargo: &str) -> Result<(), Starte
         ("assets/floor.gltf", floor.as_bytes()),
         ("assets/floor.gltf.meta", floor_meta.as_bytes()),
         ("src/lib.rs", include_bytes!("template_3d/src/lib.rs")),
+        (
+            "src/gameplay.rs",
+            include_bytes!("template_3d/src/gameplay.rs"),
+        ),
         (
             "src/bin/nara_schema.rs",
             include_bytes!("template_3d/src/bin/nara_schema.rs"),

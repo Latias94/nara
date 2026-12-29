@@ -16,8 +16,12 @@ type TransitionField = CameraTransition;
 type TransitionField = ();
 
 #[cfg(feature = "runtime")]
-#[derive(Debug, Default)]
-struct BrainState {
+/// Reversible director state for a single camera in the same world. Entity references
+/// and blend origins retain their identities. The renderer's history token stays live.
+#[derive(Debug, Default, Clone, PartialEq)]
+pub struct CameraBrainCheckpoint {
+    hard_cut: Option<HardCut>,
+    fixed_blend: Option<FixedBlend>,
     blend: CameraBlendState<CameraShot>,
     pending: Vec<crate::effects::CameraCut<'static>>,
     kind: Option<ShotKind>,
@@ -26,6 +30,33 @@ struct BrainState {
     arm: Option<crate::controls::DirectedArm>,
     endpoint: Option<Affine3A>,
 }
+#[cfg(feature = "runtime")]
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+struct HardCut {
+    tick: Option<u64>,
+    sequence: u64,
+    target: Option<Entity>,
+}
+#[cfg(feature = "runtime")]
+#[derive(Debug, Clone, Copy, PartialEq)]
+struct FixedBlend {
+    tick: u64,
+    target: Entity,
+    duration: f32,
+    easing: Easing,
+}
+
+#[cfg(feature = "runtime")]
+#[derive(Debug, Default)]
+struct Presented {
+    cut: Option<HardCut>,
+    blend: Option<(FixedBlend, f64)>,
+}
+#[cfg(not(feature = "runtime"))]
+type Presented = ();
+
+#[cfg(feature = "runtime")]
+type BrainState = CameraBrainCheckpoint;
 #[cfg(not(feature = "runtime"))]
 type BrainState = ();
 
@@ -113,6 +144,10 @@ pub struct CameraBrain {
     #[schema(skip)]
     #[cfg_attr(not(feature = "runtime"), allow(dead_code))]
     state: BrainState,
+    // Receipts for the last displayed transitions, deliberately outside rollback state.
+    #[schema(skip)]
+    #[cfg_attr(not(feature = "runtime"), allow(dead_code))]
+    presented: Presented,
 }
 
 impl Clone for CameraBrain {
@@ -136,6 +171,7 @@ impl CameraBrain {
             default_blend_easing: Easing::Linear,
             #[cfg(feature = "runtime")]
             state: BrainState::default(),
+            presented: Default::default(),
             #[cfg(not(feature = "runtime"))]
             state: (),
         }
@@ -151,6 +187,17 @@ impl CameraBrain {
 
 #[cfg(feature = "runtime")]
 impl CameraBrain {
+    #[must_use]
+    pub fn checkpoint(&self) -> CameraBrainCheckpoint {
+        self.state.clone()
+    }
+
+    /// Replace the entire branch, including queued cuts. Unlike prefab cloning, this
+    /// retains the sampled shot and in-flight blend. Restore authored settings separately.
+    pub fn restore_checkpoint(&mut self, saved: &CameraBrainCheckpoint) {
+        self.state.clone_from(saved);
+    }
+
     #[must_use]
     pub const fn active(&self) -> Option<Entity> {
         self.state.blend.active()
