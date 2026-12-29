@@ -2240,13 +2240,14 @@ fn write_override_into_maps(
             && let Some(delta) =
                 build_single_key_patch(&list_shape, item_key, field_tail, value.clone())
         {
-            let composed = compose_keyed_list_patches(&existing_patch, &delta, &list_shape, None)
-                .map_err(|err| {
-                EditorError::PrefabOverride(PrefabOverrideError::KeyedListPatch(
-                    patch_addr.clone(),
-                    Box::new(err),
-                ))
-            })?;
+            let composed =
+                compose_keyed_list_patches(&existing_patch, &delta, &list_shape, None, None)
+                    .map_err(|err| {
+                        EditorError::PrefabOverride(PrefabOverrideError::KeyedListPatch(
+                            patch_addr.clone(),
+                            Box::new(err),
+                        ))
+                    })?;
             let encoded = encode_keyed_list_patch(&pp, &patch_addr, &composed, catalog, assets)?;
             keyed_list_patches.insert(patch_addr, encoded);
             return Ok(());
@@ -2515,13 +2516,13 @@ fn store_keyed_list_patch_into_maps(
             && let Ok(val) = decode_override_value(&child_path, &child_raw, catalog, assets)
             && let Some(delta) = build_single_key_patch(&list_shape, item_key, field_tail, val)
         {
-            seed_patch = compose_keyed_list_patches(&seed_patch, &delta, &list_shape, None)
+            seed_patch = compose_keyed_list_patches(&seed_patch, &delta, &list_shape, None, None)
                 .map_err(|err| {
-                    EditorError::PrefabOverride(PrefabOverrideError::KeyedListPatch(
-                        key.clone(),
-                        Box::new(err),
-                    ))
-                })?;
+                EditorError::PrefabOverride(PrefabOverrideError::KeyedListPatch(
+                    key.clone(),
+                    Box::new(err),
+                ))
+            })?;
         }
     }
 
@@ -2550,25 +2551,47 @@ fn store_keyed_list_patch_into_maps(
     };
 
     if !seed_patch.is_empty() {
-        prior =
-            compose_keyed_list_patches(&prior, &seed_patch, &list_shape, None).map_err(|err| {
+        prior = compose_keyed_list_patches(&prior, &seed_patch, &list_shape, None, None).map_err(
+            |err| {
                 EditorError::PrefabOverride(PrefabOverrideError::KeyedListPatch(
                     key.clone(),
                     Box::new(err),
                 ))
-            })?;
+            },
+        )?;
     }
 
     let composed = if prior.is_empty() {
         patch_remapped.clone()
     } else {
-        compose_keyed_list_patches(&prior, patch_remapped, &list_shape, Some(resulting_list))
-            .map_err(|err| {
-                EditorError::PrefabOverride(PrefabOverrideError::KeyedListPatch(
-                    key.clone(),
-                    Box::new(err),
-                ))
-            })?
+        // A stored baseline can predate an upstream edit. Only use it as the base when
+        // replaying the prior layer reproduces the current list in authoring coordinates.
+        let base = override_baselines
+            .get(&key)
+            .filter(|b| !b.removed)
+            .and_then(|b| b.value.as_ref())
+            .and_then(|raw| decode_override_value(override_path, raw, catalog, assets).ok())
+            .filter(|base| {
+                let Some(current) = current_list.as_ref().and_then(|v| scope.remap(v).ok()) else {
+                    return false;
+                };
+                prior
+                    .validate_and_apply(base, &list_shape)
+                    .is_ok_and(|value| nara_reflect::same_representation(&value, &current))
+            });
+        compose_keyed_list_patches(
+            &prior,
+            patch_remapped,
+            &list_shape,
+            base.as_ref(),
+            Some(resulting_list),
+        )
+        .map_err(|err| {
+            EditorError::PrefabOverride(PrefabOverrideError::KeyedListPatch(
+                key.clone(),
+                Box::new(err),
+            ))
+        })?
     };
 
     if composed.is_empty() {
