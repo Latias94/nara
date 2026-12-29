@@ -12,8 +12,9 @@ use nara::{
     },
     input::{
         ButtonTransitionPhase::{self, Pressed, Released},
-        GamepadButton, GamepadInputKind, GamepadRumble, ImeEventKind, InputEdge, InputEdgeKind,
-        InputFrame, InputPointerId, InputSeatId, InputSet, InputWindowEvent, InputWindowId,
+        GamepadButton, GamepadInputKind, GamepadRumble, HapticCapability, HapticsMixer,
+        ImeEventKind, InputEdge, InputEdgeKind, InputFrame, InputPointerId, InputSeatId, InputSet,
+        InputWindowEvent, InputWindowId,
     },
     prelude::*,
     render_wgpu::desktop::DesktopPresentation,
@@ -38,6 +39,8 @@ enum Step {
     Focus,
     Preedit,
     Commit,
+    SelectQuest,
+    Navigate,
     Steady,
     #[cfg(feature = "debug-hud")]
     DebugOpen,
@@ -55,15 +58,18 @@ struct Verification {
     input_frame: u64,
     pending: Vec<InputEdgeKind>,
     cues: MessageCursor<UiCueEvent>,
-    rumble: MessageCursor<GamepadRumble>,
     sound_played: bool,
     gamepad_rumbled: bool,
-    baseline_caret_width: f32,
+    baseline_right: f32,
     outside_click_passed: bool,
     steady_frames: u8,
 }
 
 pub(super) fn install(app: &mut App) -> ExampleResult<Receiver<Result<(), String>>> {
+    // The synthetic pad has no OS backend to register its haptic route.
+    app.world_mut()?
+        .resource_mut::<HapticsMixer>()
+        .route_device(GAMEPAD, 1, SEAT, HapticCapability::Available);
     let (done, completion) = mpsc::channel();
     app.insert_resource(UiInputSeat(SEAT))?
         .insert_resource(Verification {
@@ -75,10 +81,9 @@ pub(super) fn install(app: &mut App) -> ExampleResult<Receiver<Result<(), String
             input_frame: 0,
             pending: Vec::new(),
             cues: MessageCursor::default(),
-            rumble: MessageCursor::default(),
             sound_played: false,
             gamepad_rumbled: false,
-            baseline_caret_width: 0.0,
+            baseline_right: 0.0,
             outside_click_passed: false,
             steady_frames: 0,
         })?
@@ -136,13 +141,18 @@ impl Verification {
                     && cue.audio_started
                     && cue.cue.source_kind == ChangeSource::Gamepad
             });
-        self.gamepad_rumbled |= self
-            .rumble
-            .read(world.resource::<Messages<GamepadRumble>>())
-            .any(|rumble| {
-                matches!(rumble, GamepadRumble::Pulse { gamepad: Some(GAMEPAD), weak, duration, .. }
-                if *weak == 0.25 && *duration == Duration::from_millis(60))
-            });
+        // FrameCleanup flushes requests to the backend after Last.
+        self.gamepad_rumbled |=
+            world
+                .resource::<HapticsMixer>()
+                .submissions()
+                .iter()
+                .any(|rumble| {
+                    matches!(rumble,
+                        GamepadRumble::Pulse { gamepad: Some(GAMEPAD), weak, duration, .. }
+                        if *weak == 0.25 && *duration == Duration::from_millis(60)
+                    )
+                });
         let input = world.resource::<InputFrame>();
         self.outside_click_passed |= input.edges().iter().enumerate().any(|(index, edge)| {
             edge.seat == SEAT
@@ -203,18 +213,18 @@ impl Verification {
                 Step::Pulse
             }
             Step::Pulse => {
-                if world.resource::<Menu>().pulses != 1
-                    || !self.sound_played
-                    || !self.gamepad_rumbled
-                {
-                    return Err("South must trigger one menu action with an audio cue and a targeted haptic pulse".into());
+                if world.resource::<Menu>().pulses != 1 || !self.sound_played {
+                    return Err("South must trigger one pulse with an audio cue".into());
                 }
-                let position = callsign_center(world)?;
+                let position = field_center(world, "callsign")?;
                 self.click(position);
                 Step::Focus
             }
             Step::Focus => {
-                self.baseline_caret_width = candidate_width(ime)?;
+                if !self.gamepad_rumbled {
+                    return Err("missing targeted light haptic pulse".into());
+                }
+                self.baseline_right = candidate_right(ime)?;
                 if hint != WindowCursorHint::Override(CursorIcon::Text) {
                     return Err(format!(
                         "expected a text cursor over the callsign, got {hint:?}"
@@ -228,10 +238,19 @@ impl Verification {
                 Step::Preedit
             }
             Step::Preedit => {
-                if candidate_width(ime)? <= self.baseline_caret_width
+                let doc = world.non_send::<Ui>().document(id).ok_or("missing UI")?;
+                let tree = doc.tree();
+                let marked = tree
+                    .find_by_key(doc.root(), "callsign")
+                    .and_then(|n| tree.marked_range_utf16(n));
+                if marked != Some(nara::ui::core::Utf16Range::new(0, 2))
+                    || candidate_right(ime)? <= self.baseline_right
                     || !world.resource::<Menu>().callsign.is_empty()
                 {
-                    return Err("CJK preedit must widen the native candidate rect before publishing a commit".into());
+                    return Err(format!(
+                        "Expected marked CJK preedit and caret motion before commit: {marked:?}, {ime:?}, old right={}",
+                        self.baseline_right
+                    ));
                 }
                 self.pending
                     .push(InputEdgeKind::Ime(ImeEventKind::Commit(CALLSIGN.into())));
@@ -240,6 +259,25 @@ impl Verification {
             Step::Commit => {
                 if world.resource::<Menu>().callsign != CALLSIGN {
                     return Err("the CJK commit did not reach the bound menu resource".into());
+                }
+                let mut point = field_center(world, "quests")?;
+                point.y += 32.;
+                self.click(point);
+                Step::SelectQuest
+            }
+            Step::SelectQuest => {
+                if world.resource::<super::panel::Panel>().selected != 3 {
+                    return Err("click did not activate the fourth visible quest".into());
+                }
+                self.pending.extend(button_pair(|phase| InputEdgeKind::Key {
+                    key: KeyCode::ArrowDown,
+                    phase,
+                }));
+                Step::Navigate
+            }
+            Step::Navigate => {
+                if world.resource::<super::panel::Panel>().selected != 4 {
+                    return Err("ArrowDown did not select the next quest".into());
                 }
                 self.click(Vec2::ZERO);
                 Step::Steady
@@ -322,22 +360,22 @@ fn button_pair(edge: impl FnMut(ButtonTransitionPhase) -> InputEdgeKind) -> [Inp
     [Pressed, Released].map(edge)
 }
 
-fn callsign_center(world: &World) -> Result<Vec2, String> {
+fn field_center(world: &World, key: &str) -> Result<Vec2, String> {
     let id = world.resource::<MenuDocument>().0;
     let ui = world.non_send::<Ui>();
     let document = ui.document(id).ok_or("missing menu document")?;
     let tree = document.tree();
     let rect = tree
-        .find_by_key(document.root(), "callsign")
+        .find_by_key(document.root(), key)
         .and_then(|node| tree.visual_bounds(node))
-        .ok_or("the presented menu has no callsign bounds")?;
+        .ok_or_else(|| format!("missing bounds for {key}"))?;
     Ok(Vec2::new(
         rect.x + rect.width * 0.5,
         rect.y + rect.height * 0.5,
     ))
 }
 
-fn candidate_width(ime: WindowImeState) -> Result<f32, String> {
+fn candidate_right(ime: WindowImeState) -> Result<f32, String> {
     ime.candidate_rect
         .filter(|rect| {
             ime.enabled
@@ -347,6 +385,187 @@ fn candidate_width(ime: WindowImeState) -> Result<f32, String> {
                 && rect.size[1].is_finite()
                 && rect.size[1] > 0.0
         })
-        .map(|rect| rect.size[0])
+        .map(|rect| rect.position[0] + rect.size[0])
         .ok_or_else(|| format!("expected a finite presented IME candidate area, got {ime:?}"))
+}
+
+pub(super) fn capture(dir: &std::path::Path) -> ExampleResult<()> {
+    use super::{configure, panel::Panel, showcase_verify};
+    use nara::{render_core::RenderFrameTarget, render_wgpu::OffscreenRunner};
+
+    std::fs::create_dir_all(dir)?;
+    let mut app = App::new();
+    app.add_plugins(DefaultPlugins::offscreen())?;
+    let (gpu, config) = showcase_verify::request_offscreen()?;
+    let extent = Extent2d::new(640, 400).unwrap();
+    let mut builder = OffscreenRunner::builder(gpu, app, extent, config)?;
+    let primary = builder.primary_image();
+    let target = RenderTarget::Image(primary.image());
+    configure(builder.app_mut(), target)?;
+    builder.app_mut().insert_resource(Menu {
+        pulses: 3,
+        ..Default::default()
+    })?;
+    builder
+        .app_mut()
+        .add_systems(First, capture_input.before(InputSet::ProjectInput))?;
+    builder
+        .app_mut()
+        .add_systems(Update, capture_callsign.before(super::apply_actions))?;
+    let mut runner = builder.start()?;
+    let step = FixedTime::DEFAULT_TIMESTEP;
+    for i in 1..=24 {
+        runner.runtime_mut().drive(step)?;
+        let panel = runner.runtime().world().resource::<Panel>();
+        if i == 8 {
+            check_prompts(runner.runtime().world(), ["A", "LB/RB", "X"])?;
+        }
+        if i == 9 && panel.progress().0 != panel.progress().1 {
+            return Err("skip did not complete the line immediately".into());
+        }
+        if i == 8
+            && (panel.family != Some(PromptFamily::Xbox)
+                || panel.selected != 124
+                || panel.progress().0 == 0
+                || panel.progress().0 >= panel.progress().1)
+        {
+            return Err(format!(
+                "expected gamepad, quest 125 and partial reveal, got {:?}, {}, {}",
+                panel.family,
+                panel.selected,
+                panel.progress().0
+            )
+            .into());
+        }
+    }
+    let frame = runner.step(step)?;
+    let world = runner.runtime().world();
+    let panel = world.resource::<Panel>();
+    check_prompts(world, ["Space", "Tab", "F"])?;
+    let stats = panel.frame;
+    if frame.report.draw_calls(RenderFrameTarget::Image(primary)) == 0
+        || world.resource::<Menu>().callsign != CALLSIGN
+        || panel.family != Some(PromptFamily::KeyboardMouse)
+        || stats.first_visible != Some(122)
+        || stats.visible != 5
+        || stats.mounted > 7
+        || stats.projected != 0
+        || panel.progress().0 != panel.progress().1
+    {
+        return Err(format!(
+            "unexpected capture: {stats:?}, mode={:?}, reveal={}/{}",
+            panel.family,
+            panel.progress().0,
+            panel.progress().1
+        )
+        .into());
+    }
+    runner.write_primary_png(&frame, dir.join("game_ui.png"))?;
+    runner.finish()?;
+    println!(
+        "NARA_GAME_UI quests={} visible={} mounted={} first=122 prompts=gamepad,keyboard reveal=complete callsign={CALLSIGN} capture=640x400",
+        stats.total, stats.visible, stats.mounted
+    );
+    Ok(())
+}
+
+fn capture_input(mut tick: Local<u8>, mut edges: MessageWriter<InputEdge>) {
+    *tick += 1;
+    let mut send = |kind| {
+        edges.write(InputEdge::primary(kind));
+    };
+    match *tick {
+        2 => send(InputEdgeKind::Wheel {
+            pointer: POINTER,
+            delta: Vec2::new(0., -123.),
+            unit: MouseWheelUnit::Lines,
+            phase: TouchPhase::Moved,
+            position: Some(Vec2::new(452., 180.)),
+        }),
+        3 => {
+            send(InputEdgeKind::Gamepad {
+                gamepad: GAMEPAD,
+                kind: GamepadInputKind::Connected,
+            });
+            for phase in [Pressed, Released] {
+                send(InputEdgeKind::Gamepad {
+                    gamepad: GAMEPAD,
+                    kind: GamepadInputKind::Button {
+                        button: GamepadButton::DPadDown,
+                        phase,
+                    },
+                });
+            }
+        }
+        9 => {
+            for phase in [Pressed, Released] {
+                send(InputEdgeKind::Key {
+                    key: KeyCode::KeyF,
+                    phase,
+                });
+            }
+        }
+        _ => {}
+    }
+}
+
+// Image targets have no OS IME. Deliver one composition while the field owns focus.
+fn capture_callsign(
+    id: Res<MenuDocument>,
+    mut ui: NonSendMut<Ui>,
+    mut actions: MessageWriter<UiActionEvent>,
+    mut done: Local<bool>,
+) -> SystemResult {
+    use nara::ui::core::InputEvent;
+    let Some(mut doc) = ui.document_mut(id.0) else {
+        return Ok(());
+    };
+    if *done {
+        return Ok(());
+    }
+    let field = doc
+        .tree()
+        .find_by_key(doc.root(), "callsign")
+        .ok_or("missing callsign")?;
+    doc.set_focus(Some(field));
+    let preedit = InputEvent::ImePreedit {
+        text: "中继".into(),
+        selection_utf16: None,
+    };
+    if !doc.dispatch(preedit).consumed
+        || !doc
+            .dispatch(InputEvent::TextCommit(CALLSIGN.into()))
+            .consumed
+    {
+        return Err("callsign input was rejected".into());
+    }
+    for action in doc.publish_actions()?.into_actions() {
+        if let FretAction::SetPath { path, .. } = action {
+            let name = doc.data().resolve_path(path).map(str::to_owned);
+            actions.write(UiActionEvent {
+                ui: id.0,
+                action,
+                name,
+            });
+        }
+    }
+    doc.set_focus(None);
+    *done = true;
+    Ok(())
+}
+
+fn check_prompts(world: &World, expected: [&str; 3]) -> ExampleResult<()> {
+    let id = world.resource::<MenuDocument>().0;
+    let doc = world.non_send::<Ui>().document(id).ok_or("missing UI")?;
+    for (key, caption) in ["confirm", "navigate", "advance"].into_iter().zip(expected) {
+        let label = doc
+            .tree()
+            .find_by_key(doc.root(), key)
+            .and_then(|n| doc.tree().authored_semantics(n))
+            .and_then(|s| s.label.as_deref());
+        if !label.is_some_and(|v| v.starts_with(caption)) {
+            return Err(format!("expected {caption} for {key}, got {label:?}").into());
+        }
+    }
+    Ok(())
 }
