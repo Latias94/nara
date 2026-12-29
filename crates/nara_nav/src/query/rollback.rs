@@ -11,10 +11,7 @@ use super::*;
 
 impl NavMesh3dQuery {
     pub(crate) fn link_ordinal(&self, id: OffMeshLinkId) -> Option<usize> {
-        let entries = &self.runtime.ids;
-        entries
-            .contains_key(&id)
-            .then(|| entries.keys().filter(|&&key| key < id).count())
+        self.runtime.ids.ordinal(id)
     }
     pub(crate) fn resolve_binding(world: &mut World) {
         if world.contains_resource::<Self>() {
@@ -31,7 +28,7 @@ impl NavMesh3dQuery {
 
     pub(crate) fn checkpoint_eq(&self, other: &Self) -> bool {
         // Snapshot and publication history are restored independently of the host.
-        self.runtime.ids == other.runtime.ids
+        *self.runtime.ids == *other.runtime.ids
             && self.surface.as_ref().map(|s| &s.links.policies)
                 == other.surface.as_ref().map(|s| &s.links.policies)
             && self.gangplanks == other.gangplanks
@@ -49,9 +46,10 @@ impl NavMesh3dQuery {
         digest: &mut CanonicalDigest,
         ordinal: &impl Fn(nara_ecs::Entity) -> Option<u64>,
     ) -> DigestResult {
-        digest.push_bytes(&self.runtime.world.digest());
+        self.runtime.write_digest(digest, |w| w.digest())?;
         digest.push_u64(self.gangplanks.len() as u64);
         for (id, plank) in &self.gangplanks {
+            digest.push_u64(self.runtime.ids[id].0);
             digest.push_f64(plank.settings.engage)?;
             digest.push_f64(plank.settings.release)?;
             digest.push_u64(plank.settings.min_dwell_ticks);
@@ -77,6 +75,7 @@ impl NavMesh3dQuery {
             links.sort_unstable_by_key(|row| *row.0);
             digest.push_u64(links.len() as u64);
             for (id, link) in links {
+                digest.push_u64(self.runtime.ids[id].0);
                 crate::rollback::write_motion(digest, self.motions.get(id), ordinal, dvec3)?;
                 digest.push_u8(surface.links.policies.get(id).copied().unwrap_or_default() as u8);
                 let declaration = link.declaration.link;
@@ -125,6 +124,7 @@ impl NavPath3d {
         for &point in self.source_points.iter() {
             dvec3(digest, point)?;
         }
+        digest.push_u64(self.sequence);
         digest.push_u64(self.corridor.len() as u64);
         for key in self.corridor.surfaces() {
             crate::rollback::surface_key(digest, key)?;
@@ -136,12 +136,7 @@ impl NavPath3d {
             digest.push_bool(link.reverse);
             digest.push_u32(link.tag);
             digest.push_u8(link.area.0);
-            let index = surface.and_then(|surface| {
-                let entries = &surface.links.entries;
-                entries
-                    .contains_key(&link.id)
-                    .then(|| entries.keys().filter(|&&id| id < link.id).count())
-            });
+            let index = surface.and_then(|_| query?.link_ordinal(link.id));
             let index = index.or_else(|| tiled.and_then(|grid| grid.link_ordinal(link.id)));
             digest.push_u64(index.map_or(u64::MAX, |index| index as u64));
         }
@@ -226,7 +221,7 @@ impl NavMesh3dQuery {
         w.put(&self.removal_ancestors)?;
         w.put(&self.carve_revision)?;
         w.put(&self.motions)?;
-        w.put(&self.gangplanks.len())?;
+        w.count::<island::Gangplank>(self.gangplanks.len())?;
         for (id, p) in &self.gangplanks {
             w.put(id)?;
             w.put(&p.settings)?;
@@ -254,7 +249,7 @@ impl NavMesh3dQuery {
                     .collect::<BTreeMap<_, _>>(),
             )?;
             let mut unavailable = s.links.unavailable.iter().copied().collect::<Vec<_>>();
-            unavailable.sort();
+            unavailable.sort_unstable();
             w.put(&unavailable)?;
         }
         Ok(())
@@ -265,18 +260,13 @@ impl NavMesh3dQuery {
         }
         let mut q = candidate.clone();
         let runtime = crate::runtime::Runtime::<hodox::verim::DVec3>::read_root(r)?;
-        let expected = candidate
-            .mesh()
-            .map(|_| {
-                candidate
-                    .portable_checkpoint()
-                    .map(|c| c.meta.bundle_digest)
-            })
-            .transpose()?;
-        runtime.verify_binding(r, expected)?;
         q.set_source_to_local(r.get()?);
         check(*runtime.world.view().origin() == to_h(-q.source_to_local))?;
         q.runtime = runtime;
+        if let Some(asset) = q.mesh() {
+            q.runtime.history.source =
+                crate::runtime::ProductSource::Spatial(asset.shared_bundle());
+        }
         q.filter = r.get()?;
         q.revision = r.get()?;
         q.removal_revision = r.get()?;
@@ -297,10 +287,14 @@ impl NavMesh3dQuery {
                     && settings.min_dwell_ticks > 0
                     && since <= q.runtime.history.tick
                     && q.motions.contains_key(&id)
-                    && q.runtime
-                        .ids
-                        .get(&id)
-                        .is_some_and(|&k| q.view().policy(k) == Some(gate.policy().into())),
+                    && q.runtime.ids.get(&id).is_some_and(|&k| {
+                        let ready = q.view().link(k).is_some();
+                        q.motions[&id].ready == ready
+                            && q.view().policy(k)
+                                == Some(
+                                    crate::traversal::effective_policy(gate.policy(), ready).into(),
+                                )
+                    }),
             )?;
             check(
                 q.gangplanks
@@ -338,13 +332,45 @@ impl NavMesh3dQuery {
             s.links.unavailable = r.get::<Vec<_>>()?.into_iter().collect();
             check(
                 s.links.entries.len() + q.gangplanks.len() == q.runtime.ids.len()
+                    && q.gangplanks.iter().all(|(id, p)| {
+                        !s.links.entries.contains_key(id)
+                            && s.links.policies.get(id).copied().unwrap_or_default()
+                                == p.gate.policy()
+                            && s.links.unavailable.contains(id) != q.motions[id].ready
+                    })
                     && s.links
                         .policies
                         .keys()
+                        .chain(s.links.unavailable.iter())
                         .chain(q.motions.keys())
                         .all(|k| q.runtime.ids.contains_key(k)),
             )?;
-            q.portable_checkpoint()?;
+            // The header binds the installed source. Verify its immutable geometry
+            // separately from the per-root product and its runtime area overrides.
+            let product = q.runtime.bound_product(r)?.ok_or(Bundle)?;
+            let installed = s.asset.bundle();
+            let mut areas = s.areas.iter();
+            for (key, source) in &installed.tiles {
+                let actual = product.tiles.get(key).ok_or(Bundle)?;
+                let mut expected = source.clone();
+                if key.variant.0 == 0 {
+                    for area in &mut expected.areas {
+                        *area = hodox::filter::NavAreaId::new(areas.next().ok_or(Invalid)?.0)
+                            .ok_or(Invalid)?;
+                    }
+                }
+                // Extra islands may have contributed profiles to the sorted table.
+                expected.profile_index = actual.profile_index;
+                if actual != &expected
+                    || product.profiles[actual.profile_index as usize]
+                        != installed.profiles[source.profile_index as usize]
+                {
+                    return Err(Bundle);
+                }
+            }
+            check(areas.next().is_none())?;
+        } else {
+            q.runtime.verify_binding(r, None)?;
         }
         Ok(q)
     }

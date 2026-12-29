@@ -16,7 +16,7 @@ use nara_core::AssetId;
 use super::{
     Cooker, DeliveryError, PSO_MANIFEST, PSO_MANIFEST_COOKED, links::ProductLinks, source::Source,
 };
-use crate::delivery::{check_stop, freshness::CookInputs};
+use crate::delivery::{check_stop, freshness::CookInputs, product_graph::find_product_cycle};
 use crate::{diagnostics::Diagnostic, source::InspectionMode};
 
 pub const DEFAULT_COOK_TOTAL_BYTES: usize = 4usize.saturating_mul(1024 * 1024 * 1024);
@@ -536,7 +536,7 @@ impl Cooker {
                 }
             }
         }
-        if let Some(cycle) = find_product_cycle(&product_graph, stop)? {
+        if let Some(cycle) = find_product_cycle(&product_graph, || check_stop(stop))? {
             let error = self.cycle_error(&cycle, &walk);
             if let Some(diagnostics) = diagnostics.as_deref_mut() {
                 diagnostics.push(Diagnostic::from(&error));
@@ -617,7 +617,7 @@ impl Cooker {
             }
             graph.insert(reference, payload.all_dependencies().collect());
         }
-        if let Some(cycle) = find_product_cycle(&graph, stop)? {
+        if let Some(cycle) = find_product_cycle(&graph, || check_stop(stop))? {
             return Err(self.cycle_error(&cycle, walk));
         }
         Ok(())
@@ -672,63 +672,6 @@ fn normalize_product_dependencies(
         reference,
         dependencies.len() + deferred_dependencies.len(),
     )
-}
-
-/// Iterative 3-color DFS over the complete product dependency graph (hard + deferred edges).
-/// Returns the first deterministic cycle path (`A -> ... -> A`) if any cycle exists.
-fn find_product_cycle(
-    graph: &BTreeMap<AssetProductRef, Vec<AssetProductRef>>,
-    stop: &mut impl FnMut() -> bool,
-) -> Result<Option<Vec<AssetProductRef>>, DeliveryError> {
-    #[derive(Clone, Copy, PartialEq, Eq)]
-    enum Visit {
-        Visiting,
-        Visited,
-    }
-    let mut state: BTreeMap<AssetProductRef, Visit> = BTreeMap::new();
-    let mut path = Vec::new();
-    let mut stack = Vec::new();
-    for &start in graph.keys() {
-        check_stop(stop)?;
-        if state.contains_key(&start) {
-            continue;
-        }
-        state.insert(start, Visit::Visiting);
-        path.push(start);
-        stack.push((start, 0usize));
-        while let Some((node, next_index)) = stack.last_mut() {
-            check_stop(stop)?;
-            let neighbors = graph.get(node).map(Vec::as_slice).unwrap_or(&[]);
-            if *next_index < neighbors.len() {
-                let target = neighbors[*next_index];
-                *next_index += 1;
-                match state.get(&target) {
-                    Some(Visit::Visited) => {}
-                    Some(Visit::Visiting) => {
-                        let start_pos = path
-                            .iter()
-                            .position(|&item| item == target)
-                            .expect("visiting node is on active path");
-                        let mut cycle = path[start_pos..].to_vec();
-                        cycle.push(target);
-                        return Ok(Some(cycle));
-                    }
-                    None => {
-                        if graph.contains_key(&target) {
-                            state.insert(target, Visit::Visiting);
-                            path.push(target);
-                            stack.push((target, 0));
-                        }
-                    }
-                }
-            } else {
-                let (finished, _) = stack.pop().expect("non-empty DFS stack");
-                path.pop();
-                state.insert(finished, Visit::Visited);
-            }
-        }
-    }
-    Ok(None)
 }
 
 pub(in crate::delivery) struct Payload {
@@ -878,6 +821,79 @@ mod tests {
     use crate::process::ProjectTrust;
     use crate::project::AuthoringSession;
     use nara_reflect::ComponentSchemaCatalog;
+
+    #[test]
+    fn external_and_cache_admission_agree_on_every_wire_kind() {
+        use crate::external_importer::response::admit_payload;
+        let root = tempfile::tempdir().unwrap();
+        let assets = root.path().join("assets");
+        fs::create_dir(&assets).unwrap();
+        let id: AssetId = "0193a100-1111-7000-8000-000000000001".parse().unwrap();
+        fs::write(
+            root.path().join("nara.toml"),
+            "[project]\nname='Kinds'\nversion='1.0.0'\n",
+        )
+        .unwrap();
+        fs::write(assets.join("test.bin"), b"bytes").unwrap();
+        fs::write(
+            assets.join("test.bin.meta"),
+            format!(r#"AssetMeta(id:"{id}",importer:"nara.raw",settings:())"#),
+        )
+        .unwrap();
+        let session = AuthoringSession::open(root.path()).unwrap();
+        let cooker = Cooker::open(
+            &session,
+            None,
+            ProjectTrust::Untrusted.into(),
+            ComponentSchemaCatalog::default(),
+        )
+        .unwrap();
+        let source = cooker.asset(id).unwrap();
+        let reference = AssetProductRef::primary(id);
+        let pack = |kind, bytes: &[u8]| {
+            cooker.pack_product(
+                source,
+                ImportedProduct::new(reference, kind, bytes.to_vec(), vec![]),
+                &mut ProductLinks::default(),
+                &mut || false,
+            )
+        };
+        let custom = NpakEntryKind::custom("studio.test").unwrap();
+        let builtin = (1..=38).map(|tag| NpakEntryKind::from_wire(tag).unwrap());
+        assert!(NpakEntryKind::from_wire(39).is_none());
+        for kind in builtin.chain([custom, nara_asset::convex_hull::convex_collision_kind()]) {
+            let corrupt = b"\xffinvalid";
+            let external = admit_payload(reference, kind, corrupt, &[]);
+            let cached = pack(kind, corrupt);
+            assert_eq!(external.is_ok(), cached.is_ok(), "{kind:?}");
+            assert_eq!(
+                cached.is_ok(),
+                kind == NpakEntryKind::Raw || kind == custom,
+                "{kind:?}"
+            );
+        }
+        // A deferred edge is still evidence for a pre-cache cycle, but cannot force boot residency.
+        let target: AssetId = "0193a100-1111-7000-8000-000000000002".parse().unwrap();
+        let table = nara_content::table::DataTableSource::from_ron(&format!(
+            r#"(
+            version:1,table_id:"links",primary_key:"id",
+            columns:[(name:"id",kind:String),(name:"target",kind:AssetRef)],
+            rows:[{{"id":"one","target":"{target}"}}],
+        )"#
+        ))
+        .unwrap()
+        .into_table()
+        .encode_cooked()
+        .unwrap();
+        let external = admit_payload(reference, NpakEntryKind::DataTable, &table, &[]).unwrap();
+        let cached = pack(NpakEntryKind::DataTable, &table).unwrap();
+        assert!(cached.dependencies.is_empty());
+        assert_eq!(
+            cached.deferred_dependencies,
+            [AssetProductRef::primary(target)]
+        );
+        assert_eq!(external.refs.deferred, cached.deferred_dependencies);
+    }
 
     #[cfg(feature = "gameplay")]
     #[test]

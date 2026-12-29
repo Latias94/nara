@@ -49,6 +49,8 @@ pub struct NavTileRevision {
 #[component(on_insert = crate::origin::sync_inserted_grid)]
 pub struct TiledNavMesh3d {
     pub(crate) runtime: crate::runtime::Runtime<hodox::verim::DVec3>,
+    // A loaded slot can temporarily lack geometry while a door blocks the entire tile.
+    profile_bound: bool,
     carve_budget: (usize, hodox::CarveBudget),
     next_border: u64,
     staged: Option<TileBatch>,
@@ -59,13 +61,15 @@ pub struct TiledNavMesh3d {
     links: links::Links,
     motions: crate::traversal::Motions<DVec3>,
     tiles: HashMap<NavTileCoord, Arc<NavMeshTile3d>>,
+    // Hodox exposes no visited set on failure. Cache the conservative watch
+    // over resident products until membership changes.
+    failure_watch: std::sync::OnceLock<Option<grid::TileRange>>,
     slots: HashMap<NavTileCoord, TileSlot>,
     coverage: RTree<[f64; 2]>,
     dirty: DirtyNavTiles,
     obstacles: obstacle::ObstacleTracking,
     baker: Option<dispatch::BakeSource>,
     baker_generation: u64,
-    minimum_area_costs: [BTreeMap<u32, usize>; crate::filter::AREA_COUNT],
     filter: NavQueryFilter,
     identity: Arc<()>,
     filter_revision: Arc<()>,
@@ -79,6 +83,31 @@ pub struct TiledNavMesh3d {
 struct TileSlot {
     epoch: u64,
     loaded: bool,
+    ownership: SlotOwnership,
+}
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum SlotOwnership {
+    Anonymous,
+    External(hodox::TileOwner),
+}
+impl TileSlot {
+    fn anonymous(epoch: u64, loaded: bool) -> Self {
+        Self {
+            epoch,
+            loaded,
+            ownership: SlotOwnership::Anonymous,
+        }
+    }
+    fn product_owner(self) -> hodox::TileOwner {
+        match self.ownership {
+            SlotOwnership::Anonymous => hodox::TileOwner {
+                region: 0,
+                instance: 0,
+                generation: self.epoch,
+            },
+            SlotOwnership::External(owner) => owner,
+        }
+    }
 }
 
 impl Default for TiledNavMesh3d {
@@ -107,6 +136,11 @@ impl TiledNavMesh3d {
         for tile in self.tiles.values_mut() {
             Arc::make_mut(tile).set_source_to_local(translation);
         }
+        if let Some(batch) = &mut self.staged {
+            for tile in batch.items.values_mut().flatten() {
+                Arc::make_mut(tile).set_source_to_local(translation);
+            }
+        }
         self.dirty.set_source_to_local(translation);
         true
     }
@@ -116,9 +150,22 @@ impl TiledNavMesh3d {
         Ok(Self::empty(config))
     }
 
+    /// Seed a sparse grid from a known bake profile, even if its first bake is empty.
+    /// Radius and height remain fixed until the final loaded slot is unloaded.
+    pub fn new_with_profile(
+        config: NavTileConfig,
+        profile: hodox::identity::AgentProfile,
+    ) -> Result<Self, NavTileError> {
+        let mut grid = Self::new(config)?;
+        grid.runtime.profile = grid.product_profile(profile);
+        grid.profile_bound = true;
+        Ok(grid)
+    }
+
     fn empty(config: NavTileConfig) -> Self {
         Self {
             runtime: Default::default(),
+            profile_bound: false,
             carve_budget: (32, Default::default()),
             next_border: 0,
             staged: None,
@@ -129,12 +176,12 @@ impl TiledNavMesh3d {
             motions: Default::default(),
             tiles: HashMap::new(),
             slots: HashMap::new(),
+            failure_watch: Default::default(),
             coverage: RTree::new(),
             dirty: DirtyNavTiles::default(),
             obstacles: obstacle::ObstacleTracking::default(),
             baker: None,
             baker_generation: 0,
-            minimum_area_costs: std::array::from_fn(|_| BTreeMap::new()),
             filter: NavQueryFilter::default(),
             identity: Arc::new(()),
             filter_revision: Arc::new(()),
@@ -148,8 +195,7 @@ impl TiledNavMesh3d {
     /// Splits the walkable triangles of a cooked mesh in source coordinates.
     /// Registers authored links after all their endpoint tiles have been published.
     pub fn from_mesh(config: NavTileConfig, mesh: &NavMesh3dAsset) -> Result<Self, NavTileError> {
-        let mut grid = Self::new(config)?;
-        grid.runtime.profile = mesh.agent_profile();
+        let mut grid = Self::new_with_profile(config, mesh.agent_profile())?;
         let tiles = grid::split_mesh(config, mesh)?;
         grid.prepare_batch(
             tiles,
@@ -160,8 +206,18 @@ impl TiledNavMesh3d {
             },
         )?;
         grid.decide_batch(true).map_err(NavTileError::Publication)?;
-        for link in mesh.resolved_links() {
-            grid.add_off_mesh_link(link.declaration.link, link.declaration.max_snap_distance)?;
+        for (link, kind) in mesh.resolved_links().iter().zip(mesh.traversal_kinds()) {
+            let id =
+                grid.add_off_mesh_link(link.declaration.link, link.declaration.max_snap_distance)?;
+            if kind != crate::NavTraversalKind::Linear {
+                grid.motions.insert(
+                    id,
+                    crate::traversal::LinkMotion {
+                        kind,
+                        ..Default::default()
+                    },
+                );
+            }
         }
         Ok(grid)
     }
@@ -178,6 +234,7 @@ impl TiledNavMesh3d {
     }
 
     #[must_use]
+    /// Inspect the committed product, or a prepublication product at a vacant coordinate.
     pub fn tile(&self, coord: NavTileCoord) -> Option<&NavMeshTile3d> {
         self.tiles
             .get(&coord)
@@ -210,15 +267,17 @@ impl TiledNavMesh3d {
         tile: NavMeshTile3d,
     ) -> Result<Option<NavMeshTile3d>, NavTileError> {
         let epoch = self.next_tile_revision(coord)?;
-        let previous = self.publish(coord, Some(tile), -self.source_to_local, epoch, 0)?;
-        self.dirty.cancel(coord, self.source_config);
-        self.set_slot(
+        let slot = TileSlot::anonymous(epoch, true);
+        let previous = self.publish(
             coord,
-            TileSlot {
-                epoch,
-                loaded: true,
-            },
-        );
+            Some(tile),
+            -self.source_to_local,
+            epoch,
+            0,
+            slot.product_owner(),
+        )?;
+        self.dirty.cancel(coord, self.source_config);
+        self.set_slot(coord, slot);
         if let Some(footprint) = self.obstacle_footprint(coord) {
             self.queue_tile(coord, Some(footprint))?;
         }
@@ -227,7 +286,8 @@ impl TiledNavMesh3d {
 
     /// Removes a published tile and its connections to its neighbors.
     pub fn remove_tile(&mut self, coord: NavTileCoord) -> Option<NavMeshTile3d> {
-        let previous = self.publish(coord, None, DVec3::ZERO, 0, 0).ok()?;
+        let owner = self.slots.get(&coord)?.product_owner();
+        let previous = self.publish(coord, None, DVec3::ZERO, 0, 0, owner).ok()?;
         self.dirty.cancel(coord, self.source_config);
         self.remove_slot(coord);
         previous
@@ -278,6 +338,7 @@ impl TiledNavMesh3d {
             entry.local_to_source,
             entry.generation,
             self.obstacles.revision(),
+            self.slots[&coord].product_owner(),
         )?;
         self.dirty.cancel(coord, self.source_config);
         self.finish_slot(coord, true);
@@ -353,13 +414,7 @@ impl TiledNavMesh3d {
         let epoch = if let Some(slot) = self.slots.get(&coord) {
             slot.epoch
         } else {
-            self.set_slot(
-                coord,
-                TileSlot {
-                    epoch: generation,
-                    loaded: false,
-                },
-            );
+            self.set_slot(coord, TileSlot::anonymous(generation, false));
             generation
         };
         self.dirty
@@ -397,8 +452,11 @@ impl TiledNavMesh3d {
     }
 
     fn remove_slot(&mut self, coord: NavTileCoord) {
-        if self.slots.remove(&coord).is_some() {
+        if let Some(slot) = self.slots.remove(&coord) {
             self.coverage.remove(&coord.index_point());
+            if slot.loaded && self.tiles.is_empty() && !self.slots.values().any(|s| s.loaded) {
+                self.profile_bound = false;
+            }
         }
     }
 
@@ -406,6 +464,7 @@ impl TiledNavMesh3d {
         if let Some(slot) = self.slots.get(&coord).copied() {
             // A successful empty bake can still have source coverage under a door.
             if self.tiles.contains_key(&coord)
+                || matches!(slot.ownership, SlotOwnership::External(_))
                 || ((slot.loaded || published) && self.obstacle_footprint(coord).is_some())
             {
                 self.set_slot(
@@ -439,6 +498,7 @@ impl TiledNavMesh3d {
         input_to_source: DVec3,
         generation: u64,
         obstacle_revision: u64,
+        owner: hodox::TileOwner,
     ) -> Result<Option<NavMeshTile3d>, NavTileError> {
         self.prepare_product(
             coord,
@@ -447,16 +507,6 @@ impl TiledNavMesh3d {
             generation,
             obstacle_revision,
         )?;
-        let owner = hodox::TileOwner {
-            region: 0,
-            instance: 0,
-            generation,
-        };
-        let owner = if obstacle_revision != 0 {
-            self.view().tile_owner(coord.into()).unwrap_or(owner)
-        } else {
-            owner
-        };
         self.publish_product(coord, tile.as_ref(), owner)?;
         Ok(self
             .install(coord, tile.map(Arc::new))
@@ -500,15 +550,17 @@ impl TiledNavMesh3d {
         tile: Option<Arc<NavMeshTile3d>>,
     ) -> Option<Arc<NavMeshTile3d>> {
         self.completed.remove(&coord);
-        if let Some(tile) = &tile {
-            self.adjust_costs(tile, true);
-        }
         let previous = match tile {
-            Some(tile) => self.tiles.insert(coord, tile),
+            Some(tile) => {
+                self.profile_bound = true;
+                self.tiles.insert(coord, tile)
+            }
             None => self.tiles.remove(&coord),
         };
-        if let Some(tile) = &previous {
-            self.adjust_costs(tile, false);
+        if previous.is_some() != self.tiles.contains_key(&coord) {
+            self.failure_watch.take();
+        }
+        if previous.is_some() {
             self.refresh_link_endpoints(coord);
         }
         if previous.is_some() || self.tiles.contains_key(&coord) {
@@ -526,30 +578,6 @@ impl TiledNavMesh3d {
         }
         self.surface_changes
             .push_back((self.surface_revision, coord));
-    }
-
-    fn adjust_costs(&mut self, tile: &NavMeshTile3d, add: bool) {
-        let used = tile
-            .mesh
-            .triangle_areas()
-            .iter()
-            .fold(0_u64, |used, area| used | (1 << area.0));
-        for (index, &cost) in tile.mesh.area_costs().iter().enumerate() {
-            if used & (1 << index) == 0 {
-                continue;
-            }
-            let counts = &mut self.minimum_area_costs[index];
-            if add {
-                *counts.entry(cost.to_bits()).or_default() += 1;
-            } else if let std::collections::btree_map::Entry::Occupied(mut count) =
-                counts.entry(cost.to_bits())
-            {
-                *count.get_mut() -= 1;
-                if *count.get() == 0 {
-                    count.remove();
-                }
-            }
-        }
     }
 }
 
@@ -577,6 +605,8 @@ mod tests {
 
 #[derive(Debug, Clone)]
 struct TileBatch {
+    owner: hodox::TileOwner,
+    profile: hodox::identity::AgentProfile,
     items: BTreeMap<NavTileCoord, Option<Arc<NavMeshTile3d>>>,
     next_border: u64,
     revision: u64,
@@ -599,9 +629,20 @@ impl TiledNavMesh3d {
         tiles: impl IntoIterator<Item = (NavTileCoord, NavMeshTile3d)>,
         owner: hodox::TileOwner,
     ) -> Result<(), NavTileError> {
+        self.prepare_replacement(tiles, owner, std::iter::empty())
+    }
+    pub(crate) fn prepare_replacement(
+        &mut self,
+        tiles: impl IntoIterator<Item = (NavTileCoord, NavMeshTile3d)>,
+        owner: hodox::TileOwner,
+        outgoing: impl Iterator<Item = (NavTileCoord, hodox::TileOwner)>,
+    ) -> Result<(), NavTileError> {
         let mut items = BTreeMap::new();
         let mut revision = self.tile_revision;
         for (coord, tile) in tiles {
+            if items.contains_key(&coord) {
+                return Err(NavTileError::DuplicateCoord(coord));
+            }
             revision = revision
                 .checked_add(1)
                 .ok_or(NavTileError::GenerationExhausted(coord))?;
@@ -609,16 +650,38 @@ impl TiledNavMesh3d {
             self.prepare_product(coord, &mut tile, -self.source_to_local, revision, 0)?;
             items.insert(coord, tile.map(Arc::new));
         }
-        let (tx, next_border) = self.products(&items, owner)?;
+        // Withdraw obsolete coordinates in the same provisional transaction.
+        for (coord, previous) in outgoing {
+            if self
+                .slots
+                .get(&coord)
+                .is_some_and(|s| s.ownership == SlotOwnership::External(previous))
+            {
+                items.entry(coord).or_insert(None);
+            }
+        }
+        let (tx, next_border, profile) = self.products(&items, owner)?;
         self.runtime
-            .stage(tx, items.keys().map(|&coord| coord.into()), owner)
+            .stage(
+                tx,
+                items
+                    .iter()
+                    .filter_map(|(&coord, t)| t.as_ref().map(|_| coord.into())),
+                owner,
+            )
             .map_err(NavTileError::Publication)?;
         self.staged = Some(TileBatch {
+            owner,
+            profile,
             items,
             next_border,
             revision,
         });
         Ok(())
+    }
+    #[cfg(feature = "scene-runtime")]
+    pub(crate) fn staged_owner(&self) -> Option<hodox::TileOwner> {
+        self.staged.as_ref().map(|batch| batch.owner)
     }
     /// Resolve the currently staged batch for a synchronous owner.
     pub fn decide_batch(&mut self, accept: bool) -> Result<(), hodox::TransactionError> {
@@ -626,20 +689,24 @@ impl TiledNavMesh3d {
         let batch = self.staged.take().expect("paired provisional resources");
         if accept {
             self.next_border = batch.next_border;
-            self.runtime.profile = self.product_profile();
+            self.runtime.profile = batch.profile;
             self.tile_revision = self.tile_revision.max(batch.revision);
             for (coord, tile) in batch.items {
                 self.dirty.cancel(coord, self.source_config);
-                if let Some(tile) = &tile {
-                    self.set_slot(
-                        coord,
-                        TileSlot {
-                            epoch: tile.generation,
-                            loaded: true,
-                        },
-                    );
-                }
-                self.install(coord, tile);
+                let Some(tile) = tile else {
+                    self.install(coord, None);
+                    self.remove_slot(coord);
+                    continue;
+                };
+                self.set_slot(
+                    coord,
+                    TileSlot {
+                        epoch: tile.generation,
+                        ownership: SlotOwnership::External(batch.owner),
+                        loaded: true,
+                    },
+                );
+                self.install(coord, Some(tile));
                 if let Some(footprint) = self.obstacle_footprint(coord) {
                     let _ = self.queue_tile(coord, Some(footprint));
                 }
@@ -648,16 +715,31 @@ impl TiledNavMesh3d {
         Ok(())
     }
     pub fn retire_owned(&mut self, coord: NavTileCoord, owner: hodox::TileOwner) -> bool {
-        let matched = self.view().tile_owner(coord.into()) == Some(owner);
-        let mut tx = self.runtime.tx();
-        tx.retire_tile(coord.into(), owner);
-        if self.runtime.commit(tx).is_err() || !matched {
-            return false;
+        self.retire_slot(coord, owner) == crate::runtime::Retirement::Retired
+    }
+    pub(crate) fn retire_slot(
+        &mut self,
+        coord: NavTileCoord,
+        owner: hodox::TileOwner,
+    ) -> crate::runtime::Retirement {
+        use crate::runtime::Retirement::*;
+        if self
+            .slots
+            .get(&coord)
+            .is_none_or(|slot| slot.ownership != SlotOwnership::External(owner))
+        {
+            return StaleOwner;
+        }
+        if self.tiles.contains_key(&coord) {
+            match self.runtime.retire(coord.into(), owner) {
+                Retired => (),
+                other => return other,
+            }
         }
         self.dirty.cancel(coord, self.source_config);
-        self.remove_slot(coord);
         self.install(coord, None);
-        true
+        self.remove_slot(coord);
+        Retired
     }
 }
 

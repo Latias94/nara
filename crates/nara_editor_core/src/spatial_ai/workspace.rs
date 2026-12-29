@@ -243,6 +243,7 @@ impl ProposalWorkspace {
                 });
             }
         };
+        let revisions = self.documents.review_revisions()?;
         let (document, review) = {
             let mut proposals = self.proposals.store();
             let document = proposals.document(&id)?;
@@ -252,6 +253,12 @@ impl ProposalWorkspace {
                 proposals.prepare_review(&id, session, subset.as_ref())?,
             )
         };
+        if self.documents.review_revisions()? != revisions {
+            return Err(ProposalError::new(
+                EditorIpcErrorCode::Conflict,
+                "document or prefab changed during review",
+            ));
+        }
         let result = self.documents.apply_with_consumer_validation(
             document,
             review.command,
@@ -266,6 +273,14 @@ impl ProposalWorkspace {
                 Ok(())
             },
         );
+        // Only an explicitly converged merge can be accepted without an
+        // effective edit. Other no-ops remain available for review.
+        if matches!(result, Ok(false)) && !review.converged {
+            return Err(ProposalError::new(
+                EditorIpcErrorCode::Conflict,
+                "the reviewed edit leaves the document unchanged",
+            ));
+        }
         let mut proposals = self.proposals.store();
         if let Err(error) = result {
             if let EditorError::DanglingConsumerReferences { entities, .. } = &error {
@@ -274,7 +289,6 @@ impl ProposalWorkspace {
             return Err(error.into());
         }
         let status = proposals.finish(&id, ProposalStateWire::Accepted)?;
-        proposals.invalidate_consumer_conflicts();
         Ok(ProposalDecisionResult {
             status,
             gizmo_lease: None,
@@ -286,6 +300,7 @@ impl ProposalWorkspace {
         id: String,
         entity: EntityUuid,
     ) -> Result<ProposalDecisionResult, ProposalError> {
+        let revisions = self.documents.review_revisions()?;
         let (document, review) = {
             let mut proposals = self.proposals.store();
             let document = proposals.document(&id)?;
@@ -295,6 +310,17 @@ impl ProposalWorkspace {
                 proposals.prepare_promotion(&id, session, BTreeSet::from([entity]))?,
             )
         };
+        if !self
+            .documents
+            .review_revisions()
+            .is_ok_and(|current| current == revisions)
+        {
+            self.proposals.store().release_promotion();
+            return Err(ProposalError::new(
+                EditorIpcErrorCode::Conflict,
+                "document or prefab changed during review",
+            ));
+        }
         let lease =
             match self
                 .documents

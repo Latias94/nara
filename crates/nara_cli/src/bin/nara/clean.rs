@@ -9,6 +9,7 @@ use nara_core::{
     fs::{LinkedEntry, SafeDir, is_link, is_link_at},
     paths::{pipeline_cache_dir, shared_ddc_dir},
 };
+use nara_project::dev_session::rebuild::CleanupGuard;
 use serde::Serialize;
 
 use super::{Outcome, Report, args::CleanOptions};
@@ -1534,6 +1535,7 @@ pub(super) fn run(project: &Path, options: CleanOptions) -> Outcome {
     }
 
     let mut summary = CleanSummary::default();
+    let mut uncoordinated_estimate = false;
 
     if has_project_scopes {
         let layout = ProjectWorkspaceLayout::new(project);
@@ -1576,6 +1578,17 @@ pub(super) fn run(project: &Path, options: CleanOptions) -> Outcome {
                     };
 
                 if let Some(state_dir) = state_dir {
+                    // Serialize enumeration, .active probes and removal with staging and
+                    // retirement. Keep .nara/session-cleanup.lock and its parent in place.
+                    let cleanup_guard = if !(clean_rebuild || clean_run) {
+                        None
+                    } else if options.dry_run {
+                        let guard = CleanupGuard::try_acquire_existing(project)?;
+                        uncoordinated_estimate = guard.is_none();
+                        guard
+                    } else {
+                        Some(CleanupGuard::acquire(project)?)
+                    };
                     if clean_derived || clean_cache || clean_cook || clean_rebuild {
                         match open_child_safe(&state_dir, ProjectWorkspaceLayout::DERIVED_DIR)? {
                             OpenChild::Present(mut derived_dir) => {
@@ -1723,7 +1736,7 @@ pub(super) fn run(project: &Path, options: CleanOptions) -> Outcome {
 
                     drop(state_dir);
                     drop(project_dir);
-                    if !options.dry_run {
+                    if !options.dry_run && cleanup_guard.is_none() {
                         remove_dir_if_empty(&state_path)?;
                     }
                 }
@@ -1768,6 +1781,9 @@ pub(super) fn run(project: &Path, options: CleanOptions) -> Outcome {
             summary.reclaimed_bytes, summary.reclaimed_files
         )
     };
+    if uncoordinated_estimate {
+        text.push_str("\nNo cleanup lock exists. This estimate can change during staging.");
+    }
     for skipped in &summary.skipped {
         text.push_str(&format!(
             "\nSkipped {} ({}): {}",
@@ -1778,6 +1794,7 @@ pub(super) fn run(project: &Path, options: CleanOptions) -> Outcome {
     let data = serde_json::json!({
         "project": project,
         "dry_run": options.dry_run,
+        "uncoordinated_estimate":uncoordinated_estimate,
         "applied": !options.dry_run,
         "scopes": scopes,
         "reclaimed_bytes": summary.reclaimed_bytes,

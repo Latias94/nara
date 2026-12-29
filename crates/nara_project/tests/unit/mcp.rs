@@ -549,7 +549,7 @@ fn control_plane_stays_available_while_background_work_is_held() {
         "nara_session",
         json!({"op":"cancel","op_id":handle.value["op_id"]}),
     );
-    assert_eq!(cancelled["ops"][0]["state"], "cancelled");
+    assert_eq!(cancelled["ops"][0]["state"], "cancel_requested");
     assert!(before.elapsed() < Duration::from_millis(50));
     release.send(()).unwrap();
     assert!(done.recv_timeout(Duration::from_secs(2)).unwrap());
@@ -1508,4 +1508,112 @@ fn wave113_trusted_list_and_fault_admission() {
             .is_none()
     );
     assert_eq!(rpc::call_cap(true, false), 16384);
+}
+
+fn pipeline(input: Vec<Value>) -> mpsc::Receiver<IncomingCall> {
+    let (tx, rx) = mpsc::sync_channel(64);
+    let lines = input.iter().map(|v| format!("{v}\n")).collect::<String>();
+    read_calls(
+        io::Cursor::new(lines),
+        tx,
+        &AtomicBool::default(),
+        &AtomicBool::default(),
+        |_, _| panic!("rejected"),
+    )
+    .unwrap();
+    rx
+}
+fn lifecycle_call(id: u64, op: &str) -> Value {
+    json!({"jsonrpc":"2.0","id":id,"method":"tools/call","params":{"name":"nara_session","arguments":{"op":op}}})
+}
+#[test]
+fn handshake_and_stop_fence_preloaded_lifecycle_calls() {
+    let tmp = tempfile::tempdir().unwrap();
+    let options = McpOptions {
+        trusted: true,
+        editor_ipc: false,
+    };
+    let mut session = Session::new(tmp.path(), &options, None);
+    let calls = pipeline(vec![
+        lifecycle_call(0, "start"),
+        json!({"jsonrpc":"2.0","id":1,"method":"initialize","params":{"protocolVersion":PROTOCOL_VERSION,"capabilities":{},"clientInfo":{"name":"test","version":"1"}}}),
+        json!({"jsonrpc":"2.0","method":"notifications/initialized"}),
+        lifecycle_call(2, "start"),
+        lifecycle_call(3, "restart"),
+        lifecycle_call(4, "rebuild"),
+        lifecycle_call(5, "stop"),
+    ]);
+    let (tx, rx) = mpsc::sync_channel(10);
+    session.dispatch(calls, &tx, &mut None, &mut None).unwrap();
+    let mut replies = BTreeMap::new();
+    for reply in rx.try_iter() {
+        let Reply::Encoded(bytes) = reply else {
+            panic!()
+        };
+        let reply: Value = serde_json::from_slice(&bytes).unwrap();
+        replies.insert(reply["id"].as_u64().unwrap(), reply);
+    }
+    assert_eq!(replies[&0]["error"]["code"], -32002);
+    assert_eq!(tool_value(&replies[&5])["state"], "inactive");
+    for id in 2..=4 {
+        assert_eq!(
+            tool_value(&replies[&id])["diagnostics"][0]["code"],
+            "nara.mcp.cancelled"
+        );
+    }
+    assert!(session.ops.list_ops().is_empty());
+}
+#[test]
+fn control_streak_is_bounded_and_emergencies_stay_first() {
+    let mut input = vec![lifecycle_call(1, "start")];
+    input.extend((2..30).map(|id| lifecycle_call(id, "status")));
+    input.push(lifecycle_call(30, "stop"));
+    let mut q = Schedule {
+        waiting: pipeline(input).into_iter().collect(),
+        ..Default::default()
+    };
+    assert_eq!(q.next(true, true).unwrap().1.sequence, 30);
+    for _ in 0..CONTROL_BURST {
+        assert!(q.next(true, false).unwrap().1.lane == Lane::Control);
+    }
+    assert_eq!(q.next(true, false).unwrap().1.sequence, 1);
+}
+#[test]
+fn edit_commit_rejects_async_before_selecting_the_worker() {
+    let options = McpOptions {
+        trusted: true,
+        editor_ipc: true,
+    };
+    let tmp = tempfile::tempdir().unwrap();
+    let mut session = Session::new(tmp.path(), &options, None);
+    session.lifecycle = Lifecycle::Ready;
+    for flag in [json!(true), json!("yes"), json!(false)] {
+        let call = Call {
+            id: Some(json!(1)),
+            method: "tools/call".into(),
+            params: Some(
+                json!({"name":"nara_edit","arguments":{"op":"commit","transaction_id":1,"async":flag}}),
+            ),
+        };
+        let mut bytes = vec![];
+        let job = session
+            .handle_or_spawn(call, &Arc::default(), &Arc::default(), &mut bytes)
+            .unwrap();
+        if flag == false {
+            job.unwrap().handle.join().unwrap();
+        } else if flag.is_string() {
+            assert!(job.is_none());
+            assert_eq!(
+                serde_json::from_slice::<Value>(&bytes).unwrap()["error"]["code"],
+                -32602
+            );
+        } else {
+            assert!(job.is_none());
+            assert!(
+                tool_value(&serde_json::from_slice(&bytes).unwrap())
+                    .to_string()
+                    .contains("async")
+            );
+        }
+    }
 }

@@ -60,17 +60,42 @@ pub struct Preview2dSupportReport {
 const UNKNOWN_2D_REASON: &str =
     "Not listed in the 2D editor preview capability manifest; evaluated in Play or project runtime";
 
-macro_rules! preview_2d_table {
-    ($($support:ident => [$($id:expr => $reason:expr),* $(,)?]),* $(,)?) => {
-        &[$($(Preview2dCapability {
+// Both manifests include the same Play-only camera and atmosphere components.
+macro_rules! preview_table {
+    ($cap:ident, $level:ident,
+        $($support:ident => $entries:tt,)*
+        @camera_and_atmosphere,
+        $($tail:ident => $extra:tt,)*
+    ) => {
+        super::preview_support::preview_table!(@entries $cap, $level,
+            $($support => $entries,)*
+            PlayOnly => [
+                "nara.CameraFollow" => "Camera follow runs in Play",
+                "nara.CameraFraming" => "Group framing runs in Play",
+                "nara.CameraConfiner" => "Camera confinement runs in Play",
+                "nara.CameraShake" => "Camera shake runs in Play",
+                "nara.VirtualCamera" => "Virtual camera blending runs in Play",
+                "nara.CameraBrain" => "Camera switching runs in Play",
+                "nara.CameraLens" => "Lens control runs in Play",
+                "nara.TelephotoRig" => "Telephoto framing runs in Play",
+                "nara.AtmosphereVolume" => "Atmosphere weighting runs in Play",
+                "nara.AtmosphereSettings" => "Atmosphere blending runs in Play",
+            ],
+            $($tail => $extra,)*
+        )
+    };
+    (@entries $cap:ident, $level:ident, $($support:ident => [$($id:expr => $reason:expr),* $(,)?]),* $(,)?) => {
+        &[$($($cap {
             component_id: $id,
-            support: Preview2dSupportLevel::$support,
+            support: $level::$support,
             reason: $reason,
         },)*)*]
     };
 }
+pub(super) use preview_table;
 
-const PREVIEW_2D_CAPABILITIES: &[Preview2dCapability] = preview_2d_table! {
+const PREVIEW_2D_CAPABILITIES: &[Preview2dCapability] = preview_table! {
+    Preview2dCapability, Preview2dSupportLevel,
     Supported => [
         Transform::COMPONENT_ID => "Unified local transform projected into preview world space",
         RenderOrder2d::COMPONENT_ID => "Painter order accumulated independently of geometric depth",
@@ -132,17 +157,8 @@ const PREVIEW_2D_CAPABILITIES: &[Preview2dCapability] = preview_2d_table! {
         "nara.MassProperties2d" => "2D physics mass properties run in Play",
         "nara.Dominance2d" => "2D physics dominance groups run in Play",
         "nara.Ccd2d" => "2D continuous collision detection runs in Play",
-        "nara.CameraFollow" => "Camera follow runs in Play",
-        "nara.CameraFraming" => "Group framing runs in Play",
-        "nara.CameraConfiner" => "Camera confinement runs in Play",
-        "nara.CameraShake" => "Camera shake runs in Play",
-        "nara.VirtualCamera" => "Virtual camera blending runs in Play",
-        "nara.CameraBrain" => "Camera switching runs in Play",
-        "nara.CameraLens" => "Lens control runs in Play",
-        "nara.TelephotoRig" => "Telephoto framing runs in Play",
-        "nara.AtmosphereVolume" => "Atmosphere weighting runs in Play",
-        "nara.AtmosphereSettings" => "Atmosphere blending runs in Play",
     ],
+    @camera_and_atmosphere,
 };
 
 /// Returns the canonical static capability manifest for the 2D editor scene preview.

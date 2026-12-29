@@ -1,24 +1,18 @@
-use nara_animation::PropertyAnimationClip;
+use crate::delivery::product_validation::Decoded;
 use nara_asset::{
     AssetProductRef, ImportedProduct, ProductCompression,
-    convex_hull::{ConvexHullSetAsset, convex_collision_kind},
     cooked::{MAX_NPAK_LZ4_BYTES, NpakCompression, NpakEntryKind},
-    fret::FretAtlasAsset,
     image::{ImageAsset, ImageColorSpace, ImageFlags, ImageFormat},
-    model::{CharacterRigAsset, Material3dAsset, MeshAsset, ModelAsset, SkeletonAsset},
-    tilemap::TileSetAsset,
+    model::Material3dAsset,
 };
-use nara_audio::{AudioCodec, cooked_audio_fits_static_limit, validate_cooked_audio};
+use nara_audio::{AudioCodec, cooked_audio_fits_static_limit};
 #[cfg(feature = "3d")]
 use nara_pbr_shader::Shader3dAsset;
 #[cfg(feature = "2d")]
 use nara_render_2d::material::{Material2dAsset, Shader2dAsset};
+#[cfg(feature = "2d")]
 use nara_render_data::Material2dData;
-use nara_render_frame::shader::PostProcessShaderAsset;
-use nara_scene::cooked::{CookedPrefab, CookedScene, UnknownComponentPolicy};
-use nara_sprite_anim::SpriteAnimationSet;
-
-use crate::spatial_migration::{has_retired_timeline_tracks, is_retired_track};
+use nara_scene::cooked::UnknownComponentPolicy;
 
 use super::{
     Cooker, DeliveryError,
@@ -194,29 +188,26 @@ impl Cooker {
             mut dependencies,
             compression,
         } = product;
-        let mut deferred_dependencies = Vec::new();
-        let mut linked = Vec::new();
-        match kind {
-            NpakEntryKind::Scene => {
-                let scene = CookedScene::parse(&bytes).map_err(|error| asset.error(error))?;
-                dependencies.extend_from_slice(scene.asset_dependencies());
-                deferred_dependencies.extend_from_slice(scene.deferred_asset_dependencies());
+        let (decoded, refs) =
+            crate::delivery::product_validation::decode(reference, kind, &bytes, &dependencies)
+                .map_err(|error| asset.error(error))?;
+        let mut deferred_dependencies = refs.deferred;
+        dependencies.extend(refs.required);
+        match decoded {
+            Decoded::Complete => {}
+            Decoded::Scene(scene) => {
                 let prepared = scene
                     .prepare_with_policy(link_registry(asset)?, UnknownComponentPolicy::Skip)
                     .map_err(|error| asset.error(error))?;
                 record_component_links(asset, reference, &prepared, links, stop)?;
             }
-            NpakEntryKind::Prefab => {
-                let prefab = CookedPrefab::parse(&bytes).map_err(|error| asset.error(error))?;
-                dependencies.extend_from_slice(prefab.asset_dependencies());
-                deferred_dependencies.extend_from_slice(prefab.deferred_asset_dependencies());
+            Decoded::Prefab(prefab) => {
                 let prepared = prefab
                     .prepare_template(link_registry(asset)?, UnknownComponentPolicy::Skip)
                     .map_err(|error| asset.error(error))?;
                 record_component_links(asset, reference, &prepared, links, stop)?;
             }
-            NpakEntryKind::Image => {
-                let image = ImageAsset::from_cooked(&bytes).map_err(|error| asset.error(error))?;
+            Decoded::Image(image) => {
                 let extent = image.extent();
                 let mut final_format = image.format();
                 let color_space = image.color_space();
@@ -246,33 +237,7 @@ impl Cooker {
                     .image_meta
                     .insert(reference, (final_format, color_space));
             }
-            #[cfg(feature = "2d")]
-            NpakEntryKind::Shader2d => {
-                let hook =
-                    Shader2dAsset::from_cooked(&bytes).map_err(|error| asset.error(error))?;
-                nara_render_frame::shader::wgsl::validate_hook_syntax(
-                    hook.wgsl(),
-                    "material_fragment",
-                )
-                .map_err(|error| asset.error(error))?;
-            }
-            #[cfg(not(feature = "2d"))]
-            NpakEntryKind::Shader2d => {
-                return Err(asset.error("sprite shader products require the 2d Cook feature"));
-            }
-            NpakEntryKind::PostProcessShader => {
-                bytes = PostProcessShaderAsset::cook_wgsl(asset.utf8(&bytes)?)
-                    .map_err(|error| asset.error(error))?;
-            }
-            NpakEntryKind::FretBundle => {
-                let document = nara_asset::fret::FretDocumentAsset::from_cooked(&bytes)
-                    .map_err(|error| asset.error(error))?;
-                nara_ui::load_fret_bundle(&document).map_err(|error| asset.error(error))?;
-                linked.extend(document.dependencies());
-            }
-            NpakEntryKind::FretAtlas => {
-                let atlas =
-                    FretAtlasAsset::from_cooked(&bytes).map_err(|error| asset.error(error))?;
+            Decoded::FretAtlas(atlas) => {
                 links.fret_atlas_pages.extend(
                     atlas
                         .pages()
@@ -281,58 +246,8 @@ impl Cooker {
                         .enumerate()
                         .map(|(index, page)| (reference, index, page)),
                 );
-                linked.extend(atlas.dependencies());
             }
-            NpakEntryKind::FretShader => {
-                nara_ui::authoring::validate_fret_shader(asset.utf8(&bytes)?)
-                    .map_err(|error| asset.error(error))?;
-            }
-            NpakEntryKind::Material2d => {
-                let material = Material2dData::decode_descriptor(&bytes)
-                    .map_err(|error| asset.error(error))?;
-                linked.push((
-                    AssetProductRef::primary(material.shader()),
-                    NpakEntryKind::Shader2d,
-                ));
-                linked.extend(
-                    material
-                        .textures()
-                        .values()
-                        .map(|&id| (AssetProductRef::primary(id), NpakEntryKind::Image)),
-                );
-            }
-            NpakEntryKind::Raw => {}
-            NpakEntryKind::Video => {
-                let v = nara_asset::video::CookedVideoLayout::inspect_prefix(
-                    &bytes,
-                    bytes.len() as u64,
-                )
-                .map_err(|e| asset.error(e))?;
-                if let Some(p) = v.poster {
-                    linked.push((p, NpakEntryKind::Image))
-                }
-                if let Some(a) = v.audio {
-                    dependencies.retain(|d| *d != a);
-                    deferred_dependencies.push(a);
-                    links
-                        .product_kinds
-                        .push((reference, a, NpakEntryKind::Audio, false));
-                    links.video_audio.push((reference, a));
-                }
-                let chunks: std::collections::BTreeSet<_> =
-                    v.segments.iter().map(|s| s.reference).collect();
-                dependencies.retain(|d| !chunks.contains(d));
-                deferred_dependencies.extend(chunks);
-            }
-            NpakEntryKind::Custom(_) => {
-                if kind == convex_collision_kind() {
-                    ConvexHullSetAsset::from_cooked(&bytes).map_err(|error| {
-                        asset.error(format!("convex collision product {reference}: {error}"))
-                    })?;
-                }
-            }
-            NpakEntryKind::Audio => {
-                let codec = validate_cooked_audio(&bytes).map_err(|error| asset.error(error))?;
+            Decoded::Audio(codec) => {
                 // NAUD preserves the source codec. Reject incompatible products before
                 // publication, including cached and external importer products.
                 if let Some(profile) = self
@@ -357,16 +272,8 @@ impl Cooker {
                     .audio_products
                     .insert(reference, (codec, static_eligible));
             }
-            NpakEntryKind::Font => {
-                nara_ui::FontFace::validate_bytes(&bytes, 0).map_err(|error| asset.error(error))?;
-            }
-            NpakEntryKind::TileSet => {
-                let tileset =
-                    TileSetAsset::from_cooked(&bytes).map_err(|error| asset.error(error))?;
+            Decoded::TileSet(tileset) => {
                 let image = AssetProductRef::primary(tileset.image);
-                for dep in tileset.image_dependencies() {
-                    linked.push((AssetProductRef::primary(dep), NpakEntryKind::Image));
-                }
                 for (map_id, role) in [
                     (tileset.maps.normal_map, TileSurfaceMapRole::Normal),
                     (
@@ -401,55 +308,7 @@ impl Cooker {
                 }
                 links.tilesets.insert(reference, tileset);
             }
-            NpakEntryKind::SpriteAnimation => {
-                SpriteAnimationSet::from_cooked(&bytes).map_err(|error| asset.error(error))?;
-            }
-            NpakEntryKind::PropertyAnimation => {
-                let clip = PropertyAnimationClip::from_cooked(&bytes)
-                    .map_err(|error| asset.error(error))?;
-                if let Some(track) = clip
-                    .tracks()
-                    .iter()
-                    .find(|track| is_retired_track(&track.component, &track.path))
-                {
-                    return Err(asset.error(format!(
-                        "property animation targets retired spatial field or camera binding {}.{}; migrate the source and recook",
-                        track.component, track.path,
-                    )));
-                }
-            }
-            NpakEntryKind::AnimationGraph => {
-                let graph = nara_animation::graph::CookedAnimationGraph::from_cooked(&bytes)
-                    .map_err(|error| asset.error(error))?;
-                linked.extend(
-                    graph
-                        .clip_dependencies()
-                        .iter()
-                        .map(|&clip| (clip, NpakEntryKind::PropertyAnimation)),
-                );
-            }
-            // Both NPAK kinds carry bare HODXBN frames. Validate against the
-            // declared dimension even when the importer supplied cached bytes.
-            NpakEntryKind::NavMesh2d => {
-                #[cfg(feature = "2d")]
-                nara_nav::NavMesh2dAsset::from_cooked(&bytes)
-                    .map_err(|error| asset.error(error))?;
-                #[cfg(not(feature = "2d"))]
-                return Err(asset.error("2D navigation requires the `2d` Cook feature"));
-            }
-            NpakEntryKind::NavMesh3d => {
-                #[cfg(feature = "3d")]
-                nara_nav::NavMesh3dAsset::from_cooked(&bytes)
-                    .map_err(|error| asset.error(error))?;
-                #[cfg(not(feature = "3d"))]
-                return Err(asset.error("3D navigation requires the `3d` Cook feature"));
-            }
-            NpakEntryKind::Heightfield => {
-                nara_asset::Heightfield3dAsset::from_cooked(&bytes)
-                    .map_err(|error| asset.error(error))?;
-            }
-            NpakEntryKind::Mesh => {
-                let mesh = MeshAsset::from_cooked(&bytes).map_err(|error| asset.error(error))?;
+            Decoded::Mesh(mesh) => {
                 links.meshes.insert(reference, mesh.topology());
                 let attributes = mesh.attributes();
                 links.mesh_uv_sets.insert(
@@ -465,11 +324,7 @@ impl Cooker {
                         .insert(reference, mesh.morph_targets().len());
                 }
             }
-            NpakEntryKind::Skeleton => {
-                SkeletonAsset::from_cooked(&bytes).map_err(|error| asset.error(error))?;
-            }
-            NpakEntryKind::Model => {
-                let model = ModelAsset::from_cooked(&bytes).map_err(|error| asset.error(error))?;
+            Decoded::Model(model) => {
                 for node in model.nodes() {
                     crate::delivery::check_stop(stop)?;
                     for primitive in &node.primitives {
@@ -485,15 +340,6 @@ impl Cooker {
                                 .entry((primitive.mesh, material))
                                 .or_insert(reference);
                         }
-                        for lod in primitive.lods(&model) {
-                            if lod.mesh != primitive.mesh {
-                                links.optional_model_lods.push((
-                                    reference,
-                                    lod.mesh,
-                                    primitive.material,
-                                ));
-                            }
-                        }
                         if let Some(skin) = &node.skin {
                             links
                                 .skins
@@ -508,25 +354,16 @@ impl Cooker {
                         }
                     }
                 }
+                links.optional_model_lods.extend(
+                    refs.optional_lods
+                        .into_iter()
+                        .map(|(mesh, material)| (reference, mesh, material)),
+                );
                 if let Some(rig_ref) = model.character_rig() {
                     links.character_rigs.push((reference, rig_ref));
                 }
-                linked.extend(model.dependencies());
             }
-            #[cfg(feature = "3d")]
-            NpakEntryKind::VfxEffect3d => {
-                let effect = nara_asset::VfxEffect3dAsset::from_cooked(&bytes)
-                    .map_err(|error| asset.error(error))?;
-                crate::graphs::validate_effect(&effect).map_err(|e| asset.error(e))?;
-                linked.extend(effect.dependencies());
-            }
-            #[cfg(not(feature = "3d"))]
-            NpakEntryKind::VfxEffect3d => {
-                return Err(asset.error("VFX products require the 3d Cook feature"));
-            }
-            NpakEntryKind::Material3d => {
-                let material =
-                    Material3dAsset::from_cooked(&bytes).map_err(|error| asset.error(error))?;
+            Decoded::Material(material) => {
                 #[cfg(feature = "3d")]
                 links
                     .pso
@@ -535,177 +372,58 @@ impl Cooker {
                 links
                     .material_uv_sets
                     .insert(reference, material_uv_sets(&material));
-                linked.extend(material.dependencies());
             }
             #[cfg(feature = "3d")]
-            NpakEntryKind::Shader3d => {
-                let shader =
-                    Shader3dAsset::from_cooked(&bytes).map_err(|error| asset.error(error))?;
+            Decoded::Shader3d(shader) => {
                 links
                     .pso
                     .shaders
                     .insert(reference, shader.compiled().into());
             }
-            #[cfg(not(feature = "3d"))]
-            NpakEntryKind::Shader3d => {
-                return Err(asset.error("3D shader products require the 3d Cook feature"));
-            }
-            NpakEntryKind::LocalizationCatalog => {
-                nara_content::loc::LocalizationCatalog::from_cooked(&bytes)
-                    .map_err(|error| asset.error(error))?;
-            }
-            NpakEntryKind::DataTable => {
-                let table = nara_content::table::DataTableAsset::from_cooked(&bytes)
-                    .map_err(|error| asset.error(error))?;
-                for &target in table.asset_dependencies() {
-                    crate::delivery::check_stop(stop)?;
-                    if target == reference {
-                        return Err(asset.error(format!("product {reference} links to itself")));
-                    }
-                    deferred_dependencies.push(target);
-                }
-                dependencies
-                    .retain(|target| table.asset_dependencies().binary_search(target).is_err());
-            }
-            NpakEntryKind::AudioMix => {
-                let mix = nara_audio::AudioMixAsset::from_cooked(&bytes)
-                    .map_err(|error| asset.error(error))?;
+            Decoded::PostProcessShader(cooked) => bytes = cooked,
+            Decoded::AudioMix(mix, resident) => {
+                dependencies = resident.into_iter().collect();
                 for (target, mode) in mix.audio_references() {
                     links.mix_audio.insert((reference, target, mode));
                 }
-                for edge in mix.audio_edges() {
-                    let target = edge.target;
-                    if target == reference {
-                        return Err(asset.error(format!("audio mix {reference} links to itself")));
-                    }
-                    if !dependencies.contains(&target) {
-                        return Err(asset.error(format!("missing audio mix dependency {target}")));
-                    }
-                    let resident = edge.kind.is_required();
-                    links
-                        .product_kinds
-                        .push((reference, target, NpakEntryKind::Audio, resident));
-                    if !resident {
-                        dependencies.retain(|id| *id != target);
-                        deferred_dependencies.push(target);
-                    }
-                }
-                dependencies.sort();
-                dependencies.dedup();
-            }
-            NpakEntryKind::Timeline => {
-                let timeline = nara_animation::timeline::TimelineAsset::from_cooked(&bytes)
-                    .map_err(|error| asset.error(error))?;
-                if has_retired_timeline_tracks(timeline.tracks())
-                    .map_err(|error| asset.error(error))?
-                {
-                    return Err(asset.error(
-                        "timeline targets a retired spatial field or camera binding; migrate the source and recook",
-                    ));
-                }
-                linked.extend(
-                    timeline
-                        .asset_dependencies()
-                        .iter()
-                        .map(|&clip| (clip, NpakEntryKind::Audio)),
-                );
-            }
-            NpakEntryKind::Mesh2d => {
-                nara_render_data::mesh2d::Mesh2dAsset::from_cooked(&bytes)
-                    .map_err(|error| asset.error(error))?;
             }
             #[cfg(feature = "3d")]
-            NpakEntryKind::SkeletalClip => {
-                nara_animation::SkeletalClipAsset::validate_bytes(&bytes)
-                    .map_err(|error| asset.error(error))?;
-            }
-            #[cfg(not(feature = "3d"))]
-            NpakEntryKind::SkeletalClip => {
-                return Err(asset.error("skeletal clip products require the 3d Cook feature"));
-            }
-            #[cfg(feature = "3d")]
-            NpakEntryKind::PoseDatabase => {
-                let parsed = if bytes.starts_with(b"NPDB") {
-                    nara_animation::PoseDatabaseAsset::from_cooked(&bytes)
-                } else {
-                    nara_animation::PoseDatabaseAsset::from_bytes(bytes.clone())
-                }
-                .map_err(|error| asset.error(error))?;
-                let expected_clips = parsed.clip_count() as usize;
-                let hot_clips: Vec<AssetProductRef> = if !parsed.hot_clips().is_empty() {
-                    if !dependencies.is_empty() && dependencies.as_slice() != parsed.hot_clips() {
-                        return Err(asset.error(format!(
-                            "pose database {reference} product dependencies do not match embedded NPDB hot clip table"
-                        )));
-                    }
-                    parsed.hot_clips().to_vec()
-                } else {
-                    if dependencies.len() != expected_clips {
-                        return Err(asset.error(format!(
-                            "pose database {reference} declares {expected_clips} clips but lists {} hot clip dependencies",
-                            dependencies.len()
-                        )));
-                    }
-                    dependencies.clone()
-                };
-                if hot_clips.len() != expected_clips {
-                    return Err(asset.error(format!(
-                        "pose database {reference} declares {expected_clips} clips but binds {} hot clips",
-                        hot_clips.len()
-                    )));
-                }
-                let cooked_db = parsed
-                    .with_hot_clips(hot_clips.clone())
-                    .map_err(|error| asset.error(error))?;
+            Decoded::PoseDatabase(cooked_db) => {
                 bytes = cooked_db
                     .encode_cooked()
                     .map_err(|error| asset.error(error))?;
                 dependencies.clear();
-                for &hot_ref in &hot_clips {
-                    linked.push((hot_ref, NpakEntryKind::SkeletalClip));
-                }
                 links.pose_databases.push((reference, cooked_db));
             }
-            #[cfg(not(feature = "3d"))]
-            NpakEntryKind::PoseDatabase => {
-                return Err(asset.error("pose database products require the 3d Cook feature"));
-            }
-            NpakEntryKind::CharacterRig => {
-                CharacterRigAsset::from_cooked(&bytes).map_err(|error| asset.error(error))?;
-            }
-            NpakEntryKind::Dialogue => {
-                nara_narrative::validate_cooked_dialogue(&bytes)
-                    .map_err(|error| asset.error(error))?;
-            }
-            NpakEntryKind::Gameplay => {
-                #[cfg(feature = "gameplay")]
-                {
-                    if !dependencies.is_empty() {
-                        return Err(asset.error("NGLY v1 forbids product dependencies"));
-                    }
-                    nara_gameplay::wire::validate_cooked(&bytes)
-                        .map_err(|error| asset.error(error))?;
-                }
-                #[cfg(not(feature = "gameplay"))]
-                return Err(asset.error("Gameplay catalogs require the gameplay Cook feature"));
-            }
-            NpakEntryKind::AiBundle => {
-                #[cfg(feature = "ai")]
-                crate::ai::validate_shipping(&bytes).map_err(|error| asset.error(error))?;
-                #[cfg(not(feature = "ai"))]
-                return Err(asset.error("AI bundles require the ai Cook feature"));
-            }
-            NpakEntryKind::Quest => {
-                nara_narrative::validate_cooked_quest(&bytes)
-                    .map_err(|error| asset.error(error))?;
-            }
         }
-        for (target, expected) in linked {
+        for (target, expected) in refs.deferred_typed {
+            links
+                .product_kinds
+                .push((reference, target, expected, false));
+            if kind == NpakEntryKind::Video {
+                links.video_audio.push((reference, target));
+            }
+            deferred_dependencies.push(target);
+        }
+        if matches!(kind, NpakEntryKind::Video | NpakEntryKind::DataTable) {
+            let weak: std::collections::BTreeSet<_> =
+                deferred_dependencies.iter().copied().collect();
+            for target in &weak {
+                crate::delivery::check_stop(stop)?;
+                if *target == reference {
+                    return Err(asset.error(format!("product {reference} links to itself")));
+                }
+            }
+            dependencies.retain(|id| !weak.contains(id));
+        }
+        for (target, expected) in refs.required_typed {
             crate::delivery::check_stop(stop)?;
             if target == reference {
                 return Err(asset.error(format!("product {reference} links to itself")));
             }
-            dependencies.push(target);
+            if kind != NpakEntryKind::AudioMix {
+                dependencies.push(target);
+            }
             links
                 .product_kinds
                 .push((reference, target, expected, true));

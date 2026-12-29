@@ -584,3 +584,48 @@ fn segmented_archive_mirrors_resident_bytes_and_shared_handles_into_memory_ledge
     drop(positional);
     assert_eq!(ledger.domain_used(MemoryDomain::CpuSegmentCache), 0);
 }
+
+#[test]
+fn replacing_a_pending_waker_runs_its_destructor_outside_the_waiter_lock() {
+    use std::task::{Context, Wake};
+    struct CheckDrop {
+        cancel: SegmentCancellation,
+        dropped: Arc<AtomicBool>,
+    }
+    impl Wake for CheckDrop {
+        fn wake(self: Arc<Self>) {
+            panic!("replacing a pending waker must not wake it");
+        }
+    }
+    impl Drop for CheckDrop {
+        fn drop(&mut self) {
+            let waiter = self.cancel.0.lock().unwrap().waiters[0].upgrade().unwrap();
+            assert!(waiter.state.try_lock().is_ok());
+            self.dropped.store(true, Ordering::SeqCst);
+        }
+    }
+    let boot = pack(key(1), BOOT_BYTES);
+    let later = pack(key(2), LATER_BYTES);
+    let backend = SegmentedArchive::new(
+        manifest(&boot, &later),
+        Manual::default(),
+        SegmentBudgetConfig::default(),
+    );
+    let cancel = SegmentCancellation::default();
+    let dropped = Arc::new(AtomicBool::new(false));
+    let mut request = std::pin::pin!(backend.request_segment(SegmentId::BOOT, &cancel));
+    let waker = Waker::from(Arc::new(CheckDrop {
+        cancel: cancel.clone(),
+        dropped: dropped.clone(),
+    }));
+    assert!(
+        request
+            .as_mut()
+            .poll(&mut Context::from_waker(&waker))
+            .is_pending()
+    );
+    drop(waker);
+    assert!(!dropped.load(Ordering::SeqCst));
+    assert!(poll(request.as_mut()).is_pending());
+    assert!(dropped.load(Ordering::SeqCst));
+}

@@ -27,6 +27,7 @@ delivery = [
     "dep:nara_narrative",
     "dep:nara_render_frame",
     "dep:nara_ui",
+    "dep:nara_video",
     "private-tempdir",
     "nara_asset/cook",
     "nara_asset/hot-reload",
@@ -39,7 +40,7 @@ delivery = [
 ]
 
 [target.'cfg(any(target_os = "linux", target_os = "macos", windows))'.dependencies]
-nara_video.workspace = true
+nara_video = { workspace = true, optional = true }
 blake3.workspace = true
 nara_asset_authoring.workspace = true
 brotli = { version = "9", optional = true }

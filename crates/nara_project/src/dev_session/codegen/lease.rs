@@ -122,19 +122,49 @@ impl AuthoringLease {
         }
         Ok(())
     }
+
+    /// Release all chunks within one budget. The editor also expires abandoned leases.
+    pub fn release(mut self, timeout: Duration) -> Result<(), AuthoringLeaseError> {
+        self.release_until(Instant::now().checked_add(timeout).unwrap_or(self.deadline))
+    }
+
+    fn release_until(&mut self, deadline: Instant) -> Result<(), AuthoringLeaseError> {
+        for lease_id in std::mem::take(&mut self.ids) {
+            let remaining = deadline.saturating_duration_since(Instant::now());
+            if remaining.is_zero() {
+                return Err(io::Error::from(io::ErrorKind::TimedOut).into());
+            }
+            let reply = self.client.request_with_timeout(
+                EditorControlEnvelope {
+                    request_id: self.next_request,
+                    request: Request::ReleaseAuthoringLease {
+                        lease_id: lease_id.clone(),
+                    },
+                },
+                remaining,
+            )?;
+            match reply.response {
+                Response::AuthoringLeaseReleased { lease_id: id, .. } if id == lease_id => (),
+                Response::Error { code, message } => {
+                    return Err(EditorIpcError::new(code, message).into());
+                }
+                _ => return Err(AuthoringLeaseError::InvalidLease),
+            }
+            self.next_request += 1;
+        }
+        Ok(())
+    }
 }
+
+/// Total shared budget across all lease chunks when releasing inside `Drop`.
+/// Bounded well below the old per-chunk 2s loop while giving 60Hz editor UI
+/// frames and loaded CI hosts ample room to answer the local release RPC.
+const DROP_RELEASE_BUDGET: Duration = Duration::from_millis(500);
 
 impl Drop for AuthoringLease {
     fn drop(&mut self) {
-        for lease_id in self.ids.drain(..) {
-            let _ = self.client.request_with_timeout(
-                EditorControlEnvelope {
-                    request_id: self.next_request,
-                    request: Request::ReleaseAuthoringLease { lease_id },
-                },
-                Duration::from_secs(2),
-            );
-            self.next_request += 1;
+        if !self.ids.is_empty() {
+            let _ = self.release_until(Instant::now() + DROP_RELEASE_BUDGET);
         }
     }
 }

@@ -56,8 +56,6 @@ pub(crate) use reparent::validate_domains;
 use disk::ReadLockedDocument;
 #[cfg(any(unix, windows))]
 pub(crate) use disk::SceneDocumentLock;
-#[cfg(any(target_os = "linux", target_os = "macos", windows))]
-pub(crate) use disk::stage_new_file;
 pub use edits::contains_compact_assets;
 use edits::{RowSlot, row_index, row_mut};
 use gesture::ActiveGesture;
@@ -74,8 +72,8 @@ pub use prefab_stage::{
     MAX_PREFAB_STAGE_DEPTH, PrefabStageBreadcrumb, PrefabStageError, PrefabStageStack,
     PrefabVariantSummary,
 };
-pub(crate) use prefabs::prefab_references;
 pub use prefabs::{PrefabFieldOverride, PrefabLayerTarget, check_editable_field};
+pub(crate) use prefabs::{prefab_references, variant_relative_path};
 
 static NEXT_DOCUMENT_REVISION: AtomicU64 = AtomicU64::new(1);
 
@@ -392,6 +390,12 @@ pub struct EditorSession {
     autosave: Option<autosave::AutosaveManager>,
     history: CommandHistory,
     gesture: Option<ActiveGesture>,
+    #[cfg(any(unix, windows))]
+    save_warning: Option<String>,
+    #[cfg(any(unix, windows))]
+    durability_pending: bool,
+    #[cfg(any(unix, windows))]
+    retained_autosaves: Vec<autosave::RetainedAutosave>,
     saved_revision: Option<u64>,
     revision: DocumentRevision,
     changes: changes::PreviewHistory,
@@ -399,7 +403,21 @@ pub struct EditorSession {
 
 /// Identifies the owner of one continuous editor gesture.
 #[derive(Clone, Debug)]
-pub struct EditorGesture(Arc<()>);
+pub struct EditorGesture {
+    identity: Arc<()>,
+    // Only ordinary external tokens own the lease. GizmoLease owns it for
+    // gizmos, so copying reservation metadata cannot prolong a gesture.
+    _lease: Option<Arc<()>>,
+}
+
+impl EditorGesture {
+    fn identity_only(&self) -> Self {
+        Self {
+            identity: self.identity.clone(),
+            _lease: None,
+        }
+    }
+}
 
 #[derive(Clone, PartialEq)]
 enum SceneProjection {
@@ -475,6 +493,12 @@ impl EditorSession {
             autosave: None,
             history: CommandHistory::default(),
             gesture: None,
+            #[cfg(any(unix, windows))]
+            save_warning: None,
+            #[cfg(any(unix, windows))]
+            durability_pending: false,
+            #[cfg(any(unix, windows))]
+            retained_autosaves: Vec::new(),
             saved_revision,
             revision: DocumentRevision::fresh(),
             changes: Default::default(),
@@ -572,8 +596,12 @@ impl EditorSession {
     /// Captures the edit state for a background preparation. Publish only against the same
     /// local edit state, keeping the current selection when it is published.
     pub fn snapshot_for_background(&self) -> Result<Self, EditorError> {
-        self.require_idle()?;
-        Ok(self.stage_edit())
+        let mut staged = self.stage_edit();
+        if let Some(owner) = staged.abandoned_gesture() {
+            staged.cancel_gesture(&owner);
+        }
+        staged.require_idle()?;
+        Ok(staged)
     }
 
     fn stage_edit(&self) -> Self {
@@ -589,6 +617,12 @@ impl EditorSession {
             autosave: self.autosave.clone(),
             history: self.history.clone(),
             gesture: self.gesture.clone(),
+            #[cfg(any(unix, windows))]
+            save_warning: self.save_warning.clone(),
+            #[cfg(any(unix, windows))]
+            durability_pending: self.durability_pending,
+            #[cfg(any(unix, windows))]
+            retained_autosaves: self.retained_autosaves.clone(),
             saved_revision: self.saved_revision,
             revision: self.revision,
             changes: self.changes.clone(),
@@ -686,10 +720,9 @@ impl EditorSession {
 
     pub fn is_dirty(&self) -> bool {
         self.saved_revision != Some(self.history.revision())
-            || self
-                .gesture
-                .as_ref()
-                .is_some_and(|gesture| gesture.changed(&self.document.scene))
+            || self.gesture.as_ref().is_some_and(|gesture| {
+                !gesture.abandoned() && gesture.changed(&self.document.scene)
+            })
     }
 
     /// Chronological labels and the number of applied steps in this window.
@@ -716,15 +749,17 @@ impl EditorSession {
     }
 
     pub fn can_undo(&self) -> bool {
-        self.gesture.is_none() && self.history_index(false).is_some()
+        !self.gesture_active() && self.history_index(false).is_some()
     }
 
     pub fn can_redo(&self) -> bool {
-        self.gesture.is_none() && self.history_index(true).is_some()
+        !self.gesture_active() && self.history_index(true).is_some()
     }
 
     pub fn gesture_active(&self) -> bool {
-        self.gesture.is_some()
+        self.gesture
+            .as_ref()
+            .is_some_and(|gesture| !gesture.abandoned())
     }
 
     pub fn apply(&mut self, command: EditorCommand) -> Result<bool, EditorError> {
@@ -743,7 +778,7 @@ impl EditorSession {
     pub fn owns_gesture(&self, owner: &EditorGesture) -> bool {
         self.gesture
             .as_ref()
-            .is_some_and(|gesture| Arc::ptr_eq(&gesture.owner.0, &owner.0))
+            .is_some_and(|gesture| Arc::ptr_eq(&gesture.owner.identity, &owner.identity))
     }
 
     pub fn apply_gesture(
@@ -828,8 +863,12 @@ impl EditorSession {
 
     pub fn begin_gesture(&mut self) -> Result<EditorGesture, EditorError> {
         self.require_idle_for_edit()?;
-        let owner = EditorGesture(Arc::new(()));
-        self.gesture = Some(ActiveGesture::new(owner.clone(), None));
+        let live = Arc::new(());
+        let owner = EditorGesture {
+            identity: Arc::new(()),
+            _lease: Some(live.clone()),
+        };
+        self.gesture = Some(ActiveGesture::new(&owner, &live, None));
         Ok(owner)
     }
 
@@ -855,14 +894,17 @@ impl EditorSession {
                 return Err(EditorError::MissingEntity(entity));
             }
         }
-        let owner = EditorGesture(Arc::new(()));
-        let lease = GizmoLease::new(owner.clone(), entities, proposal_id);
-        self.gesture = Some(ActiveGesture::new(owner, Some(lease.reservation())));
+        let owner = EditorGesture {
+            identity: Arc::new(()),
+            _lease: None,
+        };
+        let lease = GizmoLease::new(owner, entities, proposal_id);
+        self.gesture = Some(lease.reservation());
         Ok(lease)
     }
 
     pub fn gizmo_lease(&self) -> Option<&GizmoLeaseInfo> {
-        Some(&self.gesture.as_ref()?.lease.as_ref()?.info)
+        self.gesture.as_ref()?.gizmo.as_deref()
     }
 
     /// Restores the working preview if the host dropped the last lease handle.
@@ -876,11 +918,7 @@ impl EditorSession {
 
     fn abandoned_gesture(&self) -> Option<EditorGesture> {
         let gesture = self.gesture.as_ref()?;
-        gesture
-            .lease
-            .as_ref()?
-            .abandoned()
-            .then(|| gesture.owner.clone())
+        gesture.abandoned().then(|| gesture.owner.identity_only())
     }
 
     fn require_idle_for_edit(&mut self) -> Result<(), EditorError> {
@@ -966,7 +1004,8 @@ impl EditorSession {
     }
 
     fn require_idle(&self) -> Result<(), EditorError> {
-        if self.gesture_active() {
+        // A raw preview is never safe to consume until it has been restored.
+        if self.gesture.is_some() {
             Err(EditorError::GestureActive)
         } else {
             Ok(())

@@ -59,6 +59,57 @@ fn custom_cook(root: &Path, kind: NpakEntryKind) -> Result<DeliveryReport, Deliv
     cook_project_with_importers(root, ProjectTrust::Untrusted, registry, || false, |_| {})
 }
 
+#[test]
+fn uncached_cook_admits_every_product_before_pack_validation() {
+    use nara_asset::ImportedProduct;
+    for kind in [NpakEntryKind::AiBundle, NpakEntryKind::Gameplay] {
+        for named in [false, true] {
+            let dir = project("relay.bin", "studio.rules");
+            let mut registry = ImporterRegistry::new();
+            let limit = kind.default_max_product_bytes().unwrap();
+            registry
+                .register_path_independent_adapter("studio.rules", "v1", move |_, ctx| {
+                    let id = ctx.source_id();
+                    let bytes = vec![0; limit + 1];
+                    if named {
+                        ImportedBundle::new(
+                            ImportedProduct::new(
+                                AssetProductRef::primary(id),
+                                NpakEntryKind::Raw,
+                                vec![],
+                                vec![],
+                            ),
+                            vec![ImportedProduct::new(
+                                AssetProductRef::named(id, "extra").unwrap(),
+                                kind,
+                                bytes,
+                                vec![],
+                            )],
+                        )
+                    } else {
+                        Ok(ImportedBundle::primary_only(id, kind, bytes, vec![]))
+                    }
+                })
+                .unwrap();
+            let error = cook_project_with_options(
+                dir.path(),
+                ProjectTrust::Untrusted,
+                CookOptions::default().with_bypass_cache(true),
+                registry,
+                || false,
+                |_| {},
+            )
+            .unwrap_err();
+            assert!(
+                error
+                    .to_string()
+                    .contains(&format!("{kind:?} product exceeds {limit} bytes")),
+                "{error}"
+            );
+        }
+    }
+}
+
 fn check_old_raw_receipt(root: &Path, report: DeliveryReport) {
     verify_bake_archive(root, &root.join("assets")).unwrap();
     for suffix in ["", ".meta"] {
@@ -114,6 +165,54 @@ fn reserved_suffix_accepts_a_typed_project_importer() {
     custom_cook(root, kind).unwrap();
     let archive = verify_bake_archive(root, &root.join("assets")).unwrap();
     assert_eq!(archive.entry(ID.parse().unwrap()).unwrap().kind, kind);
+}
+
+#[cfg(not(feature = "ai"))]
+#[test]
+fn host_ai_primary_and_named_products_fail_before_receipt_origin_dispatch() {
+    use nara_asset::cooked::{NpakCompression, NpakInput, encode_npak};
+    for named in [false, true] {
+        let dir = project("relay.bin", "studio.rules");
+        let root = dir.path();
+        let report = custom_cook(root, NpakEntryKind::Raw).unwrap();
+        let id = ID.parse().unwrap();
+        let mut rows = vec![NpakInput::new(
+            id,
+            if named {
+                NpakEntryKind::Raw
+            } else {
+                NpakEntryKind::AiBundle
+            },
+            b"fixture",
+            NpakCompression::None,
+        )];
+        if named {
+            rows.push(NpakInput::for_product(
+                AssetProductRef::named(id, "brain").unwrap(),
+                NpakEntryKind::AiBundle,
+                b"fixture",
+                NpakCompression::None,
+            ));
+        }
+        let bytes = encode_npak(&rows).unwrap();
+        fs::write(&report.archive, &bytes).unwrap();
+        let path = report.archive.with_file_name("game.npak.receipt.json");
+        let mut receipt: serde_json::Value =
+            serde_json::from_slice(&fs::read(&path).unwrap()).unwrap();
+        assert_eq!(receipt["cook"]["inputs"]["imports"][ID]["origin"], "Host");
+        receipt["archive"]["len"] = bytes.len().into();
+        receipt["archive"]["hash"] = hash::hash_bytes(&bytes).to_hex().to_string().into();
+        fs::write(path, serde_json::to_vec(&receipt).unwrap()).unwrap();
+        assert!(recook_reason(root).contains("ai Cook feature"));
+        assert!(matches!(
+            open_bake_archive(root, &root.join("assets"), || false),
+            Err(DeliveryError::RecookRequired(_))
+        ));
+        assert!(matches!(
+            verify_delivery_archive_interruptible(root, &root.join("assets"), || false),
+            Err(DeliveryError::RecookRequired(_))
+        ));
+    }
 }
 
 #[cfg(not(feature = "gameplay"))]
@@ -234,33 +333,37 @@ mod enabled {
 
     #[test]
     fn cook_applies_gameplay_budget_to_existing_nic1_entries() {
-        use nara_asset::cook::{ImportCache, host_import_target};
         let dir = project(NAME, GAMEPLAY_IMPORTER);
         let limit = nara_gameplay::GameplayLimits::MAX.max_cooked_bytes;
-        let mut registry = ImporterRegistry::new();
-        registry
-            .register_path_independent_adapter(
-                GAMEPLAY_IMPORTER,
-                "nara.gameplay.ngly.v1",
-                move |_, ctx| {
-                    Ok(ImportedBundle::primary_only(
-                        ctx.source_id(),
-                        NpakEntryKind::Gameplay,
-                        vec![0; limit + 1],
-                        vec![],
-                    ))
-                },
-            )
-            .unwrap();
-        // Seed an older, checksummed entry without Cook's format budget.
-        ImportCache::new(dir.path())
+        // Get the current contextual key from a valid Cook, then frame an old NIC1 entry
+        // independently of today's writer and its mandatory admission policy.
+        cook(dir.path()).unwrap();
+        let cache = nara_core::ProjectWorkspaceLayout::new(dir.path()).import_cache_dir();
+        let (path, key) = fs::read_dir(cache)
             .unwrap()
-            .get_or_import_bundle(
-                &registry,
-                SOURCE.as_bytes(),
-                &ImportContext::new(&meta(GAMEPLAY_IMPORTER), &host_import_target()),
-            )
+            .find_map(|entry| {
+                let path = entry.unwrap().path();
+                let key = path.file_stem()?.to_str()?.strip_prefix("bundle-")?;
+                let key = blake3::Hash::from_hex(key).unwrap();
+                Some((path, key))
+            })
             .unwrap();
+        let mut entry = b"NIC1".to_vec();
+        entry.extend_from_slice(&[0; 32]); // Checksum placeholder.
+        entry.extend_from_slice(&[0; 8]); // Empty file and stem tables.
+        entry.extend_from_slice(&1u32.to_le_bytes());
+        entry.extend_from_slice(&AssetProductRef::primary(ID.parse().unwrap()).to_bytes());
+        entry.extend_from_slice(&NpakEntryKind::Gameplay.to_wire().to_le_bytes());
+        entry.extend_from_slice(&0u32.to_le_bytes()); // No dependencies.
+        entry.extend_from_slice(&((limit + 1) as u32).to_le_bytes());
+        entry.resize(entry.len() + limit + 1, 0);
+        let checksum = blake3::Hasher::new()
+            .update(b"nara.import-cache.bundle.v1\0")
+            .update(key.as_bytes())
+            .update(&entry[36..])
+            .finalize();
+        entry[4..36].copy_from_slice(checksum.as_bytes());
+        fs::write(path, entry).unwrap();
         let error = cook(dir.path()).unwrap_err();
         assert!(
             error
@@ -445,6 +548,49 @@ mod enabled {
                     result.unwrap();
                 }
             }
+        }
+    }
+}
+
+#[test]
+fn host_override_receipt_never_uses_the_same_id_stock_version() {
+    let dir = project("relay.bin", RAW_IMPORTER);
+    let root = dir.path();
+    let host = |version: &str| {
+        let mut registry = ImporterRegistry::new();
+        registry
+            .register_path_independent_adapter(RAW_IMPORTER, version, |bytes, ctx| {
+                Ok(ImportedBundle::primary_only(
+                    ctx.source_id(),
+                    NpakEntryKind::Raw,
+                    bytes.to_vec(),
+                    vec![],
+                ))
+            })
+            .unwrap();
+        registry
+    };
+    let registry = host("host.v2");
+    cook_project_with_importers(root, ProjectTrust::Untrusted, registry, || false, |_| {}).unwrap();
+    verify_bake_archive(root, &root.join("assets")).unwrap();
+    let archive = open_bake_archive(root, &root.join("assets"), || false).unwrap();
+    let index = nara_cook::source::Inspection::open(root).unwrap();
+    archive
+        .record_dependencies(&index, ID.parse().unwrap(), &mut Default::default())
+        .unwrap();
+    for version in ["host.v2", "host.v3"] {
+        let manifest = nara_cook::project::read_manifest_config(root).unwrap();
+        let index =
+            nara_cook::project::AuthoringSession::with_importers(root, manifest, host(version))
+                .unwrap()
+                .inspect()
+                .unwrap();
+        let result =
+            archive.record_dependencies(&index, ID.parse().unwrap(), &mut Default::default());
+        if version == "host.v2" {
+            result.unwrap();
+        } else {
+            assert!(matches!(result, Err(DeliveryError::RecookRequired(_))));
         }
     }
 }

@@ -27,6 +27,12 @@ fn game_child() {
     let Ok(mode) = env::var(CHILD_MODE) else {
         return;
     };
+    if mode == "hold-ready" {
+        std::fs::write("spawned", b"").unwrap();
+        loop {
+            thread::park();
+        }
+    }
     if mode == "plain" {
         return;
     }
@@ -279,5 +285,43 @@ fn output_modes_are_not_interchangeable() {
             DevSession::spawn(spec),
             Err(DevSessionError::UnsupportedTakeover { .. })
         ));
+    }
+}
+
+#[test]
+fn cancellation_interrupts_startup_and_reaps_the_pending_process() {
+    let pending = DevSession::spawn_process(spec("game")).unwrap();
+    let mut checks = 0;
+    let result = pending.wait_ready_cancellable(Duration::from_secs(30), || {
+        checks += 1;
+        true
+    });
+    assert!(matches!(result, Err(DevSessionError::Cancelled)));
+    assert_eq!(checks, 1);
+}
+
+#[test]
+fn cancelled_supervised_and_replay_startup_reap_unready_children() {
+    use nara_project::dev_session::{events::EventSpool, rebuild::CandidateRebuildCoordinator};
+    for staged in [true, false] {
+        let root = tempfile::tempdir().unwrap();
+        let mut game = spec("hold-ready");
+        game.working_dir = root.path().to_owned();
+        let cancel = || root.path().join("spawned").exists();
+        let result = if staged {
+            CandidateRebuildCoordinator::start_cancellable(game, EventSpool::in_memory(8), cancel)
+                .map(drop)
+        } else {
+            DevSession::spawn_supervised(game, "replay", cancel).map(drop)
+        };
+        assert!(
+            matches!(result, Err(DevSessionError::Cancelled)),
+            "{result:?}"
+        );
+        assert!(
+            !nara_core::ProjectWorkspaceLayout::new(root.path())
+                .rebuild_generation_dir(1)
+                .exists()
+        );
     }
 }

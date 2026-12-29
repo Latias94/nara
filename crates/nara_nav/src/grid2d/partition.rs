@@ -76,6 +76,22 @@ pub enum PartitionedGridNavError {
     },
 }
 
+#[derive(Debug)]
+struct ResidentChunk {
+    grid: GridNav2d,
+    #[cfg(feature = "scene-runtime")]
+    owner: Option<nara_scene::SceneActivationKey>,
+}
+impl From<GridNav2d> for ResidentChunk {
+    fn from(grid: GridNav2d) -> Self {
+        Self {
+            grid,
+            #[cfg(feature = "scene-runtime")]
+            owner: None,
+        }
+    }
+}
+
 /// Residency-gated multi-chunk 2D grid navigation surface.
 ///
 /// Cells belonging to unresident (unloaded) chunks are strictly non-walkable and block both
@@ -87,10 +103,27 @@ pub struct PartitionedGridNav2d {
     chunk_height: u32,
     cell_size: f32,
     world_origin: Vec2,
-    chunks: BTreeMap<NavChunkCoord2d, GridNav2d>,
+    chunks: BTreeMap<NavChunkCoord2d, ResidentChunk>,
     pub(crate) staged: Option<(NavChunkCoord2d, GridNav2d)>,
     revision: u64,
 }
+
+type QueueEntry = Reverse<(u64, u64, i32, i32, u64)>;
+#[derive(Default)]
+struct SearchBuffers {
+    costs: HashMap<GlobalGridCell, u64>,
+    parents: HashMap<GlobalGridCell, GlobalGridCell>,
+    queue: BinaryHeap<QueueEntry>,
+}
+impl super::SearchStorage for SearchBuffers {
+    fn reserved_bytes(&self) -> usize {
+        // Allow for spare buckets and control bytes in both hash tables.
+        self.costs.capacity() * 2 * size_of::<(GlobalGridCell, u64)>()
+            + self.parents.capacity() * 2 * size_of::<(GlobalGridCell, GlobalGridCell)>()
+            + self.queue.capacity() * size_of::<QueueEntry>()
+    }
+}
+thread_local! { static SEARCH: std::cell::RefCell<SearchBuffers> = Default::default(); }
 
 impl PartitionedGridNav2d {
     pub fn new(
@@ -150,6 +183,7 @@ impl PartitionedGridNav2d {
     }
 
     #[must_use]
+    /// Includes prepared chunks during PrePublish. Iteration and lookup stay committed.
     pub fn is_chunk_resident(&self, coord: NavChunkCoord2d) -> bool {
         self.chunks.contains_key(&coord) || self.staged.as_ref().is_some_and(|(c, _)| *c == coord)
     }
@@ -160,13 +194,13 @@ impl PartitionedGridNav2d {
 
     #[must_use]
     pub fn chunk(&self, coord: NavChunkCoord2d) -> Option<&GridNav2d> {
-        self.chunks.get(&coord)
+        self.chunks.get(&coord).map(|c| &c.grid)
     }
 
     pub fn chunk_mut(&mut self, coord: NavChunkCoord2d) -> Option<&mut GridNav2d> {
         let grid = self.chunks.get_mut(&coord)?;
         self.revision = self.revision.wrapping_add(1);
-        Some(grid)
+        Some(&mut grid.grid)
     }
 
     /// Lower-left world origin of `coord`.
@@ -260,7 +294,7 @@ impl PartitionedGridNav2d {
             });
         }
         self.revision = self.revision.wrapping_add(1);
-        Ok(self.chunks.insert(coord, grid))
+        Ok(self.chunks.insert(coord, grid.into()).map(|c| c.grid))
     }
 
     /// Allocates and mounts an all-open chunk grid at `coord`.
@@ -271,7 +305,7 @@ impl PartitionedGridNav2d {
             self.cell_size,
             self.chunk_origin_world(coord),
         )?;
-        self.chunks.insert(coord, grid);
+        self.chunks.insert(coord, grid.into());
         self.revision = self.revision.wrapping_add(1);
         Ok(())
     }
@@ -280,7 +314,34 @@ impl PartitionedGridNav2d {
     pub fn unmount_chunk(&mut self, coord: NavChunkCoord2d) -> Option<GridNav2d> {
         let removed = self.chunks.remove(&coord)?;
         self.revision = self.revision.wrapping_add(1);
-        Some(removed)
+        Some(removed.grid)
+    }
+    #[cfg(feature = "scene-runtime")]
+    pub(crate) fn mount_owned(
+        &mut self,
+        coord: NavChunkCoord2d,
+        grid: GridNav2d,
+        owner: nara_scene::SceneActivationKey,
+    ) {
+        self.chunks.insert(
+            coord,
+            ResidentChunk {
+                grid,
+                owner: Some(owner),
+            },
+        );
+        self.revision = self.revision.wrapping_add(1);
+    }
+    #[cfg(feature = "scene-runtime")]
+    pub(crate) fn unmount_owned(
+        &mut self,
+        coord: NavChunkCoord2d,
+        owner: nara_scene::SceneActivationKey,
+    ) -> bool {
+        self.chunks
+            .get(&coord)
+            .is_some_and(|c| c.owner == Some(owner))
+            && self.unmount_chunk(coord).is_some()
     }
 
     /// Blocks or unblocks a cell inside a resident chunk. Returns `false` if unresident.
@@ -291,7 +352,7 @@ impl PartitionedGridNav2d {
         let Some(chunk) = self.chunks.get_mut(&coord) else {
             return false;
         };
-        if chunk.set_blocked(local, blocked) {
+        if chunk.grid.set_blocked(local, blocked) {
             self.revision = self.revision.wrapping_add(1);
             true
         } else {
@@ -307,7 +368,7 @@ impl PartitionedGridNav2d {
         let Some(chunk) = self.chunks.get_mut(&coord) else {
             return false;
         };
-        if chunk.set_cost(local, cost) {
+        if chunk.grid.set_cost(local, cost) {
             self.revision = self.revision.wrapping_add(1);
             true
         } else {
@@ -323,7 +384,7 @@ impl PartitionedGridNav2d {
         let Some(chunk) = self.chunks.get_mut(&coord) else {
             return false;
         };
-        if chunk.set_area_mask(local, area_mask) {
+        if chunk.grid.set_area_mask(local, area_mask) {
             self.revision = self.revision.wrapping_add(1);
             true
         } else {
@@ -341,7 +402,7 @@ impl PartitionedGridNav2d {
         let Some(chunk) = self.chunks.get(&coord) else {
             return false;
         };
-        chunk.is_walkable(local, mask)
+        chunk.grid.is_walkable(local, mask)
     }
 
     /// Returns `true` only when `world` maps to a walkable cell in a resident chunk.
@@ -373,54 +434,63 @@ impl PartitionedGridNav2d {
         let minimum = self.min_passable_cost(mask);
         let heuristic =
             |cell: GlobalGridCell| distance_global(cell, goal, minimum, options.diagonal);
-        let mut costs = HashMap::<GlobalGridCell, u64>::new();
-        let mut parents = HashMap::<GlobalGridCell, GlobalGridCell>::new();
-        costs.insert(start, 0);
-        parents.insert(start, start);
+        SEARCH.with_borrow_mut(|slot| {
+            let guard = super::SearchGuard(slot);
+            let SearchBuffers {
+                costs,
+                parents,
+                queue,
+            } = &mut *guard.0;
+            costs.clear();
+            parents.clear();
+            queue.clear();
+            costs.insert(start, 0);
+            parents.insert(start, start);
 
-        let start_h = heuristic(start);
-        let mut queue = BinaryHeap::from([Reverse((start_h, start_h, start.y, start.x, 0_u64))]);
-        let mut expansions = 0_usize;
+            let start_h = heuristic(start);
+            queue.push(Reverse((start_h, start_h, start.y, start.x, 0)));
+            let mut expansions = 0_usize;
 
-        while let Some(Reverse((_, _, y, x, cost))) = queue.pop() {
-            let cell = GlobalGridCell::new(x, y);
-            if costs.get(&cell).copied() != Some(cost) {
-                continue;
-            }
-            if cell == goal {
-                return Some(PartitionedGridPath2d {
-                    cells: trace_global(&parents, start, goal, options.smooth),
-                    total_cost: cost,
-                    expansions,
-                });
-            }
-            if expansions == options.max_expansions {
-                return None;
-            }
-            expansions += 1;
-            for dir in DIRECTIONS {
-                if !options.diagonal && diagonal(dir) {
+            while let Some(Reverse((_, _, y, x, cost))) = queue.pop() {
+                let cell = GlobalGridCell::new(x, y);
+                if costs.get(&cell).copied() != Some(cost) {
                     continue;
                 }
-                let Some((next, entered_cost)) = self.step(cell, dir, mask) else {
-                    continue;
-                };
-                let candidate = cost.saturating_add(step_cost(entered_cost, diagonal(dir)));
-                if candidate < costs.get(&next).copied().unwrap_or(u64::MAX) {
-                    costs.insert(next, candidate);
-                    parents.insert(next, cell);
-                    let h = heuristic(next);
-                    queue.push(Reverse((
-                        candidate.saturating_add(h),
-                        h,
-                        next.y,
-                        next.x,
-                        candidate,
-                    )));
+                if cell == goal {
+                    return Some(PartitionedGridPath2d {
+                        cells: trace_global(parents, start, goal, options.smooth),
+                        total_cost: cost,
+                        expansions,
+                    });
+                }
+                if expansions == options.max_expansions {
+                    return None;
+                }
+                expansions += 1;
+                for dir in DIRECTIONS {
+                    if !options.diagonal && diagonal(dir) {
+                        continue;
+                    }
+                    let Some((next, entered_cost)) = self.step(cell, dir, mask) else {
+                        continue;
+                    };
+                    let candidate = cost.saturating_add(step_cost(entered_cost, diagonal(dir)));
+                    if candidate < costs.get(&next).copied().unwrap_or(u64::MAX) {
+                        costs.insert(next, candidate);
+                        parents.insert(next, cell);
+                        let h = heuristic(next);
+                        queue.push(Reverse((
+                            candidate.saturating_add(h),
+                            h,
+                            next.y,
+                            next.x,
+                            candidate,
+                        )));
+                    }
                 }
             }
-        }
-        None
+            None
+        })
     }
 
     /// World-space convenience wrapper around [`Self::find_path_astar`].
@@ -438,7 +508,7 @@ impl PartitionedGridNav2d {
 
     fn cell_cost(&self, cell: GlobalGridCell, mask: u32) -> Option<u16> {
         let (coord, local) = self.split_global_cell(cell)?;
-        let chunk = self.chunks.get(&coord)?;
+        let chunk = self.chunk(coord)?;
         chunk.apply_blocks();
         let index = chunk.layout.index(local)?;
         let terrain = &chunk.cells[index];
@@ -460,23 +530,18 @@ impl PartitionedGridNav2d {
     }
 
     fn min_passable_cost(&self, mask: u32) -> u16 {
-        if self.chunks.values().all(|chunk| chunk.custom_costs == 0) {
+        if self
+            .chunks
+            .values()
+            .all(|chunk| chunk.grid.custom_costs == 0)
+        {
             return DEFAULT_COST;
         }
-        let mut minimum = u16::MAX;
-        for chunk in self.chunks.values() {
-            chunk.apply_blocks();
-            for cell in &chunk.cells {
-                if cell.passable(mask) {
-                    minimum = minimum.min(cell.cost);
-                }
-            }
-        }
-        if minimum == u16::MAX {
-            DEFAULT_COST
-        } else {
-            minimum.max(1)
-        }
+        self.chunks
+            .values()
+            .filter_map(|chunk| chunk.grid.cost_range(mask).map(|(min, _)| min))
+            .min()
+            .unwrap_or(DEFAULT_COST)
     }
 }
 
@@ -515,4 +580,24 @@ fn trace_global(
     }
     cells.reverse();
     cells
+}
+
+#[test]
+fn oversized_workspace_released_on_success_and_budget_exit() {
+    use super::SearchStorage;
+    let mut grid = PartitionedGridNav2d::new(4, 4, 1., Vec2::ZERO).unwrap();
+    grid.mount_open_chunk(Default::default()).unwrap();
+    for max_expansions in [1, 0] {
+        SEARCH.with_borrow_mut(|b| b.costs.reserve(super::RETAIN_BYTES / 16));
+        let path = grid.find_path_astar(
+            GlobalGridCell::new(0, 0),
+            GlobalGridCell::new(1, 0),
+            GridPathOptions {
+                max_expansions,
+                ..Default::default()
+            },
+        );
+        assert_eq!(path.is_some(), max_expansions == 1);
+        SEARCH.with_borrow(|b| assert_eq!(b.reserved_bytes(), 0));
+    }
 }

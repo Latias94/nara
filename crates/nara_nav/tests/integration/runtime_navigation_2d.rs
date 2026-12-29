@@ -764,6 +764,21 @@ fn bridge_spec() -> OffMeshLink2d {
 }
 
 #[test]
+fn reopening_an_unsampled_bridge_cannot_admit_stale_endpoints() {
+    use nara_nav::{NavLinkAnchor::World, OffMeshLinkPolicy};
+    let mut nav = query(grid(5, 1, |x, _| x == 0 || x == 4));
+    let spec = bridge_spec();
+    let id = nav.add_off_mesh_link(spec).unwrap();
+    assert!(nav.set_off_mesh_link_anchors(id, World(spec.start), World(spec.end)));
+    assert!(nav.set_off_mesh_link_policy(id, OffMeshLinkPolicy::Closed));
+    assert!(nav.set_off_mesh_link_policy(id, OffMeshLinkPolicy::Open));
+    let path = |q: &NavMesh2dQuery| q.find_path(spec.start, spec.end, &NavQueryFilter::default());
+    assert!(path(&nav).is_none());
+    assert!(nav.update_link_anchors(|_, _| None));
+    assert!(path(&nav).is_some());
+}
+
+#[test]
 fn runtime_bridge_updates_connectivity_and_rejects_stale_handles() {
     let mut nav = query(grid(5, 1, |x, _| x == 0 || x == 4));
     let spec = bridge_spec();

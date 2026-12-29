@@ -268,21 +268,19 @@ impl fmt::Debug for BakeSource {
 
 #[derive(Default, Resource)]
 struct BakeState {
+    active_obstacles: Vec<SourceObstacle>,
     poses: PoseCache,
     in_flight: Vec<(BakeStamp, BakeTask)>,
 }
 
 #[cfg(feature = "rollback")]
-pub(super) fn bakes_are_checkpointable(world: &nara_ecs::World) -> bool {
-    world.get_resource::<BakeState>().is_none_or(|state| {
-        state.in_flight.is_empty()
-            && world
-                .get_resource::<TiledNavMesh3d>()
-                .is_none_or(|grid| grid.completed.is_empty())
-            && world
-                .get_resource::<TiledNavMeshBakeSettings>()
-                .is_some_and(|settings| settings.deterministic)
-    })
+pub(super) fn executor_idle(world: &nara_ecs::World) -> bool {
+    match world.get_resource::<BakeState>() {
+        None => true,
+        Some(state) => {
+            state.in_flight.is_empty() && world.contains_resource::<TiledNavMeshBakeSettings>()
+        }
+    }
 }
 
 type BakeResult = Result<Option<NavMeshTile3d>, NavTileBakeError>;
@@ -393,7 +391,9 @@ fn dispatch_bakes<const FIXED: bool>(
         if grid.runtime.world.provisional_token().is_none() {
             grid.publish_completed(&mut stats);
         }
-        grid.step_obstacles(|entity| EntityOrderKey::new(entity, identities.get(entity).ok()));
+        grid.step_obstacles(&mut state.active_obstacles, |entity| {
+            EntityOrderKey::new(entity, identities.get(entity).ok())
+        });
         stats.active_tiles = grid.tile_count();
         return;
     }
@@ -438,7 +438,7 @@ impl BakeState {
     ) {
         if grid.runtime.world.provisional_token().is_some() {
             if FIXED {
-                grid.step_obstacles(order);
+                grid.step_obstacles(&mut self.active_obstacles, order);
             }
             return;
         }
@@ -506,7 +506,7 @@ impl BakeState {
             }
         }
         if FIXED {
-            grid.step_obstacles(order);
+            grid.step_obstacles(&mut self.active_obstacles, order);
         }
         stats.active_tiles = grid.tile_count();
         stats.dirty_queue_len = grid.dirty.queued();
@@ -575,6 +575,7 @@ fn publish_bake<const FIXED: bool>(
             DVec3::ZERO,
             generation,
             stamp.obstacle_revision,
+            grid.slots[&coord].product_owner(),
         )
         .map_err(Into::into)
     }) {
@@ -605,14 +606,7 @@ impl TiledNavMesh3d {
             if let Some(tile) = &mut tile {
                 Arc::make_mut(tile).set_source_to_local(self.source_to_local);
             }
-            let owner = self
-                .view()
-                .tile_owner(coord.into())
-                .unwrap_or(hodox::TileOwner {
-                    region: 0,
-                    instance: 0,
-                    generation: entry.generation,
-                });
+            let owner = self.slots[&coord].product_owner();
             let published = match self.publish_product(coord, tile.as_deref(), owner) {
                 Ok(()) => {
                     self.install(coord, tile);

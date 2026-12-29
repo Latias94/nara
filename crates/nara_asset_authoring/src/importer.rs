@@ -2,6 +2,49 @@
 
 pub use nara_asset_formats::authoring::importer::*;
 
+#[cfg(any(feature = "cook", feature = "runtime"))]
+#[derive(Debug, thiserror::Error)]
+pub(crate) enum AdmissionError {
+    #[error("{kind:?} product exceeds {limit} bytes")]
+    Product {
+        kind: crate::NpakEntryKind,
+        limit: usize,
+    },
+    #[cfg(feature = "cook")]
+    #[error("cooked pack entry budget exceeded")]
+    Entries,
+    #[cfg(feature = "cook")]
+    #[error("cooked pack payload byte budget exceeded")]
+    Payload,
+}
+
+#[cfg(any(feature = "cook", feature = "runtime"))]
+impl From<AdmissionError> for std::io::Error {
+    fn from(error: AdmissionError) -> Self {
+        Self::new(std::io::ErrorKind::FileTooLarge, error)
+    }
+}
+
+/// The kind ceiling is mandatory even when a caller supplies a looser budget.
+#[cfg(any(feature = "cook", feature = "runtime"))]
+pub(crate) fn check_product_size(
+    kind: crate::NpakEntryKind,
+    bytes: usize,
+    caller_limit: Option<usize>,
+) -> std::io::Result<()> {
+    let limit = kind
+        .default_max_product_bytes()
+        .into_iter()
+        .chain(caller_limit)
+        .min();
+    if let Some(limit) = limit
+        && bytes > limit
+    {
+        return Err(AdmissionError::Product { kind, limit }.into());
+    }
+    Ok(())
+}
+
 #[cfg(test)]
 #[path = "../tests/unit/project_dependencies.rs"]
 mod tests;

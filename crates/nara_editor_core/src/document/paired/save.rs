@@ -9,6 +9,7 @@ use crate::document::{
     prefabs, row_index,
 };
 
+type AssetHint<'a> = &'a dyn Fn(AssetId) -> Option<nara_core::vfs::VfsPath>;
 type Sessions<'a> = BTreeMap<DocumentId, &'a EditorSession>;
 type Obligations = BTreeMap<(DocumentId, EntityUuid, PrefabOverridePath), PairedTransaction>;
 
@@ -60,6 +61,14 @@ impl CloseRequirements {
     }
 }
 
+struct PreparedPublication {
+    session: EditorSession,
+    projections: Projections,
+    destination: DocumentLock,
+    // A journal owns the whole set for multi-document transactions.
+    local_locks: Option<crate::document::lock::DocumentLockSet>,
+}
+
 impl DocumentWorkspace {
     // Keep the journal and document locks until every affected baseline is readable.
     // Local edits made since an interrupted save must remain dirty.
@@ -67,76 +76,85 @@ impl DocumentWorkspace {
         &mut self,
         journal: &Journal,
         project: &crate::EditorProject,
+        warnings: &mut Vec<String>,
     ) -> std::io::Result<Vec<DocumentId>> {
         let mut committed = Vec::new();
-        journal.recover(project.asset_directory(), |report, transaction_id| {
-            let paths = match report {
-                SaveRecoveryReport::Clean => return Ok(()),
-                SaveRecoveryReport::Committed(paths) | SaveRecoveryReport::RolledBack(paths) => {
-                    paths
-                }
-            };
-            let mut updates = Vec::new();
-            let mut staged = BTreeMap::new();
-            let mut saved_changes = BTreeSet::new();
-            for path in paths {
-                let Some((&id, session)) = self
-                    .sessions
-                    .iter()
-                    .find(|(_, s)| s.document.path().is_some_and(|p| same_target_path(p, path)))
-                else {
-                    continue;
+        let (_, warning) =
+            journal.recover(project.asset_directory(), |report, transaction_id| {
+                let paths = match report {
+                    SaveRecoveryReport::Clean => return Ok(()),
+                    SaveRecoveryReport::Committed(paths)
+                    | SaveRecoveryReport::RolledBack(paths) => paths,
                 };
-                let disk = crate::document::disk::open_document(
-                    path,
-                    session.registry.catalog().components(),
-                )
-                .map_err(std::io::Error::other)?;
-                if disk.scene.id != id {
-                    return Err(std::io::Error::other(EditorError::ReloadedDocumentId));
-                }
-                if transaction_id.is_some_and(|tx| self.pending_saves.get(&id) == Some(&tx)) {
-                    updates.push((id, disk));
-                    continue;
-                }
-                // Recovery already holds the document locks. Stage external changes
-                // together, keeping the original baseline on conflicting dirty tabs.
-                let (reload, conflict) = match session.plan_disk_reload(disk, false) {
-                    Ok(reload) => (reload, None),
-                    Err(EditorError::ExternalModification(path)) => {
-                        (DiskReload::Unchanged, Some(path))
+                let mut updates = Vec::new();
+                let mut staged = BTreeMap::new();
+                let mut saved_changes = BTreeSet::new();
+                for path in paths {
+                    let Some((&id, session)) = self.sessions.iter().find(|(_, s)| {
+                        s.document.path().is_some_and(|p| same_target_path(p, path))
+                    }) else {
+                        continue;
+                    };
+                    let disk = crate::document::disk::open_document(
+                        path,
+                        session.registry.catalog().components(),
+                    )
+                    .map_err(std::io::Error::other)?;
+                    if disk.scene.id != id {
+                        return Err(std::io::Error::other(EditorError::ReloadedDocumentId));
                     }
-                    Err(error) => return Err(std::io::Error::other(error)),
-                };
-                if let Some(next) = session
-                    .stage_reload(reload, conflict)
-                    .map_err(std::io::Error::other)?
-                {
-                    if next.document.saved_scene != session.document.saved_scene {
-                        saved_changes.insert(id);
+                    if transaction_id.is_some_and(|tx| self.pending_saves.get(&id) == Some(&tx)) {
+                        updates.push((id, disk));
+                        continue;
                     }
-                    staged.insert(id, next);
+                    // Recovery already holds the document locks. Stage external changes
+                    // together, keeping the original baseline on conflicting dirty tabs.
+                    let (reload, conflict) = match session.plan_disk_reload(disk, false) {
+                        Ok(reload) => (reload, None),
+                        Err(EditorError::ExternalModification(path)) => {
+                            (DiskReload::Unchanged, Some(path))
+                        }
+                        Err(error) => return Err(std::io::Error::other(error)),
+                    };
+                    if let Some(next) = session
+                        .stage_reload(reload, conflict)
+                        .map_err(std::io::Error::other)?
+                    {
+                        if next.document.saved_scene != session.document.saved_scene {
+                            saved_changes.insert(id);
+                        }
+                        staged.insert(id, next);
+                    }
                 }
-            }
-            self.publish_reloads(staged, &saved_changes)
-                .map_err(std::io::Error::other)?;
-            for (id, disk) in updates {
-                let session = self.sessions.get_mut(&id).expect("open document");
-                if matches!(report, SaveRecoveryReport::Committed(_)) {
-                    committed.push(id);
-                    session.refresh_asset_hints(|asset| project.asset_hint(asset));
-                    session.saved_revision =
-                        (session.document.scene == disk.scene).then(|| session.history.revision());
+                self.publish_reloads(staged, &saved_changes)
+                    .map_err(std::io::Error::other)?;
+                for (id, disk) in updates {
+                    let session = self.sessions.get_mut(&id).expect("open document");
+                    if matches!(report, SaveRecoveryReport::Committed(_)) {
+                        session.save_warning = None;
+                        session.durability_pending = false;
+                        committed.push(id);
+                        session.refresh_asset_hints(|asset| project.asset_hint(asset));
+                        session.saved_revision = (session.document.scene == disk.scene)
+                            .then(|| session.history.revision());
+                    } else if session.document.baseline_hash != disk.baseline_hash {
+                        // A previous directory barrier failed after this tab had
+                        // adopted the new baseline. Recovery restored older bytes.
+                        session.save_warning = None;
+                        session.durability_pending = false;
+                        session.saved_revision = (session.document.scene == disk.scene)
+                            .then(|| session.history.revision());
+                    }
+                    DiskReload::Adopt(Box::new(disk)).publish(&mut session.document);
+                    session.document.reload_conflict = None;
+                    if !session.is_dirty() && matches!(report, SaveRecoveryReport::Committed(_)) {
+                        session.finish_saved_autosave();
+                    }
                 }
-                DiskReload::Adopt(Box::new(disk)).publish(&mut session.document);
-                session.document.reload_conflict = None;
-                if !session.is_dirty() && matches!(report, SaveRecoveryReport::Committed(_)) {
-                    session.finish_saved_autosave();
-                }
-            }
-            self.prune_obligations();
-            Ok(())
-        })?;
+                self.prune_obligations();
+                Ok(())
+            })?;
+        warnings.extend(warning);
         self.pending_saves.clear();
         Ok(committed)
     }
@@ -162,10 +180,24 @@ impl DocumentWorkspace {
     ) -> WorkspaceSaveSummary {
         let mut saved = Vec::new();
         let mut moved = false;
+        let mut warnings = Vec::new();
         let result = (|| -> Result<(), WorkspaceSaveError> {
             self.require_idle_for_edit()?;
             let mut journal = Journal::for_project(project)?;
-            saved = self.recover_project_save(&journal, project)?;
+            saved = self.recover_project_save(&journal, project, &mut warnings)?;
+            // A clean tab can still owe a directory sync. A retry verifies
+            // its published identity under lock without rewriting the scene.
+            for (&id, session) in &mut self.sessions {
+                if session.durability_pending
+                    && !session.is_dirty()
+                    && active.is_none_or(|tab| tab == id)
+                {
+                    session
+                        .retry_durability(journal.deadline)
+                        .map_err(|error| WorkspaceSaveError::Write(id, Box::new(error)))?;
+                    warnings.extend(session.last_save_warning().map(str::to_owned));
+                }
+            }
             let mut paths = Vec::new();
             let order = if let Some(id) = active {
                 let session = self.session(id)?;
@@ -209,42 +241,45 @@ impl DocumentWorkspace {
                 None
             };
             let mut written = Vec::new();
+            let mut phases = Vec::new();
             for (id, path) in paths {
                 let staged = journal.take_staged(id);
-                if let Err(error) = self.save_staged_with_hints(
+                match self.save_staged_with_hints(
                     id,
                     &path,
-                    |asset| project.asset_hint(asset),
+                    Some(&|asset| project.asset_hint(asset)),
                     staged,
                     journal.deadline,
                     journal.locks.as_ref(),
                 ) {
-                    if let Some((sessions, obligations)) = transaction {
-                        self.sessions = sessions;
-                        self.obligations = obligations;
-                        let recovered = self.recover_project_save(&journal, project)?;
-                        if !recovered.is_empty() {
-                            saved.extend(recovered);
-                            return Ok(());
+                    Ok(Some(phase)) => phases.push((id, phase)),
+                    Ok(None) => {}
+                    Err(error) => {
+                        if let Some((sessions, obligations)) = transaction {
+                            self.sessions = sessions;
+                            self.obligations = obligations;
+                            let recovered =
+                                self.recover_project_save(&journal, project, &mut warnings)?;
+                            if !recovered.is_empty() {
+                                saved.extend(recovered);
+                                return Ok(());
+                            }
+                            self.note_history_conflict(&error);
                         }
-                        self.note_history_conflict(&error);
+                        return Err(WorkspaceSaveError::Write(id, Box::new(error)));
                     }
-                    return Err(WorkspaceSaveError::Write(id, Box::new(error)));
                 }
                 written.push(id);
             }
             if transaction.is_some() {
-                journal.finish(count)?;
-                self.pending_saves.clear();
-                for &id in &written {
-                    self.session_mut(id)?.finish_saved_autosave();
-                }
+                journal.commit(self, phases, count, &mut warnings)?;
             }
             saved.retain(|id| !written.contains(id));
             saved.extend(written);
             Ok(())
         })();
         let mut summary = self.save_summary(project, saved, pending_drafts);
+        summary.warnings.extend(warnings);
         summary.asset_paths_changed = moved;
         summary.failures.extend(result.err());
         summary
@@ -283,6 +318,9 @@ impl DocumentWorkspace {
             let saved = session.document.saved_scene.as_deref();
             let source = saved.unwrap_or(&session.document.scene);
             let written = summary.saved_documents.contains(&id);
+            if written && let Some(warning) = session.last_save_warning() {
+                summary.warnings.push(warning.to_owned());
+            }
             if !written && changed.is_empty() && pending_drafts == 0 {
                 continue;
             }
@@ -352,34 +390,50 @@ impl DocumentWorkspace {
         &self,
         include: impl Fn(&EditorSession) -> bool,
     ) -> Result<SavePlan, EditorError> {
-        self.require_idle()?;
-        let state = self.save_state();
-        let mut order = Vec::new();
-        let mut checked = BTreeSet::new();
+        self.with_planning_state(|state| state.plan(include))
+    }
+
+    // Inspect the same cut a mutable save/close would see after cancellation.
+    // SaveState overlays open prefab sources on each consumer's library.
+    fn with_planning_state<T>(
+        &self,
+        plan: impl FnOnce(&SaveState<'_>) -> Result<T, EditorError>,
+    ) -> Result<T, EditorError> {
+        let mut restored = Vec::new();
         for (&id, session) in &self.sessions {
-            if session.is_dirty() && include(session) {
-                state.visit(id, &mut Vec::new(), &mut checked, &mut order)?;
+            if let Some(owner) = session.abandoned_gesture() {
+                let mut baseline = session.stage_edit();
+                baseline.cancel_gesture(&owner);
+                restored.push((id, baseline));
+            } else {
+                session.require_idle()?;
             }
         }
-        Ok(SavePlan { order })
+        let mut state = self.save_state();
+        state
+            .sessions
+            .extend(restored.iter().map(|(id, session)| (*id, session)));
+        plan(&state)
     }
 
     pub fn prepare_close(&self, pending_drafts: usize) -> Result<CloseRequirements, EditorError> {
-        let mut requirements = CloseRequirements {
-            pending_drafts,
-            dirty_documents: Vec::new(),
-            untitled_documents: Vec::new(),
-            prefab_save_order: self.prepare_save_all()?.order,
-        };
-        for (&id, session) in &self.sessions {
-            if session.is_dirty() {
-                requirements.dirty_documents.push(id);
-                if session.document.path().is_none() {
-                    requirements.untitled_documents.push(id);
+        self.with_planning_state(|state| {
+            let mut requirements = CloseRequirements {
+                pending_drafts,
+                dirty_documents: Vec::new(),
+                untitled_documents: Vec::new(),
+                prefab_save_order: state.plan(|_| true)?.order,
+            };
+            for (&id, session) in &state.sessions {
+                if session.is_dirty() {
+                    requirements.dirty_documents.push(id);
+                    if session.document.path().is_none() {
+                        requirements.untitled_documents.push(id);
+                    }
                 }
             }
-        }
-        Ok(requirements)
+            Ok(requirements)
+        })
     }
 
     pub fn save_with_hints(
@@ -388,6 +442,16 @@ impl DocumentWorkspace {
         path: &Path,
         hint: impl Fn(AssetId) -> Option<nara_core::vfs::VfsPath>,
     ) -> Result<(), EditorError> {
+        self.save_path(id, path, Some(&hint))
+    }
+
+    fn save_path(
+        &mut self,
+        id: DocumentId,
+        path: &Path,
+        hint: Option<AssetHint<'_>>,
+    ) -> Result<(), EditorError> {
+        self.require_idle_for_edit()?;
         let journal = Journal::guard_path(path)?;
         self.save_staged_with_hints(
             id,
@@ -399,32 +463,121 @@ impl DocumentWorkspace {
                 .map_or_else(DocumentLock::deadline, |j| j.deadline),
             None,
         )
+        .map(drop)
     }
 
     fn save_staged_with_hints(
         &mut self,
         id: DocumentId,
         path: &Path,
-        hint: impl Fn(AssetId) -> Option<nara_core::vfs::VfsPath>,
+        hint: Option<AssetHint<'_>>,
         staged: Option<StagedDocument>,
         deadline: std::time::Instant,
         transaction_locks: Option<&crate::document::lock::DocumentLockSet>,
-    ) -> Result<(), EditorError> {
+    ) -> Result<Option<crate::document::disk::Renamed>, EditorError> {
         self.require_idle_for_edit()?;
         let mut next = self.session(id)?.stage_edit();
-        next.refresh_asset_hints(hint);
-        if next.revision() == self.session(id)?.revision() {
-            return self.save_staged(id, path, staged, deadline, transaction_locks);
+        if let Some(hint) = hint {
+            next.refresh_asset_hints(hint);
         }
-        let projections = self.validate(&self.sources, &[(id, &next)], None, true)?;
-        let original = self.sessions.insert(id, next).expect("open document");
-        if let Err(error) = self.save_staged(id, path, staged, deadline, transaction_locks) {
-            self.sessions.insert(id, original);
-            self.note_history_conflict(&error);
-            return Err(error);
+        let changed = next.revision() != self.session(id)?.revision();
+        let mut prepared = self.prepare_publication(id, next, path, deadline, transaction_locks)?;
+        let publication = prepared
+            .session
+            .save_as_admitted(path, staged, &prepared.destination)
+            .inspect_err(|error| self.note_history_conflict(error))?;
+        if changed {
+            self.publish([(id, prepared.session)], prepared.projections);
+        } else {
+            self.sessions.insert(id, prepared.session);
         }
-        self.publish([], projections);
-        Ok(())
+        self.prune_obligations();
+        Ok(publication)
+    }
+
+    // Admission and publication use the same effective sessions and the same
+    // ordered lock set. A copy has no unchanged mounts, but the original disk
+    // baseline still participates in the compare-and-swap preflight.
+    fn prepare_publication(
+        &mut self,
+        original: DocumentId,
+        mut next: EditorSession,
+        path: &Path,
+        deadline: std::time::Instant,
+        transaction_locks: Option<&crate::document::lock::DocumentLockSet>,
+    ) -> Result<PreparedPublication, EditorError> {
+        let id = next.document.scene.id;
+        let copy = id != original;
+        let moved = self
+            .session(original)?
+            .document
+            .path()
+            .is_some_and(|current| !same_target_path(current, path));
+        if (copy || moved)
+            && (self.sources.values().any(|&source| source == original)
+                || self
+                    .pairs
+                    .values()
+                    .chain(self.obligations.values())
+                    .any(|target| target.participants.contains(&original)))
+        {
+            return Err(EditorError::PairedSavePathChanged(original));
+        }
+        if copy {
+            next.document.saved_scene = None;
+        }
+        let replacements = [(id, &next)];
+        let mut sessions = self.save_sessions(&replacements);
+        if copy {
+            sessions.remove(&original);
+        }
+        let state = SaveState {
+            sessions,
+            sources: &self.sources,
+            obligations: &self.obligations,
+        };
+        let mut checked = state.admit(id)?;
+        checked.remove(&id);
+        if moved || copy {
+            checked.insert(original);
+        }
+        // An in-place save does not introduce a new history. Replaying it
+        // here can incorrectly block saving a source ahead of its consumers.
+        let histories = copy
+            || next.document.path().is_none()
+            || next.revision() != self.session(original)?.revision();
+        let projections = self.validate(
+            &self.sources,
+            &replacements,
+            copy.then_some(original),
+            histories,
+        )?;
+        let local = if transaction_locks.is_none() {
+            let baselines = checked
+                .iter()
+                .filter_map(|id| self.sessions.get(id)?.document.path());
+            Some(crate::document::disk::lock_documents(
+                baselines.chain([path]),
+                deadline,
+            )?)
+        } else {
+            None
+        };
+        let locks = transaction_locks
+            .or(local.as_ref())
+            .ok_or(EditorError::NoPath)?;
+        for baseline in checked {
+            self.session(baseline)?
+                .document
+                .check_locked_baseline(locks)
+                .inspect_err(|error| self.note_history_conflict(error))?;
+        }
+        Ok(PreparedPublication {
+            session: next,
+            projections,
+            destination: locks.get(path).ok_or(EditorError::NoPath)?.clone(),
+            local_locks: local,
+        })
     }
 
     fn save_sessions<'a>(
@@ -546,11 +699,7 @@ impl DocumentWorkspace {
     /// Prerequisites include ordinary consumers, not only participants in paired Undo.
     pub fn save_prerequisites(&self, document: DocumentId) -> Result<Vec<DocumentId>, EditorError> {
         self.session(document)?;
-        Ok(self
-            .save_state()
-            .prerequisites(document)?
-            .into_iter()
-            .collect())
+        self.with_planning_state(|state| Ok(state.prerequisites(document)?.into_iter().collect()))
     }
 
     fn save_state(&self) -> SaveState<'_> {
@@ -562,6 +711,7 @@ impl DocumentWorkspace {
     }
 
     pub fn save(&mut self, document: DocumentId) -> Result<(), EditorError> {
+        self.require_idle_for_edit()?;
         let path = self
             .session(document)?
             .document
@@ -580,45 +730,7 @@ impl DocumentWorkspace {
         path: &nara_core::vfs::VfsPath,
         pending_drafts: usize,
     ) -> Result<(AssetId, WorkspaceSaveSummary), crate::ProjectError> {
-        self.require_idle_for_edit()?;
-        let journal = Journal::for_project(project)?;
-        self.recover_project_save(&journal, project)?;
-        let session = self.session(document)?;
-        if session.document.path().is_some() || self.sources.values().any(|&id| id == document) {
-            return Err(EditorError::WorkspaceManagedDocument.into());
-        }
-        let mut staged = session.stage_edit();
-        staged.refresh_asset_hints(|id| project.asset_hint(id));
-        let replacements = [(document, &staged)];
-        let projections = self.validate(&self.sources, &replacements, None, true)?;
-        let state = SaveState {
-            sessions: self.save_sessions(&replacements),
-            sources: &self.sources,
-            obligations: &self.obligations,
-        };
-        let checked = state.admit(document)?;
-        let locks = crate::document::disk::lock_documents(
-            checked
-                .iter()
-                .filter_map(|id| self.sessions.get(id)?.document.path()),
-            journal.deadline,
-        )?;
-        for id in checked {
-            self.session(id)?
-                .document
-                .check_locked_baseline(&locks)
-                .inspect_err(|error| self.note_history_conflict(error))?;
-        }
-        drop(locks);
-        let destination =
-            nara_core::vfs::join_native_path(project.asset_directory(), path.as_str());
-        let asset = project.write_new_scene(&mut staged, &destination)?;
-        self.publish([(document, staged)], projections);
-        self.prune_obligations();
-        Ok((
-            asset,
-            self.save_summary(project, vec![document], pending_drafts),
-        ))
+        self.publish_indexed_scene(project, document, None, path, pending_drafts)
     }
 
     /// Rebind a named scene to a fresh identity, keeping the original independently openable.
@@ -630,32 +742,56 @@ impl DocumentWorkspace {
         new_id: DocumentId,
         path: &nara_core::vfs::VfsPath,
     ) -> Result<(AssetId, WorkspaceSaveSummary), crate::ProjectError> {
+        self.publish_indexed_scene(project, document, Some(new_id), path, 0)
+    }
+
+    #[cfg(any(target_os = "linux", target_os = "macos", windows))]
+    fn publish_indexed_scene(
+        &mut self,
+        project: &mut crate::EditorProject,
+        original: DocumentId,
+        copy: Option<DocumentId>,
+        path: &nara_core::vfs::VfsPath,
+        pending_drafts: usize,
+    ) -> Result<(AssetId, WorkspaceSaveSummary), crate::ProjectError> {
         self.require_idle_for_edit()?;
-        let journal = Journal::for_project(project)?;
-        self.recover_project_save(&journal, project)?;
-        self.check_has_no_pair(document)?;
-        if self.sources.values().any(|&id| id == document)
-            || self
-                .obligations
-                .values()
-                .any(|target| target.participants.contains(&document))
-        {
-            return Err(EditorError::PairedSavePathChanged(document).into());
-        }
-        let mut staged = self.session(document)?.stage_edit();
-        staged.document.scene.id = new_id;
-        self.check_new(&staged)?;
-        staged.refresh_asset_hints(|id| project.asset_hint(id));
-        let projections =
-            self.validate(&self.sources, &[(new_id, &staged)], Some(document), true)?;
         let destination =
             nara_core::vfs::join_native_path(project.asset_directory(), path.as_str());
-        let asset = project.write_new_scene(&mut staged, &destination)?;
-        self.sessions.remove(&document);
-        self.notify(DocumentWorkspaceChange::Closed(document));
-        self.publish([(new_id, staged)], projections);
-        self.notify_opened(new_id);
-        Ok((asset, self.save_summary(project, vec![new_id], 0)))
+        let admitted = project.admit_scene_destination(&destination)?;
+        let journal = Journal::for_project(project)?;
+        let mut warnings = Vec::new();
+        self.recover_project_save(&journal, project, &mut warnings)?;
+        let mut staged = self.session(original)?.stage_edit();
+        if let Some(new_id) = copy {
+            self.check_has_no_pair(original)?;
+            staged.document.scene.id = new_id;
+            self.check_new(&staged)?;
+        } else if staged.document.path().is_some()
+            || self.sources.values().any(|&id| id == original)
+        {
+            return Err(EditorError::WorkspaceManagedDocument.into());
+        }
+        let id = staged.document.scene.id;
+        staged.refresh_asset_hints(|asset| project.asset_hint(asset));
+        let mut prepared =
+            self.prepare_publication(original, staged, &destination, journal.deadline, None)?;
+        let asset =
+            project.publish_new_locked(&mut prepared.session, &prepared.destination, &admitted)?;
+        // Diagnostics may load other prefabs. End the ordered write plan first.
+        drop(prepared.destination);
+        drop(prepared.local_locks);
+        if original != id {
+            self.sessions.remove(&original);
+            self.notify(DocumentWorkspaceChange::Closed(original));
+        }
+        self.publish([(id, prepared.session)], prepared.projections);
+        if original != id {
+            self.notify_opened(id);
+        }
+        self.prune_obligations();
+        let mut summary = self.save_summary(project, vec![id], pending_drafts);
+        summary.warnings.extend(warnings);
+        Ok((asset, summary))
     }
 
     /// Establishes a new path or saves an existing document in place.
@@ -664,67 +800,7 @@ impl DocumentWorkspace {
         document: DocumentId,
         path: impl AsRef<Path>,
     ) -> Result<(), EditorError> {
-        let journal = Journal::guard_path(path.as_ref())?;
-        self.save_staged(
-            document,
-            path.as_ref(),
-            None,
-            journal
-                .as_ref()
-                .map_or_else(DocumentLock::deadline, |j| j.deadline),
-            None,
-        )
-    }
-
-    fn save_staged(
-        &mut self,
-        document: DocumentId,
-        path: &Path,
-        staged: Option<StagedDocument>,
-        deadline: std::time::Instant,
-        transaction_locks: Option<&crate::document::lock::DocumentLockSet>,
-    ) -> Result<(), EditorError> {
-        self.require_idle_for_edit()?;
-        let session = self.session(document)?;
-        let checked = self.save_state().admit(document)?;
-        let moved = session
-            .document
-            .path()
-            .is_some_and(|current| !same_target_path(current, path));
-        if moved
-            && (self.sources.values().any(|id| *id == document)
-                || self
-                    .pairs
-                    .values()
-                    .chain(self.obligations.values())
-                    .any(|target| target.participants.contains(&document)))
-        {
-            return Err(EditorError::PairedSavePathChanged(document));
-        }
-        let baselines = checked
-            .iter()
-            .filter(|&&id| id != document || moved)
-            .filter_map(|id| self.sessions.get(id)?.document.path());
-        let local;
-        let locks = if let Some(locks) = transaction_locks {
-            locks
-        } else {
-            local = crate::document::disk::lock_documents(baselines.chain([path]), deadline)?;
-            &local
-        };
-        for id in checked {
-            if id != document || moved {
-                self.session(id)?
-                    .document
-                    .check_locked_baseline(locks)
-                    .inspect_err(|error| self.note_history_conflict(error))?;
-            }
-        }
-        self.session_mut(document)?
-            .save_as_admitted(path, staged, locks.get(path).ok_or(EditorError::NoPath)?)
-            .inspect_err(|error| self.note_history_conflict(error))?;
-        self.prune_obligations();
-        Ok(())
+        self.save_path(document, path.as_ref(), None)
     }
 }
 
@@ -739,6 +815,17 @@ struct SaveState<'a> {
 }
 
 impl SaveState<'_> {
+    fn plan(&self, include: impl Fn(&EditorSession) -> bool) -> Result<SavePlan, EditorError> {
+        let mut order = Vec::new();
+        let mut checked = BTreeSet::new();
+        for (&id, session) in &self.sessions {
+            if session.is_dirty() && include(session) {
+                self.visit(id, &mut Vec::new(), &mut checked, &mut order)?;
+            }
+        }
+        Ok(SavePlan { order })
+    }
+
     fn admit(&self, document: DocumentId) -> Result<BTreeSet<DocumentId>, EditorError> {
         let (prerequisites, checked) = self.analyze(document)?;
         if !prerequisites.is_empty() {

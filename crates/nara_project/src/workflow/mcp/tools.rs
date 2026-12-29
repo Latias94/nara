@@ -185,29 +185,6 @@ impl Tool {
         if let Some(interrupted) = control.stop_before_tool(self) {
             return interrupted;
         }
-        // Slow Editor-enabled observations and non-replay checkpoints run on tool
-        // workers. Their event stream carries a weak link to this session alone.
-        let live_checkpoint = self == Self::Checkpoint && args["op"] != "replay";
-        let observe = self == Self::Observe
-            && !args
-                .as_object()
-                .is_some_and(|fields| fields.keys().any(|k| k.starts_with("expected_editor_")));
-        if (live_checkpoint || observe)
-            && let Some(spool) = control.events
-            && let Some(host) = spool.session()
-        {
-            return super::control::execute_rpc(
-                &mut host.lock().unwrap_or_else(|e| e.into_inner()),
-                spool,
-                self,
-                &args,
-                || control.stop(),
-            )
-            .0;
-        }
-        if live_checkpoint {
-            return super::control::inactive();
-        }
         let result = match self {
             Self::Find => with_args(args, find),
             Self::Inspect => with_args(args, |args| inspect(project, editor_dir, args, control)),

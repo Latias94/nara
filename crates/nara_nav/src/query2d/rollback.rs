@@ -7,7 +7,7 @@ use super::*;
 
 impl NavMesh2dQuery {
     pub(crate) fn link_ordinal(&self, id: OffMeshLinkId) -> Option<usize> {
-        self.declarations.keys().position(|&key| key == id)
+        self.runtime.ids.ordinal(id)
     }
     pub(crate) fn resolve_binding(world: &mut World) {
         if world.contains_resource::<Self>() {
@@ -29,6 +29,7 @@ impl NavMesh2dQuery {
         ) && self.origin_translation == other.origin_translation
             && self.ecs_carves == other.ecs_carves
             && Arc::ptr_eq(&self.publication, &other.publication)
+            && self.motions == other.motions
             && self.policies == other.policies
             && Arc::ptr_eq(&self.generation, &other.generation)
             && Arc::ptr_eq(&self.filter_revision, &other.filter_revision)
@@ -40,11 +41,10 @@ impl NavMesh2dQuery {
         digest: &mut CanonicalDigest,
         ordinal: &impl Fn(nara_ecs::Entity) -> Option<u64>,
     ) -> DigestResult {
-        digest.push_bytes(&self.runtime.world.digest());
+        self.runtime.write_digest(digest, |w| w.digest())?;
         self.filter.write_digest(digest)?;
         crate::rollback::dvec2(digest, self.origin_translation)?;
         digest.push_bool(self.ecs_carves);
-        // The publication counter is history. Only plan validity affects replay.
         digest.push_u64(self.footprints.len() as u64);
         for bounds in &self.footprints {
             for &point in bounds {
@@ -79,8 +79,13 @@ impl NavMesh2dQuery {
 }
 
 impl NavPath2d {
-    pub(crate) fn same_generation(&self, other: &Self) -> bool {
-        Arc::ptr_eq(&self.generation, &other.generation)
+    pub(crate) fn checkpoint_eq(&self, other: &Self) -> bool {
+        self == other
+            && self.corridor == other.corridor
+            && self.sequence == other.sequence
+            && self.recipe == other.recipe
+            && Arc::ptr_eq(&self.carve_revision, &other.carve_revision)
+            && Arc::ptr_eq(&self.generation, &other.generation)
     }
 
     pub(crate) fn write_digest(
@@ -90,6 +95,8 @@ impl NavPath2d {
     ) -> DigestResult {
         digest.push_bool(query.is_some_and(|q| self.belongs_to(q)));
         digest.push_bool(query.is_some_and(|q| q.is_path_current(self)));
+        digest.push_bool(query.is_some_and(|q| self.carve_changed(q)));
+        digest.push_u64(self.sequence);
         digest.push_u64(self.corridor.len() as u64);
         for key in self.corridor.surfaces() {
             crate::rollback::surface_key(digest, key)?;
@@ -220,9 +227,15 @@ impl NavMesh2dQuery {
         check(q.declarations.values().all(|d| {
             crate::filter::valid_cost(d.spec.cost_multiplier) && d.spec.max_snap_distance >= 0.
         }))?;
-        q.runtime = runtime.clone();
-        q.reindex();
         q.runtime = runtime;
+        // Rebuild the host index through the live placement rules. A valid
+        // portable root already has those placements and effective policies.
+        let root = q.runtime.world.capture();
+        q.reindex_batch(&[]).ok_or(Invalid)?;
+        check(Arc::ptr_eq(&root, &q.runtime.world.capture()))?;
+        if let Some(asset) = q.mesh() {
+            q.runtime.history.source = crate::runtime::ProductSource::Planar(asset.shared_bundle());
+        }
         if let Some(asset) = q.mesh() {
             hodox_cook::export_checkpoint_2d(&q.runtime.world, asset.bundle())?;
             check(q.runtime.profile == asset.agent_profile())?;

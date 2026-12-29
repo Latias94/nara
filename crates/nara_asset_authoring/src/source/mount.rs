@@ -319,11 +319,39 @@ impl ProjectMount {
     ) -> bool {
         let catalogue = self.catalogue();
         let revisions = &catalogue.revisions;
-        stamp < revisions.full
-            || (stamp != revisions.current
-                && revisions
-                    .changed
-                    .iter()
-                    .any(|(input, &revision)| stamp < revision && observed(input)))
+        if stamp < revisions.full {
+            return true;
+        }
+        if stamp == revisions.current {
+            return false;
+        }
+        let changed: Vec<_> = revisions
+            .changed
+            .iter()
+            .filter(|(_, revision)| stamp < **revision)
+            .map(|(input, _)| input.clone())
+            .collect();
+        drop(catalogue);
+        changed.iter().any(observed)
     }
+}
+
+#[cfg(all(test, feature = "hot-reload"))]
+#[test]
+fn input_observer_runs_outside_catalogue_lock() {
+    let dir = tempfile::tempdir().unwrap();
+    std::fs::create_dir(dir.path().join("assets")).unwrap();
+    let mount = ProjectMount::new(
+        nara_core::vfs::DirAssetSource::new(dir.path()).unwrap(),
+        AssetSourcePath::new("assets").unwrap(),
+        Default::default(),
+        None,
+    )
+    .unwrap();
+    let input = ProjectInput::Path(AssetSourcePath::new("assets/test").unwrap());
+    mount.advance_project_inputs(Some(&BTreeSet::from([input.clone()])));
+    assert!(mount.project_inputs_changed(0, |changed| {
+        assert!(mount.catalogue.try_write().is_ok());
+        changed == &input
+    }));
 }

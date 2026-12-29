@@ -11,9 +11,46 @@ use std::{
     sync::Arc,
 };
 
+// Scratch belongs to a worker and dimension. A returned path owns its output,
+// so its initial capacity must never reflect a previous query's frontier.
+#[derive(Default)]
+struct Workspace {
+    capacity: usize,
+    scratch: QueryScratch,
+}
 thread_local! {
-    static SEARCH: std::cell::RefCell<(usize, QueryScratch)> =
-        std::cell::RefCell::new((32, QueryScratch::with_capacity(128, 32)));
+    static WORKSPACES: std::cell::RefCell<[Workspace; 2]> = Default::default();
+}
+
+pub(crate) type Search<T> = Result<T, SearchOutcome>;
+
+impl Workspace {
+    fn run<T>(
+        elevated: bool,
+        mut attempt: impl FnMut(&mut QueryScratch, usize) -> Search<T>,
+    ) -> Search<T> {
+        const RETAIN: usize = 2048;
+        const LIMIT: usize = 1 << 20;
+        WORKSPACES.with_borrow_mut(|slots| {
+            let slot = &mut slots[usize::from(elevated)];
+            let mut output = 32;
+            loop {
+                let result = if output > RETAIN {
+                    attempt(&mut QueryScratch::with_capacity(output * 4, output), output)
+                } else {
+                    if slot.capacity < output {
+                        slot.scratch = QueryScratch::with_capacity(output * 4, output);
+                        slot.capacity = output;
+                    }
+                    attempt(&mut slot.scratch, output)
+                };
+                match result {
+                    Err(SearchOutcome::ScratchTooSmall) if output < LIMIT => output *= 2,
+                    other => return other,
+                }
+            }
+        })
+    }
 }
 
 /// Fixed tick, stream sequence, affected identities and directed portal edits.
@@ -22,17 +59,46 @@ thread_local! {
 /// its world on rollback. If the next sequence predates the retained entries,
 /// rebuild from the committed view before consuming further changes.
 pub type NavPublication = (u64, u64, NavChangeSet, PortalDelta);
+#[cfg(any(feature = "3d", feature = "scene-runtime"))]
+#[derive(Debug, PartialEq, Eq)]
+pub(crate) enum Retirement {
+    Retired,
+    StaleOwner,
+    Failed,
+}
 #[derive(Debug, Default, Clone)]
 pub(crate) struct History<V> {
     #[cfg(feature = "rollback")]
+    pub window_digest: [u8; 32],
+    #[cfg(feature = "rollback")]
     pub roots: Arc<VecDeque<Option<RootPair<V>>>>,
+    #[cfg(feature = "rollback")]
+    pub source: ProductSource,
     pub dimension: std::marker::PhantomData<V>,
     pub tick: u64,
     pub seq: u64,
     pub log: Arc<VecDeque<NavPublication>>,
 }
 #[cfg(feature = "rollback")]
-type RootPair<V> = (Arc<hodox::NavSnapshot<V>>, Arc<hodox::NavSnapshot<V>>);
+type RootPair<V> = (RetainedRoot<V>, RetainedRoot<V>);
+// Lineage (grid and source-edge witnesses) is not part of a Hodox snapshot.
+// Retain the immutable source with each historical root across asset reloads.
+#[cfg(feature = "rollback")]
+#[derive(Clone, Debug, Default)]
+pub(crate) enum ProductSource {
+    #[default]
+    Dynamic,
+    #[cfg(feature = "2d")]
+    Planar(Arc<hodox_cook::CookedBundle2d>),
+    #[cfg(feature = "3d")]
+    Spatial(Arc<hodox_cook::CookedBundle3d>),
+}
+#[cfg(feature = "rollback")]
+#[derive(Clone, Debug)]
+pub(crate) struct RetainedRoot<V> {
+    pub root: Arc<hodox::NavSnapshot<V>>,
+    pub source: ProductSource,
+}
 impl<V: SurfacePoint> History<V> {
     pub fn record(
         &mut self,
@@ -46,13 +112,32 @@ impl<V: SurfacePoint> History<V> {
             if roots.len() == 1024 {
                 roots.pop_front();
             }
-            roots.push_back((!delta.1.is_empty()).then(|| (_before, _after.capture())));
+            roots.push_back((!delta.1.is_empty()).then(|| {
+                (
+                    RetainedRoot {
+                        root: _before,
+                        source: self.source.clone(),
+                    },
+                    RetainedRoot {
+                        root: _after.capture(),
+                        source: self.source.clone(),
+                    },
+                )
+            }));
         }
+        self.append((self.tick, self.seq, changes, delta));
+    }
+    pub(crate) fn append(&mut self, entry: NavPublication) {
         let log = Arc::make_mut(&mut self.log);
-        if log.len() == 1024 {
-            log.pop_front();
+        if log.len() == 1024
+            && let Some(_old) = log.pop_front()
+        {
+            #[cfg(feature = "rollback")]
+            crate::rollback::toggle_publication(&mut self.window_digest, &_old);
         }
-        log.push_back((self.tick, self.seq, changes, delta));
+        #[cfg(feature = "rollback")]
+        crate::rollback::toggle_publication(&mut self.window_digest, &entry);
+        log.push_back(entry);
         self.seq += 1;
     }
 }
@@ -64,11 +149,60 @@ pub(crate) struct PolicyEdit<V> {
     pub(crate) key: LinkId,
     pub(crate) previous: hodox::filter::OffMeshLinkPolicy,
 }
+/// Derive both indices in registration order. Mutations invalidate the entire index.
+#[derive(Debug, Default, Clone)]
+pub(crate) struct LinkRegistry {
+    forward: Arc<BTreeMap<OffMeshLinkId, LinkId>>,
+    index: std::sync::OnceLock<Arc<LinkIndex>>,
+}
+#[derive(Debug, Default, Clone)]
+struct LinkIndex {
+    reverse: BTreeMap<LinkId, OffMeshLinkId>,
+    #[cfg(feature = "rollback")]
+    ordinals: BTreeMap<OffMeshLinkId, usize>,
+}
+impl std::ops::Deref for LinkRegistry {
+    type Target = BTreeMap<OffMeshLinkId, LinkId>;
+    fn deref(&self) -> &Self::Target {
+        &self.forward
+    }
+}
+impl std::ops::DerefMut for LinkRegistry {
+    fn deref_mut(&mut self) -> &mut Self::Target {
+        self.index.take();
+        Arc::make_mut(&mut self.forward)
+    }
+}
+impl FromIterator<(OffMeshLinkId, LinkId)> for LinkRegistry {
+    fn from_iter<I: IntoIterator<Item = (OffMeshLinkId, LinkId)>>(iter: I) -> Self {
+        Self {
+            forward: Arc::new(iter.into_iter().collect()),
+            index: Default::default(),
+        }
+    }
+}
+impl LinkRegistry {
+    fn lookup(&self) -> &LinkIndex {
+        self.index.get_or_init(|| {
+            let mut index = LinkIndex::default();
+            for (&id, &key) in self.forward.iter() {
+                #[cfg(feature = "rollback")]
+                index.ordinals.insert(id, index.reverse.len());
+                index.reverse.insert(key, id);
+            }
+            Arc::new(index)
+        })
+    }
+    #[cfg(feature = "rollback")]
+    pub fn ordinal(&self, id: OffMeshLinkId) -> Option<usize> {
+        self.lookup().ordinals.get(&id).copied()
+    }
+}
 #[derive(Debug)]
 pub(crate) struct Runtime<V: SurfacePoint> {
     pub world: NavWorld<V>,
     pub history: History<V>,
-    pub ids: BTreeMap<OffMeshLinkId, LinkId>,
+    pub ids: LinkRegistry,
     pub profile: AgentProfile,
     pub(crate) obstacles: Vec<hodox::DynamicObstacle<V>>,
     pub(crate) policy_edit: Option<PolicyEdit<V>>,
@@ -78,7 +212,7 @@ impl<V: SurfacePoint> Default for Runtime<V> {
         Self {
             world: NavWorld::new(),
             history: History::default(),
-            ids: BTreeMap::new(),
+            ids: LinkRegistry::default(),
             profile: AgentProfile::humanoid_default(),
             obstacles: Vec::new(),
             policy_edit: None,
@@ -119,6 +253,7 @@ pub(crate) struct Planned<V> {
 #[cfg(feature = "rollback")]
 #[derive(Debug, Clone)]
 pub(crate) struct Recipe<V> {
+    pub source: ProductSource,
     pub root: Arc<hodox::NavSnapshot<V>>,
     pub profile: AgentProfile,
     pub start: SurfaceLocation<V>,
@@ -136,9 +271,15 @@ impl<V: PartialEq> PartialEq for Recipe<V> {
             && self.filter == other.filter
             && self.partial == other.partial
             && self.profile == other.profile
+            && self.root == other.root
     }
 }
 impl<V: SurfacePoint> Runtime<V> {
+    #[cfg(feature = "rollback")]
+    pub fn restore(&mut self, checkpoint: &Self) {
+        // Clone also forks the world's transaction and provisional authority.
+        *self = checkpoint.clone();
+    }
     pub fn mounted(
         world: NavWorld<V>,
         profile: AgentProfile,
@@ -191,7 +332,13 @@ impl<V: SurfacePoint> Runtime<V> {
                 ))
             })
             .collect();
+        #[cfg(feature = "rollback")]
+        let source = self.history.source.clone();
         self.history = previous.history.clone();
+        #[cfg(feature = "rollback")]
+        {
+            self.history.source = source;
+        }
         self.history.record(
             (
                 NavChangeSet {
@@ -208,6 +355,10 @@ impl<V: SurfacePoint> Runtime<V> {
             previous.world.capture(),
             &self.world,
         );
+        #[cfg(feature = "rollback")]
+        if let Some(Some((before, _))) = Arc::make_mut(&mut self.history.roots).back_mut() {
+            before.source = previous.history.source.clone();
+        }
     }
     pub fn record_projection_change(&mut self) {
         let view = self.world.view();
@@ -236,6 +387,23 @@ impl<V: SurfacePoint> Runtime<V> {
         let publication = self.world.commit(tx)?;
         self.history.record(publication, before, &self.world);
         Ok(())
+    }
+    #[cfg(any(feature = "3d", feature = "scene-runtime"))]
+    pub fn retire(
+        &mut self,
+        coord: hodox::identity::TileCoord,
+        owner: hodox::TileOwner,
+    ) -> Retirement {
+        if self.world.view().tile_owner(coord) != Some(owner) {
+            return Retirement::StaleOwner;
+        }
+        let mut tx = self.tx();
+        tx.retire_tile(coord, owner);
+        if self.commit(tx).is_ok() {
+            Retirement::Retired
+        } else {
+            Retirement::Failed
+        }
     }
     #[cfg(any(feature = "3d", feature = "scene-runtime"))]
     pub fn stage(
@@ -308,6 +476,35 @@ impl<V: SurfacePoint> Runtime<V> {
     pub fn filter(&self, f: &NavQueryFilter) -> hodox::filter::NavQueryFilter {
         f.hodox(self.profile)
     }
+    #[cfg(feature = "3d")]
+    pub fn publish_placements(
+        &mut self,
+        changes: &crate::traversal::MotionChanges<glam::DVec3>,
+        placements: impl Iterator<Item = (OffMeshLinkId, hodox::OffMeshLinkDesc<V>, OffMeshLinkPolicy)>,
+        moved: &std::collections::BTreeSet<OffMeshLinkId>,
+    ) -> Result<(), TransactionError> {
+        let mut tx = self.tx();
+        let mut dirty = false;
+        for (id, desc, policy) in placements {
+            if moved.contains(&id) {
+                tx.upsert_link(self.ids[&id], desc, policy.into());
+                dirty = true;
+            }
+        }
+        for &(id, _) in changes {
+            let key = self.ids[&id];
+            if !moved.contains(&id)
+                && self.world.view().policy(key) != Some(OffMeshLinkPolicy::Closed.into())
+            {
+                tx.set_link_policy(key, OffMeshLinkPolicy::Closed.into());
+                dirty = true;
+            }
+        }
+        if dirty {
+            self.commit(tx)?;
+        }
+        Ok(())
+    }
     pub fn set_policy(&mut self, id: OffMeshLinkId, policy: OffMeshLinkPolicy) -> bool {
         let Some(&key) = self.ids.get(&id) else {
             return false;
@@ -337,7 +534,11 @@ impl<V: SurfacePoint> Runtime<V> {
             let publication = Arc::make_mut(&mut self.history.log)
                 .back_mut()
                 .expect("just published");
+            #[cfg(feature = "rollback")]
+            crate::rollback::toggle_publication(&mut self.history.window_digest, publication);
             publication.2.admission = self.world.view().admission_revision();
+            #[cfg(feature = "rollback")]
+            crate::rollback::toggle_publication(&mut self.history.window_digest, publication);
         } else {
             self.policy_edit = Some(PolicyEdit {
                 tick,
@@ -474,6 +675,9 @@ impl<V: SurfacePoint> Runtime<V> {
         }
         Some(hit)
     }
+    pub fn sample<T>(&self, mut visit: impl FnMut(&mut QueryScratch) -> Search<T>) -> Search<T> {
+        Workspace::run(V::HAS_ELEVATION, |scratch, _| visit(scratch))
+    }
     pub fn plan(
         &self,
         start: SurfaceLocation<V>,
@@ -481,11 +685,13 @@ impl<V: SurfacePoint> Runtime<V> {
         end: Option<SurfaceLocation<V>>,
         filter: &NavQueryFilter,
         partial: bool,
-    ) -> Option<(Planned<V>, bool)> {
+    ) -> Search<(Planned<V>, bool)> {
         if !goal.xyz().is_finite() || (!partial && end.is_none()) {
-            return None;
+            return Err(SearchOutcome::Unreachable);
         }
-        let target = end.or_else(|| self.nearest(goal, f32::INFINITY, filter))?;
+        let target = end
+            .or_else(|| self.nearest(goal, f32::INFINITY, filter))
+            .ok_or(SearchOutcome::Unknown)?;
         let view = self.world.view();
         let query = view.query();
         let f = self.filter(filter);
@@ -493,40 +699,33 @@ impl<V: SurfacePoint> Runtime<V> {
             budget: QueryBudget(u32::MAX),
             partial,
         };
-        SEARCH.with_borrow_mut(|(n, scratch)| {
-            loop {
-                let mut path = PathOutput::with_capacity(*n);
-                let outcome = if end.is_none() && !V::HAS_ELEVATION {
-                    // The convenience partial fallback has no retained goal location.
-                    query.find_path(start.point, target.point, f, request, scratch, &mut path)
-                } else {
-                    query.find_path_from(start, target, f, request, scratch, &mut path)
-                };
-                match outcome {
-                    SearchOutcome::ScratchTooSmall if *n < 1 << 20 => {
-                        *n *= 2;
-                        *scratch = QueryScratch::with_capacity(*n * 4, *n);
-                    }
-                    SearchOutcome::Complete | SearchOutcome::Partial => {
-                        return Some((
-                            Planned {
-                                path,
-                                #[cfg(feature = "rollback")]
-                                recipe: Recipe {
-                                    root: self.world.capture(),
-                                    profile: self.profile,
-                                    start,
-                                    goal,
-                                    end,
-                                    filter: filter.clone(),
-                                    partial,
-                                },
-                            },
-                            end.is_none() || outcome == SearchOutcome::Partial,
-                        ));
-                    }
-                    _ => return None,
-                }
+        Workspace::run(V::HAS_ELEVATION, |scratch, n| {
+            let mut path = PathOutput::with_capacity(n);
+            let outcome = if end.is_none() && !V::HAS_ELEVATION {
+                // The convenience partial fallback has no retained goal location.
+                query.find_path(start.point, target.point, f, request, scratch, &mut path)
+            } else {
+                query.find_path_from(start, target, f, request, scratch, &mut path)
+            };
+            match outcome {
+                SearchOutcome::Complete | SearchOutcome::Partial => Ok((
+                    Planned {
+                        path,
+                        #[cfg(feature = "rollback")]
+                        recipe: Recipe {
+                            source: self.history.source.clone(),
+                            root: self.world.capture(),
+                            profile: self.profile,
+                            start,
+                            goal,
+                            end,
+                            filter: filter.clone(),
+                            partial,
+                        },
+                    },
+                    end.is_none() || outcome == SearchOutcome::Partial,
+                )),
+                evidence => Err(evidence),
             }
         })
     }
@@ -536,37 +735,29 @@ impl<V: SurfacePoint> Runtime<V> {
         #[cfg(feature = "rollback")] recipe: &Option<Recipe<V>>,
     ) -> Option<Planned<V>> {
         let view = self.world.view();
-        SEARCH.with_borrow_mut(|(n, scratch)| {
-            loop {
-                let mut path = PathOutput::with_capacity(*n);
-                match view.query().pull_funnel(
-                    corridor,
-                    QueryBudget(u32::MAX),
-                    scratch,
-                    &mut path.steps,
-                ) {
-                    SearchOutcome::Complete => {
-                        path.corridor = corridor.clone();
-                        return Some(Planned {
-                            path,
-                            #[cfg(feature = "rollback")]
-                            recipe: recipe.clone()?,
-                        });
-                    }
-                    SearchOutcome::ScratchTooSmall if *n < 1 << 20 => {
-                        *n *= 2;
-                        *scratch = QueryScratch::with_capacity(*n * 4, *n);
-                    }
-                    _ => return None,
+        Workspace::run(V::HAS_ELEVATION, |scratch, n| {
+            let mut path = PathOutput::with_capacity(n);
+            match view.query().pull_funnel(
+                corridor,
+                QueryBudget(u32::MAX),
+                scratch,
+                &mut path.steps,
+            ) {
+                SearchOutcome::Complete => {
+                    path.corridor = corridor.clone();
+                    Ok(Planned {
+                        path,
+                        #[cfg(feature = "rollback")]
+                        recipe: recipe.clone().ok_or(SearchOutcome::Invalidated)?,
+                    })
                 }
+                evidence => Err(evidence),
             }
         })
+        .ok()
     }
     pub fn marker(&self, key: LinkId, start: V) -> Option<(OffMeshLinkId, bool, crate::NavAreaId)> {
-        let id = self
-            .ids
-            .iter()
-            .find_map(|(&id, &k)| (k == key).then_some(id))?;
+        let id = *self.ids.lookup().reverse.get(&key)?;
         let link = *self.world.view().link(key)?;
         Some((
             id,
@@ -577,4 +768,18 @@ impl<V: SurfacePoint> Runtime<V> {
 }
 fn snap(v: DVec3, round: fn(f64) -> f64) -> DVec3 {
     DVec3::new(round(v.x * 256.), round(v.y * 256.), round(v.z * 256.)) / 256.
+}
+
+#[test]
+fn output_starts_small_after_an_oversize_query() {
+    Workspace::run(true, |_, n| {
+        if n < 4096 {
+            Err(SearchOutcome::ScratchTooSmall)
+        } else {
+            Ok(())
+        }
+    })
+    .unwrap();
+    assert_eq!(Workspace::run(true, |_, n| Ok(n)), Ok(32));
+    WORKSPACES.with_borrow(|slots| assert!(slots[1].capacity < 4096));
 }

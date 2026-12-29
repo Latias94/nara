@@ -2308,3 +2308,217 @@ fn query_prefab_provenance_ipc_supports_compact_detailed_filter_pagination_and_s
         "expected PayloadTooLarge or truncated reply for tight max_bytes, got {tight:?}"
     );
 }
+
+#[test]
+fn only_converged_proposals_can_be_accepted_without_an_undo_step() {
+    let (mut workspace, document) = workspace();
+    let snapshot = workspace.authoring_snapshot(document).unwrap();
+    let target = entity(1);
+    for (id, value) in [("ineffective", "1"), ("converged", "7")] {
+        workspace
+            .submit_proposal(wire(
+                &snapshot,
+                id,
+                &[target],
+                vec![field_op(target, "gain", value)],
+            ))
+            .unwrap();
+    }
+    assert_eq!(
+        workspace
+            .decide_proposal(accept("ineffective"))
+            .unwrap_err()
+            .code,
+        Code::Conflict
+    );
+    assert_eq!(
+        workspace.proposal_status("ineffective").unwrap().state,
+        State::Pending
+    );
+    assert!(!workspace.session(document).unwrap().can_undo());
+    workspace
+        .apply(document, edit(target, "gain", ComponentValue::U64(7)))
+        .unwrap();
+    // The proposal still requests the original value. A user's new value
+    // makes that request a no-op relative to base, not a satisfied target.
+    assert_eq!(
+        workspace
+            .decide_proposal(accept("ineffective"))
+            .unwrap_err()
+            .code,
+        Code::Conflict
+    );
+    assert_ne!(
+        workspace.proposal_status("ineffective").unwrap().state,
+        State::Accepted
+    );
+    assert_eq!(
+        workspace
+            .decide_proposal(accept("converged"))
+            .unwrap()
+            .status
+            .state,
+        State::Accepted
+    );
+    assert!(workspace.undo(document).unwrap());
+    assert!(!workspace.undo(document).unwrap());
+    assert_eq!(
+        workspace.session(document).unwrap().document().scene(),
+        &source()
+    );
+}
+
+#[test]
+fn promoted_gesture_revalidates_references_after_the_initial_preview() {
+    let (mut workspace, document) = workspace();
+    let snapshot = workspace.authoring_snapshot(document).unwrap();
+    let target = entity(1);
+    workspace
+        .submit_proposal(wire(
+            &snapshot,
+            "drag",
+            &[target],
+            vec![transform(target, Vec3::X)],
+        ))
+        .unwrap();
+    let lease = workspace
+        .decide_proposal(Decision::PromoteToGizmo {
+            proposal_id: "drag".into(),
+            entity: target,
+        })
+        .unwrap()
+        .gizmo_lease
+        .unwrap();
+    workspace
+        .apply_gesture(
+            document,
+            lease.gesture(),
+            edit(target, "link", ComponentValue::EntityReference(entity(99))),
+        )
+        .unwrap();
+    assert!(
+        matches!(workspace.end_gesture(document, lease.gesture()), Err(EditorError::DanglingConsumerReferences { entities, .. }) if entities.contains(&entity(99)))
+    );
+    assert!(workspace.cancel_gesture(document, lease.gesture()).unwrap());
+    assert_eq!(
+        workspace.proposal_status("drag").unwrap().state,
+        State::Pending
+    );
+    assert_eq!(
+        workspace.session(document).unwrap().document().scene(),
+        &source()
+    );
+    assert!(!workspace.undo(document).unwrap());
+}
+
+#[test]
+fn acceptance_requires_an_idle_scene_and_rechecks_after_ordinary_preview_rollback() {
+    let (mut workspace, document) = workspace();
+    let snapshot = workspace.authoring_snapshot(document).unwrap();
+    let target = entity(1);
+    workspace
+        .submit_proposal(wire(
+            &snapshot,
+            "idle",
+            &[target],
+            vec![field_op(target, "gain", "7")],
+        ))
+        .unwrap();
+    let owner = workspace.begin_gesture(document).unwrap();
+    workspace
+        .apply_gesture(
+            document,
+            &owner,
+            edit(target, "gain", ComponentValue::U64(7)),
+        )
+        .unwrap();
+    assert_eq!(
+        workspace.decide_proposal(accept("idle")).unwrap_err().code,
+        Code::Conflict
+    );
+    drop(owner);
+    assert_eq!(
+        workspace
+            .decide_proposal(accept("idle"))
+            .unwrap()
+            .status
+            .state,
+        State::Accepted
+    );
+    assert!(workspace.undo(document).unwrap());
+    assert!(!workspace.undo(document).unwrap());
+}
+
+#[test]
+fn a_spatial_review_cannot_commit_against_a_disappearing_obstacle_preview() {
+    use std::sync::{Arc, Mutex};
+    struct Obstacle(Arc<Mutex<Option<nara_editor_core::EditorGesture>>>);
+    impl SpatialQueryProvider for Obstacle {
+        fn support(&self, _: PlacementQuery<'_>) -> SpatialQueryResult {
+            SpatialQueryResult::Clear
+        }
+        fn reachability(&self, _: PlacementQuery<'_>) -> SpatialQueryResult {
+            SpatialQueryResult::Clear
+        }
+        fn overlap(&self, placement: PlacementQuery<'_>) -> SpatialQueryResult {
+            self.0.lock().unwrap().take();
+            let obstacle = placement
+                .proposed
+                .entity(entity(3))
+                .unwrap()
+                .world_affine
+                .unwrap();
+            if obstacle.translation == placement.entity.world_affine.unwrap().translation {
+                SpatialQueryResult::Conflict {
+                    detail: "obstacle".into(),
+                }
+            } else {
+                SpatialQueryResult::Clear
+            }
+        }
+    }
+    let token = Arc::new(Mutex::new(None));
+    let mut scene = source();
+    scene.entities[2]
+        .set(&Transform::from_translation(Vec3::X))
+        .unwrap();
+    let (mut workspace, document) = open(
+        ProposalWorkspace::with_spatial_queries(Obstacle(token.clone())),
+        scene,
+    );
+    let snapshot = workspace.authoring_snapshot(document).unwrap();
+    let before = canonical(&workspace, document);
+    let proposal = wire(
+        &snapshot,
+        "obstacle",
+        &[entity(2)],
+        vec![transform(entity(2), Vec3::X)],
+    );
+    assert_eq!(
+        workspace.submit_proposal(proposal).unwrap().state,
+        State::Conflict
+    );
+    let owner = workspace.begin_gesture(document).unwrap();
+    workspace
+        .apply_gesture(document, &owner, transform_edit(entity(3), Vec3::Y))
+        .unwrap();
+    *token.lock().unwrap() = Some(owner);
+    assert_eq!(
+        workspace
+            .decide_proposal(accept("obstacle"))
+            .unwrap_err()
+            .code,
+        Code::Conflict
+    );
+    // The provider must never see a working preview during acceptance.
+    assert!(token.lock().unwrap().take().is_some());
+    assert_eq!(
+        workspace
+            .decide_proposal(accept("obstacle"))
+            .unwrap_err()
+            .code,
+        Code::Conflict
+    );
+    assert_eq!(canonical(&workspace, document), before);
+    assert!(!workspace.undo(document).unwrap());
+}

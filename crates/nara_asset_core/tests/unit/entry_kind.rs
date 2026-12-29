@@ -1,6 +1,22 @@
 use super::*;
 
 #[test]
+fn default_product_limits_apply_only_to_ai_and_gameplay() {
+    use NpakEntryKind::*;
+    for kind in [AiBundle, Gameplay] {
+        assert_eq!(kind.default_max_product_bytes(), Some(16 * 1024 * 1024));
+    }
+    for kind in (1..=38)
+        .filter_map(NpakEntryKind::from_wire)
+        .chain([Custom(CUSTOM_TAG_BIT)])
+    {
+        if !matches!(kind, AiBundle | Gameplay) {
+            assert_eq!(kind.default_max_product_bytes(), None, "{kind}");
+        }
+    }
+}
+
+#[test]
 fn built_in_wire_tags_remain_stable() {
     use NpakEntryKind::*;
     let builtin = [

@@ -565,7 +565,7 @@ type ResidencyKey = (AssetProductRef, Option<NpakEntryKind>);
 
 #[derive(Default)]
 struct ResidencyCache {
-    generation: u64,
+    generation: Option<u64>,
     stamp: u64,
     products: HashMap<ResidencyKey, (u64, AssetResidency)>,
 }
@@ -619,21 +619,39 @@ impl RuntimeAssetSource {
         let Some(generation) = self.backend.residency_generation() else {
             return self.backend.residency(reference, expected);
         };
-        let mut cache = self
-            .residency
-            .lock()
-            .unwrap_or_else(std::sync::PoisonError::into_inner);
-        if cache.generation != generation {
-            cache.products.clear();
-            cache.generation = generation;
-        }
         let key = (reference, expected);
+        let cache_generation = {
+            let mut cache = self.residency_cache();
+            let current = *cache.generation.get_or_insert(generation);
+            if current == generation {
+                cache.stamp = cache.stamp.wrapping_add(1);
+                let now = cache.stamp;
+                if let Some((stamp, result)) = cache.products.get_mut(&key) {
+                    *stamp = now;
+                    return result.clone();
+                }
+            }
+            current
+        };
+
+        // Neither callback may run under the cache lock. A slow probe can outlive a
+        // generation change, including another thread already filling the new cache.
+        let result = self.backend.residency(reference, expected);
+        if self.backend.residency_generation() != Some(generation) {
+            return result;
+        }
+        let mut cache = self.residency_cache();
+        if cache.generation != Some(cache_generation) {
+            return result;
+        }
+        if cache_generation != generation {
+            cache.products.clear();
+            cache.generation = Some(generation);
+        } else if cache.products.contains_key(&key) {
+            return result;
+        }
         cache.stamp = cache.stamp.wrapping_add(1);
         let now = cache.stamp;
-        if let Some((stamp, result)) = cache.products.get_mut(&key) {
-            *stamp = now;
-            return result.clone();
-        }
         if cache.products.len() >= RESIDENCY_CAPACITY {
             // Select by age so the oldest quarter is independent of hash iteration order.
             let mut ages: Vec<_> = cache
@@ -646,9 +664,17 @@ impl RuntimeAssetSource {
                 .products
                 .retain(|_, (stamp, _)| now.wrapping_sub(*stamp) < cutoff);
         }
-        let result = self.backend.residency(reference, expected);
         cache.products.insert(key, (now, result.clone()));
         result
+    }
+
+    fn residency_cache(&self) -> std::sync::MutexGuard<'_, ResidencyCache> {
+        self.residency.lock().unwrap_or_else(|poisoned| {
+            let mut cache = poisoned.into_inner();
+            *cache = ResidencyCache::default();
+            self.residency.clear_poison();
+            cache
+        })
     }
 
     pub(crate) fn reset_residency_cache(&mut self) {

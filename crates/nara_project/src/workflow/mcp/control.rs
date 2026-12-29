@@ -19,6 +19,7 @@ use super::{
     Session, TOOL_TIMEOUT, Tool, ToolControl, record_outcome, rpc,
     tools::{self, ToolOutput, with_args},
 };
+use crate::dev_session::rebuild::CleanupGuard;
 use crate::workflow::{
     CargoPackage, DevLaunchConfig, DevLaunchMode, DevSession, DevSessionError, DevSessionSpec,
     events::DEFAULT_EVENT_SPOOL_CAPACITY, ops::BackgroundOpStatus,
@@ -30,24 +31,73 @@ use nara_cook::{
 
 #[derive(Default)]
 pub(super) struct Managed {
-    active: Option<Game>,
+    generation: Generation,
     session_gen: u64,
-    stopped_gen: u64,
-    stop_requested: Arc<AtomicBool>,
-    in_flight: Option<(u64, Arc<AtomicBool>)>,
-    pending: Option<(String, mpsc::Receiver<Game>)>,
     editor_status: Option<(Instant, Value)>,
-    editor_poll: Option<mpsc::Receiver<Value>>,
+    editor_poll: Option<thread::JoinHandle<Value>>,
+    runtime_poll: Option<thread::JoinHandle<(u64, u64, Option<bool>)>>,
+    retiring: Arc<AtomicUsize>,
+    retirement_failed: Arc<AtomicBool>,
+    shutdown_started: bool,
+    cached_losses: u64,
+}
+
+#[derive(Default)]
+enum Generation {
+    #[default]
+    Idle,
+    Starting {
+        op_id: String,
+        candidate: mpsc::Receiver<Game>,
+        previous: Option<Box<Game>>,
+        cancelled: bool,
+    },
+    Active(Box<Game>),
+    BorrowedForRpc {
+        cancel: Arc<AtomicBool>,
+        job: Option<AsyncGame>,
+        retire: bool,
+    },
+    Retiring,
+}
+
+struct AsyncGame {
+    op_id: String,
+    receiver: mpsc::Receiver<Option<Box<Game>>>,
 }
 
 impl Managed {
-    fn interrupt(&mut self) -> bool {
-        let Some((generation, cancel)) = &self.in_flight else {
-            return false;
+    fn active(&self) -> Option<&Game> {
+        match &self.generation {
+            Generation::Active(game) => Some(game),
+            _ => None,
+        }
+    }
+    fn active_mut(&mut self) -> Option<&mut Game> {
+        match &mut self.generation {
+            Generation::Active(game) => Some(game),
+            _ => None,
+        }
+    }
+    fn take_active(&mut self) -> Option<Box<Game>> {
+        self.active()?;
+        let Generation::Active(game) = std::mem::take(&mut self.generation) else {
+            unreachable!()
         };
-        self.stopped_gen = *generation;
-        self.stop_requested.store(true, Ordering::Release);
-        cancel.store(true, Ordering::Release);
+        Some(game)
+    }
+    fn cancel_op(&mut self, target: &str) -> bool {
+        match &mut self.generation {
+            Generation::Starting {
+                op_id, cancelled, ..
+            } if op_id == target => *cancelled = true,
+            Generation::BorrowedForRpc {
+                cancel,
+                job: Some(job),
+                ..
+            } if job.op_id == target => cancel.store(true, Ordering::Release),
+            _ => return false,
+        }
         true
     }
 }
@@ -56,33 +106,65 @@ impl Managed {
 /// `nara clean --run` / `nara clean --all` skips the directory while the build or session
 /// is live (including across `SessionOp::Restart` reuse).
 pub(super) struct PlayArtifacts {
-    // Release the `.active` handle before `TempDir` removes the staging directory on Windows.
-    _lease: fs::File,
-    dir: tempfile::TempDir,
+    lease: Option<fs::File>,
+    dir: Option<tempfile::TempDir>,
+    coordinated: bool,
+}
+
+impl Drop for PlayArtifacts {
+    fn drop(&mut self) {
+        let Some(dir) = self.dir.take() else { return };
+        let _guard = if self.coordinated {
+            let Some(guard) = dir
+                .path()
+                .parent()
+                .and_then(|run| CleanupGuard::for_state_child(run).ok())
+            else {
+                // A later coordinated clean can reclaim this inactive directory.
+                let _ = dir.keep();
+                return;
+            };
+            Some(guard)
+        } else {
+            None
+        };
+        // Windows requires the lease handle closed before recursive removal.
+        drop(self.lease.take());
+        drop(dir);
+    }
 }
 
 impl PlayArtifacts {
-    pub(super) fn create_in(run_dir: &Path) -> io::Result<Self> {
+    pub(super) fn create_in(project: &Path) -> io::Result<Self> {
+        let _guard = CleanupGuard::acquire(project)?;
+        nara_core::fs::SafeDir::open_root(project)?
+            .ensure_nested_dir(nara_core::ProjectWorkspaceLayout::RUN_COMPONENTS)?;
+        let layout = nara_core::ProjectWorkspaceLayout::new(project);
+        let run_dir = &layout.run_dir();
         let dir = nara_cook::process::private_tempdir_in(
             run_dir,
             nara_core::ProjectWorkspaceLayout::MCP_PLAY_DIR_PREFIX,
         )?;
-        Self::with_lease(dir)
+        Self::with_lease(dir, true)
     }
 
     #[cfg(test)]
     pub(super) fn new_temp() -> io::Result<Self> {
-        Self::with_lease(tempfile::tempdir()?)
+        Self::with_lease(tempfile::tempdir()?, false)
     }
 
-    fn with_lease(dir: tempfile::TempDir) -> io::Result<Self> {
+    fn with_lease(dir: tempfile::TempDir, coordinated: bool) -> io::Result<Self> {
         let lease = fs::File::create_new(dir.path().join(".active"))?;
         lease.try_lock()?;
-        Ok(Self { _lease: lease, dir })
+        Ok(Self {
+            lease: Some(lease),
+            dir: Some(dir),
+            coordinated,
+        })
     }
 
     pub(super) fn path(&self) -> &Path {
-        self.dir.path()
+        self.dir.as_ref().expect("live artifacts").path()
     }
 }
 
@@ -93,6 +175,7 @@ pub(super) struct Game {
     executable: PathBuf,
     artifacts: Arc<PlayArtifacts>,
     paused: bool,
+    control_gen: u64,
 }
 
 impl Game {
@@ -181,14 +264,16 @@ impl<'a> Session<'a> {
             .iter()
             .all(|candidate| !nara_core::fs::is_link_at(candidate).unwrap_or(false));
         let durable = if options.trusted && writable_path && (readable || !path.exists()) {
-            EventSpool::with_file(&path, capacity).ok()
+            EventSpool::for_control(&path, capacity).ok()
         } else {
             None
         };
         let spool = durable
             .or_else(|| {
                 readable
-                    .then(|| EventSpool::snapshot(&path, capacity).ok())
+                    .then(|| {
+                        EventSpool::snapshot_with_timeout(&path, capacity, Duration::ZERO).ok()
+                    })
                     .flatten()
             })
             .unwrap_or_else(|| EventSpool::in_memory(capacity));
@@ -197,9 +282,12 @@ impl<'a> Session<'a> {
             options,
             editor_ipc_dir,
             lifecycle: Lifecycle::New,
+            ingress: 0,
+            stopped_through: 0,
             cooldowns: BTreeMap::new(),
             ops: BackgroundOpManager::new(),
             spool,
+            permit: None,
             workers: Arc::default(),
             worker_cancel: None,
             shutdown,
@@ -227,7 +315,9 @@ impl<'a> Session<'a> {
         self.workers.fetch_add(1, Ordering::AcqRel);
         let worker = Worker(Arc::clone(&self.workers));
         let spool = self.spool.clone();
+        let permit = self.permit.clone();
         let status = self.ops.spawn(kind.clone(), move |cancel| {
+            let _permit = permit;
             let _worker = worker;
             let mut control = ToolControl::new(&cancel, TOOL_TIMEOUT);
             control.events = Some(&spool);
@@ -247,55 +337,77 @@ impl<'a> Session<'a> {
         )
     }
 
-    fn interrupt_worker(&mut self) -> bool {
+    fn interrupt_worker(&mut self, shutdown: bool) -> bool {
         if let Some(cancel) = &self.worker_cancel {
             cancel.store(true, Ordering::Release);
         }
-        self.managed.interrupt()
+        match &mut self.managed.generation {
+            Generation::BorrowedForRpc {
+                cancel,
+                job,
+                retire,
+            } if shutdown || job.is_none() => {
+                *retire = true;
+                cancel.store(true, Ordering::Release);
+                true
+            }
+            Generation::Starting { cancelled, .. } if shutdown => {
+                *cancelled = true;
+                true
+            }
+            _ => false,
+        }
+    }
+
+    fn stop_current(&mut self) -> Option<ToolOutput> {
+        self.interrupt_worker(true);
+        let game = match &mut self.managed.generation {
+            Generation::Starting { previous, .. } => previous.take(),
+            Generation::Active(_) => {
+                let game = self.managed.take_active();
+                self.managed.generation = Generation::Retiring;
+                game
+            }
+            _ => None,
+        };
+        game.map(|game| self.retire(*game))
     }
 
     pub(super) fn session_action(&mut self, args: Value) -> ToolOutput {
         with_args(args, |args: SessionArgs| match args.op {
             SessionOp::Status => {
                 self.accept_game();
+                self.refresh_status();
                 let operations = self.ops.list_ops();
-                let stopping = operations
-                    .iter()
-                    .any(|op| op.kind == "stop" && op.finished_ms.is_none());
+                let stopping = self.stopping();
                 let operations = operations
                     .into_iter()
                     .filter(|op| args.op_id.as_ref().is_none_or(|id| op.op_id == *id))
                     .map(operation_status)
                     .collect::<Vec<_>>();
-                let (state, readiness) = match &mut self.managed.active {
-                    Some(game) => match game.host.try_lock() {
-                        Ok(mut host) => {
-                            // Policy owners can acquire or release pause without a control command.
-                            match host.observe_state() {
-                                Ok(status) => game.paused = status.stamp.paused,
-                                Err(error) => return session_error(error),
-                            }
-                            (
-                                if game.paused { "paused" } else { "running" },
-                                Some(host.last_readiness()),
-                            )
-                        }
-                        Err(_) => ("busy", None),
-                    },
-                    None if stopping
-                        || self.managed.in_flight.is_some()
-                            && self.managed.stop_requested.load(Ordering::Acquire) =>
+                let (state, readiness) = match self.managed.active() {
+                    Some(game) => (
+                        if game.paused { "paused" } else { "running" },
+                        game.host.try_lock().ok().map(|host| host.last_readiness()),
+                    ),
+                    None if stopping => ("stopping", None),
+                    None if matches!(
+                        self.managed.generation,
+                        Generation::BorrowedForRpc { .. }
+                    ) =>
                     {
-                        ("stopping", None)
+                        ("busy", None)
                     }
-                    None if self.managed.in_flight.is_some() => ("busy", None),
-                    None if self.managed.pending.is_some() => ("starting", None),
+                    None if matches!(self.managed.generation, Generation::Starting { .. }) => {
+                        ("starting", None)
+                    }
                     None => ("inactive", None),
                 };
                 let mut result = ToolOutput::report(
                     &json!({
                         "state": state, "readiness": readiness, "ops": operations,
-                        "dropped_count": self.spool.dropped_count(),
+                        "dropped_count": self.managed.cached_losses,
+                        "retiring": stopping,
                     }),
                     &[],
                 );
@@ -305,117 +417,202 @@ impl<'a> Session<'a> {
                 result
             }
             SessionOp::Cancel => {
-                self.accept_game();
+                let mut interrupted = false;
                 let cancelled = match args.op_id.as_deref() {
                     Some(id) => match self.ops.cancel(id) {
-                        Some(status) => vec![status],
+                        Some((status, changed)) => {
+                            interrupted = changed && self.managed.cancel_op(id);
+                            vec![status]
+                        }
                         None => return ToolOutput::invalid("Unknown op_id"),
                     },
-                    None => self.ops.cancel_all(),
+                    None => {
+                        let cancelled = self.ops.cancel_all();
+                        for status in &cancelled {
+                            interrupted |= self.managed.cancel_op(&status.op_id);
+                        }
+                        interrupted |= self.interrupt_worker(false);
+                        cancelled
+                    }
                 };
-                if self
-                    .managed
-                    .pending
-                    .as_ref()
-                    .is_some_and(|(id, _)| args.op_id.as_ref().is_none_or(|target| target == id))
-                {
-                    self.managed.pending = None;
-                }
-                if args.op_id.is_none() && self.interrupt_worker() {
+                if interrupted || self.stopping() {
                     return ToolOutput::report(&json!({"state":"stopping","ops": cancelled}), &[]);
                 }
                 ToolOutput::report(&json!({"ops": cancelled}), &[])
             }
             SessionOp::Stop => {
+                self.stopped_through = self.ingress;
                 self.accept_game();
                 let cancelled = self.ops.cancel_all();
-                self.managed.pending = None;
-                let stopping = self.interrupt_worker();
-                if let Some(game) = self.managed.active.take() {
-                    self.retire(game)
-                } else {
-                    ToolOutput::report(
-                        &json!({"state": if stopping {"stopping"} else {"inactive"}, "ops": cancelled}),
-                        &[],
-                    )
-                }
+                self.stop_current().unwrap_or_else(|| ToolOutput::report(
+                    &json!({"state": if self.stopping() {"stopping"} else {"inactive"}, "ops": cancelled}), &[]))
             }
             SessionOp::Start | SessionOp::Restart | SessionOp::Rebuild => {
                 self.start(args.op, args.mode)
             }
             SessionOp::Pause | SessionOp::Resume => {
                 self.accept_game();
-                let Some(game) = &mut self.managed.active else {
-                    return inactive();
+                let Some(game) = self.managed.active_mut() else {
+                    return self.unavailable();
                 };
-                let pause = matches!(args.op, SessionOp::Pause);
-                let result = if pause {
-                    game.host().pause().map(|()| true)
-                } else {
-                    game.host().resume_effectively_paused()
-                };
-                game.paused = match result {
-                    Ok(paused) => paused,
-                    Err(error) => {
-                        if is_terminal_session_error(&error) {
-                            self.managed.active = None;
-                        }
-                        return session_error(error);
-                    }
-                };
-                ToolOutput::report(
-                    &json!({ "state": if game.paused { "paused" } else { "running" } }),
-                    &[],
-                )
+                let (output, dead) =
+                    pause_game(game, matches!(args.op, SessionOp::Pause), || false);
+                if dead {
+                    self.managed.generation = Generation::Idle;
+                }
+                output
             }
         })
     }
 
-    fn accept_game(&mut self) {
-        if let Some((_, receiver)) = &self.managed.pending {
-            match receiver.try_recv() {
-                Ok(game) => {
-                    self.managed.interrupt();
-                    self.managed.session_gen += 1;
-                    if let Some(old) = self.managed.active.replace(game) {
-                        self.retire(old);
-                    }
-                    self.managed.pending = None;
-                }
-                Err(mpsc::TryRecvError::Disconnected) => self.managed.pending = None,
-                Err(mpsc::TryRecvError::Empty) => {}
+    fn stopping(&self) -> bool {
+        self.managed.retiring.load(Ordering::Acquire) != 0
+            || match &self.managed.generation {
+                Generation::Starting { cancelled, .. } => *cancelled,
+                Generation::BorrowedForRpc { retire, .. } => *retire,
+                Generation::Retiring => true,
+                _ => false,
             }
+    }
+
+    pub(super) fn unavailable(&self) -> ToolOutput {
+        if matches!(self.managed.generation, Generation::Idle) {
+            inactive()
+        } else {
+            ToolOutput::error("session_busy", "The supervised session is busy.")
+        }
+    }
+
+    pub(super) fn accept_game(&mut self) {
+        match &mut self.managed.generation {
+            Generation::Retiring if self.managed.retiring.load(Ordering::Acquire) == 0 => {
+                self.managed.generation = Generation::Idle
+            }
+            Generation::BorrowedForRpc { job: Some(job), .. } => {
+                if self
+                    .ops
+                    .status(&job.op_id)
+                    .is_none_or(|s| s.finished_ms.is_some())
+                {
+                    let game = job.receiver.try_recv().ok().flatten();
+                    self.restore_active_game(self.managed.session_gen, game);
+                }
+            }
+            Generation::Starting {
+                op_id,
+                candidate,
+                previous,
+                cancelled,
+            } => {
+                let status = self.ops.status(op_id);
+                if status.as_ref().is_some_and(|s| s.finished_ms.is_none()) {
+                    return;
+                }
+                // The launch thread sends before reporting its final timeout/cancellation check.
+                let accepted = status
+                    .is_some_and(|s| s.state == crate::workflow::ops::BackgroundOpState::Completed);
+                let old = previous.take();
+                let next = match candidate.try_recv() {
+                    Ok(game) if *cancelled || !accepted => {
+                        self.retire(game);
+                        old
+                    }
+                    Ok(game) => {
+                        self.managed.session_gen += 1;
+                        if let Some(game) = old {
+                            self.retire(*game);
+                        }
+                        Some(Box::new(game))
+                    }
+                    Err(_) => old,
+                };
+                self.managed.generation = next.map_or_else(|| self.vacant(), Generation::Active);
+            }
+            _ => (),
         }
         // Poll without waiting for a worker that currently owns the channel.
-        let exited = self.managed.active.as_ref().and_then(|game| {
+        let exited = self.managed.active().and_then(|game| {
             let mut host = game.host.try_lock().ok()?;
-            let _ = host.drain_events(&self.spool);
             match host.poll_exit() {
                 Ok(Some(status)) => Some(format!("managed game exited ({status})")),
                 Ok(None) => None,
                 Err(error) => Some(format!("managed game poll failed: {error}")),
             }
         });
-        if let Some(reason) = exited {
-            self.managed.active = None;
-            super::record(
-                &self.spool,
-                EventChannel::Lifecycle,
-                EventLevel::Warning,
-                &reason,
-            );
+        if let Some(reason) = exited
+            && let Some(game) = self.managed.take_active()
+        {
+            self.managed.generation = Generation::Retiring;
+            self.retire_with_reason(*game, Some(reason));
+        }
+    }
+
+    // Policy pause may change outside MCP. Refresh on a worker and publish only to
+    // the generation that initiated the observation. Never wait on the control lane.
+    fn refresh_status(&mut self) {
+        if let Some(count) = self.spool.cached_losses() {
+            self.managed.cached_losses = count;
+        }
+        if self
+            .managed
+            .runtime_poll
+            .as_ref()
+            .is_some_and(thread::JoinHandle::is_finished)
+        {
+            match self.managed.runtime_poll.take().unwrap().join() {
+                Ok((generation, control_gen, Some(paused)))
+                    if generation == self.managed.session_gen =>
+                {
+                    if let Some(game) = self.managed.active_mut()
+                        && game.control_gen == control_gen
+                    {
+                        game.paused = paused;
+                    }
+                }
+                Err(_) => self
+                    .managed
+                    .retirement_failed
+                    .store(true, Ordering::Release),
+                _ => (),
+            }
+        }
+        if self.managed.runtime_poll.is_none()
+            && let Some(game) = self.managed.active()
+        {
+            let control_gen = game.control_gen;
+            let host = Arc::downgrade(&game.host);
+            let artifacts = game.artifacts.clone();
+            let generation = self.managed.session_gen;
+            let spool = self.spool.clone();
+            self.managed.runtime_poll = thread::Builder::new()
+                .name("nara-mcp-runtime-status".into())
+                .spawn(move || {
+                    let _artifacts = artifacts;
+                    let paused = host.upgrade().and_then(|host| {
+                        let mut host = host.try_lock().ok()?;
+                        let status = host.poll_status();
+                        let _ = host.drain_events(&spool);
+                        status.ok().map(|value| value.stamp.paused)
+                    });
+                    (generation, control_gen, paused)
+                })
+                .ok();
         }
     }
 
     fn editor_status(&mut self) -> Value {
-        if let Some(receiver) = &self.managed.editor_poll {
-            match receiver.try_recv() {
-                Ok(status) => {
-                    self.managed.editor_poll = None;
-                    self.managed.editor_status = Some((Instant::now(), status));
-                }
-                Err(mpsc::TryRecvError::Disconnected) => self.managed.editor_poll = None,
-                Err(mpsc::TryRecvError::Empty) => {}
+        if self
+            .managed
+            .editor_poll
+            .as_ref()
+            .is_some_and(thread::JoinHandle::is_finished)
+        {
+            match self.managed.editor_poll.take().unwrap().join() {
+                Ok(status) => self.managed.editor_status = Some((Instant::now(), status)),
+                Err(_) => self
+                    .managed
+                    .retirement_failed
+                    .store(true, Ordering::Release),
             }
         }
         if self.managed.editor_poll.is_none()
@@ -429,8 +626,7 @@ impl<'a> Session<'a> {
             let options = *self.options;
             let editor_dir = self.editor_ipc_dir.map(Path::to_path_buf);
             let shutdown = Arc::clone(&self.shutdown);
-            let (send, receive) = mpsc::sync_channel(1);
-            let _ = thread::Builder::new()
+            self.managed.editor_poll = thread::Builder::new()
                 .name("nara-mcp-editor-status".into())
                 .spawn(move || {
                     let control = ToolControl::new(&shutdown, TOOL_TIMEOUT);
@@ -441,9 +637,9 @@ impl<'a> Session<'a> {
                         json!({"view":"status"}),
                         &control,
                     );
-                    let _ = send.send(status.value);
-                });
-            self.managed.editor_poll = Some(receive);
+                    status.value
+                })
+                .ok();
         }
         self.managed
             .editor_status
@@ -453,13 +649,17 @@ impl<'a> Session<'a> {
 
     fn start(&mut self, op: SessionOp, mode: Option<DevLaunchMode>) -> ToolOutput {
         self.accept_game();
-        if self.managed.pending.is_some()
-            || (matches!(op, SessionOp::Start) && self.managed.active.is_some())
+        if self.stopping()
+            || !matches!(
+                self.managed.generation,
+                Generation::Idle | Generation::Active(_)
+            )
+            || (matches!(op, SessionOp::Start) && self.managed.active().is_some())
         {
             return ToolOutput::invalid("A managed session is already starting or running");
         }
         let project = self.project.to_path_buf();
-        let active = self.managed.active.as_ref();
+        let active = self.managed.active();
         let mode = mode
             .or_else(|| active.map(|game| game.mode))
             .unwrap_or(DevLaunchMode::Headless);
@@ -482,42 +682,73 @@ impl<'a> Session<'a> {
             control.finish(Tool::Session, result)
         });
         if let Some(id) = output.value["op_id"].as_str() {
-            self.managed.pending = Some((id.into(), receive));
+            self.managed.generation = Generation::Starting {
+                op_id: id.into(),
+                candidate: receive,
+                previous: self.managed.take_active(),
+                cancelled: false,
+            };
         }
         output
     }
 
-    pub(super) fn take_active_game(
-        &mut self,
-        cancel: &Arc<AtomicBool>,
-    ) -> Option<(Game, u64, Arc<AtomicBool>)> {
+    pub(super) fn take_active_game(&mut self, cancel: &Arc<AtomicBool>) -> Option<(Game, u64)> {
         self.accept_game();
-        let game = self.managed.active.take()?;
-        let generation = self.managed.session_gen;
-        self.managed.stop_requested = Arc::default();
-        self.managed.in_flight = Some((generation, cancel.clone()));
-        Some((game, generation, self.managed.stop_requested.clone()))
+        let game = self.managed.take_active()?;
+        self.managed.generation = Generation::BorrowedForRpc {
+            cancel: cancel.clone(),
+            job: None,
+            retire: false,
+        };
+        Some((*game, self.managed.session_gen))
     }
 
-    pub(super) fn restore_active_game(&mut self, generation: u64, game: Option<Box<Game>>) {
-        let Some((_, cancel)) = self.managed.in_flight.take() else {
-            return;
-        };
-        if let Some(game) = game {
-            if self.managed.stopped_gen < generation
-                && generation == self.managed.session_gen
-                && !cancel.load(Ordering::Acquire)
-            {
-                self.managed.active = Some(*game);
-            } else {
-                self.retire(*game);
-            }
+    fn vacant(&self) -> Generation {
+        if self.managed.retiring.load(Ordering::Acquire) == 0 {
+            Generation::Idle
+        } else {
+            Generation::Retiring
         }
     }
 
+    pub(super) fn restore_active_game(&mut self, generation: u64, game: Option<Box<Game>>) {
+        if generation != self.managed.session_gen {
+            return;
+        }
+        let Generation::BorrowedForRpc { retire, .. } = self.managed.generation else {
+            return;
+        };
+        if let Some(game) = game {
+            if !retire {
+                self.managed.generation = Generation::Active(game);
+                return;
+            }
+            self.retire(*game);
+        }
+        self.managed.generation = self.vacant();
+    }
+
     fn retire(&self, game: Game) -> ToolOutput {
-        self.background("stop", EventChannel::Lifecycle, move |_| {
-            match game.host().stop() {
+        self.retire_with_reason(game, None)
+    }
+
+    fn retire_with_reason(&self, game: Game, reason: Option<String>) -> ToolOutput {
+        self.managed.retiring.fetch_add(1, Ordering::AcqRel);
+        let retirement = Worker(self.managed.retiring.clone());
+        let failed = self.managed.retirement_failed.clone();
+        self.background("stop", EventChannel::Lifecycle, move |control| {
+            // The guard outlives the process even if stop fails or unwinds.
+            let _retirement = retirement;
+            let game = game;
+            let result = game.host().stop();
+            let _ = game.host().drain_events(&game.spool);
+            if let Some(reason) = reason {
+                control.event(EventChannel::Lifecycle, EventLevel::Warning, &reason);
+            }
+            if result.is_err() {
+                failed.store(true, Ordering::Release);
+            }
+            match result {
                 Ok(outcome) => ToolOutput::report(
                     &json!({"state":"inactive", "stop":format!("{outcome:?}")}),
                     &[],
@@ -527,23 +758,85 @@ impl<'a> Session<'a> {
         })
     }
 
-    pub(super) fn managed_command(&mut self, tool: Tool, args: &Value) -> ToolOutput {
+    pub(super) fn uses_game(&mut self, tool: Tool, args: &Value) -> bool {
+        match tool {
+            Tool::Run | Tool::Sync => true,
+            Tool::Session => matches!(args["op"].as_str(), Some("pause" | "resume")),
+            Tool::Patch => args.get("proposal").is_none(),
+            Tool::Checkpoint => args["op"] != "replay",
+            Tool::Observe => {
+                self.accept_game();
+                !self.options.editor_ipc
+                    || (!matches!(self.managed.generation, Generation::Idle)
+                        && !args.as_object().is_some_and(|fields| {
+                            fields.keys().any(|k| k.starts_with("expected_editor_"))
+                        }))
+            }
+            _ => false,
+        }
+    }
+
+    pub(super) fn async_checkpoint(&mut self, args: Value) -> ToolOutput {
+        if self.workers.load(Ordering::Acquire) >= 16 {
+            return ToolOutput::error(
+                "nara.mcp.operations_busy",
+                "The background operation queue is full.",
+            );
+        }
+        let cancel = Arc::default();
+        let Some((mut game, _)) = self.take_active_game(&cancel) else {
+            return self.unavailable();
+        };
+        let (send, receive) = mpsc::sync_channel(1);
+        let output = self.background("checkpoint", EventChannel::Runtime, move |control| {
+            let (result, dead) = execute_game_rpc(&mut game, Tool::Checkpoint, &args, || {
+                control.stop() || cancel.load(Ordering::Acquire)
+            });
+            let _ = send.send((!dead).then(|| Box::new(game)));
+            result
+        });
+        if let Some(op_id) = output.value["op_id"].as_str() {
+            let Generation::BorrowedForRpc { job, .. } = &mut self.managed.generation else {
+                unreachable!()
+            };
+            *job = Some(AsyncGame {
+                op_id: op_id.into(),
+                receiver: receive,
+            });
+        } else {
+            self.managed.generation = self.vacant();
+        }
+        output
+    }
+
+    pub(super) fn managed_command(
+        &mut self,
+        tool: Tool,
+        args: &Value,
+        control: &ToolControl<'_>,
+    ) -> ToolOutput {
         self.accept_game();
-        let Some(game) = &mut self.managed.active else {
-            return inactive();
+        let Some(game) = self.managed.active_mut() else {
+            return self.unavailable();
         };
         if tool == Tool::Capture {
             return ToolOutput::unsupported("No live capture provider.");
         }
-        let (output, dead) = execute_rpc(&mut game.host(), &self.spool, tool, args, || false);
+        let (output, dead) =
+            execute_rpc(&mut game.host(), &self.spool, tool, args, || control.stop());
         if dead {
-            self.managed.active = None;
+            self.managed.generation = Generation::Idle;
         }
         output
     }
 
     pub(super) fn event_page(&mut self, args: Value) -> ToolOutput {
         self.accept_game();
+        if let Some(game) = self.managed.active()
+            && let Ok(mut host) = game.host.try_lock()
+        {
+            let _ = host.drain_events(&self.spool);
+        }
         with_args(args, |args: EventsArgs| {
             let page = self.spool.query(
                 args.since,
@@ -551,7 +844,15 @@ impl<'a> Session<'a> {
                 args.channels.as_deref(),
                 args.level,
             );
-            ToolOutput::report(&page, &[])
+            let mut output = ToolOutput::report(&page, &[]);
+            if self.spool.history_pending() {
+                output.value["history_pending"] = json!(true);
+            }
+            let warnings = self.spool.durability_warnings();
+            if warnings != 0 {
+                output.value["durability_warnings"] = json!(warnings);
+            }
+            output
         })
     }
 
@@ -570,19 +871,72 @@ impl<'a> Session<'a> {
     }
 }
 
-impl Drop for Session<'_> {
-    fn drop(&mut self) {
+impl Session<'_> {
+    pub(super) fn shutdown_until(
+        &mut self,
+        active: Option<super::InFlightCall>,
+        deadline: Instant,
+    ) -> io::Result<()> {
+        if self.managed.shutdown_started {
+            return Ok(());
+        }
+        self.managed.shutdown_started = true;
         self.shutdown.store(true, Ordering::Release);
         self.ops.cancel_all();
-        if let Some((_, receiver)) = self.managed.pending.take()
-            && let Ok(game) = receiver.try_recv()
-        {
-            let _ = game.host().stop();
+        self.stop_current();
+        let mut clean = true;
+        if let Some(job) = active {
+            job.cancelled.store(true, Ordering::Release);
+            clean &= join_until(job.handle, deadline);
+            // A late send after timeout is dropped on the worker, which still owns the game.
+            if let Ok(super::InFlightResult::Game(_, _, Some(game))) = job.done.try_recv() {
+                self.retire(*game);
+            }
+            drop(job.done);
         }
-        if let Some(game) = self.managed.active.take() {
-            let _ = game.host().stop();
+        if let Some(handle) = self.managed.editor_poll.take() {
+            clean &= join_until(handle, deadline);
         }
-        let _ = self.ops.wait_all(Duration::from_secs(5));
+        if let Some(handle) = self.managed.runtime_poll.take() {
+            clean &= join_until(handle, deadline);
+        }
+        clean &= self
+            .ops
+            .wait_all(deadline.saturating_duration_since(Instant::now()));
+        self.accept_game();
+        self.stop_current();
+        clean &= self
+            .ops
+            .wait_all(deadline.saturating_duration_since(Instant::now()));
+        if !clean || Instant::now() > deadline {
+            return Err(io::Error::new(
+                io::ErrorKind::TimedOut,
+                "MCP workers or supervised processes did not retire by the shutdown deadline",
+            ));
+        }
+        if self.managed.retirement_failed.load(Ordering::Acquire) {
+            return Err(io::Error::other("MCP session retirement failed"));
+        }
+        Ok(())
+    }
+}
+
+fn join_until<T>(handle: thread::JoinHandle<T>, deadline: Instant) -> bool {
+    while !handle.is_finished() {
+        let remaining = deadline.saturating_duration_since(Instant::now());
+        if remaining.is_zero() {
+            return false;
+        }
+        thread::sleep(Duration::from_millis(2).min(remaining));
+    }
+    handle.join().is_ok()
+}
+
+impl Drop for Session<'_> {
+    fn drop(&mut self) {
+        if !self.managed.shutdown_started {
+            let _ = self.shutdown_until(None, Instant::now() + super::SHUTDOWN_TIMEOUT);
+        }
     }
 }
 
@@ -602,13 +956,63 @@ fn operation_status(status: BackgroundOpStatus) -> Value {
     value
 }
 
-fn is_terminal_session_error(error: &DevSessionError) -> bool {
-    !matches!(
-        error,
-        DevSessionError::Rejected(_)
-            | DevSessionError::InvalidSpec(_)
-            | DevSessionError::LeaseRequired
-    )
+fn rpc_error(error: DevSessionError, unknown: bool) -> (ToolOutput, bool) {
+    use DevSessionError as E;
+    let (code, dead) = match &error {
+        E::RuntimeRejected { code, .. } => (
+            match code.as_str() {
+                "budget_too_small"
+                | "fault_injection_unavailable"
+                | "invalid_causal_query"
+                | "invalid_fault_arguments"
+                | "application_suspended"
+                | "invalid_synthetic_input"
+                | "synthetic_input_unavailable"
+                | "invalid_run"
+                | "invalid_resume"
+                | "resume_requires_authority"
+                | "fence_mismatch"
+                | "unsupported_patch"
+                | "unsupported_sync"
+                | "busy"
+                | "lease_required"
+                | "invalid_request"
+                | "unsupported_view"
+                | "observe_failed"
+                | "response_too_large"
+                | "runtime_scope"
+                | "runtime_fault"
+                | "condition_failed"
+                | "interrupted"
+                | "history_unavailable"
+                | "step_failed"
+                | "step_rejected"
+                | "replay_failed" => code.as_str(),
+                _ => "request_rejected",
+            },
+            false,
+        ),
+        E::Rejected(_) => ("request_rejected", false),
+        E::InvalidSpec(_) => ("invalid_arguments", false),
+        E::LeaseRequired => ("lease_required", false),
+        E::ControlTimedOut | E::StartupTimedOut(_) => ("nara.mcp.timeout", false),
+        E::Cancelled => ("nara.mcp.cancelled", false),
+        E::Closed | E::ExitedEarly(_) => ("session_closed", true),
+        E::Io(_) => ("session_transport", false),
+        E::UnsupportedTakeover { .. } => ("unsupported_takeover", true),
+    };
+    let mut out = ToolOutput::error(
+        code,
+        if unknown {
+            "No mutation receipt. Check the outcome before retrying."
+        } else {
+            "Session request failed."
+        },
+    );
+    if unknown {
+        out.value["outcome_unknown"] = json!(true);
+    }
+    (out, dead || unknown)
 }
 
 fn launch(
@@ -627,14 +1031,7 @@ fn launch(
             };
             let binary = package.default_binary();
             let features = package.supervised_features(binary);
-            let layout = nara_core::ProjectWorkspaceLayout::new(&project);
-            let run_dir = layout.run_dir();
-            if let Err(error) = nara_core::fs::SafeDir::open_root(&project).and_then(|root| {
-                root.ensure_nested_dir(nara_core::ProjectWorkspaceLayout::RUN_COMPONENTS)
-            }) {
-                return session_error(error);
-            }
-            let artifacts = match PlayArtifacts::create_in(&run_dir) {
+            let artifacts = match PlayArtifacts::create_in(&project) {
                 Ok(artifacts) => Arc::new(artifacts),
                 Err(error) => return session_error(error),
             };
@@ -665,14 +1062,12 @@ fn launch(
         startup_timeout: Duration::from_secs(10),
         extra_env: Vec::new(),
     };
-    let mut host = match DevSession::spawn(spec) {
+    let deadline = Instant::now() + spec.startup_timeout;
+    let mut host = match DevSession::spawn_supervised(spec, "nara-mcp", || control.stop()) {
         Ok(host) => host,
         Err(error) => return session_error(error),
     };
-    if let Err(error) = host.acquire_mutation_lease("nara-mcp") {
-        return session_error(error);
-    }
-    let paused = match host.observe_state() {
+    let paused = match host.observe_state_until(deadline, || control.stop()) {
         Ok(status) => status.stamp.paused,
         Err(error) => return session_error(error),
     };
@@ -686,34 +1081,58 @@ fn launch(
     let host = Arc::new(std::sync::Mutex::new(host));
     if send
         .send(Game {
-            host: host.clone(),
+            host,
             spool: spool.clone(),
             mode,
             executable,
             artifacts,
             paused,
+            control_gen: 0,
         })
         .is_err()
     {
         return inactive();
     }
-    spool.bind_session(&host);
     ToolOutput::report(
         &json!({"state": if paused { "paused" } else { "running" }, "readiness": readiness}),
         &[],
     )
 }
 
-fn session_error(error: impl std::fmt::Display) -> ToolOutput {
-    ToolOutput::error("nara.mcp.session", error.to_string())
+fn session_error(error: impl Into<DevSessionError>) -> ToolOutput {
+    rpc_error(error.into(), false).0
+}
+
+fn pause_game(game: &mut Game, pause: bool, cancel: impl Fn() -> bool) -> (ToolOutput, bool) {
+    let result = game.host().set_pause_cancellable(pause, cancel);
+    match result {
+        Ok(paused) => {
+            game.control_gen += 1;
+            game.paused = paused;
+            (
+                ToolOutput::report(
+                    &json!({ "state": if paused { "paused" } else { "running" } }),
+                    &[],
+                ),
+                false,
+            )
+        }
+        Err(error) => rpc_error(error, game.host().outcome_unknown()),
+    }
 }
 
 pub(super) fn execute_game_rpc(
-    game: &Game,
+    game: &mut Game,
     tool: Tool,
     args: &Value,
     cancel: impl Fn() -> bool,
 ) -> (ToolOutput, bool) {
+    if tool == Tool::Session {
+        let Ok(args) = serde_json::from_value::<SessionArgs>(args.clone()) else {
+            return (ToolOutput::invalid("Invalid session arguments"), false);
+        };
+        return pause_game(game, matches!(args.op, SessionOp::Pause), cancel);
+    }
     execute_rpc(&mut game.host(), &game.spool, tool, args, cancel)
 }
 
@@ -764,52 +1183,7 @@ pub(super) fn execute_rpc(
                 false,
             )
         }
-        Err(DevSessionError::Cancelled) => (
-            ToolOutput::error("nara.mcp.cancelled", "Session request cancelled"),
-            true,
-        ),
-        Err(error)
-            if rpc::causal_call(tool, args)
-                || tool == Tool::Run
-                || (tool == Tool::Observe
-                    && matches!(
-                        args["view"].as_str(),
-                        None | Some("ui" | "audio" | "status" | "perf" | "snapshot")
-                    )) =>
-        {
-            let code = match &error {
-                DevSessionError::Rejected(message) => message
-                    .split_once(':')
-                    .map(|(code, _)| code)
-                    .filter(|code| {
-                        matches!(
-                            *code,
-                            "budget_too_small"
-                                | "fault_injection_unavailable"
-                                | "invalid_causal_query"
-                                | "invalid_fault_arguments"
-                                | "application_suspended"
-                                | "invalid_synthetic_input"
-                                | "synthetic_input_unavailable"
-                                | "invalid_run"
-                                | "invalid_resume"
-                                | "resume_requires_authority"
-                                | "fence_mismatch"
-                        )
-                    })
-                    .unwrap_or("request_rejected"),
-                _ => "invalid_arguments",
-            };
-            (
-                ToolOutput::error(code, "Session request rejected"),
-                is_terminal_session_error(&error),
-            )
-        }
-        Err(DevSessionError::InvalidSpec(message)) => (ToolOutput::invalid(message), false),
-        Err(error) => {
-            let dead = is_terminal_session_error(&error);
-            (session_error(error), dead)
-        }
+        Err(error) => rpc_error(error, host.outcome_unknown()),
     }
 }
 

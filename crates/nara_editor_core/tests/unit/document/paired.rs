@@ -1657,3 +1657,488 @@ fn multi_document_save_obligations_and_cas_preflight_enforce_dag_order() {
     assert!(!workspace.session(boss_variant).unwrap().is_dirty());
     assert!(!workspace.session(chapter_02).unwrap().is_dirty());
 }
+
+#[test]
+fn abandoned_ordinary_gestures_restore_history_before_edit_save_and_close() {
+    let folder = tempfile::tempdir().unwrap();
+    let Fixture {
+        mut workspace,
+        first,
+        sibling,
+        ..
+    } = Fixture::new(Some(folder.path()));
+    drop(workspace.begin_gesture(first).unwrap());
+    workspace.apply(first, rename(2, "One")).unwrap();
+    workspace.apply(first, rename(2, "Two")).unwrap();
+    workspace.undo(first).unwrap();
+    let before = workspace.session(first).unwrap().document.scene.clone();
+    let owner = workspace.begin_gesture(first).unwrap();
+    let retained = owner.clone();
+    drop(owner);
+    workspace
+        .apply_gesture(
+            first,
+            &retained,
+            EditorCommand::Create(SceneEntity::new(id(202), "Transient")),
+        )
+        .unwrap();
+    assert!(matches!(
+        workspace.prepare_close(0),
+        Err(EditorError::GestureActive)
+    ));
+    assert!(matches!(
+        workspace.apply(sibling, rename(3, "Blocked")),
+        Err(EditorError::GestureActive)
+    ));
+    drop(retained);
+    assert_eq!(workspace.prepare_close(0).unwrap().dirty_documents, [first]);
+    workspace.save(first).unwrap();
+    let tab = workspace.session(first).unwrap();
+    assert_eq!(tab.document.scene, before);
+    assert_eq!(tab.document.saved_scene.as_deref(), Some(&before));
+    assert!(workspace.redo(first).unwrap());
+    assert!(workspace.undo(first).unwrap());
+    assert!(workspace.undo(first).unwrap());
+    assert!(workspace.redo(first).unwrap());
+    let owner = workspace.begin_gesture(first).unwrap();
+    workspace
+        .apply_gesture(first, &owner, EditorCommand::Delete(vec![id(2)]))
+        .unwrap();
+    drop(owner);
+    assert!(workspace.prepare_close(0).unwrap().is_clean());
+    workspace.close_document(sibling).unwrap();
+    assert_eq!(workspace.session(first).unwrap().document.scene, before);
+    assert!(workspace.redo(first).unwrap());
+}
+
+#[test]
+fn abandoned_ordinary_source_preview_restores_all_open_consumers() {
+    let folder = tempfile::tempdir().unwrap();
+    let Fixture {
+        mut workspace,
+        source,
+        first,
+        sibling,
+        second_sibling,
+    } = Fixture::new(Some(folder.path()));
+    let owner = workspace.begin_gesture(source).unwrap();
+    workspace
+        .apply_gesture(source, &owner, set(1, "slots", slots(&[9])))
+        .unwrap();
+    drop(owner);
+    assert!(workspace.prepare_close(0).unwrap().is_clean());
+    assert_eq!(projected(&workspace, first), slots(&[9]));
+    workspace.apply(first, rename(2, "After")).unwrap();
+    for id in [first, sibling, second_sibling] {
+        assert_eq!(projected(&workspace, id), slots(&[1, 2]));
+    }
+    assert!(!workspace.undo(source).unwrap());
+}
+
+#[test]
+fn direct_and_staged_edits_publish_exactly_once() {
+    use std::sync::atomic::{AtomicUsize, Ordering};
+    struct Count(Arc<AtomicUsize>);
+    impl DocumentWorkspaceObserver for Count {
+        fn workspace_changed(&mut self, change: DocumentWorkspaceChange<'_>) {
+            if matches!(change, DocumentWorkspaceChange::Edited) {
+                self.0.fetch_add(1, Ordering::Relaxed);
+            }
+        }
+    }
+    let Fixture {
+        mut workspace,
+        first,
+        source,
+        ..
+    } = Fixture::new(None);
+    let count = Arc::new(AtomicUsize::new(0));
+    workspace.observer = Some(Box::new(Count(count.clone())));
+    for (tab, entity) in [(first, 2), (source, 1)] {
+        assert!(workspace.apply(tab, rename(entity, "Different")).unwrap());
+        assert!(!workspace.apply(tab, rename(entity, "Different")).unwrap());
+        assert!(workspace.undo(tab).unwrap());
+        assert!(workspace.redo(tab).unwrap());
+        assert_eq!(count.swap(0, Ordering::Relaxed), 3);
+    }
+}
+
+#[cfg(any(target_os = "linux", target_os = "macos", windows))]
+fn save_project() -> (tempfile::TempDir, crate::EditorProject) {
+    let root = tempfile::tempdir().unwrap();
+    fs::create_dir(root.path().join("assets")).unwrap();
+    fs::write(
+        root.path().join("nara.toml"),
+        "[project]\nname='Saves'\nversion='1.0.0'\n",
+    )
+    .unwrap();
+    let project = crate::EditorProject::open(root.path()).unwrap();
+    (root, project)
+}
+
+#[test]
+#[cfg(any(target_os = "linux", target_os = "macos", windows))]
+fn ordinary_dirty_mount_blocks_save_new_and_copy_including_preexisting_mounts() {
+    use nara_core::vfs::VfsPath;
+    let (_root, mut project) = save_project();
+    let Fixture {
+        mut workspace,
+        source,
+        first,
+        ..
+    } = Fixture::new(Some(project.asset_directory()));
+    let asset = AssetId::try_from_uuid(id(99).as_uuid()).unwrap();
+    let mut mount = SceneEntity::new(id(50), "New");
+    mount.prefab = Some(PrefabInstance::new(asset));
+    let untitled = workspace.open_scene(session(doc(51), None)).unwrap();
+    workspace
+        .apply(untitled, EditorCommand::Create(mount.clone()))
+        .unwrap();
+    let named = workspace.open_scene(session(doc(52), None)).unwrap();
+    let (named_asset, _) = workspace
+        .save_new_scene(
+            &mut project,
+            named,
+            &VfsPath::new("named.scene.ron").unwrap(),
+            0,
+        )
+        .unwrap();
+    workspace
+        .apply(named, EditorCommand::Create(mount))
+        .unwrap();
+    workspace
+        .apply(source, set(1, "slots", slots(&[99])))
+        .unwrap();
+    let destination = VfsPath::new("copy.scene.ron").unwrap();
+    let check = |err| {
+        assert!(
+            matches!(err, crate::ProjectError::Document(EditorError::SavePrerequisites { prerequisites, .. }) if prerequisites == [source])
+        )
+    };
+    let result = workspace.save_selected(&mut project, |_| Some(named_asset), 0, Some(named));
+    assert!(result.saved_documents.is_empty());
+    let [WorkspaceSaveError::Write(_, error)] = result.failures.as_slice() else {
+        panic!("unexpected save result: {result:?}")
+    };
+    assert!(
+        matches!(error.as_ref(), EditorError::SavePrerequisites {prerequisites,..} if prerequisites == &[source])
+    );
+    check(
+        workspace
+            .save_new_scene(&mut project, untitled, &destination, 0)
+            .unwrap_err(),
+    );
+    for original in [first, named] {
+        check(
+            workspace
+                .save_scene_copy(&mut project, original, doc(53).id, &destination)
+                .unwrap_err(),
+        );
+    }
+    assert!(
+        !project
+            .asset_directory()
+            .join(destination.as_str())
+            .exists()
+    );
+}
+
+#[test]
+#[cfg(any(target_os = "linux", target_os = "macos", windows))]
+fn published_saves_keep_identity_baselines_and_warnings_after_sync_failure() {
+    use crate::document::{disk::FAIL_SCENE_SYNC, journal::FAIL_MANIFEST_SYNC};
+    use nara_core::vfs::VfsPath;
+    let (root, mut project) = save_project();
+    let mut ws = DocumentWorkspace::new();
+    let mut scene = doc(71);
+    scene.entities.push(SceneEntity::new(id(72), "Before"));
+    let original = ws.open_scene(session(scene, None)).unwrap();
+    let path = VfsPath::new("original.scene.ron").unwrap();
+    let copy_path = VfsPath::new("copy.scene.ron").unwrap();
+    let copy = doc(73).id;
+    let verify = |ws: &DocumentWorkspace,
+                  project: &crate::EditorProject,
+                  tab,
+                  asset,
+                  path: &VfsPath,
+                  summary: WorkspaceSaveSummary| {
+        assert!(summary.failures.is_empty(), "{summary:?}");
+        assert_eq!(summary.saved_documents, [tab]);
+        assert_eq!(summary.warnings.len(), 1);
+        let session = ws.session(tab).unwrap();
+        assert!(!session.is_dirty());
+        session.document.check_baseline().unwrap();
+        assert_eq!(project.asset_reference(path).unwrap().id, asset);
+        let reopened = crate::EditorProject::open(root.path()).unwrap();
+        assert_eq!(reopened.asset_reference(path).unwrap().id, asset);
+        assert_eq!(
+            reopened.open_document(path).unwrap().scene(),
+            session.document.scene()
+        );
+    };
+    FAIL_SCENE_SYNC.set(true);
+    let (asset, summary) = ws.save_new_scene(&mut project, original, &path, 0).unwrap();
+    verify(&ws, &project, original, asset, &path, summary);
+    ws.apply(original, rename(72, "After")).unwrap();
+    FAIL_SCENE_SYNC.set(true);
+    let summary = ws.save_selected(&mut project, |_| Some(asset), 0, Some(original));
+    verify(&ws, &project, original, asset, &path, summary);
+    assert!(
+        ws.save_selected(&mut project, |_| Some(asset), 0, None)
+            .saved_documents
+            .is_empty()
+    );
+    assert!(ws.session(original).unwrap().last_save_warning().is_none());
+    FAIL_SCENE_SYNC.set(true);
+    let (new_asset, summary) = ws
+        .save_scene_copy(&mut project, original, copy, &copy_path)
+        .unwrap();
+    assert_ne!(new_asset, asset);
+    verify(&ws, &project, copy, new_asset, &copy_path, summary);
+    let mut standalone = EditorSession::new(project.open_document(&path).unwrap(), registry());
+    standalone.apply(rename(72, "Standalone")).unwrap();
+    FAIL_SCENE_SYNC.set(true);
+    standalone.save().unwrap();
+    assert!(standalone.last_save_warning().is_some());
+    assert!(!standalone.is_dirty());
+    standalone.document.check_baseline().unwrap();
+    standalone.save().unwrap();
+    assert_eq!(standalone.last_save_warning(), None);
+    ws.open_scene(standalone).unwrap();
+    for tab in [original, copy] {
+        ws.apply(tab, rename(72, "Both")).unwrap();
+    }
+    FAIL_MANIFEST_SYNC.set(true);
+    let summary = ws.save_selected(
+        &mut project,
+        |id| Some(if id == copy { new_asset } else { asset }),
+        0,
+        None,
+    );
+    assert!(summary.failures.is_empty(), "{summary:?}");
+    assert_eq!(summary.warnings.len(), 1);
+    assert_eq!(summary.saved_documents.len(), 2);
+    assert!(ws.pending_saves.is_empty());
+    assert!(ws.prepare_close(0).unwrap().is_clean());
+    for tab in [original, copy] {
+        ws.session(tab).unwrap().document.check_baseline().unwrap();
+    }
+    assert!(
+        !nara_core::ProjectWorkspaceLayout::new(root.path())
+            .save_journal_pending()
+            .exists()
+    );
+}
+
+#[test]
+fn standalone_save_rolls_back_an_abandoned_structural_edit() {
+    let folder = tempfile::tempdir().unwrap();
+    let path = folder.path().join("standalone.scene.ron");
+    let mut tab = session(doc(91), Some(&path));
+    let token = tab.begin_gesture().unwrap();
+    tab.apply_gesture(
+        &token,
+        EditorCommand::Create(SceneEntity::new(id(92), "Transient")),
+    )
+    .unwrap();
+    drop(token);
+    tab.save().unwrap();
+    assert_eq!(SceneDocument::read(path).unwrap(), doc(91));
+    assert!(!tab.gesture_active());
+    assert!(!tab.can_undo());
+}
+
+#[test]
+fn abandoned_mount_is_absent_from_save_prerequisites() {
+    let Fixture {
+        mut workspace,
+        source,
+        ..
+    } = Fixture::new(None);
+    workspace
+        .apply(source, set(1, "slots", slots(&[9])))
+        .unwrap();
+    let scene = workspace.open_scene(session(doc(81), None)).unwrap();
+    let mut mount = SceneEntity::new(id(82), "Temporary");
+    mount.prefab = Some(PrefabInstance::new(
+        AssetId::try_from_uuid(id(99).as_uuid()).unwrap(),
+    ));
+    let owner = workspace.begin_gesture(scene).unwrap();
+    workspace
+        .apply_gesture(scene, &owner, EditorCommand::Create(mount))
+        .unwrap();
+    assert!(matches!(
+        workspace.save_prerequisites(scene),
+        Err(EditorError::GestureActive)
+    ));
+    drop(owner);
+    assert!(workspace.save_prerequisites(scene).unwrap().is_empty());
+    assert!(workspace.poll_gizmo_lease().unwrap());
+    assert!(workspace.save_prerequisites(scene).unwrap().is_empty());
+}
+
+#[test]
+fn abandoned_preview_allows_history_copy_and_confirmable_prefab_plans() {
+    let mut fixture = Fixture::new(None);
+    let edit = fixture.override_first(&[8]);
+    let Fixture {
+        mut workspace,
+        first,
+        source,
+        ..
+    } = fixture;
+    workspace.selection_mut(first).unwrap().replace([id(2)]);
+    let owner = workspace.begin_gesture(first).unwrap();
+    workspace
+        .apply_gesture(first, &owner, rename(2, "Preview"))
+        .unwrap();
+    assert!(!workspace.undo_status(first).available);
+    assert!(matches!(
+        workspace.copy_selected_entities(first),
+        Err(EditorError::GestureActive)
+    ));
+    drop(owner);
+    assert!(workspace.undo_status(first).available);
+    assert!(workspace.session(first).unwrap().can_undo());
+    assert!(workspace.copy_selected_entities(first).unwrap());
+    assert_eq!(
+        workspace.session(first).unwrap().document.scene.entities[0].name,
+        "Mount"
+    );
+    let owner = workspace.begin_gesture(source).unwrap();
+    workspace
+        .apply_gesture(source, &owner, set(1, "slots", slots(&[4])))
+        .unwrap();
+    drop(owner);
+    let plan = workspace.prepare_prefab_apply(first, &edit).unwrap();
+    workspace.confirm_prefab_apply(plan).unwrap();
+    assert_eq!(projected(&workspace, first), slots(&[8]));
+    let mut scene = doc(81);
+    scene.entities.push(SceneEntity::new(id(82), "Row"));
+    let mut standalone = session(scene, None);
+    standalone.selection_mut().replace([id(82)]);
+    drop(standalone.begin_gesture().unwrap());
+    assert!(standalone.copy_selected_entities().unwrap());
+}
+
+#[test]
+#[cfg(any(target_os = "linux", target_os = "macos", windows))]
+fn rejected_new_and_copy_paths_create_no_document_locks() {
+    use nara_core::vfs::VfsPath;
+    let (_root, mut project) = save_project();
+    let mut ws = DocumentWorkspace::new();
+    let named = ws.open_scene(session(doc(71), None)).unwrap();
+    ws.save_new_scene(
+        &mut project,
+        named,
+        &VfsPath::new("original.scene.ron").unwrap(),
+        0,
+    )
+    .unwrap();
+    let untitled = ws.open_scene(session(doc(72), None)).unwrap();
+    for name in [
+        "nested/bad.txt",
+        ".hidden/ok.scene.ron",
+        "nested/.bad.scene.ron",
+    ] {
+        let path = VfsPath::new(name).unwrap();
+        let dir = project
+            .asset_directory()
+            .join(name)
+            .parent()
+            .unwrap()
+            .to_owned();
+        fs::create_dir_all(&dir).unwrap();
+        assert!(matches!(
+            ws.save_new_scene(&mut project, untitled, &path, 0),
+            Err(crate::ProjectError::NotScene(_))
+        ));
+        assert!(matches!(
+            ws.save_scene_copy(&mut project, named, doc(73).id, &path),
+            Err(crate::ProjectError::NotScene(_))
+        ));
+        assert_eq!(fs::read_dir(dir).unwrap().count(), 0);
+    }
+}
+
+#[test]
+#[cfg(any(target_os = "linux", target_os = "macos", windows))]
+fn failed_target_barrier_preserves_journal_and_recovers_every_published_baseline() {
+    use nara_core::{ProjectWorkspaceLayout, vfs::VfsPath};
+    let (root, mut project) = save_project();
+    let mut ws = DocumentWorkspace::new();
+    let mut ids = BTreeMap::new();
+    for number in [71, 72] {
+        let mut scene = doc(number);
+        scene.entities.push(SceneEntity::new(id(73), "Before"));
+        let tab = ws.open_scene(session(scene, None)).unwrap();
+        fs::create_dir(project.asset_directory().join(number.to_string())).unwrap();
+        let path = VfsPath::new(format!("{number}/level.scene.ron")).unwrap();
+        let (asset, _) = ws.save_new_scene(&mut project, tab, &path, 0).unwrap();
+        ids.insert(tab, asset);
+        ws.enable_autosave(tab, project.asset_directory().parent().unwrap())
+            .unwrap();
+        ws.apply(tab, rename(73, "Published")).unwrap();
+        assert!(ws.session(tab).unwrap().write_autosave().unwrap());
+    }
+    crate::document::disk::FAIL_SCENE_SYNC.set(true);
+    let result = ws.save_selected(&mut project, |tab| ids.get(&tab).copied(), 0, None);
+    assert!(result.failures.is_empty(), "{result:?}");
+    assert_eq!(result.saved_documents.len(), 2);
+    assert_eq!(result.warnings.len(), 1);
+    assert_eq!(ws.pending_saves.len(), 2);
+    let manifest = ProjectWorkspaceLayout::new(root.path()).save_journal_pending();
+    assert!(manifest.exists());
+    for (index, &tab) in ids.keys().enumerate() {
+        assert!(
+            manifest
+                .with_file_name(format!("backup-{index}.tmp"))
+                .exists()
+        );
+        let session = ws.session(tab).unwrap();
+        assert!(!session.is_dirty());
+        session.document.check_baseline().unwrap();
+        assert!(session.autosave_cleanup().is_none());
+    }
+    let result = ws.save_selected(&mut project, |tab| ids.get(&tab).copied(), 0, None);
+    assert!(result.failures.is_empty(), "{result:?}");
+    assert_eq!(result.saved_documents.len(), 2);
+    assert!(result.warnings.is_empty());
+    assert!(ws.pending_saves.is_empty());
+    assert!(!manifest.exists());
+}
+
+#[test]
+#[cfg(any(target_os = "linux", target_os = "macos", windows))]
+fn standalone_prefab_overwrite_reports_durability_through_both_apis() {
+    let (root, project) = save_project();
+    let mut prefab = doc(80);
+    prefab.entities.push(SceneEntity::new(id(81), "Before"));
+    let path = project.asset_directory().join("piece.prefab.ron");
+    prefab.write(&path).unwrap();
+    let project = crate::EditorProject::open(root.path()).unwrap();
+    let asset = project
+        .asset_reference(&nara_core::vfs::VfsPath::new("piece.prefab.ron").unwrap())
+        .unwrap()
+        .id;
+    let expected = BTreeMap::from([(asset, prefab.clone())]);
+    prefab.entities[0].name = "Published".into();
+    let catalog = ComponentSchemaCatalog::default();
+    crate::document::disk::FAIL_SCENE_SYNC.set(true);
+    let warning = project
+        .write_prefab_with_warning(asset, &prefab, &expected, &catalog)
+        .unwrap();
+    assert!(warning.as_deref().unwrap().contains("piece.prefab.ron"));
+    assert_eq!(project.last_prefab_save_warning(), warning);
+    assert_eq!(SceneDocument::read(&path).unwrap(), prefab);
+    let expected = BTreeMap::from([(asset, prefab.clone())]);
+    crate::document::disk::FAIL_SCENE_SYNC.set(true);
+    project
+        .write_prefab(asset, &prefab, &expected, &catalog)
+        .unwrap();
+    assert!(project.last_prefab_save_warning().is_some());
+    project
+        .write_prefab(asset, &prefab, &expected, &catalog)
+        .unwrap();
+    assert!(project.last_prefab_save_warning().is_none());
+}

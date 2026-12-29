@@ -330,9 +330,14 @@ impl TiledNavMesh3d {
     // Until every affected baker has published, both ordinary and provisional
     // readers must see the independent safety mask. Without a baker, construct
     // a Tier 1 overlay directly from the selected immutable product.
-    pub(super) fn step_obstacles(&mut self, order: impl Fn(Entity) -> nara_scene::EntityOrderKey) {
-        let mut active: Vec<_> = self.obstacles.active.values().map(|(o, _, _)| *o).collect();
-        active.sort_unstable_by_key(|o| order(o.entity));
+    pub(super) fn step_obstacles(
+        &mut self,
+        active: &mut Vec<SourceObstacle>,
+        order: impl Fn(Entity) -> nara_scene::EntityOrderKey,
+    ) {
+        active.clear();
+        active.extend(self.obstacles.active.values().map(|(o, _, _)| *o));
+        active.sort_unstable_by_key(|o| (order(o.entity), o.entity));
         active.retain(|o| !self.obstacle_is_baked(o.entity));
         let inputs = active.iter().map(|o| {
             (

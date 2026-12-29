@@ -143,6 +143,7 @@ impl RTreeObject for ShapeBody {
 #[derive(Default)]
 pub(crate) struct OrcaScratch {
     pub tested: usize,
+    pub work: crate::metrics::OrcaWork,
     pub frame_velocity: DVec2,
     neighbors: Vec<usize>,
     #[cfg(feature = "3d")]
@@ -194,14 +195,7 @@ fn collect<V: SurfacePoint>(
             walls.clear();
             return false;
         };
-        let clearance = match w.clearance {
-            hodox::identity::WallClearanceConvention::SolidBoundary => {
-                WallClearanceConvention::SolidBoundary
-            }
-            hodox::identity::WallClearanceConvention::ErodedAgentCenter => {
-                WallClearanceConvention::ErodedAgentCenter
-            }
-        };
+        let clearance = avoidance_clearance(w.clearance);
         walls.push(WallSegment {
             ends: w.ends,
             height_span: w.height_span,
@@ -209,6 +203,22 @@ fn collect<V: SurfacePoint>(
         });
     }
     true
+}
+// Keep f32 complement rounding in the owner's frame. Even two reciprocal
+// neighbors can disagree by one ULP on a shared batch responsibility.
+fn responsibility(owner: u8, peer: u8, lower_id: bool) -> f32 {
+    let share = (f32::from(peer) + 1.) / (f32::from(peer) + f32::from(owner) + 2.);
+    if lower_id { share } else { 1. - share }
+}
+
+pub(crate) fn avoidance_clearance(
+    clearance: hodox::identity::WallClearanceConvention,
+) -> WallClearanceConvention {
+    use hodox::identity::WallClearanceConvention as Source;
+    match clearance {
+        Source::SolidBoundary => WallClearanceConvention::SolidBoundary,
+        Source::ErodedAgentCenter => WallClearanceConvention::ErodedAgentCenter,
+    }
 }
 impl OrcaScratch {
     #[cfg(feature = "3d")]
@@ -402,13 +412,7 @@ impl OrcaScratch {
         let responsibility = if neighbors.len() == 1
             && let Some(other) = crowd.bodies[crowd.ordered[neighbors[0]]].intent
         {
-            let share = (f32::from(other.priority) + 1.)
-                / (f32::from(other.priority) + f32::from(intent.priority) + 2.);
-            if own_id <= neighbors[0] {
-                share
-            } else {
-                1. - share
-            }
+            responsibility(intent.priority, other.priority, own_id <= neighbors[0])
         } else {
             0.5
         };
@@ -421,7 +425,13 @@ impl OrcaScratch {
                 0.
             },
         };
+        // N mutually visible owners submit N² members and discard N(N-1)
+        // peer outputs before retries. Wall bias order, relative coordinates and
+        // the owner speed cap also belong to this exact solve context.
+        self.work.submitted_agents += 1;
         loop {
+            self.work.hodox_batch_members += self.agents.len();
+            self.work.submitted_walls += self.walls.len();
             if hodox_avoid::solve_orca_batch_with_options(
                 &self.agents,
                 &self.passive,
@@ -435,6 +445,7 @@ impl OrcaScratch {
             {
                 return DVec2::ZERO;
             }
+            self.work.discarded_outputs += self.agents.len() - 1;
             let v = match self.outputs[0] {
                 AvoidOutcome::Feasible(v) => v,
                 AvoidOutcome::Infeasible {
@@ -442,6 +453,7 @@ impl OrcaScratch {
                     violation,
                 } => {
                     if self.agents[0].max_speed < speed as f32 {
+                        self.work.retries += 1;
                         self.agents[0].max_speed = speed as f32;
                         continue;
                     }
@@ -461,6 +473,163 @@ impl OrcaScratch {
 mod tests {
     use super::*;
     use nara_ecs::World;
+
+    fn participant(entity: Entity, x: f64, priority: u8) -> Body {
+        Body {
+            entity,
+            order: EntityOrderKey::Runtime(entity),
+            position: DVec2::new(x, 0.),
+            velocity: DVec2::ZERO,
+            radius: 0.25,
+            height_span: Some([12., 14.]),
+            intent: Some(Intent {
+                desired: DVec2::Y,
+                priority,
+                neighbor_distance: 2.,
+                time_horizon: 1.,
+            }),
+        }
+    }
+
+    fn run(solver: &mut OrcaScratch, body: Body, crowd: &Crowd, cap: f64) -> [u64; 2] {
+        solver
+            .solve(
+                body,
+                DVec2::Y,
+                (1., cap),
+                0.125,
+                crowd,
+                #[cfg(feature = "3d")]
+                None,
+            )
+            .to_array()
+            .map(f64::to_bits)
+    }
+
+    #[test]
+    fn owner_frames_match_fresh_full_scan_bit_for_bit() {
+        let mut world = World::new();
+        let frame = DVec2::new(0.125, -0.75);
+        let mut solver = OrcaScratch {
+            frame_velocity: frame,
+            ..Default::default()
+        };
+        for n in [32, 128, 511, 512, 513] {
+            let mut crowd = Crowd::default();
+            for i in 0..n {
+                let entity = world.spawn_empty().id();
+                let body = participant(
+                    entity,
+                    16_777_216. + (i / 2) as f64 * 8. + (i % 2) as f64 * 0.75,
+                    1 - (i % 2) as u8,
+                );
+                crowd.bodies.push(body);
+            }
+            // A passive obstacle shares its owner's entity, with a distinct snapshot rank.
+            crowd.bodies.push(Body {
+                intent: None,
+                ..crowd.bodies[0]
+            });
+            crowd.rebuild();
+            solver.work = Default::default();
+            let actual: Vec<_> = crowd.bodies[..n]
+                .iter()
+                .map(|&b| run(&mut solver, b, &crowd, 1.))
+                .collect();
+            assert_eq!(solver.work.submitted_agents, n);
+            assert_eq!(solver.work.hodox_batch_members, n + 2 * (n / 2));
+            assert_eq!(solver.work.discarded_outputs, 2 * (n / 2));
+            assert_eq!(solver.work.retries, 0);
+            // Force the independent full-snapshot candidate path for every owner.
+            crowd.width = 0.;
+            for (i, &b) in crowd.bodies[..n].iter().enumerate().rev() {
+                let mut solo = OrcaScratch {
+                    frame_velocity: frame,
+                    ..Default::default()
+                };
+                assert_eq!(actual[i], run(&mut solo, b, &crowd, 1.), "n={n}, owner={i}");
+                assert_eq!(solo.agents[0].velocity, narrow(-frame));
+                if solo.agents.len() > 1 {
+                    assert_eq!(solo.agents[0].max_speed, 1.);
+                    assert_eq!(solo.agents[1].max_speed, (DVec2::Y - frame).length() as f32);
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn dense_group_counts_every_peer_output() {
+        let mut world = World::new();
+        let mut crowd = Crowd::default();
+        for i in 0..32 {
+            let mut b = participant(world.spawn_empty().id(), i as f64, 0);
+            b.intent.as_mut().unwrap().neighbor_distance = 32.;
+            crowd.bodies.push(b);
+        }
+        crowd.rebuild();
+        let mut solver = OrcaScratch::default();
+        for &b in &crowd.bodies {
+            run(&mut solver, b, &crowd, 1.);
+        }
+        assert_eq!(solver.work.submitted_agents, 32);
+        assert_eq!(solver.work.hodox_batch_members, 1024);
+        assert_eq!(solver.work.discarded_outputs, 992);
+        assert_eq!(solver.work.retries, 0);
+    }
+
+    #[test]
+    fn asymmetric_responsibility_is_not_a_shared_batch_option() {
+        assert_eq!(responsibility(1, 0, true).to_bits(), 0x3eaaaaab);
+        assert_eq!(responsibility(0, 1, false).to_bits(), 0x3eaaaaaa);
+    }
+
+    #[test]
+    fn endpoint_bias_preserves_input_order_and_infeasible_retry_matches_uncapped_solve() {
+        let mut world = World::new();
+        let body = participant(world.spawn_empty().id(), 0., 0);
+        let mut crowd = Crowd::default();
+        crowd.bodies.push(body);
+        crowd.rebuild();
+        let wall = |b| WallSegment {
+            ends: [Vec2::ZERO, b],
+            height_span: [0., 2.],
+            clearance: WallClearanceConvention::ErodedAgentCenter,
+        };
+        let mut solver = OrcaScratch {
+            walls: vec![wall(-Vec2::X), wall(Vec2::new(-1., 1.))],
+            ..Default::default()
+        };
+        let mut fresh = OrcaScratch::default();
+        let mut inputs = Vec::new();
+        for _ in 0..2 {
+            fresh.walls.clone_from(&solver.walls);
+            assert_eq!(
+                run(&mut solver, body, &crowd, 1.),
+                run(&mut fresh, body, &crowd, 1.)
+            );
+            let v = solver.agents[0].preferred_velocity;
+            inputs.push([v.x, v.y].map(f32::to_bits));
+            solver.walls.reverse();
+        }
+        assert_ne!(inputs[0], inputs[1]);
+        solver.walls.truncate(1);
+        solver.walls[0].clearance = WallClearanceConvention::SolidBoundary;
+        fresh.walls.clone_from(&solver.walls);
+        solver.work = Default::default();
+        assert_eq!(
+            run(&mut solver, body, &crowd, 0.125),
+            run(&mut fresh, body, &crowd, 1.)
+        );
+        assert_eq!(
+            (
+                solver.work.submitted_agents,
+                solver.work.hodox_batch_members,
+                solver.work.retries,
+                solver.work.submitted_walls
+            ),
+            (1, 2, 1, 2)
+        );
+    }
 
     #[cfg(feature = "2d")]
     #[test]

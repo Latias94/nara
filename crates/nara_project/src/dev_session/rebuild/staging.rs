@@ -7,13 +7,71 @@ use nara_core::{
     ProjectWorkspaceLayout,
     fs::{CanonicalPath, SafeDir, is_link_at},
 };
+
+/// Cross-process exclusion for rebuild generations and MCP play directories.
+/// Cleaners must hold this guard from before enumeration through deletion (including
+/// closing Windows handles), and skip slots whose .active lease cannot be acquired.
+/// The lock lives outside both disposable trees and must never be unlinked.
+#[must_use]
+pub struct CleanupGuard {
+    _file: fs::File,
+}
+
+impl CleanupGuard {
+    pub fn acquire(project: &Path) -> io::Result<Self> {
+        let state =
+            SafeDir::open_canonical_root(project)?.ensure_dir(ProjectWorkspaceLayout::STATE_DIR)?;
+        Self::in_state(&state)
+    }
+
+    /// A missing lock permits only a non-atomic, read-only estimate.
+    pub fn try_acquire_existing(project: &Path) -> io::Result<Option<Self>> {
+        let root = SafeDir::open_canonical_root(project)?;
+        let file = match root
+            .open_dir(ProjectWorkspaceLayout::STATE_DIR)
+            .and_then(|state| state.open_file("session-cleanup.lock"))
+        {
+            Ok(file) => file,
+            Err(e) if e.kind() == io::ErrorKind::NotFound => return Ok(None),
+            Err(e) => return Err(e),
+        };
+        file.try_lock()?;
+        Ok(Some(Self { _file: file }))
+    }
+
+    pub(crate) fn for_state_child(child: &Path) -> io::Result<Self> {
+        Self::in_state(&SafeDir::open_canonical_root(
+            child
+                .parent()
+                .ok_or_else(|| io::Error::other("missing state directory"))?,
+        )?)
+    }
+
+    fn in_state(state: &SafeDir) -> io::Result<Self> {
+        let file = state.lock_file("session-cleanup.lock")?;
+        nara_core::vfs::lock_file_exclusive_with_timeout(
+            &file,
+            std::time::Duration::from_secs(2),
+            || false,
+        )?;
+        Ok(Self { _file: file })
+    }
+
+    fn for_rebuild(dir: &Path) -> io::Result<Self> {
+        Self::for_state_child(
+            dir.parent()
+                .ok_or_else(|| io::Error::other("missing derived directory"))?,
+        )
+    }
+}
+
 fn plain_dir(path: &Path) -> io::Result<()> {
     if is_link_at(path)? || CanonicalPath::resolve_existing(path)?.as_path() != path {
         return Err(io::Error::other("unsafe rebuild directory"));
     }
     SafeDir::open_root(path).map(drop)
 }
-pub(super) fn root(project: &Path) -> io::Result<PathBuf> {
+fn root(project: &Path, _guard: &CleanupGuard) -> io::Result<PathBuf> {
     let mut path = CanonicalPath::resolve_existing(project)?.into_path_buf();
     for component in ProjectWorkspaceLayout::REBUILD_COMPONENTS {
         path.push(component);
@@ -34,7 +92,7 @@ fn generations(dir: &Path) -> io::Result<impl Iterator<Item = (u64, PathBuf)>> {
         (name == format!("gen-{n}")).then(|| (n, entry.path()))
     }))
 }
-pub(super) fn next(dir: &Path) -> io::Result<u64> {
+fn next(dir: &Path) -> io::Result<u64> {
     generations(dir)?
         .map(|(n, _)| n)
         .max()
@@ -58,7 +116,7 @@ fn hash(path: &Path) -> io::Result<String> {
     digest.update_reader(fs::File::open(path)?)?;
     Ok(digest.finalize().to_hex().to_string())
 }
-pub(super) struct Generation {
+pub(in crate::dev_session) struct Generation {
     pub path: PathBuf,
     pub digest: String,
     _lease: fs::File,
@@ -73,17 +131,31 @@ fn verified_copy(source: &Path, temp: &Path) -> io::Result<String> {
 }
 // The generation is exclusively reserved. Publish the executable last, and never
 // overwrite an existing generation even on filesystems where rename replaces files.
-pub(super) fn stage(dir: &Path, n: u64, source: &Path) -> io::Result<Generation> {
+pub(super) fn stage(
+    project: &Path,
+    minimum: u64,
+    source: &Path,
+) -> io::Result<(PathBuf, u64, Generation)> {
     let name = source
         .file_name()
         .ok_or_else(|| io::Error::other("missing executable name"))?;
-    plain_dir(dir)?;
+    let guard = CleanupGuard::acquire(project)?;
+    let dir = root(project, &guard)?;
+    let n = next(&dir)?.max(minimum);
     let slot = dir.join(format!("gen-{n}"));
     fs::create_dir(&slot)?;
-    let result = (|| {
+    let lease = (|| -> io::Result<_> {
         plain_dir(&slot)?;
         let lease = fs::File::create_new(slot.join(".active"))?;
         lease.try_lock()?;
+        Ok(lease)
+    })();
+    if lease.is_err() {
+        let _ = fs::remove_dir_all(&slot);
+    }
+    let lease = lease?;
+    drop(guard);
+    let result = (|| {
         let path = slot.join(name);
         let temp = slot.join(".binary.partial");
         let digest = verified_copy(source, &temp)?;
@@ -104,11 +176,18 @@ pub(super) fn stage(dir: &Path, n: u64, source: &Path) -> io::Result<Generation>
         })
     })();
     if result.is_err() {
-        remove(dir, n)
+        remove(&dir, n)
     }
-    result
+    result.map(|slot| (dir, n, slot))
 }
 pub(super) fn remove(dir: &Path, n: u64) {
+    let Ok(guard) = CleanupGuard::for_rebuild(dir) else {
+        return;
+    };
+    remove_locked(dir, n, &guard);
+}
+
+fn remove_locked(dir: &Path, n: u64, _guard: &CleanupGuard) {
     let path = dir.join(format!("gen-{n}"));
     if plain_dir(dir).is_err() || plain_dir(&path).is_err() {
         return;
@@ -128,9 +207,12 @@ pub(super) fn remove(dir: &Path, n: u64) {
     let _ = fs::remove_dir_all(path);
 }
 pub(super) fn prune(dir: &Path, previous: u64) {
+    let Ok(guard) = CleanupGuard::for_rebuild(dir) else {
+        return;
+    };
     if let Ok(entries) = generations(dir) {
         for (n, _) in entries.filter(|(n, _)| *n < previous).take(32) {
-            remove(dir, n);
+            remove_locked(dir, n, &guard);
         }
     }
 }
@@ -157,14 +239,41 @@ mod tests {
     use super::*;
 
     #[test]
+    fn concurrent_reservations_choose_distinct_leased_generations() {
+        let project = tempfile::tempdir().unwrap();
+        let source = project.path().join("game.bin");
+        fs::write(&source, b"game").unwrap();
+        let gate = std::sync::Barrier::new(2);
+        let reserve = || {
+            gate.wait();
+            stage(project.path(), 7, &source).unwrap()
+        };
+        let mut slots = std::thread::scope(|scope| {
+            let other = scope.spawn(reserve);
+            [reserve(), other.join().unwrap()]
+        });
+        slots.sort_by_key(|(_, n, _)| *n);
+        let _cleaner = CleanupGuard::acquire(project.path()).unwrap();
+        for ((root, n, slot), expected) in slots.iter().zip([7, 8]) {
+            assert_eq!(*n, expected);
+            assert_eq!(slot.path, root.join(format!("gen-{n}/game.bin")));
+            let probe = fs::File::open(slot.path.with_file_name(".active")).unwrap();
+            assert!(matches!(
+                probe.try_lock(),
+                Err(fs::TryLockError::WouldBlock)
+            ));
+        }
+    }
+
+    #[test]
     fn remove_and_prune_delete_entire_generation_directory_after_lease_drop() {
         let project = tempfile::tempdir().unwrap();
-        let rebuild_root = root(project.path()).unwrap();
         let source = project.path().join("dummy-game.bin");
         fs::write(&source, b"fake binary payload").unwrap();
 
-        let gen1 = stage(&rebuild_root, 1, &source).unwrap();
-        let gen2 = stage(&rebuild_root, 2, &source).unwrap();
+        let (rebuild_root, first, gen1) = stage(project.path(), 1, &source).unwrap();
+        let (_, second, gen2) = stage(project.path(), 1, &source).unwrap();
+        assert_eq!((first, second), (1, 2));
         let gen1_dir = rebuild_root.join("gen-1");
         let gen2_dir = rebuild_root.join("gen-2");
         assert!(gen1_dir.is_dir());

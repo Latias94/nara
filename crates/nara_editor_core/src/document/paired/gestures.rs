@@ -71,6 +71,7 @@ impl DocumentWorkspace {
         use crate::document::{RowSlot, SceneChangeSet, history::TilePatch, row_index};
         use nara_reflect::{ComponentTypeId, Schema};
         use nara_scene::components::TilemapSource;
+        self.poll_gizmo_lease()?;
         if indices.is_empty() || self.source_asset(document).is_some() {
             return Ok(false);
         }
@@ -298,7 +299,8 @@ impl DocumentWorkspace {
         if self.source_asset(document).is_some() {
             let mut staged = local.stage_edit();
             staged.cancel_gesture(gesture);
-            let projections = self.validate(&self.sources, &[(document, &staged)], None, true)?;
+            // Rollback restores the previously admitted cut, without changing history.
+            let projections = self.validate(&self.sources, &[(document, &staged)], None, false)?;
             self.publish([(document, staged)], projections);
         } else {
             self.session_mut(document)?.cancel_gesture(gesture);
@@ -315,15 +317,14 @@ impl DocumentWorkspace {
 
     /// Cancels an abandoned gesture and restores every open projection affected by its preview.
     pub fn poll_gizmo_lease(&mut self) -> Result<bool, EditorError> {
-        let abandoned = self.sessions.iter().find_map(|(&document, session)| {
-            session
-                .abandoned_gesture()
-                .map(|gesture| (document, gesture))
-        });
-        match abandoned {
-            Some((document, gesture)) => self.cancel_gesture(document, &gesture),
-            None => Ok(false),
-        }
+        let Some((document, owner)) = self
+            .sessions
+            .iter()
+            .find_map(|(&id, session)| session.abandoned_gesture().map(|owner| (id, owner)))
+        else {
+            return Ok(false);
+        };
+        self.cancel_gesture(document, &owner)
     }
 
     pub(super) fn require_idle_for_edit(&mut self) -> Result<(), EditorError> {

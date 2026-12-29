@@ -200,6 +200,7 @@ impl TiledNavMesh3d {
             filter,
             None,
         )
+        .ok()
     }
 
     pub(crate) fn find_path_observed(
@@ -209,7 +210,11 @@ impl TiledNavMesh3d {
         max_snap_distance: f32,
         filter: &NavQueryFilter,
         mut watch: Option<&mut SearchWatch>,
-    ) -> Option<NavPath3d> {
+    ) -> crate::runtime::Search<NavPath3d> {
+        use hodox::SearchOutcome::{Invalidated, Unreachable};
+        if self.tiles.is_empty() {
+            return Err(hodox::SearchOutcome::Unknown);
+        }
         let start = start - self.source_to_local;
         let goal = goal - self.source_to_local;
         if let Some(watch) = &mut watch {
@@ -218,18 +223,30 @@ impl TiledNavMesh3d {
         }
         let a = self
             .runtime
-            .endpoint(to_h(start), max_snap_distance, filter)?;
+            .endpoint(to_h(start), max_snap_distance, filter)
+            .ok_or(Unreachable)?;
         let b = self
             .runtime
-            .endpoint(to_h(goal), max_snap_distance, filter)?;
+            .endpoint(to_h(goal), max_snap_distance, filter)
+            .ok_or(Unreachable)?;
         let view = self.runtime.world.view();
         let plan = |target| {
             self.runtime
                 .plan(a, to_h(goal), Some(target), filter, false)
         };
-        let output = plan(b).or_else(|| {
-            let tile = view.tile(b.key.tile)?;
-            for (&sheet, &face) in tile.sheets().iter().zip(tile.logical_faces()) {
+        let output = plan(b).or_else(|mut failure| {
+            let tile = view.tile(b.key.tile).ok_or(Invalidated)?;
+            // Tiled products use the static island. A second valid goal must
+            // overlap its exact XZ point. Keep the original face tie-break order.
+            let mut candidates = Vec::new();
+            let mut low = b.point;
+            let mut high = b.point;
+            low.y = f64::MIN;
+            high.y = f64::MAX;
+            tile.visit_candidates(low, high, |i| candidates.push(i as usize));
+            candidates.sort_unstable();
+            for index in candidates {
+                let (sheet, face) = (tile.sheets()[index], tile.logical_faces()[index]);
                 let mut other = b;
                 other.key.sheet = sheet;
                 other.key.face = face;
@@ -238,35 +255,42 @@ impl TiledNavMesh3d {
                         .query()
                         .validate_location(other, self.runtime.filter(filter))
                         .is_some()
-                    && let Some(result) = plan(other)
                 {
-                    return Some(result);
+                    match plan(other) {
+                        Ok(path) => return Ok(path),
+                        Err(Unreachable) => (),
+                        Err(evidence) => failure = evidence,
+                    }
                 }
             }
-            None
+            Err(failure)
         });
-        let Some((output, _)) = output else {
-            if let Some(watch) = watch {
-                for &coord in self.tiles.keys() {
-                    watch.visit(coord);
-                }
+        let (output, _) = output.inspect_err(|_| {
+            if let Some(watch) = &mut watch {
+                watch.reached = *self.failure_watch.get_or_init(|| {
+                    self.tiles
+                        .keys()
+                        .copied()
+                        .map(TileRange::around)
+                        .reduce(TileRange::union)
+                });
             }
-            return None;
-        };
+        })?;
         let mut path = NavPath3d::from_output(
             &self.runtime,
             output,
             self.source_to_local,
             self.identity.clone(),
             |id| self.off_mesh_link_revision(id),
-        )?;
+        )
+        .ok_or(Invalidated)?;
         let mut revisions = Vec::new();
         let mut faces = Vec::new();
         let mut landings = Vec::new();
         let mut seen = std::collections::BTreeSet::new();
         for key in path.corridor.surfaces() {
             let coord = NavTileCoord::from(key.tile);
-            let tile = self.tile(coord)?;
+            let tile = self.tile(coord).ok_or(Invalidated)?;
             if let Some(w) = &mut watch {
                 w.visit(coord);
             }
@@ -285,23 +309,17 @@ impl TiledNavMesh3d {
             faces.push((
                 FaceId {
                     tile: coord,
-                    triangle: view.tile(key.tile)?.resolve_face(key)?,
+                    triangle: view
+                        .tile(key.tile)
+                        .and_then(|t| t.resolve_face(key))
+                        .ok_or(Invalidated)?,
                 },
                 tile.publication,
             ));
         }
         path.set_tiles(revisions, TiledCorridor { faces, landings });
-        Some(path)
+        Ok(path)
     }
-    pub fn minimum_cost(&self, filter: &NavQueryFilter) -> f64 {
-        let costs = std::array::from_fn(|area| {
-            self.minimum_area_costs[area]
-                .first_key_value()
-                .map_or(f32::INFINITY, |(&bits, _)| f32::from_bits(bits))
-        });
-        filter.minimum_present_cost(&costs)
-    }
-
     #[must_use]
     pub fn reachability(
         &self,
@@ -309,12 +327,16 @@ impl TiledNavMesh3d {
         goal: Vec3,
         max_snap_distance: f32,
     ) -> NavReachability<NavPath3d> {
-        if self.tiles.is_empty() {
-            NavReachability::Unknown
-        } else {
-            self.find_path(start, goal, max_snap_distance)
-                .map_or(NavReachability::Unreachable, NavReachability::Reachable)
-        }
+        NavReachability::from_search(
+            self.find_path_observed(
+                start.as_dvec3(),
+                goal.as_dvec3(),
+                max_snap_distance,
+                &self.filter,
+                None,
+            )
+            .map(|p| (p, false)),
+        )
     }
 
     /// Traces XZ through the walkable triangles and their stitched seam intervals, starting
@@ -588,7 +610,7 @@ impl TiledNavMesh3d {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::{NavAreaId, NavMesh3dAsset, NavMeshTile3d};
+    use crate::{NavMesh3dAsset, NavMeshTile3d};
 
     #[cfg(feature = "rollback")]
     #[test]
@@ -666,36 +688,6 @@ mod tests {
             .is_none()
         );
     }
-
-    #[test]
-    fn minimum_cost_uses_only_resident_area_ids_including_filter_overrides() {
-        let mut grid = TiledNavMesh3d::default();
-        let first = NavTileCoord::new(0, 0);
-        let second = NavTileCoord::new(1, 0);
-        let inexpensive = NavAreaId(63);
-        let tile = |x, area| {
-            let origin = Vec3::X * x;
-            let mut costs = [4.0; 64];
-            costs[63] = 0.125;
-            NavMeshTile3d::new(
-                NavMesh3dAsset::new(
-                    vec![origin, origin + Vec3::X, origin + Vec3::Z],
-                    vec![[0, 1, 2]],
-                )
-                .unwrap()
-                .with_areas(vec![area], costs)
-                .unwrap(),
-            )
-        };
-        let mut filter = NavQueryFilter::default();
-        filter.set_area_cost(inexpensive, 0.25).unwrap();
-        grid.insert_tile(first, tile(0.0, NavAreaId(0))).unwrap();
-        assert_eq!(grid.minimum_cost(&filter), 4.0);
-        grid.insert_tile(second, tile(16.0, inexpensive)).unwrap();
-        assert_eq!(grid.minimum_cost(&filter), 0.25);
-        grid.remove_tile(second).unwrap();
-        assert_eq!(grid.minimum_cost(&filter), 4.0);
-    }
 }
 #[cfg(feature = "rollback")]
 mod portable {
@@ -706,7 +698,7 @@ mod portable {
     record!(Projection, position, face);
     impl Wire for TiledCorridor {
         fn write(&self, w: &mut Writer) -> Result<()> {
-            w.put(&self.faces.len())?;
+            w.count::<(FaceId, u64)>(self.faces.len())?;
             for (f, p) in &self.faces {
                 w.put(f)?;
                 w.publication(*p)?;

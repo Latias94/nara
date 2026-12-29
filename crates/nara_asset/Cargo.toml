@@ -51,6 +51,6 @@ image-import-raster = ["image-import", "nara_asset_formats/image-import-raster",
 hdr-import = ["image-import", "nara_asset_formats/hdr-import", "nara_asset_authoring?/hdr-import"]
 mip-bake = ["nara_asset_formats/mip-bake", "nara_asset_authoring?/mip-bake"]
 runtime = ["dep:nara_app", "dep:nara_ecs", "nara_asset_core/runtime", "nara_asset_formats/runtime", "nara_asset_npak?/runtime", "nara_asset_authoring?/runtime"]
-reflect = ["nara_asset_core/reflect", "nara_asset_formats/reflect"]
+reflect = ["nara_asset_formats/reflect"]
 serde = ["nara_asset_core/serde", "nara_asset_formats/serde"]
 tasks = ["runtime", "nara_app/tasks"]

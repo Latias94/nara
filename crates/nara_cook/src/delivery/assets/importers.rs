@@ -28,6 +28,113 @@ mod material3d;
 mod tabular;
 mod video;
 
+/// Capture provenance while the actual adapter is available. An ID alone cannot
+/// distinguish a host override from a stock adapter in another feature profile.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+pub(in crate::delivery) enum ImportOrigin {
+    Builtin,
+    External,
+    Host,
+}
+
+pub(in crate::delivery) fn is_stock(
+    adapter: &dyn nara_asset::AssetImporter,
+) -> Result<bool, ImportError> {
+    Ok(crate::delivery::stock_importers()?
+        .get(adapter.id())
+        .is_some_and(|stock| {
+            stock.type_id() == adapter.type_id() && stock.version() == adapter.version()
+        }))
+}
+
+impl ImportOrigin {
+    pub(in crate::delivery) fn capture(
+        adapter: &dyn nara_asset::AssetImporter,
+        tools: &crate::external_importer::ToolRun,
+    ) -> Result<Self, ImportError> {
+        Ok(if tools.ids.contains(adapter.id()) {
+            Self::External
+        } else if is_stock(adapter)? {
+            Self::Builtin
+        } else {
+            Self::Host
+        })
+    }
+}
+
+#[derive(Debug, thiserror::Error)]
+pub(in crate::delivery) enum ImportMismatch {
+    #[error("built-in importer '{0}' is unavailable")]
+    Disabled(String),
+    #[error("{0:?} importer '{1}' version changed")]
+    Changed(ImportOrigin, String),
+    #[error("missing {0:?} importer '{1}'")]
+    Missing(ImportOrigin, String),
+    #[error("importer registry failed: {0}")]
+    Registry(#[from] ImportError),
+}
+
+pub(in crate::delivery) fn verify_importer(
+    origin: ImportOrigin,
+    id: &str,
+    version: &str,
+    tool: Option<&crate::external_importer::ExternalImporterFingerprint>,
+    inspection: Option<&crate::source::Inspection>,
+) -> Result<(), ImportMismatch> {
+    let missing = || ImportMismatch::Missing(origin, id.into());
+    let registered = inspection.and_then(|index| index.importers.get(id));
+    if let Some(adapter) = registered
+        && origin != ImportOrigin::External
+        && !is_stock(adapter)?
+    {
+        return if origin == ImportOrigin::Host && version == adapter.version() {
+            Ok(())
+        } else {
+            Err(ImportMismatch::Changed(origin, id.into()))
+        };
+    }
+    let current = match origin {
+        ImportOrigin::Builtin => {
+            let Some(adapter) = crate::delivery::stock_importers()?.get(id) else {
+                return Err(
+                    if nara_asset::authoring_importer_primary_kind(id).is_some() {
+                        ImportMismatch::Disabled(id.into())
+                    } else {
+                        missing()
+                    },
+                );
+            };
+            adapter.version()
+        }
+        ImportOrigin::External => {
+            let fingerprint = &tool.ok_or_else(missing)?.cache_fingerprint;
+            match registered {
+                Some(adapter) if adapter.version() != fingerprint => {
+                    return Err(ImportMismatch::Changed(origin, id.into()));
+                }
+                None if inspection.is_some_and(|index| !index.metadata_only) => {
+                    return Err(missing());
+                }
+                _ => {}
+            }
+            fingerprint
+        }
+        ImportOrigin::Host => {
+            // Offline archive readers have no host registry. Only a supplied override
+            // can attest a host version. Never substitute a same-ID stock adapter.
+            return if version.is_empty() {
+                Err(missing())
+            } else {
+                Ok(())
+            };
+        }
+    };
+    if version != current {
+        return Err(ImportMismatch::Changed(origin, id.into()));
+    }
+    Ok(())
+}
+
 pub(in crate::delivery) fn registry() -> Result<ImporterRegistry, ImportError> {
     let mut importers = ImporterRegistry::new();
     #[cfg(all(not(target_family = "wasm"), feature = "ai"))]
@@ -212,6 +319,32 @@ fn register(
 
 fn utf8(bytes: &[u8]) -> Result<&str, ImportError> {
     str::from_utf8(bytes).map_err(ImportError::adapter)
+}
+
+#[test]
+fn independent_registrations_match_by_implementation_and_version_only() {
+    let independent = registry().unwrap();
+    let tools = crate::external_importer::ToolRun::default();
+    for id in [
+        nara_asset::RAW_IMPORTER,
+        #[cfg(feature = "ai")]
+        nara_asset::AI_IMPORTER,
+        #[cfg(feature = "baozi-importer")]
+        nara_asset::MODEL_IMPORTER,
+    ] {
+        let adapter = independent.get(id).unwrap();
+        assert_eq!(
+            ImportOrigin::capture(adapter, &tools).unwrap(),
+            ImportOrigin::Builtin
+        );
+        let mut host = ImporterRegistry::new();
+        host.register_adapter(id, adapter.version(), |_, _| unreachable!())
+            .unwrap();
+        assert_eq!(
+            ImportOrigin::capture(host.get(id).unwrap(), &tools).unwrap(),
+            ImportOrigin::Host
+        );
+    }
 }
 
 #[cfg(all(test, feature = "2d", not(feature = "3d")))]

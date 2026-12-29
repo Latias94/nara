@@ -60,7 +60,8 @@ impl NavMesh2dQuery {
             id,
             LinkDeclaration::new(spec, endpoints.map(|point| point - self.origin_translation)),
         );
-        self.motion_changed(id);
+        self.bump();
+        self.reindex();
         Ok(id)
     }
 
@@ -70,34 +71,24 @@ impl NavMesh2dQuery {
         }
         self.motions.remove(&id);
         self.policies.remove(&id);
-        self.motion_changed(id);
+        self.bump();
+        self.reindex();
         true
     }
 
     fn move_links(
-        &self,
+        &mut self,
         changes: &crate::traversal::MotionChanges<DVec2>,
-    ) -> std::collections::BTreeSet<OffMeshLinkId> {
-        let mut moved = std::collections::BTreeSet::new();
-        for &(id, points) in changes {
-            if let Some(endpoints) = points
-                && let Some(mesh) = self.mesh.as_ref()
-                && mesh
-                    .resolve_link(
-                        self.declarations[&id].spec,
-                        endpoints.map(|point| point + self.origin_translation),
-                    )
-                    .is_ok_and(|link| link.start.position != link.end.position)
-            {
-                moved.insert(id);
-            }
-        }
-        moved
+    ) -> Option<std::collections::BTreeSet<OffMeshLinkId>> {
+        self.reindex_batch(changes)
+    }
+
+    fn motions_published(&mut self, _: &crate::traversal::MotionChanges<DVec2>) {
+        self.bump();
     }
 
     fn motion_changed(&mut self, _: OffMeshLinkId) {
         self.bump();
-        self.reindex();
     }
 
     pub(super) fn link_current(&self, m: &NavPathLink2d) -> bool {
@@ -213,11 +204,11 @@ impl NavMesh2dQuery {
     pub(super) fn incident_links(
         &self,
         filter: &NavQueryFilter,
-    ) -> Option<crate::runtime::Runtime<hodox::verim::DVec2>> {
+    ) -> crate::runtime::Search<Option<crate::runtime::Runtime<hodox::verim::DVec2>>> {
         if filter.area_mask == crate::NavAreaMask::ALL {
-            return None;
+            return Ok(None);
         }
-        let mesh = self.mesh()?;
+        let mesh = self.mesh().ok_or(hodox::SearchOutcome::Unknown)?;
         let mut fork = None;
         for (&id, link) in self.links.iter() {
             let mut changed = false;
@@ -246,48 +237,76 @@ impl NavMesh2dQuery {
                 tx.upsert_link(
                     runtime.ids[&id],
                     desc(link.declaration, points),
-                    self.off_mesh_link_policy(id)?.into(),
+                    crate::traversal::effective_policy(
+                        self.off_mesh_link_policy(id)
+                            .ok_or(hodox::SearchOutcome::Invalidated)?,
+                        self.motions.get(&id).is_none_or(|m| m.ready),
+                    )
+                    .into(),
                 );
             }
         }
-        let (mut fork, tx) = fork?;
-        fork.world.commit(tx).ok()?;
-        Some(fork)
+        let Some((mut fork, tx)) = fork else {
+            return Ok(None);
+        };
+        fork.world
+            .commit(tx)
+            .map_err(|_| hodox::SearchOutcome::Invalidated)?;
+        Ok(Some(fork))
     }
     pub(super) fn reindex(&mut self) {
+        self.reindex_batch(&[]);
+    }
+
+    pub(super) fn reindex_batch(
+        &mut self,
+        changes: &crate::traversal::MotionChanges<DVec2>,
+    ) -> Option<std::collections::BTreeSet<OffMeshLinkId>> {
+        let pending: BTreeMap<_, _> = changes.iter().copied().collect();
+        let mut moved = std::collections::BTreeSet::new();
         let mut links = BTreeMap::new();
         let mut tx = self.runtime.tx();
         let mut dirty = false;
         if let Some(mesh) = self.mesh().filter(|_| !self.declarations.is_empty()) {
             let mut budget = LinkBudget::default();
-            for (&id, &declaration) in &self.declarations {
+            let mut unavailable = Vec::new();
+            // Reserve stationary registrations first. Pending anchors can swap docks.
+            for (&id, &declaration) in self
+                .declarations
+                .iter()
+                .filter(|(id, _)| !pending.contains_key(id))
+                .chain(pending.keys().map(|id| (id, &self.declarations[id])))
+            {
                 let spec = declaration.spec;
-                let endpoints = self
-                    .motions
-                    .get(&id)
-                    .filter(|motion| motion.ready)
-                    .and_then(|motion| motion.last)
-                    .unwrap_or(declaration.source_endpoints)
-                    .map(|point| point + self.origin_translation);
+                let motion = self.motions.get(&id);
+                let sample = pending.get(&id);
+                let ready = sample.map_or_else(|| motion.is_none_or(|m| m.ready), Option::is_some);
+                let last = sample
+                    .copied()
+                    .flatten()
+                    .or_else(|| motion.and_then(|m| m.published));
+                let source = last.unwrap_or(declaration.source_endpoints);
+                let endpoints = source.map(|point| point + self.origin_translation);
                 let Some(&key) = self.runtime.ids.get(&id) else {
                     continue;
                 };
-                let resolved = self
-                    .resolve_live(mesh, spec, endpoints)
-                    .ok()
+                let resolved = ready
+                    .then(|| self.resolve_live(mesh, spec, endpoints).ok())
+                    .flatten()
+                    .filter(|link| link.start.position != link.end.position)
                     .filter(|link| budget.insert(link.key(), link.incident_faces()).is_ok());
-                let ready = self.motions.get(&id).is_none_or(|m| m.ready);
-                let policy = if ready && resolved.is_some() {
-                    self.off_mesh_link_policy(id).unwrap()
-                } else {
-                    OffMeshLinkPolicy::Closed
-                };
+                let admitted = resolved.is_some();
+                if !admitted && (!ready || sample.is_some()) {
+                    unavailable.push(id);
+                }
+                if admitted && sample.is_some() {
+                    moved.insert(id);
+                }
+                let policy =
+                    crate::traversal::effective_policy(self.off_mesh_link_policy(id)?, admitted);
                 let view = self.view();
-                if resolved.is_some()
-                    && ready
-                    && self.motions.get(&id).is_some_and(|m| m.last.is_some())
-                {
-                    let d = desc(spec, endpoints.map(|p| p - self.origin_translation));
+                if last.is_some() && (admitted || (!ready && sample.is_none())) {
+                    let d = desc(spec, source);
                     if view.link(key).is_none_or(|l| l.desc != d) {
                         let anchor = |point| hodox::LinkAnchor2d::IslandLocal {
                             island: hodox::identity::IslandId(0),
@@ -301,6 +320,10 @@ impl NavMesh2dQuery {
                             .max_snap_distance(d.max_snap_distance);
                         tx.upsert_anchored_link(key, anchored, policy.into());
                         dirty = true;
+                        if let Some(link) = resolved {
+                            links.insert(id, link);
+                        }
+                        continue;
                     }
                 }
                 if view.policy(key) != Some(policy.into()) {
@@ -310,11 +333,29 @@ impl NavMesh2dQuery {
                 let Some(link) = resolved else { continue };
                 links.insert(id, link);
             }
+            // Riders can still resolve a platform between docks. Keep a closed
+            // registration at the last published dock, independently of readiness.
+            unavailable.sort_unstable();
+            for id in unavailable {
+                let declaration = self.declarations[&id];
+                let endpoints = self
+                    .motions
+                    .get(&id)
+                    .and_then(|m| m.published)
+                    .unwrap_or(declaration.source_endpoints)
+                    .map(|p| p + self.origin_translation);
+                if let Ok(link) = self.resolve_live(mesh, declaration.spec, endpoints)
+                    && budget.insert(link.key(), link.incident_faces()).is_ok()
+                {
+                    links.insert(id, link);
+                }
+            }
         }
-        if dirty && self.runtime.commit(tx).is_err() {
-            return;
+        if dirty {
+            self.runtime.commit(tx).ok()?;
         }
         self.links = Arc::new(links);
+        Some(moved)
     }
 
     // Match unchanged authored declarations exactly. Preserve runtime registrations
@@ -323,26 +364,48 @@ impl NavMesh2dQuery {
         let mut fresh = std::mem::take(&mut self.declarations);
         let base = self.mesh.as_ref().unwrap();
 
+        let key = |d: &LinkDeclaration| {
+            let spec = d.spec;
+            let [a, b] = d.source_endpoints.map(|v| v.to_array());
+            let snap = spec.max_snap_distance;
+            (
+                crate::asset::LinkKey::new(
+                    [(0, a), (1, b)],
+                    spec.bidirectional,
+                    spec.cost_multiplier,
+                    spec.area,
+                    spec.tag,
+                ),
+                if snap == 0. { 0 } else { snap.to_bits() },
+            )
+        };
+        let matches =
+            crate::traversal::remap_authored(&old.declarations, &fresh, &mut self.motions, key);
+        let authored = old
+            .mesh
+            .iter()
+            .flat_map(|mesh| mesh.resolved_links())
+            .map(|link| {
+                key(&LinkDeclaration::new(
+                    link.declaration,
+                    link.endpoints.map(|p| p - old.origin_translation),
+                ))
+            })
+            .collect::<std::collections::HashSet<_>>();
         for (&id, &declaration) in &old.declarations {
-            if let Some((&other, _)) = fresh.iter().find(|(_, value)| **value == declaration) {
+            if let Some(&other) = matches.get(&id) {
                 fresh.remove(&other);
                 let key = self.runtime.ids.remove(&other).unwrap();
                 self.runtime.ids.insert(id, key);
-            } else if old.mesh.as_ref().is_some_and(|asset| {
-                asset.resolved_links().iter().any(|link| {
-                    LinkDeclaration::new(
-                        link.declaration,
-                        link.endpoints.map(|point| point - old.origin_translation),
-                    ) == declaration
-                })
-            }) || base
-                .resolve_link(
-                    declaration.spec,
-                    declaration
-                        .source_endpoints
-                        .map(|point| point + self.origin_translation),
-                )
-                .is_err()
+            } else if authored.contains(&key(&declaration))
+                || base
+                    .resolve_link(
+                        declaration.spec,
+                        declaration
+                            .source_endpoints
+                            .map(|point| point + self.origin_translation),
+                    )
+                    .is_err()
             {
                 continue;
             }
@@ -362,7 +425,14 @@ impl NavMesh2dQuery {
             }
             self.declarations.insert(id, declaration);
             if let Some(&motion) = old.motions.get(&id) {
+                let motion = if matches.contains_key(&id) {
+                    motion.reloaded(self.motions.get(&id))
+                } else {
+                    motion
+                };
                 self.motions.insert(id, motion);
+            } else if let Some(motion) = self.motions.get_mut(&id) {
+                motion.revision += 1;
             }
             if let Some(&policy) = old.policies.get(&id) {
                 self.policies.insert(id, policy);

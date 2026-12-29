@@ -144,44 +144,52 @@ pub fn resolve_probe_target(project: &Path, path: &str, assets_dir: Option<&str>
     direct
 }
 
-/// Returns `true` when the filename matches any media/animation format handled by the
-/// isolated probe worker (including formats like `.jpg`/`.jpeg`/`.webp` that do not have
-/// built-in Cook importers yet).
+/// Whether the isolated probe has a handler for this source format.
 pub fn is_probable_media_path(path: &str) -> bool {
-    if matches!(
-        detect_kind(path).as_str(),
-        nara_asset_core::SHADER_GRAPH_IMPORTER | nara_asset_core::VFX_GRAPH_IMPORTER
-    ) {
-        return true;
+    capability(classify_authoring_filename(path)).is_some()
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum ProbeCapability {
+    Graph,
+    Image,
+    Audio,
+    Gltf { binary: bool },
+    Mesh(&'static str),
+    Animation(AnimationSource),
+}
+
+// An importer can own several formats with different levels of probe support.
+fn capability(classification: Option<SuffixClassification<'static>>) -> Option<ProbeCapability> {
+    use ProbeCapability as Probe;
+    use nara_asset_core as asset;
+    match classification? {
+        SuffixClassification::UnsupportedDiscovery { suffix: "ktx2" } => Some(Probe::Image),
+        SuffixClassification::Importer {
+            importer,
+            suffix,
+            primary_kind: Some(_),
+        } => match importer {
+            asset::SHADER_GRAPH_IMPORTER | asset::VFX_GRAPH_IMPORTER => Some(Probe::Graph),
+            asset::IMAGE_IMPORTER | asset::HDR_IMAGE_IMPORTER => Some(Probe::Image),
+            asset::AUDIO_IMPORTER => Some(Probe::Audio),
+            asset::MODEL_IMPORTER => match suffix {
+                "glb" | "gltf" => Some(Probe::Gltf {
+                    binary: suffix == "glb",
+                }),
+                "obj" | "ply" | "stl" => Some(Probe::Mesh(suffix)),
+                _ => None,
+            },
+            asset::SPRITE_ANIMATION_IMPORTER | asset::ASEPRITE_IMPORTER => {
+                Some(Probe::Animation(AnimationSource::Sprite(suffix)))
+            }
+            asset::PROPERTY_ANIMATION_IMPORTER
+            | asset::ANIMATION_GRAPH_IMPORTER
+            | asset::TIMELINE_IMPORTER => Some(Probe::Animation(AnimationSource::Property(suffix))),
+            _ => None,
+        },
+        _ => None,
     }
-    let lower = path.to_ascii_lowercase();
-    for suffix in [
-        ".flipbook.ron",
-        ".aseprite.json",
-        ".animgraph.ron",
-        ".anim.ron",
-        ".timeline.ron",
-        ".glb",
-        ".gltf",
-        ".obj",
-        ".ply",
-        ".stl",
-        ".png",
-        ".ktx2",
-        ".jpg",
-        ".jpeg",
-        ".webp",
-        ".hdr",
-        ".exr",
-        ".wav",
-        ".ogg",
-        ".opus",
-    ] {
-        if lower.ends_with(suffix) {
-            return true;
-        }
-    }
-    false
 }
 
 /// Resolves the probe worker executable (`explicit` -> `NARA_PROBE_BIN` -> sibling `nara`).
@@ -498,7 +506,9 @@ fn invalid_root(mut report: ProbeReport) -> ProbeReport {
 /// Layered header-first untrusted asset probe (safe to call in-process for tests or inside worker).
 pub fn probe_asset_in_process(request: &ProbeRequest) -> ProbeReport {
     let target = resolve_target_path(request);
-    let kind = detect_kind(&request.path);
+    let classification = classify_authoring_filename(&request.path);
+    let handler = capability(classification);
+    let kind = detect_kind(&request.path, classification);
     let mut report = empty_report(&request.path, &kind);
 
     if request.protocol_version != PROBE_PROTOCOL_VERSION {
@@ -574,10 +584,7 @@ pub fn probe_asset_in_process(request: &ProbeRequest) -> ProbeReport {
     }
 
     #[cfg(feature = "delivery")]
-    if matches!(
-        report.detected_kind.as_str(),
-        nara_asset_core::SHADER_GRAPH_IMPORTER | nara_asset_core::VFX_GRAPH_IMPORTER
-    ) {
+    if handler == Some(ProbeCapability::Graph) {
         use nara_cook::graphs;
         // The isolated worker never opens companions outside the single-file request.
         match read_prefix(&target, graphs::SOURCE_LIMIT + 1) {
@@ -614,37 +621,20 @@ pub fn probe_asset_in_process(request: &ProbeRequest) -> ProbeReport {
         }
         return report;
     }
-    let lower = request.path.to_ascii_lowercase();
-    if lower.ends_with(".png")
-        || lower.ends_with(".ktx2")
-        || lower.ends_with(".jpg")
-        || lower.ends_with(".jpeg")
-        || lower.ends_with(".webp")
-        || lower.ends_with(".hdr")
-        || lower.ends_with(".exr")
-    {
-        return probe_image(&target, &request.limits, report);
+    match handler {
+        Some(ProbeCapability::Image) => probe_image(&target, &request.limits, report),
+        Some(ProbeCapability::Audio) => probe_audio(&target, report),
+        Some(ProbeCapability::Gltf { binary }) => {
+            probe_gltf_or_glb(&target, request, root, binary, report)
+        }
+        Some(ProbeCapability::Mesh(format)) => {
+            probe_mesh_container(&target, format, &request.limits, report)
+        }
+        Some(ProbeCapability::Animation(source)) => {
+            probe_animation(&target, &request.limits, report, source)
+        }
+        Some(ProbeCapability::Graph) | None => report,
     }
-    if lower.ends_with(".wav") || lower.ends_with(".ogg") || lower.ends_with(".opus") {
-        return probe_audio(&target, report);
-    }
-    if lower.ends_with(".glb") || lower.ends_with(".gltf") {
-        return probe_gltf_or_glb(&target, request, root, report);
-    }
-    if lower.ends_with(".obj") || lower.ends_with(".ply") || lower.ends_with(".stl") {
-        return probe_mesh_container(&target, &lower, &request.limits, report);
-    }
-    if lower.ends_with(".flipbook.ron") || lower.ends_with(".aseprite.json") {
-        return probe_sprite_anim(&target, &lower, &request.limits, report);
-    }
-    if lower.ends_with(".animgraph.ron")
-        || lower.ends_with(".anim.ron")
-        || lower.ends_with(".timeline.ron")
-    {
-        return probe_animation_ron(&target, &lower, &request.limits, report);
-    }
-
-    report
 }
 
 fn resolve_target_path(request: &ProbeRequest) -> PathBuf {
@@ -658,8 +648,8 @@ fn resolve_target_path(request: &ProbeRequest) -> PathBuf {
     }
 }
 
-fn detect_kind(path: &str) -> String {
-    if let Some(classification) = classify_authoring_filename(path) {
+fn detect_kind(path: &str, classification: Option<SuffixClassification<'_>>) -> String {
+    if let Some(classification) = classification {
         return match classification {
             SuffixClassification::Importer { importer, .. } => importer.to_owned(),
             SuffixClassification::RequiresExplicitMeta { suffix, .. } => {
@@ -758,8 +748,7 @@ fn probe_image(path: &Path, limits: &ProbeLimits, mut report: ProbeReport) -> Pr
     let is_hdr = matches!(
         parsed.as_ref().map(|facts| facts.format.as_str()),
         Some("hdr" | "exr")
-    ) || report.path.to_ascii_lowercase().ends_with(".hdr")
-        || report.path.to_ascii_lowercase().ends_with(".exr");
+    ) || report.detected_kind == nara_asset_core::HDR_IMAGE_IMPORTER;
     let image_byte_cap = if is_hdr && limits.max_image_bytes == ProbeLimits::DEFAULT.max_image_bytes
     {
         limits.max_main_file_bytes
@@ -1267,10 +1256,10 @@ fn probe_gltf_or_glb(
     path: &Path,
     request: &ProbeRequest,
     root: Option<CanonicalPath>,
+    is_glb: bool,
     mut report: ProbeReport,
 ) -> ProbeReport {
     let limits = &request.limits;
-    let is_glb = request.path.to_ascii_lowercase().ends_with(".glb");
     let mut container = None;
     let json_bytes = if is_glb {
         let mut file = match File::open(path) {
@@ -1957,17 +1946,10 @@ fn vec3_from_json(value: Option<&Value>) -> Option<[f32; 3]> {
 
 fn probe_mesh_container(
     path: &Path,
-    lower: &str,
+    format: &str,
     limits: &ProbeLimits,
     mut report: ProbeReport,
 ) -> ProbeReport {
-    let format = if lower.ends_with(".obj") {
-        "obj"
-    } else if lower.ends_with(".ply") {
-        "ply"
-    } else {
-        "stl"
-    };
     let mut facts = ProbeModelFacts {
         format: format.into(),
         gltf_version: None,
@@ -2016,20 +1998,30 @@ fn probe_mesh_container(
     report
 }
 
-fn probe_sprite_anim(
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum AnimationSource {
+    Sprite(&'static str),
+    Property(&'static str),
+}
+
+fn probe_animation(
     path: &Path,
-    lower: &str,
     limits: &ProbeLimits,
     mut report: ProbeReport,
+    source: AnimationSource,
 ) -> ProbeReport {
-    let bytes = match read_prefix(path, limits.max_gltf_json_bytes + 1) {
+    let (label, too_large) = match source {
+        AnimationSource::Sprite(_) => ("sprite animation", "Sprite animation metadata exceeds cap"),
+        AnimationSource::Property(_) => ("animation asset", "Animation authoring file exceeds cap"),
+    };
+    let bytes = match read_prefix(path, limits.max_gltf_json_bytes.saturating_add(1)) {
         Ok(b) => b,
         Err(error) => {
             report.status = ProbeStatus::Error;
             report.diagnostics.push(diag(
                 "nara.probe.read_error",
                 "error",
-                format!("Failed to read sprite animation: {error}"),
+                format!("Failed to read {label}: {error}"),
                 Some(&report.path),
             ));
             return report;
@@ -2041,11 +2033,23 @@ fn probe_sprite_anim(
             ProbeLimitKind::GltfJsonBytes,
             limits.max_gltf_json_bytes as u64,
             Some(bytes.len() as u64),
-            "Sprite animation metadata exceeds cap".into(),
+            too_large.into(),
         );
     }
-    if lower.ends_with(".aseprite.json") {
-        if let Err(depth) = check_json_depth(&bytes, limits.max_gltf_json_depth) {
+    match source {
+        AnimationSource::Sprite(format) => probe_sprite_anim(&bytes, format, limits, report),
+        AnimationSource::Property(format) => probe_animation_ron(&bytes, format, report),
+    }
+}
+
+fn probe_sprite_anim(
+    bytes: &[u8],
+    format: &str,
+    limits: &ProbeLimits,
+    mut report: ProbeReport,
+) -> ProbeReport {
+    if format == "aseprite.json" {
+        if let Err(depth) = check_json_depth(bytes, limits.max_gltf_json_depth) {
             return fail_limit(
                 report,
                 ProbeLimitKind::GltfJsonDepth,
@@ -2054,7 +2058,7 @@ fn probe_sprite_anim(
                 format!("Aseprite JSON nesting depth ({depth}) exceeds cap"),
             );
         }
-        let doc: Value = match serde_json::from_slice(&bytes) {
+        let doc: Value = match serde_json::from_slice(bytes) {
             Ok(v) => v,
             Err(error) => {
                 report.status = ProbeStatus::InvalidInput;
@@ -2094,7 +2098,7 @@ fn probe_sprite_anim(
             sheet_image,
         });
     } else {
-        let text = String::from_utf8_lossy(&bytes);
+        let text = String::from_utf8_lossy(bytes);
         let frame_count = text
             .matches("duration")
             .count()
@@ -2110,35 +2114,8 @@ fn probe_sprite_anim(
     report
 }
 
-fn probe_animation_ron(
-    path: &Path,
-    lower: &str,
-    limits: &ProbeLimits,
-    mut report: ProbeReport,
-) -> ProbeReport {
-    let bytes = match read_prefix(path, limits.max_gltf_json_bytes + 1) {
-        Ok(b) => b,
-        Err(error) => {
-            report.status = ProbeStatus::Error;
-            report.diagnostics.push(diag(
-                "nara.probe.read_error",
-                "error",
-                format!("Failed to read animation asset: {error}"),
-                Some(&report.path),
-            ));
-            return report;
-        }
-    };
-    if bytes.len() > limits.max_gltf_json_bytes {
-        return fail_limit(
-            report,
-            ProbeLimitKind::GltfJsonBytes,
-            limits.max_gltf_json_bytes as u64,
-            Some(bytes.len() as u64),
-            "Animation authoring file exceeds cap".into(),
-        );
-    }
-    let Ok(text) = std::str::from_utf8(&bytes) else {
+fn probe_animation_ron(bytes: &[u8], format: &str, mut report: ProbeReport) -> ProbeReport {
+    let Ok(text) = std::str::from_utf8(bytes) else {
         report.status = ProbeStatus::InvalidInput;
         report.diagnostics.push(diag(
             "nara.probe.invalid_utf8",
@@ -2150,20 +2127,17 @@ fn probe_animation_ron(
     };
     let mut summary = BTreeMap::new();
     summary.insert("lines".into(), text.lines().count());
-    let format = if lower.ends_with(".animgraph.ron") {
+    if format == "animgraph.ron" {
         summary.insert("states_approx".into(), text.matches("state").count());
         summary.insert(
             "transitions_approx".into(),
             text.matches("transition").count(),
         );
-        "animgraph.ron"
-    } else if lower.ends_with(".timeline.ron") {
+    } else if format == "timeline.ron" {
         summary.insert("tracks_approx".into(), text.matches("track").count());
-        "timeline.ron"
     } else {
         summary.insert("tracks_approx".into(), text.matches("keyframes").count());
-        "anim.ron"
-    };
+    }
     report.animation = Some(ProbeAnimationFacts {
         format: format.into(),
         summary,
@@ -2175,6 +2149,54 @@ fn probe_animation_ron(
 mod tests {
     use super::*;
     use serde_json::json;
+
+    #[test]
+    fn probe_capabilities_distinguish_shared_importers_and_external_formats() {
+        use ProbeCapability as Probe;
+        for (path, expected) in [
+            ("hero.VRM", None),
+            ("hero.OBJ", Some(Probe::Mesh("obj"))),
+            ("hero.GLB", Some(Probe::Gltf { binary: true })),
+            ("hero.gltf", Some(Probe::Gltf { binary: false })),
+            ("image.KTX2", Some(Probe::Image)),
+            ("lib.wgsl", None),
+            ("lib.wesl", None),
+            ("a.shadergraph.ron", Some(Probe::Graph)),
+            ("a.csv", None),
+        ] {
+            assert_eq!(
+                capability(classify_authoring_filename(path)),
+                expected,
+                "{path}"
+            );
+            assert_eq!(is_probable_media_path(path), expected.is_some(), "{path}");
+        }
+    }
+
+    #[test]
+    fn animation_probes_accept_the_exact_byte_limit_and_report_the_first_excess_byte() {
+        let dir = tempfile::tempdir().unwrap();
+        for name in ["walk.flipbook.ron", "walk.anim.ron"] {
+            let path = dir.path().join(name);
+            let request = ProbeRequest {
+                protocol_version: PROBE_PROTOCOL_VERSION,
+                path: path.to_string_lossy().into_owned(),
+                project_root: Some(dir.path().to_string_lossy().into_owned()),
+                limits: ProbeLimits {
+                    max_gltf_json_bytes: 2,
+                    ..ProbeLimits::DEFAULT
+                },
+            };
+            fs::write(&path, b"()").unwrap();
+            assert_eq!(probe_asset_in_process(&request).status, ProbeStatus::Ok);
+            fs::write(&path, b"() ").unwrap();
+            let report = probe_asset_in_process(&request);
+            assert_eq!(report.status, ProbeStatus::ResourceLimit);
+            let breach = report.limit_breach.unwrap();
+            assert_eq!(breach.kind, ProbeLimitKind::GltfJsonBytes);
+            assert_eq!((breach.limit, breach.observed), (2, Some(3)));
+        }
+    }
 
     #[test]
     fn png_decompression_bomb_header_is_rejected_before_decode() {

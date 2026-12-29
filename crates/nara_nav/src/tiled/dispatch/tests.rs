@@ -76,6 +76,11 @@ fn completed_async_products_enter_the_world_only_at_the_fixed_barrier() {
     let p = Vec3::new(2., 0., 3.);
     assert_eq!(grid.find_nearest_point(p, 0.), Some(p));
     assert_eq!(grid.publications().len(), count);
+    #[cfg(feature = "rollback")]
+    assert_eq!(
+        super::super::rollback::admit(Some(&grid), None, false),
+        Err(crate::rollback::BakeCheckpointError::Unsettled)
+    );
     grid.runtime.history.tick = 5;
     grid.publish_completed(&mut stats);
     assert_eq!(grid.find_nearest_point(p, 1.), Some(p + Vec3::Y));
@@ -645,4 +650,190 @@ fn sustained_nearby_requests_yield_to_an_older_distant_tile() {
         }
     }
     assert!(grid.dirty.desired_generation(distant).is_none());
+}
+
+#[test]
+fn every_rebake_inherits_the_partition_owner_before_the_first_obstacle() {
+    let owner = hodox::TileOwner {
+        region: 5,
+        instance: 2,
+        generation: 7,
+    };
+    for mode in 0..3 {
+        let mut grid = TiledNavMesh3d::default().with_baker(ShapeBake(1.));
+        grid.prepare_batch([(WEST, tile(WEST, 0.))], owner).unwrap();
+        grid.decide_batch(true).unwrap();
+        let ticket = grid.mark_dirty(WEST).unwrap();
+        assert_eq!(grid.obstacles.revision(), 0);
+        let mut stats = TiledNavMeshStats::default();
+        let mut state = BakeState::default();
+        let bake = |_: Arc<dyn NavTileBaker>, c, _: NavTileBakeRequest| {
+            BakeTask::Ready(Some(Box::new(Ok(Some(tile(c, 1.))))))
+        };
+        match mode {
+            0 => assert!(
+                grid.publish_dirty_tile(WEST, &ticket, Some(tile(WEST, 1.)))
+                    .unwrap()
+            ),
+            1 => state.run_frame(
+                &mut grid,
+                &mut stats,
+                &Default::default(),
+                Default::default(),
+                bake,
+            ),
+            _ => {
+                state.run_frame_ordered::<false>(
+                    &mut grid,
+                    &mut stats,
+                    &Default::default(),
+                    Default::default(),
+                    EntityOrderKey::Runtime,
+                    bake,
+                );
+                grid.publish_completed(&mut stats);
+            }
+        }
+        assert_eq!(grid.tile_generation(WEST), Some(ticket.generation()));
+        assert_eq!(grid.view().tile_owner(WEST.into()), Some(owner));
+        assert!(grid.retire_owned(WEST, owner));
+        assert!(grid.view().tile(WEST.into()).is_none());
+    }
+}
+
+#[cfg(feature = "rollback")]
+#[test]
+fn admission_rejects_workers_and_missing_fingerprints_even_without_executor_state() {
+    use crate::{
+        portable::{PortableNavError::Bake, export_3d, import_3d},
+        rollback::{BakeCheckpointError::*, NavCheckpoint3d},
+    };
+    let mut w = nara_ecs::World::new();
+    let mut grid = TiledNavMesh3d::default().with_baker(ShapeBake(0.));
+    grid.mark_dirty(WEST).unwrap();
+    w.insert_resource(grid);
+    assert!(NavCheckpoint3d::try_capture(&w, |_| true).is_ok());
+    assert!(matches!(export_3d(&w, &[]), Err(Bake(MissingFingerprint))));
+    assert!(matches!(
+        import_3d(&mut w, &[], &[], Default::default()),
+        Err(Bake(MissingFingerprint))
+    ));
+    w.insert_resource(TiledNavMeshBakeSettings::default());
+    assert!(matches!(
+        NavCheckpoint3d::try_capture(&w, |_| true),
+        Err(Settings)
+    ));
+    w.resource_mut::<TiledNavMeshBakeSettings>().deterministic = true;
+    let mut driver = Driver::default();
+    driver.frame(&mut w.resource_mut::<TiledNavMesh3d>(), 1);
+    assert_eq!(driver.state.in_flight.len(), 1);
+    assert!(matches!(export_3d(&w, &[]), Err(Bake(Unsettled))));
+    w.insert_resource(driver.state);
+    assert!(matches!(export_3d(&w, &[]), Err(Bake(Unsettled))));
+    assert!(matches!(
+        import_3d(&mut w, &[], &[], Default::default()),
+        Err(Bake(Unsettled))
+    ));
+    assert!(matches!(
+        NavCheckpoint3d::try_capture(&w, |_| true),
+        Err(Unsettled)
+    ));
+}
+
+#[test]
+fn profile_is_transactional_and_prepared_edges_rebase_before_acceptance() {
+    let mut grid = TiledNavMesh3d::default();
+    let initial = grid.runtime.profile;
+    let owner = hodox::TileOwner {
+        region: 5,
+        instance: 2,
+        generation: 7,
+    };
+    let custom = || {
+        let mesh = tile(WEST, 0.);
+        let mut product = mesh.mesh().profile_product();
+        product.profile = hodox::identity::AgentProfile::new(0.6, 2.4, 0.1, 0.7).unwrap();
+        NavMeshTile3d::new(
+            NavMesh3dAsset::new_with_profile(
+                mesh.mesh().vertices().to_vec(),
+                mesh.mesh().triangles().to_vec(),
+                product,
+            )
+            .unwrap(),
+        )
+    };
+    assert!(
+        custom()
+            .with_variant(
+                hodox::identity::TileVariantId(1),
+                tile(WEST, 2.).mesh().clone()
+            )
+            .is_err()
+    );
+    assert!(
+        grid.prepare_batch([(WEST, custom()), (EAST, tile(EAST, 0.))], owner)
+            .is_err()
+    );
+    assert!(
+        grid.prepare_batch([(WEST, custom()), (WEST, custom())], owner)
+            .is_err()
+    );
+    assert_eq!(grid.runtime.profile, initial);
+    grid.prepare_batch([(WEST, custom())], owner).unwrap();
+    grid.decide_batch(false).unwrap();
+    assert_eq!(grid.runtime.profile, initial);
+    grid.prepare_batch([(WEST, custom())], owner).unwrap();
+    let edge = grid.tile(WEST).unwrap().outward_edges()[0];
+    let shift = DVec3::new(20., 5., -10.);
+    grid.set_source_to_local(shift);
+    grid.decide_batch(true).unwrap();
+    let mounted = grid.tile(WEST).unwrap();
+    assert_eq!(mounted.mesh().vertices()[0], shift.as_vec3());
+    assert_eq!(
+        mounted.outward_edges()[0].endpoints,
+        edge.endpoints.map(|p| p + shift.as_vec3())
+    );
+    assert_eq!(grid.runtime.profile.radius(), 0.6);
+    grid.set_source_to_local(DVec3::ZERO);
+    assert!(grid.insert_tile(EAST, tile(EAST, 0.)).is_err());
+    let request = grid.mark_dirty(WEST).unwrap();
+    assert!(
+        grid.publish_dirty_tile(WEST, &request, Some(tile(WEST, 0.)))
+            .is_err()
+    );
+    assert!(grid.retire_owned(WEST, owner));
+    grid.insert_tile(EAST, tile(EAST, 0.)).unwrap();
+    assert_eq!(
+        grid.runtime.profile.radius(),
+        tile(EAST, 0.).mesh().agent_profile().radius()
+    );
+}
+
+#[test]
+fn empty_rebake_keeps_region_zero_until_explicit_retirement() {
+    let owner = hodox::TileOwner {
+        region: 0,
+        instance: 42,
+        generation: 7,
+    };
+    let mut grid = TiledNavMesh3d::default();
+    grid.prepare_batch([(WEST, tile(WEST, 0.))], owner).unwrap();
+    grid.decide_batch(true).unwrap();
+    let ticket = grid.mark_dirty(WEST).unwrap();
+    assert!(grid.publish_dirty_tile(WEST, &ticket, None).unwrap());
+    #[cfg(feature = "rollback")]
+    let mut grid = {
+        let mut world = nara_ecs::World::new();
+        world.insert_resource(grid);
+        let data = crate::portable::export_3d(&world, &[]).unwrap();
+        crate::portable::import_3d(&mut world, &[], &data, Default::default()).unwrap();
+        world.remove_resource::<TiledNavMesh3d>().unwrap()
+    };
+    let ticket = grid.mark_dirty(WEST).unwrap();
+    assert!(
+        grid.publish_dirty_tile(WEST, &ticket, Some(tile(WEST, 1.)))
+            .unwrap()
+    );
+    assert_eq!(grid.view().tile_owner(WEST.into()), Some(owner));
+    assert!(grid.retire_owned(WEST, owner));
 }

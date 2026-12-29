@@ -10,16 +10,57 @@ use std::{
     path::{Path, PathBuf},
 };
 
+// One page per sprite in up to four layers plus the manifest.
+const MAX_TARGETS: usize = crate::sprite_atlas::MAX_SPRITES * 4 + 1;
+const MAX_PLAN_BYTES: usize = MAX_TARGETS * 512;
 const PLAN: &str = ".nara-sprite-plan";
 const STAGE: &str = ".nara-sprite-stage-";
 const PENDING: &str = ".nara-sprite-pending";
 
 #[derive(serde::Serialize, serde::Deserialize)]
 struct Plan {
+    #[serde(deserialize_with = "read_targets")]
     sprite_targets: Vec<String>,
 }
 
+// A short JSON element can otherwise expand into a full String for each slot
+// before a post-deserialization length check gets a chance to run.
+fn read_targets<'de, D: serde::Deserializer<'de>>(
+    deserializer: D,
+) -> Result<Vec<String>, D::Error> {
+    struct Targets;
+    impl<'de> serde::de::Visitor<'de> for Targets {
+        type Value = Vec<String>;
+        fn expecting(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+            write!(f, "at most {MAX_TARGETS} sprite targets")
+        }
+        fn visit_seq<A: serde::de::SeqAccess<'de>>(
+            self,
+            mut seq: A,
+        ) -> Result<Self::Value, A::Error> {
+            let mut targets = Vec::new();
+            while let Some(name) = seq.next_element()? {
+                if targets.len() == MAX_TARGETS {
+                    return Err(serde::de::Error::invalid_length(MAX_TARGETS + 1, &self));
+                }
+                targets.push(name);
+            }
+            Ok(targets)
+        }
+    }
+    deserializer.deserialize_seq(Targets)
+}
+
 impl Plan {
+    fn validate(&self) -> io::Result<()> {
+        if self.sprite_targets.is_empty() || self.sprite_targets.len() > MAX_TARGETS {
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidData,
+                "invalid sprite target count",
+            ));
+        }
+        Ok(())
+    }
     fn entries(&self) -> Vec<(String, String)> {
         self.sprite_targets
             .iter()
@@ -31,7 +72,11 @@ impl Plan {
     fn record<'a>(&self, dir: &'a SafeDir) -> io::Result<StagedFile<'a>> {
         let mut file = dir.stage_file(false)?;
         file.try_lock()?;
-        serde_json::to_writer(file.file(), self)?;
+        let bytes = serde_json::to_vec(self)?;
+        if bytes.len() > MAX_PLAN_BYTES {
+            return Err(io::ErrorKind::FileTooLarge.into());
+        }
+        file.file().write_all(&bytes)?;
         file.file().sync_all()?;
         file.publish(PLAN, false)?;
         Ok(file)
@@ -57,7 +102,9 @@ fn recover(dir: &mut SafeDir) -> io::Result<()> {
         return Ok(());
     };
     file.try_lock()?;
-    let plan: Plan = serde_json::from_reader(io::BufReader::new(file.file()))?;
+    let bytes = nara_core::vfs::read_bounded(file.file(), MAX_PLAN_BYTES)?;
+    let plan: Plan = serde_json::from_slice(&bytes)?;
+    plan.validate()?;
     let entries = plan.entries();
     let slots: Vec<_> = entries
         .iter()
@@ -80,8 +127,7 @@ fn recover(dir: &mut SafeDir) -> io::Result<()> {
     dir.sync_entries()
 }
 
-pub(super) fn recover_before_scan(root: &Path, dry_run: bool) -> io::Result<()> {
-    let mut dir = SafeDir::open_root(root)?;
+pub(super) fn recover_before_scan(dir: &mut SafeDir, dry_run: bool) -> io::Result<()> {
     if dry_run {
         if optional_not_found(dir.file_entry(PLAN))?.is_some() {
             return Err(io::Error::other(
@@ -90,17 +136,24 @@ pub(super) fn recover_before_scan(root: &Path, dry_run: bool) -> io::Result<()> 
         }
         Ok(())
     } else {
-        recover(&mut dir)
+        recover(dir)
     }
 }
 
-pub(super) fn publish(files: &[(PathBuf, Vec<u8>)], overwrite: bool) -> io::Result<()> {
-    publish_with(files, overwrite, |_| Ok(()))
+pub(super) fn publish(
+    files: &[(PathBuf, Vec<u8>)],
+    overwrite: bool,
+    expected: Option<&SafeDir>,
+    prior: Option<&super::PriorAtlas>,
+) -> io::Result<()> {
+    publish_with(files, overwrite, expected, prior, |_| Ok(()))
 }
 
 fn publish_with(
     files: &[(PathBuf, Vec<u8>)],
     overwrite: bool,
+    expected: Option<&SafeDir>,
+    prior: Option<&super::PriorAtlas>,
     mut before_publish: impl FnMut(usize) -> io::Result<()>,
 ) -> io::Result<()> {
     let mut groups = std::collections::BTreeMap::<_, Vec<_>>::new();
@@ -116,15 +169,40 @@ fn publish_with(
         groups
             .entry(root)
             .or_default()
-            .push((name, bytes.as_slice()));
+            .push((name, Some(bytes.as_slice())));
     }
-    for (root, group) in groups {
-        fs::create_dir_all(root)?;
+    for (root, mut group) in groups {
+        if expected.is_none() {
+            fs::create_dir_all(root)?;
+        }
         let mut dir = SafeDir::open_root(root)?;
+        if let Some(expected) = expected
+            && !dir.is_same_directory(expected)?
+        {
+            return Err(io::Error::other(
+                "sprite output directory was replaced during packing",
+            ));
+        }
         recover(&mut dir)?;
+        if let Some(prior) = prior
+            && overwrite
+        {
+            // Keep the manifest last, including on rollback. Absent digests
+            // record retirements in the same journal as page replacements.
+            let manifest = group.pop().ok_or(io::ErrorKind::InvalidInput)?;
+            let pages: std::collections::BTreeSet<_> =
+                group.iter().map(|&(name, _)| name).collect();
+            for name in &prior.pages {
+                if !pages.contains(name.as_str()) {
+                    group.push((name.as_str(), None));
+                }
+            }
+            group.push(manifest);
+        }
         let plan = Plan {
             sprite_targets: group.iter().map(|&(name, _)| name.to_owned()).collect(),
         };
+        plan.validate()?;
         let entries = plan.entries();
         let slots: Vec<_> = entries
             .iter()
@@ -150,10 +228,15 @@ fn publish_with(
             let mut staged = Vec::with_capacity(group.len());
             let mut next = Vec::with_capacity(group.len());
             for (_, bytes) in group {
+                let Some(bytes) = bytes else {
+                    staged.push(None);
+                    next.push(None);
+                    continue;
+                };
                 let mut file = dir.stage_file_with_prefix(STAGE, true)?;
                 file.file().write_all(bytes)?;
                 file.file().sync_all()?;
-                staged.push(file);
+                staged.push(Some(file));
                 next.push(Some(blake3::hash(bytes)));
             }
             let pending = journal.begin_with(
@@ -166,17 +249,32 @@ fn publish_with(
                 },
                 |_, _, e| e,
             )?;
+            if let Some(expected) = prior.and_then(|atlas| atlas.manifest_hash)
+                && pending.previous().last() != Some(&Some(expected))
+            {
+                pending.finish()?;
+                return Err(io::Error::other("atlas manifest changed during packing"));
+            }
             // Withdraw the old manifest before replacing any referenced page.
             // Planned recovery restores pages first and the manifest last.
             if slots.len() > 1 && pending.previous().last().is_some_and(Option::is_some) {
                 dir.open_publish_file(slots[slots.len() - 1].0)?.remove()?;
                 dir.sync_entries()?;
             }
-            for (i, (mut file, &(name, _))) in staged.into_iter().zip(&slots).enumerate() {
+            for (i, (file, &(name, _))) in staged.into_iter().zip(&slots).enumerate() {
                 if i > 0 && i + 1 == slots.len() {
                     dir.sync_entries()?;
                 }
-                if let Err(error) = before_publish(i).and_then(|()| file.publish(name, overwrite)) {
+                let apply = || match file {
+                    Some(mut file) => file.publish(name, overwrite),
+                    None => {
+                        if let Some(old) = optional_not_found(dir.open_publish_file(name))? {
+                            old.remove()?;
+                        }
+                        Ok(())
+                    }
+                };
+                if let Err(error) = before_publish(i).and_then(|()| apply()) {
                     if overwrite {
                         pending.rollback_planned()?;
                     } else {
@@ -228,6 +326,35 @@ mod tests {
     }
 
     #[test]
+    fn rejects_excess_recovery_slots_before_processing_any_targets() {
+        let tmp = tempfile::tempdir().unwrap();
+        let plan = Plan {
+            sprite_targets: vec!["a".into(); MAX_TARGETS + 1],
+        };
+        fs::write(tmp.path().join(PLAN), serde_json::to_vec(&plan).unwrap()).unwrap();
+        let mut dir = SafeDir::open_root(tmp.path()).unwrap();
+        assert_eq!(
+            recover(&mut dir).unwrap_err().kind(),
+            io::ErrorKind::InvalidData
+        );
+        assert!(tmp.path().join(PLAN).exists());
+    }
+
+    #[test]
+    fn replaced_output_directory_cannot_inherit_generated_page_ownership() {
+        let tmp = tempfile::tempdir().unwrap();
+        let path = tmp.path().join("atlas");
+        fs::create_dir(&path).unwrap();
+        let original = SafeDir::open_root(&path).unwrap();
+        fs::rename(&path, tmp.path().join("prior")).unwrap();
+        fs::create_dir(&path).unwrap();
+        let file = path.join("a_page0.png");
+        fs::write(&file, b"original artwork").unwrap();
+        assert!(publish(&[(file.clone(), vec![1])], true, Some(&original), None).is_err());
+        assert_eq!(fs::read(file).unwrap(), b"original artwork");
+    }
+
+    #[test]
     fn conflict_on_last_target_leaves_earlier_slots_untouched() {
         let tmp = tempfile::tempdir().unwrap();
         let path = tmp.path();
@@ -237,7 +364,8 @@ mod tests {
             (path.join("a_page0.png"), vec![1]),
             (path.join("a.json"), vec![2]),
         ];
-        let error = publish_with(&files, false, |_| panic!("unexpected publish")).unwrap_err();
+        let error =
+            publish_with(&files, false, None, None, |_| panic!("unexpected publish")).unwrap_err();
         assert_eq!(error.kind(), io::ErrorKind::AlreadyExists);
         assert_eq!(snapshot(path), before);
     }
@@ -257,7 +385,7 @@ mod tests {
                     }
                 }
                 let before = snapshot(path);
-                let error = publish_with(&files, overwrite, |i| {
+                let error = publish_with(&files, overwrite, None, None, |i| {
                     assert!(!files[3].0.exists());
                     if i == fail {
                         return Err(io::Error::other("injected publication failure"));
@@ -268,6 +396,50 @@ mod tests {
                 assert_eq!(error.to_string(), "injected publication failure");
                 assert_eq!(snapshot(path), before);
             }
+        }
+    }
+
+    #[test]
+    fn retired_pages_are_backed_up_until_manifest_commit_and_recover_after_interruption() {
+        for interrupted in [false, true] {
+            let tmp = tempfile::tempdir().unwrap();
+            let path = tmp.path();
+            for name in ["a_page0.png", "a_page1.png", "a_page0_normal.png", "a.json"] {
+                fs::write(path.join(name), name).unwrap();
+            }
+            let before = snapshot(path);
+            let files = [
+                (path.join("a_page0.png"), vec![1]),
+                (path.join("a.json"), vec![2]),
+            ];
+            let prior = super::super::PriorAtlas {
+                pages: ["a_page0.png", "a_page1.png", "a_page0_normal.png"]
+                    .map(str::to_owned)
+                    .into(),
+                manifest_hash: Some(blake3::hash(b"a.json")),
+            };
+            let result = std::panic::catch_unwind(|| {
+                publish_with(&files, true, None, Some(&prior), |i| {
+                    if i == 3 {
+                        assert!(!path.join("a_page1.png").exists());
+                        assert!(!path.join("a_page0_normal.png").exists());
+                        assert!(path.join(".nara-sprite-2.bak").exists());
+                        if interrupted {
+                            panic!("interrupt before manifest publication");
+                        }
+                        return Err(io::Error::other("manifest failure"));
+                    }
+                    Ok(())
+                })
+            });
+            if interrupted {
+                assert!(result.is_err());
+                assert!(path.join(PENDING).exists());
+                recover(&mut SafeDir::open_root(path).unwrap()).unwrap();
+            } else {
+                assert_eq!(result.unwrap().unwrap_err().to_string(), "manifest failure");
+            }
+            assert_eq!(snapshot(path), before);
         }
     }
 
@@ -301,7 +473,7 @@ mod tests {
             fs::write(path.join("a_page0.png"), b"new").unwrap();
             fs::write(path.join("a_page1.png"), b"new").unwrap();
         }
-        assert!(publish(&[(path.join("a.json"), vec![])], false).is_err());
+        assert!(publish(&[(path.join("a.json"), vec![])], false, None, None).is_err());
         assert_eq!(snapshot(path), before);
     }
 }

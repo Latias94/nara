@@ -45,10 +45,7 @@ impl Cooker {
             .resolve(source.meta)
             .map_err(|error| source.error(error))?;
         // A host can supply a different adapter under the same ID.
-        if !crate::delivery::stock_importers()?
-            .get(importer)
-            .is_some_and(|stock| std::ptr::addr_eq(adapter, stock))
-        {
+        if !super::importers::is_stock(adapter)? {
             return Ok(None);
         }
         if importer == nara_asset::IMAGE_IMPORTER {
@@ -110,24 +107,12 @@ impl Cooker {
         options: &mut ImportCacheOptions<'_>,
     ) -> Result<(ImportedBundle, bool), DeliveryError> {
         let importer = asset.meta.importer();
-        #[cfg(not(feature = "3d"))]
-        if matches!(
-            importer,
-            nara_asset::SHADER_GRAPH_IMPORTER | nara_asset::VFX_GRAPH_IMPORTER
-        ) {
-            return Err(asset.error("graph importers require the 3d Cook feature"));
-        }
-        #[cfg(not(feature = "gameplay"))]
-        if importer == nara_asset::GAMEPLAY_IMPORTER {
-            return Err(asset.import_error(ImportError::UnknownImporter(
-                "nara.gameplay requires the gameplay Cook feature".into(),
-            )));
-        }
-        #[cfg(not(feature = "ai"))]
-        if importer == nara_asset::AI_IMPORTER {
-            return Err(asset.import_error(ImportError::UnknownImporter(
-                "nara.ai requires the ai Cook feature".into(),
-            )));
+        if let Err(reason) =
+            crate::delivery::product_validation::ensure_importer_available(importer)
+        {
+            return Err(asset.import_error(ImportError::UnknownImporter(format!(
+                "{importer}: {reason}"
+            ))));
         }
         // Scene documents need the project Schema catalog and prefab graph before wire encoding.
         if importer == SCENE_IMPORTER {
@@ -175,10 +160,15 @@ impl Cooker {
                     ImportCacheError::Io(error) => asset.cache_error(error),
                     ImportCacheError::Produce(error) => asset.import_error(error),
                 }),
-            None => registry
-                .import_with_dependencies(&bytes, &context)
-                .map(|(bundle, dependencies)| (bundle, dependencies, false))
-                .map_err(|error| asset.import_error(error)),
+            None => {
+                let (bundle, dependencies) = registry
+                    .import_with_dependencies(&bytes, &context)
+                    .map_err(|error| asset.import_error(error))?;
+                options
+                    .check_bundle(&bundle)
+                    .map_err(|error| asset.cache_error(error))?;
+                Ok((bundle, dependencies, false))
+            }
         };
         // AssetImporter is 'static. Keep the caller's borrowed cancellation callback
         // on this thread while an external import (including its cache lookup) runs.
@@ -188,6 +178,7 @@ impl Cooker {
             let max_bytes = options.max_bytes;
             let max_entries = options.max_entries;
             let product_byte_limit = options.product_byte_limit;
+            let lock_timeout = options.lock_timeout;
             let shared_ddc = options.shared_ddc.clone();
             let bypass_cache = options.bypass_cache;
             thread::scope(|scope| {
@@ -198,6 +189,7 @@ impl Cooker {
                             .with_optional_shared_ddc(shared_ddc)
                             .with_bypass_cache(bypass_cache);
                     worker_options.product_byte_limit = product_byte_limit;
+                    worker_options.lock_timeout = lock_timeout;
                     import(&mut worker_options)
                 })?;
                 while !worker.is_finished() {
@@ -252,9 +244,16 @@ impl Cooker {
         if let Some(inputs) = inputs
             && importer != BAKED_SCENE_IMPORTER
         {
+            // Receipts cover the whole bundle. Metadata-only dependency walks do
+            // not produce receipts and can traverse undecoded character products.
+            for product in bundle.products() {
+                crate::delivery::product_validation::ensure_available(product.kind)
+                    .map_err(|reason| asset.error(reason))?;
+            }
             inputs.record_dependencies(
                 asset.record.path(),
                 asset.id,
+                super::importers::ImportOrigin::capture(adapter, &self.tools)?,
                 adapter.version(),
                 context.target(),
                 dependencies.as_ref(),

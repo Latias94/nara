@@ -17,6 +17,41 @@ pub(super) const DOCUMENT_BYTE_LIMIT: u64 = 64 * 1024 * 1024;
 
 use super::*;
 
+// A staged file can still fail to publish. After rename, a failed sync is
+// evidence about durability only, never permission to undo publication.
+pub(crate) enum Publication {
+    ScenePublished(io::Error),
+    DirSynced,
+}
+
+#[cfg(test)]
+thread_local! {
+    pub(super) static FAIL_SCENE_SYNC: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+}
+
+impl Publication {
+    fn sync(target: &Path) -> Self {
+        #[cfg(test)]
+        if FAIL_SCENE_SYNC.replace(false) {
+            return Self::ScenePublished(io::Error::other("injected scene directory sync failure"));
+        }
+        match nara_core::vfs::sync_parent_directory(target) {
+            Ok(()) => Self::DirSynced,
+            Err(error) => Self::ScenePublished(error),
+        }
+    }
+
+    pub(crate) fn warning(self, path: &Path) -> Option<String> {
+        match self {
+            Self::DirSynced => None,
+            Self::ScenePublished(error) => Some(format!(
+                "Published {} but durability is uncertain. Directory sync failed: {error}",
+                path.display()
+            )),
+        }
+    }
+}
+
 pub(super) enum DiskReload {
     Unchanged,
     Relocated(PathBuf, Option<FileIdentity>),
@@ -127,7 +162,7 @@ pub(crate) trait SceneDocumentLock: Sized {
         baseline: &EditorDocument,
         scene: &SceneDocument,
         schemas: &[ComponentSchema],
-    ) -> Result<(), EditorError>;
+    ) -> Result<Publication, EditorError>;
 }
 
 impl SceneDocumentLock for DocumentLock {
@@ -149,12 +184,13 @@ impl SceneDocumentLock for DocumentLock {
         baseline: &EditorDocument,
         scene: &SceneDocument,
         schemas: &[ComponentSchema],
-    ) -> Result<(), EditorError> {
+    ) -> Result<Publication, EditorError> {
         let digest = baseline.baseline_hash.ok_or(EditorError::NoPath)?;
         let (original, identity) =
             verify_version(path, self.target(), digest, baseline.disk_identity)?;
         let staging = stage_document(scene, self.target(), schemas)?;
-        self.publish_existing(path, staging.file, original, identity, digest)
+        self.publish_existing(path, staging.file, original, identity, digest)?;
+        Ok(Publication::sync(self.target()))
     }
 }
 
@@ -173,6 +209,9 @@ impl ReadLockedDocument for DocumentLock {
     }
 }
 
+/// File contents are published. Only a directory sync can retire this obligation.
+pub(super) struct Renamed(PathBuf);
+
 trait PublishLockedDocument {
     fn check_prepared(&self, disk: &EditorDocument, path: &Path) -> Result<(), EditorError>;
     fn publish_existing(
@@ -182,7 +221,7 @@ trait PublishLockedDocument {
         original: File,
         identity: FileIdentity,
         digest: [u8; 32],
-    ) -> Result<(), EditorError>;
+    ) -> Result<Renamed, EditorError>;
 }
 
 impl PublishLockedDocument for DocumentLock {
@@ -206,7 +245,7 @@ impl PublishLockedDocument for DocumentLock {
         original: File,
         identity: FileIdentity,
         digest: [u8; 32],
-    ) -> Result<(), EditorError> {
+    ) -> Result<Renamed, EditorError> {
         let verified =
             verify_version(path, self.target(), digest, Some(identity)).map_err(|error| {
                 if missing_file(&error) {
@@ -220,9 +259,7 @@ impl PublishLockedDocument for DocumentLock {
         staging
             .persist(self.target())
             .map_err(|error| disk_io(path, error.error))?;
-        nara_core::vfs::sync_parent_directory(self.target())
-            .map_err(|error| disk_io(path, error))?;
-        Ok(())
+        Ok(Renamed(self.target().to_owned()))
     }
 }
 
@@ -547,13 +584,21 @@ impl EditorSession {
         })
     }
 
+    /// A published save can have uncertain crash durability. The next successful
+    /// save replaces this warning, including when saving through a workspace.
+    pub fn last_save_warning(&self) -> Option<&str> {
+        self.save_warning.as_deref()
+    }
+
     pub fn save(&mut self) -> Result<(), EditorError> {
+        self.poll_gizmo_lease();
         let path = self.document.path.clone().ok_or(EditorError::NoPath)?;
         self.save_as(path)
     }
 
     pub fn save_as(&mut self, path: impl AsRef<Path>) -> Result<(), EditorError> {
         self.require_unmanaged()?;
+        self.require_idle_for_edit()?;
         let journal = super::journal::Journal::guard_path(path.as_ref())?;
         let deadline = journal
             .as_ref()
@@ -564,6 +609,7 @@ impl EditorSession {
             None,
             locks.get(path.as_ref()).ok_or(EditorError::NoPath)?,
         )
+        .map(drop)
     }
 
     pub(super) fn save_as_admitted(
@@ -571,7 +617,7 @@ impl EditorSession {
         path: &Path,
         staged: Option<StagedDocument>,
         lock: &DocumentLock,
-    ) -> Result<(), EditorError> {
+    ) -> Result<Option<Renamed>, EditorError> {
         self.require_idle_for_edit()?;
         let existing = match self.document.baseline_hash {
             Some(digest) => match verify_version(path, lock.target(), digest, None) {
@@ -601,9 +647,9 @@ impl EditorSession {
             Some(staging) => staging,
             None => self.stage_new_admitted(lock.target())?,
         };
-        if let Some((file, identity, digest)) = existing {
+        let published = if let Some((file, identity, digest)) = existing {
             // Keep the original file alive during staging so its identity cannot be recycled.
-            lock.publish_existing(path, staging.file, file, identity, digest)?;
+            lock.publish_existing(path, staging.file, file, identity, digest)?
         } else {
             persist_new(path, lock.target(), staging.file).map_err(|error| match error {
                 EditorError::Scene(SceneDocumentError::Io { source, .. })
@@ -612,13 +658,15 @@ impl EditorSession {
                     conflict(path)
                 }
                 error => error,
-            })?;
-        }
+            })?
+        };
         self.record_save(path, staging.digest, staging.identity);
-        if !journaled {
-            self.finish_saved_autosave();
+        if journaled {
+            return Ok(Some(published));
         }
-        Ok(())
+        self.confirm_publication(published);
+        self.finish_saved_autosave();
+        Ok(None)
     }
 
     /// Saves to a new path, failing when another file already owns that name.
@@ -627,7 +675,8 @@ impl EditorSession {
         self.poll_gizmo_lease();
         let _journal = super::journal::Journal::guard_path(path)?;
         let staging = self.stage_new(path)?;
-        self.publish_new(path, staging)
+        let lock = DocumentLock::acquire(path)?;
+        self.publish_new_locked(path, staging, &lock)
     }
 
     #[cfg(any(target_os = "linux", target_os = "macos", windows))]
@@ -653,28 +702,60 @@ impl EditorSession {
     }
 
     #[cfg(any(target_os = "linux", target_os = "macos", windows))]
-    pub(crate) fn publish_new(
+    pub(crate) fn publish_new_locked(
         &mut self,
         path: &Path,
         staging: StagedDocument,
+        lock: &DocumentLock,
     ) -> Result<(), EditorError> {
-        let lock = DocumentLock::acquire(path)?;
-        persist_new(path, lock.target(), staging.file)?;
+        let published = persist_new(path, lock.target(), staging.file)?;
         self.record_save(path, staging.digest, staging.identity);
+        self.confirm_publication(published);
         self.finish_saved_autosave();
         Ok(())
     }
 
     fn record_save(&mut self, path: &Path, digest: [u8; 32], identity: FileIdentity) {
+        self.fence_autosave();
         self.document.set_saved(path.to_owned(), digest, identity);
         self.saved_revision = Some(self.history.revision());
     }
 
+    pub(super) fn confirm_publication(&mut self, renamed: Renamed) -> bool {
+        self.save_warning = Publication::sync(&renamed.0).warning(&renamed.0);
+        self.save_warning.is_none()
+    }
+
+    pub(super) fn retry_durability(
+        &mut self,
+        deadline: std::time::Instant,
+    ) -> Result<(), EditorError> {
+        let path = self.document.path().ok_or(EditorError::NoPath)?;
+        let locks = lock_documents([path], deadline)?;
+        let target = locks.get(path).ok_or(EditorError::NoPath)?.target();
+        verify_version(
+            path,
+            target,
+            self.document.baseline_hash.ok_or(EditorError::NoPath)?,
+            self.document.disk_identity,
+        )?;
+        if self.confirm_publication(Renamed(target.to_owned())) {
+            self.finish_saved_autosave();
+        }
+        Ok(())
+    }
+
     // Preserve recovery data until every member of a journaled save has committed.
     pub(super) fn finish_saved_autosave(&mut self) {
+        if self.save_warning.is_some() {
+            self.preserve_saved_autosave();
+            return;
+        }
+        self.durability_pending = false;
         if let Err(error) = self.clear_autosave() {
             eprintln!("Could not remove saved scene recovery: {error}");
         }
+        self.retained_autosaves.clear();
         self.refresh_autosave_path();
     }
 }
@@ -683,12 +764,11 @@ fn persist_new(
     path: &Path,
     target: &Path,
     staging: tempfile::NamedTempFile,
-) -> Result<(), EditorError> {
+) -> Result<Renamed, EditorError> {
     staging
         .persist_noclobber(target)
         .map_err(|error| disk_io(path, error.error))?;
-    nara_core::vfs::sync_parent_directory(target).map_err(|error| disk_io(path, error))?;
-    Ok(())
+    Ok(Renamed(target.to_owned()))
 }
 
 fn validate_reload_history(
@@ -752,7 +832,7 @@ fn stage_document(
     })
 }
 
-pub(crate) fn stage_new_file(path: &Path, bytes: &[u8]) -> io::Result<tempfile::NamedTempFile> {
+fn stage_new_file(path: &Path, bytes: &[u8]) -> io::Result<tempfile::NamedTempFile> {
     document_name(path)?;
     let mut staging = tempfile::NamedTempFile::new_in(document_parent(path))?;
     staging.write_all(bytes)?;

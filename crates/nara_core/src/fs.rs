@@ -167,7 +167,21 @@ impl SafeDir {
 
     /// Lists immediate children from the opened directory.
     pub fn read_dir(&mut self) -> io::Result<Vec<SafeDirEntry>> {
-        native::read_dir(&self.handle)
+        let mut entries = Vec::new();
+        self.visit_dir_entries(|_, entry| {
+            entries.push(entry);
+            Ok(())
+        })?;
+        Ok(entries)
+    }
+
+    /// Visits immediate children as they are enumerated. Returning an error stops
+    /// enumeration immediately. Each call starts again at the first entry.
+    pub fn visit_dir_entries(
+        &mut self,
+        mut visit: impl FnMut(&Self, SafeDirEntry) -> io::Result<()>,
+    ) -> io::Result<()> {
+        native::visit_dir_entries(&self.handle, |entry| visit(self, entry))
     }
 
     /// Checks whether both open handles refer to the same directory.
@@ -352,4 +366,26 @@ mod tests {
         sync_directory_handle(&directory.handle, false).unwrap();
         sync_directory_handle(&directory.handle, true).unwrap();
     }
+}
+
+#[cfg(test)]
+#[test]
+fn directory_visitor_can_interrupt_and_restart_on_the_same_handle() {
+    let root = tempfile::tempdir().unwrap();
+    for i in 0..200 {
+        fs::write(root.path().join(format!("entry-{i}")), []).unwrap();
+    }
+    let mut directory = SafeDir::open_root(root.path()).unwrap();
+    let mut visited = 0;
+    let result = directory.visit_dir_entries(|parent, entry| {
+        parent.open_file(entry.name.to_str().unwrap())?;
+        visited += 1;
+        if visited == 3 {
+            return Err(io::ErrorKind::Interrupted.into());
+        }
+        Ok(())
+    });
+    assert_eq!(result.unwrap_err().kind(), io::ErrorKind::Interrupted);
+    assert_eq!(visited, 3);
+    assert_eq!(directory.read_dir().unwrap().len(), 200);
 }

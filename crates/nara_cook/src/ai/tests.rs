@@ -1,7 +1,7 @@
 use super::*;
 use krisix::prelude::{KRISIXBN_MAGIC, SectionFlags, SectionWriter};
 use krisix_spatial::FieldLayoutSkew;
-use nara_asset::{AssetMeta, ImportContext, cook::ImportCache};
+use nara_asset::{AssetMeta, ImportContext};
 
 const SOURCE: &str = r#"(
     schema:1,channels:1,cadence:1,optimize_scope_action_order:true,
@@ -113,8 +113,11 @@ fn shipping_rejects_native_grid_too_large_for_wasm() {
     assert!(validate_shipping(&bytes).unwrap_err().contains("32-bit"));
 }
 
+#[cfg(feature = "delivery")]
 #[test]
-fn registered_importer_and_cache_isolate_development_symbols() {
+fn import_cache_isolates_development_symbols() {
+    use nara_asset::cook::ImportCache;
+
     let dir = tempfile::tempdir().unwrap();
     let cache = ImportCache::new(dir.path()).unwrap();
     let meta = meta();
@@ -127,14 +130,31 @@ fn registered_importer_and_cache_isolate_development_symbols() {
     ] {
         let mut r = ImporterRegistry::new();
         register(&mut r, mode).unwrap();
-        assert_eq!(
-            r.importer_for_path(&nara_asset::AssetSourcePath::new("assets/guard.ai.ron").unwrap()),
-            Some(AI_IMPORTER)
-        );
         let (bundle, cached) = cache
             .get_or_import_bundle(&r, SOURCE.as_bytes(), &ctx)
             .unwrap();
         assert_eq!(hit, cached);
+        assert_eq!(
+            validate_shipping(&bundle.primary().bytes).is_ok(),
+            mode == AiCookMode::Shipping
+        );
+    }
+}
+
+#[test]
+fn registered_importer_isolates_development_symbols() {
+    let meta = meta();
+    let ctx = ImportContext::new(&meta, "desktop");
+    for mode in [AiCookMode::DevelopmentWithSymbols, AiCookMode::Shipping] {
+        let mut registry = ImporterRegistry::new();
+        register(&mut registry, mode).unwrap();
+        assert_eq!(
+            registry.importer_for_path(
+                &nara_asset::AssetSourcePath::new("assets/guard.ai.ron").unwrap()
+            ),
+            Some(AI_IMPORTER)
+        );
+        let bundle = registry.import(SOURCE.as_bytes(), &ctx).unwrap();
         let product = bundle.primary();
         assert_eq!(product.kind, NpakEntryKind::AiBundle);
         let bytes = &product.bytes;
@@ -466,7 +486,7 @@ fn external_htn_uses_dynamic_slot_fact_for_keyed_quota() {
     let bytes = dynamic_target_bundle(TargetKey::Slot(SlotId(1)));
     validate_shipping(&bytes).unwrap();
     #[cfg(feature = "delivery")]
-    crate::external_importer::validate_product_payload(
+    crate::external_importer::response::admit_payload(
         nara_asset::AssetProductRef::primary(meta().id()),
         NpakEntryKind::AiBundle,
         &bytes,
@@ -477,7 +497,7 @@ fn external_htn_uses_dynamic_slot_fact_for_keyed_quota() {
     let fallback_bytes = dynamic_target_bundle(TargetKey::Entity(5));
     validate_shipping(&fallback_bytes).unwrap();
     #[cfg(feature = "delivery")]
-    crate::external_importer::validate_product_payload(
+    crate::external_importer::response::admit_payload(
         nara_asset::AssetProductRef::primary(meta().id()),
         NpakEntryKind::AiBundle,
         &fallback_bytes,

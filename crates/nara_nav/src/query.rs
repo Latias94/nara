@@ -311,11 +311,10 @@ impl NavMesh3dQuery {
             };
             if !self.runtime.set_policy(
                 id,
-                if self.motions.get(&id).is_some_and(|m| !m.ready) {
-                    OffMeshLinkPolicy::Closed
-                } else {
-                    policy
-                },
+                crate::traversal::effective_policy(
+                    policy,
+                    self.motions.get(&id).is_none_or(|m| m.ready),
+                ),
             ) {
                 return false;
             }
@@ -366,6 +365,11 @@ impl NavMesh3dQuery {
                 .copied()
                 .zip(surface.asset.bundle().links.keys().copied()),
         );
+        #[cfg(feature = "rollback")]
+        {
+            runtime.history.source =
+                crate::runtime::ProductSource::Spatial(surface.asset.shared_bundle());
+        }
         runtime.record_mount(&Default::default());
         if source_to_local != DVec3::ZERO {
             runtime.world.shift_origin(to_h(-source_to_local));
@@ -417,7 +421,18 @@ impl NavMesh3dQuery {
             let mut index = triangle as usize;
             let mut tx = self.runtime.tx();
             let state = self.runtime.world.logical_state();
-            for (&(island, coord), logical) in &state.tiles {
+            for key in surface
+                .asset
+                .bundle()
+                .tiles
+                .keys()
+                .filter(|k| k.variant.0 == 0)
+            {
+                let (island, coord) = (key.island, key.coord);
+                let logical = state
+                    .tiles
+                    .get(&(island, coord))
+                    .ok_or(NavQueryError::InvalidTriangle(triangle))?;
                 let tile = &logical.package.base;
                 if index >= tile.triangles().len() {
                     index -= tile.triangles().len();
@@ -461,10 +476,9 @@ impl NavMesh3dQuery {
                 }
                 break;
             }
-            self.runtime
-                .commit(tx)
+            self.publish_surface(|runtime| runtime.commit(tx))
                 .map_err(|_| NavQueryError::InvalidTriangle(triangle))?;
-            *current = area;
+            self.surface.as_mut().unwrap().areas[triangle as usize] = area;
             self.revision = Arc::new(());
         }
         Ok(())
@@ -506,12 +520,20 @@ impl NavMesh3dQuery {
         if !self.runtime.remove(id) {
             return false;
         }
+        self.retire_link_indices(id)
+    }
+
+    // Both explicit removal and island retirement arrive here after Hodox has
+    // retired the link. A gangplank has no entry in the static face index.
+    fn retire_link_indices(&mut self, id: OffMeshLinkId) -> bool {
+        self.runtime.ids.remove(&id);
+        self.motions.remove(&id);
+        let deck = self.gangplanks.remove(&id).is_some();
         let removed = self.surface.as_mut().is_some_and(|surface| {
             surface.authored.remove(&id);
-            surface.links.remove_link(id, &surface.asset) || self.gangplanks.remove(&id).is_some()
+            surface.links.remove_link(id, &surface.asset) || deck
         });
         if removed {
-            self.motions.remove(&id);
             // Deleting an edge cannot improve another route. Check only remaining handles.
             self.removal_ancestors
                 .push(std::mem::take(&mut self.removal_revision.token));
@@ -571,14 +593,16 @@ impl NavMesh3dQuery {
         max_snap_distance: f32,
         filter: &NavQueryFilter,
     ) -> NavReachability<NavPath3d> {
-        if self.surface.is_none() {
-            return NavReachability::Unknown;
-        }
-        match self.find_path_with_options(start, goal, max_snap_distance, filter, true) {
-            Some(result) if result.is_partial => NavReachability::Partial(result.path),
-            Some(result) => NavReachability::Reachable(result.path),
-            None => NavReachability::Unreachable,
-        }
+        NavReachability::from_search(
+            self.find_path_precise(
+                start.as_dvec3(),
+                goal.as_dvec3(),
+                max_snap_distance,
+                filter,
+                true,
+            )
+            .map(|r| (r.path, r.is_partial)),
+        )
     }
 
     /// Returns the lowest-index walkable triangle inaccessible from `start` under the default
@@ -599,21 +623,15 @@ impl NavMesh3dQuery {
             return Ok((0..surface.areas.len() as u32).find(|&i| surface.walkable(i, &self.filter)));
         }
         let view = self.view();
-        let mut scratch = hodox::QueryScratch::with_capacity(
-            view.tiles()
-                .iter()
-                .map(|(_, t)| t.triangles().len())
-                .sum::<usize>()
-                + 1,
-            1,
-        );
-        let key = view
-            .query()
-            .find_first_unreachable_face(
-                to_h(center),
-                self.runtime.filter(&self.filter),
-                &mut scratch,
-            )
+        let key = self
+            .runtime
+            .sample(|scratch| {
+                view.query().find_first_unreachable_face(
+                    to_h(center),
+                    self.runtime.filter(&self.filter),
+                    scratch,
+                )
+            })
             .map_err(|_| NavQueryError::InvalidTriangle(start))?;
         Ok(key.and_then(|k| self.runtime.face_index(k)))
     }
@@ -642,6 +660,7 @@ impl NavMesh3dQuery {
             filter,
             allow_partial,
         )
+        .ok()
     }
 
     pub(crate) fn find_path_precise(
@@ -651,16 +670,17 @@ impl NavMesh3dQuery {
         max_snap_distance: f32,
         filter: &NavQueryFilter,
         allow_partial: bool,
-    ) -> Option<NavPath3dResult> {
-        let surface = self.surface.as_ref()?;
+    ) -> crate::runtime::Search<NavPath3dResult> {
+        let surface = self.surface.as_ref().ok_or(hodox::SearchOutcome::Unknown)?;
         let start = start - self.source_to_local;
         let goal = goal - self.source_to_local;
         if !max_snap_distance.is_finite() {
-            return None;
+            return Err(hodox::SearchOutcome::Unreachable);
         }
         let start = self
             .runtime
-            .endpoint(to_h(start), max_snap_distance, filter)?;
+            .endpoint(to_h(start), max_snap_distance, filter)
+            .ok_or(hodox::SearchOutcome::Unreachable)?;
         let end = self.runtime.endpoint(to_h(goal), max_snap_distance, filter);
         let (output, is_partial) =
             self.runtime
@@ -671,8 +691,9 @@ impl NavMesh3dQuery {
             self.source_to_local,
             surface.generation.clone(),
             |id| self.off_mesh_link_revision(id),
-        )?;
-        Some(NavPath3dResult { path, is_partial })
+        )
+        .ok_or(hodox::SearchOutcome::Invalidated)?;
+        Ok(NavPath3dResult { path, is_partial })
     }
 
     pub(crate) fn revision(&self) -> &Arc<()> {
@@ -723,6 +744,12 @@ impl NavMesh3dQuery {
     /// Custom area masks must still be applied when tracing the next displacement.
     #[must_use]
     pub fn is_path_current(&self, path: &NavPath3d) -> bool {
+        self.runtime.valid_since(&path.corridor, path.sequence)
+            && self.crossing_bindings_current(path)
+    }
+
+    // Committed crossings have their own admission contract through landing.
+    pub(crate) fn crossing_bindings_current(&self, path: &NavPath3d) -> bool {
         self.surface.as_ref().is_some_and(|surface| {
             surface.owns_path(path)
                 && path

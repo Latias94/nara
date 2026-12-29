@@ -30,7 +30,7 @@ impl NavTileBakeTicket {
 pub struct DirtyNavTiles {
     publication_epoch: Arc<()>,
     pending: HashMap<NavTileCoord, PendingTile>,
-    running: HashMap<NavTileCoord, PendingTile>,
+    pub(super) running: HashMap<NavTileCoord, PendingTile>,
     priority: RTree<ReadyTile>,
     fifo: BTreeSet<(u64, u64, NavTileCoord)>,
     delayed: BTreeSet<(u64, NavTileCoord)>,
@@ -362,19 +362,21 @@ mod portable {
             w.put(&self.frame)?;
             w.put(&self.last_fixed_tick)?;
             w.put(&self.source_to_local)?;
-            for map in [&self.pending, &self.running] {
-                w.put(
-                    &map.iter()
-                        .map(|(&k, &v)| (k, v))
-                        .collect::<std::collections::BTreeMap<_, _>>(),
-                )?;
-            }
-            Ok(())
+            w.put(
+                &self
+                    .pending
+                    .iter()
+                    .map(|(&k, &v)| (k, v))
+                    .collect::<std::collections::BTreeMap<_, _>>(),
+            )?;
+            // Running tickets have no portable executor. Reserve a zero count so a
+            // non-settled stream is rejected before allocating or rebuilding work.
+            w.put(&0usize)
         }
         fn read(r: &mut Reader<'_>) -> Result<Self> {
             let frame = r.get()?;
             check(frame < u64::MAX - 64)?;
-            Ok(Self {
+            let queue = Self {
                 frame,
                 last_fixed_tick: r.get()?,
                 source_to_local: r.get()?,
@@ -382,12 +384,12 @@ mod portable {
                     .get::<std::collections::BTreeMap<_, _>>()?
                     .into_iter()
                     .collect(),
-                running: r
-                    .get::<std::collections::BTreeMap<_, _>>()?
-                    .into_iter()
-                    .collect(),
                 ..Default::default()
-            })
+            };
+            if r.get::<usize>()? != 0 {
+                return Err(crate::rollback::BakeCheckpointError::Unsettled.into());
+            }
+            Ok(queue)
         }
     }
 }
@@ -395,12 +397,10 @@ mod portable {
 impl DirtyNavTiles {
     pub(super) fn rebuild(&mut self, config: NavTileConfig) {
         for (c, e) in self.pending.clone() {
-            if !self.running.contains_key(&c) {
-                if e.ready_at > self.frame {
-                    self.delayed.insert((e.ready_at, c));
-                } else {
-                    self.ready(c, config, e)
-                }
+            if e.ready_at > self.frame {
+                self.delayed.insert((e.ready_at, c));
+            } else {
+                self.ready(c, config, e)
             }
         }
     }

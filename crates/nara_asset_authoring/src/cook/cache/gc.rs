@@ -1,4 +1,5 @@
 use std::{
+    collections::BTreeMap,
     fs::TryLockError,
     io,
     path::Path,
@@ -44,10 +45,31 @@ pub struct ImportCacheGcReport {
     pub skipped_entries: usize,
 }
 
-struct Candidate {
+// Maintain eviction order while visiting, so shutdown never waits for a
+// whole-directory sort under the coordination lock. Staging files come first.
+#[derive(PartialEq, Eq, PartialOrd, Ord)]
+struct EvictionKey {
+    bundle: bool,
+    modified: SystemTime,
     name: String,
-    entry: CacheEntry,
-    staging: bool,
+}
+
+#[derive(Default)]
+struct Candidates {
+    sizes: BTreeMap<EvictionKey, u64>,
+    retained: u128,
+}
+
+impl Candidates {
+    fn insert(&mut self, name: String, entry: CacheEntry, staging: bool) {
+        let key = EvictionKey {
+            bundle: !staging,
+            modified: entry.modified,
+            name,
+        };
+        let previous = self.sizes.insert(key, entry.bytes).unwrap_or_default();
+        self.retained = self.retained - u128::from(previous) + u128::from(entry.bytes);
+    }
 }
 
 impl ImportCache {
@@ -61,10 +83,18 @@ impl ImportCache {
         &self,
         policy: ImportCacheGcPolicy,
     ) -> io::Result<Option<ImportCacheGcReport>> {
+        self.try_prune_until(policy, || false)
+    }
+
+    pub(crate) fn try_prune_until(
+        &self,
+        policy: ImportCacheGcPolicy,
+        stop: impl FnMut() -> bool,
+    ) -> io::Result<Option<ImportCacheGcReport>> {
         let Some(directory) = missing_as_none(self.directory(false))? else {
             return Ok(Some(ImportCacheGcReport::default()));
         };
-        try_prune_directory(directory, policy)
+        try_prune_directory(directory, policy, stop)
     }
 }
 
@@ -78,12 +108,13 @@ pub fn prune_shared_ddc(
     let Some(directory) = open_shared_ddc_dir(dir, false)? else {
         return Ok(ImportCacheGcReport::default());
     };
-    Ok(try_prune_directory(directory, policy)?.unwrap_or_default())
+    Ok(try_prune_directory(directory, policy, || false)?.unwrap_or_default())
 }
 
 fn try_prune_directory(
     mut directory: SourceDirectory,
     policy: ImportCacheGcPolicy,
+    mut stop: impl FnMut() -> bool,
 ) -> io::Result<Option<ImportCacheGcReport>> {
     let mut report = ImportCacheGcReport::default();
     let lock = coordination_file(&directory)?;
@@ -92,77 +123,81 @@ fn try_prune_directory(
         Err(TryLockError::WouldBlock) => return Ok(None),
         Err(TryLockError::Error(error)) => return Err(error),
     }
-    let mut candidates = Vec::new();
-    for entry in directory.read_dir()? {
+    let mut candidates = Candidates::default();
+    if stop() {
+        return Err(io::ErrorKind::Interrupted.into());
+    }
+    directory.visit_dir_entries(|directory, entry| {
+        if stop() {
+            return Err(io::ErrorKind::Interrupted.into());
+        }
         if entry.name == LOCK_FILE {
-            continue;
+            return Ok(());
         }
         report.scanned_entries += 1;
         let name = match entry.name.into_string() {
             Ok(name) if !entry.is_dir => name,
             _ => {
                 report.skipped_entries += 1;
-                continue;
+                return Ok(());
             }
         };
         let staging = is_staging_filename(&name);
         if (staging || is_bundle_filename(&name))
             && let Ok(entry) = directory.file_entry(&name)
         {
-            candidates.push(Candidate {
-                name,
-                entry,
-                staging,
-            });
+            candidates.insert(name, entry, staging);
         } else {
             report.skipped_entries += 1;
         }
-    }
+        Ok(())
+    })?;
     sweep(
-        &mut candidates,
+        candidates,
         policy,
         SystemTime::now(),
         &mut report,
-        |candidate| {
-            directory.remove_file_entry(&candidate.name, candidate.entry, candidate.staging)
-        },
-    );
+        stop,
+        |name, entry, staging| directory.remove_file_entry(name, entry, staging),
+    )?;
     Ok(Some(report))
 }
 
 fn sweep(
-    candidates: &mut [Candidate],
+    candidates: Candidates,
     policy: ImportCacheGcPolicy,
     now: SystemTime,
     report: &mut ImportCacheGcReport,
-    mut remove: impl FnMut(&Candidate) -> io::Result<bool>,
-) {
-    let mut retained: u128 = candidates
-        .iter()
-        .map(|candidate| u128::from(candidate.entry.bytes))
-        .sum();
+    mut stop: impl FnMut() -> bool,
+    mut remove: impl FnMut(&str, CacheEntry, bool) -> io::Result<bool>,
+) -> io::Result<()> {
+    if stop() {
+        return Err(io::ErrorKind::Interrupted.into());
+    }
+    let mut retained = candidates.retained;
     let mut reclaimed = 0u128;
-    candidates.sort_unstable_by(|left, right| {
-        (!left.staging, left.entry.modified, &left.name).cmp(&(
-            !right.staging,
-            right.entry.modified,
-            &right.name,
-        ))
-    });
-    for candidate in candidates {
-        let age = now.duration_since(candidate.entry.modified).ok();
-        let eligible = if candidate.staging {
+    for (key, bytes) in candidates.sizes {
+        if stop() {
+            return Err(io::ErrorKind::Interrupted.into());
+        }
+        let entry = CacheEntry {
+            bytes,
+            modified: key.modified,
+        };
+        let staging = !key.bundle;
+        let age = now.duration_since(entry.modified).ok();
+        let eligible = if staging {
             age.is_some_and(|age| age >= STAGING_GRACE)
         } else {
             retained > u128::from(policy.max_bytes)
                 || age.zip(policy.max_age).is_some_and(|(age, max)| age > max)
         };
         if !eligible {
-            report.skipped_entries += usize::from(candidate.staging);
+            report.skipped_entries += usize::from(staging);
             continue;
         }
-        let bytes = u128::from(candidate.entry.bytes);
-        match remove(candidate) {
+        let bytes = u128::from(bytes);
+        match remove(&key.name, entry, staging) {
             Ok(true) => {
                 retained -= bytes;
                 reclaimed += bytes;
@@ -177,6 +212,7 @@ fn sweep(
     }
     report.retained_bytes = retained.try_into().unwrap_or(u64::MAX);
     report.reclaimed_bytes = reclaimed.try_into().unwrap_or(u64::MAX);
+    Ok(())
 }
 
 fn is_bundle_filename(name: &str) -> bool {

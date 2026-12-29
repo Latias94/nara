@@ -20,6 +20,8 @@ mod project_tools;
 mod spatial_inspection;
 #[cfg(feature = "workflow")]
 mod starter;
+#[cfg(feature = "replay")]
+mod verify_budget;
 
 #[cfg(feature = "delivery")]
 mod model_placement;

@@ -6,6 +6,8 @@ pub(crate) use assets::prove_material_3d;
 mod contracts;
 mod freshness;
 mod inspection;
+pub(crate) mod product_graph;
+pub(crate) mod product_validation;
 mod segments;
 mod static_files;
 #[cfg(all(test, feature = "2d", feature = "3d"))]
@@ -187,17 +189,9 @@ fn open_receipted_archive(
             .map_err(DeliveryError::RecookRequired)?;
     check_stop(stop)?;
     let archive = NpakArchive::from_file(file)?;
-    #[cfg(not(feature = "gameplay"))]
-    if archive
-        .entries()
-        .iter()
-        .any(|entry| entry.kind == nara_asset::NpakEntryKind::Gameplay)
-    {
-        return Err(DeliveryError::RecookRequired(io::Error::new(
-            io::ErrorKind::InvalidData,
-            "Gameplay catalogs require the gameplay Cook feature",
-        )));
-    }
+    // All Bake and delivery readers share this entry point, including readers
+    // that only record dependencies for a subset of the sources.
+    freshness::check_archive_kinds(&archive).map_err(DeliveryError::RecookRequired)?;
     Ok(Some(BakeArchive {
         archive,
         receipt,
@@ -664,19 +658,24 @@ impl From<PrefabError> for DeliveryError {
     }
 }
 
-// A cache from a gameplay-enabled host can also be opened by a stock Cook build.
+// ADR-015 sets the AI product ceiling independently of the codec's wire limits.
+const _: () = assert!(
+    nara_asset::NpakEntryKind::AiBundle
+        .default_max_product_bytes()
+        .unwrap()
+        == crate::AI_BUNDLE_MAX_BYTES
+);
 #[cfg(feature = "gameplay")]
-const MAX_GAMEPLAY_COOKED_BYTES: usize = nara_gameplay::GameplayLimits::MAX.max_cooked_bytes;
-#[cfg(not(feature = "gameplay"))]
-const MAX_GAMEPLAY_COOKED_BYTES: usize = 16 * 1024 * 1024;
+const _: () = assert!(
+    nara_asset::NpakEntryKind::Gameplay
+        .default_max_product_bytes()
+        .unwrap()
+        == nara_gameplay::GameplayLimits::MAX.max_cooked_bytes
+);
 
 /// Format limits apply equally to external tools and cached imports.
 pub(crate) fn product_byte_limit(kind: nara_asset::NpakEntryKind) -> Option<usize> {
-    match kind {
-        nara_asset::NpakEntryKind::AiBundle => Some(crate::AI_BUNDLE_MAX_BYTES),
-        nara_asset::NpakEntryKind::Gameplay => Some(MAX_GAMEPLAY_COOKED_BYTES),
-        _ => None,
-    }
+    kind.default_max_product_bytes()
 }
 
 fn raw_primary_forbidden(
@@ -726,10 +725,7 @@ pub(crate) fn portable_bake_importer(importer: &dyn nara_asset::AssetImporter) -
             | nara_asset::MATERIAL_3D_IMPORTER
             | nara_asset::IMAGE_IMPORTER
             | nara_asset::HDR_IMAGE_IMPORTER
-    ) && stock_importers()
-        .ok()
-        .and_then(|registry| registry.get(importer.id()))
-        .is_some_and(|stock| std::ptr::addr_eq(stock, importer))
+    ) && assets::importers::is_stock(importer).unwrap_or(false)
 }
 
 impl DeliveryError {
@@ -1257,19 +1253,13 @@ fn export_with_policy(
         }
     };
     check_export_stop(&mut stop)?;
-    #[cfg(all(unix, feature = "web-export"))]
+    #[cfg(feature = "web-export")]
     if target == ExportTarget::Web {
         web::prepare_publication(temporary.path())?;
     }
-    nara_core::fs::publish_dir_noreplace(temporary.path(), &output).map_err(|error| {
-        if error.kind() == io::ErrorKind::AlreadyExists || fs::symlink_metadata(&output).is_ok() {
-            DeliveryError::DestinationExists(output.clone())
-        } else {
-            error.into()
-        }
+    publish_export(temporary, &output, &mut stop, || {
+        nara_asset::source::SourceDirectory::open_root(&parent)?.sync_entries()
     })?;
-    let _ = temporary.keep();
-    nara_asset::source::SourceDirectory::open_root(&parent)?.sync_entries()?;
     let mut report = cooker.report(
         output.join(asset_file),
         Some(output.join(executable_name)),
@@ -1479,4 +1469,53 @@ fn check_export_stop(stop: &mut impl FnMut() -> bool) -> Result<(), DeliveryErro
     } else {
         Ok(())
     }
+}
+
+fn publish_export(
+    temporary: tempfile::TempDir,
+    output: &Path,
+    stop: &mut impl FnMut() -> bool,
+    sync_parent: impl FnOnce() -> io::Result<()>,
+) -> Result<(), DeliveryError> {
+    check_export_stop(stop)?;
+    nara_core::fs::publish_dir_noreplace(temporary.path(), output).map_err(|error| {
+        if error.kind() == io::ErrorKind::AlreadyExists || fs::symlink_metadata(output).is_ok() {
+            DeliveryError::DestinationExists(output.to_owned())
+        } else {
+            error.into()
+        }
+    })?;
+    let _ = temporary.keep();
+    sync_parent().map_err(|error| {
+        io::Error::new(
+            error.kind(),
+            format!(
+                "export already published at '{}', but parent directory sync failed: {error}",
+                output.display()
+            ),
+        )
+    })?;
+    Ok(())
+}
+
+#[test]
+fn export_commit_distinguishes_cancellation_from_failed_parent_sync() {
+    let root = tempfile::tempdir().unwrap();
+    let output = root.path().join("web");
+    let stage = || {
+        let temp = tempfile::tempdir_in(root.path()).unwrap();
+        fs::write(temp.path().join("index.html"), b"complete").unwrap();
+        temp
+    };
+    assert!(matches!(
+        publish_export(stage(), &output, &mut || true, || panic!()),
+        Err(DeliveryError::ExportInterrupted)
+    ));
+    assert!(!output.exists());
+    let err = publish_export(stage(), &output, &mut || false, || {
+        Err(io::Error::other("injected failure"))
+    })
+    .unwrap_err();
+    assert!(err.to_string().contains("already published"));
+    assert_eq!(fs::read(output.join("index.html")).unwrap(), b"complete");
 }

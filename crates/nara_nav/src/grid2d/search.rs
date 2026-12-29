@@ -32,6 +32,22 @@ pub struct GridPath2d {
     pub expansions: usize,
 }
 
+#[derive(Default)]
+struct SearchBuffers {
+    costs: Vec<u64>,
+    parents: Vec<usize>,
+    touched: Vec<usize>,
+    queue: BinaryHeap<Reverse<(u64, u64, usize)>>,
+}
+impl super::SearchStorage for SearchBuffers {
+    fn reserved_bytes(&self) -> usize {
+        self.costs.capacity() * size_of::<u64>()
+            + (self.parents.capacity() + self.touched.capacity()) * size_of::<usize>()
+            + self.queue.capacity() * size_of::<Reverse<(u64, u64, usize)>>()
+    }
+}
+thread_local! { static SEARCH: std::cell::RefCell<SearchBuffers> = Default::default(); }
+
 impl GridNav2d {
     pub fn find_path_astar(
         &self,
@@ -65,67 +81,82 @@ impl GridNav2d {
             return None;
         }
         let start_index = self.layout.index(start)?;
-        let mut minimum = DEFAULT_COST;
-        let mut jumps = jumps && options.diagonal;
-        if self.custom_costs != 0 {
-            let initial = self.cells[start_index].cost;
-            minimum = initial;
-            for cell in self.cells.iter().filter(|cell| cell.passable(mask)) {
-                minimum = minimum.min(cell.cost);
-                jumps &= cell.cost == initial;
-            }
-        }
+        let (minimum, maximum) = if self.custom_costs == 0 {
+            (DEFAULT_COST, DEFAULT_COST)
+        } else {
+            self.cost_range(mask)?
+        };
+        let jumps = jumps && options.diagonal && minimum == maximum;
         let heuristic = |cell: GridCell| distance(cell, goal, minimum, options.diagonal);
-        let mut costs = vec![u64::MAX; self.cells.len()];
-        let mut parents = vec![start_index; self.cells.len()];
-        costs[start_index] = 0;
-        // The row-major index orders equal (f, h) pairs by y, then x.
-        let mut queue =
-            BinaryHeap::from([Reverse((heuristic(start), heuristic(start), start_index))]);
-        let mut expansions = 0;
-        while let Some(Reverse((estimate, remaining, index))) = queue.pop() {
-            let cost = estimate - remaining;
-            if costs[index] != cost {
-                continue;
+        SEARCH.with_borrow_mut(|slot| {
+            let guard = super::SearchGuard(slot);
+            let SearchBuffers {
+                costs,
+                parents,
+                touched,
+                queue,
+            } = &mut *guard.0;
+            // Only clear visited cells, including after early returns and budget exits.
+            for index in touched.drain(..) {
+                costs[index] = u64::MAX;
             }
-            let cell = self.layout.cell(index);
-            if cell == goal {
-                return Some(GridPath2d {
-                    cells: trace(self.layout, &parents, index, options.smooth),
-                    total_cost: cost,
-                    expansions,
-                });
+            if costs.len() < self.cells.len() {
+                costs.resize(self.cells.len(), u64::MAX);
+                parents.resize(self.cells.len(), 0);
             }
-            if expansions == options.max_expansions {
-                return None;
-            }
-            expansions += 1;
-            let incoming = self.layout.cell(parents[index]).direction_to(cell);
-            for dir in DIRECTIONS {
-                if !options.diagonal && diagonal(dir) {
+            touched.push(start_index);
+            costs[start_index] = 0;
+            parents[start_index] = start_index;
+            queue.clear();
+            queue.push(Reverse((heuristic(start), heuristic(start), start_index)));
+            let mut expansions = 0;
+            while let Some(Reverse((estimate, remaining, index))) = queue.pop() {
+                let cost = estimate - remaining;
+                if costs[index] != cost {
                     continue;
                 }
-                let next = if jumps {
-                    if !self.successor(cell, incoming, dir, mask) {
+                let cell = self.layout.cell(index);
+                if cell == goal {
+                    return Some(GridPath2d {
+                        cells: trace(self.layout, parents, index, options.smooth),
+                        total_cost: cost,
+                        expansions,
+                    });
+                }
+                if expansions == options.max_expansions {
+                    return None;
+                }
+                expansions += 1;
+                let incoming = self.layout.cell(parents[index]).direction_to(cell);
+                for dir in DIRECTIONS {
+                    if !options.diagonal && diagonal(dir) {
                         continue;
                     }
-                    self.jump(cell, dir, goal, mask)
-                } else {
-                    self.step(cell, dir, mask)
-                };
-                let Some(next) = next else { continue };
-                let target = self.layout.index(next)?;
-                let candidate =
-                    cost + distance(cell, next, self.cells[target].cost, options.diagonal);
-                if candidate < costs[target] {
-                    costs[target] = candidate;
-                    parents[target] = index;
-                    let h = heuristic(next);
-                    queue.push(Reverse((candidate + h, h, target)));
+                    let next = if jumps {
+                        if !self.successor(cell, incoming, dir, mask) {
+                            continue;
+                        }
+                        self.jump(cell, dir, goal, mask)
+                    } else {
+                        self.step(cell, dir, mask)
+                    };
+                    let Some(next) = next else { continue };
+                    let target = self.layout.index(next)?;
+                    let candidate =
+                        cost + distance(cell, next, self.cells[target].cost, options.diagonal);
+                    if candidate < costs[target] {
+                        if costs[target] == u64::MAX {
+                            touched.push(target);
+                        }
+                        costs[target] = candidate;
+                        parents[target] = index;
+                        let h = heuristic(next);
+                        queue.push(Reverse((candidate + h, h, target)));
+                    }
                 }
             }
-        }
-        None
+            None
+        })
     }
 
     // With corner cutting forbidden, a side turn is forced when the same
@@ -206,4 +237,22 @@ fn trace(layout: Layout, parents: &[usize], mut index: usize, smooth: bool) -> V
     }
     cells.reverse();
     cells
+}
+
+#[test]
+fn oversized_workspace_released_on_success_and_budget_exit() {
+    use super::SearchStorage;
+    let grid = GridNav2d::new(512, 512, 1., glam::Vec2::ZERO).unwrap();
+    for max_expansions in [1, 0] {
+        let path = grid.find_path_astar(
+            GridCell::new(0, 0),
+            GridCell::new(1, 0),
+            GridPathOptions {
+                max_expansions,
+                ..Default::default()
+            },
+        );
+        assert_eq!(path.is_some(), max_expansions == 1);
+        SEARCH.with_borrow(|b| assert_eq!(b.reserved_bytes(), 0));
+    }
 }

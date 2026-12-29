@@ -12,7 +12,6 @@ blake3.workspace = true
 nara_core.workspace = true
 thiserror.workspace = true
 nara_ecs = { workspace = true, optional = true }
-nara_reflect = { workspace = true, optional = true }
 serde = { workspace = true, optional = true }
 
 [dev-dependencies]
@@ -21,7 +20,6 @@ uuid = { workspace = true, features = ["v5"] }
 
 [features]
 default = []
-runtime = ["dep:nara_ecs", "nara_reflect?/runtime"]
-reflect = ["dep:nara_reflect"]
+runtime = ["dep:nara_ecs"]
 serde = ["dep:serde", "nara_core/serde"]
 hot-reload = ["runtime"]

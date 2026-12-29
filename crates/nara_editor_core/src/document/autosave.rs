@@ -34,6 +34,21 @@ pub(super) struct AutosaveManager {
     publication: Arc<Publication>,
 }
 
+// A Save As leaves the original independently openable. Its next owner may
+// already have replaced the recovery file when durability is finally confirmed.
+#[derive(Clone)]
+pub(super) struct RetainedAutosave {
+    manager: AutosaveManager,
+    digest: [u8; 32],
+}
+
+fn snapshot_digest(file: &mut std::fs::File) -> io::Result<[u8; 32]> {
+    Ok(document_digest(&read_bounded(
+        file,
+        disk::DOCUMENT_BYTE_LIMIT as usize + MAX_HEADER,
+    )?))
+}
+
 struct Publication {
     state: AtomicU8,
     epoch: std::sync::Mutex<u64>,
@@ -127,7 +142,7 @@ impl Cleanup {
     fn run(self) -> Result<(), EditorError> {
         let epoch = self.0.publication.lock_epoch();
         if *epoch == self.1 {
-            self.0.remove(epoch)?;
+            self.0.remove(epoch, None)?;
         }
         Ok(())
     }
@@ -143,13 +158,24 @@ impl Drop for Cleanup {
 }
 
 impl AutosaveManager {
-    fn remove(&self, epoch: std::sync::MutexGuard<'_, u64>) -> Result<(), EditorError> {
+    fn remove(
+        &self,
+        epoch: std::sync::MutexGuard<'_, u64>,
+        expected: Option<[u8; 32]>,
+    ) -> Result<(), EditorError> {
         if self.publication.state.load(Ordering::Acquire) == EMPTY {
             return Ok(());
         }
         let remove = || -> io::Result<SafeDir> {
             let dir = directory(&self.root)?;
-            dir.open_publish_file(&filename(&self.relative))?.remove()?;
+            let mut file = dir.open_publish_file(&filename(&self.relative))?;
+            if let Some(expected) = expected
+                && snapshot_digest(file.file())? != expected
+            {
+                drop(file);
+                return Ok(dir);
+            }
+            file.remove()?;
             Ok(dir)
         };
         let directory = match remove() {
@@ -214,6 +240,7 @@ pub fn detect_autosave_recovery(
 impl EditorSession {
     /// Bind a path-backed scene to the project's private recovery directory.
     pub fn enable_autosave(&mut self, root: &Path) -> Result<(), EditorError> {
+        self.poll_gizmo_lease();
         let path = self.document.path().ok_or(EditorError::NoPath)?;
         let relative = path
             .strip_prefix(root)
@@ -232,6 +259,35 @@ impl EditorSession {
         Ok(())
     }
 
+    pub(super) fn fence_autosave(&self) {
+        if let Some(manager) = &self.autosave {
+            *manager.publication.lock_epoch() += 1;
+        }
+    }
+
+    // Save As changes which file future snapshots belong to. Keep the old
+    // publication (including its epoch) until the replacement is durable.
+    pub(super) fn preserve_saved_autosave(&mut self) {
+        self.durability_pending = true;
+        if let Some(manager) = &self.autosave
+            && self.document.path().is_some_and(|path| {
+                !disk::same_target_path(path, &manager.root.join(manager.relative.as_str()))
+            })
+        {
+            if manager.publication.state.load(Ordering::Acquire) == OWNED
+                && let Ok(digest) = directory(&manager.root)
+                    .and_then(|dir| dir.open_file(&filename(&manager.relative)))
+                    .and_then(|mut file| snapshot_digest(&mut file))
+            {
+                self.retained_autosaves.push(RetainedAutosave {
+                    manager: manager.clone(),
+                    digest,
+                });
+            }
+            self.refresh_autosave_path();
+        }
+    }
+
     pub(super) fn refresh_autosave_path(&mut self) {
         if let Some(manager) = self.autosave.take()
             && self.document.path().is_some()
@@ -248,7 +304,10 @@ impl EditorSession {
     }
 
     pub fn can_autosave(&self) -> bool {
-        self.autosave.is_some() && !self.has_autosave_recovery() && self.is_dirty()
+        self.autosave.as_ref().is_some_and(|manager| {
+            let state = manager.publication.state.load(Ordering::Acquire);
+            state != PENDING && (!self.durability_pending || state == EMPTY)
+        }) && self.is_dirty()
     }
 
     pub fn write_autosave(&self) -> Result<bool, EditorError> {
@@ -259,7 +318,7 @@ impl EditorSession {
     }
 
     pub fn autosave_snapshot(&self) -> Result<Option<AutosaveSnapshot>, EditorError> {
-        if !self.can_autosave() || self.gesture_active() {
+        if !self.can_autosave() || self.gesture.is_some() {
             return Ok(None);
         }
         let manager = self.autosave.as_ref().ok_or(EditorError::NoPath)?;
@@ -281,7 +340,7 @@ impl EditorSession {
         &self,
     ) -> Option<impl FnOnce() -> Result<(), EditorError> + Send + use<>> {
         let manager = self.autosave.as_ref()?;
-        if self.is_dirty() || self.has_autosave_recovery() {
+        if self.durability_pending || self.is_dirty() || self.has_autosave_recovery() {
             return None;
         }
         let publication = &manager.publication;
@@ -299,24 +358,38 @@ impl EditorSession {
     }
 
     pub fn clear_autosave(&self) -> Result<(), EditorError> {
-        let Some(manager) = &self.autosave else {
+        // The shell also calls this method during ordinary shutdown.
+        if self.durability_pending {
             return Ok(());
-        };
-        let mut epoch = manager.publication.lock_epoch();
-        *epoch += 1;
-        manager.remove(epoch)
+        }
+        self.remove_autosaves()
+    }
+
+    fn remove_autosaves(&self) -> Result<(), EditorError> {
+        let retained = self
+            .retained_autosaves
+            .iter()
+            .map(|saved| (&saved.manager, Some(saved.digest)));
+        for (manager, expected) in
+            retained.chain(self.autosave.iter().map(|current| (current, None)))
+        {
+            let mut epoch = manager.publication.lock_epoch();
+            *epoch += 1;
+            manager.remove(epoch, expected)?;
+        }
+        Ok(())
     }
 
     pub fn clear_clean_autosave(&self) -> Result<(), EditorError> {
-        if !self.is_dirty() && !self.has_autosave_recovery() {
+        if !self.durability_pending && !self.is_dirty() && !self.has_autosave_recovery() {
             self.clear_autosave()?;
         }
         Ok(())
     }
 
     pub fn discard_autosave_recovery(&self) -> Result<(), EditorError> {
-        if self.has_autosave_recovery() {
-            self.clear_autosave()?;
+        if self.has_autosave_recovery() || self.durability_pending {
+            self.remove_autosaves()?;
         }
         Ok(())
     }
@@ -549,5 +622,71 @@ mod tests {
         assert!(session.autosave_snapshot().unwrap().is_some());
         session.clear_autosave().unwrap();
         assert!(detect_autosave_recovery(root, SCENE).is_none());
+    }
+
+    #[test]
+    fn uncertain_publication_protects_recovery_even_from_queued_cleanup_and_close() {
+        let project = setup();
+        let root = project.path();
+        let mut session = open(root);
+        add(&mut session);
+        assert!(session.write_autosave().unwrap());
+        session.undo().unwrap();
+        let cleanup = session.autosave_cleanup().unwrap();
+        session.redo().unwrap();
+        disk::FAIL_SCENE_SYNC.set(true);
+        session.save().unwrap();
+        cleanup().unwrap();
+        assert!(!session.is_dirty());
+        assert!(session.autosave_cleanup().is_none());
+        session.clear_clean_autosave().unwrap();
+        session.clear_autosave().unwrap();
+        let mut workspace = DocumentWorkspace::new();
+        let id = workspace.open_scene(session).unwrap();
+        workspace.close_document(id).unwrap();
+        assert!(detect_autosave_recovery(root, SCENE).is_some());
+    }
+
+    #[test]
+    fn uncertain_save_as_retains_original_until_confirmed_and_rebinds_new_writes() {
+        let project = setup();
+        let root = project.path();
+        let mut session = open(root);
+        add(&mut session);
+        assert!(session.write_autosave().unwrap());
+        let copy = "assets/copy.scene.ron";
+        disk::FAIL_SCENE_SYNC.set(true);
+        session.save_as(root.join(copy)).unwrap();
+        assert!(detect_autosave_recovery(root, SCENE).is_some());
+        assert_eq!(session.autosave.as_ref().unwrap().relative.as_str(), copy);
+        add(&mut session);
+        assert!(session.write_autosave().unwrap());
+        assert!(detect_autosave_recovery(root, copy).is_some());
+        assert!(detect_autosave_recovery(root, SCENE).is_some());
+        session.save().unwrap();
+        assert!(detect_autosave_recovery(root, SCENE).is_none());
+        add(&mut session);
+        assert!(session.write_autosave().unwrap());
+        assert!(detect_autosave_recovery(root, copy).is_some());
+        assert!(detect_autosave_recovery(root, SCENE).is_none());
+    }
+
+    #[test]
+    fn confirming_a_copy_never_clears_a_reopened_originals_new_snapshot() {
+        let project = setup();
+        let root = project.path();
+        let mut copy = open(root);
+        add(&mut copy);
+        assert!(copy.write_autosave().unwrap());
+        disk::FAIL_SCENE_SYNC.set(true);
+        copy.save_as(root.join("assets/copy.scene.ron")).unwrap();
+        let mut original = open(root);
+        original.discard_autosave_recovery().unwrap();
+        add(&mut original);
+        assert!(original.write_autosave().unwrap());
+        copy.save().unwrap();
+        let mut reopened = open(root);
+        assert!(reopened.restore_autosave_recovery().unwrap());
+        assert_eq!(reopened.document().scene(), original.document().scene());
     }
 }

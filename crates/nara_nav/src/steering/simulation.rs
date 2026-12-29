@@ -246,7 +246,7 @@ pub(crate) fn update(
             nav.set_changed();
         }
 
-        budget.history.retain(|&entity, _| {
+        budget.retain(|entity| {
             agents
                 .get(entity)
                 .is_ok_and(|(_, agent)| agent.enabled && agent.destination().is_some())
@@ -269,20 +269,15 @@ pub(crate) fn update(
                 }
                 zero_velocity(&mut agent);
             }
-            budget
-                .history
-                .retain(|entity, _| current.contains_key(entity));
+            budget.retain(|entity| current.contains_key(&entity));
             std::mem::swap(previous, current);
             metrics.repath_queue_us = clock.lap();
             return;
         }
-        entities.clear();
-        entities.extend(
-            agents
-                .iter()
-                .map(|(entity, _)| (budget.priority(entity), order(entity))),
+        budget.queue(
+            entities,
+            agents.iter().map(|(entity, _)| (entity, order(entity))),
         );
-        entities.sort_unstable();
         metrics.repath_queue_us = clock.lap();
         let mut ordered = agents.iter_many_mut(entities.iter().map(|&(_, (_, entity))| entity));
         while let Some(Ok((entity, mut agent))) = ordered.fetch_next() {
@@ -442,9 +437,7 @@ pub(crate) fn update(
             }
         }
     }
-    budget
-        .history
-        .retain(|entity, _| current.contains_key(entity));
+    budget.retain(|entity| current.contains_key(&entity));
     std::mem::swap(previous, current);
     metrics.path_planning_us = clock.lap();
     metrics.active_agents = moving.len();
@@ -457,6 +450,7 @@ pub(crate) fn update(
     metrics.spatial_index_us = clock.lap();
     for worker in orca.iter_mut() {
         worker.infeasible = 0;
+        worker.work = Default::default();
     }
     metrics.avoidance_neighbors_tested = solve_crowd(
         moving,
@@ -466,7 +460,10 @@ pub(crate) fn update(
         orca,
         &tiled.map_or(&nav.runtime, |g| &g.runtime).world.view(),
     );
-    metrics.avoidance_infeasible = orca.iter().map(|w| w.infeasible).sum();
+    for worker in orca.iter() {
+        metrics.avoidance_infeasible += worker.infeasible;
+        metrics.add_work(&worker.work);
+    }
     metrics.avoidance_us = clock.lap();
     for frame in moving.iter() {
         let Ok((entity, mut agent)) = agents.get_mut(frame.entity) else {

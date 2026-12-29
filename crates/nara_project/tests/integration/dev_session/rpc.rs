@@ -43,6 +43,7 @@ fn rpc_guest() {
             let result = match request.command {
                 Cmd::AcquireLease { .. } => Event::LeaseGranted { lease_id: 42 },
                 Cmd::QueryReadiness => Event::Readiness(ready),
+                Cmd::StepHostFrame => continue,
                 Cmd::Stop => Event::Stopped,
                 _ => panic!("unexpected control"),
             };
@@ -60,6 +61,13 @@ fn rpc_guest() {
             ..Default::default()
         };
         let request = wire::decode_request(&frame).unwrap();
+        if std::path::Path::new("hold").exists() {
+            std::fs::write("submitted", b"").unwrap();
+            while std::path::Path::new("hold").exists() {
+                assert!(std::time::Instant::now() < deadline);
+                thread::yield_now();
+            }
+        }
         let flood = matches!(request, SessionRpcRequest::Sync(_));
         let result = match request {
             SessionRpcRequest::Observe(q) => {
@@ -102,6 +110,14 @@ fn rpc_guest() {
                     replay_records: vec![],
                 })
             }
+            SessionRpcRequest::Patch(PatchRequest {
+                op: PatchOp::FieldRevert { .. },
+                ..
+            })
+            | SessionRpcRequest::Checkpoint(CheckpointRequest {
+                op: CheckpointOp::Rollback { .. },
+                ..
+            }) => continue,
             SessionRpcRequest::Patch(q) => {
                 assert_eq!(q.lease_id, 42);
                 assert!(matches!(q.op, PatchOp::LookupOp { .. }));
@@ -395,4 +411,81 @@ fn failed_actions_and_unmet_conditions_retain_the_receipt() {
         assert_eq!(outcome.error_code, Some(code));
         assert_eq!(outcome.value, expected);
     }
+}
+
+#[test]
+fn host_frame_timeout_retires_before_the_next_mutation() {
+    uncertain_timeout("host_frame");
+}
+#[test]
+fn patch_timeout_retires_before_the_next_mutation() {
+    uncertain_timeout("patch");
+}
+#[test]
+fn checkpoint_timeout_retires_before_the_next_mutation() {
+    uncertain_timeout("checkpoint");
+}
+
+fn uncertain_timeout(method: &str) {
+    let tmp = tempfile::tempdir().unwrap();
+    let mut session = spawn_guest(&tmp);
+    session.acquire_mutation_lease("timeout").unwrap();
+    let result = match method {
+        "patch" => session.command("patch", json!({"op":"field_revert", "key":{"session_epoch":1,"caller_id":1,"op_id":2}, "target_operation":{"session_epoch":1,"caller_id":1,"op_id":1}})).map(drop),
+        "checkpoint" => session.checkpoint(CheckpointOp::Rollback { checkpoint_id: 1 }).map(drop),
+        _ => session.step_host_frame(),
+    };
+    assert!(
+        matches!(result, Err(DevSessionError::ControlTimedOut)),
+        "{result:?}"
+    );
+    assert!(matches!(
+        session.acquire_mutation_lease("retry"),
+        Err(DevSessionError::Closed)
+    ));
+    assert_eq!(
+        session.stop().unwrap(),
+        nara_project::dev_session::DevSessionStop::AlreadyStopped
+    );
+}
+
+#[test]
+fn expired_reads_skip_late_responses_without_retiring_the_game() {
+    use std::{fs, time::Instant};
+    let tmp = tempfile::tempdir().unwrap();
+    let mut host = spawn_guest(&tmp);
+    host.acquire_mutation_lease("read").unwrap();
+    let hold = tmp.path().join("hold");
+    let submitted = tmp.path().join("submitted");
+    for (method, args) in [
+        ("observe", json!({"view":"entities","filter":{"limit":3}})),
+        ("checkpoint", json!({"op":"capabilities"})),
+        (
+            "patch",
+            json!({"op":"lookup_op","key":{"session_epoch":1,"op_id":2,"caller_id":3}}),
+        ),
+    ] {
+        fs::write(&hold, b"").unwrap();
+        let result = host.command_until(
+            method,
+            args,
+            Instant::now() + Duration::from_millis(200),
+            || false,
+        );
+        assert!(
+            matches!(result, Err(DevSessionError::ControlTimedOut)),
+            "{result:?}"
+        );
+        assert!(submitted.exists());
+        assert!(!host.outcome_unknown());
+        fs::remove_file(&submitted).unwrap();
+        fs::remove_file(&hold).unwrap();
+        assert!(host.readiness().unwrap().is_ready());
+    }
+    assert!(matches!(
+        host.command_until("run", json!({"op":"host_frame"}), Instant::now(), || false),
+        Err(DevSessionError::ControlTimedOut)
+    ));
+    assert!(host.readiness().unwrap().is_ready());
+    host.stop().unwrap();
 }

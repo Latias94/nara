@@ -14,8 +14,13 @@ use std::{
 mod roots;
 mod state;
 
+const SECTION_HEADER: &[u8; 8] = b"NARNAV\x01\x00";
+
 #[derive(Debug, thiserror::Error)]
 pub enum PortableNavError {
+    #[cfg(feature = "3d")]
+    #[error(transparent)]
+    Bake(#[from] crate::rollback::BakeCheckpointError),
     #[error("invalid navigation host checkpoint")]
     Invalid,
     #[error("navigation checkpoint capacity exceeded")]
@@ -43,7 +48,28 @@ struct Tables {
     #[cfg(feature = "3d")]
     spatial: roots::Catalog<hodox::verim::DVec3, 3>,
 }
+#[derive(Default)]
+struct Indices {
+    links: HashMap<OffMeshLinkId, usize>,
+    tokens: HashMap<*const (), usize>,
+    #[cfg(feature = "3d")]
+    publications: HashMap<u64, usize>,
+}
+const MAX_ROWS: usize = 1 << 20;
+fn charge_rows(budget: &mut BinaryBudget, n: usize, bytes: usize) -> Result<()> {
+    if n > MAX_ROWS {
+        return Err(Limit);
+    }
+    budget
+        .charge((n as u64).checked_mul(bytes as u64).ok_or(Limit)?)
+        .map_err(|_| Limit)
+}
+fn charge_collection<T>(budget: &mut BinaryBudget, n: usize) -> Result<()> {
+    charge_rows(budget, n, size_of::<T>() + 32)
+}
 pub(crate) struct Writer {
+    pub(crate) budget: BinaryBudget,
+    indices: Indices,
     out: Vec<u8>,
     tables: Tables,
     ordinals: HashMap<Entity, usize>,
@@ -54,6 +80,16 @@ pub(crate) struct Reader<'a> {
     pub(crate) budget: BinaryBudget,
 }
 impl Writer {
+    pub(crate) fn count<T>(&mut self, n: usize) -> Result<()> {
+        charge_collection::<T>(&mut self.budget, n)?;
+        self.put(&n)
+    }
+    // The embedded codec also charges internal allocations and validation work.
+    // Run its budgeted decoder on exactly the frames the reader will encounter.
+    pub(crate) fn bundle<const D: usize>(&mut self, bytes: &[u8]) -> Result<()> {
+        hodox_cook::CookedBundle::<D>::decode_with_budget(bytes, &mut self.budget)?;
+        self.blob(bytes)
+    }
     pub(crate) fn put(&mut self, v: &impl Wire) -> Result<()> {
         v.write(self)
     }
@@ -75,7 +111,7 @@ impl Writer {
             .iter()
             .filter_map(|(e, v)| Some((*self.ordinals.get(e)?, v)))
             .collect::<BTreeMap<_, _>>();
-        self.put(&rows.len())?;
+        self.count::<(usize, T)>(rows.len())?;
         for (i, v) in rows {
             self.put(&i)?;
             self.put(v)?;
@@ -96,16 +132,10 @@ impl<'a> Reader<'a> {
     }
     pub(crate) fn count<T>(&mut self) -> Result<usize> {
         let n = self.get::<usize>()?;
-        if n > 1 << 20 || n > self.input.len() {
+        if n > self.input.len() {
             return Err(Limit);
         }
-        self.budget
-            .charge(
-                (n as u64)
-                    .checked_mul((size_of::<T>() + 32) as u64)
-                    .ok_or(Limit)?,
-            )
-            .map_err(|_| Limit)?;
+        charge_collection::<T>(&mut self.budget, n)?;
         Ok(n)
     }
     pub(crate) fn rows<T: Wire>(&mut self) -> Result<HashMap<Entity, T>> {
@@ -232,7 +262,7 @@ macro_rules! sequence {
     ($t:ident) => {
         impl<T: Wire> Wire for $t<T> {
             fn write(&self, w: &mut Writer) -> Result<()> {
-                w.put(&self.len())?;
+                w.count::<T>(self.len())?;
                 for v in self {
                     w.put(v)?
                 }
@@ -248,7 +278,7 @@ sequence!(Vec);
 sequence!(VecDeque);
 impl<K: Wire + Ord, V: Wire> Wire for BTreeMap<K, V> {
     fn write(&self, w: &mut Writer) -> Result<()> {
-        w.put(&self.len())?;
+        w.count::<(K, V)>(self.len())?;
         for (k, v) in self {
             w.put(k)?;
             w.put(v)?
@@ -278,13 +308,15 @@ impl Wire for Entity {
 // Tokens are equality classes, numbered by first occurrence. Restores allocate fresh classes.
 impl Wire for Arc<()> {
     fn write(&self, w: &mut Writer) -> Result<()> {
-        let t = &mut w.tables.tokens;
-        let i = t
-            .iter()
-            .position(|a| Arc::ptr_eq(a, self))
-            .unwrap_or_else(|| {
-                t.push(self.clone());
-                t.len() - 1
+        let next = w.indices.tokens.len();
+        let i = *w
+            .indices
+            .tokens
+            .entry(Arc::as_ptr(self))
+            .or_insert_with(|| {
+                // Hold the allocation for the entire pass, including temporary values.
+                w.tables.tokens.push(self.clone());
+                next
             });
         w.put(&i)
     }
@@ -299,11 +331,8 @@ impl Wire for Arc<()> {
 }
 impl Wire for OffMeshLinkId {
     fn write(&self, w: &mut Writer) -> Result<()> {
-        let t = &mut w.tables.links;
-        let i = t.iter().position(|id| id == self).unwrap_or_else(|| {
-            t.push(*self);
-            t.len() - 1
-        });
+        let next = w.indices.links.len();
+        let i = *w.indices.links.entry(*self).or_insert(next);
         w.put(&i)
     }
     fn read(r: &mut Reader<'_>) -> Result<Self> {
@@ -317,11 +346,19 @@ impl Wire for OffMeshLinkId {
 }
 impl From<hodox_cook::CookError> for PortableNavError {
     fn from(e: hodox_cook::CookError) -> Self {
-        Self::Cook(e)
+        use hodox::wire::WireError;
+        match e {
+            hodox_cook::CookError::Wire(
+                WireError::BudgetExhausted | WireError::PayloadTooLarge | WireError::Overflow,
+            ) => Limit,
+            _ => Self::Cook(e),
+        }
     }
 }
 impl Writer {
     fn new(entities: &[Entity], dimension: u8) -> Result<Self> {
+        let mut budget = BinaryBudget::default();
+        charge_rows(&mut budget, entities.len(), 64)?;
         let ordinals = entities
             .iter()
             .copied()
@@ -330,8 +367,10 @@ impl Writer {
             .collect::<HashMap<_, _>>();
         check(ordinals.len() == entities.len())?;
         let mut w = Self {
-            out: b"NARNAV\x01\x00".to_vec(),
+            budget,
+            out: SECTION_HEADER.to_vec(),
             tables: Tables::default(),
+            indices: Default::default(),
             ordinals,
         };
         w.put(&dimension)?;
@@ -340,6 +379,9 @@ impl Writer {
     }
     fn finish(mut self) -> Result<Vec<u8>> {
         self.bytes(blake3::hash(&self.out).as_bytes())?;
+        self.budget
+            .charge(self.out.len() as u64)
+            .map_err(|_| Limit)?;
         Ok(self.out)
     }
     fn resource<T: nara_ecs::Resource + Wire>(&mut self, world: &World) -> Result<()> {
@@ -360,7 +402,7 @@ impl Writer {
             .enumerate()
             .filter_map(|(i, &e)| Some((i, world.get::<T>(e)?)))
             .collect::<Vec<_>>();
-        self.put(&rows.len())?;
+        self.count::<(Entity, T)>(rows.len())?;
         for (i, v) in rows {
             self.put(&i)?;
             self.put(v)?
@@ -384,9 +426,7 @@ impl<'a> Reader<'a> {
             max_payload_bytes: limits.max_payload_bytes.min(safe.max_payload_bytes),
         });
         budget.charge(data.len() as u64).map_err(|_| Limit)?;
-        budget
-            .charge((entities.len() as u64).checked_mul(64).ok_or(Limit)?)
-            .map_err(|_| Limit)?;
+        charge_rows(&mut budget, entities.len(), 64)?;
         let (input, hash) = data
             .split_at_checked(data.len().checked_sub(32).ok_or(Invalid)?)
             .ok_or(Invalid)?;
@@ -400,7 +440,7 @@ impl<'a> Reader<'a> {
             },
         };
         check(
-            r.take(8)? == b"NARNAV\x01\x00"
+            r.take(8)? == SECTION_HEADER
                 && r.get::<u8>()? == dimension
                 && r.get::<usize>()? == entities.len(),
         )?;
@@ -416,7 +456,7 @@ impl<'a> Reader<'a> {
             .filter(|&e| w.get::<T>(e).is_some())
             .collect::<Vec<_>>()
             .into_iter();
-        for _ in 0..self.count::<T>()? {
+        for _ in 0..self.count::<(Entity, T)>()? {
             let e = self.get::<Entity>()?;
             check(actual.next() == Some(e))?;
             rows.push((e, self.get()?));
@@ -441,6 +481,8 @@ macro_rules! section {
     ($export:ident, $import:ident, $d:literal, $query:ty, $steering:ty, $agent:ty, $obstacle:ty, $($extra:ty),*) => {
         /// Encode resources and component rows in the caller's stable entity order.
         pub fn $export(world: &World, entities: &[Entity]) -> Result<Vec<u8>> {
+            #[cfg(feature="3d")]
+            if $d == 3 { crate::tiled::rollback::admit_world(world,true)?; }
             let mut w = Writer::new(entities, $d)?;
             w.resource::<NavRepathConfig>(world)?;
             let query = world.get_resource::<$query>();
@@ -458,6 +500,8 @@ macro_rules! section {
         /// Validate the entire section against resident products and existing entity
         /// bindings. Publication begins only after the last component has passed.
         pub fn $import(world: &mut World, entities: &[Entity], bytes: &[u8], limits: BinaryLimits) -> Result<()> {
+            #[cfg(feature="3d")]
+            if $d == 3 { crate::tiled::rollback::admit_world(world,true)?; }
             let mut r = Reader::new(bytes, entities, $d, limits)?;
             let config = r.get::<Option<NavRepathConfig>>()?;
             let query = if r.get::<bool>()? {
@@ -564,13 +608,7 @@ impl Prepare for TiledNavMeshBakeSettings {
     fn prepare(r: &mut Reader<'_>, world: &World) -> Result<Option<Self>> {
         let v = r.get::<Option<Self>>()?;
         check(v.is_some() == world.contains_resource::<Self>())?;
-        check(v.is_none_or(|s| {
-            s.obstacle_change_epsilon >= 0.
-                && (s.deterministic
-                    || world
-                        .get_resource::<Self>()
-                        .is_none_or(|old| !old.deterministic))
-        }))?;
+        crate::tiled::rollback::admit(None, v.as_ref(), true)?;
         Ok(v)
     }
 }
@@ -599,11 +637,8 @@ impl Extra
 #[cfg(feature = "3d")]
 impl Writer {
     pub(crate) fn publication(&mut self, p: u64) -> Result<()> {
-        let v = &mut self.tables.publications;
-        let i = v.iter().position(|&n| n == p).unwrap_or_else(|| {
-            v.push(p);
-            v.len() - 1
-        });
+        let next = self.indices.publications.len();
+        let i = *self.indices.publications.entry(p).or_insert(next);
         self.put(&i)
     }
 }
@@ -624,7 +659,11 @@ impl Prepare for TiledNavMesh3d {
         let mut grid = r.get::<Option<Self>>()?;
         match (&mut grid, world.get_resource::<Self>()) {
             (Some(g), Some(old)) => {
-                if r.get::<Option<(Option<[u8; 32]>, f32)>>()? != old.baker_signature() {
+                let signature = r.get::<Option<(Option<[u8; 32]>, f32)>>()?;
+                if matches!(signature, Some((None, _))) {
+                    return Err(crate::rollback::BakeCheckpointError::MissingFingerprint.into());
+                }
+                if signature != old.baker_signature() {
                     return Err(Bundle);
                 }
                 g.bind_installed(old, r)?;
@@ -640,6 +679,183 @@ impl Prepare for TiledNavMesh3d {
 mod tests {
     use super::*;
     use glam::Vec3;
+    #[test]
+    fn interning_uses_first_encounter_and_preserves_aliases() {
+        let encode = |reverse: bool| {
+            let mut writer = Writer::new(&[], 3).unwrap();
+            let mut tokens = (0..128).map(|_| Arc::new(())).collect::<Vec<_>>();
+            let mut handles = (0..128)
+                .map(|_| OffMeshLinkId::allocate().unwrap())
+                .collect::<Vec<_>>();
+            if reverse {
+                tokens.reverse();
+                handles.reverse();
+            }
+            for i in (0..128).chain((0..128).rev()) {
+                writer.put(&tokens[i]).unwrap();
+                writer.put(&handles[i]).unwrap();
+                writer
+                    .publication(if reverse { 127 - i as u64 } else { i as u64 })
+                    .unwrap();
+            }
+            assert_eq!(writer.indices.tokens.len(), 128);
+            assert_eq!(writer.indices.links.len(), 128);
+            assert_eq!(writer.indices.publications.len(), 128);
+            writer.finish().unwrap()
+        };
+        assert_eq!(encode(false), encode(true));
+    }
+    #[test]
+    fn writer_and_reader_share_row_entity_and_cumulative_limits() {
+        let mut w = Writer::new(&[], 3).unwrap();
+        assert!(matches!(w.put(&vec![0u8; MAX_ROWS + 1]), Err(Limit)));
+        assert!(matches!(w.count::<(usize, u8)>(MAX_ROWS + 1), Err(Limit)));
+        let mut budget = BinaryBudget::default();
+        charge_rows(&mut budget, MAX_ROWS, 64).unwrap();
+        assert!(matches!(
+            charge_rows(&mut budget, MAX_ROWS + 1, 64),
+            Err(Limit)
+        ));
+        let values = vec![3u8; MAX_ROWS];
+        w.put(&values).unwrap();
+        let bytes = w.finish().unwrap();
+        let mut r = Reader::new(&bytes, &[], 3, Default::default()).unwrap();
+        assert_eq!(r.get::<Vec<u8>>().unwrap(), values);
+        let mut w = Writer::new(&[], 3).unwrap();
+        w.budget
+            .charge(BinaryLimits::default().max_total_bytes - 64)
+            .unwrap();
+        assert!(matches!(w.put(&vec![1u64; 2]), Err(Limit)));
+        #[cfg(feature = "2d")]
+        {
+            let entities = vec![Entity::PLACEHOLDER; MAX_ROWS + 1];
+            assert!(matches!(export_2d(&World::new(), &entities), Err(Limit)));
+            assert!(matches!(
+                Reader::new(&bytes, &entities, 3, Default::default()),
+                Err(Limit)
+            ));
+        }
+    }
+    #[test]
+    fn shared_product_charges_every_reconstruction_on_both_sides() {
+        let mesh = Arc::new(tiles(0.).next().unwrap().1.mesh().clone());
+        let a = NavMesh3dQuery::new(mesh.clone()).unwrap();
+        let b = NavMesh3dQuery::new(mesh).unwrap();
+        let mut w = Writer::new(&[], 3).unwrap();
+        a.write_host(&mut w).unwrap();
+        let first = w.budget.used();
+        b.write_host(&mut w).unwrap();
+        let work = w.budget.used();
+        assert!(work > first);
+        let data = w.finish().unwrap();
+        let total = work + data.len() as u64;
+        for limit in [total - 1, total] {
+            let limits = BinaryLimits {
+                max_total_bytes: limit,
+                ..Default::default()
+            };
+            let mut r = Reader::new(&data, &[], 3, limits).unwrap();
+            NavMesh3dQuery::read_host(&mut r, &a).unwrap();
+            let read = NavMesh3dQuery::read_host(&mut r, &b);
+            assert_eq!(read.is_ok(), limit == total);
+            let mut w = Writer::new(&[], 3).unwrap();
+            w.budget = BinaryBudget::new(limits);
+            a.write_host(&mut w).unwrap();
+            b.write_host(&mut w).unwrap();
+            assert_eq!(matches!(w.finish(), Err(Limit)), limit < total);
+        }
+    }
+    #[test]
+    fn dynamic_area_and_old_recipe_use_their_own_products() {
+        let make =
+            |y| NavMesh3dQuery::new(Arc::new(tiles(y).next().unwrap().1.mesh().clone())).unwrap();
+        let old = make(2.);
+        let path = old
+            .find_path(Vec3::new(1., 2., 1.), Vec3::new(6., 2., 6.), 0.)
+            .unwrap();
+        let mut q = make(0.);
+        q.set_triangle_area(0, NavAreaId(1)).unwrap();
+        let digest = q.world_digest();
+        let mut source = World::new();
+        source.insert_resource(q);
+        let mut agent = NavAgent3d::default();
+        agent.follow_path(path);
+        let e = source.spawn(agent).id();
+        let bytes = export_3d(&source, &[e]).unwrap();
+        let mut target = World::new();
+        target.insert_resource(make(0.));
+        let t = target.spawn(NavAgent3d::default()).id();
+        import_3d(&mut target, &[t], &bytes, Default::default()).unwrap();
+        assert_eq!(target.resource::<NavMesh3dQuery>().world_digest(), digest);
+        assert_eq!(bytes, export_3d(&target, &[t]).unwrap());
+        target.insert_resource(make(1.));
+        assert!(matches!(
+            import_3d(&mut target, &[t], &bytes, Default::default()),
+            Err(Bundle)
+        ));
+    }
+    #[test]
+    fn import_rejects_nonportable_work_before_publication() {
+        use crate::rollback::BakeCheckpointError;
+        let mut w = Writer::new(&[], 3).unwrap();
+        w.put(&crate::tiled::DirtyNavTiles::default()).unwrap();
+        let n = w.out.len();
+        w.out[n - 4..].copy_from_slice(&1u32.to_le_bytes());
+        let bytes = w.finish().unwrap();
+        let mut reader = Reader::new(&bytes, &[], 3, Default::default()).unwrap();
+        assert!(matches!(
+            reader.get::<crate::tiled::DirtyNavTiles>(),
+            Err(Bake(BakeCheckpointError::Unsettled))
+        ));
+
+        let mut target = world();
+        target.insert_resource(TiledNavMeshBakeSettings {
+            deterministic: true,
+            ..Default::default()
+        });
+        let mut w = Writer::new(&[], 3).unwrap();
+        w.put(&Some(TiledNavMeshBakeSettings::default())).unwrap();
+        let bytes = w.finish().unwrap();
+        let mut reader = Reader::new(&bytes, &[], 3, Default::default()).unwrap();
+        assert!(matches!(
+            TiledNavMeshBakeSettings::prepare(&mut reader, &target),
+            Err(Bake(BakeCheckpointError::Settings))
+        ));
+        assert!(target.resource::<TiledNavMeshBakeSettings>().deterministic);
+    }
+
+    #[test]
+    fn imported_connectivity_uses_the_new_decision_authority() {
+        let mut world = World::new();
+        let mesh = tiles(0.).next().unwrap().1.mesh().clone();
+        let mut query = NavMesh3dQuery::new(Arc::new(mesh)).unwrap();
+        let old = query.stage_connectivity(false).unwrap();
+        world.insert_resource(query);
+        let bytes = export_3d(&world, &[]).unwrap();
+        import_3d(&mut world, &[], &bytes, Default::default()).unwrap();
+        let mut query = world.resource_mut::<NavMesh3dQuery>();
+        assert!(query.cancel_connectivity(&old).is_err());
+        let active = query.connectivity_token().unwrap();
+        query.finalize_connectivity(&active).unwrap();
+        assert!(query.stage_connectivity(true).is_ok());
+    }
+    #[test]
+    fn portable_binding_checks_the_envelope_before_a_first_mount() {
+        let mut target = World::new();
+        let grid = |radius| {
+            TiledNavMesh3d::new_with_profile(
+                Default::default(),
+                id::AgentProfile::new(radius, 2., 0.5, 1.).unwrap(),
+            )
+            .unwrap()
+        };
+        target.insert_resource(grid(0.4));
+        let bytes = export_3d(&target, &[]).unwrap();
+        target.insert_resource(grid(0.5));
+        let previous = export_3d(&target, &[]).unwrap();
+        assert!(import_3d(&mut target, &[], &bytes, Default::default()).is_err());
+        assert_eq!(export_3d(&target, &[]).unwrap(), previous);
+    }
     fn tiles(y: f32) -> impl Iterator<Item = (NavTileCoord, NavMeshTile3d)> {
         (0..2).map(move |x| {
             let p = Vec3::new(x as f32 * 8., y, 0.);
@@ -683,6 +899,7 @@ mod tests {
             .prepare_batch(tiles(2.), owner(2))
             .unwrap();
         let bytes = export_3d(&source, &[]).unwrap();
+        assert_eq!(&bytes[..9], b"NARNAV\x01\x00\x03");
         for accept in [false, true] {
             let mut target = world();
             import_3d(&mut target, &[], &bytes, Default::default()).unwrap();
