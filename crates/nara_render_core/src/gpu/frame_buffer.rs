@@ -15,6 +15,11 @@ const MAX_CACHED_BYTES: u64 = RenderMemoryBudget::DEFAULT_DESKTOP_FRAME_RING_BUD
 #[path = "../../tests/unit/gpu/frame_buffer.rs"]
 mod tests;
 
+struct PooledSlot {
+    size: u64,
+    reuse: Option<Upload>,
+}
+
 struct Upload {
     staging: GpuMapBuffer,
     destination: wgpu::Buffer,
@@ -112,13 +117,7 @@ impl FrameRingBuffer {
             && (in_flight + self.idle.len() > self.max_slots
                 || self.cached_bytes > self.max_cached_bytes)
         {
-            let (oldest, _) = self
-                .idle
-                .iter()
-                .enumerate()
-                .min_by_key(|(_, slot)| slot.last_used)
-                .expect("idle is nonempty");
-            self.cached_bytes -= self.idle.swap_remove(oldest).bytes();
+            self.evict_oldest().expect("idle is nonempty");
         }
     }
 
@@ -232,42 +231,154 @@ impl FrameRingBuffer {
         bytes: &[u8],
     ) -> Result<(wgpu::Buffer, GpuAllocationId), WgpuRenderError> {
         self.begin_frame(context.epoch());
-        let device = context.device();
+        let limit = context.device().limits().max_buffer_size;
+        Self::validate_upload(label, bytes, limit)?;
+        let request = (label, usage, bytes);
+        let pooled = self.reserve_pooled(context.epoch(), limit, &[request]);
+        if pooled.is_none() {
+            self.admit_uncached((bytes.len() as u64).saturating_mul(2))?;
+        }
+        self.record_upload(context, encoder, work, request, pooled.map(|[slot]| slot))
+    }
+
+    /// Uploads streams in request order using only pooled staging/destination pairs.
+    /// Capacity rejection leaves the ring, encoder and work counters untouched. Call
+    /// [`Self::begin_frame`] to reclaim completed mappings before admission.
+    pub fn upload_pooled_batch<const N: usize>(
+        &mut self,
+        context: &GpuContext,
+        encoder: &mut wgpu::CommandEncoder,
+        work: &mut WgpuNativeWorkStats,
+        requests: [(&'static str, wgpu::BufferUsages, &[u8]); N],
+    ) -> Result<[wgpu::Buffer; N], WgpuRenderError> {
+        let limit = context.device().limits().max_buffer_size;
+        for &(label, _, bytes) in &requests {
+            Self::validate_upload(label, bytes, limit)?;
+        }
+        let slots = self
+            .reserve_pooled(context.epoch(), limit, &requests)
+            .ok_or(WgpuRenderError::Capacity("frame ring pooled upload batch"))?;
+        let mut buffers = [const { None }; N];
+        for (i, slot) in slots.into_iter().enumerate() {
+            buffers[i] = Some(
+                self.record_upload(context, encoder, work, requests[i], Some(slot))?
+                    .0,
+            );
+        }
+        Ok(buffers.map(|buffer| buffer.expect("every reserved slot was uploaded")))
+    }
+
+    fn validate_upload(
+        label: &'static str,
+        bytes: &[u8],
+        limit: u64,
+    ) -> Result<(), WgpuRenderError> {
         let length = bytes.len() as u64;
         if length == 0 || !length.is_multiple_of(wgpu::COPY_BUFFER_ALIGNMENT) {
             return Err(WgpuRenderError::Validation(format!(
                 "{label}: upload must be nonempty and aligned to four bytes"
             )));
         }
-        let limit = device.limits().max_buffer_size;
         if length > limit {
             return Err(WgpuRenderError::Capacity(label));
         }
-        let usage = usage | wgpu::BufferUsages::COPY_DST;
-        let best = self
-            .idle
-            .iter()
-            .enumerate()
-            .filter(|(_, slot)| {
-                slot.destination.usage() == usage && slot.destination.size() >= length
-            })
-            .min_by_key(|(_, slot)| (slot.destination.size(), Reverse(slot.last_used)))
-            .map(|(index, _)| index);
-        let (mut slot, cache) = if let Some(index) = best {
-            let slot = self.idle.swap_remove(index);
-            self.cached_bytes -= slot.bytes();
-            (slot, true)
-        } else {
-            let pooled_size = length
-                .min(self.max_single_bytes.max(wgpu::COPY_BUFFER_ALIGNMENT))
-                .next_power_of_two()
-                .min(limit - limit % wgpu::COPY_BUFFER_ALIGNMENT);
-            let cache = length <= self.max_single_bytes && self.admit(pooled_size * 2);
-            let size = if cache { pooled_size } else { length };
-            if !cache {
-                let pair_bytes = size.saturating_mul(2);
-                self.admit_uncached(pair_bytes)?;
+        Ok(())
+    }
+
+    fn reserve_pooled<const N: usize>(
+        &mut self,
+        epoch: GpuEpoch,
+        limit: u64,
+        requests: &[(&'static str, wgpu::BufferUsages, &[u8]); N],
+    ) -> Option<[PooledSlot; N]> {
+        // Recording and mapping pairs are pinned. Every idle pair can be replaced,
+        // so fresh rounded sizes give an exact lower bound for the batch.
+        let mut slots = [const {
+            PooledSlot {
+                size: 0,
+                reuse: None,
             }
+        }; N];
+        if N == 0 {
+            return Some(slots);
+        }
+        let mut free_slots = self.max_slots;
+        let mut free_bytes = self.max_cached_bytes;
+        let mut idle_bytes = 0;
+        if self.epoch == Some(epoch) {
+            free_slots = free_slots.checked_sub(self.recording.len() + self.mapping.len())?;
+            let hard = self
+                .hard_limit_bytes
+                .checked_sub(self.uncached_recording_bytes)?
+                .checked_sub(self.uncached_in_flight_bytes)?;
+            idle_bytes = self.idle.iter().map(Upload::bytes).sum::<u64>();
+            free_bytes = free_bytes
+                .min(hard)
+                .checked_sub(self.cached_bytes - idle_bytes)?;
+        }
+        let remaining_slots = free_slots.checked_sub(N)?;
+        for (slot, &(_, _, bytes)) in slots.iter_mut().zip(requests) {
+            let length = bytes.len() as u64;
+            if length > self.max_single_bytes {
+                return None;
+            }
+            slot.size = length
+                .checked_next_power_of_two()?
+                .min(limit - limit % wgpu::COPY_BUFFER_ALIGNMENT);
+            free_bytes = free_bytes.checked_sub(slot.size.checked_mul(2)?)?;
+        }
+
+        // Admission succeeded. Claim large requests first so smaller ones cannot
+        // steal their matches. Oversized reuse may spend only the remaining slack.
+        if self.epoch != Some(epoch) {
+            self.begin_frame(epoch);
+        }
+        let mut order: [usize; N] = std::array::from_fn(|i| i);
+        order.sort_unstable_by_key(|&i| Reverse(slots[i].size));
+        for i in order {
+            let usage = requests[i].1 | wgpu::BufferUsages::COPY_DST;
+            let slot = &mut slots[i];
+            let best = self
+                .idle
+                .iter()
+                .enumerate()
+                .filter(|(_, pair)| {
+                    pair.destination.usage() == usage && pair.destination.size() >= slot.size
+                })
+                .min_by_key(|(_, pair)| (pair.destination.size(), Reverse(pair.last_used)));
+            if let Some((index, pair)) = best
+                && let Some(left) = free_bytes.checked_sub(pair.bytes() - 2 * slot.size)
+            {
+                free_bytes = left;
+                idle_bytes -= pair.bytes();
+                self.cached_bytes -= pair.bytes();
+                slot.reuse = Some(self.idle.swap_remove(index));
+            }
+        }
+        while self.idle.len() > remaining_slots || idle_bytes > free_bytes {
+            idle_bytes -= self
+                .evict_oldest()
+                .expect("only idle pairs exceed reservation");
+        }
+        Some(slots)
+    }
+
+    fn record_upload(
+        &mut self,
+        context: &GpuContext,
+        encoder: &mut wgpu::CommandEncoder,
+        work: &mut WgpuNativeWorkStats,
+        (label, usage, bytes): (&'static str, wgpu::BufferUsages, &[u8]),
+        pooled: Option<PooledSlot>,
+    ) -> Result<(wgpu::Buffer, GpuAllocationId), WgpuRenderError> {
+        let length = bytes.len() as u64;
+        let cache = pooled.is_some();
+        let (size, reuse) = pooled.map_or((length, None), |slot| (slot.size, slot.reuse));
+        let mut slot = if let Some(slot) = reuse {
+            slot
+        } else {
+            let device = context.device();
+            let usage = usage | wgpu::BufferUsages::COPY_DST;
             let destination = device.create_buffer(&wgpu::BufferDescriptor {
                 label: Some(label),
                 size,
@@ -284,15 +395,12 @@ impl FrameRingBuffer {
             {
                 work.created_buffer_calls += 2;
             }
-            (
-                Upload {
-                    staging,
-                    destination,
-                    last_used: 0,
-                    allocation: GpuAllocation::default(),
-                },
-                cache,
-            )
+            Upload {
+                staging,
+                destination,
+                last_used: 0,
+                allocation: GpuAllocation::default(),
+            }
         };
         {
             let mut mapping = slot
@@ -327,56 +435,27 @@ impl FrameRingBuffer {
     fn admit_uncached(&mut self, pair_bytes: u64) -> Result<(), WgpuRenderError> {
         let mut active = self.active_bytes();
         while active.saturating_add(pair_bytes) > self.hard_limit_bytes {
-            let Some((oldest, _)) = self
-                .idle
-                .iter()
-                .enumerate()
-                .min_by_key(|(_, slot)| slot.last_used)
-            else {
+            if self.evict_oldest().is_none() {
                 return Err(WgpuRenderError::ByteBudget {
                     resource: "frame ring upload buffers",
                     requested: pair_bytes,
                     used: active,
                     limit: self.hard_limit_bytes,
                 });
-            };
-            let evicted = self.idle.swap_remove(oldest).bytes();
-            self.cached_bytes -= evicted;
+            }
             active = self.active_bytes();
         }
         Ok(())
     }
 
-    fn admit(&mut self, bytes: u64) -> bool {
-        let in_flight = self.recording.len() + self.mapping.len();
-        if self.max_slots == 0 || in_flight >= self.max_slots {
-            return false;
-        }
-        let uncached_bytes = self
-            .uncached_recording_bytes
-            .saturating_add(self.uncached_in_flight_bytes);
-        let idle_bytes = self.idle.iter().map(Upload::bytes).sum::<u64>();
-        let min_cached = self.cached_bytes - idle_bytes;
-        if min_cached.saturating_add(bytes) > self.max_cached_bytes
-            || min_cached
-                .saturating_add(uncached_bytes)
-                .saturating_add(bytes)
-                > self.hard_limit_bytes
-        {
-            return false;
-        }
-        while in_flight + self.idle.len() >= self.max_slots
-            || self.cached_bytes.saturating_add(bytes) > self.max_cached_bytes
-            || self.active_bytes().saturating_add(bytes) > self.hard_limit_bytes
-        {
-            let (oldest, _) = self
-                .idle
-                .iter()
-                .enumerate()
-                .min_by_key(|(_, slot)| slot.last_used)
-                .expect("admission checked available idle slots");
-            self.cached_bytes -= self.idle.swap_remove(oldest).bytes();
-        }
-        true
+    fn evict_oldest(&mut self) -> Option<u64> {
+        let (index, _) = self
+            .idle
+            .iter()
+            .enumerate()
+            .min_by_key(|(_, slot)| slot.last_used)?;
+        let bytes = self.idle.swap_remove(index).bytes();
+        self.cached_bytes -= bytes;
+        Some(bytes)
     }
 }

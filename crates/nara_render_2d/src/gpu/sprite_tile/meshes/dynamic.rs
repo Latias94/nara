@@ -88,14 +88,12 @@ impl DynamicBatch {
         self.bases.clear();
         self.sources.clear();
     }
-    // Reject packets that could only fit via one-shot allocations. Mirror the
-    // frame ring's paired staging/device buffers and power-of-two slot sizes.
     pub fn stage(
         &mut self,
         id: usize,
         geometry: &DynamicGeometry2d,
         draws: usize,
-        budget: &RenderMemoryBudget,
+        _budget: &RenderMemoryBudget,
     ) -> Result<u32, WgpuRenderError> {
         let existing = self.bases.get(id).copied().flatten();
         let mut vertices = self.vertices.len();
@@ -105,25 +103,9 @@ impl DynamicBatch {
             indices = indices.checked_add(geometry.indices.len()).ok_or(LIMIT)?;
         }
         let instances = self.instances.len().checked_add(draws).ok_or(LIMIT)?;
-        let lengths = [vertices, indices, instances];
-        if lengths.iter().any(|&n| u32::try_from(n).is_err())
-            || budget.resolved_frame_ring_max_slots() < 3
-        {
-            return Err(LIMIT);
-        }
-        let sizes = [
-            vertices as u64 * size_of::<DynamicVertex2d>() as u64,
-            indices as u64 * 4,
-            instances as u64 * size_of::<Instance>() as u64,
-        ];
-        if sizes
-            .iter()
-            .any(|&size| size > budget.resolved_frame_ring_max_single_bytes())
-            || sizes
-                .iter()
-                .map(|size| size.next_power_of_two() * 2)
-                .sum::<u64>()
-                > budget.resolved_frame_ring_budget_bytes()
+        if [vertices, indices, instances]
+            .into_iter()
+            .any(|n| u32::try_from(n).is_err())
         {
             return Err(LIMIT);
         }
@@ -144,10 +126,11 @@ impl DynamicBatch {
         self.indices
             .extend(geometry.indices.iter().map(|i| vertex + i));
         if self.bases.len() <= id {
+            let len = id.checked_add(1).ok_or(LIMIT)?;
             self.bases
-                .try_reserve(id + 1 - self.bases.len())
+                .try_reserve(len - self.bases.len())
                 .map_err(|_| LIMIT)?;
-            self.bases.resize(id + 1, None);
+            self.bases.resize(len, None);
         }
         self.bases[id] = Some(base);
         Ok(base)
@@ -192,29 +175,29 @@ impl DynamicBatch {
         let vertices = bytemuck::cast_slice(&self.vertices);
         let indices = bytemuck::cast_slice(&self.indices);
         let instances = bytemuck::cast_slice(&self.instances);
-        if vertices.len().max(indices.len()).max(instances.len()) as u64
-            > ctx.device.limits().max_buffer_size
-        {
-            return Err(LIMIT);
-        }
-        Ok(Some(DynamicBuffers {
-            vertex_bytes: vertices.len() as u64,
-            index_bytes: indices.len() as u64,
-            vertices: ctx.upload_buffer(
+        let [vertex_buffer, index_buffer, instance_buffer] = ctx.upload_pooled_batch([
+            (
                 "nara_dynamic_mesh2d_vertices",
                 wgpu::BufferUsages::VERTEX,
                 vertices,
-            )?,
-            indices: ctx.upload_buffer(
+            ),
+            (
                 "nara_dynamic_mesh2d_indices",
                 wgpu::BufferUsages::INDEX,
                 indices,
-            )?,
-            instances: ctx.upload_buffer(
+            ),
+            (
                 "nara_dynamic_mesh2d_instances",
                 wgpu::BufferUsages::VERTEX,
                 instances,
-            )?,
+            ),
+        ])?;
+        Ok(Some(DynamicBuffers {
+            vertex_bytes: vertices.len() as u64,
+            index_bytes: indices.len() as u64,
+            vertices: vertex_buffer,
+            indices: index_buffer,
+            instances: instance_buffer,
         }))
     }
     pub fn prepare(
@@ -291,26 +274,23 @@ pub(super) fn alpha(blend: DynamicBlend2d) -> AlphaMode {
 }
 
 #[test]
-fn dynamic_mesh2d_staging_checks_ring_limits_and_reuses_across_views() {
+fn dynamic_mesh2d_staging_checks_overflow_and_reuses_across_views() {
     let mut batch = DynamicBatch::default();
     let geometry = DynamicGeometry2d {
         vertices: vec![DynamicVertex2d::default(); 3],
         indices: vec![2, 1, 0],
         ..Default::default()
     };
-    let mut budget = RenderMemoryBudget {
-        frame_ring_max_single_bytes: Some(143),
+    let budget = RenderMemoryBudget {
+        frame_ring_max_slots: Some(0),
         ..Default::default()
     };
     assert!(matches!(
-        batch.stage(0, &geometry, 1, &budget),
+        batch.stage(0, &geometry, usize::MAX, &budget),
         Err(WgpuRenderError::Capacity(_))
     ));
     assert!(batch.vertices.is_empty());
-    budget.frame_ring_max_single_bytes = Some(512);
-    budget.frame_ring_budget_bytes = Some(671);
-    assert!(batch.stage(0, &geometry, 1, &budget).is_err());
-    budget.frame_ring_budget_bytes = Some(2048);
+    // Pool policy is evaluated only at upload, after staging all views.
     assert_eq!(batch.stage(0, &geometry, 1, &budget).unwrap(), 0);
     assert_eq!(batch.stage(0, &geometry, 1, &budget).unwrap(), 0);
     assert_eq!(batch.stage(1, &geometry, 1, &budget).unwrap(), 3);
