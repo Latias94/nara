@@ -143,6 +143,28 @@ impl Renderer {
         let mut output = output;
         #[cfg(feature = "gpu-resource-stats")]
         {
+            self.threading_status = profile::serial_status(world);
+            self.material_submission = MaterialSubmissionStats::default();
+            if let Some(pass) = self.passes.view_renderer(crate::ViewPipelineId::RENDER_3D) {
+                for target in &output.report.targets {
+                    let id = target.packet.target().logical_id();
+                    let mut views = target
+                        .packet
+                        .views()
+                        .iter()
+                        .filter(|view| view.mapping_3d().is_some())
+                        .peekable();
+                    if let Some(view) = views.peek() {
+                        self.mesh_view = Some((id, view.id));
+                    }
+                    if let Some(provider) = self.material_provider {
+                        profile::add_target(
+                            &mut self.material_submission,
+                            views.filter_map(|view| provider(pass, id, view.id)),
+                        );
+                    }
+                }
+            }
             native_work.collect(&mut output.report.work);
             self.native_work = Some((output.report.ticket.ticket(), output.report.work));
         }

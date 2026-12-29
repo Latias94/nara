@@ -286,3 +286,81 @@ fn culled_readers_do_not_extend_liveness() {
     assert!(plan.write_is_discardable(written));
     assert!(!plan.write_is_discardable(dead));
 }
+
+#[test]
+fn diamond_preserves_direct_edges_and_parallel_branches() {
+    let mut graph = RenderGraph::<()>::new();
+    let seed = graph.import("seed");
+    let b = graph.transient("b", ());
+    let c = graph.transient("c", ());
+    graph.add_pass(PassId("D"), (), &[c, b], &[], &[]);
+    let a = graph.add_pass(PassId("A"), (), &[], &[seed], &[]);
+    graph.add_pass(PassId("B"), (), &[seed], &[b], &[a, a]);
+    graph.add_pass(PassId("C"), (), &[seed], &[c], &[]);
+    let compiled = graph.compile().unwrap();
+    assert_eq!(pass_order(&compiled), ["A", "B", "C", "D"].map(PassId));
+    assert_eq!(
+        compiled.scheduling_layers(),
+        &[vec![0], vec![1, 2], vec![3]]
+    );
+    for (step, expected) in [vec![], vec![0], vec![0], vec![1, 2]].iter().enumerate() {
+        assert_eq!(compiled.pass_predecessors(step), expected);
+    }
+}
+
+#[test]
+fn cascade_layers_cross_serial_view_boundaries_without_reordering_passes() {
+    let mut graph = RenderGraph::<(), usize>::new();
+    for view in 0..3 {
+        let setup = graph.add_pass(PassId("setup"), view, &[], &[], &[]);
+        let cascades = [0, 1].map(|_| graph.add_pass(PassId("shadow"), view, &[], &[], &[setup]));
+        graph.add_pass(PassId("shade"), view, &[], &[], &cascades);
+    }
+    let compiled = graph.compile().unwrap();
+    assert_eq!(
+        compiled.scheduling_layers(),
+        &[vec![0, 4, 8], vec![1, 2, 5, 6, 9, 10], vec![3, 7, 11]]
+    );
+    for (step, pass) in compiled.passes().iter().enumerate() {
+        assert_eq!(pass.node, step / 4);
+    }
+}
+
+#[test]
+fn culling_drops_dead_edges_and_remaps_surviving_forward_references() {
+    let mut graph = RenderGraph::<()>::new();
+    let value = graph.transient("live", ());
+    let dead = graph.add_pure_pass(PassId("dead"), (), &[], &[], &[]);
+    graph.add_pass(PassId("consumer"), (), &[value], &[], &[dead]);
+    graph.add_pure_pass(PassId("producer"), (), &[], &[value], &[]);
+    let compiled = graph.compile().unwrap();
+    assert_eq!(compiled.culled_passes(), &[PassId("dead")]);
+    assert!(compiled.pass_predecessors(0).is_empty());
+    assert_eq!(compiled.pass_predecessors(1), &[0]);
+    assert_eq!(compiled.scheduling_layers(), &[vec![0], vec![1]]);
+}
+
+#[test]
+fn aliased_slots_wait_for_all_readers_and_delay_dependent_work() {
+    let mut graph = RenderGraph::<()>::new();
+    let first = graph.transient("first", ());
+    let second = graph.transient("second", ());
+    graph.add_pass(PassId("write"), (), &[], &[first], &[]);
+    graph.add_pass(PassId("read"), (), &[first, first], &[], &[]);
+    graph.add_pass(PassId("read"), (), &[first], &[], &[]);
+    let reuse = graph.add_pass(PassId("reuse"), (), &[], &[second], &[]);
+    graph.add_pass(PassId("finish"), (), &[], &[], &[reuse]);
+    let compiled = graph.compile().unwrap();
+    assert_eq!(compiled.slot(first), Some(0));
+    assert_eq!(compiled.slot(second), Some(0));
+    assert!(compiled.pass_predecessors(3).is_empty());
+    assert_eq!(
+        compiled.scheduling_layers(),
+        &[vec![0], vec![1], vec![2], vec![3], vec![4]]
+    );
+    let exclusive = graph.compile_with_reuse(|_| false).unwrap();
+    assert_eq!(
+        exclusive.scheduling_layers(),
+        &[vec![0, 3], vec![1, 4], vec![2]]
+    );
+}

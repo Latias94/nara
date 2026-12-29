@@ -411,9 +411,25 @@ pub struct RenderFrameOutput {
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq, nara_ecs::Resource)]
 pub struct RenderMemoryPressure(pub nara_core::MemoryPressureLevel);
 
+#[cfg(feature = "gpu-resource-stats")]
+use super::telemetry::profile;
 pub use nara_render_settings::RenderMemoryBudget;
+#[cfg(feature = "gpu-resource-stats")]
+use nara_render_settings::{MaterialSubmissionStats, RenderThreadingStatus};
+#[cfg(feature = "gpu-resource-stats")]
+type MaterialStatsProvider =
+    fn(&dyn std::any::Any, RenderTarget, crate::RenderViewId) -> Option<MaterialSubmissionStats>;
+
 /// Executes ordered scene views, compositing, and overlays into window or image targets.
 pub struct Renderer {
+    #[cfg(feature = "gpu-resource-stats")]
+    material_provider: Option<MaterialStatsProvider>,
+    #[cfg(feature = "gpu-resource-stats")]
+    mesh_view: Option<(RenderTarget, crate::RenderViewId)>,
+    #[cfg(feature = "gpu-resource-stats")]
+    material_submission: MaterialSubmissionStats,
+    #[cfg(feature = "gpu-resource-stats")]
+    threading_status: RenderThreadingStatus,
     #[cfg(feature = "gpu-resource-stats")]
     telemetry_owner: u64,
     #[cfg(feature = "timestamp-support")]
@@ -462,6 +478,14 @@ impl Renderer {
             counters: None,
             context,
             native_work: None,
+            #[cfg(feature = "gpu-resource-stats")]
+            material_provider: None,
+            #[cfg(feature = "gpu-resource-stats")]
+            mesh_view: None,
+            #[cfg(feature = "gpu-resource-stats")]
+            material_submission: MaterialSubmissionStats::default(),
+            #[cfg(feature = "gpu-resource-stats")]
+            threading_status: RenderThreadingStatus::default(),
             error_cursor: 0,
             resources,
             memory_budget: RenderMemoryBudget::for_target(),
@@ -681,10 +705,41 @@ impl Renderer {
     ) -> nara_telemetry::VramLedgerSnapshot {
         use nara_telemetry::{Measurement::Measured, VramLedgerSnapshot};
         let (active, idle) = self.resources.textures.tracked_bytes();
+        let images = self.resources.images.mip_residency_stats();
+        let sampled = images
+            .active_bytes
+            .saturating_add(images.pending_migration_bytes)
+            .saturating_add(images.unretired_bytes);
+        let ring = self.resources.uploads.active_bytes();
+        // The device-wide mesh pool is repeated per view. Query one submitted
+        // view, excluding old snapshots retained for other targets.
+        let mesh = self
+            .passes
+            .view_renderer(crate::ViewPipelineId::RENDER_3D)
+            .map_or(Some(0), |pass| {
+                let key = self.mesh_view?;
+                let mut telemetry = GpuTelemetry::default();
+                pass.collect_telemetry(&mut telemetry, &mut RenderShaderErrors::default());
+                telemetry
+                    .gpu_driven_stats
+                    .get(&key)
+                    .map(|stats| stats.pool_bytes)
+            });
+        let total = [active, idle, sampled, ring, mesh.unwrap_or(0)]
+            .into_iter()
+            .fold(0u64, u64::saturating_add);
         let mut v = VramLedgerSnapshot {
             transient_targets: Measured(active),
             idle_pool: Measured(idle),
-            nara_tracked_bytes: Measured(active.saturating_add(idle)),
+            sampled_images: Measured(sampled),
+            mesh_pool: mesh.map(Measured).unwrap_or_default(),
+            frame_ring: Measured(ring),
+            nara_tracked_bytes: Measured(total),
+            coverage: if mesh.is_some() {
+                nara_telemetry::TrackingCoverage::Complete
+            } else {
+                nara_telemetry::TrackingCoverage::Partial
+            },
             sample_age_frames,
             ..Default::default()
         };
@@ -694,6 +749,88 @@ impl Renderer {
         }
         v
     }
+    /// Register a read-only lookup on the host's concrete 3D view pass.
+    /// Hosts with mesh rendering should install this before submitting profiled frames.
+    #[cfg(feature = "gpu-resource-stats")]
+    pub fn set_material_stats_provider(&mut self, provider: MaterialStatsProvider) {
+        self.material_provider = Some(provider);
+    }
+
+    /// Capture CPU and resource state before another submission can replace it.
+    /// The caller supplies its frame interval, excluding readback waits.
+    #[cfg(feature = "gpu-resource-stats")]
+    pub fn record_profile(
+        &self,
+        telemetry: &mut GpuTelemetry,
+        report: &RenderReport,
+        cpu_elapsed: std::time::Duration,
+        label: Option<String>,
+    ) -> Result<(), WgpuRenderError> {
+        use nara_telemetry::{Measurement, ProfileSnapshotV1, SubmissionTicket};
+        let raw = report.ticket.ticket();
+        if report.telemetry_owner != self.telemetry_owner
+            || self.native_work.map(|(id, _)| id) != Some(raw)
+        {
+            return Err(WgpuRenderError::InvalidTarget(
+                "profile requires the renderer's current submission",
+            ));
+        }
+        if telemetry.profile_owner != Some(self.telemetry_owner) {
+            if telemetry.profile_owner.is_some() {
+                telemetry.profiles = Default::default();
+            }
+            telemetry.profile_owner = Some(self.telemetry_owner);
+        }
+        telemetry.threading_status = self.threading_status;
+        telemetry.material_submission = self.material_submission;
+        let ticket = SubmissionTicket {
+            epoch: raw.epoch.get(),
+            serial: raw.serial,
+        };
+        let mut snapshot = ProfileSnapshotV1::new(ticket);
+        snapshot.label = label;
+        snapshot.cpu_total_ns =
+            Measurement::Measured(cpu_elapsed.as_nanos().try_into().unwrap_or(u64::MAX));
+        snapshot.threading = profile::threading(self.threading_status);
+        snapshot.submission = profile::submission(self.material_submission);
+        snapshot.vram = self.vram_ledger();
+        telemetry.profiles.record_cpu(ticket, snapshot);
+        self.resolve_profiles(telemetry);
+        Ok(())
+    }
+
+    /// Check every pending ticket, including completions skipped by latest-only polling.
+    #[cfg(feature = "gpu-resource-stats")]
+    pub fn resolve_profiles(&self, telemetry: &mut GpuTelemetry) {
+        if telemetry.profile_owner != Some(self.telemetry_owner) {
+            return;
+        }
+        let history = &mut telemetry.profiles;
+        for ticket in history.pending_tickets().collect::<Vec<_>>() {
+            let raw = super::SubmissionTicket {
+                epoch: self.context.epoch(),
+                serial: ticket.serial,
+            };
+            let status = if raw.epoch.get() == ticket.epoch {
+                self.timing_status(raw)
+            } else {
+                nara_telemetry::Measurement::Expired(nara_telemetry::ReasonCode::EpochReplaced)
+            };
+            if status.is_pending() {
+                continue;
+            }
+            #[cfg(feature = "timestamp-support")]
+            let passes = self
+                .gpu_timings_for_submission(raw)
+                .and_then(|(_, passes)| passes)
+                .map(profile::passes)
+                .unwrap_or_default();
+            #[cfg(not(feature = "timestamp-support"))]
+            let passes = Vec::new();
+            history.record_gpu_status(ticket, status, passes);
+        }
+    }
+
     #[cfg(feature = "gpu-resource-stats")]
     pub fn timing_status(
         &self,
@@ -844,6 +981,12 @@ impl Renderer {
         world.init_resource::<GpuTelemetry>();
         world.resource_scope(|world, mut telemetry: nara_ecs::Mut<GpuTelemetry>| {
             telemetry.native_work = self.native_work;
+            #[cfg(feature = "gpu-resource-stats")]
+            {
+                telemetry.threading_status = self.threading_status;
+                telemetry.material_submission = self.material_submission;
+                self.resolve_profiles(&mut telemetry);
+            }
             #[cfg(feature = "timestamp-support")]
             {
                 telemetry.publish_completed(
@@ -1124,6 +1267,87 @@ fn invalidates_gpu_caches(error: &WgpuRenderError) -> bool {
 use submit::{finish_pre_record_error, retry_jobs};
 #[cfg(all(test, not(target_family = "wasm")))]
 use validate::{FramePlanCache, PLAN_CACHE_MIN_CAPACITY};
+
+#[cfg(all(test, feature = "gpu-resource-stats", not(target_family = "wasm")))]
+#[test]
+fn profile_rejects_stale_cpu_reports_and_preserves_unavailable_gpu_status() {
+    use crate::{ExtractedViews, RenderFrameBuilder, RenderFrameSourceGeneration};
+    use nara_render_settings::{RenderThreadingConfig, RenderThreadingMode};
+    use nara_telemetry::{Measurement::Measured, ProfileTicketAlignment, TrackingCoverage};
+    use std::time::Duration;
+    let mut descriptor = wgpu::InstanceDescriptor::new_without_display_handle();
+    descriptor.backends = wgpu::Backends::NOOP;
+    descriptor.backend_options.noop = wgpu::NoopBackendOptions::enabled();
+    descriptor.backend_options.noop.features = Some(wgpu::Features::empty());
+    let context = GpuContext::request(wgpu::Instance::new(descriptor), None).unwrap();
+    let mut renderer = Renderer::new(context);
+    let mut world = World::new();
+    world.insert_resource(RenderThreadingConfig::new(RenderThreadingMode::Pipelined));
+    let source = RenderFrameSourceGeneration::try_acquire().unwrap();
+    let views = ExtractedViews::default();
+    let target = RenderImagePacket::new(
+        RenderImage2d::allocate_handle().unwrap(),
+        Extent2d::new(16, 16).unwrap(),
+    )
+    .unwrap();
+    let frame = |index| {
+        let mut builder = RenderFrameBuilder::new(source, index, &views);
+        builder.add_image(target);
+        builder.build().unwrap()
+    };
+    let mut telemetry = GpuTelemetry::default();
+    let first = renderer.render_frame(&world, &frame(1), &[]).unwrap();
+    let elapsed = Duration::from_nanos(123);
+    renderer
+        .record_profile(&mut telemetry, &first.report, elapsed, None)
+        .unwrap();
+    renderer.render_frame(&world, &frame(2), &[]).unwrap();
+    assert!(
+        renderer
+            .record_profile(&mut telemetry, &first.report, elapsed, None)
+            .is_err()
+    );
+    renderer.resolve_profiles(&mut telemetry);
+    let sample = telemetry.latest_profile().unwrap();
+    assert_eq!(
+        sample.cpu_ticket.serial,
+        first.report.ticket.ticket().serial
+    );
+    assert_eq!(sample.gpu_ticket, None);
+    assert_eq!(sample.alignment, ProfileTicketAlignment::Unavailable);
+    assert_eq!(sample.cpu_total_ns, Measured(123));
+    assert_eq!(
+        sample.gpu_total_ns,
+        renderer.timing_status(first.report.ticket.ticket())
+    );
+    assert_eq!(sample.threading.effective, "SingleThreaded");
+    assert_eq!(
+        sample.threading.fallback_reason.as_deref(),
+        Some("RenderThreadUnavailable")
+    );
+    assert!(sample.passes.is_empty());
+    let graph = first
+        .report
+        .graph_inspection(RenderFrameTarget::Image(target))
+        .unwrap();
+    assert_eq!(
+        graph.scheduling_layers().iter().flatten().count(),
+        graph.passes.len()
+    );
+    let v = sample.vram;
+    assert_eq!(v.coverage, TrackingCoverage::Complete);
+    let total = [
+        v.transient_targets,
+        v.idle_pool,
+        v.sampled_images,
+        v.mesh_pool,
+        v.frame_ring,
+    ]
+    .into_iter()
+    .map(|m| *m.value().unwrap())
+    .sum();
+    assert_eq!(v.nara_tracked_bytes, Measured(total));
+}
 
 #[cfg(all(test, not(target_family = "wasm")))]
 #[path = "../../tests/unit/gpu/renderer.rs"]

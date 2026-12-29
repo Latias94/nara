@@ -1064,3 +1064,60 @@ fn entity_id_matches_sloped_scene_depth_through_a_halton_cycle() {
         }
     }
 }
+
+#[test]
+#[ignore = "requires a native timestamp-capable adapter"]
+fn captures_multiple_cameras_with_budget_profile_json_and_material_evidence() {
+    let dir = tempfile::tempdir().unwrap();
+    let archive = dir.path().join("scene.npak");
+    let path = dir.path().join("profile.json");
+    write_archive(&archive);
+    let Command::Budget(options, profile) = args::parse(vec![
+        "--budget".into(),
+        "--json".into(),
+        "--archive".into(),
+        archive.into_os_string(),
+        "--profile-json".into(),
+        path.clone().into_os_string(),
+        "--camera".into(),
+        MAIN_CAMERA.into(),
+        "--camera".into(),
+        DETAIL_CAMERA.into(),
+        "--width".into(),
+        "96".into(),
+        "--height".into(),
+        "64".into(),
+        "--frames".into(),
+        "3".into(),
+    ])
+    .unwrap() else {
+        panic!("expected budget options")
+    };
+    let report = capture::budget::run_with_profile(&options, profile.as_deref()).unwrap();
+    assert_eq!(report.samples.len(), 3);
+    let json: serde_json::Value = serde_json::from_slice(&fs::read(path).unwrap()).unwrap();
+    assert_eq!(json["schema_version"], 1);
+    assert_eq!(json["alignment"], "matched");
+    assert_eq!(json["cpu_ticket"], json["gpu_ticket"]);
+    assert_eq!(json["passes"][0]["name"], "nara.frame");
+    assert_eq!(
+        json["passes"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .filter(|p| p["name"] == "nara.target.image")
+            .count(),
+        2
+    );
+    assert!(json["cpu_total_ns"]["measured"].is_u64());
+    assert!(json["gpu_total_ns"]["measured"].is_u64());
+    assert!(!json["passes"].as_array().unwrap().is_empty());
+    let stats = &json["submission"];
+    assert!(
+        stats["direct_draw_calls"].as_u64().unwrap()
+            + stats["indirect_draw_calls"].as_u64().unwrap()
+            > 0
+    );
+    assert!(stats["surface_upload_bytes"].as_u64().unwrap() > 0);
+    assert!(json["vram"]["mesh_pool"]["measured"].is_u64());
+}

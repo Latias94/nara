@@ -49,10 +49,16 @@ pub struct RenderGraphInspection {
     pub culled_passes: Vec<PassId>,
     pub resources: Vec<RenderGraphResourceInfo>,
     pub edges: Vec<RenderGraphEdgeInfo>,
+    pub scheduling_layers: Vec<Vec<usize>>,
     pub physical_slot_count: usize,
 }
 
 impl RenderGraphInspection {
+    /// Slot-safe recording groups indexed into the compiled pass table.
+    pub fn scheduling_layers(&self) -> &[Vec<usize>] {
+        &self.scheduling_layers
+    }
+
     pub fn to_summary_text(&self) -> String {
         let transient = self
             .resources
@@ -303,6 +309,7 @@ impl FrameGraph {
             passes,
             resources,
             edges,
+            scheduling_layers: compiled.scheduling_layers().to_vec(),
             physical_slot_count: compiled.slot_descriptors().len(),
         }
     }

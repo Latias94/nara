@@ -18,6 +18,15 @@ pub use nara_render_settings::{GpuDrivenMode, GpuDrivenStats};
 /// after submission. Each sample retains its original frame or submission identity.
 #[derive(Debug, Default, Resource)]
 pub struct GpuTelemetry {
+    #[cfg(feature = "gpu-resource-stats")]
+    pub threading_status: nara_render_settings::RenderThreadingStatus,
+    #[cfg(feature = "gpu-resource-stats")]
+    pub material_submission: nara_render_settings::MaterialSubmissionStats,
+    /// Explicit profile captures, isolated from the host's latest raw readback.
+    #[cfg(feature = "gpu-resource-stats")]
+    pub profiles: nara_telemetry::ProfileTicketCorrelator,
+    #[cfg(feature = "gpu-resource-stats")]
+    pub(super) profile_owner: Option<u64>,
     /// CPU-side work and its submission identity, available before GPU timings settle.
     pub native_work: Option<(SubmissionTicket, WgpuNativeWorkStats)>,
     #[cfg(feature = "timestamp-support")]
@@ -109,4 +118,151 @@ pub fn init_resources(app: &mut App) -> Result<(), PluginError> {
     #[cfg(feature = "timestamp-support")]
     app.init_resource::<GpuProfilerConfig>()?;
     Ok(())
+}
+
+#[cfg(feature = "gpu-resource-stats")]
+pub(super) mod profile {
+    use super::*;
+    use nara_render_settings::{
+        MaterialSubmissionStats, RenderThreadingConfig, RenderThreadingFallback,
+        RenderThreadingMode, RenderThreadingStatus,
+    };
+    use nara_telemetry::{
+        ProfileBindlessStats, ProfileSnapshotV1, ProfileSubmissionStats, ProfileThreadingSnapshot,
+    };
+
+    pub fn serial_status(world: &nara_ecs::World) -> RenderThreadingStatus {
+        let requested = world
+            .get_resource::<RenderThreadingConfig>()
+            .copied()
+            .unwrap_or_default()
+            .mode;
+        let fallback = match requested {
+            RenderThreadingMode::SingleThreaded => None,
+            _ if cfg!(target_family = "wasm") => Some(RenderThreadingFallback::UnsupportedPlatform),
+            RenderThreadingMode::SameFrameParallel => {
+                Some(RenderThreadingFallback::MainThreadPassRequired)
+            }
+            RenderThreadingMode::Pipelined => {
+                Some(RenderThreadingFallback::RenderThreadUnavailable)
+            }
+        };
+        RenderThreadingStatus::single_threaded(requested, fallback)
+    }
+
+    /// Draw commands belong to views. The surface table and bindless admission
+    /// are shared by all views of a target and must only be counted once.
+    pub fn add_target(
+        total: &mut MaterialSubmissionStats,
+        views: impl Iterator<Item = MaterialSubmissionStats>,
+    ) {
+        for (index, view) in views.enumerate() {
+            total.direct_draw_calls += view.direct_draw_calls;
+            total.indirect_draw_calls += view.indirect_draw_calls;
+            total.indirect_slot_binds += view.indirect_slot_binds;
+            total.native_mdi_calls += view.native_mdi_calls;
+            total.pipeline_binds += view.pipeline_binds;
+            total.material_group_binds += view.material_group_binds;
+            total.custom_group_binds += view.custom_group_binds;
+            total.mesh_page_binds += view.mesh_page_binds;
+            total.draw_batches += view.draw_batches;
+            if index == 0 {
+                total.surface_upload_bytes += view.surface_upload_bytes;
+                let (a, b) = (&mut total.bindless, view.bindless);
+                a.admitted += b.admitted;
+                a.active_textures += b.active_textures;
+                a.texture_capacity += b.texture_capacity;
+                a.active_samplers += b.active_samplers;
+                a.sampler_capacity += b.sampler_capacity;
+                a.fallback_unsupported_device += b.fallback_unsupported_device;
+                a.fallback_non_lean += b.fallback_non_lean;
+                a.fallback_render_target += b.fallback_render_target;
+                a.fallback_texture_overflow += b.fallback_texture_overflow;
+                a.fallback_sampler_overflow += b.fallback_sampler_overflow;
+            }
+        }
+    }
+
+    pub fn submission(s: MaterialSubmissionStats) -> ProfileSubmissionStats {
+        let b = s.bindless;
+        ProfileSubmissionStats {
+            direct_draw_calls: s.direct_draw_calls as u64,
+            indirect_draw_calls: s.indirect_draw_calls as u64,
+            indirect_slot_binds: s.indirect_slot_binds as u64,
+            native_mdi_calls: s.native_mdi_calls as u64,
+            pipeline_binds: s.pipeline_binds as u64,
+            material_group_binds: s.material_group_binds as u64,
+            custom_group_binds: s.custom_group_binds as u64,
+            mesh_page_binds: s.mesh_page_binds as u64,
+            draw_batches: s.draw_batches as u64,
+            surface_upload_bytes: s.surface_upload_bytes,
+            bindless: ProfileBindlessStats {
+                admitted: b.admitted as u64,
+                active_textures: b.active_textures,
+                texture_capacity: b.texture_capacity,
+                active_samplers: b.active_samplers,
+                sampler_capacity: b.sampler_capacity,
+                fallback_unsupported_device: b.fallback_unsupported_device as u64,
+                fallback_non_lean: b.fallback_non_lean as u64,
+                fallback_render_target: b.fallback_render_target as u64,
+                fallback_texture_overflow: b.fallback_texture_overflow as u64,
+                fallback_sampler_overflow: b.fallback_sampler_overflow as u64,
+            },
+        }
+    }
+
+    pub fn threading(s: RenderThreadingStatus) -> ProfileThreadingSnapshot {
+        ProfileThreadingSnapshot {
+            requested: format!("{:?}", s.requested),
+            effective: format!("{:?}", s.effective),
+            fallback_reason: s.fallback_reason.map(|r| format!("{r:?}")),
+            parallel_encoders: s.parallel_encoders,
+            pipelined_depth: s.pipelined_depth,
+        }
+    }
+
+    #[cfg(feature = "timestamp-support")]
+    pub fn passes(timings: &GpuPassTimings) -> Vec<nara_telemetry::ProfilePassTiming> {
+        let scopes = timings.scopes().flat();
+        // The profiler stores the scope tree in preorder with stable parent indices.
+        scopes
+            .iter()
+            .filter_map(|scope| {
+                Some(nara_telemetry::ProfilePassTiming {
+                    name: scope.label.into(),
+                    parent: scope.parent.map(|p| scopes[usize::from(p)].label.into()),
+                    depth: u32::from(scope.depth),
+                    gpu_ns: scope.gpu_duration?.as_nanos().try_into().ok()?,
+                })
+            })
+            .collect()
+    }
+
+    impl GpuTelemetry {
+        /// Prefer completed work, reporting the latest CPU status until the first match.
+        pub fn latest_profile(&self) -> Option<ProfileSnapshotV1> {
+            self.profiles
+                .latest_matched()
+                .or_else(|| self.profiles.latest_with_status())
+        }
+    }
+
+    #[test]
+    fn counts_shared_tables_per_target_and_draws_per_view() {
+        let mut view = MaterialSubmissionStats {
+            direct_draw_calls: 3,
+            surface_upload_bytes: 32,
+            ..Default::default()
+        };
+        view.bindless.fallback_non_lean = 2;
+        view.bindless.admitted = 4;
+        let mut total = MaterialSubmissionStats::default();
+        add_target(&mut total, [view, view].into_iter());
+        add_target(&mut total, [view].into_iter());
+        let stats = submission(total);
+        assert_eq!(stats.direct_draw_calls, 9);
+        assert_eq!(stats.surface_upload_bytes, 64);
+        assert_eq!(stats.bindless.admitted, 8);
+        assert_eq!(stats.bindless.fallback_non_lean, 4);
+    }
 }

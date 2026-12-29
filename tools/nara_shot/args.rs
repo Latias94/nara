@@ -12,7 +12,7 @@ pub enum Command {
     UiPreview(UiPreviewRequest),
     Diff(crate::diff_cli::Options),
     Capture(Box<Options>, PathBuf),
-    Budget(Box<Options>),
+    Budget(Box<Options>, Option<PathBuf>),
 }
 
 pub fn value(arg: Option<OsString>, flag: &str) -> Result<OsString, String> {
@@ -96,6 +96,7 @@ pub fn parse(arguments: Vec<OsString>) -> Result<Command, String> {
     let (mut archive, mut out, mut scene) = (None, None, None);
     let mut settings = CaptureSettings::default();
     let mut budget = false;
+    let mut profile_json: Option<PathBuf> = None;
     let mut seen = BTreeSet::new();
     let mut arguments = arguments.into_iter();
     while let Some(option) = arguments.next() {
@@ -108,6 +109,7 @@ pub fn parse(arguments: Vec<OsString>) -> Result<Command, String> {
         match flag.as_str() {
             "--json" => continue,
             "--budget" => budget = true,
+            "--profile-json" => profile_json = Some(value(arguments.next(), &flag)?.into()),
             "--archive" => archive = Some(value(arguments.next(), &flag)?.into()),
             "--out" => out = Some(value(arguments.next(), &flag)?.into()),
             "--scene" => {
@@ -119,6 +121,9 @@ pub fn parse(arguments: Vec<OsString>) -> Result<Command, String> {
             }
             _ => settings.parse_option(&flag, &mut arguments)?,
         }
+    }
+    if profile_json.is_some() && !budget {
+        return Err("--profile-json requires --budget --json".into());
     }
     if budget && !seen.contains("--frames") {
         settings.frames = 20;
@@ -140,7 +145,7 @@ pub fn parse(arguments: Vec<OsString>) -> Result<Command, String> {
         settings,
     });
     if budget {
-        Ok(Command::Budget(options))
+        Ok(Command::Budget(options, profile_json))
     } else {
         Ok(Command::Capture(
             options,
@@ -204,9 +209,28 @@ mod tests {
         );
         assert!(matches!(
             parse(["--budget", "--json", "--strict"].map(Into::into).into()),
-            Ok(Command::Budget(options)) if options.strict
+            Ok(Command::Budget(options, None)) if options.strict
         ));
         assert!(capture(&["--strict", "--strict"]).is_err());
+    }
+
+    #[test]
+    fn accepts_one_profile_path_only_for_budget_reports() {
+        let parse_budget = |extra: &[&str]| {
+            parse(
+                ["--budget", "--json"]
+                    .into_iter()
+                    .chain(extra.iter().copied())
+                    .map(Into::into)
+                    .collect(),
+            )
+        };
+        assert!(
+            matches!(parse_budget(&["--profile-json", "frame.json"]), Ok(Command::Budget(_, Some(path))) if path == std::path::Path::new("frame.json"))
+        );
+        assert!(parse_budget(&["--profile-json"]).is_err());
+        assert!(parse_budget(&["--profile-json", "a", "--profile-json", "b"]).is_err());
+        assert!(capture(&["--profile-json", "frame.json"]).is_err());
     }
 
     #[test]

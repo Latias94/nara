@@ -1,9 +1,9 @@
-use std::time::Instant;
+use std::{io, path::Path, time::Instant};
 
 use nara_app::profiling::RuntimeBudgetSnapshot;
 use nara_asset::{AssetStates, is_runtime_asset_resident};
 use nara_core::AssetId;
-use nara_render_core::gpu::GpuTimingState;
+use nara_render_core::gpu::{GpuProfilerConfig, GpuTelemetry, GpuTimingState};
 use nara_render_core::{ExtractedViews, RenderFrameSourceGeneration, RenderFrameTarget};
 use nara_render_host::offscreen::OffscreenFrame;
 use serde_json::{Value, json};
@@ -69,13 +69,40 @@ impl GpuTimingCounts {
 }
 
 pub fn run(options: &Options) -> Result<BudgetCapture, CaptureError> {
+    run_with_profile(options, None)
+}
+
+/// Optionally publish one ticket-aligned profile without changing the budget wire format.
+pub fn run_with_profile(
+    options: &Options,
+    profile_path: Option<&Path>,
+) -> Result<BudgetCapture, CaptureError> {
     options.validate_request(None, None, true)?;
+    if let Some(path) = profile_path
+        && (path == options.archive
+            || (path.exists() && path.canonicalize()? == options.archive.canonicalize()?))
+    {
+        return Err(CaptureError::ProfileOutput(io::Error::new(
+            io::ErrorKind::InvalidInput,
+            "profile path aliases the input archive",
+        )));
+    }
     let (archive, archive_blake3) = capture::open_hashed_archive(&options.archive)?;
     let scene = capture::select_scene(&archive, options.scene.as_deref())?;
     let view_count = options.view_count();
     let preview = capture::prepare_preview(archive, scene, view_count, options)?;
     let mut app = preview.app;
     let mut renderer = capture::preview_renderer(&mut app, options.backend)?;
+    let mut profiles = profile_path.map(|_| GpuTelemetry::default());
+    if profiles.is_some() {
+        let mut config = app.world_mut()?.get_resource_or_init::<GpuProfilerConfig>();
+        config.pass_profiling = true;
+        config.scope_profiling = true;
+        renderer.set_material_stats_provider(|pass, target, view| {
+            pass.downcast_ref::<nara_render_3d::Gpu3dPass>()?
+                .view_submission_stats(target, view)
+        });
+    }
     let adapter = capture::adapter_info(&renderer);
     let generation =
         RenderFrameSourceGeneration::try_acquire().ok_or(CaptureError::IncompleteTarget)?;
@@ -88,13 +115,27 @@ pub fn run(options: &Options) -> Result<BudgetCapture, CaptureError> {
         let views = world.resource::<ExtractedViews>();
         let frame = OffscreenFrame::capture(views, index, generation)?;
         let output = frame.submit(&mut renderer, world)?;
-        let cpu_ms = start.elapsed().as_secs_f64() * 1_000.0;
+        let cpu_elapsed = start.elapsed();
+        let cpu_ms = cpu_elapsed.as_secs_f64() * 1_000.0;
+        if index > WARMUP_FRAMES
+            && let Some(profiles) = &mut profiles
+        {
+            renderer.record_profile(
+                profiles,
+                &output.report,
+                cpu_elapsed,
+                Some(format!("{} frame {index}", scene.source_id())),
+            )?;
+        }
         readback::poll_gpu(
             renderer.context(),
             Some(output.report.submission.clone()),
             readback::GPU_TIMEOUT,
         )?;
         renderer.check_errors()?;
+        if let Some(profiles) = &mut profiles {
+            renderer.resolve_profiles(profiles);
+        }
         for (view, &image) in preview.images.iter().enumerate() {
             if output
                 .report
@@ -120,6 +161,15 @@ pub fn run(options: &Options) -> Result<BudgetCapture, CaptureError> {
                 .map(|report| report.total_reserved_bytes);
             samples.push(sample(runtime, resident_assets, vram_bytes));
         }
+    }
+    if let Some((path, profiles)) = profile_path.zip(profiles) {
+        let profile = profiles
+            .latest_profile()
+            .ok_or(CaptureError::MissingOutput)?;
+        let bytes = serde_json::to_vec_pretty(&profile)
+            .map_err(io::Error::other)
+            .map_err(CaptureError::ProfileOutput)?;
+        nara_core::vfs::write_atomic(path, &bytes).map_err(CaptureError::ProfileOutput)?;
     }
     let skipped_component_count = preview
         .spawned
