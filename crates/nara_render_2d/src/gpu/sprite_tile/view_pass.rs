@@ -303,6 +303,8 @@ impl RenderViewPass for SpriteTilePass {
                 lighting.has_unlit |= mesh.unlit;
                 lighting.has_additive |=
                     mesh.alpha_mode == AlphaMode::Blend(nara_asset::BlendMode::Additive);
+                // A split lit/unlit replay loses destination RGB at this draw.
+                lighting.destination_dependent |= mesh.destination_dependent();
                 lighting.has_normal_maps |= mesh.normal_candidate;
                 lighting.has_receiver_surfaces |= mesh.surface_candidate;
             }
@@ -419,6 +421,9 @@ impl RenderViewPass for SpriteTilePass {
             &self.particle_device,
             &self.empty_sprites,
         );
+        if let Some(error) = &capture.geometry_error {
+            return Err(error.clone());
+        }
         capture.planned = true;
         capture.read_frame_images(read);
         capture.auxiliary.read_frame_images(
@@ -444,7 +449,7 @@ impl RenderViewPass for SpriteTilePass {
             .captures
             .get(&target)
             .ok_or(WgpuRenderError::InvalidTarget("missing 2D capture"))?;
-        if let Some(error) = &capture.particle_error {
+        if let Some(error) = &capture.geometry_error {
             return Err(error.clone());
         }
         let native = self
@@ -900,10 +905,10 @@ impl CapturedTarget2d {
         self.canvas.capture(scene, effects, frame, &self.sprites);
         {
             let particles = device.prepared();
-            self.particle_error = particles
+            self.geometry_error = particles
                 .as_ref()
                 .and_then(|particles| particles.error.clone());
-            self.auxiliary.capture(
+            if let Err(error) = self.auxiliary.capture(
                 world,
                 scene,
                 frame,
@@ -912,7 +917,10 @@ impl CapturedTarget2d {
                 particles
                     .as_ref()
                     .map_or(&[], |particles| particles.emitters.as_slice()),
-            );
+            ) {
+                self.auxiliary.clear();
+                self.geometry_error = Some(error);
+            }
         }
         self.canvas.plan(frame, &self.sprites);
     }

@@ -19,6 +19,10 @@ pub(super) enum DrawSource {
 pub(super) enum DrawGeometry {
     Quads(wgpu::Buffer),
     MultiMesh(wgpu::Buffer),
+    Dynamic {
+        buffers: super::meshes::dynamic::DynamicBuffers,
+        indices: Range<u32>,
+    },
     Indexed {
         vertices: wgpu::Buffer,
         indices: Indices,
@@ -210,7 +214,7 @@ fn draw_run(
             DrawGeometry::Quads(_) => Some(1),
             DrawGeometry::Indexed { .. } => Some(2),
             DrawGeometry::MultiMesh(_) => Some(3),
-            DrawGeometry::Indirect { .. } => None,
+            DrawGeometry::Dynamic { .. } | DrawGeometry::Indirect { .. } => None,
         };
         if let Some(slot) = cutoff_slot {
             let offset = draw.cutoff_offset;
@@ -232,6 +236,9 @@ fn draw_run(
             DrawGeometry::Quads(buffer) => {
                 pass.set_vertex_buffer(0, buffer.slice(..));
                 pass.draw(0..6, draw.instances.clone());
+            }
+            DrawGeometry::Dynamic { buffers, indices } => {
+                buffers.draw(&mut pass, draw.instances.start, indices.clone())
             }
             DrawGeometry::Indexed { vertices, indices } => {
                 pass.set_vertex_buffer(0, vertices.slice(..));

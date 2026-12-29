@@ -37,7 +37,7 @@ mod build_shaders {
     use nara_shader_build::wgsl::{parse_wgsl, validate_wgsl};
 
     const SPRITE_HOOKS: &[&str] = &["material_fragment"];
-    type Features = [(&'static str, bool); 7];
+    type Features = [(&'static str, bool); 8];
     const FLAT: &Features = &[
         ("NORMAL_LIGHTING", false),
         ("FORWARD_LIGHTING", false),
@@ -46,6 +46,7 @@ mod build_shaders {
         ("STOCK_TEXTURE_ALPHA", false),
         ("DISPLACED", false),
         ("MESH_NORMALS", false),
+        ("TWO_COLOR", false),
     ];
 
     #[derive(Clone, Copy)]
@@ -58,6 +59,7 @@ mod build_shaders {
         TextureAlpha,
         Displaced,
         MeshNormals,
+        TwoColor,
     }
 
     const fn enable(mut features: Features, flag: ShaderFlag) -> Features {
@@ -163,7 +165,40 @@ mod build_shaders {
     ];
 
     #[cfg(feature = "wgpu")]
+    const fn dynamic(name: &'static str, base: &'static Features) -> BuiltinShader {
+        BuiltinShader {
+            features: base,
+            ..BuiltinShader::stock(name, "render2d::quad")
+        }
+    }
+    #[cfg(feature = "wgpu")]
     const SHADERS: &[BuiltinShader] = &[
+        dynamic(
+            "DYNAMIC_FLAT",
+            &enable(quad_features(FLAT, true), ShaderFlag::TwoColor),
+        ),
+        dynamic(
+            "DYNAMIC_FORWARD",
+            &enable(quad_features(FORWARD, true), ShaderFlag::TwoColor),
+        ),
+        dynamic(
+            "DYNAMIC_FORWARD_RASTER",
+            &enable(quad_features(RASTER_FORWARD, true), ShaderFlag::TwoColor),
+        ),
+        dynamic(
+            "DYNAMIC_NORMAL",
+            &enable(
+                enable(quad_features(NORMAL, true), ShaderFlag::MeshNormals),
+                ShaderFlag::TwoColor,
+            ),
+        ),
+        dynamic(
+            "DYNAMIC_NORMAL_RASTER",
+            &enable(
+                enable(quad_features(RASTER_NORMAL, true), ShaderFlag::MeshNormals),
+                ShaderFlag::TwoColor,
+            ),
+        ),
         stock("LIGHTING_2D", "render2d::lighting"),
         BuiltinShader {
             features: RASTER,
@@ -285,13 +320,14 @@ mod build_shaders {
     ];
 
     #[cfg(feature = "wgpu")]
-    const fn tile_features(immediate: bool, normal: bool) -> [(&'static str, bool); 5] {
+    const fn tile_features(immediate: bool, normal: bool) -> [(&'static str, bool); 6] {
         [
             ("TILE_IMMEDIATE", immediate),
             ("NORMAL_LIGHTING", normal),
             ("SKINNED", false),
             ("DISPLACED", false),
             ("MESH_NORMALS", false),
+            ("TWO_COLOR", false),
         ]
     }
 

@@ -35,6 +35,8 @@ pub mod material_animation;
 pub use material_animation::{
     MaterialAnimationTarget, MaterialParameterOverrides, MaterialParameterValue,
 };
+pub mod dynamic_mesh2d;
+pub use dynamic_mesh2d::*;
 pub mod mesh2d;
 mod multi_mesh_2d;
 #[doc(hidden)]

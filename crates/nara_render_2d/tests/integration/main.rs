@@ -42,7 +42,17 @@ mod runtime_sprite_assets;
     feature = "wgpu",
     not(target_family = "wasm")
 ))]
-mod skeleton2d_and_gpu_particles;
+// Keep the native deforming-geometry probes in the shared nextest GPU group.
+#[path = "."]
+mod skeleton2d_and_gpu_particles {
+    mod dynamic_mesh2d;
+    // Keep the file-backed module's name so Rust resolves its child fixtures.
+    #[expect(
+        clippy::module_inception,
+        reason = "nextest groups the native probes by prefix"
+    )]
+    mod skeleton2d_and_gpu_particles;
+}
 #[cfg(feature = "sprite-render")]
 mod spatial_presentation;
 #[cfg(feature = "animation")]

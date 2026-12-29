@@ -59,7 +59,36 @@ fn vs_mesh(input: MeshInput) -> VertexOutput {
     return project_mesh(input);
 }
 
-@if(!SKINNED && !DISPLACED) @vertex
+@if(TWO_COLOR) @vertex
+fn vs_dynamic(
+    @location(0) position: vec2f,
+    @location(1) uv: vec2f,
+    @location(2) light: vec4f,
+    @location(3) dark: vec4f,
+    @location(4) x: vec2f,
+    @location(5) y: vec2f,
+    @location(6) origin: vec2f,
+    @location(7) world_axes: vec4f,
+    @location(8) bounds: vec4f,
+    @location(9) flags: vec2u,
+) -> VertexOutput {
+    var output: VertexOutput;
+    output.position = vec4f(x * position.x + y * position.y + origin, 0.0, 1.0);
+    output.uv = uv;
+    output.color = light;
+    output.dark_color = select(vec4f(0.0), dark, flags.x != 0u);
+    output.surface_atlas_bounds = select(vec4f(0.0), bounds, any(bounds != vec4f(0.0, 0.0, 1.0, 1.0)));
+    @if(NORMAL_LIGHTING) {
+        let basis = tangent_frame(world_axes.xy, world_axes.zw, vec3f(1.0, 0.0, 1.0));
+        output.tangent_uv = uv - 0.5;
+        output.normal_basis = vec4f(basis, 1.0);
+        output.normal_encoding = flags.y;
+        output.normal_uv_bounds = bounds;
+    }
+    return output;
+}
+
+@if(!SKINNED && !DISPLACED && !TWO_COLOR) @vertex
 fn vs_main(
     @builtin(vertex_index) vertex_index: u32,
     @location(0) center: vec2<f32>,
@@ -112,6 +141,17 @@ fn vs_main(
     return output;
 }
 
+@if(TWO_COLOR)
+fn nara_material_color(input: VertexOutput, replace_coverage: bool) -> vec4f {
+    let texel = textureSample(sprite_texture, sprite_sampler, input.uv);
+    // Complement in the texture's encoding, then apply each coverage exactly once.
+    let complement = mix(1.0, texel.a, input.dark_color.a) - texel.rgb;
+    let tinted = texel.rgb * input.color.rgb + complement * input.dark_color.rgb;
+    let alpha = texel.a * input.color.a;
+    return vec4f(tinted * select(alpha, input.color.a, nara_premultiplied_texture), alpha);
+}
+
+@if(!TWO_COLOR)
 fn nara_material_color(input: VertexOutput, replace_coverage: bool) -> vec4<f32> {
     var sampled = textureSample(sprite_texture, sprite_sampler, input.uv);
     @if(STOCK_TEXTURE_ALPHA) if nara_premultiplied_texture {
@@ -262,7 +302,13 @@ fn fs_opaque(input: VertexOutput) -> @location(0) vec4<f32> {
     @else return vec4(nara_material_color(input, true).rgb, 1.0);
 }
 
-@fragment
+@if(TWO_COLOR) @fragment
+fn fs_main(input: VertexOutput) -> @location(0) vec4f {
+    @if(NORMAL_LIGHTING || FORWARD_LIGHTING) return nara_surface_lit_color(input, false);
+    @else return nara_material_color(input, false);
+}
+
+@if(!TWO_COLOR) @fragment
 fn fs_main(input: VertexOutput) -> @location(0) vec4<f32> {
     @if(NORMAL_LIGHTING || FORWARD_LIGHTING) return nara_apply_coverage(nara_surface_lit_color(input, nara_alpha_masked), input.cutoff);
     @else return nara_apply_coverage(nara_material_color(input, nara_alpha_masked), input.cutoff);
@@ -283,7 +329,7 @@ fn fs_coverage_opaque(input: VertexOutput) -> @location(0) vec4<f32> {
     return vec4(nara_material_color(input, true).rgb, 1.0);
 }
 
-@if(NORMAL_LIGHTING) @fragment
+@if(NORMAL_LIGHTING && !TWO_COLOR) @fragment
 fn fs_coverage_main(input: VertexOutput) -> @location(0) vec4<f32> {
     return nara_apply_coverage(nara_material_color(input, nara_alpha_masked), input.cutoff);
 }
