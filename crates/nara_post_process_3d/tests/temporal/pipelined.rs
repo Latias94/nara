@@ -28,6 +28,146 @@ use std::sync::{
 };
 use std::thread;
 
+struct DepthWriter {
+    camera: nara_ecs::Entity,
+    pipeline: Option<wgpu::RenderPipeline>,
+}
+
+impl RenderFeature3d for DepthWriter {
+    fn descriptor(&self) -> FeatureDescriptor {
+        FeatureDescriptor::new(RenderFeature3dStage::AfterOpaque)
+    }
+
+    fn is_active_for_view(&self, view: &nara_render_core::ExtractedView) -> bool {
+        view.camera_entity == self.camera
+    }
+
+    fn prepare(
+        &mut self,
+        gpu: &mut RenderFeature3dPrepare<'_, '_>,
+        board: &mut ViewBlackboard<'_, '_>,
+    ) -> Result<(), WgpuRenderError> {
+        use nara_render_core::gpu::{RasterPipeline, depth_state};
+        let view = board.attachments();
+        let shader = gpu.device().create_shader_module(wgpu::ShaderModuleDescriptor {
+            label: Some("SSR depth writer"),
+            source: wgpu::ShaderSource::Wgsl(r"
+                @vertex fn vs_fullscreen(@builtin(vertex_index) i: u32) -> @builtin(position) vec4f {
+                    let p = array(vec2f(-0.5, -0.5), vec2f(0.5, -0.5), vec2f(0.0, 0.5));
+                    return vec4f(p[i], 0.75, 1.0);
+                }
+                @fragment fn fs_main() -> @location(0) vec4f { return vec4f(1.0); }
+            ".into()),
+        });
+        self.pipeline = Some(
+            RasterPipeline {
+                samples: view.sample_count,
+                depth: Some(depth_state(
+                    view.depth_format,
+                    true,
+                    wgpu::CompareFunction::GreaterEqual,
+                )),
+                ..RasterPipeline::fullscreen(
+                    "SSR depth writer",
+                    &shader,
+                    "fs_main",
+                    &[Some(view.color_format.into())],
+                )
+            }
+            .create(gpu.device()),
+        );
+        Ok(())
+    }
+
+    fn draw(
+        &mut self,
+        pass: &mut wgpu::RenderPass<'_>,
+        _: &mut ViewBlackboard<'_, '_>,
+    ) -> Result<(), WgpuRenderError> {
+        pass.set_pipeline(self.pipeline.as_ref().unwrap());
+        pass.draw(0..3, 0..1);
+        Ok(())
+    }
+}
+
+#[test]
+#[ignore = "requires a native WGPU adapter"]
+fn first_frame_ssr_replay_follows_depth_writers_in_both_target_orders() {
+    use crate::{EXTENT, HdrSettings, MsaaSamples, RenderImageTargets, image};
+    let gpu = OffscreenRunner::request_gpu(None, None).unwrap();
+    for mode in [SingleThreaded, Pipelined] {
+        for rtt_first in [false, true] {
+            let mut builder = crate::fixture_with_gpu(gpu.clone());
+            let primary = builder.primary_image();
+            let world = builder.app_mut().world_mut().unwrap();
+            let rtt = image(world, EXTENT);
+            if rtt_first {
+                let mut targets = world.resource_mut::<RenderImageTargets>();
+                targets.remove(primary.image());
+                targets.insert(primary);
+            }
+            let written = image(world, EXTENT);
+            let mut spawn = |target| {
+                let mut camera = camera(target, PERSPECTIVE);
+                camera.pipeline =
+                    nara_render_data::CameraPipeline::Pbr3d(nara_render_data::Pbr3dCameraConfig {
+                        msaa: MsaaSamples::X4,
+                        ..Default::default()
+                    });
+                world
+                    .spawn((
+                        camera,
+                        HdrSettings::linear(),
+                        crate::ssr_camera_pose(),
+                        crate::ssr_settings(),
+                        TaaSettings::default(),
+                    ))
+                    .id()
+            };
+            spawn(primary);
+            spawn(rtt);
+            let camera = spawn(written);
+            world.spawn((
+                crate::floor_mesh(),
+                Transform::from_translation(Vec3::NEG_Z * 5.),
+                crate::glossy(),
+            ));
+            builder
+                .app_mut()
+                .add_render_feature_3d(
+                    ViewPipelineId::RENDER_3D,
+                    DepthWriter {
+                        camera,
+                        pipeline: None,
+                    },
+                )
+                .unwrap();
+            let mut runner = builder.start().unwrap();
+            runner.set_threading_mode(mode).unwrap();
+            let immediate = runner.step_pipelined(FixedTime::DEFAULT_TIMESTEP).unwrap();
+            assert_eq!(immediate.is_none(), mode == Pipelined);
+            let output = immediate
+                .or_else(|| runner.flush_and_sync().unwrap())
+                .unwrap();
+            assert_eq!(output.report.threading_status.effective, mode);
+            assert_eq!(output.images[0].0, if rtt_first { rtt } else { primary });
+            for image in [primary, rtt, written] {
+                let target = RenderFrameTarget::Image(image);
+                let passes = output.report.pass_ids(target);
+                assert_eq!(output.report.view_count(target), 1);
+                assert!(passes.contains(&PassId("nara.3d.ssr")));
+                assert!(passes.contains(&PassId("3d.reflectance")));
+                assert_eq!(
+                    passes.contains(&PassId("3d.reflectance_resolve")),
+                    image == written,
+                    "{mode:?} rtt_first={rtt_first} target={target:?} {passes:?}"
+                );
+            }
+            runner.finish().unwrap();
+        }
+    }
+}
+
 struct Probe {
     host: thread::ThreadId,
     extracted: bool,

@@ -469,12 +469,17 @@ pub(crate) fn spawn(world: &mut World, kit: &Kit) -> DemoResult<Court> {
             Vec3::new(0.077, 0.091, 0.023),
         );
     }
+    let route_material = MintLight.material();
     let route = std::array::from_fn(|_| {
-        let e = kit.block(world, None, MintLight, Vec3::ZERO, Vec3::splat(0.01));
         world
-            .entity_mut(e)
-            .insert((NotShadowCaster, Visibility::Hidden));
-        e
+            .spawn((
+                kit.mesh(Shape::Box),
+                route_material.clone(),
+                pose(Vec3::ZERO, Vec3::splat(0.01), Quat::IDENTITY),
+                NotShadowCaster,
+                Visibility::Hidden,
+            ))
+            .id()
     });
     Ok(Court {
         agent,

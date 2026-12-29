@@ -992,6 +992,7 @@ mod tests {
         assert!(app.has_plugin(nara_world_3d::WORLD_3D_SIMULATION_PLUGIN_ID));
         assert!(app.has_plugin(nara_world_3d::WORLD_3D_RENDER_PLUGIN_ID));
         assert!(app.has_plugin(Gi3dPlugin::declaration().id));
+        assert!(app.has_plugin(nara_post_process_3d::POST_PROCESS_3D_PLUGIN_ID));
         assert!(app.has_plugin(nara_sprite_3d::SPRITE_3D_SIMULATION_PLUGIN_ID));
         assert!(app.has_plugin(nara_sprite_3d::SPRITE_3D_RENDER_PLUGIN_ID));
         assert!(
@@ -1005,6 +1006,10 @@ mod tests {
                 .contains::<nara_asset::Heightfield3dAsset>()
         );
         app.update_with_delta(Duration::ZERO).unwrap();
+        assert!(
+            !app.world()
+                .contains_resource::<nara_render_core::gpu::ray_tracing::ActiveRtScene>()
+        );
     }
 
     #[test]

@@ -57,16 +57,17 @@ fn policy_change_rebuilds_pipeline_cache_and_prewarm_inventory() {
         assert!(p.frame_pso_stats().epoch.is_empty());
         let a = p.step_startup_prewarm(&gpu, None).unwrap().unwrap();
         let b = p.step_background_prewarm(&gpu, 32).unwrap().unwrap();
+        let keys = count * lean_mesh_layouts(&p);
         for report in [a, b] {
             assert_eq!(
                 (report.planned, report.compiled, report.resident),
-                (count, count, count)
+                (keys, keys, keys)
             );
         }
         rows += 2 * count;
         assert_eq!(p.startup_prewarm.as_ref().unwrap().rows_processed, rows);
         p.set_specialization_policy(policy);
-        assert_eq!(p.frame_pso_stats().epoch["mesh"].attempts, 2 * count);
+        assert_eq!(p.frame_pso_stats().epoch["mesh"].attempts, 2 * keys);
         assert!(p.step_startup_prewarm(&gpu, None).unwrap().is_none());
     }
 }
@@ -94,13 +95,15 @@ fn prewarm_lanes_deduplicate_fixed_tier_rows_before_expansion() {
         p.queue_background_pso_view(fmt, MsaaSamples::X4, demand);
     }
     let critical = p.step_startup_prewarm(&gpu, None).unwrap().unwrap();
-    assert_eq!(critical.resident, rows.len());
+    // Only the lean row expands. Transmission always uses one full layout.
+    let keys = lean_mesh_layouts(&p) + 1;
+    assert_eq!(critical.resident, keys);
     assert_eq!(
         p.startup_prewarm.as_ref().unwrap().rows_processed,
         rows.len()
     );
     let lazy = p.step_background_prewarm(&gpu, 32).unwrap().unwrap();
-    assert_eq!(lazy.resident, rows.len());
+    assert_eq!(lazy.resident, keys);
     assert_eq!(
         p.startup_prewarm.as_ref().unwrap().rows_processed,
         2 * rows.len()

@@ -78,6 +78,10 @@ impl Kit {
         ]))
     }
 
+    pub(crate) fn mesh(&self, shape: Shape) -> Mesh3d {
+        Mesh3d::from_mesh(self.0[shape as usize].clone())
+    }
+
     pub(crate) fn part(
         &self,
         world: &mut World,
@@ -86,11 +90,7 @@ impl Kit {
         finish: Finish,
         transform: Transform,
     ) -> Entity {
-        let mut entity = world.spawn((
-            Mesh3d::from_mesh(self.0[shape as usize].clone()),
-            finish.material(),
-            transform,
-        ));
+        let mut entity = world.spawn((self.mesh(shape), finish.material(), transform));
         if let Some(parent) = parent {
             entity.insert(ChildOf(parent));
         }

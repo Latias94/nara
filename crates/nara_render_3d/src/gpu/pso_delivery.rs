@@ -250,6 +250,9 @@ impl StartupPrewarm {
     pub(super) fn invalidate_epoch(&mut self) {
         self.epoch = None;
         self.submitted = false;
+        // Reports are observable before the next scheduler slice replays the demands.
+        self.critical.report = Default::default();
+        self.background.report = Default::default();
     }
 
     pub(super) fn plan(
@@ -599,6 +602,7 @@ impl Gpu3dPass {
         budget: Option<usize>,
     ) -> Result<Option<PsoPrewarmReport>, WgpuRenderError> {
         if self.startup_prewarm.is_none() {
+            self.reset_device_epoch(gpu);
             return Ok(None);
         }
         if gpu.is_lost() {

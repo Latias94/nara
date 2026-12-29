@@ -1970,11 +1970,10 @@ fn odd_offset_split_screen_matches_rtt_with_bloom_and_all_msaa_effects() {
                             },
                         ),
                         viewport,
-
+                        render_layers: layer,
                         order: i32::from(index),
                         ..camera(target, PERSPECTIVE)
                     },
-                    layer,
                     ssr_camera_pose(),
                     TaaSettings::default(),
                     BloomSettings {
@@ -2018,6 +2017,24 @@ fn odd_offset_split_screen_matches_rtt_with_bloom_and_all_msaa_effects() {
                 }
             });
             let result = frame(&mut runner);
+            if index == 0 {
+                // A divergent first replay contaminates later SSR and TAA history.
+                for image in [primary, objects[0].2, objects[1].2] {
+                    let target = RenderFrameTarget::Image(image);
+                    let passes = result.report.pass_ids(target);
+                    assert_eq!(
+                        passes
+                            .iter()
+                            .filter(|id| **id == PassId("3d.reflectance"))
+                            .count(),
+                        if image == primary { 2 } else { 1 }
+                    );
+                    assert!(
+                        !passes.contains(&PassId("3d.reflectance_resolve")),
+                        "{samples:?} {target:?} {passes:?}"
+                    );
+                }
+            }
             if index < 3 {
                 continue;
             }
@@ -2053,6 +2070,15 @@ fn odd_offset_split_screen_matches_rtt_with_bloom_and_all_msaa_effects() {
             for (view, &(_, _, reference)) in objects.iter().enumerate() {
                 let independent = Pixels::read(&runner, &result, reference);
                 let view_start = 1 + view as u32 * 96;
+                // Each reference must actually see its own moving emitter.
+                let (channel, other) = if view == 0 { (0, 2) } else { (2, 0) };
+                let (pixels, _) = independent.rgba.as_chunks::<4>();
+                assert!(
+                    pixels
+                        .iter()
+                        .any(|pixel| pixel[channel] > pixel[other].saturating_add(100)),
+                    "{samples:?}, frame {index}, view {view} missing its layer's emitter"
+                );
                 let mut max_difference = 0;
                 for y in 0..half.height {
                     for x in 0..half.width {

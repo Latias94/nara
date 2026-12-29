@@ -214,7 +214,12 @@ fn invalid_stock_and_fallback_prewarm_variants_stay_out_of_the_shared_cache() {
                 report.pending,
                 report.resident
             ),
-            (mesh_variants * 3, mesh_variants * 2, 0, 0),
+            (
+                mesh_variants * (2 + lean_mesh_layouts(&pass)),
+                mesh_variants * 2,
+                0,
+                0
+            ),
             "{report:?}"
         );
         assert_eq!((report.compiled, report.cache_hits), (0, 0), "{report:?}");
@@ -750,9 +755,12 @@ fn pso_manifest_prewarms_stock_and_cooked_materials_for_real_draws() {
         })
         .unwrap();
     assert_eq!(first.resident, first.planned, "{first:?}");
+    let indirect = usize::from(pass.driven.supports_indirect());
+    // Four Off MRTs and one X4 target, with reflection, dither, auxiliary UVs and clouds.
+    let lean_mesh = (4 + 1) * 2 * 2 * 2 * 2 * (1 + indirect);
     assert_eq!(
         first.compiled,
-        400 + 208 * usize::from(pass.driven.supports_indirect())
+        400 + 208 * indirect + lean_mesh * (lean_mesh_layouts(&pass) - 1)
     );
     assert_eq!((first.cache_hits, first.pending, first.failed), (0, 0, 0));
     let second = pass
@@ -863,7 +871,8 @@ fn pso_manifest_prewarms_stock_and_cooked_materials_for_real_draws() {
         assert_eq!(
             pass.gpu.as_ref().unwrap().pipelines.creations.get(),
             before_draw,
-            "cold compile on first {samples:?} draw"
+            "cold compile on first {samples:?} draw: {:?}",
+            pass.frame_pso_stats().creations_by_pass
         );
         let pixels = readback.read(&gpu, &output);
         assert_srgb(
@@ -929,7 +938,7 @@ fn pipeline_cache_round_trips_on_a_second_vulkan_device_and_recovers_from_corrup
             .prewarm_pso_view(gpu, &manifest, &target, demand, |_| None)
             .unwrap();
         assert_eq!(report.resident, report.planned, "{report:?}");
-        assert_eq!(report.compiled, 1);
+        assert_eq!(report.compiled, lean_mesh_layouts(&pass));
         assert_eq!((report.pending, report.failed), (0, 0));
         Renderer::new(gpu.clone()).check_errors().unwrap();
     };
@@ -957,7 +966,7 @@ fn pipeline_cache_round_trips_on_a_second_vulkan_device_and_recovers_from_corrup
         .prewarm_pso_view(&next, &manifest, &target, demand, |_| None)
         .unwrap();
     assert_eq!(report.resident, report.planned, "{report:?}");
-    assert_eq!(report.compiled, 1);
+    assert_eq!(report.compiled, lean_mesh_layouts(&pass));
     assert!(pass.pipeline_cache.is_none());
     assert_eq!(pass.gpu.as_ref().unwrap().epoch, next.epoch());
     pass.set_pipeline_cache(Some(load(&next)));
@@ -2145,25 +2154,31 @@ fn startup_critical_rtt_is_isolated_from_background_lazy_and_rebuilt_per_gpu_epo
     }
     for _ in 0..2 {
         let gpu = request_gpu();
-        let critical = pass.step_startup_prewarm(&gpu, Some(2)).unwrap().unwrap();
+        pass.device_data(&gpu).unwrap();
+        let total = SAMPLE_MODES.len() * lean_mesh_layouts(&pass);
+        let critical = pass
+            .step_startup_prewarm(&gpu, Some(total))
+            .unwrap()
+            .unwrap();
         assert_eq!(
             (critical.planned, critical.compiled, critical.blocking),
-            (2, 2, 0)
+            (total, total, 0)
         );
         pass.prewarm_incremental(&gpu).unwrap();
-        assert_eq!(pass.gpu.as_ref().unwrap().pipelines.creations.get(), 2);
-        let lazy = pass.step_background_prewarm(&gpu, 1).unwrap().unwrap();
-        assert_eq!((lazy.compiled, lazy.queued, lazy.blocking), (1, 1, 0));
-        pass.prewarm_incremental(&gpu).unwrap();
-        assert_eq!(pass.gpu.as_ref().unwrap().pipelines.creations.get(), 3);
-        assert_eq!(pass.startup_prewarm_report(), Some(critical));
-        assert_eq!(
-            pass.step_background_prewarm(&gpu, 1)
-                .unwrap()
-                .unwrap()
-                .compiled,
-            2
-        );
+        assert_eq!(pass.gpu.as_ref().unwrap().pipelines.creations.get(), total);
+        for compiled in 1..=total {
+            let lazy = pass.step_background_prewarm(&gpu, 1).unwrap().unwrap();
+            assert_eq!(
+                (lazy.compiled, lazy.queued, lazy.blocking),
+                (compiled, total - compiled, 0)
+            );
+            pass.prewarm_incremental(&gpu).unwrap();
+            assert_eq!(
+                pass.gpu.as_ref().unwrap().pipelines.creations.get(),
+                total + compiled
+            );
+            assert_eq!(pass.startup_prewarm_report(), Some(critical));
+        }
     }
 }
 

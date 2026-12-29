@@ -107,10 +107,10 @@ type Lookup<'a> = dyn Fn(&MeshKey) -> Option<(usize, PooledMeshRtGeometry<'a>)> 
 type ReadPool = dyn Fn(&mut dyn FnMut(u64, &Lookup<'_>)) -> bool + Send + Sync;
 #[cfg(not(target_family = "wasm"))]
 #[derive(Clone)]
-pub(crate) struct RtMeshPoolHandle(std::sync::Arc<ReadPool>);
+struct RtMeshPoolHandle(std::sync::Arc<ReadPool>);
 #[cfg(not(target_family = "wasm"))]
 impl RtMeshPoolHandle {
-    pub(crate) fn new(pool: &MeshPool) -> Self {
+    fn new(pool: &MeshPool) -> Self {
         let handle = pool.rt_handle();
         Self(std::sync::Arc::new(move |visit| {
             let index = handle.read();
@@ -292,28 +292,222 @@ impl RtSceneCollector {
     }
 }
 
-// The host adopts the pass before opening the first frame. Learn its device at
-// the first requesting view, then publish before subsequent read-only extraction.
 #[cfg(not(target_family = "wasm"))]
-mod automatic {
+pub(super) mod automatic {
     use super::*;
-    use crate::{
-        FeatureDescriptor, RenderFeature3d, RenderFeature3dAppExt, RenderFeature3dPrepare,
-        RenderFeature3dStage, ViewBlackboard,
-    };
     use nara_app::{App, CoreStage, PluginError};
     use nara_ecs::{IntoScheduleConfigs, Local, Resource};
     use nara_render_core::{
-        ExtractedView, ExtractedViews, RenderFramePacket, RenderViewId, ViewPipelineId,
-        gpu::{WgpuRenderError, ray_tracing::RtSceneResources},
+        ExtractedView, ExtractedViews, ViewPipelineId,
+        gpu::{RenderPassRegistry, WgpuRenderError, ray_tracing::RtSceneResources},
+        view::RenderExtractSet,
     };
     use nara_render_data_3d::{DdgiVolume3d, SscsSettings, SsrSettings};
     use std::sync::{Arc, Mutex, Weak};
 
-    #[derive(Default, Clone, Resource)]
-    struct Device(Arc<Mutex<Option<(GpuContext, RtMeshPoolHandle)>>>);
+    // The pass owns the binding. Dropping it revokes access from the previous
+    // world, including when a renderer is detached or its caches are cleared.
+    #[derive(Resource, Default)]
+    pub(super) struct Bridge(Mutex<Weak<Device>>);
+
+    struct Device {
+        gpu: GpuContext,
+        pool: RtMeshPoolHandle,
+    }
+
+    #[derive(Default)]
+    pub(in crate::gpu) struct AutomaticRt {
+        gpu: Option<GpuContext>,
+        binding: Option<Arc<Device>>,
+    }
+
+    impl AutomaticRt {
+        pub(in crate::gpu) fn invalidate_if_stale(&mut self, gpu: &GpuContext) {
+            if self
+                .gpu
+                .as_ref()
+                .is_some_and(|old| old.epoch() != gpu.epoch() || gpu.is_lost())
+            {
+                *self = Self::default();
+            }
+        }
+
+        pub(in crate::gpu) fn prepare_device(&mut self, gpu: &GpuContext) {
+            if self.gpu.is_none() && !gpu.is_lost() && gpu.supports_inline_ray_query() {
+                self.gpu = Some(gpu.clone());
+            }
+        }
+
+        pub(in crate::gpu) fn bind(&mut self, world: &World, pool: &MeshPool) {
+            let (Some(gpu), Some(bridge)) = (&self.gpu, world.get_resource::<Bridge>()) else {
+                self.binding = None;
+                return;
+            };
+            let mut slot = bridge.0.lock().unwrap_or_else(|e| e.into_inner());
+            if let Some(current) = &self.binding
+                && slot.upgrade().is_some_and(|old| Arc::ptr_eq(&old, current))
+                && current.pool.is_alive()
+            {
+                return;
+            }
+            let device = Arc::new(Device {
+                gpu: gpu.clone(),
+                pool: RtMeshPoolHandle::new(pool),
+            });
+            *slot = Arc::downgrade(&device);
+            self.binding = Some(device);
+        }
+    }
+
+    #[cfg(test)]
+    fn mixed_views(world: &mut World) -> (ExtractedViews, ExtractedView) {
+        use nara_core::{Mat3, Mat4};
+        use nara_render_core::{
+            RenderLayerMask, RenderTarget, RenderViewId, ViewMapping2d, ViewMapping3d, ViewportRect,
+        };
+
+        let viewport = ViewportRect::new(0, 0, 32, 32).unwrap();
+        let view = |camera, mapping: nara_render_core::ViewMapping| {
+            ExtractedView::from_camera(
+                RenderViewId::try_acquire().unwrap(),
+                camera,
+                RenderLayerMask::DEFAULT,
+                RenderTarget::PrimaryWindow,
+                viewport,
+                mapping,
+                0,
+                None,
+            )
+        };
+        let custom = world
+            .spawn((
+                crate::Camera::pbr_3d(),
+                ViewPipelineId::new("test.custom"),
+                SsrSettings::default(),
+            ))
+            .id();
+        // Even an explicit stock pipeline selection cannot turn a 2D mapping into 3D.
+        let flat = world
+            .spawn((
+                crate::Camera::flat_2d(),
+                ViewPipelineId::RENDER_3D,
+                DdgiVolume3d::default(),
+            ))
+            .id();
+        let stock = world
+            .spawn((crate::Camera::pbr_3d(), SsrSettings::default()))
+            .id();
+        let mapping = ViewMapping3d::new(Mat4::IDENTITY).unwrap();
+        let mut views = ExtractedViews::default();
+        views.push(view(custom, mapping.into()));
+        views.push(view(
+            flat,
+            ViewMapping2d::orthographic(Mat3::IDENTITY, 2., viewport)
+                .unwrap()
+                .into(),
+        ));
+        (views, view(stock, mapping.into()))
+    }
+
+    #[test]
+    fn only_stock_views_with_3d_mappings_request_automatic_rt() {
+        let mut world = World::new();
+        let (views, stock) = mixed_views(&mut world);
+        for view in views.as_slice() {
+            assert!(!requested(&world, view));
+        }
+        assert!(requested(&world, &stock));
+    }
+
+    #[test]
+    #[ignore = "requires native GPU with EXPERIMENTAL_RAY_QUERY"]
+    fn bridge_tracks_the_live_world_pool_and_device_epoch() {
+        use nara_render_core::gpu::{GpuDeviceRequirements, RenderViewPass};
+
+        let request = || {
+            GpuContext::request_with_requirements(
+                wgpu::Instance::new(
+                    wgpu::InstanceDescriptor::new_without_display_handle_from_env(),
+                ),
+                None,
+                GpuDeviceRequirements::default().with_experimental_ray_query(true),
+            )
+            .unwrap()
+        };
+        let gpu = request();
+        if !gpu.supports_inline_ray_query() {
+            eprintln!("Skipping RT on {:?}", gpu.adapter().get_info());
+            return;
+        }
+        let mut scene = World::new();
+        scene.init_resource::<Bridge>();
+        scene.spawn(super::tests::cube());
+        let (views, stock) = mixed_views(&mut scene);
+        scene.insert_resource(views);
+        let pool = MeshPool::default();
+        let mut rt = AutomaticRt::default();
+        rt.prepare_device(&gpu);
+        rt.bind(&scene, &pool);
+        let mut schedule = nara_ecs::Schedule::default();
+        schedule.add_systems(publish);
+        schedule.run(&mut scene);
+        assert!(!scene.contains_resource::<ActiveRtScene>());
+        scene.resource_mut::<ExtractedViews>().push(stock);
+        schedule.run(&mut scene);
+        assert!(scene.contains_resource::<ActiveRtScene>());
+
+        let mut worlds = [World::new(), World::new()];
+        for world in &mut worlds {
+            world.init_resource::<Bridge>();
+        }
+        let [a, b] = &worlds;
+        let binding = |world: &World| world.resource::<Bridge>().0.lock().unwrap().clone();
+        let mut pass = Gpu3dPass {
+            automatic_rt: Some(AutomaticRt::default()),
+            ..Default::default()
+        };
+        let extract = |pass: &mut Gpu3dPass, world: &World, gpu: &GpuContext| {
+            pass.prepare_device(gpu);
+            pass.begin_frame_extraction(world, &[], true);
+        };
+        extract(&mut pass, a, &gpu);
+        let first = binding(a).upgrade().unwrap().pool.clone();
+        extract(&mut pass, a, &gpu);
+        assert!(Arc::ptr_eq(&first.0, &binding(a).upgrade().unwrap().pool.0));
+        pass.driven.pool = MeshPool::default();
+        assert!(!first.is_alive());
+        extract(&mut pass, a, &gpu);
+        assert!(binding(a).upgrade().unwrap().pool.is_alive());
+        extract(&mut pass, b, &gpu);
+        assert!(binding(a).upgrade().is_none());
+        let old = binding(b);
+        assert_eq!(old.upgrade().unwrap().gpu.epoch(), gpu.epoch());
+        let next = request();
+        assert!(pass.gpu.is_none());
+        pass.prewarm_pso_manifest(&next, &Default::default(), &Default::default(), |_| None)
+            .unwrap();
+        assert!(old.upgrade().is_none());
+        assert!(pass.automatic_rt.as_ref().unwrap().gpu.is_none());
+        extract(&mut pass, b, &next);
+        assert_eq!(binding(b).upgrade().unwrap().gpu.epoch(), next.epoch());
+        pass.clear_caches();
+        assert!(binding(b).upgrade().is_none());
+        extract(&mut pass, b, &next);
+        let rebound = binding(b);
+        assert!(rebound.upgrade().is_some());
+        pass.set_pso_manifest_with_shaders(Default::default(), []);
+        pass.step_background_prewarm(&gpu, 1).unwrap();
+        assert!(rebound.upgrade().is_none());
+        extract(&mut pass, b, &gpu);
+        assert!(binding(b).upgrade().is_some());
+        drop(pass);
+        assert!(binding(b).upgrade().is_none());
+    }
 
     fn requested(world: &World, view: &ExtractedView) -> bool {
+        if view.mapping_3d().is_none() || view.pipeline(world) != ViewPipelineId::RENDER_3D {
+            return false;
+        }
         let camera = view.camera_entity;
         world
             .get::<SsrSettings>(camera)
@@ -324,62 +518,6 @@ mod automatic {
             || world
                 .get::<DdgiVolume3d>(camera)
                 .is_some_and(|s| s.enabled && s.intensity > 0.)
-    }
-
-    #[derive(Default)]
-    struct DiscoverDevice {
-        device: Device,
-        inspected: bool,
-        pool: Option<RtMeshPoolHandle>,
-        request: Option<RenderViewId>,
-    }
-
-    impl RenderFeature3d for DiscoverDevice {
-        fn descriptor(&self) -> FeatureDescriptor {
-            FeatureDescriptor::new(RenderFeature3dStage::AfterOpaque)
-        }
-        fn begin_frame_extraction(
-            &mut self,
-            world: &World,
-            frames: &[&RenderFramePacket],
-            _: bool,
-        ) {
-            self.request =
-                if self.inspected && self.pool.as_ref().is_none_or(RtMeshPoolHandle::is_alive) {
-                    None
-                } else {
-                    frames
-                        .iter()
-                        .flat_map(|f| f.views())
-                        .find(|v| requested(world, v))
-                        .map(|v| v.id)
-                };
-        }
-
-        fn is_active_for_view(&self, view: &ExtractedView) -> bool {
-            self.request == Some(view.id)
-        }
-
-        fn prepare(
-            &mut self,
-            prepare: &mut RenderFeature3dPrepare<'_, '_>,
-            _: &mut ViewBlackboard<'_, '_>,
-        ) -> Result<(), WgpuRenderError> {
-            let gpu = prepare.gpu_context();
-            if gpu.supports_inline_ray_query() {
-                let pool = prepare.rt_mesh_pool();
-                self.pool = Some(pool.clone());
-                *self.device.0.lock().unwrap_or_else(|e| e.into_inner()) =
-                    Some((gpu.clone(), pool));
-            }
-            self.inspected = true;
-            Ok(())
-        }
-        fn clear_caches(&mut self) {
-            self.inspected = false;
-            self.pool = None;
-            *self.device.0.lock().unwrap_or_else(|e| e.into_inner()) = None;
-        }
     }
 
     #[derive(Resource)]
@@ -400,12 +538,6 @@ mod automatic {
     }
 
     fn publish(world: &mut World, mut state: Local<State>) {
-        let gpu = world
-            .resource::<Device>()
-            .0
-            .lock()
-            .unwrap_or_else(|e| e.into_inner())
-            .clone();
         let current = world.get_resource::<ActiveRtScene>();
         // An explicitly supplied scene takes precedence over automatic collection.
         if current.is_some_and(|s| !std::ptr::eq(Arc::as_ptr(&s.0), state.published.as_ptr())) {
@@ -414,9 +546,15 @@ mod automatic {
             }
             return;
         }
-        let Some((gpu, pool)) = gpu.filter(|(gpu, pool)| {
-            pool.is_alive()
-                && !gpu.is_lost()
+        let device = world
+            .resource::<Bridge>()
+            .0
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .upgrade();
+        let Some(device) = device.filter(|device| {
+            device.pool.is_alive()
+                && !device.gpu.is_lost()
                 && world
                     .get_resource::<ExtractedViews>()
                     .is_some_and(|views| views.as_slice().iter().any(|v| requested(world, v)))
@@ -429,12 +567,13 @@ mod automatic {
             }
             return;
         };
+        let Device { gpu, pool } = device.as_ref();
         let reusable = current.is_some_and(|s| s.0.epoch == gpu.epoch())
             && state
                 .previous_pool
                 .as_ref()
                 .is_some_and(|old| Arc::ptr_eq(&old.0, &pool.0));
-        let items = state.collector.prepare(&gpu, world);
+        let items = state.collector.prepare(gpu, world);
         if items.is_empty() {
             world.remove_resource::<ActiveRtScene>();
             *state = State::default();
@@ -452,7 +591,7 @@ mod automatic {
                     });
             let result = state
                 .collector
-                .build(&gpu, lookup, &mut encoder, &items)
+                .build(gpu, lookup, &mut encoder, &items)
                 .map_err(|e| WgpuRenderError::Validation(e.to_string()))
                 .and_then(|scene| gpu.submit([encoder.finish()], &[]).map(|_| scene));
             built = Some((revision, result));
@@ -468,7 +607,7 @@ mod automatic {
         match result {
             Ok(scene) => {
                 state.previous_pool_revision = revision;
-                state.previous_pool = Some(pool);
+                state.previous_pool = Some(pool.clone());
                 state.published = Arc::downgrade(&scene.0);
                 state.previous = items;
                 world.insert_resource(AutomaticRtStats {
@@ -509,20 +648,27 @@ mod automatic {
         /// Share one automatic collector between GI and post processing plugins.
         /// Custom hosts may publish their own scene before the first extraction.
         pub fn install_rt_scene(app: &mut App) -> Result<(), PluginError> {
-            if !app.world().contains_resource::<Device>() {
-                let device = Device::default();
-                app.add_render_feature_3d(
-                    ViewPipelineId::RENDER_3D,
-                    DiscoverDevice {
-                        device: device.clone(),
-                        ..Default::default()
-                    },
-                )?;
-                app.insert_resource(device)?;
-                app.add_systems(
-                    CoreStage::Extract,
-                    publish.after(nara_scene::spatial::SpatialExtractSet::PublishViews),
-                )?;
+            if !app.world().contains_resource::<Bridge>() {
+                let missing = || PluginError::SetupFailed {
+                    plugin: crate::RENDER_3D_CORE_PLUGIN_ID,
+                    message: "automatic RT requires the stock Gpu3dPass".into(),
+                };
+                app.world_mut()?
+                    .get_non_send_mut::<RenderPassRegistry>()
+                    .ok_or_else(missing)?
+                    .view_pass_mut::<Gpu3dPass>(ViewPipelineId::RENDER_3D)
+                    .ok_or_else(missing)?
+                    .automatic_rt = Some(AutomaticRt::default());
+                app.init_resource::<Bridge>()?
+                    .configure_sets(
+                        CoreStage::Extract,
+                        RenderExtractSet::PublishSceneResources
+                            .after(nara_scene::spatial::SpatialExtractSet::PublishViews),
+                    )?
+                    .add_systems(
+                        CoreStage::Extract,
+                        publish.in_set(RenderExtractSet::PublishSceneResources),
+                    )?;
             }
             Ok(())
         }
@@ -535,7 +681,7 @@ mod tests {
     use nara_core::{Color, Mat4, Vec3};
     use nara_scene::spatial::Transform;
 
-    fn cube() -> (Mesh3d, StandardMaterial, GlobalTransform) {
+    pub(super) fn cube() -> (Mesh3d, StandardMaterial, GlobalTransform) {
         (
             Mesh3d::from_mesh(crate::geometry::cuboid(Vec3::ONE).unwrap()),
             StandardMaterial::default(),
@@ -616,17 +762,34 @@ mod tests {
             let pass = passes
                 .view_pass_mut::<Gpu3dPass>(ViewPipelineId::RENDER_3D)
                 .unwrap();
-            pass.features[crate::RenderFeature3dStage::AfterOpaque as usize].len()
+            pass.submission_features_mut().count()
         };
         let before = features(&mut app);
+        let systems = |app: &mut nara_app::App| {
+            app.inspect_schedule(nara_app::CoreStage::Extract)
+                .unwrap()
+                .systems
+                .len()
+        };
+        let initial = systems(&mut app);
+        // GI and post processing each call this installer on the same stock pass.
         for _ in 0..2 {
             Gpu3dPass::install_rt_scene(&mut app).unwrap();
-            assert_eq!(features(&mut app), before + 1);
+            assert_eq!(features(&mut app), before);
+            assert!(app.world().contains_resource::<automatic::Bridge>());
+            assert_eq!(systems(&mut app), initial + 1);
         }
-        app.world_mut().unwrap().spawn(cube());
+        let world = app.world_mut().unwrap();
+        world.spawn(cube());
+        world.spawn((
+            crate::Camera::pbr_3d(),
+            Transform::IDENTITY,
+            crate::SsrSettings::default(),
+        ));
         app.update_with_delta(nara_app::FixedTime::DEFAULT_TIMESTEP)
             .unwrap();
         assert!(!app.world().contains_resource::<ActiveRtScene>());
+        assert!(Gpu3dPass::automatic_rt_scene_stats(app.world()).is_none());
     }
 
     #[cfg(not(target_family = "wasm"))]

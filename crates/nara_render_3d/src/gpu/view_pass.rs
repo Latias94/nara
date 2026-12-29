@@ -653,6 +653,10 @@ impl RenderViewPass for Gpu3dPass {
                 == Some(nara_render_core::gpu::post_process::HDR_SCENE_FORMAT);
         self.shadow_texture_limit = Some(gpu.device().limits().max_texture_dimension_2d);
         self.driven.prepare_device(gpu);
+        #[cfg(not(target_family = "wasm"))]
+        if let Some(rt) = &mut self.automatic_rt {
+            rt.prepare_device(gpu);
+        }
     }
 
     fn begin_frame_extraction(
@@ -722,6 +726,11 @@ impl RenderViewPass for Gpu3dPass {
                 gpu.clear_instance_bindings();
                 gpu.pipelines.clear_material_groups();
             }
+        }
+        // A world change or the last view retiring can replace the pool above.
+        #[cfg(not(target_family = "wasm"))]
+        if let Some(rt) = &mut self.automatic_rt {
+            rt.bind(world, &self.driven.pool);
         }
         self.scene.instances.lods.prune(world, &self.lod_views);
         self.scene.instances.last_good.clear();
@@ -1048,6 +1057,10 @@ impl RenderViewPass for Gpu3dPass {
         self.pipeline_cache = None;
 
         self.driven = GpuDriven::default();
+        #[cfg(not(target_family = "wasm"))]
+        if let Some(rt) = &mut self.automatic_rt {
+            *rt = Default::default();
+        }
         if let Some(effects) = &mut self.effects {
             effects.clear_caches();
         }

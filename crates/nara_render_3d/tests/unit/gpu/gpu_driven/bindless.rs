@@ -1,5 +1,6 @@
 use super::*;
 use nara_asset::{TextureRef, image::AddressMode};
+use nara_render_core::gpu::BindlessLeanSlots;
 
 fn sampler(i: u8) -> SamplerDescriptor {
     let modes = [
@@ -97,6 +98,41 @@ fn pass(probe: &mut Probe) -> &mut Gpu3dPass {
         .passes_mut()
         .view_pass_mut::<Gpu3dPass>(nara_render_core::ViewPipelineId::RENDER_3D)
         .unwrap()
+}
+
+pub(in crate::gpu::gpu_driven) fn validate_slot_growth(gpu: GpuContext) {
+    let mut probe = Probe::with_gpu(gpu);
+    let image = image_target(288, 288);
+    let mut world = World::new();
+    world.insert_resource(GpuDrivenConfig::new(GpuDrivenMode::CpuDirect));
+    let view = spawn_view(&mut world, image);
+    let mesh = Mesh3d::from_mesh(geometry::cuboid(Vec3::splat(0.5)).unwrap());
+    let mut count = 0;
+    let mut previous = None;
+    for (required, rebuilds) in [(1, 1), (2, 0), (64, 0), (65, 1), (66, 0)] {
+        for i in count..required {
+            world.spawn((
+                mesh.clone(),
+                Transform::from_translation(point(i)),
+                StandardMaterial::default(),
+            ));
+        }
+        count = required;
+        propagate_scene(&mut world);
+        let output = probe.render(&world, [(image, view)]);
+        probe.finish(output);
+        let images = &pass(&mut probe).gpu.as_ref().unwrap().images;
+        let stats = images.bindless_stats().unwrap();
+        assert_eq!(stats, [rebuilds, 1, 3, 1], "{required} slots");
+        let buffer = images.bindless_slot_buffer().unwrap();
+        assert_eq!(previous.as_ref() == Some(buffer), rebuilds == 0);
+        let capacity = if required <= 64 { 64 } else { 128 };
+        assert_eq!(
+            buffer.size(),
+            capacity * size_of::<BindlessLeanSlots>() as u64
+        );
+        previous = Some(buffer.clone());
+    }
 }
 
 fn check_color(pixels: &[[u8; 4]], view: ExtractedView, i: u8, expected: [u8; 3]) {

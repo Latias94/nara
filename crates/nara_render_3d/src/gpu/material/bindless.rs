@@ -6,6 +6,9 @@ use nara_render_core::gpu::{
 };
 use std::collections::HashSet;
 
+const SLOT_STRIDE: u64 = size_of::<BindlessLeanSlots>() as u64;
+const SLOT_LABEL: &str = "nara_lean_material_slots";
+
 pub(in crate::gpu) fn bindless_limits(gpu: &GpuContext) -> Option<(u32, u32)> {
     // Seven existing fragment storage buffers plus the bindless slot buffer.
     gpu.capabilities()
@@ -25,6 +28,29 @@ pub(in crate::gpu) struct BindlessPlan {
 }
 
 impl BindlessPlan {
+    /// Returns the replacement capacity for a changed payload, or None to reuse the buffer.
+    pub(in crate::gpu) fn slot_allocation(
+        required_slots: u64,
+        capacity_slots: u64,
+        written: Option<u64>,
+        frame: u64,
+        limits: &wgpu::Limits,
+    ) -> Result<Option<u64>, WgpuRenderError> {
+        let max_slots = limits
+            .max_buffer_size
+            .min(limits.max_storage_buffer_binding_size)
+            / SLOT_STRIDE;
+        if required_slots > max_slots {
+            return Err(WgpuRenderError::Capacity(SLOT_LABEL));
+        }
+        // Queue writes precede submission. Never overwrite an earlier target's payload.
+        if written != Some(frame) && required_slots <= capacity_slots {
+            return Ok(None);
+        }
+        let grown = required_slots.max(64).next_power_of_two();
+        Ok(Some(capacity_slots.max(grown).min(max_slots)))
+    }
+
     pub(in crate::gpu) fn contains(&self, slot: usize) -> bool {
         self.admitted.get(slot).copied().unwrap_or(false)
     }
@@ -216,21 +242,30 @@ impl BindlessMaterialState {
         context: &mut RenderPassContext<'_>,
         layout: &wgpu::BindGroupLayout,
         frame: u64,
-    ) {
+    ) -> Result<(), WgpuRenderError> {
         if self.slots != self.scratch {
-            let bytes = bytemuck::cast_slice(&self.scratch);
-            let size = bytes.len() as u64;
-            // Queue writes precede submission. Preserve any earlier target's distinct payload.
-            if self.written == Some(frame) || self.buffer.as_ref().is_none_or(|b| b.size() < size) {
+            let required_slots = self.scratch.len() as u64;
+            let capacity_slots = self.buffer.as_ref().map_or(0, |b| b.size() / SLOT_STRIDE);
+            if let Some(slots) = BindlessPlan::slot_allocation(
+                required_slots,
+                capacity_slots,
+                self.written,
+                frame,
+                &context.device.limits(),
+            )? {
                 self.buffer = Some(context.create_buffer(&wgpu::BufferDescriptor {
-                    label: Some("nara_lean_material_slots"),
-                    size,
+                    label: Some(SLOT_LABEL),
+                    size: slots * SLOT_STRIDE,
                     usage: wgpu::BufferUsages::STORAGE | wgpu::BufferUsages::COPY_DST,
                     mapped_at_creation: false,
                 }));
                 self.group = None;
             }
-            context.write_buffer(self.buffer.as_ref().unwrap(), 0, bytes);
+            context.write_buffer(
+                self.buffer.as_ref().unwrap(),
+                0,
+                bytemuck::cast_slice(&self.scratch),
+            );
             std::mem::swap(&mut self.slots, &mut self.scratch);
             #[cfg(test)]
             {
@@ -240,7 +275,7 @@ impl BindlessMaterialState {
         self.written = Some(frame);
         let revisions = (self.textures.revision(), self.samplers.revision());
         if self.group.as_ref().is_some_and(|g| (g.0, g.1) == revisions) {
-            return;
+            return Ok(());
         }
         let mut views = Vec::new();
         self.textures.collect_views(&mut views);
@@ -262,6 +297,7 @@ impl BindlessMaterialState {
         {
             self.rebuilds += 1;
         }
+        Ok(())
     }
 }
 
@@ -283,8 +319,7 @@ impl ImageBindings {
         }
         let state = self.bindless.as_mut().unwrap();
         state.resolve(context, &mut self.views, materials, plan, frame)?;
-        state.upload(context, layout, frame);
-        Ok(())
+        state.upload(context, layout, frame)
     }
 
     pub(in crate::gpu) fn bindless_group(&self) -> Result<wgpu::BindGroup, WgpuRenderError> {
@@ -293,6 +328,11 @@ impl ImageBindings {
             .and_then(|s| s.group.as_ref())
             .map(|g| g.2.clone())
             .ok_or(WgpuRenderError::DeviceLost)
+    }
+
+    #[cfg(test)]
+    pub(in crate::gpu) fn bindless_slot_buffer(&self) -> Option<&wgpu::Buffer> {
+        self.bindless.as_ref()?.buffer.as_ref()
     }
 
     #[cfg(test)]
@@ -305,5 +345,44 @@ impl ImageBindings {
                 s.samplers.len(),
             ]
         })
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn bindless_slot_growth_caps_at_whole_slots_under_both_device_limits() {
+        let stride = size_of::<BindlessLeanSlots>() as u64;
+        let cap = 77 * stride + stride - 1;
+        for (buffer, storage) in [(cap, 2 * cap), (2 * cap, cap)] {
+            let limits = wgpu::Limits {
+                max_buffer_size: buffer,
+                max_storage_buffer_binding_size: storage,
+                ..Default::default()
+            };
+            let allocate =
+                |required| BindlessPlan::slot_allocation(required, 64, Some(1), 2, &limits);
+            assert_eq!(allocate(77).unwrap(), Some(77));
+            assert!(matches!(
+                allocate(78),
+                Err(WgpuRenderError::Capacity("nara_lean_material_slots"))
+            ));
+        }
+    }
+
+    #[test]
+    fn bindless_changed_payload_isolated_from_earlier_target_in_same_frame() {
+        // A changed payload needs its own buffer even if the first target only reused
+        // last frame's bytes. The replacement retains headroom for the next frame.
+        let limits = wgpu::Limits::default();
+        let allocate = |required, frame| {
+            BindlessPlan::slot_allocation(required, 512, Some(91), frame, &limits)
+        };
+        assert_eq!(allocate(502, 91).unwrap(), Some(512));
+        assert_eq!(allocate(4, 91).unwrap(), Some(512));
+        assert_eq!(allocate(4, 92).unwrap(), None);
+        assert_eq!(allocate(505, 92).unwrap(), None);
     }
 }

@@ -168,6 +168,8 @@ pub struct Gpu3dPass {
     upload_bytes: Vec<u8>,
     gpu: Option<DeviceData>,
     driven: GpuDriven,
+    #[cfg(not(target_family = "wasm"))]
+    automatic_rt: Option<rt_scene::automatic::AutomaticRt>,
     pipeline_cache: Option<PersistentPipelineCache>,
 
     shadow_texture_limit: Option<u32>,
@@ -554,6 +556,11 @@ impl Gpu3dPass {
     }
 
     fn reset_device_epoch(&mut self, context: &GpuContext) {
+        // Frame extraction can bind RT before the first DeviceData allocation.
+        #[cfg(not(target_family = "wasm"))]
+        if let Some(rt) = &mut self.automatic_rt {
+            rt.invalidate_if_stale(context);
+        }
         if self
             .gpu
             .as_ref()
@@ -820,7 +827,6 @@ struct ViewRecord<'a> {
     data: &'a FrameData,
     indirect: Option<IndirectView<'a>>,
     pool: Option<&'a MeshPool>,
-    use_pooled_draws: bool,
     view: &'a ExtractedView,
     background: Option<&'a Background>,
     samples: MsaaSamples,
@@ -836,7 +842,7 @@ impl<'a> ViewRecord<'a> {
     fn mesh_draw_context(self) -> MeshDrawContext<'a> {
         MeshDrawContext {
             scene: self.scene,
-            pool: self.pool.filter(|_| self.use_pooled_draws),
+            pool: self.pool,
             frame: self.frame,
             wireframe: self.batches.shading == crate::CameraShading3d::Wireframe,
             cloud: self.cloud_shadow,

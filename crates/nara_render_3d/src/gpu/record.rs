@@ -550,7 +550,6 @@ impl Gpu3dPass {
                 context,
                 pass,
                 raster::FeatureStageRecord {
-                    pool: &self.driven.pool,
                     label,
                     csm: self
                         .csm
@@ -881,7 +880,6 @@ impl Gpu3dPass {
         let record = ViewRecord {
             indirect: None,
             pool: None,
-            use_pooled_draws: self.driven.cull_limits().is_some(),
             csm: None,
             scene: &scene,
             batches,
@@ -925,7 +923,7 @@ impl Gpu3dPass {
         .transpose()?;
         let record = ViewRecord {
             indirect,
-            pool: Some(&self.driven.pool),
+            pool: self.driven.cull_limits().map(|_| &self.driven.pool),
             csm: self.csm.staged(view.id).map(|cache| &*cache.depth),
             ..record
         };

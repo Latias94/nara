@@ -655,20 +655,16 @@ fn prewarm_critical_background_and_resource_fallback_share_capacity_and_repair_e
         nara_render_core::gpu::RenderPipelineCache::new(gpu.device(), 1);
     pass.queue_startup_pso_material(format, MsaaSamples::Off, Default::default(), row);
     pass.queue_background_pso_view(format, MsaaSamples::X4, Default::default());
-    assert_eq!(
-        pass.step_startup_prewarm(&gpu, Some(1))
-            .unwrap()
-            .unwrap()
-            .compiled,
-        1
-    );
-    assert_eq!(
-        pass.step_background_prewarm(&gpu, 1)
-            .unwrap()
-            .unwrap()
-            .compiled,
-        1
-    );
+    let layouts = crate::gpu::extension_render_tests::lean_mesh_layouts(&pass);
+    let critical = pass.step_startup_prewarm(&gpu, Some(1)).unwrap().unwrap();
+    let lazy = pass.step_background_prewarm(&gpu, 1).unwrap().unwrap();
+    for report in [critical, lazy] {
+        assert_eq!(
+            (report.planned, report.dispatched, report.compiled),
+            (layouts, 1, 1)
+        );
+        assert_eq!(report.queued, layouts - 1);
+    }
     let stock = MaterialPipelineKey::stock(row.tier, false, false);
     let fallback = stock.clone().physical(mesh_variant(format, true));
     pass.prepare_fallbacks(&gpu, HashSet::from([fallback.clone()]))
@@ -679,18 +675,19 @@ fn prewarm_critical_background_and_resource_fallback_share_capacity_and_repair_e
         .unwrap();
     assert_eq!(pipelines.stats.stock_draw_misses, 0);
     assert!(pipelines.is_resident(&fallback, 1));
-    assert_eq!(pipelines.creations.get(), 3);
+    // Fallback preparation drains the critical lane but leaves the lazy lane sliced.
+    let required = layouts + 1;
+    assert_eq!(pipelines.creations.get(), required + 1);
     pipelines.entries.clear();
     let repaired = pass.step_startup_prewarm(&gpu, None).unwrap().unwrap();
     assert_eq!(
         (repaired.planned, repaired.resident, repaired.dispatched),
-        (2, 2, 2)
+        (required, required, required)
     );
-    assert_eq!(
-        pass.step_background_prewarm(&gpu, 1)
-            .unwrap()
-            .unwrap()
-            .dispatched,
-        1
-    );
+    for remaining in (0..layouts).rev() {
+        let step = pass.step_background_prewarm(&gpu, 1).unwrap().unwrap();
+        assert_eq!((step.dispatched, step.queued), (1, remaining));
+        assert_eq!(step.resident, layouts - remaining);
+    }
+    assert!(pass.step_background_prewarm(&gpu, 1).unwrap().is_none());
 }
