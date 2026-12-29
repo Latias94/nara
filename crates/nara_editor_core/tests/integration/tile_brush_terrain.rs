@@ -27,7 +27,7 @@ const MOSS: TileTerrainId = TileTerrainId(1);
 
 fn base_map(width: u32, height: u32, origin: (i32, i32)) -> TilemapSource {
     TilemapSource {
-        tileset: TILESET_ID.parse().unwrap(),
+        tileset: nara_asset::AssetProductRef::primary(TILESET_ID.parse().unwrap()),
         tile_size: Vec2::new(8.0, 8.0),
         width,
         height,
@@ -82,6 +82,7 @@ fn current_cells(ws: &DocumentWorkspace, doc: DocumentId) -> Vec<u16> {
 
 fn candidate(tile: u32, weight: u16) -> TileRuleCandidate {
     TileRuleCandidate {
+        transform: Default::default(),
         tile: TileIndex(tile),
         weight,
     }
@@ -96,6 +97,7 @@ fn shared_candidate_tileset() -> TileSetAsset {
     ne_notch[1] = DifferentTerrain;
 
     TileSetAsset {
+        auto_layers: vec![],
         animations: Vec::new(),
         image: TILESET_ID.parse().unwrap(),
         maps: Default::default(),
@@ -104,10 +106,14 @@ fn shared_candidate_tileset() -> TileSetAsset {
         tiles: vec![TileDefinition::default(); 9],
         terrains: vec![
             TileTerrain {
+                group_mask: Default::default(),
+                collision: Default::default(),
                 name: "Grass".into(),
                 default_tile: TileIndex(0),
             },
             TileTerrain {
+                group_mask: Default::default(),
+                collision: Default::default(),
                 name: "Moss".into(),
                 default_tile: TileIndex(1),
             },
@@ -115,12 +121,22 @@ fn shared_candidate_tileset() -> TileSetAsset {
         rules: vec![
             // High-priority seam rules distinguishing Grass vs Moss when they meet a neighbor.
             TileAutotileRule {
+                layer: 0,
+                chance: 10_000,
+                symmetry: Default::default(),
+                extra_neighbors: vec![],
+                dual_corners: None,
                 terrain: GRASS,
                 priority: 20,
                 neighbors: TileRuleNeighbors::cardinal(Any, Terrain(MOSS), Any, Any),
                 candidates: vec![candidate(3, 1)],
             },
             TileAutotileRule {
+                layer: 0,
+                chance: 10_000,
+                symmetry: Default::default(),
+                extra_neighbors: vec![],
+                dual_corners: None,
                 terrain: MOSS,
                 priority: 20,
                 neighbors: TileRuleNeighbors::cardinal(Any, SameTerrain, Any, Any),
@@ -130,12 +146,22 @@ fn shared_candidate_tileset() -> TileSetAsset {
             // isolated above an empty south cell! Reverse-inference from resolved tile IDs
             // corrupts Moss cells into Grass on subsequent strokes.
             TileAutotileRule {
+                layer: 0,
+                chance: 10_000,
+                symmetry: Default::default(),
+                extra_neighbors: vec![],
+                dual_corners: None,
                 terrain: GRASS,
                 priority: 10,
                 neighbors: TileRuleNeighbors::cardinal(Any, Any, Empty, Any),
                 candidates: vec![candidate(2, 1)],
             },
             TileAutotileRule {
+                layer: 0,
+                chance: 10_000,
+                symmetry: Default::default(),
+                extra_neighbors: vec![],
+                dual_corners: None,
                 terrain: MOSS,
                 priority: 10,
                 neighbors: TileRuleNeighbors::cardinal(Any, Any, Empty, Any),
@@ -143,6 +169,11 @@ fn shared_candidate_tileset() -> TileSetAsset {
             },
             // Diagonal notch rule with weighted random candidates for seed tests.
             TileAutotileRule {
+                layer: 0,
+                chance: 10_000,
+                symmetry: Default::default(),
+                extra_neighbors: vec![],
+                dual_corners: None,
                 terrain: GRASS,
                 priority: 5,
                 neighbors: TileRuleNeighbors::new(ne_notch),
@@ -319,7 +350,7 @@ fn non_zero_terrain_seed_and_diagonal_notches_are_preserved_across_undo_redo_and
     assert_eq!(current_cells(&ws, doc), expected_cells);
     assert_ne!(
         current_cells(&ws, doc)[12],
-        seed0_cells[12].map_or(0, |t| t.0 as u16 + 1)
+        seed0_cells[12].map_or(0, |t| t.tile.0 as u16 + 1)
     );
 
     // Undo and Redo atomically restore BOTH TilemapSource and TilemapTerrainIntent.
@@ -428,6 +459,7 @@ fn cardinal_fallback_delegates_to_shared_nara_asset_solver() {
     let map = base_map(5, 3, (0, 0));
     let (mut ws, doc, _dir) = open_fixture(map, None);
     let ruleless = TileSetAsset {
+        auto_layers: vec![],
         animations: Vec::new(),
         image: TILESET_ID.parse().unwrap(),
         maps: Default::default(),

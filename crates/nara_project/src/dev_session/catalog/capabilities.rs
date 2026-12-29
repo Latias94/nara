@@ -19,6 +19,8 @@ const SUFFIXES: &[&[&str]] = &[
     TILESET_EXTENSIONS,
     ASEPRITE_EXTENSIONS,
     TILED_EXTENSIONS,
+    TILED_TILESET_EXTENSIONS,
+    LDTK_LEVEL_EXTENSIONS,
     LDTK_EXTENSIONS,
     MESH_2D_EXTENSIONS,
     SPRITE_ANIMATION_EXTENSIONS,
@@ -47,7 +49,7 @@ const SUFFIXES: &[&[&str]] = &[
     FRET_SHADER_EXTENSIONS,
     RAW_EXTENSIONS,
     &[
-        "po", "csv", "ron", "meta", "ktx2", "mp3", "flac", "fbx", "blend", "psd", "aseprite",
+        "po", "csv", "ron", "meta", "ktx2", "mp3", "flac", "fbx", "blend", "psd",
     ],
 ];
 

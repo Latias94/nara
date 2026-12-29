@@ -881,7 +881,7 @@ impl Layer {
         }
         (
             TilemapSource {
-                tileset: id,
+                tileset: AssetProductRef::primary(id),
                 tile_size: self.tile_size,
                 width: self.width,
                 height: self.height,

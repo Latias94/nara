@@ -280,7 +280,8 @@ fn resolve_owned_neighbors(
         let coord = map.cell_coordinates(i).ok_or(EditorError::StaleGesture)?;
         let tile = rules
             .resolve_rule_tile_at(terrain, neighbors, coord, intent.seed)
-            .ok_or(TileSetAssetError::UnknownTerrain(terrain))?;
+            .ok_or(TileSetAssetError::UnknownTerrain(terrain))?
+            .tile;
         let value = tile
             .raw()
             .checked_add(1)
@@ -624,7 +625,9 @@ mod tests {
 
     fn map() -> TilemapSource {
         TilemapSource {
-            tileset: "ac46193e-2e80-4a44-934a-000000000011".parse().unwrap(),
+            tileset: nara_asset::AssetProductRef::primary(
+                "ac46193e-2e80-4a44-934a-000000000011".parse().unwrap(),
+            ),
             tile_size: Vec2::new(4., 8.),
             width: 5,
             height: 3,
@@ -712,18 +715,23 @@ mod tests {
             TileRuleCandidate, TileRuleNeighbors, TileTerrain,
         };
         let mut tileset = TileSetAsset {
+            auto_layers: vec![],
             animations: Vec::new(),
-            image: map().tileset,
+            image: map().tileset.source_id(),
             maps: Default::default(),
             layout: TileAtlasLayout::grid(Vec2::splat(8.), 5, 1),
             sampler: Default::default(),
             tiles: vec![TileDefinition::default(); 5],
             terrains: vec![
                 TileTerrain {
+                    group_mask: Default::default(),
+                    collision: Default::default(),
                     name: "Rock".into(),
                     default_tile: TileIndex(0),
                 },
                 TileTerrain {
+                    group_mask: Default::default(),
+                    collision: Default::default(),
                     name: "Sand".into(),
                     default_tile: TileIndex(3),
                 },
@@ -734,15 +742,22 @@ mod tests {
             let mut mask = [TileNeighborMatch::Any; 8];
             mask[diagonal] = TileNeighborMatch::DifferentTerrain;
             tileset.rules.push(TileAutotileRule {
+                layer: 0,
+                chance: 10_000,
+                symmetry: Default::default(),
+                extra_neighbors: vec![],
+                dual_corners: None,
                 terrain: TileTerrainId(0),
                 priority: 1,
                 neighbors: TileRuleNeighbors::new(mask),
                 candidates: vec![
                     TileRuleCandidate {
+                        transform: Default::default(),
                         tile: TileIndex(1),
                         weight: 1,
                     },
                     TileRuleCandidate {
+                        transform: Default::default(),
                         tile: TileIndex(2),
                         weight: 2,
                     },
@@ -762,7 +777,7 @@ mod tests {
                 .resolve_terrain_grid(cells, 5, 5, (source.origin_x, source.origin_y), 0)
                 .unwrap()
                 .into_iter()
-                .map(|tile| tile.map_or(0, |id| id.0 as u16 + 1))
+                .map(|tile| tile.map_or(0, |id| id.tile.0 as u16 + 1))
                 .collect::<Vec<_>>()
         };
         let rock = Some(TileTerrainId(0));

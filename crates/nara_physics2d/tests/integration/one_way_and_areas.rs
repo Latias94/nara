@@ -1708,6 +1708,7 @@ fn tilemap_app() -> (App, Entity) {
 
     let tileset: AssetId = "72300000-0000-0000-0000-000000000001".parse().unwrap();
     let tiles = TileSetAsset {
+        auto_layers: vec![],
         animations: Vec::new(),
         image: "72300000-0000-0000-0000-000000000002".parse().unwrap(),
         maps: Default::default(),
@@ -1751,7 +1752,7 @@ fn tilemap_app() -> (App, Entity) {
     load_asset_sync::<TileSetAsset>(world, tileset).unwrap();
     let map = world
         .spawn(TilemapSource {
-            tileset,
+            tileset: nara_asset::AssetProductRef::primary(tileset),
             tile_size: Vec2::new(3.0, 0.25),
             width: 2,
             height: 1,

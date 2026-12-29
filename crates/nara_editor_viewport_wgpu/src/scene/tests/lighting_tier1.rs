@@ -210,8 +210,9 @@ fn tilemap_shadow_hydration_tracks_cells_and_collision_only_tileset_reload() {
         ImageAsset::from_png(PNG, ImageColorSpace::Srgb).unwrap(),
     );
     assets.tilesets.insert(
-        tileset_id,
+        AssetProductRef::primary(tileset_id),
         TileSetAsset {
+            auto_layers: vec![],
             animations: Vec::new(),
             image: image_id,
             maps: Default::default(),
@@ -237,7 +238,7 @@ fn tilemap_shadow_hydration_tracks_cells_and_collision_only_tileset_reload() {
     sun.set(&DirectionalLight2d::default()).unwrap();
     let mut tilemap = SceneEntity::new(map_id, "Wall tiles");
     let mut source = TilemapSource {
-        tileset: tileset_id,
+        tileset: nara_asset::AssetProductRef::primary(tileset_id),
         tile_size: Vec2::splat(8.0),
         width: 2,
         height: 1,
@@ -294,11 +295,21 @@ fn tilemap_shadow_hydration_tracks_cells_and_collision_only_tileset_reload() {
     );
 
     scene.install_document(&doc, Some(&assets)).unwrap();
-    assets.tilesets.get_mut(&tileset_id).unwrap().tiles[0].solid = false;
+    assets
+        .tilesets
+        .get_mut(&AssetProductRef::primary(tileset_id))
+        .unwrap()
+        .tiles[0]
+        .solid = false;
     scene.install_document(&doc, Some(&assets)).unwrap();
     assert_eq!(scene.entities[&map_id], entity);
     assert!(bounds(&scene).is_empty());
-    assets.tilesets.get_mut(&tileset_id).unwrap().tiles[0].solid = true;
+    assets
+        .tilesets
+        .get_mut(&AssetProductRef::primary(tileset_id))
+        .unwrap()
+        .tiles[0]
+        .solid = true;
     scene.install_document(&doc, Some(&assets)).unwrap();
     assert_eq!(bounds(&scene).len(), 1);
 
@@ -542,7 +553,7 @@ fn preview_loads_and_binds_tileset_companion_surface_maps_from_ron_and_tiled() {
     let mut ron_row = SceneEntity::new(entity_id(520), "RonMap");
     ron_row
         .set(&TilemapSource {
-            tileset: ron_ts_id,
+            tileset: nara_asset::AssetProductRef::primary(ron_ts_id),
             tile_size: Vec2::ONE,
             width: 1,
             height: 1,
@@ -555,7 +566,7 @@ fn preview_loads_and_binds_tileset_companion_surface_maps_from_ron_and_tiled() {
     let mut tiled_row = SceneEntity::new(entity_id(521), "TiledMap");
     tiled_row
         .set(&TilemapSource {
-            tileset: tiled_ts_id,
+            tileset: nara_asset::AssetProductRef::primary(tiled_ts_id),
             tile_size: Vec2::ONE,
             width: 1,
             height: 1,

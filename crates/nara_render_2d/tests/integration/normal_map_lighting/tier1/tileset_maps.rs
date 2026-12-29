@@ -51,6 +51,7 @@ fn tileset_companion_maps_drive_lighting_and_isolate_colocated_sprite() {
     let mask = image_asset(world, 2, 1, [[255, 255, 255, 255], [64, 255, 255, 255]]);
 
     let ts_asset = TileSetAsset {
+        auto_layers: vec![],
         image: "0193f100-9000-7000-8000-000000000001".parse().unwrap(),
         maps: TileSetMaps {
             normal_map: Some("0193f100-9000-7000-8000-000000000002".parse().unwrap()),

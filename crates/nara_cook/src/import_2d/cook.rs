@@ -1,5 +1,4 @@
-//! Project adapters. SpriteAnimatorSource and TilemapSource select the animation
-//! and tileset by source UUID, so these products must remain primary.
+//! Project adapters for sprite animation and tilemap sources.
 
 use std::borrow::Cow;
 
@@ -58,14 +57,14 @@ const FORMATS: &[Format] = &[
     Format {
         id: TILED_IMPORTER,
         extensions: TILED_EXTENSIONS,
-        version: Cow::Borrowed("nara.tiled.ntls-nscn.v1+maps"),
+        version: Cow::Borrowed("nara.tiled.ntls-nscn.v2+maps"),
         parse: |bytes| import_tiled_json(bytes).map(Source::Tiled),
     },
     #[cfg(feature = "2d")]
     Format {
         id: LDTK_IMPORTER,
         extensions: LDTK_EXTENSIONS,
-        version: Cow::Borrowed("nara.ldtk.ntls-nscn.v1+maps"),
+        version: Cow::Borrowed("nara.ldtk.ntls-nscn.v2+maps"),
         parse: |bytes| import_ldtk_json(bytes).map(Source::Ldtk),
     },
 ];
@@ -94,6 +93,17 @@ fn scene_column_fingerprint(columns: &[ComponentSchema]) -> hash::Hash {
 }
 
 impl Format {
+    fn parse_entry(&self, entry: &str, bytes: &[u8]) -> Result<Source, Import2dError> {
+        if let Some(nara_asset::SuffixClassification::Importer {
+            suffix: suffix @ ("ase" | "aseprite" | "tmx"),
+            ..
+        }) = nara_asset::classify_authoring_filename(entry)
+        {
+            return Err(Import2dError::Unsupported(suffix));
+        }
+        (self.parse)(bytes)
+    }
+
     #[cfg(feature = "2d")]
     fn with_scene_columns(mut self, fingerprint: hash::Hash) -> Self {
         if self.id != ASEPRITE_IMPORTER {
@@ -113,7 +123,9 @@ impl Format {
         #[cfg(feature = "2d")] meta: Option<&nara_asset::AssetMeta>,
         #[cfg(not(feature = "2d"))] _meta: Option<&nara_asset::AssetMeta>,
     ) -> Result<Vec<(AssetSourcePath, CompanionImageRole)>, ImportError> {
-        let source = (self.parse)(bytes).map_err(ImportError::adapter)?;
+        let source = self
+            .parse_entry(entry, bytes)
+            .map_err(ImportError::adapter)?;
         #[cfg_attr(not(feature = "2d"), allow(unused_mut))]
         let mut paths = vec![(source.image_path(entry)?, CompanionImageRole::Albedo)];
         #[cfg(feature = "2d")]
@@ -182,8 +194,10 @@ impl AssetImporter for Format {
     }
 
     fn import(&self, bytes: &[u8], ctx: &ImportContext<'_>) -> Result<ImportedBundle, ImportError> {
-        let source = (self.parse)(bytes).map_err(ImportError::adapter)?;
         let io = ctx.dependency_io().ok_or(ImportError::NoProjectSource)?;
+        let source = self
+            .parse_entry(io.entry_path(), bytes)
+            .map_err(ImportError::adapter)?;
         let path = source.image_path(io.entry_path())?;
         // One verified lookup fingerprints both the sidecar and the image for NIC1.
         let meta = io.resolve_path_with_meta(path.as_str()).map_err(|source| {
@@ -365,6 +379,24 @@ mod tests {
     use nara_scene::spatial::Transform;
 
     use super::*;
+
+    #[test]
+    fn unsupported_sources_never_enter_the_json_parser() {
+        let mut xml = quick_xml::Writer::new(Vec::new());
+        xml.create_element("map").write_empty().unwrap();
+        let map = xml.into_inner();
+        for (id, path, bytes, expected) in [
+            (ASEPRITE_IMPORTER, "art/HERO.ASE", &b"{}"[..], "ase"),
+            (ASEPRITE_IMPORTER, "hero.aseprite", &b"{}"[..], "aseprite"),
+            (TILED_IMPORTER, "level.tmx", map.as_slice(), "tmx"),
+        ] {
+            let format = Format::for_id(id).unwrap();
+            let err = format.companion_paths(bytes, path, None).unwrap_err();
+            assert!(matches!(err, ImportError::Adapter(source) if matches!(
+                source.downcast_ref::<Import2dError>(), Some(Import2dError::Unsupported(suffix)) if *suffix == expected
+            )));
+        }
+    }
 
     #[test]
     fn scene_schema_changes_rekey_tiled_and_ldtk_bundles_only() {

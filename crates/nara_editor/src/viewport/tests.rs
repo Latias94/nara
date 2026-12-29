@@ -880,7 +880,7 @@ fn viewport_reuses_cached_2d_pick_entries_and_tile_occupancy_across_camera_redra
     let mut row = SceneEntity::new(map_id, "CachedMap");
     row.set(&Transform::from_xy(0.0, 0.0)).unwrap();
     row.set(&TilemapSource {
-        tileset: tileset_id,
+        tileset: nara_asset::AssetProductRef::primary(tileset_id),
         tile_size: Vec2::splat(16.0),
         width: 8,
         height: 8,

@@ -5,6 +5,8 @@ use naga::{AddressSpace, ImageClass, ShaderStage, TypeInner, valid};
 
 const WEBGPU_CORE: [u32; 5] = [16, 8, 8, 4, 12];
 const TILED_FRAGMENT: [u32; 5] = [14, 1, 3, 0, 4];
+// 1 main + 5 lighting + 1 three-layer GI texture_2d_array + 8 custom material textures.
+pub(crate) const TILED_GI_FRAGMENT: [u32; 5] = [15, 1, 3, 0, 4];
 const RASTER_FRAGMENT: [u32; 5] = [15, 1, 0, 0, 4];
 
 // Explicit layouts also charge unused entries to every visible stage.
@@ -288,4 +290,12 @@ fn webgpu_core_combat_material_variants() {
             assert!(check(&label, source, fragment).1 > 0);
         }
     }
+}
+
+#[test]
+fn webgpu_core_tiled_gi_reserves_one_sampled_array() {
+    let mut expected = TILED_FRAGMENT;
+    expected[0] += 1;
+    assert_eq!(TILED_GI_FRAGMENT, expected);
+    check_stage("tiled GI fragment", TILED_GI_FRAGMENT);
 }

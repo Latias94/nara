@@ -35,7 +35,7 @@ pub(super) fn sprite_entity(id: EntityUuid, layer: i32, image: Option<AssetId>) 
         .set(&SpriteSource {
             size: Vec2::splat(20.0),
             layer,
-            image,
+            image: image.map(nara_asset::AssetProductRef::primary),
             ..SpriteSource::default()
         })
         .unwrap();

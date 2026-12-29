@@ -116,8 +116,10 @@ suffix_table! {
         MATERIAL_2D_IMPORTER = "nara.material-2d", MATERIAL_2D_EXTENSIONS = &["mat2d.ron"], Direct(Material2d), RequireCooked;
         MATERIAL_3D_IMPORTER = "nara.material-3d", MATERIAL_3D_EXTENSIONS = &["mat3d.ron"], Imported(NpakEntryKind::Material3d), RequireCooked;
         TILESET_IMPORTER = "nara.tileset", TILESET_EXTENSIONS = &["tileset.ron"], Direct(TileSet), RequireCooked;
-        ASEPRITE_IMPORTER = "nara.aseprite", ASEPRITE_EXTENSIONS = &["aseprite.json"], Imported(SpriteAnimation), RequireCooked;
-        TILED_IMPORTER = "nara.tiled", TILED_EXTENSIONS = &["tmj", "tiled.json"], Imported(TileSet), RequireCooked;
+        ASEPRITE_IMPORTER = "nara.aseprite", ASEPRITE_EXTENSIONS = &["ase", "aseprite", "aseprite.json"], Imported(SpriteAnimation), RequireCooked;
+        TILED_IMPORTER = "nara.tiled", TILED_EXTENSIONS = &["tmx", "tmj", "tiled.json"], Imported(TileSet), RequireCooked;
+        TILED_TILESET_IMPORTER = "nara.tiled-tileset", TILED_TILESET_EXTENSIONS = &["tsx"], NoProduct, RequireCooked;
+        LDTK_LEVEL_IMPORTER = "nara.ldtk-level", LDTK_LEVEL_EXTENSIONS = &["ldtkl"], NoProduct, RequireCooked;
         LDTK_IMPORTER = "nara.ldtk", LDTK_EXTENSIONS = &["ldtk", "ldtk.json"], Imported(TileSet), RequireCooked;
         MESH_2D_IMPORTER = "nara.mesh2d", MESH_2D_EXTENSIONS = &["mesh2d.ron"], Imported(Mesh2d), RequireCooked;
         SPRITE_ANIMATION_IMPORTER = "nara.sprite-animation", SPRITE_ANIMATION_EXTENSIONS = &["flipbook.ron"], Direct(SpriteAnimation), RequireCooked;
@@ -150,7 +152,7 @@ suffix_table! {
         "po" => "PO catalogs require an explicit import policy",
         "csv" => "CSV files can contain data tables, localization catalogs, or raw data",
     }
-    explicit &["ron", "meta", "ktx2", "mp3", "flac", "fbx", "blend", "psd", "aseprite"]
+    explicit &["ron", "meta", "ktx2", "mp3", "flac", "fbx", "blend", "psd"]
 }
 
 /// Returns the most specific built-in authoring rule, ignoring ASCII case.

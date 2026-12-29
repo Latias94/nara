@@ -2597,7 +2597,8 @@ GAMEPLAY_BANS = re.compile(
 # SHA-256 of sorted unique JSON tuples audited in Wave 120 Stage 0 (reelback-ws/wt, spine2d 0.6.0, tokio 1.55.1, wasm-bindgen 0.2.131).
 GAMEPLAY_LOCKS = {
     "Cargo.lock": (796, "398442216ab5f4c1005d2fa2a530295a39fd3a4803006db5bc2a9774df9ef5a8"),
-    "reference-game/Cargo.lock": (527, "261ae7956f6d3611e93bc2209bd55e680b31daf13711996a228bfefd34058826"),
+    # 2D Cook reuses the workspace base64 0.23.1 identity for Tiled data.
+    "reference-game/Cargo.lock": (528, "cb0c4f1b1574052e131cf48962cc1808202de5735fcd02fdee8615971f0e5050"),
     "reference-game-3d/Cargo.lock": (549, "30bf5d646e0551c3d29355cd7b390891715d2a1dec6879ac0233725ea6b63100"),
 }
 

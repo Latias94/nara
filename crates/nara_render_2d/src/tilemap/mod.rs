@@ -26,10 +26,10 @@ use nara_asset::tilemap::TileRuleLookup;
 
 pub use nara_asset::tilemap::{
     MAX_TILESET_SOURCE_BYTES, MAX_TILESET_TILES, TileAtlasLayout, TileAtlasRegion,
-    TileAutotileRule, TileDefinition, TileIndex, TileNeighborMatch, TileRect, TileRuleCandidate,
-    TileRuleNeighbors, TileSetAsset, TileSetAssetError, TileSetLoader, TileSetLoaderError,
-    TileSetMaps, TileTerrain, TileTerrainId, TilemapConsumer, TilemapDirtyRegion,
-    TilemapMutationLog, TilemapSyncRevisions,
+    TileAutotileRule, TileDefinition, TileIndex, TileNeighborMatch, TileRect, TileRotation,
+    TileRuleCandidate, TileRuleNeighbors, TileSetAsset, TileSetAssetError, TileSetLoader,
+    TileSetLoaderError, TileSetMaps, TileTerrain, TileTerrainId, TileTransform, TilemapConsumer,
+    TilemapDirtyRegion, TilemapMutationLog, TilemapSyncRevisions,
 };
 
 pub use nara_render_data::{
@@ -175,27 +175,14 @@ pub struct TileCell {
     pub rotation: TileRotation,
 }
 
-/// Counterclockwise orientation in the map plane, within the same cell footprint.
-#[derive(Debug, Default, Clone, Copy, PartialEq, Eq)]
-#[cfg_attr(feature = "serde", derive(serde::Serialize, serde::Deserialize))]
-pub enum TileRotation {
-    #[default]
-    None,
-    Ccw90,
-    Ccw180,
-    Ccw270,
-}
-
 impl TileCell {
     /// Decode the optional orientation plane without changing the cell footprint.
     #[must_use]
     pub fn from_authored(tile: TileIndex, (x, y, turns): (bool, bool, u8)) -> Self {
-        Self::new(tile).with_flip(x, y).with_rotation(match turns {
-            1 => TileRotation::Ccw90,
-            2 => TileRotation::Ccw180,
-            3 => TileRotation::Ccw270,
-            _ => TileRotation::None,
-        })
+        let transform = TileTransform::from_turns(x, y, turns);
+        Self::new(tile)
+            .with_flip(x, y)
+            .with_rotation(transform.rotation)
     }
 
     #[must_use]

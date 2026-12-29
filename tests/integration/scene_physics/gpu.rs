@@ -45,7 +45,7 @@ fn repeated_scene_switches_release_unused_native_textures() {
         if scene_id == first {
             entity
                 .set(&SpriteSource {
-                    image: Some(texture),
+                    image: Some(nara::asset::AssetProductRef::primary(texture)),
                     size: Vec2::splat(8.0),
                     ..Default::default()
                 })
@@ -53,7 +53,7 @@ fn repeated_scene_switches_release_unused_native_textures() {
         } else {
             entity
                 .set(&TilemapSource {
-                    tileset,
+                    tileset: nara::asset::AssetProductRef::primary(tileset),
                     tile_size: Vec2::splat(8.0),
                     width: 1,
                     height: 1,
@@ -67,6 +67,7 @@ fn repeated_scene_switches_release_unused_native_textures() {
                 tileset,
                 NpakEntryKind::TileSet,
                 TileSetAsset {
+                    auto_layers: vec![],
                     animations: Vec::new(),
                     image: texture,
                     maps: Default::default(),

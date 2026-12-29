@@ -8,6 +8,7 @@ repository.workspace = true
 description = "Core math, identity, VFS, binary wire, and confined filesystem primitives for Nara."
 
 [dependencies]
+thiserror.workspace = true
 blake3 = { workspace = true, optional = true }
 getrandom.workspace = true
 glam.workspace = true

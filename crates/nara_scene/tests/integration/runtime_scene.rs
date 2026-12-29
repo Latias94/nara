@@ -163,7 +163,7 @@ fn scene_and_3d_spatial_apps_leave_tilemaps_unresolved() {
             .world_mut()
             .unwrap()
             .spawn(TilemapSource {
-                tileset: IMAGE.parse().unwrap(),
+                tileset: AssetProductRef::primary(IMAGE.parse().unwrap()),
                 tile_size: Vec2::ONE,
                 width: 1,
                 height: 1,
@@ -235,7 +235,7 @@ fn document(number: u32, image: Option<AssetId>) -> SceneDocument {
     sector.set(&Sector { number }).unwrap();
     sector
         .set(&SpriteSource {
-            image,
+            image: image.map(AssetProductRef::primary),
             ..Default::default()
         })
         .unwrap();
@@ -1023,7 +1023,7 @@ fn wrong_sprite_asset_kind_keeps_the_main_instance() {
         let entity = invalid.entities[0].id;
         invalid.entities[0]
             .set(&SpriteSource {
-                image: (expected == NpakEntryKind::Image).then_some(id),
+                image: (expected == NpakEntryKind::Image).then_some(AssetProductRef::primary(id)),
                 material: (expected == NpakEntryKind::Material2d).then_some(id),
                 ..Default::default()
             })
@@ -1924,7 +1924,7 @@ fn switch_commits_the_same_scene_revision_whose_dependencies_it_requested() {
     assert_eq!(world.get::<Sector>(entity), Some(&Sector { number: 2 }));
     assert_eq!(
         world.get::<SpriteSource>(entity).unwrap().image,
-        Some(IMAGE.parse().unwrap())
+        Some(AssetProductRef::primary(IMAGE.parse().unwrap()))
     );
 }
 

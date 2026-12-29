@@ -1,8 +1,6 @@
 //! Simple contours shared by planar fills and solid end caps.
 use crate::{Invalid, Result, positive};
 use nara_core::Vec2;
-#[cfg(feature = "mesh2d")]
-use nara_render_data::mesh2d::{Mesh2dAsset, Mesh2dVertex};
 use std::f32::consts::{FRAC_PI_2, PI, TAU};
 
 // Bound quadratic intersection checks and ear clipping independently of the mesh budget.
@@ -195,9 +193,10 @@ impl Profile2d {
         Self::from_points(p, true)
     }
 
+    /// Returns counterclockwise triangle indices into the original closed profile.
     // Keep a circular list of original indices. Only the two neighbors can become
     // new ears after a clip. Points on a diagonal block it to avoid T-junctions.
-    pub(crate) fn triangles(&self) -> Result<Vec<[u32; 3]>> {
+    pub fn triangles(&self) -> Result<Vec<[u32; 3]>> {
         if !self.closed {
             return Err(Invalid("caps and fills require a closed profile"));
         }
@@ -237,33 +236,5 @@ impl Profile2d {
             ears.extend([a, c]);
         }
         Ok(result)
-    }
-
-    #[cfg(feature = "mesh2d")]
-    pub fn to_mesh2d_filled(&self, color: [f32; 4]) -> Result<Mesh2dAsset> {
-        let indices = self.triangles()?.into_iter().flatten().collect();
-        let (lo, hi) = self.bounds();
-        let vertices = self
-            .points
-            .iter()
-            .map(|&position| Mesh2dVertex {
-                position,
-                uv: (position - lo) / (hi - lo),
-                color,
-            })
-            .collect();
-        Ok(Mesh2dAsset::new(vertices, indices)?)
-    }
-
-    /// Uses the render-data strip builder's four-half-width miter limit.
-    #[cfg(feature = "mesh2d")]
-    pub fn to_mesh2d_stroke(&self, width: f32, color: [f32; 4]) -> Result<Mesh2dAsset> {
-        positive(width)?;
-        Ok(Mesh2dAsset::polyline_ribbon(
-            &self.points,
-            width,
-            self.closed,
-            color,
-        )?)
     }
 }

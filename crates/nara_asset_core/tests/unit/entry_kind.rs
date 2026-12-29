@@ -188,6 +188,18 @@ fn product_compression_has_feature_independent_cache_tags() {
 fn graphs_ai_and_video_require_import_before_delivery() {
     use crate::classification::*;
     for (suffix, importer, kind) in [
+        ("ase", ASEPRITE_IMPORTER, NpakEntryKind::SpriteAnimation),
+        (
+            "aseprite",
+            ASEPRITE_IMPORTER,
+            NpakEntryKind::SpriteAnimation,
+        ),
+        (
+            "aseprite.json",
+            ASEPRITE_IMPORTER,
+            NpakEntryKind::SpriteAnimation,
+        ),
+        ("tmx", TILED_IMPORTER, NpakEntryKind::TileSet),
         ("ai.ron", AI_IMPORTER, NpakEntryKind::AiBundle),
         ("gameplay.ron", GAMEPLAY_IMPORTER, NpakEntryKind::Gameplay),
         ("webm", VIDEO_IMPORTER, NpakEntryKind::Video),
@@ -223,5 +235,26 @@ fn graphs_ai_and_video_require_import_before_delivery() {
         );
         assert!(requires_cooked_importer(&path));
         assert_eq!(direct_source_kind(importer, &path), None);
+    }
+}
+
+#[test]
+fn map_companions_cannot_be_shipped_raw_or_selected_as_primary_products() {
+    use crate::classification::*;
+    for (suffix, importer) in [
+        ("tsx", TILED_TILESET_IMPORTER),
+        ("ldtkl", LDTK_LEVEL_IMPORTER),
+    ] {
+        let path = crate::AssetSourcePath::new(format!("maps/level.{suffix}")).unwrap();
+        assert_eq!(
+            classify_authoring_suffix(&path),
+            Some(SuffixClassification::Importer {
+                suffix,
+                importer,
+                primary_kind: None
+            })
+        );
+        assert!(requires_cooked_importer(&path));
+        assert_eq!(authoring_importer_primary_kind(importer), None);
     }
 }

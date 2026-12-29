@@ -292,7 +292,7 @@ pub(super) struct TilePatch {
     pub value: u16,
     pub extent: (u32, u32),
     pub origin: (i32, i32),
-    pub tileset: nara_core::AssetId,
+    pub tileset: nara_asset::AssetProductRef,
 }
 
 impl TilePatch {
