@@ -1,4 +1,11 @@
-use std::{borrow::Cow, cmp::Reverse};
+use std::cmp::Reverse;
+
+mod grid;
+mod lookup;
+mod transform;
+
+pub use grid::ResolvedAutoLayer;
+pub use lookup::TileRuleLookup;
 
 use nara_core::DeterministicRng;
 
@@ -8,10 +15,13 @@ use TileSetAssetError::InvalidTerrainRules;
 pub const MAX_TILESET_TERRAINS: usize = 4096;
 pub const MAX_TILE_TERRAIN_NAME_BYTES: usize = 128;
 pub const MAX_TILESET_RULES: usize = 16_384;
+/// Maximum number of distinct oriented masks across all declarations.
+pub const MAX_EXPANDED_TILESET_RULES: usize = 65_536;
 pub const MAX_TILE_RULE_CANDIDATES: usize = 64;
 
 pub const MAX_TILE_AUTO_LAYERS: usize = 256;
 pub const MAX_TILE_EXTRA_NEIGHBORS: usize = 16;
+pub const MAX_TILE_RULE_RADIUS: i8 = 3;
 pub const TILE_CHANCE_ALWAYS: u16 = 10_000;
 
 #[derive(Debug, Default, Clone, Copy, PartialEq, Eq, Hash)]
@@ -89,7 +99,7 @@ pub enum TileRuleSymmetry {
     Rotate4 = 4,
     All8 = 5,
 }
-#[derive(Debug, Default, Clone, Copy, PartialEq, Eq)]
+#[derive(Debug, Default, Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
 #[cfg_attr(feature = "serde", derive(serde::Serialize, serde::Deserialize))]
 pub struct TerrainGroupMask(pub u32);
 
@@ -152,7 +162,7 @@ pub struct TileTerrain {
     pub collision: TileDefinition,
 }
 
-#[derive(Debug, Default, Clone, Copy, PartialEq, Eq)]
+#[derive(Debug, Default, Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
 #[cfg_attr(feature = "serde", derive(serde::Serialize, serde::Deserialize))]
 pub enum TileNeighborMatch {
     #[default]
@@ -254,18 +264,6 @@ impl TileRuleNeighbors {
             }
         }))
     }
-
-    fn matches(
-        self,
-        terrain: TileTerrainId,
-        cells: [Option<TileTerrainId>; 8],
-        terrains: &[TileTerrain],
-    ) -> bool {
-        self.as_array()
-            .into_iter()
-            .zip(cells)
-            .all(|(constraint, cell)| constraint.matches(terrain, cell, terrains))
-    }
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -286,20 +284,25 @@ pub struct TileAutotileRule {
     pub priority: i16,
     #[cfg_attr(feature = "serde", serde(default))]
     pub layer: u16,
-    /// Probability in basis points.
+    /// Probability in basis points. The roll uses the seed, layer, signed position
+    /// and declaration index within the layer (per terrain for standard grids).
+    /// Reordering competing declarations can therefore change the scatter.
     #[cfg_attr(feature = "serde", serde(default = "always"))]
     pub chance: u16,
     #[cfg_attr(feature = "serde", serde(default))]
     pub symmetry: TileRuleSymmetry,
+    /// Additional logical offsets relative to the integer visual anchor in either topology.
     #[cfg_attr(feature = "serde", serde(default))]
     #[cfg_attr(
         feature = "authoring",
         serde(deserialize_with = "super::source::bounded_list::<_, _, MAX_TILE_EXTRA_NEIGHBORS>")
     )]
     pub extra_neighbors: Vec<([i8; 2], TileNeighborMatch)>,
-    /// SW, SE, NW, NE in logical grid coordinates.
+    /// Dual-grid constraints in SW, SE, NW, NE order. Omission leaves all corners free.
     #[cfg_attr(feature = "serde", serde(default))]
     pub dual_corners: Option<[TileNeighborMatch; 4]>,
+    /// Standard-grid constraints centered on the painted cell.
+    #[cfg_attr(feature = "serde", serde(default))]
     pub neighbors: TileRuleNeighbors,
     #[cfg_attr(
         feature = "authoring",
@@ -314,26 +317,16 @@ fn always() -> u16 {
 }
 
 impl TileAutotileRule {
-    // Only unconditional layer-zero masks are evaluated until the multi-layer solver lands.
-    fn matches(
-        &self,
-        terrain: TileTerrainId,
-        neighbors: [Option<TileTerrainId>; 8],
-        terrains: &[TileTerrain],
-    ) -> bool {
-        self.layer == 0
-            && self.chance == TILE_CHANCE_ALWAYS
-            && self.extra_neighbors.is_empty()
-            && self.dual_corners.is_none()
-            && self.neighbors.matches(terrain, neighbors, terrains)
-    }
     pub(super) const fn order(&self) -> (TileTerrainId, Reverse<i16>) {
         (self.terrain, Reverse(self.priority))
     }
 
     fn choose(&self, seed: u64) -> Option<ResolvedRuleTile> {
-        if self.candidates.len() > MAX_TILE_RULE_CANDIDATES {
-            return None;
+        if let [only] = self.candidates.as_slice() {
+            return Some(ResolvedRuleTile {
+                tile: only.tile,
+                transform: only.transform,
+            });
         }
         let total = self
             .candidates
@@ -355,212 +348,11 @@ impl TileAutotileRule {
     }
 }
 
-/// Indexed rule data for repeated solves against one tileset revision. The index preserves
-/// declaration order for equal priorities, even for code-authored, unsorted rule lists.
-#[derive(Debug, PartialEq, Eq)]
-pub struct TileRuleLookup<'a> {
-    terrains: Cow<'a, [TileTerrain]>,
-    layers: Cow<'a, [TileAutoLayerDef]>,
-    rules: Cow<'a, [TileAutotileRule]>,
-    order: Vec<usize>,
-    offsets: Vec<usize>,
-}
-
-impl TileRuleLookup<'_> {
-    /// Retains the rule data independently of the original asset slot.
-    #[must_use]
-    pub fn into_owned(self) -> TileRuleLookup<'static> {
-        TileRuleLookup {
-            layers: Cow::Owned(self.layers.into_owned()),
-            terrains: Cow::Owned(self.terrains.into_owned()),
-            rules: Cow::Owned(self.rules.into_owned()),
-            order: self.order,
-            offsets: self.offsets,
-        }
-    }
-
-    /// Checks whether the indexed terrain definitions and rules still match this tileset.
-    #[must_use]
-    pub fn matches_tileset(&self, tileset: &TileSetAsset) -> bool {
-        self.layers.as_ref() == tileset.auto_layers
-            && self.terrains.as_ref() == tileset.terrains
-            && self.rules.as_ref() == tileset.rules
-    }
-
-    #[must_use]
-    pub fn contains_terrain(&self, terrain: TileTerrainId) -> bool {
-        usize::from(terrain.0) < self.terrains.len()
-    }
-
-    #[must_use]
-    pub fn resolve_rule_tile(
-        &self,
-        terrain: TileTerrainId,
-        neighbors: [Option<TileTerrainId>; 8],
-        seed: u64,
-    ) -> Option<ResolvedRuleTile> {
-        let index = usize::from(terrain.0);
-        let default = self.terrains.get(index)?.default_tile;
-        let rules = &self.order[self.offsets[index]..self.offsets[index + 1]];
-        Some(
-            rules
-                .iter()
-                .map(|&index| &self.rules[index])
-                .find(|rule| rule.matches(terrain, neighbors, &self.terrains))
-                .and_then(|rule| rule.choose(seed))
-                .unwrap_or_else(|| default.into()),
-        )
-    }
-
-    #[must_use]
-    pub fn resolve_rule_tile_at(
-        &self,
-        terrain: TileTerrainId,
-        neighbors: [Option<TileTerrainId>; 8],
-        coordinate: (i32, i32),
-        layer_seed: u64,
-    ) -> Option<ResolvedRuleTile> {
-        self.resolve_rule_tile(terrain, neighbors, coordinate_seed(coordinate, layer_seed))
-    }
-}
-
-fn coordinate_seed((x, y): (i32, i32), layer_seed: u64) -> u64 {
-    layer_seed ^ (u64::from(x as u32) << 32 | u64::from(y as u32))
-}
-
 impl TileSetAsset {
-    /// Builds a per-terrain index once for a batch of rule queries.
-    pub fn rule_lookup(&self) -> Result<TileRuleLookup<'_>, TileSetAssetError> {
-        validate_rule_counts(self.terrains.len(), self.rules.len())?;
-        let mut order = Vec::new();
-        order.try_reserve_exact(self.rules.len())?;
-        order.extend(0..self.rules.len());
-        order.sort_unstable_by_key(|&index| (self.rules[index].order(), index));
-        let mut offsets = Vec::new();
-        offsets.try_reserve_exact(self.terrains.len() + 1)?;
-        offsets.resize(self.terrains.len() + 1, 0);
-        for rule in &self.rules {
-            if let Some(count) = offsets.get_mut(usize::from(rule.terrain.0) + 1) {
-                *count += 1;
-            }
-        }
-        for index in 1..offsets.len() {
-            offsets[index] += offsets[index - 1];
-        }
-        Ok(TileRuleLookup {
-            layers: Cow::Borrowed(&self.auto_layers),
-            terrains: Cow::Borrowed(&self.terrains),
-            rules: Cow::Borrowed(&self.rules),
-            order,
-            offsets,
-        })
-    }
-
-    /// Resolves the highest-priority matching rule for a known terrain. Equal priorities
-    /// use declaration order. Candidate order determines the weighted intervals.
-    /// For repeated queries, use [`Self::rule_lookup`].
-    #[must_use]
-    pub fn resolve_rule_tile(
-        &self,
-        terrain: TileTerrainId,
-        neighbors: [Option<TileTerrainId>; 8],
-        seed: u64,
-    ) -> Option<ResolvedRuleTile> {
-        let default = self.terrains.get(usize::from(terrain.0))?.default_tile;
-        let best = self
-            .rules
-            .iter()
-            .filter(|rule| {
-                rule.terrain == terrain && rule.matches(terrain, neighbors, &self.terrains)
-            })
-            .min_by_key(|rule| Reverse(rule.priority));
-        Some(
-            best.and_then(|rule| rule.choose(seed))
-                .unwrap_or_else(|| default.into()),
-        )
-    }
-
-    /// Resolves a tile using a stable seed for this signed grid coordinate within a layer.
-    #[must_use]
-    pub fn resolve_rule_tile_at(
-        &self,
-        terrain: TileTerrainId,
-        neighbors: [Option<TileTerrainId>; 8],
-        coordinate: (i32, i32),
-        layer_seed: u64,
-    ) -> Option<ResolvedRuleTile> {
-        self.resolve_rule_tile(terrain, neighbors, coordinate_seed(coordinate, layer_seed))
-    }
-
-    /// Resolves a row-major grid in increasing X and Y from `origin`. Positions beyond the
-    /// grid are empty. Unknown terrain IDs are errors, and empty input cells stay empty.
-    pub fn resolve_terrain_grid(
-        &self,
-        cells: &[Option<TileTerrainId>],
-        width: u32,
-        height: u32,
-        origin: (i32, i32),
-        layer_seed: u64,
-    ) -> Result<Vec<Option<ResolvedRuleTile>>, TileSetAssetError> {
-        self.resolve_terrain_grid_with_halo(cells, width, height, origin, layer_seed, |_, _| None)
-    }
-
-    /// Resolves a row-major grid from `origin`, querying `outer_neighbor` at signed world
-    /// coordinates `(x, y)` for the 1-cell border halo. Unknown terrains error; empty cells stay empty.
-    pub fn resolve_terrain_grid_with_halo(
-        &self,
-        cells: &[Option<TileTerrainId>],
-        width: u32,
-        height: u32,
-        origin: (i32, i32),
-        layer_seed: u64,
-        mut outer_neighbor: impl FnMut(i32, i32) -> Option<TileTerrainId>,
-    ) -> Result<Vec<Option<ResolvedRuleTile>>, TileSetAssetError> {
-        if usize::try_from(u64::from(width) * u64::from(height)).ok() != Some(cells.len()) {
-            return Err(TileSetAssetError::InvalidTerrainGrid);
-        }
-        if cells.is_empty() {
-            return Ok(Vec::new());
-        }
-        if i64::from(origin.0) + i64::from(width) - 1 > i64::from(i32::MAX)
-            || i64::from(origin.1) + i64::from(height) - 1 > i64::from(i32::MAX)
-        {
-            return Err(TileSetAssetError::InvalidTerrainGrid);
-        }
-        for terrain in cells.iter().flatten() {
-            validate_terrain_id(*terrain, self.terrains.len())?;
-        }
-        let rules = self.rule_lookup()?;
-        let mut resolved = Vec::new();
-        resolved.try_reserve_exact(cells.len())?;
-        let (w, h) = (i64::from(width), i64::from(height));
-        for (index, &terrain) in cells.iter().enumerate() {
-            let Some(terrain) = terrain else {
-                resolved.push(None);
-                continue;
-            };
-            let (x, y) = (
-                (index % width as usize) as i64,
-                (index / width as usize) as i64,
-            );
-            let (wx, wy) = (
-                (i64::from(origin.0) + x) as i32,
-                (i64::from(origin.1) + y) as i32,
-            );
-            let mut neighbors = [None; 8];
-            for (slot, (dx, dy)) in neighbors.iter_mut().zip(TILE_NEIGHBOR_OFFSETS) {
-                let (nx, ny) = (x + i64::from(dx), y + i64::from(dy));
-                if (0..w).contains(&nx) && (0..h).contains(&ny) {
-                    *slot = cells[ny as usize * width as usize + nx as usize];
-                } else if let Some((ox, oy)) = wx.checked_add(dx).zip(wy.checked_add(dy)) {
-                    let outer = outer_neighbor(ox, oy);
-                    outer.map_or(Ok(()), |id| validate_terrain_id(id, self.terrains.len()))?;
-                    *slot = outer;
-                }
-            }
-            resolved.push(rules.resolve_rule_tile_at(terrain, neighbors, (wx, wy), layer_seed));
-        }
-        Ok(resolved)
+    // Unconditional implicit-layer rules have a canonical NTLS order. Explicit layers
+    // can have cross-terrain ties and chance uses the original declaration ordinal.
+    pub(super) fn canonical_rule_order(&self) -> bool {
+        self.auto_layers.is_empty() && self.rules.iter().all(|r| r.chance == TILE_CHANCE_ALWAYS)
     }
 
     pub(super) fn validate_rule_data(&self) -> Result<(), TileSetAssetError> {
@@ -596,11 +388,11 @@ impl TileSetAsset {
                     "chance or extra neighbor count out of range",
                 ));
             }
-            if rule
-                .extra_neighbors
-                .iter()
-                .any(|(offset, _)| offset.iter().any(|v| !(-3..=3).contains(v)))
-            {
+            if rule.extra_neighbors.iter().any(|(offset, _)| {
+                offset
+                    .iter()
+                    .any(|v| !(-MAX_TILE_RULE_RADIUS..=MAX_TILE_RULE_RADIUS).contains(v))
+            }) {
                 return Err(InvalidTerrainRules("neighbor offset out of range"));
             }
             for &constraint in rule
@@ -623,7 +415,7 @@ impl TileSetAsset {
                 validate_candidate(candidate, self.tiles.len())?;
             }
         }
-        Ok(())
+        lookup::validate_expansion_budget(&self.rules, &layers)
     }
 }
 

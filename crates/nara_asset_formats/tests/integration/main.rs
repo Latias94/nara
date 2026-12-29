@@ -7,3 +7,4 @@ mod model_assets;
 mod sampler_postcard;
 #[cfg(feature = "authoring")]
 mod source_addressing;
+mod tilemap;

@@ -45,8 +45,9 @@ impl TileSetAsset {
     /// A u16 sequence count precedes each base ID and frame count (both u16), then
     /// each frame's local tile ID (u16) and nonzero duration in milliseconds (u32).
     /// The tail begins with a u16 layer count and layer definitions, followed by terrain
-    /// names, default tiles, group masks and collision records. Rules are ordered by terrain
-    /// and descending priority, preserving ties. Each includes eight constraints, layer ID,
+    /// names, default tiles, group masks and collision records. Explicit layers or chance
+    /// preserve declaration order. Otherwise rules use stable terrain then descending priority
+    /// order. Each includes eight constraints, layer ID,
     /// chance, symmetry, sparse offsets, optional corners and weighted oriented candidates.
     pub fn encode_cooked(&self) -> Result<Vec<u8>, TileSetAssetError> {
         let count = self.tiles.len();
