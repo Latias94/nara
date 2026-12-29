@@ -14,6 +14,8 @@ pub struct TilemapOccluder2d {
 
 #[derive(Default)]
 struct Cache {
+    epoch: u64,
+    revision: u64,
     log: Option<TilemapMutationLog>,
     chunks: BTreeMap<(i32, i32), Vec<Run>>,
 }
@@ -45,20 +47,23 @@ impl TilemapOccluder2d {
         };
         let log = map.mutation_log();
         let mut state = log.snapshot();
-        let reset = cache.log.as_ref() != Some(log);
-        let dirty = state
-            .pending(TilemapConsumer::Lighting)
-            .map(|rect| rect.chunks());
-        if reset || dirty.is_some() {
+        let reset = cache.log.as_ref() != Some(log)
+            || cache.epoch != state.epoch()
+            || cache.revision != state.revisions().lighting_rev;
+        let dirty = state.pending_lighting_chunks();
+        if reset || !dirty.is_empty() {
             cache.log = Some(log.clone());
-            cache
-                .chunks
-                .retain(|&key, _| !reset && !dirty.is_some_and(|r| r.contains(key)));
-            let mut scanned = 0;
-            for (key, cells) in state.collision_chunks() {
-                if !reset && !dirty.is_some_and(|r| r.contains(key)) {
-                    continue;
+            cache.epoch = state.epoch();
+            cache.revision = state.revisions().logical_revision;
+            if reset {
+                cache.chunks.clear();
+            } else {
+                for key in dirty {
+                    cache.chunks.remove(key);
                 }
+            }
+            let mut scanned = 0;
+            let mut rebuild = |key, cells: &BTreeMap<_, nara_asset::tilemap::TileDefinition>| {
                 let mut runs = Vec::<Run>::new();
                 for (&(x, y), tile) in cells {
                     scanned += 1;
@@ -79,9 +84,21 @@ impl TilemapOccluder2d {
                     }
                 }
                 cache.chunks.insert(key, runs);
+            };
+            if reset {
+                for (key, cells) in state.collision_chunks() {
+                    rebuild(key, cells);
+                }
+            } else {
+                for &key in dirty {
+                    if let Some(cells) = state.collision_chunk(key) {
+                        rebuild(key, cells);
+                    }
+                }
             }
             state.commit(TilemapConsumer::Lighting, scanned);
         }
+        let tile_size = state.tile_size();
         drop(state);
         let axis_aligned = affine.matrix2.x_axis.y == 0. && affine.matrix2.y_axis.x == 0.;
         cache
@@ -89,8 +106,8 @@ impl TilemapOccluder2d {
             .values()
             .flatten()
             .filter_map(|run| {
-                let min = Vec2::new(run.x as f32, run.start as f32) * map.tile_size;
-                let max = Vec2::new(run.x as f32 + 1., run.end as f32 + 1.) * map.tile_size;
+                let min = Vec2::new(run.x as f32, run.start as f32) * tile_size;
+                let max = Vec2::new(run.x as f32 + 1., run.end as f32 + 1.) * tile_size;
                 let points = [min, Vec2::new(max.x, min.y), max, Vec2::new(min.x, max.y)]
                     .map(|point| affine.transform_point2(point));
                 let (min, max) = contour_bounds(&points)?;

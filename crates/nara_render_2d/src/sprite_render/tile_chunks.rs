@@ -8,8 +8,8 @@ use nara_render_data::RenderLayers;
 use crate::camera::parallax::ParallaxPlacement;
 use crate::sprite::{SpriteMaterial, compare_world_sort_y};
 use crate::tilemap::{
-    DEFAULT_CHUNK_SIZE, DirtyTileChunk, TileAtlasLayout, TileChunkCoord, TileCoord, TileIndex,
-    TileRotation, TileSet, Tilemap,
+    DEFAULT_CHUNK_SIZE, DirtyTileChunk, TileAtlasLayout, TileChunkCoord, TileCoord,
+    TileGridTopology, TileIndex, TileRotation, TileSet, Tilemap,
 };
 
 use super::{
@@ -56,6 +56,10 @@ impl TileChunkCache {
             .and_then(TileSet::atlas)
             .filter(|layout| layout.is_valid());
         let key = ChunkGeometryKey {
+            planes: map
+                .auto_layers()
+                .map(|d| (d.id, d.topology, d.z_order_offset))
+                .collect(),
             affine: affine.to_cols_array().map(f32::to_bits),
             tile_size: map.tile_size.to_array().map(f32::to_bits),
             y_sort_anchor: map
@@ -81,7 +85,10 @@ impl TileChunkCache {
             && cached.cell_revision == map.cell_revision()
         {
             let mut state = map.mutation_log().snapshot();
-            if state.revisions().render_rev != state.revisions().edit_revision {
+            if state
+                .pending(crate::tilemap::TilemapConsumer::Render)
+                .is_some()
+            {
                 state.commit(crate::tilemap::TilemapConsumer::Render, 0);
             }
             return Arc::clone(&cached.chunks);
@@ -114,7 +121,7 @@ impl TileChunkCache {
                     change.coord,
                     TileChunk {
                         data,
-                        column_starts: [0; CHUNK_WIDTH],
+                        column_starts: BTreeMap::new(),
                     },
                 )
             })
@@ -151,6 +158,7 @@ struct CachedTilemap {
 
 #[derive(Debug, PartialEq)]
 struct ChunkGeometryKey {
+    planes: Vec<(u16, TileGridTopology, i32)>,
     affine: [u32; 6],
     tile_size: [u32; 2],
     y_sort_anchor: Option<[u32; 2]>,
@@ -172,7 +180,7 @@ impl TilemapChunks {
     fn reindex(&mut self) {
         // Authored cells are ordered by (x, y), so cells in different chunk rows interleave
         // by column. Prefix sums recover the same tie-breaker without visiting every cell.
-        let mut columns = BTreeMap::<i32, [usize; CHUNK_WIDTH]>::new();
+        let mut columns = BTreeMap::<(usize, i32), [usize; CHUNK_WIDTH]>::new();
         self.cell_count = 0;
         self.invalid_tile_regions = 0;
         self.invalid_texture_regions = 0;
@@ -180,13 +188,11 @@ impl TilemapChunks {
             self.cell_count += chunk.data.cells.len();
             self.invalid_tile_regions += chunk.data.invalid_tile_regions;
             self.invalid_texture_regions += chunk.data.invalid_texture_regions;
-            for (total, count) in columns
-                .entry(coord.x)
-                .or_default()
-                .iter_mut()
-                .zip(chunk.data.columns)
-            {
-                *total += usize::from(count);
+            for (&rank, counts) in &chunk.data.columns {
+                let totals = columns.entry((rank, coord.x)).or_default();
+                for (total, &count) in totals.iter_mut().zip(counts) {
+                    *total += usize::from(count);
+                }
             }
         }
         let mut next = 0;
@@ -197,9 +203,10 @@ impl TilemapChunks {
             }
         }
         for (&coord, chunk) in &mut self.entries {
-            if let Some(starts) = columns.get_mut(&coord.x) {
-                chunk.column_starts = *starts;
-                for (start, count) in starts.iter_mut().zip(chunk.data.columns) {
+            for (&rank, counts) in &chunk.data.columns {
+                let starts = columns.get_mut(&(rank, coord.x)).expect("indexed plane");
+                chunk.column_starts.insert(rank, *starts);
+                for (start, &count) in starts.iter_mut().zip(counts) {
                     *start += usize::from(count);
                 }
             }
@@ -210,7 +217,7 @@ impl TilemapChunks {
 #[derive(Debug, Clone, PartialEq)]
 pub(super) struct TileChunk {
     pub(super) data: Arc<TileChunkGeometry>,
-    column_starts: [usize; CHUNK_WIDTH],
+    column_starts: BTreeMap<usize, [usize; CHUNK_WIDTH]>,
 }
 
 #[derive(Debug, Clone, PartialEq)]
@@ -260,7 +267,8 @@ impl ExtractedTilemap {
                     .flipped(instance.uv.size.x < 0., instance.uv.size.y < 0.);
             }
         }
-        let order = chunk.column_starts[column_index(cell.coord)] + usize::from(cell.column_offset);
+        let order = chunk.column_starts[&cell.rank][column_index(cell.coord)]
+            + usize::from(cell.column_offset);
         TileCellView {
             animated,
             source_order: self.first_sprite + order as u64,
@@ -313,7 +321,7 @@ pub(super) struct TileChunkGeometry {
     pub(super) change: DirtyTileChunk,
     pub(super) geometry: Arc<[SpriteInstance]>,
     cells: Vec<ChunkCell>,
-    columns: [u8; CHUNK_WIDTH],
+    columns: BTreeMap<usize, [u8; CHUNK_WIDTH]>,
     local_bounds: ChunkBounds,
     world_bounds: ChunkBounds,
     relative_bounds: ChunkBounds,
@@ -341,7 +349,7 @@ impl TileChunkGeometry {
             affine.transform_vector2(local_x),
             affine.transform_vector2(local_y),
         ];
-        let mut columns = [0; CHUNK_WIDTH];
+        let mut columns = BTreeMap::<usize, [u8; CHUNK_WIDTH]>::new();
         let mut local_bounds = ChunkBounds::EMPTY;
         let mut world_bounds = ChunkBounds::EMPTY;
         let mut relative_bounds = ChunkBounds::EMPTY;
@@ -349,7 +357,7 @@ impl TileChunkGeometry {
         let mut invalid_texture_regions = 0;
         let mut tiles = Vec::new();
         let mut cached_region = None;
-        for (coord, cell) in map.cells_in_chunk(change.coord) {
+        for (rank, topology, coord, cell) in map.cells_in_chunk(change.coord) {
             let uv = if material.texture.is_some() {
                 let region = match cached_region {
                     Some((tile, region)) if tile == cell.tile => region,
@@ -371,7 +379,11 @@ impl TileChunkGeometry {
             };
             let valid_uv = uv.is_valid();
             invalid_texture_regions += usize::from(!valid_uv);
-            let local_center = map.local_tile_center(coord);
+            let local_center = map.local_tile_center(coord)
+                + match topology {
+                    TileGridTopology::Standard => Vec2::ZERO,
+                    TileGridTopology::DualGrid => map.tile_size * 0.5,
+                };
             let center_from_entity = affine.transform_vector2(local_center);
             let center = affine.transform_point2(local_center);
             let (x_axis, y_axis) = match cell.rotation {
@@ -385,9 +397,10 @@ impl TileChunkGeometry {
             world_bounds.include_quad(center, x_axis, y_axis);
             relative_bounds.include_quad(center_from_entity, x_axis, y_axis);
             let anchor = map.y_sort_anchor.map(|offset| local_center + offset);
-            let column_offset = &mut columns[column_index(coord)];
+            let column_offset = &mut columns.entry(rank).or_default()[column_index(coord)];
             tiles.push((
                 ChunkCell {
+                    rank,
                     coord,
                     tile: cell.tile,
                     valid_uv,
@@ -414,7 +427,8 @@ impl TileChunkGeometry {
             *column_offset += 1;
         }
         tiles.sort_unstable_by(|(a, _), (b, _)| {
-            compare_world_sort_y(a.world_sort_y, b.world_sort_y).then_with(|| a.coord.cmp(&b.coord))
+            compare_world_sort_y(a.world_sort_y, b.world_sort_y)
+                .then_with(|| (a.rank, a.coord).cmp(&(b.rank, b.coord)))
         });
         let (cells, instances): (Vec<_>, Vec<_>) = tiles.into_iter().unzip();
         #[cfg(feature = "wgpu")]
@@ -496,6 +510,7 @@ impl TileChunkGeometry {
 
 #[derive(Debug, PartialEq)]
 struct ChunkCell {
+    rank: usize,
     coord: TileCoord,
     tile: TileIndex,
     valid_uv: bool,
