@@ -193,7 +193,10 @@ impl Plugin for SplineTerrain2dPlugin {
     fn build(&self, app: &mut App) -> Result<(), PluginError> {
         app.add_systems(
             CoreStage::PostUpdate,
-            hydrate.before(SpatialSet::SpatialPropagateInitial),
+            hydrate
+                .after(SpatialSet::Restore)
+                .after(crate::mesh2d::VectorShapeHydrationSet)
+                .before(SpatialSet::SpatialPropagateInitial),
         )?;
         Ok(())
     }

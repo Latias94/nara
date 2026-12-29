@@ -170,13 +170,6 @@ where
 {
     use std::any::type_name;
 
-    #[cfg(all(feature = "wgpu", feature = "sprite-render"))]
-    if plugin == sprite_render::SPRITE_RENDER_PLUGIN_ID {
-        app.init_resource::<Gi2dStatus>()?
-            .init_resource::<Gi2dDiagnostics>()?
-            .init_resource::<Gi2dBudget>()?
-            .add_systems(nara_app::CoreStage::Extract, lighting::publish_gi)?;
-    }
     app.register_required_components::<T, R>(plugin)?;
     let world = app.world_mut()?;
     let component = world.register_component::<T>();

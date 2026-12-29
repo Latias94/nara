@@ -403,7 +403,7 @@ mod catalog_tests {
         for id in ["nara.GpuParticleTrail3d", "nara.ParticleInteractions3d"] {
             assert!(schemas_3d.iter().any(|s| s.id().as_str() == id));
         }
-        assert_eq!(schemas_2d.len(), 41);
+        assert_eq!(schemas_2d.len(), 44);
         for schema in &schemas_3d {
             assert!(
                 !schemas_2d.iter().any(|other| other.id() == schema.id()),

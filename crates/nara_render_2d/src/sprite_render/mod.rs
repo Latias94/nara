@@ -133,6 +133,15 @@ impl Plugin for SpriteRenderPlugin {
             app.init_resource::<nara_render_core::PresentedSpritePicks2d>()?;
             app.init_resource::<crate::lighting::LightingDiagnostics2d>()?;
             app.init_resource::<crate::gpu::MaterialDrawDiagnostics2d>()?;
+            app.init_resource::<crate::Gi2dStatus>()?
+                .init_resource::<crate::Gi2dDiagnostics>()?
+                .init_resource::<crate::Gi2dBudget>()?
+                .add_systems(
+                    CoreStage::Extract,
+                    crate::lighting::publish_gi
+                        .after(extract_sprites)
+                        .before(nara_scene::spatial::SpatialExtractSet::PublishViews),
+                )?;
             let world = app.world_mut()?;
             let mut requirements = world.get_resource_or_init::<GpuDeviceRequirements>();
             requirements.optional_immediate_size = requirements

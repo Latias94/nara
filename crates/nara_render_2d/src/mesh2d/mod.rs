@@ -154,6 +154,10 @@ impl Mesh2d {
 
 pub const MESH_2D_PLUGIN_ID: PluginId = PluginId::new("nara.mesh-2d");
 
+/// Hydrates [`VectorShape2d`] meshes in `PostUpdate` between spatial restore and initial propagation.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, nara_ecs::schedule::SystemSet)]
+pub struct VectorShapeHydrationSet;
+
 /// Installs the typed mesh loader and extracts draw instances for `SpriteRenderPlugin` when
 /// `sprite-render` and `wgpu` are enabled.
 #[derive(Debug, Clone, Copy, Default)]
@@ -173,7 +177,10 @@ impl Plugin for Mesh2dPlugin {
         app.register_asset_loader(Mesh2dLoader)?;
         app.add_systems(
             nara_app::CoreStage::PostUpdate,
-            cached::hydrate.before(nara_scene::spatial::SpatialSet::SpatialPropagateInitial),
+            cached::hydrate
+                .in_set(VectorShapeHydrationSet)
+                .after(nara_scene::spatial::SpatialSet::Restore)
+                .before(nara_scene::spatial::SpatialSet::SpatialPropagateInitial),
         )?;
         #[cfg(all(feature = "sprite-render", feature = "wgpu"))]
         extract::install(app)?;

@@ -192,6 +192,18 @@ type PostProcessProbeQuery<'w, 's> = Query<
     ),
 >;
 
+type TilemapProbeQuery<'w, 's> = Query<
+    'w,
+    's,
+    (
+        Ref<'static, TilemapSource>,
+        &'static TilemapAsset,
+        &'static TilemapColliders2d,
+        Option<&'static TilemapTerrainIntent>,
+        Option<&'static TilemapMutationLog>,
+    ),
+>;
+
 pub(super) fn observe(
     (presentation, ui, hud, time): (
         Res<DesktopPresentation>,
@@ -210,13 +222,7 @@ pub(super) fn observe(
         Query<&Tween2d>,
         Query<&CameraShakeState>,
     ),
-    maps: Query<(
-        Ref<TilemapSource>,
-        &TilemapAsset,
-        &TilemapColliders2d,
-        Option<&TilemapTerrainIntent>,
-        Option<&TilemapMutationLog>,
-    )>,
+    maps: TilemapProbeQuery<'_, '_>,
     (tilesets, compounds): (Res<Assets<TileSetAsset>>, Query<&CompoundCollider2d>),
     mut evidence: ResMut<Evidence>,
 ) {
