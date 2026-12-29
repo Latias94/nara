@@ -46,7 +46,10 @@ pub enum TweenEvent {
 pub(super) type Cancellation = (TweenId, SimClock);
 
 #[derive(Resource, Clone, Default)]
-pub(super) struct DiscardedTweens(pub(super) Vec<(Entity, Cancellation)>);
+pub(super) struct DiscardedTweens(
+    pub(super) Vec<(Entity, Cancellation)>,
+    Vec<(Entity, Cancellation)>,
+);
 
 #[derive(Clone, PartialEq)]
 pub(super) struct TweenLife {
@@ -64,17 +67,17 @@ impl TweenLife {
         }
     }
 
-    pub(super) fn cancel(&mut self, clock: SimClock) {
+    pub(super) fn cancel(&mut self) {
         if !self.ended {
             self.ended = true;
             if let Some(id) = self.id {
-                self.cancellations.push((id, clock));
+                self.cancellations.push((id, id.0));
             }
         }
     }
 
-    pub(super) fn restart(&mut self, clock: SimClock) {
-        self.cancel(clock);
+    pub(super) fn restart(&mut self) {
+        self.cancel();
         self.id = None;
         self.ended = false;
     }
@@ -130,16 +133,21 @@ pub(super) fn publish_cancellations(
 }
 
 pub(super) fn publish_discarded(world: &mut World, deltas: ClockDeltas) {
-    let mut ready: Vec<_> = world
-        .resource_mut::<DiscardedTweens>()
-        .0
-        .extract_if(.., |&mut (_, (_, clock))| deltas.get(clock).is_some())
-        .collect();
-    ready.sort_by_key(|&(entity, _)| entity);
-    for (entity, (id, clock)) in ready {
+    let mut queue = world.resource_mut::<DiscardedTweens>();
+    let mut ready = std::mem::take(&mut queue.1);
+    ready.extend(
+        queue
+            .0
+            .extract_if(.., |&mut (_, (_, clock))| deltas.get(clock).is_some()),
+    );
+    ready.sort_unstable_by_key(|&(entity, (id, _))| {
+        (crate::animation_order(world, entity), id.0 as u8, id.1)
+    });
+    for (entity, (id, clock)) in ready.drain(..) {
         crate::MaterialAnimationSource::Tween(entity, id).release(world);
         crate::events::emit(world, clock, TweenEvent::Cancelled { id, entity, clock });
     }
+    world.resource_mut::<DiscardedTweens>().1 = ready;
 }
 
 fn queue_discarded(world: &mut DeferredWorld, entity: Entity, cancellations: Vec<Cancellation>) {
@@ -152,9 +160,8 @@ fn queue_discarded(world: &mut DeferredWorld, entity: Entity, cancellations: Vec
 
 pub(super) fn discard_single<T: SingleTween>(mut world: DeferredWorld, context: HookContext) {
     let cancellations = if let Some(mut tween) = world.get_mut::<T>(context.entity) {
-        let clock = tween.clock();
         let life = &mut tween.core_mut().life;
-        life.cancel(clock);
+        life.cancel();
         std::mem::take(&mut life.cancellations)
     } else {
         return;

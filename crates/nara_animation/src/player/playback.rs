@@ -5,8 +5,9 @@ use nara_asset::{Assets, Handle};
 use nara_ecs::{Entity, World};
 
 use super::{
-    PropertyAnimationClip, PropertyAnimationError, PropertyAnimationEvent, PropertyPlaybackMode,
-    PropertySample, apply_sample, blend::apply_blend, sample_time, visit_markers,
+    MarkerBudget, MarkerTracks, PropertyAnimationClip, PropertyAnimationError,
+    PropertyAnimationEvent, PropertyPlaybackMode, PropertySample, apply_sample, blend::apply_blend,
+    sample_time, scan_markers,
 };
 
 #[derive(Clone, PartialEq)]
@@ -402,22 +403,27 @@ impl ClipStep {
             return;
         }
         let mut emit = |event| crate::events::emit(world, clock, event);
-        visit_markers(
-            &self.clip,
+        scan_markers(
+            MarkerTracks {
+                clip: &self.clip,
+                overlay: &[],
+            },
             self.clip.mode(),
             !self.before.sampled,
             self.before.elapsed,
             self.after.elapsed,
+            &mut MarkerBudget::new(super::markers::MARKER_LIMIT_PER_TICK, 16384),
             |offset, marker| {
                 if !active(offset.saturating_sub(self.before.elapsed.as_nanos())) {
-                    return;
+                    return std::ops::ControlFlow::Continue(false);
                 }
                 emit(PropertyAnimationEvent::Marker {
                     entity,
                     clip: self.before.clip,
                     clock,
                     name: marker.name.clone(),
-                })
+                });
+                std::ops::ControlFlow::Continue(true)
             },
         );
         if self.after.completed

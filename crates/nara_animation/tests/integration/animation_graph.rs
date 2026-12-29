@@ -25,6 +25,7 @@ use nara_animation::{
 use nara_scene::spatial::{MorphWeights3d, Transform};
 
 mod blend_spaces;
+mod determinism;
 #[path = "../support/animation_graph.rs"]
 pub(crate) mod fixtures;
 mod layers;

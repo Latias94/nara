@@ -145,7 +145,7 @@ pub(super) fn advance_single<T: SingleTween>(
 ) {
     scratch.clear();
     scratch.extend(query.iter(world));
-    scratch.sort_unstable();
+    scratch.sort_unstable_by_key(|&e| crate::animation_order(world, e));
     for &entity in scratch.iter() {
         advance_slot(world, entity, deltas, |world| {
             let tween = world.get_mut::<T>(entity)?.into_inner();
@@ -170,7 +170,7 @@ pub(super) fn advance_concurrent_tweens(
     let ConcurrentScratch { entities, ids } = &mut *scratch;
     entities.clear();
     entities.extend(query.iter(world));
-    entities.sort_unstable();
+    entities.sort_unstable_by_key(|&e| crate::animation_order(world, e));
     for &entity in entities.iter() {
         ids.clear();
         let cancellations = world.resource_scope(|world, mut counters: Mut<AnimationIds>| {
@@ -302,7 +302,7 @@ pub(super) fn advance_tween_sequences(
 ) {
     scratch.clear();
     scratch.extend(query.iter(world));
-    scratch.sort_unstable();
+    scratch.sort_unstable_by_key(|&e| crate::animation_order(world, e));
     for &entity in scratch.iter() {
         if let Some(mut seq) = world.get_mut::<TweenSequence>(entity) {
             let cancellations = take_cancellations(&mut seq.life.cancellations, deltas);
@@ -519,7 +519,9 @@ pub(super) fn advance_tween_sequences(
                     break;
                 }
             }
-            if remaining.is_zero() || zero_progress_steps > seq.steps.len() {
+            if (remaining.is_zero() && !seq.steps[seq.current].sequence_duration().is_zero())
+                || zero_progress_steps > seq.steps.len()
+            {
                 break;
             }
         }

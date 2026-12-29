@@ -55,19 +55,6 @@ fn flat_skeleton(bone_count: usize) -> Option<afterpose::Skeleton> {
 }
 
 #[inline]
-fn encode_afterpose_transform(t: afterpose::Transform, out: &mut nara_app::FixedBytes<'_>) {
-    for x in t
-        .translation
-        .to_array()
-        .into_iter()
-        .chain(t.rotation.to_array())
-        .chain(t.scale.to_array())
-    {
-        out.f32(x);
-    }
-}
-
-#[inline]
 fn nara_transform_to_afterpose(t: Transform) -> afterpose::Transform {
     afterpose::Transform::new(t.translation, t.orientation(), t.scale)
 }
@@ -458,66 +445,8 @@ impl GraphInertializer {
         }
     }
 
-    pub(super) fn encode(&self, out: &mut nara_app::FixedBytes<'_>) {
-        out.option(self.property.as_ref(), |out, prop| {
-            out.len_prefix(prop.entities.len());
-            for &entity in &prop.entities {
-                out.entity(entity);
-            }
-            out.flag(prop.state.is_active());
-            out.f32(prop.config.default_halflife);
-            out.flag(prop.config.inertialize_scale);
-            out.u64(prop.cut_generation);
-            out.flag(prop.has_skipped);
-            out.f32(prop.unfastforwarded_dt);
-            out.text(&canonical_state_debug(&prop.state));
-            out.len_prefix(prop.last_output.len());
-            for &tr in &prop.last_output {
-                encode_afterpose_transform(tr, out);
-            }
-        });
-        #[cfg(feature = "skeletal-3d")]
-        out.option(self.skeletal.as_ref(), |out, skel| {
-            out.len_prefix(skel.bone_count);
-            out.flag(skel.state.is_active());
-            out.f32(skel.config.default_halflife);
-            out.flag(skel.config.inertialize_scale);
-            out.u64(skel.cut_generation);
-            out.flag(skel.has_skipped);
-            out.f32(skel.unfastforwarded_dt);
-            out.text(&canonical_state_debug(&skel.state));
-            out.len_prefix(skel.last_output.len());
-            for &tr in &skel.last_output {
-                encode_afterpose_transform(tr, out);
-            }
-        });
+    #[cfg(feature = "skeletal-3d")]
+    pub(super) fn presented_locals(&self) -> Option<&[afterpose::Transform]> {
+        self.skeletal.as_ref().map(|s| s.last_output.as_slice())
     }
-}
-
-/// Canonicalizes `InertializerState`'s full `Debug` representation (capturing clocks, skipped
-/// ticks, previous samples, velocities, spring displacements/derivatives, and halflives) while
-/// normalizing signed `-0.0` tokens to `0.0` so `PartialEq`-equal states share identical digests.
-fn canonical_state_debug(state: &InertializerState) -> String {
-    let raw = format!("{state:?}");
-    let bytes = raw.as_bytes();
-    let mut out = String::with_capacity(raw.len());
-    let mut i = 0;
-    while i < bytes.len() {
-        if bytes[i..].starts_with(b"-0.0") {
-            let prev_is_num =
-                i > 0 && (bytes[i - 1].is_ascii_alphanumeric() || bytes[i - 1] == b'.');
-            let next_is_digit = bytes
-                .get(i + 4)
-                .is_some_and(|b| b.is_ascii_digit() || *b == b'e' || *b == b'E');
-            if !prev_is_num && !next_is_digit {
-                out.push_str("0.0");
-                i += 4;
-                continue;
-            }
-        }
-        let ch = raw[i..].chars().next().expect("valid utf-8");
-        out.push(ch);
-        i += ch.len_utf8();
-    }
-    out
 }

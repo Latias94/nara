@@ -42,6 +42,8 @@ fn released_angle_and_optional_order_restore_native_values_after_reload() {
         let handle = graph(world, old, []);
         let replacement = AnimationGraph::new(new, []).unwrap();
         let mut graph_player = AnimationGraphPlayer::new(handle);
+        // The display clock owns smoothed ECS writes.
+        graph_player.clock = SimClock::Virtual;
         graph_player.set_hot_reload_blend_duration(ms(blend));
         let rest = Transform::from_xyz(2.0, 3.0, 4.0)
             .with_rotation(Quat::from_xyzw(0.25, -0.5, 0.125, -1.0));
@@ -51,17 +53,17 @@ fn released_angle_and_optional_order_restore_native_values_after_reload() {
             ..Default::default()
         };
         let entity = world.spawn((rest, order, graph_player)).id();
-        app.step_fixed(ms(10)).unwrap();
+        app.update_with_delta(ms(10)).unwrap();
         assert_eq!(pose(&app, entity).rotation, Quat::from_rotation_z(angle));
         assert_eq!(
             app.world().get::<RenderOrder2d>(entity).unwrap().sort_group,
             Some(7)
         );
         reload(&mut app, handle, replacement);
-        app.step_fixed(ms(10)).unwrap();
+        app.update_with_delta(ms(10)).unwrap();
         if blend > 0 {
             assert_eq!(pose(&app, entity).rotation, Quat::from_rotation_z(angle));
-            app.step_fixed(ms(blend)).unwrap();
+            app.update_with_delta(ms(blend)).unwrap();
         }
         assert!(
             player(&app, entity).error().is_none(),
@@ -185,20 +187,22 @@ fn active_dead_blend_follows_whole_and_axis_layout_changes_in_both_directions() 
         .unwrap();
         let handle = graph(world, previous, []);
         let mut graph_player = AnimationGraphPlayer::new(handle);
+        // The display clock owns smoothed ECS writes.
+        graph_player.clock = SimClock::Virtual;
         graph_player.set_hot_reload_blend_duration(ms(100));
         let entity = world.spawn((Transform::IDENTITY, graph_player)).id();
-        app.step_fixed(ms(10)).unwrap();
+        app.update_with_delta(ms(10)).unwrap();
         reload(&mut app, handle, replacement);
-        app.step_fixed(ms(10)).unwrap();
+        app.update_with_delta(ms(10)).unwrap();
         assert_eq!(pose(&app, entity).translation.x, 10.0);
-        app.step_fixed(ms(50)).unwrap();
+        app.update_with_delta(ms(50)).unwrap();
         assert_eq!(player(&app, entity).current_state(), Some("second"));
         assert_eq!(
             pose(&app, entity).translation.x,
             25.0,
             "axis_first = {axis_first}"
         );
-        app.step_fixed(ms(50)).unwrap();
+        app.update_with_delta(ms(50)).unwrap();
         assert_eq!(pose(&app, entity).translation.x, 40.0);
     }
 }
@@ -245,14 +249,16 @@ fn moving_rotation_remains_continuous_crossing_a_half_turn_during_reload() {
     );
     let handle = graph(world, old, []);
     let mut graph_player = AnimationGraphPlayer::new(handle);
+    // The display clock owns smoothed ECS writes.
+    graph_player.clock = SimClock::Virtual;
     graph_player.set_hot_reload_blend_duration(ms(100));
     let entity = world.spawn((Transform::IDENTITY, graph_player)).id();
-    app.step_fixed(ms(10)).unwrap();
+    app.update_with_delta(ms(10)).unwrap();
     reload(&mut app, handle, AnimationGraph::new(new, []).unwrap());
 
     let mut previous = Quat::IDENTITY;
     for tick in 0..=10 {
-        app.step_fixed(ms(10)).unwrap();
+        app.update_with_delta(ms(10)).unwrap();
         let current = pose(&app, entity).rotation;
         assert!(current.is_normalized());
         let delta = (2.0 * previous.dot(current).abs().min(1.0).acos()).to_degrees();
@@ -388,23 +394,25 @@ fn an_active_dead_blend_finishes_when_a_state_stops_writing_a_write_only_propert
     .unwrap();
     let handle = graph(world, old, []);
     let mut graph_player = AnimationGraphPlayer::new(handle);
+    // The display clock owns smoothed ECS writes.
+    graph_player.clock = SimClock::Virtual;
     graph_player.set_hot_reload_blend_duration(ms(100));
     let entity = world.spawn((WriteOnly(7.0), graph_player)).id();
-    app.step_fixed(ms(10)).unwrap();
+    app.update_with_delta(ms(10)).unwrap();
     reload(&mut app, handle, replacement);
-    app.step_fixed(ms(10)).unwrap();
+    app.update_with_delta(ms(10)).unwrap();
     assert_state(&app, entity, "first", 10);
     let value = |app: &App| app.world().get::<WriteOnly>(entity).unwrap().0;
     assert_eq!(value(&app), 10.0);
 
     set_parameter(&mut app, entity, "leave", AnimParam::Trigger);
-    app.step_fixed(ms(50)).unwrap();
+    app.update_with_delta(ms(50)).unwrap();
     assert_state(&app, entity, "second", 50);
     assert_eq!(value(&app), 20.0);
-    app.step_fixed(ms(50)).unwrap();
+    app.update_with_delta(ms(50)).unwrap();
     assert_state(&app, entity, "second", 100);
     assert_eq!(value(&app), 30.0);
-    app.step_fixed(ms(10)).unwrap();
+    app.update_with_delta(ms(10)).unwrap();
     assert_state(&app, entity, "second", 110);
 }
 
@@ -672,4 +680,30 @@ fn shared_camera_clip_requires_matching_original_instance_columns() {
         assert_eq!(migrated.tracks()[0].path.to_string(), "enabled");
         assert_eq!(clip.tracks()[0].path.to_string(), "active");
     }
+}
+
+#[test]
+fn deep_code_first_input_drains_iteratively_and_nested_group_is_rejected() {
+    let mut app = app();
+    let mut node = once(app.world_mut().unwrap(), 1000, []);
+    let parameters = || [AnimParameter::new("x", AnimParam::Float(0.0))];
+    for depth in 1..=100_000 {
+        node = AnimationNode::Blend1D(Blend1DNode {
+            parameter: "x".into(),
+            samples: vec![(0., node)],
+            time_sync: BlendTimeSync::Independent,
+        });
+        if depth == 2 {
+            assert!(matches!(
+                AnimationGraph::new(node.clone(), parameters())
+                    .unwrap()
+                    .with_root_sync_group("g", nara_animation::graph::SyncGroupRole::Auto),
+                Err(AnimationGraphError::InvalidSyncGroup(_))
+            ));
+        }
+    }
+    assert!(matches!(
+        AnimationGraph::new(node, parameters()),
+        Err(AnimationGraphError::InvalidGraph(_))
+    ));
 }

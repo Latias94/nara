@@ -429,3 +429,77 @@ fn tween_sequence_chains_steps_and_ping_pong_repeats() {
     app.update_with_delta(Duration::from_millis(100)).unwrap();
     assert!(app.world().get::<Tween2d>(fast).unwrap().is_finished());
 }
+
+#[test]
+fn fixed_cancel_then_clock_switch_replays_all_runs() {
+    use nara_app::{FixedEventLog, FixedMessage};
+    let mut app = test_app();
+    let dt = Duration::from_millis(100);
+    let owner = app
+        .world_mut()
+        .unwrap()
+        .spawn((
+            Tween2d::new(dt * 10, Easing::Linear),
+            Tween3d::new(dt * 10, Easing::Linear),
+            TweenSequence::new()
+                .with_clock(SimClock::Fixed)
+                .then_2d(Tween2d::new(dt * 10, Easing::Linear)),
+        ))
+        .id();
+    app.step_fixed_simulation(dt).unwrap();
+    macro_rules! cancel {
+        ($ty:ty) => {{
+            let mut run = app.world_mut().unwrap().get_mut::<$ty>(owner).unwrap();
+            run.cancel();
+            run.clock = SimClock::Real;
+        }};
+    }
+    cancel!(Tween2d);
+    cancel!(Tween3d);
+    cancel!(TweenSequence);
+    let saved = app.capture_fixed_timeline().unwrap();
+    let play = |app: &mut App| {
+        app.step_fixed_simulation(dt).unwrap();
+        app.world()
+            .resource::<FixedEventLog<FixedMessage<TweenEvent>>>()
+            .at(2)
+            .to_vec()
+    };
+    let events = play(&mut app);
+    assert_eq!(events.len(), 3);
+    app.restore_fixed_timeline(&saved).unwrap();
+    assert_eq!(play(&mut app), events);
+}
+
+#[test]
+fn exact_boundary_finishes_zero_steps_and_restored_names_are_unique() {
+    use nara_app::FixedCheckpoint;
+    let mut app = test_app();
+    let dt = Duration::from_millis(100);
+    let tween = |d| Tween3d::new(d, Easing::Linear).with_translation(Vec3::ZERO, Vec3::Y);
+    let seq = TweenSequence::new()
+        .with_clock(SimClock::Fixed)
+        .then_3d(tween(dt))
+        .then_3d(tween(Duration::ZERO).with_translation(Vec3::Y, Vec3::Z));
+    let entity = app
+        .world_mut()
+        .unwrap()
+        .spawn((Transform::IDENTITY, seq))
+        .id();
+    app.step_fixed_simulation(dt).unwrap();
+    assert!(
+        app.world()
+            .get::<TweenSequence>(entity)
+            .unwrap()
+            .is_finished()
+    );
+    assert_eq!(
+        app.world().get::<Transform>(entity).unwrap().translation,
+        Vec3::Z
+    );
+    let fixed = Tweens::new().with_named_3d("move", tween(dt));
+    let mut live = Tweens::new().with_named_3d("move", tween(dt).with_clock(SimClock::Real));
+    live.restore(&fixed);
+    assert_eq!(live.len(), 1);
+    assert!(live.same_fixed_state(&fixed));
+}

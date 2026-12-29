@@ -148,12 +148,11 @@ pub struct AnimNotifyStateEvent {
 #[cfg(feature = "runtime")]
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct AnimationUpdateCadence {
-    /// Evaluate and write ECS / skeletal poses once every `eval_interval` ticks (`>= 1`).
+    /// Refresh the display pose once every `eval_interval` ticks (`>= 1`).
     pub eval_interval: u32,
     /// Deterministic tick phase offset to stagger crowd updates across frames.
     pub phase_offset: u32,
-    /// When `true`, pose sampling and writeback are skipped while simulation clocks,
-    /// transitions, notify windows, and Root Motion continue advancing every tick.
+    /// Skip presentation updates. Fixed ECS and skin poses still advance every tick.
     pub offscreen: bool,
 }
 
@@ -291,6 +290,8 @@ pub enum AnimationGraphError {
     InvalidMarkerThreshold,
     #[error("invalid animation notify state window: {0}")]
     InvalidNotifyWindow(&'static str),
+    #[error("notify scan or event budget exceeded")]
+    NotifyBudgetExceeded,
     #[error("invalid sync group binding: {0}")]
     InvalidSyncGroup(&'static str),
     #[error("inertialization halflife must be finite and positive")]

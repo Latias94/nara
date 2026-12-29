@@ -1,4 +1,4 @@
-use std::{borrow::Cow, collections::HashMap, fmt, time::Duration};
+use std::{borrow::Cow, collections::HashMap, fmt};
 
 use nara_core::EntityUuid;
 use nara_ecs::{DetectChangesMut, Entity, Resource, World};
@@ -349,34 +349,6 @@ fn property_target(
     match target {
         Some(id) => scene_target(world, owner, id).map(|(_, entity)| Some(entity)),
         None => Ok(world.get_entity(owner).ok().map(|_| owner)),
-    }
-}
-
-impl PropertyAnimationClip {
-    /// Samples a temporary pose clip as part of its owner's transaction.
-    pub(crate) fn commit_pose(
-        &self,
-        world: &mut World,
-        owner: Entity,
-        is_current: impl Fn(&World) -> bool,
-    ) -> Result<bool, PropertyAnimationError> {
-        let samples = self.tracks().iter().map(|track| PropertySample {
-            target: track.target_child,
-            component: &track.component,
-            path: &track.path,
-            value: track.sample(Duration::ZERO),
-        });
-        let Some(writes) = stage_properties(
-            world,
-            samples,
-            |world, target| property_target(world, owner, target),
-            |_| false,
-        )?
-        else {
-            return Ok(false);
-        };
-        // A timeline publishes its controls and pose together, even for a single write.
-        commit_properties(world, writes, true, |world| is_current(world))
     }
 }
 
