@@ -53,6 +53,14 @@ pub fn import_ldtk_project_with_externals(
     bytes: &[u8],
     resolve_external: &mut dyn FnMut(&str) -> Result<Vec<u8>, Import2dError>,
 ) -> Result<ImportedLdtkProject, Import2dError> {
+    parse_scoped("", bytes, resolve_external)
+}
+
+pub(super) fn parse_scoped(
+    entry: &str,
+    bytes: &[u8],
+    resolve_external: &mut dyn FnMut(&str) -> Result<Vec<u8>, Import2dError>,
+) -> Result<ImportedLdtkProject, Import2dError> {
     let mut budget = ProjectBudget {
         bytes: MAX_SOURCE_BYTES,
         elements: MAX_ELEMENTS,
@@ -66,7 +74,7 @@ pub fn import_ldtk_project_with_externals(
                 .external_rel_path
                 .as_deref()
                 .ok_or(Invalid("missing LDtk layerInstances or externalRelPath"))?;
-            let path = resolve_image_path("", path)
+            let path = resolve_image_path(entry, path)
                 .map_err(|_| Invalid("invalid LDtk external path"))?
                 .to_string();
             if !seen.insert(path.clone()) {

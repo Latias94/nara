@@ -23,12 +23,8 @@ pub(super) fn load_tileset_product(
     database: &ProjectAssetDatabase,
     scope: &AssetPathScope,
     product: nara_asset::AssetProductRef,
+    cache: &mut super::ProductCache,
 ) -> Result<TileSetAsset, PreviewError> {
-    if !product.is_primary() {
-        return Err(PreviewError::Tilemap(format!(
-            "named tileset {product} is unavailable for source preview"
-        )));
-    }
     let id = product.source_id();
     let record = database
         .record_for_stable_id(id)
@@ -41,6 +37,22 @@ pub(super) fn load_tileset_product(
         )));
     }
     let path = record.path();
+    if matches!(importer, TILED_IMPORTER | LDTK_IMPORTER)
+        && nara_cook::import_2d::HAS_SOURCE_IMPORTERS
+    {
+        use nara_asset::ResolveProduct;
+        let project = nara_asset::source::ProjectAssetSource::new(source, database);
+        let mut load = || -> anyhow::Result<_> {
+            let set = cache
+                .get(&project, database, scope, id)?
+                .resolve_product(product, NpakEntryKind::TileSet)?;
+            Ok(TileSetAsset::from_cooked(&set.bytes)?)
+        };
+        return load().map_err(|error| PreviewError::Tilemap(format!("{path}: {error}")));
+    }
+    if !product.is_primary() {
+        return Err(PreviewError::Tilemap(format!("missing tileset {product}")));
+    }
     let limit = if importer == TILESET_IMPORTER {
         MAX_TILESET_SOURCE_BYTES as u64
     } else {

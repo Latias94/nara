@@ -612,7 +612,8 @@ impl PreviewScene {
                             .get_resource::<AssetServer>()
                             .and_then(|server| server.get_product_handle::<ImageAsset>(key))
                             .is_none()
-                            && !assets.errors.contains_key(&key)
+                            && (assets.surfaces.images.contains_key(&key)
+                                || !assets.errors.contains_key(&key))
                     }
                 };
                 if sprite.image.is_some_and(missing_image)

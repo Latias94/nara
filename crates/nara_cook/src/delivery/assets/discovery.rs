@@ -63,6 +63,16 @@ pub(super) fn admit(
         let Some(id) = registry.importer_for_path(path) else {
             continue;
         };
+        if cfg!(feature = "2d")
+            && matches!(
+                id,
+                nara_asset::TILED_TILESET_IMPORTER | nara_asset::LDTK_LEVEL_IMPORTER
+            )
+        {
+            // Source-only companions need a stable identity for dependency_io, never a delivery root.
+            pending.insert(path.clone(), (id, "()"));
+            continue;
+        }
         if registry.get(id).is_none() {
             continue;
         }
@@ -72,27 +82,47 @@ pub(super) fn admit(
             pending.insert(path.clone(), (id, "()"));
         }
     }
+    // The dependency reader requires indexed sidecars, including for source-only inputs.
+    let scan = publish_pending(session, scan, pending)?;
+    let mut pending = BTreeMap::new();
     if !images.is_empty() {
-        // An existing source can acquire a new, as yet unindexed companion on edit.
+        let directory =
+            nara_core::vfs::DirAssetSource::new(session.project()).map_err(|source| {
+                AssetScanError::Io {
+                    operation: "open 2D source root",
+                    path: session.project().into(),
+                    source,
+                }
+            })?;
+        let project = nara_asset::source::ProjectAssetSource::new(&directory, &scan.database);
         let existing = scan.database.records().filter_map(|record| {
             let meta = record.meta()?;
-            Some((record.path(), Format::for_id(meta.importer())?, Some(meta)))
+            Some((record.path(), Format::for_id(meta.importer())?, meta))
         });
-        let new = pending
-            .iter()
-            .filter_map(|(path, &(id, _))| Some((path, Format::for_id(id)?, None)));
         let scope = AssetPathScope::under(session.asset_root().clone());
         let mut referenced: BTreeMap<AssetSourcePath, CompanionImageRole> = BTreeMap::new();
-        for (path, format, meta) in existing.chain(new) {
+        for (path, format, meta) in existing {
             let Some(entry) = scope.relative_path(path) else {
                 continue;
             };
             let read = || -> io::Result<_> {
-                let (parent, name) = location(session, path)?;
-                let mut file = parent.open_file(name)?;
-                let bytes = read_bounded(&mut file, format.source_limit())?;
+                let ctx = nara_asset::ImportContext::new(meta, "discovery")
+                    .with_project_source(&project, scope.clone());
+                let io = ctx
+                    .dependency_io()
+                    .ok_or_else(|| io::Error::other("missing scoped source"))?;
+                let bytes = read_bounded(
+                    &mut project.open_verified_asset(meta.id())?,
+                    format.source_limit(),
+                )?;
                 format
-                    .companion_paths(&bytes, entry, meta)
+                    .companion_paths(&bytes, entry, Some(meta), &mut |relative| {
+                        io.read_path(relative, crate::import_2d::MAX_SOURCE_BYTES)
+                            .map_err(|source| crate::import_2d::Import2dError::Dependency {
+                                path: relative.to_owned(),
+                                source,
+                            })
+                    })
                     .map_err(io::Error::other)
             };
             let relatives = read().map_err(|source| AssetScanError::Io {
@@ -116,6 +146,14 @@ pub(super) fn admit(
                 .map(|(path, role)| (path, (IMAGE_IMPORTER, companion_settings_ron(role)))),
         );
     }
+    publish_pending(session, scan, pending)
+}
+
+fn publish_pending(
+    session: &AuthoringSession,
+    scan: AssetScanReport,
+    pending: BTreeMap<AssetSourcePath, (&str, &str)>,
+) -> Result<AssetScanReport, DeliveryError> {
     if pending.is_empty() {
         return Ok(scan);
     }

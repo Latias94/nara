@@ -127,7 +127,7 @@ fn previous_sprite_importer_caches_are_rebuilt_once() {
     );
     assert_eq!(
         current.get(ASEPRITE_IMPORTER).unwrap().version(),
-        "nara.aseprite.nsan-nuia.v1"
+        "nara.aseprite.nsan-nuia.v2"
     );
     let flipbook = current.clone();
     old.register_path_independent_adapter(

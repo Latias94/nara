@@ -85,8 +85,21 @@ pub(super) fn classify_field(
                 None | Some(ComponentValue::Null) => "None".to_owned(),
                 Some(other) => nara_asset::AssetProductRef::decode(other.into(), "asset")
                     .ok()
-                    .and_then(|product| workspace.project.asset_hint(product.source_id()))
-                    .map(|path| path.as_str().to_owned())
+                    .and_then(|product| {
+                        let id = product.source_id();
+                        let path = workspace.project.asset_hint(id)?;
+                        if product.is_primary() {
+                            return Some(path.as_str().to_owned());
+                        }
+                        let name = nara_editor_viewport_wgpu::assets::editor_products(
+                            &workspace.project,
+                            id,
+                        )
+                        .ok()
+                        .and_then(|p| p.names.get(&product).cloned())
+                        .unwrap_or_else(|| product.product().to_string());
+                        Some(format!("{path}#{name}"))
+                    })
                     .unwrap_or_else(|| format_field_text(shape, other)),
             };
             (

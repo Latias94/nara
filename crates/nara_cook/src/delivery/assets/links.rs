@@ -1,7 +1,7 @@
 use std::collections::{BTreeMap, BTreeSet};
 
 use nara_asset::{
-    AssetProductRef, AssetSourcePath,
+    AssetProductRef, AssetSourcePath, ResolveProduct, ResolveProductError,
     convex_hull::convex_collision_kind,
     cooked::NpakEntryKind,
     fret::FretAtlasPage,
@@ -271,18 +271,21 @@ impl ProductLinks {
             self.product_kinds.into_iter().chain(hull_links)
         {
             check_stop(stop)?;
-            let actual = pack
-                .get(&reference)
-                .ok_or_else(|| cooker.missing_product(reference, Some(owner)))?
-                .kind;
-            if actual != expected {
-                return Err(DeliveryError::WrongProductKind {
-                    owner,
-                    reference,
-                    expected,
-                    actual,
-                });
-            }
+            PackedProducts(&pack)
+                .resolve_product(reference, expected)
+                .map_err(|error| match error {
+                    ResolveProductError::Missing(_) => {
+                        cooker.missing_product(reference, Some(owner))
+                    }
+                    ResolveProductError::WrongKind { actual, .. } => {
+                        DeliveryError::WrongProductKind {
+                            owner,
+                            reference,
+                            expected,
+                            actual,
+                        }
+                    }
+                })?;
             if immediate
                 && owner != reference
                 && let Some(payload) = pack.get_mut(&owner)
@@ -647,5 +650,13 @@ impl ProductLinks {
             pso_manifest,
             pso_manifest_cooked,
         })
+    }
+}
+
+struct PackedProducts<'a>(&'a BTreeMap<AssetProductRef, Payload>);
+impl ResolveProduct for PackedProducts<'_> {
+    type Entry = Payload;
+    fn lookup_product(&self, key: AssetProductRef) -> Option<(&Payload, NpakEntryKind)> {
+        self.0.get(&key).map(|entry| (entry, entry.kind))
     }
 }

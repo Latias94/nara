@@ -378,6 +378,11 @@ fn inspect_asset(project: &Path, target: &str, control: &ToolControl<'_>) -> Too
         Ok(index) => index,
         Err(error) => return ToolOutput::from_diagnostics(error.diagnostics()),
     };
+    // Preserve paths containing a literal '#' when they match the catalogue exactly.
+    let (target, selector) = match target.rsplit_once('#') {
+        Some((path, name)) if index.resolve(target).is_err() => (path, Some(name)),
+        _ => (target, None),
+    };
     let asset = match index.resolve(target) {
         Ok(asset) => asset,
         Err(error)
@@ -394,6 +399,18 @@ fn inspect_asset(project: &Path, target: &str, control: &ToolControl<'_>) -> Too
     };
     let path = asset.path();
     let kind = asset.record().source_kind();
+    if nara_cook::import_2d::HAS_SOURCE_IMPORTERS
+        && matches!(
+            asset.meta().importer(),
+            ASEPRITE_IMPORTER | nara_asset::TILED_IMPORTER | nara_asset::LDTK_IMPORTER
+        )
+    {
+        return inspect_2d(&index, asset, selector)
+            .unwrap_or_else(|error| ToolOutput::error("nara.inspect.product", error));
+    }
+    if selector.is_some() {
+        return ToolOutput::invalid("Named products are unavailable for this importer");
+    }
     if media_importer(asset.meta().importer()) {
         let mut result = probe_media(project, path, control);
         result.value["asset_id"] = json!(asset.id());
@@ -420,6 +437,64 @@ fn inspect_asset(project: &Path, target: &str, control: &ToolControl<'_>) -> Too
             &index.path_diagnostics(asset.record().path()),
         )
     }
+}
+
+fn inspect_2d(
+    index: &Inspection,
+    asset: nara_cook::source::IndexedAsset<'_>,
+    selector: Option<&str>,
+) -> Result<ToolOutput, String> {
+    use nara_asset::{AssetPathScope, AssetProductRef, ImportContext, ResolveProduct};
+    let source = index.source();
+    let ctx = ImportContext::new(asset.meta(), "host")
+        .with_project_source(&source, AssetPathScope::under(index.asset_root().clone()));
+    let limit = if asset.meta().importer() == ASEPRITE_IMPORTER {
+        nara_asset::MAX_SPRITE_ANIMATION_SOURCE_BYTES
+    } else {
+        nara_cook::import_2d::MAX_SOURCE_BYTES
+    };
+    let bytes = asset
+        .read(&source, limit as u64)
+        .map_err(|e| e.to_string())?;
+    let products = nara_cook::import_2d::preview_products(
+        &bytes,
+        &ctx,
+        nara_cook::import_2d::PreviewSelection::All,
+    )
+    .map_err(|e| e.to_string())?;
+    let (key, expected) = match selector {
+        None | Some("primary") => (
+            AssetProductRef::primary(asset.id()),
+            nara_asset::authoring_importer_primary_kind(asset.meta().importer())
+                .ok_or("unknown primary kind")?,
+        ),
+        Some(name) => {
+            let key = AssetProductRef::named(asset.id(), name).ok_or("empty product name")?;
+            let expected = products
+                .named_kind(name)
+                .ok_or_else(|| format!("unknown product '{name}'"))?;
+            (key, expected)
+        }
+    };
+    let product = products
+        .bundle
+        .resolve_product(key, expected)
+        .map_err(|e| e.to_string())?;
+    let describe = |p: &nara_asset::ImportedProduct| {
+        json!({
+            "name":products.names.get(&p.reference).map_or("primary",String::as_str),
+            "reference":p.reference,"kind":format!("{:?}",p.kind),"byte_size":p.bytes.len(),"dependencies":p.dependencies
+        })
+    };
+    Ok(ToolOutput::report(
+        &json!({
+            "asset_id":asset.id(),"path":asset.path(),"importer":asset.meta().importer(),
+            "sidecar_path":asset.record().path().meta_path(),"source_kind":asset.record().source_kind(),
+            "settings_ron":asset.meta().settings_ron(),"byte_size":bytes.len(),"product":describe(product),
+            "products":products.bundle.products().map(describe).collect::<Vec<_>>()
+        }),
+        &index.path_diagnostics(asset.record().path()),
+    ))
 }
 
 fn media_importer(importer: &str) -> bool {

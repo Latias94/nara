@@ -2889,3 +2889,70 @@ fn rgba8_alpha_pixels_materializes_streamable_base_mip_without_panicking() {
     assert_eq!(pixels.len(), 128 * 128 * 4);
     assert_eq!(&pixels[..4], &[10, 20, 30, 177]);
 }
+
+#[test]
+fn named_tileset_preview_retains_both_products_on_external_edit_failure() {
+    if !nara_cook::import_2d::HAS_SOURCE_IMPORTERS {
+        return;
+    }
+    let dir = tempfile::tempdir().unwrap();
+    let root = dir.path();
+    let id = asset_id(500);
+    let image = asset_id(501);
+    let second = asset_id(502);
+    write_image(root, "assets/a.png", image, PNG);
+    write_image(root, "assets/b.png", second, PNG);
+    fs::write(root.join("assets/map.tmx"),r#"<map orientation="orthogonal" width="1" height="1" tilewidth="1" tileheight="1"><tileset firstgid="1" name="a" tilewidth="1" tileheight="1" columns="1" tilecount="1"><image source="a.png"/></tileset><tileset firstgid="2" source="b.tsx"/><layer id="1" name="floor"><data encoding="csv">2</data></layer></map>"#).unwrap();
+    let path = root.join("assets/b.tsx");
+    let valid = r#"<tileset name="b" tilewidth="1" tileheight="1" columns="1" tilecount="1"><image source="b.png"/></tileset>"#;
+    fs::write(&path, valid).unwrap();
+    write_sidecar(root, "assets/map.tmx", id, nara_asset::TILED_IMPORTER);
+    write_sidecar(
+        root,
+        "assets/b.tsx",
+        asset_id(503),
+        nara_asset::TILED_TILESET_IMPORTER,
+    );
+    let keys = [
+        AssetProductRef::primary(id),
+        AssetProductRef::named(id, "tileset_1").unwrap(),
+    ];
+    let doc = document(
+        keys.iter()
+            .enumerate()
+            .map(|(i, &tileset)| {
+                let mut row = SceneEntity::new(entity_id(500 + i as u16), "layer");
+                row.set(&TilemapSource {
+                    tileset,
+                    tile_size: Vec2::ONE,
+                    width: 1,
+                    height: 1,
+                    origin_x: 0,
+                    origin_y: 0,
+                    layer: i as i32,
+                    cells: vec![1].into(),
+                })
+                .unwrap();
+                row
+            })
+            .collect(),
+    );
+    let source = DirAssetSource::new(root).unwrap();
+    let db = scan(root);
+    let load =
+        |previous: &PreviewAssets| PreviewAssets::load(&doc, &source, &db, previous).unwrap();
+    let first = load(&PreviewAssets::default());
+    assert!(first.errors.is_empty(), "{:?}", first.errors);
+    assert_eq!(
+        keys.map(|k| first.tileset(k).unwrap().image),
+        [image, second]
+    );
+    fs::write(&path, "<").unwrap();
+    let stale = load(&first);
+    assert!(!stale.errors.is_empty());
+    assert_eq!(first.tilesets, stale.tilesets);
+    fs::write(path, valid.replace("b.png", "a.png")).unwrap();
+    let fixed = load(&stale);
+    assert!(fixed.errors.is_empty());
+    assert_eq!(fixed.tileset(keys[1]).unwrap().image, image);
+}

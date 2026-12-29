@@ -1,3 +1,5 @@
+#[path = "commercial_2d.rs"]
+mod commercial;
 use std::{fs, path::Path, time::Duration};
 
 use nara_asset::{

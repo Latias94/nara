@@ -1,6 +1,7 @@
 use super::*;
-use nara_asset::NpakEntryKind as Kind;
+use nara_asset::{AssetProductRef, NpakEntryKind as Kind, ResolveProduct};
 use nara_core::{AssetId, vfs::VfsPath};
+use nara_editor_viewport_wgpu::assets::editor_products;
 
 impl BoundField {
     fn optional(&self) -> bool {
@@ -10,6 +11,25 @@ impl BoundField {
     // AssetReferenceDemand describes loading time. Product kinds come from
     // the component's asset links and the project's indexed importers.
     fn accepts(&self, ws: &Workspace, id: AssetId) -> bool {
+        let importer = ws.project.asset_importer(id);
+        self.accepts_kind(
+            importer,
+            importer.and_then(nara_asset::authoring_importer_primary_kind),
+        )
+    }
+
+    fn allows_named(&self) -> bool {
+        let shape = match &self.target.shape {
+            ComponentValueShape::Optional { value } => value.as_ref(),
+            shape => shape,
+        };
+        matches!(
+            shape,
+            ComponentValueShape::AssetProductRef { .. } | ComponentValueShape::AssetRef { .. }
+        )
+    }
+
+    fn accepts_kind(&self, importer: Option<&str>, kind: Option<Kind>) -> bool {
         let key = &self.target.key;
         let component = key.component.as_str();
         let Some(nara_reflect::ComponentFieldPathSegment::Field(field)) = key
@@ -20,8 +40,6 @@ impl BoundField {
         else {
             return true;
         };
-        let importer = ws.project.asset_importer(id);
-        let kind = importer.and_then(nara_asset::authoring_importer_primary_kind);
         let expected = match (component, field.as_str()) {
             ("nara.AnimationSource", "clip") => Kind::PropertyAnimation,
             ("nara.SpriteAnimatorSource", "set") | ("nara.Sprite3dSource", "flipbook") => {
@@ -103,16 +121,40 @@ impl InspectorPanel {
             "nara.inspector.asset_picker_clear",
             field.is_some_and(BoundField::optional),
         );
-        let options = field
-            .into_iter()
-            .flat_map(|field| {
-                ws.assets
-                    .entries()
-                    .iter()
-                    .filter(move |entry| field.accepts(ws, entry.id))
-            })
-            .filter(|entry| query.is_empty() || entry.path.as_str().to_lowercase().contains(&query))
-            .map(|entry| entry.path.as_str().into());
+        let mut options = Vec::new();
+        let mut offer = |label: String| {
+            if query.is_empty() || label.to_lowercase().contains(&query) {
+                options.push(UiValue::from(label));
+            }
+        };
+        if let Some(field) = field {
+            for entry in ws.assets.entries() {
+                if field.accepts(ws, entry.id) {
+                    offer(entry.path.as_str().into());
+                }
+                let importer = ws.project.asset_importer(entry.id);
+                if field.allows_named()
+                    && matches!(
+                        importer,
+                        Some(
+                            nara_asset::ASEPRITE_IMPORTER
+                                | nara_asset::TILED_IMPORTER
+                                | nara_asset::LDTK_IMPORTER
+                        )
+                    )
+                    && let Ok(products) = editor_products(&ws.project, entry.id)
+                {
+                    for (key, name) in &products.names {
+                        if let Some(kind) = products.named_kind(name)
+                            && field.accepts_kind(importer, Some(kind))
+                            && products.bundle.resolve_product(*key, kind).is_ok()
+                        {
+                            offer(format!("{}#{name}", entry.path));
+                        }
+                    }
+                }
+            }
+        }
         set_value(store, "nara.inspector.asset_picker_options", list(options));
     }
 
@@ -162,13 +204,35 @@ impl InspectorPanel {
                 .target
                 .command(ws.session(), &bound.expected, ComponentValue::Null);
         };
-        let asset = ws
-            .project
-            .asset_reference(path)
-            .ok_or("Asset is missing from the project index")?;
-        if !bound.accepts(ws, asset.id) {
-            return Err(format!("Incompatible asset '{path}' for {row}"));
-        }
+        let (asset, product) = if let Some(asset) = ws.project.asset_reference(path) {
+            if !bound.accepts(ws, asset.id) {
+                return Err(format!("Incompatible asset '{path}' for {row}"));
+            }
+            (asset, None)
+        } else {
+            let (source, name) = path
+                .as_str()
+                .rsplit_once('#')
+                .ok_or("Asset is missing from the project index")?;
+            let source = VfsPath::new(source).map_err(|error| error.to_string())?;
+            let asset = ws
+                .project
+                .asset_reference(&source)
+                .ok_or("Asset is missing from the project index")?;
+            let products = editor_products(&ws.project, asset.id).map_err(|e| e.to_string())?;
+            let kind = products.named_kind(name).ok_or("Unknown product")?;
+            if !bound.allows_named()
+                || !bound.accepts_kind(ws.project.asset_importer(asset.id), Some(kind))
+            {
+                return Err(format!("Incompatible product '{path}' for {row}"));
+            }
+            let key = AssetProductRef::named(asset.id, name).ok_or("Missing product name")?;
+            products
+                .bundle
+                .resolve_product(key, kind)
+                .map_err(|e| e.to_string())?;
+            (asset, Some(key))
+        };
         let key = &bound.target.key;
         let geometry = match (key.component.as_str(), key.path.top_level_field()) {
             (Collider3dSource::COMPONENT_ID, Some("mesh")) => Some(
@@ -182,7 +246,9 @@ impl InspectorPanel {
             ("nara.ParticleEmitter3dSource", Some("mesh")) => Some(ColliderProduct::MeshBounds),
             _ => None,
         };
-        let value = if let Some(kind) = geometry {
+        let value = if let Some(product) = product {
+            product.encode().map_err(|e| e.to_string())?
+        } else if let Some(kind) = geometry {
             ws.project
                 .collider_product(asset.id, kind)
                 .and_then(|product| product.encode().map_err(|error| error.to_string()))
@@ -493,4 +559,129 @@ fn prefab_flipbook_clear_stores_both_overrides_and_undo_restores_the_binding() {
             .resolved_flipbook_clip(),
         Some("walk")
     );
+}
+
+#[test]
+fn embedded_sheet_picker_assigns_exact_product_and_retains_it_on_invalid_save() {
+    use nara_core::{Vec2, vfs::DirAssetSource};
+    use nara_editor_viewport_wgpu::PreviewAssets;
+    use nara_scene::authoring::{SceneEntity, SpriteSource};
+    use std::fs;
+    if !nara_editor_viewport_wgpu::assets::HAS_SOURCE_IMPORTERS {
+        return;
+    }
+    // Minimal single-frame native RGBA file. No raster companion or pre-cooked archive.
+    let mut bytes = vec![0u8; 128];
+    for (i, v) in [0xa5e0u16, 1, 1, 1, 32].into_iter().enumerate() {
+        bytes[4 + 2 * i..6 + 2 * i].copy_from_slice(&v.to_le_bytes());
+    }
+    let mut layer = vec![0; 16];
+    layer[0] = 1;
+    layer[12] = 255;
+    layer.extend([1, 0, b'a']);
+    let mut cel = vec![0; 16];
+    cel[6] = 255;
+    cel.extend([1, 0, 1, 0, 200, 80, 10, 255]);
+    let mut frame = vec![0; 16];
+    frame[4..10].copy_from_slice(&[0xfa, 0xf1, 2, 0, 40, 0]);
+    for (kind, data) in [(0x2004u16, layer), (0x2005, cel)] {
+        frame.extend((data.len() as u32 + 6).to_le_bytes());
+        frame.extend(kind.to_le_bytes());
+        frame.extend(data);
+    }
+    let len = frame.len() as u32;
+    frame[..4].copy_from_slice(&len.to_le_bytes());
+    bytes.extend(frame);
+    let len = bytes.len() as u32;
+    bytes[..4].copy_from_slice(&len.to_le_bytes());
+    let (_dir, mut ws) = crate::workspace::fixture();
+    let file = ws.project.asset_directory().join("sample.ase");
+    fs::write(&file, &bytes).unwrap();
+    fs::write(
+        file.with_extension("ase.meta"),
+        r#"(id:"0193a100-1111-7000-8000-000000000101",importer:"nara.aseprite",settings:())"#,
+    )
+    .unwrap();
+    ws.project.rescan_assets().unwrap();
+    ws.assets = ws.project.assets();
+    let id = ws
+        .project
+        .asset_reference(&VfsPath::new("sample.ase").unwrap())
+        .unwrap()
+        .id;
+    let key = AssetProductRef::named(id, "sheet").unwrap();
+    let entity = ws.create(Vec2::ZERO, None, None).unwrap();
+    let mut row = SceneEntity::new(entity, "Sprite");
+    row.set(&SpriteSource {
+        size: Vec2::ONE,
+        ..Default::default()
+    })
+    .unwrap();
+    let (component, value) = row.components.into_iter().next().unwrap();
+    ws.apply(EditorCommand::SetComponent {
+        entities: vec![entity],
+        component,
+        value,
+    });
+    ws.select([entity]);
+    let mut panel = InspectorPanel::default();
+    let mut store = DataStore::new();
+    InspectorPanel::seed(&mut store);
+    panel.sync(&mut store, &ws, false, false);
+    let slot = panel
+        .fields
+        .iter()
+        .find(|(_, f)| {
+            f.target.key.component.as_str() == "nara.SpriteSource"
+                && f.target.key.path.top_level_field() == Some("image")
+        })
+        .unwrap()
+        .0
+        .clone();
+    panel.toggle_picker(&mut store, &slot);
+    panel.sync(&mut store, &ws, false, false);
+    let options = store
+        .get(
+            store
+                .find_path("nara.inspector.asset_picker_options")
+                .unwrap(),
+        )
+        .unwrap()
+        .as_list()
+        .unwrap();
+    assert!(
+        options
+            .iter()
+            .any(|v| v.as_str() == Some("sample.ase#sheet"))
+    );
+    assert!(
+        !options
+            .iter()
+            .any(|v| v.as_str() == Some("sample.ase#atlas"))
+    );
+    assert!(panel.assign_asset(
+        &slot,
+        Some(&VfsPath::new("sample.ase#sheet").unwrap()),
+        &mut ws
+    ));
+    let doc = ws.session().preview_scene();
+    let row = doc.entities.iter().find(|r| r.id == entity).unwrap();
+    assert_eq!(
+        row.typed::<SpriteSource>().unwrap().unwrap().image,
+        Some(key)
+    );
+    let directory = DirAssetSource::new(ws.project.directory()).unwrap();
+    let load = |previous: &PreviewAssets| {
+        PreviewAssets::load(doc, &directory, ws.project.asset_database(), previous).unwrap()
+    };
+    let first = load(&PreviewAssets::default());
+    let hash = first.product_image_hash(key).unwrap();
+    fs::write(&file, "partial").unwrap();
+    let retained = load(&first);
+    assert_eq!(retained.product_image_hash(key), Some(hash));
+    let end = bytes.len();
+    bytes[end - 4] = 20;
+    fs::write(file, bytes).unwrap();
+    let updated = load(&retained);
+    assert_ne!(updated.product_image_hash(key).unwrap(), hash);
 }
