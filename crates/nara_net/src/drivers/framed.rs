@@ -2,7 +2,26 @@
 use super::chunked_bulk::*;
 use crate::NetError;
 use reelback_core::*;
-use std::{collections::BTreeMap, iter::Peekable, sync::Arc};
+use std::{
+    collections::{BTreeMap, VecDeque},
+    iter::Peekable,
+    sync::Arc,
+};
+
+/// Outcome of one bulk send attempt. Only Sent and Completed spend a chunk.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub enum BulkSendStatus {
+    /// Accepted one chunk, with more pending.
+    Sent,
+    /// Accepted the final chunk.
+    Completed,
+    /// The frame budget prevented a send attempt.
+    Deferred,
+    /// Poll released the queued payload at its deadline.
+    Expired,
+    /// No queued transfer or remaining chunk.
+    UnknownTransfer,
+}
 
 struct Outgoing {
     bytes: usize,
@@ -12,6 +31,7 @@ struct Outgoing {
 pub struct FramedEndpoint<D> {
     pub(super) driver: D,
     outgoing: BTreeMap<(SessionId, u64), Outgoing>,
+    expired: BTreeMap<SessionId, VecDeque<u64>>,
     bulk: ChunkedBulkReceiver,
     limits: BulkTransferLimits,
     blocked: u64,
@@ -23,6 +43,7 @@ impl<D: TransportDriver> FramedEndpoint<D> {
             driver,
             limits,
             bulk: ChunkedBulkReceiver::new(limits),
+            expired: BTreeMap::new(),
             blocked: 0,
             now: Timestamp::ZERO,
             outgoing: BTreeMap::new(),
@@ -30,6 +51,7 @@ impl<D: TransportDriver> FramedEndpoint<D> {
     }
     fn retire(&mut self, session: SessionId) {
         self.bulk.retire(session);
+        self.expired.remove(&session);
         self.outgoing.retain(|(s, _), _| *s != session);
     }
     pub fn bulk_limits(&self) -> BulkTransferLimits {
@@ -72,6 +94,9 @@ impl<D: TransportDriver> FramedEndpoint<D> {
         let len = bytes.len();
         let parts = OwnedBulkSender::new(anchor, bytes, path, self.limits)?.peekable();
         let expires = self.now.saturating_add_micros(self.limits.timeout_micros);
+        if let Some(ids) = self.expired.get_mut(&session) {
+            ids.retain(|id| *id != anchor.transfer_id);
+        }
         self.outgoing.insert(
             key,
             Outgoing {
@@ -82,15 +107,28 @@ impl<D: TransportDriver> FramedEndpoint<D> {
         );
         Ok(())
     }
-    /// Send at most one piece. Returns false when no cursor remains. Only
-    /// transient pressure retains the exact rejected message for another tick.
-    pub fn send_queued_chunk(&mut self, session: SessionId, id: u64) -> Result<bool, SendError> {
+    /// Send at most one piece. Poll retains the last max_transfers expiry
+    /// receipts per session until observed. WouldBlock keeps the exact chunk.
+    pub fn send_queued_chunk(
+        &mut self,
+        session: SessionId,
+        id: u64,
+    ) -> Result<BulkSendStatus, SendError> {
         let key = (session, id);
         let Some(mut cursor) = self.outgoing.remove(&key) else {
-            return Ok(false);
+            if let Some(ids) = self.expired.get_mut(&session)
+                && let Some(index) = ids.iter().position(|item| *item == id)
+            {
+                ids.remove(index);
+                return Ok(BulkSendStatus::Expired);
+            }
+            return Ok(BulkSendStatus::UnknownTransfer);
         };
         let result = self.send_next_chunk(session, &mut cursor.parts);
-        if result == Err(SendError::WouldBlock) || (result == Ok(true) && cursor.parts.len() != 0) {
+        if matches!(
+            result,
+            Err(SendError::WouldBlock) | Ok(BulkSendStatus::Sent)
+        ) {
             self.outgoing.insert(key, cursor);
         }
         result
@@ -128,9 +166,9 @@ impl<D: TransportDriver> FramedEndpoint<D> {
         &mut self,
         session: SessionId,
         parts: &mut Peekable<BulkChunks<B>>,
-    ) -> Result<bool, SendError> {
+    ) -> Result<BulkSendStatus, SendError> {
         let Some(payload) = parts.peek_mut() else {
-            return Ok(false);
+            return Ok(BulkSendStatus::UnknownTransfer);
         };
         let message = OutboundMessage::reliable_bulk(std::mem::take(payload));
         if let Err(rejected) = self.try_send(session, message) {
@@ -138,7 +176,11 @@ impl<D: TransportDriver> FramedEndpoint<D> {
             return Err(rejected.error);
         }
         parts.next();
-        Ok(true)
+        Ok(if parts.len() == 0 {
+            BulkSendStatus::Completed
+        } else {
+            BulkSendStatus::Sent
+        })
     }
     pub fn receive_chunk(&mut self, m: &InboundMessage) -> Result<Option<BulkSnapshot>, NetError> {
         if m.lane != Lane::ReliableBulk {
@@ -162,7 +204,17 @@ impl<D: TransportDriver> TransportDriver for FramedEndpoint<D> {
         let result = self.driver.poll(now, events, budget);
         self.now = self.now.max(now);
         self.bulk.expire(self.now);
-        self.outgoing.retain(|_, cursor| cursor.expires > self.now);
+        self.outgoing.retain(|&(session, id), cursor| {
+            if cursor.expires > self.now {
+                return true;
+            }
+            let ids = self.expired.entry(session).or_default();
+            if ids.len() == self.limits.max_transfers {
+                ids.pop_front();
+            }
+            ids.push_back(id);
+            false
+        });
         for e in &events[start..] {
             if let TransportEvent::Disconnected { session, .. } = e {
                 self.retire(*session)

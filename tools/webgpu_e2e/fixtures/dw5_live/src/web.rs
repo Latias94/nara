@@ -200,6 +200,12 @@ impl Client {
         }
         let mut budget = RollbackFrameBudget::default().begin(now());
         let poll = self.room.poll_paced(&mut budget, now).unwrap();
+        if self.resyncs > 0 {
+            assert!(
+                !self.page.take_foreground_resync_needed(),
+                "duplicate foreground resync"
+            );
+        }
         if self.attempt.as_ref().is_some_and(|h| !h.is_active()) {
             self.retired += 1;
             self.attempt = None;

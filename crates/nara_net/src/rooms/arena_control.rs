@@ -1,7 +1,7 @@
 //! Reliable lanes use the room's own demux and transport generation.
 use super::*;
 use crate::{
-    drivers::{BulkAnchor, BulkSnapshot, FramedEndpoint},
+    drivers::{BulkAnchor, BulkSendStatus, BulkSnapshot, FramedEndpoint},
     input::NetworkInput,
     rollback::{NaraSimulation, RollbackFrame},
 };
@@ -41,7 +41,7 @@ where
         }
         let before = self.session().current_frame();
         let replay = self.session().total_replay_steps();
-        let result = self.advance(input(), now);
+        let result = self.advance_lazy(input, now);
         frame.record_step(
             clock(),
             self.session().current_frame() > before,
@@ -81,7 +81,11 @@ where
         self.demux().driver.queue_bulk(id, anchor, bytes)
     }
     /// One accepted chunk per call. Retry WouldBlock next frame.
-    pub fn send_bulk_chunk(&mut self, id: SessionId, transfer: u64) -> Result<bool, SendError> {
+    pub fn send_bulk_chunk(
+        &mut self,
+        id: SessionId,
+        transfer: u64,
+    ) -> Result<BulkSendStatus, SendError> {
         if !self.demux().connected.contains(&id) {
             return Err(SendError::NotConnected);
         }
@@ -93,14 +97,14 @@ where
         mut clock: impl FnMut() -> Timestamp,
         id: SessionId,
         transfer: u64,
-    ) -> Result<bool, SendError> {
+    ) -> Result<BulkSendStatus, SendError> {
         if !frame.can_send_bulk(clock()) {
-            return Ok(false);
+            return Ok(BulkSendStatus::Deferred);
         }
         let result = self.send_bulk_chunk(id, transfer);
         frame.record_bulk(
             clock(),
-            result == Ok(true),
+            matches!(result, Ok(BulkSendStatus::Sent | BulkSendStatus::Completed)),
             result == Err(SendError::WouldBlock),
         );
         result

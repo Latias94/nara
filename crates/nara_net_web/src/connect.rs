@@ -5,8 +5,8 @@ use reelback_webtransport_web::{
     WebTransportWebDriver, wasm_driver::BrowserDriver,
 };
 
-// Each upstream BrowserDriver owns its VisibilityResilienceController. Keep
-// that controller's Worker coalescing and one-shot foreground signal together.
+// The upstream controller signals both the threshold and Worker coalescing.
+// BrowserVisibilityHandle groups those signals across ticks for this attempt.
 impl<const WS: bool> Visible for BrowserDriver<WS> {
     fn visibility(&mut self, hidden: bool, now: Timestamp) {
         self.set_visibility(
