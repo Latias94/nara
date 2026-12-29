@@ -40,7 +40,7 @@ fn blocking_saves_progress_with_every_io_worker_occupied() {
     // IoTaskPool is process-global. Give each configuration its own test process.
     const THREADS: &str = "NARA_TEST_SAVE_IO_THREADS";
     let Ok(count) = std::env::var(THREADS) else {
-        for count in ["1", "3"] {
+        for count in ["1", "2", "3"] {
             assert!(
                 std::process::Command::new(std::env::current_exe().unwrap())
                     .env(THREADS, count)
@@ -59,12 +59,34 @@ fn blocking_saves_progress_with_every_io_worker_occupied() {
     let pool = IoTaskPool::get_or_init(|| TaskPoolBuilder::new().num_threads(count).build());
     assert_eq!(pool.thread_num(), count);
     let barrier = Arc::new(Barrier::new(count));
+    // Park one already claimed session per worker. Every blocking caller must
+    // drive the pool to poll its session again and execute the nested I/O task.
+    let mut sessions = Vec::new();
+    for _ in 0..count {
+        let (started, rx) = mpsc::channel();
+        let gate = Arc::new(AtomicBool::new(false));
+        let config = SaveManagerConfig::<Progress>::for_app("test", "nested").unwrap();
+        let slot = DesktopSaveSlot::with_store(
+            config,
+            SaveStore::with_backend(ParkedLoad {
+                started,
+                gate: gate.clone(),
+            }),
+        );
+        let wake = rx.recv_timeout(Duration::from_secs(5)).unwrap();
+        sessions.push((slot, gate, wake));
+    }
     let (tx, rx) = mpsc::channel();
-    let tasks: Vec<_> = (0..count)
-        .map(|_| {
+    let tasks: Vec<_> = sessions
+        .into_iter()
+        .map(|(mut slot, gate, wake)| {
             let barrier = barrier.clone();
             let tx = tx.clone();
             pool.spawn(async move {
+                barrier.wait();
+                gate.store(true, Ordering::Release);
+                wake.wake();
+                slot.flush_blocking().unwrap();
                 barrier.wait();
                 exercise_worker();
                 barrier.wait();
@@ -176,5 +198,42 @@ fn nested_async_load_rejects_queued_writes_on_a_single_worker() {
         };
         assert!(matches!(result, Err(SaveError::PermissionDenied)));
         assert!(!slot.has_pending_write());
+    }
+}
+
+struct ParkedLoad {
+    started: mpsc::Sender<std::task::Waker>,
+    gate: Arc<AtomicBool>,
+}
+impl SaveBackend for ParkedLoad {
+    fn capabilities(&self) -> SaveCapabilities {
+        nara_save::MemorySaveBackend::default().capabilities()
+    }
+    fn load_slot<'a>(
+        &'a self,
+        _: &'a SaveSlotKey,
+    ) -> SaveFuture<'a, Result<Option<LoadedSaveSlot>, SaveError>> {
+        Box::pin(async move {
+            std::future::poll_fn(|cx| {
+                if self.gate.load(Ordering::Acquire) {
+                    std::task::Poll::Ready(())
+                } else {
+                    self.started.send(cx.waker().clone()).unwrap();
+                    std::task::Poll::Pending
+                }
+            })
+            .await;
+            nara_app::tasks::io_pool().spawn(async { Ok(None) }).await
+        })
+    }
+    fn inspect_operation<'a>(
+        &'a self,
+        _: &'a SaveSlotKey,
+        _: SaveOperationId,
+    ) -> SaveFuture<'a, Result<Option<SaveCommitReceipt>, SaveError>> {
+        unreachable!()
+    }
+    fn commit(&self, _: SaveCommitRequest) -> SaveFuture<'_, Result<SaveCommitReceipt, SaveError>> {
+        unreachable!()
     }
 }

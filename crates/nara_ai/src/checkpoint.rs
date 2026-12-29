@@ -5,15 +5,27 @@ use krisix::{prelude::*, snapshot::CanonicalHasher};
 use krisix_crowd::prelude::*;
 #[cfg(feature = "spatial")]
 use krisix_spatial::prelude::*;
-use std::{
-    collections::VecDeque,
-    sync::{Arc, Mutex},
-};
+use std::sync::{Arc, Mutex};
 
+mod deferred;
+pub(crate) use deferred::Deferred;
+fn write_effect(w: &mut WireWriter<'_>, e: &AiEffect) -> Result<(), WireError> {
+    let s = e.slot;
+    let k = s.key;
+    w.u64(e.tick.0)?;
+    w.u64(k.agent.0)?;
+    w.u64(k.activation.0)?;
+    w.u8(k.channel.0)?;
+    w.u64(k.execution.0)?;
+    w.u16(s.action.0)?;
+    w.target(s.target)?;
+    w.u32(s.resources.0)?;
+    Ok(())
+}
 #[derive(Clone, Default)]
 pub(crate) struct HostState {
     pub budget: u32,
-    pub deferred: VecDeque<AiEffect>,
+    pub deferred: Deferred,
     #[cfg(feature = "spatial")]
     pub navigation: spatial::Navigation,
     #[cfg(feature = "spatial")]
@@ -70,7 +82,7 @@ impl HostState {
             (None, None) => {}
             _ => return Err(AiError::InvalidSnapshot),
         }
-        for e in &self.deferred {
+        for e in self.deferred.iter() {
             let a = rt
                 .brain
                 .action(e.slot.action)
@@ -108,24 +120,18 @@ impl HostState {
             rt.overlay = Default::default();
         }
     }
-    pub fn encode(&self) -> Result<Vec<u8>, AiError> {
-        self.encode_with_queue(&self.deferred)
+    pub fn encode(&self, limit: u64) -> Result<Vec<u8>, AiError> {
+        self.encode_with_queue(&self.deferred, limit)
     }
-    pub(crate) fn encode_with_queue(&self, queue: &VecDeque<AiEffect>) -> Result<Vec<u8>, AiError> {
+    pub(crate) fn simulation_bytes(&self) -> Result<Vec<u8>, AiError> {
+        self.encode_with_queue(&Deferred::default(), u64::MAX)
+    }
+    fn encode_with_queue(&self, queue: &Deferred, limit: u64) -> Result<Vec<u8>, AiError> {
         let write = |w: &mut WireWriter<'_>| -> Result<(), WireError> {
             w.u32(self.budget)?;
             w.count(queue.len())?;
-            for e in queue {
-                let s = e.slot;
-                let k = s.key;
-                w.u64(e.tick.0)?;
-                w.u64(k.agent.0)?;
-                w.u64(k.activation.0)?;
-                w.u8(k.channel.0)?;
-                w.u64(k.execution.0)?;
-                w.u16(s.action.0)?;
-                w.target(s.target)?;
-                w.u32(s.resources.0)?;
+            for e in queue.iter() {
+                write_effect(w, e)?;
             }
             #[cfg(feature = "spatial")]
             if let Some(b) = self.budgets {
@@ -161,7 +167,11 @@ impl HostState {
         };
         let mut size = WireWriter::sizing();
         write(&mut size)?;
-        let mut data = vec![0; size.finish()];
+        let size = size.finish();
+        if size as u64 > limit {
+            return Err(WireError::LimitExceeded.into());
+        }
+        let mut data = vec![0; size];
         write(&mut WireWriter::new(&mut data))?;
         Ok(data)
     }
@@ -232,15 +242,12 @@ impl AiSnapshotLease {
     /// Recompute the lease from immutable participant digests and host data.
     pub fn verify_snapshot_digest(&self) -> Result<(), AiError> {
         let slot = self.slot.as_ref().ok_or(AiError::InvalidSnapshot)?;
-        let sim = slot.simulation_digest(&slot.host.encode_with_queue(&VecDeque::new())?);
-        if sim != self.simulation || local_digest(sim, &slot.host.encode()?) != self.digest {
+        let sim = slot.simulation_digest(&slot.host.simulation_bytes()?);
+        if sim != self.simulation || local_digest(sim, &slot.host.deferred.digest()) != self.digest
+        {
             return Err(AiError::InvalidSnapshot);
         }
         Ok(())
-    }
-    /// Local observation digest, equivalent to [Self::snapshot_digest].
-    pub fn digest(&self) -> [u8; 32] {
-        self.digest
     }
 }
 impl Drop for AiSnapshotLease {
@@ -255,34 +262,47 @@ impl Drop for AiSnapshotLease {
 }
 impl AiRuntime {
     pub(crate) fn drain_retired(&mut self) -> Result<(), AiError> {
-        // Keep the current slot and the untouched tail in the queue until all
-        // owners release their pages. try_recycle is idempotent for empty slots.
-        let mut retired = self
-            .pool
-            .returns
-            .lock()
-            .map_err(|_| AiError::InvalidSnapshot)?;
-        while let Some(slot) = retired.last_mut() {
-            #[cfg(feature = "spatial")]
-            if let Some(f) = &mut slot.fields {
-                let s = self.spatial.as_mut().ok_or(AiError::InvalidSnapshot)?;
-                s.grid.try_recycle(&mut f.grid)?;
-                s.flow.try_recycle(&mut f.flow)?;
+        // The simulation thread owns a popped slot exclusively. Requeue a partially
+        // recycled slot on failure, leaving the untouched tail available for retry.
+        loop {
+            let Some(mut slot) = self
+                .pool
+                .returns
+                .lock()
+                .map_err(|_| AiError::InvalidSnapshot)?
+                .pop()
+            else {
+                return Ok(());
+            };
+            let result = (|| -> Result<(), AiError> {
+                #[cfg(feature = "spatial")]
+                if let Some(f) = &mut slot.fields {
+                    let s = self.spatial.as_mut().ok_or(AiError::InvalidSnapshot)?;
+                    s.grid.try_recycle(&mut f.grid)?;
+                    s.flow.try_recycle(&mut f.flow)?;
+                }
+                #[cfg(feature = "crowd")]
+                if let Some(snapshot) = &mut slot.crowd {
+                    self.crowd
+                        .as_mut()
+                        .ok_or(AiError::InvalidSnapshot)?
+                        .world
+                        .try_recycle(snapshot)?;
+                }
+                slot.core.mark_recycled();
+                Ok(())
+            })();
+            if let Err(error) = result {
+                self.pool
+                    .returns
+                    .lock()
+                    .unwrap_or_else(|e| e.into_inner())
+                    .push(slot);
+                return Err(error);
             }
-            #[cfg(feature = "crowd")]
-            if let Some(snapshot) = &mut slot.crowd {
-                self.crowd
-                    .as_mut()
-                    .ok_or(AiError::InvalidSnapshot)?
-                    .world
-                    .try_recycle(snapshot)?;
-            }
-            slot.core.mark_recycled();
-            self.pool
-                .free
-                .push(retired.pop().ok_or(AiError::InvalidSnapshot)?);
+            slot.host.deferred = Deferred::default();
+            self.pool.free.push(slot);
         }
-        Ok(())
     }
 
     pub fn checkpoint(&self) -> Result<Arc<AiSnapshotLease>, AiError> {
@@ -319,6 +339,9 @@ impl AiRuntime {
     /// Capture after setup or host edits, before the next fixed checkpoint is requested.
     pub fn capture(&mut self) -> Result<Arc<AiSnapshotLease>, AiError> {
         let _fp = DeterministicFpGuard::enter();
+        if let Some(error) = &self.fault {
+            return Err(error.clone());
+        }
         self.capture_with_edges(&[])
     }
     pub(crate) fn capture_with_edges(
@@ -326,8 +349,10 @@ impl AiRuntime {
         edges: &[AiEffect],
     ) -> Result<Arc<AiSnapshotLease>, AiError> {
         let mut host = HostState::capture(self);
-        host.deferred.extend(edges);
+        host.deferred.append(edges)?;
+        let deferred = host.deferred.clone();
         let lease = self.build_lease(host)?;
+        self.delivery.deferred = deferred;
         Ok(self.publish_lease(lease))
     }
     pub(crate) fn build_lease(&mut self, host: HostState) -> Result<Arc<AiSnapshotLease>, AiError> {
@@ -349,13 +374,13 @@ impl AiRuntime {
         if let (Some(c), Some(snapshot)) = (&mut self.crowd, &mut slot.crowd) {
             c.world.capture_with_digest(snapshot)?;
         }
-        let bytes = slot.host.encode()?;
-        let simulation = slot.host.encode_with_queue(&VecDeque::new())?;
+
+        let simulation = slot.host.simulation_bytes()?;
         #[cfg(test)]
         if std::mem::take(&mut self.pool.fail_capture) {
             return Err(AiError::SnapshotPoolExhausted);
         }
-        Ok(Self::finish_lease(lease, &bytes, &simulation))
+        Ok(Self::finish_lease(lease, &simulation))
     }
     pub(crate) fn take_lease(&mut self) -> Result<AiSnapshotLease, AiError> {
         self.reserve_snapshot()?;
@@ -396,12 +421,11 @@ impl AiRuntime {
     }
     pub(crate) fn finish_lease(
         mut lease: AiSnapshotLease,
-        host_bytes: &[u8],
         simulation_bytes: &[u8],
     ) -> Arc<AiSnapshotLease> {
         let slot = lease.slot.as_ref().expect("reserved lease");
         lease.simulation = slot.simulation_digest(simulation_bytes);
-        lease.digest = local_digest(lease.simulation, host_bytes);
+        lease.digest = local_digest(lease.simulation, &slot.host.deferred.digest());
         Arc::new(lease)
     }
     pub(crate) fn publish_lease(&mut self, lease: Arc<AiSnapshotLease>) -> Arc<AiSnapshotLease> {

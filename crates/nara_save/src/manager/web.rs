@@ -85,6 +85,8 @@ pub struct WebSaveSlot<T, B = super::PlatformBackend> {
     role: Arc<str>,
     backend_name: &'static str,
     startup: Option<StartupDeadline>,
+    pub(super) closing: bool,
+    write_wait: Duration,
     pub(super) view: SaveView<T>,
     task: Option<Work<T, B>>,
     pub(super) idle: Option<Session<T, B>>,
@@ -147,6 +149,8 @@ impl<T: Schema> WebSaveSlot<T> {
             idle: None,
             queued: None,
             retry_in: Duration::ZERO,
+            closing: false,
+            write_wait: Duration::ZERO,
             retry_open: false,
             reopen: Some(Self::open),
         }
@@ -215,6 +219,8 @@ impl<T: Schema, B: ManagedBackend> WebSaveSlot<T, B> {
             idle: Some(session),
             queued: None,
             retry_in: Duration::ZERO,
+            closing: false,
+            write_wait: Duration::ZERO,
             retry_open: false,
             reopen: None,
         }
@@ -227,6 +233,9 @@ impl<T: Schema, B: ManagedBackend> WebSaveSlot<T, B> {
         self.retry_in = self.retry_in.saturating_sub(real_delta);
         if let Some(work) = &mut self.task {
             let Some(result) = block_on(poll_once(&mut work.task)) else {
+                if work.may_write {
+                    self.write_wait = self.write_wait.saturating_add(real_delta);
+                }
                 if let Some(deadline) = &mut self.startup
                     && deadline.expired(real_delta)
                 {
@@ -241,6 +250,7 @@ impl<T: Schema, B: ManagedBackend> WebSaveSlot<T, B> {
                 }
                 return;
             };
+            self.write_wait = Duration::ZERO;
             self.task = None;
             self.startup = None;
             self.retry_in = RETRY_INTERVAL;
@@ -284,6 +294,12 @@ impl<T: Schema, B: ManagedBackend> WebSaveSlot<T, B> {
             self.task = Some(reopen(self.config.clone(), self.role.clone(), None));
         }
         self.start_write();
+    }
+
+    /// Host wait budget only. An expired wait never cancels or retries a transaction.
+    /// Continue polling to observe its eventual commit or abort.
+    pub fn write_wait_timed_out(&self, budget: Duration) -> bool {
+        self.task.as_ref().is_some_and(|work| work.may_write) && self.write_wait >= budget
     }
 
     pub fn status(&self) -> &SaveSlotStatus {
@@ -358,6 +374,9 @@ impl<T: Schema, B: ManagedBackend> WebSaveSlot<T, B> {
     }
 
     fn enqueue(&mut self, value: Option<T>) -> Result<(), SaveError> {
+        if self.closing {
+            return Err(SaveError::Closing);
+        }
         if self
             .view
             .import

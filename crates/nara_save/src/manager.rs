@@ -40,6 +40,8 @@ use crate::{
     SaveSlotKey, SaveStore, normalize_app_id, wire::SaveSchema,
 };
 
+mod close;
+pub use close::SaveCloseOutcome;
 #[cfg(any(unix, windows))]
 mod desktop;
 mod lifecycle;
@@ -116,8 +118,25 @@ impl<T: Schema, B: ManagedBackend> ManagedSaveSlot<T, B> {
             .map(|(_, status)| status)
     }
 
+    /// Explicitly retry an indeterminate verified import. Only the original operation
+    /// and bytes may be resubmitted after an unchanged-baseline observation.
+    pub fn retry_indeterminate_import(&mut self, id: SaveOperationId) -> Result<(), SaveError> {
+        if self.closing {
+            return Err(SaveError::Closing);
+        }
+        self.idle
+            .as_mut()
+            .ok_or(SaveError::SlotBusy)?
+            .retry_import(id)?;
+        self.start_import();
+        Ok(())
+    }
+
     /// Admit one exclusive operation. Typed validation and strict CAS run on the worker.
     pub fn try_import_verified(&mut self, request: ManagedImportRequest) -> Result<(), SaveError> {
+        if self.closing {
+            return Err(SaveError::Closing);
+        }
         if self.has_active_task() || self.has_pending_write() {
             return Err(SaveError::SlotBusy);
         }
@@ -258,6 +277,7 @@ impl Binding {
 /// Its storage identity reports an empty namespace and role.
 #[derive(Resource)]
 pub struct SaveManager<T, B = PlatformBackend> {
+    closing: bool,
     binding: Binding,
     slots: BTreeMap<String, ManagedSaveSlot<T, B>>,
 }
@@ -265,6 +285,7 @@ pub struct SaveManager<T, B = PlatformBackend> {
 impl<T, B> Default for SaveManager<T, B> {
     fn default() -> Self {
         Self {
+            closing: false,
             binding: Binding::Unbound,
             slots: BTreeMap::new(),
         }
@@ -428,10 +449,16 @@ impl<T: Schema, B: ManagedBackend> SaveManager<T, B> {
     /// Unregister without deleting storage. Poll and drain the returned slot to
     /// finish pending work and observe its remaining events.
     pub fn remove(&mut self, name: &str) -> Option<ReplacedSaveSlot<T, B>> {
+        if self.closing {
+            return None;
+        }
         self.slots.remove(name).map(ReplacedSaveSlot::from_slot)
     }
 
     fn check_namespace(&self, namespace: &str) -> Result<(), SaveError> {
+        if self.closing {
+            return Err(SaveError::Closing);
+        }
         match &self.binding {
             Binding::Unbound => Ok(()),
             Binding::Namespace(bound) if bound.as_ref() == namespace => Ok(()),
@@ -559,15 +586,22 @@ impl SaveAppExt for App {
 struct PollsSlots<T>(PhantomData<fn() -> T>);
 
 fn install_slots<T: Schema>(app: &mut App) -> Result<(), PluginError> {
-    app.init_resource::<SaveManager<T>>()?;
-    if !app.world().contains_resource::<PollsSlots<T>>() {
+    install_manager::<T, PlatformBackend>(app)
+}
+fn install_manager<T: Schema, B: ManagedBackend>(app: &mut App) -> Result<(), PluginError> {
+    app.init_resource::<SaveManager<T, B>>()?;
+    if !app
+        .world()
+        .contains_resource::<PollsSlots<SaveManager<T, B>>>()
+    {
         app.add_systems(
             CoreStage::TaskUpdate,
-            |time: Res<RealTime>, mut manager: ResMut<SaveManager<T>>| {
+            |time: Res<RealTime>, mut manager: ResMut<SaveManager<T, B>>| {
                 manager.poll(time.delta);
             },
         )?;
-        app.insert_resource(PollsSlots::<T>(PhantomData))?;
+        close::register::<T, B>(app)?;
+        app.insert_resource(PollsSlots::<SaveManager<T, B>>(PhantomData))?;
     }
     Ok(())
 }
@@ -582,9 +616,19 @@ pub struct SavePlugin {
 }
 
 impl SavePlugin {
+    /// Install polling and close handling for a custom backend manager. Detached
+    /// slots remain the responsibility of their individual owners.
+    #[must_use]
+    pub fn with_backend_slots<T: Schema, B: ManagedBackend>(mut self) -> Self {
+        self.schemas
+            .insert(TypeId::of::<SaveManager<T, B>>(), install_manager::<T, B>);
+        self
+    }
+
     #[must_use]
     pub fn with_slots<T: Schema>(mut self) -> Self {
-        self.schemas.insert(TypeId::of::<T>(), install_slots::<T>);
+        self.schemas
+            .insert(TypeId::of::<SaveManager<T>>(), install_slots::<T>);
         self
     }
 }

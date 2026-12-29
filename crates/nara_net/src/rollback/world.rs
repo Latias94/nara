@@ -566,6 +566,18 @@ impl RollbackWorldRunner {
         Ok(())
     }
 
+    pub(super) fn reset_sequence(&self) -> Option<u64> {
+        self.app
+            .world()
+            .get_resource::<FixedInputReplay>()
+            .and_then(FixedInputReplay::pending_reset_sequence)
+    }
+    pub(super) fn acknowledge_reset(&mut self, sequence: u64) -> Result<(), NetError> {
+        if let Some(mut replay) = self.app.world_mut()?.get_resource_mut::<FixedInputReplay>() {
+            replay.acknowledge_submitted_reset(sequence);
+        }
+        Ok(())
+    }
     pub(super) fn replay_buffer_clear_pending(&self) -> bool {
         self.app
             .world()

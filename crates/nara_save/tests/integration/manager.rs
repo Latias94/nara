@@ -1,3 +1,4 @@
+mod close;
 mod cloud;
 use nara_app::{App, tasks::block_on};
 use nara_ecs::World;

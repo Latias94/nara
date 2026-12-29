@@ -94,6 +94,7 @@ impl FixedInputReplay {
     fn return_to_live(&mut self) -> Mode {
         let previous = std::mem::take(&mut self.mode);
         if matches!(previous, Mode::Playing { .. } | Mode::Reproducing { .. }) {
+            self.reset_sequence = self.reset_sequence.wrapping_add(1);
             self.clear_buffer = true;
             self.published = None;
         }
@@ -128,6 +129,18 @@ impl FixedInputReplay {
     /// Whether the next new fixed tick will clear presses left by playback.
     pub const fn buffer_clear_pending(&self) -> bool {
         self.clear_buffer
+    }
+
+    /// Host-local identity frozen alongside a submitted network input. Never replayed.
+    pub fn pending_reset_sequence(&self) -> Option<u64> {
+        self.clear_buffer.then_some(self.reset_sequence)
+    }
+
+    /// A successful delayed submission acknowledges only the stop it sampled.
+    pub fn acknowledge_submitted_reset(&mut self, sequence: u64) {
+        if self.reset_sequence == sequence {
+            self.clear_buffer = false;
+        }
     }
 
     pub(crate) fn publish_input(&mut self, input: PublishedInput) {

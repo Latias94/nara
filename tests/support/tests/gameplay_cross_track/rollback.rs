@@ -500,3 +500,80 @@ fn five_late_inputs_reconcile_the_sword_trade_and_dash() {
 fn failed_resimulation_restores_branch_without_redelivery() {
     correction(true);
 }
+
+fn reward(tick: u64, ordinal: u32) -> PendingSettledEffect {
+    PendingSettledEffect {
+        sim_tick: SimTick(tick),
+        actor: actor(1),
+        ordinal,
+        effect_id: "reward".into(),
+        payload: vec![],
+    }
+}
+#[test]
+fn peer_digest_ignores_thirty_ticks_of_confirmation_lag() {
+    let mut peers = [0, 30].map(|_| runner(game(catalog(&sword()), 1)).unwrap());
+    for tick in 0..60 {
+        for (peer, delay) in peers.iter_mut().zip([0, 30]) {
+            let mut state = peer
+                .app_mut()
+                .world_mut()
+                .unwrap()
+                .resource_mut::<GameplayState>();
+            state.sim_tick = SimTick(tick + 1);
+            state.pending_settled_effects.push(reward(tick, 0));
+            state.retire_settled(nara_app::SettlementBoundary {
+                completed_fixed_tick: (tick + 1).saturating_sub(delay),
+                restore_generation: 0,
+            });
+            assert_eq!(
+                state.pending_settled_effects.len() as u64,
+                delay.min(tick + 1)
+            );
+        }
+        assert_eq!(
+            peers[0].canonical_digest().unwrap(),
+            peers[1].canonical_digest().unwrap()
+        );
+    }
+}
+
+#[test]
+fn partial_publish_retires_only_acknowledged_prefix_across_plan_and_restore() {
+    let catalog = catalog(&sword());
+    let mut state = GameplayState::new(catalog.binding());
+    state.sim_tick = SimTick(1);
+    state.pending_settled_effects = (0..17).map(|ordinal| reward(0, ordinal)).collect();
+    let saved = capture_checkpoint(&state, &catalog).unwrap();
+    let plan = plan_tick(&catalog, &state, &tick(&state)).unwrap();
+    let mut host = Host::default();
+    host.replace_branch(&state, 0);
+    let first = host.effects.prepare_through(0, 16).unwrap();
+    host.effects.abort_prepared(first.token).unwrap();
+    let retry = host.effects.prepare_through(0, 16).unwrap();
+    let committed = host.effects.commit_prepared(retry.token).unwrap();
+    assert_eq!(committed, first.records);
+    let cursor = committed.last().unwrap().key;
+    assert_eq!(cursor, (SimTick(0), actor(1), 15));
+    assert_eq!(state.retire_settled_prefix(cursor), 16);
+    assert_eq!(state.retire_settled_prefix(cursor), 0);
+    commit_tick(&mut state, plan).unwrap();
+    assert_eq!(
+        state.pending_settled_effects,
+        saved.state.pending_settled_effects[16..]
+    );
+    state = saved.state;
+    host.replace_branch(&state, 0);
+    assert_eq!(state.retire_settled_prefix(cursor), 16);
+    let last = host.effects.prepare_through(0, 16).unwrap();
+    let committed = host.effects.commit_prepared(last.token).unwrap();
+    assert_eq!(committed.len(), 1);
+    assert_eq!(committed[0].payload, reward(0, 16));
+    assert_eq!(host.effects.delivery_sequence(), 17);
+    let boundary = nara_app::SettlementBoundary {
+        completed_fixed_tick: 1,
+        restore_generation: 1,
+    };
+    assert_eq!(state.retire_settled(boundary), 1);
+    assert_eq!(state.retire_settled(boundary), 0);
+}

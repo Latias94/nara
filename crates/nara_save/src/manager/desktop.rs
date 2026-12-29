@@ -33,6 +33,8 @@ struct DesktopWork<T, B> {
 /// helpers from offline tools, shutdown hooks, and synchronous tests.
 #[derive(Resource)]
 pub struct DesktopSaveSlot<T, B = FileSaveBackend> {
+    pub(super) closing: bool,
+    unreported_rejection: Option<SaveError>,
     namespace: Arc<str>,
     role: Arc<str>,
     key: SaveSlotKey,
@@ -80,6 +82,8 @@ impl<T: Schema, B: SaveBackend + Send + Sync + 'static> DesktopSaveSlot<T, B> {
         let role = Arc::clone(&config.role);
         let key = config.slot.clone();
         Self {
+            closing: false,
+            unreported_rejection: None,
             namespace,
             role,
             key,
@@ -110,7 +114,13 @@ impl<T: Schema, B: SaveBackend + Send + Sync + 'static> DesktopSaveSlot<T, B> {
             let Some(completed) = block_on(poll_once(&mut work.task)) else {
                 return;
             };
-            self.finish_work(completed.expect("worker owns session").0);
+            let (session, result) = completed.expect("worker owns session");
+            if let Err(error) = self.finish_result(session, result)
+                && matches!(self.request_state(), SaveRequestState::Rejected(_))
+                && self.queued.is_none()
+            {
+                self.unreported_rejection = Some(error);
+            }
         }
         self.start_work(false);
     }
@@ -149,6 +159,9 @@ impl<T: Schema, B: SaveBackend + Send + Sync + 'static> DesktopSaveSlot<T, B> {
             };
         }
         last_result?;
+        if let Some(error) = self.unreported_rejection.take() {
+            return Err(error);
+        }
         if self.has_pending_write() {
             return Err(SaveError::Aborted);
         }
@@ -238,10 +251,14 @@ impl<T: Schema, B: SaveBackend + Send + Sync + 'static> DesktopSaveSlot<T, B> {
     }
 
     pub(super) fn start_import(&mut self) {
+        self.unreported_rejection = None;
         self.start_work(true);
     }
 
     fn enqueue(&mut self, value: Option<T>) -> Result<(), SaveError> {
+        if self.closing {
+            return Err(SaveError::Closing);
+        }
         if self
             .view
             .import
@@ -255,6 +272,7 @@ impl<T: Schema, B: SaveBackend + Send + Sync + 'static> DesktopSaveSlot<T, B> {
                 SaveRequestState::Rejected(SaveError::PermissionDenied.to_string());
             return Err(SaveError::PermissionDenied);
         }
+        self.unreported_rejection = None;
         self.queued = Some((value, self.view.reload_generation));
         self.view.request_state = SaveRequestState::Accepted;
         Ok(())
@@ -301,12 +319,16 @@ impl<T: Schema, B: SaveBackend + Send + Sync + 'static> DesktopSaveSlot<T, B> {
             return Ok(());
         };
         let claimed = if blocking {
-            work.pending.lock().unwrap().take()
+            work.pending
+                .lock()
+                .unwrap_or_else(|e| e.into_inner())
+                .take()
         } else {
             None
         };
         let (session, result) = match claimed {
             Some(session) => Self::advance(session),
+            None if blocking => crate::wait_for_io(&mut work.task).expect("worker owns session"),
             None => (&mut work.task).await.expect("worker owns session"),
         };
         self.finish_result(session, result)
@@ -355,8 +377,8 @@ impl<T: Schema, B: SaveBackend + Send + Sync + 'static> DesktopSaveSlot<T, B> {
         let pending = Arc::new(Mutex::new(Some(session)));
         let worker = Arc::clone(&pending);
         let task = io_pool().spawn(async move {
-            let mut session = worker.lock().unwrap().take()?;
-            session.direct_blocking = false;
+            let mut session = worker.lock().unwrap_or_else(|e| e.into_inner()).take()?;
+            session.direct_blocking = session.store.backend().supports_direct_blocking();
             let result = session
                 .advance(|_| SaveOperationId::generate(), false)
                 .await;

@@ -1,8 +1,9 @@
 use crate::*;
 use krisix::prelude::*;
+use nara_core::diagnostics::BoundedHistory;
 use nara_ecs::{Component, Resource};
 use std::{
-    collections::{BTreeMap, BTreeSet, VecDeque},
+    collections::{BTreeMap, BTreeSet},
     sync::{
         Arc,
         atomic::{AtomicU64, Ordering},
@@ -26,6 +27,8 @@ pub enum AiError {
     DebugSymbols,
     InvalidConfiguration,
     SnapshotPoolExhausted,
+    /// Settle the retained prefix before retrying this tick.
+    DeferredCapacity,
     FutureSettlement(Tick),
     InvalidSnapshot,
     Unpublished,
@@ -145,7 +148,7 @@ impl AiWorldView for AiReadView {
 pub struct DecisionTrace {
     pub brain_hash: [u8; 32],
     limit: usize,
-    events: VecDeque<TraceEvent>,
+    events: BoundedHistory<TraceEvent>,
     stages: Vec<StageDigestEntry>,
 }
 impl DecisionTrace {
@@ -159,7 +162,7 @@ impl DecisionTrace {
     /// A nonzero event capacity also enables per-stage digest collection.
     pub fn set_capacity(&mut self, n: usize) {
         self.limit = n;
-        self.events = VecDeque::with_capacity(n);
+        self.events = BoundedHistory::new(n);
         self.stages.clear();
     }
     pub(crate) fn clear(&mut self) {
@@ -173,10 +176,7 @@ impl TraceSink for DecisionTrace {
     }
     fn record(&mut self, event: TraceEvent) {
         if self.is_enabled() {
-            if self.events.len() == self.limit {
-                self.events.pop_front();
-            }
-            self.events.push_back(event);
+            self.events.push(event);
         }
     }
 }
@@ -196,7 +196,7 @@ pub struct AiEffect {
 pub(crate) struct Delivery {
     pub epoch: u64,
     pub registered: BTreeSet<FeedbackKey>,
-    pub deferred: VecDeque<AiEffect>,
+    pub deferred: checkpoint::Deferred,
     ledger: BTreeSet<(EffectId, Tick)>,
     pub(crate) ledger_limit: usize,
     ledger_pressure_events: u64,
@@ -273,7 +273,7 @@ impl Delivery {
     fn commit_route(&mut self, next: PendingDelivery) {
         self.ready = next.ready;
         self.registered = next.registered;
-        self.deferred.extend(next.deferred);
+
         self.ledger.extend(next.edges);
         self.ledger_pressure_events = self
             .ledger_pressure_events
@@ -358,7 +358,7 @@ impl AiRuntime {
         let trace = DecisionTrace {
             brain_hash: brain.hash(),
             limit: 0,
-            events: VecDeque::new(),
+            events: BoundedHistory::new(0),
             stages: Vec::new(),
         };
         let mut rt = Self {
@@ -482,10 +482,11 @@ impl AiRuntime {
         }
         let horizon = previous.map_or(tick, |w| w.max(tick));
         let mut host = checkpoint::HostState::capture(self);
-        let count = host.deferred.partition_point(|e| e.tick <= horizon);
+
         let effects = host
             .deferred
-            .drain(..count)
+            .drain(horizon)
+            .into_iter()
             .filter(|e| previous.is_none_or(|w| e.tick > w))
             .collect();
         let remaining = host.deferred.clone();
@@ -494,26 +495,6 @@ impl AiRuntime {
         self.delivery.deferred = remaining;
         self.publish_lease(lease);
         Ok(effects)
-    }
-    /// Drain settled edges in tick order. The host must keep rollback above its
-    /// irreversible settlement boundary and recapture after draining.
-    pub fn settle(&mut self, settled_tick: Tick) -> Vec<AiEffect> {
-        let previous = self.delivery.settled_watermark;
-        self.delivery.settle_through(settled_tick);
-        // Restored anchors retain their exact branch bytes and digest. Only drain
-        // the prefix once, suppressing effects already settled on another branch.
-        let n = self
-            .delivery
-            .deferred
-            .partition_point(|e| e.tick <= settled_tick);
-        if n != 0 {
-            self.published = None;
-        }
-        self.delivery
-            .deferred
-            .drain(..n)
-            .filter(|e| previous.is_none_or(|w| e.tick > w))
-            .collect()
     }
     pub fn watermarks(&self) -> AiWatermarks {
         let k = &self.kernel;
@@ -616,6 +597,19 @@ impl AiRuntime {
         })?;
         Ok(())
     }
+    /// Backpressure is host-local. Settle older ticks before resuming admission.
+    pub const MAX_DEFERRED_EFFECTS: usize = checkpoint::Deferred::LIMIT;
+    pub fn pending_deferred_effects(&self) -> usize {
+        self.delivery.deferred.len()
+    }
+    pub(crate) fn reserve_delivery(&self, agents: usize) -> Result<(), AiError> {
+        // At most one Enter per live channel can be committed in a tick.
+        let reserve = agents.saturating_mul(usize::from(self.brain.num_channels()));
+        if reserve > Self::MAX_DEFERRED_EFFECTS - self.pending_deferred_effects() {
+            return Err(AiError::DeferredCapacity);
+        }
+        Ok(())
+    }
     /// Run one fixed transition. Failed mandatory admission retains the accepted
     /// prefix in Core and the rejected tail in inputs. Restore a clean anchor
     /// before replaying the original input log after an interrupted transition.
@@ -629,6 +623,7 @@ impl AiRuntime {
             return Err(e.clone());
         }
         let _fp = DeterministicFpGuard::enter();
+        self.reserve_delivery(self.kernel.live_agent_ids().len())?;
         let view = world.read_view();
         // Preflight failures leave the simulation retryable at the same boundary.
         self.reserve_snapshot()?;
@@ -641,6 +636,7 @@ impl AiRuntime {
         }
         let result = self.advance(tick, view, inputs);
         if let Err(e) = &result {
+            self.clear_ready_effects();
             self.fault = Some(e.clone());
         }
         result

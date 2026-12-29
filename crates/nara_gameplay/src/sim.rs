@@ -351,11 +351,19 @@ pub fn plan_tick(
 
 pub fn commit_tick(
     state: &mut GameplayState,
-    plan: TickPlan,
+    mut plan: TickPlan,
 ) -> Result<GameplayTickOutput, GameplayError> {
+    // Only retirement of a contiguous, already published prefix may interleave with a plan.
+    let retired = plan
+        .origin
+        .pending_settled_effects
+        .len()
+        .saturating_sub(state.pending_settled_effects.len());
+    plan.origin.pending_settled_effects.drain(..retired);
     if *state != plan.origin {
         return Err(GameplayError::StaleRevision);
     }
+    plan.next.pending_settled_effects.drain(..retired);
     *state = plan.next;
     Ok(plan.output)
 }
@@ -373,6 +381,26 @@ pub fn step_tick(
 
 #[cfg(feature = "runtime")]
 impl GameplayState {
+    /// Retire fully published ticks. Reapply the host's delivery frontier after a restore.
+    /// If the cumulative record budget fills, publish and retire before retrying the tick.
+    pub fn retire_settled(&mut self, boundary: nara_app::SettlementBoundary) -> usize {
+        let n = self
+            .pending_settled_effects
+            .partition_point(|e| e.sim_tick.0 < boundary.completed_fixed_tick);
+        self.pending_settled_effects.drain(..n);
+        n
+    }
+
+    /// Retire through the last acknowledged key (inclusive), even within a tick.
+    /// The host retains this cursor outside rollback and advances it only on successful publication.
+    pub fn retire_settled_prefix(&mut self, through: (SimTick, ActorKey, u32)) -> usize {
+        let n = self
+            .pending_settled_effects
+            .partition_point(|e| (e.sim_tick, e.actor, e.ordinal) <= through);
+        self.pending_settled_effects.drain(..n);
+        n
+    }
+
     /// Read-only observation of the committed branch. The host owns ECS publication.
     pub fn gameplay_status(&self) -> GameplayStatus {
         crate::observation::project_status(self)

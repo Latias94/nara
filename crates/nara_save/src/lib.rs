@@ -32,7 +32,7 @@ pub use file::FileSaveBackend;
 #[cfg(all(feature = "web-save", target_arch = "wasm32", target_os = "unknown"))]
 pub use indexed_db::IndexedDbSaveBackend;
 pub use manager::{
-    ManagedImportPolicy, ManagedImportRequest, ManagedImportStatus, SaveFailure,
+    ManagedImportPolicy, ManagedImportRequest, ManagedImportStatus, SaveCloseOutcome, SaveFailure,
     SaveLifecycleEvent, SaveManager, SaveManagerConfig, SaveReadiness,
 };
 pub use memory::{MemorySaveBackend, MemorySaveFault};
@@ -60,8 +60,8 @@ pub use wire::{
 pub mod prelude {
     pub use crate::manager::{
         LastWriteWins, ManagedSaveSlot, RegisterSaveSlotError, ReplacedSaveSlot, SaveAppExt,
-        SaveFailure, SaveLifecycleEvent, SaveManager, SaveManagerConfig, SaveMerge,
-        SavePersistence, SavePlugin, SaveReadiness, SaveRequestState, SaveSlotStatus,
+        SaveCloseOutcome, SaveFailure, SaveLifecycleEvent, SaveManager, SaveManagerConfig,
+        SaveMerge, SavePersistence, SavePlugin, SaveReadiness, SaveRequestState, SaveSlotStatus,
         SaveStorageIdentity,
     };
     pub use crate::settings::*;
@@ -237,6 +237,12 @@ pub struct SaveCommitReceipt {
 /// A commit publishes the copies, revision, and receipt together. A successful receipt
 /// acknowledges publication. Dropping an in-flight future need not cancel publication.
 pub trait SaveBackend {
+    /// Native backends can perform the complete operation directly on an I/O worker.
+    #[cfg(any(unix, windows))]
+    fn supports_direct_blocking(&self) -> bool {
+        false
+    }
+
     /// Configure storage reads on this handle before allocating or copying slot data.
     /// Backends with no buffered reads may use the default implementation.
     fn set_limits(&mut self, _limits: SaveLimits) {}
@@ -287,13 +293,13 @@ pub trait SaveBackend {
     /// avoiding re-entering the I/O task pool from blocking callers.
     #[cfg(any(unix, windows))]
     fn load_slot_blocking(&self, key: &SaveSlotKey) -> Result<Option<LoadedSaveSlot>, SaveError> {
-        nara_app::tasks::block_on(self.load_slot(key))
+        wait_for_io(self.load_slot(key))
     }
 
     /// Executes [`Self::commit`] synchronously on the caller's thread when supported.
     #[cfg(any(unix, windows))]
     fn commit_blocking(&self, request: SaveCommitRequest) -> Result<SaveCommitReceipt, SaveError> {
-        nara_app::tasks::block_on(self.commit(request))
+        wait_for_io(self.commit(request))
     }
 
     /// Executes [`Self::inspect_operation`] synchronously on the caller's thread when supported.
@@ -303,7 +309,7 @@ pub trait SaveBackend {
         key: &SaveSlotKey,
         operation_id: SaveOperationId,
     ) -> Result<Option<SaveCommitReceipt>, SaveError> {
-        nara_app::tasks::block_on(self.inspect_operation(key, operation_id))
+        wait_for_io(self.inspect_operation(key, operation_id))
     }
 }
 
@@ -362,6 +368,9 @@ pub enum SaveError {
     OperationAlreadyCommitted(SaveOperationId),
     #[error("managed save slot is busy or has no verified baseline")]
     SlotBusy,
+    #[error("save admission closed")]
+    Closing,
+
     #[error("save transaction aborted")]
     Aborted,
     #[error("save storage quota exceeded")]
@@ -455,3 +464,13 @@ fn is_portable_id(value: &str, punctuation: &[u8]) -> bool {
 mod memory_tests;
 #[cfg(all(test, any(unix, windows)))]
 mod tests;
+
+// Bevy scopes also drive the global executor on the waiting thread. An async-only
+// backend may itself submit to io_pool even when all of its workers are flushing.
+#[cfg(any(unix, windows))]
+fn wait_for_io<T: Send + 'static>(future: impl Future<Output = T> + Send) -> T {
+    nara_app::tasks::io_pool()
+        .scope(|scope| scope.spawn_on_scope(future))
+        .pop()
+        .expect("one scoped save operation")
+}

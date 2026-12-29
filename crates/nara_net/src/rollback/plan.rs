@@ -61,6 +61,7 @@ impl RollbackPlan {
     pub fn audit(&self, app: &App) -> RollbackPlanAudit {
         let plugins = app.rollback_compatibility_report();
         let mut audit = RollbackPlanAudit {
+            app_admitted: app.rollback_admission().admitted,
             unknown_plugins: plugins.unknown_plugins().collect(),
             incompatible_plugins: plugins.incompatible_plugins().collect(),
             checkpointable_plugins: plugins.checkpointable_plugins().collect(),
@@ -98,6 +99,8 @@ pub(super) fn requirements(
 /// Snapshot of declared plugin contracts and uncovered live resource requirements.
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
 pub struct RollbackPlanAudit {
+    /// Actual bare fixed-timeline admission at inspection time, including taint and registration.
+    pub app_admitted: bool,
     pub unknown_plugins: Vec<PluginId>,
     pub incompatible_plugins: Vec<(PluginId, &'static str)>,
     pub checkpointable_plugins: Vec<PluginId>,
@@ -114,6 +117,12 @@ impl RollbackPlanAudit {
         !self.incompatible_plugins.is_empty()
     }
 
+    /// Whether the bare App admitted rollback when inspected. Runner-owned hooks and
+    /// portable coverage are assessed separately by RollbackWorldRunner::coverage_audit.
+    pub fn has_app_coverage(&self) -> bool {
+        self.app_admitted
+    }
+
     /// Runner readiness includes driver-owned state such as fixed input.
     /// Use App::rollback_admission for bare timeline restore.
     pub fn is_ready(&self) -> bool {
@@ -126,7 +135,12 @@ impl RollbackPlanAudit {
 
 impl fmt::Display for RollbackPlanAudit {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        writeln!(f, "Rollback ready = {}", self.is_ready())?;
+        writeln!(
+            f,
+            "Runner ready = {}, bare App admitted = {}",
+            self.is_ready(),
+            self.has_app_coverage()
+        )?;
         for (id, reason) in &self.incompatible_plugins {
             writeln!(f, "{id} incompatible ({reason})")?;
         }

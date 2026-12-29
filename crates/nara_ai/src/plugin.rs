@@ -1,8 +1,9 @@
 use crate::*;
 use nara_app::{
-    App, CoreStage, FixedBytes, FixedCheckpoint, FixedCheckpointError, FixedComponentRestore,
-    FixedDigestError, FixedRestoreGeneration, FixedRestorePhase, FixedSimSet, FixedTime, Plugin,
-    PluginCategory, PluginDeclaration, PluginError, PluginId, RollbackCompatibility,
+    App, CoreStage, FixedBytes, FixedCapturedResource, FixedCheckpoint, FixedCheckpointError,
+    FixedDigestError, FixedResourceCheckpoint, FixedRestoreGeneration, FixedRestorePhase,
+    FixedSimSet, FixedTime, Plugin, PluginCategory, PluginDeclaration, PluginError, PluginId,
+    RollbackCompatibility,
 };
 use nara_ecs::{BevyError, Entity, IntoScheduleConfigs, Query, Res, ResMut, SystemSet, World};
 
@@ -67,6 +68,7 @@ impl Plugin for AiPlugin {
         #[cfg(feature = "debug-draw")]
         app.init_resource::<nara_render_frame::AiOverlaySnapshot>()?;
         app.register_fixed_checkpoint_for_plugin::<AiAgent>(AI_PLUGIN_ID)?;
+        app.register_plugin_resource_checkpoint::<AiRuntime>(AI_PLUGIN_ID)?;
         Ok(())
     }
     #[cfg(feature = "debug-draw")]
@@ -104,13 +106,14 @@ fn fixed(
     }
     let digest = rt.published.as_ref().map_or_else(
         || source.summary(None, Some(0)).summary.digest,
-        |p| p.digest(),
+        |p| p.snapshot_digest(),
     );
     let _fp = verim::fp_guard::DeterministicFpGuard::enter();
     let result = (|| {
         if let Some(e) = rt.fault() {
             return Err(e.clone());
         }
+        rt.reserve_delivery(agents.iter().len())?;
         rt.reserve_snapshot()?;
         rt.sync_agents(agents.iter().copied())?;
         // Only the ECS bridge owns the despawn race. Direct admission stays strict.
@@ -132,7 +135,9 @@ fn fixed(
                     *overlay = Default::default();
                 }
             }
-            rt.fault = Some(e.clone());
+            if e != AiError::DeferredCapacity {
+                rt.fault = Some(e.clone());
+            }
             // Bevy defaults From<Error> to Panic. GuardedSystem records Error severity.
             return Err(BevyError::error(e));
         }
@@ -150,82 +155,48 @@ impl FixedCheckpoint for AiAgent {
     fn same_fixed_state(&self, other: &Self) -> bool {
         self == other
     }
-    fn encode_shared(world: &World, out: &mut FixedBytes<'_>) {
-        let rt = world.get_resource::<AiRuntime>();
-        out.flag(rt.is_some());
-        if let Some(rt) = rt {
-            match rt.checkpoint() {
-                Ok(lease) => out.bytes(&lease.simulation_digest()),
-                Err(e) => out.fail(FixedDigestError::Encoding(Box::new(e))),
-            }
+}
+impl FixedResourceCheckpoint for AiRuntime {
+    const KEY: &'static str = "nara.ai.runtime.v1";
+    fn encode(&self, _: &World, out: &mut FixedBytes<'_>) {
+        match self.checkpoint() {
+            Ok(lease) => out.bytes(&lease.simulation_digest()),
+            Err(e) => out.fail(FixedDigestError::Encoding(Box::new(e))),
         }
     }
-    fn capture_related_restore(world: &World, _: &[Entity]) -> FixedComponentRestore {
-        // This infallible trait hook has no error channel. App uses try_capture_components.
-        match capture_runtime(world) {
-            Ok(saved) => restore_runtime(saved),
-            Err(_) => Box::new(|_, _, _| Err(mismatch())),
-        }
-    }
-    fn try_capture_components(
-        world: &World,
-        owners: &[Entity],
-    ) -> Result<nara_app::FixedCapturedComponents, FixedCheckpointError> {
-        let saved = capture_runtime(world)?;
-        let related = restore_runtime(saved.clone());
-        Ok(nara_app::FixedCapturedComponents {
+    fn capture(&self, _: &World) -> Result<FixedCapturedResource, FixedCheckpointError> {
+        let saved = self
+            .checkpoint()
+            .map_err(|_| FixedCheckpointError::ResourceCaptureFailed {
+                resource: Self::KEY,
+                reason: "AI runtime faulted or unpublished",
+            })?;
+        let check = saved.clone();
+        let mismatch = FixedCheckpointError::ResourceRestoreMismatch {
+            resource: Self::KEY,
+            reason: "missing or incompatible AI runtime",
+        };
+        Ok(FixedCapturedResource {
             preflight: Some(Box::new(move |world| {
-                match (&saved, world.get_resource::<AiRuntime>()) {
-                    (Some(lease), Some(rt)) => rt.can_restore(lease).map_err(|_| mismatch()),
-                    (None, None) => Ok(()),
-                    _ => Err(mismatch()),
-                }
+                world
+                    .get_resource::<Self>()
+                    .ok_or(mismatch)?
+                    .can_restore(&check)
+                    .map_err(|_| mismatch)
             })),
-            restore: nara_app::capture_fixed_components_with_related::<Self>(
-                world, owners, related,
-            ),
+            restore: Box::new(move |world, phase| {
+                if phase == FixedRestorePhase::Write {
+                    world
+                        .get_resource_mut::<Self>()
+                        .ok_or(mismatch)?
+                        .restore(&saved)
+                        .map_err(|_| mismatch)?;
+                    invalidate_projections(world);
+                }
+                Ok(())
+            }),
         })
     }
-}
-
-type SavedRuntime = Option<std::sync::Arc<AiSnapshotLease>>;
-fn mismatch() -> FixedCheckpointError {
-    FixedCheckpointError::ComponentRestoreMismatch {
-        entity: Entity::PLACEHOLDER,
-        component: AiAgent::KEY,
-    }
-}
-fn capture_runtime(world: &World) -> Result<SavedRuntime, FixedCheckpointError> {
-    world
-        .get_resource::<AiRuntime>()
-        .map(|rt| {
-            if rt.fault().is_some() {
-                return Err(FixedCheckpointError::CaptureFailed {
-                    component: AiAgent::KEY,
-                    reason: "AI runtime faulted",
-                });
-            }
-            rt.checkpoint()
-                .map_err(|_| FixedCheckpointError::CaptureFailed {
-                    component: AiAgent::KEY,
-                    reason: "AI runtime has no published checkpoint",
-                })
-        })
-        .transpose()
-}
-fn restore_runtime(saved: SavedRuntime) -> FixedComponentRestore {
-    Box::new(move |world, phase, _| {
-        if phase != FixedRestorePhase::Write {
-            return Ok(());
-        }
-        match (&saved, world.get_resource_mut::<AiRuntime>()) {
-            (Some(lease), Some(mut rt)) => rt.restore(lease).map_err(|_| mismatch())?,
-            (None, None) => {}
-            _ => return Err(mismatch()),
-        }
-        invalidate_projections(world);
-        Ok(())
-    })
 }
 
 pub(crate) fn invalidate_projections(world: &mut World) {

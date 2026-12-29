@@ -67,7 +67,7 @@ fn loader_is_conditional_and_order_independent() {
 #[cfg(feature = "rollback")]
 mod rollback_tests {
     use super::*;
-    use nara_app::{FixedBytes, FixedCheckpoint};
+    use nara_app::{FixedBytes, FixedResourceCheckpoint};
     fn branch() -> GameplayState {
         let mut state = sample_gameplay_state();
         let target = GameplayEntityKey::Spawned {
@@ -223,7 +223,16 @@ mod rollback_tests {
         replay.pending_settled_effects.remove(0);
         replay.pending_settled_effects[0].payload.push(42);
         app.insert_resource(replay.clone()).unwrap();
-        assert_ne!(expected, fixed(&app));
+        assert_eq!(expected, fixed(&app));
+        let catalog = sample_catalog_asset();
+        assert_ne!(
+            export_portable(&state, &catalog).unwrap(),
+            export_portable(&replay, &catalog).unwrap()
+        );
+        assert_eq!(
+            simulation_digest(&state, &catalog).unwrap(),
+            simulation_digest(&replay, &catalog).unwrap()
+        );
         let rescue = app.capture_fixed_timeline().unwrap();
         app.insert_resource(sample_gameplay_state()).unwrap();
         for (snapshot, original) in [
@@ -239,7 +248,7 @@ mod rollback_tests {
             );
         }
         assert_eq!(fixed(&app), expected);
-        assert_eq!(GameplayCheckpointHook::KEY, "nara.gameplay.state.v1");
+        assert_eq!(GameplayState::KEY, "nara.gameplay.state.v1");
     }
     #[test]
     fn mismatch_fails_before_write_and_bad_actor_keys_fail_capture() {
