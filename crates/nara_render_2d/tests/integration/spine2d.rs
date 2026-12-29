@@ -20,7 +20,7 @@ use std::{path::PathBuf, time::Duration};
 const W: u32 = 800;
 const H: u32 = 448;
 const CLEAR: Color = Color::rgb(0.009, 0.016, 0.038);
-const ATLAS: &str = "foil.png\nsize: 1,1\nfoil\nbounds: 0,0,1,1\n\nink.png\nsize: 1,1\npma: true\nink\nbounds: 0,0,1,1\n";
+const ATLAS: &str = "foil.png\nsize: 1,1\nfoil\nbounds: 0,0,1,1\n\nink.png\nsize: 4,1\npma: true\nink\nbounds: 0,0,4,1\n";
 const EXPORT: &str = r#"{
  "skeleton":{"spine":"4.3.00"},
  "bones":[{"name":"root"},{"name":"head","parent":"root"},{"name":"beacon","parent":"head","x":38,"y":106}],
@@ -39,7 +39,7 @@ const EXPORT: &str = r#"{
   {"name":"shell","bone":"head","attachment":"foil","color":"5fe6d6ff"},
   {"name":"rim","bone":"head","attachment":"foil","color":"c6fff0ff"},
   {"name":"chin","bone":"head","attachment":"foil","color":"2d9ba7ff"},
-  {"name":"glass","bone":"head","attachment":"ink","dark":"26356a","color":"ffffffcc"},
+  {"name":"glass","bone":"head","attachment":"ink","dark":"26356a","color":"825de0cc"},
   {"name":"left","bone":"head","attachment":"foil","color":"adfffaff"},
   {"name":"right","bone":"head","attachment":"foil","color":"adfffaff"},
   {"name":"stripe","bone":"head","attachment":"foil","color":"ffd77cff"},
@@ -121,14 +121,17 @@ fn scene() -> (App, RenderImagePacket) {
             .unwrap()
             .with_clear_color(CLEAR),
     );
-    let pages = [[255; 4], [0, 0, 0, 192]].map(|pixel| {
+    // Two constant bands leave room for bilinear filtering at each probe.
+    let black = [0, 0, 0, 192];
+    let violet = [144, 48, 120, 192];
+    let pages = [vec![255; 4], [black, black, violet, violet].concat()].map(|pixels| {
         add_asset(
             world,
             ImageAsset::new(
-                ImageExtent::new(1, 1),
+                ImageExtent::new((pixels.len() / 4) as u32, 1),
                 ImageFormat::Rgba8,
                 ImageColorSpace::Linear,
-                pixel.to_vec(),
+                pixels,
             )
             .unwrap(),
         )
@@ -213,19 +216,26 @@ fn verify(pixels: &[u8], frame: i32) {
         check(38, 120 + y, CLEAR);
         check(-112 - 2 * frame + 3, -43, Color::from_hex(0xfd8258));
         check(-112 - 2 * frame - 3, -43, CLEAR);
-        // Black PMA texel, dark tint at partial light and texture opacity.
+        // Work in straight linear RGB independently of the shader's PMA math.
+        // The black band isolates dark tint, the colored band exercises both.
+        let light = Color::from_hex(0x825de0);
         let dark = Color::from_hex(0x26356a);
         let a = 192. / 255. * 0.8;
-        let over = |s: f32, d: f32| s * a + d * (1. - a);
-        check(
-            8,
-            5 + y,
-            Color::rgb(
-                over(dark.r, shell.r),
-                over(dark.g, shell.g),
-                over(dark.b, shell.b),
-            ),
-        );
+        for (x, [r, g, b]) in [(-28, [0.; 3]), (46, [0.75, 0.25, 0.625])] {
+            let over = |texel: f32, light: f32, dark: f32, dst: f32| {
+                let tint = dark + texel * (light - dark);
+                tint * a + dst * (1. - a)
+            };
+            check(
+                x,
+                5 + y,
+                Color::rgb(
+                    over(r, light.r, dark.r, shell.r),
+                    over(g, light.g, dark.g, shell.g),
+                    over(b, light.b, dark.b, shell.b),
+                ),
+            );
+        }
         let base = Color::from_hex(0x48709a);
         let tint = Color::from_hex(0xf67842);
         let alpha = 160. / 255.;
@@ -289,8 +299,13 @@ fn spine2d_showcase() {
         {
             let dir = PathBuf::from(dir);
             std::fs::create_dir_all(&dir).unwrap();
+            let filename = if info.backend == wgpu::Backend::Dx12 {
+                "spine2d_showcase_dx12.png"
+            } else {
+                "spine2d_showcase.png"
+            };
             runner
-                .write_primary_png(&output, dir.join("spine2d_showcase.png"))
+                .write_primary_png(&output, dir.join(filename))
                 .unwrap();
         }
     }

@@ -48,7 +48,7 @@ fn budgets_precede_page_resolution() {
         assert!(
             matches!(
                 err,
-                SpineError::Runtime(spine2d::Error::LimitExceeded { .. })
+                SpineAssetError::Runtime(spine2d::Error::LimitExceeded { .. })
             ),
             "{i}: {err}"
         );
@@ -80,6 +80,136 @@ fn synchronous_and_timeline_dispatch_survive_a_bad_command() {
     // The zero-duration empty entry completes on its first apply, even at dt=0.
     assert_ne!(log[5].entry, log[8].entry);
     assert_eq!(log[7].entry, log[8].entry);
+}
+
+#[test]
+fn delays_reject_nonfinite_values_and_preserve_auto_chaining() {
+    for empty in [false, true] {
+        let add = |delay| {
+            if empty {
+                SpineCommand::AddEmpty {
+                    track: 0,
+                    mix: 0.125,
+                    delay,
+                }
+            } else {
+                SpineCommand::Add {
+                    track: 0,
+                    animation: "strike".into(),
+                    looped: false,
+                    delay,
+                }
+            }
+        };
+        for delay in [f32::INFINITY, f32::NEG_INFINITY, f32::NAN] {
+            let mut p = player();
+            p.set_animation(0, "strike", false);
+            p.queue(add(delay));
+            p.queue(add(-0.25));
+            let mut log = Vec::new();
+            assert!(matches!(p.step(0., |e| log.push(e.event)),
+                Err(SpineError::InvalidDelay(d)) if d.to_bits() == delay.to_bits()));
+            assert!(matches!(log.as_slice(), [Start]));
+            let first = p.state().track(0).unwrap();
+            assert!(first.next(p.state()).is_none());
+            p.step(0., |e| log.push(e.event)).unwrap();
+            let next = first.next(p.state()).unwrap();
+            near(
+                next.entry(p.state()).unwrap().delay(),
+                if empty { 0.625 } else { 0.75 },
+            );
+            p.step(0.8, |_| {}).unwrap();
+            p.step(0.01, |_| {}).unwrap();
+            assert_eq!(p.state().track(0), Some(next));
+        }
+    }
+}
+
+#[test]
+fn removing_player_restores_only_its_own_publication() {
+    let mut app = App::new();
+    app.add_plugins(Spine2dPlugin).unwrap();
+    let world = app.world_mut().unwrap();
+    let auto = world.spawn(player()).id();
+    let mut host = DynamicMesh2d::default();
+    SpineRenderScratch::default()
+        .sync(&player(), &mut host)
+        .unwrap();
+    let original = host.snapshot();
+    let explicit = world.spawn((player(), host.clone())).id();
+    let replaced = world.spawn(player()).id();
+    app.update_with_delta(Duration::from_millis(40)).unwrap();
+    let world = app.world_mut().unwrap();
+    assert!(!world.get::<DynamicMesh2d>(auto).unwrap().draws.is_empty());
+    assert!(!Arc::ptr_eq(
+        &world.get::<DynamicMesh2d>(explicit).unwrap().snapshot(),
+        &original
+    ));
+    world.entity_mut(replaced).insert(host);
+    for id in [auto, explicit, replaced] {
+        world.entity_mut(id).remove::<SpinePlayer>();
+    }
+    let cleared = world.get::<DynamicMesh2d>(auto).unwrap();
+    assert!(cleared.draws.is_empty() && cleared.vertices.is_empty() && cleared.bounds.is_none());
+    for id in [explicit, replaced] {
+        assert!(Arc::ptr_eq(
+            &world.get::<DynamicMesh2d>(id).unwrap().snapshot(),
+            &original
+        ));
+    }
+}
+
+#[test]
+fn missing_mesh_keeps_simulating_and_recovers_on_reinsertion() {
+    use nara_ecs::Messages;
+    let mut app = App::new();
+    app.add_plugins(Spine2dPlugin).unwrap();
+    let mut p = player();
+    p.clock = SimClock::Virtual;
+    let socket = SpineBoneSocket2d::new(p.asset(), "tip").unwrap();
+    let id = app.world_mut().unwrap().spawn(p).id();
+    app.update_with_delta(Duration::from_millis(10)).unwrap();
+    let world = app.world_mut().unwrap();
+    world.entity_mut(id).remove::<DynamicMesh2d>();
+    world
+        .get_mut::<SpinePlayer>(id)
+        .unwrap()
+        .set_animation(0, "strike", false);
+    let mut events = world.resource::<Messages<SpineEvent>>().get_cursor();
+    let mut errors = world.resource::<Messages<SpineFailure>>().get_cursor();
+    let mut log = Vec::new();
+    for _ in 0..3 {
+        app.update_with_delta(Duration::from_millis(100)).unwrap();
+        let world = app.world();
+        log.extend(
+            events
+                .read(world.resource())
+                .map(|e| e.record.event.clone()),
+        );
+        let failure = errors.read(world.resource()).next().unwrap();
+        assert_eq!(failure.entity, id);
+        assert!(matches!(failure.error, SpineError::MissingMesh));
+    }
+    assert!(matches!(log.as_slice(), [Start, Event(hit)] if hit.data().name() == "hit"));
+    let p = app.world().get::<SpinePlayer>(id).unwrap();
+    near(p.skeleton().time(), 0.31);
+    near(socket.local(p).unwrap().translation.x, 8.4);
+    app.world_mut()
+        .unwrap()
+        .entity_mut(id)
+        .insert(DynamicMesh2d::default());
+    app.update_with_delta(Duration::from_millis(100)).unwrap();
+    assert_eq!(errors.read(app.world().resource()).count(), 0);
+    let mut expected = DynamicMesh2d::default();
+    let p = app.world().get::<SpinePlayer>(id).unwrap();
+    near(socket.local(p).unwrap().translation.x, 9.2);
+    SpineRenderScratch::default()
+        .sync(p, &mut expected)
+        .unwrap();
+    assert_eq!(
+        app.world().get::<DynamicMesh2d>(id).unwrap().snapshot(),
+        expected.snapshot()
+    );
 }
 
 #[test]
@@ -144,6 +274,7 @@ fn normal_map_is_bound_only_to_its_page() {
         let lit = i % 2 == 1;
         assert_eq!(d.lit, lit);
         assert_eq!(d.normal_texture.as_ref(), lit.then_some(&normal));
+        assert_eq!(d.normal_uv_bounds, [0., 0., 1., 1.]);
     }
 }
 #[test]

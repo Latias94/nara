@@ -39,7 +39,10 @@ fn page_identity_and_missing_binding() {
         LoadLimits::default(),
         |p| (p.index == 0).then(texture),
     );
-    assert!(matches!(bad, Err(SpineError::MissingPage { index: 1, .. })));
+    assert!(matches!(
+        bad,
+        Err(SpineAssetError::MissingPage { index: 1, .. })
+    ));
 }
 #[test]
 fn socket_reflection_and_degenerate_axes() {
@@ -78,25 +81,100 @@ fn clock_domains_drive_distinct_schedules() {
     }
 }
 
-#[cfg(feature = "binary")]
 #[test]
-fn binary_translation_matches_export() {
+fn mid_frame_clock_changes_apply_on_the_next_frame() {
+    use nara_app::CoreStage;
+    use nara_ecs::{IntoScheduleConfigs, Local, Query};
+
+    fn switch_once(mut switched: Local<bool>, mut players: Query<&mut SpinePlayer>) {
+        if !*switched {
+            for mut player in &mut players {
+                player.clock = match player.clock {
+                    SimClock::Fixed => SimClock::Virtual,
+                    _ => SimClock::Fixed,
+                };
+            }
+            *switched = true;
+        }
+    }
+    for (millis, ticks) in [(32, 3), (2, 0)] {
+        let mut app = App::new();
+        app.add_plugins(Spine2dPlugin).unwrap();
+        if ticks == 0 {
+            app.add_systems(CoreStage::Update, switch_once.before(SpineUpdateSet))
+                .unwrap();
+        } else {
+            app.add_systems(CoreStage::FixedUpdate, switch_once.after(SpineUpdateSet))
+                .unwrap();
+        }
+        let world = app.world_mut().unwrap();
+        world
+            .resource_mut::<FixedTime>()
+            .set_timestep(Duration::from_millis(10))
+            .unwrap();
+        let ids = [SimClock::Fixed, SimClock::Virtual]
+            .map(|clock| world.spawn(SpinePlayer::new(empty(), clock)).id());
+        let check = |app: &App, times: [f32; 2], revisions: [u64; 2]| {
+            for ((id, time), revision) in ids.into_iter().zip(times).zip(revisions) {
+                near(
+                    app.world()
+                        .get::<SpinePlayer>(id)
+                        .unwrap()
+                        .skeleton()
+                        .time(),
+                    time,
+                );
+                assert_eq!(
+                    app.world().get::<DynamicMesh2d>(id).unwrap().revision,
+                    revision
+                );
+            }
+        };
+        let fixed = ticks as f32 * 0.01;
+        let scaled = millis as f32 * 0.001;
+        app.update_with_delta(Duration::from_millis(millis))
+            .unwrap();
+        check(&app, [fixed, scaled], [ticks, 1]);
+        app.update_with_delta(Duration::from_millis(21)).unwrap();
+        check(&app, [fixed + 0.021, scaled + 0.020], [ticks + 1, 3]);
+    }
+}
+
+#[cfg(feature = "binary")]
+fn binary_export() -> Vec<u8> {
     // All counts fit single-byte varints. No external export or encoder needed.
     let mut bytes = vec![0; 8];
     bytes.extend(b"\x074.3.00");
     let floats =
         |out: &mut Vec<u8>, values: &[f32]| out.extend(values.iter().flat_map(|x| x.to_be_bytes()));
     floats(&mut bytes, &[0., 0., 0., 0., 100.]);
-    bytes.extend([0, 0, 1]); // essential only, empty string table, one root
+    bytes.extend(b"\x00\x01\x04ink\x01"); // essential only, one string, one root
     bytes.extend(b"\x05root");
     floats(&mut bytes, &[0., 0., 0., 1., 1., 0., 0.]);
     bytes.extend([0; 6]); // inherit, length, skinRequired
-    bytes.extend([0; 5]); // slots, constraints, default skin, skins, events
+    bytes.extend(b"\x01\x05face\x00"); // one slot on root
+    bytes.extend([255; 8]); // white, no dark tint
+    bytes.extend([1, 0, 0]); // ink, normal blend, no constraints
+    bytes.extend([1, 0, 1, 1, 2, 3, 3]); // default skin, mesh, hull and vertex counts
+    floats(&mut bytes, &[0., 0., 4., 0., 0., 4.]);
+    floats(&mut bytes, &[0., 0., 1., 0., 0., 1.]);
+    bytes.extend([0, 1, 2, 0]); // triangle, no timeline slots
+    bytes.extend(b"\x01\x04alt\x00\x00"); // named skin, no bones or constraints
+    bytes.extend([1, 0, 1, 1, 0]); // region in the same slot
+    floats(&mut bytes, &[0., 0., 1., 1., 4., 4.]);
+    bytes.push(0); // events
     bytes.extend(b"\x01\x06slide");
     bytes.extend([1, 0, 1, 0, 1, 2, 2, 0]); // one translateX with two keys
     floats(&mut bytes, &[0., 0., 1., 8.]);
     bytes.push(0); // linear
     bytes.extend([0; 9]); // constraints, attachments, draw orders, events
+    bytes
+}
+
+#[cfg(feature = "binary")]
+#[test]
+fn binary_translation_matches_export() {
+    let bytes = binary_export();
     let load =
         |input: &[u8], limits| SpineAsset::from_binary(input, ATLAS, limits, |_| Some(texture()));
     assert!(matches!(
@@ -107,7 +185,9 @@ fn binary_translation_matches_export() {
                 ..Default::default()
             }
         ),
-        Err(SpineError::Runtime(spine2d::Error::LimitExceeded { .. }))
+        Err(SpineAssetError::Runtime(
+            spine2d::Error::LimitExceeded { .. }
+        ))
     ));
     assert!(load(&bytes[..bytes.len() - 1], LoadLimits::default()).is_err());
     let asset = load(&bytes, LoadLimits::default()).unwrap();
@@ -140,3 +220,6 @@ fn binary_translation_matches_export() {
 
 #[cfg(feature = "json")]
 mod json;
+
+#[cfg(any(feature = "json", feature = "binary"))]
+mod admission;
