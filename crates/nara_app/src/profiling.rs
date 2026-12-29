@@ -142,17 +142,25 @@ pub struct BudgetViolation {
 }
 
 impl RuntimeBudgetSnapshot {
-    /// Counts spawned entities and all registered archetypes, including empty archetypes.
+    /// Counts spawned non-resource entities and non-resource archetypes, including empty
+    /// archetypes. Bevy ECS stores resources as internal entities marked with `IS_RESOURCE`;
+    /// excluding them keeps game entity and archetype budgets independent of internal engine
+    /// resources.
     pub fn from_world(world: &World, frame_index: u64, cpu_frame_ms: f64) -> Self {
-        let archetypes = world.archetypes();
+        let mut entity_count = 0_u64;
+        let mut archetype_count = 0_u64;
+        for archetype in world.archetypes().iter() {
+            if archetype.contains(nara_ecs::bevy_ecs::resource::IS_RESOURCE) {
+                continue;
+            }
+            entity_count += u64::from(archetype.len());
+            archetype_count += 1;
+        }
         Self {
             frame_index,
             cpu_frame_ms,
-            entity_count: archetypes
-                .iter()
-                .map(|archetype| u64::from(archetype.len()))
-                .sum(),
-            archetype_count: archetypes.len() as u64,
+            entity_count,
+            archetype_count,
             ..Self::default()
         }
     }

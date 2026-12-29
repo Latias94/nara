@@ -27,7 +27,6 @@ pub enum DataTableAssetLoaderError {
     #[cfg(feature = "authoring")]
     #[error(transparent)]
     Source(#[from] super::DataTableSourceError),
-    #[cfg(not(feature = "authoring"))]
     #[error("loading source data tables requires the 'authoring' feature")]
     SourceDisabled,
 }

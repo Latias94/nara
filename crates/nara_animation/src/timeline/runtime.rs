@@ -49,7 +49,6 @@ pub enum TimelineLoaderError {
     #[cfg(feature = "authoring")]
     #[error(transparent)]
     Source(#[from] super::TimelineSourceError),
-    #[cfg(not(feature = "authoring"))]
     #[error("loading source timelines requires the 'authoring' feature")]
     SourceDisabled,
 }

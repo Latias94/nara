@@ -235,7 +235,6 @@ pub enum ImageAssetLoaderError {
     #[cfg(not(feature = "cooked-portable"))]
     #[error("loading NIMG images requires the 'cooked-portable' or 'cooked' feature")]
     CookedDisabled,
-    #[cfg(not(feature = "image-import"))]
     #[error("loading source raster images requires the 'image-import' feature")]
     SourceDisabled,
     #[cfg(feature = "cooked-portable")]

@@ -224,7 +224,6 @@ impl AssetLoader for AnimationGraphAssetLoader {
 #[derive(Debug, thiserror::Error)]
 #[non_exhaustive]
 pub enum AnimationGraphLoaderError {
-    #[cfg(not(feature = "cook"))]
     #[error("loading source animation graphs requires the 'cook' feature")]
     SourceDisabled,
     #[cfg(feature = "cook")]

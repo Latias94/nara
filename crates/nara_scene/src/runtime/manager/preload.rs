@@ -188,9 +188,10 @@ impl SceneManager {
         Ok(instance)
     }
 
-    /// Queues an additive region-backed scene instance with an immutable 3D [`RegionId`] and
-    /// monotonic instance generation, participating in off-world budgeted preparation, pre-`Ready`
-    /// ledger restoration, lifecycle events, and [`crate::SceneActivationGate`].
+    /// Queues an additive region-backed scene instance with an immutable 3D
+    /// [`nara_scene_data::RegionId`] and monotonic instance generation, participating in
+    /// off-world budgeted preparation, pre-`Ready` ledger restoration, lifecycle events, and
+    /// [`crate::SceneActivationGate`].
     pub fn load_region_scene(&mut self, region: nara_scene_data::RegionId) -> SceneInstanceId {
         if let Some(&existing) = self.region_instances.get(&region) {
             return existing;

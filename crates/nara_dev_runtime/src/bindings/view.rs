@@ -43,6 +43,7 @@ pub(super) fn response(
 pub(super) fn entities(w: &World) -> impl Iterator<Item = nara_ecs::Entity> + '_ {
     w.archetypes()
         .iter()
+        .filter(|a| !a.contains(nara_ecs::bevy_ecs::resource::IS_RESOURCE))
         .flat_map(|a| a.entities().iter().map(|e| e.id()))
 }
 #[cfg(any(
