@@ -1,11 +1,7 @@
 //! CPU-only shader validation, reload status, and optional WESL authoring.
 
-#[cfg(all(
-    feature = "authoring",
-    feature = "material",
-    feature = "shader-wesl",
-    any(unix, windows)
-))]
+mod compute;
+#[cfg(all(feature = "authoring", feature = "shader-wesl", any(unix, windows)))]
 mod import;
 #[cfg(feature = "material")]
 mod post_process;
@@ -21,14 +17,22 @@ pub use nara_shader_build::{MAX_SHADER_SOURCE_BYTES, uniformity, wgsl};
 #[cfg(not(feature = "shader-reflect"))]
 pub const MAX_SHADER_SOURCE_BYTES: usize = 1024 * 1024;
 
+#[cfg(feature = "runtime")]
+pub use self::compute::ComputeShaderLoader;
+pub use self::compute::{
+    ComputeShaderAsset, ComputeShaderBinding, ComputeShaderBindingKind, ComputeShaderEntry,
+    ComputeShaderError, ComputeShaderStorageAccess,
+};
 #[cfg(all(
     feature = "authoring",
     feature = "material",
     feature = "shader-wesl",
     any(unix, windows)
 ))]
+pub use self::import::register_post_process_wesl_importer;
+#[cfg(all(feature = "authoring", feature = "shader-wesl", any(unix, windows)))]
 pub use self::import::{
-    lower_project_wesl, lower_project_wesl_with, register_post_process_wesl_importer,
+    lower_project_wesl, lower_project_wesl_with, register_compute_wesl_importer,
 };
 #[cfg(all(feature = "material", feature = "runtime"))]
 pub use self::post_process::PostProcessShaderLoader;
@@ -43,8 +47,9 @@ pub use self::post_process::{
 pub use self::reload::ShaderAssetFailure;
 #[cfg(feature = "shader-wesl")]
 pub use self::wesl::{
-    LoweredWesl, WeslError, WeslSource, compile_wesl, lower_wesl, lower_wesl_modules,
-    validate_shader_wgsl, wesl_library_fingerprint, wesl_library_fingerprint_with,
+    LoweredWesl, WeslError, WeslSource, compile_compute_wesl, compile_compute_wesl_modules,
+    compile_wesl, lower_wesl, lower_wesl_modules, validate_shader_wgsl, wesl_library_fingerprint,
+    wesl_library_fingerprint_with,
 };
 #[cfg(all(feature = "material", feature = "shader-wesl"))]
 pub use self::wesl::{compile_post_process_wesl, compile_post_process_wesl_modules};

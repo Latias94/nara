@@ -5,18 +5,19 @@ use nara_asset::{
     SHADER_2D_EXTENSIONS, SHADER_2D_IMPORTER,
 };
 use nara_render_core::shader::{
-    lower_project_wesl, register_post_process_wesl_importer, wesl_library_fingerprint,
+    lower_project_wesl, register_compute_wesl_importer, register_post_process_wesl_importer,
+    wesl_library_fingerprint,
 };
 
 use super::Shader2dAsset;
 
-/// Registers the `.2d.wesl` sprite hook and full post-process shader importers.
-/// Imported modules are scoped to the asset root and the products contain plain WGSL.
+/// Registers the sprite hook, post-process and compute shader importers atomically.
 /// Sidecar settings may be `()` or a record such as `(features: {"FLAG": true})`.
 pub fn register_wesl_importers(importers: &mut ImporterRegistry) -> Result<(), ImportError> {
     let mut staged = importers.clone();
     staged.register(Shader2dImporter)?;
     register_post_process_wesl_importer(&mut staged)?;
+    register_compute_wesl_importer(&mut staged)?;
     *importers = staged;
     Ok(())
 }
