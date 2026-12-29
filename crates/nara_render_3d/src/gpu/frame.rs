@@ -18,7 +18,7 @@ use crate::render_feature::ShadowProjection;
 
 use super::{
     batch::ViewDraws,
-    clusters::{ClusterGrid, ClusterLists},
+    clusters::{ClusterGrid, ClusterInput, ClusterLists, GpuClusterLists},
     fog::froxel_lut_entry,
     ibl::{IblBindings, IblRenderer, ProbeBinding},
     lighting::{LightData, ViewLights},
@@ -165,6 +165,7 @@ pub(super) const SURFACE_VIEW_BINDING: u32 = 22;
 
 #[derive(Clone)]
 struct LightBindings {
+    gpu_clusters: Option<GpuClusterLists>,
     data: Binding,
     tiles: Binding,
     atlas: Option<(AtlasLayout, Range<usize>)>,
@@ -262,6 +263,7 @@ impl FrameData {
 
         let shared_atlas = view_draws.shared_atlas_owner(scene);
 
+        let mut gpu_clusters = Vec::new();
         let mut lighting_cache = HashMap::new();
         let mut shadow_views = Vec::new();
         let mut irradiance_grids = Vec::new();
@@ -379,8 +381,26 @@ impl FrameData {
             {
                 let grid = ClusterGrid::new(camera, view.viewport, jitter);
                 data.cluster = grid.view;
+                let use_gpu = cluster_lists.plan_gpu(
+                    context.gpu_context(),
+                    local_lights.len(),
+                    || probes.clone().count(),
+                    scratch.planned.len(),
+                );
+                let mut prefix = 0;
+                if use_gpu {
+                    let input = ClusterInput::new(
+                        camera,
+                        jitter,
+                        &grid,
+                        lights.directional_count(),
+                        local_lights.iter().map(LightData::sphere),
+                    )?;
+                    prefix = input.prefix;
+                    gpu_clusters.push((view.id, input));
+                }
                 let (words, probe_offset) = cluster_lists.pack_view(
-                    has_lights.then(|| {
+                    (has_lights && !use_gpu).then(|| {
                         grid.assign(
                             lights.directional_count(),
                             local_lights.iter().map(LightData::sphere),
@@ -394,7 +414,11 @@ impl FrameData {
                     }),
                     limits.max_storage_buffer_binding_size,
                 )?;
-                data.reflection_view[1] = if has_probes { probe_offset + 1 } else { 0 };
+                data.reflection_view[1] = if has_probes {
+                    prefix + probe_offset + 1
+                } else {
+                    0
+                };
                 scratch.prepare(decals, &grid, origin, words);
                 if has_irradiance {
                     irradiance_grids.push((view_index, grid));
@@ -503,7 +527,7 @@ impl FrameData {
                 continue;
             }
             let bindings = views.get_mut(&id).expect("planned decal view");
-            let decal_view = decals::append_table(
+            let mut decal_view = decals::append_table(
                 cluster_lists,
                 &mut scratch,
                 decals,
@@ -511,6 +535,12 @@ impl FrameData {
                 limits.max_storage_buffer_binding_size,
                 &mut budget,
             )?;
+            if decal_view[1] != 0
+                && let Some((_, input)) = gpu_clusters.iter().find(|(view, _)| *view == id)
+            {
+                decal_view[0] += input.prefix;
+                decal_view[2] += input.prefix;
+            }
             let prefix = &scratch.prefix;
             if !prefix.is_empty() {
                 bindings.cluster_words =
@@ -528,6 +558,14 @@ impl FrameData {
                 | wgpu::BufferUsages::VERTEX,
             bytes,
         )?;
+        for (slot, (id, input)) in gpu_clusters.iter().enumerate() {
+            let bindings = views.get_mut(id).expect("planned cluster view");
+            let tail = bindings.cluster_words;
+            let suffix =
+                (tail != empty_clusters).then_some((&buffer, tail.offset, tail.size.get()));
+            bindings.lighting.gpu_clusters =
+                Some(cluster_lists.dispatch(context, slot, input, suffix)?);
+        }
         let geometry = geometry.get(
             context,
             &pipelines.geometry_layout,
@@ -577,11 +615,16 @@ impl FrameData {
     ) -> Result<wgpu::BindGroup, WgpuRenderError> {
         let view = self.view_bindings(id)?;
         let mut entries = ViewEntries::new(view.main.entry(0, &self.buffer));
-        let mut residency = [None; 10];
+        let mut residency = [None; 11];
         let mut cloud_fallback = None;
         if key.lit() {
             let light =
                 lighting.ok_or(WgpuRenderError::InvalidTarget("missing 3D view lighting"))?;
+            residency[10] = view
+                .lighting
+                .gpu_clusters
+                .as_ref()
+                .map(|out| out.allocation.id());
             residency[3..9].copy_from_slice(&light.residency);
             entries.extend([
                 view.lighting.data.entry(1, &self.buffer),
@@ -589,7 +632,10 @@ impl FrameData {
                 sampler_binding(5, &pipelines.shadow_sampler),
                 texture_binding(7, &light.shadows[1]),
                 view.lighting.tiles.entry(8, &self.buffer),
-                view.cluster_words.entry(13, &self.buffer),
+                match &view.lighting.gpu_clusters {
+                    Some(out) => buffer_binding(13, &out.buffer, 0, NonZeroU64::new(out.bytes)),
+                    None => view.cluster_words.entry(13, &self.buffer),
+                },
                 texture_binding(15, &light.lightmaps),
                 binding(16, light.probes.resource()),
                 texture_binding(25, &light.contact_shadows),
@@ -640,7 +686,7 @@ impl FrameData {
                 wgpu::BufferSize::new(SHADOW_UNIFORM_SIZE),
             ));
         }
-        Ok(self.bind_view(device, pipelines, key, entries, [None; 10]))
+        Ok(self.bind_view(device, pipelines, key, entries, [None; 11]))
     }
 
     fn bind_view<'a>(
@@ -649,7 +695,7 @@ impl FrameData {
         pipelines: &Pipelines,
         key: PbrViewLayoutKey,
         mut entries: ViewEntries<'a>,
-        mut residency: [Option<GpuAllocationId>; 10],
+        mut residency: [Option<GpuAllocationId>; 11],
     ) -> wgpu::BindGroup {
         residency[0] = Some(self.buffer_residency);
         if key.wind_field {
@@ -769,6 +815,7 @@ fn append_lighting(
     lights.apply_cookies(&mut data, |hash| lightmaps.cookie_region(hash));
     let Some(plan) = plan else {
         return Ok(LightBindings {
+            gpu_clusters: None,
             data: append_storage(bytes, nonempty(&data, &LightData::zeroed()), limits)?,
             tiles: empty_tiles,
             atlas: None,
@@ -796,6 +843,7 @@ fn append_lighting(
         )?);
     }
     Ok(LightBindings {
+        gpu_clusters: None,
         data,
         tiles: append_storage(
             bytes,

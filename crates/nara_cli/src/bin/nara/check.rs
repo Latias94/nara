@@ -5,7 +5,7 @@ use nara_cook::{
     check::{
         CheckFixAction, CheckOptions, SafeFixReport, apply_safe_fixes, apply_safe_fixes_with_hooks,
         check_inventory_interruptible, check_project_interruptible,
-        check_project_sources_interruptible, is_scene_or_prefab_path,
+        check_project_sources_interruptible, is_scene_or_prefab_path, is_shader_importer,
     },
     source,
 };
@@ -294,18 +294,6 @@ pub(super) fn run(root: &Path, options: args::CheckOptions, deny_warnings: bool)
     }
     r.limit = options.max;
     Ok(r.text(text))
-}
-
-fn is_shader_importer(importer: &str) -> bool {
-    matches!(
-        importer,
-        "nara.shader-2d"
-            | "nara.shader-3d"
-            | "nara.shader-graph"
-            | "nara.vfx-graph"
-            | "nara.post-process-shader"
-            | "nara.fret-shader"
-    )
 }
 
 #[cfg(feature = "delivery")]

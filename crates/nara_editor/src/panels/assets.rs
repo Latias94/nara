@@ -713,6 +713,7 @@ fn file_label(path: &str) -> &'static str {
         SHADER_2D_IMPORTER => "2D shader",
         SHADER_3D_IMPORTER => "3D shader",
         POST_PROCESS_SHADER_IMPORTER => "Post shader",
+        COMPUTE_SHADER_IMPORTER => "Compute shader",
         FRET_SHADER_IMPORTER => "UI shader",
         SHADER_LIB_IMPORTER => "Shader library",
         FRET_DOCUMENT_IMPORTER => "UI",
@@ -724,6 +725,8 @@ fn file_label(path: &str) -> &'static str {
 #[test]
 fn importer_labels_and_placement_follow_canonical_classification() {
     use nara_editor_viewport_wgpu::assets::supports_image;
+    assert_eq!(file_label("step.compute.wesl"), "Compute shader");
+    assert_eq!(file_label("step.compute.wgsl"), "Compute shader");
     for filename in ["mesh.obj", "mesh.ply", "mesh.stl"] {
         assert_eq!(file_label(filename), "Model");
     }

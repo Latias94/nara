@@ -142,11 +142,7 @@ impl ShadowLayerOperation<'_, '_, '_> {
             Some(false) => features[slot] == Dynamic,
             None => features[slot] != Inactive,
         };
-        let (label, load) = match pass_static {
-            Some(true) => ("nara_3d_shadow_cascade_static", wgpu::LoadOp::Clear(0.)),
-            Some(false) => ("nara_3d_shadow_cascade_dynamic", wgpu::LoadOp::Load),
-            None => ("nara_3d_shadow_cascade", wgpu::LoadOp::Clear(0.)),
-        };
+        let (label, load) = cascade_attachment(pass_static);
         let mut gpu = super::record::feature_prepare(context);
         self.visit(FeatureHook::ShadowPrepare, enabled, |f, board| {
             f.prepare_shadow_cascade(cascade, &mut gpu, board)
@@ -160,6 +156,59 @@ impl ShadowLayerOperation<'_, '_, '_> {
             f.shadow_cascade(cascade, &mut pass, board)
         })
     }
+}
+
+fn cascade_attachment(pass_static: Option<bool>) -> (&'static str, wgpu::LoadOp<f32>) {
+    match pass_static {
+        Some(true) => ("nara_3d_shadow_cascade_static", wgpu::LoadOp::Clear(0.)),
+        Some(false) => ("nara_3d_shadow_cascade_dynamic", wgpu::LoadOp::Load),
+        None => ("nara_3d_shadow_cascade", wgpu::LoadOp::Clear(0.)),
+    }
+}
+
+enum CascadeStep<'a> {
+    Draw(&'a wgpu::TextureView, Option<u32>, Option<bool>),
+    Copy(&'a wgpu::Texture, &'a wgpu::Texture),
+}
+
+/// Keep static redraw, copy and dynamic overlay in the same layer encoder.
+fn cascade_steps<'a>(
+    cache: &'a shadows::Cache,
+    prepared: &PreparedShadowLayers,
+    dirty: u64,
+    i: usize,
+) -> impl Iterator<Item = CascadeStep<'a>> {
+    use CascadeStep::*;
+    let depth = &cache.depth.layers[i];
+    let steps = if cache.static_mode {
+        let action = cache.actions[i];
+        let source = cache
+            .static_depth
+            .as_ref()
+            .expect("static CSM depth texture");
+        [
+            action.needs_static_redraw().then_some(Draw(
+                &source.layers[i],
+                prepared.static_compact[i],
+                Some(true),
+            )),
+            action
+                .needs_copy()
+                .then_some(Copy(source.view.texture(), cache.depth.view.texture())),
+            action.needs_dynamic_overlay().then_some(Draw(
+                depth,
+                prepared.dynamic_compact[i],
+                Some(false),
+            )),
+        ]
+    } else {
+        [
+            Some(Draw(depth, Some(compact_layer(dirty, i)), None)),
+            None,
+            None,
+        ]
+    };
+    steps.into_iter().flatten()
 }
 
 fn dirty_mask(redrawn: [u8; shadows::CASCADE_COUNT]) -> u64 {
@@ -308,19 +357,21 @@ impl DeviceData {
             cache.stats.cull_work = args.cascade_work;
         }
         let mut draws = 0;
-        let mut draw_layer = |mut state,
-                              pass: &mut wgpu::RenderPass<'_>,
-                              i: usize,
-                              compact: Option<u32>,
-                              pass_static: Option<bool>|
+        let draw_layer = |source: ShadowSource<'_>,
+                          mut state,
+                          pass: &mut wgpu::RenderPass<'_>,
+                          i: usize,
+                          compact: Option<u32>,
+                          pass_static: Option<bool>|
          -> Result<_, WgpuRenderError> {
+            let mut count = 0;
             let offset = cameras[i].offset;
             let commands = &self.commands;
             let groups = &self.indirect_shadow_groups;
             pass.set_bind_group(1, &record.data.geometry, &[]);
             if let (Some(args), Some(compact_idx)) = (indirect, compact) {
                 let layer = (compact_idx, lod(i) as usize, layout.is_none() && i == 2);
-                draws += record_indirect_shadow_groups(
+                count += record_indirect_shadow_groups(
                     &mut state,
                     pass,
                     commands,
@@ -333,16 +384,16 @@ impl DeviceData {
                 )?;
             }
             let spans = &self.shadow_commands;
-            draws += record_spans(
+            count += record_spans(
                 pass,
-                (&mut state, record.scene),
+                (&mut state, source),
                 commands,
                 spans,
                 &views,
                 offset,
                 (i, bias, pass_static),
             )?;
-            Ok(state)
+            Ok((state, count))
         };
         #[cfg(feature = "debug-draw")]
         for camera in cameras {
@@ -385,7 +436,16 @@ impl DeviceData {
                 let tile = tile(i);
                 let viewport = layout.tile(i as u32);
                 set_viewport(&mut pass, viewport);
-                state = draw_layer(state, &mut pass, i, Some(compact_layer(dirty, i)), None)?;
+                let (next, count) = draw_layer(
+                    ShadowSource::Scene(record.scene),
+                    state,
+                    &mut pass,
+                    i,
+                    Some(compact_layer(dirty, i)),
+                    None,
+                )?;
+                state = next;
+                draws += count;
                 operation.visit(hook, enabled, |f, board| {
                     state.reset_bindings(&mut pass);
                     set_viewport(&mut pass, viewport);
@@ -401,72 +461,157 @@ impl DeviceData {
                 "3d.csm.cascade_2",
                 "3d.csm.cascade_3",
             ];
-            for i in 0..cameras.len() {
-                let action = cache.actions[i];
-                let reuse = if cache.static_mode {
-                    action == CascadeAction::ReuseFinal
+            let dirty_layers = (0..cameras.len()).filter(|&i| {
+                if cache.static_mode {
+                    cache.actions[i] != CascadeAction::ReuseFinal
                 } else {
-                    dirty & (1 << i) == 0
-                };
-                if reuse {
-                    continue;
+                    dirty & (1 << i) != 0
                 }
-                context.insert_debug_marker(CASCADE_LABELS[i]);
-                let cascade = cascade(i);
-                let mut record_layer = |context: &mut RenderPassContext<'_>,
-                                        depth: &wgpu::TextureView,
-                                        compact,
-                                        pass_static| {
-                    operation.cascade(
+            });
+            let steps = |i| cascade_steps(&cache, &prepared_layers, dirty, i);
+            #[cfg(not(target_family = "wasm"))]
+            let parallel = if graph.threading_mode()
+                == nara_render_settings::RenderThreadingMode::SameFrameParallel
+                && dirty_layers.clone().nth(1).is_some()
+                && dirty_layers.clone().all(|i| {
+                    cache.features[i]
+                        .iter()
+                        .all(|f| *f == crate::ShadowStability::Inactive)
+                }) {
+                let layers: Vec<_> = dirty_layers.clone().collect();
+                let labels: Vec<_> = layers.iter().map(|&i| CASCADE_LABELS[i]).collect();
+                let mut commands = 0;
+                for &i in &layers {
+                    for step in steps(i) {
+                        if let CascadeStep::Draw(_, compact, filter) = step {
+                            commands += layer_spans_filtered(
+                                &self.shadow_commands,
+                                i,
+                                bias,
+                                filter,
+                                |id, lod| self.commands[id as usize].effective_lod(lod, i),
+                            )
+                            .count();
+                            if let Some((args, _)) = indirect.zip(compact) {
+                                commands += args
+                                    .runs
+                                    .iter()
+                                    .filter(|run| {
+                                        filter.is_none_or(|want| {
+                                            self.indirect_shadow_groups[run.batch_range.start]
+                                                .is_static
+                                                == want
+                                        })
+                                    })
+                                    .count();
+                            }
+                        }
+                    }
+                }
+                let results = if graph.can_record_parallel(layers.len(), commands) {
+                    // Freeze mesh references only. Scene also contains owner-only IBL state.
+                    let meshes: Vec<_> = self
+                        .commands
+                        .iter()
+                        .map(|command| {
+                            std::array::from_fn(|lod| {
+                                (lod < command.lod_count() || (lod == 3 && command.has_proxy()))
+                                    .then(|| &**command.lod_mesh_offsets(record.scene, lod).0)
+                            })
+                        })
+                        .collect();
+                    graph.record_parallel(
                         context,
-                        &cascade,
-                        depth,
-                        &cache.features[i],
-                        pass_static,
-                        |pass| {
-                            draw_layer(DrawState::resume(record), pass, i, compact, pass_static)?
-                                .finish(pass, record);
-                            Ok(())
+                        &labels,
+                        commands,
+                        super::record::dispatch_commands,
+                        |index, encoder| {
+                            let i = layers[index];
+                            let mut stats = super::MaterialSubmissionStats::default();
+                            let mut draws = 0;
+                            for step in steps(i) {
+                                match step {
+                                    CascadeStep::Copy(src, dst) => shadows::copy_cascade_layer(
+                                        encoder, src, dst, i as u32, side,
+                                    ),
+                                    CascadeStep::Draw(depth, compact, filter) => {
+                                        let (label, load) = cascade_attachment(filter);
+                                        let mut pass =
+                                            begin_depth_pass_with_load(encoder, label, depth, load);
+                                        let (mut state, count) = draw_layer(
+                                            ShadowSource::Prepared(&meshes),
+                                            DrawState::default(),
+                                            &mut pass,
+                                            i,
+                                            compact,
+                                            filter,
+                                        )?;
+                                        state.clear_indirect_slots(&mut pass);
+                                        super::record::add_draw_stats(&mut stats, state.stats);
+                                        draws += count;
+                                    }
+                                }
+                            }
+                            Ok((draws, stats))
                         },
-                    )
+                    )?
+                } else {
+                    None
                 };
-                if !cache.static_mode {
-                    record_layer(
-                        context,
-                        &cache.depth.layers[i],
-                        Some(compact_layer(dirty, i)),
-                        None,
-                    )?;
-                    continue;
+                if let Some(results) = results {
+                    let mut total = record.recording.submission.get();
+                    for (count, delta) in results {
+                        draws += count;
+                        super::record::add_draw_stats(&mut total, delta);
+                    }
+                    record.recording.submission.set(total);
+                    true
+                } else {
+                    false
                 }
-                let static_depth = cache
-                    .static_depth
-                    .as_ref()
-                    .expect("static CSM depth texture");
-                if action.needs_static_redraw() {
-                    record_layer(
-                        context,
-                        &static_depth.layers[i],
-                        prepared_layers.static_compact[i],
-                        Some(true),
-                    )?;
-                }
-                if action.needs_copy() {
-                    shadows::copy_cascade_layer(
-                        context.encoder,
-                        static_depth.view.texture(),
-                        cache.depth.view.texture(),
-                        i as u32,
-                        side,
-                    );
-                }
-                if action.needs_dynamic_overlay() {
-                    record_layer(
-                        context,
-                        &cache.depth.layers[i],
-                        prepared_layers.dynamic_compact[i],
-                        Some(false),
-                    )?;
+            } else {
+                false
+            };
+            #[cfg(target_family = "wasm")]
+            let parallel = false;
+            if !parallel {
+                for i in dirty_layers {
+                    context.insert_debug_marker(CASCADE_LABELS[i]);
+                    let cascade = cascade(i);
+                    context.record_sampled_scope(CASCADE_LABELS[i], |context| {
+                        for step in steps(i) {
+                            match step {
+                                CascadeStep::Copy(src, dst) => shadows::copy_cascade_layer(
+                                    context.encoder,
+                                    src,
+                                    dst,
+                                    i as u32,
+                                    side,
+                                ),
+                                CascadeStep::Draw(depth, compact, filter) => operation.cascade(
+                                    context,
+                                    &cascade,
+                                    depth,
+                                    &cache.features[i],
+                                    filter,
+                                    |pass| {
+                                        let (state, count) = draw_layer(
+                                            ShadowSource::Scene(record.scene),
+                                            DrawState::resume(record),
+                                            pass,
+                                            i,
+                                            compact,
+                                            filter,
+                                        )?;
+                                        draws += count;
+                                        state.finish(pass, record);
+                                        Ok(())
+                                    },
+                                )?,
+                            }
+                        }
+                        Ok::<(), WgpuRenderError>(())
+                    })?;
                 }
             }
             if graph.has_write(texture::CSM) {
@@ -1191,9 +1336,15 @@ fn layer_spans_filtered(
     })
 }
 
+enum ShadowSource<'a> {
+    Scene(&'a super::Scene<'a>),
+    #[cfg(not(target_family = "wasm"))]
+    Prepared(&'a [[Option<&'a nara_asset::model::MeshAsset>; 4]]),
+}
+
 fn record_spans<'a>(
     pass: &mut wgpu::RenderPass<'_>,
-    (state, scene): (&mut DrawState<'a>, &super::Scene),
+    (state, source): (&mut DrawState<'a>, ShadowSource<'_>),
     commands: &'a [DrawCommand],
     spans: &[ShadowCommand],
     views: &PbrViewGroups,
@@ -1218,7 +1369,21 @@ fn record_spans<'a>(
             }
             bound = Some((command, lod));
         }
-        draws += draw.draw_bound_lod(state, pass, scene, slots, lod);
+        match source {
+            ShadowSource::Scene(scene) => {
+                draws += draw.draw_bound_lod(state, pass, scene, slots, lod)
+            }
+            #[cfg(not(target_family = "wasm"))]
+            ShadowSource::Prepared(meshes) => {
+                state.clear_indirect_slots(pass);
+                let mesh = meshes[command as usize][lod].expect("prepared shadow LOD");
+                for range in index_ranges(mesh) {
+                    state.stats.direct_draw_calls += 1;
+                    pass.draw_indexed(range, 0, slots.clone());
+                    draws += 1;
+                }
+            }
+        }
     }
     Ok(draws)
 }

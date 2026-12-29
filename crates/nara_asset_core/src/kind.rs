@@ -75,11 +75,26 @@ pub enum NpakEntryKind {
     Video,
     /// A deterministic NGLY gameplay catalog.
     Gameplay,
+    /// A validated, cooked compute shader WGSL bundle compiled from `.compute.wesl` or `.compute.wgsl`.
+    ComputeShader,
     /// An extension-defined wire tag with [`CUSTOM_TAG_BIT`] set.
     Custom(u64),
 }
 
 impl NpakEntryKind {
+    /// Returns whether this entry stores a compiled shader asset.
+    #[must_use]
+    pub const fn is_shader(self) -> bool {
+        matches!(
+            self,
+            Self::Shader2d
+                | Self::Shader3d
+                | Self::PostProcessShader
+                | Self::FretShader
+                | Self::ComputeShader
+        )
+    }
+
     /// Per-product admission limit from ADR-015 and ADR-019. Caller limits may be stricter.
     #[must_use]
     pub const fn default_max_product_bytes(self) -> Option<usize> {
@@ -161,6 +176,8 @@ impl NpakEntryKind {
             Self::AiBundle => 36,
             Self::Video => 37,
             Self::Gameplay => 38,
+            // Tag 39 is intentionally reserved by the G6 wire-tag contract.
+            Self::ComputeShader => 40,
             Self::Custom(tag) => tag | CUSTOM_TAG_BIT,
         }
     }
@@ -216,6 +233,8 @@ impl NpakEntryKind {
             36 => Some(Self::AiBundle),
             37 => Some(Self::Video),
             38 => Some(Self::Gameplay),
+            // Tag 39 is intentionally reserved by the G6 wire-tag contract.
+            40 => Some(Self::ComputeShader),
             _ => Self::custom_raw(tag),
         }
     }
@@ -260,6 +279,7 @@ impl NpakEntryKind {
             Self::AiBundle => "ai_bundle",
             Self::Video => "video",
             Self::Gameplay => "gameplay",
+            Self::ComputeShader => "compute_shader",
             Self::Custom(_) => return None,
         })
     }
@@ -306,6 +326,7 @@ impl NpakEntryKind {
             "ai_bundle" => Self::AiBundle,
             "video" => Self::Video,
             "gameplay" => Self::Gameplay,
+            "compute_shader" => Self::ComputeShader,
             _ => return None,
         })
     }

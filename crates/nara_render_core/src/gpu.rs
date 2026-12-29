@@ -15,7 +15,7 @@ mod bindless;
 pub use bindless::*;
 mod cache;
 mod canvas;
-mod compute;
+pub mod compute;
 mod debug;
 mod descriptor;
 mod device;
@@ -34,9 +34,10 @@ mod prewarm;
 mod producer;
 pub use prewarm::{PsoPrewarmOutcome, PsoPrewarmQueue, PsoPrewarmReport};
 pub mod post_process;
-mod ray_tracing;
+pub mod ray_tracing;
 pub use ray_tracing::{
-    BlasGeometryDesc, RayTracingCapabilities, RayTracingDescriptorError, RayTracingGateReason,
+    BlasGeometryDesc, RayTracingCapabilities, RayTracingDescriptorError,
+    RayTracingDeviceCapabilities, RayTracingFallbackReason, RayTracingGateReason,
     RayTracingLaunchCriteria, RayTracingLaunchDecision, RayTracingUseCase,
     RayTracingWorkloadEvidence, TlasInstanceDesc, evaluate_rt_launch_gate,
 };

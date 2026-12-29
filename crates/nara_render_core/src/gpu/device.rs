@@ -344,6 +344,8 @@ pub fn resolve_device_limits_from_parts(
 pub struct GpuDeviceRequirements {
     /// Optional ceiling on the effective tier. Never promotes adapter capabilities.
     pub max_feature_tier: Option<GpuFeatureTier>,
+    /// Request experimental inline queries when supported. Always disabled on Wasm.
+    pub experimental_ray_query: bool,
     pub required_features: wgpu::Features,
     pub required_limits: wgpu::Limits,
     /// Enable immediate data at this byte limit when the selected adapter supports it.
@@ -355,10 +357,21 @@ pub struct GpuDeviceRequirements {
     pub pipeline_cache: Option<PipelineCacheConfig>,
 }
 
+impl GpuDeviceRequirements {
+    /// Opt in to wgpu's experimental ray query API, including its potential for driver
+    /// or implementation bugs. Unsupported adapters retain the normal rendering path.
+    #[must_use]
+    pub fn with_experimental_ray_query(mut self, enabled: bool) -> Self {
+        self.experimental_ray_query = enabled;
+        self
+    }
+}
+
 impl Default for GpuDeviceRequirements {
     fn default() -> Self {
         Self {
             max_feature_tier: None,
+            experimental_ray_query: false,
             required_features: wgpu::Features::default(),
             required_limits: wgpu::Limits::default(),
             optional_immediate_size: 0,
@@ -631,12 +644,18 @@ impl GpuContext {
             )?;
         }
         #[cfg(not(target_family = "wasm"))]
+        let experimental_features =
+            requirements.negotiate_ray_query(info.backend, supported_features, &supported_limits);
+        #[cfg(target_family = "wasm")]
+        let experimental_features = wgpu::ExperimentalFeatures::disabled();
+        #[cfg(not(target_family = "wasm"))]
         let memory_hints = env.resolve_memory_hints(requirements.memory_hints);
         #[cfg(target_family = "wasm")]
         let memory_hints = requirements.memory_hints;
         let (device, queue) = adapter
             .request_device(&wgpu::DeviceDescriptor {
                 label: Some("nara_render"),
+                experimental_features,
                 required_features: requirements.required_features,
                 required_limits: requirements.required_limits,
                 memory_hints,

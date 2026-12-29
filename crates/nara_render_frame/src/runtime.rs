@@ -88,8 +88,7 @@ impl Plugin for RenderPlugin {
     }
 
     fn build(&self, app: &mut App) -> Result<(), PluginError> {
-        #[cfg(feature = "material")]
-        register_post_process_shader_loader(app)?;
+        register_shader_loaders(app)?;
         if let Some(canvas) = self.world_canvas {
             app.insert_resource(canvas)?;
         }
@@ -124,17 +123,23 @@ impl Plugin for RenderPlugin {
         Ok(())
     }
 
-    #[cfg(feature = "material")]
     fn finish(&self, app: &mut App) -> Result<(), PluginError> {
-        register_post_process_shader_loader(app)
+        register_shader_loaders(app)
     }
 }
 
-#[cfg(feature = "material")]
-fn register_post_process_shader_loader(app: &mut App) -> Result<(), PluginError> {
+fn register_shader_loaders(app: &mut App) -> Result<(), PluginError> {
+    use crate::shader::{ComputeShaderAsset, ComputeShaderLoader};
+    #[cfg(feature = "material")]
     use crate::shader::{PostProcessShaderAsset, PostProcessShaderLoader};
     use nara_asset::{AssetAppExt, AssetServer};
 
+    if let Some(server) = app.world().get_resource::<AssetServer>()
+        && !server.loader_registry().contains::<ComputeShaderAsset>()
+    {
+        app.register_asset_loader(ComputeShaderLoader)?;
+    }
+    #[cfg(feature = "material")]
     if let Some(server) = app.world().get_resource::<AssetServer>()
         && !server
             .loader_registry()

@@ -25,6 +25,35 @@ use nara_render_core::gpu::post_process::{
     PostProcessViewScope, TEMPORAL_AA_DEMAND,
 };
 
+use nara_render_core::gpu::ray_tracing::ActiveRtScene;
+use std::sync::{Arc, Mutex};
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum SsrTracingBackend {
+    HybridScreenAndRayQuery {
+        instance_count: u32,
+        blas_count: u32,
+    },
+    ScreenSpaceFallback {
+        reason: &'static str,
+    },
+}
+
+/// World-local diagnostics shared with the renderer during read-only extraction.
+#[derive(Clone, Default, nara_ecs::Resource)]
+pub struct SsrRuntimeStatus(Arc<Mutex<Option<SsrTracingBackend>>>);
+
+impl SsrRuntimeStatus {
+    /// Backend of the last recorded dispatch across views, or None before first use.
+    pub fn backend(&self) -> Option<SsrTracingBackend> {
+        *self.0.lock().unwrap_or_else(|e| e.into_inner())
+    }
+
+    fn publish(&self, backend: SsrTracingBackend) {
+        *self.0.lock().unwrap_or_else(|e| e.into_inner()) = Some(backend);
+    }
+}
+
 const SSR_STORAGE_TEXTURE_BINDINGS: u32 = 1;
 
 fn supports_effect(
@@ -126,15 +155,15 @@ impl<S: CameraEffect, const N: usize> ViewEffect<S, N> {
 
 // Each effect follows the same graph lifecycle. Its record method owns the effect-specific work.
 macro_rules! camera_pass {
-    ($(#[$doc:meta])* $name:ident, $settings:ident, $active:expr, $count:literal, $kernel:ident,
+    ($(#[$doc:meta])* $name:ident, $settings:ident, $active:expr, $count:literal, $kernel:ident $(+ $state:ident)?,
         $labels:pat, $inputs:expr $(, $plan:item)?) => {
         $(#[$doc])*
-        pub struct $name(ViewEffect<$settings, $count>);
+        pub struct $name(ViewEffect<$settings, $count> $(, $state)?);
 
         impl $name {
             #[must_use]
             pub const fn new($labels: [&'static str; $count]) -> Self {
-                Self(ViewEffect::new($inputs, Kernel::$kernel))
+                Self(ViewEffect::new($inputs, Kernel::$kernel) $(, $state::EMPTY)?)
             }
         }
 
@@ -176,6 +205,7 @@ macro_rules! camera_pass {
 
             fn prepare(&mut self, world: &World, frame: &RenderFramePacket) {
                 self.0.prepare(world, frame);
+                $(self.1 = $state::extract(world);)?
             }
 
             fn record(
@@ -199,6 +229,7 @@ macro_rules! camera_pass {
 
             fn clear_caches(&mut self) {
                 self.0.kernel.clear();
+                $(self.1 = $state::EMPTY;)?
             }
         }
     };
@@ -600,7 +631,7 @@ camera_pass!(
     SsrSettings,
     SsrSettings::is_active,
     4,
-    Ssr,
+    Ssr + SsrInputs,
     labels,
     labels,
     fn plan_view_with_gpu(
@@ -622,6 +653,25 @@ fn ssr_storage(extent: Extent2d) -> PooledTextureDescriptor {
     let mut descriptor = PooledTextureDescriptor::target(extent, HDR_SCENE_FORMAT);
     descriptor.usage |= wgpu::TextureUsages::STORAGE_BINDING;
     descriptor
+}
+
+struct SsrInputs {
+    scene: Option<ActiveRtScene>,
+    status: Option<SsrRuntimeStatus>,
+}
+
+impl SsrInputs {
+    const EMPTY: Self = Self {
+        scene: None,
+        status: None,
+    };
+
+    fn extract(world: &World) -> Self {
+        Self {
+            scene: world.get_resource::<ActiveRtScene>().cloned(),
+            status: world.get_resource::<SsrRuntimeStatus>().cloned(),
+        }
+    }
 }
 
 impl SsrPass {
@@ -648,7 +698,21 @@ impl SsrPass {
             )?;
             (pair.current.clone(), pair.prev.cloned(), pair.history_valid)
         };
-        let uniform = CameraUniform::new(
+        let gpu = context.gpu_context();
+        let rt = if !gpu.supports_inline_ray_query() {
+            Err("inline ray queries unavailable on this device")
+        } else {
+            self.1
+                .scene
+                .as_ref()
+                .ok_or("no active ray tracing scene")
+                .and_then(|active| {
+                    active
+                        .snapshot(gpu.epoch())
+                        .ok_or("empty scene or mismatched GPU epoch")
+                })
+        };
+        let mut uniform = CameraUniform::new(
             view,
             [
                 settings.max_steps.clamp(1, 128) as f32,
@@ -658,6 +722,18 @@ impl SsrPass {
             ],
             [intensity, f32::from(valid), 0.0, 0.0],
         );
+        if rt.is_ok() {
+            // Use the captured camera basis to avoid cancellation far from the origin.
+            let pose = context
+                .active_view()
+                .and_then(|v| v.mapping_3d())
+                .and_then(|m| m.world_to_view_normal_matrix())
+                .map(|m| Mat4::from_mat3(m.transpose()))
+                .unwrap_or_else(|| {
+                    (view.inv_view_proj.as_dmat4() * view.projection.as_dmat4()).as_mat4()
+                });
+            uniform.set_ssr_pose(pose, view.camera_position);
+        }
         let scene = graph.read(0)?.target.view;
         let surface = graph.read(2)?.target.view;
         let material = graph.read(3)?.target.view;
@@ -667,6 +743,7 @@ impl SsrPass {
         kernel.dispatch_ssr(
             context,
             extent,
+            rt.as_ref().ok(),
             [
                 scene,
                 depth,
@@ -677,6 +754,15 @@ impl SsrPass {
                 &current,
             ],
         );
+        if let Some(status) = &self.1.status {
+            status.publish(match rt {
+                Ok(scene) => SsrTracingBackend::HybridScreenAndRayQuery {
+                    instance_count: scene.instance_count,
+                    blas_count: scene.blas_count,
+                },
+                Err(reason) => SsrTracingBackend::ScreenSpaceFallback { reason },
+            });
+        }
         kernel.draw(
             context,
             false,

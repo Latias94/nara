@@ -554,6 +554,16 @@ impl SelectionMask3dPass {
 }
 
 impl RenderPass for SelectionMask3dPass {
+    #[cfg(not(target_family = "wasm"))]
+    fn pipelined_transfer(
+        &self,
+    ) -> Option<nara_render_core::gpu::post_process::RenderPassTransfer> {
+        Some(|pass| {
+            let pass: Box<dyn std::any::Any> = pass;
+            pass.downcast::<Self>().expect("registered pass type")
+        })
+    }
+
     fn begin_frame(&mut self) {
         let frame = self.clock.advance();
         if let Some((_, _, pipeline)) = &mut self.pipeline {

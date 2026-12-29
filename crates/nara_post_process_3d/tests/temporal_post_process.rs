@@ -61,6 +61,10 @@ fn fixture() -> OffscreenRunnerBuilder {
         "Temporal post-processing on {} ({:?})",
         adapter.name, adapter.backend
     );
+    fixture_with_gpu(gpu)
+}
+
+fn fixture_with_gpu(gpu: nara_render_core::gpu::GpuContext) -> OffscreenRunnerBuilder {
     let mut app = App::new();
     app.add_plugins((
         AssetPlugin,
@@ -1361,6 +1365,145 @@ fn ssr_settings() -> SsrSettings {
         thickness: 0.24,
         ..Default::default()
     }
+}
+
+#[test]
+#[ignore = "requires native GPU with EXPERIMENTAL_RAY_QUERY"]
+fn ssr_reflects_offscreen_emissive_wall_with_hardware_rt() {
+    use nara_post_process_3d::{SsrRuntimeStatus, SsrTracingBackend};
+    use nara_render_3d::Gpu3dPass;
+    use nara_render_core::gpu::{GpuDeviceRequirements, ray_tracing::ActiveRtScene};
+    use nara_scene::spatial::GlobalTransform;
+
+    // Pitch down so the lower part of the floor reflects rays back past the eye.
+    let eye = Vec3::new(24., 3., 0.);
+    let pose = Transform::from_translation(eye)
+        .try_looking_at(Vec3::new(24., 0., -0.45), Vec3::Y)
+        .unwrap();
+    let mirror = |mut builder: OffscreenRunnerBuilder| {
+        let image = builder.primary_image();
+        let world = builder.app_mut().world_mut().unwrap();
+        world.spawn((
+            camera(image, PERSPECTIVE),
+            pose,
+            HdrSettings::linear(),
+            ssr_settings(),
+        ));
+        world.spawn((
+            floor_mesh(),
+            Transform::from_translation(Vec3::X * 24.),
+            glossy().metallic(0.9),
+        ));
+        let status = world.resource::<SsrRuntimeStatus>().clone();
+        (builder.start().unwrap(), image, status)
+    };
+    let (mut portable, _, portable_status) = mirror(fixture());
+    assert!(!portable.renderer().context().supports_inline_ray_query());
+    frame(&mut portable);
+    assert!(matches!(
+        portable_status.backend(),
+        Some(SsrTracingBackend::ScreenSpaceFallback { .. })
+    ));
+    portable.finish().unwrap();
+
+    let gpu = OffscreenRunner::request_gpu(
+        None,
+        Some(GpuDeviceRequirements::default().with_experimental_ray_query(true)),
+    )
+    .unwrap();
+    if !gpu.supports_inline_ray_query() {
+        eprintln!(
+            "Skipping RT reflection on {:?}",
+            gpu.ray_tracing_device_capabilities()
+        );
+        return;
+    }
+    let (mut runner, image, status) = mirror(fixture_with_gpu(gpu.clone()));
+    let output = frame(&mut runner);
+    let dark = Pixels::read(&runner, &output, image);
+    assert!(matches!(
+        status.backend(),
+        Some(SsrTracingBackend::ScreenSpaceFallback { .. })
+    ));
+
+    let wall = || {
+        cuboid(
+            Vec3::new(10., 11., 0.1),
+            Vec3::new(24., 8.5, 2.5),
+            StandardMaterial::from_color(Color::BLACK).emissive(Vec3::new(16., 0., 0.)),
+        )
+    };
+    let (mesh, transform, material) = wall();
+    // The closest corner is already behind the plane through the eye.
+    assert!((Vec3::new(24., 3., 2.45) - eye).dot(pose.rotation * Vec3::Z) > 0.);
+    let mut geometry = World::new();
+    geometry.spawn((mesh, GlobalTransform::from_transform(transform), material));
+    let mut encoder = gpu
+        .device()
+        .create_command_encoder(&wgpu::CommandEncoderDescriptor {
+            label: Some("nara_ssr_wall_build"),
+        });
+    Gpu3dPass::rt_scene_collector()
+        .collect(&gpu, None, &mut encoder, &mut geometry)
+        .unwrap();
+    gpu.queue().submit([encoder.finish()]);
+    let active = geometry.remove_resource::<ActiveRtScene>().unwrap();
+    change(&mut runner, |world| world.insert_resource(active));
+    let output = frame(&mut runner);
+    let lit = Pixels::read(&runner, &output, image);
+    assert_eq!(
+        status.backend(),
+        Some(SsrTracingBackend::HybridScreenAndRayQuery {
+            instance_count: 1,
+            blas_count: 1
+        })
+    );
+    let reflected = |pixels: &Pixels| {
+        (124..140)
+            .flat_map(|y| (76..116).map(move |x| (x, y)))
+            .filter(|&(x, y)| {
+                let [r, g, b, _] = pixels.at(x, y);
+                r > 180 && g.max(b) < 100 && r > dark.at(x, y)[0].saturating_add(120)
+            })
+            .count()
+    };
+    eprintln!("Offscreen SSR red pixels {}/640", reflected(&lit));
+    assert!(reflected(&lit) > 500);
+    if let Some(dir) = std::env::var_os("NARA_SSR_RT_CAPTURE_DIR") {
+        let stride = EXTENT.width as usize * 4;
+        let pixels: Vec<_> = dark
+            .rgba
+            .chunks_exact(stride)
+            .zip(lit.rgba.chunks_exact(stride))
+            .flat_map(|(left, right)| left.iter().chain(right).copied())
+            .collect();
+        write_rgba8_png(
+            std::path::Path::new(&dir).join("ssr_rt_offscreen_wall.png"),
+            EXTENT.width * 2,
+            EXTENT.height,
+            &pixels,
+        )
+        .unwrap();
+    }
+    // Resume automatic extraction. Only the floor remains, then add the wall to the live world.
+    change(&mut runner, |world| {
+        world.remove_resource::<ActiveRtScene>();
+    });
+    let removed = frame(&mut runner);
+    assert_eq!(reflected(&Pixels::read(&runner, &removed, image)), 0);
+    change(&mut runner, |world| {
+        world.spawn(wall());
+    });
+    let restored = frame(&mut runner);
+    assert_eq!(
+        status.backend(),
+        Some(SsrTracingBackend::HybridScreenAndRayQuery {
+            instance_count: 2,
+            blas_count: 2
+        })
+    );
+    assert!(reflected(&Pixels::read(&runner, &restored, image)) > 500);
+    runner.finish().unwrap();
 }
 
 #[test]

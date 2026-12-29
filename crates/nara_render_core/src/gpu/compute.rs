@@ -1,5 +1,12 @@
 //! Ordered WebGPU compute dispatches that share Nara's device and submission lifetime.
 
+pub mod deformed_pool;
+mod job;
+use crate::shader::{
+    ComputeShaderAsset, ComputeShaderBinding, ComputeShaderBindingKind, ComputeShaderStorageAccess,
+};
+pub use job::ComputeJob;
+
 use std::{
     collections::{BTreeMap, btree_map::Entry},
     future::poll_fn,
@@ -21,7 +28,7 @@ use crate::{
     ComputeBindingKind, ComputeBindingReflection, ComputeEntryReflection, ComputeStorageAccess,
 };
 
-/// A whole-buffer storage or uniform binding owned by one GPU epoch.
+/// A storage or uniform binding owned by one GPU epoch.
 #[derive(Debug, Clone)]
 pub struct ComputeBuffer {
     raw: wgpu::Buffer,
@@ -55,10 +62,9 @@ impl ComputeBuffer {
             ));
         }
         let limits = core_limits(limits);
-        if size > limits.max_buffer_size
-            || usage.contains(Usage::STORAGE) && size > limits.max_storage_buffer_binding_size
-            || usage.contains(Usage::UNIFORM) && size > limits.max_uniform_buffer_binding_size
-        {
+        // A uniform or storage arena can exceed the binding limit. Check that limit
+        // against each bound range when creating a pass.
+        if size > limits.max_buffer_size {
             return Err(WgpuRenderError::Capacity("compute buffer size"));
         }
         Ok(())
@@ -489,7 +495,72 @@ impl ComputePipelineSpec<'_> {
     }
 }
 
+impl From<ComputeShaderBinding> for ComputeBindingReflection {
+    fn from(value: ComputeShaderBinding) -> Self {
+        use ComputeShaderBindingKind as Kind;
+        use ComputeShaderStorageAccess as Access;
+        let kind = match value.kind {
+            Kind::UniformBuffer { min_size } => ComputeBindingKind::UniformBuffer { min_size },
+            Kind::StorageBuffer {
+                read_only,
+                min_size,
+            } => ComputeBindingKind::StorageBuffer {
+                read_only,
+                min_size,
+            },
+            Kind::SampledTexture => ComputeBindingKind::SampledTexture,
+            Kind::StorageTexture(access) => ComputeBindingKind::StorageTexture(match access {
+                Access::ReadOnly => ComputeStorageAccess::ReadOnly,
+                Access::WriteOnly => ComputeStorageAccess::WriteOnly,
+                Access::ReadWrite => ComputeStorageAccess::ReadWrite,
+            }),
+            Kind::Sampler => ComputeBindingKind::Sampler,
+        };
+        Self {
+            group: value.group,
+            binding: value.binding,
+            kind,
+        }
+    }
+}
+
 impl ComputeShader {
+    #[cfg(not(target_family = "wasm"))]
+    pub fn from_asset(
+        gpu: &GpuContext,
+        asset: &ComputeShaderAsset,
+        entry_point: Option<&str>,
+    ) -> Result<Self, WgpuRenderError> {
+        pollster::block_on(Self::from_asset_async(gpu, asset, entry_point))
+    }
+
+    /// Uses the cooked entry directly. Omitting the name selects the asset's primary entry.
+    pub async fn from_asset_async(
+        gpu: &GpuContext,
+        asset: &ComputeShaderAsset,
+        entry_point: Option<&str>,
+    ) -> Result<Self, WgpuRenderError> {
+        let entry = match entry_point {
+            Some(name) => asset
+                .entry(name)
+                .ok_or_else(|| invalid(format!("unknown compute entry point {name:?}")))?,
+            None => asset.primary_entry(),
+        };
+        let spec = ComputePipelineSpec {
+            label: &entry.entry_point,
+            source: asset.wgsl(),
+            entry_point: &entry.entry_point,
+        };
+        let reflection = spec.check_entry(
+            &gpu.device().limits(),
+            &entry.entry_point,
+            entry.workgroup_size,
+            entry.workgroup_storage_bytes,
+            entry.bindings.iter().copied().map(Into::into),
+        )?;
+        spec.create_pipeline(gpu, reflection).await
+    }
+
     pub const fn epoch(&self) -> GpuEpoch {
         self.epoch
     }
@@ -499,7 +570,7 @@ impl ComputeShader {
     }
 }
 
-/// A resource in a compute bind group. Buffers are bound over their full size.
+/// A resource in a compute bind group. Slice offsets and sizes are bytes. An omitted size extends to the end.
 #[derive(Debug, Clone, Copy)]
 pub enum ComputeBinding<'a> {
     StorageBuffer {
@@ -510,6 +581,19 @@ pub enum ComputeBinding<'a> {
     UniformBuffer {
         binding: u32,
         buffer: &'a ComputeBuffer,
+    },
+    StorageBufferSlice {
+        binding: u32,
+        buffer: &'a ComputeBuffer,
+        offset: u64,
+        size: Option<u64>,
+        read_only: bool,
+    },
+    UniformBufferSlice {
+        binding: u32,
+        buffer: &'a ComputeBuffer,
+        offset: u64,
+        size: Option<u64>,
     },
     /// Caller-owned view. The caller must retain any pool lease through GPU completion.
     /// Use [`Self::ImageOutput`] for a pooled render output. When binding multiple views of
@@ -542,6 +626,8 @@ impl<'a> ComputeBinding<'a> {
     fn index(self) -> u32 {
         match self {
             Self::StorageBuffer { binding, .. }
+            | Self::StorageBufferSlice { binding, .. }
+            | Self::UniformBufferSlice { binding, .. }
             | Self::UniformBuffer { binding, .. }
             | Self::TextureView { binding, .. }
             | Self::Texture { binding, .. }
@@ -554,8 +640,13 @@ impl<'a> ComputeBinding<'a> {
         match self {
             Self::StorageBuffer {
                 buffer, read_only, ..
+            }
+            | Self::StorageBufferSlice {
+                buffer, read_only, ..
             } => Some((buffer, wgpu::BufferBindingType::Storage { read_only })),
-            Self::UniformBuffer { buffer, .. } => Some((buffer, wgpu::BufferBindingType::Uniform)),
+            Self::UniformBuffer { buffer, .. } | Self::UniformBufferSlice { buffer, .. } => {
+                Some((buffer, wgpu::BufferBindingType::Uniform))
+            }
             _ => None,
         }
     }
@@ -588,12 +679,50 @@ impl<'a> ComputeBinding<'a> {
             };
             check_epoch(gpu, buffer.epoch)?;
             buffer.require_usage(usage)?;
-            if buffer.raw.size() < u64::from(min_size) {
+            let (offset, size) = match self {
+                Self::StorageBufferSlice { offset, size, .. }
+                | Self::UniformBufferSlice { offset, size, .. } => (offset, size),
+                _ => (0, None),
+            };
+            let limits = gpu.device().limits();
+            let core = core_limits(&limits);
+            let (alignment, maximum) = if usage == wgpu::BufferUsages::UNIFORM {
+                (
+                    limits.min_uniform_buffer_offset_alignment,
+                    core.max_uniform_buffer_binding_size,
+                )
+            } else {
+                (
+                    limits.min_storage_buffer_offset_alignment,
+                    core.max_storage_buffer_binding_size,
+                )
+            };
+            let remaining = buffer
+                .raw
+                .size()
+                .checked_sub(offset)
+                .ok_or_else(|| invalid("compute binding offset out of bounds"))?;
+            let size = size.unwrap_or(remaining);
+            if size > maximum {
+                return Err(WgpuRenderError::Capacity("compute buffer binding size"));
+            }
+            if !offset.is_multiple_of(u64::from(alignment))
+                || size == 0
+                || size > remaining
+                || !size.is_multiple_of(4)
+                || size < u64::from(min_size)
+            {
                 return Err(invalid(format!(
-                    "compute binding requires at least {min_size} bytes"
+                    "compute binding requires aligned in-bounds range of at least {min_size} bytes"
                 )));
             }
-            return Ok(PassResource::Borrowed(buffer.raw.as_entire_binding()));
+            return Ok(PassResource::Borrowed(Resource::Buffer(
+                wgpu::BufferBinding {
+                    buffer: &buffer.raw,
+                    offset,
+                    size: wgpu::BufferSize::new(size),
+                },
+            )));
         }
         let resource = match (self, kind) {
             (
@@ -888,6 +1017,7 @@ struct Dispatch {
     label: String,
     pipeline: wgpu::ComputePipeline,
     groups: Vec<(u32, wgpu::BindGroup)>,
+    indirect: Option<(wgpu::Buffer, u64)>,
     workgroups: [u32; 3],
     images: Vec<WgpuImageOutput>,
 }
@@ -919,13 +1049,49 @@ impl GpuComputeGraph {
         gpu: &GpuContext,
         spec: ComputePassSpec<'_>,
     ) -> Result<(), WgpuRenderError> {
+        self.add_dispatch(gpu, spec, None).await
+    }
+
+    async fn add_dispatch(
+        &mut self,
+        gpu: &GpuContext,
+        spec: ComputePassSpec<'_>,
+        indirect: Option<(&ComputeBuffer, u64)>,
+    ) -> Result<(), WgpuRenderError> {
         self.check_epoch(gpu)?;
         check_epoch(gpu, spec.pipeline.epoch)?;
+        if let Some((buffer, offset)) = indirect {
+            check_epoch(gpu, buffer.epoch)?;
+            buffer.require_usage(wgpu::BufferUsages::INDIRECT)?;
+            if !offset.is_multiple_of(4)
+                || offset
+                    .checked_add(12)
+                    .is_none_or(|end| end > buffer.raw.size())
+            {
+                return Err(invalid(
+                    "indirect dispatch requires three aligned u32 arguments",
+                ));
+            }
+            let writable = wgpu::BufferBindingType::Storage { read_only: false };
+            if spec
+                .bind_groups
+                .iter()
+                .flat_map(|group| group.bindings)
+                .any(|binding| {
+                    binding.buffer().is_some_and(|(other, access)| {
+                        other.raw == buffer.raw && access == writable
+                    })
+                })
+            {
+                return Err(invalid("indirect arguments alias writable storage"));
+            }
+        }
         ComputePassSpec::validate_dispatch(spec.workgroups, &gpu.device().limits())?;
         let mut dispatch = Dispatch {
             label: spec.label.into(),
             pipeline: spec.pipeline.pipeline.clone(),
             groups: Vec::with_capacity(spec.bind_groups.len()),
+            indirect: indirect.map(|(buffer, offset)| (buffer.raw.clone(), offset)),
             workgroups: spec.workgroups,
             images: Vec::new(),
         };
@@ -988,7 +1154,11 @@ impl GpuComputeGraph {
                 pass.set_bind_group(*group, binding, &[]);
             }
             let [x, y, z] = dispatch.workgroups;
-            pass.dispatch_workgroups(x, y, z);
+            if let Some((buffer, offset)) = &dispatch.indirect {
+                pass.dispatch_workgroups_indirect(buffer, *offset);
+            } else {
+                pass.dispatch_workgroups(x, y, z);
+            }
         }
     }
 }

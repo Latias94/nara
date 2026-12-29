@@ -1,4 +1,7 @@
-use std::{cell::RefCell, collections::HashMap, sync::Arc};
+use std::{
+    collections::HashMap,
+    sync::{Arc, Mutex, MutexGuard},
+};
 
 use nara_app::VirtualTime;
 use nara_render_core::{
@@ -65,6 +68,28 @@ pub(crate) const TILE_VIEW_BYTES: u32 = std::mem::size_of::<WgpuTileView>() as u
 #[cfg(all(test, not(target_family = "wasm")))]
 type DrawInspection = fn(&SpriteBatches, &[PreparedView], &RenderFramePacket, Projection);
 
+type PipelinePlan = (RenderTarget, usize, ExtractedView, wgpu::TextureFormat);
+
+#[derive(Default)]
+struct PlannedPipelines(Mutex<Vec<PipelinePlan>>);
+
+impl PlannedPipelines {
+    fn borrow_mut(&self) -> MutexGuard<'_, Vec<PipelinePlan>> {
+        self.0.lock().expect("pipeline planning failed")
+    }
+
+    fn get_mut(&mut self) -> &mut Vec<PipelinePlan> {
+        self.0.get_mut().expect("pipeline planning failed")
+    }
+}
+
+#[cfg(all(test, not(target_family = "wasm")))]
+#[test]
+fn sprite_tile_pass_is_send() {
+    fn assert_send<T: Send>() {}
+    assert_send::<SpriteTilePass>();
+}
+
 /// Draws the packet's ordered 2D views into a scene attachment.
 #[derive(Default)]
 pub struct SpriteTilePass {
@@ -77,7 +102,7 @@ pub struct SpriteTilePass {
     image_producers: std::collections::HashSet<RenderTarget>,
     captures: HashMap<RenderTarget, CapturedTarget2d>,
     recycled_captures: Vec<CapturedTarget2d>,
-    planned_pipelines: RefCell<Vec<(RenderTarget, usize, ExtractedView, wgpu::TextureFormat)>>,
+    planned_pipelines: PlannedPipelines,
     empty_sprites: SpriteBatches,
     empty_scene: crate::sprite_render::scene::ExtractedScene2d,
     particle_device: ParticleDevice,

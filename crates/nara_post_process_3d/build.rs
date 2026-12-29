@@ -1,7 +1,8 @@
 use std::{env, error::Error, path::PathBuf};
 
 use nara_shader_build::build::{
-    BuiltinShader, MultiRootResolver, dependency_shaders_dir, write_builtins_dedup,
+    BuiltinCapabilities, BuiltinShader, MultiRootResolver, dependency_shaders_dir,
+    write_builtins_dedup,
 };
 
 fn main() -> Result<(), Box<dyn Error>> {
@@ -15,6 +16,10 @@ fn main() -> Result<(), Box<dyn Error>> {
         &resolver,
         &[
             BuiltinShader::stock("CAMERA_POST", "post::camera_post"),
+            BuiltinShader {
+                capabilities: BuiltinCapabilities::RayQuery,
+                ..BuiltinShader::stock("SSR_RT", "post::ssr_rt")
+            },
             BuiltinShader::stock("SSR", "post::ssr"),
             BuiltinShader::stock("STYLIZED", "post::stylized"),
         ],

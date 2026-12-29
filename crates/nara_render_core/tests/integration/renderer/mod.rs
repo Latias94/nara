@@ -39,6 +39,7 @@ mod batch;
 #[cfg(all(feature = "image-runtime", feature = "render-prepare"))]
 mod image;
 mod mip_streaming;
+mod parallel;
 
 #[test]
 #[ignore = "requires a native WGPU adapter"]
@@ -411,7 +412,7 @@ impl RenderPass for EditorOverlay {
 
 fn editor_overlay(device: &wgpu::Device, format: wgpu::TextureFormat) -> EditorOverlay {
     let shader = device.create_shader_module(wgpu::ShaderModuleDescriptor {
-        label: None,
+        label: Some("nara_test_overlay_shader"),
         source: wgpu::ShaderSource::Wgsl(
             r"
             @vertex fn vertex(@builtin(vertex_index) i: u32) -> @builtin(position) vec4f {
@@ -425,7 +426,7 @@ fn editor_overlay(device: &wgpu::Device, format: wgpu::TextureFormat) -> EditorO
     });
     EditorOverlay(
         device.create_render_pipeline(&wgpu::RenderPipelineDescriptor {
-            label: None,
+            label: Some("nara_test_overlay_pipeline"),
             layout: None,
             vertex: wgpu::VertexState {
                 module: &shader,
@@ -496,7 +497,7 @@ fn direct_and_leased_targets_share_canvas_alpha_and_editor_overlay() {
     ));
     renderer.check_errors().unwrap();
     let texture = device.create_texture(&wgpu::TextureDescriptor {
-        label: None,
+        label: Some("nara_test_render_target"),
         size: size(extent),
         mip_level_count: 1,
         sample_count: 1,
@@ -741,7 +742,7 @@ fn view_pass_cannot_replace_scene_color_in_hdr_or_direct_rendering() {
         .context()
         .device()
         .create_texture(&wgpu::TextureDescriptor {
-            label: None,
+            label: Some("nara_test_window_target"),
             size: size(extent),
             mip_level_count: 1,
             sample_count: 1,
@@ -1220,12 +1221,12 @@ fn copy_to_readback(
 ) -> (wgpu::Buffer, wgpu::SubmissionIndex) {
     let row_stride = (extent.width * 4).next_multiple_of(wgpu::COPY_BYTES_PER_ROW_ALIGNMENT);
     let buffer = device.create_buffer(&wgpu::BufferDescriptor {
-        label: None,
+        label: Some("nara_test_readback"),
         size: u64::from(row_stride) * u64::from(extent.height),
         usage: wgpu::BufferUsages::MAP_READ | wgpu::BufferUsages::COPY_DST,
         mapped_at_creation: false,
     });
-    let mut encoder = device.create_command_encoder(&Default::default());
+    let mut encoder = nara_render_core::gpu::create_command_encoder(device, "nara_test_readback");
     encoder.copy_texture_to_buffer(
         texture.as_image_copy(),
         wgpu::TexelCopyBufferInfo {

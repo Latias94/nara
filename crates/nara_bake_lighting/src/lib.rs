@@ -11,7 +11,9 @@ use std::{
 
 use nara_asset::{AssetProductRef, SCENE_IMPORTER, source::LinkedSourceEntry};
 use nara_core::fs::CanonicalPath;
-use nara_core::vfs::{join_native_path, strip_verbatim_prefix, to_slash_path};
+#[cfg(windows)]
+use nara_core::vfs::strip_verbatim_prefix;
+use nara_core::vfs::{join_native_path, to_slash_path};
 use nara_core::{AssetId, EntityUuid};
 use nara_reflect::{ComponentSchemaCatalog, ComponentTypeId, Schema};
 use nara_render_data::RenderLayers;

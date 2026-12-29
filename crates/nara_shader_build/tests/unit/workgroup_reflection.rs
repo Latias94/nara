@@ -105,3 +105,28 @@ fn generated_workgroups_share_the_shader_namespace_in_both_orders() {
         );
     }
 }
+
+#[test]
+fn ray_query_preserves_wesl_directive_and_validates_without_wgsl_round_trip() {
+    let source = include_str!("ray_query.wesl");
+    let root: ModulePath = "package::ray_query_probe".parse().unwrap();
+    let mut resolver = VirtualResolver::new();
+    resolver.add_module(root.clone(), source.into());
+    let mut options = compiler_options();
+    options.strip = true;
+    options.mangler = ManglerKind::None;
+    let compiled = wesl::compile(&root, &options, &resolver).unwrap();
+    let wgsl = minify_wgsl(&lowering::emit(&compiled.syntax, |_, _, _| {}));
+    assert!(wgsl.starts_with("enable wgpu_ray_query;"), "{wgsl}");
+    for text in [source, &wgsl] {
+        assert!(validate_wgsl("probe", text, BuiltinCapabilities::Default.into_naga()).is_err());
+        let (module, _) =
+            validate_wgsl("probe", text, BuiltinCapabilities::RayQuery.into_naga()).unwrap();
+        assert!(
+            module
+                .types
+                .iter()
+                .any(|(_, ty)| matches!(ty.inner, naga::TypeInner::RayQuery { .. }))
+        );
+    }
+}

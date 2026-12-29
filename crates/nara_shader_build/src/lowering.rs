@@ -31,6 +31,8 @@ pub fn visit_statements(declaration: &GlobalDeclaration, mut visit: impl FnMut(&
 
 // WESL's module walk can visit imports in different orders. WGSL global declarations are
 // order-independent. Sort their serialized forms to stabilize the artifacts and pipeline keys.
+/// Emit WGSL directly from WESL syntax, retaining module directives for Naga validation.
+/// Never round-trip ray queries through Naga 30's WGSL writer. Its ray query path panics.
 pub fn emit(
     unit: &TranslationUnit,
     mut declaration: impl FnMut(Option<&Ident>, usize, Range<usize>),

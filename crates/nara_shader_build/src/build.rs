@@ -114,12 +114,14 @@ pub enum BuiltinCapabilities {
     Empty,
     Immediates,
     BindlessArrays,
+    RayQuery,
 }
 
 impl BuiltinCapabilities {
     fn into_naga(self) -> Capabilities {
         match self {
             Self::Default => Capabilities::default(),
+            Self::RayQuery => Capabilities::default() | Capabilities::RAY_QUERY,
             Self::BindlessArrays => {
                 Capabilities::default()
                     | Capabilities::TEXTURE_AND_SAMPLER_BINDING_ARRAY

@@ -15,7 +15,26 @@ use crate::{
 use super::RenderPassContext;
 
 /// Records GPU commands into the renderer's current frame encoder.
-pub trait RenderPass {
+pub trait RenderPass: Any {
+    /// A pass can temporarily require host execution even when it has a transfer function.
+    fn supports_pipelined_execution(&self) -> bool {
+        #[cfg(not(target_family = "wasm"))]
+        {
+            self.pipelined_transfer().is_some()
+        }
+        #[cfg(target_family = "wasm")]
+        {
+            false
+        }
+    }
+
+    /// Return a stable, type-checked conversion for this pass. The default keeps
+    /// thread-affine extensions on the host even if they request pipelining.
+    #[cfg(not(target_family = "wasm"))]
+    fn pipelined_transfer(&self) -> Option<crate::gpu::post_process::RenderPassTransfer> {
+        None
+    }
+
     /// Declare image dependencies before graph planning, including during redraw.
     fn frame_image_reads(
         &self,
@@ -66,6 +85,25 @@ pub trait RenderPass {
 
 /// Draws one world view into the scene raster before post-processing and overlays.
 pub trait RenderViewPass: Any {
+    /// A pass can temporarily require host execution even when it has a transfer function.
+    fn supports_pipelined_execution(&self) -> bool {
+        #[cfg(not(target_family = "wasm"))]
+        {
+            self.pipelined_transfer().is_some()
+        }
+        #[cfg(target_family = "wasm")]
+        {
+            false
+        }
+    }
+
+    /// Return a stable, type-checked conversion for this pass. The default keeps
+    /// thread-affine extensions on the host even if they request pipelining.
+    #[cfg(not(target_family = "wasm"))]
+    fn pipelined_transfer(&self) -> Option<crate::gpu::post_process::RenderViewPassTransfer> {
+        None
+    }
+
     /// Stable shader inventory known before device creation.
     fn pipeline_cache_fingerprint(&self) -> Option<[u8; 32]> {
         None
@@ -251,15 +289,20 @@ pub trait RenderPresentationHook {
 }
 
 /// A target-level snapshot assembled from all view passes before publication.
-pub trait TargetPresentation: Default + 'static {
+pub trait TargetPresentation: Default + 'static + crate::gpu::renderer::MaybeSend {
     fn publish(self, world: &World, frame: &RenderFramePacket);
 }
 
-type PresentationPublisher = fn(Box<dyn Any>, &World, &RenderFramePacket);
+#[cfg(not(target_family = "wasm"))]
+type SnapshotValue = dyn Any + Send;
+#[cfg(target_family = "wasm")]
+type SnapshotValue = dyn Any;
+
+type PresentationPublisher = fn(Box<SnapshotValue>, &World, &RenderFramePacket);
 
 /// Publishes each type once, in the order hooks first requested its snapshot.
 #[derive(Default)]
-pub struct TargetPresentations(Vec<(Box<dyn Any>, PresentationPublisher)>);
+pub struct TargetPresentations(Vec<(Box<SnapshotValue>, PresentationPublisher)>);
 
 impl TargetPresentations {
     pub fn snapshot<T: TargetPresentation>(&mut self) -> &mut T {
@@ -288,7 +331,7 @@ impl TargetPresentations {
 
 #[cfg(test)]
 mod tests {
-    use std::{cell::RefCell, rc::Rc};
+    use std::sync::{Arc, Mutex};
 
     use super::*;
     use crate::{
@@ -297,14 +340,14 @@ mod tests {
     };
     use nara_window::{Window, WindowResolution};
 
-    type Log = Rc<RefCell<Vec<u8>>>;
+    type Log = Arc<Mutex<Vec<u8>>>;
 
     #[derive(Default)]
     struct Snapshot<const ID: u8>(Log);
 
     impl<const ID: u8> TargetPresentation for Snapshot<ID> {
         fn publish(self, _: &World, _: &RenderFramePacket) {
-            self.0.borrow_mut().push(ID);
+            self.0.lock().unwrap().push(ID);
         }
     }
 
@@ -326,7 +369,7 @@ mod tests {
             _: &RenderFramePacket,
             all: &mut TargetPresentations,
         ) {
-            all.snapshot::<Snapshot<ID>>().0 = Rc::clone(&self.0);
+            all.snapshot::<Snapshot<ID>>().0 = Arc::clone(&self.0);
         }
 
         fn on_presented(
@@ -334,7 +377,7 @@ mod tests {
             _: &mut World,
             _: &RenderFramePacket,
         ) -> Result<(), WgpuRenderError> {
-            self.0.borrow_mut().push(10 + ID);
+            self.0.lock().unwrap().push(10 + ID);
             Ok(())
         }
     }
@@ -363,6 +406,6 @@ mod tests {
         let packet = &frame.packets()[0];
         registry.on_submitted(&world, packet, None);
         registry.on_presented(&mut world, packet).unwrap();
-        assert_eq!(*log.borrow(), [13, 11, 13, 3, 1]);
+        assert_eq!(*log.lock().unwrap(), [13, 11, 13, 3, 1]);
     }
 }

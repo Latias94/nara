@@ -194,6 +194,7 @@ fn open_project_assets(project: &Path, paths: &ProjectPaths) -> GameResult<Runti
     register_png_importer(&mut importers)?;
     register_audio_importer(&mut importers)?;
     nara::render_core::shader::register_post_process_wesl_importer(&mut importers)?;
+    nara::render_core::shader::register_compute_wesl_importer(&mut importers)?;
     nara::pbr_shader::register_material_3d_wesl_importer(&mut importers)?;
     nara::ui::authoring::register_fret_importers(&mut importers)?;
     register_raw_importer(&mut importers)?;
@@ -278,7 +279,7 @@ mod tests {
     }
 
     #[test]
-    fn editor_play_mount_imports_post_process_wgsl_sources() -> GameResult<()> {
+    fn editor_play_mount_imports_post_process_and_compute_wgsl_sources() -> GameResult<()> {
         const POST_ID: &str = "0193f300-657f-7000-8000-000000000099";
         const POST_WGSL: &str = r#"
 @group(0) @binding(0) var source_texture: texture_2d<f32>;
@@ -298,6 +299,15 @@ mod tests {
                 r#"AssetMeta(id: "{POST_ID}", importer: "nara.post-process-shader", settings: ())"#
             ),
         )?;
+        const COMPUTE_ID: &str = "0193f300-657f-7000-8000-000000000098";
+        const COMPUTE_WGSL: &str = "@compute @workgroup_size(8) fn step() {}";
+        fs::write(assets.join("step.compute.wgsl"), COMPUTE_WGSL)?;
+        fs::write(
+            assets.join("step.compute.wgsl.meta"),
+            format!(
+                r#"AssetMeta(id: "{COMPUTE_ID}", importer: "nara.compute-shader", settings: ())"#
+            ),
+        )?;
         let source = open_project_assets(temporary.path(), &ProjectPaths::default())?;
         let loaded = nara::asset::prepare_asset(
             &source,
@@ -305,6 +315,13 @@ mod tests {
             &nara::render_core::shader::PostProcessShaderLoader,
         )?;
         assert_eq!(loaded.value().wgsl(), POST_WGSL);
+        let compute = nara::asset::prepare_asset(
+            &source,
+            COMPUTE_ID.parse()?,
+            &nara::render_core::shader::ComputeShaderLoader,
+        )?;
+        assert_eq!(compute.value().wgsl(), COMPUTE_WGSL);
+        assert_eq!(compute.value().primary_entry().workgroup_size, [8, 1, 1]);
         Ok(())
     }
 }

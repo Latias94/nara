@@ -1,3 +1,7 @@
+pub use super::skinning;
+mod gpu;
+pub(super) use gpu::ClusterInput;
+pub use gpu::{GpuClusterBackendStatus, GpuClusterConfig, GpuClusterCuller, GpuClusterLists};
 use nara_render_core::gpu::WgpuRenderError;
 pub use nara_render_data_3d::clusters::{ClusterGrid, ClusterSpan, ClusterView};
 use nara_render_data_3d::clusters::{
@@ -37,14 +41,19 @@ fn pack_slices_parallel(plan: &ClusterPackPlan<'_>, slices: [PreparedClusterSlic
 /// Adapts the CPU table limit to the renderer's binding capacity error and runs Pass 2
 /// Z-slice writes in parallel on native targets.
 #[derive(Default)]
-pub struct ClusterLists(nara_render_data_3d::clusters::ClusterLists);
+pub struct ClusterLists {
+    cpu: nara_render_data_3d::clusters::ClusterLists,
+    config: GpuClusterConfig,
+    status: GpuClusterBackendStatus,
+    culler: Option<Box<GpuClusterCuller>>,
+}
 impl ClusterLists {
     pub fn pack(
         &mut self,
         entries: impl Iterator<Item = (u32, ClusterSpan)>,
         limit: u64,
     ) -> Result<&[u32], WgpuRenderError> {
-        self.0
+        self.cpu
             .pack_with(entries, limit, pack_slices)
             .map_err(|_| WgpuRenderError::Capacity("3D cluster lists"))
     }
@@ -54,7 +63,7 @@ impl ClusterLists {
         records: &[u32],
         limit: u64,
     ) -> Result<&[u32], WgpuRenderError> {
-        self.0
+        self.cpu
             .pack_view_full_with(
                 None::<std::iter::Empty<_>>,
                 None::<std::iter::Empty<_>>,
@@ -72,7 +81,7 @@ impl ClusterLists {
         probes: Option<impl Iterator<Item = (u32, ClusterSpan)>>,
         limit: u64,
     ) -> Result<(&[u32], u32), WgpuRenderError> {
-        self.0
+        self.cpu
             .pack_view_with(lights, probes, limit, pack_slices)
             .map_err(|_| WgpuRenderError::Capacity("3D cluster lists"))
     }

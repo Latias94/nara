@@ -6,7 +6,15 @@ use super::{input_layout, ssr::ssr_layout_entries};
 #[test]
 fn webgpu_core_post_process_layouts() {
     for (name, source) in crate::builtin::all_builtins() {
-        assert_webgpu_core(name, source, false);
+        if name == "SSR_RT" {
+            assert!(source.contains("wgpu_ray_query"));
+            assert_eq!(
+                crate::builtin::SSR_RT_CS_SSR_WORKGROUP_SIZE,
+                crate::builtin::SSR_CS_SSR_WORKGROUP_SIZE
+            );
+        } else {
+            assert_webgpu_core(name, source, false);
+        }
     }
     let camera = assert_webgpu_core("camera", crate::builtin::CAMERA_POST(), false);
     for (name, counts) in [
@@ -97,4 +105,112 @@ fn webgpu_core_multi_pass_rejects_excess_texture_bindings() {
         output: None,
     }];
     assert!(MultiPassEffect::new("over_budget", "", 16, &[], OVER_BUDGET).is_err());
+}
+
+#[cfg(all(test, not(target_family = "wasm")))]
+#[test]
+fn ssr_rt_preserves_bindings_and_lowers_on_metal() {
+    use wgpu::naga::{
+        self, TypeInner,
+        valid::{Capabilities, ValidationFlags, Validator},
+    };
+    let module = naga::front::wgsl::parse_str(crate::builtin::SSR_RT()).unwrap();
+    let info = Validator::new(
+        ValidationFlags::all(),
+        Capabilities::default() | Capabilities::RAY_QUERY,
+    )
+    .validate(&module)
+    .unwrap();
+    assert_eq!(module.entry_points.len(), 1);
+    let entry = &module.entry_points[0];
+    assert_eq!(entry.workgroup_size, [8, 8, 1]);
+    let mut slots = [0u32; 2];
+    for (handle, var) in module.global_variables.iter() {
+        let Some(binding) = var.binding else { continue };
+        slots[binding.group as usize] |= 1 << binding.binding;
+        if binding.group == 1 {
+            assert!(!info.get_entry_point(0)[handle].is_empty());
+            match binding.binding {
+                0 => assert!(matches!(
+                    module.types[var.ty].inner,
+                    TypeInner::AccelerationStructure {
+                        vertex_return: false
+                    }
+                )),
+                1 => assert!(matches!(
+                    module.types[var.ty].inner,
+                    TypeInner::Array { stride: 64, .. }
+                )),
+                _ => panic!("unexpected scene binding {binding:?}"),
+            }
+        }
+    }
+    assert_eq!(slots, [0x1df, 0x3]);
+    #[cfg(target_os = "macos")]
+    {
+        use naga::back::msl;
+        let mut resources = msl::EntryPointResources {
+            sizes_buffer: Some(3),
+            ..Default::default()
+        };
+        for binding in module
+            .global_variables
+            .iter()
+            .filter_map(|(_, var)| var.binding)
+        {
+            let mut target = msl::BindTarget::default();
+            match (binding.group, binding.binding) {
+                (0, 0) => target.buffer = Some(0),
+                (0, 2) => target.sampler = Some(msl::BindSamplerTarget::Resource(0)),
+                (1, slot) => target.buffer = Some(1 + slot as u8),
+                (_, slot) => target.texture = Some(slot as u8),
+            }
+            resources.resources.insert(binding, target);
+        }
+        let options = msl::Options {
+            lang_version: (3, 0),
+            fake_missing_bindings: false,
+            per_entry_point_map: [(entry.name.clone(), resources)].into(),
+            ..Default::default()
+        };
+        let (_, result) = msl::write_string(&module, &info, &options, &Default::default()).unwrap();
+        result.entry_point_names[0].as_ref().unwrap();
+    }
+}
+
+#[test]
+fn ssr_pose_maps_the_mirror_patch_to_the_wall_behind_the_eye() {
+    use bytemuck::Zeroable;
+    use nara_core::{Mat4, Quat, Vec3};
+    use nara_scene::spatial::Transform;
+
+    let eye = Vec3::new(24., 3., 0.);
+    let pose = Transform::from_translation(eye)
+        .try_looking_at(Vec3::new(24., 0., -0.45), Vec3::Y)
+        .unwrap();
+    for parity in [-1., 1.] {
+        let matrix =
+            Mat4::from_scale_rotation_translation(Vec3::new(parity, 1., 1.), pose.rotation, eye);
+        let mut uniform = super::CameraUniform::zeroed();
+        uniform.set_ssr_pose(matrix, eye);
+        let p = Vec3::new(uniform.extra[2], uniform.extra[3], uniform.tilt[3]);
+        let r2 = p.length_squared();
+        let q = Quat::from_vec4((2.0 * p).extend(1. - r2) / (1. + r2));
+        assert_eq!(uniform.extra[1], 0.);
+        for (x, y) in [(76., 124.), (115., 139.)] {
+            let slope = (0.95_f32 * 0.5).tan() / 72.;
+            let ray = Vec3::new((x + 0.5 - 96.) * slope, (72. - y - 0.5) * slope, -1.).normalize();
+            let incident = q * Vec3::new(ray.x * uniform.extra[1].signum(), ray.y, ray.z);
+            assert!(incident.abs_diff_eq(matrix.transform_vector3(ray), 1e-5));
+            let floor = eye - incident * (eye.y / incident.y);
+            let reflected = incident.reflect(Vec3::Y);
+            let t = (2.45 - floor.z) / reflected.z;
+            let hit = floor + t * reflected;
+            assert!((0.02..25.).contains(&t));
+            assert!(
+                (19.0..29.0).contains(&hit.x) && (3.0..14.0).contains(&hit.y),
+                "{hit:?}"
+            );
+        }
+    }
 }

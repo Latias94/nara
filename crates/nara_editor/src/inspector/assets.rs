@@ -47,15 +47,8 @@ impl BoundField {
             (_, "audio" | "sound" | "audio_clip" | "clip") => Kind::Audio,
             (_, "font") => Kind::Font,
             (_, "shader") => {
-                return matches!(
-                    kind,
-                    Some(
-                        Kind::Shader2d
-                            | Kind::Shader3d
-                            | Kind::PostProcessShader
-                            | Kind::FretShader
-                    )
-                ) || importer == Some(nara_asset::SHADER_LIB_IMPORTER);
+                return kind.is_some_and(Kind::is_shader)
+                    || importer == Some(nara_asset::SHADER_LIB_IMPORTER);
             }
             _ => return true,
         };
