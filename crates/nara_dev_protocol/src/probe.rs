@@ -143,7 +143,29 @@ pub struct ProbeReport {
 }
 
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct ProbePlacementPlan {
+    pub uniform_scale: f32,
+    pub pivot_offset: [f32; 3],
+    pub fitted_min: [f32; 3],
+    pub fitted_max: [f32; 3],
+}
+
+#[derive(Debug, Default, Clone, PartialEq, Serialize, Deserialize)]
 pub struct ProbeModelFacts {
+    pub rest_bounds: Option<[[f32; 3]; 2]>,
+    pub recommended_placement: Option<ProbePlacementPlan>,
+    #[serde(default)]
+    pub lod0_triangles: u64,
+    #[serde(default)]
+    pub missing_base_color_textures: usize,
+    #[serde(default)]
+    pub degenerate_uv_triangles: usize,
+    #[serde(default)]
+    pub missing_texcoord_primitives: usize,
+    #[serde(default)]
+    pub duplicate_geometry_groups: usize,
+    #[serde(default)]
+    pub unchecked_primitives: usize,
     pub format: String,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub gltf_version: Option<String>,
@@ -176,6 +198,12 @@ pub struct ProbeModelFacts {
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct ProbeSkeletonFacts {
     pub name: Option<String>,
+    #[serde(default)]
+    pub rig_convention: Option<String>,
+    #[serde(default)]
+    pub matched_humanoid_bones: Vec<String>,
+    #[serde(default)]
+    pub missing_core_humanoid_bones: Vec<String>,
     pub joint_count: usize,
     pub root_joint: Option<String>,
     #[serde(default, skip_serializing_if = "Vec::is_empty")]

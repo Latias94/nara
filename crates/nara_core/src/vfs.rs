@@ -22,6 +22,8 @@ pub use native::{
 pub use native_path::encode_wide_nul;
 #[cfg(target_os = "macos")]
 pub use native_path::is_verified_macos_system_symlink;
+#[cfg(all(any(unix, windows), feature = "native-fs"))]
+pub(crate) use native_path::strip_prefix_under;
 #[cfg(any(unix, windows))]
 pub use native_path::{
     canonical_path, is_link, join_native_path, reject_link_components,
@@ -33,9 +35,7 @@ pub fn contains_path(root: &std::path::Path, candidate: &std::path::Path) -> boo
     let exact = candidate.starts_with(root);
     #[cfg(windows)]
     if !exact {
-        return candidate
-            .ancestors()
-            .any(|ancestor| same_path(root, ancestor));
+        return native_path::strip_prefix_under(root, candidate).is_some();
     }
     exact
 }
