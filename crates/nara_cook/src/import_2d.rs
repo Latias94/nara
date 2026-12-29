@@ -28,19 +28,29 @@ use serde::{
 use std::fmt;
 
 mod aseprite;
+#[cfg(feature = "2d")]
+mod aseprite_binary;
 #[cfg(feature = "delivery")]
 pub(crate) mod cook;
 mod ldtk;
+mod ldtk_external;
 mod semantic;
 #[cfg(feature = "2d")]
 mod tile_scene;
 mod tiled;
+#[cfg(feature = "2d")]
+mod tmx;
 pub use aseprite::*;
+#[cfg(feature = "2d")]
+pub use aseprite_binary::*;
 pub use ldtk::*;
+pub use ldtk_external::*;
 pub use semantic::*;
 #[cfg(feature = "2d")]
 pub use tile_scene::{LoweredMapScene, lower_ldtk_scene, lower_tiled_scene};
 pub use tiled::*;
+#[cfg(feature = "2d")]
+pub use tmx::*;
 
 /// Resolve an atlas reference relative to its source without leaving the asset root.
 pub fn resolve_image_path(entry: &str, image: &str) -> Result<nara_asset::AssetSourcePath, String> {
