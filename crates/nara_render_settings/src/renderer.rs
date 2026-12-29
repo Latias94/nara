@@ -104,6 +104,7 @@ impl GpuProfilerConfig {
 
 /// Selects how the main 3D raster submits static opaque and masked geometry.
 #[derive(Debug, Default, Clone, Copy, PartialEq, Eq)]
+#[cfg_attr(feature = "serde", derive(serde::Serialize, serde::Deserialize))]
 pub enum GpuDrivenMode {
     /// Use indirect draws on devices with the required WebGPU capabilities.
     #[default]
@@ -120,6 +121,7 @@ pub enum GpuDrivenMode {
 /// profiling tools can diagnose why any material stayed on Tier 1 bindful bindings
 /// instead of joining the shared Bindless `LeanPbr` table (zero silent performance cliffs).
 #[derive(Debug, Default, Clone, Copy, PartialEq, Eq)]
+#[cfg_attr(feature = "serde", derive(serde::Serialize, serde::Deserialize))]
 pub struct BindlessAdmissionStats {
     /// Stock `LeanPbr` materials admitted to the shared bindless Group 2 table.
     pub admitted: usize,
@@ -147,6 +149,7 @@ pub struct BindlessAdmissionStats {
 /// depth, recovery, color and geometry replays. Excludes probes, selection, fullscreen
 /// passes and feature-owned draws. Indirect calls count even when the GPU culls all instances.
 #[derive(Debug, Default, Clone, Copy, PartialEq, Eq)]
+#[cfg_attr(feature = "serde", derive(serde::Serialize, serde::Deserialize))]
 pub struct MaterialSubmissionStats {
     pub direct_draw_calls: usize,
     pub indirect_draw_calls: usize,
@@ -170,6 +173,7 @@ pub struct MaterialSubmissionStats {
 
 /// Counters from the most recent submission of one 3D view.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[cfg_attr(feature = "serde", derive(serde::Serialize, serde::Deserialize))]
 pub struct GpuDrivenStats {
     pub requested_mode: GpuDrivenMode,
     /// The resolved device mode, which can still submit individual draws directly.
@@ -185,6 +189,93 @@ pub struct GpuDrivenStats {
     /// Device-wide geometry pool residency at the time of submission.
     pub pool_pages: usize,
     pub pool_bytes: u64,
+}
+
+/// Selects how the renderer schedules command recording and GPU submission relative to simulation.
+#[derive(Debug, Default, Clone, Copy, PartialEq, Eq, Hash)]
+#[cfg_attr(feature = "serde", derive(serde::Serialize, serde::Deserialize))]
+pub enum RenderThreadingMode {
+    /// Record and submit on the calling thread within the same frame (deterministic, minimal latency).
+    #[default]
+    SingleThreaded,
+    /// Record independent graph passes (such as shadow cascades and multi-views) in parallel on
+    /// worker threads within the same frame with zero added frame latency.
+    SameFrameParallel,
+    /// Freeze an immutable extract snapshot on the main thread and hand command recording plus
+    /// submission to a dedicated background render thread with bounded depth `1` (maximum CPU/GPU
+    /// overlap; up to one frame of presentation latency).
+    Pipelined,
+}
+
+/// World resource controlling renderer threading policy, sampled on each render submission.
+#[derive(Resource, Debug, Default, Clone, Copy, PartialEq, Eq)]
+#[cfg_attr(feature = "serde", derive(serde::Serialize, serde::Deserialize))]
+pub struct RenderThreadingConfig {
+    pub mode: RenderThreadingMode,
+}
+
+impl RenderThreadingConfig {
+    #[must_use]
+    pub const fn new(mode: RenderThreadingMode) -> Self {
+        Self { mode }
+    }
+}
+
+/// Explicit cause reported whenever effective threading downgrades from the requested mode.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+#[cfg_attr(feature = "serde", derive(serde::Serialize, serde::Deserialize))]
+pub enum RenderThreadingFallback {
+    /// Target platform does not support OS worker threads (such as single-threaded Wasm).
+    UnsupportedPlatform,
+    /// A synchronous barrier was requested for this frame (readback, surface resize, capture, or pick).
+    SyncBarrierRequested,
+    /// Active render passes or custom hooks require main-thread execution.
+    MainThreadPassRequired,
+    /// Render workload stayed below the parallel encoder fan-out threshold.
+    BelowParallelThreshold,
+    /// Dedicated background render thread is not active on this host or offscreen driver.
+    RenderThreadUnavailable,
+}
+
+/// White-box telemetry describing the requested vs. effective threading mode for a submission.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[cfg_attr(feature = "serde", derive(serde::Serialize, serde::Deserialize))]
+pub struct RenderThreadingStatus {
+    pub requested: RenderThreadingMode,
+    pub effective: RenderThreadingMode,
+    pub fallback_reason: Option<RenderThreadingFallback>,
+    /// Number of parallel command encoders merged for this submission (`1` when serial).
+    pub parallel_encoders: u32,
+    /// Number of frames currently queued behind the pipelined render thread (`0` or `1`).
+    pub pipelined_depth: u32,
+}
+
+impl Default for RenderThreadingStatus {
+    fn default() -> Self {
+        Self {
+            requested: RenderThreadingMode::SingleThreaded,
+            effective: RenderThreadingMode::SingleThreaded,
+            fallback_reason: None,
+            parallel_encoders: 1,
+            pipelined_depth: 0,
+        }
+    }
+}
+
+impl RenderThreadingStatus {
+    #[must_use]
+    pub const fn single_threaded(
+        requested: RenderThreadingMode,
+        fallback_reason: Option<RenderThreadingFallback>,
+    ) -> Self {
+        Self {
+            requested,
+            effective: RenderThreadingMode::SingleThreaded,
+            fallback_reason,
+            parallel_encoders: 1,
+            pipelined_depth: 0,
+        }
+    }
 }
 
 /// World resource read at the start of each render submission.
@@ -879,6 +970,36 @@ mod tests {
         assert_eq!(sanitized.resolved_min_screen_pixels(), 0.0);
         assert_eq!(sanitized.resolved_shadow_min_texels(), 0.0);
         assert!(!sanitized.shadow_indirect);
+    }
+
+    #[test]
+    fn render_threading_status_reports_defaults_and_fallbacks() {
+        let cfg = RenderThreadingConfig::default();
+        assert_eq!(cfg.mode, RenderThreadingMode::SingleThreaded);
+
+        let default_status = RenderThreadingStatus::default();
+        assert_eq!(
+            default_status.requested,
+            RenderThreadingMode::SingleThreaded
+        );
+        assert_eq!(
+            default_status.effective,
+            RenderThreadingMode::SingleThreaded
+        );
+        assert_eq!(default_status.fallback_reason, None);
+        assert_eq!(default_status.parallel_encoders, 1);
+        assert_eq!(default_status.pipelined_depth, 0);
+
+        let downgraded = RenderThreadingStatus::single_threaded(
+            RenderThreadingMode::Pipelined,
+            Some(RenderThreadingFallback::SyncBarrierRequested),
+        );
+        assert_eq!(downgraded.requested, RenderThreadingMode::Pipelined);
+        assert_eq!(downgraded.effective, RenderThreadingMode::SingleThreaded);
+        assert_eq!(
+            downgraded.fallback_reason,
+            Some(RenderThreadingFallback::SyncBarrierRequested)
+        );
     }
 }
 

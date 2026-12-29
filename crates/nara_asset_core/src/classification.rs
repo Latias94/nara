@@ -139,6 +139,7 @@ suffix_table! {
         VFX_GRAPH_IMPORTER = "nara.vfx-graph", VFX_GRAPH_EXTENSIONS = &["vfxgraph.ron"], Imported(VfxEffect3d), RequireCooked;
         SHADER_3D_IMPORTER = "nara.shader-3d", SHADER_3D_EXTENSIONS = &["3d.wesl", "3d.wgsl"], Imported(Shader3d), Inherit;
         POST_PROCESS_SHADER_IMPORTER = "nara.post-process-shader", POST_PROCESS_SHADER_EXTENSIONS = &["post.wesl", "post.wgsl"], Imported(PostProcessShader), Inherit;
+        COMPUTE_SHADER_IMPORTER = "nara.compute-shader", COMPUTE_SHADER_EXTENSIONS = &["compute.wesl", "compute.wgsl"], Imported(ComputeShader), Inherit;
         SHADER_LIB_IMPORTER = "nara.shader-lib", SHADER_LIB_EXTENSIONS = &["wesl", "wgsl"], NoProduct, RequireCooked;
         FRET_DOCUMENT_IMPORTER = "nara.fret", FRET_DOCUMENT_EXTENSIONS = &["fret"], Imported(FretBundle), RequireCooked;
         FRET_ATLAS_IMPORTER = "nara.fret-atlas", FRET_ATLAS_EXTENSIONS = &["atlas.json"], Imported(FretAtlas), RequireCooked;
