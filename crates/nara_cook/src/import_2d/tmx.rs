@@ -572,6 +572,14 @@ pub fn import_tiled_tmx(
     bytes: &[u8],
     resolve_external: &mut dyn FnMut(&str) -> Result<Vec<u8>, Import2dError>,
 ) -> Result<ImportedTiledMap, Import2dError> {
+    parse_scoped("", bytes, resolve_external)
+}
+
+pub(super) fn parse_scoped(
+    entry: &str,
+    bytes: &[u8],
+    resolve_external: &mut dyn FnMut(&str) -> Result<Vec<u8>, Import2dError>,
+) -> Result<ImportedTiledMap, Import2dError> {
     let mut limits = Limits {
         bytes: MAX_SOURCE_BYTES,
         elements: MAX_ELEMENTS,
@@ -599,11 +607,27 @@ pub fn import_tiled_tmx(
                 let gid = tag.value("firstgid")?;
                 let set = if let Some(path) = tag.get("source") {
                     xml.end()?;
-                    let path = relative("", path)?;
+                    let path = relative(entry, path)?;
                     if !seen.insert(path.clone()) {
                         return Err(Invalid("duplicate TSX dependency"));
                     }
-                    external(&resolve_external(&path)?, &path, gid, xml.limits)?
+                    let mut set = external(&resolve_external(&path)?, &path, gid, xml.limits)?;
+                    // Return paths relative to the map, just like embedded definitions.
+                    let prefix = "../".repeat(entry.matches('/').count());
+                    if let Some(image) = &mut set.image {
+                        image.insert_str(0, &prefix);
+                    }
+                    for (key, value) in &mut set.properties {
+                        if matches!(
+                            key.as_str(),
+                            "normal_map" | "specular_roughness_map" | "mask_map"
+                        ) && let TiledPropertyValue::File(v) | TiledPropertyValue::String(v) =
+                            value
+                        {
+                            v.insert_str(0, &prefix);
+                        }
+                    }
+                    set
                 } else {
                     xml.tileset(tag, gid)?
                 };

@@ -616,6 +616,7 @@ impl Surfaces {
 }
 
 struct SurfaceSources<'a> {
+    products: super::ProductCache,
     project: ProjectAssetSource<'a>,
     database: &'a ProjectAssetDatabase,
     scope: &'a AssetPathScope,
@@ -651,6 +652,21 @@ impl SurfaceSources<'_> {
 
     fn subproduct(&mut self, key: AssetProductRef, expected: NpakEntryKind) -> Result<&[u8]> {
         let id = key.source_id();
+        use nara_asset::ResolveProduct;
+        if self
+            .database
+            .record_for_stable_id(id)
+            .and_then(AssetRecord::meta)
+            .is_some_and(|m| m.importer() == nara_asset::ASEPRITE_IMPORTER)
+        {
+            let bundle = self
+                .products
+                .get(&self.project, self.database, self.scope, id)?;
+            return Ok(&bundle
+                .resolve_product(key, expected)
+                .map_err(|_| RemovedImageProduct)?
+                .bytes);
+        }
         if !self.bundles.contains_key(&id) {
             let meta = self.meta(key, nara_asset::MODEL_IMPORTER)?;
             let data = self.read(id, ImportDependencyIo::MAX_FILE_BYTES)?;
@@ -662,12 +678,11 @@ impl SurfaceSources<'_> {
             let bundle = registry.import(&data, &context)?;
             self.bundles.insert(id, bundle);
         }
-        let product = self.bundles[&id].get(key);
-        if expected == NpakEntryKind::Image && product.is_none_or(|p| p.kind != expected) {
-            return Err(RemovedImageProduct.into());
-        }
-        let product = product.context("missing override subproduct")?;
-        ensure!(product.kind == expected, "wrong override product type");
+        let product = match self.bundles[&id].resolve_product(key, expected) {
+            Ok(product) => product,
+            Err(_) if expected == NpakEntryKind::Image => return Err(RemovedImageProduct.into()),
+            Err(error) => return Err(error.into()),
+        };
         Ok(&product.bytes)
     }
 
@@ -762,9 +777,11 @@ impl PreviewAssets {
         scope: &AssetPathScope,
         previous: Option<&Self>,
         overrides: Vec<AssetProductRef>,
-        image_products: Vec<AssetProductRef>,
+        images_and_products: (Vec<AssetProductRef>, super::ProductCache),
     ) {
+        let (image_products, products) = images_and_products;
         let mut sources = SurfaceSources {
+            products,
             project: ProjectAssetSource::new(directory, database),
             database,
             scope,

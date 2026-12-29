@@ -240,6 +240,29 @@ pub(crate) fn decode<'a>(
         }
         NpakEntryKind::SpriteAnimation => {
             SpriteAnimationSet::from_cooked(bytes).map_err(|error| error.to_string())?;
+            for &dep in dependencies {
+                if dep.source_id() != reference.source_id() {
+                    continue;
+                }
+                for name in [
+                    "sheet",
+                    "sheet_normal",
+                    "sheet_emissive",
+                    "sheet_mask",
+                    "atlas",
+                ] {
+                    if AssetProductRef::named(reference.source_id(), name) == Some(dep) {
+                        refs.required_typed.push((
+                            dep,
+                            if name == "atlas" {
+                                NpakEntryKind::FretAtlas
+                            } else {
+                                NpakEntryKind::Image
+                            },
+                        ));
+                    }
+                }
+            }
         }
         NpakEntryKind::PropertyAnimation => {
             let clip =
