@@ -54,7 +54,8 @@ impl App {
     /// Runs exact fixed steps as one headless frame, preserving elapsed-time debt.
     /// [`CoreStage::TaskUpdate`], frame intent, frame state transitions, and frame cleanup
     /// run once. Fixed states and messages advance per tick. An exit request stops the batch
-    /// after the current tick.
+    /// after the current tick. A closed fixed-tick gate returns a paused status with the
+    /// completed prefix. Retry the remaining steps once the gate opens.
     ///
     /// The batch runs [`FixedPreStep`] and [`CoreStage::FixedUpdate`] without `PreUpdate` or
     /// `Update`. Use [`Self::add_fixed_message`] and [`Self::insert_fixed_state`] for gameplay
@@ -307,6 +308,9 @@ impl App {
         started_at: Instant,
         poll_services: bool,
     ) -> Result<AppFrameOutcome, AppRunError> {
+        if time.steps > 0 && !self.fixed_tick_admitted() {
+            return self.blocked_fixed_outcome();
+        }
         time.start(&mut self.world, started_at, !poll_services);
         #[cfg(feature = "telemetry")]
         crate::RuntimeTelemetry::open(&mut self.world);
@@ -374,6 +378,10 @@ impl App {
                 self.transition_states(StateCadence::Frame)?;
             }
             for _ in 0..time.steps {
+                if !self.fixed_tick_admitted() {
+                    time.paused = true;
+                    break;
+                }
                 if time::get::<AppExitRequests>(&self.world)?
                     .requested()
                     .is_some()
@@ -418,6 +426,17 @@ impl App {
         #[cfg(feature = "telemetry")]
         crate::RuntimeTelemetry::end_step(&mut self.world, fixed_start);
         Ok(())
+    }
+
+    /// Register a read-only capacity check before clock advancement and fixed input.
+    /// A blocked boundary ends the batch with only completed steps counted.
+    pub fn add_fixed_tick_gate(&mut self, gate: fn(&World) -> bool) {
+        self.bump_configuration();
+        self.fixed_gates.push(gate);
+    }
+
+    pub fn fixed_tick_admitted(&self) -> bool {
+        self.fixed_gates.iter().all(|gate| gate(&self.world))
     }
 
     pub(super) fn frame_schedule(&mut self, stage: impl ScheduleLabel) -> Result<(), AppRunError> {

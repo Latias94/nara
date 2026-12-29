@@ -1,5 +1,5 @@
 use super::*;
-fn request(expected_revision: Option<SaveRevision>, id: u128) -> ManagedImportRequest {
+pub(super) fn request(expected_revision: Option<SaveRevision>, id: u128) -> ManagedImportRequest {
     ManagedImportRequest {
         expected_revision,
         operation_id: SaveOperationId(id),
@@ -249,4 +249,38 @@ fn explicit_recovery_resubmits_only_the_uncertain_cas() {
         }
         assert!(!local.has_pending_write());
     }
+}
+
+#[test]
+fn failed_automatic_refresh_preserves_first_unreported_import_conflict() {
+    let backend = MemorySaveBackend::default();
+    let abort_load = Arc::new(AtomicBool::new(false));
+    let mut local = DesktopSaveSlot::with_store_blocking(
+        config(),
+        SaveStore::with_backend(InspectFault {
+            backend: backend.clone(),
+            blocked: Default::default(),
+            inspections: Default::default(),
+            abort_load: abort_load.clone(),
+        }),
+    );
+    let before = local.observed_revision();
+    slot(&backend)
+        .checkpoint_blocking(Progress::new(8, 9))
+        .unwrap();
+    abort_load.store(true, Ordering::Relaxed);
+    local.try_import_verified(request(before, 92)).unwrap();
+    let deadline = std::time::Instant::now() + Duration::from_secs(5);
+    loop {
+        local.poll(Duration::ZERO);
+        if local.status() == &SaveSlotStatus::Error(SaveError::Aborted.to_string()) {
+            break;
+        }
+        assert!(std::time::Instant::now() < deadline, "{:?}", local.status());
+        std::thread::yield_now();
+    }
+    assert!(matches!(
+        local.flush_blocking(),
+        Err(SaveError::Conflict { .. })
+    ));
 }

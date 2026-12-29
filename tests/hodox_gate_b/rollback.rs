@@ -4,7 +4,7 @@ use nara_ai::{
     krisix_spatial::prelude::{FlowNext, FlowSample},
     *,
 };
-use nara_app::{CoreStage, FixedCheckpoint, FixedSimSet};
+use nara_app::{CoreStage, FixedCheckpoint, FixedResourceCheckpoint, FixedSimSet};
 use nara_ecs::{IntoScheduleConfigs, World};
 use nara_input::{
     ActionContext, ActionValue, FixedActionState, InputPlugin, InputSeatId, RecordedActions,
@@ -31,6 +31,9 @@ struct AiPortableParticipant;
 impl PortableParticipant for AiPortableParticipant {
     fn section_id(&self) -> &'static str {
         AiAgent::KEY
+    }
+    fn covered_checkpoint_keys(&self) -> &'static [&'static str] {
+        &[AiRuntime::KEY]
     }
     fn export(&self, world: &World) -> Result<Vec<u8>, NetError> {
         let runtime = world
@@ -190,7 +193,7 @@ fn runner(candidate: bool, mismatch: bool) -> Result<RollbackWorldRunner, NetErr
     let config = KernelConfig::for_brain(&brain, 16, 8);
     let mut ai = AiRuntime::new(brain, config, 2, 16).unwrap();
     ai.attach_spatial(field(1, 16)).unwrap();
-    ai.capture().unwrap();
+    AiRuntime::capture(&mut ai).unwrap();
     app.insert_resource(ai).unwrap();
     let mut grid = TiledNavMesh3d::new(grid_config()).unwrap();
     grid.prepare_batch(
@@ -602,4 +605,30 @@ pub(super) fn qualify() {
     };
     assert!(sections(&reencoded) == sections(&checkpoint));
     assert_eq!(replay(&mut other), expected);
+}
+
+#[test]
+fn composite_ai_section_exclusively_owns_both_fixed_descriptors() {
+    struct Duplicate(&'static str, &'static [&'static str]);
+    impl PortableParticipant for Duplicate {
+        fn section_id(&self) -> &'static str {
+            self.0
+        }
+        fn covered_checkpoint_keys(&self) -> &'static [&'static str] {
+            self.1
+        }
+        fn export(&self, _: &World) -> Result<Vec<u8>, NetError> {
+            unreachable!()
+        }
+        fn import(&self, _: &mut World, _: &[u8]) -> Result<(), NetError> {
+            unreachable!()
+        }
+    }
+    let mut r = runner(false, false).unwrap();
+    assert!(r.coverage_audit().is_portable_ready());
+    assert!(r.register_portable(Duplicate(AiRuntime::KEY, &[])).is_err());
+    for key in [&[AiAgent::KEY], &[AiRuntime::KEY], &["unknown"]] {
+        assert!(r.register_portable(Duplicate("other", key)).is_err());
+    }
+    r.register_portable(Duplicate("other", &[])).unwrap();
 }

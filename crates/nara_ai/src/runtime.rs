@@ -305,6 +305,8 @@ pub struct AiRuntime {
     pub(crate) instance_id: u64,
     pub(crate) brain: Arc<CompiledBrain<'static>>,
     pub(crate) kernel: Kernel<'static, 'static>,
+    deferred_channels: usize,
+    deferred_limit: usize,
     batches: Vec<BatchOutput<'static>>,
     pub trace: DecisionTrace,
     pub(crate) optional_budget: u32,
@@ -347,8 +349,35 @@ impl AiRuntime {
         workers: usize,
         snapshot_capacity: usize,
     ) -> Result<Self, AiError> {
+        Self::with_deferred_limit(
+            brain,
+            config,
+            workers,
+            snapshot_capacity,
+            Self::MAX_DEFERRED_EFFECTS,
+        )
+    }
+    /// Set a host-side settlement queue budget that can admit at least one full tick.
+    pub fn with_deferred_limit(
+        brain: Arc<CompiledBrain<'static>>,
+        config: KernelConfig,
+        workers: usize,
+        snapshot_capacity: usize,
+        deferred_limit: usize,
+    ) -> Result<Self, AiError> {
         let _fp = DeterministicFpGuard::enter();
         if workers == 0 || snapshot_capacity < 2 {
+            return Err(AiError::InvalidConfiguration);
+        }
+        let deferred_channels = brain
+            .actions()
+            .iter()
+            .filter(|a| a.delivery == ActionDeliveryPolicy::DeferredUntilSettlement)
+            .fold(0u32, |mask, a| mask | (1 << a.channel.0))
+            .count_ones() as usize;
+        if deferred_limit > Self::MAX_DEFERRED_EFFECTS
+            || config.max_agents.saturating_mul(deferred_channels) > deferred_limit
+        {
             return Err(AiError::InvalidConfiguration);
         }
         let kernel = Kernel::new_shared(brain.clone(), config)?;
@@ -368,6 +397,8 @@ impl AiRuntime {
             brain,
             kernel,
             batches,
+            deferred_channels,
+            deferred_limit,
             trace,
             optional_budget: u32::MAX,
             delivery: Delivery {
@@ -603,9 +634,13 @@ impl AiRuntime {
         self.delivery.deferred.len()
     }
     pub(crate) fn reserve_delivery(&self, agents: usize) -> Result<(), AiError> {
-        // At most one Enter per live channel can be committed in a tick.
-        let reserve = agents.saturating_mul(usize::from(self.brain.num_channels()));
-        if reserve > Self::MAX_DEFERRED_EFFECTS - self.pending_deferred_effects() {
+        // Only deferred channels allocate the bounded settlement tail.
+        let reserve = agents.saturating_mul(self.deferred_channels);
+        if reserve
+            > self
+                .deferred_limit
+                .saturating_sub(self.pending_deferred_effects())
+        {
             return Err(AiError::DeferredCapacity);
         }
         Ok(())
@@ -623,6 +658,7 @@ impl AiRuntime {
             return Err(e.clone());
         }
         let _fp = DeterministicFpGuard::enter();
+        self.clear_ready_effects();
         self.reserve_delivery(self.kernel.live_agent_ids().len())?;
         let view = world.read_view();
         // Preflight failures leave the simulation retryable at the same boundary.

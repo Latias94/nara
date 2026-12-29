@@ -48,11 +48,13 @@ impl<T: Schema, B: ManagedBackend> ManagedSaveSlot<T, B> {
         {
             return SaveCloseOutcome::Indeterminate;
         }
+        if self.queued.is_none() && matches!(self.request_state(), SaveRequestState::Rejected(_)) {
+            return SaveCloseOutcome::Rejected;
+        }
         if self.has_pending_write() {
             return SaveCloseOutcome::Pending;
         }
         match self.request_state() {
-            SaveRequestState::Rejected(_) => SaveCloseOutcome::Rejected,
             SaveRequestState::Committed(receipt) => SaveCloseOutcome::Committed(*receipt),
             _ => SaveCloseOutcome::Idle,
         }
@@ -63,11 +65,13 @@ impl<T: Schema, B: ManagedBackend> ManagedSaveSlot<T, B> {
 struct Managers(Vec<fn(&mut World, &mut Outcomes)>);
 #[derive(Default)]
 struct Outcomes {
+    elapsed: Duration,
     pending: bool,
     rejected: bool,
     indeterminate: bool,
 }
 struct Close {
+    last_poll: Option<nara_app::Instant>,
     callbacks: Vec<fn(&mut World, &mut Outcomes)>,
 }
 
@@ -76,6 +80,7 @@ pub(super) fn register<T: Schema, B: ManagedBackend>(app: &mut App) -> Result<()
         app.register_close_participant(
             RuntimeCloseParticipantId::new("nara.save"),
             Close {
+                last_poll: None,
                 callbacks: Vec::new(),
             },
         )?;
@@ -95,18 +100,18 @@ fn drive<T: Schema, B: ManagedBackend>(world: &mut World, out: &mut Outcomes) {
     };
     manager.closing = true;
     for slot in manager.slots.values_mut() {
-        slot.closing = true;
+        if !slot.closing {
+            slot.retry_in = Duration::ZERO;
+            slot.closing = true;
+        }
         // Poll even while another schema is blocked. Do not report the receipt for
         // A until poll has had a chance to dispatch its queued successor B.
-        if slot.has_active_task() || slot.has_pending_write() {
+        if slot.outcome() == SaveCloseOutcome::Pending {
             // A poll is not a second of host time. Keep the web wait clock honest.
-            slot.poll(Duration::ZERO);
+            slot.poll(out.elapsed);
         }
         match slot.outcome() {
             SaveCloseOutcome::Pending | SaveCloseOutcome::TimedOut => {
-                if !slot.has_active_task() {
-                    slot.poll(RETRY_INTERVAL);
-                }
                 out.pending = true;
             }
             SaveCloseOutcome::Indeterminate => out.indeterminate = true,
@@ -132,7 +137,14 @@ impl RuntimeCloseParticipant for Close {
         &mut self,
         context: &mut RuntimeCloseContext<'_>,
     ) -> Result<RuntimeCloseProgress, RuntimeCloseParticipantError> {
-        let mut out = Outcomes::default();
+        let now = nara_app::Instant::now();
+        let mut out = Outcomes {
+            elapsed: self
+                .last_poll
+                .replace(now)
+                .map_or(Duration::ZERO, |last| now.saturating_duration_since(last)),
+            ..Default::default()
+        };
 
         context.with_world_mut(|world| {
             for drive in &self.callbacks {

@@ -16,7 +16,7 @@ use std::{
     time::Duration,
 };
 
-const EXIT: &str = "nara.exit";
+use crate::participant::EXIT;
 /// Step-local scratch. Only successful effectful steps write into Reelback's journal.
 #[derive(Resource, Default)]
 pub struct StagedEffects {
@@ -31,7 +31,10 @@ impl StagedEffects {
         payload: Vec<u8>,
     ) -> Result<(), NetError> {
         let batch = self.entries.entry(key).or_default();
-        if source == EXIT || source.is_empty() || u16::try_from(batch.len()).is_err() {
+        if crate::participant::is_reserved_effect_source(source)
+            || source.is_empty()
+            || u16::try_from(batch.len()).is_err()
+        {
             self.failed = true;
             return Err(NetError::InvalidConfig(
                 "invalid effect source or ordinal overflow",
@@ -147,7 +150,11 @@ fn install_message<M: Message + Clone + serde::Serialize + serde::de::Deserializ
     if !runner.app().rollback_message_types().any(|(t, _)| t == id) {
         return Err(unregistered::<M>());
     }
-    if runner.portable.contains_key(key) || key.len() > 255 {
+    if key.is_empty()
+        || runner.portable.contains_key(key)
+        || runner.portable_covered_keys.contains(key)
+        || key.len() > 255
+    {
         return Err(NetError::InvalidConfig("message section id"));
     }
     runner.add_digest("fixed message", key, move |app, _, digest| {
@@ -173,7 +180,7 @@ fn install_message<M: Message + Clone + serde::Serialize + serde::de::Deserializ
 }
 struct Sample<I> {
     frame: BeforeFrame,
-    actions: RecordedActions,
+    live: Option<RecordedActions>,
     reset: Option<u64>,
     frozen: BTreeMap<(BeforeFrame, Vec<InputSeatId>), I>,
 }
@@ -346,6 +353,9 @@ impl<I: NetworkInput> NaraSimulation<I> {
         if self.tick()? != frame {
             return Err(NetError::InvalidConfig("unexpected simulation frame"));
         }
+        if !self.runner.app().fixed_tick_admitted() {
+            return Err(NetError::FixedTickBlocked);
+        }
         let tick = before_frame_nara_tick(frame)?;
         let mut seats = BTreeMap::new();
 
@@ -359,7 +369,13 @@ impl<I: NetworkInput> NaraSimulation<I> {
                 self.input_conflict = true;
                 return Err(e);
             }
-            if i.replay_buffer_clear().unwrap_or(false) {
+            let clear = i.replay_buffer_clear().unwrap_or(false);
+            if clear && !self.arena && actions.buffer_discards().is_empty() {
+                return Err(NetError::InvalidConfig(
+                    "reset requires explicit seat ownership",
+                ));
+            }
+            if clear && self.arena {
                 let seat = InputSeatId::new(
                     u32::try_from(player).map_err(|_| NetError::InvalidConfig("invalid seat"))?,
                 );
@@ -454,7 +470,7 @@ impl NaraSimulation<QuantizedInputFrame> {
             self.sample = Some(Sample {
                 frame,
                 frozen: Default::default(),
-                actions: self.runner.capture_live_input(self.dt)?,
+                live: Some(self.runner.capture_live_input(self.dt)?),
                 reset: self.runner.reset_sequence(),
             });
         }
@@ -467,51 +483,60 @@ impl NaraSimulation<QuantizedInputFrame> {
                 .ok_or(NetError::TimelineOverflow("local delay"))?,
             seats,
         );
-        if let Some(frozen) = sample.frozen.get(&key) {
-            return Ok(frozen.clone());
+        if let Some(input) = sample.frozen.get(&key) {
+            return Ok(input.clone());
         }
-        if sample.frozen.len() >= nara_input::MAX_SEAT_ACTION_MAPS {
-            return Err(NetError::InvalidConfig("too many local seat bundles"));
+        if sample.live.is_none() {
+            sample.live = Some(self.runner.capture_live_input(self.dt)?);
         }
-        let actions = RecordedActions::merge_seats(
-            key.1
-                .iter()
-                .map(|&seat| (seat, sample.actions.for_seat(seat))),
-        )?;
-        let input = QuantizedInputFrame::from_recorded_actions(
-            &actions,
-            sample.reset.is_some() && !key.1.is_empty(),
-            self.pending.clone(),
-        )?;
-        sample.frozen.insert(key, input.clone());
-        Ok(input)
+        let live = sample.live.as_ref().expect("captured live input");
+        let actions =
+            RecordedActions::merge_seats(key.1.iter().map(|&seat| (seat, live.for_seat(seat))))?;
+        self.freeze_local(key, actions)
     }
-    /// Freeze an explicitly supplied, zero-delay primary-seat frame.
+    /// Freeze explicit actions at zero delay, using the primary seat for an empty frame.
     pub fn local_frame(
         &mut self,
         actions: RecordedActions,
     ) -> Result<QuantizedInputFrame, NetError> {
         let frame = self.tick()?;
-        if let Some(sample) = &self.sample
-            && sample.frame == frame
-            && let Some(input) = sample.frozen.get(&(frame, vec![InputSeatId::PRIMARY]))
-        {
-            return Ok(input.clone());
+        let mut seats = actions.seats().collect::<Vec<_>>();
+        seats.sort_unstable();
+        seats.dedup();
+        if seats.is_empty() {
+            seats.push(InputSeatId::PRIMARY);
         }
-        let reset = self.runner.reset_sequence();
-        let input = QuantizedInputFrame::from_recorded_actions(
-            &actions,
-            reset.is_some(),
-            self.pending.clone(),
-        )?;
-        if reset.is_some() && self.sample.as_ref().is_none_or(|s| s.frame != frame) {
+        if self.sample.as_ref().is_none_or(|s| s.frame != frame) {
             self.sample = Some(Sample {
                 frame,
-                actions,
-                reset,
-                frozen: BTreeMap::from([((frame, vec![InputSeatId::PRIMARY]), input.clone())]),
+                live: None,
+                reset: self.runner.reset_sequence(),
+                frozen: Default::default(),
             });
         }
+        self.freeze_local((frame, seats), actions)
+    }
+    fn freeze_local(
+        &mut self,
+        key: (BeforeFrame, Vec<InputSeatId>),
+        actions: RecordedActions,
+    ) -> Result<QuantizedInputFrame, NetError> {
+        let sample = self.sample.as_mut().expect("captured");
+        if let Some(input) = sample.frozen.get(&key) {
+            return Ok(input.clone());
+        }
+        if sample.frozen.len() >= nara_input::MAX_SEAT_ACTION_MAPS {
+            return Err(NetError::InvalidConfig("too many local seat bundles"));
+        }
+        let clear = sample.reset.is_some() && !key.1.is_empty();
+        let actions = if clear {
+            actions.with_buffer_discards(key.1.iter().copied())?
+        } else {
+            actions
+        };
+        let input =
+            QuantizedInputFrame::from_recorded_actions(&actions, clear, self.pending.clone())?;
+        sample.frozen.insert(key, input.clone());
         Ok(input)
     }
 }
@@ -545,11 +570,17 @@ impl<I: NetworkInput> NaraSimulation<I> {
         input: &I,
         key: Option<(InputSeatId, BeforeFrame)>,
     ) -> Result<(), NetError> {
-        if input.replay_buffer_clear().unwrap_or(false)
-            && let Some((seat, target)) = key
-            && let Some(sample) = &self.sample
-            && let Some(sequence) = sample.reset
-        {
+        if input.replay_buffer_clear().unwrap_or(false) {
+            let Some((seat, target)) = key else {
+                return Err(NetError::InvalidConfig("missing reset target"));
+            };
+            let sample = self
+                .sample
+                .as_ref()
+                .ok_or(NetError::InvalidConfig("missing frozen input"))?;
+            let sequence = sample
+                .reset
+                .ok_or(NetError::InvalidConfig("missing reset sequence"))?;
             let frozen = sample.frozen.iter().any(|((frame, seats), value)| {
                 *frame == target && seats.contains(&seat) && input == value
             });

@@ -56,6 +56,9 @@ impl Node {
 }
 impl Deferred {
     pub const LIMIT: usize = 1 << 20;
+    pub fn last_tick(&self) -> Option<Tick> {
+        self.0.as_ref().map(|node| node.last)
+    }
     pub fn len(&self) -> usize {
         self.0.as_ref().map_or(0, |n| n.len)
     }

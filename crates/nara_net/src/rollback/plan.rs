@@ -123,8 +123,7 @@ impl RollbackPlanAudit {
         self.app_admitted
     }
 
-    /// Runner readiness includes driver-owned state such as fixed input.
-    /// Use App::rollback_admission for bare timeline restore.
+    /// Static plan only. Use RollbackWorldRunner::coverage_audit for live admission.
     pub fn is_ready(&self) -> bool {
         !self.has_incompatible()
             && self.unknown_plugins.is_empty()
@@ -137,7 +136,7 @@ impl fmt::Display for RollbackPlanAudit {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         writeln!(
             f,
-            "Runner ready = {}, bare App admitted = {}",
+            "Static plan ready = {}, bare App admitted = {}. Check coverage_audit().is_same_world_ready() for runner admission.",
             self.is_ready(),
             self.has_app_coverage()
         )?;

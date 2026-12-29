@@ -3,7 +3,14 @@ use std::{io, path::Path};
 
 /// Reads replay JSON from a regular native file with a cap that also applies if the file grows.
 pub fn read_replay_json(path: &Path) -> io::Result<Vec<u8>> {
-    let bytes = nara_core::vfs::open_and_read_bounded(path, MAX_REPLAY_JSON_BYTES as usize)?;
+    let bytes = nara_core::vfs::open_and_read_bounded(path, MAX_REPLAY_JSON_BYTES as usize)
+        .map_err(|error| {
+            if error.kind() == io::ErrorKind::FileTooLarge {
+                io::Error::new(io::ErrorKind::FileTooLarge, "replay JSON exceeds 64 MiB")
+            } else {
+                error
+            }
+        })?;
     check_envelope(&bytes)?;
     Ok(bytes)
 }
@@ -104,4 +111,18 @@ fn replay_file_version_must_be_at_the_top_level() {
         assert_eq!(error.kind(), io::ErrorKind::InvalidData);
         assert!(error.to_string().contains("schema_version"));
     }
+}
+
+#[test]
+fn oversized_replay_has_the_cli_diagnostic() {
+    let path = std::env::temp_dir().join(format!("nara-replay-{}.json", std::process::id()));
+    std::fs::File::create_new(&path)
+        .unwrap()
+        .set_len(MAX_REPLAY_JSON_BYTES as u64 + 1)
+        .unwrap();
+    let result = read_replay_json(&path);
+    std::fs::remove_file(path).unwrap();
+    let err = result.unwrap_err();
+    assert_eq!(err.kind(), io::ErrorKind::FileTooLarge);
+    assert_eq!(err.to_string(), "replay JSON exceeds 64 MiB");
 }

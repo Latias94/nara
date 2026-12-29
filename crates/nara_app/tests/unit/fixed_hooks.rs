@@ -770,3 +770,46 @@ fn peer_digest_excludes_local_time_scale() {
     };
     assert_eq!(peer(0.5), peer(1.0));
 }
+
+#[test]
+fn descriptor_identity_includes_kind_even_for_the_same_resource_type() {
+    #[derive(Resource, Clone)]
+    struct Dual;
+    impl FixedCheckpoint for Dual {
+        const KEY: &'static str = "test.dual";
+        fn encode(&self, _: &World, _: Entity, _: &mut FixedBytes<'_>) {}
+        fn same_fixed_state(&self, _: &Self) -> bool {
+            true
+        }
+    }
+    impl FixedResourceCheckpoint for Dual {
+        const KEY: &'static str = <Self as FixedCheckpoint>::KEY;
+        fn capture(&self, _: &World) -> Result<FixedCapturedResource, FixedCheckpointError> {
+            Ok(FixedCapturedResource {
+                preflight: None,
+                restore: Box::new(|_, _| Ok(())),
+            })
+        }
+        fn encode(&self, _: &World, _: &mut FixedBytes<'_>) {}
+    }
+    for resource_first in [true, false] {
+        let mut app = App::new();
+        let error = if resource_first {
+            app.register_resource_checkpoint::<Dual>()
+                .unwrap()
+                .register_resource_checkpoint::<Dual>()
+                .unwrap();
+            app.register_fixed_checkpoint::<Dual>().err()
+        } else {
+            app.register_fixed_checkpoint::<Dual>()
+                .unwrap()
+                .register_fixed_checkpoint::<Dual>()
+                .unwrap();
+            app.register_resource_checkpoint::<Dual>().err()
+        };
+        assert!(
+            matches!(error,Some(CheckpointRegistrationError::DescriptorKindConflict{key:"test.dual", existing, attempted}) if existing != attempted)
+        );
+        assert_eq!(app.fixed_checkpoint_keys().count(), 1);
+    }
+}

@@ -55,8 +55,16 @@ pub async fn run_save_session_wasm_tests() {
             .unwrap();
     slot.poll(Duration::ZERO);
     assert!(matches!(slot.status(), SaveSlotStatus::ReadOnly(_)));
+    // Opening is still pending. Superseding the queued checkpoint starts a new
+    // wait budget, and the opening read cannot complete that request.
+    let budget = Duration::from_secs(1);
     slot.checkpoint(Progress::new(1, 0)).unwrap();
+    slot.poll(budget);
+    assert!(slot.write_wait_timed_out(budget));
     slot.checkpoint(Progress::new(2, 0)).unwrap();
+    assert!(!slot.write_wait_timed_out(budget));
+    slot.poll(budget);
+    assert!(slot.write_wait_timed_out(budget));
     for _ in 0..32 {
         JsFuture::from(Promise::resolve(&JsValue::UNDEFINED))
             .await
@@ -65,7 +73,9 @@ pub async fn run_save_session_wasm_tests() {
         if slot.status() == &SaveSlotStatus::Ready {
             break;
         }
+        assert!(slot.write_wait_timed_out(budget));
     }
+    assert!(!slot.write_wait_timed_out(budget));
     assert_eq!(slot.status(), &SaveSlotStatus::Ready);
     assert_eq!(slot.snapshot(), Some(&Progress::new(2, 0)));
     assert_eq!(slot.last_receipt().unwrap().revision.revision, 1);

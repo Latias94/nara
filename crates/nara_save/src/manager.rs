@@ -758,3 +758,53 @@ impl StartupDeadline {
 
 #[cfg(test)]
 mod tests;
+
+// The latest accepted request owns the wait budget across open, recovery and
+// transaction tasks. Superseding a queued value starts a new budget.
+#[cfg(any(test, not(any(unix, windows))))]
+#[derive(Default)]
+struct WriteWait {
+    request: u64,
+    age: Option<Duration>,
+}
+#[cfg(any(test, not(any(unix, windows))))]
+impl WriteWait {
+    fn accept(&mut self) {
+        self.request = self.request.wrapping_add(1);
+        self.age = Some(Duration::ZERO);
+    }
+    fn advance(&mut self, delta: Duration) {
+        if let Some(age) = &mut self.age {
+            *age = age.saturating_add(delta);
+        }
+    }
+    fn complete(&mut self, request: u64) {
+        if request == self.request {
+            self.age = None;
+        }
+    }
+    fn timed_out(&self, budget: Duration) -> bool {
+        self.age.is_some_and(|age| age >= budget)
+    }
+}
+#[test]
+fn write_wait_spans_open_and_recovery_until_request_completion() {
+    let mut wait = WriteWait::default();
+    let budget = Duration::from_secs(2);
+    let opening = wait.request;
+    wait.advance(budget);
+    assert!(!wait.timed_out(Duration::ZERO));
+    wait.accept();
+    wait.advance(budget / 2);
+    wait.complete(opening);
+    wait.advance(budget / 2);
+    assert!(wait.timed_out(budget));
+    let active = wait.request;
+    wait.accept();
+    assert!(!wait.timed_out(budget));
+    wait.advance(budget);
+    wait.complete(active);
+    assert!(wait.timed_out(budget));
+    wait.complete(wait.request);
+    assert!(!wait.timed_out(Duration::ZERO));
+}

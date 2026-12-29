@@ -54,8 +54,51 @@ pub enum PredictionState {
     Unrecoverable,
 }
 
+use std::sync::Arc;
+
+/// Tracks connection identity even when independent servers reuse a SessionId.
+pub struct PredictionRoom<D: TransportDriver> {
+    inner: ClientRoom<D>,
+    connection: Arc<()>,
+}
+impl<D: TransportDriver> From<ClientRoom<D>> for PredictionRoom<D> {
+    fn from(inner: ClientRoom<D>) -> Self {
+        Self {
+            inner,
+            connection: Arc::new(()),
+        }
+    }
+}
+impl<D: TransportDriver> std::ops::Deref for PredictionRoom<D> {
+    type Target = ClientRoom<D>;
+    fn deref(&self) -> &Self::Target {
+        &self.inner
+    }
+}
+impl<D: TransportDriver> PredictionRoom<D> {
+    pub fn poll(
+        &mut self,
+        now: Timestamp,
+        budget: PollBudget,
+        events: &mut Vec<ClientRoomEvent>,
+    ) -> PollOutcome {
+        let outcome = self.inner.poll(now, budget, events);
+        if events
+            .iter()
+            .any(|e| matches!(e, ClientRoomEvent::Connected { .. }))
+        {
+            self.connection = Arc::new(());
+        }
+        outcome
+    }
+    pub fn signal_in_game(&mut self) -> Result<(), SendError> {
+        self.inner.signal_in_game()
+    }
+}
+
 pub struct AuthorityClientHost<S: AuthoritySimulation, D: TransportDriver> {
-    pub room: ClientRoom<D>,
+    pub room: PredictionRoom<D>,
+    connection: Arc<()>,
     admitted: Option<SessionId>,
     session: Option<SessionId>,
     state: PredictionState,
@@ -96,7 +139,9 @@ impl<S: AuthoritySimulation, D: TransportDriver> AuthorityClientHost<S, D> {
             return Err(invalid(&format!("{e:?}")));
         }
         prediction.set_required_mode_b_scopes(required);
+        let room = PredictionRoom::from(room);
         Ok(Self {
+            connection: room.connection.clone(),
             session: room.session_id(),
             state: PredictionState::Readmitting,
             default_input: default,
@@ -131,10 +176,31 @@ impl<S: AuthoritySimulation, D: TransportDriver> AuthorityClientHost<S, D> {
         host.state = PredictionState::Normal;
         Ok(host)
     }
+    /// Replacing a connected room requires a fresh baseline and manifest, even for reused IDs.
+    pub fn replace_room(&mut self, room: ClientRoom<D>) {
+        self.room = room.into();
+    }
+    fn connection_changed(&self) -> bool {
+        self.session != self.room.session_id()
+            || !Arc::ptr_eq(&self.connection, &self.room.connection)
+    }
+    fn prefix_delivered(&self) -> Result<bool, NetError> {
+        let committed = self
+            .prediction
+            .frontier()
+            .committed
+            .map(crate::timeline::settled_to_nara_tick)
+            .transpose()?;
+        Ok(!self.settlement.has_pending()
+            && committed.is_none_or(|t| t == self.settlement.delivered_through()))
+    }
     fn sync_session(&mut self) -> Result<SessionId, NetError> {
         let current = self.room.session_id();
-        if current != self.session {
+        if self.connection_changed() {
             if self.session.is_some() {
+                if !self.prefix_delivered()? {
+                    return Err(invalid("settle committed prefix before reconnect"));
+                }
                 self.settlement.reset_session()?;
                 self.admitted = None;
                 self.state = PredictionState::NeedsBaseline;
@@ -148,6 +214,7 @@ impl<S: AuthoritySimulation, D: TransportDriver> AuthorityClientHost<S, D> {
                 self.epochs = ScopeEpochTracker::new();
                 self.quarantine = QuarantineTable::new();
             }
+            self.connection = self.room.connection.clone();
             self.session = current;
         }
         current
@@ -155,7 +222,7 @@ impl<S: AuthoritySimulation, D: TransportDriver> AuthorityClientHost<S, D> {
             .ok_or_else(|| invalid("not in game"))
     }
     pub fn prediction_state(&self) -> PredictionState {
-        if self.session != self.room.session_id() && self.session.is_some() {
+        if self.connection_changed() && self.session.is_some() {
             return PredictionState::NeedsBaseline;
         }
         if self.state == PredictionState::Normal
@@ -181,7 +248,7 @@ impl<S: AuthoritySimulation, D: TransportDriver> AuthorityClientHost<S, D> {
         }
         if self.prediction_state() != PredictionState::NeedsBaseline
             || simulation.is_checkpoint_tainted()
-            || self.settlement.has_pending()
+            || !self.prefix_delivered()?
             || simulation.tick()?.get() < self.settlement.delivered_through()
         {
             return Err(invalid("unexpected or unsafe baseline"));
@@ -194,6 +261,7 @@ impl<S: AuthoritySimulation, D: TransportDriver> AuthorityClientHost<S, D> {
         }
         next.set_required_mode_b_scopes(&self.scopes.iter().copied().collect::<Vec<_>>());
         self.prediction.close(&mut self.simulation);
+        self.settlement.invalidate_restore_generation();
         self.queue = CutQueue::default();
         self.applied.clear();
         self.tracker = ConfirmationCutTracker::new();
@@ -272,6 +340,7 @@ impl<S: AuthoritySimulation, D: TransportDriver> AuthorityClientHost<S, D> {
         self.sync_session()?;
         self.check_manifest(manifest)?;
         self.room
+            .inner
             .send_app_message(Lane::ReliableOrdered, &manifest.encode()?)
             .map_err(|e| NetError::Transport(e.to_string()))
     }
@@ -310,13 +379,24 @@ impl<S: AuthoritySimulation, D: TransportDriver> AuthorityClientHost<S, D> {
         }
         Ok(())
     }
+    /// While waiting for a baseline, only the retained committed prefix may drain.
     pub fn settle(
         &mut self,
         generation: u64,
         world: impl FnOnce(&mut S) -> Result<&mut nara_ecs::World, NetError>,
         publish: impl FnMut(&[SettledHostEffect]) -> Result<(), NetError>,
     ) -> Result<(), NetError> {
-        self.require_admission()?;
+        if self.prediction_state() == PredictionState::NeedsBaseline {
+            if self.simulation.is_checkpoint_tainted()
+                || self.prediction.status() == SessionStatus::Poisoned
+                || self.prediction.frontier().committed.is_none()
+                || self.prefix_delivered()?
+            {
+                return Err(invalid("no recoverable committed prefix"));
+            }
+        } else {
+            self.require_admission()?;
+        }
         let w = world(&mut self.simulation)?;
         self.settlement.reconcile_after_restore(w, generation)?;
         if let Some(t) = self.prediction.frontier().committed {
@@ -340,6 +420,7 @@ impl<S: AuthoritySimulation, D: TransportDriver> AuthorityClientHost<S, D> {
             .max_unreliable_payload;
         crate::input::validate_input_mtu(bytes.len(), mtu.saturating_sub(12), true)?;
         self.room
+            .inner
             .send_input(tick, bytes)
             .map_err(|e| NetError::Transport(e.to_string()))
     }

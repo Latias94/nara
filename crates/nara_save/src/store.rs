@@ -336,7 +336,7 @@ pub struct SaveStore<B> {
     backend: B,
     historical: BTreeMap<(TypeId, SaveSchema), Box<dyn Any + Send + Sync>>,
     #[cfg(any(unix, windows))]
-    blocking_baselines: Mutex<BTreeMap<SaveSlotKey, Arc<Mutex<BlockingBaseline>>>>,
+    blocking_baselines: Mutex<BTreeMap<SaveSlotKey, Arc<turn::Slot>>>,
 }
 
 enum OperationRecovery {
@@ -755,7 +755,13 @@ impl<B: SaveBackend> SaveStore<B> {
             None => Ok(VerifiedExport::Empty { revision: None }),
         }
     }
+}
 
+#[cfg(any(unix, windows))]
+mod turn;
+
+#[cfg(any(unix, windows))]
+impl<B: SaveBackend + Sync> SaveStore<B> {
     /// The blocking convenience methods remember the baseline of their last successful load
     /// or commit on this store. Without a baseline, `save` can only create a new slot.
     /// After an indeterminate write they recover or retry the original request before a new write.
@@ -839,16 +845,23 @@ impl<B: SaveBackend> SaveStore<B> {
     ) -> Result<LoadedSave<T>, SaveError> {
         let key = SaveSlotKey::new(slot)?;
         let baseline = self.slot_baseline(&key)?;
-        let mut baseline = baseline.lock().map_err(|_| SaveError::Aborted)?;
-        let loaded = match self.backend.load_slot_blocking(&key)? {
-            Some(raw) => self.decode_registered(&raw.with_limits(self.limits), recover)?,
-            None => self.missing(),
-        };
-        baseline.revision = loaded.revision;
-        loaded.require_value(&key)
+        crate::wait_for_io(async {
+            let mut turn = baseline.acquire().await;
+            let baseline = &mut turn.value;
+            let loaded = match if self.backend.supports_direct_blocking() {
+                self.backend.load_slot_blocking(&key)
+            } else {
+                self.backend.load_slot(&key).await
+            }? {
+                Some(raw) => self.decode_registered(&raw.with_limits(self.limits), recover)?,
+                None => self.missing(),
+            };
+            baseline.revision = loaded.revision;
+            loaded.require_value(&key)
+        })
     }
 
-    fn slot_baseline(&self, key: &SaveSlotKey) -> Result<Arc<Mutex<BlockingBaseline>>, SaveError> {
+    fn slot_baseline(&self, key: &SaveSlotKey) -> Result<Arc<turn::Slot>, SaveError> {
         let mut baselines = self
             .blocking_baselines
             .lock()
@@ -860,48 +873,68 @@ impl<B: SaveBackend> SaveStore<B> {
         &self,
         key: SaveSlotKey,
         observe_if_unknown: bool,
-        request: impl FnOnce(SaveSlotKey, Option<SaveRevision>) -> Result<SaveCommitRequest, SaveError>,
+        request: impl FnOnce(SaveSlotKey, Option<SaveRevision>) -> Result<SaveCommitRequest, SaveError>
+        + Send,
     ) -> Result<SaveCommitReceipt, SaveError> {
         let baseline = self.slot_baseline(&key)?;
-        let mut baseline = baseline.lock().map_err(|_| SaveError::Aborted)?;
-        if observe_if_unknown
-            && baseline.revision.is_none()
-            && baseline.unresolved.is_none()
-            && let Some(raw) = self.backend.load_slot_blocking(&key)?
-        {
-            baseline.revision = Some(raw.revision);
-        }
-        if baseline.unresolved.is_some() {
-            self.recover_blocking(&mut baseline)?;
-        }
-        let mut request = request(key, baseline.revision)?;
-        let mut result = self.backend.commit_blocking(request.clone());
-        for _ in 0..ID_RETRIES {
-            if !matches!(result, Err(SaveError::OperationAlreadyCommitted(_))) {
-                break;
+        crate::wait_for_io(async {
+            let mut turn = baseline.acquire().await;
+            let baseline = &mut turn.value;
+            let direct = self.backend.supports_direct_blocking();
+            if observe_if_unknown
+                && baseline.revision.is_none()
+                && baseline.unresolved.is_none()
+                && let Some(raw) = if direct {
+                    self.backend.load_slot_blocking(&key)
+                } else {
+                    self.backend.load_slot(&key).await
+                }?
+            {
+                baseline.revision = Some(raw.revision);
             }
-            request.operation_id = SaveOperationId::generate()?;
-            result = self.backend.commit_blocking(request.clone());
-        }
-        match result {
-            Err(SaveError::Indeterminate { .. }) => {
-                baseline.unresolved = Some(request);
-                self.recover_blocking(&mut baseline)
+            if baseline.unresolved.is_some() {
+                self.recover_baseline(baseline).await?;
             }
-            result => {
-                let receipt = result?;
-                baseline.revision = Some(receipt.revision);
-                Ok(receipt)
+            let mut request = request(key, baseline.revision)?;
+            let commit = |request| async move {
+                if direct {
+                    self.backend.commit_blocking(request)
+                } else {
+                    self.backend.commit(request).await
+                }
+            };
+            let mut result = commit(request.clone()).await;
+            for _ in 0..ID_RETRIES {
+                if !matches!(result, Err(SaveError::OperationAlreadyCommitted(_))) {
+                    break;
+                }
+                request.operation_id = SaveOperationId::generate()?;
+                result = commit(request.clone()).await;
             }
-        }
+            match result {
+                Err(SaveError::Indeterminate { .. }) => {
+                    baseline.unresolved = Some(request);
+                    self.recover_baseline(baseline).await
+                }
+                result => {
+                    let receipt = result?;
+                    baseline.revision = Some(receipt.revision);
+                    Ok(receipt)
+                }
+            }
+        })
     }
 
-    fn recover_blocking(
+    async fn recover_baseline(
         &self,
         baseline: &mut BlockingBaseline,
     ) -> Result<SaveCommitReceipt, SaveError> {
         let request = baseline.unresolved.as_ref().expect("pending save request");
-        let result = self.recover_request_blocking(request);
+        let result = if self.backend.supports_direct_blocking() {
+            self.recover_request_blocking(request)
+        } else {
+            self.recover_request(request).await
+        };
         match &result {
             Ok(receipt) => {
                 let latest = match baseline.revision {
@@ -923,7 +956,10 @@ impl<B: SaveBackend> SaveStore<B> {
         }
         result
     }
+}
 
+#[cfg(any(unix, windows))]
+impl<B: SaveBackend> SaveStore<B> {
     pub(crate) fn recover_request_blocking(
         &self,
         request: &SaveCommitRequest,

@@ -237,3 +237,78 @@ impl SaveBackend for ParkedLoad {
         unreachable!()
     }
 }
+
+#[test]
+fn same_slot_blocking_writers_share_a_single_worker_without_reentry_deadlock() {
+    const CHILD: &str = "NARA_TEST_SLOT_TURN";
+    if std::env::var_os(CHILD).is_none() {
+        assert!(std::process::Command::new(std::env::current_exe().unwrap())
+            .env(CHILD,"1").args(["--exact","io_pool::same_slot_blocking_writers_share_a_single_worker_without_reentry_deadlock"]).status().unwrap().success());
+        return;
+    }
+    struct Backend(ParkedLoad, nara_save::MemorySaveBackend);
+    impl SaveBackend for Backend {
+        fn capabilities(&self) -> SaveCapabilities {
+            self.1.capabilities()
+        }
+        fn load_slot<'a>(
+            &'a self,
+            key: &'a SaveSlotKey,
+        ) -> SaveFuture<'a, Result<Option<LoadedSaveSlot>, SaveError>> {
+            Box::pin(async move {
+                self.0.load_slot(key).await?;
+                self.1.load_slot(key).await
+            })
+        }
+        fn commit(
+            &self,
+            request: SaveCommitRequest,
+        ) -> SaveFuture<'_, Result<SaveCommitReceipt, SaveError>> {
+            self.1.commit(request)
+        }
+        fn inspect_operation<'a>(
+            &'a self,
+            key: &'a SaveSlotKey,
+            id: SaveOperationId,
+        ) -> SaveFuture<'a, Result<Option<SaveCommitReceipt>, SaveError>> {
+            self.1.inspect_operation(key, id)
+        }
+    }
+    let pool = IoTaskPool::get_or_init(|| TaskPoolBuilder::new().num_threads(1).build());
+    let (started, first) = mpsc::channel();
+    let gate = Arc::new(AtomicBool::new(false));
+    let store = Arc::new(SaveStore::with_backend(Backend(
+        ParkedLoad {
+            started,
+            gate: gate.clone(),
+        },
+        Default::default(),
+    )));
+    let (done, received) = mpsc::channel();
+    let launch = |level| {
+        let store = store.clone();
+        let done = done.clone();
+        pool.spawn(async move {
+            done.send((level, 0)).unwrap();
+            let receipt = store.overwrite("shared", &Progress { level }).unwrap();
+            done.send((level, receipt.revision.revision)).unwrap();
+        })
+    };
+    let timeout = Duration::from_secs(5);
+    let a = launch(1);
+    let wake = first.recv_timeout(timeout).unwrap();
+    assert_eq!(received.recv_timeout(timeout).unwrap(), (1, 0));
+    let b = launch(2);
+    assert_eq!(received.recv_timeout(timeout).unwrap(), (2, 0));
+    gate.store(true, Ordering::Release);
+    wake.wake();
+    let mut results = [
+        received.recv_timeout(timeout).unwrap(),
+        received.recv_timeout(timeout).unwrap(),
+    ];
+    results.sort_unstable();
+    assert_eq!(results, [(1, 1), (2, 2)]);
+    block_on(a);
+    block_on(b);
+    assert_eq!(store.load::<Progress>("shared").unwrap().level, 2);
+}

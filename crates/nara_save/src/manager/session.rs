@@ -107,6 +107,7 @@ pub(super) struct Session<T, B> {
     queued: Option<Pending<T>>,
     unresolved: Option<Attempt<T>>,
     import: Option<Import<T>>,
+    import_checked: bool,
     pub(super) refresh_import: bool,
     pending_remote_merge: bool,
     read_only_reason: Option<String>,
@@ -129,6 +130,7 @@ impl<T: Schema, B: SaveBackend> Session<T, B> {
             queued: None,
             unresolved: None,
             import: None,
+            import_checked: false,
             refresh_import: false,
             pending_remote_merge: false,
             read_only_reason: None,
@@ -222,12 +224,20 @@ impl<T: Schema, B: SaveBackend> Session<T, B> {
         Ok(())
     }
     pub(super) fn indeterminate(&self) -> bool {
-        self.unresolved.is_some() || matches!(self.import, Some(Import::Observe(..)))
+        self.import_checked && matches!(self.import, Some(Import::Observe(..)))
+    }
+    pub(super) fn needs_receipt_check(&self) -> bool {
+        !self.import_checked && matches!(self.import, Some(Import::Observe(..)))
+    }
+    #[cfg(any(unix, windows))]
+    pub(super) fn is_write_request(&self) -> bool {
+        self.has_pending_write() && !matches!(self.import, Some(Import::Observe(..)))
     }
 
     // Automatic polls only observe. An explicit recovery may resubmit the exact
     // validated request once under the original revision and operation ID.
     async fn advance_import(&mut self, import: Import<T>) -> Result<(), SaveError> {
+        self.import_checked = matches!(import, Import::Observe(..));
         let recovering = matches!(import, Import::Recover(..));
         let observing = matches!(import, Import::Observe(..)) || recovering;
         let (request, value, digest) = match import {

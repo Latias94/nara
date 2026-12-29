@@ -76,6 +76,7 @@ type Reopen<T, B> = fn(SaveManagerConfig<T>, Arc<str>, Option<B>) -> Work<T, B>;
 struct Work<T, B> {
     task: Task<Result<Session<T, B>, SaveError>>,
     may_write: bool,
+    request: u64,
 }
 
 /// An IndexedDB slot driven by a single browser-main-thread worker at a time.
@@ -86,12 +87,12 @@ pub struct WebSaveSlot<T, B = super::PlatformBackend> {
     backend_name: &'static str,
     startup: Option<StartupDeadline>,
     pub(super) closing: bool,
-    write_wait: Duration,
+    write_wait: super::WriteWait,
     pub(super) view: SaveView<T>,
     task: Option<Work<T, B>>,
     pub(super) idle: Option<Session<T, B>>,
-    queued: Option<(Option<T>, u64)>,
-    retry_in: Duration,
+    pub(super) queued: Option<(Option<T>, u64)>,
+    pub(super) retry_in: Duration,
     retry_open: bool,
     reopen: Option<Reopen<T, B>>,
 }
@@ -150,7 +151,7 @@ impl<T: Schema> WebSaveSlot<T> {
             queued: None,
             retry_in: Duration::ZERO,
             closing: false,
-            write_wait: Duration::ZERO,
+            write_wait: super::WriteWait::default(),
             retry_open: false,
             reopen: Some(Self::open),
         }
@@ -175,7 +176,11 @@ impl<T: Schema> WebSaveSlot<T> {
                 .await;
             Ok(session)
         });
-        Work { task, may_write }
+        Work {
+            task,
+            may_write,
+            request: 0,
+        }
     }
 }
 
@@ -220,7 +225,7 @@ impl<T: Schema, B: ManagedBackend> WebSaveSlot<T, B> {
             queued: None,
             retry_in: Duration::ZERO,
             closing: false,
-            write_wait: Duration::ZERO,
+            write_wait: super::WriteWait::default(),
             retry_open: false,
             reopen: None,
         }
@@ -230,12 +235,10 @@ impl<T: Schema, B: ManagedBackend> WebSaveSlot<T, B> {
     /// A startup timeout releases input while the original read continues. Queued checkpoints
     /// remain buffered until the worker obtains a valid baseline and can reconcile them.
     pub fn poll(&mut self, real_delta: Duration) {
+        self.write_wait.advance(real_delta);
         self.retry_in = self.retry_in.saturating_sub(real_delta);
         if let Some(work) = &mut self.task {
             let Some(result) = block_on(poll_once(&mut work.task)) else {
-                if work.may_write {
-                    self.write_wait = self.write_wait.saturating_add(real_delta);
-                }
                 if let Some(deadline) = &mut self.startup
                     && deadline.expired(real_delta)
                 {
@@ -250,7 +253,7 @@ impl<T: Schema, B: ManagedBackend> WebSaveSlot<T, B> {
                 }
                 return;
             };
-            self.write_wait = Duration::ZERO;
+            let request = work.request;
             self.task = None;
             self.startup = None;
             self.retry_in = RETRY_INTERVAL;
@@ -259,6 +262,13 @@ impl<T: Schema, B: ManagedBackend> WebSaveSlot<T, B> {
                     self.backend_name = session.store.backend().backend_name();
                     let writable = session.store.backend().capabilities().writable;
                     let reject_queued = !writable && self.queued.take().is_some();
+                    if reject_queued {
+                        self.write_wait.complete(self.write_wait.request);
+                    } else if !session.has_pending_write()
+                        || matches!(session.view.request_state, SaveRequestState::Rejected(_))
+                    {
+                        self.write_wait.complete(request);
+                    }
                     self.view
                         .publish(&self.config.slot, &mut session.view, reject_queued);
                     self.idle = Some(session);
@@ -276,6 +286,7 @@ impl<T: Schema, B: ManagedBackend> WebSaveSlot<T, B> {
                         // Drop queued writes when startup failed permanently so callers do not
                         // wait forever on `has_pending_write()`.
                         self.queued = None;
+                        self.write_wait.complete(self.write_wait.request);
                         self.view.request_state = SaveRequestState::Rejected(error.to_string());
                     } else if self.queued.is_some() {
                         self.view.request_state = SaveRequestState::Retrying {
@@ -299,7 +310,7 @@ impl<T: Schema, B: ManagedBackend> WebSaveSlot<T, B> {
     /// Host wait budget only. An expired wait never cancels or retries a transaction.
     /// Continue polling to observe its eventual commit or abort.
     pub fn write_wait_timed_out(&self, budget: Duration) -> bool {
-        self.task.as_ref().is_some_and(|work| work.may_write) && self.write_wait >= budget
+        self.write_wait.timed_out(budget)
     }
 
     pub fn status(&self) -> &SaveSlotStatus {
@@ -369,6 +380,7 @@ impl<T: Schema, B: ManagedBackend> WebSaveSlot<T, B> {
     }
 
     pub(super) fn start_import(&mut self) {
+        self.write_wait.accept();
         self.retry_in = Duration::ZERO;
         self.start_write();
     }
@@ -407,6 +419,7 @@ impl<T: Schema, B: ManagedBackend> WebSaveSlot<T, B> {
                 message,
             });
         }
+        self.write_wait.accept();
         self.queued = Some((value, self.view.reload_generation));
         self.view.request_state = SaveRequestState::Accepted;
         self.start_write();
@@ -417,7 +430,11 @@ impl<T: Schema, B: ManagedBackend> WebSaveSlot<T, B> {
         let Some(session) = &self.idle else { return };
         let refresh = session.store.backend().changed() || session.refresh_import;
         let has_write = self.queued.is_some() || session.needs_retry();
-        if !refresh && self.queued.is_none() && (!has_write || !self.retry_in.is_zero()) {
+        if !(self.closing && session.needs_receipt_check())
+            && !refresh
+            && self.queued.is_none()
+            && (!has_write || !self.retry_in.is_zero())
+        {
             return;
         }
         let Some(mut session) = self.idle.take() else {
@@ -444,7 +461,11 @@ impl<T: Schema, B: ManagedBackend> WebSaveSlot<T, B> {
             let _ = session.advance(ManagedBackend::operation_id, refresh).await;
             Ok(session)
         });
-        self.task = Some(Work { task, may_write });
+        self.task = Some(Work {
+            task,
+            may_write,
+            request: self.write_wait.request,
+        });
     }
 }
 

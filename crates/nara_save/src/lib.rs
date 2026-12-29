@@ -470,7 +470,7 @@ mod tests;
 #[cfg(any(unix, windows))]
 fn wait_for_io<T: Send + 'static>(future: impl Future<Output = T> + Send) -> T {
     nara_app::tasks::io_pool()
-        .scope(|scope| scope.spawn_on_scope(future))
+        .scope(|scope| scope.spawn(future))
         .pop()
         .expect("one scoped save operation")
 }

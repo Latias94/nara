@@ -11,6 +11,11 @@ use nara_ecs::World;
 
 use crate::{NetError, rollback::CanonicalDigest};
 
+pub(crate) const EXIT: &str = "nara.exit";
+pub(crate) fn is_reserved_effect_source(source: &str) -> bool {
+    source == EXIT
+}
+
 /// Type-erased typed-slot storage owned by Reelback's single `SnapshotRing`.
 pub type ParticipantSlot = Option<Box<dyn Any + Send + Sync>>;
 
@@ -49,6 +54,11 @@ pub trait CheckpointParticipant: Send + Sync + 'static {
 pub trait PortableParticipant: Send + Sync + 'static {
     /// Stable section identifier stored in the versioned Nara portable checkpoint envelope.
     fn section_id(&self) -> &'static str;
+
+    /// Fixed checkpoint keys exported by this section in addition to `section_id`.
+    fn covered_checkpoint_keys(&self) -> &'static [&'static str] {
+        &[]
+    }
 
     /// Exports deterministic portable bytes for this participant.
     fn export(&self, world: &World) -> Result<Vec<u8>, NetError>;

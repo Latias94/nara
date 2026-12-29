@@ -211,3 +211,91 @@ fn indeterminate_import_is_reported_without_blind_retry() {
         0
     );
 }
+
+#[test]
+fn recoverable_receipt_keeps_close_pending_without_poll_driven_retries() {
+    let backend = MemorySaveBackend::default();
+    let blocked = Arc::new(AtomicBool::new(true));
+    let inspections = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+    let mut slot = DesktopSaveSlot::with_store_blocking(
+        config(),
+        SaveStore::with_backend(InspectFault {
+            backend: backend.clone(),
+            blocked: blocked.clone(),
+            inspections: inspections.clone(),
+            abort_load: Default::default(),
+        }),
+    );
+    backend
+        .fail_next_commit(MemorySaveFault::LoseReceiptAfterCommit)
+        .unwrap();
+    slot.checkpoint(Progress::new(1, 0)).unwrap();
+    slot.checkpoint(Progress::new(2, 1)).unwrap();
+    assert!(matches!(slot.flush_blocking(), Err(SaveError::Aborted)));
+    let before = inspections.load(Ordering::Relaxed);
+    let mut app = App::new();
+    app.add_plugin(SavePlugin::default().with_backend_slots::<Progress, InspectFault>())
+        .unwrap();
+    app.world_mut()
+        .unwrap()
+        .resource_mut::<SaveManager<Progress, InspectFault>>()
+        .try_insert(slot)
+        .unwrap();
+    let runtime =
+        RuntimeInstance::start_with_close_policy(app, RuntimeClosePolicy::new(Duration::ZERO))
+            .unwrap();
+    let mut closing = runtime.finish().unwrap_err();
+    let start = Instant::now();
+    while start.elapsed() < Duration::from_millis(40) {
+        assert_ne!(
+            closing.drive_retirement(),
+            RuntimeCandidateRetirementState::Retired
+        );
+        std::thread::yield_now();
+    }
+    assert_eq!(inspections.load(Ordering::Relaxed), before + 1);
+    assert!(!closing.close_evidence().has_terminal_failure());
+    blocked.store(false, Ordering::Relaxed);
+    while closing.drive_retirement() != RuntimeCandidateRetirementState::Retired {
+        assert!(start.elapsed() < Duration::from_secs(5));
+        std::thread::sleep(Duration::from_millis(2));
+    }
+    assert!(!closing.close_evidence().has_terminal_failure());
+    let reopened = DesktopSaveSlot::with_store_blocking(config(), SaveStore::with_backend(backend));
+    assert_eq!(reopened.observed_revision().unwrap().revision, 2);
+    assert_eq!(reopened.snapshot(), Some(&Progress::new(2, 1)));
+}
+
+#[test]
+fn immediate_close_recovers_import_receipt_without_resubmission() {
+    let backend = MemorySaveBackend::default();
+    let inspections = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+    let mut slot = DesktopSaveSlot::with_store_blocking(
+        config(),
+        SaveStore::with_backend(InspectFault {
+            backend: backend.clone(),
+            blocked: Default::default(),
+            inspections: inspections.clone(),
+            abort_load: Default::default(),
+        }),
+    );
+    backend
+        .fail_next_commit(MemorySaveFault::LoseReceiptAfterCommit)
+        .unwrap();
+    slot.try_import_verified(cloud::request(slot.observed_revision(), 93))
+        .unwrap();
+    let mut app = App::new();
+    app.add_plugin(SavePlugin::default().with_backend_slots::<Progress, InspectFault>())
+        .unwrap();
+    app.world_mut()
+        .unwrap()
+        .resource_mut::<SaveManager<Progress, InspectFault>>()
+        .try_insert(slot)
+        .unwrap();
+    RuntimeInstance::start(app).unwrap().finish().unwrap();
+    assert_eq!(inspections.load(Ordering::Relaxed), 1);
+    let receipt = block_on(backend.inspect_operation(&config().slot, SaveOperationId(93)))
+        .unwrap()
+        .unwrap();
+    assert_eq!(receipt.revision.revision, 1);
+}
