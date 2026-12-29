@@ -80,6 +80,21 @@ jobs:
           - bucket: tideport
             slugs: tideport
             cache_key: gallery-showcases-3d
+          - bucket: hd2d_frontier
+            slugs: hd2d_frontier
+            cache_key: gallery-showcases-3d
+          - bucket: siege_crucible_3d
+            slugs: siege_crucible_3d
+            cache_key: gallery-showcases-3d
+          - bucket: mtoon_crowd_arena
+            slugs: mtoon_crowd_arena
+            cache_key: gallery-showcases-3d
+          - bucket: audio_lab
+            slugs: audio_lab
+            cache_key: gallery-showcases-3d
+          - bucket: world_streaming_lab
+            slugs: world_streaming_lab
+            cache_key: gallery-showcases-3d
           - bucket: core-examples
             slugs: first_game platformer_demo neon_swarm_2d rollback_arena_2d pbr_demo game_ui
             cache_key: gallery-showcases-core
@@ -134,7 +149,7 @@ jobs:
         if: ${{ !cancelled() && github.ref == 'refs/heads/main' }}
         run: |
           : "${CARGO_TARGET_DIR:?}"
-          for profile in debug wasm-release; do
+          for profile in debug release wasm-release; do
             rm -rf -- "$CARGO_TARGET_DIR/$profile/examples" "$CARGO_TARGET_DIR/$profile/incremental"
             rm -rf -- "$CARGO_TARGET_DIR/wasm32-unknown-unknown/$profile/examples" "$CARGO_TARGET_DIR/wasm32-unknown-unknown/$profile/incremental"
           done

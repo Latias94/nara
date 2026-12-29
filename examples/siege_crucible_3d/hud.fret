@@ -1,0 +1,74 @@
+@fret(1)
+
+extern readonly split: Bool = "hud.split"
+extern readonly sync_text: String = "hud.sync_text"
+extern readonly sync_ok: Bool = "hud.sync_ok"
+extern readonly sync_err: Bool = "hud.sync_err"
+extern readonly gate: String = "hud.gate"
+extern readonly units: String = "hud.units"
+extern readonly left: String = "hud.left"
+extern readonly right: String = "hud.right"
+extern readonly net: String = "hud.net"
+extern readonly stats: String = "hud.stats"
+extern readonly audio: String = "hud.audio"
+extern readonly mode: String = "hud.mode"
+extern readonly debug: Bool = "hud.debug"
+extern readonly ticks: String = "hud.ticks"
+
+skin Caption {
+    color: #ebeff7
+    font_size: 14px
+    font_weight: 700
+}
+skin Badge {
+    pad: 9px
+    gap: 14px
+    pad_start: 17px
+    align: .center
+    bg: #0b1421df
+}
+export component SiegeHud() {
+    stack(w: 100vw, h: 100vh, hit: .none) {
+        frame(anchor: .center, w: 3px, h: 100vh, bg: #e6b664, display: split == true ? .auto : .none)
+        col(w: 100vw) {
+            row(w: 100vw, h: 54px, gap: 22px, pad_start: 20px, align: .center, bg: #0c131ffa) {
+                frame(w: 5px, h: 24px, bg: #ec584b)
+                text("IRON BASTION", color: #ffd18a, font_size: 22px, font_weight: 800)
+                text(mode, skin: Caption, color: #96b3d1)
+                text(gate, skin: Caption, color: #ffca74)
+                text(units, skin: Caption)
+                row(pad: 6px, bg: sync_ok ? #124337 : (sync_err ? #4b1818 : #3a2f15), radius: 3px) {
+                    text(sync_text, skin: Caption, color: sync_ok ? #78ffbe : (sync_err ? #ff6960 : #ffd18a))
+                }
+            }
+            frame(w: 100vw, h: 2px, bg: #d5a356)
+            row(w: 100vw) {
+                col(w: 50vw) {
+                    row(skin: Badge) {
+                        frame(w: 5px, h: 14px, bg: #ff6654)
+                        text("PEER A  /  AUTH", skin: Caption)
+                        text(left, skin: Caption, color: #ffc779)
+                    }
+                }
+                row(skin: Badge) {
+                    frame(w: 5px, h: 14px, bg: #67bfff)
+                    text(right, skin: Caption)
+                }
+            }
+            row(skin: Badge, display: debug == true ? .auto : .none) {
+                text(ticks, skin: Caption, color: #8bffd4)
+            }
+        }
+        col(anchor: .bottom_center, w: 100vw, bg: #091420f5) {
+            frame(w: 100vw, h: 1px, bg: #bd8e51)
+            row(pad_start: 19px, h: 35px, align: .center, gap: 24px) {
+                text(stats, skin: Caption, color: #ffc879)
+                text(net, skin: Caption)
+                text(audio, skin: Caption, color: #74ebc6)
+            }
+            row(pad_start: 19px, h: 30px, align: .center, bg: #182535, w: 100vw) {
+                text("1  Lockstep      2  Lag + jitter      3  Catapult      4  Tactical view       |       WASD  Vanguard      SPACE  Hammer       |       R  Reset      F3  Debug", color: #cdddee, font_size: 14px)
+            }
+        }
+    }
+}

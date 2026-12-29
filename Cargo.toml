@@ -601,6 +601,78 @@ required-features = ["runtime-2d"]
 name = "component_schema_export"
 required-features = ["runtime-core", "serde"]
 
+[[example]]
+name = "hd2d_frontier"
+path = "examples/hd2d_frontier/main.rs"
+required-features = [
+    "desktop-winit",
+    "world-3d",
+    "sprite-3d",
+    "gridmap-3d",
+    "camera-rig-3d",
+    "narrative",
+    "texture-gen",
+    "audio-device",
+    "debug-hud",
+]
+
+[[example]]
+name = "siege_crucible_3d"
+path = "examples/siege_crucible_3d/main.rs"
+required-features = [
+    "desktop-winit",
+    "render-3d",
+    "camera-rig-3d",
+    "net-baryx-3d",
+    "net-simnet",
+    "nav-3d",
+    "ai-nav-3d",
+    "ai-crowd",
+    "gameplay",
+    "audio-device",
+    "geometry-gen",
+    "texture-gen",
+    "debug-hud",
+]
+
+[[example]]
+name = "mtoon_crowd_arena"
+path = "examples/mtoon_crowd_arena/main.rs"
+required-features = [
+    "desktop-winit",
+    "render-3d",
+    "camera-rig-3d",
+    "geometry-gen",
+    "texture-gen",
+    "debug-hud",
+]
+
+[[example]]
+name = "audio_lab"
+path = "examples/audio_lab/main.rs"
+required-features = [
+    "desktop-winit",
+    "render-3d",
+    "audio-device",
+    "audio-occlusion-3d",
+    "geometry-gen",
+    "debug-hud",
+]
+
+[[example]]
+name = "world_streaming_lab"
+path = "examples/world_streaming_lab/main.rs"
+required-features = [
+    "desktop-winit",
+    "render-3d",
+    "camera-rig-3d",
+    "scene-cooked",
+    "save",
+    "geometry-gen",
+    "texture-gen",
+    "debug-hud",
+]
+
 [profile.dev]
 debug = "line-tables-only"
 
