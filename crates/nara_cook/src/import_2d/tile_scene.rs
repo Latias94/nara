@@ -1,8 +1,10 @@
 //! Lower Tiled and LDtk maps to a runtime scene with stable source-derived entity UUIDs,
 //! Y-up layer offsets, visibility handling, and configurable semantic lowering.
-//! The primary product of the same source supplies the tileset. No scene RON or JSON is shipped.
+//! Each plane selects one exact tileset product. No scene RON or JSON is shipped.
 
-use std::collections::BTreeSet;
+use nara_asset::tilemap::TileSetAsset;
+use nara_scene::components::{Spline2d, TilemapTerrainIntent};
+use std::collections::{BTreeMap, BTreeSet};
 
 use nara_asset::{AssetId, AssetProductRef, ImportError};
 use nara_core::{DocumentId, EntityUuid, Vec2};
@@ -15,9 +17,11 @@ use nara_scene::{
 };
 
 // The column set is shared by both lowerers. The scene encoder supplies Name.
-pub(super) fn scene_column_schemas() -> Result<[ComponentSchema; 7], ComponentCodecError> {
+pub(super) fn scene_column_schemas() -> Result<[ComponentSchema; 9], ComponentCodecError> {
     Ok([
         Name::type_schema()?,
+        Spline2d::type_schema()?,
+        TilemapTerrainIntent::type_schema()?,
         Transform::type_schema()?,
         TilemapSource::type_schema()?,
         TileOrientations::type_schema()?,
@@ -48,17 +52,13 @@ pub fn lower_tiled_scene(
     map: &ImportedTiledMap,
     config: &MapImportSemanticConfig,
 ) -> Result<LoweredMapScene, ImportError> {
-    let [tileset] = map.tilesets.as_slice() else {
-        return Err(ImportError::adapter(
-            "Tiled scene lowering requires one embedded atlas tileset",
-        ));
-    };
+    if map.tilesets.is_empty() {
+        return Err(ImportError::adapter("missing Tiled tileset"));
+    }
     let mut lowerer = TiledLowerer {
         scene: MapScene::new(id)?,
         config,
-        first_gid: tileset.first_gid,
-        object_alignment: tileset.object_alignment,
-        tile_count: tileset.grid.tile_count,
+        map,
         tile_size: Vec2::new(map.tile_width as f32, map.tile_height as f32),
         next_tile_layer: 0,
         seen_layer_ids: BTreeSet::new(),
@@ -75,15 +75,34 @@ pub fn lower_ldtk_scene(
     project: &ImportedLdtkProject,
     config: &MapImportSemanticConfig,
 ) -> Result<LoweredMapScene, ImportError> {
-    let [tileset] = project.tilesets.as_slice() else {
-        return Err(ImportError::adapter(
-            "LDtk scene lowering requires one atlas tileset",
-        ));
-    };
+    let mut sets = Vec::new();
+    let mut remaining = MAX_ELEMENTS;
+    for (i, def) in project.tilesets.iter().enumerate() {
+        remaining = remaining
+            .checked_sub(def.grid.tile_count as usize)
+            .ok_or_else(|| ImportError::adapter("map exceeds tile definition budget"))?;
+        // Image identity is irrelevant to pure terrain evaluation.
+        let set = def.to_tileset_asset(id).map_err(ImportError::adapter)?;
+        sets.push((super::tileset_key(id, i, Some(def.uid)).0, set));
+    }
+    attach_rules(project, &mut sets)?;
+    lower_ldtk_with_sets(id, project, config, &sets)
+}
+
+pub(super) fn lower_ldtk_with_sets(
+    id: AssetId,
+    project: &ImportedLdtkProject,
+    config: &MapImportSemanticConfig,
+    sets: &[(AssetProductRef, TileSetAsset)],
+) -> Result<LoweredMapScene, ImportError> {
+    if sets.is_empty() {
+        return Err(ImportError::adapter("missing LDtk tileset"));
+    }
     let mut lowerer = LdtkLowerer {
         scene: MapScene::new(id)?,
         config,
-        tile_count: tileset.grid.tile_count,
+        project,
+        sets,
         seen_level_iids: BTreeSet::new(),
         seen_layer_iids: BTreeSet::new(),
         seen_entity_iids: BTreeSet::new(),
@@ -97,9 +116,7 @@ pub fn lower_ldtk_scene(
 struct TiledLowerer<'a> {
     scene: MapScene,
     config: &'a MapImportSemanticConfig,
-    first_gid: u32,
-    object_alignment: [f32; 2],
-    tile_count: u32,
+    map: &'a ImportedTiledMap,
     tile_size: Vec2,
     next_tile_layer: usize,
     seen_layer_ids: BTreeSet<u32>,
@@ -134,6 +151,7 @@ impl TiledLowerer<'_> {
                     name,
                     width,
                     height,
+                    chunks,
                     tiles,
                     ..
                 } => {
@@ -143,38 +161,84 @@ impl TiledLowerer<'_> {
                         self.scene.report.skipped_hidden_layers += 1;
                         continue;
                     }
-                    let mut grid = Layer::new(*width, *height, layer_order, self.tile_size)?;
-                    if tiles.len() != grid.tiles.len() {
-                        return Err(ImportError::adapter(Import2dError::Invalid(
-                            "tile layer length or GID",
-                        )));
-                    }
-                    for (i, tile) in tiles.iter().enumerate() {
-                        if tile.gid != 0 {
-                            let Some(local) = tile.gid.checked_sub(self.first_gid) else {
-                                return Err(ImportError::adapter(Import2dError::Invalid(
-                                    "tile layer length or GID",
-                                )));
-                            };
-                            if local >= self.tile_count {
-                                return Err(ImportError::adapter(Import2dError::Invalid(
-                                    "tile layer length or GID",
-                                )));
+                    let base = format!("tilemap/tiled/layer/{layer_id}");
+                    let world_offset = y_up_offset(offset[0], offset[1]);
+                    let mut lower =
+                        |key: &str,
+                         origin: [i32; 2],
+                         width: u32,
+                         height: u32,
+                         tiles: &[super::TiledTile]| {
+                            let count = cells(width, height).map_err(ImportError::adapter)?;
+                            if tiles.len() != count {
+                                return Err(ImportError::adapter("tile layer length or GID"));
                             }
-                            grid.tiles[i] = (
-                                (local + 1) as u16,
-                                Flips {
-                                    horizontal: tile.flip_h,
-                                    vertical: tile.flip_v,
-                                    diagonal: tile.flip_d,
-                                },
-                            );
+                            let mut planes = BTreeMap::new();
+                            for (i, tile) in tiles.iter().enumerate().filter(|(_, t)| t.gid != 0) {
+                                let (set, local) =
+                                    self.map.tileset_for_gid(tile.gid).ok_or_else(|| {
+                                        ImportError::adapter("tile layer length or GID")
+                                    })?;
+                                let index = self
+                                    .map
+                                    .tilesets
+                                    .partition_point(|s| s.first_gid < set.first_gid);
+                                planes
+                                    .entry(index)
+                                    .or_insert_with(Vec::new)
+                                    .push((i, local, tile));
+                            }
+                            if planes.is_empty() {
+                                planes.insert(0, Vec::new());
+                            }
+                            for (index, tiles) in planes {
+                                let (product, name_suffix) =
+                                    super::tileset_key(self.scene.id, index, None);
+                                let mut grid = Layer::new(
+                                    width,
+                                    height,
+                                    layer_order,
+                                    self.tile_size,
+                                    product,
+                                )?;
+                                grid.origin = origin;
+                                for (i, local, tile) in tiles {
+                                    grid.tiles[i] = (
+                                        (local + 1) as u16,
+                                        Flips {
+                                            horizontal: tile.flip_h,
+                                            vertical: tile.flip_v,
+                                            diagonal: tile.flip_d,
+                                        },
+                                    );
+                                }
+                                let key = name_suffix.map_or_else(
+                                    || key.to_owned(),
+                                    |suffix| format!("{key}/{suffix}"),
+                                );
+                                self.scene.push_tile_layer(
+                                    name,
+                                    &key,
+                                    grid,
+                                    world_offset,
+                                    visible,
+                                    None,
+                                )?;
+                            }
+                            Ok(())
+                        };
+                    if chunks.is_empty() {
+                        if !self.map.infinite || !tiles.is_empty() {
+                            lower(&base, [0, -(*height as i32)], *width, *height, tiles)?;
+                        }
+                    } else {
+                        for chunk in chunks {
+                            let y = i32::try_from(-i64::from(chunk.y) - i64::from(chunk.height))
+                                .map_err(ImportError::adapter)?;
+                            let key = format!("{base}/chunk/{}/{}", chunk.x, chunk.y);
+                            lower(&key, [chunk.x, y], chunk.width, chunk.height, &chunk.tiles)?;
                         }
                     }
-                    let world_offset = y_up_offset(offset[0], offset[1]);
-                    let base_key = format!("tilemap/tiled/layer/{layer_id}");
-                    self.scene
-                        .push_tile_layer(name, &base_key, grid, world_offset, visible)?;
                 }
                 TiledLayer::ObjectGroup { name, objects, .. } => {
                     if !visible && self.config.hidden_layers == HiddenLayerPolicy::Skip {
@@ -211,6 +275,45 @@ impl TiledLowerer<'_> {
         let item_type = obj.effective_type();
         let item_name = tiled_object_name(layer_name, obj);
         let item_id = obj.id.to_string();
+        if let Some(points) = obj.polygon.as_ref().or(obj.polyline.as_ref()) {
+            let rule = self.config.match_rule(layer_name, item_type);
+            if rule.is_some_and(|r| r.role == SemanticRole::Ignore) {
+                self.scene.report.ignored_items += 1;
+                return Ok(());
+            }
+            // Coincident Bezier handles keep every edge exactly straight, including concave outlines.
+            let knots: Vec<_> = points
+                .iter()
+                .map(|&[x, y]| {
+                    let position = Vec2::new(x, -y);
+                    nara_core::spline::BezierKnot2d {
+                        position,
+                        handle_in: position,
+                        handle_out: position,
+                    }
+                })
+                .collect();
+            let spline =
+                Spline2d::try_bezier(knots, obj.polygon.is_some()).map_err(ImportError::adapter)?;
+            let key = format!("tilemap/tiled/object/{}", obj.id);
+            let mut row = SceneEntity::new(self.scene.derive_uuid(&key)?, item_name);
+            let pos = y_up_offset(layer_offset[0] + obj.x, layer_offset[1] + obj.y);
+            row.set(
+                &Transform::from_xy(pos.x, pos.y)
+                    .with_rotation_z(-(obj.rotation as f32).to_radians()),
+            )
+            .map_err(ImportError::adapter)?;
+            row.set(&spline).map_err(ImportError::adapter)?;
+            if let Some(rule) = rule {
+                row.set(&build_semantic_tags(rule.role, &rule.tags, &[]))
+                    .map_err(ImportError::adapter)?;
+            }
+            if !effective_visible {
+                row.set(&Visibility::Hidden).map_err(ImportError::adapter)?;
+            }
+            self.scene.document.entities.push(row);
+            return Ok(());
+        }
         if self.config.mode == SemanticImportMode::VisualOnly {
             self.scene.report.unmapped.push(UnmappedSemanticItem {
                 kind: UnmappedSemanticKind::TiledObject,
@@ -258,7 +361,12 @@ impl TiledLowerer<'_> {
             }
             SemanticRole::Ignore => unreachable!("handled above"),
         };
-        let transform = tiled_object_transform(obj, layer_offset, self.object_alignment);
+        let alignment = obj
+            .tile
+            .as_ref()
+            .and_then(|tile| self.map.tileset_for_gid(tile.gid))
+            .map_or([0.0, 1.0], |(set, _)| set.object_alignment);
+        let transform = tiled_object_transform(obj, layer_offset, alignment);
         let tags = build_semantic_tags(rule.role, &rule.tags, &[]);
         let key = format!("tilemap/tiled/object/{}", obj.id);
         self.scene.push_semantic_entity(
@@ -282,13 +390,14 @@ impl TiledLowerer<'_> {
 struct LdtkLowerer<'a> {
     scene: MapScene,
     config: &'a MapImportSemanticConfig,
-    tile_count: u32,
+    project: &'a ImportedLdtkProject,
+    sets: &'a [(AssetProductRef, TileSetAsset)],
     seen_level_iids: BTreeSet<String>,
     seen_layer_iids: BTreeSet<String>,
     seen_entity_iids: BTreeSet<String>,
 }
 
-impl LdtkLowerer<'_> {
+impl<'a> LdtkLowerer<'a> {
     fn lower_level(&mut self, level: &LdtkLevel) -> Result<(), ImportError> {
         if let Some(iid) = level.iid.as_deref() {
             if iid.trim().is_empty() {
@@ -320,7 +429,18 @@ impl LdtkLowerer<'_> {
                 (i64::from(level.world_x) + i64::from(px_ox)) as f64,
                 (i64::from(level.world_y) + i64::from(px_oy)) as f64,
             );
-            let has_visual_tiles = layer.kind == LdtkLayerKind::Tiles
+            let def = self
+                .project
+                .layer_defs
+                .iter()
+                .find(|def| Some(def.uid) == layer.layer_def_uid);
+            let has_rules = def.is_some_and(|def| {
+                def.auto_rule_groups
+                    .iter()
+                    .any(|group| group.active && group.rules.iter().any(|r| r.active))
+            });
+            let has_visual_tiles = has_rules
+                || layer.kind == LdtkLayerKind::Tiles
                 || layer.kind == LdtkLayerKind::AutoLayer
                 || (layer.kind == LdtkLayerKind::IntGrid
                     && (!layer.auto_layer_tiles.is_empty() || !layer.grid_tiles.is_empty()));
@@ -339,9 +459,56 @@ impl LdtkLowerer<'_> {
                 continue;
             }
             if has_visual_tiles {
-                let layer_order = next_tile_layer;
-                next_tile_layer += 1;
-                self.lower_tile_layer(level, layer, &full_name, layer_iid, layer_order, offset)?;
+                let mut planes = layer.split_stacked_tiles().map_err(ImportError::adapter)?;
+                if planes.is_empty() {
+                    planes.push(Vec::new());
+                }
+                for (depth, tiles) in planes.into_iter().enumerate() {
+                    let key = if depth == 0 {
+                        format!("tilemap/ldtk/layer/{layer_iid}")
+                    } else {
+                        format!("tilemap/ldtk/layer/{layer_iid}/stack/{depth}")
+                    };
+                    let (mut grid, set) =
+                        self.tile_layer(level, layer, &full_name, next_tile_layer, tiles)?;
+                    if depth == 0 && has_rules {
+                        let source = match def.and_then(|d| d.auto_source_layer_def_uid) {
+                            Some(uid) => level
+                                .layers
+                                .iter()
+                                .find(|l| l.layer_def_uid == Some(uid))
+                                .ok_or_else(|| {
+                                    ImportError::adapter("missing LDtk IntGrid source")
+                                })?,
+                            None => layer,
+                        };
+                        if source.grid_size != layer.grid_size
+                            || source.int_grid.len() != grid.tiles.len()
+                            || source.columns.is_some_and(|w| w != grid.width)
+                        {
+                            return Err(ImportError::adapter("incompatible LDtk IntGrid source"));
+                        }
+                        let mut intent = Vec::with_capacity(grid.tiles.len());
+                        for row in source.int_grid.chunks_exact(grid.width as usize).rev() {
+                            for &value in row {
+                                intent.push(u16::try_from(value).map_err(ImportError::adapter)?);
+                            }
+                        }
+                        grid.intent = Some(TilemapTerrainIntent {
+                            seed: 0,
+                            cells: intent.into(),
+                        });
+                    }
+                    self.scene.push_tile_layer(
+                        &full_name,
+                        &key,
+                        grid,
+                        offset,
+                        layer.visible,
+                        Some(set),
+                    )?;
+                    next_tile_layer += 1;
+                }
             }
             if !layer.int_grid.is_empty() {
                 self.lower_intgrid(level, layer, &full_name, layer_iid, offset)?;
@@ -355,25 +522,46 @@ impl LdtkLowerer<'_> {
         Ok(())
     }
 
-    fn lower_tile_layer(
-        &mut self,
+    fn tile_layer(
+        &self,
         level: &LdtkLevel,
         layer: &LdtkLayer,
         full_name: &str,
-        layer_iid: &str,
         layer_order: usize,
-        offset: Vec2,
-    ) -> Result<(), ImportError> {
+        tiles: Vec<&super::LdtkTile>,
+    ) -> Result<(Layer, &'a TileSetAsset), ImportError> {
         let side = layer.grid_size;
         super::dimensions(side, side).map_err(ImportError::adapter)?;
         let width = layer.columns.unwrap_or_else(|| level.px_wid.div_ceil(side));
         let height = layer.rows.unwrap_or_else(|| level.px_hei.div_ceil(side));
-        let mut grid = Layer::new(width, height, layer_order, Vec2::splat(side as f32))?;
-        for tile in layer.auto_layer_tiles.iter().chain(&layer.grid_tiles) {
-            if tile.tile_id >= self.tile_count {
-                return Err(ImportError::adapter(Import2dError::Invalid(
-                    "missing tileset or invalid LDtk tile index",
-                )));
+        let uid = layer.tileset_uid.or_else(|| {
+            self.project
+                .layer_defs
+                .iter()
+                .find(|def| Some(def.uid) == layer.layer_def_uid)?
+                .tileset_def_uid
+        });
+        let set_index = match uid {
+            Some(uid) => self
+                .project
+                .tilesets
+                .iter()
+                .position(|s| s.uid == uid)
+                .ok_or_else(|| ImportError::adapter("unknown LDtk tileset"))?,
+            None if self.sets.len() == 1 => 0,
+            None => return Err(ImportError::adapter("ambiguous LDtk tileset")),
+        };
+        let (product, set) = &self.sets[set_index];
+        let mut grid = Layer::new(
+            width,
+            height,
+            layer_order,
+            Vec2::splat(side as f32),
+            *product,
+        )?;
+        for tile in tiles {
+            if tile.tile_id as usize >= set.tiles.len() {
+                return Err(ImportError::adapter("invalid LDtk tile index"));
             }
             let [x, y] = tile.px;
             if x < 0
@@ -402,9 +590,7 @@ impl LdtkLowerer<'_> {
                 },
             );
         }
-        let base_key = format!("tilemap/ldtk/layer/{layer_iid}");
-        self.scene
-            .push_tile_layer(full_name, &base_key, grid, offset, layer.visible)
+        Ok((grid, set))
     }
 
     fn lower_intgrid(
@@ -844,6 +1030,9 @@ struct Flips {
 }
 
 struct Layer {
+    product: AssetProductRef,
+    origin: [i32; 2],
+    intent: Option<TilemapTerrainIntent>,
     width: u32,
     height: u32,
     index: i32,
@@ -852,18 +1041,27 @@ struct Layer {
 }
 
 impl Layer {
-    fn new(width: u32, height: u32, index: usize, tile_size: Vec2) -> Result<Self, ImportError> {
+    fn new(
+        width: u32,
+        height: u32,
+        index: usize,
+        tile_size: Vec2,
+        product: AssetProductRef,
+    ) -> Result<Self, ImportError> {
         let count = cells(width, height).map_err(ImportError::adapter)?;
         Ok(Self {
             width,
             height,
+            product,
+            origin: [0, -(height as i32)],
+            intent: None,
             index: index as i32,
             tile_size,
             tiles: vec![(0, Flips::default()); count],
         })
     }
 
-    fn into_grid(self, id: AssetId) -> (TilemapSource, TileOrientations) {
+    fn into_grid(self) -> (TilemapSource, TileOrientations) {
         let mut cells = vec![0; self.tiles.len()];
         let mut orientations = TileOrientations::default();
         let width = self.width as usize;
@@ -881,12 +1079,12 @@ impl Layer {
         }
         (
             TilemapSource {
-                tileset: id,
+                tileset: self.product,
                 tile_size: self.tile_size,
                 width: self.width,
                 height: self.height,
-                origin_x: 0,
-                origin_y: -(self.height as i32),
+                origin_x: self.origin[0],
+                origin_y: self.origin[1],
                 layer: self.index,
                 cells: cells.into(),
             },
@@ -935,6 +1133,7 @@ impl MapScene {
         layer: Layer,
         offset: Vec2,
         visible: bool,
+        set: Option<&TileSetAsset>,
     ) -> Result<(), ImportError> {
         self.remaining = self
             .remaining
@@ -944,11 +1143,22 @@ impl MapScene {
         if !visible {
             self.report.hidden_visual_layers += 1;
         }
-        let (grid, orientations) = layer.into_grid(self.id);
+        let mut layer = layer;
+        let intent = layer.intent.take();
+        let (mut grid, orientations) = layer.into_grid();
+        if let (Some(intent), Some(set)) = (&intent, set) {
+            grid.cells = intent
+                .resolve_tilemap(&grid, set)
+                .map_err(ImportError::adapter)?
+                .into();
+        }
         let mut row = SceneEntity::new(self.derive_uuid(base_key)?, name);
         row.set(&Transform::from_xy(offset.x, offset.y))
             .map_err(ImportError::adapter)?;
         row.set(&grid).map_err(ImportError::adapter)?;
+        if let Some(intent) = intent {
+            row.set(&intent).map_err(ImportError::adapter)?;
+        }
         if !orientations.words.0.is_empty() {
             row.set(&orientations).map_err(ImportError::adapter)?;
         }
@@ -997,4 +1207,88 @@ impl MapScene {
             report: self.report,
         })
     }
+}
+
+/// LDtk uses positive IntGrid values, which match the persisted one-based intent encoding.
+pub(super) fn attach_rules(
+    project: &ImportedLdtkProject,
+    sets: &mut [(AssetProductRef, TileSetAsset)],
+) -> Result<(), ImportError> {
+    // Index instance overrides and source grids once. An AutoLayer may read a separate,
+    // invisible IntGrid which has no tileset of its own.
+    let mut overrides = BTreeSet::new();
+    let mut maxima = BTreeMap::new();
+    for layer in project.levels.iter().flat_map(|level| &level.layers) {
+        let Some(def) = layer.layer_def_uid else {
+            continue;
+        };
+        if let Some(uid) = layer.tileset_uid {
+            overrides.insert((def, uid));
+        }
+        if let Some(&value) = layer.int_grid.iter().max() {
+            let max = maxima.entry(def).or_insert(0);
+            *max = value.max(*max);
+        }
+    }
+    let mut remaining = MAX_ELEMENTS;
+    for (tileset, (_, set)) in project.tilesets.iter().zip(sets) {
+        let mut count = 0;
+        for def in project
+            .layer_defs
+            .iter()
+            .filter(|def| !def.auto_rule_groups.is_empty())
+        {
+            let applies = def.tileset_def_uid == Some(tileset.uid)
+                || overrides.contains(&(def.uid, tileset.uid))
+                || (def.tileset_def_uid.is_none() && project.tilesets.len() == 1);
+            if !applies {
+                continue;
+            }
+            let rules = super::lower_ldtk_rules_to_nara(&def.auto_rule_groups)
+                .map_err(ImportError::adapter)?;
+            if let Some(&max) = maxima.get(&def.auto_source_layer_def_uid.unwrap_or(def.uid)) {
+                count = count.max(usize::try_from(max).map_err(ImportError::adapter)?);
+            }
+            remaining = remaining
+                .checked_sub(rules.len())
+                .ok_or_else(|| ImportError::adapter("LDtk expanded rule limit exceeded"))?;
+            set.rules.extend(rules);
+        }
+        if !set.rules.is_empty() {
+            populate_terrains(set, count)?;
+        }
+    }
+    Ok(())
+}
+
+fn populate_terrains(set: &mut TileSetAsset, mut count: usize) -> Result<(), ImportError> {
+    use nara_asset::tilemap::{MAX_TILESET_TERRAINS, TileIndex, TileNeighborMatch, TileTerrain};
+    for rule in &set.rules {
+        count = count.max(usize::from(rule.terrain.0) + 1);
+        for neighbor in rule
+            .neighbors
+            .as_array()
+            .into_iter()
+            .chain(rule.extra_neighbors.iter().map(|n| n.1))
+        {
+            if let TileNeighborMatch::Terrain(id) = neighbor {
+                count = count.max(usize::from(id.0) + 1);
+            }
+        }
+    }
+    if count > MAX_TILESET_TERRAINS {
+        return Err(ImportError::adapter("LDtk terrain limit exceeded"));
+    }
+    set.terrains = (0..count)
+        .map(|i| TileTerrain {
+            name: format!("IntGrid_{}", i + 1),
+            default_tile: TileIndex(0),
+            group_mask: Default::default(),
+            collision: Default::default(),
+        })
+        .collect();
+    for rule in set.rules.iter().rev() {
+        set.terrains[usize::from(rule.terrain.0)].default_tile = rule.candidates[0].tile;
+    }
+    Ok(())
 }

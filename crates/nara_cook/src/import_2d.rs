@@ -3,7 +3,9 @@
 //!
 //! Project Cook discovers Aseprite and, with 2d enabled, maps without explicit
 //! delivery roots. Aseprite publishes a sprite animation and a named `atlas`
-//! product (NUIA). A map publishes its tileset and a named `tilemap` scene (NSCN).
+//! product (NUIA). Native sheets add embedded image products for albedo, normal,
+//! emissive and mask channels. Maps publish the first tileset as primary, additional
+//! tilesets by Tiled index or LDtk UID and a named `tilemap` scene (NSCN).
 //! Use `AssetProductRef::named` with the source UUID to select either auxiliary product.
 //! Map scenes derive entity identities from stable Tiled layer/object IDs and LDtk
 //! layer/entity `iid`s, apply Y-up layer offsets and visibility policies, and optionally
@@ -28,19 +30,29 @@ use serde::{
 use std::fmt;
 
 mod aseprite;
+#[cfg(feature = "2d")]
+mod aseprite_binary;
 #[cfg(feature = "delivery")]
 pub(crate) mod cook;
 mod ldtk;
+mod ldtk_external;
 mod semantic;
 #[cfg(feature = "2d")]
 mod tile_scene;
 mod tiled;
+#[cfg(feature = "2d")]
+mod tmx;
 pub use aseprite::*;
+#[cfg(feature = "2d")]
+pub use aseprite_binary::*;
 pub use ldtk::*;
+pub use ldtk_external::*;
 pub use semantic::*;
 #[cfg(feature = "2d")]
 pub use tile_scene::{LoweredMapScene, lower_ldtk_scene, lower_tiled_scene};
 pub use tiled::*;
+#[cfg(feature = "2d")]
+pub use tmx::*;
 
 /// Resolve an atlas reference relative to its source without leaving the asset root.
 pub fn resolve_image_path(entry: &str, image: &str) -> Result<nara_asset::AssetSourcePath, String> {
@@ -100,6 +112,17 @@ pub const MAX_SIDE: u32 = nara_asset::image::MAX_IMPORT_DIMENSION;
 
 #[derive(Debug, thiserror::Error)]
 pub enum Import2dError {
+    #[error("cannot read 2D dependency '{path}': {source}")]
+    Dependency {
+        path: String,
+        source: std::io::Error,
+    },
+    #[cfg(feature = "2d")]
+    #[error("invalid Tiled XML: {0}")]
+    Xml(#[from] quick_xml::Error),
+    #[cfg(feature = "2d")]
+    #[error("invalid base64 tile data: {0}")]
+    Base64(#[from] base64::DecodeError),
     #[error("JSON source exceeds the format byte limit")]
     SourceTooLarge,
     #[error("invalid authoring JSON: {0}")]
@@ -386,6 +409,7 @@ impl TilesetGrid {
     ) -> Result<TileSetAsset, Import2dError> {
         let layout = self.layout()?;
         Ok(TileSetAsset {
+            auto_layers: vec![],
             animations: Vec::new(),
             image,
             maps,
@@ -398,6 +422,103 @@ impl TilesetGrid {
     }
 }
 
+/// Source preview preserves the intrinsic names that UUIDv5 product keys cannot recover.
+pub struct SourceProducts {
+    pub bundle: nara_asset::ImportedBundle,
+    pub names: std::collections::BTreeMap<nara_asset::AssetProductRef, String>,
+}
+
+/// Tile set preview can operate on an unfinished map without stable scene entity IDs.
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub enum PreviewSelection {
+    All,
+    Tilesets,
+}
+
+/// Run the same bounded stock adapter as Cook, without publishing files or invoking tools.
+pub fn preview_products(
+    bytes: &[u8],
+    ctx: &nara_asset::ImportContext<'_>,
+    selection: PreviewSelection,
+) -> Result<SourceProducts, nara_asset::ImportError> {
+    #[cfg(feature = "delivery")]
+    if let Some(format) = cook::Format::for_id(ctx.meta().importer()) {
+        use nara_asset::AssetImporter;
+        if bytes.len() > format.source_limit() {
+            return Err(nara_asset::ImportError::SourceTooLarge {
+                actual: bytes.len(),
+                limit: format.source_limit(),
+            });
+        }
+        return format.products(bytes, ctx, selection);
+    }
+    let _ = (bytes, selection);
+    Err(nara_asset::ImportError::UnknownImporter(
+        ctx.meta().importer().into(),
+    ))
+}
+
+#[cfg(feature = "2d")]
+fn tileset_key(
+    id: AssetId,
+    index: usize,
+    uid: Option<u32>,
+) -> (nara_asset::AssetProductRef, Option<String>) {
+    use nara_asset::AssetProductRef;
+    if index == 0 {
+        return (AssetProductRef::primary(id), None);
+    }
+    let name = format!("tileset_{}", uid.map_or(index, |uid| uid as usize));
+    (
+        AssetProductRef::named(id, &name).expect("nonempty tileset key"),
+        Some(name),
+    )
+}
+
+/// The standalone schema-only host can still read JSON exports.
+pub const HAS_SOURCE_IMPORTERS: bool = cfg!(feature = "2d");
+
+pub fn preview_animation(
+    path: &str,
+    bytes: &[u8],
+) -> Result<nara_sprite_anim::SpriteAnimationSet, nara_asset::ImportError> {
+    use nara_asset::{ImportError, SuffixClassification};
+    if matches!(
+        nara_asset::classify_authoring_filename(path),
+        Some(SuffixClassification::Importer {
+            suffix: "ase" | "aseprite",
+            ..
+        })
+    ) {
+        #[cfg(feature = "2d")]
+        return cook::pack_binary(bytes).map(|(_, _, set)| set);
+        #[cfg(not(feature = "2d"))]
+        return Err(ImportError::adapter(
+            "binary Aseprite requires the 2d feature",
+        ));
+    }
+    import_aseprite_json(bytes)
+        .map(|sheet| sheet.animation)
+        .map_err(ImportError::adapter)
+}
+
+impl SourceProducts {
+    /// Expected kind for an intrinsic 2D selector. Availability is checked against the bundle.
+    pub fn named_kind(&self, name: &str) -> Option<nara_asset::NpakEntryKind> {
+        use nara_asset::NpakEntryKind as Kind;
+        let key = nara_asset::AssetProductRef::named(self.bundle.source_id(), name)?;
+        if self.names.get(&key)? != name {
+            return None;
+        }
+        Some(match name {
+            "sheet" | "sheet_normal" | "sheet_emissive" | "sheet_mask" => Kind::Image,
+            "atlas" => Kind::FretAtlas,
+            "tilemap" => Kind::Scene,
+            name if name.starts_with("tileset_") => Kind::TileSet,
+            _ => return None,
+        })
+    }
+}
 #[cfg(test)]
 #[path = "../tests/unit/import_2d.rs"]
 mod tests;

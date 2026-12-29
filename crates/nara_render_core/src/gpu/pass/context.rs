@@ -656,6 +656,16 @@ impl<'a> RenderPassContext<'a> {
             .upload(self.gpu, self.encoder, self.work, label, usage, bytes)
     }
 
+    /// Reserves the entire batch before recording copies. Never uses one-shot buffers.
+    pub fn upload_pooled_batch<const N: usize>(
+        &mut self,
+        requests: [(&'static str, wgpu::BufferUsages, &[u8]); N],
+    ) -> Result<[wgpu::Buffer; N], WgpuRenderError> {
+        self.resources
+            .uploads
+            .upload_pooled_batch(self.gpu, self.encoder, self.work, requests)
+    }
+
     /// The allocation ID remains live while the frame ring retains the buffer for reuse.
     pub fn upload_buffer_with_allocation(
         &mut self,

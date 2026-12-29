@@ -102,7 +102,7 @@ pub struct PreviewAssets {
     pub(crate) root: Option<PathBuf>,
     pub(crate) flipbooks: HashMap<AssetId, SpriteAnimationSet>,
     flipbook_paths: HashMap<AssetId, AssetSourcePath>,
-    pub(crate) tilesets: HashMap<AssetId, TileSetAsset>,
+    pub(crate) tilesets: HashMap<AssetProductRef, TileSetAsset>,
     pub(crate) images: HashMap<AssetId, ImageAsset>,
     pub(crate) materials: HashMap<AssetId, PreparedMaterial>,
 }
@@ -256,8 +256,7 @@ impl PreviewAssets {
                 flipbooks.insert(set);
             }
             if let Some(sprite) = typed::<SpriteSource>(row)? {
-                strict.extend(sprite.image);
-                if let Some(key) = sprite.normal_map {
+                for key in sprite.image.into_iter().chain(sprite.normal_map) {
                     if key.is_primary() {
                         strict.insert(key.source_id());
                     } else {
@@ -276,6 +275,7 @@ impl PreviewAssets {
                 maps.push((row, map));
             }
         }
+        let mut products = ProductCache::default();
         for id in flipbooks {
             let record = database.record_for_stable_id(id);
             let result = record
@@ -284,7 +284,35 @@ impl PreviewAssets {
                     id,
                     importer: nara_asset::SPRITE_ANIMATION_IMPORTER,
                 })
-                .and_then(|(path, importer)| read_flipbook(source, path, importer, id));
+                .and_then(|(path, importer)| {
+                    if importer == nara_asset::ASEPRITE_IMPORTER
+                        && matches!(
+                            classify_authoring_filename(path.as_str()),
+                            Some(SuffixClassification::Importer {
+                                suffix: "ase" | "aseprite",
+                                ..
+                            })
+                        )
+                        && nara_cook::import_2d::HAS_SOURCE_IMPORTERS
+                    {
+                        use nara_asset::ResolveProduct;
+                        let project = nara_asset::source::ProjectAssetSource::new(source, database);
+                        let mut import = || -> anyhow::Result<_> {
+                            let product = products
+                                .get(&project, database, &scope, id)?
+                                .resolve_product(
+                                    AssetProductRef::primary(id),
+                                    NpakEntryKind::SpriteAnimation,
+                                )?;
+                            Ok(SpriteAnimationSet::from_cooked(&product.bytes)?)
+                        };
+                        return import().map_err(|error| PreviewError::ReadMaterial {
+                            path: path.to_string(),
+                            source: io::Error::other(error),
+                        });
+                    }
+                    read_flipbook(source, path, importer, id)
+                });
             let set = match result {
                 Ok(set) => Some(set),
                 Err(error) => {
@@ -332,12 +360,17 @@ impl PreviewAssets {
         }
         maps.sort_unstable_by_key(|(_, map)| map.tileset);
         for (_, map) in &maps {
-            let tileset_key = AssetProductRef::primary(map.tileset);
+            let tileset_key = map.tileset;
             if !assets.tilesets.contains_key(&map.tileset)
                 && !assets.errors.contains_key(&tileset_key)
             {
-                match tilemap_products::load_tileset_product(source, database, &scope, map.tileset)
-                {
+                match tilemap_products::load_tileset_product(
+                    source,
+                    database,
+                    &scope,
+                    map.tileset,
+                    &mut products,
+                ) {
                     Ok(set) => {
                         let mut first_error = None;
                         for image_id in set.image_dependencies() {
@@ -499,7 +532,7 @@ impl PreviewAssets {
             &scope,
             same_root.then_some(previous),
             overrides,
-            image_products,
+            (image_products, products),
         );
         Ok(assets)
     }
@@ -539,8 +572,21 @@ impl PreviewAssets {
         self.models.contains_key(&key)
     }
 
-    pub fn tileset(&self, id: AssetId) -> Option<&TileSetAsset> {
+    pub fn tileset(&self, id: AssetProductRef) -> Option<&TileSetAsset> {
         self.tilesets.get(&id)
+    }
+
+    pub fn product_image_hash(&self, key: AssetProductRef) -> Option<ImageContentHash> {
+        self.surfaces
+            .images
+            .get(&key)
+            .map(ImageAsset::content_hash)
+            .or_else(|| {
+                self.images
+                    .get(&key.source_id())
+                    .filter(|_| key.is_primary())
+                    .map(ImageAsset::content_hash)
+            })
     }
 
     pub fn image_hash(&self, id: AssetId) -> Option<ImageContentHash> {
@@ -609,11 +655,11 @@ fn reuse_cached_image(
 }
 
 fn retain_cached_tileset(
-    tilesets: &mut HashMap<AssetId, TileSetAsset>,
+    tilesets: &mut HashMap<AssetProductRef, TileSetAsset>,
     images: &mut HashMap<AssetId, ImageAsset>,
     previous: &PreviewAssets,
     same_root: bool,
-    id: AssetId,
+    id: AssetProductRef,
 ) {
     if !same_root {
         return;
@@ -769,8 +815,7 @@ pub fn read_flipbook(
         read_error,
     )?;
     if importer == nara_asset::ASEPRITE_IMPORTER {
-        return nara_cook::import_2d::import_aseprite_json(&bytes)
-            .map(|sheet| sheet.animation)
+        return nara_cook::import_2d::preview_animation(path.as_str(), &bytes)
             .map_err(|error| read_error(io::Error::other(error)));
     }
     SpriteAnimationSet::from_ron_bytes(&bytes).map_err(|error| read_error(io::Error::other(error)))
@@ -878,6 +923,81 @@ pub(super) fn read_bytes(
     Ok(bytes)
 }
 
+/// Import once per preview update so all views of a source observe the same edit.
+#[derive(Default)]
+struct ProductCache(HashMap<AssetId, Result<nara_cook::import_2d::SourceProducts, String>>);
+
+impl ProductCache {
+    fn get(
+        &mut self,
+        project: &nara_asset::source::ProjectAssetSource<'_>,
+        database: &ProjectAssetDatabase,
+        scope: &AssetPathScope,
+        id: AssetId,
+    ) -> anyhow::Result<&nara_asset::ImportedBundle> {
+        self.0
+            .entry(id)
+            .or_insert_with(|| {
+                source_products(
+                    project,
+                    database,
+                    scope,
+                    id,
+                    nara_cook::import_2d::PreviewSelection::Tilesets,
+                )
+                .map_err(|e| e.to_string())
+            })
+            .as_ref()
+            .map(|products| &products.bundle)
+            .map_err(|message| anyhow::anyhow!("{message}"))
+    }
+}
+
+fn source_products(
+    project: &nara_asset::source::ProjectAssetSource<'_>,
+    database: &ProjectAssetDatabase,
+    scope: &AssetPathScope,
+    id: AssetId,
+    selection: nara_cook::import_2d::PreviewSelection,
+) -> anyhow::Result<nara_cook::import_2d::SourceProducts> {
+    let meta = database
+        .record_for_stable_id(id)
+        .and_then(AssetRecord::meta)
+        .ok_or_else(|| anyhow::anyhow!("missing source metadata for {id}"))?;
+    let limit = if meta.importer() == nara_asset::ASEPRITE_IMPORTER {
+        MAX_SPRITE_ANIMATION_SOURCE_BYTES
+    } else {
+        nara_cook::import_2d::MAX_SOURCE_BYTES
+    };
+    let bytes = nara_core::vfs::read_bounded(&mut project.open_verified_asset(id)?, limit)?;
+    let target = nara_asset::cook::host_import_target();
+    let ctx =
+        nara_asset::ImportContext::new(meta, &target).with_project_source(project, scope.clone());
+    Ok(nara_cook::import_2d::preview_products(
+        &bytes, &ctx, selection,
+    )?)
+}
+
+pub use nara_cook::import_2d::HAS_SOURCE_IMPORTERS;
+
+/// Enumerate real products of an indexed source for the editor's product picker.
+pub fn editor_products(
+    project: &nara_editor_core::EditorProject,
+    id: AssetId,
+) -> anyhow::Result<nara_cook::import_2d::SourceProducts> {
+    let directory = DirAssetSource::new(project.directory())?;
+    let database = project.asset_database();
+    let scope = AssetPathScope::under(AssetSourcePath::new(
+        project.manifest().paths.assets.as_str(),
+    )?);
+    source_products(
+        &nara_asset::source::ProjectAssetSource::new(&directory, database),
+        database,
+        &scope,
+        id,
+        nara_cook::import_2d::PreviewSelection::All,
+    )
+}
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -1040,7 +1160,7 @@ mod tests {
             );
             entity
                 .set(&SpriteSource {
-                    image: Some(image_id),
+                    image: Some(AssetProductRef::primary(image_id)),
                     ..SpriteSource::default()
                 })
                 .unwrap();

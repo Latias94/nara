@@ -32,11 +32,11 @@ macro_rules! asset_links {
 use NpakEntryKind::{Image, Material2d, Mesh, Model, PropertyAnimation, SpriteAnimation, TileSet};
 
 asset_links!(SpriteSource, sprite,
-    image: sprite.image.map(AssetProductRef::primary) => Image,
+    image: sprite.image => Image,
     material: sprite.material.map(AssetProductRef::primary) => Material2d,
     normal_map: sprite.normal_map => Image,
 );
-asset_links!(TilemapSource, map, tileset: Some(AssetProductRef::primary(map.tileset)) => TileSet);
+asset_links!(TilemapSource, map, tileset: Some(map.tileset) => TileSet);
 asset_links!(AnimationSource, source, clip: Some(AssetProductRef::primary(source.clip)) => PropertyAnimation);
 asset_links!(SpriteAnimatorSource, source, set: Some(AssetProductRef::primary(source.set)) => SpriteAnimation);
 

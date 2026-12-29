@@ -30,6 +30,7 @@ pub mod diagnostics;
 pub use diagnostics::*;
 #[cfg(all(feature = "native-fs", any(unix, windows)))]
 pub mod fs;
+pub mod geom2d;
 mod geometry;
 pub mod identity;
 pub mod io;

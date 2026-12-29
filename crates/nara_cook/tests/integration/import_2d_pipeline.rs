@@ -1,3 +1,5 @@
+#[path = "commercial_2d.rs"]
+mod commercial;
 use std::{fs, path::Path, time::Duration};
 
 use nara_asset::{
@@ -114,7 +116,7 @@ fn check_map(pack: &NpakArchive, id: AssetId, image: AssetId, cells: &[u16]) {
         .unwrap()
         .get::<TilemapSource>()
         .unwrap();
-    assert_eq!(grid.tileset, id);
+    assert_eq!(grid.tileset, AssetProductRef::primary(id));
     assert_eq!(grid.cells.0, cells);
 }
 
@@ -1442,10 +1444,10 @@ fn tileset_ron_animation_is_optional_and_ntls_checks_every_frame() {
         tiles: [(), ()],
     )"#;
     let static_set = TileSetAsset::from_ron(source).unwrap();
-    let legacy = static_set.encode_cooked().unwrap();
-    assert_eq!(legacy.len(), 78);
+    let static_bytes = static_set.encode_cooked().unwrap();
+    assert_eq!(static_bytes.len(), 68 + 2 * 5 + 2);
     assert!(
-        TileSetAsset::from_cooked(&legacy)
+        TileSetAsset::from_cooked(&static_bytes)
             .unwrap()
             .animations
             .is_empty()
@@ -1461,7 +1463,8 @@ fn tileset_ron_animation_is_optional_and_ntls_checks_every_frame() {
         assert!(TileSetAsset::from_cooked(&bytes[..end]).is_err());
     }
     let mut zero = bytes.clone();
-    zero[bytes.len() - 4..].fill(0);
+    // The final u16 is the layer count, immediately after the frame duration.
+    zero[bytes.len() - 6..bytes.len() - 2].fill(0);
     assert!(TileSetAsset::from_cooked(&zero).is_err());
     assert!(
         TileSetAsset::from_ron(&animated.replace("duration_ms: 90", "duration_ms: 0")).is_err()

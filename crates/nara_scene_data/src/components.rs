@@ -2,7 +2,7 @@
 
 use nara_asset::{
     AssetProductRef,
-    tilemap::{TileIndex, TileSetAsset, TileSetAssetError, TileTerrainId},
+    tilemap::{ResolvedRuleTile, TileSetAsset, TileSetAssetError, TileTerrainId, TileTransform},
 };
 use nara_core::{AssetId, Color, Vec2, Vec4};
 use nara_ecs::Component;
@@ -56,7 +56,7 @@ pub struct SpriteSource {
     #[schema(alias = "Layer")]
     pub layer: i32,
     #[schema(alias = "PNG Image")]
-    pub image: Option<AssetId>,
+    pub image: Option<AssetProductRef>,
     /// Sprite material for the 2D renderer. Animation sources carry no material binding.
     #[schema(alias = "Material")]
     pub material: Option<AssetId>,
@@ -161,7 +161,7 @@ impl TileOrientations {
     pub fn set(&mut self, index: usize, flip_x: bool, flip_y: bool, turns: u8) {
         let word = index / 4;
         let shift = (index % 4) * 4;
-        let bits = u16::from(flip_x) | (u16::from(flip_y) << 1) | (u16::from(turns % 4) << 2);
+        let bits = u16::from(TileTransform::from_turns(flip_x, flip_y, turns).nibble());
         if word >= self.words.0.len() {
             if bits == 0 {
                 return;
@@ -175,7 +175,8 @@ impl TileOrientations {
     #[must_use]
     pub fn get(&self, index: usize) -> (bool, bool, u8) {
         let bits = self.words.0.get(index / 4).copied().unwrap_or(0) >> ((index % 4) * 4);
-        (bits & 1 != 0, bits & 2 != 0, ((bits >> 2) & 3) as u8)
+        let t = TileTransform::from_nibble((bits & 15) as u8).unwrap_or_default();
+        (t.flip_h, t.flip_v, t.rotation as u8)
     }
 
     pub fn validate_for(&self, map: &TilemapSource) -> Result<(), TilemapSourceError> {
@@ -310,7 +311,7 @@ impl TilemapTerrainIntent {
         &self,
         map: &TilemapSource,
         tileset: &TileSetAsset,
-    ) -> Result<Vec<Option<TileIndex>>, TileSetAssetError> {
+    ) -> Result<Vec<Option<ResolvedRuleTile>>, TileSetAssetError> {
         let terrain = self.to_terrain_vec();
         tileset.resolve_terrain_grid(
             &terrain,
@@ -336,10 +337,11 @@ impl TilemapTerrainIntent {
         for (tile, &existing) in resolved.into_iter().zip(&map.cells.0) {
             let value = match tile {
                 Some(tile) => tile
+                    .tile
                     .raw()
                     .checked_add(1)
                     .and_then(|v| u16::try_from(v).ok())
-                    .ok_or(TileSetAssetError::InvalidTerrainTile(tile))?,
+                    .ok_or(TileSetAssetError::InvalidTerrainTile(tile.tile))?,
                 None => existing,
             };
             cells.push(value);
@@ -360,7 +362,7 @@ impl TilemapTerrainIntent {
 )]
 pub struct TilemapSource {
     #[schema(capabilities(scene, inspect, edit, asset_ref))]
-    pub tileset: AssetId,
+    pub tileset: AssetProductRef,
     /// Size of one tile in scene units, independent of the atlas pixel dimensions.
     pub tile_size: Vec2,
     pub width: u32,

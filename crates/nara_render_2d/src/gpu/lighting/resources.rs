@@ -139,7 +139,9 @@ impl ShadowGrid {
         }
         let max_axis =
             crate::lighting::default_max_field_axis(limits.map(|l| l.max_texture_dimension_2d));
-        Self::new_with_max_axis(view.mapping_2d()?, view.viewport.extent(), max_axis)
+        let mapping = view.mapping_2d()?;
+        Self::new_with_max_axis(mapping, view.viewport.extent(), max_axis)
+            .map(|grid| grid.align_gi(mapping, lighting.gi().settings, max_axis))
     }
 
     pub(in crate::gpu) fn descriptors(extent: Extent2d) -> [PooledTextureDescriptor; 3] {
@@ -175,7 +177,7 @@ struct LightingUniform {
     light_count: u32,
     field_extent: [u32; 2],
     directional_count: u32,
-    padding: u32,
+    gi_intensity: f32,
     snap: [f32; 4],
 }
 
@@ -237,6 +239,10 @@ impl GpuLight {
 
 #[derive(PartialEq)]
 pub(super) struct ViewData {
+    gi: Option<(
+        crate::Gi2dSettings,
+        std::sync::Arc<[crate::lighting::GiEmitter]>,
+    )>,
     uniform: LightingUniform,
     lights: Vec<GpuLight>,
     contours: Vec<Vec<Vec2>>,
@@ -393,7 +399,7 @@ impl ViewData {
         } else {
             Vec::new()
         };
-        let uniform = LightingUniform {
+        let mut uniform = LightingUniform {
             clip_to_world: matrix(mapping.clip_to_world_matrix()),
             world_to_clip: matrix(mapping.world_to_clip_matrix()),
             viewport: [
@@ -407,7 +413,11 @@ impl ViewData {
             light_count,
             field_extent: grid.map_or([0; 2], |grid| [grid.extent.width, grid.extent.height]),
             directional_count,
-            padding: 0,
+            gi_intensity: if lighting.gi().active() && !raster {
+                lighting.gi().settings.intensity
+            } else {
+                0.
+            },
             snap: match lighting.raster().snap {
                 nara_render_data::LightingSnap2d::Continuous => [0.0; 4],
                 nara_render_data::LightingSnap2d::WorldTexel { size, origin } => {
@@ -415,8 +425,13 @@ impl ViewData {
                 }
             },
         };
+        if uniform.gi_intensity > 0. && lighting.gi().settings.use_normal_direction {
+            uniform.snap[3] = 1.;
+        }
         let tile_bytes = tile_mask_bytes(rect, light_count != 0);
         Ok(Self {
+            gi: (lighting.gi().active() && !raster)
+                .then(|| (lighting.gi().settings, lighting.gi().emitters.clone())),
             uniform,
             lights,
             contours,
@@ -430,6 +445,7 @@ impl ViewData {
 
 #[derive(Default)]
 pub(super) struct GpuView {
+    pub(super) gi: Option<Box<super::pipelines::gi::Cache>>,
     pub(super) last_used: u64,
     pub(super) data: Option<ViewData>,
     uploaded_lights: Vec<GpuLight>,
@@ -494,6 +510,26 @@ impl GpuView {
         // cone and position changes do not invalidate an unchanged world grid.
         let same_field = old.is_some_and(|old| old.same_field(&data));
         self.shadow_valid &= same_field;
+        if data.gi.is_none() {
+            self.gi = None;
+            if data.uniform.field_extent == [0; 2] && old.is_some_and(|old| old.gi.is_some()) {
+                self.distance = None;
+                self.standalone_seeds = None;
+                self.seeds = ViewBuffer::default();
+            }
+        } else if let Some(cache) = &mut self.gi {
+            // A broken wall invalidates visibility alone. Intensity and normal
+            // response are receiver uniforms and never invalidate radiance.
+            cache.emission_valid &= old.is_some_and(|old| {
+                old.uniform.field == data.uniform.field
+                    && old.gi.as_ref().zip(data.gi.as_ref()).is_some_and(
+                        |((a, sources), (b, next))| {
+                            a.max_radiance == b.max_radiance && sources == next
+                        },
+                    )
+            });
+            cache.valid &= same_field && cache.emission_valid;
+        }
         if old.is_none_or(|old| old.cookies != data.cookies) {
             self.cookies.invalidate();
         }
@@ -561,7 +597,7 @@ impl GpuView {
             self.uploaded_lights.clear();
             self.uploaded_lights.extend_from_slice(lights);
         }
-        if !data.contours.is_empty() && !same_field {
+        if data.uniform.field_extent != [0; 2] && !same_field {
             let seeds = self.scratch.rasterize(
                 data.uniform.field_extent,
                 data.uniform.field,
@@ -717,7 +753,7 @@ impl RecordTexture {
 }
 
 impl ViewBuffer {
-    fn upload(
+    pub(super) fn upload(
         &mut self,
         ctx: &mut RenderPassContext<'_>,
         label: &'static str,
@@ -737,7 +773,7 @@ impl ViewBuffer {
         Ok(())
     }
 
-    fn reserve(
+    pub(super) fn reserve(
         &mut self,
         ctx: &mut RenderPassContext<'_>,
         label: &'static str,

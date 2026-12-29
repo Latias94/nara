@@ -201,6 +201,7 @@ bevy_ecs = { version = "=0.20.1", default-features = false, features = ["std"] }
 bevy_platform = { version = "=0.20.1", default-features = false }
 bevy_tasks = { version = "=0.20.1", default-features = false }
 bevy_ecs_macro_logic = "=0.20.1"
+base64 = "0.23"
 bevy_macro_utils = "=0.20.1"
 blake3 = "1"
 bytemuck = { version = "1", features = ["derive"] }
@@ -234,6 +235,7 @@ postcard = { version = "1.1.3", default-features = false }
 prepose = { version = "0.4.0", default-features = false }
 prepose-baozi = { version = "0.4.0", default-features = false }
 prepose-cook = { version = "0.4.0", default-features = false }
+quick-xml = "0.41"
 raw-window-handle = "0.6"
 reelback = { version = "0.1.0", default-features = false }
 reelback-baryx = { version = "0.1.0", default-features = false }
@@ -372,7 +374,7 @@ full-3d = ["3d", "world-3d", "gi-3d", "nav-3d", "audio-device", "audio-occlusion
 dev-2d = ["full-2d", "nav-bake-2d", "asset-image-import", "asset-image-raster", "shader-wesl", "debug-hud", "ui-source", "texture-gen", "geometry-gen"]
 dev-3d = ["full-3d", "nav-bake-3d", "asset-image-import", "asset-image-raster", "asset-hdr-import", "shader-wesl", "debug-hud", "ui-source", "texture-gen", "geometry-gen"]
 texture-gen = ["runtime-core", "dep:nara_texture_gen", "nara_texture_gen?/render-data"]
-geometry-gen = ["runtime-core", "dep:nara_geometry_gen", "nara_geometry_gen?/mesh2d"]
+geometry-gen = ["runtime-core", "dep:nara_geometry_gen"]
 runtime-core = [
     "dep:nara_app",
     "nara_app/diagnostics",

@@ -234,3 +234,150 @@ fn set_budget_enforces_hard_cap_including_uncached_uploads() {
     ring.begin_frame(gpu.epoch());
     assert_eq!(ring.active_bytes(), 2 * MIB as u64);
 }
+
+// A small device limit exercises the real validation path without allocating a
+// device-sized payload.
+fn limited_gpu() -> GpuContext {
+    let mut descriptor = wgpu::InstanceDescriptor::new_without_display_handle();
+    descriptor.backends = wgpu::Backends::NOOP;
+    descriptor.backend_options.noop = wgpu::NoopBackendOptions::enabled();
+    let mut requirements = crate::gpu::GpuDeviceRequirements::default();
+    requirements.required_limits.max_buffer_size = 1024;
+    GpuContext::request_with_requirements(wgpu::Instance::new(descriptor), None, requirements)
+        .unwrap()
+}
+
+const STREAMS: [(&str, wgpu::BufferUsages, &[u8]); 3] = [
+    ("vertices", wgpu::BufferUsages::VERTEX, &[1; 12]),
+    ("indices", wgpu::BufferUsages::INDEX, &[2; 8]),
+    ("instances", wgpu::BufferUsages::VERTEX, &[3; 32]),
+];
+
+#[test]
+#[ignore = "requires a native WGPU adapter"]
+fn pooled_batch_rejection_preserves_recording_mapping_and_idle_pairs() {
+    let gpu = gpu();
+    let mut ring = FrameRingBuffer::with_budget(256, 64, 3);
+    let mut first = encoder(&gpu);
+    let mut work = WgpuNativeWorkStats::default();
+    ring.upload_pooled_batch(&gpu, &mut first, &mut work, STREAMS)
+        .unwrap();
+    let submission = submit(&mut ring, &gpu, first);
+    let mut cmd = encoder(&gpu);
+    let mut work = WgpuNativeWorkStats::default();
+    assert!(matches!(
+        ring.upload_pooled_batch(&gpu, &mut cmd, &mut work, STREAMS),
+        Err(WgpuRenderError::Capacity(_))
+    ));
+    assert_eq!(ring.mapping.len(), 3);
+    assert_eq!(work, WgpuNativeWorkStats::default());
+    wait(&gpu, submission);
+    ring.begin_frame(gpu.epoch());
+    ring.upload(
+        &gpu,
+        &mut cmd,
+        &mut work,
+        "sprites",
+        wgpu::BufferUsages::VERTEX,
+        &[0; 16],
+    )
+    .unwrap();
+    let idle = |ring: &FrameRingBuffer| {
+        ring.idle
+            .iter()
+            .map(|slot| slot.allocation.id())
+            .collect::<Vec<_>>()
+    };
+    let before = idle(&ring);
+    assert_eq!(before.len(), 2);
+    let mut work = WgpuNativeWorkStats::default();
+    assert!(matches!(
+        ring.upload_pooled_batch(&gpu, &mut cmd, &mut work, STREAMS),
+        Err(WgpuRenderError::Capacity(_))
+    ));
+    assert_eq!(work, WgpuNativeWorkStats::default());
+    assert_eq!(idle(&ring), before);
+    assert_eq!(ring.recording.len(), 1);
+    assert_eq!(ring.cached_bytes(), 112);
+    assert_eq!(ring.active_bytes(), 112);
+    assert_eq!(ring.use_counter, 4);
+}
+
+#[test]
+#[ignore = "requires a native WGPU adapter"]
+fn pooled_batch_reuses_distinct_pairs_and_can_replace_oversized_idle() {
+    let gpu = gpu();
+    let mut ring = FrameRingBuffer::with_budget(112, 32, 3);
+    let mut cmd = encoder(&gpu);
+    let mut work = WgpuNativeWorkStats::default();
+    let first = ring
+        .upload_pooled_batch(&gpu, &mut cmd, &mut work, STREAMS)
+        .unwrap();
+    assert_ne!(first[0], first[2]);
+    wait(&gpu, submit(&mut ring, &gpu, cmd));
+    ring.begin_frame(gpu.epoch());
+    let mut cmd = encoder(&gpu);
+    let mut work = WgpuNativeWorkStats::default();
+    let second = ring
+        .upload_pooled_batch(&gpu, &mut cmd, &mut work, STREAMS)
+        .unwrap();
+    assert_eq!(second, first);
+    assert_eq!(work.created_buffer_calls, 0);
+    assert_eq!(ring.recording.len(), 3);
+    assert!(ring.idle.is_empty());
+    wait(&gpu, submit(&mut ring, &gpu, cmd));
+    ring.begin_frame(gpu.epoch());
+    // Growing indices consumes the slack needed to reuse the large vertex pair.
+    let mut cmd = encoder(&gpu);
+    let third = ring
+        .upload_pooled_batch(
+            &gpu,
+            &mut cmd,
+            &mut work,
+            [
+                STREAMS[0],
+                ("indices", wgpu::BufferUsages::INDEX, &[0; 16]),
+                STREAMS[0],
+            ],
+        )
+        .unwrap();
+    assert_ne!(third[0], third[2]);
+    assert!(third.contains(&first[0]));
+    assert!(!third.contains(&first[2]));
+    assert_eq!(ring.active_bytes(), 96);
+    assert_eq!(ring.recording.len(), 3);
+}
+
+#[test]
+#[ignore = "frame ring GPU suite with a limited WGPU noop device"]
+fn pooled_batch_checks_all_byte_limits_before_recording() {
+    let gpu = limited_gpu();
+    assert_eq!(gpu.device().limits().max_buffer_size, 1024);
+    let mut cmd = encoder(&gpu);
+    let mut work = WgpuNativeWorkStats::default();
+    // Rounded pairs need 112 bytes. The final stream alone needs 32 bytes.
+    for (budget, single, last) in [(111, 32, 32), (112, 31, 32), (8192, 2048, 1028)] {
+        let mut ring = FrameRingBuffer::with_budget(budget, single, 3);
+        let mut streams = STREAMS;
+        streams[2].2 = &[0; 1028][..last];
+        assert!(matches!(
+            ring.upload_pooled_batch(&gpu, &mut cmd, &mut work, streams),
+            Err(WgpuRenderError::Capacity(_))
+        ));
+        assert!(ring.epoch.is_none());
+        assert!(ring.recording.is_empty());
+        assert_eq!(ring.active_bytes(), 0);
+    }
+    let mut ring = FrameRingBuffer::with_budget(112, 32, 3);
+    ring.begin_frame(gpu.epoch());
+    // The hard limit allows 64 additional bytes. Neither charge alone exceeds it.
+    ring.uncached_recording_bytes = 32;
+    ring.uncached_in_flight_bytes = 40;
+    assert!(matches!(
+        ring.upload_pooled_batch(&gpu, &mut cmd, &mut work, STREAMS),
+        Err(WgpuRenderError::Capacity(_))
+    ));
+    assert_eq!(ring.active_bytes(), 72);
+    assert_eq!(ring.cached_bytes(), 0);
+    assert_eq!(work, WgpuNativeWorkStats::default());
+}

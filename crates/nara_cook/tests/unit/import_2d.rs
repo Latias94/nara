@@ -438,3 +438,12 @@ fn tiled_and_ldtk_cook_fingerprint_companion_maps_into_nic1_and_cooked_tileset()
     std::fs::write(assets_dir.join("field_n.png"), b"modified-field-normal").unwrap();
     assert!(!ldtk_ctx.dependencies_match(&ldtk_manifest));
 }
+
+#[cfg(feature = "2d")]
+#[path = "aseprite_binary.rs"]
+mod binary_tests;
+#[path = "ldtk_external.rs"]
+mod ldtk_tests;
+#[cfg(feature = "2d")]
+#[path = "tmx.rs"]
+mod tmx_tests;

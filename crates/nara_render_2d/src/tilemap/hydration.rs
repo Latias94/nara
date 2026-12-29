@@ -213,6 +213,7 @@ struct HydratedTilemap {
     grid_changed: bool,
     orientation_revision: Option<Tick>,
     intent_revision: Option<Tick>,
+    intent_cells: Option<Arc<[u16]>>,
     source_revision: Option<Tick>,
     generated: Option<Arc<()>>,
 }
@@ -251,7 +252,7 @@ fn hydrate_tilemaps(
             .as_deref_mut()
             .unwrap_or_else(|| new.insert(HydratedTilemap::default()));
         let orientation_revision = orientations.as_ref().map(|plane| plane.last_changed());
-        tracked.grid_changed |= source.is_changed()
+        tracked.grid_changed |= tracked.source_revision != Some(source.last_changed())
             || map.is_none()
             || tracked.orientation_revision != orientation_revision
             || tracked.intent_revision != intent.as_ref().map(|plane| plane.last_changed());
@@ -417,15 +418,33 @@ fn apply_hydration(
 
     let intent = entity.get_ref::<TilemapTerrainIntent>();
     let intent_revision = intent.as_ref().map(|plane| plane.last_changed());
-    let restore = tracked.and_then(|state| state.intent_revision) != intent_revision
-        || (intent.is_some()
-            && (map.is_none()
-                || tracked.and_then(|state| state.source_revision) != Some(source_revision)));
-    let grid_changed = grid_changed || restore;
-    // Validate and solve painted cells before changing the grid, visual tileset, or leases.
+    let intent_changed = tracked.and_then(|state| state.intent_revision) != intent_revision;
+    let previous = tracked.and_then(|state| state.intent_cells.as_ref());
+    let same_cells = !intent_changed
+        || previous.map(AsRef::as_ref) == intent.as_ref().map(|i| i.cells.0.as_slice());
+    let intent_cells = if same_cells {
+        previous.cloned()
+    } else {
+        intent.as_ref().map(|i| Arc::from(i.cells.0.as_slice()))
+    };
+    let source_changed = tracked.and_then(|state| state.source_revision) != Some(source_revision);
+    let restore = !same_cells || (intent.is_some() && (map.is_none() || source_changed));
+    let seed_only = intent_changed && !restore;
+    let orientation_changed = tracked.and_then(|state| state.orientation_revision)
+        != entity
+            .get_ref::<TileOrientations>()
+            .map(|plane| plane.last_changed());
+    let grid_changed = restore || orientation_changed || (grid_changed && !seed_only);
+    // A presentation seed must never restore walls removed by gameplay.
     let refresh = map
-        .filter(|map| !restore && tileset_changed && !map.terrains.is_empty())
-        .map(|map| map.prepare_terrain_refresh(tileset, map.terrain_seed))
+        .filter(|map| !restore && (tileset_changed || seed_only) && !map.planes.is_empty())
+        .map(|map| {
+            let seed = intent
+                .as_ref()
+                .filter(|_| seed_only)
+                .map_or_else(|| map.terrain_seed(), |i| i.seed);
+            map.prepare_terrain_refresh(tileset, seed)
+        })
         .transpose();
     let refresh = match refresh {
         Ok(refresh) => refresh,
@@ -448,44 +467,45 @@ fn apply_hydration(
     };
     let definitions = (tileset_changed || map.is_none_or(|map| map.tile_size != source.tile_size))
         .then(|| tileset.tiles.clone());
-    let tileset_source_id = source.tileset;
+    let tileset_product = source.tileset;
     let lease_image_ids = tileset.image_dependencies();
     let plane = entity.get_ref::<TileOrientations>();
     let orientation_revision = plane.as_ref().map(|plane| plane.last_changed());
     let orientations = grid_changed.then(|| plane.as_deref().cloned()).flatten();
-    let mut source = grid_changed.then(|| (*source).clone());
-    let restored = if restore
-        && let Some(intent) = intent.as_deref()
-        && let Some(source) = &mut source
-    {
-        intent.validate_for(source).map_err(BevyError::error)?;
-        source.cells.0 = intent
-            .resolve_tilemap(source, tileset)
-            .map_err(BevyError::error)?;
-        let owners = (0..source.cells.0.len())
-            .filter_map(|index| {
-                let terrain = intent.terrain_at(index)?;
-                let (x, y) = source.cell_coordinates(index)?;
-                Some((TileCoord::new(x, y), terrain))
-            })
-            .collect();
-        let rules = Arc::new(
-            tileset
-                .rule_lookup()
-                .map_err(BevyError::error)?
-                .into_owned(),
-        );
-        Some((owners, intent.seed, rules))
+    let restored = if restore && let Some(intent) = intent.as_deref() {
+        intent.validate_for(&source).map_err(BevyError::error)?;
+        let bounds = source
+            .cells
+            .0
+            .len()
+            .checked_sub(1)
+            .and_then(|last| source.cell_coordinates(last))
+            .map(|max| super::TileRect {
+                min: (source.origin_x, source.origin_y),
+                max,
+            });
+        let owners = (0..source.cells.0.len()).filter_map(|index| {
+            Some((
+                source.cell_coordinates(index)?,
+                intent.terrain_at(index)?,
+                nara_core::Color::WHITE,
+            ))
+        });
+        Some(
+            super::terrain::TerrainRefresh::prepare(tileset, intent.seed, bounds, owners)
+                .map_err(BevyError::error)?,
+        )
     } else {
         None
     };
+    let source = grid_changed.then(|| (*source).clone());
 
     // Acquire leases for the newly published tileset + all its images BEFORE releasing old leases
     // so shared assets never dip to a zero lease count mid-swap.
     let leases = {
         let server = entity.world().resource::<AssetServer>();
         let mut leases = Vec::with_capacity(1 + lease_image_ids.len());
-        leases.push(server.acquire_lease(AssetProductRef::primary(tileset_source_id)));
+        leases.push(server.acquire_lease(tileset_product));
         for image_id in lease_image_ids {
             leases.push(server.acquire_lease(AssetProductRef::primary(image_id)));
         }
@@ -493,23 +513,15 @@ fn apply_hydration(
     };
 
     let sync = |map: &mut Tilemap, source: &TilemapSource| {
-        // Release old ownership before writing authored IDs and orientations. A tileset-only
-        // reload instead refreshes the current runtime owners, including gameplay edits.
+        // Install owners first so cached source IDs never become manual colliders.
         if restore {
-            map.terrains.clear();
-            map.terrain_seed = 0;
-            map.terrain_rules = None;
+            map.apply_terrain_refresh(restored);
         }
         sync_grid(map, source, orientations.as_ref());
-        if let Some((owners, seed, rules)) = restored {
-            map.terrains = owners;
-            map.terrain_seed = seed;
-            map.terrain_rules = Some(rules);
-        }
     };
     let generated = if let Some(mut map) = entity.get_mut::<Tilemap>() {
         if let Some(refresh) = refresh {
-            map.apply_terrain_refresh(refresh);
+            map.apply_terrain_refresh(Some(refresh));
         }
         if let Some(source) = &source {
             sync(&mut map, source);
@@ -541,7 +553,8 @@ fn apply_hydration(
             source_revision,
             handle,
             revision,
-        ));
+        ))
+        .with_intent(intent_revision.zip(intent_cells.clone()));
     entity.insert(mutations);
     if let Some(mut tracked) = entity.get_mut::<HydratedTilemap>() {
         tracked.generated = generated.or_else(|| {
@@ -552,6 +565,7 @@ fn apply_hydration(
         });
         tracked.orientation_revision = orientation_revision;
         tracked.intent_revision = intent_revision;
+        tracked.intent_cells = intent_cells;
         tracked.source_revision = Some(source_revision);
         tracked.applied = Some((handle, revision));
         tracked.published = Some(PublishedTileset {
@@ -564,6 +578,29 @@ fn apply_hydration(
         tracked.grid_changed = false;
     }
     Ok(())
+}
+
+/// A restored source gets a new ECS tick. Bind the already rebuilt visuals to
+/// that tick so the next task update cannot overwrite gameplay edits with source IDs.
+pub(super) fn restore_tracking(world: &mut World, entity: Entity, log: &super::TilemapMutationLog) {
+    let Some(stamp) = log.source() else {
+        return;
+    };
+    let owner = world.entity(entity);
+    let intent = owner.get_ref::<TilemapTerrainIntent>();
+    let intent_revision = intent.as_ref().map(|i| i.last_changed());
+    if owner.get::<HydratedTilemap>().is_some_and(|tracked| {
+        tracked.source_revision == Some(stamp.0) && tracked.intent_revision == intent_revision
+    }) {
+        return;
+    }
+    let intent_cells = intent.as_ref().map(|i| Arc::from(i.cells.0.as_slice()));
+    if let Some(mut tracked) = world.get_mut::<HydratedTilemap>(entity) {
+        tracked.intent_revision = intent_revision;
+        tracked.intent_cells = intent_cells;
+        tracked.source_revision = Some(stamp.0);
+        tracked.grid_changed = false;
+    }
 }
 
 fn remove_generated_map(mut entity: EntityWorldMut<'_>) {
@@ -654,13 +691,12 @@ fn request_image(
 
 fn sync_grid(map: &mut Tilemap, source: &TilemapSource, orientations: Option<&TileOrientations>) {
     map.tile_size = source.tile_size;
+    map.mutations.snapshot().set_tile_size(source.tile_size);
     map.layer = TileLayer::new(source.layer);
     let obsolete: Vec<_> = map
-        .cells()
-        .filter_map(|(coord, _)| {
-            if map.terrain_at(coord).is_some() {
-                return None;
-            }
+        .cells
+        .keys()
+        .filter_map(|&coord| {
             let x = i64::from(coord.x) - i64::from(source.origin_x);
             let y = i64::from(coord.y) - i64::from(source.origin_y);
             let occupied = (0..i64::from(source.width)).contains(&x)
@@ -687,7 +723,7 @@ fn sync_grid(map: &mut Tilemap, source: &TilemapSource, orientations: Option<&Ti
             }
             let cell =
                 TileCell::from_authored(TileIndex::new(u32::from(tile)), grid.orientation(index));
-            if map.get_cell(coord) != Some(&cell) {
+            if map.cells.get(&coord) != Some(&cell) {
                 map.set_cell(coord, cell);
             }
         }

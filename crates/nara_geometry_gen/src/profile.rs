@@ -1,8 +1,6 @@
 //! Simple contours shared by planar fills and solid end caps.
 use crate::{Invalid, Result, positive};
-use nara_core::Vec2;
-#[cfg(feature = "mesh2d")]
-use nara_render_data::mesh2d::{Mesh2dAsset, Mesh2dVertex};
+use nara_core::{Vec2, geom2d};
 use std::f32::consts::{FRAC_PI_2, PI, TAU};
 
 // Bound quadratic intersection checks and ear clipping independently of the mesh budget.
@@ -14,16 +12,6 @@ pub struct Profile2d {
     closed: bool,
 }
 
-fn turn(a: Vec2, b: Vec2, c: Vec2) -> f64 {
-    (b.as_dvec2() - a.as_dvec2()).perp_dot(c.as_dvec2() - a.as_dvec2())
-}
-fn intersects(a: Vec2, b: Vec2, c: Vec2, d: Vec2) -> bool {
-    a.min(b).cmple(c.max(d)).all()
-        && c.min(d).cmple(a.max(b)).all()
-        && turn(a, b, c) * turn(a, b, d) <= 0.
-        && turn(c, d, a) * turn(c, d, b) <= 0.
-}
-
 impl Profile2d {
     /// Up to 4096 finite points, without crossings or doubled-back edges.
     /// Accepts either winding and an optional duplicate closing point.
@@ -32,30 +20,13 @@ impl Profile2d {
         if closed && points.len() > 1 && points.first() == points.last() {
             points = &points[..points.len() - 1];
         }
-        let n = points.len();
-        if n < 2 + usize::from(closed) || n > MAX_POINTS || points.iter().any(|p| !p.is_finite()) {
-            return Err(Invalid("invalid profile size or coordinates"));
+        if points.len() > MAX_POINTS {
+            return Err(Invalid("invalid profile size"));
         }
-        let edges = n - usize::from(!closed);
-        for i in 0..edges {
-            let (a, b) = (points[i], points[(i + 1) % n]);
-            if (b - a).try_normalize().is_none() {
-                return Err(Invalid("degenerate profile edge"));
-            }
-            if closed || i + 1 < edges {
-                let c = points[(i + 2) % n];
-                if turn(a, b, c) == 0. && (b - a).dot(c - b) < 0. {
-                    return Err(Invalid("profile doubles back"));
-                }
-            }
-            for j in i + 2..edges {
-                if closed && i == 0 && j == n - 1 {
-                    continue;
-                }
-                if intersects(a, b, points[j], points[(j + 1) % n]) {
-                    return Err(Invalid("self-intersecting profile"));
-                }
-            }
+        if closed {
+            geom2d::validate_simple_polygon(points)?;
+        } else {
+            geom2d::validate_simple_polyline(points)?;
         }
         let profile = Self {
             points: points.to_vec(),
@@ -88,10 +59,7 @@ impl Profile2d {
         if !self.closed {
             return 0.;
         }
-        (0.5 * self.points[1..]
-            .windows(2)
-            .map(|p| turn(self.points[0], p[0], p[1]))
-            .sum::<f64>()) as f32
+        geom2d::signed_area(&self.points) as f32
     }
 
     pub fn is_ccw(&self) -> bool {
@@ -195,75 +163,11 @@ impl Profile2d {
         Self::from_points(p, true)
     }
 
-    // Keep a circular list of original indices. Only the two neighbors can become
-    // new ears after a clip. Points on a diagonal block it to avoid T-junctions.
-    pub(crate) fn triangles(&self) -> Result<Vec<[u32; 3]>> {
+    /// Returns counterclockwise triangle indices into the original closed profile.
+    pub fn triangles(&self) -> Result<Vec<[u32; 3]>> {
         if !self.closed {
             return Err(Invalid("caps and fills require a closed profile"));
         }
-        let n = self.points.len();
-        let mut next: Vec<_> = (0..n).map(|i| (i + 1) % n).collect();
-        let mut prev: Vec<_> = (0..n).map(|i| (i + n - 1) % n).collect();
-        if !self.is_ccw() {
-            std::mem::swap(&mut next, &mut prev);
-        }
-        let ear = |i: usize, prev: &[usize], next: &[usize]| {
-            let [a, b, c] = [prev[i], i, next[i]].map(|j| self.points[j]);
-            if turn(a, b, c) <= 0. {
-                return false;
-            }
-            let mut j = next[next[i]];
-            while j != prev[i] {
-                let p = self.points[j];
-                if turn(a, b, p) >= 0. && turn(b, c, p) >= 0. && turn(c, a, p) >= 0. {
-                    return false;
-                }
-                j = next[j];
-            }
-            true
-        };
-        let mut ears: Vec<_> = (0..n).filter(|&i| ear(i, &prev, &next)).collect();
-        let mut result = Vec::with_capacity(n - 2);
-        while result.len() < n - 2 {
-            let i = ears.pop().ok_or(Invalid("profile has no valid ear"))?;
-            if next[i] == i || !ear(i, &prev, &next) {
-                continue;
-            }
-            let (a, c) = (prev[i], next[i]);
-            result.push([a as u32, i as u32, c as u32]);
-            next[a] = c;
-            prev[c] = a;
-            next[i] = i;
-            ears.extend([a, c]);
-        }
-        Ok(result)
-    }
-
-    #[cfg(feature = "mesh2d")]
-    pub fn to_mesh2d_filled(&self, color: [f32; 4]) -> Result<Mesh2dAsset> {
-        let indices = self.triangles()?.into_iter().flatten().collect();
-        let (lo, hi) = self.bounds();
-        let vertices = self
-            .points
-            .iter()
-            .map(|&position| Mesh2dVertex {
-                position,
-                uv: (position - lo) / (hi - lo),
-                color,
-            })
-            .collect();
-        Ok(Mesh2dAsset::new(vertices, indices)?)
-    }
-
-    /// Uses the render-data strip builder's four-half-width miter limit.
-    #[cfg(feature = "mesh2d")]
-    pub fn to_mesh2d_stroke(&self, width: f32, color: [f32; 4]) -> Result<Mesh2dAsset> {
-        positive(width)?;
-        Ok(Mesh2dAsset::polyline_ribbon(
-            &self.points,
-            width,
-            self.closed,
-            color,
-        )?)
+        Ok(geom2d::triangulate_polygon(&self.points)?)
     }
 }

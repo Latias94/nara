@@ -520,7 +520,10 @@ mod tests {
             assert!(cell.prefab.is_none());
             assert_eq!(cell.typed::<PowerCell>()?.unwrap().order, order);
             let sprite = cell.typed::<SpriteSource>()?.unwrap();
-            assert_eq!(sprite.image, Some(texture));
+            assert_eq!(
+                sprite.image,
+                Some(nara::asset::AssetProductRef::primary(texture))
+            );
             assert_eq!(sprite.size, Vec2::splat(15.0));
         }
         Ok(())

@@ -478,7 +478,9 @@ fn delivery_validates_auxiliary_prefab_slots_and_attributes_links_to_the_product
         "Root",
     );
     root.set(&SpriteSource {
-        image: Some(MATERIAL.parse().unwrap()),
+        image: Some(nara_asset::AssetProductRef::primary(
+            MATERIAL.parse().unwrap(),
+        )),
         ..Default::default()
     })
     .unwrap();
@@ -551,7 +553,7 @@ fn delivery_validates_auxiliary_prefab_slots_and_attributes_links_to_the_product
         fs::write(assets.join(format!("{name}.meta")), format!(r#"AssetMeta(id: "{id}", importer: "{importer}", settings: ())"#)).unwrap();
     }
     let mut tilemap = TilemapSource {
-        tileset: tileset.parse().unwrap(),
+        tileset: nara_asset::AssetProductRef::primary(tileset.parse().unwrap()),
         tile_size: Vec2::ONE,
         width: 1,
         height: 1,

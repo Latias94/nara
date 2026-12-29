@@ -435,7 +435,7 @@ fn placement_distinguishes_real_contacts_from_unavailable_geometry() {
     );
     let mut map = entity(30, "Floor tiles");
     map.set(&TilemapSource {
-        tileset: AUX.parse().unwrap(),
+        tileset: nara_asset::AssetProductRef::primary(AUX.parse().unwrap()),
         tile_size: Vec2::ONE,
         width: 3,
         height: 1,

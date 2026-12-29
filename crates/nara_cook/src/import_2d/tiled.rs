@@ -18,6 +18,7 @@ const fn default_opacity() -> f32 {
 
 #[derive(Debug)]
 pub struct ImportedTiledMap {
+    pub infinite: bool,
     pub width: u32,
     pub height: u32,
     pub tile_width: u32,
@@ -29,6 +30,7 @@ pub struct ImportedTiledMap {
 
 #[derive(Debug)]
 pub struct TiledTilesetDef {
+    pub wang_sets: Vec<TiledWangSet>,
     pub first_gid: u32,
     /// Anchor in normalized Tiled coordinates (top left is zero).
     pub object_alignment: [f32; 2],
@@ -156,6 +158,10 @@ pub struct TiledObject {
     pub point: bool,
     #[serde(default)]
     pub ellipse: bool,
+    #[serde(default, deserialize_with = "points")]
+    pub polygon: Option<Vec<[f32; 2]>>,
+    #[serde(default, deserialize_with = "points")]
+    pub polyline: Option<Vec<[f32; 2]>>,
     #[serde(default = "default_true")]
     pub visible: bool,
     #[serde(rename = "gid")]
@@ -188,6 +194,7 @@ pub enum TiledLayer {
         width: u32,
         height: u32,
         tiles: Vec<TiledTile>,
+        chunks: Vec<TiledTileChunk>,
         properties: TiledProperties,
     },
     ObjectGroup {
@@ -257,79 +264,85 @@ impl TiledLayer {
 }
 
 #[derive(Deserialize)]
-struct Map {
-    orientation: String,
+pub(super) struct Map {
+    pub(super) orientation: String,
     #[serde(default)]
-    infinite: bool,
-    width: u32,
-    height: u32,
-    tilewidth: u32,
-    tileheight: u32,
-    tilesets: Vec<Tileset>,
-    layers: Vec<Layer>,
+    pub(super) infinite: bool,
+    pub(super) width: u32,
+    pub(super) height: u32,
+    pub(super) tilewidth: u32,
+    pub(super) tileheight: u32,
+    pub(super) tilesets: Vec<Tileset>,
+    pub(super) layers: Vec<Layer>,
     #[serde(default, deserialize_with = "properties")]
-    properties: TiledProperties,
+    pub(super) properties: TiledProperties,
 }
 
 #[derive(Deserialize)]
-struct Tileset {
-    firstgid: u32,
-    objectalignment: Option<String>,
-    name: String,
-    image: Option<String>,
-    tilewidth: u32,
-    tileheight: u32,
-    columns: u32,
-    tilecount: u32,
-    imagewidth: Option<u32>,
-    imageheight: Option<u32>,
+pub(super) struct Tileset {
+    pub(super) firstgid: u32,
+    pub(super) objectalignment: Option<String>,
+    pub(super) name: String,
+    pub(super) image: Option<String>,
+    pub(super) tilewidth: u32,
+    pub(super) tileheight: u32,
+    pub(super) columns: u32,
+    pub(super) tilecount: u32,
+    pub(super) imagewidth: Option<u32>,
+    pub(super) imageheight: Option<u32>,
     #[serde(default)]
-    margin: u32,
+    pub(super) margin: u32,
     #[serde(default)]
-    spacing: u32,
+    pub(super) spacing: u32,
     #[serde(default)]
-    tiles: Vec<TileMetadata>,
+    pub(super) tiles: Vec<TileMetadata>,
+    #[serde(default)]
+    pub(super) wangsets: Vec<TiledWangSet>,
     #[serde(default, deserialize_with = "properties")]
-    properties: TiledProperties,
+    pub(super) properties: TiledProperties,
 }
 
 #[derive(Deserialize)]
-struct TileMetadata {
-    id: u16,
-    animation: Option<Vec<TiledFrame>>,
+pub(super) struct TileMetadata {
+    pub(super) probability: Option<f64>,
+    pub(super) id: u16,
+    pub(super) animation: Option<Vec<TiledFrame>>,
 }
 
 #[derive(Deserialize)]
-struct TiledFrame {
-    tileid: u16,
-    duration: u32,
+pub(super) struct TiledFrame {
+    pub(super) tileid: u16,
+    pub(super) duration: u32,
 }
 
 #[derive(Deserialize)]
-struct Layer {
+pub(super) struct Layer {
     #[serde(default)]
-    id: Option<u32>,
+    pub(super) id: Option<u32>,
     #[serde(rename = "type")]
-    kind: String,
-    name: String,
+    pub(super) kind: String,
+    pub(super) name: String,
     #[serde(default = "default_true")]
-    visible: bool,
+    pub(super) visible: bool,
     #[serde(default = "default_opacity")]
-    opacity: f32,
+    pub(super) opacity: f32,
     #[serde(default)]
-    offsetx: f64,
+    pub(super) offsetx: f64,
     #[serde(default)]
-    offsety: f64,
-    width: Option<u32>,
-    height: Option<u32>,
-    data: Option<Vec<TiledTile>>,
-    objects: Option<Vec<TiledObject>>,
-    layers: Option<Vec<Layer>>,
+    pub(super) offsety: f64,
+    pub(super) width: Option<u32>,
+    pub(super) height: Option<u32>,
+    pub(super) data: Option<Vec<TiledTile>>,
+    pub(super) chunks: Option<Vec<TiledTileChunk>>,
+    pub(super) objects: Option<Vec<TiledObject>>,
+    pub(super) layers: Option<Vec<Layer>>,
     #[serde(default, deserialize_with = "properties")]
-    properties: TiledProperties,
+    pub(super) properties: TiledProperties,
 }
 
 struct TiledParseCtx<'a> {
+    infinite: bool,
+    remaining: usize,
     map_width: u32,
     map_height: u32,
     tilesets: &'a [TiledTilesetDef],
@@ -339,10 +352,24 @@ struct TiledParseCtx<'a> {
 
 impl TiledParseCtx<'_> {
     fn valid_tile(&self, tile: &TiledTile) -> bool {
-        let i = self.tilesets.partition_point(|t| t.first_gid <= tile.gid);
-        tile.gid == 0
-            || (i > 0
-                && tile.gid - self.tilesets[i - 1].first_gid < self.tilesets[i - 1].grid.tile_count)
+        tile.gid == 0 || resolve_gid(self.tilesets, tile.gid).is_some()
+    }
+
+    fn validate_tiles(
+        &mut self,
+        width: u32,
+        height: u32,
+        tiles: &[TiledTile],
+    ) -> Result<(), Import2dError> {
+        let count = cells(width, height)?;
+        self.remaining = self
+            .remaining
+            .checked_sub(count)
+            .ok_or(Invalid("Tiled cell budget exceeded"))?;
+        if tiles.len() != count || !tiles.iter().all(|t| self.valid_tile(t)) {
+            return Err(Invalid("tile layer length or GID"));
+        }
+        Ok(())
     }
 
     fn parse_layers(&mut self, raw_layers: Vec<Layer>) -> Result<Vec<TiledLayer>, Import2dError> {
@@ -359,6 +386,7 @@ impl TiledParseCtx<'_> {
                 width,
                 height,
                 data,
+                chunks,
                 objects,
                 layers: nested,
                 properties,
@@ -391,11 +419,26 @@ impl TiledParseCtx<'_> {
                         width.unwrap_or(self.map_width),
                         height.unwrap_or(self.map_height),
                     );
-                    let count = cells(width, height)?;
-                    let tiles = data.ok_or(Invalid("missing tile data"))?;
-                    if tiles.len() != count || !tiles.iter().all(|tile| self.valid_tile(tile)) {
-                        return Err(Invalid("tile layer length or GID"));
-                    }
+                    let (tiles, chunks) = match (self.infinite, data, chunks) {
+                        (false, Some(tiles), None) => {
+                            self.validate_tiles(width, height, &tiles)?;
+                            (tiles, vec![])
+                        }
+                        (true, None, Some(chunks)) => {
+                            let mut origins = BTreeSet::new();
+                            for chunk in &chunks {
+                                self.validate_tiles(chunk.width, chunk.height, &chunk.tiles)?;
+                                if chunk.x.checked_add(chunk.width as i32 - 1).is_none()
+                                    || chunk.y.checked_add(chunk.height as i32 - 1).is_none()
+                                    || !origins.insert((chunk.x, chunk.y))
+                                {
+                                    return Err(Invalid("duplicate or overflowing Tiled chunk"));
+                                }
+                            }
+                            (vec![], chunks)
+                        }
+                        _ => return Err(Invalid("expected dense tile data or infinite chunks")),
+                    };
                     TiledLayer::TileLayer {
                         id,
                         name,
@@ -406,6 +449,7 @@ impl TiledParseCtx<'_> {
                         width,
                         height,
                         tiles,
+                        chunks,
                         properties,
                     }
                 }
@@ -425,6 +469,19 @@ impl TiledParseCtx<'_> {
                                 id: obj.id.to_string(),
                                 layer: name.clone(),
                             });
+                        }
+                        if obj.polygon.as_ref().is_some_and(|p| p.len() < 3)
+                            || obj.polyline.as_ref().is_some_and(|p| p.len() < 2)
+                            || (obj.polygon.is_some() && obj.polyline.is_some())
+                            || obj
+                                .polygon
+                                .iter()
+                                .chain(&obj.polyline)
+                                .flatten()
+                                .flatten()
+                                .any(|x| !x.is_finite())
+                        {
+                            return Err(Invalid("invalid Tiled polygon or polyline"));
                         }
                         if !obj.x.is_finite()
                             || !obj.y.is_finite()
@@ -468,17 +525,22 @@ impl TiledParseCtx<'_> {
     }
 }
 
-/// Imports finite orthogonal maps with embedded atlas tilesets and JSON tile arrays.
+/// Imports orthogonal maps with embedded atlas tilesets and dense or chunked JSON arrays.
 pub fn import_tiled_json(bytes: &[u8]) -> Result<ImportedTiledMap, Import2dError> {
-    let map: Map = parse(bytes)?;
-    if map.orientation != "orthogonal" || map.infinite {
-        return Err(Invalid("expected a finite orthogonal map"));
+    finish_map(parse(bytes)?)
+}
+
+pub(super) fn finish_map(map: Map) -> Result<ImportedTiledMap, Import2dError> {
+    if map.orientation != "orthogonal" {
+        return Err(Invalid("expected an orthogonal map"));
     }
-    cells(map.width, map.height)?;
+    if !map.infinite {
+        cells(map.width, map.height)?;
+    }
     dimensions(map.tilewidth, map.tileheight)?;
     let mut tilesets = Vec::new();
     let mut next_gid = 1;
-    for t in map.tilesets {
+    for mut t in map.tilesets {
         if t.columns == 0 || t.firstgid < next_gid || t.firstgid > 0x0fff_ffff {
             return Err(Invalid("tileset columns or firstgid"));
         }
@@ -500,6 +562,11 @@ pub fn import_tiled_json(bytes: &[u8]) -> Result<ImportedTiledMap, Import2dError
         if next_gid > 0x1000_0000 {
             return Err(Invalid("tileset GID range"));
         }
+        let weights: BTreeMap<_, _> = t
+            .tiles
+            .iter()
+            .filter_map(|t| Some((u32::from(t.id), t.probability?)))
+            .collect();
         let animations: Vec<_> = t
             .tiles
             .into_iter()
@@ -519,7 +586,32 @@ pub fn import_tiled_json(bytes: &[u8]) -> Result<ImportedTiledMap, Import2dError
             .collect();
         validate_tile_animations(&animations, t.tilecount as usize)
             .map_err(|_| Invalid("invalid Tiled tile animation"))?;
+        for set in &mut t.wangsets {
+            if set
+                .colors
+                .iter()
+                .any(|c| c.probability.is_some_and(|p| !p.is_finite() || p < 0.0))
+            {
+                return Err(Invalid("invalid Wang color probability"));
+            }
+            for tile in &mut set.wang_tiles {
+                tile.probability = weights.get(&tile.tile_id).copied();
+            }
+            let mut ids = BTreeSet::new();
+            if set.wang_tiles.iter().any(|tile| {
+                tile.tile_id >= t.tilecount
+                    || !ids.insert(tile.tile_id)
+                    || (!set.colors.is_empty()
+                        && tile
+                            .wang_id
+                            .iter()
+                            .any(|&id| id as usize > set.colors.len()))
+            }) {
+                return Err(Invalid("invalid Wang tile or color index"));
+            }
+        }
         tilesets.push(TiledTilesetDef {
+            wang_sets: t.wangsets,
             animations,
             first_gid: t.firstgid,
             object_alignment: match t.objectalignment.as_deref().unwrap_or("unspecified") {
@@ -541,6 +633,8 @@ pub fn import_tiled_json(bytes: &[u8]) -> Result<ImportedTiledMap, Import2dError
         });
     }
     let mut ctx = TiledParseCtx {
+        infinite: map.infinite,
+        remaining: super::MAX_ELEMENTS,
         map_width: map.width,
         map_height: map.height,
         tilesets: &tilesets,
@@ -549,6 +643,7 @@ pub fn import_tiled_json(bytes: &[u8]) -> Result<ImportedTiledMap, Import2dError
     };
     let layers = ctx.parse_layers(map.layers)?;
     Ok(ImportedTiledMap {
+        infinite: map.infinite,
         width: map.width,
         height: map.height,
         tile_width: map.tilewidth,
@@ -557,4 +652,155 @@ pub fn import_tiled_json(bytes: &[u8]) -> Result<ImportedTiledMap, Import2dError
         layers,
         properties: map.properties,
     })
+}
+
+impl ImportedTiledMap {
+    /// Resolve a non-empty global ID to its atlas and zero-based local ID.
+    pub fn tileset_for_gid(&self, gid: u32) -> Option<(&TiledTilesetDef, u32)> {
+        resolve_gid(&self.tilesets, gid)
+    }
+}
+
+fn resolve_gid(sets: &[TiledTilesetDef], gid: u32) -> Option<(&TiledTilesetDef, u32)> {
+    let index = sets.partition_point(|set| set.first_gid <= gid);
+    let set = sets.get(index.checked_sub(1)?)?;
+    let local = gid.checked_sub(set.first_gid)?;
+    (local < set.grid.tile_count).then_some((set, local))
+}
+
+#[derive(Debug, Deserialize)]
+pub struct TiledTileChunk {
+    pub x: i32,
+    pub y: i32,
+    pub width: u32,
+    pub height: u32,
+    #[serde(rename = "data")]
+    pub tiles: Vec<TiledTile>,
+}
+
+fn points<'de, D: de::Deserializer<'de>>(d: D) -> Result<Option<Vec<[f32; 2]>>, D::Error> {
+    #[derive(Deserialize)]
+    struct Point {
+        x: f32,
+        y: f32,
+    }
+    Ok(Option::<Vec<Point>>::deserialize(d)?
+        .map(|points| points.into_iter().map(|p| [p.x, p.y]).collect()))
+}
+
+#[derive(Debug, Deserialize)]
+pub struct TiledWangSet {
+    pub name: String,
+    #[serde(rename = "type", default)]
+    pub kind: String,
+    pub tile: Option<i32>,
+    #[serde(default)]
+    pub colors: Vec<TiledWangColor>,
+    #[serde(rename = "wangtiles", default)]
+    pub wang_tiles: Vec<TiledWangTile>,
+}
+#[derive(Debug, Deserialize)]
+pub struct TiledWangColor {
+    pub name: String,
+    pub color: String,
+    pub tile: Option<i32>,
+    pub probability: Option<f64>,
+}
+#[derive(Debug, Deserialize)]
+pub struct TiledWangTile {
+    /// Selection weight from the tileset's corresponding tile metadata.
+    #[serde(skip)]
+    pub probability: Option<f64>,
+    #[serde(rename = "tileid")]
+    pub tile_id: u32,
+    /// Clockwise from the north edge, alternating edges and corners.
+    #[serde(rename = "wangid")]
+    pub wang_id: [u16; 8],
+}
+
+/// Map one-based colors to terrain indices. Corner rules require a dual grid.
+/// Repeated masks are alternatives in source order. Only exactly representable
+/// positive integer tile weights are accepted.
+pub fn lower_wang_set_to_nara_rules(
+    set: &TiledWangSet,
+) -> Result<Vec<nara_asset::tilemap::TileAutotileRule>, Import2dError> {
+    use nara_asset::tilemap::{
+        MAX_TILE_RULE_CANDIDATES, MAX_TILESET_RULES, MAX_TILESET_TERRAINS, TILE_CHANCE_ALWAYS,
+        TileAutotileRule, TileIndex, TileNeighborMatch as Match, TileRuleCandidate,
+        TileRuleNeighbors, TileTerrainId,
+    };
+    let mut masks = BTreeMap::<(u16, [u16; 8]), Vec<TileRuleCandidate>>::new();
+    let mut corner_set = match set.kind.as_str() {
+        "edge" => Some(false),
+        "corner" => Some(true),
+        "" | "mixed" => None,
+        _ => return Err(Invalid("unsupported Wang set type")),
+    };
+    for tile in &set.wang_tiles {
+        let mut painted = tile.wang_id.iter().enumerate().filter(|(_, v)| **v != 0);
+        let Some((first, &color)) = painted.next() else {
+            return Err(Invalid("unpainted Wang tile has no terrain"));
+        };
+        let corners = first % 2 != 0;
+        if corner_set
+            .replace(corners)
+            .is_some_and(|prev| prev != corners)
+            || painted.any(|(i, &c)| c != color || i % 2 != first % 2)
+        {
+            return Err(Invalid(
+                "unsupported multi-color or mixed Wang edges and corners",
+            ));
+        }
+        if color as usize > MAX_TILESET_TERRAINS
+            || tile.tile_id as usize >= nara_asset::tilemap::MAX_TILESET_TILES
+        {
+            return Err(Invalid("Wang color or tile out of range"));
+        }
+        let candidates = masks.entry((color, tile.wang_id)).or_default();
+        if candidates.len() >= MAX_TILE_RULE_CANDIDATES {
+            return Err(Invalid("too many Wang alternatives"));
+        }
+        let weight = tile.probability.unwrap_or(1.0);
+        if weight < 1.0 || weight != f64::from(weight as u16) {
+            return Err(Invalid(
+                "Wang tile probability is not a positive u16 weight",
+            ));
+        }
+        candidates.push(TileRuleCandidate {
+            tile: TileIndex(tile.tile_id),
+            weight: weight as u16,
+            transform: Default::default(),
+        });
+        if masks.len() > MAX_TILESET_RULES {
+            return Err(Invalid("too many Wang masks"));
+        }
+    }
+    Ok(masks
+        .into_iter()
+        .map(|((color, mask), candidates)| {
+            let m = mask.map(|v| {
+                if v == 0 {
+                    Match::DifferentTerrain
+                } else {
+                    Match::SameTerrain
+                }
+            });
+            let corners = corner_set == Some(true);
+            TileAutotileRule {
+                terrain: TileTerrainId(color - 1),
+                priority: 0,
+                layer: 0,
+                chance: TILE_CHANCE_ALWAYS,
+                symmetry: Default::default(),
+                extra_neighbors: vec![],
+                dual_corners: corners.then_some([m[5], m[3], m[7], m[1]]),
+                neighbors: if corners {
+                    TileRuleNeighbors::default()
+                } else {
+                    TileRuleNeighbors::cardinal(m[0], m[2], m[4], m[6])
+                },
+                candidates,
+            }
+        })
+        .collect())
 }

@@ -1099,6 +1099,7 @@ fn embedded_self_loop_and_intra_bundle_cycle_from_external_tool_are_rejected_bef
 
     // 1. Embedded self-loop: TileSet referencing its own primary UUID as `image`.
     let self_tileset = TileSetAsset {
+        auto_layers: vec![],
         animations: Vec::new(),
         image: id,
         maps: TileSetMaps::default(),

@@ -110,7 +110,7 @@ pub struct PreviewScene {
     skipped_3d: Vec<Preview3dSkippedEntry>,
     asset_errors: BTreeMap<AssetProductRef, String>,
     parity_3d: Preview3dParityReport,
-    tilesets: HashMap<AssetId, PreviewTileset>,
+    tilesets: HashMap<AssetProductRef, PreviewTileset>,
     invalid_tilemaps: BTreeSet<EntityUuid>,
     images: HashMap<AssetId, PreviewImage>,
     image_alpha_by_handle: HashMap<Handle<ImageAsset>, AlphaPixels>,
@@ -316,6 +316,8 @@ impl PreviewScene {
                     .flatten();
                 for id in sprite
                     .and_then(|sprite| sprite.image)
+                    .filter(|key| key.is_primary())
+                    .map(|key| key.source_id())
                     .into_iter()
                     .chain(normal)
                     .chain(sky)
@@ -589,9 +591,7 @@ impl PreviewScene {
                         tilemap_validity_updates.push((row.id, false));
                     }
                 } else if assets.tilesets.contains_key(&map.tileset)
-                    || !assets
-                        .errors
-                        .contains_key(&AssetProductRef::primary(map.tileset))
+                    || !assets.errors.contains_key(&map.tileset)
                 {
                     return self.install_document(document, Some(assets));
                 }
@@ -604,7 +604,7 @@ impl PreviewScene {
                         && (assets.images.contains_key(&id)
                             || !assets.errors.contains_key(&AssetProductRef::primary(id)))
                 };
-                let missing_normal = sprite.normal_map.is_some_and(|key| {
+                let missing_image = |key: AssetProductRef| {
                     if key.is_primary() {
                         missing_primary(key.source_id())
                     } else {
@@ -612,11 +612,12 @@ impl PreviewScene {
                             .get_resource::<AssetServer>()
                             .and_then(|server| server.get_product_handle::<ImageAsset>(key))
                             .is_none()
-                            && !assets.errors.contains_key(&key)
+                            && (assets.surfaces.images.contains_key(&key)
+                                || !assets.errors.contains_key(&key))
                     }
-                });
-                if sprite.image.is_some_and(missing_primary)
-                    || missing_normal
+                };
+                if sprite.image.is_some_and(missing_image)
+                    || sprite.normal_map.is_some_and(missing_image)
                     || sprite
                         .material
                         .is_some_and(|id| !self.materials.contains_key(&id))
@@ -1829,14 +1830,15 @@ impl SceneRow {
         server: Option<&AssetServer>,
     ) -> Option<Sprite> {
         let source = self.sprite.as_ref()?;
-        let image = source.image.and_then(|id| images.get(&id));
-        let normal_map = source.normal_map.and_then(|key| {
+        let resolve_image = |key: AssetProductRef| {
             if key.is_primary() {
                 images.get(&key.source_id()).map(|image| image.handle)
             } else {
                 server.and_then(|server| server.get_product_handle::<ImageAsset>(key))
             }
-        });
+        };
+        let image = source.image.and_then(resolve_image);
+        let normal_map = source.normal_map.and_then(resolve_image);
         let scale_mode = source.slice.map_or(SpriteScaleMode::Stretch, |slice| {
             SpriteScaleMode::Sliced(NineSlice::new(slice.x, slice.y, slice.z, slice.w))
         });
@@ -1848,7 +1850,7 @@ impl SceneRow {
         let mut sprite = image
             .map_or_else(
                 || Sprite::from_color(source.size, source.tint()),
-                |image| Sprite::from_image(image.handle, source.size).with_tint(source.tint()),
+                |image| Sprite::from_image(image, source.size).with_tint(source.tint()),
             )
             .with_layer(source.layer)
             .with_flip(source.flip_x, source.flip_y)

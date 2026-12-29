@@ -112,6 +112,7 @@ fn area(rect: TileRect) -> usize {
 }
 
 struct TilePatch {
+    epoch: u64,
     revision: u64,
     output: TileRect,
     // Include the halo of unchanged obstacles that can reach the output.
@@ -130,7 +131,7 @@ impl TilePatch {
         if state.tile_size() != Vec2::splat(size) {
             return Err(GridNavError::InvalidTilemapGrid);
         }
-        let output = if rebuild {
+        let output = if rebuild || state.nav_rebuild_required() {
             bounds
         } else {
             let Some(dirty) = state.pending(TilemapConsumer::Nav) else {
@@ -147,7 +148,8 @@ impl TilePatch {
         blocked.try_reserve_exact(area(input))?;
         blocked.resize(area(input), false);
         let mut patch = Self {
-            revision: state.revisions().edit_revision,
+            epoch: state.epoch(),
+            revision: state.revisions().logical_revision,
             output,
             input,
             blocked,
@@ -254,7 +256,8 @@ impl TilePatch {
         bounds: TileRect,
     ) -> Option<usize> {
         let scanned = area(self.output);
-        if state.revisions().edit_revision != self.revision
+        if state.epoch() != self.epoch
+            || state.revisions().logical_revision != self.revision
             || state.tile_size() != Vec2::splat(grid.cell_size())
         {
             return None;
@@ -502,5 +505,64 @@ mod tests {
         log.record((32, 33), TileDefinition::default());
         assert_eq!(grid.update_tilemap_region(&log, 0.6).unwrap(), 15);
         assert!(path(&grid).is_some());
+    }
+
+    #[test]
+    fn tilemap_rollback_repairs_consumed_future_edits_and_rejects_revision_reuse() {
+        use nara_asset::tilemap::{LogicalTile, TerrainGroupMask, TileTerrainId};
+        let mut grid = GridNav2d::new(36, 36, 2., Vec2::splat(-2.)).unwrap();
+        let log = TilemapMutationLog::new(Vec2::splat(2.));
+        let paint = |p, solid: bool| {
+            log.snapshot().set_logical_cell(
+                p,
+                Some(LogicalTile::Terrain {
+                    id: TileTerrainId(u16::from(!solid)),
+                    group_mask: TerrainGroupMask(1),
+                    color: nara_core::Color::WHITE,
+                }),
+                TileDefinition {
+                    solid,
+                    ..Default::default()
+                },
+            );
+        };
+        for p in [(0, 0), (32, 32)] {
+            paint(p, true);
+        }
+        grid.rebuild_tilemap(&log, 0.).unwrap();
+        let saved = log.checkpoint();
+        for n in [0, 32] {
+            let target = GridCell::new(n + 1, n + 1);
+            assert!(!grid.is_walkable(target, 1));
+            assert!(grid.is_walkable(GridCell::new(n, n), 1));
+            let p = (n as i32, n as i32);
+            log.snapshot().record_visual((p.0 - 1, p.1 - 1));
+            assert_eq!(grid.update_tilemap_region(&log, 0.).unwrap(), 0);
+            paint(p, false);
+            assert_eq!(grid.update_tilemap_region(&log, 0.).unwrap(), 1);
+            assert!(grid.is_walkable(target, 1));
+            log.restore(&saved);
+            grid.update_tilemap_region(&log, 0.).unwrap();
+            assert_eq!(grid.update_tilemap_region(&log, 0.).unwrap(), 0);
+            assert!(!grid.is_walkable(target, 1));
+        }
+        paint((0, 0), false);
+        let bounds = TileRect {
+            min: (-1, -1),
+            max: (34, 34),
+        };
+        let stale = TilePatch::capture(&mut log.snapshot(), bounds, 2., 0, false)
+            .unwrap()
+            .unwrap();
+        log.restore(&saved);
+        paint((32, 32), false);
+        assert!(
+            stale
+                .publish(&mut grid, &mut log.snapshot(), bounds)
+                .is_none()
+        );
+        grid.update_tilemap_region(&log, 0.).unwrap();
+        assert!(!grid.is_walkable(GridCell::new(1, 1), 1));
+        assert!(grid.is_walkable(GridCell::new(33, 33), 1));
     }
 }

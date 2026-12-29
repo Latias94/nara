@@ -226,7 +226,10 @@ fn starters_generate_fresh_ids_and_resolve_their_own_assets() {
             );
             assert_eq!(prefab.assets["white"].id, asset_ids[2]);
             let sprite = prefab.entities[0].typed::<SpriteSource>().unwrap().unwrap();
-            assert_eq!(sprite.image, Some(asset_ids[2]));
+            assert_eq!(
+                sprite.image,
+                Some(nara_asset::AssetProductRef::primary(asset_ids[2]))
+            );
             for row in [&scene.entities[1], &prefab.entities[0]] {
                 assert_eq!(row.typed::<Transform>().unwrap(), Some(Transform::IDENTITY));
             }

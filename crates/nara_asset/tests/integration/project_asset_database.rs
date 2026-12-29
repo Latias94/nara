@@ -324,6 +324,12 @@ fn discovery_classifies_normalized_assets_and_shader_libraries() {
         ("nav2d.ron", "nara.nav-mesh-2d", Some(NavMesh2d)),
         ("nav3d.ron", "nara.nav-mesh-3d", Some(NavMesh3d)),
         ("tileset.ron", "nara.tileset", Some(TileSet)),
+        ("ase", "nara.aseprite", Some(SpriteAnimation)),
+        ("aseprite", "nara.aseprite", Some(SpriteAnimation)),
+        ("aseprite.json", "nara.aseprite", Some(SpriteAnimation)),
+        ("tmx", "nara.tiled", Some(TileSet)),
+        ("tsx", "nara.tiled-tileset", None),
+        ("ldtkl", "nara.ldtk-level", None),
         ("2d.wesl", "nara.shader-2d", Some(Shader2d)),
         ("2d.wgsl", "nara.shader-2d", Some(Shader2d)),
         ("3d.wesl", "nara.shader-3d", Some(Shader3d)),
@@ -459,7 +465,6 @@ fn discovery_reports_unsupported_sources_and_preserves_explicit_raw_admission() 
         "photo.PSD",
         "model.fbx",
         "song.flac",
-        "sprite.aseprite",
     ];
     for file in unsupported {
         write(root, &format!("assets/{file}"), []);

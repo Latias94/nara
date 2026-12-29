@@ -74,6 +74,8 @@ struct Geometry {
     bounds_min: Vec2,
     bounds_max: Vec2,
     skin: Option<SkinWeights>,
+    // Empty for ordinary meshes. Material opacity is independent of geometric coverage.
+    fringe: Vec<u8>,
 }
 
 #[derive(Debug, PartialEq)]
@@ -137,6 +139,7 @@ impl Mesh2dAsset {
             indices,
             bounds_min,
             bounds_max,
+            fringe: Vec::new(),
             skin,
         }))
     }
@@ -149,6 +152,37 @@ impl Mesh2dAsset {
     #[must_use]
     pub fn indices(&self) -> &[u32] {
         &self.0.indices
+    }
+
+    /// Triangle indices for picking, excluding analytic feather triangles.
+    pub fn solid_triangles(&self) -> impl Iterator<Item = &[u32; 3]> {
+        let fringe = &self.0.fringe;
+        self.indices()
+            .as_chunks::<3>()
+            .0
+            .iter()
+            .filter(move |tri| fringe.is_empty() || tri.iter().all(|&i| fringe[i as usize] == 0))
+    }
+
+    fn with_fringe(mut self, fringe: Vec<u8>) -> Result<Self, Mesh2dError> {
+        if fringe.contains(&1) {
+            let geometry = Arc::get_mut(&mut self.0).expect("freshly constructed geometry");
+            let (min, max) = geometry
+                .vertices
+                .iter()
+                .zip(&fringe)
+                .filter(|(_, flag)| **flag == 0)
+                .fold((Vec2::INFINITY, Vec2::NEG_INFINITY), |(lo, hi), (v, _)| {
+                    (lo.min(v.position), hi.max(v.position))
+                });
+            if !min.is_finite() {
+                return Err(Mesh2dError::InvalidGeometry("mesh has no solid vertices"));
+            }
+            geometry.bounds_min = min;
+            geometry.bounds_max = max;
+            geometry.fringe = fringe;
+        }
+        Ok(self)
     }
 
     #[must_use]
@@ -204,6 +238,8 @@ pub struct Mesh2dSource {
 #[derive(Debug, thiserror::Error)]
 #[non_exhaustive]
 pub enum Mesh2dError {
+    #[error(transparent)]
+    Path(#[from] nara_core::geom2d::Geom2dError),
     #[error("mesh vertex count {count} is outside 1..={MAX_MESH2D_VERTICES}")]
     VertexCount { count: usize },
     #[error(

@@ -71,7 +71,7 @@ pub fn mesh_contains_point(
             mesh.vertices()[index as usize].position.as_dvec2()
         }
     };
-    mesh.indices().as_chunks::<3>().0.iter().any(|triangle| {
+    mesh.solid_triangles().any(|triangle| {
         let [a, b, c] = triangle.map(point_at);
         let ab = b - a;
         let ac = c - a;

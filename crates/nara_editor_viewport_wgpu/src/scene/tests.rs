@@ -1754,7 +1754,7 @@ fn tileset_preview_adapter_unifies_native_tiled_and_ldtk_with_fallback() {
         let mut row = SceneEntity::new(id, "Map");
         row.set(&Transform::IDENTITY).unwrap();
         row.set(&TilemapSource {
-            tileset,
+            tileset: nara_asset::AssetProductRef::primary(tileset),
             tile_size: Vec2::splat(16.0),
             width: 2,
             height: 1,
@@ -1780,15 +1780,21 @@ fn tileset_preview_adapter_unifies_native_tiled_and_ldtk_with_fallback() {
 
     let assets = PreviewAssets::load(&doc, &source, &db, &PreviewAssets::default()).unwrap();
     assert!(assets.errors.is_empty(), "{:?}", assets.errors);
-    assert_eq!(assets.tilesets[&native_id], assets.tilesets[&tiled_id]);
-    let mut static_set = assets.tilesets[&tiled_id].clone();
+    assert_eq!(
+        assets.tilesets[&AssetProductRef::primary(native_id)],
+        assets.tilesets[&AssetProductRef::primary(tiled_id)]
+    );
+    let mut static_set = assets.tilesets[&AssetProductRef::primary(tiled_id)].clone();
     static_set.animations.clear();
-    assert_eq!(static_set, assets.tilesets[&ldtk_id]);
+    assert_eq!(
+        static_set,
+        assets.tilesets[&AssetProductRef::primary(ldtk_id)]
+    );
 
     let mut scene = PreviewScene::new().unwrap();
     scene.install_document(&doc, Some(&assets)).unwrap();
     for id in [native_id, tiled_id] {
-        let visual = &scene.tilesets[&id].visual;
+        let visual = &scene.tilesets[&AssetProductRef::primary(id)].visual;
         assert_eq!(visual.resolve_animated_tile(0, 0), 0);
         assert_eq!(visual.resolve_animated_tile(0, 100), 1);
         assert_eq!(visual.resolve_animated_tile(0, 200), 0);
@@ -1811,7 +1817,10 @@ fn tileset_preview_adapter_unifies_native_tiled_and_ldtk_with_fallback() {
         degraded.diagnostics().next(),
         Some(PreviewError::Tilemap(message)) if message.contains("room.tmj")
     ));
-    assert_eq!(degraded.tilesets[&tiled_id], assets.tilesets[&tiled_id]);
+    assert_eq!(
+        degraded.tilesets[&AssetProductRef::primary(tiled_id)],
+        assets.tilesets[&AssetProductRef::primary(tiled_id)]
+    );
     scene.install_document(&doc, Some(&degraded)).unwrap();
     assert!(
         scene
@@ -2074,8 +2083,9 @@ fn preview_scene_2d_picking_unifies_sprite_and_tilemap_order_empty_tiles_alpha_m
     let mut assets = PreviewAssets::default();
     assets.images.insert(donut_image_id, donut_image);
     assets.tilesets.insert(
-        tileset_id,
+        AssetProductRef::primary(tileset_id),
         TileSetAsset {
+            auto_layers: vec![],
             animations: Vec::new(),
             image: donut_image_id,
             maps: Default::default(),
@@ -2091,7 +2101,7 @@ fn preview_scene_2d_picking_unifies_sprite_and_tilemap_order_empty_tiles_alpha_m
         let mut row = SceneEntity::new(id, "Tilemap");
         row.set(&Transform::IDENTITY).unwrap();
         row.set(&TilemapSource {
-            tileset: asset_id(200),
+            tileset: nara_asset::AssetProductRef::primary(asset_id(200)),
             tile_size: Vec2::splat(16.0),
             width: 2,
             height: 2,
@@ -2109,7 +2119,7 @@ fn preview_scene_2d_picking_unifies_sprite_and_tilemap_order_empty_tiles_alpha_m
         row.set(&SpriteSource {
             size: Vec2::splat(32.0),
             layer,
-            image,
+            image: image.map(nara_asset::AssetProductRef::primary),
             ..SpriteSource::default()
         })
         .unwrap();
@@ -2215,7 +2225,7 @@ fn preview_scene_2d_picking_unifies_sprite_and_tilemap_order_empty_tiles_alpha_m
         .find(|row| row.id == lower_map_id)
         .unwrap()
         .set(&TilemapSource {
-            tileset: asset_id(200),
+            tileset: nara_asset::AssetProductRef::primary(asset_id(200)),
             tile_size: Vec2::splat(16.0),
             width: 2,
             height: 2,
@@ -2258,7 +2268,7 @@ fn shared_png_refresh_survives_failed_tileset_in_either_id_order() {
                 "map",
             );
             row.set(&TilemapSource {
-                tileset: id,
+                tileset: nara_asset::AssetProductRef::primary(id),
                 tile_size: Vec2::ONE,
                 width: 1,
                 height: 1,
@@ -2288,7 +2298,10 @@ fn shared_png_refresh_survives_failed_tileset_in_either_id_order() {
         fs::write(root.join("assets/0.tileset.ron"), "invalid").unwrap();
         let next = PreviewAssets::load(&doc, &source, &db, &old).unwrap();
         assert_eq!(next.image_hash(image), Some(fresh));
-        assert!(ids.iter().all(|id| next.tileset(*id).is_some()));
+        assert!(
+            ids.iter()
+                .all(|id| next.tileset(AssetProductRef::primary(*id)).is_some())
+        );
     }
 }
 
@@ -2334,7 +2347,7 @@ fn invalid_tilemap_validation_does_not_poison_shared_tileset_or_remain_pickable(
         let mut row = SceneEntity::new(id, name);
         row.set(&Transform::IDENTITY).unwrap();
         row.set(&TilemapSource {
-            tileset: tileset_id,
+            tileset: nara_asset::AssetProductRef::primary(tileset_id),
             tile_size: Vec2::splat(16.0),
             width: 2,
             height: 1,
@@ -2376,7 +2389,11 @@ fn invalid_tilemap_validation_does_not_poison_shared_tileset_or_remain_pickable(
         let doc = document(entities);
         let assets = PreviewAssets::load(&doc, &source, &db, &PreviewAssets::default()).unwrap();
         assert!(assets.errors.is_empty(), "{:?}", assets.errors);
-        assert!(assets.tilesets.contains_key(&tileset_id));
+        assert!(
+            assets
+                .tilesets
+                .contains_key(&AssetProductRef::primary(tileset_id))
+        );
         assert!(assets.tilemap_errors.contains_key(&map_b_id));
         assert!(!assets.tilemap_errors.contains_key(&map_a_id));
         assert!(
@@ -2433,7 +2450,11 @@ fn invalid_tilemap_validation_does_not_poison_shared_tileset_or_remain_pickable(
     let rebuilds_before = scene.full_rebuilds;
     doc.entities[1] = make_map(map_b_id, "MapB", 5, vec![1, 99]);
     let degraded_assets = PreviewAssets::load(&doc, &source, &db, &valid_assets).unwrap();
-    assert!(degraded_assets.tilesets.contains_key(&tileset_id));
+    assert!(
+        degraded_assets
+            .tilesets
+            .contains_key(&AssetProductRef::primary(tileset_id))
+    );
     scene
         .install_changes(
             &doc,
@@ -2491,8 +2512,9 @@ fn tilemap_pick_occupancy_reuses_arc_across_camera_redraws_and_updates_on_edit()
     let mut assets = PreviewAssets::default();
     assets.images.insert(image_id, rgba);
     assets.tilesets.insert(
-        tileset_id,
+        AssetProductRef::primary(tileset_id),
         TileSetAsset {
+            auto_layers: vec![],
             animations: Vec::new(),
             image: image_id,
             maps: Default::default(),
@@ -2508,7 +2530,7 @@ fn tilemap_pick_occupancy_reuses_arc_across_camera_redraws_and_updates_on_edit()
     map_row.set(&Transform::IDENTITY).unwrap();
     map_row
         .set(&TilemapSource {
-            tileset: tileset_id,
+            tileset: nara_asset::AssetProductRef::primary(tileset_id),
             tile_size: Vec2::splat(16.0),
             width: 16,
             height: 16,
@@ -2866,4 +2888,71 @@ fn rgba8_alpha_pixels_materializes_streamable_base_mip_without_panicking() {
     assert_eq!((w, h), (128, 128));
     assert_eq!(pixels.len(), 128 * 128 * 4);
     assert_eq!(&pixels[..4], &[10, 20, 30, 177]);
+}
+
+#[test]
+fn named_tileset_preview_retains_both_products_on_external_edit_failure() {
+    if !nara_cook::import_2d::HAS_SOURCE_IMPORTERS {
+        return;
+    }
+    let dir = tempfile::tempdir().unwrap();
+    let root = dir.path();
+    let id = asset_id(500);
+    let image = asset_id(501);
+    let second = asset_id(502);
+    write_image(root, "assets/a.png", image, PNG);
+    write_image(root, "assets/b.png", second, PNG);
+    fs::write(root.join("assets/map.tmx"),r#"<map orientation="orthogonal" width="1" height="1" tilewidth="1" tileheight="1"><tileset firstgid="1" name="a" tilewidth="1" tileheight="1" columns="1" tilecount="1"><image source="a.png"/></tileset><tileset firstgid="2" source="b.tsx"/><layer id="1" name="floor"><data encoding="csv">2</data></layer></map>"#).unwrap();
+    let path = root.join("assets/b.tsx");
+    let valid = r#"<tileset name="b" tilewidth="1" tileheight="1" columns="1" tilecount="1"><image source="b.png"/></tileset>"#;
+    fs::write(&path, valid).unwrap();
+    write_sidecar(root, "assets/map.tmx", id, nara_asset::TILED_IMPORTER);
+    write_sidecar(
+        root,
+        "assets/b.tsx",
+        asset_id(503),
+        nara_asset::TILED_TILESET_IMPORTER,
+    );
+    let keys = [
+        AssetProductRef::primary(id),
+        AssetProductRef::named(id, "tileset_1").unwrap(),
+    ];
+    let doc = document(
+        keys.iter()
+            .enumerate()
+            .map(|(i, &tileset)| {
+                let mut row = SceneEntity::new(entity_id(500 + i as u16), "layer");
+                row.set(&TilemapSource {
+                    tileset,
+                    tile_size: Vec2::ONE,
+                    width: 1,
+                    height: 1,
+                    origin_x: 0,
+                    origin_y: 0,
+                    layer: i as i32,
+                    cells: vec![1].into(),
+                })
+                .unwrap();
+                row
+            })
+            .collect(),
+    );
+    let source = DirAssetSource::new(root).unwrap();
+    let db = scan(root);
+    let load =
+        |previous: &PreviewAssets| PreviewAssets::load(&doc, &source, &db, previous).unwrap();
+    let first = load(&PreviewAssets::default());
+    assert!(first.errors.is_empty(), "{:?}", first.errors);
+    assert_eq!(
+        keys.map(|k| first.tileset(k).unwrap().image),
+        [image, second]
+    );
+    fs::write(&path, "<").unwrap();
+    let stale = load(&first);
+    assert!(!stale.errors.is_empty());
+    assert_eq!(first.tilesets, stale.tilesets);
+    fs::write(path, valid.replace("b.png", "a.png")).unwrap();
+    let fixed = load(&stale);
+    assert!(fixed.errors.is_empty());
+    assert_eq!(fixed.tileset(keys[1]).unwrap().image, image);
 }

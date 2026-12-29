@@ -8,6 +8,7 @@ use super::{
 const MAGIC: &[u8; 4] = b"NMS2";
 pub(super) const VERSION: u16 = 1;
 const FLAG_SKINNED: u16 = 1;
+const FLAG_FRINGE: u16 = 4;
 const HEADER_BYTES: usize = 16;
 const VERTEX_BYTES: usize = 32;
 const WEIGHT_BYTES: usize = 24;
@@ -16,18 +17,24 @@ impl Mesh2dAsset {
     /// Writes NMS2 v1 as magic, `u16` version, `u16` flags, `u32` vertex and index counts,
     /// vertices (XY, UV, RGBA as eight `f32`s), and `u32` indices. When flags bit 0 is set,
     /// four `u16` joint indices and four `f32` weights per vertex follow the indices.
+    /// Bit 2 appends one 0/1 fringe marker per vertex for feathered geometry.
     /// All numbers are little-endian.
     pub fn encode_cooked(&self) -> Result<Vec<u8>, Mesh2dError> {
         let skin = self.skin_weights();
         let mut bytes = Vec::new();
-        bytes.try_reserve_exact(payload_len(
-            self.vertices().len(),
-            self.indices().len(),
-            skin.is_some(),
-        ))?;
+        bytes.try_reserve_exact(
+            payload_len(self.vertices().len(), self.indices().len(), skin.is_some())
+                + self.0.fringe.len(),
+        )?;
         bytes.extend_from_slice(MAGIC);
         bytes.extend_from_slice(&VERSION.to_le_bytes());
-        let flags = if skin.is_some() { FLAG_SKINNED } else { 0 };
+        let flags = if skin.is_some() {
+            FLAG_SKINNED
+        } else if !self.0.fringe.is_empty() {
+            FLAG_FRINGE
+        } else {
+            0
+        };
         bytes.extend_from_slice(&flags.to_le_bytes());
         bytes.extend_from_slice(&(self.vertices().len() as u32).to_le_bytes());
         bytes.extend_from_slice(&(self.indices().len() as u32).to_le_bytes());
@@ -55,6 +62,7 @@ impl Mesh2dAsset {
                 }
             }
         }
+        bytes.extend_from_slice(&self.0.fringe);
         Ok(bytes)
     }
 
@@ -71,7 +79,7 @@ impl Mesh2dAsset {
             return Err(Mesh2dError::UnsupportedVersion(version));
         }
         let flags = u16::from_le_bytes([header[6], header[7]]);
-        if flags & !FLAG_SKINNED != 0 {
+        if !matches!(flags, 0 | FLAG_SKINNED | FLAG_FRINGE) {
             return Err(Mesh2dError::InvalidCooked("unsupported mesh flags"));
         }
         let skinned = flags & FLAG_SKINNED != 0;
@@ -84,8 +92,15 @@ impl Mesh2dAsset {
             ) as usize
         });
         validate_counts(vertex_count, index_count)?;
-        if bytes.len() != payload_len(vertex_count, index_count, skinned) {
+        let markers = usize::from(flags == FLAG_FRINGE) * vertex_count;
+        if bytes.len() != payload_len(vertex_count, index_count, skinned) + markers {
             return Err(Mesh2dError::InvalidCooked("incorrect mesh data length"));
+        }
+        let (body, fringe) = body.split_at(body.len() - markers);
+        if markers > 0
+            && (fringe.iter().any(|&flag| flag > 1) || !fringe.contains(&0) || !fringe.contains(&1))
+        {
+            return Err(Mesh2dError::InvalidCooked("invalid fringe markers"));
         }
         let (vertices, rest) = body.split_at(vertex_count * VERTEX_BYTES);
         let (indices, weights) = rest.split_at(index_count * size_of::<u32>());
@@ -115,12 +130,8 @@ impl Mesh2dAsset {
         let mut decoded_indices = Vec::new();
         decoded_indices.try_reserve_exact(index_count)?;
         decoded_indices.extend(indices.iter().copied().map(u32::from_le_bytes));
-        Ok(Self::from_validated(
-            decoded_vertices,
-            decoded_indices,
-            bounds,
-            skin,
-        ))
+        Self::from_validated(decoded_vertices, decoded_indices, bounds, skin)
+            .with_fringe(fringe.to_vec())
     }
 }
 

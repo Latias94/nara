@@ -11,12 +11,7 @@ description = "Deterministic pure-CPU procedural 3D/2D mesh builders, spline swe
 glam.workspace = true
 nara_asset_formats.workspace = true
 nara_core.workspace = true
-nara_render_data = { workspace = true, optional = true, default-features = false }
 thiserror.workspace = true
 
 [dev-dependencies]
 blake3.workspace = true
-
-[features]
-default = ["mesh2d"]
-mesh2d = ["dep:nara_render_data"]

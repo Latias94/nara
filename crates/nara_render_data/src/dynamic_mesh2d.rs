@@ -12,10 +12,10 @@ use std::{
     sync::Arc,
 };
 
-/// Linear RGB (ADR-003). Both tints are straight even for premultiplied textures.
-/// Light alpha controls opacity. In the Spine-compatible two-color equation
-/// dark_color.a carries the encoding flag (0 straight, 1 premultiplied), never
-/// secondary opacity. Use the same flag throughout each two-color draw.
+/// Both tints use straight linear RGB (ADR-003). Light alpha controls opacity.
+/// The dark tint uses `dark_color.rgb`. `dark_color.a` is reserved, unused
+/// padding that preserves the 48-byte vertex layout. Only [`DynamicDraw2d::alpha_encoding`]
+/// determines the texture encoding.
 #[repr(C)]
 #[derive(Debug, Clone, Copy, Default, PartialEq, bytemuck::Pod, bytemuck::Zeroable)]
 pub struct DynamicVertex2d {
@@ -63,14 +63,19 @@ pub struct DynamicDraw2d {
 }
 impl DynamicDraw2d {
     pub fn new(texture: impl Into<TextureRef>, first_index: u32, index_count: u32) -> Self {
+        let texture = texture.into();
+        let alpha_encoding = match texture {
+            TextureRef::Image(_) => AlphaEncoding2d::Straight,
+            TextureRef::RenderTarget(_) => AlphaEncoding2d::Premultiplied,
+        };
         Self {
-            texture: texture.into(),
+            texture,
             normal_texture: None,
             normal_uv_bounds: [0., 0., 1., 1.],
             first_index,
             index_count,
             blend: DynamicBlend2d::Normal,
-            alpha_encoding: AlphaEncoding2d::Straight,
+            alpha_encoding,
             two_color: false,
             lit: false,
         }
@@ -265,6 +270,14 @@ mod tests {
             0,
             3,
         ));
+    }
+    #[test]
+    fn render_target_draw_defaults_to_premultiplied() {
+        let target = TextureRef::render_target(crate::RenderImage2d::allocate_handle().unwrap());
+        assert_eq!(
+            DynamicDraw2d::new(target, 0, 3).alpha_encoding,
+            AlphaEncoding2d::Premultiplied
+        );
     }
     #[test]
     fn layout_bounds_and_reuse() {

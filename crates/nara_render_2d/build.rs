@@ -206,6 +206,8 @@ mod build_shaders {
         },
         stock("LIGHT_COOKIE_2D", "render2d::light_cookie"),
         stock("TILED_LIGHTS_2D", "render2d::tiled_lights"),
+        stock("GI_2D_RADIANCE", "render2d::gi_2d_radiance"),
+        stock("GI_2D_CASCADES", "render2d::gi_2d_cascades"),
         stock("SHADOW_FIELD_2D", "render2d::shadow_field"),
         stock("TRAIL_VERTEX_2D", "render2d::trail_vertex"),
         stock("CANVAS_COMPOSITE_2D", "render2d::canvas_composite"),
@@ -409,6 +411,20 @@ mod build_shaders {
                 "flash_white",
                 &[("flash_color", COLOR), ("flash_amount", "f32")],
             ),
+            (
+                "sdf_shape",
+                &[
+                    ("primitive", COLOR),
+                    ("corners", COLOR),
+                    ("extent", UV),
+                    ("stroke_width", "f32"),
+                    ("softness", "f32"),
+                    ("fill_color", COLOR),
+                    ("stroke_color", COLOR),
+                    ("glow_color", COLOR),
+                    ("glow_radius", "f32"),
+                ],
+            ),
             ("outline", &[("outline_color", COLOR), ("thickness_uv", UV)]),
             (
                 "dissolve",
@@ -438,7 +454,11 @@ mod build_shaders {
             ),
         ];
         for &(name, fields) in EFFECTS {
-            let path = format!("shaders/render2d/combat/{name}.wesl");
+            let path = if name == "sdf_shape" {
+                format!("shaders/render2d/{name}.wesl")
+            } else {
+                format!("shaders/render2d/combat/{name}.wesl")
+            };
             println!("cargo:rerun-if-changed={path}");
             let source = fs::read_to_string(&path)?;
             let hook = lower(

@@ -116,7 +116,7 @@ fn sprite_image_recovers_from_request_and_decode_failures_after_remounts() {
         .world_mut()
         .unwrap()
         .spawn(SpriteSource {
-            image: Some(id),
+            image: Some(nara_asset::AssetProductRef::primary(id)),
             ..Default::default()
         })
         .id();

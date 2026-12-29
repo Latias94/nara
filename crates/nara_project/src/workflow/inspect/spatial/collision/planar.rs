@@ -149,7 +149,8 @@ fn tile_colliders(
     }
     let asset = scene
         .index
-        .record_for_id(map.tileset)
+        .record_for_id(map.tileset.source_id())
+        .filter(|_| map.tileset.is_primary())
         .and_then(|row| scene.index.indexed_asset(row))
         .filter(|asset| asset.meta().importer() == TILESET_IMPORTER)
         .ok_or_else(|| {

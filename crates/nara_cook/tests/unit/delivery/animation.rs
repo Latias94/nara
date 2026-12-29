@@ -199,7 +199,7 @@ fn tilemap_cook_links_and_caches_the_atlas_and_rejects_missing_tiles() {
     let scene_path = root.join("entry.scene.ron");
     let id = "0193a100-1111-7000-8000-000000000022";
     let mut source = TilemapSource {
-        tileset: id.parse().unwrap(),
+        tileset: nara_asset::AssetProductRef::primary(id.parse().unwrap()),
         tile_size: Vec2::splat(2.0),
         width: 2,
         height: 1,
@@ -226,7 +226,7 @@ fn tilemap_cook_links_and_caches_the_atlas_and_rejects_missing_tiles() {
     let bytes = fs::read(&first.archive).unwrap();
     let archive = NpakArchive::from_bytes(bytes.clone()).unwrap();
     let tileset = archive
-        .read_kind(source.tileset, NpakEntryKind::TileSet)
+        .read_product_kind(source.tileset, NpakEntryKind::TileSet)
         .unwrap();
     assert_eq!(&tileset[..4], b"NTLS");
     assert_eq!(

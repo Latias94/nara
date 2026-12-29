@@ -1708,6 +1708,7 @@ fn tilemap_app() -> (App, Entity) {
 
     let tileset: AssetId = "72300000-0000-0000-0000-000000000001".parse().unwrap();
     let tiles = TileSetAsset {
+        auto_layers: vec![],
         animations: Vec::new(),
         image: "72300000-0000-0000-0000-000000000002".parse().unwrap(),
         maps: Default::default(),
@@ -1725,7 +1726,31 @@ fn tilemap_app() -> (App, Entity) {
                 ..Default::default()
             },
         ],
-        terrains: Vec::new(),
+        terrains: [
+            ("water", TileDefinition::default()),
+            (
+                "stone",
+                TileDefinition {
+                    solid: true,
+                    ..Default::default()
+                },
+            ),
+            (
+                "ledge",
+                TileDefinition {
+                    one_way: true,
+                    collision_group: 64,
+                    ..Default::default()
+                },
+            ),
+        ]
+        .map(|(name, collision)| nara_asset::tilemap::TileTerrain {
+            name: name.into(),
+            default_tile: nara_asset::tilemap::TileIndex(0),
+            group_mask: nara_asset::tilemap::TerrainGroupMask(8),
+            collision,
+        })
+        .to_vec(),
         rules: Vec::new(),
     };
     let mut files = MemoryAssetSource::new();
@@ -1751,7 +1776,7 @@ fn tilemap_app() -> (App, Entity) {
     load_asset_sync::<TileSetAsset>(world, tileset).unwrap();
     let map = world
         .spawn(TilemapSource {
-            tileset,
+            tileset: nara_asset::AssetProductRef::primary(tileset),
             tile_size: Vec2::new(3.0, 0.25),
             width: 2,
             height: 1,
@@ -1986,5 +2011,90 @@ fn code_first_tilemap_log_collides_without_asset_storage() {
             .unwrap();
         assert_eq!(hit.is_some(), solid);
         assert_eq!(log.revisions().physics_rev, log.revisions().edit_revision);
+    }
+}
+
+#[cfg(feature = "scene-runtime")]
+#[test]
+fn tilemap_fixed_intent_overrides_both_empty_and_solid_visual_ids_before_hydration() {
+    use nara_asset::tilemap::TileTerrainId;
+    use nara_physics2d::TilemapColliders2d;
+    use nara_scene::components::{TilemapSource, TilemapTerrainIntent};
+    let (mut app, map) = tilemap_app();
+    let world = app.world_mut().unwrap();
+    world.get_mut::<TilemapSource>(map).unwrap().cells.0[0] = 0;
+    world
+        .entity_mut(map)
+        .insert(TilemapTerrainIntent::from_terrains(
+            0,
+            &[Some(TileTerrainId(1)), Some(TileTerrainId(0))],
+        ));
+    for (id, group) in [(1, 8), (2, 64)] {
+        app.world_mut()
+            .unwrap()
+            .get_mut::<TilemapTerrainIntent>(map)
+            .unwrap()
+            .set_terrain(0, Some(TileTerrainId(id)));
+        step(&mut app, 1);
+        let world = app.world();
+        let children = world.get::<TilemapColliders2d>(map).unwrap().entities();
+        assert_eq!(children.len(), 1);
+        let child = children[0];
+        assert_eq!(world.get::<OneWayCollider2d>(child).is_some(), id == 2);
+        assert_eq!(
+            world.get::<CollisionGroups2d>(child).unwrap().memberships.0,
+            group
+        );
+        assert_eq!(
+            world.get::<CompoundCollider2d>(child).unwrap().boxes()[0].center,
+            Vec2::new(1.5, 0.125)
+        );
+    }
+    let original = app
+        .world()
+        .get::<TilemapColliders2d>(map)
+        .unwrap()
+        .entities()[0];
+    let checkpoint = nara_physics2d::TilemapColliderCheckpoint2d::capture(app.world());
+    app.world_mut()
+        .unwrap()
+        .get_mut::<TilemapTerrainIntent>(map)
+        .unwrap()
+        .seed = 900;
+    step(&mut app, 1);
+    assert_eq!(
+        app.world()
+            .get::<TilemapColliders2d>(map)
+            .unwrap()
+            .entities(),
+        [original]
+    );
+    app.world_mut()
+        .unwrap()
+        .entity_mut(map)
+        .remove::<TilemapTerrainIntent>();
+    step(&mut app, 1);
+    let world = app.world();
+    let child = world.get::<TilemapColliders2d>(map).unwrap().entities()[0];
+    assert_eq!(
+        world.get::<CompoundCollider2d>(child).unwrap().boxes()[0].center,
+        Vec2::new(4.5, 0.125)
+    );
+    checkpoint.restore(app.world_mut().unwrap()).unwrap();
+    for _ in 0..2 {
+        step(&mut app, 1);
+        let world = app.world();
+        assert_eq!(
+            world.get::<TilemapColliders2d>(map).unwrap().entities(),
+            [original]
+        );
+        assert!(world.get::<OneWayCollider2d>(original).is_some());
+        assert_eq!(
+            world
+                .get::<TilemapTerrainIntent>(map)
+                .unwrap()
+                .terrain_at(0),
+            Some(TileTerrainId(2))
+        );
     }
 }

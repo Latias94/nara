@@ -2805,6 +2805,7 @@ name = "nara_cook"
 version = "0.1.0"
 dependencies = [
  "blake3",
+ "flate2",
  "libc",
  "nara_animation",
  "nara_asset",
@@ -2849,6 +2850,7 @@ dependencies = [
  "libc",
  "rustix 1.1.6",
  "serde",
+ "thiserror 2.0.21",
  "uuid",
  "windows-sys 0.101.0",
 ]
@@ -3224,6 +3226,7 @@ dependencies = [
  "nara_asset",
  "nara_core",
  "nara_ecs",
+ "nara_geometry_gen",
  "nara_render_core",
  "nara_render_data",
  "nara_render_shaders",

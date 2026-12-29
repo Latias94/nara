@@ -97,6 +97,7 @@ impl RenderViewPass for SpriteTilePass {
                 .filter(|target| matches!(target, RenderTarget::Image(_))),
         );
         if let Some(native) = &mut self.native {
+            native.gi_pending.clear();
             native.materials.retain(world, frames, complete, self.frame);
             native.tiles.prune_hidden(world);
             self.particle_device.attach(world, &native.gpu);
@@ -149,6 +150,10 @@ impl RenderViewPass for SpriteTilePass {
             self.view_diagnostics.retain(|(id, _), _| *id != target);
         } else {
             self.particle_simulation.discard_target(frame);
+            if let Some(native) = &mut self.native {
+                native.gi_pending.retain(|(id, _), _| *id != target);
+            }
+            self.lighting.discard_gi(Some(target));
             self.lighting.discard_target(target);
         }
     }
@@ -187,6 +192,10 @@ impl RenderViewPass for SpriteTilePass {
         self.particle_simulation.finish(false);
         self.clear_capture();
         self.recorded_picks.clear();
+        if let Some(native) = &mut self.native {
+            native.gi_pending.clear();
+        }
+        self.lighting.discard_gi(None);
         self.lighting.abort_frame();
     }
 
@@ -330,7 +339,12 @@ impl RenderViewPass for SpriteTilePass {
             && capture
                 .view_lighting
                 .iter()
-                .any(|lighting| lighting.has_lit || lighting.needs_neutral_snapshot())
+                .zip(frame.views())
+                .any(|(lighting, view)| {
+                    lighting.has_lit
+                        || lighting.needs_neutral_snapshot()
+                        || scene.view(view).gi.enabled
+                })
         {
             for (index, (view, lighting)) in frame
                 .views()
@@ -339,15 +353,19 @@ impl RenderViewPass for SpriteTilePass {
                 .enumerate()
             {
                 let settings = scene.view(view);
-                let snapshot = if lighting.needs_neutral_snapshot() {
+                let mut snapshot = if lighting.needs_neutral_snapshot() {
                     scene.lights.for_view_or_neutral(view, settings)
-                } else if lighting.has_lit {
+                } else if lighting.has_lit || settings.gi.enabled {
                     scene.lights.select_view(view, settings)
                 } else {
                     None
                 };
-                if let (Some(gpu), Some(snapshot)) = (gpu, snapshot.as_ref()) {
+                if let (Some(gpu), Some(snapshot)) = (gpu, snapshot.as_mut()) {
                     lighting.tier = LightingTier::for_view(gpu, view, snapshot);
+                    super::super::LightPass2d::configure_gi(gpu, view, snapshot, lighting.tier);
+                    if snapshot.gi().settings.enabled && !snapshot.gi().active() {
+                        lighting.tier = LightingTier::for_view(gpu, view, snapshot);
+                    }
                 }
                 if lighting.tier != tier {
                     lighting.msaa = ViewMsaa::select(
@@ -361,6 +379,26 @@ impl RenderViewPass for SpriteTilePass {
             }
         }
         let device_limits = gpu.map(|g| g.device().limits());
+        // Only publish a camera outcome after the corresponding target submits.
+        if let Some(native) = &mut self.native {
+            for (view, lighting) in frame.views().iter().zip(&capture.view_lighting) {
+                if view.mapping_2d().is_none() {
+                    continue;
+                }
+                let mut outcome = crate::Gi2dViewDiagnostics::default();
+                if let Some(snapshot) = &lighting.snapshot {
+                    outcome = snapshot.gi().outcome;
+                } else if scene.view(view).gi.enabled {
+                    outcome.status.solver = scene.view(view).gi.solver;
+                    outcome.status.fallback = Some(if tier == LightingTier::Unlit {
+                        crate::Gi2dFallbackReason::NoCompute
+                    } else {
+                        crate::Gi2dFallbackReason::BudgetExceeded
+                    });
+                }
+                native.gi_pending.insert((target, view.id), outcome);
+            }
+        }
         capture.shadow_extent = frame
             .views()
             .iter()
@@ -729,6 +767,7 @@ impl RenderViewPass for SpriteTilePass {
                 snapshot,
                 shadow_views(lighting, view, Some(&limits), pass)?,
             )?;
+            self.lighting.solve_gi(ctx, view, snapshot, &prepared)?;
             self.bind_draw_lighting(ctx, index, &prepared)?;
         }
         let capture = &self.captures[&target];
@@ -1055,6 +1094,20 @@ impl CapturedTarget2d {
 }
 
 impl SpriteTilePass {
+    fn publish_gi(&mut self, world: &World, frame: &RenderFramePacket) {
+        let target = frame.target().logical_id();
+        if let Some(native) = &mut self.native
+            && let Some(gi) = world.get_resource::<crate::Gi2dDiagnostics>()
+        {
+            gi.replace(
+                target,
+                frame.views().iter().filter_map(|view| {
+                    Some((view.id, native.gi_pending.remove(&(target, view.id))?))
+                }),
+            );
+        }
+    }
+
     fn publish_picks(world: &World, frame: &RenderFramePacket, capture: Option<PresentedTarget2d>) {
         if let Some(presented) = world.get_resource::<PresentedSpritePicks2d>() {
             presented.publish(frame, capture.map(|snapshot| Box::new(snapshot) as _));
@@ -1063,7 +1116,8 @@ impl SpriteTilePass {
 }
 
 impl RenderPresentationHook for SpriteTilePass {
-    fn on_window_submitted(&mut self, _world: &World, frame: &RenderFramePacket) {
+    fn on_window_submitted(&mut self, world: &World, frame: &RenderFramePacket) {
+        self.publish_gi(world, frame);
         let key = pick_key(frame);
         self.lighting.finish_target(key.0);
         if let Some(picks) = self.recorded_picks.remove(&key) {
@@ -1082,6 +1136,11 @@ impl RenderPresentationHook for SpriteTilePass {
         world: &mut World,
         frame: &RenderFramePacket,
     ) -> Result<(), WgpuRenderError> {
+        if let Some(gi) = world.get_resource::<crate::Gi2dDiagnostics>().cloned()
+            && let Some(mut status) = world.get_resource_mut::<crate::Gi2dStatus>()
+        {
+            gi.sync(&mut status);
+        }
         let picks = self
             .pending_picks
             .remove(&(frame.presentation_target(), frame.presentation_stamp()));
@@ -1090,6 +1149,7 @@ impl RenderPresentationHook for SpriteTilePass {
     }
 
     fn on_image_submitted(&mut self, world: &World, frame: &RenderFramePacket) {
+        self.publish_gi(world, frame);
         let key = pick_key(frame);
         self.lighting.finish_target(key.0);
         let picks = self.recorded_picks.remove(&key);
@@ -1104,6 +1164,9 @@ impl RenderPresentationHook for SpriteTilePass {
     ) {
         let target = RenderTarget::Image(image);
         self.lighting.retire_target(target);
+        if let Some(gi) = world.get_resource::<crate::Gi2dDiagnostics>() {
+            gi.retire(|id| id == target);
+        }
         if stamp.is_none() {
             self.view_diagnostics.retain(|(id, _), _| *id != target);
         }
@@ -1115,6 +1178,9 @@ impl RenderPresentationHook for SpriteTilePass {
     fn on_surface_invalidated(&mut self, world: &mut World, window: WindowId) {
         let target = RenderTarget::Window(window);
         self.lighting.retire_windows(Some(window));
+        if let Some(gi) = world.get_resource::<crate::Gi2dDiagnostics>() {
+            gi.retire(|id| id == target);
+        }
         self.view_diagnostics.retain(|(id, _), _| *id != target);
         self.pending_picks
             .retain(|(pending, _), _| *pending != target);
@@ -1125,6 +1191,9 @@ impl RenderPresentationHook for SpriteTilePass {
 
     fn on_surface_detached(&mut self, world: &mut World) {
         self.lighting.retire_windows(None);
+        if let Some(gi) = world.get_resource::<crate::Gi2dDiagnostics>() {
+            gi.retire(|id| !matches!(id, RenderTarget::Image(_)));
+        }
         self.clear_capture();
         self.recorded_picks.clear();
         self.view_diagnostics

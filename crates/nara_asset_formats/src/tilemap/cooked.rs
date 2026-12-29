@@ -12,7 +12,7 @@ use super::{
 mod rules;
 
 const MAGIC: &[u8; 4] = b"NTLS";
-const VERSION: u16 = 1;
+const VERSION: u16 = 2;
 const HEADER_BYTES: usize = 68;
 const TILE_BYTES: usize = 5;
 const ANIMATIONS: u8 = 0x80;
@@ -25,7 +25,7 @@ const SOLID: u8 = 1;
 const ONE_WAY: u8 = 2;
 
 impl TileSetAsset {
-    /// Encodes the deterministic NTLS v1 format. Numeric fields are little-endian.
+    /// Encodes the deterministic NTLS v2 format. Numeric fields are little-endian.
     ///
     /// The 68-byte header holds `NTLS`, version `u16`, five sampler tags (min, mag, mipmap,
     /// U, V), an anisotropy clamp byte (1–16), 16 UUID bytes, columns and rows as `u32`,
@@ -39,18 +39,16 @@ impl TileSetAsset {
     /// Bit 7 of header byte 11 (`anisotropy_clamp`) announces an optional surface maps section
     /// after the optional animation section and before terrain records: a non-zero 3-bit presence
     /// mask (`bit 0 = normal`, `bit 1 = specular_roughness`, `bit 2 = mask`) followed by 16-byte
-    /// UUIDs for each set bit in bit order. Mapless tile sets leave byte 11 bit 7 cleared and
-    /// remain byte-identical to earlier NTLS v1 outputs.
+    /// UUIDs for each set bit in bit order. Mapless tile sets leave byte 11 bit 7 cleared.
     ///
     /// Bit 7 of the first tile announces an animation section after the tile records.
     /// A u16 sequence count precedes each base ID and frame count (both u16), then
     /// each frame's local tile ID (u16) and nonzero duration in milliseconds (u32).
-    /// Terrain records follow this optional section in ID order. Each has a `u16` default tile,
-    /// `u8` name length, and UTF-8 name. Rules store terrain ID `u16`, priority `i16`,
-    /// eight neighbor records (tag `u8`, terrain ID `u16`, zero for tags 0 through 3),
-    /// candidate count `u16`, and pairs of `u16` tile indices and weights. Rules group
-    /// by terrain ID and descending priority. Priority ties and candidates retain their
-    /// declaration order.
+    /// The tail begins with a u16 layer count and layer definitions, followed by terrain
+    /// names, default tiles, group masks and collision records. Explicit layers or chance
+    /// preserve declaration order. Otherwise rules use stable terrain then descending priority
+    /// order. Each includes eight constraints, layer ID,
+    /// chance, symmetry, sparse offsets, optional corners and weighted oriented candidates.
     pub fn encode_cooked(&self) -> Result<Vec<u8>, TileSetAssetError> {
         let count = self.tiles.len();
         validate_layout_and_count(&self.layout, count)?;
@@ -108,7 +106,6 @@ impl TileSetAsset {
             bytes.extend_from_slice(&tile.collision_group.to_le_bytes());
         }
         // Bit 7 on the first record announces a counted extension before terrain data.
-        // Static sets retain byte-for-byte NTLS v1 encoding.
         if !self.animations.is_empty() {
             bytes[HEADER_BYTES] |= ANIMATIONS;
             bytes.extend_from_slice(&(self.animations.len() as u16).to_le_bytes());
@@ -138,7 +135,7 @@ impl TileSetAsset {
         Ok(bytes)
     }
 
-    /// Decodes an NTLS v1 payload after checking its header and exact record extent.
+    /// Decodes an NTLS v2 payload after checking its header and exact record extent.
     pub fn from_cooked(bytes: &[u8]) -> Result<Self, TileSetAssetError> {
         let mut reader = ByteReader::new(bytes);
         let truncated = |_| TileSetAssetError::InvalidCooked("truncated header");
@@ -233,7 +230,6 @@ impl TileSetAsset {
         } else {
             TileSetMaps::default()
         };
-        let rules = rules::Records::validate(reader.as_slice(), count, terrain_count, rule_count)?;
         let tile_records = tiles.as_chunks::<TILE_BYTES>().0;
         if tile_records
             .iter()
@@ -254,17 +250,19 @@ impl TileSetAsset {
                 collision_group: row.u32().map_err(truncated)?,
             });
         }
-        let (terrains, rules) = rules.decode()?;
-        Ok(Self {
+        let mut asset = Self {
             image,
             maps,
             layout,
             animations,
             sampler,
             tiles,
-            terrains,
-            rules,
-        })
+            auto_layers: Vec::new(),
+            terrains: Vec::new(),
+            rules: Vec::new(),
+        };
+        rules::decode(reader, &mut asset, terrain_count, rule_count)?;
+        Ok(asset)
     }
 }
 

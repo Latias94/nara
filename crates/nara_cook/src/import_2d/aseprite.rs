@@ -49,7 +49,7 @@ struct Meta {
     size: Size,
     image: Option<String>,
     #[serde(default, rename = "frameTags")]
-    tags: Vec<Tag>,
+    tags: Vec<AsepriteTag>,
     #[serde(default)]
     slices: Vec<Slice>,
 }
@@ -61,11 +61,11 @@ struct Size {
 }
 
 #[derive(Deserialize)]
-struct Bounds {
-    x: u32,
-    y: u32,
-    w: u32,
-    h: u32,
+pub(super) struct Bounds {
+    pub(super) x: u32,
+    pub(super) y: u32,
+    pub(super) w: u32,
+    pub(super) h: u32,
 }
 
 #[derive(Deserialize)]
@@ -84,31 +84,31 @@ struct RawFrame {
     sprite_source: Option<Bounds>,
 }
 
-#[derive(Deserialize)]
-struct Tag {
-    name: String,
-    from: usize,
-    to: usize,
-    direction: Option<String>,
+#[derive(Debug, Deserialize)]
+pub struct AsepriteTag {
+    pub name: String,
+    pub from: usize,
+    pub to: usize,
+    pub direction: Option<String>,
 }
 
 #[derive(Deserialize)]
-struct Slice {
-    name: String,
-    keys: Vec<Key>,
+pub(super) struct Slice {
+    pub(super) name: String,
+    pub(super) keys: Vec<Key>,
 }
 
 #[derive(Deserialize)]
-struct Key {
-    frame: usize,
-    bounds: Bounds,
-    pivot: Option<Point>,
+pub(super) struct Key {
+    pub(super) frame: usize,
+    pub(super) bounds: Bounds,
+    pub(super) pivot: Option<Point>,
 }
 
 #[derive(Deserialize)]
-struct Point {
-    x: i32,
-    y: i32,
+pub(super) struct Point {
+    pub(super) x: i32,
+    pub(super) y: i32,
 }
 
 // Frame tags index the original export order, even for hash exports.
@@ -223,10 +223,27 @@ pub(super) fn parse_sheet(
             duration,
         });
     }
+    let slices = lower_slices(&mut timed, layouts, meta.slices)?;
+    Ok((
+        ImportedAsepriteSheet {
+            animation: lower_tags(timed, &meta.tags)?,
+            frames,
+            slices,
+            sheet_size,
+        },
+        meta.image,
+    ))
+}
+
+pub(super) fn lower_slices(
+    timed: &mut [Frame],
+    mut layouts: Vec<(bool, FrameLayout)>,
+    raw_slices: Vec<Slice>,
+) -> Result<Vec<AsepriteSliceInfo>, Import2dError> {
     let mut slices = Vec::new();
     let mut slice_names = BTreeSet::new();
     let mut remaining = nara_sprite_anim::MAX_TOTAL_SOCKETS;
-    for mut slice in meta.slices {
+    for mut slice in raw_slices {
         if slice.name.is_empty() || slice.name.len() > 256 || slice.keys.is_empty() {
             return Err(Invalid("slice name or keys"));
         }
@@ -234,7 +251,7 @@ pub(super) fn parse_sheet(
             return Err(Invalid("duplicate slice name"));
         }
         slice.keys.sort_by_key(|key| key.frame);
-        let mut end = frames.len();
+        let mut end = timed.len();
         let mut ranges = Vec::with_capacity(slice.keys.len());
         for key in slice.keys.iter().rev() {
             if key.frame >= end {
@@ -247,7 +264,7 @@ pub(super) fn parse_sheet(
             let r = key.bounds;
             dimensions(r.w, r.h)?;
             // Slice bounds are in source sprite space, not packed sheet coordinates.
-            if key.frame >= frames.len()
+            if key.frame >= timed.len()
                 || r.x > super::MAX_SIDE - r.w
                 || r.y > super::MAX_SIDE - r.h
             {
@@ -291,13 +308,20 @@ pub(super) fn parse_sheet(
             *frame = frame.clone().with_layout(layout)?;
         }
     }
+    Ok(slices)
+}
+
+pub(super) fn lower_tags(
+    timed: Vec<Frame>,
+    tags: &[AsepriteTag],
+) -> Result<SpriteAnimationSet, Import2dError> {
     let mut clips = Vec::new();
-    if meta.tags.is_empty() {
+    if tags.is_empty() {
         clips.push(("default".into(), Clip::new(PlaybackMode::Loop, timed)?));
     } else {
         let mut remaining = super::MAX_TOTAL_FRAMES;
-        for tag in meta.tags {
-            if tag.from > tag.to || tag.to >= frames.len() {
+        for tag in tags {
+            if tag.from > tag.to || tag.to >= timed.len() {
                 return Err(Invalid("frame tag range"));
             }
             if tag.to - tag.from >= MAX_FRAMES_PER_CLIP {
@@ -310,22 +334,18 @@ pub(super) fn parse_sheet(
             let mode = match tag.direction.as_deref().unwrap_or("forward") {
                 "forward" => PlaybackMode::Loop,
                 "pingpong" => PlaybackMode::PingPong,
+                "pingpong_reverse" => {
+                    sequence.reverse();
+                    PlaybackMode::PingPong
+                }
                 "reverse" => {
                     sequence.reverse();
                     PlaybackMode::Loop
                 }
                 _ => return Err(Invalid("unsupported frame tag direction")),
             };
-            clips.push((tag.name, Clip::new(mode, sequence)?));
+            clips.push((tag.name.clone(), Clip::new(mode, sequence)?));
         }
     }
-    Ok((
-        ImportedAsepriteSheet {
-            animation: SpriteAnimationSet::new(clips)?,
-            frames,
-            slices,
-            sheet_size,
-        },
-        meta.image,
-    ))
+    Ok(SpriteAnimationSet::new(clips)?)
 }

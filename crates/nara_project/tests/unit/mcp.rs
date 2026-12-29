@@ -1617,3 +1617,58 @@ fn edit_commit_rejects_async_before_selecting_the_worker() {
         }
     }
 }
+
+#[cfg(feature = "delivery")]
+#[test]
+fn inspect_2d_selects_real_named_products_without_publishing() {
+    use std::fs;
+    let dir = tempfile::tempdir().unwrap();
+    let root = dir.path();
+    fs::create_dir(root.join("assets")).unwrap();
+    fs::write(
+        root.join("nara.toml"),
+        "[project]
+name='Products'
+version='0.1.0'
+",
+    )
+    .unwrap();
+    fs::write(root.join("assets/maps.ldtk"),json!({"defs":{"tilesets":[{"identifier":"A","uid":1,"tileGridSize":2,"pxWid":4,"pxHei":2,"relPath":"tiles.png"},{"identifier":"B","uid":72,"tileGridSize":2,"pxWid":4,"pxHei":2,"relPath":"tiles.png"}]},"levels":[]}).to_string()).unwrap();
+    fs::write(
+        root.join("assets/tiles.png"),
+        nara_asset::image::encode_rgba8_png(4, 2, &[127; 32]).unwrap(),
+    )
+    .unwrap();
+    for (n, path, importer) in [
+        (1, "maps.ldtk", nara_asset::LDTK_IMPORTER),
+        (2, "tiles.png", nara_asset::IMAGE_IMPORTER),
+    ] {
+        fs::write(root.join(format!("assets/{path}.meta")),format!(r#"(id:"0193a100-1111-7000-8000-00000000000{n}", importer:"{importer}",settings:())"#)).unwrap();
+    }
+    let options = McpOptions::default();
+    let mut session = Session::new(root, &options, None);
+    session.lifecycle = Lifecycle::Ready;
+    for (suffix, kind) in [
+        ("", "TileSet"),
+        ("#tileset_72", "TileSet"),
+        ("#tilemap", "Scene"),
+        ("#sheet", "missing"),
+    ] {
+        let (_, result) = call(
+            &mut session,
+            "nara_inspect",
+            json!({"kind":"asset","target":format!("maps.ldtk{suffix}")}),
+        );
+        if kind == "missing" {
+            assert_eq!(result["ok"], false, "{result}");
+            continue;
+        }
+        assert_eq!(result["product"]["kind"], kind, "{result}");
+        assert_eq!(result["products"].as_array().unwrap().len(), 3);
+        assert_eq!(
+            result["product"]["name"],
+            suffix.strip_prefix('#').unwrap_or("primary")
+        );
+    }
+    assert!(!root.join(".nara").exists());
+}

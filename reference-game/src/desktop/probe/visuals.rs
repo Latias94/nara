@@ -11,7 +11,7 @@ use nara::{
         material::AlphaMode,
         sprite_render::batching::{QueuedSpriteItems, SpriteBatchKind},
     },
-    scene::TilemapAsset,
+    scene::{TilemapAsset, components::TilemapTerrainIntent},
     ui::Ui,
     window::WindowId,
 };
@@ -210,7 +210,13 @@ pub(super) fn observe(
         Query<&Tween2d>,
         Query<&CameraShakeState>,
     ),
-    maps: Query<(Ref<TilemapSource>, &TilemapAsset, &TilemapColliders2d)>,
+    maps: Query<(
+        Ref<TilemapSource>,
+        &TilemapAsset,
+        &TilemapColliders2d,
+        Option<&TilemapTerrainIntent>,
+        Option<&TilemapMutationLog>,
+    )>,
     (tilesets, compounds): (Res<Assets<TileSetAsset>>, Query<&CompoundCollider2d>),
     mut evidence: ResMut<Evidence>,
 ) {
@@ -278,19 +284,25 @@ pub(super) fn observe(
     }
     let merged_tiles = if campaign.sector == Sector::Two && evidence.merged_tiles.is_none() {
         tilemap.and_then(|tilemap| {
-            let (source, asset, colliders) = maps.get(tilemap).ok()?;
-            let (tileset, _) = asset.ready(&source, &tilesets)?;
-            let tileset = tilesets.get(tileset)?;
-            let solid = source
-                .cells
-                .0
-                .iter()
-                .filter(|&&cell| {
-                    cell.checked_sub(1)
-                        .and_then(|index| tileset.tiles.get(usize::from(index)))
-                        .is_some_and(|tile| tile.solid)
-                })
-                .count();
+            let (source, asset, colliders, intent, log) = maps.get(tilemap).ok()?;
+            let solid = if let Some(log) = log {
+                log.snapshot().solid_count()
+            } else {
+                let (tileset, _) = asset.ready(&source, &tilesets)?;
+                let tileset = tilesets.get(tileset)?;
+                source
+                    .cells
+                    .0
+                    .iter()
+                    .enumerate()
+                    .filter(|&(index, &cell)| {
+                        let terrain = intent.and_then(|plane| plane.terrain_at(index));
+                        tileset
+                            .logical_collision(terrain, cell)
+                            .is_some_and(|tile| tile.solid && !tile.one_way)
+                    })
+                    .count()
+            };
             let rectangles = colliders
                 .entities()
                 .iter()

@@ -59,6 +59,8 @@ pub use asset_set::{AssetSetLease, AssetSetTracker};
 mod asset_slot;
 #[cfg(feature = "runtime")]
 pub use asset_slot::{AssetResolver, AssetSnapshots};
+mod product;
+pub use product::{ResolveProduct, ResolveProductError};
 mod reference;
 pub use reference::AssetRefExt;
 mod server;

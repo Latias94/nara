@@ -32,7 +32,21 @@ use super::{
 
 mod validation;
 pub(super) use validation::validate_capture;
-use validation::validate_device;
+// Charge the forward GI array even on disabled views: it is visible in the
+// common tiled layout. The shared validator counts the five direct-light maps.
+fn validate_device(
+    declaration: &Material2dDeclaration,
+    limits: &wgpu::Limits,
+    draw: DrawPipelineKey,
+) -> Result<(), WgpuRenderError> {
+    let mut available = limits.clone();
+    if draw.lighting_tier == LightingTier::Tiled {
+        available.max_sampled_textures_per_shader_stage = available
+            .max_sampled_textures_per_shader_stage
+            .saturating_sub(1);
+    }
+    validation::validate_device(declaration, &available, draw)
+}
 
 const MAX_CACHED_PIPELINES: usize = 512;
 const MAX_CACHED_UNIFORM_BINDINGS: usize = 4_096;

@@ -24,7 +24,10 @@ use nara_scene::{
     spatial::{ChildOf, GlobalTransform, Transform},
 };
 #[cfg(feature = "scene-runtime")]
-use nara_scene::{TilemapAsset, components::TilemapSource};
+use nara_scene::{
+    TilemapAsset,
+    components::{TilemapSource, TilemapTerrainIntent},
+};
 
 use crate::{
     CollisionGroups2d, CompoundBox2d, CompoundCollider2d, OneWayCollider2d, PhysicsError2d,
@@ -114,11 +117,19 @@ pub struct TilemapColliders2d {
 enum GridSource {
     Live(TilemapColliderGrid2d),
     #[cfg(feature = "scene-runtime")]
-    Cooked(Handle<TileSetAsset>, AssetSlotRevision),
+    Cooked(
+        Handle<TileSetAsset>,
+        AssetSlotRevision,
+        Option<(
+            nara_ecs::bevy_ecs::change_detection::Tick,
+            Arc<TilemapTerrainIntent>,
+        )>,
+    ),
     #[cfg(feature = "scene-runtime")]
     Dynamic {
         log: TilemapMutationLog,
         revision: u64,
+        epoch: u64,
         tile_size: Vec2,
         layers: Arc<[TileCollider]>,
     },
@@ -269,6 +280,7 @@ type SceneGrids<'w, 's> = Query<
         Entity,
         Option<&'static EntityIdentity>,
         Option<Ref<'static, TilemapSource>>,
+        Option<Ref<'static, TilemapTerrainIntent>>,
         Option<&'static TilemapAsset>,
         Option<&'static TilemapMutationLog>,
         Option<&'static GlobalTransform>,
@@ -294,13 +306,18 @@ pub(super) fn hydrate_scene_tilemap_colliders(
     colliders: Query<(), With<CompoundCollider2d>>,
 ) {
     let ppm = config.pixels_per_meter();
-    for (entity, identity, source, asset, log, global, mut built) in &mut maps {
+    for (entity, identity, source, intent, asset, log, global, mut built) in &mut maps {
         // A fixed tick can see a new source or asset before visual hydration.
         // In that case keep the authored fixed-step path until the log catches up.
         if let Some(log) = log.filter(|log| {
             log.source().is_none_or(|stamp| {
                 source.as_ref().is_some_and(|source| {
                     source.last_changed() == stamp.0
+                        && log.matches_intent(
+                            intent
+                                .as_ref()
+                                .map(|i| (i.last_changed(), i.cells.0.as_slice())),
+                        )
                         && asset
                             .zip(assets.as_deref())
                             .and_then(|(asset, assets)| asset.ready(source, assets))
@@ -339,18 +356,39 @@ pub(super) fn hydrate_scene_tilemap_colliders(
             continue;
         };
         let scale = global.and_then(tile_scale).unwrap_or(Vec2::ZERO);
-        let grid_source = GridSource::Cooked(handle, *revision);
-        if built.as_ref().is_some_and(|built| {
-            !built.grid_changed
-                && built.source == grid_source
-                && built.scale == scale
-                && built
-                    .entities()
-                    .iter()
-                    .all(|&child| colliders.contains(child))
-        }) {
-            continue;
+        if let Some(cache) = &mut built
+            && let GridSource::Cooked(old, slot, previous) = &cache.source
+            && *old == handle
+            && *slot == *revision
+            && !cache.grid_changed
+            && cache.scale == scale
+            && cache
+                .entities()
+                .iter()
+                .all(|&child| colliders.contains(child))
+        {
+            match (previous, intent.as_ref()) {
+                (None, None) => continue,
+                (Some((tick, _)), Some(now)) if *tick == now.last_changed() => continue,
+                // Only the presentation seed changed, retain child IDs and solver handles.
+                (Some((_, saved)), Some(now)) if saved.cells == now.cells => {
+                    cache.source = GridSource::Cooked(
+                        handle,
+                        *revision,
+                        Some((now.last_changed(), Arc::new((**now).clone()))),
+                    );
+                    continue;
+                }
+                _ => {}
+            }
         }
+        let grid_source = GridSource::Cooked(
+            handle,
+            *revision,
+            intent
+                .as_ref()
+                .map(|i| (i.last_changed(), Arc::new((**i).clone()))),
+        );
         // Visual orientation never changes a solid cell's footprint or platform normal.
         let cells = source
             .grid(None)
@@ -358,7 +396,8 @@ pub(super) fn hydrate_scene_tilemap_colliders(
             .iter()
             .enumerate()
             .filter_map(|(index, &cell)| {
-                let tile = tileset.tiles.get(usize::from(cell.checked_sub(1)?))?;
+                let terrain = intent.as_deref().and_then(|i| i.terrain_at(index));
+                let tile = tileset.logical_collision(terrain, cell)?;
                 let collision = if tile.one_way {
                     TileCollision2d::ONE_WAY
                 } else if tile.solid {
@@ -553,17 +592,20 @@ fn sync_dynamic_colliders(
     colliders: &Query<(), With<CompoundCollider2d>>,
 ) {
     let snapshot = log.snapshot();
-    let revision = snapshot.revisions().edit_revision;
+    let epoch = snapshot.epoch();
+    let revision = snapshot.revisions().logical_revision;
     let size = snapshot.tile_size();
     let mut dirty = None;
     if let Some(cache) = built.as_deref()
         && let GridSource::Dynamic {
             log: old,
             revision: previous,
+            epoch: old_epoch,
             tile_size,
             ..
         } = &cache.source
         && old == log
+        && *old_epoch == epoch
         && *tile_size == size
         && scale == cache.scale
         && !cache.grid_changed
@@ -576,16 +618,23 @@ fn sync_dynamic_colliders(
             return;
         }
         if *previous == snapshot.revisions().physics_rev {
-            dirty = snapshot
-                .pending(TilemapConsumer::Physics)
-                .map(|r| r.chunks());
+            dirty = Some(snapshot.pending_physics_chunks());
         }
     }
     let mut scanned = 0;
-    let cells = snapshot
-        .collision_chunks()
-        .filter(|(key, _)| dirty.is_none_or(|bounds| bounds.contains(*key)))
-        .flat_map(|(_, cells)| cells.iter())
+    let changed = dirty
+        .into_iter()
+        .flatten()
+        .filter_map(|&key| snapshot.collision_chunk(key));
+    let all = dirty
+        .is_none()
+        .then(|| snapshot.collision_chunks())
+        .into_iter()
+        .flatten()
+        .map(|(_, cells)| cells);
+    let cells = changed
+        .chain(all)
+        .flat_map(|cells| cells.iter())
         .map(|(&(x, y), tile)| {
             scanned += 1;
             let mut collision = if tile.one_way {
@@ -605,7 +654,6 @@ fn sync_dynamic_colliders(
             return;
         }
     };
-    drop(snapshot);
     let mut layers = BTreeMap::new();
     if let (Some(bounds), Some(cache)) = (dirty, built)
         && let GridSource::Dynamic { layers: old, .. } = &cache.source
@@ -615,7 +663,7 @@ fn sync_dynamic_colliders(
         let transfer = Arc::strong_count(&cache.entities) == 1;
         for (index, (chunk, &child)) in old.iter().zip(cache.entities.iter()).enumerate() {
             let key = chunk.layer;
-            if !bounds.contains((key.x, key.y)) {
+            if !bounds.contains(&(key.x, key.y)) {
                 layers.insert(key, (chunk.clone(), transfer.then_some((index, child))));
             } else if transfer {
                 commands.entity(child).try_despawn();
@@ -625,6 +673,7 @@ fn sync_dynamic_colliders(
             cache.entities = Arc::default();
         }
     }
+    drop(snapshot);
     for chunk in rebuilt {
         layers.insert(chunk.layer, (chunk, None));
     }
@@ -647,6 +696,7 @@ fn sync_dynamic_colliders(
     let source = GridSource::Dynamic {
         log: log.clone(),
         revision,
+        epoch,
         tile_size: size,
         layers: shapes.into(),
     };
@@ -660,7 +710,7 @@ fn sync_dynamic_colliders(
     commands.queue(move |world: &mut World| {
         if world.get::<TilemapMutationLog>(entity) == Some(&log) {
             let mut state = log.snapshot();
-            if state.revisions().edit_revision == revision {
+            if state.epoch() == epoch && state.revisions().logical_revision == revision {
                 state.commit(TilemapConsumer::Physics, scanned);
             }
         }

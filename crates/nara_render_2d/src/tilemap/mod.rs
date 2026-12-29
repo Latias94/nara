@@ -22,14 +22,16 @@ pub enum TileChunkSizeError {
 pub use crate::material::SpriteMaterial as TileSetMaterial;
 #[cfg(feature = "tilemap-source-hydration")]
 pub use hydration::{TilemapSourceHydrationPlugin, TilemapSourceHydrationSet};
-use nara_asset::tilemap::TileRuleLookup;
+use nara_asset::tilemap::{LogicalTile, TilemapTerrainConfig};
+use terrain::VisualPlane;
 
 pub use nara_asset::tilemap::{
-    MAX_TILESET_SOURCE_BYTES, MAX_TILESET_TILES, TileAtlasLayout, TileAtlasRegion,
-    TileAutotileRule, TileDefinition, TileIndex, TileNeighborMatch, TileRect, TileRuleCandidate,
-    TileRuleNeighbors, TileSetAsset, TileSetAssetError, TileSetLoader, TileSetLoaderError,
-    TileSetMaps, TileTerrain, TileTerrainId, TilemapConsumer, TilemapDirtyRegion,
-    TilemapMutationLog, TilemapSyncRevisions,
+    MAX_TILESET_SOURCE_BYTES, MAX_TILESET_TILES, TerrainGroupMask, TileAtlasLayout,
+    TileAtlasRegion, TileAutoLayerDef, TileAutotileRule, TileDefinition, TileGridTopology,
+    TileIndex, TileNeighborMatch, TileRect, TileRotation, TileRuleCandidate, TileRuleNeighbors,
+    TileRuleSymmetry, TileSetAsset, TileSetAssetError, TileSetLoader, TileSetLoaderError,
+    TileSetMaps, TileTerrain, TileTerrainId, TileTransform, TilemapConsumer, TilemapDirtyRegion,
+    TilemapMutationLog, TilemapSnapshot, TilemapSyncRevisions,
 };
 
 pub use nara_render_data::{
@@ -80,6 +82,11 @@ impl TileCoord {
     #[must_use]
     pub const fn new(x: i32, y: i32) -> Self {
         Self { x, y }
+    }
+
+    #[must_use]
+    fn point(self) -> (i32, i32) {
+        (self.x, self.y)
     }
 
     #[must_use]
@@ -175,27 +182,14 @@ pub struct TileCell {
     pub rotation: TileRotation,
 }
 
-/// Counterclockwise orientation in the map plane, within the same cell footprint.
-#[derive(Debug, Default, Clone, Copy, PartialEq, Eq)]
-#[cfg_attr(feature = "serde", derive(serde::Serialize, serde::Deserialize))]
-pub enum TileRotation {
-    #[default]
-    None,
-    Ccw90,
-    Ccw180,
-    Ccw270,
-}
-
 impl TileCell {
     /// Decode the optional orientation plane without changing the cell footprint.
     #[must_use]
     pub fn from_authored(tile: TileIndex, (x, y, turns): (bool, bool, u8)) -> Self {
-        Self::new(tile).with_flip(x, y).with_rotation(match turns {
-            1 => TileRotation::Ccw90,
-            2 => TileRotation::Ccw180,
-            3 => TileRotation::Ccw270,
-            _ => TileRotation::None,
-        })
+        let transform = TileTransform::from_turns(x, y, turns);
+        Self::new(tile)
+            .with_flip(x, y)
+            .with_rotation(transform.rotation)
     }
 
     #[must_use]
@@ -519,13 +513,10 @@ pub struct Tilemap {
     /// `None` participates at world Y = 0 and keeps authored order with equal anchors.
     pub y_sort_anchor: Option<Vec2>,
     cells: BTreeMap<TileCoord, TileCell>,
-    terrains: BTreeMap<TileCoord, TileTerrainId>,
-    terrain_seed: u64,
-    terrain_rules: Option<Arc<TileRuleLookup<'static>>>,
+    planes: Vec<VisualPlane>,
     chunks: BTreeMap<TileChunkCoord, TileChunkState>,
     next_dirty_revision: u64,
     mutations: TilemapMutationLog,
-    definitions: Arc<[TileDefinition]>,
     #[cfg(any(feature = "sprite-render", feature = "tilemap-source-hydration"))]
     instance: Arc<()>,
 }
@@ -541,13 +532,10 @@ impl Clone for Tilemap {
             sort_key: self.sort_key,
             y_sort_anchor: self.y_sort_anchor,
             cells: self.cells.clone(),
-            terrains: self.terrains.clone(),
-            terrain_seed: self.terrain_seed,
-            terrain_rules: self.terrain_rules.clone(),
+            planes: self.planes.clone(),
             chunks: self.chunks.clone(),
             next_dirty_revision: self.next_dirty_revision,
             mutations: self.mutations.fork(),
-            definitions: Arc::clone(&self.definitions),
             #[cfg(any(feature = "sprite-render", feature = "tilemap-source-hydration"))]
             instance: Arc::new(()),
         }
@@ -563,10 +551,8 @@ impl PartialEq for Tilemap {
             && self.sort_key == other.sort_key
             && self.y_sort_anchor == other.y_sort_anchor
             && self.cells == other.cells
-            && self.definitions == other.definitions
-            && self.terrains == other.terrains
-            && self.terrain_seed == other.terrain_seed
-            && self.terrain_rules == other.terrain_rules
+            && self.planes == other.planes
+            && self.same_inputs(other)
             && self.next_dirty_revision == other.next_dirty_revision
             && self.dirty_chunks().eq(other.dirty_chunks())
     }
@@ -596,13 +582,11 @@ impl Tilemap {
             sort_key: 0,
             y_sort_anchor: None,
             cells: BTreeMap::new(),
-            terrains: BTreeMap::new(),
-            terrain_seed: 0,
-            terrain_rules: None,
+            planes: Vec::new(),
             chunks: BTreeMap::new(),
             next_dirty_revision: 1,
-            mutations: TilemapMutationLog::new(tile_size),
-            definitions: Arc::default(),
+            mutations: TilemapMutationLog::new(tile_size)
+                .with_restore_handler(Self::restore_visuals),
             #[cfg(any(feature = "sprite-render", feature = "tilemap-source-hydration"))]
             instance: Arc::new(()),
         }
@@ -730,19 +714,14 @@ impl Tilemap {
     /// Bind collision metadata for code-first maps, or refresh after a tileset reload.
     pub fn set_tile_definitions(&mut self, definitions: &[TileDefinition]) {
         let mut state = self.mutations.snapshot();
-        let resized = state.tile_size() != self.tile_size;
-        if !resized && &*self.definitions == definitions {
+        state.set_tile_size(self.tile_size);
+        if &*state.definitions == definitions {
             return;
         }
-        state.set_tile_size(self.tile_size);
-        for (&coord, cell) in &self.cells {
-            let id = cell.tile.raw() as usize;
-            let next = definitions.get(id).copied().unwrap_or_default();
-            if resized || self.definitions.get(id).copied().unwrap_or_default() != next {
-                state.record((coord.x, coord.y), next);
-            }
+        state.definitions = definitions.into();
+        for (&coord, &cell) in &self.cells {
+            Self::write_manual(&mut state, coord, Some(cell));
         }
-        self.definitions = definitions.into();
     }
 
     pub fn edit_cells(&mut self, edits: impl IntoIterator<Item = (TileCoord, Option<TileCell>)>) {
@@ -756,82 +735,95 @@ impl Tilemap {
 
     /// Writes a manual tile, replacing terrain ownership and refreshing its neighbors.
     pub fn set_cell(&mut self, coord: TileCoord, cell: TileCell) -> Option<TileCell> {
-        let previous = self.set_cell_value(coord, cell);
-        self.clear_terrain_ownership(coord);
+        self.edit_manual(coord, Some(cell))
+    }
+
+    /// Erases a logical tile and refreshes all visual anchors reading it.
+    pub fn remove_cell(&mut self, coord: TileCoord) -> Option<TileCell> {
+        self.edit_manual(coord, None)
+    }
+
+    fn edit_manual(&mut self, coord: TileCoord, cell: Option<TileCell>) -> Option<TileCell> {
+        let previous = self.get_cell(coord).copied();
+        let log = self.mutations.clone();
+        let mut state = log.snapshot();
+        let painted = state.terrain_at(coord.point()).is_some();
+        Self::write_manual(&mut state, coord, cell);
+        self.update_visual(&mut state, None, coord, cell);
+        if painted {
+            self.refresh_terrain_neighbors(&mut state, coord);
+        }
         previous
     }
 
-    fn set_cell_value(&mut self, coord: TileCoord, cell: TileCell) -> Option<TileCell> {
-        let previous = self.cells.insert(coord, cell);
-        if previous == Some(cell) {
-            return previous;
-        }
-        let tile = self
-            .definitions
-            .get(cell.tile.raw() as usize)
+    fn write_manual(state: &mut TilemapSnapshot, coord: TileCoord, cell: Option<TileCell>) {
+        let collision = cell
+            .and_then(|cell| state.definitions.get(cell.tile.raw() as usize))
             .copied()
             .unwrap_or_default();
-        self.mutations.record((coord.x, coord.y), tile);
-        let chunk = self.mark_dirty(coord.chunk());
-        chunk.cell_count += usize::from(previous.is_none());
-        previous
+        let input = cell.map(|cell| LogicalTile::Manual {
+            tile: cell.tile,
+            color: cell.color,
+            transform: TileTransform {
+                flip_h: cell.flip_x,
+                flip_v: cell.flip_y,
+                rotation: cell.rotation,
+            },
+        });
+        state.set_logical_cell(coord.point(), input, collision);
     }
 
-    /// Erases a tile and its terrain ownership, refreshing affected neighbors.
-    pub fn remove_cell(&mut self, coord: TileCoord) -> Option<TileCell> {
-        let previous = self.remove_cell_value(coord);
-        self.clear_terrain_ownership(coord);
-        previous
-    }
-
-    fn remove_cell_value(&mut self, coord: TileCoord) -> Option<TileCell> {
-        let previous = self.cells.remove(&coord);
-        if previous.is_some() {
-            self.mutations
-                .record((coord.x, coord.y), TileDefinition::default());
-            self.mark_dirty(coord.chunk()).cell_count -= 1;
-        }
-        previous
-    }
-
+    /// The manual cell or primary auto layer at this anchor. Use [Self::auto_cell]
+    /// to query a specific plane when multiple layers overlap.
     #[must_use]
     pub fn get_cell(&self, coord: TileCoord) -> Option<&TileCell> {
-        self.cells.get(&coord)
+        self.cells.get(&coord).or_else(|| self.auto_cell(0, coord))
     }
 
+    /// All drawable tiles, including coincident anchors on different layers.
     pub fn cells(&self) -> impl Iterator<Item = (TileCoord, &TileCell)> + '_ {
-        self.cells.iter().map(|(coord, cell)| (*coord, cell))
+        std::iter::once(&self.cells)
+            .chain(self.planes.iter().map(|p| &p.cells))
+            .flat_map(|cells| cells.iter().map(|(&coord, cell)| (coord, cell)))
     }
 
     #[cfg(feature = "sprite-render")]
     pub(crate) fn cells_in_chunk(
         &self,
         chunk: TileChunkCoord,
-    ) -> impl Iterator<Item = (TileCoord, TileCell)> + '_ {
+    ) -> impl Iterator<Item = (usize, TileGridTopology, TileCoord, TileCell)> + '_ {
         let origin = chunk
             .x
             .checked_mul(DEFAULT_CHUNK_SIZE)
             .zip(chunk.y.checked_mul(DEFAULT_CHUNK_SIZE));
-        origin.into_iter().flat_map(move |(x, y)| {
-            // The fixed chunk size divides the i32 domain, including the two end chunks.
-            let last = DEFAULT_CHUNK_SIZE - 1;
-            (x..=x + last)
-                .flat_map(move |x| {
-                    self.cells
-                        .range(TileCoord::new(x, y)..=TileCoord::new(x, y + last))
+        let manual = self.planes.partition_point(|p| p.def.z_order_offset < 0);
+        let planes = self
+            .planes
+            .iter()
+            .enumerate()
+            .map(move |(i, p)| (i + usize::from(i >= manual), p.def.topology, &p.cells));
+        std::iter::once((manual, TileGridTopology::Standard, &self.cells))
+            .chain(planes)
+            .flat_map(move |(rank, topology, cells)| {
+                origin.into_iter().flat_map(move |(x, y)| {
+                    let last = DEFAULT_CHUNK_SIZE - 1;
+                    (x..=x + last)
+                        .flat_map(move |x| {
+                            cells.range(TileCoord::new(x, y)..=TileCoord::new(x, y + last))
+                        })
+                        .map(move |(&coord, &cell)| (rank, topology, coord, cell))
                 })
-                .map(|(&coord, &cell)| (coord, cell))
-        })
+            })
     }
 
     #[must_use]
     pub fn cell_count(&self) -> usize {
-        self.cells.len()
+        self.cells.len() + self.planes.iter().map(|p| p.cells.len()).sum::<usize>()
     }
 
     #[must_use]
     pub fn is_empty(&self) -> bool {
-        self.cells.is_empty()
+        self.cell_count() == 0
     }
 
     pub fn dirty_chunks(&self) -> impl Iterator<Item = DirtyTileChunk> + '_ {

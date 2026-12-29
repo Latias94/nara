@@ -8,6 +8,8 @@ const MAX_PRIMITIVE_VERTICES: u64 = 262_144;
 #[derive(Debug, thiserror::Error)]
 #[non_exhaustive]
 pub enum GeometryGenError {
+    #[error(transparent)]
+    Geometry2d(#[from] nara_core::geom2d::Geom2dError),
     #[error("mesh builder requires nonempty static triangle geometry")]
     UnsupportedMesh,
     #[error("mesh builder exceeds the u32 vertex or index limit")]
@@ -44,9 +46,6 @@ pub enum GeometryGenError {
     GlbExport(#[from] nara_asset_formats::model::GlbExportError),
     #[error("mesh construction failed: {0}")]
     Mesh(#[from] nara_asset_formats::model::MeshAssetError),
-    #[cfg(feature = "mesh2d")]
-    #[error("2D mesh construction failed: {0}")]
-    Mesh2d(#[from] nara_render_data::mesh2d::Mesh2dError),
 }
 
 pub mod assembly;
@@ -56,6 +55,7 @@ pub mod primitives;
 mod procedural;
 pub mod profile;
 pub mod scatter;
+pub mod spline_terrain;
 mod stock;
 mod surfaces;
 pub mod sweep;
@@ -74,6 +74,10 @@ pub use primitives::{beam_between, cylinder_between, parametric_grid};
 pub use procedural::{extrude, lathe, tapered_tube_along_spline, tube_along_spline};
 pub use profile::Profile2d;
 pub use scatter::{ScatterFilter, SurfaceSample, scatter_on_surface};
+pub use spline_terrain::{
+    BuiltSplineTerrain2d, SplineTerrainBuildConfig, TerrainCornerStyle2d, TerrainEdgeSpec2d,
+    build_spline_terrain,
+};
 pub use stock::{capsule, cuboid, plane, sphere};
 pub use surfaces::{cone, cylinder, icosphere, quad, torus};
 pub use sweep::{

@@ -24,6 +24,8 @@ mod msaa_plan;
 #[cfg(feature = "sprites")]
 pub mod particles;
 #[cfg(feature = "sprites")]
+pub mod spline_terrain;
+#[cfg(feature = "sprites")]
 pub mod sprite;
 #[cfg(feature = "sprite-render")]
 pub mod sprite_render;
@@ -38,17 +40,20 @@ pub mod trail;
 pub use camera::{Camera, FLAT_VIEW_PLUGIN_ID, FlatViewPlugin, FlatViewSet, PreparedFlatViews};
 #[cfg(all(feature = "sprite-render", feature = "wgpu"))]
 pub use gpu::GpuParticlePlayback;
+#[cfg(all(feature = "wgpu", feature = "sprite-render"))]
+pub use lighting::{Gi2dBudget, Gi2dDiagnostics, Gi2dViewDiagnostics};
 pub use nara_render_data::{
     Aabb2d, BackBufferCopy2d, BackBufferSprite2d, Bone2d, CanvasBlendMode2d, CanvasGroup2d,
-    ClipMask2d, DirectionalLight2d, Emissive2d, FontAtlas2d, GlyphMetrics2d, GpuParticleEmitter2d,
-    GpuParticleSpawnShape2d, LightBlendMode2d, LightInfluence2d, LightMaskChannel2d,
-    LightOccluderOptions2d, LightReceiver2d, LightSurface2d, LightTransmittance2d, LightZRange2d,
-    LightingRaster2d, LightingSnap2d, LocalLightOptics2d, MAX_GPU_PARTICLES_PER_EMITTER_2D,
-    MeshSkin2d, Msaa2d, MultiMesh2d, MultiMesh2dInstance, MultiMesh2dInstances,
-    MultiMesh2dInstancesError, Pickable2d, PositionedGlyph2d, RenderLayers, SelfShadow2d,
-    Skeleton2d, SkeletonEntity2d, SkinWeight2d, SpriteMask2d, SpriteMaskMode, SpriteMaskReceiver2d,
-    Text2d, Text2dAlign, Text2dAnchor, Text2dDirection, TextLayout2d, TilemapOccluderSource2d,
-    Trail2d, layout_text_2d, layout_text_2d_with_fallbacks,
+    ClipMask2d, DirectionalLight2d, Emissive2d, FontAtlas2d, Gi2dFallbackReason,
+    Gi2dResolutionScale, Gi2dSettings, Gi2dSolver, Gi2dStatus, Gi2dViewStatus, GlyphMetrics2d,
+    GpuParticleEmitter2d, GpuParticleSpawnShape2d, LightBlendMode2d, LightInfluence2d,
+    LightMaskChannel2d, LightOccluderOptions2d, LightReceiver2d, LightSurface2d,
+    LightTransmittance2d, LightZRange2d, LightingRaster2d, LightingSnap2d, LocalLightOptics2d,
+    MAX_GPU_PARTICLES_PER_EMITTER_2D, MeshSkin2d, Msaa2d, MultiMesh2d, MultiMesh2dInstance,
+    MultiMesh2dInstances, MultiMesh2dInstancesError, Pickable2d, PositionedGlyph2d, RenderLayers,
+    SelfShadow2d, Skeleton2d, SkeletonEntity2d, SkinWeight2d, SpriteMask2d, SpriteMaskMode,
+    SpriteMaskReceiver2d, Text2d, Text2dAlign, Text2dAnchor, Text2dDirection, TextLayout2d,
+    TilemapOccluderSource2d, Trail2d, layout_text_2d, layout_text_2d_with_fallbacks,
 };
 #[cfg(feature = "sprite-render")]
 pub use trail::{Trail2dRamps, Trail2dState};
@@ -93,6 +98,12 @@ pub mod prelude {
         SkinWeight2d, SpriteMask2d, SpriteMaskMode, SpriteMaskReceiver2d, TilemapOccluderSource2d,
         Trail2d,
     };
+    #[cfg(all(feature = "wgpu", feature = "sprite-render"))]
+    pub use crate::{Gi2dBudget, Gi2dDiagnostics, Gi2dViewDiagnostics};
+    pub use crate::{
+        Gi2dFallbackReason, Gi2dResolutionScale, Gi2dSettings, Gi2dSolver, Gi2dStatus,
+        Gi2dViewStatus,
+    };
     #[cfg(feature = "sprite-render")]
     pub use crate::{
         Trail2dRamps, Trail2dState,
@@ -105,9 +116,9 @@ pub mod prelude {
     #[cfg(feature = "sprites")]
     pub use crate::{
         mesh2d::{
-            CacheStats, CachedPolygon2d, CachedPolyline2d, Mesh2d, Mesh2dAsset, Mesh2dError,
-            Mesh2dMaterialError, Mesh2dMaterialExtension, Mesh2dPlugin, Mesh2dSource, Mesh2dVertex,
-            PolylineJoin2d, PolylineStyle2d, WebGpuFallbackPolicy,
+            CacheStats, CachedPath2d, Mesh2d, Mesh2dAsset, Mesh2dError, Mesh2dMaterialError,
+            Mesh2dMaterialExtension, Mesh2dPlugin, Mesh2dSource, Mesh2dVertex, PathStyle2d,
+            VectorShape2d, VectorShapeError, WebGpuFallbackPolicy,
         },
         particles::{
             EmissionShape2d, Particle2dLimits, Particle2dPreview, Particle2dPreviewBudgetReport,
@@ -115,6 +126,7 @@ pub mod prelude {
             ParticleEmitter2d, ParticleEmitterConfig, ParticleEmitterState2d, ParticlePlugin,
             ParticleRange2d, ParticleSizeRamp2d, ParticleSizeStop2d, evaluate_particle2d_budget,
         },
+        spline_terrain::*,
         sprite::{NineSlice, Sprite, SpriteScaleMode},
     };
     #[cfg(feature = "image")]
@@ -158,6 +170,13 @@ where
 {
     use std::any::type_name;
 
+    #[cfg(all(feature = "wgpu", feature = "sprite-render"))]
+    if plugin == sprite_render::SPRITE_RENDER_PLUGIN_ID {
+        app.init_resource::<Gi2dStatus>()?
+            .init_resource::<Gi2dDiagnostics>()?
+            .init_resource::<Gi2dBudget>()?
+            .add_systems(nara_app::CoreStage::Extract, lighting::publish_gi)?;
+    }
     app.register_required_components::<T, R>(plugin)?;
     let world = app.world_mut()?;
     let component = world.register_component::<T>();

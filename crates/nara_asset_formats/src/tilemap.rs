@@ -19,13 +19,7 @@ mod source;
 #[cfg(feature = "authoring")]
 pub use source::validate_source_len;
 
-pub use rules::{
-    MAX_TILE_RULE_CANDIDATES, MAX_TILE_TERRAIN_NAME_BYTES, MAX_TILESET_RULES, MAX_TILESET_TERRAINS,
-    TILE_NEIGHBOR_OFFSETS, TileAutotileRule, TileNeighborMatch, TileRuleCandidate, TileRuleLookup,
-    TileRuleNeighbors, TileTerrain, TileTerrainId, cardinal_autotile_mask, cardinal_block_edits,
-    resolve_cardinal_block_cell, resolve_cardinal_block_grid,
-};
-
+pub use rules::*;
 /// Maximum UTF-8 byte length of a `.tileset.ron` document.
 pub const MAX_TILESET_SOURCE_BYTES: usize = 8 * 1024 * 1024;
 
@@ -227,6 +221,11 @@ impl TileSetMaps {
 
 /// An atlas and its tile definitions, with the image identified by its persistent UUID.
 #[derive(Debug, Clone, PartialEq)]
+#[cfg_attr(
+    feature = "authoring",
+    derive(serde::Serialize),
+    serde(rename = "TileSet")
+)]
 pub struct TileSetAsset {
     pub image: AssetId,
     /// Optional companion normal, specular-roughness, and lighting mask atlases.
@@ -238,6 +237,8 @@ pub struct TileSetAsset {
     pub tiles: Vec<TileDefinition>,
     /// Declaration order assigns each terrain its ID.
     pub terrains: Vec<TileTerrain>,
+    /// Empty selects a single standard layer with ID zero.
+    pub auto_layers: Vec<TileAutoLayerDef>,
     /// Higher priorities win. Rules of equal priority for a terrain keep declaration order.
     pub rules: Vec<TileAutotileRule>,
 }
@@ -308,3 +309,7 @@ fn validate_layout_and_count(
     }
     Ok(())
 }
+
+#[cfg(test)]
+#[path = "../tests/unit/tilemap_v2.rs"]
+mod tests;
