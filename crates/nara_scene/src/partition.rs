@@ -20,9 +20,9 @@ use crate::{
     SceneLoadState, SceneManager, SceneMember, ScenePreloadId, SceneUpdateSet,
     runtime::SceneRetryStamp,
     spatial::{
-        GlobalTransform, OriginExempt, SPATIAL_PLUGIN_ID, SpatialConsumerSet, SpatialRoots,
-        StreamingSource3d, StreamingVolume3d, StreamingVolumeShape3d, WorldOriginOffset3d,
-        WorldPartitionGrid, WorldPartitionGridSource, propagate_spatial,
+        GlobalTransform, SPATIAL_PLUGIN_ID, SpatialConsumerSet, SpatialRoots, StreamingSource3d,
+        StreamingVolume3d, StreamingVolumeShape3d, WorldOriginOffset3d, WorldPartitionGrid,
+        WorldPartitionGridSource, propagate_spatial,
     },
 };
 
@@ -31,7 +31,6 @@ mod index;
 mod ledger;
 
 use index::PartitionIndex;
-pub(crate) use ledger::extract_local_origin_pose;
 pub use ledger::{
     ActivePlacement, ChunkCoord2d, ChunkEntityPersistedState, ChunkEntityState,
     ChunkEntityStateSnapshot, ChunkLookup, ChunkStateSnapshot, MigratedInboundRecord,
@@ -40,6 +39,7 @@ pub use ledger::{
     PersistedEntityState, PersistentPlacement, PersistentWorldMember, ReconcileChunkReport,
     WorldPoint3d,
 };
+pub(crate) use ledger::{PlacementRestore, extract_local_origin_pose};
 
 /// Streams additive scenes using the scene manager and absolute 3D world distances.
 #[derive(Default)]
@@ -64,7 +64,7 @@ impl Plugin for WorldPartitionPlugin {
             .add_systems(
                 CoreStage::PostUpdate,
                 (
-                    (auto_migrate_tracked_entities, stream_chunks)
+                    (stream_chunks, auto_migrate_tracked_entities)
                         .chain()
                         .in_set(SpatialConsumerSet::StreamChunks),
                     maintain_residency.in_set(SpatialConsumerSet::MaintainResidency),
@@ -74,8 +74,8 @@ impl Plugin for WorldPartitionPlugin {
                 CoreStage::TaskUpdate,
                 (
                     propagate_spatial,
-                    auto_migrate_tracked_entities,
                     stream_chunks,
+                    auto_migrate_tracked_entities,
                     maintain_residency,
                 )
                     .chain()
@@ -97,7 +97,6 @@ enum ChunkPhase {
 }
 
 struct Chunk {
-    region: RegionId,
     phase: ChunkPhase,
     failures: u8,
 }
@@ -158,7 +157,7 @@ struct PartitionCache {
 #[derive(Default, Resource)]
 pub struct WorldPartitionState {
     accounting: accounting::Accounting,
-    chunks: BTreeMap<AssetId, Chunk>,
+    chunks: BTreeMap<RegionId, Chunk>,
     cache: PartitionCache,
     // PostUpdate and exact TaskUpdate use the same grid revisions, index, and demand.
     world_id: Option<WorldId>,
@@ -195,6 +194,7 @@ impl WorldPartitionState {
         }
         // Keep the tracked products until their leases are released by SceneManager.
         *self = Self {
+            accounting: self.accounting.reset_residency(),
             cache: std::mem::take(&mut self.cache),
             frame: self.frame,
             ..Default::default()
@@ -203,18 +203,12 @@ impl WorldPartitionState {
 
     #[must_use]
     pub fn instance(&self, scene: AssetId) -> Option<SceneInstanceId> {
-        match self.chunks.get(&scene)?.phase {
-            ChunkPhase::Activating(instance) => Some(instance),
-            _ => None,
-        }
+        self.instance_for_region(self.index.owner(scene))
     }
 
     #[must_use]
     pub fn instance_for_region(&self, region: RegionId) -> Option<SceneInstanceId> {
-        let chunk = self.chunks.get(&region.scene)?;
-        if chunk.region != region {
-            return None;
-        }
+        let chunk = self.chunks.get(&region)?;
         match chunk.phase {
             ChunkPhase::Activating(instance) => Some(instance),
             _ => None,
@@ -223,10 +217,12 @@ impl WorldPartitionState {
 
     #[must_use]
     pub fn region_of_instance(&self, instance: SceneInstanceId) -> Option<RegionId> {
-        self.chunks.values().find_map(|chunk| match chunk.phase {
-            ChunkPhase::Activating(active) if active == instance => Some(chunk.region),
-            _ => None,
-        })
+        self.chunks
+            .iter()
+            .find_map(|(&region, chunk)| match chunk.phase {
+                ChunkPhase::Activating(active) if active == instance => Some(region),
+                _ => None,
+            })
     }
 
     #[must_use]
@@ -243,18 +239,18 @@ impl WorldPartitionState {
             let ChunkPhase::Activating(instance) = chunk.phase else {
                 return None;
             };
-            Some((scene, instance))
+            Some((scene.scene, instance))
         })
     }
 
     /// Iterates active/activating `(region, instance)` pairs using the immutable 3D [`RegionId`]
     /// captured at enqueue time.
     pub fn resident_regions(&self) -> impl Iterator<Item = (RegionId, SceneInstanceId)> + '_ {
-        self.chunks.values().filter_map(|chunk| {
+        self.chunks.iter().filter_map(|(&region, chunk)| {
             let ChunkPhase::Activating(instance) = chunk.phase else {
                 return None;
             };
-            Some((chunk.region, instance))
+            Some((region, instance))
         })
     }
 
@@ -316,8 +312,8 @@ struct CachedDemand {
     radii: [u32; 2],
     volumes: Vec<(Entity, bool)>,
     pinned_volumes: BTreeSet<Entity>,
-    desired: BTreeMap<AssetId, Demand>,
-    ordered: Vec<(AssetId, Demand)>,
+    desired: BTreeMap<RegionId, Demand>,
+    ordered: Vec<(RegionId, Demand)>,
     residency_changed: bool,
     #[cfg(test)]
     visited_cells: usize,
@@ -328,7 +324,7 @@ impl CachedDemand {
         &mut self,
         grid: &WorldPartitionGrid,
         index: &PartitionIndex,
-        chunks: &BTreeMap<AssetId, Chunk>,
+        chunks: &BTreeMap<RegionId, Chunk>,
         volumes: &Volumes<'_, '_>,
         roots: &mut SpatialRoots,
     ) {
@@ -350,7 +346,8 @@ impl CachedDemand {
                         let Some(cell) = grid.cells.get(row) else {
                             return;
                         };
-                        if distance2 > load2 && !chunks.contains_key(&cell.scene) {
+                        let owner = index.owner(cell.scene);
+                        if distance2 > load2 && !chunks.contains_key(&owner) {
                             return;
                         }
                         let demand = Demand {
@@ -358,7 +355,7 @@ impl CachedDemand {
                             priority: cell.priority,
                             distance2,
                         };
-                        let best = self.desired.entry(cell.scene).or_insert(demand);
+                        let best = self.desired.entry(owner).or_insert(demand);
                         if demand.order(*best).is_lt() {
                             *best = demand;
                         }
@@ -383,7 +380,7 @@ impl CachedDemand {
                 pinned_volumes.insert(entity);
                 for &scene in &volume.scenes {
                     self.desired.insert(
-                        scene,
+                        index.owner(scene),
                         Demand {
                             pinned: true,
                             priority: 0,
@@ -517,7 +514,7 @@ fn stream_chunks(
     // Remember a preload even if its bytes arrived on the same frame as a teleport.
     if residency.is_some() {
         for &scene in chunks.keys() {
-            cache.revisions.entry(scene).or_default();
+            cache.revisions.entry(scene.scene).or_default();
         }
     }
     accounting.dirty |= !chunks.is_empty() && (server.is_changed() || asset_states.is_changed());
@@ -581,7 +578,7 @@ fn stream_chunks(
             activation_budget -= 1;
             accounting.dirty = true;
             preloads -= 1;
-            if let Ok(instance) = manager.add_partition_scene(preload, chunk.region) {
+            if let Ok(instance) = manager.add_partition_scene(preload, scene) {
                 chunk.phase = ChunkPhase::Activating(instance);
             } else {
                 chunk.back_off(frame, manager.take_failed_preload_inputs(preload));
@@ -603,10 +600,8 @@ fn stream_chunks(
             Entry::Vacant(entry) => {
                 preload_budget -= 1;
                 demand.residency_changed = true;
-                let region = RegionId::new(scene, index.coord_of(scene).unwrap_or([0, 0, 0]));
                 entry.insert(Chunk {
-                    region,
-                    phase: ChunkPhase::Preloading(manager.preload_scene(scene)),
+                    phase: ChunkPhase::Preloading(manager.preload_scene(scene.scene)),
                     failures: 0,
                 });
             }
@@ -618,8 +613,7 @@ fn stream_chunks(
                     if changed {
                         chunk.failures = 0;
                     }
-                    chunk.region = RegionId::new(scene, index.coord_of(scene).unwrap_or([0, 0, 0]));
-                    chunk.phase = ChunkPhase::Preloading(manager.preload_scene(scene));
+                    chunk.phase = ChunkPhase::Preloading(manager.preload_scene(scene.scene));
                 }
             }
         }
@@ -627,7 +621,10 @@ fn stream_chunks(
     accounting.dirty |= demand.residency_changed;
 }
 
-fn auto_migrate_tracked_entities(world: &mut World) {
+fn auto_migrate_tracked_entities(
+    world: &mut World,
+    roots: &mut nara_ecs::bevy_ecs::system::SystemState<SpatialRoots>,
+) {
     if !world.contains_resource::<SceneManager>()
         || !world.contains_resource::<WorldPartitionState>()
         || !world.contains_resource::<WorldPartitionGrid>()
@@ -649,12 +646,12 @@ fn auto_migrate_tracked_entities(world: &mut World) {
             &PartitionTrackedEntity,
             &GlobalTransform,
             Option<&SceneMember>,
-            Option<&OriginExempt>,
         )>();
+        let mut roots = roots.get(world).expect("spatial hierarchy query");
         query
             .iter(world)
-            .filter_map(|(entity, tracked, pose, member, exempt)| {
-                let pos = streaming_position(origin, pose.translation(), exempt.is_some());
+            .filter_map(|(entity, tracked, pose, member)| {
+                let pos = streaming_position(origin, pose.translation(), roots.is_exempt(entity));
                 pos.into_iter().all(f64::is_finite).then_some((
                     entity,
                     *tracked,
@@ -668,20 +665,6 @@ fn auto_migrate_tracked_entities(world: &mut World) {
         return;
     }
 
-    let grid = {
-        let mut sources = world.query::<(Entity, &WorldPartitionGridSource)>();
-        if let Some((_, source)) = sources.iter(world).min_by_key(|(id, _)| id.to_bits()) {
-            WorldPartitionGrid::from(source)
-        } else {
-            world.resource::<WorldPartitionGrid>().clone()
-        }
-    };
-    let cell_size =
-        (grid.cell_size.is_finite() && grid.cell_size > 0.0).then_some(f64::from(grid.cell_size));
-    if cell_size.is_none() && grid.cells.iter().all(|cell| cell.bounds.is_none()) {
-        return;
-    }
-
     for (entity, policy, pos, current_instance) in tracked {
         if let Some(inst) = current_instance
             && world.resource::<SceneManager>().state(inst) != Some(&SceneLoadState::Ready)
@@ -690,7 +673,7 @@ fn auto_migrate_tracked_entities(world: &mut World) {
         }
         let current_region =
             current_instance.and_then(|inst| world.resource::<SceneManager>().region(inst));
-        let target_region = resolve_region_at_position(&grid, cell_size, pos);
+        let target_region = world.resource::<WorldPartitionState>().index.region_at(pos);
         if target_region == current_region && current_instance.is_some() {
             continue;
         }
@@ -722,49 +705,6 @@ fn auto_migrate_tracked_entities(world: &mut World) {
     }
 }
 
-fn resolve_region_at_position(
-    grid: &WorldPartitionGrid,
-    cell_size: Option<f64>,
-    pos: [f64; 3],
-) -> Option<RegionId> {
-    let coord = cell_size.map(|size| {
-        [
-            (pos[0] / size).floor() as i32,
-            (pos[1] / size).floor() as i32,
-            (pos[2] / size).floor() as i32,
-        ]
-    });
-    let mut best: Option<(i32, bool, RegionId)> = None;
-    for cell in &grid.cells {
-        let (matches, has_bounds) = match cell.bounds {
-            Some(bounds) => {
-                let min = bounds.min();
-                let max = bounds.max();
-                ((0..3).all(|i| pos[i] >= min[i] && pos[i] <= max[i]), true)
-            }
-            None => (coord == Some(cell.coord), false),
-        };
-        if !matches {
-            continue;
-        }
-        let region = RegionId::new(cell.scene, cell.coord);
-        let better = match best {
-            None => true,
-            Some((best_priority, best_bounds, best_region)) => {
-                cell.priority > best_priority
-                    || (cell.priority == best_priority && has_bounds && !best_bounds)
-                    || (cell.priority == best_priority
-                        && has_bounds == best_bounds
-                        && region < best_region)
-            }
-        };
-        if better {
-            best = Some((cell.priority, has_bounds, region));
-        }
-    }
-    best.map(|(_, _, region)| region)
-}
-
 fn maintain_residency(
     world: &mut nara_ecs::World,
 ) -> Result<(), nara_ecs::bevy_ecs::error::BevyError> {
@@ -774,6 +714,7 @@ fn maintain_residency(
             cache,
             chunks,
             demand,
+            index,
             frame,
             ..
         } = &mut *state;
@@ -787,7 +728,7 @@ fn maintain_residency(
         let server = world.resource::<AssetServer>();
         let assets = world.resource::<Assets<SceneAsset>>();
         for &scene in chunks.keys() {
-            cache.revisions.entry(scene).or_default();
+            cache.revisions.entry(scene.scene).or_default();
         }
         cache.revisions.retain(|&scene, revision| {
             let key = AssetProductRef::primary(scene);
@@ -806,7 +747,7 @@ fn maintain_residency(
                     });
             };
             let current = assets.slot_revision(handle);
-            let desired = demand.desired.contains_key(&scene);
+            let desired = demand.desired.contains_key(&index.owner(scene));
             let pinned = desired || server.leases().is_leased(key);
             if pinned || *revision != Some(current) {
                 cache.tracker.touch(key, frame, asset.bytes().len(), pinned);

@@ -369,6 +369,9 @@ fn execute_metered(
             let premeasured = matches!(
                 &operation,
                 RuntimeOp::InvokeAction { .. }
+                    | RuntimeOp::WriteField { .. }
+                    | RuntimeOp::InsertComponent { .. }
+                    | RuntimeOp::RemoveComponent { .. }
                     | RuntimeOp::WriteTransforms { .. }
                     | RuntimeOp::WriteTransformsXy { .. }
             );
@@ -657,6 +660,7 @@ fn execute_operation(
             path,
             value,
         } => {
+            measure_written(measure)?;
             capabilities.write_field(world, resolve(world, target)?, &component, &path, value)?;
             #[cfg(feature = "serde")]
             live::record_field_write(world, target, component, path);
@@ -667,6 +671,7 @@ fn execute_operation(
             component,
             value,
         } => {
+            measure_confirmation(measure, RuntimeOpResult::Inserted)?;
             capabilities.insert_component(world, resolve(world, target)?, &component, value)?;
             #[cfg(feature = "serde")]
             live::record_field_write(world, target, component, ComponentFieldPath::empty());
@@ -674,6 +679,8 @@ fn execute_operation(
         }
         RuntimeOp::RemoveComponent { target, component } => {
             let entity = resolve(world, target)?;
+            // false is the longer JSON spelling. Both booleans use one Postcard byte.
+            measure_confirmation(measure, RuntimeOpResult::Removed(false))?;
             let removed = capabilities.remove_component(world, entity, &component)?;
             #[cfg(feature = "serde")]
             if removed {
@@ -737,7 +744,14 @@ fn execute_operation(
 fn measure_written(
     measure: &mut impl FnMut(Option<&RuntimeOpResult>) -> bool,
 ) -> Result<(), RuntimeBridgeError> {
-    measure(Some(&RuntimeOpResult::Written))
+    measure_confirmation(measure, RuntimeOpResult::Written)
+}
+
+fn measure_confirmation(
+    measure: &mut impl FnMut(Option<&RuntimeOpResult>) -> bool,
+    confirmation: RuntimeOpResult,
+) -> Result<(), RuntimeBridgeError> {
+    measure(Some(&confirmation))
         .then_some(())
         .ok_or(RuntimeBridgeError::ResponseBudgetExceeded)
 }

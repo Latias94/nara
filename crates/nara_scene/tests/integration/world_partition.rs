@@ -1202,9 +1202,10 @@ fn overlapping_partition_scenes_keep_separate_live_and_saved_entities() {
     });
     let world = app.world_mut().unwrap();
     let saved = world.resource::<PartitionChunkLedger>().snapshot();
-    let restored = PartitionChunkLedger::from_snapshot(
+    let restored = PartitionChunkLedger::try_from_snapshot(
         PartitionLedgerSnapshot::decode_bytes(&saved.encode_bytes().unwrap()).unwrap(),
-    );
+    )
+    .unwrap();
     assert_eq!(restored.snapshot(), saved);
     world.insert_resource(restored);
     world
@@ -1270,7 +1271,7 @@ fn backoff_releases_budget_for_the_next_eligible_scene() {
                 nara_asset::AssetVersion::ZERO,
             );
             row.disk_payload_bytes = 4;
-            row.owner_partitions = vec![scene];
+            row.owner_partitions = vec![nara_scene::RegionId::new(scene, [1, 0, 0])];
             row
         }),
     );
@@ -1281,7 +1282,7 @@ fn backoff_releases_budget_for_the_next_eligible_scene() {
             .streaming_budget_report()
             .entries[0]
             .owner_partitions,
-        [missing]
+        [nara_scene::RegionId::new(missing, [1, 0, 0])]
     );
     until(&mut app, |app| {
         let state = app.world().resource::<WorldPartitionState>();
@@ -1290,7 +1291,8 @@ fn backoff_releases_budget_for_the_next_eligible_scene() {
             !rows.is_empty(),
             "the failed request must hand off its reservation immediately"
         );
-        (rows[0].owner_partitions == [available]).then_some(())
+        (rows[0].owner_partitions == [nara_scene::RegionId::new(available, [1, 0, 0])])
+            .then_some(())
     });
     until(&mut app, |app| chunk_instance(app, available));
 }

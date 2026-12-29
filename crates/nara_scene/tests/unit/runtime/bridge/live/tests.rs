@@ -1596,3 +1596,93 @@ fn mixed_batch_with_non_field_op_marks_journal_incomplete_and_refuses_partial_re
     );
     assert_eq!(f.position(), 9.0);
 }
+
+#[test]
+fn runtime_only_write_only_atomic_journal_deduplicates_fields_and_bounds_bytes() {
+    #[derive(nara_ecs::Component, Schema)]
+    #[schema(crate = "nara_reflect", id = "probe.RuntimeOnly", version = 1)]
+    struct RuntimeOnly {
+        count: u32,
+    }
+    let mut f = Fixture::new(Default::default());
+    let path: ComponentFieldPath = "count".parse().unwrap();
+    f.app
+        .register_runtime_access::<RuntimeOnly>(RuntimeComponentPermissions::write_fields([
+            path.clone()
+        ]))
+        .unwrap();
+    let world = f.app.world_mut().unwrap();
+    let target = f.target;
+    let live = resolve(world, target).unwrap();
+    world.entity_mut(live).insert(RuntimeOnly { count: 0 });
+    let write = |v| FencedWrite {
+        operation: RuntimeOp::WriteField {
+            target,
+            component: ComponentTypeId::new(RuntimeOnly::COMPONENT_ID),
+            path: path.clone(),
+            value: ComponentValue::U64(v),
+        },
+        expected_value: None,
+        expected_field_version: None,
+    };
+    let mut last = None;
+    for i in 1..=10 {
+        let receipt = f.receipt(f.atomic(i, vec![write(2 * i - 1), write(2 * i)]));
+        assert_eq!(receipt.committed_prefix, 2);
+        last = Some(receipt.key);
+    }
+    let world = f.app.world_mut().unwrap();
+    let session = world.resource::<LiveSession>();
+    assert!(session.journal.len() < 10);
+    assert!(session.journal_bytes <= JOURNAL_BYTES);
+    assert_eq!(
+        session.journal_bytes,
+        session.journal.iter().map(|r| r.bytes).sum::<usize>()
+    );
+    let key = last.unwrap();
+    let result = revert_live_bridge_operation(
+        world,
+        f.stamp,
+        true,
+        OperationKey { op_id: 11, ..key },
+        key,
+        Default::default(),
+    )
+    .unwrap();
+    assert_eq!(result.reverted_fields, 1);
+    assert_eq!(world.get::<RuntimeOnly>(live).unwrap().count, 18);
+}
+
+#[test]
+fn confirmation_refusal_precedes_field_and_structural_writes() {
+    let mut f = Fixture::new(Default::default());
+    let target = f.target;
+    let component = ComponentTypeId::new(Transform::COMPONENT_ID);
+    let operations = [
+        f.write(9.0, None).operation,
+        RuntimeOp::RemoveComponent {
+            target,
+            component: component.clone(),
+        },
+        RuntimeOp::InsertComponent {
+            target,
+            component,
+            value: ComponentValue::Null,
+        },
+    ];
+    for operation in operations {
+        let result = execute_operation(
+            f.app.world_mut().unwrap(),
+            Default::default(),
+            operation,
+            &mut ResponseBudget(1024),
+            None,
+            &mut |_| false,
+        );
+        assert!(matches!(
+            result,
+            Err(RuntimeBridgeError::ResponseBudgetExceeded)
+        ));
+        assert_eq!(f.position(), 1.0);
+    }
+}

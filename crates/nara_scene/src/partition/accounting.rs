@@ -7,7 +7,7 @@ use nara_asset::{
     model::{Indices, MeshAsset, MorphDelta3d},
 };
 
-pub type PartitionId = AssetId;
+pub type PartitionId = RegionId;
 type Key = (AssetProductRef, AssetVersion);
 
 /// One product revision. Owners are potential consumers on input and live owners on output.
@@ -148,6 +148,21 @@ impl WorldPartitionState {
 }
 
 impl Accounting {
+    pub(super) fn reset_residency(&mut self) -> Self {
+        Self {
+            limits: self.limits,
+            generation: self.generation,
+            report: StreamingBudgetReport {
+                device_generation: self.generation,
+                ..Default::default()
+            },
+            catalog: std::mem::take(&mut self.catalog),
+            by_owner: std::mem::take(&mut self.by_owner),
+            dirty: true,
+            ..Default::default()
+        }
+    }
+
     /// Re-evaluate marginal costs even when the spatial demand is cached. Reservations
     /// include earlier admissions in this tick, with each shared revision charged once.
     pub(super) fn plan(
@@ -247,7 +262,7 @@ impl Accounting {
                 }
             } else {
                 // Before activation, follow required edges only. Weak links stay evictable.
-                let mut pending = vec![AssetProductRef::primary(scene)];
+                let mut pending = vec![AssetProductRef::primary(scene.scene)];
                 while let Some(product) = pending.pop() {
                     if owners.entry(product).or_default().insert(scene) {
                         pending.extend(
@@ -316,7 +331,7 @@ impl Accounting {
             if row
                 .owner_partitions
                 .iter()
-                .any(|&scene| row.product_ref != AssetProductRef::primary(scene))
+                .any(|&scene| row.product_ref != AssetProductRef::primary(scene.scene))
             {
                 live.insert(row.product_ref);
                 self.pins

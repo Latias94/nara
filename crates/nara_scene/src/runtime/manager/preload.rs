@@ -176,6 +176,9 @@ impl SceneManager {
     ) -> Result<SceneInstanceId, SceneError> {
         let (scene_id, mut request) = self.take_preloaded(preload)?;
         debug_assert_eq!(scene_id, region.scene);
+        if let Some(&existing) = self.region_instances.get(&region) {
+            return Ok(existing);
+        }
         let generation = self.next_region_generation(region);
         let instance = self.reserve_region_instance(scene_id, Some(region), generation);
         request.authored_world_space = true;
@@ -189,6 +192,9 @@ impl SceneManager {
     /// monotonic instance generation, participating in off-world budgeted preparation, pre-`Ready`
     /// ledger restoration, lifecycle events, and [`crate::SceneActivationGate`].
     pub fn load_region_scene(&mut self, region: nara_scene_data::RegionId) -> SceneInstanceId {
+        if let Some(&existing) = self.region_instances.get(&region) {
+            return existing;
+        }
         let generation = self.next_region_generation(region);
         let instance = self.reserve_region_instance(region.scene, Some(region), generation);
         self.pending.insert(
