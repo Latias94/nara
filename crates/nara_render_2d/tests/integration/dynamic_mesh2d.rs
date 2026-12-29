@@ -230,7 +230,7 @@ fn dynamic_mesh2d_gradient_matrix() {
                 let [u, v] = vertex.uv;
                 let (light, [r, g, b]) = gradient(u, v);
                 vertex.color = light;
-                vertex.dark_color = [r, g, b, (row % 2) as f32];
+                vertex.dark_color = [r, g, b, 0.];
             }
             mesh.extend_vertices(&vertices);
             mesh.extend_indices(&INDICES.map(|i| i + 4 * id));
@@ -522,5 +522,166 @@ fn dynamic_mesh2d_shared_ranges_deform_without_gpu_allocations() {
     let pixels = runner.readback_primary(&output).unwrap();
     assert!(pixels.iter().all(|&v| v == 0));
     drop(output);
+    runner.finish().unwrap();
+}
+
+#[test]
+#[ignore = "requires a native WGPU adapter"]
+fn dynamic_mesh2d_preserves_split_sprite_mask_cutoff() {
+    use nara_render_2d::material::AlphaMode;
+
+    let (mut app, target, _) = scene(Color::TRANSPARENT);
+    let world = app.world_mut().unwrap();
+    let mask = texture(world, &[[255, 0, 0, 64], [0, 255, 0, 192]]);
+    // Sub-order changes painter depth without changing the sprite batch key.
+    for sub_order in [-1., 1.] {
+        world.spawn((
+            Sprite::from_image(mask, Vec2::splat(200.))
+                .with_alpha_mode(AlphaMode::Mask { cutoff: 0.5 }),
+            Transform::from_xy(sub_order * 250., 0.),
+            RenderOrder2d {
+                sub_order,
+                ..Default::default()
+            },
+        ));
+    }
+    let tex = texture(world, &[TEXEL]);
+    world.spawn(middle(tex, Blend::Normal, None, false));
+    let mut runner = start(app, target);
+    let output = runner.step(STEP).unwrap();
+    let pixels = runner.readback_primary(&output).unwrap();
+    check(
+        &pixels,
+        400,
+        240,
+        composite(Blend::Normal, middle_source(1.), [0.; 4]),
+    );
+    assert_eq!(pixel(&pixels, 90, 240), [0; 4]);
+    assert_eq!(pixel(&pixels, 210, 240), [0, 255, 0, 255]);
+    for x in 50..250 {
+        assert_eq!(
+            pixel(&pixels, x, 240),
+            pixel(&pixels, x + 500, 240),
+            "x={x}"
+        );
+    }
+    runner.finish().unwrap();
+}
+
+#[test]
+#[ignore = "requires a native WGPU adapter"]
+fn dynamic_mesh2d_rejects_partial_pool_under_sprite_pressure() {
+    use nara_render_core::gpu::{RenderMemoryBudget, WgpuRenderError, poll_gpu};
+    use nara_render_host::OffscreenRunnerError;
+
+    let (mut app, target, _) = scene(Color::TRANSPARENT);
+    let world = app.world_mut().unwrap();
+    world.insert_resource(RenderMemoryBudget {
+        frame_ring_max_slots: Some(3),
+        ..RenderMemoryBudget::for_target()
+    });
+    let tex = texture(world, &[TEXEL]);
+    let sprite_id = world.spawn(sprite(A)).id();
+    world.spawn(middle(tex, Blend::Normal, None, false));
+    let mut runner = start(app, target);
+    let error = runner
+        .step(STEP)
+        .err()
+        .expect("sprite must occupy a pooled slot");
+    assert!(
+        matches!(
+            error,
+            OffscreenRunnerError::Gpu(WgpuRenderError::Capacity(_))
+        ),
+        "{error:?}"
+    );
+    // Only the sprite's 56-byte instance (one rounded staging/destination pair)
+    // may be retained. The failed frame retires that upload asynchronously.
+    assert_eq!(
+        runner.renderer().vram_ledger().frame_ring.value(),
+        Some(&128)
+    );
+    poll_gpu(runner.renderer().context(), None, Duration::from_secs(20)).unwrap();
+    // The same three slots suffice for the mesh alone after retirement.
+    edit(&mut runner, |world| {
+        world.entity_mut(sprite_id).insert(Visibility::Hidden);
+    });
+    runner.step(STEP).unwrap();
+    let output = runner.step(STEP).unwrap();
+    assert_eq!(output.report.work.created_buffer_calls, 0);
+    assert_eq!(output.report.work.issued_buffer_write_calls, 3);
+    assert_eq!(output.report.work.total_uploaded_bytes, 4 * 48 + 6 * 4 + 64);
+    let pixels = runner.readback_primary(&output).unwrap();
+    check(
+        &pixels,
+        400,
+        240,
+        composite(Blend::Normal, middle_source(1.), [0.; 4]),
+    );
+    runner.finish().unwrap();
+}
+
+fn single_quad(draw: DynamicDraw2d, dark: Rgba) -> DynamicMesh2d {
+    let mut mesh = DynamicMesh2d::default();
+    let mut vertices = quad([0.; 2], [200.; 2], [1.; 4]);
+    for vertex in &mut vertices {
+        vertex.dark_color = dark;
+    }
+    mesh.begin_write();
+    mesh.extend_vertices(&vertices);
+    mesh.extend_indices(&INDICES);
+    mesh.push_draw(draw);
+    mesh.finish_write().unwrap();
+    mesh
+}
+
+#[test]
+#[ignore = "requires a native WGPU adapter"]
+fn dynamic_mesh2d_matches_sprite_sampling_translucent_render_target() {
+    use nara_render_core::RenderImageTargets;
+
+    let (mut app, target, _) = scene(Color::TRANSPARENT);
+    let source = RenderImagePacket::new(RenderImage2d::allocate_handle().unwrap(), target.extent())
+        .unwrap()
+        .with_post_process_mode(PostProcessMode::Disabled);
+    let world = app.world_mut().unwrap();
+    world.resource_mut::<RenderImageTargets>().insert(source);
+    world.spawn(
+        Camera::default()
+            .with_target(RenderTarget::Image(source.image()))
+            .with_render_layers(RenderLayers::layer(1))
+            .with_clear_color(Color::rgba(1., 0.5, 0.25, 0.5)),
+    );
+    world.spawn((
+        Sprite::from_image(source.image(), Vec2::splat(200.)),
+        Transform::from_xy(-150., 0.),
+    ));
+    world.spawn((
+        single_quad(DynamicDraw2d::new(source.image(), 0, 6), [0.; 4]),
+        Transform::from_xy(150., 0.),
+    ));
+    let mut runner = start(app, target);
+    let output = runner.step(STEP).unwrap();
+    let pixels = runner.readback_primary(&output).unwrap();
+    check(&pixels, 250, 240, [0.5, 0.25, 0.125, 0.5]);
+    assert_eq!(pixel(&pixels, 550, 240), pixel(&pixels, 250, 240));
+    runner.finish().unwrap();
+}
+
+#[test]
+#[ignore = "requires a native WGPU adapter"]
+fn dynamic_mesh2d_transparent_pma_has_no_dark_tint() {
+    let (mut app, target, _) = scene(Color::TRANSPARENT);
+    let world = app.world_mut().unwrap();
+    let tex = texture(world, &[[0; 4], [255; 4]]);
+    let mut draw = DynamicDraw2d::new(tex, 0, 6);
+    draw.two_color = true;
+    draw.alpha_encoding = Encoding::Premultiplied;
+    world.spawn(single_quad(draw, [1., 0.5, 0.25, 0.]));
+    let mut runner = start(app, target);
+    let output = runner.step(STEP).unwrap();
+    let pixels = runner.readback_primary(&output).unwrap();
+    assert_eq!(pixel(&pixels, 340, 240), [0; 4]);
+    assert_eq!(pixel(&pixels, 460, 240), [255; 4]);
     runner.finish().unwrap();
 }

@@ -145,7 +145,7 @@ fn vs_main(
 fn nara_material_color(input: VertexOutput, replace_coverage: bool) -> vec4f {
     let texel = textureSample(sprite_texture, sprite_sampler, input.uv);
     // Complement in the texture's encoding, then apply each coverage exactly once.
-    let complement = mix(1.0, texel.a, input.dark_color.a) - texel.rgb;
+    let complement = select(1.0, texel.a, nara_premultiplied_texture) - texel.rgb;
     let tinted = texel.rgb * input.color.rgb + complement * input.dark_color.rgb;
     let alpha = texel.a * input.color.a;
     return vec4f(tinted * select(alpha, input.color.a, nara_premultiplied_texture), alpha);

@@ -227,6 +227,10 @@ fn draw_run(
                 pass.set_vertex_buffer(slot, buffer.slice(offset..offset + bytes));
                 bound_cutoff = Some((slot, offset));
             }
+        } else {
+            // Dynamic instances overwrite the quad cutoff at slot 1. Only cache
+            // a cutoff across draws that actually bind the same stream.
+            bound_cutoff = None;
         }
         match &draw.geometry {
             DrawGeometry::MultiMesh(buffer) => {
