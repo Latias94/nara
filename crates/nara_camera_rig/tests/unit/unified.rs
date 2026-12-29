@@ -954,3 +954,6 @@ fn confined_shake(scale: Vec3) -> (Vec3, Vec3) {
         (*world_from_camera * *shake).w_axis.truncate(),
     )
 }
+
+#[path = "rollback.rs"]
+mod rollback;

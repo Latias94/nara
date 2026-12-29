@@ -73,6 +73,7 @@ fn starter_uses_the_checkout_winit_patch_and_a_code_first_manifest() {
         );
     }
     assert!(project.join("src/bin/nara_schema.rs").is_file());
+    assert!(project.join("src/gameplay.rs").is_file());
     assert!(!project.join("src/source.rs").exists());
     let main = fs::read_to_string(project.join("src/main.rs")).unwrap();
     assert!(main.contains("open_web_scene_archive().await?"));
@@ -377,6 +378,7 @@ fn starter_3d_uses_the_checkout_winit_patch_and_a_code_first_manifest() {
         assert!(main.contains(expected), "missing {expected}");
     }
     assert!(project.join("src/editor_play.rs").is_file());
+    assert!(project.join("src/gameplay.rs").is_file());
     let cook = &cargo["target"]["cfg(any(target_os = \"linux\", target_os = \"macos\", windows))"]
         ["dependencies"]["nara_cook"];
     assert!(

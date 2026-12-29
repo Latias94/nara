@@ -15,6 +15,7 @@ pub struct CameraCutReader<'w, 's> {
     cursor: Local<'s, MessageCursor<TimelineCameraCutEvent>>,
     fixed_messages: Option<Res<'w, Messages<FixedMessage<TimelineCameraCutEvent>>>>,
     fixed_cursor: Local<'s, MessageCursor<FixedMessage<TimelineCameraCutEvent>>>,
+    time: Res<'w, nara_app::FixedTime>,
     members: Query<'w, 's, &'static SceneMember>,
 }
 
@@ -32,22 +33,13 @@ impl CameraCutReader<'_, '_> {
     pub fn for_each<'a, const FIXED: bool>(&'a mut self, mut handle: impl FnMut(CameraCut<'a>)) {
         let members = &self.members;
         let mut accept = |event: &'a TimelineCameraCutEvent| {
-            let target = if let Some(entity) = event.camera {
-                CameraCutTarget::Entity(entity)
-            } else {
-                match &event.marker.camera {
-                    TimelineTarget::SelfEntity => CameraCutTarget::Entity(event.entity),
-                    TimelineTarget::Named(name) => CameraCutTarget::Named(
-                        Cow::Borrowed(name.as_str()),
-                        members.get(event.entity).ok().copied(),
-                    ),
-                    TimelineTarget::EntityUuid(_) => return,
-                }
-            };
-            handle(CameraCut {
-                target,
-                duration: event.marker.blend_secs,
-            });
+            if let Some(cut) = CameraCut::from_event(
+                event,
+                members.get(event.entity).ok().copied(),
+                FIXED.then(|| self.time.tick()),
+            ) {
+                handle(cut);
+            }
         };
         if FIXED {
             if let Some(messages) = &self.fixed_messages {
@@ -67,10 +59,12 @@ impl CameraCutReader<'_, '_> {
     }
 }
 
-#[derive(Clone, Debug)]
+#[derive(Clone, Debug, PartialEq)]
 pub struct CameraCut<'a> {
     target: CameraCutTarget<'a>,
     duration: f32,
+    pub(crate) tick: Option<u64>,
+    pub(crate) occurrence: Option<nara_animation::timeline::TimelineOccurrence>,
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -80,6 +74,30 @@ enum CameraCutTarget<'a> {
 }
 
 impl CameraCut<'_> {
+    pub(crate) fn from_event(
+        event: &TimelineCameraCutEvent,
+        member: Option<SceneMember>,
+        tick: Option<u64>,
+    ) -> Option<CameraCut<'_>> {
+        let target = if let Some(entity) = event.camera {
+            CameraCutTarget::Entity(entity)
+        } else {
+            match &event.marker.camera {
+                TimelineTarget::SelfEntity => CameraCutTarget::Entity(event.entity),
+                TimelineTarget::Named(name) => {
+                    CameraCutTarget::Named(Cow::Borrowed(name.as_str()), member)
+                }
+                TimelineTarget::EntityUuid(_) => return None,
+            }
+        };
+        Some(CameraCut {
+            target,
+            duration: event.marker.blend_secs,
+            tick,
+            occurrence: None,
+        })
+    }
+
     pub(crate) fn into_owned(self) -> CameraCut<'static> {
         CameraCut {
             target: match self.target {
@@ -89,6 +107,8 @@ impl CameraCut<'_> {
                 }
             },
             duration: self.duration,
+            tick: self.tick,
+            occurrence: self.occurrence,
         }
     }
 

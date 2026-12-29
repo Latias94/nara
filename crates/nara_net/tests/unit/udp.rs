@@ -360,7 +360,10 @@ fn stalled_peer_keeps_pending_delivery_without_starving_healthy_peer() {
         frame: BeforeFrame(2),
     };
     let mut chunks = s.chunks(slow.remote, anchor, &snapshot).unwrap().peekable();
-    assert!(s.send_next_chunk(slow.remote, &mut chunks).unwrap());
+    assert_eq!(
+        s.send_next_chunk(slow.remote, &mut chunks),
+        Ok(BulkSendStatus::Sent)
+    );
     let pending = chunks.peek().unwrap().clone();
     assert_eq!(
         s.send_next_chunk(slow.remote, &mut chunks),
@@ -412,8 +415,14 @@ fn stalled_peer_keeps_pending_delivery_without_starving_healthy_peer() {
     for packet in slow.client.driver.drain_outbound() {
         s.driver.receive_datagram(slow.addr, &packet.payload, START);
     }
-    assert!(s.send_next_chunk(slow.remote, &mut chunks).unwrap());
-    assert!(!s.send_next_chunk(slow.remote, &mut chunks).unwrap());
+    assert_eq!(
+        s.send_next_chunk(slow.remote, &mut chunks),
+        Ok(BulkSendStatus::Completed)
+    );
+    assert_eq!(
+        s.send_next_chunk(slow.remote, &mut chunks),
+        Ok(BulkSendStatus::UnknownTransfer)
+    );
     slow.client
         .disconnect(slow.local(), DisconnectReason::LocalClose(0));
     assert_eq!(slow.client.bulk_in_flight_bytes(None), 0);

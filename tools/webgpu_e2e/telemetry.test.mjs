@@ -820,3 +820,50 @@ test("Wave 11 rejects frozen 2D particles even with a moving ribbon and visible 
   const visible = wave11Pixels();
   assert.throws(() => verifyWave11Pixels({ ...visible, particleMotion: visible.rebase }), /Missing visible 2D particle motion/);
 });
+
+test("DW5 counts partial progress once and splits audible PCM across 1920 underrun frames", async () => {
+  const source = await readFile(new URL("../../crates/nara_audio/src/backend/worklet.js", import.meta.url), "utf8");
+  for (const gap of [0, 1920]) {
+    let sink, Processor;
+    class MessagePort {
+      addEventListener(_, callback) { this.receive = (data) => callback({ data }); }
+      postMessage(message, transfer) { sink.port.onmessage({ data: structuredClone(message, { transfer }) }); }
+    }
+    class AudioWorkletNode {
+      port = new MessagePort();
+      context = { sampleRate: 48000 };
+      addEventListener() {}
+    }
+    const sandbox = { addEventListener() {}, AudioWorkletNode, MessagePort, Float32Array };
+    runInNewContext("(" + installTelemetry.toString() + ")('dw5_wt')", sandbox);
+    const { audio } = sandbox.__nara_e2e.state;
+    const { port } = new sandbox.AudioWorkletNode({}, "nara-pcm-sink");
+    class AudioWorkletProcessor {
+      port = { postMessage: (message, transfer) => port.receive(structuredClone(message, { transfer })) };
+    }
+    runInNewContext(source, { Float32Array, AudioWorkletProcessor,
+      registerProcessor(_, implementation) { Processor = implementation; } });
+    sink = new Processor({ processorOptions: [2, 2048, 0] });
+    const submit = (sequence, offset) => {
+      const pcm = new Float32Array(2048).fill(0.5);
+      port.postMessage([sequence, pcm, offset], [pcm.buffer]);
+    };
+    const render = (frames) => {
+      for (let i = 0; i < frames; i += 128) sink.process([], [[new Float32Array(128), new Float32Array(128)]]);
+    };
+    submit(0, 128);
+    render(256);
+    assert.equal(audio.audibleFrames, 256);
+    render(640);
+    assert.equal(audio.audibleFrames, 896);
+    render(gap);
+    submit(1, 0);
+    render(1024);
+    assert.equal(audio.underrunFrames, gap);
+    assert.equal(audio.outputFrames, 1920 + gap);
+    assert.equal(audio.audibleFrames, 1920);
+    assert.equal(audio.bursts, gap ? 2 : 1);
+    assert.equal(audio.audibleChunks, 2);
+    assert.equal(sandbox.__nara_e2e.state.errors.length, 0);
+  }
+});

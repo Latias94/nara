@@ -8,6 +8,12 @@ assets while `nara run --source --trusted` runs. The `hot-reload` feature enable
 The beacon and floor use glTF meshes with embedded materials, lit by the authored scene lights.
 Keep each `.meta` file with its asset when moving or renaming it.
 
+Move with **WASD** or the **arrow keys** across the floor (W moves toward negative Z).
+Press **R** to restore the starting position and orientation. Spin resumes on the next tick.
+See `src/gameplay.rs` for the action bindings and fixed-step movement. Run `cargo test` to
+replay a short input sequence twice without opening a window. Editor Play verifies the tick,
+current and starting transforms, and spin rate during replay.
+
 Editor Play uses the current scene snapshot. The development game receives
 `--editor-play <snapshot.scene.ron>` and mounts it as the entry scene, using project assets and
 prefabs. When running from outside the project, set `NARA_PROJECT_ROOT` to the directory that

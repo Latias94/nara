@@ -871,7 +871,7 @@ fn baseline_reconciles_even_when_both_worlds_start_at_generation_zero() {
 #[test]
 fn arena_cached_cut_survives_prediction_and_resumes_with_verified_watermark() {
     use crate::{
-        drivers::FramedEndpoint,
+        drivers::{BulkSendStatus, FramedEndpoint},
         input::NaraInputPredictor,
         rollback::{RollbackFrameBudget, contract_tests::portable_for},
     };
@@ -928,8 +928,11 @@ fn arena_cached_cut_survives_prediction_and_resumes_with_verified_watermark() {
     let mut snapshot = None;
     for _ in 0..100 {
         let mut tick = budget.begin(now);
-        assert!(host.send_bulk_paced(&mut tick, || now, id, 7).unwrap());
-        assert!(!host.send_bulk_paced(&mut tick, || now, id, 7).unwrap());
+        let status = host.send_bulk_paced(&mut tick, || now, id, 7).unwrap();
+        assert_eq!(
+            host.send_bulk_paced(&mut tick, || now, id, 7),
+            Ok(BulkSendStatus::Deferred)
+        );
         assert_eq!(tick.metrics().bulk_chunks, 1);
         host.flush(now);
         let poll = peer.poll(now, Default::default());
@@ -946,7 +949,10 @@ fn arena_cached_cut_survives_prediction_and_resumes_with_verified_watermark() {
             .receive_bulk_paced(&mut budget.begin(now), || now, &mut pending)
             .unwrap();
         if snapshot.is_some() {
+            assert_eq!(status, BulkSendStatus::Completed);
             break;
+        } else {
+            assert_eq!(status, BulkSendStatus::Sent);
         }
     }
     let mut snapshot = snapshot.unwrap();
@@ -963,12 +969,90 @@ fn arena_cached_cut_survives_prediction_and_resumes_with_verified_watermark() {
     assert_eq!(peer.resume_bulk(&snapshot, &policy).unwrap(), frame);
     assert_eq!(host.bulk_reservations(id), (0, 0));
     host.queue_cached_checkpoint(id, 8).unwrap();
+    let deadline = Timestamp(crate::drivers::BulkTransferLimits::default().timeout_micros);
+    host.poll(deadline, Default::default());
+    assert_eq!(host.bulk_reservations(id), (0, 0));
+    let mut tick = budget.begin(deadline);
+    assert_eq!(
+        host.send_bulk_paced(&mut tick, || deadline, id, 8),
+        Ok(BulkSendStatus::Expired)
+    );
+    assert_eq!(
+        host.send_bulk_chunk(id, 8),
+        Ok(BulkSendStatus::UnknownTransfer)
+    );
+    assert_eq!(tick.metrics().bulk_chunks, 0);
+    host.queue_cached_checkpoint(id, 9).unwrap();
     host.disconnect(id, DisconnectReason::LocalClose(0));
     assert_eq!(host.bulk_reservations(id), (0, 0));
-    assert!(host.queue_cached_checkpoint(id, 9).is_err());
-    peer.poll(now, Default::default());
+    assert!(host.queue_cached_checkpoint(id, 10).is_err());
+    peer.poll(deadline, Default::default());
     assert!(peer.resume_bulk(&snapshot, &policy).is_err());
 }
+#[test]
+fn waiting_across_display_frames_consumes_each_edge_once() {
+    use crate::rollback::RollbackFrameBudget;
+    let server = memory();
+    let client = server.connect_local_client(vec![]);
+    let id = client.session_id();
+    let m = crate::schema::manifest::fixture();
+    let mut host = ArenaHost::new(
+        Sim::default(),
+        client,
+        RepeatLastInputPredictor,
+        0,
+        config(),
+        m.clone(),
+        1200,
+    )
+    .unwrap();
+    let mut remote = ArenaHost::new(
+        Sim::default(),
+        server,
+        RepeatLastInputPredictor,
+        0,
+        RollbackConfig {
+            local_player: 1,
+            ..config()
+        },
+        m.clone(),
+        1200,
+    )
+    .unwrap();
+    let now = Timestamp::ZERO;
+    remote.poll(now, Default::default());
+    host.poll(now, Default::default());
+    host.bind_peer_player(id, 1, &m).unwrap();
+    remote.bind_peer_player(id, 0, &m).unwrap();
+    for _ in 0..config().max_prediction {
+        host.advance(0, now).unwrap();
+    }
+    let mut edges = [1, 2, 4, 8, 16, 32].into_iter();
+    let budget = RollbackFrameBudget::default();
+    let frozen = host.session().current_frame();
+    for _ in 0..3 {
+        assert_eq!(
+            host.advance_paced(&mut budget.begin(now), || now, || edges.next().unwrap())
+                .unwrap(),
+            Some(AdvanceOutcome::WaitingForInputs)
+        );
+        assert_eq!(edges.len(), 5);
+        assert_eq!(host.session().current_frame(), frozen);
+    }
+    for _ in 0..2 {
+        remote.advance(0, now).unwrap();
+    }
+    remote.flush(now);
+    host.poll(now, Default::default());
+    for (remaining, total) in [(5, 1), (4, 3)] {
+        host.advance_paced(&mut budget.begin(now), || now, || edges.next().unwrap())
+            .unwrap()
+            .unwrap();
+        assert_eq!(edges.len(), remaining);
+        assert_eq!(host.simulation().unwrap().value, total);
+    }
+}
+
 #[test]
 fn waiting_frame_keeps_bounded_network_progress_without_retrying_inputs() {
     use crate::rollback::RollbackFrameBudget;
