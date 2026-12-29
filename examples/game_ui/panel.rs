@@ -399,14 +399,34 @@ pub(super) fn prompts(
     id: Res<MenuDocument>,
     maps: Res<ActionMaps>,
     active: Res<ActiveInputDevice>,
+    #[cfg(all(
+        feature = "gamepad",
+        any(
+            windows,
+            target_os = "linux",
+            target_os = "macos",
+            all(target_arch = "wasm32", target_os = "unknown")
+        )
+    ))]
     gamepads: Option<Res<GamepadDevices>>,
     seat: Res<UiInputSeat>,
     mut panel: ResMut<Panel>,
 ) -> SystemResult {
-    let mut resolver = PromptResolver::new(&maps, &active);
-    if let Some(devices) = gamepads.as_deref() {
-        resolver = resolver.with_gamepads(devices);
-    }
+    let resolver = PromptResolver::new(&maps, &active);
+    #[cfg(all(
+        feature = "gamepad",
+        any(
+            windows,
+            target_os = "linux",
+            target_os = "macos",
+            all(target_arch = "wasm32", target_os = "unknown")
+        )
+    ))]
+    let resolver = if let Some(devices) = gamepads.as_deref() {
+        resolver.with_gamepads(devices)
+    } else {
+        resolver
+    };
     let resolved_family = resolver.family(seat.0);
     let family = match resolved_family {
         PromptFamily::KeyboardMouse

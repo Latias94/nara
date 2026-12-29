@@ -10,7 +10,24 @@ pub mod pipelined;
 mod startup;
 pub use startup::{StartupPhase, StartupProgress};
 
-#[cfg(all(feature = "wgpu", not(target_family = "wasm")))]
+#[cfg(all(
+    not(target_family = "wasm"),
+    any(
+        feature = "offscreen-runtime",
+        all(
+            feature = "winit",
+            any(
+                target_os = "windows",
+                target_os = "macos",
+                target_os = "linux",
+                target_os = "freebsd",
+                target_os = "dragonfly",
+                target_os = "netbsd",
+                target_os = "openbsd"
+            )
+        )
+    )
+))]
 pub(crate) fn default_pipeline_cache_config(
     app_key: Option<&str>,
     tag: &str,
@@ -91,7 +108,24 @@ mod test_support {
     pub(crate) mod gpu;
 }
 
-#[cfg(all(feature = "wgpu", not(target_family = "wasm")))]
+#[cfg(all(
+    not(target_family = "wasm"),
+    any(
+        feature = "offscreen-runtime",
+        all(
+            feature = "winit",
+            any(
+                target_os = "windows",
+                target_os = "macos",
+                target_os = "linux",
+                target_os = "freebsd",
+                target_os = "dragonfly",
+                target_os = "netbsd",
+                target_os = "openbsd"
+            )
+        )
+    )
+))]
 fn include_pass_shaders(
     config: &mut nara_render_core::gpu::PipelineCacheConfig,
     passes: &nara_render_core::gpu::RenderPassRegistry,
