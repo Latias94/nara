@@ -164,7 +164,7 @@ impl ShotOrigins3d<'_, '_> {
 impl CameraBrain {
     pub(crate) fn bind_camera(&mut self, camera: &Camera, incarnation: u64) {
         if self.state.incarnation.is_some_and(|old| old != incarnation) {
-            self.state = Default::default();
+            self.unbind_camera();
         }
         self.select_kind(if camera.flat().is_some() {
             ShotKind::Flat2d
@@ -175,10 +175,11 @@ impl CameraBrain {
     }
     pub(crate) fn unbind_camera(&mut self) {
         self.state = Default::default();
+        self.presented = Default::default();
     }
     fn select_kind(&mut self, kind: ShotKind) {
         if self.state.kind.is_some_and(|k| k != kind) {
-            self.state = Default::default()
+            self.unbind_camera();
         }
         self.state.kind = Some(kind);
     }
@@ -189,6 +190,25 @@ impl CameraBrain {
             delta
         }
     }
+    // Replaying across the start of a fixed blend reconstructs its origin at
+    // elapsed zero. Resume the same displayed transition without leaking host
+    // time into fixed sampling. A changed tick, destination or curve starts fresh.
+    pub(crate) fn presentation_delta(&mut self, delta: f64) -> f64 {
+        let Some(id) = self.state.fixed_blend else {
+            self.presented.blend = None;
+            return delta;
+        };
+        let Some(blend) = self.transition() else {
+            return delta;
+        };
+        let delta = match self.presented.blend {
+            Some((last, elapsed)) if last == id && blend.elapsed == 0. => delta.max(elapsed),
+            _ => delta,
+        };
+        self.presented.blend = Some((id, (blend.elapsed + delta).min(blend.duration)));
+        delta
+    }
+
     pub(crate) fn select_shot(
         &mut self,
         shots: &Candidates,
@@ -210,6 +230,7 @@ impl CameraBrain {
         };
         let default = (self.default_blend_duration, self.default_blend_easing);
         let state = &mut self.state.blend;
+        let mut fixed_tick = None;
         for cut in self.state.pending.drain(..).rev() {
             if let Some(((entity, ..), _)) = index
                 .channel(channel)
@@ -221,6 +242,7 @@ impl CameraBrain {
                 .filter_map(&mut candidate)
                 .min_by_key(|(item, _)| item.0.to_bits())
             {
+                fixed_tick = cut.tick;
                 state.queue_cut(entity, cut.duration());
                 break;
             }
@@ -243,7 +265,26 @@ impl CameraBrain {
             cut.is_some(),
         );
         if retargeted {
-            state.mark_directed()
+            state.mark_directed();
+            self.state.fixed_blend = match (fixed_tick, entity, cut, state.transition()) {
+                (Some(tick), Some(target), Some(duration), Some(_)) => Some(super::FixedBlend {
+                    tick,
+                    target,
+                    duration,
+                    easing,
+                }),
+                _ => None,
+            };
+            if kind == ShotKind::Pbr3d && state.transition().is_none() {
+                self.state.hard_cut = Some(super::HardCut {
+                    tick: fixed_tick,
+                    sequence: self
+                        .state
+                        .hard_cut
+                        .map_or(1, |cut| cut.sequence.wrapping_add(1)),
+                    target: entity,
+                });
+            }
         }
         let origin = entity.map_or_else(|| fallback_origin.clone(), |e| ShotOrigin::new(e, roots));
         state.set_shot_origin(origin, fallback_origin);
@@ -299,7 +340,7 @@ fn adopt_shot(
     brain.state.blend.constrain(|s| result.apply(s));
 }
 
-fn advance_brain(
+fn advance_brain<const DISPLAY: bool>(
     brain: &mut CameraBrain,
     shots: &Candidates<'_, '_>,
     index: &ShotIndex,
@@ -322,14 +363,13 @@ fn advance_brain(
             Some(shot)
         },
     );
-    adopt_shot(
-        brain,
-        camera,
-        shot,
-        &mut origins.eyes,
-        if retargeted { 0. } else { delta },
-        arm_delta,
-    );
+    let delta = if retargeted { 0. } else { delta };
+    let delta = if DISPLAY {
+        brain.presentation_delta(delta)
+    } else {
+        delta
+    };
+    adopt_shot(brain, camera, shot, &mut origins.eyes, delta, arm_delta);
     cut
 }
 
@@ -345,6 +385,28 @@ type BrainCameras<'w, 's> = Query<
         Entity,
     ),
 >;
+
+// Only extraction owns renderer history. A fixed batch can select several shots or
+// be discarded altogether before the next display. Replay of the same branch has
+// the same sequence and target, while a replacement at that sequence is a new cut.
+pub(crate) fn commit_camera_history(
+    mut cameras: Query<(
+        &mut Camera,
+        &mut CameraBrain,
+        Option<&CameraBinding>,
+        &InheritedVisibility,
+    )>,
+) {
+    for (mut camera, mut brain, binding, visibility) in &mut cameras {
+        if camera.pbr().is_some()
+            && camera.is_active(binding, Some(visibility), false)
+            && brain.presented.cut != brain.state.hard_cut
+        {
+            camera.reset_history();
+            brain.presented.cut = brain.state.hard_cut;
+        }
+    }
+}
 
 pub(crate) fn advance_camera_frame(world: &mut World) -> SystemResult {
     let time = *world.resource::<VirtualTime>();
@@ -389,7 +451,7 @@ fn advance_brains(
             } else {
                 delta
             };
-            advance_brain(
+            advance_brain::<true>(
                 &mut brain,
                 &shots,
                 &index,
@@ -422,7 +484,55 @@ fn route_cut(brains: &mut BrainCameras, cut: crate::effects::CameraCut) {
     }
 }
 
-pub(crate) fn resample_active_brains(
+// Strict timelines publish only after the fixed schedule succeeds. Solve their
+// PBR cuts before returning to the host, leaving Flat cuts for viewport extraction.
+pub(crate) fn commit_strict_cuts(world: &mut World) {
+    use nara_animation::timeline::{TimelineOutput, TimelineOutputs};
+    use nara_app::{RuntimeFault, RuntimeFaultKind, RuntimeFaultReporter};
+
+    fn route(
+        mut brains: BrainCameras,
+        outputs: Res<TimelineOutputs>,
+        members: Query<&SceneMember>,
+    ) {
+        for (_, event) in outputs.events() {
+            if let TimelineOutput::CameraCut(event) = event
+                && let Some(cut) = crate::effects::CameraCut::from_event(
+                    event,
+                    members.get(event.entity).ok().copied(),
+                    Some(outputs.tick()),
+                )
+            {
+                route_cut(&mut brains, cut);
+            }
+        }
+    }
+
+    fn solve(world: &mut World) -> SystemResult {
+        world.run_system_cached(route)?;
+        world.run_system_cached(resample_active_brains::<true>)?;
+        world.run_system_cached::<(), _, _>(publish_brain_poses)?;
+        world.run_system_cached(refresh_presented_lenses)?;
+        Ok(())
+    }
+
+    if world
+        .resource::<TimelineOutputs>()
+        .events()
+        .iter()
+        .any(|(_, event)| matches!(event, TimelineOutput::CameraCut(_)))
+        && solve(world).is_err()
+    {
+        world
+            .resource::<RuntimeFaultReporter>()
+            .report(RuntimeFault::engine(
+                RuntimeFaultKind::System,
+                "camera-rig.strict-cut",
+            ));
+    }
+}
+
+pub(crate) fn resample_active_brains<const AFTER_COMMIT: bool>(
     mut brains: BrainCameras,
     shots: Candidates,
     lenses: LensTracks,
@@ -435,6 +545,10 @@ pub(crate) fn resample_active_brains(
         if camera.pbr().is_none() || !camera.is_active(binding, Some(visibility), false) {
             continue;
         }
+        // The fixed solve already consumed this tick's arm damping.
+        if AFTER_COMMIT && brain.state.pending.is_empty() {
+            continue;
+        }
         let fallback = lens_shot(entity, global, camera.projection, &lenses);
         if time.is_exact_frame()
             || !brain.state.pending.is_empty()
@@ -444,7 +558,7 @@ pub(crate) fn resample_active_brains(
                 index_shots(&shots, &mut index);
                 indexed = true;
             }
-            if advance_brain(
+            if advance_brain::<false>(
                 &mut brain,
                 &shots,
                 &index,
@@ -453,7 +567,7 @@ pub(crate) fn resample_active_brains(
                 &mut origins,
                 (
                     0.,
-                    if time.is_exact_frame() {
+                    if !AFTER_COMMIT && time.is_exact_frame() {
                         time.delta().as_secs_f32()
                     } else {
                         0.
