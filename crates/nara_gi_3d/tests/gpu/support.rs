@@ -92,7 +92,10 @@ impl RenderTest {
     }
 
     pub(super) fn with_features(install: impl FnOnce(&mut Gpu3dPass)) -> Self {
-        let gpu = vulkan();
+        Self::with_gpu(vulkan(), install)
+    }
+
+    pub(super) fn with_gpu(gpu: GpuContext, install: impl FnOnce(&mut Gpu3dPass)) -> Self {
         let mut renderer = Renderer::new(gpu.clone());
         let mut pass = Gpu3dPass::default();
         install(&mut pass);

@@ -253,6 +253,30 @@ fn adapter_potential_device_feature_and_effective_query_are_independent() {
     }
 }
 
+const META_SHADER: &str = r"
+enable wgpu_ray_query;
+struct Surface {
+    albedo_roughness: vec4f,
+    emissive_metallic: vec4f,
+    normal_flags: vec4f,
+    geometry_refs: vec4u,
+}
+@group(0) @binding(0) var scene: acceleration_structure;
+@group(0) @binding(1) var<storage, read> surfaces: array<Surface>;
+@group(0) @binding(2) var<storage, read_write> result: array<Surface, 2>;
+@compute @workgroup_size(2)
+fn trace(@builtin(local_invocation_index) i: u32) {
+    var rq: ray_query;
+    let origin = vec3f(3.0 * f32(i), 0.0, 1.0);
+    rayQueryInitialize(&rq, scene, RayDesc(1u, 255u, 0.01, 10.0, origin, vec3f(0.0, 0.0, -1.0)));
+    while rayQueryProceed(&rq) {}
+    let hit = rayQueryGetCommittedIntersection(&rq);
+    if hit.kind == 1u {
+        result[i] = surfaces[hit.instance_custom_data];
+    }
+}
+";
+
 const PROBE_SHADER: &str = r"
 enable wgpu_ray_query;
 
@@ -294,6 +318,13 @@ fn trace(@builtin(local_invocation_index) i: u32) {
 #[test]
 fn ray_query_probe_shader_validates_without_a_device() {
     use naga::valid::{Capabilities, ValidationFlags, Validator};
+    let metadata = naga::front::wgsl::parse_str(META_SHADER).unwrap();
+    Validator::new(
+        ValidationFlags::all(),
+        Capabilities::default() | Capabilities::RAY_QUERY,
+    )
+    .validate(&metadata)
+    .unwrap();
     let module = naga::front::wgsl::parse_str(PROBE_SHADER)
         .unwrap_or_else(|err| panic!("{}", err.emit_to_string(PROBE_SHADER)));
     Validator::new(
@@ -366,6 +397,223 @@ mod native_probe {
             return None;
         }
         Some(ctx)
+    }
+
+    fn pooled_scene(
+        ctx: &GpuContext,
+        encoder: &mut wgpu::CommandEncoder,
+        pool: &mut BlasPool,
+    ) -> [RtSceneInstance; 2] {
+        use crate::{
+            Extent2d, ExtractedView, ExtractedViews, RenderFrameSourceGeneration, RenderImage2d,
+            RenderImagePacket, RenderTarget, RenderViewId, ViewLoadOp, ViewMapping3d, ViewportRect,
+            build_image_render_frame_packet,
+            gpu::{
+                GpuFrameResources, RenderPassContext, RenderTargetView, WgpuNativeWorkStats,
+                mesh_asset::{MeshKey, MeshPool, PageCapacity},
+                pass::create_sampled_texture,
+            },
+        };
+        use nara_asset::model::MeshAsset;
+        use nara_core::{Color, Mat4, Vec3};
+        use std::sync::Arc;
+        let extent = Extent2d::new(4, 4).unwrap();
+        let image = RenderImage2d::allocate_handle().unwrap();
+        let mut views = ExtractedViews::default();
+        views.push(ExtractedView {
+            view_layers: Default::default(),
+            id: RenderViewId::try_acquire().unwrap(),
+            camera_entity: nara_ecs::Entity::PLACEHOLDER,
+            target: RenderTarget::Image(image),
+            order: 0,
+            viewport: ViewportRect::from_extent(extent).unwrap(),
+            mapping: ViewMapping3d::new(Mat4::IDENTITY).unwrap().into(),
+            load: ViewLoadOp::Clear(Color::BLACK),
+        });
+        let packet = build_image_render_frame_packet(
+            RenderFrameSourceGeneration::try_acquire().unwrap(),
+            1,
+            &views,
+            RenderImagePacket::new(image, extent).unwrap(),
+        )
+        .unwrap()
+        .unwrap();
+        let format = wgpu::TextureFormat::Rgba8Unorm;
+        let target = create_sampled_texture(
+            ctx.device(),
+            "nara_rt_probe_target",
+            wgpu::Extent3d {
+                width: 4,
+                height: 4,
+                depth_or_array_layers: 1,
+            },
+            format,
+        );
+        let view = target.create_view(&wgpu::TextureViewDescriptor {
+            label: Some("nara_rt_probe_view"),
+            ..Default::default()
+        });
+        let mut work = WgpuNativeWorkStats::default();
+        let mut resources = GpuFrameResources::new(ctx);
+        resources.begin_frame(ctx.epoch());
+        let mut pass = RenderPassContext::new(
+            ctx,
+            encoder,
+            RenderTargetView {
+                view: &view,
+                extent,
+                format,
+            },
+            &packet,
+            &mut work,
+            &mut resources,
+        );
+        let mut meshes = MeshPool::default();
+        let capacity = PageCapacity::new(&ctx.device().limits());
+        std::array::from_fn(|i| {
+            let x = i as f32 * 3.;
+            let key = MeshKey(Arc::new(
+                MeshAsset::new(
+                    vec![
+                        Vec3::new(x - 1., -1., 0.),
+                        Vec3::new(x + 1., -1., 0.),
+                        Vec3::new(x, 1., 0.),
+                    ],
+                    vec![0, 1, 2],
+                    Default::default(),
+                )
+                .unwrap(),
+            ));
+            assert!(meshes.admit(&key, capacity, 1).unwrap());
+            assert!(meshes.pooled_mesh_rt_geometry(&key).is_none());
+            meshes
+                .ensure_uploaded(&mut pass, &key, &mut Vec::new())
+                .unwrap();
+            let geometry = meshes.pooled_mesh_rt_geometry(&key).unwrap();
+            assert_eq!(
+                (geometry.base_vertex, geometry.first_index),
+                (3 * i as u32, 3 * i as u32)
+            );
+            let blas_id = pool.insert_pooled(ctx, geometry).unwrap();
+            pool.insert_pooled(ctx, meshes.pooled_mesh_rt_geometry(&key).unwrap())
+                .unwrap();
+            RtSceneInstance {
+                blas_id,
+                transform: [[1., 0., 0., 0.], [0., 1., 0., 0.], [0., 0., 1., 0.]],
+                mask: 255,
+                flags: 0,
+                meta: RtGeometryMeta {
+                    albedo_roughness: [1. - i as f32, i as f32, 0., 0.5],
+                    emissive_metallic: [x, 0., 4. - x, 0.],
+                    ..Default::default()
+                },
+            }
+        })
+    }
+
+    #[test]
+    #[ignore = "requires native GPU with EXPERIMENTAL_RAY_QUERY"]
+    fn ray_query_blas_pool_and_tlas_meta_table() {
+        let Some(ctx) = open() else { return };
+        let device = ctx.device();
+        let mut pool = BlasPool::default();
+        let mut builder = TlasBuilder::default();
+        let encoder = || {
+            device.create_command_encoder(&wgpu::CommandEncoderDescriptor {
+                label: Some("nara_rt_meta_probe"),
+            })
+        };
+        let mut commands = encoder();
+        let instances = pooled_scene(&ctx, &mut commands, &mut pool);
+        assert_eq!(
+            (pool.resident_blas_count(), pool.dirty_blas_count()),
+            (2, 2)
+        );
+        let scene = builder
+            .build(&ctx, &mut commands, &mut pool, &instances)
+            .unwrap();
+        assert_eq!(pool.dirty_blas_count(), 0);
+        assert_eq!((scene.instance_count, scene.blas_count), (2, 2));
+        assert_eq!(scene.meta_buffer.size(), 128);
+        let buffer = |usage| {
+            device.create_buffer(&wgpu::BufferDescriptor {
+                label: Some("nara_rt_probe_results"),
+                size: 128,
+                usage,
+                mapped_at_creation: false,
+            })
+        };
+        let output = buffer(wgpu::BufferUsages::STORAGE | wgpu::BufferUsages::COPY_SRC);
+        let staging = buffer(wgpu::BufferUsages::MAP_READ | wgpu::BufferUsages::COPY_DST);
+        let shader = device.create_shader_module(wgpu::ShaderModuleDescriptor {
+            label: Some("nara_rt_meta_shader"),
+            source: wgpu::ShaderSource::Wgsl(META_SHADER.into()),
+        });
+        let pipeline = device.create_compute_pipeline(&wgpu::ComputePipelineDescriptor {
+            label: Some("nara_rt_meta_pipeline"),
+            layout: None,
+            module: &shader,
+            entry_point: Some("trace"),
+            compilation_options: Default::default(),
+            cache: None,
+        });
+        let group = crate::gpu::bind_group(
+            device,
+            "nara_rt_meta_group",
+            &pipeline.get_bind_group_layout(0),
+            &[
+                wgpu::BindGroupEntry {
+                    binding: 0,
+                    resource: scene.tlas.as_binding(),
+                },
+                wgpu::BindGroupEntry {
+                    binding: 1,
+                    resource: scene.meta_buffer.as_entire_binding(),
+                },
+                wgpu::BindGroupEntry {
+                    binding: 2,
+                    resource: output.as_entire_binding(),
+                },
+            ],
+        );
+        crate::gpu::dispatch_compute(
+            &mut commands,
+            Some("nara_rt_meta_trace"),
+            &pipeline,
+            &group,
+            [1; 3],
+        );
+        commands.copy_buffer_to_buffer(&output, 0, &staging, 0, 128);
+        ctx.queue().submit([commands.finish()]);
+        let (tx, rx) = mpsc::channel();
+        staging
+            .slice(..)
+            .map_async(wgpu::MapMode::Read, move |result| tx.send(result).unwrap());
+        wait(device).unwrap();
+        rx.recv_timeout(TIMEOUT).unwrap().unwrap();
+        let expected = instances.each_ref().map(|i| i.meta);
+        assert_eq!(
+            &*staging.slice(..).get_mapped_range().unwrap(),
+            bytemuck::bytes_of(&expected)
+        );
+        staging.unmap();
+        let old = scene.meta_buffer.clone();
+        let mut commands = encoder();
+        let next = builder
+            .build(&ctx, &mut commands, &mut pool, &instances[..1])
+            .unwrap();
+        assert_ne!(next.meta_buffer, old);
+        drop(scene);
+        let reused = builder
+            .build(&ctx, &mut commands, &mut pool, &instances[..1])
+            .unwrap();
+        assert_eq!(reused.meta_buffer, old);
+        assert!(reused.tlas[1].is_none());
+        pool.retain(|_| false);
+        assert_eq!(pool.estimated_vram_bytes(), 0);
+        ctx.queue().submit([commands.finish()]);
+        wait(device).unwrap();
+        ctx.check_signal(&mut 0).unwrap();
     }
 
     fn wait(device: &wgpu::Device) -> Result<(), String> {
@@ -616,4 +864,86 @@ mod native_probe {
         )
         .unwrap();
     }
+}
+
+#[test]
+fn rt_geometry_meta_matches_wgsl_storage_array() {
+    assert_eq!(size_of::<RtGeometryMeta>(), 64);
+    assert_eq!(align_of::<RtGeometryMeta>(), 16);
+    assert_eq!(std::mem::offset_of!(RtGeometryMeta, emissive_metallic), 16);
+    assert_eq!(std::mem::offset_of!(RtGeometryMeta, normal_flags), 32);
+    assert_eq!(std::mem::offset_of!(RtGeometryMeta, geometry_refs), 48);
+}
+
+#[test]
+fn blas_pool_deduplicates_and_invalidates_static_geometry() {
+    let mut cache = blas_pool::Residency::default();
+    let mut allocations = 0;
+    let mut create = || {
+        allocations += 1;
+    };
+    let key = BlasMeshKey::Standalone(7);
+    let a = BlasGeometryDesc::new(3, &[0, 1, 2], BlasGeometryDesc::OPAQUE).unwrap();
+    let b = BlasGeometryDesc::new(4, &[0, 1, 2, 2, 3, 0], BlasGeometryDesc::OPAQUE).unwrap();
+    cache.ensure(&key, a, &mut create);
+    cache.ensure(&key, a, || panic!("identical mesh allocated twice"));
+    cache.ensure(&key, b, &mut create);
+    assert!(cache.invalidate(&key));
+    assert!(!cache.invalidate(&key));
+    cache.ensure(&key, b, &mut create);
+    assert_eq!(allocations, 3);
+}
+
+#[test]
+fn tlas_builder_checks_capacity_metadata_and_instance_flags() {
+    let mut limits = wgpu::Limits {
+        max_tlas_instance_count: 3,
+        ..Default::default()
+    };
+    assert_eq!(
+        TlasBuilder::capacity(&limits, 0),
+        Err(RtSceneError::Capacity)
+    );
+    assert_eq!(
+        TlasBuilder::capacity(&limits, 4),
+        Err(RtSceneError::Capacity)
+    );
+    assert_eq!(TlasBuilder::capacity(&limits, 3), Ok(3));
+    limits.max_storage_buffer_binding_size = 127;
+    assert_eq!(
+        TlasBuilder::capacity(&limits, 2),
+        Err(RtSceneError::Capacity)
+    );
+    limits.max_tlas_instance_count = u32::MAX;
+    limits.max_storage_buffer_binding_size = 1 << 31;
+    limits.max_buffer_size = 1 << 31;
+    assert_eq!(TlasBuilder::capacity(&limits, 1 << 24), Ok(1 << 24));
+    assert_eq!(
+        TlasBuilder::capacity(&limits, (1 << 24) + 1),
+        Err(RtSceneError::Capacity)
+    );
+    let mut instance = RtSceneInstance {
+        blas_id: BlasMeshKey::Standalone(1),
+        transform: [[1., 0., 0., 0.], [0., 1., 0., 0.], [0., 0., 1., 0.]],
+        mask: 255,
+        flags: 0,
+        meta: Default::default(),
+    };
+    assert!(TlasBuilder::descriptor(&instance).is_ok());
+    for flag in [1, 2, 4, 8, 12, 128] {
+        instance.flags = flag;
+        assert_eq!(
+            TlasBuilder::descriptor(&instance),
+            Err(RayTracingDescriptorError::InvalidFlags.into())
+        );
+    }
+}
+
+#[test]
+fn active_rt_scene_rejects_empty_or_stale_epochs() {
+    let a = crate::gpu::GpuEpoch::next().unwrap();
+    let b = crate::gpu::GpuEpoch::next().unwrap();
+    assert!(ActiveRtScene::usable(a, 1, a));
+    assert!(!ActiveRtScene::usable(a, 0, a));
+    assert!(!ActiveRtScene::usable(a, 1, b));
 }
