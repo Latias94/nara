@@ -755,7 +755,7 @@ fn indirect_limits() -> CullLimits {
         &wgpu::Limits::default(),
         wgpu::DownlevelFlags::all(),
         wgpu::TextureUsages::all(),
-        false,
+        Default::default(),
     )
     .unwrap()
 }
@@ -1775,7 +1775,7 @@ fn mtoon_outlines_skip_ambient_occlusion_and_preserve_indirect_batches() {
             | wgpu::DownlevelFlags::BASE_VERTEX
             | wgpu::DownlevelFlags::VERTEX_STORAGE,
         nara_render_core::gpu::DepthPyramid::USAGE,
-        false,
+        Default::default(),
     )
     .expect("default limits support indirect culling");
 

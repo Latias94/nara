@@ -1,3 +1,5 @@
+import package::run_scan::{batch_meta, scan, inclusive_scan};
+
 struct CullParams {
     viewport_origin: vec2u,
     instance_count: u32,
@@ -64,8 +66,7 @@ const UNBOUNDED_CUTOFF: f32 = 1.0e30;
 @group(0) @binding(7) var<storage, read_write> lod_history: array<u32>;
 
 var<workgroup> batch_info: vec4u;
-var<workgroup> batch_meta: vec2u;
-var<workgroup> scan: array<vec2u, 64>;
+@group(0) @binding(8) var<storage, read> runs: array<vec2u>;
 
 fn row(matrix: mat4x4f, index: u32) -> vec4f {
     return vec4f(matrix[0][index], matrix[1][index], matrix[2][index], matrix[3][index]);
@@ -382,16 +383,7 @@ fn compact(argument: u32, lane: u32, recover: bool) {
                 }
             }
         }
-        scan[lane] = visible;
-        workgroupBarrier();
-        for (var step = 1u; step < 64u; step *= 2u) {
-            var add = vec2u(0u);
-            if lane >= step { add = scan[lane - step]; }
-            workgroupBarrier();
-            scan[lane] += add;
-            workgroupBarrier();
-        }
-        let prefix = counts + scan[lane];
+        let prefix = counts + inclusive_scan(lane, visible);
         if visible.x != 0u {
             // Keep the original view instance index for the motion history lookup and pack signed LOD cross-fade in .z.
             let draw_instance = vec4u(bounds[slot].draw_slot, batch.w + member, fade_bits, 0u);
@@ -412,7 +404,7 @@ fn compact(argument: u32, lane: u32, recover: bool) {
         indirect[command] = DrawIndexedIndirectArgs(input.index_count, counts.x, input.first_index, input.base_vertex, main_first);
         indirect[params.argument_count + command] = DrawIndexedIndirectArgs(input.index_count, select(0u, counts.y, recover), input.first_index, input.base_vertex, recover_first);
     }
-    if lane == 0u && (params.flags & MULTI_DRAW) != 0u {
+    if lane == 0u && !shared_stream && (params.flags & MULTI_DRAW) != 0u {
         // A batch's submeshes share visibility, so its native count is all or zero.
         indirect[2u * params.argument_count + argument].index_count = select(0u, batch.z, counts.x != 0u);
         indirect[3u * params.argument_count + argument].index_count = select(0u, batch.z, counts.y != 0u);
@@ -427,4 +419,43 @@ fn compact_main(@builtin(workgroup_id) id: vec3u, @builtin(num_workgroups) group
 @compute @workgroup_size(64)
 fn compact_recovered(@builtin(workgroup_id) id: vec3u, @builtin(num_workgroups) groups: vec3u, @builtin(local_invocation_index) lane: u32) {
     compact(id.x + id.y * groups.x, lane, true);
+}
+
+// The binding spans exactly the active run table, independent of buffer capacity.
+fn compact_runs(run_index: u32, lane: u32, recover: bool) {
+    let run_count = arrayLength(&runs);
+    if run_index >= run_count { return; }
+    if lane == 0u { batch_meta = runs[run_index]; }
+    let run = workgroupUniformLoad(&batch_meta);
+    let n = params.argument_count;
+    // Recovery rewrites both the combined color stream and the depth-only
+    // recovery stream. Scan their independent survival bits in one traversal.
+    let dst = 2u * n + run.x;
+    var total = vec2u(0u);
+    for (var offset = 0u; offset < run.y; offset += 64u) {
+        let member = offset + lane;
+        let src = run.x + member;
+        let alive = member < run.y && indirect[src].instance_count != 0u;
+        let recovered = recover && member < run.y && indirect[n + src].instance_count != 0u;
+        let prefix = total + inclusive_scan(lane, vec2u(u32(alive), u32(recovered)));
+        if alive { indirect[dst + prefix.x - 1u] = indirect[src]; }
+        if recovered { indirect[n + dst + prefix.y - 1u] = indirect[n + src]; }
+        total += scan[63u];
+        workgroupBarrier();
+    }
+    if lane == 0u {
+        let count = 4u * n + run_index;
+        indirect[count].index_count = total.x;
+        if recover { indirect[count + run_count].index_count = total.y; }
+    }
+}
+
+@compute @workgroup_size(64)
+fn compact_runs_main(@builtin(workgroup_id) id: vec3u, @builtin(num_workgroups) groups: vec3u, @builtin(local_invocation_index) lane: u32) {
+    compact_runs(id.x + id.y * groups.x, lane, false);
+}
+
+@compute @workgroup_size(64)
+fn compact_runs_recovered(@builtin(workgroup_id) id: vec3u, @builtin(num_workgroups) groups: vec3u, @builtin(local_invocation_index) lane: u32) {
+    compact_runs(id.x + id.y * groups.x, lane, true);
 }

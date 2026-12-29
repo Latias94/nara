@@ -543,6 +543,12 @@ impl DeviceData {
             command_bytes,
             (u64::from(u32::MAX) * 4 / command_bytes) as u32,
         );
+        // In the worst case every command starts a separate compaction workgroup.
+        if driven.command_layout() == super::gpu_driven::CommandLayout::RunCounts {
+            let grid =
+                u64::from(context.device.limits().max_compute_workgroups_per_dimension).pow(2);
+            remaining_templates = u64::from(remaining_templates).min(grid / layers) as u32;
+        }
         let mut remaining_bounds = capacity(size_of::<ShadowInstanceBounds>() as u64, u32::MAX / 2);
         let mut remaining_groups = capacity(size_of::<ShadowHostGroup>() as u64, u32::MAX / 2);
         let mut host = HostCommands::default();
@@ -805,7 +811,9 @@ impl DeviceData {
             }
         }
 
+        let shared = driven.shared_first_instance;
         let scratch = &mut driven.shadow_scratch;
+        scratch.runs.clear();
         let group_count = self.pending_shadow_groups.len();
         if group_count > 1 {
             let remap = scratch
@@ -971,6 +979,33 @@ impl DeviceData {
                     is_static,
                 });
             }
+            let mut previous = None;
+            for (index, group) in self.indirect_shadow_groups.iter().enumerate() {
+                let draw = &self.commands[group.command as usize];
+                let sample =
+                    &record.scene.instances.draws[self.pending_shadow_groups[index].sample_draw];
+                let eligible = shared
+                    && !(sample.multi.is_some()
+                        && record.scene.instances.shadow_proxy(sample.entity).is_some());
+                let merge = eligible
+                    && previous.is_some_and(|(is_static, command)| {
+                        is_static == group.is_static && draw.shares_state(command)
+                    });
+                previous = eligible.then_some((group.is_static, draw));
+                for (level, &count) in group.lod_submeshes.iter().enumerate() {
+                    if count != 0 {
+                        let start = group.lod_commands[level];
+                        super::gpu_driven::MegaIndirectRun::append(
+                            &mut scratch.runs,
+                            index,
+                            level,
+                            start..start + count,
+                            group.lod_slot_bases[level],
+                            merge,
+                        );
+                    }
+                }
+            }
             scratch.slots_per_layer = slot_cursor;
             if split_csm {
                 for (index, camera) in cameras.iter().enumerate() {
@@ -1083,7 +1118,8 @@ fn record_indirect_shadow_groups<'a>(
 ) -> Result<usize, WgpuRenderError> {
     let mut bound_view = None;
     let mut draws = 0;
-    for group in groups {
+    for (index, run) in indirect.runs.iter().enumerate() {
+        let group = &groups[run.batch_range.start];
         if pass_static.is_some_and(|want| group.is_static != want) {
             continue;
         }
@@ -1098,18 +1134,12 @@ fn record_indirect_shadow_groups<'a>(
         } else {
             first_lod..group.lod_count
         };
-        for level in levels {
-            if !draw.bind_shadow_mesh(state, pass, level, Some(indirect.clear_custom_group)) {
+        let level = run.level;
+        if levels.contains(&level) {
+            if !draw.bind_mesh_level(state, pass, level, Some(indirect.clear_custom_group)) {
                 continue;
             }
-            draws += indirect.draw(
-                state,
-                pass,
-                layer,
-                (group.lod_commands[level], group.lod_submeshes[level]),
-                group.lod_slot_bases[level],
-                group.instance_count,
-            );
+            draws += indirect.draw_run(state, pass, layer, index, group.instance_count);
         }
         draw.unbind_aux(pass);
     }
@@ -1182,7 +1212,7 @@ fn record_spans<'a>(
                 pass.set_bind_group(0, views.get(draw.view)?, &[offset]);
                 bound_view = Some(draw.view);
             }
-            if !draw.bind_shadow_mesh(state, pass, lod, None) {
+            if !draw.bind_mesh_level(state, pass, lod, None) {
                 bound = None;
                 continue;
             }

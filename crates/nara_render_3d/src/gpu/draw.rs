@@ -117,6 +117,7 @@ impl DeviceData {
         Ok(DrawCommand {
             index,
             batch: 0,
+            run: 0,
             mesh,
             pipeline: prepared.pipeline,
             textures,
@@ -140,7 +141,9 @@ impl DeviceData {
         self.commands
             .try_reserve(batches.size_hint().1.unwrap_or(0))
             .map_err(|_| WgpuRenderError::Capacity("3D draw commands"))?;
-        for (batch_index, batch) in batches.enumerate() {
+        let mut batches = batches.enumerate();
+        let mut cursor = 0;
+        while let Some((batch_index, batch)) = batches.next() {
             let indirect = batch.indirect.is_some() && record.indirect.is_some();
             let mut command = self.command(
                 context,
@@ -151,6 +154,41 @@ impl DeviceData {
                 indirect,
             )?;
             command.batch = batch_index;
+            if let Some((view, first)) = record.indirect.zip(batch.indirect) {
+                // A filtered replay (MToon outlines) may omit whole runs.
+                while view
+                    .runs
+                    .get(cursor)
+                    .is_some_and(|run| run.command_range.start != first.argument)
+                {
+                    cursor += 1;
+                }
+                let run = view
+                    .runs
+                    .get(cursor)
+                    .ok_or_else(super::gpu_driven::missing_cull_data)?;
+                command.run = cursor;
+                cursor += command.lod_count();
+                let tail = run.batch_range.len() - 1;
+                if cfg!(debug_assertions) {
+                    for _ in 0..tail {
+                        let (_, next) = batches
+                            .next()
+                            .ok_or_else(super::gpu_driven::missing_cull_data)?;
+                        let other = self.command(
+                            context,
+                            record.mesh_draw_context(),
+                            next.draw,
+                            pass,
+                            scene_color,
+                            true,
+                        )?;
+                        debug_assert!(next.indirect.is_some() && command.shares_state(&other));
+                    }
+                } else if tail > 0 && batches.nth(tail - 1).is_none() {
+                    return Err(super::gpu_driven::missing_cull_data());
+                }
+            }
             self.commands.push(command);
         }
         Ok(())
@@ -267,6 +305,7 @@ enum CommandMesh {
 pub(super) struct DrawCommand {
     index: usize,
     pub(super) batch: usize,
+    run: usize,
     mesh: CommandMesh,
     pipeline: wgpu::RenderPipeline,
     textures: Option<wgpu::BindGroup>,
@@ -344,6 +383,15 @@ impl<'a> DrawState<'a> {
 }
 
 impl DrawCommand {
+    pub(super) fn shares_state(&self, other: &Self) -> bool {
+        self.view == other.view
+            && self.pipeline == other.pipeline
+            && self.textures == other.textures
+            && self.custom_group == other.custom_group
+            && self.lods.iter().chain(&other.lods).all(Option::is_none)
+            && matches!((&self.mesh,&other.mesh), (CommandMesh::Pooled(a),CommandMesh::Pooled(b)) if a.shares_page(b))
+    }
+
     pub(super) fn draw<'a>(
         &'a self,
         state: &mut DrawState<'a>,
@@ -440,7 +488,7 @@ impl DrawCommand {
         }
     }
 
-    pub(super) fn bind_shadow_mesh<'a>(
+    pub(super) fn bind_mesh_level<'a>(
         &'a self,
         state: &mut DrawState<'a>,
         pass: &mut wgpu::RenderPass<'_>,
@@ -512,39 +560,22 @@ impl DrawCommand {
         batch: &DrawBatch,
         recovery: bool,
     ) -> usize {
-        let Some((indirect, first)) = record.indirect.zip(batch.indirect) else {
+        let Some((indirect, _)) = record.indirect.zip(batch.indirect) else {
             return self.draw(state, pass, record.scene, batch.instances.clone());
         };
-        self.bind_pipeline(state, pass, indirect.clear_custom_group);
-        let instances = batch.instances.len() as u32;
-        match &self.mesh {
-            CommandMesh::Pooled(mesh) => state.bind_page(pass, mesh),
-            CommandMesh::Standalone(mesh) => {
-                state.page = None;
-                bind_indirect_mesh(state, pass, mesh);
-            }
-        }
-        let submeshes =
-            index_ranges(&record.scene.instances.draws[self.index].mesh.0).count() as u32;
-        let mut draws = indirect.draw(state, pass, first, submeshes, instances, recovery);
-        if let Some(commands) = indirect.lod_commands.get(&batch.draw) {
-            for (&command, (mesh, key)) in commands.iter().flatten().zip(self.lods.iter().flatten())
-            {
-                state.page = None;
-                bind_indirect_mesh(state, pass, mesh);
-                draws += indirect.draw(
+        let mut draws = 0;
+        for level in 0..self.lod_count() {
+            if self.bind_mesh_level(state, pass, level, Some(indirect.clear_custom_group)) {
+                draws += indirect.draw_run(
                     state,
                     pass,
-                    command,
-                    index_ranges(&key.0).count() as u32,
-                    instances,
+                    self.run + level,
+                    batch.instances.len() as u32,
                     recovery,
                 );
             }
         }
-        if matches!(&self.mesh, CommandMesh::Standalone(mesh) if mesh.aux_buffer.is_some()) {
-            pass.set_vertex_buffer(AuxVertex::BUFFER_SLOT, None);
-        }
+        self.unbind_aux(pass);
         draws
     }
 

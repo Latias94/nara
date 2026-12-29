@@ -36,6 +36,8 @@ use super::{GpuDrivenConfig, GpuDrivenMode, GpuDrivenStats};
 mod appearance;
 #[path = "bindless.rs"]
 pub(super) mod bindless;
+#[path = "mega_indirect.rs"]
+pub(super) mod mega_indirect;
 #[path = "shared_stream.rs"]
 pub(super) mod shared_stream;
 
@@ -714,9 +716,19 @@ fn gpu_driven_compacts_shared_instances_and_preserves_coplanar_batch_order() {
         .unwrap()
         .view_submission_stats(view.target, view.id)
         .unwrap();
-    // One singleton and one two-submesh batch in both the depth and color passes.
+    // Shared MDI merges the singleton and two-submesh batch in both passes.
+    let merged = native && probe.driven().shared_first_instance;
     assert_eq!(stats.native_mdi_calls, if native { 2 } else { 0 });
-    assert_eq!(stats.indirect_draw_calls, if native { 2 } else { 6 });
+    assert_eq!(
+        stats.indirect_draw_calls,
+        if merged {
+            0
+        } else if native {
+            2
+        } else {
+            6
+        }
+    );
     assert_eq!(stats.direct_draw_calls, 0);
     assert_eq!(
         output.report.draw_calls(RenderFrameTarget::Image(image)),
@@ -1097,8 +1109,14 @@ fn solid_cubes_preserve_per_instance_colors_and_submission_counts() {
             let batches = if mixed { 2 } else { 1 };
             assert_eq!(stats.draw_batches, batches);
             assert_eq!(stats.material_group_binds, batches);
-            assert_eq!(stats.native_mdi_calls, 0);
+            let mdi = active == GpuDrivenMode::Indirect
+                && pass.driven.multi_draw
+                && pass.driven.shared_first_instance;
             let passes = 2 + usize::from(driven.hiz_pass2_active);
+            assert_eq!(
+                stats.native_mdi_calls,
+                if mdi { passes * batches } else { 0 }
+            );
             assert_eq!(
                 stats.mesh_page_binds,
                 if active == GpuDrivenMode::Indirect {
@@ -1114,7 +1132,10 @@ fn solid_cubes_preserve_per_instance_colors_and_submission_counts() {
             );
             if active == GpuDrivenMode::Indirect {
                 assert_eq!(driven.hiz_pass2_active, warm);
-                assert_eq!(stats.indirect_draw_calls, passes * batches);
+                assert_eq!(
+                    stats.indirect_draw_calls,
+                    if mdi { 0 } else { passes * batches }
+                );
                 assert_eq!(stats.direct_draw_calls, 0);
             } else {
                 assert_eq!(stats.direct_draw_calls, 2 * batches);

@@ -34,7 +34,7 @@ impl PostProcessPass for Velocity {
     }
 }
 
-fn velocity_buffer(probe: &mut Probe) -> wgpu::Buffer {
+pub(super) fn velocity_buffer(probe: &mut Probe) -> wgpu::Buffer {
     let buffer = probe.gpu.device().create_buffer(&wgpu::BufferDescriptor {
         label: Some("nara_3d_shared_stream_velocity"),
         size: 256 * 256 * 4,
@@ -53,7 +53,7 @@ fn velocity_buffer(probe: &mut Probe) -> wgpu::Buffer {
     buffer
 }
 
-fn read_buffer(gpu: &GpuContext, buffer: &wgpu::Buffer) -> Vec<u8> {
+pub(super) fn read_buffer(gpu: &GpuContext, buffer: &wgpu::Buffer) -> Vec<u8> {
     let (tx, rx) = mpsc::channel();
     buffer
         .slice(..)
@@ -127,7 +127,7 @@ fn scene(image: RenderImagePacket) -> (World, ExtractedView, Entity) {
     (world, view, occluder)
 }
 
-fn pass(probe: &mut Probe) -> &mut Gpu3dPass {
+pub(super) fn pass(probe: &mut Probe) -> &mut Gpu3dPass {
     probe
         .renderer
         .passes_mut()
@@ -179,7 +179,7 @@ fn check_shadow_groups(probe: &mut Probe, view: ExtractedView, shared: bool, rea
 
 // NOOP advertises no format capabilities. Supply the WebGPU Core R32Float usage
 // for command validation only. Native tests always use the actual adapter limits.
-fn enable_noop_culling(probe: &mut Probe) {
+pub(super) fn enable_noop_culling(probe: &mut Probe) {
     let gpu = probe.gpu.clone();
     assert_eq!(gpu.adapter().get_info().backend, wgpu::Backend::Noop);
     let driven = &mut pass(probe).driven;
@@ -188,7 +188,7 @@ fn enable_noop_culling(probe: &mut Probe) {
         &gpu.device().limits(),
         gpu.adapter().get_downlevel_capabilities().flags,
         nara_render_core::gpu::DepthPyramid::USAGE,
-        driven.multi_draw,
+        driven.command_layout(),
     );
 }
 
@@ -263,9 +263,15 @@ pub(in crate::gpu::gpu_driven) fn validate(gpu: GpuContext) {
             check_shadow_groups(probe, view, shared, readback);
             assert_eq!(stats.draw_batches, 64);
             assert_eq!(stats.direct_draw_calls, 0);
-            let passes = stats.indirect_draw_calls / 64;
+            let mdi = shared && probe.driven().multi_draw;
+            let passes = if mdi {
+                stats.native_mdi_calls / 3
+            } else {
+                stats.indirect_draw_calls / 64
+            };
             assert!(passes >= 3);
-            assert_eq!(stats.indirect_draw_calls, 64 * passes);
+            assert_eq!(stats.native_mdi_calls, if mdi { 3 * passes } else { 0 });
+            assert_eq!(stats.indirect_draw_calls, if mdi { 0 } else { 64 * passes });
             assert_eq!(stats.mesh_page_binds, passes);
             assert_eq!(
                 stats.indirect_slot_binds,
@@ -357,7 +363,9 @@ pub(in crate::gpu::gpu_driven) fn validate_atlas(gpu: GpuContext) {
         .view_submission_stats(view.target, view.id)
         .unwrap();
     // Three cascades, two atlas tiles, depth and color. Both tiles use one render pass.
-    assert_eq!(stats.indirect_draw_calls, 7 * 64);
+    let mdi = probe.driven().multi_draw && probe.driven().shared_first_instance;
+    assert_eq!(stats.native_mdi_calls, if mdi { 7 * 3 } else { 0 });
+    assert_eq!(stats.indirect_draw_calls, if mdi { 0 } else { 7 * 64 });
     assert_eq!(stats.mesh_page_binds, 6);
     let shared = gpu
         .capabilities()

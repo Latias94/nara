@@ -16,7 +16,7 @@ fn cull_limits_require_reflected_compaction_storage() {
             &limits,
             wgpu::DownlevelFlags::all(),
             DepthPyramid::USAGE,
-            false,
+            Default::default(),
         )
         .is_some()
     };
@@ -28,7 +28,7 @@ fn cull_limits_require_reflected_compaction_storage() {
 fn mode_resolves_against_device_limits_and_downlevel_capabilities() {
     let mut limits = wgpu::Limits::default();
     let flags = wgpu::DownlevelFlags::all();
-    let supported = CullLimits::new(&limits, flags, DepthPyramid::USAGE, false);
+    let supported = CullLimits::new(&limits, flags, DepthPyramid::USAGE, Default::default());
     assert_eq!(
         active_mode(GpuDrivenConfig::default().mode, supported),
         GpuDrivenMode::Indirect
@@ -45,18 +45,26 @@ fn mode_resolves_against_device_limits_and_downlevel_capabilities() {
         &limits,
         flags - wgpu::DownlevelFlags::COMPUTE_SHADERS,
         DepthPyramid::USAGE,
-        false,
+        Default::default(),
     );
     assert_eq!(
         active_mode(GpuDrivenMode::Indirect, no_compute),
         GpuDrivenMode::CpuDirect
     );
-    assert!(CullLimits::new(&limits, flags, wgpu::TextureUsages::TEXTURE_BINDING, false).is_none());
+    assert!(
+        CullLimits::new(
+            &limits,
+            flags,
+            wgpu::TextureUsages::TEXTURE_BINDING,
+            Default::default()
+        )
+        .is_none()
+    );
     limits.max_bind_groups_plus_vertex_buffers = 4;
     assert_eq!(
         active_mode(
             GpuDrivenMode::Indirect,
-            CullLimits::new(&limits, flags, DepthPyramid::USAGE, false)
+            CullLimits::new(&limits, flags, DepthPyramid::USAGE, Default::default())
         ),
         GpuDrivenMode::CpuDirect
     );
@@ -64,7 +72,7 @@ fn mode_resolves_against_device_limits_and_downlevel_capabilities() {
     assert_eq!(
         active_mode(
             GpuDrivenMode::Indirect,
-            CullLimits::new(&limits, flags, DepthPyramid::USAGE, false)
+            CullLimits::new(&limits, flags, DepthPyramid::USAGE, Default::default())
         ),
         GpuDrivenMode::Indirect
     );
@@ -72,7 +80,7 @@ fn mode_resolves_against_device_limits_and_downlevel_capabilities() {
     assert_eq!(
         active_mode(
             GpuDrivenMode::Auto,
-            CullLimits::new(&limits, flags, DepthPyramid::USAGE, false)
+            CullLimits::new(&limits, flags, DepthPyramid::USAGE, Default::default())
         ),
         GpuDrivenMode::CpuDirect
     );
@@ -80,7 +88,7 @@ fn mode_resolves_against_device_limits_and_downlevel_capabilities() {
     assert_eq!(
         active_mode(
             GpuDrivenMode::Auto,
-            CullLimits::new(&limits, flags, DepthPyramid::USAGE, false)
+            CullLimits::new(&limits, flags, DepthPyramid::USAGE, Default::default())
         ),
         GpuDrivenMode::Indirect
     );
@@ -88,7 +96,7 @@ fn mode_resolves_against_device_limits_and_downlevel_capabilities() {
     assert_eq!(
         active_mode(
             GpuDrivenMode::Indirect,
-            CullLimits::new(&limits, flags, DepthPyramid::USAGE, false)
+            CullLimits::new(&limits, flags, DepthPyramid::USAGE, Default::default())
         ),
         GpuDrivenMode::CpuDirect
     );
@@ -96,7 +104,7 @@ fn mode_resolves_against_device_limits_and_downlevel_capabilities() {
     assert_eq!(
         active_mode(
             GpuDrivenMode::Indirect,
-            CullLimits::new(&limits, flags, DepthPyramid::USAGE, false)
+            CullLimits::new(&limits, flags, DepthPyramid::USAGE, Default::default())
         ),
         GpuDrivenMode::Indirect
     );
@@ -651,6 +659,24 @@ fn bindless_lean_wgpu_validation_and_steady_state() {
 
 #[cfg(not(target_family = "wasm"))]
 #[test]
+fn noop_mega_indirect_separates_static_and_dynamic_csm() {
+    super::render_tests::mega_indirect::validate_mobility(validation_gpu());
+}
+
+#[cfg(not(target_family = "wasm"))]
+#[test]
+fn noop_mega_indirect_workload_matrix() {
+    super::render_tests::mega_indirect::validate_matrix();
+}
+
+#[cfg(not(target_family = "wasm"))]
+#[test]
+fn noop_mega_indirect_submission_profiles() {
+    super::render_tests::mega_indirect::validate_profiles();
+}
+
+#[cfg(not(target_family = "wasm"))]
+#[test]
 fn shared_stream_submission_validation() {
     super::render_tests::shared_stream::validate(validation_gpu());
 }
@@ -663,10 +689,16 @@ fn shared_stream_spans_local_shadow_tiles() {
 
 #[cfg(not(target_family = "wasm"))]
 fn validation_gpu() -> GpuContext {
+    noop_gpu(None)
+}
+
+#[cfg(not(target_family = "wasm"))]
+pub(super) fn noop_gpu(features: Option<wgpu::Features>) -> GpuContext {
     use std::sync::Arc;
     let mut descriptor = wgpu::InstanceDescriptor::new_without_display_handle_from_env();
     descriptor.backends = wgpu::Backends::NOOP;
     descriptor.backend_options.noop.enable = true;
+    descriptor.backend_options.noop.features = features;
     descriptor.backend_options.noop.limits = Some(wgpu::Limits {
         max_binding_array_elements_per_shader_stage: 4096,
         max_binding_array_sampler_elements_per_shader_stage: 16,

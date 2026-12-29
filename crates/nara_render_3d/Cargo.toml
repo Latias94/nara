@@ -68,7 +68,7 @@ nara_shader_build = { workspace = true, features = ["wesl"] }
 
 [target.'cfg(not(target_family = "wasm"))'.dev-dependencies]
 wgpu = { workspace = true, features = ["noop"] }
-nara_render_host = { workspace = true, features = ["offscreen"] }
+nara_render_host = { workspace = true, features = ["offscreen", "gpu-timestamps"] }
 nara_vfx_3d = { workspace = true, features = ["wgpu"] }
 
 [build-dependencies]
