@@ -20,6 +20,8 @@ pub(super) struct Readers {
     pub(super) controls: Vec<CommandReader<Change>>,
 }
 
+type ReaderReturn = std::sync::Weak<std::sync::OnceLock<std::sync::Mutex<Readers>>>;
+
 struct Stem {
     frames: Arc<[Frame]>,
     rate: f64,
@@ -73,7 +75,8 @@ pub(super) struct MusicSound {
     stems: Vec<Stem>,
     states: Arc<[MusicStateMix]>,
     snapshot: Arc<Snapshot>,
-    readers: Readers,
+    readers: Option<Readers>,
+    returned: ReaderReturn,
     clock: MusicClock,
     pending: Option<Transition>,
     applied: u64,
@@ -89,7 +92,12 @@ pub(super) struct MusicSound {
 }
 
 impl MusicSound {
-    pub(super) fn new(deck: &MusicDeck, readers: Readers, clips: &Assets<AudioClip>) -> Self {
+    pub(super) fn new(
+        deck: &MusicDeck,
+        readers: Readers,
+        clips: &Assets<AudioClip>,
+        returned: ReaderReturn,
+    ) -> Self {
         let stems = deck
             .stems
             .iter()
@@ -112,7 +120,8 @@ impl MusicSound {
             stems,
             states: deck.states.clone(),
             snapshot: deck.snapshot.clone(),
-            readers,
+            readers: Some(readers),
+            returned,
             clock: deck.clock,
             pending: None,
             applied: 0,
@@ -130,13 +139,25 @@ impl MusicSound {
             state: deck.director.as_ref().map_or(0, |l| l.def.initial_state),
         }
     }
+}
 
+impl Drop for MusicSound {
+    fn drop(&mut self) {
+        if let Some(returned) = self.returned.upgrade()
+            && let Some(readers) = self.readers.take()
+        {
+            let _ = returned.set(std::sync::Mutex::new(readers));
+        }
+    }
+}
+
+impl MusicSound {
     fn apply(&mut self, mut cue: Transition) {
         if let (Some(exact), Some(live)) = (cue.exact, &self.live) {
             if live.armed.load(Ordering::Acquire) != cue.order {
                 return;
             }
-            let receiver = self.readers.streams.as_mut().unwrap();
+            let receiver = self.readers.as_mut().unwrap().streams.as_mut().unwrap();
             if exact.stream {
                 let Some(next) = receiver.take_matching(|s| s.order == cue.order) else {
                     return;
@@ -223,10 +244,10 @@ impl SoundData for MusicSound {
 
 impl Sound for MusicSound {
     fn on_start_processing(&mut self) {
-        if let Some(receiver) = &mut self.readers.streams {
+        if let Some(receiver) = &mut self.readers.as_mut().unwrap().streams {
             receiver.discard_stale();
         }
-        if let Some(cues) = self.readers.cues.read() {
+        if let Some(cues) = self.readers.as_mut().unwrap().cues.read() {
             if let Some(mut cue) = cues.immediate
                 && cue.order > self.applied
             {
@@ -236,7 +257,11 @@ impl Sound for MusicSound {
             self.pending = cues.pending;
             self.activate_due();
         }
-        for (stem, control) in self.stems.iter_mut().zip(&mut self.readers.controls) {
+        for (stem, control) in self
+            .stems
+            .iter_mut()
+            .zip(&mut self.readers.as_mut().unwrap().controls)
+        {
             if let Some(change) = control.read()
                 && change.order > self.applied
             {

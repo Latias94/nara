@@ -50,6 +50,8 @@ pub enum MusicError {
     UnknownMarker,
     #[error("music frame overflow")]
     FrameOverflow,
+    #[error("music prefetch belongs to a different audio output epoch")]
+    StalePrefetch,
 }
 
 /// A zero-based musical timeline. Next boundaries are strictly in the future.
@@ -464,20 +466,36 @@ impl MusicDeck {
             }
             stems += live.def.stingers.len().min(4) + 1;
         }
-        let voice = mixer
-            .sound_bus(&AudioBusId::BGM)?
-            .play_music(
-                || {
-                    let readers = self.readers.take().unwrap().into_inner().unwrap();
-                    MusicSound::new(self, readers, clips)
-                },
-                stems,
-            )
-            .map_err(|error| match error {
-                VoiceError::Output(error) => error,
-                VoiceError::SoundLimitReached => AudioError::SoundCapacity(AudioBusId::BGM),
-                VoiceError::IntoSoundError(never) => match never {},
-            })?;
+        let bus = mixer.sound_bus(&AudioBusId::BGM)?;
+        // The prepared sound owns the endpoints until publication. Rejection
+        // drops it on control and returns the original queues, including pending cues.
+        let returned = Arc::new(std::sync::OnceLock::new());
+        let result = bus.play_music(
+            || {
+                let readers = self.readers.take().unwrap().into_inner().unwrap();
+                MusicSound::new(self, readers, clips, Arc::downgrade(&returned))
+            },
+            stems,
+        );
+        let voice = match result {
+            Ok(voice) => voice,
+            Err(error) => {
+                if self.readers.is_none() {
+                    self.readers = Some(
+                        Arc::into_inner(returned)
+                            .and_then(std::sync::OnceLock::into_inner)
+                            .expect(
+                                "rejected sound returned its readers before leaving play_music",
+                            ),
+                    );
+                }
+                return Err(match error {
+                    VoiceError::Output(error) => error,
+                    VoiceError::SoundLimitReached => AudioError::SoundCapacity(AudioBusId::BGM),
+                    VoiceError::IntoSoundError(never) => match never {},
+                });
+            }
+        };
         mixer.music = self
             .director
             .as_ref()

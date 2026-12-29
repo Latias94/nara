@@ -202,7 +202,8 @@ fn equal_power_crossfade_and_silent_stem_keep_the_same_pcm_phase() {
         clip(&[Frame::ZERO, Frame::new(0.0, 1.0), Frame::ZERO, Frame::ZERO]),
     );
     let readers = deck.readers.take().unwrap().into_inner().unwrap();
-    let mut sound = MusicSound::new(&deck, readers, &clips);
+    let returned = std::sync::Weak::new();
+    let mut sound = MusicSound::new(&deck, readers, &clips, returned);
     let info = MockInfoBuilder::new().build();
     let dt = 1.0 / 48_000.0;
     sound.process_one(dt, &info);
@@ -357,4 +358,100 @@ fn last_stage_can_replace_a_cue_before_the_first_deck_start() {
     assert_eq!(weights(&app), [1.0, 0.0]);
     advance(&mut app, 1);
     assert_eq!(weights(&app), [0.25, 0.75]);
+}
+
+#[test]
+fn rejected_music_publish_preserves_pending_cue_and_readers_for_retry() {
+    let mut app = app_before_start();
+    let mut deck = app
+        .world_mut()
+        .unwrap()
+        .remove_resource::<MusicDeck>()
+        .unwrap();
+    let mut mixer = AudioMixer::mock().unwrap();
+    let clips = app.world().resource::<Assets<AudioClip>>();
+    deck.transition_to_state("typhoon", BeatQuantize::Immediate, 0.)
+        .unwrap();
+    mixer.change_epoch_after_prepare();
+    assert!(matches!(
+        deck.start(&mut mixer, clips),
+        Err(AudioError::OutputChanged)
+    ));
+    assert!(deck.readers.is_some());
+    deck.start(&mut mixer, clips).unwrap();
+    let mut pcm = [0.; 256];
+    assert!(mixer.render_mock_pcm(&mut pcm));
+    assert!(pcm.iter().any(|s| s.abs() > 0.01));
+    assert_eq!(deck.stem_weight(1), Some(1.));
+}
+
+#[test]
+fn prefetch_rejects_cross_output_and_stale_epoch_including_deferred_prime() {
+    let mut app = app_before_start();
+    let deck = app
+        .world_mut()
+        .unwrap()
+        .remove_resource::<MusicDeck>()
+        .unwrap();
+    let clips = app.world().resource::<Assets<AudioClip>>();
+    let rule = MusicRule {
+        from: None,
+        to: 1,
+        quantize: MusicQuantization::Immediate,
+        fade_frames: 0,
+        stinger: None,
+    };
+    let score = MusicScore {
+        tempo: Default::default(),
+        initial_state: 0,
+        segments: vec![],
+        transitions: vec![rule],
+        default_transition: None,
+        stingers: vec![],
+    };
+    let mut director = MusicDirector::new(deck, score, 48000).unwrap();
+    let mut target = AudioMixer::mock().unwrap();
+    let mut other = AudioMixer::mock().unwrap();
+    director.start(&mut target, clips).unwrap();
+    assert!(matches!(
+        director.start(&mut other, clips),
+        Err(AudioError::OutputChanged)
+    ));
+    assert_eq!(other.audio_epoch(), target.audio_epoch());
+    let stream = crate::AudioStream::from_bytes(crate::stream::test_ogg::fixture()).unwrap();
+    let prime = |mixer: &AudioMixer| {
+        let mut p = MusicPrefetch::from_stream(stream.clone());
+        p.prime(mixer, 0..stream.frame_count()).unwrap();
+        p
+    };
+    assert_eq!(
+        director.request_stream(1, prime(&other)),
+        Err(MusicError::StalePrefetch)
+    );
+    assert_eq!(other.voice_totals().streaming, 0);
+    let stale = prime(&target);
+    target
+        .render_control()
+        .unwrap()
+        .epoch_counter()
+        .fetch_add(1, Ordering::Release);
+    assert_eq!(
+        director.request_stream(1, stale),
+        Err(MusicError::StalePrefetch)
+    );
+    assert_eq!(target.voice_totals().streaming, 0);
+    assert_eq!(director.scheduled_frame(), None);
+    director
+        .request_stream(1, MusicPrefetch::from_stream(stream.clone()))
+        .unwrap();
+    director
+        .waiting_mut()
+        .unwrap()
+        .prime(&other, 0..stream.frame_count())
+        .unwrap();
+    assert!(matches!(director.update(), Err(AudioError::OutputChanged)));
+    assert_eq!(director.scheduled_frame(), None);
+    assert_eq!(other.voice_totals().streaming, 0);
+    director.request_stream(1, prime(&target)).unwrap();
+    assert_eq!(target.voice_totals().streaming, 1);
 }

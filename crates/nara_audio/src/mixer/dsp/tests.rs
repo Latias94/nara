@@ -305,6 +305,17 @@ fn latency_transition_and_retirement_are_heap_free_in_the_callback() {
 
 #[test]
 fn first_dag_reclaims_dry_chains_and_advances_render_stamp() {
+    first_dag_release(false);
+}
+
+#[test]
+fn first_dag_timeout_recovers_audible_output_on_late_dry_receipt() {
+    first_dag_release(true);
+}
+
+fn first_dag_release(delayed: bool) {
+    use crate::mixer::plan::{RELEASED, RELEASING};
+    use std::sync::atomic::Ordering;
     let mut m = AudioMixer::mock_with_send_pool(crate::SendPoolConfig { capacity: 0 }).unwrap();
     let budget = m.master.effects.budget().clone();
     let initial = budget.used_bytes();
@@ -322,8 +333,22 @@ fn first_dag_reclaims_dry_chains_and_advances_render_stamp() {
     let dry = budget.used_bytes() - initial;
     assert!(dry > crate::MAX_MIXER_DSP_MEMORY_BYTES * 9 / 10);
     let stamp = m.render_control().unwrap().stamp(0);
-    m.apply_mix(&AudioMixAsset::try_from(AudioMixSource::default()).unwrap())
-        .unwrap();
+    m.dry.delay_receipt.store(delayed, Ordering::Release);
+    let result = m.apply_mix(&AudioMixAsset::try_from(AudioMixSource::default()).unwrap());
+    if delayed {
+        assert!(matches!(result, Err(AudioError::GraphReleaseTimeout)));
+        assert_eq!(m.dry.exchange.load(Ordering::Acquire), RELEASING);
+        m.sync_dsp().unwrap();
+        assert!(m.graph.is_none());
+        m.dry.exchange.store(RELEASED, Ordering::Release);
+        m.sync_dsp().unwrap();
+        play(&mut m, 48000, [Frame::from_mono(0.25); 512]);
+        let mut pcm = [0.; 256];
+        render(&mut m, &mut pcm);
+        assert!(pcm.iter().any(|s| s.abs() > 0.01));
+    } else {
+        result.unwrap();
+    }
     assert_eq!(
         m.render_control().unwrap().stamp(0).plan_revision,
         stamp.plan_revision + 1

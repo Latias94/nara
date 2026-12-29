@@ -44,6 +44,7 @@ struct DecoderThread {
 #[derive(Default)]
 struct DecoderState {
     lease: Arc<()>,
+    _output_lease: Arc<()>,
     stopping: AtomicBool,
     panicked: AtomicBool,
     exited: AtomicBool,
@@ -249,13 +250,18 @@ impl SampleWindow for NativeWindow {
         decoder: StreamDecoder,
         range: ReadRange,
         mut errors: DecodeErrors,
-        _: &super::PcmPump,
+        pump: &super::PcmPump,
     ) -> Result<Self, AudioStreamError> {
+        // Register before preparation. DecoderThread holds state through join,
+        // even when a changed output rejects publication and drops the window.
+        let state = Arc::new(DecoderState {
+            _output_lease: pump.worker_lease(),
+            ..Default::default()
+        });
         // Prime the initial packet before admission so an invalid start cannot replace current BGM.
         let window = DecodedWindow::new(decoder, range)?;
         let (send, batches) = pcm_queue();
         let (requests, read_requests) = command_writer_and_reader();
-        let state = Arc::new(DecoderState::default());
         let worker = spawn_decoder(&state, move |state| {
             if let Err(_panic) = catch_unwind(AssertUnwindSafe(|| {
                 prefetch(window, send, read_requests, &state.stopping, &mut errors);

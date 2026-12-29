@@ -17,6 +17,7 @@ struct TrackedSource {
     bytes: Cursor<Vec<u8>>,
     dropped: mpsc::Sender<thread::ThreadId>,
     panic_off_thread: Option<thread::ThreadId>,
+    release: Option<Mutex<mpsc::Receiver<()>>>,
 }
 
 impl Read for TrackedSource {
@@ -49,6 +50,9 @@ impl MediaSource for TrackedSource {
 impl Drop for TrackedSource {
     fn drop(&mut self) {
         let _ = self.dropped.send(thread::current().id());
+        if let Some(rx) = &mut self.release {
+            let _ = rx.get_mut().unwrap().recv_timeout(Duration::from_secs(5));
+        }
     }
 }
 
@@ -59,6 +63,7 @@ fn stop_and_drop_release_the_media_source_on_the_decoder_thread() {
         let decoder = StreamDecoder::open(Box::new(TrackedSource {
             bytes: Cursor::new(test_ogg::fixture()),
             dropped,
+            release: None,
             panic_off_thread: None,
         }))
         .unwrap();
@@ -97,6 +102,7 @@ fn decoder_panic_survives_a_subsequent_seek() {
     let decoder = StreamDecoder::open(Box::new(TrackedSource {
         bytes: Cursor::new(test_ogg::fixture()),
         dropped,
+        release: None,
         panic_off_thread: Some(thread::current().id()),
     }))
     .unwrap();
@@ -153,4 +159,64 @@ fn reaper_releases_exited_workers_while_another_decoder_is_live() {
     }
     assert!(!stalled.exited.load(Ordering::Acquire));
     drop(unblock);
+}
+
+#[test]
+fn rejected_native_start_keeps_its_runtime_pending_until_worker_join() {
+    use crate::{AudioBusId, AudioError, AudioMixer, AudioPlugin, mixer::VoiceError};
+    use nara_app::{App, RuntimeCandidateRetirementState, RuntimeClosePolicy, RuntimeInstance};
+    use std::time::Instant;
+    let app = || {
+        let mut app = App::new();
+        app.add_plugin(AudioPlugin::mock()).unwrap();
+        app
+    };
+    let close = |app| {
+        RuntimeInstance::start_with_close_policy(app, RuntimeClosePolicy::new(Duration::ZERO))
+            .unwrap()
+            .finish()
+    };
+    let mut owner = app();
+    let mut mixer = owner.world_mut().unwrap().resource_mut::<AudioMixer>();
+    let (dropped, retiring) = mpsc::channel();
+    let (release, blocked) = mpsc::channel();
+    let decoder = StreamDecoder::open(Box::new(TrackedSource {
+        bytes: Cursor::new(test_ogg::fixture()),
+        dropped,
+        panic_off_thread: None,
+        release: Some(Mutex::new(blocked)),
+    }))
+    .unwrap();
+    let settings = AudioStreamSettings::default()
+        .resolve(decoder.info())
+        .unwrap();
+    let data = super::super::StreamSoundData::new(
+        decoder,
+        settings,
+        (crate::AudioOutput::Device, mixer.pump.clone()),
+    );
+    mixer.change_epoch_after_prepare();
+    assert!(matches!(
+        mixer
+            .sound_bus(&AudioBusId::BGM)
+            .unwrap()
+            .play_stream(data, 1.),
+        Err(VoiceError::Output(AudioError::OutputChanged))
+    ));
+    assert_ne!(
+        retiring.recv_timeout(Duration::from_secs(3)).unwrap(),
+        thread::current().id()
+    );
+    let mut pending = close(owner).unwrap_err();
+    assert_eq!(
+        pending.drive_retirement(),
+        RuntimeCandidateRetirementState::RetirementIncomplete
+    );
+    assert!(close(app()).is_ok());
+    release.send(()).unwrap();
+    let deadline = Instant::now() + Duration::from_secs(3);
+    while pending.drive_retirement() != RuntimeCandidateRetirementState::Retired {
+        assert!(Instant::now() < deadline);
+        thread::yield_now();
+    }
 }

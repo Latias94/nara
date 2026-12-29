@@ -456,10 +456,16 @@ impl AudioMixer {
         ))
     }
     pub(super) fn sync_graph(&mut self) -> Result<(), AudioError> {
-        if let Some(g) = &self.graph
-            && (g.format != self.master.effects.budget().format()
-                || g.exchange.load(Ordering::Acquire) == RELEASED)
-        {
+        // A claimed dry release cannot be cancelled. If its receipt arrived
+        // after timeout, rebuild the last committed controls just like a retired DAG.
+        let rebuild = match &self.graph {
+            Some(g) => {
+                g.format != self.master.effects.budget().format()
+                    || g.exchange.load(Ordering::Acquire) == RELEASED
+            }
+            None => self.dry.exchange.load(Ordering::Acquire) == RELEASED,
+        };
+        if rebuild {
             self.install_graph(AudioMixGraph::compile(&self.live_source())?)?;
         }
         Ok(())

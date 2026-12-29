@@ -267,7 +267,22 @@ pub enum AudioError {
 }
 
 type RenderControl = Arc<OutputControl>;
+/// Weak identity keeps asynchronous requests from extending renderer lifetime.
+pub(crate) struct OutputIdentity(std::sync::Weak<OutputControl>);
+impl OutputIdentity {
+    pub(crate) fn matches(&self, target: &Self, epoch: crate::AudioEpoch) -> bool {
+        self.same_output(target)
+            && self.0.upgrade().is_some_and(|output| {
+                output.epoch.load(Ordering::Acquire) == epoch.non_zero().get()
+            })
+    }
+    pub(crate) fn same_output(&self, target: &Self) -> bool {
+        self.0.ptr_eq(&target.0)
+    }
+}
 struct OutputControl {
+    #[cfg(test)]
+    change_epoch_after_prepare: AtomicBool,
     render: std::sync::Mutex<AudioRenderControl>,
     fatal: Arc<AtomicBool>,
     epoch: Arc<AtomicU64>,
@@ -275,6 +290,8 @@ struct OutputControl {
 impl OutputControl {
     fn new(control: AudioRenderControl) -> Self {
         Self {
+            #[cfg(test)]
+            change_epoch_after_prepare: AtomicBool::new(false),
             fatal: control.fault_flag(),
             epoch: control.epoch_counter(),
             render: std::sync::Mutex::new(control),
@@ -606,6 +623,7 @@ impl AudioMixer {
     fn reap_voices(&self) {
         let _ = self.render.0.reclaim();
         self.pump.reap();
+        close::retry_late_reclaim(false);
     }
     pub(crate) fn graph_latency_frames(&self) -> u64 {
         self.graph.as_ref().map_or(0, |g| g.latency_frames as u64)
@@ -641,6 +659,16 @@ impl AudioMixer {
             std::num::NonZeroU64::new(self.render.0.epoch.load(Ordering::Acquire))
                 .expect("nonzero output epoch"),
         )
+    }
+    pub(crate) fn output_identity(&self) -> OutputIdentity {
+        OutputIdentity(Arc::downgrade(&self.render.0))
+    }
+    #[cfg(test)]
+    pub(crate) fn change_epoch_after_prepare(&self) {
+        self.render
+            .0
+            .change_epoch_after_prepare
+            .store(true, Ordering::Release);
     }
 
     /// Retire the old mixer with bounded waiting, then open a fresh output.

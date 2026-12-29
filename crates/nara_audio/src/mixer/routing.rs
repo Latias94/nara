@@ -6,24 +6,34 @@ use std::sync::atomic::Ordering;
 type Chains = Vec<Vec<Box<dyn Effect>>>;
 pub(super) struct DryRouting {
     chains: Chains,
+    #[cfg(test)]
+    pub delay_receipt: std::sync::Arc<std::sync::atomic::AtomicBool>,
     returned: rtrb::Producer<Chains>,
     exchange: std::sync::Arc<std::sync::atomic::AtomicU32>,
 }
 pub(super) struct DryControl {
     pub exchange: std::sync::Arc<std::sync::atomic::AtomicU32>,
     retired: std::sync::Mutex<rtrb::Consumer<Chains>>,
+    #[cfg(test)]
+    pub delay_receipt: std::sync::Arc<std::sync::atomic::AtomicBool>,
 }
 impl DryControl {
     pub fn new() -> (Self, DryRouting) {
+        #[cfg(test)]
+        let delay_receipt = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
         let (returned, retired) = rtrb::RingBuffer::new(1);
         let exchange = std::sync::Arc::new(std::sync::atomic::AtomicU32::new(RUNNING));
         (
             Self {
+                #[cfg(test)]
+                delay_receipt: delay_receipt.clone(),
                 exchange: exchange.clone(),
                 retired: std::sync::Mutex::new(retired),
             },
             DryRouting {
                 chains: Vec::with_capacity(super::MAX_AUDIO_BUSES + 1),
+                #[cfg(test)]
+                delay_receipt,
                 returned,
                 exchange,
             },
@@ -89,6 +99,10 @@ impl GraphRenderer {
                 dry.chains.push(std::mem::take(&mut bus.effects));
             }
             assert!(dry.returned.push(std::mem::take(&mut dry.chains)).is_ok());
+            #[cfg(test)]
+            if dry.delay_receipt.load(Ordering::Acquire) {
+                return;
+            }
             dry.exchange.store(RELEASED, Ordering::Release);
         }
         for plan in self.previous.iter_mut().chain(&mut self.active) {

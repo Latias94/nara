@@ -354,6 +354,14 @@ impl VoiceSlots {
                 return Err(VoiceError::IntoSoundError(error));
             }
         };
+        #[cfg(test)]
+        if self
+            .control
+            .change_epoch_after_prepare
+            .swap(false, Ordering::AcqRel)
+        {
+            self.control.epoch.fetch_add(1, Ordering::Release);
+        }
         let status = Arc::new(VoiceStatus {
             generation: Default::default(),
             gate,

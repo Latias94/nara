@@ -1,5 +1,7 @@
 use super::*;
-use crate::{AudioStream, AudioStreamError, stream::MusicDecoder};
+use crate::{
+    AudioEpoch, AudioStream, AudioStreamError, mixer::OutputIdentity, stream::MusicDecoder,
+};
 use kira::Frame;
 use nara_asset::{AssetProductRef, RuntimeAssetSource};
 use std::sync::Mutex;
@@ -31,7 +33,7 @@ pub struct MusicPrefetch {
     fill_frames: usize,
     stream: Option<AudioStream>,
     decoder: Option<Mutex<MusicDecoder>>,
-    lease: Option<Arc<()>>,
+    lease: Option<(Arc<()>, OutputIdentity, AudioEpoch)>,
     tx: Mutex<rtrb::Producer<(u64, Frame)>>,
     rx: Option<Mutex<rtrb::Consumer<(u64, Frame)>>>,
     cursor: u64,
@@ -113,13 +115,15 @@ impl MusicPrefetch {
             return Err(AudioError::PendingGesture);
         }
         let stamp = mixer.render_control()?.stamp(0);
+        let output = mixer.output_identity();
+        let epoch = mixer.audio_epoch();
         let lease = mixer.reserve_music_decoder()?;
         self.decoder = Some(Mutex::new(MusicDecoder::open(
             self.stream.as_ref().unwrap(),
             range.start,
             range.end,
         )?));
-        self.lease = Some(lease);
+        self.lease = Some((lease, output, epoch));
         self.state = State::Priming;
         if let Err(error) = self.fill_up_to(self.prime_frames) {
             self.retire();
@@ -172,6 +176,12 @@ impl MusicPrefetch {
         self.state = State::Retiring;
         self.decoder = None;
         self.lease = None;
+    }
+
+    pub(super) fn owned_by(&self, output: &OutputIdentity) -> bool {
+        self.lease
+            .as_ref()
+            .is_some_and(|(_, owner, epoch)| owner.matches(output, *epoch))
     }
     pub(super) fn arm(&mut self, order: u64) -> Box<StreamStem> {
         self.state = State::Armed;
