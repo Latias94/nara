@@ -127,7 +127,7 @@ impl SpatialAiWorld {
             |a, t| view.eqs_scores.get(&(a, t)).copied(),
             &mut self.wakes,
         )?;
-        self.wakes[..n].sort_by_key(|w| (w.agent, w.tag));
+        self.wakes[..n].sort_unstable_by_key(|w| (w.agent, w.tag));
         for &w in &self.wakes[..n] {
             k.push_extension_mandatory(w)?;
         }

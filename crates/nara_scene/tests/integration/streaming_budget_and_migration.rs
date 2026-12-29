@@ -2433,6 +2433,139 @@ fn b_p2_4_per_placement_lease_transfer_and_graph_revision_refresh() {
     );
 }
 
+fn load_ready_region(app: &mut App, region: RegionId) -> SceneActivationKey {
+    let instance = app
+        .world_mut()
+        .unwrap()
+        .resource_mut::<SceneManager>()
+        .load_region_scene(region);
+    until(app, |app| {
+        let manager = app.world().resource::<SceneManager>();
+        (manager.state(instance) == Some(&SceneLoadState::Ready)).then(|| {
+            SceneActivationKey::new(region, instance, manager.generation(instance).unwrap())
+        })
+    })
+}
+
+fn late_ledger_app() -> App {
+    let scene = asset_id(41);
+    let mut app = base_app(build_source(vec![(
+        scene,
+        multi_entity_doc(scene, 41, 2, 0.0),
+    )]));
+    let world = app.world_mut().unwrap();
+    world.remove_resource::<PartitionChunkLedger>();
+    nara_asset::load_asset_sync::<SceneAsset>(world, scene).unwrap();
+    app
+}
+
+fn assert_region_bindings(app: &App, key: SceneActivationKey) {
+    let world = app.world();
+    let ledger = world.resource::<PartitionChunkLedger>();
+    let manager = world.resource::<SceneManager>();
+    assert_eq!(ledger.active_instance(key.region), Some(key.instance));
+    assert_eq!(ledger.active_generation(key.region), Some(key.generation));
+    assert_eq!(ledger.live_entity_count(key.region), 2);
+    for slot in 1..=2 {
+        let uuid = entity_uuid(41, slot);
+        let entity = manager.entities(key.instance).unwrap()[&uuid];
+        assert!(world.get_entity(entity).is_ok());
+        assert_eq!(ledger.live_entity(key.region, uuid), Some(entity));
+        let active = ledger
+            .active_placement(PersistentPlacementId::new(key.region, uuid))
+            .unwrap();
+        assert_eq!(active.owner, OwnershipTarget::Region(key.region));
+        assert_eq!(active.instance, Some(key.instance));
+        assert_eq!(active.generation, key.generation);
+        assert_eq!(active.entity, entity);
+    }
+}
+
+#[test]
+fn late_ledger_keeps_stacked_regions_independent() {
+    let mut app = late_ledger_app();
+    let keys =
+        [-3, 5].map(|z| load_ready_region(&mut app, RegionId::new(asset_id(41), [2, -1, z])));
+    let world = app.world_mut().unwrap();
+    world.init_resource::<PartitionChunkLedger>();
+    let reports = PartitionChunkLedger::reconcile_world(world);
+    assert_eq!(reports.len(), 2);
+    for (key, report) in keys.into_iter().zip(reports) {
+        assert_eq!(report.activation, key);
+        assert_eq!(report.refusal, None);
+        assert_eq!(report.spawned_fresh, 2);
+        assert_region_bindings(&app, key);
+    }
+    assert!(PartitionChunkLedger::reconcile_world(app.world_mut().unwrap()).is_empty());
+    // The manual XY entry point can disambiguate a managed instance by its identity.
+    app.world_mut().unwrap().resource_scope(
+        |world, mut ledger: nara_ecs::Mut<PartitionChunkLedger>| {
+            let key = keys[1];
+            let repeat = ledger.reconcile_chunk(
+                world,
+                nara_scene::ChunkCoord2d::new(2, -1),
+                key.region.scene,
+                key.instance,
+                &[],
+            );
+            assert_eq!(repeat.activation, key);
+            assert!(repeat.already_reconciled);
+        },
+    );
+    assert_eq!(
+        app.world()
+            .resource::<PartitionChunkLedger>()
+            .snapshot()
+            .regions
+            .len(),
+        2
+    );
+}
+
+#[test]
+fn late_ledger_unload_clears_bindings_and_reload_advances_generation() {
+    for z in [0, 7] {
+        let mut app = late_ledger_app();
+        let region = RegionId::new(asset_id(41), [2, -1, z]);
+        let first = load_ready_region(&mut app, region);
+        assert!(first.generation > 0);
+        let world = app.world_mut().unwrap();
+        world.init_resource::<PartitionChunkLedger>();
+        assert_eq!(PartitionChunkLedger::reconcile_world(world).len(), 1);
+        assert_region_bindings(&app, first);
+        app.world_mut()
+            .unwrap()
+            .resource_mut::<SceneManager>()
+            .despawn_scene(first.instance);
+        until(&mut app, |app| {
+            app.world()
+                .resource::<SceneManager>()
+                .state(first.instance)
+                .is_none()
+                .then_some(())
+        });
+        let ledger = app.world().resource::<PartitionChunkLedger>();
+        assert_eq!(ledger.active_instance(region), None);
+        assert_eq!(ledger.active_generation(region), None);
+        assert_eq!(ledger.live_entity_count(region), 0);
+        for slot in 1..=2 {
+            assert_eq!(
+                ledger.active_placement(PersistentPlacementId::new(region, entity_uuid(41, slot))),
+                None
+            );
+        }
+        let next = load_ready_region(&mut app, region);
+        assert!(next.generation > first.generation);
+        assert_region_bindings(&app, next);
+        assert_eq!(
+            app.world()
+                .resource::<PartitionChunkLedger>()
+                .chunk_visit_count(region),
+            2
+        );
+    }
+}
+
 #[test]
 fn b_p2_6_and_b_p2_8_duplicate_region_load_suppression_and_reconcile_world_preserves_manual_regions()
  {
@@ -2504,13 +2637,14 @@ fn b_p2_6_and_b_p2_8_duplicate_region_load_suppression_and_reconcile_world_prese
     let dummy_entity = app.world_mut().unwrap().spawn_empty().id();
     app.world_mut().unwrap().resource_scope(
         |world, mut ledger: nara_ecs::Mut<PartitionChunkLedger>| {
-            ledger.reconcile_chunk(
+            let report = ledger.reconcile_chunk(
                 world,
                 nara_scene::ChunkCoord2d::new(5, 5),
                 scene_stale,
                 nara_scene::SceneInstanceId::from_raw(9999),
                 &[(stale_uuid, dummy_entity)],
             );
+            assert_eq!(report.refusal, None);
         },
     );
     assert!(

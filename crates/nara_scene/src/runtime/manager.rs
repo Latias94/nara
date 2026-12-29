@@ -1011,14 +1011,23 @@ impl SceneManager {
         })
     }
 
-    pub(crate) fn ready_region_instances(
+    pub(crate) fn ready_region_activation(
         &self,
-    ) -> impl Iterator<Item = (RegionId, SceneInstanceId)> + '_ {
-        self.instances.iter().filter_map(|(&instance, entry)| {
-            (entry.state == SceneLoadState::Ready)
-                .then_some(entry.region.map(|region| (region, instance)))
-                .flatten()
-        })
+        instance: SceneInstanceId,
+    ) -> Option<SceneActivationKey> {
+        let entry = self.instances.get(&instance)?;
+        entry.state.is_ready().then_some(SceneActivationKey::new(
+            entry.region?,
+            instance,
+            entry.generation,
+        ))
+    }
+
+    /// Both partition preloads and direct region loads register here, in region order.
+    pub(crate) fn ready_region_activations(&self) -> impl Iterator<Item = SceneActivationKey> + '_ {
+        self.region_instances
+            .values()
+            .filter_map(|&instance| self.ready_region_activation(instance))
     }
 
     #[must_use]

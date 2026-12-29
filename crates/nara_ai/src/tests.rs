@@ -179,12 +179,27 @@ fn abandoned_callback_is_rejected_on_exact_execution_reuse() {
     assert_ne!(r.callback(key).unwrap(), old);
     assert!(!r.effects().is_empty());
     let mut inputs = AiInputs::default();
+    let current = r.callback(key).unwrap();
+    inputs
+        .push_feedback(&r, current, TaskStatus::Success)
+        .unwrap();
     inputs.feedback.push((old, TaskStatus::Success));
+    inputs.events.push(AgentEvent {
+        agent: AgentId(1),
+        event_code: 7,
+    });
+    let before = r.kernel().canonical_digest();
     assert_eq!(
         r.step(Tick(1), &AiReadView::default(), &mut inputs)
             .unwrap_err(),
         AiError::StaleCallback
     );
+    assert_eq!(r.kernel().canonical_digest(), before);
+    assert_eq!(
+        inputs.feedback,
+        [(current, TaskStatus::Success), (old, TaskStatus::Success)]
+    );
+    assert_eq!(inputs.events.len(), 1);
     assert!(r.effects().is_empty());
     step(&mut r, 1);
 }
@@ -226,28 +241,169 @@ fn effect_delivery_replay_and_inclusive_settlement() {
     }
 }
 #[test]
+fn duplicate_admissions_have_identical_digests_across_permutations() {
+    let simulate = |seed| {
+        let mut rng = nara_core::DeterministicRng::from_seed(seed);
+        let mut r = simple();
+        r.sync_agents((0..4).map(agent)).unwrap();
+        step(&mut r, 0);
+        let mut inputs = AiInputs::default();
+        for slot in r.kernel().committed_slots() {
+            let cb = r.callback(slot.key).unwrap();
+            for i in 0..16 {
+                inputs.events.push(AgentEvent {
+                    agent: cb.key.agent,
+                    event_code: i % 2,
+                });
+                inputs.feedback.push((
+                    cb,
+                    if i % 2 == 0 {
+                        TaskStatus::Running
+                    } else {
+                        TaskStatus::Success
+                    },
+                ));
+                inputs.invalidations.push(AgentInvalidation {
+                    agent: cb.key.agent,
+                    channel: (i % 2 == 0).then_some(ChannelId(0)),
+                });
+            }
+        }
+        assert_eq!(inputs.feedback.len(), 64);
+        rng.shuffle(&mut inputs.events);
+        rng.shuffle(&mut inputs.feedback);
+        rng.shuffle(&mut inputs.invalidations);
+        let digest = r
+            .step(Tick(1), &AiReadView::default(), &mut inputs)
+            .unwrap()
+            .summary(None, None)
+            .summary
+            .digest;
+        assert!(
+            inputs.events.is_empty()
+                && inputs.feedback.is_empty()
+                && inputs.invalidations.is_empty()
+        );
+        [digest, step(&mut r, 2)]
+    };
+    let baseline = simulate(0);
+    for seed in 1..=8 {
+        assert_eq!(simulate(seed), baseline);
+    }
+}
+
+#[test]
 fn overload_preserves_accepted_prefix_and_rejected_tail() {
     let mut r = simple();
     r.sync_agents([agent(1)]).unwrap();
+    let mut expected = simple();
+    expected.sync_agents([agent(1)]).unwrap();
     let n = r.kernel.config().mandatory.max_events_and_invalidations;
-    let mut inputs = AiInputs {
-        events: (0..=n)
-            .rev()
-            .map(|event_code| AgentEvent {
-                agent: AgentId(1),
-                event_code,
-            })
-            .collect(),
-        ..Default::default()
+    let event = |i: u32| AgentEvent {
+        agent: AgentId(1),
+        event_code: i / 3,
     };
+    let mut inputs = AiInputs::default();
+    inputs.events.extend((0..n + 19).map(event));
+    nara_core::DeterministicRng::from_seed(122).shuffle(&mut inputs.events);
+    for i in 0..n {
+        expected.kernel.push_event(event(i)).unwrap();
+    }
     assert_eq!(
         r.step(Tick(0), &AiReadView::default(), &mut inputs)
             .unwrap_err(),
         AiError::Core(KrisixError::MandatoryOverload)
     );
     assert_eq!(r.watermarks().events, n as usize);
-    assert_eq!(inputs.events[0].event_code, n);
+    assert_eq!(inputs.events, (n..n + 19).map(event).collect::<Vec<_>>());
+    assert_eq!(
+        r.kernel().canonical_digest(),
+        expected.kernel().canonical_digest()
+    );
     assert_eq!(r.kernel.min_next_tick(), Tick(0));
+}
+
+#[test]
+fn feedback_overload_splits_duplicate_keys_at_the_exact_capacity() {
+    let ready = || {
+        let mut r = simple();
+        r.sync_agents([agent(1), agent(2)]).unwrap();
+        step(&mut r, 0);
+        r
+    };
+    let mut r = ready();
+    let mut expected = ready();
+    let n = r.kernel.config().mandatory.max_feedback as usize;
+    let mut sorted = Vec::new();
+    for slot in r.kernel.committed_slots() {
+        let cb = r.callback(slot.key).unwrap();
+        for status in [
+            TaskStatus::Running,
+            TaskStatus::Success,
+            TaskStatus::Failure,
+        ] {
+            sorted.extend(std::iter::repeat_n((cb, status), n / 4 + 1));
+        }
+    }
+    for &(cb, status) in &sorted[..n] {
+        expected
+            .kernel
+            .push_feedback(ActionFeedback {
+                key: cb.key,
+                status,
+            })
+            .unwrap();
+    }
+    let mut inputs = AiInputs {
+        feedback: sorted.clone(),
+        ..Default::default()
+    };
+    nara_core::DeterministicRng::from_seed(27).shuffle(&mut inputs.feedback);
+    assert_eq!(
+        r.step(Tick(1), &AiReadView::default(), &mut inputs)
+            .unwrap_err(),
+        AiError::Core(KrisixError::MandatoryOverload)
+    );
+    assert_eq!(inputs.feedback, sorted[n..]);
+    assert_eq!(
+        r.kernel().canonical_digest(),
+        expected.kernel().canonical_digest()
+    );
+}
+
+#[test]
+fn shared_event_budget_truncates_invalidations_in_canonical_order() {
+    let mut r = simple();
+    let mut expected = simple();
+    let mut inputs = AiInputs::default();
+    let n = r.kernel.config().mandatory.max_events_and_invalidations as usize;
+    let event = AgentEvent {
+        agent: AgentId(2),
+        event_code: 7,
+    };
+    inputs.events.push(event);
+    expected.kernel.push_event(event).unwrap();
+    let invalidations: Vec<_> = (0..n + 9)
+        .map(|i| AgentInvalidation {
+            agent: AgentId((i / 4) as u64),
+            channel: (i % 4 >= 2).then_some(ChannelId(0)),
+        })
+        .collect();
+    for &inv in &invalidations[..n - 1] {
+        expected.kernel.push_invalidation(inv).unwrap();
+    }
+    inputs.invalidations.extend(invalidations.iter().rev());
+    assert_eq!(
+        r.step(Tick(0), &AiReadView::default(), &mut inputs)
+            .unwrap_err(),
+        AiError::Core(KrisixError::MandatoryOverload)
+    );
+    assert!(inputs.events.is_empty());
+    assert_eq!(inputs.invalidations, &invalidations[n - 1..]);
+    assert_eq!(
+        r.kernel().canonical_digest(),
+        expected.kernel().canonical_digest()
+    );
 }
 #[test]
 fn plugin_admits_and_replays_actual_timeline() {
@@ -636,6 +792,55 @@ fn spatial(side: u16) -> SpatialAiWorld {
     .unwrap();
     SpatialAiWorld::new(grid, flow, graph, EqsPool::new_owned(4, 4).unwrap())
 }
+#[cfg(feature = "spatial")]
+#[test]
+fn expired_eqs_queries_enqueue_exact_agent_then_tag_order() {
+    use krisix_spatial::prelude::*;
+    let _fp = DeterministicFpGuard::enter();
+    const COUNT: usize = 2048;
+    let s = spatial(1);
+    let mut s = SpatialAiWorld::new(
+        s.grid,
+        s.flow,
+        s.graph,
+        EqsPool::new_owned(COUNT, 1).unwrap(),
+    );
+    let mut rng = nara_core::DeterministicRng::from_seed(122);
+    let mut wakes = Vec::with_capacity(COUNT);
+    for _ in 0..COUNT {
+        let agent = AgentId(u64::from(rng.next_u32_bounded(32)));
+        let id = s
+            .eqs
+            .submit(
+                EqsRequest {
+                    agent,
+                    top_k: 1,
+                    restart_policy: EqsRestartPolicy::FailOnChange,
+                    timeout: TickDelta(1),
+                },
+                s.graph.source_stamp(),
+                Tick(0),
+            )
+            .unwrap();
+        wakes.push((agent, id.0 as u32));
+    }
+    let b = brain(ActionDeliveryPolicy::Continuous, false);
+    let mut cfg = KernelConfig::for_brain(&b, 64, 8);
+    cfg.mandatory.max_extension_mandatory = COUNT as u32;
+    let mut actual = Kernel::new_shared(b.clone(), cfg).unwrap();
+    let mut expected = Kernel::new_shared(b, cfg).unwrap();
+    wakes.sort();
+    for (agent, tag) in wakes {
+        expected
+            .push_extension_mandatory(ExtensionMandatoryItem { agent, tag })
+            .unwrap();
+    }
+    s.advance(Tick(1), &AiReadView::default(), &mut actual)
+        .unwrap();
+    // The kernel digest includes each pending wake in insertion order.
+    assert_eq!(actual.canonical_digest(), expected.canonical_digest());
+}
+
 #[cfg(feature = "spatial")]
 #[test]
 fn mid_search_wall_masks_stale_front_and_agent_despawn_releases_eqs() {
