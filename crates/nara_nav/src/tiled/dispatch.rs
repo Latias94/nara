@@ -346,7 +346,7 @@ struct BakeResources<'w> {
 fn dispatch_bakes<const FIXED: bool>(
     resources: BakeResources<'_>,
     mut state: ResMut<BakeState>,
-    obstacles: Query<(Entity, &NavObstacle3d), With<Transform>>,
+    obstacles: Query<(Entity, &NavObstacle3d, Option<&crate::NavObstacleIsland>), With<Transform>>,
     identities: Query<&EntityIdentity>,
     poses: PoseQuery<'_, '_>,
 ) {
@@ -377,7 +377,10 @@ fn dispatch_bakes<const FIXED: bool>(
     }
     state.poses.clear();
     let source_to_local = grid.source_to_local;
-    let obstacles = obstacles.iter().filter_map(|(entity, obstacle)| {
+    let obstacles = obstacles.iter().filter_map(|(entity, obstacle, island)| {
+        if island.is_some_and(crate::NavObstacleIsland::is_moving) {
+            return None;
+        }
         let pose = state.poses.resolve(entity, &poses)?;
         SourceObstacle::new(
             entity,

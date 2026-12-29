@@ -182,12 +182,18 @@ impl OffMeshLinkId {
 #[derive(Clone, Copy, Debug, thiserror::Error, PartialEq, Eq)]
 #[non_exhaustive]
 pub enum NavQueryError {
+    #[error("invalid remaining gangplank dwell interval")]
+    InvalidDwell,
     #[error("no navigation mesh is installed")]
     NoMesh,
     #[error("navigation triangle {0} does not exist")]
     InvalidTriangle(u32),
     #[error("navigation area {0:?} must be within 0..64")]
     InvalidArea(NavAreaId),
+    #[error("navigation bounds must be finite and ordered")]
+    InvalidBounds,
+    #[error("navigation area transaction failed: {0:?}")]
+    AreaEdit(hodox::TransactionError),
     #[error("navigation cost multipliers must be finite and positive")]
     InvalidCost,
     #[error("both navigation link endpoints must be finite and within snap distance of the mesh")]

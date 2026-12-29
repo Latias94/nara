@@ -1,7 +1,7 @@
 use super::*;
 use hodox::{
     IslandPose3d, TilePackage3d, TransactionError,
-    identity::{IslandId, SurfaceKey, TileCoord, TileVariantId},
+    identity::{IslandId, TileCoord, TileVariantId},
     verim::DVec3 as H,
 };
 pub(crate) fn to_h(p: DVec3) -> H {
@@ -31,12 +31,7 @@ pub enum NavRaycastOutcome3d {
     Hit(NavRaycastHit3d),
 }
 
-#[derive(Clone, Copy, Debug, PartialEq)]
-pub(crate) struct Carve {
-    pub(crate) base: DVec3,
-    pub(crate) radius: f64,
-    pub(crate) height: f64,
-}
+pub(crate) use crate::runtime::Carve;
 
 impl NavMesh3dQuery {
     /// Traces a segment in XZ from the floor nearest `start.y` at the start's XZ position.
@@ -93,55 +88,50 @@ impl NavMesh3dQuery {
             }),
         }
     }
-    /// Samples reachable ground within the 3D radius of `center`, using a deterministic seed.
-    /// Reachability follows available portals and directed links, including routes that pass
-    /// outside the radius. Sampling favors larger intersecting faces and stays on the surface.
+    crate::runtime::local::local_queries!(Vec3, as_dvec3, as_vec3, source_to_local, NavPath3d);
     #[must_use]
-    pub fn random_reachable_point(&self, center: Vec3, radius: f32, seed: u64) -> Option<Vec3> {
-        self.random_reachable_point_with_filter(center, radius, seed, &self.filter)
-    }
-
-    #[must_use]
-    pub fn random_reachable_point_with_filter(
+    pub fn find_path_to_any_with_filter(
         &self,
-        center: Vec3,
-        radius: f32,
-        seed: u64,
+        start: Vec3,
+        goals: &[Vec3],
+        snap: f32,
         filter: &NavQueryFilter,
-    ) -> Option<Vec3> {
-        let origin = to_h(center.as_dvec3() - self.source_to_local);
-        let start = self.runtime.endpoint(origin, radius, filter)?;
+    ) -> Option<(usize, NavPath3d)> {
+        if !snap.is_finite() {
+            return None;
+        }
+        self.surface.as_ref()?;
+        let project = |p: Vec3| {
+            self.runtime
+                .endpoint(to_h(p.as_dvec3() - self.source_to_local), snap, filter)
+        };
+        let (index, output) =
+            self.runtime
+                .plan_any(project(start)?, goals.iter().copied().map(project), filter)?;
+        Some((index, self.live_path(output)?))
+    }
+    fn areas_changed(&mut self) {
+        self.revision = Arc::new(());
         let view = self.view();
-        let mut sample = start.point;
-        for i in 0..16 {
-            let hit = self
-                .runtime
-                .sample(|scratch| {
-                    view.query().sample_reachable(
-                        start.point,
-                        self.runtime.filter(filter),
-                        seed.wrapping_add(i),
-                        hodox::QueryBudget(u32::MAX),
-                        scratch,
-                    )
-                })
-                .ok()??;
-            if from_h(hit.point).distance(from_h(origin)) <= f64::from(radius) {
-                sample = hit.point;
-                break;
-            }
-            if hit.key == start.key {
-                sample = to_h(
-                    from_h(start.point)
-                        + (from_h(hit.point) - from_h(start.point)).clamp_length_max(
-                            (f64::from(radius) - from_h(start.point).distance(from_h(origin)))
-                                .max(0.)
-                                * 0.95,
-                        ),
-                );
+        if let Some(surface) = &mut self.surface {
+            let mut areas = surface.areas.iter_mut();
+            for (&product, tile) in surface
+                .asset
+                .bundle()
+                .tiles
+                .iter()
+                .filter(|(k, _)| k.variant.0 == 0)
+            {
+                for (face, area) in areas.by_ref().take(tile.triangles.len()).enumerate() {
+                    if let Some(id) = view.base_face_area(hodox::identity::BaseFaceRef {
+                        product,
+                        face: face as u32,
+                    }) {
+                        *area = NavAreaId(id.index() as u8);
+                    }
+                }
             }
         }
-        Some((from_h(sample) + self.source_to_local).as_vec3())
     }
     pub fn begin_tick(&mut self, tick: u64) {
         self.runtime.history.tick = self.runtime.history.tick.max(tick);
@@ -197,7 +187,12 @@ impl NavMesh3dQuery {
         self.edit(|tx| tx.mount_tile_on_island(id, coord, tile))
     }
     pub fn unmount_island(&mut self, id: IslandId) -> Result<(), TransactionError> {
-        self.edit(|tx| tx.unmount_island(id))
+        self.publish_surface(|runtime| runtime.unmount_island(id))?;
+        if let Some(surface) = &mut self.surface {
+            surface.carves.retain(|o| o.island != id);
+        }
+        self.revision = Arc::new(());
+        Ok(())
     }
     pub fn set_tile_variant(
         &mut self,
@@ -229,49 +224,20 @@ impl NavMesh3dQuery {
         self.edit(|tx| tx.set_island_pose(id, pose))?;
         Ok(true)
     }
-    pub(crate) fn constrain_step(
+    pub(crate) fn source_point(&self, point: DVec3) -> H {
+        to_h(point - self.source_to_local)
+    }
+    pub(crate) fn live_path(
         &self,
-        start: DVec3,
-        end: DVec2,
-        filter: &NavQueryFilter,
-        current: &mut Option<SurfaceKey>,
-    ) -> Option<(DVec3, bool)> {
-        let point = to_h(start - self.source_to_local);
-        let view = self.view();
-        let f = self.runtime.filter(filter);
-        let loc = match *current {
-            Some(key) => hodox::SurfaceLocation3d { key, point },
-            None => self.runtime.nearest(point, 0.001, filter)?,
-        };
-        let loc = if let Some(valid) = view.query().validate_location(loc, f) {
-            valid
-        } else {
-            let hit = self.runtime.nearest(point, 1e-6, filter)?;
-            if (
-                hit.key.island,
-                hit.key.incarnation,
-                hit.key.tile,
-                hit.key.sheet,
-            ) != (
-                loc.key.island,
-                loc.key.incarnation,
-                loc.key.tile,
-                loc.key.sheet,
-            ) {
-                return None;
-            }
-            hit
-        };
-        let ray = view.query().nav_raycast_from(
-            loc,
-            to_h(DVec3::new(end.x, start.y, end.y) - self.source_to_local),
-            f,
-        );
-        *current = Some(ray.last?);
-        Some((
-            from_h(ray.position) + self.source_to_local,
-            ray.outcome == hodox::NavRaycastOutcome::Hit,
-        ))
+        output: crate::runtime::Planned<hodox::verim::DVec3>,
+    ) -> Option<NavPath3d> {
+        NavPath3d::from_output(
+            &self.runtime,
+            output,
+            self.source_to_local,
+            self.surface.as_ref()?.generation.clone(),
+            |id| self.off_mesh_link_revision(id),
+        )
     }
     pub(crate) fn set_carves(&mut self, carves: Vec<Carve>) -> bool {
         self.update_carves(carves.into_iter(), &mut Vec::new())
@@ -284,41 +250,46 @@ impl NavMesh3dQuery {
         let Some(surface) = &self.surface else {
             return false;
         };
+        let view = self.view();
+        let carves = carves.filter(|c| c.island.0 == 0 || view.island(c.island).is_some());
         let unchanged = carves.clone().eq(surface.carves.iter().copied());
-        if unchanged {
-            if self.runtime.world.next_dirty_tile().is_none()
-                || !self
+        let published = if unchanged {
+            self.runtime.world.next_dirty_tile().is_some()
+                && self
                     .publish_surface(|runtime| runtime.carve(32))
-                    .is_ok_and(|r| !r.publications.is_empty())
-            {
-                return false;
-            }
+                    .is_ok_and(|report| !report.publications.is_empty())
         } else {
             let previous_count = surface.carves.len();
             let next = carves.collect::<Vec<_>>();
-            if self
-                .publish_surface(|runtime| {
-                    runtime.replace_obstacles(next.iter().map(|c| {
-                        let r = DVec3::new(c.radius, 0., c.radius);
-                        (to_h(c.base - r), to_h(c.base + r + DVec3::Y * c.height))
-                    }))?;
-                    if next.len() < previous_count {
-                        let _ = runtime.carve(32);
-                    }
-                    Ok(())
-                })
-                .is_err()
-            {
+            let resolved = self
+                .runtime
+                .resolve_carves(&surface.carves, &next, DVec3::ZERO);
+            let Ok(published) = self.publish_surface(|runtime| {
+                let changed = runtime.replace_obstacles(resolved.into_iter())?;
+                // Preserve the existing safety-mask tick for static round obstacles.
+                // Rotated solids and deck attachments need the exact cut immediately.
+                if !changed
+                    || next.len() < previous_count
+                    || next.iter().any(|c| c.yaw.is_some() || c.island.0 != 0)
+                {
+                    return Ok(!runtime.carve(32)?.publications.is_empty());
+                }
+                Ok(false)
+            }) else {
                 return false;
-            }
+            };
             self.surface.as_mut().unwrap().carves = next;
+            published
+        };
+        if unchanged && !published {
+            return false;
         }
         self.carve_revision = Arc::new(());
         self.surface
             .as_mut()
             .unwrap()
             .update_mask(&self.runtime.world.view(), masked)
-            || unchanged
+            || published
     }
 }
 impl SurfaceQuery {

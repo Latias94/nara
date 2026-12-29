@@ -1,11 +1,19 @@
 //! Single writer and ordered local publication history shared by both dimensions.
+mod areas;
+mod corridor;
+pub(crate) mod local;
+mod obstacle;
+
 use crate::{NavQueryError, NavQueryFilter, OffMeshLinkId, OffMeshLinkPolicy};
+pub(crate) use corridor::{ApplyStep, LiveCorridor, SurfaceStepResult, agent_motion};
 use hodox::{
     NavChangeSet, NavTransaction, NavWorld, PathOutput, PortalDelta, QueryBudget, QueryScratch,
     SearchOutcome, SurfaceLocation, SurfacePoint, TransactionError,
     identity::{AgentProfile, ObstacleId, OffMeshLinkId as LinkId},
     verim::DVec3,
 };
+pub use obstacle::NavObstacleIsland;
+pub(crate) use obstacle::{Attachment, Carve};
 use std::{
     collections::{BTreeMap, VecDeque},
     sync::Arc,
@@ -77,6 +85,8 @@ pub(crate) struct History<V> {
     pub dimension: std::marker::PhantomData<V>,
     pub tick: u64,
     pub seq: u64,
+    // First sequence in the uninterrupted suffix of obstacle edits and Tier 1 cuts.
+    pub carve_start: u64,
     pub log: Arc<VecDeque<NavPublication>>,
 }
 #[cfg(feature = "rollback")]
@@ -101,6 +111,18 @@ pub(crate) struct RetainedRoot<V> {
 }
 impl<V: SurfacePoint> History<V> {
     pub fn record(
+        &mut self,
+        publication: hodox::NavPublication,
+        before: Arc<hodox::NavSnapshot<V>>,
+        after: &NavWorld<V>,
+    ) {
+        self.record_publication(publication, before, after);
+        self.carve_start = self.seq;
+    }
+    pub fn only_carves_since(&self, seq: u64) -> bool {
+        self.carve_start <= seq && seq < self.seq
+    }
+    fn record_publication(
         &mut self,
         hodox::NavPublication { changes, delta }: hodox::NavPublication,
         _before: Arc<hodox::NavSnapshot<V>>,
@@ -248,30 +270,19 @@ pub(crate) struct Planned<V> {
     #[cfg(feature = "rollback")]
     pub recipe: Recipe<V>,
 }
-/// Re-run the original request against its immutable root, then consume the
-/// recorded prefix. The private funnel dependencies never cross the wire.
+/// The exact publication and policy needed to validate a saved logical corridor.
 #[cfg(feature = "rollback")]
 #[derive(Debug, Clone)]
 pub(crate) struct Recipe<V> {
     pub source: ProductSource,
     pub root: Arc<hodox::NavSnapshot<V>>,
     pub profile: AgentProfile,
-    pub start: SurfaceLocation<V>,
-    pub goal: V,
-    pub end: Option<SurfaceLocation<V>>,
     pub filter: NavQueryFilter,
-    pub partial: bool,
 }
 #[cfg(feature = "rollback")]
 impl<V: PartialEq> PartialEq for Recipe<V> {
     fn eq(&self, other: &Self) -> bool {
-        self.start == other.start
-            && self.goal == other.goal
-            && self.end == other.end
-            && self.filter == other.filter
-            && self.partial == other.partial
-            && self.profile == other.profile
-            && self.root == other.root
+        self.filter == other.filter && self.profile == other.profile && self.root == other.root
     }
 }
 impl<V: SurfacePoint> Runtime<V> {
@@ -584,16 +595,11 @@ impl<V: SurfacePoint> Runtime<V> {
     }
     pub fn replace_obstacles(
         &mut self,
-        bounds: impl Iterator<Item = (V, V)>,
+        inputs: impl Iterator<Item = hodox::DynamicObstacle<V>>,
     ) -> Result<bool, TransactionError> {
         let radius = self.profile.radius();
-        let mut inputs = bounds
-            .map(|(min, max)| {
-                let mut obstacle = hodox::DynamicObstacle::aabb(
-                    V::from_xyz(snap(min.xyz(), f64::floor)),
-                    V::from_xyz(snap(max.xyz(), f64::ceil)),
-                );
-                // Round the effective footprint outward too. The profile radius may be non-dyadic.
+        let mut inputs = inputs
+            .map(|mut obstacle| {
                 obstacle.padding = (radius * 256.).ceil() / 256. - radius;
                 obstacle
             })
@@ -623,7 +629,10 @@ impl<V: SurfacePoint> Runtime<V> {
         for i in obstacles.len()..self.obstacles.len() {
             tx.remove_obstacle(ObstacleId(i as u64));
         }
-        self.commit(tx)?;
+        let before = self.world.capture();
+        let publication = self.world.commit(tx)?;
+        self.history
+            .record_publication(publication, before, &self.world);
         self.obstacles = obstacles;
         Ok(true)
     }
@@ -640,7 +649,7 @@ impl<V: SurfacePoint> Runtime<V> {
             .world
             .step_tier1_carving_at(self.history.tick, budget, limits)?;
         for p in &report.publications {
-            self.history.record(
+            self.history.record_publication(
                 hodox::NavPublication {
                     changes: p.changes.clone(),
                     delta: p.delta.clone(),
@@ -682,6 +691,15 @@ impl<V: SurfacePoint> Runtime<V> {
     pub fn sample<T>(&self, mut visit: impl FnMut(&mut QueryScratch) -> Search<T>) -> Search<T> {
         Workspace::run(V::HAS_ELEVATION, |scratch, _| visit(scratch))
     }
+    #[cfg(feature = "rollback")]
+    pub fn recipe(&self, filter: &NavQueryFilter) -> Recipe<V> {
+        Recipe {
+            source: self.history.source.clone(),
+            root: self.world.capture(),
+            profile: self.profile,
+            filter: filter.clone(),
+        }
+    }
     pub fn plan(
         &self,
         start: SurfaceLocation<V>,
@@ -716,16 +734,7 @@ impl<V: SurfacePoint> Runtime<V> {
                     Planned {
                         path,
                         #[cfg(feature = "rollback")]
-                        recipe: Recipe {
-                            source: self.history.source.clone(),
-                            root: self.world.capture(),
-                            profile: self.profile,
-                            start,
-                            goal,
-                            end,
-                            filter: filter.clone(),
-                            partial,
-                        },
+                        recipe: self.recipe(filter),
                     },
                     end.is_none() || outcome == SearchOutcome::Partial,
                 )),

@@ -175,15 +175,21 @@ impl NavFlowGridMapping {
                     oy + layer as f64 * self.floor_height,
                     oz + (y as f64 + 0.5) * self.cell_size,
                 ));
-                let open = view
+                let cost = view
                     .query()
                     .nearest_surface(point, extent, filter)
-                    .is_some();
+                    .and_then(|hit| view.resolve_surface(hit.key))
+                    .map_or(0, |face| {
+                        // Zero is solid. Quantize the effective cooked or overridden
+                        // cost in units of the configured open-cell price.
+                        let rate = filter.effective_cost(face.area, face.tile.cooked_costs());
+                        (f64::from(self.open_cost) * rate).round().clamp(1., 255.) as u8
+                    });
                 let cell = s
                     .flow
                     .local_to_cell(layer, y, x)
                     .ok_or(AiError::InvalidConfiguration)?;
-                s.set_cost(cell, if open { self.open_cost } else { 0 })?;
+                s.set_cost(cell, cost)?;
             }
             Ok(())
         };

@@ -392,8 +392,7 @@ impl<const AXES: usize> LinkKey<AXES> {
 }
 
 /// Counts each declaration once on every incident face, including inbound-only faces.
-#[cfg_attr(all(feature = "3d", feature = "rollback"), derive(Clone))]
-#[derive(Debug, Default)]
+#[derive(Clone, Debug, Default)]
 pub(crate) struct LinkBudget<const AXES: usize> {
     keys: HashSet<LinkKey<AXES>>,
     degree: HashMap<u32, usize>,

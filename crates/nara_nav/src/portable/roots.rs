@@ -240,11 +240,7 @@ macro_rules! dimension {
                     source: self.source.clone(),
                 })?;
                 w.put(&self.profile)?;
-                w.put(&self.start)?;
-                w.put(&self.goal)?;
-                w.put(&self.end)?;
-                w.put(&self.filter)?;
-                w.put(&self.partial)
+                w.put(&self.filter)
             }
             fn read(r: &mut Reader<'_>) -> Result<Self> {
                 let RetainedRoot { root, source } = r.get()?;
@@ -252,11 +248,7 @@ macro_rules! dimension {
                     root,
                     source,
                     profile: r.get()?,
-                    start: r.get()?,
-                    goal: r.get()?,
-                    end: r.get()?,
                     filter: r.get()?,
-                    partial: r.get()?,
                 })
             }
         }
@@ -290,6 +282,7 @@ macro_rules! dimension {
                 let h = &self.history;
                 w.put(&h.tick)?;
                 w.put(&h.seq)?;
+                w.put(&h.carve_start)?;
                 w.put(&h.log.len())?;
                 for ((tick, _, changes, delta), roots) in h.log.iter().zip(h.roots.iter()) {
                     w.put(tick)?;
@@ -358,6 +351,8 @@ macro_rules! dimension {
                     ..Default::default()
                 };
                 let seq = r.get::<u64>()?;
+                history.carve_start = r.get()?;
+                check(history.carve_start <= seq)?;
                 let n = r.get::<usize>()?;
                 check(n <= 1024 && seq != u64::MAX && n as u64 == seq.min(1024))?;
                 history.seq = seq - n as u64;
@@ -423,21 +418,16 @@ macro_rules! dimension {
             }
         }
         impl Recipe<$v> {
-            pub(crate) fn corridor(&self, keys: &[id::SurfaceKey]) -> Result<hodox::PathCorridor> {
-                let runtime = Runtime {
-                    world: fork(&self.root),
-                    profile: self.profile,
-                    ..Default::default()
-                };
-                let (planned, _) = runtime
-                    .plan(self.start, self.goal, self.end, &self.filter, self.partial)
-                    .map_err(|_| Invalid)?;
-                let mut corridor = planned.path.corridor;
-                let skip = corridor.len().checked_sub(keys.len()).ok_or(Invalid)?;
-                check(
-                    corridor.advance_to_visit(skip) && corridor.surfaces().eq(keys.iter().copied()),
-                )?;
-                Ok(corridor)
+            pub(crate) fn corridor(
+                &self,
+                state: &hodox::CorridorState,
+            ) -> Result<crate::runtime::LiveCorridor> {
+                crate::runtime::LiveCorridor::restore(
+                    state,
+                    &fork(&self.root).view(),
+                    self.filter.hodox(self.profile),
+                )
+                .ok_or(Invalid)
             }
         }
     };

@@ -1,3 +1,4 @@
+use crate::runtime::ApplyStep;
 use std::collections::HashMap;
 
 use glam::{DVec3, Vec3Swizzles};
@@ -59,12 +60,14 @@ struct Motion {
 /// Position history and remaining replans for the fixed-step 3D steering solver.
 #[derive(Clone, Default, PartialEq, Resource)]
 pub struct NavSteeringState3d {
+    pub(crate) attachments: HashMap<Entity, crate::runtime::Attachment>,
     pub(crate) previous: HashMap<Entity, Vec3>,
     pub(crate) budget: RepathBudget,
 }
 
 #[derive(Default)]
 pub(crate) struct SteeringScratch {
+    bound: HashMap<Entity, crate::runtime::Attachment>,
     current: HashMap<Entity, Vec3>,
     carves: Vec<(Entity, Carve)>,
     carved: Vec<bool>,
@@ -96,7 +99,7 @@ pub(crate) fn update(
     mut tiled: Option<ResMut<TiledNavMesh3d>>,
     mut transforms: TransformAccess<'_, '_>,
     mut agents: Query<(Entity, &mut NavAgent3d), With<Transform>>,
-    obstacles: Query<(Entity, &NavObstacle3d), With<Transform>>,
+    obstacles: Query<(Entity, &NavObstacle3d, Option<&crate::NavObstacleIsland>), With<Transform>>,
     (mut state, mut scratch, mut metrics): (
         ResMut<NavSteeringState3d>,
         Local<SteeringScratch>,
@@ -116,9 +119,14 @@ pub(crate) fn update(
     if dt <= 0.0 {
         return;
     }
-    let NavSteeringState3d { previous, budget } = &mut *state;
+    let NavSteeringState3d {
+        previous,
+        attachments,
+        budget,
+    } = &mut *state;
     let SteeringScratch {
         current,
+        bound,
         carves,
         carved,
         poses: cache,
@@ -132,6 +140,7 @@ pub(crate) fn update(
     budget.begin_tick(time.tick(), latch.at(time.tick(), repath.as_deref()));
 
     let initial = budget.attempts.min(budget.config.searches_per_tick);
+    bound.clear();
     current.clear();
     // Keep measuring idle poses for next tick's avoidance and rollback history.
     let active = agents.iter().any(|(_, agent)| {
@@ -180,7 +189,7 @@ pub(crate) fn update(
         cache.clear();
         carves.clear();
         let source_to_local = nav.source_to_local();
-        for (entity, obstacle) in &obstacles {
+        for (entity, obstacle, island) in &obstacles {
             if !obstacle.enabled {
                 continue;
             }
@@ -191,7 +200,24 @@ pub(crate) fn update(
                 continue;
             };
             let world_shape = WorldShape::new(shape);
-            let position = Vec3::from(pose.affine.translation);
+            let island = island.copied().unwrap_or_default().0;
+            let source = origins.source_position(pose, source_to_local);
+            let mut carve = obstacle.carve.then(|| world_shape.carve(source, island));
+            let position = if island.0 != 0 {
+                let Some((binding, live)) = crate::runtime::Attachment::resolve(
+                    &nav.view(),
+                    island,
+                    source,
+                    attachments.get(&entity),
+                    carve.as_mut(),
+                ) else {
+                    continue;
+                };
+                bound.insert(entity, binding);
+                (live + source_to_local).as_vec3()
+            } else {
+                Vec3::from(pose.affine.translation)
+            };
             current.insert(entity, position);
             let velocity = measured_velocity(previous, entity, position, dt);
             if active
@@ -199,10 +225,21 @@ pub(crate) fn update(
                     !obstacle.carve || velocity != DVec3::ZERO || !g.obstacle_is_baked(entity)
                 })
             {
+                let shape = if let Some(binding) = bound.get(&entity) {
+                    let Some(live) = binding
+                        .live_affine(&nav.view(), pose.affine, position)
+                        .and_then(|affine| NavTileObstacle::new(entity, *obstacle, affine))
+                    else {
+                        continue;
+                    };
+                    live
+                } else {
+                    shape
+                };
                 shapes.push(ShapeBody {
                     entity,
                     order: order(entity).0,
-                    shape: world_shape,
+                    shape: WorldShape::new(shape),
                     velocity: velocity.xz(),
                     bounds: AABB::from_corners(
                         shape.min.as_dvec3().xz().to_array(),
@@ -211,33 +248,24 @@ pub(crate) fn update(
                     height: [f64::from(shape.min.y), f64::from(shape.max.y)],
                 });
             }
-            if tiled.is_none() || obstacle.carve {
+            if active && tiled.is_none() {
                 let (radius, half_height) = world_shape.cylinder_bounds();
-                if active && tiled.is_none() {
-                    let center = position.as_dvec3();
-                    crowd.bodies.push(Body {
-                        entity,
-                        order: order(entity).0,
-                        position: center.xz(),
-                        velocity: velocity.xz(),
-                        radius,
-                        height_span: Some([center.y - half_height, center.y + half_height]),
-                        intent: None,
-                    });
-                }
-                if obstacle.carve {
-                    carves.push((
-                        entity,
-                        Carve {
-                            base: origins.source_position(pose, source_to_local)
-                                - DVec3::Y * half_height,
-                            radius,
-                            height: 2.0 * half_height,
-                        },
-                    ));
-                }
+                let center = position.as_dvec3();
+                crowd.bodies.push(Body {
+                    entity,
+                    order: order(entity).0,
+                    position: center.xz(),
+                    velocity: velocity.xz(),
+                    radius,
+                    height_span: Some([center.y - half_height, center.y + half_height]),
+                    intent: None,
+                });
+            }
+            if let Some(carve) = carve {
+                carves.push((entity, carve));
             }
         }
+        std::mem::swap(attachments, bound);
         carves.sort_unstable_by_key(|(entity, _)| order(*entity));
         if nav
             .bypass_change_detection()
@@ -289,6 +317,15 @@ pub(crate) fn update(
                 zero_velocity(&mut agent);
                 continue;
             };
+            // Exact affine overrides own the pose. Do not consume a restored pose,
+            // transport a passenger or commit route progress without a writable transform.
+            if agent.motion_mode == MotionMode::Transform
+                && !matches!(poses.get(entity), Ok((Some(_), _, None)))
+            {
+                current.insert(entity, Vec3::from(world.affine.translation));
+                zero_velocity(&mut agent);
+                continue;
+            }
             let position = agent.restored_position(
                 Vec3::from(world.affine.translation),
                 super::crossing_surface(&nav, tiled),
@@ -316,18 +353,13 @@ pub(crate) fn update(
                 && let Some(&last) = previous.get(&entity)
                 && position != last
             {
-                let mut reached = agent.current_face;
-                if nav
-                    .constrain_step(
-                        last.as_dvec3(),
-                        position.as_dvec3().xz(),
-                        &filter,
-                        &mut reached,
-                    )
-                    .is_some_and(|(point, _)| point.as_vec3() == position)
-                {
-                    agent.current_face = reached;
-                }
+                agent.surface_step(
+                    &nav,
+                    last.as_dvec3(),
+                    position.as_dvec3(),
+                    &filter,
+                    ApplyStep::Observe,
+                );
             }
             let can_move = agent.motion_mode != MotionMode::Manual
                 && (agent.target.is_some() || agent.has_path())
@@ -497,13 +529,21 @@ pub(crate) fn update(
                 };
                 (position, Some(cursor), clamped)
             } else {
-                let mut reached = agent.current_face;
-                let (position, clamped) = nav
-                    .constrain_step(frame.position, destination.xz(), &filter, &mut reached)
-                    .unwrap_or((frame.position, true));
-                if agent.motion_mode == MotionMode::Transform {
-                    agent.current_face = reached;
-                }
+                let apply = if agent.motion_mode == MotionMode::Transform {
+                    ApplyStep::Commit
+                } else {
+                    ApplyStep::Predict
+                };
+                let heading = (destination - frame.position).normalize_or_zero();
+                let (position, clamped) = agent
+                    .surface_step(
+                        &nav,
+                        frame.position,
+                        frame.position + heading * step,
+                        &filter,
+                        apply,
+                    )
+                    .map_or((frame.position, true), |s| (s.point, s.blocked));
                 (position, None, clamped)
             }
         } else {
@@ -527,13 +567,6 @@ pub(crate) fn update(
             && let Some(passenger) = &mut agent.passenger
         {
             passenger.local_velocity = p.local(velocity);
-        }
-        if let Some(key) = agent.current_face
-            && let Some(path) = &mut agent.path
-            && path.tiled_corridor().is_none()
-            && path.corridor.current_surface() != Some(key)
-        {
-            path.corridor.advance(key);
         }
         agent.desired_velocity = (frame.steering.desired + transport).as_vec3();
         agent.velocity = if velocity.is_finite() {

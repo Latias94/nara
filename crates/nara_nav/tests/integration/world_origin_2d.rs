@@ -184,3 +184,42 @@ fn cooked_and_runtime_links_survive_large_origin_round_trips() {
         }
     }
 }
+
+#[test]
+fn simultaneous_rebase_and_obstacle_edits_keep_the_moving_deck_binding() {
+    use nara_nav::hodox::{
+        IslandPose2d,
+        identity::{IslandId, TileCoord},
+        verim::DVec2,
+    };
+    let mut app = room();
+    let island = IslandId(3);
+    let pose = |x| IslandPose2d::new(DVec2::X * x, 0.).unwrap();
+    let obstacle = NavObstacle2d::rectangle(Vec2::ONE).with_carve(true);
+    let world = app.world_mut().unwrap();
+    let mut nav = world.resource_mut::<NavMesh2dQuery>();
+    let coord = TileCoord(0, 0);
+    let tile = nav.view().tile(coord).unwrap().clone();
+    nav.mount_island(island, pose(80.)).unwrap();
+    nav.mount_tile_on_island(island, coord, tile).unwrap();
+    world.spawn((Transform::from_xy(88., 8.), obstacle.on_island(island)));
+    let removed = world.spawn((Transform::from_xy(16., 8.), obstacle)).id();
+    app.step_fixed(STEP).unwrap();
+    let world = app.world_mut().unwrap();
+    world
+        .resource_mut::<NavMesh2dQuery>()
+        .set_island_pose(island, pose(84.))
+        .unwrap();
+    world.despawn(removed);
+    world.spawn((Transform::from_xy(24., 8.), obstacle));
+    rebase(&mut app, 32.);
+    let check = |app: &App| {
+        assert!(!walkable(app, Vec2::new(60., 8.)));
+        assert!(walkable(app, Vec2::new(56., 8.)));
+        assert!(walkable(app, Vec2::new(-16., 8.)));
+        assert!(!walkable(app, Vec2::new(-8., 8.)));
+    };
+    check(&app);
+    app.step_fixed(STEP).unwrap();
+    check(&app);
+}

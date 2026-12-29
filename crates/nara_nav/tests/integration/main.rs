@@ -4,6 +4,8 @@ mod crossings;
 mod crowd;
 #[cfg(feature = "2d")]
 mod grid2d;
+#[cfg(all(feature = "2d", feature = "3d"))]
+mod live_surface;
 #[cfg(feature = "2d")]
 mod partition_2d_nav_boundary;
 #[cfg(all(feature = "scene-runtime", feature = "2d", feature = "3d"))]

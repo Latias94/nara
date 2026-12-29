@@ -101,16 +101,27 @@ impl TideportSimulation {
 }
 
 pub fn install(app: &mut App) -> DemoResult {
-    app.add_systems(FixedUpdate, tick.in_set(FixedSimSet::GameplayIntent))?
+    app.add_systems(FixedUpdate, tick.in_set(FixedSimSet::Input))?
+        .add_systems(
+            FixedUpdate,
+            crate::ferry::finish
+                .in_set(FixedSimSet::TransformCommit)
+                .after(tick),
+        )?
         .add_systems(Update, crate::scene_visuals::update_camera)?;
     Ok(())
 }
 
 pub fn tick(world: &mut World) {
+    if let Some(time) = world.get_resource::<FixedTime>() {
+        let tick = time.tick();
+        world.resource_mut::<NavMesh3dQuery>().begin_tick(tick);
+    }
     let delta = world
         .get_resource::<FixedTime>()
         .map_or(1.0 / 60.0, FixedTime::delta_seconds)
         * world.resource::<TideportSimulation>().time_scale;
+    crate::ferry::prepare(world);
     step(world, delta);
 }
 
@@ -186,7 +197,7 @@ pub(crate) fn update_transit(world: &mut World, delta: f32) {
             };
         }
         if (500.0..690.0).contains(&simulation.sim_seconds) {
-            let clear = grant == CorridorGrant::LaneB;
+            let clear = grant == CorridorGrant::LaneB && !simulation.ferry.paused;
             let step = simulation.ferry.advance_with_clearance(
                 &routes.ferry,
                 delta,

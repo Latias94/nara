@@ -336,6 +336,9 @@ fn runner(candidate: bool, mismatch: bool) -> Result<RollbackWorldRunner, NetErr
     Ok(r)
 }
 fn simulation(mismatch: bool, limits: PortableEnvelopeLimits) -> Sim {
+    simulation_with_island(mismatch, limits, false)
+}
+fn simulation_with_island(mismatch: bool, limits: PortableEnvelopeLimits, attached: bool) -> Sim {
     let mut s = Sim::new(runner(false, false).unwrap()).unwrap();
     s.enable_portable(PortableSetup {
         manifest: HostManifest {
@@ -368,6 +371,15 @@ fn simulation(mismatch: bool, limits: PortableEnvelopeLimits) -> Sim {
         factory: Box::new(move |_| {
             let mut r = runner(true, mismatch)?;
             r.step(DT, Default::default())?;
+            if attached {
+                let world = r.app_mut().world_mut()?;
+                let e = world
+                    .iter_entities()
+                    .find(|e| e.contains::<NavObstacle2d>())
+                    .unwrap()
+                    .id();
+                world.entity_mut(e).insert(NavObstacleIsland::default());
+            }
             Ok(r)
         }),
     })
@@ -631,4 +643,168 @@ fn composite_ai_section_exclusively_owns_both_fixed_descriptors() {
         assert!(r.register_portable(Duplicate("other", key)).is_err());
     }
     r.register_portable(Duplicate("other", &[])).unwrap();
+}
+
+#[test]
+fn area_publications_reprice_flow_cells_on_the_next_fixed_tick() {
+    let mut app = App::new();
+    app.add_plugins((Nav3dPlugin, AiPlugin, NavSpatialBridge3dPlugin))
+        .unwrap();
+    let brain = brain();
+    let config = KernelConfig::for_brain(&brain, 16, 8);
+    let mut ai = AiRuntime::new(brain, config, 2, 16).unwrap();
+    ai.attach_spatial(field(1, 16)).unwrap();
+    AiRuntime::capture(&mut ai).unwrap();
+    let mut query = NavMesh3dQuery::new(Arc::new(square(0., 0., 16.))).unwrap();
+    let area = NavAreaId(4);
+    let mut filter = NavQueryFilter::default();
+    filter.set_area_cost(area, 9.).unwrap();
+    query.set_filter(filter);
+    app.insert_resource(query)
+        .unwrap()
+        .insert_resource(ai)
+        .unwrap();
+    for (step, expected) in [1, 9, 1].into_iter().enumerate() {
+        if step > 0 {
+            let mut query = app.world_mut().unwrap().resource_mut::<NavMesh3dQuery>();
+            if step == 1 {
+                let point = Vec3::new(4.5, 0., 1.5);
+                assert_eq!(query.set_area_in_bounds(point, point, area), Ok(1));
+            } else {
+                assert_eq!(query.clear_area_overrides(), Ok(1));
+            }
+        }
+        let cursor = app
+            .world()
+            .resource::<NavMesh3dQuery>()
+            .publications()
+            .back()
+            .unwrap()
+            .1
+            + 1;
+        app.step_fixed(DT).unwrap();
+        let spatial = app.world().resource::<AiRuntime>().spatial().unwrap();
+        assert_eq!(spatial.nav_pub_next_seq(), cursor);
+        let flow = &spatial.flow;
+        assert_eq!(
+            flow.traversal_cost(flow.local_to_cell(0, 1, 4).unwrap()),
+            Some(expected)
+        );
+        assert_eq!(
+            flow.traversal_cost(flow.local_to_cell(0, 4, 1).unwrap()),
+            Some(1)
+        );
+    }
+}
+
+#[test]
+fn falling_baryx_box_carves_its_rotated_footprint_after_landing() {
+    let mut app = App::new();
+    app.add_plugins((SpatialPlugin, Physics3dPlugin::baryx(), Nav3dPlugin))
+        .unwrap();
+    let dt = Duration::from_nanos(16_666_667);
+    app.insert_resource(FixedTime::new(dt).unwrap()).unwrap();
+    let world = app.world_mut().unwrap();
+    world.insert_resource(NavMesh3dQuery::new(Arc::new(square(0., 0., 12.))).unwrap());
+    world.spawn((
+        RigidBody3d::Static,
+        Collider3d::cuboid(Vec3::new(12., 1., 12.)),
+        Transform::from_xyz(6., -0.5, 6.),
+    ));
+    let half_extents = Vec3::new(3., 0.5, 0.25);
+    let body = world
+        .spawn((
+            RigidBody3d::Dynamic,
+            Collider3d::cuboid_half(half_extents),
+            Velocity3d::default(),
+            Transform::from_xyz(6., 4., 6.).with_rotation(nara_core::Quat::from_rotation_y(
+                std::f32::consts::FRAC_PI_4,
+            )),
+            NavObstacle3d {
+                carve: true,
+                shape: NavObstacleShape3d::Box { half_extents },
+                ..Default::default()
+            },
+        ))
+        .id();
+    let center = Vec3::new(6., 0., 6.);
+    app.step_fixed(dt).unwrap();
+    assert!(
+        app.world()
+            .resource::<NavMesh3dQuery>()
+            .project(center, 0.)
+            .is_some()
+    );
+    for _ in 0..120 {
+        app.step_fixed(dt).unwrap();
+    }
+    let pose = app.world().get::<Transform>(body).unwrap();
+    assert!((pose.translation.y - 0.5).abs() < 0.05);
+    let nav = app.world().resource::<NavMesh3dQuery>();
+    assert_eq!(nav.view().dirty_tile_count(), 0);
+    assert!(nav.project(center, 0.).is_none());
+    assert!(nav.project(center + Vec3::new(1.5, 0., -1.5), 0.).is_none());
+    assert!(nav.project(center + Vec3::new(1.5, 0., 1.5), 0.).is_some());
+}
+
+#[test]
+fn obstacle_island_is_one_shared_rollback_component() {
+    use nara_nav::{NavObstacleIsland, hodox::identity::IslandId};
+    let mut s = simulation(false, Default::default());
+    step(&mut s, 1);
+    let obstacle = |s: &Sim| {
+        s.runner()
+            .app()
+            .world()
+            .iter_entities()
+            .find(|e| e.contains::<NavObstacle2d>())
+            .unwrap()
+            .id()
+    };
+    let e = obstacle(&s);
+    let mut absent = None;
+    s.capture(&mut absent).unwrap();
+    let initial = s.runner().canonical_digest().unwrap();
+    let mut saved = None;
+    let a = NavObstacleIsland(IslandId(10));
+    let b = NavObstacleIsland(IslandId(11));
+    s.runner_mut()
+        .app_mut()
+        .world_mut()
+        .unwrap()
+        .entity_mut(e)
+        .insert(a);
+    s.capture(&mut saved).unwrap();
+    let attached = s.runner().canonical_digest().unwrap();
+    assert_ne!(attached, initial);
+    for binding in [Some(b), None] {
+        let mut entity = s.runner_mut().app_mut().world_mut().unwrap().entity_mut(e);
+        if let Some(binding) = binding {
+            entity.insert(binding);
+        } else {
+            entity.remove::<NavObstacleIsland>();
+        }
+        assert_ne!(s.runner().canonical_digest().unwrap(), attached);
+        s.restore(saved.as_ref().unwrap()).unwrap();
+        assert_eq!(
+            s.runner().app().world().get::<NavObstacleIsland>(e),
+            Some(&a)
+        );
+        assert_eq!(s.runner().canonical_digest().unwrap(), attached);
+    }
+    let mut bytes = vec![];
+    s.encode_checkpoint(&mut bytes).unwrap();
+    let mut other = simulation_with_island(false, Default::default(), true);
+    other.decode_checkpoint(&bytes).unwrap();
+    assert_eq!(
+        other
+            .runner()
+            .app()
+            .world()
+            .get::<NavObstacleIsland>(obstacle(&other)),
+        Some(&a)
+    );
+    assert_eq!(other.runner().canonical_digest().unwrap(), attached);
+    s.restore(absent.as_ref().unwrap()).unwrap();
+    assert_eq!(s.runner().canonical_digest().unwrap(), initial);
 }

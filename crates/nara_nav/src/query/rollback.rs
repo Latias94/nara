@@ -53,7 +53,7 @@ impl NavMesh3dQuery {
             digest.push_f64(plank.settings.engage)?;
             digest.push_f64(plank.settings.release)?;
             digest.push_u64(plank.settings.min_dwell_ticks);
-            digest.push_u64(plank.since);
+            digest.push_u64(plank.eligible_at);
             digest.push_u8(plank.gate.policy() as u8);
             crate::rollback::write_motion(digest, self.motions.get(id), ordinal, dvec3)?;
         }
@@ -67,9 +67,7 @@ impl NavMesh3dQuery {
             }
             digest.push_u64(surface.carves.len() as u64);
             for carve in &surface.carves {
-                dvec3(digest, carve.base)?;
-                digest.push_f64(carve.radius)?;
-                digest.push_f64(carve.height)?;
+                carve.write_digest(digest)?;
             }
             let mut links: Vec<_> = surface.links.entries.iter().collect();
             links.sort_unstable_by_key(|row| *row.0);
@@ -125,10 +123,7 @@ impl NavPath3d {
             dvec3(digest, point)?;
         }
         digest.push_u64(self.sequence);
-        digest.push_u64(self.corridor.len() as u64);
-        for key in self.corridor.surfaces() {
-            crate::rollback::surface_key(digest, key)?;
-        }
+        crate::portable::digest_corridor(digest, &self.corridor.export_state())?;
         digest.push_u64(self.links.len() as u64);
         for link in &self.links {
             digest.push_u64(link.start_index as u64);
@@ -160,12 +155,12 @@ record!(RemovalRevision, token, depth);
 record!(LinkDeclaration, link, max_snap_distance);
 record!(Projection, position, triangle);
 record!(ResolvedLink, declaration, endpoints, start, end);
-record!(Carve, base, radius, height);
+
 record!(GangplankSettings, engage, release, min_dwell_ticks);
 impl Wire for NavPath3d {
     fn write(&self, w: &mut Writer) -> WireResult<()> {
         w.put(self.recipe.as_ref().ok_or(Invalid)?)?;
-        w.put(&self.corridor.surfaces().collect::<Vec<_>>())?;
+        w.put(&self.corridor.export_state())?;
         w.put(&self.sequence)?;
         w.put(&self.source_points.to_vec())?;
         w.put(&self.source_to_local)?;
@@ -176,7 +171,7 @@ impl Wire for NavPath3d {
     }
     fn read(r: &mut Reader<'_>) -> WireResult<Self> {
         let recipe = r.get::<crate::runtime::Recipe<hodox::verim::DVec3>>()?;
-        let corridor = recipe.corridor(&r.get::<Vec<_>>()?)?;
+        let corridor = recipe.corridor(&r.get()?)?;
         let sequence = r.get()?;
         let source_points = r.get::<Vec<DVec3>>()?;
         let source_to_local = r.get()?;
@@ -226,7 +221,7 @@ impl NavMesh3dQuery {
             w.put(id)?;
             w.put(&p.settings)?;
             w.put(&p.gate.policy())?;
-            w.put(&p.since)?;
+            w.put(&p.eligible_at)?;
         }
         if let Some(s) = &self.surface {
             w.put(&s.generation)?;
@@ -280,12 +275,16 @@ impl NavMesh3dQuery {
             let settings = r.get::<GangplankSettings>()?;
             let mut gate = crate::OffMeshLinkController3d::new(id);
             gate.set_deck_policy(r.get()?);
-            let since = r.get()?;
+            let eligible_at = r.get()?;
             check(
                 settings.engage >= 0.
                     && settings.release > settings.engage
                     && settings.min_dwell_ticks > 0
-                    && since <= q.runtime.history.tick
+                    && eligible_at
+                        <= q.runtime
+                            .history
+                            .tick
+                            .saturating_add(settings.min_dwell_ticks)
                     && q.motions.contains_key(&id)
                     && q.runtime.ids.get(&id).is_some_and(|&k| {
                         let ready = q.view().link(k).is_some();
@@ -303,7 +302,7 @@ impl NavMesh3dQuery {
                         island::Gangplank {
                             settings,
                             gate,
-                            since,
+                            eligible_at,
                         },
                     )
                     .is_none(),

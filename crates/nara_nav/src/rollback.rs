@@ -1,5 +1,6 @@
 //! In-memory navigation checkpoints for fixed-tick drivers. Clone agent and obstacle
-//! components and checkpoint their spatial inputs at the same boundary as these resources.
+//! components, including any [`crate::NavObstacleIsland`] attachment, and checkpoint
+//! their spatial inputs at the same boundary as these resources.
 //! Entity ordinals supplied to the digest must follow the driver's stable entity order.
 
 use std::{any::TypeId, collections::HashMap};
@@ -96,13 +97,22 @@ impl NavCheckpoint2d {
         world
             .get_resource::<NavSteeringState2d>()
             .into_iter()
-            .flat_map(|state| state.previous.keys().copied())
+            .flat_map(|state| {
+                state
+                    .previous
+                    .keys()
+                    .chain(state.attachments.keys())
+                    .copied()
+            })
     }
 
     #[must_use]
     pub fn capture(world: &World, live_simulated: impl Fn(Entity) -> bool) -> Self {
         let mut steering = world.get_resource::<NavSteeringState2d>().cloned();
         if let Some(state) = &mut steering {
+            state
+                .attachments
+                .retain(|&entity, _| live_simulated(entity));
             state.previous.retain(|&entity, _| live_simulated(entity));
             state
                 .budget
@@ -154,6 +164,9 @@ impl NavCheckpoint2d {
             world.get_resource::<NavSteeringState2d>(),
             |digest, state| {
                 write_budget(digest, &state.budget, &ordinal)?;
+                write_rows(digest, &state.attachments, &ordinal, |d, binding| {
+                    binding.digest(d)
+                })?;
                 write_rows(digest, &state.previous, &ordinal, |digest, value| {
                     digest.push_vec2(*value)
                 })
@@ -188,7 +201,13 @@ impl NavCheckpoint3d {
         world
             .get_resource::<NavSteeringState3d>()
             .into_iter()
-            .flat_map(|state| state.previous.keys().copied())
+            .flat_map(|state| {
+                state
+                    .previous
+                    .keys()
+                    .chain(state.attachments.keys())
+                    .copied()
+            })
             .chain(
                 world
                     .get_resource::<ObstacleOrigins>()
@@ -215,6 +234,9 @@ impl NavCheckpoint3d {
         crate::tiled::rollback::admit_world(world, false)?;
         let mut steering = world.get_resource::<NavSteeringState3d>().cloned();
         if let Some(state) = &mut steering {
+            state
+                .attachments
+                .retain(|&entity, _| live_simulated(entity));
             state.previous.retain(|&entity, _| live_simulated(entity));
             state
                 .budget
@@ -284,6 +306,9 @@ impl NavCheckpoint3d {
             world.get_resource::<NavSteeringState3d>(),
             |digest, state| {
                 write_budget(digest, &state.budget, &ordinal)?;
+                write_rows(digest, &state.attachments, &ordinal, |d, binding| {
+                    binding.digest(d)
+                })?;
                 write_rows(digest, &state.previous, &ordinal, |digest, value| {
                     digest.push_vec3(*value)
                 })
@@ -425,7 +450,6 @@ pub(crate) fn dvec2(digest: &mut CanonicalDigest, value: glam::DVec2) -> DigestR
     digest.push_f64(value.y)
 }
 
-#[cfg(feature = "3d")]
 pub(crate) fn dvec3(digest: &mut CanonicalDigest, value: glam::DVec3) -> DigestResult {
     for value in value.to_array() {
         digest.push_f64(value)?;
@@ -470,6 +494,7 @@ impl<V: hodox::SurfacePoint> crate::runtime::Runtime<V> {
         }
         d.push_u64(self.history.tick);
         d.push_u64(self.history.seq);
+        d.push_u64(self.history.carve_start);
         d.push_bytes(&self.history.window_digest);
         // A staged change hides the root that cancellation would reveal. Its
         // same-tick undo relationship still affects the next input.
