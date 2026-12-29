@@ -18,8 +18,8 @@ use crate::{
 #[cfg(feature = "replay")]
 use crate::replay::FixedInputReplay;
 
-pub(crate) const MAX_FIXED_HELD_ACTIONS: usize = MAX_ACTION_BINDINGS * MAX_SEAT_ACTION_MAPS;
-pub(crate) const MAX_FIXED_EDGES: usize = 2 * MAX_FIXED_HELD_ACTIONS;
+pub const MAX_FIXED_HELD_ACTIONS: usize = MAX_ACTION_BINDINGS * MAX_SEAT_ACTION_MAPS;
+pub const MAX_FIXED_EDGES: usize = 2 * MAX_FIXED_HELD_ACTIONS;
 
 /// Clear buffered gestures before processing the current fixed tick's edges.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]

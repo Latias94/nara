@@ -39,9 +39,9 @@ struct Recorder {
 #[derive(Default)]
 struct EventRing {
     #[cfg(not(feature = "telemetry"))]
-    events: VecDeque<String>,
+    events: VecDeque<Arc<str>>,
     #[cfg(feature = "telemetry")]
-    events: VecDeque<nara_telemetry::TraceEvent>,
+    events: VecDeque<Arc<nara_telemetry::TraceEvent>>,
     dropped: u64,
 }
 
@@ -148,12 +148,12 @@ impl ChromeTraceRecorder {
         String::from_utf8(output).expect("trace is UTF-8")
     }
     fn export(&self, mut out: impl std::io::Write) -> std::io::Result<()> {
-        let ring = lock(&self.0.events);
+        let events = lock(&self.0.events).events.clone();
         #[cfg(feature = "telemetry")]
         {
             use nara_telemetry::TelemetrySink;
             let mut sink = nara_telemetry::ChromeTrace::new(&mut out)?;
-            for event in &ring.events {
+            for event in &events {
                 sink.consume(event)?;
             }
             sink.finish()
@@ -161,7 +161,7 @@ impl ChromeTraceRecorder {
         #[cfg(not(feature = "telemetry"))]
         {
             out.write_all(br#"{"traceEvents":["#)?;
-            for (i, event) in ring.events.iter().enumerate() {
+            for (i, event) in events.iter().enumerate() {
                 if i != 0 {
                     out.write_all(b",")?;
                 }
@@ -179,52 +179,76 @@ impl ChromeTraceRecorder {
         self.export(std::io::BufWriter::new(std::fs::File::create(path)?))
     }
     fn record(&self, event: TraceEvent<'_>) {
-        let mut ring = lock(&self.0.events);
         let cap = self.0.max_events;
+        if cap == 0 {
+            let mut ring = lock(&self.0.events);
+            ring.dropped = ring.dropped.saturating_add(1);
+            return;
+        }
+        let tid = if event.gpu { 0 } else { cpu_tid() };
+        #[cfg(not(feature = "telemetry"))]
+        let record = Arc::from(event.to_json(tid));
+        #[cfg(feature = "telemetry")]
+        let record = {
+            use nara_telemetry::Argument as A;
+            Arc::new(nara_telemetry::TraceEvent {
+                name: event.name.to_owned(),
+                cat: event.category.to_owned(),
+                ph: if event.duration_us.is_some() {
+                    'X'
+                } else {
+                    'C'
+                },
+                pid: 1,
+                tid,
+                ts: event.start_us,
+                dur: event.duration_us,
+                args: event
+                    .args
+                    .iter()
+                    .map(|&(name, v)| {
+                        (
+                            name.to_owned(),
+                            match v {
+                                TraceValue::Null => A::Null,
+                                TraceValue::Bool(x) => A::Bool(x),
+                                TraceValue::Text(x) => A::Text(x.into()),
+                                TraceValue::Number(x) => A::Number(x),
+                                TraceValue::Unsigned(x) => A::Unsigned(x),
+                                TraceValue::Signed(x) => A::Signed(x),
+                            },
+                        )
+                    })
+                    .collect(),
+            })
+        };
+        let mut ring = lock(&self.0.events);
         if ring.events.len() == cap {
             ring.events.pop_front();
             ring.dropped = ring.dropped.saturating_add(1);
         }
-        if cap > 0 {
-            let tid = if event.gpu { 0 } else { cpu_tid() };
-            #[cfg(not(feature = "telemetry"))]
-            ring.events.push_back(event.to_json(tid));
-            #[cfg(feature = "telemetry")]
-            {
-                use nara_telemetry::Argument as A;
-                ring.events.push_back(nara_telemetry::TraceEvent {
-                    name: event.name.to_owned(),
-                    cat: event.category.to_owned(),
-                    ph: if event.duration_us.is_some() {
-                        'X'
-                    } else {
-                        'C'
-                    },
-                    pid: 1,
-                    tid,
-                    ts: event.start_us,
-                    dur: event.duration_us,
-                    args: event
-                        .args
-                        .iter()
-                        .map(|&(name, v)| {
-                            (
-                                name.to_owned(),
-                                match v {
-                                    TraceValue::Null => A::Null,
-                                    TraceValue::Bool(x) => A::Bool(x),
-                                    TraceValue::Text(x) => A::Text(x.into()),
-                                    TraceValue::Number(x) => A::Number(x),
-                                    TraceValue::Unsigned(x) => A::Unsigned(x),
-                                    TraceValue::Signed(x) => A::Signed(x),
-                                },
-                            )
-                        })
-                        .collect(),
-                });
-            }
+        ring.events.push_back(record);
+    }
+}
+
+#[test]
+fn export_releases_ring_before_writing_and_flushing() {
+    struct Writer(ChromeTraceRecorder);
+    impl std::io::Write for Writer {
+        fn write(&mut self, buf: &[u8]) -> std::io::Result<usize> {
+            assert!(self.0.0.events.try_lock().is_ok());
+            self.0.record_counter("during", "test", 2, &[]);
+            Ok(buf.len())
+        }
+        fn flush(&mut self) -> std::io::Result<()> {
+            assert!(self.0.0.events.try_lock().is_ok());
+            Ok(())
         }
     }
+    let recorder = ChromeTraceRecorder::new(1);
+    recorder.record_counter("before", "test", 1, &[]);
+    recorder.export(Writer(recorder.clone())).unwrap();
+    assert!(recorder.to_chrome_trace_json().contains("during"));
 }
 
 struct TraceEvent<'a> {

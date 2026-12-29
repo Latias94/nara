@@ -137,6 +137,7 @@ pub struct FixedInputReplay {
     error: Option<ReplayError>,
     causal_divergence: Option<Box<ReplayDivergence>>,
     clear_buffer: bool,
+    reset_sequence: u64,
     published: Option<crate::fixed::PublishedInput>,
 }
 

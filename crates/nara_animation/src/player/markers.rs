@@ -2,8 +2,9 @@ use std::{cmp::Ordering, iter, ops::ControlFlow, time::Duration};
 
 use super::{PropertyAnimationClip, PropertyMarker, PropertyPlaybackMode};
 
-const MARKER_LIMIT_PER_TICK: usize = 1024;
+pub(super) const MARKER_LIMIT_PER_TICK: usize = 1024;
 
+#[cfg(test)]
 pub(crate) fn visit_markers(
     clip: &PropertyAnimationClip,
     mode: PropertyPlaybackMode,
@@ -113,9 +114,17 @@ pub(crate) fn scan_markers(
                 let interior_end = markers.partition_point(|marker| marker.time < clip.duration());
                 let interior = &markers[interior_start..interior_end];
                 let upper = interior.partition_point(|marker| crosses_start(backward(marker)));
-                interior[..upper].iter().rev()
+                interior[..upper]
+                    .chunk_by(|a, b| a.time == b.time)
+                    .rev()
+                    .flatten()
             });
-            for marker in merge_markers(baked, overlay, |left, right| right.cmp(left)) {
+            for marker in merge_markers(baked, overlay, |left, right| {
+                right
+                    .time
+                    .cmp(&left.time)
+                    .then_with(|| left.name.cmp(&right.name))
+            }) {
                 let offset = backward(marker);
                 if offset > to {
                     break;

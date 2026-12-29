@@ -10,7 +10,7 @@ use nara_ecs::{Component, Resource, World};
 use nara_reflect::Schema;
 use nara_scene_data::components::SceneAssetLinkVisitor;
 
-use crate::cooked::{CookedScene, PreparedScene, UnknownComponentPolicy};
+use crate::cooked::{CookedScene, PreparedScene};
 
 use super::{SCENE_PLUGIN_ID, SceneAsset, SceneAssetError, SceneError, SceneRegistry};
 
@@ -25,6 +25,10 @@ type ValidateKinds = dyn Fn(&PreparedScene<'_>, AssetId, &mut ResolveKind<'_>) -
 pub struct SceneDependencyKinds(Arc<BTreeMap<&'static str, Arc<ValidateKinds>>>);
 
 impl SceneDependencyKinds {
+    pub(super) fn contains(&self, id: &str) -> bool {
+        self.0.contains_key(id)
+    }
+
     /// Declares expected product kinds for a native component, replacing its previous declaration.
     pub fn register<T: Component + Schema>(
         &mut self,
@@ -135,6 +139,7 @@ type VisitOptional = Box<dyn Fn(&PreparedScene<'_>, &mut OptionalProducts) + Sen
 type VisitProducts<T> = fn(&T, &mut dyn FnMut(AssetProductRef));
 
 struct OptionalDependency {
+    ty: std::any::TypeId,
     missing_loader: fn(&AssetLoaderRegistry) -> bool,
     visit: VisitOptional,
 }
@@ -153,6 +158,7 @@ pub fn register_optional_scene_dependencies<T: Component, A: Asset>(
         .get_resource_or_init::<OptionalSceneDependencies>()
         .0
         .push(OptionalDependency {
+            ty: std::any::TypeId::of::<T>(),
             missing_loader: |loaders| !loaders.contains::<A>(),
             visit: Box::new(move |prepared, products| {
                 for (_, component) in prepared.component_rows::<T>() {
@@ -192,7 +198,9 @@ pub(super) fn optional_scene_products(
     }
     let scene = CookedScene::parse(asset.bytes())?;
     let registry = world.resource::<SceneRegistry>().loader.native_registry()?;
-    let prepared = scene.prepare_with_policy(&registry, UnknownComponentPolicy::Skip)?;
+    let prepared = scene.dependency_columns(&registry, |_, ty| {
+        optional_visitors(world).any(|visitor| visitor.ty == ty)
+    })?;
     Ok(optional_products(world, &prepared))
 }
 

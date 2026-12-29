@@ -1,6 +1,9 @@
 use kira::Frame;
 
-use std::sync::Arc;
+use std::{
+    panic::{AssertUnwindSafe, catch_unwind},
+    sync::Arc,
+};
 
 #[cfg(not(target_arch = "wasm32"))]
 use super::transport::cubic_sample;
@@ -114,22 +117,66 @@ const CAPACITY: usize = 4096;
 /// Only the host pump can access the decoder. The renderer has the other ends
 /// of two SPSC channels, no decoder, registry lock or error string ownership.
 #[derive(Clone, Default)]
-pub(crate) struct PcmPump(Arc<std::sync::Mutex<Vec<Feeder>>>);
+pub(crate) struct PcmPump(Arc<PumpState>);
+
+#[derive(Default)]
+struct PumpState {
+    feeders: std::sync::Mutex<Vec<Feeder>>,
+    // One baseline reference per output, independent of the number of pump
+    // handles. Each native decoder state holds another until it is reclaimed.
+    #[cfg(not(target_arch = "wasm32"))]
+    workers: Arc<()>,
+}
 impl PcmPump {
+    #[cfg(not(target_arch = "wasm32"))]
+    pub(super) fn worker_lease(&self) -> Arc<()> {
+        self.0.workers.clone()
+    }
+    #[cfg(not(target_arch = "wasm32"))]
+    pub(crate) fn workers_pending(&self) -> bool {
+        Arc::strong_count(&self.0.workers) > 1
+    }
     pub(crate) fn reap(&self) {
-        self.0
-            .lock()
-            .unwrap()
-            .retain(|feeder| !feeder.pcm.is_abandoned());
+        self.service(false);
     }
     pub(crate) fn fill(&self) {
-        self.0.lock().unwrap().retain_mut(|feeder| {
+        self.service(true);
+    }
+    fn service(&self, fill: bool) {
+        let mut batch = FeederBatch {
+            registry: &self.0.feeders,
+            feeders: match self.0.feeders.lock() {
+                Ok(mut registry) => std::mem::take(&mut *registry),
+                Err(_) => return,
+            },
+        };
+        batch.feeders.retain_mut(|feeder| {
             if feeder.pcm.is_abandoned() {
                 return false;
             }
-            feeder.fill();
+            if fill && catch_unwind(AssertUnwindSafe(|| feeder.fill())).is_err() {
+                feeder.errors.stage(AudioStreamError::DecoderPanicked);
+                return false;
+            }
             true
         });
+    }
+}
+
+// Move the whole batch out for decode and destruction. Reentrant registrations
+// and the unprocessed suffix both survive unwinding through retain_mut.
+struct FeederBatch<'a> {
+    registry: &'a std::sync::Mutex<Vec<Feeder>>,
+    feeders: Vec<Feeder>,
+}
+impl Drop for FeederBatch<'_> {
+    fn drop(&mut self) {
+        let mut registry = self
+            .registry
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        self.feeders.append(&mut registry);
+        std::mem::swap(&mut *registry, &mut self.feeders);
     }
 }
 struct Feeder {
@@ -189,6 +236,9 @@ impl CooperativeWindow {
         }
         while self.next <= index {
             let Ok(sample) = self.pcm.pop() else {
+                if self.pcm.is_abandoned() {
+                    return Err(DecodeFailure::Staged);
+                }
                 return Ok(None);
             };
             self.samples[(self.next % 4) as usize] =
@@ -212,16 +262,22 @@ impl SampleWindow for CooperativeWindow {
         let lease = Arc::new(());
         let mut feeder = Feeder {
             _lease: lease.clone(),
-            decoded: DecodedWindow::new(decoder, range)?,
+            decoded: catch_unwind(AssertUnwindSafe(|| DecodedWindow::new(decoder, range)))
+                .map_err(|_| AudioStreamError::DecoderPanicked)??,
             errors,
             requests: rx,
             pcm: tx,
             cursor: 0,
             ended: false,
         };
-        feeder.fill();
+        catch_unwind(AssertUnwindSafe(|| feeder.fill()))
+            .map_err(|_| AudioStreamError::DecoderPanicked)?;
         pump.reap();
-        pump.0.lock().unwrap().push(feeder);
+        pump.0
+            .feeders
+            .lock()
+            .map_err(|_| AudioStreamError::DecoderPanicked)?
+            .push(feeder);
         Ok(Self {
             lease: Arc::downgrade(&lease),
             requests,
@@ -290,6 +346,73 @@ mod tests {
     use super::*;
 
     type StreamSoundData = WindowSoundData<CooperativeWindow>;
+
+    #[cfg(panic = "unwind")]
+    #[test]
+    fn panicking_reader_fails_only_its_own_feeder() {
+        use std::io::{self, Cursor, Read, Seek, SeekFrom};
+        use std::sync::atomic::{AtomicBool, Ordering};
+        use symphonia::core::io::MediaSource;
+        struct Reader(Cursor<Vec<u8>>, Arc<AtomicBool>);
+        impl Read for Reader {
+            fn read(&mut self, buf: &mut [u8]) -> io::Result<usize> {
+                self.0.read(buf)
+            }
+        }
+        impl Seek for Reader {
+            fn seek(&mut self, pos: SeekFrom) -> io::Result<u64> {
+                assert!(
+                    !self.1.load(Ordering::Acquire),
+                    "injected cooperative seek panic"
+                );
+                self.0.seek(pos)
+            }
+        }
+        impl MediaSource for Reader {
+            fn is_seekable(&self) -> bool {
+                true
+            }
+            fn byte_len(&self) -> Option<u64> {
+                Some(self.0.get_ref().len() as u64)
+            }
+        }
+        let pump = PcmPump::default();
+        let make = |flag| {
+            let decoder =
+                StreamDecoder::open(Box::new(Reader(Cursor::new(fixture()), flag))).unwrap();
+            let settings = AudioStreamSettings::default()
+                .resolve(decoder.info())
+                .unwrap();
+            StreamSoundData::new(decoder, settings)
+                .with_pump(pump.clone())
+                .into_stream()
+                .unwrap()
+        };
+        let panic = Arc::new(AtomicBool::new(false));
+        let (mut broken, mut bad) = make(panic.clone());
+        let (mut healthy, mut good) = make(Arc::default());
+        panic.store(true, Ordering::Release);
+        bad.seek_to(23000);
+        good.seek_to(16000);
+        broken.on_start_processing();
+        healthy.on_start_processing();
+        pump.fill();
+        let info = MockInfoBuilder::new().build();
+        let mut block = [Frame::ZERO; 128];
+        broken.process(&mut block, 1. / 8000., &info);
+        assert_eq!(bad.state(), PlaybackState::Failed);
+        assert!(matches!(
+            bad.pop_error(),
+            Some(AudioStreamError::DecoderPanicked)
+        ));
+        for _ in 0..40 {
+            pump.fill();
+            healthy.process(&mut block, 1. / 8000., &info);
+        }
+        assert_eq!(good.state(), PlaybackState::Playing);
+        assert!(good.position() > 2.5);
+        assert!(block.iter().any(|f| f.left.abs() > 0.01));
+    }
 
     #[test]
     fn cooperative_vorbis_is_bounded_and_loops_through_the_mixer() {
@@ -449,7 +572,7 @@ mod tests {
             .with_pump(pump.clone())
             .into_stream()
             .unwrap();
-        let seeks = || pump.0.lock().unwrap()[0].decoded.packets.seeks;
+        let seeks = || pump.0.feeders.lock().unwrap()[0].decoded.packets.seeks;
         let initial = seeks();
         let info = MockInfoBuilder::new().build();
         let dt = 0.5 / f64::from(stream.info.sample_rate);

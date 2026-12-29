@@ -24,6 +24,12 @@ pub trait Schema: Send + Sync + Sized + 'static {
     /// The stable schema identifier also used to register this type with an app.
     const COMPONENT_ID: &'static str;
 
+    /// Opt into field-local transaction setters. Implementations must stage into the
+    /// supplied complete candidate without running whole-component validation. Otherwise
+    /// transactions decode the final candidate once, allowing cross-field invariants.
+    #[doc(hidden)]
+    const NATIVE_TRANSACTION_FIELDS: bool = false;
+
     /// Returns the component's metadata. Handwritten native Postcard codecs declare support
     /// with [`TypeSchema::with_postcard_codec`] in every build.
     fn type_schema() -> Result<TypeSchema, ComponentCodecError>;
@@ -553,7 +559,7 @@ fn updated_value(
     Ok(value)
 }
 
-fn validate_field_value(
+pub(crate) fn validate_field_value(
     field: &ComponentFieldSchema,
     value: &ComponentValue,
 ) -> Result<(), ComponentCodecError> {

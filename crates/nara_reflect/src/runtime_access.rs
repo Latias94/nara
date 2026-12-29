@@ -1,5 +1,8 @@
 //! Explicit permissions for reflection on live ECS components.
 
+mod transaction;
+pub use transaction::{RuntimeTransaction, RuntimeTransactionError, RuntimeUndo};
+
 use std::{
     any::TypeId,
     collections::{BTreeMap, BTreeSet},
@@ -194,6 +197,8 @@ pub enum RuntimeAccessError {
         component: ComponentTypeId,
         message: String,
     },
+    #[error("undo is unavailable for this transaction")]
+    UndoUnavailable,
 }
 
 #[derive(Debug, Error)]
@@ -232,6 +237,7 @@ struct RegisteredComponent {
     contains: fn(&World, Entity) -> bool,
     read_component: ReadComponent,
     write_field: WriteField,
+    transaction: transaction::Codec,
     insert: InsertComponent,
     remove: RemoveComponent,
 }
@@ -505,6 +511,7 @@ impl RegisteredComponent {
             contains: |world, entity| world.get::<T>(entity).is_some(),
             read_component: |world, entity| world.get::<T>(entity).map(|value| value as _),
             write_field: write_field::<T>,
+            transaction: transaction::Codec::new::<T>(),
             insert: insert_component::<T>,
             remove: remove_component::<T>,
         })

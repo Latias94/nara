@@ -66,9 +66,7 @@ pub use prefab_asset::{PrefabAsset, PrefabAssetLoader};
 /// component values.
 #[derive(Clone, Debug)]
 pub struct SceneAsset {
-    bytes: Arc<[u8]>,
-    dependencies: Arc<[AssetProductRef]>,
-    deferred_dependencies: Arc<[AssetProductRef]>,
+    pub(crate) layout: Arc<crate::cooked::SceneLayout>,
 }
 
 impl SceneAsset {
@@ -82,32 +80,24 @@ impl SceneAsset {
     ) -> Result<Self, E> {
         let cooked = CookedScene::parse(&bytes)?;
         inspect(&cooked)?;
-        let dependencies = Arc::from(cooked.asset_dependencies());
-        let deferred_dependencies = Arc::from(cooked.deferred_asset_dependencies());
         Ok(Self {
-            bytes,
-            dependencies,
-            deferred_dependencies,
+            layout: Arc::new(crate::cooked::SceneLayout::new(Arc::clone(&bytes), cooked)?),
         })
     }
 
     #[must_use]
     pub fn bytes(&self) -> &[u8] {
-        &self.bytes
-    }
-
-    pub(crate) fn bytes_arc(&self) -> Arc<[u8]> {
-        Arc::clone(&self.bytes)
+        &self.layout.bytes
     }
 
     #[must_use]
     pub fn asset_dependencies(&self) -> &[AssetProductRef] {
-        &self.dependencies
+        &self.layout.assets
     }
 
     #[must_use]
     pub fn deferred_asset_dependencies(&self) -> &[AssetProductRef] {
-        &self.deferred_dependencies
+        &self.layout.deferred_assets
     }
 }
 
@@ -155,9 +145,12 @@ impl AssetLoader for SceneAssetLoader {
         };
         SceneAsset::read_cooked(bytes, |scene| {
             let registry = self.native_registry()?;
-            let prepared = scene.prepare_with_policy(&registry, UnknownComponentPolicy::Skip)?;
+            // Loaders need only declared dependency visitors. Other payloads are
+            // decoded by the budgeted cursor after row selection.
+            let kinds = self.dependency_kinds.snapshot()?;
+            let prepared = scene.dependency_columns(&registry, |id, _| kinds.contains(id))?;
             record_scene_dependencies(
-                &self.dependency_kinds.snapshot()?,
+                &kinds,
                 context,
                 &prepared,
                 NpakEntryKind::Scene,
@@ -624,6 +617,8 @@ impl Plugin for ScenePlugin {
             .init_resource::<manager::SceneMemberIndex>()?
             .init_resource::<PrefabSpawnRequests>()?
             .init_resource::<SceneManager>()?;
+        #[cfg(feature = "serde")]
+        app.insert_resource(manager::SceneRetirementHook(bridge::live::retire_instance))?;
         let transitions = app
             .world()
             .resource::<SceneManager>()

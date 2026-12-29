@@ -791,9 +791,14 @@ impl ScriptBridgeClient<'_> {
             .map_err(|_| BudgetExceeded("max_response_bytes"))?;
         let (response, encoded) = match self.transport {
             ScriptTransport::Value => (
-                execute_metered(self.world, request, &mut budget, Some(self.grants), |_| {
-                    true
-                }),
+                execute_metered(
+                    self.world,
+                    request,
+                    &mut budget,
+                    Some(self.grants),
+                    (),
+                    |_, _| true,
+                ),
                 0,
             ),
             #[cfg(any(feature = "serde", feature = "postcard"))]

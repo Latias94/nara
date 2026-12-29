@@ -24,7 +24,9 @@ pub mod rollback;
 pub use rollback::*;
 mod backend;
 pub use backend::pending::*;
-pub mod realtime;
+mod profile;
+pub(crate) mod realtime;
+pub use profile::AudioRuntimeProfile;
 mod telemetry;
 pub use nara_app::AudioEpoch;
 const FIRST_EPOCH: AudioEpoch = AudioEpoch::new(std::num::NonZeroU64::MIN);
@@ -116,12 +118,13 @@ pub mod prelude {
         AudioClockMode, AudioCodec, AudioCone3d, AudioContextState, AudioDopplerSettings,
         AudioError, AudioFinished, AudioListener2d, AudioListener3d, AudioMixAsset, AudioMixer,
         AudioOcclusion, AudioOcclusion3d, AudioPlayback, AudioPlayer, AudioPlugin,
-        AudioReverbZone3d, AudioSendId, AudioStream, AudioStreamError, AudioStreamFormat,
-        AudioStreamOptions, AudioStreamPlayback, AudioStreamPlayer, AudioStreamSettings,
-        AudioVelocity3d, AudioVoiceBudget, AudioVoiceDiagnostics, BeatQuantize, BusDucking,
-        BusEffectConfig, LookaheadLimiterSettings, MusicClock, MusicDeck, MusicDeckSet, MusicError,
-        MusicStateMix, MusicStemSpec, OneShot, OneShotOptions, PlaybackState, ReverbSendConfig,
-        SpatialAudio2d, SpatialAudio3d, StreamPlayback, VoiceVirtualization,
+        AudioReverbZone3d, AudioRuntimeProfile, AudioSendId, AudioStream, AudioStreamError,
+        AudioStreamFormat, AudioStreamOptions, AudioStreamPlayback, AudioStreamPlayer,
+        AudioStreamSettings, AudioVelocity3d, AudioVoiceBudget, AudioVoiceDiagnostics,
+        BeatQuantize, BusDucking, BusEffectConfig, LookaheadLimiterSettings, MusicClock, MusicDeck,
+        MusicDeckSet, MusicError, MusicStateMix, MusicStemSpec, OneShot, OneShotOptions,
+        PlaybackState, ReverbSendConfig, SpatialAudio2d, SpatialAudio3d, StreamPlayback,
+        VoiceVirtualization,
     };
     #[cfg(feature = "authoring")]
     pub use crate::{

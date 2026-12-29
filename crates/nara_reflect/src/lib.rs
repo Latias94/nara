@@ -106,7 +106,7 @@ pub use registry::{ComponentRegistryError, validate_component_value};
 pub use runtime_access::{
     FieldScope, RegisterRuntimeAccess, RuntimeAccessError, RuntimeAccessOperation,
     RuntimeAccessRegistrationError, RuntimeCapabilities, RuntimeComponentCapability,
-    RuntimeComponentPermissions,
+    RuntimeComponentPermissions, RuntimeTransaction, RuntimeTransactionError, RuntimeUndo,
 };
 #[cfg(feature = "runtime")]
 pub use runtime_actions::{

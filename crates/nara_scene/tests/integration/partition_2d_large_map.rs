@@ -124,7 +124,7 @@ fn partition_ledger_binary_roundtrip_and_corruption_guards() {
     assert_eq!(decoded, snapshot);
     assert_eq!(decoded.encode_bytes().unwrap(), encoded);
 
-    let restored = PartitionChunkLedger::from_snapshot(decoded);
+    let restored = PartitionChunkLedger::try_from_snapshot(decoded).unwrap();
     assert!(restored.is_despawned(negative_chunk, chest));
     assert_eq!(
         restored.entity_state(negative_chunk, lever),
@@ -487,8 +487,10 @@ mod streaming_2d {
         let decoded = PartitionLedgerSnapshot::decode_bytes(&bytes).unwrap();
         assert_eq!(decoded, snapshot);
 
-        let (mut reloaded_app, reloaded_player) =
-            build_app(&specs, PartitionChunkLedger::from_snapshot(decoded));
+        let (mut reloaded_app, reloaded_player) = build_app(
+            &specs,
+            PartitionChunkLedger::try_from_snapshot(decoded).unwrap(),
+        );
         until(&mut reloaded_app, |app| chunk_ready(app, specs[0].scene));
         let reloaded_counts = live_identity_counts(&mut reloaded_app);
         assert_eq!(

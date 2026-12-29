@@ -22,10 +22,7 @@ pub struct AudioVoiceBudget {
 
 impl Default for AudioVoiceBudget {
     fn default() -> Self {
-        Self {
-            max_physical_voices: 128,
-            audibility_threshold: 0.0001,
-        }
+        crate::AudioRuntimeProfile::default().players
     }
 }
 
@@ -233,9 +230,7 @@ impl AudioPlayback {
             t.settings.promotion = self.residency == Residency::Virtual;
             live.0.insert(entity, self.materialize(mixer)?);
         }
-        let mut voice = live.0[&entity]
-            .lock()
-            .unwrap_or_else(PoisonError::into_inner);
+        let mut voice = lock_voice(&live.0[&entity])?;
         let track = self.transport.as_ref().unwrap();
         let mut settings = track.settings;
         settings.spatial_sends = self.sends;
@@ -276,7 +271,9 @@ impl AudioPlayerUpdate<'_, '_> {
             if !p.live().is_some_and(|v| Arc::ptr_eq(&v, voice)) {
                 return false;
             }
-            let voice = voice.lock().unwrap_or_else(PoisonError::into_inner);
+            let Ok(voice) = lock_voice(voice) else {
+                return false;
+            };
             !voice.routed.was_stolen()
                 && voice.routed.handle.state() != KiraPlaybackState::Stopped
                 && !(voice.stopping && p.resync)
@@ -318,12 +315,12 @@ impl AudioPlayerUpdate<'_, '_> {
             if !c.eligible || remaining == 0 {
                 continue;
             }
-            if self.live.0.get(&c.entity).is_some_and(|v| {
-                v.lock()
-                    .unwrap_or_else(PoisonError::into_inner)
-                    .routed
-                    .was_stolen()
-            }) {
+            if self
+                .live
+                .0
+                .get(&c.entity)
+                .is_some_and(|v| lock_voice(v).is_ok_and(|voice| voice.routed.was_stolen()))
+            {
                 continue;
             }
             let entity = c.entity;
@@ -345,12 +342,8 @@ impl AudioPlayerUpdate<'_, '_> {
             let (_, player, mut p, ..) = self.players.get_mut(c.entity).unwrap();
             let Some(t) = &p.transport else { continue };
             if c.admitted
-                && p.live().is_some_and(|v| {
-                    !v.lock()
-                        .unwrap_or_else(PoisonError::into_inner)
-                        .routed
-                        .was_stolen()
-                })
+                && p.live()
+                    .is_some_and(|v| lock_voice(&v).is_ok_and(|voice| !voice.routed.was_stolen()))
             {
                 if p.residency == Residency::Virtual {
                     diagnostics.promotions = diagnostics.promotions.saturating_add(1);

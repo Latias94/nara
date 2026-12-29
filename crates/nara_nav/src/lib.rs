@@ -46,7 +46,11 @@ mod repath;
 pub mod rollback;
 pub use hodox;
 mod runtime;
-pub use runtime::NavPublication;
+pub use hodox::{SurfaceMotionMode, SurfaceMotionOutcome};
+pub use runtime::{
+    NavObstacleIsland, NavPublication,
+    local::{NavSurfaceMotion, NavWallDistance},
+};
 
 mod traversal;
 pub use traversal::{
@@ -150,10 +154,11 @@ pub mod prelude {
         TiledNavMesh3dPlugin, TiledNavMeshBakeSettings,
     };
     pub use crate::{
-        MotionMode, NavAreaId, NavAreaMask, NavLinkAnchor, NavMeshError, NavPathStatus,
-        NavQueryError, NavQueryFilter, NavReachability, NavRepathConfig, NavTraversalKind,
-        NavTraversalRequest, OffMeshLinkController3d, OffMeshLinkGateTransition, OffMeshLinkId,
-        OffMeshLinkPolicy, OffMeshLinkSnapshot,
+        MotionMode, NavAreaId, NavAreaMask, NavLinkAnchor, NavMeshError, NavObstacleIsland,
+        NavPathStatus, NavQueryError, NavQueryFilter, NavReachability, NavRepathConfig,
+        NavSurfaceMotion, NavTraversalKind, NavTraversalRequest, NavWallDistance,
+        OffMeshLinkController3d, OffMeshLinkGateTransition, OffMeshLinkId, OffMeshLinkPolicy,
+        OffMeshLinkSnapshot, SurfaceMotionMode, SurfaceMotionOutcome,
     };
 }
 

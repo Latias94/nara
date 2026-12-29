@@ -12,7 +12,8 @@ use std::collections::BTreeMap;
 use nara_core::Vec2;
 use nara_input::{
     ActionContext, ActionEdge, ActionId, ActionPhase, ActionValue, AxisValue, InputSeatId,
-    MAX_ACTION_BINDINGS, MAX_ACTION_IDENTIFIER_BYTES, MAX_SEAT_ACTION_MAPS, RecordedActions,
+    MAX_ACTION_IDENTIFIER_BYTES, MAX_FIXED_EDGES, MAX_FIXED_HELD_ACTIONS, MAX_SEAT_ACTION_MAPS,
+    RecordedActions,
 };
 use reelback_core::{
     InputCodec, InputPredictor,
@@ -37,8 +38,6 @@ pub const MAX_QUANTIZED_HOST_MESSAGE_BYTES: usize = 256;
 
 const AXIS_SCALE: f32 = 32_767.0;
 const UNIT_DISK_LIMIT_SQ: f32 = 1.0 + 4.0 * f32::EPSILON;
-const MAX_HELD_ENTRIES: usize = MAX_ACTION_BINDINGS * MAX_SEAT_ACTION_MAPS;
-const MAX_EDGE_ENTRIES: usize = 2 * MAX_HELD_ENTRIES;
 
 /// Canonicalizes `-0.0` to `+0.0` and rejects non-finite floats.
 fn canonical_finite(value: f32) -> Result<f32, NetError> {
@@ -291,8 +290,8 @@ pub(crate) fn validate_arena_actions(
             .len()
             .max(a.continuous().len())
             .max(a.progress().len())
-            > MAX_HELD_ENTRIES / players
-        || a.edges().len() > MAX_EDGE_ENTRIES / players
+            > MAX_FIXED_HELD_ACTIONS / players
+        || a.edges().len() > MAX_FIXED_EDGES / players
         || a.buffer_discards().len() > MAX_SEAT_ACTION_MAPS / players
     {
         return Err(NetError::InvalidConfig(
@@ -397,13 +396,13 @@ impl QuantizedInputFrame {
                 "unsupported quantized input layout version",
             ));
         }
-        if self.held.len() > MAX_HELD_ENTRIES
-            || self.edges.len() > MAX_EDGE_ENTRIES
-            || self.progress.len() > MAX_HELD_ENTRIES
+        if self.held.len() > MAX_FIXED_HELD_ACTIONS
+            || self.edges.len() > MAX_FIXED_EDGES
+            || self.progress.len() > MAX_FIXED_HELD_ACTIONS
             || self
                 .continuous
                 .as_ref()
-                .is_some_and(|c| c.len() > MAX_HELD_ENTRIES)
+                .is_some_and(|c| c.len() > MAX_FIXED_HELD_ACTIONS)
             || self.buffer_discards.len() > MAX_SEAT_ACTION_MAPS
             || self.host_messages.len() > MAX_QUANTIZED_HOST_MESSAGES
         {
@@ -754,7 +753,7 @@ impl InputCodec<QuantizedInputFrame> for QuantizedInputFrame {
             None
         };
         let edge_count = usize::from(cursor.read_u16()?);
-        if edge_count > MAX_EDGE_ENTRIES {
+        if edge_count > MAX_FIXED_EDGES {
             return Err(DecodeError::ValueOutOfRange);
         }
         let mut edges = Vec::with_capacity(edge_count);
@@ -778,7 +777,7 @@ impl InputCodec<QuantizedInputFrame> for QuantizedInputFrame {
             });
         }
         let progress_count = usize::from(cursor.read_u16()?);
-        if progress_count > MAX_HELD_ENTRIES {
+        if progress_count > MAX_FIXED_HELD_ACTIONS {
             return Err(DecodeError::ValueOutOfRange);
         }
         let mut progress = Vec::with_capacity(progress_count);
@@ -963,7 +962,7 @@ fn decode_value(cursor: &mut ByteCursor<'_>) -> Result<QuantizedActionValue, Dec
 
 fn decode_held_vec(cursor: &mut ByteCursor<'_>) -> Result<Vec<QuantizedHeldAction>, DecodeError> {
     let count = usize::from(cursor.read_u16()?);
-    if count > MAX_HELD_ENTRIES {
+    if count > MAX_FIXED_HELD_ACTIONS {
         return Err(DecodeError::ValueOutOfRange);
     }
     let mut entries = Vec::with_capacity(count);
@@ -1092,7 +1091,7 @@ mod tests {
         assert!(frame.validate_arena_input(1, 2).is_err());
         let mut huge = frame.clone();
         huge.edges
-            .resize(MAX_EDGE_ENTRIES / 2 + 1, frame.edges[0].clone());
+            .resize(MAX_FIXED_EDGES / 2 + 1, frame.edges[0].clone());
         assert!(huge.to_recorded_actions().is_ok());
         assert!(huge.validate_arena_input(0, 2).is_err());
         assert_eq!(predicted.held, frame.held);

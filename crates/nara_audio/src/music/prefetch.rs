@@ -1,5 +1,7 @@
 use super::*;
-use crate::{AudioStream, AudioStreamError, stream::MusicDecoder};
+use crate::{
+    AudioEpoch, AudioStream, AudioStreamError, mixer::OutputIdentity, stream::MusicDecoder,
+};
 use kira::Frame;
 use nara_asset::{AssetProductRef, RuntimeAssetSource};
 use std::sync::Mutex;
@@ -16,11 +18,7 @@ pub enum MusicPrefetchState {
     Retiring,
 }
 use MusicPrefetchState as State;
-const PRIME: usize = if cfg!(target_family = "wasm") {
-    8192
-} else {
-    4096
-};
+const PCM_CAPACITY: usize = 16384;
 #[derive(Default)]
 struct Progress {
     phase: AtomicU64,
@@ -31,9 +29,11 @@ struct Progress {
 /// seek cannot deliver stale samples into its replacement.
 pub struct MusicPrefetch {
     state: State,
+    prime_frames: usize,
+    fill_frames: usize,
     stream: Option<AudioStream>,
     decoder: Option<Mutex<MusicDecoder>>,
-    lease: Option<Arc<()>>,
+    lease: Option<(Arc<()>, OutputIdentity, AudioEpoch)>,
     tx: Mutex<rtrb::Producer<(u64, Frame)>>,
     rx: Option<Mutex<rtrb::Consumer<(u64, Frame)>>>,
     cursor: u64,
@@ -41,9 +41,16 @@ pub struct MusicPrefetch {
 }
 impl Default for MusicPrefetch {
     fn default() -> Self {
-        let (tx, rx) = rtrb::RingBuffer::new(16384);
+        Self::with_profile(crate::AudioRuntimeProfile::default())
+    }
+}
+impl MusicPrefetch {
+    pub fn with_profile(profile: crate::AudioRuntimeProfile) -> Self {
+        let (tx, rx) = rtrb::RingBuffer::new(PCM_CAPACITY);
         Self {
             state: State::Requested,
+            prime_frames: profile.music_prime_frames.clamp(1, PCM_CAPACITY),
+            fill_frames: profile.music_fill_frames.clamp(1, PCM_CAPACITY),
             stream: None,
             decoder: None,
             lease: None,
@@ -84,10 +91,16 @@ impl MusicPrefetch {
         Ok(())
     }
     pub fn from_stream(stream: AudioStream) -> Self {
+        Self::from_stream_with_profile(stream, crate::AudioRuntimeProfile::default())
+    }
+    pub fn from_stream_with_profile(
+        stream: AudioStream,
+        profile: crate::AudioRuntimeProfile,
+    ) -> Self {
         Self {
             stream: Some(stream),
             state: State::Seeking,
-            ..Self::default()
+            ..Self::with_profile(profile)
         }
     }
     pub fn prime(
@@ -101,36 +114,60 @@ impl MusicPrefetch {
         if mixer.backend.waiting() {
             return Err(AudioError::PendingGesture);
         }
+        let stamp = mixer.render_control()?.stamp(0);
+        let output = mixer.output_identity();
+        let epoch = mixer.audio_epoch();
         let lease = mixer.reserve_music_decoder()?;
         self.decoder = Some(Mutex::new(MusicDecoder::open(
             self.stream.as_ref().unwrap(),
             range.start,
             range.end,
         )?));
-        self.lease = Some(lease);
+        self.lease = Some((lease, output, epoch));
         self.state = State::Priming;
-        self.fill()?;
-        Ok(())
+        if let Err(error) = self.fill_up_to(self.prime_frames) {
+            self.retire();
+            return Err(error.into());
+        }
+        let checked = mixer.render_control().and_then(|control| {
+            if control.stamp(0) == stamp {
+                Ok(())
+            } else {
+                Err(AudioError::OutputChanged)
+            }
+        });
+        if checked.is_err() {
+            self.retire();
+        }
+        checked
     }
     pub fn fill(&mut self) -> Result<(), AudioStreamError> {
+        self.fill_up_to(self.fill_frames)
+    }
+    fn fill_up_to(&mut self, limit: usize) -> Result<(), AudioStreamError> {
         let Some(decoder) = &mut self.decoder else {
             return Ok(());
         };
         self.cursor = self.cursor.max(self.progress.phase.load(Ordering::Acquire));
-        let tx = self.tx.get_mut().unwrap();
-        let decoder = decoder.get_mut().unwrap();
-        for _ in 0..tx.slots().min(PRIME) {
+        let tx = self
+            .tx
+            .get_mut()
+            .map_err(|_| AudioStreamError::DecoderPanicked)?;
+        let decoder = decoder
+            .get_mut()
+            .map_err(|_| AudioStreamError::DecoderPanicked)?;
+        for _ in 0..tx.slots().min(limit) {
             let sample = decoder.frame(self.cursor)?;
             tx.push((self.cursor, sample)).expect("reserved slot");
             self.cursor += 1;
         }
-        if self.state == State::Priming && self.cursor >= PRIME as u64 {
+        if self.state == State::Priming && self.cursor >= self.prime_frames as u64 {
             self.state = State::Ready;
         }
         Ok(())
     }
     pub(super) fn abandoned(&self) -> bool {
-        self.tx.lock().unwrap().is_abandoned()
+        self.tx.lock().map_or(true, |tx| tx.is_abandoned())
     }
     pub(super) fn playing(&mut self) {
         self.state = State::Playing;
@@ -139,6 +176,12 @@ impl MusicPrefetch {
         self.state = State::Retiring;
         self.decoder = None;
         self.lease = None;
+    }
+
+    pub(super) fn owned_by(&self, output: &OutputIdentity) -> bool {
+        self.lease
+            .as_ref()
+            .is_some_and(|(_, owner, epoch)| owner.matches(output, *epoch))
     }
     pub(super) fn arm(&mut self, order: u64) -> Box<StreamStem> {
         self.state = State::Armed;
@@ -190,5 +233,23 @@ impl StreamStem {
         self.progress.missing.fetch_add(1, Ordering::Relaxed);
         self.missing = true;
         Frame::ZERO
+    }
+}
+
+#[test]
+fn startup_watermark_and_fill_budget_are_independent() {
+    let mut mixer = AudioMixer::mock().unwrap();
+    for (web, rate) in [(false, 44100), (true, 48000), (true, 96000)] {
+        assert!(mixer.set_mock_sample_rate(rate));
+        let mut profile = crate::AudioRuntimeProfile::for_web(web);
+        assert_eq!(profile.acoustics.gameplay_rays_per_tick, 64);
+        profile.music_fill_frames = 13;
+        let stream = AudioStream::from_bytes(crate::stream::test_ogg::fixture()).unwrap();
+        let n = stream.frame_count();
+        let mut p = MusicPrefetch::from_stream_with_profile(stream, profile);
+        p.prime(&mixer, 0..n).unwrap();
+        assert_eq!(p.cursor, profile.music_prime_frames as u64);
+        p.fill().unwrap();
+        assert_eq!(p.cursor, profile.music_prime_frames as u64 + 13);
     }
 }

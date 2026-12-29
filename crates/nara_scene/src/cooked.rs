@@ -156,6 +156,28 @@ impl<'a> CookedScene<'a> {
         self.rows.entities.len()
     }
 
+    #[cfg(feature = "runtime")]
+    pub(crate) fn dependency_columns(
+        &self,
+        registry: &CookedRegistry,
+        wants: impl Fn(&str, std::any::TypeId) -> bool,
+    ) -> Result<PreparedScene<'_>, CookedSceneError> {
+        let mut columns = Vec::new();
+        for column in &self.rows.columns {
+            if let Some(decoded) = registry.dependency_column(&self.rows, column, &wants)? {
+                columns.push(decoded);
+            }
+        }
+        Ok(PreparedScene {
+            columns,
+            skipped: SkippedColumns::default(),
+            entities: Cow::Borrowed(&self.rows.entities),
+            by_id: None,
+            animation_targets: Arc::clone(&self.rows.animation_targets),
+            implicit_origin_roots: None,
+        })
+    }
+
     /// Checks every encoded component's Postcard ABI against an authoring catalog.
     ///
     /// Cook and inspection can check project component columns without loading native Rust code.
@@ -551,11 +573,6 @@ impl PreparedScene<'_> {
         if !new_column.0.is_empty() {
             self.columns.push(Box::new(new_column));
         }
-    }
-
-    #[cfg(feature = "runtime")]
-    pub(crate) fn column_count(&self) -> usize {
-        self.columns.len()
     }
 
     /// Returns `(is_spatial, is_origin_exempt)` for `slot`, accounting for both directly stored
@@ -1065,12 +1082,107 @@ fn filter_animation_targets(
 }
 
 #[cfg(feature = "runtime")]
-struct OwnedColumnPlan {
+#[derive(Debug)]
+struct ColumnLayout {
     type_hash: u64,
+    schema_hash: [u8; 32],
     row_count: usize,
     data_start: usize,
     data_end: usize,
-    entry: Option<registry::Entry>,
+}
+
+/// Wire metadata shared by every visit and subtree cursor for a resident asset.
+#[cfg(feature = "runtime")]
+#[derive(Debug)]
+pub(crate) struct SceneLayout {
+    pub(crate) bytes: Arc<[u8]>,
+    pub(crate) assets: Vec<AssetProductRef>,
+    pub(crate) deferred_assets: Vec<AssetProductRef>,
+    entities: Vec<EntityRow>,
+    order: Vec<usize>,
+    columns: Vec<ColumnLayout>,
+    animation_targets: Arc<AnimationTargetBindings>,
+}
+
+#[cfg(feature = "runtime")]
+impl SceneLayout {
+    pub(crate) fn new(bytes: Arc<[u8]>, scene: CookedScene<'_>) -> Result<Self, CookedSceneError> {
+        let CookedRows {
+            assets,
+            deferred_assets,
+            entities,
+            columns,
+            animation_targets,
+        } = scene.rows;
+        let order = wire::hierarchy_order(
+            entities.len(),
+            |slot| entities[slot].parent,
+            |slot| CookedSceneError::HierarchyCycle(entities[slot].id),
+        )?;
+        let columns = columns
+            .into_iter()
+            .map(|col| {
+                let data_start = col.data().as_ptr() as usize - bytes.as_ptr() as usize;
+                ColumnLayout {
+                    type_hash: col.type_hash,
+                    schema_hash: col.schema_hash,
+                    row_count: col.row_count,
+                    data_start,
+                    data_end: data_start + col.data().len(),
+                }
+            })
+            .collect();
+        Ok(Self {
+            bytes,
+            assets,
+            deferred_assets,
+            entities,
+            order,
+            columns,
+            animation_targets,
+        })
+    }
+}
+
+#[cfg(feature = "runtime")]
+struct RowSelection {
+    root: Option<EntityUuid>,
+    suppressed: BTreeSet<EntityUuid>,
+    keep: Vec<bool>,
+    remap: Vec<Option<usize>>,
+    rows: Vec<EntityRow>,
+    ids: BTreeSet<EntityUuid>,
+    scanned: usize,
+}
+
+#[cfg(feature = "runtime")]
+impl RowSelection {
+    // Parent-first selection, stable wire-order compaction, then forward parent references.
+    fn advance(&mut self, layout: &SceneLayout) {
+        let n = layout.entities.len();
+        let i = self.scanned % n;
+        match self.scanned / n {
+            0 => {
+                let slot = layout.order[i];
+                let row = layout.entities[slot];
+                self.keep[slot] = !self.suppressed.contains(&row.id)
+                    && (Some(row.id) == self.root
+                        || row.parent.map_or(self.root.is_none(), |p| self.keep[p]));
+            }
+            1 if self.keep[i] => {
+                self.remap[i] = Some(self.rows.len());
+                self.rows.push(layout.entities[i]);
+                self.ids.insert(layout.entities[i].id);
+            }
+            2 => {
+                if let Some(slot) = self.remap[i] {
+                    self.rows[slot].parent = layout.entities[i].parent.and_then(|p| self.remap[p]);
+                }
+            }
+            _ => {}
+        }
+        self.scanned += 1;
+    }
 }
 
 #[cfg(feature = "runtime")]
@@ -1116,18 +1228,13 @@ pub(crate) enum IncrementalPrepareStep {
 /// entities until atomic publish.
 #[cfg(feature = "runtime")]
 pub(crate) struct IncrementalScenePrepare {
-    bytes: Arc<[u8]>,
-    assets: Vec<AssetProductRef>,
-    deferred_assets: Vec<AssetProductRef>,
-    wire_entities: Vec<EntityRow>,
-    surviving_entities: Vec<EntityRow>,
-    slot_remap: Vec<Option<usize>>,
-    columns: Vec<OwnedColumnPlan>,
+    layout: Arc<SceneLayout>,
+    selection: RowSelection,
+    entries: Vec<Option<registry::Entry>>,
     next_column: usize,
     active_column: Option<ActiveColumnCursor>,
     ready_columns: Vec<Box<dyn registry::ReadyColumn>>,
     skipped: SkippedColumns,
-    animation_targets: Arc<AnimationTargetBindings>,
     total_rows: usize,
     decoded_rows: usize,
 }
@@ -1135,69 +1242,35 @@ pub(crate) struct IncrementalScenePrepare {
 #[cfg(feature = "runtime")]
 impl IncrementalScenePrepare {
     pub(crate) fn new(
-        bytes: Arc<[u8]>,
+        layout: Arc<SceneLayout>,
         registry: &CookedRegistry,
         unknown: UnknownComponentPolicy,
-        suppressed_roots: &BTreeSet<EntityUuid>,
+        suppressed: BTreeSet<EntityUuid>,
+        root: Option<EntityUuid>,
     ) -> Result<Self, CookedSceneError> {
-        let parsed = CookedScene::parse(&bytes)?;
-        let base_ptr = bytes.as_ptr() as usize;
-        let mut column_plans = Vec::with_capacity(parsed.rows.columns.len());
-        let mut total_rows = 0usize;
-        for column in &parsed.rows.columns {
-            let entry =
-                registry.lookup_column_entry(column.type_hash, &column.schema_hash, unknown)?;
-            let slice = column.data();
-            let data_start = (slice.as_ptr() as usize).saturating_sub(base_ptr);
-            let data_end = data_start + slice.len();
-            debug_assert!(data_end <= bytes.len());
-            total_rows = total_rows.saturating_add(column.row_count);
-            column_plans.push(OwnedColumnPlan {
-                type_hash: column.type_hash,
-                row_count: column.row_count,
-                data_start,
-                data_end,
-                entry,
-            });
-        }
-        let wire_entities = parsed.rows.entities;
-        let keep = if suppressed_roots.is_empty() {
-            vec![true; wire_entities.len()]
-        } else {
-            surviving_keep_mask(&wire_entities, suppressed_roots)
-        };
-        let mut slot_remap = vec![None; wire_entities.len()];
-        let mut surviving_entities = Vec::with_capacity(wire_entities.len());
-        for (old_slot, row) in wire_entities.iter().enumerate() {
-            if keep[old_slot] {
-                slot_remap[old_slot] = Some(surviving_entities.len());
-                surviving_entities.push(*row);
-            }
-        }
-        for (old_slot, new_slot) in slot_remap.iter().enumerate() {
-            if let Some(new_slot) = *new_slot {
-                surviving_entities[new_slot].parent = wire_entities[old_slot]
-                    .parent
-                    .and_then(|old_parent| slot_remap[old_parent]);
-            }
-        }
-        let assets = parsed.rows.assets;
-        let deferred_assets = parsed.rows.deferred_assets;
-        let animation_targets = parsed.rows.animation_targets;
-        drop(parsed.rows.columns);
+        let n = layout.entities.len();
+        let entries = layout
+            .columns
+            .iter()
+            .map(|col| registry.lookup_column_entry(col.type_hash, &col.schema_hash, unknown))
+            .collect::<Result<_, _>>()?;
+        let total_rows = 3 * n + layout.columns.iter().map(|c| c.row_count).sum::<usize>();
         Ok(Self {
-            bytes,
-            assets,
-            deferred_assets,
-            wire_entities,
-            surviving_entities,
-            slot_remap,
-            columns: column_plans,
+            layout,
+            entries,
+            selection: RowSelection {
+                root,
+                suppressed,
+                keep: vec![false; n],
+                remap: vec![None; n],
+                rows: Vec::new(),
+                ids: BTreeSet::new(),
+                scanned: 0,
+            },
             next_column: 0,
             active_column: None,
             ready_columns: Vec::new(),
             skipped: SkippedColumns::default(),
-            animation_targets,
             total_rows,
             decoded_rows: 0,
         })
@@ -1206,7 +1279,7 @@ impl IncrementalScenePrepare {
     pub(crate) fn progress(&self) -> (usize, usize, usize, usize) {
         (
             self.next_column,
-            self.columns.len(),
+            self.layout.columns.len(),
             self.decoded_rows,
             self.total_rows,
         )
@@ -1221,7 +1294,22 @@ impl IncrementalScenePrepare {
         let mut columns_done = 0usize;
         let mut rows_done = 0usize;
 
-        while self.next_column < self.columns.len() {
+        while self.selection.scanned < self.layout.entities.len() * 3 {
+            if rows_done >= max_rows || (rows_done > 0 && should_stop()) {
+                return Ok(IncrementalPrepareStep::InProgress {
+                    decoded_columns: 0,
+                    total_columns: self.layout.columns.len(),
+                    decoded_rows: self.decoded_rows,
+                    total_rows: self.total_rows,
+                    columns_done,
+                    rows_done,
+                });
+            }
+            self.selection.advance(&self.layout);
+            self.decoded_rows += 1;
+            rows_done += 1;
+        }
+        while self.next_column < self.layout.columns.len() {
             if self.active_column.is_none() {
                 if columns_done >= max_columns
                     || rows_done >= max_rows
@@ -1229,10 +1317,10 @@ impl IncrementalScenePrepare {
                 {
                     break;
                 }
-                let plan = &self.columns[self.next_column];
-                let state = match &plan.entry {
+                let plan = &self.layout.columns[self.next_column];
+                let state = match &self.entries[self.next_column] {
                     Some(entry) => {
-                        let capacity = plan.row_count.min(self.surviving_entities.len());
+                        let capacity = plan.row_count.min(self.selection.rows.len());
                         ActiveColumnState::Typed {
                             entry: entry.clone(),
                             decoder: entry.create_builder(capacity)?,
@@ -1254,16 +1342,18 @@ impl IncrementalScenePrepare {
 
             let mut finished_column = false;
             if let Some(cursor) = &mut self.active_column {
-                let plan = &self.columns[cursor.column_index];
-                let col_bytes = &self.bytes[plan.data_start..plan.data_end];
+                let plan = &self.layout.columns[cursor.column_index];
+                let col_bytes = &self.layout.bytes[plan.data_start..plan.data_end];
                 while cursor.decoded_rows < plan.row_count {
                     if rows_done >= max_rows || (rows_done > 0 && should_stop()) {
                         break;
                     }
+                    // Charge the attempt even when the row header or payload is malformed.
+                    self.decoded_rows += 1;
                     let mut reader = Reader::new(&col_bytes[cursor.byte_offset..]);
                     let entity_slot = reader.read_u32()? as usize;
                     let payload_size = reader.read_u32()? as usize;
-                    if entity_slot >= self.wire_entities.len()
+                    if entity_slot >= self.layout.entities.len()
                         || cursor
                             .previous_entity
                             .is_some_and(|prev| prev >= entity_slot)
@@ -1276,16 +1366,15 @@ impl IncrementalScenePrepare {
                     cursor.byte_offset += wire::COLUMN_ROW_HEADER_LEN + payload_size;
                     cursor.previous_entity = Some(entity_slot);
                     cursor.decoded_rows += 1;
-                    self.decoded_rows += 1;
                     rows_done += 1;
 
-                    if let Some(target_slot) = self.slot_remap[entity_slot] {
+                    if let Some(target_slot) = self.selection.remap[entity_slot] {
                         match &mut cursor.state {
                             ActiveColumnState::Typed { entry, decoder } => {
                                 entry.decode_filtered_row(
-                                    &self.wire_entities,
-                                    &self.assets,
-                                    &self.deferred_assets,
+                                    &self.layout.entities,
+                                    &self.layout.assets,
+                                    &self.layout.deferred_assets,
                                     registry::FilteredRowTarget {
                                         wire_slot: entity_slot,
                                         target_slot,
@@ -1341,10 +1430,10 @@ impl IncrementalScenePrepare {
             }
         }
 
-        if self.next_column < self.columns.len() {
+        if self.next_column < self.layout.columns.len() {
             return Ok(IncrementalPrepareStep::InProgress {
                 decoded_columns: self.next_column,
-                total_columns: self.columns.len(),
+                total_columns: self.layout.columns.len(),
                 decoded_rows: self.decoded_rows,
                 total_rows: self.total_rows,
                 columns_done,
@@ -1352,16 +1441,14 @@ impl IncrementalScenePrepare {
             });
         }
 
-        let surviving_ids: BTreeSet<EntityUuid> =
-            self.surviving_entities.iter().map(|row| row.id).collect();
         let filtered_bindings = Arc::new(filter_animation_targets(
-            &self.animation_targets,
-            &surviving_ids,
+            &self.layout.animation_targets,
+            &self.selection.ids,
         ));
         let prepared = PreparedScene {
             columns: std::mem::take(&mut self.ready_columns),
             skipped: std::mem::take(&mut self.skipped),
-            entities: Cow::Owned(std::mem::take(&mut self.surviving_entities)),
+            entities: Cow::Owned(std::mem::take(&mut self.selection.rows)),
             by_id: None,
             animation_targets: Arc::clone(&filtered_bindings),
             implicit_origin_roots: None,
@@ -1425,3 +1512,74 @@ fn cooked_cameras_use_builtin_native_registration_and_require_a_transform() {
     )
 ))]
 pub mod boot;
+
+#[cfg(all(test, feature = "runtime"))]
+#[test]
+fn large_inbound_layout_charges_selection_and_skipped_wire_rows() {
+    const N: usize = 60_000;
+    let mut bytes = Vec::with_capacity(N * 8);
+    let entities: Vec<_> = (0..N)
+        .map(|i| {
+            bytes.extend_from_slice(&(i as u32).to_le_bytes());
+            bytes.extend_from_slice(&0u32.to_le_bytes());
+            EntityRow {
+                id: EntityUuid::try_from_bytes(((i + 1) as u128).to_be_bytes()).unwrap(),
+                parent: None,
+            }
+        })
+        .collect();
+    let root = entities[N - 1].id;
+    let layout = Arc::new(SceneLayout {
+        bytes: bytes.into(),
+        entities,
+        order: (0..N).collect(),
+        assets: Vec::new(),
+        deferred_assets: Vec::new(),
+        animation_targets: Arc::default(),
+        columns: vec![ColumnLayout {
+            type_hash: 0,
+            schema_hash: [0; 32],
+            row_count: N,
+            data_start: 0,
+            data_end: N * 8,
+        }],
+    });
+    let mut cursor = IncrementalScenePrepare::new(
+        layout,
+        &CookedRegistry::new(),
+        UnknownComponentPolicy::Skip,
+        BTreeSet::new(),
+        Some(root),
+    )
+    .unwrap();
+    for expected in 1..=3 {
+        assert!(matches!(
+            cursor.step(1, N, &mut || false).unwrap(),
+            IncrementalPrepareStep::InProgress {
+                rows_done: N,
+                columns_done: 0,
+                ..
+            }
+        ));
+        assert_eq!(cursor.progress().2, expected * N);
+    }
+    assert!(matches!(
+        cursor.step(1, 1, &mut || false).unwrap(),
+        IncrementalPrepareStep::InProgress {
+            rows_done: 1,
+            columns_done: 0,
+            ..
+        }
+    ));
+    let IncrementalPrepareStep::Complete {
+        prepared,
+        rows_done,
+        ..
+    } = cursor.step(1, N, &mut || false).unwrap()
+    else {
+        panic!("cursor did not finish")
+    };
+    assert_eq!(rows_done, N - 1);
+    assert_eq!(prepared.rows().len(), 1);
+    assert_eq!(prepared.rows().next().unwrap().id(), root);
+}

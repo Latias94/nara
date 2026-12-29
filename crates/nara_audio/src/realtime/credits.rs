@@ -6,10 +6,12 @@ use super::{
     *,
 };
 use crate::{AudioRealtimeSnapshot, MasterMeterSnapshot, VoiceId, backend::BLOCK_FRAMES};
+use kira::sound::Sound;
+#[cfg(test)]
 use kira::{
     Frame,
     sound::{
-        Sound, SoundData,
+        SoundData,
         static_sound::{StaticSoundData, StaticSoundHandle},
     },
 };
@@ -24,7 +26,7 @@ struct Pending {
 }
 
 /// Keep this endpoint on the control thread until the backend has been dropped
-/// and [Self::try_finish_shutdown] returns true. AudioMixer owns that handshake.
+/// and [Self::returned] returns true. AudioMixer owns that handshake.
 pub struct AudioRenderControl {
     commands: Producer<Command>,
     completed: Consumer<usize>,
@@ -41,6 +43,15 @@ pub struct AudioRenderControl {
     closed: bool,
 }
 
+pub(crate) struct PreparedStart(Vec<(RenderStamp, Op)>);
+impl PreparedStart {
+    pub(crate) fn new(bus: usize, id: VoiceId, stamp: RenderStamp, sound: Box<dyn Sound>) -> Self {
+        Self(vec![(
+            stamp,
+            Op::Start(Resource::new(id, Source::Sound(sound), Some(bus))),
+        )])
+    }
+}
 impl AudioRenderControl {
     pub(super) fn new(
         commands: Producer<Command>,
@@ -69,7 +80,9 @@ impl AudioRenderControl {
     pub fn epoch(&self) -> crate::AudioEpoch {
         self.shared.output_epoch()
     }
-    #[cfg(all(feature = "device", target_arch = "wasm32", target_os = "unknown"))]
+    pub(crate) fn fault_flag(&self) -> Arc<std::sync::atomic::AtomicBool> {
+        self.shared.fatal.clone()
+    }
     pub(crate) fn epoch_counter(&self) -> std::sync::Arc<std::sync::atomic::AtomicU64> {
         self.shared.epoch.clone()
     }
@@ -85,6 +98,7 @@ impl AudioRenderControl {
         }
     }
 
+    #[cfg(test)]
     pub fn format_state(&self) -> FormatState {
         let revision = self.stamp(0).format_revision;
         if self.shared.adopted.load(Ordering::Acquire) == revision {
@@ -100,6 +114,7 @@ impl AudioRenderControl {
         self.shared.prepared.store(revision, Ordering::Release);
     }
 
+    #[cfg(test)]
     pub fn position(&self) -> std::time::Duration {
         std::time::Duration::from_nanos(self.shared.position_ns.load(Ordering::Acquire))
     }
@@ -112,10 +127,12 @@ impl AudioRenderControl {
         self.shared.stale.load(Ordering::Relaxed)
     }
 
+    #[cfg(test)]
     pub fn physical_voices(&self) -> u32 {
         self.shared.physical.load(Ordering::Relaxed)
     }
 
+    #[cfg(test)]
     pub fn fatal(&self) -> bool {
         self.shared.fatal.load(Ordering::Acquire)
     }
@@ -144,6 +161,7 @@ impl AudioRenderControl {
         self.shared.silence.store(silent, Ordering::Release);
     }
 
+    #[cfg(test)]
     pub fn emergency_stop(&self, id: VoiceId) -> Result<(), RenderAdmissionError> {
         let flag = self
             .shared
@@ -154,10 +172,12 @@ impl AudioRenderControl {
         Ok(())
     }
 
+    #[cfg(test)]
     pub fn submit(&mut self, event: RenderEvent) -> Result<(), RenderAdmissionError> {
         self.transaction([event])
     }
 
+    #[cfg(test)]
     pub fn transaction(
         &mut self,
         events: impl IntoIterator<Item = RenderEvent>,
@@ -184,6 +204,7 @@ impl AudioRenderControl {
         Ok(())
     }
 
+    #[cfg(test)]
     pub fn replace_static(
         &mut self,
         slot: usize,
@@ -208,6 +229,7 @@ impl AudioRenderControl {
         self.replace(0, Source::Sound(sound), None)
     }
 
+    #[cfg(test)]
     pub fn replace_pcm(
         &mut self,
         slot: usize,
@@ -217,20 +239,35 @@ impl AudioRenderControl {
             .map(|_| ())
     }
 
+    pub(crate) fn reserve_slot(&mut self) -> Result<VoiceId, RenderAdmissionError> {
+        self.check_preparation()?;
+        let slot = self
+            .occupied
+            .iter()
+            .position(|used| !*used)
+            .ok_or(RenderAdmissionError::RetirementFull)?;
+        let generation = self.generations[slot]
+            .checked_add(1)
+            .ok_or(RenderAdmissionError::InvalidSlot)?;
+        Ok(VoiceId {
+            slot: slot as u16,
+            generation,
+        })
+    }
     pub(crate) fn routed(
         &mut self,
-        bus: usize,
-        previous: Option<VoiceId>,
-        sound: Box<dyn Sound>,
-    ) -> Result<VoiceId, RenderAdmissionError> {
-        let slot = previous
-            .filter(|id| self.generations[id.slot as usize] == id.generation)
-            .map(|id| id.slot as usize)
-            .or_else(|| self.occupied.iter().position(|used| !*used))
-            .ok_or(RenderAdmissionError::RetirementFull)?;
-        self.replace(slot, Source::Sound(sound), Some(bus))
+        id: VoiceId,
+        stamp: RenderStamp,
+        batch: &mut PreparedStart,
+    ) -> Result<(), RenderAdmissionError> {
+        if self.reserve_slot()? != id || self.stamp(0) != stamp {
+            return Err(RenderAdmissionError::InvalidSlot);
+        }
+        batch.0[0].0.target_frame = self.shared.horizon.load(Ordering::Acquire);
+        self.publish_batch(&mut batch.0, true)
     }
 
+    #[cfg(test)]
     fn replace(
         &mut self,
         slot: usize,
@@ -250,6 +287,7 @@ impl AudioRenderControl {
         Ok(id)
     }
 
+    #[cfg(test)]
     pub(super) fn start(&mut self, resource: Resource) -> Result<(), RenderAdmissionError> {
         self.publish(
             vec![(
@@ -260,13 +298,21 @@ impl AudioRenderControl {
         )
     }
 
+    #[cfg(test)]
     pub(super) fn publish(
         &mut self,
-        batch: Vec<(RenderStamp, Op)>,
+        mut batch: Vec<(RenderStamp, Op)>,
+        immediate: bool,
+    ) -> Result<(), RenderAdmissionError> {
+        self.publish_batch(&mut batch, immediate)
+    }
+    fn publish_batch(
+        &mut self,
+        batch: &mut Vec<(RenderStamp, Op)>,
         immediate: bool,
     ) -> Result<(), RenderAdmissionError> {
         self.collect_completions();
-        if let Err(err) = self.check(&batch, immediate) {
+        if let Err(err) = self.check(batch, immediate) {
             self.rejected += batch.len() as u64;
             return Err(err);
         }
@@ -285,11 +331,10 @@ impl AudioRenderControl {
             .enumerate()
             .filter(|(_, p)| p.is_none());
         let mut commands = Vec::with_capacity(batch.len());
-        for (stamp, op) in batch {
+        for (stamp, op) in batch.drain(..) {
             let (ticket, pending) = tickets.next().expect("one ticket per admitted event");
-            let start = if let Op::Start(resource) = &op {
+            let start = if let Some(id) = op.start_id() {
                 self.outstanding += 1;
-                let id = resource.id;
                 let slot = id.slot as usize;
                 self.generations[slot] = self.generations[slot].max(id.generation);
                 self.occupied[slot] = true;
@@ -315,7 +360,7 @@ impl AudioRenderControl {
         // A stop can sit in the next FIFO batch. Latch it on the exact outstanding
         // start ticket before the atomic chunk commit, including starts in this batch.
         for command in &commands {
-            if let Op::Stop(id) = command.op {
+            if let Some(id) = command.op.stop_id() {
                 for (ticket, pending) in self.pending.iter().enumerate() {
                     if pending.is_some_and(|p| {
                         p.start == Some(id)
@@ -372,6 +417,7 @@ impl AudioRenderControl {
             {
                 return Err(InvalidSlot);
             }
+            #[cfg(test)]
             match op {
                 Op::Start(Resource {
                     source: Source::Pcm { frames, .. },
@@ -387,7 +433,7 @@ impl AudioRenderControl {
             let earliest = horizon.saturating_add((blocks * BLOCK_FRAMES) as u64);
             // Late stops have an explicit immediate policy and additionally suppress
             // matching starts through their ticket even before the stop is drained.
-            if stamp.target_frame < earliest && !matches!(op, Op::Stop(_)) {
+            if stamp.target_frame < earliest && op.stop_id().is_none() {
                 return Err(Deadline);
             }
             boundaries.push(stamp.target_frame);
@@ -415,27 +461,37 @@ impl AudioRenderControl {
         self.pending.iter().filter(|p| p.is_none()).count()
     }
 
+    #[cfg(test)]
     pub fn outstanding_resources(&self) -> usize {
         self.outstanding
     }
 
+    #[cfg(test)]
     pub fn reclaim(&mut self) -> usize {
+        self.take_retired().len()
+    }
+
+    pub(crate) fn take_retired(&mut self) -> Vec<Resource> {
         self.collect_completions();
-        let mut count = 0;
+        let mut returned = Vec::with_capacity(self.retired.slots());
         while let Ok(resource) = self.retired.pop() {
             let slot = resource.id.slot as usize;
             if self.generations[slot] == resource.id.generation {
                 self.occupied[slot] = false;
             }
-            drop(resource);
+            returned.push(resource);
             self.outstanding -= 1;
-            count += 1;
         }
-        count
+        returned
     }
 
     /// The sole exit receipt owns the entire detached kernel. Keep both ring endpoints
     /// alive until scheduled, queued and playing resources have returned to control.
+    pub(crate) fn returned(&self) -> bool {
+        // Wait for the producer itself to be gone so it cannot free the ring.
+        self.exit.is_abandoned() && !self.exit.is_empty()
+    }
+    #[cfg(test)]
     pub fn try_finish_shutdown(&mut self) -> bool {
         if self.closed {
             return true;

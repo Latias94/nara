@@ -351,16 +351,18 @@ pub fn execute_runtime_batch(
         request,
         &mut ResponseBudget(MAX_RUNTIME_BRIDGE_RESPONSE_BYTES),
         None,
-        |_| true,
+        (),
+        |_, _| true,
     )
 }
 
-fn execute_metered(
+fn execute_metered<S: Copy>(
     world: &mut World,
     request: RuntimeBatchRequest,
     budget: &mut ResponseBudget,
     grants: Option<&script_host::ScriptGrantRequirements>,
-    mut measure: impl FnMut(Option<&RuntimeOpResult>) -> bool,
+    mut state: S,
+    mut measure: impl FnMut(&mut S, Option<&RuntimeOpResult>) -> bool,
 ) -> RuntimeBatchResponse {
     let mut error = check_request(world, &request).err();
     let mut results = Vec::new();
@@ -369,13 +371,21 @@ fn execute_metered(
             let premeasured = matches!(
                 &operation,
                 RuntimeOp::InvokeAction { .. }
+                    | RuntimeOp::WriteField { .. }
+                    | RuntimeOp::InsertComponent { .. }
+                    | RuntimeOp::RemoveComponent { .. }
                     | RuntimeOp::WriteTransforms { .. }
                     | RuntimeOp::WriteTransformsXy { .. }
             );
             // The inline result slot includes the fixed confirmation even with zero heap budget.
+            // Confirmations are reserved before mutation. Commit the encoded charge only
+            // for a successful operation, so an error replaces its reservation in full.
+            let mut trial = state;
             let measured = budget.reserve::<RuntimeOpResult>(1).and_then(|()| {
                 let limits = check_stamp(world, request.session, request.expected_revision)?;
-                execute_operation(world, limits, operation, budget, grants, &mut measure)
+                execute_operation(world, limits, operation, budget, grants, &mut |item| {
+                    measure(&mut trial, item)
+                })
             });
             let result = match measured {
                 Err(RuntimeBridgeError::ResponseBudgetExceeded) => {
@@ -390,12 +400,13 @@ fn execute_metered(
                     RuntimeOpResult::Error(other)
                 }
                 Ok(result) if premeasured => {
+                    state = trial;
                     results.push(result);
                     continue;
                 }
                 Ok(result) => result,
             };
-            if !measure(Some(&result)) {
+            if !measure(&mut state, Some(&result)) {
                 error = Some(RuntimeBridgeError::ResponseBudgetExceeded);
                 break;
             }
@@ -657,6 +668,7 @@ fn execute_operation(
             path,
             value,
         } => {
+            measure_written(measure)?;
             capabilities.write_field(world, resolve(world, target)?, &component, &path, value)?;
             #[cfg(feature = "serde")]
             live::record_field_write(world, target, component, path);
@@ -667,6 +679,7 @@ fn execute_operation(
             component,
             value,
         } => {
+            measure_confirmation(measure, RuntimeOpResult::Inserted)?;
             capabilities.insert_component(world, resolve(world, target)?, &component, value)?;
             #[cfg(feature = "serde")]
             live::record_field_write(world, target, component, ComponentFieldPath::empty());
@@ -674,6 +687,8 @@ fn execute_operation(
         }
         RuntimeOp::RemoveComponent { target, component } => {
             let entity = resolve(world, target)?;
+            // false is the longer JSON spelling. Both booleans use one Postcard byte.
+            measure_confirmation(measure, RuntimeOpResult::Removed(false))?;
             let removed = capabilities.remove_component(world, entity, &component)?;
             #[cfg(feature = "serde")]
             if removed {
@@ -737,7 +752,14 @@ fn execute_operation(
 fn measure_written(
     measure: &mut impl FnMut(Option<&RuntimeOpResult>) -> bool,
 ) -> Result<(), RuntimeBridgeError> {
-    measure(Some(&RuntimeOpResult::Written))
+    measure_confirmation(measure, RuntimeOpResult::Written)
+}
+
+fn measure_confirmation(
+    measure: &mut impl FnMut(Option<&RuntimeOpResult>) -> bool,
+    confirmation: RuntimeOpResult,
+) -> Result<(), RuntimeBridgeError> {
+    measure(Some(&confirmation))
         .then_some(())
         .ok_or(RuntimeBridgeError::ResponseBudgetExceeded)
 }
@@ -872,12 +894,12 @@ fn execute_json_metered(
     check_request_size(request_json)?;
     let request = decode_json_seed(request_json, request_decode::RequestSeed::new(world))
         .map_err(|error| RuntimeBridgeCodecError::Decode(error.to_string()))?;
-    let mut budget = wire::EncodedBudget::new(maximum);
+    let budget = wire::EncodedBudget::new(maximum);
     if budget.exhausted {
         return Err(RuntimeBridgeCodecError::ResponseTooLarge);
     }
     let mut encode_error = None;
-    let response = execute_metered(world, request, memory, grants, |result| {
+    let response = execute_metered(world, request, memory, grants, budget, |budget, result| {
         budget.measure(result, &mut encode_error, |trial, result| {
             encode_json_to_writer(trial, result)
         })
@@ -931,12 +953,12 @@ fn execute_postcard_metered(
             "trailing bytes after the batch".into(),
         ));
     }
-    let mut budget = wire::EncodedBudget::new(maximum);
+    let budget = wire::EncodedBudget::new(maximum);
     if budget.exhausted {
         return Err(RuntimeBridgeCodecError::ResponseTooLarge);
     }
     let mut encode_error = None;
-    let response = execute_metered(world, request, memory, grants, |result| {
+    let response = execute_metered(world, request, memory, grants, budget, |budget, result| {
         budget.measure(result, &mut encode_error, |trial, result| {
             encode_postcard_to_writer(result, trial).map(|_| ())
         })

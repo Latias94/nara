@@ -8,7 +8,7 @@ use std::{
     time::Duration,
 };
 
-use bevy_platform::time::Instant;
+pub use bevy_platform::time::Instant;
 use nara_ecs::{
     Component, DetectChangesMut, ResMut, Resource, World,
     bevy_ecs::{
@@ -57,9 +57,10 @@ mod failure_metadata;
 mod fixed_checkpoint;
 mod fixed_hooks;
 pub use fixed_hooks::{
-    AssetDigestKey, CheckpointRegistrationError, FixedBytes, FixedCapturedComponents,
-    FixedCheckpoint, FixedComponentRestore, FixedDigestError, FixedRestore, FixedRestorePhase,
-    FixedRestorePreflight, capture_fixed_components_with_related,
+    AssetDigestKey, CheckpointRegistrationError, DescriptorKind, FixedBytes,
+    FixedCapturedComponents, FixedCapturedResource, FixedCheckpoint, FixedComponentRestore,
+    FixedDigestError, FixedResourceCheckpoint, FixedResourceRestore, FixedRestore,
+    FixedRestorePhase, FixedRestorePreflight, capture_fixed_components_with_related,
 };
 mod plugin;
 pub mod presentation_cue;
@@ -483,6 +484,7 @@ pub struct App {
         std::collections::BTreeMap<&'static str, fixed_hooks::FixedCheckpointDescriptor>,
     covered_checkpointable_plugins: HashSet<PluginId>,
     checkpoint_tainted: bool,
+    fixed_gates: Vec<fn(&World) -> bool>,
     fixed_commits: Vec<fn(&mut World)>,
     rollback_messages: Vec<fixed_checkpoint::RollbackMessage>,
     clear_fixed_messages: Vec<fn(&mut World)>,
@@ -634,6 +636,7 @@ impl App {
             fixed_checkpoints: Default::default(),
             covered_checkpointable_plugins: HashSet::new(),
             checkpoint_tainted: false,
+            fixed_gates: Vec::new(),
             fixed_commits: Vec::new(),
             rollback_messages: Vec::new(),
             clear_fixed_messages: Vec::new(),

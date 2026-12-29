@@ -8,8 +8,11 @@ pub(crate) mod routing;
 mod telemetry;
 mod timeline;
 
-pub use command::{RenderAdmissionError, RenderCommand, RenderEvent, RenderStamp};
+pub use command::{RenderAdmissionError, RenderStamp};
+#[cfg(test)]
+pub use command::{RenderCommand, RenderEvent};
 pub use credits::AudioRenderControl;
+pub(crate) use credits::PreparedStart;
 pub use renderer::AudioRenderEffect;
 pub use timeline::MockOutputTimeline;
 
@@ -26,8 +29,12 @@ mod tests;
 /// While awaiting control preparation the limiter already uses the new rate.
 /// Stale inserts run dry, and returns are silent until the next adoption boundary.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[cfg(test)]
 pub enum FormatState {
     AwaitingDsp,
     Prepared,
     Running,
 }
+
+#[cfg(test)]
+mod commands_tests;

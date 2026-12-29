@@ -4,7 +4,7 @@ use nara_reflect::{
     ComponentValue, ComponentValueKind, ComponentValueShape,
 };
 use nara_scene_data::{
-    PrefabConflictReason, PrefabOverrideOutcome, PrefabThreeWayConflict,
+    PrefabConflictReason, PrefabOverrideOutcome,
     authoring::{
         PrefabInstance, PrefabOverride, RawRon, SceneComponent, SceneDocument, SceneEntity,
     },
@@ -124,17 +124,16 @@ fn unrelated_edits_preserve_fields_and_matching_replacements_are_redundant() {
 fn divergent_edits_retain_all_three_values() {
     let report = reconcile_prefab_overrides(&snapshot(25), &snapshot(30), &[edit(2)]);
     assert!(report.has_conflicts());
+    let conflict = report.conflicts().next().unwrap();
+    assert_eq!(conflict.entity, entity(2));
+    assert_eq!(conflict.component, health());
+    assert_eq!(conflict.path, edit(2).path);
+    assert_eq!(conflict.old_base, Some(ComponentValue::U64(25)));
+    assert_eq!(conflict.new_base, Some(ComponentValue::U64(30)));
+    assert_eq!(conflict.override_value, Some(ComponentValue::U64(40)));
     assert_eq!(
-        report.conflicts().next(),
-        Some(&PrefabThreeWayConflict {
-            entity: entity(2),
-            component: health(),
-            path: edit(2).path,
-            old_base: Some(ComponentValue::U64(25)),
-            new_base: Some(ComponentValue::U64(30)),
-            override_value: Some(ComponentValue::U64(40)),
-            reason: PrefabConflictReason::BaseAndOverrideBothModified,
-        })
+        conflict.reason,
+        PrefabConflictReason::BaseAndOverrideBothModified
     );
     assert!(report.to_string().contains("probe.Health::hp"));
 }
@@ -357,10 +356,17 @@ fn keyed_list_patch_three_way_auto_merges_across_upstream_insert_at_zero_and_sib
         .override_baselines
         .insert(key_addr.clone(), baseline.clone());
 
-    let variant_report = reconcile_prefab_variant(&new_base, &variant, &schemas, &BTreeMap::new());
+    let variant_report = reconcile_prefab_variant(
+        super::layer(200, 1).id,
+        &new_base,
+        &variant,
+        &schemas,
+        &BTreeMap::new(),
+    );
     assert!(!variant_report.has_conflicts(), "{variant_report}");
     assert_eq!(variant_report.preserved().count(), 2);
     apply_reconcile_to_variant(
+        super::layer(200, 1).id,
         &new_base,
         &mut variant,
         &schemas,
@@ -481,7 +487,13 @@ fn missing_baseline_and_concurrent_edits_emit_unknown_base_and_preserve_atomicit
     // 1) Legacy override with NO baseline MUST emit UnknownBase (never assume current base == old base!)
     let mut legacy = PrefabVariant::new(asset(1));
     legacy.overrides.insert(dmg_addr.clone(), raw_dmg.clone());
-    let legacy_report = reconcile_prefab_variant(&new_base, &legacy, &schemas, &BTreeMap::new());
+    let legacy_report = reconcile_prefab_variant(
+        super::layer(200, 1).id,
+        &new_base,
+        &legacy,
+        &schemas,
+        &BTreeMap::new(),
+    );
     let conflict = legacy_report
         .conflicts()
         .next()
@@ -495,6 +507,7 @@ fn missing_baseline_and_concurrent_edits_emit_unknown_base_and_preserve_atomicit
     let before_legacy = legacy.clone();
     assert!(
         apply_reconcile_to_variant(
+            super::layer(200, 1).id,
             &new_base,
             &mut legacy,
             &schemas,
@@ -539,8 +552,13 @@ fn missing_baseline_and_concurrent_edits_emit_unknown_base_and_preserve_atomicit
     both_variant
         .override_baselines
         .insert(list_addr, list_baseline);
-    let both_report =
-        reconcile_prefab_variant(&new_base, &both_variant, &schemas, &BTreeMap::new());
+    let both_report = reconcile_prefab_variant(
+        super::layer(200, 1).id,
+        &new_base,
+        &both_variant,
+        &schemas,
+        &BTreeMap::new(),
+    );
     let conflict = both_report
         .conflicts()
         .next()
@@ -569,8 +587,13 @@ fn missing_baseline_and_concurrent_edits_emit_unknown_base_and_preserve_atomicit
         "third_party.Opaque.x".into(),
         RawRon::from_ron("2").unwrap(),
     );
-    let opaque_report =
-        reconcile_prefab_variant(&opaque_base, &opaque_variant, &schemas, &BTreeMap::new());
+    let opaque_report = reconcile_prefab_variant(
+        super::layer(200, 1).id,
+        &opaque_base,
+        &opaque_variant,
+        &schemas,
+        &BTreeMap::new(),
+    );
     assert_eq!(
         opaque_report.conflicts().next().unwrap().reason,
         PrefabConflictReason::UnknownBase
@@ -592,6 +615,7 @@ fn missing_baseline_and_concurrent_edits_emit_unknown_base_and_preserve_atomicit
         .override_baselines
         .insert(dmg_addr.clone(), dmg_baseline.clone());
     let pruned_report = apply_reconcile_to_variant(
+        super::layer(200, 1).id,
         &redundant_base,
         &mut with_baseline,
         &schemas,
@@ -611,14 +635,21 @@ fn missing_baseline_and_concurrent_edits_emit_unknown_base_and_preserve_atomicit
         .insert(dmg_addr.clone(), dmg_baseline);
     let mut resolutions = BTreeMap::new();
     resolutions.insert(
-        (
-            entity(1),
-            loadout_component(),
-            Some(dmg_path.field().clone()),
-        ),
+        reconcile_prefab_variant(
+            super::layer(200, 1).id,
+            &new_base,
+            &resolved_variant,
+            &schemas,
+            &BTreeMap::new(),
+        )
+        .conflicts()
+        .next()
+        .unwrap()
+        .resolution_key(),
         PrefabConflictResolution::KeepLocal,
     );
     apply_reconcile_to_variant(
+        super::layer(200, 1).id,
         &new_base,
         &mut resolved_variant,
         &schemas,

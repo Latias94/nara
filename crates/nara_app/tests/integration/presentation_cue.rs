@@ -206,11 +206,152 @@ fn revoking_an_unstarted_binding_allows_fresh_admission() {
     let mut h = History::default();
     let mut out = Output::default();
     let a = Intent(1, 1, Speculative, u8::MAX);
-    for (batch, expected) in [(vec![a], 1), (vec![], 0), (vec![a], 1)] {
+    for (batch, expected) in [
+        (vec![a], CueState::Admitted),
+        (vec![], CueState::Cancelled),
+        (vec![a], CueState::Admitted),
+    ] {
         h.begin_replay_batch(1, 1, 0).unwrap();
         h.record_tick_cues(1, &batch).unwrap();
         h.finish_replay_batch(&mut out).unwrap();
-        assert_eq!(h.physical_starts(a.key()), expected);
+        assert_eq!(h.state(a.key()), Some(expected));
+        assert_eq!(h.physical_starts(a.key()), 0);
     }
     assert_eq!(out.actions.last(), Some(&(1, AdmitSpeculative)));
+}
+
+#[derive(Default)]
+struct AsyncOutput {
+    fades: usize,
+    cancellations: usize,
+    attempts: usize,
+    reject: Option<bool>,
+}
+use std::sync::Arc;
+impl CuePresenter<Intent, Arc<CueStartGate>> for AsyncOutput {
+    type Error = bool;
+    fn admit(&mut self, _: CueReconcileAction, _: &Intent) -> Result<Arc<CueStartGate>, bool> {
+        self.attempts += 1;
+        if let Some(expired) = self.reject {
+            return Err(expired);
+        }
+        Ok(Arc::default())
+    }
+    fn expired(&self, _: &Intent, error: &bool) -> bool {
+        *error
+    }
+    fn start_gate(&self, binding: &Arc<CueStartGate>) -> Option<Arc<CueStartGate>> {
+        Some(binding.clone())
+    }
+    fn cancelled_before_start(&mut self, _: &Intent, _: &mut Arc<CueStartGate>) {
+        self.cancellations += 1;
+    }
+    fn correct(
+        &mut self,
+        action: CueReconcileAction,
+        _: &Intent,
+        _: Option<&mut Arc<CueStartGate>>,
+    ) {
+        self.fades += usize::from(action == CancelGraceFade);
+    }
+}
+
+#[test]
+fn per_binding_start_and_cancel_are_mutually_exclusive() {
+    let mut h = PresentationCueReconciler::default();
+    let mut out = AsyncOutput::default();
+    let [a, b] = [1, 2].map(|id| Intent(7, id, Speculative, 0));
+    h.begin_replay_batch(7, 7, 0).unwrap();
+    h.record_tick_cues(7, &[a, b]).unwrap();
+    h.finish_replay_batch(&mut out).unwrap();
+    let first = h.binding(a.key()).unwrap().clone();
+    let second = h.binding(b.key()).unwrap().clone();
+    assert_eq!(h.state(a.key()), Some(CueState::Admitted));
+    assert_eq!(h.physical_starts(a.key()), 0);
+    assert!(first.try_start());
+    assert_eq!(h.state(a.key()), Some(CueState::Started));
+    h.begin_replay_batch(7, 7, 1).unwrap();
+    h.record_tick_cues(7, &[]).unwrap();
+    h.finish_replay_batch(&mut out).unwrap();
+    assert!(!first.try_cancel());
+    assert!(!second.try_start());
+    assert_eq!(h.state(b.key()), Some(CueState::Cancelled));
+    assert_eq!(h.physical_starts(a.key()), 1);
+    assert_eq!(h.physical_starts(b.key()), 0);
+    assert_eq!((out.fades, out.cancellations, h.pending()), (1, 1, 0));
+}
+
+#[test]
+fn retryable_admission_is_retried_but_expiration_survives_replay() {
+    let mut h = PresentationCueReconciler::default();
+    let mut out = AsyncOutput {
+        reject: Some(false),
+        ..Default::default()
+    };
+    let a = Intent(1, 1, Speculative, 1);
+    h.begin_replay_batch(1, 1, 0).unwrap();
+    h.record_tick_cues(1, &[a]).unwrap();
+    assert_eq!(
+        h.finish_replay_batch(&mut out),
+        Err(CueError::Publication(false))
+    );
+    assert_eq!(h.state(a.key()), Some(CueState::RetryableRejected));
+    out.reject = Some(true);
+    h.begin_replay_batch(2, 2, 0).unwrap();
+    h.record_tick_cues(2, &[]).unwrap();
+    h.finish_replay_batch(&mut out).unwrap();
+    assert_eq!(h.state(a.key()), Some(CueState::ExpiredTombstone));
+    out.reject = None;
+    for batch in [vec![], vec![a]] {
+        h.begin_replay_batch(1, 1, 1).unwrap();
+        h.record_tick_cues(1, &batch).unwrap();
+        h.finish_replay_batch(&mut out).unwrap();
+    }
+    h.settle_confirmed(1, &mut out).unwrap();
+    assert_eq!(out.attempts, 2);
+    assert_eq!(h.physical_starts(a.key()), 0);
+    assert_eq!(h.pending(), 0);
+}
+
+#[test]
+fn single_tick_batch_only_visits_active_cues_in_a_full_ledger() {
+    use std::sync::atomic::{AtomicUsize, Ordering};
+    static VISITS: AtomicUsize = AtomicUsize::new(0);
+    #[derive(Clone, PartialEq)]
+    struct Counted(Intent);
+    impl PresentationCue for Counted {
+        fn key(&self) -> PresentationCueKey {
+            self.0.key()
+        }
+        fn policy(&self) -> CueConfirmationPolicy {
+            VISITS.fetch_add(1, Ordering::Relaxed);
+            ConfirmedOnly
+        }
+    }
+    struct Simple;
+    impl CuePresenter<Counted, ()> for Simple {
+        type Error = ();
+        fn admit(&mut self, _: CueReconcileAction, _: &Counted) -> Result<(), ()> {
+            Ok(())
+        }
+        fn correct(&mut self, _: CueReconcileAction, _: &Counted, _: Option<&mut ()>) {}
+    }
+    let mut h = PresentationCueReconciler::default();
+    let mut out = Simple;
+    let cues = |tick| {
+        (0..256)
+            .map(|id| Counted(Intent(tick, id, ConfirmedOnly, 0)))
+            .collect::<Vec<_>>()
+    };
+    h.begin_replay_batch(1, 64, 0).unwrap();
+    for tick in 1..=64 {
+        h.record_tick_cues(tick, &cues(tick)).unwrap();
+    }
+    h.finish_replay_batch(&mut out).unwrap();
+    VISITS.store(0, Ordering::Relaxed);
+    h.begin_replay_batch(32, 32, 1).unwrap();
+    h.record_tick_cues(32, &cues(32)[..1]).unwrap();
+    h.finish_replay_batch(&mut out).unwrap();
+    assert_eq!(h.pending(), MAX_PRESENTATION_CUES - 255);
+    assert!(VISITS.load(Ordering::Relaxed) <= 256);
 }

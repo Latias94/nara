@@ -32,6 +32,7 @@ pub(super) struct Steering {
 }
 
 impl NavAgent3d {
+    crate::runtime::agent_motion!(crate::NavMesh3dQuery, DVec3, as_vec3);
     pub(super) fn prepare(
         &mut self,
         nav: &NavMesh3dQuery,
@@ -139,6 +140,9 @@ impl NavAgent3d {
             && let Some(retreat) = &mut self.retreat
         {
             retreat.last_position = position;
+        }
+        if tiled.is_none() {
+            self.refresh_retained(nav, position, filter);
         }
         self.consume_waypoints(position);
         if self.resumed.is_none()

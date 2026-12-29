@@ -129,8 +129,88 @@ pub fn run_verify(out_dir: Option<&Path>) -> DemoResult {
     let vessels = samples.steps(&mut runner, 8, FixedTime::DEFAULT_TIMESTEP)?;
     let vessels_pixels = runner.readback_primary(&vessels)?;
     save_capture(out_dir, "harbor_vessels.png", &vessels_pixels)?;
+    drop(vessels);
+    runner.runtime_mut().apply_command(|world: &mut World| {
+        set_capture_state(world, false, 5);
+    })?;
+    for _ in 0..150 {
+        runner.runtime_mut().drive(FixedTime::DEFAULT_TIMESTEP)?;
+    }
+    let boarding = samples.steps(&mut runner, 3, FixedTime::DEFAULT_TIMESTEP)?;
+    let world = runner.runtime().world();
+    let ferry = world.resource::<crate::ferry::Ferry>();
+    if !ferry.riders.iter().any(|&e| {
+        world
+            .get::<NavAgent3d>(e)
+            .unwrap()
+            .active_off_mesh_link()
+            .is_some_and(|link| link.id == ferry.plank)
+    }) {
+        return Err("no passenger on the gangplank".into());
+    }
+    save_capture(
+        out_dir,
+        "ferry_boarding.png",
+        &runner.readback_primary(&boarding)?,
+    )?;
+    drop(boarding);
+    runner.runtime_mut().apply_command(|world: &mut World| {
+        let mut state = world.resource_mut::<simulation::TideportSimulation>();
+        state.sim_seconds = 510.;
+        state.bridge.target_closed = true;
+        state.time_scale = 4.;
+    })?;
+    // Keep these passengers live across the departure instead of seeking the spline.
+    let mut draining = false;
+    for _ in 0..300 {
+        runner.runtime_mut().drive(FixedTime::DEFAULT_TIMESTEP)?;
+        let world = runner.runtime().world();
+        let plank = world.resource::<crate::ferry::Ferry>().plank;
+        draining |= world
+            .resource::<NavMesh3dQuery>()
+            .off_mesh_link_policy(plank)
+            == Some(OffMeshLinkPolicy::DrainOnly);
+        if world
+            .resource::<simulation::TideportSimulation>()
+            .ferry
+            .distance
+            >= 15.5
+        {
+            break;
+        }
+    }
+    runner.runtime_mut().apply_command(|world: &mut World| {
+        world
+            .resource_mut::<simulation::TideportSimulation>()
+            .time_scale = 1.;
+    })?;
+    let sailing = samples.steps(&mut runner, 8, FixedTime::DEFAULT_TIMESTEP)?;
+    let world = runner.runtime().world();
+    let ferry = world.resource::<crate::ferry::Ferry>();
+    if !draining
+        || world
+            .resource::<simulation::TideportSimulation>()
+            .ferry
+            .distance
+            < 15.5
+        || world
+            .resource::<NavMesh3dQuery>()
+            .off_mesh_link_policy(ferry.plank)
+            != Some(OffMeshLinkPolicy::Closed)
+        || !ferry
+            .riders
+            .iter()
+            .all(|&e| crate::ferry::aboard(world.get::<NavAgent3d>(e).unwrap()))
+    {
+        return Err("incomplete ferry departure".into());
+    }
+    save_capture(
+        out_dir,
+        "ferry_sailing.png",
+        &runner.readback_primary(&sailing)?,
+    )?;
     println!(
-        "Verified deterministic 512-resident round trip, Sim-LOD migration, five readbacks, and steady-state zero new buffers/textures/pipelines"
+        "Verified deterministic 512-resident round trip, Sim-LOD migration, seven readbacks, and steady-state zero new buffers/textures/pipelines"
     );
     let timing = runner.timing_summary();
     println!("{timing}");
@@ -170,7 +250,7 @@ fn set_capture_state_at(world: &mut World, seconds: f32, raised: bool, preset: u
         } else {
             22.0
         };
-        simulation.ferry.distance = if raised { 63.0 } else { 0.0 };
+        simulation.ferry.distance = if raised { 15.5 } else { 0.0 };
         simulation.train_status = if raised {
             simulation::TRAIN_WAITING
         } else {
@@ -185,6 +265,9 @@ fn set_capture_state_at(world: &mut World, seconds: f32, raised: bool, preset: u
     }
     simulation::step_bridge(world, 0.0);
     crate::world::update_weather(world, seconds);
+    crate::ferry::Boarding::stage(world, world.resource(), None).expect("capture ferry staging")(
+        world,
+    );
     crate::scene_visuals::sync(world);
     crate::scene_visuals::update_camera(world);
 }

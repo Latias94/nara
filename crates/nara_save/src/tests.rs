@@ -1242,7 +1242,7 @@ fn tighter_limits_never_recover_or_overwrite_an_intact_newer_revision() {
 
 #[test]
 fn typed_put_import_and_migration_obey_the_final_backend_budget() {
-    fn check<B: SaveBackend>(store: SaveStore<B>) {
+    fn check<B: SaveBackend + Sync>(store: SaveStore<B>) {
         let key = SaveSlotKey::new("chapters").unwrap();
         let tight = SaveLimits::new(128, 1).unwrap();
         let large = Chapters(vec![1, 2]);

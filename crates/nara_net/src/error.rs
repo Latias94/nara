@@ -3,6 +3,8 @@ use thiserror::Error;
 #[derive(Debug, Error)]
 #[non_exhaustive]
 pub enum NetError {
+    #[error("fixed tick blocked until settlement")]
+    FixedTickBlocked,
     #[cfg(feature = "rollback")]
     #[error("arena advance failed ({0:?}), poll for any pending rollback abort")]
     Arena(reelback_core::ArenaRoomError),

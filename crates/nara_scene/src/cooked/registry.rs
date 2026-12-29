@@ -7,8 +7,6 @@ use nara_reflect::{
 };
 use nara_scene_data::components::{BuiltinComponentVisitor, visit_builtin_components};
 
-#[cfg(feature = "serde")]
-use crate::bridge::live::atomic;
 use crate::prefab_identity::visit_entity_references_mut;
 #[cfg(feature = "runtime")]
 use nara_reflect::{ComponentTypeId, SchemaPropertyError, SchemaPropertyOps, SchemaPropertyValues};
@@ -77,8 +75,6 @@ pub(crate) struct ComponentRegistration {
     native_type: std::any::TypeId,
     #[cfg(feature = "runtime")]
     properties: SchemaPropertyOps,
-    #[cfg(feature = "serde")]
-    prepare_field: atomic::PrepareField,
     #[cfg(feature = "runtime")]
     pub(crate) cached_schema:
         fn() -> Result<std::borrow::Cow<'static, TypeSchema>, ComponentCodecError>,
@@ -96,8 +92,6 @@ impl ComponentRegistration {
             native_type: std::any::TypeId::of::<T>(),
             #[cfg(feature = "runtime")]
             properties: SchemaPropertyOps::of::<T>(),
-            #[cfg(feature = "serde")]
-            prepare_field: atomic::prepare_field::<T>,
             #[cfg(feature = "runtime")]
             cached_schema: T::cached_type_schema,
         }
@@ -177,8 +171,6 @@ impl CookedRegistry {
                 new_builder: native.new_builder,
                 #[cfg(feature = "runtime")]
                 properties: native.properties,
-                #[cfg(feature = "serde")]
-                prepare_field: native.prepare_field,
             },
         ))
     }
@@ -264,6 +256,27 @@ impl CookedRegistry {
     }
 
     #[cfg(feature = "runtime")]
+    pub(super) fn dependency_column(
+        &self,
+        scene: &CookedRows<'_>,
+        column: &wire::Column<'_>,
+        wants: &impl Fn(&str, std::any::TypeId) -> bool,
+    ) -> Result<Option<Box<dyn ReadyColumn>>, CookedSceneError> {
+        let Some(entry) = self.lookup_column_entry(
+            column.type_hash,
+            &column.schema_hash,
+            UnknownComponentPolicy::Skip,
+        )?
+        else {
+            return Ok(None);
+        };
+        if !wants(entry.component, entry.native_type) {
+            return Ok(None);
+        }
+        (entry.decode)(scene, column, &entry, None).map(Some)
+    }
+
+    #[cfg(feature = "runtime")]
     pub(super) fn lookup_column_entry(
         &self,
         type_hash: u64,
@@ -289,16 +302,6 @@ impl CookedRegistry {
         let id = id.as_str();
         let entry = self.entries.get(&wire::type_hash(id))?;
         (entry.component == id).then_some(entry.properties)
-    }
-
-    #[cfg(feature = "serde")]
-    pub(crate) fn atomic_writer(
-        &self,
-        id: &ComponentTypeId,
-    ) -> Option<(&TypeSchema, atomic::PrepareField)> {
-        let id = id.as_str();
-        let entry = self.entries.get(&wire::type_hash(id))?;
-        (entry.component == id).then_some((entry.schema.as_ref(), entry.prepare_field))
     }
 }
 
@@ -333,8 +336,6 @@ pub(crate) struct Entry {
     new_builder: NewColumnBuilder,
     #[cfg(feature = "runtime")]
     properties: SchemaPropertyOps,
-    #[cfg(feature = "serde")]
-    prepare_field: atomic::PrepareField,
 }
 
 #[cfg(feature = "runtime")]

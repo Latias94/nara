@@ -244,6 +244,8 @@ pub(super) fn expand_root_component(
                 #support::update_schema_field(#receiver_mut, path, value, &schema.fields()[0])
             }
 
+            const NATIVE_TRANSACTION_FIELDS: bool = true;
+
             fn prepare_field_write(
                 &self,
                 path: &#support::ComponentFieldPath,

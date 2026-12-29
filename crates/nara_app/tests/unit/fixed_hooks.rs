@@ -567,3 +567,249 @@ fn failed_finalize_taints_all_future_checkpoint_operations() {
         Err(FixedCheckpointError::TaintedWorld)
     );
 }
+
+#[derive(Resource, Default)]
+struct Score {
+    value: u64,
+    reject: bool,
+    phases: Vec<FixedRestorePhase>,
+}
+
+impl FixedResourceCheckpoint for Score {
+    const KEY: &'static str = "test.score";
+    fn capture(&self, _: &World) -> Result<FixedCapturedResource, FixedCheckpointError> {
+        let value = self.value;
+        let mismatch = FixedCheckpointError::ResourceRestoreMismatch {
+            resource: Self::KEY,
+            reason: "unavailable score",
+        };
+        Ok(FixedCapturedResource {
+            preflight: Some(Box::new(move |world| {
+                world
+                    .get_resource::<Self>()
+                    .filter(|s| !s.reject)
+                    .map(|_| ())
+                    .ok_or(mismatch)
+            })),
+            restore: Box::new(move |world, phase| {
+                let mut score = world.get_resource_mut::<Self>().ok_or(mismatch)?;
+                score.phases.push(phase);
+                if phase == FixedRestorePhase::Write {
+                    score.value = value;
+                }
+                Ok(())
+            }),
+        })
+    }
+    fn encode(&self, _: &World, out: &mut FixedBytes<'_>) {
+        out.u64(self.value);
+    }
+}
+
+fn digest(app: &App) -> Vec<u8> {
+    let mut entities = Vec::new();
+    app.fixed_checkpoint_entities(&mut entities);
+    assert!(entities.is_empty());
+    let mut out = FixedBytes::new(&|_| None);
+    app.encode_fixed_checkpoints(&entities, &mut out);
+    out.try_finish().unwrap()
+}
+
+#[test]
+fn resource_checkpoint_preflights_before_clock_changes_and_restores_in_phase_order() {
+    use crate::RuntimeTimeSettings;
+    let mut app = App::new();
+    app.register_resource_checkpoint::<Score>()
+        .unwrap()
+        .register_resource_checkpoint::<Score>()
+        .unwrap();
+    assert_eq!(app.rollback_admission().registered_checkpoints, 1);
+    assert!(matches!(
+        app.capture_fixed_timeline(),
+        Err(FixedCheckpointError::ResourceCaptureFailed {
+            resource: Score::KEY,
+            ..
+        })
+    ));
+    app.world_mut().unwrap().init_resource::<Score>();
+    let snapshot = app.capture_fixed_timeline().unwrap();
+    let before = digest(&app);
+    let world = app.world_mut().unwrap();
+    world.resource_mut::<RuntimeTimeSettings>().pause();
+    let mut score = world.resource_mut::<Score>();
+    score.value = 99;
+    score.reject = true;
+    assert_ne!(digest(&app), before);
+    assert!(matches!(
+        app.restore_fixed_timeline(&snapshot),
+        Err(FixedCheckpointError::ResourceRestoreMismatch {
+            resource: Score::KEY,
+            ..
+        })
+    ));
+    assert!(
+        app.world()
+            .resource::<RuntimeTimeSettings>()
+            .explicit_paused()
+    );
+    let score = app.world().resource::<Score>();
+    assert_eq!(score.value, 99);
+    assert!(score.phases.is_empty());
+    app.world_mut().unwrap().resource_mut::<Score>().reject = false;
+    app.restore_fixed_timeline(&snapshot).unwrap();
+    assert_eq!(digest(&app), before);
+    assert_eq!(
+        app.world().resource::<Score>().phases,
+        [
+            FixedRestorePhase::Write,
+            FixedRestorePhase::Prune,
+            FixedRestorePhase::Finalize
+        ]
+    );
+}
+
+#[test]
+fn resource_coverage_requires_an_installed_owner_and_cannot_be_claimed_retroactively() {
+    use crate::{Plugin, PluginCategory, PluginDeclaration, PluginError, RollbackCompatibility};
+    const ID: PluginId = PluginId::new("test.score_plugin");
+    struct Scores;
+    impl Plugin for Scores {
+        fn declaration() -> &'static PluginDeclaration {
+            static DECLARATION: PluginDeclaration =
+                PluginDeclaration::new(ID, PluginCategory::Runtime)
+                    .with_rollback_compatibility(RollbackCompatibility::Checkpointable);
+            &DECLARATION
+        }
+        fn build(&self, app: &mut App) -> Result<(), PluginError> {
+            app.world_mut()?.init_resource::<Score>();
+            Ok(())
+        }
+    }
+    for claimed in [false, true] {
+        let mut app = App::new();
+        assert!(matches!(
+            app.register_plugin_resource_checkpoint::<Score>(ID),
+            Err(CheckpointRegistrationError::PluginNotInstalled { .. })
+        ));
+        app.add_plugin(Scores).unwrap();
+        if claimed {
+            app.register_plugin_resource_checkpoint::<Score>(ID)
+                .unwrap();
+            app.register_plugin_resource_checkpoint::<Score>(ID)
+                .unwrap();
+        } else {
+            app.register_resource_checkpoint::<Score>().unwrap();
+            assert!(matches!(
+                app.register_plugin_resource_checkpoint::<Score>(ID),
+                Err(CheckpointRegistrationError::CheckpointOwnerConflict { .. })
+            ));
+        }
+        let report = app.rollback_admission();
+        assert_eq!(report.registered_checkpoints, 1);
+        assert_eq!(report.admitted, claimed);
+        assert_eq!(report.uncovered_checkpointable_plugins.is_empty(), claimed);
+    }
+}
+
+#[test]
+fn local_time_restore_preserves_live_policy_and_host_clamp() {
+    use crate::{PauseOwnerId, PauseReason, PauseReasonSet, RuntimeTimeSettings};
+    for paused in [false, true] {
+        let mut app = App::new();
+        let world = app.world_mut().unwrap();
+        world
+            .resource_mut::<PauseReasonSet>()
+            .set(PauseReason::UserMenu, PauseOwnerId(1), !paused);
+        crate::pause::project(world);
+        let mut time = world.resource_mut::<RuntimeTimeSettings>();
+        time.set_paused(paused);
+        time.set_time_scale(0.5).unwrap();
+        let snapshot = app.capture_fixed_timeline().unwrap();
+        assert_eq!(app.rollback_admission().registered_checkpoints, 0);
+        let world = app.world_mut().unwrap();
+        world
+            .resource_mut::<PauseReasonSet>()
+            .set(PauseReason::UserMenu, PauseOwnerId(1), paused);
+        crate::pause::project(world);
+        let mut time = world.resource_mut::<RuntimeTimeSettings>();
+        time.set_paused(!paused);
+        time.set_time_scale(2.0).unwrap();
+        time.set_max_delta(Duration::from_millis(50)).unwrap();
+        app.restore_fixed_timeline(&snapshot).unwrap();
+        let time = app.world().resource::<RuntimeTimeSettings>();
+        assert_eq!(time.explicit_paused(), paused);
+        assert_eq!(time.policy_paused(), paused);
+        assert_eq!(time.time_scale(), 0.5);
+        assert_eq!(time.max_delta(), Duration::from_millis(50));
+        assert_eq!(
+            app.world()
+                .resource::<PauseReasonSet>()
+                .contains(PauseReason::UserMenu),
+            paused
+        );
+    }
+}
+
+#[test]
+fn peer_digest_excludes_local_time_scale() {
+    let peer = |scale| {
+        let mut app = App::new();
+        app.register_resource_checkpoint::<Score>().unwrap();
+        let world = app.world_mut().unwrap();
+        world.init_resource::<Score>();
+        world
+            .resource_mut::<crate::RuntimeTimeSettings>()
+            .set_time_scale(scale)
+            .unwrap();
+        app.step_fixed_simulation(Duration::from_millis(16))
+            .unwrap();
+        (
+            app.world().resource::<crate::FixedTime>().tick(),
+            digest(&app),
+        )
+    };
+    assert_eq!(peer(0.5), peer(1.0));
+}
+
+#[test]
+fn descriptor_identity_includes_kind_even_for_the_same_resource_type() {
+    #[derive(Resource, Clone)]
+    struct Dual;
+    impl FixedCheckpoint for Dual {
+        const KEY: &'static str = "test.dual";
+        fn encode(&self, _: &World, _: Entity, _: &mut FixedBytes<'_>) {}
+        fn same_fixed_state(&self, _: &Self) -> bool {
+            true
+        }
+    }
+    impl FixedResourceCheckpoint for Dual {
+        const KEY: &'static str = <Self as FixedCheckpoint>::KEY;
+        fn capture(&self, _: &World) -> Result<FixedCapturedResource, FixedCheckpointError> {
+            Ok(FixedCapturedResource {
+                preflight: None,
+                restore: Box::new(|_, _| Ok(())),
+            })
+        }
+        fn encode(&self, _: &World, _: &mut FixedBytes<'_>) {}
+    }
+    for resource_first in [true, false] {
+        let mut app = App::new();
+        let error = if resource_first {
+            app.register_resource_checkpoint::<Dual>()
+                .unwrap()
+                .register_resource_checkpoint::<Dual>()
+                .unwrap();
+            app.register_fixed_checkpoint::<Dual>().err()
+        } else {
+            app.register_fixed_checkpoint::<Dual>()
+                .unwrap()
+                .register_fixed_checkpoint::<Dual>()
+                .unwrap();
+            app.register_resource_checkpoint::<Dual>().err()
+        };
+        assert!(
+            matches!(error,Some(CheckpointRegistrationError::DescriptorKindConflict{key:"test.dual", existing, attempted}) if existing != attempted)
+        );
+        assert_eq!(app.fixed_checkpoint_keys().count(), 1);
+    }
+}

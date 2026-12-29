@@ -2,7 +2,7 @@ use std::{collections::BTreeMap, ops::Range};
 
 use nara_core::AssetId;
 
-use super::distance_to_box2;
+use super::{RegionId, distance_to_box2};
 use crate::spatial::{WorldPartitionBounds3d, WorldPartitionCell, WorldPartitionGrid};
 
 type Coordinates<T> = BTreeMap<i32, T>;
@@ -16,6 +16,7 @@ pub(super) struct PartitionIndex {
     regular: RegularCells,
     explicit: Vec<BoundedCell>,
     explicit_root: Option<BoundsNode>,
+    owners: BTreeMap<AssetId, [i32; 3]>,
     scene_coords: BTreeMap<AssetId, [i32; 3]>,
 }
 
@@ -38,7 +39,14 @@ impl PartitionIndex {
         {
             return false;
         }
-        *self = Self::new(grid);
+        let mut next = Self::new(grid);
+        // The first deterministic coordinate is the persistent scene owner for this world.
+        // Geometry edits, including temporarily removing every cell, only change demand.
+        next.owners = std::mem::take(&mut self.owners);
+        for (&scene, coord) in &mut next.scene_coords {
+            *coord = *next.owners.entry(scene).or_insert(*coord);
+        }
+        *self = next;
         true
     }
 
@@ -49,7 +57,11 @@ impl PartitionIndex {
             ..Self::default()
         };
         for (row, cell) in grid.cells.iter().enumerate() {
-            index.scene_coords.entry(cell.scene).or_insert(cell.coord);
+            index
+                .scene_coords
+                .entry(cell.scene)
+                .and_modify(|coord| *coord = (*coord).min(cell.coord))
+                .or_insert(cell.coord);
             if let Some(bounds) = cell.bounds {
                 index.explicit.push((bounds, row));
             } else {
@@ -73,6 +85,50 @@ impl PartitionIndex {
 
     pub(super) fn coord_of(&self, scene: AssetId) -> Option<[i32; 3]> {
         self.scene_coords.get(&scene).copied()
+    }
+
+    // Multiple spatial cells can point at the same scene. Use a stable owner even if
+    // the grid is reordered or the camera moves between those cells.
+    pub(super) fn owner(&self, scene: AssetId) -> RegionId {
+        RegionId::new(scene, self.owners.get(&scene).copied().unwrap_or_default())
+    }
+
+    pub(super) fn region_at(&self, pos: [f64; 3]) -> Option<RegionId> {
+        let size = f64::from(self.cell_size);
+        let mut best = None;
+        let mut consider = |row: usize, _: f64| {
+            let cell = &self.cells[row];
+            let rank = (
+                cell.priority,
+                cell.bounds.is_some(),
+                std::cmp::Reverse(self.owner(cell.scene)),
+            );
+            best = best.max(Some(rank));
+        };
+        if size.is_finite() && size > 0.0 {
+            let [x, y, z] = pos.map(|v| (v / size).floor() as i32);
+            if let Some(rows) = self
+                .regular
+                .get(&x)
+                .and_then(|ys| ys.get(&y))
+                .and_then(|zs| zs.get(&z))
+            {
+                for &row in rows {
+                    consider(row, 0.0);
+                }
+            }
+        }
+        if let Some(root) = &self.explicit_root {
+            root.visit(
+                &self.explicit,
+                pos,
+                0.0,
+                #[cfg(test)]
+                &mut 0,
+                &mut consider,
+            );
+        }
+        best.map(|(_, _, std::cmp::Reverse(region))| region)
     }
 
     pub(super) fn visit_in_radius(

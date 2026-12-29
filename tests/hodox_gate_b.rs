@@ -413,6 +413,47 @@ fn gate_b_anchor_3_streaming_cancel_and_retire() {
             _ => unreachable!(),
         }
     }
+    // T05: the navigation participant has acknowledged its provisional tiles.
+    // Abort after ACK without a terminal lifecycle message, as happens with a late reader.
+    let instance = SceneInstanceId::from_raw(4);
+    let key = SceneActivationKey::new(region, instance, 4);
+    let world = app.world_mut().unwrap();
+    let mut gate = world.resource_mut::<SceneActivationGate>();
+    assert!(!gate.is_publish_acked(key));
+    assert!(!gate.ack_publish(key, "late"));
+    gate.register_publish_participant("late");
+    assert!(gate.prepare_publish(key));
+    world
+        .resource_mut::<Messages<SceneChunkLifecycleEvent>>()
+        .write(SceneChunkLifecycleEvent {
+            region,
+            instance,
+            generation: 4,
+            phase: PrePublish,
+        });
+    app.step_fixed(FixedTime::DEFAULT_TIMESTEP).unwrap();
+    let world = app.world_mut().unwrap();
+    assert!(
+        world
+            .resource::<TiledNavMesh3d>()
+            .provisional_view()
+            .is_some()
+    );
+    let mut gate = world.resource_mut::<SceneActivationGate>();
+    assert!(gate.ack_publish(key, "late"));
+    assert!(gate.is_publish_acked(key));
+    gate.abort(key);
+    assert!(
+        gate.take_cancelled_publishes("nara.nav.partition-bridge-3d")
+            .contains(&key)
+    );
+    app.step_fixed(FixedTime::DEFAULT_TIMESTEP).unwrap();
+    assert!(
+        app.world()
+            .resource::<TiledNavMesh3d>()
+            .provisional_view()
+            .is_none()
+    );
     let g = app.world().resource::<TiledNavMesh3d>();
     let log = g.publications();
     assert!(

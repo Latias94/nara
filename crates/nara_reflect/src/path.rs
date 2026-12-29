@@ -682,3 +682,26 @@ impl Display for ComponentFieldPathError {
 }
 
 impl Error for ComponentFieldPathError {}
+
+impl ComponentFieldPath {
+    /// Storage retained by the path and its owned segment names and string keys.
+    #[must_use]
+    pub fn retained_bytes(&self) -> usize {
+        use ComponentFieldPathSegment::*;
+        let slots = self
+            .segments
+            .capacity()
+            .saturating_mul(size_of::<ComponentFieldPathSegment>());
+        self.segments
+            .iter()
+            .fold(
+                size_of::<Self>().saturating_add(slots),
+                |n, segment| match segment {
+                    Field(s) | Variant(s) | Key(ComponentPropertyKey::String(s)) => {
+                        n.saturating_add(s.capacity())
+                    }
+                    _ => n,
+                },
+            )
+    }
+}

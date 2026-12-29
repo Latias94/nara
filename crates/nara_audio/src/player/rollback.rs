@@ -2,7 +2,10 @@
 //! positions and realtime players stay out of the checkpoint and digest.
 use super::*;
 use crate::{AudioAcousticBudget, AudioAcousticMaterial3d, AudioOcclusionProbe3d};
-use nara_app::{FixedBytes, FixedCheckpoint, FixedComponentRestore, FixedRestorePhase};
+use nara_app::{
+    FixedBytes, FixedCheckpoint, FixedComponentRestore, FixedRestorePhase, RealTime,
+    RuntimeTimeSettings, VirtualTime,
+};
 use nara_ecs::{EntityHashMap, bevy_ecs::world::EntityWorldMut};
 use nara_scene::spatial::Transform;
 
@@ -13,7 +16,6 @@ impl AudioPlayback {
             && self.seek == saved.seek
             && self.state == saved.state
             && self.fade_in == saved.fade_in
-            && self.clock_paused == saved.clock_paused
             && self.finish_pending == saved.finish_pending
             && self.failed_while_paused == saved.failed_while_paused
             && match (&self.transport, &saved.transport) {
@@ -35,7 +37,6 @@ impl AudioPlayback {
     fn snapshot(&self) -> Self {
         Self {
             clip: self.clip,
-            clock_paused: self.clock_paused,
             finish_pending: self.finish_pending,
             transport: self.transport.clone(),
             command: self.command,
@@ -95,7 +96,6 @@ impl FixedCheckpoint for AudioPlayer {
             out.flag(p.clip == Some(self.clip));
             out.tag(p.state as u8);
             out.flag(p.failed_while_paused);
-            out.flag(p.clock_paused);
             out.duration(p.fade_in);
             out.option(p.seek, FixedBytes::duration);
             out.option(p.command, |out, c| match c {
@@ -130,9 +130,6 @@ impl FixedCheckpoint for AudioPlayer {
     }
 
     fn encode_shared(world: &World, out: &mut FixedBytes<'_>) {
-        let settings = world.resource::<RuntimeTimeSettings>();
-        out.flag(settings.paused());
-        out.f32(settings.time_scale());
         let d = world.resource::<AudioDopplerSettings>();
         out.floats([d.speed_of_sound, d.min_pitch_ratio, d.max_pitch_ratio]);
         let budget = world.resource::<AudioAcousticBudget>();
@@ -195,6 +192,10 @@ impl FixedCheckpoint for AudioPlayer {
             .map(|row| (row.id(), Inputs::capture(world, row.id())))
             .collect();
         let fixed = owners.to_vec();
+        // App restores local controls after plugin finalization. Policy and
+        // host deltas belong to the current display frame.
+        let settings = world.resource::<RuntimeTimeSettings>();
+        let local_pause = settings.explicit_paused() || settings.time_scale() == 0.0;
         let budget = *world.resource::<AudioAcousticBudget>();
         let acoustic = acoustic_entities(world);
         let materials: EntityHashMap<_> = acoustic
@@ -209,7 +210,6 @@ impl FixedCheckpoint for AudioPlayer {
         let active_listeners = listeners(world);
         let history = world.resource::<DopplerHistory>().gameplay.clone();
         let doppler = *world.resource::<AudioDopplerSettings>();
-        let time = *world.resource::<RuntimeTimeSettings>();
         Box::new(move |world, phase, extra| {
             if phase == FixedRestorePhase::Finalize {
                 {
@@ -227,15 +227,26 @@ impl FixedCheckpoint for AudioPlayer {
                 if *world.resource::<AudioDopplerSettings>() != doppler {
                     world.insert_resource(doppler);
                 }
-                // The frame clamp belongs to the host. Only restore clock controls
-                // included in the fixed encoding.
-                let mut current = *world.resource::<RuntimeTimeSettings>();
-                if current.paused() != time.paused() || current.time_scale() != time.time_scale() {
-                    current.set_paused(time.paused());
-                    current
-                        .set_time_scale(time.time_scale())
-                        .expect("captured valid clock scale");
-                    world.insert_resource(current);
+                let paused = {
+                    let settings = world.resource::<RuntimeTimeSettings>();
+                    let real_time = world.resource::<RealTime>();
+                    let virtual_time = world.resource::<VirtualTime>();
+                    local_pause
+                        || settings.policy_paused()
+                        || (!real_time.delta.is_zero() && virtual_time.delta.is_zero())
+                };
+                world.resource::<AudioMixer>().pause_gameplay(paused);
+                for &e in fixed.iter().chain(extra) {
+                    if let Ok(mut row) = world.get_entity_mut(e)
+                        && let Some(player) = row.get::<AudioPlayer>()
+                    {
+                        let gated = paused && player.clock_mode == AudioClockMode::Gameplay;
+                        if let Some(mut playback) = row.get_mut::<AudioPlayback>()
+                            && playback.clock_paused != gated
+                        {
+                            playback.clock_paused = gated;
+                        }
+                    }
                 }
                 return Ok(());
             }

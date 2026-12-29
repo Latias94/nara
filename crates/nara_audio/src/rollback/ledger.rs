@@ -1,13 +1,14 @@
 use super::*;
 use crate::{AudioRollbackSnapshot, OneShot};
 use nara_app::{CueError, PresentationCueKey, PresentationCueReconciler};
-pub const MAX_ROLLBACK_CUES: usize = nara_app::MAX_PRESENTATION_CUES;
 #[derive(Debug, thiserror::Error)]
 pub enum AudioRollbackError {
     #[error("replay interval is incomplete, malformed or already confirmed")]
     InvalidBatch,
     #[error("unconfirmed audio ledger is full")]
     RollbackLedgerPressure,
+    #[error("deferred audio cue expired before playback")]
+    Expired,
     #[error("audio cue is not resident")]
     NotResident,
     #[error(transparent)]
@@ -55,14 +56,19 @@ impl nara_app::PresentationCue for AudioCueIntent {
 pub struct AudioRollbackReconciler {
     pub(super) core: PresentationCueReconciler<AudioCueIntent, OneShot>,
     pub(super) stats: AudioRollbackSnapshot,
+    pub(super) expired: std::collections::BTreeMap<AudioCueKey, AudioCueIntent>,
     pub(super) receipts: std::collections::BTreeMap<AudioCueKey, StartReceipt>,
     pub(super) duplicates: std::sync::Arc<std::sync::atomic::AtomicU64>,
 }
 impl AudioRollbackReconciler {
     pub fn physical_starts(&self, key: AudioCueKey) -> u32 {
-        self.core
-            .physical_starts(key.into())
-            .saturating_sub(u32::from(self.voice(key).is_some_and(OneShot::unstarted)))
+        self.core.physical_starts(key.into())
+    }
+    pub fn state(&self, key: AudioCueKey) -> Option<nara_app::CueState> {
+        if self.voice(key).is_some_and(OneShot::expired) {
+            return Some(nara_app::CueState::ExpiredTombstone);
+        }
+        self.core.state(key.into())
     }
     pub fn voice(&self, key: AudioCueKey) -> Option<&OneShot> {
         self.core.binding(key.into())

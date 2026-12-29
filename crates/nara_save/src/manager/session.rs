@@ -91,6 +91,7 @@ struct Attempt<T> {
 enum Import<T> {
     Validate(ManagedImportRequest),
     Observe(SaveCommitRequest, Arc<T>, blake3::Hash),
+    Recover(SaveCommitRequest, Arc<T>, blake3::Hash),
 }
 
 pub(super) struct Session<T, B> {
@@ -106,6 +107,7 @@ pub(super) struct Session<T, B> {
     queued: Option<Pending<T>>,
     unresolved: Option<Attempt<T>>,
     import: Option<Import<T>>,
+    import_checked: bool,
     pub(super) refresh_import: bool,
     pending_remote_merge: bool,
     read_only_reason: Option<String>,
@@ -128,6 +130,7 @@ impl<T: Schema, B: SaveBackend> Session<T, B> {
             queued: None,
             unresolved: None,
             import: None,
+            import_checked: false,
             refresh_import: false,
             pending_remote_merge: false,
             read_only_reason: None,
@@ -211,10 +214,32 @@ impl<T: Schema, B: SaveBackend> Session<T, B> {
         Ok(())
     }
 
-    // Never enter the checkpoint retry/merge loop. Once publication is uncertain,
-    // only inspect the original ID and baseline, even after a transient read error.
+    pub(super) fn retry_import(&mut self, id: SaveOperationId) -> Result<(), SaveError> {
+        if !matches!(&self.import,Some(Import::Observe(request,..)) if request.operation_id==id) {
+            return Err(SaveError::SlotBusy);
+        }
+        if let Some(Import::Observe(request, value, digest)) = self.import.take() {
+            self.import = Some(Import::Recover(request, value, digest));
+        }
+        Ok(())
+    }
+    pub(super) fn indeterminate(&self) -> bool {
+        self.import_checked && matches!(self.import, Some(Import::Observe(..)))
+    }
+    pub(super) fn needs_receipt_check(&self) -> bool {
+        !self.import_checked && matches!(self.import, Some(Import::Observe(..)))
+    }
+    #[cfg(any(unix, windows))]
+    pub(super) fn is_write_request(&self) -> bool {
+        self.has_pending_write() && !matches!(self.import, Some(Import::Observe(..)))
+    }
+
+    // Automatic polls only observe. An explicit recovery may resubmit the exact
+    // validated request once under the original revision and operation ID.
     async fn advance_import(&mut self, import: Import<T>) -> Result<(), SaveError> {
-        let observing = matches!(import, Import::Observe(..));
+        self.import_checked = matches!(import, Import::Observe(..));
+        let recovering = matches!(import, Import::Recover(..));
+        let observing = matches!(import, Import::Observe(..)) || recovering;
         let (request, value, digest) = match import {
             Import::Validate(input) => {
                 let digest = blake3::hash(&input.bytes);
@@ -227,13 +252,17 @@ impl<T: Schema, B: SaveBackend> Session<T, B> {
                 )?;
                 (request, Arc::new(value), digest)
             }
-            Import::Observe(request, value, digest) => (request, value, digest),
+            Import::Observe(request, value, digest) | Import::Recover(request, value, digest) => {
+                (request, value, digest)
+            }
         };
         let id = request.operation_id;
         let expected = request.expected_revision;
         let result = {
             let asynchronous = async {
-                if observing {
+                if recovering {
+                    self.store.recover_request(&request).await
+                } else if observing {
                     self.store
                         .recover_commit_async(&self.key, expected, id)
                         .await
@@ -243,7 +272,9 @@ impl<T: Schema, B: SaveBackend> Session<T, B> {
             };
             #[cfg(any(unix, windows))]
             let result = if self.direct_blocking {
-                if observing {
+                if recovering {
+                    self.store.recover_request_blocking(&request)
+                } else if observing {
                     self.store.recover_commit_blocking(&self.key, expected, id)
                 } else {
                     self.store.backend().commit_blocking(request.clone())

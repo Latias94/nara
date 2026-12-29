@@ -141,10 +141,8 @@ impl Plugin for GameplayPlugin {
             .register_runtime_access::<GameplayStatus>(RuntimeComponentPermissions::read_only())
             .map_err(setup)?;
         #[cfg(feature = "rollback")]
-        app.register_fixed_checkpoint_for_plugin::<crate::GameplayCheckpointHook>(
-            GAMEPLAY_PLUGIN_ID,
-        )
-        .map_err(setup)?;
+        app.register_plugin_resource_checkpoint::<crate::GameplayState>(GAMEPLAY_PLUGIN_ID)
+            .map_err(setup)?;
         app.configure_sets(
             CoreStage::FixedUpdate,
             (GameplaySet::Simulate, GameplaySet::Observe)

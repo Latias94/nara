@@ -5,20 +5,24 @@ use rtrb::{Producer, PushError};
 
 pub(super) enum Source {
     Sound(Box<dyn Sound>),
-    Pcm { frames: Box<[Frame]>, cursor: usize },
+    #[cfg(test)]
+    Pcm {
+        frames: Box<[Frame]>,
+        cursor: usize,
+    },
 }
 
-pub(super) struct Resource {
+pub(crate) struct Resource {
     pub id: VoiceId,
     pub bus: Option<usize>,
-    pub source: Source,
+    pub(super) source: Source,
     pub gain: f32,
     #[cfg(all(test, not(target_arch = "wasm32")))]
-    pub sentinel: Option<super::tests::DropSentinel>,
+    pub(super) sentinel: Option<super::tests::DropSentinel>,
 }
 
 impl Resource {
-    pub fn new(id: VoiceId, source: Source, bus: Option<usize>) -> Self {
+    pub(super) fn new(id: VoiceId, source: Source, bus: Option<usize>) -> Self {
         Self {
             id,
             source,
@@ -29,21 +33,22 @@ impl Resource {
         }
     }
 
+    #[cfg(test)]
     pub fn pcm(id: VoiceId, frames: Box<[Frame]>) -> Self {
         Self::new(id, Source::Pcm { frames, cursor: 0 }, None)
     }
 
     pub fn prepare(&mut self) {
-        if let Source::Sound(sound) = &mut self.source
-            && !sound.finished()
-        {
-            sound.on_start_processing();
+        match &mut self.source {
+            Source::Sound(sound) if !sound.finished() => sound.on_start_processing(),
+            _ => {}
         }
     }
 
     pub fn finished(&self) -> bool {
         match &self.source {
             Source::Sound(sound) => sound.finished(),
+            #[cfg(test)]
             Source::Pcm { frames, cursor } => *cursor >= frames.len(),
         }
     }
@@ -52,6 +57,7 @@ impl Resource {
         out.fill(Frame::ZERO);
         match &mut self.source {
             Source::Sound(sound) => sound.process(out, dt, info),
+            #[cfg(test)]
             Source::Pcm { frames, cursor } => {
                 let count = (frames.len() - *cursor).min(out.len());
                 out[..count].copy_from_slice(&frames[*cursor..*cursor + count]);

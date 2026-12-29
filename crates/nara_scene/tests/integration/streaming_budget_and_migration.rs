@@ -2944,3 +2944,853 @@ fn b_p2_7_prefab_targets_inbound_budget_pending_publish_refresh_and_live_grid_pr
         );
     }
 }
+
+#[test]
+fn t07_region_reuses_pending_and_ready_then_releases_every_binding() {
+    let scene = asset_id(61);
+    let region = RegionId::new(scene, [4, 5, 6]);
+    let mut app = base_app(build_source(vec![(
+        scene,
+        multi_entity_doc(scene, 61, 3, 0.0),
+    )]));
+    app.world_mut()
+        .unwrap()
+        .init_resource::<PartitionChunkLedger>();
+    let product = AssetProductRef::primary(scene);
+    let mut previous = None;
+    for generation in 1..=2 {
+        let mut manager = app.world_mut().unwrap().resource_mut::<SceneManager>();
+        let id = manager.load_region_scene(region);
+        assert_ne!(Some(id), previous);
+        assert_eq!(manager.load_region_scene(region), id);
+        until(&mut app, |app| {
+            app.world()
+                .resource::<SceneManager>()
+                .state(id)?
+                .is_ready()
+                .then_some(())
+        });
+        let world = app.world_mut().unwrap();
+        let leases = world
+            .resource::<AssetServer>()
+            .leases()
+            .lease_count(product);
+        assert!(leases > 0);
+        assert_eq!(
+            world
+                .resource_mut::<SceneManager>()
+                .load_region_scene(region),
+            id
+        );
+        app.update_with_delta(Duration::ZERO).unwrap();
+        let world = app.world_mut().unwrap();
+        assert_eq!(
+            world
+                .resource::<AssetServer>()
+                .leases()
+                .lease_count(product),
+            leases
+        );
+        let ledger = world.resource::<PartitionChunkLedger>();
+        assert_eq!(ledger.chunk_visit_count(region), generation);
+        assert_eq!(ledger.active_generation(region), Some(generation));
+        assert_eq!(ledger.active_instance(region), Some(id));
+        assert_eq!(ledger.live_entity_count(region), 3);
+        let placements =
+            [1, 2, 3].map(|slot| PersistentPlacementId::new(region, entity_uuid(61, slot)));
+        let live = placements.map(|p| {
+            let active = ledger.active_placement(p).unwrap();
+            assert_eq!((active.instance, active.generation), (Some(id), generation));
+            assert_eq!(ledger.live_entity(region, p.entity), Some(active.entity));
+            assert_eq!(
+                world.get::<SceneMember>(active.entity),
+                Some(&SceneMember(id))
+            );
+            active.entity
+        });
+        world.resource_mut::<SceneManager>().despawn_scene(id);
+        until(&mut app, |app| {
+            app.world()
+                .resource::<SceneManager>()
+                .state(id)
+                .is_none()
+                .then_some(())
+        });
+        let world = app.world();
+        let ledger = world.resource::<PartitionChunkLedger>();
+        assert_eq!(ledger.active_instance(region), None);
+        assert_eq!(ledger.live_entity_count(region), 0);
+        assert!(
+            placements
+                .iter()
+                .all(|p| ledger.active_placement(*p).is_none())
+        );
+        assert!(live.iter().all(|e| world.get_entity(*e).is_err()));
+        assert_eq!(
+            world
+                .resource::<AssetServer>()
+                .leases()
+                .lease_count(product),
+            0
+        );
+        previous = Some(id);
+    }
+}
+
+#[test]
+fn t06_flush_revalidates_ledger_inbound_hierarchy_and_components_before_gate_commit() {
+    let a = RegionId::new(asset_id(62), [0; 3]);
+    let b = RegionId::new(asset_id(63), [1, 0, 0]);
+    let mut doc = multi_entity_doc(a.scene, 62, 2, 0.0);
+    let root = entity_uuid(62, 1);
+    let child = entity_uuid(62, 2);
+    doc.entities[1].parent = Some(root);
+    let mut app = base_app(build_source(vec![
+        (a.scene, doc),
+        (b.scene, multi_entity_doc(b.scene, 63, 1, 0.0)),
+    ]));
+    let world = app.world_mut().unwrap();
+    world.init_resource::<PartitionChunkLedger>();
+    let mut manager = world.resource_mut::<SceneManager>();
+    let (ia, ib) = (manager.load_region_scene(a), manager.load_region_scene(b));
+    until(&mut app, |app| {
+        [ia, ib]
+            .iter()
+            .all(|i| {
+                app.world().resource::<SceneManager>().state(*i) == Some(&SceneLoadState::Ready)
+            })
+            .then_some(())
+    });
+    let world = app.world_mut().unwrap();
+    let entity = world.resource::<SceneManager>().entities(ia).unwrap()[&root];
+    SceneManager::migrate_entity_ownership(world, entity, MigrationTarget::Scene(ib)).unwrap();
+    for id in [ia, ib] {
+        world.resource_mut::<SceneManager>().despawn_scene(id);
+    }
+    until(&mut app, |app| {
+        [ia, ib]
+            .iter()
+            .all(|i| app.world().resource::<SceneManager>().state(*i).is_none())
+            .then_some(())
+    });
+    app.world_mut()
+        .unwrap()
+        .resource_mut::<SceneActivationGate>()
+        .register_lifecycle_reader("reader");
+    for case in 0..6 {
+        let world = app.world_mut().unwrap();
+        world.resource_mut::<ScenePrePublishHooks>().register(
+            "defer",
+            move |world, _, entities| {
+                let entity = entities[&child];
+                world
+                    .commands()
+                    .queue(move |world: &mut nara_ecs::World| match case {
+                        0 => {
+                            world
+                                .resource_mut::<PartitionChunkLedger>()
+                                .record_region_mutated(b, entity_uuid(63, 1), "v", "1");
+                        }
+                        1 => {
+                            world.despawn(entity);
+                        }
+                        2 => {
+                            world.entity_mut(entity).remove::<ChildOf>();
+                        }
+                        3 => {
+                            world.entity_mut(entity).remove::<EntityIdentity>();
+                        }
+                        4 => {
+                            world.entity_mut(entity).insert(EntityIdentity(root));
+                        }
+                        _ => {
+                            world.entity_mut(entity).remove::<NpcTag>();
+                        }
+                    });
+                Ok(())
+            },
+        );
+        let id = world.resource_mut::<SceneManager>().load_region_scene(b);
+        until(&mut app, |app| {
+            app.world()
+                .resource::<SceneManager>()
+                .state(id)?
+                .is_pending_publish()
+                .then_some(())
+        });
+        let world = app.world_mut().unwrap();
+        let key = SceneActivationKey::new(
+            b,
+            id,
+            world.resource::<SceneManager>().generation(id).unwrap(),
+        );
+        assert!(
+            world
+                .resource_mut::<SceneActivationGate>()
+                .ack_publish(key, "reader")
+        );
+        until(&mut app, |app| {
+            app.world()
+                .resource::<SceneManager>()
+                .state(id)?
+                .is_failed()
+                .then_some(())
+        });
+        let world = app.world_mut().unwrap();
+        assert!(
+            world
+                .resource_mut::<SceneActivationGate>()
+                .take_cancelled_publishes("reader")
+                .contains(&key)
+        );
+        assert!(
+            world
+                .iter_entities()
+                .all(|e| e.get::<PersistentPlacement>().is_none())
+        );
+        let ledger = world.resource::<PartitionChunkLedger>();
+        assert_eq!(ledger.active_instance(b), None);
+        assert_eq!(ledger.chunk_visit_count(b), 1);
+        assert_eq!(ledger.live_entity_count(b), 0);
+        for uuid in [root, child] {
+            assert!(
+                ledger
+                    .active_placement(PersistentPlacementId::new(a, uuid))
+                    .is_none()
+            );
+        }
+    }
+}
+
+#[test]
+fn pending_publish_recovers_a_lifted_suppression_and_replans_inbound_rows() {
+    let a = RegionId::new(asset_id(64), [0; 3]);
+    let b = RegionId::new(asset_id(65), [1, 0, 0]);
+    let local = entity_uuid(65, 1);
+    let incoming = entity_uuid(64, 1);
+    let mut app = base_app(build_source(vec![
+        (a.scene, multi_entity_doc(a.scene, 64, 2, 0.0)),
+        (b.scene, multi_entity_doc(b.scene, 65, 1, 0.0)),
+    ]));
+    let world = app.world_mut().unwrap();
+    world.init_resource::<PartitionChunkLedger>();
+    world
+        .resource_mut::<PartitionChunkLedger>()
+        .record_region_despawned(b, local);
+    world
+        .resource_mut::<SceneActivationGate>()
+        .register_publish_participant("hold");
+    world.insert_resource(SceneWorkBudget::deterministic(1, 1, 64));
+    let id = world.resource_mut::<SceneManager>().load_region_scene(b);
+    until(&mut app, |app| {
+        app.world()
+            .resource::<SceneManager>()
+            .state(id)?
+            .is_pending_publish()
+            .then_some(())
+    });
+    let world = app.world_mut().unwrap();
+    let mut ledger = world.resource_mut::<PartitionChunkLedger>();
+    ledger
+        .try_record_region_mutated(b, local, "recovered", "yes")
+        .unwrap();
+    let mut snapshot = ledger.snapshot();
+    let placement = PersistentPlacementId::new(a, incoming);
+    snapshot.regions[0].inbound.push(MigratedInboundRecord {
+        placement,
+        template_scene: a.scene,
+        template_entity: incoming,
+        absolute_translation: [0.; 3].into(),
+        rotation: Quat::IDENTITY,
+        scale: Vec3::ONE,
+        persisted_state: None,
+    });
+    snapshot.regions.push(ChunkStateSnapshot {
+        region: a,
+        visit_count: 0,
+        entities: vec![ChunkEntityStateSnapshot {
+            entity: incoming,
+            state: ChunkEntityState::Migrated {
+                destination: OwnershipTarget::Region(b),
+            },
+        }],
+        inbound: vec![],
+    });
+    world.insert_resource(PartitionChunkLedger::try_from_snapshot(snapshot).unwrap());
+    assert!(
+        world
+            .resource_mut::<SceneActivationGate>()
+            .ack_publish(SceneActivationKey::new(b, id, 1), "hold")
+    );
+    until(&mut app, |app| {
+        app.world()
+            .resource::<SceneManager>()
+            .state(id)?
+            .is_ready()
+            .then_some(())
+    });
+    let ledger = app.world().resource::<PartitionChunkLedger>();
+    assert_eq!(ledger.live_entity_count(b), 2);
+    assert!(ledger.live_placement_entity(placement).is_some());
+    assert!(ledger.live_entity(b, local).is_some());
+}
+
+#[test]
+fn splitting_a_persistent_child_preserves_siblings_and_rejects_non_region_targets() {
+    let a = RegionId::new(asset_id(66), [0; 3]);
+    let b = RegionId::new(asset_id(67), [1, 0, 0]);
+    let mut doc = multi_entity_doc(a.scene, 66, 3, 0.0);
+    for child in doc.entities.iter_mut().skip(1) {
+        child.parent = Some(entity_uuid(66, 1));
+    }
+    let mut app = base_app(build_source(vec![
+        (a.scene, doc),
+        (b.scene, multi_entity_doc(b.scene, 67, 1, 0.0)),
+    ]));
+    let world = app.world_mut().unwrap();
+    world.init_resource::<PartitionChunkLedger>();
+    let mut m = world.resource_mut::<SceneManager>();
+    let (ia, ib, plain) = (
+        m.load_region_scene(a),
+        m.load_region_scene(b),
+        m.load_scene(b.scene),
+    );
+    until(&mut app, |app| {
+        [ia, ib, plain]
+            .iter()
+            .all(|i| {
+                app.world().resource::<SceneManager>().state(*i) == Some(&SceneLoadState::Ready)
+            })
+            .then_some(())
+    });
+    let world = app.world_mut().unwrap();
+    let [root, child, sibling] = [1, 2, 3]
+        .map(|slot| world.resource::<SceneManager>().entities(ia).unwrap()[&entity_uuid(66, slot)]);
+    let before = world.resource::<PartitionChunkLedger>().snapshot();
+    assert!(
+        SceneManager::migrate_entity_ownership(world, child, MigrationTarget::Scene(plain))
+            .is_err()
+    );
+    assert_eq!(world.get::<ChildOf>(child).unwrap().parent(), root);
+    assert_eq!(world.resource::<PartitionChunkLedger>().snapshot(), before);
+    SceneManager::migrate_entity_ownership(world, root, MigrationTarget::PersistentWorld).unwrap();
+    SceneManager::migrate_entity_ownership(world, child, MigrationTarget::Scene(ib)).unwrap();
+    for i in [ia, ib] {
+        world.resource_mut::<SceneManager>().despawn_scene(i);
+    }
+    until(&mut app, |app| {
+        app.world().get_entity(child).is_err().then_some(())
+    });
+    for e in [root, sibling] {
+        assert!(
+            app.world()
+                .resource::<SceneManager>()
+                .is_persistent_world_entity(e)
+        );
+    }
+    assert_eq!(app.world().get::<ChildOf>(sibling).unwrap().parent(), root);
+    assert!(
+        app.world()
+            .resource::<AssetServer>()
+            .leases()
+            .is_leased(AssetProductRef::primary(a.scene))
+    );
+    app.world()
+        .resource::<PartitionChunkLedger>()
+        .snapshot()
+        .validate()
+        .unwrap();
+}
+
+#[test]
+fn abort_and_immediate_reprepare_preserve_each_attempt_receipt() {
+    let mut gate = SceneActivationGate::default();
+    let key = SceneActivationKey::new(
+        RegionId::new(asset_id(80), [0; 3]),
+        nara_scene::SceneInstanceId::from_raw(1),
+        1,
+    );
+    gate.register_lifecycle_reader("late");
+    let mut cancelled = std::collections::BTreeSet::new();
+    for _ in 0..2 {
+        assert!(gate.prepare_publish(key));
+        assert!(cancelled.insert((key, gate.publish_attempt(key).unwrap())));
+        assert!(gate.ack_publish(key, "late"));
+        gate.abort(key);
+    }
+    assert!(gate.prepare_publish(key));
+    assert!(!gate.is_publish_acked(key));
+    assert_eq!(gate.take_cancelled_publish_attempts("late"), cancelled);
+    let current = gate.publish_attempt(key).unwrap();
+    assert!(gate.ack_publish(key, "late") && gate.commit_publish(key));
+    assert!(gate.prepare_retire(key));
+    assert!(gate.retire_attempt(key).unwrap() > current);
+}
+
+fn load_ready(app: &mut App, region: RegionId) -> nara_scene::SceneInstanceId {
+    let id = app
+        .world_mut()
+        .unwrap()
+        .resource_mut::<SceneManager>()
+        .load_region_scene(region);
+    until(app, |app| {
+        app.world()
+            .resource::<SceneManager>()
+            .state(id)?
+            .is_ready()
+            .then_some(id)
+    })
+}
+
+fn streaming_grid(scene: AssetId) -> WorldPartitionGrid {
+    WorldPartitionGrid {
+        cell_size: 1.,
+        load_radius: 10.,
+        unload_radius: 12.,
+        cells: vec![WorldPartitionCell {
+            coord: [5, 0, 0],
+            scene,
+            bounds: None,
+            priority: 0,
+        }],
+        ..Default::default()
+    }
+}
+
+#[test]
+fn immediate_region_reload_waits_for_retirement_gate_budget_and_partition_reset() {
+    for (gated, reset) in [(true, false), (false, false), (true, true)] {
+        let scene = asset_id(81);
+        let region = RegionId::new(scene, [5, 0, 0]);
+        let mut app = base_app(build_source(vec![(
+            scene,
+            multi_entity_doc(scene, 81, 12, 0.),
+        )]));
+        let world = app.world_mut().unwrap();
+        world.init_resource::<PartitionChunkLedger>();
+        nara_asset::load_asset_sync::<SceneAsset>(world, scene).unwrap();
+        let old = if reset {
+            world.insert_resource(streaming_grid(scene));
+            world.spawn((StreamingSource3d::default(), Transform::IDENTITY));
+            until(&mut app, |app| {
+                let id = app
+                    .world()
+                    .resource::<WorldPartitionState>()
+                    .instance(scene)?;
+                app.world()
+                    .resource::<SceneManager>()
+                    .state(id)?
+                    .is_ready()
+                    .then_some(id)
+            })
+        } else {
+            load_ready(&mut app, region)
+        };
+        let world = app.world_mut().unwrap();
+        let old_entities = world
+            .resource::<SceneManager>()
+            .entities(old)
+            .unwrap()
+            .clone();
+        let key = SceneActivationKey::new(
+            region,
+            old,
+            world.resource::<SceneManager>().generation(old).unwrap(),
+        );
+        world.insert_resource(SceneWorkBudget::deterministic(128, 8192, 1));
+        if gated {
+            world
+                .resource_mut::<SceneActivationGate>()
+                .register_retire_participant("physics");
+        }
+        if reset {
+            world.resource_scope(|world, mut state: nara_ecs::Mut<WorldPartitionState>| {
+                state.reset(&mut world.resource_mut::<SceneManager>())
+            });
+        } else {
+            world.resource_mut::<SceneManager>().despawn_scene(old);
+        }
+        let new = world
+            .resource_mut::<SceneManager>()
+            .load_region_scene(region);
+        assert_ne!(old, new);
+        until(&mut app, |app| {
+            let world = app.world();
+            let state = world.resource::<SceneManager>().state(new)?;
+            assert!(!state.is_ready());
+            state.is_pending_publish().then_some(())
+        });
+        assert!(
+            old_entities
+                .values()
+                .any(|&e| app.world().get_entity(e).is_ok())
+        );
+        if gated {
+            assert!(
+                app.world_mut()
+                    .unwrap()
+                    .resource_mut::<SceneActivationGate>()
+                    .ack_retire(key, "physics")
+            );
+        }
+        until(&mut app, |app| {
+            let world = app.world();
+            let ready = world.resource::<SceneManager>().state(new)?.is_ready();
+            if old_entities.values().any(|&e| world.get_entity(e).is_ok()) {
+                assert!(!ready);
+                assert_eq!(
+                    world
+                        .resource::<PartitionChunkLedger>()
+                        .active_instance(region),
+                    None
+                );
+                assert!(
+                    world
+                        .iter_entities()
+                        .all(|e| e.get::<SceneMember>() != Some(&SceneMember(new)))
+                );
+            }
+            ready.then_some(())
+        });
+        assert_eq!(
+            app.world()
+                .resource::<PartitionChunkLedger>()
+                .live_entity_count(region),
+            12
+        );
+    }
+}
+
+#[test]
+fn dynamic_shared_cells_keep_the_live_owner_and_ledger_through_reload() {
+    let scene = asset_id(82);
+    let region = RegionId::new(scene, [5, 0, 0]);
+    let mut app = base_app(build_source(vec![(
+        scene,
+        multi_entity_doc(scene, 82, 2, 0.),
+    )]));
+    let world = app.world_mut().unwrap();
+    world.init_resource::<PartitionChunkLedger>();
+    world
+        .resource_mut::<PartitionChunkLedger>()
+        .record_region_despawned(region, entity_uuid(82, 1));
+    world
+        .resource_mut::<PartitionChunkLedger>()
+        .record_region_mutated(region, entity_uuid(82, 2), "name", "saved");
+    let mut grid = streaming_grid(scene);
+    let original = grid.cells[0];
+    let lower = WorldPartitionCell {
+        coord: [-2, 0, 0],
+        ..original
+    };
+    world.spawn((StreamingSource3d::default(), Transform::IDENTITY));
+    let mut previous = None;
+    for cells in [
+        vec![original],
+        vec![original, lower],
+        vec![lower],
+        vec![original],
+        vec![],
+        vec![lower],
+    ] {
+        grid.cells = cells;
+        app.world_mut().unwrap().insert_resource(grid.clone());
+        if grid.cells.is_empty() {
+            until(&mut app, |app| {
+                app.world()
+                    .resource::<PartitionChunkLedger>()
+                    .active_instance(region)
+                    .is_none()
+                    .then_some(())
+            });
+            previous = None;
+            continue;
+        }
+        let id = until(&mut app, |app| {
+            let world = app.world();
+            let id = world.resource::<WorldPartitionState>().instance(scene)?;
+            world
+                .resource::<SceneManager>()
+                .state(id)?
+                .is_ready()
+                .then_some(id)
+        });
+        if let Some(old) = previous {
+            assert_eq!(old, id);
+        }
+        previous = Some(id);
+        let world = app.world();
+        let ledger = world.resource::<PartitionChunkLedger>();
+        assert_eq!(ledger.active_instance(region), Some(id));
+        assert_eq!(ledger.live_entity_count(region), 1);
+        let live = ledger.live_entity(region, entity_uuid(82, 2)).unwrap();
+        assert_eq!(
+            world.get::<ChunkEntityPersistedState>(live).unwrap().state["name"],
+            "saved"
+        );
+    }
+}
+
+#[test]
+fn tail_decode_failures_consume_the_shared_tick_budget() {
+    let scene = asset_id(83);
+    let mut doc = SceneDocument::new(scene.to_string().parse().unwrap());
+    for slot in 1..=8 {
+        let mut row = SceneEntity::new(entity_uuid(83, slot), "");
+        row.set(&DoorState { open: true }).unwrap();
+        doc.entities.push(row);
+    }
+    let mut bytes = cook_flattened_scene(&doc, &catalog()).unwrap().bytes;
+    // A valid column layout with a malformed final Postcard bool passes asset parsing.
+    let header = [7, 0, 0, 0, 1, 0, 0, 0, 1];
+    let offset = bytes
+        .windows(header.len())
+        .rposition(|w| w == header)
+        .unwrap();
+    bytes[offset + 8] = 2;
+    let input = NpakInput::new(scene, NpakEntryKind::Scene, &bytes, NpakCompression::None);
+    let source = RuntimeAssetSource::from_npak_archive(Arc::new(
+        NpakArchive::from_bytes(encode_npak(&[input]).unwrap()).unwrap(),
+    ));
+    let mut app = base_app(source);
+    let world = app.world_mut().unwrap();
+    nara_asset::load_asset_sync::<SceneAsset>(world, scene).unwrap();
+    // Three selection passes plus eight payloads leave no rows for the next request.
+    world.insert_resource(SceneWorkBudget::deterministic(100, 32, 8));
+    let ids = [0, 1, 2].map(|_| world.resource_mut::<SceneManager>().load_scene(scene));
+    for failed in 1..=ids.len() {
+        app.update_with_delta(Duration::ZERO).unwrap();
+        let manager = app.world().resource::<SceneManager>();
+        assert_eq!(
+            ids.iter()
+                .filter(|&&id| manager.state(id).unwrap().is_failed())
+                .count(),
+            failed
+        );
+        for &id in &ids[failed..] {
+            assert!(matches!(
+                manager.state(id),
+                Some(SceneLoadState::Preparing {
+                    decoded_rows: 0,
+                    ..
+                })
+            ));
+        }
+    }
+}
+
+fn hierarchy_source(parent_first: bool) -> RuntimeAssetSource {
+    let a = asset_id(84);
+    let b = asset_id(85);
+    let mut doc = multi_entity_doc(a, 84, 2, 0.);
+    let root = if parent_first { 1 } else { 2 };
+    doc.entities[2 - root].parent = Some(entity_uuid(84, root as u8));
+    build_source(vec![(a, doc), (b, multi_entity_doc(b, 85, 1, 0.))])
+}
+
+fn assert_bound_graph(
+    world: &mut nara_ecs::World,
+    entity: nara_ecs::Entity,
+    ctx: &nara_scene::PartitionApplyContext<'_>,
+) -> Result<(), String> {
+    let other = if let Some(parent) = world.get::<ChildOf>(entity) {
+        parent.parent()
+    } else {
+        world.get::<nara_ecs::Children>(entity).unwrap()[0]
+    };
+    let peer = world
+        .get::<PersistentPlacement>(other)
+        .expect("peer placement must precede all callbacks")
+        .0;
+    assert_eq!(peer.home_region, ctx.placement.home_region);
+    assert_ne!(peer.entity, ctx.placement.entity);
+    assert_eq!(
+        world.get::<EntityIdentity>(other),
+        Some(&EntityIdentity(peer.entity))
+    );
+    assert_eq!(
+        world
+            .get::<ChunkEntityPersistedState>(other)
+            .unwrap()
+            .entity,
+        peer.entity
+    );
+    world
+        .resource_mut::<SpawnObserverLog>()
+        .identities
+        .push(ctx.placement.entity);
+    Ok(())
+}
+
+fn saved_hierarchy(parent_first: bool) -> PartitionLedgerSnapshot {
+    let home = RegionId::new(asset_id(84), [0; 3]);
+    let mut app = base_app(hierarchy_source(parent_first));
+    let world = app.world_mut().unwrap();
+    world.init_resource::<PartitionChunkLedger>();
+    world.init_resource::<SpawnObserverLog>();
+    for slot in 1..=2 {
+        world
+            .resource_mut::<PartitionChunkLedger>()
+            .record_region_mutated(home, entity_uuid(84, slot), "name", "saved");
+    }
+    world
+        .resource_mut::<PartitionEntityStateAppliers>()
+        .register("graph", assert_bound_graph);
+    let id = load_ready(&mut app, home);
+    let world = app.world_mut().unwrap();
+    assert_eq!(world.resource::<SpawnObserverLog>().identities.len(), 2);
+    let uuid = entity_uuid(84, if parent_first { 1 } else { 2 });
+    let root = world.resource::<SceneManager>().entities(id).unwrap()[&uuid];
+    SceneManager::migrate_entity_ownership(world, root, MigrationTarget::PersistentWorld).unwrap();
+    world.resource::<PartitionChunkLedger>().snapshot()
+}
+
+#[test]
+fn region_and_persistent_restore_bind_both_uuid_orders_before_any_applier() {
+    for parent_first in [true, false] {
+        let snapshot = saved_hierarchy(parent_first);
+        let mut app = base_app(hierarchy_source(parent_first));
+        let world = app.world_mut().unwrap();
+        world.insert_resource(PartitionChunkLedger::try_from_snapshot(snapshot).unwrap());
+        world.init_resource::<SpawnObserverLog>();
+        world
+            .resource_mut::<PartitionEntityStateAppliers>()
+            .register("graph", assert_bound_graph);
+        assert_eq!(
+            SceneManager::spawn_persistent_world_from_ledger(world)
+                .unwrap()
+                .len(),
+            1
+        );
+        assert_eq!(world.resource::<SpawnObserverLog>().identities.len(), 2);
+    }
+}
+
+#[test]
+fn persistent_staging_cannot_migrate_to_a_ready_region_or_leak_on_rollback() {
+    let snapshot = saved_hierarchy(true);
+    let b = RegionId::new(asset_id(85), [1, 0, 0]);
+    let mut app = base_app(hierarchy_source(true));
+    app.world_mut()
+        .unwrap()
+        .insert_resource(PartitionChunkLedger::try_from_snapshot(snapshot).unwrap());
+    let dest = load_ready(&mut app, b);
+    let world = app.world_mut().unwrap();
+    let before = world.resource::<PartitionChunkLedger>().snapshot();
+    let members = world
+        .resource::<SceneManager>()
+        .entities(dest)
+        .unwrap()
+        .clone();
+    let product = AssetProductRef::primary(asset_id(84));
+    let leases = world
+        .resource::<AssetServer>()
+        .leases()
+        .lease_count(product);
+    world.resource_mut::<PartitionEntityStateAppliers>().register("stage",move |world,entity,_|{
+        assert!(matches!(SceneManager::migrate_entity_ownership(world,entity,MigrationTarget::Scene(dest)),Err(SceneError::MigrationSourceMissing{entity:e}) if e==entity));
+        Err("roll back staging".into())
+    });
+    assert!(
+        matches!(SceneManager::spawn_persistent_world_from_ledger(world),Err(SceneError::ValidationFailed{message,..}) if message=="roll back staging")
+    );
+    assert_eq!(
+        world.resource::<SceneManager>().entities(dest).unwrap(),
+        &members
+    );
+    let ledger = world.resource::<PartitionChunkLedger>();
+    assert_eq!(ledger.snapshot(), before);
+    assert!(
+        ledger
+            .active_placement(before.persistent_world[0].placement)
+            .is_none()
+    );
+    assert_eq!(ledger.live_entity_count(b), 1);
+    assert_eq!(
+        world
+            .resource::<AssetServer>()
+            .leases()
+            .lease_count(product),
+        leases
+    );
+    assert!(world.iter_entities().all(|e| {
+        e.get::<PersistentWorldMember>().is_none()
+            && e.get::<EntityIdentity>()
+                .is_none_or(|identity| members.contains_key(&identity.0))
+    }));
+    world
+        .resource_mut::<PartitionEntityStateAppliers>()
+        .unregister("stage");
+    assert_eq!(
+        SceneManager::spawn_persistent_world_from_ledger(world)
+            .unwrap()
+            .len(),
+        1
+    );
+}
+
+#[test]
+fn public_identity_is_checked_after_flush_for_authored_and_persistent_rows() {
+    let snapshot = saved_hierarchy(true);
+    for replace in [false, true] {
+        let corrupt = move |world: &mut nara_ecs::World, entity: nara_ecs::Entity| {
+            world.commands().queue(move |world: &mut nara_ecs::World| {
+                if replace {
+                    world
+                        .entity_mut(entity)
+                        .insert(EntityIdentity(entity_uuid(87, 1)));
+                } else {
+                    world.entity_mut(entity).remove::<EntityIdentity>();
+                }
+            });
+        };
+        let mut app = base_app(hierarchy_source(true));
+        let world = app.world_mut().unwrap();
+        world.insert_resource(PartitionChunkLedger::try_from_snapshot(snapshot.clone()).unwrap());
+        world
+            .resource_mut::<PartitionEntityStateAppliers>()
+            .register("identity", move |world, e, _| {
+                corrupt(world, e);
+                Ok(())
+            });
+        assert!(matches!(
+            SceneManager::spawn_persistent_world_from_ledger(world),
+            Err(SceneError::ActivationCancelled { .. })
+        ));
+        assert_eq!(
+            world.resource::<PartitionChunkLedger>().snapshot(),
+            snapshot
+        );
+        assert!(
+            world
+                .iter_entities()
+                .all(|e| e.get::<PersistentWorldMember>().is_none())
+        );
+        let b = RegionId::new(asset_id(85), [1, 0, 0]);
+        world
+            .resource_mut::<ScenePrePublishHooks>()
+            .register("identity", move |world, _, rows| {
+                corrupt(world, rows[&entity_uuid(85, 1)]);
+                Ok(())
+            });
+        let id = world.resource_mut::<SceneManager>().load_region_scene(b);
+        until(&mut app, |app| {
+            app.world()
+                .resource::<SceneManager>()
+                .state(id)?
+                .is_failed()
+                .then_some(())
+        });
+        assert_eq!(
+            app.world()
+                .resource::<PartitionChunkLedger>()
+                .active_instance(b),
+            None
+        );
+        assert!(
+            app.world()
+                .iter_entities()
+                .all(|e| e.get::<SceneMember>().is_none())
+        );
+    }
+}

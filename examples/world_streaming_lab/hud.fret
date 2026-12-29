@@ -1,0 +1,115 @@
+@fret(1)
+
+extern readonly anchor: String = "hud.anchor"
+extern readonly counts: String = "hud.counts"
+extern readonly budget: String = "hud.budget"
+extern readonly owner: String = "hud.owner"
+extern readonly ledger: String = "hud.ledger"
+extern readonly save: String = "hud.save"
+extern readonly detail: String = "hud.detail"
+extern readonly camera: String = "hud.camera"
+extern readonly debug: Bool = "hud.debug"
+extern readonly s0: Number = "hud.s0"
+extern readonly s1: Number = "hud.s1"
+extern readonly s2: Number = "hud.s2"
+extern readonly s3: Number = "hud.s3"
+extern readonly s4: Number = "hud.s4"
+extern readonly s5: Number = "hud.s5"
+extern readonly s6: Number = "hud.s6"
+extern readonly s7: Number = "hud.s7"
+extern readonly s8: Number = "hud.s8"
+
+skin Readout {
+    color: #d2e4f2
+    font_size: 14px
+    font_weight: 600
+}
+skin Tile {
+    w: 20px
+    h: 17px
+    radius: 2px
+}
+skin Key {
+    color: #69f7ed
+    font_size: 14px
+    font_weight: 800
+}
+export component Frontier() {
+    stack(w: 100vw, h: 100vh, hit: .none) {
+        col(margin: 20px, w: 352px, bg: #071724f5, radius: 7px, border_width: 1px, border_color: #35536a) {
+            col(pad: 16px, gap: 6px) {
+                row(align: .center, gap: 10px) {
+                    frame(w: 5px, h: 23px, bg: #63f5e5)
+                    text("FRONTIER GRID", font_size: 25px, font_weight: 850, color: #f2fbff)
+                }
+                text("World Partition   ·   NSAV v1", skin: Readout, color: #8faec8)
+            }
+            frame(w: 100%, h: 1px, bg: #294356)
+            row(pad: 15px, gap: 13px, align: .center) {
+                col(gap: 3px) {
+                    row(gap: 3px) {
+                        frame(skin: Tile, bg: s0 == 2.0 ? #ffbc4e : (s0 == 1.0 ? #4eddd7 : #28405a))
+                        frame(skin: Tile, bg: s1 == 2.0 ? #ffbc4e : (s1 == 1.0 ? #4eddd7 : #28405a))
+                        frame(skin: Tile, bg: s2 == 2.0 ? #ffbc4e : (s2 == 1.0 ? #4eddd7 : #28405a))
+                    }
+                    row(gap: 3px) {
+                        frame(skin: Tile, bg: s3 == 2.0 ? #ffbc4e : (s3 == 1.0 ? #4eddd7 : #28405a))
+                        frame(skin: Tile, bg: s4 == 2.0 ? #ffbc4e : (s4 == 1.0 ? #4eddd7 : #28405a))
+                        frame(skin: Tile, bg: s5 == 2.0 ? #ffbc4e : (s5 == 1.0 ? #4eddd7 : #28405a))
+                    }
+                    row(gap: 3px) {
+                        frame(skin: Tile, bg: s6 == 2.0 ? #ffbc4e : (s6 == 1.0 ? #4eddd7 : #28405a))
+                        frame(skin: Tile, bg: s7 == 2.0 ? #ffbc4e : (s7 == 1.0 ? #4eddd7 : #28405a))
+                        frame(skin: Tile, bg: s8 == 2.0 ? #ffbc4e : (s8 == 1.0 ? #4eddd7 : #28405a))
+                    }
+                }
+                col(gap: 6px) {
+                    text(anchor, skin: Readout, color: #ffcd71, font_size: 16px)
+                    text(counts, skin: Readout)
+                    text(budget, skin: Readout, color: #92bacf, font_size: 13px)
+                }
+            }
+            frame(w: 100%, h: 1px, bg: #294356)
+            col(pad: 15px, gap: 8px) {
+                text(owner, skin: Readout, color: #ffd078)
+                text(ledger, skin: Readout)
+                text(save, skin: Key)
+                text(detail, skin: Readout, display: debug == true ? .auto : .none)
+            }
+        }
+        row(anchor: .top_end, margin: 20px, pad: 11px, gap: 9px, align: .center, bg: #071724e8, radius: 5px) {
+            frame(w: 7px, h: 7px, radius: 4px, bg: #57ffda)
+            text(camera, skin: Key)
+        }
+        row(anchor: .bottom_center, margin: 18px, pad: 13px, gap: 18px, bg: #071724f5, radius: 6px, border_width: 1px, border_color: #35536a) {
+            row(gap: 7px) {
+                text("WASD", skin: Key)
+                text("Move", skin: Readout)
+            }
+            row(gap: 7px) {
+                text("E", skin: Key)
+                text("Collect / Beacon", skin: Readout)
+            }
+            row(gap: 7px) {
+                text("M", skin: Key)
+                text("Migrate", skin: Readout)
+            }
+            row(gap: 7px) {
+                text("F5", skin: Key)
+                text("Save", skin: Readout)
+            }
+            row(gap: 7px) {
+                text("F9", skin: Key)
+                text("Load", skin: Readout)
+            }
+            row(gap: 7px) {
+                text("C", skin: Key)
+                text("Camera", skin: Readout)
+            }
+            row(gap: 7px) {
+                text("F3", skin: Key)
+                text("Debug HUD", skin: Readout)
+            }
+        }
+    }
+}

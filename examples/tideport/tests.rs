@@ -153,6 +153,7 @@ fn v1_snapshot_fixture() -> save_state::TideportSnapshot {
         train_spline_distance: 48.0,
         train_status: simulation::TRAIN_WAITING,
         ferry_spline_distance: 62.75,
+        boarding: None,
         ferry_status: simulation::FERRY_SAILING,
         evacuated: 1,
         stranded: 0,
@@ -1130,4 +1131,258 @@ fn buoyant_vessels_reflection_rig_and_camera_tour_stay_coherent() {
             );
         }
     }
+}
+
+fn ferry_app() -> crate::DemoResult<App> {
+    let mut app = App::new();
+    app.add_plugins(DefaultPlugins::offscreen())?;
+    crate::install_app(&mut app, RenderTarget::PrimaryWindow, false)?;
+    let mut state = app.world_mut()?.resource_mut::<TideportSimulation>();
+    state.bridge.target_closed = true;
+    state.bridge.set_progress(1.);
+    state.sim_seconds = 492.;
+    Ok(app)
+}
+
+fn deck_positions(world: &World) -> [Vec3; 4] {
+    let handles = world.resource::<crate::scene_visuals::SceneVisuals>();
+    let ship = world.get::<Transform>(handles.ferry).unwrap();
+    world.resource::<crate::ferry::Ferry>().riders.map(|e| {
+        let a = world.get::<NavAgent3d>(e).unwrap();
+        assert_eq!(
+            a.corridor_surfaces().next().unwrap().island,
+            crate::ferry::SHIP
+        );
+        let p = world.get::<Transform>(e).unwrap().translation;
+        assert!(
+            world
+                .resource::<NavMesh3dQuery>()
+                .project(p, 0.001)
+                .is_some()
+        );
+        ship.rotation.inverse() * (p - ship.translation)
+    })
+}
+
+#[test]
+fn gangplank_drains_committed_agents_and_closed_deck_carries_them() -> crate::DemoResult {
+    use crate::ferry::*;
+    use OffMeshLinkPolicy::*;
+    let mut app = ferry_app()?;
+    let ferry = *app.world().resource::<Ferry>();
+    let mut transitions = Vec::new();
+    let mut crossed = [false; 4];
+    let mut seats = None;
+    let mut occupied_drain = false;
+    let mut sequence = app
+        .world()
+        .resource::<NavMesh3dQuery>()
+        .publications()
+        .back()
+        .unwrap()
+        .1;
+    for _ in 0..260 {
+        app.step_fixed(std::time::Duration::from_millis(100))?;
+        let world = app.world();
+        let nav = world.resource::<NavMesh3dQuery>();
+        for publication in nav.publications().iter().filter(|p| p.1 > sequence) {
+            assert_eq!(publication.0, world.resource::<FixedTime>().tick());
+        }
+        sequence = nav.publications().back().unwrap().1;
+        let policy = nav.off_mesh_link_policy(ferry.plank).unwrap();
+        assert_eq!(
+            *world.get::<Visibility>(ferry.ramp).unwrap() == Visibility::Visible,
+            policy != Closed
+        );
+        if Some(&policy) != transitions.last() {
+            transitions.push(policy);
+        }
+        for (i, entity) in ferry.riders.into_iter().enumerate() {
+            let a = world.get::<NavAgent3d>(entity).unwrap();
+            if let Some(span) = a.active_off_mesh_link() {
+                assert_eq!(span.id, ferry.plank);
+                assert_ne!(policy, Closed);
+                if !crossed[i] {
+                    assert_eq!(policy, Open);
+                }
+                crossed[i] = true;
+                occupied_drain |= policy == DrainOnly;
+            }
+        }
+        if world.resource::<TideportSimulation>().ferry.distance > 6. {
+            assert_eq!(policy, Closed);
+            let positions = deck_positions(world);
+            let initial = *seats.get_or_insert(positions);
+            for (p, q) in positions.into_iter().zip(initial) {
+                assert!(p.distance(q) < 0.001, "{p:?} {q:?}");
+            }
+        }
+    }
+    assert_eq!(transitions, [Closed, Open, DrainOnly, Closed]);
+    assert!(occupied_drain && crossed.into_iter().all(|x| x));
+    assert!(app.world().resource::<TideportSimulation>().ferry.distance > 40.);
+    let mut nav = app.world_mut()?.resource_mut::<NavMesh3dQuery>();
+    let rev = nav.view().pose_revision();
+    let mut jitter = nav.view().island(SHIP).unwrap().pose;
+    jitter.translation.x += 0.0005;
+    jitter.yaw_rad += 0.00005;
+    assert_eq!(nav.set_island_pose(SHIP, jitter), Ok(false));
+    assert_eq!(rev, nav.view().pose_revision());
+    Ok(())
+}
+
+#[cfg(not(target_arch = "wasm32"))]
+#[test]
+fn ferry_nsav_restores_boarding_and_sailing_in_fresh_queries() -> crate::DemoResult {
+    use crate::ferry::*;
+    use OffMeshLinkPolicy::*;
+    let mut app = ferry_app()?;
+    for (expected, minimum) in [(Open, 0.), (DrainOnly, 0.), (Closed, 10.)] {
+        let ferry = *app.world().resource::<Ferry>();
+        for _ in 0..220 {
+            app.step_fixed(std::time::Duration::from_millis(100))?;
+            let w = app.world();
+            if w.resource::<NavMesh3dQuery>()
+                .off_mesh_link_policy(ferry.plank)
+                == Some(expected)
+                && w.resource::<TideportSimulation>().ferry.distance >= minimum
+                && (expected == Closed
+                    || ferry.riders.iter().any(|&e| {
+                        w.get::<NavAgent3d>(e)
+                            .unwrap()
+                            .active_off_mesh_link()
+                            .is_some()
+                    }))
+            {
+                break;
+            }
+        }
+        let snapshot = save_state::snapshot_world(app.world_mut()?)?;
+        assert!(snapshot.ferry_spline_distance >= minimum);
+        if expected != Closed {
+            assert!(ferry.riders.iter().any(|&e| {
+                app.world()
+                    .get::<NavAgent3d>(e)
+                    .unwrap()
+                    .active_off_mesh_link()
+                    .is_some()
+            }));
+        }
+        let nav = app.world().resource::<NavMesh3dQuery>();
+        assert_eq!(nav.off_mesh_link_policy(ferry.plank), Some(expected));
+        let pose = nav.view().island(SHIP).unwrap().pose;
+        let dwell = nav.gangplank_dwell_remaining(ferry.plank);
+        let mut loaded = ferry_app()?;
+        save_state::restore_world(loaded.world_mut()?, round_trip_typed_snapshot(&snapshot)?)?;
+        let w = loaded.world();
+        let restored = w.resource::<Ferry>();
+        let nav = w.resource::<NavMesh3dQuery>();
+        assert_eq!(nav.view().island(SHIP).unwrap().pose, pose);
+        assert_eq!(nav.off_mesh_link_policy(restored.plank), Some(expected));
+        assert_eq!(nav.gangplank_dwell_remaining(restored.plank), dwell);
+        for (old, new) in ferry.riders.into_iter().zip(restored.riders) {
+            let prev = app
+                .world()
+                .get::<NavAgent3d>(old)
+                .unwrap()
+                .active_off_mesh_link();
+            let next = w.get::<NavAgent3d>(new).unwrap().active_off_mesh_link();
+            assert_eq!(prev.map(|s| s.progress), next.map(|s| s.progress));
+            if let Some(span) = next {
+                assert_eq!(span.id, restored.plank);
+            }
+            let p = app.world().get::<Transform>(old).unwrap().translation;
+            let q = w.get::<Transform>(new).unwrap().translation;
+            assert!(p.distance(q) < 0.002, "{expected:?} {p:?} {q:?}");
+        }
+        if expected == Closed {
+            for _ in 0..15 {
+                for target in [&mut app, &mut loaded] {
+                    target.step_fixed(std::time::Duration::from_millis(100))?;
+                }
+                let read = |w: &World| {
+                    let sim = w.resource::<TideportSimulation>();
+                    (
+                        sim.ferry.distance,
+                        sim.ferry.paused,
+                        sim.ferry_status,
+                        w.resource::<NavMesh3dQuery>()
+                            .view()
+                            .island(SHIP)
+                            .unwrap()
+                            .pose,
+                    )
+                };
+                assert_eq!(read(app.world()), read(loaded.world()));
+                for (a, b) in deck_positions(app.world())
+                    .into_iter()
+                    .zip(deck_positions(loaded.world()))
+                {
+                    assert!(a.distance(b) < 0.001);
+                }
+            }
+        }
+        app = loaded;
+    }
+    let seats = deck_positions(app.world());
+    for _ in 0..30 {
+        app.step_fixed(std::time::Duration::from_millis(100))?;
+    }
+    for (p, q) in seats.into_iter().zip(deck_positions(app.world())) {
+        assert!(p.distance(q) < 0.001, "{p:?} {q:?}");
+    }
+    Ok(())
+}
+
+#[test]
+fn fast_forward_keeps_the_last_evacuee_on_board() -> crate::DemoResult {
+    let mut app = ferry_app()?;
+    app.world_mut()?
+        .resource_mut::<TideportSimulation>()
+        .time_scale = 8.;
+    for _ in 0..280 {
+        app.step_fixed(FixedTime::DEFAULT_TIMESTEP)?;
+    }
+    let world = app.world();
+    assert_eq!(
+        world.resource::<TideportSimulation>().ferry_status,
+        simulation::FERRY_ARRIVED
+    );
+    deck_positions(world);
+    Ok(())
+}
+
+#[cfg(not(target_arch = "wasm32"))]
+#[test]
+fn invalid_ferry_save_leaves_the_live_level_intact() -> crate::DemoResult {
+    let mut app = ferry_app()?;
+    let w = app.world_mut()?;
+    let initial = save_state::snapshot_world(w)?;
+    let roster = w.resource::<ResidentEntities>().entities.clone();
+    let pose = w
+        .resource::<NavMesh3dQuery>()
+        .view()
+        .island(crate::ferry::SHIP)
+        .unwrap()
+        .pose;
+    let sequence = w
+        .resource::<NavMesh3dQuery>()
+        .publications()
+        .back()
+        .unwrap()
+        .1;
+    for zero_progress in [true, false] {
+        let mut invalid = initial.clone();
+        invalid.ferry_spline_distance = 10.;
+        let saved = invalid.boarding.as_mut().unwrap();
+        saved.invalid_passenger(zero_progress);
+        assert_eq!(saved.validate().is_err(), zero_progress);
+        assert!(save_state::restore_world(w, invalid).is_err());
+        assert_eq!(roster, w.resource::<ResidentEntities>().entities);
+        assert_eq!(initial, save_state::snapshot_world(w)?);
+        let nav = w.resource::<NavMesh3dQuery>();
+        assert_eq!(sequence, nav.publications().back().unwrap().1);
+        assert_eq!(pose, nav.view().island(crate::ferry::SHIP).unwrap().pose);
+    }
+    Ok(())
 }

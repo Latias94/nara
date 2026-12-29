@@ -958,7 +958,7 @@ mod playback {
                 app.world()
                     .resource::<Assets<PropertyAnimationClip>>()
                     .len(),
-                1
+                0
             );
             let world = app.world_mut().unwrap();
             if pause {
@@ -1008,7 +1008,7 @@ mod playback {
                 app.world()
                     .resource::<Assets<PropertyAnimationClip>>()
                     .len(),
-                1
+                0
             );
         }
     }
@@ -1262,7 +1262,7 @@ mod playback {
             app.world()
                 .resource::<Assets<PropertyAnimationClip>>()
                 .len(),
-            1
+            0
         );
 
         app.world_mut()
@@ -1286,7 +1286,7 @@ mod playback {
             app.world()
                 .resource::<Assets<PropertyAnimationClip>>()
                 .len(),
-            1
+            0
         );
         app.world_mut()
             .unwrap()

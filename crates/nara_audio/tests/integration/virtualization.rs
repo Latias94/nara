@@ -931,3 +931,110 @@ fn failed_ecs_admission_keeps_the_incumbent_and_success_reserves_the_release() {
         );
     }
 }
+
+#[test]
+fn audio_checkpoint_does_not_latch_policy_pause() {
+    use nara_app::{PauseOwnerId, PauseReason, PauseReasonSet, RuntimeTimeSettings};
+    use nara_ecs::bevy_ecs::change_detection::DetectChanges;
+    let mut app = App::new();
+    app.add_plugins((SpatialPlugin, AudioPlugin::mock()))
+        .unwrap();
+    let world = app.world_mut().unwrap();
+    let clip = add_tone(world, 173);
+    world.resource_mut::<AudioVoiceBudget>().max_physical_voices = 0;
+    let e = world
+        .spawn(AudioPlayer::new(clip).with_virtualization(VoiceVirtualization::Virtualize))
+        .id();
+    app.step_fixed(STEP).unwrap();
+    let state = |app: &App| app.world().get::<AudioPlayback>(e).unwrap().state();
+    assert_eq!(state(&app), PlaybackState::Virtual);
+    let owner = PauseOwnerId(12);
+    app.world_mut()
+        .unwrap()
+        .resource_mut::<PauseReasonSet>()
+        .acquire(PauseReason::UserMenu, owner);
+    app.update_with_delta(STEP).unwrap();
+    assert!(
+        app.world()
+            .resource::<RuntimeTimeSettings>()
+            .policy_paused()
+    );
+    assert_eq!(state(&app), PlaybackState::Paused);
+    let checkpoint = app.capture_fixed_timeline().unwrap();
+    let before = digest(&app, &[e]);
+    app.world_mut()
+        .unwrap()
+        .resource_mut::<PauseReasonSet>()
+        .release(PauseReason::UserMenu, owner);
+    app.update_with_delta(Duration::ZERO).unwrap();
+    assert!(!app.world().resource::<RuntimeTimeSettings>().paused());
+    app.world_mut()
+        .unwrap()
+        .resource_mut::<RuntimeTimeSettings>()
+        .set_time_scale(0.5)
+        .unwrap();
+    assert_eq!(before, digest(&app, &[e]));
+    app.restore_fixed_timeline(&checkpoint).unwrap();
+    let clock = app.world().resource::<RuntimeTimeSettings>();
+    assert!(!clock.explicit_paused());
+    assert!(!clock.paused());
+    assert_eq!(clock.time_scale(), 1.0);
+    assert_eq!(state(&app), PlaybackState::Virtual);
+    app.step_fixed(STEP).unwrap();
+    assert_ne!(before, digest(&app, &[e]));
+    app.world_mut()
+        .unwrap()
+        .resource_mut::<PauseReasonSet>()
+        .acquire(PauseReason::UserMenu, owner);
+    app.update_with_delta(Duration::ZERO).unwrap();
+    app.restore_fixed_timeline(&checkpoint).unwrap();
+    assert_eq!(state(&app), PlaybackState::Paused);
+    assert_eq!(before, digest(&app, &[e]));
+    // A live paused cache differs from the snapshot default. That alone must
+    // never trigger transport replacement or invalidate ECS change detection.
+    let tick = |app: &App| {
+        app.world()
+            .entity(e)
+            .get_ref::<AudioPlayback>()
+            .unwrap()
+            .last_changed()
+    };
+    let unchanged = tick(&app);
+    app.world_mut().unwrap().increment_change_tick();
+    app.restore_fixed_timeline(&checkpoint).unwrap();
+    assert_eq!(tick(&app), unchanged);
+}
+
+#[test]
+fn virtual_transport_digest_is_identical_across_host_pause_policies() {
+    use nara_app::{PauseOwnerId, PauseReason, PauseReasonSet};
+    let peer = |paused| {
+        let mut app = App::new();
+        app.add_plugins((SpatialPlugin, AudioPlugin::mock()))
+            .unwrap();
+        let world = app.world_mut().unwrap();
+        world.resource_mut::<AudioVoiceBudget>().max_physical_voices = 0;
+        let clip = add_tone(world, 173);
+        let e = world
+            .spawn(AudioPlayer::new(clip).with_virtualization(VoiceVirtualization::Virtualize))
+            .id();
+        app.step_fixed(STEP).unwrap();
+        if paused {
+            app.world_mut()
+                .unwrap()
+                .resource_mut::<PauseReasonSet>()
+                .acquire(PauseReason::UserMenu, PauseOwnerId(12));
+        }
+        app.update_with_delta(Duration::ZERO).unwrap();
+        assert_eq!(
+            app.world().get::<AudioPlayback>(e).unwrap().state(),
+            if paused {
+                PlaybackState::Paused
+            } else {
+                PlaybackState::Virtual
+            }
+        );
+        digest(&app, &[e])
+    };
+    assert_eq!(peer(false), peer(true));
+}

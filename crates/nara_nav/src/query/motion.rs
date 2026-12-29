@@ -1,4 +1,5 @@
 use super::*;
+use hodox::identity::SurfaceKey;
 use std::collections::BTreeSet;
 
 crate::traversal::motion_api!(
@@ -12,6 +13,56 @@ crate::traversal::motion_api!(
 );
 
 impl NavMesh3dQuery {
+    pub(crate) fn constrain_step(
+        &self,
+        start: DVec3,
+        end: DVec3,
+        filter: &NavQueryFilter,
+        current: &mut Option<SurfaceKey>,
+        finish: impl FnOnce(DVec3, hodox::SurfaceLocation3d, &[hodox::SurfaceVisit]),
+    ) -> Option<(DVec3, bool)> {
+        let point = to_h(start - self.source_to_local);
+        let view = self.view();
+        let f = self.runtime.filter(filter);
+        let loc = match *current {
+            Some(key) => hodox::SurfaceLocation3d { key, point },
+            None => self.runtime.nearest(point, 0.001, filter)?,
+        };
+        let loc = if let Some(valid) = view.query().validate_location(loc, f) {
+            valid
+        } else {
+            let hit = self.runtime.nearest(point, 1e-6, filter)?;
+            if (
+                hit.key.island,
+                hit.key.incarnation,
+                hit.key.tile,
+                hit.key.sheet,
+            ) != (
+                loc.key.island,
+                loc.key.incarnation,
+                loc.key.tile,
+                loc.key.sheet,
+            ) {
+                return None;
+            }
+            hit
+        };
+        self.runtime.walk(
+            loc,
+            to_h(end - start),
+            hodox::SurfaceMotionMode::Stop,
+            filter,
+            |hit, visits| {
+                *current = Some(hit.location.key);
+                let point = from_h(hit.location.point) + self.source_to_local;
+                finish(point, hit.location, visits);
+                (
+                    point,
+                    hit.hit_wall.is_some() || hit.outcome != hodox::SurfaceMotionOutcome::Complete,
+                )
+            },
+        )
+    }
     pub(super) fn restore_links(&mut self, old: &Self) -> Result<(), NavQueryError> {
         let (Some(surface), Some(previous)) = (&mut self.surface, &old.surface) else {
             return Ok(());

@@ -2,8 +2,8 @@ use std::time::Duration;
 
 use super::{Evaluation, Influence, Span};
 use crate::graph::{
-    AnimParam, AnimationGraphError, AnimationStateEventKind, BlendTimeSync, SyncGroupRole,
-    TransitionBlendMode, TransitionSource,
+    AnimParam, AnimationGraphError, AnimationStateEventKind, BlendTimeSync, TransitionBlendMode,
+    TransitionSource,
     definition::{Condition, Machine, Transition},
     loader::RuntimeNode as Node,
     playback::{EvalError, Fade, MachineState, NodeState},
@@ -53,7 +53,7 @@ impl<'a> Evaluation<'a, '_> {
             let next = match requested.take() {
                 Some(request) => Some(request),
                 None => self
-                    .transition(slot, machine, &state, remaining.len(), allow_immediate)?
+                    .transition(slot, machine, &state, remaining, allow_immediate)?
                     .map(|(delay, rule)| {
                         (
                             delay,
@@ -210,80 +210,6 @@ impl<'a> Evaluation<'a, '_> {
         let mut inputs = self.scratch.poses.take_inputs();
         let missing_destination =
             (!fade.sources.iter().any(|&(index, _)| index == current)).then_some((current, 0.0));
-        // Pre-advance named sync groups using the highest-priority (explicit Leader or
-        // dominant Auto) crossfade participant so all members lock to the exact same phase
-        // without altering the deterministic crossfade blend order below.
-        let mut group_leaders: std::collections::BTreeMap<
-            String,
-            (u8, f64, usize, crate::graph::SyncGroupBinding),
-        > = std::collections::BTreeMap::new();
-        for (index, from) in fade.sources.iter().copied().chain(missing_destination) {
-            let clock_slot = self.clock_node(machine.states[index].node);
-            if let Some(binding) = self.slot_sync_group(clock_slot).cloned() {
-                let influence = Influence::Crossfade {
-                    span_start: span.start,
-                    elapsed: fade.elapsed,
-                    duration: fade.duration,
-                    from,
-                    to: if index == current { 1.0 } else { 0.0 },
-                };
-                let avg_weight = (influence.at(span.start) + influence.at(fade_end)) * 0.5;
-                let priority = match binding.role {
-                    SyncGroupRole::Leader => 2,
-                    SyncGroupRole::Auto => 1,
-                    SyncGroupRole::Follower => 0,
-                };
-                let replace = match group_leaders.get(&binding.group) {
-                    None => true,
-                    Some(&(prev_prio, prev_w, _, _)) => {
-                        priority > prev_prio || (priority == prev_prio && avg_weight > prev_w)
-                    }
-                };
-                if replace {
-                    group_leaders.insert(
-                        binding.group.clone(),
-                        (priority, avg_weight, clock_slot, binding),
-                    );
-                }
-            }
-        }
-        for (group, (prio, avg_weight, clock_slot, binding)) in group_leaders {
-            let needs_upgrade = match self.scratch.sync_group_plans.get(&group) {
-                None => true,
-                Some(plan) => {
-                    !plan.touched
-                        && (prio > plan.leader_priority
-                            || (prio == plan.leader_priority && avg_weight > plan.leader_weight))
-                }
-            };
-            if needs_upgrade
-                && let Some(period) = self.cycle_duration(clock_slot)?
-                && !period.is_zero()
-            {
-                let existing = self
-                    .scratch
-                    .sync_groups
-                    .get(&group)
-                    .copied()
-                    .unwrap_or_default();
-                let inv = 1.0 / period.as_secs_f64();
-                let base_cycles = existing.cycles - shared.start.as_secs_f64() * inv;
-                self.scratch.sync_group_plans.insert(
-                    group,
-                    super::SyncGroupPlan {
-                        base_cycles,
-                        period,
-                        leader_priority: prio,
-                        leader_weight: avg_weight,
-                        max_end: Duration::ZERO,
-                        touched: false,
-                    },
-                );
-            } else if !self.scratch.sync_group_plans.contains_key(&group) {
-                let own_period = self.cycle_duration(clock_slot)?;
-                let _ = self.resolve_sync_group_step(&binding, own_period, shared);
-            }
-        }
         for (index, from) in fade.sources.iter().copied().chain(missing_destination) {
             let influence = Influence::Crossfade {
                 span_start: span.start,
@@ -360,7 +286,7 @@ impl<'a> Evaluation<'a, '_> {
         slot: usize,
         machine: &'a Machine,
         state: &MachineState,
-        step: Duration,
+        span: Span,
         allow_immediate: bool,
     ) -> Result<Option<(Duration, &'a Transition)>, EvalError> {
         let mut earliest = None;
@@ -400,29 +326,32 @@ impl<'a> Evaluation<'a, '_> {
                     let period = match duration {
                         Some(duration) => duration,
                         None => {
-                            let resolved =
-                                if let Some(binding) = self.slot_sync_group(state_node).cloned() {
-                                    if let Some(plan) =
-                                        self.scratch.sync_group_plans.get(&binding.group)
-                                    {
-                                        Some(plan.period)
-                                    } else {
-                                        self.cycle_duration(state_node)?
-                                    }
-                                } else {
-                                    self.cycle_duration(state_node)?
-                                };
+                            let prior = self
+                                .slot_sync_group(state_node)
+                                .filter(|b| b.role == crate::graph::SyncGroupRole::Follower)
+                                .and_then(|b| self.scratch.sync_groups.get(&b.group))
+                                .map(|s| s.leader_period)
+                                .filter(|p| !p.is_zero());
+                            let resolved = if prior.is_some() {
+                                prior
+                            } else {
+                                self.cycle_duration(state_node)?
+                            };
                             *duration.insert(resolved)
                         }
                     };
                     let Some(period) = period else { continue };
                     let time = f64::from(time);
                     if phase_clock {
-                        let Ok(delay) = Duration::try_from_secs_f64(
-                            period.as_secs_f64() * (time - state.cycles),
-                        ) else {
-                            continue;
+                        let left = time - state.cycles;
+                        let delay = match self
+                            .slot_sync_group(state_node)
+                            .and_then(|b| self.scratch.sync_group_plans.get(&b.group))
+                        {
+                            Some(plan) => plan.exit_delay(span, left, period),
+                            None => Duration::try_from_secs_f64(period.as_secs_f64() * left).ok(),
                         };
+                        let Some(delay) = delay else { continue };
                         delay.max(Duration::from_nanos(1))
                     } else {
                         let Ok(exit) = Duration::try_from_secs_f64(period.as_secs_f64() * time)
@@ -435,7 +364,7 @@ impl<'a> Evaluation<'a, '_> {
                 _ if allow_immediate => Duration::ZERO,
                 _ => continue,
             };
-            if delay <= step && earliest.is_none_or(|(previous, _)| delay < previous) {
+            if delay <= span.len() && earliest.is_none_or(|(previous, _)| delay < previous) {
                 earliest = Some((delay, rule));
                 if delay.is_zero() {
                     break;

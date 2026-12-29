@@ -83,9 +83,9 @@ pub use events::{
     InputWindowEvent, InputWindowId, KeyboardContext, MouseButton,
 };
 pub use fixed::{
-    FixedActionState, FixedBufferReset, FixedInputOverride, PendingInputLimitExceeded,
-    RecordedActionProgress, RecordedActions, RecordedActionsError, RecordedHeldAction,
-    predict_next_tick_input,
+    FixedActionState, FixedBufferReset, FixedInputOverride, MAX_FIXED_EDGES,
+    MAX_FIXED_HELD_ACTIONS, PendingInputLimitExceeded, RecordedActionProgress, RecordedActions,
+    RecordedActionsError, RecordedHeldAction, predict_next_tick_input,
 };
 pub use gamepad::{GamepadAxis, GamepadButton, GamepadInput, GamepadInputKind, GamepadLayout};
 pub use keys::KeyCode;

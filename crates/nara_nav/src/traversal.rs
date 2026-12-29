@@ -905,24 +905,30 @@ macro_rules! traversal {
                     tag: marker.tag,
                     area: marker.area,
                 };
-                let after_exit = self.distance_after_exit(link.end);
-                if self.target.is_some() {
-                    self.path = None;
-                    self.plan = None;
-                }
-                self.resumed = Some(Box::new($crate::traversal::Resumed {
+                let mut span = $crate::traversal::Resumed {
                     link,
                     launch: start,
                     start,
                     end,
                     bound: true,
                     pending_pose: false,
-                    after_exit,
+                    after_exit: 0.,
                     reverse: marker.reverse,
                     kind: motion.kind,
                     external_pose: None,
                     ready: true,
-                }));
+                };
+                let mut filter = query.filter().clone();
+                filter.area_mask.0 &= self.area_mask.0;
+                if Self::bind_crossing(&mut span, query, &filter) != Ok(true) {
+                    return true;
+                }
+                span.after_exit = self.distance_after_exit(span.link.end);
+                if self.target.is_some() {
+                    self.path = None;
+                    self.plan = None;
+                }
+                self.resumed = Some(Box::new(span));
                 self.controller_owns_pose()
             }
 
@@ -1217,7 +1223,24 @@ macro_rules! traversal {
                     .as_ref()
                     .and_then(|path| path.active_link(self.next))
                     .is_none_or(|marker| {
-                        query.link_motion(marker.id).unwrap_or_default().revision == marker.revision
+                        let Some((start, end)) = self.link_segment() else {
+                            return false;
+                        };
+                        let mut filter = query.filter().clone();
+                        filter.area_mask.0 &= self.area_mask.0;
+                        let active = $active {
+                            id: marker.id,
+                            start: start.$as_float(),
+                            end: end.$as_float(),
+                            progress: self.committed_progress.unwrap_or(0.),
+                            tag: marker.tag,
+                            area: marker.area,
+                        };
+                        query
+                            .resolve_crossing(&active, true, &filter)
+                            .is_some_and(|binding| binding.allowed)
+                            && query.link_motion(marker.id).unwrap_or_default().revision
+                                == marker.revision
                             && query.off_mesh_link_policy(marker.id).is_some_and(|policy| {
                                 policy.permits(self.committed_progress.is_some())
                             })

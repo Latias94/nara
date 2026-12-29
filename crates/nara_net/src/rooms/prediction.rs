@@ -45,11 +45,63 @@ type Prediction<S> = RollbackSession<
     <S as RollbackBackend>::Input,
     SettledHostEffect,
 >;
+/// Mode B admission. Poisoned simulations require a new session.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum PredictionState {
+    Normal,
+    NeedsBaseline,
+    Readmitting,
+    Unrecoverable,
+}
+
+use std::sync::Arc;
+
+/// Tracks connection identity even when independent servers reuse a SessionId.
+pub struct PredictionRoom<D: TransportDriver> {
+    inner: ClientRoom<D>,
+    connection: Arc<()>,
+}
+impl<D: TransportDriver> From<ClientRoom<D>> for PredictionRoom<D> {
+    fn from(inner: ClientRoom<D>) -> Self {
+        Self {
+            inner,
+            connection: Arc::new(()),
+        }
+    }
+}
+impl<D: TransportDriver> std::ops::Deref for PredictionRoom<D> {
+    type Target = ClientRoom<D>;
+    fn deref(&self) -> &Self::Target {
+        &self.inner
+    }
+}
+impl<D: TransportDriver> PredictionRoom<D> {
+    pub fn poll(
+        &mut self,
+        now: Timestamp,
+        budget: PollBudget,
+        events: &mut Vec<ClientRoomEvent>,
+    ) -> PollOutcome {
+        let outcome = self.inner.poll(now, budget, events);
+        if events
+            .iter()
+            .any(|e| matches!(e, ClientRoomEvent::Connected { .. }))
+        {
+            self.connection = Arc::new(());
+        }
+        outcome
+    }
+    pub fn signal_in_game(&mut self) -> Result<(), SendError> {
+        self.inner.signal_in_game()
+    }
+}
+
 pub struct AuthorityClientHost<S: AuthoritySimulation, D: TransportDriver> {
-    pub room: ClientRoom<D>,
+    pub room: PredictionRoom<D>,
+    connection: Arc<()>,
     admitted: Option<SessionId>,
     session: Option<SessionId>,
-    baseline_required: bool,
+    state: PredictionState,
     default_input: S::Input,
     #[cfg(test)]
     offline: bool,
@@ -87,9 +139,11 @@ impl<S: AuthoritySimulation, D: TransportDriver> AuthorityClientHost<S, D> {
             return Err(invalid(&format!("{e:?}")));
         }
         prediction.set_required_mode_b_scopes(required);
+        let room = PredictionRoom::from(room);
         Ok(Self {
+            connection: room.connection.clone(),
             session: room.session_id(),
-            baseline_required: false,
+            state: PredictionState::Readmitting,
             default_input: default,
             #[cfg(test)]
             offline: false,
@@ -119,14 +173,37 @@ impl<S: AuthoritySimulation, D: TransportDriver> AuthorityClientHost<S, D> {
     ) -> Result<Self, NetError> {
         let mut host = Self::new(room, simulation, cfg, default, required)?;
         host.offline = true;
+        host.state = PredictionState::Normal;
         Ok(host)
+    }
+    /// Replacing a connected room requires a fresh baseline and manifest, even for reused IDs.
+    pub fn replace_room(&mut self, room: ClientRoom<D>) {
+        self.room = room.into();
+    }
+    fn connection_changed(&self) -> bool {
+        self.session != self.room.session_id()
+            || !Arc::ptr_eq(&self.connection, &self.room.connection)
+    }
+    fn prefix_delivered(&self) -> Result<bool, NetError> {
+        let committed = self
+            .prediction
+            .frontier()
+            .committed
+            .map(crate::timeline::settled_to_nara_tick)
+            .transpose()?;
+        Ok(!self.settlement.has_pending()
+            && committed.is_none_or(|t| t == self.settlement.delivered_through()))
     }
     fn sync_session(&mut self) -> Result<SessionId, NetError> {
         let current = self.room.session_id();
-        if current != self.session {
+        if self.connection_changed() {
             if self.session.is_some() {
+                if !self.prefix_delivered()? {
+                    return Err(invalid("settle committed prefix before reconnect"));
+                }
+                self.settlement.reset_session()?;
                 self.admitted = None;
-                self.baseline_required = true;
+                self.state = PredictionState::NeedsBaseline;
                 self.prediction.close(&mut self.simulation);
                 self.prediction =
                     RollbackSession::new(*self.prediction.config(), self.default_input.clone())
@@ -136,20 +213,45 @@ impl<S: AuthoritySimulation, D: TransportDriver> AuthorityClientHost<S, D> {
                 self.tracker = ConfirmationCutTracker::new();
                 self.epochs = ScopeEpochTracker::new();
                 self.quarantine = QuarantineTable::new();
-                self.settlement.reset_session();
             }
+            self.connection = self.room.connection.clone();
             self.session = current;
         }
         current
             .filter(|_| self.room.stage() == PeerStage::InGame)
             .ok_or_else(|| invalid("not in game"))
     }
-    /// After reconnect, replace the previous match's simulation and external
-    /// replica state before confirming a new manifest.
+    pub fn prediction_state(&self) -> PredictionState {
+        if self.connection_changed() && self.session.is_some() {
+            return PredictionState::NeedsBaseline;
+        }
+        if self.state == PredictionState::Normal
+            && (self.prediction.status() == SessionStatus::Poisoned
+                || self.simulation.is_checkpoint_tainted())
+        {
+            return PredictionState::Unrecoverable;
+        }
+        if self.queue.needs_resync() {
+            return PredictionState::NeedsBaseline;
+        }
+        self.state
+    }
+    /// Replace the speculative branch after history loss or reconnect. Preserve the
+    /// same match's irreversible frontier and require a fresh manifest handshake.
     pub fn install_baseline(&mut self, mut simulation: S) -> Result<(), NetError> {
-        self.sync_session()?;
-        if !self.baseline_required {
-            return Err(invalid("unexpected baseline"));
+        #[cfg(test)]
+        let offline = self.offline;
+        #[cfg(not(test))]
+        let offline = false;
+        if !offline {
+            self.sync_session()?;
+        }
+        if self.prediction_state() != PredictionState::NeedsBaseline
+            || simulation.is_checkpoint_tainted()
+            || !self.prefix_delivered()?
+            || simulation.tick()?.get() < self.settlement.delivered_through()
+        {
+            return Err(invalid("unexpected or unsafe baseline"));
         }
         let mut next = RollbackSession::new(*self.prediction.config(), self.default_input.clone())
             .map_err(|_| invalid("baseline config"))?;
@@ -158,27 +260,37 @@ impl<S: AuthoritySimulation, D: TransportDriver> AuthorityClientHost<S, D> {
             return Err(invalid("baseline initialization"));
         }
         next.set_required_mode_b_scopes(&self.scopes.iter().copied().collect::<Vec<_>>());
+        self.prediction.close(&mut self.simulation);
+        self.settlement.invalidate_restore_generation();
+        self.queue = CutQueue::default();
+        self.applied.clear();
+        self.tracker = ConfirmationCutTracker::new();
+        self.epochs = ScopeEpochTracker::new();
+        self.quarantine = QuarantineTable::new();
+        self.admitted = None;
         self.simulation = simulation;
         self.prediction = next;
-        self.baseline_required = false;
+        self.state = if offline {
+            PredictionState::Normal
+        } else {
+            PredictionState::Readmitting
+        };
         Ok(())
     }
     fn require_admission(&mut self) -> Result<(), NetError> {
         #[cfg(test)]
-        if self.offline && !self.queue.resync {
+        if self.offline && self.prediction_state() == PredictionState::Normal {
             return Ok(());
         }
         let session = self.sync_session()?;
-        if self.admitted != Some(session) || self.baseline_required || self.queue.resync {
+        if self.admitted != Some(session) || self.prediction_state() != PredictionState::Normal {
             return Err(invalid("manifest or fresh baseline required"));
         }
         Ok(())
     }
     pub fn simulation(&self) -> Option<&S> {
-        (!self.baseline_required
-            && self.session == self.room.session_id()
-            && self.prediction.status() != SessionStatus::Poisoned
-            && !self.simulation.is_checkpoint_tainted())
+        (self.prediction_state() == PredictionState::Normal
+            && self.session == self.room.session_id())
         .then_some(&self.simulation)
     }
     pub fn prediction(&self) -> &Prediction<S> {
@@ -198,9 +310,11 @@ impl<S: AuthoritySimulation, D: TransportDriver> AuthorityClientHost<S, D> {
             return Ok(false);
         }
         let current = self.prediction.current_frame().get();
-        if c.tick.0 > current.saturating_add(MAX_CUTS as u64)
-            || current.saturating_sub(c.tick.0) > self.prediction.config().snapshot_capacity as u64
-        {
+        if c.tick.0 > current.saturating_add(MAX_CUTS as u64) {
+            return Err(invalid("future cut, retry later"));
+        }
+        if current.saturating_sub(c.tick.0) > self.prediction.config().snapshot_capacity as u64 {
+            self.state = PredictionState::NeedsBaseline;
             return Err(invalid("outside history, resync required"));
         }
         self.queue.insert(c)
@@ -226,6 +340,7 @@ impl<S: AuthoritySimulation, D: TransportDriver> AuthorityClientHost<S, D> {
         self.sync_session()?;
         self.check_manifest(manifest)?;
         self.room
+            .inner
             .send_app_message(Lane::ReliableOrdered, &manifest.encode()?)
             .map_err(|e| NetError::Transport(e.to_string()))
     }
@@ -245,13 +360,17 @@ impl<S: AuthoritySimulation, D: TransportDriver> AuthorityClientHost<S, D> {
         bytes: &[u8],
     ) -> Result<(), NetError> {
         let session = self.sync_session()?;
-        if self.baseline_required {
+        if !matches!(
+            self.prediction_state(),
+            PredictionState::Normal | PredictionState::Readmitting
+        ) {
             return Err(invalid("fresh baseline required"));
         }
         if bytes.starts_with(b"NHM1") {
             self.check_manifest(local)?;
             local.verify_compatible(&crate::schema::HostManifest::decode(bytes)?)?;
             self.admitted = Some(session);
+            self.state = PredictionState::Normal;
         } else {
             if self.admitted != Some(session) {
                 return Err(invalid("manifest not confirmed"));
@@ -260,15 +379,23 @@ impl<S: AuthoritySimulation, D: TransportDriver> AuthorityClientHost<S, D> {
         }
         Ok(())
     }
+    /// While waiting for a baseline, only the retained committed prefix may drain.
     pub fn settle(
         &mut self,
         generation: u64,
         world: impl FnOnce(&mut S) -> Result<&mut nara_ecs::World, NetError>,
-        publish: impl FnOnce(&[SettledHostEffect]) -> Result<(), NetError>,
+        publish: impl FnMut(&[SettledHostEffect]) -> Result<(), NetError>,
     ) -> Result<(), NetError> {
-        self.require_admission()?;
-        if self.simulation().is_none() || self.queue.resync {
-            return Err(invalid("resync before settlement"));
+        if self.prediction_state() == PredictionState::NeedsBaseline {
+            if self.simulation.is_checkpoint_tainted()
+                || self.prediction.status() == SessionStatus::Poisoned
+                || self.prediction.frontier().committed.is_none()
+                || self.prefix_delivered()?
+            {
+                return Err(invalid("no recoverable committed prefix"));
+            }
+        } else {
+            self.require_admission()?;
         }
         let w = world(&mut self.simulation)?;
         self.settlement.reconcile_after_restore(w, generation)?;
@@ -293,6 +420,7 @@ impl<S: AuthoritySimulation, D: TransportDriver> AuthorityClientHost<S, D> {
             .max_unreliable_payload;
         crate::input::validate_input_mtu(bytes.len(), mtu.saturating_sub(12), true)?;
         self.room
+            .inner
             .send_input(tick, bytes)
             .map_err(|e| NetError::Transport(e.to_string()))
     }
@@ -304,7 +432,7 @@ impl<S: AuthoritySimulation, D: TransportDriver> AuthorityClientHost<S, D> {
         let invalidated = self.prediction.drain_invalidated_authoritative_patches();
         for (scope, t) in invalidated {
             if !self.queue.groups.contains_key(&(t, scope)) {
-                self.queue.resync = true;
+                self.state = PredictionState::NeedsBaseline;
                 return Err(invalid("missing patch, resync required"));
             }
         }
@@ -312,7 +440,7 @@ impl<S: AuthoritySimulation, D: TransportDriver> AuthorityClientHost<S, D> {
         for &(entity, _) in self.quarantine.stage_rollback_cancellations(restore) {
             if enable(&mut self.simulation, entity).is_err() {
                 self.quarantine.discard_staged_cancellations();
-                self.queue.resync = true;
+                self.state = PredictionState::NeedsBaseline;
                 return Err(invalid("replica reactivation failed, resync required"));
             }
         }
@@ -334,9 +462,6 @@ impl<S: AuthoritySimulation, D: TransportDriver> AuthorityClientHost<S, D> {
         mut enable: impl FnMut(&mut S, EntityKey) -> Result<(), NetError>,
     ) -> Result<(), NetError> {
         self.require_admission()?;
-        if self.simulation().is_none() || self.queue.resync {
-            return Err(invalid("resync required"));
-        }
         let mut sink = NoopTelemetrySink;
         if let ReconcileOutcome::Replayed { restore_frame, .. } = self
             .prediction
@@ -361,6 +486,12 @@ impl<S: AuthoritySimulation, D: TransportDriver> AuthorityClientHost<S, D> {
                     && !self.applied.contains(&(CompletedTick(tick.0 - 1), scope))
             {
                 continue;
+            }
+            if self.prediction.current_frame().get().saturating_sub(tick.0)
+                > self.prediction.config().snapshot_capacity as u64
+            {
+                self.state = PredictionState::NeedsBaseline;
+                return Err(invalid("queued cut outside history, resync required"));
             }
             let Some(parts) = self
                 .queue

@@ -18,6 +18,8 @@ mod authored_pose;
 mod chain_pose;
 mod material_animation;
 #[cfg(all(feature = "runtime", feature = "skeletal-3d"))]
+mod pose_history;
+#[cfg(all(feature = "runtime", feature = "skeletal-3d"))]
 mod pose_ik;
 #[cfg(all(feature = "runtime", feature = "skeletal-3d"))]
 mod prepose_afterpose;

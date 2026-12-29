@@ -2,7 +2,7 @@
 //! the journal's dynamic slot order even if the next request packs different pages.
 use nara_core::fs::{
     SafeDir, StagedFile,
-    journal::{JournalSpec, JournaledDirCommit, optional_not_found},
+    journal::{JournalOutcome, JournalSpec, JournaledDirCommit, optional_not_found},
 };
 use std::{
     fs,
@@ -110,7 +110,11 @@ fn recover(dir: &mut SafeDir) -> io::Result<()> {
         .iter()
         .map(|(name, backup)| (name.as_str(), backup.as_str()))
         .collect();
-    JournaledDirCommit::new(dir, spec(&slots)).recover()?;
+    if let JournalOutcome::CleanupPending(error) =
+        JournaledDirCommit::new(dir, spec(&slots)).recover_outcome_with(|_, _, e| e)?
+    {
+        return Err(error);
+    }
     // The plan lock spans all staging. A killed writer cannot drop its remaining
     // StagedFiles, so reclaim only sprite temporaries with SafeDir's random suffix.
     for entry in listing {
@@ -297,11 +301,21 @@ fn publish_with(
             }
             // All targets are durable. Recovery recognizes their recorded digests
             // and retries cleanup if finish was interrupted.
-            pending.finish().or_else(|_| journal.recover())
+            pending
+                .finish_outcome_with(|_, _, e| e)
+                .or_else(|_| journal.recover_outcome_with(|_, _, e| e))
         })();
-        if result.is_err() {
-            // Covers failures in begin, directory sync and backup cleanup too.
-            journal.recover()?;
+        match &result {
+            // The next publisher needs this plan to discover every leftover backup.
+            Ok(JournalOutcome::CleanupPending(_)) => continue,
+            Err(_) => {
+                if let JournalOutcome::CleanupPending(error) =
+                    journal.recover_outcome_with(|_, _, e| e)?
+                {
+                    return Err(error);
+                }
+            }
+            Ok(JournalOutcome::Complete) => {}
         }
         marker.remove()?;
         dir.sync_entries()?;
@@ -352,6 +366,26 @@ mod tests {
         fs::write(&file, b"original artwork").unwrap();
         assert!(publish(&[(file.clone(), vec![1])], true, Some(&original), None).is_err());
         assert_eq!(fs::read(file).unwrap(), b"original artwork");
+    }
+
+    #[test]
+    fn durable_sprite_keeps_dynamic_plan_until_backup_cleanup_succeeds() {
+        let tmp = tempfile::tempdir().unwrap();
+        let path = tmp.path();
+        let blocker = path.join(".nara-sprite-0.bak");
+        let file = path.join("new.png");
+        publish_with(&[(file.clone(), vec![42])], true, None, None, |_| {
+            fs::create_dir(&blocker)
+        })
+        .unwrap();
+        assert_eq!(fs::read(&file).unwrap(), [42]);
+        let mut dir = SafeDir::open_root(path).unwrap();
+        assert!(recover(&mut dir).is_err());
+        assert!(path.join(PLAN).exists());
+        fs::remove_dir(&blocker).unwrap();
+        recover(&mut dir).unwrap();
+        assert!(!path.join(PLAN).exists());
+        assert_eq!(fs::read(file).unwrap(), [42]);
     }
 
     #[test]

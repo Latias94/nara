@@ -1,6 +1,12 @@
 //! Deterministic presentation history. Keep this outside simulation checkpoints.
 #![forbid(unsafe_code)]
-use std::collections::BTreeMap;
+use std::{
+    collections::{BTreeMap, BTreeSet},
+    sync::{
+        Arc,
+        atomic::{AtomicU8, Ordering},
+    },
+};
 
 pub const MAX_PRESENTATION_CUES: usize = 16_384;
 
@@ -90,6 +96,46 @@ pub trait PresentationCue: PartialEq + Clone {
     fn key(&self) -> PresentationCueKey;
     fn policy(&self) -> CueConfirmationPolicy;
 }
+/// One physical admission. AwaitingAdmission also covers confirmed-only cues before settlement.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum CueState {
+    AwaitingAdmission,
+    Admitted,
+    Started,
+    Cancelled,
+    RetryableRejected,
+    ExpiredTombstone,
+}
+
+/// A fresh gate per binding, shared with the thread that produces the first sample or frame.
+/// Only the winner of the transition from Admitted may start or cancel the effect.
+#[derive(Debug, Default)]
+pub struct CueStartGate(AtomicU8);
+
+impl CueStartGate {
+    /// Call exactly once immediately before physical output. A lost race forbids output.
+    #[must_use]
+    pub fn try_start(&self) -> bool {
+        self.0
+            .compare_exchange(0, 1, Ordering::AcqRel, Ordering::Acquire)
+            .is_ok()
+    }
+    /// Returns true only when cancellation won before any physical output.
+    #[must_use]
+    pub fn try_cancel(&self) -> bool {
+        self.0
+            .compare_exchange(0, 2, Ordering::AcqRel, Ordering::Acquire)
+            .is_ok()
+    }
+    pub fn state(&self) -> CueState {
+        match self.0.load(Ordering::Acquire) {
+            0 => CueState::Admitted,
+            1 => CueState::Started,
+            _ => CueState::Cancelled,
+        }
+    }
+}
+
 /// Only admission can fail. Corrections never start effects.
 pub trait CuePresenter<P, B> {
     type Error;
@@ -98,6 +144,18 @@ pub trait CuePresenter<P, B> {
     fn unstarted(&self, _binding: &B) -> bool {
         false
     }
+    /// Asynchronous presenters share the binding's gate with the physical producer before
+    /// returning from admit. Synchronous presenters can keep the default.
+    fn start_gate(&self, _binding: &B) -> Option<Arc<CueStartGate>> {
+        None
+    }
+    /// An expired intent leaves a tombstone until retirement or a payload change.
+    /// Other admission errors are returned to the caller and retried in key order.
+    fn expired(&self, _cue: &P, _error: &Self::Error) -> bool {
+        false
+    }
+    /// The gate has already prevented output. Release any additional host state here.
+    fn cancelled_before_start(&mut self, _cue: &P, _binding: &mut B) {}
     fn correct(&mut self, action: CueReconcileAction, cue: &P, binding: Option<&mut B>);
 }
 struct Batch<P> {
@@ -109,13 +167,86 @@ struct Batch<P> {
 }
 struct Entry<P, B> {
     cue: P,
-    // Completed bindings remain tombstones until the payload changes or the tick retires.
     binding: Option<B>,
+    gate: Option<Arc<CueStartGate>>,
+    state: CueState,
     removed: bool,
-    starts: u32,
+    previous_starts: u32,
 }
+
+impl<P, B> Entry<P, B> {
+    fn new(cue: P) -> Self {
+        Self {
+            cue,
+            binding: None,
+            gate: None,
+            state: CueState::AwaitingAdmission,
+            removed: false,
+            previous_starts: 0,
+        }
+    }
+    fn state(&self) -> CueState {
+        self.gate.as_ref().map_or(self.state, |gate| gate.state())
+    }
+    fn starts(&self) -> u32 {
+        self.previous_starts
+            .saturating_add(u32::from(self.state() == CueState::Started))
+    }
+    fn refresh<A: CuePresenter<P, B>>(&mut self, presenter: &A) {
+        if self.gate.is_none()
+            && self.state == CueState::Admitted
+            && self
+                .binding
+                .as_ref()
+                .is_some_and(|b| !presenter.unstarted(b))
+        {
+            self.state = CueState::Started;
+        }
+    }
+    fn cancel<A: CuePresenter<P, B>>(&mut self, presenter: &mut A, action: CueReconcileAction) {
+        self.refresh(presenter);
+        if let Some(gate) = &self.gate
+            && (gate.try_cancel() || gate.state() == CueState::Cancelled)
+        {
+            if let Some(binding) = &mut self.binding {
+                presenter.cancelled_before_start(&self.cue, binding);
+            }
+        } else {
+            presenter.correct(action, &self.cue, self.binding.as_mut());
+        }
+        if self.state() != CueState::Started && self.state != CueState::ExpiredTombstone {
+            self.binding = None;
+            self.gate = None;
+            self.state = CueState::Cancelled;
+        }
+    }
+    fn needs_admission(&self) -> bool {
+        !self.removed && self.binding.is_none() && self.state != CueState::ExpiredTombstone
+    }
+}
+
+impl PresentationCueKey {
+    fn first(tick: u64) -> Self {
+        Self {
+            sim_tick: tick,
+            source: 0,
+            cue: 0,
+        }
+    }
+    fn last(tick: u64) -> Self {
+        Self {
+            sim_tick: tick,
+            source: u128::MAX,
+            cue: u64::MAX,
+        }
+    }
+}
+
 pub struct PresentationCueReconciler<P, B = ()> {
     ledger: PresentationCueLedger<PresentationCueKey, Entry<P, B>>,
+    // The ledger is tick-major. Only speculative admissions still owed need a second index.
+    speculative: BTreeSet<PresentationCueKey>,
+    pending: usize,
     batch: Option<Batch<P>>,
     generation: u64,
     // Host settlement is irreversible even on partial publication.
@@ -126,6 +257,8 @@ impl<P, B> Default for PresentationCueReconciler<P, B> {
     fn default() -> Self {
         Self {
             ledger: Default::default(),
+            speculative: BTreeSet::new(),
+            pending: 0,
             batch: None,
             generation: 0,
             settled: None,
@@ -137,18 +270,17 @@ impl<P: PresentationCue, B> PresentationCueReconciler<P, B> {
     pub fn binding(&self, key: PresentationCueKey) -> Option<&B> {
         self.ledger.entries.get(&key)?.binding.as_ref()
     }
+    pub fn state(&self, key: PresentationCueKey) -> Option<CueState> {
+        self.ledger.entries.get(&key).map(Entry::state)
+    }
     pub fn physical_starts(&self, key: PresentationCueKey) -> u32 {
-        self.ledger.entries.get(&key).map_or(0, |e| e.starts)
+        self.ledger.entries.get(&key).map_or(0, Entry::starts)
     }
     pub fn confirmed_tick(&self) -> Option<u64> {
         self.confirmed
     }
     pub fn pending(&self) -> usize {
-        self.ledger
-            .entries
-            .iter()
-            .filter(|(k, e)| !e.removed && Some(k.sim_tick) > self.confirmed)
-            .count()
+        self.pending
     }
     pub fn discard_replay_batch(&mut self) {
         self.batch = None;
@@ -221,60 +353,58 @@ impl<P: PresentationCue, B> PresentationCueReconciler<P, B> {
             entries.pop_first();
         }
         self.generation = batch.generation;
-        for (key, entry) in &mut *entries {
-            if (batch.first..=batch.end).contains(&key.sim_tick)
-                && !entry.removed
-                && !batch.cues.contains_key(key)
-            {
+        let window = PresentationCueKey::first(batch.first)..=PresentationCueKey::last(batch.end);
+        for (key, entry) in entries.range_mut(window) {
+            if !entry.removed && !batch.cues.contains_key(key) {
+                self.pending -= 1;
+                self.speculative.remove(key);
                 entry.removed = true;
-                let waiting = entry
-                    .binding
-                    .as_ref()
-                    .is_some_and(|b| presenter.unstarted(b));
-                presenter.correct(CancelGraceFade, &entry.cue, entry.binding.as_mut());
-                if waiting {
-                    entry.binding = None;
-                    entry.starts = entry.starts.saturating_sub(1);
-                }
+                entry.cancel(presenter, CancelGraceFade);
             }
         }
         for (key, cue) in batch.cues {
-            if let Some(entry) = entries.get_mut(&key) {
-                if entry.cue != cue {
-                    if entry
-                        .binding
-                        .as_ref()
-                        .is_some_and(|b| presenter.unstarted(b))
-                    {
-                        entry.starts = entry.starts.saturating_sub(1);
-                    }
-                    presenter.correct(ReplacePayload, &entry.cue, entry.binding.as_mut());
-                    entry.binding = None;
-                    entry.cue = cue;
-                } else {
-                    let action = if entry.binding.is_none() {
-                        SuppressDuplicate
-                    } else if entry.removed {
-                        RestoreFromFade
-                    } else {
-                        ReuseExisting
-                    };
-                    presenter.correct(action, &entry.cue, entry.binding.as_mut());
+            use std::collections::btree_map::Entry as Slot;
+            let entry = match entries.entry(key) {
+                Slot::Vacant(slot) => {
+                    self.pending += 1;
+                    slot.insert(Entry::new(cue))
                 }
-                entry.removed = false;
+                Slot::Occupied(slot) => {
+                    let entry = slot.into_mut();
+                    self.pending += usize::from(entry.removed);
+                    if entry.cue != cue {
+                        entry.cancel(presenter, ReplacePayload);
+                        *entry = Entry {
+                            previous_starts: entry.starts(),
+                            ..Entry::new(cue)
+                        };
+                    } else {
+                        entry.refresh(presenter);
+                        let action = if entry.binding.is_none() {
+                            SuppressDuplicate
+                        } else if entry.removed {
+                            RestoreFromFade
+                        } else {
+                            ReuseExisting
+                        };
+                        presenter.correct(action, &entry.cue, entry.binding.as_mut());
+                        entry.removed = false;
+                    }
+                    entry
+                }
+            };
+            if entry.needs_admission() && entry.cue.policy() == CueConfirmationPolicy::Speculative {
+                self.speculative.insert(key);
             } else {
-                entries.insert(
-                    key,
-                    Entry {
-                        cue,
-                        binding: None,
-                        removed: false,
-                        starts: 0,
-                    },
-                );
+                self.speculative.remove(&key);
             }
         }
-        self.publish(None, presenter)
+        while let Some(&key) = self.speculative.first() {
+            let entry = entries.get_mut(&key).expect("indexed speculative cue");
+            Self::publish(entry, AdmitSpeculative, presenter)?;
+            self.speculative.remove(&key);
+        }
+        Ok(())
     }
     /// Successfully published entries survive failures and are skipped on retries.
     pub fn settle_confirmed<A: CuePresenter<P, B>>(
@@ -289,32 +419,46 @@ impl<P: PresentationCue, B> PresentationCueReconciler<P, B> {
             return Err(CueError::InvalidBatch);
         }
         self.settled = self.settled.max(Some(tick));
-        self.publish(Some(tick), presenter)?;
+        let first = self.confirmed.map_or(0, |t| t + 1);
+        let window = PresentationCueKey::first(first)..=PresentationCueKey::last(tick);
+        let mut retired = 0;
+        for (key, entry) in self.ledger.entries.range_mut(window) {
+            if !entry.removed {
+                retired += 1;
+            }
+            entry.refresh(presenter);
+            if entry.needs_admission() {
+                Self::publish(entry, CueReconcileAction::AdmitConfirmed, presenter)?;
+                self.speculative.remove(key);
+            }
+        }
+        self.pending -= retired;
         self.confirmed = Some(tick);
         Ok(())
     }
+
     fn publish<A: CuePresenter<P, B>>(
-        &mut self,
-        through: Option<u64>,
+        entry: &mut Entry<P, B>,
+        action: CueReconcileAction,
         presenter: &mut A,
     ) -> Result<(), CueError<A::Error>> {
-        for (key, entry) in &mut self.ledger.entries {
-            if entry.removed || entry.binding.is_some() {
-                continue;
+        match presenter.admit(action, &entry.cue) {
+            Ok(binding) => {
+                entry.gate = presenter.start_gate(&binding);
+                entry.state = if entry.gate.is_some() || presenter.unstarted(&binding) {
+                    CueState::Admitted
+                } else {
+                    CueState::Started
+                };
+                entry.binding = Some(binding);
             }
-            let action = match through {
-                Some(t) if key.sim_tick <= t => CueReconcileAction::AdmitConfirmed,
-                None if entry.cue.policy() == CueConfirmationPolicy::Speculative => {
-                    CueReconcileAction::AdmitSpeculative
-                }
-                _ => continue,
-            };
-            entry.binding = Some(
-                presenter
-                    .admit(action, &entry.cue)
-                    .map_err(CueError::Publication)?,
-            );
-            entry.starts = entry.starts.saturating_add(1);
+            Err(error) if presenter.expired(&entry.cue, &error) => {
+                entry.state = CueState::ExpiredTombstone;
+            }
+            Err(error) => {
+                entry.state = CueState::RetryableRejected;
+                return Err(CueError::Publication(error));
+            }
         }
         Ok(())
     }

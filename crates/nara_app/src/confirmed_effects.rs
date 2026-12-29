@@ -2,6 +2,16 @@ use std::collections::BTreeMap;
 
 use nara_ecs::Resource;
 
+/// Irreversible settlement in Nara fixed-tick coordinates.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct SettlementBoundary {
+    /// Completed fixed count. Reelback CompletedTick(T) maps to T + 1.
+    /// Gameplay retires records with sim_tick < completed_fixed_tick.
+    pub completed_fixed_tick: u64,
+    /// Host-local restore notification only. Exclude from peer and permanent effect identities.
+    pub restore_generation: u64,
+}
+
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct ConfirmedEffectRecord<K, E> {
     pub key: K,

@@ -12,6 +12,11 @@ fn channel_brain(
     targeted: bool,
     channels: u8,
 ) -> Arc<CompiledBrain<'static>> {
+    policy_brain(&vec![delivery; channels.into()], targeted)
+}
+fn policy_brain(policies: &[ActionDeliveryPolicy], targeted: bool) -> Arc<CompiledBrain<'static>> {
+    let channels = policies.len() as u8;
+    let delivery = policies[0];
     let action = ActionDef {
         id: ActionId(0),
         channel: ChannelId(0),
@@ -50,6 +55,7 @@ fn channel_brain(
                 .map(|i| ActionDef {
                     id: ActionId(i.into()),
                     channel: ChannelId(i),
+                    delivery: policies[i as usize],
                     ..action
                 })
                 .collect(),
@@ -171,6 +177,7 @@ fn abandoned_callback_is_rejected_on_exact_execution_reuse() {
     step(&mut r, 0);
     assert_eq!(r.kernel().committed_slots()[0].key, key);
     assert_ne!(r.callback(key).unwrap(), old);
+    assert!(!r.effects().is_empty());
     let mut inputs = AiInputs::default();
     inputs.feedback.push((old, TaskStatus::Success));
     assert_eq!(
@@ -178,6 +185,8 @@ fn abandoned_callback_is_rejected_on_exact_execution_reuse() {
             .unwrap_err(),
         AiError::StaleCallback
     );
+    assert!(r.effects().is_empty());
+    step(&mut r, 1);
 }
 #[test]
 fn effect_delivery_replay_and_inclusive_settlement() {
@@ -205,12 +214,15 @@ fn effect_delivery_replay_and_inclusive_settlement() {
             r.effects().len(),
             usize::from(policy == ActionDeliveryPolicy::Continuous)
         );
-        assert!(r.settle(Tick(4)).is_empty());
+        assert!(r.settle_and_publish(Tick(4)).unwrap().is_empty());
         assert_eq!(
-            r.settle(Tick(5)).len(),
+            r.settle_and_publish(Tick(5)).unwrap().len(),
             usize::from(policy == ActionDeliveryPolicy::DeferredUntilSettlement)
         );
-        assert!(r.settle(Tick(6)).is_empty());
+        assert_eq!(
+            r.settle_and_publish(Tick(6)).unwrap_err(),
+            AiError::FutureSettlement(Tick(6))
+        );
     }
 }
 #[test]
@@ -284,13 +296,13 @@ fn plugin_admits_and_replays_actual_timeline() {
 }
 #[test]
 fn missing_publication_fails_digest() {
-    use nara_app::{FixedBytes, FixedCheckpoint, FixedDigestError};
+    use nara_app::{FixedBytes, FixedDigestError, FixedResourceCheckpoint};
     let mut w = nara_ecs::World::new();
     let mut rt = simple();
     rt.sync_agents([agent(1)]).unwrap();
     w.insert_resource(rt);
     let mut bytes = FixedBytes::new(&|_| None);
-    AiAgent::encode_shared(&w, &mut bytes);
+    w.resource::<AiRuntime>().encode(&w, &mut bytes);
     assert!(matches!(
         bytes.try_finish(),
         Err(FixedDigestError::Encoding(_))
@@ -343,10 +355,10 @@ fn portable_core_retains_unsettled_effect_and_rejects_corruption() {
     r.sync_agents([agent(3)]).unwrap();
     let digest = step(&mut r, 0);
     let mut s = AiSnapshot::capture(&r).unwrap();
-    assert_eq!(r.settle(Tick(0)).len(), 1);
+    assert_eq!(r.settle_and_publish(Tick(0)).unwrap().len(), 1);
     s.restore(&mut r).unwrap();
     assert_eq!(r.checkpoint().unwrap().digest, digest);
-    assert!(r.settle(Tick(0)).is_empty());
+    assert!(r.settle_and_publish(Tick(0)).unwrap().is_empty());
     // An independent host has not settled the saved edge.
     let mut r = runtime(1, 5, ActionDeliveryPolicy::DeferredUntilSettlement);
     s.restore(&mut r).unwrap();
@@ -354,7 +366,7 @@ fn portable_core_retains_unsettled_effect_and_rejects_corruption() {
     s.payload_words[8] ^= 1;
     assert!(s.restore(&mut r).is_err());
     assert_eq!(r.host_branch_epoch(), 1);
-    assert_eq!(r.settle(Tick(0)).len(), 1);
+    assert_eq!(r.settle_and_publish(Tick(0)).unwrap().len(), 1);
 }
 
 #[cfg(feature = "htn")]
@@ -972,18 +984,21 @@ fn settled_edges_do_not_reappear_through_later_anchors() {
     step(&mut r, 6);
     let second = r.checkpoint().unwrap();
     step(&mut r, 7);
-    let effects = r.settle(Tick(5));
+    let effects = r.settle_and_publish(Tick(5)).unwrap();
     assert_eq!(effects.len(), 1);
     assert_eq!(effects[0].slot.key.agent, AgentId(1));
     r.restore(&second).unwrap();
-    assert_eq!(r.capture().unwrap().digest(), second.digest());
-    assert!(r.settle(Tick(4)).is_empty());
-    assert!(r.settle(Tick(5)).is_empty());
-    let later = r.settle(Tick(6));
+    assert_eq!(
+        r.capture().unwrap().snapshot_digest(),
+        second.snapshot_digest()
+    );
+    assert!(r.settle_and_publish(Tick(4)).unwrap().is_empty());
+    assert!(r.settle_and_publish(Tick(5)).unwrap().is_empty());
+    let later = r.settle_and_publish(Tick(6)).unwrap();
     assert_eq!(later.len(), 1);
     assert_eq!(later[0].slot.key.agent, AgentId(2));
     r.restore(&first).unwrap();
-    assert!(r.settle(Tick(6)).is_empty());
+    assert!(r.settle_and_publish(Tick(6)).unwrap().is_empty());
 }
 
 #[test]
@@ -1089,7 +1104,7 @@ fn full_ledger_skips_only_new_edges_until_settlement_frees_space() {
     );
     r.restore(&anchor).unwrap();
     assert_eq!(r.ledger_pressure_events(), 1);
-    assert!(r.settle(Tick(5)).is_empty());
+    assert!(r.settle_and_publish(Tick(5)).unwrap().is_empty());
     step(&mut r, 6);
     assert_eq!(r.effects().len(), 1);
     assert_eq!(r.effects()[0].slot.key.agent, AgentId(2));
@@ -1122,7 +1137,7 @@ fn callbacks_are_instance_local_but_digests_are_portable() {
 
 #[test]
 fn fixed_capture_fails_immediately_for_unpublished_and_faulted_runtime() {
-    use nara_app::{App, FixedCheckpoint, FixedCheckpointError};
+    use nara_app::{App, FixedCheckpointError, FixedResourceCheckpoint};
     let mut app = App::new();
     app.add_plugin(AiPlugin).unwrap();
     app.world_mut().unwrap().spawn(agent(1));
@@ -1135,8 +1150,8 @@ fn fixed_capture_fails_immediately_for_unpublished_and_faulted_runtime() {
         app.world_mut().unwrap().insert_resource(rt);
         assert!(matches!(
             app.capture_fixed_timeline(),
-            Err(FixedCheckpointError::CaptureFailed {
-                component: AiAgent::KEY,
+            Err(FixedCheckpointError::ResourceCaptureFailed {
+                resource: AiRuntime::KEY,
                 ..
             })
         ));
@@ -1159,7 +1174,7 @@ fn fixed_restore_rejects_incompatible_runtime_before_writing_time() {
     let check = |app: &mut App| {
         assert!(matches!(
             app.restore_fixed_timeline(&anchor),
-            Err(FixedCheckpointError::ComponentRestoreMismatch { .. })
+            Err(FixedCheckpointError::ResourceRestoreMismatch { .. })
         ));
         assert_eq!(*app.world().resource::<FixedTime>(), time);
         assert!(!app.rollback_admission().world_tainted);
@@ -1200,7 +1215,7 @@ fn fixed_fault_stops_gameplay_and_clears_projections() {
     app.step_fixed(dt).unwrap();
     let rt = app.world().resource::<AiRuntime>();
     assert_eq!(rt.effects().len(), 1);
-    let digest = rt.checkpoint().unwrap().digest();
+    let digest = rt.checkpoint().unwrap().snapshot_digest();
     app.world_mut().unwrap().spawn(agent(1));
     #[cfg(feature = "debug-draw")]
     {
@@ -1367,6 +1382,9 @@ fn stage_capacity_failure_does_not_consume_enter_edge() {
         )]
     ));
     drop(extra);
+    assert!(r.capture().is_err());
+    assert!(r.settle_and_publish(Tick(1)).is_err());
+    assert!(r.effects().is_empty());
     r.restore(&clean).unwrap();
     step(&mut r, 1);
     assert_eq!(r.effects().len(), 1);
@@ -1393,8 +1411,8 @@ fn recycle_error_retains_every_slot_and_rebinding_is_rejected() {
     r.drain_retired().unwrap();
     let a = r.capture().unwrap();
     let b = r.capture().unwrap();
-    assert_eq!(a.digest(), current.digest());
-    assert_eq!(b.digest(), current.digest());
+    assert_eq!(a.snapshot_digest(), current.snapshot_digest());
+    assert_eq!(b.snapshot_digest(), current.snapshot_digest());
     assert!(matches!(r.capture(), Err(AiError::SnapshotPoolExhausted)));
 }
 
@@ -1589,7 +1607,7 @@ fn settlement_cannot_consume_future_effects() {
     assert_eq!(r.settle_and_publish(Tick(2)).unwrap().len(), 2);
     r.restore(&old).unwrap();
     assert!(r.settle_and_publish(Tick(2)).unwrap().is_empty());
-    assert!(r.delivery.deferred.is_empty());
+    assert_eq!(r.delivery.deferred.len(), 0);
 }
 #[test]
 fn failed_settlement_retries_and_reconciles_restored_prefix() {
@@ -1802,4 +1820,188 @@ fn planar_bridge_recovers_an_evicted_cursor_and_revokes_admission() {
             Some(1)
         );
     }
+}
+
+#[test]
+fn direct_transition_failure_revokes_ready_and_capture_until_restore() {
+    let mut rt = simple();
+    rt.sync_agents([agent(1)]).unwrap();
+    step(&mut rt, 1);
+    let clean = rt.checkpoint().unwrap();
+    assert!(!rt.effects().is_empty());
+    rt.pool.fail_capture = true;
+    assert!(
+        rt.step(Tick(2), &AiReadView::default(), &mut AiInputs::default())
+            .is_err()
+    );
+    assert!(rt.effects().is_empty());
+    assert!(rt.capture().is_err());
+    assert!(rt.settle_and_publish(Tick(2)).is_err());
+    rt.restore(&clean).unwrap();
+    step(&mut rt, 2);
+    assert_eq!(rt.effects().len(), 1);
+}
+
+#[test]
+fn deferred_anchors_share_history_and_prune_by_tick() {
+    let mut rt = runtime(1, 8, ActionDeliveryPolicy::DeferredUntilSettlement);
+    rt.sync_agents([agent(1)]).unwrap();
+    step(&mut rt, 1);
+    let mut edge = *rt.delivery.deferred.iter().next().unwrap();
+    let mut pins = Vec::new();
+    for tick in 2..=1024 {
+        edge.tick = Tick(tick);
+        let lease = rt.capture_with_edges(&[edge]).unwrap();
+        if [8, 64, 256, 1024].contains(&tick) {
+            pins.push(lease);
+        }
+    }
+    let digest = pins[0].simulation_digest();
+    assert_eq!(
+        rt.reserve_delivery(AiRuntime::MAX_DEFERRED_EFFECTS),
+        Err(AiError::DeferredCapacity)
+    );
+    for (lease, count) in pins.iter().zip([8, 64, 256, 1024]) {
+        assert_eq!(lease.simulation_digest(), digest);
+        lease.verify_snapshot_digest().unwrap();
+        let mut queue = lease.slot.as_ref().unwrap().host.deferred.clone();
+        assert_eq!(queue.len(), count);
+        let removed = queue.drain(Tick(count as u64 / 2));
+        assert_eq!(removed.len(), count / 2);
+        assert_eq!(queue.len(), count / 2);
+        let mut rebuilt = checkpoint::Deferred::default();
+        for e in queue.iter() {
+            rebuilt.append(&[*e]).unwrap();
+        }
+        assert_eq!(queue.digest(), rebuilt.digest());
+    }
+}
+
+#[test]
+fn empty_ai_world_round_trips_and_hashes_resource_presence() {
+    use nara_app::{App, FixedBytes};
+    let digest = |app: &App| {
+        let mut out = FixedBytes::new(&|_| None);
+        app.encode_fixed_checkpoints(&[], &mut out);
+        out.try_finish().unwrap()
+    };
+    let mut app = App::new();
+    app.add_plugin(AiPlugin).unwrap();
+    let empty = app.capture_fixed_timeline().unwrap();
+    let before = digest(&app);
+    app.restore_fixed_timeline(&empty).unwrap();
+    app.insert_resource(simple()).unwrap();
+    let present = app.capture_fixed_timeline().unwrap();
+    assert_ne!(before, digest(&app));
+    app.restore_fixed_timeline(&empty).unwrap();
+    assert!(!app.world().contains_resource::<AiRuntime>());
+    assert_eq!(before, digest(&app));
+    assert!(app.restore_fixed_timeline(&present).is_err());
+    assert!(!app.rollback_admission().world_tainted);
+}
+
+fn limited(policies: &[ActionDeliveryPolicy], limit: usize) -> Result<AiRuntime, AiError> {
+    let brain = policy_brain(policies, false);
+    let cfg = KernelConfig::for_brain(&brain, 1, 8);
+    AiRuntime::with_deferred_limit(brain, cfg, 1, 8, limit)
+}
+#[test]
+fn only_channels_with_deferred_enters_reserve_tail_capacity() {
+    use ActionDeliveryPolicy::{Continuous, DeferredUntilSettlement as Deferred};
+    let mut continuous = limited(&[Continuous, Continuous], 0).unwrap();
+    continuous.sync_agents([agent(1)]).unwrap();
+    step(&mut continuous, 1);
+    assert_eq!(continuous.effects().len(), 2);
+    assert!(matches!(
+        limited(&[Deferred, Deferred], 1),
+        Err(AiError::InvalidConfiguration)
+    ));
+    let mut rt = limited(&[Continuous, Deferred], 1).unwrap();
+    rt.sync_agents([agent(1)]).unwrap();
+    step(&mut rt, 1);
+    assert_eq!(rt.effects().len(), 1);
+    assert_eq!(rt.pending_deferred_effects(), 1);
+    assert_eq!(
+        rt.step(Tick(2), &AiReadView::default(), &mut AiInputs::default())
+            .unwrap_err(),
+        AiError::DeferredCapacity
+    );
+    assert!(rt.effects().is_empty());
+    assert!(rt.fault().is_none());
+    rt.settle_and_publish(Tick(1)).unwrap();
+    step(&mut rt, 2);
+}
+#[test]
+fn pool_preflight_failure_clears_previous_effects_and_is_retryable() {
+    let mut rt = runtime(1, 2, ActionDeliveryPolicy::Continuous);
+    let pin = rt.checkpoint().unwrap();
+    rt.sync_agents([agent(1)]).unwrap();
+    step(&mut rt, 1);
+    let current = rt.checkpoint().unwrap();
+    assert!(!rt.effects().is_empty());
+    assert_eq!(
+        rt.step(Tick(2), &AiReadView::default(), &mut AiInputs::default())
+            .unwrap_err(),
+        AiError::SnapshotPoolExhausted
+    );
+    assert!(rt.effects().is_empty());
+    assert!(rt.fault().is_none());
+    drop((pin, current));
+    step(&mut rt, 2);
+}
+#[test]
+fn app_pauses_before_fixed_systems_and_resumes_at_exact_tick_after_settlement() {
+    use nara_app::App;
+    use std::sync::atomic::{AtomicUsize, Ordering};
+    let calls = Arc::new(AtomicUsize::new(0));
+    let counter = calls.clone();
+    let mut app = App::new();
+    app.add_plugin(AiPlugin).unwrap();
+    app.add_systems(nara_app::FixedPreStep, move || {
+        counter.fetch_add(1, Ordering::Relaxed);
+    })
+    .unwrap();
+    app.insert_resource(limited(&[ActionDeliveryPolicy::DeferredUntilSettlement], 1).unwrap())
+        .unwrap();
+    app.world_mut().unwrap().spawn(agent(1));
+    let dt = std::time::Duration::from_millis(16);
+    let first = app
+        .step_fixed_batch(dt, std::num::NonZeroU32::new(2).unwrap())
+        .unwrap();
+    assert_eq!(first.status.fixed_steps, 1);
+    assert!(first.status.simulation_paused);
+    for _ in 0..2 {
+        let blocked = app.step_fixed(dt).unwrap();
+        assert!(blocked.status.simulation_paused);
+        assert_eq!(blocked.status.fixed_steps, 0);
+        assert_eq!(app.capture_fixed_clock().unwrap().time().tick(), 1);
+        assert_eq!(calls.load(Ordering::Relaxed), 1);
+    }
+    assert_eq!(
+        app.world_mut()
+            .unwrap()
+            .resource_mut::<AiRuntime>()
+            .settle_and_publish(Tick(1))
+            .unwrap()
+            .len(),
+        1
+    );
+    assert_eq!(app.step_fixed(dt).unwrap().status.fixed_steps, 1);
+    assert_eq!(app.capture_fixed_clock().unwrap().time().tick(), 2);
+    assert_eq!(calls.load(Ordering::Relaxed), 2);
+}
+#[test]
+fn portable_restore_rejects_checksummed_deferred_tick_beyond_core() {
+    let mut rt = runtime(1, 8, ActionDeliveryPolicy::DeferredUntilSettlement);
+    rt.sync_agents([agent(1)]).unwrap();
+    step(&mut rt, 1);
+    let mut edge = *rt.delivery.deferred.iter().next().unwrap();
+    edge.tick = Tick(5);
+    rt.delivery.deferred = Default::default();
+    rt.delivery.deferred.append(&[edge]).unwrap();
+    let bad = AiSnapshot::capture(&rt).unwrap();
+    let mut target = runtime(1, 8, ActionDeliveryPolicy::DeferredUntilSettlement);
+    let before = target.checkpoint().unwrap();
+    assert_eq!(bad.restore(&mut target), Err(AiError::InvalidSnapshot));
+    assert!(Arc::ptr_eq(&before, &target.checkpoint().unwrap()));
 }

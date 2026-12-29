@@ -120,6 +120,44 @@ impl<C, S> GraphData<C, S> {
         space: impl Fn(Vec<Vec2>) -> Result<S, AnimationGraphError>,
         point_count: impl Fn(&S) -> usize,
     ) -> Result<Self, AnimationGraphError> {
+        // Bound recursion before any fallible compilation (including parameter lookup).
+        // Drain rejected trees by value so dropping the unvisited tail cannot overflow.
+        let mut stack = vec![(&root, 1usize)];
+        let mut count = 0;
+        while let Some((node, depth)) = stack.pop() {
+            count += 1;
+            if depth > MAX_DEPTH || count > MAX_NODES {
+                let mut pending = vec![root];
+                while let Some(node) = pending.pop() {
+                    match node {
+                        AnimationNode::Clip(_) => {}
+                        AnimationNode::Blend1D(n) => {
+                            pending.extend(n.samples.into_iter().map(|(_, v)| v))
+                        }
+                        AnimationNode::Blend2D(n) => {
+                            pending.extend(n.samples.into_iter().map(|(_, v)| v))
+                        }
+                        AnimationNode::AddLayer(n) => pending.extend([*n.base, *n.layer]),
+                        AnimationNode::StateMachine(n) => {
+                            pending.extend(n.states.into_iter().map(|s| s.node))
+                        }
+                    }
+                }
+                return Err(InvalidGraph("node count or nesting depth exceeded"));
+            }
+            let child = |n| (n, depth + 1);
+            match node {
+                AnimationNode::Clip(_) => {}
+                AnimationNode::Blend1D(n) => stack.extend(n.samples.iter().map(|(_, v)| child(v))),
+                AnimationNode::Blend2D(n) => stack.extend(n.samples.iter().map(|(_, v)| child(v))),
+                AnimationNode::AddLayer(n) => {
+                    stack.extend([child(n.base.as_ref()), child(n.layer.as_ref())])
+                }
+                AnimationNode::StateMachine(n) => {
+                    stack.extend(n.states.iter().map(|s| child(&s.node)))
+                }
+            }
+        }
         parameters.sort_unstable_by(|a, b| a.name.cmp(&b.name));
         let mut data = Self {
             parameters,
@@ -255,6 +293,26 @@ impl<C, S> GraphData<C, S> {
                 }
             }
             Node::Machine(machine) => self.validate_machine(machine),
+        }
+    }
+
+    #[cfg(feature = "runtime")]
+    pub(in crate::graph) fn validate_group_slot(
+        &self,
+        slot: usize,
+    ) -> Result<(), AnimationGraphError> {
+        match self.nodes.get(slot).map(|n| &n.kind) {
+            Some(Node::Clip(_)) => Ok(()),
+            Some(Node::Blend1D { children, .. } | Node::Blend2D { children, .. }) => self
+                .validate_sync(children, BlendTimeSync::Phase)
+                .map_err(|_| {
+                    AnimationGraphError::InvalidSyncGroup(
+                        "synchronized blends require direct clip children",
+                    )
+                }),
+            _ => Err(AnimationGraphError::InvalidSyncGroup(
+                "sync groups require a clip or blend space node",
+            )),
         }
     }
 

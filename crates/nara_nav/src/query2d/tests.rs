@@ -56,12 +56,14 @@ fn retained_location_stops_at_a_zero_gap_wall_even_on_the_next_tick() {
     let goal = DVec2::splat(0.25);
     let mut key = Some(nav.location(start, &filter).unwrap().key);
     let departure = key;
-    let (wall, blocked) = nav.constrain_step(start, goal, &filter, &mut key).unwrap();
+    let (wall, blocked) = nav
+        .constrain_step(start, goal, &filter, &mut key, |_, _, _| {})
+        .unwrap();
     assert!(blocked);
     assert_eq!(wall, DVec2::splat(0.5));
     assert_eq!(key, departure);
     assert_eq!(
-        nav.constrain_step(wall, goal, &filter, &mut key),
+        nav.constrain_step(wall, goal, &filter, &mut key, |_, _, _| {}),
         Some((wall, true))
     );
     assert_eq!(key, departure);
@@ -430,4 +432,119 @@ fn planar_reload_preserves_only_explicit_kind_overrides() {
         );
         assert_eq!(fresh.off_mesh_link_revision(id), Some(u64::from(!explicit)));
     }
+}
+
+#[cfg(feature = "rollback")]
+#[test]
+fn same_faces_with_different_unit_rates_have_distinct_checkpoint_digests() {
+    let nav = NavMesh2dQuery::new(Arc::new(floor())).unwrap();
+    let sample = |cost| {
+        let mut filter = NavQueryFilter::default();
+        filter.set_area_cost(crate::NavAreaId(0), cost).unwrap();
+        let path = nav
+            .find_path(Vec2::splat(0.1), Vec2::splat(0.3), &filter)
+            .unwrap();
+        let mut d = nara_input::replay::CanonicalDigest::new("corridor");
+        path.write_digest(Some(&nav), &mut d).unwrap();
+        (path.corridor.surfaces().collect::<Vec<_>>(), d.finish())
+    };
+    let (keys, a) = sample(2.);
+    let (other, b) = sample(3.);
+    assert_eq!(keys, other);
+    assert_ne!(a, b);
+}
+
+#[test]
+fn equal_obstacles_bind_once_each_across_motion_and_a_simultaneous_rebase() {
+    use hodox::identity::{IslandId, TileCoord};
+    let mut q = NavMesh2dQuery::new(Arc::new(floor())).unwrap();
+    let id = IslandId(9);
+    let coord = TileCoord(0, 0);
+    let tile = q.view().tile(coord).unwrap().clone();
+    let pose = |x| hodox::IslandPose2d::new(hodox::verim::DVec2::X * x, 0.).unwrap();
+    q.mount_island(id, pose(2.)).unwrap();
+    q.mount_tile_on_island(id, coord, tile).unwrap();
+    let shape = crate::NavObstacle2d::rectangle(Vec2::splat(0.03125)).with_carve(true);
+    let input = (
+        &shape,
+        nara_core::Affine2::from_translation(Vec2::new(2.375, 0.125)),
+    );
+    q.update_obstacles_on_island(id, [input]);
+    let first = q.runtime.obstacles[0].clone();
+    q.set_island_pose(id, pose(2.25)).unwrap();
+    q.update_obstacles_on_island(id, [input, input]);
+    assert_eq!(q.runtime.obstacles[0], first);
+    assert_ne!(q.runtime.obstacles[1], first);
+    let mut next = q.footprints.clone();
+    next.truncate(1);
+    next[0].center.x -= 10.;
+    q.sync_origin(-DVec2::X * 10.);
+    q.set_ecs_carves(&mut next);
+    assert_eq!(q.runtime.obstacles, [first]);
+    assert!(!q.contains_point(Vec2::new(-7.375, 0.125), q.filter()));
+}
+
+#[test]
+fn avoidance_and_carving_bind_equal_entities_independently_and_drop_retired_decks() {
+    use hodox::{
+        IslandPose2d,
+        identity::{IslandId, TileCoord},
+        verim::DVec2 as H,
+    };
+    use nara_scene::spatial::Transform;
+    let mut app = nara_app::App::new();
+    app.add_plugins((nara_asset::AssetPlugin, crate::Nav2dPlugin))
+        .unwrap();
+    let mut nav = NavMesh2dQuery::new(Arc::new(
+        NavMesh2dAsset::new(
+            vec![Vec2::ZERO, Vec2::X * 8., Vec2::Y * 8.],
+            vec![[0, 1, 2]],
+        )
+        .unwrap(),
+    ))
+    .unwrap();
+    let id = IslandId(7);
+    let coord = TileCoord(0, 0);
+    let tile = nav.view().tile(coord).unwrap().clone();
+    nav.mount_island(id, IslandPose2d::new(H::X * 12., 0.).unwrap())
+        .unwrap();
+    nav.mount_tile_on_island(id, coord, tile).unwrap();
+    app.insert_resource(nav).unwrap();
+    let spawn = |app: &mut nara_app::App| {
+        app.world_mut()
+            .unwrap()
+            .spawn((
+                Transform::from_xy(15., 1.),
+                crate::NavObstacle2d::circle(0.03125)
+                    .with_carve(true)
+                    .on_island(id),
+            ))
+            .id()
+    };
+    let a = spawn(&mut app);
+    let dt = std::time::Duration::from_millis(20);
+    app.step_fixed(dt).unwrap();
+    app.world_mut()
+        .unwrap()
+        .resource_mut::<NavMesh2dQuery>()
+        .set_island_pose(id, IslandPose2d::new(H::X * 13., 0.).unwrap())
+        .unwrap();
+    let b = spawn(&mut app);
+    app.step_fixed(dt).unwrap();
+    let history = app.world().resource::<crate::NavSteeringState2d>();
+    let nav = app.world().resource::<NavMesh2dQuery>();
+    for (e, x) in [(a, 16.), (b, 15.)] {
+        let p = Vec2::new(x, 1.);
+        assert_eq!(history.previous[&e], p);
+        assert!(!nav.contains_point(p, nav.filter()));
+    }
+    app.world_mut().unwrap().despawn(a);
+    app.step_fixed(dt).unwrap();
+    let mut nav = app.world_mut().unwrap().resource_mut::<NavMesh2dQuery>();
+    assert!(nav.contains_point(Vec2::new(16., 1.), nav.filter()));
+    assert!(!nav.contains_point(Vec2::new(15., 1.), nav.filter()));
+    nav.unmount_island(id).unwrap();
+    app.step_fixed(dt).unwrap();
+    let history = app.world().resource::<crate::NavSteeringState2d>();
+    assert!(history.previous.is_empty() && history.attachments.is_empty());
 }

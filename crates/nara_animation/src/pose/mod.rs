@@ -1,12 +1,20 @@
 //! Procedural presentation poses evaluated after animation and spatial propagation.
 //!
 //! All 3D IK, look-at, node constraint, motion warping, hit reaction, and spring bone
-//! solvers delegate to `afterpose 0.3.0`'s deterministic solvers through `afterpose_bridge`.
+//! solvers delegate to `afterpose 0.4.0`'s deterministic solvers.
 
-mod afterpose_bridge;
+mod chain;
+mod fabrik;
+mod hit_reaction;
+mod look_at;
+mod motion_warp;
+mod node_constraint;
 mod order;
 mod socket;
+mod space;
+mod spring;
 mod topology;
+mod two_bone;
 
 use std::collections::{BTreeMap, BTreeSet};
 
@@ -25,10 +33,6 @@ use nara_scene::spatial::{
     propagate_spatial,
 };
 use nara_scene::{WorldOriginRebase, WorldOriginRebaseEvent};
-
-use afterpose_bridge::{
-    fabrik, hit_reaction, look_at, motion_warp, node_constraint, spring, two_bone,
-};
 
 use crate::{
     BoneSocket, FabrikIk3d, HitReaction3d, IkPole3d, LookAtIk3d, MotionWarp3d, NodeConstraint3d,
@@ -286,6 +290,8 @@ struct PoseState {
     rotations: EntityHashMap<SavedRotation>,
     translations: EntityHashMap<SavedTranslation>,
     look_at: BTreeMap<Entity, look_at::ReferencePose>,
+    removed_transforms: RemovedComponentReader<Transform>,
+    removed_two_bone: RemovedComponentReader<TwoBoneIk3d>,
     removed_look_at: RemovedComponentReader<LookAtIk3d>,
     bends: BTreeMap<Entity, two_bone::BendFrame>,
     node_constraint_rests: BTreeMap<Entity, node_constraint::NodeConstraintRest>,
@@ -360,6 +366,57 @@ impl PoseState {
         true
     }
 
+    // Replacement can happen entirely between two frames. Invalidate before
+    // restoring any saved output so a new Transform never inherits the old base.
+    fn invalidate_removed(&mut self, world: &World) {
+        if let Some(events) = world
+            .component_id::<TwoBoneIk3d>()
+            .and_then(|id| world.removed_components().get(id))
+        {
+            if self.removed_two_bone.missed_messages(events) != 0 {
+                self.bends.clear();
+            }
+            for removal in self.removed_two_bone.read(events).cloned() {
+                self.bends.remove(&Entity::from(removal));
+            }
+        }
+        if let Some(events) = world
+            .component_id::<Transform>()
+            .and_then(|id| world.removed_components().get(id))
+        {
+            if self.removed_transforms.missed_messages(events) != 0 {
+                self.bends.clear();
+                self.look_at.clear();
+                self.hit_reactions.clear();
+                self.node_constraint_rests.clear();
+                self.rotations.clear();
+                self.translations.clear();
+            }
+            let removed: nara_ecs::bevy_ecs::entity::EntityHashSet = self
+                .removed_transforms
+                .read(events)
+                .cloned()
+                .map(Entity::from)
+                .collect();
+            if removed.is_empty() {
+                return;
+            }
+            self.rotations.retain(|e, _| !removed.contains(e));
+            self.translations.retain(|e, _| !removed.contains(e));
+            self.bends
+                .retain(|_, b| !b.chain.path.iter().any(|e| removed.contains(e)));
+            self.look_at
+                .retain(|_, r| !r.path.iter().any(|e| removed.contains(e)));
+            self.node_constraint_rests.retain(|_, r| {
+                !r.src_path
+                    .iter()
+                    .chain(&r.dst_path)
+                    .any(|e| removed.contains(e))
+            });
+            self.hit_reactions.retain(|_, r| !r.uses_any(&removed));
+        }
+    }
+
     // Restore only rotations and motion-warped translations still owned by the previous pose
     // pass. Game and animation writes between frames survive cleanly.
     fn restore_rotations(&mut self, world: &mut World) -> bool {
@@ -389,6 +446,7 @@ fn restore_procedural_pose(world: &mut World) {
         .get_resource::<nara_app::FixedRestoreGeneration>()
         .map_or(0, |g| g.get());
     world.resource_scope(|world, mut state: nara_ecs::Mut<PoseState>| {
+        state.invalidate_removed(world);
         if state.sync_restore_generation(restore_gen) {
             return;
         }
@@ -408,6 +466,7 @@ fn capture_references(world: &mut World) {
 
 fn prepare(world: &mut World) -> Result<(), BevyError> {
     world.resource_scope(|world, mut state: nara_ecs::Mut<PoseState>| {
+        state.invalidate_removed(world);
         // Invalidate last frame's socket overrides so unresolved bindings use the ECS hierarchy.
         let mut changed = state.socket_poses.reset(world);
         let mut hidden = std::mem::take(&mut state.hidden_sockets);
@@ -457,6 +516,12 @@ fn refresh_topology(world: &mut World, state: &mut PoseState) -> Result<(), Bevy
         }
         state.topology_statuses = statuses;
         state.operations = operations;
+        let active_bends: BTreeSet<_> = state
+            .operations
+            .iter()
+            .filter_map(|p| matches!(p.operation, order::Operation::TwoBone(_)).then_some(p.entity))
+            .collect();
+        state.bends.retain(|e, _| active_bends.contains(e));
         let active_look_at: BTreeSet<_> = state
             .operations
             .iter()
@@ -542,7 +607,9 @@ fn solve_ik(world: &mut World) -> Result<(), BevyError> {
                         }
                         two_bone::solve(world, &mut state, entity, solver)?
                     }
-                    Operation::TwoBone(_) => {}
+                    Operation::TwoBone(_) => {
+                        state.bends.remove(&entity);
+                    }
                     Operation::Fabrik(solver) if ready => {
                         if solver
                             .target_entity
@@ -1272,3 +1339,7 @@ mod topology_tests {
         );
     }
 }
+
+#[cfg(test)]
+#[path = "../../tests/unit/pose/bounded_topology.rs"]
+mod bounded_topology;

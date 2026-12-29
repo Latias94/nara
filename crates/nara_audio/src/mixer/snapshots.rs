@@ -42,10 +42,12 @@ impl AudioMixer {
         duration: Duration,
     ) -> Result<(), AudioError> {
         crate::mix_asset::check_count("snapshot layers", layers.len(), 4)?;
-        let mut layers = layers.to_vec();
-        layers.sort_by_key(|l| l.priority);
+        let mut indices = [0, 1, 2, 3];
+        let order = &mut indices[..layers.len()];
+        order.sort_unstable_by_key(|&i| (layers[i].priority, i));
         let mut result = AudioMixSnapshot::default();
-        for layer in layers {
+        for &i in order.iter() {
+            let layer = layers[i];
             let w = layer.weight;
             crate::dsp::finite_range("snapshot weight", w, 0.0..=1.0)?;
             let s = asset

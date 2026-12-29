@@ -1213,3 +1213,34 @@ fn simultaneous_parent_and_child_motion_writes_world_destinations_through_a_spac
         "{world_forward:?}"
     );
 }
+
+#[test]
+fn explicit_reprice_consumes_only_new_spatial_corners() {
+    for mesh in [
+        NavMesh3dAsset::new(
+            vec![Vec3::ZERO, Vec3::X * 8., Vec3::Z * 8.],
+            vec![[0, 1, 2]],
+        )
+        .unwrap(),
+        grid(6, 4, |x, y| !(2..4).contains(&x) || y == 3),
+    ] {
+        let mut nav = query(mesh);
+        let start = ground(0.5, 0.5);
+        let end = ground(5.5, 0.5);
+        let path = nav.find_path(start, end, 0.).unwrap();
+        let first = path.points()[1];
+        let mut agent = NavAgent3d::default();
+        agent.follow_path(path);
+        let mut filter = NavQueryFilter::default();
+        filter.set_area_cost(NavAreaId(0), 3.).unwrap();
+        nav.set_filter(filter);
+        let p = agent.advance_with_query(&nav, start, start.distance(first));
+        assert!(p.distance(first) < 1e-5);
+        if first != end {
+            assert!(agent.remaining().len() >= 2);
+        }
+        let actual = agent.advance_with_query(&nav, p, 20.);
+        assert_eq!(actual, end);
+        assert!(agent.remaining().is_empty());
+    }
+}

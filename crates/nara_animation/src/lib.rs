@@ -226,3 +226,16 @@ impl ClockDeltas {
         }
     }
 }
+
+/// Authored UUIDs must be unique for cross-world ordering. Missing or duplicate
+/// identities fall back to the local entity, stable only within that world.
+#[cfg(feature = "runtime")]
+fn animation_order(
+    world: &nara_ecs::World,
+    entity: nara_ecs::Entity,
+) -> (nara_scene_data::EntityOrderKey, nara_ecs::Entity) {
+    (
+        nara_scene_data::EntityOrderKey::new(entity, world.get(entity)),
+        entity,
+    )
+}

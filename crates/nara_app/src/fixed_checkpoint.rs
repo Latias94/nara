@@ -12,7 +12,7 @@ use thiserror::Error;
 use crate::{
     App, AppExitRequests, AppFrameOutcome, AppRunError, FixedClockSnapshot, FixedMessageCleanup,
     FixedMessageCommit, FixedRestore, FixedRestorePhase, FixedTime, FixedTimeError, NextState,
-    PluginError, PluginId, RealTime, RuntimeFault, State, States,
+    PluginError, PluginId, RealTime, RuntimeFault, RuntimeTimeSettings, State, States,
     fixed_hooks::FixedComponentSnapshot, time,
 };
 use nara_ecs::IntoScheduleConfigs;
@@ -30,6 +30,16 @@ pub enum FixedCheckpointError {
     #[error("fixed checkpoint could not capture component {component}: {reason}")]
     CaptureFailed {
         component: &'static str,
+        reason: &'static str,
+    },
+    #[error("fixed checkpoint could not capture resource {resource}: {reason}")]
+    ResourceCaptureFailed {
+        resource: &'static str,
+        reason: &'static str,
+    },
+    #[error("fixed checkpoint could not restore resource {resource}: {reason}")]
+    ResourceRestoreMismatch {
+        resource: &'static str,
         reason: &'static str,
     },
     #[error("fixed checkpoint could not restore component {component} on entity {entity:?}")]
@@ -184,12 +194,20 @@ fn capture_rollback_messages<M: Message + Clone>(world: &World) -> FixedRestore 
     })
 }
 
-/// Same-world checkpoint of the fixed clock, installed fixed states, registered components,
-/// tick-keyed event logs and pending messages. Capture it at a completed fixed boundary.
+// Local playback controls never participate in descriptor coverage or peer digests.
+struct LocalTimeSnapshot {
+    explicit_paused: bool,
+    time_scale: f32,
+}
+
+/// Same-world checkpoint of local playback controls, the fixed clock, installed fixed states,
+/// registered component and resource groups, tick-keyed event logs and pending messages.
+/// Capture it at a completed fixed boundary.
 /// The driver must preserve entity lifetimes and checkpoint any other gameplay state.
 pub struct FixedTimelineSnapshot {
     world: WorldId,
     clock: FixedClockSnapshot,
+    local_time: LocalTimeSnapshot,
     resources: Vec<FixedRestore>,
     components: Vec<FixedComponentSnapshot>,
 }
@@ -356,7 +374,8 @@ impl App {
     /// Evaluates whether the app's plugin contracts and checkpoint registrations admit
     /// honest same-world simulation rollback via bare [`FixedTimelineSnapshot`].
     /// Checkpointable plugins need an explicit binding via
-    /// [Self::register_fixed_checkpoint_for_plugin] for bare timeline restore.
+    /// [Self::register_fixed_checkpoint_for_plugin] or [Self::register_plugin_resource_checkpoint]
+    /// for bare timeline restore.
     pub fn rollback_admission(&self) -> RollbackAdmission {
         let report = self.rollback_compatibility_report();
         let incompatible_plugins: Vec<_> = report.incompatible_plugins().collect();
@@ -392,7 +411,17 @@ impl App {
             .values()
             .map(|descriptor| (descriptor.capture)(&self.world))
             .collect::<Result<Vec<_>, _>>()?;
+        let settings = self.world.get_resource::<RuntimeTimeSettings>().ok_or(
+            FixedCheckpointError::ResourceCaptureFailed {
+                resource: type_name::<RuntimeTimeSettings>(),
+                reason: "missing resource",
+            },
+        )?;
         Ok(FixedTimelineSnapshot {
+            local_time: LocalTimeSnapshot {
+                explicit_paused: settings.explicit_paused(),
+                time_scale: settings.time_scale(),
+            },
             world: self.world.id(),
             clock: self.capture_fixed_clock()?,
             resources: self
@@ -427,6 +456,13 @@ impl App {
         }
         self.check_rollback_message_buffers()?;
         self.capture_fixed_clock()?;
+        let missing_settings = FixedCheckpointError::ResourceRestoreMismatch {
+            resource: type_name::<RuntimeTimeSettings>(),
+            reason: "missing resource",
+        };
+        if !self.world.contains_resource::<RuntimeTimeSettings>() {
+            return Err(missing_settings);
+        }
         for part in &snapshot.components {
             if let Some(entity) = part.first_despawned_owner(&self.world) {
                 return Err(FixedCheckpointError::DespawnedEntity {
@@ -473,6 +509,16 @@ impl App {
                 });
             }
         }
+        // Apply after plugin finalizers so a plugin cannot turn policy pause into user intent.
+        let Some(mut settings) = self.world.get_resource_mut::<RuntimeTimeSettings>() else {
+            self.checkpoint_tainted = true;
+            return Err(missing_settings);
+        };
+        let restored = settings.with_local_controls(
+            snapshot.local_time.explicit_paused,
+            snapshot.local_time.time_scale,
+        );
+        settings.set_if_neq(restored);
         self.world
             .get_resource_or_insert_with(FixedRestoreGeneration::default)
             .bump();
@@ -505,12 +551,24 @@ impl App {
             return Err(FixedTimeError::ZeroStep.into());
         }
         self.start()?;
+        if !self.fixed_tick_admitted() {
+            return self.blocked_fixed_outcome();
+        }
         self.world.insert_resource(FixedSimulation(()));
         let result = self.drive_simulation_ticks(delta, steps);
         self.world.remove_resource::<FixedSimulation>();
         result.map_err(|error| {
             AppRunError::managed_runtime_fault(&self.reporter.record(RuntimeFault::app(error)))
         })
+    }
+
+    pub(super) fn blocked_fixed_outcome(&mut self) -> Result<AppFrameOutcome, AppRunError> {
+        let mut clock = *time::get::<FixedTime>(&self.world)?;
+        let mut status = clock.finish_simulation(time::get::<RealTime>(&self.world)?.frame);
+        status.fixed_steps = 0;
+        status.simulation_paused = true;
+        *time::get_mut::<crate::RuntimeFrameStatus>(&mut self.world)? = status;
+        Ok(AppFrameOutcome { exit: None, status })
     }
 
     fn drive_simulation_ticks(
@@ -526,8 +584,13 @@ impl App {
         #[cfg(feature = "telemetry")]
         crate::RuntimeTelemetry::open_fixed(&mut self.world);
         let host_exit = std::mem::take(&mut *time::get_mut::<AppExitRequests>(&mut self.world)?);
+        let mut blocked = false;
         let result = (|| {
             for _ in 0..steps.get() {
+                if !self.fixed_tick_admitted() {
+                    blocked = true;
+                    break;
+                }
                 self.run_fixed_tick(|world| {
                     fixed.advance_tick(delta);
                     *time::get_mut::<FixedTime>(world)? = fixed;
@@ -546,7 +609,8 @@ impl App {
             .world
             .get_resource_mut::<AppExitRequests>()
             .and_then(|mut resource| std::mem::replace(&mut *resource, host_exit).requested());
-        let status = fixed.finish_simulation(frame);
+        let mut status = fixed.finish_simulation(frame);
+        status.simulation_paused = blocked;
         #[cfg(feature = "telemetry")]
         crate::RuntimeTelemetry::finish(&mut self.world, started_at);
         *time::get_mut::<FixedTime>(&mut self.world)? = fixed;

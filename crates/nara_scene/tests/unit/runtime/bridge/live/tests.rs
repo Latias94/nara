@@ -1596,3 +1596,269 @@ fn mixed_batch_with_non_field_op_marks_journal_incomplete_and_refuses_partial_re
     );
     assert_eq!(f.position(), 9.0);
 }
+
+#[test]
+fn runtime_only_write_only_atomic_journal_deduplicates_fields_and_bounds_bytes() {
+    #[derive(nara_ecs::Component, Schema)]
+    #[schema(crate = "nara_reflect", id = "probe.RuntimeOnly", version = 1)]
+    struct RuntimeOnly {
+        count: u32,
+    }
+    let mut f = Fixture::new(Default::default());
+    let path: ComponentFieldPath = "count".parse().unwrap();
+    f.app
+        .register_runtime_access::<RuntimeOnly>(RuntimeComponentPermissions::write_fields([
+            path.clone()
+        ]))
+        .unwrap();
+    let world = f.app.world_mut().unwrap();
+    let target = f.target;
+    let live = resolve(world, target).unwrap();
+    world.entity_mut(live).insert(RuntimeOnly { count: 0 });
+    let write = |v| FencedWrite {
+        operation: RuntimeOp::WriteField {
+            target,
+            component: ComponentTypeId::new(RuntimeOnly::COMPONENT_ID),
+            path: path.clone(),
+            value: ComponentValue::U64(v),
+        },
+        expected_value: None,
+        expected_field_version: None,
+    };
+    let mut last = None;
+    for i in 1..=10 {
+        let receipt = f.receipt(f.atomic(i, vec![write(2 * i - 1), write(2 * i)]));
+        assert_eq!(receipt.committed_prefix, 2);
+        last = Some(receipt.key);
+    }
+    let world = f.app.world_mut().unwrap();
+    let session = world.resource::<LiveSession>();
+    assert_eq!(session.journal.len(), 10);
+    assert!(session.journal_bytes <= JOURNAL_BYTES);
+    assert_eq!(
+        session.journal_bytes,
+        session.journal.iter().map(|r| r.bytes).sum::<usize>()
+    );
+    let key = last.unwrap();
+    let result = revert_live_bridge_operation(
+        world,
+        f.stamp,
+        true,
+        OperationKey { op_id: 11, ..key },
+        key,
+        Default::default(),
+    )
+    .unwrap();
+    assert_eq!(result.reverted_fields, 1);
+    assert_eq!(world.get::<RuntimeOnly>(live).unwrap().count, 18);
+}
+
+#[test]
+fn confirmation_refusal_precedes_field_and_structural_writes() {
+    let mut f = Fixture::new(Default::default());
+    let target = f.target;
+    let component = ComponentTypeId::new(Transform::COMPONENT_ID);
+    let operations = [
+        f.write(9.0, None).operation,
+        RuntimeOp::RemoveComponent {
+            target,
+            component: component.clone(),
+        },
+        RuntimeOp::InsertComponent {
+            target,
+            component,
+            value: ComponentValue::Null,
+        },
+    ];
+    for operation in operations {
+        let result = execute_operation(
+            f.app.world_mut().unwrap(),
+            Default::default(),
+            operation,
+            &mut ResponseBudget(1024),
+            None,
+            &mut |_| false,
+        );
+        assert!(matches!(
+            result,
+            Err(RuntimeBridgeError::ResponseBudgetExceeded)
+        ));
+        assert_eq!(f.position(), 1.0);
+    }
+}
+
+#[test]
+fn failed_writes_replace_confirmation_reservation_with_exact_error() {
+    use crate::bridge::{RUNTIME_BRIDGE_PROTOCOL_VERSION, RuntimeBatchRequest};
+    let mut f = Fixture::new(Default::default());
+    let target = f.target;
+    let component = ComponentTypeId::new("probe.NotGranted");
+    let world = f.app.world_mut().unwrap();
+    let session = RuntimeBridgeSession::open(world, Default::default()).unwrap();
+    let request = RuntimeBatchRequest {
+        session,
+        protocol_version: RUNTIME_BRIDGE_PROTOCOL_VERSION,
+        expected_revision: None,
+        operations: vec![
+            RuntimeOp::WriteField {
+                target,
+                component: component.clone(),
+                path: "x".parse().unwrap(),
+                value: ComponentValue::Null,
+            },
+            RuntimeOp::InsertComponent {
+                target,
+                component: component.clone(),
+                value: ComponentValue::Null,
+            },
+            RuntimeOp::RemoveComponent { target, component },
+        ],
+    };
+    let input = encode_json(&request).unwrap();
+    let expected = super::super::execute_runtime_batch(world, request);
+    assert_eq!(expected.results.len(), 3);
+    let mut maximum = 512;
+    for result in &expected.results {
+        assert!(matches!(result, RuntimeOpResult::Error(_)));
+        maximum += 1 + encode_json(result).unwrap().len();
+    }
+    let bytes =
+        super::super::execute_json_metered(world, &input, &mut ResponseBudget(8192), None, maximum)
+            .unwrap();
+    assert_eq!(
+        decode_json::<super::super::RuntimeBatchResponse>(&bytes).unwrap(),
+        expected
+    );
+}
+
+#[test]
+fn write_only_revert_uses_native_final_values_for_atomic_and_sequential_prefixes() {
+    for atomic in [false, true] {
+        for overlap in [false, true] {
+            let mut f = Fixture::new(Default::default());
+            let mut caps = RuntimeCapabilities::default();
+            caps.register::<Transform>(RuntimeComponentPermissions::write_fields([
+                "translation".parse().unwrap(),
+                "translation.x".parse().unwrap(),
+            ]))
+            .unwrap();
+            f.app.world_mut().unwrap().insert_resource(caps);
+            let mut ops = vec![f.write(0.1, None)];
+            if overlap {
+                let mut parent = f.write(0., None);
+                if let RuntimeOp::WriteField { path, value, .. } = &mut parent.operation {
+                    *path = "translation".parse().unwrap();
+                    *value = Transform::from_xyz(2., 3., 4.)
+                        .encode_component()
+                        .unwrap()
+                        .read_path(path)
+                        .unwrap();
+                }
+                ops.extend([parent, f.write(5., None)]);
+            }
+            let prefix = ops.len() as u32;
+            let batch = if atomic {
+                f.atomic(1, ops)
+            } else {
+                ops.push(f.write(7., Some(6.)));
+                f.batch(1, Default::default(), ops)
+            };
+            let receipt = f.receipt(batch);
+            assert_eq!(receipt.committed_prefix, prefix);
+            assert_eq!(receipt.failed_op.is_some(), !atomic);
+            let key = receipt.key;
+            let world = f.app.world_mut().unwrap();
+            let entity = resolve(world, f.target).unwrap();
+            assert_eq!(
+                world.get::<Transform>(entity).unwrap().translation.x,
+                if overlap { 5. } else { 0.1 }
+            );
+            let inverse = OperationKey { op_id: 2, ..key };
+            if overlap {
+                world.get_mut::<Transform>(entity).unwrap().translation.y = 10.;
+                assert_eq!(
+                    revert_live_bridge_operation(
+                        world,
+                        f.stamp,
+                        true,
+                        inverse,
+                        key,
+                        Default::default()
+                    ),
+                    Err(FieldRevertError::ValueDrifted)
+                );
+                world.get_mut::<Transform>(entity).unwrap().translation.y = 3.;
+            }
+            revert_live_bridge_operation(world, f.stamp, true, inverse, key, Default::default())
+                .unwrap();
+            assert_eq!(
+                *world.get::<Transform>(entity).unwrap(),
+                Transform::from_xy(1., 20.)
+            );
+        }
+    }
+}
+
+#[test]
+fn write_only_journal_charges_real_inverse_storage_and_reports_unavailable() {
+    #[derive(nara_ecs::Component, Schema)]
+    #[schema(crate = "nara_reflect", id = "probe.Strings", version = 1)]
+    struct Strings {
+        values: Vec<String>,
+    }
+    for (count, size) in [(8, 1), (7, 16 * 1024 * 1024)] {
+        let mut f = Fixture::new(Default::default());
+        let paths: Vec<ComponentFieldPath> = (0..count)
+            .map(|i| format!("values[{i}]").parse().unwrap())
+            .collect();
+        f.app
+            .register_runtime_access::<Strings>(RuntimeComponentPermissions::write_fields(
+                paths.clone(),
+            ))
+            .unwrap();
+        let world = f.app.world_mut().unwrap();
+        let e = resolve(world, f.target).unwrap();
+        world.entity_mut(e).insert(Strings {
+            values: vec!["z".repeat(size); count],
+        });
+        let ops = paths
+            .into_iter()
+            .map(|path| FencedWrite {
+                operation: RuntimeOp::WriteField {
+                    target: f.target,
+                    component: ComponentTypeId::new(Strings::COMPONENT_ID),
+                    path,
+                    value: ComponentValue::String("n".into()),
+                },
+                expected_value: None,
+                expected_field_version: None,
+            })
+            .collect();
+        let receipt = f.receipt(f.atomic(1, ops));
+        assert_eq!(receipt.committed_prefix, count as u32, "{receipt:?}");
+        let key = receipt.key;
+        let world = f.app.world_mut().unwrap();
+        assert!(world.resource::<LiveSession>().journal_bytes <= JOURNAL_BYTES);
+        let result = revert_live_bridge_operation(
+            world,
+            f.stamp,
+            true,
+            OperationKey { op_id: 2, ..key },
+            key,
+            Default::default(),
+        );
+        if size == 1 {
+            assert_eq!(result.unwrap().reverted_fields, 8);
+        } else {
+            assert_eq!(result, Err(FieldRevertError::UndoUnavailable));
+        }
+        assert!(
+            world
+                .get::<Strings>(e)
+                .unwrap()
+                .values
+                .iter()
+                .all(|v| v == if size == 1 { "z" } else { "n" })
+        );
+    }
+}

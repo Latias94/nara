@@ -52,12 +52,14 @@ pub(crate) use tick::{advance_fixed, advance_frame};
 
 const STATE_EVENTS_PER_TICK: usize = 1024;
 const NOTIFY_EVENTS_PER_TICK: usize = 2048;
+const NOTIFY_SCANS_PER_TICK: usize = 65536;
 
 /// Advances an independent instance of a shared animation graph.
 /// On the same entity, this player owns sampling while a property player is suspended.
 #[derive(Component, Clone)]
 #[component(on_discard = discard_player)]
 pub struct AnimationGraphPlayer {
+    presentation: GraphPresentation,
     graph: Handle<AnimationGraph>,
     pub clock: SimClock,
     parameters: BTreeMap<String, AnimParam>,
@@ -73,25 +75,50 @@ pub struct AnimationGraphPlayer {
     active_notify_windows: BTreeMap<NotifyWindowKey, ActiveNotifyWindow>,
     sync_group_bindings: BTreeMap<Vec<String>, SyncGroupBinding>,
     sync_groups: BTreeMap<String, SyncGroupState>,
-    update_cadence: AnimationUpdateCadence,
-    uro_tick: u64,
-    uro_skipped_pose_evals: u64,
-    uro_accumulated_delta: Duration,
-    pending_inertialize_cut: Option<f32>,
-    transition_blend_mode: TransitionBlendMode,
-    inertializer: GraphInertializer,
+    // Single cuts change which clocks advance. Spring tuning is local to the display.
+    single_cut_transitions: bool,
     #[cfg(feature = "skeletal-3d")]
     skeletal_scalars: Vec<f32>,
     playing: bool,
     sampling: bool,
     runtime: Option<Playback>,
     candidate: Option<Candidate>,
-    snapshot: Snapshot,
-    dead_blend: Option<DeadBlend>,
-    hot_reload_blend_duration: Duration,
     bindings: Bindings,
     held_fields: Vec<usize>,
     error: Option<AnimationGraphError>,
+}
+
+/// Camera-dependent history never participates in fixed writes or rollback.
+#[derive(Clone)]
+struct GraphPresentation {
+    transition_halflife: f32,
+    request_halflives: BTreeMap<u64, f32>,
+    update_cadence: AnimationUpdateCadence,
+    uro_tick: u64,
+    uro_skipped_pose_evals: u64,
+    uro_accumulated_delta: Duration,
+    pending_inertialize_cut: Option<f32>,
+    inertializer: GraphInertializer,
+    snapshot: Snapshot,
+    dead_blend: Option<DeadBlend>,
+    hot_reload_blend_duration: Duration,
+}
+impl Default for GraphPresentation {
+    fn default() -> Self {
+        Self {
+            transition_halflife: 0.1,
+            request_halflives: BTreeMap::new(),
+            update_cadence: AnimationUpdateCadence::EVERY_TICK,
+            uro_tick: 0,
+            uro_skipped_pose_evals: 0,
+            uro_accumulated_delta: Duration::ZERO,
+            pending_inertialize_cut: None,
+            inertializer: GraphInertializer::new(),
+            snapshot: Snapshot::new(),
+            dead_blend: None,
+            hot_reload_blend_duration: Duration::from_millis(150),
+        }
+    }
 }
 
 // Removing a graph ends its ownership. A paused graph still owns its pose.
@@ -135,7 +162,6 @@ struct StateRequest {
     id: u64,
     state: String,
     duration: Duration,
-    inertialize_halflife: Option<f32>,
 }
 
 #[derive(Clone, Copy, Debug, Default, PartialEq)]
@@ -369,6 +395,8 @@ pub(crate) type ActiveGraphs = QueryState<Entity, With<AnimationGraphPlayer>>;
 
 #[derive(Default)]
 pub(crate) struct TickScratch {
+    // Only the main scratch owns a planning buffer. Its isolated traversal never nests.
+    sync_scratch: Option<Box<TickScratch>>,
     #[cfg(feature = "authoring")]
     preview_weights: Option<HashMap<usize, [(usize, f64); 3]>>,
     entities: Vec<Entity>,
@@ -387,6 +415,7 @@ pub(crate) struct TickScratch {
     notify_state_events: BinaryHeap<QueuedEvent<AnimNotifyStateEvent>>,
     ordered_notify_state_events: Vec<AnimNotifyStateEvent>,
     notify_event_order: usize,
+    notify_scans: usize,
     inertialize_cut: Option<f32>,
     pending_bindings: Bindings,
     despawned_targets: Vec<Entity>,
@@ -413,6 +442,15 @@ pub(crate) struct TickScratch {
     skeletal_mask_lookup: nara_ecs::bevy_ecs::entity::EntityHashMap<usize>,
     #[cfg(feature = "skeletal-3d")]
     skeletal_mask_weights: Vec<f32>,
+    #[cfg(feature = "skeletal-3d")]
+    skeletal_targets: Vec<(usize, Entity)>,
+    #[cfg(feature = "skeletal-3d")]
+    root_chain: HashSet<Entity>,
+    #[cfg(feature = "skeletal-3d")]
+    display_locals: Vec<afterpose::Transform>,
+    // Single-entry cache for unbound graph clips. Compiled layouts own their rest poses.
+    #[cfg(feature = "skeletal-3d")]
+    identity_rest: Option<(std::sync::Arc<[afterpose::Transform]>, prepose::LocalPose)>,
 }
 
 struct QueuedEvent<T> {
@@ -464,6 +502,10 @@ impl TickScratch {
         }
         self.nodes[subtree.clone()].fill(NodeState::New);
         self.visited_machines[subtree.clone()].fill(false);
+        self.notify_scans += self.active_notify_windows.len();
+        if self.notify_scans > NOTIFY_SCANS_PER_TICK {
+            return;
+        }
         let mut ended = Vec::new();
         self.active_notify_windows.retain(|key, active| {
             if subtree.contains(&key.slot) {
@@ -493,14 +535,8 @@ impl TickScratch {
     pub(super) fn queue_notify_state_event(&mut self, time: Duration, event: AnimNotifyStateEvent) {
         let order = (time, self.notify_event_order);
         if self.notify_state_events.len() == NOTIFY_EVENTS_PER_TICK {
-            if self
-                .notify_state_events
-                .peek()
-                .is_some_and(|last| last.order <= order)
-            {
-                return;
-            }
-            self.notify_state_events.pop();
+            self.notify_event_order = NOTIFY_EVENTS_PER_TICK + 1;
+            return;
         }
         self.notify_event_order += 1;
         self.notify_state_events.push(QueuedEvent { order, event });

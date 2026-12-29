@@ -203,7 +203,7 @@ impl Tween2d {
     }
 
     pub fn restart(&mut self) {
-        self.core.life.restart(self.clock);
+        self.core.life.restart();
         self.core.reset_progress();
     }
 
@@ -215,7 +215,7 @@ impl Tween2d {
 
     /// Stops this run and queues a cancellation for the tween schedule.
     pub fn cancel(&mut self) {
-        self.core.life.cancel(self.clock);
+        self.core.life.cancel();
     }
 }
 
@@ -412,7 +412,7 @@ impl Tween3d {
     }
 
     pub fn restart(&mut self) {
-        self.core.life.restart(self.clock);
+        self.core.life.restart();
         self.core.reset_progress();
     }
 
@@ -424,6 +424,6 @@ impl Tween3d {
 
     /// Stops this run and queues a cancellation for the tween schedule.
     pub fn cancel(&mut self) {
-        self.core.life.cancel(self.clock);
+        self.core.life.cancel();
     }
 }

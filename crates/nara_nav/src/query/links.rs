@@ -6,8 +6,7 @@ use crate::asset::{LinkBudget, LinkKey};
 
 use super::{NavMesh3dAsset, NavQueryError, OffMeshLink3d, OffMeshLinkId, ResolvedLink};
 
-#[derive(Debug, Default)]
-#[cfg_attr(feature = "rollback", derive(Clone))]
+#[derive(Debug, Default, Clone)]
 pub(super) struct OffMeshLinks {
     pub(super) unavailable: std::collections::HashSet<OffMeshLinkId>,
     pub(super) policies: HashMap<OffMeshLinkId, crate::OffMeshLinkPolicy>,

@@ -8,7 +8,9 @@ impl AudioPlayback {
     #[must_use]
     pub fn state(&self) -> PlaybackState {
         if let Some(live) = self.live() {
-            let voice = live.lock().unwrap_or_else(PoisonError::into_inner);
+            let Ok(voice) = lock_voice(&live) else {
+                return PlaybackState::Failed;
+            };
             if voice.routed.was_stolen() && !self.transport.as_ref().is_some_and(|t| t.virtualizes)
             {
                 return PlaybackState::Stopped;
@@ -33,12 +35,9 @@ impl AudioPlayback {
     pub fn is_virtual(&self) -> bool {
         self.transport.as_ref().is_some_and(|t| {
             t.virtualizes
-                && self.live().is_none_or(|v| {
-                    v.lock()
-                        .unwrap_or_else(PoisonError::into_inner)
-                        .routed
-                        .was_stolen()
-                })
+                && self
+                    .live()
+                    .is_none_or(|v| lock_voice(&v).is_ok_and(|voice| voice.routed.was_stolen()))
         })
     }
 
@@ -69,7 +68,7 @@ impl AudioPlayback {
             return Some(track.position);
         }
         self.live()
-            .map(|v| v.lock().unwrap_or_else(PoisonError::into_inner).position())
+            .and_then(|v| lock_voice(&v).ok().map(|voice| voice.position()))
     }
 
     /// Returns the active voice's last submitted linear gain target, including distance, cone,
@@ -96,7 +95,7 @@ impl AudioPlayback {
             return Some(track.settings);
         }
         let live = self.live()?;
-        let voice = live.lock().unwrap_or_else(PoisonError::into_inner);
+        let voice = lock_voice(&live).ok()?;
         (!voice.routed.was_stolen() && voice.routed.handle.state() != KiraPlaybackState::Stopped)
             .then_some(voice.settings)
     }

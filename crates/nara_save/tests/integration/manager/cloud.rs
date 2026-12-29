@@ -1,5 +1,5 @@
 use super::*;
-fn request(expected_revision: Option<SaveRevision>, id: u128) -> ManagedImportRequest {
+pub(super) fn request(expected_revision: Option<SaveRevision>, id: u128) -> ManagedImportRequest {
     ManagedImportRequest {
         expected_revision,
         operation_id: SaveOperationId(id),
@@ -207,4 +207,80 @@ fn recovered_import_refreshes_a_newer_checkpoint_without_replaying() {
     );
     assert_eq!(local.observed_revision(), writer.observed_revision());
     assert_eq!(local.snapshot(), writer.snapshot());
+}
+
+#[test]
+fn explicit_recovery_resubmits_only_the_uncertain_cas() {
+    for race in [false, true] {
+        let backend = MemorySaveBackend::default();
+        let mut local = slot(&backend);
+        let id = SaveOperationId(99);
+        backend
+            .fail_next_commit(MemorySaveFault::Indeterminate)
+            .unwrap();
+        local
+            .try_import_verified(request(local.observed_revision(), id.0))
+            .unwrap();
+        assert!(matches!(
+            local.flush_blocking(),
+            Err(SaveError::Indeterminate { .. })
+        ));
+        assert!(
+            local
+                .retry_indeterminate_import(SaveOperationId(100))
+                .is_err()
+        );
+        if race {
+            slot(&backend)
+                .checkpoint_blocking(Progress::new(9, 2))
+                .unwrap();
+        }
+        local.retry_indeterminate_import(id).unwrap();
+        if race {
+            assert!(matches!(
+                local.flush_blocking(),
+                Err(SaveError::Conflict { .. })
+            ));
+            assert_eq!(slot(&backend).snapshot(), Some(&Progress::new(9, 2)));
+        } else {
+            local.flush_blocking().unwrap();
+            assert_eq!(local.last_receipt().unwrap().operation_id, id);
+            assert_eq!(slot(&backend).snapshot(), Some(&Progress::new(42, 1)));
+        }
+        assert!(!local.has_pending_write());
+    }
+}
+
+#[test]
+fn failed_automatic_refresh_preserves_first_unreported_import_conflict() {
+    let backend = MemorySaveBackend::default();
+    let abort_load = Arc::new(AtomicBool::new(false));
+    let mut local = DesktopSaveSlot::with_store_blocking(
+        config(),
+        SaveStore::with_backend(InspectFault {
+            backend: backend.clone(),
+            blocked: Default::default(),
+            inspections: Default::default(),
+            abort_load: abort_load.clone(),
+        }),
+    );
+    let before = local.observed_revision();
+    slot(&backend)
+        .checkpoint_blocking(Progress::new(8, 9))
+        .unwrap();
+    abort_load.store(true, Ordering::Relaxed);
+    local.try_import_verified(request(before, 92)).unwrap();
+    let deadline = std::time::Instant::now() + Duration::from_secs(5);
+    loop {
+        local.poll(Duration::ZERO);
+        if local.status() == &SaveSlotStatus::Error(SaveError::Aborted.to_string()) {
+            break;
+        }
+        assert!(std::time::Instant::now() < deadline, "{:?}", local.status());
+        std::thread::yield_now();
+    }
+    assert!(matches!(
+        local.flush_blocking(),
+        Err(SaveError::Conflict { .. })
+    ));
 }

@@ -1,4 +1,5 @@
-/// Hard ceilings. A host can select a smaller budget for a session.
+/// Protocol hard caps enforced by simulation and codecs. These are not session settings.
+/// Pending effects share the cumulative 65,536 record budget with all other state.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct GameplayLimits {
     pub max_source_bytes: usize,

@@ -356,9 +356,10 @@ impl TweenCore {
 /// delay ends.
 #[derive(Component)]
 #[component(on_discard = discard_single::<Tween2d>)]
-#[derive(Clone)]
+#[derive(Clone, PartialEq)]
 pub struct Tween2d {
     core: TweenCore,
+    /// Clock for the next run. An allocated run keeps its original clock until restart.
     pub clock: SimClock,
 }
 
@@ -366,9 +367,10 @@ pub struct Tween2d {
 /// unit-quaternion rotation (shortest-arc slerp), scale, or any registered property path.
 #[derive(Component)]
 #[component(on_discard = discard_single::<Tween3d>)]
-#[derive(Clone)]
+#[derive(Clone, PartialEq)]
 pub struct Tween3d {
     core: TweenCore,
+    /// Clock for the next run. An allocated run keeps its original clock until restart.
     pub clock: SimClock,
 }
 
@@ -377,7 +379,13 @@ impl SingleTween for Tween2d {
         &mut self.core
     }
     fn clock(&self) -> SimClock {
-        self.clock
+        self.core.life.clock(self.clock)
+    }
+}
+
+impl Tween3d {
+    pub(crate) fn run_clock(&self) -> SimClock {
+        self.core.life.clock(self.clock)
     }
 }
 
@@ -386,7 +394,7 @@ impl SingleTween for Tween3d {
         &mut self.core
     }
     fn clock(&self) -> SimClock {
-        self.clock
+        self.run_clock()
     }
 }
 
@@ -422,6 +430,7 @@ pub struct TweenSequence {
     paused: bool,
     finished: bool,
     error: Option<PropertyAnimationError>,
+    /// Clock for the next run. An allocated run keeps its original clock until restart.
     pub clock: SimClock,
 }
 

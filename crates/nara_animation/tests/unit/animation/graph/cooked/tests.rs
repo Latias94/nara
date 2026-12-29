@@ -210,7 +210,10 @@ fn npak_graph_requests_exact_clips_and_keeps_playing_on_reload_failure() {
     ));
     app.step_fixed(ms(10)).unwrap();
     assert!(player(&app, entity).error().is_none());
-    assert_eq!(pose(&app, entity).translation.x, 5.0);
+    assert_eq!(pose(&app, entity).translation.x, 2.0);
+    assert!(
+        matches!(player(&app,entity).presented_property(entity,"nara.Transform","translation"),Some(crate::KeyframeValue::Vec3(v)) if v.x==5.0)
+    );
 }
 
 #[cfg(feature = "cook")]

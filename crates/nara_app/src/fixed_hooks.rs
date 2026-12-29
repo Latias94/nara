@@ -1,6 +1,6 @@
 //! Plugin-owned checkpoints for fixed systems whose concrete types cannot be linked by a driver.
 use crate::{App, FixedCheckpointError, PluginId};
-use nara_ecs::{Component, Entity, World, bevy_ecs::component::Mutable};
+use nara_ecs::{Component, Entity, Resource, World, bevy_ecs::component::Mutable};
 use std::{
     any::{TypeId, type_name},
     collections::{BTreeMap, HashMap, btree_map::Entry},
@@ -94,6 +94,31 @@ pub trait FixedCheckpoint: Component<Mutability = Mutable> + Clone {
         })
     }
     fn encode_shared(_world: &World, _out: &mut FixedBytes<'_>) {}
+}
+
+/// Resource-owned simulation state. Capture only reversible state and keep its digest
+/// projection in sync with restore. All groups share one key namespace and phase order.
+pub trait FixedResourceCheckpoint: Resource {
+    const KEY: &'static str;
+    /// Returns true when the resource is a legal optional checkpoint.
+    fn optional() -> bool {
+        false
+    }
+    /// Reset host projections when restoring a snapshot taken without this resource.
+    fn restored_absence(_world: &mut World) {}
+    fn capture(&self, world: &World) -> Result<FixedCapturedResource, FixedCheckpointError>;
+    fn encode(&self, world: &World, out: &mut FixedBytes<'_>);
+    /// Include entity references that need stable simulation ordinals during encoding.
+    fn related(&self, _world: &World, _entities: &mut Vec<Entity>) {}
+}
+
+pub type FixedResourceRestore =
+    Box<dyn Fn(&mut World, FixedRestorePhase) -> Result<(), FixedCheckpointError> + Send + Sync>;
+
+/// A read-only preflight followed by Write, Prune and Finalize across all descriptors.
+pub struct FixedCapturedResource {
+    pub preflight: Option<FixedRestorePreflight>,
+    pub restore: FixedResourceRestore,
 }
 
 /// Process-local identity for one immutable asset revision. Never serialized.
@@ -254,6 +279,12 @@ impl<'a> FixedBytes<'a> {
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, thiserror::Error)]
 pub enum CheckpointRegistrationError {
+    #[error("fixed checkpoint key {key} is registered as {existing:?}, attempted {attempted:?}")]
+    DescriptorKindConflict {
+        key: &'static str,
+        existing: DescriptorKind,
+        attempted: DescriptorKind,
+    },
     #[error("fixed checkpoint key {key} already belongs to {existing:?}, attempted {attempted:?}")]
     KeyConflict {
         key: &'static str,
@@ -277,9 +308,16 @@ pub enum CheckpointRegistrationError {
     },
 }
 
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum DescriptorKind {
+    Component,
+    Resource,
+}
+
 pub(crate) struct FixedCheckpointDescriptor {
     type_id: TypeId,
     key: &'static str,
+    kind: DescriptorKind,
     owner: Option<PluginId>,
     pub(super) capture: fn(&World) -> Result<FixedComponentSnapshot, FixedCheckpointError>,
     entities: fn(&World, &mut Vec<Entity>),
@@ -425,104 +463,13 @@ pub fn capture_fixed_components_with_related<T: FixedCheckpoint>(
         related(world, phase, extra_owners)
     })
 }
-impl App {
-    /// Install a checkpoint owned by `plugin` and attest that it covers the plugin's fixed state.
-    /// The plugin must already be installed; inside a plugin hook, a plugin may only register
-    /// coverage for itself; and a checkpoint key cannot be claimed by two different owners or
-    /// hijacked from an unowned registration.
-    pub fn register_fixed_checkpoint_for_plugin<T: FixedCheckpoint>(
-        &mut self,
-        plugin: PluginId,
-    ) -> Result<&mut Self, CheckpointRegistrationError> {
-        if !self.has_plugin(plugin) {
-            return Err(CheckpointRegistrationError::PluginNotInstalled { plugin });
-        }
-        if let Some(active) = self.active_plugin_hook
-            && active != plugin
-        {
-            return Err(CheckpointRegistrationError::WrongPluginContext {
-                active,
-                attempted: plugin,
-            });
-        }
-        let type_id = TypeId::of::<T>();
-        match self.fixed_checkpoints.entry(T::KEY) {
-            Entry::Occupied(entry) => {
-                let existing = entry.get();
-                if existing.type_id != type_id {
-                    return Err(CheckpointRegistrationError::KeyConflict {
-                        key: T::KEY,
-                        existing: existing.type_id,
-                        attempted: type_id,
-                    });
-                }
-                if existing.owner != Some(plugin) {
-                    return Err(CheckpointRegistrationError::CheckpointOwnerConflict {
-                        key: T::KEY,
-                        existing: existing.owner,
-                        attempted: plugin,
-                    });
-                }
-            }
-            Entry::Vacant(slot) => {
-                slot.insert(FixedCheckpointDescriptor {
-                    type_id,
-                    key: T::KEY,
-                    owner: Some(plugin),
-                    capture: capture::<T>,
-                    entities: |world, out| {
-                        for (e, v) in owners::<T>(world) {
-                            out.push(e);
-                            v.related(world, e, out);
-                        }
-                    },
-                    encode: |world, entities, out| {
-                        for &e in entities {
-                            if let Some(v) =
-                                world.get::<T>(e).filter(|v| v.fixed_in_world(world, e))
-                            {
-                                out.flag(true);
-                                out.entity(e);
-                                v.encode(world, e, out);
-                            }
-                        }
-                        out.flag(false);
-                        T::encode_shared(world, out);
-                    },
-                });
-                self.bump_configuration();
-            }
-        }
-        if self.covered_checkpointable_plugins.insert(plugin) {
-            self.bump_configuration();
-        }
-        Ok(self)
-    }
-
-    /// Install capture, scope and digest hooks together. Repeating the same type is a no-op.
-    /// A key conflict leaves all previously registered hooks intact.
-    pub fn register_fixed_checkpoint<T: FixedCheckpoint>(
-        &mut self,
-    ) -> Result<&mut Self, CheckpointRegistrationError> {
-        let type_id = TypeId::of::<T>();
-        let slot = match self.fixed_checkpoints.entry(T::KEY) {
-            Entry::Occupied(entry) => {
-                let existing = entry.get().type_id;
-                if existing != type_id {
-                    return Err(CheckpointRegistrationError::KeyConflict {
-                        key: T::KEY,
-                        existing,
-                        attempted: type_id,
-                    });
-                }
-                return Ok(self);
-            }
-            Entry::Vacant(slot) => slot,
-        };
-        slot.insert(FixedCheckpointDescriptor {
-            type_id,
+impl FixedCheckpointDescriptor {
+    fn component<T: FixedCheckpoint>(owner: Option<PluginId>) -> Self {
+        FixedCheckpointDescriptor {
+            type_id: TypeId::of::<T>(),
             key: T::KEY,
-            owner: None,
+            kind: DescriptorKind::Component,
+            owner,
             capture: capture::<T>,
             entities: |world, out| {
                 for (e, v) in owners::<T>(world) {
@@ -541,10 +488,175 @@ impl App {
                 out.flag(false);
                 T::encode_shared(world, out);
             },
-        });
-        self.bump_configuration();
+        }
+    }
+
+    fn resource<R: FixedResourceCheckpoint>(owner: Option<PluginId>) -> Self {
+        fn missing<R: FixedResourceCheckpoint>() -> FixedCheckpointError {
+            FixedCheckpointError::ResourceCaptureFailed {
+                resource: R::KEY,
+                reason: "missing resource",
+            }
+        }
+        Self {
+            type_id: TypeId::of::<R>(),
+            key: R::KEY,
+            kind: DescriptorKind::Resource,
+            owner,
+            capture: |world| {
+                let Some(resource) = world.get_resource::<R>() else {
+                    if !R::optional() {
+                        return Err(missing::<R>());
+                    }
+                    return Ok(FixedComponentSnapshot {
+                        component_name: type_name::<R>(),
+                        owners: Vec::new(),
+                        collect_extra: |_, _| Vec::new(),
+                        preflight: None,
+                        restore: Box::new(|world, phase, _| {
+                            if phase == FixedRestorePhase::Write {
+                                world.remove_resource::<R>();
+                                R::restored_absence(world);
+                            }
+                            Ok(())
+                        }),
+                    });
+                };
+                let mut captured = resource.capture(world)?;
+                if R::optional() {
+                    let validate = captured.preflight.take();
+                    captured.preflight = Some(Box::new(move |world| {
+                        if !world.contains_resource::<R>() {
+                            return Err(FixedCheckpointError::ResourceRestoreMismatch {
+                                resource: R::KEY,
+                                reason: "missing resource captured as present",
+                            });
+                        }
+                        validate.as_ref().map_or(Ok(()), |check| check(world))
+                    }));
+                }
+                Ok(FixedComponentSnapshot {
+                    component_name: type_name::<R>(),
+                    owners: Vec::new(),
+                    collect_extra: |_, _| Vec::new(),
+                    preflight: captured.preflight,
+                    restore: Box::new(move |world, phase, _| (captured.restore)(world, phase)),
+                })
+            },
+            entities: |world, entities| {
+                if let Some(resource) = world.get_resource::<R>() {
+                    resource.related(world, entities);
+                }
+            },
+            encode: |world, _, out| {
+                // Preserve the empty owner list framing used by shared component state.
+                out.flag(false);
+                let resource = world.get_resource::<R>();
+                if R::optional() {
+                    out.option(resource, |out, value| value.encode(world, out));
+                } else if let Some(value) = resource {
+                    value.encode(world, out);
+                } else {
+                    out.fail(FixedDigestError::Encoding(Box::new(missing::<R>())));
+                }
+            },
+        }
+    }
+}
+
+impl App {
+    /// Install a checkpoint owned by `plugin` and attest that it covers the plugin's fixed state.
+    /// The plugin must already be installed; inside a plugin hook, a plugin may only register
+    /// coverage for itself; and a checkpoint key cannot be claimed by two different owners or
+    /// hijacked from an unowned registration.
+    pub fn register_fixed_checkpoint_for_plugin<T: FixedCheckpoint>(
+        &mut self,
+        plugin: PluginId,
+    ) -> Result<&mut Self, CheckpointRegistrationError> {
+        self.register_checkpoint(FixedCheckpointDescriptor::component::<T>(Some(plugin)))
+    }
+
+    /// Install capture, scope and digest hooks together. Repeating the same type is a no-op.
+    pub fn register_fixed_checkpoint<T: FixedCheckpoint>(
+        &mut self,
+    ) -> Result<&mut Self, CheckpointRegistrationError> {
+        self.register_checkpoint(FixedCheckpointDescriptor::component::<T>(None))
+    }
+
+    /// Register resource capture and digest hooks without claiming plugin coverage.
+    pub fn register_resource_checkpoint<R: FixedResourceCheckpoint>(
+        &mut self,
+    ) -> Result<&mut Self, CheckpointRegistrationError> {
+        self.register_checkpoint(FixedCheckpointDescriptor::resource::<R>(None))
+    }
+
+    /// Register a resource group and attest that it covers the plugin's fixed state.
+    pub fn register_plugin_resource_checkpoint<R: FixedResourceCheckpoint>(
+        &mut self,
+        plugin: PluginId,
+    ) -> Result<&mut Self, CheckpointRegistrationError> {
+        self.register_checkpoint(FixedCheckpointDescriptor::resource::<R>(Some(plugin)))
+    }
+
+    fn register_checkpoint(
+        &mut self,
+        descriptor: FixedCheckpointDescriptor,
+    ) -> Result<&mut Self, CheckpointRegistrationError> {
+        let owner = descriptor.owner;
+        if let Some(plugin) = owner {
+            if !self.has_plugin(plugin) {
+                return Err(CheckpointRegistrationError::PluginNotInstalled { plugin });
+            }
+            if let Some(active) = self.active_plugin_hook
+                && active != plugin
+            {
+                return Err(CheckpointRegistrationError::WrongPluginContext {
+                    active,
+                    attempted: plugin,
+                });
+            }
+        }
+        let key = descriptor.key;
+        match self.fixed_checkpoints.entry(key) {
+            Entry::Occupied(entry) => {
+                let existing = entry.get();
+                if existing.kind != descriptor.kind {
+                    return Err(CheckpointRegistrationError::DescriptorKindConflict {
+                        key,
+                        existing: existing.kind,
+                        attempted: descriptor.kind,
+                    });
+                }
+                if existing.type_id != descriptor.type_id {
+                    return Err(CheckpointRegistrationError::KeyConflict {
+                        key,
+                        existing: existing.type_id,
+                        attempted: descriptor.type_id,
+                    });
+                }
+                if let Some(plugin) = owner
+                    && existing.owner != owner
+                {
+                    return Err(CheckpointRegistrationError::CheckpointOwnerConflict {
+                        key,
+                        existing: existing.owner,
+                        attempted: plugin,
+                    });
+                }
+            }
+            Entry::Vacant(slot) => {
+                slot.insert(descriptor);
+                self.bump_configuration();
+            }
+        }
+        if let Some(plugin) = owner
+            && self.covered_checkpointable_plugins.insert(plugin)
+        {
+            self.bump_configuration();
+        }
         Ok(self)
     }
+
     pub fn fixed_checkpoint_entities(&self, entities: &mut Vec<Entity>) {
         for hooks in self.fixed_checkpoints.values() {
             (hooks.entities)(&self.world, entities);

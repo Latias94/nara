@@ -630,3 +630,140 @@ fn nsav_v1_inbound_subtree_restoration_never_resurrects_despawned_or_duplicates_
         );
     }
 }
+
+#[test]
+fn t08_nsav_restores_three_levels_and_rolls_back_a_failed_grandchild() {
+    let a = RegionId::new(asset_id(20), [0; 3]);
+    let b = RegionId::new(asset_id(21), [1, 0, 0]);
+    let ids = [1, 2, 3, 4].map(|slot| entity_uuid(20, slot));
+    let placements = ids.map(|id| PersistentPlacementId::new(a, id));
+    // The independent first root proves that a failure in the second record is atomic.
+    let bytes = encode_nscn_v1(
+        &[
+            (ids[0], None),
+            (ids[1], None),
+            (ids[2], Some(1)),
+            (ids[3], Some(2)),
+        ],
+        vec![
+            CookedColumnInput::of::<DoorState>(
+                (0..4).map(|i| (i, &DoorState { open: false })).collect(),
+            ),
+            CookedColumnInput::of::<Transform>((0..4).map(|i| (i, &Transform::IDENTITY)).collect()),
+        ],
+    );
+    let empty = encode_nscn_v1(&[], vec![]);
+    let source = RuntimeAssetSource::from_npak_archive(Arc::new(
+        NpakArchive::from_bytes(
+            encode_npak(&[
+                NpakInput::new(a.scene, NpakEntryKind::Scene, &bytes, NpakCompression::None),
+                NpakInput::new(b.scene, NpakEntryKind::Scene, &empty, NpakCompression::None),
+            ])
+            .unwrap(),
+        )
+        .unwrap(),
+    ));
+    for persistent in [false, true] {
+        let mut app = boot_app(source.clone(), PartitionChunkLedger::new());
+        let mut m = app.world_mut().unwrap().resource_mut::<SceneManager>();
+        let (ia, ib) = (m.load_region_scene(a), m.load_region_scene(b));
+        until(&mut app, |app| {
+            [ia, ib]
+                .into_iter()
+                .all(|i| {
+                    app.world().resource::<SceneManager>().state(i) == Some(&SceneLoadState::Ready)
+                })
+                .then_some(())
+        });
+        let world = app.world_mut().unwrap();
+        for &id in &ids[..2] {
+            let root = world.resource::<SceneManager>().entities(ia).unwrap()[&id];
+            let target = if persistent {
+                MigrationTarget::PersistentWorld
+            } else {
+                MigrationTarget::Scene(ib)
+            };
+            SceneManager::migrate_entity_ownership(world, root, target).unwrap();
+        }
+        for p in placements {
+            world
+                .resource_mut::<PartitionChunkLedger>()
+                .try_record_placement_mutated(p, "open", "true")
+                .unwrap();
+        }
+        for i in [ia, ib] {
+            world.resource_mut::<SceneManager>().despawn_scene(i);
+        }
+        until(&mut app, |app| {
+            [ia, ib]
+                .into_iter()
+                .all(|i| app.world().resource::<SceneManager>().state(i).is_none())
+                .then_some(())
+        });
+        let snapshot = app.world().resource::<PartitionChunkLedger>().snapshot();
+        let saved = SaveStore::<MemorySaveBackend>::encode_snapshot(&snapshot).unwrap();
+        let decoded = decode_typed_snapshot::<PartitionLedgerSnapshot>(&saved).unwrap();
+        let mut app = boot_app(
+            source.clone(),
+            PartitionChunkLedger::try_from_snapshot(decoded).unwrap(),
+        );
+        app.world_mut()
+            .unwrap()
+            .resource_mut::<PartitionEntityStateAppliers>()
+            .register("reject", move |_, _, ctx| {
+                if ctx.placement == placements[3] {
+                    Err("reject grandchild".into())
+                } else {
+                    Ok(())
+                }
+            });
+        for fail in [true, false] {
+            let world = app.world_mut().unwrap();
+            if !fail {
+                world
+                    .resource_mut::<PartitionEntityStateAppliers>()
+                    .unregister("reject");
+            }
+            if persistent {
+                assert_eq!(
+                    SceneManager::spawn_persistent_world_from_ledger(world).is_err(),
+                    fail
+                );
+            } else {
+                let i = world.resource_mut::<SceneManager>().load_region_scene(b);
+                until(&mut app, |app| {
+                    let state = app.world().resource::<SceneManager>().state(i)?;
+                    (state.is_failed() || state.is_ready())
+                        .then(|| assert_eq!(state.is_failed(), fail))
+                });
+            }
+            let world = app.world();
+            let ledger = world.resource::<PartitionChunkLedger>();
+            if fail {
+                assert_eq!(ledger.snapshot(), snapshot);
+            }
+            for (index, p) in placements.into_iter().enumerate() {
+                let live = ledger.live_placement_entity(p);
+                assert_eq!(live.is_none(), fail);
+                assert_eq!(
+                    world
+                        .iter_entities()
+                        .filter(|e| e.get::<EntityIdentity>() == Some(&EntityIdentity(p.entity)))
+                        .count(),
+                    usize::from(!fail)
+                );
+                if let Some(e) = live {
+                    assert!(world.get::<DoorState>(e).unwrap().open);
+                    assert_eq!(
+                        world.get::<ChildOf>(e).map(ChildOf::parent),
+                        if index >= 2 {
+                            ledger.live_placement_entity(placements[index - 1])
+                        } else {
+                            None
+                        }
+                    );
+                }
+            }
+        }
+    }
+}

@@ -450,17 +450,23 @@ pub enum SkeletalLodError {
 /// `prepose::local_to_model_lod` FK and exports GPU skinning matrices without touching ECS transforms.
 #[derive(Clone, Debug)]
 pub struct SkeletalLodFastLane {
+    plan: Arc<LodPlan>,
+    local_transforms: Box<[prepose::Transform]>,
+    local_scratch: LocalPose,
+    model_scratch: Vec<Affine3A>,
+}
+
+#[derive(Debug)]
+struct LodPlan {
     parents: Box<[u16]>,
     rest_transforms: Box<[prepose::Transform]>,
     rest_pose: LocalPose,
     skeleton_hash: u64,
     lod_mask: CompiledLodMask,
+    fk_mask: CompiledLodMask,
     active_flags: Box<[bool]>,
     palette_bones: Box<[u16]>,
     inverse_bind: Box<[Affine3A]>,
-    local_transforms: Box<[prepose::Transform]>,
-    local_scratch: LocalPose,
-    model_scratch: Vec<Affine3A>,
 }
 
 impl SkeletalLodFastLane {
@@ -501,16 +507,22 @@ impl SkeletalLodFastLane {
                 });
             }
         }
+        // Every palette read must be computed, including rest-local descendants
+        // of animated joints. LOD FK leaves unlisted model slots untouched.
+        let fk_mask = CompiledLodMask::compile(parents, palette_bones)?;
         let rest_pose = LocalPose::from_transforms(rest_transforms);
         Ok(Self {
-            parents: parents.into(),
-            rest_transforms: rest_transforms.into(),
-            rest_pose,
-            skeleton_hash,
-            lod_mask,
-            active_flags: active_flags.into(),
-            palette_bones: palette_bones.into(),
-            inverse_bind: inverse_bind.into(),
+            plan: Arc::new(LodPlan {
+                fk_mask,
+                parents: parents.into(),
+                rest_transforms: rest_transforms.into(),
+                rest_pose,
+                skeleton_hash,
+                lod_mask,
+                active_flags: active_flags.into(),
+                palette_bones: palette_bones.into(),
+                inverse_bind: inverse_bind.into(),
+            }),
             local_transforms: rest_transforms.into(),
             // Always pre-allocate scale storage so clips with constant OR animated non-unit
             // scale tracks never fail with `MissingScaleStorage` or reallocate mid-frame.
@@ -569,7 +581,7 @@ impl SkeletalLodFastLane {
     #[inline]
     #[must_use]
     pub fn active_joints(&self) -> &[u16] {
-        self.lod_mask.active_joints()
+        self.plan.lod_mask.active_joints()
     }
 
     /// Samples `clip` at `seconds` into active LOD joints, keeps inactive joints at their rest
@@ -586,19 +598,44 @@ impl SkeletalLodFastLane {
         scale_inheritance: ScaleInheritance,
         out: &mut [Mat4],
     ) -> Result<(), SkeletalLodError> {
-        if out.len() != self.palette_bones.len() {
+        self.evaluate_view(
+            &clip.view(),
+            clip.sample_time(seconds)?,
+            binding,
+            character_root,
+            space_from_world,
+            scale_inheritance,
+            false,
+            out,
+        )
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    pub(crate) fn evaluate_view(
+        &mut self,
+        view: &ClipView<'_>,
+        time: SampleTime,
+        binding: ClipBindingRef<'_>,
+        character_root: Affine3A,
+        space_from_world: Affine3A,
+        scale_inheritance: ScaleInheritance,
+        full: bool,
+        out: &mut [Mat4],
+    ) -> Result<(), SkeletalLodError> {
+        if out.len() != self.plan.palette_bones.len() {
             return Err(SkeletalLodError::OutputLength {
-                expected: self.palette_bones.len(),
+                expected: self.plan.palette_bones.len(),
                 actual: out.len(),
             });
         }
-        let time = clip.sample_time(seconds)?;
-        let view = clip.view();
-        self.local_transforms.copy_from_slice(&self.rest_transforms);
+
+        self.local_transforms
+            .copy_from_slice(&self.plan.rest_transforms);
 
         struct ActiveOnlyWriter<'a> {
             dst: &'a mut [prepose::Transform],
             active: &'a [bool],
+            full: bool,
         }
         impl PoseWriter for ActiveOnlyWriter<'_> {
             #[inline]
@@ -607,57 +644,75 @@ impl SkeletalLodFastLane {
             }
             #[inline]
             fn write_rotation(&mut self, joint: usize, rotation: Quat) {
-                if self.active[joint] {
+                if self.full || self.active[joint] {
                     self.dst[joint].rotation = rotation;
                 }
             }
             #[inline]
             fn write_translation(&mut self, joint: usize, translation: Vec3) {
-                if self.active[joint] {
+                if self.full || self.active[joint] {
                     self.dst[joint].translation = translation;
                 }
             }
             #[inline]
             fn write_scale(&mut self, joint: usize, scale: Vec3) {
-                if self.active[joint] {
+                if self.full || self.active[joint] {
                     self.dst[joint].scale = scale;
                 }
             }
             #[inline]
             fn write_transform(&mut self, joint: usize, transform: prepose::Transform) {
-                if self.active[joint] {
+                if self.full || self.active[joint] {
                     self.dst[joint] = transform;
                 }
             }
         }
 
-        if !self.lod_mask.active_joints().is_empty() {
+        if full || !self.plan.lod_mask.active_joints().is_empty() {
             let mut writer = ActiveOnlyWriter {
                 dst: &mut self.local_transforms,
-                active: &self.active_flags,
+                active: &self.plan.active_flags,
+                full,
             };
-            view.sample_pose_writer(time, binding, Some(self.rest_pose.as_ref()), &mut writer)?;
+            view.sample_pose_writer(
+                time,
+                binding,
+                Some(self.plan.rest_pose.as_ref()),
+                &mut writer,
+            )?;
         }
         self.local_scratch
             .as_mut()
             .copy_from_transforms(&self.local_transforms)
             .expect("local_scratch is pre-allocated with matching length and scale storage");
         let skeleton = SkeletonView {
-            parents: &self.parents,
-            rest_pose: self.rest_pose.as_ref(),
-            skeleton_hash: self.skeleton_hash,
+            parents: &self.plan.parents,
+            rest_pose: self.plan.rest_pose.as_ref(),
+            skeleton_hash: self.plan.skeleton_hash,
         };
-        local_to_model(
-            &skeleton,
-            self.local_scratch.as_ref(),
-            character_root,
-            scale_inheritance,
-            &mut self.model_scratch,
-        )?;
+        if full {
+            local_to_model(
+                &skeleton,
+                self.local_scratch.as_ref(),
+                character_root,
+                scale_inheritance,
+                &mut self.model_scratch,
+            )?;
+        } else {
+            prepose::local_to_model_lod(
+                &skeleton,
+                self.local_scratch.as_ref(),
+                self.plan.fk_mask.active_joints(),
+                character_root,
+                scale_inheritance,
+                &mut self.model_scratch,
+            )?;
+        }
         for (slot, dst) in out.iter_mut().enumerate() {
-            let bone = self.palette_bones[slot] as usize;
-            *dst =
-                Mat4::from(space_from_world * self.model_scratch[bone] * self.inverse_bind[slot]);
+            let bone = self.plan.palette_bones[slot] as usize;
+            *dst = Mat4::from(
+                space_from_world * self.model_scratch[bone] * self.plan.inverse_bind[slot],
+            );
         }
         Ok(())
     }

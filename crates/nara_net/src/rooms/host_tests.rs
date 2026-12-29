@@ -23,6 +23,7 @@ fn config() -> RollbackConfig {
 }
 #[derive(Default)]
 struct Sim {
+    world: nara_ecs::World,
     frame: u64,
     value: u32,
     patches: Vec<u64>,
@@ -340,13 +341,12 @@ fn mode_b_manifest_barrier_and_grid() {
     client.receive_cut(future).unwrap();
     let old = client.room.session_id().unwrap();
     let next = memory();
-    let _other = next.connect_local_client(vec![]);
     let table = wire::SchemaTable::new();
-    client.room = ClientRoom::new(
+    client.replace_room(ClientRoom::new(
         next.connect_local_client(vec![]),
         table.clone(),
         Default::default(),
-    );
+    ));
     let mut room = ServerRoom::new(table, Default::default());
     room.add_driver(Box::new(next));
     for i in 11..30 {
@@ -363,7 +363,8 @@ fn mode_b_manifest_barrier_and_grid() {
             break;
         }
     }
-    assert_ne!(client.room.session_id().unwrap(), old);
+    assert_eq!(client.room.session_id().unwrap(), old);
+    assert_eq!(client.prediction_state(), PredictionState::NeedsBaseline);
     let reply = manifest.encode().unwrap();
     assert!(client.receive_control(&manifest, &reply).is_err());
     assert!(client.advance(1, &predict).is_err());
@@ -495,7 +496,14 @@ fn failed_reactivation_requires_resync() {
         .is_err()
     );
     assert!(h.quarantine.is_quarantined(e));
+    assert_eq!(h.prediction_state(), PredictionState::NeedsBaseline);
+    assert!(h.simulation().is_none());
+    assert!(h.settle(0, |_| panic!(), |_| panic!()).is_err());
     assert!(h.advance(1, &RepeatLastInputPredictor).is_err());
+    h.install_baseline(Sim::default()).unwrap();
+    assert!(h.receive_cut(part(100, 1)).is_err());
+    assert_eq!(h.prediction_state(), PredictionState::Normal);
+    h.advance(1, &RepeatLastInputPredictor).unwrap();
 }
 #[test]
 fn invalid_spawn_and_path_budget() {
@@ -633,4 +641,213 @@ fn invalid_prediction_requires_explicit_arena_resync() {
         ));
         assert!(host.simulation().is_none());
     }
+}
+
+#[test]
+fn mode_b_history_loss_and_queue_overflow_require_baselines() {
+    let server = memory();
+    let room = ClientRoom::new(
+        server.connect_local_client(vec![]),
+        wire::SchemaTable::new(),
+        Default::default(),
+    );
+    let mut h = AuthorityClientHost::offline(
+        room,
+        Sim {
+            frame: 17,
+            ..Default::default()
+        },
+        config(),
+        0,
+        &[ScopeId(1)],
+    )
+    .unwrap();
+    assert!(h.receive_cut(part(1, 1)).unwrap());
+    assert!(h.receive_cut(part(0, 1)).is_err());
+    assert_eq!(h.prediction_state(), PredictionState::NeedsBaseline);
+    assert!(h.simulation().is_none());
+    h.install_baseline(Sim::default()).unwrap();
+    for tick in 0..32 {
+        h.receive_cut(part(tick, 1)).unwrap();
+    }
+    assert!(h.receive_cut(part(32, 1)).is_err());
+    assert_eq!(h.prediction_state(), PredictionState::NeedsBaseline);
+    assert!(h.reconcile(&RepeatLastInputPredictor).is_err());
+}
+
+#[test]
+fn live_arena_sends_one_clear_at_the_delayed_target() {
+    use crate::{input::NaraInputPredictor, rollback::contract_tests::portable_for};
+    use nara_input::{
+        FixedActionState, InputSeatId,
+        replay::{FixedInputReplay, ReplayLog, ReplayObservation},
+    };
+    for delay in [0, 1, 3] {
+        let mut manifest = crate::schema::manifest::fixture();
+        manifest.max_seats = 1;
+        let mut sim = portable_for(manifest.clone());
+        let mut replay = FixedInputReplay::default();
+        let mut log = ReplayLog::default();
+        log.push_tick(
+            1,
+            std::time::Duration::from_millis(16),
+            nara_input::RecordedActions::default(),
+            ReplayObservation::digest_only([0; 32]),
+        )
+        .unwrap();
+        replay
+            .start_playback(log, |_| Ok(ReplayObservation::digest_only([0; 32])))
+            .unwrap();
+        replay.stop(&mut FixedActionState::default());
+        sim.runner_mut()
+            .app_mut()
+            .world_mut()
+            .unwrap()
+            .insert_resource(replay);
+        let mut arena = ArenaHost::new(
+            sim,
+            memory(),
+            NaraInputPredictor,
+            Default::default(),
+            RollbackConfig {
+                player_count: 1,
+                initial_input_delay: delay,
+                max_input_delay: 3,
+                ..config()
+            },
+            manifest,
+            1200,
+        )
+        .unwrap();
+        for frame in 0..=u64::from(delay) + 1 {
+            arena
+                .advance_live(&[InputSeatId::PRIMARY], Timestamp(frame))
+                .unwrap();
+            let fixed = arena
+                .simulation()
+                .unwrap()
+                .runner()
+                .app()
+                .world()
+                .resource::<FixedActionState>();
+            let reset = fixed.buffer_reset();
+            assert!(!reset.all);
+            assert_eq!(
+                reset.seats.contains(&InputSeatId::PRIMARY),
+                frame == u64::from(delay)
+            );
+        }
+    }
+}
+
+#[test]
+fn frozen_prediction_drains_only_committed_effects_before_replacement() {
+    for retry in [false, true] {
+        let server = memory();
+        let room = ClientRoom::new(
+            server.connect_local_client(vec![]),
+            wire::SchemaTable::new(),
+            Default::default(),
+        );
+        let mut host =
+            AuthorityClientHost::offline(room, Sim::default(), config(), 0, &[ScopeId(2)]).unwrap();
+        for _ in 0..2 {
+            host.advance(1, &RepeatLastInputPredictor).unwrap();
+        }
+        host.receive_cut(part(0, 2)).unwrap();
+        host.reconcile(&RepeatLastInputPredictor).unwrap();
+        assert_eq!(
+            host.prediction().frontier().committed,
+            Some(CompletedTick(0))
+        );
+        if retry {
+            assert!(
+                host.settle(
+                    0,
+                    |s| Ok(&mut s.world),
+                    |_| Err(NetError::InvalidConfig("retry"))
+                )
+                .is_err()
+            );
+            assert!(host.settlement.has_pending());
+        }
+        for tick in 1..=33 {
+            if host.receive_cut(part(tick, 2)).is_err() {
+                break;
+            }
+        }
+        assert_eq!(host.prediction_state(), PredictionState::NeedsBaseline);
+        let baseline = || Sim {
+            frame: 1,
+            ..Default::default()
+        };
+        assert!(host.install_baseline(baseline()).is_err());
+        let mut sent = vec![];
+        host.settle(
+            0,
+            |s| Ok(&mut s.world),
+            |effects| {
+                sent.extend(effects.iter().map(|e| e.settled_nara_tick));
+                Ok(())
+            },
+        )
+        .unwrap();
+        assert_eq!(sent, [1]);
+        assert!(!host.settlement.has_pending());
+        host.install_baseline(baseline()).unwrap();
+        assert_eq!(host.settlement.delivered_through(), 1);
+    }
+}
+
+#[test]
+fn baseline_reconciles_even_when_both_worlds_start_at_generation_zero() {
+    use crate::participant::{AuthorityDomain, SettlementHook};
+    struct Count(Arc<AtomicUsize>);
+    impl SettlementHook for Count {
+        fn id(&self) -> &'static str {
+            "count"
+        }
+        fn settle(
+            &self,
+            _: &mut nara_ecs::World,
+            _: u64,
+            _: u64,
+            _: AuthorityDomain,
+        ) -> Result<Vec<SettledHostEffect>, NetError> {
+            Ok(vec![])
+        }
+        fn reconcile_after_restore(&self, _: &mut nara_ecs::World, _: u64) -> Result<(), NetError> {
+            self.0.fetch_add(1, Ordering::Relaxed);
+            Ok(())
+        }
+    }
+    let server = memory();
+    let room = ClientRoom::new(
+        server.connect_local_client(vec![]),
+        wire::SchemaTable::new(),
+        Default::default(),
+    );
+    let mut host = AuthorityClientHost::offline(
+        room,
+        Sim {
+            frame: 17,
+            ..Default::default()
+        },
+        config(),
+        0,
+        &[ScopeId(1)],
+    )
+    .unwrap();
+    let count = Arc::new(AtomicUsize::new(0));
+    host.settlement
+        .register(Box::new(Count(count.clone())))
+        .unwrap();
+    host.settle(0, |s| Ok(&mut s.world), |_| Ok(())).unwrap();
+    let before = count.load(Ordering::Relaxed);
+    assert!(host.receive_cut(part(0, 1)).is_err());
+    host.install_baseline(Sim::default()).unwrap();
+    for _ in 0..2 {
+        host.settle(0, |s| Ok(&mut s.world), |_| Ok(())).unwrap();
+    }
+    assert_eq!(count.load(Ordering::Relaxed), before + 1);
 }

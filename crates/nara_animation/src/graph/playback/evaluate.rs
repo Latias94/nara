@@ -27,7 +27,7 @@ use crate::{
 mod clock;
 mod machine;
 
-use clock::{cycle_length, finite_period};
+use clock::finite_period;
 
 const TRANSITIONS_PER_TICK: usize = 1024;
 const MARKER_EMISSIONS_PER_TICK: usize = 1024;
@@ -52,14 +52,115 @@ pub(super) struct SyncStep {
     pub(super) period: Duration,
 }
 
-#[derive(Clone, Copy, Debug)]
+#[derive(Clone, Copy)]
+struct Participant {
+    span: Span,
+    period: Duration,
+    priority: u8,
+    weight: f64,
+    slot: usize,
+}
+
+#[derive(Clone, Debug, PartialEq)]
+struct ClockInterval {
+    start: Duration,
+    end: Duration,
+    anchor: f64,
+    period: Duration,
+}
+
+impl ClockInterval {
+    fn cycles(&self, time: Duration) -> f64 {
+        self.anchor + (time.min(self.end) - self.start).as_secs_f64() / self.period.as_secs_f64()
+    }
+}
+
+#[derive(Clone, Debug, Default, PartialEq)]
 pub(super) struct SyncGroupPlan {
-    pub(super) base_cycles: f64,
-    pub(super) period: Duration,
-    pub(super) leader_priority: u8,
-    pub(super) leader_weight: f64,
-    pub(super) max_end: Duration,
-    pub(super) touched: bool,
+    intervals: Vec<ClockInterval>,
+    touched_until: Option<Duration>,
+}
+
+impl SyncGroupPlan {
+    fn elect(participants: &[Participant], mut cycles: f64, mut prior: Duration) -> Self {
+        let mut boundaries: Vec<_> = participants
+            .iter()
+            .flat_map(|p| [p.span.start, p.span.end])
+            .collect();
+        boundaries.sort_unstable();
+        boundaries.dedup();
+        let mut plan = Self::default();
+        for (i, &start) in boundaries.iter().enumerate() {
+            let end = boundaries.get(i + 1).copied().unwrap_or(start);
+            let leader = participants
+                .iter()
+                .filter(|p| {
+                    p.span.start <= start
+                        && (start < p.span.end || (start == end && p.span.start == start))
+                })
+                .max_by(|a, b| {
+                    a.priority
+                        .cmp(&b.priority)
+                        .then_with(|| a.weight.total_cmp(&b.weight))
+                        .then_with(|| b.slot.cmp(&a.slot))
+                });
+            let Some(leader) = leader else { continue };
+            let period = if leader.priority == 0 && !prior.is_zero() {
+                prior
+            } else {
+                leader.period
+            };
+            if let Some(last) = plan.intervals.last_mut()
+                && last.end == start
+                && last.period == period
+            {
+                last.end = end;
+                cycles = last.cycles(end);
+                continue;
+            }
+            let interval = ClockInterval {
+                start,
+                end,
+                period,
+                anchor: cycles,
+            };
+            cycles = interval.cycles(end);
+            prior = period;
+            plan.intervals.push(interval);
+        }
+        plan
+    }
+    fn at(&self, time: Duration) -> Option<&ClockInterval> {
+        let count = self.intervals.partition_point(|i| i.start <= time);
+        self.intervals.get(count.checked_sub(1)?)
+    }
+    fn cycles(&self, time: Duration) -> f64 {
+        self.at(time)
+            .map_or_else(|| self.intervals[0].anchor, |i| i.cycles(time))
+    }
+    // Integrate only the clock intervals that precede the exit. A destination
+    // elected at the boundary cannot change the time needed to reach it.
+    fn exit_delay(&self, span: Span, mut left: f64, fallback: Duration) -> Option<Duration> {
+        let mut cursor = span.start;
+        for interval in self
+            .intervals
+            .iter()
+            .filter(|i| i.end > span.start && i.start < span.end)
+        {
+            if interval.start > cursor {
+                break;
+            }
+            let end = interval.end.min(span.end);
+            let delay = Duration::try_from_secs_f64(left * interval.period.as_secs_f64()).ok()?;
+            if delay <= end - cursor {
+                return Some(cursor - span.start + delay);
+            }
+            left -= (end - cursor).as_secs_f64() / interval.period.as_secs_f64();
+            cursor = end;
+        }
+        (cursor - span.start)
+            .checked_add(Duration::try_from_secs_f64(left * fallback.as_secs_f64()).ok()?)
+    }
 }
 
 #[derive(Clone, Copy)]
@@ -95,6 +196,82 @@ impl Influence {
     }
 }
 
+/// One clock mapping for property markers and both types of notify window.
+/// Preserve the playback rate across a Once clamp, even on an oversized tick.
+#[derive(Clone, Copy)]
+struct ClipTraversal {
+    before: Duration,
+    after: Duration,
+    first: bool,
+    speed: f64,
+    span: Span,
+}
+impl ClipTraversal {
+    fn new(
+        previous: Option<Duration>,
+        span: Span,
+        sync: Option<SyncStep>,
+        rate: f32,
+        duration: Duration,
+        mode: PropertyPlaybackMode,
+    ) -> Result<Self, AnimationGraphError> {
+        let sync_time = |value: f64| {
+            let value = if (-f64::EPSILON..0.0).contains(&value) {
+                0.0
+            } else {
+                value
+            };
+            Duration::try_from_secs_f64(value).map_err(|_| {
+                AnimationGraphError::InvalidSyncGroup("invalid synchronized clip time")
+            })
+        };
+        let length = clock::duration_cycle_length(duration, mode);
+        let (before, raw_end, speed, first) = match sync {
+            Some(sync) if finite_period(length, rate).is_some_and(|period| !period.is_zero()) => (
+                sync_time(sync.before * length)?,
+                sync_time(sync.after * length)?,
+                length / sync.period.as_secs_f64(),
+                previous.is_none() && sync.before == 0.0,
+            ),
+            _ => {
+                let before = previous.unwrap_or_default();
+                let speed = f64::from(rate);
+                (
+                    before,
+                    before.saturating_add(seconds(span.len().as_secs_f64() * speed)),
+                    speed,
+                    previous.is_none(),
+                )
+            }
+        };
+        let mut result = Self {
+            before,
+            after: raw_end,
+            first,
+            speed,
+            span,
+        };
+        if mode == PropertyPlaybackMode::Once {
+            if raw_end > duration {
+                result.span.end = result.crossing(duration.as_nanos());
+            }
+            result.before = before.min(duration);
+            result.after = raw_end.min(duration);
+        }
+        Ok(result)
+    }
+    fn crossing(self, offset: u128) -> Duration {
+        if self.speed == 0.0 {
+            return self.span.start;
+        }
+        let elapsed = offset.saturating_sub(self.before.as_nanos()) as f64 / (1e9 * self.speed);
+        self.span
+            .start
+            .saturating_add(seconds(elapsed))
+            .min(self.span.end)
+    }
+}
+
 pub(super) struct Evaluation<'a, 's> {
     world: &'a World,
     assets: &'a Assets<PropertyAnimationClip>,
@@ -123,6 +300,8 @@ pub(super) struct Evaluation<'a, 's> {
     marker_budget: MarkerBudget,
     marker_order: usize,
     transitions_left: usize,
+    planning: bool,
+    participants: std::collections::BTreeMap<String, Vec<Participant>>,
 }
 
 impl<'a, 's> Evaluation<'a, 's> {
@@ -152,7 +331,7 @@ impl<'a, 's> Evaluation<'a, 's> {
             marker_threshold: f64::from(player.marker_threshold),
             clock: player.clock,
             skip_pose_eval,
-            transition_blend_mode: player.transition_blend_mode,
+            transition_blend_mode: player.transition_blend_mode(),
             marker_overlays: &player.marker_overlays,
             notify_windows: &player.notify_windows,
             #[cfg(feature = "skeletal-3d")]
@@ -163,6 +342,8 @@ impl<'a, 's> Evaluation<'a, 's> {
             marker_budget: MarkerBudget::new(usize::MAX, MARKER_SCANS_PER_TICK),
             marker_order: 0,
             transitions_left: TRANSITIONS_PER_TICK,
+            planning: false,
+            participants: Default::default(),
         }
     }
 
@@ -177,6 +358,11 @@ impl<'a, 's> Evaluation<'a, 's> {
         )?;
         self.commit_sync_groups();
         self.flush_unvisited_notify_windows(delta);
+        if self.scratch.notify_event_order > super::NOTIFY_EVENTS_PER_TICK
+            || self.scratch.notify_scans > super::NOTIFY_SCANS_PER_TICK
+        {
+            return Err(AnimationGraphError::NotifyBudgetExceeded.into());
+        }
         Ok(pose)
     }
 
@@ -187,303 +373,158 @@ impl<'a, 's> Evaluation<'a, 's> {
             .or_else(|| self.data.sync_groups.get(&slot))
     }
 
-    /// Global read-only pre-pass that collects every active sync-group participant across all
-    /// layers, blends, and state machines, deterministically elects each group's Leader
-    /// (`Leader > Auto > Follower`, tie-broken by highest effective weight then lowest slot),
-    /// and anchors one global `(base_cycles, period)` plan for the entire tick so overlapping
-    /// sub-spans never double-advance a group.
+    // Run the very same machine transition and fade traversal on isolated clocks.
+    // Clip leaves only contribute intervals and influences, never samples or events.
     fn prepare_sync_groups(&mut self, delta: Duration) -> Result<(), EvalError> {
         if self.scratch.slot_sync_groups.is_empty() && self.data.sync_groups.is_empty() {
             return Ok(());
         }
-        let mut candidates: std::collections::BTreeMap<
-            String,
-            Vec<(u8, f64, usize, SyncGroupRole)>,
-        > = std::collections::BTreeMap::new();
-        self.collect_sync_candidates(self.data.root(), 1.0, delta, &mut candidates);
-        for (group, mut list) in candidates {
-            list.sort_by(|a, b| {
-                b.0.cmp(&a.0)
-                    .then_with(|| b.1.total_cmp(&a.1))
-                    .then_with(|| a.2.cmp(&b.2))
-            });
-            let existing = self
-                .scratch
-                .sync_groups
-                .get(&group)
-                .copied()
-                .unwrap_or_default();
-            let mut chosen: Option<(Duration, u8, f64)> = None;
-            let all_followers = list.iter().all(|c| c.3 == SyncGroupRole::Follower);
-            if all_followers && !existing.leader_period.is_zero() {
-                chosen = Some((existing.leader_period, 0, list[0].1));
-            } else {
-                for &(prio, weight, slot, _role) in &list {
-                    let clock_slot = self.clock_node(slot);
-                    if let Ok(Some(period)) = self.cycle_duration(clock_slot)
-                        && !period.is_zero()
-                    {
-                        chosen = Some((period, prio, weight));
-                        break;
-                    }
-                }
-                if chosen.is_none() && !existing.leader_period.is_zero() {
-                    chosen = Some((existing.leader_period, 0, 0.0));
-                }
-            }
-            if let Some((period, leader_priority, leader_weight)) = chosen {
-                self.scratch.sync_group_plans.insert(
-                    group,
-                    SyncGroupPlan {
-                        base_cycles: existing.cycles,
-                        period,
-                        leader_priority,
-                        leader_weight,
-                        max_end: Duration::ZERO,
-                        touched: false,
-                    },
+        for &slot in self
+            .scratch
+            .slot_sync_groups
+            .keys()
+            .chain(self.data.sync_groups.keys())
+        {
+            self.data.validate_group_slot(slot)?;
+        }
+        // Re-evaluate scratch-only previews when a simultaneous participant changes
+        // an exit gate. Stop only when the active intervals reproduce themselves.
+        for _ in 0..=TRANSITIONS_PER_TICK {
+            let mut plan = self.scratch.sync_scratch.take().unwrap_or_default();
+            plan.nodes.clone_from(&self.scratch.nodes);
+            plan.parameters.clone_from(&self.scratch.parameters);
+            plan.consumed.clone_from(&self.scratch.consumed);
+            plan.visited_machines
+                .clone_from(&self.scratch.visited_machines);
+            plan.navigation.clone_from(&self.scratch.navigation);
+            plan.slot_sync_groups
+                .clone_from(&self.scratch.slot_sync_groups);
+            plan.sync_groups.clone_from(&self.scratch.sync_groups);
+            plan.clock = self.clock;
+            plan.machine_triggers.clear();
+            plan.resolved_requests.clear();
+            plan.state_event_order = 0;
+            plan.state_events.clear();
+            plan.inertialize_cut = None;
+            plan.sync_group_plans
+                .clone_from(&self.scratch.sync_group_plans);
+            self.participants.clear();
+            plan.influences.clear();
+            plan.masks.clear();
+            plan.motions.clear();
+            std::mem::swap(&mut *plan, self.scratch);
+            self.planning = true;
+            let result = self.visit(
+                self.data.root(),
+                Span {
+                    start: Duration::ZERO,
+                    end: delta,
+                },
+            );
+            self.planning = false;
+            self.transitions_left = TRANSITIONS_PER_TICK;
+            std::mem::swap(&mut *plan, self.scratch);
+            let result = result.map(|pose| plan.poses.recycle(pose));
+            self.scratch.sync_scratch = Some(plan);
+            result?;
+            let mut next = std::collections::BTreeMap::new();
+            for (group, participants) in &self.participants {
+                let prior = self
+                    .scratch
+                    .sync_groups
+                    .get(group)
+                    .copied()
+                    .unwrap_or_default();
+                next.insert(
+                    group.clone(),
+                    SyncGroupPlan::elect(participants, prior.cycles, prior.leader_period),
                 );
             }
+            if next == self.scratch.sync_group_plans {
+                return Ok(());
+            }
+            self.scratch.sync_group_plans = next;
         }
-        Ok(())
+        Err(AnimationGraphError::TransitionLimit.into())
     }
 
-    fn collect_sync_candidates(
-        &self,
-        slot: usize,
-        eff_weight: f64,
-        delta: Duration,
-        out: &mut std::collections::BTreeMap<String, Vec<(u8, f64, usize, SyncGroupRole)>>,
-    ) {
-        if eff_weight <= 0.0 {
-            return;
-        }
-        if let Some(binding) = self.slot_sync_group(slot) {
-            let prio = match binding.role {
-                SyncGroupRole::Leader => 2,
-                SyncGroupRole::Auto => 1,
-                SyncGroupRole::Follower => 0,
-            };
-            out.entry(binding.group.clone()).or_default().push((
-                prio,
-                eff_weight,
-                slot,
-                binding.role,
-            ));
-        }
-        match &self.data.nodes[slot].kind {
-            Node::Clip(_) => {}
-            Node::Blend1D { .. } | Node::Blend2D { .. } => {
-                for (child, weight) in self.peek_blend_weights(slot) {
-                    if weight > 0.0 {
-                        self.collect_sync_candidates(child, eff_weight * weight, delta, out);
-                    }
-                }
-            }
-            Node::Layer {
-                base,
-                layer,
-                mask,
-                mode,
-                weight,
-            } => {
-                let w = match *weight {
-                    Weight::Constant(w) => f64::from(w),
-                    Weight::Parameter(index) => f64::from(self.float(index).clamp(0.0, 1.0)),
-                };
-                let base_w = if *mode == LayerMode::Override && mask.is_none() && w > 0.0 {
-                    eff_weight * (1.0 - w)
-                } else {
-                    eff_weight
-                };
-                self.collect_sync_candidates(*base, base_w.max(1e-12), delta, out);
-                if w > 0.0 {
-                    self.collect_sync_candidates(*layer, eff_weight * w, delta, out);
-                }
-            }
-            Node::Machine(machine) => {
-                let (current, fade) = match &self.scratch.nodes[slot] {
-                    NodeState::Machine(state) => (state.current, Some(&state.fade)),
-                    _ => (machine.initial, None),
-                };
-                if let Some(&(_, to, dur, cut)) = self.scratch.navigation.get(&slot)
-                    && to != current
-                {
-                    let is_cut = dur.is_zero()
-                        || cut.is_some()
-                        || matches!(
-                            self.transition_blend_mode,
-                            TransitionBlendMode::Inertialize { .. }
-                        );
-                    if is_cut {
-                        self.collect_sync_candidates(
-                            machine.states[to].node,
-                            eff_weight,
-                            delta,
-                            out,
-                        );
-                    } else {
-                        let end_p = (delta.as_secs_f64() / dur.as_secs_f64()).min(1.0);
-                        let dest_w = 0.5 * end_p;
-                        let src_w = 1.0 - dest_w;
-                        self.collect_sync_candidates(
-                            machine.states[current].node,
-                            eff_weight * src_w.max(1e-6),
-                            delta,
-                            out,
-                        );
-                        self.collect_sync_candidates(
-                            machine.states[to].node,
-                            eff_weight * dest_w.max(1e-6),
-                            delta,
-                            out,
-                        );
-                    }
-                    return;
-                }
-                if let Some(fade) = fade
-                    && !fade.duration.is_zero()
-                {
-                    let fade_end = fade.duration.saturating_sub(fade.elapsed).min(delta);
-                    let missing_dest = (!fade.sources.iter().any(|&(idx, _)| idx == current))
-                        .then_some((current, 0.0));
-                    for (index, from) in fade.sources.iter().copied().chain(missing_dest) {
-                        let influence = Influence::Crossfade {
-                            span_start: Duration::ZERO,
-                            elapsed: fade.elapsed,
-                            duration: fade.duration,
-                            from,
-                            to: if index == current { 1.0 } else { 0.0 },
-                        };
-                        let avg_w = (influence.at(Duration::ZERO) + influence.at(fade_end)) * 0.5;
-                        self.collect_sync_candidates(
-                            machine.states[index].node,
-                            eff_weight * avg_w.max(1e-6),
-                            delta,
-                            out,
-                        );
-                    }
-                } else {
-                    self.collect_sync_candidates(
-                        machine.states[current].node,
-                        eff_weight,
-                        delta,
-                        out,
-                    );
-                }
-            }
-        }
-    }
-
-    fn peek_blend_weights(&self, slot: usize) -> [(usize, f64); 3] {
-        match &self.data.nodes[slot].kind {
-            Node::Blend1D {
-                parameter,
-                positions,
-                children,
-                ..
-            } => {
-                let [left, right] = weights_1d(positions, self.float(*parameter))
-                    .map(|(index, weight)| (children[index], weight));
-                [left, right, (children[0], 0.0)]
-            }
-            Node::Blend2D {
-                x,
-                y,
-                space,
-                children,
-                ..
-            } => {
-                let query = Vec2::new(self.float(*x), self.float(*y));
-                let (mut face, mut hull_edge) = match self.scratch.nodes[slot] {
-                    NodeState::Blend2D {
-                        face, hull_edge, ..
-                    } => (face, hull_edge),
-                    _ => (None, None),
-                };
-                space
-                    .weights_with_hint(query, &mut face, &mut hull_edge)
-                    .map(|(index, weight)| (children[index], weight))
-            }
-            _ => unreachable!("only blend nodes have blend weights"),
-        }
-    }
-
-    pub(super) fn resolve_sync_group_step(
-        &mut self,
-        binding: &SyncGroupBinding,
-        own_period: Option<Duration>,
-        span: Span,
-    ) -> Option<SyncStep> {
-        if let Some(plan) = self.scratch.sync_group_plans.get_mut(&binding.group) {
-            let inv = 1.0 / plan.period.as_secs_f64();
-            let before = plan.base_cycles + span.start.as_secs_f64() * inv;
-            let after = plan.base_cycles + span.end.as_secs_f64() * inv;
-            plan.max_end = plan.max_end.max(span.end);
-            plan.touched = true;
-            return Some(SyncStep {
-                before,
-                after,
-                period: plan.period,
-            });
-        }
-        // Group became active mid-tick (e.g. triggered transition): anchor its base_cycles so
-        // `span.start` maps to the existing committed cycle count without double-advancing.
-        let existing = self
-            .scratch
-            .sync_groups
-            .get(&binding.group)
-            .copied()
-            .unwrap_or_default();
-        let period = match binding.role {
-            SyncGroupRole::Follower if !existing.leader_period.is_zero() => existing.leader_period,
-            _ => own_period
-                .filter(|period| !period.is_zero())
-                .or((!existing.leader_period.is_zero()).then_some(existing.leader_period))?,
+    fn plan_participant(&mut self, slot: usize, span: Span) -> Result<(), EvalError> {
+        let Some(binding) = self.slot_sync_group(slot).cloned() else {
+            return Ok(());
         };
-        let inv = 1.0 / period.as_secs_f64();
-        let base_cycles = existing.cycles - span.start.as_secs_f64() * inv;
-        let before = existing.cycles;
-        let after = before + span.len().as_secs_f64() * inv;
-        let prio = match binding.role {
+        let Some(period) = self.cycle_duration(slot)?.filter(|p| !p.is_zero()) else {
+            return Ok(());
+        };
+        let priority = match binding.role {
             SyncGroupRole::Leader => 2,
             SyncGroupRole::Auto => 1,
             SyncGroupRole::Follower => 0,
         };
-        self.scratch.sync_group_plans.insert(
-            binding.group.clone(),
-            SyncGroupPlan {
-                base_cycles,
+        let weight = self
+            .scratch
+            .influences
+            .iter()
+            .map(|i| (i.at(span.start) + i.at(span.end)) * 0.5)
+            .product::<f64>();
+        // Fully overridden clocks can follow the group, but cannot lead it.
+        if weight <= 0.0 {
+            return Ok(());
+        }
+        self.participants
+            .entry(binding.group)
+            .or_default()
+            .push(Participant {
+                span,
                 period,
-                leader_priority: prio,
-                leader_weight: 0.0,
-                max_end: span.end,
-                touched: true,
-            },
-        );
-        Some(SyncStep {
-            before,
-            after,
+                priority,
+                weight,
+                slot,
+            });
+        Ok(())
+    }
+
+    fn resolve_sync_group_step(
+        &mut self,
+        binding: &SyncGroupBinding,
+        span: Span,
+    ) -> Result<Option<SyncStep>, EvalError> {
+        let Some(plan) = self.scratch.sync_group_plans.get_mut(&binding.group) else {
+            return Ok(None);
+        };
+        let before = plan.cycles(span.start);
+        let after = plan.cycles(span.end);
+        if !before.is_finite() || before < -f64::EPSILON || !after.is_finite() || after < before {
+            return Err(
+                AnimationGraphError::InvalidSyncGroup("invalid synchronized interval").into(),
+            );
+        }
+        plan.touched_until = Some(plan.touched_until.unwrap_or_default().max(span.end));
+        let period = plan.at(span.start).unwrap_or(&plan.intervals[0]).period;
+        Ok(Some(SyncStep {
+            before: before.max(0.0),
+            after: after.max(0.0),
             period,
-        })
+        }))
     }
 
     fn commit_sync_groups(&mut self) {
         for (group, plan) in &self.scratch.sync_group_plans {
-            if !plan.touched {
+            let Some(end) = plan.touched_until else {
                 continue;
-            }
-            let cycles = plan.base_cycles + plan.max_end.as_secs_f64() / plan.period.as_secs_f64();
+            };
+            let Some(last) = plan.at(end) else { continue };
+            let cycles = last.cycles(end).max(0.0);
             let entry = self.scratch.sync_groups.entry(group.clone()).or_default();
             entry.cycles = cycles;
             entry.phase = cycles.rem_euclid(1.0);
-            entry.leader_period = plan.period;
+            entry.leader_period = last.period;
         }
     }
 
     fn flush_unvisited_notify_windows(&mut self, time: Duration) {
         let entity = self.entity;
         let clock = self.clock;
+        self.scratch.notify_scans += self.scratch.active_notify_windows.len();
         let visited = &self.scratch.visited_notify_keys;
         let mut ended = Vec::new();
         self.scratch.active_notify_windows.retain(|key, active| {
@@ -513,7 +554,66 @@ impl<'a, 's> Evaluation<'a, 's> {
 
     fn visit(&mut self, slot: usize, span: Span) -> Result<Pose, EvalError> {
         let node = &self.data.nodes[slot].kind;
-        match node {
+        if self.planning {
+            self.plan_participant(slot, span)?;
+            if let Some(plan) = self
+                .slot_sync_group(slot)
+                .and_then(|b| self.scratch.sync_group_plans.get(&b.group))
+            {
+                let mut pose = self.scratch.poses.take();
+                pose.phase_cycles = plan.cycles(span.end) - plan.cycles(span.start);
+                return Ok(pose);
+            }
+            match node {
+                Node::Clip(_) => return Ok(self.scratch.poses.take()),
+                Node::Blend1D { time_sync, .. } | Node::Blend2D { time_sync, .. } => {
+                    if self.slot_sync_group(slot).is_none() && *time_sync != BlendTimeSync::Phase {
+                        for (child, weight) in self.blend_weights(slot) {
+                            if weight > 0.0 {
+                                let pose = self.visit_influenced(
+                                    child,
+                                    span,
+                                    Influence::Constant(weight),
+                                )?;
+                                self.scratch.poses.recycle(pose);
+                            }
+                        }
+                    }
+                    return Ok(self.scratch.poses.take());
+                }
+                _ => {}
+            }
+        }
+        // An uninterrupted follower can span a leader change in another branch.
+        // Each traversal needs a single speed for marker and notify crossing times.
+        if let Some(binding) = self.slot_sync_group(slot).cloned()
+            && self.scratch.sync_group_plans.contains_key(&binding.group)
+        {
+            let mut start = span.start;
+            let mut motion = None;
+            let mut phase_cycles = 0.0;
+            loop {
+                let end = self.scratch.sync_group_plans[&binding.group]
+                    .at(start)
+                    .map_or(span.end, |i| i.end.min(span.end));
+                let end = if end <= start { span.end } else { end };
+                let mut pose = self.visit_node(slot, Span { start, end })?;
+                motion = self.scratch.motions.join(motion, pose.motion)?;
+                phase_cycles += pose.phase_cycles;
+                if end == span.end {
+                    pose.motion = motion;
+                    pose.phase_cycles = phase_cycles;
+                    return Ok(pose);
+                }
+                self.scratch.poses.recycle(pose);
+                start = end;
+            }
+        }
+        self.visit_node(slot, span)
+    }
+
+    fn visit_node(&mut self, slot: usize, span: Span) -> Result<Pose, EvalError> {
+        match &self.data.nodes[slot].kind {
             Node::Clip(clip) => self.sample_clip(slot, *clip, span, None),
             Node::Blend1D { time_sync, .. } | Node::Blend2D { time_sync, .. } => {
                 let weights = self.blend_weights(slot);
@@ -602,8 +702,7 @@ impl<'a, 's> Evaluation<'a, 's> {
     ) -> Result<Pose, EvalError> {
         let mut phase_cycles = 0.0;
         let sync = if let Some(binding) = self.slot_sync_group(slot).cloned() {
-            let own_period = self.weighted_period(&weights)?;
-            if let Some(step) = self.resolve_sync_group_step(&binding, own_period, span) {
+            if let Some(step) = self.resolve_sync_group_step(&binding, span)? {
                 phase_cycles = step.after - step.before;
                 let state = &mut self.scratch.nodes[slot];
                 match state {
@@ -739,39 +838,14 @@ impl<'a, 's> Evaluation<'a, 's> {
             ),
         };
         let mode = node.mode.unwrap_or(clip.mode());
-        let length = cycle_length(clip, mode);
         if sync.is_none()
             && let Some(binding) = self.slot_sync_group(slot).cloned()
         {
-            sync = self.resolve_sync_group_step(&binding, finite_period(length, node.speed), span);
+            sync = self.resolve_sync_group_step(&binding, span)?;
         }
-        let (before, mut after, speed, first) = match sync {
-            Some(sync)
-                if finite_period(length, node.speed).is_some_and(|period| !period.is_zero()) =>
-            {
-                (
-                    seconds(sync.before * length),
-                    seconds(sync.after * length),
-                    length / sync.period.as_secs_f64(),
-                    previous.is_none() && sync.before == 0.0,
-                )
-            }
-            _ => {
-                let before = previous.unwrap_or_default();
-                let speed = f64::from(node.speed);
-                (
-                    before,
-                    before.saturating_add(seconds(span.len().as_secs_f64() * speed)),
-                    speed,
-                    previous.is_none(),
-                )
-            }
-        };
-        let mut before = before;
-        if mode == PropertyPlaybackMode::Once {
-            before = before.min(clip.duration());
-            after = after.min(clip.duration());
-        }
+        let traversal =
+            ClipTraversal::new(previous, span, sync, node.speed, clip.duration(), mode)?;
+        let ClipTraversal { before, after, .. } = traversal;
         let phase = sample_time(after, clip.duration(), mode);
         let mut pose = self.scratch.poses.take();
         let mut root_tracks = (None, None);
@@ -917,35 +991,28 @@ impl<'a, 's> Evaluation<'a, 's> {
                 windows,
                 clip.duration(),
                 mode,
-                first,
-                before,
-                after,
-                span,
-            );
+                traversal,
+            )?;
         }
         let influences = &self.scratch.influences;
         let maximum: f64 = influences
             .iter()
             .map(|influence| influence.at(span.start).max(influence.at(span.end)))
             .product();
-        if (first || before != after) && maximum > 0.0 && maximum >= self.marker_threshold {
+        if (traversal.first || before != after) && maximum > 0.0 && maximum >= self.marker_threshold
+        {
             scan_markers(
                 MarkerTracks {
                     clip,
                     overlay: self.marker_overlays.get(&handle).map_or(&[], Vec::as_slice),
                 },
                 mode,
-                first,
+                traversal.first,
                 before,
                 after,
                 &mut self.marker_budget,
                 |offset, marker| {
-                    let local = if speed == 0.0 {
-                        Duration::ZERO
-                    } else {
-                        seconds(offset.saturating_sub(before.as_nanos()) as f64 / (1e9 * speed))
-                    };
-                    let time = span.start.saturating_add(local).min(span.end);
+                    let time = traversal.crossing(offset);
                     let events = &mut self.scratch.events;
                     if events.len() == MARKER_EMISSIONS_PER_TICK
                         && events.peek().is_some_and(|last| last.order.0 <= time)
@@ -1131,37 +1198,13 @@ impl<'a, 's> Evaluation<'a, 's> {
         };
         let mode = node.mode.unwrap_or(default_mode);
         let duration = clip.duration();
-        let length = clock::duration_cycle_length(duration, mode);
         if sync.is_none()
             && let Some(binding) = self.slot_sync_group(slot).cloned()
         {
-            sync = self.resolve_sync_group_step(&binding, finite_period(length, node.speed), span);
+            sync = self.resolve_sync_group_step(&binding, span)?;
         }
-        let (before, mut after, first) = match sync {
-            Some(sync)
-                if finite_period(length, node.speed).is_some_and(|period| !period.is_zero()) =>
-            {
-                (
-                    seconds(sync.before * length),
-                    seconds(sync.after * length),
-                    previous.is_none() && sync.before == 0.0,
-                )
-            }
-            _ => {
-                let before = previous.unwrap_or_default();
-                let speed = f64::from(node.speed);
-                (
-                    before,
-                    before.saturating_add(seconds(span.len().as_secs_f64() * speed)),
-                    previous.is_none(),
-                )
-            }
-        };
-        let mut before = before;
-        if mode == PropertyPlaybackMode::Once {
-            before = before.min(duration);
-            after = after.min(duration);
-        }
+        let traversal = ClipTraversal::new(previous, span, sync, node.speed, duration, mode)?;
+        let ClipTraversal { before, after, .. } = traversal;
         let phase = sample_time(after, duration, mode);
         let mut pose = self.scratch.poses.take();
         if let Some(step) = sync {
@@ -1202,20 +1245,21 @@ impl<'a, 's> Evaluation<'a, 's> {
                         .get::<crate::MeshSkin3d>(self.entity)
                         .and_then(crate::MeshSkin3d::compiled_layout)
                 });
-            let (rest_locals, binding): (Vec<afterpose::Transform>, prepose::ClipBindingRef<'_>) =
-                if let Some(layout) = layout {
-                    let expected = layout.bone_count();
-                    let binding = if joint_count == 0 {
-                        prepose::ClipBindingRef::Identity { joint_count: 0 }
-                    } else {
-                        layout.resolve_clip_binding(joint_count).ok_or_else(|| {
+            let (rest_locals, rest_pose, binding) = if let Some(layout) = layout {
+                let expected = layout.bone_count();
+                let binding = if joint_count == 0 {
+                    prepose::ClipBindingRef::Identity { joint_count: 0 }
+                } else {
+                    layout.resolve_clip_binding(joint_count).ok_or_else(|| {
                             AnimationGraphError::SkeletalSample(format!(
                                 "skeletal clip joint count {joint_count} does not match compiled DFS layout {expected}"
                             ))
                         })?
-                    };
-                    (layout.afterpose_skeleton().rest_locals().to_vec(), binding)
-                } else if let Some(skin) = self.world.get::<crate::MeshSkin3d>(self.entity) {
+                };
+                let scene = layout.scene_skeleton();
+                (scene.graph_rest.clone(), scene.rest_local_pose(), binding)
+            } else {
+                if let Some(skin) = self.world.get::<crate::MeshSkin3d>(self.entity) {
                     let expected = skin.joints().len();
                     if joint_count > 0 && joint_count != expected {
                         return Err(AnimationGraphError::SkeletalSample(format!(
@@ -1223,29 +1267,42 @@ impl<'a, 's> Evaluation<'a, 's> {
                         ))
                         .into());
                     }
+                }
+                let cache = &mut self.scratch.identity_rest;
+                if cache
+                    .as_ref()
+                    .is_some_and(|(rest, _)| rest.len() != joint_count)
+                {
+                    *cache = None;
+                }
+                let (rest, pose) = cache.get_or_insert_with(|| {
                     (
-                        vec![afterpose::Transform::IDENTITY; joint_count],
-                        prepose::ClipBindingRef::Identity { joint_count },
+                        vec![afterpose::Transform::IDENTITY; joint_count].into(),
+                        prepose::LocalPose::identity(joint_count, true),
                     )
-                } else {
-                    (
-                        vec![afterpose::Transform::IDENTITY; joint_count],
-                        prepose::ClipBindingRef::Identity { joint_count },
-                    )
-                };
-            let rest_prepose: Vec<prepose::Transform> = rest_locals
-                .iter()
-                .copied()
-                .map(crate::skeletal_clip::afterpose_to_prepose_transform)
-                .collect();
-            let rest_pose = prepose::LocalPose::from_transforms(&rest_prepose);
-            let mut locals = rest_locals.clone();
-            let is_authored_additive = clip.header().additive_mode != prepose::AdditiveMode::None;
-            let mut ref_locals = if is_authored_additive {
-                vec![afterpose::Transform::IDENTITY; rest_locals.len()]
-            } else {
-                rest_locals.clone()
+                });
+                (
+                    rest.clone(),
+                    &*pose,
+                    prepose::ClipBindingRef::Identity { joint_count },
+                )
             };
+            let crate::graph::pose::SkeletalPoseOutput {
+                mut locals,
+                mut ref_locals,
+                mut scalars,
+                mut ref_scalars,
+                rest_locals,
+            } = self.scratch.poses.take_skeletal(rest_locals);
+            locals.clear();
+            locals.extend_from_slice(&rest_locals);
+            let is_authored_additive = clip.header().additive_mode != prepose::AdditiveMode::None;
+            ref_locals.clear();
+            if is_authored_additive {
+                ref_locals.resize(rest_locals.len(), afterpose::Transform::IDENTITY);
+            } else {
+                ref_locals.extend_from_slice(&rest_locals);
+            }
             let mirror_slice = |slice: &mut [afterpose::Transform]| {
                 for tr in slice {
                     tr.translation.x = -tr.translation.x;
@@ -1287,15 +1344,46 @@ impl<'a, 's> Evaluation<'a, 's> {
                     mirror_slice(&mut ref_locals);
                 }
             }
-            if let Some((vertical_delta, tilt_delta)) = planar_residual
-                && let Some(root_local) = locals.first_mut()
-            {
+            if let Some((vertical_delta, tilt_delta)) = planar_residual {
+                let target = self.root.as_ref().unwrap().root();
+                let scene = self
+                    .world
+                    .get::<crate::SkinPoseBuffer3d>(self.entity)
+                    .and_then(|b| b.scene_entities());
+                let skin = self.world.get::<crate::MeshSkin3d>(self.entity);
+                let mut candidates = (0..locals.len()).filter(|&i| {
+                    let palette =
+                        layout.map_or(Some(i), |l| l.dfs_to_palette(afterpose::BoneId(i as u16)));
+                    let mapped = scene
+                        .and_then(|s| s.get(i).copied().flatten())
+                        .or_else(|| skin?.joints().get(palette?).copied());
+                    mapped == Some(target)
+                });
+                let index = if let Some(index) = candidates.next() {
+                    candidates.next().is_none().then_some(index)
+                } else if target == self.entity
+                    && self
+                        .world
+                        .get::<crate::graph::RootMotion3d>(self.entity)
+                        .is_some_and(|m| m.root().is_none())
+                {
+                    // A model host lives outside its DFS scene node table.
+                    let mut roots = (0..locals.len())
+                        .filter(|&i| layout.map_or(i == 0, |l| l.parents_u16()[i] == u16::MAX));
+                    roots.next().filter(|_| roots.next().is_none())
+                } else {
+                    None
+                }
+                .ok_or(AnimationGraphError::InvalidRootMotionBasis)?;
+                let root_local = &mut locals[index];
                 root_local.translation += vertical_delta;
                 root_local.rotation = (root_local.rotation * tilt_delta).normalize();
             }
             let scalar_count = clip.scalar_count();
-            let mut scalars = vec![0.0_f32; scalar_count];
-            let mut ref_scalars = vec![0.0_f32; scalar_count];
+            scalars.clear();
+            scalars.resize(scalar_count, 0.0);
+            ref_scalars.clear();
+            ref_scalars.resize(scalar_count, 0.0);
             if scalar_count > 0 {
                 let sample_t = clip
                     .sample_time(phase.as_secs_f64())
@@ -1330,11 +1418,8 @@ impl<'a, 's> Evaluation<'a, 's> {
                 windows,
                 duration,
                 mode,
-                first,
-                before,
-                after,
-                span,
-            );
+                traversal,
+            )?;
         }
         Ok(pose)
     }
@@ -1348,12 +1433,26 @@ impl<'a, 's> Evaluation<'a, 's> {
         windows: &[AnimNotifyStateWindow],
         duration: Duration,
         mode: PropertyPlaybackMode,
-        _first: bool,
-        before: Duration,
-        after: Duration,
-        span: Span,
-    ) {
-        const MAX_NOTIFY_SEGMENTS: usize = 128;
+        traversal: ClipTraversal,
+    ) -> Result<(), EvalError> {
+        let ClipTraversal {
+            before,
+            after,
+            span,
+            ..
+        } = traversal;
+        let half = duration.as_nanos().max(1);
+        let segments = if mode == PropertyPlaybackMode::Once || duration.is_zero() {
+            1
+        } else {
+            (after.as_nanos() / half).saturating_sub(before.as_nanos() / half) + 1
+        };
+        let work =
+            segments * windows.len() as u128 + self.scratch.active_notify_windows.len() as u128;
+        if work + self.scratch.notify_scans as u128 > super::NOTIFY_SCANS_PER_TICK as u128 {
+            return Err(AnimationGraphError::NotifyBudgetExceeded.into());
+        }
+        self.scratch.notify_scans += work as usize;
 
         // Flush any active windows from an older config revision on this (slot, play_id)
         // at `span.start` so replacing/shrinking windows emits `End` before any new `Begin`.
@@ -1414,8 +1513,7 @@ impl<'a, 's> Evaluation<'a, 's> {
                 PropertyPlaybackMode::Loop => {
                     let start_cycle = before_ns / dur_ns;
                     let end_cycle = after_ns / dur_ns;
-                    let max_cycle = end_cycle.min(start_cycle + MAX_NOTIFY_SEGMENTS as u128 - 1);
-                    for cycle in start_cycle..=max_cycle {
+                    for cycle in start_cycle..=end_cycle {
                         let c_start = cycle * dur_ns;
                         let c_end = (cycle + 1) * dur_ns;
                         let seg_u0 = before_ns.max(c_start);
@@ -1437,8 +1535,7 @@ impl<'a, 's> Evaluation<'a, 's> {
                 PropertyPlaybackMode::PingPong => {
                     let start_half = before_ns / dur_ns;
                     let end_half = after_ns / dur_ns;
-                    let max_half = end_half.min(start_half + MAX_NOTIFY_SEGMENTS as u128 - 1);
-                    for half in start_half..=max_half {
+                    for half in start_half..=end_half {
                         let h_start = half * dur_ns;
                         let h_end = (half + 1) * dur_ns;
                         let seg_u0 = before_ns.max(h_start);
@@ -1457,19 +1554,14 @@ impl<'a, 's> Evaluation<'a, 's> {
             }
         }
 
-        let span_time_for_u = |u: u128| -> Duration {
-            if after_ns <= before_ns {
-                return span.start;
-            }
-            let frac = (u.saturating_sub(before_ns)) as f64 / (after_ns - before_ns) as f64;
-            span.start
-                .saturating_add(seconds(span.len().as_secs_f64() * frac))
-                .min(span.end)
-        };
+        let span_time_for_u = |u| traversal.crossing(u);
         let threshold = self.marker_threshold;
         let final_phase = sample_time(after, duration, mode);
 
         for (window_index, win) in windows.iter().enumerate() {
+            if self.scratch.notify_event_order > super::NOTIFY_EVENTS_PER_TICK {
+                return Err(AnimationGraphError::NotifyBudgetExceeded.into());
+            }
             let key = NotifyWindowKey {
                 slot,
                 play_id_clock: play_id.0 as u8,
@@ -1698,6 +1790,7 @@ impl<'a, 's> Evaluation<'a, 's> {
                 self.scratch.active_notify_windows.remove(&key);
             }
         }
+        Ok(())
     }
 
     fn blend_weights(&mut self, slot: usize) -> [(usize, f64); 3] {

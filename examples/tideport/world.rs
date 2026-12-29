@@ -661,15 +661,22 @@ fn island(model: &mut Model, stonework: &mut Stonework, side: f32) {
     // Lower wooden tidal boat piers (deck top at LOWER_PIER_Y = 0.65 m) with stone steps
     // cleanly framed inside the seawall openings (|z| = 14.8..19.2).
     for z in [-17.0_f32, 17.0] {
-        for i in 0..20 {
+        // Leave the northwest stern and the full swing of the ramp clear at low tide.
+        let berth = side < 0. && z < 0.;
+        let boards = if berth { 14 } else { 20 };
+        for i in 0..boards {
             model.block(
                 at(17.8 - i as f32 * 0.4, LOWER_PIER_Y - 0.10, z),
                 Vec3::new(0.38, 0.20, 3.9),
                 WOOD * (0.8 + 0.1 * (i % 3) as f32),
             );
         }
-        for x in [10.4, 14.5, 17.6] {
+        let outer_pile = if berth { 12.8 } else { 10.4 };
+        for x in [outer_pile, 14.5, 17.6] {
             for dz in [-1.8, 1.8] {
+                if berth && dz < 0. {
+                    continue;
+                }
                 model.round(at(x, -0.5, z + dz), Vec3::new(0.48, 4.1, 0.48), WOOD * 0.4);
                 model.round(at(x, 1.58, z + dz), Vec3::new(0.5, 0.20, 0.5), CREAM);
             }

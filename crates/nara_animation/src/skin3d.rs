@@ -18,6 +18,8 @@ pub struct CompiledSceneSkeleton {
     remap: afterpose::SkeletonRemap,
     parents_u16: Box<[u16]>,
     rest_local_pose: prepose::LocalPose,
+    #[cfg(feature = "runtime")]
+    pub(crate) graph_rest: Arc<[afterpose::Transform]>,
 }
 
 impl CompiledSceneSkeleton {
@@ -32,6 +34,8 @@ impl CompiledSceneSkeleton {
             .collect();
         let rest_local_pose = prepose::LocalPose::from_transforms(&rest_prepose);
         Some(Self {
+            #[cfg(feature = "runtime")]
+            graph_rest: Arc::from(afterpose_skeleton.rest_locals()),
             afterpose_skeleton,
             remap,
             parents_u16,

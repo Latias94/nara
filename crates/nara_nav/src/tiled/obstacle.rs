@@ -339,11 +339,11 @@ impl TiledNavMesh3d {
         active.extend(self.obstacles.active.values().map(|(o, _, _)| *o));
         active.sort_unstable_by_key(|o| (order(o.entity), o.entity));
         active.retain(|o| !self.obstacle_is_baked(o.entity));
-        let inputs = active.iter().map(|o| {
-            (
-                crate::query::to_h(o.center - o.extent),
-                crate::query::to_h(o.center + o.extent),
-            )
+        let view = self.runtime.world.view();
+        let inputs = active.iter().filter_map(|o| {
+            WorldShape::from_pose(o.affine, o.center, o.obstacle.shape, o.obstacle.padding)
+                .carve(o.center, Default::default())
+                .obstacle(&view)
         });
         if self.runtime.replace_obstacles(inputs).is_err()
             || self.runtime.world.provisional_token().is_some()

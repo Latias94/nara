@@ -136,17 +136,7 @@ impl AnimationGraph {
                 "sync group name must be nonempty and bounded",
             ));
         }
-        let Some(entry) = self.0.nodes.get(slot) else {
-            return Err(AnimationGraphError::InvalidSyncGroup("invalid node slot"));
-        };
-        if !matches!(
-            entry.kind,
-            Node::Blend1D { .. } | Node::Blend2D { .. } | Node::Clip(_)
-        ) {
-            return Err(AnimationGraphError::InvalidSyncGroup(
-                "sync groups require a clip or blend space node",
-            ));
-        }
+        self.0.validate_group_slot(slot)?;
         Arc::make_mut(&mut self.0)
             .sync_groups
             .insert(slot, SyncGroupBinding::new(group, role));

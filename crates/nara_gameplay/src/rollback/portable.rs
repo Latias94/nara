@@ -88,8 +88,20 @@ pub fn simulation_digest(
     state: &GameplayState,
     catalog: &GameplayCatalogAsset,
 ) -> Result<[u8; 32], GameplayError> {
-    Ok(*blake3::hash(&export_portable(state, catalog)?).as_bytes())
+    Ok(*blake3::hash(&simulation_bytes(state, catalog)?).as_bytes())
 }
+/// Encode the authoritative fields only. Host delivery lag is local to a branch.
+pub(super) fn simulation_bytes(
+    state: &GameplayState,
+    catalog: &GameplayCatalogAsset,
+) -> ResultWire<Vec<u8>> {
+    validate(state, catalog)?;
+    let mut bytes = BoundedByteWriter::new(LIMIT.max_cooked_bytes);
+    state.write_simulation(&mut Encoder::new(Some(&mut bytes)))?;
+    Ok(bytes.into_bytes())
+}
+
+/// Durable NGPS v1 includes the complete pending branch.
 pub fn export_portable(
     state: &GameplayState,
     catalog: &GameplayCatalogAsset,
@@ -113,7 +125,8 @@ impl<'a> Encoder<'a> {
         VERSION.write(self)?;
         0u16.write(self)?;
         0u32.write(self)?;
-        state.write(self)
+        state.write_simulation(self)?;
+        state.pending_settled_effects.write(self)
     }
 }
 pub(crate) fn check_limits(state: &GameplayState) -> ResultWire<()> {
@@ -544,15 +557,14 @@ record!(
 );
 
 impl GameplayState {
-    fn write(&self, out: &mut Encoder) -> ResultWire<()> {
+    fn write_simulation(&self, out: &mut Encoder) -> ResultWire<()> {
         self.binding.write(out)?;
         self.sim_tick.write(out)?;
         self.revision.write(out)?;
         self.actors.write(out)?;
         self.next_effect_instance.write(out)?;
         self.input.write(out)?;
-        self.interactions.write(out)?;
-        self.pending_settled_effects.write(out)
+        self.interactions.write(out)
     }
     fn read_body(binding: ContentBinding, input: &mut Decoder<'_>) -> ResultWire<Self> {
         Ok(Self {

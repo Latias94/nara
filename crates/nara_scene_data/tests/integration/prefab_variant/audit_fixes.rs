@@ -17,8 +17,8 @@ use nara_scene_data::authoring::{
         PrefabVariantError, apply_reconcile_to_instance, apply_reconcile_to_variant,
         apply_reconcile_to_variant_expanded, capture_override_baseline, decode_keyed_list_patch,
         encode_keyed_list_patch, encode_override_value, expand_prefabs,
-        expand_prefabs_with_options, reconcile_keyed_list_patch, reconcile_prefab_variant_expanded,
-        resolve_prefab_variant_chain,
+        expand_prefabs_with_options, reconcile_keyed_list_patch, reconcile_prefab_variant,
+        reconcile_prefab_variant_expanded, resolve_prefab_variant_chain,
     },
 };
 
@@ -230,15 +230,16 @@ fn a_p0_3_reconcile_handles_none_merged_patch_insert_take_incoming_and_unknown_b
     // KeepLocal MUST fail cleanly when target component is removed in base.
     let mut keep_res = BTreeMap::new();
     keep_res.insert(
-        (
-            entity(1),
-            loadout_component(),
-            Some(list_path.field().clone()),
-        ),
+        reconcile_prefab_variant(doc_id(200), &base_no_comp, &variant_none, &schemas, &assets)
+            .conflicts()
+            .next()
+            .unwrap()
+            .resolution_key(),
         PrefabConflictResolution::KeepLocal,
     );
     assert!(
         apply_reconcile_to_variant(
+            doc_id(200),
             &base_no_comp,
             &mut variant_none,
             &schemas,
@@ -252,14 +253,15 @@ fn a_p0_3_reconcile_handles_none_merged_patch_insert_take_incoming_and_unknown_b
     // TakeIncoming MUST remove both the patch AND its baseline!
     let mut take_res = BTreeMap::new();
     take_res.insert(
-        (
-            entity(1),
-            loadout_component(),
-            Some(list_path.field().clone()),
-        ),
+        reconcile_prefab_variant(doc_id(200), &base_no_comp, &variant_none, &schemas, &assets)
+            .conflicts()
+            .next()
+            .unwrap()
+            .resolution_key(),
         PrefabConflictResolution::TakeIncoming,
     );
     apply_reconcile_to_variant(
+        doc_id(200),
         &base_no_comp,
         &mut variant_none,
         &schemas,
@@ -296,16 +298,23 @@ fn a_p0_3_reconcile_handles_none_merged_patch_insert_take_incoming_and_unknown_b
         .override_baselines
         .insert(addr.clone(), list_baseline.clone());
 
-    let ins_key_path = ComponentFieldPath::new([
-        ComponentFieldPathSegment::field("slots"),
-        ComponentFieldPathSegment::key(ComponentPropertyKey::String("c".into())),
-    ]);
     let mut ins_res = BTreeMap::new();
     ins_res.insert(
-        (entity(1), loadout_component(), Some(ins_key_path.clone())),
+        reconcile_prefab_variant(
+            doc_id(200),
+            &new_base_same_key,
+            &variant_ins,
+            &schemas,
+            &assets,
+        )
+        .conflicts()
+        .next()
+        .unwrap()
+        .resolution_key(),
         PrefabConflictResolution::TakeIncoming,
     );
     apply_reconcile_to_variant(
+        doc_id(200),
         &new_base_same_key,
         &mut variant_ins,
         &schemas,
@@ -337,6 +346,7 @@ fn a_p0_3_reconcile_handles_none_merged_patch_insert_take_incoming_and_unknown_b
         .insert(addr.clone(), raw_ir);
     // No baseline -> UnknownBase!
     let report = apply_reconcile_to_variant(
+        doc_id(200),
         &old_base,
         &mut variant_unknown,
         &schemas,
@@ -385,14 +395,21 @@ fn a_p0_3_reconcile_handles_none_merged_patch_insert_take_incoming_and_unknown_b
         .override_baselines
         .insert(addr.clone(), list_baseline);
     let list_res = BTreeMap::from([(
-        (
-            entity(1),
-            loadout_component(),
-            Some(list_path.field().clone()),
-        ),
+        reconcile_prefab_variant(
+            doc_id(200),
+            &old_base,
+            &variant_list_conflict,
+            &schemas,
+            &assets,
+        )
+        .conflicts()
+        .next()
+        .unwrap()
+        .resolution_key(),
         PrefabConflictResolution::TakeIncoming,
     )]);
     apply_reconcile_to_variant(
+        doc_id(200),
         &old_base,
         &mut variant_list_conflict,
         &schemas,
@@ -910,7 +927,8 @@ fn a_p1_8_reconcile_prefab_variant_expanded_reconciles_nested_mount_overrides() 
     variant.override_baselines.insert(ov_addr.clone(), baseline);
 
     // 1. Unchanged base -> Preserved cleanly (NO false EntityRemovedInBase!).
-    let preserved = reconcile_prefab_variant_expanded(&old_expanded, &variant, &schemas, &assets);
+    let preserved =
+        reconcile_prefab_variant_expanded(doc_id(200), &old_expanded, &variant, &schemas, &assets);
     assert!(
         !preserved.has_conflicts(),
         "unexpected conflicts: {preserved}"
@@ -921,7 +939,7 @@ fn a_p1_8_reconcile_prefab_variant_expanded_reconciles_nested_mount_overrides() 
     let new_expanded =
         expand_prefabs(&base_doc, &schemas, |_| Ok::<_, &str>(make_inner(40))).unwrap();
     let conflict_report =
-        reconcile_prefab_variant_expanded(&new_expanded, &variant, &schemas, &assets);
+        reconcile_prefab_variant_expanded(doc_id(200), &new_expanded, &variant, &schemas, &assets);
     let conflict = conflict_report
         .conflicts()
         .next()
@@ -933,14 +951,11 @@ fn a_p1_8_reconcile_prefab_variant_expanded_reconciles_nested_mount_overrides() 
 
     let mut resolutions = BTreeMap::new();
     resolutions.insert(
-        (
-            conflict.entity,
-            conflict.component.clone(),
-            conflict.path.clone(),
-        ),
+        conflict.resolution_key(),
         PrefabConflictResolution::KeepLocal,
     );
     apply_reconcile_to_variant_expanded(
+        doc_id(200),
         &new_expanded,
         &mut variant,
         &schemas,
@@ -1171,6 +1186,7 @@ fn a_p2_5_reconcile_edge_cases_set_value_removed_baseline_applicability_and_orph
         },
     );
     let err_report = apply_reconcile_to_variant(
+        doc_id(200),
         &new_base,
         &mut var_removed_base,
         &schemas,
@@ -1196,14 +1212,18 @@ fn a_p2_5_reconcile_edge_cases_set_value_removed_baseline_applicability_and_orph
     );
     let mut res = BTreeMap::new();
     res.insert(
-        (
-            conflict.entity,
-            conflict.component.clone(),
-            conflict.path.clone(),
-        ),
+        conflict.resolution_key(),
         PrefabConflictResolution::SetValue(slot("a", "ResolvedSword", 55)),
     );
-    apply_reconcile_to_variant(&new_base, &mut var_removed_base, &schemas, &assets, &res).unwrap();
+    apply_reconcile_to_variant(
+        doc_id(200),
+        &new_base,
+        &mut var_removed_base,
+        &schemas,
+        &assets,
+        &res,
+    )
+    .unwrap();
     assert!(
         !var_removed_base
             .override_baselines
@@ -1277,10 +1297,7 @@ fn a_p2_5_reconcile_edge_cases_set_value_removed_baseline_applicability_and_orph
     .unwrap_err();
     let c = report_missing.conflicts().next().unwrap();
     assert_eq!(c.reason, PrefabConflictReason::FieldRemovedInBase);
-    let keep_broken = BTreeMap::from([(
-        (c.entity, c.component.clone(), c.path.clone()),
-        PrefabConflictResolution::KeepLocal,
-    )]);
+    let keep_broken = BTreeMap::from([(c.resolution_key(), PrefabConflictResolution::KeepLocal)]);
     assert!(
         apply_reconcile_to_instance(
             &expanded_base,
@@ -1298,3 +1315,5 @@ fn a_p2_5_reconcile_edge_cases_set_value_removed_baseline_applicability_and_orph
         Some(PrefabOverrideOutcome::Conflict(_))
     ));
 }
+
+mod wave117;

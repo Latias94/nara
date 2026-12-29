@@ -1,61 +1,93 @@
 @fret(1)
 
 extern callsign: String = "menu.callsign"
-
 extern readonly pulses: Int = "menu.pulses"
-
+extern readonly cursor: Number = "menu.cursor"
+extern readonly position: String = "menu.position"
 const pickup_cue: AssetRef<Cue> = "audio/pickup.wav"
-
 action pulse() = "menu.pulse"
 
-skin MenuSkin {
-    margin: 16px
-    pad: 16px
-    w: 280px
-    gap: 10px
-    bg: #14222e
-    border_width: 1px
-    border_color: #465e71
-    radius: 10px
+skin Label {
+    font_size: 13px
+    font_weight: 700
+    color: #a6bed5
 }
 
-skin FieldSkin {
-    pad: 8px
-    h: clamp(34px, .fit, .unbounded)
-    bg: #243f52
+skin Field {
+    w: 208px
+    h: 40px
+    pad: 9px
+    bg: #0e1b30
     border_width: 1px
-    border_color: #526d80
-    radius: 5px
-    color: #ebf4fc
-    when .hover { bg: #2b4d64 }
-    when .focused { border_color: #8be9df }
+    border_color: #425975
+    radius: 6px
+    color: #eff8ff
+    when .hover { border_color: #76b6ca }
+    when .focused { border_color: #64f1d1 }
+}
+
+skin Key {
+    font_size: 15px
+    color: #cfdded
 }
 
 component PulseButton() wraps headless::Button {
     event activate()
-    stack(
-        skin: FieldSkin,
-        key: "pulse",
-        a11y_label: "Pulse",
-        cue_asset: pickup_cue,
-        cue_haptic: .light,
-    ) as export part trigger {
+    stack(skin: Field, key: "pulse", a11y_label: "Pulse", bg: #64e6c7,
+        cue_asset: pickup_cue, cue_haptic: .light) as export part trigger {
         on press => emit self::activate()
-        text("Pulse", hit: .none)
+        text("Pulse", anchor: .center, color: #082c32, font_size: 17px, font_weight: 700, hit: .none)
     }
 }
 
 export component Menu() {
-    col(skin: MenuSkin) {
-        text("Beacon controls", color: #ebf4fc, font_size: 22px, font_weight: 700)
-        PulseButton() {
-            on activate => emit pulse()
+    col(margin: 10px, w: 620px, h: 380px, pad: 18px, gap: 12px,
+        bg: #111f35, radius: 12px, border_width: 1px, border_color: #344963) {
+        row(w: 582px, h: 32px, align: .center, distribute: .space_between) {
+            row(gap: 5px, align: .center) {
+                frame(w: 4px, h: 12px, radius: 2px, bg: #64e6c7)
+                frame(w: 4px, h: 26px, radius: 2px, bg: #64e6c7)
+                frame(w: 4px, h: 18px, radius: 2px, bg: #64e6c7)
+                text("Night Relay", margin_start: 8px, font_size: 25px, font_weight: 700, color: #f2f7ff)
+            }
+            row(gap: 8px, align: .center) {
+                frame(w: 8px, h: 8px, radius: 4px, bg: #64e6c7)
+                text("LINK ONLINE", skin: Label, color: #64e6c7)
+            }
         }
-        row(gap: 6px) {
-            text("Pulses", color: #adc1d3)
-            text(f"{pulses}", color: #8be9df)
+        row(gap: 14px) {
+            col(w: 232px, h: 204px, pad: 12px, distribute: .space_between, bg: #1b304b, radius: 8px) {
+                text("BEACON", skin: Label)
+                PulseButton() { on activate => emit pulse() }
+                row(w: 208px, distribute: .space_between) {
+                    text("Pulses sent", color: #d6e3f1)
+                    text(f"{pulses}", color: #64e6c7, font_weight: 700)
+                }
+                frame(w: 208px, h: 1px, bg: #344963)
+                text("CALLSIGN", skin: Label)
+                text_input(skin: Field, key: "callsign", value <=> callsign)
+            }
+            col(w: 336px, h: 204px, pad: 10px, gap: 6px, bg: #1b304b, radius: 8px) {
+                row(w: 316px, h: 18px, distribute: .space_between) {
+                    text("QUEST LOG", skin: Label, margin_start: 6px)
+                    text(position, skin: Label, color: #64e6c7, margin_end: 6px)
+                }
+                stack(w: 316px, h: 160px) {
+                    row(w: 316px, h: 32px, margin_top: cursor * 1px, bg: #226260, radius: 4px, hit: .none) {
+                        frame(w: 3px, h: 32px, bg: #64e6c7, radius: 2px)
+                    }
+                    col(key: "quests", w: 316px, h: 160px) {}
+                }
+            }
         }
-        text("Callsign", color: #adc1d3)
-        text_input(skin: FieldSkin, key: "callsign", value <=> callsign)
+        row(w: 582px, h: 42px, pad: 10px, gap: 14px, align: .center, bg: #0c182a, radius: 6px) {
+            text("ORION", skin: Label, color: #ffca78)
+            text("...", key: "line", color: #f5f1e7, font_size: 17px)
+        }
+        row(w: 582px, h: 28px, align: .center, distribute: .space_between) {
+            text("Confirm", key: "confirm", skin: Key)
+            text("Navigate", key: "navigate", skin: Key)
+            text("Advance dialogue", key: "advance", skin: Key)
+        }
     }
 }

@@ -1,4 +1,6 @@
-//! A standalone Fret menu with an ECS binding, CJK input, sound, and gamepad navigation.
+//! Night Relay — retained controls, virtual quests, input prompts and a shaped transmission.
+
+mod panel;
 
 use std::error::Error;
 
@@ -18,6 +20,10 @@ const CUE_BYTES: &[u8] = include_bytes!("../assets/pickup.wav");
 struct Menu {
     callsign: String,
     pulses: u32,
+    cursor: f32,
+    position: String,
+    #[ui(skip)]
+    selected: u32,
 }
 
 #[derive(Resource)]
@@ -37,7 +43,7 @@ fn main() -> Result<(), Box<dyn Error>> {
         [verify, output, dir]
             if verify == "--verify" && output == "--output-dir" && !dir.is_empty() =>
         {
-            capture(std::path::Path::new(dir))
+            verify::capture(std::path::Path::new(dir))
         }
         _ => Err(USAGE.into()),
     }
@@ -52,33 +58,6 @@ web_entry::web_entry!(interactive(false));
 #[cfg(not(target_arch = "wasm32"))]
 #[path = "../common/showcase_verify.rs"]
 mod showcase_verify;
-
-#[cfg(not(target_arch = "wasm32"))]
-fn capture(dir: &std::path::Path) -> ExampleResult<()> {
-    use nara::{render_core::RenderFrameTarget, render_wgpu::OffscreenRunner};
-
-    std::fs::create_dir_all(dir)?;
-    let mut app = App::new();
-    app.add_plugins(DefaultPlugins::offscreen())?;
-    let (gpu, config) = showcase_verify::request_offscreen()?;
-    let extent = Extent2d::new(640, 400).unwrap();
-    let mut builder = OffscreenRunner::builder(gpu, app, extent, config)?;
-    let primary = builder.primary_image();
-    let target = RenderTarget::Image(primary.image());
-    configure(builder.app_mut(), target)?;
-    builder.app_mut().insert_resource(Menu {
-        callsign: "Nara Pilot".into(),
-        pulses: 3,
-    })?;
-    let mut runner = builder.start()?;
-    let frame = runner.step_frames(3, FixedTime::DEFAULT_TIMESTEP)?;
-    if frame.report.draw_calls(RenderFrameTarget::Image(primary)) == 0 {
-        return Err("the menu capture had no draw calls".into());
-    }
-    runner.write_primary_png(&frame, dir.join("game_ui.png"))?;
-    runner.finish()?;
-    Ok(())
-}
 
 fn interactive(_verify: bool) -> ExampleResult<()> {
     let mut app = App::new();
@@ -114,7 +93,10 @@ fn configure(app: &mut App, target: RenderTarget) -> ExampleResult<()> {
         include_bytes!("menu.fretb"),
         "Menu",
         FretHostBindings {
-            externs: vec!["menu.callsign".into(), "menu.pulses".into()],
+            externs: Menu::FIELDS
+                .iter()
+                .map(|field| format!("menu.{field}"))
+                .collect(),
             actions: vec!["menu.pulse".into()],
             ..Default::default()
         },
@@ -124,6 +106,24 @@ fn configure(app: &mut App, target: RenderTarget) -> ExampleResult<()> {
         0,
     )?);
     let world = app.world_mut()?;
+    let mut bindings = ActionMapBuilder::gameplay();
+    bindings
+        .default_navigation()?
+        .bind_key("advance", KeyCode::KeyF)?
+        .bind_gamepad_button("advance", GamepadButton::West)?;
+    world.insert_resource(ActionMaps::new(bindings.build()?));
+
+    // A short falling sine click for selection and radio, independent of the pickup cue.
+    use nara::audio::synth::{Oscillator, Waveform, declick_mono};
+    let mut osc = Oscillator::new(48_000, Waveform::Sine);
+    let mut samples = [0.; 1680];
+    for (i, sample) in samples.iter_mut().enumerate() {
+        let t = i as f32 / 1680.;
+        *sample = osc.sample_at(980. - 560. * t) * 0.17 * (1. - t).powi(3);
+    }
+    declick_mono(&mut samples, 48_000, 0.001);
+    let tick = add_asset(world, AudioClip::from_mono_f32(48_000, &samples)?)?;
+    world.insert_resource(panel::Panel::mount(&mut document, tick).map_err(|err| err.to_string())?);
     let overlay = UiOverlay::new(document).with_target(target);
     let id = overlay.id();
     world.spawn(overlay);
@@ -149,7 +149,16 @@ fn apply_actions(
 }
 
 fn install_systems(app: &mut App) -> Result<(), PluginError> {
-    app.add_systems(Update, apply_actions)?;
+    app.add_systems(
+        First,
+        panel::scroll
+            .after(InputSet::CaptureInput)
+            .before(InputSet::RouteUi),
+    )?
+    .add_systems(
+        Update,
+        (apply_actions, panel::present, panel::prompts).chain(),
+    )?;
     Ok(())
 }
 

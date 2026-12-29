@@ -53,6 +53,8 @@ fn reload_dead_blends_the_committed_transform_and_morph_with_outgoing_velocity()
     )
     .unwrap();
     let mut graph_player = AnimationGraphPlayer::new(handle);
+    // The display clock owns smoothed ECS writes.
+    graph_player.clock = SimClock::Virtual;
     graph_player.set_hot_reload_blend_duration(ms(100));
     graph_player
         .set_parameter("retained", AnimParam::Float(1.0))
@@ -70,8 +72,8 @@ fn reload_dead_blends_the_committed_transform_and_morph_with_outgoing_velocity()
             graph_player,
         ))
         .id();
-    app.step_fixed(ms(10)).unwrap();
-    app.step_fixed(ms(10)).unwrap();
+    app.update_with_delta(ms(10)).unwrap();
+    app.update_with_delta(ms(10)).unwrap();
     let outgoing = pose(&app, entity);
     assert!((outgoing.translation.x - 12.0).abs() < EPSILON);
 
@@ -79,7 +81,7 @@ fn reload_dead_blends_the_committed_transform_and_morph_with_outgoing_velocity()
         .unwrap()
         .resource_mut::<Assets<AnimationGraph>>()
         .insert(handle, replacement);
-    app.step_fixed(ms(10)).unwrap();
+    app.update_with_delta(ms(10)).unwrap();
     assert_eq!(pose(&app, entity).translation, outgoing.translation);
     assert_rotation(pose(&app, entity).rotation, old_rotation);
     assert_eq!(weights(&app, entity), &[0.3]);
@@ -95,12 +97,12 @@ fn reload_dead_blends_the_committed_transform_and_morph_with_outgoing_velocity()
     assert_eq!(player(&app, entity).parameter("removed"), None);
     assert!(state_events(&mut app).is_empty());
 
-    app.step_fixed(ms(50)).unwrap();
+    app.update_with_delta(ms(50)).unwrap();
     // Halfway, the old 100 units/s contributes 5 units before the offset's 0.5 decay.
     assert!((pose(&app, entity).translation.x - 23.5).abs() < EPSILON);
     assert_rotation(pose(&app, entity).rotation, Quat::from_rotation_y(1.5));
     assert!((weights(&app, entity)[0] - 0.5).abs() < EPSILON);
-    app.step_fixed(ms(50)).unwrap();
+    app.update_with_delta(ms(50)).unwrap();
     assert_eq!(pose(&app, entity).translation.x, 30.0);
     assert_rotation(pose(&app, entity).rotation, new_rotation);
     assert_eq!(weights(&app, entity), &[0.7]);
@@ -146,25 +148,27 @@ fn reload_preserves_velocity_across_vector_and_axis_tracks_as_a_state_stops_writ
     .unwrap();
     let handle = graph(world, old, []);
     let mut graph_player = AnimationGraphPlayer::new(handle);
+    // The display clock owns smoothed ECS writes.
+    graph_player.clock = SimClock::Virtual;
     graph_player.set_hot_reload_blend_duration(ms(100));
     let entity = world.spawn((Transform::IDENTITY, graph_player)).id();
-    app.step_fixed(ms(10)).unwrap();
-    app.step_fixed(ms(10)).unwrap();
+    app.update_with_delta(ms(10)).unwrap();
+    app.update_with_delta(ms(10)).unwrap();
     let outgoing = pose(&app, entity).translation;
 
     app.world_mut()
         .unwrap()
         .resource_mut::<Assets<AnimationGraph>>()
         .insert(handle, replacement);
-    app.step_fixed(ms(10)).unwrap();
+    app.update_with_delta(ms(10)).unwrap();
     assert_eq!(pose(&app, entity).translation, outgoing);
-    app.step_fixed(ms(50)).unwrap();
+    app.update_with_delta(ms(50)).unwrap();
     assert_eq!(player(&app, entity).current_state(), Some("still"));
     let halfway = pose(&app, entity).translation;
     // X finishes at the last sample of the new state. Y returns to its rest pose.
     assert!((halfway.x - 23.5).abs() < EPSILON);
     assert!((halfway.y - 13.5).abs() < EPSILON);
-    app.step_fixed(ms(50)).unwrap();
+    app.update_with_delta(ms(50)).unwrap();
     assert_eq!(pose(&app, entity).translation, 30.0 * Vec3::X);
 }
 
@@ -227,7 +231,11 @@ fn rejecting_a_revision_keeps_the_old_playback_and_discards_candidate_state_even
         .insert(handle, corrected);
     app.step_fixed(ms(10)).unwrap();
     assert_state(&app, entity, "new", 10);
-    assert_eq!(pose(&app, entity).translation.x, 3.0);
+    assert_eq!(pose(&app, entity).translation.x, 10.0);
+    assert_eq!(
+        player(&app, entity).presented_property(entity, Transform::COMPONENT_ID, "translation"),
+        Some(&Value::Vec3(3.0 * Vec3::X))
+    );
     assert_eq!(
         state_events(&mut app)
             .into_iter()

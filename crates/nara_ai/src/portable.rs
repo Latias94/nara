@@ -141,7 +141,12 @@ impl AiSnapshot {
                 encode_crowd_state_owned(&c.world)?,
             );
         }
-        let mut host = HostState::capture(rt).encode()?;
+        let mut host = HostState::capture(rt).encode(
+            limits
+                .max_section_bytes
+                .min(limits.max_bytes)
+                .saturating_sub(32),
+        )?;
         let digest = checksum(parts.iter().map(|(&k, v)| (k, v.as_slice())), &host);
         host.extend(digest);
         parts.insert(HOST, host);
@@ -246,9 +251,16 @@ impl AiSnapshot {
         let mut lease = rt.take_lease()?;
         let slot = lease.slot.as_mut().ok_or(AiError::SnapshotPoolExhausted)?;
         slot.host = host.clone();
-        let host_bytes = host.encode()?;
-        let simulation_bytes = host.encode_with_queue(&Default::default())?;
+
+        let simulation_bytes = host.simulation_bytes()?;
         decode_snapshot_payload_into(required(&v, SectionKind::CORE)?, &mut slot.core)?;
+        if host
+            .deferred
+            .last_tick()
+            .is_some_and(|tick| tick >= slot.core.min_next_tick())
+        {
+            return Err(AiError::InvalidSnapshot);
+        }
         let core_token = rt.kernel.prepare_restore(&slot.core)?;
         #[cfg(feature = "htn")]
         let plans = if let Some(p) = v.section(SectionKind::HTN_PLANNER_SET) {
@@ -358,7 +370,7 @@ impl AiSnapshot {
                 .expect("preflighted crowd slot");
         }
         host.publish_restore(rt, epoch);
-        let lease = AiRuntime::finish_lease(lease, &host_bytes, &simulation_bytes);
+        let lease = AiRuntime::finish_lease(lease, &simulation_bytes);
         rt.publish_lease(lease);
         Ok(())
     }
@@ -369,10 +381,16 @@ fn decode_host(data: &[u8], _rt: &AiRuntime) -> Result<HostState, AiError> {
         budget: r.u32()?,
         ..Default::default()
     };
-    for _ in 0..r.count()? {
+    let count = r.count()?;
+    if count > checkpoint::Deferred::LIMIT {
+        return Err(WireError::LimitExceeded.into());
+    }
+    let mut chunk = Vec::<AiEffect>::new();
+    for _ in 0..count {
         let tick = Tick(r.u64()?);
-        if host.deferred.back().is_some_and(|e| e.tick > tick) {
-            return Err(AiError::InvalidSnapshot);
+        if chunk.last().is_some_and(|e| e.tick != tick) {
+            host.deferred.append(&chunk)?;
+            chunk.clear();
         }
         let key = FeedbackKey {
             agent: AgentId(r.u64()?),
@@ -386,12 +404,13 @@ fn decode_host(data: &[u8], _rt: &AiRuntime) -> Result<HostState, AiError> {
             target: r.target()?,
             resources: ResourceMask(r.u32()?),
         };
-        host.deferred.push_back(AiEffect {
+        chunk.push(AiEffect {
             tick,
             slot,
             delivery: EffectDelivery::DeferredUntilSettlement,
         });
     }
+    host.deferred.append(&chunk)?;
     #[cfg(feature = "spatial")]
     if let Some(s) = &_rt.spatial {
         let nav = &mut host.navigation;

@@ -31,7 +31,9 @@ fn advance(
     let scratch = &mut *scratch;
     scratch.entities.clear();
     scratch.entities.extend(query.iter(world));
-    scratch.entities.sort_unstable();
+    scratch
+        .entities
+        .sort_unstable_by_key(|&e| crate::animation_order(world, e));
     for index in 0..scratch.entities.len() {
         let entity = scratch.entities[index];
         let Some(player) = world.get::<AnimationGraphPlayer>(entity) else {
@@ -56,6 +58,7 @@ fn advance(
                 .remove_despawned(&scratch.despawned_targets, &mut scratch.binding_remap);
             cached.remap_bindings(&scratch.binding_remap);
             cached
+                .presentation
                 .inertializer
                 .remove_despawned(&scratch.despawned_targets);
         }
@@ -95,8 +98,8 @@ impl AnimationGraphPlayer {
             *index = retained;
             true
         });
-        self.snapshot.remap(remap);
-        if let Some(blend) = &mut self.dead_blend {
+        self.presentation.snapshot.remap(remap);
+        if let Some(blend) = &mut self.presentation.dead_blend {
             blend.remap(remap);
         }
     }
@@ -113,7 +116,7 @@ fn commit(
     };
     player.bypass_change_detection().sampling = true;
     let clock = player.clock;
-    let active_materials = if tick.skipped_pose_eval {
+    let active_materials = if tick.skipped_pose_eval && clock != SimClock::Fixed {
         None
     } else {
         // A component hook can restart, replace, or remove the player during a prepared write.
@@ -140,7 +143,7 @@ fn commit(
         }
         #[cfg(feature = "skeletal-3d")]
         if let Some(skeletal) = &tick.skeletal_pose {
-            commit_skeletal_pose(world, entity, &skeletal.locals);
+            commit_skeletal_pose(world, entity, &skeletal.locals, scratch);
         }
         let Some(player) = world.get::<AnimationGraphPlayer>(entity) else {
             return RootMotionDelta::IDENTITY;
@@ -154,12 +157,17 @@ fn commit(
                     .then(|| (field.target, crate::material::field_key(&field.path)))
             })
             .collect();
-        let snapshot = player.snapshot.capture(
-            world,
-            player.bindings.with_pending(&scratch.pending_bindings),
-            &scratch.samples,
-            tick.effective_delta,
-        );
+        let snapshot = if tick.skipped_pose_eval {
+            None
+        } else {
+            Some(player.presentation.snapshot.capture(
+                world,
+                player.bindings.with_pending(&scratch.pending_bindings),
+                &scratch.samples,
+                clock == SimClock::Fixed,
+                tick.effective_delta,
+            ))
+        };
         Some((active, snapshot))
     };
     let Some(mut player) = world.get_mut::<AnimationGraphPlayer>(entity) else {
@@ -178,6 +186,9 @@ fn commit(
         }
     }
     if !scratch.resolved_requests.is_empty() {
+        for id in &scratch.resolved_requests {
+            player.presentation.request_halflives.remove(id);
+        }
         scratch.resolved_requests.sort_unstable();
         player.navigation.retain(|_, request| {
             scratch
@@ -186,22 +197,24 @@ fn commit(
                 .is_err()
         });
     }
-    player.uro_tick = player.uro_tick.wrapping_add(1);
+    player.presentation.uro_tick = player.presentation.uro_tick.wrapping_add(1);
     if tick.skipped_pose_eval {
-        player.uro_skipped_pose_evals = player.uro_skipped_pose_evals.wrapping_add(1);
+        player.presentation.uro_skipped_pose_evals =
+            player.presentation.uro_skipped_pose_evals.wrapping_add(1);
     }
-    player.uro_accumulated_delta = tick.uro_accumulated_delta;
-    player.pending_inertialize_cut = tick.pending_inertialize_cut;
+    player.presentation.uro_accumulated_delta = tick.uro_accumulated_delta;
+    player.presentation.pending_inertialize_cut = tick.pending_inertialize_cut;
     std::mem::swap(&mut player.sync_groups, &mut scratch.sync_groups);
     std::mem::swap(
         &mut player.active_notify_windows,
         &mut scratch.active_notify_windows,
     );
-    player.inertializer = tick.inertializer;
+    player.presentation.inertializer = tick.inertializer;
     #[cfg(feature = "skeletal-3d")]
-    if !tick.skipped_pose_eval {
-        if let Some(skeletal) = tick.skeletal_pose {
-            player.skeletal_scalars = skeletal.scalars;
+    if !tick.skipped_pose_eval || clock == SimClock::Fixed {
+        if let Some(mut skeletal) = tick.skeletal_pose {
+            std::mem::swap(&mut player.skeletal_scalars, &mut skeletal.scalars);
+            scratch.poses.recycle_skeletal(skeletal);
         } else {
             player.skeletal_scalars.clear();
         }
@@ -212,8 +225,10 @@ fn commit(
         if tick.installing {
             player.candidate = None;
         }
-        player.snapshot = snapshot;
-        player.dead_blend = tick.blend;
+        if let Some(snapshot) = snapshot {
+            player.presentation.snapshot = snapshot;
+        }
+        player.presentation.dead_blend = tick.blend;
         let runtime = player.runtime.get_or_insert_with(|| Playback {
             asset: tick.asset.clone(),
             nodes: Vec::new(),
@@ -261,42 +276,53 @@ fn commit(
 }
 
 #[cfg(feature = "skeletal-3d")]
-fn commit_skeletal_pose(world: &mut World, entity: Entity, locals: &[afterpose::Transform]) {
+fn commit_skeletal_pose(
+    world: &mut World,
+    entity: Entity,
+    locals: &[afterpose::Transform],
+    scratch: &mut TickScratch,
+) {
     if locals.is_empty() {
         return;
     }
-    let has_buffer = world.get::<crate::SkinPoseBuffer3d>(entity).is_some();
-    if has_buffer {
-        if let Some(mut buffer) = world.get_mut::<crate::SkinPoseBuffer3d>(entity) {
-            let count = buffer.pose().len().min(locals.len());
-            buffer.pose_mut().mutate_locals_all(|dst| {
-                dst[..count].copy_from_slice(&locals[..count]);
-            });
-        }
-        if let Some(buffer) = world.get::<crate::SkinPoseBuffer3d>(entity).cloned() {
-            if let Some(skin) = world.get::<crate::MeshSkin3d>(entity).cloned() {
-                buffer.sync_selected_ecs_transforms(&skin, world);
-            } else {
-                buffer.sync_scene_entities_only(world);
-            }
-        }
-        return;
+    if let Some(mut buffer) = world.get_mut::<crate::SkinPoseBuffer3d>(entity) {
+        let count = buffer.pose().len().min(locals.len());
+        buffer
+            .pose_mut()
+            .mutate_locals_all(|dst| dst[..count].copy_from_slice(&locals[..count]));
     }
-    if let Some(skin) = world.get::<crate::MeshSkin3d>(entity).cloned() {
-        let joints = skin.joints();
-        for (index, &joint_entity) in joints.iter().enumerate() {
-            let local_index = skin
-                .compiled_layout()
-                .and_then(|layout| layout.palette_bones().get(index).map(|b| b.index()))
-                .unwrap_or(index);
-            if let Some(&tr) = locals.get(local_index)
-                && let Some(mut transform) = world.get_mut::<Transform>(joint_entity)
-            {
-                let sampled = crate::skeletal_clip::afterpose_to_nara_transform(tr);
-                if *transform != sampled {
-                    *transform = sampled;
-                }
-            }
+    // Stage only entity indices. A selective skin still has to publish the animated
+    // ancestors that supply the next fixed root-motion basis.
+    let buffer = world.get::<crate::SkinPoseBuffer3d>(entity);
+    let skin = world.get::<crate::MeshSkin3d>(entity);
+    let layout = buffer
+        .map(crate::SkinPoseBuffer3d::layout)
+        .or_else(|| skin.and_then(crate::MeshSkin3d::compiled_layout));
+    let scene = buffer.and_then(crate::SkinPoseBuffer3d::scene_entities);
+    let targets = &mut scratch.skeletal_targets;
+    targets.clear();
+    for i in 0..locals.len() {
+        let bone = afterpose::BoneId(i as u16);
+        let palette = layout.map_or(Some(i), |l| l.dfs_to_palette(bone));
+        let Some(target) = scene
+            .and_then(|s| s.get(i).copied().flatten())
+            .or_else(|| skin?.joints().get(palette?).copied())
+        else {
+            continue;
+        };
+        if buffer
+            .is_none_or(|b| b.is_full_ecs_sync() || b.ecs_sync_bones().binary_search(&bone).is_ok())
+            || scratch.root_chain.contains(&target)
+        {
+            targets.push((i, target));
+        }
+    }
+    for &(i, target) in targets.iter() {
+        let sampled = crate::skeletal_clip::afterpose_to_nara_transform(locals[i]);
+        if let Some(mut transform) = world.get_mut::<Transform>(target)
+            && *transform != sampled
+        {
+            *transform = sampled;
         }
     }
 }
@@ -431,6 +457,7 @@ fn prepare_inner(
     scratch.notify_state_events.clear();
     scratch.ordered_notify_state_events.clear();
     scratch.notify_event_order = 0;
+    scratch.notify_scans = 0;
     if !installing && let Some(runtime) = &player.runtime {
         scratch.nodes.clone_from(&runtime.nodes);
     } else {
@@ -482,7 +509,11 @@ fn prepare_inner(
                         request.id,
                         state,
                         request.duration,
-                        request.inertialize_halflife,
+                        player
+                            .presentation
+                            .request_halflives
+                            .get(&request.id)
+                            .copied(),
                     ),
                 );
             }
@@ -516,23 +547,44 @@ fn prepare_inner(
         None
     };
 
-    let interval = u64::from(player.update_cadence.eval_interval.max(1));
-    let skip_pose_eval = !force_pose_eval
+    #[cfg(feature = "skeletal-3d")]
+    {
+        scratch.root_chain.clear();
+        if let Some(root) = root
+            && player.clock == SimClock::Fixed
+        {
+            let mut cursor = root.root();
+            while cursor != entity && scratch.root_chain.insert(cursor) {
+                let Some(parent) = world.get::<nara_scene::spatial::ChildOf>(cursor) else {
+                    break;
+                };
+                cursor = parent.parent();
+            }
+        }
+    }
+    let interval = u64::from(player.presentation.update_cadence.eval_interval.max(1));
+    let fixed = player.clock == SimClock::Fixed;
+    let skip_display = !force_pose_eval
         && !swapping
-        && (player.update_cadence.offscreen
+        && (player.presentation.update_cadence.offscreen
             || player
+                .presentation
                 .uro_tick
-                .wrapping_add(u64::from(player.update_cadence.phase_offset))
+                .wrapping_add(u64::from(player.presentation.update_cadence.phase_offset))
                 % interval
                 != 0);
 
+    // Always sample the full fixed pose, including animated root ancestors.
+    let skip_pose_eval = skip_display && !fixed;
     let mut pose = Evaluation::new(world, entity, player, asset, root, skip_pose_eval, scratch)
         .evaluate(delta)?;
-    let cut_halflife = scratch.inertialize_cut.or(player.pending_inertialize_cut);
+    let cut_halflife = scratch
+        .inertialize_cut
+        .or(player.presentation.pending_inertialize_cut);
     // Never swallow a single-cut inertialization on an onscreen URO skipped tick: force an
     // idempotent re-evaluation with pose sampling enabled so the spring offset initializes cleanly
     // regardless of URO cadence phase. Offscreen characters defer the cut until returning onscreen.
-    if skip_pose_eval && cut_halflife.is_some() && !player.update_cadence.offscreen {
+    if skip_pose_eval && cut_halflife.is_some() && !player.presentation.update_cadence.offscreen {
         scratch.poses.recycle(pose);
         return prepare_inner(
             world, entity, player, asset, scratch, delta, installing, true,
@@ -542,7 +594,7 @@ fn prepare_inner(
     let motion = pose
         .motion
         .map_or_else(RootMotionDelta::default, Motion::delta);
-    let mut inertializer = player.inertializer.clone();
+    let mut inertializer = player.presentation.inertializer.clone();
     if skip_pose_eval {
         inertializer.fast_forward_uro(delta.as_secs_f32());
         scratch.poses.recycle(pose);
@@ -553,17 +605,23 @@ fn prepare_inner(
             #[cfg(feature = "skeletal-3d")]
             skeletal_pose: None,
             effective_delta: delta,
-            uro_accumulated_delta: player.uro_accumulated_delta.saturating_add(delta),
+            uro_accumulated_delta: player
+                .presentation
+                .uro_accumulated_delta
+                .saturating_add(delta),
             pending_inertialize_cut: cut_halflife,
             installing,
             swapping,
             skipped_pose_eval: true,
-            blend: player.dead_blend.clone(),
+            blend: player.presentation.dead_blend.clone(),
             inertializer,
             reload_error: navigation_error,
         });
     }
-    let effective_delta = player.uro_accumulated_delta.saturating_add(delta);
+    let effective_delta = player
+        .presentation
+        .uro_accumulated_delta
+        .saturating_add(delta);
     let fields = player.bindings.with_pending(&scratch.pending_bindings);
     scratch.unavailable_restores.clear();
     for &index in &player.held_fields {
@@ -592,15 +650,20 @@ fn prepare_inner(
             }
             continue;
         }
+        if fixed && swapping {
+            field.rest()?;
+        }
         if let Ok(rest) = field.rest() {
             if read_rest_property(world, field.target, &field.component, &field.path, rest).is_ok()
             {
-                if !(swapping && player.snapshot.contains(index)
-                    || !swapping
-                        && player
-                            .dead_blend
-                            .as_ref()
-                            .is_some_and(|blend| blend.owns(index)))
+                if fixed
+                    || !(swapping && player.presentation.snapshot.contains(index)
+                        || !swapping
+                            && player
+                                .presentation
+                                .dead_blend
+                                .as_ref()
+                                .is_some_and(|blend| blend.owns(index)))
                 {
                     pose.fields.insert(index, Sample::release(rest.clone()));
                 }
@@ -614,6 +677,99 @@ fn prepare_inner(
         .and_then(|_| world.get::<Transform>(entity));
     preserve_planar_pose(&mut pose, fields, entity, planar_owner);
     let prepared = (|| {
+        #[cfg(feature = "skeletal-3d")]
+        if let Some(skeletal) = &pose.skeletal {
+            skeletal.validate()?;
+        }
+        if fixed {
+            // Seal the simulation transaction first. The remaining display operations
+            // may change samples but never writes, held fields, clocks or errors.
+            let writes = stage_pose(world, player, scratch, &pose)?;
+            #[cfg(feature = "skeletal-3d")]
+            let skeletal_pose = pose.skeletal.take();
+            let skipped = skip_display
+                && (player.presentation.update_cadence.offscreen || cut_halflife.is_none());
+            let blend = if skipped {
+                inertializer.fast_forward_uro(delta.as_secs_f32());
+                player.presentation.dead_blend.clone()
+            } else {
+                let fields = player.bindings.with_pending(&scratch.pending_bindings);
+                // Release writes belong to the fixed pose. The display blend supplies
+                // its own outgoing channels until their offsets have settled.
+                pose.fields.retain(|_, s| !s.restore_native);
+                let blend = if swapping {
+                    DeadBlend::start(
+                        world,
+                        &mut pose,
+                        fields,
+                        &player.presentation.snapshot,
+                        player.presentation.hot_reload_blend_duration,
+                        root,
+                    )
+                    .ok()
+                    .flatten()
+                } else if let Some(blend) = player.presentation.dead_blend.clone() {
+                    blend
+                        .step(world, &mut pose, fields, effective_delta, root)
+                        .ok()
+                        .flatten()
+                } else {
+                    None
+                };
+                inertializer.apply_property_pose(
+                    world,
+                    &mut pose,
+                    fields,
+                    &player.presentation.snapshot,
+                    delta.as_secs_f32(),
+                    matches!(
+                        player.transition_blend_mode(),
+                        TransitionBlendMode::Inertialize { .. }
+                    ),
+                    cut_halflife,
+                );
+                preserve_planar_pose(&mut pose, fields, entity, planar_owner);
+                scratch.samples.clear();
+                scratch.samples.extend(
+                    pose.fields
+                        .drain()
+                        .filter(|(_, s)| !s.restore_native)
+                        .map(|(i, s)| (i, s.value)),
+                );
+                #[cfg(feature = "skeletal-3d")]
+                if let Some(sample) = &skeletal_pose {
+                    scratch.display_locals.clone_from(&sample.locals);
+                    inertializer.apply_skeletal(
+                        &mut scratch.display_locals,
+                        delta.as_secs_f32(),
+                        cut_halflife,
+                    );
+                } else {
+                    inertializer.clear_skeletal();
+                }
+                blend
+            };
+            return Ok(PreparedTick {
+                asset: asset.clone(),
+                motion,
+                writes,
+                #[cfg(feature = "skeletal-3d")]
+                skeletal_pose,
+                effective_delta,
+                uro_accumulated_delta: if skipped {
+                    effective_delta
+                } else {
+                    Duration::ZERO
+                },
+                pending_inertialize_cut: if skipped { cut_halflife } else { None },
+                installing,
+                swapping,
+                skipped_pose_eval: skipped,
+                blend,
+                inertializer,
+                reload_error: navigation_error,
+            });
+        }
         let blend = if swapping {
             // Validate the destination before the outgoing pose can hide a rejected write.
             stage_pose(world, player, scratch, &pose)?;
@@ -622,11 +778,11 @@ fn prepare_inner(
                 world,
                 &mut pose,
                 fields,
-                &player.snapshot,
-                player.hot_reload_blend_duration,
+                &player.presentation.snapshot,
+                player.presentation.hot_reload_blend_duration,
                 root,
             )?
-        } else if let Some(blend) = player.dead_blend.clone() {
+        } else if let Some(blend) = player.presentation.dead_blend.clone() {
             blend.step(
                 world,
                 &mut pose,
@@ -637,7 +793,7 @@ fn prepare_inner(
         } else {
             None
         };
-        if swapping || player.dead_blend.is_some() {
+        if swapping || player.presentation.dead_blend.is_some() {
             preserve_planar_pose(
                 &mut pose,
                 player.bindings.with_pending(&scratch.pending_bindings),
@@ -646,14 +802,14 @@ fn prepare_inner(
             );
         }
         let keep_tracking = matches!(
-            player.transition_blend_mode,
+            player.transition_blend_mode(),
             TransitionBlendMode::Inertialize { .. }
         );
         inertializer.apply_property_pose(
             world,
             &mut pose,
             player.bindings.with_pending(&scratch.pending_bindings),
-            &player.snapshot,
+            &player.presentation.snapshot,
             delta.as_secs_f32(),
             keep_tracking,
             cut_halflife,
@@ -671,6 +827,7 @@ fn prepare_inner(
         #[cfg(feature = "skeletal-3d")]
         if let Some(skeletal) = &mut skeletal_pose {
             inertializer.apply_skeletal(&mut skeletal.locals, delta.as_secs_f32(), cut_halflife);
+            skeletal.validate()?;
         } else {
             inertializer.clear_skeletal();
         }
@@ -723,9 +880,13 @@ fn stage_pose(
     scratch.deferred_restores.clear();
     scratch.field_order.clear();
     scratch.field_order.extend(pose.fields.keys().copied());
-    scratch
-        .field_order
-        .sort_unstable_by(|&a, &b| fields.field(a).key().cmp(&fields.field(b).key()));
+    scratch.field_order.sort_unstable_by(|&a, &b| {
+        let fa = fields.field(a);
+        let fb = fields.field(b);
+        crate::animation_order(world, fa.target)
+            .cmp(&crate::animation_order(world, fb.target))
+            .then_with(|| fa.key().cmp(&fb.key()))
+    });
     let field_order = &scratch.field_order;
     let samples = |restoring: bool| {
         field_order.iter().copied().filter_map(move |index| {
@@ -777,20 +938,19 @@ fn stage_pose(
             .all(|index| pose.fields[index].restore_native)
     );
     scratch.samples.clear();
-    scratch.samples.extend(
-        scratch
-            .field_order
-            .iter()
-            .filter(|&&index| {
-                let field = fields.field(index);
-                !pose.fields[&index].restore_native
-                    && !nara_scene::cooked::skipped_component(world, field.target, &field.component)
-            })
-            .map(|&index| (index, pose.fields[&index].value.clone())),
-    );
-    scratch
-        .held_fields
-        .extend(scratch.samples.iter().map(|(index, _)| *index));
+    for &index in &scratch.field_order {
+        let field = fields.field(index);
+        let sample = &pose.fields[&index];
+        if !sample.restore_native
+            && !nara_scene::cooked::skipped_component(world, field.target, &field.component)
+        {
+            scratch.held_fields.push(index);
+            // Fixed display samples are moved out of the pose after visual blending.
+            if player.clock != SimClock::Fixed {
+                scratch.samples.push((index, sample.value.clone()));
+            }
+        }
+    }
     scratch
         .held_fields
         .extend(scratch.deferred_restores.iter().copied());

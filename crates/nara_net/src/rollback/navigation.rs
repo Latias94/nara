@@ -18,19 +18,18 @@ pub(super) fn validate_identities(
     mut without_uuid: impl Iterator<Item = nara_ecs::Entity>,
 ) -> Result<(), NetError> {
     if without_uuid.any(|entity| {
+        let mut matched = world.get::<nara_nav::NavObstacleIsland>(entity).is_some();
         #[cfg(feature = "nav-2d")]
-        if world.get::<nara_nav::NavAgent2d>(entity).is_some()
-            || world.get::<nara_nav::NavObstacle2d>(entity).is_some()
         {
-            return true;
+            matched |= world.get::<nara_nav::NavAgent2d>(entity).is_some()
+                || world.get::<nara_nav::NavObstacle2d>(entity).is_some();
         }
         #[cfg(feature = "nav-3d")]
-        if world.get::<nara_nav::NavAgent3d>(entity).is_some()
-            || world.get::<nara_nav::NavObstacle3d>(entity).is_some()
         {
-            return true;
+            matched |= world.get::<nara_nav::NavAgent3d>(entity).is_some()
+                || world.get::<nara_nav::NavObstacle3d>(entity).is_some();
         }
-        false
+        matched
     }) {
         return Err(NetError::InvalidConfig(
             "networked navigation needs EntityIdentity (use RollbackIdentity::spatial_identity for runtime entities)",
@@ -74,6 +73,19 @@ pub(super) fn register(runner: &mut RollbackWorldRunner) -> Result<(), NetError>
         installed = true;
     }
     if installed {
+        use nara_nav::NavObstacleIsland;
+        runner.register_component_capture::<NavObstacleIsland>(PartialEq::eq);
+        runner.add_digest("navigation", "obstacle-islands", |app, scope, digest| {
+            write_rows(
+                app.world(),
+                scope,
+                digest,
+                |island: &NavObstacleIsland, digest| {
+                    digest.push_u64(island.0.0);
+                    Ok(())
+                },
+            )
+        })?;
         pin_asset_bindings(runner.app_mut().world_mut()?);
     }
     Ok(())
@@ -83,6 +95,7 @@ pub(super) fn validate_local(world: &World) -> Result<(), NetError> {
     super::scope::reject_local_components(
         world,
         &[
+            world.component_id::<nara_nav::NavObstacleIsland>(),
             #[cfg(feature = "nav-2d")]
             world.component_id::<nara_nav::NavAgent2d>(),
             #[cfg(feature = "nav-2d")]
