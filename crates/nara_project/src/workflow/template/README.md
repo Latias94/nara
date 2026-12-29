@@ -8,6 +8,12 @@ loaded assets and the active scene when scenes, prefabs, or asset sources change
 enables the `source` feature. Move or rename an asset together with its `.meta` file to retain its ID.
 The editor can also launch the current scene snapshot with the `editor-play` Cargo feature.
 
+Move with **WASD** or the **arrow keys** in the XY plane.
+Press **R** to restore the starting position and orientation. Spin resumes on the next tick.
+See `src/gameplay.rs` for the action bindings and fixed-step movement. Run `cargo test` to
+replay a short input sequence twice without opening a window. Editor Play verifies the tick,
+current and starting transforms, and spin rate during replay.
+
 ## Export
 
 Run `nara build export --trusted` to build a release for the current desktop platform into

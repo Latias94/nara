@@ -1195,9 +1195,13 @@ def tool_commands(root):
     qualify = "tools/webgpu_e2e/qualify.py"
     builds = []
     for node in ast.walk(ast.parse((root / qualify).read_text(encoding="utf-8"), filename=qualify)):
-        if isinstance(node, ast.List):
-            match node.elts:
-                case [ast.Starred(value=ast.Name(id="CARGO")), ast.Constant(value="build"), *options]:
+        if isinstance(node, ast.Call):
+            match node.args:
+                case [
+                    ast.List(elts=[ast.Starred(value=ast.Name(id="CARGO")), ast.Constant(value="build"), *options]),
+                    ast.Name(id="REPO"),
+                    *_,
+                ]:
                     builds.append((f"{qualify}:{node.lineno}",
                                    ["build", *(ast.literal_eval(option) for option in options)], "nara"))
     if not builds:

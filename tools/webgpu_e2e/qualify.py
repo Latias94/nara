@@ -17,7 +17,8 @@ REPO = HERE.parents[1]
 FIXTURES = HERE / "fixtures"
 TOOLCHAIN = "1.100.0"
 CARGO = ["cargo", f"+{TOOLCHAIN}"]
-SCENARIOS = ("first_game", "multi_wasm", "waves_10b_10e", "wave11")
+LIVE = ("dw5_wt", "dw5_ws_fallback")
+SCENARIOS = ("first_game", "multi_wasm", "waves_10b_10e", "wave11", *LIVE)
 
 
 def run(command, cwd, env):
@@ -35,16 +36,33 @@ def companion_wasm() -> bytes:
     )
 
 
+def live_dependencies(browser):
+    crates = ["nara_net", "nara_input", "nara_app", "nara_ecs"]
+    if browser:
+        crates.append("nara_net_web")
+    features = ["rollback"] if browser else ["rollback", "ws", "webtransport"]
+    deps = ['serde_json = "1"', 'serde = { version = "1", features = ["derive"] }']
+    for crate in crates:
+        path = json.dumps((REPO / "crates" / crate).as_posix(), ensure_ascii=False)
+        options = f", features = {json.dumps(features)}" if crate == "nara_net" else ""
+        deps.append(f"{crate} = {{ path = {path}{options} }}")
+    return "\n".join(deps) + "\n"
+
+
 def generate_project(project: Path, scenario: str):
     is_3d = scenario in ("waves_10b_10e", "wave11")
     shutil.copytree(FIXTURES / "common", project)
-    shutil.copytree(FIXTURES / (scenario if is_3d else "first_game"),
-                    project, dirs_exist_ok=True)
+    fixture = "dw5_live" if scenario in LIVE else scenario if is_3d else "first_game"
+    shutil.copytree(FIXTURES / fixture, project, dirs_exist_ok=True)
     manifest = project / "Cargo.toml.in"
     profiles = ["full-3d" if is_3d else "full-2d"]
     if scenario == "wave11":
         profiles.append("render-2d")
     extra_dependencies = ""
+    if scenario in LIVE:
+        profiles.extend(["net-rollback", "net-browser"])
+        extra_dependencies = '\n[target.\'cfg(target_arch = "wasm32")\'.dependencies]\n' + live_dependencies(True)
+        shutil.copy2(REPO / "examples/assets/pickup.wav", project / "src")
     if is_3d:
         extra_dependencies = (
             '\n[target.\'cfg(target_arch = "wasm32")\'.dependencies]\n'
@@ -69,7 +87,7 @@ def generate_project(project: Path, scenario: str):
     manifest.unlink()
     shutil.copy2(REPO / "Cargo.lock", project / "Cargo.lock")
 
-    if not is_3d:
+    if not is_3d and scenario not in LIVE:
         source = project / "src"
         shutil.copy2(REPO / "examples/first_game.rs", source)
         shutil.copy2(REPO / "examples/first_game.fret", source)
@@ -87,7 +105,20 @@ def generate_project(project: Path, scenario: str):
         companion.write_bytes(companion_wasm())
 
 
-def qualify(scenario, workspace, artifacts, cli, env, browser):
+def build_host(workspace, env):
+    project = workspace / "dw5_host"
+    shutil.copytree(FIXTURES / "dw5_host", project)
+    shutil.copy2(FIXTURES / "dw5_live/src/arena.rs", project / "src")
+    shutil.copy2(REPO / "Cargo.lock", project)
+    (project / "Cargo.toml").write_text(
+        (project / "Cargo.toml.in").read_text(encoding="utf-8") + live_dependencies(False),
+        encoding="utf-8",
+    )
+    run([*CARGO, "build", "--bin", "dw5_host"], project, env)
+    return Path(env["CARGO_TARGET_DIR"]) / "debug" / ("dw5_host.exe" if os.name == "nt" else "dw5_host")
+
+
+def qualify(scenario, workspace, artifacts, cli, env, browser, host=None):
     project = workspace / scenario
     exported = workspace / f"{scenario}-export"
     screenshot = artifacts / f"webgpu_{scenario}.png"
@@ -107,6 +138,8 @@ def qualify(scenario, workspace, artifacts, cli, env, browser):
                "--screenshot", screenshot, "--report", report, "--scratch-dir", workspace]
     if browser:
         command.extend(["--browser", browser])
+    if scenario in LIVE:
+        command.extend(["--host", host])
     run(command, REPO, env)
 
 
@@ -166,11 +199,12 @@ def main():
         env["CARGO_TARGET_DIR"] = str(host_target)
         run([*CARGO, "build", "--locked", "-p", "nara_cli", "--bin", "nara"], REPO, env)
         cli = host_target / "debug" / ("nara.exe" if os.name == "nt" else "nara")
+        host = build_host(workspace, env) if any(s in LIVE for s in scenarios) else None
         env["CARGO_TARGET_DIR"] = str(web_target)
         for scenario in scenarios:
             print(f"\n=== {scenario} ===", flush=True)
             try:
-                qualify(scenario, workspace, artifacts, cli, env, browser)
+                qualify(scenario, workspace, artifacts, cli, env, browser, host)
             except (OSError, RuntimeError, subprocess.CalledProcessError) as error:
                 failures.append(scenario)
                 print(f"FAIL {scenario}: {error}", file=sys.stderr, flush=True)

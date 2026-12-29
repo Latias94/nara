@@ -363,12 +363,17 @@ pub fn duel(
                     .host
                     .queue_bulk(id, anchor, checkpoint.into())
                     .unwrap();
-                while pair[0]
-                    .host
-                    .send_bulk_chunk(id, anchor.transfer_id)
-                    .unwrap()
-                {
+                loop {
                     chunks += 1;
+                    match pair[0]
+                        .host
+                        .send_bulk_chunk(id, anchor.transfer_id)
+                        .unwrap()
+                    {
+                        BulkSendStatus::Sent => {}
+                        BulkSendStatus::Completed => break,
+                        other => panic!("unexpected bulk status {other:?}"),
+                    }
                 }
                 assert!(chunks > 1);
                 eprintln!("portable bytes={} chunks={chunks}", checkpoint.len());

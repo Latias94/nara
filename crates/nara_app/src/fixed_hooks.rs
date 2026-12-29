@@ -312,11 +312,12 @@ pub enum CheckpointRegistrationError {
 pub enum DescriptorKind {
     Component,
     Resource,
+    PresentationResource,
 }
 
 pub(crate) struct FixedCheckpointDescriptor {
     type_id: TypeId,
-    key: &'static str,
+    pub(super) key: &'static str,
     kind: DescriptorKind,
     owner: Option<PluginId>,
     pub(super) capture: fn(&World) -> Result<FixedComponentSnapshot, FixedCheckpointError>,
@@ -598,6 +599,24 @@ impl App {
         self.register_checkpoint(FixedCheckpointDescriptor::resource::<R>(Some(plugin)))
     }
 
+    /// Capture local presentation state for same-world restores only. This cannot attest
+    /// simulation coverage and contributes no keys, entities or bytes to peer digests.
+    pub fn register_presentation_resource_checkpoint<R: FixedResourceCheckpoint>(
+        &mut self,
+    ) -> Result<&mut Self, CheckpointRegistrationError> {
+        let mut descriptor = FixedCheckpointDescriptor::resource::<R>(None);
+        descriptor.kind = DescriptorKind::PresentationResource;
+        self.register_checkpoint(descriptor)
+    }
+
+    pub(super) fn simulation_checkpoints(
+        &self,
+    ) -> impl Iterator<Item = &FixedCheckpointDescriptor> {
+        self.fixed_checkpoints
+            .values()
+            .filter(|descriptor| descriptor.kind != DescriptorKind::PresentationResource)
+    }
+
     fn register_checkpoint(
         &mut self,
         descriptor: FixedCheckpointDescriptor,
@@ -658,12 +677,12 @@ impl App {
     }
 
     pub fn fixed_checkpoint_entities(&self, entities: &mut Vec<Entity>) {
-        for hooks in self.fixed_checkpoints.values() {
+        for hooks in self.simulation_checkpoints() {
             (hooks.entities)(&self.world, entities);
         }
     }
     pub fn encode_fixed_checkpoints(&self, ordered: &[Entity], out: &mut FixedBytes<'_>) {
-        for hooks in self.fixed_checkpoints.values() {
+        for hooks in self.simulation_checkpoints() {
             out.text(hooks.key);
             (hooks.encode)(&self.world, ordered, out);
         }

@@ -487,3 +487,98 @@ fn oversized_timeline_tick_discards_the_entire_audio_batch() {
     ledger.record_tick_cues(101, &cues[..256]).unwrap();
     ledger.discard_replay_batch();
 }
+
+#[cfg(all(feature = "camera-rig-3d", feature = "net-baryx-3d"))]
+#[test]
+fn local_camera_rig_preserves_headless_digest_and_portable_coverage() {
+    let runner = |camera| {
+        let mut app = App::new();
+        // The networked physics participant also provides portable coverage
+        // for SpatialPlugin's fixed DespawnAfter checkpoint on both peers.
+        app.add_plugins((
+            InputPlugin,
+            nara_scene::SpatialPlugin,
+            nara_physics3d::Physics3dPlugin::baryx(),
+        ))
+        .unwrap();
+        app.insert_resource(
+            nara_physics3d::PhysicsWorld3d::new_networked_baryx(
+                FixedTime::DEFAULT_TIMESTEP.as_secs_f32(),
+            )
+            .unwrap(),
+        )
+        .unwrap();
+        if camera {
+            app.add_plugin(nara_camera_rig::CameraRigPlugin).unwrap();
+        }
+        let runner =
+            RollbackWorldRunner::new_with_policy(app, RollbackAdmissionPolicy::Strict).unwrap();
+        runner.require_coverage(true).unwrap();
+        runner
+    };
+    let server = runner(false);
+    let client = runner(true);
+    assert_eq!(
+        server.canonical_digest().unwrap(),
+        client.canonical_digest().unwrap()
+    );
+}
+
+#[test]
+fn paused_correction_restores_the_predicted_transform() {
+    let h = allocate_anonymous_handle().unwrap();
+    let asset = TimelineAsset::new(
+        1.,
+        vec![TimelineTrack::Property {
+            target: TimelineTarget::SelfEntity,
+            component_type: "nara.Transform".into(),
+            field_path: "translation.x".into(),
+            keyframes: vec![TimelineKeyframe {
+                time_secs: 0.,
+                value: KeyframeValue::F32(12.),
+                interpolation: TimelineInterpolation::Step,
+            }],
+        }],
+    )
+    .unwrap();
+    let mut app = App::new();
+    app.add_plugins((InputPlugin, StrictTimelinePlugin::new([(h, asset)])))
+        .unwrap();
+    let key = RollbackIdentity(EntityKey::try_from_raw(7, 3).unwrap());
+    let owner = app
+        .world_mut()
+        .unwrap()
+        .spawn((
+            key,
+            key.spatial_identity(),
+            TimelinePlayer::new_fixed(h, 1),
+            Transform::IDENTITY,
+        ))
+        .id();
+    let mut runner =
+        RollbackWorldRunner::new_with_policy(app, RollbackAdmissionPolicy::Strict).unwrap();
+    let before = runner.capture_checkpoint().unwrap();
+    let tick = |runner: &mut RollbackWorldRunner| {
+        runner
+            .app_mut()
+            .step_fixed_simulation(FixedTime::DEFAULT_TIMESTEP)
+            .unwrap();
+        runner
+            .app()
+            .world()
+            .get::<Transform>(owner)
+            .unwrap()
+            .translation
+            .x
+    };
+    assert_eq!(tick(&mut runner), 12.);
+    runner.restore_checkpoint(&before).unwrap();
+    runner
+        .app_mut()
+        .world_mut()
+        .unwrap()
+        .get_mut::<TimelinePlayer>(owner)
+        .unwrap()
+        .pause();
+    assert_eq!(tick(&mut runner), 0.);
+}

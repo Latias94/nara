@@ -412,6 +412,14 @@ mod prediction {
             Ok(())
         }
         pub fn advance(&mut self, input: I, now: Timestamp) -> Result<AdvanceOutcome, NetError> {
+            self.advance_lazy(|| input, now)
+        }
+        /// Sample once per target. Reelback freezes even a waiting frame's input.
+        pub fn advance_lazy(
+            &mut self,
+            input: impl FnOnce() -> I,
+            now: Timestamp,
+        ) -> Result<AdvanceOutcome, NetError> {
             let room = self.room.as_mut().expect("open until drop");
             let s = room.session();
             let players = s.config().player_count;
@@ -419,13 +427,6 @@ mod prediction {
                 .current_frame()
                 .checked_add(s.input_delay() as u64)
                 .ok_or(NetError::TimelineOverflow("arena delay"))?;
-            let input = s
-                .local_sent_history()
-                .get(&target)
-                .cloned()
-                .unwrap_or(input);
-            self.preflight(&input)?;
-            let room = self.room.as_mut().expect("open until drop");
             if self.sim.needs_resync() {
                 return Err(NetError::Arena(ArenaRoomError::NeedsResync));
             }
@@ -435,6 +436,14 @@ mod prediction {
             {
                 return Err(NetError::InvalidConfig("arena paused"));
             }
+            let input = room
+                .session()
+                .local_sent_history()
+                .get(&target)
+                .cloned()
+                .unwrap_or_else(input);
+            self.preflight(&input)?;
+            let room = self.room.as_mut().expect("open until drop");
             let before = room.session().current_frame();
             let result = room.advance_local_frame_effectful(&mut self.sim, input.clone(), now);
             // A send error can follow a committed step. Never consume a wait or retry.

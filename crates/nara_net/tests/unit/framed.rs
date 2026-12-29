@@ -115,6 +115,36 @@ fn quotas_generation_and_timeout_non_resurrection() {
     }
     assert_eq!(rx.in_flight(None), 0);
 }
+#[test]
+fn delayed_first_chunk_survives_other_sessions_completions() {
+    let mut rx = ChunkedBulkReceiver::new(BulkTransferLimits {
+        max_transfers: 2,
+        ..Default::default()
+    });
+    let [a, b] = [1, 2].map(|i| SessionId::new(i, 1));
+    for (peer, id) in [(a, 2), (b, 1), (b, 2), (a, 1)] {
+        let p = parts(id);
+        assert!(
+            rx.receive(peer, Timestamp(0), path(), &p[0])
+                .unwrap()
+                .is_none()
+        );
+        let snapshot = rx
+            .receive(peer, Timestamp(0), path(), &p[1])
+            .unwrap()
+            .unwrap();
+        assert_eq!((snapshot.session, snapshot.anchor), (peer, anchor(id)));
+        assert_eq!(snapshot.bytes, b"abc");
+    }
+    for id in 1..=2 {
+        assert!(
+            rx.receive(a, Timestamp(1), path(), &parts(id)[0])
+                .unwrap()
+                .is_none()
+        );
+    }
+    assert_eq!(rx.in_flight(None), 0);
+}
 fn poll(d: &mut impl TransportDriver) -> Vec<TransportEvent> {
     let mut events = vec![];
     let _ = d.poll(Timestamp(0), &mut events, Default::default());
@@ -144,14 +174,14 @@ fn would_block_retries_identical_bytes_and_cancel_releases_arc() {
     let bytes: Arc<[u8]> = Arc::from(&b"abc"[..]);
     c.queue_bulk(id, anchor(1), bytes.clone()).unwrap();
     assert!(c.queue_bulk(id, anchor(2), bytes.clone()).is_err());
-    assert_eq!(c.send_queued_chunk(id, 1), Ok(true));
+    assert_eq!(c.send_queued_chunk(id, 1), Ok(BulkSendStatus::Sent));
     for _ in 0..2 {
         assert_eq!(c.send_queued_chunk(id, 1), Err(SendError::WouldBlock));
     }
     let p = parts(1);
     for (i, part) in p.iter().enumerate() {
         if i > 0 {
-            assert_eq!(c.send_queued_chunk(id, 1), Ok(true));
+            assert_eq!(c.send_queued_chunk(id, 1), Ok(BulkSendStatus::Completed));
         }
         assert!(
             matches!(poll(&mut server).as_slice(),[TransportEvent::Message(m)] if m.payload==*part)
@@ -169,7 +199,11 @@ fn would_block_retries_identical_bytes_and_cancel_releases_arc() {
         Default::default(),
     );
     assert_eq!(Arc::strong_count(&bytes), 1);
-    assert_eq!(c.send_queued_chunk(id, 3), Ok(false));
+    assert_eq!(c.send_queued_chunk(id, 3), Ok(BulkSendStatus::Expired));
+    assert_eq!(
+        c.send_queued_chunk(id, 3),
+        Ok(BulkSendStatus::UnknownTransfer)
+    );
 }
 
 #[test]

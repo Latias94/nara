@@ -180,6 +180,19 @@ impl PropertyAppliers {
         self.0.get(component.as_str()).copied()
     }
 
+    /// Strict playback may only use the native fields captured and hashed by the
+    /// rollback runner's spatial participant. Overrides and schema fallback are
+    /// independent writers and do not inherit coverage from a component name.
+    pub(crate) fn rollback_covered(
+        &self,
+        component: &ComponentTypeId,
+        path: &ComponentFieldPath,
+    ) -> bool {
+        self.get(component)
+            .is_some_and(|writer| writer.native_transform)
+            && TransformField3d::parse(path).is_some()
+    }
+
     pub(crate) fn has_transform_override(&self, component: &ComponentTypeId) -> bool {
         self.get(component)
             .is_some_and(|applier| !applier.native_transform)

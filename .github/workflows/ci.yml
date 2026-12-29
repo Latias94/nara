@@ -71,7 +71,7 @@ jobs:
           python -m unittest tools.gallery.test_gallery tools.gallery.test_wasm_report tools.ci.test_ci_tools
           python tools/ci/check_doc_commands.py
           python tools/gallery/build_gallery.py --check-only
-      - uses: &install-tools taiki-e/install-action@062d82859d20a0f57c83c675991076a8024f2d02 # v2.91.1
+      - uses: &install-tools taiki-e/install-action@72c3ce8c13229c05980c8b8d810f42bc12148908 # v2.91.12
         with:
           tool: cargo-deny@0.19.9
           fallback: none
@@ -112,7 +112,7 @@ jobs:
       - name: Test dependency boundary checks
         run: python -m unittest ci.test_check_boundaries
       - name: Test Web Export bootstrap and WebGPU telemetry
-        run: node --test crates/nara_cook/src/delivery/web/boot.test.mjs tools/webgpu_e2e/telemetry.test.mjs
+        run: node --test crates/nara_cook/src/delivery/web/boot.test.mjs tools/webgpu_e2e/telemetry.test.mjs tools/webgpu_e2e/dw5.test.mjs
       - name: Check DW-10 narrow native features
         run: |
           cargo check --locked -p nara_render_host --no-default-features --features winit
@@ -183,11 +183,11 @@ jobs:
             cargo check --manifest-path "$starter/Cargo.toml" --locked --no-default-features --features desktop --bin game
             wgpu=$(cargo tree --manifest-path "$starter/Cargo.toml" --locked --target all --features desktop --invert wgpu --depth 0 --color never)
             test "$wgpu" = 'wgpu v30.0.2'
+            cargo test --manifest-path "$starter/Cargo.toml" --locked --features desktop --bin game
+            cargo check --manifest-path "$starter/Cargo.toml" --locked --no-default-features --features editor-play --tests
           done
           starter="$RUNNER_TEMP/smoke-game-3d/Cargo.toml"
           python -c 'import sys; from ci.check_boundaries import check_play_features; check_play_features("--manifest-path", sys.argv[1], "--no-default-features", "--features", "desktop")' "$starter"
-          cargo check --manifest-path "$starter" --locked --no-default-features --features editor-play --tests
-          cargo test --manifest-path "$starter" --locked --features desktop --bin game
       - *prune-rust-cache
 
   workspace:
@@ -419,7 +419,16 @@ jobs:
           fi
       - name: Test Wave 113 cross-track CPU contracts
         if: matrix.suite == 'core' && runner.os == 'Linux'
-        run: cargo nextest run --locked --profile ci --test dw9_cross_track --features audio,presentation-ui,ui-source,dev-agent,net-rollback,narrative,content --no-tests fail
+        run: |
+          cargo nextest run --locked --profile ci --test dw9_cross_track --features audio,presentation-ui,ui-source,dev-agent,net-rollback,narrative,content --no-tests fail
+          cargo nextest run --locked --profile ci --test dw9_cross_track --no-default-features --features net-rollback,audio,scene-cooked -E 'test(/^timeline::/)' --no-tests fail
+      - name: Test Wave 120 camera-rig narrow runtime, browser net adapter, and Spine2D bridge
+        if: matrix.suite == 'core' && runner.os == 'Linux'
+        run: |
+          cargo nextest run --locked --profile ci -p nara_camera_rig --no-default-features --features runtime --no-tests fail
+          cargo nextest run --locked --profile ci -p nara_net_web --no-tests fail
+          cargo nextest run --locked --profile ci -p nara_spine2d --no-default-features --no-tests fail
+          cargo nextest run --locked --profile ci -p nara_spine2d --all-features --no-tests fail
       - name: Test deterministic networking and physics rollback
         if: matrix.suite == 'core'
         run: cargo nextest run --locked -p nara_net --all-features --no-tests fail
@@ -728,6 +737,9 @@ jobs:
       - run: cargo check -p nara_net --locked --all-features --lib --target wasm32-unknown-unknown
       - run: cargo check -p nara --locked --lib --no-default-features --features full-2d,net-rollback --target wasm32-unknown-unknown
       - run: cargo check -p nara --locked --lib --no-default-features --features full-3d,net-rollback --target wasm32-unknown-unknown
+      - run: cargo check -p nara --locked --lib --no-default-features --features full-2d,net-rollback,net-browser --target wasm32-unknown-unknown
+      - run: cargo check -p nara_net_web --locked --lib --target wasm32-unknown-unknown
+      - run: cargo check -p nara_spine2d --locked --lib --all-features --target wasm32-unknown-unknown
       - run: cargo check -p nara_gi_3d --locked --lib --target wasm32-unknown-unknown
       - run: cargo check -p nara --locked --no-default-features --features 2d --lib --target wasm32-unknown-unknown
       - run: cargo check -p nara --locked --no-default-features --features 3d --lib --target wasm32-unknown-unknown

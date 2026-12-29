@@ -2012,6 +2012,14 @@ class ToolTargetTests(unittest.TestCase):
         with self.assertRaisesRegex(SystemExit, r"qualify.py:1 references unknown bin target nara in nara_project"):
             self.check()
 
+    def test_allows_standalone_fixture_builds_outside_repo(self):
+        self.qualify.write_text(
+            'run([*CARGO, "build", "--bin", "dw5_host"], project, env)\n'
+            'run([*CARGO, "build", "-p", "nara_cli", "--bin", "nara"], REPO, env)\n',
+            encoding="utf-8",
+        )
+        self.check()
+
     def test_rejects_stale_documented_tool_targets(self):
         for command, diagnostic in (
             ("cargo install --locked --path crates/nara_project --bin nara", "unknown bin target nara in nara_project"),

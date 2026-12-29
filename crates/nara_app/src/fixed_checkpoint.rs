@@ -361,10 +361,11 @@ impl App {
         self.rollback_messages.iter().map(|m| (m.id, m.name))
     }
     pub fn fixed_checkpoint_keys(&self) -> impl Iterator<Item = &'static str> + '_ {
-        self.fixed_checkpoints.keys().copied()
+        self.simulation_checkpoints()
+            .map(|descriptor| descriptor.key)
     }
     pub fn fixed_checkpoint_count(&self) -> usize {
-        self.fixed_checkpoints.len()
+        self.fixed_checkpoint_keys().count()
     }
 
     pub const fn is_checkpoint_tainted(&self) -> bool {
@@ -382,7 +383,7 @@ impl App {
         let unknown_plugins: Vec<_> = report.unknown_plugins().collect();
         let uncovered_checkpointable_plugins: Vec<_> =
             report.uncovered_checkpointable_plugins().collect();
-        let registered_checkpoints = self.fixed_checkpoints.len();
+        let registered_checkpoints = self.fixed_checkpoint_keys().count();
         let admitted = !self.checkpoint_tainted
             && incompatible_plugins.is_empty()
             && unknown_plugins.is_empty()

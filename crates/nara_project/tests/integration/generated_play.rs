@@ -83,6 +83,15 @@ fn generated_starters_reload_authored_products() -> Result<(), Box<dyn Error>> {
         let project = temporary.path().join(name);
         create_project_with_template(&project, "generated-play", &checkout, template)?;
         fs::copy(checkout.join("Cargo.lock"), project.join("Cargo.lock"))?;
+        // Test the unmodified starter before installing the reload probe.
+        if !snapshot {
+            let status = Command::new(env!("CARGO"))
+                .current_dir(&project)
+                .env("CARGO_TARGET_DIR", &target)
+                .arg("test")
+                .status()?;
+            assert!(status.success(), "generated {name} headless tests failed");
+        }
         prepare_edits(&project, template, snapshot)?;
         instrument_runner(&project, template, snapshot)?;
         let mut cargo = Command::new(env!("CARGO"));
@@ -126,14 +135,10 @@ fn instrument_runner(
         "\nmod generated_play_probe;\n",
     )?;
     if snapshot {
-        let build = match template {
-            StarterTemplate::TwoD => "build_app(source, entry)?",
-            StarterTemplate::ThreeD => "build_app(source, entry, None)?",
-        };
         insert_probe(
             &project.join("src/editor_play.rs"),
             "run_supervised_play(",
-            &format!("super::generated_play_probe::run({build}, entry, true)"),
+            "super::generated_play_probe::run(app, entry, true)",
             "",
         )?;
     }

@@ -1,7 +1,7 @@
 use crate::{NetError, schema::Reader};
 use reelback_core::{BeforeFrame, ChecksumBasis, PayloadLimits, SessionId, Timestamp};
 use std::{
-    collections::{BTreeMap, VecDeque},
+    collections::{BTreeMap, BTreeSet},
     sync::Arc,
 };
 const HEADER: usize = 84;
@@ -144,17 +144,19 @@ type Key = (SessionId, u64);
 pub struct ChunkedBulkReceiver {
     limits: BulkTransferLimits,
     active: BTreeMap<Key, Pending>,
-    closed: VecDeque<Key>,
-    // Compact old tombstones without reopening timed-out IDs on late packets.
-    retired_through: BTreeMap<SessionId, u64>,
+    closed: BTreeMap<SessionId, ClosedTransfers>,
+}
+#[derive(Default)]
+struct ClosedTransfers {
+    recent: BTreeSet<u64>,
+    retired_through: Option<u64>,
 }
 impl ChunkedBulkReceiver {
     pub fn new(limits: BulkTransferLimits) -> Self {
         Self {
             limits,
             active: BTreeMap::new(),
-            closed: VecDeque::new(),
-            retired_through: BTreeMap::new(),
+            closed: BTreeMap::new(),
         }
     }
     pub fn in_flight(&self, peer: Option<SessionId>) -> usize {
@@ -167,13 +169,15 @@ impl ChunkedBulkReceiver {
     // Keep a bounded reordering window independent of the active quota. A
     // canceled/completed transfer must release its slot immediately. Older
     // packets below the compacted floor can only finish an already active ID.
-    fn close(&mut self, key: Key) {
-        self.closed.push_back(key);
-        if self.closed.len() > self.limits.max_transfers
-            && let Some(oldest) = self.closed.pop_front()
-        {
-            let floor = self.retired_through.entry(oldest.0).or_default();
-            *floor = (*floor).max(oldest.1);
+    fn close(&mut self, (peer, id): Key) {
+        let closed = self.closed.entry(peer).or_default();
+        if closed.retired_through.is_some_and(|floor| id <= floor) {
+            return;
+        }
+        closed.recent.insert(id);
+        // Compact by ID, never by arrival order or activity on a different session.
+        if closed.recent.len() > self.limits.max_transfers {
+            closed.retired_through = closed.recent.pop_first();
         }
     }
     pub fn expire(&mut self, now: Timestamp) -> Vec<Key> {
@@ -200,9 +204,8 @@ impl ChunkedBulkReceiver {
         }
     }
     pub fn retire(&mut self, peer: SessionId) {
-        self.retired_through.remove(&peer);
+        self.closed.remove(&peer);
         self.active.retain(|(p, _), _| *p != peer);
-        self.closed.retain(|(p, _)| *p != peer)
     }
     pub fn receive(
         &mut self,
@@ -245,17 +248,15 @@ impl ChunkedBulkReceiver {
         {
             return Err(err("invalid chunk geometry"));
         }
-        if self.closed.contains(&key) {
-            return Ok(None);
-        }
         let header = Reader(packet).array::<80>()?;
         let expires = now.saturating_add_micros(self.limits.timeout_micros);
         if !self.active.contains_key(&key) {
-            if self
-                .retired_through
-                .get(&peer)
-                .is_some_and(|id| anchor.transfer_id <= *id)
-            {
+            if self.closed.get(&peer).is_some_and(|closed| {
+                closed.recent.contains(&anchor.transfer_id)
+                    || closed
+                        .retired_through
+                        .is_some_and(|id| anchor.transfer_id <= id)
+            }) {
                 return Ok(None);
             }
             if self.active.len() >= self.limits.max_transfers
