@@ -92,11 +92,10 @@ impl PipelineCompiler {
         replay: Option<&ReplayShader>,
     ) -> wgpu::RenderPipeline {
         let device = &self.device;
-        let (view, uses_material, vertex, fragment, primitive, write, compare, target) = match kind
-        {
+        let uses_material = kind.uses_material_group();
+        let (view, vertex, fragment, primitive, write, compare, target) = match kind {
             PassPipeline::Mesh(key, format, _, layer, ..) => (
                 view_layout,
-                true,
                 "vs_mesh",
                 Some(match (key.alpha, key.dithered) {
                     (PsoAlphaMode::Opaque, false) => "fs_opaque",
@@ -120,7 +119,6 @@ impl PipelineCompiler {
             ),
             PassPipeline::Wireframe(key, format, _) => (
                 view_layout,
-                false,
                 "vs_mesh",
                 Some(if key.dithered {
                     "fs_wireframe_lod"
@@ -138,7 +136,6 @@ impl PipelineCompiler {
                 } else {
                     &self.sky
                 },
-                false,
                 "vs_sky",
                 Some(mrt.background_entry(if atmosphere {
                     BackgroundPass::Atmosphere
@@ -155,7 +152,6 @@ impl PipelineCompiler {
             ),
             PassPipeline::Depth(key, _, _) => (
                 view_layout,
-                key.alpha == PsoAlphaMode::Mask,
                 "vs_mesh",
                 match (key.alpha == PsoAlphaMode::Mask, key.dithered) {
                     (false, false) => None,
@@ -170,7 +166,6 @@ impl PipelineCompiler {
             ),
             PassPipeline::Motion(key, samples, wireframe) => (
                 view_layout,
-                key.alpha == PsoAlphaMode::Mask,
                 "vs",
                 Some(match (key.alpha == PsoAlphaMode::Mask, key.dithered) {
                     (false, false) => "fs_opaque",
@@ -196,7 +191,6 @@ impl PipelineCompiler {
             ),
             PassPipeline::SurfaceReplay(key, _, output, _) => (
                 view_layout,
-                true,
                 "vs_mesh",
                 Some(
                     match (output, key.alpha == PsoAlphaMode::Mask, key.dithered) {
@@ -229,7 +223,6 @@ impl PipelineCompiler {
             ),
             PassPipeline::Outline(key, _, occluded) => (
                 view_layout,
-                key.alpha != PsoAlphaMode::Opaque,
                 "vs_mesh",
                 Some(match (key.alpha, key.dithered) {
                     (PsoAlphaMode::Opaque, false) => "fs_outline",
@@ -254,7 +247,6 @@ impl PipelineCompiler {
             ),
             PassPipeline::MToonOutline(key, format, _, layer, _) => (
                 view_layout,
-                true,
                 "vs_mesh",
                 Some(match (key.alpha, key.dithered) {
                     (PsoAlphaMode::Opaque, false) => "fs_opaque",
@@ -271,7 +263,6 @@ impl PipelineCompiler {
             ),
             PassPipeline::Shadow(key) => (
                 view_layout,
-                key.alpha == PsoAlphaMode::Mask,
                 "vs_shadow",
                 match (key.alpha == PsoAlphaMode::Mask, key.dithered) {
                     (true, _) => Some("fs_shadow_mask"),

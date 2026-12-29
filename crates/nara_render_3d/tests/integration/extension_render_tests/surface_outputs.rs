@@ -691,12 +691,12 @@ fn opaque_mrt_demand_adds_only_one_background_draw_and_no_steady_allocations() {
 }
 
 #[test]
-#[ignore = "requires native Vulkan"]
+#[ignore = "requires a native WGPU adapter"]
 fn mrt_prewarm_avoids_cold_pipelines_on_first_opaque_frame() {
     use nara_pbr_shader::{
         MaterialLayoutTier, PsoAlphaMode, PsoManifest, PsoManifestEntry, PsoPassMask,
     };
-    let gpu = vulkan();
+    let gpu = request_gpu();
     let manifest = PsoManifest::new([PsoManifestEntry {
         tier: MaterialLayoutTier::FullPbr,
         alpha: PsoAlphaMode::Opaque,
@@ -819,6 +819,16 @@ fn mrt_prewarm_avoids_cold_pipelines_on_first_opaque_frame() {
     ] {
         assert!(passes.contains(&PassId(name)), "{passes:?}");
     }
-    assert_eq!(report.work.created_pipeline_calls, 0, "{passes:?}");
+    assert_eq!(
+        report.work.created_pipeline_calls,
+        0,
+        "{passes:?}, cold pipelines: {:?}",
+        renderer
+            .passes_mut()
+            .view_pass_mut::<Gpu3dPass>(pipeline)
+            .unwrap()
+            .frame_pso_stats()
+            .creations_by_pass
+    );
     renderer.check_errors().unwrap();
 }

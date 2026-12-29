@@ -462,6 +462,17 @@ impl PassPipeline {
         }
     }
 
+    pub(super) fn uses_material_group(self) -> bool {
+        match self {
+            Self::Mesh(..) | Self::SurfaceReplay(..) | Self::MToonOutline(..) => true,
+            Self::Depth(key, ..) | Self::Motion(key, ..) | Self::Shadow(key) => {
+                key.alpha == PsoAlphaMode::Mask
+            }
+            Self::Outline(key, ..) => key.alpha != PsoAlphaMode::Opaque,
+            Self::Wireframe(..) | Self::Sky(..) => false,
+        }
+    }
+
     pub(super) fn uses_motion(self) -> bool {
         matches!(self, Self::Motion(..)) || matches!(self, Self::Mesh(.., mrt, _) if mrt.velocity)
     }

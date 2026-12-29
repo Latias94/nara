@@ -1,4 +1,3 @@
-use nara_pbr_shader::PsoAlphaMode;
 use nara_render_core::gpu::mesh_asset::{AuxVertex, PooledMesh, index_ranges};
 use std::ops::Range;
 
@@ -85,7 +84,8 @@ impl DeviceData {
             frame,
         )?;
         let tier = prepared.tier;
-        let textures = (pass.uses_surface(key.alpha) && !matches!(pass, DrawPass::Motion(_, true)))
+        let textures = kind
+            .uses_material_group()
             .then(|| {
                 if bindless {
                     return self.images.bindless_group();
@@ -306,21 +306,6 @@ pub(super) enum DrawPass {
     Outline(MsaaSamples),
     MToonOutline(wgpu::TextureFormat, MsaaSamples, DrawLayer),
     Shadow,
-}
-
-impl DrawPass {
-    fn uses_surface(self, alpha: PsoAlphaMode) -> bool {
-        match self {
-            Self::Scene(..)
-            | Self::Oit
-            | Self::Probe
-            | Self::SurfaceReplay(..)
-            | Self::MToonOutline(..) => true,
-            Self::Wireframe(..) => false,
-            Self::Depth(..) | Self::Motion(..) | Self::Shadow => alpha == PsoAlphaMode::Mask,
-            Self::Outline(..) => alpha != PsoAlphaMode::Opaque,
-        }
-    }
 }
 
 enum CommandMesh {
