@@ -16,6 +16,7 @@ pub(super) struct Crossing {
     pub time: f64,
     pub track: usize,
     pub kind: CrossingKind,
+    pub marker_index: u32,
 }
 
 #[derive(Debug, PartialEq)]
@@ -30,6 +31,7 @@ impl EventIndex {
                     time: f64::from(time),
                     track,
                     kind: CrossingKind::Marker(index),
+                    marker_index: index as u32,
                 })
             };
             match data {
@@ -54,6 +56,7 @@ impl EventIndex {
                             points.push(Crossing {
                                 time: f64::from(interval.start_secs),
                                 track,
+                                marker_index: 2 * index as u32,
                                 kind: CrossingKind::Activation(true),
                             });
                         }
@@ -64,6 +67,7 @@ impl EventIndex {
                             points.push(Crossing {
                                 time: f64::from(interval.end_secs),
                                 track,
+                                marker_index: 2 * index as u32 + 1,
                                 kind: CrossingKind::Activation(false),
                             });
                         }
@@ -81,9 +85,12 @@ impl EventIndex {
         Self(points)
     }
 
-    fn at(&self, time: f64) -> &[Crossing] {
-        let start = self.0.partition_point(|point| point.time < time);
-        let end = self.0.partition_point(|point| point.time <= time);
+    pub(super) fn is_empty(&self) -> bool {
+        self.0.is_empty()
+    }
+    pub(super) fn at<T: PartialOrd>(&self, time: T, key: impl Fn(f64) -> T) -> &[Crossing] {
+        let start = self.0.partition_point(|point| key(point.time) < time);
+        let end = self.0.partition_point(|point| key(point.time) <= time);
         &self.0[start..end]
     }
 }
@@ -118,6 +125,7 @@ impl Cursor {
 
 pub(super) struct ClockStep {
     pub cursor: Cursor,
+    pub fixed: Option<super::FixedTimelineCursor>,
     pub crossings: Vec<Crossing>,
     pub finished: bool,
 }
@@ -126,6 +134,7 @@ impl ClockStep {
     pub(super) const fn new(cursor: Cursor) -> Self {
         Self {
             cursor,
+            fixed: None,
             crossings: Vec::new(),
             finished: false,
         }
@@ -135,7 +144,13 @@ impl ClockStep {
         &mut self,
         index: &EventIndex,
     ) -> Result<(), TimelinePlaybackError> {
-        self.extend(index.at(self.cursor.time).iter().copied().filter(is_marker))
+        self.extend(
+            index
+                .at(self.cursor.time, |t| t)
+                .iter()
+                .copied()
+                .filter(is_marker),
+        )
     }
 
     pub(super) fn seek(
@@ -227,7 +242,7 @@ impl ClockStep {
         }
     }
 
-    fn extend(
+    pub(super) fn extend(
         &mut self,
         points: impl IntoIterator<Item = Crossing>,
     ) -> Result<(), TimelinePlaybackError> {
@@ -246,19 +261,32 @@ impl ClockStep {
         from: f64,
         to: f64,
     ) -> Result<(), TimelinePlaybackError> {
+        self.cross_by(index, from, to, |t| t)
+    }
+
+    pub(super) fn cross_by<T: PartialOrd>(
+        &mut self,
+        index: &EventIndex,
+        from: T,
+        to: T,
+        key: impl Fn(f64) -> T,
+    ) -> Result<(), TimelinePlaybackError> {
         let points = &index.0;
         if from < to {
-            let start = points.partition_point(|point| point.time <= from);
-            let end = points.partition_point(|point| point.time <= to);
+            let start = points.partition_point(|point| key(point.time) <= from);
+            let end = points.partition_point(|point| key(point.time) <= to);
             self.extend(points[start..end].iter().copied())?;
         } else if to < from {
-            let start = points.partition_point(|point| point.time < to);
-            let end = points.partition_point(|point| point.time <= from);
-            for group in points[start..end].chunk_by(|a, b| a.time == b.time).rev() {
+            let start = points.partition_point(|point| key(point.time) < to);
+            let end = points.partition_point(|point| key(point.time) <= from);
+            for group in points[start..end]
+                .chunk_by(|a, b| key(a.time) == key(b.time))
+                .rev()
+            {
                 // Markers fire on arrival. Activation changes when leaving the inclusive side.
                 self.extend(group.iter().filter_map(|&point| match point.kind {
-                    CrossingKind::Marker(_) if point.time < from => Some(point),
-                    CrossingKind::Activation(active) if point.time > to => Some(Crossing {
+                    CrossingKind::Marker(_) if key(point.time) < from => Some(point),
+                    CrossingKind::Activation(active) if key(point.time) > to => Some(Crossing {
                         kind: CrossingKind::Activation(!active),
                         ..point
                     }),
@@ -275,22 +303,43 @@ impl ClockStep {
         forward: bool,
         duration: f64,
     ) -> Result<(), TimelinePlaybackError> {
+        self.wrap_by(index, forward, duration, |t| t)
+    }
+
+    pub(super) fn wrap_by<T: PartialOrd>(
+        &mut self,
+        index: &EventIndex,
+        forward: bool,
+        duration: f64,
+        key: impl Fn(f64) -> T,
+    ) -> Result<(), TimelinePlaybackError> {
         if forward {
-            self.extend(index.at(0.0).iter().copied())
+            self.extend(index.at(key(0.0), &key).iter().copied())
         } else {
-            self.extend(index.at(0.0).iter().filter_map(|point| match point.kind {
-                CrossingKind::Activation(true) => Some(Crossing {
-                    time: duration,
-                    kind: CrossingKind::Activation(false),
-                    ..*point
-                }),
-                _ => None,
-            }))?;
-            self.extend(index.at(duration).iter().copied().filter(is_marker))
+            self.extend(
+                index
+                    .at(key(0.0), &key)
+                    .iter()
+                    .filter_map(|point| match point.kind {
+                        CrossingKind::Activation(true) => Some(Crossing {
+                            time: duration,
+                            kind: CrossingKind::Activation(false),
+                            ..*point
+                        }),
+                        _ => None,
+                    }),
+            )?;
+            self.extend(
+                index
+                    .at(key(duration), &key)
+                    .iter()
+                    .copied()
+                    .filter(is_marker),
+            )
         }
     }
 }
 
-fn is_marker(point: &Crossing) -> bool {
+pub(super) fn is_marker(point: &Crossing) -> bool {
     matches!(point.kind, CrossingKind::Marker(_))
 }

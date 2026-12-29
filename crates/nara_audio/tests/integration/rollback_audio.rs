@@ -2,6 +2,8 @@ use nara_asset::{Assets, Handle, allocate_anonymous_handle};
 use nara_audio::*;
 fn cue(tick: u64, clip: Handle<AudioClip>) -> AudioCueIntent {
     AudioCueIntent {
+        volume: 1.0,
+        pitch: 1.0,
         key: AudioCueKey {
             sim_tick: tick,
             source: AudioSourceId(42),
@@ -290,4 +292,98 @@ fn t15_retryable_rejection_does_not_consume_a_start() {
     assert_eq!(ledger.physical_starts(c.key), 0);
     assert!(render(&mut m, 128).iter().any(|s| *s > 0.));
     assert_eq!(ledger.physical_starts(c.key), 1);
+}
+
+#[test]
+fn restoring_a_partly_faded_cue_keeps_its_original_sample_position() {
+    let mut mixer = AudioMixer::mock().unwrap();
+    let mut reference = AudioMixer::mock().unwrap();
+    let mut clips = Assets::default();
+    let handle = allocate_anonymous_handle().unwrap();
+    let samples: Vec<_> = (0..4096).map(|i| ((i % 37) + 1) as f32 / 512.).collect();
+    let clip = AudioClip::from_mono_f32(48000, &samples).unwrap();
+    reference.play_one_shot(&clip, &AudioBusId::SFX).unwrap();
+    clips.insert(handle, clip);
+    let mut ledger = AudioRollbackReconciler::default();
+    let mut intent = cue(1, handle);
+    intent.policy = AudioConfirmationPolicy::Speculative {
+        grace_frames: 0,
+        fade_frames: 256,
+    };
+    for (generation, count) in [(0, 128), (1, 128), (2, 512)] {
+        ledger.begin_replay_batch(1, 1, generation).unwrap();
+        ledger
+            .record_tick_cues(
+                1,
+                if generation == 1 {
+                    &[]
+                } else {
+                    std::slice::from_ref(&intent)
+                },
+            )
+            .unwrap();
+        ledger.finish_replay_batch(&mut mixer, &clips).unwrap();
+        let actual = render(&mut mixer, count);
+        let expected = render(&mut reference, count);
+        match generation {
+            0 => assert_eq!(actual, expected),
+            1 => assert!(actual[240] > 0. && actual[240] < expected[240]),
+            _ => {
+                assert!(actual[0] > 0. && actual[0] < expected[0]);
+                assert_eq!(actual[512..], expected[512..]);
+            }
+        }
+        assert_eq!(ledger.physical_starts(intent.key), 1);
+        assert_eq!(ledger.snapshot().duplicate_starts, 0);
+    }
+}
+
+#[test]
+fn gain_and_pitch_are_normalized_before_reconciliation_and_reach_pcm() {
+    let mut ledger = AudioRollbackReconciler::default();
+    let mut clips = Assets::default();
+    let handle = allocate_anonymous_handle().unwrap();
+    let frames: Vec<_> = (0..8192).map(|i| (i % 31) as f32 / 256.).collect();
+    clips.insert(handle, AudioClip::from_mono_f32(48000, &frames).unwrap());
+    let mut mixer = AudioMixer::mock().unwrap();
+    let mut reference = AudioMixer::mock().unwrap();
+    let mut intent = cue(1, handle);
+    for (generation, volume, pitch) in [(0, 0.35, 1.5), (1, 0.35, 1.5), (2, 3., 0.1), (3, 2., 0.25)]
+    {
+        intent.volume = volume;
+        intent.pitch = pitch;
+        ledger.begin_replay_batch(1, 1, generation).unwrap();
+        ledger
+            .record_tick_cues(1, std::slice::from_ref(&intent))
+            .unwrap();
+        ledger.finish_replay_batch(&mut mixer, &clips).unwrap();
+        if generation == 0 {
+            reference
+                .play_one_shot_with(
+                    clips.get(handle).unwrap(),
+                    OneShotOptions::default().with_volume(0.35).with_pitch(1.5),
+                )
+                .unwrap();
+            let pcm = render(&mut mixer, 256);
+            assert!(pcm.iter().any(|&s| s > 0.));
+            assert_eq!(pcm, render(&mut reference, 256));
+        } else {
+            render(&mut mixer, 256);
+        }
+        assert_eq!(
+            ledger.physical_starts(intent.key),
+            if generation < 2 { 1 } else { 2 }
+        );
+        assert_eq!(ledger.snapshot().duplicate_starts, 0);
+    }
+    let before = ledger.snapshot();
+    ledger.begin_replay_batch(1, 2, 4).unwrap();
+    ledger.record_tick_cues(1, &[cue(1, handle)]).unwrap();
+    let mut invalid = cue(2, handle);
+    invalid.pitch = f32::NAN;
+    assert!(ledger.record_tick_cues(2, &[invalid]).is_err());
+    assert!(ledger.finish_replay_batch(&mut mixer, &clips).is_err());
+    assert_eq!(ledger.snapshot(), before);
+    render(&mut mixer, 128);
+    assert_eq!(ledger.physical_starts(intent.key), 2);
 }
