@@ -1,10 +1,76 @@
 use super::*;
 use crate::gpu::{ImageProducerContext, ImageProduction, RenderGraphPassKind, begin_color_pass};
 
+// The worker instantiates recording with () and has no path to an ECS borrow.
+// Synchronous extensions keep their per-invocation preparation semantics.
+pub(super) trait RecordingInputs: Copy {
+    const FROZEN: bool;
+    fn prepare_overlays(self, _: &mut RenderPassRegistry, _: &RenderFramePacket) {}
+    fn prepare_effect(
+        self,
+        _: &mut dyn crate::gpu::PostProcessPass,
+        _: &RenderFramePacket,
+        _: crate::gpu::PostProcessInvocation<'_>,
+    ) {
+    }
+    fn produce(
+        self,
+        producer: &mut dyn crate::gpu::PersistentImageProducer,
+        context: &mut ImageProducerContext<'_, ()>,
+    ) -> Result<ImageProduction, WgpuRenderError>;
+}
+
+#[cfg(not(target_family = "wasm"))]
+impl RecordingInputs for () {
+    const FROZEN: bool = true;
+    fn produce(
+        self,
+        producer: &mut dyn crate::gpu::PersistentImageProducer,
+        context: &mut ImageProducerContext<'_, ()>,
+    ) -> Result<ImageProduction, WgpuRenderError> {
+        producer.record_extracted(context)
+    }
+}
+
+impl RecordingInputs for &World {
+    const FROZEN: bool = false;
+    fn prepare_overlays(self, passes: &mut RenderPassRegistry, packet: &RenderFramePacket) {
+        passes.prepare(self, packet);
+    }
+    fn prepare_effect(
+        self,
+        effect: &mut dyn crate::gpu::PostProcessPass,
+        frame: &RenderFramePacket,
+        invocation: crate::gpu::PostProcessInvocation<'_>,
+    ) {
+        effect.prepare_view(self, frame, invocation);
+    }
+    fn produce(
+        self,
+        producer: &mut dyn crate::gpu::PersistentImageProducer,
+        context: &mut ImageProducerContext<'_, ()>,
+    ) -> Result<ImageProduction, WgpuRenderError> {
+        let mut local = ImageProducerContext {
+            world: self,
+            frame: context.frame,
+            image: context.image,
+            gpu: context.gpu,
+            encoder: context.encoder,
+            work: context.work,
+            resources: context.resources,
+            remaining: context.remaining,
+            committed: context.committed,
+        };
+        let production = producer.record(&mut local)?;
+        context.remaining = local.remaining;
+        Ok(production)
+    }
+}
+
 impl Renderer {
     pub(super) fn record_target(
         &mut self,
-        world: &World,
+        inputs: impl RecordingInputs,
         frame: &RenderInput,
         target: Option<RenderTargetView<'_>>,
         (plan, submission): (&TargetPlan, &SubmissionBindings),
@@ -37,7 +103,7 @@ impl Renderer {
                 entry.state.registration = frame.packet.image_registration().cloned();
                 entry.state.pending = true;
                 let mut context = ImageProducerContext {
-                    world,
+                    world: (),
                     frame: frame.packet(),
                     image,
                     gpu: &self.context,
@@ -47,7 +113,8 @@ impl Renderer {
                     remaining: plan.new_leases,
                     committed: entry.state.committed.as_ref().map(|(output, _)| output),
                 };
-                let output = match entry.producer.record(&mut context)? {
+                let production = inputs.produce(entry.producer.as_mut(), &mut context)?;
+                let output = match production {
                     ImageProduction::Updated(output) => {
                         if output.producer().is_some()
                             || !output.matches_target(&self.context, image)
@@ -130,16 +197,10 @@ impl Renderer {
             crate::frame::bind_recorded_images(&mut packet, images);
         }
         let views = packet.views();
-        let mut pipeline_frames = HashMap::new();
-        let routes = || views.iter().map(|view| view.pipeline(world));
-        let mut pipelines = routes();
-        if let Some(first) = pipelines.next()
-            && pipelines.any(|pipeline| pipeline != first)
-        {
-            for pipeline in routes() {
-                pipeline_frames
-                    .entry(pipeline)
-                    .or_insert_with(|| packet.for_pipeline(world, pipeline));
+        let mut pipeline_frames = frame.scoped.clone();
+        for scoped in pipeline_frames.values_mut() {
+            if !scoped.image_inputs().is_empty() {
+                crate::frame::bind_recorded_images(scoped, images);
             }
         }
         #[cfg(not(target_family = "wasm"))]
@@ -280,8 +341,16 @@ impl Renderer {
                             pass.write(0)?.target,
                             view.map(|index| views[index]),
                         );
-                        self.passes
-                            .record_post_process(index, invocation, world, context, pass)?;
+                        let effect = self.passes.effect_mut(index);
+                        inputs.prepare_effect(
+                            effect,
+                            context.frame,
+                            crate::gpu::PostProcessInvocation {
+                                view: context.active_view(),
+                                index: invocation,
+                            },
+                        );
+                        effect.record_invocation(context, pass, invocation)?;
                     }
                     FrameNode::BlitScene => {
                         context.set_node(pass.write(0)?.target, None, None, None);
@@ -582,5 +651,47 @@ fn parallel_threshold_and_mode_are_sampled_per_submission() {
             renderer.poll_gpu().unwrap();
             renderer.check_errors().unwrap();
         }
+        let mut builder = crate::RenderFrameBuilder::new(
+            RenderFrameSourceGeneration::try_acquire().unwrap(),
+            2,
+            &views,
+        );
+        builder.add_image(image);
+        let frame = builder.build().unwrap();
+        assert!(!renderer.passes().supports_pipelined_execution());
+        renderer
+            .passes_mut()
+            .enable_pipelined_view_pass::<Commands>(ViewPipelineId::RENDER_2D)
+            .unwrap();
+        let job = renderer
+            .extract_pipelined_frame(&world, &frame, &[])
+            .unwrap();
+        let transfer = renderer.into_thread_renderer();
+        let (transfer, output) = std::thread::spawn(move || {
+            let mut renderer = transfer.unpack();
+            let output = renderer.execute_extracted_frame(job).unwrap();
+            (renderer.into_thread_renderer(), output)
+        })
+        .join()
+        .unwrap();
+        let mut renderer = transfer.unpack();
+        renderer.finish_pipelined_output(&mut world, &output);
+        assert_eq!(
+            output.report.threading_status.effective,
+            RenderThreadingMode::Pipelined
+        );
+        assert_eq!(output.report.threading_status.pipelined_depth, 1);
+        assert_eq!(output.images.len(), 1);
+        renderer.poll_gpu().unwrap();
+        renderer.check_errors().unwrap();
+        renderer
+            .passes_mut()
+            .remove_view_pass(ViewPipelineId::RENDER_2D)
+            .unwrap();
+        renderer
+            .passes_mut()
+            .register_view_pass(ViewPipelineId::RENDER_2D, Commands(draws))
+            .unwrap();
+        assert!(!renderer.passes().supports_pipelined_execution());
     }
 }

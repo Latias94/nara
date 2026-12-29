@@ -5,6 +5,8 @@ pub mod capture;
 #[cfg(all(feature = "wgpu", not(target_family = "wasm")))]
 pub use capture::{ExternalCaptureController, ExternalCaptureGuard};
 
+#[cfg(all(feature = "wgpu", not(target_family = "wasm")))]
+pub mod pipelined;
 mod startup;
 pub use startup::{StartupPhase, StartupProgress};
 

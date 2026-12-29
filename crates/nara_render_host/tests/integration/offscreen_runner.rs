@@ -1280,3 +1280,289 @@ fn vulkan_runner_flushes_and_reuses_persistent_pipeline_cache() {
 
 #[path = "persistent_producer.rs"]
 mod persistent_producer;
+
+#[test]
+#[ignore = "requires native GPU"]
+fn vulkan_runner_pipelined_500_frames_barriers_and_overlap() {
+    exercise_pipelined_frames(crate::gpu::shared_gpu(None), true);
+}
+
+#[test]
+fn pipelined_handoff_and_barriers_without_native_gpu() {
+    // Combined runs with the core tests enable wgpu's validation-only backend.
+    if !wgpu::Instance::enabled_backend_features().contains(wgpu::Backends::NOOP) {
+        return;
+    }
+    let mut descriptor = wgpu::InstanceDescriptor::new_without_display_handle();
+    descriptor.backends = wgpu::Backends::NOOP;
+    descriptor.backend_options.noop = wgpu::NoopBackendOptions::enabled();
+    descriptor.backend_options.noop.features = Some(wgpu::Features::empty());
+    let gpu = GpuContext::request(wgpu::Instance::new(descriptor), None).unwrap();
+    exercise_pipelined_frames(gpu, false);
+    eprintln!("Completed 500 NOOP frames with ECS/render overlap and barriers");
+}
+
+fn exercise_pipelined_frames(gpu: GpuContext, rasterizes: bool) {
+    use nara_render_settings::{
+        RenderThreadingFallback::*, RenderThreadingMode::*, RenderThreadingStatus,
+    };
+    use std::{
+        sync::{
+            Arc,
+            atomic::{AtomicUsize, Ordering},
+            mpsc,
+        },
+        thread,
+    };
+    // The first background draw cannot finish until the following ECS Update runs.
+    struct Paint {
+        main: thread::ThreadId,
+        entered: mpsc::Sender<thread::ThreadId>,
+        resume: Option<mpsc::Receiver<()>>,
+        draws: Arc<AtomicUsize>,
+        published: Arc<AtomicUsize>,
+    }
+    impl nara_render_core::gpu::RenderPresentationHook for Paint {
+        fn on_presented(
+            &mut self,
+            _: &mut nara_ecs::World,
+            _: &nara_render_core::RenderFramePacket,
+        ) -> Result<(), WgpuRenderError> {
+            unreachable!("the stress test only submits image targets")
+        }
+
+        fn on_image_submitted(
+            &mut self,
+            _: &nara_ecs::World,
+            _: &nara_render_core::RenderFramePacket,
+        ) {
+            assert_eq!(thread::current().id(), self.main);
+            self.published.fetch_add(1, Ordering::Relaxed);
+        }
+    }
+    impl RenderPass for Paint {
+        fn presentation_hook(
+            &mut self,
+        ) -> Option<&mut dyn nara_render_core::gpu::RenderPresentationHook> {
+            Some(self)
+        }
+        #[cfg(not(target_family = "wasm"))]
+        fn pipelined_transfer(
+            &self,
+        ) -> Option<nara_render_core::gpu::post_process::RenderPassTransfer> {
+            Some(|pass| {
+                let pass: Box<dyn std::any::Any> = pass;
+                pass.downcast::<Self>().expect("registered pass type")
+            })
+        }
+        fn prepare(&mut self, _: &nara_ecs::World, _: &nara_render_core::RenderFramePacket) {
+            assert_eq!(thread::current().id(), self.main);
+        }
+        fn execute(&mut self, context: &mut RenderPassContext<'_>) -> Result<(), WgpuRenderError> {
+            if thread::current().id() != self.main {
+                assert_eq!(thread::current().name(), Some("nara-render-thread"));
+                if let Some(resume) = self.resume.take() {
+                    self.entered.send(thread::current().id()).unwrap();
+                    resume.recv_timeout(Duration::from_secs(10)).unwrap();
+                }
+                self.draws.fetch_add(1, Ordering::Relaxed);
+            }
+            drop(begin_color_pass(
+                context.encoder,
+                context.target.view,
+                "nara_pipelined_paint",
+                wgpu::LoadOp::Clear(wgpu::Color::GREEN),
+            ));
+            Ok(())
+        }
+    }
+    let (entered, ready) = mpsc::channel();
+    let (resume, wait) = mpsc::channel();
+    let main = thread::current().id();
+    let draws = Arc::new(AtomicUsize::new(0));
+    let published = Arc::new(AtomicUsize::new(0));
+    let ticks = Arc::new(AtomicUsize::new(0));
+    let updates = ticks.clone();
+    let mut app = App::new();
+    app.add_plugins(RenderPlugin::default()).unwrap();
+    app.add_systems(nara_app::prelude::Update, move |_: &mut nara_ecs::World| {
+        assert_eq!(thread::current().id(), main);
+        if updates.fetch_add(1, Ordering::Relaxed) == 2 {
+            resume.send(()).unwrap();
+        }
+    })
+    .unwrap();
+    let mut extent = Extent2d::new(32, 20).unwrap();
+    let builder =
+        OffscreenRunner::builder(gpu, app, extent, OffscreenRunnerConfig::default()).unwrap();
+
+    let mut runner = builder
+        .start_with(|renderer, _| -> Result<(), OffscreenRunnerError> {
+            renderer
+                .passes_mut()
+                .register_overlay(
+                    PassId("test.pipelined"),
+                    Paint {
+                        main,
+                        entered,
+                        resume: Some(wait),
+                        draws: draws.clone(),
+                        published: published.clone(),
+                    },
+                )
+                .unwrap();
+            Ok(())
+        })
+        .unwrap();
+    let delta = FixedTime::DEFAULT_TIMESTEP;
+    let baseline = runner.step(delta).unwrap();
+    assert_eq!(baseline.report.threading_status.effective, SingleThreaded);
+    let pixels = runner.readback_primary(&baseline).unwrap();
+    if rasterizes {
+        assert_eq!(pixels, [0, 255, 0, 255].repeat(32 * 20));
+    }
+    drop(baseline);
+    let active = RenderThreadingStatus {
+        requested: Pipelined,
+        effective: Pipelined,
+        fallback_reason: None,
+        parallel_encoders: 1,
+        pipelined_depth: 1,
+    };
+    let barrier = RenderThreadingStatus::single_threaded(Pipelined, Some(SyncBarrierRequested));
+    runner.set_threading_mode(Pipelined).unwrap();
+    let mut expected = 0;
+    for tick in 0..500 {
+        let resize = matches!(tick, 113 | 345);
+        if resize {
+            extent = if tick == 113 {
+                Extent2d::new(45, 23).unwrap()
+            } else {
+                Extent2d::new(32, 20).unwrap()
+            };
+            assert_eq!(runner.in_flight_depth(), 1);
+            runner.resize_primary(extent).unwrap();
+            assert_eq!(runner.in_flight_depth(), 0);
+        }
+        let pick = tick == 178;
+        if pick {
+            runner
+                .runtime_mut()
+                .apply_command(|world: &mut nara_ecs::World| {
+                    world.insert_resource(nara_render_host::pipelined::SyncRenderBarrier);
+                })
+                .unwrap();
+        }
+        let prior = runner.step_pipelined(delta).unwrap();
+        assert_eq!(
+            runner
+                .runtime()
+                .world()
+                .resource::<nara_render_core::gpu::GpuTelemetry>()
+                .threading_status,
+            runner.threading_status()
+        );
+        if resize || pick {
+            assert_eq!(runner.in_flight_depth(), 0);
+            assert_eq!(prior.unwrap().report.threading_status, barrier);
+        } else {
+            expected += 1;
+            assert_eq!(runner.threading_status(), active);
+            assert_eq!(runner.in_flight_depth(), 1);
+            assert_ne!(runner.worker_thread_id().unwrap(), main);
+            if tick == 0 {
+                assert_eq!(
+                    ready.recv_timeout(Duration::from_secs(10)).unwrap(),
+                    runner.worker_thread_id().unwrap()
+                );
+            }
+            if let Some(output) = prior {
+                assert_eq!(output.report.threading_status, active);
+                if tick % 79 == 27 {
+                    // Read the actual background output while its successor is in flight.
+                    // A fresh serial capture alone would miss a broken worker draw.
+                    let rendered = runner.readback_primary(&output).unwrap();
+                    assert_eq!(runner.in_flight_depth(), 0);
+                    if rasterizes {
+                        assert_eq!(
+                            rendered,
+                            [0, 255, 0, 255].repeat((extent.width * extent.height) as usize)
+                        );
+                    }
+                    if extent.width == 32 {
+                        assert_eq!(rendered, pixels);
+                    }
+                }
+            }
+        }
+        if tick % 79 == 27 || resize {
+            let capture = runner.capture_rgba8().unwrap();
+            assert_eq!(runner.threading_status(), barrier);
+            assert_eq!(runner.in_flight_depth(), 0);
+            if rasterizes {
+                assert_eq!(
+                    capture,
+                    [0, 255, 0, 255].repeat((extent.width * extent.height) as usize)
+                );
+            }
+            if extent.width == 32 {
+                assert_eq!(capture, pixels);
+            }
+        }
+        if tick == 256 {
+            for mode in [SameFrameParallel, SingleThreaded, Pipelined] {
+                runner.set_threading_mode(mode).unwrap();
+                assert_eq!(runner.in_flight_depth(), 0);
+                if mode != Pipelined {
+                    let output = runner.render_current().unwrap();
+                    assert_eq!(output.report.threading_status.requested, mode);
+                    if rasterizes {
+                        assert_eq!(
+                            runner.readback_primary(&output).unwrap(),
+                            [0, 255, 0, 255].repeat(45 * 23)
+                        );
+                    }
+                }
+            }
+        }
+    }
+    assert_eq!(
+        runner
+            .flush_and_sync()
+            .unwrap()
+            .unwrap()
+            .report
+            .threading_status,
+        active
+    );
+    assert_eq!(runner.in_flight_depth(), 0);
+    assert_eq!(ticks.load(Ordering::Relaxed), 501);
+    assert_eq!(draws.load(Ordering::Relaxed), expected);
+    assert_eq!(
+        published.load(Ordering::Relaxed) as u64,
+        runner.frame_index()
+    );
+    assert!(runner.flush_and_sync().unwrap().is_none());
+    // A local extension must disable handoff without losing the registered pass.
+    struct Local(Rc<Cell<bool>>);
+    impl RenderPass for Local {
+        fn execute(&mut self, _: &mut RenderPassContext<'_>) -> Result<(), WgpuRenderError> {
+            self.0.set(true);
+            Ok(())
+        }
+    }
+    let ran = Rc::new(Cell::new(false));
+    runner
+        .renderer_mut()
+        .passes_mut()
+        .register_overlay(PassId("test.local"), Local(ran.clone()))
+        .unwrap();
+    let local = runner.step_pipelined(delta).unwrap().unwrap();
+    assert!(ran.get());
+    assert_eq!(
+        local.report.threading_status,
+        RenderThreadingStatus::single_threaded(Pipelined, Some(MainThreadPassRequired))
+    );
+    assert_eq!(runner.in_flight_depth(), 0);
+    runner.finish().unwrap();
+}

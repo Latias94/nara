@@ -29,6 +29,24 @@ impl SubmissionLeases {
     }
 }
 
+type OwnedAttachment = (wgpu::TextureView, wgpu::TextureFormat, Extent2d);
+
+/// All data and attachment views needed to encode one validated submission.
+pub struct ExtractedPipelinedFrame {
+    jobs: Vec<(RenderInput, Option<OwnedAttachment>)>,
+    active_plans: Vec<TargetPlan>,
+    submission_plan: SubmissionPlan,
+    prepare_overlays: bool,
+    commit_empty: bool,
+    needs_fresh_extraction: HashSet<RenderTarget>,
+    world_id: nara_ecs::bevy_ecs::world::WorldId,
+    requested: RenderThreadingMode,
+    #[cfg(feature = "timestamp-support")]
+    profiling: (bool, bool, bool),
+    #[cfg(feature = "debug-draw")]
+    debug_shadows: bool,
+    work: WgpuNativeWorkStats,
+}
 impl Renderer {
     pub(super) fn submit(
         &mut self,
@@ -57,6 +75,177 @@ impl Renderer {
         prewarm_slice: PrewarmSlice<'_, '_>,
         acquire: impl FnOnce(&crate::gpu::work::GpuBoundary<'_>, &[WindowId]) -> Result<A, E>,
     ) -> Result<(Option<Result<RenderFrameOutput, WgpuRenderError>>, A), E>
+    where
+        A: AcquiredSurfaceFrames,
+    {
+        let (prepared, acquired) = self.prepare_with_acquire(
+            world,
+            jobs,
+            frame,
+            selected_images,
+            prewarm_slice,
+            |owner, needed| acquire(&owner, needed),
+        )?;
+        let output =
+            prepared.map(|prepared| prepared.and_then(|job| self.run_prepared(job, world)));
+        if let Some(Ok(output)) = &output {
+            self.finish_submission(world, output);
+        }
+        Ok((output, acquired))
+    }
+
+    /// Extracts an image frame or a set of already acquired window attachments.
+    #[cfg(not(target_family = "wasm"))]
+    pub fn extract_pipelined_frame(
+        &mut self,
+        world: &World,
+        frame: &RenderFrame,
+        windows: &[(WindowId, RenderTargetView<'_>)],
+    ) -> Result<ExtractedPipelinedFrame, WgpuRenderError> {
+        let inputs = RenderInput::capture_batch(world, frame);
+        let mut jobs = Vec::with_capacity(inputs.len());
+        for (input, slot) in inputs.iter().zip(window_slots(frame, windows, |e| e.0)) {
+            let attachment = match input.packet.target() {
+                RenderFrameTarget::Image(_) => None,
+                RenderFrameTarget::Window(_) => {
+                    let &(_, view) =
+                        slot.ok_or(WgpuRenderError::InvalidTarget("missing window attachment"))?;
+                    self.validate_attachment(input, view)?;
+                    Some(JobTarget::Attached(view))
+                }
+            };
+            jobs.push((input, attachment));
+        }
+        let (result, ()) = self.prepare_with_acquire::<(), WgpuRenderError>(
+            world,
+            &jobs,
+            Some(frame),
+            None,
+            (None, &mut None),
+            |_, _| Ok(()),
+        )?;
+        let job = result.ok_or(WgpuRenderError::TargetsBusy)??;
+        self.freeze_passes(world, &job)?;
+        Ok(job)
+    }
+
+    #[cfg(not(target_family = "wasm"))]
+    pub(super) fn freeze_passes(
+        &mut self,
+        world: &World,
+        job: &ExtractedPipelinedFrame,
+    ) -> Result<(), WgpuRenderError> {
+        if !self.passes.supports_pipelined_execution()
+            || job.requested != RenderThreadingMode::Pipelined
+        {
+            self.passes.finish_frame_extraction(false);
+            return Err(self.abort_pre_record_error(WgpuRenderError::InvalidTarget(
+                "frame requires main thread",
+            )));
+        }
+        self.passes.begin_overlays();
+        for ((input, _), plan) in job.jobs.iter().zip(&job.active_plans) {
+            if let TargetPlan::Producer(_) = plan {
+                if let RenderFrameTarget::Image(image) = input.packet.target()
+                    && let Some(entry) = self.passes.producers.get_mut(&image.image())
+                {
+                    entry.producer.extract(world, input.packet());
+                }
+                continue;
+            }
+            self.passes.prepare(world, input.packet());
+            if let Some(graph) = plan.graph() {
+                for pass in graph.graph.passes() {
+                    if let FrameNode::Effect {
+                        index,
+                        invocation,
+                        view,
+                    } = pass.node
+                    {
+                        self.passes.effect_mut(index).prepare_view(
+                            world,
+                            input.packet(),
+                            crate::gpu::PostProcessInvocation {
+                                view: view.map(|i| &input.packet.views()[i]),
+                                index: invocation,
+                            },
+                        );
+                    }
+                }
+            }
+        }
+        Ok(())
+    }
+
+    #[cfg(not(target_family = "wasm"))]
+    pub fn execute_extracted_frame(
+        &mut self,
+        job: ExtractedPipelinedFrame,
+    ) -> Result<RenderFrameOutput, WgpuRenderError> {
+        self.run_prepared(job, ())
+    }
+
+    pub fn finish_pipelined_output(&mut self, world: &mut World, output: &RenderFrameOutput) {
+        self.finish_submission(world, output);
+        self.publish_telemetry(world);
+    }
+
+    pub(super) fn finish_submission(&mut self, world: &World, output: &RenderFrameOutput) {
+        for target in &output.report.targets {
+            let image = target.image_output.map(|index| &output.images[index].1);
+            self.passes.on_submitted(world, &target.packet, image);
+        }
+        self.prune_image_presentations(world);
+        #[cfg(feature = "gpu-resource-stats")]
+        {
+            self.threading_status = output.report.threading_status;
+            self.material_submission = MaterialSubmissionStats::default();
+            if let Some(pass) = self.passes.view_renderer(crate::ViewPipelineId::RENDER_3D) {
+                for target in &output.report.targets {
+                    let id = target.packet.target().logical_id();
+                    let mut views = target
+                        .packet
+                        .views()
+                        .iter()
+                        .filter(|view| view.mapping_3d().is_some())
+                        .peekable();
+                    if let Some(view) = views.peek() {
+                        self.mesh_view = Some((id, view.id));
+                    }
+                    if let Some(provider) = self.material_provider {
+                        profile::add_target(
+                            &mut self.material_submission,
+                            views.filter_map(|view| provider(pass, id, view.id)),
+                        );
+                    }
+                }
+            }
+            self.native_work = Some((output.report.ticket.ticket(), output.report.work));
+        }
+    }
+    pub fn mark_sync_barrier(&mut self, output: &mut RenderFrameOutput) {
+        if !cfg!(target_family = "wasm")
+            && output.report.threading_status.requested == RenderThreadingMode::Pipelined
+        {
+            output.report.threading_status = RenderThreadingStatus::single_threaded(
+                RenderThreadingMode::Pipelined,
+                Some(RenderThreadingFallback::SyncBarrierRequested),
+            );
+            #[cfg(feature = "gpu-resource-stats")]
+            {
+                self.threading_status = output.report.threading_status;
+            }
+        }
+    }
+    pub(super) fn prepare_with_acquire<A, E>(
+        &mut self,
+        world: &World,
+        jobs: &[(&RenderInput, Option<JobTarget<'_>>)],
+        frame: Option<&RenderFrame>,
+        selected_images: SelectedImages<'_>,
+        prewarm_slice: PrewarmSlice<'_, '_>,
+        acquire: impl FnOnce(crate::gpu::work::GpuBoundary<'_>, &[WindowId]) -> Result<A, E>,
+    ) -> Result<(Option<Result<ExtractedPipelinedFrame, WgpuRenderError>>, A), E>
     where
         A: AcquiredSurfaceFrames,
     {
@@ -107,12 +296,12 @@ impl Renderer {
             self.passes
                 .begin_frame_extraction(&self.context, world, &frames, frame.is_some());
         }
-        let encoded = self.encode_submission(
+        let encoded = self.plan_submission(
             world,
             jobs,
             (frame.is_some(), frames.is_empty(), submission_id),
             (selected_images, prewarm_slice),
-            (&context, &owner),
+            (&context, owner),
             acquire,
         );
         let (result, acquired) = match encoded {
@@ -122,55 +311,19 @@ impl Renderer {
                 return Err(error);
             }
         };
-        let committed = result.as_ref().is_some_and(|res| {
-            res.as_ref()
-                .is_ok_and(|output| frames.is_empty() || !output.report.targets.is_empty())
-        });
-        self.passes.finish_frame_extraction(committed);
-        let Some(result) = result else {
-            return Ok((None, acquired));
-        };
-        let output = match result {
-            Ok(output) => output,
-            Err(error) => return Ok((Some(Err(error)), acquired)),
-        };
-        for target in &output.report.targets {
-            let image = target.image_output.map(|index| &output.images[index].1);
-            self.passes.on_submitted(world, &target.packet, image);
-        }
-        self.prune_image_presentations(world);
-        #[cfg(feature = "gpu-resource-stats")]
-        let mut output = output;
-        #[cfg(feature = "gpu-resource-stats")]
-        {
-            self.threading_status = output.report.threading_status;
-            self.material_submission = MaterialSubmissionStats::default();
-            if let Some(pass) = self.passes.view_renderer(crate::ViewPipelineId::RENDER_3D) {
-                for target in &output.report.targets {
-                    let id = target.packet.target().logical_id();
-                    let mut views = target
-                        .packet
-                        .views()
-                        .iter()
-                        .filter(|view| view.mapping_3d().is_some())
-                        .peekable();
-                    if let Some(view) = views.peek() {
-                        self.mesh_view = Some((id, view.id));
-                    }
-                    if let Some(provider) = self.material_provider {
-                        profile::add_target(
-                            &mut self.material_submission,
-                            views.filter_map(|view| provider(pass, id, view.id)),
-                        );
-                    }
-                }
-            }
-            native_work.collect(&mut output.report.work);
-            self.native_work = Some((output.report.ticket.ticket(), output.report.work));
-        }
-        Ok((Some(Ok(output)), acquired))
-    }
 
+        if !matches!(result, Some(Ok(_))) {
+            self.passes.finish_frame_extraction(false);
+        }
+        #[cfg(feature = "gpu-resource-stats")]
+        let result = result.map(|result| {
+            result.map(|mut job| {
+                native_work.collect(&mut job.work);
+                job
+            })
+        });
+        Ok((result, acquired))
+    }
     fn prune_image_presentations(&mut self, world: &World) {
         self.passes.prune_image_presentations(world, |image| {
             self.resources
@@ -178,15 +331,15 @@ impl Renderer {
         });
     }
 
-    fn encode_submission<A, E>(
+    fn plan_submission<A, E>(
         &mut self,
         world: &World,
         jobs: &[(&RenderInput, Option<JobTarget<'_>>)],
         (prepare_overlays, commit_empty, submission_id): (bool, bool, NonZeroU64),
         (selected_images, (prewarm_budget, prewarm)): (SelectedImages<'_>, PrewarmSlice<'_, '_>),
-        (context, owner): (&GpuContext, &crate::gpu::work::GpuBoundary<'_>),
-        acquire: impl FnOnce(&crate::gpu::work::GpuBoundary<'_>, &[WindowId]) -> Result<A, E>,
-    ) -> Result<(Option<Result<RenderFrameOutput, WgpuRenderError>>, A), E>
+        (context, owner): (&GpuContext, crate::gpu::work::GpuBoundary<'_>),
+        acquire: impl FnOnce(crate::gpu::work::GpuBoundary<'_>, &[WindowId]) -> Result<A, E>,
+    ) -> Result<(Option<Result<ExtractedPipelinedFrame, WgpuRenderError>>, A), E>
     where
         A: AcquiredSurfaceFrames,
     {
@@ -228,7 +381,7 @@ impl Renderer {
                 return Ok((Some(Err(error)), A::default()));
             }
         }
-        let outputs = jobs.iter().filter(|(_, target)| target.is_none()).count();
+
         let jobs: Vec<_> = jobs
             .iter()
             .map(|&(frame, target)| {
@@ -372,14 +525,10 @@ impl Renderer {
             .copied()
             .unwrap_or_default()
             .mode;
-        let parallel =
-            !cfg!(target_family = "wasm") && requested == RenderThreadingMode::SameFrameParallel;
-        let mut parallel_encoders = 0u32;
-        let mut encoder = self.context.create_command_encoder("nara_frame");
         #[cfg(feature = "timestamp-support")]
         let profiling = world.get_resource::<crate::gpu::GpuProfilerConfig>();
         #[cfg(feature = "timestamp-support")]
-        let mut timing = active_jobs.first().and_then(|(frame, _)| {
+        let profiling = {
             let pass_profiling = profiling.is_some_and(|config| config.pass_profiling)
                 || nara_app::with_telemetry!(
                     {
@@ -394,21 +543,12 @@ impl Renderer {
                 || world
                     .get_resource::<crate::gpu::RenderDiagnostics>()
                     .is_some_and(crate::gpu::RenderDiagnostics::is_enabled);
-            self.timing
-                .as_ref()?
-                .begin_recording(
-                    &mut encoder,
-                    pass_profiling,
-                    profiling.is_some_and(|config| config.scope_profiling),
-                )
-                .map(|recording| (recording, frame.packet()))
-        });
-        #[cfg(feature = "timestamp-support")]
-        let mut counters = self
-            .counters
-            .as_mut()
-            .filter(|_| profiling.is_some_and(crate::gpu::GpuProfilerConfig::uses_counters))
-            .and_then(|pool| pool.begin(context.epoch()));
+            (
+                pass_profiling,
+                profiling.is_some_and(|c| c.scope_profiling),
+                profiling.is_some_and(crate::gpu::GpuProfilerConfig::uses_counters),
+            )
+        };
         self.resources
             .images
             .set_asset_source(world.get_resource::<RuntimeAssetSource>());
@@ -416,6 +556,150 @@ impl Renderer {
             self.resources.images.set_memory_pressure(pressure.0);
         }
         self.resources.scope_history(world.id());
+
+        for (frame, _) in &mut active_jobs {
+            if frame.packet.image_registration().is_none()
+                && let RenderFrameTarget::Image(image) = frame.packet.target()
+            {
+                *frame.packet.image_registration_mut() = world
+                    .get_resource::<crate::RenderImageTargets>()
+                    .and_then(|targets| targets.registration(image));
+            }
+            if let Some(registration) = frame.packet.image_registration_mut() {
+                registration.bind_presentation_to_epoch(context.unavailable_signal());
+            }
+
+            frame.routes = frame
+                .packet
+                .views()
+                .iter()
+                .map(|v| v.pipeline(world))
+                .collect();
+            if frame
+                .routes
+                .iter()
+                .any(|route| Some(route) != frame.routes.first())
+            {
+                for &route in &frame.routes {
+                    frame
+                        .scoped
+                        .entry(route)
+                        .or_insert_with(|| frame.packet.for_pipeline(world, route).into_owned());
+                }
+            }
+        }
+        let jobs = active_jobs
+            .into_iter()
+            .map(|(input, target)| {
+                (
+                    input,
+                    target.map(|view| (view.view.clone(), view.format, view.extent)),
+                )
+            })
+            .collect();
+        drop(views);
+        Ok((
+            Some(Ok(ExtractedPipelinedFrame {
+                jobs,
+                active_plans,
+                submission_plan,
+                prepare_overlays,
+                commit_empty,
+                needs_fresh_extraction,
+                world_id: world.id(),
+                requested,
+                #[cfg(feature = "timestamp-support")]
+                profiling,
+                #[cfg(feature = "debug-draw")]
+                debug_shadows: world
+                    .get_resource::<crate::gpu::DebugDrawLayers>()
+                    .is_some_and(|layers| layers.shadow_frustums),
+                work: WgpuNativeWorkStats::default(),
+            })),
+            acquired,
+        ))
+    }
+
+    pub(super) fn run_prepared<I: record::RecordingInputs>(
+        &mut self,
+        job: ExtractedPipelinedFrame,
+        inputs: I,
+    ) -> Result<RenderFrameOutput, WgpuRenderError> {
+        let commit_empty = job.commit_empty;
+        let context = self.context.clone();
+        #[cfg(feature = "gpu-resource-stats")]
+        let native_work = crate::gpu::work::FrameWorkScope::begin(context.device());
+        let result = match context.owner() {
+            Ok(owner) => self.encode_extracted_submission(job, inputs, &context, &owner),
+            Err(error) => Err(self.abort_pre_record_error(error)),
+        };
+        self.passes.finish_frame_extraction(
+            result
+                .as_ref()
+                .is_ok_and(|o| commit_empty || !o.report.targets.is_empty()),
+        );
+        #[cfg(feature = "gpu-resource-stats")]
+        let result = result.map(|mut output| {
+            native_work.collect(&mut output.report.work);
+            output
+        });
+        result
+    }
+
+    fn encode_extracted_submission<I: record::RecordingInputs>(
+        &mut self,
+        job: ExtractedPipelinedFrame,
+        inputs: I,
+        context: &GpuContext,
+        owner: &crate::gpu::GpuBoundary<'_>,
+    ) -> Result<RenderFrameOutput, WgpuRenderError> {
+        let ExtractedPipelinedFrame {
+            jobs,
+            active_plans,
+            submission_plan,
+            prepare_overlays,
+            commit_empty,
+            needs_fresh_extraction,
+            world_id,
+            requested,
+            #[cfg(feature = "timestamp-support")]
+            profiling,
+            #[cfg(feature = "debug-draw")]
+            debug_shadows,
+            mut work,
+        } = job;
+        let active_jobs: Vec<_> = jobs
+            .iter()
+            .map(|(input, view)| {
+                (
+                    input,
+                    view.as_ref()
+                        .map(|(view, format, extent)| RenderTargetView {
+                            view,
+                            format: *format,
+                            extent: *extent,
+                        }),
+                )
+            })
+            .collect();
+        let outputs = active_jobs.iter().filter(|(_, t)| t.is_none()).count();
+        let parallel =
+            !cfg!(target_family = "wasm") && requested == RenderThreadingMode::SameFrameParallel;
+        let mut parallel_encoders = 0u32;
+        let mut encoder = self.context.create_command_encoder("nara_frame");
+        #[cfg(feature = "timestamp-support")]
+        let mut timing = active_jobs.first().and_then(|(frame, _)| {
+            self.timing
+                .as_ref()?
+                .begin_recording(&mut encoder, profiling.0, profiling.1)
+                .map(|recording| (recording, frame.packet()))
+        });
+        #[cfg(feature = "timestamp-support")]
+        let mut counters = self
+            .counters
+            .as_mut()
+            .filter(|_| profiling.2)
+            .and_then(|pool| pool.begin(context.epoch()));
         // Retention may resume a pending upload before mip migration starts.
         self.resources.images.has_pending_queue_writes = false;
         self.resources.begin_frame(context.epoch());
@@ -426,11 +710,12 @@ impl Renderer {
         }
         self.resources
             .submission_fields
-            .begin(world.id(), context.epoch());
-        self.passes.begin_overlays();
+            .begin(world_id, context.epoch());
+        if !I::FROZEN {
+            self.passes.begin_overlays();
+        }
         self.canvas.begin_frame();
         self.post_process.begin_frame();
-        let mut work = WgpuNativeWorkStats::default();
         // Stage mip promote/demote GPU copies on a dedicated pre-consumer upload encoder WITHOUT
         // swapping the live cache entries yet. Only when `queue.submit` succeeds (and at least one
         // target commits or `commit_empty` is set) do we commit the pending migrations; any
@@ -470,8 +755,8 @@ impl Renderer {
                     self.discard_caches();
                 }
                 drop(active_jobs);
-                drop(views);
-                return Ok((Some(Err(error)), acquired));
+
+                return Err(error);
             }
         };
         let mut targets = Vec::with_capacity(active_jobs.len());
@@ -499,9 +784,7 @@ impl Renderer {
             #[cfg(feature = "timestamp-support")]
             counters: counters.as_mut(),
             #[cfg(feature = "debug-draw")]
-            debug_shadows: world
-                .get_resource::<crate::gpu::DebugDrawLayers>()
-                .is_some_and(|layers| layers.shadow_frustums),
+            debug_shadows,
         };
         let encoded = recording.record_frame(!isolate_targets, |recording| {
             submission_plan.prepare(&mut self.resources, context, recording.work)?;
@@ -537,22 +820,12 @@ impl Renderer {
                     // A producer in this submission is still waiting for its own image upload.
                     continue;
                 }
-                let mut frame = frame.clone();
-                if frame.packet.image_registration().is_none()
-                    && let RenderFrameTarget::Image(image) = frame.packet.target()
-                {
-                    *frame.packet.image_registration_mut() = world
-                        .get_resource::<crate::RenderImageTargets>()
-                        .and_then(|targets| targets.registration(image));
-                }
-                if let Some(registration) = frame.packet.image_registration_mut() {
-                    registration.bind_presentation_to_epoch(context.unavailable_signal());
-                }
+                let mut frame = (*frame).clone();
                 if plan.graph().is_some() {
                     if prepare_overlays {
-                        self.passes.prepare(world, frame.packet());
+                        inputs.prepare_overlays(&mut self.passes, frame.packet());
                     }
-                    self.passes.begin_view_target(world, frame.packet());
+                    self.passes.begin_view_target(&frame.routes, frame.packet());
                 }
                 // A target can discover an image dependency in a pass. Keep its commands
                 // private until the whole target is ready, so siblings can still present.
@@ -584,7 +857,7 @@ impl Renderer {
                 };
                 let result = target_recording.record_frame(isolate_targets, |recording| {
                     self.record_target(
-                        world,
+                        inputs,
                         &frame,
                         target,
                         (plan, &fields),
@@ -775,11 +1048,26 @@ impl Renderer {
                     .saturating_add(context.take_compute_buffer_creations());
             }
             Ok(RenderReport {
-                threading_status: threading_status(
-                    requested,
-                    parallel_encoders,
-                    cfg!(target_family = "wasm"),
-                ),
+                threading_status: if I::FROZEN {
+                    RenderThreadingStatus {
+                        requested,
+                        effective: RenderThreadingMode::Pipelined,
+                        parallel_encoders: 1,
+                        pipelined_depth: 1,
+                        fallback_reason: None,
+                    }
+                } else if prepare_overlays
+                    && requested == RenderThreadingMode::Pipelined
+                    && !cfg!(target_family = "wasm")
+                    && !self.passes.supports_pipelined_execution()
+                {
+                    RenderThreadingStatus::single_threaded(
+                        requested,
+                        Some(RenderThreadingFallback::MainThreadPassRequired),
+                    )
+                } else {
+                    threading_status(requested, parallel_encoders, cfg!(target_family = "wasm"))
+                },
                 #[cfg(feature = "gpu-resource-stats")]
                 telemetry_owner: self.telemetry_owner,
                 #[cfg(feature = "gpu-resource-stats")]
@@ -832,10 +1120,7 @@ impl Renderer {
         if rendered.as_ref().is_err_and(invalidates_gpu_caches) {
             self.discard_caches();
         }
-        drop(active_jobs);
-        drop(views);
-        let output = rendered.map(|report| RenderFrameOutput { report, images });
-        Ok((Some(output), acquired))
+        rendered.map(|report| RenderFrameOutput { report, images })
     }
 
     fn abort_pre_record_error(&mut self, error: WgpuRenderError) -> WgpuRenderError {
