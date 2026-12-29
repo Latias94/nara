@@ -782,7 +782,7 @@ jobs:
           bash tools/ci/install_wasm_opt.sh
       - uses: *install-tools
         with:
-          tool: wasm-bindgen@0.2.130
+          tool: wasm-bindgen@0.2.131
           fallback: none
       - uses: *install-tools
         with:

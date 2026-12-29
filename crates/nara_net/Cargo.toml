@@ -20,6 +20,8 @@ simnet = ["rooms", "reelback/simnet"]
 relay = ["rooms", "dep:reelback-relay"]
 trace = ["rooms", "dep:reelback-trace"]
 udp = ["rooms", "dep:reelback-udp"]
+ws = ["rooms", "dep:reelback-ws", "dep:tokio"]
+webtransport = ["rooms", "dep:reelback-webtransport-native", "dep:tokio"]
 verim = ["rooms", "reelback/verim"]
 baryx-2d = [
     "rollback",
@@ -61,6 +63,12 @@ thiserror.workspace = true
 
 [target.'cfg(not(target_family = "wasm"))'.dependencies]
 reelback-udp = { workspace = true, optional = true, features = ["std"] }
+reelback-ws = { workspace = true, optional = true }
+reelback-webtransport-native = { workspace = true, optional = true }
+tokio = { workspace = true, optional = true }
+
+[target.'cfg(not(target_family = "wasm"))'.dev-dependencies]
+tokio = { workspace = true, features = ["rt-multi-thread", "macros"] }
 
 [dev-dependencies]
 nara_asset = { workspace = true, features = ["runtime", "cooked"] }
