@@ -2,7 +2,7 @@ use std::sync::atomic::{AtomicU64, Ordering};
 use std::{collections::HashMap, mem::size_of, ops::Range, sync::Arc};
 use wgpu::BufferUsages;
 
-use crate::gpu::{RenderPassContext, WgpuRenderError};
+use crate::gpu::{RenderPassContext, WgpuRenderError, ray_tracing::PooledMeshRtGeometry};
 use nara_asset::model::{Indices, MeshAsset};
 use nara_core::Aabb3d;
 use nara_render_settings::PlatformTier;
@@ -32,7 +32,7 @@ impl PageCapacity {
     }
 
     pub fn for_tier(limits: &wgpu::Limits, tier: PlatformTier) -> Self {
-        // Geometry is only bound as VERTEX or INDEX, never as storage.
+        // RT builds read spans directly. Page capacity is independent of storage binding size.
         let (vertices, indices) = if tier == PlatformTier::Desktop {
             (DESKTOP_PAGE_VERTEX_BYTES, DESKTOP_PAGE_INDEX_BYTES)
         } else {
@@ -471,6 +471,31 @@ impl MeshPool {
         self.meshes.get(key).map(|mesh| mesh.allocation.page_id)
     }
 
+    /// Only uploaded triangle lists on opt-in devices are eligible. Build before pruning
+    /// or reusing the allocation, as for a pooled raster draw.
+    pub fn pooled_mesh_rt_geometry(&self, key: &MeshKey) -> Option<PooledMeshRtGeometry<'_>> {
+        let (key, resident) = self.meshes.get_key_value(key)?;
+        if !resident.uploaded || key.0.topology() != nara_asset::model::MeshTopology::TriangleList {
+            return None;
+        }
+        let a = resident.allocation;
+        let buffers = self.pages[a.page_id].as_ref()?.buffers.as_ref()?;
+        if !buffers.vertices.usage().contains(BufferUsages::BLAS_INPUT) {
+            return None;
+        }
+        Some(PooledMeshRtGeometry {
+            vertex_buffer: &buffers.vertices,
+            index_buffer: &buffers.indices,
+            base_vertex: a.base_vertex,
+            vertex_count: a.vertex_count,
+            vertex_stride: VERTEX_STRIDE,
+            first_index: a.first_index,
+            index_count: a.index_count,
+            key,
+            device_generation: self.device_generation,
+        })
+    }
+
     pub fn resident(&self, key: &MeshKey) -> Option<PooledMesh> {
         let resident = self.meshes.get(key).filter(|resident| resident.uploaded)?;
         let allocation = resident.allocation;
@@ -521,11 +546,18 @@ impl MeshPool {
             };
             pack_vertices(mesh, vertices);
             let buffers = page.buffers.get_or_insert_with(|| {
+                let usage_flags = BufferUsages::COPY_DST;
+                #[cfg(not(target_family = "wasm"))]
+                let usage_flags = if context.gpu_context().supports_inline_ray_query() {
+                    usage_flags | BufferUsages::BLAS_INPUT | BufferUsages::STORAGE
+                } else {
+                    usage_flags
+                };
                 let mut create = |label, size, usage| {
                     context.create_buffer(&wgpu::BufferDescriptor {
                         label: Some(label),
                         size,
-                        usage: usage | BufferUsages::COPY_DST,
+                        usage: usage | usage_flags,
                         mapped_at_creation: false,
                     })
                 };

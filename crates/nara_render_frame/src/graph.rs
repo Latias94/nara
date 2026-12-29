@@ -164,6 +164,12 @@ impl<D, N> RenderGraph<D, N> {
     }
 }
 
+struct Schedule {
+    order: Vec<usize>,
+    culled: Vec<PassId>,
+    predecessors: Vec<Vec<usize>>,
+}
+
 impl<D: Clone + Eq, N: Clone> RenderGraph<D, N> {
     /// Orders passes and assigns transient slots. Ready passes run in declaration order.
     ///
@@ -185,8 +191,8 @@ impl<D: Clone + Eq, N: Clone> RenderGraph<D, N> {
         can_reuse: impl Fn(&D) -> bool,
     ) -> Result<CompiledRenderGraph<D, N>, GraphError> {
         let roots = self.attachment_roots()?;
-        let (order, culled) = self.schedule(&roots)?;
-        Ok(self.allocate_slots(&order, &roots, culled, can_reuse))
+        let schedule = self.schedule(&roots)?;
+        Ok(self.allocate_slots(schedule, &roots, can_reuse))
     }
 
     fn attachment_roots(&self) -> Result<Vec<usize>, GraphError> {
@@ -215,7 +221,7 @@ impl<D: Clone + Eq, N: Clone> RenderGraph<D, N> {
             .is_some_and(|resource| resource.label == id.1)
     }
 
-    fn schedule(&self, roots: &[usize]) -> Result<(Vec<usize>, Vec<PassId>), GraphError> {
+    fn schedule(&self, roots: &[usize]) -> Result<Schedule, GraphError> {
         let resource_index = |pass, resource: ResourceId| {
             if self.contains(resource) {
                 Ok(resource.0)
@@ -338,16 +344,37 @@ impl<D: Clone + Eq, N: Clone> RenderGraph<D, N> {
                 live[index]
             });
         }
-        Ok((order, culled))
+        // Invert unique live edges in compiled order to keep predecessors sorted.
+        let mut steps = vec![None; self.passes.len()];
+        for (step, &index) in order.iter().enumerate() {
+            steps[index] = Some(step);
+        }
+        let mut predecessors = vec![Vec::new(); order.len()];
+        for (step, &index) in order.iter().enumerate() {
+            for &successor in &successors[index] {
+                if let Some(to) = steps[successor] {
+                    predecessors[to].push(step);
+                }
+            }
+        }
+        Ok(Schedule {
+            order,
+            culled,
+            predecessors,
+        })
     }
 
     fn allocate_slots(
         &self,
-        order: &[usize],
+        schedule: Schedule,
         roots: &[usize],
-        culled: Vec<PassId>,
         can_reuse: impl Fn(&D) -> bool,
     ) -> CompiledRenderGraph<D, N> {
+        let Schedule {
+            order,
+            culled,
+            predecessors,
+        } = schedule;
         let mut discardable = vec![false; self.resources.len()];
         let mut last_uses = vec![0; self.resources.len()];
         for (step, &pass_index) in order.iter().enumerate() {
@@ -402,7 +429,37 @@ impl<D: Clone + Eq, N: Clone> RenderGraph<D, N> {
             }
         }
 
+        // Allocation assumes serial lifetimes. Track the next safe layer per slot
+        // so even a deep reader precedes the next occupant. Keep physical fences
+        // separate from the original logical DAG.
+        let mut depths = Vec::with_capacity(order.len());
+        let mut slot_ready = vec![0; slot_descriptors.len()];
+        let mut layers = Vec::new();
+        for (step, &index) in order.iter().enumerate() {
+            let pass = &self.passes[index].record;
+            let bindings = pass
+                .reads
+                .iter()
+                .chain(&pass.writes)
+                .filter_map(|id| slots[roots[id.0]]);
+            let depth = predecessors[step]
+                .iter()
+                .map(|&p| depths[p] + 1)
+                .chain(bindings.clone().map(|slot| slot_ready[slot]))
+                .max()
+                .unwrap_or(0);
+            for slot in bindings {
+                slot_ready[slot] = depth + 1;
+            }
+            depths.push(depth);
+            if depth == layers.len() {
+                layers.push(Vec::new());
+            }
+            layers[depth].push(step);
+        }
         CompiledRenderGraph {
+            predecessors,
+            layers,
             culled,
             discardable,
             passes: order
@@ -484,6 +541,8 @@ pub struct CompiledRenderGraph<D, N = ()> {
     culled: Vec<PassId>,
     discardable: Vec<bool>,
     passes: Vec<CompiledPass<N>>,
+    predecessors: Vec<Vec<usize>>,
+    layers: Vec<Vec<usize>>,
     slots: Vec<Option<usize>>,
     slot_descriptors: Vec<D>,
 }
@@ -503,6 +562,19 @@ impl<D, N> CompiledRenderGraph<D, N> {
     /// Returns the pass instances in command recording order.
     pub fn passes(&self) -> &[CompiledPass<N>] {
         &self.passes
+    }
+
+    /// Direct live data and ordering dependencies, sorted by compiled step.
+    /// Panics if the step is outside the compiled pass table.
+    pub fn pass_predecessors(&self, step: usize) -> &[usize] {
+        &self.predecessors[step]
+    }
+
+    /// Concurrent recording groups in dependency order. Each physical transient
+    /// slot is exclusive within a layer, including read-only uses. Submission
+    /// still follows the deterministic order of [Self::passes].
+    pub fn scheduling_layers(&self) -> &[Vec<usize>] {
+        &self.layers
     }
 
     /// Returns the physical slot index for a transient used by the graph.

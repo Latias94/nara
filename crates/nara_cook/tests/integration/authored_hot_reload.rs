@@ -812,3 +812,70 @@ fn prefab_and_sidecar_changes_cascade_to_nested_prefab_and_scene() {
         .unwrap();
     assert_eq!(source_id, DEPENDENCY.parse().unwrap());
 }
+
+#[test]
+fn compute_wgsl_reloads_ncsp_and_recovers_from_invalid_source() {
+    reload(
+        Project::new(),
+        "step.compute.wgsl",
+        b"NCSP",
+        nara_render_frame::shader::ComputeShaderLoader,
+        |index| format!("@compute @workgroup_size({}) fn step() {{}}", index + 1),
+        [1, 2, 3],
+        |asset| asset.primary_entry().workgroup_size[0],
+    );
+}
+
+#[test]
+fn compute_project_reload_retains_last_good_on_module_and_entry_errors() {
+    use nara_render_frame::{
+        RenderPlugin,
+        shader::{ComputeShaderAsset, ShaderAssetFailure},
+    };
+
+    let project = Project::new();
+    let source = r"import package::tuning::value;
+        @group(0) @binding(0) var<storage,read_write> data: array<u32>;
+        @compute @workgroup_size(8) fn step() { data[0] = value(); }";
+    let module = "fn value() -> u32 { return 10u; }";
+    let entry = project.asset(
+        "step.compute.wesl",
+        ENTRY,
+        nara_asset::COMPUTE_SHADER_IMPORTER,
+        source,
+    );
+    let library = project.asset(
+        "tuning.wesl",
+        DEPENDENCY,
+        nara_asset::SHADER_LIB_IMPORTER,
+        module,
+    );
+    let mut app = project.app();
+    app.add_plugin(RenderPlugin::default()).unwrap();
+    let handle = load::<ComputeShaderAsset>(&mut app, ENTRY);
+    for (file, text, invalid) in [
+        (&library, module.replace("10u", "20u"), false),
+        (&library, "fn broken(".to_owned(), true),
+        (&library, module.to_owned(), false),
+        (&entry, "@fragment fn other() {}".to_owned(), true),
+        (&entry, source.replace("size(8)", "size(4)"), false),
+    ] {
+        let good = resident(&app, handle).content_hash();
+        let revision = version(&app, handle);
+        atomic_save(file, text);
+        if invalid {
+            until(&mut app, |app| failed(app, handle));
+            let error = ShaderAssetFailure::for_handle(app.world(), handle).unwrap();
+            assert_eq!(error.usable_version, Some(AssetVersion::from_raw(revision)));
+            assert_eq!(resident(&app, handle).content_hash(), good);
+        } else {
+            until(&mut app, |app| version(app, handle) > revision);
+            assert_published(&app, handle, revision + 1);
+            assert_ne!(resident(&app, handle).content_hash(), good);
+        }
+    }
+    assert_eq!(
+        resident(&app, handle).primary_entry().workgroup_size,
+        [4, 1, 1]
+    );
+}

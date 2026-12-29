@@ -1,10 +1,9 @@
 #[cfg(feature = "wgpu")]
 use std::collections::HashMap;
 use std::{
-    cell::{Ref, RefCell, RefMut},
     collections::BTreeMap,
-    rc::Rc,
     sync::atomic::{AtomicU64, Ordering},
+    sync::{Arc, RwLock, RwLockReadGuard, RwLockWriteGuard},
 };
 
 use fret_core::{Ray3, UiAction, WorldUiFace, WorldUiHit, WorldUiQuad};
@@ -183,23 +182,79 @@ pub struct UiActionEvent {
     pub action: UiAction,
 }
 
+#[cfg(feature = "wgpu")]
+#[derive(Default)]
+pub(crate) struct UiFlag(std::sync::atomic::AtomicBool);
+#[cfg(feature = "wgpu")]
+impl UiFlag {
+    pub(crate) fn get(&self) -> bool {
+        self.0.load(Ordering::Acquire)
+    }
+    pub(crate) fn set(&self, value: bool) {
+        self.0.store(value, Ordering::Release);
+    }
+}
+
+type SurfaceMap = BTreeMap<UiId, Surface>;
+#[derive(Default)]
+pub(crate) struct SurfaceStore(RwLock<SurfaceMap>);
+impl SurfaceStore {
+    pub(crate) fn borrow(&self) -> RwLockReadGuard<'_, SurfaceMap> {
+        self.0.read().expect("UI surface lock poisoned")
+    }
+    pub(crate) fn borrow_mut(&self) -> RwLockWriteGuard<'_, SurfaceMap> {
+        self.0.write().expect("UI surface lock poisoned")
+    }
+}
+
+struct DocumentRead<'a>(RwLockReadGuard<'a, SurfaceMap>, UiId);
+impl std::ops::Deref for DocumentRead<'_> {
+    type Target = UiDocument;
+    fn deref(&self) -> &UiDocument {
+        &self.0[&self.1].document
+    }
+}
+struct DocumentWrite<'a>(RwLockWriteGuard<'a, SurfaceMap>, UiId);
+impl std::ops::Deref for DocumentWrite<'_> {
+    type Target = UiDocument;
+    fn deref(&self) -> &UiDocument {
+        &self.0[&self.1].document
+    }
+}
+impl std::ops::DerefMut for DocumentWrite<'_> {
+    fn deref_mut(&mut self) -> &mut UiDocument {
+        &mut self.0.get_mut(&self.1).unwrap().document
+    }
+}
+struct ReloadError<'a>(RwLockReadGuard<'a, SurfaceMap>, UiId);
+impl std::fmt::Display for ReloadError<'_> {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str(self)
+    }
+}
+impl std::ops::Deref for ReloadError<'_> {
+    type Target = str;
+    fn deref(&self) -> &str {
+        self.0[&self.1].reload_error.as_deref().unwrap()
+    }
+}
 /// The game UI service, installed as a main-thread ECS resource by the UI plugin.
 #[derive(Default)]
 pub struct Ui {
     pub(crate) causal: crate::UiCausalState,
     pub(crate) active_scopes: crate::collection::ActiveScopes,
-    pub(crate) surfaces: Rc<RefCell<BTreeMap<UiId, Surface>>>,
+    pub(crate) surfaces: Arc<SurfaceStore>,
     #[cfg(feature = "world-ui")]
     pub(crate) world_mounts: BTreeMap<Entity, MountedWorldSurface>,
     pub(crate) overlay_mounts: BTreeMap<Entity, UiId>,
     fallback_fonts: Vec<FontFace>,
     #[cfg(feature = "wgpu")]
-    pub(crate) detached_routes: RefCell<std::collections::BTreeSet<WindowId>>,
+    pub(crate) detached_routes: std::cell::RefCell<std::collections::BTreeSet<WindowId>>,
     mount_order: u64,
     #[cfg(feature = "wgpu")]
-    pub(crate) gpu_contract_changed: Rc<std::cell::Cell<bool>>,
+    pub(crate) gpu_contract_changed: Arc<UiFlag>,
     #[cfg(all(feature = "wgpu", feature = "ui-inspect"))]
-    pub(crate) overlays_installed: Rc<std::cell::Cell<bool>>,
+    pub(crate) overlays_installed: Arc<UiFlag>,
 }
 
 impl Ui {
@@ -326,18 +381,18 @@ impl Ui {
         Some(document)
     }
 
-    pub fn document(&self, id: UiId) -> Option<Ref<'_, UiDocument>> {
-        Ref::filter_map(self.surfaces.borrow(), |surfaces| {
-            surfaces.get(&id).map(|surface| &surface.document)
-        })
-        .ok()
+    pub fn document(&self, id: UiId) -> Option<impl std::ops::Deref<Target = UiDocument> + '_> {
+        let surfaces = self.surfaces.borrow();
+        surfaces.get(&id)?;
+        Some(DocumentRead(surfaces, id))
     }
-
-    pub fn document_mut(&mut self, id: UiId) -> Option<RefMut<'_, UiDocument>> {
-        RefMut::filter_map(self.surfaces.borrow_mut(), |surfaces| {
-            surfaces.get_mut(&id).map(|surface| &mut surface.document)
-        })
-        .ok()
+    pub fn document_mut(
+        &mut self,
+        id: UiId,
+    ) -> Option<impl std::ops::DerefMut<Target = UiDocument> + '_> {
+        let surfaces = self.surfaces.borrow_mut();
+        surfaces.get(&id)?;
+        Some(DocumentWrite(surfaces, id))
     }
 
     pub fn presentation(&self, id: UiId) -> Option<UiPresentation> {
@@ -465,11 +520,13 @@ impl Ui {
         Some(self.surfaces.borrow().get(&id)?.work)
     }
 
-    pub fn reload_error(&self, id: UiId) -> Option<Ref<'_, str>> {
-        Ref::filter_map(self.surfaces.borrow(), |surfaces| {
-            surfaces.get(&id)?.reload_error.as_deref()
-        })
-        .ok()
+    pub fn reload_error(
+        &self,
+        id: UiId,
+    ) -> Option<impl std::ops::Deref<Target = str> + std::fmt::Display + '_> {
+        let surfaces = self.surfaces.borrow();
+        surfaces.get(&id)?.reload_error.as_ref()?;
+        Some(ReloadError(surfaces, id))
     }
 
     pub fn set_surface(&mut self, id: UiId, mode: UiSurfaceMode) -> bool {
@@ -552,9 +609,9 @@ pub(crate) struct Surface {
     pub(crate) contract_revision: u64,
     pub(crate) missing_sources: std::collections::BTreeSet<std::sync::Arc<str>>,
     #[cfg(feature = "wgpu")]
-    pub(crate) gpu_contract_changed: Rc<std::cell::Cell<bool>>,
+    pub(crate) gpu_contract_changed: Arc<UiFlag>,
     #[cfg(all(feature = "wgpu", feature = "ui-inspect"))]
-    pub(crate) overlays_installed: Rc<std::cell::Cell<bool>>,
+    pub(crate) overlays_installed: Arc<UiFlag>,
     pub(crate) overlay_z_order: i32,
     #[cfg(any(feature = "wgpu", feature = "a11y"))]
     mount_order: u64,

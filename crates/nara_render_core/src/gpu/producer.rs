@@ -1,4 +1,4 @@
-//! Main-thread, transactional producers of persistent frame images.
+//! Transactional producers of persistent frame images.
 use super::{
     GpuContext, GpuEpoch, GpuFrameResources, GpuSubmission, GpuWorkStatus, PooledTextureDescriptor,
     TextureLease, WgpuImageOutput, WgpuNativeWorkStats, WgpuRenderError,
@@ -23,8 +23,8 @@ pub struct ImageProducerPlan {
     pub new_leases: usize,
 }
 
-pub struct ImageProducerContext<'a> {
-    pub world: &'a World,
+pub struct ImageProducerContext<'a, W = &'a World> {
+    pub world: W,
     pub frame: &'a RenderFramePacket,
     pub image: RenderImagePacket,
     pub gpu: &'a GpuContext,
@@ -35,7 +35,7 @@ pub struct ImageProducerContext<'a> {
     pub(super) remaining: usize,
 }
 
-impl ImageProducerContext<'_> {
+impl<W> ImageProducerContext<'_, W> {
     pub fn epoch(&self) -> GpuEpoch {
         self.gpu.epoch()
     }
@@ -104,7 +104,36 @@ pub enum ImageProduction {
 
 /// A producer owns its image target exclusively. Only an accepted update receives
 /// commit. Record errors, abandoned updates and non-updating attempts receive abort.
-pub trait PersistentImageProducer {
+pub trait PersistentImageProducer: std::any::Any {
+    fn supports_pipelined_execution(&self) -> bool {
+        #[cfg(not(target_family = "wasm"))]
+        {
+            self.pipelined_transfer().is_some()
+        }
+        #[cfg(target_family = "wasm")]
+        {
+            false
+        }
+    }
+
+    /// Only producers that implement world-free recording can transfer to the worker.
+    #[cfg(not(target_family = "wasm"))]
+    fn pipelined_transfer(&self) -> Option<super::post_process::ProducerTransfer> {
+        None
+    }
+
+    /// Freeze the inputs for this producer's destination before the host resumes simulation.
+    fn extract(&mut self, _world: &World, _frame: &RenderFramePacket) {}
+
+    fn record_extracted(
+        &mut self,
+        _context: &mut ImageProducerContext<'_, ()>,
+    ) -> Result<ImageProduction, WgpuRenderError> {
+        Err(WgpuRenderError::InvalidTarget(
+            "producer requires main thread",
+        ))
+    }
+
     fn plan(&self, context: &ImagePlanContext<'_>) -> Result<ImageProducerPlan, WgpuRenderError>;
     fn record(
         &mut self,

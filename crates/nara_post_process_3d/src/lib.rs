@@ -4,7 +4,9 @@ mod camera;
 pub mod multi_pass;
 mod stylized;
 
-pub use camera::{DepthOfFieldPass, MotionBlurPass, SsrPass, TaaPass};
+pub use camera::{
+    DepthOfFieldPass, MotionBlurPass, SsrPass, SsrRuntimeStatus, SsrTracingBackend, TaaPass,
+};
 pub use multi_pass::{MultiPassEffect, MultiPassInput, MultiPassScratchSpec, MultiPassStage};
 pub use nara_render_data_3d::{InkCreaseSettings3d, PainterlySettings3d};
 pub use stylized::{InkCreasePass3d, PainterlyPass3d};
@@ -13,8 +15,8 @@ pub mod prelude {
     pub use crate::{
         DepthOfFieldPass, InkCreasePass3d, InkCreaseSettings3d, MotionBlurPass, MultiPassEffect,
         MultiPassInput, MultiPassScratchSpec, MultiPassStage, POST_PROCESS_3D_PLUGIN_ID,
-        PainterlyPass3d, PainterlySettings3d, PostProcess3dPlugin, SsrPass, TaaPass,
-        register_camera_post_process,
+        PainterlyPass3d, PainterlySettings3d, PostProcess3dPlugin, SsrPass, SsrRuntimeStatus,
+        SsrTracingBackend, TaaPass, register_camera_post_process,
     };
     pub use nara_render_data_3d::{
         DepthOfFieldSettings, MotionBlurSettings, MotionVectors3d, SsrSettings, TaaSettings,
@@ -45,6 +47,9 @@ impl Plugin for PostProcess3dPlugin {
     }
 
     fn build(&self, app: &mut App) -> Result<(), PluginError> {
+        app.init_resource::<SsrRuntimeStatus>()?;
+        #[cfg(not(target_family = "wasm"))]
+        Gpu3dPass::install_rt_scene(app)?;
         let world = app.world_mut()?;
         let pipeline = ViewPipelineId::RENDER_3D;
         world
@@ -74,7 +79,8 @@ mod builtin {
 
 /// Installs SSR, depth of field, motion blur, TAA, painterly filtering, and ink before tone mapping.
 /// The target pipeline must already be owned by a [`Gpu3dPass`]. Attach a settings component to a
-/// camera routed to that pipeline to opt in.
+/// camera routed to that pipeline to opt in. Initialize [`SsrRuntimeStatus`] in custom worlds
+/// for backend diagnostics.
 /// [`nara_render_data_3d::TaaSettings`] enables motion vectors and the default eight-sample [`nara_render_data_3d::TemporalJitter3d`]
 /// sequence. Add an explicit jitter component to override the sequence or disable jitter.
 /// [`nara_render_data_3d::MotionBlurSettings`] also enables motion vectors and leaves jitter under camera control.

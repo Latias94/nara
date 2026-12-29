@@ -2043,7 +2043,12 @@ class SourceSizeTests(unittest.TestCase):
             root_src = root / "src/lib.rs"
             root_src.parent.mkdir(parents=True)
             root_src.write_text("// facade\n" * 1_500, encoding="utf-8")
-            for name, lines in (("nara_project", 16_000), ("nara_render_data", 29_000), ("nara_render_2d", 46_000)):
+            for name, lines in (
+                ("nara_project", 16_000),
+                ("nara_render_data", 29_000),
+                ("nara_render_2d", 46_000),
+                ("nara_render_3d", 52_000),
+            ):
                 pkg = root / f"crates/{name}"
                 src = pkg / "src/lib.rs"
                 src.parent.mkdir(parents=True)
@@ -2054,6 +2059,12 @@ class SourceSizeTests(unittest.TestCase):
             printed = "\n".join(str(call.args[0]) for call in log.call_args_list if call.args)
             self.assertIn("root src: 1,500 Rust lines", printed)
             self.assertIn("Warning: crates/nara_render_2d/src has 46,000 estimated production Rust lines", printed)
+            self.assertNotIn("Warning: crates/nara_render_3d/src", printed)
+            (root / "crates/nara_render_3d/src/lib.rs").write_text("// code\n" * 60_500, encoding="utf-8")
+            log.reset_mock()
+            check_boundaries.check_source_size(root)
+            printed = "\n".join(str(call.args[0]) for call in log.call_args_list if call.args)
+            self.assertIn("Warning: crates/nara_render_3d/src has 60,500 estimated production Rust lines", printed)
             root_src.write_text("// facade\n" * 1_501, encoding="utf-8")
             with self.assertRaisesRegex(SystemExit, r"root src has 1,501 Rust lines, above the 1,500-line limit"):
                 check_boundaries.check_source_size(root)
@@ -2707,6 +2718,9 @@ class GameplayBoundaryTests(unittest.TestCase):
         check_boundaries.check_gameplay_sources()
         for path, old, new in (
             (kind, "Self::Gameplay => 38,", "Self::Gameplay => 39,"),
+            (kind, "Self::ComputeShader => 40,", "Self::ComputeShader => 39,"),
+            (kind, "40 => Some(Self::ComputeShader),", "40 => Some(Self::Video),"),
+            (kind, '"compute_shader" => Self::ComputeShader', '"compute" => Self::ComputeShader'),
             (kind, "1u64 << 63", "1u64 << 1"),
             (kind, "tag & CUSTOM_TAG_BIT != 0", "tag == 39 || tag & CUSTOM_TAG_BIT != 0"),
             (kind, "38 => Some(Self::Gameplay),", "38 => Some(Self::Video),"),

@@ -52,6 +52,10 @@ fn default_registry_uses_the_authoring_table_for_registered_and_reserved_suffixe
             asset::POST_PROCESS_SHADER_IMPORTER,
             asset::POST_PROCESS_SHADER_EXTENSIONS,
         ),
+        (
+            asset::COMPUTE_SHADER_IMPORTER,
+            asset::COMPUTE_SHADER_EXTENSIONS,
+        ),
         (asset::SHADER_3D_IMPORTER, asset::SHADER_3D_EXTENSIONS),
         (
             asset::FRET_DOCUMENT_IMPORTER,

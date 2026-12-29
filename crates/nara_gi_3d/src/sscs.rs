@@ -19,6 +19,35 @@ use crate::{
     screen::{ScreenCamera, viewport_extent},
 };
 
+use nara_render_core::gpu::ray_tracing::ActiveRtScene;
+use std::sync::{Arc, Mutex};
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum SscsTracingBackend {
+    HardwareRayQuery {
+        instance_count: u32,
+        blas_count: u32,
+    },
+    ScreenSpaceFallback {
+        reason: &'static str,
+    },
+}
+
+/// World-local diagnostics shared with the renderer during read-only extraction.
+#[derive(Clone, Default, nara_ecs::Resource)]
+pub struct SscsRuntimeStatus(Arc<Mutex<Option<SscsTracingBackend>>>);
+
+impl SscsRuntimeStatus {
+    /// Backend of the last recorded dispatch across views, or None before first use.
+    pub fn backend(&self) -> Option<SscsTracingBackend> {
+        *self.0.lock().unwrap_or_else(|e| e.into_inner())
+    }
+
+    fn publish(&self, backend: SscsTracingBackend) {
+        *self.0.lock().unwrap_or_else(|e| e.into_inner()) = Some(backend);
+    }
+}
+
 const LABEL: &str = "nara_3d_contact_shadows";
 pub(super) const ENTRIES: [wgpu::BindGroupLayoutEntry; 3] = [
     super::compute_entry(0, super::uniform::<ContactView>()),
@@ -40,6 +69,11 @@ struct SscsViewGpu {
 pub(super) struct ContactShadows {
     settings: HashMap<RenderViewId, SscsSettings>,
     pipeline: Option<wgpu::ComputePipeline>,
+    pipeline_rt: Option<wgpu::ComputePipeline>,
+    scene: Option<ActiveRtScene>,
+    status: Option<SscsRuntimeStatus>,
+    scene_groups: nara_render_core::gpu::post_process::BindingCache<wgpu::Buffer, wgpu::BindGroup>,
+    frame: u64,
     views: ViewResourceMap<SscsViewKey, SscsViewGpu>,
 }
 
@@ -67,6 +101,8 @@ impl RenderFeature3d for ContactShadows {
     }
 
     fn inspect_demand(&mut self, world: &World, frames: &[&RenderFramePacket]) {
+        self.scene = world.get_resource::<ActiveRtScene>().cloned();
+        self.status = world.get_resource::<SscsRuntimeStatus>().cloned();
         self.settings.clear();
         self.settings.extend(
             frames
@@ -90,6 +126,8 @@ impl RenderFeature3d for ContactShadows {
         frames: &[&RenderFramePacket],
         complete: bool,
     ) {
+        self.frame = self.frame.saturating_add(1);
+        self.scene_groups.prune(self.frame);
         let targets = world.get_resource::<nara_render_core::RenderImageTargets>();
         let retained = |target| targets.is_some_and(|targets| targets.is_retained_target(target));
         self.views.begin_retaining(
@@ -138,7 +176,7 @@ impl RenderFeature3d for ContactShadows {
         let extent = viewport_extent(view.view).ok_or(WgpuRenderError::InvalidTarget(
             "invalid contact shadow viewport",
         ))?;
-        let uniform_data = ContactView {
+        let mut uniform_data = ContactView {
             camera: ScreenCamera::new(view),
             toward_light: caster.toward_light.extend(0.0).to_array(),
             settings: [
@@ -149,15 +187,82 @@ impl RenderFeature3d for ContactShadows {
             ],
             caster: [caster.index + 1, settings.step_count, 0, 0],
         };
-        let pipeline = self.pipeline.get_or_insert_with(|| {
-            super::compute_pipeline(
-                gpu.device(),
-                gpu.pipeline_cache(),
-                LABEL,
-                crate::shader::SSCS(),
-                &ENTRIES,
-            )
-        });
+        let context = gpu.gpu_context();
+        let rt = if !context.supports_inline_ray_query() {
+            Err("inline ray queries unavailable on this device")
+        } else {
+            self.scene
+                .as_ref()
+                .ok_or("no active ray tracing scene")
+                .and_then(|active| {
+                    active
+                        .snapshot(context.epoch())
+                        .ok_or("empty scene or mismatched GPU epoch")
+                })
+        };
+        let (pipeline, scene_group, backend, workgroup) = match rt {
+            Ok(scene) => {
+                uniform_data.caster[1..]
+                    .copy_from_slice(&view.raster_origin().to_array().map(f32::to_bits));
+                let pipeline = self.pipeline_rt.get_or_insert_with(|| {
+                    super::compute_pipeline_with_groups(
+                        gpu.device(),
+                        gpu.pipeline_cache(),
+                        "nara_3d_contact_shadows_rt",
+                        crate::shader::SSCS_RT(),
+                        [
+                            &ENTRIES[..],
+                            &[super::compute_entry(
+                                0,
+                                wgpu::BindingType::AccelerationStructure {
+                                    vertex_return: false,
+                                },
+                            )],
+                        ],
+                    )
+                });
+                let group = self
+                    .scene_groups
+                    .get_or_create(&scene.meta_buffer, self.frame, || {
+                        bind_group(
+                            gpu.device(),
+                            "nara_sscs_rt_scene",
+                            &pipeline.get_bind_group_layout(1),
+                            &[wgpu::BindGroupEntry {
+                                binding: 0,
+                                resource: scene.tlas.as_binding(),
+                            }],
+                        )
+                    });
+                (
+                    pipeline,
+                    Some(group),
+                    SscsTracingBackend::HardwareRayQuery {
+                        instance_count: scene.instance_count,
+                        blas_count: scene.blas_count,
+                    },
+                    crate::shader::SSCS_RT_MAIN_WORKGROUP_SIZE,
+                )
+            }
+            Err(reason) => {
+                self.scene_groups.clear();
+                let pipeline = self.pipeline.get_or_insert_with(|| {
+                    super::compute_pipeline(
+                        gpu.device(),
+                        gpu.pipeline_cache(),
+                        LABEL,
+                        crate::shader::SSCS(),
+                        &ENTRIES,
+                    )
+                });
+                (
+                    pipeline,
+                    None,
+                    SscsTracingBackend::ScreenSpaceFallback { reason },
+                    crate::shader::SSCS_MAIN_WORKGROUP_SIZE,
+                )
+            }
+        };
         let stamp = gpu.frame_packet().presentation_stamp();
         let key = (gpu.frame_packet().target().logical_id(), view.view.id);
         let view_gpu = self.views.prepare(
@@ -212,11 +317,17 @@ impl RenderFeature3d for ContactShadows {
         });
         pass.set_pipeline(pipeline);
         pass.set_bind_group(0, &group, &[]);
+        if let Some(group) = scene_group {
+            pass.set_bind_group(1, group, &[]);
+        }
         let [x, y, z] = crate::shader::dispatch::dispatch_workgroups_2d(
             [extent.width, extent.height],
-            crate::shader::SSCS_MAIN_WORKGROUP_SIZE,
+            workgroup,
         );
         pass.dispatch_workgroups(x, y, z);
+        if let Some(status) = &self.status {
+            status.publish(backend);
+        }
         Ok(())
     }
 
@@ -257,6 +368,9 @@ impl RenderFeature3d for ContactShadows {
 
     fn clear_caches(&mut self) {
         self.pipeline = None;
+        self.pipeline_rt = None;
+        self.scene_groups.clear();
+        self.scene = None;
         self.views.clear();
     }
 }

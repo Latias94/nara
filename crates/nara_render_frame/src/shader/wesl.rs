@@ -88,3 +88,41 @@ pub fn compile_post_process_wesl_modules(
     })?;
     Ok(lowered.into_wgsl())
 }
+
+/// Compiles a complete compute module to a portable NCSP product.
+pub fn compile_compute_wesl(
+    source: WeslSource<'_>,
+    read_import: impl FnMut(&str, usize) -> Result<String, String>,
+) -> Result<Vec<u8>, super::ComputeShaderError> {
+    compile_compute_wesl_modules(source, wesl_file_reader(read_import))
+}
+
+/// Resolves extension-free project module stems and preserves source-mapped diagnostics.
+pub fn compile_compute_wesl_modules(
+    source: WeslSource<'_>,
+    read_module: impl FnMut(&str, usize) -> Result<(String, String), String>,
+) -> Result<Vec<u8>, super::ComputeShaderError> {
+    compute_asset(source, read_module)?.encode()
+}
+
+pub(super) fn compute_asset(
+    source: WeslSource<'_>,
+    read_module: impl FnMut(&str, usize) -> Result<(String, String), String>,
+) -> Result<super::ComputeShaderAsset, super::ComputeShaderError> {
+    use super::ComputeShaderError;
+    let lowered =
+        lower(source, NARA_MODULES, valid_path, read_module, true).map_err(
+            |error| match error {
+                WeslError::SourceLimit => ComputeShaderError::SourceLimit,
+                _ => ComputeShaderError::Wesl(error.to_string()),
+            },
+        )?;
+    let wgsl = lowered.wgsl();
+    let module = lowered
+        .parse_assembled(wgsl, 0)
+        .map_err(ComputeShaderError::Wgsl)?;
+    let info = lowered
+        .validate_assembled(&module, wgsl, 0)
+        .map_err(ComputeShaderError::Wgsl)?;
+    super::ComputeShaderAsset::from_module(lowered.into_wgsl(), &module, &info)
+}

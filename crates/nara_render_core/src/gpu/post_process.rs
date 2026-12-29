@@ -3,6 +3,9 @@
 #[cfg(not(target_family = "wasm"))]
 pub use super::readback::FrameReadback;
 
+#[cfg(not(target_family = "wasm"))]
+pub use super::renderer::ThreadPasses;
+pub use super::renderer::{ExtractedPipelinedFrame, MaybeSend};
 pub(super) mod bloom;
 pub(super) mod pipeline;
 use nara_render_settings::scene_effects;
@@ -35,6 +38,19 @@ pub use nara_render_settings::{
     VignetteSettings,
 };
 pub(super) use scene_effects::CameraPostProcess;
+
+#[cfg(not(target_family = "wasm"))]
+pub type ProducerTransfer =
+    fn(Box<dyn super::PersistentImageProducer>) -> Box<dyn super::PersistentImageProducer + Send>;
+
+// Only the concrete pass can prove its erased value is safe to transfer.
+#[cfg(not(target_family = "wasm"))]
+pub type RenderPassTransfer = fn(Box<dyn super::RenderPass>) -> Box<dyn super::RenderPass + Send>;
+#[cfg(not(target_family = "wasm"))]
+pub type RenderViewPassTransfer =
+    fn(Box<dyn super::RenderViewPass>) -> Box<dyn super::RenderViewPass + Send>;
+#[cfg(not(target_family = "wasm"))]
+pub type PostProcessPassTransfer = fn(Box<dyn PostProcessPass>) -> Box<dyn PostProcessPass + Send>;
 
 /// Pass identifier for the stock color grading pass.
 pub const COLOR_GRADING_PASS: PassId = PassId("nara.color_grading");
@@ -142,6 +158,25 @@ pub struct PostProcessInvocation<'a> {
 /// Use [`RenderPassContext::view_frame_context_3d`] with a view ID from the frame packet to read
 /// camera and scene parameters published by a 3D view pass.
 pub trait PostProcessPass: Any {
+    /// A pass can temporarily require host execution even when it has a transfer function.
+    fn supports_pipelined_execution(&self) -> bool {
+        #[cfg(not(target_family = "wasm"))]
+        {
+            self.pipelined_transfer().is_some()
+        }
+        #[cfg(target_family = "wasm")]
+        {
+            false
+        }
+    }
+
+    /// Return a stable, type-checked conversion for this pass. The default keeps
+    /// thread-affine extensions on the host even if they request pipelining.
+    #[cfg(not(target_family = "wasm"))]
+    fn pipelined_transfer(&self) -> Option<crate::gpu::post_process::PostProcessPassTransfer> {
+        None
+    }
+
     /// True only when every planned invocation replaces every pixel of the view.
     /// Conditional passes and extensions needing a preserved background keep the default.
     fn overwrites_viewport(&self) -> bool {
@@ -247,6 +282,16 @@ pub trait PostProcessPass: Any {
         context: &mut RenderPassContext<'_>,
         pass: GraphPass<'_>,
     ) -> Result<(), WgpuRenderError>;
+
+    /// Select the snapshot captured by prepare_view for this invocation.
+    fn record_invocation(
+        &mut self,
+        context: &mut RenderPassContext<'_>,
+        pass: GraphPass<'_>,
+        _invocation: usize,
+    ) -> Result<(), WgpuRenderError> {
+        self.record(context, pass)
+    }
 
     /// Appends the latest shader or uniform validation diagnostics for this pass.
     fn collect_diagnostics(&self, _errors: &mut Vec<PostProcessShaderDiagnostic>) {}

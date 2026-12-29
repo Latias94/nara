@@ -83,12 +83,13 @@ impl ViewGpu {
     pub(super) fn update(
         &mut self,
         gpu: &mut RenderFeature3dPrepare<'_, '_>,
-        pipeline: &wgpu::ComputePipeline,
+        tracing: &super::tracing::UpdatePipeline<'_>,
         cascade: usize,
         uniform: &Update,
         textures: [TextureBinding<'_>; 7],
         workgroups: [u32; 3],
     ) {
+        let pipeline = tracing.pipeline;
         let offset = self.stride * cascade as u64;
         gpu.write_buffer(&self.uniforms, offset, bytemuck::bytes_of(uniform));
         let device = gpu.device();
@@ -110,7 +111,18 @@ impl ViewGpu {
             bind_group(device, UPDATE, &pipeline.get_bind_group_layout(0), &entries)
         });
         gpu.insert_debug_marker("3d.ddgi.update");
-        dispatch_compute(gpu.encoder(), Some(UPDATE), pipeline, &group, workgroups);
+        if let Some(scene) = tracing.scene {
+            let mut pass = gpu.begin_compute_pass(&wgpu::ComputePassDescriptor {
+                label: Some("nara_3d_ddgi_update_rt"),
+                timestamp_writes: None,
+            });
+            pass.set_pipeline(pipeline);
+            pass.set_bind_group(0, &group, &[]);
+            pass.set_bind_group(1, scene, &[]);
+            pass.dispatch_workgroups(workgroups[0], workgroups[1], workgroups[2]);
+        } else {
+            dispatch_compute(gpu.encoder(), Some(UPDATE), pipeline, &group, workgroups);
+        }
     }
 
     pub(super) fn resolve(

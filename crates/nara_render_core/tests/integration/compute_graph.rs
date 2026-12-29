@@ -759,3 +759,169 @@ fn assert_words(gpu: &GpuContext, buffer: &ComputeBuffer, expected: &[u32]) {
     let bytes = readback_compute_buffer(gpu, buffer, Duration::from_secs(10)).unwrap();
     assert_eq!(bytes, bytemuck::cast_slice::<u32, u8>(expected));
 }
+
+#[test]
+fn compute_job_ceil_div_handles_partial_groups_and_large_extents() {
+    use nara_render_core::gpu::compute::ComputeJob;
+    assert_eq!(
+        ComputeJob::workgroups_for_extent([65, 16, 7], [64, 8, 3]),
+        [2, 2, 3]
+    );
+    assert_eq!(
+        ComputeJob::workgroups_for_extent([u32::MAX, 0, 1], [2, 8, 4]),
+        [1 << 31, 0, 1]
+    );
+}
+
+#[test]
+fn deformation_pool_isolates_hosts_and_retires_after_last_motion_reader() {
+    use nara_render_core::gpu::{
+        DeviceLifecycle, SubmissionTicket,
+        compute::deformed_pool::{DeformationKey, DeformedVertexPool},
+        mesh_asset::MeshKey,
+    };
+    let epoch = DeviceLifecycle::default().begin_request().unwrap();
+    let ticket = |serial| SubmissionTicket { epoch, serial };
+    let mesh = nara_asset::model::MeshAsset::new(
+        vec![
+            nara_core::Vec3::ZERO,
+            nara_core::Vec3::X,
+            nara_core::Vec3::Y,
+        ],
+        vec![0, 1, 2],
+        Default::default(),
+    )
+    .unwrap();
+    let a = DeformationKey {
+        mesh: MeshKey(Arc::new(mesh)),
+        lod: 0,
+        palette_owner: 17,
+        palette_generation: 1,
+        palette_slot: 0,
+        morph_signature: 0,
+        output_layout: 0,
+        winding: 0,
+    };
+    let b = DeformationKey {
+        palette_owner: 18,
+        ..a.clone()
+    };
+    let mut pool = DeformedVertexPool::new(epoch, 768, &wgpu::Limits::default()).unwrap();
+    let initial = pool.allocate(a.clone(), 3).unwrap();
+    let other = pool.allocate(b.clone(), 3).unwrap();
+    assert_ne!(initial.current, other.current);
+    assert_eq!((pool.active_entries(), pool.active_bytes()), (2, 288));
+    pool.commit(ticket(4)).unwrap();
+    let next = pool.allocate(a.clone(), 3).unwrap();
+    assert_eq!(next.previous.as_ref(), Some(&initial.current));
+    assert!(pool.release(&a).is_err());
+    assert!(pool.commit(ticket(4)).is_err());
+    pool.commit(ticket(6)).unwrap();
+    pool.retire_completed(5);
+    assert_eq!(pool.retired_bytes(), 144);
+    assert!(pool.allocate(a.clone(), 3).is_err());
+    pool.retire_completed(6);
+    assert_eq!(pool.retired_bytes(), 0);
+    let reuse = pool.allocate(a.clone(), 3).unwrap();
+    assert_eq!(reuse.current, initial.current);
+    assert_eq!(reuse.previous, Some(next.current));
+    pool.discard();
+    pool.release(&a).unwrap();
+    pool.release(&b).unwrap();
+    pool.retire_completed(6);
+    assert_eq!(
+        (
+            pool.active_entries(),
+            pool.active_bytes(),
+            pool.retired_bytes()
+        ),
+        (0, 0, 0)
+    );
+    assert_eq!(pool.allocate(a, 16).unwrap().current, 0..768);
+}
+
+#[test]
+#[ignore = "requires native GPU"]
+fn vulkan_compute_shader_asset_job_and_buffer_slice() {
+    let gpu = vulkan_gpu();
+    let (values, expected) = record_asset_job(&gpu);
+    assert_words(&gpu, &values, &expected);
+}
+
+#[test]
+fn noop_compute_asset_job_validates_slice_and_indirect_arguments() {
+    let mut descriptor = wgpu::InstanceDescriptor::new_without_display_handle_from_env();
+    descriptor.backends = wgpu::Backends::NOOP;
+    descriptor.backend_options.noop.enable = true;
+    let gpu = GpuContext::request(wgpu::Instance::new(descriptor), None).unwrap();
+    gpu.device()
+        .on_uncaptured_error(Arc::new(|error: wgpu::Error| panic!("{error}")));
+    record_asset_job(&gpu);
+}
+
+fn record_asset_job(gpu: &GpuContext) -> (ComputeBuffer, [u32; 70]) {
+    use nara_render_core::{
+        gpu::{ComputeShader, compute::ComputeJob},
+        shader::ComputeShaderAsset,
+    };
+    let cooked = ComputeShaderAsset::cook_wgsl(DOUBLE).unwrap();
+    let asset = ComputeShaderAsset::from_cooked(&cooked).unwrap();
+    assert!(ComputeShader::from_asset(gpu, &asset, Some("absent")).is_err());
+    let pipeline = ComputeShader::from_asset(gpu, &asset, None).unwrap();
+    drop(asset);
+    let values = storage(gpu, 280);
+    let mut expected = [9u32; 70];
+    expected[64..69].copy_from_slice(&[1, 2, 3, 4, 5]);
+    values.write_pod(gpu, 0, &expected).unwrap();
+    let uniform = ComputeBuffer::new(
+        gpu,
+        "multiplier slice",
+        260,
+        wgpu::BufferUsages::UNIFORM | wgpu::BufferUsages::COPY_DST,
+    )
+    .unwrap();
+    uniform.write_pod(gpu, 256, &[2u32]).unwrap();
+    let mut graph = GpuComputeGraph::new();
+    let indirect = ComputeBuffer::new(
+        gpu,
+        "indirect arguments",
+        16,
+        storage_usage() | wgpu::BufferUsages::INDIRECT,
+    )
+    .unwrap();
+    indirect.write_pod(gpu, 0, &[0u32, 2, 1, 1]).unwrap();
+    let mut record = |offset, size, indirect_offset: Option<u64>| {
+        let values_group = [ComputeBinding::StorageBufferSlice {
+            binding: 0,
+            buffer: &values,
+            offset,
+            size: Some(size),
+            read_only: false,
+        }];
+        let uniform_group = [ComputeBinding::UniformBufferSlice {
+            binding: 3,
+            buffer: &uniform,
+            offset: 256,
+            size: None,
+        }];
+        let job = ComputeJob::new(&pipeline, "double.compute.wesl")
+            .bind_group(0, &values_group)
+            .bind_group(1, &uniform_group);
+        match indirect_offset {
+            Some(offset) => job.dispatch_indirect(&indirect, offset),
+            None => job.dispatch_for_count_1d(5),
+        }
+        .record(gpu, &mut graph)
+    };
+    for (offset, size) in [(1, 20), (256, 0), (256, 28), (u64::MAX, 4)] {
+        assert!(record(offset, size, None).is_err());
+    }
+    for offset in [1, 8, u64::MAX] {
+        assert!(record(256, 20, Some(offset)).is_err());
+    }
+    record(256, 20, None).unwrap();
+    record(256, 20, Some(4)).unwrap();
+    graph.submit(gpu).unwrap();
+    expected[64..69].copy_from_slice(&[4, 8, 12, 16, 20]);
+    (values, expected)
+}

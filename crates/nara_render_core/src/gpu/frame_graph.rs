@@ -41,7 +41,48 @@ mod effects;
 mod view;
 mod views;
 
-pub use bindings::{GraphPass, GraphTexture, ViewPassResources};
+pub use bindings::{GraphPass, GraphTexture};
+#[cfg(not(target_family = "wasm"))]
+pub(super) use view::ParallelCommandBatch;
+
+/// Named bindings and the submission-local command channel for one view step.
+#[derive(Clone, Copy)]
+pub struct ViewPassResources<'a> {
+    pub(super) inner: bindings::ViewPassResources<'a>,
+    #[cfg(not(target_family = "wasm"))]
+    pub(super) commands: Option<&'a std::sync::Mutex<ParallelCommandBatch>>,
+}
+
+impl<'a> ViewPassResources<'a> {
+    pub(super) fn new(inner: bindings::ViewPassResources<'a>) -> Self {
+        Self {
+            inner,
+            #[cfg(not(target_family = "wasm"))]
+            commands: None,
+        }
+    }
+
+    /// Active recording policy. Serial targets have no worker channel.
+    pub fn threading_mode(self) -> nara_render_settings::RenderThreadingMode {
+        #[cfg(not(target_family = "wasm"))]
+        if self.commands.is_some() {
+            return nara_render_settings::RenderThreadingMode::SameFrameParallel;
+        }
+        nara_render_settings::RenderThreadingMode::SingleThreaded
+    }
+}
+
+impl<'a> std::ops::Deref for ViewPassResources<'a> {
+    type Target = bindings::ViewPassResources<'a>;
+    fn deref(&self) -> &Self::Target {
+        &self.inner
+    }
+}
+impl std::ops::DerefMut for ViewPassResources<'_> {
+    fn deref_mut(&mut self) -> &mut Self::Target {
+        &mut self.inner
+    }
+}
 use effects::{append_effect, plan_effects, shared_resource};
 #[cfg(test)]
 use effects::{needs_scope_seed, resolve_post_process_invocations};

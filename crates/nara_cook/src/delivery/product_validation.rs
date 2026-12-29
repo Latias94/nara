@@ -16,7 +16,7 @@ use nara_pbr_shader::Shader3dAsset;
 #[cfg(feature = "2d")]
 use nara_render_2d::material::Shader2dAsset;
 use nara_render_data::Material2dData;
-use nara_render_frame::shader::PostProcessShaderAsset;
+use nara_render_frame::shader::{ComputeShaderAsset, PostProcessShaderAsset};
 use nara_scene::cooked::{CookedPrefab, CookedScene};
 use nara_sprite_anim::SpriteAnimationSet;
 use std::collections::BTreeSet;
@@ -159,6 +159,9 @@ pub(crate) fn decode<'a>(
             }
         }
 
+        NpakEntryKind::ComputeShader => {
+            ComputeShaderAsset::from_cooked(bytes).map_err(|error| error.to_string())?;
+        }
         NpakEntryKind::PostProcessShader => {
             let cooked = PostProcessShaderAsset::cook_wgsl(
                 std::str::from_utf8(bytes).map_err(|error| error.to_string())?,

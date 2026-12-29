@@ -368,9 +368,198 @@ impl TargetPublication {
     }
 }
 
+// A drawable borrows its surface. Pin the pair in one future, suspend exactly once
+// after acquisition, and resume it only after recording has released every view.
+// The surface itself returns to the event loop even if queue submission failed.
+#[cfg(not(target_family = "wasm"))]
+mod drawable {
+    use super::*;
+    use nara_render_core::gpu::SurfaceFrameTarget;
+    use std::{
+        future::{Future, poll_fn},
+        pin::Pin,
+        sync::{
+            Mutex,
+            atomic::{AtomicBool, Ordering},
+        },
+        task::{Context, Poll, Waker},
+    };
+
+    #[derive(Debug)]
+    pub(super) enum Unavailable {
+        Skipped,
+        Detached,
+        Error(SurfaceError),
+    }
+    pub(super) struct Presented {
+        pub surface: DesktopSurface,
+        pub result: Result<Option<WindowPresentationStamp>, WgpuRenderError>,
+        pub wait: u64,
+    }
+    type Continuation = Pin<Box<dyn Future<Output = Presented> + Send>>;
+    pub(super) struct Drawable {
+        view: wgpu::TextureView,
+        format: wgpu::TextureFormat,
+        pub mode: wgpu::PresentMode,
+        pub permit: nara_window::PresentationPermit,
+        resume: Continuation,
+        present: Arc<AtomicBool>,
+    }
+    impl SurfaceFrameTarget for Drawable {
+        type View<'a> = wgpu::TextureView;
+        fn format(&self) -> wgpu::TextureFormat {
+            self.format
+        }
+        fn create_view(&self) -> wgpu::TextureView {
+            self.view.clone()
+        }
+        fn texture_view<'a, 'b>(view: &'a Self::View<'b>) -> &'a wgpu::TextureView
+        where
+            Self: 'b,
+        {
+            view
+        }
+    }
+    impl Drawable {
+        pub fn acquire(
+            mut surface: DesktopSurface,
+            gpu: GpuContext,
+            stamp: WindowSurfaceStamp,
+            index: u64,
+            extent: Extent2d,
+        ) -> Result<Self, Box<(DesktopSurface, Unavailable)>> {
+            let slot = Arc::new(Mutex::new(None));
+            let signal = slot.clone();
+            let present = Arc::new(AtomicBool::new(false));
+            let should_present = present.clone();
+            let mut resume: Continuation = Box::pin(async move {
+                #[allow(unused_mut)]
+                let mut wait = 0;
+                let result = async {
+                    let frame = {
+                        let owner = gpu.owner()?;
+                        match surface.acquire_owned(
+                            &gpu,
+                            &owner,
+                            stamp,
+                            #[cfg(feature = "gpu-resource-stats")]
+                            &mut wait,
+                        ) {
+                            Ok(SurfaceAcquisition::Ready(frame)) if frame.extent() == extent => {
+                                frame
+                            }
+                            other => {
+                                *signal.lock().unwrap() = Some(Err(match other {
+                                    Ok(SurfaceAcquisition::Skipped) => Unavailable::Skipped,
+                                    Ok(_) => Unavailable::Detached,
+                                    Err(error) => Unavailable::Error(error),
+                                }));
+                                return Ok(None);
+                            }
+                        }
+                    };
+                    *signal.lock().unwrap() = Some(Ok((
+                        frame.create_view().view().clone(),
+                        frame.format(),
+                        frame.present_mode(),
+                        frame.permit(),
+                    )));
+                    let mut suspend = true;
+                    poll_fn(move |_| {
+                        if std::mem::take(&mut suspend) {
+                            Poll::Pending
+                        } else {
+                            Poll::Ready(())
+                        }
+                    })
+                    .await;
+                    if should_present.load(Ordering::Acquire) {
+                        frame.present_timed(
+                            &gpu,
+                            index,
+                            #[cfg(feature = "gpu-resource-stats")]
+                            &mut wait,
+                        )
+                    } else {
+                        Ok(None)
+                    }
+                }
+                .await;
+                Presented {
+                    surface,
+                    result,
+                    wait,
+                }
+            });
+            let state = resume
+                .as_mut()
+                .poll(&mut Context::from_waker(Waker::noop()));
+            let metadata = slot.lock().unwrap().take();
+            match state {
+                Poll::Ready(done) => Err(Box::new((
+                    done.surface,
+                    done.result
+                        .err()
+                        .map(|e| Unavailable::Error(SurfaceError::Gpu(e)))
+                        .or_else(|| metadata.and_then(Result::err))
+                        .unwrap_or(Unavailable::Detached),
+                ))),
+                Poll::Pending => {
+                    let (view, format, mode, permit) = metadata
+                        .expect("acquisition must publish before suspension")
+                        .expect("only a ready drawable can suspend");
+                    Ok(Self {
+                        view,
+                        format,
+                        mode,
+                        permit,
+                        resume,
+                        present,
+                    })
+                }
+            }
+        }
+        pub fn finish(self, present: bool) -> Presented {
+            drop(self.view);
+            self.present.store(present, Ordering::Release);
+            pollster::block_on(self.resume)
+        }
+    }
+}
+
+type PresentationResult = (
+    wgpu::PresentMode,
+    nara_window::PresentationPermit,
+    Result<Option<WindowPresentationStamp>, WgpuRenderError>,
+);
+type PresentationOutcomes = Vec<(WindowId, Extent2d, PresentationResult)>;
+struct DrawState {
+    frame: RenderFrame,
+    index: u64,
+    eligible: BTreeMap<WindowId, WindowSurfaceStamp>,
+    images: HashSet<Handle<RenderImage2d>>,
+    image_packets: HashMap<Handle<RenderImage2d>, (RenderImagePacket, Option<u64>)>,
+    configured: Vec<(WindowId, Extent2d, wgpu::TextureFormat)>,
+    invalidated: Vec<WindowId>,
+    detached: Vec<WindowId>,
+    busy: Vec<WindowId>,
+    acquire_called: bool,
+}
+#[cfg(not(target_family = "wasm"))]
+type SurfaceReplies = Vec<(
+    Extent2d,
+    wgpu::PresentMode,
+    nara_window::PresentationPermit,
+    drawable::Presented,
+)>;
+
 /// Owns the GPU epoch and per-window surface leases for a Winit session.
 #[derive(Default)]
 pub struct DesktopPresentationDriver {
+    #[cfg(not(target_family = "wasm"))]
+    worker: Option<crate::pipelined::PipelinedRenderWorker<SurfaceReplies>>,
+    #[cfg(not(target_family = "wasm"))]
+    pending: Option<DrawState>,
     startup: StartupTimeline,
     first_frame: FirstFrame<GpuSubmission>,
     surfaces: BTreeMap<WindowId, SurfaceSlot>,
@@ -548,6 +737,66 @@ fn surface_retired(machine: &Lifecycle, id: WindowId) -> Result<(), AppRunError>
     Ok(())
 }
 impl DesktopPresentationDriver {
+    #[cfg(not(target_family = "wasm"))]
+    pub fn in_flight_depth(&self) -> u32 {
+        self.worker
+            .as_ref()
+            .map_or(0, crate::pipelined::PipelinedRenderWorker::in_flight_depth)
+    }
+
+    #[cfg(not(target_family = "wasm"))]
+    pub fn worker_thread_id(&self) -> Option<std::thread::ThreadId> {
+        self.worker
+            .as_ref()
+            .map(crate::pipelined::PipelinedRenderWorker::worker_thread_id)
+    }
+
+    /// Drain presentation before inspecting a pick, capturing, or changing surface ownership.
+    #[cfg(not(target_family = "wasm"))]
+    pub fn flush_and_sync(
+        &mut self,
+        world: &mut World,
+        handles: &BackendWindowHandles,
+    ) -> Result<(), AppRunError> {
+        let Some(worker) = &mut self.worker else {
+            return Ok(());
+        };
+        let Some(reply) = worker.flush_and_sync().map_err(desktop_error)? else {
+            return Ok(());
+        };
+        let state = self.pending.take().expect("outstanding presentation");
+        let mut wait = 0;
+        let mut outcomes = Vec::new();
+        for (extent, mode, permit, done) in reply.presentation {
+            let id = done.surface.window;
+            self.surfaces.entry(id).or_default().surface = Some(done.surface);
+            wait += done.wait;
+            outcomes.push((id, extent, (mode, permit, done.result)));
+        }
+        self.renderer = Some(reply.renderer);
+        if let Ok(output) = &reply.output {
+            self.renderer
+                .as_mut()
+                .unwrap()
+                .finish_pipelined_output(world, output);
+        }
+        if !self.finish_draw(world, handles, state, Some(reply.output), outcomes, wait)? {
+            self.last_frame = None;
+        }
+        Ok(())
+    }
+
+    #[cfg(not(target_family = "wasm"))]
+    pub fn set_threading_mode(
+        &mut self,
+        world: &mut World,
+        handles: &BackendWindowHandles,
+        mode: nara_render_settings::RenderThreadingMode,
+    ) -> Result<(), AppRunError> {
+        self.flush_and_sync(world, handles)?;
+        world.insert_resource(nara_render_settings::RenderThreadingConfig::new(mode));
+        Ok(())
+    }
     /// Overrides the default desktop GPU pipeline cache configuration used when opening a device.
     #[cfg(not(target_family = "wasm"))]
     #[must_use]
@@ -679,10 +928,11 @@ impl DesktopPresentationDriver {
         // An overdue but temporarily ineligible target must not hide a sibling timer.
         let next_wake = self.retry_deadlines().filter(|at| *at > now).min();
         #[cfg(not(target_arch = "wasm32"))]
-        let next_wake = if self
-            .renderer
-            .as_ref()
-            .is_some_and(|renderer| renderer.context().callbacks().has_pending_work())
+        let next_wake = if self.pending.is_some()
+            || self
+                .renderer
+                .as_ref()
+                .is_some_and(|renderer| renderer.context().callbacks().has_pending_work())
         {
             let poll = now + GPU_POLL_INTERVAL;
             Some(next_wake.map_or(poll, |retry| retry.min(poll)))
@@ -1001,7 +1251,7 @@ impl DesktopPresentationDriver {
         }
         let mut invalidated = Vec::new();
         let mut detached = Vec::new();
-        let mut reconfigure = Vec::new();
+        let mut reconfigured = false;
         let mut busy = Vec::new();
         let mut configured = Vec::new();
         for &id in eligible.keys() {
@@ -1017,7 +1267,8 @@ impl DesktopPresentationDriver {
             }
             let extent = packet.target().extent();
             match surface.configure(&context, extent, target.present_mode) {
-                Ok(_) => {
+                Ok(changed) => {
+                    reconfigured |= changed;
                     if let Some(format) = surface.configured_format() {
                         configured.push((id, extent, format));
                     } else {
@@ -1032,12 +1283,162 @@ impl DesktopPresentationDriver {
                 }
             }
         }
-        #[cfg(feature = "gpu-resource-stats")]
+        #[cfg(not(target_family = "wasm"))]
+        let capture = world
+            .get_resource::<crate::ExternalCaptureController>()
+            .and_then(|controller| controller.begin_frame(context.device()));
+        #[cfg(not(target_family = "wasm"))]
+        let sync_requested = world
+            .remove_resource::<crate::pipelined::SyncRenderBarrier>()
+            .is_some()
+            || capture.is_some();
+        #[cfg(target_family = "wasm")]
+        let sync_requested = false;
+        #[cfg(not(target_family = "wasm"))]
+        if !sync_requested
+            && (!configured.is_empty() || !images.is_empty())
+            && !reconfigured
+            && !starting
+            && detached.is_empty()
+            && invalidated.is_empty()
+            && world
+                .get_resource::<nara_render_settings::RenderThreadingConfig>()
+                .is_some_and(|c| c.mode == nara_render_settings::RenderThreadingMode::Pipelined)
+            && renderer.passes().supports_pipelined_execution()
+        {
+            if self.worker.is_none() {
+                self.worker =
+                    Some(crate::pipelined::PipelinedRenderWorker::new().map_err(desktop_error)?);
+            }
+            let mut acquire_called = false;
+            let mut errors = Vec::new();
+            let submission = renderer.extract_desktop_frame(
+                world,
+                &frame,
+                &configured,
+                &images,
+                None,
+                |needed| {
+                    acquire_called = true;
+                    let mut acquired = Vec::new();
+                    for &id in needed {
+                        let slot = self.surfaces.get_mut(&id).expect("configured surface");
+                        let surface = slot.surface.take().expect("configured surface");
+                        let extent = packets[&id].1.target().extent();
+                        match drawable::Drawable::acquire(
+                            surface,
+                            context.clone(),
+                            eligible[&id],
+                            index,
+                            extent,
+                        ) {
+                            Ok(drawable) => acquired.push((id, extent, drawable)),
+                            Err(unavailable) => {
+                                use drawable::Unavailable;
+                                let (surface, reason) = *unavailable;
+                                slot.surface = Some(surface);
+                                match reason {
+                                    Unavailable::Skipped => invalidated.push(id),
+                                    Unavailable::Detached => detached.push(id),
+                                    Unavailable::Error(SurfaceError::Gpu(
+                                        WgpuRenderError::GpuBoundaryBusy,
+                                    )) => {
+                                        slot.retry =
+                                            SurfaceRetry::after_gpu_busy(eligible[&id], now);
+                                    }
+                                    Unavailable::Error(SurfaceError::Gpu(error)) => {
+                                        for (window, _, drawable) in acquired {
+                                            self.surfaces.entry(window).or_default().surface =
+                                                Some(drawable.finish(false).surface);
+                                        }
+                                        return Err(desktop_error(error));
+                                    }
+                                    Unavailable::Error(error) => {
+                                        errors.push(error);
+                                        detached.push(id);
+                                    }
+                                }
+                            }
+                        }
+                    }
+                    Ok::<_, AppRunError>(acquired)
+                },
+            )?;
+            for error in errors {
+                record_surface_error(world, &error);
+            }
+            let state = DrawState {
+                frame,
+                index,
+                eligible,
+                images,
+                image_packets,
+                configured,
+                invalidated,
+                detached,
+                busy,
+                acquire_called,
+            };
+            let Some(Ok(job)) = submission.output else {
+                for (window, _, drawable) in submission.acquired {
+                    self.surfaces.entry(window).or_default().surface =
+                        Some(drawable.finish(false).surface);
+                }
+                return self.finish_draw(
+                    world,
+                    handles,
+                    state,
+                    submission
+                        .output
+                        .map(|e| Err(e.err().expect("failed extraction"))),
+                    Vec::new(),
+                    0,
+                );
+            };
+            let renderer = self.renderer.take().expect("installed renderer");
+            let render_targets: HashMap<_, _> = state
+                .frame
+                .packets()
+                .iter()
+                .filter_map(|p| match p.target() {
+                    RenderFrameTarget::Window(w) => Some((w.id, p.target())),
+                    _ => None,
+                })
+                .collect();
+            let previous = self
+                .worker
+                .as_mut()
+                .unwrap()
+                .submit_with_present(renderer, job, move |_, output| {
+                    submission
+                        .acquired
+                        .into_iter()
+                        .map(|(id, extent, drawable)| {
+                            let present = output.as_ref().is_ok_and(|output| {
+                                output.report.includes_target(render_targets[&id])
+                            });
+                            (
+                                extent,
+                                drawable.mode,
+                                drawable.permit,
+                                drawable.finish(present),
+                            )
+                        })
+                        .collect()
+                })
+                .map_err(desktop_error)?;
+            debug_assert!(previous.is_none());
+            self.pending = Some(state);
+            #[cfg(feature = "gpu-resource-stats")]
+            crate::pipelined::publish_dispatch(world);
+            return Ok(true);
+        }
+        #[allow(unused_mut)]
         let mut present_wait_ns = 0u64;
         let mut acquire_called = false;
         let mut acquire_errors = Vec::new();
-        let mut image_retry_kind = RetryKind::Surface;
-        let (rendered, acquired, prewarm) = if configured.is_empty() && images.is_empty() {
+
+        let (mut rendered, acquired, prewarm) = if configured.is_empty() && images.is_empty() {
             (None, Vec::new(), None)
         } else {
             let surfaces = &mut self.surfaces;
@@ -1114,6 +1515,94 @@ impl DesktopPresentationDriver {
             self.defer_frame(&eligible, &images, &image_packets, Instant::now());
             return Ok(false);
         }
+
+        if (sync_requested
+            || reconfigured
+            || starting
+            || !detached.is_empty()
+            || !invalidated.is_empty())
+            && let Some(Ok(output)) = &mut rendered
+        {
+            renderer.mark_sync_barrier(output);
+        }
+        let outcomes = acquired
+            .into_iter()
+            .map(|(id, extent, acquired)| {
+                let mode = acquired.present_mode();
+                let permit = acquired.permit();
+                let result = if rendered.as_ref().is_some_and(|out| {
+                    out.as_ref()
+                        .is_ok_and(|o| o.report.includes_target(packets[&id].1.target()))
+                }) {
+                    acquired.present_timed(
+                        &context,
+                        index,
+                        #[cfg(feature = "gpu-resource-stats")]
+                        &mut present_wait_ns,
+                    )
+                } else {
+                    Ok(None)
+                };
+                (id, extent, (mode, permit, result))
+            })
+            .collect();
+        self.finish_draw(
+            world,
+            handles,
+            DrawState {
+                frame,
+                index,
+                eligible,
+                images,
+                image_packets,
+                configured,
+                invalidated,
+                detached,
+                busy,
+                acquire_called,
+            },
+            rendered,
+            outcomes,
+            present_wait_ns,
+        )
+    }
+
+    fn finish_draw(
+        &mut self,
+        world: &mut World,
+        handles: &BackendWindowHandles,
+        state: DrawState,
+        rendered: Option<Result<nara_render_core::gpu::RenderFrameOutput, WgpuRenderError>>,
+        acquired: PresentationOutcomes,
+        present_wait_ns: u64,
+    ) -> Result<bool, AppRunError> {
+        let DrawState {
+            frame,
+            index,
+            eligible,
+            mut images,
+            image_packets,
+            configured,
+            mut invalidated,
+            detached,
+            mut busy,
+            acquire_called,
+        } = state;
+        let packets: BTreeMap<_, _> = frame
+            .packets()
+            .iter()
+            .filter_map(|p| match p.target() {
+                RenderFrameTarget::Window(w) => Some((w.id, (w, p))),
+                _ => None,
+            })
+            .collect();
+        let mut reconfigure = Vec::new();
+        let mut image_retry_kind = RetryKind::Surface;
+        let now = Instant::now();
+        let renderer = self.renderer.as_mut().expect("reclaimed renderer");
+        let context = renderer.context().clone();
+        #[cfg(not(feature = "gpu-resource-stats"))]
+        let _ = present_wait_ns;
         let mut retry_first_frame = false;
         let mut presented = Vec::new();
         match (rendered, acquired) {
@@ -1137,14 +1626,8 @@ impl DesktopPresentationDriver {
                         }
                         continue;
                     };
-                    let mode = acquired.present_mode();
-                    let permit = acquired.permit();
-                    match acquired.present_timed(
-                        &context,
-                        index,
-                        #[cfg(feature = "gpu-resource-stats")]
-                        &mut present_wait_ns,
-                    ) {
+                    let (mode, permit, result) = acquired;
+                    match result {
                         Ok(Some(stamp)) => {
                             #[cfg(all(feature = "timestamp-support", not(target_family = "wasm")))]
                             if let Some(stats) = &mut self.stats {
@@ -1851,6 +2334,18 @@ impl WinitPresentationDriver for DesktopPresentationDriver {
             .with_driver_scope(|scope| {
                 let live = matches!(scope.state(), RuntimeState::Running | RuntimeState::Paused);
                 scope.with_world_mut(|world| {
+                    #[cfg(not(target_family = "wasm"))]
+                    if let Err(error) = self.flush_and_sync(world, handles) {
+                        if self
+                            .renderer
+                            .as_ref()
+                            .is_some_and(|r| r.context().is_lost())
+                        {
+                            self.recover_device(world, handles)?;
+                        } else {
+                            return Err(error);
+                        }
+                    }
                     let machine = world.get_resource_or_init::<Lifecycle>();
                     machine.advance_clock(now);
                     if live
@@ -1934,6 +2429,17 @@ impl WinitPresentationDriver for DesktopPresentationDriver {
         _window_ids: &[WindowId],
         _now: Instant,
     ) -> Result<bool, AppRunError> {
+        #[cfg(not(target_family = "wasm"))]
+        if self.pending.is_some() {
+            runtime
+                .with_driver_scope(|scope| {
+                    scope.with_world_mut(|world| self.flush_and_sync(world, handles))
+                })
+                .map_err(desktop_error)?
+                .output?;
+        }
+        #[cfg(not(target_family = "wasm"))]
+        self.worker.take();
         #[cfg(any(target_os = "windows", target_os = "linux"))]
         let mut completion = match self.retirement_pending() {
             Ok(true) => return Ok(false),

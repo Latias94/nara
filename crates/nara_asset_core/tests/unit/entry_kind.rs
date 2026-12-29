@@ -6,7 +6,7 @@ fn default_product_limits_apply_only_to_ai_and_gameplay() {
     for kind in [AiBundle, Gameplay] {
         assert_eq!(kind.default_max_product_bytes(), Some(16 * 1024 * 1024));
     }
-    for kind in (1..=38)
+    for kind in (1..=40)
         .filter_map(NpakEntryKind::from_wire)
         .chain([Custom(CUSTOM_TAG_BIT)])
     {
@@ -59,9 +59,11 @@ fn built_in_wire_tags_remain_stable() {
         Video,
         Gameplay,
     ];
-    assert_eq!(builtin.len(), 38);
+    let builtin: Vec<(u64, NpakEntryKind)> =
+        (1..=38).zip(builtin).chain([(40, ComputeShader)]).collect();
+    assert_eq!(builtin.len(), 39);
     let mut names = std::collections::BTreeSet::new();
-    for (tag, kind) in (1..=38).zip(builtin) {
+    for (tag, kind) in builtin {
         assert_eq!(kind.to_wire(), tag);
         assert_eq!(kind.checked_to_wire(), Some(tag));
         assert_eq!(NpakEntryKind::from_wire(tag), Some(kind));
@@ -105,10 +107,22 @@ fn built_in_wire_tags_remain_stable() {
         (AiBundle, "ai_bundle"),
         (Video, "video"),
         (Gameplay, "gameplay"),
+        (ComputeShader, "compute_shader"),
     ] {
         assert_eq!(kind.builtin_name(), Some(name));
         assert_eq!(kind.to_string(), name);
     }
+    for kind in [
+        Shader2d,
+        Shader3d,
+        PostProcessShader,
+        FretShader,
+        ComputeShader,
+    ] {
+        assert!(kind.is_shader(), "{kind}");
+    }
+    assert!(!Image.is_shader());
+    assert!(!Gameplay.is_shader());
 }
 
 #[test]
@@ -186,6 +200,16 @@ fn graphs_ai_and_video_require_import_before_delivery() {
             "vfxgraph.ron",
             VFX_GRAPH_IMPORTER,
             NpakEntryKind::VfxEffect3d,
+        ),
+        (
+            "compute.wesl",
+            COMPUTE_SHADER_IMPORTER,
+            NpakEntryKind::ComputeShader,
+        ),
+        (
+            "compute.wgsl",
+            COMPUTE_SHADER_IMPORTER,
+            NpakEntryKind::ComputeShader,
         ),
     ] {
         let path = crate::AssetSourcePath::new(format!("fx/fire.{suffix}")).unwrap();

@@ -8,6 +8,7 @@ use std::{
     time::{Duration, Instant},
 };
 
+use crate::pipelined::{CompletedPipelinedFrame, PipelinedRenderWorker};
 use nara_app::{
     App, AppExit, AppRunError, PluginError, RuntimeDriveError, RuntimeInstance, RuntimeRetirement,
 };
@@ -31,6 +32,7 @@ use nara_render_core::{
     gpu::{GpuScopeKind, SubmissionTicket},
     graph::PassId,
 };
+use nara_render_settings::{RenderThreadingConfig, RenderThreadingMode, RenderThreadingStatus};
 use nara_window::Window;
 #[cfg(feature = "timestamp-support")]
 use std::collections::BTreeMap;
@@ -466,6 +468,11 @@ impl Drop for PipelineCacheFlushGuard {
 
 /// Drives a native runtime and submits its image targets using one renderer and GPU context.
 pub struct OffscreenRunner {
+    worker: RefCell<Option<PipelinedRenderWorker>>,
+    returned: std::cell::OnceCell<CompletedPipelinedFrame>,
+    pending: Option<(OffscreenFrame, Option<Instant>)>,
+    extent: Option<Extent2d>,
+    status: RenderThreadingStatus,
     runtime: RuntimeInstance,
     renderer: Renderer,
     pipeline_cache_flush: PipelineCacheFlushGuard,
@@ -641,6 +648,11 @@ impl OffscreenRunner {
     ) -> Result<Self, E> {
         let pipeline_cache_flush = PipelineCacheFlushGuard::new(renderer.context().clone());
         let mut runner = Self {
+            worker: Default::default(),
+            returned: Default::default(),
+            pending: None,
+            extent: None,
+            status: Default::default(),
             runtime: RuntimeInstance::start(app).map_err(OffscreenRunnerError::from)?,
             renderer,
             pipeline_cache_flush,
@@ -687,16 +699,22 @@ impl OffscreenRunner {
         &mut self.runtime
     }
 
-    pub const fn renderer(&self) -> &Renderer {
-        &self.renderer
+    pub fn renderer(&self) -> &Renderer {
+        self.wait_for_worker().expect("render worker disconnected");
+        self.returned
+            .get()
+            .map_or(&self.renderer, |reply| &reply.renderer)
     }
 
     pub fn residency_snapshot(&self) -> Option<GpuResidencySnapshot> {
-        self.renderer.residency_snapshot()
+        self.renderer().residency_snapshot()
     }
 
     pub fn renderer_mut(&mut self) -> &mut Renderer {
-        &mut self.renderer
+        self.wait_for_worker().expect("render worker disconnected");
+        self.returned
+            .get_mut()
+            .map_or(&mut self.renderer, |reply| &mut reply.renderer)
     }
 
     pub const fn frame_index(&self) -> u64 {
@@ -709,35 +727,230 @@ impl OffscreenRunner {
         self.config.warmup_frames = self.frame_index.saturating_add(frames);
     }
 
-    /// Renders the latest extraction without advancing the runtime.
+    /// Complete the previous submission before retiring its image registration.
+    /// Drive the next tick to extract views at the new extent.
+    pub fn resize_primary(&mut self, extent: Extent2d) -> Result<(), OffscreenRunnerError> {
+        self.flush_and_sync()?;
+        let image = self.primary.ok_or(OffscreenRunnerError::NoPrimaryImage)?;
+        let current = self
+            .runtime
+            .world()
+            .get_resource::<RenderImageTargets>()
+            .and_then(|targets| targets.get(image))
+            .ok_or(OffscreenRunnerError::MissingImage(image))?;
+        let mut packet = RenderImagePacket::new(image, extent)?
+            .with_post_process_mode(current.post_process_mode());
+        if current.is_hdr() {
+            packet = packet.with_hdr();
+        }
+        let outcome = self.runtime.with_driver_scope(|scope| {
+            scope.with_world_mut(|world| {
+                world.resource_mut::<RenderImageTargets>().insert(packet);
+            })
+        })?;
+        if let Some(fault) = outcome.post_operation_fault {
+            return Err(nara_app::RuntimeScopeError::Faulted { fault }.into());
+        }
+        Ok(())
+    }
+
+    pub fn set_threading_mode(
+        &mut self,
+        mode: RenderThreadingMode,
+    ) -> Result<(), OffscreenRunnerError> {
+        self.flush_and_sync()?;
+        let outcome = self.runtime.with_driver_scope(|scope| {
+            scope.with_world_mut(|world| world.insert_resource(RenderThreadingConfig::new(mode)))
+        })?;
+        if let Some(fault) = outcome.post_operation_fault {
+            return Err(nara_app::RuntimeScopeError::Faulted { fault }.into());
+        }
+        Ok(())
+    }
+    fn requested(&self) -> RenderThreadingMode {
+        self.runtime
+            .world()
+            .get_resource::<RenderThreadingConfig>()
+            .copied()
+            .unwrap_or_default()
+            .mode
+    }
+    pub fn threading_status(&self) -> RenderThreadingStatus {
+        self.status
+    }
+    pub fn in_flight_depth(&self) -> u32 {
+        self.worker
+            .borrow()
+            .as_ref()
+            .map_or(0, PipelinedRenderWorker::in_flight_depth)
+    }
+    pub fn worker_thread_id(&self) -> Option<std::thread::ThreadId> {
+        self.worker
+            .borrow()
+            .as_ref()
+            .map(PipelinedRenderWorker::worker_thread_id)
+    }
+
+    // Immutable readback APIs can reclaim the renderer without publishing to the ECS.
+    fn wait_for_worker(&self) -> Result<(), WgpuRenderError> {
+        if let Some(worker) = self.worker.borrow_mut().as_mut()
+            && let Some(reply) = worker.flush_and_sync()?
+        {
+            assert!(self.returned.set(reply).is_ok());
+        }
+        Ok(())
+    }
+    /// Reclaim the last submission and publish its hooks and telemetry exactly once.
+    pub fn flush_and_sync(&mut self) -> Result<Option<RenderFrameOutput>, OffscreenRunnerError> {
+        self.wait_for_worker()?;
+        let Some(reply) = self.returned.take() else {
+            return Ok(None);
+        };
+        let (frame, start) = self.pending.take().expect("in-flight frame");
+        self.renderer = reply.renderer;
+        let output = match reply.output {
+            Ok(output) => output,
+            Err(error) => return self.reject(&frame, error),
+        };
+        let outcome = self.runtime.with_driver_scope(|scope| {
+            scope.with_world_mut(|world| self.renderer.finish_pipelined_output(world, &output))
+        })?;
+        if let Some(fault) = outcome.post_operation_fault {
+            return Err(nara_app::RuntimeScopeError::Faulted { fault }.into());
+        }
+        self.finish_output(frame, output, start).map(Some)
+    }
+
+    /// Synchronously renders the latest extraction for capture or picking.
     pub fn render_current(&mut self) -> Result<RenderFrameOutput, OffscreenRunnerError> {
+        self.flush_and_sync()?;
         self.render(self.start_timing())
     }
 
-    /// Advances the runtime, renders, and waits for the submission to complete.
-    pub fn step(&mut self, delta: Duration) -> Result<RenderFrameOutput, OffscreenRunnerError> {
-        let start = self.start_timing();
-        self.refresh_window()?;
-        let frame = self.runtime.drive(delta)?.frame();
-        let exit = frame.and_then(|frame| frame.exit);
-        if frame.is_none() || exit.is_some() {
-            return Err(OffscreenRunnerError::RuntimeStopped(exit));
-        }
-        self.render(start)
+    pub fn capture_rgba8(&mut self) -> Result<Vec<u8>, OffscreenRunnerError> {
+        let output = self.render_current()?;
+        self.readback_primary(&output)
     }
 
+    /// Drive simulation first. A deferred submission returns the previous output, if any.
+    /// A synchronous fallback returns the current output, just like step().
+    pub fn step_pipelined(
+        &mut self,
+        delta: Duration,
+    ) -> Result<Option<RenderFrameOutput>, OffscreenRunnerError> {
+        let start = self.start_timing();
+        if self.requested() != RenderThreadingMode::Pipelined {
+            self.flush_and_sync()?;
+        }
+        if self.pending.is_none() {
+            self.refresh_window()?;
+        }
+        let driven = self.runtime.drive(delta);
+        let prior = self.flush_and_sync()?;
+        let tick = driven?.frame();
+        let exit = tick.and_then(|f| f.exit);
+        if tick.is_none() || exit.is_some() {
+            return Err(OffscreenRunnerError::RuntimeStopped(exit));
+        }
+        let (index, frame) = self.capture_frame()?;
+        let capture = self
+            .runtime
+            .world()
+            .get_resource::<crate::ExternalCaptureController>()
+            .and_then(|controller| controller.begin_frame(self.renderer.context().device()));
+        let barrier = self.take_sync_request()? || capture.is_some();
+        let resized = self.resized(&frame);
+        if self.requested() != RenderThreadingMode::Pipelined
+            || !self.renderer.passes().supports_pipelined_execution()
+            || resized
+            || barrier
+        {
+            return self
+                .render_captured(index, frame, start, resized || barrier)
+                .map(Some);
+        }
+        if self.worker.get_mut().is_none() {
+            *self.worker.get_mut() = Some(PipelinedRenderWorker::new()?);
+        }
+
+        let job = match self
+            .renderer
+            .extract_pipelined_frame(self.runtime.world(), &frame.0, &[])
+        {
+            Ok(job) => job,
+            Err(error) => return self.reject(&frame, error),
+        };
+        let renderer = self.renderer.take_for_handoff();
+        let previous = self
+            .worker
+            .get_mut()
+            .as_mut()
+            .unwrap()
+            .submit_extracted(renderer, job)?;
+        debug_assert!(previous.is_none());
+        self.frame_index = index;
+        self.pending = Some((frame, start));
+        self.status = crate::pipelined::active_status();
+        #[cfg(feature = "gpu-resource-stats")]
+        {
+            let outcome = self.runtime.with_driver_scope(|scope| {
+                scope.with_world_mut(crate::pipelined::publish_dispatch)
+            })?;
+            if let Some(fault) = outcome.post_operation_fault {
+                return Err(nara_app::RuntimeScopeError::Faulted { fault }.into());
+            }
+        }
+        Ok(prior)
+    }
+
+    /// Advances the runtime and returns this tick's completed output.
+    pub fn step(&mut self, delta: Duration) -> Result<RenderFrameOutput, OffscreenRunnerError> {
+        self.step_frames(1, delta)
+    }
     pub fn step_frames(
         &mut self,
         count: u64,
         delta: Duration,
     ) -> Result<RenderFrameOutput, OffscreenRunnerError> {
-        let earlier = count
-            .checked_sub(1)
-            .ok_or(OffscreenRunnerError::ZeroFrames)?;
-        for _ in 0..earlier {
-            self.step(delta)?;
+        if count == 0 {
+            return Err(OffscreenRunnerError::ZeroFrames);
         }
-        self.step(delta)
+        for _ in 1..count {
+            self.step_pipelined(delta)?;
+        }
+        let last = self.step_pipelined(delta)?;
+        self.flush_and_sync()?
+            .or(last)
+            .ok_or(OffscreenRunnerError::ZeroFrames)
+    }
+
+    fn take_sync_request(&mut self) -> Result<bool, OffscreenRunnerError> {
+        use crate::pipelined::SyncRenderBarrier;
+        if !self
+            .runtime
+            .world()
+            .contains_resource::<SyncRenderBarrier>()
+        {
+            return Ok(false);
+        }
+        let outcome = self.runtime.with_driver_scope(|scope| {
+            scope.with_world_mut(|world| world.remove_resource::<SyncRenderBarrier>())
+        })?;
+        if let Some(fault) = outcome.post_operation_fault {
+            return Err(nara_app::RuntimeScopeError::Faulted { fault }.into());
+        }
+        Ok(outcome.output.is_some())
+    }
+
+    fn resized(&mut self, frame: &OffscreenFrame) -> bool {
+        let Some(packet) = self
+            .primary
+            .and_then(|id| frame.0.packet(nara_render_core::RenderTarget::Image(id)))
+        else {
+            return false;
+        };
+        let extent = packet.target().extent();
+        self.extent.replace(extent).is_some_and(|old| old != extent)
     }
 
     fn start_timing(&self) -> Option<Instant> {
@@ -747,7 +960,36 @@ impl OffscreenRunner {
         &mut self,
         start: Option<Instant>,
     ) -> Result<RenderFrameOutput, OffscreenRunnerError> {
-        let (frame, output) = self.submit()?;
+        self.take_sync_request()?;
+        let (index, frame) = self.capture_frame()?;
+        let _capture = self
+            .runtime
+            .world()
+            .get_resource::<crate::ExternalCaptureController>()
+            .and_then(|controller| controller.begin_frame(self.renderer.context().device()));
+        self.resized(&frame);
+        self.render_captured(index, frame, start, true)
+    }
+    fn render_captured(
+        &mut self,
+        index: u64,
+        frame: OffscreenFrame,
+        start: Option<Instant>,
+        barrier: bool,
+    ) -> Result<RenderFrameOutput, OffscreenRunnerError> {
+        let (frame, mut output) = self.submit_captured(index, frame)?;
+        if barrier {
+            self.renderer.mark_sync_barrier(&mut output);
+        }
+        self.finish_output(frame, output, start)
+    }
+    fn finish_output(
+        &mut self,
+        frame: OffscreenFrame,
+        output: RenderFrameOutput,
+        start: Option<Instant>,
+    ) -> Result<RenderFrameOutput, OffscreenRunnerError> {
+        self.status = output.report.threading_status;
         let elapsed = start.map_or(Duration::ZERO, |t| t.elapsed());
         let completion = poll_gpu(
             self.renderer.context(),
@@ -758,7 +1000,15 @@ impl OffscreenRunner {
         self.complete(frame, output, elapsed, completion)
     }
 
+    #[cfg(all(
+        feature = "dev-runtime",
+        any(target_os = "linux", target_os = "macos", windows)
+    ))]
     fn submit(&mut self) -> Result<(OffscreenFrame, RenderFrameOutput), OffscreenRunnerError> {
+        let (index, frame) = self.capture_frame()?;
+        self.submit_captured(index, frame)
+    }
+    fn capture_frame(&mut self) -> Result<(u64, OffscreenFrame), OffscreenRunnerError> {
         self.refresh_window()?;
         self.recover_window()?;
         self.adopt_pending_passes()?;
@@ -832,6 +1082,13 @@ impl OffscreenRunner {
                 }
             }
         }
+        Ok((index, frame))
+    }
+    fn submit_captured(
+        &mut self,
+        index: u64,
+        frame: OffscreenFrame,
+    ) -> Result<(OffscreenFrame, RenderFrameOutput), OffscreenRunnerError> {
         match self
             .renderer
             .render_frame(self.runtime.world(), &frame.0, &[])
@@ -840,17 +1097,21 @@ impl OffscreenRunner {
                 self.frame_index = index;
                 Ok((frame, output))
             }
-            Err(error) => {
-                self.observe_device_loss();
-                if let (Some(backing), Some(permit)) = (&mut self.window, frame.1) {
-                    backing.discard(&self.runtime, permit);
-                }
-                self.runtime.with_driver_scope(|scope| {
-                    scope.with_world_mut(|world| frame.finish(world, false))
-                })?;
-                Err(error.into())
-            }
+            Err(error) => self.reject(&frame, error),
         }
+    }
+    fn reject<T>(
+        &mut self,
+        frame: &OffscreenFrame,
+        error: WgpuRenderError,
+    ) -> Result<T, OffscreenRunnerError> {
+        self.observe_device_loss();
+        if let (Some(backing), Some(permit)) = (&mut self.window, frame.1) {
+            backing.discard(&self.runtime, permit);
+        }
+        self.runtime
+            .with_driver_scope(|scope| scope.with_world_mut(|world| frame.finish(world, false)))?;
+        Err(error.into())
     }
 
     fn complete(
@@ -1074,8 +1335,12 @@ impl OffscreenRunner {
     }
 
     fn read_image(&self, image: &WgpuImageOutput) -> Result<Vec<u8>, OffscreenRunnerError> {
+        self.wait_for_worker()?;
+        if let Some(reply) = self.returned.get() {
+            reply.output.as_ref().map_err(Clone::clone)?;
+        }
         Ok(self.readback.borrow_mut().read_image_rgba8(
-            self.renderer.context(),
+            self.renderer().context(),
             image,
             self.config.readback_timeout,
         )?)
@@ -1098,6 +1363,8 @@ impl OffscreenRunner {
 
     /// Retires the runtime and returns the renderer with its warmed passes and caches.
     pub fn into_renderer(mut self) -> Result<Renderer, OffscreenRunnerError> {
+        self.flush_and_sync()?;
+        self.worker.get_mut().take();
         let gpu = self.renderer.check_errors();
         self.observe_device_loss();
         if let Some(machine) = self

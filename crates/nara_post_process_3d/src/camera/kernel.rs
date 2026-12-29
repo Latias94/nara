@@ -49,6 +49,23 @@ impl CameraUniform {
         }
     }
 
+    // Keep the portable group 0 ABI. SSR leaves tilt and extra.zw unused. A
+    // stereographic quaternion fits in three lanes without losing precision at 180°.
+    pub(super) fn set_ssr_pose(&mut self, pose: nara_core::Mat4, origin: nara_core::Vec3) {
+        let (scale, rotation, _) = pose.to_scale_rotation_translation();
+        let rotation = rotation.normalize();
+        let q = if rotation.w < 0.0 {
+            -rotation
+        } else {
+            rotation
+        };
+        let p = q.xyz() / (1.0 + q.w);
+        self.tilt = origin.extend(p.z).to_array();
+        self.extra[2..].copy_from_slice(&[p.x, p.y]);
+        // Both signs of zero disable virtual history in the portable march.
+        self.extra[1] = self.extra[1].copysign(scale.x);
+    }
+
     pub(super) fn scissor(&self) -> [u32; 4] {
         self.viewport.map(|pixel| pixel as u32)
     }

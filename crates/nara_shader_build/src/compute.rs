@@ -127,6 +127,29 @@ pub fn reflect<'a>(
     })
 }
 
+/// Reflects every compute entry in name order, with bindings ordered by (group, binding).
+/// As for [`reflect`], the validation info must belong to this module.
+pub fn reflect_all<'a>(
+    module: &'a naga::Module,
+    info: &ModuleInfo,
+) -> Result<Vec<ReflectedComputeEntry<'a>>, String> {
+    let mut entries = Vec::new();
+    for entry in &module.entry_points {
+        if entry.stage == naga::ShaderStage::Compute {
+            let mut reflected = reflect(module, info, &entry.name)?;
+            reflected
+                .bindings
+                .sort_unstable_by_key(|b| (b.group, b.binding));
+            entries.push(reflected);
+        }
+    }
+    if entries.is_empty() {
+        return Err("a compute shader must declare at least one @compute entry point".into());
+    }
+    entries.sort_unstable_by_key(|entry| entry.entry_point);
+    Ok(entries)
+}
+
 #[cfg(test)]
 #[path = "../tests/unit/compute.rs"]
 mod tests;

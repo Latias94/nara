@@ -400,6 +400,13 @@ pub fn check_inventory_interruptible(
     )
 }
 
+/// Shader checks cover every shader product and the offline VFX graph compiler.
+pub fn is_shader_importer(importer: &str) -> bool {
+    importer == nara_asset::VFX_GRAPH_IMPORTER
+        || nara_asset::authoring_importer_primary_kind(importer)
+            .is_some_and(NpakEntryKind::is_shader)
+}
+
 /// Validates authored Fret UI documents (resolving multi-file project imports and atlases)
 /// and shader assets using an existing metadata-only `AuthoringSession` + `Inspection` snapshot.
 pub fn check_project_sources_interruptible(
@@ -412,17 +419,6 @@ pub fn check_project_sources_interruptible(
     use nara_core::vfs::{VfsPath, read_bounded};
 
     let mut diagnostics = Vec::new();
-    let is_shader = |importer: &str| {
-        matches!(
-            importer,
-            "nara.shader-2d"
-                | "nara.shader-3d"
-                | "nara.shader-graph"
-                | "nara.vfx-graph"
-                | "nara.post-process-shader"
-                | "nara.fret-shader"
-        )
-    };
     let directory =
         DirAssetSource::new(session.project()).map_err(|source| AssetScanError::Io {
             operation: "open project directory",
@@ -542,7 +538,7 @@ pub fn check_project_sources_interruptible(
                     error.to_string(),
                 ))),
             },
-            id if include_shaders && is_shader(id) => shaders.push(asset),
+            id if include_shaders && is_shader_importer(id) => shaders.push(asset),
             _ => {}
         }
     }

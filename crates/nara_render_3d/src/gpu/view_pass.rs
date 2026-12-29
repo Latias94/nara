@@ -1,8 +1,7 @@
 use nara_render_core::gpu::ViewStepId;
 use std::{
-    cell::RefCell,
     collections::{HashMap, HashSet},
-    sync::Arc,
+    sync::{Arc, Mutex, MutexGuard},
 };
 
 use nara_asset::Handle;
@@ -31,6 +30,31 @@ use super::{
     schedule,
 };
 
+/// Planning is shared across graph declarations. Recording has exclusive access
+/// and can bypass the lock once all declarations have completed.
+#[derive(Default)]
+pub(super) struct PlanState<T>(Mutex<T>);
+
+impl<T> From<T> for PlanState<T> {
+    fn from(value: T) -> Self {
+        Self(Mutex::new(value))
+    }
+}
+
+impl<T> PlanState<T> {
+    pub(super) fn borrow(&self) -> impl std::ops::Deref<Target = T> + '_ {
+        self.borrow_mut()
+    }
+
+    pub(super) fn borrow_mut(&self) -> MutexGuard<'_, T> {
+        self.0.lock().expect("view planning failed")
+    }
+
+    pub(super) fn get_mut(&mut self) -> &mut T {
+        self.0.get_mut().expect("view planning failed")
+    }
+}
+
 #[derive(Default)]
 pub(super) struct FrameTargets {
     stamp: Option<(WorldId, Tick)>,
@@ -47,10 +71,13 @@ pub(super) struct CapturedTarget {
     override_generation: u64,
     pub(super) scene: CapturedScene,
     pub(super) draws: ViewDraws,
-    pub(super) material_requests: RefCell<MaterialRequests>,
-    pub(super) plans: RefCell<HashMap<RenderViewId, schedule::PlannedView>>,
+    pub(super) material_requests: PlanState<MaterialRequests>,
+    pub(super) plans: PlanState<HashMap<RenderViewId, schedule::PlannedView>>,
     pub(super) wind: crate::wind::ExtractedWind3d,
     pub(super) uploaded: Option<super::FrameData>,
+    #[cfg(not(target_family = "wasm"))]
+    pub(super) depth_stats:
+        HashMap<RenderViewId, Arc<std::sync::OnceLock<super::MaterialSubmissionStats>>>,
     pub(super) selected: bool,
     pub(super) selection: Arc<super::pipeline::MaterialSelection>,
     pub(super) active_features_for_target: bool,
@@ -64,6 +91,8 @@ impl CapturedTarget {
         self.views = None;
         self.scene.clear();
         self.plans.get_mut().clear();
+        #[cfg(not(target_family = "wasm"))]
+        self.depth_stats.clear();
         self.active_features_for_target = false;
         self.selected = false;
         self.uploaded = None;
@@ -270,6 +299,10 @@ impl Gpu3dPass {
                 .get(&id)
                 .map(|plan| plan.recording.submission.get())
                 .unwrap_or_default();
+            #[cfg(not(target_family = "wasm"))]
+            if let Some(delta) = capture.depth_stats.get(&id).and_then(|slot| slot.get()) {
+                super::record::add_draw_stats(&mut stats, *delta);
+            }
             stats.draw_batches = capture.draws.view(id).map_or(0, |view| view.all().len());
             stats.surface_upload_bytes = capture
                 .uploaded
@@ -507,6 +540,8 @@ impl Gpu3dPass {
         let starting = self.starting_pso();
         let capture = self.target_captures.active_mut();
         capture.plans.get_mut().clear();
+        #[cfg(not(target_family = "wasm"))]
+        capture.depth_stats.clear();
         capture.selected = false;
         capture.uploaded = None;
         capture.wind = crate::wind::ExtractedWind3d::capture(world);

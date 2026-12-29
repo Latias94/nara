@@ -1,3 +1,4 @@
+mod compute_shader;
 mod render_graph;
 #[cfg(feature = "runtime")]
 mod runtime;

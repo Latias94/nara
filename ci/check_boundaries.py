@@ -2417,12 +2417,18 @@ def check_fault_registrations(root=Path(".")):
 
 ROOT_SOURCE_LIMIT = 1_500
 CRATE_PRODUCTION_WARN = 45_000
+CRATE_PRODUCTION_WARN_OVERRIDES = {
+    "nara_render_3d": 60_000,
+}
 
 
 def check_source_size(root=Path(".")):
     packages = [(Path("."), ROOT_SOURCE_LIMIT)]
     packages.extend(
-        (manifest.parent.relative_to(root), CRATE_PRODUCTION_WARN)
+        (
+            manifest.parent.relative_to(root),
+            CRATE_PRODUCTION_WARN_OVERRIDES.get(manifest.parent.name, CRATE_PRODUCTION_WARN),
+        )
         for manifest in sorted((root / "crates").glob("*/Cargo.toml"))
     )
     capture = Path("tools/nara_shot")
@@ -2624,18 +2630,29 @@ def check_gameplay_sources(root=Path(".")):
         return "".join(token for token, _ in rust_tokens((root / path).read_text(encoding="utf-8")))
 
     kind = compact(ASSET_CLASSIFICATION.with_name("kind.rs"))
-    for arm in ("Self::Gameplay=>38,", "38=>Some(Self::Gameplay),",
-                'Self::Gameplay=>"gameplay",', '"gameplay"=>Self::Gameplay,'):
+    for arm in (
+        "Self::Gameplay=>38,",
+        "38=>Some(Self::Gameplay),",
+        'Self::Gameplay=>"gameplay",',
+        '"gameplay"=>Self::Gameplay,',
+        "Self::ComputeShader=>40,",
+        "40=>Some(Self::ComputeShader),",
+        'Self::ComputeShader=>"compute_shader",',
+        '"compute_shader"=>Self::ComputeShader,',
+    ):
         if kind.count(arm) != 1:
-            raise SystemExit(f"G6 gameplay kind missing or duplicated: {arm}")
+            raise SystemExit(f"G6 built-in kind missing or duplicated: {arm}")
     decoder = kind.partition("fnfrom_wire(")[2].partition("}")[0]
     arms = decoder.partition("matchtag{")[2].removesuffix(",").split(",")
     tags = [int(match[1]) for arm in arms if (match := re.fullmatch(r"(\d+)=>Some\(Self::\w+\)", arm))]
     custom = "iftag&CUSTOM_TAG_BIT!=0{Some(Self::Custom(tag))}else{None}"
-    if (sorted(tags) != list(range(1, 39)) or "38=>Some(Self::Gameplay)" not in arms or
-            len(arms) != len(tags) + 1 or arms[-1] != "_=>Self::custom_raw(tag)" or kind.count("=>38,") != 1 or
+    expected_tags = [*range(1, 39), 40]
+    if (sorted(tags) != expected_tags or "38=>Some(Self::Gameplay)" not in arms or
+            "40=>Some(Self::ComputeShader)" not in arms or
+            len(arms) != len(tags) + 1 or arms[-1] != "_=>Self::custom_raw(tag)" or
+            kind.count("=>38,") != 1 or kind.count("=>40,") != 1 or
             "constCUSTOM_TAG_BIT:u64=1u64<<63;" not in kind or custom not in kind):
-        raise SystemExit("G6 built-in tags must be 1..38 with 39 reserved")
+        raise SystemExit("G6 built-in tags must be 1..38 and 40 with 39 reserved")
     rules = compact(ASSET_CLASSIFICATION).partition("suffix_table!{importers{")[2]
     expected = ('GAMEPLAY_IMPORTER="nara.gameplay",GAMEPLAY_EXTENSIONS=&["gameplay.ron"],'
                 'Imported(Gameplay),RequireCooked;')

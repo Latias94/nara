@@ -3,10 +3,7 @@ use std::{
     path::Path,
 };
 
-use nara_asset::{
-    AssetSourcePath, FRET_SHADER_IMPORTER, POST_PROCESS_SHADER_IMPORTER, SHADER_2D_IMPORTER,
-    SHADER_3D_IMPORTER, SHADER_LIB_IMPORTER, image::inspect_png_dimensions,
-};
+use nara_asset::{AssetSourcePath, SHADER_LIB_IMPORTER, image::inspect_png_dimensions};
 use nara_cook::{
     import_2d::import_aseprite_json,
     source::{Inspection, InspectionMode, inspection_catalog},
@@ -139,15 +136,7 @@ pub(super) fn shader_check(project: &Path, target: &str, control: &ToolControl<'
         Ok(asset) => asset,
         Err(error) => return ToolOutput::from_diagnostics(error.diagnostics()),
     };
-    if !matches!(
-        asset.meta().importer(),
-        SHADER_2D_IMPORTER
-            | SHADER_3D_IMPORTER
-            | nara_asset::SHADER_GRAPH_IMPORTER
-            | nara_asset::VFX_GRAPH_IMPORTER
-            | POST_PROCESS_SHADER_IMPORTER
-            | FRET_SHADER_IMPORTER
-    ) {
+    if !nara_cook::check::is_shader_importer(asset.meta().importer()) {
         return if asset.meta().importer() == SHADER_LIB_IMPORTER {
             ToolOutput::unsupported("Check a shader entry point that imports this library.")
         } else {
