@@ -1,6 +1,20 @@
-//! Bounded CPU geometry contracts. The baseline accepts linear contours, triangle
-//! fills and single butt-capped segments. Unsupported styles fail explicitly.
+//! Deterministic, resource-bounded path processing in Cartesian coordinates.
+//! Closed flattened paths repeat the seam. Polygon APIs take implicit closing edges.
 #![forbid(unsafe_code)]
+
+mod curves;
+mod fill;
+mod mesh;
+mod polygon;
+mod simplify;
+mod stroke;
+
+pub use curves::flatten_path;
+pub use fill::{triangulate_fill, triangulate_polygon};
+pub use mesh::tessellate_strip;
+pub use polygon::{signed_area, validate_simple_polygon, validate_simple_polyline};
+pub use simplify::{simplify_contour, simplify_rdp, simplify_to_max_vertices};
+pub use stroke::tessellate_stroke;
 
 use crate::{Vec2, spline::Spline2d};
 
@@ -101,16 +115,6 @@ impl Path2d {
         }
         Ok(path)
     }
-    pub fn from_spline(spline: &Spline2d, tolerance: f32) -> Result<Self> {
-        positive(tolerance)?;
-        let budget = (MAX_GEOM2D_COMMANDS - 1) / spline.segment_count();
-        let depth = budget.checked_ilog2().ok_or(Capacity)?;
-        let mut points = spline.sample_adaptive_polyline(tolerance, depth);
-        if spline.is_closed() {
-            points.pop();
-        }
-        Self::from_polygon(&points, spline.is_closed())
-    }
 }
 
 #[derive(Debug, Clone, Copy, PartialEq)]
@@ -165,6 +169,8 @@ pub struct GeomVertex2d {
     pub uv: Vec2,
     pub coverage: f32,
 }
+/// Bounds cover the solid geometry only. Include zero-coverage vertices separately
+/// when computing a visual culling box.
 #[derive(Debug, Clone, PartialEq)]
 pub struct GeomMesh2d {
     pub vertices: Vec<GeomVertex2d>,
@@ -191,118 +197,20 @@ fn check_points(points: &[Vec2]) -> Result<()> {
     }
     Ok(())
 }
-/// The initial validator only certifies triangles.
-pub fn validate_simple_polygon(points: &[Vec2]) -> Result<()> {
-    check_points(points)?;
-    if points.len() < 3 {
-        return Err(Degenerate);
-    }
-    let &[a, b, c] = points else {
-        return Err(InvalidPath);
-    };
-    let area = (b - a).perp_dot(c - a);
-    if !area.is_finite() {
-        return Err(NonFinite);
-    }
-    if area == 0.0 {
-        return Err(Degenerate);
-    }
-    Ok(())
+fn nonnegative(value: f32) -> Result<()> {
+    if value == 0. { Ok(()) } else { positive(value) }
 }
 
-/// Closed subpaths repeat the start point at the end.
-pub fn flatten_path(path: &Path2d, tolerance: f32) -> Result<Vec<Vec<Vec2>>> {
-    positive(tolerance)?;
-    let mut contours = Vec::new();
-    for &command in path.commands() {
-        match command {
-            PathCommand2d::MoveTo(p) => contours.push(vec![p]),
-            PathCommand2d::LineTo(p) => contours.last_mut().ok_or(InvalidPath)?.push(p),
-            PathCommand2d::Close => {
-                let contour = contours.last_mut().ok_or(InvalidPath)?;
-                contour.push(contour[0]);
-            }
-            _ => return Err(InvalidPath),
-        }
+// Bound cumulative pair tests and candidate scans independently of output size.
+struct Work(usize);
+impl Work {
+    fn new() -> Self {
+        Self(32 * MAX_GEOM2D_VERTICES)
     }
-    Ok(contours)
-}
-/// Conservative baseline preserves every sample within the requested budget.
-pub fn simplify_rdp(points: &[Vec2], tolerance: f32, max_vertices: usize) -> Result<Vec<Vec2>> {
-    positive(tolerance)?;
-    check_points(points)?;
-    if points.len() > max_vertices {
-        return Err(Capacity);
+    fn charge(&mut self, count: usize) -> Result<()> {
+        self.0 = self.0.checked_sub(count).ok_or(Capacity)?;
+        Ok(())
     }
-    Ok(points.to_vec())
-}
-fn mesh(points: &[Vec2], indices: Vec<u32>) -> Result<GeomMesh2d> {
-    check_points(points)?;
-    let bounds_min = points.iter().copied().fold(points[0], Vec2::min);
-    let bounds_max = points.iter().copied().fold(points[0], Vec2::max);
-    let extent = bounds_max - bounds_min;
-    if !extent.is_finite() {
-        return Err(NonFinite);
-    }
-    if extent.min_element() <= 0. {
-        return Err(Degenerate);
-    }
-    let vertices = points
-        .iter()
-        .map(|&position| GeomVertex2d {
-            position,
-            uv: (position - bounds_min) / extent,
-            coverage: 1.,
-        })
-        .collect();
-    Ok(GeomMesh2d {
-        vertices,
-        indices,
-        bounds_min,
-        bounds_max,
-    })
-}
-pub fn triangulate_fill(path: &Path2d, style: &FillStyle2d) -> Result<GeomMesh2d> {
-    if style.feather_width != 0. {
-        return Err(InvalidParameter);
-    }
-    let contours = flatten_path(path, style.tolerance)?;
-    let [contour] = contours.as_slice() else {
-        return Err(InvalidPath);
-    };
-    if contour.first() != contour.last() {
-        return Err(InvalidPath);
-    }
-    let points = &contour[..contour.len() - 1];
-    validate_simple_polygon(points)?;
-    let mut indices = vec![0, 1, 2];
-    if (points[1] - points[0]).perp_dot(points[2] - points[0]) < 0. {
-        indices.swap(1, 2);
-    }
-    mesh(points, indices)
-}
-pub fn tessellate_stroke(
-    path: &Path2d,
-    style: &StrokeStyle2d,
-    tolerance: f32,
-) -> Result<GeomMesh2d> {
-    positive(style.width)?;
-    positive(tolerance)?;
-    if let LineJoin2d::Miter { limit } = style.join {
-        positive(limit)?;
-    }
-    if style.feather_width != 0.
-        || style.cap != LineCap2d::Butt
-        || !style.dash_pattern.is_empty()
-        || !style.dash_offset.is_finite()
-    {
-        return Err(InvalidParameter);
-    }
-    let &[PathCommand2d::MoveTo(a), PathCommand2d::LineTo(b)] = path.commands() else {
-        return Err(InvalidPath);
-    };
-    let n = (b - a).try_normalize().ok_or(Degenerate)?.perp() * (style.width * 0.5);
-    mesh(&[a - n, b - n, b + n, a + n], vec![0, 1, 2, 0, 2, 3])
 }
 
 #[cfg(test)]
