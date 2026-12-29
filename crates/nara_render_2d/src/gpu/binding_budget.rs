@@ -26,7 +26,7 @@ fn fragment_limit(tier: super::lighting::LightingTier) -> [u32; 5] {
     if tier == super::lighting::LightingTier::Raster {
         RASTER_FRAGMENT
     } else {
-        TILED_FRAGMENT
+        TILED_GI_FRAGMENT
     }
 }
 
@@ -111,6 +111,7 @@ fn check(name: &str, source: &str, fragment: [u32; 5]) -> (usize, usize) {
     // have independent layouts and may reuse the same slots for other types.
     let mut raster_groups: [std::collections::BTreeSet<u32>; 4] = Default::default();
     let mut compute = 0;
+    let mut uses_gi = false;
     for (i, entry) in module.entry_points.iter().enumerate() {
         let label = format!("{name}/{}", entry.name);
         let info = validated.get_entry_point(i);
@@ -144,6 +145,23 @@ fn check(name: &str, source: &str, fragment: [u32; 5]) -> (usize, usize) {
                 (AddressSpace::Uniform, _) => 4,
                 _ => panic!("{label} unexpected binding {binding:?}"),
             };
+            if binding.group == 3 && binding.binding == 10 && entry.stage == ShaderStage::Fragment {
+                assert!(
+                    matches!(
+                        module.types[ty].inner,
+                        TypeInner::Image {
+                            dim: naga::ImageDimension::D2,
+                            arrayed: true,
+                            class: ImageClass::Sampled {
+                                kind: naga::ScalarKind::Float,
+                                multi: false
+                            }
+                        }
+                    ),
+                    "{label}"
+                );
+                uses_gi = true;
+            }
             counts[category] += count;
             groups[binding.group as usize] += count;
             if entry.stage != ShaderStage::Compute {
@@ -160,6 +178,9 @@ fn check(name: &str, source: &str, fragment: [u32; 5]) -> (usize, usize) {
             check_stage(&label, counts);
         }
         if entry.stage == ShaderStage::Compute {
+            if name.starts_with("GI ") {
+                assert_eq!(counts[3], 1, "{label}");
+            }
             compute += 1;
             let [x, y, z] = entry.workgroup_size;
             assert!(
@@ -174,6 +195,14 @@ fn check(name: &str, source: &str, fragment: [u32; 5]) -> (usize, usize) {
             "{name} raster group {group} bindings {slots:?}"
         );
     }
+    if fragment == TILED_GI_FRAGMENT
+        && module
+            .entry_points
+            .iter()
+            .any(|entry| entry.stage == ShaderStage::Fragment)
+    {
+        assert!(uses_gi, "{name} has no reachable GI array");
+    }
     (compute, module.entry_points.len() - compute)
 }
 
@@ -184,6 +213,8 @@ fn webgpu_core_sprite_tile_mesh_skin_canvas_mask_and_back_buffer() {
         if matches!(
             name,
             "GPU_PARTICLES_2D"
+                | "GI_2D_RADIANCE"
+                | "GI_2D_CASCADES"
                 | "SHADOW_FIELD_2D"
                 | "TILED_LIGHTS_2D"
                 | "LIGHTING_2D"
@@ -231,7 +262,7 @@ fn webgpu_core_sprite_tile_mesh_skin_canvas_mask_and_back_buffer() {
             if name.contains("RASTER") {
                 RASTER_FRAGMENT
             } else {
-                TILED_FRAGMENT
+                TILED_GI_FRAGMENT
             }
         } else {
             WEBGPU_CORE
@@ -283,8 +314,8 @@ fn webgpu_core_combat_material_variants() {
         let shader = generation.shader();
         for (name, source, fragment) in [
             ("flat", shader.source(), WEBGPU_CORE),
-            ("NORMAL", shader.normal_shader_source(), TILED_FRAGMENT),
-            ("FORWARD", shader.forward_shader_source(), TILED_FRAGMENT),
+            ("NORMAL", shader.normal_shader_source(), TILED_GI_FRAGMENT),
+            ("FORWARD", shader.forward_shader_source(), TILED_GI_FRAGMENT),
         ] {
             let label = format!("{} {name}", generation.declaration().id());
             assert!(check(&label, source, fragment).1 > 0);
@@ -294,6 +325,14 @@ fn webgpu_core_combat_material_variants() {
 
 #[test]
 fn webgpu_core_tiled_gi_reserves_one_sampled_array() {
+    assert_eq!(
+        check("GI radiance", builtin::GI_2D_RADIANCE(), WEBGPU_CORE),
+        (1, 0)
+    );
+    assert_eq!(
+        check("GI cascades", builtin::GI_2D_CASCADES(), WEBGPU_CORE),
+        (2, 0)
+    );
     let mut expected = TILED_FRAGMENT;
     expected[0] += 1;
     assert_eq!(TILED_GI_FRAGMENT, expected);

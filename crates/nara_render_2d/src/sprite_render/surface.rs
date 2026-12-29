@@ -437,3 +437,110 @@ fn tilemap_surface_enforces_per_slot_override_priority_and_default_specular() {
     assert_eq!(captured_owned.specular_map, Some(ent_spec_img));
     assert_eq!(captured_owned.specular, [0.0, 0.0, 0.0]);
 }
+
+/// Capture before sprite viewport culling so the overscan region can emit light.
+#[cfg(feature = "wgpu")]
+pub(crate) fn gi_emitters(
+    world: &nara_ecs::World,
+    entity: Entity,
+    source: &Emissive2d,
+    transform: &nara_scene::spatial::GlobalTransform,
+) -> Option<Vec<crate::lighting::GiEmitter>> {
+    use crate::{
+        lighting::GiEmitter,
+        mesh2d::{Mesh2d, Mesh2dAsset},
+        sprite::Sprite,
+    };
+    use nara_render_data::{SdfPrimitive2d as Primitive, SdfShape2d};
+    let strength = nonnegative(source.gi_strength, 0.) * nonnegative(source.intensity, 0.);
+    let [r, g, b] = finite_color(source.color)
+        .map(|v| nonnegative(v * strength, 0.).min(nara_core::MAX_HALF_FLOAT));
+    if r.max(g).max(b) == 0. {
+        return None;
+    }
+    let affine = crate::projected_affine(transform)?;
+    let mut emitters = Vec::new();
+    let mut add = |origin, x, y, shape, corners, opacity: f32| {
+        let x = affine.transform_vector2(x);
+        let y = affine.transform_vector2(y);
+        let opacity = nonnegative(opacity * source.color.a, 0.).min(1.);
+        if opacity > 0. && x.perp_dot(y).recip().is_finite() {
+            emitters.push(GiEmitter {
+                origin: affine.transform_point2(origin),
+                x,
+                y,
+                shape,
+                corners,
+                color: [r, g, b, opacity],
+            });
+        }
+    };
+    if let Some(shape) = world.get::<SdfShape2d>(entity) {
+        let mut corners = [0.; 4];
+        let (half, kind) = match shape.primitive {
+            Primitive::Circle { radius } => (Vec2::splat(radius), [1., 0.]),
+            Primitive::Ellipse { radii } => (radii, [1., 0.]),
+            Primitive::Ring {
+                outer_radius,
+                inner_radius,
+            } => (Vec2::splat(outer_radius), [1., inner_radius / outer_radius]),
+            Primitive::RoundedRect { size, radii } => {
+                let half = size * 0.5;
+                let limit = half.min_element();
+                if !limit.is_finite() || limit <= 0. {
+                    return None;
+                }
+                // Corner order is clockwise from the top left, in local units.
+                corners = radii
+                    .to_array()
+                    .map(|r| nonnegative(r, 0.).min(limit) / half.y);
+                (half, [5., half.x / half.y])
+            }
+            Primitive::Capsule {
+                half_length,
+                radius,
+            } => (
+                Vec2::new(half_length + radius, radius),
+                [3., half_length / radius],
+            ),
+            Primitive::RegularPolygon { radius, sides } => {
+                (Vec2::splat(radius), [4., sides as f32])
+            }
+            Primitive::Star {
+                outer_radius,
+                inner_radius,
+                points,
+            } => (
+                Vec2::splat(outer_radius),
+                [-(points as f32), inner_radius / outer_radius],
+            ),
+        };
+        add(
+            Vec2::ZERO,
+            Vec2::X * half.x,
+            Vec2::Y * half.y,
+            kind,
+            corners,
+            shape.fill_color.a,
+        );
+    } else if let Some(sprite) = world.get::<Sprite>(entity) {
+        let half = sprite.visible_size() * 0.5;
+        add(
+            sprite.local_center(),
+            Vec2::X * half.x,
+            Vec2::Y * half.y,
+            [0., 0.],
+            [0.; 4],
+            sprite.material.tint.a,
+        );
+    } else if let Some(mesh) = world.get::<Mesh2d>(entity) {
+        let asset = world
+            .get_resource::<nara_asset::Assets<Mesh2dAsset>>()?
+            .get(mesh.mesh)?;
+        for indices in asset.indices().as_chunks::<3>().0 {
+            let [a, b, c] = indices.map(|i| asset.vertices()[i as usize].position);
+            add(a, b - a, c - a, [2., 0.], [0.; 4], mesh.tint.a);
+        }
+    }
+    (!emitters.is_empty()).then_some(emitters)
+}

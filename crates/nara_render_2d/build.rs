@@ -206,6 +206,8 @@ mod build_shaders {
         },
         stock("LIGHT_COOKIE_2D", "render2d::light_cookie"),
         stock("TILED_LIGHTS_2D", "render2d::tiled_lights"),
+        stock("GI_2D_RADIANCE", "render2d::gi_2d_radiance"),
+        stock("GI_2D_CASCADES", "render2d::gi_2d_cascades"),
         stock("SHADOW_FIELD_2D", "render2d::shadow_field"),
         stock("TRAIL_VERTEX_2D", "render2d::trail_vertex"),
         stock("CANVAS_COMPOSITE_2D", "render2d::canvas_composite"),
