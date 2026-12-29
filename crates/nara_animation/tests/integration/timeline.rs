@@ -2121,3 +2121,7 @@ fn camera_timeline_preserves_cuts_named_targets_and_hermite_tangents() {
     assert_eq!(migrated.tracks, expected);
     assert_eq!(migrated.migrate_camera_tracks().unwrap().tracks, expected);
 }
+
+#[cfg(feature = "runtime")]
+#[path = "timeline_portable.rs"]
+mod portable;

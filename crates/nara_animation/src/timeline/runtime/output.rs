@@ -20,7 +20,7 @@ impl StrictTimelinePlugin {
 }
 
 #[derive(Resource)]
-struct Catalog(Arc<Assets<TimelineAsset>>);
+pub(super) struct Catalog(Arc<Assets<TimelineAsset>>);
 
 pub(super) fn assets(world: &World) -> &Assets<TimelineAsset> {
     world
@@ -72,8 +72,8 @@ pub enum TimelineOutput {
 /// host only if the entire replay operation succeeds. Pair with FixedRestoreGeneration.
 #[derive(Clone, Default, Resource)]
 pub struct TimelineOutputs {
-    tick: u64,
-    events: Vec<(TimelineOccurrence, TimelineOutput)>,
+    pub(super) tick: u64,
+    pub(super) events: Vec<(TimelineOccurrence, TimelineOutput)>,
 }
 fn encode_target(out: &mut FixedBytes<'_>, target: &TimelineTarget) {
     match target {
@@ -150,7 +150,7 @@ impl TimelineOutputs {
 }
 
 #[derive(Resource, Default)]
-pub(super) struct Staged(Vec<(TimelineOccurrence, TimelineOutput)>);
+pub(super) struct Staged(pub(super) Vec<(TimelineOccurrence, TimelineOutput)>);
 
 pub(super) fn reset(world: &mut World) {
     if let Some(mut staged) = world.get_resource_mut::<Staged>() {
