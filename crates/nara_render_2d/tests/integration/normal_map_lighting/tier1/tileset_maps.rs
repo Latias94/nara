@@ -28,7 +28,7 @@ use super::{HdrFrame, PIXEL_CENTER, Probe, TOLERANCE, assert_pixel, finish, rect
 use crate::normal_map_lighting::{fixture_for, image_asset, normal_pixel};
 
 #[test]
-#[ignore = "requires a native Vulkan adapter"]
+#[ignore = "requires a native WGPU adapter"]
 fn tileset_companion_maps_drive_lighting_and_isolate_colocated_sprite() {
     let (mut app, image, _) = scene(Color::BLACK);
     let world = app.world_mut().unwrap();
@@ -252,7 +252,7 @@ fn tileset_companion_maps_drive_lighting_and_isolate_colocated_sprite() {
 }
 
 #[test]
-#[ignore = "requires a native Vulkan adapter"]
+#[ignore = "requires a native WGPU adapter"]
 fn tileset_companion_maps_animated_tile_does_not_bleed_specular_across_atlas() {
     use nara_render_2d::tilemap::TileAnimationFrame;
 

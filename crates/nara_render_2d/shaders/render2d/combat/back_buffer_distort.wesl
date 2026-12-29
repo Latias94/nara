@@ -4,6 +4,6 @@ fn material_fragment(sampled: vec4f, tint: vec4f, uv: vec2f) -> vec4f {
     let coord = clamp(uv + offset, vec2f(0.0), vec2f(1.0));
     let snapshot = textureSample(sprite_texture, sprite_sampler, coord);
     // The canvas copy contains premultiplied RGB. Material blending expects straight alpha.
-    let rgb = snapshot.rgb / max(snapshot.a, 1e-6);
+    let rgb = select(vec3f(0.0), snapshot.rgb / max(snapshot.a, 1e-6), snapshot.a > 0.0);
     return vec4f(rgb, snapshot.a) * tint * material_parameters.tint;
 }

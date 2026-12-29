@@ -127,7 +127,7 @@ fn triangle(
 }
 
 #[test]
-#[ignore = "requires a native Vulkan GPU"]
+#[ignore = "requires a native WGPU adapter"]
 fn static_and_skinned_stock_fragment_and_displaced_alpha_matrix() {
     let (mut app, target) = fixture();
     let world = app.world_mut().unwrap();
@@ -207,7 +207,7 @@ fn static_and_skinned_stock_fragment_and_displaced_alpha_matrix() {
 }
 
 #[test]
-#[ignore = "requires a native Vulkan GPU"]
+#[ignore = "requires a native WGPU adapter"]
 fn missing_mesh_texture_reports_stock_and_require_then_recovers() {
     let (mut app, target) = fixture();
     let world = app.world_mut().unwrap();
@@ -284,7 +284,7 @@ fn replace_mask(
 }
 
 #[test]
-#[ignore = "requires a native Vulkan GPU"]
+#[ignore = "requires a native WGPU adapter"]
 fn extra_mesh_target_uses_current_producers_and_reports_missing_bindings() {
     use WebGpuFallbackPolicy::{Require, Stock};
     use nara_render_core::RenderFramePacketError;
@@ -367,7 +367,7 @@ fn extra_mesh_target_uses_current_producers_and_reports_missing_bindings() {
 }
 
 #[test]
-#[ignore = "requires a native Vulkan GPU"]
+#[ignore = "requires a native WGPU adapter"]
 fn mesh_texture_capacity_reports_again_after_successful_rebind() {
     let (mut app, target) = fixture();
     let world = app.world_mut().unwrap();

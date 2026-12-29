@@ -3,7 +3,7 @@
 use crate::shader::builtin;
 use naga::{AddressSpace, ImageClass, ShaderStage, TypeInner, valid};
 
-const WEBGPU_CORE: [u32; 5] = [16, 16, 8, 4, 12];
+const WEBGPU_CORE: [u32; 5] = [16, 8, 8, 4, 12];
 const TILED_FRAGMENT: [u32; 5] = [14, 1, 3, 0, 4];
 const RASTER_FRAGMENT: [u32; 5] = [15, 1, 0, 0, 4];
 

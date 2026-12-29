@@ -41,7 +41,7 @@ pub(super) fn quad(skinned: bool) -> Mesh2dAsset {
 }
 
 #[test]
-#[ignore = "requires a native Vulkan adapter"]
+#[ignore = "requires a native WGPU adapter"]
 fn tile_surface_maps_clamp_linear_filtering_to_the_selected_atlas_tile() {
     let (mut app, image, _) = scene(Color::BLACK);
     let world = app.world_mut().unwrap();
@@ -99,7 +99,7 @@ fn tile_surface_maps_clamp_linear_filtering_to_the_selected_atlas_tile() {
 }
 
 #[test]
-#[ignore = "requires a native Vulkan adapter"]
+#[ignore = "requires a native WGPU adapter"]
 fn sprite_tile_static_and_skinned_surface_normals_follow_their_tangent_frames() {
     let (mut app, image, _) = scene(Color::BLACK);
     app.add_plugins(Mesh2dPlugin).unwrap();
@@ -248,7 +248,7 @@ fn sprite_tile_static_and_skinned_surface_normals_follow_their_tangent_frames() 
 }
 
 #[test]
-#[ignore = "requires a native Vulkan adapter"]
+#[ignore = "requires a native WGPU adapter"]
 fn mesh_uv_tangents_survive_reflection_and_strong_camera_shear() {
     use glam::{DAffine3, DMat3, DVec3};
     use nara_scene::spatial::SpatialAffineOverride;
@@ -344,7 +344,7 @@ fn mesh_uv_tangents_survive_reflection_and_strong_camera_shear() {
 }
 
 #[test]
-#[ignore = "requires a native Vulkan adapter"]
+#[ignore = "requires a native WGPU adapter"]
 fn cookie_reflection_and_shear_keep_both_mapping_rows_in_tiled_and_raster_lighting() {
     use glam::{DAffine3, DMat3, DVec3};
     use nara_render_core::gpu::GpuFeatureTier;
@@ -407,7 +407,7 @@ fn cookie_reflection_and_shear_keep_both_mapping_rows_in_tiled_and_raster_lighti
 }
 
 #[test]
-#[ignore = "requires a native Vulkan adapter"]
+#[ignore = "requires a native WGPU adapter"]
 fn authored_height_and_blinn_specular_use_half_vector_roughness_and_linear_surface_map() {
     let (mut app, image, _) = scene(Color::BLACK);
     let world = app.world_mut().unwrap();
@@ -488,7 +488,7 @@ fn authored_height_and_blinn_specular_use_half_vector_roughness_and_linear_surfa
 }
 
 #[test]
-#[ignore = "requires a native Vulkan adapter"]
+#[ignore = "requires a native WGPU adapter"]
 fn emissive_coverage_is_applied_once_for_straight_premultiplied_cutout_and_additive() {
     let (mut app, image, _) = scene(Color::BLACK);
     let world = app.world_mut().unwrap();

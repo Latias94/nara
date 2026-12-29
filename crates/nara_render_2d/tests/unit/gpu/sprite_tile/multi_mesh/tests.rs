@@ -2,6 +2,25 @@ use nara_render_host::OffscreenRunner;
 
 use super::*;
 
+impl MultiMeshBuffers {
+    // Authoring accepts only positive UV extents. Exercise signed vertex attributes
+    // directly on the resident buffer without relaxing that contract.
+    pub(in crate::gpu::sprite_tile) fn mirror_atlas_uvs(&self, queue: &wgpu::Queue, revision: u64) {
+        let resident = &self.revisions[&revision];
+        let mut attributes = resident.streams.attributes.clone();
+        for attr in &mut attributes {
+            attr.uv_min[0] = 1.0 - attr.uv_min[0];
+            attr.uv_size[0] = -attr.uv_size[0];
+        }
+        let capacity = resident.buffer.size() / STRIDE;
+        queue.write_buffer(
+            &resident.buffer,
+            capacity * (TRANSFORM + TINT),
+            bytemuck::cast_slice(&attributes),
+        );
+    }
+}
+
 fn upload_spans(data: &MultiMesh2dInstances, previous: u64) -> Vec<Range<usize>> {
     let mut plan = UploadPlan::default();
     for range in data.dirty_spans_since(previous) {
@@ -41,9 +60,17 @@ fn multimesh_upload_coalesces_small_gaps_and_limits_fragmented_writes() {
 }
 
 #[test]
-#[ignore = "requires native Vulkan"]
+#[ignore = "requires a native WGPU adapter"]
 fn budget_evicts_the_least_recent_idle_revision_before_the_working_set() {
-    let gpu = OffscreenRunner::request_gpu(Some(wgpu::Backends::VULKAN), None).unwrap();
+    let gpu = OffscreenRunner::request_gpu(
+        Some(if cfg!(target_os = "macos") {
+            wgpu::Backends::METAL
+        } else {
+            wgpu::Backends::VULKAN
+        }),
+        None,
+    )
+    .unwrap();
     let mut buffers = MultiMeshBuffers::default();
     let retained_revisions = [7, 8, 9].map(std::sync::Arc::new);
     for revision in &retained_revisions {
@@ -89,9 +116,17 @@ fn multi_mesh_streams_track_tint_transform_and_signed_zero_independently() {
 }
 
 #[test]
-#[ignore = "requires native Vulkan"]
+#[ignore = "requires a native WGPU adapter"]
 fn low_utilization_counts_consecutive_submissions_once_and_keeps_50k_stable() {
-    let gpu = OffscreenRunner::request_gpu(Some(wgpu::Backends::VULKAN), None).unwrap();
+    let gpu = OffscreenRunner::request_gpu(
+        Some(if cfg!(target_os = "macos") {
+            wgpu::Backends::METAL
+        } else {
+            wgpu::Backends::VULKAN
+        }),
+        None,
+    )
+    .unwrap();
     let mut resident = ResidentInstances {
         buffer: gpu.device().create_buffer(&wgpu::BufferDescriptor {
             label: None,

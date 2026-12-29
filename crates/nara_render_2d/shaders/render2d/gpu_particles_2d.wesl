@@ -233,6 +233,13 @@ struct ParticleOutput {
 @group(1) @binding(1) var<storage, read> draw_alive: array<u32>;
 @group(2) @binding(0) var<uniform> particle_view: ParticleView;
 
+fn birth_relative_to(birth: vec2f, origin: vec2f) -> vec2f {
+    // Finish the large subtraction before adding sub-ULP motion. Metal fast math
+    // can otherwise reassociate the offset with the absolute birth position.
+    let delta = birth - origin;
+    return select(delta, vec2f(0.0), birth == origin);
+}
+
 @vertex
 fn vs_particle(@builtin(vertex_index) vertex: u32, @builtin(instance_index) instance: u32) -> ParticleOutput {
     let corners = array<vec2f, 6>(
@@ -243,7 +250,7 @@ fn vs_particle(@builtin(vertex_index) vertex: u32, @builtin(instance_index) inst
     let particle = draw_particles[draw_alive[instance]];
     let progress = clamp(particle.age / particle.lifetime, 0.0, 1.0);
     let half_size = 0.5 * mix(particle_view.clip_origin_sizes.z, particle_view.clip_origin_sizes.w, progress);
-    let relative_center = (particle.birth_origin - particle_view.camera_origin.xy) + particle.displacement;
+    let relative_center = birth_relative_to(particle.birth_origin, particle_view.camera_origin.xy) + particle.displacement;
     let clip = mat2x2f(particle_view.clip_axes.xy, particle_view.clip_axes.zw);
     let clip_center = particle_view.clip_origin_sizes.xy + clip * relative_center;
     var output: ParticleOutput;

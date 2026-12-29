@@ -79,7 +79,7 @@ impl SpriteTextureCache {
         surface: &CapturedSurface2d,
     ) -> Result<[SurfaceMap; 3], WgpuRenderError> {
         let mut map = |image: Option<&PreparedImageResource>,
-                       fallback: Option<&wgpu::TextureView>| {
+                       error_fallback: Option<&wgpu::TextureView>| {
             if let Some(image) = image {
                 match ctx.sampled_prepared_image_with_residency(image) {
                     Ok((view, id, revision)) => {
@@ -93,16 +93,28 @@ impl SpriteTextureCache {
                         if let Some(waker) = ctx.gpu_context().callbacks().redraw_waker() {
                             waker.wake_by_ref();
                         }
+                        if let Some(view) = error_fallback {
+                            return Ok(SurfaceMap {
+                                view: view.clone(),
+                                allocation: None,
+                                revision: PhysicalImageRevision::ZERO,
+                            });
+                        }
                     }
-                    Err(WgpuRenderError::Capacity(_)) => {}
+                    Err(WgpuRenderError::Capacity(_)) => {
+                        if let Some(view) = error_fallback {
+                            return Ok(SurfaceMap {
+                                view: view.clone(),
+                                allocation: None,
+                                revision: PhysicalImageRevision::ZERO,
+                            });
+                        }
+                    }
                     Err(error) => return Err(error),
                 }
             }
             Ok(SurfaceMap {
-                view: match fallback {
-                    Some(view) => view.clone(),
-                    None => ctx.white_image()?,
-                },
+                view: ctx.white_image()?,
                 allocation: None,
                 revision: PhysicalImageRevision::ZERO,
             })
@@ -111,7 +123,11 @@ impl SpriteTextureCache {
             NormalMapState::Ready(image) => {
                 map(Some(image), Some(self.flat_normal(image.color_space())))?
             }
-            _ => map(None, Some(&self.flat_normal_linear))?,
+            _ => SurfaceMap {
+                view: self.flat_normal_linear.clone(),
+                allocation: None,
+                revision: PhysicalImageRevision::ZERO,
+            },
         };
         Ok([
             normal,

@@ -2,7 +2,7 @@ import package::render2d::lighting_data::{lighting, lights, tile_columns, TILE_W
 
 @group(0) @binding(4) var<storage, read_write> tile_masks: array<u32>;
 
-@compute @workgroup_size(1, 1, 16)
+@compute @workgroup_size(1, 1, 32)
 fn bin_lights(@builtin(global_invocation_id) invocation: vec3<u32>) {
     let tile = invocation.xy;
     let word = invocation.z;

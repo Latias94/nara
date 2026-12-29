@@ -14,7 +14,7 @@ use super::{
 use crate::normal_map_lighting::{HEIGHT, PIXELS_PER_UNIT, WIDTH};
 
 #[test]
-#[ignore = "requires a native Vulkan adapter"]
+#[ignore = "requires a native WGPU adapter"]
 fn world_texel_snap_is_stable_under_pan_and_expands_light_bins() {
     let (mut app, image, camera) = scene(Color::BLACK);
     let world = app.world_mut().unwrap();
@@ -109,7 +109,7 @@ fn world_texel_snap_is_stable_under_pan_and_expands_light_bins() {
 }
 
 #[test]
-#[ignore = "requires a native Vulkan adapter"]
+#[ignore = "requires a native WGPU adapter"]
 fn msaa_x4_resolves_lighting_and_partial_geometry_coverage_together() {
     let (mut app, image, camera) = scene(Color::rgb(0.25, 0.25, 0.25));
     let world = app.world_mut().unwrap();
@@ -169,7 +169,7 @@ fn msaa_x4_resolves_lighting_and_partial_geometry_coverage_together() {
 }
 
 #[test]
-#[ignore = "requires a native Vulkan adapter"]
+#[ignore = "requires a native WGPU adapter"]
 fn msaa_load_prefill_preserves_background_and_transparent_painter_order() {
     let (mut app, image, first_camera) = scene(Color::WHITE);
     let world = app.world_mut().unwrap();
@@ -243,7 +243,7 @@ fn msaa_load_prefill_preserves_background_and_transparent_painter_order() {
 }
 
 #[test]
-#[ignore = "requires a native Vulkan adapter"]
+#[ignore = "requires a native WGPU adapter"]
 fn inherit_load_msaa_additive_preserves_background() {
     let image = RenderImagePacket::new(
         RenderImage2d::allocate_handle().unwrap(),
@@ -305,7 +305,7 @@ fn inherit_load_msaa_additive_preserves_background() {
 }
 
 #[test]
-#[ignore = "requires a native Vulkan adapter"]
+#[ignore = "requires a native WGPU adapter"]
 fn msaa_unsupported_canvas_stencil_and_backbuffer_views_keep_single_sample_pixels() {
     let (mut app, image, camera) = scene(Color::rgb(0.3, 0.3, 0.3));
     let world = app.world_mut().unwrap();

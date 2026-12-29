@@ -5,6 +5,167 @@ fn builtin_float_literals_fit_f32() {
     }
 }
 
+fn assert_msl(name: &str, source: &str) {
+    use naga::{
+        ImageClass, TypeInner,
+        back::{msl, pipeline_constants},
+    };
+    use nara_shader_build::wgsl::parse_wgsl;
+
+    let module = parse_wgsl(source).unwrap_or_else(|e| panic!("{name}: {e}"));
+    // Check the original IR before specialization can remove unused helpers.
+    let helpers = module
+        .functions
+        .iter()
+        .map(|(_, function)| (function.name.as_deref().unwrap_or("<unnamed>"), function));
+    let entries = module
+        .entry_points
+        .iter()
+        .map(|entry| (entry.name.as_str(), &entry.function));
+    for (function, body) in helpers.chain(entries) {
+        for (index, argument) in body.arguments.iter().enumerate() {
+            assert!(
+                !matches!(
+                    module.types[argument.ty].inner,
+                    TypeInner::Image {
+                        class: ImageClass::Storage { .. },
+                        ..
+                    }
+                ),
+                "{name}: {function} argument {index} is a storage texture"
+            );
+        }
+    }
+
+    let info = naga::valid::Validator::new(
+        naga::valid::ValidationFlags::all(),
+        naga::valid::Capabilities::default() | naga::valid::Capabilities::IMMEDIATES,
+    )
+    .validate(&module)
+    .unwrap_or_else(|e| panic!("{name}: {}", e.emit_to_string(source)));
+    let (module, info) =
+        pipeline_constants::process_overrides(&module, &info, None, &Default::default())
+            .unwrap_or_else(|e| panic!("{name}: {e}"));
+    let mut options = msl::Options {
+        fake_missing_bindings: false,
+        lang_version: (3, 0),
+        ..Default::default()
+    };
+
+    // Particle compute and draw reuse slots, so bind only globals reachable by this entry.
+    for (index, entry) in module.entry_points.iter().enumerate() {
+        let usage = info.get_entry_point(index);
+        let mut bindings = msl::EntryPointResources::default();
+        let (mut buffers, mut textures, mut samplers) = (0.., 0.., 0..);
+
+        for (handle, global) in module.global_variables.iter() {
+            if usage[handle].is_empty() {
+                continue;
+            }
+            if global.space == naga::AddressSpace::Immediate {
+                bindings.immediates_buffer = buffers.next();
+                continue;
+            }
+            let Some(binding) = global.binding else {
+                continue;
+            };
+            let mut target = msl::BindTarget::default();
+            match module.types[global.ty].inner {
+                TypeInner::Image { .. } => target.texture = textures.next(),
+                TypeInner::Sampler { .. } => {
+                    target.sampler = samplers.next().map(msl::BindSamplerTarget::Resource)
+                }
+                _ => target.buffer = buffers.next(),
+            }
+            target.mutable = usage[handle].contains(naga::valid::GlobalUse::WRITE);
+            assert!(
+                bindings.resources.insert(binding, target).is_none(),
+                "{name}/{}",
+                entry.name
+            );
+        }
+        bindings.sizes_buffer = buffers.next();
+        options
+            .per_entry_point_map
+            .insert(entry.name.clone(), bindings);
+    }
+
+    let (_, translation) = msl::write_string(&module, &info, &options, &Default::default())
+        .unwrap_or_else(|e| panic!("{name}: {e}"));
+    assert!(!module.entry_points.is_empty(), "{name}");
+    assert_eq!(
+        translation.entry_point_names.len(),
+        module.entry_points.len(),
+        "{name}"
+    );
+    for (entry, result) in module
+        .entry_points
+        .iter()
+        .zip(translation.entry_point_names)
+    {
+        result.unwrap_or_else(|e| panic!("{name}/{}: {e}", entry.name));
+    }
+}
+
+fn hooked_material_source(name: &str, source: &str) -> String {
+    let mut shader = source.to_owned();
+    let mut samples = Vec::new();
+    for binding in 1..=8 {
+        shader.push_str(&format!(
+            "\n@group(1) @binding({binding}) var image_{binding}: texture_2d<f32>;"
+        ));
+        samples.push(format!(
+            "textureSampleLevel(image_{binding}, sprite_sampler, uv, 0.0)"
+        ));
+    }
+    shader.push_str(&format!(
+        r"
+        @group(1) @binding(0) var<uniform> params: vec4f;
+        fn all_maps(uv: vec2f) -> vec4f {{ return ({}) * params; }}
+        fn material_fragment(sampled:vec4f,tint:vec4f,uv:vec2f)->vec4f {{
+            return sampled * tint * all_maps(uv) * nara_view.viewport.z;
+        }}",
+        samples.join(" + "),
+    ));
+    if name.contains("DISPLACED") {
+        shader.push_str(
+            r"
+            fn mesh_vertex_displace(position: vec2f, uv: vec2f) -> vec2f {
+                return all_maps(uv).xy * nara_view.virtual_elapsed;
+            }",
+        );
+    }
+    shader
+}
+
+#[test]
+fn builtin_shaders_and_material_bases_lower_to_msl() {
+    for (name, source) in super::builtin::all_builtins() {
+        if name.ends_with("_MATERIAL") {
+            assert_msl(name, &hooked_material_source(name, source));
+        } else {
+            assert_msl(name, source);
+        }
+    }
+}
+
+#[cfg(feature = "sprite-render")]
+#[test]
+fn cooked_combat_materials_lower_to_msl() {
+    for binding in crate::material::combat_fx::samples() {
+        let generation = binding.generation();
+        let shader = generation.shader();
+        let id = generation.declaration().id();
+        for (name, source) in [
+            ("flat", shader.source()),
+            ("normal", shader.normal_shader_source()),
+            ("forward", shader.forward_shader_source()),
+        ] {
+            assert_msl(&format!("{id}/{name}"), source);
+        }
+    }
+}
+
 #[test]
 fn builtin_entry_points_survive_lowering() {
     use naga::{
@@ -110,6 +271,12 @@ fn builtin_entry_points_survive_lowering() {
         (
             "TILE_VERTEX_IMMEDIATE",
             TILE_VERTEX_IMMEDIATE(),
+            Capabilities::IMMEDIATES,
+            &[(Vertex, "vs_tile")],
+        ),
+        (
+            "TILE_NORMAL_VERTEX_IMMEDIATE",
+            TILE_NORMAL_VERTEX_IMMEDIATE(),
             Capabilities::IMMEDIATES,
             &[(Vertex, "vs_tile")],
         ),

@@ -1,11 +1,18 @@
 use super::*;
 
 #[test]
-#[ignore = "requires a native Vulkan adapter"]
+#[ignore = "requires a native WGPU adapter"]
 fn mask_animation_reuses_one_pipeline_and_preserves_exact_coverage() {
     const DRAWS: usize = 200;
-    let gpu =
-        nara_render_host::OffscreenRunner::request_gpu(Some(wgpu::Backends::VULKAN), None).unwrap();
+    let gpu = nara_render_host::OffscreenRunner::request_gpu(
+        Some(if cfg!(target_os = "macos") {
+            wgpu::Backends::METAL
+        } else {
+            wgpu::Backends::VULKAN
+        }),
+        None,
+    )
+    .unwrap();
     let mut harness = NativeSceneTest::with_width(gpu, DRAWS as u32);
     let mut view = view(
         harness.logical_target(),
@@ -62,7 +69,7 @@ fn mask_animation_reuses_one_pipeline_and_preserves_exact_coverage() {
             .view_pass_mut::<SpriteTilePass>(nara_render_core::ViewPipelineId::RENDER_2D)
             .unwrap();
         for column in [0, DRAWS / 2, DRAWS - 1] {
-            // The initial four bytes are reserved for unmasked draws on Vulkan.
+            // The initial four bytes are reserved for unmasked draws on native primary backends.
             assert_eq!(
                 pass.prepared[0].draws[column].cutoff_offset,
                 (column as u64 + 1) * 4,
@@ -90,7 +97,7 @@ fn mask_animation_reuses_one_pipeline_and_preserves_exact_coverage() {
 }
 
 #[test]
-#[ignore = "requires a native Vulkan adapter"]
+#[ignore = "requires a native WGPU adapter"]
 fn mask_boundaries_and_non_finite_cutoffs_preserve_coverage() {
     let mut harness = NativeSceneTest::new();
     let view = view(
@@ -135,7 +142,7 @@ fn mask_boundaries_and_non_finite_cutoffs_preserve_coverage() {
 }
 
 #[test]
-#[ignore = "requires a native Vulkan adapter"]
+#[ignore = "requires a native WGPU adapter"]
 fn static_tile_cutoff_changes_without_geometry_writes() {
     let mut harness = NativeSceneTest::new();
     let view = view(

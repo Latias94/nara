@@ -107,7 +107,7 @@ fn gl_cutoffs_cover_both_triangles_and_rebase_indexed_instances() {
 }
 
 #[test]
-#[ignore = "requires a native Vulkan adapter"]
+#[ignore = "requires a native WGPU adapter"]
 fn normal_coverage_replay_uses_the_flat_cutoff_without_lighting() {
     use super::super::{geometry::NormalQuadInstance, textures::SpriteTextureCache};
     use crate::sprite_render::batching::SpriteInstance;
@@ -115,8 +115,15 @@ fn normal_coverage_replay_uses_the_flat_cutoff_without_lighting() {
     use nara_render_core::image::ImageColorSpace;
     use wgpu::util::DeviceExt;
 
-    let gpu =
-        nara_render_host::OffscreenRunner::request_gpu(Some(wgpu::Backends::VULKAN), None).unwrap();
+    let gpu = nara_render_host::OffscreenRunner::request_gpu(
+        Some(if cfg!(target_os = "macos") {
+            wgpu::Backends::METAL
+        } else {
+            wgpu::Backends::VULKAN
+        }),
+        None,
+    )
+    .unwrap();
     let device = gpu.device();
     let textures = SpriteTextureCache::new(device, gpu.queue());
     let texture = device.create_bind_group(&wgpu::BindGroupDescriptor {
