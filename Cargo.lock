@@ -7622,9 +7622,9 @@ dependencies = [
 
 [[package]]
 name = "spine2d"
-version = "0.6.0"
+version = "0.7.0"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "a374a230bcdde99d2e25d1a3b6a7b8d9a21a73d4eb075fde67c3536c735a61db"
+checksum = "11b330897e8afca2644fb0cfd46407c3484c02d13da28531f949d10f13aa68c8"
 dependencies = [
  "indexmap",
  "serde",

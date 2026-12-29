@@ -4,10 +4,10 @@ use spine2d::{Atlas, AtlasId, AtlasPage, AttachmentData, SkeletonData};
 use std::sync::Arc;
 
 /// Each file's byte cap applies before parsing, limited further by
-/// `runtime.max_input_bytes`. spine2d 0.6 builds the JSON `Root` before
-/// enforcing structural limits. These budgets cannot bound peak allocation.
-/// Decoded byte accounting, JSON depth and linked mesh resolution depth
-/// apply only during parsing.
+/// `runtime.max_input_bytes`. spine2d's JSON loader still builds its serde
+/// `Root` before converting structural tables, so these budgets cannot bound
+/// peak serde allocation on hostile JSON. Decoded byte accounting, JSON depth
+/// and linked mesh resolution depth apply only during parsing.
 ///
 /// All entry points check decoded bones, slots, skins, attachments, vertices,
 /// sequences, animations, timelines, frames, atlas pages and regions before
@@ -46,6 +46,37 @@ impl LoadLimits {
     }
 
     fn admit(self, data: &SkeletonData, atlas: &Atlas) -> Result<(), spine2d::Error> {
+        self.admit_skeleton(data)?;
+        self.admit_atlas(atlas)
+    }
+
+    fn admit_atlas(self, atlas: &Atlas) -> Result<(), spine2d::Error> {
+        let budget = self.runtime;
+        let check = |limit, actual, max| {
+            if actual > max {
+                Err(spine2d::Error::LimitExceeded {
+                    limit,
+                    actual,
+                    max,
+                    context: "Spine asset".into(),
+                })
+            } else {
+                Ok(())
+            }
+        };
+        check(
+            "max_atlas_pages",
+            atlas.pages().len(),
+            budget.max_atlas_pages,
+        )?;
+        check(
+            "max_atlas_regions",
+            atlas.regions().len(),
+            budget.max_atlas_regions,
+        )
+    }
+
+    fn admit_skeleton(self, data: &SkeletonData) -> Result<(), spine2d::Error> {
         let budget = self.runtime;
         let check = |limit, actual, max| {
             if actual > max {
@@ -61,16 +92,6 @@ impl LoadLimits {
         };
         check("max_bones", data.bones().len(), budget.max_bones)?;
         check("max_slots", data.slots().len(), budget.max_slots)?;
-        check(
-            "max_atlas_pages",
-            atlas.pages().len(),
-            budget.max_atlas_pages,
-        )?;
-        check(
-            "max_atlas_regions",
-            atlas.regions().len(),
-            budget.max_atlas_regions,
-        )?;
         check("max_skins", data.skins().len(), budget.max_skins)?;
         let mut total = 0usize;
         for skin in data.skins() {
@@ -130,7 +151,7 @@ impl LoadLimits {
     }
 }
 
-// spine2d 0.6 exposes frame storage on each concrete timeline.
+// spine2d exposes frame storage on each concrete timeline.
 fn frame_count(timeline: &spine2d::Timeline) -> usize {
     use spine2d::{
         BoneTimeline as Bone, PathConstraintTimeline as Path, PhysicsConstraintTimeline as Physics,
@@ -198,6 +219,8 @@ pub enum SpineError {
     Mesh(#[from] nara_render_data::DynamicMesh2dError),
     #[error("invalid animation delta {0}")]
     InvalidDelta(f32),
+    #[error("invalid animation time scale {0}")]
+    InvalidTimeScale(f32),
     #[error("invalid animation delay {0}")]
     InvalidDelay(f32),
     #[error("missing DynamicMesh2d for Spine pose publication")]
@@ -210,7 +233,7 @@ pub struct SpinePageTextures {
     /// Image dimensions in pixels, used only when the atlas lacks a valid size.
     pub size: Option<[u32; 2]>,
     /// A matching normal atlas enables lighting for this page.
-    /// Sampling clamps to the full page `[0, 0, 1, 1]`. spine2d 0.6 merges draws
+    /// Sampling clamps to the full page `[0, 0, 1, 1]`. spine2d merges draws
     /// without exposing per-region bounds. Use single-region pages or padded
     /// normal sheets to avoid bleeding across region edges.
     pub normal: Option<AssetSlot<ImageAsset>>,
@@ -274,6 +297,40 @@ impl SpineAsset {
             limits.parser(limits.max_binary_bytes),
         )?;
         Self::bind(data, Arc::new(atlas), limits, resolve)
+    }
+
+    /// Cooks a Spine 4.3 JSON export into compact or metadata-preserving `.skel`
+    /// binary bytes and verifies that the encoded output reloads cleanly under
+    /// `limits`.
+    #[cfg(all(feature = "json", feature = "binary"))]
+    pub fn cook_json_to_skel(
+        json: &str,
+        limits: LoadLimits,
+        options: spine2d::SkelEncodeOptions,
+    ) -> Result<Vec<u8>, SpineAssetError> {
+        let data = SkeletonData::from_json_str_with_limits(
+            json,
+            1.,
+            limits.parser(limits.max_json_bytes),
+        )?;
+        limits.admit_skeleton(&data)?;
+        let bytes = data.to_skel_bytes_with_options(options)?;
+        let reloaded = SkeletonData::from_skel_bytes_with_limits(
+            &bytes,
+            options.scale,
+            limits.parser(limits.max_binary_bytes),
+        )?;
+        limits.admit_skeleton(&reloaded)?;
+        Ok(bytes)
+    }
+
+    /// Encodes this asset's shared skeleton data into Spine 4.3 `.skel` binary bytes.
+    #[cfg(feature = "binary")]
+    pub fn to_skel_bytes(
+        &self,
+        options: spine2d::SkelEncodeOptions,
+    ) -> Result<Vec<u8>, SpineAssetError> {
+        Ok(self.0.data.to_skel_bytes_with_options(options)?)
     }
 
     /// Also available without parsers for hosts supplying already decoded exports.

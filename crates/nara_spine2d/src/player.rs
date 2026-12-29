@@ -9,14 +9,8 @@ use nara_ecs::{
     schedule::{IntoScheduleConfigs, SystemSet},
 };
 use nara_render_data::{DynamicGeometry2d, DynamicMesh2d};
-use spine2d::{
-    AnimationEventRecord, AnimationState, AnimationStateData, AnimationStateEvent, Physics,
-    Skeleton, TrackEntryHandle,
-};
-use std::{
-    collections::VecDeque,
-    sync::{Arc, Mutex},
-};
+use spine2d::{AnimationEventRecord, AnimationState, AnimationStateData, Physics, Skeleton};
+use std::{collections::VecDeque, sync::Arc};
 
 #[derive(Debug)]
 pub enum SpineCommand {
@@ -133,33 +127,13 @@ pub struct SpinePlayer {
     skeleton: Skeleton,
     state: AnimationState,
     commands: VecDeque<SpineCommand>,
-    events: Arc<Mutex<Vec<AnimationEventRecord>>>,
+    events: Vec<AnimationEventRecord>,
 }
 impl SpinePlayer {
     pub fn new(asset: SpineAsset, clock: SimClock) -> Self {
         let mut skeleton = Skeleton::new(asset.data().clone());
         skeleton.update_world_transform(Physics::Pose);
-        let mut state = AnimationState::new(AnimationStateData::new(asset.data().clone()));
-        let events = Arc::new(Mutex::new(Vec::new()));
-        let sink = events.clone();
-        // Commands drain synchronously. Snapshot while the handle is still live,
-        // including Dispose, and use the same listener for update and apply.
-        state.set_listener(
-            move |state: &mut AnimationState,
-                  entry: TrackEntryHandle,
-                  event: &AnimationStateEvent| {
-                if let Some(track) = entry.entry(state) {
-                    sink.lock()
-                        .unwrap_or_else(|e| e.into_inner())
-                        .push(AnimationEventRecord {
-                            track_index: track.track_index(),
-                            animation: track.animation_arc().clone(),
-                            entry,
-                            event: event.clone(),
-                        });
-                }
-            },
-        );
+        let state = AnimationState::new(AnimationStateData::new(asset.data().clone()));
         Self {
             clock,
             frame_clock: None,
@@ -168,7 +142,7 @@ impl SpinePlayer {
             skeleton,
             state,
             commands: VecDeque::new(),
-            events,
+            events: Vec::new(),
         }
     }
     pub fn asset(&self) -> &SpineAsset {
@@ -218,6 +192,16 @@ impl SpinePlayer {
     pub fn state(&self) -> &AnimationState {
         &self.state
     }
+    pub fn time_scale(&self) -> f32 {
+        self.state.time_scale()
+    }
+    pub fn set_time_scale(&mut self, scale: f32) -> Result<(), SpineError> {
+        if !scale.is_finite() || scale < 0. {
+            return Err(SpineError::InvalidTimeScale(scale));
+        }
+        self.state.set_time_scale(scale);
+        Ok(())
+    }
     pub fn mix_data_mut(&mut self) -> spine2d::AnimationStateDataMut<'_> {
         self.state.data_mut()
     }
@@ -262,21 +246,25 @@ impl SpinePlayer {
         if !delta.is_finite() || delta < 0. {
             return Err(SpineError::InvalidDelta(delta));
         }
-        let result = self.advance(delta);
-        self.events
-            .lock()
-            .unwrap_or_else(|e| e.into_inner())
-            .drain(..)
-            .for_each(emit);
+        let scaled_delta = delta * self.state.time_scale();
+        if !scaled_delta.is_finite() || scaled_delta < 0. {
+            return Err(SpineError::InvalidDelta(scaled_delta));
+        }
+        let result = self.advance(delta, scaled_delta);
+        self.events.drain(..).for_each(emit);
         result
     }
-    fn advance(&mut self, delta: f32) -> Result<(), SpineError> {
-        while let Some(command) = self.commands.pop_front() {
-            command.apply(&mut self.state)?;
-        }
-        self.state.update(delta);
-        self.state.try_apply(&mut self.skeleton)?;
-        self.skeleton.update(delta);
+    fn advance(&mut self, delta: f32, scaled_delta: f32) -> Result<(), SpineError> {
+        self.state.capture_events(&mut self.events, |state| {
+            while let Some(command) = self.commands.pop_front() {
+                command.apply(state)?;
+            }
+            Ok::<(), SpineError>(())
+        })?;
+        self.state.update_with_events(delta, &mut self.events);
+        self.state
+            .try_apply_with_events(&mut self.skeleton, &mut self.events)?;
+        self.skeleton.update(scaled_delta);
         self.skeleton.update_world_transform(Physics::Update);
         Ok(())
     }

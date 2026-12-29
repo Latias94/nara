@@ -347,3 +347,148 @@ fn clipped_mesh_blends_tints_and_atomic_publication() {
     assert_eq!(mesh.revision, saved.revision + 1);
     near(mesh.bounds.unwrap().min.x, -saved.bounds.unwrap().max.x);
 }
+
+#[test]
+fn time_scale_validates_and_scales_animation_and_skeleton_clock() {
+    let mut p = player();
+    assert_eq!(p.time_scale(), 1.0);
+    for bad in [-0.1, f32::NAN, f32::INFINITY, f32::NEG_INFINITY] {
+        assert!(matches!(
+            p.set_time_scale(bad),
+            Err(SpineError::InvalidTimeScale(s)) if s.to_bits() == bad.to_bits()
+        ));
+    }
+    assert_eq!(p.time_scale(), 1.0);
+
+    p.set_animation(0, "strike", false);
+    p.set_time_scale(0.0).unwrap();
+    let mut events = Vec::new();
+    p.step(0.5, |e| events.push(e.event)).unwrap();
+    assert!(matches!(events.as_slice(), [Start]));
+    near(p.skeleton().time(), 0.0);
+    near(p.skeleton().bones()[1].world_x(), 6.0);
+
+    p.set_time_scale(0.5).unwrap();
+    events.clear();
+    p.step(0.6, |e| events.push(e.event)).unwrap();
+    near(p.skeleton().time(), 0.3);
+    near(p.skeleton().bones()[1].world_x(), 8.4);
+    assert!(matches!(events.as_slice(), [Event(hit)] if hit.data().name() == "hit"));
+
+    p.set_time_scale(f32::MAX).unwrap();
+    assert!(matches!(
+        p.step(2.0, |_| {}),
+        Err(SpineError::InvalidDelta(_))
+    ));
+    near(p.skeleton().time(), 0.3);
+}
+
+#[test]
+fn batched_set_clear_set_preserves_fifo_event_order_without_mutex() {
+    let mut p = player();
+    p.set_animation(0, "strike", false);
+    p.clear_track(0);
+    p.set_animation(0, "strike", true);
+    let mut log = Vec::new();
+    p.step(0.0, |e| log.push(e)).unwrap();
+    let events: Vec<_> = log.iter().map(|e| (e.track_index, &e.event)).collect();
+    assert!(
+        matches!(
+            events.as_slice(),
+            [(0, Start), (0, End), (0, Dispose), (0, Start)]
+        ),
+        "{events:?}"
+    );
+    assert_eq!(log[0].entry, log[1].entry);
+    assert_eq!(log[1].entry, log[2].entry);
+    assert_ne!(log[0].entry, log[3].entry);
+    assert_eq!(log[2].animation_name(), "strike");
+}
+
+#[cfg(feature = "binary")]
+#[test]
+fn cook_json_to_skel_round_trips_poses_events_and_meshes() {
+    use spine2d::SkelEncodeOptions;
+
+    let compact =
+        SpineAsset::cook_json_to_skel(EXPORT, LoadLimits::default(), SkelEncodeOptions::compact())
+            .unwrap();
+    let full =
+        SpineAsset::cook_json_to_skel(EXPORT, LoadLimits::default(), SkelEncodeOptions::default())
+            .unwrap();
+    assert!(compact.len() < EXPORT.len());
+    assert!(compact.len() <= full.len());
+
+    let too_small = LoadLimits {
+        max_binary_bytes: compact.len() - 1,
+        ..Default::default()
+    };
+    assert!(matches!(
+        SpineAsset::cook_json_to_skel(EXPORT, too_small, SkelEncodeOptions::compact()),
+        Err(SpineAssetError::Runtime(
+            spine2d::Error::LimitExceeded { .. }
+        ))
+    ));
+
+    let json_asset =
+        SpineAsset::from_json(EXPORT, ATLAS, LoadLimits::default(), |_| Some(texture())).unwrap();
+    let encoded_from_asset = json_asset
+        .to_skel_bytes(SkelEncodeOptions::compact())
+        .unwrap();
+    assert_eq!(encoded_from_asset, compact);
+
+    let bin_asset =
+        SpineAsset::from_binary(&compact, ATLAS, LoadLimits::default(), |_| Some(texture()))
+            .unwrap();
+    let mut json_player = SpinePlayer::new(json_asset, SimClock::Fixed);
+    let mut bin_player = SpinePlayer::new(bin_asset, SimClock::Fixed);
+    json_player.set_animation(0, "strike", false);
+    bin_player.set_animation(0, "strike", false);
+
+    let mut json_events = Vec::new();
+    let mut bin_events = Vec::new();
+    let mut json_mesh = DynamicMesh2d::default();
+    let mut bin_mesh = DynamicMesh2d::default();
+    let mut scratch = SpineRenderScratch::default();
+
+    for _ in 0..4 {
+        json_player.step(0.25, |e| json_events.push(e)).unwrap();
+        bin_player.step(0.25, |e| bin_events.push(e)).unwrap();
+        for (jb, bb) in json_player
+            .skeleton()
+            .bones()
+            .iter()
+            .zip(bin_player.skeleton().bones().iter())
+        {
+            near(jb.world_x(), bb.world_x());
+            near(jb.world_y(), bb.world_y());
+        }
+        scratch.sync(&json_player, &mut json_mesh).unwrap();
+        scratch.sync(&bin_player, &mut bin_mesh).unwrap();
+        assert_eq!(json_mesh.draws.len(), bin_mesh.draws.len());
+        assert_eq!(json_mesh.indices, bin_mesh.indices);
+        assert_eq!(json_mesh.vertices.len(), bin_mesh.vertices.len());
+        for (jv, bv) in json_mesh.vertices.iter().zip(bin_mesh.vertices.iter()) {
+            for k in 0..2 {
+                near(jv.position[k], bv.position[k]);
+                near(jv.uv[k], bv.uv[k]);
+            }
+            for k in 0..4 {
+                near(jv.color[k], bv.color[k]);
+                near(jv.dark_color[k], bv.dark_color[k]);
+            }
+        }
+    }
+    let names = |log: &[spine2d::AnimationEventRecord]| {
+        log.iter()
+            .map(|e| {
+                (
+                    e.track_index,
+                    e.animation_name().to_owned(),
+                    format!("{:?}", e.event),
+                )
+            })
+            .collect::<Vec<_>>()
+    };
+    assert_eq!(names(&json_events), names(&bin_events));
+}

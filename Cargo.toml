@@ -255,7 +255,7 @@ send_wrapper = "0.6"
 serde = { version = "1", features = ["derive"] }
 serde_json = { version = "1", features = ["float_roundtrip"] }
 spade = "2.15.1"
-spine2d = { version = "=0.6.0", default-features = false }
+spine2d = { version = "=0.7.0", default-features = false }
 skrifa = { version = "=0.50.0", default-features = false, features = ["std"] }
 tempfile = "3.27"
 tex-packer-core = { version = "0.7", default-features = false }

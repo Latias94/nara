@@ -1435,7 +1435,7 @@ def check_registry_identities(path, entries):
         pins.update(dict.fromkeys(REELBACK_PACKAGES, "0.1.0"))
         pins.update(dict.fromkeys(BARYX_PACKAGES, "0.5.0"))
         pins["afterpose-baryx"] = "0.4.0"
-        pins["spine2d"] = "0.6.0"
+        pins["spine2d"] = "0.7.0"
     for entry in entries:
         name = entry["name"]
         if name.startswith("reelback"):
@@ -1445,7 +1445,7 @@ def check_registry_identities(path, entries):
         elif name == "spine2d" or name.startswith("spine2d-"):
             if path != "Cargo.lock":
                 raise SystemExit(f"{path} resolves forbidden package {name}")
-            pins[name] = "0.6.0"
+            pins[name] = "0.7.0"
         elif name.startswith("baryx-"):
             pins[name] = "0.5.0"
         elif name == "afterpose-baryx":
@@ -2598,9 +2598,9 @@ GAMEPLAY_BANS = re.compile(
     rf"{SHIPPING_ASSET_BANS.pattern}|{UI_PACKAGE_PATTERN}|{STOCK_NET_BANS.pattern}|"
     r"^(?:wgpu(?:-.*)?|winit|web-sys|nara_(?:window|render_.*|physics.*|world_.*|nav|ai|audio|ui|input|save|narrative))$"
 )
-# SHA-256 of sorted unique JSON tuples audited in Wave 120 Stage 0 (reelback-ws/wt, spine2d 0.6.0, tokio 1.55.1, wasm-bindgen 0.2.131).
+# SHA-256 of sorted unique JSON tuples audited in Wave 123 (spine2d 0.7.0; zero added external crates over Wave 120).
 GAMEPLAY_LOCKS = {
-    "Cargo.lock": (796, "398442216ab5f4c1005d2fa2a530295a39fd3a4803006db5bc2a9774df9ef5a8"),
+    "Cargo.lock": (796, "612c213b87c29aec186f70cca9096924cd3f89bf5a76c6b5777c83cd805ef9bf"),
     # 2D Cook reuses the workspace base64 0.23.1 identity for Tiled data.
     "reference-game/Cargo.lock": (528, "cb0c4f1b1574052e131cf48962cc1808202de5735fcd02fdee8615971f0e5050"),
     "reference-game-3d/Cargo.lock": (549, "30bf5d646e0551c3d29355cd7b390891715d2a1dec6879ac0233725ea6b63100"),

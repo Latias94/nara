@@ -105,7 +105,7 @@ impl SpineRenderScratch {
     }
 }
 
-// spine2d 0.6 multiplies normalized export channels and then applies light
+// spine2d multiplies normalized export channels and then applies light
 // opacity to BOTH encoded RGB triples on PMA pages. Undo that before ADR-003.
 fn tints(v: &Vertex, pma: bool) -> ([f32; 4], [f32; 4]) {
     let a = v.color[3];
