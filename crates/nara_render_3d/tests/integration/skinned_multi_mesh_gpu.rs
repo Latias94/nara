@@ -1324,3 +1324,138 @@ fn skinned_multi_visible_prefix_n_to_k_to_n_preserves_pose_bounds_winding_and_mo
     );
     renderer.check_errors().unwrap();
 }
+
+#[test]
+#[ignore = "requires native GPU"]
+fn pre_skin_morph_compute_matches_cpu_reference_and_preserves_multi_host_isolation() {
+    use nara_asset::model::{MeshMorphTarget, MorphDelta3d};
+    use nara_core::Mat3;
+    use nara_render_3d::clusters::skinning::PreSkinPass;
+    use nara_render_core::gpu::{
+        GpuComputeGraph,
+        compute::deformed_pool::{DeformationKey, DeformedVertex},
+        mesh_asset::MeshKey,
+        readback_compute_buffer,
+    };
+    let gpu = request_gpu();
+    let positions = [Vec3::ZERO, Vec3::X, Vec3::Y];
+    let delta = Vec3::new(0.25, 0.5, -0.125);
+    let mesh = MeshAsset::new(
+        positions.to_vec(),
+        vec![0, 1, 2],
+        MeshAttributes {
+            normals: Some(vec![Vec3::Z; 3]),
+            tangents: Some(vec![Vec3::X.extend(-1.); 3]),
+            skin: Some(vec![
+                VertexSkin {
+                    joints: [1, 2, 0, 0],
+                    weights: [0.75, 0.25, 0., 0.]
+                };
+                3
+            ]),
+            ..Default::default()
+        },
+    )
+    .unwrap()
+    .with_morph_targets(
+        vec![MeshMorphTarget {
+            positions: Some(MorphDelta3d::Dense(vec![delta; 3])),
+            normals: Some(MorphDelta3d::Sparse {
+                indices: vec![1],
+                values: vec![Vec3::Y],
+            }),
+            tangents: Some(MorphDelta3d::Dense(vec![Vec3::Y; 3])),
+        }],
+        vec![0.],
+    )
+    .unwrap();
+    let mesh = MeshKey(Arc::new(mesh));
+    let reflected = Mat4::from_scale_rotation_translation(
+        Vec3::new(-1.3, 2., 0.8),
+        Quat::from_rotation_y(0.2),
+        Vec3::new(3., 1., 0.),
+    );
+    let positive = Mat4::from_scale_rotation_translation(
+        Vec3::new(2., 1., 0.6),
+        Quat::from_rotation_x(-0.4),
+        Vec3::new(-2., 0., 1.),
+    );
+    let hosts = [
+        [Mat4::IDENTITY, positive, Mat4::IDENTITY],
+        [Mat4::IDENTITY, reflected, reflected],
+    ]
+    .map(|matrices| {
+        let mut host = SkinnedMultiMesh3d::new(3).unwrap();
+        host.palettes.set_unique_palettes(3, matrices, []).unwrap();
+        host
+    });
+    let mut pass = nara_app::tasks::block_on(PreSkinPass::new(&gpu, 4096)).unwrap();
+    let mut history = Vec::new();
+    for frame in 0..2 {
+        let mut graph = GpuComputeGraph::new();
+        let mut ranges = Vec::new();
+        for (index, host) in hosts.iter().enumerate() {
+            let key = DeformationKey {
+                mesh: mesh.clone(),
+                lod: 0,
+                palette_owner: index as u64 + 100,
+                palette_generation: 1,
+                palette_slot: host.palettes.instance_palette_slots()[0],
+                morph_signature: 5,
+                output_layout: 0,
+                winding: index as u8,
+            };
+            assert_eq!(key.palette_slot, 0);
+            let weight = [0.5, -0.25][frame];
+            let allocation = nara_app::tasks::block_on(pass.record(
+                &gpu,
+                &mut graph,
+                &key,
+                host.palettes.matrices(),
+                &[weight],
+            ))
+            .unwrap();
+            assert_eq!(allocation.previous, history.get(index).cloned());
+            ranges.push(allocation.current);
+        }
+        assert!(ranges[0].end <= ranges[1].start);
+        let submission = graph.submit(&gpu).unwrap();
+        pass.commit(submission.ticket()).unwrap();
+        let bytes =
+            readback_compute_buffer(&gpu, pass.output(), std::time::Duration::from_secs(10))
+                .unwrap();
+        for (spans, weight) in [(&ranges, [0.5, -0.25][frame]), (&history, 0.5)] {
+            for (index, span) in spans.iter().enumerate() {
+                // CPU oracle uses independent dense/sparse deltas and affine matrix operations.
+                let (pose, sign) = if index == 0 {
+                    (positive * 0.75 + Mat4::IDENTITY * 0.25, 1.)
+                } else {
+                    (reflected, -1.)
+                };
+                let linear = Mat3::from_mat4(pose);
+                let normals = linear.inverse().transpose();
+                let vertices: &[DeformedVertex] =
+                    bytemuck::cast_slice(&bytes[span.start as usize..span.end as usize]);
+                assert_eq!(vertices.len(), 3);
+                for (i, v) in vertices.iter().enumerate() {
+                    let xyz = pose.transform_point3(positions[i] + delta * weight);
+                    let n = (normals
+                        * (Vec3::Z + if i == 1 { Vec3::Y * weight } else { Vec3::ZERO }))
+                    .normalize();
+                    let t = (linear * (Vec3::X + Vec3::Y * weight)).normalize();
+                    for (actual, expected) in [
+                        (v.position, xyz.extend(0.)),
+                        (v.normal, n.extend(0.)),
+                        (v.tangent, t.extend(-sign)),
+                    ] {
+                        assert!(
+                            Vec4::from_array(actual).abs_diff_eq(expected, 1e-4),
+                            "host {index}, vertex {i}, got {actual:?}, expected {expected:?}"
+                        );
+                    }
+                }
+            }
+        }
+        history = ranges;
+    }
+}

@@ -101,6 +101,11 @@ const SHADERS: &[BuiltinShader] = &[
 
 #[cfg(feature = "wgpu")]
 const CULL_SHADERS: &[BuiltinShader] = &[
+    BuiltinShader {
+        features: &motion_features(false),
+        ..BuiltinShader::stock("DEFORM_PRE_SKIN", "pbr::deform_pre_skin")
+    },
+    BuiltinShader::stock("CLUSTER_CULL", "pbr::cluster_cull"),
     BuiltinShader::stock("PBR_CULL", "cull"),
     BuiltinShader::stock("PBR_SHADOW_CULL", "shadow_cull"),
 ];

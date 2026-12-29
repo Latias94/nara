@@ -80,6 +80,7 @@ pub use selection::{SelectionMask3dPass, SelectionMesh3d, SelectionSnapshot3d};
 mod schedule;
 mod shadow_pass;
 mod shadows;
+pub mod skinning;
 mod view_pass;
 
 use batch::{ViewBatches, ViewDraws};
