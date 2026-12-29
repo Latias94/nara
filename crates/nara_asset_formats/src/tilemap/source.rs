@@ -108,7 +108,9 @@ impl TileSetAsset {
         super::validate_tile_animations(&asset.animations, asset.tiles.len())?;
 
         asset.validate_rule_data()?;
-        asset.rules.sort_by_key(TileAutotileRule::order);
+        if asset.canonical_rule_order() {
+            asset.rules.sort_by_key(TileAutotileRule::order);
+        }
         Ok(asset)
     }
 }

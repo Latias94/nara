@@ -221,6 +221,11 @@ impl TileSetMaps {
 
 /// An atlas and its tile definitions, with the image identified by its persistent UUID.
 #[derive(Debug, Clone, PartialEq)]
+#[cfg_attr(
+    feature = "authoring",
+    derive(serde::Serialize),
+    serde(rename = "TileSet")
+)]
 pub struct TileSetAsset {
     pub image: AssetId,
     /// Optional companion normal, specular-roughness, and lighting mask atlases.

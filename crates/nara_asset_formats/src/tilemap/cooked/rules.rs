@@ -79,7 +79,9 @@ pub(super) fn write(asset: &TileSetAsset, bytes: &mut Vec<u8>) -> Result<(), Til
     let mut sorted = Vec::new();
     sorted.try_reserve_exact(asset.rules.len())?;
     sorted.extend(asset.rules.iter().enumerate());
-    sorted.sort_unstable_by_key(|&(i, rule)| (rule.order(), i));
+    if asset.canonical_rule_order() {
+        sorted.sort_unstable_by_key(|&(i, rule)| (rule.order(), i));
+    }
     for (_, rule) in sorted {
         bytes.extend_from_slice(&rule.terrain.0.to_le_bytes());
         bytes.extend_from_slice(&rule.priority.to_le_bytes());
@@ -209,15 +211,10 @@ pub(super) fn decode(
     }
     asset.rules.try_reserve_exact(rule_count)?;
     for _ in 0..rule_count {
-        let rule = read_rule(&mut input)?;
-        if asset
-            .rules
-            .last()
-            .is_some_and(|prev| prev.order() > rule.order())
-        {
-            return Err(InvalidCooked("rules are out of order"));
-        }
-        asset.rules.push(rule);
+        asset.rules.push(read_rule(&mut input)?);
+    }
+    if asset.canonical_rule_order() && !asset.rules.is_sorted_by_key(TileAutotileRule::order) {
+        return Err(InvalidCooked("rules are out of order"));
     }
     if !input.is_empty() {
         return Err(InvalidCooked("trailing tile set bytes"));
