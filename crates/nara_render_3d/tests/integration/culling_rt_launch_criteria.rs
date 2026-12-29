@@ -231,6 +231,7 @@ fn rt_launch_gate_enforces_offscreen_need_coverage_fallback_verification_and_lim
         max_blas_geometry_count: 64,
         max_tlas_instance_count: 256,
         max_blas_primitive_count: 4096,
+        max_acceleration_structures_per_shader_stage: 1,
         ..Default::default()
     };
     let query_only = RayTracingCapabilities::from_adapter(
