@@ -1,5 +1,5 @@
 use naga::{
-    ResourceBinding,
+    TypeInner,
     back::{hlsl, msl, spv, wgsl},
     valid::{Capabilities, ValidationFlags, Validator},
 };
@@ -52,10 +52,15 @@ fn lower(source: &str, arrays: bool) {
         arrays,
         "{text}"
     );
-    let module = naga::front::wgsl::parse_str(&text)
-        .unwrap_or_else(|err| panic!("{}", err.emit_to_string(&text)));
+    lower_wgsl(&text, arrays, source.contains(", 16>").then_some(16));
+}
+
+fn lower_wgsl(text: &str, arrays: bool, expected: Option<u32>) {
+    let module = naga::front::wgsl::parse_str(text)
+        .unwrap_or_else(|err| panic!("{}", err.emit_to_string(text)));
     let caps = if arrays {
-        Capabilities::TEXTURE_AND_SAMPLER_BINDING_ARRAY
+        Capabilities::default()
+            | Capabilities::TEXTURE_AND_SAMPLER_BINDING_ARRAY
             | Capabilities::TEXTURE_AND_SAMPLER_BINDING_ARRAY_NON_UNIFORM_INDEXING
     } else {
         Capabilities::empty()
@@ -66,11 +71,6 @@ fn lower(source: &str, arrays: bool) {
                 .validate(&module)
                 .is_err()
         );
-        let expected = if source.contains(", 16>") {
-            Some(16)
-        } else {
-            None
-        };
         let sizes: Vec<_> = module
             .global_variables
             .iter()
@@ -93,13 +93,20 @@ fn lower(source: &str, arrays: bool) {
     let wgsl = wgsl::write_string(&module, &info, wgsl::WriterFlags::empty()).unwrap();
     assert_eq!(wgsl.contains("binding_array"), arrays);
 
+    let (module, info) = naga::back::pipeline_constants::process_overrides(
+        &module,
+        &info,
+        None,
+        &Default::default(),
+    )
+    .unwrap();
     let mut metal = msl::Options {
         lang_version: (3, 0),
         fake_missing_bindings: false,
         ..Default::default()
     };
     let mut resources = msl::EntryPointResources {
-        sizes_buffer: Some(3),
+        sizes_buffer: Some(30),
         ..Default::default()
     };
     let mut dx = hlsl::Options {
@@ -111,9 +118,19 @@ fn lower(source: &str, arrays: bool) {
         fake_missing_bindings: false,
         ..Default::default()
     };
-    for (group, binding) in [(1, 0), (2, 0), (2, 1)] {
-        let key = ResourceBinding { group, binding };
-        let binding_array_size = (group == 2 && arrays).then_some(16);
+    let (mut buffers, mut textures, mut samplers) = (0.., 0.., 0..);
+    for (_, var) in module.global_variables.iter() {
+        let Some(key) = var.binding else { continue };
+        let naga::ResourceBinding { group, binding } = key;
+        let ty = &module.types[var.ty].inner;
+        let binding_array_size = matches!(ty, TypeInner::BindingArray { .. }).then_some(16);
+        dx.sampler_buffer_binding_map.insert(
+            hlsl::SamplerIndexBufferKey { group },
+            hlsl::BindTarget {
+                space: 8 + group as u8,
+                ..Default::default()
+            },
+        );
         vk.binding_map.insert(
             key,
             spv::BindingInfo {
@@ -126,7 +143,7 @@ fn lower(source: &str, arrays: bool) {
             key,
             hlsl::BindTarget {
                 space: group as u8,
-                register: 0,
+                register: binding * 16,
                 binding_array_size,
                 ..Default::default()
             },
@@ -134,18 +151,23 @@ fn lower(source: &str, arrays: bool) {
         // Metal uses argument buffer slots for both arrays. Naga 30 only takes
         // explicit binding_array_size overrides on the SPIR-V and HLSL targets.
         let mut target = msl::BindTarget::default();
-        match (group, binding, arrays) {
-            (1, _, _) => target.buffer = Some(0),
-            (_, _, true) => target.buffer = Some(1 + binding as u8),
-            (_, 0, _) => target.texture = Some(0),
-            _ => target.sampler = Some(msl::BindSamplerTarget::Resource(0)),
+        match ty {
+            TypeInner::Image { .. } => target.texture = textures.next(),
+            TypeInner::Sampler { .. } => {
+                target.sampler = samplers.next().map(msl::BindSamplerTarget::Resource)
+            }
+            _ => target.buffer = buffers.next(),
         }
         resources.resources.insert(key, target);
     }
-    metal.per_entry_point_map.insert("shade".into(), resources);
+    for entry in &module.entry_points {
+        metal
+            .per_entry_point_map
+            .insert(entry.name.clone(), resources.clone());
+    }
     let (msl, entry) = msl::write_string(&module, &info, &metal, &Default::default()).unwrap();
     assert!(
-        entry.entry_point_names[0].is_ok() && msl.contains("gradient2d"),
+        entry.entry_point_names.iter().all(Result::is_ok) && msl.contains("gradient2d"),
         "{entry:?} {msl}"
     );
     let words = spv::write_vec(&module, &info, &vk, None).unwrap();
@@ -162,19 +184,12 @@ fn lower(source: &str, arrays: bool) {
         String::from_utf8_lossy(&bytes).contains("SPV_EXT_descriptor_indexing"),
         arrays
     );
-    dx.sampler_buffer_binding_map.insert(
-        hlsl::SamplerIndexBufferKey { group: 2 },
-        hlsl::BindTarget {
-            space: 3,
-            ..Default::default()
-        },
-    );
     let mut hlsl = String::new();
     let entry = hlsl::Writer::new(&mut hlsl, &dx, &Default::default())
         .write(&module, &info, None)
         .unwrap();
     assert!(
-        entry.entry_point_names[0].is_ok() && hlsl.contains("SampleGrad"),
+        entry.entry_point_names.iter().all(Result::is_ok) && hlsl.contains("SampleGrad"),
         "{hlsl}"
     );
     assert_eq!(hlsl.contains("NonUniformResourceIndex"), arrays, "{hlsl}");
@@ -191,4 +206,36 @@ fn tier_three_sized() {
 #[test]
 fn tier_three_unsized() {
     lower(&SOURCE.replace(", 16>", ">"), true);
+}
+
+#[test]
+fn stock_lean_and_material_replays_lower_to_msl_spirv_and_hlsl() {
+    use nara_pbr_shader::{builtin as pbr, replay};
+    #[cfg(feature = "wgpu")]
+    #[allow(dead_code)]
+    mod builtin {
+        include!(concat!(env!("OUT_DIR"), "/builtins.rs"));
+    }
+    for base in [pbr::PBR_LEAN_BINDLESS(), pbr::PBR_LEAN_BINDLESS_NO_CLOUD()] {
+        lower_wgsl(base, true, None);
+        let surface = "nara_surface_";
+        #[cfg(feature = "wgpu")]
+        let motion = "nara_motion_";
+        for (prefix, extension) in [
+            (surface, pbr::oit_material()),
+            #[cfg(feature = "wgpu")]
+            (surface, builtin::reflectance_lean()),
+            #[cfg(feature = "wgpu")]
+            (surface, builtin::normal_material()),
+            #[cfg(feature = "wgpu")]
+            (surface, builtin::transparent_material()),
+            #[cfg(feature = "wgpu")]
+            (motion, builtin::motion_material()),
+            #[cfg(feature = "wgpu")]
+            (motion, builtin::motion_material_msaa()),
+        ] {
+            let (_, source) = replay::append_source(base, prefix, extension);
+            lower_wgsl(&source, true, None);
+        }
+    }
 }

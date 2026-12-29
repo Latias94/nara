@@ -11,6 +11,8 @@ pub struct GpuResidencySnapshot {
 
 mod allocation;
 mod bind_group;
+mod bindless;
+pub use bindless::*;
 mod cache;
 mod canvas;
 mod compute;

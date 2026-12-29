@@ -336,6 +336,10 @@ impl Gpu3dPass {
                 pool: &mut self.driven.pool,
                 frame: self.frame,
             });
+            capture
+                .scene
+                .bindless
+                .plan(&self.scene.instances.materials, self.view_support.bindless);
             capture.draws.prepare(
                 &self.scene.view(&capture.scene),
                 frame,
@@ -590,6 +594,10 @@ impl RenderViewPass for Gpu3dPass {
     fn prepare_device(&mut self, gpu: &GpuContext) {
         self.reset_device_epoch(gpu);
         self.view_support = super::scene::ViewSupport::new(gpu);
+        #[cfg(test)]
+        if self.force_bindful {
+            self.view_support.bindless = None;
+        }
         let backend = gpu.adapter().get_info().backend;
         for feature in self.submission_features_mut() {
             feature.prepare_device(gpu.capabilities(), backend);

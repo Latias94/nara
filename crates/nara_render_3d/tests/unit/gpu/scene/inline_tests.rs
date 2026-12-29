@@ -165,6 +165,7 @@ fn jitter_respects_taa_demand_before_visibility_and_upload() {
 #[test]
 fn view_fallbacks_only_require_active_attachments() {
     let full = ViewSupport {
+        bindless: None,
         msaa_scene: true,
         msaa_velocity: true,
         msaa_outline: true,

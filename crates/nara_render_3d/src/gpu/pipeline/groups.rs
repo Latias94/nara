@@ -158,6 +158,7 @@ impl MaterialPipelineKey {
                 tier
             },
             custom: None,
+            bindless: false,
             fallback: custom && !lean && tier != MaterialLayoutTier::LeanPbr,
             transmission: false,
         }
@@ -166,6 +167,7 @@ impl MaterialPipelineKey {
     pub(super) fn custom(shader: &CompiledMaterial3d) -> Self {
         Self {
             tier: shader.options().tier,
+            bindless: false,
             custom: Some(CustomPipelineKey {
                 digest: shader.digest(),
                 layout: shader.resource_layout().clone(),
@@ -629,7 +631,7 @@ impl Pipelines {
         &mut self,
         kind: PassPipeline,
         entity: MaterialId,
-        (requested_tier, custom): (MaterialLayoutTier, bool),
+        (requested_tier, custom, bindless): (MaterialLayoutTier, bool, bool),
         frame: u64,
     ) -> Result<DrawPipeline, WgpuRenderError> {
         let mut tier = requested_tier;
@@ -671,9 +673,10 @@ impl Pipelines {
         {
             self.stats.unexpected_fallback_draws += 1;
         }
-        let stock = MaterialPipelineKey::stock(tier, custom, uses_tier2);
+        let mut stock = MaterialPipelineKey::stock(tier, custom, uses_tier2);
+        stock.bindless = bindless;
         let tier = stock.tier;
-        let (pipeline, layout) = self.fallback(kind, tier, stock.fallback, frame)?;
+        let (pipeline, layout) = self.stock_pipeline(kind, stock, frame)?;
         Ok(DrawPipeline {
             pipeline,
             layout,
@@ -690,7 +693,9 @@ impl Pipelines {
     ) -> Result<DrawPipeline, WgpuRenderError> {
         let tier = MaterialLayoutTier::FullPbr;
         let kind = kind.specialized(self.view_specialization.for_mesh(true));
-        let (pipeline, layout) = self.stock_pipeline(kind, tier, false, true, frame)?;
+        let mut stock = MaterialPipelineKey::stock(tier, false, true);
+        stock.transmission = true;
+        let (pipeline, layout) = self.stock_pipeline(kind, stock, frame)?;
         Ok(DrawPipeline {
             pipeline,
             layout,
@@ -1010,7 +1015,7 @@ impl Pipelines {
 
             #[cfg(test)]
             self.creations.set(self.creations.get() + missing.len());
-            self.pipeline_compiler(group.material.tier, batch)
+            self.pipeline_compiler(&group.material, batch)
                 .compile_custom(
                     group,
                     shader,
@@ -1052,7 +1057,7 @@ impl Pipelines {
         batch: &super::telemetry::Batch,
     ) -> Option<ValidationState<Arc<PipelineGroup>>> {
         let views = self.custom_views(&missing, &shader);
-        let compiler = self.pipeline_compiler(group.material.tier, batch);
+        let compiler = self.pipeline_compiler(&group.material, batch);
         let cached_layout = self.cached_custom_layout(shader.resource_layout(), frame);
         ValidationState::queue(frame, self.redraw_waker.as_ref(), move || {
             validate_custom_pipeline(&compiler.device, || {

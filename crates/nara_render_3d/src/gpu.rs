@@ -146,6 +146,8 @@ pub struct Gpu3dPass {
     depth_effect_diagnostics: Vec<DepthEffectDiagnostics>,
     has_hdr_format: bool,
     view_support: scene::ViewSupport,
+    #[cfg(test)]
+    force_bindful: bool,
     frame: u64,
     wind_noise: Option<crate::wind::WindNoise>,
     extraction_started: bool,
@@ -695,7 +697,7 @@ impl DeviceData {
             device: device.clone(),
             pipeline_cache: pipeline_cache.clone(),
             context_waker: context.callbacks().redraw_waker(),
-            pipelines: Pipelines::new(device, pipeline_cache),
+            pipelines: Pipelines::new(context, pipeline_cache),
             auto_exposure: None,
             instances: InstanceBuffer::default(),
             geometry: GeometryBindings::default(),

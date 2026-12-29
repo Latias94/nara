@@ -1,7 +1,9 @@
 import package::core::math::{unit};
-import package::pbr::bindings::{BASE_COLOR_PREMULTIPLIED, DIRECTIONAL, Light, SHARP_BILINEAR, SPOT, surfaces, UvRows, USE_VERTEX_COLORS, base_image, base_sampler, view};
+import package::pbr::bindings::{BASE_COLOR_PREMULTIPLIED, DIRECTIONAL, Light, SHARP_BILINEAR, SPOT, surfaces, UvRows, USE_VERTEX_COLORS, view};
+@if(!BINDLESS_MATERIALS) import package::pbr::bindings::{base_image, base_sampler};
+@if(BINDLESS_MATERIALS) import package::pbr::bindings::{bindless_textures, bindless_samplers, bindless_material_slots};
 @if(PBR_LIT) import package::pbr::area_light::{AREA, area_light_center};
-@if(PBR_LIT) import package::pbr::bindings::{
+@if(PBR_LIT && !BINDLESS_MATERIALS) import package::pbr::bindings::{
     emissive_image, emissive_sampler, metal_rough_image, metal_rough_sampler,
     normal_image, normal_sampler, occlusion_image, occlusion_sampler,
 };
@@ -43,10 +45,12 @@ fn base_color(input: Varyings, surface_index: u32, g: MaterialGradients, n: vec3
         let weights = projection_weights(n, projection.v.w);
         for (var axis = 0u; axis < 3u; axis += 1u) {
             let coord = projected_coordinates(input, g, surfaces[surface_index].uv_transform[0], axis, projection.u.w);
-            sampled += weights[axis] * sample_surface_map(surface_index, base_image, base_sampler, coord);
+            @if(!BINDLESS_MATERIALS) sampled += weights[axis] * sample_surface_map(surface_index, base_image, base_sampler, coord);
+            @if(BINDLESS_MATERIALS) sampled += weights[axis] * sample_bindless_slot(surface_index, 0u, coord, true);
         }
     } else {
-        sampled = sample_surface_map(surface_index, base_image, base_sampler, material_coordinates(input, surface_index, g, 0u));
+        @if(!BINDLESS_MATERIALS) sampled = sample_surface_map(surface_index, base_image, base_sampler, material_coordinates(input, surface_index, g, 0u));
+        @if(BINDLESS_MATERIALS) sampled = sample_bindless_slot(surface_index, 0u, material_coordinates(input, surface_index, g, 0u), true);
     }
     if (surfaces[surface_index].flags.w & BASE_COLOR_PREMULTIPLIED) != 0u {
         var straight = vec3f(0.0);
@@ -113,6 +117,20 @@ fn sharp_bilinear_uv(coord: TextureCoordinates, tex_size: vec2f) -> vec2f {
     return (round(texel) + clamp(delta / footprint, vec2f(-0.5), vec2f(0.5))) / tex_size;
 }
 
+// Keep both resource accesses at the sample site for Metal argument buffers.
+@if(BINDLESS_MATERIALS)
+fn sample_bindless_slot(surface_index: u32, slot: u32, coord: TextureCoordinates, sharp_bilinear: bool) -> vec4f {
+    let packed = bindless_material_slots[surface_index].slots[slot];
+    let tex_idx = packed & 0xffffu;
+    let samp_idx = packed >> 16u;
+    var uv = coord.uv;
+    if sharp_bilinear && (surfaces[surface_index].flags.w & SHARP_BILINEAR) != 0u {
+        uv = sharp_bilinear_uv(coord, vec2f(textureDimensions(bindless_textures[tex_idx], 0)));
+    }
+    return textureSampleGrad(bindless_textures[tex_idx], bindless_samplers[samp_idx], uv,
+        coord.dx * coord.lod_scale, coord.dy * coord.lod_scale);
+}
+
 fn sample_surface_map(surface_index: u32, map: texture_2d<f32>, filter_sampler: sampler, coord: TextureCoordinates) -> vec4f {
     var mapped = coord;
     if (surfaces[surface_index].flags.w & SHARP_BILINEAR) != 0u {
@@ -157,7 +175,9 @@ fn tangent_frame(input: Varyings, surface_index: u32, g: MaterialGradients, fron
 }
 
 fn mapped_normal(input: Varyings, surface_index: u32, g: MaterialGradients, front: bool,
-    n: vec3f, slot: u32, normal_scale: f32, map: texture_2d<f32>, filter_sampler: sampler,
+    n: vec3f, slot: u32, normal_scale: f32,
+    @if(!BINDLESS_MATERIALS) map: texture_2d<f32>,
+    @if(!BINDLESS_MATERIALS) filter_sampler: sampler,
 ) -> vec3f {
     let bit = 1u << slot;
     if (surfaces[surface_index].flags.z & bit) == 0u {
@@ -170,7 +190,8 @@ fn mapped_normal(input: Varyings, surface_index: u32, g: MaterialGradients, fron
         var perturbation = vec3f(0.0);
         for (var axis = 0u; axis < 3u; axis += 1u) {
             let coord = projected_coordinates(input, g, rows, axis, projection.u.w);
-            let tex = sample_surface_map(surface_index, map, filter_sampler, coord).xyz * 2.0 - 1.0;
+            @if(!BINDLESS_MATERIALS) let tex = sample_surface_map(surface_index, map, filter_sampler, coord).xyz * 2.0 - 1.0;
+            @if(BINDLESS_MATERIALS) let tex = sample_bindless_slot(surface_index, slot, coord, true).xyz * 2.0 - 1.0;
             let z = select(tex.z, sqrt(max(0.0, 1.0 - dot(tex.xy, tex.xy))),
                 (surfaces[surface_index].flags.z & (bit << 16u)) != 0u);
             let xy = unit(vec3f(rows.u.xy, 0.0), vec3f(0.0)).xy * tex.x
@@ -185,7 +206,8 @@ fn mapped_normal(input: Varyings, surface_index: u32, g: MaterialGradients, fron
         return unit(n + normal_scale * (perturbation - n * dot(n, perturbation)), n);
     }
     let coord = material_coordinates(input, surface_index, g, slot);
-    var texture_normal = sample_surface_map(surface_index, map, filter_sampler, coord).xyz * 2.0 - 1.0;
+    @if(!BINDLESS_MATERIALS) var texture_normal = sample_surface_map(surface_index, map, filter_sampler, coord).xyz * 2.0 - 1.0;
+    @if(BINDLESS_MATERIALS) var texture_normal = sample_bindless_slot(surface_index, slot, coord, true).xyz * 2.0 - 1.0;
     if (surfaces[surface_index].flags.z & (bit << 16u)) != 0u {
         texture_normal.z = sqrt(max(0.0, 1.0 - dot(texture_normal.xy, texture_normal.xy)));
     }
@@ -335,9 +357,11 @@ fn material_surface(input: Varyings, raw_uv: vec4f, surface_index: u32, g: Mater
     let geometric = geometric_normal(g);
     let facing = facing_normal(input, front, geometric);
     var base = base_color(input, surface_index, g, facing);
-    @if(PBR_LIT) var normal = mapped_normal(input, surface_index, g, front, facing, 2u, surfaces[surface_index].surface.z, normal_image, normal_sampler);
+    @if(PBR_LIT && !BINDLESS_MATERIALS) var normal = mapped_normal(input, surface_index, g, front, facing, 2u, surfaces[surface_index].surface.z, normal_image, normal_sampler);
+    @if(BINDLESS_MATERIALS) var normal = mapped_normal(input, surface_index, g, front, facing, 2u, surfaces[surface_index].surface.z);
     @if(!PBR_LIT) let normal = facing;
-    @if(PBR_LIT) let metal_rough = sample_surface_map(surface_index, metal_rough_image, metal_rough_sampler, material_coordinates(input, surface_index, g, 1u)).bg;
+    @if(PBR_LIT && !BINDLESS_MATERIALS) let metal_rough = sample_surface_map(surface_index, metal_rough_image, metal_rough_sampler, material_coordinates(input, surface_index, g, 1u)).bg;
+    @if(BINDLESS_MATERIALS) let metal_rough = sample_bindless_slot(surface_index, 1u, material_coordinates(input, surface_index, g, 1u), true).bg;
     @if(!PBR_LIT) let metal_rough = vec2f(1.0);
     let metal = clamp(surfaces[surface_index].surface.x * metal_rough.x, 0.0, 1.0);
     var rough = clamp(surfaces[surface_index].surface.y * metal_rough.y, 0.045, 1.0);
@@ -376,10 +400,12 @@ fn material_surface(input: Varyings, raw_uv: vec4f, surface_index: u32, g: Mater
         normal = detailed.normal;
         rough = detailed.roughness;
     }
-    @if(PBR_LIT) let occlusion = sample_material(occlusion_image, occlusion_sampler, material_coordinates(input, surface_index, g, 3u)).r;
+    @if(PBR_LIT && !BINDLESS_MATERIALS) let occlusion = sample_material(occlusion_image, occlusion_sampler, material_coordinates(input, surface_index, g, 3u)).r;
+    @if(BINDLESS_MATERIALS) let occlusion = sample_bindless_slot(surface_index, 3u, material_coordinates(input, surface_index, g, 3u), false).r;
     @if(!PBR_LIT) let occlusion = 1.0;
     let ao = mix(1.0, occlusion, surfaces[surface_index].surface.w);
-    @if(PBR_LIT) let emissive_sample = sample_surface_map(surface_index, emissive_image, emissive_sampler, material_coordinates(input, surface_index, g, 4u)).rgb;
+    @if(PBR_LIT && !BINDLESS_MATERIALS) let emissive_sample = sample_surface_map(surface_index, emissive_image, emissive_sampler, material_coordinates(input, surface_index, g, 4u)).rgb;
+    @if(BINDLESS_MATERIALS) let emissive_sample = sample_bindless_slot(surface_index, 4u, material_coordinates(input, surface_index, g, 4u), true).rgb;
     @if(!PBR_LIT) let emissive_sample = vec3f(1.0);
     let emissive = surfaces[surface_index].emissive_cutoff.rgb * emissive_sample;
     let cutoff = surfaces[surface_index].emissive_cutoff.w;

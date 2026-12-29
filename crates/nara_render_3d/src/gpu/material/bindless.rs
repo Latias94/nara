@@ -1,0 +1,281 @@
+use super::*;
+use crate::gpu::instances::MaterialTable;
+use nara_render_core::gpu::{
+    BINDLESS_RESERVED_TEXTURE_SLOTS, BINDLESS_SLOT_WHITE, BindlessLeanSlots, BindlessTextureTable,
+    GpuContext, StaticSamplerPalette, pack_bindless_slot,
+};
+use std::collections::HashSet;
+
+pub(in crate::gpu) fn bindless_limits(gpu: &GpuContext) -> Option<(u32, u32)> {
+    // Seven existing fragment storage buffers plus the bindless slot buffer.
+    gpu.capabilities()
+        .material_submission
+        .bindless_material_limits()
+        .filter(|_| gpu.device().limits().max_storage_buffers_per_shader_stage >= 8)
+}
+
+/// One decision per surface slot shared by camera, shadow, replay and probe draws.
+#[derive(Default)]
+pub(in crate::gpu) struct BindlessPlan {
+    admitted: Vec<bool>,
+    pub(in crate::gpu) rebatch: bool,
+    hashes: HashSet<ImageContentHash>,
+    samplers: HashSet<SamplerDescriptor>,
+}
+
+impl BindlessPlan {
+    pub(in crate::gpu) fn contains(&self, slot: usize) -> bool {
+        self.admitted.get(slot).copied().unwrap_or(false)
+    }
+
+    pub(in crate::gpu) fn plan(&mut self, materials: &MaterialTable, limits: Option<(u32, u32)>) {
+        self.rebatch = false;
+        self.admitted.clear();
+        self.hashes.clear();
+        self.samplers.clear();
+        let Some((textures, samplers)) = limits else {
+            return;
+        };
+        self.samplers.insert(SamplerDescriptor::default());
+        self.admitted.extend(materials.entries.iter().map(|entry| {
+            let Some(material) = entry else { return false };
+            let slots = &material.images.slots[..5];
+            if material.custom.is_some()
+                || material.mtoon.is_some()
+                || material.tier() != MaterialLayoutTier::LeanPbr
+                || slots.iter().any(|s| s.target.is_some())
+            {
+                return false;
+            }
+            // Track only this material's insertions, including repeated maps shared by slots.
+            let mut added_images = [None; 5];
+            let mut added_samplers = [None; 5];
+            for (i, slot) in slots.iter().enumerate() {
+                if let Some(image) = &slot.image
+                    && self.hashes.insert(image.content_hash())
+                {
+                    added_images[i] = Some(image.content_hash());
+                }
+                if self.samplers.insert(slot.sampler) {
+                    added_samplers[i] = Some(slot.sampler);
+                }
+            }
+            if self.hashes.len() + BINDLESS_RESERVED_TEXTURE_SLOTS as usize <= textures as usize
+                && self.samplers.len() <= samplers as usize
+            {
+                return true;
+            }
+            for hash in added_images.into_iter().flatten() {
+                self.hashes.remove(&hash);
+            }
+            for sampler in added_samplers.into_iter().flatten() {
+                self.samplers.remove(&sampler);
+            }
+            false
+        }));
+    }
+}
+
+pub(super) struct BindlessMaterialState {
+    textures: BindlessTextureTable,
+    samplers: StaticSamplerPalette,
+    slots: Vec<BindlessLeanSlots>,
+    scratch: Vec<BindlessLeanSlots>,
+    buffer: Option<wgpu::Buffer>,
+    group: Option<(u64, u64, wgpu::BindGroup)>,
+    written: Option<u64>,
+    #[cfg(test)]
+    rebuilds: usize,
+    #[cfg(test)]
+    uploads: usize,
+}
+
+impl BindlessMaterialState {
+    fn new(
+        context: &mut RenderPassContext<'_>,
+        (textures, samplers): (u32, u32),
+    ) -> Result<Self, WgpuRenderError> {
+        let fixed = [
+            context.white_image()?,
+            context.sampled_image(static_fallback_asset(FallbackTexture::FlatNormal))?,
+            context.sampled_image(static_fallback_asset(FallbackTexture::Black))?,
+        ];
+        Ok(Self {
+            textures: BindlessTextureTable::new(textures, fixed),
+            samplers: StaticSamplerPalette::new(samplers, |s| context.image_sampler(s)),
+            slots: Vec::new(),
+            scratch: Vec::new(),
+            buffer: None,
+            group: None,
+            written: None,
+            #[cfg(test)]
+            rebuilds: 0,
+            #[cfg(test)]
+            uploads: 0,
+        })
+    }
+
+    pub(super) fn begin_frame(&mut self, frame: u64) {
+        self.textures.begin_frame(frame, 120);
+        if self
+            .group
+            .as_ref()
+            .is_some_and(|g| g.0 != self.textures.revision())
+        {
+            self.group = None;
+        }
+        #[cfg(test)]
+        {
+            self.rebuilds = 0;
+            self.uploads = 0;
+        }
+    }
+
+    fn resolve(
+        &mut self,
+        context: &mut RenderPassContext<'_>,
+        views: &mut HashMap<Option<ImageContentHash>, CachedImageView>,
+        materials: &MaterialTable,
+        plan: &mut BindlessPlan,
+        frame: u64,
+    ) -> Result<(), WgpuRenderError> {
+        // Rebuild a saturated palette only when the new admitted set cannot fit.
+        if !self.samplers.fits(&plan.samplers) {
+            self.samplers = StaticSamplerPalette::new(self.samplers.max_samplers(), |s| {
+                context.image_sampler(s)
+            });
+            self.group = None;
+        }
+        self.scratch.clear();
+        self.scratch
+            .resize(plan.admitted.len(), BindlessLeanSlots::default());
+        'material: for (i, row) in self.scratch.iter_mut().enumerate() {
+            if !plan.contains(i) {
+                continue;
+            }
+            let images = &materials.get(i).images;
+            for (word, slot) in row.slots.iter_mut().zip(&images.slots) {
+                let tex = if let Some(image) = &slot.image {
+                    let hash = image.content_hash();
+                    let (view, id, revision) =
+                        ImageBindings::cache_view(views, context, Some(hash), Some(image))?;
+                    let Some(index) = self.textures.acquire(hash, view, *id, *revision, frame)
+                    else {
+                        plan.admitted[i] = false;
+                        plan.rebatch = true;
+                        continue 'material;
+                    };
+                    index
+                } else {
+                    BINDLESS_SLOT_WHITE
+                };
+                let Some(sampler) = self
+                    .samplers
+                    .acquire(slot.sampler, |s| context.image_sampler(s))
+                else {
+                    plan.admitted[i] = false;
+                    plan.rebatch = true;
+                    continue 'material;
+                };
+                *word = pack_bindless_slot(tex, sampler);
+            }
+        }
+        Ok(())
+    }
+
+    fn upload(
+        &mut self,
+        context: &mut RenderPassContext<'_>,
+        layout: &wgpu::BindGroupLayout,
+        frame: u64,
+    ) {
+        if self.slots != self.scratch {
+            let bytes = bytemuck::cast_slice(&self.scratch);
+            let size = bytes.len() as u64;
+            // Queue writes precede submission. Preserve any earlier target's distinct payload.
+            if self.written == Some(frame) || self.buffer.as_ref().is_none_or(|b| b.size() < size) {
+                self.buffer = Some(context.create_buffer(&wgpu::BufferDescriptor {
+                    label: Some("nara_lean_material_slots"),
+                    size,
+                    usage: wgpu::BufferUsages::STORAGE | wgpu::BufferUsages::COPY_DST,
+                    mapped_at_creation: false,
+                }));
+                self.group = None;
+            }
+            context.write_buffer(self.buffer.as_ref().unwrap(), 0, bytes);
+            std::mem::swap(&mut self.slots, &mut self.scratch);
+            #[cfg(test)]
+            {
+                self.uploads += 1;
+            }
+        }
+        self.written = Some(frame);
+        let revisions = (self.textures.revision(), self.samplers.revision());
+        if self.group.as_ref().is_some_and(|g| (g.0, g.1) == revisions) {
+            return;
+        }
+        let mut views = Vec::new();
+        self.textures.collect_views(&mut views);
+        let group = bind_group(
+            context.device,
+            "nara_lean_bindless",
+            layout,
+            &[
+                binding(0, wgpu::BindingResource::TextureViewArray(&views)),
+                binding(
+                    1,
+                    wgpu::BindingResource::SamplerArray(&self.samplers.sampler_refs()),
+                ),
+                binding(2, self.buffer.as_ref().unwrap().as_entire_binding()),
+            ],
+        );
+        self.group = Some((revisions.0, revisions.1, group));
+        #[cfg(test)]
+        {
+            self.rebuilds += 1;
+        }
+    }
+}
+
+impl ImageBindings {
+    pub(in crate::gpu) fn prepare_bindless(
+        &mut self,
+        context: &mut RenderPassContext<'_>,
+        materials: &MaterialTable,
+        plan: &mut BindlessPlan,
+        layout: Option<&wgpu::BindGroupLayout>,
+        frame: u64,
+    ) -> Result<(), WgpuRenderError> {
+        let Some(layout) = layout.filter(|_| plan.admitted.contains(&true)) else {
+            return Ok(());
+        };
+        let limits = bindless_limits(context.gpu_context()).ok_or(WgpuRenderError::DeviceLost)?;
+        if self.bindless.is_none() {
+            self.bindless = Some(BindlessMaterialState::new(context, limits)?);
+        }
+        let state = self.bindless.as_mut().unwrap();
+        state.resolve(context, &mut self.views, materials, plan, frame)?;
+        state.upload(context, layout, frame);
+        Ok(())
+    }
+
+    pub(in crate::gpu) fn bindless_group(&self) -> Result<wgpu::BindGroup, WgpuRenderError> {
+        self.bindless
+            .as_ref()
+            .and_then(|s| s.group.as_ref())
+            .map(|g| g.2.clone())
+            .ok_or(WgpuRenderError::DeviceLost)
+    }
+
+    #[cfg(test)]
+    pub(in crate::gpu) fn bindless_stats(&self) -> Option<[usize; 4]> {
+        self.bindless.as_ref().map(|s| {
+            [
+                s.rebuilds,
+                s.uploads,
+                s.textures.active_texture_count(),
+                s.samplers.len(),
+            ]
+        })
+    }
+}

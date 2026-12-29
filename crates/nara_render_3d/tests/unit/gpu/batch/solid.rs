@@ -40,7 +40,11 @@ fn batches(
             assert_eq!(batch.indirect.is_some(), indirect);
             let key = |index: usize| {
                 let slot = scene.instances.draws[index].material;
-                scene.instances.materials.get(slot).binding_key(slot)
+                scene
+                    .instances
+                    .materials
+                    .get(slot)
+                    .binding_key(slot, scene.bindless.contains(slot))
             };
             let binding = key(batch.draw);
             for i in batch.instances.clone() {
@@ -286,4 +290,198 @@ fn custom_full_layout_keeps_distinct_tier2_specializations() {
             2
         ]
     );
+}
+
+fn mapped(index: usize, sampler: SamplerDescriptor) -> TextureBinding3d {
+    let [lo, hi, ..] = index.to_le_bytes();
+    TextureBinding3d {
+        texture: TextureRef::inline(
+            ImageAsset::new(
+                ImageExtent::new(1, 1),
+                ImageFormat::Rgba8,
+                ImageColorSpace::Linear,
+                vec![lo, hi, 255, 255],
+            )
+            .unwrap(),
+        ),
+        sampler,
+        uv_set: Default::default(),
+        uv_transform: Default::default(),
+    }
+}
+
+fn varied_sampler(index: usize) -> SamplerDescriptor {
+    SamplerDescriptor {
+        anisotropy_clamp: nara_asset::image::AnisotropyClamp::new((1 + index % 16) as u8).unwrap(),
+        ..Default::default()
+    }
+}
+
+impl BatchFixture {
+    fn planned(&mut self, limits: (u32, u32)) -> Scene<'_> {
+        self.target
+            .bindless
+            .plan(&self.state.instances.materials, Some(limits));
+        self.state.view(&self.target)
+    }
+}
+
+#[test]
+fn bindless_textured_and_solid_share_one_batch_and_preserve_all_mip_demands() {
+    for count in [256, 1024] {
+        let mut world = World::new();
+        let mesh = Mesh3d::from_mesh(geometry::cuboid(Vec3::ONE).unwrap());
+        for i in 0..count {
+            let slot = |j| Some(mapped(3 * i + j, varied_sampler(i + j)));
+            world.spawn((
+                mesh.clone(),
+                material(Material3dDescriptor {
+                    base_color_texture: slot(0),
+                    normal_texture: slot(1),
+                    emissive_texture: slot(2),
+                    ..Default::default()
+                }),
+            ));
+        }
+        let frame = batch_frame(&mut world);
+        let mut fixture = BatchFixture::default();
+        let scene = fixture.capture(&world, &frame, false);
+        for indirect in [false, true] {
+            assert_eq!(batches(&scene, &frame, indirect).len(), count);
+        }
+        let scene = fixture.planned((4096, 16));
+        for indirect in [false, true] {
+            assert_eq!(
+                batches(&scene, &frame, indirect),
+                [(MaterialBindingKey::BindlessLean, count)]
+            );
+        }
+        let mut draws = ViewDraws::default();
+        draws.prepare(&scene, &frame, None, 0.0);
+        assert_eq!(draws.mip_demands.len(), count * 3);
+        world.spawn((mesh, StandardMaterial::default()));
+        fixture.capture(&world, &frame, false);
+        let scene = fixture.planned((4096, 16));
+        assert_eq!(
+            batches(&scene, &frame, false),
+            [(MaterialBindingKey::BindlessLean, count + 1)]
+        );
+    }
+}
+
+#[test]
+fn bindless_overflow_is_atomic_for_both_budgets() {
+    let mut world = World::new();
+    let mesh = Mesh3d::from_mesh(geometry::quad(Vec2::ONE).unwrap());
+    for i in 0..17 {
+        let sampler = if i == 16 {
+            SamplerDescriptor::NEAREST_CLAMP
+        } else {
+            varied_sampler(i)
+        };
+        world.spawn((
+            mesh.clone(),
+            material(Material3dDescriptor {
+                base_color_texture: Some(mapped(i, sampler)),
+                ..Default::default()
+            }),
+        ));
+    }
+    let frame = batch_frame(&mut world);
+    let mut fixture = BatchFixture::default();
+    fixture.capture(&world, &frame, false);
+    for limits in [(4096, 16), (19, 16)] {
+        let scene = fixture.planned(limits);
+        let result = batches(&scene, &frame, false);
+        assert_eq!(result.len(), 2);
+        assert!(result.contains(&(MaterialBindingKey::BindlessLean, 16)));
+        assert!(
+            result
+                .iter()
+                .any(|(key, n)| matches!(key, MaterialBindingKey::Textured { .. }) && *n == 1)
+        );
+        assert!(!scene.bindless.contains(16));
+    }
+    // The rejected first material must spend neither of the two available texture slots
+    // nor the last sampler slot. Repeated maps count just once for the second material.
+    let mut world = World::new();
+    for (indices, sampler) in [
+        ([1, 2, 3], varied_sampler(1)),
+        ([4, 4, 5], varied_sampler(2)),
+    ] {
+        let [base_color_texture, normal_texture, emissive_texture] =
+            indices.map(|i| Some(mapped(i, sampler)));
+        world.spawn((
+            mesh.clone(),
+            material(Material3dDescriptor {
+                base_color_texture,
+                normal_texture,
+                emissive_texture,
+                ..Default::default()
+            }),
+        ));
+    }
+    let frame = batch_frame(&mut world);
+    let mut fixture = BatchFixture::default();
+    fixture.capture(&world, &frame, false);
+    let scene = fixture.planned((5, 2));
+    assert!(!scene.bindless.contains(0));
+    assert!(scene.bindless.contains(1));
+    assert_eq!(batches(&scene, &frame, false).len(), 2);
+}
+
+#[test]
+fn bindless_excludes_frame_targets_full_mtoon_and_custom() {
+    let mut world = World::new();
+    let mesh = Mesh3d::from_mesh(geometry::quad(Vec2::ONE).unwrap());
+    world.spawn((
+        mesh.clone(),
+        textured(
+            TextureRef::RenderTarget(RenderImage2d::allocate_handle().unwrap()),
+            Default::default(),
+        ),
+    ));
+    world.spawn((
+        mesh.clone(),
+        material(Material3dDescriptor {
+            clearcoat_factor: 1.,
+            ..Default::default()
+        }),
+    ));
+    world.spawn((
+        mesh.clone(),
+        material(Material3dDescriptor {
+            shading_model: ShadingModel3d::MToon,
+            mtoon: Some(Default::default()),
+            ..Default::default()
+        }),
+    ));
+    #[cfg(feature = "shader-reflect")]
+    for tier in [MaterialLayoutTier::LeanPbr, MaterialLayoutTier::UnlitCustom] {
+        let shader = ShaderMaterial3d::from_wgsl_with_options(
+            "fn lighting_custom(input: LightingCustomInput) -> vec3f { return input.shaded_color; }",
+            crate::Material3dOptions { tier, ..Default::default() },
+        ).unwrap();
+        world.spawn((mesh.clone(), StandardMaterial::default(), shader));
+    }
+    world.spawn((mesh, StandardMaterial::default()));
+    let frame = batch_frame(&mut world);
+    let mut fixture = BatchFixture::default();
+    fixture.capture(&world, &frame, false);
+    let scene = fixture.planned((4096, 16));
+    let result = batches(&scene, &frame, false);
+    assert_eq!(
+        result.len(),
+        4 + 2 * usize::from(cfg!(feature = "shader-reflect"))
+    );
+    assert!(result.contains(&(MaterialBindingKey::BindlessLean, 1)));
+    for (index, entry) in scene.instances.materials.entries.iter().enumerate() {
+        let material = entry.as_ref().unwrap();
+        assert_eq!(
+            scene.bindless.contains(index),
+            material.custom.is_none()
+                && material.tier() == MaterialLayoutTier::LeanPbr
+                && material.images.slots[0].target.is_none()
+        );
+    }
 }

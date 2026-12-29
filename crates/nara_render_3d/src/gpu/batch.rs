@@ -616,23 +616,25 @@ impl ViewDraws {
             };
             let start = first.instances.start;
             let indices = &self.instances[start as usize..last.instances.end as usize];
-            if !view.materials.iter().any(|sample| {
-                let draw = &scene.instances.draws[sample.index];
-                let material = scene.instances.materials.get(draw.material);
-                let selected = material
-                    .custom
-                    .as_ref()
-                    .map_or(FrameMaterial::Stock, |m| select(draw.material_id, m));
-                let mesh = MeshPipeline {
-                    indirect: sample.mesh.indirect,
-                    ..MeshPipeline::for_draw(draw, material.alpha)
-                };
-                selected != sample.selected
-                    || draw.route != sample.route
-                    || mesh != sample.mesh
-                    || DrawLayer::for_view(material, draw, view.shading, scene.transparency)
-                        != sample.layer
-            }) {
+            if !scene.bindless.rebatch
+                && !view.materials.iter().any(|sample| {
+                    let draw = &scene.instances.draws[sample.index];
+                    let material = scene.instances.materials.get(draw.material);
+                    let selected = material
+                        .custom
+                        .as_ref()
+                        .map_or(FrameMaterial::Stock, |m| select(draw.material_id, m));
+                    let mesh = MeshPipeline {
+                        indirect: sample.mesh.indirect,
+                        ..MeshPipeline::for_draw(draw, material.alpha)
+                    };
+                    selected != sample.selected
+                        || draw.route != sample.route
+                        || mesh != sample.mesh
+                        || DrawLayer::for_view(material, draw, view.shading, scene.transparency)
+                            != sample.layer
+                })
+            {
                 continue;
             }
             #[cfg(test)]

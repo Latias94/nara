@@ -634,3 +634,29 @@ fn webgpu_core_gpu_lod_shader_validates() {
     .validate(&module)
     .unwrap_or_else(|e| panic!("{}", e.emit_to_string(source)));
 }
+
+// Run wgpu's validation on CPU workers. Pixel parity requires the separate native test.
+#[cfg(not(target_family = "wasm"))]
+#[test]
+fn bindless_lean_wgpu_validation_and_steady_state() {
+    use nara_render_core::gpu::GpuContext;
+    use std::sync::Arc;
+    let mut descriptor = wgpu::InstanceDescriptor::new_without_display_handle_from_env();
+    descriptor.backends = wgpu::Backends::NOOP;
+    descriptor.backend_options.noop.enable = true;
+    descriptor.backend_options.noop.limits = Some(wgpu::Limits {
+        max_binding_array_elements_per_shader_stage: 4096,
+        max_binding_array_sampler_elements_per_shader_stage: 16,
+        ..Default::default()
+    });
+    let gpu = GpuContext::request(wgpu::Instance::new(descriptor), None).unwrap();
+    gpu.device()
+        .on_uncaptured_error(Arc::new(|e: wgpu::Error| panic!("{e}")));
+    let active = gpu
+        .capabilities()
+        .material_submission
+        .supports_bindless_materials();
+    let env = nara_render_core::gpu::GpuEnvConfig::from_env().unwrap();
+    assert_eq!(active, !env.force_tier1 && !env.force_no_compute);
+    super::render_tests::bindless::validate_submission(gpu, active);
+}

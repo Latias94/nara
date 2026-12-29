@@ -1811,7 +1811,7 @@ fn exact_prewarm_promoted_full_lighting_uses_lean_depth_and_shadow() {
             .draw(
                 kind,
                 (entity, crate::gpu::instances::MaterialVariantKey::Ecs),
-                (MaterialLayoutTier::FullPbr, true),
+                (MaterialLayoutTier::FullPbr, true, false),
                 1,
             )
             .unwrap();

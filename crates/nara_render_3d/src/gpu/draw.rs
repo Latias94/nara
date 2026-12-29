@@ -66,11 +66,21 @@ impl DeviceData {
         .resolve(draw.route.scene_color);
         let key = variants.key;
         let kind = variants.primary;
-        let (prepared, custom_group) =
-            self.material_pipeline(context, kind, draw, material, scene_color, frame)?;
+        let bindless = scene.bindless.contains(draw.material);
+        let (prepared, custom_group) = self.material_pipeline(
+            context,
+            kind,
+            draw,
+            (material, bindless),
+            scene_color,
+            frame,
+        )?;
         let tier = prepared.tier;
         let textures = (pass.uses_surface(key.alpha) && !matches!(pass, DrawPass::Motion(_, true)))
             .then(|| {
+                if bindless {
+                    return self.images.bindless_group();
+                }
                 self.images.material(
                     context,
                     (tier, self.pipelines.material_layout(tier)),

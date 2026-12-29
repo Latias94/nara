@@ -34,6 +34,8 @@ use super::{GpuDrivenConfig, GpuDrivenMode, GpuDrivenStats};
 
 #[path = "appearance.rs"]
 mod appearance;
+#[path = "bindless.rs"]
+pub(super) mod bindless;
 
 const PROJECTION: CameraProjection = CameraProjection::Orthographic {
     zoom: 1.0,

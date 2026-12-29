@@ -583,7 +583,8 @@ impl BatchScratch {
                             || draw.multi.is_some_and(|m| m.skinned)))
                     .then(|| BatchKey {
                         mesh: Arc::as_ptr(&draw.mesh.0) as usize,
-                        binding: material.binding_key(draw.material),
+                        binding: material
+                            .binding_key(draw.material, scene.bindless.contains(draw.material)),
                         // Opaque and masked surfaces share the same draw layer.
                         alpha: material.alpha,
                         // Custom FullPbr layouts can select either pipeline specialization.

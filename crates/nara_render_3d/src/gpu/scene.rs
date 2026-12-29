@@ -121,6 +121,7 @@ pub(super) struct SceneWorld {
 
 #[derive(Default)]
 pub(super) struct CapturedScene {
+    pub(super) bindless: super::material::BindlessPlan,
     pub(super) has_outlines: bool,
     pub(super) first_outline_view: usize,
     pub(super) views: HashMap<RenderViewId, ViewSettings>,
@@ -175,6 +176,7 @@ impl Deref for Scene<'_> {
 
 #[derive(Default, Clone, Copy)]
 pub(super) struct ViewSupport {
+    pub(super) bindless: Option<(u32, u32)>,
     msaa_scene: bool,
     msaa_velocity: bool,
     msaa_outline: bool,
@@ -186,6 +188,7 @@ impl ViewSupport {
     pub(super) fn new(gpu: &nara_render_core::gpu::GpuContext) -> Self {
         let caps = gpu.capabilities();
         Self {
+            bindless: super::material::bindless_limits(gpu),
             msaa_scene: caps.msaa_4x
                 && gpu.linear_scene_format().is_some_and(|color| {
                     gpu.supports_msaa_4x(&[color, super::pipeline::DEPTH_FORMAT])

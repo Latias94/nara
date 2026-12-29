@@ -182,7 +182,11 @@ type CachedImageView = (
     PhysicalImageRevision,
 );
 
+mod bindless;
+pub(super) use bindless::{BindlessPlan, bindless_limits};
+
 pub(super) struct ImageBindings {
+    bindless: Option<bindless::BindlessMaterialState>,
     views: HashMap<Option<ImageContentHash>, CachedImageView>,
     materials: HashMap<MaterialKey, MaterialBinding>,
     // Solid-color draws share the same fallback textures and sampler layout.
@@ -236,6 +240,7 @@ impl Default for ImageBindings {
 impl ImageBindings {
     pub(super) fn new() -> Self {
         Self {
+            bindless: None,
             views: HashMap::new(),
             materials: HashMap::new(),
             solid: [None, None, None],
@@ -291,6 +296,9 @@ impl ImageBindings {
     pub(super) fn begin_frame(&mut self, frame: u64) {
         self.solid = [None, None, None];
         self.views.clear();
+        if let Some(state) = &mut self.bindless {
+            state.begin_frame(frame);
+        }
         self.pending.clear();
         if self.mtoon_overflow_used == 0 && !self.mtoon_overflow.is_empty() {
             self.mtoon_overflow.clear();

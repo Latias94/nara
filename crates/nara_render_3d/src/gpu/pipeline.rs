@@ -136,6 +136,7 @@ struct CustomPipelineKey {
 #[derive(Clone, PartialEq, Eq, Hash)]
 pub(super) struct MaterialPipelineKey {
     tier: MaterialLayoutTier,
+    bindless: bool,
     custom: Option<CustomPipelineKey>,
     fallback: bool,
     transmission: bool,
@@ -531,7 +532,7 @@ struct StockShaderEntry {
 pub(super) struct Pipelines {
     device: wgpu::Device,
     pipeline_cache: Option<wgpu::PipelineCache>,
-    stock_shaders: HashMap<(MaterialLayoutTier, bool, bool, bool, bool), StockShaderEntry>,
+    stock_shaders: HashMap<(MaterialPipelineKey, bool, bool), StockShaderEntry>,
     custom_shaders: HashMap<([u8; 32], bool), groups::CustomShaderEntry>,
     pub(super) view_specialization: ResolvedLighting,
     atmospheric_shader: Option<wgpu::ShaderModule>,
@@ -546,6 +547,7 @@ pub(super) struct Pipelines {
     pub(super) geometry_layout: wgpu::BindGroupLayout,
     material_full_layout: wgpu::BindGroupLayout,
     material_lean_layout: wgpu::BindGroupLayout,
+    pub(super) material_lean_bindless_layout: Option<wgpu::BindGroupLayout>,
     material_unlit_layout: wgpu::BindGroupLayout,
     material_mtoon_layout: wgpu::BindGroupLayout,
     custom_layouts: HashMap<Material3dResourceLayout, (wgpu::BindGroupLayout, u64)>,
@@ -580,7 +582,11 @@ pub(super) const fn default_pso_cache_capacities(tier: PlatformTier) -> (usize, 
 }
 
 impl Pipelines {
-    pub(super) fn new(device: &wgpu::Device, pipeline_cache: Option<wgpu::PipelineCache>) -> Self {
+    pub(super) fn new(
+        gpu: &nara_render_core::gpu::GpuContext,
+        pipeline_cache: Option<wgpu::PipelineCache>,
+    ) -> Self {
+        let device = gpu.device();
         let (main_capacity, depth_capacity) =
             default_pso_cache_capacities(PlatformTier::for_target());
         let layout = |label, entries: &[_]| {
@@ -626,6 +632,21 @@ impl Pipelines {
             geometry_layout,
             material_full_layout,
             material_lean_layout,
+            material_lean_bindless_layout: super::material::bindless_limits(gpu).map(
+                |(textures, samplers)| {
+                    use nara_render_core::gpu::{
+                        BindlessLeanSlots, bindless_material_group_layout_entries,
+                    };
+                    layout(
+                        "nara_3d_material_lean_bindless",
+                        &bindless_material_group_layout_entries(
+                            textures,
+                            samplers,
+                            size_of::<BindlessLeanSlots>() as u64,
+                        ),
+                    )
+                },
+            ),
             material_unlit_layout,
             material_mtoon_layout,
             custom_layouts: HashMap::new(),
@@ -805,10 +826,9 @@ impl Pipelines {
         frame: u64,
     ) -> Result<wgpu::RenderPipeline, WgpuRenderError> {
         Ok(self
-            .fallback(
+            .stock_pipeline(
                 PassPipeline::Sky(format, samples, atmosphere, mrt),
-                MaterialLayoutTier::FullPbr,
-                false,
+                MaterialPipelineKey::stock(MaterialLayoutTier::FullPbr, false, true),
                 frame,
             )?
             .0)
@@ -822,31 +842,13 @@ impl Pipelines {
         }
     }
 
-    fn fallback(
-        &mut self,
-        kind: PassPipeline,
-        tier: MaterialLayoutTier,
-        fallback: bool,
-        frame: u64,
-    ) -> Result<PreparedPipeline, WgpuRenderError> {
-        self.stock_pipeline(kind, tier, fallback, false, frame)
-    }
-
     fn stock_pipeline(
         &mut self,
         kind: PassPipeline,
-        tier: MaterialLayoutTier,
-        fallback: bool,
-        transmission: bool,
+        material: MaterialPipelineKey,
         frame: u64,
     ) -> Result<PreparedPipeline, WgpuRenderError> {
-        let key = MaterialPipelineKey {
-            tier,
-            custom: None,
-            fallback,
-            transmission,
-        }
-        .physical(kind);
+        let key = material.physical(kind);
         let kind = key.0;
         if let Some(pipeline) = self.cache(kind).resident(&key, frame) {
             self.telemetry.hit(kind, None);
@@ -890,24 +892,27 @@ impl Pipelines {
         let view = kind.view_key(tier, Default::default(), material.transmission);
         let cloud = view.cloud_shadow;
         let mtoon_outline = matches!(kind, PassPipeline::MToonOutline(..));
-        let source = stock_source(
-            tier,
-            material.fallback,
-            material.transmission,
-            cloud,
-            mtoon_outline,
-        );
-        let compiler = self.pipeline_compiler(tier, batch);
-        let view_layout = self.view_layout(view).clone();
-        let StockShaderEntry { module, replays } = self
-            .stock_shaders
-            .entry((
+        let source = if material.bindless {
+            use nara_pbr_shader::builtin::{PBR_LEAN_BINDLESS, PBR_LEAN_BINDLESS_NO_CLOUD};
+            if cloud {
+                PBR_LEAN_BINDLESS()
+            } else {
+                PBR_LEAN_BINDLESS_NO_CLOUD()
+            }
+        } else {
+            stock_source(
                 tier,
                 material.fallback,
                 material.transmission,
                 cloud,
                 mtoon_outline,
-            ))
+            )
+        };
+        let compiler = self.pipeline_compiler(material, batch);
+        let view_layout = self.view_layout(view).clone();
+        let StockShaderEntry { module, replays } = self
+            .stock_shaders
+            .entry((material.clone(), cloud, mtoon_outline))
             .or_default();
         let (shader, layout, replay) = if material.transmission {
             let shader = tier_shader(&self.device, module, source).clone();
@@ -940,6 +945,7 @@ impl Pipelines {
                 kind,
                 tier,
                 source,
+                // Lean masks must replay coverage with the same Group 2 as the color pass.
                 !material.fallback && tier == MaterialLayoutTier::FullPbr,
             );
             let shader = match replay {
