@@ -325,7 +325,7 @@ impl SpriteTilePass {
             .transpose()?;
         let staging = geometry;
 
-        let mesh_transforms = capture.auxiliary.prepare_transforms(ctx)?;
+        let mesh_buffers = capture.auxiliary.prepare_transforms(ctx)?;
         native.reset_cutoffs();
         let mut mesh_instance = 0u32;
         for (index, ((view, geometry), lighting)) in views
@@ -440,11 +440,7 @@ impl SpriteTilePass {
                         native,
                         ctx,
                         (mesh_index, mesh),
-                        (
-                            mesh_transforms.as_ref(),
-                            uniforms.as_ref(),
-                            geometry.uniform_offset,
-                        ),
+                        (&mesh_buffers, uniforms.as_ref(), geometry.uniform_offset),
                         &mut mesh_instance,
                         lighting,
                     )?);
@@ -456,11 +452,7 @@ impl SpriteTilePass {
                     native,
                     ctx,
                     (mesh_index, mesh),
-                    (
-                        mesh_transforms.as_ref(),
-                        uniforms.as_ref(),
-                        geometry.uniform_offset,
-                    ),
+                    (&mesh_buffers, uniforms.as_ref(), geometry.uniform_offset),
                     &mut mesh_instance,
                     lighting,
                 )?);

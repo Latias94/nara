@@ -272,11 +272,11 @@ Metadata differences appear as warnings even when simulation digests agree. Game
 The game supplies its own digest and provenance and stops after the final tick or first failure.
 
 To export a web bundle, install the Rust browser target and the `wasm-bindgen-cli` version that
-matches the game's lockfile. Both reference games use `0.2.130`.
+matches the game's lockfile. Both reference games use `0.2.131`.
 
 ```text
 rustup target add wasm32-unknown-unknown
-cargo install --locked wasm-bindgen-cli --version 0.2.130
+cargo install --locked wasm-bindgen-cli --version 0.2.131
 cargo run --locked -p nara_cli --bin nara -- build export reference-game --target web --out ./night-relay-web --trusted
 python -m http.server --directory ./night-relay-web
 ```

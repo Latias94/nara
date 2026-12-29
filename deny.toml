@@ -28,7 +28,11 @@ allow = [
     "Unicode-3.0",
     "Zlib",
 ]
-exceptions = [{ crate = "target-lexicon", allow = ["Apache-2.0 WITH LLVM-exception"] }]
+exceptions = [
+    { crate = "target-lexicon", allow = ["Apache-2.0 WITH LLVM-exception"] },
+    { crate = "webpki-roots@0.26.11", allow = ["CDLA-Permissive-2.0"] },
+    { crate = "webpki-roots@1.0.12", allow = ["CDLA-Permissive-2.0"] },
+]
 
 [bans]
 multiple-versions = "warn"

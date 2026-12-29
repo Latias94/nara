@@ -134,6 +134,8 @@ fn rollback(clips: &Assets<AudioClip>, clip: Handle<AudioClip>) -> GameResult<u6
             ledger.record_tick_cues(
                 tick,
                 &[AudioCueIntent {
+                    volume: 1.0,
+                    pitch: 1.0,
                     key: key(tick),
                     clip,
                     bus: AudioBusId::SFX,

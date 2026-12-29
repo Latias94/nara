@@ -1,0 +1,17 @@
+[package]
+name = "nara_net_web"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+repository.workspace = true
+description = "Browser WebTransport and WebSocket transport adapters for Nara."
+
+[features]
+default = []
+
+[dependencies]
+nara_net = { workspace = true, features = ["rooms"] }
+
+[target.'cfg(all(target_arch = "wasm32", target_os = "unknown"))'.dependencies]
+reelback-webtransport-web.workspace = true

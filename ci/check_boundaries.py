@@ -62,7 +62,13 @@ RENDER_3D_EXTENSIONS = (
     "nara_post_process_3d", "nara_vfx_3d", "nara_gi_3d", "nara_sprite_3d",
 )
 RENDER_3D_EXTENSIONS_PATTERN = "|".join(RENDER_3D_EXTENSIONS)
-STOCK_NET_BANS = re.compile(r"^(?:nara_net|reelback(?:-[a-z0-9-]+)?)$")
+STOCK_NET_BANS = re.compile(r"^(?:nara_net.*|reelback.*)$")
+STOCK_SPINE_BANS = re.compile(r"^(?:nara_spine2d|spine2d(?:-.*)?)$")
+SPINE_HOST_BANS = re.compile(
+    r"^(?:wgpu(?:-.*)?|winit|ron|fret(?:-.*)?|dockspace(?:-.*)?|nara_editor.*|"
+    r"nara_window|nara_render_2d|nara_render_3d|nara_render_core|nara_render_host|"
+    r"nara_post_process.*|nara_ui|nara_audio|nara_net.*|reelback.*)$"
+)
 NET_BROWSER_ONLY = r"^(?:web-sys|nara_net_web|reelback-webtransport-web)$"
 NET_HOST_PACKAGES = (
     r"^(?:wgpu(?:-.*)?|winit|fret(?:-.*)?|dockspace(?:-.*)?|nara_editor.*|"
@@ -356,12 +362,44 @@ def check_network_boundaries():
                 edges="normal,build,dev", required=required + (NET_CORE if features else ()),
             )
         wasm = target == WASM_TARGET
+        all_feature_bans = NET_HOST_PACKAGES + (f"|{NET_NATIVE_ONLY}|{NET_RUNTIME_PACKAGES}" if wasm else "")
         check_dependencies(
-            "nara_net", re.compile(NET_HOST_PACKAGES + (f"|{NET_NATIVE_ONLY}" if wasm else "")),
+            "nara_net", re.compile(all_feature_bans),
             "--all-features", *target, edges="normal,build,dev",
             required=(*NET_CORE, "nara_physics2d", "nara_physics3d", "reelback-trace", "reelback-relay",
-                      "reelback-simnet", "reelback-baryx", *(() if wasm else ("reelback-udp",))),
+                      "reelback-simnet", "reelback-baryx",
+                      *(() if wasm else ("reelback-udp", "reelback-ws", "reelback-webtransport-native"))),
         )
+        if "all" not in target:
+            ws_bans = NET_HOST_PACKAGES + (
+                f"|{NET_NATIVE_ONLY}|{NET_RUNTIME_PACKAGES}"
+                if wasm
+                else r"|^reelback-(?:udp|webtransport-native|webrtc|steam)$|^(?:wtransport|quinn|quinn-proto|quinn-udp)$"
+            )
+            check_dependencies(
+                "nara_net", re.compile(ws_bans),
+                "--no-default-features", "--features", "ws", *target,
+                required=(*NET_CORE, *(() if wasm else ("reelback-ws", "tokio", "tokio-tungstenite"))),
+            )
+            wt_bans = NET_HOST_PACKAGES + (
+                f"|{NET_NATIVE_ONLY}|{NET_RUNTIME_PACKAGES}"
+                if wasm
+                else r"|^reelback-(?:udp|ws|webrtc|steam)$|^(?:tokio-tungstenite|tungstenite)$"
+            )
+            check_dependencies(
+                "nara_net", re.compile(wt_bans),
+                "--no-default-features", "--features", "webtransport", *target,
+                required=(*NET_CORE, *(() if wasm else ("reelback-webtransport-native", "tokio", "wtransport", "quinn"))),
+            )
+            web_bans = (
+                f"{NET_NATIVE_ONLY}|{NET_RUNTIME_PACKAGES}"
+                if wasm
+                else f"{NET_BROWSER_ONLY}|{NET_NATIVE_ONLY}|{NET_RUNTIME_PACKAGES}"
+            )
+            check_dependencies(
+                "nara_net_web", re.compile(web_bans), *target,
+                required=("nara_net", *NET_CORE, *(("reelback-webtransport-web", "web-sys") if wasm else ())),
+            )
         for selection, expected, required in facade_configurations:
             options = ("--no-default-features", "--features", selection, *target)
             graph = resolved_features("-p", "nara", *options)
@@ -380,7 +418,7 @@ def check_network_boundaries():
         profiles = ("default", "headless") if "all" in target else ("default", *SHIPPING_PROFILES)
         for profile in profiles:
             flags = () if profile == "default" else ("--no-default-features", "--features", profile)
-            bans = STOCK_NET_BANS.pattern
+            bans = f"{STOCK_NET_BANS.pattern}|{STOCK_SPINE_BANS.pattern}"
             if profile == "headless":
                 bans += f"|{NET_HOST_PACKAGES}"
             check_dependencies("nara", re.compile(bans), *flags, *target)
@@ -392,6 +430,35 @@ def check_network_boundaries():
                 "nara", re.compile(NET_NATIVE_ONLY if target == WASM_TARGET else NET_BROWSER_ONLY),
                 "--no-default-features", "--features", f"{profile},net-rollback", *target,
                 required=("nara_net", *NET_CORE),
+            )
+            browser_bans = (
+                f"{NET_NATIVE_ONLY}|{NET_RUNTIME_PACKAGES}"
+                if target == WASM_TARGET
+                else f"{NET_BROWSER_ONLY}|{NET_NATIVE_ONLY}"
+            )
+            check_dependencies(
+                "nara", re.compile(browser_bans),
+                "--no-default-features", "--features", f"{profile},net-browser", *target,
+                required=(
+                    "nara_net", *NET_CORE,
+                    *(("nara_net_web", "reelback-webtransport-web", "web-sys") if target == WASM_TARGET else ()),
+                ),
+            )
+
+
+def check_spine2d_boundaries(root=Path(".")):
+    for crate_name in ("nara_spine2d", "nara_net_web"):
+        source = (root / "crates" / crate_name / "src/lib.rs").read_text(encoding="utf-8")
+        tokens = [token for token, _ in rust_tokens(source)]
+        if tokens[:8] != ["#", "!", "[", "forbid", "(", "unsafe_code", ")", "]"]:
+            raise SystemExit(f"{crate_name} requires unconditional #![forbid(unsafe_code)]")
+    for target in ((), WASM_TARGET):
+        for features in ("", "json", "binary", "json,binary"):
+            flags = ("--features", features) if features else ()
+            check_dependencies(
+                "nara_spine2d", SPINE_HOST_BANS,
+                "--no-default-features", *flags, *target,
+                required=("spine2d", "nara_render_data", "nara_app", "nara_ecs"),
             )
 
 
@@ -1196,7 +1263,7 @@ FLAT_PROFILE_BANS = "|".join(sorted(CRATES_3D | {
 WARN_REQUIRED_DEPTH = 7
 MAX_REQUIRED_DEPTH = 7
 WARN_FULL_DEPTH = 16
-MAX_FULL_DEPTH = 17
+MAX_FULL_DEPTH = 16
 
 
 def manifest_dependencies(manifest, inherited):
@@ -1346,10 +1413,13 @@ def check_tool_targets(root, packages):
 
 REGISTRY_SOURCE = "registry+https://github.com/rust-lang/crates.io-index"
 COMMON_PINS = {
-    "wgpu": "30.0.2", "verim": "0.4.1", "wasm-bindgen": "0.2.130",
-    "web-sys": "0.3.107", "js-sys": "0.3.107", "rtrb": "0.4.1",
+    "wgpu": "30.0.2", "verim": "0.4.1", "wasm-bindgen": "0.2.131",
+    "wasm-bindgen-futures": "0.4.81", "web-sys": "0.3.108", "js-sys": "0.3.108", "rtrb": "0.4.1",
 }
-REELBACK_PACKAGES = (*NET_CORE, "reelback-baryx", "reelback-relay", "reelback-simnet", "reelback-trace", "reelback-udp")
+REELBACK_PACKAGES = (
+    *NET_CORE, "reelback-baryx", "reelback-relay", "reelback-simnet", "reelback-trace",
+    "reelback-udp", "reelback-ws", "reelback-webtransport-native", "reelback-webtransport-web",
+)
 BARYX_PACKAGES = ("baryx-2d", "baryx-3d", "baryx-character", "baryx-core", "baryx-foundation",
                   "baryx-geom2d", "baryx-geom3d", "baryx-vhacd")
 
@@ -1361,12 +1431,17 @@ def check_registry_identities(path, entries):
         pins.update(dict.fromkeys(REELBACK_PACKAGES, "0.1.0"))
         pins.update(dict.fromkeys(BARYX_PACKAGES, "0.5.0"))
         pins["afterpose-baryx"] = "0.4.0"
+        pins["spine2d"] = "0.6.0"
     for entry in entries:
         name = entry["name"]
         if name.startswith("reelback"):
             if path != "Cargo.lock":
                 raise SystemExit(f"{path} resolves forbidden package {name}")
             pins[name] = "0.1.0"
+        elif name == "spine2d" or name.startswith("spine2d-"):
+            if path != "Cargo.lock":
+                raise SystemExit(f"{path} resolves forbidden package {name}")
+            pins[name] = "0.6.0"
         elif name.startswith("baryx-"):
             pins[name] = "0.5.0"
         elif name == "afterpose-baryx":
@@ -2519,11 +2594,11 @@ GAMEPLAY_BANS = re.compile(
     rf"{SHIPPING_ASSET_BANS.pattern}|{UI_PACKAGE_PATTERN}|{STOCK_NET_BANS.pattern}|"
     r"^(?:wgpu(?:-.*)?|winit|web-sys|nara_(?:window|render_.*|physics.*|world_.*|nav|ai|audio|ui|input|save|narrative))$"
 )
-# SHA-256 of sorted unique JSON tuples at 47b872210, independent of local path packages.
+# SHA-256 of sorted unique JSON tuples audited in Wave 120 Stage 0 (reelback-ws/wt, spine2d 0.6.0, tokio 1.55.1, wasm-bindgen 0.2.131).
 GAMEPLAY_LOCKS = {
-    "Cargo.lock": (740, "3b5bd89ec5ce7a23e88ac5cfd346f1c0032c7ace7e88106be067bb1c28c509fe"),
-    "reference-game/Cargo.lock": (527, "f74768b30a70f8a8d36a865415fb9da833af9c5ce93ef5942cdd6b4deddd88a7"),
-    "reference-game-3d/Cargo.lock": (549, "094917b3d7b3c6fa16cf8fc92c1cc6d59d598f2192562e5ab4f02797bd7b0779"),
+    "Cargo.lock": (796, "398442216ab5f4c1005d2fa2a530295a39fd3a4803006db5bc2a9774df9ef5a8"),
+    "reference-game/Cargo.lock": (527, "261ae7956f6d3611e93bc2209bd55e680b31daf13711996a228bfefd34058826"),
+    "reference-game-3d/Cargo.lock": (549, "30bf5d646e0551c3d29355cd7b390891715d2a1dec6879ac0233725ea6b63100"),
 }
 
 
@@ -2767,6 +2842,7 @@ def main(argv=None):
     check_asset_watch_boundaries()
     check_narrative_boundaries()
     check_network_boundaries()
+    check_spine2d_boundaries()
     check_tooling_boundaries()
     check_dev_session_profiles()
     check_navigation_boundaries()

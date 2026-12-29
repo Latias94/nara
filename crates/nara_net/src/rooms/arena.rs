@@ -38,7 +38,9 @@ impl<I> ArenaRosterPolicy<I> {
 
 pub struct ArenaDemux<D> {
     driver: D,
+    poll_cost: (usize, usize),
     control: Vec<InboundMessage>,
+    bulk: Vec<InboundMessage>,
     bound: BTreeSet<SessionId>,
     connected: BTreeSet<SessionId>,
     players: usize,
@@ -48,7 +50,9 @@ impl<D> ArenaDemux<D> {
     pub fn new(driver: D) -> Self {
         Self {
             driver,
+            poll_cost: (0, 0),
             control: vec![],
+            bulk: vec![],
             bound: Default::default(),
             connected: Default::default(),
             players: 0,
@@ -87,6 +91,15 @@ impl<D> ArenaDemux<D> {
         }
         rest.is_empty()
     }
+    fn retire(&mut self, session: SessionId) {
+        self.connected.remove(&session);
+        self.bound.remove(&session);
+        self.control.retain(|m| m.session != session);
+        self.bulk.retain(|m| m.session != session);
+    }
+    pub fn take_bulk(&mut self) -> Vec<InboundMessage> {
+        std::mem::take(&mut self.bulk)
+    }
     pub fn take_control(&mut self) -> Vec<InboundMessage> {
         std::mem::take(&mut self.control)
     }
@@ -100,6 +113,10 @@ impl<D: TransportDriver> TransportDriver for ArenaDemux<D> {
     ) -> PollOutcome {
         let mut events = vec![];
         let result = self.driver.poll(now, &mut events, budget);
+        self.poll_cost = (
+            events.len(),
+            events.iter().map(TransportEvent::budget_bytes).sum(),
+        );
         for e in events {
             match e {
                 TransportEvent::Connected { session, .. } => {
@@ -109,13 +126,12 @@ impl<D: TransportDriver> TransportDriver for ArenaDemux<D> {
                 TransportEvent::Message(ref m) if !self.connected.contains(&m.session) => {}
                 TransportEvent::Message(ref m)
                     if m.lane == Lane::UnreliableFast && !self.accepts(&m.payload) => {}
-                TransportEvent::Message(m) if m.lane != Lane::UnreliableFast => {
+                TransportEvent::Message(m) if m.lane == Lane::ReliableBulk => self.bulk.push(m),
+                TransportEvent::Message(m) if m.lane == Lane::ReliableOrdered => {
                     self.control.push(m)
                 }
                 TransportEvent::Disconnected { session, .. } => {
-                    self.connected.remove(&session);
-                    self.control.retain(|m| m.session != session);
-                    self.bound.remove(&session);
+                    self.retire(session);
                     out.push(e)
                 }
                 _ => out.push(e),
@@ -127,6 +143,7 @@ impl<D: TransportDriver> TransportDriver for ArenaDemux<D> {
         self.driver.try_send(s, m)
     }
     fn disconnect(&mut self, s: SessionId, r: DisconnectReason) {
+        self.retire(s);
         self.driver.disconnect(s, r)
     }
     fn payload_limits(&self, s: SessionId) -> Option<PayloadLimits> {
@@ -142,6 +159,9 @@ impl<D: TransportDriver> TransportDriver for ArenaDemux<D> {
         self.driver.flush(t)
     }
 }
+#[cfg(feature = "rollback")]
+#[path = "arena_control.rs"]
+mod control;
 #[cfg(feature = "rollback")]
 pub use prediction::*;
 #[cfg(feature = "rollback")]
@@ -190,6 +210,7 @@ mod prediction {
     pub struct ArenaPoll<E> {
         pub events: Vec<ArenaRoomEvent<E>>,
         pub control: Vec<InboundMessage>,
+        pub bulk: Vec<InboundMessage>,
         pub outcome: PollOutcome,
         pub committed: Option<CompletedTick>,
         pub total_replay_steps: u64,
@@ -207,6 +228,7 @@ mod prediction {
         sim: S,
         pub settlement: SettlementCoordinator,
         manifest: HostManifest,
+        pub(super) cached: Option<control::Checkpoint>,
         poisoned: bool,
         mtu: usize,
     }
@@ -274,6 +296,7 @@ mod prediction {
                 sim,
                 settlement,
                 manifest,
+                cached: None,
                 poisoned: false,
                 mtu,
             })
@@ -324,6 +347,7 @@ mod prediction {
             ArenaPoll {
                 events,
                 control: room.driver_mut().take_control(),
+                bulk: room.driver_mut().take_bulk(),
                 outcome,
                 committed: room.session().frontier().committed,
                 total_replay_steps: room.session().total_replay_steps(),
@@ -345,12 +369,21 @@ mod prediction {
             room.driver_mut().bound.insert(id);
             Ok(())
         }
+        pub(super) fn demux(&mut self) -> &mut ArenaDemux<D> {
+            self.room.as_mut().expect("open until drop").driver_mut()
+        }
+        pub fn disconnect(&mut self, id: SessionId, reason: DisconnectReason) {
+            self.demux().disconnect(id, reason)
+        }
+        pub fn flush(&mut self, now: Timestamp) {
+            self.demux().flush(now)
+        }
         pub fn send_control(
             &mut self,
             id: SessionId,
             m: OutboundMessage,
         ) -> Result<(), RejectedMessage> {
-            if m.lane == Lane::UnreliableFast {
+            if m.lane != Lane::ReliableOrdered {
                 return Err(RejectedMessage {
                     message: m,
                     error: SendError::UnsupportedLane,
@@ -521,6 +554,7 @@ mod prediction {
                 self.poisoned = true;
                 return Err(NetError::PortableCheckpoint("wrong anchor frame".into()));
             }
+            self.cached = None;
             self.sim.clear_input_conflict();
             self.settlement.install_watermark(policy.delivered_through);
             Ok(frame)

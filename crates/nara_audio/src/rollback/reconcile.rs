@@ -1,4 +1,5 @@
 use super::{AudioRollbackError as Error, *};
+use crate::mixer::{MAX_PITCH, MIN_PITCH};
 use crate::{AudioClip, AudioMixer, AudioRollbackSnapshot, OneShot, OneShotOptions};
 use nara_app::{CuePresenter, CueReconcileAction as Action};
 use nara_asset::Assets;
@@ -15,6 +16,26 @@ impl AudioRollbackReconciler {
             .begin_replay_batch(first, last, restore_generation)?)
     }
     pub fn record_tick_cues(&mut self, tick: u64, cues: &[AudioCueIntent]) -> Result<(), Error> {
+        // Normalize before comparison and staging, including deferred confirmed cues.
+        // Never let a bad parameter invalidate a batch after earlier voices started.
+        if cues.len() > 256
+            || cues
+                .iter()
+                .any(|c| !c.volume.is_finite() || !c.pitch.is_finite())
+        {
+            self.discard_replay_batch();
+            return Err(Error::InvalidBatch);
+        }
+        if cues.iter().any(|c| {
+            !(0.0..=2.0).contains(&c.volume) || !(MIN_PITCH..=MAX_PITCH).contains(&c.pitch)
+        }) {
+            let mut normalized = cues.to_vec();
+            for cue in &mut normalized {
+                cue.volume = cue.volume.clamp(0.0, 2.0);
+                cue.pitch = cue.pitch.clamp(MIN_PITCH, MAX_PITCH);
+            }
+            return Ok(self.core.record_tick_cues(tick, &normalized)?);
+        }
         Ok(self.core.record_tick_cues(tick, cues)?)
     }
     pub fn finish_replay_batch(
@@ -82,6 +103,8 @@ impl CuePresenter<AudioCueIntent, OneShot> for AudioPresenter<'_> {
             clip,
             OneShotOptions::default()
                 .with_bus(intent.bus.clone())
+                .with_volume(intent.volume)
+                .with_pitch(intent.pitch)
                 .with_priority(intent.priority),
         )?;
         let receipt = self
@@ -180,6 +203,8 @@ fn duplicate_receipts_count_only_rendered_starts_for_the_same_payload() {
     let clip = nara_asset::allocate_anonymous_handle().unwrap();
     clips.insert(clip, AudioClip::from_mono_f32(48000, &[0.1; 500]).unwrap());
     let cue = AudioCueIntent {
+        volume: 1.0,
+        pitch: 1.0,
         key: AudioCueKey {
             sim_tick: 2,
             source: AudioSourceId(1),

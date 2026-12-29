@@ -22,7 +22,28 @@ pub struct AudioCueIntent {
     pub key: AudioCueKey,
     pub clip: Handle<AudioClip>,
     pub bus: AudioBusId,
+    /// Linear gain, clamped to 0..=2 at the replay boundary.
+    pub volume: f32,
+    /// Playback ratio, clamped to 0.25..=4 at the replay boundary.
+    pub pitch: f32,
     pub priority: u8,
     pub policy: AudioConfirmationPolicy,
     pub payload_fingerprint: u64,
+}
+
+impl AudioCueIntent {
+    /// A unity-gain, normal-speed SFX cue with explicit confirmation policy.
+    #[must_use]
+    pub fn new(key: AudioCueKey, clip: Handle<AudioClip>, policy: AudioConfirmationPolicy) -> Self {
+        Self {
+            key,
+            clip,
+            bus: AudioBusId::SFX,
+            volume: 1.0,
+            pitch: 1.0,
+            priority: 0,
+            policy,
+            payload_fingerprint: 0,
+        }
+    }
 }

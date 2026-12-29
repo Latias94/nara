@@ -6,7 +6,7 @@ use reelback_udp::{ReliableLaneConfig, UdpClientCore, UdpPeerAddr, UdpServerCore
 const HOST: UdpPeerAddr = UdpPeerAddr::Virtual(1000);
 const START: Timestamp = Timestamp::ZERO;
 const RETRY: Timestamp = Timestamp::from_millis(200);
-type Server = UdpEndpoint<UdpServerCore<fn(&[u8]) -> Result<PeerId, u16>>>;
+type Server = FramedEndpoint<UdpServerCore<fn(&[u8]) -> Result<PeerId, u16>>>;
 
 fn config() -> UdpConfig {
     UdpConfig {
@@ -44,7 +44,7 @@ fn poll(driver: &mut impl TransportDriver, now: Timestamp) -> Vec<TransportEvent
 struct Peer {
     addr: UdpPeerAddr,
     remote: SessionId,
-    client: UdpEndpoint<UdpClientCore>,
+    client: FramedEndpoint<UdpClientCore>,
 }
 
 impl Peer {
@@ -57,7 +57,7 @@ impl Peer {
         let addr = UdpPeerAddr::Virtual(u64::from(id));
         let core = UdpClientCore::try_new(HOST, UdpPsk::new([4; 32]), [id; 24], vec![id], cfg, now)
             .unwrap();
-        let mut client = UdpEndpoint::wrap(core, Default::default());
+        let mut client = FramedEndpoint::wrap(core, Default::default());
         // Hello, cookie response, and key confirmation each take one round trip.
         for _ in 0..3 {
             let packet = client.driver.pop_outbound().unwrap();

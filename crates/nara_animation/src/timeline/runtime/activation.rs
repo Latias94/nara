@@ -113,6 +113,14 @@ impl ActiveTarget {
 }
 
 impl Activations {
+    pub(super) fn owner(&self, world: &World, target: Entity) -> Option<Entity> {
+        self.0
+            .get(&target)?
+            .owners
+            .keys()
+            .copied()
+            .max_by_key(|&e| crate::animation_order(world, e))
+    }
     pub(super) fn apply(
         &mut self,
         world: &mut World,

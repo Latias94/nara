@@ -159,7 +159,10 @@ impl TimelineTrack {
 #[cfg(feature = "runtime")]
 impl TimelineTrack {
     pub(super) fn marker_message_bytes(&self, index: usize) -> usize {
-        use super::runtime::{TimelineAudioCueEvent, TimelineCameraCutEvent, TimelineSignalEvent};
+        // Logical envelopes include identity and payload fields. Charge heap text separately.
+        const SIGNAL: usize = 128;
+        const AUDIO: usize = 160;
+        const CAMERA: usize = 112;
 
         let target_bytes = |target: &TimelineTarget| match target {
             TimelineTarget::Named(name) => name.len(),
@@ -168,18 +171,16 @@ impl TimelineTrack {
         match self {
             Self::Signal { name, markers } => {
                 let marker = &markers[index];
-                size_of::<TimelineSignalEvent>()
+                SIGNAL
                     + name.len()
                     + marker.name.len()
                     + marker.payload.as_ref().map_or(0, String::len)
             }
             Self::AudioCue { markers } => {
                 let marker = &markers[index];
-                size_of::<TimelineAudioCueEvent>() + marker.bus.len() + target_bytes(&marker.target)
+                AUDIO + marker.bus.len() + target_bytes(&marker.target)
             }
-            Self::CameraCut { markers } => {
-                size_of::<TimelineCameraCutEvent>() + target_bytes(&markers[index].camera)
-            }
+            Self::CameraCut { markers } => CAMERA + target_bytes(&markers[index].camera),
             _ => 0,
         }
     }

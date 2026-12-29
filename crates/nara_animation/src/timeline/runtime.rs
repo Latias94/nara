@@ -30,7 +30,19 @@ use super::{
 
 mod activation;
 mod clock;
+mod fixed;
+mod output;
 mod pose;
+pub use fixed::{FixedTimelineCursor, TimelineSeek};
+use output::assets;
+pub use output::{
+    StrictTimelinePlugin, TimelineOccurrence, TimelineOutput, TimelineOutputs,
+    timeline_activation_owner,
+};
+use std::time::Duration;
+
+const ACTIVATION_BYTES: usize = 96;
+const FINISHED_BYTES: usize = 64;
 
 use activation::{Activation, ActivationDisables, Activations};
 use clock::{ClockStep, Crossing, CrossingKind, Cursor, active_at};
@@ -142,6 +154,16 @@ pub enum TimelineLoopMode {
 pub enum TimelinePlaybackError {
     #[error("timeline time and speed must be finite")]
     NonFiniteClock,
+    #[error("fixed timeline clock or playback rate exceeds the supported integer range")]
+    FixedClockOverflow,
+    #[error("timeline duration collapses on the fixed clock")]
+    CollapsedDuration,
+    #[error("track {track} has collapsed fixed property keys or activation boundaries")]
+    CollapsedTrack { track: usize },
+    #[error("strict timeline playback requires an EntityIdentity")]
+    MissingIdentity,
+    #[error("timeline is absent from the strict catalog")]
+    MissingTimeline,
     #[error("timeline target {0:?} is unresolved")]
     MissingTarget(TimelineTarget),
     #[error("the timeline step crosses too many events to publish in one update")]
@@ -177,6 +199,11 @@ pub struct TimelinePlayer {
     pub speed: f32,
     pub loop_mode: TimelineLoopMode,
     pub clock: SimClock,
+    /// Stable spawn generation of this source, supplied by the host.
+    pub incarnation: u32,
+    fixed: Option<FixedTimelineCursor>,
+    rate: Option<(i32, u32)>,
+    ordinals: BTreeMap<(u32, u32), u64>,
     cursor: Option<Cursor>,
     seek: Option<Seek>,
     revision: Option<(Handle<TimelineAsset>, AssetSlotRevision)>,
@@ -195,6 +222,10 @@ impl TimelinePlayer {
             speed: 1.0,
             loop_mode: TimelineLoopMode::Once,
             clock: SimClock::Virtual,
+            incarnation: 0,
+            fixed: None,
+            rate: None,
+            ordinals: BTreeMap::new(),
             cursor: None,
             seek: None,
             revision: None,
@@ -217,6 +248,7 @@ impl TimelinePlayer {
         self.state = TimelinePlaybackState::Stopped;
         self.time_secs = 0.0;
         self.cursor = None;
+        self.fixed = None;
         self.seek = None;
         self.revision = None;
         self.error = None;
@@ -336,47 +368,18 @@ impl Plugin for TimelinePlugin {
     }
 
     fn build(&self, app: &mut App) -> Result<(), PluginError> {
-        app.register_fixed_checkpoint::<TimelinePlayer>()?;
+        install_fixed(app)?;
         crate::events::register::<TimelineSignalEvent>(app)?;
         crate::events::register::<TimelineAudioCueEvent>(app)?;
         crate::events::register::<TimelineCameraCutEvent>(app)?;
         crate::events::register::<TimelineActivationEvent>(app)?;
         crate::events::register::<TimelineFinished>(app)?;
         app.register_asset_loader(TimelineLoader)?
-            .init_resource::<TimelineRuntime>()?
-            .init_resource::<DiscardedPlayers>()?
-            .init_resource::<ActivationDisables>()?
-            .add_observer(ActivationDisables::inserted)?
-            .add_observer(ActivationDisables::removed)?
-            .configure_sets(
-                CoreStage::FixedUpdate,
-                (
-                    TimelineUpdateSet::Prepare
-                        .in_set(SpatialFixedSet::TimelinePrepare)
-                        .in_set(FixedSimSet::AnimationSample)
-                        .after(AnimationHydrationSet)
-                        .before(AnimationSet::Fixed),
-                    TimelineUpdateSet::Commit
-                        .in_set(SpatialFixedSet::TimelineCommit)
-                        .in_set(FixedSimSet::AnimationSample)
-                        .after(AnimationSet::Fixed),
-                ),
-            )?
             .configure_sets(
                 CoreStage::Update,
                 (
                     TimelineUpdateSet::Prepare.before(AnimationSet::Frame),
                     TimelineUpdateSet::Commit.after(AnimationSet::Frame),
-                ),
-            )?
-            .add_systems(
-                CoreStage::FixedUpdate,
-                (
-                    prepare_fixed.in_set(TimelineUpdateSet::Prepare),
-                    commit.in_set(TimelineUpdateSet::Commit),
-                    clean_up
-                        .in_set(SpatialFixedSet::TimelineCleanup)
-                        .in_set(FixedUpdateSet::Finalize),
                 ),
             )?
             .add_systems(
@@ -392,6 +395,40 @@ impl Plugin for TimelinePlugin {
             )?;
         Ok(())
     }
+}
+
+fn install_fixed(app: &mut App) -> Result<(), PluginError> {
+    app.register_fixed_checkpoint_for_plugin::<TimelinePlayer>(TIMELINE_PLUGIN_ID)?
+        .init_resource::<TimelineRuntime>()?
+        .init_resource::<DiscardedPlayers>()?
+        .init_resource::<ActivationDisables>()?
+        .add_observer(ActivationDisables::inserted)?
+        .add_observer(ActivationDisables::removed)?
+        .configure_sets(
+            CoreStage::FixedUpdate,
+            (
+                TimelineUpdateSet::Prepare
+                    .in_set(SpatialFixedSet::TimelinePrepare)
+                    .in_set(FixedSimSet::AnimationSample)
+                    .after(AnimationHydrationSet)
+                    .before(AnimationSet::Fixed),
+                TimelineUpdateSet::Commit
+                    .in_set(SpatialFixedSet::TimelineCommit)
+                    .in_set(FixedSimSet::AnimationSample)
+                    .after(AnimationSet::Fixed),
+            ),
+        )?
+        .add_systems(
+            CoreStage::FixedUpdate,
+            (
+                prepare_fixed.in_set(TimelineUpdateSet::Prepare),
+                commit.in_set(TimelineUpdateSet::Commit),
+                clean_up
+                    .in_set(SpatialFixedSet::TimelineCleanup)
+                    .in_set(FixedUpdateSet::Finalize),
+            ),
+        )?;
+    Ok(())
 }
 
 #[derive(Default, Resource, Clone)]
@@ -443,6 +480,7 @@ struct Controls {
     speed: f32,
     loop_mode: TimelineLoopMode,
     clock: SimClock,
+    incarnation: u32,
 }
 
 impl From<&TimelinePlayer> for Controls {
@@ -454,11 +492,13 @@ impl From<&TimelinePlayer> for Controls {
             speed: player.speed,
             loop_mode: player.loop_mode,
             clock: player.clock,
+            incarnation: player.incarnation,
         }
     }
 }
 
 struct PendingStep {
+    source: Option<EntityUuid>,
     entity: Entity,
     controls: Controls,
     asset: TimelineAsset,
@@ -472,10 +512,14 @@ impl PendingStep {
         world: &World,
         entity: Entity,
         player: &TimelinePlayer,
-        delta: f64,
+        delta: Duration,
     ) -> Result<Option<Self>, TimelinePlaybackError> {
-        let assets = world.resource::<Assets<TimelineAsset>>();
+        let assets = assets(world);
+        let strict = world.contains_resource::<TimelineOutputs>();
         let Some(asset) = assets.get(player.timeline) else {
+            if strict {
+                return Err(TimelinePlaybackError::MissingTimeline);
+            }
             return Ok(None);
         };
         let revision = assets.slot_revision(player.timeline);
@@ -502,6 +546,34 @@ impl PendingStep {
             || seek.is_some_and(|seek| !seek.time.is_finite())
         {
             return Err(TimelinePlaybackError::NonFiniteClock);
+        }
+        if player.clock == SimClock::Fixed {
+            let source = if strict {
+                Some(
+                    world
+                        .get::<nara_scene_data::EntityIdentity>(entity)
+                        .ok_or(TimelinePlaybackError::MissingIdentity)?
+                        .0,
+                )
+            } else {
+                None
+            };
+            let (step, initial_activation) = fixed::plan(
+                player,
+                asset,
+                delta,
+                seek,
+                player.revision == Some((player.timeline, revision)),
+            )?;
+            return Ok(Some(Self {
+                source,
+                entity,
+                controls: player.into(),
+                asset: asset.clone(),
+                revision,
+                step,
+                initial_activation,
+            }));
         }
         let mut cursor = player.cursor.unwrap_or_else(|| {
             Cursor::new(if seek.is_some() {
@@ -533,10 +605,11 @@ impl PendingStep {
                 &asset.events,
                 duration,
                 player.loop_mode,
-                delta * f64::from(player.speed),
+                delta.as_secs_f64() * f64::from(player.speed),
             )?;
         }
         Ok(Some(Self {
+            source: None,
             entity,
             controls: player.into(),
             asset: asset.clone(),
@@ -547,7 +620,7 @@ impl PendingStep {
     }
 
     fn is_current(&self, world: &World) -> bool {
-        let assets = world.resource::<Assets<TimelineAsset>>();
+        let assets = assets(world);
         world
             .get::<TimelinePlayer>(self.entity)
             .is_some_and(|player| player.sampling && Controls::from(player) == self.controls)
@@ -568,8 +641,7 @@ impl PendingStep {
                 .count()
         });
         let available = available.checked_sub(
-            initial * size_of::<TimelineActivationEvent>()
-                + usize::from(self.step.finished) * size_of::<TimelineFinished>(),
+            initial * ACTIVATION_BYTES + usize::from(self.step.finished) * FINISHED_BYTES,
         )?;
         self.step
             .crossings
@@ -579,7 +651,7 @@ impl PendingStep {
                     CrossingKind::Marker(index) => {
                         self.asset.tracks()[crossing.track].marker_message_bytes(index)
                     }
-                    CrossingKind::Activation(_) => size_of::<TimelineActivationEvent>(),
+                    CrossingKind::Activation(_) => ACTIVATION_BYTES,
                 };
                 remaining.checked_sub(bytes)
             })
@@ -596,7 +668,8 @@ impl FromWorld for Players {
 
 fn prepare_fixed(world: &mut World, mut query: Local<Players>, scratch: Local<Vec<Entity>>) {
     let time = world.resource::<FixedTime>();
-    let (tick, delta) = (time.tick(), time.delta().as_secs_f64());
+    let (tick, delta) = (time.tick(), time.delta());
+    output::reset(world);
     world
         .resource_mut::<TimelineRuntime>()
         .fixed_messages
@@ -607,9 +680,9 @@ fn prepare_fixed(world: &mut World, mut query: Local<Players>, scratch: Local<Ve
 }
 
 fn prepare_frame(world: &mut World, mut query: Local<Players>, scratch: Local<Vec<Entity>>) {
-    let virtual_delta = world.resource::<VirtualTime>().delta.as_secs_f64();
+    let virtual_delta = world.resource::<VirtualTime>().delta;
     let real = world.resource::<RealTime>();
-    let (frame, real_delta) = (real.frame, real.delta.as_secs_f64());
+    let (frame, real_delta) = (real.frame, real.delta);
     world
         .resource_mut::<TimelineRuntime>()
         .frame_messages
@@ -626,7 +699,7 @@ fn prepare(
     query: &mut QueryState<Entity, With<TimelinePlayer>>,
     mut scratch: Local<Vec<Entity>>,
     fixed: bool,
-    delta: impl Fn(SimClock) -> Option<f64>,
+    delta: impl Fn(SimClock) -> Option<Duration>,
 ) {
     clean_up(world);
     scratch.clear();
@@ -731,7 +804,7 @@ fn commit(world: &mut World) {
                                     world,
                                     sample.entity,
                                     &sample.asset,
-                                    sample.step.cursor.time,
+                                    &sample.step,
                                     |world| sample.is_current(world),
                                 )
                             },
@@ -749,6 +822,7 @@ fn commit(world: &mut World) {
                 player.error = Some(error);
                 continue;
             }
+            player.fixed = sample.step.fixed;
             player.cursor = Some(sample.step.cursor);
             player.time_secs = sample.step.cursor.time as f32;
             player.seek = None;
@@ -792,10 +866,7 @@ fn clean_up(world: &mut World) {
             });
             if playing.is_some_and(|player| {
                 player.timeline == entry.timeline
-                    && world
-                        .resource::<Assets<TimelineAsset>>()
-                        .get(player.timeline)
-                        .is_some()
+                    && assets(world).get(player.timeline).is_some()
                     && !ActivationDisables::suspends(world, entity)
             }) && !discarded.contains(&entity)
             {
@@ -837,13 +908,16 @@ impl PendingStep {
                 if let Some(start) = self.initial_activation {
                     let active = active_at(intervals, start);
                     if active == world.get::<Disabled>(target).is_some() {
-                        self.emit_activation(world, track, target, start, active);
+                        self.emit_activation(world, track, u32::MAX, target, start, active);
                     }
                 }
                 desired.insert(
                     target,
                     Activation {
-                        active: active_at(intervals, time),
+                        active: self
+                            .step
+                            .fixed
+                            .map_or_else(|| active_at(intervals, time), |c| c.active(intervals)),
                         restore: *restore_on_stop,
                     },
                 );
@@ -854,14 +928,15 @@ impl PendingStep {
             self.emit_crossing(world, crossing);
         }
         if self.step.finished {
-            crate::events::emit(
+            self.emit(
                 world,
-                self.controls.clock,
-                TimelineFinished {
+                u32::MAX,
+                0,
+                TimelineOutput::Finished(TimelineFinished {
                     entity: self.entity,
                     timeline: self.controls.timeline,
                     time_secs: time,
-                },
+                }),
             );
         }
     }
@@ -870,21 +945,23 @@ impl PendingStep {
         &self,
         world: &mut World,
         track: usize,
+        marker_index: u32,
         target: Entity,
         time_secs: f64,
         active: bool,
     ) {
-        crate::events::emit(
+        self.emit(
             world,
-            self.controls.clock,
-            TimelineActivationEvent {
+            track as u32,
+            marker_index,
+            TimelineOutput::Activation(TimelineActivationEvent {
                 entity: self.entity,
                 timeline: self.controls.timeline,
                 track,
                 target,
                 time_secs,
                 active,
-            },
+            }),
         );
     }
 
@@ -893,49 +970,59 @@ impl PendingStep {
         let timeline = self.controls.timeline;
         match (&self.asset.tracks()[crossing.track], crossing.kind) {
             (TimelineTrack::Signal { name, markers }, CrossingKind::Marker(index)) => {
-                crate::events::emit(
+                self.emit(
                     world,
-                    self.controls.clock,
-                    TimelineSignalEvent {
+                    crossing.track as u32,
+                    crossing.marker_index,
+                    TimelineOutput::Signal(TimelineSignalEvent {
                         entity,
                         timeline,
                         track: name.clone(),
                         marker: markers[index].clone(),
-                    },
+                    }),
                 );
             }
             (TimelineTrack::AudioCue { markers }, CrossingKind::Marker(index)) => {
                 let marker = markers[index].clone();
                 let target = resolve_target(world, entity, &marker.target);
-                crate::events::emit(
+                self.emit(
                     world,
-                    self.controls.clock,
-                    TimelineAudioCueEvent {
+                    crossing.track as u32,
+                    crossing.marker_index,
+                    TimelineOutput::AudioCue(TimelineAudioCueEvent {
                         entity,
                         timeline,
                         target,
                         marker,
-                    },
+                    }),
                 );
             }
             (TimelineTrack::CameraCut { markers }, CrossingKind::Marker(index)) => {
                 let marker = markers[index].clone();
                 let camera = resolve_target(world, entity, &marker.camera);
-                crate::events::emit(
+                self.emit(
                     world,
-                    self.controls.clock,
-                    TimelineCameraCutEvent {
+                    crossing.track as u32,
+                    crossing.marker_index,
+                    TimelineOutput::CameraCut(TimelineCameraCutEvent {
                         entity,
                         timeline,
                         camera,
                         marker,
                         clock: self.controls.clock,
-                    },
+                    }),
                 );
             }
             (TimelineTrack::Activation { target, .. }, CrossingKind::Activation(active)) => {
                 if let Some(target) = resolve_target(world, entity, target) {
-                    self.emit_activation(world, crossing.track, target, crossing.time, active);
+                    self.emit_activation(
+                        world,
+                        crossing.track,
+                        crossing.marker_index,
+                        target,
+                        crossing.time,
+                        active,
+                    );
                 }
             }
             _ => {}
@@ -955,6 +1042,10 @@ impl nara_app::FixedCheckpoint for TimelinePlayer {
             && self.loop_mode == saved.loop_mode
             && self.sampling == saved.sampling
             && self.revision == saved.revision
+            && self.fixed == saved.fixed
+            && self.rate == saved.rate
+            && self.incarnation == saved.incarnation
+            && self.ordinals == saved.ordinals
             && self.cursor == saved.cursor
             && self.seek.map(seek) == saved.seek.map(seek)
             && self.error.as_ref().map(ToString::to_string)
@@ -967,7 +1058,7 @@ impl nara_app::FixedCheckpoint for TimelinePlayer {
         if let Some(b) = w.get::<TimelineBindings>(e) {
             out.extend(b.entities.values().chain(b.named.values()).copied());
         }
-        if let Some(asset) = w.resource::<Assets<TimelineAsset>>().get(self.timeline) {
+        if let Some(asset) = assets(w).get(self.timeline) {
             for track in asset.tracks() {
                 if let TimelineTrack::Activation { target, .. }
                 | TimelineTrack::Property { target, .. } = track
@@ -980,14 +1071,23 @@ impl nara_app::FixedCheckpoint for TimelinePlayer {
     }
     fn encode(&self, w: &World, e: Entity, out: &mut nara_app::FixedBytes<'_>) {
         crate::checkpoint::asset(w, self.timeline, out);
-        out.option(
-            w.resource::<Assets<TimelineAsset>>().get(self.timeline),
-            |o, a| {
-                o.cached_asset_bytes(crate::checkpoint::key(w, self.timeline), |o| {
-                    o.encoded_bytes(a.encode_cooked());
-                })
-            },
-        );
+        out.option(assets(w).get(self.timeline), |o, a| {
+            o.cached_asset_bytes(crate::checkpoint::key(w, self.timeline), |o| {
+                o.encoded_bytes(a.encode_cooked());
+            })
+        });
+        out.u64(self.incarnation.into());
+        out.option(self.fixed, |o, c| c.encode(o));
+        out.option(self.rate, |o, (n, d)| {
+            o.u64(n as u64);
+            o.u64(d.into());
+        });
+        out.len_prefix(self.ordinals.len());
+        for (&(track, marker), &next) in &self.ordinals {
+            out.u64(track.into());
+            out.u64(marker.into());
+            out.u64(next);
+        }
         out.tag(self.state as u8);
         out.f32(self.time_secs);
         out.f32(self.speed);
@@ -1020,9 +1120,13 @@ impl nara_app::FixedCheckpoint for TimelinePlayer {
             .activations
             .encode(w, e, out);
     }
+    fn encode_shared(w: &World, out: &mut nara_app::FixedBytes<'_>) {
+        out.option(w.get_resource::<TimelineOutputs>(), |o, v| v.encode(o));
+    }
     fn capture_related_restore(w: &World, owners: &[Entity]) -> nara_app::FixedComponentRestore {
         use nara_app::FixedRestorePhase;
 
+        let outputs = w.get_resource::<TimelineOutputs>().cloned();
         let bindings = crate::checkpoint::save_components::<TimelineBindings>(w, owners);
         let runtime = w.resource::<TimelineRuntime>();
         let mut fixed: BTreeSet<_> = owners.iter().copied().collect();
@@ -1055,6 +1159,10 @@ impl nara_app::FixedCheckpoint for TimelinePlayer {
             }
             if phase != FixedRestorePhase::Write {
                 return Ok(());
+            }
+            if let Some(outputs) = &outputs {
+                output::reset(world);
+                world.insert_resource(outputs.clone());
             }
             world.resource_scope(|world, mut runtime: Mut<TimelineRuntime>| {
                 // Pose bindings are transient. Only rebuild fixed players.

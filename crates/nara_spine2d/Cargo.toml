@@ -1,0 +1,23 @@
+[package]
+name = "nara_spine2d"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+repository.workspace = true
+description = "Optional pure-Rust Spine 4.3 runtime bridge for Nara's 2D renderer."
+
+[features]
+default = []
+json = ["spine2d/json"]
+binary = ["spine2d/binary"]
+
+[dependencies]
+nara_app.workspace = true
+nara_asset = { workspace = true, features = ["runtime"] }
+nara_core.workspace = true
+nara_ecs.workspace = true
+nara_render_data.workspace = true
+nara_scene_data.workspace = true
+spine2d.workspace = true
+thiserror.workspace = true

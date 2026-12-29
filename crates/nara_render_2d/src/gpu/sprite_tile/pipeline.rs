@@ -43,6 +43,9 @@ pub(super) enum Projection {
     Trail,
     Mesh,
     SkinnedMesh,
+    // Included in both logical and physical pipeline keys. Dynamic draws
+    // always shade to PMA, independent of their input texture encoding.
+    Dynamic(nara_render_data::DynamicBlend2d),
     Particles,
     MultiMesh,
     TileUniform,
@@ -371,6 +374,7 @@ pub(super) struct Pipelines {
     skin_vertex: [Option<wgpu::ShaderModule>; 2],
     particle_shader: Option<wgpu::ShaderModule>,
     multi_mesh_vertex: [Option<wgpu::ShaderModule>; 2],
+    dynamic_shader: [Option<wgpu::ShaderModule>; 5],
     stock_shader: Option<wgpu::ShaderModule>,
     normal_shader: [Option<wgpu::ShaderModule>; 2],
     mesh_normal_shader: [Option<wgpu::ShaderModule>; 2],
@@ -608,7 +612,19 @@ impl Pipelines {
         let (color, coverage) = draw.targets();
         let raster = draw.lighting_tier == LightingTier::Raster;
         let tier = usize::from(raster);
-        let shader = if draw.projection == Projection::Particles {
+        let shader = if matches!(draw.projection, Projection::Dynamic(_)) {
+            validation::validate_dynamic(&device.limits())?;
+            let (index, source): (usize, fn() -> &'static str) =
+                match (draw.normal_mapped, draw.flat_lit, raster) {
+                    (true, _, true) => (0, builtin::DYNAMIC_NORMAL_RASTER),
+                    (true, _, false) => (1, builtin::DYNAMIC_NORMAL),
+                    (_, true, true) => (2, builtin::DYNAMIC_FORWARD_RASTER),
+                    (_, true, false) => (3, builtin::DYNAMIC_FORWARD),
+                    _ => (4, builtin::DYNAMIC_FLAT),
+                };
+            self.dynamic_shader[index]
+                .get_or_insert_with(|| create_shader(device, "nara_dynamic_mesh2d", source()))
+        } else if draw.projection == Projection::Particles {
             self.particle_shader.get_or_insert_with(|| {
                 create_shader(device, "nara_gpu_particles_2d_draw", GPU_PARTICLES_2D())
             })
@@ -746,7 +762,7 @@ impl Pipelines {
         };
         // Each native scene selects one tile vertex module for its device.
         let vertex = match projection {
-            Projection::Clip | Projection::Particles => None,
+            Projection::Dynamic(_) | Projection::Clip | Projection::Particles => None,
             Projection::Trail => Some(&*self.trail_vertex.get_or_insert_with(|| {
                 create_shader(device, "nara_trail_vertex", TRAIL_VERTEX_2D())
             })),
@@ -955,7 +971,8 @@ fn create_pipeline(
 ) -> wgpu::RenderPipeline {
     let mask = (key.alpha == PipelineAlpha::Mask).then_some(("nara_alpha_masked", 1.0));
     let surface_premultiplied = key.lighting_tier != LightingTier::Unlit
-        && (key.premultiplied_texture
+        && (matches!(key.projection, Projection::Dynamic(_))
+            || key.premultiplied_texture
             || key.alpha == PipelineAlpha::Blend(nara_asset::BlendMode::Premultiplied))
         && key.alpha.is_blended();
     let mut constants = [("", 0.0); 3];
@@ -987,6 +1004,7 @@ fn create_pipeline(
             mesh = [vertex, transform, cutoff];
             &mesh
         }
+        Projection::Dynamic(_) => &super::meshes::dynamic::LAYOUTS,
         Projection::Particles => &[],
         Projection::MultiMesh => {
             let [transform, tint, attributes] = MULTI_MESH_VERTEX_BUFFERS;
@@ -1017,6 +1035,7 @@ fn create_pipeline(
                     Projection::Clip | Projection::Trail => "vs_main",
                     Projection::TileImmediate | Projection::TileUniform => "vs_tile",
                     Projection::MultiMesh => "vs_multi_mesh",
+                    Projection::Dynamic(_) => "vs_dynamic",
                     Projection::Particles => "vs_particle",
                 }),
                 compilation_options: Default::default(),
@@ -1044,7 +1063,7 @@ fn create_pipeline(
                 },
                 targets: &[Some(wgpu::ColorTargetState {
                     format: key.target.format,
-                    blend: blend_state(key.alpha, key.target, key.premultiplied_texture),
+                    blend: key.blend(),
                     write_mask: wgpu::ColorWrites::ALL,
                 })],
             }),
@@ -1052,6 +1071,25 @@ fn create_pipeline(
             cache,
         },
     )
+}
+
+impl PipelineKey {
+    fn blend(self) -> Option<wgpu::BlendState> {
+        use nara_render_data::DynamicBlend2d;
+        use wgpu::BlendFactor;
+        let Projection::Dynamic(mode) = self.projection else {
+            return blend_state(self.alpha, self.target, self.premultiplied_texture);
+        };
+        let mut state = blend_state(self.alpha, self.target, true)?;
+        // The alpha channel always tracks source-over coverage, including the
+        // separate coverage replay used by additive composited lighting.
+        match mode {
+            DynamicBlend2d::Normal | DynamicBlend2d::Additive => {}
+            DynamicBlend2d::Multiply => state.color.src_factor = BlendFactor::Dst,
+            DynamicBlend2d::Screen => state.color.dst_factor = BlendFactor::OneMinusSrc,
+        }
+        Some(state)
+    }
 }
 
 fn blend_state(
@@ -1340,6 +1378,7 @@ fn webgpu_core_sprite_tile_mesh_skin_back_buffer_and_particle_layouts() {
             &[&main, &[], &view, &normal],
             tier,
         );
+        check_lighting_layout("dynamic mesh", &[&main, &[], &[], &normal], tier);
         check_lighting_layout("mesh", &[&main, &[], &[], &normal], tier);
         check_lighting_layout(
             "skinned mesh",
