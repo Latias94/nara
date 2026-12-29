@@ -175,3 +175,129 @@ fn ddgi_hardware_rt_captures_offscreen_emissive_wall_behind_camera() {
     let removed = floor_rgb(&fallback(&mut scene));
     assert!(removed.x < red.x - 40., "stale RT history {removed:?}");
 }
+
+#[test]
+#[ignore = "requires native GPU with EXPERIMENTAL_RAY_QUERY"]
+fn sscs_hardware_rt_casts_offscreen_contact_shadow() {
+    use super::screen_space::sun;
+    use nara_render_3d::{CameraProjection, DirectionalLight, Gpu3dPass};
+
+    let center = Vec3::new(24., 0., 0.);
+    let setup = |gpu| {
+        let mut scene = RenderTest::with_gpu(gpu, install_gi_3d);
+        scene.pose = looking_at(EYE, center);
+        scene.projection = CameraProjection::Orthographic {
+            zoom: 1.,
+            height: 0.8,
+            near: 0.1,
+            far: 20.,
+        };
+        scene.world.init_resource::<SscsRuntimeStatus>();
+        scene.world.entity_mut(scene.camera).insert(SscsSettings {
+            max_distance: 1.6,
+            ..Default::default()
+        });
+        let light = sun(&mut scene.world, Vec3::new(1., 1., 0.), Color::WHITE, true);
+        scene
+            .world
+            .get_mut::<DirectionalLight>(light)
+            .unwrap()
+            .intensity = 10.;
+        scene.world.spawn(AmbientLight {
+            color: Color::WHITE,
+            intensity: 0.,
+        });
+        cuboid(
+            &mut scene.world,
+            center - Vec3::Y * 0.1,
+            Vec3::new(4., 0.2, 4.),
+            neutral(),
+        );
+        scene
+    };
+    let fallback = |scene: &mut RenderTest| {
+        let frame = scene.draw();
+        assert!(matches!(
+            scene.world.resource::<SscsRuntimeStatus>().backend(),
+            Some(SscsTracingBackend::ScreenSpaceFallback { .. })
+        ));
+        frame
+    };
+    let mut portable = setup(vulkan());
+    fallback(&mut portable);
+    let gpu = GpuContext::request_with_requirements(
+        wgpu::Instance::new(wgpu::InstanceDescriptor::new_without_display_handle_from_env()),
+        None,
+        GpuDeviceRequirements::default().with_experimental_ray_query(true),
+    )
+    .unwrap();
+    if !gpu.supports_inline_ray_query() {
+        eprintln!(
+            "Skipping RT contacts on {:?}",
+            gpu.ray_tracing_device_capabilities()
+        );
+        return;
+    }
+    let mut scene = setup(gpu.clone());
+    let clear = fallback(&mut scene);
+    // In this orthographic view the entire blocker lies beyond the right edge.
+    // Keep it out of both the raster depth and the cascaded shadow maps.
+    let blocker = center + Vec3::new(0.9, 0.9, 0.);
+    let size = Vec3::new(0.2, 0.35, 0.4);
+    let nearest = blocker - Vec3::X * size.x * 0.5;
+    assert!(
+        scene
+            .view()
+            .mapping_3d()
+            .unwrap()
+            .project(nearest)
+            .unwrap()
+            .x
+            > 1.
+    );
+    let mut geometry = nara_ecs::World::new();
+    cuboid(&mut geometry, blocker, size, neutral());
+    let mut encoder = gpu
+        .device()
+        .create_command_encoder(&wgpu::CommandEncoderDescriptor {
+            label: Some("nara_sscs_blocker_build"),
+        });
+    Gpu3dPass::rt_scene_collector()
+        .collect(&gpu, None, &mut encoder, &mut geometry)
+        .unwrap();
+    gpu.queue().submit([encoder.finish()]);
+    let active = geometry.remove_resource::<ActiveRtScene>().unwrap();
+    portable.world.insert_resource(active.clone());
+    fallback(&mut portable);
+    scene.world.insert_resource(active);
+    let blocked = scene.draw();
+    assert!(scene.gi_status().contact_shadows_active);
+    assert_eq!(
+        scene.world.resource::<SscsRuntimeStatus>().backend(),
+        Some(SscsTracingBackend::HardwareRayQuery {
+            instance_count: 1,
+            blas_count: 1
+        })
+    );
+    let brightness = |frame: &Frame| {
+        let mut total = 0.;
+        for x in -2..=2 {
+            for z in -2..=2 {
+                let point = center + Vec3::new(x as f32 * 0.02, 0., z as f32 * 0.03);
+                total += f32::from(frame.at(point)[0]);
+            }
+        }
+        total / (25. * 255.)
+    };
+    let lit = brightness(&clear);
+    let shadow = brightness(&blocked);
+    eprintln!("Offscreen SSCS floor {lit} -> {shadow}");
+    clear.save_side_by_side(&blocked, "sscs_rt_offscreen_blocker");
+    assert!(lit > 0.9 && shadow < 0.25, "lit={lit}, shadow={shadow}");
+    assert!(
+        blocked.at(center + Vec3::Z * 0.5)[0] > 230,
+        "outside the shadow"
+    );
+    scene.world.remove_resource::<ActiveRtScene>();
+    assert!(brightness(&fallback(&mut scene)) > 0.9);
+}

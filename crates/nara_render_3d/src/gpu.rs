@@ -74,6 +74,7 @@ mod reflectance;
 #[cfg(all(test, not(target_family = "wasm")))]
 #[path = "../tests/unit/gpu/reflections/tests.rs"]
 mod reflection_tests;
+pub mod rt_scene;
 mod scene;
 pub use nara_render_data_3d::ViewVisibility;
 pub use selection::{SelectionMask3dPass, SelectionMesh3d, SelectionSnapshot3d};
