@@ -67,6 +67,16 @@ pub(super) mod texture {
 }
 
 impl RenderViewPass for SpriteTilePass {
+    #[cfg(not(target_family = "wasm"))]
+    fn pipelined_transfer(
+        &self,
+    ) -> Option<nara_render_core::gpu::post_process::RenderViewPassTransfer> {
+        Some(|pass| {
+            let pass: Box<dyn std::any::Any> = pass;
+            pass.downcast::<Self>().expect("registered pass type")
+        })
+    }
+
     fn prepare_device(&mut self, gpu: &GpuContext) {
         NativeScene::get(&mut self.native, gpu, self.frame);
     }

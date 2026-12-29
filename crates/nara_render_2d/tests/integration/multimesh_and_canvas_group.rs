@@ -1937,3 +1937,149 @@ fn sprite_mask_writer_does_not_hide_or_stencil_a_tilemap_on_the_same_entity() {
     runner.renderer_mut().check_errors().unwrap();
     runner.finish().unwrap();
 }
+
+fn stock_sprite_app() -> (App, RenderImagePacket) {
+    let (mut app, image) = fixture();
+    app.add_plugins(nara_post_process::PostProcessPlugin)
+        .unwrap();
+    #[cfg(feature = "debug-draw")]
+    app.add_plugins(nara_render_core::DebugDrawPlugin).unwrap();
+    (app, image.with_post_process_mode(PostProcessMode::Inherit))
+}
+
+#[test]
+fn stock_sprite_registry_supports_pipelined_execution() {
+    let (app, _) = stock_sprite_app();
+    assert!(
+        app.world()
+            .non_send::<nara_render_core::gpu::RenderPassRegistry>()
+            .supports_pipelined_execution()
+    );
+}
+
+#[test]
+#[ignore = "requires a native WGPU adapter"]
+fn split_screen_pipelined_2d_keeps_each_cameras_grading_and_overlay() {
+    use nara_render_core::{
+        ViewPipelineId,
+        gpu::{
+            ColorGradingSettings, FeaturePipeline, FxaaSettings, GeometryFeatureSpec,
+            RenderPassRegistry, RenderPhase,
+        },
+    };
+    use nara_render_host::{
+        RenderThreadingMode::{Pipelined, SingleThreaded},
+        RenderThreadingStatus,
+    };
+    use std::sync::{
+        Arc,
+        atomic::{AtomicUsize, Ordering},
+    };
+    let (mut app, packet) = stock_sprite_app();
+    let world = app.world_mut().unwrap();
+    let secondary =
+        RenderImagePacket::new(RenderImage2d::allocate_handle().unwrap(), packet.extent()).unwrap();
+    world
+        .resource_mut::<nara_render_core::RenderImageTargets>()
+        .insert(secondary);
+    for (index, exposure) in [(0, -1.5), (1, 1.5)] {
+        world.spawn((
+            camera(packet, Color::BLACK)
+                .with_order(index as i32)
+                .with_viewport_clear(true)
+                .with_normalized_viewport(NormalizedViewport::horizontal_split(index, 2).unwrap()),
+            ColorGradingSettings {
+                exposure,
+                ..Default::default()
+            },
+            FxaaSettings::default(),
+        ));
+    }
+    let pipeline = ViewPipelineId::new("test.secondary");
+    let mut features = FeaturePipeline::default();
+    let draws = Arc::new(AtomicUsize::new(0));
+    let count = draws.clone();
+    features
+        .geometry(
+            GeometryFeatureSpec::new("test.draw", RenderPhase::Opaque),
+            move |ctx, _| {
+                if count.fetch_add(1, Ordering::Relaxed) != 0 {
+                    assert_eq!(std::thread::current().name(), Some("nara-render-thread"));
+                }
+                ctx.clear(BLUE);
+                Ok(())
+            },
+        )
+        .unwrap();
+    world
+        .non_send_mut::<RenderPassRegistry>()
+        .register_view_pass(pipeline, features)
+        .unwrap();
+    world.spawn((
+        camera(secondary, Color::BLACK),
+        pipeline,
+        ColorGradingSettings {
+            exposure: -0.5,
+            ..Default::default()
+        },
+    ));
+    world.spawn(Sprite::from_color(
+        Vec2::splat(5.),
+        Color::rgb(0.35, 0.12, 0.08),
+    ));
+    #[cfg(feature = "debug-draw")]
+    world.resource_mut::<nara_render_core::DebugDraw2d>().line(
+        Vec2::new(-2., -1.),
+        Vec2::new(2., -1.),
+        GREEN,
+    );
+    let mut runner = start(app, packet);
+    assert!(runner.renderer().passes().supports_pipelined_execution());
+    runner.set_threading_mode(SingleThreaded).unwrap();
+    let reference = runner.step(STEP).unwrap();
+    let read = |runner: &OffscreenRunner, output: &RenderFrameOutput| {
+        [packet, secondary].map(|image| runner.readback_target(output, image.image()).unwrap())
+    };
+    let expected = read(&runner, &reference);
+    drop(reference);
+    let left = pixel(&expected[0], WIDTH / 4, HEIGHT / 2);
+    let right = pixel(&expected[0], WIDTH * 3 / 4, HEIGHT / 2);
+    assert!(right[0] > left[0].saturating_add(30), "{left:?} {right:?}");
+    #[cfg(feature = "debug-draw")]
+    for pixels in &expected {
+        let (rgba, _) = pixels.as_chunks::<4>();
+        assert!(rgba.iter().any(|p| p[1] > 220 && p[0] < 20));
+    }
+    runner.set_threading_mode(Pipelined).unwrap();
+    let status = RenderThreadingStatus {
+        requested: Pipelined,
+        effective: Pipelined,
+        pipelined_depth: 1,
+        ..Default::default()
+    };
+    for tick in 0..16 {
+        let prior = runner.step_pipelined(STEP).unwrap();
+        assert_eq!(runner.threading_status(), status);
+        assert_eq!(runner.in_flight_depth(), 1);
+        assert_eq!(prior.is_some(), tick != 0);
+        if let Some(output) = prior {
+            assert_eq!(output.report.threading_status, status);
+        }
+    }
+    let output = runner.flush_and_sync().unwrap().unwrap();
+    assert_eq!(output.report.threading_status, status);
+    assert_ne!(
+        runner.worker_thread_id().unwrap(),
+        std::thread::current().id()
+    );
+    capture(&runner, &output, "pipelined-2d.png");
+    for (a, b) in read(&runner, &output).iter().zip(expected) {
+        assert_eq!(a.len(), b.len());
+        assert!(a.iter().zip(b).all(|(a, b)| a.abs_diff(b) <= 1));
+    }
+    // Release both image leases before testing shutdown with a frame in flight.
+    drop(output);
+    runner.step_pipelined(STEP).unwrap();
+    runner.finish().unwrap();
+    assert_eq!(draws.load(Ordering::Relaxed), 18);
+}

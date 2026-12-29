@@ -74,6 +74,33 @@ impl DeformedVertexPool {
         use wgpu::BufferUsages as U;
         U::STORAGE | U::VERTEX | U::COPY_DST | U::COPY_SRC
     }
+    /// Allocate under the renderer's existing GPU owner and error scope.
+    /// The async standalone path acquires its own owner and cannot nest here.
+    pub fn prepare_in_frame(
+        &mut self,
+        context: &mut crate::gpu::RenderPassContext<'_>,
+    ) -> Result<(), WgpuRenderError> {
+        super::check_epoch(context.gpu_context(), self.epoch)?;
+        let limits = context.device.limits();
+        if !self
+            .alignment
+            .is_multiple_of(u64::from(limits.min_storage_buffer_offset_alignment))
+        {
+            return Err(invalid("deformation arena alignment mismatch"));
+        }
+        ComputeBuffer::validate(self.budget, Self::usage(), &limits)?;
+        self.buffer.get_or_insert_with(|| ComputeBuffer {
+            epoch: self.epoch,
+            raw: context.create_buffer(&wgpu::BufferDescriptor {
+                label: Some("nara_deformed_vertices"),
+                size: self.budget,
+                usage: Self::usage(),
+                mapped_at_creation: false,
+            }),
+        });
+        Ok(())
+    }
+
     pub async fn prepare_async(
         &mut self,
         gpu: &GpuContext,
@@ -165,6 +192,18 @@ impl DeformedVertexPool {
         }
         Ok(())
     }
+    /// Commit an exhaustive frame. Keys absent from it can no longer supply
+    /// consecutive history, including draws which fell back under budget pressure.
+    pub fn commit_frame(&mut self, ticket: SubmissionTicket) -> Result<(), WgpuRenderError> {
+        if ticket.epoch != self.epoch || ticket.serial <= self.last_serial {
+            return Err(WgpuRenderError::StaleSubmission);
+        }
+        self.retired
+            .extend(self.current.drain().map(|(_, span)| (ticket.serial, span)));
+        std::mem::swap(&mut self.pending, &mut self.current);
+        self.last_serial = ticket.serial;
+        Ok(())
+    }
     pub fn cancel(&mut self, key: &DeformationKey) {
         if let Some(span) = self.pending.remove(key) {
             self.free.push(span);
@@ -212,4 +251,48 @@ impl DeformedVertexPool {
             }
         });
     }
+}
+
+#[test]
+fn exhaustive_frames_discard_aborted_writes_and_expire_budget_misses() {
+    let epoch = crate::gpu::DeviceLifecycle::default()
+        .begin_request()
+        .unwrap();
+    let ticket = |serial| SubmissionTicket { epoch, serial };
+    let key = DeformationKey {
+        mesh: MeshKey(std::sync::Arc::new(
+            nara_asset::model::MeshAsset::new(
+                vec![
+                    nara_core::Vec3::ZERO,
+                    nara_core::Vec3::X,
+                    nara_core::Vec3::Y,
+                ],
+                vec![0, 1, 2],
+                Default::default(),
+            )
+            .unwrap(),
+        )),
+        lod: 0,
+        palette_owner: 1,
+        palette_generation: 0,
+        palette_slot: 0,
+        morph_signature: 0,
+        output_layout: 0,
+        winding: 0,
+    };
+    let mut pool = DeformedVertexPool::new(epoch, 512, &wgpu::Limits::default()).unwrap();
+    let first = pool.allocate(key.clone(), 3).unwrap();
+    pool.commit_frame(ticket(1)).unwrap();
+    let aborted = pool.allocate(key.clone(), 3).unwrap();
+    pool.discard();
+    let retry = pool.allocate(key.clone(), 3).unwrap();
+    assert_eq!(retry, aborted);
+    assert_eq!(retry.previous, Some(first.current));
+    pool.commit_frame(ticket(3)).unwrap();
+    pool.retire_completed(2);
+    assert!(pool.allocate(key.clone(), 3).is_err());
+    pool.commit_frame(ticket(4)).unwrap();
+    pool.retire_completed(3);
+    assert_eq!(pool.retired_bytes(), 144);
+    assert!(pool.allocate(key, 3).unwrap().previous.is_none());
 }

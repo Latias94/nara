@@ -219,6 +219,13 @@ impl Gpu3dPass {
             );
             capture.selected = true;
         }
+        self.prepare_skinning(context)?;
+        let history = &self.motion.history;
+        let previous = history.previous(context.frame, view, temporal);
+        let gpu = self.gpu.as_mut().expect("3D device prepared");
+        gpu.pre_skin.history_matches = previous.is_some_and(|sample| {
+            sample.frame.is_some() && sample.frame == history.submitted_frame
+        });
         if step == schedule::PROBE_CAPTURE {
             self.gpu
                 .as_mut()
@@ -543,6 +550,7 @@ impl Gpu3dPass {
                 context,
                 pass,
                 raster::FeatureStageRecord {
+                    pool: &self.driven.pool,
                     label,
                     csm: self
                         .csm
@@ -825,7 +833,9 @@ impl Gpu3dPass {
                 &mut self.scene.instances,
                 self.lightmap_views.get_mut(),
             );
-            let instances = gpu.instances.upload(context, &mut self.scene.instances)?;
+            let instances = gpu
+                .instances
+                .upload_camera(context, &mut self.scene.instances)?;
             capture.uploaded = Some(FrameData::upload(
                 context,
                 &gpu.pipelines,
@@ -871,6 +881,7 @@ impl Gpu3dPass {
         let record = ViewRecord {
             indirect: None,
             pool: None,
+            use_pooled_draws: self.driven.cull_limits().is_some(),
             csm: None,
             scene: &scene,
             batches,
@@ -914,7 +925,7 @@ impl Gpu3dPass {
         .transpose()?;
         let record = ViewRecord {
             indirect,
-            pool: self.driven.cull_limits().map(|_| &self.driven.pool),
+            pool: Some(&self.driven.pool),
             csm: self.csm.staged(view.id).map(|cache| &*cache.depth),
             ..record
         };
@@ -1150,8 +1161,11 @@ fn record_camera_depth(
                     pass.set_bind_group(0, groups.get(command.view)?, &[]);
                     bound = Some(command.view);
                 }
-                if command.bind_mesh_level(&mut state, &mut pass, 0, None) {
-                    let (mesh, instances) = &meshes[command.batch];
+                let (mesh, instances) = &meshes[command.batch];
+                for (command, instances) in command.direct_commands(instances.clone()) {
+                    if !command.bind_mesh_level(&mut state, &mut pass, 0, None) {
+                        continue;
+                    }
                     for range in nara_render_core::gpu::mesh_asset::index_ranges(mesh) {
                         pass.draw_indexed(range, 0, instances.clone());
                         state.stats.direct_draw_calls += 1;

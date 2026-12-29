@@ -51,6 +51,11 @@ impl MeshPsoDemand {
         }
     }
 
+    pub(in crate::gpu) fn with_stream(mut self, stream: super::VertexStream) -> Self {
+        self.mesh.stream = stream;
+        self
+    }
+
     pub(in crate::gpu) fn resolve(self, scene_color: bool) -> PassVariants {
         let layer = DrawLayer::for_material(
             self.mesh.alpha,

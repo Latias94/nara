@@ -23,6 +23,7 @@ struct RequestInput {
 
 #[derive(Clone, Copy, PartialEq)]
 struct RequestShape {
+    deformable: bool,
     uses_tier2: bool,
     demand: MeshPsoDemand,
     spec: super::ResolvedLighting,
@@ -280,6 +281,9 @@ impl MaterialRequests {
             self.specialization
         };
         let shape = RequestShape {
+            deformable: draw.multi.is_none()
+                && (draw.mesh.0.attributes().skin.is_some()
+                    || !draw.mesh.0.morph_targets().is_empty()),
             demand: MeshPsoDemand::for_draw(
                 scene,
                 index,
@@ -404,9 +408,25 @@ impl MaterialRequests {
 }
 
 impl RequestShape {
-    fn visit(self, scene_color: bool, emit: impl FnMut(PassPipeline)) {
+    fn visit(self, scene_color: bool, mut emit: impl FnMut(PassPipeline)) {
+        let spec = self.spec.for_mesh(self.uses_tier2);
         self.demand
             .resolve(scene_color)
-            .visit(self.spec.for_mesh(self.uses_tier2), None, emit);
+            .visit(spec, None, &mut emit);
+        if self.deformable {
+            let mut direct = self.demand;
+            direct.mesh.indirect = false;
+            let baked = direct
+                .with_stream(super::VertexStream::Deformed)
+                .resolve(scene_color);
+            let motion = baked.primary.uses_motion();
+            baked.visit(spec, None, &mut emit);
+            if motion {
+                direct
+                    .with_stream(super::VertexStream::History)
+                    .resolve(scene_color)
+                    .visit(spec, None, emit);
+            }
+        }
     }
 }

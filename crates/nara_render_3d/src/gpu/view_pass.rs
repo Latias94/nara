@@ -596,6 +596,16 @@ impl Gpu3dPass {
 }
 
 impl RenderViewPass for Gpu3dPass {
+    #[cfg(not(target_family = "wasm"))]
+    fn pipelined_transfer(
+        &self,
+    ) -> Option<nara_render_core::gpu::post_process::RenderViewPassTransfer> {
+        Some(|pass| {
+            let pass: Box<dyn std::any::Any> = pass;
+            pass.downcast::<Self>().expect("registered pass type")
+        })
+    }
+
     fn pipeline_cache_fingerprint(&self) -> Option<[u8; 32]> {
         let empty = Default::default();
         Some(

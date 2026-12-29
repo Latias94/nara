@@ -12,6 +12,7 @@ const MESH: MeshPipeline = MeshPipeline {
     double_sided: false,
     reflected: false,
     indirect: false,
+    stream: crate::gpu::pipeline::VertexStream::Rest,
     has_aux: false,
 };
 

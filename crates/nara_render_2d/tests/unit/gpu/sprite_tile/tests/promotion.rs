@@ -1,9 +1,7 @@
 use std::{
-    cell::RefCell,
     future::poll_fn,
-    rc::Rc,
     sync::{
-        Arc,
+        Arc, Mutex,
         atomic::{AtomicUsize, Ordering},
     },
     task::{Poll, Wake, Waker},
@@ -21,11 +19,11 @@ struct Completion {
 }
 
 impl Completion {
-    fn pending(value: u32) -> (Rc<RefCell<Self>>, ValidationState<u32>) {
-        let completion = Rc::new(RefCell::new(Self::default()));
-        let signal = Rc::clone(&completion);
+    fn pending(value: u32) -> (Arc<Mutex<Self>>, ValidationState<u32>) {
+        let completion = Arc::new(Mutex::new(Self::default()));
+        let signal = Arc::clone(&completion);
         let validation = poll_fn(move |context| {
-            let mut signal = signal.borrow_mut();
+            let mut signal = signal.lock().unwrap();
             signal.polls += 1;
             if let Some(result) = signal.result.take() {
                 Poll::Ready(result)
@@ -40,9 +38,9 @@ impl Completion {
         )
     }
 
-    fn settle(completion: &RefCell<Self>, result: Result<(), WgpuRenderError>) {
+    fn settle(completion: &Mutex<Self>, result: Result<(), WgpuRenderError>) {
         let waker = {
-            let mut completion = completion.borrow_mut();
+            let mut completion = completion.lock().unwrap();
             completion.result = Some(result);
             completion.waker.take().unwrap()
         };
@@ -70,7 +68,7 @@ fn pending_validation_waits_for_completion_and_uses_the_latest_redraw_waker() {
     assert!(matches!(state.poll(0, None), Poll::Pending));
     assert!(matches!(state.poll(0, Some(&first_waker)), Poll::Pending));
     assert!(matches!(state.poll(0, Some(&latest_waker)), Poll::Pending));
-    assert_eq!(signal.borrow().polls, 1);
+    assert_eq!(signal.lock().unwrap().polls, 1);
     Completion::settle(&signal, Ok(()));
     assert_eq!(first.0.load(Ordering::Relaxed), 0);
     assert_eq!(latest.0.load(Ordering::Relaxed), 1);

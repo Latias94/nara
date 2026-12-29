@@ -144,6 +144,7 @@ impl DepthEffectDiagnostics {
 /// Native metallic-roughness rendering for the host's ordered 3D views.
 #[derive(Default)]
 pub struct Gpu3dPass {
+    disable_pre_skin: bool,
     specialization_policy: PbrSpecializationPolicy,
     depth_effect_diagnostics: Vec<DepthEffectDiagnostics>,
     has_hdr_format: bool,
@@ -682,6 +683,7 @@ struct DeviceData {
     msaa: Option<MsaaPipelines>,
     oit: oit::OitComposite,
     motion: motion::MotionPipelines,
+    pre_skin: skinning::PreSkinRuntime,
 }
 
 impl DeviceData {
@@ -725,10 +727,12 @@ impl DeviceData {
             msaa: None,
             oit: oit::OitComposite::default(),
             motion: motion::MotionPipelines::default(),
+            pre_skin: Default::default(),
         })
     }
 
     fn clear_instance_bindings(&mut self) {
+        self.pre_skin = Default::default();
         self.geometry = GeometryBindings::default();
         self.vertex_scratch = Vec::new();
         self.commands = Vec::new();
@@ -816,6 +820,7 @@ struct ViewRecord<'a> {
     data: &'a FrameData,
     indirect: Option<IndirectView<'a>>,
     pool: Option<&'a MeshPool>,
+    use_pooled_draws: bool,
     view: &'a ExtractedView,
     background: Option<&'a Background>,
     samples: MsaaSamples,
@@ -831,7 +836,7 @@ impl<'a> ViewRecord<'a> {
     fn mesh_draw_context(self) -> MeshDrawContext<'a> {
         MeshDrawContext {
             scene: self.scene,
-            pool: self.pool,
+            pool: self.pool.filter(|_| self.use_pooled_draws),
             frame: self.frame,
             wireframe: self.batches.shading == crate::CameraShading3d::Wireframe,
             cloud: self.cloud_shadow,

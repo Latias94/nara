@@ -1,4 +1,5 @@
 use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::{OnceLock, RwLock, RwLockReadGuard};
 use std::{collections::HashMap, mem::size_of, ops::Range, sync::Arc};
 use wgpu::BufferUsages;
 
@@ -227,8 +228,136 @@ struct Resident {
     used: u64,
 }
 
+/// A read guard pins page spans until the build has been submitted. Cloning a
+/// buffer handle alone would not prevent a concurrent prune from reusing its bytes.
+#[derive(Clone)]
+pub struct RtMeshPoolHandle(Arc<RwLock<RtMeshPoolIndex>>);
+
+pub struct RtMeshPoolIndex {
+    alive: bool,
+    revision: u64,
+    device_generation: u64,
+    meshes: HashMap<MeshKey, (Allocation, PageBuffers)>,
+}
+
+impl Default for RtMeshPoolHandle {
+    fn default() -> Self {
+        Self(Arc::new(RwLock::new(RtMeshPoolIndex {
+            alive: true,
+            revision: 0,
+            device_generation: 0,
+            meshes: HashMap::new(),
+        })))
+    }
+}
+
+impl RtMeshPoolHandle {
+    pub fn read(&self) -> RwLockReadGuard<'_, RtMeshPoolIndex> {
+        self.0.read().unwrap_or_else(|e| e.into_inner())
+    }
+    fn write(&self) -> std::sync::RwLockWriteGuard<'_, RtMeshPoolIndex> {
+        self.0.write().unwrap_or_else(|e| e.into_inner())
+    }
+    pub fn revision(&self) -> u64 {
+        self.read().revision
+    }
+    pub fn is_alive(&self) -> bool {
+        self.read().alive
+    }
+    /// For a whole scene, use one read guard and call its lookup for every mesh.
+    pub fn lookup<'a>(&'a self, key: &'a MeshKey) -> Option<(usize, RtMeshLease<'a>)> {
+        let index = self.read();
+        let page = index.meshes.get(key)?.0.page_id;
+        Some((page, RtMeshLease { index, key }))
+    }
+}
+
+pub struct RtMeshLease<'a> {
+    index: RwLockReadGuard<'a, RtMeshPoolIndex>,
+    key: &'a MeshKey,
+}
+impl RtMeshLease<'_> {
+    pub fn geometry(&self) -> PooledMeshRtGeometry<'_> {
+        self.index.lookup(self.key).expect("leased RT mesh").1
+    }
+}
+impl RtMeshPoolIndex {
+    pub fn revision(&self) -> u64 {
+        self.revision
+    }
+    pub fn is_alive(&self) -> bool {
+        self.alive
+    }
+    pub fn lookup(&self, key: &MeshKey) -> Option<(usize, PooledMeshRtGeometry<'_>)> {
+        let (key, (allocation, buffers)) = self.meshes.get_key_value(key)?;
+        Some((
+            allocation.page_id,
+            buffers.geometry(key, *allocation, self.device_generation),
+        ))
+    }
+    fn publish(
+        &mut self,
+        generation: u64,
+        key: &MeshKey,
+        allocation: Allocation,
+        buffers: &PageBuffers,
+    ) {
+        self.device_generation = generation;
+        self.meshes
+            .insert(key.clone(), (allocation, buffers.clone()));
+        self.revision += 1;
+    }
+    fn retain(&mut self, meshes: &HashMap<MeshKey, Resident>) {
+        let before = self.meshes.len();
+        self.meshes.retain(|key, _| meshes.contains_key(key));
+        if before != self.meshes.len() {
+            self.revision += 1;
+        }
+    }
+}
+impl PageBuffers {
+    fn geometry<'a>(
+        &'a self,
+        key: &'a MeshKey,
+        a: Allocation,
+        device_generation: u64,
+    ) -> PooledMeshRtGeometry<'a> {
+        PooledMeshRtGeometry {
+            vertex_buffer: &self.vertices,
+            index_buffer: &self.indices,
+            base_vertex: a.base_vertex,
+            vertex_count: a.vertex_count,
+            vertex_stride: VERTEX_STRIDE,
+            first_index: a.first_index,
+            index_count: a.index_count,
+            key,
+            device_generation,
+        }
+    }
+}
+
+#[cfg(not(target_family = "wasm"))]
+const _: fn() = || {
+    fn assert_send<T: Send>() {}
+    fn assert_shared<T: Send + Sync>() {}
+    assert_send::<MeshPool>();
+    assert_shared::<RtMeshPoolHandle>();
+};
+
+impl Drop for MeshPool {
+    fn drop(&mut self) {
+        if let Some(handle) = self.rt.get() {
+            let mut index = handle.write();
+            index.alive = false;
+            index.meshes.clear();
+            index.revision += 1;
+        }
+    }
+}
+
 #[derive(Default)]
 pub struct MeshPool {
+    rt: OnceLock<RtMeshPoolHandle>,
     device_generation: u64,
     queue: Option<wgpu::Queue>,
     staging: Arc<AtomicU64>,
@@ -289,6 +418,16 @@ impl Drop for PendingBytes {
 }
 
 impl MeshPool {
+    pub fn rt_handle(&self) -> RtMeshPoolHandle {
+        self.rt.get_or_init(Default::default).clone()
+    }
+
+    fn prune_rt(&self) {
+        if let Some(handle) = self.rt.get() {
+            handle.write().retain(&self.meshes);
+        }
+    }
+
     /// Attribute a page once across its uploaded meshes. The lowest live offset takes
     /// the slack, so summing charges never multiplies capacity by the number of meshes.
     /// Empty pages during the grace period remain visible in the pool snapshot only.
@@ -352,6 +491,14 @@ impl MeshPool {
         }
     }
 
+    /// Evict all spans without changing the configured page budget.
+    pub fn clear(&mut self) {
+        self.retire(self.stats().1);
+        self.pages.clear();
+        self.meshes.clear();
+        self.prune_rt();
+    }
+
     /// Shrink between submissions, releasing empty pages first without renumbering survivors.
     pub fn set_budget(&mut self, capacity: PageCapacity, bytes: Option<u64>) {
         let max_pages = if bytes.is_some() {
@@ -367,9 +514,7 @@ impl MeshPool {
             .is_some_and(|old| old != capacity)
         {
             // Existing free spans and GPU buffers belong to the previous page geometry.
-            self.retire(self.stats().1);
-            self.pages.clear();
-            self.meshes.clear();
+            self.clear();
         }
         let limit = capacity.page_budget(max_pages, bytes);
         if self.page_limit.replace(limit) == Some(limit) {
@@ -390,6 +535,7 @@ impl MeshPool {
         }
         self.meshes
             .retain(|_, mesh| self.pages[mesh.allocation.page_id].is_some());
+        self.prune_rt();
         self.retire(retired);
     }
 
@@ -406,8 +552,14 @@ impl MeshPool {
     pub fn prune(&mut self, frame: u64) {
         // Never recycle a span during recording. Later submissions' queue uploads are
         // ordered after earlier draws from that span, even while those draws are in flight.
+        let before = self.meshes.len();
+        let rt = self.rt.get().map(RtMeshPoolHandle::read);
         self.meshes.retain(|key, resident| {
-            if frame.saturating_sub(resident.used) <= 3 && Arc::strong_count(&key.0) > 1 {
+            let owners = 1 + usize::from(
+                rt.as_ref()
+                    .is_some_and(|index| index.meshes.contains_key(key)),
+            );
+            if frame.saturating_sub(resident.used) <= 3 && Arc::strong_count(&key.0) > owners {
                 return true;
             }
             let allocation = resident.allocation;
@@ -416,6 +568,7 @@ impl MeshPool {
             }
             false
         });
+        drop(rt);
         let mut retired = 0;
         for slot in &mut self.pages {
             if let Some(page) = slot
@@ -424,6 +577,9 @@ impl MeshPool {
             {
                 retired += release_page(slot);
             }
+        }
+        if before != self.meshes.len() {
+            self.prune_rt();
         }
         self.retire(retired);
         while self.pages.last().is_some_and(Option::is_none) {
@@ -483,17 +639,7 @@ impl MeshPool {
         if !buffers.vertices.usage().contains(BufferUsages::BLAS_INPUT) {
             return None;
         }
-        Some(PooledMeshRtGeometry {
-            vertex_buffer: &buffers.vertices,
-            index_buffer: &buffers.indices,
-            base_vertex: a.base_vertex,
-            vertex_count: a.vertex_count,
-            vertex_stride: VERTEX_STRIDE,
-            first_index: a.first_index,
-            index_count: a.index_count,
-            key,
-            device_generation: self.device_generation,
-        })
+        Some(buffers.geometry(key, a, self.device_generation))
     }
 
     pub fn resident(&self, key: &MeshKey) -> Option<PooledMesh> {
@@ -579,6 +725,16 @@ impl MeshPool {
                 .encoder
                 .on_submitted_work_done(move || drop(pending));
             resident.uploaded = true;
+            if buffers.vertices.usage().contains(BufferUsages::BLAS_INPUT)
+                && mesh.topology() == nara_asset::model::MeshTopology::TriangleList
+            {
+                self.rt.get_or_init(Default::default).write().publish(
+                    self.device_generation,
+                    key,
+                    allocation,
+                    buffers,
+                );
+            }
         }
         Ok(())
     }
@@ -645,3 +801,77 @@ fn snapshot_separates_capacity_live_spans_and_pending_transfers() {
 #[cfg(test)]
 #[path = "../../tests/unit/gpu/mesh_pool.rs"]
 mod tests;
+
+#[cfg(all(test, not(target_family = "wasm")))]
+#[test]
+fn rt_handle_follows_residency_and_expires_with_its_pool() {
+    use nara_core::Vec3;
+    let mut descriptor = wgpu::InstanceDescriptor::new_without_display_handle_from_env();
+    descriptor.backends = wgpu::Backends::NOOP;
+    descriptor.backend_options.noop.enable = true;
+    let gpu = crate::gpu::GpuContext::request(wgpu::Instance::new(descriptor), None).unwrap();
+    let key = MeshKey(Arc::new(
+        MeshAsset::new(
+            vec![Vec3::ZERO, Vec3::X, Vec3::Y],
+            vec![0, 1, 2],
+            Default::default(),
+        )
+        .unwrap(),
+    ));
+    let buffer = |usage| {
+        gpu.device().create_buffer(&wgpu::BufferDescriptor {
+            label: Some("nara_rt_test_page"),
+            size: 512,
+            usage,
+            mapped_at_creation: false,
+        })
+    };
+    let page = PageBuffers {
+        vertices: buffer(BufferUsages::VERTEX),
+        indices: buffer(BufferUsages::INDEX),
+    };
+    let mut pool = MeshPool::default();
+    let handle = pool.rt_handle();
+    let capacity = PageCapacity {
+        vertices: 4,
+        indices: 6,
+    };
+    for frame in [1, 6, 11, 16] {
+        let before = handle.revision();
+        assert!(pool.admit(&key, capacity, frame).unwrap());
+        assert!(handle.lookup(&key).is_none());
+        let allocation = pool.meshes[&key].allocation;
+        handle
+            .write()
+            .publish(gpu.epoch().get(), &key, allocation, &page);
+        assert!(handle.revision() > before);
+        let reader = handle.clone();
+        let mesh = key.clone();
+        let vertices = std::thread::spawn(move || {
+            let (id, lease) = reader.lookup(&mesh).unwrap();
+            assert_eq!(id, 0);
+            lease.geometry().vertex_buffer.clone()
+        })
+        .join()
+        .unwrap();
+        assert_eq!(vertices, page.vertices);
+        let uploaded = handle.revision();
+        if frame == 1 {
+            pool.prune(frame + 4);
+        } else if frame == 6 {
+            pool.set_budget(capacity, Some(0));
+            pool.set_budget(capacity, None);
+        } else if frame == 11 {
+            pool.clear();
+        } else {
+            break;
+        }
+        assert!(handle.lookup(&key).is_none());
+        assert!(handle.revision() > uploaded);
+    }
+    let revision = handle.revision();
+    drop(pool);
+    assert!(!handle.is_alive());
+    assert!(handle.lookup(&key).is_none());
+    assert!(handle.revision() > revision);
+}
