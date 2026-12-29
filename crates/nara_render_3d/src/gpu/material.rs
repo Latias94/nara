@@ -182,11 +182,15 @@ type CachedImageView = (
     PhysicalImageRevision,
 );
 
+mod bindless;
+pub(super) use bindless::{BindlessPlan, bindless_limits};
+
 pub(super) struct ImageBindings {
+    bindless: Option<bindless::BindlessMaterialState>,
     views: HashMap<Option<ImageContentHash>, CachedImageView>,
     materials: HashMap<MaterialKey, MaterialBinding>,
     // Solid-color draws share the same fallback textures and sampler layout.
-    solid: Option<(MaterialLayoutTier, wgpu::BindGroup)>,
+    solid: [Option<wgpu::BindGroup>; 3],
     storage: HashMap<blake3::Hash, (wgpu::Buffer, u64)>,
     mtoon_uniforms: HashMap<usize, MToonUniformEntry>,
     mtoon_overflow: Vec<wgpu::Buffer>,
@@ -236,9 +240,10 @@ impl Default for ImageBindings {
 impl ImageBindings {
     pub(super) fn new() -> Self {
         Self {
+            bindless: None,
             views: HashMap::new(),
             materials: HashMap::new(),
-            solid: None,
+            solid: [None, None, None],
             storage: HashMap::new(),
             mtoon_uniforms: HashMap::new(),
             mtoon_overflow: Vec::new(),
@@ -289,8 +294,11 @@ impl ImageBindings {
     }
 
     pub(super) fn begin_frame(&mut self, frame: u64) {
-        self.solid = None;
+        self.solid = [None, None, None];
         self.views.clear();
+        if let Some(state) = &mut self.bindless {
+            state.begin_frame(frame);
+        }
         self.pending.clear();
         if self.mtoon_overflow_used == 0 && !self.mtoon_overflow.is_empty() {
             self.mtoon_overflow.clear();
@@ -322,13 +330,13 @@ impl ImageBindings {
     }
 
     pub(super) fn abort_frame(&mut self) {
-        self.solid = None;
+        self.solid = [None, None, None];
         self.pending.clear();
         self.prune_packed_groups();
     }
 
     pub(super) fn finish_target(&mut self, packet: &RenderFramePacket, submitted: bool) {
-        self.solid = None;
+        self.solid = [None, None, None];
         let owner = target_encoder(packet);
         self.pending.retain(|&images, (target, entry)| {
             if *target != owner {
@@ -529,16 +537,8 @@ impl ImageBindings {
     ) -> Result<wgpu::BindGroup, WgpuRenderError> {
         // Full PBR packs additional scalar maps beyond the directly bound slots;
         // MToon embeds per-material uniform parameters at Group 2 binding 18.
-        if tier != MaterialLayoutTier::MToon
-            && images.slots.iter().all(|slot| {
-                slot.image.is_none()
-                    && slot.target.is_none()
-                    && slot.sampler == SamplerDescriptor::default()
-            })
-        {
-            if let Some((cached_tier, group)) = &self.solid
-                && *cached_tier == tier
-            {
+        if tier != MaterialLayoutTier::MToon && images.is_solid_default_samplers() {
+            if let Some(group) = &self.solid[tier as usize] {
                 return Ok(group.clone());
             }
             let group = self.resolve_material(
@@ -549,7 +549,7 @@ impl ImageBindings {
                 mtoon,
                 frame,
             )?;
-            self.solid = Some((tier, group.clone()));
+            self.solid[tier as usize] = Some(group.clone());
             return Ok(group);
         }
         self.resolve_material(context, (tier, layout), material_slot, images, mtoon, frame)

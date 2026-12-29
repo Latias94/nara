@@ -1,5 +1,5 @@
 use nara_render_core::gpu::mesh_asset::index_ranges;
-use nara_render_core::gpu::{compute_pipeline, dispatch_compute, sampled_texture_layout};
+use nara_render_core::gpu::{compute_pipeline, sampled_texture_layout};
 use std::{borrow::Cow, mem::size_of};
 
 use crate::shader::builtin::culling::PBR_CULL;
@@ -11,7 +11,7 @@ use nara_render_core::{
 };
 use wgpu::util::DrawIndexedIndirectArgs;
 
-use super::{IndirectBatch, missing_cull_data};
+use super::{CommandLayout, IndirectBatch, RunBuffer, RunPipeline, missing_cull_data};
 
 pub(super) const ARG_STRIDE: u64 = size_of::<DrawIndexedIndirectArgs>() as u64;
 use crate::shader::builtin::culling::{
@@ -35,12 +35,14 @@ pub(super) struct Params {
     slot_stride: u32,
 }
 
+const SHARED_FIRST_INSTANCE: u32 = 8;
+
 impl Params {
     pub(super) fn new(
         viewport: ViewportRect,
         clip: Mat4,
         (previous_clip, lod_history_valid): (Option<Mat4>, bool),
-        multi_draw: bool,
+        (multi_draw, shared_first_instance): (bool, bool),
         camera_origin: Vec3,
         min_screen_pixels: f32,
         (instance_count, argument_count, slot_stride): (u32, u32, u32),
@@ -59,7 +61,8 @@ impl Params {
             ],
             flags: u32::from(previous_clip.is_some())
                 | (u32::from(lod_history_valid) << 1)
-                | (u32::from(multi_draw) << 2),
+                | (u32::from(multi_draw) << 2)
+                | (u32::from(shared_first_instance) * SHARED_FIRST_INSTANCE),
             slot_stride,
         }
     }
@@ -206,18 +209,9 @@ impl CullScratch {
 }
 
 pub(super) const INSTANCE_STRIDE: u64 = size_of::<InstanceBounds>() as u64;
-// Two indirect command regions followed by the optional native draw count regions.
-pub(super) const fn command_bytes(multi_draw: bool) -> u64 {
-    if multi_draw {
-        4 * ARG_STRIDE
-    } else {
-        2 * ARG_STRIDE
-    }
-}
-
-// Both buffers share a capacity. Without native counts the template is larger.
-pub(super) fn argument_stride(multi_draw: bool) -> u64 {
-    command_bytes(multi_draw).max(size_of::<DrawTemplate>() as u64)
+// The primary and recovery streams each reserve the same worst-case budget.
+pub(super) fn argument_stride(layout: CommandLayout) -> u64 {
+    (2 * layout.stride()).max(size_of::<DrawTemplate>() as u64)
 }
 
 #[derive(Clone, Copy, Default, PartialEq, Eq, Debug)]
@@ -234,7 +228,7 @@ impl Capacities {
         instances: u32,
         slots: u32,
         arguments: u32,
-        multi_draw: bool,
+        layout: CommandLayout,
     ) -> Result<Self, WgpuRenderError> {
         let capacity = |required: u32, stride, current| {
             let required = u64::from(required);
@@ -250,7 +244,7 @@ impl Capacities {
         Ok(Self {
             instances: capacity(instances, INSTANCE_STRIDE, self.instances)?,
             slots: capacity(slots, 2 * super::INDIRECT_INSTANCE_STRIDE, self.slots)?,
-            arguments: capacity(arguments, argument_stride(multi_draw), self.arguments)?,
+            arguments: capacity(arguments, argument_stride(layout), self.arguments)?,
         })
     }
 }
@@ -282,6 +276,7 @@ impl UploadCache {
 }
 
 pub(super) struct CullBuffers {
+    pub(super) runs: Option<RunBuffer>,
     capacities: Capacities,
     bounds: wgpu::Buffer,
     templates: wgpu::Buffer,
@@ -309,7 +304,7 @@ impl CullBuffers {
         instances: u32,
         slots: u32,
         arguments: u32,
-        multi_draw: bool,
+        layout: CommandLayout,
     ) -> Result<(&'a mut Self, bool), WgpuRenderError> {
         let old = slot
             .as_ref()
@@ -328,7 +323,7 @@ impl CullBuffers {
             instances,
             slots,
             arguments,
-            multi_draw,
+            layout,
         )?;
         let mut make = |label, size, usage| {
             context.create_buffer(&wgpu::BufferDescriptor {
@@ -370,7 +365,7 @@ impl CullBuffers {
                     ),
                     make(
                         "nara_3d_cull_arguments",
-                        capacity.arguments * command_bytes(multi_draw),
+                        capacity.arguments * 2 * layout.stride(),
                         output | wgpu::BufferUsages::INDIRECT,
                     ),
                 )
@@ -388,6 +383,7 @@ impl CullBuffers {
             if capacity.arguments != old.arguments {
                 (buffers.templates, buffers.arguments) = command_buffers(&mut make);
                 buffers.templates_upload.bytes.clear();
+                buffers.runs = None;
             }
             buffers.capacities = capacity;
             buffers.bind_group = None;
@@ -396,6 +392,7 @@ impl CullBuffers {
             let slots = slot_buffer(&mut make);
             let (templates, arguments) = command_buffers(&mut make);
             *slot = Some(Self {
+                runs: None,
                 capacities: capacity,
                 bounds,
                 flags,
@@ -472,6 +469,7 @@ pub(super) struct CullPipeline {
     layout: wgpu::BindGroupLayout,
     shader: wgpu::ShaderModule,
     cache: Option<wgpu::PipelineCache>,
+    runs: std::sync::OnceLock<RunPipeline>,
     variants: [std::sync::OnceLock<wgpu::ComputePipeline>; 4],
 }
 
@@ -503,8 +501,13 @@ impl CullPipeline {
             layout,
             shader,
             cache: cache.cloned(),
+            runs: Default::default(),
             variants: Default::default(),
         }
+    }
+    pub(super) fn run_pipeline(&self, device: &wgpu::Device) -> &RunPipeline {
+        self.runs
+            .get_or_init(|| RunPipeline::new(device, &self.shader, self.cache.as_ref(), false))
     }
     pub(super) fn pipeline(&self, device: &wgpu::Device, index: usize) -> &wgpu::ComputePipeline {
         let entry = [
@@ -538,21 +541,32 @@ impl CullPipeline {
         let classify = self.pipeline(context.device, usize::from(recover));
         let compact = self.pipeline(context.device, 2 + usize::from(recover));
         let max_groups = context.device.limits().max_compute_workgroups_per_dimension;
+        let mut pass = context
+            .encoder
+            .begin_compute_pass(&wgpu::ComputePassDescriptor {
+                label: Some("nara_3d_cull"),
+                timestamp_writes: None,
+            });
+        pass.set_bind_group(0, group, &[]);
         let mut dispatch = |pipeline, workgroups: u32| {
             let x = workgroups.min(max_groups);
-            dispatch_compute(
-                context.encoder,
-                Some("nara_3d_cull"),
-                pipeline,
-                group,
-                [x, workgroups.div_ceil(x), 1],
-            );
+            pass.set_pipeline(pipeline);
+            pass.dispatch_workgroups(x, workgroups.div_ceil(x), 1);
         };
         dispatch(
             classify,
             dispatch::dispatch_workgroups_1d(instances, PBR_CULL_CULL_MAIN_WORKGROUP_SIZE)[0],
         );
         dispatch(compact, arguments);
+        if let Some(runs) = &buffers.runs {
+            runs.dispatch(
+                &mut pass,
+                self.run_pipeline(context.device),
+                recover,
+                1,
+                max_groups,
+            );
+        }
         Ok(())
     }
 }

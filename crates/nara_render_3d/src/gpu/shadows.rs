@@ -661,6 +661,11 @@ impl Depth {
 
 /// Checks whether the active backend supports single-layer `Depth32Float` texture-to-texture copy.
 pub(super) fn supports_static_depth_copy(adapter: &wgpu::Adapter) -> bool {
+    // NOOP reports empty format usages. Exercise split CSM command validation in tests.
+    #[cfg(test)]
+    if adapter.get_info().backend == wgpu::Backend::Noop {
+        return true;
+    }
     let required = wgpu::TextureUsages::RENDER_ATTACHMENT
         | wgpu::TextureUsages::COPY_SRC
         | wgpu::TextureUsages::COPY_DST;

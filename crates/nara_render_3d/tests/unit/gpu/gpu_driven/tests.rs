@@ -16,7 +16,7 @@ fn cull_limits_require_reflected_compaction_storage() {
             &limits,
             wgpu::DownlevelFlags::all(),
             DepthPyramid::USAGE,
-            false,
+            Default::default(),
         )
         .is_some()
     };
@@ -28,7 +28,7 @@ fn cull_limits_require_reflected_compaction_storage() {
 fn mode_resolves_against_device_limits_and_downlevel_capabilities() {
     let mut limits = wgpu::Limits::default();
     let flags = wgpu::DownlevelFlags::all();
-    let supported = CullLimits::new(&limits, flags, DepthPyramid::USAGE, false);
+    let supported = CullLimits::new(&limits, flags, DepthPyramid::USAGE, Default::default());
     assert_eq!(
         active_mode(GpuDrivenConfig::default().mode, supported),
         GpuDrivenMode::Indirect
@@ -45,18 +45,26 @@ fn mode_resolves_against_device_limits_and_downlevel_capabilities() {
         &limits,
         flags - wgpu::DownlevelFlags::COMPUTE_SHADERS,
         DepthPyramid::USAGE,
-        false,
+        Default::default(),
     );
     assert_eq!(
         active_mode(GpuDrivenMode::Indirect, no_compute),
         GpuDrivenMode::CpuDirect
     );
-    assert!(CullLimits::new(&limits, flags, wgpu::TextureUsages::TEXTURE_BINDING, false).is_none());
+    assert!(
+        CullLimits::new(
+            &limits,
+            flags,
+            wgpu::TextureUsages::TEXTURE_BINDING,
+            Default::default()
+        )
+        .is_none()
+    );
     limits.max_bind_groups_plus_vertex_buffers = 4;
     assert_eq!(
         active_mode(
             GpuDrivenMode::Indirect,
-            CullLimits::new(&limits, flags, DepthPyramid::USAGE, false)
+            CullLimits::new(&limits, flags, DepthPyramid::USAGE, Default::default())
         ),
         GpuDrivenMode::CpuDirect
     );
@@ -64,7 +72,7 @@ fn mode_resolves_against_device_limits_and_downlevel_capabilities() {
     assert_eq!(
         active_mode(
             GpuDrivenMode::Indirect,
-            CullLimits::new(&limits, flags, DepthPyramid::USAGE, false)
+            CullLimits::new(&limits, flags, DepthPyramid::USAGE, Default::default())
         ),
         GpuDrivenMode::Indirect
     );
@@ -72,7 +80,7 @@ fn mode_resolves_against_device_limits_and_downlevel_capabilities() {
     assert_eq!(
         active_mode(
             GpuDrivenMode::Auto,
-            CullLimits::new(&limits, flags, DepthPyramid::USAGE, false)
+            CullLimits::new(&limits, flags, DepthPyramid::USAGE, Default::default())
         ),
         GpuDrivenMode::CpuDirect
     );
@@ -80,7 +88,7 @@ fn mode_resolves_against_device_limits_and_downlevel_capabilities() {
     assert_eq!(
         active_mode(
             GpuDrivenMode::Auto,
-            CullLimits::new(&limits, flags, DepthPyramid::USAGE, false)
+            CullLimits::new(&limits, flags, DepthPyramid::USAGE, Default::default())
         ),
         GpuDrivenMode::Indirect
     );
@@ -88,7 +96,7 @@ fn mode_resolves_against_device_limits_and_downlevel_capabilities() {
     assert_eq!(
         active_mode(
             GpuDrivenMode::Indirect,
-            CullLimits::new(&limits, flags, DepthPyramid::USAGE, false)
+            CullLimits::new(&limits, flags, DepthPyramid::USAGE, Default::default())
         ),
         GpuDrivenMode::CpuDirect
     );
@@ -96,7 +104,7 @@ fn mode_resolves_against_device_limits_and_downlevel_capabilities() {
     assert_eq!(
         active_mode(
             GpuDrivenMode::Indirect,
-            CullLimits::new(&limits, flags, DepthPyramid::USAGE, false)
+            CullLimits::new(&limits, flags, DepthPyramid::USAGE, Default::default())
         ),
         GpuDrivenMode::Indirect
     );
@@ -135,7 +143,9 @@ fn lod_history_tracks_layout_publish_discard_abort_and_target_isolation() {
             .prepare((target, id), stamp1, |_| true, CullView::default);
         entry.lod_history.pending = Some((stamp1, key, sig, 1));
         assert!(!entry.lod_history.is_valid(key, sig, 1));
-        driven.publish(&cull_frame(target, id, stamp1), (0, 0));
+        driven.publish(&cull_frame(target, id, stamp1), (0, 0), |_| {
+            Default::default()
+        });
     }
     assert!(
         driven.views[&(target_a, id)]
@@ -234,7 +244,9 @@ fn lod_history_reallocation_then_abort_frame_invalidates_stale_published_state()
         .views
         .prepare((target, id), stamp1, |_| true, CullView::default);
     entry.lod_history.pending = Some((stamp1, key, 111, 1));
-    driven.publish(&cull_frame(target, id, stamp1), (0, 0));
+    driven.publish(&cull_frame(target, id, stamp1), (0, 0), |_| {
+        Default::default()
+    });
     assert!(
         driven.views[&(target, id)]
             .lod_history
@@ -270,7 +282,9 @@ fn lod_history_reallocation_then_abort_frame_invalidates_stale_published_state()
         .unwrap()
         .lod_history
         .pending = Some((stamp3, key, 111, 2));
-    driven.publish(&cull_frame(target, id, stamp3), (0, 0));
+    driven.publish(&cull_frame(target, id, stamp3), (0, 0), |_| {
+        Default::default()
+    });
     assert!(
         driven.views[&(target, id)]
             .lod_history
@@ -500,7 +514,12 @@ fn retired_image_recording_keeps_the_current_cull_views() {
     targets.remove(image.image());
 
     let mut driven = GpuDriven::default();
-    driven.publish(&cull_frame(target, id, current), (0, 0));
+    let submission = crate::MaterialSubmissionStats {
+        direct_draw_calls: 3,
+        ..Default::default()
+    };
+    assert_eq!(driven.submission_stats(target, id), None);
+    driven.publish(&cull_frame(target, id, current), (0, 0), |_| submission);
     let key = (target, id);
     driven.views.prepare(key, old, |_| false, CullView::default);
     let expired = &expired.packets()[0];
@@ -515,7 +534,9 @@ fn retired_image_recording_keeps_the_current_cull_views() {
         Some(current)
     );
     assert!(!driven.retire_target(target, Some(old)));
+    assert_eq!(driven.submission_stats(target, id), Some(submission));
     assert!(driven.retire_target(target, Some(current)));
+    assert_eq!(driven.submission_stats(target, id), None);
 }
 
 // Each level represents a partition of the base pixels. An odd tail belongs to
@@ -620,4 +641,71 @@ fn webgpu_core_gpu_lod_shader_validates() {
     )
     .validate(&module)
     .unwrap_or_else(|e| panic!("{}", e.emit_to_string(source)));
+}
+
+// Run wgpu's validation on CPU workers. Pixel parity requires the separate native test.
+#[cfg(not(target_family = "wasm"))]
+#[test]
+fn bindless_lean_wgpu_validation_and_steady_state() {
+    let gpu = validation_gpu();
+    let active = gpu
+        .capabilities()
+        .material_submission
+        .supports_bindless_materials();
+    let env = nara_render_core::gpu::GpuEnvConfig::from_env().unwrap();
+    assert_eq!(active, !env.force_tier1 && !env.force_no_compute);
+    super::render_tests::bindless::validate_submission(gpu, active);
+}
+
+#[cfg(not(target_family = "wasm"))]
+#[test]
+fn noop_mega_indirect_separates_static_and_dynamic_csm() {
+    super::render_tests::mega_indirect::validate_mobility(validation_gpu());
+}
+
+#[cfg(not(target_family = "wasm"))]
+#[test]
+fn noop_mega_indirect_workload_matrix() {
+    super::render_tests::mega_indirect::validate_matrix();
+}
+
+#[cfg(not(target_family = "wasm"))]
+#[test]
+fn noop_mega_indirect_submission_profiles() {
+    super::render_tests::mega_indirect::validate_profiles();
+}
+
+#[cfg(not(target_family = "wasm"))]
+#[test]
+fn shared_stream_submission_validation() {
+    super::render_tests::shared_stream::validate(validation_gpu());
+}
+
+#[cfg(not(target_family = "wasm"))]
+#[test]
+fn shared_stream_spans_local_shadow_tiles() {
+    super::render_tests::shared_stream::validate_atlas(validation_gpu());
+}
+
+#[cfg(not(target_family = "wasm"))]
+fn validation_gpu() -> GpuContext {
+    noop_gpu(None)
+}
+
+#[cfg(not(target_family = "wasm"))]
+pub(super) fn noop_gpu(features: Option<wgpu::Features>) -> GpuContext {
+    use std::sync::Arc;
+    let mut descriptor = wgpu::InstanceDescriptor::new_without_display_handle_from_env();
+    descriptor.backends = wgpu::Backends::NOOP;
+    descriptor.backend_options.noop.enable = true;
+    descriptor.backend_options.noop.features = features;
+    descriptor.backend_options.noop.limits = Some(wgpu::Limits {
+        max_binding_array_elements_per_shader_stage: 4096,
+        max_binding_array_sampler_elements_per_shader_stage: 16,
+        ..Default::default()
+    });
+    let gpu = GpuContext::request(wgpu::Instance::new(descriptor), None).unwrap();
+    gpu.device()
+        .on_uncaptured_error(Arc::new(|e: wgpu::Error| panic!("{e}")));
+    gpu
 }

@@ -98,12 +98,12 @@ pub use gpu::scene_lighting_layout_entries;
 pub use gpu::screen_lighting::{ScreenLightingFallbacks, contact_shadow_layout};
 #[cfg(feature = "wgpu")]
 pub use gpu::{
-    CameraGeometry3d, CascadeRedraw, CascadeStats, DepthEffectDiagnostics, Gpu3dPass,
-    GpuDrivenConfig, GpuDrivenMode, GpuDrivenStats, LightAtlasAdmission, LightAtlasDrop,
-    LightAtlasFallback, LightAtlasSource, MultiMesh3dUpdateMetrics, PbrSpecialization,
-    PbrSpecializationPolicy, PsoPrewarmDemand, PsoPrewarmOutcome, PsoPrewarmReport,
-    PsoPrewarmTarget, ScalarAtlasStats, SelectionMask3dPass, SelectionMesh3d, SelectionSnapshot3d,
-    ViewVisibility, configure_pso_prewarm,
+    BindlessAdmissionStats, CameraGeometry3d, CascadeRedraw, CascadeStats, DepthEffectDiagnostics,
+    Gpu3dPass, GpuDrivenConfig, GpuDrivenMode, GpuDrivenStats, LightAtlasAdmission, LightAtlasDrop,
+    LightAtlasFallback, LightAtlasSource, MaterialSubmissionStats, MultiMesh3dUpdateMetrics,
+    PbrSpecialization, PbrSpecializationPolicy, PsoPrewarmDemand, PsoPrewarmOutcome,
+    PsoPrewarmReport, PsoPrewarmTarget, ScalarAtlasStats, SelectionMask3dPass, SelectionMesh3d,
+    SelectionSnapshot3d, ViewVisibility, configure_pso_prewarm,
 };
 #[cfg(feature = "wgpu")]
 pub use gpu::{clusters, fog as view_fog};
@@ -195,15 +195,16 @@ pub mod prelude {
     #[cfg(feature = "wgpu")]
     pub use crate::{
         AmbientLight, AreaLight3d, AtmosphereLut, AtmosphericSky3d, AutoExposure3d,
-        DayNightCycle3d, DayNightMoonLight, DayNightSample, DayNightSunLight, DirectionalLight,
-        EnvironmentMap, EnvironmentSettings3d, FeatureDescriptor, FeatureFlags,
-        FeatureSurfaceOutputs, Fog3d, FogMode3d, GpuDrivenConfig, GpuDrivenMode, GpuDrivenStats,
-        GtaoSettings, IrradianceProbe3d, IrradianceSh3d, LightCookie3d, Lightmap3d,
-        Lightmap3dSource, LightmapAtlas3d, LightmapPageLayout, LightmapUvRect, LightmapUvSet,
-        LodGroup3d, LodLevel3d, LodSettings3d, LodState, Material3dOptions, MaterialInstanceData3d,
-        MaterialLayoutTier, Mesh3d, Mesh3dExt, Mesh3dSpawn, MeshColliderMode, ModelAnimations,
-        ModelNode3d, ModelScene3d, ModelSceneOverrides, MorphTargetNames3d, MotionVectors3d,
-        MultiMesh3d, MultiMesh3dInstance, MultiMesh3dInstances, MultiMeshLod3d, NotShadowCaster,
+        BindlessAdmissionStats, DayNightCycle3d, DayNightMoonLight, DayNightSample,
+        DayNightSunLight, DirectionalLight, EnvironmentMap, EnvironmentSettings3d,
+        FeatureDescriptor, FeatureFlags, FeatureSurfaceOutputs, Fog3d, FogMode3d, GpuDrivenConfig,
+        GpuDrivenMode, GpuDrivenStats, GtaoSettings, IrradianceProbe3d, IrradianceSh3d,
+        LightCookie3d, Lightmap3d, Lightmap3dSource, LightmapAtlas3d, LightmapPageLayout,
+        LightmapUvRect, LightmapUvSet, LodGroup3d, LodLevel3d, LodSettings3d, LodState,
+        Material3dOptions, MaterialInstanceData3d, MaterialLayoutTier, MaterialSubmissionStats,
+        Mesh3d, Mesh3dExt, Mesh3dSpawn, MeshColliderMode, ModelAnimations, ModelNode3d,
+        ModelScene3d, ModelSceneOverrides, MorphTargetNames3d, MotionVectors3d, MultiMesh3d,
+        MultiMesh3dInstance, MultiMesh3dInstances, MultiMeshLod3d, NotShadowCaster,
         NotShadowReceiver, Outline3d, PointLight, ProceduralSky, ProjectedLightMask,
         ReflectionCapture3d, ReflectionCaptureMode, ReflectionProbe3d, Render3dCorePlugin,
         Render3dPlugins, Render3dShared, RenderFeature3d, RenderFeature3dAppExt,

@@ -13,11 +13,12 @@ use nara_shader_build::build::{
 const PBR_FEATURES: &[(&str, bool)] = &pbr_features(false);
 
 #[cfg(feature = "render")]
-const fn pbr_features(water_hook: bool) -> [(&'static str, bool); 8] {
+const fn pbr_features(water_hook: bool) -> [(&'static str, bool); 9] {
     [
         ("WATER_HOOK", water_hook),
         ("PBR_LIT", true),
         ("PBR_FULL", false),
+        ("BINDLESS_MATERIALS", false),
         ("CUSTOM_MATERIAL", false),
         ("MATERIAL_HOOKS", false),
         ("VIEW_CLOUD_SHADOW", false),

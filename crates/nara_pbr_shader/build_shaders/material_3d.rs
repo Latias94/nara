@@ -28,7 +28,7 @@ const fn features(
     [custom, hooks]: [bool; 2],
     transmission: bool,
     [cloud, wind, cooked]: [bool; 3],
-) -> [(&'static str, bool); 11] {
+) -> [(&'static str, bool); 12] {
     [
         ("PBR_FULL", full),
         ("PBR_LIT", lit),
@@ -41,10 +41,17 @@ const fn features(
         ("DIRECT_LIGHT_HOOK", hooks),
         ("INDIRECT_LIGHT_HOOK", hooks),
         ("CUSTOM_SHADOW_COVERAGE", false),
+        ("BINDLESS_MATERIALS", false),
     ]
 }
 
-const fn coverage(mut flags: [(&'static str, bool); 11]) -> [(&'static str, bool); 11] {
+const fn bindless(cloud: bool) -> [(&'static str, bool); 12] {
+    let mut flags = features(LEAN, STOCK, false, sparse(cloud, false));
+    flags[11].1 = true;
+    flags
+}
+
+const fn coverage(mut flags: [(&'static str, bool); 12]) -> [(&'static str, bool); 12] {
     flags[10].1 = true;
     flags
 }
@@ -55,7 +62,7 @@ const fn lit_view(
     transmission: bool,
     direct: bool,
     indirect: bool,
-) -> [(&'static str, bool); 11] {
+) -> [(&'static str, bool); 12] {
     let mut flags = features(tier, HOOKS, transmission, view);
     flags[8].1 = direct;
     flags[9].1 = indirect;
@@ -83,7 +90,7 @@ const fn mesh(
     }
 }
 
-const fn mtoon_features(cloud: bool, outline: bool) -> [(&'static str, bool); 12] {
+const fn mtoon_features(cloud: bool, outline: bool) -> [(&'static str, bool); 13] {
     [
         ("PBR_FULL", false),
         ("PBR_LIT", true),
@@ -96,6 +103,7 @@ const fn mtoon_features(cloud: bool, outline: bool) -> [(&'static str, bool); 12
         ("DIRECT_LIGHT_HOOK", false),
         ("INDIRECT_LIGHT_HOOK", false),
         ("CUSTOM_SHADOW_COVERAGE", false),
+        ("BINDLESS_MATERIALS", false),
         ("MTOON_OUTLINE", outline),
     ]
 }
@@ -122,6 +130,14 @@ pub(super) const SHADERS: &[BuiltinShader] = &[
     mtoon_shader("MTOON_NO_CLOUD", &mtoon_features(false, false)),
     mtoon_shader("MTOON_OUTLINE", &mtoon_features(true, true)),
     mtoon_shader("MTOON_OUTLINE_NO_CLOUD", &mtoon_features(false, true)),
+    BuiltinShader {
+        capabilities: BuiltinCapabilities::BindlessArrays,
+        ..mesh("PBR_LEAN_BINDLESS", &bindless(true), None)
+    },
+    BuiltinShader {
+        capabilities: BuiltinCapabilities::BindlessArrays,
+        ..mesh("PBR_LEAN_BINDLESS_NO_CLOUD", &bindless(false), None)
+    },
     mesh(
         "PBR_LEAN",
         &features(LEAN, STOCK, false, sparse(true, false)),

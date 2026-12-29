@@ -188,6 +188,7 @@ fn temporal_passes_require_hdr_and_only_ssr_requires_a_storage_texture() {
                 max_storage_textures_per_shader_stage: storage_textures,
                 msaa_4x: false,
                 timestamp_queries: false,
+                material_submission: Default::default(),
             };
             for kernel in [Kernel::Taa, Kernel::MotionBlur, Kernel::Ssr] {
                 assert!(!supports_effect(

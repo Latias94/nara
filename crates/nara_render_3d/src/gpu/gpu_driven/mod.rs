@@ -1,7 +1,6 @@
 //! GPU-driven 3D Hi-Z culling, LOD bucketing, and indirect shadow culling.
 
 use std::{
-    collections::HashMap,
     hash::{DefaultHasher, Hash, Hasher},
     mem::size_of,
 };
@@ -34,7 +33,10 @@ use super::{
 mod render_tests;
 
 mod cull;
+mod runs;
 mod shadow_cull;
+pub(super) use runs::{CommandLayout, MegaIndirectRun};
+use runs::{RunBuffer, RunPipeline};
 
 use cull::{
     ARG_STRIDE, CullBuffers, CullPipeline, INSTANCE_STRIDE, LodTemplateConfig, Params, UploadCache,
@@ -77,9 +79,6 @@ pub(super) struct IndirectBatch {
     pub(super) instance_base: u32,
 }
 
-/// Extra indirect batch ranges reserved for MultiMesh3d LOD levels 1 and 2.
-pub(super) type LodCommands = HashMap<usize, [Option<IndirectBatch>; 2]>;
-
 const CULL_WORKGROUP_BYTES: u32 =
     crate::shader::builtin::culling::PBR_CULL_COMPACT_MAIN_REFLECTION.workgroup_storage_bytes;
 const _: () = assert!(
@@ -115,7 +114,7 @@ impl CullLimits {
         limits: &wgpu::Limits,
         flags: wgpu::DownlevelFlags,
         format: wgpu::TextureUsages,
-        multi_draw: bool,
+        layout: CommandLayout,
     ) -> Option<Self> {
         let required = wgpu::DownlevelFlags::COMPUTE_SHADERS
             | wgpu::DownlevelFlags::INDIRECT_EXECUTION
@@ -125,9 +124,9 @@ impl CullLimits {
             .max_storage_buffer_binding_size
             .min(limits.max_buffer_size);
         let workgroups = u64::from(limits.max_compute_workgroups_per_dimension).pow(2);
-        let arguments = (storage / cull::argument_stride(multi_draw))
+        let arguments = (storage / cull::argument_stride(layout))
             .min(workgroups)
-            .min(u64::from(u32::MAX / 4)) as usize;
+            .min(u64::from(u32::MAX / 6)) as usize;
         let instances = (storage / INSTANCE_STRIDE)
             .min(workgroups.saturating_mul(u64::from(WORKGROUP_SIZE)))
             .min(u64::from(u32::MAX / 2)) as usize;
@@ -137,7 +136,8 @@ impl CullLimits {
             && instances > 0
             && limits.max_uniform_buffer_binding_size >= size_of::<Params>() as u64
             && limits.max_buffer_size >= size_of::<Params>() as u64
-            && limits.max_bindings_per_bind_group >= 8
+            && limits.max_bindings_per_bind_group
+                >= 8 + u32::from(layout == CommandLayout::RunCounts)
             && limits.max_sampled_textures_per_shader_stage >= 1
             && limits.max_storage_buffers_per_shader_stage >= 6
             && limits.max_storage_textures_per_shader_stage >= 1
@@ -155,7 +155,10 @@ impl CullLimits {
             && limits.max_compute_workgroup_size_y
                 >= nara_render_core::shader::builtin::DEPTH_PYRAMID_REDUCE_WORKGROUP_SIZE[1])
             .then(|| Self {
-                pool: PageCapacity::new(limits),
+                pool: PageCapacity::for_tier(
+                    limits,
+                    nara_render_core::gpu::PlatformTier::for_target(),
+                ),
                 arguments,
                 instances,
                 max_storage_bytes: storage,
@@ -271,6 +274,7 @@ impl LodHistoryState {
 struct CullView {
     published: Option<RenderPresentationStamp>,
     stats: Option<GpuDrivenStats>,
+    submission: super::MaterialSubmissionStats,
     recorded: Option<(RenderPresentationStamp, GpuDrivenStats)>,
     history: TemporalHistory,
     lod_history: LodHistoryState,
@@ -281,7 +285,7 @@ struct CullView {
     instance_count: u32,
     slot_stride: u32,
     argument_count: u32,
-    lod_commands: LodCommands,
+    runs: Vec<MegaIndirectRun>,
 }
 
 /// Manages per-view Hi-Z occlusion culling, indirect draw pools, and shadow culling buffers.
@@ -290,11 +294,13 @@ pub(super) struct GpuDriven {
     epoch: Option<GpuEpoch>,
     limits: Option<CullLimits>,
     multi_draw: bool,
+    pub(super) shared_first_instance: bool,
     pub(super) config: GpuDrivenConfig,
     views: ViewResourceMap<ViewKey, CullView>,
     pipelines: Option<(CullPipeline, HizPipelines)>,
     shadow_pipeline: Option<ShadowCullPipeline>,
     scratch: CullScratch,
+    run_rows: Vec<[u32; 2]>,
     pub(super) shadow_scratch: ShadowCullScratch,
     pub(super) pool: MeshPool,
 }
@@ -303,10 +309,8 @@ impl GpuDriven {
     pub(super) fn prepare_device(&mut self, gpu: &GpuContext) {
         if self.epoch != Some(gpu.epoch()) {
             let config = self.config;
-            let multi_draw = gpu
-                .device()
-                .features()
-                .contains(wgpu::Features::MULTI_DRAW_INDIRECT_COUNT)
+            let caps = gpu.capabilities().material_submission;
+            let multi_draw = caps.supports_native_mdi_count()
                 && nara_render_core::gpu::supports_safe_multi_draw_indirect_count(
                     &gpu.adapter().get_info(),
                 );
@@ -319,12 +323,13 @@ impl GpuDriven {
                         gpu.adapter()
                             .get_texture_format_features(wgpu::TextureFormat::R32Float)
                             .allowed_usages,
-                        multi_draw,
+                        CommandLayout::new(multi_draw, caps.supports_shared_indirect_stream()),
                     )
                 } else {
                     None
                 },
                 multi_draw,
+                shared_first_instance: caps.supports_shared_indirect_stream(),
                 config,
                 ..Self::default()
             };
@@ -349,6 +354,7 @@ impl GpuDriven {
         if self.cull_limits().is_none() {
             return true;
         }
+        let compact = self.command_layout() == CommandLayout::RunCounts;
         let (cull, hiz) = self.pipelines.get_or_insert_with(|| {
             (
                 CullPipeline::new(device, cache),
@@ -356,6 +362,9 @@ impl GpuDriven {
             )
         });
         if index < 4 {
+            if compact && index == 2 {
+                cull.run_pipeline(device);
+            }
             let hit = cull.resident(index);
             cull.pipeline(device, index);
             hit
@@ -380,10 +389,14 @@ impl GpuDriven {
         if self.shadow_limits().is_none() {
             return true;
         }
-        self.shadow_pipeline
-            .get_or_insert_with(|| ShadowCullPipeline::new(device, cache))
-            .pipeline(device, stage)
-            .1
+        let compact = self.command_layout() == CommandLayout::RunCounts;
+        let pipeline = self
+            .shadow_pipeline
+            .get_or_insert_with(|| ShadowCullPipeline::new(device, cache));
+        if compact && stage == ShadowCullStage::Finalize {
+            pipeline.run_pipeline(device);
+        }
+        pipeline.pipeline(device, stage).1
     }
 
     pub(super) fn supports_indirect(&self) -> bool {
@@ -402,7 +415,11 @@ impl GpuDriven {
     }
 
     pub(super) fn shadow_command_bytes(&self) -> u64 {
-        shadow_cull::shadow_command_bytes(self.multi_draw)
+        self.command_layout().stride()
+    }
+
+    pub(super) fn command_layout(&self) -> CommandLayout {
+        CommandLayout::new(self.multi_draw, self.shared_first_instance)
     }
 
     pub(super) fn shadow_limits(&self) -> Option<CullLimits> {
@@ -541,7 +558,12 @@ impl GpuDriven {
         }
     }
 
-    pub(super) fn publish(&mut self, frame: &RenderFramePacket, pool: (usize, u64)) {
+    pub(super) fn publish(
+        &mut self,
+        frame: &RenderFramePacket,
+        pool: (usize, u64),
+        submission: impl Fn(RenderViewId) -> super::MaterialSubmissionStats,
+    ) {
         let target = frame.target().logical_id();
         let empty = self.empty_stats();
         let stamp = frame.presentation_stamp();
@@ -562,6 +584,7 @@ impl GpuDriven {
             (stats.pool_pages, stats.pool_bytes) = pool;
             entry.published = Some(stamp);
             entry.stats = Some(stats);
+            entry.submission = submission(view.id);
             entry.history.publish(stamp);
             entry.lod_history.publish(stamp);
         }
@@ -575,6 +598,15 @@ impl GpuDriven {
 
     pub(super) fn stats(&self, target: RenderTarget, view: RenderViewId) -> Option<GpuDrivenStats> {
         self.views.get(&(target, view))?.stats
+    }
+
+    pub(super) fn submission_stats(
+        &self,
+        target: RenderTarget,
+        view: RenderViewId,
+    ) -> Option<super::MaterialSubmissionStats> {
+        let entry = self.views.get(&(target, view))?;
+        entry.published.map(|_| entry.submission)
     }
 
     pub(super) fn published_stats(
@@ -596,9 +628,10 @@ impl GpuDriven {
             &mut RenderPassContext<'_>,
             &mut CullScratch,
             &mut MeshPool,
-            &mut LodCommands,
+            &mut Vec<MegaIndirectRun>,
         ) -> Result<(), WgpuRenderError>,
     ) -> Result<(), WgpuRenderError> {
+        let layout = self.command_layout();
         let device = context.device;
         let (cull, hiz) = self.pipelines.get_or_insert_with(|| {
             let cache = context.pipeline_cache();
@@ -650,12 +683,7 @@ impl GpuDriven {
         };
         let pyramid = entry.pyramid.as_ref().ok_or(missing_cull_data())?;
         let camera_origin = metadata.map_or_else(fallback_origin, |data| data.camera_position);
-        fill(
-            context,
-            &mut self.scratch,
-            &mut self.pool,
-            &mut entry.lod_commands,
-        )?;
+        fill(context, &mut self.scratch, &mut self.pool, &mut entry.runs)?;
         let instance_count = self.scratch.bounds.len() as u32;
         let slot_stride = self.scratch.slot_stride;
         let argument_count = self.scratch.argument_count();
@@ -666,7 +694,7 @@ impl GpuDriven {
             instance_count,
             slot_stride,
             argument_count,
-            self.multi_draw,
+            layout,
         )?;
         let buffer_generation = buffers.lod_history_generation;
         if history_reset {
@@ -687,12 +715,25 @@ impl GpuDriven {
                 key.viewport,
                 clip,
                 (previous_clip, lod_history_valid),
-                self.multi_draw,
+                (self.multi_draw, self.shared_first_instance),
                 camera_origin,
                 self.config.resolved_min_screen_pixels(),
                 (instance_count, argument_count, slot_stride),
             ),
         );
+        if layout == CommandLayout::RunCounts && !entry.runs.is_empty() {
+            RunBuffer::upload(
+                &mut buffers.runs,
+                context,
+                cull.run_pipeline(device),
+                &buffers.params,
+                &buffers.arguments,
+                &entry.runs,
+                &mut self.run_rows,
+            );
+        } else {
+            buffers.runs = None;
+        }
         buffers.bind(device, cull, &pyramid.view);
         context.record_scope("3d.cull.pass1", |context| {
             cull.dispatch(context, buffers, (instance_count, argument_count), false)
@@ -785,6 +826,7 @@ impl GpuDriven {
         camera_origin: Vec3,
         lod_distance_scale: f32,
     ) -> Result<ShadowIndirectView<'_>, WgpuRenderError> {
+        let layout = self.command_layout();
         let device = context.device;
         let pipeline = self
             .shadow_pipeline
@@ -798,7 +840,7 @@ impl GpuDriven {
             ShadowTarget::Csm => &mut entry.csm_shadow,
             ShadowTarget::Atlas => &mut entry.atlas_shadow,
         };
-        let buffers = ShadowCullBuffers::fit(slot, context, &self.shadow_scratch, self.multi_draw)?;
+        let buffers = ShadowCullBuffers::fit(slot, context, &self.shadow_scratch, layout)?;
         let command_count = self.shadow_scratch.templates.len() as u32;
         let layer_count = self.shadow_scratch.layers.len() as u32;
         let slots_per_layer = self.shadow_scratch.slots_per_layer;
@@ -810,15 +852,30 @@ impl GpuDriven {
             camera_origin: camera_origin.to_array(),
             lod_distance_scale,
             multi_draw: self.multi_draw.into(),
-            padding: [0; 3],
+            shared_first_instance: self.shared_first_instance.into(),
+            run_count: self.shadow_scratch.runs.len() as u32,
+            padding: 0,
         };
+        if layout == CommandLayout::RunCounts && params.run_count > 0 {
+            RunBuffer::upload(
+                &mut buffers.runs,
+                context,
+                pipeline.run_pipeline(device),
+                &buffers.params,
+                &buffers.arguments,
+                &self.shadow_scratch.runs,
+                &mut self.run_rows,
+            );
+        } else {
+            buffers.runs = None;
+        }
         buffers.upload(context, &self.shadow_scratch, params);
         buffers.bind(device, pipeline);
         pipeline.dispatch(context, buffers, params)?;
         Ok(ShadowIndirectView::new(
             buffers,
             params,
-            &self.shadow_scratch.layers,
+            &self.shadow_scratch,
             context.device.limits().max_bind_groups > 3,
         ))
     }
@@ -836,8 +893,9 @@ impl GpuDriven {
             arguments: entry.argument_count,
             slot_stride: entry.slot_stride,
             clear_custom_group: context.device.limits().max_bind_groups > 3,
-            lod_commands: &entry.lod_commands,
+            runs: &entry.runs,
             multi_draw: self.multi_draw,
+            shared_first_instance: self.shared_first_instance,
         })
     }
 }
@@ -943,65 +1001,92 @@ pub(super) struct IndirectView<'a> {
     arguments: u32,
     slot_stride: u32,
     pub(super) clear_custom_group: bool,
-    pub(super) lod_commands: &'a LodCommands,
+    pub(super) runs: &'a [MegaIndirectRun],
     multi_draw: bool,
+    shared_first_instance: bool,
 }
 
-impl IndirectView<'_> {
-    pub(super) fn draw(
+impl<'a> IndirectView<'a> {
+    pub(super) fn draw_run(
         self,
+        state: &mut super::draw::DrawState<'a>,
         pass: &mut wgpu::RenderPass<'_>,
-        batch: IndirectBatch,
-        submeshes: u32,
+        index: usize,
         instances: u32,
         recovery: bool,
     ) -> usize {
         let region = u32::from(recovery);
-        let slot = region * self.slot_stride + batch.instance_base;
-        let base = region * self.arguments + batch.argument;
+        let run = &self.runs[index];
+        let slot = region * self.slot_stride + run.slot_base;
+        let base = region * self.arguments + run.command_range.start;
         draw_indirect(
+            state,
             pass,
             self.args,
-            self.slots,
+            (self.slots, self.shared_first_instance),
             slot..slot + instances,
-            base..base + submeshes,
-            self.multi_draw.then_some(2 * self.arguments),
+            base..base + run.command_range.len() as u32,
+            self.multi_draw.then_some((
+                2 * self.arguments,
+                region * self.runs.len() as u32 + index as u32,
+            )),
         )
     }
 }
 
 // Main and shadow passes both place the native count array after all commands.
-fn draw_indirect(
+fn draw_indirect<'a>(
+    state: &mut super::draw::DrawState<'a>,
     pass: &mut wgpu::RenderPass<'_>,
     args: &wgpu::Buffer,
-    slots: &wgpu::Buffer,
+    (slots, shared): (&'a wgpu::Buffer, bool),
     instances: std::ops::Range<u32>,
     commands: std::ops::Range<u32>,
-    count_base: Option<u32>,
+    count_base: Option<(u32, u32)>,
 ) -> usize {
     let offset = |index: u32| u64::from(index) * INDIRECT_INSTANCE_STRIDE;
-    pass.set_vertex_buffer(
-        1,
-        slots.slice(offset(instances.start)..offset(instances.end)),
-    );
-    let draws = if let Some(base) = count_base
-        && commands.len() > 1
+    debug_assert!(!instances.is_empty() && offset(instances.end) <= slots.size());
+    if shared {
+        state.bind_indirect_slots(pass, slots);
+    } else {
+        state.clear_indirect_slots(pass);
+        state.stats.indirect_slot_binds += 1;
+        pass.set_vertex_buffer(
+            1,
+            slots.slice(offset(instances.start)..offset(instances.end)),
+        );
+    }
+    let stats = &mut state.stats;
+    let draws = if let Some((total, run)) = count_base
+        && (shared || commands.len() > 1)
     {
+        let (start, count) = if shared {
+            (total + commands.start, 2 * total + run)
+        } else {
+            (commands.start, total + commands.start)
+        };
+        stats.native_mdi_calls += 1;
         pass.multi_draw_indexed_indirect_count(
             args,
-            u64::from(commands.start) * ARG_STRIDE,
+            u64::from(start) * ARG_STRIDE,
             args,
-            u64::from(base + commands.start) * ARG_STRIDE,
+            u64::from(count) * ARG_STRIDE,
             commands.len() as u32,
         );
         1
     } else {
+        // Metal currently takes this fallback loop because `wgpu-hal` Metal leaves
+        // `draw_indexed_indirect_count` unimplemented (`//TODO` through `wgpu` v31.0.1 / trunk);
+        // once upstream exposes `MULTI_DRAW_INDIRECT_COUNT` via Metal ICBs, `count_base` activates automatically.
+        stats.indirect_draw_calls += commands.len();
         for argument in commands.clone() {
             pass.draw_indexed_indirect(args, u64::from(argument) * ARG_STRIDE);
         }
         commands.len()
     };
-    pass.set_vertex_buffer(1, None);
+    if !shared {
+        pass.set_vertex_buffer(1, None);
+    }
     draws
 }
 
@@ -1065,18 +1150,20 @@ pub(super) fn cull_main(
     (batches, scene, slots): (&ViewBatches, &Scene, &[u32]),
     vertices: &mut Vec<Vertex>,
 ) -> Result<(), WgpuRenderError> {
+    let shared = driven.shared_first_instance;
     driven.cull_main(
         context,
         (view, samples == MsaaSamples::X4),
         || batches.camera.mapping.world_to_clip_matrix(),
         || batches.camera.relative_origin(None),
-        |context, scratch, pool, extra| {
+        |context, scratch, pool, runs| {
             fill_views(
                 scratch,
                 context,
                 (batches, scene, slots),
                 (pool, vertices),
-                extra,
+                runs,
+                shared,
             )
         },
     )
@@ -1126,9 +1213,11 @@ fn fill_views(
     context: &mut RenderPassContext<'_>,
     (batches, scene, slots): (&ViewBatches, &Scene, &[u32]),
     (pool, vertices): (&mut MeshPool, &mut Vec<Vertex>),
-    extra: &mut LodCommands,
+    runs: &mut Vec<MegaIndirectRun>,
+    shared: bool,
 ) -> Result<(), WgpuRenderError> {
-    extra.clear();
+    runs.clear();
+    let mut previous = None;
     let batches_iter = || {
         batches
             .opaque()
@@ -1147,7 +1236,7 @@ fn fill_views(
     scratch.reserve_templates(batches.indirect_arguments as usize)?;
     let mut layout_hasher = DefaultHasher::new();
     let mut next_arg = batches.indirect_arguments;
-    for (batch, id) in batches_iter() {
+    for (index, (batch, id)) in batches_iter().enumerate() {
         let draw = &scene.instances.draws[batch.draw];
         let pooled = if standalone_indirect(scene, draw) {
             None
@@ -1157,6 +1246,28 @@ fn fill_views(
                     .ok_or(missing_cull_data())?,
             )
         };
+        // Custom layouts, auxiliary streams and distance LODs are standalone.
+        let key = pooled
+            .as_ref()
+            .filter(|_| {
+                shared
+                    && !draw.multi.is_some_and(|m| {
+                        m.lod_count > 0 || scene.instances.shadow_proxy(draw.entity).is_some()
+                    })
+            })
+            .map(|mesh| {
+                let material = scene.instances.materials.get(draw.material);
+                (
+                    mesh.page_id(),
+                    batch.layer,
+                    super::pipeline::MeshPipeline::for_draw(draw, material.alpha),
+                    material.uses_tier2,
+                    material.binding_key(draw.material, scene.bindless.contains(draw.material)),
+                    draw.route.scene_color,
+                )
+            });
+        let merge = key.is_some() && key == previous;
+        previous = key;
         let instances = &slots[batch.instances.start as usize..batch.instances.end as usize];
         let mut lod_meshes = [None, None];
         let mut transitions = [[f32::INFINITY, 0.0]; 2];
@@ -1244,9 +1355,16 @@ fn fill_views(
                 };
                 next_arg += submeshes;
                 next_slot += instances.len() as u32;
-                extra.entry(batch.draw).or_insert([None, None])[lod as usize - 1] = Some(current);
                 current
             };
+            MegaIndirectRun::append(
+                runs,
+                index,
+                lod as usize,
+                current.argument..current.argument + submeshes,
+                current.instance_base,
+                merge && lod == 0,
+            );
             if pooled.is_none() {
                 context.mesh_buffers(&mesh.0)?;
             }

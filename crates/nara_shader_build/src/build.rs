@@ -113,12 +113,18 @@ pub enum BuiltinCapabilities {
     Default,
     Empty,
     Immediates,
+    BindlessArrays,
 }
 
 impl BuiltinCapabilities {
     fn into_naga(self) -> Capabilities {
         match self {
             Self::Default => Capabilities::default(),
+            Self::BindlessArrays => {
+                Capabilities::default()
+                    | Capabilities::TEXTURE_AND_SAMPLER_BINDING_ARRAY
+                    | Capabilities::TEXTURE_AND_SAMPLER_BINDING_ARRAY_NON_UNIFORM_INDEXING
+            }
             Self::Empty => Capabilities::empty(),
             Self::Immediates => Capabilities::IMMEDIATES,
         }

@@ -28,6 +28,9 @@ fn webgpu_core_weighted_oit() {
 #[test]
 fn webgpu_core_pbr_binding_budget() {
     for (name, source) in builtin::all_builtins() {
+        if name.contains("BINDLESS") {
+            continue;
+        }
         if name.starts_with("PBR_MATERIAL_") || name.starts_with("PBR_VIEW_") {
             // These bases are linked with hooks in the material matrix below.
             continue;
@@ -485,4 +488,26 @@ fn webgpu_core_mtoon_replay_extensions_compose_within_budget() {
             );
         }
     }
+}
+
+#[test]
+fn only_native_lean_variants_require_binding_arrays() {
+    use naga::valid::{Capabilities, ValidationFlags, Validator};
+    let mut count = 0;
+    for (name, source) in builtin::all_builtins() {
+        if !matches!(name, "PBR_LEAN_BINDLESS" | "PBR_LEAN_BINDLESS_NO_CLOUD") {
+            assert!(!source.contains("binding_array"), "{name}");
+            continue;
+        }
+        count += 1;
+        assert!(source.contains("wgpu_binding_array"));
+        let module = naga::front::wgsl::parse_str(source).unwrap();
+        let caps = Capabilities::default()
+            | Capabilities::TEXTURE_AND_SAMPLER_BINDING_ARRAY
+            | Capabilities::TEXTURE_AND_SAMPLER_BINDING_ARRAY_NON_UNIFORM_INDEXING;
+        Validator::new(ValidationFlags::all(), caps)
+            .validate(&module)
+            .unwrap();
+    }
+    assert_eq!(count, 2);
 }

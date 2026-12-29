@@ -66,11 +66,21 @@ impl DeviceData {
         .resolve(draw.route.scene_color);
         let key = variants.key;
         let kind = variants.primary;
-        let (prepared, custom_group) =
-            self.material_pipeline(context, kind, draw, material, scene_color, frame)?;
+        let bindless = scene.bindless.contains(draw.material);
+        let (prepared, custom_group) = self.material_pipeline(
+            context,
+            kind,
+            draw,
+            (material, bindless),
+            scene_color,
+            frame,
+        )?;
         let tier = prepared.tier;
         let textures = (pass.uses_surface(key.alpha) && !matches!(pass, DrawPass::Motion(_, true)))
             .then(|| {
+                if bindless {
+                    return self.images.bindless_group();
+                }
                 self.images.material(
                     context,
                     (tier, self.pipelines.material_layout(tier)),
@@ -107,6 +117,7 @@ impl DeviceData {
         Ok(DrawCommand {
             index,
             batch: 0,
+            run: 0,
             mesh,
             pipeline: prepared.pipeline,
             textures,
@@ -130,7 +141,9 @@ impl DeviceData {
         self.commands
             .try_reserve(batches.size_hint().1.unwrap_or(0))
             .map_err(|_| WgpuRenderError::Capacity("3D draw commands"))?;
-        for (batch_index, batch) in batches.enumerate() {
+        let mut batches = batches.enumerate();
+        let mut cursor = 0;
+        while let Some((batch_index, batch)) = batches.next() {
             let indirect = batch.indirect.is_some() && record.indirect.is_some();
             let mut command = self.command(
                 context,
@@ -141,6 +154,41 @@ impl DeviceData {
                 indirect,
             )?;
             command.batch = batch_index;
+            if let Some((view, first)) = record.indirect.zip(batch.indirect) {
+                // A filtered replay (MToon outlines) may omit whole runs.
+                while view
+                    .runs
+                    .get(cursor)
+                    .is_some_and(|run| run.command_range.start != first.argument)
+                {
+                    cursor += 1;
+                }
+                let run = view
+                    .runs
+                    .get(cursor)
+                    .ok_or_else(super::gpu_driven::missing_cull_data)?;
+                command.run = cursor;
+                cursor += command.lod_count();
+                let tail = run.batch_range.len() - 1;
+                if cfg!(debug_assertions) {
+                    for _ in 0..tail {
+                        let (_, next) = batches
+                            .next()
+                            .ok_or_else(super::gpu_driven::missing_cull_data)?;
+                        let other = self.command(
+                            context,
+                            record.mesh_draw_context(),
+                            next.draw,
+                            pass,
+                            scene_color,
+                            true,
+                        )?;
+                        debug_assert!(next.indirect.is_some() && command.shares_state(&other));
+                    }
+                } else if tail > 0 && batches.nth(tail - 1).is_none() {
+                    return Err(super::gpu_driven::missing_cull_data());
+                }
+            }
             self.commands.push(command);
         }
         Ok(())
@@ -257,6 +305,7 @@ enum CommandMesh {
 pub(super) struct DrawCommand {
     index: usize,
     pub(super) batch: usize,
+    run: usize,
     mesh: CommandMesh,
     pipeline: wgpu::RenderPipeline,
     textures: Option<wgpu::BindGroup>,
@@ -269,7 +318,9 @@ pub(super) struct DrawCommand {
 /// Scope this state to one contiguous run of mesh commands in a render pass.
 #[derive(Default)]
 pub(super) struct DrawState<'a> {
+    pub(super) stats: super::MaterialSubmissionStats,
     page: Option<&'a PooledMesh>,
+    indirect_slots: Option<&'a wgpu::Buffer>,
     pipeline: Option<&'a wgpu::RenderPipeline>,
     textures: Option<&'a wgpu::BindGroup>,
     // A cleared slot is distinct from an unknown binding at pass entry.
@@ -285,8 +336,46 @@ fn binding_changed<T: Copy + PartialEq>(bound: &mut Option<T>, next: T) -> bool 
 }
 
 impl<'a> DrawState<'a> {
+    pub(super) fn resume(record: ViewRecord<'_>) -> Self {
+        Self {
+            stats: record.recording.submission.get(),
+            ..Self::default()
+        }
+    }
+
+    pub(super) fn bind_indirect_slots(
+        &mut self,
+        pass: &mut wgpu::RenderPass<'_>,
+        slots: &'a wgpu::Buffer,
+    ) {
+        if binding_changed(&mut self.indirect_slots, slots) {
+            pass.set_vertex_buffer(1, slots.slice(..));
+            self.stats.indirect_slot_binds += 1;
+        }
+    }
+
+    pub(super) fn clear_indirect_slots(&mut self, pass: &mut wgpu::RenderPass<'_>) {
+        if self.indirect_slots.take().is_some() {
+            pass.set_vertex_buffer(1, None);
+        }
+    }
+
+    pub(super) fn reset_bindings(&mut self, pass: &mut wgpu::RenderPass<'_>) {
+        self.clear_indirect_slots(pass);
+        *self = Self {
+            stats: self.stats,
+            ..Self::default()
+        };
+    }
+
+    pub(super) fn finish(mut self, pass: &mut wgpu::RenderPass<'_>, record: ViewRecord<'_>) {
+        self.clear_indirect_slots(pass);
+        record.recording.submission.set(self.stats);
+    }
+
     fn bind_page(&mut self, pass: &mut wgpu::RenderPass<'_>, mesh: &'a PooledMesh) {
         if self.page.is_none_or(|bound| !bound.shares_page(mesh)) {
+            self.stats.mesh_page_binds += 1;
             mesh.bind(pass, true);
             self.page = Some(mesh);
         }
@@ -294,6 +383,15 @@ impl<'a> DrawState<'a> {
 }
 
 impl DrawCommand {
+    pub(super) fn shares_state(&self, other: &Self) -> bool {
+        self.view == other.view
+            && self.pipeline == other.pipeline
+            && self.textures == other.textures
+            && self.custom_group == other.custom_group
+            && self.lods.iter().chain(&other.lods).all(Option::is_none)
+            && matches!((&self.mesh,&other.mesh), (CommandMesh::Pooled(a),CommandMesh::Pooled(b)) if a.shares_page(b))
+    }
+
     pub(super) fn draw<'a>(
         &'a self,
         state: &mut DrawState<'a>,
@@ -301,11 +399,15 @@ impl DrawCommand {
         scene: &Scene,
         instances: Range<u32>,
     ) -> usize {
+        state.clear_indirect_slots(pass);
         // Direct draws bind allocation slices and use mesh-local vertex indices.
         state.page = None;
         self.bind_pipeline(state, pass, false);
         match &self.mesh {
-            CommandMesh::Pooled(mesh) => mesh.bind(pass, false),
+            CommandMesh::Pooled(mesh) => {
+                state.stats.mesh_page_binds += 1;
+                mesh.bind(pass, false);
+            }
             CommandMesh::Standalone(mesh) => {
                 let indices = if self.wireframe_edges {
                     &mesh.wireframe_indices
@@ -315,12 +417,14 @@ impl DrawCommand {
                 let Some(indices) = indices.as_ref().filter(|indices| indices.count != 0) else {
                     return 0;
                 };
+                state.stats.mesh_page_binds += 1;
                 pass.set_vertex_buffer(0, mesh.vertex_buffer.slice(..));
                 if let Some(aux) = &mesh.aux_buffer {
                     pass.set_vertex_buffer(AuxVertex::BUFFER_SLOT, aux.slice(..));
                 }
                 pass.set_index_buffer(indices.buffer.slice(..), indices.format);
                 if self.wireframe_edges {
+                    state.stats.direct_draw_calls += 1;
                     pass.draw_indexed(0..indices.count, 0, instances);
                     return 1;
                 }
@@ -328,6 +432,7 @@ impl DrawCommand {
         }
         let mut draws = 0;
         for range in index_ranges(&scene.instances.draws[self.index].mesh.0) {
+            state.stats.direct_draw_calls += 1;
             pass.draw_indexed(range, 0, instances.clone());
             draws += 1;
         }
@@ -383,7 +488,7 @@ impl DrawCommand {
         }
     }
 
-    pub(super) fn bind_shadow_mesh<'a>(
+    pub(super) fn bind_mesh_level<'a>(
         &'a self,
         state: &mut DrawState<'a>,
         pass: &mut wgpu::RenderPass<'_>,
@@ -393,12 +498,13 @@ impl DrawCommand {
         self.bind_pipeline(state, pass, indirect.unwrap_or(false));
         if level != 0 {
             state.page = None;
-            bind_indirect_mesh(pass, &self.lods[level - 1].as_ref().unwrap().0);
+            bind_indirect_mesh(state, pass, &self.lods[level - 1].as_ref().unwrap().0);
         } else {
             match &self.mesh {
                 CommandMesh::Pooled(mesh) if indirect.is_some() => state.bind_page(pass, mesh),
                 CommandMesh::Pooled(mesh) => {
                     state.page = None;
+                    state.stats.mesh_page_binds += 1;
                     mesh.bind(pass, false);
                 }
                 CommandMesh::Standalone(mesh) => {
@@ -410,7 +516,7 @@ impl DrawCommand {
                     {
                         return false;
                     }
-                    bind_indirect_mesh(pass, mesh);
+                    bind_indirect_mesh(state, pass, mesh);
                 }
             }
         }
@@ -425,11 +531,13 @@ impl DrawCommand {
 
     pub(super) fn draw_bound_lod(
         &self,
+        state: &mut DrawState<'_>,
         pass: &mut wgpu::RenderPass<'_>,
         scene: &Scene,
         instances: Range<u32>,
         level: usize,
     ) -> usize {
+        state.clear_indirect_slots(pass);
         let key = if level == 0 {
             &scene.instances.draws[self.index].mesh
         } else {
@@ -437,6 +545,7 @@ impl DrawCommand {
         };
         let mut draws = 0;
         for range in index_ranges(&key.0) {
+            state.stats.direct_draw_calls += 1;
             pass.draw_indexed(range, 0, instances.clone());
             draws += 1;
         }
@@ -447,42 +556,26 @@ impl DrawCommand {
         &'a self,
         state: &mut DrawState<'a>,
         pass: &mut wgpu::RenderPass<'_>,
-        record: ViewRecord<'_>,
+        record: ViewRecord<'a>,
         batch: &DrawBatch,
         recovery: bool,
     ) -> usize {
-        let Some((indirect, first)) = record.indirect.zip(batch.indirect) else {
+        let Some((indirect, _)) = record.indirect.zip(batch.indirect) else {
             return self.draw(state, pass, record.scene, batch.instances.clone());
         };
-        self.bind_pipeline(state, pass, indirect.clear_custom_group);
-        let instances = batch.instances.len() as u32;
-        match &self.mesh {
-            CommandMesh::Pooled(mesh) => state.bind_page(pass, mesh),
-            CommandMesh::Standalone(mesh) => {
-                state.page = None;
-                bind_indirect_mesh(pass, mesh);
-            }
-        }
-        let submeshes =
-            index_ranges(&record.scene.instances.draws[self.index].mesh.0).count() as u32;
-        let mut draws = indirect.draw(pass, first, submeshes, instances, recovery);
-        if let Some(commands) = indirect.lod_commands.get(&batch.draw) {
-            for (&command, (mesh, key)) in commands.iter().flatten().zip(self.lods.iter().flatten())
-            {
-                state.page = None;
-                bind_indirect_mesh(pass, mesh);
-                draws += indirect.draw(
+        let mut draws = 0;
+        for level in 0..self.lod_count() {
+            if self.bind_mesh_level(state, pass, level, Some(indirect.clear_custom_group)) {
+                draws += indirect.draw_run(
+                    state,
                     pass,
-                    command,
-                    index_ranges(&key.0).count() as u32,
-                    instances,
+                    self.run + level,
+                    batch.instances.len() as u32,
                     recovery,
                 );
             }
         }
-        if matches!(&self.mesh, CommandMesh::Standalone(mesh) if mesh.aux_buffer.is_some()) {
-            pass.set_vertex_buffer(AuxVertex::BUFFER_SLOT, None);
-        }
+        self.unbind_aux(pass);
         draws
     }
 
@@ -493,21 +586,25 @@ impl DrawCommand {
         clear: bool,
     ) {
         if binding_changed(&mut state.pipeline, &self.pipeline) {
+            state.stats.pipeline_binds += 1;
             pass.set_pipeline(&self.pipeline);
         }
         if let Some(textures) = &self.textures
             && binding_changed(&mut state.textures, textures)
         {
+            state.stats.material_group_binds += 1;
             pass.set_bind_group(2, textures, &[]);
         }
         let custom = self.custom_group.as_ref();
         if (custom.is_some() || clear) && binding_changed(&mut state.custom, custom) {
+            state.stats.custom_group_binds += 1;
             pass.set_bind_group(MATERIAL_BIND_GROUP, custom, &[]);
         }
     }
 }
 
-fn bind_indirect_mesh(pass: &mut wgpu::RenderPass<'_>, mesh: &GpuMesh) {
+fn bind_indirect_mesh(state: &mut DrawState<'_>, pass: &mut wgpu::RenderPass<'_>, mesh: &GpuMesh) {
+    state.stats.mesh_page_binds += 1;
     let index = mesh.indices.as_ref().expect("indirect mesh has index data");
     pass.set_index_buffer(index.buffer.slice(..), index.format);
     pass.set_vertex_buffer(0, mesh.vertex_buffer.slice(..));
