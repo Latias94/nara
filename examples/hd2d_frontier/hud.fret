@@ -1,0 +1,47 @@
+@fret(1)
+
+skin Screen {
+    w: 100vw
+    h: 100vh
+    pad: 24px
+    align: .start
+    hit: .passthrough
+}
+
+skin Lacquer {
+    pad: 14px
+    pad_start: 20px
+    pad_end: 20px
+    gap: 5px
+    bg: #0c1828df
+    border_width: 1px
+    border_color: #deb16cbd
+    radius: 4px
+    hit: .none
+}
+
+skin Gold {
+    font_size: 20px
+    font_weight: 700
+    color: #ffd586
+}
+
+export component Badge() {
+    col(skin: Screen) {
+        col(skin: Lacquer) {
+            text("Lantern Crossing · HD-2D", skin: Gold)
+            text("Dusk", key: "mode", font_size: 14px, color: #a7e6e4)
+            text("Quest", key: "quest", font_size: 16px, color: #fff3da)
+        }
+    }
+}
+
+export component Conversation() {
+    col(skin: Screen, distribute: .end, align: .center) {
+        col(skin: Lacquer, w: 880px, pad: 22px, gap: 10px) {
+            text("Keeper", key: "speaker", skin: Gold)
+            text("...", key: "body", font_size: 23px, color: #fff7ed, h: 36px)
+            text("Continue", key: "actions", font_size: 18px, color: #93f1dc)
+        }
+    }
+}
