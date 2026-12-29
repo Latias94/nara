@@ -322,15 +322,18 @@ pub(super) mod automatic {
     }
 
     impl AutomaticRt {
-        pub(in crate::gpu) fn prepare_device(&mut self, gpu: &GpuContext) {
-            if gpu.is_lost() || !gpu.supports_inline_ray_query() {
-                *self = Self::default();
-            } else if self
+        pub(in crate::gpu) fn invalidate_if_stale(&mut self, gpu: &GpuContext) {
+            if self
                 .gpu
                 .as_ref()
-                .is_none_or(|old| old.epoch() != gpu.epoch())
+                .is_some_and(|old| old.epoch() != gpu.epoch() || gpu.is_lost())
             {
-                self.binding = None;
+                *self = Self::default();
+            }
+        }
+
+        pub(in crate::gpu) fn prepare_device(&mut self, gpu: &GpuContext) {
+            if self.gpu.is_none() && !gpu.is_lost() && gpu.supports_inline_ray_query() {
                 self.gpu = Some(gpu.clone());
             }
         }
@@ -356,6 +359,66 @@ pub(super) mod automatic {
         }
     }
 
+    #[cfg(test)]
+    fn mixed_views(world: &mut World) -> (ExtractedViews, ExtractedView) {
+        use nara_core::{Mat3, Mat4};
+        use nara_render_core::{
+            RenderLayerMask, RenderTarget, RenderViewId, ViewMapping2d, ViewMapping3d, ViewportRect,
+        };
+
+        let viewport = ViewportRect::new(0, 0, 32, 32).unwrap();
+        let view = |camera, mapping: nara_render_core::ViewMapping| {
+            ExtractedView::from_camera(
+                RenderViewId::try_acquire().unwrap(),
+                camera,
+                RenderLayerMask::DEFAULT,
+                RenderTarget::PrimaryWindow,
+                viewport,
+                mapping,
+                0,
+                None,
+            )
+        };
+        let custom = world
+            .spawn((
+                crate::Camera::pbr_3d(),
+                ViewPipelineId::new("test.custom"),
+                SsrSettings::default(),
+            ))
+            .id();
+        // Even an explicit stock pipeline selection cannot turn a 2D mapping into 3D.
+        let flat = world
+            .spawn((
+                crate::Camera::flat_2d(),
+                ViewPipelineId::RENDER_3D,
+                DdgiVolume3d::default(),
+            ))
+            .id();
+        let stock = world
+            .spawn((crate::Camera::pbr_3d(), SsrSettings::default()))
+            .id();
+        let mapping = ViewMapping3d::new(Mat4::IDENTITY).unwrap();
+        let mut views = ExtractedViews::default();
+        views.push(view(custom, mapping.into()));
+        views.push(view(
+            flat,
+            ViewMapping2d::orthographic(Mat3::IDENTITY, 2., viewport)
+                .unwrap()
+                .into(),
+        ));
+        (views, view(stock, mapping.into()))
+    }
+
+    #[test]
+    fn only_stock_views_with_3d_mappings_request_automatic_rt() {
+        let mut world = World::new();
+        let (views, stock) = mixed_views(&mut world);
+        for view in views.as_slice() {
+            assert!(!requested(&world, view));
+        }
+        assert!(requested(&world, &stock));
+    }
+
     #[test]
     #[ignore = "requires native GPU with EXPERIMENTAL_RAY_QUERY"]
     fn bridge_tracks_the_live_world_pool_and_device_epoch() {
@@ -376,6 +439,23 @@ pub(super) mod automatic {
             eprintln!("Skipping RT on {:?}", gpu.adapter().get_info());
             return;
         }
+        let mut scene = World::new();
+        scene.init_resource::<Bridge>();
+        scene.spawn(super::tests::cube());
+        let (views, stock) = mixed_views(&mut scene);
+        scene.insert_resource(views);
+        let pool = MeshPool::default();
+        let mut rt = AutomaticRt::default();
+        rt.prepare_device(&gpu);
+        rt.bind(&scene, &pool);
+        let mut schedule = nara_ecs::Schedule::default();
+        schedule.add_systems(publish);
+        schedule.run(&mut scene);
+        assert!(!scene.contains_resource::<ActiveRtScene>());
+        scene.resource_mut::<ExtractedViews>().push(stock);
+        schedule.run(&mut scene);
+        assert!(scene.contains_resource::<ActiveRtScene>());
+
         let mut worlds = [World::new(), World::new()];
         for world in &mut worlds {
             world.init_resource::<Bridge>();
@@ -403,18 +483,31 @@ pub(super) mod automatic {
         let old = binding(b);
         assert_eq!(old.upgrade().unwrap().gpu.epoch(), gpu.epoch());
         let next = request();
-        extract(&mut pass, b, &next);
+        assert!(pass.gpu.is_none());
+        pass.prewarm_pso_manifest(&next, &Default::default(), &Default::default(), |_| None)
+            .unwrap();
         assert!(old.upgrade().is_none());
+        assert!(pass.automatic_rt.as_ref().unwrap().gpu.is_none());
+        extract(&mut pass, b, &next);
         assert_eq!(binding(b).upgrade().unwrap().gpu.epoch(), next.epoch());
         pass.clear_caches();
         assert!(binding(b).upgrade().is_none());
         extract(&mut pass, b, &next);
+        let rebound = binding(b);
+        assert!(rebound.upgrade().is_some());
+        pass.set_pso_manifest_with_shaders(Default::default(), []);
+        pass.step_background_prewarm(&gpu, 1).unwrap();
+        assert!(rebound.upgrade().is_none());
+        extract(&mut pass, b, &gpu);
         assert!(binding(b).upgrade().is_some());
         drop(pass);
         assert!(binding(b).upgrade().is_none());
     }
 
     fn requested(world: &World, view: &ExtractedView) -> bool {
+        if view.mapping_3d().is_none() || view.pipeline(world) != ViewPipelineId::RENDER_3D {
+            return false;
+        }
         let camera = view.camera_entity;
         world
             .get::<SsrSettings>(camera)
@@ -588,7 +681,7 @@ mod tests {
     use nara_core::{Color, Mat4, Vec3};
     use nara_scene::spatial::Transform;
 
-    fn cube() -> (Mesh3d, StandardMaterial, GlobalTransform) {
+    pub(super) fn cube() -> (Mesh3d, StandardMaterial, GlobalTransform) {
         (
             Mesh3d::from_mesh(crate::geometry::cuboid(Vec3::ONE).unwrap()),
             StandardMaterial::default(),

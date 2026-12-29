@@ -97,3 +97,64 @@ fn prewarm_plans_shadow_cull_oit_and_msaa_surface_resolves() {
         }
     }
 }
+
+#[test]
+fn epoch_invalidation_clears_both_reports_and_replays_declared_demands() {
+    use nara_render_core::gpu::RenderViewPass;
+
+    let request = || {
+        let mut descriptor = wgpu::InstanceDescriptor::new_without_display_handle_from_env();
+        descriptor.backends = wgpu::Backends::NOOP;
+        descriptor.backend_options.noop.enable = true;
+        GpuContext::request(wgpu::Instance::new(descriptor), None).unwrap()
+    };
+    let first = request();
+    let next = request();
+    let row = PsoManifestEntry {
+        tier: MaterialLayoutTier::LeanPbr,
+        alpha: PsoAlphaMode::Opaque,
+        topology: MeshTopology::TriangleList,
+        double_sided: false,
+        uses_scene_color: false,
+        custom_shader: None,
+        shader_digest: None,
+        passes: PsoPassMask::MESH,
+    };
+    let mut pass = Gpu3dPass::default();
+    pass.set_pso_manifest_with_shaders(PsoManifest::new([row]).unwrap(), []);
+    let format = wgpu::TextureFormat::Rgba16Float;
+    pass.queue_startup_pso_material(format, MsaaSamples::Off, Default::default(), row);
+    pass.queue_background_pso_view(format, MsaaSamples::X4, Default::default());
+    let warm = |pass: &mut Gpu3dPass, gpu: &GpuContext| {
+        pass.step_startup_prewarm(gpu, None).unwrap();
+        pass.step_background_prewarm(gpu, 2).unwrap();
+        assert!(pass.startup_prewarm_report().unwrap().resident > 0);
+        assert!(
+            pass.startup_prewarm
+                .as_ref()
+                .unwrap()
+                .background
+                .report
+                .resident
+                > 0
+        );
+    };
+    let assert_reset = |pass: &Gpu3dPass| {
+        assert_eq!(
+            pass.startup_prewarm_report(),
+            Some(PsoPrewarmReport::default())
+        );
+        assert_eq!(
+            pass.startup_prewarm.as_ref().unwrap().background.report,
+            PsoPrewarmReport::default()
+        );
+    };
+    warm(&mut pass, &first);
+    pass.prewarm_pso_manifest(&next, &Default::default(), &Default::default(), |_| None)
+        .unwrap();
+    assert_reset(&pass);
+    warm(&mut pass, &next);
+    pass.clear_caches();
+    assert_reset(&pass);
+    warm(&mut pass, &next);
+}

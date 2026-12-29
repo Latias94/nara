@@ -696,7 +696,7 @@ fn mrt_prewarm_avoids_cold_pipelines_on_first_opaque_frame() {
     use nara_pbr_shader::{
         MaterialLayoutTier, PsoAlphaMode, PsoManifest, PsoManifestEntry, PsoPassMask,
     };
-    let gpu = request_gpu();
+    let gpu = vulkan();
     let manifest = PsoManifest::new([PsoManifestEntry {
         tier: MaterialLayoutTier::FullPbr,
         alpha: PsoAlphaMode::Opaque,

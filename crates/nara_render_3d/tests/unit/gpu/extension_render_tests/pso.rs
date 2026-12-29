@@ -69,11 +69,6 @@ pub(super) fn stock() -> PsoManifestEntry {
     }
 }
 
-fn lean_mesh_layouts(pass: &Gpu3dPass) -> usize {
-    let pipelines = &pass.gpu.as_ref().unwrap().pipelines;
-    1 + usize::from(pipelines.material_lean_bindless_layout.is_some())
-}
-
 fn targets() -> PsoPrewarmTarget {
     PsoPrewarmTarget {
         color_formats: vec![wgpu::TextureFormat::Rgba16Float],

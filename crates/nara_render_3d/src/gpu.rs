@@ -556,6 +556,11 @@ impl Gpu3dPass {
     }
 
     fn reset_device_epoch(&mut self, context: &GpuContext) {
+        // Frame extraction can bind RT before the first DeviceData allocation.
+        #[cfg(not(target_family = "wasm"))]
+        if let Some(rt) = &mut self.automatic_rt {
+            rt.invalidate_if_stale(context);
+        }
         if self
             .gpu
             .as_ref()

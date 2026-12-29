@@ -659,6 +659,15 @@ fn bindless_lean_wgpu_validation_and_steady_state() {
 
 #[cfg(not(target_family = "wasm"))]
 #[test]
+fn bindless_slot_growth_reuses_the_group_until_capacity_is_exceeded() {
+    let gpu = validation_gpu();
+    if crate::gpu::material::bindless_limits(&gpu).is_some() {
+        super::render_tests::bindless::validate_slot_growth(gpu);
+    }
+}
+
+#[cfg(not(target_family = "wasm"))]
+#[test]
 fn noop_mega_indirect_separates_static_and_dynamic_csm() {
     super::render_tests::mega_indirect::validate_mobility(validation_gpu());
 }

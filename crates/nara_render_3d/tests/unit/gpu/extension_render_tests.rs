@@ -3,6 +3,11 @@
 use super::readback as common;
 include!("../../common/extensions.rs");
 
+pub(super) fn lean_mesh_layouts(pass: &Gpu3dPass) -> usize {
+    let pipelines = &pass.gpu.as_ref().unwrap().pipelines;
+    1 + usize::from(pipelines.material_lean_bindless_layout.is_some())
+}
+
 #[path = "extension_render_tests/compute_csm.rs"]
 mod compute_csm;
 #[path = "oit_tests.rs"]

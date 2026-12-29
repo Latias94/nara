@@ -347,3 +347,42 @@ impl ImageBindings {
         })
     }
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn bindless_slot_growth_caps_at_whole_slots_under_both_device_limits() {
+        let stride = size_of::<BindlessLeanSlots>() as u64;
+        let cap = 77 * stride + stride - 1;
+        for (buffer, storage) in [(cap, 2 * cap), (2 * cap, cap)] {
+            let limits = wgpu::Limits {
+                max_buffer_size: buffer,
+                max_storage_buffer_binding_size: storage,
+                ..Default::default()
+            };
+            let allocate =
+                |required| BindlessPlan::slot_allocation(required, 64, Some(1), 2, &limits);
+            assert_eq!(allocate(77).unwrap(), Some(77));
+            assert!(matches!(
+                allocate(78),
+                Err(WgpuRenderError::Capacity("nara_lean_material_slots"))
+            ));
+        }
+    }
+
+    #[test]
+    fn bindless_changed_payload_isolated_from_earlier_target_in_same_frame() {
+        // A changed payload needs its own buffer even if the first target only reused
+        // last frame's bytes. The replacement retains headroom for the next frame.
+        let limits = wgpu::Limits::default();
+        let allocate = |required, frame| {
+            BindlessPlan::slot_allocation(required, 512, Some(91), frame, &limits)
+        };
+        assert_eq!(allocate(502, 91).unwrap(), Some(512));
+        assert_eq!(allocate(4, 91).unwrap(), Some(512));
+        assert_eq!(allocate(4, 92).unwrap(), None);
+        assert_eq!(allocate(505, 92).unwrap(), None);
+    }
+}

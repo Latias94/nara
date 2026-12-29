@@ -1,5 +1,4 @@
 use super::*;
-use crate::gpu::material::BindlessPlan;
 use nara_asset::{TextureRef, image::AddressMode};
 use nara_render_core::gpu::BindlessLeanSlots;
 
@@ -101,12 +100,7 @@ fn pass(probe: &mut Probe) -> &mut Gpu3dPass {
         .unwrap()
 }
 
-#[test]
-fn bindless_slot_growth_reuses_the_group_until_capacity_is_exceeded() {
-    let gpu = super::super::tests::noop_gpu(None);
-    if crate::gpu::material::bindless_limits(&gpu).is_none() {
-        return;
-    }
+pub(in crate::gpu::gpu_driven) fn validate_slot_growth(gpu: GpuContext) {
     let mut probe = Probe::with_gpu(gpu);
     let image = image_target(288, 288);
     let mut world = World::new();
@@ -139,38 +133,6 @@ fn bindless_slot_growth_reuses_the_group_until_capacity_is_exceeded() {
         );
         previous = Some(buffer.clone());
     }
-}
-
-#[test]
-fn bindless_slot_growth_caps_at_whole_slots_under_both_device_limits() {
-    let stride = size_of::<BindlessLeanSlots>() as u64;
-    let cap = 77 * stride + stride - 1;
-    for (buffer, storage) in [(cap, 2 * cap), (2 * cap, cap)] {
-        let limits = wgpu::Limits {
-            max_buffer_size: buffer,
-            max_storage_buffer_binding_size: storage,
-            ..Default::default()
-        };
-        let allocate = |required| BindlessPlan::slot_allocation(required, 64, Some(1), 2, &limits);
-        assert_eq!(allocate(77).unwrap(), Some(77));
-        assert!(matches!(
-            allocate(78),
-            Err(WgpuRenderError::Capacity("nara_lean_material_slots"))
-        ));
-    }
-}
-
-#[test]
-fn bindless_changed_payload_isolated_from_earlier_target_in_same_frame() {
-    // A changed payload needs its own buffer even if the first target only reused
-    // last frame's bytes. The replacement retains headroom for the next frame.
-    let limits = wgpu::Limits::default();
-    let allocate =
-        |required, frame| BindlessPlan::slot_allocation(required, 512, Some(91), frame, &limits);
-    assert_eq!(allocate(502, 91).unwrap(), Some(512));
-    assert_eq!(allocate(4, 91).unwrap(), Some(512));
-    assert_eq!(allocate(4, 92).unwrap(), None);
-    assert_eq!(allocate(505, 92).unwrap(), None);
 }
 
 fn check_color(pixels: &[[u8; 4]], view: ExtractedView, i: u8, expected: [u8; 3]) {
