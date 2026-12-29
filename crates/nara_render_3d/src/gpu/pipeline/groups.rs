@@ -139,6 +139,7 @@ impl PipelineGroup {
 
 impl MaterialPipelineKey {
     pub(super) fn physical(mut self, pass: PassPipeline) -> PipelineKey {
+        self.bindless &= pass.uses_material_group();
         if self.tier == MaterialLayoutTier::LeanPbr
             && !self.transmission
             && !matches!(pass, PassPipeline::Sky(..))
