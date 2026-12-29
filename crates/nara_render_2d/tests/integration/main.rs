@@ -52,6 +52,7 @@ mod skeleton2d_and_gpu_particles {
         reason = "nextest groups the native probes by prefix"
     )]
     mod skeleton2d_and_gpu_particles;
+    mod spine2d;
 }
 #[cfg(feature = "sprite-render")]
 mod spatial_presentation;
