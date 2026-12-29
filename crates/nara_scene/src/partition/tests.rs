@@ -184,7 +184,12 @@ fn moving_state_rebuilds_the_index_when_grid_ticks_match() {
         .remove_resource::<WorldPartitionState>()
         .unwrap();
     assert_eq!(
-        state.demand.desired.keys().copied().collect::<Vec<_>>(),
+        state
+            .demand
+            .desired
+            .keys()
+            .map(|region| region.scene)
+            .collect::<Vec<_>>(),
         [first_scene]
     );
     assert_eq!(
@@ -199,7 +204,12 @@ fn moving_state_rebuilds_the_index_when_grid_ticks_match() {
     let state = second.world().resource::<WorldPartitionState>();
     assert_eq!(state.index_build_count, 2);
     assert_eq!(
-        state.demand.desired.keys().copied().collect::<Vec<_>>(),
+        state
+            .demand
+            .desired
+            .keys()
+            .map(|region| region.scene)
+            .collect::<Vec<_>>(),
         [second_scene]
     );
 }
@@ -241,7 +251,7 @@ fn reset_cancels_preloads_and_unloads_active_instances_before_reloading() {
     app.update_with_delta(Duration::ZERO).unwrap();
     let world = app.world_mut().unwrap();
     let ChunkPhase::Preloading(preload) =
-        world.resource::<WorldPartitionState>().chunks[&pending].phase
+        world.resource::<WorldPartitionState>().chunks[&RegionId::new(pending, [0; 3])].phase
     else {
         panic!("second chunk should still be preloading");
     };
@@ -252,7 +262,9 @@ fn reset_cancels_preloads_and_unloads_active_instances_before_reloading() {
             .is_some()
     );
     world.resource_scope(|world, mut state: nara_ecs::Mut<WorldPartitionState>| {
+        state.set_streaming_resources(17, []);
         state.reset(&mut world.resource_mut::<SceneManager>());
+        assert_eq!(state.streaming_budget_report().device_generation, 17);
         assert!(state.chunks.is_empty());
         assert!(state.demand.desired.is_empty());
         assert_eq!(state.world_id, None);
@@ -323,10 +335,10 @@ fn moving_sources_test_only_nearby_cells_of_a_shared_resident_scene() {
                 ))
                 .id()
         });
+        let owner = RegionId::new(resident, cell(0, resident).coord);
         world.resource_mut::<WorldPartitionState>().chunks.insert(
-            resident,
+            owner,
             Chunk {
-                region: RegionId::new(resident, [0, 0, 0]),
                 phase: ChunkPhase::Backoff {
                     retry_at: u64::MAX,
                     inputs: None,
@@ -340,7 +352,7 @@ fn moving_sources_test_only_nearby_cells_of_a_shared_resident_scene() {
                 .resource::<WorldPartitionState>()
                 .demand
                 .desired
-                .contains_key(&unloaded)
+                .contains_key(&RegionId::new(unloaded, cell(0, unloaded).coord))
         );
 
         for (position, expected_resident) in [(1.75, true), (2.25, false)] {
@@ -350,8 +362,13 @@ fn moving_sources_test_only_nearby_cells_of_a_shared_resident_scene() {
             }
             app.update_with_delta(Duration::ZERO).unwrap();
             let state = app.world().resource::<WorldPartitionState>();
-            assert_eq!(state.chunks.contains_key(&resident), expected_resident);
-            assert!(!state.demand.desired.contains_key(&unloaded));
+            assert_eq!(state.chunks.contains_key(&owner), expected_resident);
+            assert!(
+                !state
+                    .demand
+                    .desired
+                    .contains_key(&RegionId::new(unloaded, cell(0, unloaded).coord))
+            );
             assert!(
                 (1..=32).contains(&state.demand.visited_cells),
                 "explicit bounds: {explicit}, visited {} cells",
@@ -665,6 +682,20 @@ fn shared_texture_survives_twenty_boundary_crossings_and_a_teleport() {
             .collect(),
     });
     let product = AssetProductRef::primary(texture);
+    let region = |scene| {
+        RegionId::new(
+            scene,
+            [
+                if scene == far {
+                    50
+                } else {
+                    i32::from(scene == b)
+                },
+                0,
+                0,
+            ],
+        )
+    };
     let mut row =
         WorldPartitionState::resource_account(product, nara_asset::AssetVersion::from_raw(9));
     row.disk_payload_bytes = 13;
@@ -679,7 +710,7 @@ fn shared_texture_survives_twenty_boundary_crossings_and_a_teleport() {
         5,
         scenes.map(|owner| {
             let mut entry = row.clone();
-            entry.owner_partitions = vec![owner, owner];
+            entry.owner_partitions = vec![region(owner), region(owner)];
             entry
         }),
     );
@@ -716,7 +747,10 @@ fn shared_texture_survives_twenty_boundary_crossings_and_a_teleport() {
             assert_eq!(report.totals, accounting::StreamingTotals::default());
             return;
         }
-        assert_eq!(owners.unwrap().owner_partitions, expected);
+        assert_eq!(
+            owners.unwrap().owner_partitions,
+            expected.iter().copied().map(region).collect::<Vec<_>>()
+        );
         assert_eq!(report.totals.gpu_allocated_page_bytes, 64);
         assert_eq!(report.totals.gpu_effective_bytes, 48);
         let payload = report
@@ -781,7 +815,7 @@ fn disk_cpu_and_page_pressure_throttle_speculation_without_rebuilding_demand() {
                 AssetProductRef::primary(scene),
                 nara_asset::AssetVersion::ZERO,
             );
-            row.owner_partitions = vec![scene];
+            row.owner_partitions = vec![RegionId::new(scene, [1, 0, 0])];
             row.disk_payload_bytes = 4;
             row.cpu_decoded_bytes = 8;
             row.gpu_allocated_page_bytes = if scene == big { 64 } else { 16 };
@@ -797,7 +831,7 @@ fn disk_cpu_and_page_pressure_throttle_speculation_without_rebuilding_demand() {
         let state = app.world().resource::<WorldPartitionState>();
         assert_eq!(state.index_build_count, 1);
         assert_eq!(state.preload_count(), count);
-        assert!(!state.chunks.contains_key(&big));
+        assert!(!state.chunks.contains_key(&RegionId::new(big, [1, 0, 0])));
     }
 }
 
@@ -835,7 +869,7 @@ fn equally_near_ready_scenes_activate_the_lower_pressure_revision_first() {
                 AssetProductRef::primary(texture),
                 nara_asset::AssetVersion::from_raw(revision),
             );
-            row.owner_partitions.push(scene);
+            row.owner_partitions.push(RegionId::new(scene, [0; 3]));
             row.gpu_allocated_page_bytes = bytes;
             row
         }),
@@ -857,4 +891,24 @@ fn equally_near_ready_scenes_activate_the_lower_pressure_revision_first() {
     let state = app.world().resource::<WorldPartitionState>();
     assert!(state.instance(small).is_some());
     assert!(state.instance(large).is_none());
+}
+
+#[test]
+fn multiple_cells_share_a_canonical_region_across_reordering() {
+    let mut grid = grid_with_cell(5);
+    let scene = grid.cells[0].scene;
+    grid.cells.push(WorldPartitionCell {
+        coord: [-2, 0, 0],
+        ..grid.cells[0]
+    });
+    let mut index = PartitionIndex::default();
+    grid.cell_size = 1.;
+    let expected = RegionId::new(scene, [-2, 0, 0]);
+    for _ in 0..2 {
+        assert!(index.update(&grid, &mut 0));
+        assert_eq!(index.region_at([5.5, 0.5, 0.5]), Some(expected));
+        assert_eq!(index.region_at([-1.5, 0.5, 0.5]), Some(expected));
+        assert_eq!(index.owner(scene), expected);
+        grid.cells.reverse();
+    }
 }

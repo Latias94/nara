@@ -251,11 +251,16 @@ impl SceneActivationKey {
 pub struct SceneActivationGate {
     publish_participants: BTreeSet<String>,
     retire_participants: BTreeSet<String>,
-    pending_publish: BTreeMap<SceneActivationKey, BTreeSet<String>>,
+    pending_publish: BTreeMap<SceneActivationKey, PublishBarrier>,
     pending_retire: BTreeMap<SceneActivationKey, BTreeSet<String>>,
     aborted: BTreeSet<SceneActivationKey>,
     // Only late readers opt in. Ordinary gate users never accumulate receipts.
     cancelled: BTreeMap<String, BTreeSet<SceneActivationKey>>,
+}
+
+struct PublishBarrier {
+    participants: BTreeSet<String>,
+    waiting: BTreeSet<String>,
 }
 
 impl SceneActivationGate {
@@ -288,8 +293,8 @@ impl SceneActivationGate {
         self.cancelled.remove(participant);
         self.publish_participants.remove(participant);
         self.retire_participants.remove(participant);
-        for waiting in self.pending_publish.values_mut() {
-            waiting.remove(participant);
+        for barrier in self.pending_publish.values_mut() {
+            barrier.waiting.remove(participant);
         }
         for waiting in self.pending_retire.values_mut() {
             waiting.remove(participant);
@@ -317,16 +322,20 @@ impl SceneActivationGate {
             return false;
         }
         self.pending_publish
-            .insert(key, self.publish_participants.clone());
+            .entry(key)
+            .or_insert_with(|| PublishBarrier {
+                participants: self.publish_participants.clone(),
+                waiting: self.publish_participants.clone(),
+            });
         true
     }
 
     /// Records a `PrePublish` readiness acknowledgement from `participant`.
     pub fn ack_publish(&mut self, key: SceneActivationKey, participant: &str) -> bool {
-        let Some(waiting) = self.pending_publish.get_mut(&key) else {
+        let Some(barrier) = self.pending_publish.get_mut(&key) else {
             return false;
         };
-        waiting.remove(participant)
+        barrier.waiting.remove(participant)
     }
 
     #[must_use]
@@ -338,7 +347,7 @@ impl SceneActivationGate {
     pub fn is_publish_acked(&self, key: SceneActivationKey) -> bool {
         self.pending_publish
             .get(&key)
-            .is_none_or(BTreeSet::is_empty)
+            .is_some_and(|barrier| barrier.waiting.is_empty())
             && !self.aborted.contains(&key)
     }
 
@@ -367,8 +376,8 @@ impl SceneActivationGate {
 
     /// Clears a `PrePublish` barrier when `SceneManager` cancels or fails a pending request.
     pub fn cancel_publish(&mut self, key: SceneActivationKey) {
-        if let Some(waiting) = self.pending_publish.remove(&key) {
-            for participant in waiting {
+        if let Some(barrier) = self.pending_publish.remove(&key) {
+            for participant in barrier.participants {
                 if let Some(keys) = self.cancelled.get_mut(&participant) {
                     keys.insert(key);
                 }
@@ -412,7 +421,9 @@ impl SceneActivationGate {
 
     #[must_use]
     pub fn is_retire_acked(&self, key: SceneActivationKey) -> bool {
-        self.pending_retire.get(&key).is_none_or(BTreeSet::is_empty)
+        self.pending_retire
+            .get(&key)
+            .is_some_and(BTreeSet::is_empty)
     }
 
     /// Consumes a satisfied `Retiring` barrier right before despawning entities.
