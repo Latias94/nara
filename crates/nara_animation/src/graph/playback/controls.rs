@@ -12,6 +12,7 @@ impl AnimationGraphPlayer {
     #[must_use]
     pub fn new(graph: Handle<AnimationGraph>) -> Self {
         Self {
+            presentation: GraphPresentation::default(),
             graph,
             clock: SimClock::Fixed,
             parameters: BTreeMap::new(),
@@ -26,22 +27,13 @@ impl AnimationGraphPlayer {
             active_notify_windows: BTreeMap::new(),
             sync_group_bindings: BTreeMap::new(),
             sync_groups: BTreeMap::new(),
-            update_cadence: AnimationUpdateCadence::EVERY_TICK,
-            uro_tick: 0,
-            uro_skipped_pose_evals: 0,
-            uro_accumulated_delta: Duration::ZERO,
-            pending_inertialize_cut: None,
-            transition_blend_mode: TransitionBlendMode::CrossFade,
-            inertializer: GraphInertializer::new(),
+            single_cut_transitions: false,
             #[cfg(feature = "skeletal-3d")]
             skeletal_scalars: Vec::new(),
             playing: true,
             sampling: false,
             runtime: None,
             candidate: None,
-            snapshot: Snapshot::new(),
-            dead_blend: None,
-            hot_reload_blend_duration: Duration::from_millis(150),
             bindings: Bindings::new(),
             held_fields: Vec::new(),
             error: None,
@@ -64,16 +56,17 @@ impl AnimationGraphPlayer {
     pub fn restart(&mut self) {
         self.runtime = None;
         self.navigation.clear();
+        self.presentation.request_halflives.clear();
         self.candidate = None;
-        self.snapshot = Snapshot::new();
-        self.dead_blend = None;
+        self.presentation.snapshot = Snapshot::new();
+        self.presentation.dead_blend = None;
         self.active_notify_windows.clear();
         self.sync_groups.clear();
-        self.uro_tick = 0;
-        self.uro_skipped_pose_evals = 0;
-        self.uro_accumulated_delta = Duration::ZERO;
-        self.pending_inertialize_cut = None;
-        self.inertializer.reset();
+        self.presentation.uro_tick = 0;
+        self.presentation.uro_skipped_pose_evals = 0;
+        self.presentation.uro_accumulated_delta = Duration::ZERO;
+        self.presentation.pending_inertialize_cut = None;
+        self.presentation.inertializer.reset();
         #[cfg(feature = "skeletal-3d")]
         self.skeletal_scalars.clear();
         self.playing = true;
@@ -227,33 +220,65 @@ impl AnimationGraphPlayer {
         &mut self,
         mode: TransitionBlendMode,
     ) -> Result<(), AnimationGraphError> {
-        if let TransitionBlendMode::Inertialize { halflife_secs } = mode
-            && !(halflife_secs.is_finite() && halflife_secs > 0.0)
-        {
-            return Err(AnimationGraphError::InvalidInertializeHalflife);
-        }
-        self.transition_blend_mode = mode;
+        self.single_cut_transitions = match mode {
+            TransitionBlendMode::CrossFade => false,
+            TransitionBlendMode::Inertialize { halflife_secs } => {
+                if !(halflife_secs.is_finite() && halflife_secs > 0.0) {
+                    return Err(AnimationGraphError::InvalidInertializeHalflife);
+                }
+                self.presentation.transition_halflife = halflife_secs;
+                true
+            }
+        };
         Ok(())
     }
 
     #[must_use]
     pub const fn transition_blend_mode(&self) -> TransitionBlendMode {
-        self.transition_blend_mode
+        if self.single_cut_transitions {
+            TransitionBlendMode::Inertialize {
+                halflife_secs: self.presentation.transition_halflife,
+            }
+        } else {
+            TransitionBlendMode::CrossFade
+        }
     }
 
     /// Whether an `afterpose` spring inertialization offset is currently decaying.
     #[must_use]
     pub fn is_inertializing(&self) -> bool {
-        self.inertializer.is_active()
+        self.presentation.inertializer.is_active()
     }
 
+    fn check_window_count(&self, added: usize, replaced: usize) -> Result<(), AnimationGraphError> {
+        let count = self
+            .notify_windows
+            .values()
+            .map(|v| v.1.len())
+            .sum::<usize>();
+        #[cfg(feature = "skeletal-3d")]
+        let count = count
+            + self
+                .skeletal_notify_windows
+                .values()
+                .map(|v| v.1.len())
+                .sum::<usize>();
+        if added > 4096 - (count - replaced) {
+            return Err(AnimationGraphError::NotifyBudgetExceeded);
+        }
+        Ok(())
+    }
     /// Registers rollback-safe Anim Notify State windows (`Begin` / `Tick` / `End`) on a property clip.
     pub fn set_notify_windows(
         &mut self,
         clip: Handle<PropertyAnimationClip>,
         windows: Vec<AnimNotifyStateWindow>,
     ) -> Result<(), AnimationGraphError> {
-        validate_notify_windows(&windows)?;
+        self.check_window_count(
+            windows.len(),
+            self.notify_windows.get(&clip).map_or(0, |v| v.1.len()),
+        )?;
+        validate_notify_windows(windows.as_slice())?;
         self.notify_config_rev = self.notify_config_rev.wrapping_add(1);
         if windows.is_empty() {
             self.notify_windows.remove(&clip);
@@ -271,7 +296,13 @@ impl AnimationGraphPlayer {
         clip: Handle<crate::SkeletalClipAsset>,
         windows: Vec<AnimNotifyStateWindow>,
     ) -> Result<(), AnimationGraphError> {
-        validate_notify_windows(&windows)?;
+        self.check_window_count(
+            windows.len(),
+            self.skeletal_notify_windows
+                .get(&clip)
+                .map_or(0, |v| v.1.len()),
+        )?;
+        validate_notify_windows(windows.as_slice())?;
         self.notify_config_rev = self.notify_config_rev.wrapping_add(1);
         if windows.is_empty() {
             self.skeletal_notify_windows.remove(&clip);
@@ -282,9 +313,10 @@ impl AnimationGraphPlayer {
         Ok(())
     }
 
-    /// Configures Update Rate Optimization (URO) cadence for pose evaluation decimation.
+    /// Configures Update Rate Optimization (URO) for presentation sampling.
+    /// Fixed clocks keep evaluating gameplay transforms and root motion every tick.
     pub fn set_update_cadence(&mut self, cadence: AnimationUpdateCadence) {
-        self.update_cadence = AnimationUpdateCadence {
+        self.presentation.update_cadence = AnimationUpdateCadence {
             eval_interval: cadence.eval_interval.max(1),
             phase_offset: cadence.phase_offset,
             offscreen: cadence.offscreen,
@@ -293,19 +325,38 @@ impl AnimationGraphPlayer {
 
     #[must_use]
     pub const fn update_cadence(&self) -> AnimationUpdateCadence {
-        self.update_cadence
+        self.presentation.update_cadence
     }
 
-    /// Number of deterministic simulation ticks advanced by this player.
+    /// Most recent presentation sample. Fixed gameplay reads ECS components instead.
+    pub fn presented_property(
+        &self,
+        entity: Entity,
+        component: &str,
+        path: &str,
+    ) -> Option<&KeyframeValue> {
+        self.presentation.snapshot.samples().find_map(|(i, v)| {
+            let f = self.bindings.field(&self.bindings, i);
+            (f.target == entity && f.component.as_str() == component && f.path.to_string() == path)
+                .then_some(v)
+        })
+    }
+    /// Display-only skeletal locals. Absent until the first visible sample after restore.
+    #[cfg(feature = "skeletal-3d")]
+    pub fn presented_locals(&self) -> Option<&[afterpose::Transform]> {
+        self.presentation.inertializer.presented_locals()
+    }
+
+    /// Number of presentation ticks since the last restart or restore.
     #[must_use]
     pub const fn uro_tick(&self) -> u64 {
-        self.uro_tick
+        self.presentation.uro_tick
     }
 
-    /// Number of simulation ticks where pose evaluation/writeback was skipped by URO.
+    /// Number of ticks where presentation sampling was skipped by URO.
     #[must_use]
     pub const fn uro_skipped_pose_evals(&self) -> u64 {
-        self.uro_skipped_pose_evals
+        self.presentation.uro_skipped_pose_evals
     }
 
     /// Binds a state's blend space or clip node to a named phase-aligned sync group at runtime.
@@ -396,15 +447,23 @@ impl AnimationGraphPlayer {
             return Err(AnimationGraphError::TransitionLimit);
         }
         self.next_request = self.next_request.wrapping_add(1);
-        self.navigation.insert(
+        let replaced = self.navigation.insert(
             machine,
             StateRequest {
                 id: self.next_request,
                 state: state.to_owned(),
                 duration,
-                inertialize_halflife,
             },
         );
+        if let Some(old) = replaced {
+            self.presentation.request_halflives.remove(&old.id);
+        }
+        if let Some(halflife) = inertialize_halflife {
+            debug_assert!(duration.is_zero());
+            self.presentation
+                .request_halflives
+                .insert(self.next_request, halflife);
+        }
         Ok(())
     }
 
@@ -454,7 +513,7 @@ impl AnimationGraphPlayer {
 
     /// Sets the duration of the next graph reload's pose offset. Zero applies an immediate cut.
     pub fn set_hot_reload_blend_duration(&mut self, duration: Duration) {
-        self.hot_reload_blend_duration = duration;
+        self.presentation.hot_reload_blend_duration = duration;
     }
 
     /// The committed state of the root state machine, including its crossfade destination.

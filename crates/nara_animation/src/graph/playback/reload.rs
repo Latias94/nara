@@ -155,11 +155,15 @@ impl Snapshot {
         Self(BTreeMap::new())
     }
 
+    pub(super) fn samples(&self) -> impl Iterator<Item = (usize, &Value)> {
+        self.0.iter().map(|(&i, f)| (i, &f.value))
+    }
     pub(super) fn capture(
         &self,
         world: &World,
         fields: BindingFields<'_>,
         samples: &[(usize, Value)],
+        display_only: bool,
         delta: Duration,
     ) -> Self {
         let fields = fields.with_world(world, None);
@@ -168,7 +172,9 @@ impl Snapshot {
                 .iter()
                 .map(|(index, sample)| {
                     let field = fields.field(*index);
-                    let value = if matches!(field.native_rest, Some(NativeRest::Rotation(_))) {
+                    let value = if display_only
+                        || matches!(field.native_rest, Some(NativeRest::Rotation(_)))
+                    {
                         sample.clone()
                     } else {
                         read(world, field, sample).unwrap_or_else(|_| sample.clone())
@@ -651,38 +657,4 @@ fn normalize(rotation: Quat) -> Option<Quat> {
     Vec4::from(rotation)
         .try_normalize()
         .map(|channels| Quat::from_array(channels.to_array()))
-}
-
-impl CommittedField {
-    fn encode(&self, out: &mut nara_app::FixedBytes<'_>) {
-        crate::checkpoint::value(out, &self.value);
-        for v in self.velocity {
-            out.f64(v);
-        }
-    }
-}
-impl Snapshot {
-    pub(super) fn encode(&self, out: &mut nara_app::FixedBytes<'_>) {
-        out.len_prefix(self.0.len());
-        for (&i, field) in &self.0 {
-            out.len_prefix(i);
-            field.encode(out);
-        }
-    }
-}
-impl DeadBlend {
-    pub(super) fn encode(&self, out: &mut nara_app::FixedBytes<'_>) {
-        out.duration(self.duration);
-        out.duration(self.elapsed);
-        out.len_prefix(self.offsets.len());
-        for (&i, v) in &self.offsets {
-            out.len_prefix(i);
-            v.outgoing.encode(out);
-            crate::checkpoint::value(out, &v.destination);
-            out.option(v.settle.as_ref(), crate::checkpoint::value);
-            for x in v.relative_rotation.to_array() {
-                out.f32(x);
-            }
-        }
-    }
 }

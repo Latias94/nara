@@ -8,10 +8,7 @@
 use std::{collections::HashMap, sync::Arc};
 
 use nara_core::{Affine3A, Mat4, Vec3};
-use prepose::{
-    ClipBindingRef, FkError, LocalPose, PoseWriter, SampleError, ScaleInheritance,
-    local_to_skinning_matrices_mapped,
-};
+use prepose::{ClipBindingRef, FkError, SampleError, ScaleInheritance};
 
 use crate::{
     CompiledSkinLayout, DEFAULT_LOD_FAST_LANE_BONES, SkeletalClipAsset, SkeletalLodError,
@@ -220,6 +217,8 @@ pub enum CrowdEvalError {
     },
     #[error("crowd palette slot count exceeds u32::MAX")]
     PaletteSlotOverflow,
+    #[error("crowd matrix storage exceeds capacity")]
+    MatrixCapacity,
     #[error("uncompressed clip builder requires 1..=16 non-empty uniform frames and fps > 0")]
     InvalidClipInput,
     #[error(transparent)]
@@ -278,6 +277,7 @@ struct CachedPaletteEntry {
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 struct StaggerHistoryMeta {
+    tier: CrowdLodTier,
     agent_id: Option<u64>,
     clip_index: usize,
     clip_id: u64,
@@ -301,7 +301,6 @@ enum EvalJob {
         slot_index: usize,
         clip_index: usize,
         quantized_seconds: f64,
-        key: SharedPaletteCacheKey,
     },
 }
 
@@ -319,7 +318,8 @@ pub struct SkinnedCrowdEvaluator {
     clips: Vec<RegisteredClip>,
     shared_cache: HashMap<SharedPaletteCacheKey, CachedPaletteEntry>,
     prev_agent_count: usize,
-    prev_agent_meta: Vec<Option<StaggerHistoryMeta>>,
+    prev_agent_meta: HashMap<usize, (StaggerHistoryMeta, usize)>,
+    workers: Vec<SkeletalLodFastLane>,
     prev_agent_palettes: Vec<Mat4>,
     tick: u64,
 }
@@ -361,7 +361,8 @@ impl SkinnedCrowdEvaluator {
             clips: Vec::new(),
             shared_cache: HashMap::new(),
             prev_agent_count: 0,
-            prev_agent_meta: Vec::new(),
+            prev_agent_meta: HashMap::new(),
+            workers: Vec::new(),
             prev_agent_palettes: Vec::new(),
             tick: 0,
         })
@@ -440,7 +441,9 @@ impl SkinnedCrowdEvaluator {
             invalidate_stagger = true;
         }
         if invalidate_stagger {
-            self.prev_agent_meta.fill(None);
+            self.prev_agent_meta.clear();
+            self.workers.clear();
+            self.prev_agent_palettes = Vec::new();
         }
         self.policy = policy;
         self.evict_shared_cache();
@@ -452,7 +455,7 @@ impl SkinnedCrowdEvaluator {
         self.shared_cache.clear();
         self.prev_agent_count = 0;
         self.prev_agent_meta.clear();
-        self.prev_agent_palettes.clear();
+        self.prev_agent_palettes = Vec::new();
         self.tick = 0;
     }
 
@@ -520,6 +523,9 @@ impl SkinnedCrowdEvaluator {
                 clip_index,
                 clip_count: self.clips.len(),
             })?;
+        if !time_seconds.is_finite() {
+            return Err(SampleError::InvalidTime.into());
+        }
         Ok(self.build_shared_cache_key(clip, time_seconds))
     }
 
@@ -568,7 +574,7 @@ impl SkinnedCrowdEvaluator {
             self.tick = current_tick.wrapping_add(1);
             self.prev_agent_count = 0;
             self.prev_agent_meta.clear();
-            self.prev_agent_palettes.clear();
+            self.prev_agent_palettes = Vec::new();
             return Ok(CrowdEvaluationOutput {
                 joints_per_instance: joints_u32,
                 matrices: Arc::from([]),
@@ -618,6 +624,9 @@ impl SkinnedCrowdEvaluator {
                         clip_index: agent.clip_index,
                         clip_count: self.clips.len(),
                     })?;
+            if !agent.time_seconds.is_finite() {
+                return Err(SampleError::InvalidTime.into());
+            }
             let view_tier = self
                 .policy
                 .select_tier_for_views(agent.world_position, view_origins);
@@ -656,14 +665,19 @@ impl SkinnedCrowdEvaluator {
                 CrowdLodTier::Full | CrowdLodTier::FastLane => {
                     let unique_index = unique_agent_indices.len();
                     let meta = StaggerHistoryMeta {
+                        tier,
                         agent_id: agent.agent_id,
                         clip_index: agent.clip_index,
                         clip_id: clip.clip_id,
                         active_set_id: self.active_set_id,
                         scale_inheritance: scale_tag,
                     };
-                    let history_matches =
-                        history_same_len && self.prev_agent_meta[agent_idx] == Some(meta);
+                    let history_matches = history_same_len
+                        && agent.agent_id.is_some()
+                        && self
+                            .prev_agent_meta
+                            .get(&agent_idx)
+                            .is_some_and(|(old, _)| *old == meta);
                     let stagger_id = agent.agent_id.unwrap_or(agent_idx as u64);
                     let skip_for_stagger = tier == CrowdLodTier::FastLane
                         && stagger_divisor > 1
@@ -695,7 +709,7 @@ impl SkinnedCrowdEvaluator {
             return Err(CrowdEvalError::PaletteSlotOverflow);
         }
 
-        let mut matrices = vec![Mat4::IDENTITY; total_palettes * joints];
+        let mut matrices = matrix_storage(total_palettes, joints)?;
 
         // Fill already-cached shared LOD2 slots before running evaluation jobs.
         for (slot, key) in shared_keys_order.iter().enumerate() {
@@ -708,19 +722,19 @@ impl SkinnedCrowdEvaluator {
         // Copy retained staggered LOD1 palettes and collect jobs that need FK evaluation.
         let mut jobs: Vec<EvalJob> =
             Vec::with_capacity(shared_miss_specs.len() + unique_jobs.len());
-        for &(shared_slot, clip_index, quantized_seconds, key) in &shared_miss_specs {
+        for &(shared_slot, clip_index, quantized_seconds, _) in &shared_miss_specs {
             jobs.push(EvalJob::SharedMiss {
                 slot_index: shared_slot,
                 clip_index,
                 quantized_seconds,
-                key,
             });
         }
         for &(unique_idx, tier, clip_index, time_seconds, skip_for_stagger) in &unique_jobs {
             let slot_index = shared_palette_count + unique_idx;
             if skip_for_stagger {
                 let agent_idx = unique_agent_indices[unique_idx];
-                let src = &self.prev_agent_palettes[agent_idx * joints..(agent_idx + 1) * joints];
+                let offset = self.prev_agent_meta[&agent_idx].1;
+                let src = &self.prev_agent_palettes[offset..offset + joints];
                 let dst = &mut matrices[slot_index * joints..(slot_index + 1) * joints];
                 dst.copy_from_slice(src);
             } else {
@@ -740,23 +754,52 @@ impl SkinnedCrowdEvaluator {
             }
         }
 
-        // Execute evaluation jobs through the shared deterministic chunk kernel.
-        // This is the final fallible step; commit state mutations only after it succeeds.
-        let mut job_outputs = Vec::new();
-        if !jobs.is_empty() {
-            job_outputs.resize(jobs.len() * joints, Mat4::IDENTITY);
-            evaluate_jobs(
-                &self.layout,
-                self.compiled_layout_id,
-                &self.fast_lane_template,
-                &self.clips,
-                self.policy.scale_inheritance,
-                &jobs,
-                &mut job_outputs,
-                use_parallel,
-            )?;
+        evaluate_jobs(
+            &self.layout,
+            &self.fast_lane_template,
+            &mut self.workers,
+            &self.clips,
+            self.policy.scale_inheritance,
+            &jobs,
+            &mut matrices,
+            use_parallel,
+        )?;
+        let retain = |meta: &&StaggerHistoryMeta| {
+            stagger_divisor > 1 && meta.tier == CrowdLodTier::FastLane && meta.agent_id.is_some()
+        };
+        let count = unique_agent_metas.iter().filter(retain).count();
+        let mut history = matrix_storage(count, joints)?;
+        let mut metadata = HashMap::new();
+        metadata
+            .try_reserve(count)
+            .map_err(|_| CrowdEvalError::MatrixCapacity)?;
+        for (idx, meta) in unique_agent_metas
+            .iter()
+            .enumerate()
+            .filter(|(_, m)| retain(m))
+        {
+            let start = (shared_palette_count + idx) * joints;
+            let offset = metadata.len() * joints;
+            history[offset..offset + joints].copy_from_slice(&matrices[start..start + joints]);
+            metadata.insert(unique_agent_indices[idx], (*meta, offset));
         }
-
+        let mut cached = Vec::new();
+        if self.policy.max_shared_cache_entries > 0 {
+            for &(slot, _, _, key) in &shared_miss_specs {
+                let mut block = matrix_storage(1, joints)?;
+                block.copy_from_slice(&matrices[slot * joints..(slot + 1) * joints]);
+                cached.push((
+                    key,
+                    CachedPaletteEntry {
+                        last_used_tick: current_tick,
+                        matrices: block.into_boxed_slice(),
+                    },
+                ));
+            }
+        }
+        self.shared_cache
+            .try_reserve(cached.len())
+            .map_err(|_| CrowdEvalError::MatrixCapacity)?;
         // --- Infallible commit phase ---
         self.tick = current_tick.wrapping_add(1);
 
@@ -765,56 +808,10 @@ impl SkinnedCrowdEvaluator {
                 entry.last_used_tick = current_tick;
             }
         }
-        for (job_idx, &job) in jobs.iter().enumerate() {
-            let src = &job_outputs[job_idx * joints..(job_idx + 1) * joints];
-            let slot_index = match job {
-                EvalJob::Full { slot_index, .. }
-                | EvalJob::FastLane { slot_index, .. }
-                | EvalJob::SharedMiss { slot_index, .. } => slot_index,
-            };
-            matrices[slot_index * joints..(slot_index + 1) * joints].copy_from_slice(src);
-            if let EvalJob::SharedMiss { key, .. } = job
-                && self.policy.max_shared_cache_entries > 0
-            {
-                self.shared_cache.insert(
-                    key,
-                    CachedPaletteEntry {
-                        last_used_tick: current_tick,
-                        matrices: src.to_vec().into_boxed_slice(),
-                    },
-                );
-            }
-        }
-
-        if !history_same_len {
-            self.prev_agent_count = agents.len();
-            self.prev_agent_meta.clear();
-            self.prev_agent_meta.resize(agents.len(), None);
-            self.prev_agent_palettes.clear();
-            self.prev_agent_palettes
-                .resize(agents.len() * joints, Mat4::IDENTITY);
-        }
-
-        // Persist updated unique palettes and identity metadata for future staggered LOD1 reuse.
-        for (unique_idx, (&agent_idx, &meta)) in unique_agent_indices
-            .iter()
-            .zip(unique_agent_metas.iter())
-            .enumerate()
-        {
-            let slot_index = shared_palette_count + unique_idx;
-            let src = &matrices[slot_index * joints..(slot_index + 1) * joints];
-            self.prev_agent_palettes[agent_idx * joints..(agent_idx + 1) * joints]
-                .copy_from_slice(src);
-            self.prev_agent_meta[agent_idx] = Some(meta);
-        }
-        // Invalidate previous unique cache for agents currently in SharedCache so returning to
-        // FastLane always evaluates fresh on the first tick back.
-        for (agent_idx, slot_ref) in agent_refs.iter().enumerate() {
-            if matches!(slot_ref, AgentSlotRef::Shared(_)) {
-                self.prev_agent_meta[agent_idx] = None;
-            }
-        }
-
+        self.shared_cache.extend(cached);
+        self.prev_agent_count = agents.len();
+        self.prev_agent_meta = metadata;
+        self.prev_agent_palettes = history;
         // Strictly enforce configured cross-frame cache capacity after building current output.
         self.evict_shared_cache();
 
@@ -840,38 +837,124 @@ impl SkinnedCrowdEvaluator {
     }
 }
 
+fn matrix_storage(count: usize, width: usize) -> Result<Vec<Mat4>, CrowdEvalError> {
+    let len = count
+        .checked_mul(width)
+        .filter(|&n| n <= (1usize << 30) / size_of::<Mat4>())
+        .ok_or(CrowdEvalError::MatrixCapacity)?;
+    let mut result = Vec::new();
+    result
+        .try_reserve_exact(len)
+        .map_err(|_| CrowdEvalError::MatrixCapacity)?;
+    result.resize(len, Mat4::IDENTITY);
+    Ok(result)
+}
+
+impl EvalJob {
+    fn parts(self) -> (usize, usize, f64) {
+        match self {
+            Self::Full {
+                slot_index,
+                clip_index,
+                time_seconds,
+            }
+            | Self::FastLane {
+                slot_index,
+                clip_index,
+                time_seconds,
+            } => (slot_index, clip_index, time_seconds),
+            Self::SharedMiss {
+                slot_index,
+                clip_index,
+                quantized_seconds,
+            } => (slot_index, clip_index, quantized_seconds),
+        }
+    }
+}
+
+struct BatchClip<'a> {
+    asset: &'a SkeletalClipAsset,
+    view: prepose::ClipView<'a>,
+    binding: ClipBindingRef<'a>,
+}
+
 #[allow(clippy::too_many_arguments)]
 fn evaluate_jobs(
     layout: &CompiledSkinLayout,
-    skeleton_hash: u64,
-    fast_lane_template: &SkeletalLodFastLane,
+    template: &SkeletalLodFastLane,
+    workers: &mut Vec<SkeletalLodFastLane>,
     clips: &[RegisteredClip],
-    scale_inheritance: ScaleInheritance,
+    scale: ScaleInheritance,
     jobs: &[EvalJob],
     outputs: &mut [Mat4],
     use_parallel: bool,
 ) -> Result<(), CrowdEvalError> {
+    if jobs.is_empty() {
+        return Ok(());
+    }
+    let mut batch = HashMap::new();
+    for job in jobs {
+        let (_, index, _) = job.parts();
+        if let std::collections::hash_map::Entry::Vacant(entry) = batch.entry(index) {
+            let asset = &*clips[index].asset;
+            let binding = layout.resolve_clip_binding(asset.joint_count()).ok_or(
+                CrowdEvalError::ClipBindingMismatch {
+                    clip_index: index,
+                    clip_joints: asset.joint_count(),
+                },
+            )?;
+            entry.insert(BatchClip {
+                asset,
+                view: asset.view(),
+                binding,
+            });
+        }
+    }
+    let width = layout.palette_len();
+    let run = |worker: &mut SkeletalLodFastLane,
+               chunk: &[EvalJob],
+               base: usize,
+               out: &mut [Mat4]|
+     -> Result<(), CrowdEvalError> {
+        for &job in chunk {
+            let (slot, index, seconds) = job.parts();
+            let clip = &batch[&index];
+            let start = (slot - base) * width;
+            worker.evaluate_view(
+                &clip.view,
+                clip.asset.sample_time(seconds)?,
+                clip.binding,
+                Affine3A::IDENTITY,
+                Affine3A::IDENTITY,
+                scale,
+                matches!(job, EvalJob::Full { .. }),
+                &mut out[start..start + width],
+            )?;
+        }
+        Ok(())
+    };
+    // Jobs are ordered by output slot, with gaps for cache hits and stagger reuse.
+    // Split at slot boundaries so each worker writes directly to its final range.
+    let chunks = jobs.len().div_ceil(EVAL_CHUNK_SIZE);
     #[cfg(all(feature = "runtime", not(target_arch = "wasm32")))]
-    if use_parallel && jobs.len() >= EVAL_CHUNK_SIZE * 2 {
-        let joints = layout.palette_len();
+    if use_parallel && chunks >= 2 {
         let pool = nara_app::tasks::compute_pool();
+        let count = chunks.min(pool.thread_num().max(1));
+        if workers.len() < count {
+            workers.resize_with(count, || template.clone());
+        }
         let results: Vec<Result<(), CrowdEvalError>> = pool.scope(|scope| {
-            for (job_chunk, out_chunk) in jobs
-                .chunks(EVAL_CHUNK_SIZE)
-                .zip(outputs.chunks_mut(EVAL_CHUNK_SIZE * joints))
+            let mut rest = outputs;
+            let mut base = 0;
+            for (worker, chunk) in workers
+                .iter_mut()
+                .zip(jobs.chunks(jobs.len().div_ceil(count)))
             {
-                let fast_lane_clone = fast_lane_template.clone();
-                scope.spawn(async move {
-                    evaluate_job_chunk(
-                        layout,
-                        skeleton_hash,
-                        fast_lane_clone,
-                        clips,
-                        scale_inheritance,
-                        job_chunk,
-                        out_chunk,
-                    )
-                });
+                let end = chunk.last().unwrap().parts().0 + 1;
+                let (out, tail) = rest.split_at_mut((end - base) * width);
+                scope.spawn(async move { run(worker, chunk, base, out) });
+                rest = tail;
+                base = end;
             }
         });
         for result in results {
@@ -879,151 +962,11 @@ fn evaluate_jobs(
         }
         return Ok(());
     }
-    let _ = use_parallel;
-    evaluate_job_chunk(
-        layout,
-        skeleton_hash,
-        fast_lane_template.clone(),
-        clips,
-        scale_inheritance,
-        jobs,
-        outputs,
-    )
-}
-
-/// Shared deterministic evaluation kernel executed identically on native chunks and Wasm.
-fn evaluate_job_chunk(
-    layout: &CompiledSkinLayout,
-    skeleton_hash: u64,
-    mut fast_lane: SkeletalLodFastLane,
-    clips: &[RegisteredClip],
-    scale_inheritance: ScaleInheritance,
-    jobs: &[EvalJob],
-    out_matrices: &mut [Mat4],
-) -> Result<(), CrowdEvalError> {
-    let bone_count = layout.bone_count();
-    let palette_len = layout.palette_len();
-    let rest_transforms: Vec<prepose::Transform> = layout
-        .afterpose_skeleton()
-        .rest_locals()
-        .iter()
-        .copied()
-        .map(crate::afterpose_to_prepose_transform)
-        .collect();
-    let mut local_transforms = rest_transforms.clone();
-    let mut local_scratch = LocalPose::identity(bone_count, true);
-    let mut model_scratch = vec![Affine3A::IDENTITY; bone_count];
-    let skeleton_view = layout.prepose_skeleton_view(skeleton_hash);
-
-    struct SlicePoseWriter<'a>(&'a mut [prepose::Transform]);
-    impl PoseWriter for SlicePoseWriter<'_> {
-        #[inline]
-        fn expected_len(&self) -> Option<usize> {
-            Some(self.0.len())
-        }
-        #[inline]
-        fn write_rotation(&mut self, joint: usize, rotation: nara_core::Quat) {
-            self.0[joint].rotation = rotation;
-        }
-        #[inline]
-        fn write_translation(&mut self, joint: usize, translation: Vec3) {
-            self.0[joint].translation = translation;
-        }
-        #[inline]
-        fn write_scale(&mut self, joint: usize, scale: Vec3) {
-            self.0[joint].scale = scale;
-        }
-        #[inline]
-        fn write_transform(&mut self, joint: usize, transform: prepose::Transform) {
-            self.0[joint] = transform;
-        }
+    let _ = (chunks, use_parallel);
+    if workers.is_empty() {
+        workers.push(template.clone());
     }
-
-    for (job, out_slice) in jobs.iter().zip(out_matrices.chunks_exact_mut(palette_len)) {
-        match *job {
-            EvalJob::Full {
-                clip_index,
-                time_seconds,
-                ..
-            } => {
-                let clip = &clips[clip_index].asset;
-                let binding = layout.resolve_clip_binding(clip.joint_count()).ok_or(
-                    CrowdEvalError::ClipBindingMismatch {
-                        clip_index,
-                        clip_joints: clip.joint_count(),
-                    },
-                )?;
-                local_transforms.copy_from_slice(&rest_transforms);
-                let mut writer = SlicePoseWriter(&mut local_transforms);
-                clip.sample_pose_writer(
-                    time_seconds,
-                    binding,
-                    Some(skeleton_view.rest_pose),
-                    &mut writer,
-                )?;
-                local_scratch
-                    .as_mut()
-                    .copy_from_transforms(&local_transforms)
-                    .expect("local_scratch matches bone count with scale storage");
-                local_to_skinning_matrices_mapped(
-                    &skeleton_view,
-                    local_scratch.as_ref(),
-                    Affine3A::IDENTITY,
-                    Affine3A::IDENTITY,
-                    scale_inheritance,
-                    layout.palette_bones_u16(),
-                    layout.inverse_bind(),
-                    &mut model_scratch,
-                    out_slice,
-                )?;
-            }
-            EvalJob::FastLane {
-                clip_index,
-                time_seconds,
-                ..
-            } => {
-                let clip = &clips[clip_index].asset;
-                let binding = layout.resolve_clip_binding(clip.joint_count()).ok_or(
-                    CrowdEvalError::ClipBindingMismatch {
-                        clip_index,
-                        clip_joints: clip.joint_count(),
-                    },
-                )?;
-                fast_lane.evaluate_skinning_matrices(
-                    clip,
-                    time_seconds,
-                    binding,
-                    Affine3A::IDENTITY,
-                    Affine3A::IDENTITY,
-                    scale_inheritance,
-                    out_slice,
-                )?;
-            }
-            EvalJob::SharedMiss {
-                clip_index,
-                quantized_seconds,
-                ..
-            } => {
-                let clip = &clips[clip_index].asset;
-                let binding = layout.resolve_clip_binding(clip.joint_count()).ok_or(
-                    CrowdEvalError::ClipBindingMismatch {
-                        clip_index,
-                        clip_joints: clip.joint_count(),
-                    },
-                )?;
-                fast_lane.evaluate_skinning_matrices(
-                    clip,
-                    quantized_seconds,
-                    binding,
-                    Affine3A::IDENTITY,
-                    Affine3A::IDENTITY,
-                    scale_inheritance,
-                    out_slice,
-                )?;
-            }
-        }
-    }
-    Ok(())
+    run(&mut workers[0], jobs, 0, outputs)
 }
 
 fn quantize_clip_time(clip: &SkeletalClipAsset, seconds: f64, fps: f64) -> (i64, f64) {
@@ -2332,5 +2275,69 @@ mod tests {
         let out_ref = eval_ref.evaluate(&tick1, &[Vec3::ZERO]).unwrap();
         assert_eq!(out_err.staggered_reused_count, 1);
         assert_eq!(out_err, out_ref);
+    }
+    #[test]
+    fn t10_stagger_tier_identity_and_shared_crowd_memory() {
+        let mut eval = SkinnedCrowdEvaluator::new(
+            build_chain_skeleton(20),
+            CrowdLodPolicy {
+                lod1_distance: 20.,
+                lod2_distance: 50.,
+                lod1_stagger_divisor: 2,
+                lod1_active_bones: 16,
+                ..Default::default()
+            },
+        )
+        .unwrap();
+        let clip_index = eval
+            .register_clip(build_test_pclip(&rest_chain_frames(20), 10, true))
+            .unwrap();
+        let mut agent = CrowdAgentAnimState {
+            agent_id: Some(0),
+            clip_index,
+            time_seconds: 0.1,
+            world_position: Vec3::ZERO,
+            min_tier: None,
+        };
+        let view = &[Vec3::ZERO];
+        let full = eval.evaluate(&[agent], view).unwrap();
+        assert!(eval.prev_agent_palettes.is_empty());
+        agent.world_position = 30. * Vec3::X;
+        let fast = eval.evaluate(&[agent], view).unwrap();
+        assert_eq!(fast.staggered_reused_count, 0);
+        assert_ne!(fast.matrices[18], full.matrices[18]);
+        assert_eq!(fast.matrices[17], full.matrices[17]);
+        agent.agent_id = None;
+        for _ in 0..3 {
+            assert_eq!(
+                eval.evaluate(&[agent], view)
+                    .unwrap()
+                    .staggered_reused_count,
+                0
+            );
+        }
+        for dist in [0., 30., 100.] {
+            for time_seconds in [f64::NAN, f64::INFINITY, f64::NEG_INFINITY] {
+                assert!(matches!(
+                    eval.evaluate(
+                        &[CrowdAgentAnimState {
+                            time_seconds,
+                            world_position: dist * Vec3::X,
+                            ..agent
+                        }],
+                        view
+                    ),
+                    Err(CrowdEvalError::Sample(SampleError::InvalidTime))
+                ));
+            }
+        }
+        agent.world_position = 100. * Vec3::X;
+        let output = eval.evaluate(&vec![agent; 50000], view).unwrap();
+        assert_eq!(output.shared_palette_count, 1);
+        assert_eq!(eval.prev_agent_palettes.capacity(), 0);
+        assert_eq!(
+            matrix_storage(usize::MAX, 2),
+            Err(CrowdEvalError::MatrixCapacity)
+        );
     }
 }

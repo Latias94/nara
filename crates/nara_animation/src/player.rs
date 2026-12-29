@@ -44,6 +44,7 @@ mod tests;
 
 pub(super) use crate::clip::sample_time;
 pub(super) use blend::BlendValue;
+#[cfg(test)]
 use markers::visit_markers;
 pub(super) use markers::{MarkerBudget, MarkerTracks, scan_markers};
 use playback::Playback;
@@ -533,7 +534,7 @@ fn advance_players(
     entities.extend(pending.iter(world).filter_map(|(entity, player)| {
         (player.release_materials && deltas.get(player.clock).is_some()).then_some(entity)
     }));
-    entities.sort_unstable();
+    entities.sort_unstable_by_key(|&e| crate::animation_order(world, e));
     for entity in entities.drain(..) {
         if let Some(mut player) = world.get_mut::<AnimationPlayer>(entity) {
             player.release_materials = false;
@@ -542,7 +543,7 @@ fn advance_players(
     }
 
     entities.extend(query.iter(world));
-    entities.sort_unstable();
+    entities.sort_unstable_by_key(|&e| crate::animation_order(world, e));
     for &entity in entities.iter() {
         let Some(player) = world.get::<AnimationPlayer>(entity) else {
             continue;

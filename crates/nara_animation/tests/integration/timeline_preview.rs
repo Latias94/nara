@@ -194,3 +194,73 @@ fn mute_keeps_telemetry_without_deferred_audition_and_diagnostics_are_tier_local
     assert_eq!(s.diagnostics[&Low].errors["shadow"], "missing binding");
     assert!(!s.diagnostics[&Low].available_channels.contains("shadow"));
 }
+
+#[test]
+fn dense_ntml_preview_preflights_records_and_payloads_without_advancing() {
+    let track = |count: usize, payload: usize| TimelineTrack::Signal {
+        name: "x".repeat(16384),
+        markers: (0..count)
+            .map(|i| SignalMarker {
+                time_secs: if i < 2 { 0.0 } else { 1.0 },
+                name: "m".into(),
+                payload: (payload > 0).then(|| "y".repeat(payload)),
+            })
+            .collect(),
+    };
+    let asset = TimelineAsset::new(1.0, (0..4).map(|_| track(16384, 0)).collect()).unwrap();
+    #[cfg(feature = "cooked")]
+    assert!(asset.encode_cooked().unwrap().len() < MAX_TIMELINE_COOKED_BYTES);
+    let mut preview = SharedTimelinePreviewSession::new(asset);
+    preview.play();
+    assert_eq!(
+        preview.try_seek(1.0),
+        Err(TimelinePreviewError::RecordLimit)
+    );
+    assert_eq!(preview.time_secs(), 0.0);
+    assert!(preview.is_playing());
+    let retry = preview.try_seek(0.5).unwrap();
+    assert_eq!(retry.signals.len(), 8);
+    assert!(std::sync::Arc::ptr_eq(
+        &retry.signals[0].0,
+        &retry.signals[1].0
+    ));
+    let mut heavy = SharedTimelinePreviewSession::new(
+        TimelineAsset::new(1.0, vec![track(512, 16384)]).unwrap(),
+    );
+    assert_eq!(
+        heavy.step_fixed(1.0).error,
+        Some(TimelinePreviewError::ByteLimit)
+    );
+    assert_eq!(heavy.time_secs(), 0.0);
+    let mut session = SharedTimelinePreviewSession::new(door());
+    let frame = session.seek(0.5);
+    assert!(std::sync::Arc::ptr_eq(
+        &frame.audio_markers,
+        &frame.audition_queue
+    ));
+}
+
+#[test]
+fn material_alias_checks_canonical_path_size() {
+    for n in 1021..=1025 {
+        let track = TimelineTrack::Property {
+            target: TimelineTarget::SelfEntity,
+            component_type: "nara.MaterialParameterOverrides".into(),
+            field_path: format!("shader.a.{}", "x".repeat(n - 9)),
+            keyframes: vec![TimelineKeyframe {
+                time_secs: 0.0,
+                value: KeyframeValue::F32(1.0),
+                interpolation: TimelineInterpolation::Step,
+            }],
+        };
+        let result = TimelineAsset::new(1.0, vec![track]);
+        assert_eq!(result.is_ok(), n == 1021);
+        #[cfg(feature = "cooked")]
+        if let Ok(asset) = result {
+            assert_eq!(
+                TimelineAsset::from_cooked(&asset.encode_cooked().unwrap()).unwrap(),
+                asset
+            );
+        }
+    }
+}

@@ -678,10 +678,11 @@ impl AnimationRetargetMap {
         };
 
         // Validate the compiled `afterpose::retarget::RetargetMap` up front at bind time.
-        RetargetMap::build(&src_skeleton, &tgt_skeleton, &config)
+        let map = RetargetMap::build(&src_skeleton, &tgt_skeleton, &config)
             .map_err(|_| AnimationRetargetError::InvalidRootBasis)?;
 
         Ok(BoundAnimationRetargetMap {
+            scratch: Arc::new(std::sync::Mutex::new(RetargetScratch::new(&map))),
             source_len: src_joints.len(),
             target_len: tgt_joints.len(),
             src_skeleton: Arc::new(src_skeleton),
@@ -700,6 +701,7 @@ impl AnimationRetargetMap {
 /// `afterpose::retarget`.
 #[derive(Clone, Debug)]
 pub struct BoundAnimationRetargetMap {
+    scratch: Arc<std::sync::Mutex<RetargetScratch>>,
     source_len: usize,
     target_len: usize,
     src_skeleton: Arc<AfterSkeleton>,
@@ -712,7 +714,33 @@ pub struct BoundAnimationRetargetMap {
     rules: Vec<BoundBone>,
 }
 
+/// Reuses the compiled map and FK staging buffers across a batch. Each worker
+/// can hold its own session while borrowing the same skeletons.
+pub struct RetargetSession<'a> {
+    bound: &'a BoundAnimationRetargetMap,
+    map: RetargetMap<'a>,
+    scratch: RetargetScratch,
+}
+impl RetargetSession<'_> {
+    pub fn retarget_afterpose(
+        &mut self,
+        source: &AfterPose,
+        target: &mut AfterPose,
+    ) -> Result<(), AnimationRetargetError> {
+        self.bound
+            .retarget_afterpose_with_map(&self.map, source, target, &mut self.scratch)
+    }
+}
 impl BoundAnimationRetargetMap {
+    pub fn session(&self) -> Result<RetargetSession<'_>, AnimationRetargetError> {
+        let map = RetargetMap::build(&self.src_skeleton, &self.tgt_skeleton, &self.config)
+            .map_err(|_| AnimationRetargetError::InvalidRootBasis)?;
+        Ok(RetargetSession {
+            bound: self,
+            scratch: RetargetScratch::new(&map),
+            map,
+        })
+    }
     /// Returns the mapped bones in rule order after applying the target mask.
     #[must_use]
     pub fn bones(&self) -> &[BoundBone] {
@@ -772,7 +800,10 @@ impl BoundAnimationRetargetMap {
     ) -> Result<(), AnimationRetargetError> {
         let map = RetargetMap::build(&self.src_skeleton, &self.tgt_skeleton, &self.config)
             .map_err(|_| AnimationRetargetError::InvalidRootBasis)?;
-        let mut scratch = RetargetScratch::new(&map);
+        let mut scratch = self
+            .scratch
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
         self.retarget_afterpose_with_map(&map, source, target, &mut scratch)
     }
 

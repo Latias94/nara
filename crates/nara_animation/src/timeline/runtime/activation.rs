@@ -87,7 +87,8 @@ impl ActiveTarget {
         let disabled = entity.contains::<Disabled>();
         let (active, owner) = self
             .owners
-            .last_key_value()
+            .iter()
+            .max_by_key(|&(&owner, _)| crate::animation_order(world, owner))
             .map_or((self.original, None), |(&owner, claim)| {
                 (claim.active, Some(owner))
             });

@@ -4,6 +4,97 @@ use super::{
     TimelineTarget, TimelineTrack, sampling::sample_keyframes,
 };
 use crate::KeyframeValue;
+use std::sync::Arc;
+
+pub const MAX_PREVIEW_RECORDS: usize = 16_384;
+pub const MAX_PREVIEW_BYTES: usize = 8 * 1024 * 1024;
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, thiserror::Error)]
+pub enum TimelinePreviewError {
+    #[error("timeline preview record limit exceeded")]
+    RecordLimit,
+    #[error("timeline preview byte limit exceeded")]
+    ByteLimit,
+}
+
+fn target_bytes(target: &TimelineTarget) -> usize {
+    match target {
+        TimelineTarget::Named(name) => name.len(),
+        _ => 0,
+    }
+}
+
+// Charge fixed storage conservatively, including sorting and bus map overhead.
+fn preflight(
+    asset: &TimelineAsset,
+    time: f32,
+    forward: bool,
+    seen: impl Fn(f32) -> bool,
+) -> Result<(), TimelinePreviewError> {
+    let mut records = MAX_PREVIEW_RECORDS;
+    let mut bytes = MAX_PREVIEW_BYTES;
+    let mut charge = |payload: usize| -> Result<(), TimelinePreviewError> {
+        records = records
+            .checked_sub(1)
+            .ok_or(TimelinePreviewError::RecordLimit)?;
+        bytes = bytes
+            .checked_sub(384 + payload)
+            .ok_or(TimelinePreviewError::ByteLimit)?;
+        Ok(())
+    };
+    for track in asset.tracks() {
+        match track {
+            TimelineTrack::Property {
+                target,
+                component_type,
+                field_path,
+                keyframes,
+            } => {
+                let i = keyframes
+                    .partition_point(|k| k.time_secs <= time)
+                    .saturating_sub(1);
+                let extra = match &keyframes[i].value {
+                    KeyframeValue::String(s) => s.len(),
+                    _ => 0,
+                };
+                charge(target_bytes(target) + component_type.len() + field_path.len() + extra)?;
+            }
+            TimelineTrack::Activation {
+                target, intervals, ..
+            } => {
+                let i = intervals.partition_point(|v| v.end_secs <= time);
+                if intervals.get(i).is_some_and(|v| v.start_secs <= time) {
+                    charge(target_bytes(target))?;
+                }
+            }
+            TimelineTrack::CameraCut { markers } => {
+                let end = markers.partition_point(|m| m.time_secs <= time);
+                if let Some(cut) = markers[..end].last() {
+                    charge(target_bytes(&cut.camera))?;
+                }
+            }
+            TimelineTrack::Signal { name, markers } if forward => {
+                let mut shared = name.len();
+                let start = markers.partition_point(|m| seen(m.time_secs));
+                for marker in markers[start..].iter().take_while(|m| m.time_secs <= time) {
+                    charge(
+                        shared + marker.name.len() + marker.payload.as_ref().map_or(0, String::len),
+                    )?;
+                    shared = 0;
+                }
+            }
+            TimelineTrack::AudioCue { markers } if forward => {
+                let start = markers.partition_point(|m| seen(m.time_secs));
+                for cue in markers[start..].iter().take_while(|m| m.time_secs <= time) {
+                    charge(2 * cue.bus.len() + target_bytes(&cue.target))?;
+                }
+            }
+            _ => {}
+        }
+    }
+    Ok(())
+}
+
 use std::collections::{BTreeMap, BTreeSet};
 
 /// Safe areas are centered fractions of the viewport dimensions.
@@ -56,15 +147,17 @@ pub struct PreviewActivation {
 
 #[derive(Debug, Clone, PartialEq)]
 pub struct TimelinePreviewFrame {
+    /// On overflow the cursor is unchanged and the frame contains no effects.
+    pub error: Option<TimelinePreviewError>,
     pub time_secs: f32,
     pub camera: Option<CameraCutMarker>,
     pub safe_frame: CameraSafeFrame,
     pub properties: Vec<PreviewProperty>,
     pub active_vfx: Vec<PreviewActivation>,
     /// Track name and marker, including any effect or camera shake request payload.
-    pub signals: Vec<(String, SignalMarker)>,
-    pub audio_markers: Vec<AudioCueMarker>,
-    pub audition_queue: Vec<AudioCueMarker>,
+    pub signals: Vec<(Arc<str>, SignalMarker)>,
+    pub audio_markers: Arc<[AudioCueMarker]>,
+    pub audition_queue: Arc<[AudioCueMarker]>,
     /// Peak authored cue gain per bus in this traversal, measured before mute.
     pub bus_levels: BTreeMap<String, f32>,
 }
@@ -166,13 +259,38 @@ impl SharedTimelinePreviewSession {
         self.sample(next, next > self.time)
     }
 
+    pub fn try_seek(&mut self, time: f32) -> Result<TimelinePreviewFrame, TimelinePreviewError> {
+        let frame = self.seek(time);
+        frame.error.map_or(Ok(frame), Err)
+    }
+
     fn sample(&mut self, next: f64, forward: bool) -> TimelinePreviewFrame {
         // Accumulate in f64 but compare and sample at the exact displayed asset time.
         let previous = self.time_secs();
         let include_zero = self.origin_pending;
         let duration = f64::from(self.asset.duration());
+        let mut frame = TimelinePreviewFrame {
+            error: None,
+            time_secs: previous,
+            camera: None,
+            safe_frame: self.safe_frame,
+            properties: Vec::new(),
+            active_vfx: Vec::new(),
+            signals: Vec::new(),
+            audio_markers: Arc::default(),
+            audition_queue: Arc::default(),
+            bus_levels: BTreeMap::new(),
+        };
+        let time = next.min(duration) as f32;
+        let already_seen = |t: f32| !include_zero && t <= previous;
+        if let Err(error) = preflight(&self.asset, time, forward, already_seen) {
+            frame.error = Some(error);
+            return frame;
+        }
+        frame.time_secs = time;
+        let mut audio = Vec::new();
         self.time = next.min(duration);
-        let time = self.time_secs();
+
         if forward {
             self.origin_pending = false;
             if time == self.asset.duration() {
@@ -180,18 +298,7 @@ impl SharedTimelinePreviewSession {
                 self.pause();
             }
         }
-        let already_seen = |t: f32| !include_zero && t <= previous;
-        let mut frame = TimelinePreviewFrame {
-            time_secs: time,
-            camera: None,
-            safe_frame: self.safe_frame,
-            properties: Vec::new(),
-            active_vfx: Vec::new(),
-            signals: Vec::new(),
-            audio_markers: Vec::new(),
-            audition_queue: Vec::new(),
-            bus_levels: BTreeMap::new(),
-        };
+
         for track in self.asset.tracks() {
             match track {
                 TimelineTrack::Property {
@@ -237,6 +344,10 @@ impl SharedTimelinePreviewSession {
                         continue;
                     }
                     let start = markers.partition_point(|m| already_seen(m.time_secs));
+                    if markers.get(start).is_none_or(|m| m.time_secs > time) {
+                        continue;
+                    }
+                    let name: Arc<str> = Arc::from(name.as_str());
                     frame.signals.extend(
                         markers[start..]
                             .iter()
@@ -252,7 +363,7 @@ impl SharedTimelinePreviewSession {
                     for cue in markers[start..].iter().take_while(|m| m.time_secs <= time) {
                         let level = frame.bus_levels.entry(cue.bus.clone()).or_default();
                         *level = level.max(cue.volume);
-                        frame.audio_markers.push(cue.clone());
+                        audio.push(cue.clone());
                     }
                 }
             }
@@ -260,9 +371,8 @@ impl SharedTimelinePreviewSession {
         frame
             .signals
             .sort_by(|a, b| a.1.time_secs.total_cmp(&b.1.time_secs));
-        frame
-            .audio_markers
-            .sort_by(|a, b| a.time_secs.total_cmp(&b.time_secs));
+        audio.sort_by(|a, b| a.time_secs.total_cmp(&b.time_secs));
+        frame.audio_markers = audio.into();
         if !self.audio_muted {
             frame.audition_queue.clone_from(&frame.audio_markers);
         }

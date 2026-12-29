@@ -10,7 +10,6 @@ impl nara_app::FixedCheckpoint for AnimationGraphPlayer {
             && self.playing == saved.playing
             && self.sampling == saved.sampling
             && (self.marker_threshold + 0.0).to_bits() == (saved.marker_threshold + 0.0).to_bits()
-            && self.hot_reload_blend_duration == saved.hot_reload_blend_duration
             && self.parameters == saved.parameters
             && self.marker_overlays == saved.marker_overlays
             && self.notify_config_rev == saved.notify_config_rev
@@ -34,39 +33,19 @@ impl nara_app::FixedCheckpoint for AnimationGraphPlayer {
             && self.active_notify_windows == saved.active_notify_windows
             && self.sync_group_bindings == saved.sync_group_bindings
             && self.sync_groups == saved.sync_groups
-            && self.update_cadence == saved.update_cadence
-            && self.uro_tick == saved.uro_tick
-            && self.uro_skipped_pose_evals == saved.uro_skipped_pose_evals
-            && self.uro_accumulated_delta == saved.uro_accumulated_delta
-            && self.pending_inertialize_cut.map(|h| (h + 0.0).to_bits())
-                == saved.pending_inertialize_cut.map(|h| (h + 0.0).to_bits())
-            && self.transition_blend_mode == saved.transition_blend_mode
-            && self.inertializer == saved.inertializer
+            && self.single_cut_transitions == saved.single_cut_transitions
             && self.bindings == saved.bindings
-            && self.snapshot == saved.snapshot
-            && self.dead_blend == saved.dead_blend
             && self.held_fields == saved.held_fields
             && self.error.as_ref().map(ToString::to_string)
                 == saved.error.as_ref().map(ToString::to_string)
             && self
                 .navigation
                 .iter()
-                .map(|(path, r)| {
-                    (
-                        path,
-                        &r.state,
-                        r.duration,
-                        r.inertialize_halflife.map(|h| (h + 0.0).to_bits()),
-                    )
-                })
-                .eq(saved.navigation.iter().map(|(path, r)| {
-                    (
-                        path,
-                        &r.state,
-                        r.duration,
-                        r.inertialize_halflife.map(|h| (h + 0.0).to_bits()),
-                    )
-                }))
+                .map(|(path, r)| (path, &r.state, r.duration))
+                .eq(saved
+                    .navigation
+                    .iter()
+                    .map(|(path, r)| (path, &r.state, r.duration)))
             && match (&self.runtime, &saved.runtime) {
                 (None, None) => true,
                 (Some(a), Some(b)) => {
@@ -77,6 +56,63 @@ impl nara_app::FixedCheckpoint for AnimationGraphPlayer {
                 }
                 _ => false,
             }
+    }
+    fn capture_components(world: &World, owners: &[Entity]) -> nara_app::FixedComponentRestore {
+        let rows: BTreeMap<_, _> = owners
+            .iter()
+            .filter_map(|&e| Some((e, world.get::<Self>(e)?.fixed_projection())))
+            .collect();
+        let related = Self::capture_related_restore(world, owners);
+        Box::new(move |world, phase, extra| {
+            use nara_app::FixedRestorePhase;
+            match phase {
+                FixedRestorePhase::Write => {
+                    for (&e, saved) in &rows {
+                        if let Some(mut live) = world.get_mut::<Self>(e) {
+                            if live.same_fixed_state(saved) {
+                                live.bypass_change_detection().reset_presentation();
+                            } else {
+                                live.restore(saved);
+                            }
+                        } else if let Ok(mut row) = world.get_entity_mut(e) {
+                            row.insert(saved.fixed_projection());
+                        }
+                    }
+                }
+                FixedRestorePhase::Prune => {
+                    for &e in extra {
+                        if world.get::<Self>(e).is_some_and(Self::fixed) {
+                            world.entity_mut(e).remove::<Self>();
+                        }
+                    }
+                }
+                FixedRestorePhase::Finalize => {
+                    for &entity in rows.keys() {
+                        if world.entities().contains_spawned(entity)
+                            && !world.get::<Self>(entity).is_some_and(Self::fixed)
+                        {
+                            return Err(nara_app::FixedCheckpointError::ComponentRestoreMismatch {
+                                entity,
+                                component: std::any::type_name::<Self>(),
+                            });
+                        }
+                    }
+                }
+            }
+            related(world, phase, extra)
+        })
+    }
+    fn restore(&mut self, saved: &Self) {
+        let halflife = self.presentation.transition_halflife;
+        let cadence = self.presentation.update_cadence;
+        let duration = self.presentation.hot_reload_blend_duration;
+        *self = saved.fixed_projection();
+        self.presentation.transition_halflife = halflife;
+        self.presentation.update_cadence = cadence;
+        self.presentation.hot_reload_blend_duration = duration;
+    }
+    fn restore_missing(&self) -> Option<Self> {
+        Some(self.fixed_projection())
     }
     fn fixed(&self) -> bool {
         self.clock == SimClock::Fixed
@@ -186,7 +222,6 @@ impl nara_app::FixedCheckpoint for AnimationGraphPlayer {
         out.flag(self.playing);
         out.flag(self.sampling);
         out.f32(self.marker_threshold);
-        out.duration(self.hot_reload_blend_duration);
         out.option(self.error.as_ref(), |out, error| match error {
             AnimationGraphError::FailedClip(handle) => {
                 out.tag(0);
@@ -224,7 +259,6 @@ impl nara_app::FixedCheckpoint for AnimationGraphPlayer {
             }
             out.text(&request.state);
             out.duration(request.duration);
-            out.option(request.inertialize_halflife, |o, h| o.f32(h));
         }
         out.len_prefix(self.sync_group_bindings.len());
         for (path, binding) in &self.sync_group_bindings {
@@ -242,22 +276,8 @@ impl nara_app::FixedCheckpoint for AnimationGraphPlayer {
             out.f64(state.cycles);
             out.duration(state.leader_period);
         }
-        out.u64(u64::from(self.update_cadence.eval_interval));
-        out.u64(u64::from(self.update_cadence.phase_offset));
-        out.flag(self.update_cadence.offscreen);
-        out.u64(self.uro_tick);
-        out.u64(self.uro_skipped_pose_evals);
-        out.duration(self.uro_accumulated_delta);
-        out.option(self.pending_inertialize_cut, |o, h| o.f32(h));
         out.u64(self.notify_config_rev);
-        match self.transition_blend_mode {
-            TransitionBlendMode::CrossFade => out.tag(0),
-            TransitionBlendMode::Inertialize { halflife_secs } => {
-                out.tag(1);
-                out.f32(halflife_secs);
-            }
-        }
-        self.inertializer.encode(out);
+        out.flag(self.single_cut_transitions);
         #[cfg(feature = "skeletal-3d")]
         {
             out.len_prefix(self.skeletal_scalars.len());
@@ -341,8 +361,6 @@ impl nara_app::FixedCheckpoint for AnimationGraphPlayer {
             out.bytes(&entry);
         }
         self.bindings.encode(out);
-        self.snapshot.encode(out);
-        out.option(self.dead_blend.as_ref(), |out, d| d.encode(out));
         out.len_prefix(self.held_fields.len());
         for &i in &self.held_fields {
             out.len_prefix(i);
@@ -407,5 +425,45 @@ impl nara_app::FixedCheckpoint for AnimationGraphPlayer {
                 }
             }
         });
+    }
+}
+
+impl AnimationGraphPlayer {
+    fn reset_presentation(&mut self) {
+        self.presentation = GraphPresentation {
+            transition_halflife: self.presentation.transition_halflife,
+            update_cadence: self.presentation.update_cadence,
+            hot_reload_blend_duration: self.presentation.hot_reload_blend_duration,
+            ..Default::default()
+        };
+    }
+    fn fixed_projection(&self) -> Self {
+        Self {
+            presentation: GraphPresentation::default(),
+            candidate: None,
+            graph: self.graph,
+            clock: self.clock,
+            parameters: self.parameters.clone(),
+            navigation: self.navigation.clone(),
+            next_request: self.next_request,
+            marker_threshold: self.marker_threshold,
+            marker_overlays: self.marker_overlays.clone(),
+            notify_config_rev: self.notify_config_rev,
+            notify_windows: self.notify_windows.clone(),
+            active_notify_windows: self.active_notify_windows.clone(),
+            #[cfg(feature = "skeletal-3d")]
+            skeletal_notify_windows: self.skeletal_notify_windows.clone(),
+            sync_group_bindings: self.sync_group_bindings.clone(),
+            sync_groups: self.sync_groups.clone(),
+            single_cut_transitions: self.single_cut_transitions,
+            #[cfg(feature = "skeletal-3d")]
+            skeletal_scalars: self.skeletal_scalars.clone(),
+            playing: self.playing,
+            sampling: self.sampling,
+            runtime: self.runtime.clone(),
+            bindings: self.bindings.clone(),
+            held_fields: self.held_fields.clone(),
+            error: self.error.clone(),
+        }
     }
 }

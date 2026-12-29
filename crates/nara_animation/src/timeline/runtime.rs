@@ -407,6 +407,7 @@ fn discard_player(mut world: DeferredWorld, context: HookContext) {
 #[derive(Default, Resource)]
 struct TimelineRuntime {
     players: BTreeMap<Entity, RuntimePlayer>,
+    cleanup_order: Vec<Entity>,
     activations: Activations,
     pending: Vec<PendingStep>,
     fixed_messages: MessageBudget,
@@ -631,7 +632,7 @@ fn prepare(
     clean_up(world);
     scratch.clear();
     scratch.extend(query.iter(world));
-    scratch.sort_unstable();
+    scratch.sort_unstable_by_key(|&e| crate::animation_order(world, e));
     world.resource_scope(|world, mut runtime: Mut<TimelineRuntime>| {
         let runtime = &mut *runtime;
         let budget = if fixed {
@@ -676,9 +677,7 @@ fn prepare(
                 });
             entry.clock = sample.controls.clock;
             if sample.asset.properties.is_empty() {
-                if let Some(driver) = entry.pose.take() {
-                    driver.remove(world);
-                }
+                entry.pose = None;
             } else if let Err(error) = prepare_pose(world, entry, &sample) {
                 record_error(world, entity, error);
                 continue;
@@ -699,9 +698,9 @@ fn prepare_pose(
 ) -> Result<(), TimelinePlaybackError> {
     let driver = match &mut entry.pose {
         Some(driver) => driver,
-        slot => slot.insert(PoseDriver::new(world)?),
+        slot => slot.insert(PoseDriver::default()),
     };
-    driver.launch(world, sample.entity, &sample.asset, sample.step.cursor.time)
+    driver.launch(world, sample.entity, &sample.asset)
 }
 
 fn commit(world: &mut World) {
@@ -729,7 +728,13 @@ fn commit(world: &mut World) {
                             world,
                             sample.controls.clock,
                             |world| {
-                                pose.commit(world, sample.entity, |world| sample.is_current(world))
+                                pose.commit(
+                                    world,
+                                    sample.entity,
+                                    &sample.asset,
+                                    sample.step.cursor.time,
+                                    |world| sample.is_current(world),
+                                )
                             },
                         )
                     })
@@ -769,7 +774,17 @@ fn clean_up(world: &mut World) {
     let discarded = std::mem::take(&mut world.resource_mut::<DiscardedPlayers>().0);
     world.resource_scope(|world, mut runtime: Mut<TimelineRuntime>| {
         let runtime = &mut *runtime;
-        runtime.players.retain(|&entity, entry| {
+        // Releasing a non-restoring claim changes the baseline. Release simultaneous
+        // owners in the same order used for activation arbitration.
+        runtime.cleanup_order.clear();
+        runtime
+            .cleanup_order
+            .extend(runtime.players.keys().copied());
+        runtime
+            .cleanup_order
+            .sort_unstable_by_key(|&owner| crate::animation_order(world, owner));
+        for entity in runtime.cleanup_order.drain(..) {
+            let entry = &runtime.players[&entity];
             let playing = world.get::<TimelinePlayer>(entity).filter(|player| {
                 matches!(
                     player.state,
@@ -785,7 +800,7 @@ fn clean_up(world: &mut World) {
                     && !ActivationDisables::suspends(world, entity)
             }) && !discarded.contains(&entity)
             {
-                return true;
+                continue;
             }
             if playing.is_some()
                 && let Some(mut player) = world.get_mut::<TimelinePlayer>(entity)
@@ -794,14 +809,12 @@ fn clean_up(world: &mut World) {
                 player.revision = None;
             }
             crate::MaterialAnimationSource::Timeline(entity).release(world);
-            if let Some(driver) = entry.pose.take() {
-                driver.remove(world);
+            if let Some(entry) = runtime.players.remove(&entity) {
+                runtime
+                    .activations
+                    .release_all(world, entity, entry.activations);
             }
-            runtime
-                .activations
-                .release_all(world, entity, std::mem::take(&mut entry.activations));
-            false
-        });
+        }
     });
 }
 
@@ -1045,16 +1058,14 @@ impl nara_app::FixedCheckpoint for TimelinePlayer {
                 return Ok(());
             }
             world.resource_scope(|world, mut runtime: Mut<TimelineRuntime>| {
-                // Pose drivers are transient sampled clips. Only rebuild fixed players.
+                // Pose bindings are transient. Only rebuild fixed players.
                 let mut replaced = fixed.clone();
                 runtime.players.retain(|&e, p| {
                     if p.clock != SimClock::Fixed && !fixed.contains(&e) {
                         return true;
                     }
                     replaced.insert(e);
-                    if let Some(driver) = p.pose.take() {
-                        driver.remove(world);
-                    }
+                    p.pose = None;
                     false
                 });
                 for (e, timeline, claims) in &players {

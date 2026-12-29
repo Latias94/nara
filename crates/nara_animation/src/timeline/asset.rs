@@ -233,13 +233,22 @@ impl TimelineAsset {
                 } => {
                     validate_target(target)?;
                     let component = ComponentTypeId::try_new(component_type.as_str())?;
-                    check_limit("field path bytes", field_path.len(), 1_024)?;
+                    check_limit(
+                        "field path bytes",
+                        field_path.len(),
+                        crate::clip::MAX_PATH_BYTES,
+                    )?;
                     let path: ComponentFieldPath = field_path.parse()?;
                     check_limit("field path segments", path.segments().len(), 32)?;
                     let path =
                         crate::material::canonical_alias(component.as_str(), &path).unwrap_or(path);
                     if component.as_str() == crate::MATERIAL_ANIMATION_COMPONENT_ID {
                         *field_path = path.to_string();
+                        check_limit(
+                            "field path bytes",
+                            field_path.len(),
+                            crate::clip::MAX_PATH_BYTES,
+                        )?;
                     }
                     if !fields.insert((&*target, component.clone(), path.clone())) {
                         return Err(TimelineError::InvalidTrack(

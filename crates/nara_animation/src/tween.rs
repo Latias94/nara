@@ -356,7 +356,7 @@ impl TweenCore {
 /// delay ends.
 #[derive(Component)]
 #[component(on_discard = discard_single::<Tween2d>)]
-#[derive(Clone)]
+#[derive(Clone, PartialEq)]
 pub struct Tween2d {
     core: TweenCore,
     pub clock: SimClock,
@@ -366,7 +366,7 @@ pub struct Tween2d {
 /// unit-quaternion rotation (shortest-arc slerp), scale, or any registered property path.
 #[derive(Component)]
 #[component(on_discard = discard_single::<Tween3d>)]
-#[derive(Clone)]
+#[derive(Clone, PartialEq)]
 pub struct Tween3d {
     core: TweenCore,
     pub clock: SimClock,

@@ -65,7 +65,7 @@ impl Tweens {
                 .iter_mut()
                 .find(|slot| slot.name.as_deref() == Some(name))
         {
-            slot.core.life.cancel(slot.core.clock);
+            slot.core.life.cancel();
             self.cancellations.append(&mut slot.core.life.cancellations);
             self.cancellations.append(&mut core.life.cancellations);
             slot.core = core;
@@ -94,7 +94,7 @@ impl Tweens {
             return false;
         };
         let mut slot = self.slots.remove(index);
-        slot.core.life.cancel(slot.core.clock);
+        slot.core.life.cancel();
         self.cancellations.append(&mut slot.core.life.cancellations);
         true
     }
@@ -106,7 +106,7 @@ impl Tweens {
 
     pub(super) fn cancel_slots(&mut self) {
         for slot in &mut self.slots {
-            slot.core.life.cancel(slot.core.clock);
+            slot.core.life.cancel();
             self.cancellations.append(&mut slot.core.life.cancellations);
         }
     }
@@ -236,7 +236,7 @@ impl TweenSequence {
     }
 
     pub fn restart(&mut self) {
-        self.life.restart(self.clock);
+        self.life.restart();
         self.current = 0;
         self.reverse = false;
         self.completed_cycles = 0;
@@ -255,7 +255,7 @@ impl TweenSequence {
 
     /// Stops the sequence and queues a cancellation for the tween schedule.
     pub fn cancel(&mut self) {
-        self.life.cancel(self.clock);
+        self.life.cancel();
     }
 
     #[must_use]

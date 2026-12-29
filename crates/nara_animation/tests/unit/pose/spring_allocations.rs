@@ -11,6 +11,7 @@ use super::*;
 use crate::pose::{capture_references, restore_procedural_pose};
 
 thread_local! {
+    static BYTES: Cell<Option<usize>> = const { Cell::new(None) };
     static ALLOCATIONS: Cell<Option<usize>> = const { Cell::new(None) };
 }
 
@@ -22,6 +23,11 @@ unsafe impl GlobalAlloc for CountingAllocator {
         let _ = ALLOCATIONS.try_with(|count| {
             if let Some(counted) = count.get() {
                 count.set(Some(counted.saturating_add(1)));
+            }
+        });
+        let _ = BYTES.try_with(|bytes| {
+            if let Some(n) = bytes.get() {
+                bytes.set(Some(n.saturating_add(layout.size())));
             }
         });
         // SAFETY: The caller supplies a valid allocation layout.
@@ -164,4 +170,111 @@ fn broadphase_keeps_cross_character_contacts_under_nonuniform_scale() {
         filtered.to_array().map(f32::to_bits),
         work.rotations[0].to_array().map(f32::to_bits)
     );
+}
+
+pub(in crate::pose) fn allocated_bytes(f: impl FnOnce()) -> usize {
+    BYTES.with(|bytes| {
+        bytes.set(Some(0));
+        f();
+        bytes.take().unwrap()
+    })
+}
+
+#[test]
+fn gershgorin_bounds_and_contacts_match_for_automatic_and_explicit_colliders() {
+    use afterpose::{BoneId, spring_bone::SpringColliderConfig};
+    use std::f32::consts::FRAC_PI_4;
+    let mut world = World::new();
+    register_spatial(&mut world);
+    let root = world.spawn(Transform::IDENTITY).id();
+    let tip = world
+        .spawn((Transform::from_translation(Vec3::X), ChildOf(root)))
+        .id();
+    let id = world.spawn_empty().id();
+    let mut shear = Affine3A::IDENTITY;
+    shear.matrix3.y_axis.x = 1.2;
+    let counterexample = Affine3A::from_scale(Vec3::new(1.6, 2., 1.))
+        * Affine3A::from_quat(Quat::from_rotation_x(FRAC_PI_4));
+    for linear in [
+        counterexample,
+        shear,
+        Affine3A::from_scale(Vec3::new(-1., 2., 0.8)),
+        Affine3A::from_scale(Vec3::new(1e-8, 2., 1.)),
+    ] {
+        for shape in [
+            SpringCollider3d::Sphere {
+                offset: Vec3::ZERO,
+                radius: 1.,
+            },
+            SpringCollider3d::Capsule {
+                start: Vec3::ZERO,
+                end: Vec3::Y,
+                radius: 1.,
+            },
+        ] {
+            let global = GlobalTransform::from_affine(linear);
+            let expected = SpringColliderConfig {
+                bone: BoneId(0),
+                shape: shape.to_afterpose_shape(),
+            }
+            .resolve(linear);
+            let radius = match expected.shape {
+                ColliderShape::Sphere { radius, .. } | ColliderShape::Capsule { radius, .. } => {
+                    radius
+                }
+                _ => unreachable!(),
+            };
+            if linear == counterexample {
+                assert!((radius - 2.).abs() < 1e-5);
+            }
+            // A point just inside the conservative radius must survive broadphase.
+            let c = ColliderWorld::from_world([0.; 3], shape, &global).unwrap();
+            assert!(c.bounds.intersects(collider::Bounds::chain(
+                [-f64::from(radius) + 0.001, 0., 0.],
+                0.,
+                0.
+            )));
+            let colliders = [(
+                id,
+                ColliderWorld::from_world([2.8, 0.1, 0.], shape, &global).unwrap(),
+            )];
+            let frame = Frame {
+                dt: 1. / 60.,
+                time: 0.,
+                wind: None,
+                colliders: &colliders,
+            };
+            let mut spring = SpringBone3d {
+                gravity: Vec3::ZERO,
+                ..SpringBone3d::new([root, tip])
+            };
+            let mut work = ChainWork::default();
+            simulate(
+                &world,
+                root,
+                &spring,
+                frame,
+                &mut History::default(),
+                &mut work,
+            )
+            .unwrap();
+            assert_eq!(work.colliders.len(), 1);
+            assert_eq!(work.colliders[0].world_transform.matrix3, linear.matrix3);
+            let filtered = work.rotations[0];
+            assert_ne!(filtered, Quat::IDENTITY);
+            let resolved = work.resolved_colliders[0];
+            spring.colliders.push(id.into());
+            simulate(
+                &world,
+                root,
+                &spring,
+                frame,
+                &mut History::default(),
+                &mut work,
+            )
+            .unwrap();
+            assert_eq!(work.resolved_colliders, [resolved]);
+            assert_eq!(filtered, work.rotations[0]);
+        }
+    }
 }
