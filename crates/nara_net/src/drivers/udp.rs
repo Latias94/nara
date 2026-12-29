@@ -1,18 +1,11 @@
 //! Authenticated non-blocking UDP. The endpoint is also a room driver.
 use super::*;
-use crate::NetError;
 use reelback_core::*;
 pub use reelback_udp::{UdpClientDriver, UdpConfig, UdpPsk, UdpServerDriver};
 use std::net::{SocketAddr, ToSocketAddrs};
 
-pub struct UdpEndpoint<D> {
-    driver: D,
-    bulk: ChunkedBulkReceiver,
-    limits: BulkTransferLimits,
-    blocked: u64,
-}
-pub type NaraUdpServer<A> = UdpEndpoint<UdpServerDriver<A>>;
-pub type NaraUdpClient = UdpEndpoint<UdpClientDriver>;
+pub type NaraUdpServer<A> = FramedEndpoint<UdpServerDriver<A>>;
+pub type NaraUdpClient = FramedEndpoint<UdpClientDriver>;
 impl<A: AuthHook> NaraUdpServer<A> {
     pub fn bind(
         addr: impl ToSocketAddrs,
@@ -56,109 +49,6 @@ impl NaraUdpClient {
     }
     pub fn local_addr(&self) -> std::io::Result<SocketAddr> {
         self.driver.local_addr()
-    }
-}
-impl<D: TransportDriver> UdpEndpoint<D> {
-    fn wrap(driver: D, limits: BulkTransferLimits) -> Self {
-        Self {
-            driver,
-            limits,
-            bulk: ChunkedBulkReceiver::new(limits),
-            blocked: 0,
-        }
-    }
-    pub fn backpressure_count(&self) -> u64 {
-        self.blocked
-    }
-    /// Bytes reserved for incomplete snapshots, across all peers or one session.
-    pub fn bulk_in_flight_bytes(&self, session: Option<SessionId>) -> usize {
-        self.bulk.in_flight(session)
-    }
-    pub fn chunks<'a>(
-        &self,
-        peer: SessionId,
-        anchor: BulkAnchor,
-        bytes: &'a [u8],
-    ) -> Result<ChunkedBulkSender<'a>, NetError> {
-        ChunkedBulkSender::new(
-            anchor,
-            bytes,
-            self.payload_limits(peer)
-                .ok_or(NetError::Malformed("retired session"))?,
-            self.limits,
-        )
-    }
-    pub fn cancel_bulk(&mut self, session: SessionId, id: u64) -> bool {
-        self.bulk.cancel(session, id)
-    }
-    /// Enqueue one piece per call so gameplay can interleave. On rejection
-    /// the iterator retains exactly the bytes the transport refused.
-    pub fn send_next_chunk(
-        &mut self,
-        session: SessionId,
-        parts: &mut std::iter::Peekable<ChunkedBulkSender<'_>>,
-    ) -> Result<bool, SendError> {
-        let Some(payload) = parts.peek_mut() else {
-            return Ok(false);
-        };
-        let message = OutboundMessage::reliable_bulk(std::mem::take(payload));
-        if let Err(rejected) = self.try_send(session, message) {
-            *payload = rejected.message.payload;
-            return Err(rejected.error);
-        }
-        parts.next();
-        Ok(true)
-    }
-    pub fn receive_chunk(&mut self, m: &InboundMessage) -> Result<Option<BulkSnapshot>, NetError> {
-        if m.lane != Lane::ReliableBulk {
-            return Err(NetError::Malformed("wrong lane"));
-        }
-        let limits = self
-            .payload_limits(m.session)
-            .ok_or(NetError::Malformed("retired session"))?;
-        self.bulk
-            .receive(m.session, m.received_at, limits, &m.payload)
-    }
-}
-impl<D: TransportDriver> TransportDriver for UdpEndpoint<D> {
-    fn poll(
-        &mut self,
-        now: Timestamp,
-        events: &mut Vec<TransportEvent>,
-        budget: PollBudget,
-    ) -> PollOutcome {
-        let start = events.len();
-        let result = self.driver.poll(now, events, budget);
-        self.bulk.expire(now);
-        for e in &events[start..] {
-            if let TransportEvent::Disconnected { session, .. } = e {
-                self.bulk.retire(*session)
-            }
-        }
-        result
-    }
-    fn try_send(&mut self, s: SessionId, m: OutboundMessage) -> Result<(), RejectedMessage> {
-        self.driver.try_send(s, m).inspect_err(|r| {
-            if r.error == SendError::WouldBlock {
-                self.blocked = self.blocked.saturating_add(1)
-            }
-        })
-    }
-    fn disconnect(&mut self, s: SessionId, r: DisconnectReason) {
-        self.bulk.retire(s);
-        self.driver.disconnect(s, r)
-    }
-    fn payload_limits(&self, s: SessionId) -> Option<PayloadLimits> {
-        self.driver.payload_limits(s)
-    }
-    fn capabilities(&self, s: SessionId) -> Option<TransportCapabilities> {
-        self.driver.capabilities(s)
-    }
-    fn telemetry(&self, s: SessionId) -> Option<TransportTelemetry> {
-        self.driver.telemetry(s)
-    }
-    fn flush(&mut self, t: Timestamp) {
-        self.driver.flush(t)
     }
 }
 #[cfg(test)]

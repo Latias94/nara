@@ -5,6 +5,8 @@
 //! input collection and presentation separately from fixed simulation.
 
 mod digest;
+pub mod pacing;
+pub use pacing::{RollbackFrame, RollbackFrameBudget, RollbackFrameMetrics};
 mod simulation;
 mod topology;
 mod transfer;

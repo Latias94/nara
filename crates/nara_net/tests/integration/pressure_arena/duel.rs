@@ -131,21 +131,14 @@ impl TransportDriver for Meter {
         self.driver.flush(t)
     }
 }
-const PATH: PayloadLimits = PayloadLimits {
-    max_unreliable_payload: 1100,
-    max_reliable_message: 4096,
-    preferred_bulk_chunk: 4096,
-    revision: 0,
-};
 struct Peer {
-    host: ArenaHost<Sim, Input, Meter, NaraInputPredictor>,
+    host: ArenaHost<Sim, Input, FramedEndpoint<Meter>, NaraInputPredictor>,
     counts: Rc<RefCell<Counts>>,
     id: Option<SessionId>,
     trace: NetTraceRecorder,
     desyncs: u64,
     effects: Vec<SettledHostEffect>,
     ordered: Vec<Vec<u8>>,
-    bulk: ChunkedBulkReceiver,
     snapshot: Option<BulkSnapshot>,
 }
 impl Peer {
@@ -153,11 +146,14 @@ impl Peer {
         let counts = Rc::default();
         let host = ArenaHost::new(
             sim,
-            Meter {
-                tail: Default::default(),
-                driver,
-                counts: Rc::clone(&counts),
-            },
+            FramedEndpoint::wrap(
+                Meter {
+                    tail: Default::default(),
+                    driver,
+                    counts: Rc::clone(&counts),
+                },
+                Default::default(),
+            ),
             NaraInputPredictor,
             Input::default(),
             config(player),
@@ -173,7 +169,6 @@ impl Peer {
             desyncs: 0,
             effects: vec![],
             ordered: vec![],
-            bulk: ChunkedBulkReceiver::new(Default::default()),
             snapshot: None,
         }
     }
@@ -204,16 +199,12 @@ impl Peer {
             }
         }
         for m in poll.control {
-            match m.lane {
-                Lane::ReliableOrdered => self.ordered.push(m.payload),
-                Lane::ReliableBulk => {
-                    if let Some(snapshot) =
-                        self.bulk.receive(m.session, now, PATH, &m.payload).unwrap()
-                    {
-                        assert!(self.snapshot.replace(snapshot).is_none());
-                    }
-                }
-                _ => panic!("unexpected lane"),
+            assert_eq!(m.lane, Lane::ReliableOrdered);
+            self.ordered.push(m.payload);
+        }
+        for m in poll.bulk {
+            if let Some(snapshot) = self.host.receive_bulk(&m).unwrap() {
+                assert!(self.snapshot.replace(snapshot).is_none());
             }
         }
     }
@@ -368,13 +359,15 @@ pub fn duel(
             }
             if !checkpoint.is_empty() {
                 let mut chunks = 0;
-                for bytes in
-                    ChunkedBulkSender::new(anchor, checkpoint, PATH, Default::default()).unwrap()
+                pair[0]
+                    .host
+                    .queue_bulk(id, anchor, checkpoint.into())
+                    .unwrap();
+                while pair[0]
+                    .host
+                    .send_bulk_chunk(id, anchor.transfer_id)
+                    .unwrap()
                 {
-                    pair[0]
-                        .host
-                        .send_control(id, OutboundMessage::reliable_bulk(bytes))
-                        .unwrap();
                     chunks += 1;
                 }
                 assert!(chunks > 1);
