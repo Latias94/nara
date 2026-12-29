@@ -3,12 +3,21 @@ use crate::{KeyframeValue, clip::cubic_sample};
 use std::borrow::Cow;
 
 pub(super) fn sample_keyframes(keys: &[TimelineKeyframe], time: f64) -> Cow<'_, KeyframeValue> {
-    let upper = keys.partition_point(|key| f64::from(key.time_secs) <= time);
+    sample_at(keys, time, f64::from, 1.0)
+}
+
+pub(super) fn sample_at<T: SampleTime>(
+    keys: &[TimelineKeyframe],
+    time: T,
+    key_time: impl Fn(f32) -> T,
+    seconds_per_unit: f64,
+) -> Cow<'_, KeyframeValue> {
+    let upper = keys.partition_point(|key| key_time(key.time_secs) <= time);
     let start = &keys[upper.saturating_sub(1)];
     let Some(end) = keys.get(upper) else {
         return Cow::Borrowed(&start.value);
     };
-    let start_time = f64::from(start.time_secs);
+    let start_time = key_time(start.time_secs);
     if time <= start_time
         || matches!(
             start.value,
@@ -17,8 +26,9 @@ pub(super) fn sample_keyframes(keys: &[TimelineKeyframe], time: f64) -> Cow<'_, 
     {
         return Cow::Borrowed(&start.value);
     }
-    let seconds = f64::from(end.time_secs) - start_time;
-    let progress = (time - start_time) / seconds;
+    let span = (key_time(end.time_secs) - start_time).units();
+    let progress = (time - start_time).units() / span;
+    let seconds = span * seconds_per_unit;
     match &start.interpolation {
         TimelineInterpolation::Step => Cow::Borrowed(&start.value),
         TimelineInterpolation::Linear => start.value.interpolate(&end.value, progress as f32),
@@ -50,6 +60,20 @@ pub(super) fn sample_keyframes(keys: &[TimelineKeyframe], time: f64) -> Cow<'_, 
                 Cow::Owned,
             )
         }
+    }
+}
+
+pub(super) trait SampleTime: Copy + PartialOrd + std::ops::Sub<Output = Self> {
+    fn units(self) -> f64;
+}
+impl SampleTime for f64 {
+    fn units(self) -> f64 {
+        self
+    }
+}
+impl SampleTime for u64 {
+    fn units(self) -> f64 {
+        self as f64
     }
 }
 

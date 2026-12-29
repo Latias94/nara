@@ -13,6 +13,10 @@ mod observe;
 #[path = "dw9_cross_track/rollback.rs"]
 mod rollback;
 
+#[cfg(all(feature = "net-rollback", feature = "audio", feature = "scene-cooked"))]
+#[path = "dw9_cross_track/timeline.rs"]
+mod timeline;
+
 #[cfg(all(feature = "runtime-ui", feature = "narrative", feature = "content"))]
 #[path = "dw9_cross_track/dialogue.rs"]
 mod dialogue;

@@ -283,6 +283,8 @@ fn speculative_wait_revoke_and_restore_before_unlock_plays_once() {
         cue: CueId(2),
     };
     let cue = AudioCueIntent {
+        volume: 1.0,
+        pitch: 1.0,
         key,
         clip: handle,
         bus: AudioBusId::SFX,
@@ -369,6 +371,8 @@ fn deferred_rollback_capacity_retries_until_ttl_then_stays_silent() {
             cue: CueId(1),
         };
         let cue = AudioCueIntent {
+            volume: 1.0,
+            pitch: 1.0,
             key,
             clip: handle,
             bus: AudioBusId::SFX,

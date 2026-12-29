@@ -19,10 +19,11 @@ pub use asset::{
 pub use preview::*;
 #[cfg(feature = "runtime")]
 pub use runtime::{
-    TIMELINE_PLUGIN_ID, TimelineActivationEvent, TimelineAudioCueEvent, TimelineBindings,
-    TimelineCameraCutEvent, TimelineFinished, TimelineLoader, TimelineLoaderError,
-    TimelineLoopMode, TimelinePlaybackError, TimelinePlaybackState, TimelinePlayer, TimelinePlugin,
-    TimelineSignalEvent, TimelineUpdateSet,
+    FixedTimelineCursor, StrictTimelinePlugin, TIMELINE_PLUGIN_ID, TimelineActivationEvent,
+    TimelineAudioCueEvent, TimelineBindings, TimelineCameraCutEvent, TimelineFinished,
+    TimelineLoader, TimelineLoaderError, TimelineLoopMode, TimelineOccurrence, TimelineOutput,
+    TimelineOutputs, TimelinePlaybackError, TimelinePlaybackState, TimelinePlayer, TimelinePlugin,
+    TimelineSeek, TimelineSignalEvent, TimelineUpdateSet, timeline_activation_owner,
 };
 #[cfg(feature = "cook")]
 pub use source::register_timeline_importer;

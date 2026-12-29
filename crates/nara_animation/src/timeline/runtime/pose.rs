@@ -37,7 +37,7 @@ impl PoseDriver {
         world: &mut World,
         owner: Entity,
         asset: &TimelineAsset,
-        time: f64,
+        step: &super::ClockStep,
         is_current: impl Fn(&World) -> bool,
     ) -> Result<(), TimelinePlaybackError> {
         let samples = asset
@@ -53,7 +53,15 @@ impl PoseDriver {
                     target,
                     component: &property.component,
                     path: &property.path,
-                    value: sample_keyframes(keyframes, time),
+                    value: match step.fixed {
+                        Some(c) => crate::timeline::sampling::sample_at(
+                            keyframes,
+                            c.nanos,
+                            |t| c.key(t),
+                            1e-9,
+                        ),
+                        None => sample_keyframes(keyframes, step.cursor.time),
+                    },
                 }
             });
         // A setter may invalidate the owner even for a single write.

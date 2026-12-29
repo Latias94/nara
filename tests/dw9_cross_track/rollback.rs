@@ -145,6 +145,8 @@ impl Presentation {
             .unwrap();
         for (tick, cue) in rows {
             let intent = cue.map(|cue| AudioCueIntent {
+                volume: 1.0,
+                pitch: 1.0,
                 key: AudioCueKey {
                     sim_tick: tick,
                     source: AudioSourceId(7),
