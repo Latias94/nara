@@ -142,6 +142,10 @@ impl Renderer {
                     .or_insert_with(|| packet.for_pipeline(world, pipeline));
             }
         }
+        #[cfg(not(target_family = "wasm"))]
+        let batch = recording
+            .parallel
+            .then(std::sync::Mutex::<crate::gpu::frame_graph::ParallelCommandBatch>::default);
         let mut context = RenderPassContext::new(
             &self.context,
             recording.encoder,
@@ -161,119 +165,160 @@ impl Renderer {
         }
 
         self.post_process.begin_target();
-        let recorded = record_graph_nodes(&mut context, graph.passes(), |context, compiled, i| {
-            let pass = bindings.pass(compiled);
-            match compiled.node {
-                FrameNode::ClearTransparent => {
-                    context.set_node(pass.write(0)?.target, None, None, None);
-                    context.clear(Color::TRANSPARENT);
-                }
-                FrameNode::Clear(view) => {
-                    let view = view.map(|index| views[index]);
-                    let clear = match view.map(|view| view.load) {
-                        Some(ViewLoadOp::Clear(clear) | ViewLoadOp::ClearViewport(clear)) => clear,
-                        _ => frame.clear,
-                    };
-                    context.set_node(pass.write(0)?.target, view, None, None);
-                    if let Some(view) =
-                        view.filter(|view| matches!(view.load, ViewLoadOp::ClearViewport(_)))
-                    {
-                        self.canvas.clear_viewport(
-                            context,
-                            view.viewport,
-                            clear,
-                            !compiled.reads.is_empty(),
-                        )?;
-                    } else {
-                        context.clear(clear);
+        #[cfg(not(target_family = "wasm"))]
+        let mut worker_stats = WgpuNativeWorkStats::default();
+        let recorded = record_graph_nodes(
+            &mut context,
+            recording.parallel,
+            graph.passes(),
+            |context, compiled, i| {
+                let pass = bindings.pass(compiled);
+                match compiled.node {
+                    FrameNode::ClearTransparent => {
+                        context.set_node(pass.write(0)?.target, None, None, None);
+                        context.clear(Color::TRANSPARENT);
                     }
-                }
-                FrameNode::View {
-                    pipeline,
-                    view,
-                    step,
-                    kind,
-                    keys_start,
-                    scene,
-                } => {
-                    let resources = bindings.view_pass(compiled, keys_start, i);
-                    let active = Some(views[view]);
-                    match kind {
-                        RenderGraphPassKind::Geometry => {
-                            let key = crate::gpu::FEATURE_DEPTH;
-                            let depth = if resources.has_write(key) {
-                                Some(resources.write(key)?.target)
-                            } else if resources.has_read(key) {
-                                Some(resources.read(key)?.target)
-                            } else {
-                                None
-                            };
-                            context.set_node(pass.write(0)?.target, active, depth, None);
+                    FrameNode::Clear(view) => {
+                        let view = view.map(|index| views[index]);
+                        let clear = match view.map(|view| view.load) {
+                            Some(ViewLoadOp::Clear(clear) | ViewLoadOp::ClearViewport(clear)) => {
+                                clear
+                            }
+                            _ => frame.clear,
+                        };
+                        context.set_node(pass.write(0)?.target, view, None, None);
+                        if let Some(view) =
+                            view.filter(|view| matches!(view.load, ViewLoadOp::ClearViewport(_)))
+                        {
+                            self.canvas.clear_viewport(
+                                context,
+                                view.viewport,
+                                clear,
+                                !compiled.reads.is_empty(),
+                            )?;
+                        } else {
+                            context.clear(clear);
                         }
-                        RenderGraphPassKind::Fullscreen => {
-                            context.set_effect_target(pass.write(0)?.target, active)
-                        }
-                        _ => context.set_node(bindings.bind(scene)?.target, active, None, None),
                     }
-                    if let Some(scoped) = pipeline_frames.get(&pipeline) {
-                        context.frame = scoped;
-                    }
-                    let result =
-                        self.passes
-                            .record_view(context, (pipeline, &views[view]), step, resources);
-                    context.frame = &packet;
-                    result?;
-                }
-                FrameNode::ViewOverlay {
-                    view,
-                    overlay,
-                    depth,
-                } => {
-                    let depth = depth
-                        .then(|| pass.read(1).map(|depth| depth.target))
-                        .transpose()?;
-                    context.set_node(pass.write(0)?.target, Some(views[view]), depth, Some(pass));
-                    self.passes.record_overlay(overlay, true, context)?;
-                }
-                FrameNode::PostProcess { step, view } => {
-                    context.set_node(target, view.map(|index| views[index]), None, None);
-                    self.post_process.record(
-                        context,
+                    FrameNode::View {
+                        pipeline,
+                        view,
                         step,
-                        pass,
-                        view.map(|index| frame.camera_post_process(index)),
-                    )?;
+                        kind,
+                        keys_start,
+                        scene,
+                    } => {
+                        let resources = crate::gpu::ViewPassResources::new(
+                            bindings.view_pass(compiled, keys_start, i),
+                        );
+                        #[cfg(not(target_family = "wasm"))]
+                        let resources = crate::gpu::ViewPassResources {
+                            commands: batch.as_ref(),
+                            ..resources
+                        };
+                        let active = Some(views[view]);
+                        match kind {
+                            RenderGraphPassKind::Geometry => {
+                                let key = crate::gpu::FEATURE_DEPTH;
+                                let depth = if resources.has_write(key) {
+                                    Some(resources.write(key)?.target)
+                                } else if resources.has_read(key) {
+                                    Some(resources.read(key)?.target)
+                                } else {
+                                    None
+                                };
+                                context.set_node(pass.write(0)?.target, active, depth, None);
+                            }
+                            RenderGraphPassKind::Fullscreen => {
+                                context.set_effect_target(pass.write(0)?.target, active)
+                            }
+                            _ => context.set_node(bindings.bind(scene)?.target, active, None, None),
+                        }
+                        if let Some(scoped) = pipeline_frames.get(&pipeline) {
+                            context.frame = scoped;
+                        }
+                        let result = self.passes.record_view(
+                            context,
+                            (pipeline, &views[view]),
+                            step,
+                            resources,
+                        );
+                        context.frame = &packet;
+                        result?;
+                    }
+                    FrameNode::ViewOverlay {
+                        view,
+                        overlay,
+                        depth,
+                    } => {
+                        let depth = depth
+                            .then(|| pass.read(1).map(|depth| depth.target))
+                            .transpose()?;
+                        context.set_node(
+                            pass.write(0)?.target,
+                            Some(views[view]),
+                            depth,
+                            Some(pass),
+                        );
+                        self.passes.record_overlay(overlay, true, context)?;
+                    }
+                    FrameNode::PostProcess { step, view } => {
+                        context.set_node(target, view.map(|index| views[index]), None, None);
+                        self.post_process.record(
+                            context,
+                            step,
+                            pass,
+                            view.map(|index| frame.camera_post_process(index)),
+                        )?;
+                    }
+                    FrameNode::Effect {
+                        index,
+                        invocation,
+                        view,
+                    } => {
+                        context.set_effect_target(
+                            pass.write(0)?.target,
+                            view.map(|index| views[index]),
+                        );
+                        self.passes
+                            .record_post_process(index, invocation, world, context, pass)?;
+                    }
+                    FrameNode::BlitScene => {
+                        context.set_node(pass.write(0)?.target, None, None, None);
+                        self.canvas.composite(
+                            context,
+                            pass.read(0)?,
+                            frame.packet.world_canvas(),
+                        )?;
+                    }
+                    FrameNode::Overlay(overlay) => {
+                        context.set_node(pass.write(0)?.target, None, None, Some(pass));
+                        self.passes.record_overlay(overlay, false, context)?;
+                    }
                 }
-                FrameNode::Effect {
-                    index,
-                    invocation,
-                    view,
-                } => {
-                    context
-                        .set_effect_target(pass.write(0)?.target, view.map(|index| views[index]));
-                    self.passes
-                        .record_post_process(index, invocation, world, context, pass)?;
-                }
-                FrameNode::BlitScene => {
-                    context.set_node(pass.write(0)?.target, None, None, None);
-                    self.canvas
-                        .composite(context, pass.read(0)?, frame.packet.world_canvas())?;
-                }
-                FrameNode::Overlay(overlay) => {
-                    context.set_node(pass.write(0)?.target, None, None, Some(pass));
-                    self.passes.record_overlay(overlay, false, context)?;
-                }
+                Ok(())
+            },
+        )
+        .and_then(|()| {
+            #[cfg(not(target_family = "wasm"))]
+            if let Some(batch) = &batch {
+                let batch = std::mem::take(&mut *batch.lock().expect("command batch poisoned"));
+                let (buffers, count, stats) = batch.finish(&mut context)?;
+                recording.extra = buffers;
+                recording.parallel_encoders = count;
+                worker_stats = stats;
             }
-            Ok(())
-        })
-        .map(|()| {
-            (
+            Ok((
                 context.world_instances,
                 context.draw_calls,
                 context.ui_draws,
-            )
+            ))
         });
         if recorded.is_ok() {
+            #[cfg(not(target_family = "wasm"))]
+            if recording.parallel {
+                crate::gpu::work::merge_work_stats(recording.work, worker_stats);
+            }
             images.extend(output);
         } else if let Some((_, output)) = output {
             output.0.discard();
@@ -282,8 +327,41 @@ impl Renderer {
     }
 }
 
+// A debug group cannot straddle command buffers. In a segmented target keep
+// timestamps across segments and emit markers on the owner. Each worker uses
+// its own balanced encoder group.
+fn profiled<'a, R>(
+    context: &mut RenderPassContext<'a>,
+    parallel: bool,
+    kind: GpuScopeKind,
+    record: impl FnOnce(&mut RenderPassContext<'a>) -> R,
+) -> R {
+    if !parallel {
+        return context.record_profiled(kind, record);
+    }
+    context.insert_debug_marker(kind.label());
+    #[cfg(feature = "timestamp-support")]
+    let index = {
+        let parts = context.scope_parts();
+        parts
+            .timing
+            .and_then(|t| t.begin_nested_scope(parts.encoder, kind))
+    };
+    let result = record(context);
+    #[cfg(feature = "timestamp-support")]
+    if let Some(index) = index {
+        let parts = context.scope_parts();
+        parts
+            .timing
+            .expect("active scope")
+            .end_scope(parts.encoder, index);
+    }
+    result
+}
+
 fn record_graph_nodes<'a>(
     context: &mut RenderPassContext<'a>,
+    parallel: bool,
     nodes: &'a [CompiledPass<FrameNode>],
     mut record: impl FnMut(
         &mut RenderPassContext<'a>,
@@ -295,14 +373,16 @@ fn record_graph_nodes<'a>(
     let mut record_nodes = |context: &mut RenderPassContext<'a>,
                             nodes: &'a [CompiledPass<FrameNode>]| {
         for node in nodes {
-            context.record_profiled(GpuScopeKind::Pass(node.id), |context| {
+            profiled(context, parallel, GpuScopeKind::Pass(node.id), |context| {
                 record(context, node, pass_index)
             })?;
             pass_index += 1;
         }
         Ok::<(), WgpuRenderError>(())
     };
-    context.record_profiled(
+    profiled(
+        context,
+        parallel,
         GpuScopeKind::Target(context.frame.target().logical_id()),
         |context| {
             // The compiled graph can return to a view later in the same target.
@@ -310,7 +390,7 @@ fn record_graph_nodes<'a>(
             for nodes in nodes.chunk_by(|a, b| scope_view(a.node) == scope_view(b.node)) {
                 if let Some(view) = scope_view(nodes[0].node) {
                     let id = context.frame.views()[view].id;
-                    context.record_profiled(GpuScopeKind::View(id), |context| {
+                    profiled(context, parallel, GpuScopeKind::View(id), |context| {
                         record_nodes(context, nodes)
                     })?;
                 } else {
@@ -364,4 +444,143 @@ pub(super) fn capture_key(
         source: FrameSource::Independent(generation),
         sequence: packet.frame_index(),
     })
+}
+
+#[cfg(all(test, not(target_family = "wasm")))]
+#[test]
+fn parallel_threshold_and_mode_are_sampled_per_submission() {
+    use crate::{
+        ExtractedView, ExtractedViews, RenderFrameSourceGeneration, RenderViewId, ViewMapping2d,
+        ViewPipelineId, ViewportRect, build_image_render_frame_packet,
+        gpu::{RenderViewPass, ViewGraph, ViewPassResources, ViewStepId},
+        graph::PassId,
+    };
+    use nara_render_settings::RenderThreadingConfig;
+    struct Commands(usize);
+    impl RenderViewPass for Commands {
+        fn plan(
+            &self,
+            graph: &mut ViewGraph<'_>,
+            _: &ExtractedView,
+        ) -> Result<(), WgpuRenderError> {
+            let color = graph.next_version(graph.scene_color());
+            graph.add_pass(
+                PassId("test.camera"),
+                ViewStepId::new("camera"),
+                &[],
+                &[color],
+            );
+            graph.set_scene_color(color);
+            Ok(())
+        }
+        fn record(
+            &mut self,
+            ctx: &mut RenderPassContext<'_>,
+            _: &ExtractedView,
+            _: ViewStepId,
+            resources: ViewPassResources<'_>,
+        ) -> Result<(), WgpuRenderError> {
+            let device = ctx.device.clone();
+            let count = self.0;
+            resources.record_view_commands(
+                ctx,
+                "test.commands",
+                ctx.frame.views().len(),
+                count,
+                |tasks| {
+                    nara_app::tasks::compute_pool().scope(|scope| {
+                        for task in tasks {
+                            scope.spawn(async move { task() });
+                        }
+                    });
+                },
+                move |encoder| {
+                    let layout =
+                        device.create_bind_group_layout(&wgpu::BindGroupLayoutDescriptor {
+                            label: Some("nara_test_worker_layout"),
+                            entries: &[],
+                        });
+                    let _group =
+                        crate::gpu::bind_group(&device, "nara_test_worker_group", &layout, &[]);
+                    for _ in 0..count {
+                        crate::gpu::insert_encoder_marker(encoder, "test.command");
+                    }
+                    Ok(0)
+                },
+            )
+        }
+    }
+    for draws in [1, 16] {
+        let mut descriptor = wgpu::InstanceDescriptor::new_without_display_handle();
+        descriptor.backends = wgpu::Backends::NOOP;
+        descriptor.backend_options.noop = wgpu::NoopBackendOptions::enabled();
+        descriptor.backend_options.noop.features = Some(wgpu::Features::empty());
+        let mut renderer =
+            Renderer::new(GpuContext::request(wgpu::Instance::new(descriptor), None).unwrap());
+        let mut world = World::new();
+        renderer
+            .passes_mut()
+            .register_view_pass(ViewPipelineId::RENDER_2D, Commands(draws))
+            .unwrap();
+        let extent = Extent2d::new(8, 8).unwrap();
+        let image =
+            RenderImagePacket::new(RenderImage2d::allocate_handle().unwrap(), extent).unwrap();
+        let viewport = ViewportRect::from_extent(extent).unwrap();
+        let mut views = ExtractedViews::default();
+        for order in 0..2 {
+            views.push(ExtractedView {
+                view_layers: Default::default(),
+                id: RenderViewId::try_acquire().unwrap(),
+                camera_entity: world.spawn_empty().id(),
+                target: RenderTarget::Image(image.image()),
+                order,
+                viewport,
+                mapping: ViewMapping2d::orthographic(nara_core::Mat3::IDENTITY, 2.0, viewport)
+                    .unwrap()
+                    .into(),
+                load: ViewLoadOp::Clear(Color::BLACK),
+            });
+        }
+        let packet = build_image_render_frame_packet(
+            RenderFrameSourceGeneration::try_acquire().unwrap(),
+            1,
+            &views,
+            image,
+        )
+        .unwrap()
+        .unwrap();
+        let input = RenderInput::capture(&world, packet);
+        for mode in [
+            RenderThreadingMode::SingleThreaded,
+            RenderThreadingMode::SameFrameParallel,
+            RenderThreadingMode::Pipelined,
+        ] {
+            world.insert_resource(RenderThreadingConfig::new(mode));
+            let (_, report) = renderer.render_to_image(&world, &input).unwrap();
+            #[cfg(feature = "gpu-resource-stats")]
+            assert_eq!(report.work.created_other_bind_group_calls, 2);
+            let status = report.threading_status;
+            assert_eq!(status.requested, mode);
+            assert_eq!(
+                status.parallel_encoders,
+                if draws == 16 && mode == RenderThreadingMode::SameFrameParallel {
+                    2
+                } else {
+                    1
+                }
+            );
+            assert_eq!(
+                status.fallback_reason,
+                match mode {
+                    RenderThreadingMode::Pipelined =>
+                        Some(RenderThreadingFallback::RenderThreadUnavailable),
+                    RenderThreadingMode::SameFrameParallel if draws < 16 =>
+                        Some(RenderThreadingFallback::BelowParallelThreshold),
+                    _ => None,
+                }
+            );
+            renderer.poll_gpu().unwrap();
+            renderer.check_errors().unwrap();
+        }
+    }
 }

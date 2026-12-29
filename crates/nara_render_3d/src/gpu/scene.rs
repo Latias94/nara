@@ -1,7 +1,7 @@
 use std::{
-    cell::OnceCell,
     collections::{HashMap, HashSet},
     ops::Deref,
+    sync::OnceLock,
 };
 
 use bytemuck::{Pod, Zeroable};
@@ -136,7 +136,7 @@ pub(super) struct CapturedScene {
     pub(super) transparency: crate::TransparencyMode,
     pub(super) world_origin: WorldOriginOffset3d,
     pub(super) disable_ibl: bool,
-    environments: OnceCell<Environments>,
+    environments: OnceLock<Environments>,
     probes: Vec<Probe>,
     pub(super) irradiance_probes: Vec<IrradianceProbe>,
     pub(super) ambient_cubes: Vec<AmbientCube>,

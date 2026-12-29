@@ -143,7 +143,7 @@ impl Renderer {
         let mut output = output;
         #[cfg(feature = "gpu-resource-stats")]
         {
-            self.threading_status = profile::serial_status(world);
+            self.threading_status = output.report.threading_status;
             self.material_submission = MaterialSubmissionStats::default();
             if let Some(pass) = self.passes.view_renderer(crate::ViewPipelineId::RENDER_3D) {
                 for target in &output.report.targets {
@@ -364,6 +364,17 @@ impl Renderer {
             drop(views);
             return Ok((None, acquired));
         }
+        #[cfg(feature = "gpu-resource-stats")]
+        let requested = profile::serial_status(world).requested;
+        #[cfg(not(feature = "gpu-resource-stats"))]
+        let requested = world
+            .get_resource::<nara_render_settings::RenderThreadingConfig>()
+            .copied()
+            .unwrap_or_default()
+            .mode;
+        let parallel =
+            !cfg!(target_family = "wasm") && requested == RenderThreadingMode::SameFrameParallel;
+        let mut parallel_encoders = 0u32;
         let mut encoder = self.context.create_command_encoder("nara_frame");
         #[cfg(feature = "timestamp-support")]
         let profiling = world.get_resource::<crate::gpu::GpuProfilerConfig>();
@@ -478,6 +489,9 @@ impl Renderer {
             encoder = self.context.create_command_encoder("nara_frame");
         }
         let mut recording = SubmissionRecording {
+            parallel,
+            extra: Vec::new(),
+            parallel_encoders: 0,
             encoder: &mut encoder,
             work: &mut work,
             #[cfg(feature = "timestamp-support")]
@@ -556,6 +570,9 @@ impl Renderer {
                     .as_deref()
                     .is_some_and(|counters| counters.used);
                 let mut target_recording = SubmissionRecording {
+                    parallel,
+                    extra: Vec::new(),
+                    parallel_encoders: 0,
                     encoder: target_encoder.as_mut().unwrap_or(recording.encoder),
                     work: recording.work,
                     #[cfg(feature = "timestamp-support")]
@@ -603,6 +620,9 @@ impl Renderer {
                     }
                     Err(error) => return Err(error),
                 };
+                parallel_encoders =
+                    parallel_encoders.saturating_add(target_recording.parallel_encoders);
+                commands.append(&mut target_recording.extra);
                 if let Some(encoder) = target_encoder {
                     nara_app::profile_scope!("nara.render.finish_target");
                     commands.push(encoder.finish());
@@ -755,6 +775,11 @@ impl Renderer {
                     .saturating_add(context.take_compute_buffer_creations());
             }
             Ok(RenderReport {
+                threading_status: threading_status(
+                    requested,
+                    parallel_encoders,
+                    cfg!(target_family = "wasm"),
+                ),
                 #[cfg(feature = "gpu-resource-stats")]
                 telemetry_owner: self.telemetry_owner,
                 #[cfg(feature = "gpu-resource-stats")]
@@ -894,4 +919,52 @@ fn next_presentation_id() -> Result<NonZeroU64, WgpuRenderError> {
         .ok()
         .and_then(NonZeroU64::new)
         .ok_or(WgpuRenderError::Capacity("render presentation IDs"))
+}
+
+fn threading_status(
+    requested: RenderThreadingMode,
+    count: u32,
+    wasm: bool,
+) -> RenderThreadingStatus {
+    use RenderThreadingFallback::*;
+    use RenderThreadingMode::*;
+    let reason = match requested {
+        SingleThreaded => None,
+        _ if wasm => Some(UnsupportedPlatform),
+        Pipelined => Some(RenderThreadUnavailable),
+        SameFrameParallel if count < 2 => Some(BelowParallelThreshold),
+        SameFrameParallel => {
+            return RenderThreadingStatus {
+                requested,
+                effective: SameFrameParallel,
+                fallback_reason: None,
+                parallel_encoders: count,
+                pipelined_depth: 0,
+            };
+        }
+    };
+    RenderThreadingStatus::single_threaded(requested, reason)
+}
+
+#[test]
+fn threading_reports_actual_encoder_work_and_platform_fallbacks() {
+    use RenderThreadingFallback::*;
+    use RenderThreadingMode::*;
+    for (requested, count, wasm, reason) in [
+        (SingleThreaded, 0, false, None),
+        (SameFrameParallel, 0, false, Some(BelowParallelThreshold)),
+        (Pipelined, 0, false, Some(RenderThreadUnavailable)),
+        (Pipelined, 0, true, Some(UnsupportedPlatform)),
+        (SameFrameParallel, 3, true, Some(UnsupportedPlatform)),
+    ] {
+        assert_eq!(
+            threading_status(requested, count, wasm),
+            RenderThreadingStatus::single_threaded(requested, reason)
+        );
+    }
+    let status = threading_status(SameFrameParallel, 3, false);
+    assert_eq!(status.effective, SameFrameParallel);
+    assert_eq!(status.parallel_encoders, 3);
+    assert_eq!(status.pipelined_depth, 0);
+    assert_eq!(status.fallback_reason, None);
 }

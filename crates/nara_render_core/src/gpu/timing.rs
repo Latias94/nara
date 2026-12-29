@@ -505,26 +505,40 @@ pub(super) struct TimestampRecording {
     profile_subpasses: bool,
 }
 
-impl TimestampRecording {
-    pub(super) fn begin_nested_scope(
-        &mut self,
-        encoder: &mut wgpu::CommandEncoder,
-        kind: GpuScopeKind,
-    ) -> Option<u16> {
-        if kind == GpuScopeKind::Frame
-            || self.active.is_none()
-            || (!self.profile_subpasses && matches!(kind, GpuScopeKind::Subpass(_)))
-        {
-            return None;
-        }
-        self.begin_scope(encoder, kind)
+/// One worker owns both endpoints. The owner reserves the preorder index before
+/// dispatch, so completion order never changes the tree or the resolve size.
+#[cfg(not(target_family = "wasm"))]
+pub(super) struct ParallelTimestampRange {
+    scope: GpuTimingScope,
+    queries: wgpu::QuerySet,
+    mode: TimestampWriteMode,
+}
+
+#[cfg(not(target_family = "wasm"))]
+impl ParallelTimestampRange {
+    fn begin_index(&self) -> u32 {
+        2 * u32::from(self.scope.index)
     }
 
-    fn begin_scope(
-        &mut self,
-        encoder: &mut wgpu::CommandEncoder,
-        kind: GpuScopeKind,
-    ) -> Option<u16> {
+    pub(super) fn begin(&mut self, encoder: &mut wgpu::CommandEncoder) {
+        self.scope.cpu_start = TraceInstant::now();
+        write_timestamp(encoder, &self.queries, self.begin_index(), &self.mode);
+    }
+
+    pub(super) fn finish(mut self, encoder: &mut wgpu::CommandEncoder) -> GpuTimingScope {
+        write_timestamp(encoder, &self.queries, self.begin_index() + 1, &self.mode);
+        self.scope.cpu_duration =
+            TraceInstant::now().saturating_duration_since(self.scope.cpu_start);
+        self.scope
+    }
+}
+
+impl TimestampRecording {
+    pub(super) fn profiles_subpasses(&self) -> bool {
+        self.profile_subpasses && self.active.is_some()
+    }
+
+    fn allocate_scope(&mut self, kind: GpuScopeKind) -> Option<u16> {
         if self.scopes.len() == MAX_PROFILED_SCOPES {
             self.dropped = self.dropped.saturating_add(1);
             if let Some(parent) = self
@@ -554,6 +568,52 @@ impl TimestampRecording {
             gpu_start_offset: None,
             gpu_duration: None,
         });
+        Some(index)
+    }
+
+    #[cfg(not(target_family = "wasm"))]
+    pub(super) fn reserve_parallel_range(
+        &mut self,
+        label: &'static str,
+    ) -> Option<ParallelTimestampRange> {
+        if !self.profiles_subpasses() {
+            return None;
+        }
+        let index = self.allocate_scope(GpuScopeKind::Subpass(label))?;
+        Some(ParallelTimestampRange {
+            scope: self.scopes[usize::from(index)],
+            queries: self.queries.clone(),
+            mode: self.write_mode.clone(),
+        })
+    }
+
+    #[cfg(not(target_family = "wasm"))]
+    pub(super) fn merge_parallel_scope(&mut self, scope: GpuTimingScope) {
+        let slot = &mut self.scopes[usize::from(scope.index)];
+        debug_assert_eq!(slot.kind, scope.kind);
+        *slot = scope;
+    }
+
+    pub(super) fn begin_nested_scope(
+        &mut self,
+        encoder: &mut wgpu::CommandEncoder,
+        kind: GpuScopeKind,
+    ) -> Option<u16> {
+        if kind == GpuScopeKind::Frame
+            || self.active.is_none()
+            || (!self.profile_subpasses && matches!(kind, GpuScopeKind::Subpass(_)))
+        {
+            return None;
+        }
+        self.begin_scope(encoder, kind)
+    }
+
+    fn begin_scope(
+        &mut self,
+        encoder: &mut wgpu::CommandEncoder,
+        kind: GpuScopeKind,
+    ) -> Option<u16> {
+        let index = self.allocate_scope(kind)?;
         self.active = Some(index);
         self.write_timestamp(encoder, 2 * u32::from(index));
         Some(index)
@@ -1238,3 +1298,50 @@ impl GpuCounterPool {
 #[cfg(test)]
 #[path = "../../tests/unit/gpu/timing.rs"]
 mod tests;
+
+#[cfg(all(test, not(target_family = "wasm")))]
+#[test]
+fn parallel_ranges_are_disjoint_and_merge_by_index() {
+    let (device, _queue) = wgpu::Device::noop(&wgpu::DeviceDescriptor {
+        label: Some("nara_test_timing"),
+        required_features: wgpu::Features::TIMESTAMP_QUERY
+            | wgpu::Features::TIMESTAMP_QUERY_INSIDE_ENCODERS,
+        ..Default::default()
+    });
+    let queries = device.create_query_set(&wgpu::QuerySetDescriptor {
+        label: Some("nara_test_scopes"),
+        ty: wgpu::QueryType::Timestamp,
+        count: QUERY_COUNT,
+    });
+    let mut frame = TimestampRecording {
+        index: 0,
+        write_mode: TimestampWriteMode::Encoder,
+        queries,
+        scopes: Vec::new(),
+        active: None,
+        dropped: 0,
+        profile_subpasses: true,
+    };
+    frame.active = frame.allocate_scope(GpuScopeKind::Frame);
+    let a = frame.reserve_parallel_range("test.first").unwrap();
+    let b = frame.reserve_parallel_range("test.second").unwrap();
+    assert_eq!((a.begin_index(), b.begin_index()), (2, 4));
+    for mut range in [b, a] {
+        let mut encoder = super::debug::create_command_encoder(&device, "nara_test_timing");
+        range.begin(&mut encoder);
+        let scope = range.finish(&mut encoder);
+        frame.merge_parallel_scope(scope);
+        drop(encoder.finish());
+    }
+    assert_eq!(frame.active, Some(0));
+    assert_eq!(frame.scopes[1].label, "test.first");
+    assert_eq!(frame.scopes[2].parent, Some(0));
+    frame.discard_target(1);
+    assert_eq!(
+        frame
+            .reserve_parallel_range("test.retry")
+            .unwrap()
+            .begin_index(),
+        2
+    );
+}
