@@ -1,4 +1,7 @@
-use nara_core::Vec2;
+use nara_core::{
+    Vec2,
+    geom2d::{self, FillStyle2d, GeomMesh2d, Path2d, StrokeStyle2d},
+};
 
 use super::{Mesh2dAsset, Mesh2dColor, Mesh2dError, Mesh2dVertex, validate_counts};
 
@@ -30,68 +33,73 @@ impl Mesh2dAsset {
         )
     }
 
-    /// Triangulates a strictly convex perimeter in either winding. UVs span its local bounds.
-    pub fn convex_polygon(
-        points: &[Vec2],
+    /// Preserves straight RGB and applies geometric coverage only to alpha.
+    pub fn from_geom_mesh2d(mesh: &GeomMesh2d, color: [f32; 4]) -> Result<Self, Mesh2dError> {
+        Self::from_geom_layers(&[(mesh, color)])
+    }
+
+    /// Concatenate in painter order, retaining the solid portions of every layer.
+    pub fn from_geom_layers(layers: &[(&GeomMesh2d, [f32; 4])]) -> Result<Self, Mesh2dError> {
+        let mut vertices = Vec::new();
+        let mut indices = Vec::new();
+        let mut fringe = Vec::new();
+        for &(mesh, [r, g, b, a]) in layers {
+            validate_counts(mesh.vertices.len(), mesh.indices.len())?;
+            validate_counts(
+                vertices.len() + mesh.vertices.len(),
+                indices.len() + mesh.indices.len(),
+            )?;
+            let base = vertices.len() as u32;
+            vertices.try_reserve(mesh.vertices.len())?;
+            indices.try_reserve(mesh.indices.len())?;
+            fringe.try_reserve(mesh.vertices.len())?;
+            for v in &mesh.vertices {
+                if !(0.0..=1.0).contains(&v.coverage) {
+                    return Err(Mesh2dError::InvalidGeometry("invalid vertex coverage"));
+                }
+                vertices.push(Mesh2dVertex {
+                    position: v.position,
+                    uv: v.uv,
+                    color: [r, g, b, a * v.coverage],
+                });
+                fringe.push(u8::from(v.coverage == 0.0));
+            }
+            for &index in &mesh.indices {
+                if index as usize >= mesh.vertices.len() {
+                    return Err(Mesh2dError::InvalidIndex { index });
+                }
+                indices.push(base + index);
+            }
+        }
+        Self::new(vertices, indices)?.with_fringe(fringe)
+    }
+
+    /// Triangulates a simple perimeter in either winding, including concavities.
+    pub fn polygon(points: &[Vec2], color: impl Into<Mesh2dColor>) -> Result<Self, Mesh2dError> {
+        Self::path_fill(
+            &Path2d::from_polygon(points, true)?,
+            &FillStyle2d::default(),
+            color,
+        )
+    }
+
+    pub fn path_fill(
+        path: &Path2d,
+        style: &FillStyle2d,
         color: impl Into<Mesh2dColor>,
     ) -> Result<Self, Mesh2dError> {
-        let Mesh2dColor(color) = color.into();
-        let count = points.len();
-        if count < 3 || !points.iter().all(|point| point.is_finite()) {
-            return Err(Mesh2dError::InvalidGeometry(
-                "polygon needs at least three finite points",
-            ));
-        }
-        let index_count = (count - 2).saturating_mul(3);
-        validate_counts(count, index_count)?;
-        let upper = |x: f64, y: f64| y > 0.0 || (y == 0.0 && x >= 0.0);
-        let mut wraps = 0;
-        let mut winding = None;
-        for index in 0..count {
-            let a = points[index].as_dvec2();
-            let b = points[(index + 1) % count].as_dvec2();
-            let c = points[(index + 2) % count].as_dvec2();
-            let incoming = b - a;
-            let outgoing = c - b;
-            let turn = incoming.perp_dot(outgoing);
-            if turn == 0.0
-                || *winding.get_or_insert(turn.is_sign_positive()) != turn.is_sign_positive()
-            {
-                return Err(Mesh2dError::InvalidGeometry(
-                    "polygon boundary must be strictly convex",
-                ));
-            }
-            wraps += usize::from(upper(incoming.x, incoming.y) && !upper(outgoing.x, outgoing.y));
-        }
-        // Multiple revolutions can have the same turn at every corner (a star polygon).
-        if wraps != 1 {
-            return Err(Mesh2dError::InvalidGeometry(
-                "polygon boundary must wind once",
-            ));
-        }
-        let (min, max) = points
-            .iter()
-            .copied()
-            .fold((points[0], points[0]), |(min, max), point| {
-                (min.min(point), max.max(point))
-            });
-        let extent = max.as_dvec2() - min.as_dvec2();
-        let mut vertices = Vec::new();
-        vertices.try_reserve_exact(count)?;
-        vertices.extend(points.iter().map(|&position| {
-            let uv = ((position.as_dvec2() - min.as_dvec2()) / extent).as_vec2();
-            Mesh2dVertex {
-                position,
-                uv: Vec2::new(uv.x, 1.0 - uv.y),
-                color,
-            }
-        }));
-        let mut indices = Vec::new();
-        indices.try_reserve_exact(index_count)?;
-        for index in 1..count as u32 - 1 {
-            indices.extend([0, index, index + 1]);
-        }
-        procedural(vertices, indices)
+        Self::from_geom_mesh2d(&geom2d::triangulate_fill(path, style)?, color.into().0)
+    }
+
+    pub fn path_stroke(
+        path: &Path2d,
+        style: &StrokeStyle2d,
+        color: impl Into<Mesh2dColor>,
+    ) -> Result<Self, Mesh2dError> {
+        Self::from_geom_mesh2d(
+            &geom2d::tessellate_stroke(path, style, FillStyle2d::default().tolerance)?,
+            color.into().0,
+        )
     }
 
     /// Generates a centered annulus with planar UVs spanning the outer diameter.

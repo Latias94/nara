@@ -14,7 +14,7 @@ fn picking_uses_transformed_triangles_instead_of_their_bounds() {
     let mut assets = Assets::default();
     assets.insert(
         handle,
-        Mesh2dAsset::convex_polygon(&[Vec2::ZERO, Vec2::X, Vec2::Y], [1.0; 4]).unwrap(),
+        Mesh2dAsset::polygon(&[Vec2::ZERO, Vec2::X, Vec2::Y], [1.0; 4]).unwrap(),
     );
     let mut world = World::new();
     world.insert_resource(assets);
@@ -55,7 +55,7 @@ fn default_picking_arbitrates_mesh_triangles_and_sprite_quads() {
     let mut assets = Assets::default();
     assets.insert(
         handle,
-        Mesh2dAsset::convex_polygon(&[Vec2::ZERO, Vec2::X, Vec2::Y], [1.0; 4]).unwrap(),
+        Mesh2dAsset::polygon(&[Vec2::ZERO, Vec2::X, Vec2::Y], [1.0; 4]).unwrap(),
     );
     let mut world = World::new();
     world.insert_resource(assets);
