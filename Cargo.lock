@@ -4843,6 +4843,7 @@ dependencies = [
  "nara_camera_rig",
  "nara_core",
  "nara_ecs",
+ "nara_geometry_gen",
  "nara_input",
  "nara_picking",
  "nara_post_process",

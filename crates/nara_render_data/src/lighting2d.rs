@@ -404,35 +404,8 @@ impl LightOccluderShape2d {
     /// Tests the open vertex list stored by `Polygon`, including after scene edits.
     #[must_use]
     pub fn valid_polygon(points: &[Vec2]) -> bool {
-        if !(3..=Self::MAX_VERTICES).contains(&points.len())
-            || points.iter().any(|point| !point.is_finite())
-        {
-            return false;
-        }
-        let origin = points[0].as_dvec2();
-        let point = |index: usize| points[index % points.len()].as_dvec2() - origin;
-        let mut area = 0.0;
-        for i in 0..points.len() {
-            let (a, b) = (point(i), point(i + 1));
-            if a == b {
-                return false;
-            }
-            area += a.perp_dot(b);
-            for j in i + 2..points.len() {
-                if i == 0 && j + 1 == points.len() {
-                    continue;
-                }
-                let (c, d) = (point(j), point(j + 1));
-                if a.min(b).cmple(c.max(d)).all()
-                    && c.min(d).cmple(a.max(b)).all()
-                    && (b - a).perp_dot(c - a) * (b - a).perp_dot(d - a) <= 0.0
-                    && (d - c).perp_dot(a - c) * (d - c).perp_dot(b - c) <= 0.0
-                {
-                    return false;
-                }
-            }
-        }
-        area != 0.0
+        points.len() <= Self::MAX_VERTICES
+            && nara_core::geom2d::validate_simple_polygon(points).is_ok()
     }
 }
 

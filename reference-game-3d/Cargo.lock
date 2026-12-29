@@ -3226,6 +3226,7 @@ dependencies = [
  "nara_asset",
  "nara_core",
  "nara_ecs",
+ "nara_geometry_gen",
  "nara_render_core",
  "nara_render_data",
  "nara_render_shaders",

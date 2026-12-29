@@ -185,13 +185,17 @@ fn weighted_nms2_round_trips_and_validates_before_allocating() {
 fn procedural_geometry_has_expected_topology_and_rejects_degeneracy() {
     let square = [Vec2::ZERO, Vec2::X, Vec2::ONE, Vec2::Y];
     for points in [square, [square[0], square[3], square[2], square[1]]] {
-        let mesh = Mesh2dAsset::convex_polygon(&points, WHITE).unwrap();
-        assert_eq!(mesh.indices(), [0, 1, 2, 0, 2, 3]);
+        let mesh = Mesh2dAsset::polygon(&points, WHITE).unwrap();
+        assert_eq!(mesh.indices().len(), 6);
+        for &triangle in mesh.solid_triangles() {
+            let [a, b, c] = triangle.map(|i| mesh.vertices()[i as usize].position);
+            assert_eq!((b - a).perp_dot(c - a), 1.0);
+        }
     }
     let star =
         [0, 2, 4, 1, 3].map(|step| Vec2::from_angle(std::f32::consts::TAU * step as f32 / 5.0));
-    assert!(Mesh2dAsset::convex_polygon(&star, WHITE).is_err());
-    assert!(Mesh2dAsset::convex_polygon(&[Vec2::ZERO, Vec2::X, Vec2::X * 2.0], WHITE).is_err());
+    assert!(Mesh2dAsset::polygon(&star, WHITE).is_err());
+    assert!(Mesh2dAsset::polygon(&[Vec2::ZERO, Vec2::X, Vec2::X * 2.0], WHITE).is_err());
     assert!(Mesh2dAsset::try_rect(Vec2::new(f32::NAN, 1.0), WHITE).is_err());
 
     let ring = Mesh2dAsset::ring(1.0, 2.0, 8, WHITE).unwrap();
@@ -308,4 +312,64 @@ fn runtime_loader_reads_cooked_products() {
         prepare_asset(&source, id, &Mesh2dLoader).unwrap().value(),
         &asset
     );
+}
+
+#[test]
+fn layered_geometry_separates_coverage_from_paint_alpha() {
+    use nara_core::geom2d::{self, FillStyle2d, Path2d, StrokeStyle2d};
+    let mut path = Path2d::from_polygon(
+        &[(0., 0.), (24., 0.), (24., 12.), (12., 10.), (0., 12.)].map(Vec2::from),
+        true,
+    )
+    .unwrap();
+    for x in [4., 16.] {
+        path.move_to(Vec2::new(x, 3.)).unwrap();
+        path.line_to(Vec2::new(x, 7.)).unwrap();
+        path.line_to(Vec2::new(x + 4., 7.)).unwrap();
+        path.line_to(Vec2::new(x + 4., 3.)).unwrap();
+        path.close().unwrap();
+    }
+    let style = FillStyle2d {
+        feather_width: 1.,
+        ..Default::default()
+    };
+    let mut geom = geom2d::triangulate_fill(&path, &style).unwrap();
+    let mesh = Mesh2dAsset::path_fill(&path, &style, [0.; 4]).unwrap();
+    let area: f32 = mesh
+        .solid_triangles()
+        .map(|&tri| {
+            let [a, b, c] = tri.map(|i| mesh.vertices()[i as usize].position);
+            (b - a).perp_dot(c - a) * 0.5
+        })
+        .sum();
+    assert_eq!(area, 232.);
+    assert_eq!(
+        (mesh.bounds_min(), mesh.bounds_max()),
+        (geom.bounds_min, geom.bounds_max)
+    );
+    assert!(mesh.indices().len() > 3 * mesh.solid_triangles().count());
+    geom.vertices[0].coverage = 0.5;
+    let mesh = Mesh2dAsset::from_geom_mesh2d(&geom, [0.2, 0.4, 0.6, 0.8]).unwrap();
+    assert_eq!(mesh.vertices()[0].color, [0.2, 0.4, 0.6, 0.4]);
+    geom.vertices[0].coverage = f32::NAN;
+    assert!(Mesh2dAsset::from_geom_mesh2d(&geom, WHITE).is_err());
+    let mut curve = Path2d::new();
+    curve.move_to(Vec2::ZERO).unwrap();
+    curve
+        .quad_to(Vec2::new(6., 8.), Vec2::new(12., 0.))
+        .unwrap();
+    let stroke = Mesh2dAsset::path_stroke(
+        &curve,
+        &StrokeStyle2d {
+            feather_width: 1.,
+            ..Default::default()
+        },
+        WHITE,
+    )
+    .unwrap();
+    assert!(stroke.solid_triangles().count() > 2);
+    let mut encoded = stroke.encode_cooked().unwrap();
+    assert_eq!(Mesh2dAsset::from_cooked(&encoded).unwrap(), stroke);
+    *encoded.last_mut().unwrap() = 2;
+    assert!(Mesh2dAsset::from_cooked(&encoded).is_err());
 }

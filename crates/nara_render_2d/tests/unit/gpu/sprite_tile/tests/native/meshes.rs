@@ -1,3 +1,7 @@
+// Keep the offscreen integration scenario in both bounded nextest GPU groups.
+#[path = "../../../../../integration/vector_terrain_sdf.rs"]
+mod vector_terrain_sdf;
+
 use crate::mesh2d::{Mesh2d, Mesh2dAsset, Mesh2dPlugin};
 use crate::sprite::Sprite;
 use nara_app::RuntimeInstance;
@@ -315,7 +319,7 @@ fn presented_pointer_presses_follow_interleaved_mesh_and_sprite_draws() {
     let geometry = nara_asset::allocate_anonymous_handle().unwrap();
     world.resource_mut::<Assets<Mesh2dAsset>>().insert(
         geometry,
-        Mesh2dAsset::convex_polygon(
+        Mesh2dAsset::polygon(
             &[
                 Vec2::new(-4.0, -2.0),
                 Vec2::new(4.0, -2.0),

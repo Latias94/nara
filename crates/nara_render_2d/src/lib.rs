@@ -24,6 +24,8 @@ mod msaa_plan;
 #[cfg(feature = "sprites")]
 pub mod particles;
 #[cfg(feature = "sprites")]
+pub mod spline_terrain;
+#[cfg(feature = "sprites")]
 pub mod sprite;
 #[cfg(feature = "sprite-render")]
 pub mod sprite_render;
@@ -105,9 +107,9 @@ pub mod prelude {
     #[cfg(feature = "sprites")]
     pub use crate::{
         mesh2d::{
-            CacheStats, CachedPolygon2d, CachedPolyline2d, Mesh2d, Mesh2dAsset, Mesh2dError,
-            Mesh2dMaterialError, Mesh2dMaterialExtension, Mesh2dPlugin, Mesh2dSource, Mesh2dVertex,
-            PolylineJoin2d, PolylineStyle2d, WebGpuFallbackPolicy,
+            CacheStats, CachedPath2d, Mesh2d, Mesh2dAsset, Mesh2dError, Mesh2dMaterialError,
+            Mesh2dMaterialExtension, Mesh2dPlugin, Mesh2dSource, Mesh2dVertex, PathStyle2d,
+            VectorShape2d, VectorShapeError, WebGpuFallbackPolicy,
         },
         particles::{
             EmissionShape2d, Particle2dLimits, Particle2dPreview, Particle2dPreviewBudgetReport,
@@ -115,6 +117,7 @@ pub mod prelude {
             ParticleEmitter2d, ParticleEmitterConfig, ParticleEmitterState2d, ParticlePlugin,
             ParticleRange2d, ParticleSizeRamp2d, ParticleSizeStop2d, evaluate_particle2d_budget,
         },
+        spline_terrain::*,
         sprite::{NineSlice, Sprite, SpriteScaleMode},
     };
     #[cfg(feature = "image")]

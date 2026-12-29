@@ -19,9 +19,7 @@ pub use nara_render_data::dynamic_mesh2d::*;
 mod cached;
 #[cfg(all(feature = "sprite-render", feature = "wgpu"))]
 pub(crate) mod dynamic;
-pub use cached::{
-    CacheStats, CachedPolygon2d, CachedPolyline2d, CachedShape2d, PolylineJoin2d, PolylineStyle2d,
-};
+pub use cached::{CacheStats, CachedPath2d, PathStyle2d, VectorShape2d, VectorShapeError};
 
 #[cfg(all(feature = "sprite-render", feature = "wgpu"))]
 pub(crate) mod extract;
@@ -171,7 +169,12 @@ impl Plugin for Mesh2dPlugin {
     }
 
     fn build(&self, app: &mut App) -> Result<(), PluginError> {
+        use nara_ecs::IntoScheduleConfigs;
         app.register_asset_loader(Mesh2dLoader)?;
+        app.add_systems(
+            nara_app::CoreStage::PostUpdate,
+            cached::hydrate.before(nara_scene::spatial::SpatialSet::SpatialPropagateInitial),
+        )?;
         #[cfg(all(feature = "sprite-render", feature = "wgpu"))]
         extract::install(app)?;
         Ok(())
