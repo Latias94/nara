@@ -12,7 +12,6 @@ mod mock_audio;
 #[cfg(not(target_family = "wasm"))]
 mod mock_stream;
 mod music_director;
-mod realtime_commands;
 mod reverb_zones_doppler;
 mod rollback_audio;
 mod soak;

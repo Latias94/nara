@@ -8,7 +8,8 @@ use crate::{
     VoiceAdmissionDecision as Decision, VoiceAdmissionOutcome as Outcome,
     VoiceDecisionReason as Reason, VoiceId,
 };
-use std::{collections::VecDeque, sync::Mutex};
+use nara_core::diagnostics::BoundedHistory;
+use std::sync::Mutex;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct VoiceAdmissionLimits {
@@ -22,16 +23,7 @@ pub struct VoiceAdmissionLimits {
 }
 impl Default for VoiceAdmissionLimits {
     fn default() -> Self {
-        let scale = if cfg!(target_family = "wasm") { 2 } else { 1 };
-        Self {
-            physical: 128 / scale,
-            virtual_voices: 1024 / scale,
-            streams: 16 / scale,
-            retiring: 16 / scale,
-            protected_music: 8 / scale,
-            protected_dialogue: 8 / scale,
-            automated_starts: 128 / scale,
-        }
+        crate::AudioRuntimeProfile::default().voices
     }
 }
 #[derive(Clone, Copy, Debug, Default, PartialEq)]
@@ -58,21 +50,61 @@ struct RetiringVoice {
     bus: usize,
 }
 pub(super) type SharedPool = Arc<Mutex<VoiceAdmissionPool>>;
-#[derive(Default)]
 pub struct VoiceAdmissionPool {
     limits: VoiceAdmissionLimits,
     slots: Vec<Slot>,
     retiring: Vec<RetiringVoice>,
     rules: BTreeMap<usize, BusRule>,
     sequence: u64,
-    history: VecDeque<Decision>,
+    history: BoundedHistory<Decision>,
+    latest: Option<Decision>,
+    preparing: std::sync::Weak<()>,
     summary: AudioVoiceSummary,
     starts: usize,
     ecs_limit: usize,
     ranks: BTreeMap<AudioSourceKey, usize>,
     prefetch: Vec<std::sync::Weak<()>>,
 }
+impl Default for VoiceAdmissionPool {
+    fn default() -> Self {
+        Self {
+            limits: Default::default(),
+            slots: Vec::new(),
+            retiring: Vec::new(),
+            rules: BTreeMap::new(),
+            sequence: 0,
+            // 512 decisions including the last one awaiting cue attribution.
+            history: BoundedHistory::new(512 - 1),
+            latest: None,
+            preparing: Default::default(),
+            summary: Default::default(),
+            starts: 0,
+            ecs_limit: 0,
+            ranks: BTreeMap::new(),
+            prefetch: Vec::new(),
+        }
+    }
+}
 impl VoiceAdmissionPool {
+    pub(super) fn decoders_pending(&self) -> bool {
+        self.slots
+            .iter()
+            .any(|slot| slot.stream && slot.status.decoder_resident())
+    }
+    // There is one mutable mixer producer. Keep its reservation alive across
+    // unlocked preparation without holding a mutex or stealing victims early.
+    pub(super) fn reserve(&mut self) -> Option<Arc<()>> {
+        if self.preparing.strong_count() != 0 {
+            return None;
+        }
+        let token = Arc::new(());
+        self.preparing = Arc::downgrade(&token);
+        Some(token)
+    }
+    pub(super) fn reserved(&self, token: &Arc<()>) -> bool {
+        self.preparing.ptr_eq(&Arc::downgrade(token))
+    }
+
     pub(super) fn has_voice(&self, bus: usize) -> bool {
         self.active().any(|s| s.bus == bus)
             || self
@@ -153,10 +185,10 @@ impl VoiceAdmissionPool {
         if d.outcome == Outcome::Rejected {
             self.summary.rejected += 1;
         }
-        if self.history.len() >= 512 {
-            self.history.pop_front();
+        // Keep the latest decision mutable until cue attribution is complete.
+        if let Some(previous) = self.latest.replace(d) {
+            self.history.push(previous);
         }
-        self.history.push_back(d);
     }
     pub(super) fn reject(&mut self, mut d: Decision, reason: Reason, c: VoiceConfig) {
         d.reason = reason;
@@ -335,11 +367,18 @@ impl VoiceAdmissionPool {
     }
 }
 impl AudioMixer {
+    pub(super) fn admission(
+        &self,
+    ) -> Result<std::sync::MutexGuard<'_, VoiceAdmissionPool>, AudioError> {
+        self.render.0.lock(&self.pool)
+    }
     pub fn voice_totals(&self) -> VoicePoolTotals {
-        self.pool.lock().unwrap().totals()
+        self.admission()
+            .map(|pool| pool.totals())
+            .unwrap_or_default()
     }
     pub(crate) fn reserve_music_decoder(&self) -> Result<Arc<()>, AudioError> {
-        let mut pool = self.pool.lock().unwrap();
+        let mut pool = self.admission()?;
         pool.prefetch.retain(|p| p.strong_count() > 0);
         if pool.totals().streaming >= pool.limits.streams {
             return Err(AudioError::SoundCapacity(AudioBusId::BGM));
@@ -349,10 +388,11 @@ impl AudioMixer {
         Ok(lease)
     }
     pub fn voice_limits(&self) -> VoiceAdmissionLimits {
-        self.pool.lock().unwrap().limits
+        self.admission().map(|pool| pool.limits).unwrap_or_default()
     }
     pub fn set_voice_limits(&mut self, limits: VoiceAdmissionLimits) -> Result<(), AudioError> {
-        let t = self.voice_totals();
+        let mut pool = self.admission()?;
+        let t = pool.totals();
         if limits.physical.saturating_add(limits.retiring) > crate::realtime::RETIREMENT_CAPACITY
             || limits.physical < t.voices.physical as usize
             || limits.retiring < t.voices.retiring as usize
@@ -363,7 +403,7 @@ impl AudioMixer {
         {
             return Err(AudioError::SoundCapacity(AudioBusId::MASTER));
         }
-        self.pool.lock().unwrap().limits = limits;
+        pool.limits = limits;
         Ok(())
     }
     pub(crate) fn decision_group(
@@ -373,7 +413,9 @@ impl AudioMixer {
         let Some(group) = group else {
             return (None, None);
         };
-        let pool = self.pool.lock().unwrap();
+        let Ok(pool) = self.admission() else {
+            return (None, None);
+        };
         let limit = pool
             .rules
             .values()
@@ -388,17 +430,23 @@ impl AudioMixer {
         (limit, Some(active))
     }
     pub(crate) fn annotate_cue(&self, key: crate::AudioCueKey) {
-        let mut pool = self.pool.lock().unwrap();
-        if let Some(last) = pool.history.back_mut() {
+        let Ok(mut pool) = self.admission() else {
+            return;
+        };
+        if let Some(last) = pool.latest.as_mut() {
             last.sim_tick = Some(key.sim_tick);
             last.source = AudioSourceKey(key.source.0 as u64);
         }
     }
     pub fn voice_decisions(&self) -> Vec<Decision> {
-        self.pool.lock().unwrap().history.iter().copied().collect()
+        self.admission()
+            .map(|pool| pool.history.iter().chain(&pool.latest).copied().collect())
+            .unwrap_or_default()
     }
     pub(super) fn configure_admission(&self, source: &crate::AudioMixSource) {
-        let mut pool = self.pool.lock().unwrap();
+        let Ok(mut pool) = self.admission() else {
+            return;
+        };
         pool.rules.clear();
         for b in &source.buses {
             let group = source
@@ -414,7 +462,9 @@ impl AudioMixer {
         }
     }
     pub(crate) fn begin_admissions(&self, limit: usize, ranked: impl Iterator<Item = u64>) {
-        let mut pool = self.pool.lock().unwrap();
+        let Ok(mut pool) = self.admission() else {
+            return;
+        };
         pool.starts = 0;
         pool.ecs_limit = limit;
         pool.ranks.clear();
@@ -425,7 +475,9 @@ impl AudioMixer {
         );
     }
     pub(crate) fn ecs_totals(&self, diag: &crate::AudioVoiceDiagnostics) {
-        let mut p = self.pool.lock().unwrap();
+        let Ok(mut p) = self.admission() else {
+            return;
+        };
         p.summary.virtual_voices = diag.virtual_voices as u32;
         p.summary.promotions = diag.promotions;
         p.summary.demotions = diag.demotions;
@@ -440,8 +492,12 @@ impl AudioMixer {
         gain: f32,
     ) {
         let bus = self.bus(id).map_or(u16::MAX as usize, |b| b.index);
-        let render = self.render_control();
-        let mut p = self.pool.lock().unwrap();
+        let Ok(render) = self.render_control() else {
+            return;
+        };
+        let Ok(mut p) = self.admission() else {
+            return;
+        };
         let mut d = p.request(
             bus,
             VoiceConfig {

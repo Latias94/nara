@@ -239,14 +239,13 @@ impl AudioClipBank {
     fn settle_reservations(&mut self) {
         // A later shot may be cancelled before the first one is realized.
         self.reservations
-            .retain(|(p, _)| p.0.admitted_at.get().is_some() || p.waiting());
+            .retain(|(p, _)| p.0.playing.get().is_some() || p.waiting());
         while self.reservations.first().is_some_and(|(p, _)| !p.waiting()) {
             let (pending, choice) = self.reservations.remove(0);
-            if let Some(at) = pending.0.admitted_at.get() {
+            if let Some((shot, at)) = pending.0.playing.get() {
                 self.commit(&choice);
                 self.last_start = Some(*at);
                 if self.max_polyphony.is_some()
-                    && let DeferredState::Playing(shot) = &*pending.0.state.lock().unwrap()
                     && let Some(activity) = shot.activity()
                 {
                     self.voices.push(activity);
@@ -309,8 +308,10 @@ enum Shot {
 pub(crate) struct DeferredShot(std::sync::Arc<DeferredAdmission>);
 #[derive(Default)]
 struct DeferredAdmission {
-    state: std::sync::Mutex<DeferredState>,
-    admitted_at: std::sync::OnceLock<Duration>,
+    playing: std::sync::OnceLock<(OneShot, Duration)>,
+    gate: std::sync::Arc<nara_app::CueStartGate>,
+    stopped: std::sync::atomic::AtomicBool,
+    expired: std::sync::atomic::AtomicBool,
     receipt: std::sync::OnceLock<crate::rollback::StartReceipt>,
 }
 impl fmt::Debug for DeferredShot {
@@ -320,35 +321,43 @@ impl fmt::Debug for DeferredShot {
             .finish()
     }
 }
-#[derive(Default)]
-enum DeferredState {
-    #[default]
-    Waiting,
-    Playing(OneShot),
-    Stopped,
-}
 impl DeferredShot {
+    pub(crate) fn gate(&self) -> std::sync::Arc<nara_app::CueStartGate> {
+        self.0.gate.clone()
+    }
+    fn stopped(&self) -> bool {
+        self.0.stopped.load(std::sync::atomic::Ordering::Acquire)
+    }
     pub(crate) fn waiting(&self) -> bool {
-        matches!(*self.0.state.lock().unwrap(), DeferredState::Waiting)
+        !self.stopped()
+            && self.0.playing.get().is_none()
+            && self.0.gate.state() == nara_app::CueState::Admitted
     }
     pub(crate) fn realize(&self, shot: OneShot, at: Duration) {
-        let mut state = self.0.state.lock().unwrap();
-        if matches!(*state, DeferredState::Waiting) {
-            let _ = self.0.admitted_at.set(at);
-            if let Some(receipt) = self.0.receipt.get() {
-                shot.on_start(receipt.clone());
-            }
-            *state = DeferredState::Playing(shot);
-        } else {
-            shot.stop();
+        if let Some(receipt) = self.0.receipt.get() {
+            shot.on_start(receipt.clone());
+        }
+        if let Err((duplicate, _)) = self.0.playing.set((shot, at)) {
+            duplicate.stop();
+        }
+        if self.stopped() {
+            self.cancel();
         }
     }
+    pub(crate) fn expire(&self) {
+        self.0
+            .expired
+            .store(true, std::sync::atomic::Ordering::Release);
+        self.cancel();
+    }
     pub(crate) fn cancel(&self) {
-        let mut state = self.0.state.lock().unwrap();
-        if let DeferredState::Playing(shot) = &*state {
+        let _ = self.0.gate.try_cancel();
+        self.0
+            .stopped
+            .store(true, std::sync::atomic::Ordering::Release);
+        if let Some((shot, _)) = self.0.playing.get() {
             shot.stop();
         }
-        *state = DeferredState::Stopped;
     }
 }
 
@@ -362,8 +371,14 @@ impl fmt::Debug for OneShot {
 }
 
 impl OneShot {
-    pub(crate) fn unstarted(&self) -> bool {
-        matches!(&self.0, Shot::Pending(p) if p.0.admitted_at.get().is_none())
+    pub(crate) fn expired(&self) -> bool {
+        matches!(&self.0, Shot::Pending(p) if p.0.expired.load(std::sync::atomic::Ordering::Acquire))
+    }
+    pub(crate) fn gate(&self) -> std::sync::Arc<nara_app::CueStartGate> {
+        match &self.0 {
+            Shot::Active(v) => v.gate(),
+            Shot::Pending(p) => p.gate(),
+        }
     }
     pub(crate) fn on_start(&self, receipt: crate::rollback::StartReceipt) {
         match &self.0 {
@@ -379,15 +394,12 @@ impl OneShot {
             Shot::Pending(_) => None,
         }
     }
-    pub(crate) fn reconcile(&mut self, envelope: Option<(u32, u32)>) {
-        match &mut self.0 {
-            Shot::Active(v) => v.reconcile.write(envelope),
+    pub(crate) fn reconcile(&self, envelope: Option<(u32, u32)>) {
+        match &self.0 {
+            Shot::Active(v) => v.reconcile(envelope),
             Shot::Pending(p) => {
-                let mut s = p.0.state.lock().unwrap();
-                if let DeferredState::Playing(shot) = &mut *s {
+                if let Some((shot, _)) = p.0.playing.get() {
                     shot.reconcile(envelope);
-                } else if envelope.is_some() {
-                    *s = DeferredState::Stopped;
                 }
             }
         }
@@ -414,10 +426,12 @@ impl OneShot {
         let voice = match &self.0 {
             Shot::Active(v) => v,
             Shot::Pending(p) => {
-                return match &*p.0.state.lock().unwrap() {
-                    DeferredState::Waiting => PlaybackState::WaitingForClip,
-                    DeferredState::Stopped => PlaybackState::Stopped,
-                    DeferredState::Playing(s) => s.state(),
+                return if p.stopped() {
+                    PlaybackState::Stopped
+                } else {
+                    p.0.playing
+                        .get()
+                        .map_or(PlaybackState::WaitingForClip, |(s, _)| s.state())
                 };
             }
         };
@@ -452,10 +466,11 @@ impl OneShot {
     pub fn position(&self) -> Duration {
         match &self.0 {
             Shot::Active(v) => Duration::from_secs_f64(v.handle.position()),
-            Shot::Pending(p) => match &*p.0.state.lock().unwrap() {
-                DeferredState::Playing(s) => s.position(),
-                _ => Duration::ZERO,
-            },
+            Shot::Pending(p) => {
+                p.0.playing
+                    .get()
+                    .map_or(Duration::ZERO, |(s, _)| s.position())
+            }
         }
     }
 }
@@ -495,8 +510,9 @@ impl AudioMixer {
         clip: &AudioClip,
         bus: &AudioBusId,
         settings: VoiceSettings,
+        pending: &DeferredShot,
     ) -> Result<OneShot, AudioError> {
-        self.start_sound(clip, bus, settings)
+        self.start_gated_sound(clip, bus, settings, pending.gate())
             .map(|v| OneShot(Shot::Active(Box::new(v))))
     }
     /// Starts a non-looping clip immediately at normal volume and pitch.

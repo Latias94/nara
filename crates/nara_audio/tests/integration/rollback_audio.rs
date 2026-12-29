@@ -117,6 +117,8 @@ fn corrected_five_tick_batches_preserve_pcm_positions_and_tombstones() {
     for _ in 0..2 {
         ledger.settle_confirmed(105, &mut mixer, &clips).unwrap();
     }
+    assert_eq!(ledger.physical_starts(cues[4].key), 0);
+    render(&mut mixer, 64);
     assert_eq!(ledger.physical_starts(cues[4].key), 1);
     assert_eq!(mixer.causal_snapshot().rollback.confirmed_tick, Some(105));
 }
@@ -142,6 +144,8 @@ fn generation_reuse_grace_restoration_and_payload_correction() {
     ledger.begin_replay_batch(1, 1, 1).unwrap();
     ledger.record_tick_cues(1, &[a.clone()]).unwrap();
     ledger.finish_replay_batch(&mut mixer, &clips).unwrap();
+    assert_eq!(ledger.physical_starts(a.key), 1);
+    render(&mut mixer, 64);
     assert_eq!(ledger.physical_starts(a.key), 2);
 }
 
@@ -193,7 +197,8 @@ fn partial_confirmation_retries_only_the_missing_suffix() {
         ledger.settle_confirmed(105, &mut mixer, &clips),
         Err(AudioRollbackError::NotResident)
     ));
-    assert_eq!(ledger.physical_starts(a.key), 1);
+    assert_eq!(ledger.state(a.key), Some(nara_app::CueState::Admitted));
+    assert_eq!(ledger.physical_starts(a.key), 0);
     assert_eq!(ledger.physical_starts(b.key), 0);
     assert!(ledger.begin_replay_batch(105, 105, 2).is_err());
     render(&mut mixer, 256);
@@ -202,6 +207,87 @@ fn partial_confirmation_retries_only_the_missing_suffix() {
         ledger.settle_confirmed(105, &mut mixer, &clips).unwrap();
     }
     assert_eq!(ledger.physical_starts(a.key), 1);
+    assert_eq!(ledger.physical_starts(b.key), 0);
+    render(&mut mixer, 64);
     assert_eq!(ledger.physical_starts(b.key), 1);
     assert_eq!(mixer.causal_snapshot().rollback.pending, 0);
+}
+
+#[test]
+fn t15_render_start_arbitrates_silent_cancel_and_grace() {
+    for (paused, render_first) in [(false, false), (true, true), (false, true)] {
+        let mut m = AudioMixer::mock().unwrap();
+        let mut clips = Assets::default();
+        let c = cue(1, allocate_anonymous_handle().unwrap());
+        clips.insert(
+            c.clip,
+            AudioClip::from_mono_f32(48000, &[0.2; 2048]).unwrap(),
+        );
+        let mut ledger = AudioRollbackReconciler::default();
+        if paused {
+            m.pause_bus(&c.bus).unwrap();
+        }
+        for batch in [std::slice::from_ref(&c), &[]] {
+            ledger.begin_replay_batch(1, 1, 0).unwrap();
+            ledger.record_tick_cues(1, batch).unwrap();
+            ledger.finish_replay_batch(&mut m, &clips).unwrap();
+            if !batch.is_empty() {
+                assert_eq!(ledger.physical_starts(c.key), 0);
+                if render_first {
+                    assert_eq!(render(&mut m, 128).iter().any(|s| *s != 0.), !paused);
+                }
+            }
+        }
+        if paused {
+            m.resume_bus(&c.bus).unwrap();
+        }
+        let started = render_first && !paused;
+        assert_eq!(ledger.physical_starts(c.key), u32::from(started));
+        assert_eq!(ledger.snapshot().grace_fades, u64::from(started));
+        let pcm = render(&mut m, 256);
+        assert_eq!(pcm.iter().any(|s| *s != 0.), started);
+        assert!(pcm[300..].iter().all(|s| *s == 0.));
+        assert_eq!(ledger.physical_starts(c.key), u32::from(started));
+    }
+}
+
+#[test]
+fn t15_retryable_rejection_does_not_consume_a_start() {
+    let mut m = AudioMixer::mock().unwrap();
+    let limits = m.voice_limits();
+    m.set_voice_limits(VoiceAdmissionLimits {
+        physical: 0,
+        ..limits
+    })
+    .unwrap();
+    let mut clips = Assets::default();
+    let c = cue(1, allocate_anonymous_handle().unwrap());
+    clips.insert(
+        c.clip,
+        AudioClip::from_mono_f32(48000, &[0.2; 1024]).unwrap(),
+    );
+    let mut ledger = AudioRollbackReconciler::default();
+    ledger.begin_replay_batch(1, 1, 0).unwrap();
+    ledger
+        .record_tick_cues(1, std::slice::from_ref(&c))
+        .unwrap();
+    assert!(matches!(
+        ledger.finish_replay_batch(&mut m, &clips),
+        Err(AudioRollbackError::Audio(AudioError::SoundCapacity(_)))
+    ));
+    assert_eq!(
+        ledger.state(c.key),
+        Some(nara_app::CueState::RetryableRejected)
+    );
+    assert_eq!(ledger.snapshot().admissions, 0);
+    m.set_voice_limits(limits).unwrap();
+    ledger.begin_replay_batch(1, 1, 1).unwrap();
+    ledger
+        .record_tick_cues(1, std::slice::from_ref(&c))
+        .unwrap();
+    ledger.finish_replay_batch(&mut m, &clips).unwrap();
+    assert_eq!(ledger.snapshot().admissions, 1);
+    assert_eq!(ledger.physical_starts(c.key), 0);
+    assert!(render(&mut m, 128).iter().any(|s| *s > 0.));
+    assert_eq!(ledger.physical_starts(c.key), 1);
 }

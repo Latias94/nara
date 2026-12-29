@@ -100,7 +100,7 @@ impl MusicDirector {
         if self.deck.readers.is_some() {
             self.live
                 .rate
-                .store(mixer.render_control().sample_rate(), Ordering::Release);
+                .store(mixer.render_control()?.sample_rate(), Ordering::Release);
             self.deck.start(mixer, clips)?;
         }
         Ok(())

@@ -405,6 +405,16 @@ fn director_and_snapshot_layout_validate_before_cooking() {
         asset
     );
     assert!(AudioMixAsset::from_ron(&document.replace("23000", "48000")).is_err());
+    for initial in ["", "absent"] {
+        let mut source = asset.source().clone();
+        let music = source.music.as_mut().unwrap();
+        music.initial_state = initial.into();
+        if initial.is_empty() {
+            music.states.clear();
+            music.transitions.clear();
+        }
+        assert!(AudioMixAsset::try_from(source).is_err());
+    }
     assert!(matches!(
         AudioMixAsset::from_ron(
             r#"(version:1,snapshots:{"bad":(buses:{"sfx":(effects:{0:(cutoff_hz:Some(500.0))})})})"#

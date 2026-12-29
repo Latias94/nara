@@ -931,3 +931,43 @@ fn failed_ecs_admission_keeps_the_incumbent_and_success_reserves_the_release() {
         );
     }
 }
+
+#[test]
+fn audio_checkpoint_does_not_latch_policy_pause() {
+    use nara_app::{PauseOwnerId, PauseReason, PauseReasonSet, RuntimeTimeSettings};
+    let mut app = App::new();
+    app.add_plugins((SpatialPlugin, AudioPlugin::mock()))
+        .unwrap();
+    let world = app.world_mut().unwrap();
+    let clip = add_tone(world, 173);
+    let e = world.spawn(AudioPlayer::new(clip)).id();
+    let owner = PauseOwnerId(12);
+    world
+        .resource_mut::<PauseReasonSet>()
+        .acquire(PauseReason::UserMenu, owner);
+    app.update_with_delta(STEP).unwrap();
+    assert!(
+        app.world()
+            .resource::<RuntimeTimeSettings>()
+            .policy_paused()
+    );
+    let checkpoint = app.capture_fixed_timeline().unwrap();
+    let before = digest(&app, &[e]);
+    app.world_mut()
+        .unwrap()
+        .resource_mut::<PauseReasonSet>()
+        .release(PauseReason::UserMenu, owner);
+    app.update_with_delta(Duration::ZERO).unwrap();
+    assert!(!app.world().resource::<RuntimeTimeSettings>().paused());
+    app.world_mut()
+        .unwrap()
+        .resource_mut::<RuntimeTimeSettings>()
+        .set_time_scale(0.5)
+        .unwrap();
+    assert_eq!(before, digest(&app, &[e]));
+    app.restore_fixed_timeline(&checkpoint).unwrap();
+    let clock = app.world().resource::<RuntimeTimeSettings>();
+    assert!(!clock.explicit_paused());
+    assert!(!clock.paused());
+    assert_eq!(clock.time_scale(), 1.0);
+}

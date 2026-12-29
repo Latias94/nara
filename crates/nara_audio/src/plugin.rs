@@ -106,6 +106,10 @@ impl Plugin for AudioPlugin {
             plugin: AUDIO_PLUGIN_ID,
             message: error.to_string(),
         })?;
+        app.register_close_participant(
+            nara_app::RuntimeCloseParticipantId::new("nara.audio"),
+            crate::mixer::AudioClose::default(),
+        )?;
         setup_audio(app.world_mut()?, mixer);
         app.world_mut()?
             .init_resource::<nara_app::PlatformLifecycleBridge>();

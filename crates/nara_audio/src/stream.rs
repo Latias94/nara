@@ -6,8 +6,9 @@ use std::{
     time::Duration,
 };
 
+use crate::mixer::VoiceError;
 use kira::{
-    PlaySoundError, PlaybackRate, Tween,
+    PlaybackRate, Tween,
     sound::{Sound, SoundData},
 };
 use nara_asset::{
@@ -672,12 +673,14 @@ impl AudioMixer {
         }
         let output = (self.output(), self.pump.clone());
         let gain = settings.volume * self.voice_route(bus).map_or(0., |(_, g)| g);
-        let decoder = open_decoder(stream)
-            .inspect_err(|_| self.rejected(bus, crate::VoiceDecisionReason::DecoderLimit))?;
         let route = self.sound_bus(bus)?;
-        start_stream(decoder, bus, settings, output, |data| {
-            route.play_stream(data, gain)
-        })
+        start_stream(
+            StreamInput::Open(stream.clone()),
+            bus,
+            settings,
+            output,
+            |data| route.play_stream(data, gain),
+        )
     }
 
     /// Starts a mixer-owned stream on the BGM bus and fades out the previous mixer-owned stream.
@@ -713,12 +716,14 @@ impl AudioMixer {
         let id = &AudioBusId::BGM;
         let output = (self.output(), self.pump.clone());
         let gain = settings.volume * self.voice_route(id).map_or(0., |(_, g)| g);
-        let decoder = open_decoder(stream)
-            .inspect_err(|_| self.rejected(id, crate::VoiceDecisionReason::DecoderLimit))?;
         let route = self.sound_bus(id)?;
-        let incoming = start_stream(decoder, id, settings, output, |data| {
-            route.play_stream(data, gain)
-        })?;
+        let incoming = start_stream(
+            StreamInput::Open(stream.clone()),
+            id,
+            settings,
+            output,
+            |data| route.play_stream(data, gain),
+        )?;
         if let Some(mut outgoing) = self.bgm.replace(incoming) {
             outgoing.stop_with(Tween {
                 easing: kira::Easing::InPowi(4),
@@ -739,7 +744,12 @@ impl AudioMixer {
     }
 }
 
+enum StreamInput {
+    Open(AudioStream),
+    Ready(StreamDecoder),
+}
 enum StreamSoundData {
+    Open(AudioStream, StreamSettings, (AudioOutput, PcmPump)),
     Cooperative(transport::StreamSoundData<cooperative::CooperativeWindow>),
     #[cfg(not(target_arch = "wasm32"))]
     Native(transport::StreamSoundData<native::NativeWindow>),
@@ -767,6 +777,9 @@ impl SoundData for StreamSoundData {
 
     fn into_sound(self) -> Result<(Box<dyn Sound>, Self::Handle), Self::Error> {
         match self {
+            Self::Open(stream, settings, output) => {
+                Self::new(open_decoder(&stream)?, settings, output).into_sound()
+            }
             Self::Cooperative(data) => data.into_sound(),
             #[cfg(not(target_arch = "wasm32"))]
             Self::Native(data) => data.into_sound(),
@@ -774,38 +787,50 @@ impl SoundData for StreamSoundData {
     }
 }
 
-fn open_decoder(stream: &AudioStream) -> Result<StreamDecoder, AudioError> {
-    probe_decoder(&stream.source, Some(stream.info))
+fn open_decoder(stream: &AudioStream) -> Result<StreamDecoder, AudioStreamError> {
+    decode_source(&stream.source, Some(stream.info))
 }
-
 fn probe_decoder(
     source: &StreamSource,
     expected: Option<StreamInfo>,
 ) -> Result<StreamDecoder, AudioError> {
-    let decoder = StreamDecoder::open(source.open().map_err(AudioStreamError::from)?)?;
+    Ok(decode_source(source, expected)?)
+}
+fn decode_source(
+    source: &StreamSource,
+    expected: Option<StreamInfo>,
+) -> Result<StreamDecoder, AudioStreamError> {
+    let decoder = StreamDecoder::open(source.open()?)?;
     if expected.is_some_and(|info| decoder.info() != info) {
-        return Err(AudioStreamError::SourceChanged.into());
+        return Err(AudioStreamError::SourceChanged);
     }
     Ok(decoder)
 }
 
 fn start_stream(
-    decoder: StreamDecoder,
+    input: StreamInput,
     id: &AudioBusId,
     settings: StreamSettings,
     output: (AudioOutput, PcmPump),
     play: impl FnOnce(
         StreamSoundData,
-    ) -> Result<RoutedVoice<StreamSoundHandle>, PlaySoundError<AudioStreamError>>,
+    ) -> Result<RoutedVoice<StreamSoundHandle>, VoiceError<AudioStreamError>>,
 ) -> Result<StreamPlayback, AudioError> {
-    let info = decoder.info();
+    let info = match &input {
+        StreamInput::Ready(decoder) => decoder.info(),
+        StreamInput::Open(stream) => stream.info,
+    };
     let loop_region = settings.loop_region.clone();
     let (volume, pitch, paused) = (settings.volume, settings.pitch, settings.paused);
-    let voice =
-        play(StreamSoundData::new(decoder, settings, output)).map_err(|error| match error {
-            PlaySoundError::SoundLimitReached => AudioError::SoundCapacity(id.clone()),
-            PlaySoundError::IntoSoundError(error) => error.into(),
-        })?;
+    let voice = play(match input {
+        StreamInput::Ready(decoder) => StreamSoundData::new(decoder, settings, output),
+        StreamInput::Open(stream) => StreamSoundData::Open(stream, settings, output),
+    })
+    .map_err(|error| match error {
+        VoiceError::Output(error) => error,
+        VoiceError::SoundLimitReached => AudioError::SoundCapacity(id.clone()),
+        VoiceError::IntoSoundError(error) => error.into(),
+    })?;
     voice.track_decoder(voice.handle.lease.clone());
     Ok(StreamPlayback {
         voice,

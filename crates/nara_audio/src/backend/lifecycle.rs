@@ -1,4 +1,4 @@
-use crate::{AudioClip, AudioContextState, AudioEpoch, AudioMixer, MusicDirector};
+use crate::{AudioClip, AudioContextState, AudioMixer, MusicDirector};
 use nara_app::{
     AudioLifecycleFact as Fact, AudioOutputPhase as Phase, AudioRecoveryReceipt as Receipt,
     PlatformLifecycleBridge as Bridge, RealTime,
@@ -14,11 +14,8 @@ pub(crate) struct Lifecycle {
     serial: u64,
 }
 impl AudioMixer {
-    pub fn audio_epoch(&self) -> AudioEpoch {
-        self.render_control().epoch()
-    }
     fn output_phase(&self) -> Phase {
-        if self.device_error().is_some() {
+        if self.device_error().is_some() || self.render_control().is_err() {
             return Phase::Failed;
         }
         if !self.backend.waiting() {

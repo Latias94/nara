@@ -10,7 +10,7 @@ use std::{
 };
 
 use kira::{
-    Decibels, Frame, Panning, PlaySoundError, PlaybackRate, Tween,
+    Decibels, Frame, Panning, PlaybackRate, Tween,
     effect::Effect,
     info::Info,
     sound::{
@@ -42,6 +42,11 @@ use crate::{
 };
 
 mod admission;
+mod close;
+#[cfg(all(test, not(target_family = "wasm")))]
+mod concurrency_tests;
+pub(crate) use close::AudioClose;
+use close::ExitGuard;
 mod dsp;
 mod graph;
 pub use admission::{VoiceAdmissionLimits, VoiceAdmissionPool, VoicePoolTotals};
@@ -56,6 +61,15 @@ mod ducking;
 mod mix;
 mod sends;
 mod voice;
+#[derive(Debug, thiserror::Error)]
+pub(crate) enum VoiceError<E> {
+    #[error("voice capacity reached")]
+    SoundLimitReached,
+    #[error("sound preparation failed")]
+    IntoSoundError(E),
+    #[error(transparent)]
+    Output(#[from] AudioError),
+}
 
 pub use ducking::BusDucking;
 use ducking::{BusFader, BusFaderControl};
@@ -175,6 +189,12 @@ pub struct AudioBusMeter {
 
 #[derive(Debug, thiserror::Error)]
 pub enum AudioError {
+    #[error("audio output epoch is quarantined")]
+    OutputQuarantined,
+    #[error("audio output changed during preparation")]
+    OutputChanged,
+    #[error("audio graph release timed out")]
+    GraphReleaseTimeout,
     #[error("browser audio is waiting for a trusted gesture")]
     PendingGesture,
     #[error("audio output epoch exhausted")]
@@ -246,7 +266,43 @@ pub enum AudioError {
     Stream(#[from] crate::AudioStreamError),
 }
 
-type RenderControl = Arc<std::sync::Mutex<AudioRenderControl>>;
+type RenderControl = Arc<OutputControl>;
+struct OutputControl {
+    render: std::sync::Mutex<AudioRenderControl>,
+    fatal: Arc<AtomicBool>,
+    epoch: Arc<AtomicU64>,
+}
+impl OutputControl {
+    fn new(control: AudioRenderControl) -> Self {
+        Self {
+            fatal: control.fault_flag(),
+            epoch: control.epoch_counter(),
+            render: std::sync::Mutex::new(control),
+        }
+    }
+    fn quarantine(&self) -> AudioError {
+        self.fatal.store(true, Ordering::Release);
+        AudioError::OutputQuarantined
+    }
+    fn lock<'a, T>(
+        &self,
+        mutex: &'a std::sync::Mutex<T>,
+    ) -> Result<std::sync::MutexGuard<'a, T>, AudioError> {
+        let guard = mutex.lock().map_err(|_| self.quarantine())?;
+        if self.fatal.load(Ordering::Acquire) {
+            return Err(AudioError::OutputQuarantined);
+        }
+        Ok(guard)
+    }
+    fn control(&self) -> Result<std::sync::MutexGuard<'_, AudioRenderControl>, AudioError> {
+        self.lock(&self.render)
+    }
+    fn reclaim(&self) -> Result<(), AudioError> {
+        let retired = self.control()?.take_retired();
+        drop(retired);
+        Ok(())
+    }
+}
 struct BusControls {
     mix: BusMix,
     parent: Arc<AtomicUsize>,
@@ -265,24 +321,6 @@ struct MainControls {
     spare: Vec<BusControls>,
 }
 
-// Field order matters. Kira's CPAL manager only requests shutdown on drop. The
-// following guard keeps the receiver alive until the detached effect returns.
-struct ExitGuard(RenderControl);
-impl Drop for ExitGuard {
-    fn drop(&mut self) {
-        let mut control = self
-            .0
-            .lock()
-            .unwrap_or_else(std::sync::PoisonError::into_inner);
-        #[cfg(not(target_family = "wasm"))]
-        while !control.try_finish_shutdown() {
-            std::thread::sleep(Duration::from_millis(1));
-        }
-        #[cfg(target_family = "wasm")]
-        control.try_finish_shutdown();
-    }
-}
-
 /// Owns audio output and routes sounds through the SFX, BGM, voice, and custom buses.
 #[derive(Resource)]
 pub struct AudioMixer {
@@ -297,7 +335,6 @@ pub struct AudioMixer {
     pub(crate) backend: OutputBackend,
     pub(crate) lifecycle: crate::backend::Lifecycle,
     pub(crate) intents: crate::PendingAudioIntents,
-    render: ExitGuard,
     pub(crate) pump: crate::stream::PcmPump,
     active: Arc<AtomicUsize>,
     spare: Vec<BusControls>,
@@ -316,6 +353,8 @@ pub struct AudioMixer {
     pub(super) bgm: Option<crate::StreamPlayback>,
     device_error: Option<String>,
     dsp_error: Option<String>,
+    // Last so the backend requests shutdown before retirement starts.
+    render: ExitGuard,
 }
 
 impl AudioMixer {
@@ -353,7 +392,7 @@ impl AudioMixer {
         match open(builder, sends.capacity) {
             Ok(backend) => Self::with_backend(backend, controls),
             Err(error) => {
-                drop(ExitGuard(controls.control));
+                drop(ExitGuard::new(controls.control));
                 let (builder, controls) = Self::main_track(sends, profile, epoch);
                 let mut mixer =
                     Self::with_backend(OutputBackend::mock(builder, sends.capacity), controls)?;
@@ -423,7 +462,7 @@ impl AudioMixer {
                 profile,
                 master,
                 limiter,
-                control: Arc::new(std::sync::Mutex::new(control)),
+                control: Arc::new(OutputControl::new(control)),
                 sends,
                 active,
                 spare,
@@ -437,7 +476,7 @@ impl AudioMixer {
         let pump = crate::stream::PcmPump::default();
         backend.attach_pump(pump.clone());
         #[cfg(all(feature = "device", target_arch = "wasm32", target_os = "unknown"))]
-        backend.bind_epoch(controls.control.lock().unwrap().epoch_counter());
+        backend.bind_epoch(controls.control.epoch.clone());
         let mut mixer = Self {
             music: Default::default(),
             rollback: Default::default(),
@@ -451,7 +490,7 @@ impl AudioMixer {
             backend,
             lifecycle: Default::default(),
             intents: Default::default(),
-            render: ExitGuard(controls.control),
+            render: ExitGuard::new(controls.control),
             master: controls.master,
             master_limiter: controls.limiter,
             active: controls.active,
@@ -513,8 +552,10 @@ impl AudioMixer {
         let _ = self.sync_dsp();
         if self.output() == AudioOutput::Mock {
             self.advance_logical(elapsed);
-            if elapsed.is_zero() {
-                self.render_control().request_maintenance();
+            if elapsed.is_zero()
+                && let Ok(control) = self.render_control()
+            {
+                control.request_maintenance();
             }
         }
         self.backend
@@ -563,14 +604,14 @@ impl AudioMixer {
         self.reap_voices();
     }
     fn reap_voices(&self) {
-        self.render_control().reclaim();
+        let _ = self.render.0.reclaim();
         self.pump.reap();
     }
     pub(crate) fn graph_latency_frames(&self) -> u64 {
         self.graph.as_ref().map_or(0, |g| g.latency_frames as u64)
     }
     pub fn master_meter(&self) -> crate::MasterMeterSnapshot {
-        self.render.0.lock().unwrap().meter()
+        self.render_control().map(|r| r.meter()).unwrap_or_default()
     }
     pub fn mastering_profile(&self) -> MasteringProfile {
         self.profile
@@ -586,23 +627,40 @@ impl AudioMixer {
         Ok(())
     }
     pub fn emergency_silence(&self, silent: bool) {
-        self.render.0.lock().unwrap().emergency_silence(silent);
+        if let Ok(render) = self.render_control() {
+            render.emergency_silence(silent);
+        }
     }
-    pub(crate) fn render_control(&self) -> std::sync::MutexGuard<'_, AudioRenderControl> {
-        self.render.0.lock().unwrap()
+    pub(crate) fn render_control(
+        &self,
+    ) -> Result<std::sync::MutexGuard<'_, AudioRenderControl>, AudioError> {
+        self.render.0.control()
+    }
+    pub fn audio_epoch(&self) -> crate::AudioEpoch {
+        crate::AudioEpoch::new(
+            std::num::NonZeroU64::new(self.render.0.epoch.load(Ordering::Acquire))
+                .expect("nonzero output epoch"),
+        )
     }
 
-    /// Consume the old mixer, wait for its renderer receipt, then open a fresh output.
+    /// Retire the old mixer with bounded waiting, then open a fresh output.
     /// Voices and bus authoring state belong to the previous output epoch.
     #[cfg(all(feature = "device", not(target_family = "wasm")))]
     pub fn rebuild_output(self) -> Result<Self, AudioError> {
+        self.rebuild_with(OutputBackend::device)
+    }
+    #[cfg(all(feature = "device", not(target_family = "wasm")))]
+    fn rebuild_with(
+        self,
+        open: impl FnOnce(MainTrackBuilder, usize) -> Result<OutputBackend, String>,
+    ) -> Result<Self, AudioError> {
         let config = SendPoolConfig {
             capacity: self.sends.capacity(),
         };
         let profile = self.base_profile;
         let epoch = crate::next_epoch(self.audio_epoch()).ok_or(AudioError::EpochExhausted)?;
         drop(self);
-        Self::open_device(config, profile, epoch, OutputBackend::device)
+        Self::open_device(config, profile, epoch, open)
     }
 
     pub(super) fn pause_gameplay(&self, paused: bool) {
@@ -976,6 +1034,15 @@ impl AudioMixer {
         id: &AudioBusId,
         settings: VoiceSettings,
     ) -> Result<RoutedVoice<StaticSoundHandle>, AudioError> {
+        self.start_gated_sound(clip, id, settings, Arc::default())
+    }
+    pub(super) fn start_gated_sound(
+        &mut self,
+        clip: &AudioClip,
+        id: &AudioBusId,
+        settings: VoiceSettings,
+        gate: Arc<nara_app::CueStartGate>,
+    ) -> Result<RoutedVoice<StaticSoundHandle>, AudioError> {
         let gain = self.voice_route(id).map_or(0., |(_, g)| g * settings.gain);
         let bus = self.sound_bus(id)?;
         let sound = clip.0.with_settings(
@@ -1001,10 +1068,13 @@ impl AudioMixer {
                 .map(|_| settings.occlusion.unwrap_or(OcclusionLowPass::BYPASSED)),
             spatial_sends: settings.clock_mode.map(|_| settings.spatial_sends),
         };
-        bus.voices.play(sound, config).map_err(|error| match error {
-            PlaySoundError::SoundLimitReached => AudioError::SoundCapacity(id.clone()),
-            PlaySoundError::IntoSoundError(()) => AudioError::SoundInitialization(id.clone()),
-        })
+        bus.voices
+            .play_gated(|| sound, config, gate)
+            .map_err(|error| match error {
+                VoiceError::Output(error) => error,
+                VoiceError::SoundLimitReached => AudioError::SoundCapacity(id.clone()),
+                VoiceError::IntoSoundError(()) => AudioError::SoundInitialization(id.clone()),
+            })
     }
 
     pub(super) fn sound_bus(&mut self, id: &AudioBusId) -> Result<&mut AudioBus, AudioError> {
@@ -1051,7 +1121,7 @@ impl AudioBus {
         &mut self,
         data: impl FnOnce() -> D,
         stems: usize,
-    ) -> Result<RoutedVoice<D::Handle>, PlaySoundError<D::Error>> {
+    ) -> Result<RoutedVoice<D::Handle>, VoiceError<D::Error>> {
         self.voices.play_prepared(
             data,
             VoiceConfig {
@@ -1065,7 +1135,7 @@ impl AudioBus {
         &mut self,
         data: D,
         gain: f32,
-    ) -> Result<RoutedVoice<D::Handle>, PlaySoundError<D::Error>> {
+    ) -> Result<RoutedVoice<D::Handle>, VoiceError<D::Error>> {
         self.voices.play(
             data,
             VoiceConfig {
@@ -1079,7 +1149,7 @@ impl AudioBus {
     pub(super) fn play<D: SoundData>(
         &mut self,
         data: D,
-    ) -> Result<RoutedVoice<D::Handle>, PlaySoundError<D::Error>> {
+    ) -> Result<RoutedVoice<D::Handle>, VoiceError<D::Error>> {
         self.voices.play(data, VoiceConfig::default())
     }
 
@@ -1089,7 +1159,7 @@ impl AudioBus {
         clock_mode: AudioClockMode,
         priority: u8,
         gain: f32,
-    ) -> Result<RoutedVoice<D::Handle>, PlaySoundError<D::Error>> {
+    ) -> Result<RoutedVoice<D::Handle>, VoiceError<D::Error>> {
         self.voices.play(
             data,
             VoiceConfig {
@@ -1300,7 +1370,7 @@ mod tests {
         assert_eq!(voices[0].state(), crate::PlaybackState::Stopped);
         audit(&mut mixer, &mut [0.; 2048]);
         assert_eq!(replacement.state(), crate::PlaybackState::Finished);
-        assert_eq!(mixer.render_control().reclaim(), 129);
+        assert_eq!(mixer.render_control().unwrap().reclaim(), 129);
         assert_eq!(mixer.master_meter().hard_clip_samples, 0);
     }
     #[test]

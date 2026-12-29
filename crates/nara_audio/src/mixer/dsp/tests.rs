@@ -94,7 +94,7 @@ fn renderer_rejects_a_pending_chain_at_the_wrong_rate_until_mixer_sync() {
     mixer.backend.mock_renderer().on_change_sample_rate(32_000);
     use crate::realtime::FormatState;
     assert_eq!(
-        mixer.render_control().format_state(),
+        mixer.render_control().unwrap().format_state(),
         FormatState::AwaitingDsp
     );
     play(&mut mixer, 32_000, [Frame::from_mono(0.5); 256]);
@@ -103,10 +103,16 @@ fn renderer_rejects_a_pending_chain_at_the_wrong_rate_until_mixer_sync() {
     assert_eq!(dry, [0.; 32]); // The pending 48 kHz chain was neither adopted nor resized.
 
     mixer.sync_dsp().unwrap();
-    assert_eq!(mixer.render_control().format_state(), FormatState::Prepared);
+    assert_eq!(
+        mixer.render_control().unwrap().format_state(),
+        FormatState::Prepared
+    );
     let mut wet = [0.0; 128];
     render(&mut mixer, &mut wet);
-    assert_eq!(mixer.render_control().format_state(), FormatState::Running);
+    assert_eq!(
+        mixer.render_control().unwrap().format_state(),
+        FormatState::Running
+    );
     assert_eq!(&wet[..64], &[0.0; 64]);
     assert_eq!(&wet[64..], &[0.5; 64]); // The control thread prepared a 32-frame delay.
 
@@ -315,11 +321,11 @@ fn first_dag_reclaims_dry_chains_and_advances_render_stamp() {
     m.advance_mock(Duration::from_millis(1));
     let dry = budget.used_bytes() - initial;
     assert!(dry > crate::MAX_MIXER_DSP_MEMORY_BYTES * 9 / 10);
-    let stamp = m.render_control().stamp(0);
+    let stamp = m.render_control().unwrap().stamp(0);
     m.apply_mix(&AudioMixAsset::try_from(AudioMixSource::default()).unwrap())
         .unwrap();
     assert_eq!(
-        m.render_control().stamp(0).plan_revision,
+        m.render_control().unwrap().stamp(0).plan_revision,
         stamp.plan_revision + 1
     );
     m.advance_mock(Duration::from_millis(20));

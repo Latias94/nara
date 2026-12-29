@@ -1,5 +1,6 @@
 use super::retirement::Resource;
 use crate::VoiceId;
+#[cfg(test)]
 use kira::Frame;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, thiserror::Error)]
@@ -7,6 +8,7 @@ pub enum RenderAdmissionError {
     #[error("invalid render slot or generation")]
     InvalidSlot,
     #[error("invalid prepared sound")]
+    #[cfg(test)]
     InvalidSound,
     #[error("audio command queue full")]
     CommandFull,
@@ -29,6 +31,7 @@ pub struct RenderStamp {
 }
 
 /// PCM offsets are in frames. A generation is single-use within an output epoch.
+#[cfg(test)]
 pub enum RenderCommand {
     Invalidate(u64),
     Stop(VoiceId),
@@ -38,39 +41,73 @@ pub enum RenderCommand {
     Param(VoiceId, f32),
 }
 
+#[cfg(test)]
 pub struct RenderEvent {
     pub stamp: RenderStamp,
     pub command: RenderCommand,
 }
 
 pub(super) enum Op {
+    #[cfg(test)]
     Invalidate(u64),
+    #[cfg(test)]
     Stop(VoiceId),
+    #[cfg(test)]
     Seek(VoiceId, usize),
     Start(Resource),
+    #[cfg(test)]
     Param(VoiceId, f32),
 }
 
 impl Op {
+    pub fn start_id(&self) -> Option<VoiceId> {
+        match self {
+            Self::Start(resource) => Some(resource.id),
+            #[cfg(test)]
+            _ => None,
+        }
+    }
+    pub fn into_resource(self) -> Option<Resource> {
+        match self {
+            Self::Start(resource) => Some(resource),
+            #[cfg(test)]
+            _ => None,
+        }
+    }
+    pub fn stop_id(&self) -> Option<VoiceId> {
+        match self {
+            #[cfg(test)]
+            Self::Stop(id) => Some(*id),
+            _ => None,
+        }
+    }
+
     pub fn precedence(&self) -> u8 {
         match self {
+            #[cfg(test)]
             Self::Invalidate(_) => 0,
+            #[cfg(test)]
             Self::Stop(_) => 1,
+            #[cfg(test)]
             Self::Seek(..) => 2,
             Self::Start(_) => 3,
+            #[cfg(test)]
             Self::Param(..) => 4,
         }
     }
 
     pub fn id(&self) -> Option<VoiceId> {
         match self {
+            #[cfg(test)]
             Self::Stop(id) | Self::Seek(id, _) | Self::Param(id, _) => Some(*id),
             Self::Start(resource) => Some(resource.id),
+            #[cfg(test)]
             _ => None,
         }
     }
 }
 
+#[cfg(test)]
 impl From<RenderCommand> for Op {
     fn from(command: RenderCommand) -> Self {
         match command {

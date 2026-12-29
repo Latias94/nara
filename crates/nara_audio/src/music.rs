@@ -5,10 +5,8 @@ use std::sync::{
     atomic::{AtomicU32, AtomicU64, Ordering},
 };
 
-use kira::{
-    PlaySoundError,
-    command::{CommandWriter, command_writer_and_reader},
-};
+use crate::mixer::VoiceError;
+use kira::command::{CommandWriter, command_writer_and_reader};
 use nara_asset::{AssetStates, Assets, Handle, LoadState};
 use nara_ecs::{Res, ResMut, Resource};
 
@@ -476,8 +474,9 @@ impl MusicDeck {
                 stems,
             )
             .map_err(|error| match error {
-                PlaySoundError::SoundLimitReached => AudioError::SoundCapacity(AudioBusId::BGM),
-                PlaySoundError::IntoSoundError(never) => match never {},
+                VoiceError::Output(error) => error,
+                VoiceError::SoundLimitReached => AudioError::SoundCapacity(AudioBusId::BGM),
+                VoiceError::IntoSoundError(never) => match never {},
             })?;
         mixer.music = self
             .director

@@ -30,7 +30,7 @@ impl AudioMixer {
     /// While waiting for preparation, an incompatible compiled graph remains silent.
     pub fn sync_dsp(&mut self) -> Result<(), AudioError> {
         self.reap_dsp();
-        let revision = self.render_control().stamp(0).format_revision;
+        let revision = self.render_control()?.stamp(0).format_revision;
         let format = self.master.effects.budget().format();
         self.master.effects.discard_stale_pending(format);
         self.sends.discard_stale_pending(format);
@@ -61,7 +61,7 @@ impl AudioMixer {
             bus.mix.effects.reprepare(format, || None);
         }
         self.sends.reprepare(format);
-        self.render_control().prepared(revision);
+        self.render_control()?.prepared(revision);
         self.dsp_error = None;
         Ok(())
     }
