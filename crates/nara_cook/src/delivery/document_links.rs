@@ -7,7 +7,7 @@ use nara_asset::{
 use nara_audio::{AudioClipSource, AudioStreamPlayer};
 use nara_render_data::{
     AtmosphereSettings, ColorGradingSettings, GpuParticleEmitter2d, LightSurface2d,
-    LocalLightOptics2d, Mesh2dSource, MeshSkin2d, MultiMesh2d, ParticleEmitter2d,
+    LocalLightOptics2d, Mesh2dSource, MeshSkin2d, MultiMesh2d, ParticleEmitter2d, SplineTerrain2d,
 };
 #[cfg(feature = "schema-3d")]
 use nara_render_data_3d::{
@@ -28,7 +28,7 @@ use nara_scene::{
 };
 
 // Dependency edges are cached independently of the component schema fingerprint.
-pub(crate) const LINK_VERSION: &str = "links2";
+pub(crate) const LINK_VERSION: &str = "links3";
 
 static LINK_REGISTRY: OnceLock<CookedRegistry> = OnceLock::new();
 
@@ -53,6 +53,7 @@ pub(crate) fn registry() -> Result<&'static CookedRegistry, CookedSceneError> {
         .register::<MultiMesh2d>()?
         .register::<LocalLightOptics2d>()?
         .register::<LightSurface2d>()?
+        .register::<SplineTerrain2d>()?
         .register::<ParticleEmitter2d>()?;
     #[cfg(feature = "schema-3d")]
     built
@@ -107,6 +108,9 @@ pub(crate) fn visit_component_links(
     }
     if let Some(source) = row.get::<SpriteSource>() {
         source.visit_asset_links(&mut immediate);
+    }
+    if let Some(terrain) = row.get::<SplineTerrain2d>() {
+        terrain.visit_asset_links(&mut immediate);
     }
     if let Some(source) = row.get::<TilemapSource>() {
         source.visit_asset_links(&mut immediate);

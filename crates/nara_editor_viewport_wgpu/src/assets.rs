@@ -102,7 +102,7 @@ pub struct PreviewAssets {
     pub(crate) root: Option<PathBuf>,
     pub(crate) flipbooks: HashMap<AssetId, SpriteAnimationSet>,
     flipbook_paths: HashMap<AssetId, AssetSourcePath>,
-    pub(crate) tilesets: HashMap<AssetId, TileSetAsset>,
+    pub(crate) tilesets: HashMap<AssetProductRef, TileSetAsset>,
     pub(crate) images: HashMap<AssetId, ImageAsset>,
     pub(crate) materials: HashMap<AssetId, PreparedMaterial>,
 }
@@ -256,8 +256,7 @@ impl PreviewAssets {
                 flipbooks.insert(set);
             }
             if let Some(sprite) = typed::<SpriteSource>(row)? {
-                strict.extend(sprite.image);
-                if let Some(key) = sprite.normal_map {
+                for key in sprite.image.into_iter().chain(sprite.normal_map) {
                     if key.is_primary() {
                         strict.insert(key.source_id());
                     } else {
@@ -332,7 +331,7 @@ impl PreviewAssets {
         }
         maps.sort_unstable_by_key(|(_, map)| map.tileset);
         for (_, map) in &maps {
-            let tileset_key = AssetProductRef::primary(map.tileset);
+            let tileset_key = map.tileset;
             if !assets.tilesets.contains_key(&map.tileset)
                 && !assets.errors.contains_key(&tileset_key)
             {
@@ -539,7 +538,7 @@ impl PreviewAssets {
         self.models.contains_key(&key)
     }
 
-    pub fn tileset(&self, id: AssetId) -> Option<&TileSetAsset> {
+    pub fn tileset(&self, id: AssetProductRef) -> Option<&TileSetAsset> {
         self.tilesets.get(&id)
     }
 
@@ -609,11 +608,11 @@ fn reuse_cached_image(
 }
 
 fn retain_cached_tileset(
-    tilesets: &mut HashMap<AssetId, TileSetAsset>,
+    tilesets: &mut HashMap<AssetProductRef, TileSetAsset>,
     images: &mut HashMap<AssetId, ImageAsset>,
     previous: &PreviewAssets,
     same_root: bool,
-    id: AssetId,
+    id: AssetProductRef,
 ) {
     if !same_root {
         return;
@@ -1040,7 +1039,7 @@ mod tests {
             );
             entity
                 .set(&SpriteSource {
-                    image: Some(image_id),
+                    image: Some(AssetProductRef::primary(image_id)),
                     ..SpriteSource::default()
                 })
                 .unwrap();

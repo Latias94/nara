@@ -3,7 +3,7 @@ use nara_asset::{
     AssetError, AssetLoadSet, AssetProductRef, AssetResolver, AssetServer, AssetSlot,
     AssetSlotRevision, AssetStates, Assets, Handle, NpakEntryKind, tilemap::TileSetAsset,
 };
-use nara_core::{AssetId, EntityUuid};
+use nara_core::EntityUuid;
 use nara_ecs::{
     Commands, Component, DetectChanges, Entity, IntoScheduleConfigs, Or, Query, Ref, Res, ResMut,
     SystemSet, With, World,
@@ -26,7 +26,7 @@ pub struct ResolveTilemapAssets;
 /// Validation of a particular authored grid and resident tileset revision.
 #[derive(Component)]
 pub struct TilemapAsset {
-    id: AssetId,
+    id: AssetProductRef,
     source_revision: Tick,
     orientation_revision: Option<Tick>,
     handle: Handle<TileSetAsset>,
@@ -103,7 +103,7 @@ fn validate_resident_tileset(
     entity: EntityUuid,
     source: &TilemapSource,
 ) -> Result<(), String> {
-    let reference = AssetProductRef::primary(source.tileset);
+    let reference = source.tileset;
     let server = world.resource::<AssetServer>();
     server
         .validate_linked_product::<TileSetAsset>(reference, NpakEntryKind::TileSet)
@@ -145,7 +145,7 @@ fn resolve(
             continue;
         };
         let id = source.tileset;
-        let slot = AssetSlot::Product(AssetProductRef::primary(id));
+        let slot = AssetSlot::Product(id);
         let handle = match AssetResolver::request_from(
             &slot,
             &mut server,
@@ -158,7 +158,7 @@ fn resolve(
                 if !matches!(error, AssetError::MissingRuntimeSource) {
                     report(&mut commands, entity, error.to_string());
                 }
-                server.get_product_handle(AssetProductRef::primary(id))
+                server.get_product_handle(id)
             }
         };
         let Some((handle, tileset)) =

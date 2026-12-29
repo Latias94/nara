@@ -1,15 +1,13 @@
 use std::sync::Arc;
 
-use nara_asset::tilemap::{TILE_NEIGHBOR_OFFSETS, TileRuleLookup};
+use nara_asset::tilemap::{ResolvedRuleTile, TILE_NEIGHBOR_OFFSETS, TileRuleLookup};
 
-use super::{
-    TileCell, TileCoord, TileIndex, TileSetAsset, TileSetAssetError, TileTerrainId, Tilemap,
-};
+use super::{TileCell, TileCoord, TileSetAsset, TileSetAssetError, TileTerrainId, Tilemap};
 
 pub(super) struct TerrainRefresh {
     rules: Arc<TileRuleLookup<'static>>,
     seed: u64,
-    tiles: Vec<(TileCoord, TileIndex)>,
+    tiles: Vec<(TileCoord, ResolvedRuleTile)>,
 }
 
 impl Tilemap {
@@ -111,7 +109,9 @@ impl Tilemap {
                 return Err(TileSetAssetError::UnknownTerrain(terrain));
             }
             if let Some(tile) = self.resolve_terrain_cell(coord, &rules, seed)
-                && self.get_cell(coord).is_none_or(|cell| cell.tile != tile)
+                && self
+                    .get_cell(coord)
+                    .is_none_or(|cell| !matches_tile(cell, tile))
             {
                 tiles.try_reserve(1)?;
                 tiles.push((coord, tile));
@@ -133,21 +133,34 @@ impl Tilemap {
         coord: TileCoord,
         rules: &TileRuleLookup<'_>,
         seed: u64,
-    ) -> Option<TileIndex> {
+    ) -> Option<ResolvedRuleTile> {
         let terrain = self.terrain_at(coord)?;
         let neighbors = TILE_NEIGHBOR_OFFSETS
             .map(|offset| offset_coord(coord, offset).and_then(|cell| self.terrain_at(cell)));
         rules.resolve_rule_tile_at(terrain, neighbors, (coord.x, coord.y), seed)
     }
 
-    fn apply_terrain_tile(&mut self, coord: TileCoord, tile: TileIndex) {
+    fn apply_terrain_tile(&mut self, coord: TileCoord, tile: ResolvedRuleTile) {
         let current = self.get_cell(coord).copied();
-        if current.is_none_or(|cell| cell.tile != tile) {
-            let mut cell = current.unwrap_or_else(|| TileCell::new(tile));
-            cell.tile = tile;
+        if current
+            .as_ref()
+            .is_none_or(|cell| !matches_tile(cell, tile))
+        {
+            let mut cell = current.unwrap_or_else(|| TileCell::new(tile.tile));
+            cell.tile = tile.tile;
+            cell.flip_x = tile.transform.flip_h;
+            cell.flip_y = tile.transform.flip_v;
+            cell.rotation = tile.transform.rotation;
             self.set_cell_value(coord, cell);
         }
     }
+}
+
+fn matches_tile(cell: &TileCell, resolved: ResolvedRuleTile) -> bool {
+    cell.tile == resolved.tile
+        && cell.flip_x == resolved.transform.flip_h
+        && cell.flip_y == resolved.transform.flip_v
+        && cell.rotation == resolved.transform.rotation
 }
 
 fn offset_coord(coord: TileCoord, (dx, dy): (i32, i32)) -> Option<TileCoord> {

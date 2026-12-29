@@ -448,7 +448,7 @@ fn apply_hydration(
     };
     let definitions = (tileset_changed || map.is_none_or(|map| map.tile_size != source.tile_size))
         .then(|| tileset.tiles.clone());
-    let tileset_source_id = source.tileset;
+    let tileset_product = source.tileset;
     let lease_image_ids = tileset.image_dependencies();
     let plane = entity.get_ref::<TileOrientations>();
     let orientation_revision = plane.as_ref().map(|plane| plane.last_changed());
@@ -485,7 +485,7 @@ fn apply_hydration(
     let leases = {
         let server = entity.world().resource::<AssetServer>();
         let mut leases = Vec::with_capacity(1 + lease_image_ids.len());
-        leases.push(server.acquire_lease(AssetProductRef::primary(tileset_source_id)));
+        leases.push(server.acquire_lease(tileset_product));
         for image_id in lease_image_ids {
             leases.push(server.acquire_lease(AssetProductRef::primary(image_id)));
         }

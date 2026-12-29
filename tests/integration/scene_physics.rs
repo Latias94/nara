@@ -95,7 +95,7 @@ fn cooked_tiles_rebuild_only_dirty_render_chunks_and_generate_merged_colliders()
         "Tiles",
     );
     row.set(&TilemapSource {
-        tileset: tileset_id,
+        tileset: nara::asset::AssetProductRef::primary(tileset_id),
         tile_size: Vec2::ONE,
         width: 33,
         height: 1,
@@ -108,6 +108,7 @@ fn cooked_tiles_rebuild_only_dirty_render_chunks_and_generate_merged_colliders()
     document.entities.push(row);
     let scene = cook_flattened_scene(&document, &ComponentSchemaCatalog::default()).unwrap();
     let tileset = TileSetAsset {
+        auto_layers: vec![],
         animations: Vec::new(),
         image: image_id,
         maps: Default::default(),
@@ -285,6 +286,7 @@ fn tilemap_recovers_an_evicted_image_and_tileset_on_the_same_mount() {
     let tileset_id = "0193f100-2222-7000-8000-000000000032".parse().unwrap();
     let image_id = "0193f100-2222-7000-8000-000000000033".parse().unwrap();
     let tileset = TileSetAsset {
+        auto_layers: vec![],
         animations: Vec::new(),
         image: image_id,
         maps: Default::default(),
@@ -328,7 +330,7 @@ fn tilemap_recovers_an_evicted_image_and_tileset_on_the_same_mount() {
     let image = load_asset_sync::<ImageAsset>(world, image_id).unwrap();
     let entity = world
         .spawn(TilemapSource {
-            tileset: tileset_id,
+            tileset: nara::asset::AssetProductRef::primary(tileset_id),
             tile_size: Vec2::ONE,
             width: 2,
             height: 1,

@@ -524,7 +524,9 @@ fn ending_a_promoted_gesture_without_a_document_change_leaves_it_pending() {
     let mut scene = source();
     scene.entities[0]
         .set(&nara_scene::components::TilemapSource {
-            tileset: AssetId::try_from_uuid(entity(99).as_uuid()).unwrap(),
+            tileset: nara_asset::AssetProductRef::primary(
+                AssetId::try_from_uuid(entity(99).as_uuid()).unwrap(),
+            ),
             tile_size: nara_core::Vec2::ONE,
             width: 1,
             height: 1,

@@ -22,8 +22,14 @@ pub(super) fn load_tileset_product(
     source: &DirAssetSource,
     database: &ProjectAssetDatabase,
     scope: &AssetPathScope,
-    id: AssetId,
+    product: nara_asset::AssetProductRef,
 ) -> Result<TileSetAsset, PreviewError> {
+    if !product.is_primary() {
+        return Err(PreviewError::Tilemap(format!(
+            "named tileset {product} is unavailable for source preview"
+        )));
+    }
+    let id = product.source_id();
     let record = database
         .record_for_stable_id(id)
         .ok_or_else(|| PreviewError::Tilemap(format!("tileset asset {id} is not registered")))?;

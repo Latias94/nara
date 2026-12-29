@@ -307,7 +307,7 @@ fn hydrate_sprite_sources(
         };
         let image = ready_asset(
             &mut hydrated.image_request,
-            source.image.map(AssetProductRef::primary),
+            source.image,
             hydrated
                 .applied
                 .material

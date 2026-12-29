@@ -242,7 +242,7 @@ fn handwritten_schema_decoders_reject_undeclared_keys() {
 #[test]
 fn authored_tilemap_keeps_packed_cells_and_its_tileset_reference_through_cook() {
     let source = TilemapSource {
-        tileset: asset(101),
+        tileset: AssetProductRef::named(asset(101), "terrain").unwrap(),
         tile_size: Vec2::new(8.0, 16.0),
         width: 3,
         height: 2,
@@ -252,14 +252,21 @@ fn authored_tilemap_keeps_packed_cells_and_its_tileset_reference_through_cook() 
         cells: vec![0, 5, 2, 1, 0, u16::MAX].into(),
     };
     let mut row = SceneEntity::new(id(21), "Tilemap");
+    let sheet = AssetProductRef::named(asset(101), "sheet").unwrap();
+    row.set(&SpriteSource {
+        image: Some(sheet),
+        ..Default::default()
+    })
+    .unwrap();
     row.set(&source).unwrap();
     let document = document(31, vec![row]);
     let parsed = SceneDocument::parse(&document.to_ron().unwrap()).unwrap();
     let output = cook_flattened_scene(&parsed, &catalog()).unwrap();
-    assert_eq!(
-        output.asset_dependencies,
-        [AssetProductRef::primary(source.tileset)]
-    );
+    assert_eq!(output.asset_dependencies, {
+        let mut refs = [source.tileset, sheet];
+        refs.sort();
+        refs
+    });
     let scene = CookedScene::parse(&output.bytes).unwrap();
     let prepared = scene.prepare(&registry()).unwrap();
     let map = prepared
@@ -269,6 +276,16 @@ fn authored_tilemap_keeps_packed_cells_and_its_tileset_reference_through_cook() 
         .get::<TilemapSource>()
         .unwrap();
     assert_eq!(map, &source);
+    assert_eq!(
+        prepared
+            .rows()
+            .next()
+            .unwrap()
+            .get::<SpriteSource>()
+            .unwrap()
+            .image,
+        Some(sheet)
+    );
     assert_eq!(map.cell_coordinates(4), Some((0, -2)));
 
     let mut parsed = parsed;
@@ -315,7 +332,7 @@ fn prefab_cook_is_deterministic_and_matches_the_native_authored_components() {
         .set(&SpriteSource {
             size: Vec2::new(4.0, 2.0),
             tint: Color::rgba(0.9, 0.35, 0.1, 1.0),
-            image: Some(asset(300)),
+            image: Some(AssetProductRef::primary(asset(300))),
             material: Some(asset(250)),
             ..Default::default()
         })
@@ -920,7 +937,7 @@ fn orientation_planes_and_collider_variants_round_trip_through_ron_and_cook() {
     let mut plane = TileOrientations::default();
     plane.set(4, true, false, 3);
     let map = TilemapSource {
-        tileset: asset(101),
+        tileset: AssetProductRef::primary(asset(101)),
         width: 5,
         height: 1,
         tile_size: Vec2::new(8.0, 16.0),

@@ -100,6 +100,16 @@ pub const MAX_SIDE: u32 = nara_asset::image::MAX_IMPORT_DIMENSION;
 
 #[derive(Debug, thiserror::Error)]
 pub enum Import2dError {
+    #[error(
+        "unsupported 2D source format .{0}: binary Aseprite and Tiled XML import are unavailable"
+    )]
+    Unsupported(&'static str),
+    #[cfg(feature = "2d")]
+    #[error("invalid Tiled XML: {0}")]
+    Xml(#[from] quick_xml::Error),
+    #[cfg(feature = "2d")]
+    #[error("invalid base64 tile data: {0}")]
+    Base64(#[from] base64::DecodeError),
     #[error("JSON source exceeds the format byte limit")]
     SourceTooLarge,
     #[error("invalid authoring JSON: {0}")]
@@ -386,6 +396,7 @@ impl TilesetGrid {
     ) -> Result<TileSetAsset, Import2dError> {
         let layout = self.layout()?;
         Ok(TileSetAsset {
+            auto_layers: vec![],
             animations: Vec::new(),
             image,
             maps,

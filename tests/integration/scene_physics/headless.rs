@@ -23,6 +23,7 @@ const IMAGE: &str = "0193f100-2222-7000-8000-000000000033";
 
 fn tileset() -> TileSetAsset {
     TileSetAsset {
+        auto_layers: vec![],
         animations: Vec::new(),
         image: IMAGE.parse().unwrap(),
         maps: Default::default(),
@@ -39,7 +40,7 @@ fn tileset() -> TileSetAsset {
 
 fn tilemap(cells: [u16; 2]) -> TilemapSource {
     TilemapSource {
-        tileset: TILESET.parse().unwrap(),
+        tileset: nara::asset::AssetProductRef::primary(TILESET.parse().unwrap()),
         tile_size: Vec2::ONE,
         width: 2,
         height: 1,
@@ -263,7 +264,7 @@ fn fixed_step_never_uses_validation_from_before_a_source_edit() {
                 if time.tick() == 2 {
                     let mut source = sources.get_mut(entity).unwrap();
                     if edit_tileset {
-                        source.tileset = replacement;
+                        source.tileset = AssetProductRef::primary(replacement);
                         source.cells.0 = vec![0, 1];
                     } else {
                         source.cells.0 = vec![2, 1];

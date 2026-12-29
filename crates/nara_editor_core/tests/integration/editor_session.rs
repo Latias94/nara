@@ -955,7 +955,7 @@ fn saving_after_moving_a_png_and_its_sidecar_updates_the_hint_and_keeps_the_id()
     let mut sprite = SceneEntity::new(id(1), "Charge");
     sprite
         .set(&SpriteSource {
-            image: Some(image.id),
+            image: Some(nara_asset::AssetProductRef::primary(image.id)),
             ..Default::default()
         })
         .unwrap();
@@ -988,7 +988,7 @@ fn saving_after_moving_a_png_and_its_sidecar_updates_the_hint_and_keeps_the_id()
             .unwrap()
             .unwrap()
             .image,
-        Some(image.id)
+        Some(nara_asset::AssetProductRef::primary(image.id))
     );
 }
 

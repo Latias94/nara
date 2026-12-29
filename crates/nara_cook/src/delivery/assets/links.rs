@@ -25,7 +25,7 @@ use crate::delivery::check_stop;
 pub(super) struct TilemapReference {
     pub(super) owner: AssetProductRef,
     pub(super) entity: EntityUuid,
-    pub(super) tileset: AssetId,
+    pub(super) tileset: AssetProductRef,
     pub(super) largest_cell: u16,
     pub(super) terrain: Option<(TilemapSource, TilemapTerrainIntent)>,
 }
@@ -526,7 +526,7 @@ impl ProductLinks {
         }
         for map in self.tilemaps {
             check_stop(stop)?;
-            let tileset = AssetProductRef::primary(map.tileset);
+            let tileset = map.tileset;
             let asset = self
                 .tilesets
                 .get(&tileset)

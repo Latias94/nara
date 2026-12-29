@@ -95,7 +95,10 @@ impl Thumbnails {
             let binding =
                 nara_sprite_anim::effective_flipbook_binding(animator.as_ref(), spatial.as_ref())
                     .map(|(set, _)| set);
-            let mut pair = |set: Option<AssetId>, image: Option<AssetId>| {
+            let mut pair = |set: Option<AssetId>, image: Option<nara_asset::AssetProductRef>| {
+                let image = image
+                    .filter(|key| key.is_primary())
+                    .map(|key| key.source_id());
                 if let Some(set) = set
                     && let Some(path) = image.and_then(|id| ws.project.asset_hint(id))
                     && nara_editor_viewport_wgpu::assets::supports_image(path.as_str())
@@ -107,11 +110,7 @@ impl Thumbnails {
                 pair(binding, sprite.image);
             }
             if let Some(sprite) = spatial {
-                let image = sprite
-                    .image
-                    .filter(|key| key.is_primary())
-                    .map(|key| key.source_id());
-                pair(binding, image);
+                pair(binding, sprite.image);
             }
         }
         let changed = self.atlases != atlases;
@@ -631,7 +630,7 @@ fn atlas_pairing_ignores_an_inline_set_shadowed_by_a_sibling() {
     let visible: AssetId = "0193a100-1111-7000-8000-000000000012".parse().unwrap();
     let mut row = nara_scene::authoring::SceneEntity::new(id, "Card");
     row.set(&Sprite3dSource {
-        image: Some(nara_asset::AssetProductRef::primary(image)),
+        image: Some(image),
         flipbook: Some(hidden),
         flipbook_clip: Some("idle".into()),
         ..Default::default()

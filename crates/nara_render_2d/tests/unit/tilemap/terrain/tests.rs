@@ -1,7 +1,7 @@
 use super::*;
 use crate::tilemap::{
-    TileAtlasLayout, TileAutotileRule, TileDefinition, TileNeighborMatch, TileRuleCandidate,
-    TileRuleNeighbors, TileTerrain,
+    TileAtlasLayout, TileAutotileRule, TileDefinition, TileIndex, TileNeighborMatch,
+    TileRuleCandidate, TileRuleNeighbors, TileTerrain,
 };
 use nara_core::{Color, Vec2};
 
@@ -10,6 +10,7 @@ const SAND: TileTerrainId = TileTerrainId(1);
 
 fn tileset() -> TileSetAsset {
     TileSetAsset {
+        auto_layers: vec![],
         animations: Vec::new(),
         image: "0193a100-1111-7000-8000-000000000001".parse().unwrap(),
         maps: Default::default(),
@@ -18,11 +19,18 @@ fn tileset() -> TileSetAsset {
         tiles: vec![TileDefinition::default(); 2],
         terrains: ["land", "sand"]
             .map(|name| TileTerrain {
+                group_mask: Default::default(),
+                collision: Default::default(),
                 name: name.into(),
                 default_tile: TileIndex(0),
             })
             .to_vec(),
         rules: vec![TileAutotileRule {
+            layer: 0,
+            chance: 10_000,
+            symmetry: Default::default(),
+            extra_neighbors: vec![],
+            dual_corners: None,
             terrain: LAND,
             priority: 0,
             neighbors: TileRuleNeighbors {
@@ -30,6 +38,7 @@ fn tileset() -> TileSetAsset {
                 ..Default::default()
             },
             candidates: vec![TileRuleCandidate {
+                transform: Default::default(),
                 tile: TileIndex(1),
                 weight: 1,
             }],
@@ -147,4 +156,22 @@ fn synced_bundle_publishes_existing_solids_and_later_edits() {
     assert!(log.snapshot().solid((32, 32)));
     entity.get_mut::<Tilemap>().unwrap().remove_cell(coord);
     assert!(!log.snapshot().solid((32, 32)));
+}
+
+#[test]
+fn orientation_only_candidate_change_refreshes_the_cell() {
+    use crate::tilemap::{TileRotation, TileTransform};
+    let mut map = Tilemap::default();
+    let mut asset = tileset();
+    let coord = TileCoord::new(1, 1);
+    asset.rules[0].neighbors = TileRuleNeighbors::default();
+    map.set_terrain(coord, Some(LAND), &asset).unwrap();
+    map.clear_dirty_chunks();
+    asset.rules[0].candidates[0].transform = TileTransform::from_turns(true, false, 1);
+    map.refresh_terrain_tiles(&asset, 0).unwrap();
+    let expected = TileCell::new(TileIndex(1))
+        .with_flip(true, false)
+        .with_rotation(TileRotation::Ccw90);
+    assert_eq!(map.get_cell(coord), Some(&expected));
+    assert_eq!(map.dirty_chunks().count(), 1);
 }

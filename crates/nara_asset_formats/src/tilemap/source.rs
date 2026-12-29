@@ -9,9 +9,10 @@ use serde::{
 use crate::image::SamplerDescriptor;
 
 use super::{
-    MAX_TILE_RULE_CANDIDATES, MAX_TILESET_RULES, MAX_TILESET_SOURCE_BYTES, MAX_TILESET_TERRAINS,
-    MAX_TILESET_TILES, TileAtlasLayout, TileAutotileRule, TileDefinition, TileRuleCandidate,
-    TileSetAsset, TileSetAssetError, TileSetMaps, TileTerrain, validate_layout_and_count,
+    MAX_TILE_AUTO_LAYERS, MAX_TILE_RULE_CANDIDATES, MAX_TILESET_RULES, MAX_TILESET_SOURCE_BYTES,
+    MAX_TILESET_TERRAINS, MAX_TILESET_TILES, TileAtlasLayout, TileAutotileRule, TileDefinition,
+    TileRuleCandidate, TileSetAsset, TileSetAssetError, TileSetMaps, TileTerrain,
+    validate_layout_and_count,
 };
 
 #[derive(Default, Deserialize)]
@@ -39,6 +40,11 @@ struct TileSetSource {
         deserialize_with = "bounded_list::<_, _, MAX_TILESET_TERRAINS>"
     )]
     terrains: Vec<TileTerrain>,
+    #[serde(
+        default,
+        deserialize_with = "bounded_list::<_, _, MAX_TILE_AUTO_LAYERS>"
+    )]
+    auto_layers: Vec<super::TileAutoLayerDef>,
     #[serde(default, deserialize_with = "bounded_list::<_, _, MAX_TILESET_RULES>")]
     rules: Vec<TileAutotileRule>,
     #[serde(default, deserialize_with = "bounded_list::<_, _, MAX_TILESET_TILES>")]
@@ -96,6 +102,7 @@ impl TileSetAsset {
             sampler: source.sampler,
             tiles: source.tiles,
             terrains: source.terrains,
+            auto_layers: source.auto_layers,
             rules: source.rules,
         };
         super::validate_tile_animations(&asset.animations, asset.tiles.len())?;

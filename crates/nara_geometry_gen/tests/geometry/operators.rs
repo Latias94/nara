@@ -1,30 +1,20 @@
 use super::*;
 
-#[cfg(feature = "mesh2d")]
 #[test]
-fn concave_fills_preserve_area_uv_and_color() {
+fn concave_triangles_preserve_area() {
     let points: Vec<_> = (0..10)
         .map(|i| Vec2::from_angle(PI * i as f32 / 5.) * if i % 2 == 0 { 2. } else { 0.7 })
         .collect();
     let star = Profile2d::from_points(points, true).unwrap();
     for (mut p, expected) in [(elbow(), 5.), (star, 7. * (PI / 5.).sin())] {
         for _ in 0..2 {
-            let color = [0.2, 0.4, 0.7, 1.];
-            let mesh = p.to_mesh2d_filled(color).unwrap();
-            assert_eq!(mesh, p.to_mesh2d_filled(color).unwrap());
-            assert_eq!(mesh.indices().len(), 3 * (p.points().len() - 2));
-            let (lo, hi) = p.bounds();
-            for v in mesh.vertices() {
-                assert_eq!(v.color, color);
-                assert_eq!(v.uv, (v.position - lo) / (hi - lo));
-            }
-            let area = mesh
-                .indices()
-                .as_chunks::<3>()
-                .0
+            let triangles = p.triangles().unwrap();
+            assert_eq!(triangles, p.triangles().unwrap());
+            assert_eq!(triangles.len(), p.points().len() - 2);
+            let area = triangles
                 .iter()
                 .map(|tri| {
-                    let [a, b, c] = [0, 1, 2].map(|i| mesh.vertices()[tri[i] as usize].position);
+                    let [a, b, c] = [0, 1, 2].map(|i| p.points()[tri[i] as usize]);
                     let a = (b - a).perp_dot(c - a) / 2.;
                     assert!(a > 0.);
                     a
@@ -36,18 +26,17 @@ fn concave_fills_preserve_area_uv_and_color() {
         }
     }
 }
-#[cfg(feature = "mesh2d")]
 #[test]
-fn strokes_open_and_closed() {
+fn paths_preserve_closure() {
+    use nara_core::geom2d::{Path2d, PathCommand2d};
     let p = Profile2d::from_points([Vec2::ZERO, Vec2::X, Vec2::ONE], false).unwrap();
-    assert!(p.to_mesh2d_filled([1.; 4]).is_err());
-    for (p, edges) in [(p, 2), (elbow(), 6)] {
-        let mesh = p.to_mesh2d_stroke(0.1, [1.; 4]).unwrap();
-        assert_eq!(mesh.indices().len(), edges * 6);
-        assert_eq!(mesh.vertices().last().unwrap().uv.x, 1.);
-        for (i, v) in mesh.vertices().iter().enumerate() {
-            assert!(v.position.distance(p.points()[(i / 2) % p.points().len()]) <= 0.2);
-        }
+    assert!(p.triangles().is_err());
+    for p in [p, elbow()] {
+        let path = Path2d::from_polygon(p.points(), p.is_closed()).unwrap();
+        assert_eq!(
+            path.commands().last() == Some(&PathCommand2d::Close),
+            p.is_closed()
+        );
     }
 }
 #[test]

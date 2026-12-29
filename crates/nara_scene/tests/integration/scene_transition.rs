@@ -213,7 +213,7 @@ fn scene(id: u128) -> Vec<u8> {
     let mut root = SceneEntity::new(entity(21), "Sector");
     root.set(&Sector { number: id as u32 }).unwrap();
     root.set(&SpriteSource {
-        image: Some(asset(SHARED)),
+        image: Some(product(SHARED)),
         material: (id == A).then(|| asset(A_ONLY)),
         ..Default::default()
     })
@@ -847,7 +847,7 @@ fn a_loaded_prefab_indexes_hard_and_weak_edges_and_leases_only_required_products
         SceneDocument::new(DocumentId::try_from_uuid(uuid::Uuid::from_u128(PREFAB)).unwrap());
     let mut root = SceneEntity::new(entity(21), "Prefab root");
     root.set(&SpriteSource {
-        image: Some(asset(SHARED)),
+        image: Some(product(SHARED)),
         ..Default::default()
     })
     .unwrap();
@@ -1683,7 +1683,7 @@ mod prefab_requests {
             );
             let mut root = SceneEntity::new(entity(21), "Sprite");
             root.set(&SpriteSource {
-                image: Some(asset(SHARED)),
+                image: Some(product(SHARED)),
                 ..Default::default()
             })
             .unwrap();

@@ -10,7 +10,7 @@ repository.workspace = true
 [features]
 default = ["2d", "3d", "baozi-importer", "web-export"]
 ai = ["dep:krisix-cook", "dep:krisix", "dep:krisix-spatial", "dep:krisix-htn", "dep:nara_ai"]
-2d = ["delivery", "schema-2d", "dep:nara_render_2d", "nara_nav/2d", "nara_nav_bake/2d"]
+2d = ["delivery", "dep:base64", "dep:quick-xml", "dep:ruzstd", "schema-2d", "dep:nara_render_2d", "nara_nav/2d", "nara_nav_bake/2d"]
 3d = ["delivery", "schema-3d", "dep:nara_pbr_shader", "nara_pbr_shader/graph-authoring", "nara_nav/3d", "nara_nav_bake/physics-3d"]
 baozi-importer = ["3d", "dep:nara_import_baozi"]
 schema-2d = ["dep:nara_physics2d", "nara_camera_rig/schema-2d"]
@@ -19,9 +19,10 @@ source-preview = ["delivery", "nara_scene/hot-reload"]
 test-fixtures = []
 parallel-hash = ["blake3/rayon", "nara_asset_authoring/parallel-hash"]
 private-tempdir = ["dep:tempfile"]
-web-export = ["delivery", "dep:brotli", "dep:flate2", "dep:wasmparser"]
+web-export = ["delivery", "dep:brotli", "dep:wasmparser"]
 gameplay = ["delivery", "dep:nara_gameplay"]
 delivery = [
+    "dep:flate2",
     "dep:nara_animation",
     "dep:nara_dev_protocol",
     "dep:nara_narrative",
@@ -44,6 +45,9 @@ nara_video = { workspace = true, optional = true }
 blake3.workspace = true
 nara_asset_authoring.workspace = true
 brotli = { version = "9", optional = true }
+base64 = { workspace = true, optional = true }
+quick-xml = { workspace = true, optional = true }
+ruzstd = { workspace = true, optional = true }
 flate2 = { workspace = true, optional = true }
 nara_animation = { workspace = true, optional = true, features = ["cook"] }
 nara_asset = { workspace = true, features = ["heightfield-import"] }

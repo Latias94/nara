@@ -57,6 +57,7 @@ fn two_tile_app(tileset_id: AssetId, tileset: &TileSetAsset) -> (App, Handle<Til
 fn hydrated_terrain_resolves_runtime_neighbors_with_the_persisted_seed() {
     let terrain = TileTerrainId(0);
     let tileset = TileSetAsset {
+        auto_layers: vec![],
         animations: Vec::new(),
         image: "0193f100-2222-7000-8000-000000000033".parse().unwrap(),
         maps: Default::default(),
@@ -64,10 +65,17 @@ fn hydrated_terrain_resolves_runtime_neighbors_with_the_persisted_seed() {
         sampler: SamplerDescriptor::NEAREST_CLAMP,
         tiles: vec![TileDefinition::default(); 2],
         terrains: vec![TileTerrain {
+            group_mask: Default::default(),
+            collision: Default::default(),
             name: "land".into(),
             default_tile: TileIndex(0),
         }],
         rules: vec![TileAutotileRule {
+            layer: 0,
+            chance: 10_000,
+            symmetry: Default::default(),
+            extra_neighbors: vec![],
+            dual_corners: None,
             terrain,
             priority: 0,
             neighbors: TileRuleNeighbors {
@@ -76,10 +84,12 @@ fn hydrated_terrain_resolves_runtime_neighbors_with_the_persisted_seed() {
             },
             candidates: vec![
                 TileRuleCandidate {
+                    transform: Default::default(),
                     tile: TileIndex(0),
                     weight: 1,
                 },
                 TileRuleCandidate {
+                    transform: Default::default(),
                     tile: TileIndex(1),
                     weight: 1,
                 },
@@ -87,7 +97,7 @@ fn hydrated_terrain_resolves_runtime_neighbors_with_the_persisted_seed() {
         }],
     };
     let source = TilemapSource {
-        tileset: "0193f100-2222-7000-8000-000000000032".parse().unwrap(),
+        tileset: AssetProductRef::primary("0193f100-2222-7000-8000-000000000032".parse().unwrap()),
         tile_size: Vec2::ONE,
         width: 2,
         height: 1,
@@ -104,7 +114,7 @@ fn hydrated_terrain_resolves_runtime_neighbors_with_the_persisted_seed() {
     let zero = connected(0);
     let seed = (1..1024).find(|&seed| connected(seed) != zero).unwrap();
     let seeded = connected(seed);
-    let (mut app, _) = two_tile_app(source.tileset, &tileset);
+    let (mut app, _) = two_tile_app(source.tileset.source_id(), &tileset);
     let entity = app
         .world_mut()
         .unwrap()
@@ -148,6 +158,7 @@ fn tileset_reload_resolves_painted_terrain_and_source_edits_preserve_it() {
     let image_id = "0193f100-2222-7000-8000-000000000033".parse().unwrap();
     let terrain = TileTerrainId(0);
     let mut tileset = TileSetAsset {
+        auto_layers: vec![],
         animations: Vec::new(),
         image: image_id,
         maps: Default::default(),
@@ -155,14 +166,22 @@ fn tileset_reload_resolves_painted_terrain_and_source_edits_preserve_it() {
         sampler: SamplerDescriptor::NEAREST_CLAMP,
         tiles: vec![TileDefinition::default(); 2],
         terrains: vec![TileTerrain {
+            group_mask: Default::default(),
+            collision: Default::default(),
             name: "land".into(),
             default_tile: TileIndex(0),
         }],
         rules: vec![TileAutotileRule {
+            layer: 0,
+            chance: 10_000,
+            symmetry: Default::default(),
+            extra_neighbors: vec![],
+            dual_corners: None,
             terrain,
             priority: 0,
             neighbors: TileRuleNeighbors::default(),
             candidates: vec![TileRuleCandidate {
+                transform: Default::default(),
                 tile: TileIndex(0),
                 weight: 1,
             }],
@@ -186,7 +205,7 @@ fn tileset_reload_resolves_painted_terrain_and_source_edits_preserve_it() {
     let world = app.world_mut().unwrap();
     let entity = world
         .spawn(TilemapSource {
-            tileset: tileset_id,
+            tileset: AssetProductRef::primary(tileset_id),
             tile_size: Vec2::ONE,
             width: 2,
             height: 1,
@@ -272,6 +291,7 @@ fn removing_a_tilemap_source_only_removes_the_generated_instance() {
     let tileset_id = "0193f100-2222-7000-8000-000000000032".parse().unwrap();
     let image_id = "0193f100-2222-7000-8000-000000000033".parse().unwrap();
     let tileset = TileSetAsset {
+        auto_layers: vec![],
         animations: Vec::new(),
         image: image_id,
         maps: Default::default(),
@@ -313,7 +333,7 @@ fn removing_a_tilemap_source_only_removes_the_generated_instance() {
     load_asset_sync::<TileSetAsset>(world, tileset_id).unwrap();
     load_asset_sync::<ImageAsset>(world, image_id).unwrap();
     let source = TilemapSource {
-        tileset: tileset_id,
+        tileset: AssetProductRef::primary(tileset_id),
         tile_size: Vec2::ONE,
         width: 1,
         height: 1,
@@ -395,7 +415,7 @@ fn removing_a_tilemap_source_only_removes_the_generated_instance() {
 fn orientation_plane_hydrates_all_boundary_cells_and_can_be_removed() {
     use crate::tilemap::TileRotation;
     let source = TilemapSource {
-        tileset: "0193f100-2222-7000-8000-000000000032".parse().unwrap(),
+        tileset: AssetProductRef::primary("0193f100-2222-7000-8000-000000000032".parse().unwrap()),
         width: 4,
         height: 2,
         tile_size: Vec2::new(2.0, 3.0),
@@ -452,6 +472,7 @@ fn two_state_leased_hydration_handles_companion_maps_pending_failure_revisions_a
     };
 
     let tileset_v1 = TileSetAsset {
+        auto_layers: vec![],
         animations: Vec::new(),
         image: albedo_id,
         maps: TileSetMaps {
@@ -466,6 +487,7 @@ fn two_state_leased_hydration_handles_companion_maps_pending_failure_revisions_a
         rules: Vec::new(),
     };
     let tileset_v2 = TileSetAsset {
+        auto_layers: vec![],
         maps: TileSetMaps {
             normal_map: Some(normal_v2_id),
             specular_roughness_map: None,
@@ -546,7 +568,7 @@ fn two_state_leased_hydration_handles_companion_maps_pending_failure_revisions_a
 
     let entity = world
         .spawn(TilemapSource {
-            tileset: tileset_v1_id,
+            tileset: AssetProductRef::primary(tileset_v1_id),
             tile_size: Vec2::ONE,
             width: 1,
             height: 1,
@@ -694,7 +716,7 @@ fn two_state_leased_hydration_handles_companion_maps_pending_failure_revisions_a
         .unwrap()
         .get_mut::<TilemapSource>(entity)
         .unwrap()
-        .tileset = tileset_v2_id;
+        .tileset = AssetProductRef::primary(tileset_v2_id);
     app.update_with_delta(Duration::ZERO).unwrap();
     assert_eq!(
         app.world()
@@ -783,6 +805,7 @@ fn terrain_refresh_rejection_does_not_requeue_hydration_until_revision_or_grid_c
     let image_id = "0193f100-2222-7000-8000-000000000043".parse().unwrap();
     let terrain = TileTerrainId(0);
     let tileset = TileSetAsset {
+        auto_layers: vec![],
         animations: Vec::new(),
         image: image_id,
         maps: Default::default(),
@@ -790,14 +813,22 @@ fn terrain_refresh_rejection_does_not_requeue_hydration_until_revision_or_grid_c
         sampler: SamplerDescriptor::NEAREST_CLAMP,
         tiles: vec![TileDefinition::default(); 2],
         terrains: vec![TileTerrain {
+            group_mask: Default::default(),
+            collision: Default::default(),
             name: "land".into(),
             default_tile: TileIndex(0),
         }],
         rules: vec![TileAutotileRule {
+            layer: 0,
+            chance: 10_000,
+            symmetry: Default::default(),
+            extra_neighbors: vec![],
+            dual_corners: None,
             terrain,
             priority: 0,
             neighbors: TileRuleNeighbors::default(),
             candidates: vec![TileRuleCandidate {
+                transform: Default::default(),
                 tile: TileIndex(0),
                 weight: 1,
             }],
@@ -808,7 +839,7 @@ fn terrain_refresh_rejection_does_not_requeue_hydration_until_revision_or_grid_c
         .world_mut()
         .unwrap()
         .spawn(TilemapSource {
-            tileset: tileset_id,
+            tileset: AssetProductRef::primary(tileset_id),
             tile_size: Vec2::ONE,
             width: 2,
             height: 1,

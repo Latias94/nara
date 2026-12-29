@@ -505,7 +505,7 @@ mod hydration {
             size: Vec2::new(20.0, 10.0),
             tint: Color::BLACK,
             layer: 5,
-            image: Some(id(1)),
+            image: Some(AssetProductRef::primary(id(1))),
             material: Some(id(3)),
             ..Default::default()
         }
@@ -619,7 +619,7 @@ mod hydration {
             size: Vec2::splat(40.0),
             layer: 7,
             tint: Color::WHITE,
-            image: Some(id(2)),
+            image: Some(AssetProductRef::primary(id(2))),
             material: Some(id(4)),
             ..Default::default()
         };
@@ -652,7 +652,7 @@ mod hydration {
                 .unwrap()
                 .get_mut::<SpriteSource>(entity)
                 .unwrap();
-            source.image = Some(id(6));
+            source.image = Some(AssetProductRef::primary(id(6)));
             source.material = Some(id(7));
         }
         drive_until(&mut app, |world| {

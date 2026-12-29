@@ -15,6 +15,12 @@ macro_rules! render_setters {
     )+};
 }
 
+mod gi2d;
+mod sdf_shape_2d;
+mod spline_terrain_2d;
+pub use gi2d::*;
+pub use sdf_shape_2d::*;
+pub use spline_terrain_2d::*;
 mod volumes;
 pub use volumes::*;
 mod camera;
@@ -125,6 +131,9 @@ macro_rules! render_components {
             DirectionalLight2d,
             SpotLight2d,
             Lighting2d,
+            Gi2dSettings,
+            SplineTerrain2d,
+            SdfShape2d,
             LightOccluder2d,
             LightInfluence2d,
             LightReceiver2d,
@@ -255,6 +264,11 @@ pub fn register_render_data_schemas(
         ($($component:ty,)*) => {{ $(register_builtin_scene_component::<$component>(app)?;)* }};
     }
     render_components!(register);
+    nara_scene::register_scene_dependency_kinds(
+        app,
+        <SplineTerrain2d as nara_scene::components::SceneAssetLinks>::visit_asset_links,
+    )
+    .map_err(nara_scene::SceneError::from)?;
     nara_scene::register_scene_dependency_kinds(app, |settings: &ColorGradingSettings, visit| {
         for (field, product) in ["lut", "secondary_lut"]
             .into_iter()
@@ -312,7 +326,7 @@ mod catalog_tests {
     #[test]
     fn builtin_render_data_schemas_contain_exact_shared_and_2d_set_with_zero_3d_components() {
         let schemas = super::builtin_render_data_schemas().unwrap();
-        assert_eq!(schemas.len(), 41);
+        assert_eq!(schemas.len(), 44);
         for schema in &schemas {
             let id = schema.id().as_str();
             assert!(
@@ -367,6 +381,9 @@ mod tests {
 
         let schemas = super::builtin_render_data_schemas().unwrap();
         for schema in [
+            super::Gi2dSettings::type_schema().unwrap(),
+            super::SdfShape2d::type_schema().unwrap(),
+            super::SplineTerrain2d::type_schema().unwrap(),
             super::HdrSettings::type_schema().unwrap(),
             super::SharpenSettings::type_schema().unwrap(),
             super::BloomSettings::type_schema().unwrap(),

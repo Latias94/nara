@@ -451,7 +451,7 @@ fn wave7_tileset_rules_mesh2d_nav2d_and_timeline_cook_and_pack_end_to_end() {
     let tileset_bytes = archive
         .read_kind(TILESET_ID.parse().unwrap(), NpakEntryKind::TileSet)
         .unwrap();
-    assert_eq!(&tileset_bytes[..6], b"NTLS\x01\x00");
+    assert_eq!(&tileset_bytes[..6], b"NTLS\x02\x00");
 
     let nav_bytes = archive
         .read_kind(NAV2D_ID.parse().unwrap(), NpakEntryKind::NavMesh2d)
@@ -505,7 +505,7 @@ fn wave7_tileset_rules_mesh2d_nav2d_and_timeline_cook_and_pack_end_to_end() {
     assert_eq!(tileset.rules.len(), 1);
     assert_eq!(
         tileset.resolve_rule_tile(TileTerrainId(0), [None; 8], 0),
-        Some(TileIndex(1))
+        Some(TileIndex(1).into())
     );
 
     let nav = world
@@ -617,7 +617,7 @@ fn tilemap_terrain_intent_cooks_validates_and_matches_editor_preview_bit_for_bit
     ];
     let intent = TilemapTerrainIntent::from_terrains(42_019, &terrains);
     let mut map = TilemapSource {
-        tileset: TILESET_ID.parse().unwrap(),
+        tileset: AssetProductRef::primary(TILESET_ID.parse().unwrap()),
         tile_size: Vec2::splat(16.0),
         width: 4,
         height: 3,

@@ -174,7 +174,7 @@ impl Workspace {
             if let Some(asset) = image {
                 entity.set(&SpriteSource {
                     size: Vec2::splat(32.0),
-                    image: Some(asset.id),
+                    image: Some(nara_asset::AssetProductRef::primary(asset.id)),
                     ..Default::default()
                 })?;
                 commands.push(EditorCommand::DeclareAsset(asset));

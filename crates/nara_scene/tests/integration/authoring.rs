@@ -424,7 +424,10 @@ fn asset_aliases_decode_to_stable_ids_and_prefab_edits_are_flat() {
     let image_id = IMAGE.parse::<AssetId>().unwrap();
     let entity = &document.entities[0];
     let sprite = entity.typed::<SpriteSource>().unwrap().unwrap();
-    assert_eq!(sprite.image, Some(image_id));
+    assert_eq!(
+        sprite.image,
+        Some(nara_asset::AssetProductRef::primary(image_id))
+    );
     assert_eq!(
         entity.components[&ComponentTypeId::new(SpriteSource::COMPONENT_ID)]
             .value()

@@ -25,6 +25,7 @@ fn room() -> NavBake2dInput {
 fn tilemap_and_polygon_obstacles_bake_in_the_same_xy_space() {
     let image = "0193a100-1111-7000-8000-000000000001".parse().unwrap();
     let tileset = TileSetAsset {
+        auto_layers: vec![],
         animations: Vec::new(),
         image,
         maps: Default::default(),
@@ -45,7 +46,7 @@ fn tilemap_and_polygon_obstacles_bake_in_the_same_xy_space() {
         rules: Vec::new(),
     };
     let tilemap = TilemapSource {
-        tileset: image,
+        tileset: nara_asset::AssetProductRef::primary(image),
         tile_size: Vec2::new(2.0, 3.0),
         width: 4,
         height: 3,
