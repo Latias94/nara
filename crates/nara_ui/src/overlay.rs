@@ -1,8 +1,7 @@
 use std::{
-    cell::RefCell,
     cmp::Ordering,
     collections::{BTreeMap, BTreeSet, HashMap, hash_map::Entry},
-    rc::Rc,
+    sync::Arc,
 };
 
 use fret_core::layout::{Edges, ViewportMetrics};
@@ -54,7 +53,7 @@ impl PanelOrder {
 }
 
 pub(crate) struct FretOverlay {
-    surfaces: Rc<RefCell<BTreeMap<UiId, Surface>>>,
+    surfaces: Arc<crate::surface::SurfaceStore>,
     kind: OverlayKind,
     gpu: HashMap<UiId, SurfaceGpu>,
     windows: BTreeSet<WindowId>,
@@ -169,7 +168,7 @@ impl BackdropFallback {
 impl FretOverlay {
     pub(crate) fn new(ui: &Ui, kind: OverlayKind) -> Self {
         Self {
-            surfaces: Rc::clone(&ui.surfaces),
+            surfaces: Arc::clone(&ui.surfaces),
             kind,
             gpu: HashMap::new(),
             windows: BTreeSet::new(),
@@ -190,6 +189,16 @@ impl Ui {
     }
 }
 impl RenderPass for FretOverlay {
+    #[cfg(not(target_family = "wasm"))]
+    fn pipelined_transfer(
+        &self,
+    ) -> Option<nara_render_core::gpu::post_process::RenderPassTransfer> {
+        Some(|pass| {
+            let pass: Box<dyn std::any::Any> = pass;
+            pass.downcast::<Self>().expect("registered pass type")
+        })
+    }
+
     fn frame_image_reads(
         &self,
         _: &World,

@@ -1,4 +1,8 @@
 mod record;
+pub use submit::ExtractedPipelinedFrame;
+#[cfg(not(target_family = "wasm"))]
+pub type ThreadPasses = Box<dyn FnOnce() -> RenderPassRegistry + Send>;
+
 mod submit;
 mod validate;
 
@@ -132,8 +136,8 @@ type PrewarmSlice<'a, 'b> = (
 type SelectedImages<'a> = Option<&'a HashSet<Handle<RenderImage2d>>>;
 
 /// Result of a deferred-acquire frame submission driven by a presentation host.
-pub struct DesktopSubmission<F> {
-    pub output: Option<Result<RenderFrameOutput, WgpuRenderError>>,
+pub struct DesktopSubmission<F, T = RenderFrameOutput> {
+    pub output: Option<Result<T, WgpuRenderError>>,
     pub acquired: Vec<(WindowId, Extent2d, F)>,
     pub prewarm: Option<crate::gpu::PsoPrewarmReport>,
 }
@@ -146,6 +150,8 @@ pub struct RenderInput {
     packet: RenderFramePacket,
     clear: Color,
     cameras: Vec<CameraPostProcess>,
+    routes: Vec<crate::ViewPipelineId>,
+    scoped: HashMap<crate::ViewPipelineId, RenderFramePacket>,
 }
 
 // Capture and window attachments follow the same dense packet order. Keep the first
@@ -205,6 +211,8 @@ impl RenderInput {
         Self {
             #[cfg(feature = "gpu-resource-stats")]
             frame_key: record::capture_key(world, &packet),
+            routes: Vec::new(),
+            scoped: HashMap::new(),
             packet,
             clear,
             cameras,
@@ -427,7 +435,7 @@ type MaterialStatsProvider =
     fn(&dyn std::any::Any, RenderTarget, crate::RenderViewId) -> Option<MaterialSubmissionStats>;
 
 /// Executes ordered scene views, compositing, and overlays into window or image targets.
-pub struct Renderer {
+pub struct Renderer<P = RenderPassRegistry> {
     #[cfg(feature = "gpu-resource-stats")]
     material_provider: Option<MaterialStatsProvider>,
     #[cfg(feature = "gpu-resource-stats")]
@@ -455,7 +463,55 @@ pub struct Renderer {
     canvas: CanvasPipelines,
     post_process: SceneComposite,
     plans: validate::FramePlanCache<FramePlan>,
-    passes: RenderPassRegistry,
+    passes: P,
+}
+
+#[cfg(not(target_family = "wasm"))]
+impl<P> Renderer<P> {
+    fn map_passes<Q>(self, convert: impl FnOnce(P) -> Q) -> Renderer<Q> {
+        Renderer {
+            #[cfg(feature = "gpu-resource-stats")]
+            material_provider: self.material_provider,
+            #[cfg(feature = "gpu-resource-stats")]
+            mesh_view: self.mesh_view,
+            #[cfg(feature = "gpu-resource-stats")]
+            material_submission: self.material_submission,
+            #[cfg(feature = "gpu-resource-stats")]
+            threading_status: self.threading_status,
+            #[cfg(feature = "gpu-resource-stats")]
+            telemetry_owner: self.telemetry_owner,
+            #[cfg(feature = "timestamp-support")]
+            timestamp_policy: self.timestamp_policy,
+            context: self.context,
+            native_work: self.native_work,
+            #[cfg(feature = "timestamp-support")]
+            timing: self.timing,
+            #[cfg(all(feature = "timestamp-support", feature = "gpu-resource-stats"))]
+            timing_error: self.timing_error,
+            #[cfg(feature = "timestamp-support")]
+            counters: self.counters,
+            error_cursor: self.error_cursor,
+            resources: self.resources,
+            memory_budget: self.memory_budget,
+            surface_pixels: self.surface_pixels,
+            canvas: self.canvas,
+            post_process: self.post_process,
+            plans: self.plans,
+            passes: convert(self.passes),
+        }
+    }
+}
+#[cfg(not(target_family = "wasm"))]
+impl Renderer<ThreadPasses> {
+    pub fn unpack(self) -> Renderer {
+        self.map_passes(|passes| passes())
+    }
+}
+#[cfg(not(target_family = "wasm"))]
+impl Renderer {
+    pub fn into_thread_renderer(self) -> Renderer<ThreadPasses> {
+        self.map_passes(RenderPassRegistry::into_thread_passes)
+    }
 }
 
 impl Renderer {
@@ -464,9 +520,21 @@ impl Renderer {
     pub const GPU_COUNTER_COUNT: usize = timing::GPU_COUNTER_COUNT;
 
     pub fn new(context: GpuContext) -> Self {
+        Self::initialize(context, true)
+    }
+
+    /// Moves warmed caches and passes to the worker. The vacant host slot retains
+    /// the device identity without allocating a second set of GPU timing resources.
+    #[cfg(not(target_family = "wasm"))]
+    pub fn take_for_handoff(&mut self) -> Self {
+        let vacant = Self::initialize(self.context.clone(), false);
+        std::mem::replace(self, vacant)
+    }
+
+    fn initialize(context: GpuContext, _active: bool) -> Self {
         let resources = GpuFrameResources::new(&context);
         #[cfg(feature = "timestamp-support")]
-        let timestamp_policy = super::device::timestamp_policy_enabled();
+        let timestamp_policy = _active && super::device::timestamp_policy_enabled();
         #[cfg(feature = "timestamp-support")]
         let timing = super::GpuTimestampProfiler::try_new(&context, timestamp_policy);
         #[cfg(feature = "gpu-resource-stats")]
@@ -477,7 +545,11 @@ impl Renderer {
             #[cfg(feature = "timestamp-support")]
             timestamp_policy,
             #[cfg(feature = "gpu-resource-stats")]
-            telemetry_owner: NEXT_OWNER.fetch_add(1, Ordering::Relaxed),
+            telemetry_owner: if _active {
+                NEXT_OWNER.fetch_add(1, Ordering::Relaxed)
+            } else {
+                0
+            },
             #[cfg(feature = "timestamp-support")]
             timing: timing.ok(),
             #[cfg(feature = "timestamp-support")]
@@ -1215,6 +1287,74 @@ impl Renderer {
     where
         F: SurfaceFrameTarget,
     {
+        let prepared = self.prepare_desktop(
+            world,
+            frame,
+            windows,
+            images,
+            prewarm_budget,
+            |owner, needed| acquire(&owner, needed),
+        )?;
+        let output = prepared
+            .output
+            .map(|job| job.and_then(|job| self.run_prepared(job, world)));
+        if let Some(Ok(output)) = &output {
+            self.finish_submission(world, output);
+        }
+        Ok(DesktopSubmission {
+            output,
+            acquired: prepared.acquired,
+            prewarm: prepared.prewarm,
+        })
+    }
+
+    #[cfg(not(target_family = "wasm"))]
+    pub fn extract_desktop_frame<F, E>(
+        &mut self,
+        world: &World,
+        frame: &RenderFrame,
+        windows: &[(WindowId, Extent2d, wgpu::TextureFormat)],
+        images: &HashSet<Handle<RenderImage2d>>,
+        prewarm_budget: Option<PrewarmBudget<'_>>,
+        acquire: impl FnOnce(&[WindowId]) -> Result<Vec<(WindowId, Extent2d, F)>, E>,
+    ) -> Result<DesktopSubmission<F, ExtractedPipelinedFrame>, E>
+    where
+        F: SurfaceFrameTarget,
+    {
+        let mut prepared = self.prepare_desktop(
+            world,
+            frame,
+            windows,
+            images,
+            prewarm_budget,
+            |owner, needed| {
+                drop(owner);
+                acquire(needed)
+            },
+        )?;
+        if let Some(Ok(job)) = &prepared.output
+            && let Err(error) = self.freeze_passes(world, job)
+        {
+            prepared.output = Some(Err(error));
+        }
+        Ok(prepared)
+    }
+
+    fn prepare_desktop<F, E>(
+        &mut self,
+        world: &World,
+        frame: &RenderFrame,
+        windows: &[(WindowId, Extent2d, wgpu::TextureFormat)],
+        images: &HashSet<Handle<RenderImage2d>>,
+        prewarm_budget: Option<PrewarmBudget<'_>>,
+        acquire: impl FnOnce(
+            super::work::GpuBoundary<'_>,
+            &[WindowId],
+        ) -> Result<Vec<(WindowId, Extent2d, F)>, E>,
+    ) -> Result<DesktopSubmission<F, ExtractedPipelinedFrame>, E>
+    where
+        F: SurfaceFrameTarget,
+    {
         let inputs = RenderInput::capture_batch(world, frame);
         let mut jobs = Vec::with_capacity(inputs.len());
         let slots = window_slots(frame, windows, |entry| entry.0);
@@ -1238,7 +1378,7 @@ impl Renderer {
             jobs.push((input, target));
         }
         let mut prewarm = None;
-        let (output, acquired) = self.submit_with_acquire(
+        let (output, acquired) = self.prepare_with_acquire(
             world,
             &jobs,
             Some(frame),
@@ -1358,3 +1498,21 @@ fn profile_rejects_stale_cpu_reports_and_preserves_unavailable_gpu_status() {
 #[cfg(all(test, not(target_family = "wasm")))]
 #[path = "../../tests/unit/gpu/renderer.rs"]
 mod tests;
+
+/// Native GPU jobs move between the host and its recording thread.
+#[cfg(not(target_family = "wasm"))]
+pub trait MaybeSend: Send {}
+#[cfg(target_family = "wasm")]
+pub trait MaybeSend {}
+#[cfg(not(target_family = "wasm"))]
+impl<T: Send + ?Sized> MaybeSend for T {}
+#[cfg(target_family = "wasm")]
+impl<T: ?Sized> MaybeSend for T {}
+
+#[cfg(all(test, not(target_family = "wasm")))]
+#[test]
+fn renderer_is_send() {
+    fn assert_renderer_send<T: Send>() {}
+    assert_renderer_send::<Renderer<ThreadPasses>>();
+    assert_renderer_send::<ExtractedPipelinedFrame>();
+}

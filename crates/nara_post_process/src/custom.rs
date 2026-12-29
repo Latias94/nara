@@ -302,7 +302,8 @@ pub struct MaterialPass {
     programs: RefCell<HashMap<ProgramKey, CustomState>>,
     errors: RefCell<Vec<PostProcessShaderDiagnostic>>,
     last_inputs: Cell<PostProcessSceneInputs>,
-    prepared: Option<ProgramKey>,
+    // Planning can freeze multiple cameras and multiple entries of the same stack.
+    prepared: HashMap<(RenderTarget, RenderViewId, usize), (ProgramKey, Vec<u8>)>,
     bytes: Vec<u8>,
     // Only reflected, mutable parameters need a per-invocation fallback during a layout edit.
     last_uniform: HashMap<ProgramKey, Vec<u8>>,
@@ -327,7 +328,7 @@ impl MaterialPass {
             programs: RefCell::default(),
             errors: RefCell::default(),
             last_inputs: Cell::default(),
-            prepared: None,
+            prepared: HashMap::new(),
             bytes: Vec::new(),
             last_uniform: HashMap::new(),
             frame: 0,
@@ -536,6 +537,16 @@ impl MaterialPass {
 }
 
 impl PostProcessPass for MaterialPass {
+    #[cfg(not(target_family = "wasm"))]
+    fn pipelined_transfer(
+        &self,
+    ) -> Option<nara_render_core::gpu::post_process::PostProcessPassTransfer> {
+        Some(|pass| {
+            let pass: Box<dyn std::any::Any> = pass;
+            pass.downcast::<Self>().expect("registered pass type")
+        })
+    }
+
     fn view_scope(&self, world: &World, frame: &RenderFramePacket) -> PostProcessViewScope {
         let mut programs = self.programs.borrow_mut();
         PostProcessViewScope::Views(
@@ -642,6 +653,7 @@ impl PostProcessPass for MaterialPass {
     }
 
     fn begin_planning(&mut self) {
+        self.prepared.clear();
         self.errors.get_mut().clear();
         self.frame = self.frame.saturating_add(1);
         let programs = self.programs.get_mut();
@@ -659,10 +671,9 @@ impl PostProcessPass for MaterialPass {
     fn prepare_view(
         &mut self,
         world: &World,
-        _: &RenderFramePacket,
+        frame: &RenderFramePacket,
         invocation: PostProcessInvocation<'_>,
     ) {
-        self.prepared = None;
         self.bytes.clear();
         let Some(view) = invocation.view else {
             return;
@@ -698,7 +709,10 @@ impl PostProcessPass for MaterialPass {
         } else if let Some(saved) = self.last_uniform.get(&key) {
             self.bytes.extend_from_slice(saved);
         }
-        self.prepared = Some(key);
+        self.prepared.insert(
+            (frame.logical_target(), view.id, invocation.index),
+            (key, std::mem::take(&mut self.bytes)),
+        );
     }
 
     fn record(
@@ -706,9 +720,24 @@ impl PostProcessPass for MaterialPass {
         context: &mut RenderPassContext<'_>,
         pass: GraphPass<'_>,
     ) -> Result<(), WgpuRenderError> {
-        let Some(key) = self.prepared else {
+        self.record_invocation(context, pass, 0)
+    }
+    fn record_invocation(
+        &mut self,
+        context: &mut RenderPassContext<'_>,
+        pass: GraphPass<'_>,
+        invocation: usize,
+    ) -> Result<(), WgpuRenderError> {
+        let Some(view) = context.active_view_id() else {
             return Ok(());
         };
+        let Some((key, bytes)) =
+            self.prepared
+                .remove(&(context.frame.logical_target(), view, invocation))
+        else {
+            return Ok(());
+        };
+        self.bytes = bytes;
         let state = self
             .programs
             .get_mut()
@@ -752,7 +781,7 @@ impl PostProcessPass for MaterialPass {
         self.programs.get_mut().clear();
         self.errors.get_mut().clear();
         self.last_uniform.clear();
-        self.prepared = None;
+        self.prepared.clear();
     }
 }
 
@@ -1032,7 +1061,16 @@ impl CustomGpu {
             });
             self.validation = Some(Candidate {
                 key,
+                #[cfg(target_family = "wasm")]
                 state,
+                #[cfg(not(target_family = "wasm"))]
+                state: match state {
+                    PipelineValidation::Ready(result) => NativeCandidate::Ready(result),
+                    PipelineValidation::Compiling { job, last_poll } => {
+                        NativeCandidate::Compiling(job, last_poll)
+                    }
+                    PipelineValidation::Pending(..) => unreachable!("browser validation on native"),
+                },
                 #[cfg(target_family = "wasm")]
                 redraw: Default::default(),
             });
@@ -1103,9 +1141,44 @@ impl CustomGpu {
     }
 }
 
+type CompiledEffect = (wgpu::RenderPipeline, Option<wgpu::ShaderModule>);
+
+// A browser error scope is thread-local. Native jobs only retain the compilation ticket.
+#[cfg(not(target_family = "wasm"))]
+enum NativeCandidate {
+    Ready(Result<CompiledEffect, WgpuRenderError>),
+    Compiling(
+        nara_render_core::shader::NativePipelineJob<CompiledEffect>,
+        u64,
+    ),
+}
+#[cfg(not(target_family = "wasm"))]
+impl NativeCandidate {
+    fn poll(
+        &mut self,
+        frame: u64,
+        redraw: Option<&std::task::Waker>,
+    ) -> std::task::Poll<Result<&CompiledEffect, &WgpuRenderError>> {
+        if let Self::Compiling(job, last) = self {
+            if *last == frame {
+                job.set_waker(redraw);
+                return std::task::Poll::Pending;
+            }
+            *last = frame;
+            *self = Self::Ready(std::task::ready!(job.poll(redraw)));
+        }
+        match self {
+            Self::Ready(result) => std::task::Poll::Ready(result.as_ref()),
+            _ => std::task::Poll::Pending,
+        }
+    }
+}
 struct Candidate {
     key: PipelineKey,
-    state: PipelineValidation<(wgpu::RenderPipeline, Option<wgpu::ShaderModule>)>,
+    #[cfg(not(target_family = "wasm"))]
+    state: NativeCandidate,
+    #[cfg(target_family = "wasm")]
+    state: PipelineValidation<CompiledEffect>,
     #[cfg(target_family = "wasm")]
     redraw: ValidationRedraw,
 }

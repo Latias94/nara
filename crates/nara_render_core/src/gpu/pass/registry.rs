@@ -12,9 +12,8 @@ use crate::{
     ExtractedView, RenderFramePacket, RenderFrameTarget, RenderImage2d, RenderImageRegistration,
     RenderPresentationStamp, ViewDimension, ViewPipelineId,
     gpu::{
-        GpuContext, GraphPass, PostProcessPass, PostProcessStage, SubmissionGraph,
-        SubmissionPassContext, TextureLease, ViewPassResources, ViewStepId, WgpuImageOutput,
-        WgpuRenderError,
+        GpuContext, PostProcessPass, PostProcessStage, SubmissionGraph, SubmissionPassContext,
+        TextureLease, ViewPassResources, ViewStepId, WgpuImageOutput, WgpuRenderError,
         submission::{SubmissionDeclaration, SubmissionPlan},
     },
     graph::{GraphError, PassId},
@@ -86,6 +85,8 @@ pub struct RenderPassRegistry {
         HashMap<Handle<RenderImage2d>, crate::gpu::producer::ProducerEntry>,
     overlays: Vec<(PassId, Box<dyn RenderPass>)>,
     views: Vec<(ViewPipelineId, Box<dyn RenderViewPass>)>,
+    #[cfg(not(target_family = "wasm"))]
+    view_transfers: HashMap<ViewPipelineId, crate::gpu::post_process::RenderViewPassTransfer>,
     view_overlays: Vec<(ViewDimension, PassId, Box<dyn RenderPass>)>,
     post_process: Vec<RegisteredEffect>,
     windows: HashMap<WindowId, VecDeque<WindowPresentation>>,
@@ -143,12 +144,31 @@ impl RenderPassRegistry {
         Ok(())
     }
 
+    /// Opt an already registered, Send view renderer into background recording.
+    /// Its extraction must capture all per-target inputs before recording begins.
+    #[cfg(not(target_family = "wasm"))]
+    pub fn enable_pipelined_view_pass<P: RenderViewPass + Send>(
+        &mut self,
+        pipeline: ViewPipelineId,
+    ) -> Result<(), WgpuRenderError> {
+        if self.view_pass_mut::<P>(pipeline).is_none() {
+            return Err(WgpuRenderError::InvalidTarget("view pass type mismatch"));
+        }
+        self.view_transfers.insert(pipeline, |pass| {
+            let pass: Box<dyn Any> = pass;
+            pass.downcast::<P>().expect("registered view pass type")
+        });
+        Ok(())
+    }
+
     /// Removes the renderer registered for `pipeline`.
     pub fn remove_view_pass(
         &mut self,
         pipeline: ViewPipelineId,
     ) -> Option<Box<dyn RenderViewPass>> {
         let index = self.views.iter().position(|(id, _)| *id == pipeline)?;
+        #[cfg(not(target_family = "wasm"))]
+        self.view_transfers.remove(&pipeline);
         let (_, mut pass) = self.views.remove(index);
         pass.on_removed();
         Some(pass)
@@ -310,29 +330,125 @@ impl RenderPassRegistry {
         })
     }
 
-    pub(in crate::gpu) fn record_post_process(
-        &mut self,
-        index: usize,
-        invocation: usize,
-        world: &World,
-        context: &mut RenderPassContext<'_>,
-        bindings: GraphPass<'_>,
-    ) -> Result<(), WgpuRenderError> {
-        let entry = self
+    pub(in crate::gpu) fn effect_mut(&mut self, index: usize) -> &mut dyn PostProcessPass {
+        self.post_process[index].pass.as_mut()
+    }
+
+    #[cfg(target_family = "wasm")]
+    pub fn supports_pipelined_execution(&self) -> bool {
+        false
+    }
+
+    #[cfg(not(target_family = "wasm"))]
+    pub fn supports_pipelined_execution(&self) -> bool {
+        self.producers.values().all(|entry| {
+            entry.producer.supports_pipelined_execution()
+                && entry.producer.pipelined_transfer().is_some()
+        }) && self
+            .overlays
+            .iter()
+            .all(|(_, p)| p.supports_pipelined_execution() && p.pipelined_transfer().is_some())
+            && self.view_overlays.iter().all(|(_, _, p)| {
+                p.supports_pipelined_execution() && p.pipelined_transfer().is_some()
+            })
+            && self.views.iter().all(|(id, p)| {
+                if self.view_transfers.contains_key(id) {
+                    return true;
+                }
+                p.supports_pipelined_execution() && p.pipelined_transfer().is_some()
+            })
+            && self.post_process.iter().all(|p| {
+                p.pass.supports_pipelined_execution() && p.pass.pipelined_transfer().is_some()
+            })
+    }
+
+    #[cfg(not(target_family = "wasm"))]
+    pub(in crate::gpu) fn into_thread_passes(self) -> crate::gpu::renderer::ThreadPasses {
+        assert!(self.supports_pipelined_execution());
+        let producers = self
+            .producers
+            .into_iter()
+            .map(|(id, entry)| {
+                let transfer = entry
+                    .producer
+                    .pipelined_transfer()
+                    .expect("opted-in producer");
+                (id, transfer(entry.producer), entry.state)
+            })
+            .collect::<Vec<_>>();
+        let overlays = self
+            .overlays
+            .into_iter()
+            .map(|(id, p)| (id, p.pipelined_transfer().expect("opted-in overlay")(p)))
+            .collect::<Vec<_>>();
+        let views = self
+            .views
+            .into_iter()
+            .map(|(id, p)| {
+                (
+                    id,
+                    match self.view_transfers.get(&id) {
+                        Some(transfer) => transfer(p),
+                        None => p.pipelined_transfer().expect("opted-in view")(p),
+                    },
+                )
+            })
+            .collect::<Vec<_>>();
+        let view_overlays = self
+            .view_overlays
+            .into_iter()
+            .map(|(d, id, p)| {
+                (
+                    d,
+                    id,
+                    p.pipelined_transfer().expect("opted-in view overlay")(p),
+                )
+            })
+            .collect::<Vec<_>>();
+        let effects = self
             .post_process
-            .get_mut(index)
-            .ok_or(WgpuRenderError::InvalidTarget(
-                "unregistered post-process pass in the frame plan",
-            ))?;
-        entry.pass.prepare_view(
-            world,
-            context.frame,
-            crate::gpu::PostProcessInvocation {
-                view: context.active_view(),
-                index: invocation,
-            },
-        );
-        entry.pass.record(context, bindings)
+            .into_iter()
+            .map(|p| {
+                (
+                    p.id,
+                    p.pipeline,
+                    p.stage,
+                    p.pass.pipelined_transfer().expect("opted-in effect")(p.pass),
+                )
+            })
+            .collect::<Vec<_>>();
+        Box::new(move || Self {
+            producers: producers
+                .into_iter()
+                .map(|(id, producer, state)| {
+                    (id, crate::gpu::producer::ProducerEntry { producer, state })
+                })
+                .collect(),
+            view_transfers: self.view_transfers,
+            windows: self.windows,
+            image_outputs: self.image_outputs,
+            overlays: overlays
+                .into_iter()
+                .map(|(id, p)| (id, p as Box<dyn RenderPass>))
+                .collect(),
+            views: views
+                .into_iter()
+                .map(|(id, p)| (id, p as Box<dyn RenderViewPass>))
+                .collect(),
+            view_overlays: view_overlays
+                .into_iter()
+                .map(|(d, id, p)| (d, id, p as Box<dyn RenderPass>))
+                .collect(),
+            post_process: effects
+                .into_iter()
+                .map(|(id, pipeline, stage, pass)| RegisteredEffect {
+                    id,
+                    pipeline,
+                    stage,
+                    pass,
+                })
+                .collect(),
+        })
     }
 
     pub fn register_overlay(
@@ -500,13 +616,13 @@ impl RenderPassRegistry {
         }
     }
 
-    pub(in crate::gpu) fn begin_view_target(&mut self, world: &World, frame: &RenderFramePacket) {
+    pub(in crate::gpu) fn begin_view_target(
+        &mut self,
+        routes: &[ViewPipelineId],
+        frame: &RenderFramePacket,
+    ) {
         for (pipeline, pass) in &mut self.views {
-            if frame
-                .views()
-                .iter()
-                .any(|view| view.pipeline(world) == *pipeline)
-            {
+            if routes.contains(pipeline) {
                 pass.begin_target(frame.target());
             }
         }
@@ -667,6 +783,8 @@ impl RenderPassRegistry {
             return Err(WgpuRenderError::InvalidTarget("duplicate image producer"));
         }
         self.producers.extend(pending.producers.drain());
+        #[cfg(not(target_family = "wasm"))]
+        self.view_transfers.extend(pending.view_transfers.drain());
         self.views.append(&mut pending.views);
         self.overlays.append(&mut pending.overlays);
         self.view_overlays.append(&mut pending.view_overlays);
