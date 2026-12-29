@@ -1,8 +1,25 @@
-//! Adapter observations, CPU-only descriptors, and evidence-first launch gates
+//! Adapter and device capabilities, validated descriptors, and evidence-first launch gates
 //! for optional acceleration structures.
 use std::fmt;
 
-use super::{GpuContext, GpuDeviceRequirements};
+use super::{GpuContext, GpuDeviceRequirements, GpuFeatureTier};
+
+const QUERY: wgpu::Features = wgpu::Features::EXPERIMENTAL_RAY_QUERY;
+
+fn native_backend(backend: wgpu::Backend) -> bool {
+    matches!(
+        backend,
+        wgpu::Backend::Vulkan | wgpu::Backend::Metal | wgpu::Backend::Dx12
+    )
+}
+
+fn usable_limits(limits: &wgpu::Limits) -> bool {
+    limits.max_blas_geometry_count > 0
+        && limits.max_blas_primitive_count > 0
+        && limits.max_tlas_instance_count > 0
+        && limits.max_acceleration_structures_per_shader_stage > 0
+        && limits.max_buffers_and_acceleration_structures_per_shader_stage > 0
+}
 
 #[derive(Debug, Default, Clone, Copy, PartialEq, Eq)]
 pub struct RayTracingCapabilities {
@@ -20,16 +37,10 @@ impl RayTracingCapabilities {
         features: wgpu::Features,
         limits: &wgpu::Limits,
     ) -> Self {
-        if !matches!(
-            backend,
-            wgpu::Backend::Vulkan | wgpu::Backend::Metal | wgpu::Backend::Dx12
-        ) || !features.contains(wgpu::Features::EXPERIMENTAL_RAY_QUERY)
-        {
+        if !native_backend(backend) || !features.contains(QUERY) {
             return Self::default();
         }
-        let supported = limits.max_blas_geometry_count > 0
-            && limits.max_tlas_instance_count > 0
-            && limits.max_blas_primitive_count > 0;
+        let supported = usable_limits(limits);
         Self {
             supported,
             ray_query: supported,
@@ -40,18 +51,165 @@ impl RayTracingCapabilities {
         }
     }
 
-    /// Returns `true` when device creation keeps experimental ray-tracing features disabled.
+    /// Whether the caller requested neither optional nor mandatory experimental RT features.
     #[must_use]
     pub fn experimental_features_disabled(requirements: &GpuDeviceRequirements) -> bool {
-        !requirements.required_features.intersects(
-            wgpu::Features::EXPERIMENTAL_RAY_QUERY
-                | wgpu::Features::EXPERIMENTAL_RAY_TRACING_PIPELINES,
-        )
+        !requirements.experimental_ray_query
+            && !requirements.required_features.intersects(
+                wgpu::Features::EXPERIMENTAL_RAY_QUERY
+                    | wgpu::Features::EXPERIMENTAL_RAY_TRACING_PIPELINES,
+            )
+    }
+}
+
+#[cfg(not(target_family = "wasm"))]
+impl GpuDeviceRequirements {
+    pub(super) fn negotiate_ray_query(
+        &mut self,
+        backend: wgpu::Backend,
+        features: wgpu::Features,
+        available: &wgpu::Limits,
+    ) -> wgpu::ExperimentalFeatures {
+        // A mandatory feature supplied manually still goes through wgpu's strict checks.
+        // The query opt-in must never unlock any other experimental feature.
+        if !self.experimental_ray_query
+            || self.max_feature_tier == Some(GpuFeatureTier::DownlevelNoCompute)
+            || self
+                .required_features
+                .intersects(wgpu::Features::all_experimental_mask() - QUERY)
+            || !RayTracingCapabilities::from_adapter(backend, features, available).ray_query
+        {
+            return wgpu::ExperimentalFeatures::disabled();
+        }
+        self.required_features.insert(QUERY);
+        let limits = &mut self.required_limits;
+        let promote = |requested: u32, cap: u32, supported: u32| requested.max(cap).min(supported);
+        limits.max_blas_geometry_count = promote(
+            limits.max_blas_geometry_count,
+            65_536,
+            available.max_blas_geometry_count,
+        );
+        limits.max_blas_primitive_count = promote(
+            limits.max_blas_primitive_count,
+            1_048_576,
+            available.max_blas_primitive_count,
+        );
+        limits.max_tlas_instance_count = promote(
+            limits.max_tlas_instance_count,
+            65_536,
+            available.max_tlas_instance_count,
+        );
+        // Metal shares its slots between buffers and acceleration structures.
+        let combined = available.max_buffers_and_acceleration_structures_per_shader_stage;
+        limits.max_acceleration_structures_per_shader_stage = promote(
+            limits.max_acceleration_structures_per_shader_stage,
+            16,
+            available
+                .max_acceleration_structures_per_shader_stage
+                .min(combined),
+        );
+        let slots = limits
+            .max_uniform_buffers_per_shader_stage
+            .saturating_add(limits.max_storage_buffers_per_shader_stage)
+            .saturating_add(limits.max_vertex_buffers)
+            .saturating_add(limits.max_acceleration_structures_per_shader_stage);
+        limits.max_buffers_and_acceleration_structures_per_shader_stage = promote(
+            limits.max_buffers_and_acceleration_structures_per_shader_stage,
+            slots,
+            combined,
+        );
+        // SAFETY: Only inline queries were opted into above. We acknowledge the risk of
+        // wgpu experimental API bugs (including UB) and will report such bugs upstream.
+        unsafe { wgpu::ExperimentalFeatures::enabled() }
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum RayTracingFallbackReason {
+    UnsupportedBackend,
+    UnsupportedAdapterFeature,
+    ZeroAccelerationStructureLimits,
+    NotRequestedOnDevice,
+    DisabledByDownlevelCap,
+    WasmTargetUnsupported,
+}
+
+/// Adapter support, the feature bit on the opened device, and effective usability.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct RayTracingDeviceCapabilities {
+    pub adapter_potential: RayTracingCapabilities,
+    pub device_enabled: bool,
+    pub inline_ray_query_active: bool,
+    pub fallback_reason: Option<RayTracingFallbackReason>,
+    pub max_blas_geometry_count: u32,
+    pub max_blas_primitive_count: u32,
+    pub max_tlas_instance_count: u32,
+    pub max_acceleration_structures_per_shader_stage: u32,
+}
+
+impl RayTracingDeviceCapabilities {
+    fn from_parts(
+        backend: wgpu::Backend,
+        adapter_features: wgpu::Features,
+        adapter_limits: &wgpu::Limits,
+        device_features: wgpu::Features,
+        limits: &wgpu::Limits,
+        tier: GpuFeatureTier,
+    ) -> Self {
+        use RayTracingFallbackReason as Reason;
+        let adapter_potential =
+            RayTracingCapabilities::from_adapter(backend, adapter_features, adapter_limits);
+        let device_enabled = device_features.contains(QUERY);
+        let fallback_reason = if cfg!(target_family = "wasm") {
+            Some(Reason::WasmTargetUnsupported)
+        } else if !native_backend(backend) {
+            Some(Reason::UnsupportedBackend)
+        } else if !adapter_features.contains(QUERY) {
+            Some(Reason::UnsupportedAdapterFeature)
+        } else if !adapter_potential.ray_query || (device_enabled && !usable_limits(limits)) {
+            Some(Reason::ZeroAccelerationStructureLimits)
+        } else if tier == GpuFeatureTier::DownlevelNoCompute {
+            Some(Reason::DisabledByDownlevelCap)
+        } else if !device_enabled {
+            Some(Reason::NotRequestedOnDevice)
+        } else {
+            None
+        };
+        Self {
+            adapter_potential,
+            device_enabled,
+            inline_ray_query_active: fallback_reason.is_none(),
+            fallback_reason,
+            max_blas_geometry_count: limits.max_blas_geometry_count,
+            max_blas_primitive_count: limits.max_blas_primitive_count,
+            max_tlas_instance_count: limits.max_tlas_instance_count,
+            max_acceleration_structures_per_shader_stage: limits
+                .max_acceleration_structures_per_shader_stage,
+        }
     }
 }
 
 impl GpuContext {
-    /// Reports adapter potential. Device creation does not enable experimental RT features.
+    #[must_use]
+    pub fn ray_tracing_device_capabilities(&self) -> RayTracingDeviceCapabilities {
+        let adapter = self.adapter();
+        RayTracingDeviceCapabilities::from_parts(
+            adapter.get_info().backend,
+            adapter.features(),
+            &adapter.limits(),
+            self.device().features(),
+            &self.device().limits(),
+            self.feature_tier(),
+        )
+    }
+
+    #[must_use]
+    pub fn supports_inline_ray_query(&self) -> bool {
+        self.ray_tracing_device_capabilities()
+            .inline_ray_query_active
+    }
+
+    /// Reports adapter potential independently of the opened device.
     pub fn ray_tracing_capabilities(&self) -> RayTracingCapabilities {
         let adapter = self.adapter();
         RayTracingCapabilities::from_adapter(
@@ -66,9 +224,9 @@ impl GpuContext {
 pub enum RayTracingDescriptorError {
     #[error("expected nonempty indexed triangles within the vertex and u32 index bounds")]
     InvalidTriangles,
-    #[error("unknown or conflicting acceleration structure flags")]
+    #[error("unknown, conflicting or unsupported acceleration structure flags")]
     InvalidFlags,
-    #[error("instance transform must be finite and its visibility mask nonzero")]
+    #[error("expected a finite transform, nonzero mask and 24-bit custom data")]
     InvalidInstance,
 }
 
@@ -151,6 +309,31 @@ impl TlasInstanceDesc {
             flags,
         })
     }
+    /// wgpu 30's safe TLAS API has no per-instance flag field.
+    pub fn validate_wgpu_flags(self) -> Result<(), RayTracingDescriptorError> {
+        if self.flags != 0 {
+            return Err(RayTracingDescriptorError::InvalidFlags);
+        }
+        Ok(())
+    }
+
+    pub fn to_wgpu_instance(
+        self,
+        blas: &wgpu::Blas,
+        custom_data: u32,
+    ) -> Result<wgpu::TlasInstance, RayTracingDescriptorError> {
+        self.validate_wgpu_flags()?;
+        if custom_data > 0x00ff_ffff {
+            return Err(RayTracingDescriptorError::InvalidInstance);
+        }
+        Ok(wgpu::TlasInstance::new(
+            blas,
+            bytemuck::cast(self.transform),
+            custom_data,
+            self.mask,
+        ))
+    }
+
     pub const fn transform(self) -> [[f32; 4]; 3] {
         self.transform
     }
