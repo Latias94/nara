@@ -396,7 +396,7 @@ pub(super) fn update(
     if choice.is_some() && s.choosing() || confirm && near && !s.active() {
         let selected = choice.filter(|_| s.choosing());
         s.talk(guard, selected).expect("valid story step");
-        cmd.spawn(AudioPlayer::one_shot(audio.chime));
+        cmd.spawn(AudioPlayer::one_shot(audio.chime).with_clock_mode(AudioClockMode::Realtime));
     } else if confirm && s.active() {
         if typing {
             s.reveal = s.body.chars().count() as f32;
@@ -407,7 +407,7 @@ pub(super) fn update(
         let old = s.reveal as usize;
         s.reveal += time.delta_seconds() * 35.;
         if old / 4 != s.reveal as usize / 4 {
-            cmd.spawn(AudioPlayer::one_shot(audio.blip));
+            cmd.spawn(AudioPlayer::one_shot(audio.blip).with_clock_mode(AudioClockMode::Realtime));
         }
     }
     panel.sync(&mut ui, &s, &j, near).expect("mounted dialogue");

@@ -158,9 +158,10 @@ impl State {
                 }),
             });
         }
+        let tick_before = self.game.actors[&actor(1)].clock.tick;
         let out = runtime.step(&mut self.game, &frame)?;
-        let clock = &self.game.actors[&actor(1)].clock;
-        self.frozen = clock.pending_freeze.0 > 0 || clock.remaining.0 > 0;
+        // ActorClock skips advancing its tick on exact hitstop freeze frames.
+        self.frozen = self.game.actors[&actor(1)].clock.tick == tick_before;
         let catalog = runtime.catalog().unwrap();
         tag(&mut self.game, catalog, "combat.hitstop", self.frozen)?;
         if self.breach == 0 && self.stats()[0] == 0 {

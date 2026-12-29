@@ -59,7 +59,9 @@ struct View {
 #[derive(Resource, Default, UiBindable, PartialEq)]
 struct Hud {
     split: bool,
-    synced: bool,
+    sync_text: String,
+    sync_ok: bool,
+    sync_err: bool,
     gate: String,
     units: String,
     left: String,
@@ -116,7 +118,14 @@ fn configure(app: &mut App, target: RenderTarget) -> DemoResult {
         .add_systems(FixedUpdate, tick.in_set(FixedUpdateSet::Simulate))?
         .add_systems(
             Update,
-            (controls, telemetry, scene::draw, sound::play).chain(),
+            (
+                controls,
+                telemetry,
+                scene::draw,
+                sound::play,
+                sound::observe,
+            )
+                .chain(),
         )?;
     Ok(())
 }
@@ -132,6 +141,7 @@ fn controls(
     }
     if keys.just_pressed(KeyR) {
         *duel = Match::new().map_err(|e| e.to_string())?;
+        duel.sound.generation = duel.sound.generation.wrapping_add(1);
         *view = View::default();
         *orders = Orders::default();
     }
@@ -143,9 +153,6 @@ fn controls(
     }
     if keys.just_pressed(Digit4) {
         view.map = !view.map;
-    }
-    if keys.just_pressed(F3) {
-        view.debug = !view.debug;
     }
     let axis = |a, b| f32::from(keys.pressed(a)) - f32::from(keys.pressed(b));
     let drive = Vec2::new(axis(KeyD, KeyA), axis(KeyW, KeyS)).normalize_or_zero();
@@ -170,14 +177,32 @@ fn tick(mut duel: NonSendMut<Match>, mut orders: ResMut<Orders>) -> SystemResult
 fn digest(bytes: [u8; 32]) -> u64 {
     u64::from_le_bytes(bytes[..8].try_into().unwrap())
 }
-fn telemetry(mut duel: NonSendMut<Match>, view: Res<View>, mut hud: ResMut<Hud>) {
+fn telemetry(
+    mut duel: NonSendMut<Match>,
+    view: Res<View>,
+    diagnostics: Option<Res<nara::render_wgpu::RenderDiagnostics>>,
+    mut hud: ResMut<Hud>,
+) {
     duel.present();
     let s = duel.reference();
     let [hp, stamina, rally] = s.stats();
     let [a, b] = duel.digests.map(digest);
+    let sync_ok = duel.confirmed > 0 && duel.digests[0] == duel.digests[1];
+    let sync_err = duel.confirmed > 0 && duel.digests[0] != duel.digests[1];
+    let sync_text = if sync_ok {
+        "MATCH"
+    } else if sync_err {
+        "DESYNC"
+    } else {
+        "SYNCING"
+    }
+    .into();
+    let debug = view.debug || diagnostics.as_deref().is_some_and(|d| d.is_enabled());
     *hud = Hud {
         split: !view.map,
-        synced: duel.confirmed > 0 && duel.digests[0] == duel.digests[1],
+        sync_text,
+        sync_ok,
+        sync_err,
         gate: format!(
             "GATE  {}  /  {hp}.0   Q16.16",
             if s.breach > 0 { "BREACHED" } else { "INTACT" }
@@ -194,14 +219,14 @@ fn telemetry(mut duel: NonSendMut<Match>, view: Res<View>, mut hud: ResMut<Hud>)
         ),
         audio: format!("Duplicate Audio = {}", duel.sound.voices.duplicates),
         mode: if view.map {
-            "TACTICAL   /   NAV + FLOW + HITBOXES"
+            "TACTICAL   /   NAV + FLOW + UNITS"
         } else if duel.lag_ms > 0 {
             "SIMNET   /   JITTER"
         } else {
             "LOCKSTEP"
         }
         .into(),
-        debug: view.debug,
+        debug,
         ticks: format!(
             "Tick {}    Confirmed {}    Hodox route {}    Audio starts {}",
             s.tick,

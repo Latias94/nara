@@ -1,7 +1,9 @@
 @fret(1)
 
 extern readonly split: Bool = "hud.split"
-extern readonly synced: Bool = "hud.synced"
+extern readonly sync_text: String = "hud.sync_text"
+extern readonly sync_ok: Bool = "hud.sync_ok"
+extern readonly sync_err: Bool = "hud.sync_err"
 extern readonly gate: String = "hud.gate"
 extern readonly units: String = "hud.units"
 extern readonly left: String = "hud.left"
@@ -35,10 +37,9 @@ export component SiegeHud() {
                 text(mode, skin: Caption, color: #96b3d1)
                 text(gate, skin: Caption, color: #ffca74)
                 text(units, skin: Caption)
-                row(pad: 6px, bg: #124337, radius: 3px, display: synced == true ? .auto : .none) {
-                    text("MATCH", skin: Caption, color: #78ffbe)
+                row(pad: 6px, bg: sync_ok ? #124337 : (sync_err ? #4b1818 : #3a2f15), radius: 3px) {
+                    text(sync_text, skin: Caption, color: sync_ok ? #78ffbe : (sync_err ? #ff6960 : #ffd18a))
                 }
-                text("DESYNC", skin: Caption, color: #ff6960, display: synced == true ? .none : .auto)
             }
             frame(w: 100vw, h: 2px, bg: #d5a356)
             row(w: 100vw) {

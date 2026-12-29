@@ -15,8 +15,8 @@ use nara::ui::{
 const ROW: f32 = 32.;
 const VISIBLE: usize = 5;
 const LINES: [&str; 2] = [
-    "夜间航路  •  Follow the amber lights. ☀️",
-    "星间中继  •  Signal received. ❤️",
+    "夜间航路  •  Follow the amber lights →",
+    "星间中继  •  Signal received →",
 ];
 
 // Keys are stable quest numbers. No allocation or scan of the full log is needed.
@@ -66,7 +66,9 @@ pub(super) struct Panel {
     pub frame: CollectionFrame,
     pub selected: usize,
     offset: f32,
-    held: i32,
+    key_held: i32,
+    dpad_held: i32,
+    stick_held: i32,
     repeat: f32,
     wheel: f32,
     pub family: Option<PromptFamily>,
@@ -109,7 +111,9 @@ impl Panel {
             frame: CollectionFrame::default(),
             selected: 0,
             offset: 0.,
-            held: 0,
+            key_held: 0,
+            dpad_held: 0,
+            stick_held: 0,
             repeat: 0.,
             wheel: 0.,
             family: None,
@@ -118,6 +122,15 @@ impl Panel {
             elapsed: 0.,
             tick,
         })
+    }
+    fn held_direction(&self) -> i32 {
+        if self.key_held != 0 {
+            self.key_held
+        } else if self.dpad_held != 0 {
+            self.dpad_held
+        } else {
+            self.stick_held
+        }
     }
     fn move_by(&mut self, delta: i32) {
         self.selected = self
@@ -176,7 +189,8 @@ pub(super) fn scroll(
         if typing && matches!(edge.kind, InputEdgeKind::Key { phase: Pressed, .. }) {
             continue;
         }
-        let direction = match edge.kind {
+        let prev_held = panel.held_direction();
+        let step_dir = match edge.kind {
             InputEdgeKind::Gamepad {
                 kind:
                     GamepadInputKind::Axis {
@@ -186,42 +200,83 @@ pub(super) fn scroll(
                 ..
             } => {
                 let y = value.get();
-                let threshold = if panel.held == 0 { 0.6 } else { 0.4 };
+                let threshold = if panel.stick_held == 0 { 0.6 } else { 0.4 };
                 let direction = if y.abs() < threshold {
                     0
                 } else {
                     -y.signum() as i32
                 };
-                if direction == panel.held {
+                if direction == panel.stick_held {
                     input.consume(i);
                     continue;
                 }
+                panel.stick_held = direction;
                 direction
             }
             InputEdgeKind::Key {
                 key: KeyCode::ArrowDown,
                 phase,
+            } => {
+                let d = i32::from(phase == Pressed);
+                panel.key_held = if d != 0 {
+                    d
+                } else if panel.key_held > 0 {
+                    0
+                } else {
+                    panel.key_held
+                };
+                d
             }
-            | InputEdgeKind::Gamepad {
+            InputEdgeKind::Key {
+                key: KeyCode::ArrowUp,
+                phase,
+            } => {
+                let d = -i32::from(phase == Pressed);
+                panel.key_held = if d != 0 {
+                    d
+                } else if panel.key_held < 0 {
+                    0
+                } else {
+                    panel.key_held
+                };
+                d
+            }
+            InputEdgeKind::Gamepad {
                 kind:
                     GamepadInputKind::Button {
                         button: GamepadButton::DPadDown,
                         phase,
                     },
                 ..
-            } => i32::from(phase == Pressed),
-            InputEdgeKind::Key {
-                key: KeyCode::ArrowUp,
-                phase,
+            } => {
+                let d = i32::from(phase == Pressed);
+                panel.dpad_held = if d != 0 {
+                    d
+                } else if panel.dpad_held > 0 {
+                    0
+                } else {
+                    panel.dpad_held
+                };
+                d
             }
-            | InputEdgeKind::Gamepad {
+            InputEdgeKind::Gamepad {
                 kind:
                     GamepadInputKind::Button {
                         button: GamepadButton::DPadUp,
                         phase,
                     },
                 ..
-            } => -i32::from(phase == Pressed),
+            } => {
+                let d = -i32::from(phase == Pressed);
+                panel.dpad_held = if d != 0 {
+                    d
+                } else if panel.dpad_held < 0 {
+                    0
+                } else {
+                    panel.dpad_held
+                };
+                d
+            }
             InputEdgeKind::Wheel { delta, unit, .. } => {
                 panel.wheel -= delta.y
                     / if unit == MouseWheelUnit::Lines {
@@ -235,20 +290,26 @@ pub(super) fn scroll(
                 input.consume(i);
                 continue;
             }
-            InputEdgeKind::Window(InputWindowEvent::Focused(false))
-            | InputEdgeKind::Gamepad {
+            InputEdgeKind::Window(InputWindowEvent::Focused(false)) => {
+                panel.key_held = 0;
+                continue;
+            }
+            InputEdgeKind::Gamepad {
                 kind: GamepadInputKind::Disconnected,
                 ..
             } => {
-                panel.held = 0;
+                panel.dpad_held = 0;
+                panel.stick_held = 0;
                 continue;
             }
             _ => continue,
         };
         input.consume(i);
-        panel.held = direction;
-        panel.repeat = 0.28;
-        panel.move_by(direction);
+        let merged = panel.held_direction();
+        if merged != prev_held {
+            panel.repeat = 0.28;
+        }
+        panel.move_by(step_dir);
     }
 }
 
@@ -268,11 +329,11 @@ pub(super) fn present(
     let advance =
         actions.just_pressed("advance") && doc.tree().focused() != Some(node(&doc, "callsign")?);
     panel.reveal(&mut doc, dt, advance)?;
-    if panel.held != 0 {
+    let held = panel.held_direction();
+    if held != 0 {
         panel.repeat -= dt;
         if panel.repeat <= 0. {
-            let dir = panel.held;
-            panel.move_by(dir);
+            panel.move_by(held);
             panel.repeat = 0.075;
         }
     }
@@ -338,12 +399,20 @@ pub(super) fn prompts(
     id: Res<MenuDocument>,
     maps: Res<ActionMaps>,
     active: Res<ActiveInputDevice>,
+    gamepads: Option<Res<GamepadDevices>>,
     seat: Res<UiInputSeat>,
     mut panel: ResMut<Panel>,
 ) -> SystemResult {
-    let resolver = PromptResolver::new(&maps, &active);
-    let family = match resolver.family(seat.0) {
-        PromptFamily::KeyboardMouse => PromptFamily::KeyboardMouse,
+    let mut resolver = PromptResolver::new(&maps, &active);
+    if let Some(devices) = gamepads.as_deref() {
+        resolver = resolver.with_gamepads(devices);
+    }
+    let resolved_family = resolver.family(seat.0);
+    let family = match resolved_family {
+        PromptFamily::KeyboardMouse
+        | PromptFamily::Xbox
+        | PromptFamily::PlayStation
+        | PromptFamily::Nintendo => resolved_family,
         _ => PromptFamily::Xbox,
     };
     if panel.family == Some(family) && !maps.is_changed() {
@@ -388,7 +457,12 @@ pub(super) fn prompts(
             PromptPart::GamepadButton {
                 button: GamepadButton::RightShoulder,
                 ..
-            } => "LB/RB".to_owned(),
+            } => match family {
+                PromptFamily::PlayStation => "L1/R1",
+                PromptFamily::Nintendo => "L/R",
+                _ => "LB/RB",
+            }
+            .to_owned(),
             _ => catalog
                 .assemble(&prompt, "", "")
                 .ok_or("missing prompt")?

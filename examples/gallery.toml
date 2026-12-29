@@ -191,7 +191,7 @@ source = "examples/dockyard_nav_3d/main.rs"
 slug = "platformer_demo"
 title = "Platformer Demo"
 category = "2D"
-description = "A procedural 2D course showcasing CharacterController2d with coyote time, jump buffering, variable jump height, slopes, one-way ledges, and moving platforms."
+description = "A procedural 2D course showcasing PlatformerCharacter with coyote time, jump buffering, variable jump height, slopes, one-way ledges, and moving platforms."
 run = "cargo run --locked --example platformer_demo --no-default-features --features physics-2d,render-2d,desktop-winit"
 features = ["physics-2d", "render-2d", "desktop-winit"]
 primary_capture = "platformer_demo.png"
@@ -299,7 +299,7 @@ source = "examples/pbr_demo.rs"
 slug = "game_ui"
 title = "Game UI"
 category = "UI & Audio"
-description = "A retained Fret command panel with a 3,200-row virtual quest log, live keyboard/gamepad prompt glyphs, CJK+Emoji dialogue typewriter, and procedural synth cues."
+description = "A retained Fret command panel with a 3,200-row virtual quest log, live keyboard/gamepad prompt glyphs, CJK dialogue typewriter, and procedural synth cues."
 run = "cargo run --locked --example game_ui --no-default-features --features desktop-winit,debug-hud,audio-device,gamepad"
 features = ["desktop-winit", "debug-hud", "audio-device", "gamepad"]
 primary_capture = "game_ui.png"
@@ -328,7 +328,7 @@ web_export = true
 web_kind = "example"
 web_features = ["desktop-winit", "world-3d", "sprite-3d", "gridmap-3d", "camera-rig-3d", "narrative", "texture-gen", "audio-device", "debug-hud"]
 web_group = "examples-3d-dev"
-controls = "WASD Move · E Dialogue · 1/2 Choices · T Time · D Tilt-Shift · F3 Debug HUD"
+controls = "WASD / Arrows Move · E / Enter Dialogue · 1/2 Choice · F1/F2 Time · F4 Cutaway · T Tilt-Shift · O Silhouette · H Flash · Space Pause · F3 Debug HUD"
 source = "examples/hd2d_frontier/main.rs"
 
 [[example]]
@@ -346,7 +346,7 @@ web_export = true
 web_kind = "example"
 web_features = ["desktop-winit", "render-3d", "camera-rig-3d", "net-baryx-3d", "net-simnet", "nav-3d", "ai-nav-3d", "ai-crowd", "gameplay", "audio-device", "geometry-gen", "texture-gen", "debug-hud"]
 web_group = "examples-3d-core"
-controls = "1/2 Latency (0ms / 140ms) · B Breach Gate · C Camera · Space Pause · R Reset · F3 Debug HUD"
+controls = "1/2 Latency (0ms / 140ms) · 3 Catapult · 4 Tactical View · WASD Move · Space Hammer · R Reset · F3 Debug HUD"
 source = "examples/siege_crucible_3d/main.rs"
 
 [[example]]
@@ -389,7 +389,7 @@ source = "examples/audio_lab/main.rs"
 slug = "world_streaming_lab"
 title = "Frontier Grid (World Partition & Save)"
 category = "World & Atmosphere"
-description = "Drive a survey rover across a 3x3 WorldPartition grid with budgeted async streaming, cross-region entity ownership migration, durable chunk ledgers, and NSAV v1 persistence."
+description = "Drive a survey rover across a 3x3 WorldPartition grid with budgeted async streaming, cross-region entity ownership migration, chunk ledgers, and in-memory NSAV v1 save/restore across fresh simulation sessions."
 run = "cargo run --locked --example world_streaming_lab --no-default-features --features desktop-winit,render-3d,camera-rig-3d,scene-cooked,save,geometry-gen,texture-gen,debug-hud"
 features = ["desktop-winit", "render-3d", "camera-rig-3d", "scene-cooked", "save", "geometry-gen", "texture-gen", "debug-hud"]
 primary_capture = "streaming_grid_overview.png"

@@ -227,19 +227,20 @@ fn lighting(
     mut materials: Query<(&Paint, &mut StandardMaterial)>,
 ) -> SystemResult {
     **camera = state.view();
-    let key = Some((state.night, state.ink));
-    if *previous == key {
+    let previous_state = previous.unwrap_or((false, true));
+    let current_state = (state.night, state.ink);
+    if *previous == Some(current_state) {
         return Ok(());
     }
-    if let Some((night, _)) = *previous {
+    if previous_state != current_state {
         for (&role, mut material) in &mut materials {
-            if role == Paint::Sky && night == state.night {
+            if role == Paint::Sky && previous_state.0 == state.night {
                 continue;
             }
             *material = art::material(role, state.night, state.ink).map_err(|e| e.to_string())?;
         }
     }
-    *previous = key;
+    *previous = Some(current_state);
     let (pose, light) = &mut *sun;
     let (ray, color, ambient) = if state.night {
         (

@@ -127,26 +127,61 @@ pub fn verify(dir: Option<&Path>) -> DemoResult {
             .contains(&(duel.reference().breach, 1))
     );
     assert_eq!(duel.sound.voices.starts.len(), 2);
+    assert_eq!(
+        duel.sound.observed_playback_starts,
+        duel.sound.voices.starts
+    );
+    assert_eq!(duel.sound.observed_playback_duplicates, 0);
+    assert_eq!(duel.sound.playback_errors, 0);
     assert!(!duel.reference().arrows.is_empty());
     runner.finish()?;
-    // Independently exercise the melee window, its hitstop, and repeated
-    // tag transitions on a reset match without a ball in flight.
-    let mut melee = Match::new()?;
-    melee.lag_ms = 140;
+    // Independently exercise the melee window, its hitstop, repeated tag
+    // transitions, and real AudioPlayback execution on a fresh match.
+    let mut melee_app = App::new();
+    melee_app.add_plugins(DefaultPlugins::headless())?;
+    sound::install(melee_app.world_mut()?)?;
+    melee_app.world_mut()?.insert_non_send(Match::new()?);
+    melee_app.add_systems(Update, (sound::play, sound::observe).chain())?;
+    melee_app.world_mut()?.non_send_mut::<Match>().lag_ms = 140;
+    let mut frozen_ticks = 0u32;
     for i in 0..105 {
-        melee.advance(Orders {
-            strike: i < 100 && i % 25 == 1,
-            ..Default::default()
-        })?;
+        melee_app
+            .world_mut()?
+            .non_send_mut::<Match>()
+            .advance(Orders {
+                strike: i < 100 && i % 25 == 1,
+                ..Default::default()
+            })?;
+        melee_app.update_with_delta(step)?;
+        let melee = melee_app.world().non_send::<Match>();
+        if melee.reference().frozen {
+            frozen_ticks += 1;
+        }
         if i == 22 {
             assert_eq!(melee.reference().stats(), [75, 90, 100]);
         }
     }
-    melee.lag_ms = 0;
-    melee.advance(Orders::default())?;
-    check(&melee, "hammer_drained");
+    melee_app.world_mut()?.non_send_mut::<Match>().lag_ms = 0;
+    melee_app
+        .world_mut()?
+        .non_send_mut::<Match>()
+        .advance(Orders::default())?;
+    melee_app.update_with_delta(step)?;
+    melee_app.update_with_delta(step)?;
+    let melee = melee_app.world().non_send::<Match>();
+    check(melee, "hammer_drained");
+    assert!(
+        frozen_ticks >= 4,
+        "expected real ActorClock hitstop freeze ticks, got {frozen_ticks}"
+    );
     assert_eq!(melee.game().stats(), [0, 60, 100]);
     assert_eq!(melee.sound.voices.starts.len(), 5);
+    assert_eq!(
+        melee.sound.observed_playback_starts,
+        melee.sound.voices.starts
+    );
+    assert_eq!(melee.sound.observed_playback_duplicates, 0);
+    assert_eq!(melee.sound.playback_errors, 0);
     assert_eq!(melee.sound.settled, 1);
     Ok(())
 }

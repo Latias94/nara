@@ -149,7 +149,7 @@ jobs:
         if: ${{ !cancelled() && github.ref == 'refs/heads/main' }}
         run: |
           : "${CARGO_TARGET_DIR:?}"
-          for profile in debug wasm-release; do
+          for profile in debug release wasm-release; do
             rm -rf -- "$CARGO_TARGET_DIR/$profile/examples" "$CARGO_TARGET_DIR/$profile/incremental"
             rm -rf -- "$CARGO_TARGET_DIR/wasm32-unknown-unknown/$profile/examples" "$CARGO_TARGET_DIR/wasm32-unknown-unknown/$profile/incremental"
           done

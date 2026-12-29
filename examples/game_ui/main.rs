@@ -105,11 +105,6 @@ fn configure(app: &mut App, target: RenderTarget) -> ExampleResult<()> {
         include!("../../tests/integration/builtin_schema_round_trip_font.rs").to_vec(),
         0,
     )?);
-    // Inter covers the emoji presentation sequences in Orion's transmissions.
-    document.register_font_face(&FontFace::from_bytes(
-        include_bytes!("../../crates/nara_ui/assets/fret-ui-app/fonts/InterVariable.ttf").to_vec(),
-        0,
-    )?);
     let world = app.world_mut()?;
     let mut bindings = ActionMapBuilder::gameplay();
     bindings

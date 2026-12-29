@@ -28,7 +28,7 @@ impl PresentationCue for Cue {
 pub struct Voices {
     pub starts: BTreeSet<(u64, u8)>,
     pub duplicates: u64,
-    pending: Vec<u8>,
+    pending: Vec<(u64, u8)>,
 }
 impl CuePresenter<Cue, ()> for Voices {
     type Error = std::convert::Infallible;
@@ -37,7 +37,7 @@ impl CuePresenter<Cue, ()> for Voices {
         if !self.starts.insert((cue.0, cue.1)) {
             self.duplicates += 1;
         }
-        self.pending.push(cue.1);
+        self.pending.push((cue.0, cue.1));
         Ok(())
     }
     fn correct(&mut self, _: CueReconcileAction, _: &Cue, _: Option<&mut ()>) {}
@@ -48,6 +48,10 @@ pub struct Sound {
     pub voices: Voices,
     pub settled: u64,
     pub replayed_cues: usize,
+    pub generation: u64,
+    pub observed_playback_starts: BTreeSet<(u64, u8)>,
+    pub observed_playback_duplicates: u64,
+    pub playback_errors: u64,
 }
 impl Sound {
     pub fn reconcile(
@@ -93,6 +97,12 @@ fn clip(horn: bool) -> DemoResult<AudioClip> {
         .collect();
     Ok(AudioClip::from_stereo_f32(48000, &frames)?)
 }
+#[derive(Component)]
+pub struct MatchAudio {
+    pub generation: u64,
+    pub cue: (u64, u8),
+    pub counted: bool,
+}
 #[derive(Resource)]
 pub struct Clips([Handle<AudioClip>; 2]);
 pub fn install(world: &mut World) -> DemoResult {
@@ -103,8 +113,45 @@ pub fn install(world: &mut World) -> DemoResult {
     world.insert_resource(clips);
     Ok(())
 }
-pub fn play(mut duel: NonSendMut<Match>, clips: Res<Clips>, mut commands: Commands) {
-    for id in duel.sound.voices.pending.drain(..) {
-        commands.spawn(AudioPlayer::one_shot(clips.0[id as usize]));
+pub fn play(
+    mut duel: NonSendMut<Match>,
+    clips: Res<Clips>,
+    stale: Query<(Entity, &MatchAudio)>,
+    mut commands: Commands,
+) {
+    let generation = duel.sound.generation;
+    for (entity, voice) in &stale {
+        if voice.generation != generation {
+            commands.entity(entity).despawn();
+        }
+    }
+    for (tick, id) in duel.sound.voices.pending.drain(..) {
+        commands.spawn((
+            AudioPlayer::one_shot(clips.0[id as usize]),
+            MatchAudio {
+                generation,
+                cue: (tick, id),
+                counted: false,
+            },
+        ));
+    }
+}
+pub fn observe(mut duel: NonSendMut<Match>, mut voices: Query<(&mut MatchAudio, &AudioPlayback)>) {
+    let generation = duel.sound.generation;
+    for (mut voice, playback) in &mut voices {
+        if voice.generation != generation || voice.counted {
+            continue;
+        }
+        if playback.error().is_some() {
+            duel.sound.playback_errors += 1;
+            voice.counted = true;
+            continue;
+        }
+        if playback.is_playing() || playback.is_virtual() {
+            if !duel.sound.observed_playback_starts.insert(voice.cue) {
+                duel.sound.observed_playback_duplicates += 1;
+            }
+            voice.counted = true;
+        }
     }
 }

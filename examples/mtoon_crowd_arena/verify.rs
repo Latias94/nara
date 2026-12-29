@@ -164,6 +164,44 @@ pub fn run(dir: Option<PathBuf>) -> DemoResult {
             assert!(mae > 4.);
         }
         images.push(scene.to_vec());
+        if shot == 1 {
+            // Isolate the inverted-hull MToon outline effect at a frozen hero close-up.
+            runner.warm_up_again(4);
+            tap(&mut runner, &[KeyCode::Space, KeyCode::KeyO])?;
+            let no_outline_frame = runner.step_frames(2, dt)?;
+            runner.runtime_mut().apply_command(|world: &mut World| {
+                let mut query = world.query::<(&Paint, &StandardMaterial)>();
+                let mut checked = 0usize;
+                let outline_off = query
+                    .iter(world)
+                    .filter(|(role, _)| matches!(role, Paint::Hero | Paint::Court))
+                    .all(|(_, mat)| {
+                        checked += 1;
+                        matches!(
+                            &mat.0,
+                            AssetSlot::Inline(asset)
+                                if asset.descriptor().mtoon.as_deref().is_some_and(|d| {
+                                    d.outline_width_mode == MToonOutlineWidthMode::None
+                                })
+                        )
+                    })
+                    && checked > 0;
+                assert!(outline_off, "toggling O did not disable MToon outlines");
+            })?;
+            let no_outline_px = runner.readback_primary(&no_outline_frame)?;
+            let hero_diff: usize = pixels[180 * 1280 * 4..]
+                .as_chunks::<4>()
+                .0
+                .iter()
+                .zip(no_outline_px[180 * 1280 * 4..].as_chunks::<4>().0.iter())
+                .filter(|(a, b)| (0..3).any(|c| a[c].abs_diff(b[c]) > 18))
+                .count();
+            println!("outline toggle hero_diff_pixels={hero_diff}");
+            assert!(
+                hero_diff >= 400,
+                "expected visible inverted-hull outline delta when toggling O, got {hero_diff}"
+            );
+        }
         if shot == 2 {
             use KeyCode::*;
             // Changing the HUD and batch size can allocate once. Check steady frames again afterwards.

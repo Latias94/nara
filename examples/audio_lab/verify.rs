@@ -119,7 +119,13 @@ pub fn run(dir: Option<&Path>) -> LabResult {
                 Ok(())
             })?;
         }
-        let output = runner.step(STEP)?;
+        let is_capture = matches!(frame, 18 | 94 | 138);
+        let output = if is_capture || matches!(frame, 17 | 93 | 137) {
+            Some(runner.step(STEP)?)
+        } else {
+            runner.runtime_mut().drive(STEP)?;
+            None
+        };
         let world = runner.runtime().world();
         let mixer = world.resource::<AudioMixer>();
         let music = world.resource::<MusicDirector>();
@@ -217,7 +223,8 @@ pub fn run(dir: Option<&Path>) -> LabResult {
             }
             _ => return Err(format!("probe, DSP or ducking failed at frame {frame}").into()),
         }
-        let pixels = runner.readback_primary(&output)?;
+        let frame_out = output.as_ref().ok_or("missing capture frame")?;
+        let pixels = runner.readback_primary(frame_out)?;
         if pixels.len() != 1280 * 720 * 4
             || pixels
                 .as_chunks::<4>()

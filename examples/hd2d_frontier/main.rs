@@ -34,7 +34,7 @@ fn main() -> Demo {
     let help = "Lantern Crossing · HD-2D
 Usage: hd2d_frontier [--verify [--output-dir DIR]]
 WASD / arrows  Walk    E / Enter  Talk or advance    1 / 2  Choose
-F1  Dusk    F2  Noon    F3  Cutaway + debug HUD    Space  Pause ambience
+F1  Dusk    F2  Noon    F4  Cutaway    F3  Debug HUD    Space  Pause ambience
 T  Tilt-shift    O  Occluded silhouette    H  Hit flash";
     match showcase_cli::parse(help, Default::default(), |_, _| Ok(())) {
         Some(Mode::Interactive) => interactive(),
@@ -170,7 +170,7 @@ fn controls(
     mut story: ResMut<story::Story>,
 ) {
     use KeyCode::*;
-    for (key, shot) in [(F1, Shot::Dusk), (F2, Shot::Noon), (F3, Shot::Gate)] {
+    for (key, shot) in [(F1, Shot::Dusk), (F2, Shot::Noon), (F4, Shot::Gate)] {
         if keys.just_pressed(key) {
             *j = Journey::at(shot);
             story.close();

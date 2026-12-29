@@ -40,7 +40,11 @@ component Key(shortcut: String, label: String) {
         text(label, color: #d3dfe5, font_size: 14px)
     }
 }
-component Divider() { frame(w: 1px, h: 76px, bg: #344753) }
+component Divider() {
+    frame(w: 1px, h: 76px, bg: #344753) {
+        when 100vw < 1100px { display: .none }
+    }
+}
 
 export component Console() {
     col(w: 100vw, h: 100vh, pad: 22px, distribute: .space_between, hit: .passthrough) {
@@ -57,7 +61,7 @@ export component Console() {
         }
         col(w: 100%, gap: 12px, pad_x: 24px, pad_y: 14px, bg: #09121bf7,
             radius: 10px, border_width: 1px, border_color: #405563) {
-            row(w: 100%, align: .center, distribute: .space_between) {
+            flow(w: 100%, dir: .row, wrap: true, align: .center, distribute: .space_between, gap: 10px) {
                 col(gap: 5px) {
                     Meter(label: "MASTER", level: master, warm: false)
                     Meter(label: "MUSIC", level: music, warm: false)
@@ -89,7 +93,7 @@ export component Console() {
                 }
             }
             frame(w: 100%, h: 1px, bg: #2b404e)
-            row(w: 100%, distribute: .space_between, align: .center) {
+            flow(w: 100%, dir: .row, wrap: true, distribute: .space_between, align: .center, gap: 8px) {
                 Key(shortcut: "1 - 3", label: "DSP preset")
                 Key(shortcut: "M", label: "Music state")
                 Key(shortcut: "S", label: "Stinger")

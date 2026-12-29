@@ -39,9 +39,10 @@ export component Badge() {
 export component Conversation() {
     col(skin: Screen, distribute: .end, align: .center) {
         col(skin: Lacquer, w: 880px, pad: 22px, gap: 10px) {
+            when 100vw < 928px { w: 100% }
             text("Keeper", key: "speaker", skin: Gold)
-            text("...", key: "body", font_size: 23px, color: #fff7ed, h: 36px)
-            text("Continue", key: "actions", font_size: 18px, color: #93f1dc)
+            text("...", key: "body", font_size: 23px, color: #fff7ed, overflow_wrap: .anywhere)
+            text("Continue", key: "actions", font_size: 18px, color: #93f1dc, overflow_wrap: .anywhere)
         }
     }
 }

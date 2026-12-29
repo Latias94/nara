@@ -21,7 +21,7 @@ struct Jumper {
 #[derive(Component)]
 struct Beacon(f32);
 #[derive(Component)]
-struct Lift(f32);
+struct Lift;
 
 #[cfg(not(target_arch = "wasm32"))]
 #[derive(Default, Resource, Debug)]
@@ -269,7 +269,7 @@ fn setup(world: &mut World, target: RenderTarget) -> SystemResult {
     };
     world.spawn(block(PAD.x, PAD.y, Vec2::new(1.2, 0.16)));
     let lift = block(9., 1., Vec2::new(2.4, 0.38));
-    world.spawn((lift, Lift(0.), RigidBody2d::KinematicPosition));
+    world.spawn((lift, Lift, RigidBody2d::KinematicPosition));
     let light = image(world, 48, 48, |x, y| {
         let (a, b) = ((x - 24).abs(), (y - 24).abs());
         match a * 3 + b * 2 {
@@ -317,11 +317,8 @@ fn setup(world: &mut World, target: RenderTarget) -> SystemResult {
     Ok(())
 }
 
-fn move_lift(time: Res<FixedTime>, mut lift: Single<(&mut Transform, &mut Lift)>) {
-    let x = 9. + 1.45 * (time.elapsed_seconds() as f32 * 1.6).sin();
-    let (pose, carry) = &mut *lift;
-    carry.0 = x - pose.translation.x;
-    pose.translation.x = x;
+fn move_lift(time: Res<FixedTime>, mut lift: Single<&mut Transform, With<Lift>>) {
+    lift.translation.x = 9. + 1.45 * (time.elapsed_seconds() as f32 * 1.6).sin();
 }
 
 fn jump(
@@ -329,7 +326,6 @@ fn jump(
     mut exit: ResMut<AppExitRequests>,
     physics: Res<PhysicsWorld2d>,
     time: Res<FixedTime>,
-    lift: Single<(&Lift, &Transform), Without<Jumper>>,
     controller: Single<&PlatformerCharacter>,
     mut player: Single<(Entity, &mut Jumper, &mut Transform, &mut Sprite)>,
 ) -> SystemResult {
@@ -350,19 +346,19 @@ fn jump(
     let acceleration = (axis * 6.2 - p.velocity.x).clamp(-change, change);
     p.velocity.x += acceleration;
     let pressed = actions.just_pressed("jump");
-    if p.timers.tick(time.delta(), grounded, pressed) {
-        p.velocity.y = 10.4;
-    }
-    if actions.just_released("jump") && p.velocity.y > 0. {
+    let jumped_now = p.timers.tick(time.delta(), grounded, pressed);
+    if jumped_now {
+        // Respect pre-landing tap-and-release when consuming a buffered jump.
+        p.velocity.y = if actions.pressed("jump") {
+            10.4
+        } else {
+            10.4 * 0.45
+        };
+    } else if actions.just_released("jump") && p.velocity.y > 0. {
         p.velocity.y *= 0.45;
     }
     p.velocity.y = (p.velocity.y - 23.5 * dt).max(-18.);
-    let mut delta = p.velocity * dt;
-    let (carry, platform) = *lift;
-    let relative = pose.xy() - platform.xy();
-    if grounded && (relative.y - 0.7).abs() < 0.05 && relative.x.abs() < 1.45 {
-        delta.x += carry.0;
-    }
+    let delta = p.velocity * dt;
     let filter = PhysicsQueryFilter2d {
         exclude: Some(*entity),
         ..Default::default()
@@ -485,4 +481,115 @@ fn scripted_input_climbs_lands_and_collects_the_beacon() {
     }
     let run = app.world().resource::<DemoRun>();
     assert!(run.landed.is_some(), "{run:?}");
+}
+
+#[cfg(all(test, not(target_arch = "wasm32")))]
+#[test]
+fn moving_lift_carries_standing_player_without_double_drift() {
+    let mut app = App::new();
+    app.add_plugins(DefaultPlugins::headless()).unwrap();
+    configure(&mut app, RenderTarget::PrimaryWindow, false).unwrap();
+    let step = FixedTime::DEFAULT_TIMESTEP;
+    app.update_with_delta(step).unwrap();
+    {
+        let world = app.world_mut().unwrap();
+        let mut q = world.query_filtered::<&mut Transform, With<Jumper>>();
+        let mut pose = q.single_mut(world).unwrap();
+        pose.set_xy(Vec2::new(9.0, 1.75));
+    }
+    // Settle onto the moving lift, then ride for one full oscillation cycle (~4 s).
+    for _ in 0..20 {
+        app.update_with_delta(step).unwrap();
+    }
+    let (grounded0, initial_dx) = {
+        let world = app.world_mut().unwrap();
+        let (grounded, px) = {
+            let mut player_q = world.query_filtered::<(&Jumper, &Transform), Without<Lift>>();
+            let (player, p0) = player_q.single(world).unwrap();
+            (player.grounded, p0.translation.x)
+        };
+        let lx = {
+            let mut lift_q = world.query_filtered::<&Transform, With<Lift>>();
+            lift_q.single(world).unwrap().translation.x
+        };
+        (grounded, px - lx)
+    };
+    assert!(grounded0, "player should be settled on moving lift");
+    for _ in 0..240 {
+        app.update_with_delta(step).unwrap();
+    }
+    let (grounded1, final_dx) = {
+        let world = app.world_mut().unwrap();
+        let (grounded, px) = {
+            let mut player_q = world.query_filtered::<(&Jumper, &Transform), Without<Lift>>();
+            let (player, p1) = player_q.single(world).unwrap();
+            (player.grounded, p1.translation.x)
+        };
+        let lx = {
+            let mut lift_q = world.query_filtered::<&Transform, With<Lift>>();
+            lift_q.single(world).unwrap().translation.x
+        };
+        (grounded, px - lx)
+    };
+    assert!(grounded1, "player slipped off the moving lift");
+    assert!(
+        (final_dx - initial_dx).abs() < 0.15,
+        "double carry drift detected: initial_dx={initial_dx:.3}, final_dx={final_dx:.3}"
+    );
+}
+
+#[cfg(all(test, not(target_arch = "wasm32")))]
+#[test]
+fn buffered_short_tap_jumps_lower_than_buffered_hold() {
+    use ButtonTransitionPhase::{Pressed, Released};
+    let run_case = |release_before_landing: bool| -> f32 {
+        let mut app = App::new();
+        app.add_plugins(DefaultPlugins::headless()).unwrap();
+        configure(&mut app, RenderTarget::PrimaryWindow, false).unwrap();
+        let step = FixedTime::DEFAULT_TIMESTEP;
+        app.update_with_delta(step).unwrap();
+        // Start slightly above flat ground while descending so jump press buffers before touchdown.
+        {
+            let world = app.world_mut().unwrap();
+            let mut q = world.query_filtered::<(&mut Jumper, &mut Transform), Without<Lift>>();
+            let (mut j, mut pose) = q.single_mut(world).unwrap();
+            pose.set_xy(Vec2::new(-8.0, -1.75));
+            j.velocity = Vec2::new(0.0, -5.0);
+            j.grounded = false;
+        }
+        let mut peak_y = f32::NEG_INFINITY;
+        for tick in 0..45 {
+            if tick == 0 {
+                let mut edges = app
+                    .world_mut()
+                    .unwrap()
+                    .resource_mut::<Messages<InputEdge>>();
+                edges.write(InputEdge::primary(InputEdgeKind::Key {
+                    key: KeyCode::Space,
+                    phase: Pressed,
+                }));
+            }
+            if release_before_landing && tick == 1 {
+                let mut edges = app
+                    .world_mut()
+                    .unwrap()
+                    .resource_mut::<Messages<InputEdge>>();
+                edges.write(InputEdge::primary(InputEdgeKind::Key {
+                    key: KeyCode::Space,
+                    phase: Released,
+                }));
+            }
+            app.update_with_delta(step).unwrap();
+            let world = app.world_mut().unwrap();
+            let mut q = world.query_filtered::<&Transform, With<Jumper>>();
+            peak_y = peak_y.max(q.single(world).unwrap().translation.y);
+        }
+        peak_y
+    };
+    let short_peak = run_case(true);
+    let hold_peak = run_case(false);
+    assert!(
+        hold_peak - short_peak > 0.7,
+        "buffered short tap ({short_peak:.2}) should jump meaningfully lower than buffered hold ({hold_peak:.2})"
+    );
 }

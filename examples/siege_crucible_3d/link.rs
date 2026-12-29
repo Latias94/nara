@@ -59,16 +59,15 @@ fn actions(seat: InputSeatId, drive: Vec2, fire: bool, strike: bool) -> Recorded
             value,
         )
     };
+    let drive_value = ActionValue::axis2d(drive.clamp_length_max(1.));
     RecordedActions::from_parts(
-        std::iter::once(held(
-            "drive",
-            ActionValue::axis2d(drive.clamp_length_max(1.)),
-        ))
-        .chain(fire.then(|| held("fire", ActionValue::pressed())))
-        .chain(strike.then(|| held("strike", ActionValue::pressed()))),
+        std::iter::once(held("drive", drive_value))
+            .chain(fire.then(|| held("fire", ActionValue::pressed())))
+            .chain(strike.then(|| held("strike", ActionValue::pressed()))),
         [],
         [],
     )
+    .and_then(|actions| actions.with_continuous(std::iter::once(held("drive", drive_value))))
     .expect("finite arena controls")
 }
 
