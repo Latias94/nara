@@ -1,0 +1,202 @@
+use crate::{GridCellCoord as P, GridChunkCoord as C, GridMap3dError as E, *};
+use nara_core::{Ray3d, Vec3};
+/// Closed interval in map-local world units.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct ActiveFloorSlice {
+    pub min_y: f64,
+    pub max_y: f64,
+}
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct GridRayHit {
+    pub coord: P,
+    pub anchor: ResolvedAnchor,
+    pub distance: f64,
+    pub normal: Vec3,
+}
+struct GridRay {
+    origin: [f64; 3],
+    direction: [f64; 3],
+}
+impl GridRay {
+    fn clip(&self, axis: usize, lo: f64, hi: f64, interval: &mut [f64; 2]) -> bool {
+        let o = self.origin[axis];
+        let d = self.direction[axis];
+        if d == 0. {
+            return (lo..=hi).contains(&o);
+        }
+        let a = (lo - o) / d;
+        let b = (hi - o) / d;
+        interval[0] = interval[0].max(a.min(b));
+        interval[1] = interval[1].min(a.max(b));
+        interval[0] <= interval[1]
+    }
+    // Recompute crossing times from integer planes to avoid accumulating drift.
+    fn traverse(
+        &self,
+        [mut start, end]: [f64; 2],
+        stride: i32,
+        bounds: Option<C>,
+        mut visit: impl FnMut([i32; 3], [f64; 2]) -> Result<Option<GridRayHit>, E>,
+    ) -> Result<Option<GridRayHit>, E> {
+        let scale = f64::from(stride);
+        let mut cell = [0; 3];
+        let mut step = [0; 3];
+        let mut times = [f64::INFINITY; 3];
+        let crossing = |i: usize, k: i32| {
+            let d = self.direction[i];
+            if d == 0. {
+                f64::INFINITY
+            } else {
+                ((f64::from(k) + if d > 0. { 1. } else { 0. }) * scale - self.origin[i]) / d
+            }
+        };
+        for i in 0..3 {
+            let d = self.direction[i];
+            let pos = d.mul_add(start, self.origin[i]) / scale;
+            step[i] = if d < 0. { -1 } else { 1 };
+            let mut k = if d < 0. { pos.ceil() - 1. } else { pos.floor() };
+            if let Some(c) = bounds {
+                let min = f64::from(c.origin().unwrap().array()[i]);
+                k = k.clamp(min, min + 15.);
+            }
+            if k < f64::from(i32::MIN) || k > f64::from(i32::MAX) {
+                return Ok(None);
+            }
+            cell[i] = k as i32;
+            times[i] = crossing(i, cell[i]);
+        }
+        loop {
+            let plane = times.into_iter().fold(f64::INFINITY, f64::min);
+            let next = plane.min(end);
+            if next >= start
+                && let Some(hit) = visit(cell, [start, next])?
+            {
+                return Ok(Some(hit));
+            }
+            // The interval is closed. Visit the next cell even if only its
+            // entering plane lies at max distance or on the floor slice.
+            if plane > end {
+                break;
+            }
+            for i in 0..3 {
+                if times[i] == next {
+                    let Some(k) = cell[i].checked_add(step[i]) else {
+                        return Ok(None);
+                    };
+                    cell[i] = k;
+                    times[i] = crossing(i, k);
+                }
+            }
+            start = start.max(next);
+        }
+        Ok(None)
+    }
+    /// Intersect exact envelope planes and clip against their convex edges. An
+    /// interior start returns the first exiting surface, never a synthetic cap.
+    fn refine(&self, map: &GridMap3d, p: P, [lo, hi]: [f64; 2]) -> Result<Option<GridRayHit>, E> {
+        let ResolvedCell::Occupied { anchor, local } = map.resolve_cell(p) else {
+            return Ok(None);
+        };
+        let e = map.entry(anchor.value)?;
+        if e.occlusion.is_open(local) {
+            return Ok(None);
+        }
+        let shape = e.visual.block().map_or(GridBlockShape::Solid, |v| v.0);
+        let r = anchor.value.orientation;
+        let mut o = Vec3::ZERO.as_dvec3();
+        let mut d = o;
+        for i in 0..3 {
+            o[i] = self.direction[i].mul_add(lo, self.origin[i]) - f64::from(p.array()[i]);
+            d[i] = self.direction[i];
+        }
+        let mut result = None;
+        let mut limit = hi - lo;
+        for poly in unit_geometry(shape)? {
+            let point = |i: usize| r.transform_unit_point(poly.vertices[i]).as_dvec3();
+            let a = point(0);
+            let n = (point(1) - a).cross(point(2) - a);
+            let denom = n.dot(d);
+            if denom == 0. {
+                continue;
+            }
+            let t = n.dot(a - o) / denom;
+            if t < -1e-10 || t > limit + 1e-10 {
+                continue;
+            }
+            let q = o + t * d;
+            if (0..poly.vertices.len()).any(|i| {
+                let v = point(i);
+                let edge = point((i + 1) % poly.vertices.len()) - v;
+                edge.cross(q - v).dot(n) < -1e-10 * n.length_squared()
+            }) {
+                continue;
+            }
+            let normal = (n * f64::from(r.determinant_sign()) / map.cell_size.as_dvec3())
+                .normalize()
+                .as_vec3();
+            limit = t.clamp(0., limit);
+            result = Some(GridRayHit {
+                coord: p,
+                anchor,
+                distance: lo + limit,
+                normal,
+            });
+        }
+        Ok(result)
+    }
+}
+/// Cast a normalized map-local ray. Distances remain in world units under nonuniform scale.
+pub fn raycast_grid(
+    map: &GridMap3d,
+    ray: Ray3d,
+    max_distance: f64,
+    slice: Option<ActiveFloorSlice>,
+) -> Result<Option<GridRayHit>, E> {
+    if map.topology != GridTopology::Cube {
+        return Err(E::UnsupportedTopology);
+    }
+    if !max_distance.is_finite() || max_distance < 0. {
+        return Err(E::InvalidRay);
+    }
+    let size = map.cell_size.as_dvec3();
+    let ray = GridRay {
+        origin: (ray.origin().as_dvec3() / size).to_array(),
+        direction: (ray.direction().as_dvec3() / size).to_array(),
+    };
+    let mut interval = [0., max_distance];
+    if let Some(s) = slice {
+        if !s.min_y.is_finite() || !s.max_y.is_finite() || s.min_y > s.max_y {
+            return Err(E::InvalidRay);
+        }
+        if !ray.clip(1, s.min_y / size.y, s.max_y / size.y, &mut interval) {
+            return Ok(None);
+        }
+    }
+    if map.chunks.is_empty() {
+        return Ok(None);
+    }
+    for i in 0..3 {
+        if !ray.clip(
+            i,
+            f64::from(i32::MIN),
+            f64::from(i32::MAX) + 1.,
+            &mut interval,
+        ) {
+            return Ok(None);
+        }
+    }
+    ray.traverse(interval, 16, None, |[x, y, z], range| {
+        let c = C::new(x, y, z);
+        let Some(ch) = map.chunk(c) else {
+            return Ok(None);
+        };
+        ray.traverse(range, 1, Some(c), |[x, y, z], span| {
+            let p = P::new(x, y, z);
+            if p.chunk_coord() == c && ch.occupied(p.index()) {
+                ray.refine(map, p, span)
+            } else {
+                Ok(None)
+            }
+        })
+    })
+}

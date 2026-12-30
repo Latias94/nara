@@ -1,33 +1,37 @@
 #![forbid(unsafe_code)]
-//! Deterministic, Y-up 3D level editing and backend-independent chunk geometry.
-//! Coordinates identify the minimum corner of each cell. Box edits include both endpoints.
-
-#[cfg(feature = "runtime")]
-mod autotile;
-#[cfg(feature = "runtime")]
+#![cfg(feature = "runtime")]
+//! Y-up grids. Cube coordinates name minimum corners. Boxes include both endpoints.
 mod bake;
-#[cfg(feature = "runtime")]
+mod cell;
+mod chunk;
 mod coord;
-#[cfg(feature = "runtime")]
+mod digest;
+mod geometry;
 mod map;
-#[cfg(feature = "runtime")]
+mod occlusion;
+mod orientation;
 mod palette;
-#[cfg(feature = "runtime")]
 mod patch;
-#[cfg(feature = "runtime")]
+mod raycast;
+mod resolve;
 mod schema;
-
-#[cfg(feature = "runtime")]
+mod snapshot;
 pub mod prelude {
     pub use crate::{
-        autotile::*,
         bake::*,
+        cell::*,
+        chunk::*,
         coord::*,
+        geometry::*,
         map::*,
+        occlusion::*,
+        orientation::*,
         palette::*,
         patch::*,
+        raycast::*,
+        resolve::*,
         schema::{GRIDMAP_3D_PLUGIN_ID, GridMap3dPlugin},
+        snapshot::*,
     };
 }
-#[cfg(feature = "runtime")]
 pub use prelude::*;

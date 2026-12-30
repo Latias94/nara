@@ -11,7 +11,7 @@ description = "Optional runtime adapters for GridMap3d products."
 nara_app.workspace = true
 nara_core.workspace = true
 nara_ecs.workspace = true
-nara_gridmap_3d = { workspace = true, default-features = false, features = ["runtime"] }
+nara_gridmap_3d = { workspace = true, default-features = false, features = ["scene-runtime"] }
 nara_scene = { workspace = true, features = ["runtime"] }
 nara_render_data = { workspace = true, optional = true }
 nara_render_data_3d = { workspace = true, features = ["runtime"], optional = true }

@@ -10,25 +10,33 @@ struct Layer {
 impl Layer {
     fn new() -> Demo<Self> {
         let mut palette = GridCellPalette::new();
-        let mut entry = GridPaletteEntry::new(0, "masonry", GridBlockShape::Solid);
-        entry.uv_scale = 0.5;
+        let mut entry =
+            GridPaletteEntry::new(PaletteId::try_new(1)?, "masonry", GridBlockShape::Solid);
+        if let VisualRepr::ProceduralBlock { uv_scale, .. } = &mut entry.visual {
+            *uv_scale = 0.5;
+        }
         palette.insert(entry)?;
         Ok(Self {
-            map: GridMap3d::new(Vec3::splat(0.5), 16, palette)?,
+            map: GridMap3d::new(Vec3::splat(0.5), GridTopology::Cube, palette)?,
             patch: GridMap3dPatch::new(),
         })
     }
-    fn fill(&mut self, a: [i32; 3], b: [i32; 3]) {
+    fn fill(&mut self, a: [i32; 3], b: [i32; 3]) -> Demo {
         let point = |[x, y, z]: [i32; 3]| P::new(x, y, z);
-        self.patch
-            .fill_box(&self.map, point(a), point(b), GridCellValue::new(0));
+        self.patch.fill_box(
+            &self.map,
+            point(a),
+            point(b),
+            GridCellValue::new(PaletteId::try_new(1)?),
+        )?;
+        Ok(())
     }
     fn bake(mut self, world: &mut World, mat: &StandardMaterial) -> Demo {
         self.patch.apply(&mut self.map)?;
         for chunk in bake_all_chunks(&self.map)? {
             if let Some(part) = chunk.mesh {
                 let mesh = Mesh3d::from_mesh(part.mesh);
-                world.spawn((mesh, mat.clone(), Transform::default()));
+                world.spawn((mesh, mat.clone(), Transform::from_translation(chunk.origin)));
             }
         }
         Ok(())
@@ -39,13 +47,13 @@ fn ground(world: &mut World, stone: &StandardMaterial) -> Demo {
     let mut cliffs = Layer::new()?;
     let mut moss = Layer::new()?;
     let mut path = Layer::new()?;
-    path.fill([-23, -1, -3], [22, -1, 2]);
+    path.fill([-23, -1, -3], [22, -1, 2])?;
     for side in [-1i32, 1] {
         let mirror = |i: i32| if side == 1 { i } else { -i - 1 };
         for i in 0..8 {
             let x = mirror(i);
             let bottom = [-2, -2, -2, -3, -3, -4, -5, -6][i as usize];
-            cliffs.fill([x, bottom, -3], [x, -2, 2]);
+            cliffs.fill([x, bottom, -3], [x, -2, 2])?;
         }
         for z in -36i32..22 {
             let n = noise(z.div_euclid(3) as u32, side as u32);
@@ -70,15 +78,15 @@ fn ground(world: &mut World, stone: &StandardMaterial) -> Demo {
                     _ => (-z - 10) / 3 + (noise(i as u32 / 4, n) % 3) as i32,
                 };
                 if !(-3..3).contains(&z) {
-                    moss.fill([x, top, z], [x, top, z]);
+                    moss.fill([x, top, z], [x, top, z])?;
                 }
                 let end = if (-3..3).contains(&z) { top } else { top - 1 };
-                cliffs.fill([x, -6, z], [x, end, z]);
+                cliffs.fill([x, -6, z], [x, end, z])?;
             }
         }
     }
-    cliffs.fill([-11, -6, -36], [10, 5, -28]);
-    cliffs.fill([-11, 6, -36], [10, 13, -34]);
+    cliffs.fill([-11, -6, -36], [10, 5, -28])?;
+    cliffs.fill([-11, 6, -36], [10, 13, -34])?;
     cliffs.bake(world, stone)?;
     moss.bake(
         world,

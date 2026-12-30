@@ -13,14 +13,15 @@ nara_app = { workspace = true, optional = true }
 nara_asset = { workspace = true, features = ["runtime"], optional = true }
 nara_core = { workspace = true, optional = true }
 nara_ecs = { workspace = true, optional = true }
-nara_reflect = { workspace = true, features = ["runtime"], optional = true }
+nara_reflect = { workspace = true, features = ["runtime", "postcard"], optional = true }
 nara_geometry_gen = { workspace = true, optional = true }
-nara_scene = { workspace = true, features = ["runtime"], optional = true }
+nara_scene = { workspace = true, optional = true }
 serde = { workspace = true, optional = true }
 thiserror = { workspace = true, optional = true }
 
 [features]
 default = ["runtime"]
+scene-runtime = ["runtime", "nara_scene/runtime"]
 runtime = [
     "dep:blake3",
     "dep:nara_app",
