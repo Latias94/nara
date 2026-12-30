@@ -14,6 +14,9 @@ use crate::{
 
 use super::RenderPassContext;
 
+/// A padded 4x4 texel tile, including four RGBA distance-field layers.
+pub const MIN_GLYPH_ATLAS_BYTES: u64 = 4 * 4 * 4 * 4;
+
 /// Records GPU commands into the renderer's current frame encoder.
 pub trait RenderPass: Any {
     /// A pass can temporarily require host execution even when it has a transfer function.
@@ -44,6 +47,10 @@ pub trait RenderPass: Any {
     ) -> Result<(), WgpuRenderError> {
         Ok(())
     }
+
+    /// Identity is used only for deduplication, never to order unrelated mount tables.
+    fn atlas_mounts(&self, _visit: &mut dyn FnMut(usize, u64, bool, u64)) {}
+    fn apply_atlas_shares(&mut self, _share: &dyn Fn(usize, u64) -> u64) {}
 
     /// Starts recording a new submission.
     fn begin_frame(&mut self) {}

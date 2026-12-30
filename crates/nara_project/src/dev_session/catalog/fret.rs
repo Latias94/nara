@@ -21,7 +21,7 @@ pub(super) fn items() -> Vec<Value> {
         "material_rules":"Literal .ui.wesl or .ui.wgsl asset path with nara.fret-shader metadata. Omit parameters or use an empty record. Cook resolves this dependency via the host bus.",
         "runtime":"Bind a UiBindable resource with bind_ui_resource. Retain UiOverlay::id and query Ui::document or Ui::surface_mode. Filter UiActionEvent by ui and name.",
         "surface_discovery":{"Ui::surface_ids":false,"alternative":"Track mounted UiId values. Use Ui::world_ui_id for a world panel."},
-        "workflow":["nara check --ui","nara build ui","nara build cook"],
+        "workflow":["nara check --scope ui","nara ui compile hud.fret -o hud.fretb","nara build"],
         "delivery":"Use UiDocument::from_fretb_with_bindings for embedded bytecode or UiOverlay::from_asset for cooked bundles. Source compilation requires ui-source."}),
     ]
 }

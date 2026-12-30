@@ -155,6 +155,20 @@ fn frame(
 
 /// Slice in top-left row order. The default looping clip uses 100 ms per frame.
 pub fn sprite_slice(request: &SpriteSliceRequest) -> Result<SpriteSliceReport, SpriteToolError> {
+    sprite_slice_interruptible(request, || false)
+}
+pub fn sprite_slice_interruptible(
+    request: &SpriteSliceRequest,
+    mut stop: impl FnMut() -> bool,
+) -> Result<SpriteSliceReport, SpriteToolError> {
+    let mut check = || {
+        if stop() {
+            Err(io::Error::from(io::ErrorKind::Interrupted))
+        } else {
+            Ok(())
+        }
+    };
+    check()?;
     use nara_sprite_anim::{Clip, Frame, PlaybackMode, SpriteAnimationSet, TextureRegion};
     if request.output == request.source
         || !matches!(
@@ -183,10 +197,12 @@ pub fn sprite_slice(request: &SpriteSliceRequest) -> Result<SpriteSliceReport, S
         .ok_or_else(|| invalid("missing PNG filename"))?;
     let image = SpriteDecodeBudget::default().decode(&png_bytes(&dir, Path::new(name))?)?;
     let (width, height) = (image.extent().width, image.extent().height);
-    let rects = slice_rects(width, height, image.pixels(), request.mode)?;
+    check()?;
+    let rects = slice_rects(width, height, image.pixels(), request.mode, &mut check)?;
     let mut frames = Vec::with_capacity(rects.len());
     let mut animation = Vec::with_capacity(rects.len());
     for (i, rect) in rects.into_iter().enumerate() {
+        check()?;
         let [x, y, w, h] = rect;
         let xy = |x: u32, y: u32| Vec2::new(x as f32, y as f32);
         let region = TextureRegion::from_pixels(xy(x, y), xy(w, h), xy(width, height))
@@ -197,6 +213,7 @@ pub fn sprite_slice(request: &SpriteSliceRequest) -> Result<SpriteSliceReport, S
     let clip = Clip::new(PlaybackMode::Loop, animation)?;
     let flipbook_ron = SpriteAnimationSet::new([("default".to_owned(), clip)])?.to_ron()?;
     if !request.dry_run {
+        check()?;
         publish(
             &[(request.output.clone(), flipbook_ron.as_bytes().to_vec())],
             request.overwrite,
@@ -296,12 +313,13 @@ fn slice_rects(
     height: u32,
     pixels: &[u8],
     mode: SpriteSliceMode,
+    check: &mut dyn FnMut() -> io::Result<()>,
 ) -> Result<Vec<[u32; 4]>, SpriteToolError> {
     let (w, h) = match mode {
         SpriteSliceMode::AlphaIslands {
             alpha_threshold,
             min_pixels,
-        } => return alpha_islands(width, height, pixels, alpha_threshold, min_pixels),
+        } => return alpha_islands(width, height, pixels, alpha_threshold, min_pixels, check),
         SpriteSliceMode::Grid { cols, rows }
             if cols > 0
                 && rows > 0
@@ -337,10 +355,14 @@ fn alpha_islands(
     pixels: &[u8],
     threshold: u8,
     min_pixels: u32,
+    check: &mut dyn FnMut() -> io::Result<()>,
 ) -> Result<Vec<[u32; 4]>, SpriteToolError> {
     let mut seen = vec![false; width as usize * height as usize];
     let mut output = Vec::new();
     for start in 0..seen.len() {
+        if start.is_multiple_of(4096) {
+            check()?;
+        }
         if seen[start] || pixels[start * 4 + 3] <= threshold {
             continue;
         }
@@ -349,6 +371,9 @@ fn alpha_islands(
         let mut count = 0;
         let (mut min_x, mut min_y, mut max_x, mut max_y) = (width, height, 0, 0);
         while let Some(index) = queue.pop() {
+            if count % 4096 == 0 {
+                check()?;
+            }
             count += 1;
             let x = index as u32 % width;
             let y = index as u32 / width;

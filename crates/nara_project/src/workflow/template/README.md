@@ -16,7 +16,7 @@ current and starting transforms, and spin rate during replay.
 
 ## Export
 
-Run `nara build export --trusted` to build a release for the current desktop platform into
+Run `nara export --trusted` to build a release for the current desktop platform into
 `dist/host/` (pass `--out <dir>` to override). Open `game.exe` on Windows or `game` on macOS and
 Linux. Distribute the executable and `game.npak` together. The game opens the archive beside the
 executable, regardless of the working directory. The export builds with
@@ -24,7 +24,7 @@ executable, regardless of the working directory. The export builds with
 scene as the first item in `[delivery].scenes` in `nara.toml`. List startup assets referenced by
 Rust code in `[delivery].boot_assets` to prefetch them in both desktop and web builds.
 
-Run `nara build export --target web --trusted` to export for WebGPU into `dist/web/` (or pass
+Run `nara export --target web --trusted` to export for WebGPU into `dist/web/` (or pass
 `--out <dir>`). Install the `wasm32-unknown-unknown` Rust target and the `wasm-bindgen-cli` version
 reported by Export. Serve the whole output directory over HTTPS or on localhost, for example with
 `python -m http.server --directory dist/web`, then open it in Chromium or Edge with WebGPU enabled.
@@ -45,7 +45,7 @@ manifest requires `[project]` with `name` and `version`. Tooling can read option
 metadata (`title`, `width`, and `height`). The running app configures its window in Rust.
 
 Register scene components in `register_game_components` in `src/lib.rs`. Run
-`nara inspect schema refresh --trusted` to build `src/bin/nara_schema.rs` and update
+`nara asset schema-refresh --trusted` to build `src/bin/nara_schema.rs` and update
 `.nara/derived/schema/authoring.json`. Run `nara inspect schema` to read the last cached catalog.
 Trust permits Cargo and project code to run.
 Run `cargo run --no-default-features --features schema --bin nara_schema` to print the catalog

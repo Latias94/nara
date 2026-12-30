@@ -80,7 +80,18 @@ pub(super) fn run(root: &Path, options: args::CheckOptions, deny_warnings: bool)
         let applied =
             apply_safe_fixes_with_hooks(root, false, &mut hook, &mut before_publish, &mut stop);
         lease_slot.borrow_mut().take();
-        if let Some(err) = lease_error.into_inner() {
+        let lease = lease_error.into_inner();
+        if let Err(error) = &applied
+            && let Some(tx) = nara_cook::check::fix_transaction_error(error)
+            && let Some(report) = nara_project::workflow::operation::transaction_failure(
+                json!({}),
+                tx,
+                lease.as_ref().map(ToString::to_string),
+            )
+        {
+            return Ok(report.into());
+        }
+        if let Some(err) = lease {
             return match err {
                 AuthoringLeaseError::Conflict(conflicts) => {
                     let diagnostics = conflicts
@@ -225,6 +236,11 @@ pub(super) fn run(root: &Path, options: args::CheckOptions, deny_warnings: bool)
     let mut text = String::new();
     if let Some(report) = safe_fix_report {
         r.data["applied"] = json!(report.applied);
+        r.data["transaction_id"] = json!(report.transaction_id);
+        r.execution = Some(Execution::transaction(
+            report.applied,
+            report.transaction_id,
+        ));
         r.data["actions"] = json!(report.actions);
         for d in report.diagnostics {
             if !r.diagnostics.contains(&d) {

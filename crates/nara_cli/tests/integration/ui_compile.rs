@@ -6,14 +6,21 @@ const SOURCE: &str = "@fret(1)\nexport component Hud() { frame }\n";
 fn ui_compile_writes_a_mountable_image_and_check_is_read_only() {
     let directory = tempfile::tempdir().unwrap();
     let root = directory.path();
+    fs::create_dir_all(root.join("games/demo")).unwrap();
+    fs::write(root.join("games/demo/hud.fret"), "invalid").unwrap();
     let input = root.join("hud.fret");
     let output = root.join("hud.fretb");
     fs::write(&input, SOURCE).unwrap();
     let compile = |check: bool| {
         let mut command = Command::new(env!("CARGO_BIN_EXE_nara"));
-        command
-            .current_dir(root)
-            .args(["build", "ui", "--out=hud.fretb", "hud.fret"]);
+        command.current_dir(root).args([
+            "-p",
+            "games/demo",
+            "ui",
+            "compile",
+            "--out=hud.fretb",
+            "hud.fret",
+        ]);
         if check {
             command.arg("--check");
         }

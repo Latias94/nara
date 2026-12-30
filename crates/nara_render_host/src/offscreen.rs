@@ -484,6 +484,7 @@ pub struct OffscreenRunner {
     frame_index: u64,
     samples: TimingSamples,
     window: Option<WindowBacking>,
+    resume_serial: u64,
 }
 
 impl OffscreenRunner {
@@ -664,6 +665,7 @@ impl OffscreenRunner {
             frame_index: 0,
             samples: TimingSamples::default(),
             window: None,
+            resume_serial: 0,
         };
         if let Some(machine) = runner
             .runtime
@@ -813,6 +815,7 @@ impl OffscreenRunner {
         };
         let (frame, start) = self.pending.take().expect("in-flight frame");
         self.renderer = reply.renderer;
+        self.sync_pressure();
         let output = match reply.output {
             Ok(output) => output,
             Err(error) => return self.reject(&frame, error),
@@ -1237,7 +1240,22 @@ impl OffscreenRunner {
         if let Some(backing) = &mut self.window {
             backing.refresh(&mut self.runtime, &mut self.renderer)?;
         }
+        self.sync_pressure();
         Ok(())
+    }
+
+    fn sync_pressure(&mut self) {
+        let suspended = matches!(
+            self.runtime.simulation_availability(),
+            nara_app::SimulationAvailability::Suspended
+        );
+        crate::sync_host_pressure(
+            &mut self.renderer,
+            self.runtime.world(),
+            suspended,
+            &mut self.resume_serial,
+            self.runtime.resume_simulation_report().resume_serial,
+        );
     }
 
     fn adopt_pending_passes(&mut self) -> Result<(), OffscreenRunnerError> {

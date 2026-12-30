@@ -391,6 +391,20 @@ impl RenderFeature3d for SurfaceAccumulationFeature3d {
                 continue;
             }
             if field.gpu.as_ref().is_none_or(|state| state.epoch != epoch) {
+                nara_render_core::gpu::PipelineTarget::admit_compute(
+                    gpu.gpu_context(),
+                    "surface height",
+                    &[&gpu::height_layout()],
+                    crate::shader::builtin::SURFACE_ACCUMULATION_EXPORT_HEIGHT_WORKGROUP_SIZE,
+                    0,
+                )?;
+                nara_render_core::gpu::PipelineTarget::admit_compute(
+                    gpu.gpu_context(),
+                    "surface accumulation",
+                    &[&gpu::accumulation_layout()],
+                    crate::shader::builtin::SURFACE_ACCUMULATION_ACCUMULATE_WORKGROUP_SIZE,
+                    0,
+                )?;
                 field.gpu = Some(AccumulationGpu::new(gpu, scope));
             }
             field.gpu.as_mut().unwrap().record(

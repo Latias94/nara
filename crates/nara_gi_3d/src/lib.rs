@@ -166,6 +166,23 @@ const fn storage(format: wgpu::TextureFormat) -> wgpu::BindingType {
 #[cfg(test)]
 #[test]
 fn webgpu_core_gi_binding_budget() {
+    use nara_render_core::gpu::adapter_matrix::check;
+    use nara_render_core::gpu::{PipelineTarget::Compute, ray_tracing::scene_layout_entries};
+    check(Compute, &[&sscs::ENTRIES], (0, 1), "Restricted-1");
+    check(
+        Compute,
+        &[&sscs::ENTRIES, &sscs::RT_ENTRIES],
+        (0, 1),
+        "Restricted-1",
+    );
+    check(Compute, &[&ddgi::UPDATE_ENTRIES], (1, 2), "Mali-like-3");
+    check(
+        Compute,
+        &[&ddgi::UPDATE_ENTRIES, &scene_layout_entries()],
+        (2, 2),
+        "Mali-like-3",
+    );
+    check(Compute, &[&ddgi::RESOLVE_ENTRIES], (0, 1), "Restricted-1");
     let layouts = [
         (&sscs::ENTRIES[..], [1, 0, 0, 1, 1]),
         (&ddgi::UPDATE_ENTRIES[..], [5, 0, 1, 2, 1]),

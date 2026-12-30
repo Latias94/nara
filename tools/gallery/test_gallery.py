@@ -16,7 +16,7 @@ from unittest.mock import patch
 import zlib
 
 from tools.ci.cargo_commands import REPO
-from tools.gallery import capture_showcases, export_first_game, export_web_demos as exporter
+from tools.gallery import capture_showcases, export_web_demos as exporter
 from tools.gallery.web_bundle import validate_web_bundle
 from tools.gallery.build_gallery import build
 from tools.gallery.check_screenshots import (
@@ -160,6 +160,7 @@ required-features = ["required"]
     @staticmethod
     def project_export_json(bundle):
         return json.dumps({
+            "receipt": {"outcome": "completed"},
             "build": {"features": []},
             "web_wasm": {"optimized": False, "bytes": (bundle / "game_bg.wasm").stat().st_size},
         })
@@ -422,16 +423,16 @@ capture_cmd = "cargo test --locked -- --exact {output_dir}"
         destination = str(output / entry.slug)
 
         def write_captures(args, **kwargs):
-            if args[-2:] == ["--", "--help"] or args[-4:] == ["build", "cook", "game", "--trusted"]:
+            if args[-2:] == ["--", "--help"] or args[-4:] == ["build", "-p", "game", "--trusted"]:
                 return
             for name in entry.captures():
                 capture(output / entry.slug / name)
 
         with patch.object(subprocess, "run", side_effect=write_captures) as run:
-            capture_showcases.capture(replace(entry, prepare="cargo run --locked -- build cook game --trusted",
+            capture_showcases.capture(replace(entry, prepare="cargo run --locked -- build -p game --trusted",
                                               capture_cmd="cargo test --locked -- --dir={output_dir}"), output)
             self.assertEqual(run.call_count, 2)
-            self.assertEqual(run.call_args_list[0].args[0][-4:], ["build", "cook", "game", "--trusted"])
+            self.assertEqual(run.call_args_list[0].args[0][-4:], ["build", "-p", "game", "--trusted"])
             self.assertEqual(run.call_args.args[0], ["cargo", "test", "--locked", "--", "--dir=" + destination])
             self.assertEqual(run.call_args.kwargs["env"]["NARA_GALLERY_OUTPUT_DIR"], destination)
             run.reset_mock()
@@ -514,42 +515,6 @@ capture_cmd = "cargo test --locked -- --exact {output_dir}"
         with patch.dict(os.environ, {"NARA_WASM_OPT": str(self.root / "missing-wasm-opt")}):
             with self.assertRaisesRegex(ValueError, "NARA_WASM_OPT"):
                 exporter._resolve_wasm_opt()
-
-    def test_first_game_wrapper_and_direct_project_export(self):
-        bundle, _ = self.web_export()
-        output = self.root / "out/first_game"
-        cli = self.root / "nara"
-
-        def fake_cli(args, **kwargs):
-            if args[0] == str(cli):
-                self.assertEqual(args[1:3], ["build", "export"])
-                self.assertEqual(args[4:7], ["--target", "web", "--out"])
-                self.assertEqual(args[-2:], ["--trusted", "--json"])
-                self.assertIn("Nara First Game", (Path(args[3]) / "nara.toml").read_text(encoding="utf-8"))
-                shutil.copytree(bundle, args[7])
-                return subprocess.CompletedProcess(args, 0, stdout=self.project_export_json(bundle))
-
-        with patch.object(subprocess, "run", side_effect=fake_cli) as run:
-            export_first_game.export(cli, self.root / "scratch", output)
-            self.assertEqual(run.call_count, 3)
-            tree = ["cargo", "+1.100.0", "tree", "--target", "wasm32-unknown-unknown", "--prefix", "none"]
-            self.assertEqual(run.call_args_list[0].args[0], tree)
-            self.assertEqual(run.call_args_list[1].args[0], tree + ["--locked"])
-            validate_web_bundle(output)
-            self.assertFalse(any((self.root / "scratch").iterdir()))
-
-            project = self.root / "reference-game"
-            project.mkdir()
-            (project / "nara.toml").write_text('name = "Nara First Game"', encoding="utf-8")
-            (project / "Cargo.toml").touch()
-            (project / "Cargo.lock").write_bytes(b"pinned")
-            entry, = read_entries(self.manifest)
-            with patch.object(exporter, "REPO", self.root):
-                exporter.export(replace(entry, web_project="reference-game"), cli, self.root, output)
-                self.assertEqual(Path(run.call_args.args[0][3]), project)
-                implicit = replace(entry, run="cargo run --locked --manifest-path reference-game/Cargo.toml --bin game")
-                self.assertEqual(exporter.project_directory(implicit, self.root), project)
-            validate_web_bundle(output)
 
     def test_capture_cli_orders_repeated_selection_and_all(self):
         entry, = read_entries(self.manifest)

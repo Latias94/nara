@@ -38,6 +38,7 @@ members = [
     "crates/nara_bake_lighting",
     "crates/nara_camera_rig",
     "crates/nara_cli",
+    "crates/nara_cli/capture_args",
     "crates/nara_content",
     "crates/nara_cook",
     "crates/nara_core",
@@ -138,6 +139,7 @@ nara_content = { version = "0.1.0", path = "crates/nara_content" }
 nara_cook = { version = "0.1.0", path = "crates/nara_cook", default-features = false }
 nara_core = { version = "0.1.0", path = "crates/nara_core" }
 nara_dev_capture = { version = "0.1.0", path = "crates/nara_dev_capture", default-features = false }
+nara_capture_args = { version = "0.1.0", path = "crates/nara_cli/capture_args" }
 nara_dev_protocol = { version = "0.1.0", path = "crates/nara_dev_protocol" }
 nara_dev_runtime = { version = "0.1.0", path = "crates/nara_dev_runtime" }
 nara_ecs = { version = "0.1.0", path = "crates/nara_ecs" }
@@ -206,6 +208,8 @@ bevy_tasks = { version = "=0.20.1", default-features = false }
 bevy_ecs_macro_logic = "=0.20.1"
 base64 = "0.23"
 bevy_macro_utils = "=0.20.1"
+clap = { version = "4.5", features = ["derive", "env", "wrap_help"] }
+clap_complete = "4.5"
 blake3 = "1"
 bytemuck = { version = "1", features = ["derive"] }
 dockspace = "0.11.1"

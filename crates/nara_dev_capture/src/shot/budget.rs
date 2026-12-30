@@ -3,6 +3,9 @@ use std::{io, path::Path, time::Instant};
 use nara_app::profiling::RuntimeBudgetSnapshot;
 use nara_asset::{AssetStates, is_runtime_asset_resident};
 use nara_core::AssetId;
+use nara_dev_protocol::visual_verification::{
+    BudgetCaptureReport, BudgetDiagnostic, BudgetSeverity,
+};
 use nara_render_core::gpu::{GpuProfilerConfig, GpuTelemetry, GpuTimingState};
 use nara_render_core::{ExtractedViews, RenderFrameSourceGeneration, RenderFrameTarget};
 use nara_render_host::offscreen::OffscreenFrame;
@@ -47,7 +50,7 @@ impl GpuTimingCounts {
         } += 1;
     }
 
-    pub fn diagnostics(&self) -> impl Iterator<Item = Value> {
+    pub fn diagnostics(&self) -> impl Iterator<Item = BudgetDiagnostic> {
         [
             ("not_compiled", self.not_compiled),
             ("unsupported", self.unsupported),
@@ -56,14 +59,13 @@ impl GpuTimingCounts {
         ]
         .into_iter()
         .filter(|&(_, count)| count != 0)
-        .map(|(state, count)| {
-            json!({
-                "code": format!("nara.shot.gpu_timing.{state}"),
-                "stage": "budget",
-                "sample_count": count,
-                "severity": "info",
-                "message": format!("GPU timing {state} for {count} sampled frame(s)."),
-            })
+        .map(|(state, count)| BudgetDiagnostic {
+            code: format!("nara.shot.gpu_timing.{state}"),
+            stage: "budget".into(),
+            sample_count: Some(count),
+            severity: BudgetSeverity::Info,
+            asset_id: None,
+            message: format!("GPU timing {state} for {count} sampled frame(s)."),
         })
     }
 }
@@ -219,24 +221,35 @@ pub fn sample(
     })
 }
 
-pub fn report(capture: &BudgetCapture) -> Value {
-    let diagnostics: Vec<_> = capture
+pub fn report(capture: &BudgetCapture) -> BudgetCaptureReport {
+    let diagnostics = capture
         .diagnostics
         .iter()
-        .map(|entry| json!(entry))
+        .map(|entry| BudgetDiagnostic {
+            code: entry.code.clone(),
+            stage: entry.stage.clone(),
+            message: entry.message.clone(),
+            severity: match entry.severity {
+                CaptureSeverity::Warning => BudgetSeverity::Warning,
+                CaptureSeverity::Error => BudgetSeverity::Error,
+            },
+            asset_id: entry.asset_id.clone(),
+            sample_count: None,
+        })
         .chain(capture.gpu_timing.diagnostics())
         .collect();
-    json!({
-        "schema_version": 1,
-        "ok": capture.ok,
-        "failure_kind": (!capture.ok).then_some("domain"),
-        "scene_id": capture.scene_id,
-        "archive_blake3": capture.archive_blake3,
-        "adapter": capture.adapter,
-        "skipped_component_count": capture.skipped_component_count,
-        "skipped_dependency_count": capture.skipped_dependency_count,
-        "vram_bytes_source": "wgpu_allocator_reserved",
-        "diagnostics": diagnostics,
-        "snapshots": capture.samples,
-    })
+    BudgetCaptureReport {
+        schema_version: 1,
+        ok: capture.ok,
+        exit_code: u8::from(!capture.ok),
+        failure_kind: (!capture.ok).then(|| "domain".into()),
+        scene_id: capture.scene_id,
+        archive_blake3: capture.archive_blake3.clone(),
+        adapter: capture.adapter.clone(),
+        skipped_component_count: capture.skipped_component_count,
+        skipped_dependency_count: capture.skipped_dependency_count,
+        vram_bytes_source: "wgpu_allocator_reserved".into(),
+        diagnostics,
+        snapshots: capture.samples.clone(),
+    }
 }

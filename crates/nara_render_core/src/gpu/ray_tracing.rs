@@ -28,6 +28,32 @@ pub enum RtSceneError {
     MissingBlas,
 }
 
+/// Shared compute scene group for ray queries that also read geometry metadata.
+pub fn scene_layout_entries() -> [wgpu::BindGroupLayoutEntry; 2] {
+    let entry = |binding, ty| wgpu::BindGroupLayoutEntry {
+        binding,
+        ty,
+        visibility: wgpu::ShaderStages::COMPUTE,
+        count: None,
+    };
+    [
+        entry(
+            0,
+            wgpu::BindingType::AccelerationStructure {
+                vertex_return: false,
+            },
+        ),
+        entry(
+            1,
+            wgpu::BindingType::Buffer {
+                ty: wgpu::BufferBindingType::Storage { read_only: true },
+                has_dynamic_offset: false,
+                min_binding_size: wgpu::BufferSize::new(size_of::<RtGeometryMeta>() as u64),
+            },
+        ),
+    ]
+}
+
 const QUERY: wgpu::Features = wgpu::Features::EXPERIMENTAL_RAY_QUERY;
 
 fn native_backend(backend: wgpu::Backend) -> bool {

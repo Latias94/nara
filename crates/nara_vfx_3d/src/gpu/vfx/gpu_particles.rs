@@ -315,7 +315,9 @@ impl RenderFeature3d for GpuParticles {
             if !ctx.allow_dispatch && !cache_hit {
                 return Result::Pending;
             }
-            gpu.ensure_compute(i);
+            if gpu.ensure_compute(i, ctx.device.into()).is_err() {
+                return Result::Unsupported;
+            }
             return Result::Resident { cache_hit };
         }
         if !matches!(recipe.pass, Pass::AfterTransparent | Pass::ReactiveMask) || v >= 16 {
@@ -352,10 +354,17 @@ impl RenderFeature3d for GpuParticles {
         if !ctx.allow_dispatch {
             return Result::Pending;
         }
+        if key.admit(ctx.device.into()).is_err()
+            || gpu
+                .ensure_draw_group(ctx.device.into(), geometry == DrawGeometry::Ribbon)
+                .is_err()
+        {
+            return Result::Unsupported;
+        }
         let group = if geometry == DrawGeometry::Ribbon {
-            &gpu.ribbon_layout
+            gpu.ribbon_layout.as_ref().expect("admitted ribbon layout")
         } else {
-            &gpu.draw_layout
+            gpu.draw_layout.as_ref().expect("admitted draw layout")
         };
         let scene = if key.lit {
             let Some(layout) = ctx.scene_lighting_layout else {
@@ -564,8 +573,9 @@ impl RenderFeature3d for GpuParticles {
         gpu.fields
             .upload(context, &self.interactions, self.capture)?;
         for i in 0..8 {
-            gpu.ensure_compute(i);
+            gpu.ensure_compute(i, context.gpu_context().into())?;
         }
+        gpu.ensure_draw_group(context.gpu_context().into(), false)?;
         let fog = board.optional_read(nara_render_3d::AtmosphereLut::TEXTURE)?;
 
         let wind = board.get::<WindField3d>();
@@ -611,8 +621,9 @@ impl RenderFeature3d for GpuParticles {
                 .map(|t| TrailSize::checked(t, capacity, &device.limits()))
                 .transpose()?;
             if trail_size.is_some() {
+                gpu.ensure_draw_group(context.gpu_context().into(), true)?;
                 for &i in trails::stages(emitter.settings.blend) {
-                    gpu.ensure_compute(i);
+                    gpu.ensure_compute(i, context.gpu_context().into())?;
                 }
             }
             let state = gpu.emitters.entry(emitter.entity).or_insert_with(|| {
@@ -790,10 +801,14 @@ impl RenderFeature3d for GpuParticles {
                     ViewBinding::new(
                         device,
                         [
-                            &gpu.compute_layout,
-                            &gpu.draw_layout,
+                            gpu.compute_layout
+                                .as_ref()
+                                .expect("admitted compute layout"),
+                            gpu.draw_layout.as_ref().expect("admitted draw layout"),
                             &gpu.fog_layout,
-                            &gpu.expansion_layout,
+                            gpu.expansion_layout
+                                .as_ref()
+                                .expect("admitted expansion layout"),
                         ],
                         [&gpu.wind_sampler, &gpu.atlas_sampler],
                         (
@@ -805,10 +820,13 @@ impl RenderFeature3d for GpuParticles {
                         &state.storage,
                         textures,
                         (&gpu.fields, queue),
-                        state
-                            .trail
-                            .as_ref()
-                            .map(|t| (t, &gpu.trail_layout, &gpu.ribbon_layout)),
+                        state.trail.as_ref().map(|t| {
+                            (
+                                t,
+                                gpu.trail_layout.as_ref().expect("admitted trail layout"),
+                                gpu.ribbon_layout.as_ref().expect("admitted ribbon layout"),
+                            )
+                        }),
                     )
                 },
             );
@@ -950,11 +968,14 @@ impl RenderFeature3d for GpuParticles {
                     lit,
                     mask: false,
                 };
+                if !gpu.draws.contains_key(&key) {
+                    key.admit(context.gpu_context().into())?;
+                }
                 let pipeline = gpu.draws.entry(key).or_insert_with(|| {
                     key.pipeline(
                         device,
                         &gpu.shader,
-                        &gpu.ribbon_layout,
+                        gpu.ribbon_layout.as_ref().expect("admitted ribbon layout"),
                         scene_layout,
                         gpu.pipeline_cache.as_ref(),
                     )
@@ -1022,11 +1043,14 @@ impl RenderFeature3d for GpuParticles {
                 lit,
                 mask: false,
             };
+            if !gpu.draws.contains_key(&key) {
+                key.admit(context.gpu_context().into())?;
+            }
             let pipeline = gpu.draws.entry(key).or_insert_with(|| {
                 key.pipeline(
                     device,
                     &gpu.shader,
-                    &gpu.draw_layout,
+                    gpu.draw_layout.as_ref().expect("admitted draw layout"),
                     scene_layout,
                     gpu.pipeline_cache.as_ref(),
                 )
@@ -1073,14 +1097,17 @@ impl RenderFeature3d for GpuParticles {
             let mut count = 0;
             for draw in self.draws.iter().filter(|d| d.reactive) {
                 let key = draw.key.mask_key(view.sample_count);
+                if !gpu.draws.contains_key(&key) {
+                    key.admit(ctx.gpu_context().into())?;
+                }
                 gpu.draws.entry(key).or_insert_with(|| {
                     key.pipeline(
                         &gpu.device,
                         &gpu.shader,
                         if key.geometry == DrawGeometry::Ribbon {
-                            &gpu.ribbon_layout
+                            gpu.ribbon_layout.as_ref().expect("admitted ribbon layout")
                         } else {
-                            &gpu.draw_layout
+                            gpu.draw_layout.as_ref().expect("admitted draw layout")
                         },
                         &gpu.fog_layout,
                         gpu.pipeline_cache.as_ref(),
@@ -1203,12 +1230,12 @@ struct DeviceParticles {
     device: wgpu::Device,
     pipeline_cache: Option<wgpu::PipelineCache>,
     shader: wgpu::ShaderModule,
-    expansion_layout: wgpu::BindGroupLayout,
-    compute_layout: wgpu::BindGroupLayout,
+    expansion_layout: Option<wgpu::BindGroupLayout>,
+    compute_layout: Option<wgpu::BindGroupLayout>,
     fog_layout: wgpu::BindGroupLayout,
-    draw_layout: wgpu::BindGroupLayout,
-    trail_layout: wgpu::BindGroupLayout,
-    ribbon_layout: wgpu::BindGroupLayout,
+    draw_layout: Option<wgpu::BindGroupLayout>,
+    trail_layout: Option<wgpu::BindGroupLayout>,
+    ribbon_layout: Option<wgpu::BindGroupLayout>,
     compute: [Option<wgpu::ComputePipeline>; COMPUTE.len()],
     fields: interactions::FieldsGpu,
     events: HashMap<Entity, EventQueue>,
@@ -1224,6 +1251,21 @@ struct DeviceParticles {
     atlas_sampler: wgpu::Sampler,
 }
 
+const PARTICLE_WORKGROUPS: [[u32; 3]; 13] = [
+    crate::shader::builtin::GPU_PARTICLES_CS_BEGIN_WORKGROUP_SIZE,
+    crate::shader::builtin::GPU_PARTICLES_CS_EXPAND_EVENTS_WORKGROUP_SIZE,
+    crate::shader::builtin::GPU_PARTICLES_CS_RANK_DEAD_WORKGROUP_SIZE,
+    crate::shader::builtin::GPU_PARTICLES_CS_PREFIX_DEAD_WORKGROUP_SIZE,
+    crate::shader::builtin::GPU_PARTICLES_CS_SIMULATE_WORKGROUP_SIZE,
+    crate::shader::builtin::GPU_PARTICLES_CS_RANK_ALIVE_WORKGROUP_SIZE,
+    crate::shader::builtin::GPU_PARTICLES_CS_PREFIX_ALIVE_WORKGROUP_SIZE,
+    crate::shader::builtin::GPU_PARTICLES_CS_SCATTER_ALIVE_WORKGROUP_SIZE,
+    crate::shader::builtin::GPU_PARTICLES_CS_TRAIL_UPDATE_WORKGROUP_SIZE,
+    crate::shader::builtin::GPU_PARTICLES_CS_TRAIL_COMPACT_WORKGROUP_SIZE,
+    crate::shader::builtin::GPU_PARTICLES_CS_TRAIL_RANK_WORKGROUP_SIZE,
+    crate::shader::builtin::GPU_PARTICLES_CS_TRAIL_PREFIX_WORKGROUP_SIZE,
+    crate::shader::builtin::GPU_PARTICLES_CS_TRAIL_SCATTER_WORKGROUP_SIZE,
+];
 const COMPUTE: [&str; 13] = [
     "cs_begin",
     "cs_expand_events",
@@ -1240,20 +1282,40 @@ const COMPUTE: [&str; 13] = [
     "cs_trail_scatter",
 ];
 impl DeviceParticles {
-    fn ensure_compute(&mut self, i: usize) {
+    fn ensure_compute(
+        &mut self,
+        i: usize,
+        gpu: nara_render_core::gpu::PipelineDevice<'_>,
+    ) -> Result<(), WgpuRenderError> {
         if self.compute[i].is_some() {
-            return;
+            return Ok(());
         }
-        let layout = pipeline_layout(
-            &self.device,
-            if i == 1 {
-                &self.expansion_layout
-            } else if i < 8 {
-                &self.compute_layout
-            } else {
-                &self.trail_layout
-            },
-        );
+        let (slot, entries): (_, &[_]) = match i {
+            1 => (&mut self.expansion_layout, &expansion_entries()),
+            0..8 => (&mut self.compute_layout, &particle_layout_entries().0),
+            _ => (&mut self.trail_layout, &trail_layout_entries()),
+        };
+        let size = PARTICLE_WORKGROUPS[i];
+        let shared = match COMPUTE[i] {
+            "cs_rank_dead" => size[0] * 4 + 16,
+            "cs_rank_alive" | "cs_trail_rank" => size[0] * 4,
+            _ => 0,
+        };
+        nara_render_core::gpu::PipelineTarget::admit_compute(
+            gpu,
+            COMPUTE[i],
+            &[entries],
+            size,
+            shared,
+        )?;
+        let group = slot.get_or_insert_with(|| {
+            self.device
+                .create_bind_group_layout(&wgpu::BindGroupLayoutDescriptor {
+                    label: Some(COMPUTE[i]),
+                    entries,
+                })
+        });
+        let layout = pipeline_layout(&self.device, group);
         self.compute[i] = Some(create_compute_pipeline(
             &self.device,
             &wgpu::ComputePipelineDescriptor {
@@ -1265,6 +1327,37 @@ impl DeviceParticles {
                 cache: self.pipeline_cache.as_ref(),
             },
         ));
+        Ok(())
+    }
+
+    fn ensure_draw_group(
+        &mut self,
+        gpu: nara_render_core::gpu::PipelineDevice<'_>,
+        ribbon: bool,
+    ) -> Result<(), WgpuRenderError> {
+        let slot = if ribbon {
+            &mut self.ribbon_layout
+        } else {
+            &mut self.draw_layout
+        };
+        if slot.is_none() {
+            let entries = draw_entries(ribbon);
+            nara_render_core::gpu::PipelineTarget::Raster {
+                colors: &[],
+                depth: None,
+                samples: 1,
+                vertex_buffers: 0,
+            }
+            .admit(gpu, LABEL, &[&[], &entries])?;
+            *slot = Some(
+                self.device
+                    .create_bind_group_layout(&wgpu::BindGroupLayoutDescriptor {
+                        label: Some(LABEL),
+                        entries: &entries,
+                    }),
+            );
+        }
+        Ok(())
     }
 
     fn new(device: &wgpu::Device, pipeline_cache: Option<&wgpu::PipelineCache>) -> Self {
@@ -1301,37 +1394,19 @@ impl DeviceParticles {
             label: Some(LABEL),
             source: wgpu::ShaderSource::Wgsl(GPU_PARTICLES().into()),
         });
-        let (compute_entries, _) = particle_layout_entries();
-        let compute_layout = device.create_bind_group_layout(&wgpu::BindGroupLayoutDescriptor {
-            label: Some(LABEL),
-            entries: &compute_entries,
-        });
-        let draw_layout = device.create_bind_group_layout(&wgpu::BindGroupLayoutDescriptor {
-            label: Some(LABEL),
-            entries: &draw_entries(false),
-        });
         Self {
             device: device.clone(),
             pipeline_cache: pipeline_cache.cloned(),
             shader,
-            expansion_layout: device.create_bind_group_layout(&wgpu::BindGroupLayoutDescriptor {
-                label: Some("3d.particles.expand"),
-                entries: &expansion_entries(),
-            }),
-            compute_layout,
+            expansion_layout: None,
+            compute_layout: None,
             fog_layout: device.create_bind_group_layout(&wgpu::BindGroupLayoutDescriptor {
                 label: Some(LABEL),
                 entries: &[froxel_lut_layout(8)],
             }),
-            draw_layout,
-            trail_layout: device.create_bind_group_layout(&wgpu::BindGroupLayoutDescriptor {
-                label: Some(LABEL),
-                entries: &trail_layout_entries(),
-            }),
-            ribbon_layout: device.create_bind_group_layout(&wgpu::BindGroupLayoutDescriptor {
-                label: Some(LABEL),
-                entries: &draw_entries(true),
-            }),
+            draw_layout: None,
+            trail_layout: None,
+            ribbon_layout: None,
             compute: Default::default(),
             fields: interactions::FieldsGpu::new(device),
             events: HashMap::new(),
@@ -1458,6 +1533,32 @@ struct DrawKey {
 }
 
 impl DrawKey {
+    fn admit(self, gpu: nara_render_core::gpu::PipelineDevice<'_>) -> Result<(), WgpuRenderError> {
+        let target = nara_render_core::gpu::PipelineTarget::Raster {
+            colors: &[self.format],
+            depth: Some(self.depth),
+            samples: self.samples,
+            vertex_buffers: u32::from(self.geometry == DrawGeometry::Mesh),
+        };
+        let layout = (self.geometry == DrawGeometry::Mesh).then_some(Vertex::LAYOUT);
+        let draw = draw_entries(self.geometry == DrawGeometry::Ribbon);
+        if self.lit {
+            target.admit_with_vertices(
+                gpu,
+                "lit GPU particles",
+                &[&nara_render_3d::scene_lighting_layout_entries(), &draw],
+                layout.as_slice(),
+            )
+        } else {
+            target.admit_with_vertices(
+                gpu,
+                "unlit GPU particles",
+                &[&[froxel_lut_layout(8)], &draw],
+                layout.as_slice(),
+            )
+        }
+    }
+
     fn mask_key(self, samples: u32) -> Self {
         Self {
             lit: false,

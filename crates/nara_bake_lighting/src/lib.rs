@@ -525,7 +525,7 @@ fn report_delivery_selection(
                         && selected.contains(&(scene.baked_asset_id, path.into_path_buf()))
                 });
             scene.next_step =
-                "Run nara bake-lighting without --dry-run to write this snapshot.".into();
+                "Run nara asset bake-lighting without --dry-run to write this snapshot.".into();
             continue;
         }
         let output = CanonicalPath::resolve_existing(&output)
@@ -536,10 +536,10 @@ fn report_delivery_selection(
         scene.next_step = if !in_asset_root {
             "Copy or import this snapshot and its sidecar and freshness manifest into the project asset root before cooking.".into()
         } else if scene.selected_for_delivery {
-            "Run nara cook to update the delivery archive with this snapshot.".into()
+            "Run nara build to update the delivery archive with this snapshot.".into()
         } else {
             format!(
-                "Add {} to [delivery].scenes in nara.toml, then run nara cook.",
+                "Add {} to [delivery].scenes in nara.toml, then run nara build.",
                 scene.baked_asset_id
             )
         };

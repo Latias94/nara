@@ -10,10 +10,14 @@ fn layout_entries() -> [wgpu::BindGroupLayoutEntry; 8] {
                 has_dynamic_offset: true,
                 min_binding_size: wgpu::BufferSize::new(size_of::<TerrainUniform>() as u64),
             },
-            ..buffer_layout(0, wgpu::BufferBindingType::Uniform)
+            ..buffer_layout(
+                0,
+                wgpu::ShaderStages::VERTEX_FRAGMENT,
+                wgpu::BufferBindingType::Uniform,
+            )
         },
-        buffer_layout(1, storage),
-        buffer_layout(2, storage),
+        buffer_layout(1, wgpu::ShaderStages::VERTEX_FRAGMENT, storage),
+        buffer_layout(2, wgpu::ShaderStages::VERTEX_FRAGMENT, storage),
         albedo,
         normal,
         ao_roughness_height,
@@ -30,6 +34,49 @@ fn layout_entries() -> [wgpu::BindGroupLayoutEntry; 8] {
 #[cfg(test)]
 #[test]
 fn webgpu_core_terrain_layout() {
+    let groups: &[&[_]] = &[
+        &layout_entries(),
+        &WorldLighting::layout_entries(true),
+        &[],
+        &nara_render_3d::scene_lighting_layout_entries(),
+    ];
+    nara_render_core::gpu::adapter_matrix::check(
+        crate::gpu::raster_target(0),
+        groups,
+        (8, 3),
+        "Portable-Core",
+    );
+    use nara_render_core::gpu::{
+        PipelineRequirementViolation, PipelineRequirementsExt, PipelineStage, StageLimit,
+        StageLimitViolation,
+    };
+    let requirements = crate::gpu::raster_target(0).requirements(groups);
+    for (buffers, limit, required, available) in [
+        (7, StageLimit::StorageBuffers, 8, 7),
+        (8, StageLimit::StorageTextures, 3, 2),
+    ] {
+        let limits = wgpu::Limits {
+            max_storage_buffers_per_shader_stage: buffers,
+            max_storage_textures_per_shader_stage: 2,
+            ..Default::default()
+        };
+        assert_eq!(
+            requirements.check_against_device(
+                &limits,
+                wgpu::DownlevelFlags::all(),
+                wgpu::Features::empty()
+            ),
+            Err(PipelineRequirementViolation::Stage(
+                PipelineStage::Fragment,
+                StageLimitViolation {
+                    limit,
+                    required,
+                    available
+                }
+            ))
+        );
+    }
+    crate::gpu::assert_visibility(TERRAIN_3D(), 0, groups[0]);
     nara_render_3d::assert_webgpu_core_layout(
         TERRAIN_LABEL,
         &[
@@ -43,6 +90,32 @@ fn webgpu_core_terrain_layout() {
         nara_pbr_shader::binding_budget::assert_webgpu_core(TERRAIN_LABEL, TERRAIN_3D(), false)
     {
         eprintln!("{entry} {counts:?}");
+    }
+}
+
+pub(super) fn admit(
+    gpu: &RenderFeature3dPrepare<'_, '_>,
+    key: PipelineKey,
+    shade: bool,
+) -> Result<(), WgpuRenderError> {
+    let terrain = layout_entries();
+    let world = WorldLighting::layout_entries(true);
+    // Group 2 is deliberately vacant in the terrain shader ABI.
+    if shade {
+        key.target(0).admit(
+            gpu.gpu_context(),
+            TERRAIN_LABEL,
+            &[
+                &terrain,
+                &world,
+                &[],
+                &nara_render_3d::scene_lighting_layout_entries(),
+            ],
+        )
+    } else {
+        // Construction also creates the base layout used by unshaded draws.
+        key.target(0)
+            .admit(gpu.gpu_context(), TERRAIN_LABEL, &[&terrain, &world])
     }
 }
 

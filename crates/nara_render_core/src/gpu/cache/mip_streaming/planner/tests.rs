@@ -302,3 +302,54 @@ fn demand_beyond_tail_crosses_the_last_hysteresis_band() {
         assert_eq!(planner.candidates[0].target_mip, 3);
     }
 }
+
+#[test]
+fn pressure_bias_releases_resident_bytes_and_recovers_at_constant_demand() {
+    use MemoryPressureLevel::*;
+    for target in targets() {
+        let mut planner = Planner::default();
+        let mut history = DemandHistory::default();
+        let mut mip = 0;
+        for (pressure, bytes) in [
+            (Nominal, 64),
+            (Elevated, 16),
+            (Critical, 1),
+            (Nominal, 64),
+            (Nominal, 64),
+        ] {
+            planner.begin(cost(mip).1, 128);
+            planner.consider(
+                FramePolicy {
+                    pressure,
+                    ..policy()
+                },
+                resident(target, mip),
+                &mut history,
+                Some(ImageMipDemand::new(hash(1), 0, 1)),
+                |m| Some(cost(m)),
+            );
+            planner.finish(|_, m| Some(cost(m)));
+            assert_eq!(planner.candidates.len(), usize::from(bytes != cost(mip).1));
+            if let Some(candidate) = planner.candidates.first() {
+                mip = candidate.target_mip;
+            }
+            assert_eq!(cost(mip).1, bytes);
+        }
+    }
+}
+
+#[test]
+fn sustained_elevated_pressure_keeps_the_biased_quarter_band() {
+    let mut history = DemandHistory::default();
+    let frame = FramePolicy {
+        pressure: MemoryPressureLevel::Elevated,
+        ..policy()
+    };
+    let demand = |q| Some(ImageMipDemand::from_quarter_mips(hash(1), q, 1));
+    assert_eq!(frame.requested_mip(&mut history, demand(3), 0, 3), 1);
+    for q in [4, 3].into_iter().cycle().take(30) {
+        assert_eq!(frame.requested_mip(&mut history, demand(q), 1, 3), 1);
+    }
+    assert_eq!(frame.requested_mip(&mut history, demand(6), 1, 3), 1);
+    assert_eq!(frame.requested_mip(&mut history, demand(6), 1, 3), 2);
+}

@@ -9,7 +9,7 @@ fn capture(
 }
 use std::process::ExitCode;
 
-pub fn run(args: UiPreviewRequest, machine: bool) -> ExitCode {
+pub fn run(args: UiPreviewRequest, output: crate::args::OutputFormat) -> ExitCode {
     let mut diagnostics = Vec::new();
     let (ui_preview, code) = match capture(args, &mut diagnostics) {
         Ok(frame) => (Some(frame), 0),
@@ -21,8 +21,8 @@ pub fn run(args: UiPreviewRequest, machine: bool) -> ExitCode {
         ui_preview,
         diagnostics,
     };
-    if machine {
-        return crate::write_json(serde_json::to_value(report), code);
+    if output.machine() {
+        return crate::write_json(serde_json::to_value(report), code, output);
     }
     if let Some(frame) = report.ui_preview {
         println!(

@@ -121,8 +121,8 @@ cargo run --locked --example platformer_demo --no-default-features --features 2d
   and headless `SyncTest`.
 - UUID sidecars identify assets. Baozi imports glTF, GLB, OBJ, PLY, and STL, with atomic hot reload
   and BC4, BC5, and BC7 mip baking. Adapters without BC support use CPU decoding. The `nara` CLI
-  provides `new`, `dev`, `check`, `schema`, `inspect`, `cook`, `bake-lighting`, `export`, `verify`,
-  `shot`, `replay`, `ui compile`, and `mcp serve`.
+  provides `new`, `check`, `run`, `build`, `export`, `clean`, `codegen`, `inspect`, `find`,
+  `explain`, `asset`, `ui`, `verify`, `replay`, `capture`, `session`, `mcp`, `completions`, and `help`.
 - `nara_ui` mounts hostless Fret `.fretb` documents (`UiDocument::from_fretb`, `UiOverlay`,
   `UiLivePreviewMode::Live`) as screen HUDs, offscreen images, and interactive ECS `WorldUi3d`
   panels sharing the game's input routing and WGPU device. The native `fret-host` + `dockspace`
@@ -213,7 +213,7 @@ Install the project CLI from the engine checkout and generate a standalone game 
 
 ```text
 cargo install --locked --path crates/nara_cli --bin nara
-nara new ../my-game --nara-checkout .
+nara new ../my-game --engine-path .
 cd ../my-game
 nara check
 nara run --source --trusted
@@ -221,18 +221,18 @@ nara run --source --trusted
 
 The directory name supplies the Cargo package name. Use `--template 3d` to start with a 3D scene.
 `cargo run` also opens the starter window. Project commands use the current directory when you omit
-it. Run `nara <command> --help` for options and examples. [2D quickstart](docs/guides/first-2d-game.md) ·
+it. Run `nara help check` for check options. [2D quickstart](docs/guides/first-2d-game.md) ·
 [3D quickstart](docs/guides/first-3d-game.md)
 
 `nara inspect project` inventories the project, assets, and schema cache without running project code.
 Use `nara inspect scene <scene>` or `nara inspect asset <asset>` with a UUID or a project-relative
-or asset-root-relative path. Use `nara inspect schema refresh --trusted` to rebuild the schema cache.
+or asset-root-relative path. Use `nara asset schema-refresh --trusted` to rebuild the schema cache.
 
-The CLI groups work under `new`, `check`, `build`, `run`, `verify`, `session`, `capture`, `find`,
-`explain`, `inspect`, `asset`, and `mcp`. Pre-1.0 migrations use `nara migrate spatial` or
-`nara migrate camera`. See the [CLI workflow](docs/guides/editor-and-workflow.md) for examples.
+Choose a project with `-p <dir>` or `NARA_PROJECT_ROOT`. The default is the current directory.
+Use `nara help --json` for the command tree, `nara help capture scene --json` for one command,
+and `nara completions powershell` for shell completion. See the [CLI workflow](docs/guides/editor-and-workflow.md).
 
-Use `--json` for one versioned report on stdout or `--message-format json-lines` for individual
+Use `--json` for one versioned report on stdout or `--format json-lines` for individual
 diagnostics followed by a summary. Progress and build logs go to stderr. MCP reserves stdout for
 JSON-RPC. `nara inspect schema` prints the raw catalog by default. `--json` wraps it under `catalog`.
 
@@ -244,7 +244,7 @@ JSON-RPC. `nara inspect schema` prints the raw catalog by default. `--json` wrap
 | `3` | Trust, sandbox, resource, or tool failure | `tool` |
 
 Install the optional GPU helper with `cargo install --locked --path tools/nara_shot --bin nara-shot`.
-Use `nara capture --offline <project> --out shot.png --json` to capture the first delivery scene from
+Use `nara capture scene -p <project> --out shot.png --json` to capture the first delivery scene from
 `.nara/derived/cook/game.npak`. Select another scene by path or UUID with `--scene`. Use `--archive` for a
 specific archive or `--cook` to bake one. `--cook --trusted` permits the project schema exporter to run.
 Set `NARA_SHOT_BIN` or pass `--helper` if the matching helper is installed separately. Capture
@@ -252,10 +252,10 @@ reports include the resolved camera, time step, GPU adapter and file hashes. Use
 `--max-mean-abs-error`, `--max-outlier-ratio`, or `--max-channel-diff` to enforce image budgets.
 PNG output uses sRGB with straight alpha by default (`srgb-straight`). Use `srgb-opaque` to
 composite over black and save opaque sRGB. The capture timeout defaults to 120 seconds and can
-be changed with `--timeout-secs`.
+be changed with `--timeout 90s`.
 Captures render cooked components. Geometry and effects created by game code require a game-owned probe.
 From the cooked Night Relay project, run
-`nara-shot --budget --scene night-relay.scene.ron --json --frames 60 > budget.json` to
+`nara capture budget --scene night-relay.scene.ron --json --frames 60` and redirect stdout to `budget.json` to
 sample offscreen runtime metrics. The report identifies the scene UUID, archive BLAKE3 hash, GPU
 adapter, and skipped component and dependency counts. Use
 `nara verify budget --budget-report budget.json --max-entities 250` to verify the report.
@@ -265,9 +265,9 @@ game-owned components, so strict mode requires a game-owned probe that loads the
 the skip counts.
 Put repeatable limits in `[verify.budget]` in `nara.toml`.
 
-Use `nara verify replay compare <expected.json> <actual.json> --json` to locate the first differing tick.
+Use `nara replay compare <expected.json> <actual.json> --json` to locate the first differing tick.
 Metadata differences appear as warnings even when simulation digests agree. Games can implement
-`nara verify replay run <project> --trusted --log <expected.json> --json` by reading the log from
+`nara replay run -p <project> --trusted --log <expected.json> --json` by reading the log from
 `NARA_REPLAY_LOG` and serializing `FixedInputReplay::verification_report` to `NARA_REPLAY_REPORT_OUT`.
 The game supplies its own digest and provenance and stops after the final tick or first failure.
 
@@ -277,7 +277,7 @@ matches the game's lockfile. Both reference games use `0.2.131`.
 ```text
 rustup target add wasm32-unknown-unknown
 cargo install --locked wasm-bindgen-cli --version 0.2.131
-cargo run --locked -p nara_cli --bin nara -- build export reference-game --target web --out ./night-relay-web --trusted
+cargo run --locked -p nara_cli --bin nara -- export -p reference-game --target web --out ./night-relay-web --trusted
 python -m http.server --directory ./night-relay-web
 ```
 
@@ -298,7 +298,7 @@ publishing the bundle.
 Cook and run [Relay Vault](reference-game-3d/README.md), the 3D reference game.
 
 ```text
-nara build cook reference-game-3d --trusted
+nara build -p reference-game-3d --trusted
 cargo run --locked --manifest-path reference-game-3d/Cargo.toml -- --project reference-game-3d
 ```
 
@@ -390,7 +390,7 @@ hosting.
 
 ```text
 cargo run --locked -p nara_cook --features baozi-importer --example write_baozi_fixture -- baozi-demo
-cargo run --locked -p nara_cli --features baozi-importer --bin nara -- build export baozi-demo --out baozi-dist --trusted
+cargo run --locked -p nara_cli --features baozi-importer --bin nara -- export -p baozi-demo --out baozi-dist --trusted
 ./baozi-dist/pbr-demo --verify-model a3f0ba10-0100-7000-8000-000000000002
 ```
 
@@ -425,7 +425,7 @@ Cook the archive with Baozi and open the water bottle. Press **←/→** to orbi
 other UUID to view the sphere array. `--verify-model` checks either model offscreen.
 
 ```text
-cargo run --locked --release -p nara_cli --features baozi-importer --bin nara -- build cook target/pbr-khronos-samples
+cargo run --locked --release -p nara_cli --features baozi-importer --bin nara -- build -p target/pbr-khronos-samples
 cargo run --locked --example pbr_demo --features render-3d,desktop-winit,scene-cooked -- --model c5190e73-3cda-41d2-9ea7-5e40c3b3d220 target/pbr-khronos-samples/.nara/derived/cook/game.npak
 ```
 

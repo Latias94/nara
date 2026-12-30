@@ -638,6 +638,7 @@ impl DevSession {
 /// Business status is independent of successful transport and never replaces the receipt.
 #[derive(Debug)]
 pub struct CommandOutcome {
+    pub execution: Option<crate::workflow::operation::Execution>,
     pub ok: bool,
     pub error_code: Option<&'static str>,
     pub message: Option<String>,
@@ -729,10 +730,68 @@ pub fn classify_response(response: &SessionRpcResponse) -> CommandOutcome {
         ),
     };
     let (error_code, message) = failure.unzip();
+    use crate::workflow::operation::Execution;
+    let execution = match response {
+        Run(run) => Some(Execution {
+            ticks_executed: Some(run.ticks_executed.into()),
+            ..Execution::known(run.ticks_executed > 0 || run.action_receipts.iter().any(|a| a.ok))
+        }),
+        Patch(patch) => Some(Execution {
+            committed_prefix: Some(patch.committed_prefix.into()),
+            ..Execution::known(patch.committed_prefix > 0 || error_code.is_none())
+        }),
+        Checkpoint(checkpoint) if checkpoint.status != CheckpointOutcomeStatus::Capabilities => {
+            Some(Execution::known(error_code.is_none()))
+        }
+        _ => None,
+    };
     CommandOutcome {
+        execution,
         ok: error_code.is_none(),
         error_code,
         message,
         value,
+    }
+}
+
+#[test]
+fn partial_batch_and_unmet_run_condition_record_committed_work() {
+    use nara_dev_protocol::session_rpc::{PatchResponse, RunResponse};
+    for count in [0, 2] {
+        for (response, key) in [
+            (
+                SessionRpcResponse::Patch(PatchResponse {
+                    stamp: Default::default(),
+                    status: PatchOutcomeStatus::Rejected,
+                    committed_prefix: count,
+                    failed_index: Some(count),
+                    error: None,
+                    field_versions: vec![],
+                }),
+                "committed_prefix",
+            ),
+            (
+                SessionRpcResponse::Run(RunResponse {
+                    stamp: Default::default(),
+                    ticks_executed: count,
+                    condition_met: Some(false),
+                    input_receipts: vec![],
+                    action_receipts: vec![],
+                    replay_records: vec![],
+                }),
+                "ticks_executed",
+            ),
+        ] {
+            let mut outcome = classify_response(&response);
+            assert!(!outcome.ok);
+            outcome
+                .execution
+                .unwrap()
+                .attach(&mut outcome.value, true, None);
+            let receipt = &outcome.value["receipt"];
+            assert_eq!(receipt[key], count);
+            assert_eq!(receipt["applied"], count > 0);
+            assert_eq!(receipt["retry_safe"], count == 0);
+        }
     }
 }

@@ -470,6 +470,19 @@ impl RenderFeature3d for WaterFeature3d {
         if !ctx.allow_dispatch {
             return Pending;
         }
+        let device = ctx.device.into();
+        // Compute prewarming also constructs the shared surface pipeline layout.
+        if gpu::admit_surface(device, target, river).is_err()
+            || target.is_none()
+                && (if key.variant == FOAM {
+                    foam::admit(device)
+                } else {
+                    ocean::admit(device)
+                })
+                .is_err()
+        {
+            return Unsupported;
+        }
         let cache = match &mut self.gpu {
             Some(gpu) => &mut gpu.cache,
             None => self.prepared.get_or_insert_with(|| {
@@ -1186,6 +1199,15 @@ impl RenderFeature3d for WaterFeature3d {
                 .ok_or(WgpuRenderError::InvalidTarget(
                     "Water3d requires the scene lighting layout",
                 ))?;
+        let target = crate::gpu::PipelineKey::from(view);
+        if self.gpu.is_none() {
+            foam::admit(gpu.gpu_context().into())?;
+            gpu::admit_surface(
+                gpu.gpu_context().into(),
+                Some(target),
+                self.pending[0].is_river,
+            )?;
+        }
         let state = self.gpu.get_or_insert_with(|| {
             WaterGpu::new(
                 gpu,
@@ -1252,6 +1274,9 @@ impl RenderFeature3d for WaterFeature3d {
                 (grid.indices.clone(), grid.count, grid.ring_start, None)
             };
             let hook = self.hooks.get(&draw.entity).map(|(shader, _)| shader);
+            if !state.cache.resident(target, draw.is_river, hook) {
+                gpu::admit_surface(gpu.gpu_context().into(), Some(target), draw.is_river)?;
+            }
             let pipeline = state.cache.pipeline(
                 gpu.device(),
                 EffectPsoView3d {

@@ -41,7 +41,7 @@ All hidden project state is partitioned into three strict lifecycle tiers (gitig
 - **Clean `assets/` tree**: Document advisory locks move out of `assets/` into
   `.nara/run/locks/doc-<hash32>.lock`, hashing the full canonical target path (case-normalized on
   Windows/macOS) so identically named files in sibling folders never collide.
-- **Default export target**: `nara build export` defaults to gitignored `dist/<target-or-preset>/`
+- **Default export target**: `nara export` defaults to gitignored `dist/<target-or-preset>/`
   when `--out` is omitted. Both 2D and 3D starters emit mirrored `src/` + `assets/` trees,
   `.gitignore` (`/target/`, `/.nara/`, `/dist/`), and `.gitattributes` (LF text normalization plus
   a commented Git LFS template).

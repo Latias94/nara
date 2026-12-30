@@ -18,14 +18,8 @@ fn session_verbs_validate_json_before_attaching() {
         let result = run(args);
         assert!(!result.status.success());
         let report: serde_json::Value = serde_json::from_slice(&result.stdout).unwrap();
-        let diagnostic = &report["diagnostics"][0];
-        assert_eq!(diagnostic["code"], "nara.session.unsupported");
-        assert!(
-            diagnostic["message"]
-                .as_str()
-                .unwrap()
-                .contains("originating MCP session")
-        );
+        assert_eq!(result.status.code(), Some(2));
+        assert_eq!(report["failure_kind"], "usage");
     }
     for args in [
         &[
@@ -66,8 +60,8 @@ fn session_verbs_validate_json_before_attaching() {
             "a",
             "--path",
             "b",
-            "--timeout-ms",
-            "25",
+            "--timeout",
+            "25ms",
         ],
         &["checkpoint", "--op", "rollback", "--checkpoint-id", "9"],
     ] {

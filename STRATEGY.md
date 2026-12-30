@@ -28,7 +28,7 @@ same project in a lightweight native editor.
   thread pools, and visual quality from host capabilities (constraining budgets only on explicit
   Web/Wasm profiles), and Tier 2 permits opt-in desktop-only extensions (such as bindless shader
   resources, hardware ray tracing, or native SDKs) that report clear diagnostics during
-  `nara build export --target web`.
+  `nara export --target web`.
 - **Scale ecosystem through modular seams, not core bloat.** Keep the core VM-free and
   dimension-independent. Support third-party plugins, importers, editor extensions, and optional
   scripting languages through compile-time Rust plugins and capability-scoped runtime schema seams

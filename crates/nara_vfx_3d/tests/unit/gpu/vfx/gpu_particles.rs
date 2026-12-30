@@ -1884,7 +1884,7 @@ fn trail_probe(
     )
     .unwrap();
     for &i in trails::stages(blend) {
-        state.ensure_compute(i);
+        state.ensure_compute(i, gpu.into()).unwrap();
     }
     let buffer = |size, usage| {
         device.create_buffer(&wgpu::BufferDescriptor {
@@ -1906,7 +1906,7 @@ fn trail_probe(
     let readback = buffer(16 + segments.size(), U::COPY_DST | U::MAP_READ);
     let group = device.create_bind_group(&wgpu::BindGroupDescriptor {
         label: None,
-        layout: &state.trail_layout,
+        layout: state.trail_layout.as_ref().unwrap(),
         entries: &[
             (0, &uniform),
             (4, &ranks),

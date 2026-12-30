@@ -9,7 +9,7 @@ from unittest.mock import patch
 
 from tools.ci import check_wasm_budget
 from tools.ci.cargo_commands import CargoCatalog, REPO, parse_command
-from tools.ci.check_doc_commands import check_documents, documented_commands
+from tools.ci.check_doc_commands import check_documents, documented_commands, validate_nara
 
 
 class CiToolsTest(unittest.TestCase):
@@ -134,6 +134,40 @@ web = []
         ):
             with self.subTest(command=command), self.assertRaisesRegex(ValueError, diagnostic):
                 catalog.validate(parse_command(command))
+
+    def test_clap_schema_validates_commands_without_executing_them(self):
+        for command in ("-p game build", "help capture scene --json", "verify static --scene main",
+                        "capture scene -o frame.png --timeout 500ms",
+                        "capture scene -o x.png --compare ref.png --max-channel-diff 1", "run --trusted -- --custom",
+                        "session events --channel runtime --channel shader", "ui compile a.fret -o b.fretb",
+                        "asset apply logo.png --settings file.ron", "completions powershell"):
+            with self.subTest(command=command):
+                validate_nara(command.split())
+        for command in ("check --scope scenes --fix", "capture scene -o x.png --timeout 5",
+                        "capture scene -o x.png --compare ref.png", "capture scene -o x.png --channel-tolerance 1",
+                        "session events --channel first", "asset apply a --target-height 0",
+                        "asset apply a --target-height NaN", "verify budget --helper h --budget-report b",
+                        "build cook", "build export", "verify replay compare a b", "cook", "check .",
+                        "check --scope old", "check --bogus", "capture scene", "session cancel",
+                        "help capture live", "ui compile --out x", "asset apply logo.png", "new game",
+                        "--json check --format short", "check --dry-run", "run --source --cooked",
+                        "replay compare a", "replay run --log", "run --supervised", "asset sprite-slice a --cols 2"):
+            with self.subTest(command=command), self.assertRaises(ValueError):
+                validate_nara(command.split())
+
+    def test_each_nara_document_form_is_checked(self):
+        self.make_repository()
+        self.write("src/bin/nara.rs", "fn main() {}")
+        self.write("README.md", "Try `nara play`.\nnara capture scene\ncargo run --bin nara -- build cook\n")
+        self.write("AGENTS.md", "")
+        _, errors = check_documents(self.root)
+        self.assertEqual(len(errors), 3)
+        self.write("README.md", "Try `cargo run -p nara_cli -- build cook` or `nara-shot shot`.\nnara-shot scene -o x.png\n")
+        with patch.object(CargoCatalog, "validate"):
+            self.assertEqual(len(check_documents(self.root)[1]), 3)
+        self.assertTrue(any("unexpected nara argument 'cook'" in error for error in errors), errors)
+        self.write("README.md", "cargo run --bin nara -- -pgame run -Fsource --trusted -- --custom\n")
+        self.assertEqual(check_documents(self.root), (1, []))
 
     def test_documents_report_each_invalid_selector_at_the_starting_line(self):
         self.make_repository()

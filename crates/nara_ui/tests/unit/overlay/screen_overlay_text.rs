@@ -617,3 +617,21 @@ fn failed_rasters_stall_until_prepared_peer_pins_are_released() {
         GlyphAtlasPressure::None
     );
 }
+
+#[test]
+#[ignore = "requires a native WGPU adapter"]
+fn switching_from_fixed_to_quantized_density_resets_the_panel() {
+    use crate::WorldTextDensity::*;
+    let gpu = ui_gpu();
+    let mut settings = settings();
+    settings.world_density = Fixed(1.3);
+    let mut surface = super::super::SurfaceGpu::new(gpu.device(), gpu.adapter(), settings).unwrap();
+    assert_eq!(surface.density.select(settings.world_density, 1.3).0, 1.3);
+    settings.world_density = Quantized {
+        min: 1.,
+        max: 4.,
+        hysteresis: 0.25,
+    };
+    surface.apply_settings(settings);
+    assert_eq!(surface.density.select(settings.world_density, 1.3).0, 1.5);
+}

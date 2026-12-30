@@ -30,9 +30,9 @@ use nara_scene::{WindPhase3d, WorldWind3d};
 use crate::gpu::{
     ComponentQuery, GpuInitialization, VolumeAtmospheres, VolumeInputs, VolumePass,
     VolumePipelines, VolumeStage, VolumeView, VolumeWind, bounded_celestial_radiance,
-    camera_position, compute_pipeline, copy_uniform, repeat_linear_sampler, rgb, sampler_entry,
-    sampler_layout, shader_module, texture_entry, texture_layout, uniform_entry, virtual_elapsed,
-    volume_extent, volume_texture, volume_wind,
+    camera_position, copy_uniform, repeat_linear_sampler, rgb, sampler_entry, sampler_layout,
+    shader_module, single_group_compute, texture_entry, texture_layout, uniform_entry,
+    virtual_elapsed, volume_extent, volume_texture, volume_wind,
 };
 mod authored;
 #[cfg(test)]
@@ -296,7 +296,13 @@ impl CloudPipelines {
     }
     fn shadow(&mut self, cache: Option<&wgpu::PipelineCache>) -> &wgpu::ComputePipeline {
         self.shadow.get_or_insert_with(|| {
-            compute_pipeline(&self.device, cache, &self.shader, None, "project_shadow")
+            single_group_compute(
+                &self.device,
+                cache,
+                &self.shader,
+                "project_shadow",
+                &shadow_entries(),
+            )
         })
     }
 }
@@ -336,6 +342,74 @@ pub(crate) fn raymarch_inputs() -> [wgpu::BindGroupLayoutEntry; 4] {
             wgpu::TextureViewDimension::D2,
         ),
     ]
+}
+
+#[test]
+fn cloud_auxiliary_layouts() {
+    use nara_render_core::gpu::PipelineTarget::Compute;
+    nara_render_core::gpu::adapter_matrix::check(
+        Compute,
+        &[&shadow_entries()],
+        (0, 1),
+        "Restricted-1",
+    );
+    for i in 0..2 {
+        nara_render_core::gpu::adapter_matrix::check(
+            Compute,
+            &[&[crate::gpu::volume_noise::noise_entry(i)]],
+            (0, 1),
+            "Restricted-1",
+        );
+    }
+}
+
+fn shadow_entries() -> [wgpu::BindGroupLayoutEntry; 7] {
+    let [noise, sampler, procedural, weather] = raymarch_inputs();
+    [
+        crate::gpu::buffer_layout(
+            0,
+            wgpu::ShaderStages::COMPUTE,
+            wgpu::BufferBindingType::Uniform,
+        ),
+        noise,
+        sampler,
+        crate::gpu::storage_image_layout(10),
+        weather,
+        wgpu::BindGroupLayoutEntry {
+            binding: 12,
+            ..weather
+        },
+        procedural,
+    ]
+}
+
+fn admit_cloud(
+    device: nara_render_core::gpu::PipelineDevice<'_>,
+    stage: Option<VolumeStage>,
+) -> Result<(), WgpuRenderError> {
+    match stage {
+        Some(stage) => VolumePipelines::admit(device, true, &raymarch_inputs(), stage, WORKGROUPS),
+        None => nara_render_core::gpu::PipelineTarget::admit_compute(
+            device,
+            "project_shadow",
+            &[&shadow_entries()],
+            crate::shader::builtin::CLOUDS_3D_PROJECT_SHADOW_WORKGROUP_SIZE,
+            0,
+        ),
+    }
+}
+
+fn admit_cloud_pass(gpu: &RenderFeature3dPrepare<'_, '_>) -> Result<(), WgpuRenderError> {
+    for stage in [VolumeStage::Raymarch, VolumeStage::Resolve] {
+        admit_cloud(gpu.gpu_context().into(), Some(stage))?;
+    }
+    nara_render_core::gpu::PipelineTarget::admit_compute(
+        gpu.gpu_context(),
+        "generate_weather",
+        &[&[crate::gpu::volume_noise::noise_entry(1)]],
+        crate::shader::builtin::CLOUDS_NOISE_3D_GENERATE_WEATHER_WORKGROUP_SIZE,
+        0,
+    )
 }
 
 impl CloudGpu {
@@ -379,13 +453,7 @@ impl CloudGpu {
             CLOUD_LABEL,
             pipelines.volume.take().unwrap(),
             true,
-            (
-                CLOUD_HISTORY,
-                [
-                    crate::shader::builtin::CLOUDS_3D_RAYMARCH_WORKGROUP_SIZE,
-                    crate::shader::builtin::CLOUDS_3D_RESOLVE_HISTORY_WORKGROUP_SIZE,
-                ],
-            ),
+            (CLOUD_HISTORY, WORKGROUPS),
         );
         Self {
             pass,
@@ -767,6 +835,9 @@ impl RenderFeature3d for VolumetricCloudsFeature3d {
         if !ctx.allow_dispatch {
             return Pending;
         }
+        if admit_cloud(ctx.device.into(), stage).is_err() {
+            return Unsupported;
+        }
         let pipelines = self
             .pipelines
             .get_or_insert_with(|| CloudPipelines::new(ctx.device));
@@ -973,7 +1044,13 @@ impl RenderFeature3d for VolumetricCloudsFeature3d {
             let pipelines = self
                 .pipelines
                 .get_or_insert_with(|| CloudPipelines::new(gpu.device()));
-            let noise = self.shared.read(gpu);
+            if self.gpu.is_none() {
+                admit_cloud_pass(gpu)?;
+            }
+            if pipelines.shadow.is_none() {
+                admit_cloud(gpu.gpu_context().into(), None)?;
+            }
+            let noise = self.shared.read(gpu)?;
             let state = self
                 .gpu
                 .get_or_insert_with(|| CloudGpu::new(gpu, &self.shared, noise, pipelines));
@@ -1084,7 +1161,10 @@ impl RenderFeature3d for VolumetricCloudsFeature3d {
         let pipelines = self
             .pipelines
             .get_or_insert_with(|| CloudPipelines::new(gpu.device()));
-        let noise = self.shared.read(gpu);
+        if self.gpu.is_none() {
+            admit_cloud_pass(gpu)?;
+        }
+        let noise = self.shared.read(gpu)?;
         let state = self
             .gpu
             .get_or_insert_with(|| CloudGpu::new(gpu, &self.shared, noise, pipelines));
@@ -1139,3 +1219,8 @@ impl RenderFeature3d for VolumetricCloudsFeature3d {
         self.presentations.clear();
     }
 }
+
+const WORKGROUPS: [[u32; 3]; 2] = [
+    crate::shader::builtin::CLOUDS_3D_RAYMARCH_WORKGROUP_SIZE,
+    crate::shader::builtin::CLOUDS_3D_RESOLVE_HISTORY_WORKGROUP_SIZE,
+];

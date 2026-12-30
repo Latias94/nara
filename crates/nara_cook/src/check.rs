@@ -43,6 +43,7 @@ pub enum CheckFixAction {
 
 #[derive(Debug, Clone, serde::Serialize)]
 pub struct SafeFixReport {
+    pub transaction_id: Option<String>,
     pub dry_run: bool,
     pub applied: bool,
     pub actions: Vec<CheckFixAction>,
@@ -155,8 +156,8 @@ fn fix_scan(
     if stop() {
         return Err(crate::source::Cancelled.into());
     }
-    let affected_paths = if dry_run {
-        tx.preflight(&mut |_| Ok(())).map_err(map)?
+    let (transaction_id, affected_paths) = if dry_run {
+        (None, tx.preflight(&mut |_| Ok(())).map_err(map)?)
     } else {
         let result = tx.commit_with_hooks(
             &mut |paths| {
@@ -180,7 +181,11 @@ fn fix_scan(
         if matches!(&result, Err(TxError::Io(e)) if e.kind() == io::ErrorKind::Interrupted) {
             return Err(crate::source::Cancelled.into());
         }
-        result.map_err(map)?.affected_paths
+        let report = result.map_err(map)?;
+        (
+            (!report.transaction_id.is_empty()).then_some(report.transaction_id),
+            report.affected_paths,
+        )
     };
     diagnostics.retain(|d| {
         !actions.iter().any(|a| match a {
@@ -196,6 +201,7 @@ fn fix_scan(
         })
     });
     Ok(SafeFixReport {
+        transaction_id,
         action: "check_fix",
         dry_run,
         applied: !dry_run && !actions.is_empty(),
@@ -214,6 +220,14 @@ fn same_inventory(a: &AssetScanReport, b: &AssetScanReport) -> bool {
             .records()
             .map(|r| (r, a.byte_size(r.path())))
             .eq(b.database.records().map(|r| (r, b.byte_size(r.path()))))
+}
+
+/// Recover the structured journal cause retained by the project error adapter.
+pub fn fix_transaction_error(error: &ProjectCheckError) -> Option<&TxError> {
+    let ProjectCheckError::Assets(AssetScanError::Io { source, .. }) = error else {
+        return None;
+    };
+    source.get_ref()?.downcast_ref()
 }
 
 fn tx_project_error(project_dir: &Path, error: TxError) -> ProjectCheckError {
@@ -242,6 +256,16 @@ pub fn check_project_interruptible(
     options: CheckOptions,
     stop: &mut dyn FnMut() -> bool,
 ) -> Result<Vec<Diagnostic>, ProjectCheckError> {
+    check_project_with_observer(project_dir, options, stop, |_| {})
+}
+
+/// Notify the caller at commit, before a later rescan or diagnostic can fail.
+pub fn check_project_with_observer(
+    project_dir: &Path,
+    options: CheckOptions,
+    stop: &mut dyn FnMut() -> bool,
+    committed: impl FnOnce(&SafeFixReport),
+) -> Result<Vec<Diagnostic>, ProjectCheckError> {
     if stop() {
         return Err(crate::source::Cancelled.into());
     }
@@ -257,6 +281,7 @@ pub fn check_project_interruptible(
     let scan = if options.fix_sidecars {
         let mut hook = |_: &[String]| Ok(());
         let fix_report = fix_scan(&session, &before, false, &mut hook, &mut || Ok(()), stop)?;
+        committed(&fix_report);
         diagnostics.extend(fix_report.actions.iter().map(|action| match action {
             CheckFixAction::CreateSidecar { path, asset_id, .. } => {
                 let mut diagnostic = Diagnostic::new(

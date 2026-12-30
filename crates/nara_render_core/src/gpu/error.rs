@@ -2,6 +2,11 @@
 pub enum WgpuRenderError {
     #[error("WGPU device was lost")]
     DeviceLost,
+    #[error("pipeline {label} exceeds the device contract: {violation:?}")]
+    PipelineRequirements {
+        label: &'static str,
+        violation: nara_render_frame::PipelineRequirementViolation,
+    },
     #[error("the GPU epoch is not admitting work")]
     DeviceUnavailable,
     #[error("another operation owns the GPU boundary")]

@@ -6,7 +6,7 @@ directory.
 
 ```text
 cargo install --locked --path crates/nara_cli --bin nara
-nara new ../my-game --nara-checkout .
+nara new ../my-game --engine-path .
 cd ../my-game
 nara check
 cargo run
@@ -31,7 +31,7 @@ For a hand-written Cargo project, choose the Nara profile that matches how you p
 Set `default-features = false` on the `nara` dependency when selecting a runtime profile. When
 depending on a local Nara checkout with `desktop-winit`, add its vendored `winit` patch to your
 workspace root manifest. Cargo only applies patches declared at the consuming workspace root.
-`nara new --nara-checkout` writes this patch for you. Adjust the path for your checkout layout.
+`nara new ../my-game --engine-path .` writes this patch for you. Adjust the path for your checkout layout.
 
 ```toml
 [patch.crates-io]
@@ -40,7 +40,7 @@ winit = { path = "../nara/vendor/winit" }
 
 Use `dev-2d` to prototype with `load_image` and `UiDocument::new`. When migrating a code-first
 HUD from `dev-2d` to `full-2d`, compile `.fret` sources to `.fretb` bytecode with
-`nara build ui hud.fret --out hud.fretb` (or `nara::ui::compile_fretb` under `ui-source`) and
+`nara ui compile hud.fret --out hud.fretb` (or `nara::ui::compile_fretb` under `ui-source`) and
 load them with `UiDocument::from_fretb` (which auto-binds declared externs and actions, with
 `from_fretb_with_bindings` available as an explicit allowlist). In the generated starter, `source`
 enables project-asset preview. For shipping cooked projects, resolve assets through `AssetServer`
@@ -69,11 +69,11 @@ audio. KTX2 images require a custom importer. Author scenes and prefabs in RON a
 ```text
 nara inspect scene main.scene.ron --json
 nara inspect asset sprite.prefab.ron --json
-nara inspect schema refresh --trusted
+nara asset schema-refresh --trusted
 ```
 
 The game and the schema exporter call `register_game_components` in `src/lib.rs`. Register a new
-scene component there after deriving `Component` and `Schema`. `nara inspect schema refresh --trusted` updates
+scene component there after deriving `Component` and `Schema`. `nara asset schema-refresh --trusted` updates
 `.nara/derived/schema/authoring.json`. Use `nara inspect schema` to read the cached catalog. `--trusted` runs the
 project's Cargo and Rust code.
 
@@ -193,8 +193,8 @@ project root in ignore rules. Move the sidecar with its source if you reorganize
 ```text
 nara check --fix
 cargo generate-lockfile
-nara build cook --trusted
-nara build export --out ../my-game-desktop --trusted
+nara build --trusted
+nara export --out ../my-game-desktop --trusted
 ```
 
 Cook expands prefabs and writes `.nara/derived/cook/game.npak` and the segmented delivery files. Cook and Export
@@ -209,13 +209,13 @@ For WebGPU, install `wasm32-unknown-unknown` with `rustup target add` and instal
 HTTPS and open it in a WebGPU-capable browser.
 
 ```text
-nara build export --target web --out ../my-game-web --trusted
+nara export --target web --out ../my-game-web --trusted
 python -m http.server --directory ../my-game-web
 ```
 
 ## Check a cooked build
 
-Use `nara check --scenes` to check scene structure and delivery references. Install the GPU
+Use `nara check --scope scenes` to check scene structure and delivery references. Install the GPU
 helper from the engine checkout to capture the cooked scene and verify its runtime entity budget.
 
 ```text
@@ -225,7 +225,7 @@ cargo install --locked --path tools/nara_shot --bin nara-shot
 From the game directory, run
 
 ```text
-nara capture --offline --out first-frame.png --json
+nara capture scene --out first-frame.png --json
 nara verify budget --scene main.scene.ron --trusted --max-entities 250
 ```
 

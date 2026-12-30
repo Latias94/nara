@@ -148,7 +148,7 @@ fn delivery_selection_tracks_the_published_path() {
         panic!("expected one published scene");
     };
     assert!(project_scene.selected_for_delivery);
-    assert!(project_scene.next_step.contains("Run nara cook"));
+    assert!(project_scene.next_step.contains("Run nara build"));
 
     select(
         root,

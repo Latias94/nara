@@ -48,6 +48,8 @@ pub struct BackgroundOpStatus {
     pub report_unavailable_reason: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub summary: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub receipt: Option<Value>,
 }
 
 struct OpEntry {
@@ -175,6 +177,23 @@ impl BackgroundOpManager {
     where
         F: FnOnce(Arc<AtomicBool>) -> Result<Value, Value> + Send + 'static,
     {
+        self.spawn_with_execution(kind, move |cancel| (work(cancel), None))
+    }
+
+    pub(crate) fn spawn_with_execution<F>(
+        &self,
+        kind: impl Into<String>,
+        work: F,
+    ) -> BackgroundOpStatus
+    where
+        F: FnOnce(
+                Arc<AtomicBool>,
+            ) -> (
+                Result<Value, Value>,
+                Option<crate::workflow::operation::Execution>,
+            ) + Send
+            + 'static,
+    {
         let id_num = self.seq.fetch_add(1, Ordering::Relaxed);
         let op_id = format!("op-{}-{id_num:06}", self.session_tag);
         let kind = kind.into();
@@ -190,6 +209,7 @@ impl BackgroundOpManager {
             report_revision: None,
             report_unavailable_reason: None,
             summary: None,
+            receipt: None,
         };
         let finished_handles = {
             let mut state = self.state.lock().unwrap_or_else(|e| e.into_inner());
@@ -219,17 +239,28 @@ impl BackgroundOpManager {
                     state: Arc::clone(&manager.state),
                     worker_done: Arc::clone(&manager.worker_done),
                 };
-                let outcome = match catch_unwind(AssertUnwindSafe(|| work(Arc::clone(&cancel)))) {
-                    Ok(result) => result,
-                    Err(_) => Err(json!({
-                        "ok": false,
-                        "summary": "background operation panicked",
-                    })),
-                };
-                let (succeeded, payload) = match outcome {
+                let (outcome, execution) =
+                    match catch_unwind(AssertUnwindSafe(|| work(Arc::clone(&cancel)))) {
+                        Ok(result) => result,
+                        Err(_) => (
+                            Err(json!({
+                                "ok": false,
+                                "summary": "background operation panicked",
+                            })),
+                            None,
+                        ),
+                    };
+                let (succeeded, mut payload) = match outcome {
                     Ok(val) => (true, val),
                     Err(val) => (false, val),
                 };
+                let committed = execution
+                    .as_ref()
+                    .is_some_and(|e| e.applied == Some(true) || e.needs_recovery);
+                let receipt = execution.map(|e| {
+                    e.attach(&mut payload, !succeeded, None);
+                    payload["receipt"].clone()
+                });
                 let revision = manager.next_revision();
                 let report = manager.prepare_report(&payload, revision.clone(), true);
                 let summary = payload
@@ -237,8 +268,7 @@ impl BackgroundOpManager {
                     .and_then(Value::as_str)
                     .map(str::to_owned);
 
-                // Perform terminal state check and transition atomically under one lock so
-                // a cancellation request always settles as Cancelled.
+                // A confirmed publish remains visible even when the report exceeds storage limits.
                 let mut state = manager.state.lock().unwrap_or_else(|e| e.into_inner());
                 let report_id = report.map(|(id, report)| state.insert_report(id, report));
                 if let Some(entry) = state.ops.get_mut(&worker_op_id) {
@@ -246,7 +276,8 @@ impl BackgroundOpManager {
                         == BackgroundOpState::CancelRequested
                         || entry.cancel.load(Ordering::Acquire);
                     if !entry.worker_completed() {
-                        entry.status.state = if already_cancelled {
+                        entry.status.receipt = receipt;
+                        entry.status.state = if already_cancelled && !committed {
                             BackgroundOpState::Cancelled
                         } else if succeeded {
                             BackgroundOpState::Completed
@@ -587,4 +618,20 @@ mod tests {
             status.report_unavailable_reason.is_some()
         );
     }
+}
+
+#[test]
+fn cancellation_after_publication_preserves_the_terminal_receipt() {
+    let ops = BackgroundOpManager::new();
+    let handle = ops.spawn_with_execution("apply", |cancel| {
+        cancel.store(true, Ordering::Release);
+        (
+            Ok(json!({})),
+            Some(crate::workflow::operation::Execution::known(true)),
+        )
+    });
+    assert!(ops.wait_all(Duration::from_secs(5)));
+    let status = ops.status(&handle.op_id).unwrap();
+    assert_eq!(status.state, BackgroundOpState::Completed);
+    assert_eq!(status.receipt.unwrap()["applied"], true);
 }

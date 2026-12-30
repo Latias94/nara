@@ -67,7 +67,7 @@ fn inspect_and_check_keep_stdout_machine_readable() {
 
     let output = cli(root)
         .env("CARGO", root.join("no-cargo"))
-        .args(["inspect", "project", ".", "--json"])
+        .args(["inspect", "project", "--json"])
         .output()
         .unwrap();
     let inspected = payload(&output, false);
@@ -79,7 +79,7 @@ fn inspect_and_check_keep_stdout_machine_readable() {
     assert!(!root.join(".nara").exists());
 
     let before = directory_contents(root);
-    let output = cli(root).args(["check", ".", "--json"]).output().unwrap();
+    let output = cli(root).args(["check", "--json"]).output().unwrap();
     let checked = payload(&output, false);
     assert_eq!(checked["diagnostics"], inspected["diagnostics"]);
     assert!(
@@ -91,7 +91,7 @@ fn inspect_and_check_keep_stdout_machine_readable() {
     assert_eq!(directory_contents(root), before);
 
     let output = cli(root)
-        .args(["check", ".", "--json", "--fix"])
+        .args(["check", "--json", "--fix"])
         .output()
         .unwrap();
     let fixed = payload(&output, true);
@@ -136,7 +136,7 @@ fn inspect_and_check_keep_stdout_machine_readable() {
     fs::remove_file(root.join("assets/unclaimed.csv")).unwrap();
 
     fs::write(root.join("nara.toml"), "broken manifest").unwrap();
-    let output = cli(root).args(["check", ".", "--json"]).output().unwrap();
+    let output = cli(root).args(["check", "--json"]).output().unwrap();
     let failed = payload(&output, false);
     assert_eq!(failed["ok"], false);
     assert_eq!(failed["diagnostics"][0]["stage"], "manifest");
@@ -200,7 +200,6 @@ fn verify_exit_codes_and_badges_distinguish_failures_from_tool_errors() {
         .args([
             "inspect",
             "space",
-            ".",
             "--scene",
             "test.scene.ron",
             "--digest",
@@ -278,7 +277,7 @@ fn write_verify_asset(root: &Path, path: &str, id: &str, importer: &str, content
 fn verify_static(root: &Path, code: i32) -> Value {
     let output = cli(root)
         .env("CARGO", root.join("unavailable-cargo"))
-        .args(["check", ".", "--json"])
+        .args(["check", "--json"])
         .output()
         .unwrap();
     assert_eq!(
@@ -520,7 +519,7 @@ fn check_requires_baozi_importer_to_validate_custom_model_settings() {
         check_project(root).unwrap()[0].code,
         "nara.import.baozi_unavailable"
     );
-    let output = cli(root).args(["check", ".", "--json"]).output().unwrap();
+    let output = cli(root).args(["check", "--json"]).output().unwrap();
     let report = payload(&output, false);
     assert_eq!(report["ok"], false);
     let diagnostic = &report["diagnostics"][0];
@@ -547,7 +546,7 @@ fn check_validates_empty_model_settings_without_decoding_the_model() {
     let root = root.path();
     project(root, "");
     fs::write(root.join("assets/triangle.gltf"), b"invalid glTF").unwrap();
-    let check = || cli(root).args(["check", ".", "--json"]).output().unwrap();
+    let check = || cli(root).args(["check", "--json"]).output().unwrap();
     write_model_sidecar(root, "()");
     let defaults = payload(&check(), true);
     assert_eq!(defaults["ok"], true);
@@ -578,7 +577,7 @@ fn schema_prints_the_catalog_by_default_and_an_envelope_with_json() {
     let expected = ComponentSchemaCatalog::default().to_json_string().unwrap();
     fs::write(&path, &expected).unwrap();
     let output = cli(root.path())
-        .args(["inspect", "schema", "."])
+        .args(["inspect", "schema"])
         .output()
         .unwrap();
     assert!(output.status.success());
@@ -588,7 +587,7 @@ fn schema_prints_the_catalog_by_default_and_an_envelope_with_json() {
     );
     assert!(output.stderr.is_empty());
     let output = cli(root.path())
-        .args(["inspect", "schema", ".", "--json"])
+        .args(["inspect", "schema", "--json"])
         .output()
         .unwrap();
     let report = payload(&output, true);
@@ -628,15 +627,8 @@ fn inspect_and_check_report_unmatched_model_override_slots() {
     assert_eq!(denied_report["ok"], false);
     assert_eq!(denied_report["diagnostics"][0]["severity"], "warning");
     for args in [
-        &[
-            "inspect",
-            "asset",
-            ".",
-            "--trusted",
-            "triangle.obj",
-            "--json",
-        ][..],
-        &["check", ".", "--json"][..],
+        &["inspect", "asset", "--trusted", "triangle.obj", "--json"][..],
+        &["check", "--json"][..],
     ] {
         let output = cli(root).args(args).output().unwrap();
         let report = payload(&output, true);
@@ -677,7 +669,7 @@ fn inspect_and_check_report_unmatched_model_override_slots() {
         .unwrap()
         .replace("material_overrides", "material_override");
     fs::write(sidecar, invalid).unwrap();
-    let output = cli(root).args(["check", ".", "--json"]).output().unwrap();
+    let output = cli(root).args(["check", "--json"]).output().unwrap();
     let report = payload(&output, false);
     assert_eq!(report["diagnostics"][0]["code"], "nara.import.failed");
     assert_eq!(report["diagnostics"][0]["path"], "assets/triangle.obj");
@@ -696,7 +688,7 @@ fn json_usage_errors_have_a_payload() {
     for arguments in [
         ["inspect", ".", "--scene", "level", "--asset", "model"].as_slice(),
         &["verify", "unknown"],
-        &["verify", "replay", "rn"],
+        &["replay", "rn"],
         &["new", "fixture"],
         &["inspect", "schema", "--bad-flag"],
         &["check", "--color", "invalid"],
@@ -723,7 +715,7 @@ fn json_usage_errors_have_a_payload() {
     assert_eq!(output.status.code(), Some(2));
     let stderr = String::from_utf8_lossy(&output.stderr);
     assert!(
-        stderr.contains("expected verify gameplay, perf, budget, replay or all"),
+        stderr.contains("unrecognized subcommand 'unknown'"),
         "{stderr}"
     );
 }
@@ -742,8 +734,7 @@ fn shot_checks_the_helper_version_without_building_or_creating_sidecars() {
             .env("CARGO", root.join("unavailable-cargo"))
             .args([
                 "capture",
-                "--offline",
-                ".",
+                "scene",
                 "--archive",
                 "game.npak",
                 "--out",
@@ -787,13 +778,12 @@ fn shot_rejects_invalid_capture_options_and_protected_outputs_before_cooking() {
         vec!["--color-conversion", "srgb-premultiplied"],
         vec!["--backend", "unknown"],
         vec!["--compare", "ref.png"],
-        vec!["--timeout-secs", "3601"],
+        vec!["--timeout", "3601s"],
     ] {
         let output = cli(root.path())
             .args([
                 "capture",
-                "--offline",
-                ".",
+                "scene",
                 "--out",
                 "result.png",
                 "--cook",
@@ -819,8 +809,7 @@ fn shot_rejects_invalid_capture_options_and_protected_outputs_before_cooking() {
     let output = cli(root.path())
         .args([
             "capture",
-            "--offline",
-            ".",
+            "scene",
             "--out",
             "./ref.png",
             "--archive",
@@ -847,8 +836,7 @@ fn shot_rejects_invalid_capture_options_and_protected_outputs_before_cooking() {
         cli(root.path())
             .args([
                 "capture",
-                "--offline",
-                ".",
+                "scene",
                 "--out",
                 out,
                 "--archive",
@@ -933,8 +921,7 @@ fn shot_is_supervised_in_the_helper_directory_and_json_survives_backpressure() {
         let mut command = cli(root);
         command.args([
             "capture",
-            "--offline",
-            ".",
+            "scene",
             "--archive",
             "game.npak",
             "--out",
@@ -949,10 +936,7 @@ fn shot_is_supervised_in_the_helper_directory_and_json_survives_backpressure() {
         ]);
         command
     };
-    let result = shot("wait.png")
-        .args(["--timeout-secs", "1"])
-        .output()
-        .unwrap();
+    let result = shot("wait.png").args(["--timeout", "1s"]).output().unwrap();
     assert_eq!(
         payload(&result, false)["diagnostics"][0]["code"],
         "nara.shot.helper_timeout"
@@ -1045,7 +1029,7 @@ fn shot_is_supervised_in_the_helper_directory_and_json_survives_backpressure() {
     )).unwrap();
     for trusted in [false, true] {
         let mut command = cli(root);
-        command.args(["capture", "--offline", "."]);
+        command.args(["capture", "scene"]);
         if trusted {
             command.arg("--trusted");
             command.env("CARGO_TARGET_DIR", fixture_target("cli-shot-schema"));
@@ -1085,7 +1069,7 @@ fn shot_is_supervised_in_the_helper_directory_and_json_survives_backpressure() {
 
     let baked = cli(root)
         .args([
-            "build",
+            "asset",
             "bake-lighting",
             "--scene",
             SELECTED,
@@ -1114,10 +1098,7 @@ fn shot_is_supervised_in_the_helper_directory_and_json_survives_backpressure() {
     )).unwrap();
     fs::remove_file(root.join("assets/chosen.scene.ron")).unwrap();
     assert!(root.join("assets/chosen.scene.ron.meta").exists());
-    let cook = cli(root)
-        .args(["build", "cook", "--json"])
-        .output()
-        .unwrap();
+    let cook = cli(root).args(["build", "--json"]).output().unwrap();
     assert_eq!(
         payload(&cook, true)["delivery_scenes"][0]["freshness"],
         "pinned"
@@ -1126,8 +1107,7 @@ fn shot_is_supervised_in_the_helper_directory_and_json_survives_backpressure() {
         let mut command = cli(root);
         command.args([
             "capture",
-            "--offline",
-            ".",
+            "scene",
             "--out",
             "cooked.png",
             "--helper",
@@ -1214,16 +1194,8 @@ fn delivery_json_preserves_missing_product_and_owner_coordinates() {
     );
 
     for options in [
-        &["build", "cook", ".", "--json"][..],
-        &[
-            "build",
-            "export",
-            ".",
-            "--out",
-            "dist",
-            "--trusted",
-            "--json",
-        ],
+        &["build", "--json"][..],
+        &["export", "--out", "dist", "--trusted", "--json"],
     ] {
         let output = cli(root).args(options).output().unwrap();
         let failed = payload(&output, false);
@@ -1315,7 +1287,7 @@ fn trusted_delivery_streams_logs_and_keeps_compiler_diagnostics_in_json() {
             .unwrap()
     };
 
-    let cooked = run(&["build", "cook", ".", "--trusted", "--json"]);
+    let cooked = run(&["build", "--trusted", "--json"]);
     let report = payload(&cooked, true);
     assert_eq!(report["ok"], true);
     assert_eq!(report["assets"], 1);
@@ -1323,9 +1295,7 @@ fn trusted_delivery_streams_logs_and_keeps_compiler_diagnostics_in_json() {
     let lockfile = fs::read(root.join("Cargo.lock")).unwrap();
 
     let exported = run(&[
-        "build",
         "export",
-        ".",
         "--preset",
         "release",
         "--trusted",
@@ -1381,17 +1351,9 @@ fn trusted_delivery_streams_logs_and_keeps_compiler_diagnostics_in_json() {
     );
 
     for args in [
-        &["inspect", "schema", ".", "refresh", "--trusted", "--json"][..],
-        &["build", "cook", ".", "--trusted", "--json"],
-        &[
-            "build",
-            "export",
-            ".",
-            "--trusted",
-            "--json",
-            "--out",
-            "noisy-dist",
-        ],
+        &["asset", "schema-refresh", "--trusted", "--json"][..],
+        &["build", "--trusted", "--json"],
+        &["export", "--trusted", "--json", "--out", "noisy-dist"],
     ] {
         let mut child = cli(root)
             .env("CARGO_TARGET_DIR", fixture_target("cli-trusted-delivery"))
@@ -1427,15 +1389,7 @@ fn trusted_delivery_streams_logs_and_keeps_compiler_diagnostics_in_json() {
         "compile_error!(\"delivery compiler marker\"); fn main() {}",
     )
     .unwrap();
-    let failed = run(&[
-        "build",
-        "export",
-        ".",
-        "--trusted",
-        "--out",
-        "failed-dist",
-        "--json",
-    ]);
+    let failed = run(&["export", "--trusted", "--out", "failed-dist", "--json"]);
     let report = payload(&failed, false);
     assert_eq!(report["ok"], false);
     assert!(String::from_utf8_lossy(&failed.stderr).contains("delivery compiler marker"));
@@ -1522,27 +1476,34 @@ fn retired_commands_are_never_aliases() {
     let help = cli(root.path()).arg("--help").output().unwrap();
     let help = String::from_utf8(help.stdout).unwrap();
     assert!(!help.contains("__probe-worker"));
-    for (old, new) in [
-        ("dev", "run --source"),
-        ("play", "run"),
-        ("cook", "build cook"),
-        ("export", "build export"),
-        ("bake-lighting", "build bake-lighting"),
-        ("replay", "verify replay"),
-        ("shot", "capture --offline"),
-        ("schema", "inspect schema"),
-        ("ui", "build ui"),
-        ("migrate-camera", "migrate camera"),
-        ("migrate-spatial", "migrate spatial"),
-        ("chek", "check"),
+    for old in [
+        "dev",
+        "play",
+        "cook",
+        "shot",
+        "schema",
+        "bake-lighting",
+        "migrate camera",
+        "migrate spatial",
+        "build cook",
+        "build export",
+        "build ui",
+        "build codegen",
+        "build bake-lighting",
+        "verify replay",
+        "session cancel",
+        "check .",
+        "run --supervised",
+        "capture --session 1",
     ] {
-        let output = cli(root.path()).args([old, "--help"]).output().unwrap();
-        assert_eq!(output.status.code(), Some(2));
-        let err = String::from_utf8(output.stderr).unwrap();
-        assert!(
-            err.contains(&format!("did you mean 'nara {new}'?")),
-            "{err}"
-        );
+        let output = cli(root.path())
+            .args(old.split_whitespace())
+            .arg("--json")
+            .output()
+            .unwrap();
+        assert_eq!(output.status.code(), Some(2), "{old}");
+        assert_eq!(payload(&output, false)["failure_kind"], "usage");
+        assert!(output.stderr.is_empty());
     }
 }
 
@@ -1558,7 +1519,7 @@ fn global_formats_limit_and_preview_preserve_exit_and_files() {
     let output = cli(root)
         .args([
             "--project=.",
-            "--message-format",
+            "--format",
             "json",
             "check",
             "--fix",
@@ -1581,7 +1542,7 @@ fn global_formats_limit_and_preview_preserve_exit_and_files() {
         .args([
             "-q",
             "check",
-            "--message-format=json-lines",
+            "--format=json-lines",
             "--max-diagnostics",
             "1",
         ])
@@ -1611,7 +1572,7 @@ fn global_formats_limit_and_preview_preserve_exit_and_files() {
         for color in ["never", "auto"] {
             let out = cli(root)
                 .env_remove("NO_COLOR")
-                .args(["--color", color, "check", "--message-format", format])
+                .args(["--color", color, "check", "--format", format])
                 .output()
                 .unwrap();
             let err = String::from_utf8(out.stderr).unwrap();
@@ -1775,8 +1736,8 @@ fn catalog_and_session_cli_report_actual_state() {
     #[cfg(feature = "delivery")]
     {
         let r = run(&["capture", "--session", "1", "--out", "shot.png"]);
-        assert_eq!(r.status.code(), Some(3));
-        assert_eq!(payload(&r, false)["domain"], "live_game");
+        assert_eq!(r.status.code(), Some(2));
+        assert_eq!(payload(&r, false)["failure_kind"], "usage");
     }
 }
 
@@ -1791,7 +1752,7 @@ fn check_collects_multiple_ui_and_shader_errors_and_build_ui_is_structured() {
     }
     let run = |args: &[&str]| cli(root).args(args).arg("--json").output().unwrap();
     let before = directory_contents(root);
-    let r = payload(&run(&["check", "--ui"]), false);
+    let r = payload(&run(&["check", "--scope", "ui"]), false);
     let errors = r["diagnostics"]
         .as_array()
         .unwrap()
@@ -1811,9 +1772,9 @@ fn check_collects_multiple_ui_and_shader_errors_and_build_ui_is_structured() {
         4,
         "{r}"
     );
-    let r = payload(&run(&["check", "--shaders"]), false);
+    let r = payload(&run(&["check", "--scope", "shaders"]), false);
     assert_eq!(r["diagnostics"].as_array().unwrap().len(), 2, "{r}");
-    let build = ["build", "ui", "assets/a.fret", "--out", "hud.fretb"];
+    let build = ["ui", "compile", "assets/a.fret", "--out", "hud.fretb"];
     let r = payload(&run(&build), false);
     assert_eq!(r["diagnostics"][0]["primary_span"]["line"], 1, "{r}");
     fs::write(
@@ -1821,7 +1782,10 @@ fn check_collects_multiple_ui_and_shader_errors_and_build_ui_is_structured() {
         "@fret(1)\nexport component Hud() { frame }\n",
     )
     .unwrap();
-    assert_eq!(payload(&run(&build), true)["output"], "hud.fretb");
+    assert_eq!(
+        payload(&run(&build), true)["output"],
+        serde_json::json!(root.join("hud.fretb"))
+    );
 }
 
 #[test]
@@ -1916,7 +1880,7 @@ fn multi_file_fret_check_accepts_imports_and_pinpoints_child_module_errors() {
     .unwrap();
 
     let ok_out = cli(root)
-        .args(["check", "--ui", "--json"])
+        .args(["check", "--scope", "ui", "--json"])
         .output()
         .unwrap();
     assert!(
@@ -1932,7 +1896,7 @@ fn multi_file_fret_check_accepts_imports_and_pinpoints_child_module_errors() {
     )
     .unwrap();
     let err_out = cli(root)
-        .args(["check", "--ui", "--json"])
+        .args(["check", "--scope", "ui", "--json"])
         .output()
         .unwrap();
     assert_eq!(err_out.status.code(), Some(1));
@@ -1965,7 +1929,7 @@ fn readonly_assets_scenes_and_unavailable_commands_enforce_honest_contracts() {
 
     // Read-only `nara check --assets` must open metadata-only (exit 1 for missing sidecar, NOT exit 3 untrusted tool).
     let assets_out = cli(root)
-        .args(["check", "--assets", "--json"])
+        .args(["check", "--scope", "assets", "--json"])
         .output()
         .unwrap();
     assert_eq!(
@@ -1986,7 +1950,7 @@ fn readonly_assets_scenes_and_unavailable_commands_enforce_honest_contracts() {
 
     // `nara check --scenes` must retain missing-sidecar errors for .scene.ron files instead of exiting 0.
     let scenes_out = cli(root)
-        .args(["check", "--scenes", "--json"])
+        .args(["check", "--scope", "scenes", "--json"])
         .output()
         .unwrap();
     assert_eq!(
@@ -2007,7 +1971,7 @@ fn readonly_assets_scenes_and_unavailable_commands_enforce_honest_contracts() {
 
     // `build codegen` runs real metadata-only codegen and `asset mv --dry-run` validates source paths.
     let codegen = cli(root)
-        .args(["build", "codegen", "--check", "--json"])
+        .args(["codegen", "--check", "--json"])
         .output()
         .unwrap();
     assert_eq!(codegen.status.code(), Some(1));
@@ -2144,7 +2108,7 @@ fn sprite_slice_and_atlas_cli_run_dry_and_write_atomically() {
             "--rows",
             "1",
             "--dry-run",
-            "--output",
+            "--out",
             "assets/hero.flipbook.ron",
             "--json",
         ])
@@ -2175,7 +2139,7 @@ fn sprite_slice_and_atlas_cli_run_dry_and_write_atomically() {
             "--max-size",
             "256",
             "--dry-run",
-            "--output",
+            "--out",
             "assets/out/sheet.json",
             "--json",
         ])
@@ -2204,7 +2168,7 @@ fn sprite_slice_and_atlas_cli_run_dry_and_write_atomically() {
             "2",
             "--rows",
             "1",
-            "--output",
+            "--out",
             "assets/hero.flipbook.ron",
             "--json",
         ])
@@ -2225,7 +2189,7 @@ fn sprite_slice_and_atlas_cli_run_dry_and_write_atomically() {
             "2",
             "--rows",
             "1",
-            "--output",
+            "--out",
             "assets/hero.flipbook.ron",
             "--json",
         ])
@@ -2247,7 +2211,7 @@ fn sprite_slice_and_atlas_cli_run_dry_and_write_atomically() {
             "2",
             "--rows",
             "1",
-            "--output",
+            "--out",
             "assets/hero.flipbook.ron",
             "--overwrite",
             "--json",
@@ -2268,7 +2232,7 @@ fn sprite_slice_and_atlas_cli_run_dry_and_write_atomically() {
             "1",
             "--max-size",
             "256",
-            "--output",
+            "--out",
             "assets/out/sheet.json",
             "--json",
         ])
@@ -2285,7 +2249,7 @@ fn sprite_slice_and_atlas_cli_run_dry_and_write_atomically() {
             "asset",
             "sprite-atlas",
             "assets/sprites",
-            "--output",
+            "--out",
             "assets/out/sheet.json",
             "--json",
         ])
@@ -2329,7 +2293,7 @@ fn sprite_cli_confines_sources_and_uncreated_outputs() {
             },
         ])
         .arg(src)
-        .arg("--output")
+        .arg("--out")
         .arg(output)
         .args(["--json", "--overwrite"]);
         if slice {
@@ -2382,23 +2346,31 @@ fn sprite_help_matches_parser() {
     let help = String::from_utf8(output.stdout).unwrap();
     for (action, flags) in [
         (
-            "sprite-atlas <source_dir>",
+            "sprite-atlas",
             "--padding --extrude --max-size --allow-rotation",
         ),
         (
-            "sprite-slice <source>",
+            "sprite-slice",
             "--cols --rows --cell-width --cell-height --alpha-islands",
         ),
     ] {
-        let usage = help.lines().find(|l| l.contains(action)).unwrap();
+        assert!(help.contains(action));
+        let usage = String::from_utf8(
+            cli(temp.path())
+                .args(["asset", action, "--help"])
+                .output()
+                .unwrap()
+                .stdout,
+        )
+        .unwrap();
         for flag in flags
             .split_whitespace()
-            .chain(["--overwrite", "--dry-run", "--output"])
+            .chain(["--overwrite", "--dry-run", "--out"])
         {
             assert!(usage.contains(flag), "{usage}");
         }
     }
-    assert!(help.contains("mutually exclusive"));
+
     let out = cli(temp.path())
         .args([
             "asset",
@@ -2434,7 +2406,7 @@ fn sprite_non_utf8_paths_are_usage_errors_before_publication() {
             "asset",
             "sprite-slice",
             "source.png",
-            "--output",
+            "--out",
             "x.flipbook.ron",
             "--alpha-islands",
             "--json",
@@ -2470,7 +2442,7 @@ fn wave_102a_requests_parse_before_dispatch_and_preserve_the_envelope() {
             "baseline.json",
             "--target-tick",
             "12",
-            "--binary",
+            "--bin",
             "game",
             "--release",
         ],
@@ -2485,7 +2457,7 @@ fn wave_102a_requests_parse_before_dispatch_and_preserve_the_envelope() {
                 "assets/a.png",
                 "--overwrite",
                 "--dry-run",
-                "--editor-ipc",
+                "--editor-ipc-dir",
                 "ipc",
                 "--settings",
                 "()",
@@ -2499,7 +2471,7 @@ fn wave_102a_requests_parse_before_dispatch_and_preserve_the_envelope() {
                 "assets/b.png",
                 "--overwrite",
                 "--dry-run",
-                "--editor-ipc",
+                "--editor-ipc-dir",
                 "ipc",
             ]
         };
@@ -2514,18 +2486,17 @@ fn wave_102a_requests_parse_before_dispatch_and_preserve_the_envelope() {
         }
         args.clear();
     }
-    let r = run(&["codegen", "--check", "--editor-ipc", "ipc"], 1);
+    let r = run(&["codegen", "--check", "--editor-ipc-dir", "ipc"], 1);
     assert_eq!(r["check"], true);
     assert_eq!(r["editor_ipc"], "ipc");
     assert_eq!(r["diagnostics"][0]["code"], "nara.codegen.out_of_date");
 
-    let r = run(&["build", "codegen", "--editor-ipc", "ipc"], 3);
+    let r = run(&["codegen", "--editor-ipc-dir", "ipc"], 3);
     assert_eq!(r["check"], false);
     assert_eq!(r["editor_ipc"], "ipc");
     assert_eq!(r["diagnostics"][0]["code"], "nara.codegen.failed");
     for args in [
         &[
-            "verify",
             "replay",
             "run",
             "--log",
@@ -2538,7 +2509,6 @@ fn wave_102a_requests_parse_before_dispatch_and_preserve_the_envelope() {
             "1",
         ][..],
         &[
-            "verify",
             "replay",
             "run",
             "--log=x",
@@ -2553,8 +2523,8 @@ fn wave_102a_requests_parse_before_dispatch_and_preserve_the_envelope() {
         &["asset", "apply", "a", "--target-height", "NaN"][..],
         &["asset", "apply", "assets/a.png", "assets/b.png"],
         &["session", "rebuild", "--mode", "unsafe"],
-        &["verify", "replay", "run", "--log=x", "--drive", "unknown"],
-        &["verify", "replay", "run", "--log=x", "--continue-ticks=0"],
+        &["replay", "run", "--log=x", "--drive", "unknown"],
+        &["replay", "run", "--log=x", "--continue-ticks=0"],
     ] {
         run(args, 2);
     }
@@ -2593,6 +2563,7 @@ fn wave_102a_asset_ops_codegen_and_check_fix_work_end_to_end() {
     let dry = payload(&out, true);
     assert_eq!(dry["applied"], false);
     assert_eq!(dry["preserved_asset_id"], HERO_ID);
+    assert!(dry["receipt"]["transaction_id"].is_null());
     assert_eq!(directory_contents(root), before);
 
     // 2. Real `asset mv` preserves UUID and moves both files atomically.
@@ -2608,6 +2579,13 @@ fn wave_102a_asset_ops_codegen_and_check_fix_work_end_to_end() {
         .unwrap();
     let moved = payload(&out, true);
     assert_eq!(moved["applied"], true);
+    assert_eq!(moved["receipt"]["applied"], true);
+    assert!(
+        moved["transaction_id"]
+            .as_str()
+            .is_some_and(|id| !id.is_empty())
+    );
+    assert_eq!(moved["receipt"]["transaction_id"], moved["transaction_id"]);
     assert_eq!(moved["preserved_asset_id"], HERO_ID);
     assert!(!root.join("assets/a/hero.png").exists());
     assert!(root.join("assets/b/hero.png.meta").is_file());
@@ -2752,7 +2730,7 @@ fn wave_102a_asset_ops_codegen_and_check_fix_work_end_to_end() {
     // 7. `nara check --fix --dry-run` plans sidecar creation without touching disk.
     fs::write(root.join("assets/extra.bin"), b"raw").unwrap();
     let out = cli(root)
-        .args(["check", "--assets", "--fix", "--dry-run", "--json"])
+        .args(["check", "--scope", "assets", "--fix", "--dry-run", "--json"])
         .output()
         .unwrap();
     let plan = payload(&out, false);
@@ -2790,7 +2768,7 @@ fn asset_fix_does_not_require_cargo_manifest() {
     fs::remove_file(root.join("Cargo.toml")).unwrap();
     fs::write(root.join("assets/new.bin"), b"new asset").unwrap();
     let out = cli(root)
-        .args(["check", "--assets", "--fix", "--json"])
+        .args(["check", "--scope", "assets", "--fix", "--json"])
         .output()
         .unwrap();
     payload(&out, true);
@@ -2805,9 +2783,9 @@ fn resumable_log_is_relative_to_cwd_and_io_is_a_tool_error() {
     let run = || {
         cli(root)
             .args([
-                "verify",
                 "replay",
                 "run",
+                "-p",
                 "game",
                 "--trusted",
                 "--log",
@@ -2855,7 +2833,7 @@ fn graph_check_and_inspection_preserve_child_ports() {
         r#"(schema:1,domain:Surface3d,tier:LeanPbr,nodes:{1:Normalize((node:99))})"#,
     );
     for args in [
-        &["check", "--shaders"][..],
+        &["check", "--scope", "shaders"][..],
         &["inspect", "asset", "assets/wind.shadergraph.ron"],
     ] {
         let r = payload(&cli(root).args(args).arg("--json").output().unwrap(), false);
@@ -2864,4 +2842,169 @@ fn graph_check_and_inspection_preserve_child_ports() {
         assert_eq!(d["node_id"], "1");
         assert_eq!(d["port"], "input[0]");
     }
+}
+
+#[test]
+fn rejected_globals_and_ambiguous_find_never_write() {
+    let temp = tempfile::tempdir().unwrap();
+    let root = temp.path();
+    for dir in ["A", "B"] {
+        let path = root.join(dir);
+        fs::create_dir(&path).unwrap();
+        project(&path, "");
+        fs::create_dir_all(path.join(".nara/derived/import-cache")).unwrap();
+        fs::write(path.join(".nara/derived/import-cache/marker"), "keep").unwrap();
+    }
+    project(root, "");
+    fs::write(
+        root.join("assets/new.png"),
+        include_bytes!("../fixtures/power-cell.png"),
+    )
+    .unwrap();
+    let before = directory_contents(root);
+    for command in [
+        "-p A clean -p B --all --json",
+        "--project=A clean --project B --all --json",
+        "-pA asset mv assets/new.png assets/moved.png -pB --json",
+        "-q check --quiet --json",
+        "--verbose check -v --json",
+        "--deny-warnings check --deny-warnings --json",
+        "--color=auto check --color=never --json",
+        "-qpA clean --project=B --all --json",
+        "--format=json check --format=human --scope scenes --fix",
+        "--trusted check --trusted --json",
+        "--json find --json",
+        "find typo keyword --json",
+        "capture scene -o x.png --camera-2d --json",
+        "capture scene -o x.png --camera-3d --format=json-lines",
+    ] {
+        let out = cli(root).args(command.split_whitespace()).output().unwrap();
+        assert_eq!(out.status.code(), Some(2), "{command}");
+        let last = std::str::from_utf8(&out.stdout)
+            .unwrap()
+            .lines()
+            .last()
+            .unwrap();
+        assert_eq!(serde_json::from_str::<Value>(last).unwrap()["exit_code"], 2);
+    }
+    assert_eq!(directory_contents(root), before);
+}
+
+#[test]
+fn pending_journal_prevents_safe_retry_even_when_recovery_fails() {
+    let temp = tempfile::tempdir().unwrap();
+    let root = temp.path();
+    project(root, "");
+    fs::write(
+        root.join("assets/sample.png"),
+        include_bytes!("../fixtures/power-cell.png"),
+    )
+    .unwrap();
+    fs::create_dir_all(root.join(".nara/local/tx")).unwrap();
+    fs::write(root.join(".nara/local/tx/broken.journal"), "truncated").unwrap();
+    for cmd in [
+        "asset apply assets/sample.png --settings (color_space:Linear)",
+        "asset recover",
+    ] {
+        let out = cli(root)
+            .arg("--json")
+            .args(cmd.split_whitespace())
+            .output()
+            .unwrap();
+        let data = payload(&out, false);
+        let receipt = &data["receipt"];
+        assert_eq!(receipt["needs_recovery"], true, "{data}");
+        assert_eq!(receipt["retry_safe"], false);
+        assert_eq!(receipt["next_command"], "nara asset recover");
+        assert_eq!(receipt["outcome_unknown"], cmd == "asset recover");
+    }
+    assert!(!root.join("assets/sample.png.meta").exists());
+}
+
+#[cfg(feature = "delivery")]
+#[test]
+fn budget_and_scene_use_project_archive_and_resolve_the_entry_scene() {
+    let tmp = tempfile::tempdir().unwrap();
+    let root = tmp.path();
+    let game = root.join("game");
+    fs::create_dir(&game).unwrap();
+    let helper = shot_probe(root);
+    project(
+        &game,
+        "[delivery]\nscenes=['entry.scene.ron','another.scene.ron']\n",
+    );
+    let entry = "0193f300-657f-7000-8000-000000000101";
+    let second = "0193f300-657f-7000-8000-000000000102";
+    for (name, id) in [("entry", entry), ("another", second)] {
+        fs::write(
+            game.join(format!("assets/{name}.scene.ron")),
+            format!(r#"Scene(version:1,id:"{id}",entities:[])"#),
+        )
+        .unwrap();
+        fs::write(
+            game.join(format!("assets/{name}.scene.ron.meta")),
+            format!(r#"AssetMeta(id:"{id}",importer:"nara.scene",settings:())"#),
+        )
+        .unwrap();
+    }
+    fs::write(game.join("custom.npak"), b"project").unwrap();
+    fs::write(root.join("custom.npak"), b"cwd").unwrap();
+    for (flags, id) in [
+        (vec![], entry),
+        (vec!["--scene", "another.scene.ron"], second),
+        (vec!["--archive", "custom.npak", "--scene", entry], entry),
+    ] {
+        let out = cli(root)
+            .args([
+                "-p", "game", "capture", "budget", "--helper", &helper, "--json",
+            ])
+            .args(flags)
+            .output()
+            .unwrap();
+        let report = payload(&out, true);
+        assert_eq!(report["scene_id"], id);
+        assert_eq!(report["diagnostics"][0]["sample_count"], 1);
+        fs::write(root.join("series.json"), out.stdout).unwrap();
+        let verified = cli(root)
+            .args([
+                "verify",
+                "budget",
+                "--budget-report",
+                "series.json",
+                "--max-entities",
+                "2",
+                "--json",
+            ])
+            .output()
+            .unwrap();
+        assert_eq!(payload(&verified, true)["budget"]["ok"], true);
+    }
+    fs::write(game.join("custom.npak"), b"archive fixture").unwrap();
+    fs::write(root.join("ref.png"), b"reference fixture").unwrap();
+    let out = cli(root)
+        .args([
+            "-p",
+            "game",
+            "capture",
+            "scene",
+            "--archive",
+            "custom.npak",
+            "--scene",
+            entry,
+            "--helper",
+            &helper,
+            "--compare",
+            "ref.png",
+            "--max-channel-diff",
+            "1",
+            "-o",
+            "check.png",
+            "--json",
+        ])
+        .output()
+        .unwrap();
+    assert_eq!(
+        payload(&out, false)["diagnostics"][0]["code"],
+        "nara.shot.fixture"
+    );
 }

@@ -41,6 +41,7 @@ pub struct CodegenFileChange {
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize)]
 pub struct CodegenReport {
+    pub transaction_id: Option<String>,
     pub project: PathBuf,
     pub check: bool,
     pub in_sync: bool,
@@ -254,6 +255,7 @@ impl CodegenWatcherCoalescer {
         let root = SafeDir::open_root(project_root)?;
         let mut plan = plan::build(project_root, &root)?;
         let mut files = compare_outputs(&root, &plan, options.check, None)?;
+        let mut transaction_id = None;
         let mut coalesced_rebuild_triggers = 0;
         if files.iter().any(|file| file.status == WouldWrite) {
             let lease_paths: Vec<String> = files.iter().map(|file| file.path.clone()).collect();
@@ -280,14 +282,16 @@ impl CodegenWatcherCoalescer {
                     }
                     Ok(())
                 };
-                tx.commit_with_hooks(&mut |_| check_lease(), &mut || check_lease())
+                let committed = tx
+                    .commit_with_hooks(&mut |_| check_lease(), &mut || check_lease())
                     .map_err(|err| {
-                        if lease_expired.get() {
+                        if lease_expired.get() && matches!(err, TxError::Hook(_)) {
                             CodegenError::InvalidLease
                         } else {
                             map_tx_error(err)
                         }
                     })?;
+                transaction_id = Some(committed.transaction_id);
                 for file in files.iter_mut().filter(|file| file.status == WouldWrite) {
                     file.status = Written;
                 }
@@ -303,6 +307,7 @@ impl CodegenWatcherCoalescer {
         let written_files = files.iter().filter(|file| file.status == Written).count();
         let unchanged_files = files.iter().filter(|file| file.status == Unchanged).count();
         Ok(CodegenReport {
+            transaction_id,
             project: project_root.to_owned(),
             check: options.check,
             in_sync: written_files + unchanged_files == files.len(),

@@ -38,7 +38,11 @@ pub(super) fn vulkan() -> GpuContext {
                 ..wgpu::InstanceDescriptor::new_without_display_handle_from_env()
             }),
             None,
-            GpuDeviceRequirements::default(),
+            GpuDeviceRequirements {
+                contract: nara_render_core::gpu::GpuShaderContract::PortableWebGpu,
+                strict_contract: true,
+                ..Default::default()
+            },
         )
         .expect("Vulkan WebGPU Core device");
         let info = gpu.adapter().get_info();

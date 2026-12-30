@@ -101,16 +101,16 @@ impl OffscreenRunner {
             }
             self.pipeline_cache_flush = super::PipelineCacheFlushGuard::new(gpu.clone());
             self.readback = Default::default();
-            let old = std::mem::replace(&mut self.renderer, Renderer::new(gpu));
-            *self.renderer.passes_mut() = old.retire_lost();
+            self.renderer.replace_lost_device(gpu);
             let outcome = self.runtime.with_driver_scope(|scope| {
                 scope.with_world_mut(|world| {
-                    crate::install_render_config(world, self.renderer.context())
+                    crate::install_render_config(world, self.renderer.context());
                 })
             })?;
             if let Some(fault) = outcome.post_operation_fault {
                 return Err(nara_app::RuntimeScopeError::Faulted { fault }.into());
             }
+            self.sync_pressure();
         }
         let machine = self.runtime.world().resource::<Lifecycle>();
         if let Some(ticket) =

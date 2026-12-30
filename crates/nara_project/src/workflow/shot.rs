@@ -6,8 +6,9 @@ mod capture;
 pub(crate) use capture::preview;
 #[cfg(feature = "delivery")]
 pub use capture::{
-    ArchiveSelection, ShotOptions, ShotReport, UiPreviewShotOptions, UiPreviewShotReport,
-    capture_project, capture_ui_preview,
+    ArchiveSelection, AuxiliaryMode, AuxiliaryShot, ShotOptions, ShotReport, UiPreviewShotOptions,
+    UiPreviewShotReport, budget_capture_report, capture_auxiliary, capture_project,
+    capture_ui_preview,
 };
 
 use std::{

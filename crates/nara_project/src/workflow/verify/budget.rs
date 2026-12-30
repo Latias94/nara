@@ -39,7 +39,7 @@ pub struct BudgetOptions {
     /// A JSON [`BudgetSnapshot`], snapshot series, or Chrome Trace with budget samples.
     /// Accepts at most 64 MiB, 100,000 snapshots, and 200,001 trace events.
     /// When omitted, the trusted helper supplies the report via stdout.
-    /// The helper runs in the project directory with `--budget --json` and optional `--scene`.
+    /// The helper runs in the project directory with `budget --json` and optional `--scene`.
     pub report_file: Option<PathBuf>,
     /// Require evidence that the preview skipped no components or dependencies.
     pub strict: bool,
@@ -458,7 +458,7 @@ fn run_probe(
     output: &mut impl FnMut(OutputLine),
 ) -> Result<Vec<u8>, BudgetError> {
     let project = path::absolute(project).map_err(BudgetError::HelperIo)?;
-    let mut arguments: Vec<OsString> = vec!["--budget".into(), "--json".into()];
+    let mut arguments: Vec<OsString> = vec!["budget".into(), "--json".into()];
     if strict {
         arguments.push("--strict".into());
     }

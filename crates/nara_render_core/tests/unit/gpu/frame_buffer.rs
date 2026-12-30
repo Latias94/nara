@@ -41,6 +41,41 @@ fn wait(gpu: &GpuContext, submission: GpuSubmission) {
 
 #[test]
 #[ignore = "requires a native WGPU adapter"]
+fn pressure_reclaims_idle_pairs_without_invalidating_recording() {
+    use nara_core::MemoryPressureLevel::*;
+    let gpu = gpu();
+    let mut ring = FrameRingBuffer::default();
+    for (pressure, allocations, retained) in [
+        (Nominal, 8, 512),
+        (Elevated, 4, 512),
+        (Critical, 8, 0),
+        (Nominal, 8, 512),
+        (Nominal, 0, 512),
+    ] {
+        ring.set_pressure(pressure);
+        let mut encoder = encoder(&gpu);
+        let mut work = WgpuNativeWorkStats::default();
+        for _ in 0..4 {
+            ring.upload(
+                &gpu,
+                &mut encoder,
+                &mut work,
+                "pressure",
+                wgpu::BufferUsages::STORAGE,
+                &[1; 64],
+            )
+            .unwrap();
+        }
+        assert_eq!(work.created_buffer_calls, allocations);
+        assert_eq!(ring.cached_bytes(), 512);
+        wait(&gpu, submit(&mut ring, &gpu, encoder));
+        ring.begin_frame(gpu.epoch());
+        assert_eq!(ring.cached_bytes(), retained);
+    }
+}
+
+#[test]
+#[ignore = "requires a native WGPU adapter"]
 fn nine_eight_mib_uploads_reuse_all_pairs() {
     let gpu = gpu();
     let bytes = vec![42; 8 * MIB];

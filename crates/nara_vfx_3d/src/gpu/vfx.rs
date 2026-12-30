@@ -93,6 +93,9 @@ impl GpuVfx {
         if !ctx.allow_dispatch {
             return Pending;
         }
+        if key.admit(ctx.device.into()).is_err() {
+            return Unsupported;
+        }
         let gpu = self
             .gpu
             .get_or_insert_with(|| DeviceVfx::new(ctx.device, ctx.pipeline_cache));
@@ -374,6 +377,12 @@ impl DeviceVfx {
                     .as_ref()
                     .map(|mesh| primitive_topology(mesh.topology())),
             };
+            if self.pipelines.cache.resident(&key, frame).is_none() {
+                key.admit(context.gpu_context().into())?;
+            }
+            if style.reactive && self.pipelines.cache.resident(&key.mask(), frame).is_none() {
+                key.mask().admit(context.gpu_context().into())?;
+            }
             let pipeline = self.pipelines.get(key, lighting.map(|l| l.1), frame)?;
             let mask = style
                 .reactive

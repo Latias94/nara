@@ -21,6 +21,14 @@ pub struct TrashedAsset {
     pub has_meta: bool,
 }
 
+fn lock_trash(project: &Path) -> io::Result<File> {
+    let local = SafeDir::open_root(project)?
+        .ensure_durable_nested_dir(ProjectWorkspaceLayout::LOCAL_COMPONENTS)?;
+    let lock = local.lock_file("trash.lock")?;
+    lock.try_lock().map_err(io::Error::from)?;
+    Ok(lock)
+}
+
 fn bin(project: &Path) -> io::Result<SafeDir> {
     SafeDir::open_root(project)?.ensure_durable_nested_dir(ProjectWorkspaceLayout::TRASH_COMPONENTS)
 }
@@ -140,6 +148,7 @@ pub(super) fn delete_project_asset_with_hooks(
         path: path.into(),
         has_meta: meta.is_some(),
     };
+    let _guard = lock_trash(project)?;
     let trash = bin(project)?;
     let dir = trash.ensure_durable_dir(&item.key)?;
     let mut asset_digest = None;
@@ -246,6 +255,7 @@ fn read_backup(dir: &SafeDir, name: &str) -> io::Result<Vec<u8>> {
 }
 
 pub fn restore_trashed_asset(project: &Path, key: &str) -> Result<VfsPath, AssetFileError> {
+    let _guard = lock_trash(project)?;
     let trash = bin(project)?;
     let dir = trash.open_dir(key)?;
     let item = read(&dir, key)?;

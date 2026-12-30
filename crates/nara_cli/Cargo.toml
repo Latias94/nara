@@ -14,8 +14,11 @@ gameplay = ["delivery", "nara_project/gameplay"]
 delivery = ["dep:nara_bake_lighting", "nara_project/delivery"]
 
 [target.'cfg(any(target_os = "linux", target_os = "macos", windows))'.dependencies]
+clap.workspace = true
+clap_complete.workspace = true
 ctrlc = { version = "3.5", features = ["termination"] }
 nara_bake_lighting = { workspace = true, optional = true }
+nara_capture_args.workspace = true
 nara_core.workspace = true
 nara_cook.workspace = true
 nara_dev_protocol = { workspace = true, features = ["editor-ipc-transport"] }

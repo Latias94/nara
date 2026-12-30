@@ -16,11 +16,11 @@ to both fixed-step simulation and GPU rendering.
 - Use the project's deterministic RON, UUID sidecars, and Schema as the common source of truth.
   Use the same versioned scene and prefab documents and lossless unknown-component round-trip as
   the editor. See [the authoring contract](ADR-004-schema-scene-prefab-and-cook.md).
-- `nara inspect <project> [--scene <path|uuid> | --asset <path|uuid>] [--json]` reads manifests,
+- `nara inspect project -p <project> --json` reads manifests,
   scenes, asset inventory, and cached schemas. It reports missing sidecars and can inspect Baozi
   models in memory when the importer is enabled. Inspection performs zero writes to source files,
   sidecars, or `.nara/derived/import-cache/` and executes no project code.
-- Machine-readable `inspect`, `check`, `cook`, `export`, `shot`, `replay`, and `verify` share a versioned
+- Machine-readable `inspect`, `check`, `build`, `export`, `capture`, `replay`, and `verify` share a versioned
   diagnostic envelope with `schema_version`, `ok`, and `diagnostics`, plus command-specific data.
   JSON mode reserves `stdout` for the JSON payload, sends progress and subprocess logs to
   `stderr`, and returns a nonzero exit status on error. Every subcommand returns exit code `2`
@@ -44,7 +44,7 @@ to both fixed-step simulation and GPU rendering.
   its working directory and checking `nara-shot <version>` via `--version` before capture.
   Supply a trusted helper via `--helper` or `NARA_SHOT_BIN`. Otherwise the CLI finds it beside
   itself or on `PATH`.
-- `nara shot <project> --out <image.png>` renders a cooked scene from the project archive,
+- `nara capture scene -p <project> --out <image.png>` renders a cooked scene from the project archive,
   an explicit `--archive`, or a temporary `--cook` result. The offscreen renderer uses
   `nara_render_core` and writes `srgb-straight` or `srgb-opaque` PNGs. Record the resolved camera,
   output dimensions, frame and fixed-step counts, color conversion, adapter, backend, and archive
@@ -57,13 +57,13 @@ to both fixed-step simulation and GPU rendering.
 ### Deterministic replay
 
 - Use `nara replay compare <expected.json> <actual.json>` for read-only comparison of two logs.
-  `nara replay run [project] --trusted --log <expected.json>` executes a game-owned verification probe.
+  `nara replay run -p <project> --trusted --log <expected.json>` executes a game-owned verification probe.
   The game consumes `NARA_REPLAY_LOG` and returns a report through `NARA_REPLAY_REPORT_OUT`.
 - Reproduce fixed-step input and compare per-tick game digests. Report the first diverging tick
   and distinguish time, digest, and length mismatches. Include expected and actual provenance,
   including seeds and scene or Cook fingerprints when supplied by the game. Planned Wave 2–4
   extensions add Tier 2 cross-ISA causal/tolerance replay verification, spatial digests/queries in
-  `nara inspect`, `nara verify` suites, and multi-camera AOV/SoM capture in `nara shot`.
+  `nara inspect project`, `nara verify static` suites, and multi-camera AOV/SoM capture in `nara capture scene -o frame.png`.
 
 ## Consequences & Trade-offs
 

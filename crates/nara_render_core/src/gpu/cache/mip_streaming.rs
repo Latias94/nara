@@ -24,6 +24,7 @@ use planner::{FramePolicy, MigrationCandidate, MigrationTarget, Planner, Residen
 
 #[derive(Clone, Copy, Default)]
 pub(super) struct DemandHistory {
+    applied_pressure: MemoryPressureLevel,
     coarse_demand_frames: u32,
     unused_frames: u32,
     last_demanded_frame: u64,

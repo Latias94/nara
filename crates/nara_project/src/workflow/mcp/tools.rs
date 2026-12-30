@@ -4,6 +4,7 @@ mod assets;
 mod delivery;
 mod schema;
 
+use crate::workflow::operation::Execution;
 use std::{
     io::{self, Write as _},
     path::{Path, PathBuf},
@@ -140,6 +141,7 @@ impl Tool {
                     Some(
                         "apply"
                             | "sprite_slice"
+                            | "aseprite_slices"
                             | "sprite_atlas"
                             | "shader_check"
                             | "cook"
@@ -188,7 +190,23 @@ impl Tool {
         let result = match self {
             Self::Find => with_args(args, find),
             Self::Inspect => with_args(args, |args| inspect(project, editor_dir, args, control)),
-            Self::Asset => with_args(args, |args| asset(project, args, control)),
+            Self::Asset => with_args(args, |args: AssetArgs| {
+                let mutation = matches!(
+                    args.op,
+                    AssetOp::Apply
+                        | AssetOp::SpriteSlice
+                        | AssetOp::SpriteAtlas
+                        | AssetOp::BakeLighting
+                        | AssetOp::Cook
+                        | AssetOp::SchemaRefresh
+                );
+                let output = asset(project, editor_dir, args, control);
+                if mutation && output.execution.is_none() {
+                    output.executed(Execution::known(false))
+                } else {
+                    output
+                }
+            }),
             Self::Verify => verify_dispatch(project, args, options.trusted, control),
             Self::Checkpoint => with_args(args, |args| checkpoint(project, args, control)),
             #[cfg(feature = "delivery")]
@@ -197,6 +215,9 @@ impl Tool {
                 Some("ui_preview") => {
                     with_args(args, |args| delivery::ui_preview(project, args, control))
                 }
+                Some("live") => ToolOutput::unsupported(
+                    "Live capture has no provider. Use offline or ui_preview.",
+                ),
                 _ => ToolOutput::unsupported("Expected offline or ui_preview capture."),
             },
             #[cfg(not(feature = "delivery"))]
@@ -565,7 +586,11 @@ pub(super) fn inspect_with_worker(
     }
     let ok = report.status == ProbeStatus::Ok;
     value["ok"] = json!(ok);
-    ToolOutput { ok, value }
+    ToolOutput {
+        ok,
+        value,
+        execution: None,
+    }
 }
 
 fn plan(project: &Path, target: Option<&str>, control: &ToolControl<'_>) -> ToolOutput {
@@ -605,6 +630,7 @@ enum AssetOp {
     Plan,
     Apply,
     SpriteSlice,
+    AsepriteSlices,
     SpriteAtlas,
     ShaderCheck,
     Cook,
@@ -612,11 +638,32 @@ enum AssetOp {
     SchemaRefresh,
 }
 
-fn asset(project: &Path, args: AssetArgs, control: &ToolControl<'_>) -> ToolOutput {
+fn workflow_output(result: crate::workflow::operation::Outcome) -> ToolOutput {
+    match result {
+        Ok(r) => {
+            let mut result = ToolOutput::report(&r.data, &r.diagnostics);
+            if r.failure.is_some() {
+                result.ok = false;
+                result.value["ok"] = false.into();
+            }
+            if let Some(execution) = r.execution {
+                result = result.executed(execution);
+            }
+            result
+        }
+        Err(e) => ToolOutput::error("nara.asset.failed", e.to_string()),
+    }
+}
+fn asset(
+    project: &Path,
+    editor_dir: Option<&Path>,
+    args: AssetArgs,
+    control: &ToolControl<'_>,
+) -> ToolOutput {
     if !args.options.is_empty()
         && !matches!(
             args.op,
-            AssetOp::BakeLighting | AssetOp::SpriteAtlas | AssetOp::Apply
+            AssetOp::BakeLighting | AssetOp::SpriteAtlas | AssetOp::SpriteSlice | AssetOp::Apply
         )
     {
         return ToolOutput::invalid("This asset operation does not accept options");
@@ -633,14 +680,65 @@ fn asset(project: &Path, args: AssetArgs, control: &ToolControl<'_>) -> ToolOutp
         ),
         AssetOp::SchemaRefresh => refresh_schema(project, control),
         #[cfg(feature = "delivery")]
-        AssetOp::SpriteSlice | AssetOp::ShaderCheck => {
+        AssetOp::AsepriteSlices | AssetOp::ShaderCheck => {
             let Some(path) = args.path else {
                 return ToolOutput::invalid("Specify the asset path");
             };
-            if matches!(args.op, AssetOp::SpriteSlice) {
-                assets::sprite_slice(project, &path)
+            if matches!(args.op, AssetOp::AsepriteSlices) {
+                assets::aseprite_slices(project, &path)
             } else {
-                assets::shader_check(project, &path, control)
+                workflow_output(Ok(crate::workflow::asset::shader_check(
+                    project,
+                    &path,
+                    || control.stop(),
+                )))
+            }
+        }
+        AssetOp::Apply | AssetOp::SpriteSlice => {
+            use crate::workflow::asset;
+            let Some(path) = args.path else {
+                return ToolOutput::invalid("Specify the asset path");
+            };
+            let mut fields = args.options;
+            if fields.contains_key("paths") || fields.contains_key("editor_ipc") {
+                return ToolOutput::invalid("Use path and the server's editor IPC grant");
+            }
+            fields.insert("paths".into(), json!([path]));
+            if matches!(args.op, AssetOp::Apply) {
+                with_args(
+                    Value::Object(fields),
+                    |mut options: asset::TransactionOptions| {
+                        options.editor_ipc = editor_dir.map(Path::to_owned);
+                        if options
+                            .target_height
+                            .is_some_and(|h| !h.is_finite() || h <= 0.)
+                        {
+                            return ToolOutput::invalid("Expected positive target_height");
+                        }
+                        workflow_output(asset::transaction_controlled(
+                            project,
+                            "apply",
+                            options,
+                            &|| control.stop(),
+                        ))
+                    },
+                )
+            } else {
+                if let Some(out) = fields.remove("out") {
+                    fields.insert("output".into(), out);
+                }
+                with_args(
+                    Value::Object(fields),
+                    |mut options: asset::SpriteOptions| {
+                        options.output = options.output.map(|p| project.join(p));
+                        workflow_output(asset::sprite_controlled(
+                            project,
+                            "sprite-slice",
+                            options,
+                            &|| control.stop(),
+                        ))
+                    },
+                )
             }
         }
         #[cfg(feature = "delivery")]
@@ -662,12 +760,11 @@ fn asset(project: &Path, args: AssetArgs, control: &ToolControl<'_>) -> ToolOutp
         #[cfg(not(feature = "delivery"))]
         AssetOp::Cook
         | AssetOp::BakeLighting
-        | AssetOp::SpriteSlice
+        | AssetOp::AsepriteSlices
         | AssetOp::SpriteAtlas
         | AssetOp::ShaderCheck => {
             ToolOutput::unsupported("This operation requires the delivery feature.")
         }
-        _ => ToolOutput::unsupported("This operation has no asset provider."),
     }
 }
 
@@ -724,10 +821,15 @@ fn verify_dispatch(
                 return ToolOutput::invalid("fix_sidecars must be a boolean");
             }
             if fix == true {
-                match nara_cook::check::check_project_interruptible(
+                let mut execution = Execution::known(false);
+                match nara_cook::check::check_project_with_observer(
                     project,
                     CheckOptions { fix_sidecars: true },
                     &mut || control.stop(),
+                    |report| {
+                        execution =
+                            Execution::transaction(report.applied, report.transaction_id.clone())
+                    },
                 ) {
                     Ok(mut diagnostics) => {
                         match AuthoringSession::open_metadata_only(project) {
@@ -748,9 +850,17 @@ fn verify_dispatch(
                             },
                             Err(e) => diagnostics.push(Diagnostic::from(&e)),
                         }
-                        ToolOutput::from_diagnostics(&diagnostics)
+                        ToolOutput::from_diagnostics(&diagnostics).executed(execution)
                     }
-                    Err(error) => ToolOutput::failed(Diagnostic::from(&error)),
+                    Err(error) => {
+                        if let Some(tx) = nara_cook::check::fix_transaction_error(&error)
+                            && let Some(report) =
+                                crate::workflow::operation::transaction_failure(json!({}), tx, None)
+                        {
+                            return workflow_output(Ok(report));
+                        }
+                        ToolOutput::failed(Diagnostic::from(&error)).executed(execution)
+                    }
                 }
             } else {
                 match InspectionContext::open_metadata_only(project).and_then(|context| {
@@ -902,7 +1012,8 @@ fn refresh_schema(project: &Path, control: &ToolControl<'_>) -> ToolOutput {
                 "components": catalog.components().len(),
             }),
             &[],
-        ),
+        )
+        .executed(Execution::known(true)),
         Err(error) => ToolOutput::failed(Diagnostic::from(&error)),
     }
 }
@@ -943,11 +1054,17 @@ fn log_output(line: OutputLine) {
 }
 
 pub(super) struct ToolOutput {
+    pub(super) execution: Option<Box<Execution>>,
     pub(super) ok: bool,
     pub(super) value: Value,
 }
 
 impl ToolOutput {
+    pub(super) fn executed(mut self, execution: Execution) -> Self {
+        execution.attach(&mut self.value, !self.ok, None);
+        self.execution = Some(Box::new(execution));
+        self
+    }
     pub(super) fn summary(&self, tool: Tool) -> String {
         let state = if self.ok { "completed" } else { "failed" };
         format!("{} {state}.", tool.name())
@@ -1014,6 +1131,7 @@ impl ToolOutput {
         Self {
             ok,
             value: Value::Object(fields),
+            execution: None,
         }
     }
 
