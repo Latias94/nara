@@ -1,6 +1,8 @@
 #![forbid(unsafe_code)]
 //! Feature-selected GridMap3d adapters. The host selects the physics backend.
 
+#[cfg(feature = "nav")]
+pub mod nav;
 #[cfg(feature = "physics")]
 pub mod physics;
 #[cfg(feature = "render")]
@@ -55,7 +57,8 @@ bridge!(
 bridge!(
     GridMap3dNavBridgePlugin,
     "nara.gridmap3d.nav",
-    nara_nav::TiledNavMesh3dPlugin::ID
+    nara_nav::TiledNavMesh3dPlugin::ID,
+    nav::install
 );
 
 /// Registers GridMap3d and the adapters selected by the host's feature graph.

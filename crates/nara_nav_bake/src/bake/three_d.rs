@@ -1,8 +1,10 @@
+mod gridmap;
 #[cfg(feature = "physics-3d")]
 mod scene;
 #[cfg(feature = "physics-3d")]
 mod source;
 mod tiled;
+pub use gridmap::{GridMapNavSnapshot, GridMapNavTileBaker};
 
 #[cfg(feature = "physics-3d")]
 pub use scene::{NavSceneAssetError, NavSceneGeometryResolver};
