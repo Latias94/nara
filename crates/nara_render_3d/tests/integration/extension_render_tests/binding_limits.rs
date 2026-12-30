@@ -38,6 +38,7 @@ fn webgpu_default_limits_fullest_binding_combinations() {
         wgpu::Instance::new(wgpu::InstanceDescriptor::new_without_display_handle_from_env()),
         None,
         GpuDeviceRequirements {
+            contract: nara_render_settings::GpuShaderContract::PortableWebGpu,
             required_limits: wgpu::Limits::default(),
             ..Default::default()
         },

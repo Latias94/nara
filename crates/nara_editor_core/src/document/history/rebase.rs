@@ -3,7 +3,7 @@ use std::collections::{BTreeMap, BTreeSet};
 use nara_core::EntityUuid;
 use nara_reflect::{ComponentTypeId, ComponentValue, validate_component_value};
 use nara_scene::authoring::{
-    SceneComponent, SceneDocument, SceneEntity,
+    OverrideBaseline, RawKeyedListPatch, RawRon, SceneComponent, SceneDocument, SceneEntity,
     prefab::{
         PrefabOverridePath, PrefabVariant, decode_keyed_list_patch, decode_override_value,
         encode_keyed_list_patch, encode_override_value,
@@ -80,8 +80,14 @@ impl ScenePatch {
             .or(self.unchanged_aliases.as_deref());
         let alias_scope = authored_assets.and_then(|authored| {
             authored.iter().find_map(|(alias, asset)| {
-                (new_assets.get(alias).map(|entry| entry.id) != Some(asset.id))
-                    .then_some((authored, alias))
+                (new_assets.get(alias).map(|entry| entry.id) != Some(asset.id)).then_some((
+                    AliasScope {
+                        registry,
+                        authored_assets: authored,
+                        new_assets,
+                    },
+                    alias,
+                ))
             })
         });
         let mut patch = Self::default();
@@ -99,10 +105,11 @@ impl ScenePatch {
                 (Some(_), Some(_), None) => return Err(EditorError::MissingEntity(id)),
                 (_, target, _) => target.cloned(),
             };
-            if let Some((authored, alias)) = alias_scope
+            if let Some((scope, alias)) = alias_scope
                 && let Some((target, merged)) = target.zip(merged.as_mut())
             {
-                rebind_aliases(before, target, merged, registry, authored, new_assets)
+                scope
+                    .row(before, target, merged)
                     .map_err(|()| EditorError::RedoAssetAliasConflict(alias.clone()))?;
             }
             if current != merged.as_ref() {
@@ -121,19 +128,13 @@ impl ScenePatch {
                 scene.variant.as_ref(),
                 registry,
             )?;
-            if let Some((authored, alias)) = alias_scope
+            if let Some((scope, alias)) = alias_scope
                 && let Some((target_v, merged_v)) =
                     variant_patch.after.as_ref().zip(merged_variant.as_mut())
             {
-                rebind_variant_aliases(
-                    variant_patch.before.as_ref(),
-                    target_v,
-                    merged_v,
-                    registry,
-                    authored,
-                    new_assets,
-                )
-                .map_err(|()| EditorError::RedoAssetAliasConflict(alias.clone()))?;
+                scope
+                    .variant(variant_patch.before.as_ref(), target_v, merged_v)
+                    .map_err(|()| EditorError::RedoAssetAliasConflict(alias.clone()))?;
             }
             if scene.variant != merged_variant {
                 patch.variant = Some(Box::new(VariantPatch {
@@ -152,6 +153,27 @@ impl ScenePatch {
     }
 }
 
+fn merge_map<K: Ord + Clone, V: Clone + PartialEq>(
+    before: &BTreeMap<K, V>,
+    target: &BTreeMap<K, V>,
+    current: &mut BTreeMap<K, V>,
+) {
+    for (key, _, value) in map_changes(before, target) {
+        set_entry(current, key, value);
+    }
+}
+
+fn merge_set<K: Ord + Clone>(
+    before: &BTreeSet<K>,
+    target: &BTreeSet<K>,
+    current: &mut BTreeSet<K>,
+) {
+    for key in before.difference(target) {
+        current.remove(key);
+    }
+    current.extend(target.difference(before).cloned());
+}
+
 fn merge_variant(
     before: Option<&PrefabVariant>,
     target: Option<&PrefabVariant>,
@@ -167,63 +189,46 @@ fn merge_variant(
                 && current.base_prefab == before.base_prefab =>
         {
             let mut merged = current.clone();
-            for (key, _, value) in map_changes(&before.overrides, &target.overrides) {
-                set_entry(&mut merged.overrides, key, value);
-            }
-            for (key, _, value) in
-                map_changes(&before.override_baselines, &target.override_baselines)
-            {
-                set_entry(&mut merged.override_baselines, key, value);
-            }
-            for (key, _, value) in
-                map_changes(&before.keyed_list_patches, &target.keyed_list_patches)
-            {
-                set_entry(&mut merged.keyed_list_patches, key, value);
-            }
-            for id in before.removed_children.difference(&target.removed_children) {
-                merged.removed_children.remove(id);
-            }
-            merged.removed_children.extend(
-                target
-                    .removed_children
-                    .difference(&before.removed_children)
-                    .copied(),
+            merge_map(&before.overrides, &target.overrides, &mut merged.overrides);
+            merge_map(
+                &before.override_baselines,
+                &target.override_baselines,
+                &mut merged.override_baselines,
             );
-            let before_rows: BTreeMap<_, _> =
-                before.added_children.iter().map(|r| (r.id, r)).collect();
-            let target_rows: BTreeMap<_, _> =
-                target.added_children.iter().map(|r| (r.id, r)).collect();
-            let current_rows: BTreeMap<_, _> =
-                current.added_children.iter().map(|r| (r.id, r)).collect();
-            let all_ids: BTreeSet<_> = before_rows
-                .keys()
-                .chain(target_rows.keys())
-                .chain(current_rows.keys())
-                .copied()
+            merge_map(
+                &before.keyed_list_patches,
+                &target.keyed_list_patches,
+                &mut merged.keyed_list_patches,
+            );
+            merge_set(
+                &before.removed_children,
+                &target.removed_children,
+                &mut merged.removed_children,
+            );
+            fn index(row: &SceneEntity) -> (EntityUuid, &SceneEntity) {
+                (row.id, row)
+            }
+            let before_rows: BTreeMap<_, _> = before.added_children.iter().map(index).collect();
+            let target_rows: BTreeMap<_, _> = target.added_children.iter().map(index).collect();
+            let mut children: BTreeMap<_, _> = merged
+                .added_children
+                .into_iter()
+                .map(|r| (r.id, r))
                 .collect();
-            let mut next_children = Vec::with_capacity(all_ids.len());
-            for id in all_ids {
-                let b = before_rows.get(&id).copied();
-                let t = target_rows.get(&id).copied();
-                let c = current_rows.get(&id).copied();
-                if b == t {
-                    if let Some(c) = c {
-                        next_children.push(c.clone());
-                    }
-                    continue;
-                }
-                match (b, t, c) {
-                    (Some(b), Some(t), Some(c)) => {
-                        next_children.push(merge_row(b, t, c, registry)?);
-                    }
+            for (&id, from, to) in map_changes(&before_rows, &target_rows) {
+                match (from, to, children.get_mut(&id)) {
+                    (Some(b), Some(t), Some(row)) => *row = merge_row(b, t, row, registry)?,
                     (Some(_), Some(_), None) => return Err(EditorError::MissingEntity(id)),
                     (None, Some(_), Some(_)) => return Err(EditorError::DuplicateEntity(id)),
-                    (_, Some(t), None) => next_children.push(t.clone()),
-                    (_, None, _) => {}
+                    (_, Some(t), None) => {
+                        children.insert(id, (*t).clone());
+                    }
+                    (_, None, _) => {
+                        children.remove(&id);
+                    }
                 }
             }
-            next_children.sort_unstable_by_key(|row| row.id);
-            merged.added_children = next_children;
+            merged.added_children = children.into_values().collect();
             Ok(Some(merged))
         }
         (before, target, current) if current == before || current == target => Ok(target.cloned()),
@@ -261,36 +266,27 @@ fn merge_row(
                 .as_mut()
                 .filter(|instance| instance.asset == before.asset)
                 .ok_or(EditorError::StalePrefabOverride)?;
-            for (key, _, value) in map_changes(&before.overrides, &target.overrides) {
-                set_entry(&mut current.overrides, key, value);
-            }
-            for (key, _, value) in
-                map_changes(&before.override_baselines, &target.override_baselines)
-            {
-                set_entry(&mut current.override_baselines, key, value);
-            }
-            for (key, _, value) in
-                map_changes(&before.keyed_list_patches, &target.keyed_list_patches)
-            {
-                set_entry(&mut current.keyed_list_patches, key, value);
-            }
+            merge_map(&before.overrides, &target.overrides, &mut current.overrides);
+            merge_map(
+                &before.override_baselines,
+                &target.override_baselines,
+                &mut current.override_baselines,
+            );
+            merge_map(
+                &before.keyed_list_patches,
+                &target.keyed_list_patches,
+                &mut current.keyed_list_patches,
+            );
+            merge_set(
+                &before.removed_components,
+                &target.removed_components,
+                &mut current.removed_components,
+            );
             merge_components(
                 &before.added_components,
                 &target.added_components,
                 &mut current.added_components,
             )?;
-            for component in before
-                .removed_components
-                .difference(&target.removed_components)
-            {
-                current.removed_components.remove(component);
-            }
-            current.removed_components.extend(
-                target
-                    .removed_components
-                    .difference(&before.removed_components)
-                    .cloned(),
-            );
         }
         (before, target, current) if current == before || current == target => {
             current.clone_from(target);
@@ -445,174 +441,161 @@ fn variant_has_raw_payload(variant: &PrefabVariant) -> bool {
         || variant.added_children.iter().any(has_raw_payload)
 }
 
-fn rebind_variant_aliases(
-    before: Option<&PrefabVariant>,
-    target: &PrefabVariant,
-    merged: &mut PrefabVariant,
-    registry: &EditorRegistry,
-    authored_assets: &AssetBindings,
-    new_assets: &AssetBindings,
-) -> Result<(), ()> {
-    let catalog = registry.catalog();
-    for (key, raw) in &target.overrides {
-        if before.and_then(|v| v.overrides.get(key)) == Some(raw) {
-            continue;
-        }
-        let path = PrefabOverridePath::parse(key, catalog).map_err(|_| ())?;
-        let value = decode_override_value(&path, raw, catalog, authored_assets).map_err(|_| ())?;
-        if decode_override_value(&path, raw, catalog, new_assets)
-            .as_ref()
-            .ok()
-            != Some(&value)
-        {
-            let raw = encode_override_value(&path, &value, catalog, new_assets).map_err(|_| ())?;
-            merged.overrides.insert(key.clone(), raw);
-        }
-    }
-    for (key, raw_patch) in &target.keyed_list_patches {
-        if before.and_then(|v| v.keyed_list_patches.get(key)) == Some(raw_patch) {
-            continue;
-        }
-        let path = PrefabOverridePath::parse(key, catalog).map_err(|_| ())?;
-        let (_, decoded) = decode_keyed_list_patch(&path, key, raw_patch, catalog, authored_assets)
-            .map_err(|_| ())?;
-        let reencoded =
-            encode_keyed_list_patch(&path, key, &decoded, catalog, new_assets).map_err(|_| ())?;
-        merged.keyed_list_patches.insert(key.clone(), reencoded);
-    }
-    for (key, baseline) in &target.override_baselines {
-        if before.and_then(|v| v.override_baselines.get(key)) == Some(baseline) {
-            continue;
-        }
-        let Some(raw) = baseline.value.as_ref() else {
-            continue;
-        };
-        let path = PrefabOverridePath::parse(key, catalog).map_err(|_| ())?;
-        let value = decode_override_value(&path, raw, catalog, authored_assets).map_err(|_| ())?;
-        if decode_override_value(&path, raw, catalog, new_assets)
-            .as_ref()
-            .ok()
-            != Some(&value)
-        {
-            let reencoded =
-                encode_override_value(&path, &value, catalog, new_assets).map_err(|_| ())?;
-            let mut updated = baseline.clone();
-            updated.value = Some(reencoded);
-            merged.override_baselines.insert(key.clone(), updated);
-        }
-    }
-    let before_children: BTreeMap<_, _> = before
-        .into_iter()
-        .flat_map(|v| &v.added_children)
-        .map(|row| (row.id, row))
-        .collect();
-    let target_children: BTreeMap<_, _> = target
-        .added_children
-        .iter()
-        .map(|row| (row.id, row))
-        .collect();
-    for merged_child in &mut merged.added_children {
-        if let Some(target_child) = target_children.get(&merged_child.id) {
-            rebind_aliases(
-                before_children.get(&merged_child.id).copied(),
-                target_child,
-                merged_child,
-                registry,
-                authored_assets,
-                new_assets,
-            )?;
-        }
-    }
-    Ok(())
+#[derive(Clone, Copy)]
+struct AliasScope<'a> {
+    registry: &'a EditorRegistry,
+    authored_assets: &'a AssetBindings,
+    new_assets: &'a AssetBindings,
 }
 
-fn rebind_aliases(
-    before: Option<&SceneEntity>,
-    target: &SceneEntity,
-    merged: &mut SceneEntity,
-    registry: &EditorRegistry,
-    authored_assets: &AssetBindings,
-    new_assets: &AssetBindings,
-) -> Result<(), ()> {
-    let changed_opaque = |before: Option<&Components>, target: &Components| {
-        target.iter().any(|(id, record)| {
-            record.value().is_none() && before.and_then(|records| records.get(id)) != Some(record)
-        })
-    };
-    if changed_opaque(before.map(|row| &row.components), &target.components) {
-        return Err(());
+// Mounts and variants store the same three payloads under different owner types.
+macro_rules! rebind_overrides {
+    ($scope:ident, $before:ident, $target:ident, $merged:ident) => {{
+        $scope.rebind(
+            $before.map(|v| &v.overrides),
+            &$target.overrides,
+            &mut $merged.overrides,
+            AliasScope::value,
+        )?;
+        $scope.rebind(
+            $before.map(|v| &v.keyed_list_patches),
+            &$target.keyed_list_patches,
+            &mut $merged.keyed_list_patches,
+            AliasScope::patch,
+        )?;
+        $scope.rebind(
+            $before.map(|v| &v.override_baselines),
+            &$target.override_baselines,
+            &mut $merged.override_baselines,
+            AliasScope::baseline,
+        )?;
+    }};
+}
+
+impl AliasScope<'_> {
+    fn rebind<V: PartialEq>(
+        &self,
+        before: Option<&BTreeMap<String, V>>,
+        target: &BTreeMap<String, V>,
+        merged: &mut BTreeMap<String, V>,
+        encode: impl Fn(&Self, &str, &V) -> Result<Option<V>, ()>,
+    ) -> Result<(), ()> {
+        for (key, value) in target {
+            if before.and_then(|map| map.get(key)) != Some(value)
+                && let Some(updated) = encode(self, key, value)?
+            {
+                merged.insert(key.clone(), updated);
+            }
+        }
+        Ok(())
     }
-    if let Some(target) = &target.prefab {
-        let before = before
-            .and_then(|row| row.prefab.as_ref())
-            .filter(|before| before.asset == target.asset);
-        if changed_opaque(
-            before.map(|mount| &mount.added_components),
-            &target.added_components,
-        ) {
+
+    fn value(&self, key: &str, raw: &RawRon) -> Result<Option<RawRon>, ()> {
+        let catalog = self.registry.catalog();
+        let path = PrefabOverridePath::parse(key, catalog).map_err(|_| ())?;
+        let value =
+            decode_override_value(&path, raw, catalog, self.authored_assets).map_err(|_| ())?;
+        if decode_override_value(&path, raw, catalog, self.new_assets)
+            .as_ref()
+            .ok()
+            == Some(&value)
+        {
+            return Ok(None);
+        }
+        encode_override_value(&path, &value, catalog, self.new_assets)
+            .map(Some)
+            .map_err(|_| ())
+    }
+
+    fn patch(&self, key: &str, raw: &RawKeyedListPatch) -> Result<Option<RawKeyedListPatch>, ()> {
+        let catalog = self.registry.catalog();
+        let path = PrefabOverridePath::parse(key, catalog).map_err(|_| ())?;
+        let (_, value) = decode_keyed_list_patch(&path, key, raw, catalog, self.authored_assets)
+            .map_err(|_| ())?;
+        encode_keyed_list_patch(&path, key, &value, catalog, self.new_assets)
+            .map(Some)
+            .map_err(|_| ())
+    }
+
+    fn baseline(
+        &self,
+        key: &str,
+        baseline: &OverrideBaseline,
+    ) -> Result<Option<OverrideBaseline>, ()> {
+        let Some(raw) = &baseline.value else {
+            return Ok(None);
+        };
+        Ok(self.value(key, raw)?.map(|value| OverrideBaseline {
+            value: Some(value),
+            ..baseline.clone()
+        }))
+    }
+
+    fn variant(
+        &self,
+        before: Option<&PrefabVariant>,
+        target: &PrefabVariant,
+        merged: &mut PrefabVariant,
+    ) -> Result<(), ()> {
+        rebind_overrides!(self, before, target, merged);
+        let before_children: BTreeMap<_, _> = before
+            .into_iter()
+            .flat_map(|v| &v.added_children)
+            .map(|row| (row.id, row))
+            .collect();
+        let target_children: BTreeMap<_, _> = target
+            .added_children
+            .iter()
+            .map(|row| (row.id, row))
+            .collect();
+        for merged_child in &mut merged.added_children {
+            if let Some(target_child) = target_children.get(&merged_child.id) {
+                self.row(
+                    before_children.get(&merged_child.id).copied(),
+                    target_child,
+                    merged_child,
+                )?;
+            }
+        }
+        Ok(())
+    }
+
+    fn row(
+        &self,
+        before: Option<&SceneEntity>,
+        target: &SceneEntity,
+        merged: &mut SceneEntity,
+    ) -> Result<(), ()> {
+        let changed_opaque = |before: Option<&Components>, target: &Components| {
+            target.iter().any(|(id, record)| {
+                record.value().is_none()
+                    && before.and_then(|records| records.get(id)) != Some(record)
+            })
+        };
+        if changed_opaque(before.map(|row| &row.components), &target.components) {
             return Err(());
         }
-        let Some(merged) = merged
-            .prefab
-            .as_mut()
-            .filter(|mount| mount.asset == target.asset)
-        else {
-            return Ok(());
-        };
-        let catalog = registry.catalog();
-        for (key, raw) in &target.overrides {
-            if before.and_then(|mount| mount.overrides.get(key)) == Some(raw) {
-                continue;
+        if let Some(target) = &target.prefab {
+            let before = before
+                .and_then(|row| row.prefab.as_ref())
+                .filter(|before| before.asset == target.asset);
+            if changed_opaque(
+                before.map(|mount| &mount.added_components),
+                &target.added_components,
+            ) {
+                return Err(());
             }
-            let path = PrefabOverridePath::parse(key, catalog).map_err(|_| ())?;
-            let value =
-                decode_override_value(&path, raw, catalog, authored_assets).map_err(|_| ())?;
-            if decode_override_value(&path, raw, catalog, new_assets)
-                .as_ref()
-                .ok()
-                != Some(&value)
-            {
-                let raw =
-                    encode_override_value(&path, &value, catalog, new_assets).map_err(|_| ())?;
-                merged.overrides.insert(key.clone(), raw);
-            }
-        }
-        for (key, raw_patch) in &target.keyed_list_patches {
-            if before.and_then(|mount| mount.keyed_list_patches.get(key)) == Some(raw_patch) {
-                continue;
-            }
-            let path = PrefabOverridePath::parse(key, catalog).map_err(|_| ())?;
-            let (_, decoded) =
-                decode_keyed_list_patch(&path, key, raw_patch, catalog, authored_assets)
-                    .map_err(|_| ())?;
-            let reencoded = encode_keyed_list_patch(&path, key, &decoded, catalog, new_assets)
-                .map_err(|_| ())?;
-            merged.keyed_list_patches.insert(key.clone(), reencoded);
-        }
-        for (key, baseline) in &target.override_baselines {
-            if before.and_then(|mount| mount.override_baselines.get(key)) == Some(baseline) {
-                continue;
-            }
-            let Some(raw) = baseline.value.as_ref() else {
-                continue;
+            let Some(merged) = merged
+                .prefab
+                .as_mut()
+                .filter(|mount| mount.asset == target.asset)
+            else {
+                return Ok(());
             };
-            let path = PrefabOverridePath::parse(key, catalog).map_err(|_| ())?;
-            let value =
-                decode_override_value(&path, raw, catalog, authored_assets).map_err(|_| ())?;
-            if decode_override_value(&path, raw, catalog, new_assets)
-                .as_ref()
-                .ok()
-                != Some(&value)
-            {
-                let reencoded =
-                    encode_override_value(&path, &value, catalog, new_assets).map_err(|_| ())?;
-                let mut updated = baseline.clone();
-                updated.value = Some(reencoded);
-                merged.override_baselines.insert(key.clone(), updated);
-            }
+            rebind_overrides!(self, before, target, merged);
         }
+        Ok(())
     }
-    Ok(())
 }
 
 fn map_changes<'a, K: Ord, V: PartialEq>(

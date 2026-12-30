@@ -16,6 +16,10 @@ use nara_scene::spatial::Transform;
 
 mod bindings;
 mod motion;
+#[cfg(feature = "skeletal-3d")]
+mod skeletal;
+#[cfg(feature = "skeletal-3d")]
+use skeletal::{SkeletalBlendScratch, layer_skeletal_output};
 #[cfg(test)]
 #[path = "../../tests/unit/animation/graph/pose/tests.rs"]
 mod tests;
@@ -245,11 +249,14 @@ impl AxisOverlap {
     }
 
     fn fold(self, pose: &mut Pose, fields: BindingFields<'_>) -> Result<(), AnimationGraphError> {
-        let upper = pose.fields.remove(&self.key).expect("collected axis");
+        let upper = pose
+            .fields
+            .remove(&self.key)
+            .ok_or(AnimationGraphError::InvalidGraph("missing axis sample"))?;
         let lower = pose
             .fields
             .get_mut(&self.parent)
-            .expect("collected whole vector");
+            .ok_or(AnimationGraphError::InvalidGraph("missing vector sample"))?;
         lower.merge_axis(self.axis, &upper, fields.field(self.key))
     }
 }
@@ -332,22 +339,6 @@ impl PoseScratch {
         &mut self,
         poses: &mut Vec<(f64, Pose)>,
         fields: BindingFields<'_>,
-    ) -> Result<Pose, AnimationGraphError> {
-        self.blend_with(poses, fields, false)
-    }
-
-    pub(super) fn crossfade(
-        &mut self,
-        poses: &mut Vec<(f64, Pose)>,
-        fields: BindingFields<'_>,
-    ) -> Result<Pose, AnimationGraphError> {
-        self.blend_with(poses, fields, true)
-    }
-
-    fn blend_with(
-        &mut self,
-        poses: &mut Vec<(f64, Pose)>,
-        fields: BindingFields<'_>,
         ordered_rotations: bool,
     ) -> Result<Pose, AnimationGraphError> {
         let add = if ordered_rotations {
@@ -388,13 +379,9 @@ impl PoseScratch {
             }
         }
         #[cfg(feature = "skeletal-3d")]
-        let mut skeletal_inputs: Vec<(f64, SkeletalPoseOutput)> = Vec::new();
+        let skeletal = self.blend_skeletal(poses)?;
         for (weight, mut pose) in poses.drain(..) {
             if weight > 0.0 {
-                #[cfg(feature = "skeletal-3d")]
-                if let Some(skeletal) = pose.skeletal.take() {
-                    skeletal_inputs.push((weight, skeletal));
-                }
                 // Each source contributes once per axis. An explicit channel takes precedence
                 // over the same source's whole vector, and other sources fill it by projection.
                 self.projected_samples.clear();
@@ -441,16 +428,8 @@ impl PoseScratch {
         }
         let mut pose = self.take();
         #[cfg(feature = "skeletal-3d")]
-        if !skeletal_inputs.is_empty() {
-            pose.skeletal = if skeletal_inputs.len() == 1 {
-                Some(skeletal_inputs.pop().unwrap().1)
-            } else {
-                let mut blended = self.take_skeletal(skeletal_inputs[0].1.rest_locals.clone());
-                blend_skeletal_outputs(&skeletal_inputs, &mut self.blender, &mut blended)?;
-                self.skeletal_pool
-                    .extend(skeletal_inputs.into_iter().map(|(_, s)| s));
-                Some(blended)
-            };
+        {
+            pose.skeletal = skeletal;
         }
         pose.fields.extend(self.mixed.drain().map(|(key, sample)| {
             (
@@ -547,26 +526,6 @@ impl Pose {
             })
     }
 
-    #[allow(dead_code)]
-    pub(super) fn layer(
-        &mut self,
-        overlay: &mut Self,
-        mode: LayerMode,
-        weight: f64,
-        mask: Option<&BoneMask>,
-        fields: BindingFields<'_>,
-    ) -> Result<(), AnimationGraphError> {
-        self.layer_with_skeletal_mask(
-            overlay,
-            mode,
-            weight,
-            mask,
-            #[cfg(feature = "skeletal-3d")]
-            None,
-            fields,
-        )
-    }
-
     pub(super) fn layer_with_skeletal_mask(
         &mut self,
         overlay: &mut Self,
@@ -582,33 +541,21 @@ impl Pose {
                 Some((joints, scalar)) => (Some(joints), scalar),
                 None => (None, 1.0),
             };
-            if let Some(base_skeletal) = &mut self.skeletal {
-                layer_skeletal_output(
-                    base_skeletal,
-                    upper_skeletal,
-                    mode,
-                    weight as f32,
-                    joint_mask,
-                    scalar_mask_weight,
-                )?;
-            } else {
-                let mut base_skeletal = SkeletalPoseOutput {
-                    locals: upper_skeletal.rest_locals.to_vec(),
-                    ref_locals: upper_skeletal.rest_locals.to_vec(),
-                    scalars: vec![0.0_f32; upper_skeletal.scalars.len()],
-                    ref_scalars: vec![0.0_f32; upper_skeletal.scalars.len()],
-                    rest_locals: upper_skeletal.rest_locals.clone(),
-                };
-                layer_skeletal_output(
-                    &mut base_skeletal,
-                    upper_skeletal,
-                    mode,
-                    weight as f32,
-                    joint_mask,
-                    scalar_mask_weight,
-                )?;
-                self.skeletal = Some(base_skeletal);
-            }
+            let base = self.skeletal.get_or_insert_with(|| SkeletalPoseOutput {
+                locals: upper_skeletal.rest_locals.to_vec(),
+                ref_locals: upper_skeletal.rest_locals.to_vec(),
+                scalars: vec![0.; upper_skeletal.scalars.len()],
+                ref_scalars: vec![0.; upper_skeletal.scalars.len()],
+                rest_locals: upper_skeletal.rest_locals.clone(),
+            });
+            layer_skeletal_output(
+                base,
+                upper_skeletal,
+                mode,
+                weight as f32,
+                joint_mask,
+                scalar_mask_weight,
+            )?;
         }
         let weight_at = |sample: &Sample| {
             weight * mask.map_or(1.0, |mask| f64::from(mask.weight(sample.authored)))
@@ -863,268 +810,4 @@ pub(super) fn root_channel(
         }
         _ => Ok(None),
     }
-}
-
-#[cfg(feature = "skeletal-3d")]
-struct SkeletalBlendScratch {
-    count: usize,
-    rest: prepose::LocalPose,
-    sources: Vec<prepose::LocalPose>,
-    blended: prepose::LocalPose,
-    accumulator: prepose::PoseAccumulator,
-}
-
-#[cfg(feature = "skeletal-3d")]
-fn blend_skeletal_outputs(
-    inputs: &[(f64, SkeletalPoseOutput)],
-    scratch: &mut Option<SkeletalBlendScratch>,
-    output: &mut SkeletalPoseOutput,
-) -> Result<(), AnimationGraphError> {
-    let joint_count = inputs[0].1.locals.len();
-    for (_, pose) in &inputs[1..] {
-        if pose.locals.len() != joint_count {
-            return Err(AnimationGraphError::SkeletalSample(format!(
-                "cannot blend skeletal poses with mismatched joint counts ({joint_count} vs {})",
-                pose.locals.len()
-            )));
-        }
-    }
-    let scalar_count = inputs
-        .iter()
-        .map(|(_, pose)| pose.scalars.len())
-        .max()
-        .unwrap_or(0);
-
-    let mut total_weight = 0.0_f64;
-    for &(w, _) in inputs {
-        if w > 0.0 {
-            total_weight += w;
-        }
-    }
-    let inv_total = if total_weight > 0.0 {
-        1.0 / total_weight
-    } else {
-        0.0
-    };
-
-    if scratch.as_ref().is_none_or(|s| s.count != joint_count) {
-        *scratch = Some(SkeletalBlendScratch {
-            count: joint_count,
-            rest: prepose::LocalPose::identity(joint_count, true),
-            sources: Vec::new(),
-            blended: prepose::LocalPose::identity(joint_count, true),
-            accumulator: prepose::PoseAccumulator::new(joint_count, true),
-        });
-    }
-    let scratch = scratch.as_mut().unwrap();
-    let convert = |pose: &mut prepose::LocalPose, transforms: &[afterpose::Transform]| {
-        let mut target = pose.as_mut();
-        for (index, &value) in transforms.iter().enumerate() {
-            target.set_transform(
-                index,
-                crate::skeletal_clip::afterpose_to_prepose_transform(value),
-            );
-        }
-    };
-    convert(&mut scratch.rest, &output.rest_locals);
-    if scratch.sources.len() < inputs.len() {
-        scratch.sources.resize_with(inputs.len(), || {
-            prepose::LocalPose::identity(joint_count, true)
-        });
-    }
-    let mut blend =
-        |extract: fn(&SkeletalPoseOutput) -> &[afterpose::Transform],
-         out: &mut Vec<afterpose::Transform>|
-         -> Result<(), AnimationGraphError> {
-            let layers: Vec<_> = inputs
-                .iter()
-                .zip(&mut scratch.sources)
-                .filter(|((w, _), _)| *w > 0.0)
-                .map(|((w, sample), source)| {
-                    convert(source, extract(sample));
-                    prepose::BlendLayer {
-                        pose: source.as_ref(),
-                        weight: (*w * inv_total) as f32,
-                        joint_mask: None,
-                        coverage_mask: None,
-                    }
-                })
-                .collect();
-            if joint_count > 0 {
-                prepose::PoseBlender::blend_layers(
-                    &layers,
-                    scratch.rest.as_ref(),
-                    &prepose::BlendModeConfig {
-                        threshold: 1e-6,
-                        ..Default::default()
-                    },
-                    &mut scratch.accumulator.as_mut(),
-                    &mut scratch.blended.as_mut(),
-                )
-                .map_err(|e| AnimationGraphError::SkeletalSample(e.to_string()))?;
-            }
-            out.clear();
-            let blended = scratch.blended.as_ref();
-            out.extend((0..joint_count).map(|i| {
-                crate::skeletal_clip::prepose_to_afterpose_transform(blended.transform(i))
-            }));
-            Ok(())
-        };
-    blend(|p| &p.locals, &mut output.locals)?;
-    blend(|p| &p.ref_locals, &mut output.ref_locals)?;
-    let scalars = &mut output.scalars;
-    let ref_scalars = &mut output.ref_scalars;
-    scalars.clear();
-    scalars.resize(scalar_count, 0.0);
-    ref_scalars.clear();
-    ref_scalars.resize(scalar_count, 0.0);
-    for &(w, ref pose) in inputs {
-        if w <= 0.0 {
-            continue;
-        }
-        let nw = (w * inv_total) as f32;
-        for (dst, &src) in scalars.iter_mut().zip(&pose.scalars) {
-            *dst += src * nw;
-        }
-        for (dst, &src) in ref_scalars.iter_mut().zip(&pose.ref_scalars) {
-            *dst += src * nw;
-        }
-    }
-
-    output.validate()
-}
-
-#[cfg(feature = "skeletal-3d")]
-fn layer_skeletal_output(
-    base: &mut SkeletalPoseOutput,
-    upper: &SkeletalPoseOutput,
-    mode: LayerMode,
-    weight: f32,
-    joint_mask: Option<&[f32]>,
-    scalar_mask_weight: f32,
-) -> Result<(), AnimationGraphError> {
-    if base.locals.len() != upper.locals.len() {
-        return Err(AnimationGraphError::SkeletalSample(format!(
-            "cannot layer skeletal poses with mismatched joint counts ({} vs {})",
-            base.locals.len(),
-            upper.locals.len()
-        )));
-    }
-    let layer_w = weight.clamp(0.0, 1.0);
-    if layer_w <= 0.0 {
-        return Ok(());
-    }
-    let count = base.locals.len();
-    let add_scale_axis = |base_s: f32, val_s: f32, ref_s: f32, jw: f32| -> f32 {
-        if ref_s == 0.0 {
-            return base_s;
-        }
-        let ratio = (f64::from(val_s) / f64::from(ref_s)).abs();
-        let w64 = f64::from(jw);
-        (f64::from(base_s) * (1.0 - w64 + ratio * w64)) as f32
-    };
-    match mode {
-        LayerMode::Override => {
-            for i in 0..count {
-                let jw = (layer_w * joint_mask.and_then(|m| m.get(i).copied()).unwrap_or(1.0))
-                    .clamp(0.0, 1.0);
-                if jw <= 0.0 {
-                    continue;
-                }
-                let a = base.locals[i];
-                let b = upper.locals[i];
-                let rot_b = if a.rotation.dot(b.rotation) < 0.0 {
-                    -b.rotation
-                } else {
-                    b.rotation
-                };
-                base.locals[i] = afterpose::Transform::new(
-                    a.translation.lerp(b.translation, jw),
-                    a.rotation.slerp(rot_b, jw).normalize(),
-                    a.scale.lerp(b.scale, jw),
-                );
-                if let (Some(ra), Some(&rb)) = (base.ref_locals.get_mut(i), upper.ref_locals.get(i))
-                {
-                    let rrot_b = if ra.rotation.dot(rb.rotation) < 0.0 {
-                        -rb.rotation
-                    } else {
-                        rb.rotation
-                    };
-                    *ra = afterpose::Transform::new(
-                        ra.translation.lerp(rb.translation, jw),
-                        ra.rotation.slerp(rrot_b, jw).normalize(),
-                        ra.scale.lerp(rb.scale, jw),
-                    );
-                }
-            }
-            let sw = (layer_w * scalar_mask_weight).clamp(0.0, 1.0);
-            if sw > 0.0 {
-                if upper.scalars.len() > base.scalars.len() {
-                    base.scalars.resize(upper.scalars.len(), 0.0);
-                }
-                if upper.ref_scalars.len() > base.ref_scalars.len() {
-                    base.ref_scalars.resize(upper.ref_scalars.len(), 0.0);
-                }
-                for (a, &b) in base.scalars.iter_mut().zip(&upper.scalars) {
-                    *a = *a * (1.0 - sw) + b * sw;
-                }
-                for (a, &b) in base.ref_scalars.iter_mut().zip(&upper.ref_scalars) {
-                    *a = *a * (1.0 - sw) + b * sw;
-                }
-            }
-        }
-        LayerMode::Additive => {
-            for i in 0..count {
-                let jw = (layer_w * joint_mask.and_then(|m| m.get(i).copied()).unwrap_or(1.0))
-                    .clamp(0.0, 1.0);
-                if jw <= 0.0 {
-                    continue;
-                }
-                let a = base.locals[i];
-                let b = upper.locals[i];
-                let ref_tr = upper
-                    .ref_locals
-                    .get(i)
-                    .copied()
-                    .unwrap_or(afterpose::Transform::IDENTITY);
-                let dt = b.translation - ref_tr.translation;
-                let mut change = (ref_tr.rotation.conjugate() * b.rotation).normalize();
-                if change.w < 0.0 {
-                    change = -change;
-                }
-                let add_rot = Quat::IDENTITY.slerp(change, jw).normalize();
-                let out_scale = nara_core::Vec3::new(
-                    add_scale_axis(a.scale.x, b.scale.x, ref_tr.scale.x, jw),
-                    add_scale_axis(a.scale.y, b.scale.y, ref_tr.scale.y, jw),
-                    add_scale_axis(a.scale.z, b.scale.z, ref_tr.scale.z, jw),
-                );
-                let out = afterpose::Transform::new(
-                    a.translation + dt * jw,
-                    (a.rotation * add_rot).normalize(),
-                    out_scale,
-                );
-                if !out.translation.is_finite()
-                    || !out.rotation.is_finite()
-                    || !out.scale.is_finite()
-                {
-                    return Err(AnimationGraphError::NonFiniteSample);
-                }
-                base.locals[i] = out;
-            }
-            let sw = (layer_w * scalar_mask_weight).clamp(0.0, 1.0);
-            if sw > 0.0 {
-                if upper.scalars.len() > base.scalars.len() {
-                    base.scalars.resize(upper.scalars.len(), 0.0);
-                }
-                for (idx, &b) in upper.scalars.iter().enumerate() {
-                    let ref_b = upper.ref_scalars.get(idx).copied().unwrap_or(0.0);
-                    base.scalars[idx] += (b - ref_b) * sw;
-                    if !base.scalars[idx].is_finite() {
-                        return Err(AnimationGraphError::NonFiniteSample);
-                    }
-                }
-            }
-        }
-    }
-    Ok(())
 }

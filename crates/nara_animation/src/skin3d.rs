@@ -71,33 +71,28 @@ impl CompiledSceneSkeleton {
     }
 
     /// Number of bones in the compiled DFS skeleton.
-    #[inline]
     #[must_use]
     pub fn bone_count(&self) -> usize {
         self.afterpose_skeleton.len()
     }
 
-    #[inline]
     #[must_use]
     pub fn afterpose_skeleton(&self) -> &afterpose::Skeleton {
         &self.afterpose_skeleton
     }
 
-    #[inline]
     #[must_use]
     pub fn remap(&self) -> &afterpose::SkeletonRemap {
         &self.remap
     }
 
     /// Strict `parent < child` parent index array (`prepose::NO_PARENT` for roots).
-    #[inline]
     #[must_use]
     pub fn parents_u16(&self) -> &[u16] {
         &self.parents_u16
     }
 
     /// Rest local pose in compiled DFS order for `prepose` sampling fallbacks.
-    #[inline]
     #[must_use]
     pub fn rest_local_pose(&self) -> &prepose::LocalPose {
         &self.rest_local_pose
@@ -115,7 +110,6 @@ impl CompiledSceneSkeleton {
     }
 
     /// Converts a DFS `BoneId` back to its authored scene/source node index.
-    #[inline]
     #[must_use]
     pub fn dfs_to_scene_node(&self, bone: afterpose::BoneId) -> Option<usize> {
         self.remap.new_to_old.get(bone.index()).map(|&i| i as usize)
@@ -155,23 +149,7 @@ impl CompiledSkinLayout {
             builder.add_bone(parent, nara_to_afterpose_transform(local));
         }
         let scene = Arc::new(CompiledSceneSkeleton::from_builder(builder)?);
-        let palette_bones_id: Box<[afterpose::BoneId]> = scene.remap.old_to_new.clone();
-        let palette_bones_u16: Box<[u16]> = palette_bones_id.iter().map(|id| id.0).collect();
-        let dfs_to_palette: Box<[Option<usize>]> = scene
-            .remap
-            .new_to_old
-            .iter()
-            .map(|&old| Some(old as usize))
-            .collect();
-        let inverse_bind: Box<[Affine3A]> = joints.iter().map(|joint| joint.inverse_bind).collect();
-        Some(Self {
-            scene,
-            palette_bones_u16,
-            palette_bones_id,
-            dfs_to_palette,
-            inverse_bind,
-            clip_binding: None,
-        })
+        Self::bind_palette(scene, 0..joints.len(), skeleton)
     }
 
     /// Binds one skin palette (`skin_joint_nodes` + `skeleton`'s inverse binds) against an
@@ -183,16 +161,28 @@ impl CompiledSkinLayout {
         skin_joint_nodes: &[u32],
         skeleton: &SkeletonAsset,
     ) -> Option<Self> {
+        Self::bind_palette(
+            scene,
+            skin_joint_nodes.iter().map(|&j| j as usize),
+            skeleton,
+        )
+    }
+
+    fn bind_palette(
+        scene: Arc<CompiledSceneSkeleton>,
+        nodes: impl ExactSizeIterator<Item = usize>,
+        skeleton: &SkeletonAsset,
+    ) -> Option<Self> {
         let joints = skeleton.joints();
-        if skin_joint_nodes.len() != joints.len() {
+        if nodes.len() != joints.len() {
             return None;
         }
         let bone_count = scene.bone_count();
-        let mut palette_bones_id = Vec::with_capacity(skin_joint_nodes.len());
-        let mut palette_bones_u16 = Vec::with_capacity(skin_joint_nodes.len());
+        let mut palette_bones_id = Vec::with_capacity(nodes.len());
+        let mut palette_bones_u16 = Vec::with_capacity(nodes.len());
         let mut dfs_to_palette = vec![None; bone_count];
-        for (palette_slot, &node_index) in skin_joint_nodes.iter().enumerate() {
-            let bone_id = *scene.remap.old_to_new.get(node_index as usize)?;
+        for (palette_slot, node_index) in nodes.enumerate() {
+            let bone_id = *scene.remap.old_to_new.get(node_index)?;
             if !bone_id.is_some() || bone_id.index() >= bone_count {
                 return None;
             }
@@ -230,7 +220,6 @@ impl CompiledSkinLayout {
     }
 
     /// Shared compiled DFS scene hierarchy underlying this layout.
-    #[inline]
     #[must_use]
     pub fn scene_skeleton(&self) -> &Arc<CompiledSceneSkeleton> {
         &self.scene
@@ -305,7 +294,6 @@ impl CompiledSkinLayout {
     }
 
     /// Optional explicit clip-to-skeleton remap configured on this layout.
-    #[inline]
     #[must_use]
     pub fn clip_binding(&self) -> Option<&prepose::ClipBinding> {
         self.clip_binding.as_ref()
@@ -343,33 +331,28 @@ impl CompiledSkinLayout {
 
     /// Number of bones in the compiled DFS skeleton (all reachable scene nodes for full-scene
     /// layouts, or palette joint count for standalone skeleton layouts).
-    #[inline]
     #[must_use]
     pub fn bone_count(&self) -> usize {
         self.scene.afterpose_skeleton.len()
     }
 
     /// Number of GPU skinning palette slots bound to this layout.
-    #[inline]
     #[must_use]
     pub fn palette_len(&self) -> usize {
         self.palette_bones_id.len()
     }
 
-    #[inline]
     #[must_use]
     pub fn afterpose_skeleton(&self) -> &afterpose::Skeleton {
         &self.scene.afterpose_skeleton
     }
 
-    #[inline]
     #[must_use]
     pub fn remap(&self) -> &afterpose::SkeletonRemap {
         &self.scene.remap
     }
 
     /// Strict `parent < child` parent index array (`prepose::NO_PARENT` for roots).
-    #[inline]
     #[must_use]
     pub fn parents_u16(&self) -> &[u16] {
         &self.scene.parents_u16
@@ -387,28 +370,24 @@ impl CompiledSkinLayout {
     }
 
     /// Maps each palette slot to its DFS `afterpose::BoneId`.
-    #[inline]
     #[must_use]
     pub fn palette_bones(&self) -> &[afterpose::BoneId] {
         &self.palette_bones_id
     }
 
     /// Maps each palette slot to its DFS `u16` bone index for `prepose` FK helpers.
-    #[inline]
     #[must_use]
     pub fn palette_bones_u16(&self) -> &[u16] {
         &self.palette_bones_u16
     }
 
     /// Palette-order inverse bind affines.
-    #[inline]
     #[must_use]
     pub fn inverse_bind(&self) -> &[Affine3A] {
         &self.inverse_bind
     }
 
     /// Converts a skeleton palette index (`0..palette_len()`) to its DFS `BoneId`.
-    #[inline]
     #[must_use]
     pub fn palette_to_dfs(&self, palette_index: usize) -> Option<afterpose::BoneId> {
         self.palette_bones_id.get(palette_index).copied()
@@ -416,21 +395,18 @@ impl CompiledSkinLayout {
 
     /// Converts a DFS `BoneId` back to its skeleton palette index, returning `None` for non-joint
     /// scene nodes (such as an `Avatar` or `Armature` ancestor, or joints belonging to another skin).
-    #[inline]
     #[must_use]
     pub fn dfs_to_palette(&self, bone: afterpose::BoneId) -> Option<usize> {
         self.dfs_to_palette.get(bone.index()).copied().flatten()
     }
 
     /// Converts an authored scene/source node index (`0..bone_count()`) to its DFS `BoneId`.
-    #[inline]
     #[must_use]
     pub fn scene_node_to_dfs(&self, node_index: usize) -> Option<afterpose::BoneId> {
         self.scene.scene_node_to_dfs(node_index)
     }
 
     /// Converts a DFS `BoneId` back to its authored scene/source node index.
-    #[inline]
     #[must_use]
     pub fn dfs_to_scene_node(&self, bone: afterpose::BoneId) -> Option<usize> {
         self.scene.dfs_to_scene_node(bone)
@@ -512,6 +488,29 @@ fn clip_bindings_eq(a: Option<&prepose::ClipBinding>, b: Option<&prepose::ClipBi
     }
 }
 
+/// Scene nodes take precedence over palette bindings, including non-joint ancestors.
+pub(crate) fn bone_entity(
+    buffer: Option<&SkinPoseBuffer3d>,
+    skin: Option<&MeshSkin3d>,
+    index: usize,
+) -> Option<Entity> {
+    if let Some(&Some(entity)) = buffer
+        .and_then(SkinPoseBuffer3d::scene_entities)
+        .and_then(|s| s.get(index))
+    {
+        return Some(entity);
+    }
+    let skin = skin?;
+    let palette = match buffer
+        .map(SkinPoseBuffer3d::layout)
+        .or_else(|| skin.compiled_layout())
+    {
+        Some(layout) => layout.dfs_to_palette(afterpose::BoneId(u16::try_from(index).ok()?))?,
+        None => index,
+    };
+    skin.joints().get(palette).copied()
+}
+
 impl SkinPoseBuffer3d {
     /// Allocates a flat `parent < child` pose buffer initialized to `skin`'s rest pose.
     /// Defaults to full ECS `Transform` writeback so existing ECS skinning consumers stay live.
@@ -551,7 +550,6 @@ impl SkinPoseBuffer3d {
     }
 
     /// Optional ECS entity bindings in DFS bone order (`0..layout.bone_count()`).
-    #[inline]
     #[must_use]
     pub fn scene_entities(&self) -> Option<&[Option<Entity>]> {
         self.scene_entities.as_deref()
@@ -563,7 +561,6 @@ impl SkinPoseBuffer3d {
     }
 
     /// Whether all joints (rather than only `ecs_sync_bones`) are written back to ECS `Transform`.
-    #[inline]
     #[must_use]
     pub const fn is_full_ecs_sync(&self) -> bool {
         self.sync_all_ecs
@@ -591,9 +588,10 @@ impl SkinPoseBuffer3d {
         let skeleton = self.layout.afterpose_skeleton();
         let mut cursor = self.layout.palette_to_dfs(palette_index);
         while let Some(bone) = cursor {
-            if let Err(pos) = self.ecs_sync_bones.binary_search(&bone) {
-                self.ecs_sync_bones.insert(pos, bone);
-            }
+            let Err(pos) = self.ecs_sync_bones.binary_search(&bone) else {
+                break;
+            };
+            self.ecs_sync_bones.insert(pos, bone);
             cursor = skeleton.parent(bone);
         }
     }
@@ -605,35 +603,30 @@ impl SkinPoseBuffer3d {
     }
 
     /// DFS bone indices currently synced back to ECS `Transform` components.
-    #[inline]
     #[must_use]
     pub fn ecs_sync_bones(&self) -> &[afterpose::BoneId] {
         &self.ecs_sync_bones
     }
 
     /// Compiled DFS layout shared with the owning [`MeshSkin3d`] or scene animation root.
-    #[inline]
     #[must_use]
     pub fn layout(&self) -> &CompiledSkinLayout {
         &self.layout
     }
 
     /// Shared [`Arc`] handle to the compiled DFS layout (useful for ownership checks).
-    #[inline]
     #[must_use]
     pub fn layout_arc(&self) -> &Arc<CompiledSkinLayout> {
         &self.layout
     }
 
     /// Immutable view of the flat `afterpose::Pose`.
-    #[inline]
     #[must_use]
     pub fn pose(&self) -> &afterpose::Pose {
         &self.pose
     }
 
     /// Mutable access to the flat `afterpose::Pose`.
-    #[inline]
     #[must_use]
     pub fn pose_mut(&mut self) -> &mut afterpose::Pose {
         &mut self.pose
@@ -666,20 +659,12 @@ impl SkinPoseBuffer3d {
         chunks: &(impl prepose::ChunkProvider + ?Sized),
     ) -> Result<prepose::SampleTier, prepose::SampleError> {
         let rest = Some(self.layout.scene.rest_local_pose.as_ref());
-        let mut tier = prepose::SampleTier::HotFallback;
-        let mut err = None;
+        let mut result = Ok(prepose::SampleTier::HotFallback);
         self.pose.mutate_locals_all(|locals| {
-            match database
-                .sample_into_afterpose(clip_id, hot_clip, seconds, binding, rest, chunks, locals)
-            {
-                Ok(t) => tier = t,
-                Err(e) => err = Some(e),
-            }
+            result = database
+                .sample_into_afterpose(clip_id, hot_clip, seconds, binding, rest, chunks, locals);
         });
-        match err {
-            Some(e) => Err(e),
-            None => Ok(tier),
-        }
+        result
     }
 
     /// Writes either all joints/mapped scene entities (when `sync_all_ecs` is `true`) or the
@@ -687,73 +672,34 @@ impl SkinPoseBuffer3d {
     /// Non-joint scene nodes (where `dfs_to_palette` returns `None`) are written via
     /// `scene_entities` when bound and cleanly skipped otherwise.
     pub fn sync_selected_ecs_transforms(&self, skin: &MeshSkin3d, world: &mut World) {
-        let joints = skin.joints();
-        let entity_for_bone = |bone: afterpose::BoneId| -> Option<Entity> {
-            self.scene_entities
-                .as_deref()
-                .and_then(|entities| entities.get(bone.index()).copied().flatten())
-                .or_else(|| {
-                    self.layout
-                        .dfs_to_palette(bone)
-                        .and_then(|palette_index| joints.get(palette_index).copied())
-                })
-        };
-        if self.sync_all_ecs {
-            for bone_index in 0..self.layout.bone_count() {
-                let bone = afterpose::BoneId(bone_index as u16);
-                if let Some(entity) = entity_for_bone(bone)
-                    && let Some(mut local) = world.get_mut::<Transform>(entity)
-                {
-                    let sampled = afterpose_to_nara_transform(self.pose.local(bone));
-                    if *local != sampled {
-                        *local = sampled;
-                    }
-                }
-            }
-            return;
-        }
-        for &bone in &self.ecs_sync_bones {
-            if let Some(entity) = entity_for_bone(bone)
-                && let Some(mut local) = world.get_mut::<Transform>(entity)
-            {
-                let sampled = afterpose_to_nara_transform(self.pose.local(bone));
-                if *local != sampled {
-                    *local = sampled;
-                }
-            }
+        self.sync_transforms(world, Some(skin));
+    }
+
+    /// Writes bound scene entities for a shared model root without a mesh skin.
+    pub fn sync_scene_entities_only(&self, world: &mut World) {
+        if self.scene_entities.is_some() {
+            self.sync_transforms(world, None);
         }
     }
 
-    /// Writes bound `scene_entities` back into ECS `Transform` when no [`MeshSkin3d`] lives on the
-    /// same entity (for example, a shared model root driving multiple skinned child meshes).
-    pub fn sync_scene_entities_only(&self, world: &mut World) {
-        let Some(entities) = self.scene_entities.as_deref() else {
-            return;
-        };
-        if self.sync_all_ecs {
-            for (bone_index, slot) in entities.iter().enumerate() {
-                if let Some(entity) = *slot
-                    && let Some(mut local) = world.get_mut::<Transform>(entity)
-                {
-                    let sampled = afterpose_to_nara_transform(
-                        self.pose.local(afterpose::BoneId(bone_index as u16)),
-                    );
-                    if *local != sampled {
-                        *local = sampled;
-                    }
-                }
-            }
-            return;
-        }
-        for &bone in &self.ecs_sync_bones {
-            if let Some(entity) = entities.get(bone.index()).copied().flatten()
-                && let Some(mut local) = world.get_mut::<Transform>(entity)
+    fn sync_transforms(&self, world: &mut World, skin: Option<&MeshSkin3d>) {
+        let mut write = |bone: afterpose::BoneId| {
+            let entity = bone_entity(Some(self), skin, bone.index());
+            if let Some(mut local) = entity.and_then(|e| world.get_mut::<Transform>(e))
+                && let Some(&value) = self.pose.locals().get(bone.index())
             {
-                let sampled = afterpose_to_nara_transform(self.pose.local(bone));
+                let sampled = afterpose_to_nara_transform(value);
                 if *local != sampled {
                     *local = sampled;
                 }
             }
+        };
+        if self.sync_all_ecs {
+            for i in 0..self.layout.bone_count() {
+                write(afterpose::BoneId(i as u16));
+            }
+        } else {
+            self.ecs_sync_bones.iter().copied().for_each(write);
         }
     }
 

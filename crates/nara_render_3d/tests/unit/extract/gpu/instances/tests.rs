@@ -997,12 +997,21 @@ fn static_mesh_tracks_catalogue_remaps_publication_and_store_edits_without_ecs_t
     let a = first.reserve_product::<MeshAsset>(product).unwrap();
     let b = second.reserve_product::<MeshAsset>(product).unwrap();
     let mut store = Assets::<MeshAsset>::default();
+    let mut states = AssetStates::new();
+    let mut events = AssetEvents::default();
     for handle in [a, b] {
-        store.insert(handle, triangle(MeshAttributes::default()));
+        store
+            .commit_loaded(
+                handle,
+                triangle(MeshAttributes::default()),
+                &mut states,
+                &mut events,
+            )
+            .unwrap();
     }
     world.insert_resource(store);
     world.insert_resource(first);
-    world.insert_resource(AssetStates::new());
+    world.insert_resource(states);
     let actor = world.spawn(Mesh3d(product.into())).id();
     world.spawn(Mesh3d::from_mesh(triangle(MeshAttributes::default())));
     propagate(&mut world);
@@ -1023,10 +1032,18 @@ fn static_mesh_tracks_catalogue_remaps_publication_and_store_edits_without_ecs_t
     refresh(&mut table, &world);
     assert!(mesh(&table) != before);
     let mapped = mesh(&table);
-    world
-        .resource_mut::<Assets<MeshAsset>>()
-        .bypass_change_detection()
-        .insert(b, triangle(MeshAttributes::default()));
+    world.resource_scope(|world, mut states: nara_ecs::Mut<AssetStates>| {
+        world
+            .resource_mut::<Assets<MeshAsset>>()
+            .bypass_change_detection()
+            .commit_loaded(
+                b,
+                triangle(MeshAttributes::default()),
+                states.bypass_change_detection(),
+                &mut events,
+            )
+            .unwrap();
+    });
     refresh(&mut table, &world);
     assert!(mesh(&table) != mapped);
     // Remove just the publication while leaving the resident mesh untouched.

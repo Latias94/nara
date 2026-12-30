@@ -1,5 +1,5 @@
 use std::{
-    collections::{BTreeMap, BTreeSet, btree_map::Entry},
+    collections::{BTreeMap, btree_map::Entry},
     fmt,
     fs::{self, File},
     io::{self, Read},
@@ -7,7 +7,7 @@ use std::{
 };
 
 use nara_asset::{
-    AssetDatabaseError, AssetMeta, AssetMetaError, AssetRecord, AssetScanError, AssetScanMode,
+    AssetDatabaseError, AssetMetaError, AssetRecord, AssetScanError, AssetScanMode,
     AssetSourceKind, AssetSourcePath, HDR_IMAGE_IMPORTER, IMAGE_IMPORTER, MODEL_IMPORTER,
     PREFAB_IMPORTER, ProjectAssetDatabase, RAW_IMPORTER, SCENE_IMPORTER, SuffixClassification,
     classify_authoring_filename, model::is_model_extension, source::SourceDirectory,
@@ -15,14 +15,11 @@ use nara_asset::{
 use nara_core::{
     AssetId, DocumentId, ProjectWorkspaceLayout, UuidIdError,
     fs::{CanonicalPath, SafeDir},
-    vfs::{DirAssetSource, VfsPath, reject_link_components_under, write_atomic},
+    vfs::{DirAssetSource, VfsPath, write_atomic},
 };
 use nara_manifest::{ManifestReadError, ProjectManifest, is_valid_plugin_id};
-use nara_reflect::{ComponentSchema, ComponentSchemaCatalog};
-use nara_scene::authoring::{
-    SceneAssetRecord, SceneDocument, SceneDocumentError,
-    prefab::{PrefabError, expand_prefabs_for_editor},
-};
+use nara_reflect::ComponentSchema;
+use nara_scene::authoring::{SceneAssetRecord, SceneDocumentError, prefab::PrefabError};
 use ron::{extensions::Extensions, value::RawValue};
 use serde::{
     Deserialize, Deserializer, Serialize,
@@ -30,40 +27,10 @@ use serde::{
 };
 use thiserror::Error;
 
-#[cfg(any(target_os = "linux", target_os = "macos", windows))]
-use crate::EditorSession;
-use crate::{
-    EditorDocument, EditorError,
-    document::{DocumentLock, SceneDocumentLock, read_editor_source},
-};
+use crate::EditorError;
 
-/// Only this phase can roll back an indexed scene's sidecar. The staging
-/// handle stays open across the scene rename so its identity cannot be reused.
-#[cfg(any(target_os = "linux", target_os = "macos", windows))]
-struct SidecarPublished<'a>(nara_core::fs::StagedFile<'a>);
-
-#[cfg(any(target_os = "linux", target_os = "macos", windows))]
-impl<'a> SidecarPublished<'a> {
-    fn publish(parent: &'a SafeDir, name: &str, meta: &str) -> io::Result<Self> {
-        use std::io::Write;
-        let mut staged = parent.stage_file(false)?;
-        staged.file().write_all(meta.as_bytes())?;
-        staged.file().sync_all()?;
-        staged.publish(name, false)?;
-        Ok(Self(staged))
-    }
-
-    fn rollback(mut self, parent: &SafeDir, name: &str, meta: &str) -> io::Result<()> {
-        use nara_core::fs::FileIdentity;
-        let current = parent.open_file(name)?;
-        if FileIdentity::of(&current)? == FileIdentity::of(self.0.file())?
-            && read_small_file(current)? == meta
-        {
-            self.0.remove()?;
-        }
-        Ok(())
-    }
-}
+mod documents;
+mod prefabs;
 
 const SMALL_FILE_LIMIT: u64 = 64 * 1024;
 
@@ -208,7 +175,7 @@ struct Settings {
 
 impl EditorProject {
     pub fn open(directory: impl AsRef<Path>) -> Result<Self, ProjectError> {
-        let directory = fs::canonicalize(directory)?;
+        let directory = CanonicalPath::resolve_existing(directory.as_ref())?.into_path_buf();
         let tx_recovery = nara_asset::transaction::recover_pending_transactions(&directory)?;
         let manifest: ProjectManifest = nara_manifest::read_toml(
             SourceDirectory::open_root(&directory)?.open_file("nara.toml")?,
@@ -230,12 +197,6 @@ impl EditorProject {
         {
             return Err(ProjectError::NotScene(path.clone()));
         }
-        let database = ProjectAssetDatabase::scan_with_options(
-            &directory,
-            std::slice::from_ref(&asset_prefix),
-            AssetScanMode::Discover,
-            &(&manifest.paths).into(),
-        )?;
         let mut project = Self {
             publish_gate: Default::default(),
             prefab_warning: Default::default(),
@@ -251,7 +212,7 @@ impl EditorProject {
             entry_asset,
             plugins: settings.plugins,
         };
-        project.install_database(database)?;
+        project.refresh_assets()?;
         if let Some(id) = entry_asset
             && project.entry_scene.is_none()
         {
@@ -433,15 +394,12 @@ impl EditorProject {
             repaired.clone(),
         ))?;
 
-        let mut asset = self.directory.clone();
-        asset.extend(record.path().as_str().split('/'));
-        let mut sidecar = self.directory.clone();
-        sidecar.extend(record.path().meta_path().split('/'));
-        if !is_exact_file(&asset) {
-            return Err(ProjectError::AssetSidecarChanged(asset));
-        }
-        if !is_exact_file(&sidecar) {
-            return Err(ProjectError::AssetSidecarChanged(sidecar));
+        let asset = nara_core::vfs::join_native_path(&self.directory, record.path().as_str());
+        let sidecar = nara_core::vfs::join_native_path(&self.directory, record.path().meta_path());
+        for path in [&asset, &sidecar] {
+            if !is_exact_file(path) {
+                return Err(ProjectError::AssetSidecarChanged(path.to_owned()));
+            }
         }
         let source = read_small(&sidecar).map_err(|error| match error.kind() {
             io::ErrorKind::InvalidData
@@ -590,480 +548,10 @@ impl EditorProject {
         Ok(self.asset_prefix.joined(&relative))
     }
 
-    /// Opens a scene or prefab on the project's asset mount.
-    pub fn open_document(&self, path: &VfsPath) -> Result<EditorDocument, ProjectError> {
-        self.open_document_with(path, &[])
-    }
-
-    pub fn open_document_with(
-        &self,
-        path: &VfsPath,
-        schemas: &[ComponentSchema],
-    ) -> Result<EditorDocument, ProjectError> {
-        if !matches!(AssetKind::of(path), AssetKind::Scene | AssetKind::Prefab) {
-            return Err(ProjectError::NotDocument(path.clone()));
-        }
-        self.validate_bitmask_labels(schemas)?;
-        Ok(EditorDocument::open_with(
-            self.document_path(path)?,
-            schemas,
-        )?)
-    }
-
-    /// Reopens the exact sidecar identity, checking known component payloads strictly.
-    pub fn reload_document(
-        &self,
-        id: AssetId,
-        schemas: &[ComponentSchema],
-    ) -> Result<EditorDocument, ProjectError> {
-        self.validate_bitmask_labels(schemas)?;
-        Ok(EditorDocument::open_for_reload(
-            self.indexed_document_path(&self.database, id)?,
-            schemas,
-        )?)
-    }
-
-    fn document_path(&self, path: &VfsPath) -> Result<PathBuf, ProjectError> {
-        let root = self.asset_source()?;
-        let (parent, name) = path
-            .as_str()
-            .rsplit_once('/')
-            .unwrap_or(("", path.as_str()));
-        let parent = nara_core::fs::CanonicalPath::resolve_existing(
-            &nara_core::vfs::join_native_path(root.root(), parent),
-        )?;
-        within(&parent, root.root())?;
-        let physical = parent.join_portable(name);
-        crate::document::check_document_file(&physical)?;
-        Ok(physical)
-    }
-
-    /// Resolves a named document again before an overwrite. A move with its sidecar is accepted.
-    /// The session checks the document's raw bytes when writing to the returned path.
-    pub fn document_save_path(
-        &mut self,
-        asset: AssetId,
-        document: DocumentId,
-    ) -> Result<PathBuf, ProjectError> {
-        let record = self
-            .database
-            .record_for_stable_id(asset)
-            .ok_or(ProjectError::MissingDocument(asset))?;
-        let kind = match record.source_kind() {
-            AssetSourceKind::Scene => AssetKind::Scene,
-            AssetSourceKind::Prefab => AssetKind::Prefab,
-            _ => return Err(ProjectError::MissingDocument(asset)),
-        };
-        let previous = self
-            .relative_asset_path(record.path())
-            .ok_or(ProjectError::MissingDocument(asset))?;
-        let source = self.asset_source()?;
-        let (relative, path, meta) = match document_at(source.root(), &previous, asset, kind) {
-            Some((path, meta)) => (previous.clone(), path, meta),
-            None => self.find_moved_document(source.root(), asset, kind)?,
-        };
-        if SceneDocument::read(&path)?.id != document {
-            return Err(ProjectError::DocumentChanged(document));
-        }
-        if relative != previous {
-            let mut database = self.database.clone();
-            database.remove_exact(record);
-            let next = self.project_asset_path(&relative)?;
-            self.remove_replaced_record(&mut database, &next, &path)?;
-            database.insert(AssetRecord::from_meta(next, meta))?;
-            self.install_database(database)?;
-        }
-        Ok(path)
-    }
-
-    fn find_moved_document(
-        &self,
-        asset_root: &Path,
-        id: AssetId,
-        kind: AssetKind,
-    ) -> Result<(VfsPath, PathBuf, AssetMeta), ProjectError> {
-        let source = DirAssetSource::new(&self.directory)?;
-        let scan = ProjectAssetDatabase::scan_read_only_with_options(
-            &source,
-            std::slice::from_ref(&self.asset_prefix),
-            &(&self.manifest.paths).into(),
-        )?;
-        if scan.errors.iter().any(|error| matches!(error,
-            AssetScanError::Database(AssetDatabaseError::DuplicateStableId { stable_id, .. }) if *stable_id == id
-        )) {
-            return Err(ProjectError::AmbiguousDocument(id));
-        }
-        let relative = scan
-            .database
-            .record_for_stable_id(id)
-            .and_then(|record| self.relative_asset_path(record.path()))
-            .ok_or(ProjectError::MissingDocument(id))?;
-        let (path, meta) = document_at(asset_root, &relative, id, kind)
-            .ok_or(ProjectError::MissingDocument(id))?;
-        Ok((relative, path, meta))
-    }
-
-    /// Writes a new scene and its stable asset ID without discovering other sources.
-    #[cfg(any(target_os = "linux", target_os = "macos", windows))]
-    pub fn save_new_scene(
-        &mut self,
-        session: &mut EditorSession,
-        destination: &Path,
-    ) -> Result<AssetId, ProjectError> {
-        session.require_unmanaged()?;
-        session.poll_gizmo_lease();
-        let admitted = self.admit_scene_destination(destination)?;
-        let journal = crate::document::journal::Journal::for_project(self)?;
-        journal.require_clean()?;
-        let mut staged = session.snapshot_for_background()?;
-        staged.refresh_asset_hints(|id| self.asset_hint(id));
-        let lock = DocumentLock::acquire(destination)?;
-        let asset = self.publish_new_locked(&mut staged, &lock, &admitted)?;
-        *session = staged;
-        Ok(asset)
-    }
-
-    #[cfg(any(target_os = "linux", target_os = "macos", windows))]
-    pub(crate) fn admit_scene_destination(
-        &self,
-        destination: &Path,
-    ) -> Result<VfsPath, ProjectError> {
-        // Canonicalizing the parent erases in-root symlinks and junctions.
-        self.relative_document_path(destination)?;
-        let parent = destination
-            .parent()
-            .ok_or_else(|| io::Error::from(io::ErrorKind::InvalidInput))?;
-        let name = destination
-            .file_name()
-            .ok_or_else(|| io::Error::from(io::ErrorKind::InvalidInput))?;
-        let canonical = fs::canonicalize(parent)?.join(name);
-        let path = self.relative_document_path(&canonical)?;
-        if AssetKind::of(&path) != AssetKind::Scene
-            || path.as_str().split('/').any(|part| part.starts_with('.'))
-        {
-            return Err(ProjectError::NotScene(path));
-        }
-        Ok(path)
-    }
-
-    #[cfg(any(target_os = "linux", target_os = "macos", windows))]
-    pub(crate) fn publish_new_locked(
-        &mut self,
-        staged_session: &mut EditorSession,
-        lock: &DocumentLock,
-        admitted: &VfsPath,
-    ) -> Result<AssetId, ProjectError> {
-        let destination = lock.target();
-        let filename = destination
-            .file_name()
-            .and_then(|name| name.to_str())
-            .ok_or_else(|| {
-                io::Error::new(io::ErrorKind::InvalidInput, "use a portable scene filename")
-            })?;
-        let parent = destination.parent().ok_or_else(|| {
-            io::Error::new(io::ErrorKind::InvalidInput, "scene path has no parent")
-        })?;
-        let path = self.admit_scene_destination(destination)?;
-        if &path != admitted {
-            return Err(io::Error::other("scene destination changed during admission").into());
-        }
-        let folded_filename = filename.to_lowercase();
-        let folded_sidecar = format!("{folded_filename}.meta");
-        for entry in fs::read_dir(parent)? {
-            let entry = entry?;
-            let name = entry.file_name().to_string_lossy().to_lowercase();
-            if name == folded_filename || name == folded_sidecar {
-                return Err(ProjectError::DocumentExists(entry.path()));
-            }
-        }
-
-        let mut database = self.database.clone();
-        let key = self.project_asset_path(&path)?;
-        let id = AssetId::try_from_uuid(nara_core::identity::try_uuid_v7()?)?;
-        self.remove_replaced_record(&mut database, &key, destination)?;
-        let meta = format!("AssetMeta(id: \"{id}\", importer: \"nara.scene\", settings: ())\n");
-        database.insert(AssetRecord::from_meta(key, AssetMeta::from_ron(&meta)?))?;
-        let entry = self.resolve_entry(&database)?;
-
-        let staged_scene = staged_session.stage_new_admitted(destination)?;
-        let name = format!("{filename}.meta");
-        let directory = SafeDir::open_root(parent)?;
-        let sidecar = SidecarPublished::publish(&directory, &name, &meta)?;
-        if let Err(save) = staged_session.publish_new_locked(destination, staged_scene, lock) {
-            if let Err(source) = sidecar.rollback(&directory, &name, &meta)
-                && source.kind() != io::ErrorKind::NotFound
-            {
-                return Err(ProjectError::NewDocumentCleanup {
-                    path: parent.join(name),
-                    save: Box::new(save),
-                    source,
-                });
-            }
-            return Err(save.into());
-        }
-        self.database = database;
-        (self.entry_scene, self.entry_asset) = entry;
-        Ok(id)
-    }
-
-    fn remove_replaced_record(
-        &self,
-        database: &mut ProjectAssetDatabase,
-        key: &AssetSourcePath,
-        destination: &Path,
-    ) -> io::Result<()> {
-        let Some(previous) = database.record_for_path_ignoring_case(key).cloned() else {
-            return Ok(());
-        };
-        if previous.path() != key {
-            let old_path =
-                nara_core::vfs::join_native_path(&self.directory, previous.path().as_str());
-            match nara_core::fs::CanonicalPath::resolve_existing(&old_path) {
-                Ok(actual) if !nara_core::vfs::same_path(&actual, destination) => return Ok(()),
-                Err(error) if error.kind() != io::ErrorKind::NotFound => return Err(error),
-                _ => {}
-            }
-        }
-        database.remove_exact(&previous);
-        Ok(())
-    }
-
-    pub fn relative_document_path(&self, path: &Path) -> io::Result<VfsPath> {
-        let root = self.asset_source()?;
-        // Check the submitted spelling before resolution can hide a link or traversal.
-        if path
-            .components()
-            .any(|part| part == std::path::Component::ParentDir)
-        {
-            return Err(io::ErrorKind::PermissionDenied.into());
-        }
-        reject_link_components_under(root.root(), path)?;
-        let relative = CanonicalPath::resolve_existing(root.root())?
-            .relative_path(&CanonicalPath::resolve(path)?)
-            .ok_or(io::ErrorKind::PermissionDenied)?
-            .iter()
-            .map(|part| part.to_str().ok_or(io::ErrorKind::InvalidInput))
-            .collect::<Result<Vec<_>, _>>()?
-            .join("/");
-        VfsPath::new(relative)
-    }
-
-    /// Parses only prefabs reachable from the active document.
-    pub fn load_prefabs(
-        &self,
-        scene: &SceneDocument,
-        schemas: &[ComponentSchema],
-    ) -> Result<BTreeMap<AssetId, SceneDocument>, ProjectError> {
-        self.validate_bitmask_labels(schemas)?;
-        self.load_prefabs_using([scene], &BTreeMap::new(), |path| {
-            read_editor_source(path, schemas)
-        })
-    }
-
-    /// Parses changed prefab sources strictly against the same schema as the preview.
-    pub fn reload_prefabs(
-        &self,
-        scene: &SceneDocument,
-        schemas: &[ComponentSchema],
-    ) -> Result<BTreeMap<AssetId, SceneDocument>, ProjectError> {
-        self.reload_workspace_prefabs([scene], schemas, &BTreeMap::new())
-    }
-
-    /// Reads one dependency graph for a workspace cut, using its staged open prefab sources.
-    pub fn reload_workspace_prefabs<'a>(
-        &self,
-        scenes: impl IntoIterator<Item = &'a SceneDocument>,
-        schemas: &[ComponentSchema],
-        open: &BTreeMap<AssetId, &SceneDocument>,
-    ) -> Result<BTreeMap<AssetId, SceneDocument>, ProjectError> {
-        self.validate_bitmask_labels(schemas)?;
-        self.load_prefabs_using(scenes, open, |path| {
-            DocumentLock::acquire(path)?.read_scene(path, schemas)
-        })
-    }
-
     fn validate_bitmask_labels(&self, schemas: &[ComponentSchema]) -> Result<(), ProjectError> {
         self.manifest
             .validate_bitmasks(schemas)
             .map_err(ProjectError::from)
-    }
-
-    fn load_prefabs_using<'a>(
-        &self,
-        scenes: impl IntoIterator<Item = &'a SceneDocument>,
-        open: &BTreeMap<AssetId, &SceneDocument>,
-        read: impl Fn(&Path) -> Result<SceneDocument, EditorError>,
-    ) -> Result<BTreeMap<AssetId, SceneDocument>, ProjectError> {
-        let mut pending = scenes
-            .into_iter()
-            .flat_map(crate::document::prefab_references)
-            .collect::<Vec<_>>();
-        let mut prefabs = BTreeMap::new();
-        while let Some(id) = pending.pop() {
-            if let std::collections::btree_map::Entry::Vacant(entry) = prefabs.entry(id) {
-                let prefab = if let Some(&scene) = open.get(&id) {
-                    scene.clone()
-                } else {
-                    let path = self.prefab_path(&self.database, id)?;
-                    read(&path).map_err(|error| authored_document_error(&path, error))?
-                };
-                pending.extend(crate::document::prefab_references(&prefab));
-                entry.insert(prefab);
-            }
-        }
-        Ok(prefabs)
-    }
-
-    /// Checks for external changes before publishing an upstream edit.
-    pub fn write_prefab(
-        &self,
-        id: AssetId,
-        prefab: &SceneDocument,
-        expected: &BTreeMap<AssetId, SceneDocument>,
-        catalog: &ComponentSchemaCatalog,
-    ) -> Result<(), ProjectError> {
-        self.write_prefab_with_warning(id, prefab, expected, catalog)
-            .map(drop)
-    }
-
-    /// Durability diagnostic from the last published prefab, including writes
-    /// through the unit-returning API. Failed admission leaves it unchanged.
-    pub fn last_prefab_save_warning(&self) -> Option<String> {
-        self.prefab_warning
-            .lock()
-            .unwrap_or_else(std::sync::PoisonError::into_inner)
-            .clone()
-    }
-
-    /// Returns a warning when the replacement is visible but not yet durable.
-    pub fn write_prefab_with_warning(
-        &self,
-        id: AssetId,
-        prefab: &SceneDocument,
-        expected: &BTreeMap<AssetId, SceneDocument>,
-        catalog: &ComponentSchemaCatalog,
-    ) -> Result<Option<String>, ProjectError> {
-        let journal = crate::document::journal::Journal::for_project(self)?;
-        journal.require_clean()?;
-        let index = self.scan(AssetScanMode::ReadOnly)?;
-        let schemas = catalog.components();
-        let path = self.prefab_path(&index, id)?;
-        if !expected.contains_key(&id) {
-            return Err(ProjectError::PrefabChanged(id));
-        }
-        let lock = DocumentLock::acquire(&path)?;
-        let baseline = EditorDocument::open_with(&path, schemas)
-            .map_err(|error| authored_document_error(&path, error))?;
-        let mut files = BTreeMap::new();
-        let mut dependents = BTreeMap::<_, Vec<_>>::new();
-        for record in index.records() {
-            let is_prefab = match record.source_kind() {
-                AssetSourceKind::Prefab => true,
-                AssetSourceKind::Scene => false,
-                _ => continue,
-            };
-            let asset = record.stable_id();
-            let dependent_path = self.indexed_document_path(&index, asset)?;
-            let source = if asset == id {
-                baseline.scene().clone()
-            } else {
-                read_editor_source(&dependent_path, schemas)
-                    .map_err(|error| authored_document_error(&dependent_path, error))?
-            };
-            for target in crate::document::prefab_references(&source) {
-                dependents.entry(target).or_default().push(asset);
-            }
-            files.insert(asset, (dependent_path, is_prefab, source));
-        }
-        for (&asset, document) in expected {
-            let (_, _, current) = files
-                .get(&asset)
-                .filter(|(_, is_prefab, _)| *is_prefab)
-                .ok_or(ProjectError::MissingPrefab(asset))?;
-            if current.to_ron_with(schemas)? != document.to_ron_with(schemas)? {
-                return Err(ProjectError::PrefabChanged(asset));
-            }
-        }
-
-        // The upstream edit is persisted before the current scene's next Save. Check the actual
-        // on-disk dependents too, including the overrides they still carry.
-        let mut pending = vec![id];
-        let mut visited = BTreeSet::new();
-        while let Some(asset) = pending.pop() {
-            if !visited.insert(asset) {
-                continue;
-            }
-            if let Some(children) = dependents.get(&asset) {
-                pending.extend(children);
-            }
-            let (dependent_path, _, source) = files
-                .get(&asset)
-                .ok_or(ProjectError::MissingDocument(asset))?;
-            let document = if asset == id { prefab } else { source };
-            let expanded = expand_prefabs_for_editor(document, catalog, |target| {
-                if target == id {
-                    return Ok(prefab.clone());
-                }
-                files
-                    .get(&target)
-                    .filter(|(_, is_prefab, _)| *is_prefab)
-                    .map(|(_, _, source)| source.clone())
-                    .ok_or(ProjectError::MissingPrefab(target))
-            })
-            .map_err(|source| {
-                ProjectError::PrefabDependent(Box::new(PrefabDependentError {
-                    path: dependent_path.clone(),
-                    source,
-                }))
-            })?;
-            crate::document::validate_domains(&expanded.document, catalog)?;
-        }
-        let published = lock
-            .replace_document(&path, &baseline, prefab, schemas)
-            .map_err(|error| match error {
-                EditorError::ExternalModification(_) => ProjectError::PrefabChanged(id),
-                error => ProjectError::from(error),
-            })?;
-        let warning = published.warning(&path);
-        self.prefab_warning
-            .lock()
-            .unwrap_or_else(std::sync::PoisonError::into_inner)
-            .clone_from(&warning);
-        Ok(warning)
-    }
-
-    fn prefab_path(
-        &self,
-        index: &ProjectAssetDatabase,
-        id: AssetId,
-    ) -> Result<PathBuf, ProjectError> {
-        if index
-            .record_for_stable_id(id)
-            .is_none_or(|record| record.source_kind() != &AssetSourceKind::Prefab)
-        {
-            return Err(ProjectError::MissingPrefab(id));
-        }
-        self.indexed_document_path(index, id)
-    }
-
-    fn indexed_document_path(
-        &self,
-        index: &ProjectAssetDatabase,
-        id: AssetId,
-    ) -> Result<PathBuf, ProjectError> {
-        let record = index
-            .record_for_stable_id(id)
-            .filter(|record| {
-                matches!(
-                    record.source_kind(),
-                    AssetSourceKind::Scene | AssetSourceKind::Prefab
-                )
-            })
-            .ok_or(ProjectError::MissingDocument(id))?;
-        let path = self
-            .relative_asset_path(record.path())
-            .ok_or(ProjectError::MissingDocument(id))?;
-        self.document_path(&path)
     }
 
     pub fn set_entry_scene(&mut self, scene: Option<VfsPath>) -> Result<(), ProjectError> {
@@ -1122,12 +610,10 @@ fn editor_state_exists(directory: &Path) -> bool {
 
 fn read_settings(directory: &Path) -> Result<Settings, ProjectError> {
     let root = SafeDir::open_root(directory)?;
-    let local = match root.open_nested_dir(ProjectWorkspaceLayout::LOCAL_COMPONENTS) {
-        Ok(dir) => dir,
-        Err(error) if error.kind() == io::ErrorKind::NotFound => return Ok(Settings::default()),
-        Err(error) => return Err(error.into()),
-    };
-    let file = match local.open_file(ProjectWorkspaceLayout::EDITOR_STATE_FILE) {
+    let file = match root
+        .open_nested_dir(ProjectWorkspaceLayout::LOCAL_COMPONENTS)
+        .and_then(|local| local.open_file(ProjectWorkspaceLayout::EDITOR_STATE_FILE))
+    {
         Ok(file) => file,
         Err(error) if error.kind() == io::ErrorKind::NotFound => return Ok(Settings::default()),
         Err(error) => return Err(error.into()),
@@ -1187,45 +673,10 @@ fn is_scene_record(path: &VfsPath, record: &AssetRecord) -> bool {
     AssetKind::of(path) == AssetKind::Scene && record.source_kind() == &AssetSourceKind::Scene
 }
 
-fn authored_document_error(path: &Path, error: EditorError) -> ProjectError {
-    match error {
-        EditorError::Scene(source) => {
-            ProjectError::AuthoredDocument(Box::new(AuthoredDocumentError {
-                path: path.to_owned(),
-                source,
-            }))
-        }
-        error => error.into(),
-    }
-}
-
-fn document_at(
-    root: &Path,
-    path: &VfsPath,
-    id: AssetId,
-    kind: AssetKind,
-) -> Option<(PathBuf, AssetMeta)> {
-    if AssetKind::of(path) != kind {
-        return None;
-    }
-    let mut document = root.to_path_buf();
-    document.extend(path.as_str().split('/'));
-    let sidecar = document.with_file_name(format!("{}.meta", document.file_name()?.to_str()?));
-    if !is_exact_file(&sidecar) {
-        return None;
-    }
-    let meta = AssetMeta::from_ron(read_small(&sidecar).ok()?).ok()?;
-    let matches_kind = matches!(
-        (kind, meta.source_kind()),
-        (AssetKind::Scene, AssetSourceKind::Scene) | (AssetKind::Prefab, AssetSourceKind::Prefab)
-    );
-    (meta.id() == id && matches_kind && is_exact_file(&document)).then_some((document, meta))
-}
-
 fn is_exact_file(path: &Path) -> bool {
     fs::symlink_metadata(path)
         .is_ok_and(|metadata| metadata.is_file() && !nara_core::fs::is_link(&metadata))
-        && nara_core::fs::CanonicalPath::resolve_existing(path)
+        && CanonicalPath::resolve_existing(path)
             .is_ok_and(|resolved| nara_core::vfs::same_path(&resolved, path))
 }
 
@@ -1249,9 +700,7 @@ fn read_small_file(file: File) -> io::Result<String> {
 }
 
 fn within(candidate: &Path, root: &Path) -> io::Result<()> {
-    if !nara_core::fs::CanonicalPath::resolve_existing(root)?
-        .contains(&nara_core::fs::CanonicalPath::resolve(candidate)?)
-    {
+    if !CanonicalPath::resolve_existing(root)?.contains(&CanonicalPath::resolve(candidate)?) {
         return Err(io::ErrorKind::PermissionDenied.into());
     }
     Ok(())
@@ -1322,9 +771,11 @@ fn document_path_resolves_nested_assets_and_scenes_from_a_verbatim_root() {
         .join("zone1");
     fs::create_dir_all(&zone).unwrap();
     let path = zone.join("main.scene.ron");
-    SceneDocument::new("f2ccaa32-1010-7000-8000-000000000001".parse().unwrap())
-        .write(&path)
-        .unwrap();
+    nara_scene::authoring::SceneDocument::new(
+        "f2ccaa32-1010-7000-8000-000000000001".parse().unwrap(),
+    )
+    .write(&path)
+    .unwrap();
     let project = EditorProject::open(&root).unwrap();
     assert_eq!(
         project

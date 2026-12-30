@@ -1,7 +1,9 @@
 use super::ClusterGrid;
+use crate::gpu::GpuResult;
+use crate::gpu::bindings;
 use crate::shader::builtin::culling::{
     CLUSTER_CULL, CLUSTER_CULL_COUNT_CELLS_WORKGROUP_SIZE, CLUSTER_CULL_PROJECT_WORKGROUP_SIZE,
-    CLUSTER_CULL_SCAN_REFLECTION, CLUSTER_CULL_SCATTER_WORKGROUP_SIZE,
+    CLUSTER_CULL_SCATTER_WORKGROUP_SIZE,
 };
 use nara_core::Vec3;
 use nara_render_core::gpu::{
@@ -93,7 +95,7 @@ impl ClusterInput {
         grid: &ClusterGrid,
         directional: usize,
         lights: impl ExactSizeIterator<Item = (Vec3, f32)>,
-    ) -> Result<Self, WgpuRenderError> {
+    ) -> GpuResult<Self> {
         let prefix = u32::try_from(CELLS + 1 + CELLS.checked_mul(lights.len()).ok_or(CAPACITY)?)
             .map_err(|_| CAPACITY)?;
         let clip = jitter.raster_clip(camera.mapping.world_to_clip_matrix());
@@ -147,27 +149,32 @@ pub struct GpuClusterCuller {
     outputs: Vec<GpuClusterLists>,
 }
 impl GpuClusterCuller {
+    fn entries() -> [wgpu::BindGroupLayoutEntry; 3] {
+        use nara_render_core::gpu::LayoutEntries as L;
+        let read = L::storage::<()>(true, false);
+        let write = L::storage::<()>(false, false);
+        L(wgpu::ShaderStages::COMPUTE).sequential([read, write, write])
+    }
+    pub(in crate::gpu) fn requirements() -> [nara_render_core::gpu::PipelineRequirements; 4] {
+        use crate::shader::builtin::culling::*;
+        [
+            CLUSTER_CULL_PROJECT_REFLECTION,
+            CLUSTER_CULL_COUNT_CELLS_REFLECTION,
+            CLUSTER_CULL_SCAN_REFLECTION,
+            CLUSTER_CULL_SCATTER_REFLECTION,
+        ]
+        .map(|r| {
+            crate::gpu::binding_budget::compute(
+                &Self::entries(),
+                r.workgroup_size,
+                r.workgroup_storage_bytes,
+            )
+        })
+    }
     pub(super) fn new(gpu: &GpuContext) -> Self {
         let device = gpu.device();
-        let layout = device.create_bind_group_layout(&wgpu::BindGroupLayoutDescriptor {
-            label: Some("nara_cluster_cull"),
-            entries: &[0, 1, 2].map(|binding| wgpu::BindGroupLayoutEntry {
-                binding,
-                visibility: wgpu::ShaderStages::COMPUTE,
-                ty: wgpu::BindingType::Buffer {
-                    ty: wgpu::BufferBindingType::Storage {
-                        read_only: binding == 0,
-                    },
-                    has_dynamic_offset: false,
-                    min_binding_size: None,
-                },
-                count: None,
-            }),
-        });
-        let module = device.create_shader_module(wgpu::ShaderModuleDescriptor {
-            label: Some("nara_cluster_cull"),
-            source: wgpu::ShaderSource::Wgsl(CLUSTER_CULL().into()),
-        });
+        let layout = bindings::layout(device, "nara_cluster_cull", &Self::entries());
+        let module = bindings::shader(device, "nara_cluster_cull", CLUSTER_CULL());
         let pipelines = ["project", "count_cells", "scan", "scatter"]
             .map(|entry| compute_pipeline(device, &module, &layout, entry, gpu.pipeline_cache()));
         Self {
@@ -240,11 +247,10 @@ impl super::ClusterLists {
         }
         // Preserve the CPU decal admission budget even if every primitive fills the grid.
         let limits = gpu.device().limits();
-        let scan = CLUSTER_CULL_SCAN_REFLECTION;
-        if limits.max_storage_buffers_per_shader_stage < 3
-            || limits.max_compute_invocations_per_workgroup < scan.workgroup_size[0]
-            || limits.max_compute_workgroup_size_x < scan.workgroup_size[0]
-            || limits.max_compute_workgroup_storage_size < scan.workgroup_storage_bytes
+        let caps = crate::gpu::binding_budget::limits(gpu);
+        if GpuClusterCuller::requirements()
+            .iter()
+            .any(|req| req.check(&caps).is_err())
             || (limits.max_compute_workgroups_per_dimension as usize)
                 < lights.max(CELLS).div_ceil(64)
         {
@@ -273,7 +279,7 @@ impl super::ClusterLists {
         slot: usize,
         input: &ClusterInput,
         suffix: Option<(&wgpu::Buffer, u64, u64)>,
-    ) -> Result<GpuClusterLists, WgpuRenderError> {
+    ) -> GpuResult<GpuClusterLists> {
         let gpu = context.gpu_context();
         if self.culler.as_ref().is_some_and(|c| c.epoch != gpu.epoch()) {
             self.culler = None;
@@ -297,14 +303,12 @@ impl super::ClusterLists {
             return Err(CAPACITY);
         }
         let mut create = |label, size| {
-            context.create_buffer(&wgpu::BufferDescriptor {
-                label: Some(label),
+            bindings::buffer(
+                context,
+                label,
                 size,
-                usage: wgpu::BufferUsages::STORAGE
-                    | wgpu::BufferUsages::COPY_DST
-                    | wgpu::BufferUsages::COPY_SRC,
-                mapped_at_creation: false,
-            })
+                bindings::STORAGE_UPLOAD | wgpu::BufferUsages::COPY_SRC,
+            )
         };
         if culler
             .masks

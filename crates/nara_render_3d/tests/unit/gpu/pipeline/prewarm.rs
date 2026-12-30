@@ -249,7 +249,7 @@ fn warm_capacity_and_enqueue_deduplicate_and_keep_material_groups_contiguous() {
     assert_eq!(queue.len(), added);
     assert_eq!(capacity.keys.len(), added);
     assert_eq!(
-        capacity.depth,
+        capacity.keys.iter().filter(|key| is_depth(key)).count(),
         queue
             .iter()
             .filter(|(_, pass)| matches!(pass, PassPipeline::Depth(..) | PassPipeline::Motion(..)))
@@ -276,10 +276,13 @@ fn warm_capacity_and_enqueue_deduplicate_and_keep_material_groups_contiguous() {
         false,
         demand,
     );
-    let before_depth = capacity.depth;
+    let before_depth = capacity.keys.iter().filter(|key| is_depth(key)).count();
     assert_eq!(repeat.enqueue_into(&mut capacity, &mut queue), 0);
     assert_eq!(queue.len(), added);
-    assert_eq!(capacity.depth, before_depth);
+    assert_eq!(
+        capacity.keys.iter().filter(|key| is_depth(key)).count(),
+        before_depth
+    );
 }
 
 #[test]
@@ -897,5 +900,38 @@ fn exact_prewarm_only_adds_documented_fallbacks() {
     ] {
         let warm = expand(&row, &target, true, false, Some(view), Default::default());
         assert_eq!(warm.len(), expected, "{row:?}");
+    }
+}
+
+impl Pipelines {
+    pub(in crate::gpu) fn assert_physical_reservations(
+        &mut self,
+        colors: u32,
+        samples: MsaaSamples,
+    ) {
+        let keys = self.reserved.keys.clone();
+        for key in &keys {
+            self.check(key.0, &key.1, None).unwrap();
+            assert!(self.is_resident(key, 0));
+        }
+        if colors == 2 {
+            assert!(keys.iter().any(|key| matches!(key.0,PassPipeline::Mesh(_,_,MsaaSamples::Off,_,_,mrt,_) if mrt.velocity && !mrt.normal)));
+            assert!(keys.iter().any(|key| matches!(
+                key.0,
+                PassPipeline::SurfaceReplay(
+                    _,
+                    _,
+                    crate::gpu::reflectance::SurfaceReplay::Normals,
+                    _
+                )
+            )));
+        }
+        if samples == MsaaSamples::X4 {
+            assert!(
+                keys.iter()
+                    .any(|key| matches!(key.0, PassPipeline::Mesh(_, _, MsaaSamples::Off, ..)))
+            );
+            assert!(keys.iter().all(|key| key.0.targets().0 == MsaaSamples::Off));
+        }
     }
 }

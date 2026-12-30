@@ -1,28 +1,6 @@
 use super::*;
 use nara_editor_core::actions::TileBrushAction;
 
-impl DragAction {
-    pub(super) fn sample_tiles(&mut self, ws: &mut Workspace, point: [f32; 2]) {
-        let Self::Tiles {
-            stroke,
-            grid,
-            layout,
-            camera,
-        } = self
-        else {
-            return;
-        };
-        let local = layout.local(point);
-        let cell = camera
-            .panel_to_world(local)
-            .filter(|_| camera.contains(local))
-            .and_then(|world| grid.cell(world));
-        if let Err(error) = stroke.sample(&mut ws.documents, cell) {
-            ws.warn(error.to_string());
-        }
-    }
-}
-
 impl EditorViewport {
     pub fn brushing(&self) -> bool {
         self.mode == ViewportMode::TwoD && self.tool == ToolMode::TileBrush
@@ -70,7 +48,7 @@ impl EditorViewport {
         let (entity, map) = self.brush_map(session)?;
         TileGrid::new(map, self.scene.world_affine(entity)?)
     }
-    fn hover_cell(&self, grid: TileGrid) -> Option<(u32, u32)> {
+    pub(super) fn hover_cell(&self, grid: TileGrid) -> Option<(u32, u32)> {
         grid.cell(self.camera_2d.panel_to_world(self.brush_pointer?)?)
     }
     pub(crate) fn brush_label(&self) -> &'static str {
@@ -100,7 +78,7 @@ impl EditorViewport {
         let grid = self.brush_grid(session)?;
         let corners = grid.quad(self.hover_cell(grid)?)?;
         let erase = match self.drag.as_ref().map(|d| &d.action) {
-            Some(DragAction::Tiles { stroke, .. }) => stroke.erasing(),
+            Some(DragAction::Tiles { stroke, .. }) => stroke.preview(),
             _ => self.brush.mode == TileBrushMode::Erase || self.quick_erase,
         };
         Some(TileBrushOverlay { corners, erase })
@@ -110,21 +88,10 @@ impl EditorViewport {
         ws: &mut Workspace,
         layout: ViewportLayout,
         shift: bool,
-        input: ActiveDragInput,
-        tree: &mut UiTree,
-        node: NodeId,
-    ) {
-        let ActiveDragInput {
-            device,
-            pointer,
-            button,
-        } = input;
-        let Some(grid) = self.brush_grid(ws.session()) else {
-            return;
-        };
-        let Some((x, y)) = self.hover_cell(grid) else {
-            return;
-        };
+        button: PointerButton,
+    ) -> Option<DragAction> {
+        let grid = self.brush_grid(ws.session())?;
+        let (x, y) = self.hover_cell(grid)?;
         if shift && button == PointerButton::Primary && !self.quick_erase {
             if let Some((_, map)) = self.brush_map(ws.session())
                 && let Some(tile) =
@@ -136,65 +103,33 @@ impl EditorViewport {
                 };
                 self.brush.clamp(self.tile_count(ws));
             }
-            return;
+            return None;
         }
         let id = ws.active_tab().id;
         let erase = button == PointerButton::Secondary || self.quick_erase;
-        let started = if self.brush.mode == TileBrushMode::Auto {
-            let Some((_, map)) = self.brush_map(ws.session()) else {
-                return;
-            };
-            let Some(tileset) = ws.preview_assets().tileset(map.tileset).cloned() else {
+        let (_, map) = self.brush_map(ws.session())?;
+        let started = match ws.preview_assets().tileset(map.tileset).cloned() {
+            Some(tileset) => {
+                TileStroke::begin_with_tileset(&mut ws.documents, id, self.brush, tileset, erase)
+            }
+            None if self.brush.mode == TileBrushMode::Auto => {
                 ws.warn("Wait for the tileset to load before using Auto");
-                return;
-            };
-            TileStroke::begin_auto(&mut ws.documents, id, self.brush, tileset, erase)
-        } else if let Some(tileset) = self
-            .brush_map(ws.session())
-            .and_then(|(_, map)| ws.preview_assets().tileset(map.tileset).cloned())
-        {
-            TileStroke::begin_with_tileset(&mut ws.documents, id, self.brush, tileset, erase)
-        } else {
-            let count = self.tile_count(ws);
-            TileStroke::begin_with_erase(&mut ws.documents, id, self.brush, count, erase)
+                return None;
+            }
+            None => TileStroke::begin_with_erase(&mut ws.documents, id, self.brush, None, erase),
         };
-        let mut stroke = match started {
-            Ok(Some(stroke)) => stroke,
-            Ok(None) => return,
+        let stroke = match started {
+            Ok(stroke) => stroke?,
             Err(error) => {
                 ws.warn(error.to_string());
-                return;
+                return None;
             }
         };
-        if !tree.capture_pointer(
-            CaptureRequest::pointer(PointerCapture {
-                id: pointer,
-                button,
-                target: node,
-                pointer_lock: false,
-                cancel_on_escape: true,
-            })
-            .with_device(device),
-        ) {
-            let _ = stroke.finish(&mut ws.documents, false);
-            return;
-        }
-        if let Err(error) = stroke.sample(&mut ws.documents, Some((x, y))) {
-            ws.warn(error.to_string());
-            let _ = stroke.finish(&mut ws.documents, false);
-            let _ = tree.release_pointer_capture_for_device(device, pointer, node);
-            return;
-        }
-        self.drag = Some(ActiveDrag {
-            device,
-            pointer,
-            button,
-            action: DragAction::Tiles {
-                stroke: Box::new(stroke),
-                grid,
-                layout,
-                camera: self.camera_2d,
-            },
-        });
+        Some(DragAction::Tiles {
+            stroke: Box::new(stroke),
+            grid,
+            layout,
+            camera: self.camera_2d,
+        })
     }
 }

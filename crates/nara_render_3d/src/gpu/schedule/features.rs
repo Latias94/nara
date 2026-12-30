@@ -1,4 +1,5 @@
 use super::*;
+use crate::gpu::{GpuResult, Required};
 use crate::{FeatureFlags, FeatureHook, FeatureLocation, FeatureTextureErrorKind as ErrorKind};
 
 #[cfg(test)]
@@ -74,7 +75,7 @@ impl SharedPlan {
         stages: [&[Box<dyn RenderFeature3d>]; 4],
         view: &ExtractedView,
         has_csm: bool,
-    ) -> Result<Self, WgpuRenderError> {
+    ) -> GpuResult<Self> {
         Self::with_submission_textures(stages, view, has_csm, Default::default(), |_| false)
     }
 
@@ -84,7 +85,7 @@ impl SharedPlan {
         has_csm: bool,
         metadata: crate::ViewMetadata,
         published: impl Fn(GraphResourceKey) -> bool,
-    ) -> Result<Self, WgpuRenderError> {
+    ) -> GpuResult<Self> {
         let mut plan = Self {
             metadata,
             stages: stages.map(|features| StageNeeds::new(features, view, has_csm)),
@@ -221,7 +222,7 @@ impl SharedPlan {
         Ok(plan)
     }
 
-    fn validate_extensions(&self, view: &ExtractedView) -> Result<(), WgpuRenderError> {
+    fn validate_extensions(&self, view: &ExtractedView) -> GpuResult {
         for &(key, descriptor) in &self.outputs {
             let contact = key == Render3dShared::CONTACT_SHADOWS;
             if !contact && key != Render3dShared::SCREEN_INDIRECT {
@@ -283,7 +284,7 @@ impl SharedPlan {
     pub(super) fn declare(
         &self,
         graph: &mut ViewGraph<'_>,
-    ) -> Result<Vec<(GraphResourceKey, GraphTextureHandle)>, WgpuRenderError> {
+    ) -> GpuResult<Vec<(GraphResourceKey, GraphTextureHandle)>> {
         let mut handles: Vec<_> = self
             .outputs
             .iter()
@@ -292,9 +293,7 @@ impl SharedPlan {
         for &key in &self.submission_textures {
             let handle = graph
                 .submission_texture(key)
-                .ok_or(WgpuRenderError::InvalidTarget(
-                    "missing world field in the submission graph",
-                ))?;
+                .required("missing world field in the submission graph")?;
             handles.push((key, handle));
         }
         Ok(handles)
@@ -420,7 +419,7 @@ fn validate_screen_output(
 fn validate_compute_only(
     feature: &dyn RenderFeature3d,
     descriptor: crate::FeatureDescriptor,
-) -> Result<(), WgpuRenderError> {
+) -> GpuResult {
     if !descriptor.flags.contains(FeatureFlags::COMPUTE_ONLY) {
         return Ok(());
     }

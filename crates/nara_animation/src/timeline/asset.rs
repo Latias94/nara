@@ -1,3 +1,4 @@
+use crate::clip::valid_tangent;
 use std::{collections::BTreeSet, mem::discriminant, sync::Arc};
 
 use nara_asset::AssetProductRef;
@@ -465,7 +466,7 @@ fn validate_keyframes(
     validate_times(index, duration, keys.iter().map(|key| key.time_secs), true)?;
     for key in keys {
         if discriminant(&first.value) != discriminant(&key.value)
-            || !finite_value(&key.value)
+            || !key.value.is_finite()
             || matches!(key.value, KeyframeValue::Quat(rotation) if !rotation.is_normalized())
         {
             return Err(TimelineError::InvalidTrack(
@@ -501,32 +502,4 @@ fn validate_keyframes(
         }
     }
     Ok(())
-}
-
-fn finite_value(value: &KeyframeValue) -> bool {
-    use KeyframeValue as Value;
-    match value {
-        Value::F32(value) => value.is_finite(),
-        Value::Vec2(value) => value.is_finite(),
-        Value::Vec3(value) => value.is_finite(),
-        Value::Vec4(value) => value.is_finite(),
-        Value::Quat(value) => value.is_finite(),
-        Value::Color(color) => [color.r, color.g, color.b, color.a]
-            .into_iter()
-            .all(f32::is_finite),
-        Value::Bool(_) | Value::I64(_) | Value::String(_) => true,
-    }
-}
-
-fn valid_tangent(value: &KeyframeValue, tangent: &KeyframeValue) -> bool {
-    use KeyframeValue as Value;
-    finite_value(tangent)
-        && matches!(
-            (value, tangent),
-            (Value::F32(_), Value::F32(_))
-                | (Value::Vec2(_), Value::Vec2(_))
-                | (Value::Vec3(_), Value::Vec3(_))
-                | (Value::Vec4(_) | Value::Quat(_), Value::Vec4(_))
-                | (Value::Color(_), Value::Color(_))
-        )
 }

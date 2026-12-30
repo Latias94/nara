@@ -74,21 +74,14 @@ impl Field {
     }
 
     pub(in crate::graph) fn vector_path(&self) -> Option<VectorPath> {
-        use ComponentFieldPathSegment::Field;
-
-        let [Field(field), suffix @ ..] = self.path.segments() else {
+        use crate::player::TransformField3d as Field;
+        if self.component.as_str() != Transform::COMPONENT_ID {
             return None;
-        };
-        let width = match (self.component.as_str(), field.as_str()) {
-            (Transform::COMPONENT_ID, "translation" | "scale") => 3,
-            (Transform::COMPONENT_ID, "rotation") => 4,
-            _ => return None,
-        };
-        match suffix {
-            [] => Some(VectorPath::Whole),
-            [Field(axis)] => vector_axis(axis)
-                .filter(|&index| index < width)
-                .map(VectorPath::Axis),
+        }
+        match Field::parse(&self.path)? {
+            Field::Translation(axis) | Field::Rotation(axis) | Field::Scale(axis) => {
+                Some(axis.map_or(VectorPath::Whole, VectorPath::Axis))
+            }
             _ => None,
         }
     }
@@ -97,16 +90,6 @@ impl Field {
 pub(in crate::graph) enum VectorPath {
     Whole,
     Axis(usize),
-}
-
-fn vector_axis(axis: &str) -> Option<usize> {
-    match axis {
-        "x" => Some(0),
-        "y" => Some(1),
-        "z" => Some(2),
-        "w" => Some(3),
-        _ => None,
-    }
 }
 
 #[derive(Clone, Copy)]
@@ -176,15 +159,6 @@ impl<'a> BindingFields<'a> {
 }
 
 impl Bindings {
-    pub const fn new() -> Self {
-        Self {
-            keys: BTreeMap::new(),
-            fields: Vec::new(),
-            transforms: BTreeMap::new(),
-            orders: BTreeMap::new(),
-        }
-    }
-
     fn paths(&self, target: Entity, component: &ComponentTypeId) -> Option<&Paths> {
         self.keys.get(&target)?.get(component)
     }

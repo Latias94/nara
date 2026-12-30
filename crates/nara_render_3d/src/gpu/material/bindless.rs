@@ -1,4 +1,6 @@
 use super::*;
+use crate::gpu::GpuResult;
+use crate::gpu::bindings;
 use crate::gpu::instances::MaterialTable;
 use nara_render_core::gpu::{
     BINDLESS_RESERVED_TEXTURE_SLOTS, BINDLESS_SLOT_WHITE, BindlessLeanSlots, BindlessTextureTable,
@@ -10,11 +12,15 @@ const SLOT_STRIDE: u64 = size_of::<BindlessLeanSlots>() as u64;
 const SLOT_LABEL: &str = "nara_lean_material_slots";
 
 pub(in crate::gpu) fn bindless_limits(gpu: &GpuContext) -> Option<(u32, u32)> {
-    // Seven existing fragment storage buffers plus the bindless slot buffer.
+    let limits = crate::gpu::binding_budget::limits(gpu);
     gpu.capabilities()
         .material_submission
         .bindless_material_limits()
-        .filter(|_| gpu.device().limits().max_storage_buffers_per_shader_stage >= 8)
+        .filter(|_| {
+            crate::gpu::pipeline::bindless_requirements()
+                .check(&limits)
+                .is_ok()
+        })
 }
 
 /// One decision per surface slot shared by camera, shadow, replay and probe draws.
@@ -35,7 +41,7 @@ impl BindlessPlan {
         written: Option<u64>,
         frame: u64,
         limits: &wgpu::Limits,
-    ) -> Result<Option<u64>, WgpuRenderError> {
+    ) -> GpuResult<Option<u64>> {
         let max_slots = limits
             .max_buffer_size
             .min(limits.max_storage_buffer_binding_size)
@@ -144,7 +150,7 @@ impl BindlessMaterialState {
     fn new(
         context: &mut RenderPassContext<'_>,
         (textures, samplers): (u32, u32),
-    ) -> Result<Self, WgpuRenderError> {
+    ) -> GpuResult<Self> {
         let fixed = [
             context.white_image()?,
             context.sampled_image(static_fallback_asset(FallbackTexture::FlatNormal))?,
@@ -188,7 +194,7 @@ impl BindlessMaterialState {
         materials: &MaterialTable,
         plan: &mut BindlessPlan,
         frame: u64,
-    ) -> Result<(), WgpuRenderError> {
+    ) -> GpuResult {
         // Rebuild a saturated palette only when the new admitted set cannot fit.
         if !self.samplers.fits(&plan.samplers) {
             self.samplers = StaticSamplerPalette::new(self.samplers.max_samplers(), |s| {
@@ -242,7 +248,7 @@ impl BindlessMaterialState {
         context: &mut RenderPassContext<'_>,
         layout: &wgpu::BindGroupLayout,
         frame: u64,
-    ) -> Result<(), WgpuRenderError> {
+    ) -> GpuResult {
         if self.slots != self.scratch {
             let required_slots = self.scratch.len() as u64;
             let capacity_slots = self.buffer.as_ref().map_or(0, |b| b.size() / SLOT_STRIDE);
@@ -253,12 +259,12 @@ impl BindlessMaterialState {
                 frame,
                 &context.device.limits(),
             )? {
-                self.buffer = Some(context.create_buffer(&wgpu::BufferDescriptor {
-                    label: Some(SLOT_LABEL),
-                    size: slots * SLOT_STRIDE,
-                    usage: wgpu::BufferUsages::STORAGE | wgpu::BufferUsages::COPY_DST,
-                    mapped_at_creation: false,
-                }));
+                self.buffer = Some(bindings::buffer(
+                    context,
+                    SLOT_LABEL,
+                    slots * SLOT_STRIDE,
+                    bindings::STORAGE_UPLOAD,
+                ));
                 self.group = None;
             }
             context.write_buffer(
@@ -309,7 +315,7 @@ impl ImageBindings {
         plan: &mut BindlessPlan,
         layout: Option<&wgpu::BindGroupLayout>,
         frame: u64,
-    ) -> Result<(), WgpuRenderError> {
+    ) -> GpuResult {
         let Some(layout) = layout.filter(|_| plan.admitted.contains(&true)) else {
             return Ok(());
         };
@@ -322,7 +328,7 @@ impl ImageBindings {
         state.upload(context, layout, frame)
     }
 
-    pub(in crate::gpu) fn bindless_group(&self) -> Result<wgpu::BindGroup, WgpuRenderError> {
+    pub(in crate::gpu) fn bindless_group(&self) -> GpuResult<wgpu::BindGroup> {
         self.bindless
             .as_ref()
             .and_then(|s| s.group.as_ref())

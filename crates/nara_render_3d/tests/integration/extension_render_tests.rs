@@ -29,10 +29,99 @@ mod wind;
 // Full instance upload combines DrawData (224 bytes) and DrawAppearance (32 bytes).
 const DRAW_DATA_BYTES: u64 = 256;
 
+#[cfg(feature = "shader-reflect")]
+fn constrained_graph_preserves_shared_surfaces_without_ssr_targets() {
+    use nara_render_3d::{GtaoSettings, MotionVectors3d, SsrSettings};
+    use nara_render_core::gpu::GpuDeviceRequirements;
+    for (colors, storage, invocations) in [
+        (1, 16384, 256),
+        (2, 16384, 256),
+        (3, 16384, 256),
+        (3, 0, 256),
+        (3, 16384, 32),
+    ] {
+        let descriptor = wgpu::InstanceDescriptor::new_without_display_handle_from_env();
+        let limits = wgpu::Limits {
+            max_color_attachments: colors,
+            max_compute_workgroup_storage_size: storage,
+            max_compute_invocations_per_workgroup: invocations,
+            ..Default::default()
+        };
+        let gpu = GpuContext::request_with_requirements(
+            wgpu::Instance::new(descriptor),
+            None,
+            GpuDeviceRequirements {
+                contract: nara_render_settings::GpuShaderContract::Restricted,
+                required_limits: limits,
+                optional_features: wgpu::Features::empty(),
+                ..Default::default()
+            },
+        )
+        .unwrap();
+        gpu.device()
+            .on_uncaptured_error(std::sync::Arc::new(|e| panic!("{e}")));
+        let mut renderer = renderer(&gpu, Gpu3dPass::default());
+        register_probe(&mut renderer);
+        nara_post_process_3d::register_camera_post_process(
+            renderer.passes_mut(),
+            nara_render_core::ViewPipelineId::RENDER_3D,
+        )
+        .unwrap();
+        let mut world = scene_world();
+        let mut camera = Camera::pbr_3d();
+        camera.pbr_mut().unwrap().msaa = MsaaSamples::Off;
+        let entity = world
+            .spawn((
+                camera,
+                HdrSettings::linear(),
+                GtaoSettings::default(),
+                MotionVectors3d::default(),
+                SsrSettings::default(),
+            ))
+            .id();
+        spawn_quad(
+            &mut world,
+            Vec2::ONE,
+            Vec3::NEG_Z,
+            StandardMaterial::metal(Color::WHITE, 0.08),
+        );
+        propagate_scene(&mut world);
+        let image = image_target(32, 32);
+        let packet = single_target(image, [full_view(image, entity, Mat4::IDENTITY)]);
+        for enabled in [true, false] {
+            world.get_mut::<SsrSettings>(entity).unwrap().enabled = enabled;
+            let input = RenderInput::capture(&world, packet.clone());
+            let (_, report) = renderer.render_to_image(&world, &input).unwrap();
+            let outputs = report.shared_outputs(packet.target());
+            let passes = report.pass_ids(packet.target());
+            let ssr = enabled && colors >= 3 && storage >= 16 && invocations >= 64;
+            assert_eq!(
+                passes.contains(&PassId("3d.reflectance")),
+                ssr,
+                "{colors} {passes:?}"
+            );
+            for label in [
+                Render3dShared::SSR_SURFACE_LABEL,
+                Render3dShared::SSR_F0_LABEL,
+                Render3dShared::SSR_ENVIRONMENT_LABEL,
+            ] {
+                assert_eq!(outputs.contains(&label), ssr, "{colors} {outputs:?}");
+            }
+            if !ssr {
+                assert!(!outputs.contains(&Render3dShared::SSR_DEPTH_LABEL));
+            }
+            assert!(outputs.contains(&Render3dShared::NORMAL_LABEL));
+            assert!(outputs.contains(&Render3dShared::VELOCITY_LABEL));
+            assert!(passes.contains(&PassId("3d.gtao")));
+        }
+    }
+}
+
 #[test]
 #[ignore = "requires a native WGPU adapter"]
 #[cfg(feature = "shader-reflect")]
 fn shared_depth_and_normals_read_back_across_mixed_sample_views() {
+    constrained_graph_preserves_shared_surfaces_without_ssr_targets();
     let gpu = request_gpu();
     let image = image_target(96, 40);
     let readback = ImageReadback::new(&gpu, image.extent());
@@ -154,6 +243,37 @@ fn surface_override(input: SurfaceOverrideInput) -> SurfaceOverrideOutput {
         }
     }
 
+    // The same camera and graph consumer can remain installed across a live quality change.
+    world
+        .entity_mut(left.camera_entity)
+        .insert(nara_render_3d::GtaoSettings::default());
+    let compact = nara_render_core::gpu::RenderBudgetPreset::CompactTbdr;
+    for (quality, enabled) in [
+        (
+            nara_render_3d::RenderQualityTier::default_for_preset(compact),
+            false,
+        ),
+        (nara_render_3d::RenderQualityTier::High, true),
+    ] {
+        world.insert_resource(quality);
+        let input = RenderInput::capture(&world, packet.clone());
+        let (_, report) = renderer.render_to_image(&world, &input).unwrap();
+        let outputs = report.shared_outputs(packet.target());
+        for label in [
+            Render3dShared::SSR_SURFACE_LABEL,
+            Render3dShared::SSR_ENVIRONMENT_LABEL,
+            Render3dShared::SSR_F0_LABEL,
+        ] {
+            assert_eq!(outputs.contains(&label), enabled, "{label}");
+        }
+        assert!(outputs.contains(&Render3dShared::NORMAL_LABEL));
+        let passes = report.pass_ids(packet.target());
+        assert_eq!(passes.contains(&PassId("3d.reflectance")), enabled);
+        assert!(passes.contains(&PassId("3d.gtao")));
+        if !enabled {
+            assert!(!outputs.contains(&Render3dShared::SSR_DEPTH_LABEL));
+        }
+    }
     // A full clear before the second viewport also retires the preceding view's data.
     let clearing = single_target(
         image,

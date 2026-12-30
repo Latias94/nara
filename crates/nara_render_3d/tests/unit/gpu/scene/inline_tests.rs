@@ -165,12 +165,18 @@ fn jitter_respects_taa_demand_before_visibility_and_upload() {
 #[test]
 fn view_fallbacks_only_require_active_attachments() {
     let full = ViewSupport {
+        limits: nara_render_core::gpu::device_capability_limits(
+            &wgpu::Limits::default(),
+            wgpu::DownlevelFlags::all(),
+            wgpu::Features::empty(),
+        ),
         bindless: None,
         msaa_scene: true,
         msaa_velocity: true,
         msaa_outline: true,
         transient_saves_memory: false,
         storage_compute: true,
+        ..Default::default()
     };
     for (support, motion, outline, expected) in [
         (full, true, true, MsaaSamples::X4),
@@ -208,7 +214,7 @@ fn view_fallbacks_only_require_active_attachments() {
         settings.motion_vectors = motion;
         settings.auto_exposure = Some(Default::default());
         settings.ssr = true;
-        settings.resolve_device_settings(support, outline);
+        settings.resolve_device_settings(support, outline, |_, _| {});
         assert_eq!(settings.samples, expected);
         assert_eq!(settings.auto_exposure.is_some(), support.storage_compute);
         assert_eq!(settings.ssr, support.storage_compute);
@@ -253,4 +259,50 @@ impl ViewData {
             decal_view => 912,
         }
     };
+}
+
+#[test]
+fn restricted_compute_downgrades_only_affected_effects() {
+    use crate::gpu::{auto_exposure, pipeline::PipelineSkip3d::Layout, reflectance};
+    use nara_render_core::gpu::{
+        PipelineRequirementViolation::WorkgroupStorage, device_capability_limits,
+    };
+    for (storage, invocations) in [(0, 256), (128, 256), (16384, 32)] {
+        let limits = device_capability_limits(
+            &wgpu::Limits {
+                max_compute_workgroup_storage_size: storage,
+                max_compute_invocations_per_workgroup: invocations,
+                ..Default::default()
+            },
+            wgpu::DownlevelFlags::all(),
+            wgpu::Features::empty(),
+        );
+        let histogram = auto_exposure::stage(0).1.check(&limits);
+        if storage == 128 {
+            assert_eq!(
+                histogram,
+                Err(WorkgroupStorage {
+                    required: 256,
+                    available: 128
+                })
+            );
+            auto_exposure::stage(1).1.check(&limits).unwrap();
+        }
+        let support = ViewSupport {
+            limits,
+            storage_compute: true,
+            ssr_error: reflectance::check_layout(&limits).err().map(Layout),
+            exposure_error: histogram.err().map(Layout),
+            ..Default::default()
+        };
+        let mut settings = view_settings();
+        settings.ssr = true;
+        settings.auto_exposure = Some(Default::default());
+        settings.motion_vectors = true;
+        settings.gtao = Some(Default::default());
+        settings.resolve_device_settings(support, false, |_, _| {});
+        assert_eq!(settings.ssr, storage == 128);
+        assert!(settings.auto_exposure.is_none());
+        assert!(settings.motion_vectors && settings.gtao.is_some());
+    }
 }

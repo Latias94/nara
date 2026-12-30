@@ -1,3 +1,4 @@
+#![forbid(unsafe_code)]
 //! Scene data and spatial propagation over the Bevy hierarchy.
 
 #[cfg(all(test, feature = "runtime"))]
@@ -48,13 +49,14 @@ pub use spatial::{
     WorldOriginRebaseSet,
 };
 #[cfg(feature = "runtime")]
-mod partition;
+pub mod partition;
 #[cfg(feature = "runtime")]
 pub use partition::{
     ActivePlacement, ChunkCoord2d, ChunkEntityPersistedState, ChunkEntityState,
     ChunkEntityStateSnapshot, ChunkLookup, ChunkStateSnapshot, MigratedInboundRecord,
-    OwnershipTarget, PartitionApplyContext, PartitionChunkLedger, PartitionEntityStateAppliers,
-    PartitionLedgerError, PartitionLedgerSnapshot, PartitionResidencyBudget,
+    OwnershipTarget, PartitionApplyContext, PartitionCellResidency, PartitionChunkLedger,
+    PartitionEntityStateAppliers, PartitionLedgerError, PartitionLedgerSnapshot,
+    PartitionResidencyBudget, PartitionResidencyError, PartitionResidencySnapshot,
     PartitionResidencyStats, PartitionStateApplierFn, PartitionTrackedEntity, PersistedEntityState,
     PersistentPlacement, PersistentWorldMember, ReconcileChunkReport, WorldPartitionBudget,
     WorldPartitionPlugin, WorldPartitionState, WorldPoint3d,

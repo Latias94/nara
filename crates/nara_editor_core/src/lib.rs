@@ -62,7 +62,7 @@ pub use profiler::{
 #[cfg(any(unix, windows))]
 mod project;
 mod tools;
-pub use tools::{TileBrushMode, ToolMode};
+pub use tools::{EditorTool, TileBrushMode, ToolActionOutcome, ToolMode};
 pub mod value_draft;
 
 #[cfg(any(unix, windows))]

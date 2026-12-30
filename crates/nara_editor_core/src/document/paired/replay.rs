@@ -20,12 +20,7 @@ impl DocumentWorkspace {
         closing: Option<DocumentId>,
         histories: bool,
     ) -> Result<Projections, EditorError> {
-        let mut sessions: BTreeMap<_, _> = self
-            .sessions
-            .iter()
-            .map(|(&id, session)| (id, session))
-            .collect();
-        sessions.extend(replacements.iter().copied());
+        let mut sessions = self.session_overlay(replacements);
         sessions.retain(|id, _| Some(*id) != closing);
         let mut external = Library::new();
         for session in sessions.values() {
@@ -69,7 +64,11 @@ impl DocumentWorkspace {
         let current = fresh();
         let projections = sessions
             .keys()
-            .map(|&id| current.project(id, false).map(|value| (id, value)))
+            .map(|&id| {
+                current
+                    .project(id, false)
+                    .map(|value| (id, (current.library(id), value)))
+            })
             .collect::<Result<_, _>>()?;
         if histories {
             for &id in sessions.keys() {
@@ -105,7 +104,6 @@ impl PairedTransaction {
             )?;
             if prefabs::override_source_path(
                 scene,
-                expanded,
                 library,
                 self.instance,
                 self.consumer_asset,
@@ -141,15 +139,19 @@ fn history_error(document: DocumentId, source: EditorError) -> EditorError {
 }
 
 impl Replay<'_> {
-    fn project(
-        &self,
-        id: DocumentId,
-        history: bool,
-    ) -> Result<(Library, SceneProjection), EditorError> {
+    // Only publication and redo verification need an owned library. Replaying a
+    // historical step resolves reachable prefabs directly against the staged rows.
+    fn library(&self, id: DocumentId) -> Library {
         let mut library = self.libraries[&id].clone();
-        for (&asset, source) in self.sources {
-            library.insert(asset, self.scenes[source].as_ref().clone());
-        }
+        library.extend(
+            self.sources
+                .iter()
+                .map(|(&asset, source)| (asset, self.scenes[source].as_ref().clone())),
+        );
+        library
+    }
+
+    fn project(&self, id: DocumentId, history: bool) -> Result<SceneProjection, EditorError> {
         let scene = &self.scenes[&id];
         let self_asset = self
             .sources
@@ -159,25 +161,29 @@ impl Replay<'_> {
             .or(self.sessions[&id].asset_id);
         let result = (|| {
             scene.validate()?;
-            Ok(SceneProjection::admitted(prefabs::expand_with_asset(
+            let expanded = prefabs::expand_resolving_for_asset(
                 scene,
                 self_asset,
-                &library,
                 &self.sessions[&id].registry,
-            )?))
+                |asset| {
+                    self.sources
+                        .get(&asset)
+                        .map(|source| self.scenes[source].as_ref())
+                        .or_else(|| self.libraries[&id].get(&asset))
+                },
+            )?;
+            Ok(SceneProjection::admitted(expanded))
         })();
-        result
-            .map(|projection| (library, projection))
-            .map_err(|source| {
-                if history {
-                    history_error(id, source)
-                } else {
-                    EditorError::PrefabApplyDocument {
-                        document: id,
-                        source: Box::new(source),
-                    }
+        result.map_err(|source| {
+            if history {
+                history_error(id, source)
+            } else {
+                EditorError::PrefabApplyDocument {
+                    document: id,
+                    source: Box::new(source),
                 }
-            })
+            }
+        })
     }
 
     fn index(&self, id: DocumentId, forward: bool) -> Option<usize> {
@@ -249,7 +255,7 @@ impl Replay<'_> {
                         target.validate_redo(
                             &self.scenes[&consumer],
                             &self.sessions[&consumer].registry,
-                            &projection,
+                            &(self.library(consumer), projection),
                         )?;
                     }
                 }

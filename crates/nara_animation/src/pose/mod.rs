@@ -188,52 +188,42 @@ fn install(app: &mut App) -> Result<(), PluginError> {
 
 pub(crate) fn rebase_ik(world: &mut World) {
     let delta = world.resource::<WorldOriginRebaseEvent>().delta;
-    let rebase_pole = |pole| match pole {
-        Some(IkPole3d::WorldPosition(position)) => Some(IkPole3d::WorldPosition(position - delta)),
-        _ => None,
+    let adjust = |target: &mut Vec3, bound: bool, pole: &mut Option<IkPole3d>| {
+        if !bound {
+            *target -= delta;
+        }
+        if let Some(IkPole3d::WorldPosition(point)) = pole {
+            *point -= delta;
+        }
     };
-    let two_bone_entities: Vec<Entity> =
-        query_including_disabled::<(Entity, &TwoBoneIk3d), ()>(world)
-            .iter(world)
-            .filter(|&(entity, settings)| {
-                !is_origin_exempt(world, entity)
-                    && !settings
-                        .root
-                        .resolve(world, entity)
-                        .is_some_and(|root| is_origin_exempt(world, root))
-            })
-            .map(|(entity, _)| entity)
-            .collect();
-    for entity in two_bone_entities {
-        if let Some(mut settings) = world.get_mut::<TwoBoneIk3d>(entity) {
-            if settings.target_entity.is_none() {
-                settings.target -= delta;
-            }
-            if let Some(pole) = rebase_pole(settings.pole) {
-                settings.pole = Some(pole);
-            }
+    let mut owners = query_including_disabled::<
+        (Entity, Option<&TwoBoneIk3d>, Option<&FabrikIk3d>),
+        nara_ecs::Or<(nara_ecs::With<TwoBoneIk3d>, nara_ecs::With<FabrikIk3d>)>,
+    >(world);
+    let mut updates = Vec::new();
+    for (e, two, fabrik) in owners.iter(world) {
+        if is_origin_exempt(world, e) {
+            continue;
+        }
+        let shift = |root: Option<crate::PoseEntity3d>| {
+            !root
+                .and_then(|r| r.resolve(world, e))
+                .is_some_and(|r| is_origin_exempt(world, r))
+        };
+        if two.is_some_and(|s| shift(Some(s.root))) {
+            updates.push((e, true));
+        }
+        if fabrik.is_some_and(|s| shift(s.joints.first().copied())) {
+            updates.push((e, false));
         }
     }
-    let fabrik_entities: Vec<Entity> = query_including_disabled::<(Entity, &FabrikIk3d), ()>(world)
-        .iter(world)
-        .filter(|&(entity, settings)| {
-            !is_origin_exempt(world, entity)
-                && !settings
-                    .joints
-                    .first()
-                    .and_then(|root| root.resolve(world, entity))
-                    .is_some_and(|root| is_origin_exempt(world, root))
-        })
-        .map(|(entity, _)| entity)
-        .collect();
-    for entity in fabrik_entities {
-        if let Some(mut settings) = world.get_mut::<FabrikIk3d>(entity) {
-            if settings.target_entity.is_none() {
-                settings.target -= delta;
-            }
-            if let Some(pole) = rebase_pole(settings.pole) {
-                settings.pole = Some(pole);
-            }
+    for (e, two) in updates {
+        if two && let Some(mut s) = world.get_mut::<TwoBoneIk3d>(e) {
+            let s = &mut *s;
+            adjust(&mut s.target, s.target_entity.is_some(), &mut s.pole);
+        } else if !two && let Some(mut s) = world.get_mut::<FabrikIk3d>(e) {
+            let s = &mut *s;
+            adjust(&mut s.target, s.target_entity.is_some(), &mut s.pole);
         }
     }
     let look_at_entities: Vec<Entity> =
@@ -261,27 +251,14 @@ pub(crate) fn rebase_ik(world: &mut World) {
             warp.authored_end_translation -= delta;
         }
     }
-    let root_entities: Vec<Entity> = world
-        .get_resource::<PoseState>()
-        .map(|state| {
-            state
-                .translations
-                .keys()
-                .copied()
-                .filter(|&entity| {
-                    world.get::<ChildOf>(entity).is_none() && !is_origin_exempt(world, entity)
-                })
-                .collect()
-        })
-        .unwrap_or_default();
-    if let Some(mut state) = world.get_resource_mut::<PoseState>() {
-        for entity in root_entities {
-            if let Some(saved) = state.translations.get_mut(&entity) {
+    world.try_resource_scope(|world, mut state: nara_ecs::Mut<PoseState>| {
+        for (&entity, saved) in &mut state.translations {
+            if world.get::<ChildOf>(entity).is_none() && !is_origin_exempt(world, entity) {
                 saved.base -= delta;
                 saved.output -= delta;
             }
         }
-    }
+    });
 }
 
 #[derive(Resource, Default)]
@@ -573,22 +550,26 @@ fn solve_ik(world: &mut World) -> Result<(), BevyError> {
                     continue;
                 }
                 let ready = prepared.ready(&state.socket_poses);
-                if !ready && !prepared.cyclic {
+                let missing = |target| world.get::<GlobalTransform>(target).is_none();
+                let unresolved = if ready {
+                    match &prepared.operation {
+                        Operation::LookAt(s) => s
+                            .target_entity
+                            .is_some_and(|t| t.resolve(world, entity).is_none_or(missing)),
+                        Operation::TwoBone(s) => s.target_entity.is_some_and(missing),
+                        Operation::Fabrik(s) => s.target_entity.is_some_and(missing),
+                        _ => false,
+                    }
+                } else {
+                    !prepared.cyclic
+                };
+                if unresolved {
                     state
                         .evaluated_statuses
                         .insert(entity, PoseConstraintStatus::UnresolvedTarget);
                 }
                 match &prepared.operation {
                     Operation::LookAt(solver) if ready => {
-                        if solver.target_entity.is_some_and(|target| {
-                            target
-                                .resolve(world, entity)
-                                .is_none_or(|target| world.get::<GlobalTransform>(target).is_none())
-                        }) {
-                            state
-                                .evaluated_statuses
-                                .insert(entity, PoseConstraintStatus::UnresolvedTarget);
-                        }
                         look_at::solve(world, &mut state, entity, solver)?
                     }
                     Operation::LookAt(_) => {
@@ -597,28 +578,12 @@ fn solve_ik(world: &mut World) -> Result<(), BevyError> {
                         }
                     }
                     Operation::TwoBone(solver) if ready => {
-                        if solver
-                            .target_entity
-                            .is_some_and(|target| world.get::<GlobalTransform>(target).is_none())
-                        {
-                            state
-                                .evaluated_statuses
-                                .insert(entity, PoseConstraintStatus::UnresolvedTarget);
-                        }
                         two_bone::solve(world, &mut state, entity, solver)?
                     }
                     Operation::TwoBone(_) => {
                         state.bends.remove(&entity);
                     }
                     Operation::Fabrik(solver) if ready => {
-                        if solver
-                            .target_entity
-                            .is_some_and(|target| world.get::<GlobalTransform>(target).is_none())
-                        {
-                            state
-                                .evaluated_statuses
-                                .insert(entity, PoseConstraintStatus::UnresolvedTarget);
-                        }
                         fabrik::solve(world, &mut state, entity, solver)?
                     }
                     Operation::Fabrik(_) => {}
@@ -797,548 +762,8 @@ fn propagate(world: &mut World) -> Result<(), BevyError> {
 }
 
 #[cfg(test)]
-mod topology_tests {
-    use std::time::Duration;
-
-    use nara_core::Vec3;
-    use nara_ecs::DetectChanges;
-    use nara_scene::spatial::SpatialPlugin;
-
-    use super::*;
-
-    #[test]
-    fn scene_plugin_reuses_static_topology_and_tracks_scene_membership() {
-        use nara_scene::{SceneInstanceId, SceneMember, ScenePlugin};
-        let mut app = App::new();
-        app.add_plugins((
-            nara_reflect::ComponentRegistryPlugin,
-            nara_asset::AssetPlugin,
-            ScenePlugin,
-            SpatialPlugin,
-            PosePostProcessPlugin,
-        ))
-        .unwrap();
-        let owner = app
-            .world_mut()
-            .unwrap()
-            .spawn((Transform::IDENTITY, LookAtIk3d::new(Vec3::X)))
-            .id();
-        let step = |app: &mut App| {
-            app.update_with_delta(Duration::from_millis(16)).unwrap();
-            app.world().resource::<PoseState>().topology_builds
-        };
-        let initial = step(&mut app);
-        assert!(initial > 0);
-        for _ in 0..5 {
-            assert_eq!(step(&mut app), initial);
-        }
-        for id in 1..=2 {
-            app.world_mut()
-                .unwrap()
-                .entity_mut(owner)
-                .insert(SceneMember(SceneInstanceId::from_raw(id)));
-            assert_eq!(step(&mut app), initial + id as usize);
-        }
-        app.world_mut()
-            .unwrap()
-            .entity_mut(owner)
-            .remove::<SceneMember>();
-        assert_eq!(step(&mut app), initial + 3);
-        assert_eq!(step(&mut app), initial + 3);
-    }
-
-    #[test]
-    fn regular_chained_sockets_report_the_published_pose() {
-        use crate::BoneSocketTarget;
-        let mut app = App::new();
-        app.add_plugins((SpatialPlugin, PosePostProcessPlugin))
-            .unwrap();
-        let world = app.world_mut().unwrap();
-        let bone = world.spawn(Transform::from_xyz(2.0, 1.0, 0.0)).id();
-        let socket = |target: Entity| BoneSocket::new(BoneSocketTarget::Entity(target.into()));
-        let first = world.spawn(socket(bone)).id();
-        let second = world.spawn(socket(first)).id();
-        for _ in 0..2 {
-            app.update_with_delta(Duration::from_millis(16)).unwrap();
-            for entity in [first, second] {
-                assert!(
-                    app.world()
-                        .resource::<PoseState>()
-                        .socket_poses
-                        .resolved(entity)
-                );
-                assert_eq!(
-                    app.world().get::<PoseConstraintStatus>(entity),
-                    Some(&PoseConstraintStatus::Ready)
-                );
-            }
-        }
-        app.world_mut()
-            .unwrap()
-            .entity_mut(first)
-            .insert(socket(second));
-        app.update_with_delta(Duration::from_millis(16)).unwrap();
-        assert_eq!(
-            app.world().get::<PoseConstraintStatus>(second),
-            Some(&PoseConstraintStatus::DependencyCycle)
-        );
-    }
-
-    #[test]
-    fn ik_topology_is_reused_and_diagnostics_change_only_when_the_problem_changes() {
-        let mut app = App::new();
-        app.add_plugins((SpatialPlugin, PosePostProcessPlugin))
-            .unwrap();
-        let world = app.world_mut().unwrap();
-        let root = world.spawn(Transform::IDENTITY).id();
-        let target = world.spawn(Transform::from_xyz(1.0, 2.0, 0.0)).id();
-        let mut solver = LookAtIk3d::new(Vec3::ZERO);
-        solver.target_entity = Some(target.into());
-        world.entity_mut(root).insert(solver);
-        let step = |app: &mut App| app.update_with_delta(Duration::from_millis(16)).unwrap();
-        let status = |app: &App, owner| *app.world().get::<PoseConstraintStatus>(owner).unwrap();
-        let changed = |app: &App| {
-            app.world()
-                .entity(root)
-                .get_ref::<PoseConstraintStatus>()
-                .unwrap()
-                .last_changed()
-        };
-        let builds = |app: &App| app.world().resource::<PoseState>().topology_builds;
-        step(&mut app);
-        assert_eq!(status(&app, root), PoseConstraintStatus::Ready);
-        let initial_builds = builds(&app);
-        let initial_change = changed(&app);
-        app.world_mut()
-            .unwrap()
-            .get_mut::<Transform>(target)
-            .unwrap()
-            .translation = Vec3::X * 2.0;
-        step(&mut app);
-        assert_eq!(builds(&app), initial_builds);
-        assert_eq!(changed(&app), initial_change);
-
-        solver.target_entity = Some(root.into());
-        app.world_mut().unwrap().entity_mut(target).insert(solver);
-        step(&mut app);
-        assert_eq!(builds(&app), initial_builds + 1);
-        assert_eq!(status(&app, root), PoseConstraintStatus::DependencyCycle);
-        assert_eq!(status(&app, target), PoseConstraintStatus::DependencyCycle);
-        let cyclic_change = changed(&app);
-        step(&mut app);
-        assert_eq!(changed(&app), cyclic_change);
-
-        app.world_mut()
-            .unwrap()
-            .get_mut::<LookAtIk3d>(target)
-            .unwrap()
-            .enabled = false;
-        step(&mut app);
-        assert_eq!(builds(&app), initial_builds + 2);
-        assert_eq!(status(&app, target), PoseConstraintStatus::Disabled);
-        assert_eq!(status(&app, root), PoseConstraintStatus::Ready);
-    }
-
-    #[test]
-    fn pose_post_process_is_presentation_only_and_never_corrupts_rollback_transforms() {
-        assert_eq!(
-            PosePostProcessPlugin::declaration().rollback_compatibility,
-            nara_app::RollbackCompatibility::PresentationOnly
-        );
-
-        let mut app = App::new();
-        app.add_plugins((SpatialPlugin, PosePostProcessPlugin))
-            .unwrap();
-        let world = app.world_mut().unwrap();
-        let base_rot = Quat::IDENTITY;
-        let base_pos = Vec3::new(0.0, 0.0, 0.0);
-        let warp = MotionWarp3d {
-            window_start: 0.0,
-            window_end: 1.0,
-            current_time: 0.5,
-            authored_end_translation: Vec3::new(1.0, 0.0, 0.0),
-            authored_end_rotation: Quat::IDENTITY,
-            target_position: Vec3::new(5.0, 0.0, 0.0),
-            target_yaw_rad: 0.0,
-            warp_root: true,
-            ..MotionWarp3d::default()
-        };
-        let look_entity = world
-            .spawn((
-                Transform::from_translation(base_pos).with_rotation(base_rot),
-                LookAtIk3d::new(Vec3::new(3.0, 1.0, -2.0)),
-            ))
-            .id();
-        let warp_entity = world
-            .spawn((
-                Transform::from_translation(base_pos).with_rotation(base_rot),
-                warp,
-            ))
-            .id();
-
-        // 1. Presentation frame populates PoseState::{rotations, translations} with PostUpdate outputs.
-        app.update_with_delta(Duration::from_millis(16)).unwrap();
-        let post_look_tf = *app.world().get::<Transform>(look_entity).unwrap();
-        let post_warp_tf = *app.world().get::<Transform>(warp_entity).unwrap();
-        assert_ne!(post_look_tf.rotation, base_rot);
-        assert_ne!(post_warp_tf.translation, base_pos);
-        assert!(!app.world().resource::<PoseState>().rotations.is_empty());
-        assert!(!app.world().resource::<PoseState>().translations.is_empty());
-
-        // 2. A forward `step_fixed_simulation` tick (NO checkpoint restore) MUST restore `base`
-        // so gameplay and forward checkpoints never leak presentation `post` transforms!
-        app.step_fixed_simulation(Duration::from_millis(16))
-            .unwrap();
-        assert_eq!(
-            app.world().get::<Transform>(look_entity).unwrap().rotation,
-            base_rot
-        );
-        assert_eq!(
-            app.world()
-                .get::<Transform>(warp_entity)
-                .unwrap()
-                .translation,
-            base_pos
-        );
-
-        // 3. Re-run presentation to repopulate PoseState, capture a timeline snapshot whose
-        // restored Transform happens to match old PostUpdate output, restore the timeline
-        // (bumping FixedRestoreGeneration), and step replay: restored gameplay Transforms survive!
-        app.update_with_delta(Duration::from_millis(16)).unwrap();
-        assert!(!app.world().resource::<PoseState>().rotations.is_empty());
-        assert!(!app.world().resource::<PoseState>().translations.is_empty());
-        let snapshot = app.capture_fixed_timeline().unwrap();
-        app.restore_fixed_timeline(&snapshot).unwrap();
-        {
-            let world = app.world_mut().unwrap();
-            *world.get_mut::<Transform>(look_entity).unwrap() = post_look_tf;
-            *world.get_mut::<Transform>(warp_entity).unwrap() = post_warp_tf;
-        }
-        app.step_fixed_simulation(Duration::from_millis(16))
-            .unwrap();
-        assert_eq!(
-            *app.world().get::<Transform>(look_entity).unwrap(),
-            post_look_tf
-        );
-        assert_eq!(
-            *app.world().get::<Transform>(warp_entity).unwrap(),
-            post_warp_tf
-        );
-        assert!(app.world().resource::<PoseState>().rotations.is_empty());
-        assert!(app.world().resource::<PoseState>().translations.is_empty());
-
-        // Disable procedural constraints before the next presentation frame so we observe PreUpdate
-        // directly without re-solving IK/MotionWarp.
-        let world = app.world_mut().unwrap();
-        world.get_mut::<LookAtIk3d>(look_entity).unwrap().enabled = false;
-        world.get_mut::<MotionWarp3d>(warp_entity).unwrap().enabled = false;
-        app.update_with_delta(Duration::from_millis(16)).unwrap();
-        assert_eq!(
-            *app.world().get::<Transform>(look_entity).unwrap(),
-            post_look_tf
-        );
-        assert_eq!(
-            *app.world().get::<Transform>(warp_entity).unwrap(),
-            post_warp_tf
-        );
-    }
-
-    #[test]
-    fn origin_exempt_ik_motion_warp_and_springs_are_not_corrupted_by_origin_rebase() {
-        use nara_scene::spatial::{FloatingOrigin3d, FloatingOriginSettings3d, OriginExempt};
-
-        let mut app = App::new();
-        app.add_plugins((SpatialPlugin, PosePostProcessPlugin))
-            .unwrap();
-        let world = app.world_mut().unwrap();
-        world.insert_resource(FloatingOriginSettings3d {
-            enabled: true,
-            rebase_threshold: 100.0,
-            ..FloatingOriginSettings3d::default()
-        });
-        let anchor = world
-            .spawn((FloatingOrigin3d, Transform::from_xyz(0.0, 0.0, 0.0)))
-            .id();
-
-        let exempt_root = world
-            .spawn((OriginExempt, Transform::from_xyz(1.0, 0.0, 0.0)))
-            .id();
-        let exempt_mid = world
-            .spawn((Transform::from_xyz(0.0, 1.0, 0.0), ChildOf(exempt_root)))
-            .id();
-        let exempt_tip = world
-            .spawn((Transform::from_xyz(0.0, 1.0, 0.0), ChildOf(exempt_mid)))
-            .id();
-        let exempt_two_bone_target = Vec3::new(2.0, 1.5, 0.0);
-        let exempt_pole = IkPole3d::WorldPosition(Vec3::new(0.0, 1.0, 2.0));
-        let exempt_look_target = Vec3::new(5.0, 2.0, -3.0);
-        let exempt_warp_target = Vec3::new(6.0, 0.0, 0.0);
-        let exempt_warp_end = Vec3::new(2.0, 0.0, 0.0);
-        let exempt_ik_owner = world
-            .spawn((
-                OriginExempt,
-                Transform::from_xyz(0.5, 0.0, 0.0),
-                TwoBoneIk3d::new(exempt_root, exempt_mid, exempt_tip, exempt_two_bone_target)
-                    .with_pole(exempt_pole),
-                FabrikIk3d {
-                    pole: Some(exempt_pole),
-                    ..FabrikIk3d::new(
-                        [exempt_root, exempt_mid, exempt_tip],
-                        exempt_two_bone_target,
-                    )
-                },
-                LookAtIk3d::new(exempt_look_target),
-                MotionWarp3d {
-                    window_start: 0.0,
-                    window_end: 1.0,
-                    current_time: 0.5,
-                    authored_end_translation: exempt_warp_end,
-                    authored_end_rotation: Quat::IDENTITY,
-                    target_position: exempt_warp_target,
-                    target_yaw_rad: 0.0,
-                    warp_root: true,
-                    ..MotionWarp3d::default()
-                },
-            ))
-            .id();
-
-        // Exempt spring chain driven by gravity.
-        let spring_root = world
-            .spawn((OriginExempt, Transform::from_xyz(0.0, 2.0, 0.0)))
-            .id();
-        let spring_tip = world
-            .spawn((Transform::from_xyz(0.0, 0.0, 1.0), ChildOf(spring_root)))
-            .id();
-        let mut spring = SpringBone3d::new([spring_root, spring_tip]);
-        spring.gravity = Vec3::new(0.0, -9.81, 0.0);
-        spring.stiffness = 1.0;
-        spring.drag = 0.05;
-        spring.teleport_distance = 5.0;
-        world.entity_mut(spring_root).insert(spring);
-
-        // Non-exempt LookAt control to verify normal entities still shift by -delta.
-        let shifted_look = world
-            .spawn((
-                Transform::from_xyz(50.0, 0.0, 0.0),
-                LookAtIk3d::new(Vec3::new(60.0, 0.0, 0.0)),
-            ))
-            .id();
-
-        // Step several frames so the spring builds noticeable droop/momentum and motion warp caches translation.
-        for _ in 0..8 {
-            app.update_with_delta(Duration::from_millis(16)).unwrap();
-        }
-        let spring_rot_before = app.world().get::<Transform>(spring_root).unwrap().rotation;
-        assert!(
-            spring_rot_before.angle_between(Quat::IDENTITY) > 0.02,
-            "spring should have non-trivial gravity droop before rebase"
-        );
-
-        // Trigger a large world origin rebase (+1000 X).
-        app.world_mut()
-            .unwrap()
-            .get_mut::<Transform>(anchor)
-            .unwrap()
-            .translation = Vec3::new(1000.0, 0.0, 0.0);
-        app.update_with_delta(Duration::from_millis(16)).unwrap();
-
-        let world = app.world();
-        let tb = world.get::<TwoBoneIk3d>(exempt_ik_owner).unwrap();
-        assert_eq!(tb.target, exempt_two_bone_target);
-        assert_eq!(tb.pole, Some(exempt_pole));
-        let fk = world.get::<FabrikIk3d>(exempt_ik_owner).unwrap();
-        assert_eq!(fk.target, exempt_two_bone_target);
-        assert_eq!(fk.pole, Some(exempt_pole));
-        assert_eq!(
-            world.get::<LookAtIk3d>(exempt_ik_owner).unwrap().target,
-            exempt_look_target
-        );
-        let mw = world.get::<MotionWarp3d>(exempt_ik_owner).unwrap();
-        assert_eq!(mw.target_position, exempt_warp_target);
-        assert_eq!(mw.authored_end_translation, exempt_warp_end);
-
-        // Shifted entity's world target must still rebase by -delta.
-        assert!(
-            (world.get::<LookAtIk3d>(shifted_look).unwrap().target.x - (60.0 - 1000.0)).abs()
-                < 1e-3
-        );
-
-        // Exempt spring must NOT have teleport-reset back to Quat::IDENTITY on rebase.
-        let spring_rot_after = world.get::<Transform>(spring_root).unwrap().rotation;
-        assert!(
-            spring_rot_after.angle_between(Quat::IDENTITY) > 0.02,
-            "exempt spring momentum should survive WorldOriginRebase without false teleport reset"
-        );
-
-        // Disabling exempt MotionWarp next frame must cleanly restore base translation (0.5, 0, 0).
-        app.world_mut()
-            .unwrap()
-            .get_mut::<MotionWarp3d>(exempt_ik_owner)
-            .unwrap()
-            .enabled = false;
-        app.update_with_delta(Duration::from_millis(16)).unwrap();
-        assert!(
-            (app.world()
-                .get::<Transform>(exempt_ik_owner)
-                .unwrap()
-                .translation
-                - Vec3::new(0.5, 0.0, 0.0))
-            .length()
-                < 1e-4
-        );
-    }
-
-    #[test]
-    fn afterpose_caches_evict_disabled_same_frame_reinserts_and_invalid_hit_chains() {
-        let mut app = App::new();
-        app.add_plugins((SpatialPlugin, PosePostProcessPlugin))
-            .unwrap();
-        let world = app.world_mut().unwrap();
-
-        // 1. NodeConstraint3d same-frame remove + reinsert refreshes captured rest pose.
-        let src = world
-            .spawn(Transform::from_rotation(Quat::from_rotation_y(0.4)))
-            .id();
-        let dst = world.spawn(Transform::IDENTITY).id();
-        let constraint_owner = world.spawn(NodeConstraint3d::rotation(src, dst, 1.0)).id();
-
-        // 2. HitReaction3d Disabled eviction + same-frame remove/reinsert + invalid chain eviction.
-        let hit_bone = world.spawn(Transform::IDENTITY).id();
-        let hit_owner = world.spawn(HitReaction3d::new([hit_bone])).id();
-
-        app.update_with_delta(Duration::from_millis(16)).unwrap();
-        assert!(
-            app.world()
-                .resource::<PoseState>()
-                .node_constraint_rests
-                .contains_key(&constraint_owner)
-        );
-
-        // Disable constraint_owner -> cache entry must be evicted!
-        app.world_mut()
-            .unwrap()
-            .entity_mut(constraint_owner)
-            .insert(Disabled);
-        app.update_with_delta(Duration::from_millis(16)).unwrap();
-        assert!(
-            !app.world()
-                .resource::<PoseState>()
-                .node_constraint_rests
-                .contains_key(&constraint_owner)
-        );
-
-        // Re-enable, rotate src, and perform same-frame remove + reinsert of NodeConstraint3d.
-        {
-            let world = app.world_mut().unwrap();
-            world.entity_mut(constraint_owner).remove::<Disabled>();
-        }
-        app.update_with_delta(Duration::from_millis(16)).unwrap();
-        let new_src_rot = Quat::from_rotation_y(1.1);
-        {
-            let world = app.world_mut().unwrap();
-            world.get_mut::<Transform>(src).unwrap().rotation = new_src_rot;
-            let mut e = world.entity_mut(constraint_owner);
-            e.remove::<NodeConstraint3d>();
-            e.insert(NodeConstraint3d::rotation(src, dst, 1.0));
-        }
-        app.update_with_delta(Duration::from_millis(16)).unwrap();
-        // Because src_rest was recaptured at new_src_rot, delta rotation is ~0 so dst stays near IDENTITY.
-        assert!(
-            app.world()
-                .get::<Transform>(dst)
-                .unwrap()
-                .rotation
-                .angle_between(Quat::IDENTITY)
-                < 1e-3
-        );
-
-        // Apply impulse to hit_owner, verify cache populated, then disable -> evicted.
-        app.world_mut()
-            .unwrap()
-            .get_mut::<HitReaction3d>(hit_owner)
-            .unwrap()
-            .apply_impulse(hit_bone, Vec3::new(0.0, 8.0, 0.0));
-        app.update_with_delta(Duration::from_millis(16)).unwrap();
-        assert!(
-            app.world()
-                .resource::<PoseState>()
-                .hit_reactions
-                .contains_key(&hit_owner)
-        );
-        app.world_mut()
-            .unwrap()
-            .entity_mut(hit_owner)
-            .insert(Disabled);
-        app.update_with_delta(Duration::from_millis(16)).unwrap();
-        assert!(
-            !app.world()
-                .resource::<PoseState>()
-                .hit_reactions
-                .contains_key(&hit_owner)
-        );
-
-        // Re-enable, trigger impulse, then same-frame remove+reinsert -> stale angular velocity cleared!
-        app.world_mut()
-            .unwrap()
-            .entity_mut(hit_owner)
-            .remove::<Disabled>();
-        app.world_mut()
-            .unwrap()
-            .get_mut::<HitReaction3d>(hit_owner)
-            .unwrap()
-            .apply_impulse(hit_bone, Vec3::new(0.0, 8.0, 0.0));
-        app.update_with_delta(Duration::from_millis(16)).unwrap();
-        assert!(
-            app.world()
-                .get::<Transform>(hit_bone)
-                .unwrap()
-                .rotation
-                .angle_between(Quat::IDENTITY)
-                > 1e-2
-        );
-        {
-            let world = app.world_mut().unwrap();
-            let mut e = world.entity_mut(hit_owner);
-            e.remove::<HitReaction3d>();
-            e.insert(HitReaction3d::new([hit_bone]));
-        }
-        app.update_with_delta(Duration::from_millis(16)).unwrap();
-        assert!(
-            app.world()
-                .get::<Transform>(hit_bone)
-                .unwrap()
-                .rotation
-                .angle_between(Quat::IDENTITY)
-                < 1e-4
-        );
-
-        // Trigger impulse again, then break the chain with an invalid joint -> cache entry evicted!
-        app.world_mut()
-            .unwrap()
-            .get_mut::<HitReaction3d>(hit_owner)
-            .unwrap()
-            .apply_impulse(hit_bone, Vec3::new(0.0, 8.0, 0.0));
-        app.update_with_delta(Duration::from_millis(16)).unwrap();
-        assert!(
-            app.world()
-                .resource::<PoseState>()
-                .hit_reactions
-                .contains_key(&hit_owner)
-        );
-        app.world_mut()
-            .unwrap()
-            .get_mut::<HitReaction3d>(hit_owner)
-            .unwrap()
-            .joints = vec![crate::PoseEntity3d::default()];
-        app.update_with_delta(Duration::from_millis(16)).unwrap();
-        assert!(
-            !app.world()
-                .resource::<PoseState>()
-                .hit_reactions
-                .contains_key(&hit_owner)
-        );
-    }
-}
+#[path = "../../tests/unit/pose/topology.rs"]
+mod topology_tests;
 
 #[cfg(test)]
 #[path = "../../tests/unit/pose/bounded_topology.rs"]

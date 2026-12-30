@@ -566,6 +566,13 @@ fn shared_cameras_teleport_and_reload_without_leaking_partition_leases() {
             .resource::<WorldPartitionState>()
             .instance(scene)
     };
+    let snapshot = |app: &App| {
+        app.world()
+            .resource::<WorldPartitionState>()
+            .residency_snapshot(app.world().resource::<SceneManager>())
+            .unwrap()
+    };
+    let mut generation = 0;
     let mut previous = None;
     for cycle in 1..=3 {
         teleport(&mut app, a, 1.);
@@ -596,6 +603,11 @@ fn shared_cameras_teleport_and_reload_without_leaking_partition_leases() {
             Some(handle)
         );
         assert_eq!(state(&app).pinned_count, 1);
+        let view = snapshot(&app);
+        let ready = view.resident_cells().next().unwrap().activation.unwrap();
+        assert_eq!(ready.instance, current);
+        assert!(ready.generation > generation);
+        generation = ready.generation;
         teleport(&mut app, b, 1.);
         advance(&mut app, 1);
         teleport(&mut app, a, 500.);
@@ -604,6 +616,7 @@ fn shared_cameras_teleport_and_reload_without_leaking_partition_leases() {
         let lease = app.world().resource::<AssetServer>().acquire_lease(product);
         teleport(&mut app, b, -500.);
         advance(&mut app, 4);
+        assert_eq!(snapshot(&app).resident_cells().count(), 0);
         assert!(instance(&app).is_none());
         assert!(
             app.world()
@@ -911,4 +924,120 @@ fn multiple_cells_share_a_canonical_region_across_reordering() {
         assert_eq!(index.owner(scene), expected);
         grid.cells.reverse();
     }
+}
+
+#[test]
+fn region_lookup_does_not_clamp_out_of_range_coordinates_to_edge_cells() {
+    let mut grid = grid_with_cell(0);
+    grid.cells[0].coord = [i32::MAX, 0, 0];
+    let mut index = PartitionIndex::default();
+    index.update(&grid, &mut 0);
+    let edge = f64::from(i32::MAX) * f64::from(grid.cell_size);
+    assert!(index.region_at([edge, 0., 0.]).is_some());
+    assert_eq!(index.region_at([edge * 2., 0., 0.]), None);
+    assert_eq!(index.region_at([f64::NAN, 0., 0.]), None);
+}
+
+#[test]
+fn snapshot_coverage_is_order_independent_and_respects_explicit_pins() {
+    let cell = grid_with_cell(0).cells[0];
+    let mut rows: Vec<_> = (-20..20)
+        .map(|x| {
+            (
+                WorldPartitionCell {
+                    coord: [x, 0, 0],
+                    ..cell
+                },
+                None,
+                false,
+            )
+        })
+        .collect();
+    let bounds = WorldPartitionBounds3d::new([-0.5, 0., 0.], [0.5, 1., 1.]).unwrap();
+    rows.push((
+        WorldPartitionCell {
+            coord: [100, 0, 0],
+            bounds: Some(bounds),
+            ..cell
+        },
+        None,
+        true,
+    ));
+    let snapshot = PartitionResidencySnapshot::from_cells(1., rows.iter().copied()).unwrap();
+    rows.reverse();
+    assert_eq!(
+        snapshot,
+        PartitionResidencySnapshot::from_cells(1., rows).unwrap()
+    );
+    assert_eq!(snapshot.pinned_cells().count(), 1);
+    for x in -21..21 {
+        let bounds =
+            WorldPartitionBounds3d::new([f64::from(x), 0., 0.], [f64::from(x + 1), 1., 1.])
+                .unwrap();
+        assert_eq!(
+            snapshot.is_released(bounds),
+            (-20..20).contains(&x) && !(-1..=0).contains(&x)
+        );
+    }
+}
+
+#[test]
+fn direct_visit_retains_coverage_through_retirement_acknowledgement() {
+    use crate::SceneActivationGate;
+    let mut app = app();
+    let grid = grid_with_cell(0);
+    let scene = grid.cells[0].scene;
+    let region = RegionId::new(scene, [0; 3]);
+    app.set_asset_source(RuntimeAssetSource::from_npak_archive(empty_scene_archive(
+        &[scene],
+    )))
+    .unwrap();
+    let world = app.world_mut().unwrap();
+    world.insert_resource(grid);
+    load_asset_sync::<SceneAsset>(world, scene).unwrap();
+    let instance = world
+        .resource_mut::<SceneManager>()
+        .load_region_scene(region);
+    let snapshot = |app: &App| {
+        let state = app.world().resource::<WorldPartitionState>();
+        assert_eq!(state.instance_for_region(region), None);
+        state
+            .residency_snapshot(app.world().resource::<SceneManager>())
+            .unwrap()
+    };
+    let deadline = Instant::now() + Duration::from_secs(5);
+    while app.world().resource::<SceneManager>().state(instance) != Some(&SceneLoadState::Ready) {
+        app.update_with_delta(Duration::ZERO).unwrap();
+        assert!(Instant::now() < deadline);
+    }
+    let ready = snapshot(&app);
+    let row = ready.cells()[0];
+    let key = row.activation.unwrap();
+    assert_eq!((key.region, key.instance), (region, instance));
+    assert!(!row.pinned && !ready.is_released(row.bounds));
+
+    let world = app.world_mut().unwrap();
+    world
+        .resource_mut::<SceneActivationGate>()
+        .register_retire_participant("nav");
+    world.resource_mut::<SceneManager>().despawn_scene(instance);
+    for _ in 0..2 {
+        app.update_with_delta(Duration::ZERO).unwrap();
+        assert!(
+            app.world()
+                .resource::<SceneActivationGate>()
+                .is_retire_pending(key)
+        );
+        let pending = snapshot(&app);
+        assert_eq!(pending.cells()[0].activation, None);
+        assert!(pending.cells()[0].pinned && !pending.is_released(row.bounds));
+    }
+    assert!(
+        app.world_mut()
+            .unwrap()
+            .resource_mut::<SceneActivationGate>()
+            .ack_retire(key, "nav")
+    );
+    app.update_with_delta(Duration::ZERO).unwrap();
+    assert!(snapshot(&app).is_released(row.bounds));
 }

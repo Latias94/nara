@@ -123,6 +123,10 @@ impl ChunkCoord2d {
         }
         let mut breaks = vec![0.0_f64, 1.0_f64];
         let dx = end[0] - start[0];
+        let dy = end[1] - start[1];
+        if !dx.is_finite() || !dy.is_finite() {
+            return None;
+        }
         if dx != 0.0 {
             let lo = i64::from(first.x.min(last.x)) + 1;
             let hi = i64::from(first.x.max(last.x));
@@ -133,7 +137,6 @@ impl ChunkCoord2d {
                 }
             }
         }
-        let dy = end[1] - start[1];
         if dy != 0.0 {
             let lo = i64::from(first.y.min(last.y)) + 1;
             let hi = i64::from(first.y.max(last.y));

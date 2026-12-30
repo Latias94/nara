@@ -1,4 +1,5 @@
 use super::*;
+use crate::streaming::GridMapPartitionResidencyBridge;
 use nara_app::FixedTime;
 use nara_ecs::{Allow, bevy_ecs::world::WorldId};
 use nara_physics3d::PhysicsCheckpoint3d;
@@ -20,6 +21,7 @@ impl GridPhysicsCheckpoint3d {
 
 struct SavedMap {
     map: GridMap3d,
+    bridge: Option<GridMapPartitionResidencyBridge>,
     transform: Transform,
     disabled: bool,
     proxies: Option<GridKitCollisionProxies>,
@@ -49,7 +51,14 @@ impl GridMapColliderCheckpoint3d {
         self.tick
     }
 
+    /// Panics if a map has missing or stale suspended payloads. Streaming hosts
+    /// should use [Self::try_capture] to handle the error before saving.
     pub fn capture(world: &World) -> Self {
+        Self::try_capture(world).expect("cannot checkpoint incomplete GridMap3d residency")
+    }
+
+    /// Capture every map together with the bridge that owns its unloaded chunks.
+    pub fn try_capture(world: &World) -> Result<Self, GridColliderError3d> {
         let mut maps = BTreeMap::new();
         for owner in owners(world) {
             let map = world.get::<GridMap3d>(owner).unwrap();
@@ -67,10 +76,24 @@ impl GridMapColliderCheckpoint3d {
                         .get_ref::<GridKitCollisionProxies>()
                         .map(|p| p.last_changed()),
             );
+            let (map, bridge) = match world.get::<GridMapPartitionResidencyBridge>(owner) {
+                Some(bridge) => {
+                    let (map, detached) = bridge
+                        .detached
+                        .snapshot(map)
+                        .map_err(GridColliderError3d::Geometry)?;
+                    (map, Some(GridMapPartitionResidencyBridge { detached }))
+                }
+                None if map.has_unloaded_chunks() => {
+                    return Err(GridColliderError3d::MissingResidencyBridge(owner));
+                }
+                None => (map.clone(), None),
+            };
             maps.insert(
                 owner,
                 SavedMap {
-                    map: map.clone(),
+                    map,
+                    bridge,
                     transform: world.get::<Transform>(owner).copied().unwrap_or_default(),
                     disabled,
                     proxies,
@@ -78,13 +101,13 @@ impl GridMapColliderCheckpoint3d {
                 },
             );
         }
-        Self {
+        Ok(Self {
             world: world.id(),
             tick: world.resource::<FixedTime>().tick(),
             #[cfg(feature = "nav")]
             nav: crate::nav::checkpoint::NavCheckpoint::capture(world, maps.keys().copied()),
             maps,
-        }
+        })
     }
 
     pub fn capture_pair(
@@ -94,7 +117,7 @@ impl GridMapColliderCheckpoint3d {
             .get_resource::<PhysicsWorld3d>()
             .ok_or(GridColliderError3d::MissingPhysics)?;
         Ok((
-            Self::capture(world),
+            Self::try_capture(world)?,
             GridPhysicsCheckpoint3d {
                 world: world.id(),
                 tick: world.resource::<FixedTime>().tick(),
@@ -144,9 +167,19 @@ impl GridMapColliderCheckpoint3d {
             let live = world
                 .get::<GridMap3d>(owner)
                 .ok_or(GridColliderError3d::MissingEntity(owner))?;
-            let map = live
-                .prepare_rollback(&saved.map)
-                .map_err(GridColliderError3d::Geometry)?;
+            let (map, bridge) = if let Some(bridge) = &saved.bridge {
+                let (map, detached) = bridge
+                    .detached
+                    .prepare_rollback(live, &saved.map)
+                    .map_err(GridColliderError3d::Geometry)?;
+                (map, Some(GridMapPartitionResidencyBridge { detached }))
+            } else {
+                (
+                    live.prepare_rollback(&saved.map)
+                        .map_err(GridColliderError3d::Geometry)?,
+                    None,
+                )
+            };
             let mut state = saved.state.clone();
             // Slots allocated after capture stay in the pool for a later replay.
             if let Some(current) = world.get::<GridMapColliders3d>(owner) {
@@ -171,7 +204,7 @@ impl GridMapColliderCheckpoint3d {
                         .map_err(GridColliderError3d::Geometry)?;
                 }
             }
-            staged.push((owner, saved, map, state));
+            staged.push((owner, saved, map, bridge, state));
         }
         // Validate into a disposable solver. A conflict or a busy tile transaction
         // must leave the live solver, ECS and committed tile set untouched.
@@ -197,7 +230,7 @@ impl GridMapColliderCheckpoint3d {
         if let Some(solver) = solver {
             *world.resource_mut::<PhysicsWorld3d>() = solver;
         }
-        for (owner, saved, map, mut state) in staged {
+        for (owner, saved, map, bridge, mut state) in staged {
             for slot in state.slots.values() {
                 write_slot(world, slot);
             }
@@ -215,7 +248,12 @@ impl GridMapColliderCheckpoint3d {
             state.proxy_tick = entity
                 .get_ref::<GridKitCollisionProxies>()
                 .map(|p| p.last_changed());
-            entity.insert((map, state, saved.transform));
+            if let Some(bridge) = bridge {
+                entity.insert((map, bridge, state, saved.transform));
+            } else {
+                entity.remove::<GridMapPartitionResidencyBridge>();
+                entity.insert((map, state, saved.transform));
+            }
             #[cfg(feature = "nav")]
             self.nav.restore_state(world, owner, &installed);
         }

@@ -69,6 +69,12 @@ impl Render3dShared {
     /// SSR-only `Rgba16Float` RGB environment specular in exposed scene units.
     /// Alpha is the anisotropic spread angle in the bent normal's tangent plane.
     pub const SSR_ENVIRONMENT_LABEL: &str = "3d.ssr.environment";
+    /// The three color outputs are produced and consumed together, in shader location order.
+    pub(crate) const SSR_COLORS: [&str; 3] = [
+        Self::SSR_SURFACE_LABEL,
+        Self::SSR_F0_LABEL,
+        Self::SSR_ENVIRONMENT_LABEL,
+    ];
 
     /// 1× `Depth32Float` `D2Array` (3 layers), readable as `texture_depth_2d_array`.
     /// Produced when a shadow-casting directional light and shadow casters are active.
@@ -394,7 +400,7 @@ pub struct ViewBlackboard<'a, 'scope> {
     pub(crate) graph: ViewPassResources<'a>,
     pub(crate) attachments: &'scope RenderFeature3dView<'a>,
     descriptor: FeatureDescriptor,
-    location: FeatureLocation,
+    pub(crate) location: FeatureLocation,
 }
 
 impl<'a, 'scope> ViewBlackboard<'a, 'scope> {
@@ -803,6 +809,29 @@ pub enum ShadowStability {
     Inactive,
 }
 
+// Each optional raster hook has a preparation phase and a recording phase.
+macro_rules! raster_hooks {
+    ($prepare:ident, $draw:ident $(, $view:ty)?) => {
+        fn $prepare(
+            &mut self,
+            $(_view: &$view,)?
+            _gpu: &mut RenderFeature3dPrepare<'_, '_>,
+            _board: &mut ViewBlackboard<'_, '_>,
+        ) -> Result<(), WgpuRenderError> {
+            Ok(())
+        }
+
+        fn $draw(
+            &mut self,
+            $(_view: &$view,)?
+            _pass: &mut wgpu::RenderPass<'_>,
+            _board: &mut ViewBlackboard<'_, '_>,
+        ) -> Result<(), WgpuRenderError> {
+            Ok(())
+        }
+    };
+}
+
 /// Injects draws into a 3D view through [`crate::Gpu3dPass::register_feature`].
 ///
 /// Prepare GPU resources before the pass begins. Recording receives an active color and depth
@@ -811,22 +840,7 @@ pub enum ShadowStability {
 /// color with premultiplied alpha and keep draws within the view's viewport.
 /// An error rejects the frame through the renderer's normal error path.
 pub trait RenderFeature3d: Send + Sync + 'static {
-    fn collect_pso_recipes(
-        &self,
-        _view: &crate::EffectPsoView3d,
-        _out: &mut Vec<crate::EffectPsoRecipeKey3d>,
-    ) {
-    }
-    fn prewarm_pso(
-        &mut self,
-        _ctx: &crate::EffectPsoContext3d<'_>,
-        _recipe: &crate::EffectPsoRecipeKey3d,
-    ) -> crate::PsoPrewarmOutcome {
-        crate::PsoPrewarmOutcome::Unsupported
-    }
-    fn pso_shader_fingerprint(&self) -> [u8; 32] {
-        [0; 32]
-    }
+    crate::render_effects::effect_pso_hooks!();
 
     /// Resolve device-dependent demand before extraction and graph resource declarations.
     fn prepare_device(
@@ -969,21 +983,7 @@ pub trait RenderFeature3d: Send + Sync + 'static {
         Ok(())
     }
 
-    fn prepare_depth_prepass(
-        &mut self,
-        _gpu: &mut RenderFeature3dPrepare<'_, '_>,
-        _board: &mut ViewBlackboard<'_, '_>,
-    ) -> Result<(), WgpuRenderError> {
-        Ok(())
-    }
-
-    fn depth_prepass(
-        &mut self,
-        _pass: &mut wgpu::RenderPass<'_>,
-        _board: &mut ViewBlackboard<'_, '_>,
-    ) -> Result<(), WgpuRenderError> {
-        Ok(())
-    }
+    raster_hooks!(prepare_depth_prepass, depth_prepass);
 
     /// Supplies conservative world bounds to include off-camera casters in the cascades.
     fn shadow_caster_bounds(&self, _view: &ExtractedView, _visit: &mut dyn FnMut(Aabb3d)) {}
@@ -994,23 +994,11 @@ pub trait RenderFeature3d: Send + Sync + 'static {
         ShadowStability::Dynamic
     }
 
-    fn prepare_shadow_cascade(
-        &mut self,
-        _cascade: &RenderFeature3dShadowCasterView<'_>,
-        _gpu: &mut RenderFeature3dPrepare<'_, '_>,
-        _board: &mut ViewBlackboard<'_, '_>,
-    ) -> Result<(), WgpuRenderError> {
-        Ok(())
-    }
-
-    fn shadow_cascade(
-        &mut self,
-        _cascade: &RenderFeature3dShadowCasterView<'_>,
-        _pass: &mut wgpu::RenderPass<'_>,
-        _board: &mut ViewBlackboard<'_, '_>,
-    ) -> Result<(), WgpuRenderError> {
-        Ok(())
-    }
+    raster_hooks!(
+        prepare_shadow_cascade,
+        shadow_cascade,
+        RenderFeature3dShadowCasterView<'_>
+    );
 
     /// Snapshot visibility, lighting demand and caster bounds before image ordering.
     /// The default runs `extract` here for features whose flags affect shadow planning.
@@ -1034,40 +1022,13 @@ pub trait RenderFeature3d: Send + Sync + 'static {
     /// with candidate views before ordering when the feature's flags affect shadow planning.
     fn extract(&mut self, _world: &World, _frames: &[&RenderFramePacket]) {}
 
-    /// Prepares a tile before the atlas render pass begins. Keep per-tile draw state until recording.
-    fn prepare_local_shadow(
-        &mut self,
-        _tile: &RenderFeature3dLocalShadowView<'_>,
-        _gpu: &mut RenderFeature3dPrepare<'_, '_>,
-        _board: &mut ViewBlackboard<'_, '_>,
-    ) -> Result<(), WgpuRenderError> {
-        Ok(())
-    }
-
-    fn local_shadow(
-        &mut self,
-        _tile: &RenderFeature3dLocalShadowView<'_>,
-        _pass: &mut wgpu::RenderPass<'_>,
-        _board: &mut ViewBlackboard<'_, '_>,
-    ) -> Result<(), WgpuRenderError> {
-        Ok(())
-    }
-
-    fn prepare(
-        &mut self,
-        _gpu: &mut RenderFeature3dPrepare<'_, '_>,
-        _board: &mut ViewBlackboard<'_, '_>,
-    ) -> Result<(), WgpuRenderError> {
-        Ok(())
-    }
-
-    fn draw(
-        &mut self,
-        _pass: &mut wgpu::RenderPass<'_>,
-        _board: &mut ViewBlackboard<'_, '_>,
-    ) -> Result<(), WgpuRenderError> {
-        Ok(())
-    }
+    // Keep per-tile draw state from preparation until atlas recording.
+    raster_hooks!(
+        prepare_local_shadow,
+        local_shadow,
+        RenderFeature3dLocalShadowView<'_>
+    );
+    raster_hooks!(prepare, draw);
 
     /// Drops device-bound caches after a device error or device change.
     fn clear_caches(&mut self) {}

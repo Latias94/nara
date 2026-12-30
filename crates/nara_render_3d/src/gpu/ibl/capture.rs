@@ -1,8 +1,9 @@
+use crate::gpu::GpuResult;
 use std::{collections::HashSet, ops::Range, sync::Arc};
 
 use nara_asset::image::SamplerDescriptor;
 use nara_ecs::{Entity, bevy_ecs::world::WorldId};
-use nara_render_core::gpu::{RenderPassContext, WgpuRenderError};
+use nara_render_core::gpu::RenderPassContext;
 use nara_render_data_3d::{ReflectionCapture3d, ReflectionCaptureMode};
 
 use super::{
@@ -122,16 +123,12 @@ pub(in crate::gpu) struct CaptureTargets {
 impl CaptureTargets {
     fn new(context: &mut RenderPassContext<'_>, resolution: u32) -> Self {
         let attachment = wgpu::TextureUsages::RENDER_ATTACHMENT;
-        let descriptor = wgpu::TextureDescriptor {
-            label: Some("nara_3d_probe_capture"),
-            size: square(resolution, CUBE_LAYERS),
-            mip_level_count: 1,
-            sample_count: 1,
-            dimension: wgpu::TextureDimension::D2,
-            format: FORMAT,
-            usage: attachment | SAMPLED,
-            view_formats: &[],
-        };
+        let descriptor = crate::gpu::bindings::texture(
+            "nara_3d_probe_capture",
+            square(resolution, CUBE_LAYERS),
+            FORMAT,
+            attachment | SAMPLED,
+        );
         let cube = context.create_texture(&descriptor);
         let color = std::array::from_fn(|face| {
             cube.create_view(&wgpu::TextureViewDescriptor {
@@ -300,7 +297,7 @@ impl IblCache {
     pub(in crate::gpu) fn capture_bindings(
         &mut self,
         context: &mut RenderPassContext<'_>,
-    ) -> Result<IblBindings, WgpuRenderError> {
+    ) -> GpuResult<IblBindings> {
         let mut bindings = self.bindings(context, None)?;
         bindings.specular = self
             .fallback
@@ -353,7 +350,7 @@ impl IblCache {
         context: &mut RenderPassContext<'_>,
         capture: CaptureKey,
         keep: &HashSet<CacheKey>,
-    ) -> Result<(), WgpuRenderError> {
+    ) -> GpuResult {
         let frame = self.frame;
         if self
             .recorded
@@ -400,7 +397,7 @@ impl IblCache {
         context: &mut RenderPassContext<'_>,
         work: &CaptureWork,
         radiance: &wgpu::Texture,
-    ) -> Result<(), WgpuRenderError> {
+    ) -> GpuResult {
         if work.faces.end != CUBE_LAYERS {
             return Ok(());
         }

@@ -1,3 +1,6 @@
+#[cfg(feature = "shader-reflect")]
+use crate::gpu::GpuResult;
+use crate::gpu::bindings;
 use nara_asset::BlendMode;
 use nara_pbr_shader::{CompiledMaterial3d, PsoAlphaMode};
 #[cfg(feature = "shader-reflect")]
@@ -50,23 +53,28 @@ impl Pipelines {
         &self,
         key: &super::MaterialPipelineKey,
         batch: &super::telemetry::Batch,
+        passes: &[PassPipeline],
     ) -> PipelineCompiler {
         PipelineCompiler {
             batch: batch.clone(),
             tier: key.tier,
             device: self.device.clone(),
             pipeline_cache: self.pipeline_cache.clone(),
-            material: if key.bindless {
-                self.material_lean_bindless_layout
-                    .as_ref()
-                    .expect("admitted bindless material")
-            } else {
-                self.material_layout(key.tier)
-            }
-            .clone(),
-            geometry: self.geometry_layout.clone(),
-            sky: self.sky_view_layout.clone(),
-            atmosphere: self.atmospheric_sky_layout.clone(),
+            material: passes.iter().any(|p| p.uses_material_group()).then(|| {
+                if key.bindless {
+                    self.material_lean_bindless_layout
+                        .as_ref()
+                        .expect("admitted bindless material")
+                } else {
+                    self.material_layout(key.tier)
+                }
+                .clone()
+            }),
+            // The group has already passed the layout check. Sky uses only group zero.
+            geometry: passes
+                .iter()
+                .any(|p| !matches!(p, PassPipeline::Sky(..)))
+                .then(|| self.geometry().expect("admitted mesh layout").clone()),
         }
     }
 }
@@ -76,10 +84,8 @@ pub(super) struct PipelineCompiler {
     tier: MaterialLayoutTier,
     pub(super) device: wgpu::Device,
     pipeline_cache: Option<wgpu::PipelineCache>,
-    material: wgpu::BindGroupLayout,
-    geometry: wgpu::BindGroupLayout,
-    sky: wgpu::BindGroupLayout,
-    atmosphere: wgpu::BindGroupLayout,
+    material: Option<wgpu::BindGroupLayout>,
+    geometry: Option<wgpu::BindGroupLayout>,
 }
 
 impl PipelineCompiler {
@@ -93,221 +99,45 @@ impl PipelineCompiler {
     ) -> wgpu::RenderPipeline {
         let device = &self.device;
         let uses_material = kind.uses_material_group();
-        let (view, vertex, fragment, primitive, write, compare, target) = match kind {
-            PassPipeline::Mesh(key, format, _, layer, ..) => (
-                view_layout,
-                "vs_mesh",
-                Some(match (key.alpha, key.dithered) {
-                    (PsoAlphaMode::Opaque, false) => "fs_opaque",
-                    (PsoAlphaMode::Mask, false) => "fs_mask",
-                    (PsoAlphaMode::Blend(_), false) => "fs_blend",
-                    (PsoAlphaMode::Opaque, true) => "fs_opaque_lod",
-                    (PsoAlphaMode::Mask, true) => "fs_mask_lod",
-                    (PsoAlphaMode::Blend(_), true) => "fs_blend_lod",
-                }),
-                key.primitive(),
-                matches!(
-                    layer,
-                    DrawLayer::SceneColorOpaque | DrawLayer::TransparentWithZWrite
-                ),
-                if layer == DrawLayer::Opaque {
-                    wgpu::CompareFunction::Equal
-                } else {
-                    wgpu::CompareFunction::GreaterEqual
-                },
-                Some(color_target(format, key.alpha.blend())),
-            ),
-            PassPipeline::Wireframe(key, format, _) => (
-                view_layout,
-                "vs_mesh",
-                Some(if key.dithered {
-                    "fs_wireframe_lod"
-                } else {
-                    "fs_wireframe"
-                }),
-                key.primitive(),
-                false,
-                wgpu::CompareFunction::GreaterEqual,
-                Some(color_target(format, None)),
-            ),
-            PassPipeline::Sky(format, _, atmosphere, mrt) => (
-                if atmosphere {
-                    &self.atmosphere
-                } else {
-                    &self.sky
-                },
-                "vs_sky",
-                Some(mrt.background_entry(if atmosphere {
-                    BackgroundPass::Atmosphere
-                } else {
-                    BackgroundPass::Skybox
-                })),
-                wgpu::PrimitiveState::default(),
-                false,
-                wgpu::CompareFunction::Always,
-                Some(color_target(
-                    format,
-                    (!atmosphere).then_some(BlendMode::Premultiplied),
-                )),
-            ),
-            PassPipeline::Depth(key, _, _) => (
-                view_layout,
-                "vs_mesh",
-                match (key.alpha == PsoAlphaMode::Mask, key.dithered) {
-                    (false, false) => None,
-                    (true, false) => Some("fs_depth_mask"),
-                    (false, true) => Some("fs_depth_lod"),
-                    (true, true) => Some("fs_depth_mask_lod"),
-                },
-                key.primitive(),
-                true,
-                wgpu::CompareFunction::GreaterEqual,
-                None,
-            ),
-            PassPipeline::Motion(key, samples, wireframe) => (
-                view_layout,
-                "vs",
-                Some(match (key.alpha == PsoAlphaMode::Mask, key.dithered) {
-                    (false, false) => "fs_opaque",
-                    (true, false) => "fs_mask",
-                    (false, true) => "fs_opaque_lod",
-                    (true, true) => "fs_mask_lod",
-                }),
-                key.primitive(),
-                false,
-                if wireframe {
-                    wgpu::CompareFunction::GreaterEqual
-                } else {
-                    wgpu::CompareFunction::Equal
-                },
-                Some(color_target(
-                    if samples == MsaaSamples::X4 {
-                        motion::MSAA_FORMAT
-                    } else {
-                        motion::FORMAT
-                    },
-                    None,
-                )),
-            ),
-            PassPipeline::SurfaceReplay(key, _, output, _) => (
-                view_layout,
-                "vs_mesh",
-                Some(
-                    match (output, key.alpha == PsoAlphaMode::Mask, key.dithered) {
-                        (SurfaceReplay::Reflectance | SurfaceReplay::Center, false, false) => {
-                            "fs_opaque"
-                        }
-                        (SurfaceReplay::Reflectance | SurfaceReplay::Center, true, false) => {
-                            "fs_mask"
-                        }
-                        (SurfaceReplay::Reflectance | SurfaceReplay::Center, false, true) => {
-                            "fs_opaque_lod"
-                        }
-                        (SurfaceReplay::Reflectance | SurfaceReplay::Center, true, true) => {
-                            "fs_mask_lod"
-                        }
-                        (SurfaceReplay::Normals, false, false) => "fs_normal_opaque",
-                        (SurfaceReplay::Normals, true, false) => "fs_normal_mask",
-                        (SurfaceReplay::Normals, false, true) => "fs_normal_opaque_lod",
-                        (SurfaceReplay::Normals, true, true) => "fs_normal_mask_lod",
-                    },
-                ),
-                key.primitive(),
-                output == SurfaceReplay::Center,
-                if output == SurfaceReplay::Center {
-                    wgpu::CompareFunction::GreaterEqual
-                } else {
-                    wgpu::CompareFunction::Equal
-                },
-                Some(color_target(reflectance::FORMAT, None)),
-            ),
-            PassPipeline::Outline(key, _, occluded) => (
-                view_layout,
-                "vs_mesh",
-                Some(match (key.alpha, key.dithered) {
-                    (PsoAlphaMode::Opaque, false) => "fs_outline",
-                    (PsoAlphaMode::Mask, false) => "fs_outline_mask",
-                    (PsoAlphaMode::Blend(_), false) => "fs_outline_blend",
-                    (PsoAlphaMode::Opaque, true) => "fs_outline_lod",
-                    (PsoAlphaMode::Mask, true) => "fs_outline_mask_lod",
-                    (PsoAlphaMode::Blend(_), true) => "fs_outline_blend_lod",
-                }),
-                key.primitive(),
-                false,
-                if occluded {
-                    wgpu::CompareFunction::Always
-                } else {
-                    wgpu::CompareFunction::GreaterEqual
-                },
-                Some(wgpu::ColorTargetState {
-                    format: OUTLINE_FORMAT,
-                    blend: Some(wgpu::BlendState::PREMULTIPLIED_ALPHA_BLENDING),
-                    write_mask: wgpu::ColorWrites::ALL,
-                }),
-            ),
-            PassPipeline::MToonOutline(key, format, _, layer, _) => (
-                view_layout,
-                "vs_mesh",
-                Some(match (key.alpha, key.dithered) {
-                    (PsoAlphaMode::Opaque, false) => "fs_opaque",
-                    (PsoAlphaMode::Mask, false) => "fs_mask",
-                    (PsoAlphaMode::Blend(_), false) => "fs_blend",
-                    (PsoAlphaMode::Opaque, true) => "fs_opaque_lod",
-                    (PsoAlphaMode::Mask, true) => "fs_mask_lod",
-                    (PsoAlphaMode::Blend(_), true) => "fs_blend_lod",
-                }),
-                key.mtoon_outline_primitive(),
-                layer < DrawLayer::Transparent,
-                wgpu::CompareFunction::GreaterEqual,
-                Some(color_target(format, key.alpha.blend())),
-            ),
-            PassPipeline::Shadow(key) => (
-                view_layout,
-                "vs_shadow",
-                match (key.alpha == PsoAlphaMode::Mask, key.dithered) {
-                    (true, _) => Some("fs_shadow_mask"),
-                    (false, true) => Some("fs_depth_lod"),
-                    (false, false) => None,
-                },
-                key.primitive(),
-                true,
-                wgpu::CompareFunction::GreaterEqual,
-                None,
-            ),
+        let mesh = kind.mesh();
+        let indirect = mesh.is_some_and(|key| key.indirect);
+        let has_aux = mesh.is_some_and(|key| key.has_aux);
+        let stream = mesh.map_or_else(Default::default, |key| key.stream);
+        use PassPipeline::*;
+        let vertex = match kind {
+            Sky(..) => "vs_sky",
+            Shadow(..) => "vs_shadow",
+            _ if kind.uses_motion() => "vs",
+            _ => "vs_mesh",
         };
-        let indirect = matches!(
-            kind,
-            PassPipeline::Mesh(key, ..)
-                | PassPipeline::Depth(key, ..)
-                | PassPipeline::Motion(key, ..)
-                | PassPipeline::SurfaceReplay(key, ..)
-                | PassPipeline::MToonOutline(key, ..)
-                | PassPipeline::Shadow(key)
-                if key.indirect
-        );
-        let (has_aux, stream) = match kind {
-            PassPipeline::Mesh(key, ..)
-            | PassPipeline::Depth(key, ..)
-            | PassPipeline::Wireframe(key, ..)
-            | PassPipeline::Motion(key, ..)
-            | PassPipeline::SurfaceReplay(key, ..)
-            | PassPipeline::Outline(key, ..)
-            | PassPipeline::MToonOutline(key, ..)
-            | PassPipeline::Shadow(key) => (key.has_aux, key.stream),
-            PassPipeline::Sky(..) => (false, super::VertexStream::Rest),
+        let fragment = kind.fragment();
+        let primitive = match kind {
+            MToonOutline(key, ..) => key.mtoon_outline_primitive(),
+            _ => mesh.map_or_else(Default::default, |key| key.primitive()),
+        };
+        let write = match kind {
+            Mesh(_, _, _, layer, ..) => matches!(
+                layer,
+                DrawLayer::SceneColorOpaque | DrawLayer::TransparentWithZWrite
+            ),
+            MToonOutline(_, _, _, layer, _) => layer < DrawLayer::Transparent,
+            Depth(..) | Shadow(_) | SurfaceReplay(_, _, reflectance::SurfaceReplay::Center, _) => {
+                true
+            }
+            _ => false,
+        };
+        use wgpu::CompareFunction::*;
+        let compare = match kind {
+            Sky(..) | Outline(_, _, true) => Always,
+            Mesh(_, _, _, DrawLayer::Opaque, ..) | Motion(_, _, false) => Equal,
+            SurfaceReplay(..) if !write => Equal,
+            _ => GreaterEqual,
         };
         let mrt = kind.mrt();
-        let vertex = if mrt.velocity && !matches!(kind, PassPipeline::Sky(..)) {
-            "vs"
-        } else {
-            vertex
-        };
         let vertex = nara_pbr_shader::replay::vertex_entry(vertex, indirect, has_aux);
         use super::VertexStream;
-        let baked = stream != VertexStream::Rest;
         let history = kind.uses_motion() && stream == VertexStream::History;
         let fallback = kind.uses_motion() && stream == VertexStream::Deformed;
-        debug_assert!(!baked || !indirect);
         let suffix = if history {
             "_history"
         } else if fallback {
@@ -325,96 +155,16 @@ impl PipelineCompiler {
         let shader = replay.map_or(shader, |replay| &replay.module);
         let vertex = replay_vertex.as_deref().unwrap_or(vertex);
         let fragment = replay_fragment.as_deref().or(fragment);
-        // Slot 1 is shared by mutually exclusive indirect and deformed draws.
-        // On a history miss, fetch the prior pose's base from the same rest buffer.
-        let mut rest = Vertex::LAYOUT;
-        let mut attributes = [Vertex::LAYOUT.attributes[0]; 8];
-        if baked {
-            attributes[..5].copy_from_slice(&Vertex::LAYOUT.attributes[3..]);
-            for (i, attr) in attributes[5..].iter_mut().enumerate() {
-                *attr = Vertex::LAYOUT.attributes[i];
-                attr.shader_location = 12 + i as u32;
-            }
-            rest.attributes = &attributes[..if fallback { 8 } else { 5 }];
-        }
-        let mesh_buffers = [
-            Some(rest),
-            if baked {
-                Some(deformed_layout(false))
-            } else {
-                indirect.then_some(wgpu::VertexBufferLayout {
-                    array_stride: crate::gpu::gpu_driven::INDIRECT_INSTANCE_STRIDE,
-                    step_mode: wgpu::VertexStepMode::Instance,
-                    attributes: &wgpu::vertex_attr_array![8 => Uint32x3],
-                })
-            },
-            has_aux.then_some(AuxVertex::LAYOUT),
-            history.then(|| deformed_layout(true)),
-        ];
-        let vertex_count = if history {
-            4
-        } else if has_aux {
-            AuxVertex::BUFFER_SLOT as usize + 1
-        } else {
-            usize::from(!matches!(kind, PassPipeline::Sky(..))) + usize::from(indirect || baked)
-        };
-        let has_color = target.is_some();
-        let mut targets = [target.clone(), target.clone(), target];
-        if let PassPipeline::Sky(format, ..) = kind {
-            targets = mrt.background_targets(format);
-        } else {
-            if mrt.normal {
-                targets[1] = Some(reflectance::FORMAT.into());
-            }
-            if mrt.velocity {
-                targets[mrt.count() - 1] = Some(motion::FORMAT.into());
-            }
-        }
-        let target_count = match kind {
-            PassPipeline::Mesh(_, _, _, DrawLayer::Oit, ..)
-            | PassPipeline::MToonOutline(_, _, _, DrawLayer::Oit, _) => {
-                targets[0] = Some(oit_target(
-                    oit::ACCUM_FORMAT,
-                    wgpu::BlendFactor::One,
-                    wgpu::BlendFactor::One,
-                ));
-                targets[1] = Some(oit_target(
-                    oit::REVEAL_FORMAT,
-                    wgpu::BlendFactor::Zero,
-                    wgpu::BlendFactor::OneMinusSrc,
-                ));
-                2
-            }
-            PassPipeline::SurfaceReplay(_, _, output, _) => output.target_count(),
-            _ => mrt.count(),
-        };
-        let samples = match kind {
-            PassPipeline::Mesh(_, _, samples, ..)
-            | PassPipeline::Wireframe(_, _, samples)
-            | PassPipeline::Sky(_, samples, ..)
-            | PassPipeline::Depth(_, samples, _)
-            | PassPipeline::Motion(_, samples, _)
-            | PassPipeline::SurfaceReplay(_, samples, ..)
-            | PassPipeline::Outline(_, samples, _)
-            | PassPipeline::MToonOutline(_, _, samples, ..) => samples,
-            PassPipeline::Shadow(..) => MsaaSamples::Off,
-        };
+        let (mesh_buffers, vertex_count) = kind.vertex_layouts();
+        let (samples, targets, count) = kind.targets();
         let sky = matches!(kind, PassPipeline::Sky(..));
         let bind_groups = [
-            Some(view),
-            (!sky).then_some(&self.geometry),
-            uses_material.then_some(&self.material),
+            Some(view_layout),
+            self.geometry.as_ref().filter(|_| !sky),
+            self.material.as_ref().filter(|_| uses_material),
             group,
         ];
-        let group_count = if group.is_some() {
-            4
-        } else if uses_material {
-            3
-        } else if sky {
-            1
-        } else {
-            2
-        };
+        let group_count = bind_groups.iter().rposition(Option::is_some).unwrap() + 1;
         let layout = device.create_pipeline_layout(&wgpu::PipelineLayoutDescriptor {
             label: Some("nara_3d_pbr"),
             bind_group_layouts: &bind_groups[..group_count],
@@ -431,24 +181,13 @@ impl PipelineCompiler {
                 buffers: &mesh_buffers[..vertex_count],
                 primitive,
                 depth: Some(wgpu::DepthStencilState {
+                    // Reverse-Z needs negative bias. WebGPU only permits this for triangles.
                     bias: match kind {
-                        PassPipeline::Shadow(key)
+                        Shadow(key) | Depth(key, _, true)
                             if key.topology == wgpu::PrimitiveTopology::TriangleList =>
                         {
                             wgpu::DepthBiasState {
-                                constant: -1,
-                                slope_scale: -1.5,
-                                clamp: 0.0,
-                            }
-                        }
-                        // Push wireframe prepass triangles slightly away in reverse-Z so
-                        // exact-vertex wireframe lines win GreaterEqual even on sloped planes.
-                        // WebGPU forbids non-zero depth bias on non-triangle topologies.
-                        PassPipeline::Depth(key, _, true)
-                            if key.topology == wgpu::PrimitiveTopology::TriangleList =>
-                        {
-                            wgpu::DepthBiasState {
-                                constant: -2,
+                                constant: if matches!(kind, Shadow(_)) { -1 } else { -2 },
                                 slope_scale: -1.5,
                                 clamp: 0.0,
                             }
@@ -458,11 +197,7 @@ impl PipelineCompiler {
                     ..depth_state(DEPTH_FORMAT, write, compare)
                 }),
                 samples: samples.count(),
-                colors: if has_color {
-                    &targets[..target_count]
-                } else {
-                    &[]
-                },
+                colors: &targets[..count],
                 cache: self.pipeline_cache.as_ref(),
             }
             .create_with_fragment_constants(device, fragment_constants)
@@ -500,7 +235,7 @@ impl ReplayShaders {
         shader: &CompiledMaterial3d,
         source: &str,
         pass: PassPipeline,
-    ) -> Result<&ReplayShader, WgpuRenderError> {
+    ) -> GpuResult<&ReplayShader> {
         let (replay, extension) = self.motion_variant(pass, self.has_surface_view);
         if replay.is_none() {
             let (prefix, source) =
@@ -635,10 +370,7 @@ impl ReplayShader {
     }
 
     fn new(device: &wgpu::Device, prefix: String, source: Cow<'_, str>) -> Self {
-        let module = device.create_shader_module(wgpu::ShaderModuleDescriptor {
-            label: Some("nara_3d_material_replay"),
-            source: wgpu::ShaderSource::Wgsl(source),
-        });
+        let module = bindings::shader(device, "nara_3d_material_replay", source);
         Self { module, prefix }
     }
 }
@@ -682,5 +414,171 @@ fn color_target(format: wgpu::TextureFormat, blend: Option<BlendMode>) -> wgpu::
         format,
         blend: blend.map(nara_render_core::gpu::material_blend_state),
         write_mask: wgpu::ColorWrites::ALL,
+    }
+}
+
+impl PassPipeline {
+    pub(super) fn mesh(self) -> Option<super::MeshPipeline> {
+        use PassPipeline::*;
+        match self {
+            Sky(..) => None,
+            Mesh(k, ..)
+            | Wireframe(k, ..)
+            | Depth(k, ..)
+            | Motion(k, ..)
+            | SurfaceReplay(k, ..)
+            | Outline(k, ..)
+            | MToonOutline(k, ..)
+            | Shadow(k) => Some(k),
+        }
+    }
+
+    pub(super) fn vertex_layouts(self) -> ([Option<wgpu::VertexBufferLayout<'static>>; 4], usize) {
+        use super::VertexStream::*;
+        let Some(super::MeshPipeline {
+            stream,
+            indirect,
+            has_aux,
+            ..
+        }) = self.mesh()
+        else {
+            return Default::default();
+        };
+        let baked = stream != Rest;
+        debug_assert!(!baked || !indirect);
+        let history = self.uses_motion() && stream == History;
+        let fallback = self.uses_motion() && stream == Deformed;
+        // Slot 1 is shared by mutually exclusive indirect and deformed draws.
+        // On a history miss, fetch the prior pose's base from the same rest buffer.
+        let mut rest = Vertex::LAYOUT;
+        const ATTRIBUTES: [wgpu::VertexAttribute; 8] = {
+            let [
+                mut position,
+                mut normal,
+                mut tangent,
+                uv0,
+                uv1,
+                color,
+                joints,
+                weights,
+            ] = *Vertex::LAYOUT.attributes
+            else {
+                panic!("rest vertex layout")
+            };
+            position.shader_location = 12;
+            normal.shader_location = 13;
+            tangent.shader_location = 14;
+            [uv0, uv1, color, joints, weights, position, normal, tangent]
+        };
+        if baked {
+            rest.attributes = &ATTRIBUTES[..if fallback { 8 } else { 5 }];
+        }
+        let slots = [
+            Some(rest),
+            if baked {
+                Some(deformed_layout(false))
+            } else {
+                indirect.then_some(wgpu::VertexBufferLayout {
+                    array_stride: crate::gpu::gpu_driven::INDIRECT_INSTANCE_STRIDE,
+                    step_mode: wgpu::VertexStepMode::Instance,
+                    attributes: &wgpu::vertex_attr_array![8 => Uint32x3],
+                })
+            },
+            has_aux.then_some(AuxVertex::LAYOUT),
+            history.then(|| deformed_layout(true)),
+        ];
+        let occupied = slots.iter().rposition(Option::is_some).map_or(0, |i| i + 1);
+        (slots, occupied)
+    }
+
+    fn fragment(self) -> Option<&'static str> {
+        use PassPipeline::*;
+        if let Sky(_, _, atmosphere, mrt) = self {
+            return Some(mrt.background_entry(if atmosphere {
+                BackgroundPass::Atmosphere
+            } else {
+                BackgroundPass::Skybox
+            }));
+        }
+        let key = self.mesh()?;
+        let mask = key.alpha == PsoAlphaMode::Mask;
+        let lod = usize::from(key.dithered);
+        Some(match self {
+            Sky(..) => unreachable!(),
+            Wireframe(..) => ["fs_wireframe", "fs_wireframe_lod"][lod],
+            Shadow(_) if mask => "fs_shadow_mask",
+            Depth(..) if mask => ["fs_depth_mask", "fs_depth_mask_lod"][lod],
+            Depth(..) | Shadow(_) => return key.dithered.then_some("fs_depth_lod"),
+            Outline(..) if mask => ["fs_outline_mask", "fs_outline_mask_lod"][lod],
+            Outline(..) if key.alpha.blend().is_some() => {
+                ["fs_outline_blend", "fs_outline_blend_lod"][lod]
+            }
+            Outline(..) => ["fs_outline", "fs_outline_lod"][lod],
+            SurfaceReplay(_, _, reflectance::SurfaceReplay::Normals, _) if mask => {
+                ["fs_normal_mask", "fs_normal_mask_lod"][lod]
+            }
+            SurfaceReplay(_, _, reflectance::SurfaceReplay::Normals, _) => {
+                ["fs_normal_opaque", "fs_normal_opaque_lod"][lod]
+            }
+            Mesh(..) | MToonOutline(..) if key.alpha.blend().is_some() => {
+                ["fs_blend", "fs_blend_lod"][lod]
+            }
+            _ if mask => ["fs_mask", "fs_mask_lod"][lod],
+            _ => ["fs_opaque", "fs_opaque_lod"][lod],
+        })
+    }
+
+    /// Single source for the compiler's formats, blend states and attachment admission.
+    pub(super) fn targets(self) -> (MsaaSamples, [Option<wgpu::ColorTargetState>; 3], usize) {
+        use PassPipeline::*;
+        let mut targets = [None, None, None];
+        let mrt = self.mrt();
+        let (samples, first) = match self {
+            Shadow(_) => return (MsaaSamples::Off, targets, 0),
+            Depth(_, s, _) => return (s, targets, 0),
+            Mesh(_, _, s, DrawLayer::Oit, ..) | MToonOutline(_, _, s, DrawLayer::Oit, _) => {
+                use wgpu::BlendFactor::*;
+                targets[0] = Some(oit_target(oit::ACCUM_FORMAT, One, One));
+                targets[1] = Some(oit_target(oit::REVEAL_FORMAT, Zero, OneMinusSrc));
+                return (s, targets, 2);
+            }
+            Mesh(k, f, s, ..) | MToonOutline(k, f, s, ..) => (s, color_target(f, k.alpha.blend())),
+            Wireframe(_, f, s) => (s, f.into()),
+            Sky(f, s, atmosphere, _) => {
+                targets = mrt.background_targets(f);
+                (
+                    s,
+                    color_target(f, (!atmosphere).then_some(BlendMode::Premultiplied)),
+                )
+            }
+            Motion(_, s, _) => (
+                s,
+                if s == MsaaSamples::X4 {
+                    motion::MSAA_FORMAT
+                } else {
+                    motion::FORMAT
+                }
+                .into(),
+            ),
+            SurfaceReplay(_, s, output, _) => {
+                targets[..output.target_count()].fill(Some(reflectance::FORMAT.into()));
+                return (s, targets, output.target_count());
+            }
+            Outline(_, s, _) => (
+                s,
+                wgpu::ColorTargetState {
+                    blend: Some(wgpu::BlendState::PREMULTIPLIED_ALPHA_BLENDING),
+                    ..OUTLINE_FORMAT.into()
+                },
+            ),
+        };
+        targets[0] = Some(first);
+        if mrt.normal {
+            targets[1].get_or_insert(reflectance::FORMAT.into());
+        }
+        if mrt.velocity {
+            targets[mrt.count() - 1].get_or_insert(motion::FORMAT.into());
+        }
+        (samples, targets, mrt.count())
     }
 }

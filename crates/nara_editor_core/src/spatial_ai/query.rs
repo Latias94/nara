@@ -8,6 +8,11 @@ use nara_scene::{
     spatial::Transform,
 };
 
+mod contacts;
+mod raycast;
+use contacts::{segment_to_shape, shapes_overlap_depth};
+use raycast::raycast_colliders;
+
 /// A missing backend, unresolved geometry or unsupported query must be reported as unknown.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum SpatialQueryResult {
@@ -192,18 +197,6 @@ impl LocalSceneSpatialQuery {
         probe: CapsuleProbe3d,
         ignore: Option<EntityUuid>,
     ) -> CapsuleClearanceReport3d {
-        if !probe.is_valid() {
-            return CapsuleClearanceReport3d {
-                probe_center: probe.center,
-                clear: false,
-                clearance: f32::NEG_INFINITY,
-                clearance_deficit: f32::INFINITY,
-                blocking_entity: None,
-                contact_point: None,
-                contact_normal: None,
-                block_kind: Some(ClearanceBlockKind::SolidOverlap),
-            };
-        }
         let colliders = extract_scene_colliders(scene);
         self.check_capsule_against(&colliders, probe, ignore)
     }
@@ -224,32 +217,26 @@ impl LocalSceneSpatialQuery {
     ) -> CapsuleClearanceReport3d {
         let colliders = extract_scene_colliders(scene);
         let sample_count = steps.max(1);
-        let mut tightest_clear: Option<CapsuleClearanceReport3d> = None;
-        for step in 0..=sample_count {
+        let sample = |step: usize| {
             let t = step as f32 / sample_count as f32;
             let center = start_center.lerp(end_center, t);
-            let report = self.check_capsule_against(
+            self.check_capsule_against(
                 &colliders,
                 CapsuleProbe3d::new(center, half_height, radius),
                 ignore,
-            );
-            if !report.clear {
-                return report;
+            )
+        };
+        let mut tightest = sample(0);
+        for step in 1..=sample_count {
+            if !tightest.clear {
+                break;
             }
-            if tightest_clear.is_none_or(|best| report.clearance < best.clearance) {
-                tightest_clear = Some(report);
+            let report = sample(step);
+            if !report.clear || report.clearance < tightest.clearance {
+                tightest = report;
             }
         }
-        tightest_clear.unwrap_or(CapsuleClearanceReport3d {
-            probe_center: start_center,
-            clear: true,
-            clearance: f32::INFINITY,
-            clearance_deficit: 0.0,
-            blocking_entity: None,
-            contact_point: None,
-            contact_normal: None,
-            block_kind: None,
-        })
+        tightest
     }
 
     /// Casts a ray against all solid local `Collider3dSource` geometry in `scene`.
@@ -274,11 +261,22 @@ impl LocalSceneSpatialQuery {
         probe: CapsuleProbe3d,
         ignore: Option<EntityUuid>,
     ) -> CapsuleClearanceReport3d {
+        if !probe.is_valid() {
+            return CapsuleClearanceReport3d {
+                probe_center: probe.center,
+                clear: false,
+                clearance: f32::NEG_INFINITY,
+                clearance_deficit: f32::INFINITY,
+                blocking_entity: None,
+                contact_point: None,
+                contact_normal: None,
+                block_kind: Some(ClearanceBlockKind::SolidOverlap),
+            };
+        }
         let seg_a = probe.center - Vec3::Y * probe.half_height;
         let seg_b = probe.center + Vec3::Y * probe.half_height;
         let mut worst_clearance = f32::INFINITY;
-        let mut worst_block: Option<(EntityUuid, SurfaceContact, ClearanceBlockKind)> = None;
-        let mut closest_entity: Option<EntityUuid> = None;
+        let mut nearest = None;
 
         for collider in colliders {
             if Some(collider.entity) == ignore {
@@ -288,36 +286,23 @@ impl LocalSceneSpatialQuery {
             let clearance = contact.signed_distance - probe.radius;
             if clearance < worst_clearance {
                 worst_clearance = clearance;
-                closest_entity = Some(collider.entity);
-                if clearance < -self.overlap_tolerance {
-                    let kind = classify_clearance_block(contact.outward_normal);
-                    worst_block = Some((collider.entity, contact, kind));
-                }
+                nearest = Some((collider.entity, contact));
             }
         }
-
-        if let Some((entity, contact, block_kind)) = worst_block {
-            CapsuleClearanceReport3d {
-                probe_center: probe.center,
-                clear: false,
-                clearance: worst_clearance,
-                clearance_deficit: (-worst_clearance).max(0.0),
-                blocking_entity: Some(entity),
-                contact_point: Some(contact.closest_point),
-                contact_normal: Some(contact.outward_normal),
-                block_kind: Some(block_kind),
-            }
-        } else {
-            CapsuleClearanceReport3d {
-                probe_center: probe.center,
-                clear: true,
-                clearance: worst_clearance,
-                clearance_deficit: 0.0,
-                blocking_entity: closest_entity,
-                contact_point: None,
-                contact_normal: None,
-                block_kind: None,
-            }
+        let block = nearest.filter(|_| worst_clearance < -self.overlap_tolerance);
+        CapsuleClearanceReport3d {
+            probe_center: probe.center,
+            clear: block.is_none(),
+            clearance: worst_clearance,
+            clearance_deficit: if block.is_some() {
+                (-worst_clearance).max(0.0)
+            } else {
+                0.0
+            },
+            blocking_entity: nearest.map(|(id, _)| id),
+            contact_point: block.map(|(_, contact)| contact.closest_point),
+            contact_normal: block.map(|(_, contact)| contact.outward_normal),
+            block_kind: block.map(|(_, contact)| classify_clearance_block(contact.outward_normal)),
         }
     }
 }
@@ -331,10 +316,8 @@ impl SpatialQueryProvider for LocalSceneSpatialQuery {
         SceneGeometry::new(*self, placement).overlap(placement)
     }
 
-    fn reachability(&self, _: PlacementQuery<'_>) -> SpatialQueryResult {
-        SpatialQueryResult::Unknown {
-            reason: "no navigation mesh provider installed".into(),
-        }
+    fn reachability(&self, placement: PlacementQuery<'_>) -> SpatialQueryResult {
+        NoopSpatialQueryProvider.reachability(placement)
     }
 }
 
@@ -435,25 +418,26 @@ impl SpatialQueryProvider for SceneGeometry {
             Err(result) => return result,
         };
         let mut uncertain = false;
-        let mut deepest: Option<(EntityUuid, String, f32)> = None;
+        let mut deepest: Option<(&LocalCollider3d, f32)> = None;
         for other in &self.colliders {
             if other.entity == entity {
                 continue;
             }
             let depth = shapes_overlap_depth(&target.shape, &other.shape);
-            if depth > self.query.overlap_tolerance && (target.sheared || other.sheared) {
-                uncertain = true;
-                continue;
-            }
-            if depth > self.query.overlap_tolerance
-                && deepest.as_ref().is_none_or(|(_, _, best)| depth > *best)
-            {
-                deepest = Some((other.entity, other.name.clone(), depth));
+            if depth > self.query.overlap_tolerance {
+                if target.sheared || other.sheared {
+                    uncertain = true;
+                } else if deepest.is_none_or(|(_, best)| depth > best) {
+                    deepest = Some((other, depth));
+                }
             }
         }
-        if let Some((other_id, other_name, depth)) = deepest {
+        if let Some((other, depth)) = deepest {
             SpatialQueryResult::Conflict {
-                detail: format!("overlaps '{other_name}' ({other_id}) by {depth:.3}m"),
+                detail: format!(
+                    "overlaps '{}' ({}) by {depth:.3}m",
+                    other.name, other.entity
+                ),
             }
         } else if uncertain {
             SpatialQueryResult::Unknown {
@@ -489,50 +473,55 @@ enum LocalColliderShape3d {
         b: Vec3,
         radius: f32,
     },
-    Cylinder {
-        center: Vec3,
-        axes: [Vec3; 3],
-        half_height: f32,
-        radius: f32,
-    },
+    Cylinder(LocalCylinder3d),
+}
+
+#[derive(Debug, Clone, Copy)]
+struct LocalCylinder3d {
+    center: Vec3,
+    axes: [Vec3; 3],
+    half_height: f32,
+    radius: f32,
+}
+
+impl LocalCylinder3d {
+    fn half_extents(self) -> Vec3 {
+        Vec3::new(self.radius, self.half_height, self.radius)
+    }
+}
+
+fn project_axes(vector: Vec3, axes: [Vec3; 3]) -> Vec3 {
+    Vec3::new(
+        vector.dot(axes[0]),
+        vector.dot(axes[1]),
+        vector.dot(axes[2]),
+    )
 }
 
 impl LocalColliderShape3d {
     fn world_aabb(&self) -> Aabb3d {
-        match *self {
+        let (center, extent) = match *self {
             Self::Obb {
                 center,
                 axes,
                 half_extents,
-            } => {
-                let extent = axes[0].abs() * half_extents.x
-                    + axes[1].abs() * half_extents.y
-                    + axes[2].abs() * half_extents.z;
-                Aabb3d::from_center_half_extents(center, extent)
-                    .unwrap_or_else(|| Aabb3d::new(center, center).expect("finite center"))
-            }
-            Self::Sphere { center, radius } => {
-                Aabb3d::from_center_half_extents(center, Vec3::splat(radius))
-                    .unwrap_or_else(|| Aabb3d::new(center, center).expect("finite center"))
-            }
+            } => (center, box_extent(axes, half_extents)),
+            Self::Sphere { center, radius } => (center, Vec3::splat(radius)),
             Self::Capsule { a, b, radius } => {
                 let min = a.min(b) - Vec3::splat(radius);
                 let max = a.max(b) + Vec3::splat(radius);
-                Aabb3d::new(min, max).unwrap_or_else(|| Aabb3d::new(a, a).expect("finite endpoint"))
+                return Aabb3d::new(min, max)
+                    .unwrap_or_else(|| Aabb3d::new(a, a).expect("finite endpoint"));
             }
-            Self::Cylinder {
-                center,
-                axes,
-                half_height,
-                radius,
-            } => {
-                let extent =
-                    axes[0].abs() * radius + axes[1].abs() * half_height + axes[2].abs() * radius;
-                Aabb3d::from_center_half_extents(center, extent)
-                    .unwrap_or_else(|| Aabb3d::new(center, center).expect("finite center"))
-            }
-        }
+            Self::Cylinder(c) => (c.center, box_extent(c.axes, c.half_extents())),
+        };
+        Aabb3d::from_center_half_extents(center, extent)
+            .unwrap_or_else(|| Aabb3d::new(center, center).expect("finite center"))
     }
+}
+
+fn box_extent(axes: [Vec3; 3], half: Vec3) -> Vec3 {
+    axes[0].abs() * half.x + axes[1].abs() * half.y + axes[2].abs() * half.z
 }
 
 enum EntityColliderState {
@@ -581,26 +570,21 @@ fn snapshot_world_affines(
         })
         .map(|row| (row.entity, row.world_affine))
         .collect();
-    resolve_world_transforms_with_frames(scene, frames)
+    resolve_world_transforms(scene, frames)
 }
 
-fn resolve_world_transforms(scene: &SceneDocument) -> BTreeMap<EntityUuid, Option<Affine3A>> {
-    resolve_world_transforms_with_frames(scene, BTreeMap::new())
-}
-
-fn resolve_world_transforms_with_frames(
+fn resolve_world_transforms(
     scene: &SceneDocument,
     mut resolved: BTreeMap<EntityUuid, Option<Affine3A>>,
 ) -> BTreeMap<EntityUuid, Option<Affine3A>> {
     let by_id: BTreeMap<EntityUuid, &SceneEntity> =
         scene.entities.iter().map(|row| (row.id, row)).collect();
-    let max_depth = scene.entities.len();
+    let mut chain = Vec::new();
 
     for row in &scene.entities {
         if resolved.contains_key(&row.id) {
             continue;
         }
-        let mut chain = Vec::new();
         let mut cursor = Some(row.id);
         let mut base = Some(Affine3A::IDENTITY);
         while let Some(id) = cursor {
@@ -608,20 +592,17 @@ fn resolve_world_transforms_with_frames(
                 base = cached;
                 break;
             }
-            if chain.contains(&id) || chain.len() > max_depth {
-                base = None;
-                break;
-            }
             let Some(&entity_row) = by_id.get(&id) else {
                 base = None;
                 break;
             };
-            chain.push(id);
+            // A second visit before unwinding marks a cycle. All its descendants stay unresolved.
+            resolved.insert(id, None);
+            chain.push(entity_row);
             cursor = entity_row.parent;
         }
         let mut current = base;
-        for id in chain.into_iter().rev() {
-            let entity_row = by_id[&id];
+        for entity_row in chain.drain(..).rev() {
             current = current.and_then(|parent| {
                 let local = match entity_row.typed::<Transform>() {
                     Ok(Some(transform)) => transform,
@@ -631,21 +612,14 @@ fn resolve_world_transforms_with_frames(
                 let composed = parent * local.affine();
                 composed.is_finite().then_some(composed)
             });
-            resolved.insert(id, current);
+            resolved.insert(entity_row.id, current);
         }
     }
     resolved
 }
 
 fn extract_scene_colliders(scene: &SceneDocument) -> Vec<LocalCollider3d> {
-    let frames = resolve_world_transforms(scene);
-    extract_scene_colliders_with_frames(scene, &frames)
-}
-
-fn extract_scene_colliders_with_frames(
-    scene: &SceneDocument,
-    frames: &BTreeMap<EntityUuid, Option<Affine3A>>,
-) -> Vec<LocalCollider3d> {
+    let frames = resolve_world_transforms(scene, BTreeMap::new());
     scene
         .entities
         .iter()
@@ -696,28 +670,35 @@ fn build_entity_collider(row: &SceneEntity, frame: Option<Affine3A>) -> EntityCo
         && axes[1].dot(axes[2]).abs() < 1.0e-3;
 
     let shape = match source.shape.as_str() {
-        "cuboid" => {
-            if orthogonal {
-                LocalColliderShape3d::Obb {
-                    center,
-                    axes,
-                    half_extents: Vec3::new(
-                        source.half_extents.x * sx,
-                        source.half_extents.y * sy,
-                        source.half_extents.z * sz,
-                    ),
-                }
-            } else if let Some(aabb) =
-                Aabb3d::from_center_half_extents(Vec3::ZERO, source.half_extents)
-                    .and_then(|box_aabb| box_aabb.transformed(world))
-            {
-                LocalColliderShape3d::Obb {
-                    center: aabb.center(),
-                    axes: [Vec3::X, Vec3::Y, Vec3::Z],
-                    half_extents: aabb.half_extents(),
-                }
+        "cuboid" if orthogonal => LocalColliderShape3d::Obb {
+            center,
+            axes,
+            half_extents: source.half_extents * Vec3::new(sx, sy, sz),
+        },
+        "cylinder_y" if orthogonal => LocalColliderShape3d::Cylinder(LocalCylinder3d {
+            center,
+            axes,
+            half_height: source.half_height * sy,
+            radius: source.radius * sx.max(sz),
+        }),
+        "cuboid" | "cylinder_y" => {
+            let (kind, half) = if source.shape == "cuboid" {
+                ("cuboid", source.half_extents)
             } else {
-                return EntityColliderState::Invalid("non-finite cuboid collider bounds".into());
+                (
+                    "cylinder",
+                    Vec3::new(source.radius, source.half_height, source.radius),
+                )
+            };
+            let Some(aabb) = Aabb3d::from_center_half_extents(Vec3::ZERO, half)
+                .and_then(|bounds| bounds.transformed(world))
+            else {
+                return EntityColliderState::Invalid(format!("non-finite {kind} collider bounds"));
+            };
+            LocalColliderShape3d::Obb {
+                center: aabb.center(),
+                axes: [Vec3::X, Vec3::Y, Vec3::Z],
+                half_extents: aabb.half_extents(),
             }
         }
         "sphere" => LocalColliderShape3d::Sphere {
@@ -734,29 +715,6 @@ fn build_entity_collider(row: &SceneEntity, frame: Option<Affine3A>) -> EntityCo
                 a,
                 b,
                 radius: source.radius * sx.max(sz),
-            }
-        }
-        "cylinder_y" => {
-            if orthogonal {
-                LocalColliderShape3d::Cylinder {
-                    center,
-                    axes,
-                    half_height: source.half_height * sy,
-                    radius: source.radius * sx.max(sz),
-                }
-            } else if let Some(aabb) = Aabb3d::from_center_half_extents(
-                Vec3::ZERO,
-                Vec3::new(source.radius, source.half_height, source.radius),
-            )
-            .and_then(|box_aabb| box_aabb.transformed(world))
-            {
-                LocalColliderShape3d::Obb {
-                    center: aabb.center(),
-                    axes: [Vec3::X, Vec3::Y, Vec3::Z],
-                    half_extents: aabb.half_extents(),
-                }
-            } else {
-                return EntityColliderState::Invalid("non-finite cylinder collider bounds".into());
             }
         }
         "convex_hull" | "trimesh" => {
@@ -788,703 +746,4 @@ fn build_entity_collider(row: &SceneEntity, frame: Option<Affine3A>) -> EntityCo
         name: row.name.clone(),
         shape,
     })
-}
-
-fn point_to_shape(point: Vec3, shape: &LocalColliderShape3d) -> SurfaceContact {
-    match *shape {
-        LocalColliderShape3d::Obb {
-            center,
-            axes,
-            half_extents,
-        } => {
-            let rel = point - center;
-            let local = Vec3::new(rel.dot(axes[0]), rel.dot(axes[1]), rel.dot(axes[2]));
-            let clamped = local.clamp(-half_extents, half_extents);
-            let closest_world =
-                center + axes[0] * clamped.x + axes[1] * clamped.y + axes[2] * clamped.z;
-            let diff = point - closest_world;
-            let dist_sq = diff.length_squared();
-            if dist_sq > 1.0e-12 {
-                let dist = dist_sq.sqrt();
-                SurfaceContact {
-                    signed_distance: dist,
-                    closest_point: closest_world,
-                    outward_normal: diff / dist,
-                }
-            } else {
-                // Inside or on the surface: push out along the shallowest face normal.
-                let margins = [
-                    half_extents.x - local.x.abs(),
-                    half_extents.y - local.y.abs(),
-                    half_extents.z - local.z.abs(),
-                ];
-                let mut best_axis = 0;
-                if margins[1] < margins[best_axis] {
-                    best_axis = 1;
-                }
-                if margins[2] < margins[best_axis] {
-                    best_axis = 2;
-                }
-                let sign = if local[best_axis] >= 0.0 { 1.0 } else { -1.0 };
-                let normal = axes[best_axis] * sign;
-                let depth = margins[best_axis].max(0.0);
-                SurfaceContact {
-                    signed_distance: -depth,
-                    closest_point: point + normal * depth,
-                    outward_normal: normal,
-                }
-            }
-        }
-        LocalColliderShape3d::Sphere { center, radius } => {
-            let diff = point - center;
-            let dist = diff.length();
-            let normal = if dist > 1.0e-6 { diff / dist } else { Vec3::Y };
-            SurfaceContact {
-                signed_distance: dist - radius,
-                closest_point: center + normal * radius,
-                outward_normal: normal,
-            }
-        }
-        LocalColliderShape3d::Capsule { a, b, radius } => {
-            let closest_axis = closest_point_on_segment(point, a, b);
-            let diff = point - closest_axis;
-            let dist = diff.length();
-            let normal = if dist > 1.0e-6 { diff / dist } else { Vec3::Y };
-            SurfaceContact {
-                signed_distance: dist - radius,
-                closest_point: closest_axis + normal * radius,
-                outward_normal: normal,
-            }
-        }
-        LocalColliderShape3d::Cylinder {
-            center,
-            axes,
-            half_height,
-            radius,
-        } => {
-            let rel = point - center;
-            let x = rel.dot(axes[0]);
-            let y = rel.dot(axes[1]);
-            let z = rel.dot(axes[2]);
-            let radial = (x * x + z * z).sqrt();
-            let dr = radial - radius;
-            let dy = y.abs() - half_height;
-            let clamped_y = y.clamp(-half_height, half_height);
-            let radial_dir = if radial > 1.0e-6 {
-                (axes[0] * x + axes[2] * z) / radial
-            } else {
-                axes[0]
-            };
-            if dr > 0.0 || dy > 0.0 {
-                let clamped_r = radial.min(radius);
-                let closest_world = center + radial_dir * clamped_r + axes[1] * clamped_y;
-                let diff = point - closest_world;
-                let dist = diff.length();
-                let normal = if dist > 1.0e-6 {
-                    diff / dist
-                } else if dy >= dr {
-                    axes[1] * if y >= 0.0 { 1.0 } else { -1.0 }
-                } else {
-                    radial_dir
-                };
-                SurfaceContact {
-                    signed_distance: dist,
-                    closest_point: closest_world,
-                    outward_normal: normal,
-                }
-            } else if dr > dy {
-                // Closer to side wall than cap.
-                let depth = -dr;
-                SurfaceContact {
-                    signed_distance: dr,
-                    closest_point: point + radial_dir * depth,
-                    outward_normal: radial_dir,
-                }
-            } else {
-                let sign = if y >= 0.0 { 1.0 } else { -1.0 };
-                let normal = axes[1] * sign;
-                let depth = -dy;
-                SurfaceContact {
-                    signed_distance: dy,
-                    closest_point: point + normal * depth,
-                    outward_normal: normal,
-                }
-            }
-        }
-    }
-}
-
-fn closest_point_on_segment(point: Vec3, a: Vec3, b: Vec3) -> Vec3 {
-    let ab = b - a;
-    let len_sq = ab.length_squared();
-    if len_sq <= 1.0e-12 {
-        return a;
-    }
-    let t = ((point - a).dot(ab) / len_sq).clamp(0.0, 1.0);
-    a + ab * t
-}
-
-fn closest_points_between_segments(a0: Vec3, a1: Vec3, b0: Vec3, b1: Vec3) -> (Vec3, Vec3) {
-    let d1 = a1 - a0;
-    let d2 = b1 - b0;
-    let r = a0 - b0;
-    let a = d1.dot(d1);
-    let e = d2.dot(d2);
-    let f = d2.dot(r);
-    let (s, t) = if a <= 1.0e-12 && e <= 1.0e-12 {
-        (0.0, 0.0)
-    } else if a <= 1.0e-12 {
-        (0.0, (f / e).clamp(0.0, 1.0))
-    } else {
-        let c = d1.dot(r);
-        if e <= 1.0e-12 {
-            ((-c / a).clamp(0.0, 1.0), 0.0)
-        } else {
-            let b = d1.dot(d2);
-            let denom = a * e - b * b;
-            let mut s = if denom != 0.0 {
-                ((b * f - c * e) / denom).clamp(0.0, 1.0)
-            } else {
-                0.0
-            };
-            let mut t = (b * s + f) / e;
-            if t < 0.0 {
-                t = 0.0;
-                s = (-c / a).clamp(0.0, 1.0);
-            } else if t > 1.0 {
-                t = 1.0;
-                s = ((b - c) / a).clamp(0.0, 1.0);
-            }
-            (s, t)
-        }
-    };
-    (a0 + d1 * s, b0 + d2 * t)
-}
-
-fn segment_to_shape(
-    seg_a: Vec3,
-    seg_b: Vec3,
-    shape: &LocalColliderShape3d,
-) -> (Vec3, SurfaceContact) {
-    if (seg_b - seg_a).length_squared() <= 1.0e-12 {
-        return (seg_a, point_to_shape(seg_a, shape));
-    }
-    match *shape {
-        LocalColliderShape3d::Sphere { center, .. } => {
-            let pt = closest_point_on_segment(center, seg_a, seg_b);
-            (pt, point_to_shape(pt, shape))
-        }
-        LocalColliderShape3d::Capsule { a, b, radius } => {
-            let (p_seg, p_other) = closest_points_between_segments(seg_a, seg_b, a, b);
-            let diff = p_seg - p_other;
-            let dist = diff.length();
-            let normal = if dist > 1.0e-6 { diff / dist } else { Vec3::Y };
-            (
-                p_seg,
-                SurfaceContact {
-                    signed_distance: dist - radius,
-                    closest_point: p_other + normal * radius,
-                    outward_normal: normal,
-                },
-            )
-        }
-        LocalColliderShape3d::Obb {
-            center,
-            axes,
-            half_extents,
-        } => {
-            let eval = |t: f32| {
-                let pt = seg_a.lerp(seg_b, t);
-                (pt, point_to_shape(pt, shape))
-            };
-            let mut best = eval(0.0);
-            let mut consider = |t: f32| {
-                let cand = eval(t.clamp(0.0, 1.0));
-                if cand.1.signed_distance < best.1.signed_distance {
-                    best = cand;
-                }
-            };
-            consider(1.0);
-            consider(0.5);
-
-            // Check exact local-slab plane crossings and interior overlap interval.
-            let rel_a = seg_a - center;
-            let rel_b = seg_b - center;
-            let la = Vec3::new(rel_a.dot(axes[0]), rel_a.dot(axes[1]), rel_a.dot(axes[2]));
-            let lb = Vec3::new(rel_b.dot(axes[0]), rel_b.dot(axes[1]), rel_b.dot(axes[2]));
-            let ld = lb - la;
-            let mut t_enter = 0.0_f32;
-            let mut t_exit = 1.0_f32;
-            for axis in 0..3 {
-                let h = half_extents[axis];
-                if ld[axis].abs() > 1.0e-8 {
-                    let t0 = (-h - la[axis]) / ld[axis];
-                    let t1 = (h - la[axis]) / ld[axis];
-                    consider(t0);
-                    consider(t1);
-                    t_enter = t_enter.max(t0.min(t1));
-                    t_exit = t_exit.min(t0.max(t1));
-                } else if !(-h..=h).contains(&la[axis]) {
-                    t_enter = 2.0;
-                    t_exit = -1.0;
-                }
-            }
-            if t_enter <= t_exit {
-                consider(t_enter);
-                consider(t_exit);
-                consider(0.5 * (t_enter + t_exit));
-            }
-
-            // Preserve midpoint-first ties for the box slab candidates.
-            let [fc, fd, mid] = golden_section(eval);
-            closest_contact(best, [mid, fc, fd])
-        }
-        LocalColliderShape3d::Cylinder { .. } => {
-            let eval = |t: f32| {
-                let pt = seg_a.lerp(seg_b, t);
-                (pt, point_to_shape(pt, shape))
-            };
-            closest_contact(
-                eval(0.0),
-                [eval(1.0)].into_iter().chain(golden_section(eval)),
-            )
-        }
-    }
-}
-
-type SegmentContact = (Vec3, SurfaceContact);
-
-fn closest_contact(
-    mut best: SegmentContact,
-    candidates: impl IntoIterator<Item = SegmentContact>,
-) -> SegmentContact {
-    for candidate in candidates {
-        if candidate.1.signed_distance < best.1.signed_distance {
-            best = candidate;
-        }
-    }
-    best
-}
-
-/// Return both interior samples and the midpoint so each shape keeps its tie order.
-fn golden_section(eval: impl Fn(f32) -> SegmentContact) -> [SegmentContact; 3] {
-    const INV_PHI: f32 = 0.618_033_95;
-    let mut lo = 0.0_f32;
-    let mut hi = 1.0_f32;
-    let mut c = hi - INV_PHI * (hi - lo);
-    let mut d = lo + INV_PHI * (hi - lo);
-    let mut fc = eval(c);
-    let mut fd = eval(d);
-    for _ in 0..32 {
-        if fc.1.signed_distance <= fd.1.signed_distance {
-            hi = d;
-            d = c;
-            fd = fc;
-            c = hi - INV_PHI * (hi - lo);
-            fc = eval(c);
-        } else {
-            lo = c;
-            c = d;
-            fc = fd;
-            d = lo + INV_PHI * (hi - lo);
-            fd = eval(d);
-        }
-    }
-    [fc, fd, eval(0.5 * (lo + hi))]
-}
-
-fn shapes_overlap_depth(a: &LocalColliderShape3d, b: &LocalColliderShape3d) -> f32 {
-    match (*a, *b) {
-        (
-            LocalColliderShape3d::Sphere {
-                center: ca,
-                radius: ra,
-            },
-            LocalColliderShape3d::Sphere {
-                center: cb,
-                radius: rb,
-            },
-        ) => (ra + rb) - (ca - cb).length(),
-        (LocalColliderShape3d::Sphere { center, radius }, other) => {
-            radius - point_to_shape(center, &other).signed_distance
-        }
-        (other, LocalColliderShape3d::Sphere { center, radius }) => {
-            radius - point_to_shape(center, &other).signed_distance
-        }
-        (
-            LocalColliderShape3d::Capsule {
-                a: a0,
-                b: a1,
-                radius,
-            },
-            other,
-        ) => radius - segment_to_shape(a0, a1, &other).1.signed_distance,
-        (
-            other,
-            LocalColliderShape3d::Capsule {
-                a: b0,
-                b: b1,
-                radius,
-            },
-        ) => radius - segment_to_shape(b0, b1, &other).1.signed_distance,
-        (
-            LocalColliderShape3d::Obb {
-                center: ca,
-                axes: axes_a,
-                half_extents: ha,
-            },
-            LocalColliderShape3d::Obb {
-                center: cb,
-                axes: axes_b,
-                half_extents: hb,
-            },
-        ) => obb_obb_overlap_depth(ca, axes_a, ha, cb, axes_b, hb),
-        (
-            LocalColliderShape3d::Cylinder {
-                center,
-                axes,
-                half_height,
-                radius,
-            },
-            other,
-        )
-        | (
-            other,
-            LocalColliderShape3d::Cylinder {
-                center,
-                axes,
-                half_height,
-                radius,
-            },
-        ) => {
-            // Exact bounding OBB SAT fallback for cylinder-OBB pairs and conservative broadphase
-            // for cylinder-cylinder pairs (with exact narrowphase for parallel-axis cylinders).
-            let cyl_extents = Vec3::new(radius, half_height, radius);
-            match other {
-                LocalColliderShape3d::Obb {
-                    center: cb,
-                    axes: axes_b,
-                    half_extents: hb,
-                } => obb_obb_overlap_depth(center, axes, cyl_extents, cb, axes_b, hb),
-                LocalColliderShape3d::Cylinder {
-                    center: cb,
-                    axes: axes_b,
-                    half_height: h2,
-                    radius: r2,
-                } => cylinder_cylinder_overlap_depth(
-                    LocalCylinder3d {
-                        center,
-                        axes,
-                        half_height,
-                        radius,
-                    },
-                    LocalCylinder3d {
-                        center: cb,
-                        axes: axes_b,
-                        half_height: h2,
-                        radius: r2,
-                    },
-                ),
-                _ => 0.0,
-            }
-        }
-    }
-}
-
-#[derive(Clone, Copy)]
-struct LocalCylinder3d {
-    center: Vec3,
-    axes: [Vec3; 3],
-    half_height: f32,
-    radius: f32,
-}
-
-fn cylinder_cylinder_overlap_depth(a: LocalCylinder3d, b: LocalCylinder3d) -> f32 {
-    let obb_depth = obb_obb_overlap_depth(
-        a.center,
-        a.axes,
-        Vec3::new(a.radius, a.half_height, a.radius),
-        b.center,
-        b.axes,
-        Vec3::new(b.radius, b.half_height, b.radius),
-    );
-    if obb_depth <= 0.0 {
-        return obb_depth;
-    }
-
-    let axis_a = a.axes[1];
-    let axis_b = b.axes[1];
-    let dot = axis_a.dot(axis_b);
-    if dot.abs() >= 0.9999 {
-        let aligned_b = if dot >= 0.0 { axis_b } else { -axis_b };
-        let axis = (axis_a + aligned_b).try_normalize().unwrap_or(axis_a);
-        let delta = b.center - a.center;
-        let axial_offset = delta.dot(axis);
-        let axial_overlap = (a.half_height + b.half_height) - axial_offset.abs();
-        let radial_dist = (delta - axis * axial_offset).length();
-        let radial_overlap = (a.radius + b.radius) - radial_dist;
-        return if axial_overlap <= 0.0 && radial_overlap <= 0.0 {
-            -(-axial_overlap).hypot(-radial_overlap)
-        } else {
-            axial_overlap.min(radial_overlap)
-        };
-    }
-
-    obb_depth
-}
-
-fn obb_obb_overlap_depth(
-    ca: Vec3,
-    axes_a: [Vec3; 3],
-    ha: Vec3,
-    cb: Vec3,
-    axes_b: [Vec3; 3],
-    hb: Vec3,
-) -> f32 {
-    let delta = cb - ca;
-    let mut min_overlap = f32::INFINITY;
-    let mut test_axis = |axis: Vec3| -> bool {
-        let len_sq = axis.length_squared();
-        if len_sq < 1.0e-10 {
-            return true;
-        }
-        let n = axis / len_sq.sqrt();
-        let proj_a = ha.x * axes_a[0].dot(n).abs()
-            + ha.y * axes_a[1].dot(n).abs()
-            + ha.z * axes_a[2].dot(n).abs();
-        let proj_b = hb.x * axes_b[0].dot(n).abs()
-            + hb.y * axes_b[1].dot(n).abs()
-            + hb.z * axes_b[2].dot(n).abs();
-        let dist = delta.dot(n).abs();
-        let overlap = (proj_a + proj_b) - dist;
-        if overlap < min_overlap {
-            min_overlap = overlap;
-        }
-        overlap > 0.0
-    };
-
-    for axis in axes_a {
-        if !test_axis(axis) {
-            return min_overlap;
-        }
-    }
-    for axis in axes_b {
-        if !test_axis(axis) {
-            return min_overlap;
-        }
-    }
-    for a in axes_a {
-        for b in axes_b {
-            if !test_axis(a.cross(b)) {
-                return min_overlap;
-            }
-        }
-    }
-    min_overlap
-}
-
-fn raycast_colliders(
-    colliders: &[LocalCollider3d],
-    ray: Ray3d,
-    max_distance: f32,
-    ignore: Option<EntityUuid>,
-) -> Option<LocalRaycastHit3d> {
-    let mut best: Option<LocalRaycastHit3d> = None;
-    for collider in colliders {
-        if Some(collider.entity) == ignore {
-            continue;
-        }
-        let limit = best.map_or(max_distance, |hit| hit.distance);
-        if let Some((distance, point, normal)) = ray_vs_shape(ray, limit, &collider.shape) {
-            best = Some(LocalRaycastHit3d {
-                entity: collider.entity,
-                distance,
-                point,
-                normal,
-            });
-        }
-    }
-    best
-}
-
-fn ray_vs_shape(
-    ray: Ray3d,
-    max_distance: f32,
-    shape: &LocalColliderShape3d,
-) -> Option<(f32, Vec3, Vec3)> {
-    match *shape {
-        LocalColliderShape3d::Obb {
-            center,
-            axes,
-            half_extents,
-        } => {
-            let rel = ray.origin() - center;
-            let lo = Vec3::new(rel.dot(axes[0]), rel.dot(axes[1]), rel.dot(axes[2]));
-            let ld = Vec3::new(
-                ray.direction().dot(axes[0]),
-                ray.direction().dot(axes[1]),
-                ray.direction().dot(axes[2]),
-            );
-            let mut t_near = 0.0_f32;
-            let mut t_far = max_distance;
-            let mut hit_normal = -ray.direction();
-            for axis in 0..3 {
-                let h = half_extents[axis];
-                if ld[axis].abs() <= 1.0e-8 {
-                    if !(-h..=h).contains(&lo[axis]) {
-                        return None;
-                    }
-                } else {
-                    let inv = 1.0 / ld[axis];
-                    let mut t1 = (-h - lo[axis]) * inv;
-                    let mut t2 = (h - lo[axis]) * inv;
-                    let mut normal = -axes[axis];
-                    if t1 > t2 {
-                        std::mem::swap(&mut t1, &mut t2);
-                        normal = axes[axis];
-                    }
-                    if t1 > t_near {
-                        t_near = t1;
-                        hit_normal = normal;
-                    }
-                    t_far = t_far.min(t2);
-                    if t_near > t_far {
-                        return None;
-                    }
-                }
-            }
-            if t_near > max_distance {
-                return None;
-            }
-            Some((t_near, ray.point_at(t_near), hit_normal))
-        }
-        LocalColliderShape3d::Sphere { center, radius } => {
-            let oc = ray.origin() - center;
-            let b = oc.dot(ray.direction());
-            let c = oc.dot(oc) - radius * radius;
-            let disc = b * b - c;
-            if disc < 0.0 {
-                return None;
-            }
-            let sqrt_d = disc.sqrt();
-            let t = if -b - sqrt_d >= 0.0 {
-                -b - sqrt_d
-            } else if -b + sqrt_d >= 0.0 {
-                0.0
-            } else {
-                return None;
-            };
-            if t > max_distance {
-                return None;
-            }
-            let pt = ray.point_at(t);
-            let normal = (pt - center).try_normalize().unwrap_or(-ray.direction());
-            Some((t, pt, normal))
-        }
-        LocalColliderShape3d::Capsule { a, b, radius } => {
-            let ab = b - a;
-            let len_sq = ab.length_squared();
-            if len_sq <= 1.0e-10 {
-                return ray_vs_shape(
-                    ray,
-                    max_distance,
-                    &LocalColliderShape3d::Sphere { center: a, radius },
-                );
-            }
-            let axis = ab / len_sq.sqrt();
-            let height = len_sq.sqrt();
-            let mut best: Option<(f32, Vec3, Vec3)> = None;
-
-            // Infinite cylinder body clamped to [0, height].
-            let d_perp = ray.direction() - axis * ray.direction().dot(axis);
-            let oa = ray.origin() - a;
-            let oa_perp = oa - axis * oa.dot(axis);
-            let qa = d_perp.dot(d_perp);
-            let qb = 2.0 * oa_perp.dot(d_perp);
-            let qc = oa_perp.dot(oa_perp) - radius * radius;
-            if qa > 1.0e-10 {
-                let disc = qb * qb - 4.0 * qa * qc;
-                if disc >= 0.0 {
-                    let t = (-qb - disc.sqrt()) / (2.0 * qa);
-                    if (0.0..=max_distance).contains(&t) {
-                        let pt = ray.point_at(t);
-                        let proj = (pt - a).dot(axis);
-                        if (0.0..=height).contains(&proj) {
-                            let normal = (pt - (a + axis * proj))
-                                .try_normalize()
-                                .unwrap_or(-ray.direction());
-                            best = Some((t, pt, normal));
-                        }
-                    }
-                }
-            }
-            // End hemispheres.
-            for end in [a, b] {
-                let limit = best.map_or(max_distance, |hit| hit.0);
-                if let Some(hit) = ray_vs_shape(
-                    ray,
-                    limit,
-                    &LocalColliderShape3d::Sphere {
-                        center: end,
-                        radius,
-                    },
-                ) {
-                    best = Some(hit);
-                }
-            }
-            best
-        }
-        LocalColliderShape3d::Cylinder {
-            center,
-            axes,
-            half_height,
-            radius,
-        } => {
-            let rel = ray.origin() - center;
-            let lo = Vec3::new(rel.dot(axes[0]), rel.dot(axes[1]), rel.dot(axes[2]));
-            let ld = Vec3::new(
-                ray.direction().dot(axes[0]),
-                ray.direction().dot(axes[1]),
-                ray.direction().dot(axes[2]),
-            );
-            let mut best: Option<(f32, Vec3, Vec3)> = None;
-            // Side wall.
-            let qa = ld.x * ld.x + ld.z * ld.z;
-            let qb = 2.0 * (lo.x * ld.x + lo.z * ld.z);
-            let qc = lo.x * lo.x + lo.z * lo.z - radius * radius;
-            if qa > 1.0e-10 {
-                let disc = qb * qb - 4.0 * qa * qc;
-                if disc >= 0.0 {
-                    let t = (-qb - disc.sqrt()) / (2.0 * qa);
-                    if (0.0..=max_distance).contains(&t) {
-                        let y = lo.y + ld.y * t;
-                        if y.abs() <= half_height {
-                            let lx = lo.x + ld.x * t;
-                            let lz = lo.z + ld.z * t;
-                            let normal = (axes[0] * lx + axes[2] * lz)
-                                .try_normalize()
-                                .unwrap_or(-ray.direction());
-                            best = Some((t, ray.point_at(t), normal));
-                        }
-                    }
-                }
-            }
-            // Top & bottom caps.
-            if ld.y.abs() > 1.0e-8 {
-                for sign in [-1.0_f32, 1.0] {
-                    let cap_y = sign * half_height;
-                    let t = (cap_y - lo.y) / ld.y;
-                    let limit = best.map_or(max_distance, |hit| hit.0);
-                    if (0.0..=limit).contains(&t) {
-                        let lx = lo.x + ld.x * t;
-                        let lz = lo.z + ld.z * t;
-                        if lx * lx + lz * lz <= radius * radius {
-                            best = Some((t, ray.point_at(t), axes[1] * sign));
-                        }
-                    }
-                }
-            }
-            best
-        }
-    }
 }
