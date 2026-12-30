@@ -2104,10 +2104,10 @@ fn tilemap_fixed_intent_overrides_both_empty_and_solid_visual_ids_before_hydrati
 #[test]
 fn tileset_slot_changes_replace_native_colliders_on_the_next_fixed_step() {
     use nara_asset::{
-        AssetServer, Assets,
+        AssetServer, AssetStore, Assets,
         tilemap::{HydratedSource, TileDefinition, TileSetAsset, TilemapMutationLog},
     };
-    use nara_ecs::DetectChanges;
+    use nara_ecs::{DetectChanges, bevy_ecs::system::SystemState};
     use nara_physics2d::TilemapColliders2d;
     use nara_scene::components::TilemapSource;
 
@@ -2125,6 +2125,7 @@ fn tileset_slot_changes_replace_native_colliders_on_the_next_fixed_step() {
             .unwrap();
         let tick = source.last_changed();
         let log = TilemapMutationLog::new(source.tile_size);
+        let mut store = SystemState::<AssetStore<TileSetAsset>>::new(app.world_mut().unwrap());
         for (solid, one_way) in [
             (true, false),
             (true, true),
@@ -2133,18 +2134,24 @@ fn tileset_slot_changes_replace_native_colliders_on_the_next_fixed_step() {
             (true, false),
         ] {
             let world = app.world_mut().unwrap();
-            let mut assets = world.resource_mut::<Assets<TileSetAsset>>();
             let tile = TileDefinition {
                 solid,
                 one_way,
                 ..Default::default()
             };
-            assets
+            // Publish the changed slot so TaskUpdate cannot reload the original
+            // cooked product over an unversioned edit before the fixed tick.
+            store
+                .get_mut(world)
+                .unwrap()
                 .get_mut(handle)
+                .unwrap()
                 .unwrap()
                 .tiles
                 .copy_from_slice(&[tile, TileDefinition::default()]);
-            let revision = assets.slot_revision(handle);
+            let revision = world
+                .resource::<Assets<TileSetAsset>>()
+                .slot_revision(handle);
             if hydrated {
                 // The renderer publishes this shared log and source stamp together.
                 log.record((0, 0), tile);
@@ -2155,6 +2162,12 @@ fn tileset_slot_changes_replace_native_colliders_on_the_next_fixed_step() {
             }
             step(&mut app, 1);
             let world = app.world();
+            assert_eq!(
+                world
+                    .resource::<Assets<TileSetAsset>>()
+                    .slot_revision(handle),
+                revision
+            );
             let children = world.get::<TilemapColliders2d>(entity).unwrap().entities();
             assert_eq!(children.len(), usize::from(solid || one_way));
             if let Some(&id) = children.first() {

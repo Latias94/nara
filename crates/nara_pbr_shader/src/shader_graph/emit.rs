@@ -43,9 +43,13 @@ impl Helpers {
                 r#"
 fn {name}(v: {t}, fallback: {t}) -> {t} {{
     let len2 = dot(v, v);
-    return select(fallback, v * inverseSqrt(max(len2, 1e-12)), len2 > 1e-12);
+    if (len2 > {threshold} && bitcast<u32>(len2) < 0x7f800000u) {{
+        return v / sqrt(len2);
+    }}
+    return fallback;
 }}
-"#
+"#,
+                threshold = float(super::constants::NORMALIZE_MIN_LEN_SQ)
             )
         });
         name

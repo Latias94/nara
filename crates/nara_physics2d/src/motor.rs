@@ -5,6 +5,7 @@ use nara_ecs::{
     Component, Entity, Has, Local, Query, Res, ResMut, With,
     bevy_ecs::{self, entity::EntityHashMap, query::QueryData},
 };
+use nara_physics::PoseSource;
 use nara_scene::{
     EntityIdentity, EntityOrderKey,
     components::RigidBody3d,
@@ -186,7 +187,7 @@ pub(super) fn drive_characters(
             warnings.report(entity, "character", PhysicsError2d::InvalidCharacterBody);
             continue;
         };
-        if input.teleported {
+        if PoseSource::resolve(input.teleported, true, false) != PoseSource::Motor {
             continue;
         }
         let before = *input.transform;
@@ -358,25 +359,23 @@ fn adjust_posture(
         } => (*half_height, *radius),
         _ => return Err(PhysicsError2d::InvalidCharacterPosture),
     };
-    let next = posture
-        .next_height(2.0 * (half + radius), 2.0 * radius, seconds)
+    let step = posture
+        .adjustment(half, radius, seconds)
         .ok_or(PhysicsError2d::InvalidCharacterPosture)?;
-    // Subtract the cap radius before comparing. A requested full height may not
-    // survive conversion to a capsule and back, even when its shape is unchanged.
-    let next_half = next * 0.5 - radius;
-    if next_half == half {
-        posture.stand_blocked = false;
-        return Ok(());
-    }
-    if next_half > half {
-        let travel = up * (2.0 * (posture.standing_height * 0.5 - radius - half));
+    let next_half = step.next_half;
+    if step.clearance > 0.0 {
+        let travel = up * step.clearance;
         let blocked = !physics.has_body(entity)
             || physics
                 .posture_blocked_collider(collider, origin, travel, config, filter, input.pass)?;
-        posture.stand_blocked = blocked;
         if blocked {
+            posture.commit_adjustment(step, true);
             return Ok(());
         }
+    }
+    if next_half == half {
+        posture.commit_adjustment(step, false);
+        return Ok(());
     }
     let mut resized = collider.clone();
     match &mut resized {
@@ -406,7 +405,7 @@ fn adjust_posture(
     physics.set_posture_residual(entity, residual);
     // A height edit must not become a kinematic velocity or launch nearby bodies.
     physics.set_character_pose_immediate(entity, new_base)?;
-    posture.stand_blocked = false;
+    posture.commit_adjustment(step, false);
     *base = new_base;
     input.transform.set_xy(base.translation);
     Ok(())

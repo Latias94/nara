@@ -276,8 +276,13 @@ fn constant_domains_are_checked_per_lane_in_topological_order() {
             InvalidDomain(ShaderNodeId(1)),
         ),
         (
-            vec![ConstVec3(Vec3::X), Cross(p(0), p(0)), Normalize(p(1))],
-            InvalidDomain(ShaderNodeId(2)),
+            vec![
+                ConstVec3(Vec3::X),
+                Cross(p(0), p(0)),
+                Normalize(p(1)),
+                Div(p(0), p(2)),
+            ],
+            InvalidDomain(ShaderNodeId(3)),
         ),
         (
             vec![
@@ -344,7 +349,8 @@ fn webgpu_core_dynamic_domains_and_opposite_normal_fallback() {
     let text = dynamic_math().emit_wesl().unwrap();
     assert!(text.contains("select(n1, vec3<f32>(1.0), n1 == vec3<f32>(0.0))"));
     assert!(text.contains("pow(base, y)") && text.contains("trunc(y) == y"));
-    assert!(text.contains("inverseSqrt(max(len2, 1e-12))"));
+    assert!(text.contains("len2 > bitcast<f32>(0x2b8cbcccu) && bitcast<u32>(len2) < 0x7f800000u"));
+    assert!(text.contains("return v / sqrt(len2);") && text.contains("return fallback;"));
     assert!(text.contains("graph_normalize3(mix(input.geometric_normal, input.world_normal, n6), input.geometric_normal)"));
     assert!(text.contains("view.eye.w != 0.0), -view.forward.xyz)"));
     #[cfg(feature = "shader-reflect")]
@@ -521,4 +527,29 @@ fn stage_sinks_never_provide_value_ports() {
     }
     assert!(Uv.provides_output(0));
     assert!(!Uv.provides_output(1));
+}
+
+#[test]
+fn normalize_fallback_controls_constant_divisors() {
+    for x in [0., 1e-7, 1e-6, 2e-6, f32::MAX] {
+        let g = graph([
+            ConstVec3(Vec3::X * x),
+            Normalize(p(0)),
+            swizzle(1, "x"),
+            ConstVec3(Vec3::ONE),
+            Div(p(3), p(2)),
+            VertexDisplaceOutput { world_offset: p(4) },
+        ]);
+        if x == 2e-6 {
+            let source = g.emit_wesl().unwrap();
+            assert!(source.contains("0x7f800000u"));
+            #[cfg(feature = "shader-reflect")]
+            compile(&source);
+        } else {
+            assert_eq!(
+                g.validate(),
+                Err(ShaderGraphError::InvalidDomain(ShaderNodeId(4)))
+            );
+        }
+    }
 }

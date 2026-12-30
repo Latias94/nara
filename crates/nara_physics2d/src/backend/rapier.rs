@@ -1231,7 +1231,13 @@ impl RapierWorld2d {
         let prior_body = prior.map(|entry| &self.native.bodies[entry.handle]);
         let motor = prior
             .and_then(|entry| entry.pose.character_target.as_ref())
-            .filter(|target| !input.teleport && same_planar_pose(local, &target.written));
+            .filter(|target| {
+                nara_physics::PoseSource::resolve(
+                    input.teleport,
+                    same_planar_pose(local, &target.written),
+                    false,
+                ) == nara_physics::PoseSource::Motor
+            });
         let edited_input = motor.map_or(local, |motor| &motor.before);
         let edited = prior.is_some_and(|entry| !same_planar_pose(edited_input, &entry.accepted));
         let mode = input.interpolation.copied().unwrap_or(default_mode);

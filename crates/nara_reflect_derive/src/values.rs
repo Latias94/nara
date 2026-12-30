@@ -841,6 +841,30 @@ fn postcard_impl(
     types: &[&Type],
     support: &TokenStream2,
 ) -> TokenStream2 {
+    let mut reserved = BTreeSet::from([name.unraw().to_string()]);
+    let mut pending = vec![quote!(#(#types)*)];
+    while let Some(tokens) = pending.pop() {
+        for token in tokens {
+            match token {
+                proc_macro2::TokenTree::Ident(id) => {
+                    reserved.insert(id.unraw().to_string());
+                }
+                proc_macro2::TokenTree::Group(group) => pending.push(group.stream()),
+                _ => {}
+            }
+        }
+    }
+    let fresh = |base: &str| {
+        let mut candidate = base.to_owned();
+        while reserved.contains(&candidate) {
+            candidate.push('_');
+        }
+        Ident::new(&candidate, Span::mixed_site())
+    };
+    let visitor = fresh("__NaraReadValue");
+    let seq = fresh("__NaraSeqAccess");
+    let serializer_ty = fresh("__NaraSerializer");
+    let deserializer_ty = fresh("__NaraDeserializer");
     let max_len = usize::from(tagged)
         + cases
             .iter()
@@ -934,25 +958,25 @@ fn postcard_impl(
             impl #support::PostcardField for #name {
                 const HAS_REFERENCES: bool = false #(|| <#types as #support::PostcardField>::HAS_REFERENCES)*;
 
-                fn write<S: #support::postcard_serde::Serializer>(&self, serializer: S, _depth: usize, _budget: &mut #support::PostcardElementBudget) -> ::core::result::Result<S::Ok, S::Error> {
+                fn write<#serializer_ty: #support::postcard_serde::Serializer>(&self, serializer: #serializer_ty, _depth: usize, _budget: &mut #support::PostcardElementBudget) -> ::core::result::Result<#serializer_ty::Ok, #serializer_ty::Error> {
                     use #support::postcard_serde::ser::SerializeTuple;
                     match self { #(#writes,)* }
                 }
 
-                fn read<'de, D: #support::postcard_serde::Deserializer<'de>>(deserializer: D, depth: usize, budget: &mut #support::PostcardElementBudget) -> ::core::result::Result<Self, D::Error> {
-                    struct ReadValue<'a>(usize, &'a mut #support::PostcardElementBudget);
-                    impl<'de> #support::postcard_serde::de::Visitor<'de> for ReadValue<'_> {
+                fn read<'de, #deserializer_ty: #support::postcard_serde::Deserializer<'de>>(deserializer: #deserializer_ty, depth: usize, budget: &mut #support::PostcardElementBudget) -> ::core::result::Result<Self, #deserializer_ty::Error> {
+                    struct #visitor<'a>(usize, &'a mut #support::PostcardElementBudget);
+                    impl<'de> #support::postcard_serde::de::Visitor<'de> for #visitor<'_> {
                         type Value = #name;
 
                         fn expecting(&self, formatter: &mut ::core::fmt::Formatter<'_>) -> ::core::fmt::Result {
                             formatter.write_str("a schema Postcard tuple")
                         }
 
-                        fn visit_seq<A: #support::postcard_serde::de::SeqAccess<'de>>(self, mut source: A) -> ::core::result::Result<Self::Value, A::Error> {
+                        fn visit_seq<#seq: #support::postcard_serde::de::SeqAccess<'de>>(self, mut source: #seq) -> ::core::result::Result<Self::Value, #seq::Error> {
                             #read
                         }
                     }
-                    deserializer.deserialize_tuple(#max_len, ReadValue(depth + 1, budget))
+                    deserializer.deserialize_tuple(#max_len, #visitor(depth + 1, budget))
                 }
 
                 fn visit_references(

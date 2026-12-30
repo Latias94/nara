@@ -418,7 +418,7 @@ fn export_profiles_resolve_defaults_overrides_and_invalid_inputs() {
         d.resolve_export_profile(Some("missing"), None),
         Err(Error::UnknownPreset(_))
     ));
-    for limit in [0, u32::MAX] {
+    for limit in [0, 513, u32::MAX] {
         d.presets.get_mut("site").unwrap().max_segment_mib = Some(limit);
         assert_eq!(
             d.resolve_export_profile(None, None),
@@ -435,4 +435,34 @@ fn export_profiles_resolve_defaults_overrides_and_invalid_inputs() {
         d.resolve_export_profile(Some("local"), None),
         Err(Error::UnknownTextureProfile(_))
     ));
+}
+
+#[test]
+fn validation_is_shared_by_toml_and_programmatic_layers() {
+    assert!(toml::from_str::<BudgetLimits>("min_gpu_coverage_bps=10001").is_err());
+    assert!(toml::from_str::<ExportPreset>("target='web'\nmax_segment_mib=513").is_err());
+    assert_eq!(GpuCoverageBps::try_from(10000).unwrap().get(), 10000);
+    assert_eq!(
+        SegmentLimitMib::try_from(513),
+        Err(ManifestError::InvalidSegmentLimit(513))
+    );
+    let bad = BudgetLimits {
+        min_gpu_coverage_bps: Some(10001),
+        ..Default::default()
+    };
+    let good = BudgetLimits {
+        min_gpu_coverage_bps: Some(0),
+        ..Default::default()
+    };
+    for merged in [bad.try_override_with(&good), good.try_override_with(&bad)] {
+        assert_eq!(merged, Err(ManifestError::InvalidGpuCoverage(10001)));
+    }
+    let mut delivery: ProjectDelivery = toml::from_str("[presets.web]\ntarget='web'").unwrap();
+    for tags in [vec![" ".into()], vec!["a".into(), "a".into()]] {
+        delivery.presets.get_mut("web").unwrap().feature_tags = tags;
+        assert_eq!(
+            delivery.resolve_export_profile(Some("web"), None),
+            Err(ManifestError::InvalidTags)
+        );
+    }
 }

@@ -465,7 +465,9 @@ mod rapier_query {
                     .intersect_ray(ray, nearest.time_of_impact.next_up(), true)
                     .filter(|(_, _, hit)| hit.time_of_impact <= nearest.time_of_impact)
                     .filter_map(|(handle, _, hit)| self.ray_hit(&ray, handle, hit))
-                    .min_by(|a, b| self.compare_hits(a.distance, a.entity, b.distance, b.entity))
+                    .min_by(nara_physics::HitRank::by(|h: &RayHit3d| {
+                        nara_physics::HitRank::query(h.distance, self.entity_order(h.entity))
+                    }))
             }))
         }
 
@@ -484,9 +486,9 @@ mod rapier_query {
                     .filter_map(|(handle, _, hit)| self.ray_hit(&ray, handle, hit))
                     .collect()
             });
-            hits.sort_unstable_by(|a, b| {
-                self.compare_hits(a.distance, a.entity, b.distance, b.entity)
-            });
+            hits.sort_unstable_by(nara_physics::HitRank::by(|h: &RayHit3d| {
+                nara_physics::HitRank::query(h.distance, self.entity_order(h.entity))
+            }));
             Ok(hits)
         }
 
@@ -539,7 +541,7 @@ mod rapier_query {
             };
             let nearest = make_hit(handle, projection)?;
             let margin = Vector::splat(nearest.distance.next_up());
-            query
+            let candidates = query
                 .intersect_aabb_conservative(Aabb::new(origin - margin, origin + margin))
                 .filter(|(candidate, _)| *candidate != handle)
                 .filter_map(|(candidate, collider)| {
@@ -549,9 +551,10 @@ mod rapier_query {
                             .shape()
                             .project_point(collider.position(), origin, solid),
                     )
-                })
-                .chain([nearest])
-                .min_by(|a, b| self.compare_hits(a.distance, a.entity, b.distance, b.entity))
+                });
+            Some(nara_physics::nearest_hit(nearest, candidates, |h| {
+                nara_physics::HitRank::query(h.distance, self.entity_order(h.entity))
+            }))
         }
 
         fn ray_hit(
@@ -609,7 +612,7 @@ mod rapier_query {
                 bounds.mins + offset.min(Vector::ZERO),
                 bounds.maxs + offset.max(Vector::ZERO),
             );
-            query
+            let candidates = query
                 .intersect_aabb_conservative(swept)
                 .filter(|(candidate, _)| *candidate != handle)
                 .filter_map(|(candidate, collider)| {
@@ -627,21 +630,10 @@ mod rapier_query {
                         .flatten()?;
                     (hit.time_of_impact <= nearest.fraction)
                         .then(|| make_hit(candidate, hit.transform1_by(target)))?
-                })
-                .chain([nearest])
-                .min_by(|a, b| self.compare_hits(a.fraction, a.entity, b.fraction, b.entity))
-        }
-
-        fn compare_hits(
-            &self,
-            a_distance: f32,
-            a: Entity,
-            b_distance: f32,
-            b: Entity,
-        ) -> std::cmp::Ordering {
-            (a_distance + 0.0)
-                .total_cmp(&(b_distance + 0.0))
-                .then_with(|| self.entity_order(a).cmp(&self.entity_order(b)))
+                });
+            Some(nara_physics::nearest_hit(nearest, candidates, |h| {
+                nara_physics::HitRank::query(h.fraction, self.entity_order(h.entity))
+            }))
         }
 
         pub(crate) fn overlap_aabb_into(

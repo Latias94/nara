@@ -1,6 +1,100 @@
 use crate::ContactPair;
-use nara_ecs::Entity;
+use nara_ecs::{Entity, Message};
 use std::collections::HashMap;
+
+/// Rank stateless hits and character supports without consulting allocation order.
+/// Treat signed zero as a tie and prefer the most upward-facing support.
+#[derive(Clone, Copy, Debug)]
+pub struct HitRank<K> {
+    pub distance: f32,
+    pub quality: f32,
+    pub order: K,
+    pub part: u32,
+}
+
+impl<K: Ord> HitRank<K> {
+    pub fn query(distance: f32, order: K) -> Self {
+        Self {
+            distance,
+            quality: 0.,
+            order,
+            part: 0,
+        }
+    }
+    pub fn by<T>(rank: impl Fn(&T) -> Self) -> impl Fn(&T, &T) -> std::cmp::Ordering {
+        move |a, b| rank(a).compare(&rank(b))
+    }
+
+    pub fn compare(&self, other: &Self) -> std::cmp::Ordering {
+        (self.distance + 0.)
+            .total_cmp(&(other.distance + 0.))
+            .then_with(|| (other.quality + 0.).total_cmp(&(self.quality + 0.)))
+            .then_with(|| self.order.cmp(&other.order))
+            .then_with(|| self.part.cmp(&other.part))
+    }
+}
+
+/// Reconsider the backend's first hit along with all equal-distance candidates.
+pub fn nearest_hit<T, K: Ord>(
+    first: T,
+    candidates: impl Iterator<Item = T>,
+    rank: impl Fn(&T) -> HitRank<K>,
+) -> T {
+    candidates.fold(first, |best, candidate| {
+        if rank(&candidate).compare(&rank(&best)).is_lt() {
+            candidate
+        } else {
+            best
+        }
+    })
+}
+
+pub fn merge_contacts<V, K: Ord>(
+    out: &mut Vec<ContactPair<V>>,
+    solids: impl Iterator<Item = ContactPair<V>>,
+    sensors: impl Iterator<Item = ContactPair<V>>,
+    order: impl Fn(Entity) -> K,
+) {
+    out.extend(solids.chain(sensors));
+    out.sort_unstable_by_key(|p| (order(p.a), order(p.b), p.is_sensor));
+}
+
+/// Solver forces on a fixed tick. Vectors point from `a` toward `b` in identity order.
+#[derive(Message, Clone, Copy, Debug, PartialEq)]
+pub struct ContactForceEvent<V: Send + Sync + 'static> {
+    pub a: Entity,
+    pub b: Entity,
+    /// Vector sum of the forces at the pair's contact points.
+    pub total_force: V,
+    /// Sum of the scalar magnitudes of the contact point forces.
+    pub total_force_magnitude: f32,
+    pub max_force_direction: V,
+    pub max_force_magnitude: f32,
+}
+
+/// Normalize all directed values together, retaining callback order within a pair.
+pub fn normalize_forces<V: Send + Sync + Copy + std::ops::Neg<Output = V> + 'static, I, K: Ord>(
+    out: &mut Vec<(usize, ContactForceEvent<V>, I)>,
+    callbacks: impl Iterator<Item = (ContactForceEvent<V>, I)>,
+    order: impl Fn(Entity) -> K,
+    normal: impl Fn(&mut I) -> &mut V,
+) {
+    out.extend(
+        callbacks
+            .enumerate()
+            .map(|(index, (mut force, mut impact))| {
+                if order(force.a) > order(force.b) {
+                    std::mem::swap(&mut force.a, &mut force.b);
+                    force.total_force = -force.total_force;
+                    force.max_force_direction = -force.max_force_direction;
+                    let n = normal(&mut impact);
+                    *n = -*n;
+                }
+                (index, force, impact)
+            }),
+    );
+    out.sort_unstable_by_key(|(index, force, _)| (order(force.a), order(force.b), *index));
+}
 
 /// Witnesses at the committed pose, in collider-local and world coordinates.
 #[derive(Clone, Copy, Debug, PartialEq)]
@@ -79,6 +173,18 @@ impl<V: Copy> ContactLifecycle<V> {
         } else {
             self.0.remove(&key).map(|pair| (pair, false))
         }
+    }
+    /// Compact new callbacks in place after any already reconstructed rebase events.
+    pub fn reconstruct(&mut self, events: &mut Vec<(ContactPair<V>, bool)>, start: usize) {
+        let mut write = start;
+        for read in start..events.len() {
+            let (pair, started) = events[read];
+            if let Some(change) = self.transition(pair, started) {
+                events[write] = change;
+                write += 1;
+            }
+        }
+        events.truncate(write);
     }
     pub fn values(&self) -> impl Iterator<Item = &ContactPair<V>> {
         self.0.values()

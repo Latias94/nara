@@ -158,9 +158,12 @@ impl RapierWorld3d {
         let prior = self.bodies.get(&entity);
         let prior_body = prior.map(|entry| &self.native.bodies[entry.handle]);
         let local = PhysicsPose3d::from_transform(input.local);
-        let edited = prior.is_some_and(|entry| {
-            local != entry.pose.current && Some(local) != entry.pose.character_target
-        });
+        let source = nara_physics::PoseSource::resolve(
+            input.teleport,
+            prior.is_some_and(|entry| Some(local) == entry.pose.character_target),
+            prior.is_some_and(|entry| local != entry.pose.current),
+        );
+        let edited = source == nara_physics::PoseSource::ExternalEdit;
         let mode = input.interpolation.copied().unwrap_or(default_mode);
         let velocity_driven = motion == RigidBodyMode::KinematicVelocity;
         let reposition = motion.should_reposition(edited, input.teleport, mode);

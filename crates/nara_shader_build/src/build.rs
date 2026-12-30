@@ -361,6 +361,14 @@ fn compile_builtins<'a>(
             wesl::compile(&root, &options, resolver).map_err(|error| format!("{name}: {error}"))?;
         let wgsl = minify_wgsl(&lowering::emit(&compiled.syntax, |_, _, _| {}));
         let (module, info) = validate_wgsl(name, &wgsl, shader.capabilities.into_naga())?;
+        if compute_types.is_none() {
+            for (index, entry) in module.entry_points.iter().enumerate() {
+                if entry.stage == naga::ShaderStage::Compute {
+                    crate::wgsl::core_workgroup_bytes(&module, &info, index)
+                        .map_err(|e| format!("{origin}: {e}"))?;
+                }
+            }
+        }
         let compute = collect_workgroup_sizes(&mut symbols, name, &origin, &module)?;
         has_compute |= compute;
         if compute && let Some(types) = compute_types {
@@ -507,6 +515,17 @@ fn collect_compute_reflections(
         let reflected =
             compute::reflect(module, info, &entry.name).map_err(|e| format!("{origin}: {e}"))?;
         let prefix = format!("{shader}_{}", entry.name.to_uppercase());
+        let handles = reflected
+            .bindings
+            .iter()
+            .filter_map(|b| Some((b.group, b.binding, b.abi.handle_type()?)))
+            .collect::<Vec<_>>();
+        let abi_name = format!("{prefix}_HANDLE_TYPES");
+        symbols.insert(
+            abi_name.clone(),
+            origin.clone(),
+            format!("pub const {abi_name}: &[(u32,u32,&str)] = &{handles:?};"),
+        )?;
         let name = format!("{prefix}_REFLECTION");
         let mut declaration = format!(
             "#[allow(dead_code)]
@@ -545,6 +564,10 @@ pub const {name}: {types}::ComputeEntryReflection = {types}::ComputeEntryReflect
             )?;
         }
         declaration.push_str("    ],\n};");
+        writeln!(
+            declaration,
+            "const _: () = assert!({abi_name}.len() <= {name}.bindings.len());"
+        )?;
         symbols.insert(name, origin, declaration)?;
     }
     Ok(())

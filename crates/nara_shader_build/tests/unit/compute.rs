@@ -26,6 +26,7 @@ fn reflects_only_reachable_bindings_and_rounds_each_shared_variable() {
     let dst = ReflectedBinding {
         group: 1,
         binding: 3,
+        abi: ResourceAbi::Buffer,
         kind: Resource::StorageBuffer {
             read_only: false,
             min_size: 4,
@@ -37,11 +38,13 @@ fn reflects_only_reachable_bindings_and_rounds_each_shared_variable() {
             ReflectedBinding {
                 group: 0,
                 binding: 1,
+                abi: ResourceAbi::Buffer,
                 kind: Resource::UniformBuffer { min_size: 16 }
             },
             ReflectedBinding {
                 group: 1,
                 binding: 1,
+                abi: ResourceAbi::Buffer,
                 kind: Resource::StorageBuffer {
                     read_only: true,
                     min_size: 16
@@ -160,5 +163,58 @@ fn reflect_all_requires_at_least_one_compute_entry() {
         } else {
             assert!(entries.unwrap_err().contains("@compute"));
         }
+    }
+}
+
+#[test]
+fn core_limits_charge_each_variable_and_bound_each_axis_and_product() {
+    for (source, reason) in [
+        (
+            "var<workgroup> a: array<u32,4093>; var<workgroup> b: u32; @compute @workgroup_size(1) fn run(){ a[0]=b; }",
+            "16400 workgroup bytes",
+        ),
+        (
+            "@compute @workgroup_size(1,1,128) fn run(){}",
+            "workgroup size",
+        ),
+        (
+            "@compute @workgroup_size(16,17,1) fn run(){}",
+            "workgroup size",
+        ),
+    ] {
+        let module = parse_wgsl(source).unwrap();
+        let info = validate_wgsl(&module, source).unwrap();
+        assert!(reflect(&module, &info, "run").unwrap_err().contains(reason));
+    }
+}
+
+#[test]
+fn handle_layouts_at_the_same_slot_are_distinct() {
+    let types = [
+        "texture_2d<f32>",
+        "texture_3d<f32>",
+        "texture_2d_array<f32>",
+        "texture_2d<u32>",
+        "texture_depth_2d",
+        "texture_multisampled_2d<f32>",
+        "texture_storage_2d<r32float, write>",
+        "texture_storage_2d<r32uint, write>",
+        "sampler",
+        "sampler_comparison",
+    ];
+    let mut seen = Vec::new();
+    for ty in types {
+        let source = format!(
+            "@group(0) @binding(0) var t: {ty}; @compute @workgroup_size(1) fn run() {{ _ = t; }}"
+        );
+        let module = parse_wgsl(&source).unwrap();
+        let info = validate_wgsl(&module, &source).unwrap();
+        let binding = reflect(&module, &info, "run").unwrap().bindings[0];
+        assert!(!seen.contains(&binding));
+        assert_eq!(
+            binding.abi.handle_type().unwrap().replace(' ', ""),
+            ty.replace(' ', "")
+        );
+        seen.push(binding);
     }
 }

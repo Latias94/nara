@@ -13,6 +13,8 @@ impl ShaderValueType {
     }
 }
 
+pub(super) const NORMALIZE_MIN_LEN_SQ: f32 = 1e-12;
+
 type Lanes = Vec<Option<f32>>;
 
 impl ShaderGraphIr {
@@ -108,16 +110,13 @@ impl ShaderNodeOp {
                     .zip(get(a)[k].zip(get(b)[j]))
                     .map(|((x, y), (z, w))| x * y - z * w)
             }
-            Normalize(a) => {
-                let length = dot(a, a).map(f32::sqrt);
-                if length == Some(0.) {
-                    return Err(Error::InvalidDomain(id));
+            Normalize(a) => lane(a).zip(dot(a, a)).map(|(x, len_sq)| {
+                if len_sq.is_finite() && len_sq > NORMALIZE_MIN_LEN_SQ {
+                    x / len_sq.sqrt()
+                } else {
+                    0.0
                 }
-                if length.is_some_and(|v| !v.is_finite()) {
-                    return Err(Error::NonFinite(id));
-                }
-                lane(a).zip(length).map(|(x, l)| x / l)
-            }
+            }),
             Fresnel {
                 normal,
                 view_dir,

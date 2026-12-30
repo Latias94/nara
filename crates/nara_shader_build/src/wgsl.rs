@@ -4,6 +4,65 @@ use naga::valid::{Capabilities, ModuleInfo, ValidationFlags, Validator};
 
 use super::uniformity;
 
+/// WebGPU Core storage charge for a validated compute entry, rounded per reachable variable.
+pub fn core_workgroup_bytes(
+    module: &naga::Module,
+    info: &ModuleInfo,
+    index: usize,
+) -> Result<u32, String> {
+    use naga::TypeInner;
+    let entry = &module.entry_points[index];
+    let name = &entry.name;
+    if entry.workgroup_size_overrides.is_some() {
+        return Err(format!(
+            "compute entry {name} needs a fixed @workgroup_size for reflection"
+        ));
+    }
+    let size = entry.workgroup_size;
+    if size
+        .into_iter()
+        .zip([256, 256, 64])
+        .any(|(axis, max)| !(1..=max).contains(&axis))
+        || size
+            .into_iter()
+            .try_fold(1_u32, u32::checked_mul)
+            .is_none_or(|n| n > 256)
+    {
+        return Err(format!(
+            "{size:?} workgroup size exceeds WebGPU Core limits"
+        ));
+    }
+    let usage = info.get_entry_point(index);
+    let mut workgroup_storage_bytes = 0_u32;
+    for (handle, var) in module.global_variables.iter() {
+        if var.space != naga::AddressSpace::WorkGroup || usage[handle].is_empty() {
+            continue;
+        }
+        let ty = &module.types[var.ty].inner;
+        if matches!(
+            ty,
+            TypeInner::Array {
+                size: naga::ArraySize::Pending(_),
+                ..
+            }
+        ) {
+            return Err("compute workgroup storage size must be fixed".into());
+        }
+        // WebGPU rounds each statically used workgroup variable independently.
+        workgroup_storage_bytes = ty
+            .size(module.to_ctx())
+            .checked_next_multiple_of(16)
+            .and_then(|bytes| workgroup_storage_bytes.checked_add(bytes))
+            .ok_or("compute workgroup storage size overflow")?;
+    }
+    if workgroup_storage_bytes > 16_384 {
+        return Err(format!(
+            "{workgroup_storage_bytes} workgroup bytes exceeds WebGPU Core limits"
+        ));
+    }
+    Ok(workgroup_storage_bytes)
+}
+
 /// Maximum UTF-8 byte length of a shader compiler diagnostic.
 pub const MAX_DIAGNOSTIC_BYTES: usize = 8_192;
 const MAX_ANNOTATED_SOURCE_BYTES: usize = 65_536;

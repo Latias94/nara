@@ -17,11 +17,12 @@ pub use area::{
     submerged_fraction,
 };
 pub use body::{RigidBodyMode, parented_collider_rotation_2d};
-pub use character::{CharacterPosture, CharacterPush};
+pub use character::{CharacterPosture, CharacterPush, PoseSource, PostureAdjustment};
 pub use collision_filter::{CollisionGroups2d, CollisionGroups3d, CollisionLayerMask};
 pub use contacts::{
-    ContactLifecycle, ContactManifold, ContactPoint, canonical_entity_pair,
-    drain_contact_transitions,
+    ContactForceEvent, ContactLifecycle, ContactManifold, ContactPoint, HitRank,
+    canonical_entity_pair, drain_contact_transitions, merge_contacts, nearest_hit,
+    normalize_forces,
 };
 pub use interpolation::{collect_writeback_candidates, commit_pose, interpolation_weight};
 pub use jumping::{CoyoteTimer, JumpBuffer, JumpTimers};

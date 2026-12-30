@@ -13,7 +13,10 @@ use serde::{Deserialize, Deserializer, de::Error as _};
 mod capabilities;
 pub use capabilities::*;
 mod export;
-pub use export::{DEFAULT_SEGMENT_MIB, ManifestError, ResolvedExportProfile};
+pub use export::{
+    DEFAULT_SEGMENT_MIB, FeatureTags, GpuCoverageBps, ManifestError, ResolvedExportProfile,
+    SegmentLimitMib,
+};
 
 pub const MANIFEST_BYTE_LIMIT: u64 = 256 * 1024;
 
@@ -52,15 +55,32 @@ pub fn read_toml<T: serde::de::DeserializeOwned>(
 
 impl BudgetLimits {
     /// Applies values supplied by a more specific configuration.
+    ///
+    /// # Panics
+    /// Both layers must be validated. Use try_override_with for unchecked programmatic input.
     pub fn override_with(&self, overrides: &Self) -> Self {
-        Self {
+        self.try_override_with(overrides)
+            .expect("invalid budget layer")
+    }
+
+    pub fn try_override_with(&self, overrides: &Self) -> Result<Self, ManifestError> {
+        let coverage = |layer: &Self| {
+            layer
+                .min_gpu_coverage_bps
+                .map(GpuCoverageBps::try_from)
+                .transpose()
+        };
+        let min_gpu_coverage_bps = coverage(overrides)?
+            .or(coverage(self)?)
+            .map(GpuCoverageBps::get);
+        Ok(Self {
             max_vram_mb: overrides.max_vram_mb.or(self.max_vram_mb),
             max_steady_gpu_allocs: overrides
                 .max_steady_gpu_allocs
                 .or(self.max_steady_gpu_allocs),
             max_hitches: overrides.max_hitches.or(self.max_hitches),
             hitch_limits_ns: overrides.hitch_limits_ns.or(self.hitch_limits_ns),
-            min_gpu_coverage_bps: overrides.min_gpu_coverage_bps.or(self.min_gpu_coverage_bps),
+            min_gpu_coverage_bps,
             max_frame_p95_ms: overrides.max_frame_p95_ms.or(self.max_frame_p95_ms),
             max_entities: overrides.max_entities.or(self.max_entities),
             max_resident_assets: overrides.max_resident_assets.or(self.max_resident_assets),
@@ -71,7 +91,7 @@ impl BudgetLimits {
             max_draw_calls: overrides.max_draw_calls.or(self.max_draw_calls),
             max_frame_ms: overrides.max_frame_ms.or(self.max_frame_ms),
             baseline_draw_calls: overrides.baseline_draw_calls.or(self.baseline_draw_calls),
-        }
+        })
     }
 }
 
@@ -317,6 +337,7 @@ pub struct BudgetLimits {
     pub max_hitches: Option<u32>,
     /// CPU excluding fixed simulation, fixed simulation, GPU, and present wait.
     pub hitch_limits_ns: Option<[u64; 4]>,
+    #[serde(deserialize_with = "gpu_coverage")]
     pub min_gpu_coverage_bps: Option<u16>,
     /// Entity count limit for both expanded authored scenes and runtime snapshots.
     pub max_entities: Option<u64>,
@@ -410,24 +431,16 @@ pub struct ExportPreset {
     pub max_segment_mib: Option<u32>,
 }
 
+fn gpu_coverage<'de, D: Deserializer<'de>>(d: D) -> Result<Option<u16>, D::Error> {
+    Ok(Option::<GpuCoverageBps>::deserialize(d)?.map(GpuCoverageBps::get))
+}
+
 fn feature_tags<'de, D: Deserializer<'de>>(d: D) -> Result<Vec<String>, D::Error> {
-    let tags = Vec::<String>::deserialize(d)?;
-    let mut seen = BTreeSet::new();
-    if tags
-        .iter()
-        .any(|tag| tag.trim().is_empty() || !seen.insert(tag))
-    {
-        return Err(D::Error::custom("feature_tags must be nonempty and unique"));
-    }
-    Ok(tags)
+    FeatureTags::deserialize(d).map(FeatureTags::into_vec)
 }
 
 fn segment_limit<'de, D: Deserializer<'de>>(d: D) -> Result<Option<u32>, D::Error> {
-    let limit = Option::<u32>::deserialize(d)?;
-    if limit == Some(0) {
-        return Err(D::Error::custom("max_segment_mib must be positive"));
-    }
-    Ok(limit)
+    Ok(Option::<SegmentLimitMib>::deserialize(d)?.map(SegmentLimitMib::get))
 }
 
 /// Stable asset roots and additional Cargo features for standalone export.

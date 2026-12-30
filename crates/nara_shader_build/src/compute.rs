@@ -19,10 +19,51 @@ pub enum Resource {
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum ResourceAbi {
+    Buffer,
+    Texture {
+        dim: naga::ImageDimension,
+        arrayed: bool,
+        class: ImageClass,
+    },
+    Sampler {
+        comparison: bool,
+    },
+}
+
+impl ResourceAbi {
+    /// Canonical handle type for generated catalogs that do not link Naga.
+    pub fn handle_type(self) -> Option<String> {
+        use naga::common::wgsl::TypeContext;
+        let ty = match self {
+            Self::Buffer => return None,
+            Self::Texture {
+                dim,
+                arrayed,
+                class,
+            } => TypeInner::Image {
+                dim,
+                arrayed,
+                class,
+            },
+            Self::Sampler { comparison } => TypeInner::Sampler { comparison },
+        };
+        let mut name = String::new();
+        naga::UniqueArena::default()
+            .write_type_inner(&ty, &mut name)
+            .expect("formatting into String");
+        Some(name)
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct ReflectedBinding {
     pub group: u32,
     pub binding: u32,
+    /// Binding category and buffer layout used by renderer pipelines.
     pub kind: Resource,
+    /// Handle layout, including all texture class and comparison properties.
+    pub abi: ResourceAbi,
 }
 
 #[derive(Debug)]
@@ -45,14 +86,10 @@ pub fn reflect<'a>(
         .enumerate()
         .find(|(_, entry)| entry.stage == naga::ShaderStage::Compute && entry.name == name)
         .ok_or_else(|| format!("missing compute entry point {name:?}"))?;
-    if entry.workgroup_size_overrides.is_some() {
-        return Err(format!(
-            "compute entry {name} needs a fixed @workgroup_size for reflection"
-        ));
-    }
+    let workgroup_storage_bytes = crate::wgsl::core_workgroup_bytes(module, info, index)?;
     let usage = info.get_entry_point(index);
     let mut bindings = Vec::new();
-    let mut workgroup_storage_bytes = 0_u32;
+
     for (handle, global) in module.global_variables.iter() {
         if usage[handle].is_empty() {
             continue;
@@ -60,25 +97,7 @@ pub fn reflect<'a>(
         let ty = &module.types[global.ty].inner;
         match global.space {
             AddressSpace::Immediate => return Err("compute immediates are unsupported".into()),
-            AddressSpace::WorkGroup => {
-                if matches!(
-                    ty,
-                    TypeInner::Array {
-                        size: naga::ArraySize::Pending(_),
-                        ..
-                    }
-                ) {
-                    return Err("compute workgroup storage size must be fixed".into());
-                }
-                // WebGPU rounds each statically used workgroup variable independently.
-                workgroup_storage_bytes = ty
-                    .size(module.to_ctx())
-                    .checked_next_multiple_of(16)
-                    .and_then(|bytes| workgroup_storage_bytes.checked_add(bytes))
-                    .ok_or("compute workgroup storage size overflow")?;
-                continue;
-            }
-            AddressSpace::Private => continue,
+            AddressSpace::WorkGroup | AddressSpace::Private => continue,
             _ => {}
         }
         let binding = global.binding.ok_or("missing compute resource binding")?;
@@ -117,6 +136,19 @@ pub fn reflect<'a>(
             group: binding.group,
             binding: binding.binding,
             kind,
+            abi: match *ty {
+                TypeInner::Image {
+                    dim,
+                    arrayed,
+                    class,
+                } => ResourceAbi::Texture {
+                    dim,
+                    arrayed,
+                    class,
+                },
+                TypeInner::Sampler { comparison } => ResourceAbi::Sampler { comparison },
+                _ => ResourceAbi::Buffer,
+            },
         });
     }
     Ok(ReflectedComputeEntry {

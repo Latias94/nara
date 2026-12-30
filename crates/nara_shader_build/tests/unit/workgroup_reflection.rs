@@ -30,6 +30,17 @@ fn opt_in_emits_typed_constants_and_checks_only_compute_overrides() {
         generated
             .contains("::gpu::ComputeBindingKind::StorageBuffer { read_only: false, min_size: 4 }")
     );
+    let handles = generate(
+        r"
+        @group(1) @binding(0) var tex: texture_depth_2d_array;
+        @group(1) @binding(1) var cmp: sampler_comparison;
+        @compute @workgroup_size(1) fn run(){ _=tex; _=cmp; }
+    ",
+    )
+    .unwrap();
+    assert!(handles.contains("TEST_RUN_HANDLE_TYPES"));
+    assert!(handles.contains(r#"(1, 0, "texture_depth_2d_array")"#));
+    assert!(handles.contains(r#"(1, 1, "sampler_comparison")"#));
     assert!(!generated.contains("TEST_FS_REFLECTION"));
     assert!(
         generate(&source.replace("dst = 2.0", "dst = gain"))

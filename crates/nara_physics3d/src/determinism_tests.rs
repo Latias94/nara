@@ -574,3 +574,164 @@ fn spinning_obstacle_push_uses_local_witness_across_checkpoint() {
         assert_eq!(body.angvel(), rapier3d::math::Vector::Z * spin);
     }
 }
+
+#[test]
+fn crouch_can_grow_under_a_low_ceiling_and_tiny_steps_accumulate() {
+    let mut app = App::new();
+    app.add_plugin(Physics3dPlugin).unwrap();
+    let world = app.world_mut().unwrap();
+    world.spawn((
+        Collider3d::Cuboid {
+            half_extents: Vec3::splat(0.7),
+        },
+        Transform::from_xyz(0., 2., 0.),
+    ));
+    let actor = world
+        .spawn((
+            walking_motor(),
+            Collider3d::Cuboid {
+                half_extents: Vec3::splat(0.4),
+            },
+            Transform::from_xyz(0., 0.4, 0.),
+        ))
+        .id();
+    let dt = std::time::Duration::from_millis(100);
+    app.step_fixed(dt).unwrap();
+    let mut posture = crate::CharacterPosture::new(2., 1.);
+    posture.crouching = true;
+    app.world_mut().unwrap().entity_mut(actor).insert(posture);
+    app.step_fixed(dt).unwrap();
+    let height = |app: &App| match app.world().get::<Collider3d>(actor).unwrap() {
+        Collider3d::Cuboid { half_extents } => 2. * half_extents.y,
+        _ => unreachable!(),
+    };
+    assert_eq!(height(&app), 1.0);
+    assert!(
+        !app.world()
+            .get::<crate::CharacterPosture>(actor)
+            .unwrap()
+            .stand_blocked
+    );
+    posture.crouched_height = 1.1;
+    posture.speed = Some(1e-7);
+    app.world_mut().unwrap().entity_mut(actor).insert(posture);
+    app.step_fixed(dt).unwrap();
+    assert_eq!(height(&app), 1.0);
+    for _ in 1..12 {
+        app.step_fixed(dt).unwrap();
+    }
+    assert_eq!(height(&app), 1.0_f32.next_up());
+}
+
+#[cfg(feature = "rapier")]
+#[test]
+fn equal_support_carry_survives_reverse_registration_and_rebuild() {
+    let run = |reverse: bool, authored: bool| {
+        let mut app = App::new();
+        app.add_plugin(Physics3dPlugin).unwrap();
+        let world = app.world_mut().unwrap();
+        let mut ids = [world.spawn_empty().id(), world.spawn_empty().id()];
+        ids.sort_unstable();
+        if authored {
+            // Authored IDs deliberately reverse ECS allocation order.
+            ids.reverse();
+            for (id, suffix) in ids.into_iter().zip([1, 2]) {
+                world.entity_mut(id).insert(nara_scene::EntityIdentity(
+                    format!("0193a100-1111-7000-8000-{suffix:012}")
+                        .parse()
+                        .unwrap(),
+                ));
+            }
+        }
+        let dt = std::time::Duration::from_millis(50);
+        for i in if reverse { [1, 0] } else { [0, 1] } {
+            app.world_mut().unwrap().entity_mut(ids[i]).insert((
+                RigidBody3d::KinematicVelocity,
+                Collider3d::Cuboid {
+                    half_extents: Vec3::splat(5.),
+                },
+                Transform::from_xyz(0., -5., 0.),
+                Velocity3d {
+                    linear: Vec3::X * [2., -3.][i],
+                    ..Default::default()
+                },
+            ));
+            app.step_fixed(dt).unwrap();
+        }
+        let checkpoint = app
+            .world()
+            .resource::<PhysicsWorld3d>()
+            .capture_checkpoint();
+        app.world_mut()
+            .unwrap()
+            .resource_mut::<PhysicsWorld3d>()
+            .restore_checkpoint(&checkpoint);
+        let actor = app
+            .world_mut()
+            .unwrap()
+            .spawn((
+                walking_motor(),
+                Collider3d::Cuboid {
+                    half_extents: Vec3::splat(0.25),
+                },
+                Transform::from_xyz(0., 0.27, 0.),
+            ))
+            .id();
+        app.step_fixed(dt).unwrap();
+        app.world().get::<Transform>(actor).unwrap().translation.x
+    };
+    let forward = run(false, false);
+    assert!((forward - 0.1).abs() < 1e-5, "{forward}");
+    assert_eq!(run(true, false), forward);
+    assert_eq!(run(false, true), forward);
+    assert_eq!(run(true, true), forward);
+}
+
+#[test]
+fn teleport_preempts_posture_gravity_and_sweep_for_one_tick() {
+    let mut app = App::new();
+    app.add_plugin(Physics3dPlugin).unwrap();
+    let shape = Collider3d::Cuboid {
+        half_extents: Vec3::ONE,
+    };
+    let actor = app
+        .world_mut()
+        .unwrap()
+        .spawn((walking_motor(), shape.clone(), Transform::default()))
+        .id();
+    let dt = FixedTime::DEFAULT_TIMESTEP;
+    app.step_fixed(dt).unwrap();
+    let mut motor = walking_motor().with_gravity_scale(1.);
+    motor.velocity = Vec3::X * 10.;
+    let mut posture = crate::CharacterPosture::new(2., 1.);
+    posture.crouching = true;
+    let target = Vec3::new(7., 5., 3.);
+    app.world_mut().unwrap().entity_mut(actor).insert((
+        motor,
+        posture,
+        Transform::from_translation(target),
+        crate::Teleport3d,
+    ));
+    app.step_fixed(dt).unwrap();
+    let world = app.world();
+    assert_eq!(
+        world
+            .resource::<PhysicsWorld3d>()
+            .body_pose(actor)
+            .unwrap()
+            .translation,
+        target
+    );
+    assert_eq!(world.get::<Transform>(actor).unwrap().translation, target);
+    assert_eq!(world.get::<Collider3d>(actor), Some(&shape));
+    assert_eq!(
+        world
+            .get::<crate::CharacterState3d>(actor)
+            .unwrap()
+            .gravity_velocity(),
+        Vec3::ZERO
+    );
+    assert!(world.get::<crate::Teleport3d>(actor).is_none());
+    app.step_fixed(dt).unwrap();
+    assert!(app.world().get::<Transform>(actor).unwrap().translation.x > target.x);
+}

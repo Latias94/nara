@@ -26,21 +26,14 @@ pub fn assert_webgpu_core(name: &str, source: &str, material: bool) -> Vec<(Stri
         valid::Validator::new(valid::ValidationFlags::all(), valid::Capabilities::all())
             .validate(&module)
             .unwrap_or_else(|error| panic!("{name}: {}", error.emit_to_string(source)));
-    let mut layouter = naga::proc::Layouter::default();
-    layouter.update(module.to_ctx()).expect("validated types");
     module
         .entry_points
         .iter()
         .enumerate()
         .map(|(index, entry)| {
             let info = validated.get_entry_point(index);
-            let mut counts = [0; 5];
-            let mut workgroup_bytes = 0;
+            let mut counts = [0_u32; 5];
             for (handle, var) in module.global_variables.iter() {
-                if var.space == AddressSpace::WorkGroup && !info[handle].is_empty() {
-                    let layout = layouter[var.ty];
-                    workgroup_bytes = layout.alignment.round_up(workgroup_bytes) + layout.size;
-                }
                 let Some(binding) = &var.binding else {
                     continue;
                 };
@@ -71,20 +64,15 @@ pub fn assert_webgpu_core(name: &str, source: &str, material: bool) -> Vec<(Stri
                     (AddressSpace::Uniform, _) => 4,
                     _ => panic!("{name} has an unaccounted binding {binding:?}"),
                 };
-                counts[category] += length;
+                counts[category] = counts[category]
+                    .checked_add(length)
+                    .expect("binding count overflow");
             }
             let label = format!("{name}/{}", entry.name);
             assert_webgpu_core_counts(&label, counts);
             if entry.stage == ShaderStage::Compute {
-                assert!(
-                    workgroup_bytes <= 16_384,
-                    "{label}: {workgroup_bytes} workgroup bytes"
-                );
-                assert!(
-                    entry.workgroup_size.into_iter().product::<u32>() <= 256,
-                    "{label}: {:?} workgroup size",
-                    entry.workgroup_size
-                );
+                nara_render_frame::shader::wgsl::core_workgroup_bytes(&module, &validated, index)
+                    .unwrap_or_else(|error| panic!("{label}: {error}"));
             }
             (label, counts)
         })
