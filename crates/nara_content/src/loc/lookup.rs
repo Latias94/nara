@@ -6,8 +6,9 @@ use std::{
 #[cfg(feature = "runtime")]
 use super::runtime::{CatalogMounts, LocaleChanged};
 use super::{
-    FormatError, LocArg, LocEntry, LocaleId, LocalizationCatalog, LocalizationCatalogError,
-    MAX_FORMATTED_OUTPUT_BYTES, PluralCategory, locale::parent_tag, template,
+    FormatError, LocArg, LocaleId, LocalizationCatalog, LocalizationCatalogError,
+    MAX_FORMATTED_OUTPUT_BYTES, PluralCategory, catalog::ValidatedEntry, locale::parent_tag,
+    template,
 };
 
 /// Locale selection and lookup for headless games and ECS apps.
@@ -144,10 +145,10 @@ impl Localization {
         self.chain = chain;
     }
 
-    fn resolve(&self, key: &str) -> Option<(&LocaleId, &LocEntry)> {
+    pub(super) fn resolve(&self, key: &str) -> Option<(&LocaleId, &ValidatedEntry)> {
         self.chain.iter().find_map(|locale| {
             let catalog = self.catalog(locale.as_str())?;
-            Some((catalog.locale(), catalog.get(key)?))
+            Some((catalog.locale(), catalog.validated(key)?))
         })
     }
 
@@ -155,10 +156,8 @@ impl Localization {
     /// Plural entries use their `Other` form when no count is supplied.
     #[must_use]
     pub fn try_tr(&self, key: &str) -> Option<Cow<'_, str>> {
-        let (_, value) = self.resolve(key)?;
-        value
-            .template(PluralCategory::Other)
-            .map(template::unescape)
+        let (_, entry) = self.resolve(key)?;
+        Some(entry.select(PluralCategory::Other)?.unescape())
     }
 
     #[must_use]
@@ -170,12 +169,12 @@ impl Localization {
     /// Interpolates named string arguments. Missing keys produce the same marker as [`Self::tr`].
     /// Output exceeding [`MAX_FORMATTED_OUTPUT_BYTES`] returns [`FormatError::OutputTooLarge`].
     pub fn tr_args(&self, key: &str, args: &[(&str, &str)]) -> Result<String, FormatError> {
-        let text = self
+        let form = self
             .resolve(key)
-            .and_then(|(_, value)| value.template(PluralCategory::Other));
-        text.map_or_else(
+            .and_then(|(_, entry)| entry.select(PluralCategory::Other));
+        form.map_or_else(
             || template::render_missing_key(key, false),
-            |text| template::render(text, |name| string_arg(args, name), false),
+            |form| form.render(|name| string_arg(args, name), false),
         )
     }
 
@@ -183,14 +182,13 @@ impl Localization {
     /// Returns a prefix at a UTF-8 boundary when output exceeds [`MAX_FORMATTED_OUTPUT_BYTES`].
     #[must_use]
     pub fn tr_args_lossy(&self, key: &str, args: &[(&str, LocArg<'_>)]) -> String {
-        let Some(text) = self
+        let Some(form) = self
             .resolve(key)
-            .and_then(|(_, value)| value.template(PluralCategory::Other))
+            .and_then(|(_, entry)| entry.select(PluralCategory::Other))
         else {
             return template::render_missing_key(key, true).unwrap_or_default();
         };
-        template::render(
-            text,
+        form.render(
             |name| {
                 args.iter()
                     .find(|(arg, _)| *arg == name)
@@ -198,7 +196,9 @@ impl Localization {
             },
             true,
         )
-        .unwrap_or_else(|_| text[..text.floor_char_boundary(MAX_FORMATTED_OUTPUT_BYTES)].to_owned())
+        .unwrap_or_else(|_| {
+            form.text[..form.text.floor_char_boundary(MAX_FORMATTED_OUTPUT_BYTES)].to_owned()
+        })
     }
 
     /// Selects the plural form in the locale that supplied the translation.
@@ -210,14 +210,13 @@ impl Localization {
         count: i64,
         args: &[(&str, &str)],
     ) -> Result<String, FormatError> {
-        let Some((locale, value)) = self.resolve(key) else {
+        let Some((locale, entry)) = self.resolve(key) else {
             return template::render_missing_key(key, false);
         };
-        let Some(text) = value.template(PluralCategory::select(locale, count)) else {
+        let Some(form) = entry.select(PluralCategory::select(locale, count)) else {
             return template::render_missing_key(key, false);
         };
-        template::render(
-            text,
+        form.render(
             |name| {
                 string_arg(args, name).or_else(|| (name == "count").then_some(LocArg::Int(count)))
             },
@@ -300,26 +299,25 @@ pub(super) fn audit_catalog(
             .map(str::to_owned),
     );
     let pairs = reachable_plural_pairs(reference.locale(), catalog.locale());
-    for (key, value) in catalog.entries() {
-        let Some(expected) = reference.get(key) else {
+    for (key, entry) in catalog.validated_entries() {
+        let Some(expected) = reference.validated(key) else {
             audit.extra_keys.push(key.clone());
             continue;
         };
         let mut compared = BTreeSet::new();
         for &(count, reference_category, target_category) in &pairs {
-            let Some((reference_category, reference_text)) =
-                expected.template_form(reference_category)
-            else {
+            let Some(reference_form) = expected.select(reference_category) else {
                 continue;
             };
-            let Some((category, text)) = value.template_form(target_category) else {
+            let Some(target_form) = entry.select(target_category) else {
                 continue;
             };
+            let (reference_category, category) = (reference_form.category, target_form.category);
             if !compared.insert((reference_category, category)) {
                 continue;
             }
-            let expected = template::placeholders(reference_text);
-            let actual = template::placeholders(text);
+            let expected = &reference_form.compiled.names;
+            let actual = &target_form.compiled.names;
             if expected != actual {
                 audit.placeholder_mismatches.push(FormPlaceholderMismatch {
                     key: key.clone(),
@@ -327,8 +325,8 @@ pub(super) fn audit_catalog(
                     reference_category,
                     representative_count: count
                         .filter(|_| reference_category.is_some() || category.is_some()),
-                    expected: expected.into_iter().map(str::to_owned).collect(),
-                    actual: actual.into_iter().map(str::to_owned).collect(),
+                    expected: expected.clone(),
+                    actual: actual.clone(),
                 });
             }
         }

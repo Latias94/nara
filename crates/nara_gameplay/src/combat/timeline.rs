@@ -5,17 +5,24 @@ use std::collections::{BTreeMap, BTreeSet};
 struct Boundary<'a> {
     exits: Vec<&'a ActionWindow>,
     entries: Vec<&'a ActionWindow>,
-    points: Vec<u32>,
+    points: Vec<&'a PointEvent>,
 }
 
-pub(super) fn validate(ability: &AbilitySpec) -> Result<(), GameplayError> {
+fn validate(ability: &AbilitySpec) -> Result<(), GameplayError> {
     let mut windows = BTreeSet::new();
     let mut points = BTreeSet::new();
+    // Standalone specs bypass catalog admission. Every sample clones its window ID.
+    for w in &ability.windows {
+        sim::limit(
+            "identifier bytes",
+            GameplayLimits::MAX.max_id_bytes,
+            w.id.as_str().len(),
+        )?;
+        if w.start >= w.end || w.end > ability.duration || !windows.insert(&w.id) {
+            return Err(GameplayError::InvalidRange);
+        }
+    }
     if ability.duration.0 == 0
-        || ability
-            .windows
-            .iter()
-            .any(|w| w.start >= w.end || w.end > ability.duration || !windows.insert(&w.id))
         || ability
             .events
             .iter()
@@ -26,6 +33,11 @@ pub(super) fn validate(ability: &AbilitySpec) -> Result<(), GameplayError> {
     Ok(())
 }
 
+// A standalone call may span many simulation ticks. Bound its materialized output
+// independently of both the catalog record count and the per-tick mutation limit.
+const MAX_TIMELINE_EVENTS: usize = 131_072;
+
+/// Advances at most 131,072 events per call. Split larger spans across calls.
 pub fn advance(
     ability: &AbilitySpec,
     attack: &mut ActiveAttack,
@@ -35,6 +47,16 @@ pub fn advance(
         return Ok(Vec::new());
     }
     validate(ability)?;
+    advance_validated(ability, attack, ticks, |event, _| event)
+}
+
+// The simulation keeps the source point alongside each event for direct dispatch.
+fn advance_validated<'a, T>(
+    ability: &'a AbilitySpec,
+    attack: &mut ActiveAttack,
+    ticks: TickSpan,
+    emit: impl Fn(GameplayEvent, Option<&'a PointEvent>) -> T,
+) -> Result<Vec<T>, GameplayError> {
     if attack.ability_id != ability.id || attack.cursor > ability.duration {
         return Err(GameplayError::InvalidState);
     }
@@ -56,23 +78,21 @@ pub fn advance(
         }
         if (from..end).contains(&stop) || (stop == end && end == ability.duration.0) {
             boundaries.entry(stop).or_default().exits.push(w);
+            count = count.saturating_add(1);
         }
         if (from..end).contains(&start) {
             boundaries.entry(start).or_default().entries.push(w);
+            count = count.saturating_add(1);
         }
-        count = count
-            .checked_add((start.max(from)..stop.min(end)).len())
-            .ok_or(GameplayError::Overflow)?;
+        count = count.saturating_add((start.max(from)..stop.min(end)).len());
     }
     for p in &ability.events {
         if (from..end).contains(&p.tick.0) {
-            boundaries
-                .entry(p.tick.0)
-                .or_default()
-                .points
-                .push(p.ordinal);
+            boundaries.entry(p.tick.0).or_default().points.push(p);
+            count = count.saturating_add(1);
         }
     }
+    sim::limit("timeline events", MAX_TIMELINE_EVENTS, count)?;
     let id = attack.id;
     let mut events = Vec::new();
     events
@@ -84,32 +104,32 @@ pub fn advance(
         boundary
             .entries
             .sort_unstable_by_key(|w| (w.ordinal, &w.id));
-        boundary.points.sort_unstable();
+        boundary.points.sort_unstable_by_key(|point| point.ordinal);
         for w in boundary.exits {
             open.remove(&(w.ordinal, &w.id));
-            events.push(GameplayEvent::WindowExited(id, w.id.clone()));
+            events.push(emit(GameplayEvent::WindowExited(id, w.id.clone()), None));
         }
         for w in boundary.entries {
             open.insert((w.ordinal, &w.id));
-            events.push(GameplayEvent::WindowEntered(id, w.id.clone()));
+            events.push(emit(GameplayEvent::WindowEntered(id, w.id.clone()), None));
         }
         events.extend(
             boundary
                 .points
                 .into_iter()
-                .map(|ordinal| GameplayEvent::Point(id, ordinal)),
+                .map(|point| emit(GameplayEvent::Point(id, point.ordinal), Some(point))),
         );
         if !open.is_empty()
             && let Some((next, _)) = boundaries.peek()
         {
             for _ in tick..*next {
-                events.extend(
-                    open.iter()
-                        .map(|&(_, window)| GameplayEvent::WindowSample(id, window.clone())),
-                );
+                events.extend(open.iter().map(|&(_, window)| {
+                    emit(GameplayEvent::WindowSample(id, window.clone()), None)
+                }));
             }
         }
     }
+    debug_assert_eq!(events.len(), count);
     attack.cursor = ActionTick(end);
     attack.active_windows = open.into_iter().map(|(_, id)| id.clone()).collect();
     Ok(events)
@@ -151,7 +171,7 @@ impl<'a> sim::Draft<'a> {
             let events = if frozen {
                 Vec::new()
             } else {
-                advance(spec, attack, TickSpan(1))?
+                advance_validated(spec, attack, TickSpan(1), |event, point| (event, point))?
             };
             let origin = origins.get(&key).copied().unwrap_or_default();
             for w in &spec.windows {
@@ -183,18 +203,10 @@ impl<'a> sim::Draft<'a> {
                 }
             }
             self.charge(events.len())?;
-            for event in events {
-                let ordinal = match &event {
-                    GameplayEvent::Point(_, ordinal) => Some(*ordinal),
-                    _ => None,
-                };
+            for (event, point) in events {
                 self.output.events.push(event);
-                if let Some(ordinal) = ordinal {
-                    let point = spec
-                        .events
-                        .iter()
-                        .find(|p| p.tick == tick && p.ordinal == ordinal)
-                        .ok_or(GameplayError::InvalidState)?;
+                if let Some(point) = point {
+                    let ordinal = point.ordinal;
                     let sim_tick = self.state.sim_tick;
                     match &point.kind {
                         PointEventKind::Present(cue) => {
@@ -278,13 +290,10 @@ impl<'a> sim::Draft<'a> {
 mod tests {
     use super::*;
     use fixture::*;
-    #[test]
-    fn long_window_and_sparse_tail_have_no_catalog_record_limit() {
-        let mut spec = sample_catalog_spec().abilities.remove(0);
-        spec.duration = ActionTick(u32::MAX);
-        spec.windows[0].end = ActionTick(65539);
+
+    fn new_attack(spec: &AbilitySpec) -> ActiveAttack {
         let actor = *sample_gameplay_state().actors.keys().next().unwrap();
-        let mut attack = ActiveAttack {
+        ActiveAttack {
             id: AttackId {
                 source: AttackSource::Local,
                 actor,
@@ -293,7 +302,80 @@ mod tests {
             ability_id: spec.id.clone(),
             cursor: ActionTick(0),
             active_windows: Default::default(),
+        }
+    }
+
+    #[test]
+    fn standalone_samples_cannot_amplify_an_oversized_window_id() {
+        let mut spec = sample_catalog_spec().abilities.remove(0);
+        spec.windows[0].id = WindowId("x".repeat(GameplayLimits::MAX.max_id_bytes + 1));
+        let mut attack = new_attack(&spec);
+        assert!(matches!(
+            advance(&spec, &mut attack, TickSpan(2)),
+            Err(GameplayError::LimitExceeded {
+                budget: "identifier bytes",
+                ..
+            })
+        ));
+        assert_eq!(attack.cursor, ActionTick(0));
+    }
+
+    #[test]
+    fn large_spans_count_all_event_kinds_before_expansion_without_advancing() {
+        let mut spec = sample_catalog_spec().abilities.remove(0);
+        let mut attack = new_attack(&spec);
+        let before = attack.clone();
+        // Samples cover [1, duration). The entry, point and final exit add three.
+        for duration in [MAX_TIMELINE_EVENTS as u32 - 1, u32::MAX] {
+            spec.duration = ActionTick(duration);
+            spec.windows[0].end = spec.duration;
+            assert_eq!(
+                advance(&spec, &mut attack, TickSpan(u32::MAX)),
+                Err(GameplayError::LimitExceeded {
+                    budget: "timeline events",
+                    limit: MAX_TIMELINE_EVENTS,
+                    actual: (duration as usize).saturating_add(2),
+                })
+            );
+            assert_eq!(attack, before);
+        }
+    }
+
+    #[test]
+    fn unsorted_catalog_points_dispatch_in_ordinal_order_with_their_own_payloads() {
+        let mut catalog = sample_catalog_asset();
+        let mut state = sample_gameplay_state();
+        let actor = *state.actors.keys().next().unwrap();
+        catalog.spec.abilities[0].events = (1..=2048)
+            .rev()
+            .map(|ordinal| PointEvent {
+                tick: ActionTick(0),
+                ordinal,
+                kind: PointEventKind::Present(CueId(format!("cue-{ordinal}"))),
+            })
+            .collect();
+        let input = GameplayTickInput {
+            commands: vec![GameplayCommand::Transition(TransitionRequest {
+                actor,
+                ability_id: "strike".into(),
+                input_token: None,
+            })],
+            ..Default::default()
         };
+        let output = step_tick(&catalog, &mut state, &input).unwrap();
+        assert_eq!(output.presentation.len(), 2048);
+        for (ordinal, intent) in (1..).zip(output.presentation) {
+            assert_eq!(intent.ordinal, ordinal);
+            assert_eq!(intent.cue, CueId(format!("cue-{ordinal}")));
+        }
+    }
+
+    #[test]
+    fn long_window_and_sparse_tail_have_no_catalog_record_limit() {
+        let mut spec = sample_catalog_spec().abilities.remove(0);
+        spec.duration = ActionTick(u32::MAX);
+        spec.windows[0].end = ActionTick(65539);
+        let mut attack = new_attack(&spec);
         let events = advance(&spec, &mut attack, TickSpan(u32::MAX)).unwrap();
         assert_eq!(events.len(), 65538 + 3);
         assert_eq!(attack.cursor, spec.duration);

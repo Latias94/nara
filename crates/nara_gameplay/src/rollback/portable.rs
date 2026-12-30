@@ -603,6 +603,104 @@ mod tests {
         );
     }
 
+    // Forge a second instance with a valid, distinct serial in both projections.
+    fn duplicate_effect(
+        catalog: &GameplayCatalogAsset,
+        same_source: bool,
+    ) -> (GameplayState, GameplaySnapshot) {
+        let mut state = sample_gameplay_state();
+        let actor = *state.actors.keys().next().unwrap();
+        let id = effects::apply_effect(catalog, &mut state, actor, actor, &"heal".into())
+            .unwrap()
+            .unwrap();
+        let mut saved = capture_snapshot(&state, catalog).unwrap();
+        let mut extra = state.actors[&actor].effects[&id].clone();
+        extra.instance_id = state.next_effect_instance;
+        if !same_source {
+            extra.source = *state.actors.keys().next_back().unwrap();
+        }
+        let mut record = saved.records[0].effects[0].clone();
+        record.instance_id = extra.instance_id.0;
+        record.source = extra.source.into();
+        saved.records[0].effects.push(record);
+        saved.next_effect_instance += 1;
+        state.next_effect_instance.0 += 1;
+        state
+            .actors
+            .get_mut(&actor)
+            .unwrap()
+            .effects
+            .insert(extra.instance_id, extra);
+        (state, saved)
+    }
+
+    #[test]
+    fn both_readers_enforce_per_target_stack_keys_and_allow_independent_instances() {
+        for policy in [
+            StackingPolicy::RejectDuplicate,
+            StackingPolicy::RefreshDuration,
+            StackingPolicy::Stack {
+                max: NonZeroU32::new(2).unwrap(),
+                refresh_duration: true,
+            },
+            StackingPolicy::Independent,
+        ] {
+            for scope in [StackScope::ByTarget, StackScope::BySource] {
+                let mut catalog = sample_catalog_asset();
+                let spec = &mut catalog.spec.effects[0];
+                spec.duration = EffectDuration::Infinite;
+                spec.scope = scope;
+                spec.stacking = Some(policy.clone());
+                for same_source in [true, false] {
+                    let (state, saved) = duplicate_effect(&catalog, same_source);
+                    if policy == StackingPolicy::Independent
+                        || (scope == StackScope::BySource && !same_source)
+                    {
+                        let bytes = export_portable(&state, &catalog).unwrap();
+                        assert_eq!(import_portable(&bytes, &catalog).unwrap(), state);
+                        let restored = restore_snapshot(&saved, &catalog).unwrap();
+                        assert_eq!(capture_snapshot(&restored, &catalog).unwrap(), saved);
+                    } else {
+                        reject(&state, &catalog);
+                        assert_eq!(
+                            restore_snapshot(&saved, &catalog),
+                            Err(GameplayError::InvalidState)
+                        );
+                    }
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn both_readers_reject_overcommitted_expiration_before_rebuilding_state() {
+        let mut catalog = sample_catalog_asset();
+        let leaf = GameplayEffectSpec {
+            id: "leaf".into(),
+            ..catalog.spec.effects[0].clone()
+        };
+        catalog.spec.effects.push(leaf);
+        let spec = &mut catalog.spec.effects[0];
+        spec.duration = EffectDuration::Finite(NonZeroU32::MIN);
+        spec.on_expire = vec!["leaf".into(); 2048];
+        let (state, saved) = duplicate_effect(&catalog, true);
+        let mut bytes = BoundedByteWriter::new(LIMIT.max_cooked_bytes);
+        Encoder::new(Some(&mut bytes)).encode(&state).unwrap();
+        for result in [
+            import_portable(&bytes.into_bytes(), &catalog),
+            restore_snapshot(&saved, &catalog),
+        ] {
+            assert!(matches!(
+                result,
+                Err(GameplayError::LimitExceeded {
+                    budget: "expiration and periodic mutations",
+                    actual: 8194,
+                    ..
+                })
+            ));
+        }
+    }
+
     #[test]
     fn grants_are_an_exact_multiset_and_periods_preserve_phase() {
         let mut catalog = sample_catalog_asset();

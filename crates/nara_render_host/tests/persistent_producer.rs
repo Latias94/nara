@@ -32,9 +32,9 @@ struct Probe {
 }
 struct Source(Rc<RefCell<Probe>>, Option<Arc<TextureLease>>);
 impl PersistentImageProducer for Source {
-    fn plan(&self, _: &ImagePlanContext<'_>) -> Result<ImageProducerPlan, WgpuRenderError> {
+    fn plan(&self, ctx: &ImagePlanContext<'_>) -> Result<ImageProducerPlan, WgpuRenderError> {
         self.0.borrow().plans.update(|n| n + 1);
-        Ok(ImageProducerPlan { new_leases: 1 })
+        Ok(ImageProducerPlan::outputs(ctx.image, 1))
     }
     fn record(
         &mut self,

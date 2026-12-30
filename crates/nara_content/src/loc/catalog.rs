@@ -21,25 +21,6 @@ pub enum LocEntry {
 
 pub type LocValue = LocEntry;
 
-impl LocEntry {
-    pub(super) fn template(&self, category: PluralCategory) -> Option<&str> {
-        self.template_form(category).map(|(_, text)| text)
-    }
-
-    pub(super) fn template_form(
-        &self,
-        category: PluralCategory,
-    ) -> Option<(Option<PluralCategory>, &str)> {
-        match self {
-            Self::Text(text) => Some((None, text)),
-            Self::Plural(forms) => forms
-                .get_key_value(&category)
-                .or_else(|| forms.get_key_value(&PluralCategory::Other))
-                .map(|(&category, text)| (Some(category), text.as_str())),
-        }
-    }
-}
-
 #[derive(Clone, Debug, PartialEq, Eq, thiserror::Error)]
 #[non_exhaustive]
 pub enum LocalizationCatalogError {
@@ -73,7 +54,38 @@ impl PartialEq for LocalizationCatalog {
 struct Catalog {
     locale: LocaleId,
     fallbacks: Vec<LocaleId>,
-    entries: BTreeMap<String, LocEntry>,
+    entries: BTreeMap<String, ValidatedEntry>,
+}
+
+// Keep templates and their derived signatures together through overlays and shared clones.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub(super) struct ValidatedEntry {
+    pub value: LocEntry,
+    pub forms: Box<[(Option<PluralCategory>, template::CompiledTemplate)]>,
+}
+
+impl ValidatedEntry {
+    pub fn select(&self, requested: PluralCategory) -> Option<template::TemplateRef<'_>> {
+        let (category, text) = match &self.value {
+            LocEntry::Text(text) => (None, text),
+            LocEntry::Plural(forms) => {
+                let (&category, text) = forms
+                    .get_key_value(&requested)
+                    .or_else(|| forms.get_key_value(&PluralCategory::Other))?;
+                (Some(category), text)
+            }
+        };
+        let (_, compiled) = self.forms.iter().find(|(kind, _)| *kind == category)?;
+        Some(template::TemplateRef {
+            category,
+            text,
+            compiled,
+        })
+    }
+
+    pub fn accepts(&self, name: &str) -> bool {
+        self.forms.iter().any(|(_, form)| form.names.contains(name))
+    }
 }
 
 impl LocalizationCatalog {
@@ -116,33 +128,44 @@ impl LocalizationCatalog {
         if fallbacks.len() > MAX_FALLBACKS {
             return Err(LocalizationCatalogError::TooManyFallbacks);
         }
-        for (key, entry) in &entries {
+        let mut validated = BTreeMap::new();
+        for (key, entry) in entries {
             if key.is_empty() {
                 return Err(LocalizationCatalogError::EmptyKey);
             }
-            let check = |category, text| {
-                template::validate(text).map_err(|source| LocalizationCatalogError::Template {
-                    key: key.clone(),
-                    category,
-                    source,
-                })
+            let compile = |category, text: &str| {
+                template::CompiledTemplate::new(text)
+                    .map(|form| (category, form))
+                    .map_err(|source| LocalizationCatalogError::Template {
+                        key: key.clone(),
+                        category,
+                        source,
+                    })
             };
-            match entry {
-                LocEntry::Text(text) => check(None, text)?,
+            let forms = match &entry {
+                LocEntry::Text(text) => vec![compile(None, text)?],
                 LocEntry::Plural(forms) => {
                     if !forms.contains_key(&PluralCategory::Other) {
-                        return Err(LocalizationCatalogError::MissingOther { key: key.clone() });
+                        return Err(LocalizationCatalogError::MissingOther { key });
                     }
-                    for (category, text) in forms {
-                        check(Some(*category), text)?;
-                    }
+                    forms
+                        .iter()
+                        .map(|(&category, text)| compile(Some(category), text))
+                        .collect::<Result<Vec<_>, _>>()?
                 }
-            }
+            };
+            validated.insert(
+                key,
+                ValidatedEntry {
+                    value: entry,
+                    forms: forms.into_boxed_slice(),
+                },
+            );
         }
         Ok(Self(Arc::new(Catalog {
             locale,
             fallbacks,
-            entries,
+            entries: validated,
         })))
     }
 
@@ -158,6 +181,10 @@ impl LocalizationCatalog {
 
     #[must_use]
     pub fn get(&self, key: &str) -> Option<&LocValue> {
+        Some(&self.validated(key)?.value)
+    }
+
+    pub(super) fn validated(&self, key: &str) -> Option<&ValidatedEntry> {
         self.0.entries.get(key)
     }
 
@@ -165,8 +192,13 @@ impl LocalizationCatalog {
         self.0.entries.keys().map(String::as_str)
     }
 
-    pub(super) fn entries(&self) -> &BTreeMap<String, LocEntry> {
-        &self.0.entries
+    pub(super) fn entries(&self) -> impl Iterator<Item = (&String, &LocEntry)> {
+        self.validated_entries()
+            .map(|(key, entry)| (key, &entry.value))
+    }
+
+    pub(super) fn validated_entries(&self) -> impl Iterator<Item = (&String, &ValidatedEntry)> {
+        self.0.entries.iter()
     }
 
     #[must_use]

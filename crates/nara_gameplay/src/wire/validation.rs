@@ -333,6 +333,7 @@ pub(crate) fn validate(c: &GameplayCatalogSpec) -> Result<()> {
         expiry.insert(&e.id, e.on_expire.iter().collect());
     }
     reaction_depth(c, topological("effect expiration", expiry)?)?;
+    crate::effects::budget::validate_expansions(c)?;
     let mut immediate = BTreeMap::new();
     for a in &c.abilities {
         validate_ability(c, a)?;
@@ -464,17 +465,42 @@ fn validate_pulses(ability: &AbilitySpec) -> Result<()> {
         })
         .collect();
     boxes.sort_unstable_by_key(|(g, w, _, _)| (*g, w.start, w.ordinal));
-    for (i, &(group, w, p, damage)) in boxes.iter().enumerate() {
-        for &(other, v, q, payload) in &boxes[i + 1..] {
-            if other != group || v.start >= w.end {
-                break;
+    let mut comparisons = 0;
+    for group in boxes.chunk_by(|a, b| a.0 == b.0) {
+        if group.len() < 2 {
+            continue;
+        }
+        let mut active = BTreeSet::<(&DamageSpec, usize)>::new();
+        let mut endings = BTreeSet::<(ActionTick, usize)>::new();
+        for (i, &(_, w, p, damage)) in group.iter().enumerate() {
+            while let Some(&(end, j)) = endings.first()
+                && end <= w.start
+            {
+                endings.pop_first();
+                active.remove(&(group[j].3, j));
             }
-            if payload != damage && common_pulse(w, p, v, q) {
-                return Err(invalid(
-                    ability.id.as_str(),
-                    "conflicting damage for a shared hit pulse",
-                ));
+            // Skip the entire equal-damage range. Keep distinct starts even when
+            // phases coincide, since pulse numbers are relative to each start.
+            let others = active
+                .range(..(damage, 0))
+                .chain(active.range((damage, i)..));
+            for &(_, j) in others {
+                comparisons += 1;
+                limit(
+                    "hit pulse comparisons",
+                    comparisons,
+                    MAX.max_collision_pairs,
+                )?;
+                let (_, v, q, _) = group[j];
+                if common_pulse(v, q, w, p) {
+                    return Err(invalid(
+                        ability.id.as_str(),
+                        "conflicting damage for a shared hit pulse",
+                    ));
+                }
             }
+            active.insert((damage, i));
+            endings.insert((w.end, i));
         }
     }
     Ok(())

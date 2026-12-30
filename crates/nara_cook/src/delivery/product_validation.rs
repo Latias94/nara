@@ -243,7 +243,8 @@ pub(crate) fn decode<'a>(
             decoded = Decoded::Audio(codec);
         }
         NpakEntryKind::Font => {
-            nara_ui::FontFace::validate_bytes(bytes, 0).map_err(|error| error.to_string())?;
+            nara_asset_formats::font::FontContainer::validate_bytes(bytes)
+                .map_err(|error| error.to_string())?;
         }
         NpakEntryKind::TileSet => {
             let tileset = TileSetAsset::from_cooked(bytes).map_err(|error| error.to_string())?;

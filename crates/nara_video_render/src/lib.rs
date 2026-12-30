@@ -416,15 +416,14 @@ impl PersistentImageProducer for VideoTexture {
         {
             return Err(WgpuRenderError::InvalidTarget("video target"));
         }
-        Ok(ImageProducerPlan {
-            new_leases: if s.input.is_none() {
-                usize::from(s.clear_pending || c.committed.is_none())
-            } else if s.pool.as_ref().is_none_or(|p| p.epoch != c.epoch) {
-                s.count
-            } else {
-                usize::from(s.clear_pending)
-            },
-        })
+        let new_leases = if s.input.is_none() {
+            usize::from(s.clear_pending || c.committed.is_none())
+        } else if s.pool.as_ref().is_none_or(|p| p.epoch != c.epoch) {
+            s.count
+        } else {
+            usize::from(s.clear_pending)
+        };
+        Ok(ImageProducerPlan::outputs(c.image, new_leases))
     }
     fn record(&mut self, c: &mut ImageProducerContext<'_>) -> Result<ImageProduction> {
         let s = &mut *self.state.borrow_mut();

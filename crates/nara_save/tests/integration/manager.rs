@@ -39,6 +39,38 @@ fn config() -> SaveManagerConfig<Progress> {
 }
 
 #[test]
+fn desktop_coordinates_are_checked_before_opening_or_writing() {
+    let store = || SaveStore::for_app_role("night-relay", "settings").unwrap();
+    for (app, role) in [("other", "settings"), ("night-relay", "game")] {
+        let cfg = SaveManagerConfig::<Progress>::for_app(app, "slot")
+            .unwrap()
+            .with_role(role);
+        let mismatch = |error| match error {
+            SaveError::WrongNamespace { expected, actual } => {
+                expected == "other" && actual == "night-relay"
+            }
+            SaveError::WrongSlotRole {
+                expected, actual, ..
+            } => expected == "settings" && actual == "game",
+            _ => false,
+        };
+        assert!(
+            DesktopSaveSlot::try_with_store_blocking(cfg.clone(), store()).is_err_and(mismatch)
+        );
+        for mut slot in [
+            DesktopSaveSlot::with_store(cfg.clone(), store()),
+            DesktopSaveSlot::with_store_blocking(cfg.clone(), store()),
+        ] {
+            slot.poll(Duration::MAX);
+            assert!(matches!(slot.status(), SaveSlotStatus::Error(_)));
+            assert!(slot.checkpoint(Progress::new(1, 0)).is_err_and(mismatch));
+            assert!(slot.flush_blocking().is_err_and(mismatch));
+            assert!(SaveManager::default().try_insert(slot).is_err_and(mismatch));
+        }
+    }
+}
+
+#[test]
 fn plain_schema_round_trips_through_store_and_managed_slot() {
     let config = config();
     let key = config.slot.clone();

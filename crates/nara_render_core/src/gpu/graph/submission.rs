@@ -161,7 +161,7 @@ impl SubmissionPlan {
         resources: &mut GpuFrameResources,
         world: nara_ecs::bevy_ecs::world::WorldId,
         epoch: super::GpuEpoch,
-    ) -> Result<(), WgpuRenderError> {
+    ) -> Result<u64, WgpuRenderError> {
         resources.submission_fields.check_updates(
             world,
             epoch,

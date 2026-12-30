@@ -383,6 +383,8 @@ pub enum SaveError {
     InitializationTimedOut,
     #[error("save database version changed")]
     VersionChange,
+    #[error("save database was created by a newer version of the application")]
+    UnsupportedDatabaseVersion,
     #[error("outcome of save operation {operation_id:?} is indeterminate")]
     Indeterminate { operation_id: SaveOperationId },
     #[error("receipt for save operation {operation_id:?} is present but unconfirmed")]

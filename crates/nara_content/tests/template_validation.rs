@@ -133,6 +133,124 @@ fn catalog_validate_template_call_catches_missing_keys_args_plurals_and_budget()
 }
 
 #[test]
+fn strict_formatting_tracks_fallback_overlays_and_preserves_shared_catalogs() {
+    let mut loc = Localization::new(locale("fr-CA"), locale("en"));
+    loc.register_catalog(catalog("fr-CA", &["de"], &[]));
+    loc.register_catalog(catalog(
+        "fr",
+        &[],
+        &[("line", LocEntry::Text("Bonjour".into()))],
+    ));
+    let base = catalog(
+        "de",
+        &["fr-CA"],
+        &[("line", LocEntry::Text("{{{name}}} / {name}".into()))],
+    );
+    loc.register_catalog(base.clone());
+    let args = [
+        ("name", LocArg::Str("Ada")),
+        ("name", LocArg::Str("ignored")),
+    ];
+    assert_eq!(
+        loc.format_strict("line", &args, None).unwrap(),
+        "{Ada} / Ada"
+    );
+    assert_eq!(
+        loc.validate_key_signature("line", &["name"], false)
+            .unwrap(),
+        locale("de")
+    );
+
+    loc.merge_locale_catalog(catalog(
+        "de",
+        &[],
+        &[("line", LocEntry::Text("Grüße {hero}!".into()))],
+    ))
+    .unwrap();
+    assert_eq!(
+        base.validate_template_call("line", &args, None).unwrap(),
+        "{Ada} / Ada"
+    );
+    assert_eq!(
+        loc.format_strict("line", &args, None),
+        Err(TemplateValidationError::PlaceholderMismatch {
+            locale: locale("de"),
+            key: "line".into(),
+            category: None,
+            missing: BTreeSet::from(["hero".into()]),
+            unexpected: BTreeSet::from(["name".into()]),
+        })
+    );
+    assert_eq!(
+        loc.format_strict("line", &[("hero", LocArg::Str("Ada"))], None)
+            .unwrap(),
+        "Grüße Ada!"
+    );
+    assert!(loc.unload_locale(&locale("de")));
+    assert_eq!(
+        loc.format_strict("line", &[], None).unwrap(),
+        loc.tr("line")
+    );
+    assert_eq!(
+        loc.validate_key_signature("line", &[], false).unwrap(),
+        locale("fr")
+    );
+    loc.set_locale(locale("it"));
+    assert_eq!(
+        loc.format_strict("line", &[], None),
+        Err(TemplateValidationError::MissingKey {
+            locale: locale("it"),
+            key: "line".into(),
+        })
+    );
+}
+
+#[test]
+fn strict_plural_calls_check_selected_requirements_and_accept_other_form_arguments() {
+    let mut loc = Localization::new(locale("fr"), locale("ru"));
+    loc.register_catalog(catalog(
+        "ru",
+        &[],
+        &[(
+            "items",
+            LocEntry::Plural(BTreeMap::from([
+                (PluralCategory::One, "{actor} found one".into()),
+                (PluralCategory::Other, "{count} {items}".into()),
+            ])),
+        )],
+    ));
+    let args = [
+        ("actor", LocArg::Str("Ada")),
+        ("items", LocArg::Str("keys")),
+    ];
+    assert_eq!(
+        loc.format_strict("items", &args, Some(21)).unwrap(),
+        "Ada found one"
+    );
+    assert_eq!(
+        loc.format_strict("items", &args, Some(3)).unwrap(),
+        "3 keys"
+    );
+    let bad = [("unknown", LocArg::Int(1))];
+    let error = loc.format_strict("items", &bad, Some(3)).unwrap_err();
+    assert_eq!(
+        error,
+        TemplateValidationError::PlaceholderMismatch {
+            locale: locale("ru"),
+            key: "items".into(),
+            category: Some(PluralCategory::Other),
+            missing: BTreeSet::from(["items".into()]),
+            unexpected: BTreeSet::from(["unknown".into()]),
+        }
+    );
+    assert_eq!(
+        loc.validate_template_call("items", &bad, Some(3))
+            .unwrap_err(),
+        error
+    );
+}
+
+#[test]
 fn validate_key_signature_inspects_all_plural_forms_and_fallback_chain() {
     let en = catalog(
         "en",

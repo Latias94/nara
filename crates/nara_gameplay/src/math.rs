@@ -140,6 +140,17 @@ macro_rules! geometry {
         }
 
         impl $shape {
+            pub(crate) fn x_interval(self) -> (i64, i64) {
+                match self {
+                    Self::$ball { center, radius } => {
+                        let x = i64::from(center.x.raw());
+                        let radius = i64::from(radius.raw());
+                        (x - radius, x + radius)
+                    }
+                    Self::Aabb { min, max } => (min.x.raw().into(), max.x.raw().into()),
+                }
+            }
+
             pub fn validate(self) -> Result<(), GameplayError> {
                 match self {
                     Self::$ball { radius, .. } if radius.raw() < 0 => Err(InvalidGeometry),

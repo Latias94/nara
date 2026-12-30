@@ -7,6 +7,55 @@ pub use capture::{ExternalCaptureController, ExternalCaptureGuard};
 
 #[cfg(all(feature = "wgpu", not(target_family = "wasm")))]
 pub mod pipelined;
+#[cfg(feature = "wgpu")]
+pub use nara_render_core::gpu::{AdapterFacts, RenderConfigCustomizer, ResolvedRenderConfig};
+
+/// Install adapter defaults and retain explicit game settings across device recovery.
+#[cfg(feature = "wgpu")]
+pub fn install_render_config(world: &mut nara_ecs::World, gpu: &nara_render_core::gpu::GpuContext) {
+    apply_render_config(world, &gpu.adapter_facts());
+}
+
+#[cfg(feature = "wgpu")]
+fn apply_render_config(world: &mut nara_ecs::World, facts: &AdapterFacts) {
+    use nara_ecs::bevy_ecs::change_detection::Tick;
+
+    #[derive(Clone, Copy, Default, nara_ecs::Resource)]
+    struct HostDefaults {
+        memory: Option<Tick>,
+        quality: Option<Tick>,
+    }
+
+    fn install<T: nara_ecs::Resource>(
+        world: &mut nara_ecs::World,
+        value: T,
+        installed: Option<Tick>,
+    ) -> Option<Tick> {
+        if world
+            .get_resource_change_ticks::<T>()
+            .is_some_and(|ticks| Some(ticks.changed) != installed)
+        {
+            return None;
+        }
+        world.insert_resource(value);
+        world
+            .get_resource_change_ticks::<T>()
+            .map(|ticks| ticks.changed)
+    }
+
+    let config = facts.resolve_config(world.get_resource());
+    let mut defaults = world
+        .get_resource::<HostDefaults>()
+        .copied()
+        .unwrap_or_default();
+    defaults.memory = install(world, config.memory, defaults.memory);
+    defaults.quality = install(world, config.quality, defaults.quality);
+    world.insert_resource(defaults);
+    world.insert_resource(config);
+    // A game may write the same value immediately, before the next schedule runs.
+    world.increment_change_tick();
+}
+
 mod startup;
 pub use startup::{StartupPhase, StartupProgress};
 

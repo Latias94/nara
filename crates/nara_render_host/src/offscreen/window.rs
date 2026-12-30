@@ -103,7 +103,16 @@ impl OffscreenRunner {
             self.readback = Default::default();
             let old = std::mem::replace(&mut self.renderer, Renderer::new(gpu));
             *self.renderer.passes_mut() = old.retire_lost();
+            let outcome = self.runtime.with_driver_scope(|scope| {
+                scope.with_world_mut(|world| {
+                    crate::install_render_config(world, self.renderer.context())
+                })
+            })?;
+            if let Some(fault) = outcome.post_operation_fault {
+                return Err(nara_app::RuntimeScopeError::Faulted { fault }.into());
+            }
         }
+        let machine = self.runtime.world().resource::<Lifecycle>();
         if let Some(ticket) =
             machine.dispatch_due(machine.window(window).and_then(|w| w.recovery.scheduled))?
         {

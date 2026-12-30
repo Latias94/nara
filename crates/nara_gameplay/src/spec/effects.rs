@@ -18,6 +18,7 @@ pub enum StackScope {
 
 #[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord, Hash)]
 #[cfg_attr(feature = "serde", derive(serde::Serialize, serde::Deserialize))]
+#[cfg_attr(feature = "serde", serde(deny_unknown_fields))]
 pub enum StackingPolicy {
     Independent,
     RefreshDuration,
@@ -41,6 +42,7 @@ pub enum EffectClock {
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 #[cfg_attr(feature = "serde", derive(serde::Serialize, serde::Deserialize))]
+#[cfg_attr(feature = "serde", serde(deny_unknown_fields))]
 pub struct GameplayEffectSpec {
     pub id: EffectId,
     pub duration: EffectDuration,

@@ -61,7 +61,7 @@ pub(crate) fn check_roster(
 pub(crate) fn check_record_budget(
     state: &GameplayState,
     limits: GameplayLimits,
-) -> Result<(), GameplayError> {
+) -> Result<usize, GameplayError> {
     let mut total = 0usize;
     let mut add = |n| {
         total = total.saturating_add(n);
@@ -95,7 +95,7 @@ pub(crate) fn check_record_budget(
     add(state.pending_settled_effects.len())?;
     #[cfg(feature = "rollback")]
     crate::rollback::check_limits(state)?;
-    Ok(())
+    Ok(total)
 }
 
 pub fn check_state_budgets(
@@ -104,28 +104,6 @@ pub fn check_state_budgets(
     limits: GameplayLimits,
 ) -> Result<(), GameplayError> {
     check_roster(state.actors.len(), catalog, limits)?;
-    check_record_budget(state, limits)?;
-    let mut periodic = 0usize;
-    for actor in state.actors.values() {
-        for effect in actor.effects.values() {
-            let spec = catalog
-                .effect(&effect.effect_id)
-                .ok_or(GameplayError::InvalidState)?;
-            if spec.period.is_some() {
-                // Assume every clock and period align. Reserve one cursor update per effect
-                // and one write per stacked delta, leaving half the tick for other work.
-                periodic = periodic.saturating_add(1).saturating_add(
-                    spec.periodic
-                        .len()
-                        .saturating_mul(effect.stacks.get() as usize),
-                );
-                limit(
-                    "periodic mutations",
-                    limits.max_mutations_per_tick / 2,
-                    periodic,
-                )?;
-            }
-        }
-    }
-    Ok(())
+    let records = check_record_budget(state, limits)?;
+    crate::effects::budget::check_pending(state, catalog, limits, records)
 }

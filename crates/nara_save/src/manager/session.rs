@@ -44,6 +44,7 @@ pub(super) fn is_terminal_write_error(error: &SaveError) -> bool {
     matches!(
         error,
         SaveError::PermissionDenied
+            | SaveError::UnsupportedDatabaseVersion
             | SaveError::QuotaExceeded
             | SaveError::InvalidSlot(_)
             | SaveError::InvalidAppId(_)
@@ -102,6 +103,8 @@ pub(super) struct Session<T, B> {
     merge: Option<Arc<dyn SaveMerge<T>>>,
     migration: Option<Arc<PrepareMigration>>,
     baseline: Baseline,
+    opening_rejected: bool,
+    pub(super) unsupported_database_version: bool,
     copy_digests: (Option<blake3::Hash>, Option<blake3::Hash>),
     verified_primary: bool,
     queued: Option<Pending<T>>,
@@ -125,6 +128,8 @@ impl<T: Schema, B: SaveBackend> Session<T, B> {
             merge: config.merge.clone(),
             migration: config.migration.clone(),
             baseline: Baseline::Reload,
+            opening_rejected: false,
+            unsupported_database_version: false,
             copy_digests: (None, None),
             verified_primary: false,
             queued: None,
@@ -184,6 +189,9 @@ impl<T: Schema, B: SaveBackend> Session<T, B> {
     }
 
     pub(super) fn needs_retry(&self) -> bool {
+        if self.unsupported_database_version {
+            return false;
+        }
         self.import.is_some()
             || !matches!(self.baseline, Baseline::Observed(_))
             || self.unresolved.is_some()
@@ -195,6 +203,9 @@ impl<T: Schema, B: SaveBackend> Session<T, B> {
     }
 
     pub(super) fn begin_import(&mut self, request: ManagedImportRequest) -> Result<(), SaveError> {
+        if self.unsupported_database_version {
+            return Err(SaveError::UnsupportedDatabaseVersion);
+        }
         let super::ManagedImportPolicy::RequireUnchanged = request.policy;
         if !self.store.backend().capabilities().writable {
             return Err(SaveError::PermissionDenied);
@@ -215,6 +226,9 @@ impl<T: Schema, B: SaveBackend> Session<T, B> {
     }
 
     pub(super) fn retry_import(&mut self, id: SaveOperationId) -> Result<(), SaveError> {
+        if self.unsupported_database_version {
+            return Err(SaveError::UnsupportedDatabaseVersion);
+        }
         if !matches!(&self.import,Some(Import::Observe(request,..)) if request.operation_id==id) {
             return Err(SaveError::SlotBusy);
         }
@@ -224,7 +238,8 @@ impl<T: Schema, B: SaveBackend> Session<T, B> {
         Ok(())
     }
     pub(super) fn indeterminate(&self) -> bool {
-        self.import_checked && matches!(self.import, Some(Import::Observe(..)))
+        (self.unsupported_database_version && self.has_pending_write())
+            || (self.import_checked && matches!(self.import, Some(Import::Observe(..))))
     }
     pub(super) fn needs_receipt_check(&self) -> bool {
         !self.import_checked && matches!(self.import, Some(Import::Observe(..)))
@@ -323,6 +338,9 @@ impl<T: Schema, B: SaveBackend> Session<T, B> {
         refresh: bool,
     ) -> Result<(), SaveError> {
         let had_write = self.has_pending_write();
+        if had_write {
+            self.opening_rejected = false;
+        }
         let previous_receipt = self.view.receipt;
         let result = if let Some(import) = self.import.take() {
             let id = self.view.import.as_ref().expect("admitted import").0;
@@ -368,8 +386,13 @@ impl<T: Schema, B: SaveBackend> Session<T, B> {
         };
         match &result {
             Ok(()) => {
+                // A refresh can clear an opening failure, but a write rejection
+                // remains observable until the next request.
+                let recovered_open = self.view.status == SaveSlotStatus::Ready
+                    && std::mem::take(&mut self.opening_rejected);
                 if self.view.receipt == previous_receipt
                     && (had_write
+                        || recovered_open
                         || matches!(
                             self.view.request_state,
                             SaveRequestState::Opening
@@ -382,6 +405,8 @@ impl<T: Schema, B: SaveBackend> Session<T, B> {
                 }
             }
             Err(error) => {
+                self.unsupported_database_version =
+                    matches!(error, SaveError::UnsupportedDatabaseVersion);
                 let terminal =
                     !self.store.backend().capabilities().writable || is_terminal_write_error(error);
                 if terminal {
@@ -401,7 +426,11 @@ impl<T: Schema, B: SaveBackend> Session<T, B> {
                             reason: error.to_string(),
                         };
                     }
-                } else if matches!(self.view.request_state, SaveRequestState::Opening) {
+                } else if matches!(self.view.request_state, SaveRequestState::Opening)
+                    || (self.unsupported_database_version
+                        && matches!(self.view.request_state, SaveRequestState::Retrying { .. }))
+                {
+                    self.opening_rejected = terminal;
                     self.view.request_state = if terminal {
                         SaveRequestState::Rejected(error.to_string())
                     } else {
@@ -807,4 +836,90 @@ enum Reload {
     Unchanged,
     Observed,
     Migration(SaveCommitRequest),
+}
+
+#[cfg(all(test, any(unix, windows)))]
+mod tests {
+    use nara_app::tasks::block_on;
+
+    use super::*;
+    use crate::{MemorySaveBackend, MemorySaveFault, SaveLimits};
+
+    #[derive(Schema)]
+    #[schema(crate = "nara_reflect", id = "test.SessionProgress", version = 1)]
+    struct Progress {
+        level: u16,
+    }
+
+    #[test]
+    fn refresh_clears_only_an_opening_rejection() {
+        let config = SaveManagerConfig::<Progress>::for_app("game", "progress")
+            .unwrap()
+            .with_limits(SaveLimits::new(0, 10).unwrap());
+        let backend = MemorySaveBackend::default();
+        let store = SaveStore::with_backend(backend.clone());
+        block_on(store.commit_async(
+            &config.slot,
+            None,
+            SaveOperationId(1),
+            &Progress { level: 1 },
+        ))
+        .unwrap();
+        let mut session = Session::new(&config, store);
+        assert!(matches!(
+            block_on(session.advance(|_| unreachable!(), false)),
+            Err(SaveError::PayloadTooLarge(_))
+        ));
+        assert!(matches!(
+            session.view.request_state,
+            SaveRequestState::Rejected(_)
+        ));
+        backend.wipe().unwrap();
+        block_on(session.advance(|_| unreachable!(), false)).unwrap();
+        assert_eq!(session.view.status, SaveSlotStatus::Ready);
+        assert_eq!(session.view.request_state, SaveRequestState::Idle);
+
+        session.queue(Progress { level: 2 }, false);
+        assert!(matches!(
+            block_on(session.advance(|_| Ok(SaveOperationId(2)), false)),
+            Err(SaveError::PayloadTooLarge(_))
+        ));
+        let rejection = session.view.request_state.clone();
+        assert!(matches!(rejection, SaveRequestState::Rejected(_)));
+        block_on(session.advance(|_| unreachable!(), true)).unwrap();
+        assert_eq!(session.view.status, SaveSlotStatus::Ready);
+        assert_eq!(session.view.request_state, rejection);
+    }
+
+    #[test]
+    fn only_transient_version_changes_retry_a_checkpoint() {
+        let config = SaveManagerConfig::<Progress>::for_app("game", "progress").unwrap();
+        let backend = MemorySaveBackend::default();
+        let mut session = Session::new(&config, SaveStore::with_backend(backend.clone()));
+        block_on(session.advance(|_| unreachable!(), false)).unwrap();
+        backend
+            .fail_next_commit(MemorySaveFault::VersionChange)
+            .unwrap();
+        session.queue(Progress { level: 1 }, false);
+        assert!(matches!(
+            block_on(session.advance(|_| Ok(SaveOperationId(1)), false)),
+            Err(SaveError::VersionChange)
+        ));
+        assert!(session.needs_retry());
+        block_on(session.advance(|_| Ok(SaveOperationId(2)), false)).unwrap();
+        let receipt = session.view.receipt.unwrap();
+        session.queue(Progress { level: 2 }, false);
+        assert!(matches!(
+            block_on(session.advance(|_| Err(SaveError::UnsupportedDatabaseVersion), false)),
+            Err(SaveError::UnsupportedDatabaseVersion)
+        ));
+        assert!(!session.needs_retry());
+        assert!(!session.has_pending_write());
+        assert!(matches!(
+            session.view.request_state,
+            SaveRequestState::Rejected(_)
+        ));
+        assert_eq!(session.view.receipt, Some(receipt));
+        assert_eq!(session.view.snapshot.as_ref().unwrap().level, 1);
+    }
 }

@@ -1,6 +1,7 @@
 // Serialized into Page.addScriptToEvaluateOnNewDocument. All dependencies live in the page.
 export function installTelemetry(scenario, baselineFrame) {
   const waves = scenario === "waves_10b_10e", wave11 = scenario === "wave11";
+  const font = scenario === "font_phase0";
   const stats = () => Object.create(null);
   const audio = { gestures: 0, worklets: 0, audibleChunks: 0, peak: 0 };
   const live = scenario === "dw5_wt" || scenario === "dw5_ws_fallback";
@@ -45,7 +46,7 @@ export function installTelemetry(scenario, baselineFrame) {
     collision: () => { state.collisions += 1; },
   };
   let activeFrame;
-  if (waves || wave11) {
+  if (waves || wave11 || font) {
     Object.assign(gpu, { frames: [], engineCompleted: 0, engineFailed: 0 });
     Object.assign(api, {
       grade: false,
@@ -90,6 +91,32 @@ export function installTelemetry(scenario, baselineFrame) {
         }
       },
     });
+  }
+  if (font) {
+    const telemetry = globalThis.__naraWebgpuTelemetry = state.font_phase0 = {
+      opfs_calls: 0, saw_deferred: false, settled: false, locale_switched: false,
+    };
+    wrap(globalThis.StorageManager?.prototype, "getDirectory", (native) => function (...args) {
+      telemetry.opfs_calls++;
+      return Reflect.apply(native, this, args);
+    });
+    api.fontBudget = (budget) => { telemetry.budget = budget; };
+    api.fontPanel = (name, work) => {
+      if (!activeFrame || activeFrame[name]) return failure("font", "Unexpected panel report");
+      activeFrame[name] = work;
+      const { frame, screen, world } = activeFrame;
+      if (!screen || !world) return;
+      if (frame === 0) telemetry.saw_deferred = screen.has_deferred_glyphs && screen.pressure === "WorkQuota";
+      telemetry.pressure = screen.pressure;
+      telemetry.screen_glyphs = screen.glyphs;
+      telemetry.world_glyphs = world.glyphs;
+      telemetry.face_signatures = { screen: screen.face_signature, world: world.face_signature };
+      telemetry.locale_switched = screen.locale === "zh-Hans" && world.locale === "zh-Hans";
+      telemetry.settled = [screen, world].every((panel) => panel.glyphs > 0 && panel.draws > 0 &&
+        !panel.has_deferred_glyphs && panel.pending === 0 && panel.pressure === "None");
+      // Hold each settled presentation until CDP has captured it.
+      if (telemetry.settled) api.lastFrame = frame;
+    };
   }
   if (wave11) {
     gpu.allocations = { buffers: 0, textures: 0, submissionProofBuffers: 0, readbackBuffers: 0 };

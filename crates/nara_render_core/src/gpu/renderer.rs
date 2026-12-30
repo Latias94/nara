@@ -459,6 +459,7 @@ pub struct Renderer<P = RenderPassRegistry> {
     error_cursor: u64,
     resources: GpuFrameResources,
     memory_budget: RenderMemoryBudget,
+    idle_budget_override: Option<u64>,
     surface_pixels: HashMap<WindowId, u64>,
     canvas: CanvasPipelines,
     post_process: SceneComposite,
@@ -493,6 +494,7 @@ impl<P> Renderer<P> {
             error_cursor: self.error_cursor,
             resources: self.resources,
             memory_budget: self.memory_budget,
+            idle_budget_override: self.idle_budget_override,
             surface_pixels: self.surface_pixels,
             canvas: self.canvas,
             post_process: self.post_process,
@@ -567,6 +569,7 @@ impl Renderer {
             error_cursor: 0,
             resources,
             memory_budget: RenderMemoryBudget::for_target(),
+            idle_budget_override: None,
             surface_pixels: HashMap::new(),
             canvas: CanvasPipelines::default(),
             post_process: SceneComposite::default(),
@@ -680,14 +683,17 @@ impl Renderer {
         if let Ok(owner) = self.context.owner() {
             let _ = self.context.collect(&owner);
         }
-        self.memory_budget.idle_texture_budget_bytes = budget_bytes;
+        self.idle_budget_override = Some(budget_bytes);
         self.refresh_memory_budget(None);
     }
 
     fn refresh_memory_budget(&mut self, budget: Option<&RenderMemoryBudget>) {
         let pixels = self.surface_pixels.values().copied().max().unwrap_or(0);
-        self.resources
-            .apply_budget(budget.copied().unwrap_or(self.memory_budget), pixels);
+        let mut budget = budget.copied().unwrap_or(self.memory_budget);
+        if let Some(cap) = self.idle_budget_override {
+            budget.idle_texture_budget_bytes = budget.idle_texture_budget_bytes.min(cap);
+        }
+        self.resources.apply_budget(budget, pixels);
     }
 
     pub fn passes(&self) -> &RenderPassRegistry {

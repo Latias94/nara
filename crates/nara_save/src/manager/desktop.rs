@@ -35,6 +35,7 @@ struct DesktopWork<T, B> {
 #[derive(Resource)]
 pub struct DesktopSaveSlot<T, B = FileSaveBackend> {
     pub(super) closing: bool,
+    session_lost: bool,
     unreported_rejection: Option<SaveError>,
     namespace: Arc<str>,
     role: Arc<str>,
@@ -82,8 +83,9 @@ impl<T: Schema, B: SaveBackend + Send + Sync + 'static> DesktopSaveSlot<T, B> {
         let namespace = Arc::clone(&config.namespace);
         let role = Arc::clone(&config.role);
         let key = config.slot.clone();
-        Self {
+        let mut slot = Self {
             closing: false,
+            session_lost: false,
             unreported_rejection: None,
             namespace,
             role,
@@ -96,7 +98,43 @@ impl<T: Schema, B: SaveBackend + Send + Sync + 'static> DesktopSaveSlot<T, B> {
             idle: Some(Session::new_blocking(&config, store)),
             queued: None,
             retry_in: Duration::ZERO,
+        };
+        if let Err(error) = slot.check_coordinates() {
+            slot.view.request_state = SaveRequestState::Rejected(error.to_string());
+            slot.view
+                .transition(&slot.key, SaveSlotStatus::Error(error.to_string()));
         }
+        slot
+    }
+
+    // A mismatched store stays idle, even for the constructors that expose startup
+    // failures via status. A dispatched session has already passed this check.
+    pub(super) fn check_coordinates(&self) -> Result<(), SaveError> {
+        if self.session_lost || (self.idle.is_none() && self.task.is_none()) {
+            // An unwinding inline worker lost its session. Do not accept orphan writes.
+            return Err(SaveError::Aborted);
+        }
+        let Some((namespace, role)) = self
+            .idle
+            .as_ref()
+            .and_then(|session| session.store.backend().storage_coordinates())
+        else {
+            return Ok(());
+        };
+        if namespace != self.namespace() {
+            return Err(SaveError::WrongNamespace {
+                expected: self.namespace().to_owned(),
+                actual: namespace.to_owned(),
+            });
+        }
+        if role != self.role() {
+            return Err(SaveError::WrongSlotRole {
+                slot: self.key.as_str().to_owned(),
+                expected: role.to_owned(),
+                actual: self.role().to_owned(),
+            });
+        }
+        Ok(())
     }
 
     /// Creates the slot and blocks until the initial load/migration pass settles.
@@ -110,6 +148,9 @@ impl<T: Schema, B: SaveBackend + Send + Sync + 'static> DesktopSaveSlot<T, B> {
     /// Observes completed background I/O and dispatches queued writes or retries without blocking.
     /// Drive with unscaled frame time even during a gameplay pause.
     pub fn poll(&mut self, real_delta: Duration) {
+        if self.session_lost {
+            return;
+        }
         self.retry_in = self.retry_in.saturating_sub(real_delta);
         if let Some(work) = &mut self.task {
             let Some(completed) = block_on(poll_once(&mut work.task)) else {
@@ -141,13 +182,14 @@ impl<T: Schema, B: SaveBackend + Send + Sync + 'static> DesktopSaveSlot<T, B> {
     }
 
     async fn settle(&mut self, blocking: bool) -> Result<(), SaveError> {
+        self.check_coordinates()?;
         let mut last_result = self.complete_work(blocking).await;
         // One forced pass bypasses frame backoff and reconciles any unresolved receipt.
         if (self.queued.is_some() || (last_result.is_ok() && self.has_pending_write()))
             && let Some(session) = self.prepare_work(true)
         {
             let result = if blocking {
-                let (session, result) = Self::advance(session);
+                let (session, result) = self.advance_inline(session);
                 self.finish_result(session, result)
             } else {
                 self.dispatch(session);
@@ -258,6 +300,7 @@ impl<T: Schema, B: SaveBackend + Send + Sync + 'static> DesktopSaveSlot<T, B> {
     }
 
     fn enqueue(&mut self, value: Option<T>) -> Result<(), SaveError> {
+        self.check_coordinates()?;
         if self.closing {
             return Err(SaveError::Closing);
         }
@@ -303,15 +346,31 @@ impl<T: Schema, B: SaveBackend + Send + Sync + 'static> DesktopSaveSlot<T, B> {
         }
     }
 
-    fn advance(mut session: Session<T, B>) -> Completed<T, B> {
-        session.direct_blocking = true;
-        let result = block_on(session.advance(|_| SaveOperationId::generate(), false));
-        (session, result)
+    fn advance_inline(&mut self, mut session: Session<T, B>) -> Completed<T, B> {
+        // Publish the terminal state before propagating a backend or merge panic.
+        // The partially advanced session must never be reused.
+        let result = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+            session.direct_blocking = true;
+            block_on(session.advance(|_| SaveOperationId::generate(), false))
+        }));
+        match result {
+            Ok(result) => (session, result),
+            Err(payload) => {
+                self.session_lost = true;
+                self.queued = None;
+                let message = SaveError::Aborted.to_string();
+                self.view.request_state = SaveRequestState::Rejected(message.clone());
+                self.view
+                    .transition(&self.key, SaveSlotStatus::Error(message));
+                std::panic::resume_unwind(payload)
+            }
+        }
     }
 
     fn run_inline(&mut self) -> Result<(), SaveError> {
+        self.check_coordinates()?;
         let session = self.idle.take().expect("new slot owns the idle session");
-        let (session, result) = Self::advance(session);
+        let (session, result) = self.advance_inline(session);
         self.finish_result(session, result)
     }
 
@@ -328,7 +387,11 @@ impl<T: Schema, B: SaveBackend + Send + Sync + 'static> DesktopSaveSlot<T, B> {
             None
         };
         let (session, result) = match claimed {
-            Some(session) => Self::advance(session),
+            Some(session) => {
+                // The worker can no longer take this session, even if a codec panics.
+                self.task = None;
+                self.advance_inline(session)
+            }
             None if blocking => crate::wait_for_io(&mut work.task).expect("worker owns session"),
             None => (&mut work.task).await.expect("worker owns session"),
         };
@@ -350,6 +413,7 @@ impl<T: Schema, B: SaveBackend + Send + Sync + 'static> DesktopSaveSlot<T, B> {
         if !(has_queued || session.refresh_import || retry_due || check_receipt) {
             return None;
         }
+        self.check_coordinates().ok()?;
         let mut session = self.idle.take()?;
         match self.queued.take() {
             Some((Some(value), generation)) => {
@@ -392,4 +456,70 @@ impl<T: Schema, B: SaveBackend + Send + Sync + 'static> DesktopSaveSlot<T, B> {
             write_request,
         });
     }
+}
+
+#[test]
+fn panicking_inline_merge_leaves_no_completed_task_to_poll_twice() {
+    for queued in [false, true] {
+        check_inline_panic(queued);
+    }
+}
+
+#[cfg(test)]
+fn check_inline_panic(queued: bool) {
+    use super::SaveAppExt;
+    use crate::{MemorySaveBackend, memory_tests::Progress};
+    use nara_app::{App, RuntimeCloseCause, RuntimeInstance};
+    let config = SaveManagerConfig::<Progress>::for_app("demo", "progress")
+        .unwrap()
+        .with_merge(|_: &Progress, _: &Progress| panic!("merge failed"));
+    let store = SaveStore::with_backend(MemorySaveBackend::default());
+    store.save("progress", &Progress { checkpoint: 1 }).unwrap();
+    let mut slot = DesktopSaveSlot::with_store_blocking(config, store);
+    let mut session = slot.idle.take().unwrap();
+    session.queue(Progress { checkpoint: 2 }, true);
+    // Force the blocking caller to claim the queued session before the worker.
+    slot.task = Some(DesktopWork {
+        pending: Arc::new(Mutex::new(Some(session))),
+        task: io_pool().spawn(async { None }),
+        may_write: true,
+        write_request: true,
+    });
+    if queued {
+        slot.checkpoint(Progress { checkpoint: 3 }).unwrap();
+    }
+    let result = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| slot.flush_blocking()));
+    assert!(result.is_err());
+    assert!(!slot.has_active_task());
+    slot.poll(Duration::MAX);
+    assert!(matches!(slot.flush_blocking(), Err(SaveError::Aborted)));
+    assert!(matches!(slot.delete(), Err(SaveError::Aborted)));
+    assert!(matches!(block_on(slot.flush()), Err(SaveError::Aborted)));
+    assert!(matches!(slot.status(), SaveSlotStatus::Error(_)));
+    assert!(matches!(
+        slot.request_state(),
+        SaveRequestState::Rejected(_)
+    ));
+    assert!(!slot.has_pending_write());
+
+    let mut app = App::new();
+    app.register_save_slot_close(|slot: &mut DesktopSaveSlot<Progress, MemorySaveBackend>| {
+        Some(slot)
+    })
+    .unwrap();
+    app.insert_resource(slot).unwrap();
+    let closing = RuntimeInstance::start(app).unwrap().finish().unwrap_err();
+    assert!(
+        closing
+            .close_evidence()
+            .causes()
+            .iter()
+            .any(|cause| matches!(
+                cause,
+                RuntimeCloseCause::ParticipantError {
+                    code: "save-rejected",
+                    ..
+                }
+            ))
+    );
 }

@@ -8,7 +8,10 @@
 //! - [`NarrativeBoolFormat::LocalizedKeys`]: resolves `true_key` and `false_key` from the target
 //!   catalog/localization table (and validates that both keys exist and take zero placeholders).
 
-use std::collections::{BTreeMap, BTreeSet};
+use std::{
+    borrow::Cow,
+    collections::{BTreeMap, BTreeSet},
+};
 
 use nara_content::loc::{
     LocArg, LocaleId, Localization, LocalizationCatalog, PluralCategory, TemplateValidationError,
@@ -167,8 +170,8 @@ pub enum FormattedDialogueOutput {
 }
 
 struct ResolvedBoolLabels {
-    true_text: String,
-    false_text: String,
+    true_text: Cow<'static, str>,
+    false_text: Cow<'static, str>,
 }
 
 fn template_error_locale(err: &TemplateValidationError, fallback: &LocaleId) -> LocaleId {
@@ -184,8 +187,8 @@ fn template_error_locale(err: &TemplateValidationError, fallback: &LocaleId) -> 
 impl ResolvedBoolLabels {
     fn literal() -> Self {
         Self {
-            true_text: BOOL_TRUE_TEXT.to_owned(),
-            false_text: BOOL_FALSE_TEXT.to_owned(),
+            true_text: Cow::Borrowed(BOOL_TRUE_TEXT),
+            false_text: Cow::Borrowed(BOOL_FALSE_TEXT),
         }
     }
 
@@ -200,8 +203,8 @@ impl ResolvedBoolLabels {
                 true_key,
                 false_key,
             } => {
-                let true_text = match localization.validate_template_call(true_key, &[], None) {
-                    Ok((_, text)) => text,
+                let true_text = match localization.format_strict(true_key, &[], None) {
+                    Ok(text) => Cow::Owned(text),
                     Err(err) => {
                         report.diagnostics.push(NarrativeLocDiagnostic {
                             owner: "bool_format/true_key".to_owned(),
@@ -211,11 +214,11 @@ impl ResolvedBoolLabels {
                                 reason: err.to_string(),
                             },
                         });
-                        BOOL_TRUE_TEXT.to_owned()
+                        Cow::Borrowed(BOOL_TRUE_TEXT)
                     }
                 };
-                let false_text = match localization.validate_template_call(false_key, &[], None) {
-                    Ok((_, text)) => text,
+                let false_text = match localization.format_strict(false_key, &[], None) {
+                    Ok(text) => Cow::Owned(text),
                     Err(err) => {
                         report.diagnostics.push(NarrativeLocDiagnostic {
                             owner: "bool_format/false_key".to_owned(),
@@ -225,7 +228,7 @@ impl ResolvedBoolLabels {
                                 reason: err.to_string(),
                             },
                         });
-                        BOOL_FALSE_TEXT.to_owned()
+                        Cow::Borrowed(BOOL_FALSE_TEXT)
                     }
                 };
                 Self {
@@ -246,23 +249,19 @@ impl ResolvedBoolLabels {
                 true_key,
                 false_key,
             } => {
-                let (_, true_text) = localization
-                    .validate_template_call(true_key, &[], None)
-                    .map_err(|err| NarrativeLocError::InvalidBoolKey {
-                        locale: template_error_locale(&err, localization.active_locale()),
-                        key: true_key.clone(),
-                        message: err.to_string(),
-                    })?;
-                let (_, false_text) = localization
-                    .validate_template_call(false_key, &[], None)
-                    .map_err(|err| NarrativeLocError::InvalidBoolKey {
-                        locale: template_error_locale(&err, localization.active_locale()),
-                        key: false_key.clone(),
-                        message: err.to_string(),
-                    })?;
+                let resolve = |key: &str| {
+                    localization
+                        .format_strict(key, &[], None)
+                        .map(Cow::Owned)
+                        .map_err(|err| NarrativeLocError::InvalidBoolKey {
+                            locale: template_error_locale(&err, localization.active_locale()),
+                            key: key.to_owned(),
+                            message: err.to_string(),
+                        })
+                };
                 Ok(Self {
-                    true_text,
-                    false_text,
+                    true_text: resolve(true_key)?,
+                    false_text: resolve(false_key)?,
                 })
             }
         }
@@ -270,8 +269,8 @@ impl ResolvedBoolLabels {
 
     fn map_value<'a>(&'a self, value: &'a NarrativeValue) -> LocArg<'a> {
         match value {
-            NarrativeValue::Bool(true) => LocArg::Str(self.true_text.as_str()),
-            NarrativeValue::Bool(false) => LocArg::Str(self.false_text.as_str()),
+            NarrativeValue::Bool(true) => LocArg::Str(&self.true_text),
+            NarrativeValue::Bool(false) => LocArg::Str(&self.false_text),
             NarrativeValue::Int(v) => LocArg::Int(*v),
             NarrativeValue::Text(v) => LocArg::Str(v.as_str()),
         }
@@ -323,19 +322,15 @@ impl ValidationTarget<'_> {
 
         // 2. Sample-render with concrete literal values (and placeholder sample strings for
         //    blackboard keys) to enforce output length budgets and Bool->LocArg formatting.
-        let sample_values: Vec<(String, NarrativeValue)> = args
+        let loc_args: Vec<(&str, LocArg<'_>)> = args
             .iter()
             .map(|(name, source)| {
                 let val = match source {
-                    NarrativeArgSource::Literal(v) => v.clone(),
-                    NarrativeArgSource::BlackboardKey(_) => NarrativeValue::Int(0),
+                    NarrativeArgSource::Literal(v) => bools.map_value(v),
+                    NarrativeArgSource::BlackboardKey(_) => LocArg::Int(0),
                 };
-                (name.clone(), val)
+                (name.as_str(), val)
             })
-            .collect();
-        let loc_args: Vec<(&str, LocArg<'_>)> = sample_values
-            .iter()
-            .map(|(name, val)| (name.as_str(), bools.map_value(val)))
             .collect();
         let sample_count = match plural_count {
             None => None,
@@ -364,9 +359,7 @@ impl ValidationTarget<'_> {
             Self::Catalog(catalog) => catalog
                 .validate_template_call(key, &loc_args, sample_count)
                 .map(|_| ()),
-            Self::Localization(loc) => loc
-                .validate_template_call(key, &loc_args, sample_count)
-                .map(|_| ()),
+            Self::Localization(loc) => loc.format_strict(key, &loc_args, sample_count).map(|_| ()),
         };
         if let Err(err) = call_result {
             report.push_template_error(owner, err);
@@ -567,13 +560,12 @@ pub fn format_dialogue_outcome(
     let render_args = |key: &str,
                        args: &BTreeMap<String, NarrativeValue>,
                        plural: Option<i64>|
-     -> Result<String, NarrativeLocError> {
+     -> Result<String, TemplateValidationError> {
         let mapped: Vec<(&str, LocArg<'_>)> = args
             .iter()
             .map(|(name, val)| (name.as_str(), bools.map_value(val)))
             .collect();
-        let (_, text) = localization.validate_template_call(key, &mapped, plural)?;
-        Ok(text)
+        localization.format_strict(key, &mapped, plural)
     };
     match outcome {
         DialogueStepOutcome::Line {
@@ -584,7 +576,7 @@ pub fn format_dialogue_outcome(
             plural_count,
         } => {
             let speaker = match speaker_key {
-                Some(key) => Some(localization.validate_template_call(key, &[], None)?.1),
+                Some(key) => Some(localization.format_strict(key, &[], None)?),
                 None => None,
             };
             let text = render_args(text_key, resolved_args, *plural_count)?;

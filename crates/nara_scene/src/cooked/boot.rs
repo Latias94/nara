@@ -235,13 +235,20 @@ pub fn open_packaged_scene_archive_with<T>(
         .map_err(|error| std::io::Error::new(error.kind(), format!("{}: {error}", path.display())))
 }
 
-/// Preloads the web boot pack and mounts it using the default segmented residency budget.
+/// Preloads the web boot pack and mounts it with the standard Web export budget
+/// (96 MiB input/decode, 128 MiB resident output).
 #[cfg(all(feature = "runtime", target_arch = "wasm32", target_os = "unknown"))]
 pub async fn open_web_scene_archive()
 -> Result<nara_asset::RuntimeAssetSource, nara_asset::AssetLoadError> {
-    use nara_asset::{RuntimeAssetSource, SegmentBudgetConfig};
+    open_web_scene_archive_with_budget(nara_asset::SegmentBudgetConfig::wasm_standard()).await
+}
 
-    RuntimeAssetSource::preload_web_source(SegmentBudgetConfig::default()).await
+/// Mounts the web boot pack with an explicit budget, e.g. `SegmentBudgetConfig::wasm_constrained()`.
+#[cfg(all(feature = "runtime", target_arch = "wasm32", target_os = "unknown"))]
+pub async fn open_web_scene_archive_with_budget(
+    budget: nara_asset::SegmentBudgetConfig,
+) -> Result<nara_asset::RuntimeAssetSource, nara_asset::AssetLoadError> {
+    nara_asset::RuntimeAssetSource::preload_web_source(budget).await
 }
 
 #[cfg(test)]

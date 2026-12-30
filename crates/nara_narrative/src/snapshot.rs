@@ -200,6 +200,12 @@ pub enum NarrativeSnapshotError {
 /// Errors returned while restoring live narrative state from a [`NarrativeSnapshot`].
 #[derive(Debug, Clone, PartialEq, Eq, Error)]
 pub enum NarrativeRestoreError {
+    #[error("missing registered quest catalog '{catalog_id}'")]
+    MissingQuestCatalog { catalog_id: String },
+    #[error("multiple loaded catalogs have id '{catalog_id}'")]
+    DuplicateQuestCatalog { catalog_id: String },
+    #[error("quest '{quest_id}' belongs to multiple loaded catalogs")]
+    QuestIdConflict { quest_id: String },
     #[error(transparent)]
     Snapshot(#[from] NarrativeSnapshotError),
     #[error("content digest mismatch for '{asset_id}' (saved {expected}, loaded {actual})")]
@@ -360,9 +366,12 @@ impl NarrativeSnapshot {
             });
         }
         let mut seen_catalogs = BTreeSet::new();
+        let mut seen_products = BTreeSet::new();
         for record in &self.quest_catalogs {
             validate_identifier(&record.catalog_id, "snapshot catalog_id")?;
-            if !seen_catalogs.insert(record.catalog_id.as_str()) {
+            if !seen_catalogs.insert(record.catalog_id.as_str())
+                || !seen_products.insert(record.catalog)
+            {
                 return Err(NarrativeSnapshotError::DuplicateCatalogRecord {
                     catalog_id: record.catalog_id.clone(),
                 });
@@ -397,6 +406,22 @@ impl NarrativeSnapshot {
         policy: ContentMismatchPolicy,
     ) -> Result<(QuestTracker, Vec<CatalogReconcileOutcome>), NarrativeRestoreError> {
         self.validate()?;
+        let mut catalog_ids = BTreeSet::new();
+        let mut quest_ids = BTreeSet::new();
+        for &catalog in catalogs {
+            if !catalog_ids.insert(catalog.catalog_id()) {
+                return Err(NarrativeRestoreError::DuplicateQuestCatalog {
+                    catalog_id: catalog.catalog_id().into(),
+                });
+            }
+            for quest in catalog.quests() {
+                if !quest_ids.insert(quest.quest_id.as_str()) {
+                    return Err(NarrativeRestoreError::QuestIdConflict {
+                        quest_id: quest.quest_id.clone(),
+                    });
+                }
+            }
+        }
         let saved_digests: BTreeMap<&str, ContentDigest> = self
             .quest_catalogs
             .iter()

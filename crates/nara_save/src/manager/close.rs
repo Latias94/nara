@@ -21,7 +21,7 @@ pub enum SaveCloseOutcome {
 
 impl<T: Schema, B: ManagedBackend> ManagedSaveSlot<T, B> {
     /// Inspect a slot in the retiring world with that runtime's close evidence.
-    /// Standalone slots and managers that have not begun closing return None.
+    /// Slots that have not begun closing return None.
     pub fn close_outcome(
         &self,
         evidence: &nara_app::RuntimeCloseEvidence,
@@ -41,11 +41,11 @@ impl<T: Schema, B: ManagedBackend> ManagedSaveSlot<T, B> {
         if self.has_active_task() {
             return SaveCloseOutcome::Pending;
         }
-        if self
-            .idle
-            .as_ref()
-            .is_some_and(session::Session::indeterminate)
-        {
+        // Without a worker or an idle session, no queued request can make progress.
+        let Some(session) = &self.idle else {
+            return SaveCloseOutcome::Rejected;
+        };
+        if session.indeterminate() {
             return SaveCloseOutcome::Indeterminate;
         }
         if self.queued.is_none() && matches!(self.request_state(), SaveRequestState::Rejected(_)) {
@@ -61,8 +61,9 @@ impl<T: Schema, B: ManagedBackend> ManagedSaveSlot<T, B> {
     }
 }
 
+type Drive = Box<dyn Fn(&mut World, &mut Outcomes) + Send + Sync>;
 #[derive(Default, Resource)]
-struct Managers(Vec<fn(&mut World, &mut Outcomes)>);
+struct Managers(Vec<Drive>);
 #[derive(Default)]
 struct Outcomes {
     elapsed: Duration,
@@ -72,10 +73,33 @@ struct Outcomes {
 }
 struct Close {
     last_poll: Option<nara_app::Instant>,
-    callbacks: Vec<fn(&mut World, &mut Outcomes)>,
+    callbacks: Vec<Drive>,
 }
 
 pub(super) fn register<T: Schema, B: ManagedBackend>(app: &mut App) -> Result<(), PluginError> {
+    register_driver(app, Box::new(drive::<T, B>))
+}
+
+pub(super) fn standalone<R, T: Schema, B: ManagedBackend>(
+    app: &mut App,
+    slot: fn(&mut R) -> Option<&mut ManagedSaveSlot<T, B>>,
+) -> Result<(), PluginError>
+where
+    R: Resource<Mutability = nara_ecs::bevy_ecs::component::Mutable>,
+{
+    register_driver(
+        app,
+        Box::new(move |world, out| {
+            if let Some(mut owner) = world.get_resource_mut::<R>()
+                && let Some(slot) = slot(&mut owner)
+            {
+                drive_slot(slot, out);
+            }
+        }),
+    )
+}
+
+fn register_driver(app: &mut App, driver: Drive) -> Result<(), PluginError> {
     if !app.world().contains_resource::<Managers>() {
         app.register_close_participant(
             RuntimeCloseParticipantId::new("nara.save"),
@@ -86,10 +110,7 @@ pub(super) fn register<T: Schema, B: ManagedBackend>(app: &mut App) -> Result<()
         )?;
         app.init_resource::<Managers>()?;
     }
-    app.world_mut()?
-        .resource_mut::<Managers>()
-        .0
-        .push(drive::<T, B>);
+    app.world_mut()?.resource_mut::<Managers>().0.push(driver);
     Ok(())
 }
 
@@ -100,24 +121,28 @@ fn drive<T: Schema, B: ManagedBackend>(world: &mut World, out: &mut Outcomes) {
     };
     manager.closing = true;
     for slot in manager.slots.values_mut() {
-        if !slot.closing {
-            slot.retry_in = Duration::ZERO;
-            slot.closing = true;
+        drive_slot(slot, out);
+    }
+}
+
+fn drive_slot<T: Schema, B: ManagedBackend>(slot: &mut ManagedSaveSlot<T, B>, out: &mut Outcomes) {
+    if !slot.closing {
+        slot.retry_in = Duration::ZERO;
+        slot.closing = true;
+    }
+    // Poll even while another schema is blocked. Do not report the receipt for
+    // A until poll has had a chance to dispatch its queued successor B.
+    if slot.outcome() == SaveCloseOutcome::Pending {
+        // A poll is not a second of host time. Keep the web wait clock honest.
+        slot.poll(out.elapsed);
+    }
+    match slot.outcome() {
+        SaveCloseOutcome::Pending | SaveCloseOutcome::TimedOut => {
+            out.pending = true;
         }
-        // Poll even while another schema is blocked. Do not report the receipt for
-        // A until poll has had a chance to dispatch its queued successor B.
-        if slot.outcome() == SaveCloseOutcome::Pending {
-            // A poll is not a second of host time. Keep the web wait clock honest.
-            slot.poll(out.elapsed);
-        }
-        match slot.outcome() {
-            SaveCloseOutcome::Pending | SaveCloseOutcome::TimedOut => {
-                out.pending = true;
-            }
-            SaveCloseOutcome::Indeterminate => out.indeterminate = true,
-            SaveCloseOutcome::Rejected => out.rejected = true,
-            SaveCloseOutcome::Committed(_) | SaveCloseOutcome::Idle => {}
-        }
+        SaveCloseOutcome::Indeterminate => out.indeterminate = true,
+        SaveCloseOutcome::Rejected => out.rejected = true,
+        SaveCloseOutcome::Committed(_) | SaveCloseOutcome::Idle => {}
     }
 }
 impl RuntimeCloseParticipant for Close {

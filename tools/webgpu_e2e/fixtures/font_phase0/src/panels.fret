@@ -1,0 +1,49 @@
+@fret(1)
+
+extern readonly code_font: String
+extern readonly title_font: String
+
+skin Panel {
+    w: 480px
+    h: 300px
+    pad: 36px
+    gap: 14px
+    distribute: .center
+    bg: #112639
+    radius: 16px
+    border_width: 2px
+    border_color: #317986
+}
+
+skin Code {
+    font_size: 18px
+    color: #6fe5da
+}
+
+skin Title {
+    font_size: 40px
+    color: #ffffff
+}
+
+skin Callsign {
+    font_size: 30px
+    color: #edf5ff
+}
+
+export component Hud() {
+    col(skin: Panel, inset_start: 100px, inset_top: 210px) {
+        text("01 / SCREEN HUD", skin: Code, font_family: code_font)
+        text("Night Relay", skin: Title, font_family: title_font)
+        text("夜间中继  ひらがな", skin: Callsign)
+        text("Confirm", key: "confirm", font_size: 14px, color: #ffffff)
+    }
+}
+
+export component Beacon() {
+    col(skin: Panel, bg: #302037, border_color: #b56849) {
+        text("02 / WORLD UI", skin: Code, font_family: code_font, color: #ffb974)
+        text("Signal Tower", skin: Title, font_family: title_font)
+        text("夜间中继  カタカナ", skin: Callsign)
+        text("CH 08   /   144.80 MHz", skin: Code, font_family: code_font, color: #ffb974)
+    }
+}

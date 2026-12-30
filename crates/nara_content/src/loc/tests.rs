@@ -134,6 +134,21 @@ fn po_localization_rejects_malformed_messages() {
 }
 
 #[test]
+fn po_rejects_deeply_wrapped_supported_plural_expressions() {
+    let po = format!(
+        r#"msgid ""
+msgstr ""
+"Plural-Forms: nplurals=2; plural={}n!=1{};\n"
+"#,
+        "(".repeat(65_536),
+        ")".repeat(65_536),
+    );
+    let error = parse_po_localization(&po, "en").unwrap_err().to_string();
+    assert!(error.contains("unsupported Plural-Forms expression"));
+    assert!(error.len() < 512);
+}
+
+#[test]
 fn po_localization_rejects_plural_headers_that_reorder_the_forms() {
     let po = r#"#, fuzzy
 msgid ""

@@ -89,11 +89,13 @@ pub use descriptor::{
 #[cfg(feature = "timestamp-support")]
 pub use device::render_stats_enabled;
 pub use device::{
-    GpuCapabilitiesSummary, GpuContext, GpuDeviceErrors, GpuDeviceRequirements, GpuFeatureTier,
-    GpuMapBuffer, MAX_SAMPLER_BINDING_ARRAY_ELEMENTS, MAX_TEXTURE_BINDING_ARRAY_ELEMENTS,
-    MIN_SAMPLER_BINDING_ARRAY_ELEMENTS, MIN_TEXTURE_BINDING_ARRAY_ELEMENTS, MaterialSubmissionCaps,
-    PlatformLimitProfile, SharedGpuErrorObserver, default_memory_hints_for_tier,
-    resolve_device_limits, resolve_device_limits_from_parts,
+    AdapterFacts, GpuCapabilitiesSummary, GpuContext, GpuDeviceErrors, GpuDeviceRequirements,
+    GpuFeatureTier, GpuMapBuffer, MAX_SAMPLER_BINDING_ARRAY_ELEMENTS,
+    MAX_TEXTURE_BINDING_ARRAY_ELEMENTS, MIN_SAMPLER_BINDING_ARRAY_ELEMENTS,
+    MIN_TEXTURE_BINDING_ARRAY_ELEMENTS, MaterialSubmissionCaps, PipelineRequirementsExt,
+    PlatformLimitProfile, RenderConfigCustomizer, SharedGpuErrorObserver,
+    default_memory_hints_for_tier, device_capability_limits, recommended_budget_preset,
+    resolve_device_limits, resolve_device_limits_for_contract, resolve_device_limits_from_parts,
     supports_safe_multi_draw_indirect_count, validate_custom_pipeline,
 };
 #[cfg(not(target_family = "wasm"))]
@@ -112,9 +114,16 @@ pub use frame_graph::{
 };
 pub use hiz::{DepthPyramid, HizPipelines};
 pub use msaa::{MsaaPipelines, multisampled_color_descriptor};
+pub use nara_render_frame::{
+    DeviceCapabilityLimits, PipelineRequirementViolation, PipelineRequirements, PipelineStage,
+    StageLimit, StageLimitViolation, StageRequirements,
+};
 pub use nara_render_settings::{
     GpuDrivenConfig, ImageMipDemand, MipResidencyStats, MipStreamingConfig, PhysicalImageRevision,
     PlatformTier,
+};
+pub use nara_render_settings::{
+    GpuShaderContract, RenderBudgetPreset, ResolvedRenderConfig, RuntimeRenderProfile,
 };
 pub use output::WgpuImageOutput;
 pub use pass::{

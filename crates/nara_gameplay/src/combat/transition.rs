@@ -76,7 +76,7 @@ fn eligible(
                 domain: "ability",
                 id: request.ability_id.0.clone(),
             })?;
-    super::timeline::validate(spec)?;
+    // Catalog construction already validated the timeline.
     let combat = &actor.combat;
     if actor.clock.remaining.0 > 0
         || combat.stagger_remaining.0 > 0

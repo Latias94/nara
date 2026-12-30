@@ -226,6 +226,10 @@ pub struct GpuFrameResources {
     staged_targets: HashSet<RenderTarget>,
     persistent: HashMap<PersistentTextureKey, PersistentTextures>,
     pending_persistent: HashMap<PersistentTextureKey, PersistentTextures>,
+    // Base admission covers fields, outputs, producers and graph slots. Include
+    // all unique history requests on top, even those first made during recording.
+    submission_bytes: u64,
+    active_byte_limit: Option<u64>,
     planned_history: HistoryPlan,
     history_scratch: HistoryPlan,
     staged_pairs: Vec<(PersistentTextureKey, PersistentTextures)>,
@@ -259,6 +263,8 @@ impl GpuFrameResources {
             staged_targets: HashSet::new(),
             persistent: HashMap::new(),
             pending_persistent: HashMap::new(),
+            submission_bytes: 0,
+            active_byte_limit: None,
             planned_history: HashMap::new(),
             history_scratch: HashMap::new(),
             staged_pairs: Vec::new(),
@@ -500,6 +506,35 @@ impl GpuFrameResources {
         });
     }
 
+    /// Reserve the non-history part of the active budget before evaluating history groups.
+    pub(in crate::gpu) fn admit_submission_bytes(
+        &mut self,
+        bytes: u64,
+        limit: Option<u64>,
+    ) -> Result<(), WgpuRenderError> {
+        Self::check_backing(bytes, limit)?;
+        self.submission_bytes = bytes;
+        self.active_byte_limit = limit;
+        Ok(())
+    }
+
+    pub(in crate::gpu) fn check_backing(
+        requested: u64,
+        limit: Option<u64>,
+    ) -> Result<(), WgpuRenderError> {
+        if let Some(limit) = limit
+            && requested > limit
+        {
+            return Err(WgpuRenderError::ByteBudget {
+                resource: "active render graph attachments",
+                requested,
+                used: 0,
+                limit,
+            });
+        }
+        Ok(())
+    }
+
     /// Plans the union of declared histories before any target records commands.
     pub(in crate::gpu) fn plan_history<'a>(
         &mut self,
@@ -559,6 +594,7 @@ impl GpuFrameResources {
     ) -> Result<Vec<PersistentTextureKey>, WgpuRenderError> {
         let (active, limit) = self.persistent_textures.active_limits();
         // Keep planned originals available for rollback until the resize commits.
+        let mut bytes = self.submission_bytes;
         let mut peak = plan.len();
         let mut needed = 0;
         for (key, desc) in plan {
@@ -568,8 +604,10 @@ impl GpuFrameResources {
                 }
                 peak += 1;
             }
+            bytes = bytes.saturating_add(desc.backing_bytes(false).saturating_mul(2));
             needed += 2 * usize::from(!self.pending_persistent.contains_key(key));
         }
+        Self::check_backing(bytes, self.active_byte_limit)?;
         if peak > limit / 2 {
             return Err(WgpuRenderError::Capacity(
                 "render submission history texture pairs",

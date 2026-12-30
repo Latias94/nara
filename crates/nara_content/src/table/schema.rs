@@ -7,7 +7,7 @@ use nara_reflect::{
     ComponentValueShape,
 };
 
-use super::TableKey;
+use super::{TableKey, TableKeyRef};
 
 pub const MAX_TABLE_COLUMNS: usize = 256;
 pub const MAX_TABLE_ROWS: usize = 65_536;
@@ -243,6 +243,11 @@ impl TableSchema {
 }
 
 impl TableSchema {
+    pub fn resolve_key<'a>(&'a self, row: &'a [ComponentValue]) -> Option<TableKeyRef<'a>> {
+        self.resolve_cell(row, self.primary)
+            .and_then(TableKeyRef::from_value)
+    }
+
     pub fn resolve_cell<'a>(
         &'a self,
         row: &'a [ComponentValue],

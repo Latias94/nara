@@ -23,7 +23,7 @@ use crate::{
     digest::ContentDigest,
     limits::{
         DEFAULT_MAX_QUEST_CASCADE_OPS, MAX_MUTATIONS_PER_NODE, MAX_NODE_ARGS, MAX_OBJECTIVE_TARGET,
-        MAX_QUEST_PREREQUISITES, MAX_QUEST_REWARD_COMMANDS, MAX_QUEST_STAGES,
+        MAX_QUEST_PREREQUISITES, MAX_QUEST_REWARD_COMMANDS, MAX_QUEST_SCAN_OPS, MAX_QUEST_STAGES,
         MAX_QUEST_TRACKER_ENTRIES, MAX_QUESTS, MAX_STAGE_OBJECTIVES, NarrativeValidationError,
         validate_identifier,
     },
@@ -594,8 +594,56 @@ pub enum QuestError {
     },
     #[error("quest evaluation cascade exceeded work budget of {limit} operations")]
     CascadeBudgetExceeded { limit: u32 },
+    #[error("quest evaluation exceeded scan budget of {MAX_QUEST_SCAN_OPS} visits")]
+    ScanBudgetExceeded,
+    #[error("narrative effect sequence exhausted")]
+    SequenceOverflow,
+    #[error("quest catalog capacity exceeded")]
+    CatalogCapacityExceeded,
+    #[error("quest catalog '{catalog_id}' changed identity or content without reconciliation")]
+    CatalogMismatch { catalog_id: String },
+    #[error("quest '{quest_id}' belongs to multiple catalogs")]
+    QuestIdConflict { quest_id: String },
     #[error(transparent)]
     Blackboard(#[from] BlackboardError),
+}
+
+struct ScanBudget(usize);
+
+impl ScanBudget {
+    fn charge(&mut self) -> Result<(), QuestError> {
+        self.0 = self
+            .0
+            .checked_sub(1)
+            .ok_or(QuestError::ScanBudgetExceeded)?;
+        Ok(())
+    }
+
+    fn all<T>(
+        &mut self,
+        items: &[T],
+        mut predicate: impl FnMut(&T) -> bool,
+    ) -> Result<bool, QuestError> {
+        for item in items {
+            self.charge()?;
+            if !predicate(item) {
+                return Ok(false);
+            }
+        }
+        Ok(true)
+    }
+
+    fn condition(
+        &mut self,
+        condition: Option<&NarrativeCondition>,
+        blackboard: &NarrativeBlackboard,
+        default: bool,
+    ) -> Result<bool, QuestError> {
+        match condition {
+            Some(condition) => condition.try_evaluate(blackboard, || self.charge()),
+            None => Ok(default),
+        }
+    }
 }
 
 /// Deterministic tracker over quest states keyed by stable `quest_id`.
@@ -763,7 +811,8 @@ impl QuestTracker {
         self.evaluate_with_budget(catalog, blackboard, DEFAULT_MAX_QUEST_CASCADE_OPS)
     }
 
-    /// Same as [`Self::evaluate`] with an explicit deterministic operation budget.
+    /// Same as [`Self::evaluate`] with an explicit transition budget. Scans are independently
+    /// bounded by [`MAX_QUEST_SCAN_OPS`], including when no transition fires.
     ///
     /// If the budget is exceeded or a mutation errors mid-cascade, both `self` and `blackboard`
     /// are atomically rolled back to their pre-evaluation state.
@@ -777,6 +826,7 @@ impl QuestTracker {
         let mut undo: Vec<(String, Option<crate::blackboard::NarrativeValue>)> = Vec::new();
         let mut events = Vec::new();
         let mut ops: u32 = 0;
+        let mut scans = ScanBudget(MAX_QUEST_SCAN_OPS);
 
         let consume_op = |ops: &mut u32| -> Result<(), QuestError> {
             if *ops >= max_ops {
@@ -790,15 +840,20 @@ impl QuestTracker {
             loop {
                 let mut changed = false;
                 for quest in catalog.quests() {
+                    scans.charge()?;
                     let current_state = self.state(&quest.quest_id).clone();
                     match current_state {
                         QuestState::Completed | QuestState::Failed => continue,
                         QuestState::Inactive => {
-                            if !quest.auto_start || !self.prerequisites_met(quest) {
+                            if !quest.auto_start {
                                 continue;
                             }
-                            if let Some(cond) = &quest.start_condition
-                                && !cond.evaluate(blackboard)
+                            if !scans.all(&quest.prerequisites, |id| self.is_completed(id))?
+                                || !scans.condition(
+                                    quest.start_condition.as_ref(),
+                                    blackboard,
+                                    true,
+                                )?
                             {
                                 continue;
                             }
@@ -839,6 +894,7 @@ impl QuestTracker {
                             // 1. Sync blackboard-driven objective progress deterministically.
                             let mut progress_updated = false;
                             for obj in &stage.objectives {
+                                scans.charge()?;
                                 if let Some(key) = &obj.progress_key
                                     && let Some(val) = blackboard.get_int(key)
                                 {
@@ -870,15 +926,15 @@ impl QuestTracker {
                             }
 
                             // 2. Explicit Conflict Precedence: Failure BEFORE Completion.
-                            let quest_failed = quest
-                                .failure_condition
-                                .as_ref()
-                                .is_some_and(|cond| cond.evaluate(blackboard));
-                            let stage_failed = stage
-                                .failure_condition
-                                .as_ref()
-                                .is_some_and(|cond| cond.evaluate(blackboard));
-                            if quest_failed || stage_failed {
+                            if scans.condition(
+                                quest.failure_condition.as_ref(),
+                                blackboard,
+                                false,
+                            )? || scans.condition(
+                                stage.failure_condition.as_ref(),
+                                blackboard,
+                                false,
+                            )? {
                                 consume_op(&mut ops)?;
                                 blackboard.apply_batch_recording_undo(&quest.on_fail, &mut undo)?;
                                 self.states
@@ -891,24 +947,26 @@ impl QuestTracker {
                             }
 
                             // 3. Stage completion check.
-                            let all_objectives_done = stage.objectives.iter().all(|obj| {
+                            let all_objectives_done = scans.all(&stage.objectives, |obj| {
                                 *progress.get(&obj.objective_id).unwrap_or(&0) >= obj.target_count
-                            });
-                            let stage_cond_met = stage
-                                .completion_condition
-                                .as_ref()
-                                .is_none_or(|cond| cond.evaluate(blackboard));
-                            if !all_objectives_done || !stage_cond_met {
+                            })?;
+                            if !all_objectives_done
+                                || !scans.condition(
+                                    stage.completion_condition.as_ref(),
+                                    blackboard,
+                                    true,
+                                )?
+                            {
                                 continue;
                             }
 
                             let is_final_stage = stage_idx + 1 == quest.stages.len();
                             if is_final_stage {
-                                let quest_cond_met = quest
-                                    .completion_condition
-                                    .as_ref()
-                                    .is_none_or(|cond| cond.evaluate(blackboard));
-                                if !quest_cond_met {
+                                if !scans.condition(
+                                    quest.completion_condition.as_ref(),
+                                    blackboard,
+                                    true,
+                                )? {
                                     continue;
                                 }
                                 consume_op(&mut ops)?;

@@ -696,7 +696,7 @@ impl DialogueSession {
                     node_id: self.current_node_id.clone(),
                 });
             };
-            self.validate_wait_state_for_exact_graph(graph, node)?;
+            self.validate_wait_state(graph, node)?;
             return Ok(ReconcileOutcome::ExactMatch);
         }
         match policy {
@@ -746,7 +746,11 @@ impl DialogueSession {
                             self.wait_state = DialogueWaitState::Ready;
                         }
                     }
-                    DialogueWaitState::Ready | DialogueWaitState::WaitingCommandAck { .. } => {}
+                    // Pending effects cannot be recomputed or silently discarded on migration.
+                    DialogueWaitState::WaitingCommandAck { .. } => {
+                        self.validate_wait_state(graph, node)?;
+                    }
+                    DialogueWaitState::Ready => {}
                 }
                 self.content_digest = graph.content_digest();
                 Ok(ReconcileOutcome::ResumedAtStableNode {
@@ -756,7 +760,7 @@ impl DialogueSession {
         }
     }
 
-    fn validate_wait_state_for_exact_graph(
+    fn validate_wait_state(
         &self,
         graph: &DialogueGraphAsset,
         node: &DialogueNode,

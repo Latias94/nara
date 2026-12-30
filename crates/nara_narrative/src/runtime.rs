@@ -9,7 +9,10 @@
 //! - **Irreversible commands & quest rewards** stay pending on their simulation branch until
 //!   confirmation. The host retains delivery history across restores, including failed replays.
 
-use std::{collections::BTreeMap, sync::Arc};
+use std::{
+    collections::{BTreeMap, BTreeSet},
+    sync::Arc,
+};
 
 use nara_app::{
     App, ConfirmedEffectQueue, ConfirmedEffectRecord, CoreStage, FixedBytes,
@@ -18,8 +21,9 @@ use nara_app::{
     RollbackCompatibility,
 };
 use nara_asset::{
-    ASSET_PLUGIN_ID, AssetAppExt, AssetLoadContext, AssetLoadSet, AssetLoader, AssetProductRef,
-    AssetServer, Assets, Handle, NpakEntryKind, RuntimeAssetMode,
+    ASSET_PLUGIN_ID, Asset, AssetAppExt, AssetLoadContext, AssetLoadSet, AssetLoader,
+    AssetProductRef, AssetServer, AssetSlotRevision, Assets, Handle, NpakEntryKind,
+    RuntimeAssetMode,
 };
 use nara_ecs::{
     Component, Entity, IntoScheduleConfigs, Message, MessageWriter, Res, ResMut, Resource, World,
@@ -34,6 +38,7 @@ use crate::{
         NarrativeStepError,
     },
     digest::ContentDigest,
+    limits::{MAX_CATALOG_RECORDS, MAX_QUEST_REWARD_COMMANDS},
     quest::{QuestCatalogAsset, QuestError, QuestEvent, QuestState, QuestTracker},
     snapshot::{
         ContentMismatchPolicy, NarrativeRestoreError, NarrativeSnapshot, NarrativeSnapshotError,
@@ -135,23 +140,81 @@ impl AssetLoader for QuestCatalogLoader {
 /// rollback fixtures can populate this library directly before starting fixed ticks.
 #[derive(Debug, Default, Resource)]
 pub struct NarrativeAssetLibrary {
-    dialogues: BTreeMap<AssetProductRef, Arc<DialogueGraphAsset>>,
-    quests: BTreeMap<AssetProductRef, Arc<QuestCatalogAsset>>,
-    mounted_dialogues: BTreeMap<AssetProductRef, Handle<DialogueGraphAsset>>,
-    mounted_quests: BTreeMap<AssetProductRef, Handle<QuestCatalogAsset>>,
+    dialogues: NarrativeAssets<DialogueGraphAsset>,
+    quests: NarrativeAssets<QuestCatalogAsset>,
+}
+
+#[derive(Debug)]
+struct NarrativeAssets<T> {
+    resident: BTreeMap<AssetProductRef, T>,
+    mounts: BTreeMap<AssetProductRef, Handle<T>>,
+    revision: Option<AssetSlotRevision>,
+    dirty: bool,
+}
+
+impl<T> Default for NarrativeAssets<T> {
+    fn default() -> Self {
+        Self {
+            resident: BTreeMap::new(),
+            mounts: BTreeMap::new(),
+            revision: None,
+            dirty: false,
+        }
+    }
+}
+
+impl<T: Asset + Clone> NarrativeAssets<T> {
+    fn insert(&mut self, product: AssetProductRef, asset: T) {
+        self.mounts.remove(&product);
+        self.resident.insert(product, asset);
+    }
+
+    fn mount(&mut self, product: AssetProductRef, handle: Handle<T>) {
+        if self.mounts.insert(product, handle) != Some(handle) {
+            self.resident.remove(&product);
+            self.dirty = true;
+        }
+    }
+
+    fn unmount(&mut self, product: AssetProductRef) -> bool {
+        if self.mounts.remove(&product).is_none() {
+            return false;
+        }
+        self.resident.remove(&product);
+        true
+    }
+
+    fn needs_sync(&self, assets: Option<&Assets<T>>) -> bool {
+        !self.mounts.is_empty()
+            && (self.dirty || self.revision != assets.map(Assets::store_revision))
+    }
+
+    fn sync(&mut self, assets: Option<&Assets<T>>, digest: fn(&T) -> ContentDigest) {
+        for (&product, &handle) in &self.mounts {
+            let Some(asset) = assets.and_then(|store| store.get(handle)) else {
+                self.resident.remove(&product);
+                continue;
+            };
+            if self.resident.get(&product).map(digest) != Some(digest(asset)) {
+                self.resident.insert(product, asset.clone());
+            }
+        }
+        self.revision = assets.map(Assets::store_revision);
+        self.dirty = false;
+    }
 }
 
 impl NarrativeAssetLibrary {
     pub fn insert_dialogue(&mut self, product: AssetProductRef, graph: DialogueGraphAsset) {
-        self.dialogues.insert(product, Arc::new(graph));
+        self.dialogues.insert(product, graph);
     }
 
     pub fn insert_quest_catalog(&mut self, product: AssetProductRef, catalog: QuestCatalogAsset) {
-        self.quests.insert(product, Arc::new(catalog));
+        self.quests.insert(product, catalog);
     }
 
     pub fn mount_dialogue(&mut self, product: AssetProductRef, handle: Handle<DialogueGraphAsset>) {
-        self.mounted_dialogues.insert(product, handle);
+        self.dialogues.mount(product, handle);
     }
 
     pub fn mount_quest_catalog(
@@ -159,17 +222,27 @@ impl NarrativeAssetLibrary {
         product: AssetProductRef,
         handle: Handle<QuestCatalogAsset>,
     ) {
-        self.mounted_quests.insert(product, handle);
+        self.quests.mount(product, handle);
+    }
+
+    /// Drops the handle and its resident copy. Directly inserted graphs are unaffected.
+    pub fn unmount_dialogue(&mut self, product: AssetProductRef) -> bool {
+        self.dialogues.unmount(product)
+    }
+
+    /// Drops the handle and its resident copy. Directly inserted catalogs are unaffected.
+    pub fn unmount_quest_catalog(&mut self, product: AssetProductRef) -> bool {
+        self.quests.unmount(product)
     }
 
     #[must_use]
     pub fn dialogue(&self, product: AssetProductRef) -> Option<&DialogueGraphAsset> {
-        self.dialogues.get(&product).map(Arc::as_ref)
+        self.dialogues.resident.get(&product)
     }
 
     #[must_use]
     pub fn quest_catalog(&self, product: AssetProductRef) -> Option<&QuestCatalogAsset> {
-        self.quests.get(&product).map(Arc::as_ref)
+        self.quests.resident.get(&product)
     }
 
     #[must_use]
@@ -177,16 +250,15 @@ impl NarrativeAssetLibrary {
         &self,
         catalog_id: &str,
     ) -> Option<(AssetProductRef, &QuestCatalogAsset)> {
-        self.quests
-            .iter()
+        self.quest_catalogs()
             .find(|(_, catalog)| catalog.catalog_id() == catalog_id)
-            .map(|(&product, catalog)| (product, catalog.as_ref()))
     }
 
     pub fn quest_catalogs(&self) -> impl Iterator<Item = (AssetProductRef, &QuestCatalogAsset)> {
         self.quests
+            .resident
             .iter()
-            .map(|(&product, catalog)| (product, catalog.as_ref()))
+            .map(|(&product, catalog)| (product, catalog))
     }
 }
 
@@ -375,7 +447,9 @@ pub struct NarrativeState {
     pub blackboard: NarrativeBlackboard,
     pub active_dialogue: Option<DialogueSession>,
     pub quests: QuestTracker,
-    pub quest_catalog_digests: BTreeMap<String, (AssetProductRef, ContentDigest)>,
+    quest_catalog_digests: BTreeMap<String, (AssetProductRef, ContentDigest)>,
+    // Derived exclusively from bound catalog contents. Checkpoints share this immutable index.
+    bound_quest_ids: Arc<BTreeSet<String>>,
     pub committed_effect_sequence: u64,
     pub last_step_outcome: Option<DialogueStepOutcome>,
 }
@@ -407,13 +481,13 @@ impl NarrativeState {
         source: NarrativeEffectSource,
         command: NarrativeCommand,
         queue: &mut NarrativeConfirmedEffects,
-    ) -> u64 {
+    ) -> Result<u64, QuestError> {
         let next_seq = self
             .committed_effect_sequence
             .checked_add(1)
-            .expect("narrative effect sequence exhausted");
+            .ok_or(QuestError::SequenceOverflow)?;
         self.enqueue_effect_with_sequence(tick, next_seq, source, command, queue);
-        next_seq
+        Ok(next_seq)
     }
 
     fn enqueue_effect_with_sequence(
@@ -516,12 +590,65 @@ impl NarrativeState {
         session.ack_command(sequence)
     }
 
-    /// Records the active catalog's `(AssetProductRef, ContentDigest)` for save snapshots.
+    #[must_use]
+    pub fn quest_catalog_digests(&self) -> &BTreeMap<String, (AssetProductRef, ContentDigest)> {
+        &self.quest_catalog_digests
+    }
+
+    /// Quest IDs are global within a simulation. Changing a bound catalog requires snapshot
+    /// reconciliation so active progress cannot silently acquire a different meaning.
     pub fn register_quest_catalog(
         &mut self,
         catalog_ref: AssetProductRef,
         catalog: &QuestCatalogAsset,
-    ) {
+    ) -> Result<(), QuestError> {
+        if self.needs_binding(Some(catalog_ref), catalog)? {
+            self.bind_catalog(catalog_ref, catalog);
+        }
+        Ok(())
+    }
+
+    fn needs_binding(
+        &self,
+        catalog_ref: Option<AssetProductRef>,
+        catalog: &QuestCatalogAsset,
+    ) -> Result<bool, QuestError> {
+        if let Some(&(product, digest)) = self.quest_catalog_digests.get(catalog.catalog_id()) {
+            if catalog_ref.is_some_and(|id| id != product) || digest != catalog.content_digest() {
+                return Err(QuestError::CatalogMismatch {
+                    catalog_id: catalog.catalog_id().into(),
+                });
+            }
+            return Ok(false);
+        }
+        if let Some(product) = catalog_ref
+            && self
+                .quest_catalog_digests
+                .values()
+                .any(|&(bound, _)| bound == product)
+        {
+            return Err(QuestError::CatalogMismatch {
+                catalog_id: catalog.catalog_id().into(),
+            });
+        }
+        if self.quest_catalog_digests.len() >= MAX_CATALOG_RECORDS {
+            return Err(QuestError::CatalogCapacityExceeded);
+        }
+        if let Some(quest) = catalog
+            .quests()
+            .iter()
+            .find(|q| self.bound_quest_ids.contains(&q.quest_id))
+        {
+            return Err(QuestError::QuestIdConflict {
+                quest_id: quest.quest_id.clone(),
+            });
+        }
+        Ok(true)
+    }
+
+    fn bind_catalog(&mut self, catalog_ref: AssetProductRef, catalog: &QuestCatalogAsset) {
+        Arc::make_mut(&mut self.bound_quest_ids)
+            .extend(catalog.quests().iter().map(|q| q.quest_id.clone()));
         self.quest_catalog_digests.insert(
             catalog.catalog_id().to_owned(),
             (catalog_ref, catalog.content_digest()),
@@ -536,10 +663,13 @@ impl NarrativeState {
         quest_id: &str,
         quest_events: Option<&mut MessageWriter<QuestEvent>>,
     ) -> Result<Vec<QuestEvent>, QuestError> {
-        self.register_quest_catalog(catalog_ref, catalog);
+        let bind = self.needs_binding(Some(catalog_ref), catalog)?;
         let events = self
             .quests
             .start_quest(catalog, quest_id, &mut self.blackboard)?;
+        if bind {
+            self.bind_catalog(catalog_ref, catalog);
+        }
         if let Some(writer) = quest_events {
             writer.write_batch(events.iter().cloned());
         }
@@ -555,6 +685,7 @@ impl NarrativeState {
         delta: i64,
         quest_events: Option<&mut MessageWriter<QuestEvent>>,
     ) -> Result<Option<QuestEvent>, QuestError> {
+        self.needs_binding(None, catalog)?;
         let event = self
             .quests
             .record_progress(catalog, quest_id, objective_id, delta)?;
@@ -575,8 +706,36 @@ impl NarrativeState {
         mut command_events: Option<&mut MessageWriter<NarrativeCommandEvent>>,
         quest_events: Option<&mut MessageWriter<QuestEvent>>,
     ) -> Result<Vec<QuestEvent>, QuestError> {
-        self.register_quest_catalog(catalog_ref, catalog);
-        let events = self.quests.evaluate(catalog, &mut self.blackboard)?;
+        let bind = self.needs_binding(Some(catalog_ref), catalog)?;
+        // A quest can complete at most once. Only stage a private evaluation when the
+        // upper bound does not fit, so ordinary ticks never clone the whole blackboard.
+        let available = u64::MAX - self.committed_effect_sequence;
+        let max_rewards = (catalog.quests().len() * MAX_QUEST_REWARD_COMMANDS) as u64;
+        let events = if available >= max_rewards {
+            self.quests.evaluate(catalog, &mut self.blackboard)?
+        } else {
+            let mut quests = self.quests.clone();
+            let mut blackboard = self.blackboard.clone();
+            let events = quests.evaluate(catalog, &mut blackboard)?;
+            let required: u64 = events
+                .iter()
+                .map(|event| match event {
+                    QuestEvent::Completed {
+                        reward_commands, ..
+                    } => reward_commands.len() as u64,
+                    _ => 0,
+                })
+                .sum();
+            if required > available {
+                return Err(QuestError::SequenceOverflow);
+            }
+            self.quests = quests;
+            self.blackboard = blackboard;
+            events
+        };
+        if bind {
+            self.bind_catalog(catalog_ref, catalog);
+        }
         for event in &events {
             if let QuestEvent::Completed {
                 quest_id,
@@ -588,7 +747,7 @@ impl NarrativeState {
                         quest_id: quest_id.clone(),
                     };
                     let effect_seq =
-                        self.enqueue_effect(tick, source.clone(), command.clone(), effects);
+                        self.enqueue_effect(tick, source.clone(), command.clone(), effects)?;
                     if let Some(writer) = command_events.as_deref_mut() {
                         writer.write(NarrativeCommandEvent {
                             tick,
@@ -629,6 +788,7 @@ impl NarrativeState {
     }
 
     /// Restores live runtime state from a [`NarrativeSnapshot`] under `policy`.
+    /// Supply every saved catalog so its global quest IDs can be reserved before play resumes.
     pub fn restore_snapshot(
         &mut self,
         snapshot: &NarrativeSnapshot,
@@ -650,20 +810,23 @@ impl NarrativeState {
         };
         let (quests, _) = snapshot.restore_quest_tracker(quest_catalogs, policy)?;
 
+        let loaded: BTreeMap<_, _> = quest_catalogs
+            .iter()
+            .map(|&c| (c.catalog_id(), c))
+            .collect();
         let mut digests = BTreeMap::new();
+        let mut bound_quest_ids = BTreeSet::new();
         for record in &snapshot.quest_catalogs {
+            let catalog = loaded.get(record.catalog_id.as_str()).ok_or_else(|| {
+                NarrativeRestoreError::MissingQuestCatalog {
+                    catalog_id: record.catalog_id.clone(),
+                }
+            })?;
+            bound_quest_ids.extend(catalog.quests().iter().map(|q| q.quest_id.clone()));
             digests.insert(
                 record.catalog_id.clone(),
-                (record.catalog, record.content_digest),
+                (record.catalog, catalog.content_digest()),
             );
-        }
-        for &catalog in quest_catalogs {
-            if let Some((product_ref, _)) = digests.get(catalog.catalog_id()).copied() {
-                digests.insert(
-                    catalog.catalog_id().to_owned(),
-                    (product_ref, catalog.content_digest()),
-                );
-            }
         }
 
         let dialogue_seq = active_dialogue
@@ -673,6 +836,7 @@ impl NarrativeState {
         self.active_dialogue = active_dialogue;
         self.quests = quests;
         self.quest_catalog_digests = digests;
+        self.bound_quest_ids = Arc::new(bound_quest_ids);
         self.committed_effect_sequence = snapshot.committed_effect_sequence.max(dialogue_seq);
         self.last_step_outcome = None;
         Ok(())
@@ -985,38 +1149,14 @@ fn sync_narrative_assets(
     quests: Option<Res<Assets<QuestCatalogAsset>>>,
     mut library: ResMut<NarrativeAssetLibrary>,
 ) {
-    if let Some(assets) = dialogues {
-        let updates: Vec<_> = library
-            .mounted_dialogues
-            .iter()
-            .filter_map(|(&product, &handle)| {
-                let asset = assets.get(handle)?;
-                let unchanged = library
-                    .dialogues
-                    .get(&product)
-                    .is_some_and(|existing| existing.content_digest() == asset.content_digest());
-                (!unchanged).then(|| (product, Arc::new(asset.clone())))
-            })
-            .collect();
-        for (product, asset) in updates {
-            library.dialogues.insert(product, asset);
-        }
+    if library.dialogues.needs_sync(dialogues.as_deref()) {
+        library
+            .dialogues
+            .sync(dialogues.as_deref(), DialogueGraphAsset::content_digest);
     }
-    if let Some(assets) = quests {
-        let updates: Vec<_> = library
-            .mounted_quests
-            .iter()
-            .filter_map(|(&product, &handle)| {
-                let asset = assets.get(handle)?;
-                let unchanged = library
-                    .quests
-                    .get(&product)
-                    .is_some_and(|existing| existing.content_digest() == asset.content_digest());
-                (!unchanged).then(|| (product, Arc::new(asset.clone())))
-            })
-            .collect();
-        for (product, asset) in updates {
-            library.quests.insert(product, asset);
-        }
+    if library.quests.needs_sync(quests.as_deref()) {
+        library
+            .quests
+            .sync(quests.as_deref(), QuestCatalogAsset::content_digest);
     }
 }

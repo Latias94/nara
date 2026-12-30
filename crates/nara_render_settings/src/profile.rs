@@ -1,0 +1,138 @@
+use crate::{PlatformTier, RenderMemoryBudget, RenderQualityTier};
+
+/// Shader ABI available on the opened device, independent of residency policy.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Hash)]
+pub enum GpuShaderContract {
+    /// Below WebGPU Core. Admit each pipeline against the actual limits.
+    Restricted,
+    /// WebGPU Core with four groups and eight storage buffers per stage.
+    #[default]
+    PortableWebGpu,
+    /// Native capabilities promoted within verified adapter limits.
+    Native,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+pub enum RenderBudgetPreset {
+    /// Tile-based mobile GPUs and low-memory devices.
+    CompactTbdr,
+    /// Unified-memory handhelds, laptops and browsers.
+    BalancedUma,
+    /// Discrete workstation and desktop GPUs.
+    Desktop,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+pub struct RuntimeRenderProfile {
+    pub contract: GpuShaderContract,
+    pub budget: RenderBudgetPreset,
+}
+
+/// Mutable host policy. The aggregate glyph ceiling lives in memory.max_total_ui_atlas_bytes.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, nara_ecs::Resource)]
+pub struct ResolvedRenderConfig {
+    /// Planning target across categories, including driver headroom.
+    pub total_target_bytes: u64,
+    pub memory: RenderMemoryBudget,
+    pub quality: RenderQualityTier,
+}
+
+const MIB: u64 = 1 << 20;
+
+impl RuntimeRenderProfile {
+    #[must_use]
+    pub const fn for_tier(tier: PlatformTier) -> Self {
+        use RenderBudgetPreset::*;
+        let (contract, budget) = match tier {
+            PlatformTier::Desktop => (GpuShaderContract::Native, Desktop),
+            PlatformTier::WasmStandard => (GpuShaderContract::PortableWebGpu, BalancedUma),
+            PlatformTier::WasmConstrained | PlatformTier::MinimalTest => {
+                (GpuShaderContract::PortableWebGpu, CompactTbdr)
+            }
+        };
+        Self { contract, budget }
+    }
+
+    #[must_use]
+    pub const fn resolve(self) -> ResolvedRenderConfig {
+        ResolvedRenderConfig {
+            total_target_bytes: match self.budget {
+                RenderBudgetPreset::CompactTbdr => 256 * MIB,
+                RenderBudgetPreset::BalancedUma => 768 * MIB,
+                RenderBudgetPreset::Desktop => 2048 * MIB,
+            },
+            memory: RenderMemoryBudget::for_preset(self.budget),
+            quality: RenderQualityTier::default_for_preset(self.budget),
+        }
+    }
+}
+
+impl RenderQualityTier {
+    #[must_use]
+    pub const fn default_for_preset(preset: RenderBudgetPreset) -> Self {
+        match preset {
+            RenderBudgetPreset::CompactTbdr => Self::Low,
+            RenderBudgetPreset::BalancedUma => Self::Medium,
+            RenderBudgetPreset::Desktop => Self::High,
+        }
+    }
+}
+
+impl RenderMemoryBudget {
+    #[must_use]
+    pub const fn for_preset(preset: RenderBudgetPreset) -> Self {
+        match preset {
+            RenderBudgetPreset::CompactTbdr => Self {
+                idle_texture_budget_bytes: 24 * MIB,
+                mesh_pool_max_bytes: Some(16 * MIB),
+                sampled_image_budget_bytes: Some(64 * MIB),
+                frame_ring_budget_bytes: Some(12 * MIB),
+                scalar_atlas_budget_bytes: Some(4 * MIB),
+                ..Self::wasm_constrained()
+            },
+            RenderBudgetPreset::BalancedUma => Self {
+                idle_texture_budget_bytes: 64 * MIB,
+                mesh_pool_max_bytes: Some(64 * MIB),
+                frame_ring_budget_bytes: Some(32 * MIB),
+                scalar_atlas_budget_bytes: Some(8 * MIB),
+                ..Self::wasm_standard()
+            },
+            RenderBudgetPreset::Desktop => Self {
+                idle_texture_budget_bytes: 256 * MIB,
+                sampled_image_budget_bytes: Some(768 * MIB),
+                frame_ring_budget_bytes: Some(128 * MIB),
+                scalar_atlas_budget_bytes: Some(32 * MIB),
+                ..Self::desktop()
+            },
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn residency_policy_is_independent_of_shader_contract() {
+        use RenderBudgetPreset::*;
+        for (budget, total, idle, active, ui) in [
+            (CompactTbdr, 256, 24, 96, 8),
+            (BalancedUma, 768, 64, 288, 24),
+            (Desktop, 2048, 256, 768, 64),
+        ] {
+            for contract in [
+                GpuShaderContract::Restricted,
+                GpuShaderContract::PortableWebGpu,
+                GpuShaderContract::Native,
+            ] {
+                let config = RuntimeRenderProfile { contract, budget }.resolve();
+                assert_eq!(config.total_target_bytes, total * MIB);
+                assert_eq!(config.memory.max_active_texture_bytes, Some(active * MIB));
+                assert_eq!(config.memory.max_total_ui_atlas_bytes, Some(ui * MIB));
+                for pixels in [1920 * 1080, 2622 * 1206, 3840 * 2160, u64::MAX] {
+                    assert_eq!(config.memory.for_surfaces(pixels), idle * MIB);
+                }
+            }
+        }
+    }
+}

@@ -23,7 +23,7 @@ use super::{
 
 #[cfg(test)]
 #[path = "resilient_web/browser_tests.rs"]
-mod browser_tests;
+pub(crate) mod browser_tests;
 
 const STORE: &str = "slots";
 const INCARNATION_KEY: &str = "@incarnation";
@@ -833,7 +833,7 @@ fn js_error(location: &SaveLocation, error: JsValue) -> SaveError {
         Some("QuotaExceededError") => SaveError::QuotaExceeded,
         Some("SecurityError" | "NotAllowedError" | "ReadOnlyError") => SaveError::PermissionDenied,
         Some("AbortError" | "InvalidStateError") => SaveError::Aborted,
-        Some("VersionError") => SaveError::VersionChange,
+        Some("VersionError") => SaveError::UnsupportedDatabaseVersion,
         _ => SaveError::Backend {
             location: location.clone(),
             message: exception.map_or_else(|| format!("{error:?}"), DomException::message),

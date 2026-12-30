@@ -6,6 +6,7 @@ use crate::{
 /// Canonical tables are ordered by ID. Tags are in segment preorder.
 #[derive(Debug, Clone, PartialEq, Eq)]
 #[cfg_attr(feature = "serde", derive(serde::Serialize, serde::Deserialize))]
+#[cfg_attr(feature = "serde", serde(deny_unknown_fields))]
 pub struct GameplayCatalogSpec {
     pub catalog_id: CatalogId,
     pub rules_version: u32,

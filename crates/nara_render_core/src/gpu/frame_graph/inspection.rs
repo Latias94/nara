@@ -227,7 +227,7 @@ impl FrameGraph {
                 FrameNode::ViewOverlay { .. } | FrameNode::Overlay(_) => Kind::Overlay,
                 FrameNode::PostProcess { .. } => Kind::PostProcess,
                 FrameNode::Effect { .. } => Kind::Fullscreen,
-                FrameNode::BlitScene => Kind::Blit,
+                FrameNode::BlitScene | FrameNode::PresentSrgb => Kind::Blit,
             };
             let mut bindings = |ids: &[ResourceId], write: bool| {
                 ids.iter()

@@ -149,12 +149,20 @@ pub fn plan_interactions(
         GameplayLimits::MAX.max_interaction_candidates,
         frame.candidates.len(),
     )?;
+    sim::limit(
+        "interaction actors",
+        GameplayLimits::MAX.max_records,
+        frame.actors.len(),
+    )?;
     let mut actors = BTreeMap::new();
     for projection in &frame.actors {
         if !state.actors.contains_key(&projection.actor) {
             return Err(GameplayError::UnknownActor(projection.actor));
         }
-        if actors.insert(projection.actor, projection).is_some() {
+        if actors
+            .insert(projection.actor, (projection, Vec::new()))
+            .is_some()
+        {
             return Err(GameplayError::InvalidState);
         }
     }
@@ -168,6 +176,29 @@ pub fn plan_interactions(
             return Err(GameplayError::InvalidState);
         }
     }
+    // Index point projections once, then admit whole X ranges before visiting pairs.
+    // Keep the original actor/target order for exact tests and prompt arbitration.
+    let mut by_x: Vec<_> = actors.values_mut().collect();
+    let x = |p: &InteractionActor| i64::from(p.position.x.raw());
+    by_x.sort_unstable_by_key(|(actor, _)| x(actor));
+    let mut pairs = 0usize;
+    for (&target, &(candidate, spec)) in &candidates {
+        let (min, max) = match candidate.volume {
+            HitShape::TwoD(shape) => shape.x_interval(),
+            HitShape::ThreeD(shape) => shape.x_interval(),
+        };
+        let start = by_x.partition_point(|(actor, _)| x(actor) < min);
+        let end = by_x.partition_point(|(actor, _)| x(actor) <= max);
+        pairs += end - start;
+        sim::limit(
+            "interaction pairs",
+            GameplayLimits::MAX.max_collision_pairs,
+            pairs,
+        )?;
+        for (_, matches) in &mut by_x[start..end] {
+            matches.push((target, candidate, spec));
+        }
+    }
     let now = state.sim_tick;
     let mut plan = InteractionPlan {
         next: state.interactions.clone(),
@@ -176,9 +207,9 @@ pub fn plan_interactions(
     plan.next.cooldowns.retain(|_, until| *until > now);
     plan.next.previous_inside.clear();
     plan.next.holds.clear();
-    for (&actor, projection) in &actors {
+    for (&actor, (projection, matches)) in &actors {
         let mut best: Option<Focus<'_>> = None;
-        for (&target, &(candidate, spec)) in &candidates {
+        for &(target, candidate, spec) in matches {
             let mut origin = projection.position;
             let center = match candidate.volume {
                 HitShape::TwoD(shape) => {
@@ -327,6 +358,61 @@ pub fn plan_interactions(
 mod tests {
     use super::*;
     use fixture::*;
+    #[test]
+    fn sparse_projection_prunes_pairs_and_dense_input_is_rejected_atomically() {
+        let catalog = sample_catalog_asset();
+        let mut state = GameplayState::new(catalog.binding());
+        let mut input = GameplayTickInput::default();
+        let spec = &catalog.interactables[0];
+        for id in 1..=1024_u128 {
+            let entity =
+                GameplayEntityKey::Authored(EntityUuid::try_from_bytes(id.to_be_bytes()).unwrap());
+            let actor = ActorKey {
+                entity,
+                incarnation: 1,
+            };
+            state
+                .actors
+                .insert(actor, GameplayActor::new(actor, &catalog));
+            input.interaction.actors.push(InteractionActor {
+                actor,
+                position: Position3::new(4096, 4096, 0).unwrap(),
+                facing: FacingQ15::new(1, 0, 0).unwrap(),
+            });
+            input.interaction.candidates.push(InteractionCandidate {
+                target: entity,
+                template: spec.id.clone(),
+                volume: spec.volume,
+                enabled: true,
+            });
+        }
+        assert!(
+            plan_interactions(&catalog, &state, &input.interaction)
+                .unwrap()
+                .next
+                .previous_inside
+                .is_empty()
+        );
+        step_tick(&catalog, &mut state.clone(), &input).unwrap();
+        for projection in &mut input.interaction.actors {
+            projection.position.x = SpatialUnits::ZERO;
+        }
+        let before = state.clone();
+        let expected = plan_interactions(&catalog, &state, &input.interaction).unwrap_err();
+        assert!(matches!(
+            expected,
+            GameplayError::LimitExceeded {
+                budget: "interaction pairs",
+                ..
+            }
+        ));
+        assert_eq!(
+            step_tick(&catalog, &mut state, &input).unwrap_err(),
+            expected
+        );
+        assert_eq!(state, before);
+    }
+
     #[test]
     fn proximity_modes_use_geometric_membership_and_exit_survives_candidate_removal() {
         for (mode, expected) in [

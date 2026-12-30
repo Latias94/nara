@@ -15,6 +15,8 @@ pub use dynamic_resolution::{DynamicResolutionConfig, DynamicResolutionControlle
 pub use metrics::{OffscreenDurationSummary, WgpuNativeWorkStats};
 pub use shadow::{ShadowBias3d, ShadowConfig3d};
 pub use temporal::{ViewTemporalCamera, ViewTemporalCuts};
+mod profile;
+pub use profile::*;
 mod quality;
 mod renderer;
 mod residency;

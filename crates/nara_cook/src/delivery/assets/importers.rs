@@ -23,6 +23,8 @@ use nara_render_data::Material2dData;
 use nara_scene::cooked::CookedScene;
 use nara_sprite_anim::SpriteAnimationSet;
 
+#[path = "font_coverage.rs"]
+mod font_coverage;
 #[cfg(feature = "3d")]
 mod material3d;
 mod tabular;
@@ -214,10 +216,11 @@ pub(in crate::delivery) fn registry() -> Result<ImporterRegistry, ImportError> {
         FONT_IMPORTER,
         FONT_EXTENSIONS,
         "nara.font.sfnt.v1",
-        nara_ui::MAX_FONT_CONTAINER_BYTES,
+        nara_asset_formats::font::MAX_FONT_CONTAINER_BYTES,
         NpakEntryKind::Font,
         |bytes, _| {
-            nara_ui::FontFace::validate_bytes(bytes, 0).map_err(ImportError::adapter)?;
+            nara_asset_formats::font::FontContainer::validate_bytes(bytes)
+                .map_err(ImportError::adapter)?;
             Ok((bytes.to_vec(), Vec::new()))
         },
     )?;
