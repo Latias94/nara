@@ -159,7 +159,7 @@ impl FrameLayout {
 pub struct Frame {
     region: TextureRegion,
     duration_ns: u64,
-    event: Option<String>,
+    event: Option<Arc<str>>,
     layout: Option<Arc<FrameLayout>>,
 }
 
@@ -232,7 +232,7 @@ impl Frame {
         if event.is_empty() || event.len() > MAX_FRAME_MARKER_BYTES {
             return Err(ClipError::InvalidFrameMarker);
         }
-        self.event = Some(event.to_owned());
+        self.event = Some(Arc::from(event));
         Ok(self)
     }
 
@@ -381,8 +381,19 @@ impl Clip {
         elapsed: Duration,
         mut visit: impl FnMut(&str),
     ) {
+        self.visit_shared(previous, elapsed, MAX_MARKERS_PER_STEP, |marker| {
+            visit(marker)
+        });
+    }
+    pub(crate) fn visit_shared(
+        &self,
+        previous: Option<Duration>,
+        elapsed: Duration,
+        limit: usize,
+        mut visit: impl FnMut(&Arc<str>),
+    ) -> bool {
         if self.markers.is_empty() {
-            return;
+            return false;
         }
         let repeats = self.mode != PlaybackMode::Once;
         let (mut cycle_start, mut index) = previous.map_or((0, 0), |previous| {
@@ -396,7 +407,7 @@ impl Clip {
             (previous_ns - phase, index)
         });
         let elapsed_ns = elapsed.as_nanos();
-        for _ in 0..MAX_MARKERS_PER_STEP {
+        for emitted in 0..=limit {
             if index == self.markers.len() {
                 if !repeats {
                     break;
@@ -408,11 +419,15 @@ impl Clip {
             if cycle_start + start > elapsed_ns {
                 break;
             }
-            if let Some(marker) = self.frames[frame].event() {
+            if emitted == limit {
+                return true;
+            }
+            if let Some(marker) = &self.frames[frame].event {
                 visit(marker);
             }
             index += 1;
         }
+        false
     }
 }
 
@@ -434,7 +449,7 @@ pub struct FrameSample {
 /// retain their original spelling, excluding controls and whitespace.
 #[derive(Debug, Clone, PartialEq)]
 pub struct SpriteAnimationSet {
-    clips: Box<[(Box<str>, Clip)]>,
+    clips: Box<[(Arc<str>, Clip)]>,
 }
 
 impl SpriteAnimationSet {
@@ -445,7 +460,8 @@ impl SpriteAnimationSet {
         let mut admitted = Vec::new();
         let mut total_frames = 0;
         let mut sockets = 0;
-        for (name, clip) in clips {
+        let mut names = std::collections::HashSet::<Arc<str>>::new();
+        for (name, mut clip) in clips {
             if admitted.len() == MAX_CLIPS {
                 return Err(ClipError::TooManyClips);
             }
@@ -474,7 +490,21 @@ impl SpriteAnimationSet {
             if sockets > MAX_TOTAL_SOCKETS {
                 return Err(ClipError::InvalidLayout);
             }
-            admitted.push((name.into_boxed_str(), clip));
+            let mut intern = |s: &mut Arc<str>| {
+                if let Some(old) = names.get(s) {
+                    *s = old.clone();
+                } else {
+                    names.insert(s.clone());
+                }
+            };
+            let mut name: Arc<str> = name.into();
+            intern(&mut name);
+            for frame in &mut clip.frames {
+                if let Some(event) = &mut frame.event {
+                    intern(event);
+                }
+            }
+            admitted.push((name, clip));
         }
         admitted.sort_unstable_by(|(left, _), (right, _)| left.cmp(right));
         for pair in admitted.windows(2) {
@@ -489,10 +519,13 @@ impl SpriteAnimationSet {
 
     #[must_use]
     pub fn get(&self, name: &str) -> Option<&Clip> {
+        self.entry(name).map(|(_, clip)| clip)
+    }
+    pub(crate) fn entry(&self, name: &str) -> Option<&(Arc<str>, Clip)> {
         self.clips
             .binary_search_by(|(candidate, _)| candidate.as_ref().cmp(name))
             .ok()
-            .map(|index| &self.clips[index].1)
+            .map(|index| &self.clips[index])
     }
 
     /// Borrows all named clips in ascending name order without allocation.

@@ -88,7 +88,7 @@ impl Sprite3d {
                 directions,
                 frame,
             )
-            .quad(entity, &sprite, render_layers, image)
+            .pick_quad(entity, &sprite, render_layers, image)
     }
 
     // Both extraction paths resolve geometry, thresholds and sort order from this copy.
@@ -135,7 +135,20 @@ impl Sprite3d {
 }
 
 impl Card<'_> {
-    pub(crate) fn quad(
+    /// Uses the resolved local mirror axes and split center, even far from the origin.
+    pub fn intersect_ray(
+        &self,
+        entity: Entity,
+        sprite: &Sprite3d,
+        image: Option<Arc<ImageAsset>>,
+        ray: nara_core::Ray3d,
+        limit: f32,
+    ) -> Option<nara_render_data_3d::Sprite3dPickHit> {
+        self.pick_quad(entity, sprite, sprite.render_layers, image)?
+            .intersect_split(ray, limit, self.pose.anchor, self.pose.local_center_offset)
+    }
+    /// World-space compatibility geometry. Prefer [Self::intersect_ray] for precise hits.
+    pub fn pick_quad(
         &self,
         entity: Entity,
         sprite: &Sprite3d,
@@ -144,7 +157,7 @@ impl Card<'_> {
     ) -> Option<Sprite3dPickQuad> {
         let pose = self.pose;
         if !self.region.is_valid_uv()
-            || !pose.center.is_finite()
+            || !pose.relative_center(Vec3::ZERO).is_finite()
             || !pose.right.is_finite()
             || !pose.up.is_finite()
             || pose.right.cross(pose.up).length_squared() <= 1e-16
@@ -160,7 +173,7 @@ impl Card<'_> {
         Some(Sprite3dPickQuad {
             entity,
             render_layers,
-            center: pose.center,
+            center: pose.relative_center(Vec3::ZERO),
             right_half: pose.right,
             up_half: pose.up,
             uv_min: self.region.min,
@@ -188,48 +201,60 @@ type Source<'w> = (
     Option<&'w RenderLayers>,
     Option<&'w InheritedVisibility>,
 );
+#[derive(Default)]
+struct AtlasSnapshots(
+    std::collections::HashMap<
+        nara_asset::Handle<ImageAsset>,
+        (nara_asset::AssetSlotRevision, Arc<ImageAsset>),
+    >,
+);
 fn publish(
     sprites: Query<Source<'_>>,
     poses: Option<Res<CameraPresentationPoses>>,
     server: Option<Res<AssetServer>>,
     states: Option<Res<AssetStates>>,
     images: Option<Res<Assets<ImageAsset>>>,
+    mut cache: nara_ecs::bevy_ecs::system::Local<AtlasSnapshots>,
     mut snapshot: ResMut<Sprite3dPickSnapshot>,
 ) {
-    let quads = sprites
-        .iter()
-        .filter_map(
-            |(entity, sprite, global, local, directions, frame, layers, visibility)| {
-                if visibility.is_some_and(|v| !v.get()) {
-                    return None;
-                }
-                let transform = poses.as_ref().map_or(*global, |p| {
-                    GlobalTransform::from_affine(p.resolve(entity, global))
-                });
-                let image = sprite.image.inline_asset().cloned().or_else(|| {
-                    AssetResolver::resolve_from(
-                        Some(&sprite.image),
-                        server.as_deref(),
-                        states.as_deref(),
-                        images.as_deref(),
-                    )
-                    .value
-                    .cloned()
-                    .map(Arc::new)
-                });
-                let sprite = sprite.sanitized();
-                let scale = card_scale(&transform, local);
-                let toward = (transform.right() * scale.x).cross(transform.up() * scale.y);
-                sprite
-                    .resolve(&transform, scale, toward, directions, frame)
-                    .quad(
-                        entity,
-                        &sprite,
-                        layers.copied().unwrap_or(sprite.render_layers),
-                        image,
-                    )
-            },
-        )
-        .collect();
-    snapshot.set_fallback_quads(quads);
+    let batch = snapshot.begin_simulation();
+    for (entity, sprite, global, local, directions, frame, layers, visibility) in &sprites {
+        if visibility.is_some_and(|v| !v.get()) {
+            continue;
+        }
+        let transform = poses.as_ref().map_or(*global, |p| {
+            GlobalTransform::from_affine(p.resolve(entity, global))
+        });
+        let image = sprite.image.inline_asset().cloned().or_else(|| {
+            let resolved = AssetResolver::resolve_from(
+                Some(&sprite.image),
+                server.as_deref(),
+                states.as_deref(),
+                images.as_deref(),
+            );
+            let (handle, value) = (resolved.handle?, resolved.value?);
+            let revision = images.as_ref()?.slot_revision(handle);
+            let slot = cache
+                .0
+                .entry(handle)
+                .or_insert_with(|| (revision, Arc::new(value.clone())));
+            if slot.0 != revision {
+                *slot = (revision, Arc::new(value.clone()));
+            }
+            Some(slot.1.clone())
+        });
+        let sprite = sprite.sanitized();
+        let scale = card_scale(&transform, local);
+        let toward = (transform.right() * scale.x).cross(transform.up() * scale.y);
+        let card = sprite.resolve(&transform, scale, toward, directions, frame);
+        if let Some(q) = card.pick_quad(
+            entity,
+            &sprite,
+            layers.copied().unwrap_or(sprite.render_layers),
+            image,
+        ) {
+            batch.push(q, card.pose.anchor, card.pose.local_center_offset);
+        }
+    }
+    cache.0.retain(|_, (_, image)| Arc::strong_count(image) > 1);
 }

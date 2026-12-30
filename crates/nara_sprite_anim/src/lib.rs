@@ -27,9 +27,10 @@ mod loader;
 pub use animator::{AnimatorOrigin, AnimatorSourceToken};
 #[cfg(feature = "runtime")]
 pub use animator::{
-    SPRITE_ANIMATION_PLUGIN_ID, SampledSpriteFrames, SpriteAnimationClock, SpriteAnimationEvent,
-    SpriteAnimationPlugin, SpriteAnimationSpeedError, SpriteAnimationUpdateSet, SpriteAnimator,
-    SpriteFrameSampleSet, SpriteFrameState, SpriteProjectionHooks,
+    MAX_STEP_MARKERS, SPRITE_ANIMATION_PLUGIN_ID, SampledSpriteFrames, SpriteAnimationClock,
+    SpriteAnimationEvent, SpriteAnimationPlugin, SpriteAnimationSpeedError,
+    SpriteAnimationUpdateSet, SpriteAnimator, SpriteFrameSampleSet, SpriteFrameState,
+    SpriteMarkerOverflow, SpriteProjectionHooks,
 };
 #[cfg(feature = "scene")]
 pub use hydration::{SpriteAnimationHydrationSet, effective_flipbook_binding};

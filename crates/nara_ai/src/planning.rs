@@ -117,8 +117,17 @@ impl AiRuntime {
     }
 }
 impl Planners {
-    pub fn configured(&self) -> bool {
-        self.config.is_some()
+    pub fn identity(&self) -> Option<[u8; 32]> {
+        let (domain, l) = self.config.as_ref()?;
+        let mut h = krisix::snapshot::CanonicalHasher::new(b"nara.ai.htn.v1");
+        h.update(&domain.hash());
+        h.update(&l.max_depth.to_le_bytes());
+        h.update(&l.max_frames.to_le_bytes());
+        h.update(&l.max_facts.to_le_bytes());
+        h.update(&l.max_expansions.to_le_bytes());
+        h.update(&l.max_plan_steps.to_le_bytes());
+        h.update(&l.max_undo_entries.to_le_bytes());
+        Some(h.finalize())
     }
     pub fn make(&self, id: AgentId) -> Result<Planner, AiError> {
         let (d, l) = self.config.as_ref().ok_or(AiError::InvalidConfiguration)?;

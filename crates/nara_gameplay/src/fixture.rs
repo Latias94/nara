@@ -112,7 +112,7 @@ pub fn sample_catalog_asset() -> GameplayCatalogAsset {
         Err(GameplayError::InvalidState) => digest,
         Err(error) => panic!("invalid gameplay fixture: {error}"),
     };
-    GameplayCatalogAsset { spec, digest }
+    GameplayCatalogAsset::new(spec, digest)
 }
 
 pub fn sample_gameplay_state() -> GameplayState {

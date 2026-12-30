@@ -385,7 +385,10 @@ fn scaled_backdrop_admission_rejects_reload_and_keeps_warm_textures_drawable() {
     ui.surfaces.borrow_mut().get_mut(&id).unwrap().pending_patch = Some(UiBundlePatch {
         program: crate::test_bundle(include_bytes!("../../fixtures/blur_sprite.fretb")),
         resources: Arc::new(UiResources {
-            images: BTreeMap::from([("color.png".into(), Arc::new(image([0, 255, 0, 255])))]),
+            static_resources: Arc::new(crate::mounted_asset::StaticUiResources {
+                images: BTreeMap::from([("color.png".into(), Arc::new(image([0, 255, 0, 255])))]),
+                ..Default::default()
+            }),
             ..Default::default()
         }),
     });
@@ -420,7 +423,10 @@ fn scaled_backdrop_admission_rejects_reload_and_keeps_warm_textures_drawable() {
     ui.surfaces.borrow_mut().get_mut(&id).unwrap().pending_patch = Some(UiBundlePatch {
         program: crate::test_bundle(include_bytes!("../../fixtures/warm_sprite.fretb")),
         resources: Arc::new(UiResources {
-            images: BTreeMap::from([("color.png".into(), Arc::new(image([0, 255, 0, 255])))]),
+            static_resources: Arc::new(crate::mounted_asset::StaticUiResources {
+                images: BTreeMap::from([("color.png".into(), Arc::new(image([0, 255, 0, 255])))]),
+                ..Default::default()
+            }),
             ..Default::default()
         }),
     });
@@ -894,6 +900,7 @@ fn presented_hooks_preserve_world_cursor_and_publish_only_current_depth_views() 
         (always_id, always, overlay_view),
     ] {
         world_overlay.recorded.push(RecordedSurface {
+            binding_generation: 0,
             layout_revision: ui.document(id).unwrap().layout_revision(),
             id,
             target: RenderTarget::Window(window.id),
@@ -987,6 +994,7 @@ fn adapted_image_publication_uses_the_physical_target_and_exact_source_generatio
     let mut overlay = FretOverlay::new(&ui, OverlayKind::World);
     for view in [first_view, last_view] {
         overlay.recorded.push(RecordedSurface {
+            binding_generation: 0,
             layout_revision: ui.document(id).unwrap().layout_revision(),
             id,
             target,
@@ -1328,6 +1336,7 @@ fn world_ime_resize_preserves_only_the_live_client_and_refreshes_candidate() {
         overlay.pending.insert(
             (window.id, stamp),
             vec![RecordedSurface {
+                binding_generation: 0,
                 id,
                 target,
                 stamp,
@@ -1518,14 +1527,27 @@ fn screen_confirmation_uses_the_recorded_layout_even_after_mutation() {
         resolution: WindowResolution::new(100, 100),
         ..Default::default()
     };
+    use fret_core::{FocusMode, InputEvent};
     let mut ui = Ui::default();
-    let mut doc = document();
-    doc.prepare(
-        fret_core::layout::ViewportMetrics::new([100., 100.]),
-        1.,
-        0.,
-    )
-    .unwrap();
+    let mut doc =
+        UiDocument::from_fretb(include_bytes!("../../fixtures/panel.fretb"), "Panel").unwrap();
+    let node = doc.tree().find_by_key(doc.root(), "panel").unwrap();
+    doc.focus_tree()
+        .node_mut(node)
+        .unwrap()
+        .edit_style(|s| s.focus_mode = FocusMode::All)
+        .unwrap();
+    doc.focus_tree()
+        .set_text_input(node, Some(Default::default()));
+    doc.prepare(ViewportMetrics::new([100., 100.]), 1., 0.)
+        .unwrap();
+    let root = doc.root();
+    assert!(doc.focus_tree().set_focus_in(root, node));
+    doc.focus_tree().set_text_editing(node, true);
+    doc.dispatch(InputEvent::ImePreedit {
+        text: "秘密_IME_SENTINEL".into(),
+        selection_utf16: None,
+    });
     let recorded = doc.settled_layout_revision();
     let id = ui.mount_overlay(doc);
     let mut overlay = FretOverlay::new(&ui, OverlayKind::Screen);
@@ -1546,6 +1568,7 @@ fn screen_confirmation_uses_the_recorded_layout_even_after_mutation() {
     overlay.pending.insert(
         (window.id, stamp),
         vec![RecordedSurface {
+            binding_generation: 0,
             layout_revision: recorded,
             id,
             target: RenderTarget::Window(window.id),
@@ -1566,8 +1589,56 @@ fn screen_confirmation_uses_the_recorded_layout_even_after_mutation() {
     assert_ne!(ui.document(id).unwrap().layout_revision(), recorded);
     overlay.on_presented(&mut World::new(), &packet).unwrap();
     let snapshot = ui.causal_snapshot();
+    assert!(ui.presentation(id).is_none());
+    assert!(ui.surfaces.borrow()[&id].screen_receipt.is_none());
     assert_eq!(snapshot.presentation.layout_revision, recorded);
     assert!(!snapshot.presentation.geometry_valid);
+    let (intent, client) = window_ime(
+        &mut ui.surfaces.borrow_mut(),
+        window.id,
+        Some(stamp),
+        1.,
+        WindowImeClient::default(),
+    )
+    .unwrap();
+    assert!(intent.enabled && intent.candidate_rect.is_none());
+    let layout = ui.document(id).unwrap().settled_layout_revision();
+    let next = build_render_frame_packet_for_source(
+        stamp.source_generation,
+        5,
+        Some(window.id),
+        [&window],
+        &views,
+        None,
+        None,
+    )
+    .unwrap()
+    .unwrap();
+    let stamp = next.presentation_stamp();
+    overlay.pending.insert(
+        (window.id, stamp),
+        vec![RecordedSurface {
+            binding_generation: 0,
+            layout_revision: layout,
+            id,
+            target: RenderTarget::Window(window.id),
+            stamp,
+            work: Default::default(),
+            world: None,
+            world_input_revision: ui.surfaces.borrow()[&id].world_input_revision,
+        }],
+    );
+    overlay.on_presented(&mut World::new(), &next).unwrap();
+    let (intent, owner) = window_ime(
+        &mut ui.surfaces.borrow_mut(),
+        window.id,
+        Some(stamp),
+        1.,
+        client,
+    )
+    .unwrap();
+    assert_eq!(owner, client);
+    assert!(intent.enabled && intent.candidate_rect.is_some());
 }
 
 #[test]
@@ -1772,4 +1843,26 @@ fn screen_overlay_default_budget_and_explicit_unlimited_are_distinct() {
         ui.effective_glyph_atlas_budget(id).unwrap(),
         settings.atlas_budget
     );
+}
+
+#[test]
+fn rotating_frame_bindings_preserves_static_validation() {
+    let mut doc = document();
+    let initial = doc.resources().clone();
+    for _ in 0..128 {
+        let previous = doc.resources().clone();
+        let handle = RenderImage2d::allocate_handle().unwrap();
+        doc.set_frame_image("color.png", handle);
+        let next = doc.resources();
+        assert!(initial.same_static_resources(next));
+        assert!(std::sync::Arc::ptr_eq(
+            &initial.static_resources,
+            &next.static_resources
+        ));
+        assert!(!std::sync::Arc::ptr_eq(
+            &previous.frame_version,
+            &next.frame_version
+        ));
+        assert_eq!(doc.frame_image("color.png"), Some(handle));
+    }
 }

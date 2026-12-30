@@ -1,7 +1,7 @@
 //! NGPS v1. Struct field order below is wire order. Maps and sets are strictly ascending,
 //! queues and the pending branch preserve order. Only explicit grants and base attributes
 //! travel on the wire. Derived tables are rebuilt against the bound immutable catalog.
-use super::validation::{check_binding, rebuild, validate};
+use super::validation::{rebuild, validate};
 use crate::*;
 use nara_core::wire::{BoundedByteWriter, ByteReader, WireError};
 use std::{
@@ -194,7 +194,7 @@ impl Wire for String {
         if self.is_empty() {
             return Err(GameplayError::InvalidState);
         }
-        super::validation::bound("NGPS ID", self.len(), LIMIT.max_id_bytes)?;
+        bound("NGPS ID", self.len(), LIMIT.max_id_bytes)?;
         out.length(self.len())?;
         out.put(self.as_bytes())
     }
@@ -459,7 +459,7 @@ variants!(GameplayInputPhase, 0 => Started, 1 => Changed, 2 => Released);
 
 // Exhaustive construction makes additions to frozen records require an explicit wire decision.
 macro_rules! record {
-    ($ty:ty, $($field:ident),+ $(; cache $cache:ident)?) => {
+    ($ty:ty, $($field:ident),+ $(; cache $($cache:ident),+)?) => {
         impl Wire for $ty {
             fn write(&self, out: &mut Encoder) -> ResultWire<()> {
                 $(self.$field.write(out)?;)+
@@ -468,7 +468,7 @@ macro_rules! record {
             fn read(input: &mut Decoder<'_>) -> ResultWire<Self> {
                 Ok(Self {
                     $($field: Wire::read(input)?,)+
-                    $($cache: Default::default(),)?
+                    $($($cache: Default::default(),)+)?
                 })
             }
         }
@@ -481,7 +481,7 @@ record!(AttackId, source, actor, activation_serial);
 record!(HitKey, attack, group, pulse, target);
 record!(ActorClock, tick, remaining, pending_freeze);
 record!(GameplayTagContainer, grants; cache inherited_counts);
-record!(AttributeSet, base; cache current);
+record!(AttributeSet, base; cache current, aggregator);
 record!(
     ActiveGameplayEffect,
     instance_id,
@@ -494,6 +494,7 @@ record!(
     expires_at,
     next_period_tick
 );
+record!(ActiveWindows, ids; cache order, catalog_ranks);
 record!(ActiveAttack, id, ability_id, cursor, active_windows);
 record!(
     CombatState,

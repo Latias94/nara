@@ -626,3 +626,43 @@ fn atlas_mapping_restores_node_and_resource_when_observer_panics() -> Result<(),
     document.prepare(metrics(), 1.0, 0.0)?;
     Ok(())
 }
+
+#[cfg(feature = "wgpu")]
+#[test]
+fn repeated_atlas_feedback_restores_each_viewport_once() -> Result<(), BlueprintError> {
+    let (mut doc, template, _) = viewport_with_atlas_fallback()?;
+    doc.prepare(metrics(), 1., 0.)?;
+    let root = doc.root();
+    let inner = &mut *doc.inner;
+    let kind = inner.tree.kind(template).unwrap().clone();
+    let texture = *inner.tree.texture_resource(template).unwrap();
+    let mut nodes = Vec::new();
+    for _ in 0..2048 {
+        let id = inner.tree.spawn(kind.clone(), Default::default());
+        inner.tree.append_child(root, id).unwrap();
+        inner.tree.set_texture_resource(id, texture).unwrap();
+        nodes.push(id);
+    }
+    let restore = atlas::ViewportAtlasRestore {
+        tree: &mut inner.tree,
+        scratch: &mut inner.atlas_scratch,
+    };
+    for _ in 0..3 {
+        atlas::map_atlas_nodes(
+            restore.tree,
+            root,
+            &inner.atlas_regions,
+            &mut inner.sprite_resources,
+            restore.scratch,
+        );
+        assert_eq!(restore.scratch.originals.len(), 2049);
+    }
+    drop(restore);
+    for id in nodes {
+        assert!(matches!(
+            inner.tree.kind(id),
+            Some(NodeKind::Viewport { texture: None, .. })
+        ));
+    }
+    Ok(())
+}

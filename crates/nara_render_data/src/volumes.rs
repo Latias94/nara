@@ -238,17 +238,11 @@ pub fn blend_color_grading_resolved(
     if r == 1. {
         return out;
     }
-    let b = f64::from(base.lut_blend_weight());
-    match (
-        base.lut.as_ref().filter(|v| ready(v)),
-        base.secondary_lut.as_ref().filter(|v| ready(v)),
-    ) {
-        (Some(a), Some(c)) => {
-            add(Some(a), r * (1. - b));
-            add(Some(c), r * b);
-        }
-        (Some(a), None) | (None, Some(a)) => add(Some(a), r),
-        _ => add(None, r),
+    let primary = base.lut.as_ref().filter(|v| ready(v));
+    let secondary = base.secondary_lut.as_ref().filter(|v| ready(v));
+    let weights = base.lut_weights(primary.is_some(), secondary.is_some());
+    for (lut, weight) in [None, primary, secondary].into_iter().zip(weights) {
+        add(lut, r * weight);
     }
     masses.sort_by(|a, b| b.1.total_cmp(&a.1));
     if masses.len() > 2 {

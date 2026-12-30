@@ -25,7 +25,7 @@ const HISTORY_IDLE_FRAMES: u64 = 4;
 const SAFETY_MAX_HISTORY_PAIRS: usize = 1024;
 pub(super) const ACTIVE_ASSET_CEILING: usize = 16_384;
 
-#[derive(Clone, Debug, PartialEq, Eq)]
+#[derive(Hash, Clone, Debug, PartialEq, Eq)]
 pub(in crate::gpu) struct HistoryGroup {
     pub requests: Vec<(PersistentTextureKey, PooledTextureDescriptor)>,
     pub optional: bool,
@@ -122,6 +122,7 @@ pub use nara_render_settings::{ViewTemporalCamera, ViewTemporalCuts};
 
 #[derive(Clone, Copy)]
 pub(super) struct TemporalSample {
+    pub(super) window_generation: Option<(u64, Option<u64>, u64)>,
     pub(super) source: RenderFrameSourceGeneration,
     pub(super) target: RenderTarget,
     pub(super) submission_sequence: u64,
@@ -146,7 +147,10 @@ struct TemporalState {
 impl TemporalSample {
     fn context(&self, previous: Option<&Self>, frame_index: u32) -> ViewTemporalContext {
         let previous_camera = previous
-            .filter(|prev| prev.camera_origin_exempt == self.camera_origin_exempt)
+            .filter(|prev| {
+                prev.window_generation == self.window_generation
+                    && prev.camera_origin_exempt == self.camera_origin_exempt
+            })
             .and_then(|prev| {
                 let delta = if self.camera_origin_exempt {
                     DVec3::ZERO
@@ -219,10 +223,14 @@ pub struct GpuFrameResources {
     persistent_textures: TextureCache,
     pub(in crate::gpu) submission_fields: SubmissionFields,
     transients: Vec<Arc<TextureLease>>,
+    // Queue writes survive encoder rollback, including the empty error flush.
+    pub(in crate::gpu) queue_charges: Vec<Box<dyn Send + Sync>>,
     pub(in crate::gpu) retained: Vec<Box<dyn Send + Sync>>,
     history_world: Option<WorldId>,
     committed_frames: u64,
     // (last global commit, number of commits on this destination).
+    #[cfg(test)]
+    pub(in crate::gpu) history_visits: std::cell::Cell<usize>,
     target_commits: HashMap<RenderTarget, (u64, u64)>,
     staged_targets: HashSet<RenderTarget>,
     persistent: HashMap<PersistentTextureKey, PersistentTextures>,
@@ -259,9 +267,12 @@ impl GpuFrameResources {
             persistent_textures: TextureCache::default(),
             submission_fields: SubmissionFields::default(),
             transients: Vec::new(),
+            queue_charges: Vec::new(),
             retained: Vec::new(),
             history_world: None,
             committed_frames: 0,
+            #[cfg(test)]
+            history_visits: Default::default(),
             target_commits: HashMap::new(),
             staged_targets: HashSet::new(),
             persistent: HashMap::new(),
@@ -364,8 +375,17 @@ impl GpuFrameResources {
             .set_idle_budget_bytes(history_bytes);
     }
 
+    #[cfg(test)]
+    pub(in crate::gpu) fn has_target_commit(&self, target: RenderTarget) -> bool {
+        self.target_commits.contains_key(&target)
+    }
+
     pub(in crate::gpu) fn retire_history(&mut self, target: impl Fn(RenderTarget) -> bool) {
-        self.target_commits.retain(|key, _| !target(*key));
+        self.target_commits.retain(|key, _| {
+            #[cfg(test)]
+            self.history_visits.set(self.history_visits.get() + 1);
+            !target(*key)
+        });
         self.persistent.retain(|key, _| !target(key.target));
         self.temporal
             .retain(|_, state| !target(state.sample.target));
@@ -819,6 +839,7 @@ impl GpuFrameResources {
             .or_insert_with(|| {
                 let previous = self.temporal.get(&view).filter(|state| {
                     state.sample.source == sample.source
+                        && state.sample.window_generation == sample.window_generation
                         && state.sample.target == sample.target
                         && state.sample.camera_entity == sample.camera_entity
                         && state.sample.layers == sample.layers

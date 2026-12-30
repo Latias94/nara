@@ -349,6 +349,10 @@ impl std::error::Error for LifecycleError {}
 pub type TransitionOutcome = LifecycleTransitionOutcome;
 
 pub trait LifecycleEffectSink {
+    /// Bounded sinks can reject the entire delivery before its first effect.
+    fn reserve(&mut self, _count: usize) -> Result<(), LifecycleError> {
+        Ok(())
+    }
     fn emit(&mut self, effect: LifecycleEffect) -> Result<(), LifecycleError>;
 }
 

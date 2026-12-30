@@ -12,6 +12,7 @@ pub fn merge_work_stats(dst: &mut WgpuNativeWorkStats, src: WgpuNativeWorkStats)
         };
     }
     add!(
+        pass_allocation_bytes,
         created_buffer_calls,
         created_texture_calls,
         created_geometry_bind_group_calls,

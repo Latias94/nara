@@ -8,8 +8,8 @@ pub fn compile_catalog(spec: &GameplayCatalogSpec) -> Result<GameplayCatalogAsse
     wire::validation::check_budget(spec)?;
     let spec = authoring::normalize(spec.clone())?;
     let bytes = wire::encode_validated(&spec)?;
-    Ok(GameplayCatalogAsset {
+    Ok(GameplayCatalogAsset::new(
         spec,
-        digest: wire::catalog_digest(&bytes),
-    })
+        wire::catalog_digest(&bytes),
+    ))
 }

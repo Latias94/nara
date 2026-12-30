@@ -35,9 +35,30 @@ impl From<Handle<nara_asset::RenderImage2d>> for UiTextureSource {
 }
 #[derive(Debug, Default, Clone)]
 pub(crate) struct UiResources {
+    pub(crate) static_resources: Arc<StaticUiResources>,
+    #[cfg(feature = "wgpu")]
+    pub(crate) frame_version: Arc<()>,
     #[cfg(feature = "wgpu")]
     pub(crate) frame_registrations: Arc<std::sync::atomic::AtomicUsize>,
     pub(crate) frames: BTreeMap<String, Handle<nara_asset::RenderImage2d>>,
+}
+impl std::ops::Deref for UiResources {
+    type Target = StaticUiResources;
+    fn deref(&self) -> &Self::Target {
+        &self.static_resources
+    }
+}
+impl std::ops::DerefMut for UiResources {
+    fn deref_mut(&mut self) -> &mut Self::Target {
+        Arc::make_mut(&mut self.static_resources)
+    }
+}
+#[derive(Debug, Default, Clone)]
+pub(crate) struct StaticUiResources {
+    #[cfg(feature = "wgpu")]
+    pub(crate) texture_version: Arc<()>,
+    #[cfg(feature = "wgpu")]
+    pub(crate) material_version: Arc<()>,
     pub(crate) images: BTreeMap<String, Arc<ImageAsset>>,
     pub(crate) atlases: BTreeMap<String, FretAtlasAsset>,
     pub(crate) pages: BTreeMap<AssetProductRef, Arc<ImageAsset>>,
@@ -50,6 +71,10 @@ pub(crate) struct UiResources {
 
 #[cfg(feature = "wgpu")]
 impl UiResources {
+    pub(crate) fn same_static_resources(&self, other: &Self) -> bool {
+        Arc::ptr_eq(&self.texture_version, &other.texture_version)
+            && Arc::ptr_eq(&self.material_version, &other.material_version)
+    }
     fn has_gpu_resources(&self) -> bool {
         !self.frames.is_empty()
             || !self.images.is_empty()

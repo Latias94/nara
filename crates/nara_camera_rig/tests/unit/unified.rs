@@ -27,6 +27,107 @@ fn app() -> App {
     app
 }
 
+#[cfg(feature = "2d")]
+#[test]
+fn flat_prepare_reuses_convex_planes_with_shake_and_refreshes_changed_inputs() {
+    use nara_ecs::{DetectChanges, DetectChangesMut};
+    use nara_render_frame::ExtractedViews;
+    use nara_scene::{WorldOriginOffset3d, spatial::Transform};
+    use nara_window::{PrimaryWindowId, Window, WindowResolution};
+
+    let bounds = |right| CameraConfiner {
+        bounds: CameraBounds::Convex {
+            vertices: vec![
+                Vec2::new(-100., -100.),
+                Vec2::new(right, -100.),
+                Vec2::new(right, 100.),
+                Vec2::new(-100., 100.),
+            ],
+        },
+    };
+    let mut app = app();
+    let world = app.world_mut().unwrap();
+    let window = Window::new("Confiner", WindowResolution::new(100, 100));
+    world.insert_resource(PrimaryWindowId(window.id));
+    let window = world.spawn(window).id();
+    let camera = world
+        .spawn((
+            Camera {
+                projection: CameraProjection::Orthographic {
+                    height: 20.,
+                    zoom: 1.,
+                    near: 0.1,
+                    far: 1000.,
+                },
+                ..Default::default()
+            },
+            bounds(20.),
+            Transform::from_xyz(75., 0., 0.),
+            CameraShake {
+                initial_trauma: 1.,
+                decay: 0.,
+                max_translation: Vec3::ZERO,
+                max_rotation: Vec3::Z * 0.4,
+                ..CameraShake::flat_2d()
+            },
+        ))
+        .id();
+    let check = |app: &App, width, right: f32| {
+        let views = app.world().resource::<ExtractedViews>();
+        let view = views
+            .as_slice()
+            .iter()
+            .find(|view| view.camera_entity == camera)
+            .unwrap();
+        assert_eq!(view.viewport.physical_width, width);
+        let mapping = view.mapping_2d().unwrap();
+        let x = [
+            Vec2::ONE,
+            Vec2::NEG_ONE,
+            Vec2::new(-1., 1.),
+            Vec2::new(1., -1.),
+        ]
+        .map(|clip| mapping.clip_to_world(clip).x)
+        .into_iter()
+        .fold(f32::NEG_INFINITY, f32::max);
+        assert!(
+            (x - right).abs() < 1e-4,
+            "right edge {x} instead of {right}"
+        );
+        assert!(mapping.camera().0.x_axis.y.abs() > 1e-4);
+        mapping.clip_to_world(Vec2::ZERO).x
+    };
+    app.update_with_delta(Duration::from_millis(37)).unwrap();
+    let initial = check(&app, 100, 20.);
+    {
+        let mut confiner = app
+            .world_mut()
+            .unwrap()
+            .get_mut::<CameraConfiner>(camera)
+            .unwrap();
+        let tick = confiner.last_changed();
+        *confiner = bounds(15.);
+        confiner.set_last_changed(tick);
+    }
+    app.update_display_boundary(false).unwrap();
+    let narrowed = check(&app, 100, 15.);
+    assert!(narrowed < initial - 4.);
+    app.world_mut()
+        .unwrap()
+        .get_mut::<Window>(window)
+        .unwrap()
+        .resolution = WindowResolution::new(200, 100);
+    app.update_display_boundary(false).unwrap();
+    let wide = check(&app, 200, 15.);
+    assert!(wide < narrowed - 8.);
+    app.world_mut()
+        .unwrap()
+        .resource_mut::<WorldOriginOffset3d>()
+        .accumulated_offset[0] = 5.;
+    app.update_display_boundary(false).unwrap();
+    assert!((check(&app, 200, 10.) - wide + 5.).abs() < 1e-4);
+}
+
 #[cfg(all(feature = "2d", feature = "3d"))]
 #[test]
 fn first_frame_pixel_canvas_is_shared_by_flat_and_fullscreen_pbr() {

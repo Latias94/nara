@@ -370,29 +370,36 @@ pub enum UiExtractSet {
 }
 
 pub(crate) fn install(app: &mut App) -> Result<&mut App, PluginError> {
-    app.add_systems(CoreStage::First, sync_overlays.before(InputSet::RouteUi))?
-        .add_systems(
-            FrameIntent,
-            sync_overlays
-                .run_if(binding::is_exact_step)
-                .before(InputSet::RouteUi)
-                .in_set(FrameIntentSet::Prepare),
-        )?
-        .add_systems(
-            CoreStage::Extract,
-            sync_overlays
-                .in_set(UiExtractSet::SyncOverlays)
-                .in_set(SpatialExtractSet::PublishViews)
-                .after(RenderExtractSet::Views)
-                .before(mounted_asset::patch_bundles),
-        )?
-        .add_systems(
-            FrameCleanup,
-            sync_overlays
-                .run_if(binding::is_exact_step)
-                .in_set(FrameCleanupSet::Prepare)
-                .before(binding::UiBindingSet),
-        )
+    // An overlay-only host can omit both camera plugins. In that case there is no
+    // camera collector to order canvas resolution after the exclusive spatial handoff.
+    app.configure_sets(
+        CoreStage::Extract,
+        nara_render_core::CameraCanvasSet::Resolve
+            .after(nara_scene::spatial::SpatialSet::ExtractPropagate),
+    )?
+    .add_systems(CoreStage::First, sync_overlays.before(InputSet::RouteUi))?
+    .add_systems(
+        FrameIntent,
+        sync_overlays
+            .run_if(binding::is_exact_step)
+            .before(InputSet::RouteUi)
+            .in_set(FrameIntentSet::Prepare),
+    )?
+    .add_systems(
+        CoreStage::Extract,
+        sync_overlays
+            .in_set(UiExtractSet::SyncOverlays)
+            .in_set(SpatialExtractSet::PublishViews)
+            .after(RenderExtractSet::Views)
+            .before(mounted_asset::patch_bundles),
+    )?
+    .add_systems(
+        FrameCleanup,
+        sync_overlays
+            .run_if(binding::is_exact_step)
+            .in_set(FrameCleanupSet::Prepare)
+            .before(binding::UiBindingSet),
+    )
 }
 
 pub(crate) fn sync_overlays(

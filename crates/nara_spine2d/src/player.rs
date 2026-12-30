@@ -117,6 +117,13 @@ fn restore_mesh(mut world: DeferredWorld<'_>, context: HookContext) {
 /// player restores the previous snapshot (empty for an auto-added mesh) unless
 /// the host has since written its own geometry. A missing mesh suspends only
 /// publication and reports [`SpineError::MissingMesh`] until reinserted.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub enum SpinePublishMode {
+    #[default]
+    EveryStep,
+    /// Publish only the final fixed pose in PostUpdate. Simulation and events still run each tick.
+    Coalesced,
+}
 #[derive(Component)]
 #[require(DynamicMesh2d)]
 #[component(on_discard = restore_mesh)]
@@ -127,7 +134,10 @@ pub struct SpinePlayer {
     frame_clock: Option<(u64, SimClock)>,
     publication: Option<MeshPublication>,
     source: Option<(Handle<SpineAsset>, Option<AssetSlotRevision>)>,
-    images_bound: bool,
+    bindings_dirty: bool,
+    pose_revision: u64,
+    published_mesh_revision: u64,
+    publish_mode: SpinePublishMode,
     asset: SpineAsset,
     skeleton: Skeleton,
     state: AnimationState,
@@ -144,7 +154,10 @@ impl SpinePlayer {
             frame_clock: None,
             publication: None,
             source: None,
-            images_bound: false,
+            bindings_dirty: false,
+            pose_revision: 0,
+            published_mesh_revision: 0,
+            publish_mode: SpinePublishMode::EveryStep,
             asset,
             skeleton,
             state,
@@ -155,6 +168,17 @@ impl SpinePlayer {
     /// Follow a resident slot, retaining the current pose while the slot is unavailable.
     /// A reload restores named current tracks and the named skin. Queued commands survive,
     /// but mix chains and queued entries internal to the previous animation state do not.
+    pub fn with_publish_mode(mut self, mode: SpinePublishMode) -> Self {
+        self.publish_mode = mode;
+        self
+    }
+    pub fn pose_revision(&self) -> u64 {
+        self.pose_revision
+    }
+    /// Last pose revision successfully converted to geometry.
+    pub fn published_mesh_revision(&self) -> u64 {
+        self.published_mesh_revision
+    }
     pub fn with_source_handle(mut self, handle: Handle<SpineAsset>) -> Self {
         self.source = Some((handle, None));
         self
@@ -217,6 +241,8 @@ impl SpinePlayer {
         }
         let previous = self.publication.is_none().then(|| mesh.clone());
         scratch.sync(self, mesh)?;
+        self.bindings_dirty = false;
+        self.published_mesh_revision = self.pose_revision;
         let published = mesh.snapshot();
         if let Some(previous) = previous {
             self.publication = Some(MeshPublication {
@@ -311,6 +337,7 @@ impl SpinePlayer {
             .try_apply_with_events(&mut self.skeleton, &mut self.events)?;
         self.skeleton.update(scaled_delta);
         self.skeleton.update_world_transform(Physics::Update);
+        self.pose_revision += 1;
         Ok(())
     }
 }
@@ -339,7 +366,13 @@ impl Plugin for Spine2dPlugin {
             CoreStage::TaskUpdate,
             sync_sources.after(AssetLoadSet::Publish),
         )?;
-        app.add_message::<SpineEvent>()?
+        app.init_resource::<CoalescedPublishFrame>()?
+            .add_systems(CoreStage::PostUpdate, publish_coalesced::<true>)?
+            .add_systems(
+                nara_app::FrameCleanup,
+                publish_coalesced::<false>.in_set(nara_app::FrameCleanupSet::Prepare),
+            )?
+            .add_message::<SpineEvent>()?
             .add_message::<SpineFailure>()?
             .add_systems(CoreStage::First, latch_clocks)?
             .add_systems(
@@ -353,7 +386,89 @@ impl Plugin for Spine2dPlugin {
         Ok(())
     }
 }
+#[derive(Default, nara_ecs::Resource)]
+struct CoalescedPublishFrame(bool);
+
+fn publish_coalesced<const BEFORE_EXTRACT: bool>(
+    mut players: Query<(Entity, &mut SpinePlayer, Option<&mut DynamicMesh2d>)>,
+    mut scratch: Local<SpineRenderScratch>,
+    mut failures: MessageWriter<SpineFailure>,
+    mut completed: nara_ecs::ResMut<CoalescedPublishFrame>,
+) {
+    if std::mem::replace(&mut completed.0, BEFORE_EXTRACT) && !BEFORE_EXTRACT {
+        return;
+    }
+    for (entity, mut player, mut mesh) in &mut players {
+        if player.publish_mode == SpinePublishMode::Coalesced
+            && (player.bindings_dirty || player.pose_revision != player.published_mesh_revision)
+            && let Err(error) = player.publish(&mut scratch, mesh.as_deref_mut())
+        {
+            failures.write(SpineFailure { entity, error });
+        }
+    }
+}
+
+#[derive(Default)]
+struct PageCache {
+    entries: std::collections::HashMap<usize, BoundPages>,
+    step: u64,
+}
+struct BoundPages {
+    asset: SpineAsset,
+    generation: u64,
+    step: u64,
+    revisions: Vec<(Handle<ImageAsset>, Option<AssetSlotRevision>)>,
+}
+impl PageCache {
+    fn resolve(
+        &mut self,
+        asset: &SpineAsset,
+        server: &mut AssetServer,
+        images: Option<&Assets<ImageAsset>>,
+        states: Option<&AssetStates>,
+    ) -> Result<SpineAsset, SpineError> {
+        let key = asset.page_source();
+        let generation = server.runtime_source_generation();
+        let revision = |h| images.map(|images| images.slot_revision(h));
+        if let Some(entry) = self.entries.get_mut(&key) {
+            if entry.step == self.step {
+                return Ok(entry.asset.clone());
+            }
+            let mut current = entry.generation == generation;
+            for (product, &(handle, previous)) in asset.page_products().zip(&entry.revisions) {
+                if !current || revision(handle) != previous {
+                    current = false;
+                    break;
+                }
+                // Recheck demand once per export. A deferred page may become loadable
+                // without a slot revision or a new source generation.
+                current = server.get_or_load_product(product, images, states)? == handle;
+            }
+            if current {
+                entry.step = self.step;
+                return Ok(entry.asset.clone());
+            }
+        }
+        let mut revisions = Vec::new();
+        let bound = asset.bind_images(|product| {
+            let handle = server.get_or_load_product(product, images, states)?;
+            revisions.push((handle, revision(handle)));
+            Ok(handle)
+        })?;
+        self.entries.insert(
+            key,
+            BoundPages {
+                asset: bound.clone(),
+                generation,
+                step: self.step,
+                revisions,
+            },
+        );
+        Ok(bound)
+    }
+}
 fn sync_sources(
+    mut cache: Local<PageCache>,
     assets: Res<Assets<SpineAsset>>,
     mut server: Option<ResMut<AssetServer>>,
     images: Option<Res<Assets<ImageAsset>>>,
@@ -361,6 +476,7 @@ fn sync_sources(
     mut players: Query<(Entity, &mut SpinePlayer)>,
     mut failures: MessageWriter<SpineFailure>,
 ) {
+    cache.step += 1;
     for (entity, mut player) in &mut players {
         let changed = player.source.and_then(|(handle, previous)| {
             let revision = assets.slot_revision(handle);
@@ -369,34 +485,41 @@ fn sync_sources(
             }
             Some((handle, revision, assets.get(handle)?))
         });
-        if changed.is_none() && (player.images_bound || server.is_none()) {
+        if changed.is_none() && server.is_none() {
             continue;
         }
         let asset = changed.map_or(&player.asset, |(_, _, asset)| asset);
         let same = player.asset.same_export(asset);
         let candidate = match server.as_deref_mut() {
-            Some(server) => asset.bind_images(|product| {
-                server.get_or_load_product(product, images.as_deref(), states.as_deref())
-            }),
+            Some(server) => cache.resolve(asset, server, images.as_deref(), states.as_deref()),
             None => Ok(asset.clone()),
         };
         let result = candidate.and_then(|asset| {
             if same {
-                player.asset = asset;
+                if !player.asset.same_pages(&asset)
+                    || player.asset.page_source() != asset.page_source()
+                {
+                    player.asset.rebind_pages(asset);
+                    player.bindings_dirty = true;
+                }
                 Ok(())
             } else {
-                player.replace_export(asset)
+                player
+                    .replace_export(asset)
+                    .map(|()| player.pose_revision += 1)
             }
         });
         if let Err(error) = result {
             failures.write(SpineFailure { entity, error });
             continue;
         }
-        player.images_bound = server.is_some();
+
         if let Some((handle, revision, _)) = changed {
             player.source = Some((handle, Some(revision)));
         }
     }
+    let step = cache.step;
+    cache.entries.retain(|_, e| e.step == step);
 }
 
 fn latch_clocks(real: Res<RealTime>, mut players: Query<&mut SpinePlayer>) {
@@ -428,7 +551,13 @@ fn advance_players<const FIXED: bool>(
             .step(delta, |record| {
                 events.write(SpineEvent { entity, record });
             })
-            .and_then(|()| player.publish(&mut scratch, mesh.as_deref_mut()));
+            .and_then(|()| {
+                if FIXED && player.publish_mode == SpinePublishMode::Coalesced {
+                    Ok(())
+                } else {
+                    player.publish(&mut scratch, mesh.as_deref_mut())
+                }
+            });
         if let Err(error) = result {
             failures.write(SpineFailure { entity, error });
         }

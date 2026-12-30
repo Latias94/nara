@@ -2,40 +2,8 @@
 use crate::*;
 use std::collections::BTreeSet;
 
-pub(crate) fn limit(
-    budget: &'static str,
-    limit: usize,
-    actual: usize,
-) -> Result<(), GameplayError> {
-    if actual > limit {
-        Err(GameplayError::LimitExceeded {
-            budget,
-            limit,
-            actual,
-        })
-    } else {
-        Ok(())
-    }
-}
-
 pub(crate) fn bump(revision: &mut u64) -> Result<(), GameplayError> {
     *revision = revision.checked_add(1).ok_or(GameplayError::Overflow)?;
-    Ok(())
-}
-
-pub(crate) fn validate_binding(
-    catalog: &GameplayCatalogAsset,
-    state: &GameplayState,
-) -> Result<(), GameplayError> {
-    if catalog.digest() != state.binding.catalog_digest {
-        return Err(GameplayError::CatalogMismatch {
-            expected: state.binding.catalog_digest,
-            actual: catalog.digest(),
-        });
-    }
-    if catalog.binding() != state.binding {
-        return Err(GameplayError::InvalidState);
-    }
     Ok(())
 }
 
@@ -43,10 +11,10 @@ pub(crate) fn validate_binding(
 struct MutationBudget(usize);
 impl MutationBudget {
     fn check(&self, n: usize) -> Result<(), GameplayError> {
-        limit(
+        bound(
             "mutations per tick",
-            GameplayLimits::MAX.max_mutations_per_tick,
             self.0.saturating_add(n),
+            GameplayLimits::MAX.max_mutations_per_tick,
         )
     }
 }
@@ -64,12 +32,15 @@ impl<'a> Draft<'a> {
         catalog: &'a GameplayCatalogAsset,
         state: &GameplayState,
     ) -> Result<Self, GameplayError> {
-        validate_binding(catalog, state)?;
+        check_binding(&state.binding, catalog)?;
+        let mut state = state.clone();
+        attributes::restore_indices(&mut state, catalog)?;
+        let sim_tick = state.sim_tick;
         Ok(Self {
             catalog,
-            state: state.clone(),
+            state,
             output: GameplayTickOutput {
-                sim_tick: state.sim_tick,
+                sim_tick,
                 ..Default::default()
             },
             frozen: BTreeSet::new(),
@@ -222,14 +193,8 @@ impl Draft<'_> {
         self.output.prompts = plan.prompts;
         let mut reactions = Vec::new();
         for (actor, target, id) in plan.triggered {
-            let spec = self
-                .catalog
-                .interactable(&id)
-                .ok_or(GameplayError::InvalidState)?;
-            if spec.mode == InteractionMode::Press {
-                let token = interaction::press(&self.state, actor, &spec.action_id)
-                    .ok_or(GameplayError::StaleRevision)?;
-                input_buffer::consume(&mut self.state.input, actor, token)?;
+            if let Some(&press) = plan.presses.get(&(actor, target)) {
+                input_buffer::consume_at(&mut self.state.input, actor, press)?;
             }
             self.output
                 .events
@@ -275,10 +240,10 @@ fn simulate_tick(
         });
     }
     let limits = GameplayLimits::MAX;
-    limit(
+    bound(
         "mutations per tick",
-        limits.max_mutations_per_tick,
         input.commands.len(),
+        limits.max_mutations_per_tick,
     )?;
     let mut draft = Draft::new(catalog, state)?;
     bump(&mut draft.state.revision)?;
@@ -297,28 +262,31 @@ fn simulate_tick(
         input.combat.hurtboxes.len(),
         input.combat.contacts.len(),
     ] {
-        limit("frame records", limits.max_records, count)?;
+        bound("frame records", count, limits.max_records)?;
     }
+    interaction::check_frame(&input.interaction)?;
     draft.clock()?;
     input_buffer::ingest_into(&mut draft.state, &input.input, DEFAULT_INPUT_TTL)?;
     draft.expire()?;
     draft.periodic_effects()?;
     let requests = draft.commands(&input.commands)?;
-    draft.transitions(requests)?;
+    let mut index = input_buffer::InputIndex::new(&draft.state);
+    draft.transitions(requests, &mut index)?;
     let mut frame = combat::hits::Projections::new(&input.combat);
     draft.timeline(&mut frame)?;
     let hits = draft.sample_combat(&frame)?;
-    let interactions = interaction::plan_interactions(catalog, &draft.state, &input.interaction)?;
-    draft.resolve_combat(&hits)?;
+    let interactions =
+        interaction::plan_indexed(catalog, &draft.state, &input.interaction, &index)?;
+    draft.resolve_combat(&hits, &frame)?;
     let reactions = draft.resolve_interactions(interactions)?;
     draft.reactions(reactions)?;
-    limit(
+    bound(
         "pending settled effects",
-        limits.max_records,
         state
             .pending_settled_effects
             .len()
             .saturating_add(draft.output.settled.len()),
+        limits.max_records,
     )?;
     draft
         .state

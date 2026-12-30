@@ -4,7 +4,7 @@ pub(crate) mod validation;
 pub(crate) use portable::check_limits;
 pub use portable::{export_portable, import_portable, simulation_digest};
 
-use crate::{GameplayRuntime, GameplayState, GameplayStatus, project_status};
+use crate::{GameplayRuntime, GameplayState, GameplayStatus, check_binding, project_status};
 use nara_app::{
     FixedBytes, FixedCapturedResource, FixedCheckpointError, FixedResourceCheckpoint,
     FixedRestorePhase,
@@ -26,9 +26,15 @@ pub fn capture_checkpoint(
     catalog: &crate::GameplayCatalogAsset,
 ) -> Result<GameplayCheckpoint, crate::GameplayError> {
     validation::validate(state, catalog)?;
-    Ok(GameplayCheckpoint {
-        state: state.clone(),
-    })
+    let mut state = state.clone();
+    for actor in state.actors.values_mut() {
+        actor.attributes.aggregator = None;
+        if let Some(attack) = &mut actor.combat.active_attack {
+            attack.active_windows.order = Default::default();
+            attack.active_windows.catalog_ranks = Default::default();
+        }
+    }
+    Ok(GameplayCheckpoint { state })
 }
 
 impl FixedResourceCheckpoint for GameplayState {
@@ -66,7 +72,7 @@ impl FixedResourceCheckpoint for GameplayState {
                     .and_then(GameplayRuntime::catalog)
                     .ok_or(mismatch)?;
                 let live = world.get_resource::<GameplayState>().ok_or(mismatch)?;
-                validation::check_binding(&live.binding, catalog).map_err(|_| mismatch)?;
+                check_binding(&live.binding, catalog).map_err(|_| mismatch)?;
                 // Spawn and despawn are reversible. Only require each live key to agree
                 // with its own record, never with the roster of a different tick.
                 if live.actors.iter().any(|(key, actor)| key != &actor.key) {
@@ -76,13 +82,24 @@ impl FixedResourceCheckpoint for GameplayState {
                 validation::validate(&check.state, catalog).map_err(|_| mismatch)
             })),
             restore: Box::new(move |world, phase| {
-                if phase == FixedRestorePhase::Write
-                    && world.get_resource::<GameplayState>() != Some(&saved.state)
-                {
-                    world
-                        .get_resource_mut::<GameplayState>()
-                        .ok_or(mismatch)?
-                        .clone_from(&saved.state);
+                if phase == FixedRestorePhase::Write {
+                    let catalog = world
+                        .get_resource::<GameplayRuntime>()
+                        .and_then(GameplayRuntime::catalog)
+                        .ok_or(mismatch)?;
+                    if world.get_resource::<GameplayState>().is_some_and(|live| {
+                        live == &saved.state
+                            && live
+                                .actors
+                                .values()
+                                .all(|actor| crate::attributes::index_matches(actor, catalog))
+                    }) {
+                        return Ok(());
+                    }
+                    let mut candidate = saved.state.clone();
+                    crate::attributes::restore_indices(&mut candidate, catalog)
+                        .map_err(|_| mismatch)?;
+                    *world.get_resource_mut::<GameplayState>().ok_or(mismatch)? = candidate;
                 }
                 if phase == FixedRestorePhase::Finalize
                     && world.component_id::<GameplayStatus>().is_some()

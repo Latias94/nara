@@ -105,6 +105,8 @@ pub(crate) struct UiDocumentInner {
     #[cfg(feature = "wgpu")]
     atlas_regions: AtlasRegions,
     #[cfg(feature = "wgpu")]
+    atlas_scratch: atlas::AtlasScratch,
+    #[cfg(feature = "wgpu")]
     sprite_resources: std::collections::HashMap<NodeId, atlas::SpriteAtlasBinding>,
 }
 

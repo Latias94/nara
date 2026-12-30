@@ -9,6 +9,13 @@ impl MeshBuilder3d {
     /// The lowest eligible source index wins. A weld that collapses a triangle is rejected
     /// without changing the builder.
     pub fn weld_vertices(&mut self, tolerance: f32) -> Result<usize, GeometryGenError> {
+        self.weld_with_budget(tolerance, 32 * 1024 * 1024)
+    }
+    pub fn weld_with_budget(
+        &mut self,
+        tolerance: f32,
+        mut comparisons: usize,
+    ) -> Result<usize, GeometryGenError> {
         if !tolerance.is_finite() || tolerance <= 0.0 {
             return Err(GeometryGenError::InvalidParameter(
                 "weld tolerance must be positive and finite",
@@ -31,7 +38,7 @@ impl MeshBuilder3d {
             group.sort_unstable();
             group.dedup();
         }
-        let mut bins = HashMap::<[i64; 3], Vec<usize>>::new();
+        let mut bins = HashMap::<(u64, [i64; 3]), Vec<usize>>::new();
         let mut remap = Vec::with_capacity(self.vertices.len());
         let mut vertices = Vec::new();
         let mut representatives = Vec::<u32>::new();
@@ -43,15 +50,19 @@ impl MeshBuilder3d {
                 ));
             }
             let [cell_x, cell_y, cell_z] = grid.to_array().map(|value| value as i64);
+            let signature = self.attribute_signature(index, &groups[index]);
             let mut best = None;
             for neighbor_x in cell_x - 1..=cell_x + 1 {
                 for neighbor_y in cell_y - 1..=cell_y + 1 {
                     for neighbor_z in cell_z - 1..=cell_z + 1 {
                         for &candidate in bins
-                            .get(&[neighbor_x, neighbor_y, neighbor_z])
+                            .get(&(signature, [neighbor_x, neighbor_y, neighbor_z]))
                             .into_iter()
                             .flatten()
                         {
+                            comparisons = comparisons
+                                .checked_sub(1)
+                                .ok_or(GeometryGenError::Capacity("weld comparisons"))?;
                             let source = representatives[candidate] as usize;
                             let other = self.vertices[source];
                             if best.is_none_or(|best| candidate < best)
@@ -89,7 +100,9 @@ impl MeshBuilder3d {
                 let slot = vertices.len();
                 vertices.push(vertex);
                 representatives.push(index as u32);
-                bins.entry([cell_x, cell_y, cell_z]).or_default().push(slot);
+                bins.entry((signature, [cell_x, cell_y, cell_z]))
+                    .or_default()
+                    .push(slot);
                 slot
             }));
         }
@@ -98,11 +111,13 @@ impl MeshBuilder3d {
             let mapped = |i: u32| remap[i as usize] as u32;
             let indices: Vec<_> = self.indices.iter().copied().map(mapped).collect();
             validate_triangles(&vertices, &indices)?;
+            let aux = gather(&self.aux, &representatives)?;
+            let uv1 = gather(&self.uv1, &representatives)?;
+            self.tangents = gather(&self.tangents, &representatives)?;
+            self.aux = aux;
+            self.uv1 = uv1;
             self.vertices = vertices;
             self.indices = indices;
-            self.aux = gather(&self.aux, &representatives);
-            self.uv1 = gather(&self.uv1, &representatives);
-            self.tangents = gather(&self.tangents, &representatives);
             let mut seen_seams = std::collections::HashSet::new();
             self.seams = self
                 .seams
@@ -118,6 +133,46 @@ impl MeshBuilder3d {
     /// Uses the strongest nearby occluder in the geometric normal's hemisphere, weighted
     /// by angle and distance. This is a deterministic proximity approximation, not a lightmap.
     pub fn bake_vertex_ao(&mut self, radius: f32) -> Result<&mut Self, GeometryGenError> {
+        self.bake_vertex_ao_with_budget(radius, 32 * 1024 * 1024)
+    }
+    fn attribute_signature(&self, i: usize, groups: &[u32]) -> u64 {
+        use std::hash::{DefaultHasher, Hash, Hasher};
+        fn bits(x: f32) -> u32 {
+            if x == 0. { 0 } else { x.to_bits() }
+        }
+        let mut h = DefaultHasher::new();
+        let v = self.vertices[i];
+        groups.hash(&mut h);
+        v.normal.to_array().map(bits).hash(&mut h);
+        v.uv.to_array().map(bits).hash(&mut h);
+        for value in [v.color, self.tangents.as_ref().and_then(|r| r[i])] {
+            value.map(|v| v.to_array().map(bits)).hash(&mut h);
+        }
+        self.uv1
+            .as_ref()
+            .and_then(|r| r[i])
+            .map(|v| v.to_array().map(bits))
+            .hash(&mut h);
+        if let Some(a) = self.aux.as_ref().and_then(|r| r[i]) {
+            a.geo_normal.map(bits).hash(&mut h);
+            [
+                a.thickness,
+                a.wind_bend_weight,
+                a.wind_tip_weight,
+                a.wind_phase,
+                a.accumulation_weight,
+            ]
+            .map(bits)
+            .hash(&mut h);
+            (a.cluster_id, a.part_flags).hash(&mut h);
+        }
+        h.finish()
+    }
+    pub fn bake_vertex_ao_with_budget(
+        &mut self,
+        radius: f32,
+        mut visits: usize,
+    ) -> Result<&mut Self, GeometryGenError> {
         if !radius.is_finite() || radius <= 0.0 {
             return Err(GeometryGenError::InvalidParameter(
                 "AO radius must be positive and finite",
@@ -133,7 +188,9 @@ impl MeshBuilder3d {
                 .collect(),
         );
         let radius = f64::from(radius);
-        for (i, vertex) in self.vertices.iter_mut().enumerate() {
+        let mut values = Vec::new();
+        values.try_reserve_exact(self.vertices.len())?;
+        for (i, vertex) in self.vertices.iter().enumerate() {
             let point = vertex.position;
             let normal = self
                 .aux
@@ -142,22 +199,37 @@ impl MeshBuilder3d {
                 .map_or(vertex.normal, |aux| Vec3::from_array(aux.geo_normal))
                 .as_dvec3();
             let mut occlusion = 0.0f64;
-            spatial.visit(point, &mut (radius * radius), &mut |face, _| {
-                let triangle = spatial.triangles[face];
-                let (weights, distance_sq) = closest_triangle(point, triangle);
-                if distance_sq > (radius * 1e-7).powi(2) && distance_sq < radius * radius {
-                    let relative = triangle.into_iter().zip(weights).fold(
-                        Vec3::ZERO.as_dvec3(),
-                        |offset, (position, weight)| {
-                            offset + weight * (position.as_dvec3() - point.as_dvec3())
-                        },
-                    );
-                    let distance = distance_sq.sqrt();
-                    let hemisphere = (normal.dot(relative) / distance).clamp(0.0, 1.0);
-                    occlusion = occlusion.max(hemisphere * (1.0 - distance / radius).powi(2));
-                }
-            });
-            vertex.color.get_or_insert(Vec4::ONE).w = (1.0 - occlusion) as f32;
+            spatial.visit(
+                point,
+                Some(normal),
+                &mut (radius * radius),
+                &mut |face, limit| {
+                    visits = visits
+                        .checked_sub(1)
+                        .ok_or(GeometryGenError::Capacity("AO candidates"))?;
+                    let Some(face) = face else { return Ok(()) };
+                    let triangle = spatial.triangles[face];
+                    let (weights, distance_sq) = closest_triangle(point, triangle);
+                    if distance_sq > (radius * 1e-7).powi(2) && distance_sq < radius * radius {
+                        let relative = triangle.into_iter().zip(weights).fold(
+                            Vec3::ZERO.as_dvec3(),
+                            |offset, (position, weight)| {
+                                offset + weight * (position.as_dvec3() - point.as_dvec3())
+                            },
+                        );
+                        let distance = distance_sq.sqrt();
+                        let hemisphere = (normal.dot(relative) / distance).clamp(0.0, 1.0);
+                        occlusion = occlusion.max(hemisphere * (1.0 - distance / radius).powi(2));
+                        // Even a unit hemisphere weight cannot improve the maximum beyond this radius.
+                        *limit = (radius * (1. - occlusion.sqrt() + 8. * f64::EPSILON)).powi(2);
+                    }
+                    Ok::<_, GeometryGenError>(())
+                },
+            )?;
+            values.push((1. - occlusion) as f32);
+        }
+        for (v, ao) in self.vertices.iter_mut().zip(values) {
+            v.color.get_or_insert(Vec4::ONE).w = ao;
         }
         Ok(self)
     }
@@ -167,6 +239,52 @@ pub(super) struct TriangleIndex {
     triangles: Vec<[Vec3; 3]>,
     order: Vec<usize>,
     root: Node,
+}
+
+#[test]
+fn ao_charges_nodes_even_when_every_leaf_is_culled() {
+    let normal = Vec3::new(1., 1., 0.).normalize();
+    let mut mesh = MeshBuilder3d::new();
+    mesh.push_vertex(Vec3::ZERO, normal, nara_core::Vec2::ZERO, None)
+        .unwrap();
+    let triangles: Vec<_> = (0..32)
+        .map(|index| {
+            let x = if index < 16 { -16. } else { 16. };
+            let point = Vec3::new(x, -x - 2., index as f32 * 0.01);
+            [point, point + Vec3::X, point + Vec3::Z]
+        })
+        .collect();
+    for triangle in &triangles {
+        let mut indices = [0; 3];
+        for (out, &position) in indices.iter_mut().zip(triangle) {
+            *out = mesh
+                .push_vertex(position, normal, nara_core::Vec2::ZERO, None)
+                .unwrap();
+        }
+        mesh.push_triangle(indices[0], indices[1], indices[2])
+            .unwrap();
+    }
+    let spatial = TriangleIndex::new(triangles);
+    let mut nodes = 0;
+    spatial
+        .visit(
+            Vec3::ZERO,
+            Some(normal.as_dvec3()),
+            &mut 10_000.,
+            &mut |face, _| {
+                assert!(face.is_none());
+                nodes += 1;
+                Ok::<_, std::convert::Infallible>(())
+            },
+        )
+        .unwrap();
+    assert!(nodes > 1);
+    let original = mesh.vertices.clone();
+    assert!(matches!(
+        mesh.bake_vertex_ao_with_budget(100., nodes - 1),
+        Err(GeometryGenError::Capacity(_))
+    ));
+    assert_eq!(mesh.vertices, original);
 }
 
 struct Node {
@@ -197,24 +315,34 @@ impl TriangleIndex {
     pub(super) fn closest(&self, point: Vec3) -> (usize, [f64; 3]) {
         let mut best = (usize::MAX, [1.0, 0.0, 0.0]);
         let mut limit = f64::INFINITY;
-        self.visit(point, &mut limit, &mut |face, limit| {
+        self.visit(point, None, &mut limit, &mut |face, limit| {
+            let Some(face) = face else { return Ok(()) };
             let (weights, distance_sq) = closest_triangle(point, self.triangles[face]);
             if distance_sq < *limit || (distance_sq == *limit && face < best.0) {
                 *limit = distance_sq;
                 best = (face, weights);
             }
-        });
+            Ok::<_, std::convert::Infallible>(())
+        })
+        .unwrap();
         best
     }
 
-    fn visit(&self, point: Vec3, limit: &mut f64, visit: &mut impl FnMut(usize, &mut f64)) {
+    fn visit<E>(
+        &self,
+        point: Vec3,
+        normal: Option<glam::DVec3>,
+        limit: &mut f64,
+        visit: &mut impl FnMut(Option<usize>, &mut f64) -> Result<(), E>,
+    ) -> Result<(), E> {
         self.root.visit(
             point,
+            normal,
             &self.order,
             limit,
             self.root.distance_squared(point),
             visit,
-        );
+        )
     }
 }
 
@@ -263,16 +391,28 @@ impl Node {
             .distance_squared(point.clamp(self.lower, self.upper).as_dvec3())
     }
 
-    fn visit(
+    fn visit<E>(
         &self,
         point: Vec3,
+        normal: Option<glam::DVec3>,
         order: &[usize],
         limit: &mut f64,
         distance: f64,
-        visit: &mut impl FnMut(usize, &mut f64),
-    ) {
+        visit: &mut impl FnMut(Option<usize>, &mut f64) -> Result<(), E>,
+    ) -> Result<(), E> {
+        visit(None, limit)?;
         if distance > *limit {
-            return;
+            return Ok(());
+        }
+        if let Some(n) = normal {
+            let far = glam::DVec3::select(
+                n.cmpge(glam::DVec3::ZERO),
+                self.upper.as_dvec3(),
+                self.lower.as_dvec3(),
+            );
+            if n.dot(far - point.as_dvec3()) <= 0. {
+                return Ok(());
+            }
         }
         if let Some(children) = &self.children {
             let distances = children
@@ -280,13 +420,14 @@ impl Node {
                 .map(|child| child.distance_squared(point));
             let near = usize::from(distances[1] < distances[0]);
             for index in [near, 1 - near] {
-                children[index].visit(point, order, limit, distances[index], visit);
+                children[index].visit(point, normal, order, limit, distances[index], visit)?;
             }
         } else {
             for &index in &order[self.range.clone()] {
-                visit(index, limit);
+                visit(Some(index), limit)?;
             }
         }
+        Ok(())
     }
 }
 

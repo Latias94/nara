@@ -208,7 +208,10 @@ fn one_bundle_revision_remains_pending_until_all_image_strips_are_ready() {
         bundle(
             include_bytes!("../fixtures/panel_reloaded.fretb").as_slice(),
             UiResources {
-                images: BTreeMap::from([("ui.png".to_owned(), Arc::new(pixels))]),
+                static_resources: Arc::new(crate::mounted_asset::StaticUiResources {
+                    images: BTreeMap::from([("ui.png".to_owned(), Arc::new(pixels))]),
+                    ..Default::default()
+                }),
                 ..Default::default()
             },
         ),

@@ -39,20 +39,20 @@ impl Default for GameplayLimits {
     }
 }
 
-use crate::{GameplayCatalogAsset, GameplayError, GameplayState, sim::limit};
+use crate::{ContentBinding, GameplayCatalogAsset, GameplayError, GameplayState};
 
 pub(crate) fn check_roster(
     actors: usize,
     catalog: &GameplayCatalogAsset,
     limits: GameplayLimits,
 ) -> Result<(), GameplayError> {
-    limit("actors", limits.max_records, actors)?;
+    bound("actors", actors, limits.max_records)?;
     let slots = actors.saturating_mul(catalog.attributes.len());
-    limit("attribute slots", limits.max_records, slots)?;
-    limit(
+    bound("attribute slots", slots, limits.max_records)?;
+    bound(
         "state records",
-        limits.max_records,
         actors.saturating_add(slots),
+        limits.max_records,
     )
 }
 
@@ -65,7 +65,7 @@ pub(crate) fn check_record_budget(
     let mut total = 0usize;
     let mut add = |n| {
         total = total.saturating_add(n);
-        limit("state records", limits.max_records, total)
+        bound("state records", total, limits.max_records)
     };
     add(state.actors.len())?;
     for actor in state.actors.values() {
@@ -81,7 +81,7 @@ pub(crate) fn check_record_budget(
     let input = &state.input;
     add(input.seats.len())?;
     for queue in input.seats.values() {
-        limit("buffer per seat", limits.max_buffer_per_seat, queue.len())?;
+        bound("buffer per seat", queue.len(), limits.max_buffer_per_seat)?;
         add(queue.len())?;
     }
     add(input.seat_bindings.len())?;
@@ -106,4 +106,75 @@ pub fn check_state_budgets(
     check_roster(state.actors.len(), catalog, limits)?;
     let records = check_record_budget(state, limits)?;
     crate::effects::budget::check_pending(state, catalog, limits, records)
+}
+
+pub(crate) fn check_binding(
+    binding: &ContentBinding,
+    catalog: &GameplayCatalogAsset,
+) -> Result<(), GameplayError> {
+    if binding.catalog_digest != catalog.digest() {
+        return Err(GameplayError::CatalogMismatch {
+            expected: catalog.digest(),
+            actual: binding.catalog_digest,
+        });
+    }
+    if binding.rules_version != catalog.rules_version {
+        return Err(GameplayError::UnsupportedVersion {
+            format: "gameplay rules",
+            version: binding.rules_version,
+        });
+    }
+    if binding.catalog_id != catalog.catalog_id {
+        return Err(GameplayError::InvalidState);
+    }
+    Ok(())
+}
+pub(crate) fn bound(
+    budget: &'static str,
+    actual: usize,
+    limit: usize,
+) -> Result<(), GameplayError> {
+    if actual > limit {
+        return Err(GameplayError::LimitExceeded {
+            budget,
+            actual,
+            limit,
+        });
+    }
+    Ok(())
+}
+
+#[cfg(all(test, feature = "rollback"))]
+#[test]
+fn simulation_and_checkpoint_admission_report_the_same_binding_errors() {
+    use crate::*;
+    let catalog = fixture::sample_catalog_asset();
+    let state = fixture::sample_gameplay_state();
+    let bytes = export_portable(&state, &catalog).unwrap();
+    let mut rules = catalog.spec.clone();
+    rules.rules_version += 1;
+    let other = CatalogDigest([42; 32]);
+    for (target, expected) in [
+        (
+            GameplayCatalogAsset::new(catalog.spec.clone(), other),
+            GameplayError::CatalogMismatch {
+                expected: other,
+                actual: state.binding.catalog_digest,
+            },
+        ),
+        (
+            GameplayCatalogAsset::new(rules, catalog.digest()),
+            GameplayError::UnsupportedVersion {
+                format: "gameplay rules",
+                version: state.binding.rules_version,
+            },
+        ),
+    ] {
+        assert_eq!(
+            step_tick(&target, &mut state.clone(), &GameplayTickInput::default()).unwrap_err(),
+            expected
+        );
+        assert_eq!(capture_checkpoint(&state, &target).unwrap_err(), expected);
+        assert_eq!(import_portable(&bytes, &target).unwrap_err(), expected);
+    }
 }

@@ -19,7 +19,7 @@ const POINT: Vec2 = Vec2::new(20.0, 15.0);
 fn route_state() -> RouteState {
     let mut route = RouteState::default();
     route.reset(SEAT, true);
-    route.begin_batch((WINDOW, 1));
+    route.begin_batch((WINDOW, Some(ScreenReceipt::fixture(1, 1, 1))));
     route
 }
 
@@ -82,7 +82,7 @@ fn loss_of_screen_geometry_retains_the_focused_keyboard_and_ime_route() {
         .as_slice(),
         [InputEvent::TextCommit(_)]
     ));
-    route.begin_batch((WINDOW, 2));
+    route.begin_batch((WINDOW, Some(ScreenReceipt::fixture(2, 1, 1))));
     assert!(matches!(
         route_events(&mut route, &edge(motion())).as_slice(),
         [InputEvent::PointerMove { .. }]
@@ -156,10 +156,10 @@ fn geometry_changes_cancel_pointers_until_the_next_presentation() {
             ]
         );
         assert_eq!(route.take_cursor(), Some(WindowCursorHint::Inherit));
-        route.begin_batch((WINDOW, 1));
+        route.begin_batch((WINDOW, Some(ScreenReceipt::fixture(1, 1, 1))));
         assert!(route_events(&mut route, &edge(motion())).is_empty());
 
-        route.begin_batch((WINDOW, 2));
+        route.begin_batch((WINDOW, Some(ScreenReceipt::fixture(2, 1, 1))));
         assert_eq!(route_events(&mut route, &edge(motion())).len(), 1);
         assert!(route_events(&mut route, &edge(touch(TouchPhase::Ended))).is_empty());
     }
@@ -243,7 +243,7 @@ fn paired_text_uses_the_press_decision_within_its_batch() {
     assert!(route_events(&mut route, &text).is_empty());
 
     route_events(&mut route, &press);
-    route.begin_batch((WINDOW, 1));
+    route.begin_batch((WINDOW, Some(ScreenReceipt::fixture(1, 1, 1))));
     assert_eq!(
         route_events(&mut route, &text),
         [InputEvent::TextCommit("k".into())]
@@ -484,4 +484,50 @@ fn lock_modifiers_toggle_once_per_press_and_survive_blur() {
     assert!(state.current().num_lock);
     assert!(state.update(KeyCode::CapsLock, Pressed, false, false));
     assert!(!state.current().caps_lock);
+}
+
+#[test]
+fn zero_extent_and_unbind_restore_input_on_fresh_presentation() {
+    for resize in [true, false] {
+        let mut route = route_state();
+        route_events(
+            &mut route,
+            &edge(InputEdgeKind::Window(InputWindowEvent::SurfaceRetired)),
+        );
+        if resize {
+            route_events(
+                &mut route,
+                &edge(InputEdgeKind::Window(InputWindowEvent::Resized {
+                    logical_size: POINT,
+                })),
+            );
+        }
+        route.begin_batch((WINDOW, Some(ScreenReceipt::fixture(1, 1, 1))));
+        assert!(!route.restore_endpoint(true));
+        assert!(route_events(&mut route, &edge(motion())).is_empty());
+        route.begin_batch((WINDOW, Some(ScreenReceipt::fixture(2, 1, 1))));
+        assert!(route.restore_endpoint(true));
+        assert!(!route_events(&mut route, &edge(motion())).is_empty());
+        assert!(!route_events(&mut route, &edge(key(KeyCode::Backspace, Pressed))).is_empty());
+    }
+}
+
+#[test]
+fn rebind_first_receipt_precedes_delayed_retirement_in_one_poll() {
+    let mut route = route_state();
+    let mut receipt = ScreenReceipt::fixture(2, 1, 1);
+    receipt.native = Some(nara_window::WindowPresentationStamp {
+        surface: nara_window::WindowSurfaceStamp::offscreen(WINDOW, 2, 1),
+        gpu_epoch: std::num::NonZeroU64::MIN,
+        frame_index: 2,
+        presentation_sequence: 2,
+        external_texture_revision: None,
+    });
+    route.begin_batch((WINDOW, Some(receipt)));
+    let retired = edge(InputEdgeKind::Window(InputWindowEvent::SurfaceRetired))
+        .with_correlation(nara_input::InputCorrelationId(1));
+    route_events(&mut route, &retired);
+    assert!(route.endpoint_available());
+    assert!(!route_events(&mut route, &edge(motion())).is_empty());
+    assert!(!route_events(&mut route, &edge(key(KeyCode::Backspace, Pressed))).is_empty());
 }

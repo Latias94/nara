@@ -121,6 +121,18 @@ pub(crate) struct Carve {
     pub island: IslandId,
 }
 impl Carve {
+    // Match PartialEq for finite coordinates, including signed zero. Duplicate
+    // shapes consume bindings in their original order within each island.
+    fn key(&self) -> (u64, [u64; 3], [u64; 3], Option<u64>) {
+        let bits = |x: f64| if x == 0. { 0 } else { x.to_bits() };
+        (
+            self.island.0,
+            self.center.to_array().map(bits),
+            self.half.to_array().map(bits),
+            self.yaw.map(bits),
+        )
+    }
+
     pub fn obstacle<V: SurfacePoint>(self, view: &hodox::NavView<V>) -> Option<DynamicObstacle<V>> {
         let pose = if self.local {
             hodox::IslandPose::new(V::from_xyz(DVec3::ZERO), 0.)?
@@ -178,25 +190,26 @@ impl<V: SurfacePoint> Runtime<V> {
         offset: glam::DVec3,
     ) -> Vec<DynamicObstacle<V>> {
         let view = self.world.view();
-        let needs_island_matching = next.iter().any(|input| !input.local && input.island.0 != 0);
-        let mut consumed = if needs_island_matching {
-            vec![false; previous.len()]
-        } else {
-            Vec::new()
-        };
+        let mut bindings = std::collections::BTreeMap::new();
+        if next.iter().any(|input| !input.local && input.island.0 != 0) {
+            for (index, input) in previous.iter().enumerate().rev() {
+                if !input.local && input.island.0 != 0 {
+                    bindings
+                        .entry(input.key())
+                        .or_insert_with(Vec::new)
+                        .push(index);
+                }
+            }
+        }
         next.iter()
             .filter_map(|input| {
                 if input.local {
                     return input.obstacle(&view);
                 }
                 if input.island.0 != 0
-                    && let Some((index, _)) = previous
-                        .iter()
-                        .enumerate()
-                        .find(|(i, p)| !consumed[*i] && *p == input)
+                    && let Some(index) = bindings.get_mut(&input.key()).and_then(Vec::pop)
                     && let Some(bound) = self.obstacles.get(index)
                 {
-                    consumed[index] = true;
                     return Some(bound.clone());
                 }
                 Carve {

@@ -225,7 +225,7 @@ impl TiledNavMesh3d {
     /// The grid configuration expressed in the current local basis.
     #[must_use]
     pub fn config(&self) -> NavTileConfig {
-        self.source_config.translated(self.source_to_local.xz())
+        self.bake_config().translated(self.source_to_local.xz())
     }
 
     #[must_use]
@@ -302,7 +302,23 @@ impl TiledNavMesh3d {
 
     /// Replaces the scene baker, requeuing running jobs and dropping old completions.
     pub fn set_baker(&mut self, baker: impl NavTileBaker) {
-        self.baker = Some(dispatch::BakeSource(Arc::new(baker)));
+        self.install_baker(Arc::new(baker));
+    }
+
+    fn bake_config(&self) -> NavTileConfig {
+        self.baker.as_ref().map_or(self.source_config, |b| b.frame)
+    }
+
+    fn install_baker(&mut self, baker: Arc<dyn NavTileBaker>) {
+        let old = self.bake_config();
+        let source = dispatch::BakeSource::new(baker, self.source_config);
+        let frame = source.frame;
+        self.baker = Some(source);
+        if old.tile_border != frame.tile_border {
+            let mut union = frame;
+            union.tile_border = old.tile_border.max(frame.tile_border);
+            self.expand_obstacle_coverage(union);
+        }
         self.baker_generation = self.baker_generation.wrapping_add(1);
         self.completed.clear();
         self.dirty.requeue_running(self.source_config);
@@ -486,12 +502,8 @@ impl TiledNavMesh3d {
     }
 
     fn obstacle_footprint(&self, coord: NavTileCoord) -> Option<SourceBounds> {
-        let bounds = self
-            .source_config
-            .tile_bounds(coord)?
-            .expanded(self.source_config.tile_border);
         self.obstacles
-            .intersecting(bounds.into())
+            .intersecting(self.bake_config().context(coord))
             .map(|obstacle| obstacle.bounds())
             .reduce(SourceBounds::union)
     }

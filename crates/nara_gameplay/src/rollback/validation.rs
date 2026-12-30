@@ -3,42 +3,6 @@ use std::collections::{BTreeMap, BTreeSet};
 
 type Actors = BTreeMap<ActorKey, GameplayActor>;
 
-pub(crate) fn check_binding(
-    binding: &ContentBinding,
-    catalog: &GameplayCatalogAsset,
-) -> Result<(), GameplayError> {
-    if binding.catalog_digest != catalog.digest() {
-        return Err(GameplayError::CatalogMismatch {
-            expected: catalog.digest(),
-            actual: binding.catalog_digest,
-        });
-    }
-    if binding.rules_version != catalog.rules_version {
-        return Err(GameplayError::UnsupportedVersion {
-            format: "gameplay rules",
-            version: binding.rules_version,
-        });
-    }
-    if binding.catalog_id != catalog.catalog_id {
-        return Err(GameplayError::InvalidState);
-    }
-    Ok(())
-}
-pub(crate) fn bound(
-    budget: &'static str,
-    actual: usize,
-    limit: usize,
-) -> Result<(), GameplayError> {
-    if actual > limit {
-        return Err(GameplayError::LimitExceeded {
-            budget,
-            actual,
-            limit,
-        });
-    }
-    Ok(())
-}
-
 /// Check redundant keys before any conversion that would discard them. Historical sources,
 /// hit targets and pending effects may outlive an incarnation and must never be rebound.
 pub(crate) fn validate_structure(state: &GameplayState) -> Result<(), GameplayError> {
@@ -143,9 +107,14 @@ pub(crate) fn validate(
 ) -> Result<(), GameplayError> {
     validate_primary(state, catalog)?;
     for actor in state.actors.values() {
+        let index = attributes::AttributeAggregator::build(catalog, actor)?;
         if inherited(actor, catalog)? != actor.tags.inherited_counts
-            || attributes::derive(catalog, actor, &actor.attributes.base)?
-                != actor.attributes.current
+            || actor
+                .attributes
+                .aggregator
+                .as_deref()
+                .is_some_and(|cached| attributes::index_matches(actor, catalog) && cached != &index)
+            || index.derive(catalog, &actor.attributes.base)? != actor.attributes.current
         {
             return Err(GameplayError::InvalidState);
         }
@@ -252,7 +221,7 @@ fn validate_records(
                 .filter(|w| w.start < active.cursor && active.cursor <= w.end)
                 .map(|w| w.id.clone())
                 .collect();
-            if active.active_windows != expected {
+            if active.active_windows.ids != expected {
                 return Err(GameplayError::InvalidState);
             }
         }

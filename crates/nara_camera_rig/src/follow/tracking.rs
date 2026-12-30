@@ -17,7 +17,7 @@ use crate::{
     Camera, CameraBounds, CameraConfiner, CameraFollow, CameraFraming, CameraShake,
     CameraShakeState, RigIssue,
     blend::{EntityOrigin, ShotOrigin},
-    confiner::{Constraints, flat_pose},
+    confiner::{Constraints, PreparedBounds, project_flat},
     effects::finite_nonnegative,
 };
 /// A live follow target for a code-first camera. Overrides the authored scene reference.
@@ -196,8 +196,9 @@ type Targets<'w, 's> = Query<
 pub(crate) struct CameraRigExtraction<'w, 's> {
     rigs: Query<'w, 's, (Ref<'static, CameraFollow>, &'static mut CameraTracking)>,
     shakes: Query<'w, 's, (&'static CameraShake, &'static mut CameraShakeState), With<Camera>>,
+    members: nara_ecs::Local<'s, Vec<(EntityOrigin, Vec2)>>,
     constraints: Constraints<'w, 's>,
-    bounds: Query<'w, 's, &'static CameraConfiner>,
+    bounds: Query<'w, 's, nara_ecs::Ref<'static, CameraConfiner>>,
     framing: Query<'w, 's, &'static CameraFraming>,
     targets: Targets<'w, 's>,
     scenes: Option<Res<'w, SceneManager>>,
@@ -213,6 +214,10 @@ pub(crate) struct CameraRigExtraction<'w, 's> {
 }
 
 impl CameraRigExtraction<'_, '_> {
+    pub(super) fn prune_confiners(&mut self) {
+        self.constraints
+            .prune(|entity| self.bounds.contains(entity));
+    }
     pub(super) fn shake(&mut self, entity: Entity, time: &VirtualTime) -> Affine2 {
         self.shakes
             .get_mut(entity)
@@ -250,9 +255,7 @@ impl CameraRigExtraction<'_, '_> {
         {
             current = previous.clone();
         }
-        let local = self
-            .constraints
-            .local(entity, self.bounds.get(entity).ok(), true);
+        let mut local = self.constraints.flat(entity, self.bounds.get(entity).ok());
         let (live, group, member) = self.targets.get(entity).ok()?;
         let entities = member.and_then(|member| self.scenes.as_deref()?.entities(member.0));
         let position = |target| {
@@ -267,18 +270,26 @@ impl CameraRigExtraction<'_, '_> {
                 .filter_map(|id| entities?.get(id).copied());
             let live = group.into_iter().flat_map(|group| group.0.iter().copied());
             let targets = live.chain(authored.filter(|_| group.is_none()));
-            let members = targets
-                .filter_map(|target| {
-                    let (point, visibility) = position(target)?;
-                    visibility
-                        .is_none_or(|visibility| visibility.get())
-                        .then(|| (EntityOrigin::new(target, &mut self.roots), point))
-                })
-                .collect();
+            self.members.clear();
+            self.members.extend(targets.filter_map(|target| {
+                let (point, visibility) = position(target)?;
+                visibility
+                    .is_none_or(|visibility| visibility.get())
+                    .then(|| (EntityOrigin::new(target, &mut self.roots), point))
+            }));
             let basis = [base.matrix2.x_axis, base.matrix2.y_axis];
-            let origin = FramingOrigin2d { basis, members };
-            let frame = frame_group(framing, shot, viewport, local.as_ref(), &origin)?;
-            Some((frame, ShotOrigin::Framing(Arc::new(origin))))
+            // A static group keeps its shared rebase sample across repeated preparations.
+            let origin = match &current.center_origin {
+                ShotOrigin::Framing(old) if old.basis == basis && old.members == *self.members => {
+                    old.clone()
+                }
+                _ => Arc::new(FramingOrigin2d {
+                    basis,
+                    members: self.members.clone(),
+                }),
+            };
+            let frame = frame_group(framing, shot, viewport, local.as_deref_mut(), &origin)?;
+            Some((frame, ShotOrigin::Framing(origin)))
         });
         let weight = rig.follow_weight(delta);
         if let Some((frame, _)) = framing.as_ref() {
@@ -311,12 +322,12 @@ impl CameraRigExtraction<'_, '_> {
         }
 
         let half = shot.half_view(viewport)?;
-        let project = |translation| {
+        let mut project = |translation| {
             let pose = Affine2 {
                 translation,
                 ..base
             };
-            flat_pose(local.as_ref(), pose, half, Affine2::IDENTITY, None)
+            project_flat(local.as_deref_mut(), pose, half, Affine2::IDENTITY, None)
                 .0
                 .translation
         };
@@ -381,10 +392,8 @@ impl CameraRigExtraction<'_, '_> {
             .ok()
             .and_then(|(rig, _)| rig.pixel_snap)
             .or(preset);
-        let bounds = self
-            .constraints
-            .local(entity, self.bounds.get(entity).ok(), true);
-        let (display, small) = flat_pose(bounds.as_ref(), base, half, shake, snap);
+        let bounds = self.constraints.flat(entity, self.bounds.get(entity).ok());
+        let (display, small) = project_flat(bounds, base, half, shake, snap);
         if small {
             self.constraints
                 .diagnostics
@@ -443,7 +452,7 @@ fn frame_group(
     framing: &CameraFraming,
     shot: FlatFrame,
     viewport: ViewportRect,
-    bounds: Option<&CameraBounds>,
+    bounds: Option<&mut PreparedBounds>,
     origin: &FramingOrigin2d,
 ) -> Option<GroupFrame> {
     let CameraFraming {
@@ -475,7 +484,7 @@ fn frame_group(
         fit_zoom(f64::from(half_view.x), half_x).min(fit_zoom(f64::from(half_view.y), half_y));
     // A world that can contain the view sets a lower zoom limit. The authored maximum takes
     // precedence when the view cannot fit even at the tightest allowed zoom.
-    let min_zoom = match bounds {
+    let min_zoom = match bounds.as_ref().map(|b| &b.bounds) {
         Some(CameraBounds::Rect { min, max }) => {
             let half_world = (max.as_dvec2() - min.as_dvec2()) * 0.5;
             let view = half_view.as_dvec2();
@@ -483,22 +492,9 @@ fn frame_group(
             (fit_zoom(footprint.x, half_world.x).max(fit_zoom(footprint.y, half_world.y)) as f32)
                 .clamp(min_zoom, max_zoom)
         }
-        Some(CameraBounds::Convex { .. }) => {
-            // Feasibility is monotone in zoom. Search positive f32 bit patterns to
-            // find the first representable zoom that fits even for extreme ranges.
-            let fits =
-                |zoom| !flat_pose(bounds, shot.pose, half_view / zoom, Affine2::IDENTITY, None).1;
-            let (mut lo, mut hi) = (min_zoom.to_bits(), max_zoom.to_bits());
-            while lo < hi {
-                let mid = lo + (hi - lo) / 2;
-                if fits(f32::from_bits(mid)) {
-                    hi = mid;
-                } else {
-                    lo = mid + 1;
-                }
-            }
-            f32::from_bits(lo)
-        }
+        Some(CameraBounds::Convex { .. }) => bounds
+            .unwrap()
+            .minimum_zoom(shot.pose, half_view, min_zoom, max_zoom),
         _ => min_zoom,
     };
     center.is_finite().then_some(GroupFrame {

@@ -93,7 +93,7 @@ use effects::{append_effect, plan_effects, shared_resource};
 use effects::{needs_scope_seed, resolve_post_process_invocations};
 use views::declare_views;
 
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[derive(Hash, Clone, Copy, Debug, PartialEq, Eq)]
 pub(super) enum FrameNode {
     Clear(Option<usize>),
     ClearTransparent,
@@ -124,7 +124,7 @@ pub(super) enum FrameNode {
     Overlay(usize),
 }
 
-#[derive(PartialEq, Eq)]
+#[derive(Hash, PartialEq, Eq)]
 pub(super) struct FrameDeclaration {
     graph: FrameGraph,
     scene: ResourceId,
@@ -137,7 +137,7 @@ pub(super) struct FrameDeclaration {
 }
 
 pub(super) struct FramePlan {
-    pub declaration: FrameDeclaration,
+    pub declaration: Arc<FrameDeclaration>,
     pub graph: CompiledRenderGraph<PooledTextureDescriptor, FrameNode>,
     pub inspection: Arc<RenderGraphInspection>,
     pub pass_ids: Arc<[PassId]>,
@@ -364,7 +364,7 @@ impl FrameDeclaration {
                 .filter(|shared| !shared.writers.is_empty())
                 .map(|shared| shared.label)
                 .collect(),
-            declaration: self,
+            declaration: Arc::new(self),
             pass_ids: graph.passes().iter().map(|pass| pass.id).collect(),
             graph,
         })
@@ -418,7 +418,7 @@ struct PostChain<'a> {
     last: Option<PassIndex>,
 }
 
-#[derive(PartialEq, Eq)]
+#[derive(Hash, PartialEq, Eq)]
 struct SharedTransient {
     label: &'static str,
     descriptor: PooledTextureDescriptor,

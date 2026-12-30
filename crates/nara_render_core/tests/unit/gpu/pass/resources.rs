@@ -19,6 +19,7 @@ fn temporal_context_reprojects_and_resets_on_discontinuities() {
     let proj_a = Mat4::from_scale(Vec3::new(1.0, 1.0, 1.0));
     let proj_b = Mat4::from_scale(Vec3::new(1.5, 1.5, 1.0));
     let previous = TemporalSample {
+        window_generation: None,
         source,
         target: RenderTarget::PrimaryWindow,
         submission_sequence: 1,
@@ -162,6 +163,7 @@ fn sample_count_key_changes_and_removal_cut_both_histories() {
 fn manual_temporal_sample(position: Vec3, relative: Mat4) -> TemporalSample {
     let extent = Extent2d::new(64, 64).unwrap();
     TemporalSample {
+        window_generation: None,
         source: RenderFrameSourceGeneration::try_acquire().unwrap(),
         target: RenderTarget::PrimaryWindow,
         submission_sequence: 1,
@@ -575,6 +577,7 @@ fn overlapping_pending_submissions_preserve_ping_pong_history_and_advance_tempor
         let temporal = resources.prepare_temporal(
             view,
             TemporalSample {
+                window_generation: None,
                 source,
                 target: RenderTarget::PrimaryWindow,
                 submission_sequence: resources.next_submission_sequence(),
@@ -658,6 +661,7 @@ fn temporal_camera_resets_on_view_gaps_and_texture_gaps_only_reset_their_slot() 
             let temporal = resources.prepare_temporal(
                 view,
                 TemporalSample {
+                    window_generation: None,
                     source,
                     target,
                     submission_sequence: resources.next_submission_sequence(),
@@ -756,6 +760,7 @@ fn temporal_view_identity_and_layers_commit_only_with_the_submission() {
     let extent = Extent2d::new(8, 8).unwrap();
     let source = RenderFrameSourceGeneration::try_acquire().unwrap();
     let mut sample = TemporalSample {
+        window_generation: None,
         source,
         target: RenderTarget::PrimaryWindow,
         submission_sequence: 0,
@@ -845,6 +850,7 @@ fn check_target_history(change: Change) {
         let extent = Extent2d::new(if resize { 16 } else { 8 }, 8).unwrap();
         let viewport = ViewportRect::from_extent(extent).unwrap();
         let sample = TemporalSample {
+            window_generation: None,
             source,
             target,
             submission_sequence: resources.next_submission_sequence(),
@@ -1115,4 +1121,18 @@ fn new_history_and_field_pairs_share_admission_before_allocation() {
         .plan_history(&gpu, world.id(), std::iter::once(&group))
         .unwrap();
     assert_eq!(resources.planned_history.len(), 1);
+}
+
+#[test]
+fn resize_round_trip_and_same_size_replacement_cut_history() {
+    let mut prior = manual_temporal_sample(Vec3::ZERO, Mat4::IDENTITY);
+    prior.window_generation = Some((1, Some(1), 1));
+    for generation in [(1, Some(1), 3), (2, Some(1), 1), (1, Some(2), 1)] {
+        let current = TemporalSample {
+            window_generation: Some(generation),
+            ..prior
+        };
+        let temporal = current.context(Some(&prior), 1);
+        assert!(temporal.reset_geometry && temporal.reset_lighting);
+    }
 }

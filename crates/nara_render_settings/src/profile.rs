@@ -28,13 +28,48 @@ pub struct RuntimeRenderProfile {
     pub budget: RenderBudgetPreset,
 }
 
-/// Mutable host policy. The aggregate glyph ceiling lives in memory.max_total_ui_atlas_bytes.
+/// Effective snapshot at host installation. The live ECS budget and quality resources own
+/// subsequent policy changes. Use effective() to refresh a snapshot after editing either.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, nara_ecs::Resource)]
 pub struct ResolvedRenderConfig {
-    /// Planning target across categories, including driver headroom.
+    /// Planning estimate including driver headroom. Only the category limits in memory are enforced.
     pub total_target_bytes: u64,
     pub memory: RenderMemoryBudget,
     pub quality: RenderQualityTier,
+}
+
+/// Renderer policy restored before resolving the host snapshot.
+#[derive(Clone, Copy, Default, nara_ecs::Resource)]
+pub struct IdleTextureCap(pub Option<u64>);
+impl IdleTextureCap {
+    pub fn resolve(
+        self,
+        world: &nara_ecs::World,
+        fallback: RenderMemoryBudget,
+    ) -> RenderMemoryBudget {
+        let mut budget = world
+            .get_resource::<RenderMemoryBudget>()
+            .copied()
+            .unwrap_or(fallback);
+        if let Some(cap) = self.0 {
+            budget.idle_texture_budget_bytes = budget.idle_texture_budget_bytes.min(cap);
+        }
+        budget
+    }
+}
+impl ResolvedRenderConfig {
+    #[must_use]
+    pub fn effective(mut self, world: &nara_ecs::World) -> Self {
+        self.memory = world
+            .get_resource::<IdleTextureCap>()
+            .copied()
+            .unwrap_or_default()
+            .resolve(world, self.memory);
+        if let Some(&quality) = world.get_resource() {
+            self.quality = quality;
+        }
+        self
+    }
 }
 
 const MIB: u64 = 1 << 20;

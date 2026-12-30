@@ -66,11 +66,12 @@ impl nara_reflect::Schema for AiSnapshot {
     }
 }
 
+const HOST_VERSION: u16 = 2;
 const HOST: SectionKind = SectionKind(u32::from_be_bytes(*b"NARA"));
 fn supported(k: SectionKind, v: u16) -> bool {
     match k {
         SectionKind::CORE => v == CORE_SCHEMA_VERSION,
-        HOST => v == 1,
+        HOST => v == HOST_VERSION,
         #[cfg(feature = "spatial")]
         SectionKind::SPATIAL_GRID
         | SectionKind::SPATIAL_FLOW_FIELD
@@ -168,7 +169,8 @@ impl AiSnapshot {
         let mut bytes = vec![0; total];
         let mut writer = SectionWriter::new(&mut bytes, KRISIXCP_MAGIC, count)?;
         for (kind, payload) in parts {
-            writer.push(kind, 1, SectionFlags::REQUIRED, &payload)?;
+            let version = if kind == HOST { HOST_VERSION } else { 1 };
+            writer.push(kind, version, SectionFlags::REQUIRED, &payload)?;
         }
         Self::from_bytes(writer.finish()?)
     }
@@ -375,16 +377,14 @@ impl AiSnapshot {
         Ok(())
     }
 }
-fn decode_host(data: &[u8], _rt: &AiRuntime) -> Result<HostState, AiError> {
+fn decode_host(data: &[u8], rt: &AiRuntime) -> Result<HostState, AiError> {
     let mut r = WireReader::new(data);
     let mut host = HostState {
         budget: r.u32()?,
         ..Default::default()
     };
     let count = r.count()?;
-    if count > checkpoint::Deferred::LIMIT {
-        return Err(WireError::LimitExceeded.into());
-    }
+    rt.check_deferred(count)?;
     let mut chunk = Vec::<AiEffect>::new();
     for _ in 0..count {
         let tick = Tick(r.u64()?);
@@ -412,7 +412,7 @@ fn decode_host(data: &[u8], _rt: &AiRuntime) -> Result<HostState, AiError> {
     }
     host.deferred.append(&chunk)?;
     #[cfg(feature = "spatial")]
-    if let Some(s) = &_rt.spatial {
+    if let Some(s) = &rt.spatial {
         let nav = &mut host.navigation;
         nav.source = r.u8()?;
         nav.next = r.u64()?;
@@ -449,7 +449,7 @@ fn decode_host(data: &[u8], _rt: &AiRuntime) -> Result<HostState, AiError> {
         host.budgets = Some([r.u32()?, r.u32()?, r.u32()?, r.u32()?]);
     }
     #[cfg(feature = "crowd")]
-    if let Some(c) = &_rt.crowd {
+    if let Some(c) = &rt.crowd {
         let dt = r.f32_bits()?;
         let n = r.count()?;
         if n > c.world.config().max_units {
@@ -475,6 +475,17 @@ fn decode_host(data: &[u8], _rt: &AiRuntime) -> Result<HostState, AiError> {
         }
         host.motion = Some((dt, motion));
     }
+    host.htn = match r.u8()? {
+        0 => None,
+        1 => {
+            let mut identity = [0; 32];
+            for b in &mut identity {
+                *b = r.u8()?;
+            }
+            Some(identity)
+        }
+        _ => return Err(AiError::InvalidSnapshot),
+    };
     r.finish()?;
     Ok(host)
 }

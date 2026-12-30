@@ -168,7 +168,12 @@ impl PresentedMeshes3d {
     }
 
     pub fn publish(&self, target: RenderTarget, capture: TargetMeshes) {
-        self.0.publish(target, Some(capture), TargetMeshes::is_live);
+        self.0.publish(
+            capture.stamp.submission_id,
+            target,
+            Some(capture),
+            TargetMeshes::is_live,
+        );
     }
     pub fn invalidate(&self, target: RenderTarget, stamp: Option<RenderPresentationStamp>) {
         self.0.invalidate(target, stamp, |entry| entry.stamp);

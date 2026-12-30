@@ -456,7 +456,7 @@ fn refresh_rig_eyes(
         if !rig_is_active(&rig) || rig.fly.is_some() {
             continue;
         }
-        let bounds = constraints.local(rig.entity, rig.confiner, false);
+        let bounds = constraints.local(rig.entity, rig.confiner);
         let eye = if let Some((settings, mut spring)) = rig.spring {
             let eye = spring.refresh_eye(
                 settings,
@@ -811,7 +811,7 @@ fn advance_rigs(mut frame: RigFrame, seconds: f32, resample: bool) {
                 .entity(rig.entity)
                 .try_remove::<OrbitCameraState3d>();
         }
-        let bounds = frame.constraints.local(rig.entity, rig.confiner, false);
+        let bounds = frame.constraints.local(rig.entity, rig.confiner);
         let mut arm = rig.spring;
         let wants_grab = if let Some((tele, mut state)) = rig.tele {
             if rig.lens || rig.fly.is_some() || rig.orbit.is_some() {
