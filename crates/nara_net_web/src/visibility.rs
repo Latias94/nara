@@ -13,35 +13,41 @@ pub(crate) trait Visible: TransportDriver {
 #[derive(Clone)]
 pub struct BrowserVisibilityHandle {
     driver: Weak<RefCell<dyn Visible>>,
-    cycle: Rc<Cell<Cycle>>,
-}
-#[derive(Clone, Copy, PartialEq, Eq)]
-enum Cycle {
-    Hidden,
-    Visible,
-    Delivered,
+    page: Weak<RefCell<Page>>,
+    delivered: Rc<Cell<bool>>,
 }
 impl BrowserVisibilityHandle {
+    fn active_page(&self) -> Option<BrowserVisibility> {
+        let page = self.page.upgrade()?;
+        let current = page
+            .borrow()
+            .active
+            .as_ref()
+            .is_some_and(|h| Rc::ptr_eq(&h.delivered, &self.delivered));
+        (current && self.driver.strong_count() != 0).then_some(BrowserVisibility(page))
+    }
     pub fn is_active(&self) -> bool {
-        self.driver.strong_count() != 0
+        self.active_page().is_some()
     }
     pub fn set_visibility(&self, hidden: bool, now: Timestamp) {
+        if let Some(page) = self.active_page() {
+            page.set_visibility(hidden, now);
+        }
+    }
+    fn notify(&self, hidden: bool, now: Timestamp) {
         if let Some(driver) = self.driver.upgrade() {
-            if hidden {
-                // A late notice may still be queued if the host stopped polling
-                // after delivery. Do not carry it into the next short cycle.
-                if self.cycle.replace(Cycle::Hidden) == Cycle::Delivered {
-                    driver.borrow_mut().resync();
-                }
-            } else if self.cycle.get() == Cycle::Hidden {
-                self.cycle.set(Cycle::Visible);
+            // Drain late Worker notices before beginning another hidden interval.
+            if hidden && self.delivered.replace(false) {
+                driver.borrow_mut().resync();
             }
             driver.borrow_mut().visibility(hidden, now);
         }
     }
     pub fn take_foreground_resync_needed(&self) -> bool {
         // Always drain late Worker signals while visible, even after a threshold receipt.
-        if self.cycle.get() == Cycle::Hidden
+        if self
+            .active_page()
+            .is_none_or(|page| page.0.borrow().hidden_since.is_some())
             || !self
                 .driver
                 .upgrade()
@@ -49,7 +55,7 @@ impl BrowserVisibilityHandle {
         {
             return false;
         }
-        self.cycle.replace(Cycle::Delivered) != Cycle::Delivered
+        !self.delivered.replace(true)
     }
 }
 #[derive(Default)]
@@ -76,7 +82,7 @@ impl BrowserVisibility {
             page.hidden_since = None;
         }
         if let Some(active) = &page.active {
-            active.set_visibility(hidden, now);
+            active.notify(hidden, now);
         }
     }
     pub fn take_foreground_resync_needed(&self) -> bool {
@@ -87,11 +93,12 @@ impl BrowserVisibility {
         let driver: Rc<RefCell<dyn Visible>> = Rc::new(RefCell::new(driver));
         let handle = BrowserVisibilityHandle {
             driver: Rc::downgrade(&driver),
-            cycle: Rc::new(Cell::new(Cycle::Visible)),
+            page: Rc::downgrade(&self.0),
+            delivered: Rc::new(Cell::new(false)),
         };
         let mut page = self.0.borrow_mut();
         if let Some(since) = page.hidden_since {
-            handle.set_visibility(true, since);
+            handle.notify(true, since);
         }
         page.active = Some(handle);
         Box::new(Attempt(driver))
@@ -145,6 +152,25 @@ mod tests {
                 .iter()
                 .any(|event| matches!(event, TransportEvent::Message(_)))
         }
+    }
+    #[test]
+    fn handle_visibility_survives_rebind_and_old_writer_is_retired() {
+        let server = InMemoryServerDriver::new(Default::default(), SequentialAuthHook::default());
+        let page = BrowserVisibility::default();
+        let _old_driver = page.bind(server.connect_local_client(vec![]));
+        let old = page.active().unwrap();
+        old.set_visibility(true, Timestamp(7));
+        let _new_driver = page.bind(server.connect_local_client(vec![]));
+        assert!(!old.is_active());
+        old.set_visibility(false, Timestamp(9));
+        assert_eq!(page.0.borrow().hidden_since, Some(Timestamp(7)));
+        let new = page.active().unwrap();
+        assert_eq!(
+            new.active_page().unwrap().0.borrow().hidden_since,
+            Some(Timestamp(7))
+        );
+        new.set_visibility(false, Timestamp(10));
+        assert_eq!(page.0.borrow().hidden_since, None);
     }
     #[test]
     fn foreground_receipt_groups_threshold_and_late_worker_ticks() {

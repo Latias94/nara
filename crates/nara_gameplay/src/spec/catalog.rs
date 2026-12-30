@@ -58,9 +58,35 @@ impl GameplayCatalogSpec {
 pub struct GameplayCatalogAsset {
     pub(crate) spec: GameplayCatalogSpec,
     pub(crate) digest: CatalogDigest,
+    timelines: std::collections::BTreeMap<AbilityId, crate::combat::timeline::Timeline>,
 }
 
 impl GameplayCatalogAsset {
+    pub(crate) fn new(spec: GameplayCatalogSpec, digest: CatalogDigest) -> Self {
+        let timelines = spec
+            .abilities
+            .iter()
+            .map(|a| (a.id.clone(), crate::combat::timeline::Timeline::compile(a)))
+            .collect();
+        Self {
+            spec,
+            digest,
+            timelines,
+        }
+    }
+    pub(crate) fn timeline(
+        &self,
+        id: &AbilityId,
+    ) -> Result<&crate::combat::timeline::Timeline, crate::GameplayError> {
+        self.timelines
+            .get(id)
+            .ok_or(crate::GameplayError::InvalidState)
+    }
+    #[cfg(test)]
+    pub(crate) fn recompile(&mut self) {
+        *self = Self::new(self.spec.clone(), self.digest);
+    }
+
     pub fn spec(&self) -> &GameplayCatalogSpec {
         &self.spec
     }

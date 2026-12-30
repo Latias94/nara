@@ -1,14 +1,12 @@
 //! Stage every fallible edit, including spatial promotion, before ECS publication.
 use super::*;
-use crate::rooms::CutQueue;
+use crate::rooms::VerifiedCut;
 use nara_core::Affine3A;
 use nara_ecs::{ChildOf, Children};
 use nara_scene_data::spatial::{
     RenderOrder2d, SpatialAffineOverride, hierarchy_into, is_origin_exempt,
 };
-use reelback_core::{
-    ConfirmationCutTracker, EntityMap, EntityResolver, QuarantineTable, ScopeEpochTracker,
-};
+use reelback_core::{EntityMap, EntityResolver, QuarantineTable, ScopeEpochTracker};
 use std::{collections::HashSet, sync::Arc};
 
 #[derive(Component)]
@@ -38,10 +36,10 @@ pub struct ReplicaScope {
     retain_exits: bool,
     world: Option<WorldId>,
     tick: Option<CompletedTick>,
-    epoch: u32,
+
     current: Rows,
     handles: EntityMap<Entity>,
-    latest: BTreeMap<NetworkEntityId, (u32, u64)>,
+    slots: IdentitySlots<(u32, u64)>,
     quarantine: QuarantineTable,
     promoted: BTreeMap<Entity, BTreeSet<ComponentId>>,
 }
@@ -53,10 +51,10 @@ impl ReplicaScope {
             retain_exits,
             world: None,
             tick: None,
-            epoch: 0,
+
             current: BTreeMap::new(),
             handles: EntityMap::new(),
-            latest: BTreeMap::new(),
+            slots: Default::default(),
             quarantine: QuarantineTable::new(),
             promoted: BTreeMap::new(),
         }
@@ -88,26 +86,22 @@ impl ReplicaScope {
         parts: &[AuthorityCutV1],
         epochs: &ScopeEpochTracker,
     ) -> Result<ProjectionChanges, NetError> {
-        let first = parts.first().ok_or(NetError::Malformed("missing cut"))?;
-        if first.scope != self.scope
-            || self.tick.is_some_and(|t| t >= first.tick)
-            || first.required_structural_epoch < self.epoch
-            || parts.len() != usize::from(first.expected_parts)
-        {
+        self.apply_verified(world, VerifiedCut::verify(parts, epochs)?)
+    }
+    pub fn apply_verified(
+        &mut self,
+        world: &mut World,
+        verified: VerifiedCut<'_>,
+    ) -> Result<ProjectionChanges, NetError> {
+        let complete = verified.parts();
+        let first = &complete[0];
+        if first.scope != self.scope || self.tick.is_some_and(|t| t >= first.tick) {
             return Err(NetError::Malformed("stale or incomplete cut"));
         }
-        let mut queue = CutQueue::default();
-        for part in parts {
-            queue.insert(part.clone())?;
-        }
-        let complete = queue
-            .materialize(
-                first.tick,
-                self.scope,
-                epochs,
-                &mut ConfirmationCutTracker::new(),
-            )
-            .ok_or(NetError::Malformed("cut not materialized"))?;
+        self.slots.check(
+            first.required_structural_epoch,
+            first.members.iter().copied(),
+        )?;
         let mut rows = Rows::new();
         for &key in &first.members {
             rows.insert(key, Row::default());
@@ -118,9 +112,13 @@ impl ReplicaScope {
             let identity = (key.spawn_incarnation, e.spawn_gen);
             if e.view != ViewMask::ALL
                 || e.revision == 0
-                || self.latest.get(&key.network_id).is_some_and(|&last| {
-                    identity < last || identity == last && !self.current.contains_key(&key)
-                })
+                || self
+                    .slots
+                    .generations
+                    .get(&key.network_id)
+                    .is_some_and(|&last| {
+                        identity < last || identity == last && !self.current.contains_key(&key)
+                    })
             {
                 return Err(NetError::Malformed(
                     "partial view or stale replica generation",
@@ -186,16 +184,39 @@ impl ReplicaScope {
         }
         self.commit(world, &rows, edits);
         for (&k, row) in &rows {
-            self.latest
+            self.slots
+                .generations
                 .insert(k.network_id, (k.spawn_incarnation, row.spawn_gen));
         }
         self.tick = Some(first.tick);
         self.world = Some(world.id());
-        self.epoch = first.required_structural_epoch;
+
         self.current = rows;
         Ok(changes)
     }
 
+    /// The scope confirmation watermark may advance independently of the room.
+    pub fn retirement_ack(&self, epochs: &ScopeEpochTracker) -> RetirementAck {
+        RetirementAck {
+            through: self.tick,
+            previous: self.slots.floor,
+            confirmed: epochs.epoch(self.scope),
+            oldest_exit: self
+                .quarantine
+                .iter()
+                .map(|(_, entry)| entry.exit_tick)
+                .min(),
+        }
+    }
+    pub fn settle_epoch(
+        &mut self,
+        barrier: RetirementBarrier,
+        epochs: &ScopeEpochTracker,
+    ) -> Result<(), NetError> {
+        barrier.check(self.retirement_ack(epochs))?;
+        self.slots
+            .settle(barrier.epoch, self.current.keys().copied())
+    }
     /// Use the minimum of committed and the oldest still referenced tick.
     pub fn reclaim(
         &mut self,
@@ -638,4 +659,53 @@ struct StagedEdits {
     retire: Vec<EntityKey>,
     prune: Vec<EntityKey>,
     apply: Vec<(EntityKey, Vec<Edit>)>,
+}
+#[cfg(test)]
+mod retirement_tests {
+    use super::*;
+    use reelback_core::ScopeEpochTracker;
+    use std::sync::Arc;
+
+    #[test]
+    fn full_identity_tables_recover_together_after_reclaim() {
+        let mut source = ProjectionSource::default();
+        let registry = Arc::new(EcsProjections::default());
+        let mut eager = ReplicaScope::new(registry.clone(), ScopeId::DEFAULT, false);
+        let mut retained = ReplicaScope::new(registry, ScopeId::DEFAULT, true);
+        let mut epochs = ScopeEpochTracker::new();
+        let epoch = epochs.bump(ScopeId::DEFAULT);
+        let key = |i| EntityKey::try_from_raw(i, 1).unwrap();
+        for i in 1..=IDENTITY_SLOTS as u64 {
+            let id = key(i).network_id;
+            source.slots.generations.insert(id, 1);
+            eager.slots.generations.insert(id, (1, 1));
+            retained.slots.generations.insert(id, (1, 1));
+        }
+        let next = key(IDENTITY_SLOTS as u64 + 1);
+        retained
+            .quarantine
+            .quarantine_on_exit(key(1), CompletedTick(2));
+        let ack = eager.retirement_ack(&epochs);
+        assert!(
+            source
+                .settle_epoch(epoch, &[ack, retained.retirement_ack(&epochs)])
+                .is_err()
+        );
+        assert!(source.slots.check(0, [next].into_iter()).is_err());
+        for replica in [&eager, &retained] {
+            assert!(replica.slots.check(0, [next].into_iter()).is_err());
+        }
+        assert_eq!(
+            retained.quarantine.reclaim_committed(CompletedTick(3)),
+            [key(1)]
+        );
+        let barrier = source
+            .settle_epoch(epoch, &[ack, retained.retirement_ack(&epochs)])
+            .unwrap();
+        source.slots.check(epoch, [next].into_iter()).unwrap();
+        for replica in [&mut eager, &mut retained] {
+            replica.settle_epoch(barrier, &epochs).unwrap();
+            replica.slots.check(epoch, [next].into_iter()).unwrap();
+        }
+    }
 }

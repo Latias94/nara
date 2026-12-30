@@ -33,16 +33,143 @@ pub struct AuthorityCutV1 {
     pub members: Vec<EntityKey>,
     pub entries: Vec<AuthorityEntry>,
 }
+fn entry_bytes(words: usize) -> usize {
+    12 + 3 * 8 + 1 + 2 + words * 4
+}
+fn header_bytes(members: usize) -> usize {
+    26 + members * 12
+}
+
+/// Per-connection layout of a complete fixed-width projection. Preflight before
+/// sending deltas, even if every current baseline is acknowledged.
+pub struct RecoveryPlan {
+    counts: Vec<usize>,
+}
+impl RecoveryPlan {
+    pub fn single(
+        table: &wire::SchemaTable,
+        members: usize,
+        budget: usize,
+    ) -> Result<Self, NetError> {
+        Self::build(table, members, budget, 1)
+    }
+    pub fn for_peer(
+        table: &wire::SchemaTable,
+        members: usize,
+        limits: PayloadLimits,
+    ) -> Result<Self, NetError> {
+        Self::build(table, members, recovery_budget(limits), 64)
+    }
+    fn build(
+        table: &wire::SchemaTable,
+        members: usize,
+        budget: usize,
+        max_parts: usize,
+    ) -> Result<Self, NetError> {
+        if members > 4096 {
+            return Err(invalid("too many visible members"));
+        }
+        let header = header_bytes(members);
+        let limit = budget.min(MAX_CUT_BYTES);
+        let overflow = |actual| NetError::BudgetExceeded {
+            kind: "full recovery bytes",
+            actual,
+            limit,
+        };
+        if header > limit {
+            return Err(overflow(header));
+        }
+        let mut counts = vec![0];
+        let mut bytes = header;
+        let mut total = header;
+        let mut components = table.schemas().to_vec();
+        components.sort_by_key(|s| s.id());
+        for _ in 0..members {
+            for schema in &components {
+                let size = entry_bytes(schema.word_count());
+                if bytes + size > limit || counts.last() == Some(&4096) {
+                    if counts.len() == max_parts || header + size > limit {
+                        return Err(overflow(bytes + size));
+                    }
+                    counts.push(0);
+                    bytes = header;
+                    total += header;
+                }
+                total += size;
+                if total > MAX_CUT_BYTES {
+                    return Err(overflow(total));
+                }
+                *counts.last_mut().expect("initial shard") += 1;
+                bytes += size;
+            }
+        }
+        Ok(Self { counts })
+    }
+    /// Number of reliable messages needed for this connection.
+    pub fn shard_count(&self) -> usize {
+        self.counts.len()
+    }
+    #[cfg(feature = "ecs")]
+    pub(crate) fn split(self, cut: AuthorityCutV1) -> Result<Vec<AuthorityCutV1>, NetError> {
+        let expected_parts = self.shard_count() as u8;
+        let mut parts = Vec::with_capacity(self.shard_count());
+        let mut entries = cut.entries.into_iter();
+        for (index, count) in self.counts.into_iter().enumerate() {
+            let part = AuthorityCutV1 {
+                tick: cut.tick,
+                scope: cut.scope,
+                required_structural_epoch: cut.required_structural_epoch,
+                members: cut.members.clone(),
+                expected_parts,
+                part_index: index as u8,
+                entries: entries.by_ref().take(count).collect(),
+            };
+            part.encoded_len()?;
+            parts.push(part);
+        }
+        Ok(parts)
+    }
+}
+impl AuthorityEntry {
+    pub(crate) fn encoded_len(&self) -> usize {
+        // Entity, generation, component, revision, view, word count and words.
+        entry_bytes(self.words.len())
+    }
+}
 impl AuthorityCutV1 {
-    fn validate(&self) -> Result<(), NetError> {
+    fn header_len(&self) -> usize {
+        header_bytes(self.members.len())
+    }
+    pub(crate) fn encoded_len(&self) -> Result<usize, NetError> {
+        self.validate()?;
+        let size = self.header_len()
+            + self
+                .entries
+                .iter()
+                .map(AuthorityEntry::encoded_len)
+                .sum::<usize>();
+        if size > MAX_CUT_BYTES {
+            return Err(invalid("oversize cut"));
+        }
+        Ok(size)
+    }
+    fn validate_header(&self) -> Result<(), NetError> {
         if !(1..=64).contains(&self.expected_parts)
             || self.part_index >= self.expected_parts
             || self.members.len() > 4096
-            || self.entries.len() > 4096
             || self
                 .members
                 .windows(2)
                 .any(|w| w[0].network_id >= w[1].network_id)
+        {
+            return Err(invalid("invalid cut layout"));
+        }
+        crate::timeline::completed_next_before(self.tick)?;
+        Ok(())
+    }
+    fn validate(&self) -> Result<(), NetError> {
+        self.validate_header()?;
+        if self.entries.len() > 4096
             || self.entries.iter().any(|e| {
                 e.spawn_gen == 0
                     || e.words.len() > 4096
@@ -53,7 +180,6 @@ impl AuthorityCutV1 {
         {
             return Err(invalid("invalid cut layout"));
         }
-        crate::timeline::completed_next_before(self.tick)?;
         Ok(())
     }
     fn part(&self) -> ConfirmationCutPart {
@@ -66,8 +192,8 @@ impl AuthorityCutV1 {
         }
     }
     pub fn encode(&self) -> Result<Vec<u8>, NetError> {
-        self.validate()?;
-        let mut o = b"NAC1".to_vec();
+        let mut o = Vec::with_capacity(self.encoded_len()?);
+        o.extend(b"NAC1");
         o.extend(self.scope.0.to_le_bytes());
         o.extend(self.tick.0.to_le_bytes());
         o.extend(self.required_structural_epoch.to_le_bytes());
@@ -86,9 +212,6 @@ impl AuthorityCutV1 {
             o.extend((e.words.len() as u16).to_le_bytes());
             for w in &e.words {
                 o.extend(w.to_le_bytes())
-            }
-            if o.len() > MAX_CUT_BYTES {
-                return Err(invalid("oversize cut"));
             }
         }
         Ok(o)
@@ -140,9 +263,90 @@ impl AuthorityCutV1 {
 }
 type Key = (CompletedTick, ScopeId);
 #[derive(Default)]
-struct Group {
+struct Records {
     bytes: usize,
+    generations: BTreeMap<EntityKey, u64>,
+    seen: BTreeSet<(EntityKey, ComponentId)>,
+}
+impl Records {
+    // Stage only the new shard. A bad final shard must leave its slot retryable.
+    fn admit(&mut self, c: &AuthorityCutV1, size: usize, complete: bool) -> Result<(), NetError> {
+        let mut fresh = BTreeMap::new();
+        let mut seen = BTreeSet::new();
+        for e in &c.entries {
+            let key = (e.entity, e.component);
+            if self.seen.contains(&key) || !seen.insert(key) {
+                return Err(invalid("conflicting records"));
+            }
+            let generation = self
+                .generations
+                .get(&e.entity)
+                .copied()
+                .unwrap_or_else(|| *fresh.entry(e.entity).or_insert(e.spawn_gen));
+            if generation != e.spawn_gen {
+                return Err(invalid("conflicting records"));
+            }
+        }
+        if complete && self.generations.len() + fresh.len() != c.members.len() {
+            return Err(invalid("missing member"));
+        }
+        self.bytes += size;
+        self.generations.extend(fresh);
+        self.seen.extend(seen);
+        Ok(())
+    }
+}
+fn consistent(a: &AuthorityCutV1, b: &AuthorityCutV1) -> bool {
+    a.tick == b.tick
+        && a.scope == b.scope
+        && a.members == b.members
+        && a.expected_parts == b.expected_parts
+        && a.required_structural_epoch == b.required_structural_epoch
+}
+struct Group {
+    records: Records,
+    pending: Vec<Option<AuthorityCutV1>>,
+    first: usize,
+    received: usize,
     parts: Vec<AuthorityCutV1>,
+}
+impl Group {
+    fn get(&self, index: usize) -> Option<&AuthorityCutV1> {
+        self.parts
+            .get(index)
+            .or_else(|| self.pending.get(index)?.as_ref())
+    }
+}
+/// Complete, structurally confirmed records borrowed from a queue or a checked slice.
+#[derive(Clone, Copy)]
+pub struct VerifiedCut<'a>(&'a [AuthorityCutV1]);
+impl<'a> VerifiedCut<'a> {
+    pub fn parts(self) -> &'a [AuthorityCutV1] {
+        self.0
+    }
+    pub fn verify(
+        parts: &'a [AuthorityCutV1],
+        epochs: &ScopeEpochTracker,
+    ) -> Result<Self, NetError> {
+        let first = parts.first().ok_or_else(|| invalid("missing cut"))?;
+        if parts.len() != usize::from(first.expected_parts)
+            || epochs.epoch(first.scope) < first.required_structural_epoch
+        {
+            return Err(invalid("incomplete cut"));
+        }
+        let mut indices = 0u64;
+        let mut records = Records::default();
+        for (i, c) in parts.iter().enumerate() {
+            let size = c.encoded_len()?;
+            let bit = 1u64 << c.part_index;
+            if indices & bit != 0 || !consistent(first, c) || records.bytes + size > MAX_CUT_BYTES {
+                return Err(invalid("inconsistent group"));
+            }
+            indices |= bit;
+            records.admit(c, size, i + 1 == parts.len())?;
+        }
+        Ok(Self(parts))
+    }
 }
 /// Every part repeats the canonical membership. Empty members represent an
 /// explicitly empty scope. No previous baseline is read during replay.
@@ -156,7 +360,7 @@ impl CutQueue {
         self.resync
     }
     pub fn insert(&mut self, c: AuthorityCutV1) -> Result<bool, NetError> {
-        let size = c.encode()?.len();
+        let size = c.encoded_len()?;
         let key = (c.tick, c.scope);
         if self.resync {
             return Err(invalid("resync required"));
@@ -177,45 +381,46 @@ impl CutQueue {
                 return Err(invalid("queue overflow, resync required"));
             }
         }
-        let empty = Group::default();
-        let g = self.groups.get(&key).unwrap_or(&empty);
-        if let Some(old) = g.parts.iter().find(|p| p.part_index == c.part_index) {
+        let index = usize::from(c.part_index);
+        let count = usize::from(c.expected_parts);
+        let mut empty = Group {
+            records: Default::default(),
+            pending: vec![],
+            first: index,
+            received: 0,
+            parts: vec![],
+        };
+        let g = self.groups.get_mut(&key).unwrap_or(&mut empty);
+        if let Some(old) = g.get(index) {
             return if *old == c {
                 Ok(false)
             } else {
                 Err(invalid("conflicting part"))
             };
         }
-        if g.parts.first().is_some_and(|p| {
-            p.members != c.members
-                || p.expected_parts != c.expected_parts
-                || p.required_structural_epoch != c.required_structural_epoch
-        }) {
+        if g.get(g.first).is_some_and(|first| !consistent(first, &c)) {
             return Err(invalid("inconsistent group"));
         }
-        if g.bytes + size > MAX_CUT_BYTES {
+        if g.records.bytes + size > MAX_CUT_BYTES {
             self.resync = true;
             return Err(invalid("cut overflow, resync required"));
         }
-        let mut seen = BTreeSet::new();
-        let mut gens = BTreeMap::new();
-        for e in g.parts.iter().chain([&c]).flat_map(|p| &p.entries) {
-            if !seen.insert((e.entity, e.component))
-                || gens
-                    .insert(e.entity, e.spawn_gen)
-                    .is_some_and(|v| v != e.spawn_gen)
-            {
-                return Err(invalid("conflicting records"));
-            }
+        let complete = g.received + 1 == count;
+        g.records.admit(&c, size, complete)?;
+        if g.received == 0 {
+            g.pending.resize_with(count, || None);
         }
-        let complete = g.parts.len() + 1 == c.expected_parts as usize;
-        if complete && gens.len() != c.members.len() {
-            return Err(invalid("missing member"));
+        g.pending[index] = Some(c);
+        g.received += 1;
+        if complete {
+            g.parts = std::mem::take(&mut g.pending)
+                .into_iter()
+                .map(|p| p.expect("all slots filled"))
+                .collect();
         }
-        let g = self.groups.entry(key).or_default();
-        g.bytes += size;
-        g.parts.push(c);
-        g.parts.sort_by_key(|p| p.part_index);
+        if empty.received != 0 {
+            self.groups.insert(key, empty);
+        }
         Ok(complete)
     }
     pub fn materialize(
@@ -240,6 +445,16 @@ impl CutQueue {
         }
         (tracker.materialized_tick(scope) == Some(tick)).then_some(&g.parts)
     }
+    pub fn verified(
+        &self,
+        tick: CompletedTick,
+        scope: ScopeId,
+        epochs: &ScopeEpochTracker,
+        tracker: &mut ConfirmationCutTracker,
+    ) -> Option<VerifiedCut<'_>> {
+        self.materialize(tick, scope, epochs, tracker)
+            .map(VerifiedCut)
+    }
     pub fn retire_through(&mut self, t: CompletedTick) {
         self.groups.retain(|k, _| k.0 > t)
     }
@@ -255,10 +470,9 @@ pub fn recovery_budget(limits: PayloadLimits) -> usize {
 impl AuthorityCutV1 {
     /// Remaining entry bytes after the envelope, repeated members and app tag.
     pub fn entry_budget(&self, limits: PayloadLimits) -> Result<usize, NetError> {
-        let mut header = self.clone();
-        header.entries.clear();
+        self.validate_header()?;
         recovery_budget(limits)
-            .checked_sub(header.encode()?.len())
+            .checked_sub(self.header_len())
             .ok_or_else(|| invalid("recovery header exceeds path budget"))
     }
 }
@@ -374,6 +588,28 @@ impl AuthorityServerHost {
                 .map_err(|_| invalid("AOI query failed"))?;
             let mut pair = (vec![], vec![]);
             project(p, &hits, &mut pair.0, &mut pair.1)?;
+            // Reelback intersects masks for duplicate rows. Budget and send the
+            // same canonical closure, excluding removed shadow entities.
+            let schemas = self.room.schemas().schemas();
+            pair.0.retain(|(key, _)| {
+                schemas.is_empty()
+                    || schemas
+                        .iter()
+                        .any(|schema| self.room.shadow().slot_of(*key, schema.id()).is_some())
+            });
+            pair.0.sort_unstable_by_key(|row| row.0);
+            pair.0.dedup_by(|next, prev| {
+                if next.0 != prev.0 {
+                    return false;
+                }
+                prev.1.0 &= next.1.0;
+                true
+            });
+            let limits = self
+                .room
+                .peer_limits(s)
+                .ok_or_else(|| invalid("disconnected"))?;
+            RecoveryPlan::for_peer(self.room.schemas(), pair.0.len(), limits)?;
             prepared.insert(s, pair);
         }
         self.room

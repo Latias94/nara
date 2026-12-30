@@ -7,8 +7,8 @@ pub fn materialize_tags(paths: &[String]) -> Result<Vec<GameplayTagSpec>, Gamepl
     // '.' sorts before every allowed segment byte, so lexical order is preorder.
     let mut expanded = BTreeSet::new();
     for path in paths {
-        sim::limit("tag bytes", limits.max_id_bytes, path.len())?;
-        sim::limit("tag depth", limits.max_tag_depth, path.split('.').count())?;
+        bound("tag bytes", path.len(), limits.max_id_bytes)?;
+        bound("tag depth", path.split('.').count(), limits.max_tag_depth)?;
         if path.split('.').any(|part| {
             part.is_empty()
                 || !part
@@ -22,7 +22,7 @@ pub fn materialize_tags(paths: &[String]) -> Result<Vec<GameplayTagSpec>, Gamepl
         }
         let mut prefix = path.as_str();
         while expanded.insert(prefix) {
-            sim::limit("tags", limits.max_tags, expanded.len())?;
+            bound("tags", expanded.len(), limits.max_tags)?;
             let Some((parent, _)) = prefix.rsplit_once('.') else {
                 break;
             };
@@ -71,8 +71,8 @@ pub fn matches_query(tags: &GameplayTagContainer, query: &TagQuery) -> Result<bo
         nodes: &mut usize,
     ) -> Result<bool, GameplayError> {
         *nodes += 1;
-        sim::limit("query nodes", GameplayLimits::MAX.max_query_nodes, *nodes)?;
-        sim::limit("query depth", GameplayLimits::MAX.max_tag_depth, depth)?;
+        bound("query nodes", *nodes, GameplayLimits::MAX.max_query_nodes)?;
+        bound("query depth", depth, GameplayLimits::MAX.max_tag_depth)?;
         match query {
             TagQuery::Has(id) | TagQuery::Exact(id) => {
                 if id.0 == 0 {

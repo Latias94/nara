@@ -639,17 +639,54 @@ impl AiRuntime {
     pub fn pending_deferred_effects(&self) -> usize {
         self.delivery.deferred.len()
     }
-    pub(crate) fn reserve_delivery(&self, agents: usize) -> Result<(), AiError> {
-        // Only deferred channels allocate the bounded settlement tail.
-        let reserve = agents.saturating_mul(self.deferred_channels);
-        if reserve
-            > self
-                .deferred_limit
-                .saturating_sub(self.pending_deferred_effects())
+    pub(crate) fn htn_identity(&self) -> Option<[u8; 32]> {
+        #[cfg(feature = "htn")]
+        {
+            self.planners.identity()
+        }
+        #[cfg(not(feature = "htn"))]
+        {
+            None
+        }
+    }
+    pub(crate) fn check_deferred(&self, count: usize) -> Result<(), AiError> {
+        if count.saturating_add(self.reserved_deferred())
+            > self.deferred_limit.min(checkpoint::Deferred::LIMIT)
         {
             return Err(AiError::DeferredCapacity);
         }
         Ok(())
+    }
+    pub(crate) fn check_delivery(&self, agents: usize) -> Result<(), AiError> {
+        self.check_deferred(
+            self.pending_deferred_effects()
+                .saturating_add(agents.saturating_mul(self.deferred_channels)),
+        )
+    }
+    pub(crate) fn admit_step(
+        &self,
+        reporter: &nara_app::RuntimeFaultReporter,
+    ) -> Result<(), AiError> {
+        let deferred = self
+            .kernel
+            .config()
+            .max_agents
+            .saturating_mul(self.deferred_channels);
+        if self.pending_deferred_effects().saturating_add(deferred) > self.deferred_limit {
+            return Err(AiError::DeferredCapacity);
+        }
+        self.admit_fixed(reporter, deferred)
+    }
+    pub(crate) fn reserve_step(&mut self, agents: usize) -> Result<AiSnapshotLease, AiError> {
+        if let Some(e) = &self.fault {
+            return Err(e.clone());
+        }
+        let reserved = self
+            .check_step(agents)
+            .and_then(|permit| self.materialize_slot(permit));
+        // Presentation output belongs only to the last attempted delivery.
+        self.clear_ready_effects();
+        reserved
     }
     /// Run one fixed transition. Failed mandatory admission retains the accepted
     /// prefix in Core and the rejected tail in inputs. Restore a clean anchor
@@ -660,15 +697,18 @@ impl AiRuntime {
         world: &impl AiWorldView,
         inputs: &mut AiInputs,
     ) -> Result<AiObserveSnapshotSource, AiError> {
-        if let Some(e) = &self.fault {
-            return Err(e.clone());
-        }
         let _fp = DeterministicFpGuard::enter();
-        self.clear_ready_effects();
-        self.reserve_delivery(self.kernel.live_agent_ids().len())?;
-        let view = world.read_view();
-        // Preflight failures leave the simulation retryable at the same boundary.
-        self.reserve_snapshot()?;
+        let live = self.kernel.live_agent_ids().len();
+        let reserved = self.reserve_step(live)?;
+        self.step_reserved(reserved, tick, world.read_view(), inputs)
+    }
+    pub(crate) fn step_reserved(
+        &mut self,
+        reserved: AiSnapshotLease,
+        tick: Tick,
+        view: &AiReadView,
+        inputs: &mut AiInputs,
+    ) -> Result<AiObserveSnapshotSource, AiError> {
         if inputs.feedback.iter().any(|(cb, _)| {
             cb.instance_id != self.instance_id
                 || cb.host_branch_epoch != self.delivery.epoch
@@ -676,7 +716,7 @@ impl AiRuntime {
         }) {
             return Err(AiError::StaleCallback);
         }
-        let result = self.advance(tick, view, inputs);
+        let result = self.advance(reserved, tick, view, inputs);
         if let Err(e) = &result {
             self.clear_ready_effects();
             self.fault = Some(e.clone());
@@ -685,6 +725,7 @@ impl AiRuntime {
     }
     fn advance(
         &mut self,
+        reserved: AiSnapshotLease,
         tick: Tick,
         view: &AiReadView,
         inputs: &mut AiInputs,
@@ -768,7 +809,7 @@ impl AiRuntime {
         if let Some(s) = &mut self.spatial {
             s.stage(tick)?;
         }
-        let digest = self.capture_with_edges(&routed.deferred)?.digest;
+        let digest = self.capture_with_edges(reserved, &routed.deferred)?.digest;
         self.delivery.commit_route(routed);
         let mut rows = BTreeMap::<u64, AiAgentObservation>::new();
         for id in self.kernel.live_agent_ids() {
