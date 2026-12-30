@@ -19,8 +19,13 @@ const expected=Array.from({length:8},(_,i)=>i*33333);
 for(const mode of ['immediate','delayed','flush']) {
   const s=bridge.create('vp09.00.10.08',16,16);
   const callbacks=[], seen=[];
-  const deliver=()=>{for(const f of callbacks.splice(0))s.decoder.callbacks.output(f)};
+  const deliver=()=>{
+    s.decoder.decodeQueueSize=0;
+    s.decoder.ondequeue();
+    for(const f of callbacks.splice(0))s.decoder.callbacks.output(f)
+  };
   s.decoder.decode=chunk=>{
+    s.decoder.decodeQueueSize++;
     callbacks.push(frame(chunk.timestamp));
     if(mode==='immediate')deliver();
   };
@@ -67,11 +72,17 @@ bridge.revoke(second);
 assert.equal(closed,27);
 // A flush can also finish without output for an invisible coded frame.
 const invisible=bridge.create('vp09.00.10.08',16,16);
-bridge.credit(invisible,1);
+bridge.credit(invisible,3);
 assert(bridge.send(invisible,true,0,0,bytes));
 invisible.decoder.decodeQueueSize=0;
-assert.equal(bridge.send(invisible,true,1,1,bytes),false);
 assert.equal(bridge.queued(invisible),1);
+assert(bridge.send(invisible,true,1,1,bytes));
+assert(bridge.send(invisible,true,2,1,bytes));
+assert.equal(bridge.send(invisible,true,3,1,bytes),false);
+assert.equal(bridge.queued(invisible),3);
+invisible.decoder.decodeQueueSize=0;
+invisible.decoder.ondequeue();
+assert.equal(bridge.queued(invisible),0);
 assert.equal(bridge.drain(invisible),false);
 await Promise.resolve();
 assert(bridge.drain(invisible));
@@ -87,4 +98,56 @@ cancelled.decoder.callbacks.error();
 await Promise.resolve();
 assert.equal(cancelled.failed,false);
 assert.equal(closed,28);
-console.log('28 frames closed exactly once. Timestamp order, backpressure, revoke, late output, failure, reset and drain passed.');
+
+
+const delayed=bridge.create('vp09.00.10.08',16,16);
+bridge.credit(delayed,2);
+assert(bridge.send(delayed,true,1,1,bytes));
+assert(bridge.send(delayed,false,2,1,bytes));
+delayed.decoder.decodeQueueSize=0;
+delayed.decoder.ondequeue();
+assert.equal(bridge.send(delayed,false,3,1,bytes),false);
+assert.equal(bridge.waiting(delayed),2);
+delayed.decoder.callbacks.output(frame(2));
+delayed.decoder.callbacks.output(frame(1));
+assert.equal(bridge.send(delayed,false,3,1,bytes),false);
+const visible=bridge.receive(delayed);
+assert.equal(visible.timestamp,2);
+assert.equal(bridge.waiting(delayed),1);
+const later=bridge.receive(delayed);
+assert.equal(later.timestamp,1);
+bridge.release(delayed,later);
+bridge.release(delayed,visible);
+assert.equal(bridge.drain(delayed),false);
+await Promise.resolve();
+assert(bridge.drain(delayed));
+bridge.revoke(delayed);
+assert.equal(closed,30);
+const eos=bridge.create('av01',16,16);
+for(let i=0;i<3;i++){
+  assert(bridge.send(eos,true,i,1,bytes));
+  eos.decoder.decodeQueueSize=0;
+  eos.decoder.ondequeue();
+}
+assert.equal(bridge.send(eos,true,3,1,bytes),false);
+eos.decoder.flush=async()=>{for(let i=0;i<3;i++)eos.decoder.callbacks.output(frame(i))};
+assert.equal(bridge.drain(eos),false);
+await Promise.resolve();
+for(let i=0;i<3;i++){
+  const f=bridge.receive(eos);
+  assert.equal(f.timestamp,i);
+  bridge.release(eos,f);
+}
+assert(bridge.drain(eos));
+assert(!bridge.overflowed(eos));
+bridge.revoke(eos);
+// Multiple outputs from one input cannot overrun a single decoded slot.
+const burst=bridge.create('vp09.00.10.08',16,16);
+bridge.credit(burst,1);
+assert(bridge.send(burst,true,0,1,bytes));
+burst.decoder.callbacks.output(frame(0));
+burst.decoder.callbacks.output(frame(1));
+assert(bridge.overflowed(burst));
+assert.equal(burst.frames.length,0);
+assert.equal(closed,35);
+console.log('35 frames closed exactly once. Timestamp order, backpressure, revoke, late output, failure, reset and drain passed.');

@@ -21,3 +21,14 @@ pub trait CloudStorageService {
     fn submit(&mut self, id: PlatformRequestId, request: CloudRequest)
     -> Result<(), PlatformError>;
 }
+
+impl CloudRequest {
+    pub(crate) fn validate(&self) -> Result<(), PlatformError> {
+        let (Self::Get { slot } | Self::Put { slot, .. }) = self;
+        if slot.is_empty() {
+            Err(PlatformError::InvalidCloudSlot)
+        } else {
+            Ok(())
+        }
+    }
+}

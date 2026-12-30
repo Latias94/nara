@@ -74,7 +74,7 @@ struct OverlayPrefetch {
     cancellation: SegmentCancellation,
     retry_at: Option<Duration>,
     retry_step: u32,
-    _lease: AssetLease,
+    lease: Option<AssetLease>,
 }
 
 impl fmt::Debug for OverlayPrefetch {
@@ -97,7 +97,7 @@ impl OverlayPrefetch {
             cancellation,
             retry_at: None,
             retry_step: 0,
-            _lease: server.acquire_lease(reference),
+            lease: Some(server.acquire_lease(reference)),
         }
     }
 
@@ -105,6 +105,7 @@ impl OverlayPrefetch {
         let job = self.job.get_mut().unwrap_or_else(PoisonError::into_inner);
         if self.retry_at.is_some_and(|retry_at| now >= retry_at) {
             self.retry_at = None;
+            self.lease = Some(server.acquire_lease(self.reference));
             *job = Some(Box::pin(
                 server.prefetch_product(self.reference, self.cancellation.clone()),
             ));
@@ -116,10 +117,12 @@ impl OverlayPrefetch {
         else {
             return None;
         };
-        // Keep the product leased until typed loading finishes.
         *job = None;
-        if result.as_ref().is_err_and(|error| {
-            matches!(
+        if let Err(error) = &result {
+            // Release the transitive dependency lease on failure (including terminal errors
+            // and retry backoff windows); retries re-acquire a fresh lease when starting.
+            self.lease = None;
+            if matches!(
                 error,
                 AssetLoadError::Segment(
                     SegmentError::Transport(_)
@@ -130,11 +133,11 @@ impl OverlayPrefetch {
                 ) | AssetLoadError::Io(_)
                     | AssetLoadError::ReadProduct { .. }
                     | AssetLoadError::NotResident { .. }
-            )
-        }) {
-            let delay = Duration::from_millis(100) * (1 << self.retry_step);
-            self.retry_at = Some(now.saturating_add(delay));
-            self.retry_step = (self.retry_step + 1).min(5);
+            ) {
+                let delay = Duration::from_millis(100) * (1 << self.retry_step);
+                self.retry_at = Some(now.saturating_add(delay));
+                self.retry_step = (self.retry_step + 1).min(5);
+            }
         }
         Some(result)
     }

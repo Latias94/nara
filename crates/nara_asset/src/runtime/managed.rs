@@ -49,6 +49,7 @@ pub struct AssetRequest<T> {
 
 struct State<T> {
     status: AssetRequestStatus<T>,
+    revision: Option<crate::AssetSlotRevision>,
     _pin: Option<AssetLease>,
     handle: Option<Handle<T>>,
     #[cfg(feature = "cooked-portable")]
@@ -59,6 +60,7 @@ impl<T> State<T> {
     fn new(status: AssetRequestStatus<T>) -> Self {
         Self {
             status,
+            revision: None,
             _pin: None,
             handle: None,
             #[cfg(feature = "cooked-portable")]
@@ -76,6 +78,8 @@ impl<T> AssetRequest<T> {
         self.state.lock().unwrap_or_else(PoisonError::into_inner)
     }
 
+    /// Historical completion. A later mutation or reload does not change this
+    /// result. Use [Self::is_resident] before relying on the completed value.
     pub fn status(&self) -> AssetRequestStatus<T> {
         match &self.lock().status {
             Pending(progress) => Pending(*progress),
@@ -83,6 +87,19 @@ impl<T> AssetRequest<T> {
             Failed(error) => Failed(error.clone()),
             Cancelled => Cancelled,
         }
+    }
+
+    /// Whether the exact publication returned by this ticket is still live.
+    pub fn is_resident(&self, world: &World) -> bool {
+        let (id, revision) = {
+            let state = self.lock();
+            let (Ready(handle), Some(revision)) = (&state.status, state.revision) else {
+                return false;
+            };
+            (handle.id(), revision)
+        };
+        is_runtime_asset_resident(world, id)
+            && super::runtime_asset_slot_revision(world, id) == Some(revision)
     }
 
     pub fn cancel(&self) -> bool {
@@ -168,6 +185,7 @@ impl<T: Asset> State<T> {
         let handle = match self.handle.or_else(|| server.get_product_handle(product)) {
             Some(handle) if is_runtime_asset_resident(world, handle.id()) => {
                 *self = Self {
+                    revision: super::runtime_asset_slot_revision(world, handle.id()),
                     _pin: Some(server.acquire_lease_closure(product)),
                     ..Self::new(Ready(handle))
                 };

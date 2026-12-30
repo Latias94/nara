@@ -193,13 +193,16 @@ impl SafeDir {
         same_file(&self.handle, &other.handle)
     }
 
-    /// Checks whether an existing directory resolves through this opened directory.
+    /// Checks whether a directory or its nearest existing ancestor resolves through this directory.
     /// The caller must control the candidate path during the check.
     pub fn contains_directory(&self, candidate: &Path) -> io::Result<bool> {
         let identity = native::directory_id(&self.handle)?;
-        for ancestor in candidate.canonicalize()?.ancestors() {
-            if native::directory_id_at(ancestor)? == identity {
-                return Ok(true);
+        for ancestor in CanonicalPath::resolve(candidate)?.ancestors() {
+            match native::directory_id_at(ancestor) {
+                Ok(id) if id == identity => return Ok(true),
+                Ok(_) => {}
+                Err(e) if e.kind() == io::ErrorKind::NotFound => {}
+                Err(e) => return Err(e),
             }
         }
         Ok(false)
@@ -212,6 +215,16 @@ impl SafeDir {
 pub struct FileIdentity(native::FileId);
 
 impl FileIdentity {
+    #[cfg(windows)]
+    pub(crate) fn case_sensitive(path: &Path) -> io::Result<bool> {
+        native::case_sensitive(path)
+    }
+
+    #[cfg(windows)]
+    pub(crate) fn at(path: &Path) -> io::Result<Self> {
+        native::directory_id_at(path).map(Self)
+    }
+
     /// Reads the filesystem identity of an open file or directory handle.
     pub fn of(file: &fs::File) -> io::Result<Self> {
         Ok(Self(native::directory_id(file)?))
@@ -271,6 +284,41 @@ mod tests {
     use crate::vfs::{sync_directory_handle, sync_file_path};
 
     #[test]
+    fn open_directory_contains_missing_descendants_only_under_its_real_ancestor() {
+        let tmp = tempfile::tempdir().unwrap();
+        let root = SafeDir::open_root(tmp.path()).unwrap();
+        let child = root.ensure_dir("child").unwrap();
+        assert!(
+            child
+                .contains_directory(&tmp.path().join("child/missing/deep"))
+                .unwrap()
+        );
+        assert!(
+            !child
+                .contains_directory(&tmp.path().join("other/missing"))
+                .unwrap()
+        );
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn existing_unicode_aliases_are_resolved_before_missing_suffixes() {
+        let tmp = tempfile::tempdir().unwrap();
+        let root = tmp.path().join("École");
+        let other = tmp.path().join("école");
+        fs::create_dir(&root).unwrap();
+        fs::create_dir_all(&other).unwrap();
+        let same = SafeDir::open_root(&root)
+            .unwrap()
+            .is_same_directory(&SafeDir::open_root(&other).unwrap())
+            .unwrap();
+        assert_eq!(
+            vfs::strip_prefix_under(&root.join("absent"), &other.join("absent/file")).is_some(),
+            same
+        );
+    }
+
+    #[test]
     fn canonical_paths_compare_components_and_missing_destinations() {
         let tmp = tempfile::tempdir().unwrap();
         let root = CanonicalPath::resolve_existing(tmp.path()).unwrap();
@@ -296,7 +344,9 @@ mod tests {
     fn relative_paths_match_drive_and_unc_prefixes_in_either_spelling() {
         for (ordinary, verbatim) in [
             (r"z:\Assets", r"\\?\Z:\ASSETS"),
-            (r"\\server\Share\Assets", r"\\?\UNC\SERVER\share\ASSETS"),
+            // No network lookup is required for this representation change.
+            // An offline share cannot establish the case policy of its children.
+            (r"\\server\Share\Assets", r"\\?\UNC\server\Share\Assets"),
         ] {
             for (root, target) in [(ordinary, verbatim), (verbatim, ordinary)] {
                 let root = CanonicalPath(root.into());

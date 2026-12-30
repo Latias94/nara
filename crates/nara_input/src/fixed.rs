@@ -110,6 +110,9 @@ impl FixedActionState {
         self.live_snapshot = Weak::new();
         self.state.load_recorded(snapshot);
         self.continuous.clone_from(&snapshot.continuous);
+        if let Some(rows) = &mut self.continuous {
+            sort_actions(rows);
+        }
         self.buffer_discards.clone_from(&snapshot.buffer_discards);
     }
 
@@ -152,45 +155,62 @@ pub type RecordedActionProgress = (InputSeatId, ActionId, ActionContext, f32);
 
 /// A resolved fixed-input snapshot. Scripted headless drivers can construct held values directly.
 #[derive(Debug, Default, Clone, PartialEq)]
-#[cfg_attr(
-    all(feature = "serde", feature = "replay"),
-    derive(serde::Serialize, serde::Deserialize)
-)]
+#[cfg_attr(all(feature = "serde", feature = "replay"), derive(serde::Serialize))]
 pub struct RecordedActions {
-    #[cfg_attr(
-        all(feature = "serde", feature = "replay"),
-        serde(deserialize_with = "crate::replay::bounded::vec::<_, _, MAX_FIXED_HELD_ACTIONS>")
-    )]
     pub(crate) held: Vec<RecordedHeldAction>,
-    #[cfg_attr(
-        all(feature = "serde", feature = "replay"),
-        serde(deserialize_with = "crate::replay::bounded::vec::<_, _, MAX_FIXED_EDGES>")
-    )]
     pub(crate) edges: Vec<ActionEdge>,
-    #[cfg_attr(
-        all(feature = "serde", feature = "replay"),
-        serde(
-            default,
-            deserialize_with = "crate::replay::bounded::vec::<_, _, MAX_FIXED_HELD_ACTIONS>"
-        )
-    )]
     pub(crate) progress: Vec<RecordedActionProgress>,
     // When set, these end-of-tick values exclude relative motion and pulses from `held`.
-    #[cfg_attr(
-        all(feature = "serde", feature = "replay"),
-        serde(default, deserialize_with = "deserialize_continuous")
-    )]
     pub(crate) continuous: Option<Vec<RecordedHeldAction>>,
-    #[cfg_attr(
-        all(feature = "serde", feature = "replay"),
-        serde(
-            default,
-            deserialize_with = "crate::replay::bounded::vec::<_, _, MAX_SEAT_ACTION_MAPS>"
-        )
-    )]
     pub(crate) buffer_discards: Vec<InputSeatId>,
 }
 
+#[cfg(all(feature = "serde", feature = "replay"))]
+impl<'de> serde::Deserialize<'de> for RecordedActions {
+    fn deserialize<D: serde::Deserializer<'de>>(d: D) -> Result<Self, D::Error> {
+        #[derive(serde::Deserialize)]
+        #[serde(rename = "RecordedActions")]
+        struct WireActions {
+            #[serde(
+                deserialize_with = "crate::replay::bounded::vec::<_, _, MAX_FIXED_HELD_ACTIONS>"
+            )]
+            held: Vec<RecordedHeldAction>,
+            #[serde(deserialize_with = "crate::replay::bounded::vec::<_, _, MAX_FIXED_EDGES>")]
+            edges: Vec<ActionEdge>,
+            #[serde(
+                default,
+                deserialize_with = "crate::replay::bounded::vec::<_, _, MAX_FIXED_HELD_ACTIONS>"
+            )]
+            progress: Vec<RecordedActionProgress>,
+            // When set, these end-of-tick values exclude relative motion and pulses from `held`.
+            #[serde(default, deserialize_with = "deserialize_continuous")]
+            continuous: Option<Vec<RecordedHeldAction>>,
+            #[serde(
+                default,
+                deserialize_with = "crate::replay::bounded::vec::<_, _, MAX_SEAT_ACTION_MAPS>"
+            )]
+            buffer_discards: Vec<InputSeatId>,
+        }
+
+        let WireActions {
+            held,
+            edges,
+            progress,
+            continuous,
+            buffer_discards,
+        } = WireActions::deserialize(d)?;
+        let mut snapshot =
+            Self::from_parts(held, edges, progress).map_err(serde::de::Error::custom)?;
+        if let Some(values) = continuous {
+            snapshot = snapshot
+                .with_continuous(values)
+                .map_err(serde::de::Error::custom)?;
+        }
+        snapshot
+            .with_buffer_discards(buffer_discards)
+            .map_err(serde::de::Error::custom)
+    }
+}
 #[cfg(all(feature = "serde", feature = "replay"))]
 fn deserialize_continuous<'de, D: serde::Deserializer<'de>>(
     deserializer: D,
@@ -229,9 +249,21 @@ impl fmt::Display for RecordedActionsError {
 
 impl Error for RecordedActionsError {}
 
+fn sort_actions<T>(rows: &mut [(InputSeatId, ActionId, ActionContext, T)]) {
+    fn key<T>(
+        r: &(InputSeatId, ActionId, ActionContext, T),
+    ) -> crate::actions::RecordedActionKey<&ActionContext, &ActionId> {
+        crate::actions::RecordedActionKey {
+            seat: r.0,
+            context: &r.2,
+            action: &r.1,
+        }
+    }
+    rows.sort_unstable_by(|a, b| key(a).cmp(&key(b)));
+}
+
 impl RecordedActions {
-    /// Constructs a validated snapshot. Held values and progress are keyed by `(seat, action,
-    /// context)`. Edges preserve the caller's order.
+    /// Constructs a validated snapshot. Held values and progress are ordered by seat, context, then action. Edges preserve the caller's order.
     pub fn from_parts(
         held: impl IntoIterator<Item = RecordedHeldAction>,
         edges: impl IntoIterator<Item = ActionEdge>,
@@ -253,12 +285,10 @@ impl RecordedActions {
             edge.value = edge.value.canonicalized();
         }
         snapshot.validate()?;
-        snapshot
-            .held
-            .sort_by(|a, b| (&a.0, &a.1, &a.2).cmp(&(&b.0, &b.1, &b.2)));
-        snapshot
-            .progress
-            .sort_by(|a, b| (&a.0, &a.1, &a.2).cmp(&(&b.0, &b.1, &b.2)));
+        sort_actions(&mut snapshot.held);
+        // Zero is the implicit baseline. Validate duplicate keys before omission.
+        snapshot.progress.retain(|row| row.3 != 0.0);
+        sort_actions(&mut snapshot.progress);
         Ok(snapshot)
     }
 
@@ -280,7 +310,7 @@ impl RecordedActions {
         for (_, _, _, value) in &mut values {
             *value = value.canonicalized();
         }
-        values.sort_by(|a, b| (&a.0, &a.1, &a.2).cmp(&(&b.0, &b.1, &b.2)));
+        sort_actions(&mut values);
         self.continuous = (values != self.held).then_some(values);
         self.validate()?;
         Ok(self)

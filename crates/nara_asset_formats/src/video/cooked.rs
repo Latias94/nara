@@ -106,6 +106,14 @@ impl CookedVideoLayout {
             .checked_sub(1)
             .map(|i| &self.cues[i])
     }
+    /// Latest keyframe of this video track at or before the requested time.
+    pub fn seek_point_for_track(&self, track: u32, target_us: i64) -> Option<&VideoCue> {
+        let n = self.cues.partition_point(|c| c.pts_us <= target_us);
+        self.cues[..n]
+            .iter()
+            .rev()
+            .find(|c| c.track_number == track)
+    }
     pub fn locate_segment(&self, offset: u64) -> Option<&VideoSegment> {
         if offset >= self.logical_webm_len {
             return None;
@@ -354,7 +362,15 @@ impl CookedVideoLayout {
                     .any(|t| t.number == x.track_number && t.codec != 3)
                 || v.cues
                     .last()
-                    .is_some_and(|p| p.pts_us >= x.pts_us || p.cluster_offset > x.cluster_offset)
+                    .is_some_and(|p| p.pts_us > x.pts_us || p.cluster_offset > x.cluster_offset)
+            {
+                return Err(Cue);
+            }
+            if v.cues
+                .iter()
+                .rev()
+                .take_while(|p| p.pts_us == x.pts_us)
+                .any(|p| p.track_number == x.track_number)
             {
                 return Err(Cue);
             }

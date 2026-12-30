@@ -77,6 +77,8 @@ struct ClusterState {
 }
 pub struct WebmDemuxer<R> {
     reader: R,
+    header: PartialHeader,
+    seeking: Option<Cue>,
     limits: DemuxLimits,
     stack: Vec<Element>,
     end: u64,
@@ -87,6 +89,7 @@ pub struct WebmDemuxer<R> {
     scale: u64,
     local: ClusterState,
     cue: PendingCue,
+    scan_pts: Option<i64>,
     expected: Option<Cue>,
     metadata: usize,
     pub tracks: Vec<Track>,
@@ -105,6 +108,8 @@ impl<R: Read + Seek> WebmDemuxer<R> {
         limits.cues = limits.cues.min(65536);
         Ok(Self {
             reader,
+            header: PartialHeader::default(),
+            seeking: None,
             limits,
             end,
             stack: vec![],
@@ -115,6 +120,7 @@ impl<R: Read + Seek> WebmDemuxer<R> {
             scale: 1_000_000,
             local: ClusterState::default(),
             cue: PendingCue::default(),
+            scan_pts: None,
             expected: None,
             metadata: 0,
             tracks: vec![],
@@ -129,21 +135,43 @@ impl<R: Read + Seek> WebmDemuxer<R> {
         &mut self.reader
     }
     pub fn seek(&mut self, target: i64) -> Result<Cue> {
-        let c = *seek_point(&self.cues, target).ok_or(DemuxError::InvalidCue)?;
+        let track = self
+            .tracks
+            .iter()
+            .find(|t| t.kind == 1)
+            .ok_or(DemuxError::InvalidCue)?
+            .number;
+        let c = *self
+            .cues
+            .iter()
+            .rev()
+            .find(|c| c.track == track && c.pts_us <= target)
+            .or_else(|| self.cues.iter().find(|c| c.track == track))
+            .ok_or(DemuxError::InvalidCue)?;
         self.seek_to(c)?;
         Ok(c)
     }
     pub fn seek_to(&mut self, c: Cue) -> Result<()> {
+        if self.seeking != Some(c) {
+            self.header = PartialHeader::default();
+            self.seeking = Some(c);
+        }
         if !self
             .tracks
             .iter()
             .any(|t| t.number == c.track && t.kind == 1)
             || c.cluster_offset < self.base
             || c.cluster_offset >= self.end
-            || header(&mut self.reader, c.cluster_offset, self.end)?.0 != CLUSTER
+            || self
+                .header
+                .header(&mut self.reader, c.cluster_offset, self.end)?
+                .0
+                != CLUSTER
         {
             return Err(DemuxError::InvalidCue);
         }
+        // The following scan consumes this validated header from the cache.
+        self.seeking = None;
         self.local = ClusterState {
             offset: c.cluster_offset,
             ..Default::default()
@@ -154,6 +182,9 @@ impl<R: Read + Seek> WebmDemuxer<R> {
             id: SEG,
             unknown: false,
         }];
+        self.scan_pts = None;
+        self.cue = PendingCue::default();
+        self.metadata = 0;
         self.expected = Some(c);
         Ok(())
     }
@@ -279,17 +310,28 @@ impl<R: Read + Seek> WebmDemuxer<R> {
                     .iter()
                     .find(|t| t.number == c.track)
                     .ok_or(DemuxError::InvalidCue)?;
-                if t.kind == 1
-                    && self
-                        .cues
-                        .binary_search_by_key(&c.pts_us, |x| x.pts_us)
-                        .is_err()
-                {
-                    if self.cues.len() >= self.limits.cues {
-                        return Err(DemuxError::Limit(self.at));
+                if t.kind == 1 {
+                    if self.scan_pts.is_some_and(|last| last > c.pts_us) {
+                        return Err(DemuxError::InvalidCue);
+                    }
+                    self.scan_pts = Some(c.pts_us);
+                    let first = self.cues.partition_point(|x| x.pts_us < c.pts_us);
+                    if let Some(indexed) = self.cues[first..]
+                        .iter()
+                        .take_while(|x| x.pts_us == c.pts_us)
+                        .find(|x| x.track == c.track)
+                    {
+                        return if *indexed == c {
+                            Ok(())
+                        } else {
+                            Err(DemuxError::InvalidCue)
+                        };
                     }
                     if self.cues.last().is_some_and(|x| x.pts_us > c.pts_us) {
                         return Err(DemuxError::InvalidCue);
+                    }
+                    if self.cues.len() >= self.limits.cues {
+                        return Err(DemuxError::Limit(self.at));
                     }
                     self.cues.push(c)
                 }
@@ -309,6 +351,9 @@ impl<R: Read + Seek> WebmDemuxer<R> {
         self.scan(false)
     }
     fn scan(&mut self, header_only: bool) -> Result<DemuxStep> {
+        if self.seeking.take().is_some() {
+            self.header = PartialHeader::default();
+        }
         for _ in 0..4096 {
             if let Some(p) = self.next_packet()? {
                 return Ok(DemuxStep::Packet(p));
@@ -333,7 +378,7 @@ impl<R: Read + Seek> WebmDemuxer<R> {
             }
             let (id, start, end, unknown) = match &self.local.partial {
                 Some(p) => (p.id, p.start, p.end, false),
-                None => header(&mut self.reader, at, bound)?,
+                None => self.header.header(&mut self.reader, at, bound)?,
             };
             if parent == CLUSTER
                 && self.stack.last().unwrap().unknown

@@ -169,7 +169,8 @@ impl CloudSyncLedger {
             .operation
             .as_ref()
             .ok_or(CloudError::InvalidOperation)?;
-        if op.direction != SyncDirection::Upload
+        if self.slot_id.is_empty()
+            || op.direction != SyncDirection::Upload
             || verified_bytes
                 .as_deref()
                 .map(|bytes| blake3::hash(bytes).to_hex().to_string())

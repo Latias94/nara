@@ -22,11 +22,18 @@ pub struct PlatformStats {
     pub stale_callbacks: u64,
     pub backpressure: u64,
 }
+#[derive(PartialEq, Eq)]
+enum FlightKind {
+    Other,
+    CloudGet,
+    CloudPut(String),
+}
 #[derive(Default)]
 pub(crate) struct Queues {
     capacity: usize,
     // Each accepted request owns a future completion slot. Cloud writes additionally own a slot lock.
-    flights: BTreeMap<PlatformRequestId, Option<String>>,
+    flights: BTreeMap<PlatformRequestId, FlightKind>,
+    pub(crate) accounts: BTreeMap<String, std::sync::Arc<crate::lobby::Account>>,
     pub(crate) ingress: PlatformIngress,
     pub(crate) stats: PlatformStats,
 }
@@ -48,6 +55,7 @@ impl Queues {
         }
     }
     fn switch(&mut self, provider: &str) {
+        self.accounts.remove(provider);
         self.ingress.overlays.reset(provider);
         self.ingress.events.retain(|event| {
             !matches!(event, PlatformEvent::JoinRequested(request) if request.provider == provider)
@@ -126,6 +134,13 @@ impl PlatformHost {
     }
     /// Move completions only into empty ECS capacity. Overlay state is always projected.
     pub fn stage_ingress(&mut self, into: &mut PlatformIngress) {
+        for (provider, adapter) in &self.adapters {
+            if self.snapshot.get(provider).account_generation != adapter.account_generation() {
+                self.queues.switch(provider);
+            }
+        }
+        self.queues.ingress.prune_invites();
+        into.prune_invites();
         into.overlays.clone_from(&self.queues.ingress.overlays);
         let count = self
             .queues
@@ -143,22 +158,30 @@ impl PlatformHost {
                 break;
             }
             let (id, command) = commands.pending.pop_front().expect("bounded by depth");
-            let slot = match &command {
-                PlatformCommand::Cloud(CloudRequest::Put { slot, .. }) => Some(slot.clone()),
-                PlatformCommand::Cloud(CloudRequest::Get { .. }) => Some(String::new()),
-                _ => None,
+            let kind = match &command {
+                PlatformCommand::Cloud(CloudRequest::Put { slot, .. }) => {
+                    FlightKind::CloudPut(slot.clone())
+                }
+                PlatformCommand::Cloud(CloudRequest::Get { .. }) => FlightKind::CloudGet,
+                _ => FlightKind::Other,
             };
-            if let Some(s) = &slot
-                && (self.queues.flights.values().flatten().count() >= 4
-                    || (!s.is_empty()
+            if kind != FlightKind::Other
+                && (self
+                    .queues
+                    .flights
+                    .values()
+                    .filter(|k| **k != FlightKind::Other)
+                    .count()
+                    >= 4
+                    || matches!(kind, FlightKind::CloudPut(_))
                         && self.queues.flights.iter().any(|(other, flight)| {
-                            other.provider_id == id.provider_id && flight == &slot
-                        })))
+                            other.provider_id == id.provider_id && flight == &kind
+                        }))
             {
                 commands.pending.push_back((id, command));
                 continue;
             }
-            self.queues.flights.insert(id.clone(), slot);
+            self.queues.flights.insert(id.clone(), kind);
             dispatched += 1;
             let result = match self.adapters.get_mut(&id.provider_id) {
                 None => Err(PlatformError::Capability(CapabilityStatus::Unavailable)),
@@ -198,6 +221,13 @@ impl PlatformHost {
             if self.snapshot.get(p).account_generation != generation {
                 self.queues.switch(p)
             }
+            self.queues.accounts.entry(p.clone()).or_insert_with(|| {
+                std::sync::Arc::new(crate::lobby::Account {
+                    provider: p.clone(),
+                    generation,
+                    clock: a.account_clock(),
+                })
+            });
             let mut sink = PlatformEventSink {
                 provider: p,
                 generation,

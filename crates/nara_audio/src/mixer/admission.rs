@@ -205,6 +205,7 @@ impl VoiceAdmissionPool {
         bus: usize,
         c: VoiceConfig,
         d: &mut Decision,
+        lease: Option<&Arc<()>>,
     ) -> Result<(Vec<usize>, bool), Reason> {
         self.slots
             .retain(|s| s.status.active() || (s.stream && s.status.decoder_resident()));
@@ -216,7 +217,12 @@ impl VoiceAdmissionPool {
         if c.clock_mode.is_some() && self.starts + cost > l.automated_starts {
             return Err(Reason::GlobalPhysicalLimit);
         }
-        if c.stream && total.streaming >= l.streams {
+        let reserved = lease.is_some_and(|lease| {
+            self.prefetch
+                .iter()
+                .any(|p| p.ptr_eq(&Arc::downgrade(lease)))
+        });
+        if c.stream && !reserved && total.streaming >= l.streams {
             return Err(Reason::DecoderLimit);
         }
         let protected = match bus {
@@ -321,6 +327,9 @@ impl VoiceAdmissionPool {
         }
         Ok((victims, protected))
     }
+    pub(super) fn transfer_decoder(&mut self, lease: &Arc<()>) {
+        self.prefetch.retain(|p| !p.ptr_eq(&Arc::downgrade(lease)));
+    }
     pub(super) fn commit(
         &mut self,
         mut d: Decision,
@@ -378,10 +387,14 @@ impl AudioMixer {
             .unwrap_or_default()
     }
     pub(crate) fn reserve_music_decoder(&self) -> Result<Arc<()>, AudioError> {
+        self.reserve_stream_decoder(&AudioBusId::BGM)
+    }
+    pub(crate) fn reserve_stream_decoder(&self, bus: &AudioBusId) -> Result<Arc<()>, AudioError> {
+        self.pump.reap();
         let mut pool = self.admission()?;
         pool.prefetch.retain(|p| p.strong_count() > 0);
         if pool.totals().streaming >= pool.limits.streams {
-            return Err(AudioError::SoundCapacity(AudioBusId::BGM));
+            return Err(AudioError::SoundCapacity(bus.clone()));
         }
         let lease = Arc::new(());
         pool.prefetch.push(Arc::downgrade(&lease));

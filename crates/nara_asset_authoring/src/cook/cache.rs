@@ -141,7 +141,7 @@ impl RenameEvidence {
 
 mod bundle;
 mod disk;
-mod gc;
+pub(super) mod gc;
 mod manifest;
 
 pub use gc::{DEFAULT_MAX_CACHE_BYTES, ImportCacheGcPolicy, ImportCacheGcReport, prune_shared_ddc};

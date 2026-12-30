@@ -7,6 +7,7 @@ pub enum StreamError {
     Container(DemuxError),
     Playback(VideoError),
     MissingTrack,
+    NonSeekable { track: u32 },
 }
 #[derive(Debug, PartialEq, Eq)]
 pub enum StreamStep {
@@ -22,6 +23,7 @@ pub struct VideoStream {
     asset: VideoAsset,
     reader: WebmDemuxer<VideoReader>,
     generation: Option<StreamGeneration>,
+    initialized: bool,
     pending: Option<EncodedVideoPacket>,
     lookahead: Option<Packet>,
     track: u32,
@@ -42,6 +44,7 @@ impl VideoStream {
             asset,
             reader,
             generation: None,
+            initialized: false,
             pending: None,
             lookahead: None,
             track,
@@ -78,29 +81,39 @@ impl VideoStream {
             self.pending = None;
             self.lookahead = None;
             self.ended = false;
+            if self.generation.is_some() {
+                self.reader = WebmDemuxer::new(self.asset.reader(), Default::default())
+                    .map_err(StreamError::Container)?;
+            }
+            self.generation = Some(generation);
+            self.initialized = false;
+        }
+        if !self.initialized {
             if !self.reader.read_header().map_err(StreamError::Container)? {
                 return Ok(StreamStep::Progress);
             }
             let target = player.preroll_target().unwrap_or_default();
             let index = &self.asset.layout;
-            let cue = index
-                .seek_point(target.0)
-                .or_else(|| index.cues.first())
-                .ok_or(StreamError::MissingTrack)?;
-            self.reader
-                .seek_to(Cue {
-                    track: self.track,
-                    cluster_offset: cue.cluster_offset,
-                    pts_us: cue.pts_us,
-                })
-                .map_err(StreamError::Container)?;
-            self.generation = Some(generation);
+            if let Some(cue) = index.seek_point_for_track(self.track, target.0) {
+                self.reader
+                    .seek_to(Cue {
+                        track: cue.track_number,
+                        cluster_offset: cue.cluster_offset,
+                        pts_us: cue.pts_us,
+                    })
+                    .map_err(StreamError::Container)?;
+            } else if target.0 != 0 && !index.cues.iter().any(|c| c.track_number == self.track) {
+                return Err(StreamError::NonSeekable { track: self.track });
+            }
+            self.initialized = true;
         }
         if self.ended {
             return Ok(StreamStep::End);
         }
         for _ in 0..8 {
-            if player.packet_room().0 == 0 {
+            // Probe for EOS even when the last accepted packet fills the input
+            // window. A decoder may need flush before it can return any credit.
+            if player.packet_room().0 == 0 && (self.pending.is_some() || self.lookahead.is_some()) {
                 return Ok(StreamStep::Backpressure);
             }
             let packet = if let Some(p) = self.pending.take() {

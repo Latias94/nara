@@ -79,8 +79,11 @@ pub fn load_image(
             .map_err(AddAssetError::from)?;
         if let Some(handle) = server.get_handle::<ImageAsset>(id)
             && let Some(images) = world.get_resource::<Assets<ImageAsset>>()
-            && world.resource::<AssetStates>().published_slot_revision(id)
-                == Some(&images.slot_revision(handle))
+            && world
+                .resource::<AssetStates>()
+                .state(id)
+                .and_then(|state| state.published_value(Some(images.slot_revision(handle))))
+                .is_some()
         {
             return Ok(handle);
         }

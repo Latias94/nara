@@ -53,10 +53,11 @@ pub(crate) struct GraphRenderer {
 impl GraphRenderer {
     pub(crate) fn begin(&mut self, buses: &mut [Node], master: &mut Vec<Box<dyn Effect>>) {
         let Some(rx) = &mut self.receiver else { return };
-        if self
-            .previous
-            .as_ref()
-            .is_some_and(|p| p.format != p.budget.format())
+        if rx.can_retire()
+            && self
+                .previous
+                .as_ref()
+                .is_some_and(|p| p.format != p.budget.format())
         {
             rx.retire(self.previous.take().unwrap());
         }
@@ -132,10 +133,7 @@ impl GraphRenderer {
                 .compare_exchange(RELEASE, RELEASING, Ordering::AcqRel, Ordering::Acquire)
                 .is_ok()
         {
-            let active = self.active.take().unwrap();
-            let ack = active.exchange.clone();
-            rx.retire(active);
-            ack.store(RELEASED, Ordering::Release);
+            rx.retire(self.active.take().unwrap());
         }
     }
     pub(crate) fn dry_retired(&self) -> bool {
@@ -214,6 +212,13 @@ impl GraphRenderer {
                     .retire(self.previous.take().unwrap());
             }
         }
+    }
+}
+// All returns, including stale and superseded handoffs, are destroyed on
+// control by reap_dsp before sync_graph polls a pending transaction.
+impl Drop for ActiveGraph {
+    fn drop(&mut self) {
+        self.exchange.store(RELEASED, Ordering::Release);
     }
 }
 impl ActiveGraph {

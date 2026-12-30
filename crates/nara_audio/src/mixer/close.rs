@@ -135,11 +135,23 @@ fn enqueue_late(control: RenderControl, service: impl FnOnce() -> bool) {
     }
 }
 
+/// Owned by the World, independently of replaceable mixer resources.
+#[derive(Default, nara_ecs::Resource)]
+pub(crate) struct OutputGenerations(Vec<crate::stream::PcmPump>);
+impl OutputGenerations {
+    pub(crate) fn track(&mut self, current: &crate::stream::PcmPump) {
+        self.0
+            .retain(|p| p.same_output(current) || p.workers_pending());
+        if !self.0.iter().any(|p| p.same_output(current)) {
+            self.0.push(current.clone());
+        }
+    }
+}
 #[derive(Default)]
 pub(crate) struct AudioClose {
     output: Option<RenderControl>,
     pool: Option<SharedPool>,
-    pump: Option<crate::stream::PcmPump>,
+    generations: OutputGenerations,
 }
 impl Drop for AudioClose {
     fn drop(&mut self) {
@@ -157,13 +169,28 @@ impl RuntimeCloseParticipant for AudioClose {
         ctx: &mut RuntimeCloseContext<'_>,
     ) -> Result<RuntimeCloseProgress, RuntimeCloseParticipantError> {
         retry_late_reclaim(true);
-        if let Some(mut mixer) = ctx.with_world_mut(|world| world.remove_resource::<AudioMixer>()) {
-            // The director owns the control-side prefetch decoders. Native
-            // stream workers instead retire through their renderer leases.
-            ctx.with_world_mut(|world| world.remove_resource::<crate::MusicDirector>());
+        self.generations = ctx
+            .with_world_mut(|world| world.remove_resource::<OutputGenerations>())
+            .unwrap_or_default();
+        let mixer = ctx.with_world_mut(|world| world.remove_resource::<AudioMixer>());
+        if let Some(current) = &mixer {
+            self.generations.track(&current.pump);
+        }
+        for pump in &self.generations.0 {
+            pump.begin_close();
+        }
+        ctx.with_world_mut(|world| {
+            use nara_ecs::bevy_ecs::query::Allow;
+            world.remove_resource::<crate::MusicDirector>();
+            let mut query = world
+                .query_filtered::<&mut crate::AudioStreamPlayback, Allow<nara_ecs::Disabled>>();
+            for mut playback in query.iter_mut(world) {
+                playback.cancel_open();
+            }
+        });
+        if let Some(mut mixer) = mixer {
             self.output = Some(mixer.render.0.clone());
             self.pool = Some(mixer.pool.clone());
-            self.pump = Some(mixer.pump.clone());
             mixer.render.1 = false;
             drop(mixer);
         }
@@ -185,15 +212,12 @@ impl RuntimeCloseParticipant for AudioClose {
         // Dropping the final control endpoint releases queued and active sounds,
         // signalling native decoder workers before polling their weak leases.
         self.output = None;
-        #[cfg(not(target_arch = "wasm32"))]
-        if self
-            .pump
-            .as_ref()
-            .is_some_and(crate::stream::PcmPump::workers_pending)
-        {
+        self.generations
+            .0
+            .retain(crate::stream::PcmPump::workers_pending);
+        if !self.generations.0.is_empty() {
             return Ok(Pending);
         }
-        self.pump = None;
         if let Some(pool) = &self.pool {
             match pool.try_lock() {
                 Ok(p) if p.decoders_pending() => return Ok(Pending),
@@ -258,6 +282,27 @@ mod tests {
         }
     }
     #[test]
+    fn preopen_lease_blocks_close_and_seals_output() {
+        let mut app = App::new();
+        app.add_plugin(AudioPlugin::mock()).unwrap();
+        let pump = app.world().resource::<AudioMixer>().pump.clone();
+        let lease = pump.task_lease().unwrap();
+        let runtime =
+            RuntimeInstance::start_with_close_policy(app, RuntimeClosePolicy::new(Duration::ZERO))
+                .unwrap();
+        let mut close = runtime.finish().unwrap_err();
+        assert!(pump.task_lease().is_err());
+        assert_eq!(
+            close.drive_retirement(),
+            RuntimeCandidateRetirementState::RetirementIncomplete
+        );
+        drop(lease);
+        assert_eq!(
+            close.drive_retirement(),
+            RuntimeCandidateRetirementState::Retired
+        );
+    }
+    #[test]
     fn close_waits_for_decoder_lease_after_renderer_exit() {
         let mut app = App::new();
         app.add_plugin(AudioPlugin::mock()).unwrap();
@@ -266,7 +311,7 @@ mod tests {
         let voice = mixer
             .sound_bus(&crate::AudioBusId::BGM)
             .unwrap()
-            .play_stream(clip.0, 1.)
+            .play_ecs_stream(clip.0, crate::AudioClockMode::Gameplay, 0, 1., None)
             .unwrap();
         let decoder = Arc::new(());
         voice.track_decoder(Arc::downgrade(&decoder));

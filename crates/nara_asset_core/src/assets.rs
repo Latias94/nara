@@ -26,7 +26,7 @@ pub struct Handle<T> {
 
 /// Allocates a typed identity without registering it with an asset server.
 pub fn allocate_anonymous_handle<T>() -> Result<Handle<T>, AssetError> {
-    AssetHandleId::allocate().map(Handle::new)
+    AssetHandleId::allocate_anonymous().map(Handle::new)
 }
 
 impl<T> Handle<T> {
@@ -382,6 +382,17 @@ impl<T: Asset> Assets<T> {
             self.identity,
             self.values.get(&handle.id()).map(|slot| &slot.revision),
         ))
+    }
+
+    /// Returns the latest revision at an existing slot by untyped handle identity.
+    #[must_use]
+    pub fn slot_revision_by_id(&self, id: AssetHandleId) -> Option<AssetSlotRevision> {
+        self.values.get(&id).map(|slot| {
+            AssetSlotRevision(RevisionIdentity::capture(
+                self.identity,
+                Some(&slot.revision),
+            ))
+        })
     }
 
     pub fn iter(&self) -> impl ExactSizeIterator<Item = (Handle<T>, &T)> {

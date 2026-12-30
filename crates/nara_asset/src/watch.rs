@@ -78,7 +78,9 @@ fn refresh_images(
         .filter_map(|(handle, image)| {
             let path = server.path(handle.id())?;
             let state = states.state(handle.id())?;
-            (states.published_slot_revision(handle.id()) == Some(&images.slot_revision(handle)))
+            state
+                .published_value(Some(images.slot_revision(handle)))
+                .is_some()
                 .then_some((
                     handle,
                     path,

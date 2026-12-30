@@ -32,9 +32,15 @@ pub fn resolve_slot<'a, 'state, T: Asset>(
         }
     };
     let status = handle.and_then(|handle| publication(handle.id()));
-    let value = handle
-        .filter(|_| status.is_none_or(|state| state.usable_version_for::<T>().is_some()))
-        .and_then(|handle| assets?.get(handle));
+    let value = handle.and_then(|handle| {
+        let assets = assets?;
+        let published = status.is_none_or(|state| {
+            state
+                .published_value_for::<T>(Some(assets.slot_revision(handle)))
+                .is_some()
+        });
+        published.then(|| assets.get(handle)).flatten()
+    });
     let state = match (status.map(|state| state.load_state()), value.is_some()) {
         (
             Some(LoadState::Failed { .. } | LoadState::Loading | LoadState::NotResident { .. }),

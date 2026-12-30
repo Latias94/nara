@@ -6,7 +6,7 @@ use nara_ecs::{Res, ResMut, Resource};
 
 use super::{
     PreparedImageResource, PreparedImageSnapshot, PreparedImages, image_content_hash,
-    image_resource_key, resident_image_version,
+    image_resource_key, resident_image_version, resident_image_version_by_id,
 };
 use crate::image::ImageAsset;
 
@@ -52,10 +52,7 @@ pub fn prepare_images(
         .keys()
         .filter(|key| key.kind() == RenderResourceKind::IMAGE_2D)
         .filter(|key| {
-            !images.contains_id(key.asset_handle_id())
-                || states
-                    .state(key.asset_handle_id())
-                    .is_some_and(|state| state.usable_version().is_none())
+            resident_image_version_by_id(&states, &images, key.asset_handle_id()).is_none()
         })
         .collect::<Vec<_>>();
     for key in removed_keys {
@@ -65,7 +62,7 @@ pub fn prepare_images(
     }
 
     for (handle, image) in images.iter() {
-        let Some(version) = resident_image_version(&states, handle) else {
+        let Some(version) = resident_image_version(&states, &images, handle) else {
             stats.skipped_unavailable += 1;
             continue;
         };

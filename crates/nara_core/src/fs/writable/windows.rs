@@ -107,7 +107,23 @@ pub(in crate::fs) fn remove_cache_entry(
     Ok(true)
 }
 
-pub(in crate::fs) fn remove_staging(_parent: &File, file: &File, _name: &str) -> io::Result<()> {
+pub(in crate::fs) fn verify_staging(parent: &File, file: &File, name: &str) -> io::Result<()> {
+    let named = open_child_with(
+        parent,
+        name,
+        FILE_READ_ATTRIBUTES | SYNCHRONIZE,
+        file.metadata()?.is_dir(),
+        FILE_OPEN,
+        SHARING,
+    )?;
+    if !crate::fs::same_file(&named, file)? {
+        return Err(crate::fs::link_error());
+    }
+    Ok(())
+}
+
+pub(in crate::fs) fn remove_staging(parent: &File, file: &File, name: &str) -> io::Result<()> {
+    verify_staging(parent, file, name)?;
     let info = FILE_DISPOSITION_INFO_EX {
         Flags: FILE_DISPOSITION_FLAG_DELETE | FILE_DISPOSITION_FLAG_POSIX_SEMANTICS,
     };
@@ -129,10 +145,11 @@ pub(in crate::fs) fn remove_staging(_parent: &File, file: &File, _name: &str) ->
 pub(in crate::fs) fn publish_staging(
     parent: &File,
     file: &File,
-    _staging: &str,
+    staging: &str,
     name: &str,
     replace: bool,
 ) -> io::Result<()> {
+    verify_staging(parent, file, staging)?;
     #[repr(C)]
     struct Rename {
         flags: u32,
@@ -186,4 +203,36 @@ pub(in crate::fs) fn single_link(file: &File) -> io::Result<bool> {
         return Err(io::Error::last_os_error());
     }
     Ok(info.nNumberOfLinks == 1)
+}
+
+// Reserve the name through the last close. Use delete-pending without POSIX
+// unlink so no successor can enter early, even on process termination.
+#[cfg(feature = "journal-fs")]
+pub(in crate::fs) fn journal_lock(parent: &File, name: &str) -> io::Result<File> {
+    use windows_sys::Win32::Storage::FileSystem::{FILE_DISPOSITION_INFO, FileDispositionInfo};
+    let lock = open_child_with(
+        parent,
+        name,
+        DELETE | FILE_GENERIC_READ,
+        false,
+        FILE_OPEN_IF,
+        0,
+    )?;
+    if !single_link(&lock)? || lock.metadata()?.len() != 0 {
+        return Err(crate::fs::link_error());
+    }
+    let info = FILE_DISPOSITION_INFO { DeleteFile: 1 };
+    // SAFETY: The exclusive file and correctly sized disposition remain live for the call.
+    if unsafe {
+        SetFileInformationByHandle(
+            lock.as_raw_handle(),
+            FileDispositionInfo,
+            (&raw const info).cast(),
+            size_of::<FILE_DISPOSITION_INFO>() as u32,
+        )
+    } == 0
+    {
+        return Err(io::Error::last_os_error());
+    }
+    Ok(lock)
 }

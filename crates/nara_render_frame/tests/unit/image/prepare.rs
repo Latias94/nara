@@ -55,8 +55,17 @@ fn code_first_prepared_capture_binds_the_actual_slot_without_a_managed_catalog()
     );
 
     images.insert(handle, image(vec![0, 255, 0, 255]));
+    assert!(PreparedImageSnapshot::capture(handle, &images, &states).is_none());
+    images
+        .commit_loaded(
+            handle,
+            image(vec![0, 255, 0, 255]),
+            &mut states,
+            &mut events,
+        )
+        .unwrap();
     let second = PreparedImageSnapshot::capture(handle, &images, &states).unwrap();
-    assert_eq!(
+    assert_ne!(
         first.identity().asset_version(),
         second.identity().asset_version()
     );
@@ -189,4 +198,73 @@ fn unpublished_loading_and_failed_images_stay_unprepared() {
         LoadState::Failed { .. }
     ));
     assert_unprepared(world);
+}
+
+#[cfg(all(
+    feature = "image-runtime",
+    feature = "render-prepare",
+    not(target_family = "wasm")
+))]
+#[test]
+fn prepare_images_evicts_published_image_after_direct_mutation() {
+    use crate::image::ImagePreparePlugin;
+    use nara_app::App;
+
+    let mut app = App::new();
+    app.add_plugins(ImagePreparePlugin).unwrap();
+    let handle = nara_asset::allocate_anonymous_handle::<ImageAsset>().unwrap();
+    let pixel = |rgba: [u8; 4]| {
+        ImageAsset::new(
+            ImageExtent::new(1, 1),
+            ImageFormat::Rgba8,
+            ImageColorSpace::Srgb,
+            rgba.to_vec(),
+        )
+        .unwrap()
+    };
+    {
+        let world = app.world_mut().unwrap();
+        let mut events = AssetEvents::new();
+        world.resource_scope(|world, mut states: nara_ecs::Mut<AssetStates>| {
+            world
+                .resource_mut::<Assets<ImageAsset>>()
+                .commit_loaded(handle, pixel([10, 20, 30, 255]), &mut states, &mut events)
+                .unwrap();
+        });
+    }
+    app.update_with_delta(std::time::Duration::ZERO).unwrap();
+    assert_eq!(
+        app.world()
+            .resource::<PreparedImages>()
+            .get(image_resource_key(handle))
+            .unwrap()
+            .resource()
+            .pixels(),
+        &[10, 20, 30, 255]
+    );
+
+    // Direct slot mutation without republishing invalidates the prepared snapshot.
+    app.world_mut()
+        .unwrap()
+        .resource_mut::<Assets<ImageAsset>>()
+        .insert(handle, pixel([90, 80, 70, 255]));
+    app.update_with_delta(std::time::Duration::ZERO).unwrap();
+    assert!(
+        app.world()
+            .resource::<PreparedImages>()
+            .get(image_resource_key(handle))
+            .is_none()
+    );
+    assert_eq!(
+        app.world()
+            .resource::<crate::image::ImagePrepareStats>()
+            .removed,
+        1
+    );
+    assert_eq!(
+        app.world()
+            .resource::<crate::image::ImagePrepareStats>()
+            .skipped_unavailable,
+        1
+    );
 }

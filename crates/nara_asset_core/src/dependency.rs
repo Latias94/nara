@@ -205,28 +205,39 @@ pub(crate) type LeaseCounts = RwLock<BTreeMap<AssetProductRef, usize>>;
 #[derive(Debug, Default, Clone)]
 pub struct AssetLeaseRegistry(pub(crate) Arc<LeaseCounts>);
 
+/// Holds the participating registries read-locked until resident removal is complete.
+/// Release this guard before dropping retired values or acquiring any leases.
+pub struct AssetLeaseReadGuard<'a>(
+    Vec<std::sync::RwLockReadGuard<'a, BTreeMap<AssetProductRef, usize>>>,
+);
+
+impl AssetLeaseReadGuard<'_> {
+    pub fn products(&self) -> impl Iterator<Item = AssetProductRef> + '_ {
+        self.0.iter().flat_map(|pins| pins.keys().copied())
+    }
+}
+
 impl AssetLeaseRegistry {
-    /// Hold all distinct mount pins stable through an eviction decision.
-    pub fn with_pins<R>(
-        mut mounts: Vec<Arc<Self>>,
-        apply: impl FnOnce(&dyn Fn(AssetProductRef) -> bool) -> R,
-    ) -> R {
-        mounts.sort_unstable_by_key(|mount| Arc::as_ptr(&mount.0));
-        mounts.dedup_by(|a, b| Arc::ptr_eq(&a.0, &b.0));
-        let counts: Vec<_> = mounts
-            .iter()
-            .map(|registry| {
-                registry
-                    .0
-                    .read()
-                    .unwrap_or_else(std::sync::PoisonError::into_inner)
-            })
-            .collect();
-        apply(&|reference| {
+    /// Acquire after the storage mutex, in allocation order across all mounts.
+    pub fn read_for_eviction(mounts: &[Arc<Self>]) -> AssetLeaseReadGuard<'_> {
+        let mut counts: Vec<_> = mounts.iter().map(|mount| &mount.0).collect();
+        counts.sort_unstable_by_key(|pins| Arc::as_ptr(pins));
+        counts.dedup_by(|a, b| Arc::ptr_eq(a, b));
+        AssetLeaseReadGuard(
             counts
-                .iter()
-                .any(|registry| registry.contains_key(&reference))
-        })
+                .into_iter()
+                .map(|pins| {
+                    pins.read()
+                        .unwrap_or_else(std::sync::PoisonError::into_inner)
+                })
+                .collect(),
+        )
+    }
+
+    /// A point-in-time snapshot for reporting only.
+    #[must_use]
+    pub fn pinned_products(mounts: Vec<Arc<Self>>) -> BTreeSet<AssetProductRef> {
+        Self::read_for_eviction(&mounts).products().collect()
     }
 
     #[must_use]
@@ -332,9 +343,19 @@ impl AssetLeaseRegistry {
     }
 
     #[cfg(feature = "runtime")]
-    pub fn if_unleased<T>(&self, target: AssetProductRef, evict: impl FnOnce() -> T) -> Option<T> {
+    pub fn take_unleased<T: crate::Asset>(
+        &self,
+        target: AssetProductRef,
+        store: &mut crate::Assets<T>,
+        handle: crate::Handle<T>,
+    ) -> Option<T> {
         let counts = self.0.read().unwrap_or_else(PoisonError::into_inner);
-        (!counts.contains_key(&target)).then(evict)
+        if counts.contains_key(&target) {
+            return None;
+        }
+        // Move the slot out atomically. Destructors, state events and graph
+        // updates run only after this guard has been released.
+        store.remove(handle)
     }
 
     fn pin(&self, products: Arc<[AssetProductRef]>) -> AssetLease {

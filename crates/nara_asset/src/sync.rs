@@ -125,10 +125,9 @@ impl PublishedProduct {
             .and_then(|server| server.product_handle_id(self.reference))
             == Some(self.handle)
             && world.get_resource::<AssetStates>().is_some_and(|states| {
-                states.version(self.handle) == Some(self.version)
+                states.published_version_in(world, self.handle) == Some(self.version)
                     && states.published_slot_revision(self.handle).copied() == self.slot
             })
-            && crate::runtime_asset_slot_revision(world, self.handle) == self.slot
     }
 }
 
@@ -650,11 +649,11 @@ impl ReloadSyncCoordinator {
         for (reference, previous) in products {
             let handle = world.resource::<AssetServer>().product_handle_id(reference);
             let state = handle.and_then(|handle| states.state(handle));
-            let version = state.and_then(|s| s.usable_version());
+            let version = handle.and_then(|id| states.published_version_in(world, id));
             let detail = error
                 .clone()
                 .or_else(|| match state.map(|s| s.load_state()) {
-                    Some(LoadState::Loaded) => None,
+                    Some(LoadState::Loaded) if version.is_some() => None,
                     Some(LoadState::Failed { message }) => Some(message.clone()),
                     _ => Some("Product no longer resident".into()),
                 });

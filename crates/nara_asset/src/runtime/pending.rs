@@ -120,7 +120,12 @@ impl AssetServer {
         if let Some(handle) = self.get_product_handle(reference) {
             let id = handle.id();
             let state = states.and_then(|states| states.state(id));
-            let lost_value = assets.is_some_and(|assets| assets.get(handle).is_none());
+            let actual = assets
+                .filter(|store| store.contains(handle))
+                .map(|store| store.slot_revision(handle));
+            let lost_value = state
+                .and_then(|state| state.published_value(actual))
+                .is_none();
             let published = state.is_some_and(|state| state.usable_version().is_some());
             retry_failed |= lost_value && published;
             if self.runtime.requests.get(&id).is_some_and(|request| {
@@ -138,7 +143,7 @@ impl AssetServer {
                 }
                 Some(LoadState::Loaded) => !lost_value,
                 Some(LoadState::Removed) => false,
-                None => assets.is_some_and(|assets| assets.get(handle).is_some()),
+                None => false,
             };
             if settled {
                 return Ok(handle);
@@ -364,7 +369,7 @@ pub(super) fn load_sync<T>(
     }
     #[cfg(all(feature = "tasks", not(target_arch = "wasm32")))]
     let task = take_current(world, handle).filter(|_| !refresh);
-    let resident = loader.0.slot_revision(world, handle).is_some();
+    let resident = super::is_runtime_asset_resident(world, handle);
     world
         .resource_mut::<AssetStates>()
         .set_loading(handle, resident);
@@ -397,7 +402,9 @@ pub(super) fn already_settled(
         return Ok(false);
     };
     let resident = || {
-        state.usable_version().is_some() && loader.0.slot_revision(world, request.handle).is_some()
+        state
+            .published_value(loader.0.slot_revision(world, request.handle))
+            .is_some()
     };
     match (request.mode, state.load_state()) {
         (RequestMode::RetryInitial, _) => Ok(resident()),

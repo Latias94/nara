@@ -553,11 +553,12 @@ impl ActionState {
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord)]
-struct ActionKey {
-    seat: InputSeatId,
-    context: ActionContext,
-    action: ActionId,
+pub(crate) struct RecordedActionKey<C, A> {
+    pub(crate) seat: InputSeatId,
+    pub(crate) context: C,
+    pub(crate) action: A,
 }
+type ActionKey = RecordedActionKey<ActionContext, ActionId>;
 
 // BTreeMap can compare a borrowed address in the same seat/context/action order as owned keys.
 trait ActionAddress {

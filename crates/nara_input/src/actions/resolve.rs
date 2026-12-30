@@ -295,14 +295,10 @@ impl ActionState {
                     if owner != seat {
                         continue;
                     }
-                    for slot in ordered(
-                        maps,
-                        seat,
-                        map,
-                        map.binding_indices_for_input(source.binding),
-                    ) {
+                    for slot in ordered(maps, seat, map, source.binding, None, false) {
                         let binding = &map.bindings()[slot];
-                        if maps.consumes(seat, &binding.context)
+                        if binding.input == source.binding
+                            && maps.consumes(seat, &binding.context)
                             && token(maps, seat, map, slot).is_some()
                             && !claims.suppresses(maps, seat, source, binding)
                             && chord_held(&self.pressed_controls, binding, seat, source)
@@ -672,7 +668,7 @@ pub(crate) fn resolve_actions(
     {
         pending.discard_paused(&maps);
     }
-    let mut relative = BTreeMap::<(InputSeatId, Control, usize), Vec2>::new();
+    let mut relative = BTreeMap::<(InputSeatId, Control, usize, usize), Vec2>::new();
     let mut cursor = 0;
     let mut slots = Vec::new();
     use crate::trace::Observation;
@@ -724,7 +720,7 @@ pub(crate) fn resolve_actions(
                 CalibratedEdge::Loss(loss) => {
                     state.cancel_virtual(|key, _| crate::virtual_controls::lost(loss, key));
                     state.release(&maps, |seat, control| loss.affects(seat, control));
-                    relative.retain(|&(seat, control, _), _| !loss.affects(seat, control));
+                    relative.retain(|&(seat, control, _, _), _| !loss.affects(seat, control));
                     if let Some(pending) = &mut state.edges.pending {
                         pending.events.retain(|event| !matches!(event, PendingEvent::Relative { key, control, .. } if loss.affects(key.seat, *control)));
                     }
@@ -746,13 +742,7 @@ pub(crate) fn resolve_actions(
                         }
                         _ => continue,
                     };
-                    let paired = maps
-                        .layered(seat)
-                        .then(|| map.binding_indices_for_input(other));
-                    let relative_slots = map
-                        .binding_indices_for_input(control.binding)
-                        .chain(paired.into_iter().flatten());
-                    for slot in ordered(&maps, seat, map, relative_slots) {
+                    for slot in ordered(&maps, seat, map, control.binding, Some(other), false) {
                         if map.bindings()[slot].context.as_str() == crate::NAVIGATION_CONTEXT
                             || token(&maps, seat, map, slot).is_none()
                             || (times.paused
@@ -780,7 +770,9 @@ pub(crate) fn resolve_actions(
                             continue;
                         }
                         slots.push(slot);
-                        *relative.entry((seat, control, slot)).or_default() += delta;
+                        *relative
+                            .entry((seat, control, routing::rank(&maps, seat, map, slot), slot))
+                            .or_default() += delta;
                         if let Some(pending) = &mut state.edges.pending {
                             pending.relative(
                                 ActionKey {
@@ -816,18 +808,7 @@ pub(crate) fn resolve_actions(
         diagnostics.observe(&frame, &maps, cursor, Observation::default());
         cursor += 1;
     }
-    let mut relative: Vec<_> = relative.into_iter().collect();
-    relative.sort_by(|((seat, control, a), _), ((other, source, b), _)| {
-        (seat, control).cmp(&(other, source)).then_with(|| {
-            if !maps.layered(*seat) {
-                return a.cmp(b);
-            }
-            let map = maps.get(*seat).expect("relative bindings have a seat map");
-            maps.order(*seat, &map.bindings()[*a].context)
-                .cmp(&maps.order(*seat, &map.bindings()[*b].context))
-        })
-    });
-    for ((seat, control, slot), delta) in relative {
+    for ((seat, control, _, slot), delta) in relative {
         state.publish_relative(&maps, seat, control, slot, delta, times.frame);
     }
     state.expire_relative(times.frame);

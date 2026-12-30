@@ -99,11 +99,28 @@ impl AssetState {
         }
     }
 
+    /// A publication is usable only while its exact typed slot still exists.
+    #[must_use]
+    pub fn published_value(&self, actual: Option<AssetSlotRevision>) -> Option<AssetVersion> {
+        (self.published_slot? == actual?).then_some(self.version)
+    }
+
     /// Returns the usable version when the publication belongs to this asset type.
     #[must_use]
     pub fn usable_version_for<T: 'static>(&self) -> Option<AssetVersion> {
         (self.asset_type == Some(TypeId::of::<T>()))
             .then(|| self.usable_version())
+            .flatten()
+    }
+
+    /// Returns the published version when the publication belongs to `T` and matches its exact slot.
+    #[must_use]
+    pub fn published_value_for<T: 'static>(
+        &self,
+        actual: Option<AssetSlotRevision>,
+    ) -> Option<AssetVersion> {
+        (self.asset_type == Some(TypeId::of::<T>()))
+            .then(|| self.published_value(actual))
             .flatten()
     }
 
@@ -168,6 +185,8 @@ pub struct AssetStateTable<E> {
     identity: NonZeroU64,
     states: HashMap<AssetHandleId, AssetState>,
     #[cfg(feature = "runtime")]
+    stores: HashMap<TypeId, ReadSlot>,
+    #[cfg(feature = "runtime")]
     source_generation: u64,
     #[cfg(feature = "runtime")]
     failures: HashMap<AssetHandleId, std::sync::Arc<E>>,
@@ -181,6 +200,8 @@ impl<E> Default for AssetStateTable<E> {
             identity: allocate_revision_id(),
             states: HashMap::new(),
             #[cfg(feature = "runtime")]
+            stores: HashMap::new(),
+            #[cfg(feature = "runtime")]
             source_generation: 0,
             #[cfg(feature = "runtime")]
             failures: HashMap::new(),
@@ -190,7 +211,23 @@ impl<E> Default for AssetStateTable<E> {
     }
 }
 
+#[cfg(feature = "runtime")]
+type ReadSlot = fn(&nara_ecs::World, AssetHandleId) -> Option<AssetSlotRevision>;
+
 impl<E> AssetStateTable<E> {
+    /// Includes procedural stores that have no runtime loader.
+    #[cfg(feature = "runtime")]
+    #[must_use]
+    pub fn published_version_in(
+        &self,
+        world: &nara_ecs::World,
+        id: AssetHandleId,
+    ) -> Option<AssetVersion> {
+        let state = self.state(id)?;
+        let read = self.stores.get(&state.asset_type?)?;
+        state.published_value(read(world, id))
+    }
+
     #[cfg(feature = "runtime")]
     pub fn record_load_error(&mut self, id: AssetHandleId, error: E) {
         self.failures.insert(id, std::sync::Arc::new(error));
@@ -362,7 +399,7 @@ impl<E> AssetStateTable<E> {
     pub fn reset_source_outcomes(
         &mut self,
         generation: u64,
-        mut is_resident: impl FnMut(AssetHandleId) -> bool,
+        mut revision: impl FnMut(AssetHandleId) -> Option<AssetSlotRevision>,
     ) -> Vec<AssetHandleId> {
         self.failures.clear();
         self.source_generation = generation;
@@ -374,7 +411,7 @@ impl<E> AssetStateTable<E> {
                 continue;
             }
             if matches!(state.load_state, LoadState::Failed { .. })
-                && (state.published_slot.is_none() || !is_resident(id))
+                && state.published_value(revision(id)).is_none()
             {
                 state.clear_publication();
                 state.set_load_state(LoadState::Removed);
@@ -404,7 +441,17 @@ impl<E> AssetStateTable<E> {
         }
     }
 
-    pub(crate) fn set_loaded<T: 'static>(
+    #[cfg(feature = "runtime")]
+    fn register_store<T: crate::Asset>(&mut self) {
+        self.stores.entry(TypeId::of::<T>()).or_insert(|world, id| {
+            let assets = world.get_resource::<crate::Assets<T>>()?;
+            assets
+                .contains_id(id)
+                .then(|| assets.slot_revision(Handle::new(id)))
+        });
+    }
+
+    pub(crate) fn set_loaded<T: crate::Asset>(
         &mut self,
         handle: Handle<T>,
         version: AssetVersion,
@@ -413,6 +460,8 @@ impl<E> AssetStateTable<E> {
         let id = handle.id();
         #[cfg(feature = "runtime")]
         let removed_at = self.state(id).map_or(0, |state| state.removed_at);
+        #[cfg(feature = "runtime")]
+        self.register_store::<T>();
         #[cfg(feature = "runtime")]
         self.failures.remove(&id);
         self.states.insert(
@@ -432,13 +481,14 @@ impl<E> AssetStateTable<E> {
     }
 
     #[cfg(feature = "runtime")]
-    pub(crate) fn set_modified_in_place<T: 'static>(
+    pub(crate) fn set_modified_in_place<T: crate::Asset>(
         &mut self,
         handle: Handle<T>,
         version: AssetVersion,
         slot: AssetSlotRevision,
     ) {
         let id = handle.id();
+        self.register_store::<T>();
         self.failures.remove(&id);
         if let Some(state) = self.state_mut(id) {
             state.version = version;

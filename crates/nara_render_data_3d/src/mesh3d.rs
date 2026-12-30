@@ -151,13 +151,14 @@ pub fn resolve_image_product(world: &World, reference: AssetProductRef) -> Optio
     let handle = world
         .get_resource::<AssetServer>()?
         .get_product_handle::<ImageAsset>(reference)?;
+    let assets = world.get_resource::<Assets<ImageAsset>>()?;
     if let Some(state) = world
         .get_resource::<AssetStates>()
         .and_then(|states| states.state(handle.id()))
     {
-        state.usable_version()?;
+        state.published_value_for::<ImageAsset>(Some(assets.slot_revision(handle)))?;
     }
-    world.get_resource::<Assets<ImageAsset>>()?.get(handle)
+    assets.get(handle)
 }
 
 /// Background for the camera on the same entity.

@@ -14,7 +14,7 @@ pub enum PlatformResponse {
 #[derive(Clone, Message)]
 pub enum PlatformEvent {
     Completed(PlatformRequestId, Result<PlatformResponse, PlatformError>),
-    JoinRequested(JoinRequest),
+    JoinRequested(StagedJoin),
 }
 #[derive(Default, Clone, Resource)]
 pub struct OverlayStateTable {
@@ -48,7 +48,13 @@ impl PlatformIngress {
         self.events.len()
     }
     pub fn drain(&mut self) -> impl Iterator<Item = PlatformEvent> + '_ {
-        self.events.drain(..)
+        self.events.drain(..).filter(Self::current)
+    }
+    fn current(event: &PlatformEvent) -> bool {
+        !matches!(event,PlatformEvent::JoinRequested(invite) if !invite.is_current())
+    }
+    pub(crate) fn prune_invites(&mut self) {
+        self.events.retain(Self::current);
     }
 }
 /// The sink binds callbacks to one provider. Supply the generation captured at submission.
@@ -131,7 +137,11 @@ impl PlatformEventSink<'_> {
         self.queues
             .ingress
             .events
-            .push_back(PlatformEvent::JoinRequested(request));
+            .push_back(PlatformEvent::JoinRequested(StagedJoin {
+                account_generation: generation,
+                account: std::sync::Arc::downgrade(&self.queues.accounts[self.provider]),
+                request,
+            }));
         Ok(())
     }
 }

@@ -43,15 +43,75 @@ impl AudioPlayback {
         player: &AudioPlayer,
         commands: &mut Commands,
     ) {
-        if std::mem::take(&mut self.finish_pending) {
-            commands.trigger(AudioFinished {
-                entity,
-                clip: player.clip,
-            });
-        }
-        if player.despawn_on_finish {
+        if self.finishes.is_empty() && player.despawn_on_finish {
+            // Stolen voices have no natural completion event.
             commands.entity(entity).try_despawn();
         }
+        for end in self.finishes.drain(..) {
+            if end.generation > self.delivered_through {
+                self.delivered_through = end.generation;
+                commands.trigger(AudioFinished {
+                    entity,
+                    clip: end.clip,
+                });
+            }
+            if end.despawn {
+                // Observers may restart or replace the player before this command runs.
+                commands.queue(move |world: &mut World| {
+                    if world
+                        .get::<AudioPlayer>(entity)
+                        .is_some_and(|p| p.clip == end.clip)
+                        && world.get::<AudioPlayback>(entity).is_some_and(|p| {
+                            p.generation == end.generation
+                                && p.state == PlaybackState::Finished
+                                && !matches!(p.command, Some(PlaybackCommand::Play(_)))
+                        })
+                    {
+                        world.despawn(entity);
+                    }
+                });
+            }
+        }
+    }
+
+    fn finish(
+        &mut self,
+        player: &AudioPlayer,
+        clips: &Assets<AudioClip>,
+        product: Option<nara_asset::AssetProductRef>,
+    ) {
+        if self.finishes.len() == FINISH_WINDOW {
+            self.finishes.pop_front();
+        }
+        // Anonymous peers allocate equivalent clips in the same relative
+        // order. Ignore unrelated allocations and process-global ID offsets.
+        let identity = product.map_or_else(
+            || {
+                let ordinal = clips
+                    .iter()
+                    .filter(|(id, clip)| {
+                        *id < player.clip
+                            && self
+                                .transport
+                                .as_ref()
+                                .is_some_and(|t| t.clip.same_content(clip))
+                    })
+                    .count();
+                FinishedClipId::Anonymous(ordinal as u64)
+            },
+            FinishedClipId::Product,
+        );
+        self.finishes.push_back(PendingFinish {
+            identity,
+            clip: player.clip,
+            generation: self.generation,
+            despawn: player.despawn_on_finish,
+            content: self
+                .transport
+                .as_ref()
+                .map_or(0, |t| t.clip.content_hash_u64()),
+        });
+        self.reset(PlaybackState::Finished);
     }
 
     pub(super) fn prepare(
@@ -119,7 +179,7 @@ impl AudioPlayback {
                     self.reset(PlaybackState::Stopped);
                     return None;
                 }
-                self.reset(PlaybackState::Finished);
+                self.finish(player, clips, tick.product);
                 return Some(PlaybackEnd::Natural);
             }
         }
@@ -139,7 +199,7 @@ impl AudioPlayback {
                     }
                 }
                 if track.advance(tick.delta) {
-                    self.reset(PlaybackState::Finished);
+                    self.finish(player, clips, tick.product);
                     return Some(PlaybackEnd::Natural);
                 }
             }
@@ -153,6 +213,7 @@ impl AudioPlayback {
                 }
                 return None;
             };
+            self.generation = self.generation.wrapping_add(1);
             self.transport = Some(Transport::new(clip, player));
             self.state = PlaybackState::Playing;
         } else {
@@ -263,4 +324,20 @@ fn seek_position(position: Duration, duration: Duration, looping: bool) -> Durat
     } else {
         position.min(duration)
     }
+}
+
+#[test]
+fn simulation_only_finishes_retire_the_oldest_generations() {
+    let clips = Assets::<AudioClip>::default();
+    let player = AudioPlayer::new(nara_asset::allocate_anonymous_handle().unwrap());
+    let mut playback = AudioPlayback::default();
+    for generation in 1..=2 * FINISH_WINDOW {
+        playback.generation = generation as u64;
+        playback.finish(&player, &clips, None);
+    }
+    assert_eq!(playback.finishes.len(), FINISH_WINDOW);
+    assert_eq!(
+        playback.finishes.front().unwrap().generation,
+        FINISH_WINDOW as u64 + 1
+    );
 }

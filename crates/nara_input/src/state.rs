@@ -18,11 +18,19 @@ use crate::{
 /// or serializable; immutable bindings share their actual data owner instead.
 pub struct ActionMap {
     bindings: ActionMapBindings,
+    pub(crate) routing: std::sync::OnceLock<Box<RoutingIndex>>,
     enabled: Box<[Option<Arc<()>>]>,
     pub(crate) revision: Arc<()>,
     pub(crate) generation: crate::BindingRevision,
     pub(crate) flags_revision: crate::BindingRevision,
     _state_owner: Option<Arc<dyn Any + Send + Sync>>,
+}
+
+pub(crate) struct RoutingIndex {
+    pub(crate) owner: crate::BindingRevision,
+    pub(crate) epoch: crate::BindingRevision,
+    pub(crate) slots: Vec<usize>,
+    pub(crate) rank: Vec<usize>,
 }
 
 /// Maximum independently configured action seats in one World.
@@ -34,6 +42,7 @@ pub const MAX_SEAT_ACTION_MAPS: usize = 64;
 /// independent of this policy. The default map occupies [`InputSeatId::PRIMARY`].
 #[derive(Debug, Resource)]
 pub struct ActionMaps {
+    pub(crate) routing_owner: crate::BindingRevision,
     maps: BTreeMap<InputSeatId, ActionMap>,
     stack: InputContextStack,
     pub(crate) navigation: crate::navigation::NavigationBindings,
@@ -53,6 +62,7 @@ impl ActionMaps {
     #[must_use]
     pub fn new(primary: ActionMap) -> Self {
         Self {
+            routing_owner: next_revision(),
             maps: BTreeMap::from([(InputSeatId::PRIMARY, primary)]),
             stack: InputContextStack::default(),
             navigation: Default::default(),
@@ -69,7 +79,11 @@ impl ActionMaps {
 
     #[must_use]
     pub fn get_mut(&mut self, seat: InputSeatId) -> Option<&mut ActionMap> {
-        self.maps.get_mut(&seat)
+        // A mutable reference permits whole-map swaps. End this owner/seat
+        // cache lifetime before the map can escape, just as on a stack edit.
+        let map = self.maps.get_mut(&seat)?;
+        map.routing.take();
+        Some(map)
     }
 
     #[must_use]
@@ -110,14 +124,20 @@ impl ActionMaps {
         }
         // Even reinstalling the same owned map starts a new seat lifetime.
         let mut map = map;
+        map.routing.take();
         map.revision = Arc::new(());
         map.generation = next_revision();
-        Ok(self.maps.insert(seat, map))
+        let mut old = self.maps.insert(seat, map);
+        if let Some(previous) = &mut old {
+            previous.routing.take();
+        }
+        Ok(old)
     }
 
     /// Returns the original owned state. The next input resolution releases its active actions.
     pub fn remove(&mut self, seat: InputSeatId) -> Option<ActionMap> {
-        let removed = self.maps.remove(&seat)?;
+        let mut removed = self.maps.remove(&seat)?;
+        removed.routing.take();
         self.seat_revisions.insert(seat, next_revision());
         Some(removed)
     }
@@ -184,10 +204,14 @@ impl ActionMap {
         builder.build()
     }
 
-    /// Fixed allowance for the live map and its configurable contexts.
+    /// Reserve both permutations at the hard binding limit. Rebinding can
+    /// never outgrow the original seat reservation, even on first lookup.
     #[must_use]
     pub const fn required_state_bytes() -> usize {
-        size_of::<Self>() + (3 * MAX_ACTION_CONTEXTS + 2) * size_of::<usize>()
+        size_of::<Self>()
+            + size_of::<RoutingIndex>()
+            + (3 * MAX_ACTION_CONTEXTS + 2 + 2 * crate::definition::MAX_ACTION_BINDINGS)
+                * size_of::<usize>()
     }
 
     pub fn new(
@@ -208,6 +232,7 @@ impl ActionMap {
             state_limit.get(),
         )?;
         Ok(Self {
+            routing: Default::default(),
             enabled: enabled_contexts(&bindings),
             bindings,
             revision: Arc::new(()),
@@ -252,6 +277,7 @@ impl ActionMap {
                 },
             )
             .collect();
+        self.routing.take();
         self.bindings = bindings;
         self.revision = Arc::new(());
         self.generation = next_revision();
@@ -515,6 +541,11 @@ impl ActionMaps {
             .unwrap_or(self.context_revision)
     }
     fn routing_changed(&mut self, scope: Option<InputSeatId>) {
+        for (&seat, map) in &mut self.maps {
+            if scope.is_none_or(|s| s == seat) {
+                map.routing.take();
+            }
+        }
         let revision = next_revision();
         if let Some(seat) = scope {
             self.seat_revisions.insert(seat, revision);

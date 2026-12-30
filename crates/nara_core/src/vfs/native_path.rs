@@ -415,25 +415,124 @@ fn strip_canonical_base_prefix(
     Ok(None)
 }
 
-pub(crate) fn strip_prefix_under(base: &Path, target: &Path) -> Option<PathBuf> {
-    #[cfg(not(windows))]
+#[cfg(windows)]
+fn ordinal_equal(a: &OsStr, b: &OsStr) -> bool {
+    use std::os::windows::ffi::OsStrExt;
+    #[link(name = "kernel32")]
+    unsafe extern "system" {
+        fn CompareStringOrdinal(
+            a: *const u16,
+            len_a: i32,
+            b: *const u16,
+            len_b: i32,
+            ignore_case: i32,
+        ) -> i32;
+    }
+    let a: Vec<_> = a.encode_wide().collect();
+    let b: Vec<_> = b.encode_wide().collect();
+    let (Ok(m), Ok(n)) = (i32::try_from(a.len()), i32::try_from(b.len())) else {
+        return false;
+    };
+    const CSTR_EQUAL: i32 = 2;
+    // SAFETY: Both live UTF-16 buffers have the explicit lengths passed here.
+    unsafe { CompareStringOrdinal(a.as_ptr(), m, b.as_ptr(), n, 1) == CSTR_EQUAL }
+}
+
+#[cfg(windows)]
+fn same_windows_prefix(left: &Path, right: &Path) -> bool {
+    #[cfg(feature = "native-fs")]
+    let identity = crate::fs::FileIdentity::at;
+    #[cfg(not(feature = "native-fs"))]
+    let identity = |path: &Path| fs::canonicalize(path);
+    match_windows_ancestors(left, right, identity)
+}
+
+#[cfg(windows)]
+fn match_windows_ancestors<I: PartialEq>(
+    left: &Path,
+    right: &Path,
+    identity: impl Fn(&Path) -> io::Result<I>,
+) -> bool {
+    // Walk missing components in lockstep. Never fold two distinct existing
+    // directories together, even when their spellings differ only in case.
+    let mut suffix_case_differs = false;
+    for (a, b) in left.ancestors().zip(right.ancestors()) {
+        match (identity(a), identity(b)) {
+            (Ok(x), Ok(y)) => {
+                #[cfg(feature = "native-fs")]
+                let suffix_matches = !suffix_case_differs
+                    || matches!(crate::fs::FileIdentity::case_sensitive(a), Ok(false));
+                #[cfg(not(feature = "native-fs"))]
+                let suffix_matches = !suffix_case_differs;
+                return x == y && suffix_matches;
+            }
+            // An offline drive or UNC share may have no reachable ancestor.
+            // Retain the portable lexical comparison only for unresolved pairs.
+            (Err(x), Err(y))
+                if x.kind() == io::ErrorKind::NotFound && y.kind() == io::ErrorKind::NotFound => {}
+            _ => return false,
+        }
+        if a.parent().is_none() && b.parent().is_none() {
+            return a.as_os_str().eq_ignore_ascii_case(b.as_os_str());
+        }
+        let (Some(x), Some(y)) = (a.file_name(), b.file_name()) else {
+            return false;
+        };
+        if x != y {
+            if !ordinal_equal(x, y) {
+                return false;
+            }
+            suffix_case_differs = true;
+        }
+    }
+    true
+}
+
+/// Return the relative suffix below a native root, preserving its spelling.
+pub fn strip_prefix_under(base: &Path, target: &Path) -> Option<PathBuf> {
+    #[cfg(not(any(windows, target_os = "macos")))]
     {
         target.strip_prefix(base).ok().map(Path::to_path_buf)
+    }
+    #[cfg(target_os = "macos")]
+    {
+        use std::os::unix::fs::MetadataExt;
+        if let Ok(suffix) = target.strip_prefix(base) {
+            return Some(suffix.to_owned());
+        }
+        let mut parts = target.components();
+        let mut prefix = PathBuf::new();
+        for _ in base.components() {
+            prefix.push(parts.next()?);
+        }
+        // Resolve existing aliases on the actual volume. Missing names must
+        // agree exactly and the returned suffix retains the event spelling.
+        for (a, b) in base.ancestors().zip(prefix.ancestors()) {
+            match (fs::symlink_metadata(a), fs::symlink_metadata(b)) {
+                (Ok(x), Ok(y)) => {
+                    return (x.is_dir() && x.dev() == y.dev() && x.ino() == y.ino())
+                        .then(|| parts.as_path().to_owned());
+                }
+                (Err(x), Err(y))
+                    if x.kind() == io::ErrorKind::NotFound
+                        && y.kind() == io::ErrorKind::NotFound
+                        && a.file_name() == b.file_name() => {}
+                _ => return None,
+            }
+        }
+        None
     }
     #[cfg(windows)]
     {
         let base_norm = strip_verbatim_prefix(base);
         let target_norm = strip_verbatim_prefix(target);
-        let mut base_components = base_norm.components();
         let mut target_components = target_norm.components();
-        for expected in &mut base_components {
-            let actual = target_components.next()?;
-            if !expected
-                .as_os_str()
-                .eq_ignore_ascii_case(actual.as_os_str())
-            {
-                return None;
-            }
+        let mut prefix = PathBuf::new();
+        for _ in base_norm.components() {
+            prefix.push(target_components.next()?);
+        }
+        if base_norm.as_ref() != prefix && !same_windows_prefix(&base_norm, &prefix) {
+            return None;
         }
         Some(target_components.as_path().to_path_buf())
     }
@@ -524,4 +623,35 @@ fn wide_nul_encoding_preserves_os_code_units() {
         encode_wide_nul(value).unwrap(),
         [0x4e16, 0xd83d, 0xde80, 0xd800, 0]
     );
+}
+
+#[cfg(all(test, windows, feature = "native-fs"))]
+#[test]
+fn missing_unicode_suffix_follows_existing_directory_policy() {
+    let temp = tempfile::tempdir().unwrap();
+    let sensitive = crate::fs::FileIdentity::case_sensitive(temp.path()).unwrap();
+    let root = temp.path().join("École");
+    let event = temp.path().join("école/Art");
+    assert_eq!(
+        strip_prefix_under(&root, &event),
+        (!sensitive).then(|| PathBuf::from("Art"))
+    );
+}
+
+#[cfg(all(test, windows))]
+#[test]
+fn inaccessible_suffix_never_inherits_an_ancestor_case_policy() {
+    for kind in [io::ErrorKind::PermissionDenied, io::ErrorKind::Other] {
+        let calls = std::cell::Cell::new(0);
+        let left = Path::new(r"\\server\Share\Assets");
+        let right = Path::new(r"\\SERVER\share\ASSETS");
+        assert!(!match_windows_ancestors(left, right, |_| {
+            calls.set(calls.get() + 1);
+            Err::<(), _>(io::Error::from(kind))
+        }));
+        assert_eq!(calls.get(), 2);
+        assert!(match_windows_ancestors(left, right, |_| Err::<(), _>(
+            io::ErrorKind::NotFound.into()
+        )));
+    }
 }

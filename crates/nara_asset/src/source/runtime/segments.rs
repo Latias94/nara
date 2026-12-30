@@ -128,19 +128,25 @@ impl SegmentedAssetBackend {
         reference: AssetProductRef,
         cancel: &SegmentCancellation,
     ) -> Result<(), AssetLoadError> {
+        self.request_product_pinned(reference, cancel)
+            .await
+            .map(drop)
+    }
+
+    /// Keep a standalone request resident through a later decode. Mounted consumers
+    /// can instead hold the server's product lease across the publication boundary.
+    pub async fn request_product_pinned(
+        &self,
+        reference: AssetProductRef,
+        cancel: &SegmentCancellation,
+    ) -> Result<crate::AssetLease, AssetLoadError> {
+        if cancel.is_cancelled() {
+            return Err(SegmentError::Cancelled.into());
+        }
         let id = self
             .segment_id(reference)
             .ok_or(AssetLoadError::NotFound { reference })?;
-        let seen = SegmentBudgetConfig::dependency_closure(id, |id| {
-            self.manifest()
-                .descriptor(id)
-                .map(|pack| pack.dependencies.as_slice())
-        })
-        .map_err(SegmentError::UnknownSegment)?;
-        for id in seen {
-            self.request_segment(id, cancel).await?;
-        }
-        Ok(())
+        Ok(self.0.request_closure_pinned(id, cancel).await?)
     }
 }
 impl RuntimeAssetBackend for SegmentedAssetBackend {

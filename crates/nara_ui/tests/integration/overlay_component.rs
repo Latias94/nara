@@ -225,9 +225,12 @@ fn cold_overlay_prefetch_cancels_retries_and_projects_pending_bindings() {
     )
     .unwrap();
     let transport = ManualTransport::default();
-    let backend =
-        SegmentedAssetBackend::new(manifest, transport.clone(), SegmentBudgetConfig::default());
-    let create_app = || {
+    let backend = SegmentedAssetBackend::new(
+        manifest.clone(),
+        transport.clone(),
+        SegmentBudgetConfig::default(),
+    );
+    let create_app = |backend: &SegmentedAssetBackend| {
         let mut app = App::new();
         app.add_plugins((AssetPlugin, InputPlugin, UiPlugin))
             .unwrap();
@@ -235,7 +238,7 @@ fn cold_overlay_prefetch_cancels_retries_and_projects_pending_bindings() {
             .unwrap();
         app
     };
-    let mut app = create_app();
+    let mut app = create_app(&backend);
 
     let overlay = UiOverlay::from_asset(asset_id, "Hud");
     let cancelled = app.world_mut().unwrap().spawn(overlay).id();
@@ -248,7 +251,7 @@ fn cold_overlay_prefetch_cancels_retries_and_projects_pending_bindings() {
         Err(SegmentError::Cancelled)
     );
 
-    let mut app = create_app();
+    let mut app = create_app(&backend);
     let world = app.world_mut().unwrap();
     let handle = world
         .resource_mut::<AssetServer>()
@@ -278,10 +281,24 @@ fn cold_overlay_prefetch_cancels_retries_and_projects_pending_bindings() {
         Some(UiOverlayError::Prefetch { reference, source: AssetLoadError::Segment(SegmentError::Transport(message)) })
             if *reference == doc_ref && message == "temporary failure"
     ));
+    assert!(
+        !app.world()
+            .resource::<AssetServer>()
+            .leases()
+            .is_leased(doc_ref),
+        "failed prefetch must release its lease during retry backoff"
+    );
     app.update_with_delta(Duration::from_millis(50)).unwrap();
     assert_eq!(transport.0.lock().unwrap().len(), 2);
     app.update_with_delta(Duration::from_millis(50)).unwrap();
     update_until(&mut app, || transport.0.lock().unwrap().len() == 3);
+    assert!(
+        app.world()
+            .resource::<AssetServer>()
+            .leases()
+            .is_leased(doc_ref),
+        "active retry prefetch must re-acquire its product lease"
+    );
     let (request, sink) = transport.0.lock().unwrap()[2].clone();
     assert_eq!(request.segment, SegmentId(1));
     sink.response(SegmentHttpResponse::Full).unwrap();
@@ -315,6 +332,56 @@ fn cold_overlay_prefetch_cancels_retries_and_projects_pending_bindings() {
     world.get_mut::<ComponentReadout>(source).unwrap().score = 81;
     app.update_with_delta(Duration::ZERO).unwrap();
     assert_values(&app, 17, 81);
+
+    // Terminal prefetch failure must release its lease immediately without retrying.
+    let terminal_transport = ManualTransport::default();
+    let terminal_backend = SegmentedAssetBackend::new(
+        manifest,
+        terminal_transport.clone(),
+        SegmentBudgetConfig::default(),
+    );
+    let mut terminal_app = create_app(&terminal_backend);
+    let terminal_entity = terminal_app
+        .world_mut()
+        .unwrap()
+        .spawn(UiOverlay::from_asset(asset_id, "Hud"))
+        .id();
+    update_until(&mut terminal_app, || {
+        terminal_transport.0.lock().unwrap().len() == 1
+    });
+    assert!(
+        terminal_app
+            .world()
+            .resource::<AssetServer>()
+            .leases()
+            .is_leased(doc_ref)
+    );
+    let (_, sink) = terminal_transport.0.lock().unwrap()[0].clone();
+    sink.complete(Err(SegmentError::Digest));
+    terminal_app.update_with_delta(Duration::ZERO).unwrap();
+    assert!(matches!(
+        terminal_app
+            .world()
+            .get::<UiOverlay>(terminal_entity)
+            .unwrap()
+            .mount_error(),
+        Some(UiOverlayError::Prefetch {
+            reference,
+            source: AssetLoadError::Segment(SegmentError::Digest),
+        }) if *reference == doc_ref
+    ));
+    assert!(
+        !terminal_app
+            .world()
+            .resource::<AssetServer>()
+            .leases()
+            .is_leased(doc_ref),
+        "terminal prefetch failure must immediately drop its product lease"
+    );
+    terminal_app
+        .update_with_delta(Duration::from_secs(10))
+        .unwrap();
+    assert_eq!(terminal_transport.0.lock().unwrap().len(), 1);
 }
 
 #[test]
