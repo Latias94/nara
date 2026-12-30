@@ -113,6 +113,17 @@ impl AssetState {
             .flatten()
     }
 
+    /// Returns the published version when the publication belongs to `T` and matches its exact slot.
+    #[must_use]
+    pub fn published_value_for<T: 'static>(
+        &self,
+        actual: Option<AssetSlotRevision>,
+    ) -> Option<AssetVersion> {
+        (self.asset_type == Some(TypeId::of::<T>()))
+            .then(|| self.published_value(actual))
+            .flatten()
+    }
+
     #[must_use]
     pub const fn load_state(&self) -> &LoadState {
         &self.load_state

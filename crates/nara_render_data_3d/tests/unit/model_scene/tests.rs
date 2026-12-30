@@ -809,9 +809,15 @@ fn replacing_a_resident_material_image_preserves_model_nodes_and_live_components
         .unwrap();
     let original = pixel([255, 255, 255, 255]);
     let original_hash = original.content_hash();
-    world
-        .resource_mut::<Assets<ImageAsset>>()
-        .insert(image, original);
+    let mut events = nara_asset::AssetEvents::new();
+    world.resource_scope(
+        |world, mut states: nara_ecs::Mut<nara_asset::AssetStates>| {
+            world
+                .resource_mut::<Assets<ImageAsset>>()
+                .commit_loaded(image, original, &mut states, &mut events)
+                .unwrap();
+        },
+    );
     let model = nara_asset::load_asset_product_sync::<ModelAsset>(world, reference).unwrap();
     let mut request = ModelScene3d::new(model);
     request.overrides.material = Some(textured_override(world, image_ref));
@@ -827,9 +833,14 @@ fn replacing_a_resident_material_image_preserves_model_nodes_and_live_components
     world.entity_mut(wing).insert(Health(7));
     world.get_mut::<Transform>(wing).unwrap().translation = Vec3::Y;
     world.get_mut::<MorphWeights3d>(wing).unwrap().weights[0] = 0.25;
-    world
-        .resource_mut::<Assets<ImageAsset>>()
-        .insert(image, pixel([0, 0, 0, 255]));
+    world.resource_scope(
+        |world, mut states: nara_ecs::Mut<nara_asset::AssetStates>| {
+            world
+                .resource_mut::<Assets<ImageAsset>>()
+                .commit_loaded(image, pixel([0, 0, 0, 255]), &mut states, &mut events)
+                .unwrap();
+        },
+    );
     app.update_with_delta(Duration::ZERO).unwrap();
 
     let world = app.world();

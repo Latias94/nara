@@ -384,6 +384,17 @@ impl<T: Asset> Assets<T> {
         ))
     }
 
+    /// Returns the latest revision at an existing slot by untyped handle identity.
+    #[must_use]
+    pub fn slot_revision_by_id(&self, id: AssetHandleId) -> Option<AssetSlotRevision> {
+        self.values.get(&id).map(|slot| {
+            AssetSlotRevision(RevisionIdentity::capture(
+                self.identity,
+                Some(&slot.revision),
+            ))
+        })
+    }
+
     pub fn iter(&self) -> impl ExactSizeIterator<Item = (Handle<T>, &T)> {
         self.values
             .iter()

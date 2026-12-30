@@ -125,20 +125,31 @@ pub fn transaction_failure(
     lease: Option<String>,
 ) -> Option<Report> {
     use nara_cook::asset_ops::TxError;
-    let (execution, code) = match error {
+    let (execution, code, durability_uncertain) = match error {
         TxError::CommittedCleanup { id, .. } => (
             Execution::transaction(true, Some(id.clone())),
             "nara.asset.committed_cleanup_failed",
+            false,
         ),
-        TxError::Rollback { .. } => (Execution::unknown(), "nara.asset.rollback_failed"),
-        error if error.is_pending_recovery() => {
-            (Execution::known(false), "nara.asset.recovery_required")
-        }
+        TxError::CommittedSyncUncertain { id, .. } => (
+            Execution::transaction(true, Some(id.clone())),
+            "nara.asset.committed_sync_uncertain",
+            true,
+        ),
+        TxError::Rollback { .. } => (Execution::unknown(), "nara.asset.rollback_failed", false),
+        error if error.is_pending_recovery() => (
+            Execution::known(false),
+            "nara.asset.recovery_required",
+            false,
+        ),
         _ => return None,
     };
     data["applied"] = json!(execution.applied);
     data["transaction_id"] = json!(execution.transaction_id);
     data["needs_recovery"] = true.into();
+    if durability_uncertain {
+        data["durability_uncertain"] = true.into();
+    }
     if execution.applied.is_none() {
         data["outcome"] = "indeterminate".into();
     }
@@ -160,7 +171,7 @@ pub fn transaction_failure(
 #[test]
 fn lease_failures_cannot_mask_rollback_or_committed_cleanup() {
     use nara_cook::asset_ops::TxError;
-    for (error, applied, id) in [
+    for (error, applied, id, code, durability_uncertain) in [
         (
             TxError::Rollback {
                 operation: "publish".into(),
@@ -168,6 +179,8 @@ fn lease_failures_cannot_mask_rollback_or_committed_cleanup() {
             },
             None,
             None,
+            "nara.asset.rollback_failed",
+            false,
         ),
         (
             TxError::CommittedCleanup {
@@ -176,6 +189,18 @@ fn lease_failures_cannot_mask_rollback_or_committed_cleanup() {
             },
             Some(true),
             Some("journal"),
+            "nara.asset.committed_cleanup_failed",
+            false,
+        ),
+        (
+            TxError::CommittedSyncUncertain {
+                id: "journal-sync".into(),
+                source: Box::new(TxError::Io(std::io::Error::other("fsync"))),
+            },
+            Some(true),
+            Some("journal-sync"),
+            "nara.asset.committed_sync_uncertain",
+            true,
         ),
     ] {
         let mut report = transaction_failure(json!({}), &error, Some("expired".into())).unwrap();
@@ -185,6 +210,11 @@ fn lease_failures_cannot_mask_rollback_or_committed_cleanup() {
             .attach(&mut report.data, true, None);
         let receipt = &report.data["receipt"];
         assert_eq!(report.data["lease_error"], "expired");
+        assert_eq!(report.diagnostics[0].code, code);
+        assert_eq!(
+            report.data["durability_uncertain"] == json!(true),
+            durability_uncertain
+        );
         assert_eq!(receipt["applied"], json!(applied));
         assert_eq!(receipt["transaction_id"], json!(id));
         assert_eq!(receipt["retry_safe"], false);

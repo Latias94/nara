@@ -6,9 +6,7 @@ use std::{
 use crate::{
     RenderResourceContentHash, RenderResourceKey, RenderResourceKind, RenderResourceSnapshot,
 };
-use nara_asset_core::{
-    AssetSlotRevision, AssetState, AssetStateTable, AssetVersion, Assets, Handle,
-};
+use nara_asset_core::{AssetSlotRevision, AssetStateTable, AssetVersion, Assets, Handle};
 
 use crate::image::{ImageAsset, ImageColorSpace, ImageContentHash, ImageExtent, ImageFormat};
 
@@ -129,7 +127,7 @@ impl PreparedImageSnapshot {
         let image = images.get(handle)?;
         Some(Self::from_image(
             handle,
-            resident_image_version(states, handle)?,
+            resident_image_version(states, images, handle)?,
             images.slot_revision(handle),
             image,
         ))
@@ -163,13 +161,24 @@ impl PreparedImageSnapshot {
     }
 }
 
+fn resident_image_version_by_id<E>(
+    states: &AssetStateTable<E>,
+    images: &Assets<ImageAsset>,
+    id: nara_asset_core::AssetHandleId,
+) -> Option<AssetVersion> {
+    let revision = images.slot_revision_by_id(id)?;
+    match states.state(id) {
+        Some(state) => state.published_value_for::<ImageAsset>(Some(revision)),
+        None => Some(AssetVersion::ZERO),
+    }
+}
+
 fn resident_image_version<E>(
     states: &AssetStateTable<E>,
+    images: &Assets<ImageAsset>,
     handle: Handle<ImageAsset>,
 ) -> Option<AssetVersion> {
-    states
-        .state(handle.id())
-        .map_or(Some(AssetVersion::ZERO), AssetState::usable_version)
+    resident_image_version_by_id(states, images, handle.id())
 }
 
 /// Image-owned prepared values. Each entry retains its identity and pixels together.

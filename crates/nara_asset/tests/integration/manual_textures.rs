@@ -122,3 +122,55 @@ fn a_failed_refresh_keeps_the_last_published_value() {
         [1, 2, 3, 255]
     );
 }
+
+#[test]
+fn direct_store_mutation_invalidates_published_texture_ref_until_republished() {
+    let (mut world, product, handle) = product_world();
+    let mut states = AssetStates::new();
+    let mut events = AssetEvents::new();
+    world
+        .resource_mut::<Assets<ImageAsset>>()
+        .commit_loaded(handle, pixel(), &mut states, &mut events)
+        .unwrap();
+    world.insert_resource(states);
+    assert!(TextureRef::product(product).resolve(&world).is_some());
+    assert!(TextureRef::handle(handle).resolve(&world).is_some());
+
+    let mutated = ImageAsset::new(
+        ImageExtent::new(1, 1),
+        ImageFormat::Rgba8,
+        ImageColorSpace::Srgb,
+        vec![9, 9, 9, 255],
+    )
+    .unwrap();
+    world
+        .resource_mut::<Assets<ImageAsset>>()
+        .insert(handle, mutated.clone());
+    assert!(TextureRef::product(product).resolve(&world).is_none());
+    assert!(TextureRef::handle(handle).resolve(&world).is_none());
+
+    world.resource_scope(|world, mut states: nara_ecs::Mut<AssetStates>| {
+        world
+            .resource_mut::<Assets<ImageAsset>>()
+            .commit_loaded(handle, mutated, &mut states, &mut events)
+            .unwrap();
+    });
+    assert_eq!(
+        TextureRef::product(product)
+            .resolve(&world)
+            .unwrap()
+            .pixels(),
+        [9, 9, 9, 255]
+    );
+    assert_eq!(
+        TextureRef::handle(handle).resolve(&world).unwrap().pixels(),
+        [9, 9, 9, 255]
+    );
+
+    let _ = world
+        .resource_mut::<Assets<ImageAsset>>()
+        .get_mut(handle)
+        .unwrap();
+    assert!(TextureRef::product(product).resolve(&world).is_none());
+    assert!(TextureRef::handle(handle).resolve(&world).is_none());
+}
