@@ -441,6 +441,7 @@ pub(super) struct WaterGpu {
 pub(super) fn admit_surface(
     device: nara_render_core::gpu::PipelineDevice<'_>,
     key: Option<PipelineKey>,
+    river: bool,
 ) -> Result<(), nara_render_core::gpu::WgpuRenderError> {
     let target = key.as_ref().map_or(
         nara_render_core::gpu::PipelineTarget::Raster {
@@ -451,7 +452,14 @@ pub(super) fn admit_surface(
         },
         |key| key.target(1),
     );
-    target.admit(
+    let layout = key.map(|_| {
+        if river {
+            super::river::VERTEX_LAYOUT
+        } else {
+            super::river::GRID_VERTEX_LAYOUT
+        }
+    });
+    target.admit_with_vertices(
         device,
         WATER_LABEL,
         &[
@@ -460,6 +468,7 @@ pub(super) fn admit_surface(
             &[],
             &nara_render_3d::scene_lighting_layout_entries(),
         ],
+        layout.as_slice(),
     )
 }
 

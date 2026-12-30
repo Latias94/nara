@@ -21,7 +21,9 @@ pub(super) fn apply_text_render_settings(
     settings: UiTextRenderSettings,
 ) {
     renderer.set_distance_field_mode(settings.distance_field);
-    renderer.set_glyph_atlas_budget(settings.atlas_budget);
+    if super::atlas::drawable(settings) {
+        renderer.set_glyph_atlas_budget(settings.atlas_budget);
+    }
     renderer.set_max_new_glyphs_per_frame(settings.max_new_glyphs_per_prepare);
     renderer.set_gamma(
         settings

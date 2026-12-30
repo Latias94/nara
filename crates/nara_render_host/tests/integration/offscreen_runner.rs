@@ -1287,6 +1287,75 @@ fn vulkan_runner_pipelined_500_frames_barriers_and_overlap() {
     exercise_pipelined_frames(crate::gpu::shared_gpu(None), true);
 }
 
+fn noop_pressure_gpu() -> Option<GpuContext> {
+    if !wgpu::Instance::enabled_backend_features().contains(wgpu::Backends::NOOP) {
+        return None;
+    }
+    let mut descriptor = wgpu::InstanceDescriptor::new_without_display_handle();
+    descriptor.backends = wgpu::Backends::NOOP;
+    descriptor.backend_options.noop = wgpu::NoopBackendOptions::enabled();
+    descriptor.backend_options.noop.features = Some(wgpu::Features::empty());
+    Some(GpuContext::request(wgpu::Instance::new(descriptor), None).unwrap())
+}
+
+#[test]
+fn window_runner_trims_pressure_before_rejecting_a_suspended_reply() {
+    use nara_core::MemoryPressureLevel::Critical;
+    let Some(gpu) = noop_pressure_gpu() else {
+        return;
+    };
+    let mut app = App::new();
+    app.add_plugin(nara_window::WindowPlugin::default())
+        .unwrap();
+    app.add_plugins(RenderPlugin::default()).unwrap();
+    let mut runner = OffscreenRunner::new_window(gpu, app, Default::default()).unwrap();
+    let delta = FixedTime::DEFAULT_TIMESTEP;
+    drop(runner.step(delta).unwrap());
+    runner
+        .set_threading_mode(nara_render_settings::RenderThreadingMode::Pipelined)
+        .unwrap();
+    assert!(runner.step_pipelined(delta).unwrap().is_none());
+    runner.runtime_mut().suspend_simulation().unwrap();
+    assert!(matches!(
+        runner.flush_and_sync(),
+        Err(OffscreenRunnerError::WindowSuspended)
+    ));
+    assert_eq!(runner.renderer().effective_memory_pressure(), Critical);
+    assert_eq!(runner.renderer().estimated_idle_texture_bytes(), 0);
+}
+
+#[test]
+fn image_only_runner_pressure_survives_worker_return_and_consecutive_submits() {
+    use nara_core::MemoryPressureLevel::{Critical, Nominal};
+    let Some(gpu) = noop_pressure_gpu() else {
+        return;
+    };
+    let mut app = App::new();
+    app.add_plugins(RenderPlugin::default()).unwrap();
+    let mut runner =
+        OffscreenRunner::builder(gpu, app, Extent2d::new(32, 20).unwrap(), Default::default())
+            .unwrap()
+            .start()
+            .unwrap();
+    let delta = FixedTime::DEFAULT_TIMESTEP;
+    drop(runner.step(delta).unwrap());
+    runner
+        .set_threading_mode(nara_render_settings::RenderThreadingMode::Pipelined)
+        .unwrap();
+    assert!(runner.step_pipelined(delta).unwrap().is_none());
+    runner.runtime_mut().suspend_simulation().unwrap();
+    assert!(runner.flush_and_sync().unwrap().is_some());
+    assert_eq!(runner.renderer().effective_memory_pressure(), Critical);
+    for _ in 0..2 {
+        drop(runner.render_current().unwrap());
+        assert_eq!(runner.renderer().effective_memory_pressure(), Critical);
+        assert_eq!(runner.renderer().estimated_idle_texture_bytes(), 0);
+    }
+    runner.runtime_mut().resume_simulation(delta).unwrap();
+    drop(runner.step(delta).unwrap());
+    assert_eq!(runner.renderer().effective_memory_pressure(), Nominal);
+}
+
 #[test]
 fn pipelined_handoff_and_barriers_without_native_gpu() {
     // Combined runs with the core tests enable wgpu's validation-only backend.

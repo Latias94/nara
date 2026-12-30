@@ -815,6 +815,7 @@ impl OffscreenRunner {
         };
         let (frame, start) = self.pending.take().expect("in-flight frame");
         self.renderer = reply.renderer;
+        self.sync_pressure();
         let output = match reply.output {
             Ok(output) => output,
             Err(error) => return self.reject(&frame, error),
@@ -1239,6 +1240,11 @@ impl OffscreenRunner {
         if let Some(backing) = &mut self.window {
             backing.refresh(&mut self.runtime, &mut self.renderer)?;
         }
+        self.sync_pressure();
+        Ok(())
+    }
+
+    fn sync_pressure(&mut self) {
         let suspended = matches!(
             self.runtime.simulation_availability(),
             nara_app::SimulationAvailability::Suspended
@@ -1250,7 +1256,6 @@ impl OffscreenRunner {
             &mut self.resume_serial,
             self.runtime.resume_simulation_report().resume_serial,
         );
-        Ok(())
     }
 
     fn adopt_pending_passes(&mut self) -> Result<(), OffscreenRunnerError> {

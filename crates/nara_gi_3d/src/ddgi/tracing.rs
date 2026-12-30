@@ -112,13 +112,14 @@ pub(super) fn select<'a>(
         }
         Some(_)
             if update_rt.is_none()
-                && nara_render_core::gpu::PipelineTarget::Compute
-                    .admit(
-                        gpu,
-                        "nara_3d_ddgi_update_rt",
-                        &[&UPDATE_ENTRIES, &scene_layout_entries()],
-                    )
-                    .is_err() =>
+                && nara_render_core::gpu::PipelineTarget::admit_compute(
+                    gpu,
+                    "nara_3d_ddgi_update_rt",
+                    &[&UPDATE_ENTRIES, &scene_layout_entries()],
+                    crate::shader::DDGI_UPDATE_RT_MAIN_WORKGROUP_SIZE,
+                    super::UPDATE_SHARED_BYTES,
+                )
+                .is_err() =>
         {
             "DDGI ray query layout exceeds the device contract"
         }

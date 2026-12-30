@@ -60,7 +60,13 @@ pub(super) struct FoamCompute {
 pub(super) fn admit(
     device: nara_render_core::gpu::PipelineDevice<'_>,
 ) -> Result<(), nara_render_core::gpu::WgpuRenderError> {
-    nara_render_core::gpu::PipelineTarget::Compute.admit(device, FOAM_LABEL, &[&layout_entries()])
+    nara_render_core::gpu::PipelineTarget::admit_compute(
+        device,
+        FOAM_LABEL,
+        &[&layout_entries()],
+        crate::shader::builtin::FFT_OCEAN_3D_UPDATE_FOAM_WORKGROUP_SIZE,
+        0,
+    )
 }
 
 fn layout_entries() -> [wgpu::BindGroupLayoutEntry; 7] {

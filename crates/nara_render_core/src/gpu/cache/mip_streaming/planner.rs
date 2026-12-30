@@ -88,6 +88,10 @@ impl FramePolicy {
         tail: u32,
     ) -> u32 {
         let critical = self.pressure == MemoryPressureLevel::Critical;
+        let escalating = self.pressure > history.applied_pressure;
+        if self.pressure < history.applied_pressure {
+            history.applied_pressure = self.pressure;
+        }
         let Some(demand) = demand else {
             history.coarse_demand_frames = 0;
             history.unused_frames = history.unused_frames.saturating_add(1);
@@ -114,9 +118,11 @@ impl FramePolicy {
             .saturating_add(1)
             .saturating_mul(4)
             .saturating_add(u32::from(self.config.hysteresis_quarter_mips));
-        // Host pressure is already hysteretic. A one-mip bias would otherwise
-        // never cross the normal one-mip-plus-hysteresis demotion threshold.
-        if self.pressure != MemoryPressureLevel::Nominal {
+        // Only the first unpinned request after escalation bypasses the grace period.
+        if !demand.pinned {
+            history.applied_pressure = self.pressure;
+        }
+        if critical || escalating {
             history.coarse_demand_frames = 0;
             return requested;
         }

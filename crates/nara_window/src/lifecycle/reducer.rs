@@ -448,7 +448,17 @@ impl Reducer {
                 }
             }
             MemoryPressure { level } => {
+                let serial = self
+                    .trim_serial
+                    .checked_add(1)
+                    .ok_or(LifecycleError::SerialExhausted)?;
                 sink.emit(Effect::TrimCaches(level))?;
+                self.trim_serial = serial;
+                match level {
+                    MemoryPressureLevel::Warning => self.last_warning = serial,
+                    MemoryPressureLevel::Critical => self.last_critical = serial,
+                    MemoryPressureLevel::Normal => {}
+                }
                 self.trim_level = Some(level);
             }
             RetryDue { ticket } => return self.retry(ticket, sink),

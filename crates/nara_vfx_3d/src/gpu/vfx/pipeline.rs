@@ -33,18 +33,26 @@ impl PipelineKey {
             samples: if self.mask { 1 } else { self.samples },
             vertex_buffers: 1 + u32::from(self.mesh.is_some()),
         };
+        let layouts = [Instance::LAYOUT, Vertex::LAYOUT];
+        let layouts = &layouts[..1 + usize::from(self.mesh.is_some())];
         let msaa = self.samples > 1;
         if self.lit {
-            target.admit(
+            target.admit_with_vertices(
                 gpu,
                 "lit CPU effects",
                 &[
                     &nara_render_3d::scene_lighting_layout_entries(),
                     &lit_layout(msaa),
                 ],
+                layouts,
             )
         } else {
-            target.admit(gpu, "nara_3d_vfx", &[&view_layout(msaa), &image_layout()])
+            target.admit_with_vertices(
+                gpu,
+                "nara_3d_vfx",
+                &[&view_layout(msaa), &image_layout()],
+                layouts,
+            )
         }
     }
     pub(super) fn mask(self) -> Self {

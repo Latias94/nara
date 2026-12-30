@@ -1024,3 +1024,100 @@ fn msaa_obeys_device_format_guarantees_and_usage() {
         .remove(wgpu::TextureUsages::RENDER_ATTACHMENT);
     assert!(!supports_attachment(4, features, F::Rgba8Unorm, caps));
 }
+
+#[test]
+fn compute_dimensions_shared_bytes_and_ray_limits_are_stage_local() {
+    use crate::gpu::{
+        PipelineRequirementViolation as V, PipelineRequirements as Req, PipelineRequirementsExt,
+        PipelineStage, StageLimit,
+    };
+    use wgpu::{DownlevelFlags, Features, Limits, ShaderStages as S};
+    let check = |req: &Req, limits: &Limits| {
+        req.check_against_device(limits, DownlevelFlags::all(), Features::empty())
+    };
+    let compute = Req {
+        workgroup_size: Some([8, 8, 1]),
+        workgroup_storage_bytes: Some(256),
+        ..Default::default()
+    };
+    for (limits, expected) in [
+        (
+            Limits {
+                max_compute_invocations_per_workgroup: 32,
+                ..Default::default()
+            },
+            V::WorkgroupInvocations {
+                required: 64,
+                available: 32,
+            },
+        ),
+        (
+            Limits {
+                max_compute_workgroup_size_y: 4,
+                ..Default::default()
+            },
+            V::WorkgroupAxis {
+                axis: 1,
+                required: 8,
+                available: 4,
+            },
+        ),
+        (
+            Limits {
+                max_compute_workgroup_storage_size: 128,
+                ..Default::default()
+            },
+            V::WorkgroupStorage {
+                required: 256,
+                available: 128,
+            },
+        ),
+    ] {
+        assert_eq!(check(&compute, &limits), Err(expected));
+    }
+    let as_entry = wgpu::BindGroupLayoutEntry {
+        binding: 0,
+        visibility: S::FRAGMENT,
+        ty: wgpu::BindingType::AccelerationStructure {
+            vertex_return: false,
+        },
+        count: None,
+    };
+    let uniform = wgpu::BindGroupLayoutEntry {
+        binding: 1,
+        visibility: S::VERTEX,
+        ty: wgpu::BindingType::Buffer {
+            ty: wgpu::BufferBindingType::Uniform,
+            has_dynamic_offset: false,
+            min_binding_size: None,
+        },
+        count: None,
+    };
+    let mut limits = Limits {
+        max_buffers_and_acceleration_structures_per_shader_stage: 1,
+        ..Default::default()
+    };
+    let req = Req::from_bind_group_layouts(&[&[as_entry, uniform]]);
+    assert!(
+        matches!(check(&req,&limits),Err(V::Stage(PipelineStage::Fragment,e)) if e.limit==StageLimit::AccelerationStructures)
+    );
+    limits.max_acceleration_structures_per_shader_stage = 1;
+    check(&req, &limits).unwrap();
+    let both = Req::from_bind_group_layouts(&[&[
+        as_entry,
+        wgpu::BindGroupLayoutEntry {
+            visibility: S::FRAGMENT,
+            ..uniform
+        },
+    ]]);
+    assert!(
+        matches!(check(&both,&limits),Err(V::Stage(PipelineStage::Fragment,e)) if e.limit==StageLimit::CombinedBuffers)
+    );
+    let vertex_return = Req::from_bind_group_layouts(&[&[wgpu::BindGroupLayoutEntry {
+        ty: wgpu::BindingType::AccelerationStructure {
+            vertex_return: true,
+        },
+        ..as_entry
+    }]]);
+    assert_eq!(check(&vertex_return, &limits), Err(V::VertexReturn));
+}

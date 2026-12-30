@@ -47,6 +47,8 @@ pub fn check(
             max_storage_textures_per_shader_stage: storage,
             max_sampled_textures_per_shader_stage: sampled,
             max_color_attachments: mrt,
+            // RT layout checks assume the optional ray-query feature.
+            max_acceleration_structures_per_shader_stage: 1,
             ..Default::default()
         };
         let result = req.check_against_device(

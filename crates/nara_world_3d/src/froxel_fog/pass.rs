@@ -1066,11 +1066,23 @@ fn admit_fog(
     key: Option<PipelineKey>,
     samples: u32,
 ) -> Result<(), WgpuRenderError> {
-    use nara_render_core::gpu::PipelineTarget::{Compute, Raster};
+    use nara_render_core::gpu::PipelineTarget::Raster;
     let entries = fog_layout_entries();
     match variant {
-        INJECT => Compute.admit(device, "froxel injection", &[&entries.inject]),
-        INTEGRATE => Compute.admit(device, "froxel integration", &[&entries.integrate]),
+        INJECT => nara_render_core::gpu::PipelineTarget::admit_compute(
+            device,
+            "froxel injection",
+            &[&entries.inject],
+            crate::shader::builtin::FROXEL_INJECT_CS_MAIN_WORKGROUP_SIZE,
+            0,
+        ),
+        INTEGRATE => nara_render_core::gpu::PipelineTarget::admit_compute(
+            device,
+            "froxel integration",
+            &[&entries.integrate],
+            crate::shader::builtin::FROXEL_TEMPORAL_INTEGRATE_CS_MAIN_WORKGROUP_SIZE,
+            0,
+        ),
         LIGHT => Raster {
             colors: &[FORMAT],
             samples: 1,

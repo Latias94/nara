@@ -337,3 +337,19 @@ fn pressure_bias_releases_resident_bytes_and_recovers_at_constant_demand() {
         }
     }
 }
+
+#[test]
+fn sustained_elevated_pressure_keeps_the_biased_quarter_band() {
+    let mut history = DemandHistory::default();
+    let frame = FramePolicy {
+        pressure: MemoryPressureLevel::Elevated,
+        ..policy()
+    };
+    let demand = |q| Some(ImageMipDemand::from_quarter_mips(hash(1), q, 1));
+    assert_eq!(frame.requested_mip(&mut history, demand(3), 0, 3), 1);
+    for q in [4, 3].into_iter().cycle().take(30) {
+        assert_eq!(frame.requested_mip(&mut history, demand(q), 1, 3), 1);
+    }
+    assert_eq!(frame.requested_mip(&mut history, demand(6), 1, 3), 1);
+    assert_eq!(frame.requested_mip(&mut history, demand(6), 1, 3), 2);
+}

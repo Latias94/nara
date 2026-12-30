@@ -1251,6 +1251,21 @@ struct DeviceParticles {
     atlas_sampler: wgpu::Sampler,
 }
 
+const PARTICLE_WORKGROUPS: [[u32; 3]; 13] = [
+    crate::shader::builtin::GPU_PARTICLES_CS_BEGIN_WORKGROUP_SIZE,
+    crate::shader::builtin::GPU_PARTICLES_CS_EXPAND_EVENTS_WORKGROUP_SIZE,
+    crate::shader::builtin::GPU_PARTICLES_CS_RANK_DEAD_WORKGROUP_SIZE,
+    crate::shader::builtin::GPU_PARTICLES_CS_PREFIX_DEAD_WORKGROUP_SIZE,
+    crate::shader::builtin::GPU_PARTICLES_CS_SIMULATE_WORKGROUP_SIZE,
+    crate::shader::builtin::GPU_PARTICLES_CS_RANK_ALIVE_WORKGROUP_SIZE,
+    crate::shader::builtin::GPU_PARTICLES_CS_PREFIX_ALIVE_WORKGROUP_SIZE,
+    crate::shader::builtin::GPU_PARTICLES_CS_SCATTER_ALIVE_WORKGROUP_SIZE,
+    crate::shader::builtin::GPU_PARTICLES_CS_TRAIL_UPDATE_WORKGROUP_SIZE,
+    crate::shader::builtin::GPU_PARTICLES_CS_TRAIL_COMPACT_WORKGROUP_SIZE,
+    crate::shader::builtin::GPU_PARTICLES_CS_TRAIL_RANK_WORKGROUP_SIZE,
+    crate::shader::builtin::GPU_PARTICLES_CS_TRAIL_PREFIX_WORKGROUP_SIZE,
+    crate::shader::builtin::GPU_PARTICLES_CS_TRAIL_SCATTER_WORKGROUP_SIZE,
+];
 const COMPUTE: [&str; 13] = [
     "cs_begin",
     "cs_expand_events",
@@ -1280,7 +1295,19 @@ impl DeviceParticles {
             0..8 => (&mut self.compute_layout, &particle_layout_entries().0),
             _ => (&mut self.trail_layout, &trail_layout_entries()),
         };
-        nara_render_core::gpu::PipelineTarget::Compute.admit(gpu, COMPUTE[i], &[entries])?;
+        let size = PARTICLE_WORKGROUPS[i];
+        let shared = match COMPUTE[i] {
+            "cs_rank_dead" => size[0] * 4 + 16,
+            "cs_rank_alive" | "cs_trail_rank" => size[0] * 4,
+            _ => 0,
+        };
+        nara_render_core::gpu::PipelineTarget::admit_compute(
+            gpu,
+            COMPUTE[i],
+            &[entries],
+            size,
+            shared,
+        )?;
         let group = slot.get_or_insert_with(|| {
             self.device
                 .create_bind_group_layout(&wgpu::BindGroupLayoutDescriptor {
@@ -1513,18 +1540,21 @@ impl DrawKey {
             samples: self.samples,
             vertex_buffers: u32::from(self.geometry == DrawGeometry::Mesh),
         };
+        let layout = (self.geometry == DrawGeometry::Mesh).then_some(Vertex::LAYOUT);
         let draw = draw_entries(self.geometry == DrawGeometry::Ribbon);
         if self.lit {
-            target.admit(
+            target.admit_with_vertices(
                 gpu,
                 "lit GPU particles",
                 &[&nara_render_3d::scene_lighting_layout_entries(), &draw],
+                layout.as_slice(),
             )
         } else {
-            target.admit(
+            target.admit_with_vertices(
                 gpu,
                 "unlit GPU particles",
                 &[&[froxel_lut_layout(8)], &draw],
+                layout.as_slice(),
             )
         }
     }

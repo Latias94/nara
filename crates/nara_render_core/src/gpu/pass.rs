@@ -23,7 +23,8 @@ pub use resources::{
     ViewTemporalContext, ViewTemporalCuts, sampler_layout_entry, texture_layout_entry,
 };
 pub use traits::{
-    RenderPass, RenderPresentationHook, RenderViewPass, TargetPresentation, TargetPresentations,
+    MIN_GLYPH_ATLAS_BYTES, RenderPass, RenderPresentationHook, RenderViewPass, TargetPresentation,
+    TargetPresentations,
 };
 pub use view_frame_context_3d::{ViewFrameContext3d, ViewFrameInputs3d};
 pub use view_history::ViewHistory;

@@ -211,10 +211,12 @@ impl RenderFeature3d for ContactShadows {
                 uniform_data.caster[1..]
                     .copy_from_slice(&view.raster_origin().to_array().map(f32::to_bits));
                 if self.pipeline_rt.is_none() {
-                    nara_render_core::gpu::PipelineTarget::Compute.admit(
+                    nara_render_core::gpu::PipelineTarget::admit_compute(
                         context,
                         "nara_3d_contact_shadows_rt",
                         &[&ENTRIES, &RT_ENTRIES],
+                        crate::shader::SSCS_RT_MAIN_WORKGROUP_SIZE,
+                        0,
                     )?;
                 }
                 let pipeline = self.pipeline_rt.get_or_insert_with(|| {
@@ -252,10 +254,12 @@ impl RenderFeature3d for ContactShadows {
             Err(reason) => {
                 self.scene_groups.clear();
                 if self.pipeline.is_none() {
-                    nara_render_core::gpu::PipelineTarget::Compute.admit(
+                    nara_render_core::gpu::PipelineTarget::admit_compute(
                         context,
                         LABEL,
                         &[&ENTRIES],
+                        crate::shader::SSCS_MAIN_WORKGROUP_SIZE,
+                        0,
                     )?;
                 }
                 let pipeline = self.pipeline.get_or_insert_with(|| {

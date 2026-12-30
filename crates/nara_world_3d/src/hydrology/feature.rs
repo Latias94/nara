@@ -534,10 +534,12 @@ impl HydrologyScope {
             .as_ref()
             .is_none_or(|producer| producer.epoch != epoch)
         {
-            nara_render_core::gpu::PipelineTarget::Compute.admit(
+            nara_render_core::gpu::PipelineTarget::admit_compute(
                 pass.gpu_context(),
                 "hydrology",
                 &[&hydrology_layout_entries()],
+                crate::shader::builtin::HYDROLOGY_CS_MAIN_WORKGROUP_SIZE,
+                0,
             )?;
             self.gpu = Some(Producer::new(pass.device(), pass.pipeline_cache(), epoch));
         }

@@ -1049,11 +1049,22 @@ impl FoliageGpu {
         let device = gpu.device();
         let entries = layout_entries();
         use nara_render_core::gpu::PipelineTarget;
-        PipelineTarget::Compute.admit(
-            gpu,
-            "nara_foliage3d_cull",
-            &[&entries.compute, &entries.scratch],
-        )?;
+        for (size, shared) in [
+            (FOLIAGE_CULL_3D_CS_COUNT_WORKGROUP_SIZE, 16),
+            (
+                FOLIAGE_CULL_3D_CS_SCAN_WORKGROUP_SIZE,
+                4 * FOLIAGE_CULL_3D_CS_SCAN_WORKGROUP_SIZE[0],
+            ),
+            (FOLIAGE_CULL_3D_CS_MAIN_WORKGROUP_SIZE, 16),
+        ] {
+            PipelineTarget::admit_compute(
+                gpu,
+                "nara_foliage3d_cull",
+                &[&entries.compute, &entries.scratch],
+                size,
+                shared,
+            )?;
+        }
         PipelineTarget::Raster {
             colors: &[],
             depth: None,

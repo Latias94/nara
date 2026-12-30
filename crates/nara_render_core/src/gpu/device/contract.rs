@@ -13,7 +13,18 @@ pub fn device_capability_limits(
     features: wgpu::Features,
 ) -> DeviceCapabilityLimits {
     DeviceCapabilityLimits {
+        workgroup_size: [
+            limits.max_compute_workgroup_size_x,
+            limits.max_compute_workgroup_size_y,
+            limits.max_compute_workgroup_size_z,
+        ],
+        workgroup_invocations: limits.max_compute_invocations_per_workgroup,
+        workgroup_storage_bytes: limits.max_compute_workgroup_storage_size,
+        vertex_attributes: limits.max_vertex_attributes,
+        vertex_stride: limits.max_vertex_buffer_array_stride,
+        vertex_return: features.contains(wgpu::Features::EXPERIMENTAL_RAY_HIT_VERTEX_RETURN),
         per_stage: StageRequirements {
+            acceleration_structures: limits.max_acceleration_structures_per_shader_stage,
             storage_buffers: limits.max_storage_buffers_per_shader_stage,
             sampled_textures: limits.max_sampled_textures_per_shader_stage,
             uniform_buffers: limits.max_uniform_buffers_per_shader_stage,
@@ -44,6 +55,7 @@ pub fn device_capability_limits(
 
 /// Derive the portable contract from fixed bindings. Bindless descriptor arrays use separate native limits.
 pub trait PipelineRequirementsExt {
+    fn with_vertex_layouts(self, layouts: &[wgpu::VertexBufferLayout<'_>]) -> Self;
     fn from_bind_group_layouts(groups: &[&[wgpu::BindGroupLayoutEntry]]) -> Self;
     fn check_against_device(
         &self,
@@ -53,6 +65,19 @@ pub trait PipelineRequirementsExt {
     ) -> Result<(), PipelineRequirementViolation>;
 }
 impl PipelineRequirementsExt for PipelineRequirements {
+    fn with_vertex_layouts(mut self, layouts: &[wgpu::VertexBufferLayout<'_>]) -> Self {
+        self.vertex_buffers = layouts.len() as u32;
+        for layout in layouts {
+            self.vertex_stride = self.vertex_stride.max(layout.array_stride);
+            self.vertex_attributes += layout.attributes.len() as u32;
+            for attribute in layout.attributes {
+                self.max_vertex_location = self
+                    .max_vertex_location
+                    .max(Some(attribute.shader_location));
+            }
+        }
+        self
+    }
     fn from_bind_group_layouts(groups: &[&[wgpu::BindGroupLayoutEntry]]) -> Self {
         use wgpu::{BindingType as B, BufferBindingType as Buffer, ShaderStages as S};
         let mut result = Self {
@@ -104,8 +129,10 @@ impl PipelineRequirementsExt for PipelineRequirements {
                         ..
                     } => &mut limits.storage_textures,
                     B::StorageTexture { .. } => &mut limits.writable_storage_textures,
-                    // Native ray queries have a separate feature and combined-buffer check.
-                    B::AccelerationStructure { .. } => continue,
+                    B::AccelerationStructure { vertex_return } => {
+                        result.requires_vertex_return |= vertex_return;
+                        &mut limits.acceleration_structures
+                    }
                     B::ExternalTexture => {
                         limits.sampled_textures = limits.sampled_textures.saturating_add(4);
                         limits.samplers = limits.samplers.saturating_add(1);
@@ -192,34 +219,81 @@ impl PipelineTarget<'_> {
         label: &'static str,
         groups: &[&[wgpu::BindGroupLayoutEntry]],
     ) -> Result<(), WgpuRenderError> {
-        let PipelineDevice { device, adapter } = device.into();
+        self.validate(device.into(), label, groups, self.requirements(groups))
+    }
+
+    pub fn admit_compute<'a>(
+        device: impl Into<PipelineDevice<'a>>,
+        label: &'static str,
+        groups: &[&[wgpu::BindGroupLayoutEntry]],
+        size: [u32; 3],
+        storage: u32,
+    ) -> Result<(), WgpuRenderError> {
+        let req = PipelineRequirements {
+            workgroup_size: Some(size),
+            workgroup_storage_bytes: Some(storage),
+            ..Self::Compute.requirements(groups)
+        };
+        Self::Compute.validate(device.into(), label, groups, req)
+    }
+
+    pub fn admit_with_vertices<'a>(
+        self,
+        device: impl Into<PipelineDevice<'a>>,
+        label: &'static str,
+        groups: &[&[wgpu::BindGroupLayoutEntry]],
+        layouts: &[wgpu::VertexBufferLayout<'_>],
+    ) -> Result<(), WgpuRenderError> {
+        self.validate(
+            device.into(),
+            label,
+            groups,
+            self.requirements(groups).with_vertex_layouts(layouts),
+        )
+    }
+
+    fn validate(
+        self,
+        gpu: PipelineDevice<'_>,
+        label: &'static str,
+        groups: &[&[wgpu::BindGroupLayoutEntry]],
+        req: PipelineRequirements,
+    ) -> Result<(), WgpuRenderError> {
+        let PipelineDevice { device, adapter } = gpu;
         let flags = adapter.map_or_else(Flags::all, |a| a.get_downlevel_capabilities().flags);
         let limits = device.limits();
         let features = device.features();
-        let mut caps = device_capability_limits(&limits, flags, features);
-        let mut acceleration = 0;
+        let formats = |format: wgpu::TextureFormat| {
+            adapter.map_or_else(
+                || format.guaranteed_format_features(features),
+                |a| super::super::texture_cache::device_format_features(a, features, format),
+            )
+        };
         for entry in groups.iter().flat_map(|g| g.iter()) {
             if entry.count.is_some() {
                 return Err(WgpuRenderError::Device(format!(
                     "{label} requires bindless descriptor array admission"
                 )));
             }
-            if matches!(entry.ty, wgpu::BindingType::AccelerationStructure { .. }) {
-                acceleration += 1;
+            match entry.ty {
+                wgpu::BindingType::AccelerationStructure { .. }
+                    if !features.contains(wgpu::Features::EXPERIMENTAL_RAY_QUERY) =>
+                {
+                    return Err(WgpuRenderError::Device(format!(
+                        "{label} requires ray queries"
+                    )));
+                }
+                wgpu::BindingType::StorageTexture { format, access, .. }
+                    if !storage_access_supported(formats(format), access) =>
+                {
+                    return Err(WgpuRenderError::Device(format!(
+                        "{label} unsupported {format:?} storage access {access:?}"
+                    )));
+                }
+                _ => {}
             }
         }
-        if acceleration != 0 {
-            if !features.contains(wgpu::Features::EXPERIMENTAL_RAY_QUERY) {
-                return Err(WgpuRenderError::Device(format!(
-                    "{label} requires ray queries"
-                )));
-            }
-            caps.combined_buffers = caps
-                .combined_buffers
-                .map(|n| n.saturating_sub(acceleration));
-        }
-        self.requirements(groups)
-            .check(&caps)
+        req.check_against_device(&limits, flags, features)
             .map_err(|violation| WgpuRenderError::PipelineRequirements { label, violation })?;
         if let Self::Raster {
             colors,
@@ -229,10 +303,7 @@ impl PipelineTarget<'_> {
         } = self
         {
             for format in colors.iter().copied().chain(depth) {
-                let caps = adapter.map_or_else(
-                    || format.guaranteed_format_features(features),
-                    |a| super::super::texture_cache::device_format_features(a, features, format),
-                );
+                let caps = formats(format);
                 if !super::supports_attachment(samples, features, format, caps) {
                     return Err(WgpuRenderError::Device(format!(
                         "{label} unsupported attachment {format:?} at {samples} samples"
@@ -242,6 +313,21 @@ impl PipelineTarget<'_> {
         }
         Ok(())
     }
+}
+
+pub fn storage_access_supported(
+    caps: wgpu::TextureFormatFeatures,
+    access: wgpu::StorageTextureAccess,
+) -> bool {
+    use wgpu::{StorageTextureAccess as A, TextureFormatFeatureFlags as F};
+    caps.allowed_usages
+        .contains(wgpu::TextureUsages::STORAGE_BINDING)
+        && caps.flags.contains(match access {
+            A::ReadOnly => F::STORAGE_READ_ONLY,
+            A::WriteOnly => F::STORAGE_WRITE_ONLY,
+            A::ReadWrite => F::STORAGE_READ_WRITE,
+            A::Atomic => F::STORAGE_ATOMIC,
+        })
 }
 
 pub(super) fn lacks_compute_storage(flags: Flags, limits: &Limits) -> bool {

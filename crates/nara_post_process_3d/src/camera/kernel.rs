@@ -260,10 +260,12 @@ impl DeviceKernel {
             admit("fs_dof_gather", &DOF_FORMATS[..2])?;
         }
         if matches!(kind, Kernel::Ssr) {
-            nara_render_core::gpu::PipelineTarget::Compute.admit(
+            nara_render_core::gpu::PipelineTarget::admit_compute(
                 context.gpu_context(),
                 "nara_ssr",
                 &[&ssr::ssr_layout_entries()],
+                crate::builtin::SSR_CS_SSR_WORKGROUP_SIZE,
+                16,
             )?;
         }
         let layout = device.create_bind_group_layout(&wgpu::BindGroupLayoutDescriptor {

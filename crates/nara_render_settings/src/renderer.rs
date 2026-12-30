@@ -638,6 +638,9 @@ impl PhysicalImageRevision {
 /// Idle texture retention is capped independently of surface size.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Resource)]
 pub struct RenderMemoryBudget {
+    /// Allow the three reflectance attachments alongside multisampled scene color.
+    /// Independent of the active byte cap, which games may customize.
+    pub allow_ssr_with_msaa: bool,
     pub idle_texture_budget_bytes: u64,
     /// Per-submission backing for graph slots, internal images, new producer leases and
     /// new or resized history and field pairs. None disables byte admission.
@@ -689,6 +692,7 @@ impl RenderMemoryBudget {
     pub const fn desktop() -> Self {
         Self {
             idle_texture_budget_bytes: 1024 << 20,
+            allow_ssr_with_msaa: true,
             max_active_texture_bytes: Some(768 << 20),
             max_total_ui_atlas_bytes: Some(64 << 20),
             max_active_textures: None,
@@ -710,6 +714,7 @@ impl RenderMemoryBudget {
         const MIB: u64 = 1024 * 1024;
         Self {
             idle_texture_budget_bytes: 128 * MIB,
+            allow_ssr_with_msaa: true,
             max_active_texture_bytes: Some(288 << 20),
             max_total_ui_atlas_bytes: Some(24 << 20),
             max_active_textures: None,
@@ -731,6 +736,7 @@ impl RenderMemoryBudget {
         const MIB: u64 = 1024 * 1024;
         Self {
             idle_texture_budget_bytes: 64 * MIB,
+            allow_ssr_with_msaa: false,
             max_active_texture_bytes: Some(96 << 20),
             max_total_ui_atlas_bytes: Some(8 << 20),
             max_active_textures: None,
@@ -752,6 +758,7 @@ impl RenderMemoryBudget {
         const MIB: u64 = 1024 * 1024;
         Self {
             idle_texture_budget_bytes: 32 * MIB,
+            allow_ssr_with_msaa: false,
             max_active_texture_bytes: Some(32 << 20),
             max_total_ui_atlas_bytes: Some(4 << 20),
             max_active_textures: None,

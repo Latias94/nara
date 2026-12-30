@@ -472,7 +472,7 @@ impl RenderFeature3d for WaterFeature3d {
         }
         let device = ctx.device.into();
         // Compute prewarming also constructs the shared surface pipeline layout.
-        if gpu::admit_surface(device, target).is_err()
+        if gpu::admit_surface(device, target, river).is_err()
             || target.is_none()
                 && (if key.variant == FOAM {
                     foam::admit(device)
@@ -1202,7 +1202,11 @@ impl RenderFeature3d for WaterFeature3d {
         let target = crate::gpu::PipelineKey::from(view);
         if self.gpu.is_none() {
             foam::admit(gpu.gpu_context().into())?;
-            gpu::admit_surface(gpu.gpu_context().into(), Some(target))?;
+            gpu::admit_surface(
+                gpu.gpu_context().into(),
+                Some(target),
+                self.pending[0].is_river,
+            )?;
         }
         let state = self.gpu.get_or_insert_with(|| {
             WaterGpu::new(
@@ -1271,7 +1275,7 @@ impl RenderFeature3d for WaterFeature3d {
             };
             let hook = self.hooks.get(&draw.entity).map(|(shader, _)| shader);
             if !state.cache.resident(target, draw.is_river, hook) {
-                gpu::admit_surface(gpu.gpu_context().into(), Some(target))?;
+                gpu::admit_surface(gpu.gpu_context().into(), Some(target), draw.is_river)?;
             }
             let pipeline = state.cache.pipeline(
                 gpu.device(),

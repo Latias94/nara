@@ -81,6 +81,7 @@ struct WindowPresentation {
 /// renderer directly. Each overlay loads and updates the final color attachment.
 #[derive(Default)]
 pub struct RenderPassRegistry {
+    atlas_mounts: Vec<AtlasMount>,
     pub(in crate::gpu) producers:
         HashMap<Handle<RenderImage2d>, crate::gpu::producer::ProducerEntry>,
     overlays: Vec<(PassId, Box<dyn RenderPass>)>,
@@ -91,6 +92,15 @@ pub struct RenderPassRegistry {
     post_process: Vec<RegisteredEffect>,
     windows: HashMap<WindowId, VecDeque<WindowPresentation>>,
     image_outputs: VecDeque<ImagePresentation>,
+}
+
+struct AtlasMount {
+    table: usize,
+    id: u64,
+    screen: bool,
+    requested: u64,
+    order: usize,
+    share: u64,
 }
 
 impl RenderPassRegistry {
@@ -424,6 +434,7 @@ impl RenderPassRegistry {
                     (id, crate::gpu::producer::ProducerEntry { producer, state })
                 })
                 .collect(),
+            atlas_mounts: self.atlas_mounts,
             view_transfers: self.view_transfers,
             windows: self.windows,
             image_outputs: self.image_outputs,
@@ -672,13 +683,65 @@ impl RenderPassRegistry {
             .record_submission(context, node.step)
     }
 
-    pub(in crate::gpu) fn apply_overlay_budget(
+    /// Divide a renderer-wide budget once, even when multiple overlays share a table.
+    pub fn apply_overlay_budget(
         &mut self,
         bytes: Option<u64>,
         pressure: nara_core::MemoryPressureLevel,
     ) {
-        self.overlays_mut()
-            .for_each(|pass| pass.apply_atlas_budget(bytes, pressure));
+        use nara_core::MemoryPressureLevel::*;
+        let scale = |n: u64| match pressure {
+            Nominal => n,
+            Elevated => n.div_ceil(2),
+            Critical => n.div_ceil(4),
+        };
+        let mut mounts = std::mem::take(&mut self.atlas_mounts);
+        mounts.clear();
+        for pass in self.overlays_mut() {
+            pass.atlas_mounts(&mut |table, id, screen, requested| {
+                mounts.push(AtlasMount {
+                    table,
+                    id,
+                    screen,
+                    requested,
+                    order: mounts.len(),
+                    share: 0,
+                });
+            });
+        }
+        mounts.sort_unstable_by_key(|m| (m.table, m.id, m.order));
+        mounts.dedup_by_key(|m| (m.table, m.id));
+        mounts.sort_unstable_by_key(|m| (!m.screen, m.id, m.order));
+        let mut remaining = bytes.map(scale);
+        let mut count = mounts.iter().filter(|m| m.requested > 0).count() as u64;
+        for m in &mut mounts {
+            if m.requested == 0 {
+                continue;
+            }
+            m.share = if let Some(left) = &mut remaining {
+                let minimum = super::traits::MIN_GLYPH_ATLAS_BYTES;
+                let active = count.min(*left / minimum);
+                let share = if active == 0 {
+                    0
+                } else {
+                    left.div_ceil(active).min(m.requested)
+                };
+                *left -= share;
+                share
+            } else {
+                scale(m.requested)
+            };
+            count -= 1;
+        }
+        mounts.sort_unstable_by_key(|m| (m.table, m.id));
+        for pass in self.overlays_mut() {
+            pass.apply_atlas_shares(&|table, id| {
+                mounts
+                    .binary_search_by_key(&(table, id), |m| (m.table, m.id))
+                    .map_or(0, |index| mounts[index].share)
+            });
+        }
+        self.atlas_mounts = mounts;
     }
 
     pub(in crate::gpu) fn begin_overlays(&mut self) {

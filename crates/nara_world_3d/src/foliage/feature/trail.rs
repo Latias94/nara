@@ -966,10 +966,12 @@ impl FoliageTrailShared {
         }
         let epoch = target.gpu_context().epoch();
         if self.gpu.as_ref().is_none_or(|gpu| gpu.epoch != epoch) {
-            nara_render_core::gpu::PipelineTarget::Compute.admit(
+            nara_render_core::gpu::PipelineTarget::admit_compute(
                 target.gpu_context(),
                 "foliage trail",
                 &[&trail_compute_layout_entries()],
+                crate::shader::builtin::FOLIAGE_TRAIL_3D_CS_TRAIL_WORKGROUP_SIZE,
+                0,
             )?;
             self.gpu = Some(TrailGpuState::new(
                 target.gpu_context(),

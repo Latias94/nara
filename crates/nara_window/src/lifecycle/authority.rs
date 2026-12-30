@@ -111,9 +111,26 @@ impl LifecycleStateMachine {
     pub fn application(&self) -> ApplicationPhase {
         self.read().application
     }
-    /// Latest committed TrimCaches effect, including a return to Normal.
-    pub fn cache_trim_level(&self) -> Option<MemoryPressureLevel> {
-        self.read().trim_level
+    /// Returns the latest serial, steady pressure and highest trim since a reader's cursor.
+    /// Readers advance independently, including when several renderers share a host.
+    pub fn cache_trims_since(
+        &self,
+        cursor: u64,
+    ) -> (u64, Option<MemoryPressureLevel>, MemoryPressureLevel) {
+        let state = self.read();
+        let cursor = if cursor > state.trim_serial {
+            0
+        } else {
+            cursor
+        };
+        let peak = if state.last_critical > cursor {
+            MemoryPressureLevel::Critical
+        } else if state.last_warning > cursor {
+            MemoryPressureLevel::Warning
+        } else {
+            MemoryPressureLevel::Normal
+        };
+        (state.trim_serial, state.trim_level, peak)
     }
     pub fn viewport(&self, id: WindowId) -> Option<WindowViewportMetrics> {
         self.read().metrics.get(&id).copied()

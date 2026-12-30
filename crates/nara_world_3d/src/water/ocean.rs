@@ -113,7 +113,23 @@ pub(super) struct OceanCompute {
 pub(super) fn admit(
     device: nara_render_core::gpu::PipelineDevice<'_>,
 ) -> Result<(), nara_render_core::gpu::WgpuRenderError> {
-    nara_render_core::gpu::PipelineTarget::Compute.admit(device, OCEAN_LABEL, &[&layout_entries()])
+    use crate::shader::builtin::*;
+    for (size, shared) in [
+        (FFT_OCEAN_3D_INIT_H0_WORKGROUP_SIZE, 0),
+        (FFT_OCEAN_3D_EVOLVE_SPECTRUM_WORKGROUP_SIZE, 0),
+        (FFT_OCEAN_3D_IFFT_ROWS_WORKGROUP_SIZE, 256 * 32),
+        (FFT_OCEAN_3D_IFFT_COLS_WORKGROUP_SIZE, 256 * 32),
+        (FFT_OCEAN_3D_PACK_OCEAN_MAPS_WORKGROUP_SIZE, 0),
+    ] {
+        nara_render_core::gpu::PipelineTarget::admit_compute(
+            device,
+            OCEAN_LABEL,
+            &[&layout_entries()],
+            size,
+            shared,
+        )?;
+    }
+    Ok(())
 }
 
 fn layout_entries() -> [wgpu::BindGroupLayoutEntry; 5] {

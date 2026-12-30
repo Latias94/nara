@@ -117,9 +117,17 @@ impl WorldVolumeNoise {
         if !ctx.allow_dispatch {
             return PsoPrewarmOutcome::Pending;
         }
-        if nara_render_core::gpu::PipelineTarget::Compute
-            .admit(ctx.device, ENTRIES[index], &[&[noise_entry(index)]])
-            .is_err()
+        if nara_render_core::gpu::PipelineTarget::admit_compute(
+            ctx.device,
+            ENTRIES[index],
+            &[&[noise_entry(index)]],
+            [
+                CLOUDS_NOISE_3D_GENERATE_NOISE_WORKGROUP_SIZE,
+                crate::shader::builtin::CLOUDS_NOISE_3D_GENERATE_WEATHER_WORKGROUP_SIZE,
+            ][index],
+            0,
+        )
+        .is_err()
         {
             return PsoPrewarmOutcome::Unsupported;
         }
@@ -171,10 +179,12 @@ impl WorldVolumeNoise {
         let mut state = self.0.lock().unwrap();
         let epoch = Self::epoch(&mut state, gpu.device(), Some(gpu.gpu_context().epoch()));
         if epoch.pipelines[0].is_none() {
-            nara_render_core::gpu::PipelineTarget::Compute.admit(
+            nara_render_core::gpu::PipelineTarget::admit_compute(
                 gpu.gpu_context(),
                 ENTRIES[0],
                 &[&[noise_entry(0)]],
+                CLOUDS_NOISE_3D_GENERATE_NOISE_WORKGROUP_SIZE,
+                0,
             )?;
         }
         let pipeline = epoch.pipeline(0, gpu.pipeline_cache()).clone();

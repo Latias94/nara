@@ -323,12 +323,24 @@ impl VolumePipelines {
         checkerboard: bool,
         inputs: &[wgpu::BindGroupLayoutEntry],
         stage: VolumeStage,
+        workgroups: [[u32; 3]; 2],
     ) -> Result<(), WgpuRenderError> {
-        use nara_render_core::gpu::PipelineTarget::Compute;
         let entries = layout_entries(checkerboard, inputs);
         match stage {
-            VolumeStage::Raymarch => Compute.admit(device, "raymarch", &[&entries.raymarch]),
-            VolumeStage::Resolve => Compute.admit(device, "resolve_history", &[&entries.resolve]),
+            VolumeStage::Raymarch => nara_render_core::gpu::PipelineTarget::admit_compute(
+                device,
+                "raymarch",
+                &[&entries.raymarch],
+                workgroups[0],
+                0,
+            ),
+            VolumeStage::Resolve => nara_render_core::gpu::PipelineTarget::admit_compute(
+                device,
+                "resolve_history",
+                &[&entries.resolve],
+                workgroups[1],
+                0,
+            ),
             VolumeStage::Composite(key) => {
                 key.target(0)
                     .admit(device, "volume composite", &[&entries.composite])
@@ -623,6 +635,7 @@ impl VolumePass {
                 self.checkerboard,
                 &[],
                 VolumeStage::Composite(key),
+                self.workgroups,
             )?;
         }
         let raw = gpu.scratch_texture().ok_or(WgpuRenderError::InvalidTarget(

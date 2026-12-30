@@ -388,11 +388,13 @@ fn admit_cloud(
     stage: Option<VolumeStage>,
 ) -> Result<(), WgpuRenderError> {
     match stage {
-        Some(stage) => VolumePipelines::admit(device, true, &raymarch_inputs(), stage),
-        None => nara_render_core::gpu::PipelineTarget::Compute.admit(
+        Some(stage) => VolumePipelines::admit(device, true, &raymarch_inputs(), stage, WORKGROUPS),
+        None => nara_render_core::gpu::PipelineTarget::admit_compute(
             device,
             "project_shadow",
             &[&shadow_entries()],
+            crate::shader::builtin::CLOUDS_3D_PROJECT_SHADOW_WORKGROUP_SIZE,
+            0,
         ),
     }
 }
@@ -401,10 +403,12 @@ fn admit_cloud_pass(gpu: &RenderFeature3dPrepare<'_, '_>) -> Result<(), WgpuRend
     for stage in [VolumeStage::Raymarch, VolumeStage::Resolve] {
         admit_cloud(gpu.gpu_context().into(), Some(stage))?;
     }
-    nara_render_core::gpu::PipelineTarget::Compute.admit(
+    nara_render_core::gpu::PipelineTarget::admit_compute(
         gpu.gpu_context(),
         "generate_weather",
         &[&[crate::gpu::volume_noise::noise_entry(1)]],
+        crate::shader::builtin::CLOUDS_NOISE_3D_GENERATE_WEATHER_WORKGROUP_SIZE,
+        0,
     )
 }
 
@@ -449,13 +453,7 @@ impl CloudGpu {
             CLOUD_LABEL,
             pipelines.volume.take().unwrap(),
             true,
-            (
-                CLOUD_HISTORY,
-                [
-                    crate::shader::builtin::CLOUDS_3D_RAYMARCH_WORKGROUP_SIZE,
-                    crate::shader::builtin::CLOUDS_3D_RESOLVE_HISTORY_WORKGROUP_SIZE,
-                ],
-            ),
+            (CLOUD_HISTORY, WORKGROUPS),
         );
         Self {
             pass,
@@ -1221,3 +1219,8 @@ impl RenderFeature3d for VolumetricCloudsFeature3d {
         self.presentations.clear();
     }
 }
+
+const WORKGROUPS: [[u32; 3]; 2] = [
+    crate::shader::builtin::CLOUDS_3D_RAYMARCH_WORKGROUP_SIZE,
+    crate::shader::builtin::CLOUDS_3D_RESOLVE_HISTORY_WORKGROUP_SIZE,
+];

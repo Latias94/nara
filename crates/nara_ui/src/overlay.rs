@@ -96,6 +96,7 @@ struct SurfaceGpu {
     target_slots: Vec<(RenderTarget, usize)>,
     resources: RenderResources,
     backdrop_fallback: BackdropFallback,
+    deferred: atlas::DeferredGlyphs,
 }
 
 fn release_peer_pins(states: &mut Vec<UiPassState>, wakes: &mut GlyphWakes, slot: usize) {
@@ -123,6 +124,9 @@ impl SurfaceGpu {
     }
 
     fn apply_settings(&mut self, settings: UiTextRenderSettings) {
+        if self.applied_settings.world_density != settings.world_density {
+            self.density = Default::default();
+        }
         if self.applied_settings != settings {
             let shrinking =
                 settings.atlas_budget.max_bytes < self.applied_settings.atlas_budget.max_bytes;
@@ -201,6 +205,7 @@ impl SurfaceGpu {
             target_slots: Vec::new(),
             resources: RenderResources::default(),
             backdrop_fallback: BackdropFallback::default(),
+            deferred: Default::default(),
         })
     }
 }
@@ -328,14 +333,44 @@ impl RenderPass for FretOverlay {
         }
     }
 
-    fn apply_atlas_budget(&mut self, bytes: Option<u64>, pressure: nara_core::MemoryPressureLevel) {
+    fn atlas_mounts(&self, visit: &mut dyn FnMut(usize, u64, bool, u64)) {
+        let table = Arc::as_ptr(&self.surfaces) as usize;
+        for (id, surface) in self.surfaces.borrow().iter() {
+            let settings = surface.text_settings;
+            visit(
+                table,
+                id.0,
+                matches!(surface.mode, UiSurfaceMode::ScreenOverlay { .. }),
+                if atlas::drawable(settings) {
+                    settings.atlas_budget.max_bytes
+                } else {
+                    0
+                },
+            );
+        }
+    }
+    fn apply_atlas_shares(&mut self, share: &dyn Fn(usize, u64) -> u64) {
+        let table = Arc::as_ptr(&self.surfaces) as usize;
         let mut surfaces = self.surfaces.borrow_mut();
-        atlas::partition(&mut surfaces, bytes, pressure);
+        for (id, surface) in surfaces.iter_mut() {
+            let mut budget = surface.text_settings.atlas_budget;
+            let allocation = share(table, id.0);
+            budget.max_bytes = if allocation < nara_render_core::gpu::MIN_GLYPH_ATLAS_BYTES {
+                0
+            } else {
+                allocation
+            };
+            surface.effective_atlas_budget = budget;
+        }
         self.gpu.retain(|id, gpu| {
             let Some(surface) = surfaces.get(id).filter(|s| self.kind.owns(s.mode)) else {
                 return false;
             };
-            gpu.apply_settings(surface.render_settings());
+            // Density changes must still be observed during panel projection.
+            gpu.apply_settings(UiTextRenderSettings {
+                atlas_budget: surface.effective_atlas_budget,
+                ..gpu.applied_settings
+            });
             true
         });
     }
@@ -520,7 +555,9 @@ impl RenderPass for FretOverlay {
                 admission.allows_backdrop(&gpu.renderer),
             );
             let fonts = fret_render::font_resolver(|id| surface.document.font(id));
-            if slot == 0
+            let mut deferred = !atlas::drawable(settings);
+            if !deferred
+                && slot == 0
                 && let Some(batch) = surface.prewarm_batch
             {
                 let cursor = gpu.prewarm.get_or_insert_with(|| PrewarmCursor::new(list));
@@ -547,10 +584,31 @@ impl RenderPass for FretOverlay {
                     }
                 }
             }
-            let stats = gpu
-                .renderer
-                .prepare_with_resolver(state, context.queue, list, key, draw.surface, &fonts)
-                .map_err(validation)?;
+            let prepare =
+                |renderer: &mut WgpuUiRenderer, state: &mut UiPassState, list: &DrawList| {
+                    renderer.prepare_with_resolver(
+                        state,
+                        context.queue,
+                        list,
+                        key,
+                        draw.surface,
+                        &fonts,
+                    )
+                };
+            let stats = if deferred {
+                prepare(&mut gpu.renderer, state, gpu.deferred.without_text(list))
+            } else {
+                match prepare(&mut gpu.renderer, state, list) {
+                    Err(fret_wgpu::RenderError::GlyphAtlasFull) => {
+                        deferred = true;
+                        state.purge_vram();
+                        admission.configure_state(state);
+                        prepare(&mut gpu.renderer, state, gpu.deferred.without_text(list))
+                    }
+                    result => result,
+                }
+            }
+            .map_err(validation)?;
             let pressure = state.glyph_atlas_pressure();
             let has_deferred = state.has_deferred_glyphs();
             if stats.draw_calls > 0 {
@@ -650,8 +708,12 @@ impl RenderPass for FretOverlay {
                 glyph_evictions: final_stats.glyph_evictions,
                 reclaimed_tiles: final_stats.reclaimed_tiles,
                 deferred_glyph_rasters: final_stats.deferred_glyph_rasters,
-                has_deferred_glyphs: has_deferred,
-                glyph_atlas_pressure: pressure.into(),
+                has_deferred_glyphs: deferred || has_deferred,
+                glyph_atlas_pressure: if deferred {
+                    crate::UiGlyphAtlasPressure::BudgetExhausted
+                } else {
+                    pressure.into()
+                },
             };
             if slot == 0 {
                 surface.work = view_work;

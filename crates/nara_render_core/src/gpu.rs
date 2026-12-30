@@ -98,8 +98,8 @@ pub use device::{
     PipelineRequirementsExt, PipelineTarget, PlatformLimitProfile, RenderConfigCustomizer,
     SharedGpuErrorObserver, default_memory_hints_for_tier, device_capability_limits,
     recommended_budget_preset, resolve_device_limits, resolve_device_limits_for_contract,
-    resolve_device_limits_from_parts, supports_safe_multi_draw_indirect_count,
-    validate_custom_pipeline,
+    resolve_device_limits_from_parts, storage_access_supported,
+    supports_safe_multi_draw_indirect_count, validate_custom_pipeline,
 };
 #[cfg(not(target_family = "wasm"))]
 pub use device::{GpuEnvConfig, NativeDeviceBundle, request_native_device_raw};
@@ -131,11 +131,12 @@ pub use nara_render_settings::{
 };
 pub use output::WgpuImageOutput;
 pub use pass::{
-    GpuFrameResources, PersistentTextureKey, PersistentTexturePair, RenderPass, RenderPassContext,
-    RenderPassRegistry, RenderPresentationHook, RenderViewPass, SubmissionFieldTexture,
-    TargetPresentation, TargetPresentations, ViewFrameContext3d, ViewFrameInputs3d, ViewHistory,
-    ViewResourceMap, ViewTarget, ViewTemporalCamera, ViewTemporalContext, ViewTemporalCuts,
-    begin_color_pass, sampler_layout_entry, texture_layout_entry,
+    GpuFrameResources, MIN_GLYPH_ATLAS_BYTES, PersistentTextureKey, PersistentTexturePair,
+    RenderPass, RenderPassContext, RenderPassRegistry, RenderPresentationHook, RenderViewPass,
+    SubmissionFieldTexture, TargetPresentation, TargetPresentations, ViewFrameContext3d,
+    ViewFrameInputs3d, ViewHistory, ViewResourceMap, ViewTarget, ViewTemporalCamera,
+    ViewTemporalContext, ViewTemporalCuts, begin_color_pass, sampler_layout_entry,
+    texture_layout_entry,
 };
 pub use pipeline_cache::{
     PersistentPipelineCache, PipelineCacheConfig, PipelineCacheStats,

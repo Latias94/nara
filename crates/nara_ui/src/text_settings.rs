@@ -6,6 +6,7 @@ pub enum UiGlyphAtlasPressure {
     WorkQuota,
     AwaitingSubmit,
     PinnedByPeer,
+    BudgetExhausted,
 }
 
 #[cfg(feature = "wgpu")]

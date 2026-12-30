@@ -2,6 +2,7 @@
 
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub struct StageRequirements {
+    pub acceleration_structures: u32,
     /// Read-only and writable bindings share the stage limit.
     pub storage_buffers: u32,
     pub writable_storage_buffers: u32,
@@ -14,6 +15,12 @@ pub struct StageRequirements {
 
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub struct PipelineRequirements {
+    pub workgroup_size: Option<[u32; 3]>,
+    pub workgroup_storage_bytes: Option<u32>,
+    pub vertex_attributes: u32,
+    pub max_vertex_location: Option<u32>,
+    pub vertex_stride: u64,
+    pub requires_vertex_return: bool,
     pub vertex: StageRequirements,
     pub fragment: StageRequirements,
     pub compute: StageRequirements,
@@ -33,6 +40,12 @@ pub struct PipelineRequirements {
 
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub struct DeviceCapabilityLimits {
+    pub workgroup_size: [u32; 3],
+    pub workgroup_invocations: u32,
+    pub workgroup_storage_bytes: u32,
+    pub vertex_attributes: u32,
+    pub vertex_stride: u32,
+    pub vertex_return: bool,
     pub per_stage: StageRequirements,
     /// Some native backends also limit the sum of uniform and storage buffers.
     pub combined_buffers: Option<u32>,
@@ -65,6 +78,7 @@ pub enum StageLimit {
     UniformBuffers,
     Samplers,
     StorageTextures,
+    AccelerationStructures,
     CombinedBuffers,
 }
 
@@ -77,15 +91,65 @@ pub struct StageLimitViolation {
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum PipelineRequirementViolation {
+    WorkgroupAxis {
+        axis: usize,
+        required: u32,
+        available: u32,
+    },
+    WorkgroupInvocations {
+        required: u64,
+        available: u32,
+    },
+    WorkgroupStorage {
+        required: u32,
+        available: u32,
+    },
+    VertexAttributes {
+        required: u32,
+        available: u32,
+    },
+    VertexLocation {
+        location: u32,
+        exclusive_limit: u32,
+    },
+    VertexStride {
+        required: u64,
+        available: u32,
+    },
+    VertexReturn,
     Stage(PipelineStage, StageLimitViolation),
-    BindGroups { required: u32, available: u32 },
-    ColorAttachments { required: u32, available: u32 },
-    ColorBytesPerSample { required: u32, available: u32 },
-    DynamicUniformBuffers { required: u32, available: u32 },
-    DynamicStorageBuffers { required: u32, available: u32 },
-    VertexBuffers { required: u32, available: u32 },
-    BindGroupsPlusVertexBuffers { required: u64, available: u32 },
-    BindingIndex { index: u32, exclusive_limit: u32 },
+    BindGroups {
+        required: u32,
+        available: u32,
+    },
+    ColorAttachments {
+        required: u32,
+        available: u32,
+    },
+    ColorBytesPerSample {
+        required: u32,
+        available: u32,
+    },
+    DynamicUniformBuffers {
+        required: u32,
+        available: u32,
+    },
+    DynamicStorageBuffers {
+        required: u32,
+        available: u32,
+    },
+    VertexBuffers {
+        required: u32,
+        available: u32,
+    },
+    BindGroupsPlusVertexBuffers {
+        required: u64,
+        available: u32,
+    },
+    BindingIndex {
+        index: u32,
+        exclusive_limit: u32,
+    },
     VertexWritableStorage,
     FragmentWritableStorage,
     VertexStorage,
@@ -112,6 +176,11 @@ impl StageRequirements {
             .storage_textures
             .saturating_add(self.writable_storage_textures);
         for (limit, required, available) in [
+            (
+                AccelerationStructures,
+                self.acceleration_structures,
+                max.acceleration_structures,
+            ),
             (StorageBuffers, buffers, max.storage_buffers),
             (SampledTextures, self.sampled_textures, max.sampled_textures),
             (UniformBuffers, self.uniform_buffers, max.uniform_buffers),
@@ -119,7 +188,9 @@ impl StageRequirements {
             (StorageTextures, textures, max.storage_textures),
             (
                 CombinedBuffers,
-                buffers.saturating_add(self.uniform_buffers),
+                buffers
+                    .saturating_add(self.uniform_buffers)
+                    .saturating_add(self.acceleration_structures),
                 limits.combined_buffers.unwrap_or(u32::MAX),
             ),
         ] {
@@ -155,10 +226,63 @@ impl PipelineRequirements {
         if self.fragment.writes_storage() && !limits.fragment_writable_storage {
             return Err(FragmentWritableStorage);
         }
-        if (self.requires_compute || self.compute != StageRequirements::default())
+        if (self.requires_compute
+            || self.workgroup_size.is_some()
+            || self.compute != StageRequirements::default())
             && !limits.compute
         {
             return Err(Compute);
+        }
+        if self.requires_vertex_return && !limits.vertex_return {
+            return Err(VertexReturn);
+        }
+        if let Some(size) = self.workgroup_size {
+            let mut required = 1u64;
+            for (axis, n) in size.into_iter().enumerate() {
+                let available = limits.workgroup_size[axis];
+                if n == 0 || n > available {
+                    return Err(WorkgroupAxis {
+                        axis,
+                        required: n,
+                        available,
+                    });
+                }
+                required = required.saturating_mul(u64::from(n));
+            }
+            if required > u64::from(limits.workgroup_invocations) {
+                return Err(WorkgroupInvocations {
+                    required,
+                    available: limits.workgroup_invocations,
+                });
+            }
+        }
+        if let Some(required) = self.workgroup_storage_bytes
+            && required > limits.workgroup_storage_bytes
+        {
+            return Err(WorkgroupStorage {
+                required,
+                available: limits.workgroup_storage_bytes,
+            });
+        }
+        if self.vertex_attributes > limits.vertex_attributes {
+            return Err(VertexAttributes {
+                required: self.vertex_attributes,
+                available: limits.vertex_attributes,
+            });
+        }
+        if let Some(location) = self.max_vertex_location
+            && location >= limits.vertex_attributes
+        {
+            return Err(VertexLocation {
+                location,
+                exclusive_limit: limits.vertex_attributes,
+            });
+        }
+        if self.vertex_stride > u64::from(limits.vertex_stride) {
+            return Err(VertexStride {
+                required: self.vertex_stride,
+                available: limits.vertex_stride,
+            });
         }
         if self.bind_groups > limits.bind_groups {
             return Err(BindGroups {

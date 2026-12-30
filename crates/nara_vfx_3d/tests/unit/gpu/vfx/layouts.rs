@@ -11,6 +11,7 @@ use wgpu::{BindGroupLayoutEntry, BindingType, BufferBindingType, ShaderStages};
 fn budget(groups: &[&[BindGroupLayoutEntry]], stage: ShaderStages) -> [u32; 5] {
     assert!(groups.len() <= 4);
     use nara_render_core::gpu::{PipelineRequirements, PipelineRequirementsExt};
+    let manual = manual_counts(groups, stage).expect("unexpected VFX binding type or array");
     let requirements = PipelineRequirements::from_bind_group_layouts(groups);
     let stage = match stage {
         ShaderStages::VERTEX => requirements.vertex,
@@ -25,6 +26,7 @@ fn budget(groups: &[&[BindGroupLayoutEntry]], stage: ShaderStages) -> [u32; 5] {
         stage.storage_textures + stage.writable_storage_textures,
         stage.uniform_buffers,
     ];
+    assert_eq!(counts, manual);
     assert_webgpu_core_counts("3d effects", counts);
     counts
 }
@@ -165,4 +167,94 @@ fn webgpu_core_vfx_layouts() {
             }
         }
     }
+}
+
+fn manual_counts(groups: &[&[BindGroupLayoutEntry]], stage: ShaderStages) -> Option<[u32; 5]> {
+    let mut counts = [0; 5];
+    for entry in groups
+        .iter()
+        .flat_map(|g| g.iter())
+        .filter(|e| e.visibility.contains(stage))
+    {
+        if entry.count.is_some() {
+            return None;
+        }
+        let index = match entry.ty {
+            BindingType::Texture { .. } => 0,
+            BindingType::Sampler(_) => 1,
+            BindingType::Buffer {
+                ty: BufferBindingType::Storage { .. },
+                ..
+            } => 2,
+            BindingType::StorageTexture { .. } => 3,
+            BindingType::Buffer {
+                ty: BufferBindingType::Uniform,
+                ..
+            } => 4,
+            _ => return None,
+        };
+        counts[index] += 1;
+    }
+    Some(counts)
+}
+
+#[test]
+fn sparse_vertex_inputs_storage_access_and_non_vfx_bindings_are_checked() {
+    use nara_render_core::gpu::{
+        PipelineRequirementViolation as V, PipelineRequirements as Req, PipelineRequirementsExt,
+        storage_access_supported,
+    };
+    use wgpu::{
+        DownlevelFlags, Features, Limits, StorageTextureAccess as Access,
+        TextureFormatFeatureFlags as Flags,
+    };
+    let layout = wgpu::VertexBufferLayout {
+        array_stride: 32,
+        step_mode: wgpu::VertexStepMode::Instance,
+        attributes: &wgpu::vertex_attr_array![15=>Float32x4],
+    };
+    let req = Req::default().with_vertex_layouts(&[layout]);
+    let check = |n, stride| {
+        req.check_against_device(
+            &Limits {
+                max_vertex_attributes: n,
+                max_vertex_buffer_array_stride: stride,
+                ..Default::default()
+            },
+            DownlevelFlags::all(),
+            Features::empty(),
+        )
+    };
+    assert_eq!(
+        check(15, 32),
+        Err(V::VertexLocation {
+            location: 15,
+            exclusive_limit: 15
+        })
+    );
+    assert_eq!(
+        check(0, 32),
+        Err(V::VertexAttributes {
+            required: 1,
+            available: 0
+        })
+    );
+    assert_eq!(
+        check(16, 16),
+        Err(V::VertexStride {
+            required: 32,
+            available: 16
+        })
+    );
+    check(16, 32).unwrap();
+    let mut caps = wgpu::TextureFormat::Rgba16Float.guaranteed_format_features(Features::empty());
+    assert!(storage_access_supported(caps, Access::WriteOnly));
+    caps.flags.remove(Flags::STORAGE_WRITE_ONLY);
+    assert!(!storage_access_supported(caps, Access::WriteOnly));
+    let mut entry = pipeline::image_layout()[0];
+    entry.count = std::num::NonZeroU32::new(2);
+    assert_eq!(manual_counts(&[&[entry]], ShaderStages::FRAGMENT), None);
+    entry.count = None;
+    entry.ty = BindingType::ExternalTexture;
+    assert_eq!(manual_counts(&[&[entry]], ShaderStages::FRAGMENT), None);
 }

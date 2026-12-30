@@ -148,10 +148,12 @@ impl CameraDraw<'_> {
                 });
         let (pipeline, scene_group, [x, y, _]) = if let Some(scene) = scene {
             if ssr.pipeline_rt.is_none() {
-                nara_render_core::gpu::PipelineTarget::Compute.admit(
+                nara_render_core::gpu::PipelineTarget::admit_compute(
                     context.gpu_context(),
                     "nara_ssr_rt",
                     &[&ssr_layout_entries(), &scene_layout_entries()],
+                    crate::builtin::SSR_RT_CS_SSR_WORKGROUP_SIZE,
+                    16,
                 )?;
             }
             let pipeline = ssr
